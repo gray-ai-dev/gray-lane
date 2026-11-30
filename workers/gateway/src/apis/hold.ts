@@ -90,6 +90,8 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
     ...(attempt.dispatchedAtMs === undefined ? {} : { dispatch: dispatchRecord(unbudgeted(run.routingGroup), attempt.ranked, attempt.dispatchedAtMs) }),
     // Whether it failed on its provider's answer, as its evidence noted (inference.ts `endAttempt`, 2026-11-23).
     providerFailure: attempt.providerFailure === true,
+    // Its route's estimate as its ranking read it (inference.ts `endAttempt`, r29).
+    ...(attempt.estimate === undefined ? {} : { rankedEstimate: attempt.estimate }),
   });
   const { defer, rejected: _rejected, failure, ...rest } = facts;
   // An answer its client got free goes back as @gray/endpoint's FREE_DELIVERY says (the server's

@@ -18,7 +18,8 @@ import type { Selection } from "../sinks.ts";
 import { type BodyEdits, UPSTREAM_BODY_CHUNK_BYTES, type UpstreamBody, heldBody, releasedAtEnd, sendable, storedBody, upstreamHeaders } from "../upstream.ts";
 import { abandonLease, attemptBound, classifyContext, endAttempt, failAttempt, gates, inSessionNow, issuerOf, laneCompositionRefused, noteAgentRefusal, noteFollowed, overlayFor, passRoute, startEvidence } from "./attempt.ts";
 import { type BodyLimitsRun, bodyEdits, laneForwardedFor, overVmLimit } from "./body-limits.ts";
-import { laneAttempt, laneOutcomeFor } from "./lane-attempt.ts";
+import { laneAttempt, laneCodexBuffered, laneOutcomeFor } from "./lane-attempt.ts";
+import { peerReportsStream } from "./peer-end.ts";
 import { errorBody, unsentOutcome } from "./settle-pure.ts";
 import { peerCall, peerFailed, sendPeer, stackAttemptPlan, stackPlan, stackTap } from "./stack-peer.ts";
 import { laneEndpointKey, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
@@ -36,7 +37,7 @@ export interface SendRun extends BodyLimitsRun {}
  */
 export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prepared: Prepared, route: Route, acquired: Acquired, next: Next, selection: Selection, backoffMs: number | null, answerDeadline: number, retest: BlockLease | null): Promise<Answered | Stopped | { readonly kind: "continue" }> {
   const { clock } = run.deps;
-  const { permit, group, ranked } = acquired;
+  const { permit, group, ranked, estimate } = acquired;
   // Compute zero-retention continuation expansion up front so stable affinity IDs are ready
   // before scheduler picks (`laneAttempt`) and peer/stack dispatch.
   let directZdrExpansion: ExpandZeroRetentionResult | null = null;
@@ -140,13 +141,15 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     ended: false,
     next,
     selection,
-    inSession: inSessionNow(run, route),
+    // A recovery probe's or trial's permit is in no session: its root counts its measure outside every one.
+    inSession: permit.probeId === null && inSessionNow(run, route),
     committed: false,
     backoffMs,
     retest,
     ...(lanePicked === null ? {} : { lane: lanePicked }),
     group,
     ranked,
+    ...(estimate === undefined ? {} : { estimate }),
     ...(laneEndpoint === undefined ? {} : { endpoint: { fetch: laneEndpoint(route.record) } }),
     ...(attemptZdrExpansion === undefined ? {} : { zdrExpansion: attemptZdrExpansion }),
   };
@@ -283,6 +286,9 @@ export async function retryZdrFallback(
     const retryPlan = stackAttemptPlan(run, route, o);
     if (!retryPlan.ok) return null;
     const previous = attempt.peer;
+    // A first call its stack VM reported as a stream it asked of its vendor keeps the attempt measured as one, whatever
+    // the retry's end (a retry not dialed reports nothing).
+    if (peerReportsStream(previous, run.facts.stream === true)) attempt.upstreamTransfer = "streamed";
     previous.close();
     const idx = run.stackPeer.peerCalls.indexOf(previous);
     if (idx >= 0) run.stackPeer.peerCalls.splice(idx, 1);
@@ -305,6 +311,8 @@ export async function retryZdrFallback(
       if (error instanceof ExpandedBodyTooLargeError) return null;
       throw error;
     }
+    // Its first call went to its upstream, which answered it (the refusal the fallback read).
+    attempt.retriedInPlace = true;
     return await send(run, o, prepared, attempt, until);
   }
   return null;
@@ -336,6 +344,9 @@ export function egressAnswered(run: SendRun, d: Dispatcher, attempt: Attempt, ow
     rollBack();
     attempt.sentToVendor = false;
     if (attempt.lane !== undefined) attempt.laneNotSentReport = true;
+    // No stream was asked of its upstream by this call: the request's own form stands for its measures, unless an earlier
+    // call of the attempt went (`retriedInPlace`).
+    if (laneCodexBuffered(run, attempt) && attempt.retriedInPlace !== true) delete attempt.upstreamTransfer;
   }
   switch (own.kind) {
     case "before_vendor":
@@ -512,6 +523,9 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     body = sendable(made.body, () => {
       taken = true;
       attempt.sentToVendor = true;
+      // A buffered Responses request at a Codex route went to its upstream as a stream (D129): measured as one from here,
+      // its failures among them (docs/live-speed.md "The upstream's form"), unless egress proves nothing went.
+      if (laneCodexBuffered(run, attempt)) attempt.upstreamTransfer = "streamed";
       if (lane !== undefined || endpoint !== undefined) {
         // F2 hooks-4/D3: the body is handed to the vendor's fetch now, so a stream may follow with its
         // headers at once: the response must name the id its receipt will use, and the last body that

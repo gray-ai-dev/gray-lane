@@ -1,5 +1,5 @@
 import type { RestCause, RestScope } from "@gray/errors";
-import type { RecordDelta, RecordParams } from "@gray/routing";
+import type { BufferedPoint, RecordDelta, RecordParams } from "@gray/routing";
 import type { CircuitView, KeyOutcomes, OutcomeMeasure } from "./circuit.ts";
 
 /**
@@ -439,8 +439,9 @@ export interface ReleaseInput {
    * A buffered success's input for the route's buffered estimate (r24, docs/utility-routing.md "The buffered estimate"):
    * the uncached input tokens (input less cache reads, cache writes included) and the cache-read ones. The entry sends it
    * for a charged answer or a model check read from a buffered upstream, with output tokens and no TTFT in its measure.
-   * The shard takes it on a first release it can prove, with the measure's output tokens and latency, as one point of its
-   * next report (`ShardReport.est`). Absent: no point (a gateway of an earlier release, a stream, any other attempt).
+   * The shard takes it on a first release it can prove, with the measure's output tokens and latency, stamped with the
+   * release's time on the shard's clock, as one point of its next report (`ShardReport.est`, r26). Absent: no point (a
+   * gateway of an earlier release, a stream, any other attempt).
    */
   readonly est?: readonly [u: number, c: number];
 }
@@ -474,15 +475,12 @@ export function answeredFailure(code: string | null | undefined): boolean {
 }
 
 /**
- * What an attempt's outcome tells its route's long record (`@gray/routing` `addAttempt`'s `success`; docs/utility-routing.md
- * "The long record"): what it tells the circuit (`circuitSuccess`), but nothing for a `rate_limited` failure without a
- * measure: an attempt without one is outside every session, where a 429 counts against no one's availability (the measure,
- * when there is one, says so itself). The circuit counts that 429 all the same.
+ * The supplier failure an attempt's outcome names, null for any other end: what its route's long record reads a failure
+ * without a measure by (`@gray/routing` `addAttempt`'s `reason`; docs/utility-routing.md "The long record"), where an
+ * unmeasured rate limit counts against no one's availability. The circuit counts that 429 all the same.
  */
-export function recordSuccess(outcome: Outcome, measure: OutcomeMeasure | undefined): boolean | null {
-  if (outcome.kind === "not_counted") return null;
-  if (outcome.kind === "success") return true;
-  return outcome.reason === "rate_limited" && measure === undefined ? null : false;
+export function failureReason(outcome: Outcome): SupplierFailure | null {
+  return outcome.kind === "supplier_failure" ? outcome.reason : null;
 }
 
 /** An attempt's account-block outcome as its release reports it (`ReleaseInput.accountBlock`). */
@@ -625,11 +623,12 @@ export interface ShardReport extends ShardIdentity {
    */
   readonly builtAt?: number;
   /**
-   * The buffered successes released since the last report (r24): each `[u, c, o, y]`, uncached input, cache-read input and
-   * output tokens and the latency in ms, at most `EST_POINTS_MAX`. The root weighs them into the record's estimation once,
-   * when it applies this report, and not from a report built more than idleReturnMs ago (`builtAt`), with or without
-   * `record`. Dropped with `record` when a report is resent after that. Absent: none, or a shard of an earlier release
-   * (a root of an earlier release ignores it).
+   * The latest buffered successes released since the last report (r26): each `[atMs, u, c, o, y]`, its release's time on
+   * the shard's clock (never going back within a report), uncached input, cache-read input and output tokens and the
+   * latency in ms, oldest first, at most `EST_POINTS_MAX`. The root merges them into the record's window once, when it
+   * applies this report, each stamp no later than `builtAt` and its own clock, and not from a report built more than
+   * idleReturnMs ago (`builtAt`), with or without `record`. Dropped with `record` when a report is resent after that.
+   * Absent: none. A root of r24 refuses the five-member points alone, as a root of this release refuses r24's four.
    */
   readonly est?: readonly EstPoint[];
   /**
@@ -640,11 +639,18 @@ export interface ShardReport extends ShardIdentity {
   readonly declines?: DeclineReport;
 }
 
-/** A buffered success as a shard report carries it: uncached input, cache-read input and output tokens, latency in ms. */
-export type EstPoint = readonly [u: number, c: number, o: number, y: number];
+/**
+ * A buffered success as a shard report carries it (r26, @gray/routing `BufferedPoint`): its release's time on the shard's
+ * clock, uncached input, cache-read input and output tokens, latency in ms.
+ */
+export type EstPoint = BufferedPoint;
 
-/** The most points one shard report carries (`ShardReport.est`); a shard drops the ones after and counts them. */
-export const EST_POINTS_MAX = 256;
+/**
+ * The most points one shard report carries (`ShardReport.est`): the route's window (@gray/routing `BUFFERED.window`), so
+ * a burst at one shard never pushes out of the window a point newer than the ones it keeps. A shard keeps the latest,
+ * and counts the older ones it lets go.
+ */
+export const EST_POINTS_MAX = 500;
 
 /** A probe claim's identity: the claiming shard is the reporter. */
 export interface ProbeKey {

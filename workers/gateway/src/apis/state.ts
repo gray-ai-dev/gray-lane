@@ -8,7 +8,7 @@ import type { AccountBlockGates, BlockLease, FiledRest, Pattern, PermitToken } f
 import type { ApiError, Origins, AccountBlock, Class, Next, Stop } from "@gray/errors";
 import type { MediaRoute } from "@gray/media";
 import type { Protocol } from "@gray/protocol";
-import type { Preference, RoutingEvidence, RoutingParams } from "@gray/routing";
+import type { Preference, RecordedEstimate, RoutingEvidence, RoutingParams } from "@gray/routing";
 import type { RequestBudget } from "../budget.ts";
 import type { ClientPresence } from "../client.ts";
 import type { Dispatcher, ColdPass } from "../dispatcher.ts";
@@ -77,8 +77,15 @@ export interface Attempt {
   rest?: { readonly cause: string; readonly untilMs: number };
   /** What the ranking that chose its route read (routes.ts `rankedWith`), for its dispatch's point (inference.ts `Attempt.ranked`). */
   ranked?: { readonly ageMs: number | null; readonly spanMs: number | null };
+  /** Its route's estimate as its ranking read it, copied as it opened (inference.ts `Attempt.estimate`, r29). */
+  readonly estimate?: RecordedEstimate;
   /** When its dispatch went out (`send`), for its dispatch's point. */
   dispatchedAtMs?: number;
+  /**
+   * When its provider fetch was made (`send`, the outbound queue's `started`), after Gray's own waits: a video job's
+   * created time (`createEntryVideo`), from which its wait for the video is measured (r25, docs/live-speed.md).
+   */
+  sentAtMs?: number;
   /** The provider's key, and the attempt's own fetch through egress's `/route/` kind. */
   readonly entry: { readonly credential: string; readonly fetch: (input: string, init: RequestInit) => Promise<Response> };
   /** Its receipt draft (lane/hooks.ts `receiptDraft`): dropped with a failed attempt, adopted when its answer commits. */
@@ -173,6 +180,7 @@ export interface ApiRunCore {
   rankingBaseAgeMs: number | null;
   readonly routeRefusals: { endpointId: string; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[];
   rankedRead: { readonly ageMs: number | null; readonly spanMs: number | null };
+  readonly estimates: Map<string, RecordedEstimate>;
   isolateGapMs: number | null | undefined;
   routingGroup: string;
   readonly heldProbe: HeldProbe;

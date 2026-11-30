@@ -21,7 +21,7 @@ import type { ParsedRequest } from "../parse.ts";
 import { type LimitSource, type Primed as PrimedStream, type StreamEnd, type Uncommitted as StreamUncommitted, primeStream, relayStream } from "../relay.ts";
 import { type RequestOutcome, ToolCallNames } from "../sinks.ts";
 import { StreamIds, TOOL_ID_CODES } from "../tool-ids.ts";
-import { cutByDeadline } from "./attempt-pure.ts";
+import { contentObserved, cutByDeadline, upstreamEnded } from "./attempt-pure.ts";
 import { capacityError, ownLimitError } from "./errors.ts";
 import { PEER_END_WAIT_MS, endKept } from "./peer-end.ts";
 import { answerEndFailed, answerTokens, outputLimit, outputsImages } from "./settle-pure.ts";
@@ -72,6 +72,12 @@ export async function prime(run: AnswerRun, a: Answering, attempt: Attempt, resp
     presence: run.presence,
     inspector,
     onRefused: (verdict) => inspected(run, verdict, true),
+    // A stream's attempt ends when its upstream's stream ended, before its settlement, as a buffered one's ends when its
+    // body's read ended: its measure's latency and its record's duration leave the charge's round trip out (no decode
+    // time it never took), and never fall before its first content. The reader tells it once, as priming or the relay
+    // that reads the committed stream on reads it: a stream primed to its end keeps that end whatever follows (a
+    // failure before its commit, a slow client, a relay its client left before it read the frames again).
+    onUpstreamEnd: (at) => upstreamEnded(attempt, at),
     answerLimit: a.answerLimit,
     frameLimit: cfg.answerHeldMaxBytes,
     deadline,
@@ -219,9 +225,9 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           onFirstContent: () => {
             run.answer.ttftMs ??= clock() - run.started;
           },
-          onContentObserved: () => {
-            attempt.ttftMs ??= clock() - attempt.startedAt;
-          },
+          // Never past the attempt's end: content read with the upstream's end, or in its tail, is no later than it. The
+          // end itself is told by the reader this relay reads through, to the priming's `onUpstreamEnd` (`prime`).
+          onContentObserved: (at) => contentObserved(attempt, at),
           // What is left of the 30 s after the client left, less the settlement's retries.
           drainMs: Math.max(0, AFTER_CLIENT_LEFT_MS - cfg.accountAdmitBudgetMs),
           onLeftBeforeFinal: () => {

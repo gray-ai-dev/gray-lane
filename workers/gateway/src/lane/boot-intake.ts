@@ -576,7 +576,7 @@ export class LaneBootBox {
       try {
         result = await copy.put(base, pending.text);
       } catch (error) {
-        const refused = error instanceof BridgeCallError && error.status === 422;
+        const refused = error instanceof BridgeCallError && (error.bridgeCode !== null ? error.bridgeCode === "vault_record_refused" : error.status === 422);
         this.#uploadFailures += 1;
         const wait = refused ? Number.POSITIVE_INFINITY : backoff(this.#uploadFailures);
         this.#nextUploadAt = now() + wait;

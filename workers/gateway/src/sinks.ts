@@ -3,13 +3,14 @@ import { VIA_ENTRY_HEADER } from "@gray/lane-wire";
 import { IMAGE_USAGE_UNSPLIT_POLICIES } from "@gray/config";
 import { attemptRecord, type AttemptRecord as ContentAttempt, type AttemptToolCallIds, type ContentReason, type WriterResult } from "@gray/content";
 import { ACCOUNT_BLOCKS, errorCategory } from "@gray/errors";
-import type { Constraint, MetricSource, RankingResult, RequestRoutingRecord, RoutingEvidence, SessionState, TtftPercentile, UtilityEvidence } from "@gray/routing";
+import type { Constraint, MetricSource, RankingResult, RecordedEstimate, RequestRoutingRecord, RoutingEvidence, SessionState, TtftPercentile, UtilityEvidence } from "@gray/routing";
 import { type AnswerChecks, type CanonicalRequest, type OutputCheck, TRANSLATION_CODES, type ToolCallCheck, UNCOUNTED_CHECKS } from "@gray/protocol";
 import type { TrafficEvidenceWire } from "@gray/control";
 import { NOT_COUNTED, type Outcome as EndpointOutcome, type OutcomeMeasure } from "@gray/endpoint";
 import { CLIENT_RESPONSE_INVALID, CLIENT_STREAM_INVALID, TOOL_CALL_MISMATCH } from "@gray/translation";
 import { createHash } from "node:crypto";
 import {
+  attemptEstimatesOf,
   attemptMeasuresOf,
   type AttemptMeasures,
   MAX_ROW_ATTEMPTS,
@@ -24,6 +25,7 @@ import {
   type RouteAttempt,
   type ServingEntry,
   type StackTrace,
+  withDeliveredImages,
 } from "@gray/request-index";
 import { providerRefOf, r2ContentStore } from "./content.ts";
 import type { ContentBucket } from "./outbound.ts";
@@ -294,6 +296,18 @@ export interface AttemptRecord {
    * row's alone (`routeAttempts`); absent off the lane, whose evidence says it.
    */
   readonly providerFailure?: boolean;
+  /**
+   * r25 (docs/live-speed.md): the images the served attempt of an image API delivered, as its answer's checks counted
+   * them (media-answer.ts `MediaRead.deliveredImages`), set once its client has the answer (apis/answer.ts `answer`),
+   * never through its release. The index row's alone (`routeAttempts`); absent on every other attempt.
+   */
+  readonly deliveredImages?: number;
+  /**
+   * Its route's estimate as the ranking that chose it read it (r29, routes.ts `estimateOf`), copied as the attempt opened:
+   * the index row's alone, on a buffered text attempt (`routeAttempts`). Apart from `measures`, which a refusal served
+   * later replaces, so nothing after the ranking changes it.
+   */
+  readonly rankedEstimate?: RecordedEstimate;
 }
 
 /**
@@ -302,15 +316,16 @@ export interface AttemptRecord {
  * and what routing samples are one measurement. How it counted for its route (`released`, as released): a success (a
  * free delivery and an answer Gray failed though its upstream gave it as its own API allows among them), a supplier's
  * failure (`rate_limited` apart, which response success leaves out), none when not counted; whether it was a streaming
- * attempt (its rank key's mode); its own time to first token (`measure[1]`, none when null); its latency (`measure[0]`);
- * and, when the answer was `charged`, its output tokens (`measure[2]`, 0 included). Past their bounds, or a first token
- * after the end, none of the five (@gray/request-index `attemptMeasuresOf`). The server's is inference.rs
- * `attempt_measures`.
+ * attempt (its upstream's form, not its rank key's: a buffered request whose upstream streamed is one); its own time
+ * to first token (`measure[1]`, none when null); its latency (`measure[0]`); when the answer was `charged`, its output
+ * tokens (`measure[2]`, 0 included); and whether it was in its session (`measure[4]`, none for a four-member measure),
+ * which says what its rate limit counts as. Past their bounds, or a first token after the end, none of them
+ * (@gray/request-index `attemptMeasuresOf`). The server's is inference.rs `attempt_measures`, which keeps no session.
  */
 export function attemptMeasures(released: EndpointOutcome, measure: OutcomeMeasure, charged: boolean, streamed: boolean): AttemptMeasures {
-  const [latencyMs, ttftMs, outputTokens] = measure;
+  const [latencyMs, ttftMs, outputTokens, , inSession] = measure;
   const supplierOutcome = released.kind === "success" ? "success" : released.kind === "not_counted" ? undefined : released.reason === "rate_limited" ? "rate_limited" : "failure";
-  return attemptMeasuresOf({ supplierOutcome, streamed, ttftMs, durationMs: latencyMs, outputTokens: charged ? outputTokens : undefined });
+  return attemptMeasuresOf({ supplierOutcome, streamed, ttftMs, durationMs: latencyMs, outputTokens: charged ? outputTokens : undefined, inSession: inSession === undefined ? undefined : inSession === 1 });
 }
 
 /** The answer-side failures of a translation (@gray/translation): the upstream's answer was whole, Gray's translation of it was not. */
@@ -866,8 +881,10 @@ export function routeActivity(r: Pick<RequestRecord, "attempts" | "model" | "pro
  * `routeActivity` keys it, the same attempts left out (what the server records `rejected`, a recovery probe never
  * dispatched, one without a model or a protocol), whether it served the answer, the class of its failure, its two
  * answer checks (null where not counted), its measures (r15, docs/live-speed.md: its record's `measures`, absent
- * where it has none) and, on the confidential entry, whether it failed on its provider's answer (`providerFailure`);
- * past MAX_ROW_ATTEMPTS the latest. The server derives the same list (request_log/record.rs), without the last.
+ * where it has none), on the confidential entry whether it failed on its provider's answer (`providerFailure`) and, on
+ * the served attempt of an image API, the images it delivered (r25, `deliveredImages`), and on a buffered text attempt
+ * its route's estimate as its ranking read it (r29); past MAX_ROW_ATTEMPTS the latest. The server derives the same list
+ * (request_log/record.rs), without the last three.
  */
 export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "protocol" | "upstreamProtocol">): RouteAttempt[] {
   const out: RouteAttempt[] = [];
@@ -887,6 +904,10 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       outputCheck: a.outputCheck ?? null,
       ...a.measures,
       ...(a.providerFailure === undefined ? {} : { providerFailure: a.providerFailure }),
+      // r25: the images it delivered, where the count holds (@gray/request-index `deliveredImagesOf`).
+      ...withDeliveredImages({ protocol, served: a.outcome === "success", deliveredImages: a.deliveredImages }),
+      // r29: a buffered text attempt's route estimate as its ranking read it; nothing else of the ranking.
+      ...attemptEstimatesOf(protocol, a.measures?.streamed, { estimatedTtftP50Ms: a.rankedEstimate?.ttftP50Ms, estimatedOutputTps: a.rankedEstimate?.outputTps }),
     });
   }
   return out.slice(-MAX_ROW_ATTEMPTS);

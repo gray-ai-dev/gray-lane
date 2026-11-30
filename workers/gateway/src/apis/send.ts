@@ -118,7 +118,10 @@ export async function send(run: ApiRunCore, attempt: Attempt, deadline: number):
       run.laneReceiptId ??= newLaneReceiptId();
       run.laneForwardedDraft = attempt.laneDraft ?? null;
     });
-    const response = await run.outbound.fetch(entry.fetch)(record.url, { method: "POST", headers, body: stream, signal: attempt.controller.signal, redirect: "manual" }, () => (started = true));
+    const response = await run.outbound.fetch(entry.fetch)(record.url, { method: "POST", headers, body: stream, signal: attempt.controller.signal, redirect: "manual" }, () => {
+      started = true;
+      attempt.sentAtMs = run.deps.clock();
+    });
     if (response.status >= 200 && response.status <= 299) return { kind: "answered", response };
     return { kind: "status", response };
   } catch {

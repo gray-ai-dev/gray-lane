@@ -23,7 +23,7 @@ import { ToolCallNames } from "../sinks.ts";
 import { AnswerIds, TOOL_ID_CODES, ToolIdFailure, releasesAny, clientBytes as toolIdClientBytes, upstreamValue } from "../tool-ids.ts";
 import { UPSTREAM_BODY_CHUNK_BYTES } from "../upstream.ts";
 import { type AnswerRun, answerFailed, defect, errorAnswer, recordCharged, streamFailure } from "./answer.ts";
-import { cutByDeadline, providerRef } from "./attempt-pure.ts";
+import { contentObserved, cutByDeadline, providerRef, upstreamEnded } from "./attempt-pure.ts";
 import { capacityError } from "./errors.ts";
 import { PEER_END_WAIT_MS, peerBillingMeta } from "./peer-end.ts";
 import { bufferedEnd, grayAfterCheck, outputLimit, refusedOf, unreported } from "./settle-pure.ts";
@@ -53,8 +53,9 @@ export function buffered(run: BufferedAnswerRun, a: Answering, attempt: Attempt,
   if (laneCodexBuffered(run, attempt)) return codexAnswer(run, a, attempt, response, deadline, d);
   // Its upstream answers buffered: a success with output and no time to first token is an estimation point (r24). A
   // Codex route's upstream streams whatever its client asked (D129), read to its terminal event here (`codexAnswer`) or
-  // at the stack VM behind a peer attempt: never a buffered read.
-  if (!laneCodexRoute(run, attempt.route.record)) attempt.bufferedRead = true;
+  // at the stack VM behind a peer attempt: never a buffered read, and a stack VM's form is its report's to say
+  // (`peerStreamTiming`).
+  if (!laneCodexRoute(run, attempt.route.record)) attempt.upstreamTransfer = "buffered";
   return run.facts.translation === null ? nativeAnswer(run, a, attempt, response, deadline, d) : translatedAnswer(run, a, attempt, response, deadline, d);
 }
 
@@ -622,6 +623,10 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
  */
 export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt: Attempt, response: Response, deadline: number, d: Dispatcher): Promise<BufferedResult> {
   const { cfg, clock } = run.deps;
+  // Its upstream streams: the attempt is measured as a stream (docs/live-speed.md "The upstream's form"), its first
+  // content and its end as the read observes them, whatever the customer asked for. Its answer, its charge and its
+  // rank key stay the buffered request's.
+  attempt.upstreamTransfer = "streamed";
   const route = attempt.route;
   const upstream = a.protocol;
   let handed: Response | null = null;
@@ -662,6 +667,8 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
     heldLimit,
     inspector,
     billing,
+    onContentObserved: (at) => contentObserved(attempt, at),
+    onUpstreamEnd: (at) => upstreamEnded(attempt, at),
   });
   switch (read.kind) {
     case "left": {

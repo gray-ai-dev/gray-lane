@@ -11,7 +11,7 @@ import { otherShard, releasePermit, releaseRetry, reserveRetry, shardFor } from 
 import { NO_ISSUER, settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
 import { rankKey, shardRestView } from "../rests.ts";
-import { orderedOf, rankDetailed, rankedWith, rankKeyOf, rankUtility, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound, type Route } from "../routes.ts";
+import { noteEstimates, orderedOf, rankDetailed, rankedWith, rankKeyOf, rankUtility, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound, type Route } from "../routes.ts";
 import type { GatewaySnapshot } from "../snapshot.ts";
 import type { HeadPermit, ApiRunCore } from "./state.ts";
 import { endpoints, wait } from "./io.ts";
@@ -97,11 +97,11 @@ export async function otherOperator(
       const rests = await shardRestView(run.deps.shardRests, remaining, run.stream, clock(), cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
       const rankedAt = clock();
       const ask = run.utilityAsk;
-      const ranking =
-        ask === null
-          ? { ok: true as const, ...(await rankDetailed(snapshot, remaining, run.requestKey!, rankedAt, rests, run.stream, true, run.rankRegionOf)) }
-          : await rankUtility(snapshot, remaining, utilityRoutesOf(snapshot, remaining, rankedAt, run.stream, run.rankRegionOf), ask, run.requestKey!, rankedAt, rests, run.stream, true, run.rankRegionOf);
+      const u = ask === null ? null : utilityRoutesOf(snapshot, remaining, rankedAt, run.stream, run.rankRegionOf);
+      const ranking = u === null || ask === null ? { ok: true as const, ...(await rankDetailed(snapshot, remaining, run.requestKey!, rankedAt, rests, run.stream, true, run.rankRegionOf)) } : await rankUtility(snapshot, remaining, u, ask, run.requestKey!, rankedAt, rests, run.stream, true, run.rankRegionOf);
       run.rankedRead = rankedWith(snapshot, rankedAt);
+      // The failover's own estimates of the routes it ranks (inference.ts `rerank`, r29).
+      noteEstimates(run.estimates, remaining, u, run.stream, run.rankRegionOf);
       if (!ranking.ok) {
         // The formula excluded every route left: none is a candidate of this request any more.
         for (const r of remaining) d.tried.passed.add(r.record.endpointId);

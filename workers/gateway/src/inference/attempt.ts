@@ -23,7 +23,7 @@ import { TOOL_ID_CODES, toolIdIsolate } from "../tool-ids.ts";
 import { AttemptEvidence, type FailedEnd, wantsJson } from "../traffic-evidence.ts";
 import { hostOf, laneProviderFailure, laneRouteFilesNoRest, permitKey, provesImageOutput, relayOf } from "./attempt-pure.ts";
 import { type LaneAttemptRun, laneCodexRoute, laneStoreOffRoute, reportLaneNotSent, reportLanePick } from "./lane-attempt.ts";
-import { peerAttemptChecks } from "./peer-end.ts";
+import { peerAttemptChecks, peerStreamTiming } from "./peer-end.ts";
 import { estimationPoint } from "./settle-pure.ts";
 import { rankRegion } from "./stack-routes.ts";
 import { rankingFeedAt } from "./state.ts";
@@ -54,9 +54,15 @@ export interface AttemptRun extends ToolCallIdsRun, LaneAttemptRun {
 export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointOutcome, upstreamMayStillWork: boolean, code: string | null, facts: ReleaseFacts & { readonly defer?: boolean; readonly errorBody?: Uint8Array; readonly rejected?: boolean; readonly answered?: boolean; readonly failure?: AttemptFailure } = {}): void {
   if (attempt.ended) return;
   attempt.ended = true;
-  // A buffered attempt ends when its body's read ended, before its settlement (r24): its measure's latency and its
-  // record's duration leave the charge's round trip out, as a stream's first token never waited for it.
-  const endedAt = attempt.readEndMs ?? run.deps.clock();
+  // A stack VM's report of the stream it read for a buffered hop is the attempt's own timing from here, before its end
+  // is taken and either record is built (peer-end.ts).
+  peerStreamTiming(attempt, run.facts.stream === true);
+  // An attempt ends when its answer's read ended, before its settlement: a buffered one's body (r24), a stream's upstream
+  // end (relay.ts `onUpstreamEnd`). Its measure's latency and its record's duration leave the charge's round trip out,
+  // as its first token never waited for it. One that failed or was left before then ends now. Either end is never before
+  // its first content (as `upstreamEnded`): a clock that stepped back since must not leave its time to first token past
+  // its end, a stack hop's body read on the entry's clock after a first content its VM reported included.
+  const endedAt = Math.max(attempt.readEndMs ?? run.deps.clock(), attempt.startedAt + (attempt.ttftMs ?? 0));
   if (run.admitting.current === attempt) run.admitting.current = null;
   const record = attempt.route.record;
   const answered = facts.answered === true;
@@ -105,7 +111,8 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   const recordAt = run.log.attempts.length;
   if (attempt.peer !== undefined) run.log.peerEnded.set(recordAt, { attempt, ended, code, rejected });
   run.log.attemptAt.set(permitKey(attempt.permit), recordAt);
-  run.log.inSessionAt.set(permitKey(attempt.permit), attempt.inSession);
+  const streamed = upstreamStreamed(run, attempt);
+  run.log.measuredAs.set(permitKey(attempt.permit), { inSession: attempt.inSession, streamed });
   run.log.attempts.push({
     endpointId: record.endpointId,
     operator: record.operator,
@@ -141,6 +148,8 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     // The lane's every attempt says whether it failed on its provider's answer (`laneFailures`): false where nothing
     // said so, which tells gray-jobs this entry sends it (2026-11-23).
     ...(run.lane === null ? {} : { providerFailure: attempt.providerFailure === true }),
+    // Its route's estimate as its ranking read it (r29), apart from the measures a held refusal replaces.
+    ...(attempt.estimate === undefined ? {} : { rankedEstimate: attempt.estimate }),
   });
   // F2 D9/D111: every pick the TEE made is reported. A lane attempt whose fetch took the body is
   // reported as what the vendor did with it; one that ended before the body was taken (connect,
@@ -169,8 +178,8 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     // when it opened (`inSession`); a rate limit outside a session counts against no availability.
     attempt.inSession ? 1 : 0,
   ];
-  // Its record's route attempt carries the same measures (r15, docs/live-speed.md), in its rank key's mode.
-  run.log.attempts[recordAt] = { ...run.log.attempts[recordAt]!, measures: attemptMeasures(released, measure, charged, run.facts.stream === true) };
+  // Its record's route attempt carries the same measures (r15, docs/live-speed.md), in its upstream's form.
+  run.log.attempts[recordAt] = { ...run.log.attempts[recordAt]!, measures: attemptMeasures(released, measure, charged, streamed) };
   const est = estimationPoint(attempt, charged);
   const release: ReleaseFacts = {
     ...rest,
@@ -191,6 +200,16 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     return;
   }
   run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, attempt.permit, released, unobserved, release));
+}
+
+/**
+ * Whether `attempt` is measured as a stream (docs/live-speed.md "The upstream's form"): its upstream's form where it is
+ * established (`Attempt.upstreamTransfer`: a buffered Codex request's stream, a buffered read, a stack VM's report),
+ * else the request's own. Its route attempt's `streamed` and the generation statistics read it; the rank key, the
+ * breaker, rests, billing and the request's record keep the request's form.
+ */
+function upstreamStreamed(run: AttemptRun, attempt: Attempt): boolean {
+  return attempt.upstreamTransfer === undefined ? run.facts.stream === true : attempt.upstreamTransfer === "streamed";
 }
 
 /**
@@ -645,8 +664,10 @@ export function settleHeld(run: AttemptRun, served: boolean): void {
   if (at !== undefined) run.log.attempts[at] = { ...run.log.attempts[at]!, failure: failure.reason, ...code };
   // Its sample's measures: the refusing attempt's latency, no first token, no tokens, the failure it counts as
   // (`refusal_served_later`); its record's route attempt takes them (r15, docs/live-speed.md).
-  const measure: OutcomeMeasure = [at === undefined ? 0 : run.log.attempts[at]!.durationMs, null, 0, later.failure, run.log.inSessionAt.get(key) === true ? 1 : 0];
-  if (at !== undefined) run.log.attempts[at] = { ...run.log.attempts[at]!, measures: attemptMeasures(failure, measure, false, run.facts.stream === true) };
+  // It is counted in the mode its attempt was measured in (`upstreamStreamed`).
+  const measuredAs = run.log.measuredAs.get(key);
+  const measure: OutcomeMeasure = [at === undefined ? 0 : run.log.attempts[at]!.durationMs, null, 0, later.failure, measuredAs?.inSession === true ? 1 : 0];
+  if (at !== undefined) run.log.attempts[at] = { ...run.log.attempts[at]!, measures: attemptMeasures(failure, measure, false, measuredAs?.streamed ?? run.facts.stream === true) };
   const deferred = run.admitting.deferred.get(key);
   if (deferred !== undefined) {
     run.admitting.deferred.delete(key);

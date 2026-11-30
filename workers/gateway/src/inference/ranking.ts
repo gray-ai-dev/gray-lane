@@ -12,7 +12,7 @@ import { isolateSessions, planPreference, tierAdmitted, utilityRefusal } from ".
 import { laneSafeLog } from "../lane/hooks.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
 import { REST_EGRESS_REGION, recoveryRefusal, shardRestView } from "../rests.ts";
-import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, orderedOf, passesConstraints, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf } from "../routes.ts";
+import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, routeServes } from "../snapshot.ts";
 import { agentThinking, opencodeAgent } from "../traffic-evidence.ts";
@@ -90,6 +90,8 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const stream = run.facts.stream === true;
   const policy = snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY;
   const utilityRoutes = utilityRoutesOf(snapshot, routes, rankedAt, stream, run.rankRegionOf, feedAt);
+  // What this ranking reads of each route's estimate, which a buffered attempt it chooses records (r29).
+  noteEstimates(run.routing.estimates, routes, utilityRoutes, stream, run.rankRegionOf);
   if (!utilityRoutes.feedAvailable && run.routing.checksUnapplied === null && asksFeedChecks(run.routing.routingParams, true)) checksUnapplied(run, snapshot, feedAt);
   // The session's live record in the isolate's store (docs/utility-routing.md "Sessions"), and its provider's route
   // as this request sees it: a candidate of the model at all, through the customer's filters, its circuit, its rest,

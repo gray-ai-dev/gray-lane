@@ -155,10 +155,10 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // route reads"): a gray-gateway of a release before `routingViews` throws, the provider read answers 503
   // routing_unavailable, and the operator's route health answers without the routing members.
   "setupCatalog.routingViews": "console/test/workerd/routes.test.ts > a gateway of a release before routingViews: the provider read answers 503 routing_unavailable",
-  // The console's performance reads show each buffered text route's current estimate (r24, docs/live-speed.md "The
-  // performance reads"): a gray-gateway of a release before `routeEstimates` throws, and both reads answer measured
-  // figures only.
-  "setupCatalog.routeEstimates": "console/test/workerd/performance.test.ts > a gateway of a release before routeEstimates: both reads answer measured figures only",
+  // The console's provider read shows each text route's current estimate (r24; since r29 its diagnostic alone,
+  // docs/live-speed.md "The performance reads"): a gray-gateway of a release before `routeEstimates` throws, the
+  // diagnostic is null, and every windowed figure stands on the recorded hours.
+  "setupCatalog.routeEstimates": "console/test/workerd/performance.test.ts > a gateway of a release before routeEstimates leaves the provider's diagnostic none, and every windowed figure stands",
   // A relay's VM reports its debug shares (docs/design/relay-debug-sharing.md section 7): a gray-console of a release before
   // `debugShares` throws, the bridge answers unavailable, and the VM sends the shares again with its next poll.
   "laneStackConfig.debugShares": "lane-bridge/test/workerd/stack-health.test.ts > a console of a release before debugShares answers that it has no such method: unavailable, and the VM sends the shares again",

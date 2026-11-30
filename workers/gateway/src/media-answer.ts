@@ -9,6 +9,7 @@ import {
   type MediaRoute,
   audioContentType,
   checkMetered,
+  delivered,
   embeddingShape,
   embeddingsAnswer,
   entryImagesBilled,
@@ -77,7 +78,16 @@ export interface MediaAnswerInput {
 
 /** How reading an answer ended. */
 export type MediaRead =
-  | { readonly kind: "complete"; readonly billed: Billed }
+  | {
+      readonly kind: "complete";
+      readonly billed: Billed;
+      /**
+       * An images answer's (r25, docs/live-speed.md): the images it delivered as its checks counted them, a buffered
+       * answer's `data` entries (@gray/media `delivered`) or a stream's completed events, whatever the route is priced
+       * by and whether usage came. Absent on every other API.
+       */
+      readonly deliveredImages?: number;
+    }
   | {
       readonly kind: "failed";
       readonly error: ApiError;
@@ -523,13 +533,16 @@ export class JsonPassAnswer extends Relay {
   private readonly projection: KeepProjection;
   private readonly scan: StrictJsonScan;
   private readonly judge: (projection: Json) => Billed;
+  private readonly count: ((projection: Json) => number | undefined) | undefined;
   private readonly sent = { at: 0 };
 
-  constructor(o: MediaAnswerInput, rule: KeepRule, judge: (projection: Json) => Billed, spillBytes: number = SPILL_BYTES) {
+  /** `count`: the images the answer delivered, read once `judge` passed it (`MediaRead.deliveredImages`). */
+  constructor(o: MediaAnswerInput, rule: KeepRule, judge: (projection: Json) => Billed, spillBytes: number = SPILL_BYTES, count?: (projection: Json) => number | undefined) {
     super(o);
     this.projection = new KeepProjection(rule);
     this.scan = new StrictJsonScan(this.projection, { spillBytes });
     this.judge = judge;
+    this.count = count;
   }
 
   private weight(): number {
@@ -604,7 +617,8 @@ export class JsonPassAnswer extends Relay {
       return this.failed(new ApiError(502, "invalid_upstream_json"), "invalid_upstream_json", "the answer is not strict JSON", "invalid_response", false);
     }
     try {
-      return { kind: "complete", billed: this.judge(this.projection.root as Json) };
+      const root = this.projection.root as Json;
+      return wholeRead(this.judge(root), this.count?.(root));
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       return this.failed(error, error.code === "billing_usage_invalid" ? "upstream_usage_invalid" : error.code, `the answer failed its checks (${error.code})`, "invalid_response", false);
@@ -747,7 +761,10 @@ export function answerReader(o: MediaAnswerInput): MediaAnswer {
     case "open_ai_image_generations":
     case "open_ai_image_edits":
       if (o.api.stream) return imageEvents(o);
-      return new JsonPassAnswer(o, ENTRY_IMAGES, (projection) => asPriced(o, entryImagesBilled(o.api, projection, billsUnits(o))));
+      return new JsonPassAnswer(o, ENTRY_IMAGES, (projection) => asPriced(o, entryImagesBilled(o.api, projection, billsUnits(o))), SPILL_BYTES, (projection) => {
+        const images = delivered(projection);
+        return images === undefined ? undefined : Number(images);
+      });
     default:
       // No other API is the entry's to serve (lane/standard-api.ts `entryStandardApi`).
       throw new ApiError(500, "internal_error");
@@ -775,6 +792,7 @@ function imageEvents(o: MediaAnswerInput): SsePassAnswer {
       return true;
     },
     () => asPriced(o, entryImagesStreamBilled(o.api, completed, billsUnits(o))),
+    () => completed.length,
   );
 }
 
@@ -842,6 +860,7 @@ const SSE_DONE = [0x5b, 0x44, 0x4f, 0x4e, 0x45, 0x5d];
 export class SsePassAnswer extends Relay {
   private readonly event: (type: string, data: Json) => boolean;
   private readonly billed: () => Billed;
+  private readonly count: (() => number | undefined) | undefined;
   private readonly sent = { at: 0 };
   // The line being read: whether a byte of it came, the field it names, and what its value is read as.
   private lineStart = true;
@@ -862,10 +881,12 @@ export class SsePassAnswer extends Relay {
   /** Where the event currently being read starts, held until its blank line passes `endEvent`. */
   private eventStart: number | null = null;
 
-  constructor(o: MediaAnswerInput, event: (type: string, data: Json) => boolean, billed: () => Billed) {
+  /** `count`: the images the stream delivered, read once `billed` passed it (`MediaRead.deliveredImages`). */
+  constructor(o: MediaAnswerInput, event: (type: string, data: Json) => boolean, billed: () => Billed, count?: () => number | undefined) {
     super(o);
     this.event = event;
     this.billed = billed;
+    this.count = count;
   }
 
   private weight(): number {
@@ -1076,7 +1097,7 @@ export class SsePassAnswer extends Relay {
       return this.failed(new ApiError(502, "invalid_upstream_response"), "invalid_upstream_response", "the stream ended mid-event", "invalid_response", false);
     }
     try {
-      return { kind: "complete", billed: this.billed() };
+      return wholeRead(this.billed(), this.count?.());
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       return this.failed(error, error.code === "billing_usage_invalid" ? "upstream_usage_invalid" : error.code, `the stream failed its checks (${error.code})`, "invalid_response", false);
@@ -1086,6 +1107,11 @@ export class SsePassAnswer extends Relay {
   deliver(): Promise<MediaDelivery> {
     return this.finish(new Headers({ "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no" }));
   }
+}
+
+/** A read that ended whole: what it is billed by, and the images it delivered when it counts them. */
+function wholeRead(billed: Billed, deliveredImages: number | undefined): MediaRead {
+  return deliveredImages === undefined ? { kind: "complete", billed } : { kind: "complete", billed, deliveredImages };
 }
 
 export function join(chunks: readonly Uint8Array[]): Uint8Array {

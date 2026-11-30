@@ -41,6 +41,23 @@ export function cutByDeadline(attempt: Attempt): void {
   if (attempt.evidence !== undefined) attempt.evidence.deadlineCut = true;
 }
 
+/**
+ * The attempt's upstream stream showed its first content at `at` (relay.ts `onContentObserved`, lane/codex.ts for a
+ * buffered Codex request): its own time to first token, once, never past its upstream's end when that end was read
+ * first (content in the tail, or a stream primed to its end and read again).
+ */
+export function contentObserved(attempt: Attempt, at: number): void {
+  attempt.ttftMs ??= Math.max(0, (attempt.readEndMs ?? at) - attempt.startedAt);
+}
+
+/**
+ * The attempt's upstream stream ended at `at`, as its reader first read the end (relay.ts `onUpstreamEnd`, lane/codex.ts):
+ * its end for its measure and its record (`readEndMs`), before its settlement, never before its first content.
+ */
+export function upstreamEnded(attempt: Attempt, at: number): void {
+  attempt.readEndMs = Math.max(at, attempt.startedAt + (attempt.ttftMs ?? 0));
+}
+
 /** The vendor a lane relay's scheduler is asked for: chatgpt.com's Codex backend is its own pool (`laneAttempt`). */
 export function laneVendor(vendor: OfficialVendor): LaneStackVendor {
   return vendor === "chatgpt" ? "chatgpt_codex" : vendor;

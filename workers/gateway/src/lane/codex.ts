@@ -1,5 +1,5 @@
 import { asStr, get, type Json } from "@gray/json";
-import { type CanonicalEvent, ProtocolError, ProtocolStreamDecoder, SseFrames, type StreamBillingObserver, jsonHeapBytes, jsonValueBytes, keepAlive, sseData } from "@gray/protocol";
+import { type CanonicalEvent, ProtocolError, ProtocolStreamDecoder, SseFrames, type StreamBillingObserver, carriesContent, jsonHeapBytes, jsonValueBytes, keepAlive, sseData } from "@gray/protocol";
 import { wholeAnswerWeight } from "../answer.ts";
 import type { ClientPresence } from "../client.ts";
 import type { StreamInspector } from "../gate.ts";
@@ -35,6 +35,10 @@ import type { AnswerShare, Retained } from "../retained.ts";
  * A stream that ends without a terminal event is `upstream_stream_incomplete` (`upstream_stream_empty`
  * when nothing came), a transport failure before the commit: nothing reached the client and nothing is
  * charged, as for any stream (relay.ts `Uncommitted`).
+ *
+ * The upstream streamed, so the attempt is timed as a streamed one (docs/live-speed.md): the read tells
+ * its caller when it read the first content and the stream's end (`onContentObserved`, `onUpstreamEnd`),
+ * as the stream relay tells a stream's, whatever the client asked for.
  */
 
 /** The answer a buffered Codex request gets: the terminal event's `response`, as read and as its bytes. */
@@ -85,6 +89,20 @@ export interface CompletedInput {
    * is empty (P4-2). The caller reads it with the usage (`finish`), as a stream's is read.
    */
   readonly billing?: Pick<StreamBillingObserver, "observe">;
+  /**
+   * The answer's first content was read (`atMs`), once: by the relay's own rule (@gray/protocol `carriesContent`: text,
+   * refusal or reasoning that is not all white space, a function call's name or argument characters, a completed tool
+   * call), in a frame or in the tail decoded at the end of the stream, before the answer is held or delivered. Never
+   * inferred from the terminal event's object. `atMs` is when it was read, the upstream's end for content decoded at
+   * the end of the stream (relay.ts `onContentObserved`): never past that end.
+   */
+  readonly onContentObserved?: (atMs: number) => void;
+  /**
+   * The upstream's stream ended (`atMs`: when the reader first read the end, before the tail is decoded), once, whether
+   * the read then completes or fails on its tail; never for a read cut, silent or past its deadline before it (relay.ts
+   * `onUpstreamEnd`, `UpstreamReader.onEnd`).
+   */
+  readonly onUpstreamEnd?: (atMs: number) => void;
 }
 
 /** The terminal events of a Responses stream, each carrying the whole response object. */
@@ -136,11 +154,13 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
     return failed("route_fault", "upstream_stream_type", "the upstream answered a stream request with another content type", false);
   }
   if (upstream === null) return failed("transport", "upstream_stream_empty", "no body", false);
+  if (input.onUpstreamEnd !== undefined) upstream.onEnd(input.onUpstreamEnd);
   const frameLimit = Math.min(input.frameLimit ?? limit, limit);
   const frames = new SseFrames();
   const decoder = new ProtocolStreamDecoder("open_ai_responses");
   let terminal: { readonly response: Json; readonly bytes: Uint8Array; readonly weight: number } | null = null;
   const inspector = input.inspector;
+  let contentObserved = false;
   /** What the read holds, weighed as a stream is (`streamWeight`), with the terminal event's bytes and parse. */
   const weighed = (): PrimeGray | null => {
     const kept = terminal?.weight ?? 0;
@@ -163,6 +183,11 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
   /** One frame's events: null to read on, or how the read ends. */
   const take = (events: readonly CanonicalEvent[], frame: Uint8Array): CompletedEnd | null => {
     if (keepAlive(events)) return null;
+    // Observed as it is read, before anything holds or delivers the answer (relay.ts `observeContent`).
+    if (!contentObserved && carriesContent(events)) {
+      contentObserved = true;
+      input.onContentObserved?.(upstream.endedAt ?? clock());
+    }
     // Heard for the answer checks alone; its verdict is not this read's, and nor is a failure of its own: it is heard no
     // more, what it keeps is still weighed, and the caller is told (`inspectorFailed`).
     if (!fed.failed) {

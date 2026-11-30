@@ -225,15 +225,16 @@ export const image: DurationSeries<"image", "msPerImage"> = durationSeries("imag
 });
 
 /**
- * Video: a completed job's ms from its submission to its first observed completion (`msPerCompletedJob`), 0 for one
- * completed as it was submitted; a completion before its submission is a RangeError. Each point counts: the producer
- * gives one per job.
+ * Video: the completed jobs' ms from their submission to their first observed completion over the seconds of video
+ * they made (`msPerVideoSecond`), 0 ms for one completed as it was submitted; a completion before its submission, or
+ * seconds that are not a whole number of at least 1, is a RangeError. Each point counts: the producer gives one per job.
  */
-export const video: DurationSeries<"video", "msPerCompletedJob"> = durationSeries("video", "msPerCompletedJob", (m) => {
+export const video: DurationSeries<"video", "msPerVideoSecond"> = durationSeries("video", "msPerVideoSecond", (m) => {
   const submitted = measured(m.submittedAtMs, "a submission time");
   const completed = measured(m.completedObservedAtMs, "a completion time");
   if (completed < submitted) throw new RangeError(`a job completes after its submission: ${submitted} to ${completed}`);
-  return [completed - submitted, 1];
+  if (!Number.isSafeInteger(m.videoSeconds) || m.videoSeconds < 1) throw new RangeError(`video seconds are a whole number of at least 1: ${m.videoSeconds}`);
+  return [completed - submitted, m.videoSeconds];
 });
 
 /** Embeddings: each call's ms (`msPerCall`), one unit a call however many vectors it returned. */

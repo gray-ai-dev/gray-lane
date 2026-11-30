@@ -272,8 +272,9 @@ export interface RouteAttempt {
    * r15 (docs/live-speed.md): the attempt's measures, each its ranking sample's (the gateway's `OutcomeMeasure`, the
    * server's `Observation`) and each absent when it has none, so an attempt of a gateway before them and one without
    * them are alike: how it counted for its route (`SUPPLIER_OUTCOMES`; absent: not counted), whether it was a streaming
-   * attempt (its rank key's mode, the request's), its own time to first token (a stream's first content since the
-   * attempt started), how long it took from its start to its end (a stream's: the answer's end), and the output tokens it
+   * attempt (its upstream's form, not its rank key's: a buffered request whose upstream streamed is one), its own time
+   * to first token (a stream's first content since the attempt started), how long it took from its start to its end (a
+   * stream's: the answer's end), and the output tokens it
    * was charged, reasoning included (absent when it was not charged). Within `ATTEMPT_MEASURE_MAX_MS` and `ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS`,
    * the time to first token no later than the end (`attemptMeasuresHold`), or none of the five.
    */
@@ -283,12 +284,78 @@ export interface RouteAttempt {
   readonly durationMs?: number;
   readonly outputTokens?: number;
   /**
+   * Whether the attempt was in its session (docs/utility-routing.md "The long record"): its route was the session's
+   * established provider when it opened, the fifth member of the measure its release gives its endpoint shard (false for
+   * a recovery probe's or trial's permit, which its root counts outside every session). What a `rate_limited` outcome
+   * counts as, by @gray/perf-metrics `availabilityOutcome`: a failure in session, nothing outside. One of the measures,
+   * dropped with them; absent from a gateway's attempt before it, and then outside every session.
+   */
+  readonly inSession?: boolean;
+  /**
    * The confidential entry's (2026-11-23, docs/design/one-address.md "Provider defects at the entry"): whether the
    * attempt failed on its provider's answer, true exactly where a gateway that keeps traffic evidence notes
    * `provider_failure` for it, false on the entry's every other attempt. gray-jobs writes that evidence from it. Absent
    * from a row of the API Worker, which sends the evidence itself, and from one of an entry, or through a bridge, before it.
    */
   readonly providerFailure?: boolean;
+  /**
+   * r25 (docs/live-speed.md): the complete images an image attempt delivered, a whole number from 1 to
+   * `ATTEMPT_DELIVERED_IMAGES_MAX`, only on the image APIs (`open_ai_image_generations`, `open_ai_image_edits`) and only
+   * on the attempt that served once its answer was delivered. Its own member, like `providerFailure`, not one of the
+   * five measures: a count out of range is left out alone. Absent from every other attempt and from a row of a gateway
+   * before it.
+   */
+  readonly deliveredImages?: number;
+  /**
+   * r29 (docs/live-speed.md "The estimate on the record"): a buffered text attempt's route estimate as routing had it when
+   * the request was ranked, the TTFT p50 in whole ms (at least 1) and the output rate in tok/s to one decimal (at least
+   * 0.1), each absent where routing had none (@gray/perf-metrics `recordedEstimate`). Only on an attempt of a text API
+   * whose upstream answered buffered (`streamed` false), each on its own (`attemptEstimatesOf`); gray-jobs adds them to
+   * the attempt's hour. The only route numbers an entry adds to an attempt for them; absent from a gateway before them.
+   */
+  readonly estimatedTtftP50Ms?: number;
+  readonly estimatedOutputTps?: number;
+}
+
+/** The most images an image attempt may say it delivered: the images API's largest `n` (@gray/media images.ts `MAX_N`). */
+export const ATTEMPT_DELIVERED_IMAGES_MAX = 10;
+
+/** The APIs whose served attempt says how many images it delivered (`RouteAttempt.deliveredImages`). */
+export const IMAGE_PROTOCOLS: readonly string[] = Object.freeze(["open_ai_image_generations", "open_ai_image_edits"]);
+
+/**
+ * An attempt's `deliveredImages` as a row keeps it (r25): a whole number from 1 to `ATTEMPT_DELIVERED_IMAGES_MAX` on a
+ * served attempt of an image API, else none. The gateway's projection, the lane's wire and gray-jobs' parse each keep
+ * the count by this, so a count that does not hold is left out alone, never the attempt, its measures or the list.
+ */
+export function deliveredImagesOf(a: { readonly protocol?: unknown; readonly served?: unknown; readonly deliveredImages?: unknown }): number | undefined {
+  const n = a.deliveredImages;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > ATTEMPT_DELIVERED_IMAGES_MAX) return undefined;
+  return a.served === true && IMAGE_PROTOCOLS.includes(a.protocol as string) ? n : undefined;
+}
+
+/** The text APIs (@gray/request-index/performance `performanceCategory`): an attempt of one is streamed or buffered text by its upstream's form. */
+export const TEXT_PROTOCOLS: ReadonlySet<string> = new Set(["open_ai_chat", "open_ai_responses", "anthropic_messages", "gemini", "system_one"]);
+
+/** The highest rate a recorded estimate may say, in tok/s. */
+export const ATTEMPT_ESTIMATE_MAX_TPS = 1_000_000;
+
+/** Whether `v` is a recorded TTFT estimate: a whole number of ms from 1 to `ATTEMPT_MEASURE_MAX_MS`. */
+const recordedTtft = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= ATTEMPT_MEASURE_MAX_MS;
+/** Whether `v` is a recorded rate estimate: tok/s to one decimal, from 0.1 to `ATTEMPT_ESTIMATE_MAX_TPS`. */
+const recordedTps = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0.1 && v <= ATTEMPT_ESTIMATE_MAX_TPS && Math.round(v * 10) / 10 === v;
+
+/**
+ * The recorded estimates of an attempt of `protocol` whose upstream's form was `streamed` (its measures'), as a row keeps
+ * them (r29): only for a text API answered buffered, each when it is a recorded figure, anything else left out alone.
+ * The gateway's writers, the entry's wire and gray-jobs' parser all keep them by this.
+ */
+export function attemptEstimatesOf(protocol: string, streamed: boolean | undefined, o: { readonly estimatedTtftP50Ms?: unknown; readonly estimatedOutputTps?: unknown }): Pick<RouteAttempt, "estimatedTtftP50Ms" | "estimatedOutputTps"> {
+  if (streamed !== false || !TEXT_PROTOCOLS.has(protocol)) return {};
+  return {
+    ...(recordedTtft(o.estimatedTtftP50Ms) ? { estimatedTtftP50Ms: o.estimatedTtftP50Ms } : {}),
+    ...(recordedTps(o.estimatedOutputTps) ? { estimatedOutputTps: o.estimatedOutputTps } : {}),
+  };
 }
 
 /**
@@ -307,7 +374,8 @@ export const ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS = 10_000_000;
 
 /** The five measures of a `RouteAttempt`, by name: what a list keeps all of or none of. */
 export const ATTEMPT_MEASURES = ["supplierOutcome", "streamed", "ttftMs", "durationMs", "outputTokens"] as const satisfies readonly (keyof RouteAttempt)[];
-export type AttemptMeasures = Pick<RouteAttempt, (typeof ATTEMPT_MEASURES)[number]>;
+/** The five measures and whether the attempt was in its session (`inSession`), kept with them. */
+export type AttemptMeasures = Pick<RouteAttempt, (typeof ATTEMPT_MEASURES)[number] | "inSession">;
 
 /**
  * Whether an attempt's measures hold (the server's `RouteAttempt::measures_hold`): each a word of its kind, each time a
@@ -322,10 +390,14 @@ export function attemptMeasuresHold(m: { readonly [K in keyof AttemptMeasures]?:
   return m.ttftMs === undefined || m.durationMs === undefined || (m.ttftMs as number) <= (m.durationMs as number);
 }
 
-/** The measures of `o` that are there (a member null or absent is not), all of them when they hold, else none. */
+/**
+ * The measures of `o` that are there (a member null or absent is not), all of them when they hold, else none; with them
+ * `inSession` when it is a boolean (anything else leaves it out, never the measures).
+ */
 export function attemptMeasuresOf(o: { readonly [K in keyof AttemptMeasures]?: unknown }): AttemptMeasures {
   const present = Object.fromEntries(ATTEMPT_MEASURES.flatMap((k) => (o[k] === undefined || o[k] === null ? [] : [[k, o[k]]])));
-  return attemptMeasuresHold(present) ? (present as AttemptMeasures) : {};
+  if (!attemptMeasuresHold(present)) return {};
+  return typeof o.inSession === "boolean" ? { ...(present as AttemptMeasures), inSession: o.inSession } : (present as AttemptMeasures);
 }
 
 /** The most attempts one row carries, the latest kept, as `MAX_ROW_ROUTES`. */
@@ -418,7 +490,35 @@ export interface RequestIndexMessage {
    * showed nothing. Optional, so a consumer that does not read it still indexes the rows.
    */
   readonly evidence?: TrafficEvidenceWire;
+  /**
+   * r25: the video jobs the lane bridge saw complete (`VideoCompletion`), at most `MAX_MESSAGE_VIDEO_COMPLETIONS`, each
+   * added once to its route's video time per second by gray-jobs; a message of the bridge's job object carries one and
+   * no row (`rows: []`). Optional, so a consumer that does not read it still indexes the rows.
+   */
+  readonly videoCompletions?: readonly VideoCompletion[];
 }
+
+/**
+ * One video job the lane bridge saw complete (r25, docs/live-speed.md), from its job record
+ * (@gray/lane-wire video-jobs): its id (Gray's, `video_` and 32 hex), the record's tenant, the request's arrival where
+ * the record carries it (null otherwise; the population checks read it), the route that took the create (endpoint and
+ * model, the API `open_ai_videos`), when the create was sent (the record's `created_at_ms`, the entry's clock), when
+ * the bridge first saw the job complete (`completed_at_ms`, the job object's clock) and the whole seconds billed for it
+ * (`seconds_billed`, at least 1). No content and no customer id but the workspace's.
+ */
+export interface VideoCompletion {
+  readonly jobId: string;
+  readonly workspaceId: string;
+  readonly requestAtMs: number | null;
+  readonly endpointId: string;
+  readonly model: string;
+  readonly submittedAtMs: number;
+  readonly completedAtMs: number;
+  readonly videoSeconds: number;
+}
+
+/** The most video completions one message carries. */
+export const MAX_MESSAGE_VIDEO_COMPLETIONS = 64;
 
 /**
  * The format the gateway sends. A row's `routes` and `admitted` are optional fields of format 2, not a
@@ -729,20 +829,33 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
     if (toolCallCheck !== null && !isToolCallCheck(toolCallCheck)) throw new InvalidRow(`routeAttempts[${i}].toolCallCheck`, "must be a tool call check");
     const outputCheck = o.outputCheck ?? null;
     if (outputCheck !== null && !isOutputCheck(outputCheck)) throw new InvalidRow(`routeAttempts[${i}].outputCheck`, "must be an output check");
+    const protocol = column("text", `routeAttempts[${i}].protocol`, o.protocol) as string;
+    const measures = attemptMeasuresOf(o);
     return {
       endpointId: column("text", `routeAttempts[${i}].endpointId`, o.endpointId) as string,
       model: column("text", `routeAttempts[${i}].model`, o.model) as string,
-      protocol: column("text", `routeAttempts[${i}].protocol`, o.protocol) as string,
+      protocol,
       served: o.served,
       retryClass: retryClass as RetryClass | null,
       toolCallCheck,
       outputCheck,
-      // r15: the five measures, all or none; ones past their bounds are left out, never refusing the list.
-      ...attemptMeasuresOf(o),
+      // r15: the five measures, all or none, and whether the attempt was in its session; ones past their bounds are left
+      // out, never refusing the list.
+      ...measures,
       // The entry's provider failure (2026-11-23): a boolean, or left out, never refusing the list.
       ...(typeof o.providerFailure === "boolean" ? { providerFailure: o.providerFailure } : {}),
+      // r25: the images a served image attempt delivered, or left out alone.
+      ...withDeliveredImages(o),
+      // r29: a buffered text attempt's recorded estimates, each or neither, never refusing the list.
+      ...attemptEstimatesOf(protocol, measures.streamed, o),
     };
   });
+}
+
+/** `{ deliveredImages }` when `a` has a count that holds (`deliveredImagesOf`), else nothing. */
+export function withDeliveredImages(a: Parameters<typeof deliveredImagesOf>[0]): { readonly deliveredImages?: number } {
+  const n = deliveredImagesOf(a);
+  return n === undefined ? {} : { deliveredImages: n };
 }
 
 /**
@@ -763,7 +876,11 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   ttftMs: "ttft_ms",
   durationMs: "duration_ms",
   outputTokens: "output_tokens",
+  inSession: "in_session",
   providerFailure: "provider_failure",
+  deliveredImages: "delivered_images",
+  estimatedTtftP50Ms: "estimated_ttft_p50_ms",
+  estimatedOutputTps: "estimated_output_tps",
 });
 
 /**

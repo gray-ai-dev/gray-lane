@@ -72,6 +72,23 @@ export const LANE_BRIDGE_HEADER = Object.freeze({
   signature: "x-gray-signature",
 } as const);
 
+/**
+ * Response header `gray-lane-bridge` puts on every error answer (`fail`), carrying the error table's
+ * closed code (e.g. `replayed_nonce`, `stack_config_refused`, `unknown_relay`, `nonce_unavailable`).
+ * Clients leave non-2xx bodies unread (bridge-5) and read this header instead to distinguish codes
+ * that share an HTTP status (such as `409 replayed_nonce` vs `409 stack_config_refused`).
+ */
+export const BRIDGE_ERROR_CODE_HEADER = "x-gray-bridge-code";
+
+/** Closed wire form of a `BRIDGE_ERROR_CODE_HEADER` value: lowercase ASCII snake_case slug, 1-64 chars. */
+export const BRIDGE_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+
+/** Strictly validates a `BRIDGE_ERROR_CODE_HEADER` value; returns null when absent or not in closed form. */
+export function parseBridgeErrorCodeHeader(raw: string | null): string | null {
+  if (raw === null) return null;
+  return BRIDGE_ERROR_CODE_PATTERN.test(raw) ? raw : null;
+}
+
 /** credit's `KEY_ID_RE`, and the bridge's: one capability's key id per list entry. */
 export const LANE_BRIDGE_KEY_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 /** A 16-byte nonce as lowercase hex. */

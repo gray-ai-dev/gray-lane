@@ -65,11 +65,13 @@ export function grayAfterCheck(settled: Extract<SettleOutcome, { ok: false }>): 
 /**
  * The estimation's point an attempt's release carries (r24, docs/utility-routing.md): its answer's uncached and
  * cache-read input (`estInput`), for a charged success or a model check's (`charged`: no free delivery, no answer Gray
- * failed), read from a buffered upstream (`bufferedRead`), with no time to first token and at least one output token. The
- * endpoint shard adds the measure's output tokens and latency beside it. Null for any other attempt.
+ * failed), read from an upstream known to have answered buffered (`upstreamTransfer` `buffered`: never a stream, a
+ * Codex upstream's behind a buffered client among them, nor a Codex stack route's whose stack VM did not report it), with no
+ * time to first token and at least one output token. The endpoint shard adds the measure's output tokens and latency
+ * beside it. Null for any other attempt.
  */
-export function estimationPoint(attempt: Pick<Attempt, "bufferedRead" | "ttftMs" | "outputTokens" | "estInput">, charged: boolean): readonly [u: number, c: number] | null {
-  if (!charged || attempt.bufferedRead !== true || attempt.ttftMs !== undefined || (attempt.outputTokens ?? 0) < 1) return null;
+export function estimationPoint(attempt: Pick<Attempt, "upstreamTransfer" | "ttftMs" | "outputTokens" | "estInput">, charged: boolean): readonly [u: number, c: number] | null {
+  if (!charged || attempt.upstreamTransfer !== "buffered" || attempt.ttftMs !== undefined || (attempt.outputTokens ?? 0) < 1) return null;
   return attempt.estInput ?? null;
 }
 

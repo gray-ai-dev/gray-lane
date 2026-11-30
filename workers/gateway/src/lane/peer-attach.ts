@@ -28,12 +28,16 @@ import { base64Url, base64UrlBytes } from "@gray/lane-wire";
  * - Bridge keys unavailable at boot (`bridgeKeysOf(relay) === null`): co-signed attaches fall back to the unsigned
  *   cold-start pool as legacy rather than being refused for bridge unavailability.
  * - Legacy unsigned attach (no `x-gray-peer-attach-bridge`): bounded unsigned cold-start pool (`2/relay`, `2/keyset`,
- *   `64` total), never replacing an existing session id.
- * - Redial monotonicity & clock skew: strictly greater `issued_ms` is required only when replacing a pinned or co-signed
- *   session; a pinned or co-signed attach always replaces an unsigned unverified session (preventing unsigned session-id
- *   squatting). All attaches use the ±10 min clock-skew window (`issuedMaxAgeMs`) so legacy partner VMs with >30 s drift
- *   can still cold-start after an entry restart before the stack co-signing rollout completes. Any attach whose
- *   `issued_ms` differs from `now` by more than 30 s (`clockSkewLogMs`) logs `lane_peer_attach_clock_skew` (`relay`, `skew_ms`).
+ *   `64` total), never replacing an active/held session id (only a `missed` record of the same `(relay, keyset)`).
+ * - Redial monotonicity & clock skew: non-decreasing `issued_ms` (equal or greater) is accepted when replacing a pinned
+ *   or co-signed session of the same `(relay, keyset)` without downgrading a live/held pinned session (strictly older
+ *   `issued_ms`, downgrades from a live/held pinned session, and cross-relay/keyset redials are refused); a pinned or
+ *   co-signed attach always replaces an unsigned unverified session (preventing unsigned session-id squatting), and a
+ *   `missed` record (absent from peerlink on a post-handover read) is replaceable by a same-`(relay, keyset)` redial of
+ *   any kind, unsigned legacy included. All attaches use the ±10 min clock-skew window (`issuedMaxAgeMs`) so legacy
+ *   partner VMs with >30 s drift can still cold-start after an entry restart before the stack co-signing rollout
+ *   completes. Any attach whose `issued_ms` differs from `now` by more than 30 s (`clockSkewLogMs`) logs
+ *   `lane_peer_attach_clock_skew` (`relay`, `skew_ms`).
  */
 
 /** The domain line the receipt-key attach signature starts with. */
@@ -310,6 +314,10 @@ export interface SessionChanges {
 export class PeerSessions {
   readonly #deps: PeerSessionsDeps;
   readonly #sessions = new Map<string, PeerSession>();
+  /** Previous session replaced by a pending `admitted` redial, restored by `abortPending` if peerlink refuses it. */
+  readonly #replacedBy = new WeakMap<AttachClaims, PeerSession>();
+  /** Pending `admitted` claims whose upgrade failed before hand-over, so chained aborts skip dead intermediates. */
+  readonly #abortedClaims = new WeakSet<AttachClaims>();
   readonly #refused = new Map<string, number>();
   /** When each (relay, keyset) last had a session: its pin ends `pinIdleMs` after (O6). */
   readonly #lastSeen = new Map<string, number>();
@@ -345,19 +353,32 @@ export class PeerSessions {
   handedOver(session: string, claims?: AttachClaims): void {
     const known = this.#sessions.get(session);
     if (known !== undefined && (claims === undefined || known.claims === claims) && known.presence.kind === "admitted") {
+      this.#replacedBy.delete(known.claims);
       known.presence = { kind: "handed_over", heldFrom: this.#reads + 1 };
     }
   }
 
   /**
    * Releases an admitted pending session whose peerlink upgrade failed or threw before hand-over, so failed upgrades
-   * never leak slots. Guarded by exact `claims` object identity and `presence.kind === "admitted"` so a newer redial
-   * or an already-live session is never clobbered.
+   * never leak slots. If the pending redial replaced an earlier session record, restores that record rather than
+   * deleting the session id so the real session peerlink still holds is not closed as a stranger on the next sync.
+   * (If a restored record itself had `presence.kind === "admitted"` from a concurrent in-flight attach, the next sync
+   * transitions it to `live` if peerlink holds it, or purges it after `PENDING_MS` if not.) Guarded by exact `claims`
+   * object identity and `presence.kind === "admitted"` so a newer redial or an already-live session is never clobbered.
    */
   abortPending(session: string, claims: AttachClaims): boolean {
+    this.#abortedClaims.add(claims);
     const known = this.#sessions.get(session);
     if (known === undefined || known.claims !== claims || known.presence.kind !== "admitted") return false;
-    this.#sessions.delete(session);
+    let prev = this.#replacedBy.get(claims);
+    this.#replacedBy.delete(claims);
+    while (prev !== undefined && this.#abortedClaims.has(prev.claims)) {
+      const next = this.#replacedBy.get(prev.claims);
+      this.#replacedBy.delete(prev.claims);
+      prev = next;
+    }
+    if (prev !== undefined) this.#sessions.set(session, prev);
+    else this.#sessions.delete(session);
     return true;
   }
 
@@ -479,13 +500,15 @@ export class PeerSessions {
         return { ok: false, status: 403, code: "peer_attach_forged" };
       }
       verifiedPin = livePin;
-      // Monotonic issued_ms and relay/keyset matching apply only when replacing a pinned or co-signed
-      // session; a pinned attach always replaces an unsigned unverified session (blocking session-id squatting).
+      // Non-decreasing issued_ms (equal or greater) and same (relay, keyset) apply when replacing a pinned or
+      // co-signed session (so a VM redialing with its still-valid token after a half-open or clean drop replaces
+      // the dead slot immediately, while strictly older tokens and cross-relay/keyset redials stay refused).
+      // A pinned attach always replaces an unsigned unverified session (blocking session-id squatting).
       if (previous !== undefined && (previous.state === "pinned" || previous.cosigned)) {
         if (previous.relay !== claims.relay || previous.keyset !== claims.keyset) {
           return { ok: false, status: 403, code: "peer_attach_forged" };
         }
-        if (claims.issued_ms <= previous.claims.issued_ms) {
+        if (claims.issued_ms < previous.claims.issued_ms) {
           this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "stale_redial_issued_ms" });
           return { ok: false, status: 403, code: "peer_attach_forged" };
         }
@@ -503,10 +526,12 @@ export class PeerSessions {
       }
       if (cosigned) {
       // Cold-start attach verified with the relay's registered LANE_BRIDGE_KEY_SEED:
-      // never replaces a pinned session; requires same (relay, keyset) and strictly greater issued_ms
-      // when replacing a co-signed session; always replaces an unsigned unverified session.
+      // never downgrades a live/held pinned session (a 'missed' record is replaceable by same-(relay, keyset));
+      // requires same (relay, keyset) and non-decreasing issued_ms (equal or greater) when replacing a
+      // pinned/co-signed session; always replaces an unsigned unverified session.
       if (previous !== undefined && (previous.state === "pinned" || previous.cosigned)) {
-        if (previous.state === "pinned" || previous.relay !== claims.relay || previous.keyset !== claims.keyset || claims.issued_ms <= previous.claims.issued_ms) {
+        const downgradeBlocked = previous.state === "pinned" && previous.presence.kind !== "missed";
+        if (downgradeBlocked || previous.relay !== claims.relay || previous.keyset !== claims.keyset || claims.issued_ms < previous.claims.issued_ms) {
           this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "stale_redial_issued_ms" });
           return { ok: false, status: 403, code: "peer_attach_forged" };
         }
@@ -538,13 +563,35 @@ export class PeerSessions {
       for (const id of preempted) this.#sessions.delete(id);
       } else {
       // Legacy unsigned cold-start unverified attach: uses the same ±10 min window as signed attaches so legacy
-      // partner VMs with >30 s clock drift still cold-start after entry restarts; never replaces an existing session id,
-      // and stays strictly inside the isolated unsigned unverified pool.
+      // partner VMs with >30 s clock drift still cold-start after entry restarts; stays strictly inside the isolated
+      // unsigned unverified pool. May replace:
+      // - an existing unsigned unverified record with identical (relay, keyset, non-zero issued_ms, signature) so a
+      //   legacy VM recovers immediately from a half-open drop before first pinning (Ed25519 is deterministic);
+      // - a 'missed' pinned record of the same (relay, keyset) with non-decreasing issued_ms (e.g. clean drop +
+      //   lapsed pin; pinned attaches do not run yamux handshake, whereas an unverified 'missed' record may still be
+      //   in peerlink's yamux handshake and would 409 on a mismatched unsigned redial).
+      // Never replaces a live/held pinned or co-signed session.
       if (previous !== undefined) {
-        this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "unverified_session_conflict" });
-        return { ok: false, status: 403, code: "peer_attach_forged" };
+        const sameUnsignedToken =
+          previous.state === "unverified" &&
+          !previous.cosigned &&
+          previous.relay === claims.relay &&
+          previous.keyset === claims.keyset &&
+          previous.claims.issued_ms > 0 &&
+          previous.claims.issued_ms === claims.issued_ms &&
+          previous.signature === signature;
+        const missedPinnedSameBoot =
+          previous.state === "pinned" &&
+          previous.presence.kind === "missed" &&
+          previous.relay === claims.relay &&
+          previous.keyset === claims.keyset &&
+          claims.issued_ms >= previous.claims.issued_ms;
+        if (!sameUnsignedToken && !missedPinnedSameBoot) {
+          this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "unverified_session_conflict" });
+          return { ok: false, status: 403, code: "peer_attach_forged" };
+        }
       }
-      const unverifiedAll = [...this.#sessions.values()].filter((s) => s.state === "unverified" && !s.cosigned);
+      const unverifiedAll = [...this.#sessions.values()].filter((s) => s.session !== claims.session && s.state === "unverified" && !s.cosigned);
       if (unverifiedAll.length >= PEER_ATTACH_LIMITS.maxUnverifiedTotal) return this.#busy(claims, "unverified_total");
       const unverifiedRelay = unverifiedAll.filter((s) => s.relay === claims.relay);
       if (unverifiedRelay.filter((s) => s.keyset === claims.keyset).length >= PEER_ATTACH_LIMITS.unverifiedPerKeyset) return this.#busy(claims, "unverified_keyset");
@@ -552,6 +599,9 @@ export class PeerSessions {
       }
     }
 
+    if (previous !== undefined) {
+      this.#replacedBy.set(claims, previous);
+    }
     this.#sessions.set(claims.session, {
       session: claims.session,
       relay: claims.relay,
@@ -608,6 +658,18 @@ export class PeerSessions {
         session.state = "pinned";
         promoted.push(session.session);
         if (session.attachedMs < earliestPromoted) earliestPromoted = session.attachedMs;
+        // If an in-flight redial is later aborted (e.g. peerlink 409), peerlink may already have promoted the
+        // replaced session under this id; mirror that promotion on any replaced record whose own signature verifies
+        // under the pin so TS does not expire it at unverifiedMs (60 s).
+        let replaced = this.#replacedBy.get(session.claims);
+        while (replaced !== undefined) {
+          if (replaced.relay === relay && replaced.keyset === keyset && replaced.state === "unverified") {
+            if (await this.#signed(replaced.claims, replaced.signature, pin, now)) {
+              replaced.state = "pinned";
+            }
+          }
+          replaced = this.#replacedBy.get(replaced.claims);
+        }
       } else closed.push(session.session);
     }
     for (const id of closed) this.#sessions.delete(id);

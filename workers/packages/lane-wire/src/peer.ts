@@ -1,5 +1,6 @@
 import { bytesToLowerHex, ed25519Sign, ed25519Verify, isDigestField, jcsBytes, lowerHexBytes, receiptDocumentSchema } from "@gray/attest";
 import { parseSerde, toJsonString, type Json } from "@gray/json";
+import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { z } from "zod";
 import { BridgeWireError } from "./error.ts";
 import { uintSchema } from "./ints.ts";
@@ -23,9 +24,10 @@ import { stackTraceSchema } from "./stack-trace.ts";
  * - **The frames** of the answer, `text/event-stream`: `head` once (`{status, stream, headers?}`), `data` (standard
  *   base64 of the next released bytes), `end` once and last (`{outcome, dialed, served_attempt, attempts,
  *   relay_account_id, usage, code, receipt, trace?, checks?, receipt_refused?, vendor_event?, relay_status?,
- *   hosted_tool_calls?}`). Between them the stack VM writes `PEER_COMMENT`, which is not a frame. `checks`,
- *   `receipt_refused`, `vendor_event`, `relay_status`, `hosted_tool_calls` (`hosted_tools`) and `head.headers`
- *   (`error_headers`) go only to an entry that named them in `PEER_READS_HEADER`.
+ *   hosted_tool_calls?, upstream_stream_timing?}`). Between them the stack VM writes `PEER_COMMENT`, which is not a frame.
+ *   `checks`, `receipt_refused`, `vendor_event`, `relay_status`, `hosted_tool_calls` (`hosted_tools`),
+ *   `upstream_stream_timing` and `head.headers` (`error_headers`) go only to an entry that named them in
+ *   `PEER_READS_HEADER`.
  * - **A refusal** of checks 1 to 6 (`peer_*`, `route_unconfigured`, `foreign_relay`): an HTTP 4xx whose body is
  *   `{code, dialed: false}`, before any frame; the status is `PEER_REFUSAL_STATUS`'s.
  * - **The attempts answer**: `{state, receipt, trace?}` from the stack VM's memory (`trace` once done, to an entry
@@ -102,8 +104,13 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * it read, for a buffered Codex request (D129), whose terminal response the entry gets alone and whose output may be empty
  * though the stream reported each call (P4-2). In the words of `PEER_HOSTED_TOOL_WORDS`. An entry that did not name it
  * gets no such member and counts the terminal response's output, as before.
+ *
+ * `upstream_stream_timing`: when the upstream's first content and end came on the stream the stack VM read for a buffered
+ * hop (a Codex route's, D129, whose upstream takes streamed requests only), as ages on its clock up to its write of the
+ * hop's `head`, so the entry measures the attempt as the stream it was (docs/live-speed.md "The upstream's form"). An
+ * entry that did not name it gets no such member and keeps the attempt's buffered category, as before.
  */
-export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools"] as const;
+export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing"] as const;
 export type PeerEndRead = (typeof PEER_END_READS)[number];
 
 /**
@@ -126,6 +133,9 @@ export type PeerHostedToolWord = (typeof PEER_HOSTED_TOOL_WORDS)[number];
 
 /** One tool's count in `end.hosted_tool_calls`: at least one (a tool not called is left out), a safe integer. */
 const hostedToolCount = uintSchema.min(1n);
+
+/** One age in `end.upstream_stream_timing`: whole milliseconds on the stack VM's clock, at most an attempt measure's 24 hours. */
+const streamAge = uintSchema.max(BigInt(ATTEMPT_MEASURE_MAX_MS)).nullable();
 
 /** The longest PEER_READS_HEADER value read: every word of a few generations, with room. */
 const PEER_READS_MAX_LENGTH = 256;
@@ -506,6 +516,15 @@ export const peerEndSchema = z
       .strict()
       .refine((calls) => Object.keys(calls).length > 0, { message: "hosted_tool_calls names at least one tool" })
       .optional(),
+    /**
+     * The stream the stack VM read for a buffered hop, its presence asserting that it dispatched a streamed generation
+     * for it (a Codex route's, D129): each age is whole milliseconds on the stack VM's clock, from its first qualifying
+     * content (@gray/protocol `carriesContent`) and from its upstream's end as its reader first read it, to just before it
+     * wrote the hop's `head`. The entry stamps the head as it reads it and takes each instant as that stamp less the age,
+     * which needs no clock the two share. Null where it was not observed: no content, a read cut before its end, a call
+     * that failed before any read. Sent only to an entry that named `upstream_stream_timing` in PEER_READS_HEADER.
+     */
+    upstream_stream_timing: z.object({ first_content_to_head_ms: streamAge, read_end_to_head_ms: streamAge }).strict().optional(),
   })
   .strict()
   .superRefine((end, ctx) => {
@@ -523,6 +542,11 @@ export const peerEndSchema = z
     if (end.relay_status !== undefined && (end.outcome !== "not_dialed" || end.code !== "relay_error_status")) issue("relay_status", "relay_status names the container's error before any vendor call");
     if (end.code === PEER_GATE_REFUSED && end.outcome !== "relay_failed" && end.outcome !== "cut") issue("code", "a gate refusal is of a dialed answer");
     if (end.hosted_tool_calls !== undefined && end.outcome !== "served") issue("hosted_tool_calls", "hosted tool calls are billed on a served answer alone");
+    const timing = end.upstream_stream_timing;
+    if (timing !== undefined && !dialed) issue("upstream_stream_timing", "no stream was read for an attempt not dialed");
+    if (timing !== undefined && timing.first_content_to_head_ms !== null && timing.read_end_to_head_ms !== null && timing.first_content_to_head_ms < timing.read_end_to_head_ms) {
+      issue("upstream_stream_timing", "the first content came no later than the stream's end");
+    }
   });
 export type PeerEndDto = z.infer<typeof peerEndSchema>;
 

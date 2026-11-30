@@ -9,7 +9,7 @@ import type { ApiError, Origins, AccountBlock, Stop } from "@gray/errors";
 import type { OpencodeThinking } from "@gray/control";
 import type { Json, JsonObject } from "@gray/json";
 import { NO_PRICING_FEATURES, type RequestedPricingFeatures } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RoutingEvidence, type RoutingParams, type SessionKind } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingEvidence, type RoutingParams, type SessionKind } from "@gray/routing";
 import type { Translation } from "@gray/translation";
 import { RateUnit } from "../admission.ts";
 import type { RequestBudget } from "../budget.ts";
@@ -240,6 +240,8 @@ export interface RoutingState {
   readonly routeRefusals: { endpointId: string; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[];
 /** What the latest ranking read (routes.ts `rankedWith`), which a dispatch it chose carries to its point. */
   ranked: { readonly ageMs: number | null; readonly spanMs: number | null };
+/** The estimates the rankings read of their routes, by rank key (routes.ts `noteEstimates`): what an attempt there records (r29). */
+  readonly estimates: Map<string, RecordedEstimate>;
 /** The isolate's gap before this request (snapshot.ts `SnapshotRead.gapMs`); null at its first, undefined unread. */
   isolateGapMs: number | null | undefined;
 /**
@@ -488,8 +490,11 @@ export interface RecordState {
   readonly attempts: AttemptRecord[];
 /** Where each ended attempt's record is in `attempts`, by its permit (`permitKey`): a refusal served later names its failure there. */
   readonly attemptAt: Map<string, number>;
-/** Each attempt's measure is in session (`Attempt.inSession`), by its permit (`permitKey`): a refusal served later's too. */
-  readonly inSessionAt: Map<string, boolean>;
+/**
+ * How each attempt's measure was taken, by its permit (`permitKey`), for a refusal served later's too (`settleHeld`): in
+ * session (`Attempt.inSession`), and streamed (its upstream's form, attempt.ts `upstreamStreamed`).
+ */
+  readonly measuredAs: Map<string, { readonly inSession: boolean; readonly streamed: boolean }>;
 /**
  * Each peer attempt's record, by its place in `attempts`, with how the record closed it: its two answer checks are
  * read again from the hop's `end` when the record is written (`withPeerTrace`), for an `end` that came after the
@@ -755,6 +760,7 @@ export function newRoutingState(): RoutingState {
     rankingBaseAgeMs: null,
     routeRefusals: [],
     ranked: { ageMs: null, spanMs: null },
+    estimates: new Map(),
     isolateGapMs: undefined,
     rankingWaitMs: null,
     rankingFeedAt: null,
@@ -873,7 +879,7 @@ export function newRecordState(): RecordState {
   return {
     attempts: [],
     attemptAt: new Map<string, number>(),
-    inSessionAt: new Map<string, boolean>(),
+    measuredAs: new Map<string, { readonly inSession: boolean; readonly streamed: boolean }>(),
     peerEnded: new Map<number, { readonly attempt: Attempt; readonly ended: string; readonly code: string | null; readonly rejected: boolean }>(),
     droppedNulls: new Map<Attempt, string[]>(),
     recorded: false,

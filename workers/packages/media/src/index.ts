@@ -46,7 +46,7 @@ export { type EmbeddingShape, type EmbeddingsShape, embeddingShape, embeddingsAn
 export { entryRerankAnswer } from "./apis/rerank.ts";
 export { systemOneAnswer } from "./apis/systemone.ts";
 export { audioContentType, audioTokenUsage, speechCharacters, transcriptAnswer, transcriptionBilled } from "./apis/audio.ts";
-export { entryImagesBilled, entryImagesStreamBilled, isImageLink } from "./apis/images.ts";
+export { delivered, entryImagesBilled, entryImagesStreamBilled, isImageLink } from "./apis/images.ts";
 export { type EgressPolicy, type Fetcher, InlineImageScan, isImage, isInlineImage, vetUrl } from "./apis/egress.ts";
 export { MAX_PARTS, MAX_PART_LABEL, formBoundary, receiveForm } from "./apis/form.ts";
 export {

@@ -17,12 +17,14 @@ import {
   failedConstraint,
   measurementKeySync,
   rankByUtility,
+  rankedEstimate,
   relaxedFloor,
   Ranker,
   type Candidate,
   type MaxPrice,
   type QuotedPrice,
   type RankingResult,
+  type RecordedEstimate,
   type RecordSummary,
   type ReferencePrice,
   type RestView,
@@ -658,6 +660,29 @@ export function unflooredAsk(ask: UtilityAsk): UtilityAsk {
 export type UtilityRanking =
   | { readonly ok: true; readonly ordered: Route[]; readonly result: RankingResult; readonly utility: UtilityResult | null; readonly routes: UtilityRoutes; readonly kept: readonly Route[] }
   | { readonly ok: false; readonly utility: UtilityResult; readonly routes: UtilityRoutes };
+
+/**
+ * The estimates a ranking of `routes` read (r29, docs/live-speed.md "The estimate on the record"), in `held` by rank key
+ * for the attempts it chooses to record: each route its published estimate in `u`, the ranking's own input, as a
+ * buffered attempt records it (@gray/routing `rankedEstimate`; none while the ranking reads no feed). Each ranking
+ * replaces the whole of `held` (review r1 finding 1): a route it did not rank, or ranked without one, has none, so an
+ * attempt there records none. An attempt already open keeps its copy, and a repeat that no new ranking preceded takes
+ * what the latest one read. `u` null: a ranking without the formula's input, whose routes get none.
+ */
+export function noteEstimates(held: Map<string, RecordedEstimate>, routes: readonly Route[], u: UtilityRoutes | null, stream: boolean, regionOf?: RankRegionOf): void {
+  held.clear();
+  const read = new Map((u?.routes ?? []).map((r) => [r.key, rankedEstimate(r, u!.feedAvailable)]));
+  for (const r of routes) {
+    const key = rankKeyOf(r.record, stream, regionOf?.(r.record));
+    const estimate = read.get(key);
+    if (estimate !== undefined && (estimate.ttftP50Ms !== undefined || estimate.outputTps !== undefined)) held.set(key, estimate);
+  }
+}
+
+/** What the ranking that last ranked `record` read of its estimate (`noteEstimates`), for an attempt there to record; undefined: none. */
+export function estimateOf(held: ReadonlyMap<string, RecordedEstimate>, record: RouteRecord, stream: boolean, regionOf?: RankRegionOf): RecordedEstimate | undefined {
+  return held.get(rankKeyOf(record, stream, regionOf?.(record)));
+}
 
 /**
  * The utility formula's order of `routes` (as `utilityRoutesOf` reads them: `u`) and the circuits' stage after it

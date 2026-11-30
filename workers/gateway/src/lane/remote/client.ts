@@ -1,9 +1,11 @@
 import {
+  BRIDGE_ERROR_CODE_HEADER,
   BRIDGE_REQUEST_MAX_BYTES,
   bridgeResponseMaxBytes,
   BridgeWireError,
   LANE_BRIDGE_CALL_MS,
   encodeBridgeRequest,
+  parseBridgeErrorCodeHeader,
   parseBridgeRequest,
   parseBridgeResponse,
   signBridgeRequest,
@@ -41,11 +43,14 @@ export class BridgeCallError extends Error {
   readonly code: "bridge_transport" | "bridge_timeout";
   /** The HTTP status a non-2xx answer carried; null when no answer arrived. */
   readonly status: number | null;
+  /** Validated `x-gray-bridge-code` error code header from the bridge; null when absent, malformed, or no answer arrived. */
+  readonly bridgeCode: string | null;
 
-  constructor(code: "bridge_transport" | "bridge_timeout", message: string, status: number | null = null) {
+  constructor(code: "bridge_transport" | "bridge_timeout", message: string, status: number | null = null, bridgeCode: string | null = null) {
     super(message);
     this.code = code;
     this.status = status;
+    this.bridgeCode = bridgeCode;
   }
 }
 
@@ -172,11 +177,12 @@ export abstract class BridgeClient {
         }),
         deadline,
       ]);
-      // A non-2xx body is never read (bridge-5): cancel it and report the status, so a bridge that
-      // answers an error with a stream does not make this client buffer it.
+      // A non-2xx body is never read (bridge-5): read the closed error-code header (if present),
+      // cancel the body unread, and report status + bridgeCode so a bridge error stream is never buffered.
       if (response.status < 200 || response.status >= 300) {
+        const bridgeCode = parseBridgeErrorCodeHeader(response.headers.get(BRIDGE_ERROR_CODE_HEADER));
         await response.body?.cancel().catch(() => undefined);
-        throw new BridgeCallError("bridge_transport", `${op} answered ${response.status}`, response.status);
+        throw new BridgeCallError("bridge_transport", `${op} answered ${response.status}`, response.status, bridgeCode);
       }
       const stated = response.headers.get("content-length");
       if (stated !== null && /^[0-9]+$/.test(stated) && Number(stated) > bridgeResponseMaxBytes(op)) {

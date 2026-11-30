@@ -4,8 +4,8 @@
  * server's crates/gray-gateway/src/utility.rs is the reference (area `utility`); this file follows it operation by
  * operation, so that every decision comes out the same (docs "Numeric conventions").
  */
-import { compareUtf8 } from "@gray/json";
-import { decodeTokensPerSecond } from "@gray/performance";
+import { compareUtf8, formatF64, serdeNumber } from "@gray/json";
+import { decodeTokensPerSecond, recordedEstimate, type RecordedEstimate } from "@gray/perf-metrics";
 import { sha256 } from "@noble/hashes/sha2";
 import { tauOf } from "./policy.ts";
 import { CONSTRAINTS, TTFT_PERCENTILES } from "./utility-types.ts";
@@ -83,12 +83,38 @@ function ownTps(summary: RecordSummary, rules: StartRules): number | null {
 }
 
 /**
- * A record's published buffered estimate (r24, docs "The buffered estimate"): its typical TTFT and decode rate, or null
- * when the record has none or withholds it (too few points, the phases not separable).
+ * A record's buffered estimate (r26, docs "The buffered estimate"): each figure the record publishes, null where it
+ * withholds it (too few points, the phases not separable, a tail without support) or has none. The head is a pair:
+ * the p50 and the p90 together or neither.
  */
-function estimated(summary: RecordSummary | null): { readonly ttftMs: number; readonly tps: number } | null {
+function estimated(summary: RecordSummary | null): { readonly head: readonly [number, number] | null; readonly p99: number | null; readonly tps: number | null } {
   const est = summary?.est;
-  return est === undefined || est.ttftMs === null || est.tps === null ? null : { ttftMs: est.ttftMs, tps: est.tps };
+  if (est === undefined) return { head: null, p99: null, tps: null };
+  return { head: est.ttftP50Ms === null || est.ttftP90Ms === null ? null : [est.ttftP50Ms, est.ttftP90Ms], p99: est.ttftP99Ms, tps: est.tps };
+}
+
+/**
+ * The estimate a buffered attempt records of the ranking that chose its route (r29, docs/live-speed.md "The estimate on
+ * the record"): the record's published figures as `estimated` reads them, the head's p50 where routing could read the
+ * pair and the rate on its own, each read as the lane's wire reads it (`wireRead`), then quantized as a call records them
+ * (@gray/perf-metrics `recordedEstimate`). Read whatever the route's own figures, which ranking reads first; none while
+ * ranking reads no feed.
+ */
+export function rankedEstimate(route: UtilityRoute, feedAvailable: boolean): RecordedEstimate {
+  if (!feedAvailable) return {};
+  const est = estimated(route.summary);
+  return recordedEstimate(wireRead(est.head?.[0] ?? null), wireRead(est.tps));
+}
+
+/**
+ * `value` as a TEE entry reads it from the bridge (review r1 finding 4): written as serde_json writes an f64 and read
+ * back as serde_json reads one, without `float_roundtrip` (@gray/json `formatF64`, `serdeNumber`), which can land a hair
+ * from the value: 90.49999999999999 reads 90.5. The main gateway's feed holds the value itself, so both entries read it
+ * this way before it is rounded and record the same figure; on the entry, where the wire already read it, reading it
+ * again gives the same number. Ranking reads the figures as they are.
+ */
+function wireRead(value: number | null): number | null {
+  return value === null || !Number.isFinite(value) ? value : Number(serdeNumber(formatF64(value)));
 }
 
 /** An operator's vote: its best value so far (lowest or highest). */
@@ -151,8 +177,9 @@ function metricsOf(route: UtilityRoute, start: StartValues, rules: StartRules, f
   }
   const summary = route.summary;
   // Own measured figures first, then the buffered estimate, then start values, then the fixed ones (docs "Effective
-  // metrics"). The estimate stands as one set: p50 = T, p90 = 2T, and p99 = max(4T, the p90 chosen) where the route's own
-  // tail does not qualify, so a measured head with an unmeasured tail never reads a p99 under its p90.
+  // metrics"), each of the head (p50 and p90 as a pair), the tail and the rate on its own. A buffered, start or fixed
+  // tail reads no lower than the p90 chosen, whatever the head's source, so a tail that is not the route's own never
+  // passes a p99 limit that the p90 already fails.
   const est = estimated(summary);
   let p50 = fixed.ttftP50Ms;
   let p90 = fixed.ttftP90Ms;
@@ -162,9 +189,9 @@ function metricsOf(route: UtilityRoute, start: StartValues, rules: StartRules, f
     p50 = ownHead[0];
     p90 = ownHead[1];
     ttft = "own";
-  } else if (est !== null) {
-    p50 = est.ttftMs;
-    p90 = 2 * est.ttftMs;
+  } else if (est.head !== null) {
+    p50 = est.head[0];
+    p90 = est.head[1];
     ttft = "estimated";
   } else if (start.ttft !== null) {
     p50 = start.ttft[0] / rules.discount;
@@ -177,20 +204,21 @@ function metricsOf(route: UtilityRoute, start: StartValues, rules: StartRules, f
   if (ownTail !== null) {
     p99 = ownTail;
     ttftP99 = "own";
-  } else if (est !== null) {
-    p99 = Math.max(4 * est.ttftMs, p90);
+  } else if (est.p99 !== null) {
+    p99 = Math.max(est.p99, p90);
     ttftP99 = "estimated";
   } else if (start.ttftP99 !== null) {
     p99 = start.ttftP99 / rules.discount;
     ttftP99 = "start";
   }
+  if (ttftP99 === "start" || ttftP99 === "fixed") p99 = Math.max(p99, p90);
   let tps = fixed.tps;
   let tpsSource: MetricSource = "fixed";
   const ownThroughput = summary === null ? null : ownTps(summary, rules);
   if (ownThroughput !== null) {
     tps = ownThroughput;
     tpsSource = "own";
-  } else if (est !== null) {
+  } else if (est.tps !== null) {
     tps = est.tps;
     tpsSource = "estimated";
   } else if (start.tps !== null) {

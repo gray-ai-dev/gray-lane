@@ -1,10 +1,14 @@
 import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import {
+  ATTEMPT_DELIVERED_IMAGES_MAX,
+  ATTEMPT_ESTIMATE_MAX_TPS,
   ATTEMPT_MEASURE_MAX_MS,
   ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS,
+  attemptEstimatesOf,
   attemptMeasuresOf,
   CONTENT_STATUSES,
   COLUMNS,
+  deliveredImagesOf,
   ENTRY_REGIONS,
   isEntryRegion,
   isTeeEntryNode,
@@ -16,6 +20,7 @@ import {
   RETRY_CLASSES,
   SUPPLIER_OUTCOMES,
   TEE_ENTRY_NODES,
+  TEXT_PROTOCOLS,
   TOOL_CALL_CHECKS,
   type EntryNode,
   type EntryRegion,
@@ -43,7 +48,8 @@ import { fitStackTrace, stackTraceDtoOf, stackTraceOf, stackTraceSchema, type St
  *   (`LANE_FORBIDDEN_ROW_FIELDS`; bridge-7), and its `routeAttempts` are each exactly a
  *   `RouteAttempt` of route keys and closed words (`laneRouteAttemptSchema`, r14), its five
  *   measures, a word, a boolean and bounded counts (r15), and whether it failed on its
- *   provider's answer, one boolean (2026-11-23);
+ *   provider's answer, one boolean (2026-11-23); a buffered text attempt also its route's estimate
+ *   as its ranking read it, two route numbers (r29);
  * - the wide event carries no `client_app`, `client_app_version` (the parsed User-Agent), no
  *   `request_tools`, no `response_tool_calls`, no `trust_request_violations`/
  *   `trust_response_violations` and no `trust_outcome` (`LANE_FORBIDDEN_EVENT_COLUMNS`; hooks-8),
@@ -74,12 +80,17 @@ export const LANE_FORBIDDEN_EVENT_COLUMNS = Object.freeze(["client_app", "client
  * r14's `routeAttempts`, the route attempts with their two answer checks, workers/db/migrations/0079; r15's five
  * measures on each attempt are later still, docs/live-speed.md, and each attempt's `providerFailure` of 2026-11-23
  * later again; r18's `routing`, the routing record's confidential projection, workers/db/migrations/0101, and r20's
- * `mode_source` in it; the serving entry's `entryNode` and `entryRegion`, workers/db/migrations/0110, then the routing
- * record's `checks` (2026-11-26), the latest of all, which is the only member `lane/remote/sinks.ts` still strips on a
- * 400 (Z18's bridge knows `"unapplied"` but not #1130's `"relaxed"`)): absent from the wire document when null, and taken absent. A bridge that predates one still takes
+ * `mode_source` in it; the serving entry's `entryNode` and `entryRegion`, workers/db/migrations/0110; the routing
+ * record's `checks` (2026-11-26); and r25's `deliveredImages` on each attempt. Those two are the only
+ * members `lane/remote/sinks.ts` still strips on a 400, the images first, then `checks` (Z18's bridge knows neither the
+ * images nor #1130's `"relaxed"`, only `"unapplied"`)): absent from the wire document when null, and taken absent. A
+ * bridge that predates one still takes
  * every row that does not carry it (every row but a stack relay's), and a bridge that knows it takes
  * the rows of a lane that predates it, so neither deploy order loses rows of the lanes that existed
- * before.
+ * before. Each attempt's `inSession` (2026-11-29) is the exception: every attempt an entry since then sends carries it,
+ * a bridge before it refuses the whole document, and nothing strips it, so that bridge goes out before those entries
+ * (and an entry is rolled back before its bridge). A buffered text attempt's recorded estimates (r29) are the same: a
+ * bridge before them refuses a document that carries one, nothing strips them, and that bridge goes out first.
  */
 export const LANE_LATER_ROW_FIELDS = Object.freeze(["relayAccountId", "stackTrace", "chargedInputMicrousd", "chargedOutputMicrousd", "upstreamProtocol", "routeAttempts", "routing", "entryNode", "entryRegion"] as const);
 
@@ -114,13 +125,24 @@ const measureCount = (max: number) => z.bigint().min(0n).max(BigInt(max));
  * answer checks; null where a class or a check does not apply), and its five measures (docs/live-speed.md "The TEE
  * lane", r15), each absent where the attempt has none: how it counted for its route (`SUPPLIER_OUTCOMES`), whether it
  * streamed, and three counts within their bounds (`ATTEMPT_MEASURE_MAX_MS`, `ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS`): its
- * own time to first token, its latency and its charged output tokens. And one yes/no, `providerFailure`: whether the
- * attempt failed on its provider's answer, as a gateway that keeps traffic evidence would note `provider_failure` for
- * it (docs/design/one-address.md "Provider defects at the entry"), absent from an entry before it. No code, tool name,
- * argument, schema, call count, raw finish reason or free text: the product owner let these, and nothing more, leave
- * the TEE (2026-11-12 for the seven, 2026-11-13 for the measures, 2026-11-23 for `providerFailure`), as metadata of the
- * attempt, not the customer's content; the lane already reports each attempt's latency, time to first token, output
- * tokens and failure kind to its endpoint shard through the bridge (`ReleaseInput.measure`).
+ * own time to first token, its latency and its charged output tokens. Two yes/no: `inSession`, with the measures,
+ * whether its route was the session's established provider when it opened (what a rate limit counts as, @gray/perf-metrics
+ * `availabilityOutcome`), absent from an entry before it; and `providerFailure`: whether the attempt failed on its
+ * provider's answer, as a gateway that keeps traffic evidence would note `provider_failure` for it
+ * (docs/design/one-address.md "Provider defects at the entry"), absent from an entry before it. And one count,
+ * `deliveredImages` (r25, docs/live-speed.md): the images the served attempt of an image API delivered, a whole number
+ * from 1 to `ATTEMPT_DELIVERED_IMAGES_MAX` (the images API's largest `n`), on that attempt alone and absent from every
+ * other. No code, tool name, argument, schema, call count, raw finish reason, session id or free text: the product owner
+ * let these, and nothing more, leave the TEE (2026-11-12 for the seven, 2026-11-13 for the measures, 2026-11-23 for
+ * `providerFailure`, 2026-11-25 for `deliveredImages`: "允许"), as metadata of the attempt, not the customer's content;
+ * the lane already reports each attempt's latency, time to first token, output tokens, failure kind and whether it was
+ * in session to its endpoint shard through the bridge (`ReleaseInput.measure`, its fifth member), so `inSession` adds no
+ * fact that does not already leave, and a route priced per image already sends its count with the charge.
+ *
+ * r29 (docs/live-speed.md "The estimate on the record"): on a buffered attempt of a text API only (`streamed` false), its
+ * route's estimate as the entry's ranking read it from the feed the bridge serves it, each on its own: the TTFT p50 a
+ * whole ms from 1 (an integer, a bigint here), the output rate in tok/s to one decimal from 0.1 (a float). Two route
+ * numbers the entry already holds from the main gateway's feed, nothing of the request.
  */
 const laneRouteAttemptSchema = z
   .object({
@@ -136,9 +158,20 @@ const laneRouteAttemptSchema = z
     ttftMs: measureCount(ATTEMPT_MEASURE_MAX_MS).optional(),
     durationMs: measureCount(ATTEMPT_MEASURE_MAX_MS).optional(),
     outputTokens: measureCount(ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS).optional(),
+    inSession: z.boolean().optional(),
     providerFailure: z.boolean().optional(),
+    deliveredImages: z.bigint().min(1n).max(BigInt(ATTEMPT_DELIVERED_IMAGES_MAX)).optional(),
+    estimatedTtftP50Ms: z.bigint().min(1n).max(BigInt(ATTEMPT_MEASURE_MAX_MS)).optional(),
+    estimatedOutputTps: z
+      .number()
+      .finite()
+      .min(0.1)
+      .max(ATTEMPT_ESTIMATE_MAX_TPS)
+      .refine((v) => Math.round(v * 10) / 10 === v, "a rate to one decimal")
+      .optional(),
   })
-  .strict();
+  .strict()
+  .refine((a) => (a.estimatedTtftP50Ms === undefined && a.estimatedOutputTps === undefined) || (a.streamed === false && TEXT_PROTOCOLS.has(a.protocol)), "an estimate is a buffered text attempt's");
 type LaneRouteAttemptDto = z.infer<typeof laneRouteAttemptSchema>;
 
 const routeAttemptsSchema = z.array(laneRouteAttemptSchema).max(MAX_ROW_ATTEMPTS);
@@ -149,10 +182,11 @@ const MEASURE_COUNTS = ["ttftMs", "durationMs", "outputTokens"] as const;
 /**
  * A row's route attempts as the CVM sends them: the latest MAX_ROW_ATTEMPTS (the gateway keeps no more), each projected
  * to its seven members, its measures (r15: those it has, all five or none as @gray/request-index `attemptMeasuresOf`
- * keeps them, the counts as bigints) and its `providerFailure` when it is a boolean, so nothing else on an attempt ever
- * leaves. Null when the list would not pass
- * `laneRouteAttemptSchema` (a word the wire does not know, a key past its bound): the row goes without it, as a row of
- * a gateway before it, and counts in no error rate; the row itself is never lost with it.
+ * keeps them, its `inSession` with them, the counts as bigints), its `providerFailure` when it is a boolean, its
+ * `deliveredImages` when it holds (@gray/request-index `deliveredImagesOf`, a bigint) and its recorded estimates when
+ * they hold (@gray/request-index `attemptEstimatesOf`), so nothing else on an attempt ever leaves. Null when the list
+ * would not pass `laneRouteAttemptSchema` (a word the wire does not know, a key past its bound): the row goes without
+ * it, as a row of a gateway before it, and counts in no error rate; the row itself is never lost with it.
  */
 function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttemptDto[] | null {
   const projected = attempts.slice(-MAX_ROW_ATTEMPTS).map((a) => {
@@ -161,6 +195,7 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       const count = measures[key];
       if (typeof count === "number") measures[key] = BigInt(count);
     }
+    const images = deliveredImagesOf(a);
     return {
       endpointId: a.endpointId,
       model: a.model,
@@ -171,10 +206,18 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       outputCheck: a.outputCheck ?? null,
       ...measures,
       ...(typeof a.providerFailure === "boolean" ? { providerFailure: a.providerFailure } : {}),
+      ...(images === undefined ? {} : { deliveredImages: BigInt(images) }),
+      // r29: a buffered text attempt's recorded estimates, each when it is one (@gray/request-index `attemptEstimatesOf`).
+      ...estimatesDtoOf(attemptEstimatesOf(a.protocol, typeof measures.streamed === "boolean" ? measures.streamed : undefined, a)),
     };
   });
   const parsed = routeAttemptsSchema.safeParse(projected);
   return parsed.success ? parsed.data : null;
+}
+
+/** An attempt's recorded estimates on the wire: the TTFT as a bigint, the rate as the float it is. */
+function estimatesDtoOf(e: Pick<RouteAttempt, "estimatedTtftP50Ms" | "estimatedOutputTps">): Record<string, unknown> {
+  return { ...(e.estimatedTtftP50Ms === undefined ? {} : { estimatedTtftP50Ms: BigInt(e.estimatedTtftP50Ms) }), ...(e.estimatedOutputTps === undefined ? {} : { estimatedOutputTps: e.estimatedOutputTps }) };
 }
 
 /**
@@ -372,6 +415,8 @@ function routeAttemptOf(dto: LaneRouteAttemptDto): RouteAttempt {
     const count = dto[key];
     if (count !== undefined) out[key] = asNumber(count, key);
   }
+  if (dto.deliveredImages !== undefined) out.deliveredImages = asNumber(dto.deliveredImages, "deliveredImages");
+  if (dto.estimatedTtftP50Ms !== undefined) out.estimatedTtftP50Ms = asNumber(dto.estimatedTtftP50Ms, "estimatedTtftP50Ms");
   return out as unknown as RouteAttempt;
 }
 

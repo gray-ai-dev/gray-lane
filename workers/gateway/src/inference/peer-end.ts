@@ -9,8 +9,10 @@ import type { Json } from "@gray/json";
 import { type AnswerChecks, type Protocol, type ResponseBillingMeta, UNCOUNTED_CHECKS } from "@gray/protocol";
 import type { StreamTimers } from "../client.ts";
 import { countedChecks } from "../sinks.ts";
+import type { LanePeerCall } from "../lane/peer-model.ts";
 import { codexBackend } from "../lane/plan.ts";
 import { receiptChangedBody } from "../lane/stack.ts";
+import { upstreamEnded } from "./attempt-pure.ts";
 import type { Attempt, PeerOutcome } from "./types.ts";
 
 /**
@@ -150,6 +152,40 @@ export function peerBillingMeta(attempt: Attempt, protocol: Protocol, read: Resp
   const counted = attempt.peer?.end?.hosted_tool_calls;
   if (counted === undefined || protocol !== "open_ai_responses" || !codexBackend(attempt.route.record.url)) return read;
   return { ...read, toolCalls: counted };
+}
+
+/**
+ * A buffered hop's stream as its stack VM read it (section 4.7, docs/live-speed.md "The upstream's form"): a Codex
+ * route's stack VM asks its vendor for a stream behind a buffered client (D129) and says in `end`
+ * (`upstream_stream_timing`) how long before it wrote the hop's `head` its upstream's first content and end came, on
+ * its own clock. The attempt is then measured as a stream, its failures too: each instant is the entry's stamp of that
+ * head (`headReceivedAtMs`) less its age, so no clock is shared, and the head's transit moves both instants alike,
+ * which leaves their difference (the decode interval) the stack VM's own. The first content's gives the attempt's time
+ * to first token; the end's its end (`readEndMs`), in place of the hop body's read (`nativeAnswer`); an end not reported
+ * leaves the attempt's own. An age that would fall before the attempt started is left out, the streamed form kept.
+ *
+ * Nothing changes without the member (a stack VM before it, an entry that did not name it: the attempt stays in the
+ * request's buffered form), for a client's own stream (its hop is a stream, timed here as one), or for a hop whose
+ * `head` was a stream. Called once, as the attempt ends (`endAttempt`, before it takes its end), on the `end` already in.
+ */
+export function peerStreamTiming(attempt: Attempt, clientStream: boolean): void {
+  const peer = attempt.peer;
+  const timing = peer?.end?.upstream_stream_timing;
+  if (peer === undefined || timing === undefined || !peerReportsStream(peer, clientStream)) return;
+  attempt.upstreamTransfer = "streamed";
+  const head = peer.headReceivedAtMs;
+  if (head === null) return;
+  /** The entry's instant `age` before the head, or null for none or for one before the attempt started. */
+  const before = (age: bigint | null): number | null => (age === null || Number(age) > head - attempt.startedAt ? null : head - Number(age));
+  const first = before(timing.first_content_to_head_ms);
+  const end = before(timing.read_end_to_head_ms);
+  if (first !== null) attempt.ttftMs ??= first - attempt.startedAt;
+  if (end !== null) upstreamEnded(attempt, end);
+}
+
+/** Whether `peer`'s `end` reports a stream its stack VM asked of its vendor for a buffered hop (`peerStreamTiming`). */
+export function peerReportsStream(peer: LanePeerCall, clientStream: boolean): boolean {
+  return peer.end?.upstream_stream_timing !== undefined && !clientStream && peer.head?.stream === false;
 }
 
 /**

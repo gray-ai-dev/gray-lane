@@ -24,7 +24,7 @@ import { sha256 } from "@noble/hashes/sha2";
 import { compareUtf8, isObject, asArray, asBool, asF64, asStr, asU64, get, item, toJsonString, type Json } from "@gray/json";
 import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import { recordParamsWithinBounds } from "./policy.ts";
-import { addAttempt, emptyDelta, deltaEmpty, emptyRecord, mergeDelta, recordFromJson, summaryOf, type AttemptMeasure } from "./record.ts";
+import { addAttempt, emptyDelta, deltaEmpty, emptyRecord, estimateFiguresValid, mergeDelta, recordFromJson, summaryOf, type AttemptMeasure } from "./record.ts";
 import { feedColumnSample, feedColumnsCount, SampleColumns, type FeedColumns } from "./samples.ts";
 import { DEFAULT_RECORD_PARAMS, type FeedCircuit, type FeedRecord, type LongRecord, type RecordParams, type RecordSummary, type SummaryEstimate } from "./utility-types.ts";
 
@@ -902,7 +902,8 @@ export type FeedSample = readonly [n: number, atMs: number, success: 0 | 1, retr
  * A feed answer's data bytes (the soak's bytes per check, endpoint.md section 12): each key's columns (their typed arrays'
  * bytes), its text (UTF-8), 16 bytes per failure, 48 for its own fields (its run, last observation and trial) and 10 for
  * its circuit when it carries one (r17: the cooldown's end and two flags), each removed key's text, and each root's
- * record (r17, `FeedAnswer.records`: the root's name and 80 for the summary's ten numbers) and each removed record's name.
+ * record (r17, `FeedAnswer.records`: the root's name and 80 for the summary's ten numbers, and 56 for its buffered
+ * estimate's seven members when it has one, r26) and each removed record's name.
  * Within a few percent of a full answer's V8-serialized size (17.25 MB V8 against 16.32 MB of data at 4,096 keys x 128
  * samples, ten failures a key; workers/gateway/measure/ranking-heap.ts); a delta's V8 size per key is about 140 bytes more
  * (each key's object and its failures' field names), docs/cloudflare-native/endpoint.md 12.1.
@@ -911,7 +912,7 @@ export function feedAnswerBytes(answer: FeedAnswer): number {
   let bytes = 0;
   for (const k of answer.keys) bytes += k.samples.nAt.byteLength + k.samples.measures.byteLength + k.samples.flags.byteLength + utf8.encode(k.key).length + 16 * (k.failures?.length ?? 0) + 48 + (k.circuit === undefined ? 0 : FEED_CIRCUIT_BYTES);
   for (const key of answer.removed) bytes += utf8.encode(key).length;
-  for (const r of answer.records ?? []) bytes += utf8.encode(r.root).length + FEED_RECORD_BYTES;
+  for (const r of answer.records ?? []) bytes += utf8.encode(r.root).length + FEED_RECORD_BYTES + (r.summary.est === undefined ? 0 : FEED_ESTIMATE_BYTES);
   for (const root of answer.removedRecords ?? []) bytes += utf8.encode(root).length;
   return bytes;
 }
@@ -920,6 +921,8 @@ export function feedAnswerBytes(answer: FeedAnswer): number {
 export const FEED_CIRCUIT_BYTES = 10;
 /** A root's record summary in a feed answer's data bytes (`feedAnswerBytes`), beside its name: its ten numbers. */
 export const FEED_RECORD_BYTES = 80;
+/** A record summary's buffered estimate in a feed answer's data bytes (`feedAnswerBytes`, r26): its seven members. */
+export const FEED_ESTIMATE_BYTES = 56;
 
 /** `samples` in columns, as a feed answer carries them (`FeedKey.samples`). */
 export function feedColumns(samples: readonly FeedSample[]): FeedColumns {
@@ -1078,21 +1081,23 @@ export function feedKeyValid(value: unknown, config: RankingConfig = DEFAULT_RAN
 }
 
 /**
- * Whether `value` is a summary's buffered estimate (`SummaryEstimate`, r24): `n` and `rev` whole numbers up to 2^53 − 1,
- * each figure null or a finite number above 0. A reader takes a summary whose estimate is not one without it.
+ * Whether `value` is a summary's buffered estimate (`SummaryEstimate`, r26): `n` and `rev` whole numbers up to 2^53 − 1
+ * and figures a summary may carry (record.ts `estimateFiguresValid`: each null or a finite number above 0, the available
+ * percentiles in order, and with a state the combinations it allows; no state on the lane wire). A reader takes a
+ * summary whose estimate is not one without it.
  */
 export function summaryEstimateValid(value: unknown): value is SummaryEstimate {
   if (value === null || typeof value !== "object") return false;
   const e = value as Record<string, unknown>;
   const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-  const figure = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v) && v > 0);
-  return count(e.n) && count(e.rev) && figure(e.ttftMs) && figure(e.tps);
+  return count(e.n) && count(e.rev) && estimateFiguresValid({ ttftState: e.ttftState, ttftP50Ms: e.ttftP50Ms, ttftP90Ms: e.ttftP90Ms, ttftP99Ms: e.ttftP99Ms, tps: e.tps });
 }
 
 /** A summary's estimate copied member by member when it is one (`summaryEstimateValid`), else nothing. */
 export function summaryEstimateOf(value: unknown): { readonly est?: SummaryEstimate } {
   if (!summaryEstimateValid(value)) return {};
-  return { est: { n: value.n, ttftMs: value.ttftMs, tps: value.tps, rev: value.rev } };
+  const { n, rev, ttftState, ttftP50Ms, ttftP90Ms, ttftP99Ms, tps } = value;
+  return { est: { n, rev, ...(ttftState === undefined ? {} : { ttftState }), ttftP50Ms, ttftP90Ms, ttftP99Ms, tps } };
 }
 
 /** Whether `value` is a record summary (`RecordSummary`): every count and sum a finite number of at least 0. */
@@ -2027,10 +2032,10 @@ export {
 } from "./preferences.ts";
 
 export * from "./utility-types.ts";
-export { ESTIMATION, isEstimationPoint, type EstimationPoint, type EstimationState } from "@gray/performance";
+export { BUFFERED, isBufferedPoint, type BufferedFigures, type BufferedPoint, type RecordedEstimate } from "@gray/perf-metrics";
 export { modeSourceOf, parseRoutingRequest, resolveRoutingParams, takeRouting, type ModeSource, type RoutingTaken } from "./params.ts";
-export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, drawNumber, effectiveMetrics, excludesEveryRankedCandidate, failedConstraint, lnUtility, rankByUtility, relaxedFloor, workloadCost } from "./utility.ts";
-export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateSummary, estimationOf, mergeDelta, recordFromJson, reviseEstimate, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
+export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, drawNumber, effectiveMetrics, excludesEveryRankedCandidate, failedConstraint, lnUtility, rankByUtility, rankedEstimate, relaxedFloor, workloadCost } from "./utility.ts";
+export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, mergeDelta, recordFromJson, reviseEstimate, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
 export { SessionStore, sessionKey, sessionRedraw, sessionSeed, type SessionRecord, type SessionRouteState } from "./session.ts";
 export { catalogReferencePrice, recordParamsOf, recordParamsWithinBounds, referencePricesOf, routingPolicyDocument, routingPolicyOf, routingPolicyOfText, tauOf, type CatalogPricing, type PolicyRead } from "./policy.ts";
 export * from "./request-routing.ts";

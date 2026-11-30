@@ -103,6 +103,8 @@ export interface StackConfigServiceOptions {
   readonly now: () => number;
   /** `LANE_STACK_POLL_MS`: the bridge poll and table re-push interval, and a push's timeout. */
   readonly pollMs: number;
+  /** How long cached metadata may stay served across failing `stack.config` polls before failing closed. Default `STACK_CONFIG_MAX_STALE_MS`. */
+  readonly maxStaleMs?: number;
   /** `limits.attempts_max`: RETRY_MAX_ATTEMPTS. */
   readonly attemptsMax: number;
   /** How long a rotated account's previous hash stays in egress's table: STREAM_TOTAL_SECONDS in ms. */
@@ -147,11 +149,34 @@ export const STACK_PUSH_HEADER = "x-gray-stack-push";
 /** The digest a version is allocated for when the console has no stack for the relay: nothing is served. */
 const NO_DOCUMENT = "";
 
-/** The bridge's answers that mean "nothing is served for this relay", by status, with their closed codes. */
-const STACK_ABSENT_BY_STATUS: ReadonlyMap<number, string> = new Map([
+/**
+ * How long cached `stack.config` metadata may keep serving across failing polls (replayed_nonce,
+ * nonce_unavailable, 5xx, transport/timeout errors, or any non-absent bridge code) before the VM
+ * fails closed and empties egress's table. Matches `LANE_RELAY_ABSENCE_MS` / `SNAPSHOT_TTL_SECONDS` (5 min),
+ * so a sustained bridge failure cannot mask a paused or removed relay indefinitely.
+ */
+export const STACK_CONFIG_MAX_STALE_MS = 300_000;
+
+type StackAbsentCode = NonNullable<StackHealthView["absent"]>;
+
+/**
+ * Fallback mapping when an older lane-bridge omits `x-gray-bridge-code`: 404 -> `unknown_relay`,
+ * 409 -> `stack_config_refused`. When the bridge sends a validated `x-gray-bridge-code` header,
+ * only the two named codes mean absent; any other code (such as `replayed_nonce` or an unknown code)
+ * means not absent and falls through to the bounded poll-failure path.
+ */
+const STACK_ABSENT_BY_STATUS: ReadonlyMap<number, StackAbsentCode> = new Map([
   [404, "unknown_relay"],
   [409, "stack_config_refused"],
 ]);
+
+function stackAbsentCode(error: unknown): StackAbsentCode | undefined {
+  if (!(error instanceof BridgeCallError)) return undefined;
+  if (error.bridgeCode !== null) {
+    return error.bridgeCode === "unknown_relay" || error.bridgeCode === "stack_config_refused" ? error.bridgeCode : undefined;
+  }
+  return STACK_ABSENT_BY_STATUS.get(error.status ?? 0);
+}
 
 /** The fixed body of every answer the config listener refuses or cannot give. */
 const UNAVAILABLE = '{"error":"stack_config_unavailable"}';
@@ -183,6 +208,7 @@ function nextVersion(previous: Numbered | undefined, digest: string, now: bigint
 export class StackConfigService implements StackRelayConfigProvider {
   readonly #options: StackConfigServiceOptions;
   readonly #log: (line: Record<string, unknown>) => void;
+  readonly #maxStaleMs: number;
   #metadata: StackConfigDocument | null = null;
   #entries: readonly string[] | null = null;
   #entryAddrs: ReadonlyMap<string, string> = new Map();
@@ -198,8 +224,12 @@ export class StackConfigService implements StackRelayConfigProvider {
   }
   #have = 0;
   /** Why the bridge serves nothing for the relay (its closed code), or null: logged when it changes. */
-  #absent: string | null = null;
+  #absent: StackAbsentCode | null = null;
   #polledAt: number | null = null;
+  /** When `stack.config` last succeeded while metadata was held; bounds how long failing polls keep serving it. */
+  #lastConfigAt: number | null = null;
+  /** Whether the latest `stack.config` poll failed with a non-absent error. */
+  #lastPollFailed = false;
   #longest: (model: string) => number | undefined = () => undefined;
   /** The latest build, rebuilt on every refresh (fresh used counters), and its versions. */
   #latest: StackDocument | null = null;
@@ -232,6 +262,7 @@ export class StackConfigService implements StackRelayConfigProvider {
   constructor(options: StackConfigServiceOptions) {
     this.#options = options;
     this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#maxStaleMs = options.maxStaleMs ?? STACK_CONFIG_MAX_STALE_MS;
   }
 
   /** The relay this VM is laid out for (`StackRelayConfigProvider`). */
@@ -249,7 +280,9 @@ export class StackConfigService implements StackRelayConfigProvider {
    * bridge serves nothing for the relay (unknown or refused), until the container fetched a document again.
    */
   current(ctx?: { waitUntil(promise: Promise<unknown>): void }): StackRelayConfig | null {
-    if (ctx !== undefined && this.#pollDue()) ctx.waitUntil(this.refresh());
+    const stale = this.#lastPollFailed && this.#isStale();
+    if (ctx !== undefined && (this.#pollDue() || stale)) ctx.waitUntil(this.refresh());
+    if (stale) return null;
     return this.#fetched?.config ?? null;
   }
 
@@ -526,9 +559,37 @@ export class StackConfigService implements StackRelayConfigProvider {
     return this.#polledAt === null || this.#options.now() - this.#polledAt >= this.#options.pollMs;
   }
 
-  /** Ask the bridge when due (or when `full`), and the snapshot with it; a failure keeps what is cached. */
+  #isStale(): boolean {
+    return this.#metadata !== null && this.#lastConfigAt !== null && this.#options.now() - this.#lastConfigAt >= this.#maxStaleMs;
+  }
+
+  #clearCachedMetadata(): void {
+    this.#metadata = null;
+    this.#have = 0;
+    this.#fetched = null;
+    this.#rotatedSince.clear();
+    this.#lastConfigAt = null;
+  }
+
+  #expireIfStale(): void {
+    if (!this.#isStale()) return;
+    const ageMs = this.#options.now() - this.#lastConfigAt!;
+    this.#log({
+      level: "warn",
+      event: "lane_stack_config_stale",
+      relay_id: this.#options.relayId,
+      age_ms: ageMs,
+      max_stale_ms: this.#maxStaleMs,
+    });
+    this.#clearCachedMetadata();
+  }
+
+  /** Ask the bridge when due (or when `full`), and the snapshot with it; a failure keeps what is cached up to `#maxStaleMs`. */
   async #poll(full: boolean): Promise<void> {
-    if (!full && !this.#pollDue()) return;
+    if (!full && !this.#pollDue()) {
+      if (this.#lastPollFailed) this.#expireIfStale();
+      return;
+    }
     this.#polledAt = this.#options.now();
     const relayId = this.#options.relayId;
     try {
@@ -542,9 +603,11 @@ export class StackConfigService implements StackRelayConfigProvider {
         this.#metadata = answer.config;
         this.#have = answer.version;
       }
+      if (this.#metadata !== null) this.#lastConfigAt = this.#options.now();
+      this.#lastPollFailed = false;
       this.#absent = null;
     } catch (error) {
-      const absent = error instanceof BridgeCallError ? STACK_ABSENT_BY_STATUS.get(error.status ?? 0) : undefined;
+      const absent = stackAbsentCode(error);
       if (absent !== undefined) {
         // `unknown_relay` (404): the console has no stack for this relay; `stack_config_refused` (409): it has
         // one that breaks a rule its panel checks did not stop. Either way nothing is served, fail closed:
@@ -554,15 +617,22 @@ export class StackConfigService implements StackRelayConfigProvider {
         // (the bridge client reads no error body, bridge-5): the panel shows it.
         if (this.#absent !== absent) this.#log({ level: "warn", event: "lane_stack_config_absent", relay_id: relayId, code: absent });
         this.#absent = absent;
+        this.#lastPollFailed = false;
         if (absent === "unknown_relay" && this.#options.onUnknownRelay?.(relayId) === true) {
           this.#log({ level: "warn", event: "lane_stack_relay_cleared", relay_id: relayId, code: absent });
         }
-        this.#metadata = null;
-        this.#have = 0;
-        this.#fetched = null;
-        this.#rotatedSince.clear();
+        this.#clearCachedMetadata();
       } else {
-        this.#log({ level: "warn", event: "lane_stack_config_poll_failed", relay_id: relayId, code: errorCode(error) });
+        this.#lastPollFailed = true;
+        this.#log({
+          level: "warn",
+          event: "lane_stack_config_poll_failed",
+          relay_id: relayId,
+          code: errorCode(error),
+          ...(error instanceof BridgeCallError && error.status !== null ? { status: error.status } : {}),
+          ...(error instanceof BridgeCallError && error.bridgeCode !== null ? { bridge_code: error.bridgeCode } : {}),
+        });
+        this.#expireIfStale();
       }
     }
     try {

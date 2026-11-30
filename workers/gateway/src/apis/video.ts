@@ -198,7 +198,9 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
     size: typeof size === "string" ? size : null,
     state: object.state,
     failure: object.state === "failed" ? "provider_failed" : null,
-    createdAtMs: createdAt,
+    // The job's wait runs from when the create was sent, not from its answer (r25): a provider that finishes within
+    // the create would otherwise read as no wait. The deadline runs from now, as before.
+    createdAtMs: attempt.sentAtMs ?? createdAt,
     deadlineMs: createdAt + cfg.videoJobTtlSeconds * 1000,
   };
   // The provider's answer is read: the record and a terminal object's settlement wait what the post phase leaves.

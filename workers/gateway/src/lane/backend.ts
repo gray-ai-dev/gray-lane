@@ -4,6 +4,7 @@ import { ApiError, ERROR_BODY_WAIT_MS, isErrorBody } from "@gray/errors";
 import { isObject, parseStrictBytes, readSerdeBytes, toJsonString, type Json } from "@gray/json";
 import { stackBodyDigest, StackEventDigester, type LaneProtocol } from "@gray/lane";
 import {
+  BridgeWireError,
   encodePeerFrame,
   encodePeerRefusal,
   fitStackTrace,
@@ -24,6 +25,7 @@ import {
   type StackTraceDto,
 } from "@gray/lane-wire";
 import { safeUsageCounters } from "@gray/ledger-keys";
+import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { type AnswerChecks, bufferedUsage, COUNT_REPLY_LIMIT, countReply, countTarget, type HostedToolCalls, inspectedCountRequest, parseResponse, StreamBillingObserver, UNCOUNTED_CHECKS } from "@gray/protocol";
 import { AnswerRelay, keepsAnswerText } from "../answer.ts";
 import { AFTER_CLIENT_LEFT_MS, ClientPresence, ClientStream, errorFrame, type StreamTimers } from "../client.ts";
@@ -73,7 +75,8 @@ import type { LaneState, StackTransport } from "./types.ts";
  *   lane's trust gate, the null rule and the terminal check; Gray's error frame ends a stream cut after release;
  * - a buffered answer passes through `AnswerRelay`; a buffered Codex request is answered the terminal event's
  *   `response` (`completedResponse`, D129), and the hosted tool calls its stream reported go in `end.hosted_tool_calls`
- *   to an entry that reads them, since the entry gets that response alone.
+ *   to an entry that reads them, since the entry gets that response alone; so do when its first content and its end
+ *   came (`end.upstream_stream_timing`), for the entry to measure the attempt as the stream it was.
  *
  * What differs from `InferenceRun`'s answer to a client is only what is not the attempt's: the stream relay's `settle`
  * records the usage the vendor reported instead of charging it (the `end` frame's `usage`, `safe_usage_counters`'
@@ -344,6 +347,17 @@ class BackendRun {
   readonly #readsHostedTools: boolean;
   /** A buffered Codex answer's hosted tool calls, counted from its stream (`#codex`): none for any other answer. */
   #hostedTools: HostedToolCalls = {};
+  /** The entry named `upstream_stream_timing`: it measures a buffered hop's forced stream from `end` (`#streamTiming`). */
+  readonly #readsStreamTiming: boolean;
+  /**
+   * A buffered Codex hop (D129): its vendor is asked for a stream (stack-rewrite.ts), decided before the call goes, so
+   * a dialed call that failed before any read says so too (`#end`).
+   */
+  #forcedStream = false;
+  /** When the forced stream's first content and its upstream's end were read (`#codex`), and when the head was written. */
+  #firstContentAt: number | null = null;
+  #upstreamEndAt: number | null = null;
+  #headAt: number | null = null;
   /** The vendor's own error event that ended its stream before the commit (`primeStream`'s `event`), as it came. */
   #vendorEvent: Json | null = null;
   /** Why the receipt was not signed (a closed word, `receiptProblem`), once `#receipt` failed. */
@@ -368,6 +382,7 @@ class BackendRun {
     this.#readsGateRefused = reads.has("gate_refused");
     this.#readsGateCut = reads.has("gate_cut");
     this.#readsHostedTools = reads.has("hosted_tools");
+    this.#readsStreamTiming = reads.has("upstream_stream_timing");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
     // it, not once a full queue stopped it (case B, 2026-11-26), so the signal is what tells the hop left.
     this.#presence = new ClientPresence(input.request.signal, input.clock, 0);
@@ -404,7 +419,7 @@ class BackendRun {
     if (!this.#headed) await this.#head(this.#status, false);
     let frame: Uint8Array | null = null;
     try {
-      frame = encodePeerFrame({ event: "end", end: this.#end(call, ended, receipt, trace) });
+      frame = peerEndFrame(this.#end(call, ended, receipt, trace));
     } catch (error) {
       // An `end` the wire refuses (a dialed attempt whose receipt could not be signed, to an entry that does not read
       // `receipt_refused`): the hop ends without it, which the entry reads as a broken answer (after its commit,
@@ -454,6 +469,12 @@ class BackendRun {
     const served = ended.outcome === "served" || ended.outcome === "vendor_error" || ended.outcome === "cut" ? (call?.served?.n ?? attempts.at(-1)?.n ?? null) : null;
     const usage = this.#rawUsage === null ? null : peerUsageOf(this.#rawUsage);
     const vendorEvent = this.#vendorEvent;
+    // Egress's word that a vendor was reached: its response, a reset on the open connection, or an answer its budget
+    // could not hold (it refuses a call its budget cannot take before the dial with `refused`, not `end`). An accepted
+    // call whose fate the feed never told counts as dialed for failover, and proves no vendor was asked for a stream.
+    const reached = [...(call?.feed.attempts.values() ?? [])].some(
+      (attempt) => attempt.response !== null || attempt.end?.reason === "vendor_reset" || attempt.end?.reason === "egress_limit",
+    );
     return {
       outcome: ended.outcome,
       dialed,
@@ -483,7 +504,27 @@ class BackendRun {
         : {}),
       // A served buffered Codex answer's hosted tool calls, counted from its stream, to an entry that reads them.
       ...(ended.outcome === "served" && this.#readsHostedTools ? peerHostedToolsOf(this.#hostedTools) : {}),
+      // A dialed buffered Codex hop's stream, whatever became of it, to an entry that reads it, once egress's feed shows a
+      // vendor reached: a `relay_failed` whose feed could not tell asked no vendor for a known stream.
+      ...(dialed && reached && this.#forcedStream && this.#readsStreamTiming ? { upstream_stream_timing: this.#streamTiming() } : {}),
     };
+  }
+
+  /**
+   * `end.upstream_stream_timing`: how long before the head it wrote this attempt's upstream showed its first content and
+   * its end, in whole milliseconds on this VM's clock; null for what was not observed (no content, a read cut before its
+   * end, a call that failed before any read), and for a reading of no usable range or order (a clock that went back).
+   */
+  #streamTiming(): NonNullable<PeerEndDto["upstream_stream_timing"]> {
+    const head = this.#headAt;
+    const age = (at: number | null): bigint | null => {
+      if (at === null || head === null) return null;
+      const ms = Math.round(head - at);
+      return Number.isSafeInteger(ms) && ms >= 0 && ms <= ATTEMPT_MEASURE_MAX_MS ? BigInt(ms) : null;
+    };
+    const first = age(this.#firstContentAt);
+    const end = age(this.#upstreamEndAt);
+    return { first_content_to_head_ms: first !== null && end !== null && first < end ? null : first, read_end_to_head_ms: end };
   }
 
   /**
@@ -563,6 +604,8 @@ class BackendRun {
       stream = held.canonical.stream;
     }
     this.#stream = stream;
+    // A buffered Responses request on a Codex route goes to its vendor as a stream (D129, stack-rewrite.ts).
+    this.#forcedStream = !isCount && !stream && protocol === "open_ai_responses" && route.vendor === "chatgpt_codex";
     // What the relay's container is sent (relay standard v1.7): the entry forwarded the client's bytes, and the required
     // changes are applied here, so the hop's `received_sha256` stays the client's.
     const body = stackRequestBody({ config: input.config, route, protocol, stream, received: input.body, value: bodyValue, stripModels });
@@ -958,6 +1001,9 @@ class BackendRun {
       heldLimit: cfg.answerHeldMaxBytes,
       inspector,
       billing,
+      // The stream's timing, for `end.upstream_stream_timing` (`#streamTiming`).
+      onContentObserved: (at) => (this.#firstContentAt ??= at),
+      onUpstreamEnd: (at) => (this.#upstreamEndAt ??= at),
     });
     if (read.kind === "left") {
       this.#ownEnd = "client_left";
@@ -1007,6 +1053,8 @@ class BackendRun {
   async #head(status: number, stream: boolean, headers?: PeerErrorHeadersDto): Promise<void> {
     if (this.#headed) return;
     this.#headed = true;
+    // What `end.upstream_stream_timing` counts to, taken before the head's write waits on the hop.
+    this.#headAt = this.#input.clock();
     this.#status = status;
     this.#answerStream = stream;
     await this.#hop.write(encodePeerFrame({ event: "head", head: { status: BigInt(status), stream, ...(headers === undefined ? {} : { headers }) } }));
@@ -1106,6 +1154,21 @@ class BackendRun {
       ...(this.#grayBody ? { grayErrorOnly: true } : {}),
       ...(served && left ? { servedAs: "client_left" as const } : served && call.streamed ? { servedAs: "codex_terminal_response" as const } : {}),
     };
+  }
+}
+
+/**
+ * The `end` frame of `end`. One that its stream's timing alone takes past the frame limit goes without it, once: that
+ * member is a measurement, and the answer's outcome, usage and receipt fit as they did. Anything else the wire refuses
+ * throws, as before (`run`).
+ */
+export function peerEndFrame(end: PeerEndDto): Uint8Array {
+  try {
+    return encodePeerFrame({ event: "end", end });
+  } catch (error) {
+    if (!(error instanceof BridgeWireError) || error.code !== "body_too_large" || end.upstream_stream_timing === undefined) throw error;
+    const { upstream_stream_timing: _left, ...without } = end;
+    return encodePeerFrame({ event: "end", end: without });
   }
 }
 

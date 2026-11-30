@@ -5,7 +5,7 @@
  *
  * Mirrored by crates/gray-gateway/src/utility_types.rs; the server is the reference.
  */
-import type { EstimationSums } from "@gray/performance";
+import type { BufferedFigures, BufferedPoint } from "@gray/perf-metrics";
 
 /** The four presets of the routing parameter design (appendix A). */
 export type Preset = "interactive" | "autonomous" | "standard" | "flex";
@@ -173,21 +173,28 @@ export interface LongRecord {
   readonly ttft: { readonly buckets: readonly (readonly [bucket: number, weight: number])[]; readonly at: number | null };
   readonly ttftCount: number;
   readonly tpsCount: number;
-  /** The buffered estimation's sums (r24, docs "The buffered estimate"); absent until the route's first buffered point. */
+  /** The buffered estimate's window and what was published from it (r26, docs "The buffered estimate"); absent until the route's first buffered point. */
   readonly est?: RecordEstimation;
 }
 
 /**
- * The buffered estimation in a long record (@gray/performance `EstimationSums`): its eleven sums and clock, and what the
- * summary publishes, kept with them: `rev` its revision and `ttftMs` and `tps` its figures (both null while withheld or
- * withdrawn). Each change of the figures (a merge, a new rate cap, another build's figures at a root's start) is the
- * next revision (`reviseEstimate`), so the summary is read from the record alone and a record on disk says what was
- * shown from it.
+ * The coarse state of a buffered estimate's p50/p90 pair, as the estimator says it (@gray/perf-metrics
+ * `BufferedFigures.ttftState`): published, too few points, or enough points that give no reliable pair.
  */
-export interface RecordEstimation extends EstimationSums {
+export type EstimateState = BufferedFigures["ttftState"];
+
+/**
+ * The buffered estimate in a long record (r26): the route's latest buffered points (`points`, oldest first, at most
+ * @gray/perf-metrics `BUFFERED.window`), the points ever accepted (`n`, the evicted ones too), the root time of the last
+ * accepted merge (`at`), and what was published from the window: its revision and figures (@gray/perf-metrics
+ * `BufferedFigures`). Each change of the figures or the state is the next revision (`reviseEstimate`), so the summary is
+ * read from the record alone and a record on disk says what was shown from it.
+ */
+export interface RecordEstimation extends BufferedFigures {
+  readonly n: number;
   readonly rev: number;
-  readonly ttftMs: number | null;
-  readonly tps: number | null;
+  readonly at: number;
+  readonly points: readonly BufferedPoint[];
 }
 
 /** What attempts add to a record (a shard's increments between reports; one attempt's on the server). */
@@ -217,14 +224,19 @@ export interface RecordSummary {
 }
 
 /**
- * A route's buffered estimate as the gateways read it: the points ever weighed, the typical TTFT (ms) and the decode rate
- * (tok/s), both null unless published (a withdrawal: null figures at a higher `rev`), and the revision.
+ * A route's buffered estimate as the gateways read it (r26): the points ever accepted, the revision, and the figures, each
+ * null while withheld (a withdrawal: null figures at a higher `rev`): the TTFT's p50, p90 and p99 (ms) at the route's
+ * typical input and the decode rate (tok/s). `ttftState` says why the pair is withheld; the main feed carries it, the lane
+ * wire does not (a reader there has the figures alone). Nothing of the window or the fit leaves the root.
  */
 export interface SummaryEstimate {
   readonly n: number;
-  readonly ttftMs: number | null;
-  readonly tps: number | null;
   readonly rev: number;
+  readonly ttftState?: EstimateState;
+  readonly ttftP50Ms: number | null;
+  readonly ttftP90Ms: number | null;
+  readonly ttftP99Ms: number | null;
+  readonly tps: number | null;
 }
 
 /** A rank key's circuit as the feed carries it: open, the cooldown's end while open, a probe lease out. */

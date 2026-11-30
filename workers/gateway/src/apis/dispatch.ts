@@ -11,7 +11,7 @@ import { probeAnswered, releasePermit } from "../endpoints.ts";
 import { egressCapacity, egressOwnAnswer, egressRefused, egressSentNothing } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { planPreference } from "../preference.ts";
-import type { Route } from "../routes.ts";
+import { estimateOf, type Route } from "../routes.ts";
 import type { GatewaySnapshot } from "../snapshot.ts";
 import { AttemptEvidence } from "../traffic-evidence.ts";
 import type { MediaCandidate, Attempt, HeadPermit, ApiRunCore } from "./state.ts";
@@ -135,7 +135,9 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
     const r = route.record;
     // A model API's answer is evidence of its base check alone (`answered`): no JSON output, no coding agent.
     const evidence = new AttemptEvidence({ endpointId: r.endpointId, credentialGeneration: r.credentialGeneration, configFingerprint: r.configFingerprint, model: r.model, protocol: r.protocol }, false, null);
-    const attempt: Attempt = { candidate: byId.get(route.record.endpointId)!, route, index, permit, startedAt: clock(), controller: new AbortController(), status: null, ended: false, next, committed: false, retest, evidence, ranked, entry };
+    // Its route's estimate as the ranking that last ranked it read it (inference.ts `acquire`, r29).
+    const estimate = estimateOf(run.estimates, route.record, run.stream, run.rankRegionOf);
+    const attempt: Attempt = { candidate: byId.get(route.record.endpointId)!, route, index, permit, startedAt: clock(), controller: new AbortController(), status: null, ended: false, next, committed: false, retest, evidence, ranked, entry, ...(estimate === undefined ? {} : { estimate }) };
     run.current = attempt;
     // The receipt id and forwarded draft this attempt may replace, kept so a failure of egress before it connected the
     // provider puts them back as they were (inference.ts, D72).

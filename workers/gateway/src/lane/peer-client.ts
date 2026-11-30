@@ -1130,6 +1130,8 @@ export class PeerCall implements LanePeerCall {
   /** The envelope's digest (`peer.forwarded`), once one was signed. */
   envelopeSha256: string | null = null;
   head: PeerHeadDto | null = null;
+  /** When `head` was read, by the entry's clock (`LanePeerCall.headReceivedAtMs`). */
+  headReceivedAtMs: number | null = null;
   /**
    * The hop's `end`, once it came. Its `checks` (r14) are the attempt's two answer checks as the stack VM's gate made
    * them, the only ones of a peer attempt (the entry gets no byte of an answer refused there); absent from a stack VM
@@ -1408,6 +1410,7 @@ export class PeerCall implements LanePeerCall {
     this.envelopeSha256 = sha256BareHex(peerEnvelopeBytes(envelope));
     this.failure = null;
     this.egressRefusal = null;
+    this.headReceivedAtMs = null;
     this.#mayHold = false;
     let response: Response;
     try {
@@ -1464,6 +1467,9 @@ export class PeerCall implements LanePeerCall {
     }
     if (frame === "eof" || frame.event !== "head") return frame === "eof" ? this.#unknown("peer_failed_after_send", true) : this.#unknown("peer_invalid", true);
     this.head = frame.head;
+    // As the winning head is taken, before its body is handed on or its error frames read: the instant the stack VM's
+    // stream timing counts back from (`end.upstream_stream_timing`).
+    this.headReceivedAtMs = input.clock();
     if (frame.head.status === 200n) return { kind: "answered", response: this.#answer(frame.head) };
     // Not committed: the vendor's error body in `data`, or nothing, then `end` (PR 4: `end` follows at once).
     const body: Uint8Array[] = [];

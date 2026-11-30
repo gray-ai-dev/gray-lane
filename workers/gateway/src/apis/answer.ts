@@ -14,6 +14,7 @@ import { releaseHold, endAttempt, abandon } from "./hold.ts";
 import { refuse, record } from "./record.ts";
 import { settle } from "./settle.ts";
 import { dropEntryBody } from "./send.ts";
+import { permitKey } from "./pure.ts";
 
 /**
  * 8. The answer of a model API other than video creation: read, checked and metered (media-answer.ts),
@@ -86,6 +87,8 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       answerFailed(run, attempt, current, handOver, read.error, read.reason, read.why, read.supplierFailure, read.upstreamMayStillWork);
       return;
     }
+    // r25: the images an image answer delivered, kept here until its client has them (`recordImages`).
+    let images: number | undefined;
     if (read.billed.kind === "refused") {
       // The model's refusal of the request in an answer of its own (inference.rs `refused_answer` on main):
       // delivered as it came, charged nothing, and neither for nor against the route.
@@ -99,6 +102,7 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
         return;
       }
       endAttempt(run, attempt, { kind: "success" }, false, null);
+      images = read.deliveredImages;
     }
     const out = await current.deliver();
     if (out.kind === "whole") {
@@ -111,6 +115,8 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       headers.set("x-gray-attempt", String(attempt.index + 1));
       run.ttfbMs = clock() - run.started;
       handOver(new Response(out.bytes, { status: 200, headers }));
+      // Handed over to a client already gone (it left during the settlement) is not delivered (review r25 finding 2).
+      if (!run.presence.gone) recordImages(run, attempt, images);
       try {
         record(run, 200, "completed", null);
       } catch (error) {
@@ -123,6 +129,7 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
     }
     run.responseBytes = current.written;
     run.responseComplete = out.delivered;
+    if (out.delivered) recordImages(run, attempt, images);
     try {
       if (out.delivered || !run.presence.gone) {
         record(run, 200, "completed", null);
@@ -155,6 +162,18 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
   });
   run.ctx.waitUntil(relayed);
   return handed;
+}
+
+/**
+ * r25 (docs/live-speed.md): the images `attempt`, the one that served, delivered (`MediaRead.deliveredImages`), on its
+ * record once its client has the whole answer: handed over whole to a client still there, or streamed to its last
+ * byte. Not through `endAttempt`, whose facts go to its release: its duration, outcome and release stay as they were.
+ * Nothing for an answer that counts no images.
+ */
+function recordImages(run: ApiRunCore, attempt: Attempt, images: number | undefined): void {
+  if (images === undefined) return;
+  const at = run.attemptAt.get(permitKey(attempt.permit));
+  if (at !== undefined) run.attempts[at] = { ...run.attempts[at]!, deliveredImages: images };
 }
 
 /** An answer's failure before or after its response started: the endpoint's outcome, the hold released, the client told. */

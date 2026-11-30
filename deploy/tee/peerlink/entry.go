@@ -27,7 +27,7 @@ type entrySession struct {
 	opened            time.Time
 	pinned            bool        // guarded by entry.mu
 	cosigned          bool        // guarded by entry.mu; verified LANE_BRIDGE_KEY_SEED co-signature
-	issuedMS          int64       // guarded by entry.mu; monotonic on pinned/co-signed same-session redial
+	issuedMS          int64       // guarded by entry.mu; non-decreasing on pinned/co-signed same-session redial
 	dropped           bool        // guarded by entry.mu
 	cancelFn          func()      // guarded by entry.mu; closes an in-progress attach handshake
 	unverifiedTimer   *time.Timer // guarded by entry.mu; bounds total unverified lifetime from opened
@@ -171,9 +171,11 @@ func (e *entry) handler() http.Handler {
 //     stalled unhandshaken sockets older than attachHandshakeGrace are preempted when full.
 //
 // Redial replacement rules:
-//   - An unsigned unverified attach never replaces an existing session id.
+//   - An unsigned unverified attach may replace only an existing unsigned unverified session of the same
+//     (relay, keyset) carrying an equal non-zero issuedMS (the lane already verified signature equality);
+//     it never replaces a pinned or co-signed session.
 //   - When replacing a pinned or co-signed session, a redial must keep the same (relay, keyset), never
-//     downgrade pinned to unverified, and carry a strictly greater issuedMS.
+//     downgrade pinned to unverified, and carry a non-decreasing issuedMS (equal or greater; strictly older refused).
 //   - A pinned or co-signed attach always replaces an unsigned unverified session (blocking session-id squatting).
 func (e *entry) reserve(a attachHeader) (*entrySession, int, string) {
 	e.mu.Lock()
@@ -183,13 +185,14 @@ func (e *entry) reserve(a attachHeader) (*entrySession, int, string) {
 	old := e.sessions[a.session]
 	if old != nil {
 		if !reserved {
-			return nil, http.StatusConflict, codeAttachConflict
-		}
-		if old.pinned || old.cosigned {
+			if old.pinned || old.cosigned || old.relay != a.relay || old.keyset != a.keyset || old.issuedMS == 0 || a.issuedMS != old.issuedMS {
+				return nil, http.StatusConflict, codeAttachConflict
+			}
+		} else if old.pinned || old.cosigned {
 			if old.relay != a.relay || old.keyset != a.keyset || (old.pinned && !a.pinned) {
 				return nil, http.StatusConflict, codeAttachConflict
 			}
-			if old.issuedMS > 0 && (a.issuedMS == 0 || a.issuedMS <= old.issuedMS) {
+			if old.issuedMS > 0 && (a.issuedMS == 0 || a.issuedMS < old.issuedMS) {
 				return nil, http.StatusConflict, codeAttachConflict
 			}
 		}

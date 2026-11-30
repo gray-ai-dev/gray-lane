@@ -1,4 +1,5 @@
 import { asNumber, bridgeCall, laneEventsDtoOf, laneIndexMessageDtoOf, lanePointsDtoOf, laneServiceEventsDtoOf, RECORDS_TARGET } from "@gray/lane-wire";
+import { deliveredImagesOf, type RouteAttempt } from "@gray/request-index";
 import type { RequestIndexMessage, Sinks } from "../../sinks.ts";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
 
@@ -50,19 +51,57 @@ function withoutChecks<R extends object>(routing: R): R {
   return rest as R;
 }
 
+/** A route attempt without the images it delivered (r25): what a bridge before them knows. */
+const withoutDeliveredImages = ({ deliveredImages: _images, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries an attempt's delivered images: one that holds, the only kind `laneIndexRowDtoOf` sends. */
+const countsImages = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => deliveredImagesOf(a) !== undefined) === true;
+
+/** A route attempt without recorded routing estimates (r29): what a bridge before them knows. */
+const withoutRecordedEstimates = ({ estimatedTtftP50Ms: _ttft, estimatedOutputTps: _tps, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries a recorded routing estimate on any route attempt. */
+const hasRecordedEstimates = (row: RequestIndexMessage["rows"][number]): boolean =>
+  row.routeAttempts?.some((a) => a.estimatedTtftP50Ms !== undefined || a.estimatedOutputTps !== undefined) === true;
+
+/** A route attempt without `inSession` (r28): what a bridge of Z18 knows. */
+const withoutInSession = ({ inSession: _inSession, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `inSession` on any route attempt. */
+const hasInSession = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.inSession !== undefined) === true;
+
+/** What `withoutRefused` took out of a message: the member it names in its log line. */
+type Downgrade = "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+
 /**
- * `message` without its routing records' `checks`, after a bridge answered 400 to it (`RemoteSinks.sendIndex`); null when
- * the failure is another, or no row states the member: the failure stands. The routing record's `checks` gains words
- * after release Z18's bridge (main f95e9fa2f) took the member: that bridge knows `unapplied` and refuses `relaxed`
- * (2026-11-26, docs/utility-routing.md "Constraints and the price cap"), so an entry at it, or before its bridge is
- * deployed, loses only the word. Every other member of a row (the route attempts with their measures and provider
- * failure, the routing record and its preset's source, the content reason `confidential`, the serving entry, a stack
- * route's trace) is one Z18's bridge takes, so a refusal of those is not taken for a missing member. Only a bridge's
- * answer comes here: a document the CVM's own check refused (`laneIndexRowDtoOf` projects nothing it would) was never sent.
+ * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
+ * was taken, the newest member first: its route attempts' delivered images (r25), recorded routing estimates (r29),
+ * `inSession` (r28), then its routing records' `checks`. Null when the failure is another, or no row carries a member
+ * of that kind: the failure stands. Release Z18's bridge (main f95e9fa2f), the oldest any environment runs or rolls
+ * back to, refuses all four: it predates delivered images, recorded estimates, and `inSession`, and of `checks` it
+ * knows `unapplied` and refuses `relaxed` (2026-11-26, docs/utility-routing.md "Constraints and the price cap"). So an
+ * entry at a rolled-back bridge, or before its bridge is deployed, loses only those fields rather than dropping rows.
+ * Every other member of a row (the route attempts with their measures and provider failure, the routing record and its
+ * preset's source, the content reason `confidential`, the serving entry, a stack route's trace) is one Z18's bridge
+ * takes, so a refusal of those is not taken for a missing member. Only a bridge's answer comes here: a document the
+ * CVM's own check refused (`laneIndexRowDtoOf` projects nothing it would) was never sent.
  */
-function withoutRefusedChecks(error: unknown, message: RequestIndexMessage): RequestIndexMessage | null {
-  if (!(error instanceof BridgeCallError) || error.status !== 400 || !message.rows.some(statesChecks)) return null;
-  return { ...message, rows: message.rows.map((row) => (statesChecks(row) ? { ...row, routing: withoutChecks(row.routing!) } : row)) };
+function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
+  if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
+  const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(countsImages)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutDeliveredImages) })), downgrade: "delivered_images" };
+  }
+  if (message.rows.some(hasRecordedEstimates)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutRecordedEstimates) })), downgrade: "recorded_estimates" };
+  }
+  if (message.rows.some(hasInSession)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutInSession) })), downgrade: "in_session" };
+  }
+  if (message.rows.some(statesChecks)) {
+    return { message: rows((row) => (statesChecks(row) ? { ...row, routing: withoutChecks(row.routing!) } : row)), downgrade: "checks" };
+  }
+  return null;
 }
 
 export class RemoteSinks extends BridgeClient implements Sinks {
@@ -77,27 +116,29 @@ export class RemoteSinks extends BridgeClient implements Sinks {
     this.#log = options.log ?? ((line) => console.warn(JSON.stringify(line)));
   }
 
-  /** How many times these sinks sent index rows again without a member a bridge refused (`withoutRefusedChecks`). */
+  /** How many times these sinks sent index rows again without a member a bridge refused (`withoutRefused`). */
   get downgrades(): number {
     return this.#downgrades;
   }
 
   /**
-   * The index row as it is: `laneIndexMessageDtoOf` nulls the forbidden columns (M20). A bridge that predates a word of the
-   * routing record's `checks` refuses the row as it refuses any document that is not the op's: 400 `bad_request`
-   * (lane-bridge errors.ts). The rows go again once without the member (`withoutRefusedChecks`), so they are indexed with
-   * the record as an entry before the word wrote it; a document refused for another reason throws. The downgrade is
-   * counted (`downgrades`) and said in one line naming the member, never a value.
+   * The index row as it is: `laneIndexMessageDtoOf` nulls the forbidden columns (M20). A bridge that predates the images
+   * an image attempt delivered (r25) or a word of the routing record's `checks` refuses the row as it refuses any
+   * document that is not the op's: 400 `bad_request` (lane-bridge errors.ts). The rows go again without the newest such
+   * member (`withoutRefused`): first without every attempt's count, every other member kept, so they count in no image
+   * speed (docs/live-speed.md); then without `checks`, so they are indexed with the record as an entry before the word
+   * wrote it. Each is tried once, since rows sent again carry nothing left of it to take out: a document refused for
+   * another reason throws. Each downgrade is counted (`downgrades`) and said in one line naming the member, never a value.
    */
   async sendIndex(message: RequestIndexMessage): Promise<void> {
     try {
       await this.#sendIndex(message);
     } catch (error) {
-      const without = withoutRefusedChecks(error, message);
+      const without = withoutRefused(error, message);
       if (without === null) throw error;
       this.#downgrades += 1;
-      this.#log({ level: "warn", event: "lane_index_downgraded", reason: "checks" });
-      await this.#sendIndex(without);
+      this.#log({ level: "warn", event: "lane_index_downgraded", reason: without.downgrade });
+      await this.sendIndex(without.message);
     }
   }
 

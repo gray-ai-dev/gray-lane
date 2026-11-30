@@ -279,6 +279,11 @@ export interface LanePeerCall {
   /** The envelope's digest, once one was signed (`peer.forwarded`). */
   readonly envelopeSha256: string | null;
   readonly head: PeerHeadDto | null;
+  /**
+   * When the entry read the answering peer's `head`, by its clock: what the stack VM's `end.upstream_stream_timing`
+   * ages count back from (inference/peer-end.ts `peerStreamTiming`). Null before a head was read.
+   */
+  readonly headReceivedAtMs: number | null;
   readonly end: PeerEndDto | null;
   /** Why the hop gave no answer (`peer.failed`). */
   readonly failure: { readonly code: PeerFailedCode; readonly sent: boolean } | null;

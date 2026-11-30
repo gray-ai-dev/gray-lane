@@ -235,9 +235,20 @@ export interface StreamRelayInput {
    * it is read, before any hold (a terminal frame, a tool call under the gate, a frame a stage cannot release yet) or the
    * client's write, and whether or not the client is still there (review r31 finding 3). A gated stream observes it
    * before the inspection (`ToolGate::accept`), an open one once the inspection passed (`relay_open`), the tail once its
-   * inspection passed (`finish_stream_tail`).
+   * inspection passed (`finish_stream_tail`). `atMs`: when it was observed, the upstream's end when the stream had ended
+   * by then (a stream primed to its end, its frames read again later, or content in its tail): never past that end.
    */
-  readonly onContentObserved?: () => void;
+  readonly onContentObserved?: (atMs: number) => void;
+  /**
+   * The upstream's stream ended (`atMs`: when its reader first read the end, before the tail is decoded, the answer
+   * settled or a held frame went out): once, for a stream that reached its end; never for one cut, silent, past its
+   * deadline or left by its client before it. The attempt's end for its measure and its record, as a buffered
+   * attempt's is when its body's read ended (inference `Attempt.readEndMs`). The reader tells it
+   * (`UpstreamReader.onEnd`): a stream its priming read to its end is told at once, before the relay reads a frame
+   * again, so a relay that ends early after (the client gone, a frame refused) still tells it. A priming given its
+   * own (`PrimeInput.onUpstreamEnd`) was told through the same reader; the same callback given to both is told once.
+   */
+  readonly onUpstreamEnd?: (atMs: number) => void;
   /** Every frame's decoded events, and the tail's, in upstream order (the record counts the answer's tool calls). */
   readonly onEvents?: (events: readonly CanonicalEvent[]) => void;
   /** What each inspection found (the record's trust findings). */
@@ -359,6 +370,10 @@ export class UpstreamReader {
   /** Chunks read once and handed back (`requeue`): the next reads return them first, in order. */
   private queued: Uint8Array[] = [];
   private queuedLength = 0;
+  /** When a read first found the stream's end: a priming that read it hands it on with the reader. */
+  private endedAtMs: number | null = null;
+  /** Who is told the stream's end (`onEnd`), each once: when it was told, or will be. */
+  private readonly endListeners = new Set<(atMs: number) => void>();
   constructor(body: ReadableStream<Uint8Array>, presence: ClientPresence, clock: () => number) {
     this.reader = body.getReader();
     this.presence = presence;
@@ -383,6 +398,22 @@ export class UpstreamReader {
   /** How many chunks are handed back and not yet read again. */
   get queuedChunks(): number {
     return this.queued.length;
+  }
+
+  /** When a read first found the stream's end (epoch ms), the chunks handed back read again or not; null before. */
+  get endedAt(): number | null {
+    return this.endedAtMs;
+  }
+
+  /**
+   * Tells `listener` when a read first finds the stream's end (`endedAt`), once: at once when one has (a priming read
+   * the stream to its end, the relay reads its frames again after), else as that read returns, before its caller
+   * reads on. A listener given again is not told again.
+   */
+  onEnd(listener: (atMs: number) => void): void {
+    if (this.endListeners.has(listener)) return;
+    this.endListeners.add(listener);
+    if (this.endedAtMs !== null) listener(this.endedAtMs);
   }
 
   /**
@@ -430,7 +461,14 @@ export class UpstreamReader {
         if (result.kind === "left") continue;
         this.pending = null;
         if (result.kind === "broken") return { kind: "broken" };
-        if (result.r.done) return { kind: "eof" };
+        if (result.r.done) {
+          if (this.endedAtMs === null) {
+            const at = this.clock();
+            this.endedAtMs = at;
+            for (const listener of this.endListeners) listener(at);
+          }
+          return { kind: "eof" };
+        }
         return { kind: "chunk", bytes: result.r.value };
       } finally {
         clearTimeout(timer);
@@ -468,6 +506,9 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   const observer = new StreamObserver(protocol);
   const frames = new SseFrames();
   const upstream = input.primed?.upstream ?? new UpstreamReader(input.body, presence, clock);
+  // The attempt's end for its measure and its record, before the tail, the charge and the held frames: told at once for
+  // a stream its priming read to its end, so neither a slow client's writes since nor an early end of this relay is in it.
+  if (input.onUpstreamEnd !== undefined) upstream.onEnd(input.onUpstreamEnd);
   /** When the upstream last sent a byte; its headers, before any. */
   let lastByteAt = clock();
   // The bytes the priming read and did not hand back (keep-alives it let go): the rest it handed
@@ -489,7 +530,9 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   const observeContent = (events: readonly CanonicalEvent[]): void => {
     if (contentObserved || !carriesContent(events)) return;
     contentObserved = true;
-    input.onContentObserved?.();
+    // A stream that ended before its content was read again (a priming that read it to its end) observed it no
+    // later than its end: the wait for a slow client's write since is no part of the attempt.
+    input.onContentObserved?.(upstream.endedAt ?? clock());
   };
   const held: Uint8Array[] = [];
   let heldBytes = 0;
@@ -673,6 +716,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
       if (over !== null) return over;
       continue;
     }
+    // The reader told the upstream's end as it read it (`onUpstreamEnd`).
     if (next.kind === "eof") break;
     // The client left and the upstream did not end while the Worker could still read it.
     if (next.kind === "left") return left("client_left_unread");
@@ -929,6 +973,12 @@ export interface PrimeInput {
   readonly inspector: StreamInspector;
   /** A refusal of a held frame, for the record (what passes is recorded by the relay). */
   readonly onRefused?: (verdict: GateVerdict) => void;
+  /**
+   * The upstream's stream ended (`atMs`: when the reader first read the end): told through the reader
+   * (`UpstreamReader.onEnd`) as priming reads it, whatever priming does after (it commits, it fails, a limit of Gray's
+   * own), and as the relay that reads the committed stream on reads it (`StreamRelayInput.onUpstreamEnd`): once.
+   */
+  readonly onUpstreamEnd?: (atMs: number) => void;
   readonly answerLimit: number;
   /** The most bytes one frame may take while it is assembled (at most the answer limit). */
   readonly frameLimit?: number;
@@ -982,6 +1032,7 @@ export interface PrimeInput {
 export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   const { protocol, inspector, clock } = input;
   const upstream = input.response.body === null ? null : new UpstreamReader(input.response.body, input.presence, clock);
+  if (input.onUpstreamEnd !== undefined) upstream?.onEnd(input.onUpstreamEnd);
   const limit = input.answerLimit;
   // ANSWER_HELD_MAX_BYTES; tests that prime one stream alone may leave it out (only the answer limit then).
   const heldLimit = input.heldLimit ?? Number.MAX_SAFE_INTEGER;

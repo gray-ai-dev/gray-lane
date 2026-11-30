@@ -3,7 +3,7 @@ import type { FeedAnswer, FeedHave } from "@gray/routing";
 import { dedupedLaneRelays, entryEndpointRoute, laneRelayOf, type EntryRouteFacts, type GatewaySealedLaneRelay, type GatewayStackLaneRelay, type Snapshot } from "@gray/snapshot";
 import { gatewaySnapshotOf, type AgeJudgement, type Runner, type SnapshotAnswer, type SnapshotSource } from "../../snapshot.ts";
 import type { LaneRelay, LaneRelayRegistry } from "../types.ts";
-import { BridgeClient, type BridgeClientOptions } from "./client.ts";
+import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
 
 /**
  * The snapshot over the bridge (design v2 section D, M19).
@@ -36,11 +36,12 @@ import { BridgeClient, type BridgeClientOptions } from "./client.ts";
  *   Every bridge deployed since release Z12 takes the members. The boot's warm read fills the same cache and reads the
  *   same way (`entry.ts` `warmLane`); the registry's boot read and intake's sources read without them whatever the
  *   cache passes.
- * - `ranking_records` (r17, docs/utility-routing.md "The feed") and `ranking_est` (r24): a read of the feed's changes
- *   (`all`, `since`) names both, and the bridge answers the roots' long records, each with its estimate (`est`), the
- *   roots whose record went and each key's circuit with them; the base takes them as the main gateway's takes a
- *   replica's. Release Z18's bridge (main f95e9fa2f), the oldest an entry of this code meets or rolls back to, takes
- *   both, so they are always named, and a 400 throws as any other failure.
+ * - `ranking_records` (r17, docs/utility-routing.md "The feed") and `ranking_est=quantiles` (r26): a read of the feed's
+ *   changes (`all`, `since`) names both, and the bridge answers the roots' long records, each with its estimate's
+ *   percentiles (`est`), the roots whose record went and each key's circuit with them; the base takes them as the main
+ *   gateway's takes a replica's. A bridge of an earlier release answers `quantiles` 400, and the read goes once more
+ *   for the records alone; a read in another form than the isolate's last whole feed asks for the feed whole, until an
+ *   answer brings one (`wholeFeedForm`).
  *
  * The lane snapshot's invariants (`assertLaneSnapshot`, design v2 section B): every route but the lane
  * relays' and the endpoint routes the entry serves (docs/design/lane-provider-routes.md section 2) is
@@ -67,6 +68,16 @@ export interface RemoteSnapshotSourceOptions extends BridgeClientOptions {
    */
   readonly ranking?: boolean;
 }
+
+/** What a read of the feed's changes asks for: the records with their estimates' percentiles, or the records alone. */
+type FeedForm = "quantiles" | "records";
+
+/**
+ * The form of the last whole feed a read of this isolate was answered (r26), null before one: the form its base was last
+ * filled in. One per isolate, as the base those reads keep current is (`snapshots`): the request path makes a source per
+ * request.
+ */
+let wholeFeedForm: FeedForm | null = null;
 
 /** The remote source: `current(have, run, confirmedAfter, judge, ranking)` over the bridge. */
 export class RemoteSnapshotSource extends BridgeClient implements SnapshotSource {
@@ -96,9 +107,38 @@ export class RemoteSnapshotSource extends BridgeClient implements SnapshotSource
     };
     if (!this.#ranking) return this.#answer(await run(() => this.#read(request)), false);
     const asked: SnapshotCurrentRequest = { ...request, ...snapshotRankingRequestOf(ranking) };
-    // The feed's changes come with the roots' records (r17) and their estimates (r24); a word read names neither.
-    const read = asked.ranking === "word" ? asked : { ...asked, ranking_records: "1" as const, ranking_est: "1" as const };
-    return this.#answer(await run(() => this.#read(read)), true);
+    // The feed's changes come with the roots' records (r17) and their estimates' percentiles (r26); a word read names
+    // neither.
+    if (asked.ranking === "word") return this.#answer(await run(() => this.#read(asked)), true);
+    // A read in another form than the isolate's last whole feed reads the feed whole (review 1b blocker 5), and goes on
+    // reading it whole until an answer brings a whole feed (round 2 blocker 3). Changes since a sequence carry only the
+    // records that changed, so a base kept in the other form would keep estimates its bridge no longer serves (a
+    // rollback) or go on without them (an upgrade); and a replica with no copy of the collector yet answers 200 without
+    // the ranking, which leaves the change of form pending.
+    const since: SnapshotCurrentRequest = { ...asked, ranking_records: "1" };
+    const whole: SnapshotCurrentRequest = { ...request, ...snapshotRankingRequestOf(null), ranking_records: "1" };
+    const inForm = (form: FeedForm) => (wholeFeedForm === null || wholeFeedForm === form ? since : whole);
+    const read = async (form: FeedForm, query: SnapshotCurrentRequest) => {
+      const answer = this.#answer(await run(() => this.#read(query)), true);
+      if (answer.ranking?.full === true) wholeFeedForm = form;
+      // A read that began before the base was filled in the other form (it was slow, and the next one was answered first
+      // across a rollback or an upgrade) brings changes in the form the base has left: applied, they would put back the
+      // estimates a rollback dropped or drop the ones an upgrade brought, and no later read of changes would mend it
+      // (review 1b round 3 blocker 1). Its snapshot is taken; its changes are left out.
+      else if (answer.ranking?.full === false && wholeFeedForm !== null && wholeFeedForm !== form) {
+        const { ranking: _late, ...rest } = answer;
+        return rest;
+      }
+      return answer;
+    };
+    try {
+      return await read("quantiles", { ...inForm("quantiles"), ranking_est: "quantiles" });
+    } catch (error) {
+      // A bridge of an earlier release (a rollback) refuses `ranking_est=quantiles` with a 400: the same read once more,
+      // signed afresh, for the records alone, which every bridge since r17 answers. Routing then reads no estimate.
+      if (!(error instanceof BridgeCallError) || error.status !== 400) throw error;
+      return await read("records", inForm("records"));
+    }
   }
 
   /**

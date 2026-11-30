@@ -2,12 +2,24 @@
  * Outcome counts for the categories whose duration series keep none (image, video, audio, embeddings, rerank): the
  * successes and counted failures of their attempts, so that each has a success share beside its durations. Streamed
  * and buffered text count their own outcomes. A success counts whether timed or not, a failure in `f`, an ignored
- * observation nowhere.
+ * observation nowhere. Which of the three an attempt is, for every category, is `availabilityOutcome`.
  */
 import { checkRule, own } from "./latency.ts";
 import { periodFigures } from "./period.ts";
 import { decayFactor, later, scaled, successFraction } from "./statistics.ts";
 import type { CountedOutcome, DecayRule, Series } from "./types.ts";
+
+/**
+ * How one attempt counts towards its route's availability (docs/utility-routing.md "The long record"), the one rule the
+ * routing algorithm's record and the performance rollup both read: `succeeded` true a success, false a failure, null not
+ * counted (`ignored`); a failure of kind `rate_limited` counts only when the attempt was `inSession` (its route was the
+ * session's established provider when it opened) and adds nothing otherwise. Any other kind, or none, is a failure.
+ */
+export function availabilityOutcome(succeeded: boolean | null, failureKind: string | null | undefined, inSession: boolean): CountedOutcome {
+  if (succeeded === null) return "ignored";
+  if (succeeded) return "success";
+  return failureKind === "rate_limited" && !inSession ? "ignored" : "failure";
+}
 
 /** The categories whose duration series keep no outcomes. */
 export type OutcomeCategory = "image" | "video" | "audio" | "embeddings" | "rerank";

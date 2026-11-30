@@ -1,7 +1,7 @@
 /**
  * The long record of a route (docs/utility-routing.md "The long record"): one attempt's increments, the merge with time
  * decay and its floor, and the summary the gateways read. Pure: the caller passes the times. The arithmetic is
- * @gray/performance's streamed-text series (`streamedText`), whose sums and history are the delta's and the record's
+ * @gray/perf-metrics's streamed-text series (`streamedText`), whose sums and history are the delta's and the record's
  * shapes; this file reads an attempt's outcome and measure for it and keeps the record's own members (`v`, `params`).
  * The conformance area `route-record`, which the archived Rust server's route_record.rs wrote, holds these functions to
  * its results, and test/record-exact.test.ts holds them to the bit (docs "Numeric conventions").
@@ -9,10 +9,10 @@
  * The record is kept as JSON in row 4 of its endpoint root; `recordFromJson` reads it back, and refuses another `v` or a
  * bad shape.
  */
-import { countOutcome, emptyEstimationSums, estimate, isEstimationSums, mergeEstimationSums, referenceFit, streamedText, textSumsEmpty, weighPoints, type EstimationPoint, type EstimationResult } from "@gray/performance";
+import { availabilityOutcome, BUFFERED, countOutcome, estimateWindow, isBufferedPoint, streamedText, textSumsEmpty, TTFT_STATES, type BufferedFigures, type BufferedPoint } from "@gray/perf-metrics";
 import type { RecordDelta, RecordEstimation, RecordParams, RecordSummary, LongRecord, SummaryEstimate } from "./utility-types.ts";
 
-export { bucketValue, ttftBucket } from "@gray/performance";
+export { bucketValue, ttftBucket } from "@gray/perf-metrics";
 
 /** An attempt's measure as a release carries it: latency, TTFT (null: unmeasured), output tokens, failure, in a session. */
 export type AttemptMeasure = readonly [latencyMs: number, ttftMs: number | null, outputTokens: number, failure: string | null, inSession?: 0 | 1];
@@ -39,21 +39,19 @@ export function deltaEmpty(delta: RecordDelta): boolean {
  * One attempt's increments added to `delta`: `success` as the circuit reads the outcome (null: not counted), the
  * measure if any, the root's `maxRateTps`. A new delta; `delta` is left as it is.
  *
- * Every attempt counts the same whatever sent it: a retry, a recovery probe or trial, a ModelTrace request. Not counted:
- * nothing. Availability: a success adds to `s`, a failure to `f`, but a `rate_limited` failure only when its `inSession`
- * is 1. A success with a TTFT (a streamed answer) adds one to its bucket, and with output tokens and decode time
+ * Every attempt counts the same whatever sent it: a retry, a recovery probe or trial, a ModelTrace request. Availability
+ * is @gray/perf-metrics `availabilityOutcome`, the rule the performance rollup reads too: not counted adds nothing, a
+ * success adds to `s`, a failure to `f`, but a `rate_limited` one only when its measure says it was in session (`inSession`
+ * 1). The failure's kind is its measure's; without a measure (a gateway before ranking samples) it is `reason`, the
+ * release's supplier failure, and the attempt was in no session: an unmeasured rate limit adds nothing, any other failure
+ * counts. A success with a TTFT (a streamed answer) adds one to its bucket, and with output tokens and decode time
  * (`latency − ttft > 0`) a throughput sample whose decode time is at least the tokens at `maxRateTps`. Without a measure
- * (a gateway before ranking samples) only availability; this function cannot see such an attempt's reason, so the
- * caller drops a `rate_limited` supplier failure without a measure first (it passes `success` null), and any other
- * failure without one counts. A null TTFT alone says nothing of the modality or of a client that buffered: such a success
- * counts in availability only.
+ * only availability. A null TTFT alone says nothing of the modality or of a client that buffered: such a success counts
+ * in availability only.
  */
-export function addAttempt(delta: RecordDelta, success: boolean | null, measure: AttemptMeasure | undefined, maxRateTps: number): RecordDelta {
-  if (success === null) return delta;
-  if (!success) {
-    const outsideSession429 = measure !== undefined && measure[3] === "rate_limited" && measure[4] !== 1;
-    return outsideSession429 ? delta : countOutcome(delta, "failure");
-  }
+export function addAttempt(delta: RecordDelta, success: boolean | null, measure: AttemptMeasure | undefined, maxRateTps: number, reason?: string | null): RecordDelta {
+  const outcome = availabilityOutcome(success, measure === undefined ? reason : measure[3], measure?.[4] === 1);
+  if (outcome !== "success") return countOutcome(delta, outcome);
   if (measure === undefined || measure[1] === null) return countOutcome(delta, "success");
   return streamedText.add(delta, { kind: "streamedText", outcome: "success", measure: { durationMs: measure[0], ttftMs: measure[1], outputTokens: measure[2], maxRateTps } });
 }
@@ -76,53 +74,82 @@ export function mergeDelta(record: LongRecord, delta: RecordDelta, atMs: number,
   return { v: 1, params: params.version, avail, tps, ttft, ttftCount, tpsCount, ...(record.est === undefined ? {} : { est: record.est }) };
 }
 
+/** The figures of a window that publishes nothing yet: too few points. */
+const NOT_YET: BufferedFigures = { ttftState: "too_few", ttftP50Ms: null, ttftP90Ms: null, ttftP99Ms: null, tps: null };
+
 /**
- * `points` (buffered successes, each checked by @gray/performance `isEstimationPoint`) added to `record`'s buffered
- * estimation at root time `atMs` under the rate cap `maxRateTps` (docs "The buffered estimate"): every point weighed against
- * the reference fit the record held before them, the plain sums merged into the decayed ones, then the figures revised
- * (`reviseEstimate`). A record without an estimation starts one at revision 0, nothing published. No points: the record
- * itself.
+ * `points` (a batch of buffered successes, oldest first, each checked by @gray/perf-metrics `isBufferedPoint`, their
+ * stamps clamped by the caller) merged into `record`'s window at root time `atMs` (docs "The buffered estimate"): the
+ * window keeps the latest `BUFFERED.window` points by stamp, a point already held before an incoming one of the same
+ * stamp, the batch in its order; `n` grows by the batch's points, `at` becomes the later of its own and `atMs`. The
+ * figures stay as they are: the caller refits (`reviseEstimate`) on its own cadence. A record without an estimate starts
+ * one at revision 0, nothing published. No points: the record itself. A new record; `record` is left as it is.
  */
-export function addEstimation(record: LongRecord, points: readonly EstimationPoint[], atMs: number, maxRateTps: number): LongRecord {
+export function addEstimation(record: LongRecord, points: readonly BufferedPoint[], atMs: number): LongRecord {
   if (points.length === 0) return record;
-  const held: RecordEstimation = record.est ?? { ...emptyEstimationSums(), rev: 0, ttftMs: null, tps: null };
-  const add = weighPoints(points, referenceFit(held, maxRateTps), maxRateTps, atMs);
-  const { g, h, w2, n, at } = mergeEstimationSums(held, add, atMs);
-  return reviseEstimate({ ...record, est: { g, h, w2, n, at, rev: held.rev, ttftMs: held.ttftMs, tps: held.tps } }, maxRateTps);
+  const held: RecordEstimation = record.est ?? { n: 0, rev: 0, at: atMs, points: [], ...NOT_YET };
+  const window = mergeWindow(held.points, points);
+  return { ...record, est: { ...held, n: held.n + points.length, at: Math.max(held.at, atMs), points: window } };
+}
+
+/** The latest `BUFFERED.window` of `held` and `incoming` (both oldest first), merged by stamp, `held` first on a tie. */
+function mergeWindow(held: readonly BufferedPoint[], incoming: readonly BufferedPoint[]): BufferedPoint[] {
+  const merged: BufferedPoint[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < held.length || j < incoming.length) {
+    if (j === incoming.length || (i < held.length && held[i]![0] <= incoming[j]![0])) merged.push(held[i++]!);
+    else merged.push(incoming[j++]!);
+  }
+  return merged.length > BUFFERED.window ? merged.slice(merged.length - BUFFERED.window) : merged;
 }
 
 /**
- * `record` with its estimation's figures as they are now under `maxRateTps`: published (`estimate`'s TTFT and decode
- * rate) while the gates pass, else null. When they differ from the figures the record holds, the next revision: a
- * publication, a change of the figures and a withdrawal each get one of their own, whatever moved them, so the collector
- * and the replicas order two summaries of the same merge time by it. Otherwise `record` itself.
+ * `record` with its estimate's figures as its window gives them now under `params` (@gray/perf-metrics `estimateWindow`:
+ * the TTFT half-life and floor and the rate cap of the root). When the state or a figure differs from what the record
+ * holds, the next revision: a publication, a change of any figure and a withdrawal (a tail's or a rate's alone too) each
+ * get one of their own, whatever moved them, so the collector and the replicas order two summaries of the same merge time
+ * by it. Otherwise `record` itself.
  */
-export function reviseEstimate(record: LongRecord, maxRateTps: number): LongRecord {
+export function reviseEstimate(record: LongRecord, params: Pick<RecordParams, "halfLifeTtftMs" | "floorTtft" | "maxRateTps">): LongRecord {
   const est = record.est;
   if (est === undefined) return record;
-  const result = estimate(est, maxRateTps);
-  const published = result.state === "published";
-  const ttftMs = published ? result.ttftMs : null;
-  const tps = published ? result.tps : null;
-  if (ttftMs === est.ttftMs && tps === est.tps) return record;
-  return { ...record, est: { ...est, rev: est.rev + 1, ttftMs, tps } };
+  const f = estimateWindow(est.points, { halfLifeTtftMs: params.halfLifeTtftMs, floorTtft: params.floorTtft, maxRateTps: params.maxRateTps });
+  if (f.ttftState === est.ttftState && f.ttftP50Ms === est.ttftP50Ms && f.ttftP90Ms === est.ttftP90Ms && f.ttftP99Ms === est.ttftP99Ms && f.tps === est.tps) return record;
+  return { ...record, est: { ...est, rev: est.rev + 1, ttftState: f.ttftState, ttftP50Ms: f.ttftP50Ms, ttftP90Ms: f.ttftP90Ms, ttftP99Ms: f.ttftP99Ms, tps: f.tps } };
 }
 
-/** The bounded solve of `record`'s estimation and its gates under `maxRateTps` (@gray/performance `estimate`); none: null. */
-export function estimationOf(record: LongRecord, maxRateTps: number): EstimationResult | null {
-  return record.est === undefined ? null : estimate(record.est, maxRateTps);
-}
-
-/** The estimate the summary carries, read from the record: the points, the figures it holds, the revision; none: undefined. */
+/**
+ * The estimate the summary carries, read from the record: the points ever accepted, the revision, the state and the
+ * figures it holds; none: undefined. The window stays at the root.
+ */
 export function estimateSummary(record: LongRecord): SummaryEstimate | undefined {
   const est = record.est;
-  return est === undefined ? undefined : { n: est.n, ttftMs: est.ttftMs, tps: est.tps, rev: est.rev };
+  if (est === undefined) return undefined;
+  return { n: est.n, rev: est.rev, ttftState: est.ttftState, ttftP50Ms: est.ttftP50Ms, ttftP90Ms: est.ttftP90Ms, ttftP99Ms: est.ttftP99Ms, tps: est.tps };
+}
+
+/**
+ * Whether the figures `est` holds say what the summary carries may say (`EstimateState`): each figure null or a finite
+ * number above 0; available percentiles in order (p50 ≤ p90 ≤ p99); and, with a state, the pair both present exactly
+ * when published, and a p99 only beside a published pair. The lane wire carries no state: its figures are judged alone.
+ */
+export function estimateFiguresValid(est: { readonly ttftState?: unknown; readonly ttftP50Ms: unknown; readonly ttftP90Ms: unknown; readonly ttftP99Ms: unknown; readonly tps: unknown }): boolean {
+  const { ttftState: state, ttftP50Ms: p50, ttftP90Ms: p90, ttftP99Ms: p99, tps } = est;
+  if (!isFigure(p50) || !isFigure(p90) || !isFigure(p99) || !isFigure(tps)) return false;
+  if (p50 !== null && p90 !== null && p50 > p90) return false;
+  if (p99 !== null && ((p90 !== null && p90 > p99) || (p50 !== null && p50 > p99))) return false;
+  if (state === undefined) return true;
+  if (!(TTFT_STATES as readonly unknown[]).includes(state)) return false;
+  const pair = p50 !== null && p90 !== null;
+  if (state === "published") return pair;
+  return p50 === null && p90 === null && p99 === null;
 }
 
 /**
  * The record as the gateways read it. Each TTFT quantile p (0.5, 0.9, 0.99) from the decayed buckets: `target = p ×
  * total`, the first bucket in ascending order whose running sum is at least the target answers its value
- * (`bucketValue`); no buckets: none. `at` is the latest of the groups' last merges, the estimation's among them. These ten
+ * (`bucketValue`); no buckets: none. `at` is the latest of the groups' last merges, the estimate's among them. These ten
  * members, and the buffered estimate the record holds once it has one (`estimateSummary`): the figures' others stay in
  * this process.
  */
@@ -155,8 +182,9 @@ const isAmount = (v: unknown): v is number => typeof v === "number" && Number.is
  * A record read back from its JSON (row 4 of its root), or null for one this build cannot read: another `v`, a member
  * missing (each group's `at` too, null before its first merge) or of the wrong kind, a negative number, a count, time or
  * version past 2^53 − 1, a bucket that is not a 32-bit whole number, a weight that is not positive, or buckets not
- * strictly ascending. A member it does not know is passed over. A buffered estimation that is not one
- * (`estimationFromJson`) is dropped alone: the record reads without it.
+ * strictly ascending. A member it does not know is passed over. A buffered estimate that is not one
+ * (`estimationFromJson`, an earlier release's among them) is dropped alone: the record reads without it, and its reader
+ * can tell from the stored `est` it had one (the endpoint root starts a new one then, review r26 finding 3).
  */
 export function recordFromJson(value: unknown): LongRecord | null {
   if (!isObject(value) || value.v !== 1 || !isCount(value.params) || !isCount(value.ttftCount) || !isCount(value.tpsCount)) return null;
@@ -191,11 +219,24 @@ export function recordFromJson(value: unknown): LongRecord | null {
 const isFigure = (v: unknown): v is number | null => v === null || (typeof v === "number" && Number.isFinite(v) && v > 0);
 
 /**
- * A record's buffered estimation read back (`LongRecord.est`), or null for one this build cannot read: sums of their
- * shape (@gray/performance `isEstimationSums`), `rev` a whole number up to 2^53 − 1, `ttftMs` and `tps` both null or both
- * figures.
+ * A record's buffered estimate read back (`LongRecord.est`), or null for one this build cannot read: `n`, `rev` and `at`
+ * whole numbers up to 2^53 − 1; a window of exactly `min(n, BUFFERED.window)` points, each one @gray/perf-metrics
+ * `isBufferedPoint` takes, their stamps never going back and none after `at`; and figures a summary may carry
+ * (`estimateFiguresValid`, with the state). An estimate of an earlier release (r24's sums) is not one.
  */
 function estimationFromJson(value: unknown): RecordEstimation | null {
-  if (!isObject(value) || !isEstimationSums(value) || !isCount(value.rev) || !isFigure(value.ttftMs) || !isFigure(value.tps) || (value.ttftMs === null) !== (value.tps === null)) return null;
-  return { g: [...value.g], h: [...value.h], w2: value.w2, n: value.n, at: value.at, rev: value.rev, ttftMs: value.ttftMs, tps: value.tps };
+  if (!isObject(value) || !isCount(value.n) || !isCount(value.rev) || !isCount(value.at) || !Array.isArray(value.points)) return null;
+  const { n, rev, at } = value;
+  const raw = value.points as unknown[];
+  if (raw.length !== Math.min(n, BUFFERED.window)) return null;
+  const points: BufferedPoint[] = [];
+  for (const entry of raw) {
+    if (!isBufferedPoint(entry) || entry[0] > at) return null;
+    const last = points[points.length - 1];
+    if (last !== undefined && entry[0] < last[0]) return null;
+    points.push([entry[0], entry[1], entry[2], entry[3], entry[4]]);
+  }
+  const figures = { ttftState: value.ttftState, ttftP50Ms: value.ttftP50Ms, ttftP90Ms: value.ttftP90Ms, ttftP99Ms: value.ttftP99Ms, tps: value.tps };
+  if (figures.ttftState === undefined || !estimateFiguresValid(figures)) return null;
+  return { n, rev, at, points, ...(figures as BufferedFigures) };
 }

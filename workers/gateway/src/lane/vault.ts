@@ -1618,7 +1618,7 @@ export class LaneVault implements LoginPins {
         } catch (error) {
           const onError = this.#openPhase(epoch);
           if (onError === null) return;
-          const refused = error instanceof BridgeCallError && error.status === 422;
+          const refused = error instanceof BridgeCallError && (error.bridgeCode !== null ? error.bridgeCode === "vault_record_refused" : error.status === 422);
           onError.state.prevUploadFailures += 1;
           onError.state.prevNextUploadAt = refused ? Number.POSITIVE_INFINITY : now() + this.#backoff(onError.state.prevUploadFailures);
           this.#log({ level: "warn", event: "lane_vault_previous_copy_failed", relay_id: relayId, version: pending.version, code: codeOf(error), failures: onError.state.prevUploadFailures });
@@ -1705,7 +1705,7 @@ export class LaneVault implements LoginPins {
       } catch (error) {
         const onError = this.#openPhase(epoch);
         if (onError === null) return;
-        const refused = error instanceof BridgeCallError && error.status === 422;
+        const refused = error instanceof BridgeCallError && (error.bridgeCode !== null ? error.bridgeCode === "vault_record_refused" : error.status === 422);
         onError.state.uploadFailures += 1;
         this.#copyOk = false;
         // A record Gray will not keep is not tried again until the next change; anything else backs off.

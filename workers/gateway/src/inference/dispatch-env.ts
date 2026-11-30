@@ -11,7 +11,7 @@ import { type ShardChoice, acquirePermit, otherShard, releasePermit, releaseRetr
 import { settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
 import { rankKey, shardRestView } from "../rests.ts";
-import { type Route, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
+import { type Route, estimateOf, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
 import { MAX_CANDIDATES } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
 import { permitKey } from "./attempt-pure.ts";
@@ -248,11 +248,11 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       const feedAt = rankingFeedAt(run);
       const stream = run.facts.stream === true;
       const ask = run.routing.utilityAsk;
-      const ranking =
-        ask === null
-          ? { ok: true as const, ...(await rankDetailed(o.snapshot, remaining, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt)) }
-          : await rankUtility(o.snapshot, remaining, utilityRoutesOf(o.snapshot, remaining, rankedAt, stream, run.rankRegionOf, feedAt), ask, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
+      const u = ask === null ? null : utilityRoutesOf(o.snapshot, remaining, rankedAt, stream, run.rankRegionOf, feedAt);
+      const ranking = u === null || ask === null ? { ok: true as const, ...(await rankDetailed(o.snapshot, remaining, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt)) } : await rankUtility(o.snapshot, remaining, u, ask, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
       run.routing.ranked = rankedWith(o.snapshot, rankedAt, feedAt);
+      // The failover's own estimates of the routes it ranks, none where it read none (r29).
+      noteEstimates(run.routing.estimates, remaining, u, stream, run.rankRegionOf);
       // The formula excluded every route left: nothing more to try, and none of them is a candidate any more, so that no
       // tier ranks them again (review r17-gateway-5 blocker 25; the server's `rerank` alike).
       if (!ranking.ok) return { head: null, leftOut: remaining };
@@ -333,7 +333,8 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       }
       if (acquired.ok) {
         awaiting = [];
-        return { ok: true, acquired: { route, permit: acquired.permit, group: run.routing.routingGroup, ranked: run.routing.ranked } };
+        const estimate = estimateOf(run.routing.estimates, route.record, run.facts.stream === true, run.rankRegionOf);
+        return { ok: true, acquired: { route, permit: acquired.permit, group: run.routing.routingGroup, ranked: run.routing.ranked, ...(estimate === undefined ? {} : { estimate }) } };
       }
       if (ticket === null) breakerRefused(route, acquired);
       // What the acquire said goes with the pass: a permit still being borrowed is a cold pass (`Dispatcher.pass`);

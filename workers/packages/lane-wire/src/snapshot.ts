@@ -63,6 +63,9 @@ export const RANKING_EPOCH_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 export const SNAPSHOT_RANKING_ASKS = ["word", "all", "since"] as const;
 export type SnapshotRankingAsk = (typeof SNAPSHOT_RANKING_ASKS)[number];
 
+/** The estimate a read may ask for (`ranking_est`): r24's (answered with no estimate since r26) and r26's percentiles. */
+export const SNAPSHOT_RANKING_ESTIMATES = ["1", "quantiles"] as const;
+
 /** What a caller holds of the ranking feed (@gray/routing `FeedHave`): the collector's epoch and its last change's number. */
 export interface SnapshotFeedHave {
   readonly epoch: string;
@@ -78,8 +81,9 @@ const epochSchema = z.string().regex(RANKING_EPOCH_PATTERN);
  * The ranking members (r16) are absent, or `ranking` is one of `SNAPSHOT_RANKING_ASKS`, with `ranking_epoch` and
  * `ranking_seq` exactly when it is `since`. `ranking_records` (r17, docs/utility-routing.md "The feed"): `1` from an entry
  * that takes the roots' long records and each key's circuit with the feed's changes, only beside a ranking ask; a bridge
- * answers them to no other read. `ranking_est` (r24): `1` from an entry that takes each record's estimate (`est`), only
- * beside `ranking_records`; a bridge writes the member to no other read.
+ * answers them to no other read. `ranking_est`, only beside `ranking_records`: `quantiles` (r26) from an entry that takes
+ * each record's estimate (`est`, `SnapshotRecordEstimate`); `1` from an entry of r24, which a bridge answers with the
+ * records alone (that entry's strict reader would refuse r26's estimate). A bridge writes the member to no other read.
  */
 export const snapshotCurrentRequestSchema = z
   .object({
@@ -91,7 +95,7 @@ export const snapshotCurrentRequestSchema = z
     ranking_epoch: epochSchema.optional(),
     ranking_seq: uintSchema.optional(),
     ranking_records: z.literal("1").optional(),
-    ranking_est: z.literal("1").optional(),
+    ranking_est: z.enum(SNAPSHOT_RANKING_ESTIMATES).optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -151,7 +155,7 @@ export function snapshotCurrentQuery(request: SnapshotCurrentRequest): string {
   if (parsed.ranking !== undefined) parts.push(`ranking=${parsed.ranking}`);
   if (parsed.ranking === "since") parts.push(`ranking_epoch=${parsed.ranking_epoch}`, `ranking_seq=${parsed.ranking_seq}`);
   if (parsed.ranking_records !== undefined) parts.push("ranking_records=1");
-  if (parsed.ranking_est !== undefined) parts.push("ranking_est=1");
+  if (parsed.ranking_est !== undefined) parts.push(`ranking_est=${parsed.ranking_est}`);
   return parts.join("&");
 }
 
@@ -194,7 +198,7 @@ export function snapshotCurrentRequestOf(search: string): SnapshotCurrentRequest
   const records = params.get("ranking_records");
   if (records !== null && records !== "1") throw new BridgeWireError("invalid_document", "ranking_records", "ranking_records is 1");
   const est = params.get("ranking_est");
-  if (est !== null && est !== "1") throw new BridgeWireError("invalid_document", "ranking_est", "ranking_est is 1");
+  if (est !== null && !(SNAPSHOT_RANKING_ESTIMATES as readonly string[]).includes(est)) throw new BridgeWireError("invalid_document", "ranking_est", "ranking_est is 1 or quantiles");
   const request = {
     have,
     confirmed_after: after,
@@ -204,7 +208,7 @@ export function snapshotCurrentRequestOf(search: string): SnapshotCurrentRequest
     ...(epoch === null ? {} : { ranking_epoch: epoch }),
     ...(seq === null ? {} : { ranking_seq: seq }),
     ...(records === null ? {} : { ranking_records: "1" as const }),
-    ...(est === null ? {} : { ranking_est: "1" as const }),
+    ...(est === null ? {} : { ranking_est: est as (typeof SNAPSHOT_RANKING_ESTIMATES)[number] }),
   };
   const parsed = snapshotCurrentRequestSchema.safeParse(request);
   if (!parsed.success) {
@@ -259,18 +263,24 @@ export interface SnapshotRecordSummary {
   readonly tpsCount: number;
   readonly at: number | null;
   /**
-   * The root's estimate (r24, @gray/routing `RecordSummary.est`), in an answer to a read that asked for it (`ranking_est`):
-   * its points, its typical time to first token and its decode speed (null while not published), and its revision.
+   * The root's buffered estimate (r26, @gray/routing `RecordSummary.est`), in an answer to a read that asked for it
+   * (`ranking_est=quantiles`): its points, its revision and its figures, each null while not published.
    */
   readonly est?: SnapshotRecordEstimate;
 }
 
-/** A record's estimate in a feed answer (r24): `n` points, `ttftMs` and `tps` (null: not published), revision `rev`. */
+/**
+ * A record's buffered estimate in a feed answer (r26): `n` points ever accepted, revision `rev`, the TTFT's p50, p90 and
+ * p99 (ms) and the decode rate (tok/s), each null on its own while not published. No state and no pairing: which figures
+ * go together is the root's and the router's to say, and nothing of the estimator crosses the wire.
+ */
 export interface SnapshotRecordEstimate {
   readonly n: number;
-  readonly ttftMs: number | null;
-  readonly tps: number | null;
   readonly rev: number;
+  readonly ttftP50Ms: number | null;
+  readonly ttftP90Ms: number | null;
+  readonly ttftP99Ms: number | null;
+  readonly tps: number | null;
 }
 
 /**
@@ -293,7 +303,7 @@ export interface SnapshotRanking {
 
 /**
  * What the writer of a feed answer carries: the records and circuits (r17) only to a read that asked (`ranking_records`),
- * and each record's estimate (r24) only to one that asked for it too (`ranking_est`).
+ * and each record's estimate (r26) only to one that asked for it too (`ranking_est=quantiles`).
  */
 export interface SnapshotRankingOptions {
   readonly records?: boolean;
@@ -323,7 +333,10 @@ const recordSummarySchema = z
     ttft_count: uintSchema,
     tps_count: uintSchema,
     at: uintSchema.nullable(),
-    est: z.object({ n: uintSchema, ttft_ms: amountSchema.nullable(), tps: amountSchema.nullable(), rev: uintSchema }).strict().optional(),
+    est: z
+      .object({ n: uintSchema, rev: uintSchema, ttft_p50_ms: amountSchema.nullable(), ttft_p90_ms: amountSchema.nullable(), ttft_p99_ms: amountSchema.nullable(), tps: amountSchema.nullable() })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -412,7 +425,7 @@ function feedAmount(value: unknown, field: string): number {
 }
 
 /**
- * A root's summary as the wire writes it (r17), or a throw naming the field. `est` (r24, a read that asked): its estimate
+ * A root's summary as the wire writes it (r17), or a throw naming the field. `est` (r26, a read that asked): its estimate
  * too, when it has one.
  */
 function recordSummaryDtoOf(value: unknown, field: string, est: boolean): z.infer<typeof recordSummarySchema> {
@@ -433,14 +446,20 @@ function recordSummaryDtoOf(value: unknown, field: string, est: boolean): z.infe
   };
 }
 
-/** A record's estimate as the wire writes it (r24), or a throw naming the field. */
-function estimateDtoOf(value: unknown, field: string): { n: bigint; ttft_ms: number | null; tps: number | null; rev: bigint } {
+/**
+ * A record's estimate as the wire writes it (r26), or a throw naming the field: its count, revision and four figures,
+ * each null or a number. The state the main feed carries beside them stays off the wire.
+ */
+function estimateDtoOf(value: unknown, field: string): { n: bigint; rev: bigint; ttft_p50_ms: number | null; ttft_p90_ms: number | null; ttft_p99_ms: number | null; tps: number | null } {
   const e = feedObject(value, field);
+  const figure = (v: unknown, name: string) => (v === null ? null : feedAmount(v, `${field}.${name}`));
   return {
     n: feedCount(e.n, `${field}.n`),
-    ttft_ms: e.ttftMs === null ? null : feedAmount(e.ttftMs, `${field}.ttftMs`),
-    tps: e.tps === null ? null : feedAmount(e.tps, `${field}.tps`),
     rev: feedCount(e.rev, `${field}.rev`),
+    ttft_p50_ms: figure(e.ttftP50Ms, "ttftP50Ms"),
+    ttft_p90_ms: figure(e.ttftP90Ms, "ttftP90Ms"),
+    ttft_p99_ms: figure(e.ttftP99Ms, "ttftP99Ms"),
+    tps: figure(e.tps, "tps"),
   };
 }
 
@@ -457,7 +476,7 @@ function circuitDtoOf(value: unknown, field: string): { open: boolean; until: bi
  * A value of another shape throws: the bridge then leaves `ranking` out. `options.records` (a read that asked,
  * `ranking_records`, r17): the roots' records, the roots whose record went and each key's circuit go too, when the answer
  * has them; otherwise none of them, which a lane of r16 (strict) would refuse. `options.est` (with `records`, a read that
- * named `ranking_est`, r24): each record's estimate too, which a lane of r23 (strict) would refuse.
+ * named `ranking_est=quantiles`, r26): each record's estimate too, which a lane of r23 or r24 (strict) would refuse.
  */
 export function snapshotRankingDtoOf(value: unknown, options: SnapshotRankingOptions = {}): SnapshotRankingDto {
   const a = feedObject(value, "answer");
@@ -549,8 +568,8 @@ const CIRCUIT_FIXED_BYTES = toJsonString({ circuit: { open: true, probe: true, u
 const RECORD_FIXED_BYTES =
   toJsonString({ root: "", summary: { at: 0n, decode_ms: 0, f: 0, s: 0, tokens: 0, tps_count: 0n, ttft_count: 0n, ttft_p50: 0, ttft_p90: 0, ttft_p99: 0 } } as unknown as Json).length + 1;
 
-/** What a record's estimate adds at the least (r24): its member, the shortest values (`null` is not shorter than `0.0`), a comma. */
-const EST_FIXED_BYTES = toJsonString({ est: { n: 0n, rev: 0n, tps: 0, ttft_ms: 0 } } as unknown as Json).length - 1;
+/** What a record's estimate adds at the least (r26): its member, the shortest values (`null` is not shorter than `0.0`), a comma. */
+const EST_FIXED_BYTES = toJsonString({ est: { n: 0n, rev: 0n, tps: 0, ttft_p50_ms: 0, ttft_p90_ms: 0, ttft_p99_ms: 0 } } as unknown as Json).length - 1;
 
 /**
  * A lower bound of the bytes a replica's feed answer comes to once written (`snapshotRankingDtoOf`, then `toJsonString`),
@@ -640,7 +659,18 @@ export function snapshotRankingOf(dto: SnapshotRankingDto): SnapshotRanking {
               ttftCount: asNumber(r.summary.ttft_count, "ttft_count"),
               tpsCount: asNumber(r.summary.tps_count, "tps_count"),
               at: r.summary.at === null ? null : asNumber(r.summary.at, "at"),
-              ...(r.summary.est === undefined ? {} : { est: { n: asNumber(r.summary.est.n, "est.n"), ttftMs: r.summary.est.ttft_ms, tps: r.summary.est.tps, rev: asNumber(r.summary.est.rev, "est.rev") } }),
+              ...(r.summary.est === undefined
+                ? {}
+                : {
+                    est: {
+                      n: asNumber(r.summary.est.n, "est.n"),
+                      rev: asNumber(r.summary.est.rev, "est.rev"),
+                      ttftP50Ms: r.summary.est.ttft_p50_ms,
+                      ttftP90Ms: r.summary.est.ttft_p90_ms,
+                      ttftP99Ms: r.summary.est.ttft_p99_ms,
+                      tps: r.summary.est.tps,
+                    },
+                  }),
             },
           })),
         }),

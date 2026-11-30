@@ -4,7 +4,7 @@ import type { Origins, AccountBlock, Stop } from "@gray/errors";
 import { newRequestId } from "@gray/ledger-keys";
 import { isMediaProtocol } from "@gray/media";
 import type { Protocol } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RoutingEvidence, type RoutingParams } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingEvidence, type RoutingParams } from "@gray/routing";
 import { accountBlockIsolate } from "./account-blocks.ts";
 import { RequestBudget } from "./budget.ts";
 import { AFTER_CLIENT_LEFT_MS, ClientPresence } from "./client.ts";
@@ -214,6 +214,8 @@ export class ModelApiRun implements ApiRunCore {
   readonly routeRefusals: { endpointId: string; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[] = [];
   /** What the latest ranking read (routes.ts `rankedWith`), which an attempt it chose carries to its dispatch's point. */
   rankedRead: { readonly ageMs: number | null; readonly spanMs: number | null } = { ageMs: null, spanMs: null };
+  /** The estimates its rankings read of their routes, by rank key (inference.ts `RoutingState.estimates`, r29). */
+  readonly estimates = new Map<string, RecordedEstimate>();
   /** The isolate's gap before this request (snapshot.ts `SnapshotRead.gapMs`); null at its first, undefined unread. */
   isolateGapMs: number | null | undefined = undefined;
   /** The ranking group its dispatches' and refusals' points name (inference.ts `routingGroup`). */

@@ -18,7 +18,7 @@ import { orderPlan, planReasons, steering } from "../plan-order.ts";
 import { planPreference, utilityRefusal } from "../preference.ts";
 import { formulaRefusal, sharesOf } from "../request-routing.ts";
 import { recoveryRefusal, shardRestView } from "../rests.ts";
-import { orderedOf, rankedFeed, rankedWith, rankingBaseAge, rankKeyOf, rankUtility, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, screenConstraints, unselectedOf, utilityRoutesOf, type Route, type UtilityAsk } from "../routes.ts";
+import { noteEstimates, orderedOf, rankedFeed, rankedWith, rankingBaseAge, rankKeyOf, rankUtility, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, screenConstraints, unselectedOf, utilityRoutesOf, type Route, type UtilityAsk } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import type { GatewaySnapshot, KeyRecord } from "../snapshot.ts";
 import type { MediaCandidate, Attempt, HeadPermit, ApiRunCore } from "./state.ts";
@@ -105,6 +105,8 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   // constraints only `min_availability` and `max_price_multiple` apply), drawn by the request key: no session.
   const policy = snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY;
   const utilityRoutes = utilityRoutesOf(snapshot, routes, rankedAt, run.stream, run.rankRegionOf);
+  // What this ranking reads of each route's estimate, which a buffered text attempt it chooses records (inference.ts, r29).
+  noteEstimates(run.estimates, routes, utilityRoutes, run.stream, run.rankRegionOf);
   const strict: UtilityAsk = {
     params: run.routingParams,
     policy,
