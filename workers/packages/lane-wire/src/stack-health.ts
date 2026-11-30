@@ -236,8 +236,10 @@ export const STACK_CONFIG_ABSENT = ["unknown_relay", "stack_config_refused"] as 
 /** The outcomes of a KMS re-check (S42 `kms_lease.last_outcome`; deploy/tee/bin/kms-lease.mjs `KmsCheckResult`). */
 export const KMS_LEASE_OUTCOMES = ["allowed", "refused", "unreachable"] as const;
 export type KmsLeaseOutcome = (typeof KMS_LEASE_OUTCOMES)[number];
-/** The longest refusal reason the report carries: `Boot denied: ` and the KMS's reason, as kms-lease.mjs cuts it. */
+/** The longest refusal reason the report carries: `Authorization denied: ` or `Boot denied: ` and the KMS's reason, as kms-lease.mjs cuts it. */
 export const KMS_LEASE_REASON_MAX = 160;
+/** The longest unreachable error the report carries (step and bounded error text, as kms-lease.mjs cuts it; never key material). */
+export const KMS_LEASE_ERROR_MAX = 200;
 
 /** The protocols an account test speaks (S44): the lane's protocols. */
 export const STACK_TEST_PROTOCOLS = ["anthropic_messages", "open_ai_responses", "open_ai_chat"] as const;

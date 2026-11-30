@@ -2,6 +2,7 @@ import { z } from "zod";
 import { BridgeWireError } from "./error.ts";
 import { integersOfJson, numbersOfJson, uintSchema } from "./ints.ts";
 import {
+  KMS_LEASE_ERROR_MAX,
   KMS_LEASE_OUTCOMES,
   KMS_LEASE_REASON_MAX,
   STACK_ATTEMPT_CLASSES,
@@ -49,9 +50,10 @@ import { STACK_ACCOUNTS_MAX, STACK_RULE_ID_PATTERN, STACK_WIRE_ID_PATTERN } from
  *
  * `kms_lease` (docs/design/relay-no-always-on-host.md H9, P2c-2) is the KMS lease of a VM on an on-chain KMS: whether the
  * relay's accounts are served, the lease's end and the last re-check in seconds, the last re-check's outcome (closed
- * words) and the KMS's refusal reason, cut to KMS_LEASE_REASON_MAX printable characters (`Boot denied: paused`; never
- * key material). Absent from a VM without a lease (a phase-1 app, Phala's own KMS) and from an entry older than it;
- * `boot.lease_expires_at_s` keeps its meaning, the accepted bundle's end.
+ * words), the KMS's refusal reason cut to KMS_LEASE_REASON_MAX printable characters (`Authorization denied: paused` or
+ * `Boot denied: paused`; never key material), and when `last_outcome` is `unreachable`, a bounded printable `last_error`
+ * cut to KMS_LEASE_ERROR_MAX characters (never key material). Absent from a VM without a lease (a phase-1 app, Phala's
+ * own KMS) and from an entry older than it; `boot.lease_expires_at_s` keeps its meaning, the accepted bundle's end.
  *
  * `vault` (docs/design/relay-no-always-on-host.md §3.1 and 13.4, P2e) is the relay's vault in a VM that keeps one (an app
  * on an on-chain KMS): the version it holds (null before it opened), when that version was written to the VM's disk
@@ -239,6 +241,24 @@ const accountSchema = z
 /** A refusal reason: printable ASCII on one line. */
 export const KMS_LEASE_REASON_PATTERN = /^[\x20-\x7e]+$/;
 
+/**
+ * An unreachable KMS lease error from a 4xx answer whose text still mentions `denied` (for example after a dstack
+ * wording change that `kms-lease.mjs` does not classify yet), excluding known non-policy 4xx messages such as
+ * `KMS self authorization failed` and `authorization backend unavailable`.
+ */
+export const KMS_LEASE_UNCLASSIFIED_DENIAL_PATTERN = /\b(?:answered|status=)\s*4\d\d\b[^\r\n]*\bdenied\b/i;
+const KMS_LEASE_KNOWN_NON_POLICY_4XX =
+  /KMS self authorization failed|authorization backend unavailable|auth api\b[^\r\n]*\breturned\b|Quote verification failed|the RPC root CA changed|Request failed with status=5\d\d/i;
+
+/** Whether a KMS lease state looks like an unclassified 4xx denial from the KMS or guest agent. */
+export function isUnclassifiedKmsLeaseDenial(
+  lease: { readonly last_outcome: KmsLeaseOutcome | null; readonly last_error?: string | null } | null | undefined,
+): boolean {
+  if (lease === null || lease === undefined || lease.last_outcome !== "unreachable") return false;
+  if (typeof lease.last_error !== "string" || lease.last_error === "") return false;
+  return KMS_LEASE_UNCLASSIFIED_DENIAL_PATTERN.test(lease.last_error) && !KMS_LEASE_KNOWN_NON_POLICY_4XX.test(lease.last_error);
+}
+
 export const stackReportKmsLeaseSchema = z
   .object({
     /** Whether the relay's accounts are served now: the last answer allowed and the lease has not ended. */
@@ -250,10 +270,16 @@ export const stackReportKmsLeaseSchema = z
     last_outcome: z.enum(KMS_LEASE_OUTCOMES).nullable(),
     /** The KMS's refusal, while one holds; null otherwise. */
     refused_reason: z.string().max(KMS_LEASE_REASON_MAX).regex(KMS_LEASE_REASON_PATTERN).nullable(),
+    /** Bounded printable error of the last unreachable check (step and error text, never key material); absent otherwise. */
+    last_error: z.string().min(1).max(KMS_LEASE_ERROR_MAX).regex(KMS_LEASE_REASON_PATTERN).nullable().optional(),
   })
   .strict()
   .refine((l) => l.refused_reason === null || !l.serving, { message: "a refused lease does not serve", path: ["refused_reason"] })
-  .refine((l) => (l.last_check_s === null) === (l.last_outcome === null), { message: "a re-check has an outcome, and only a re-check", path: ["last_outcome"] });
+  .refine((l) => (l.last_check_s === null) === (l.last_outcome === null), { message: "a re-check has an outcome, and only a re-check", path: ["last_outcome"] })
+  .refine((l) => l.last_error === undefined || l.last_error === null || l.last_outcome === "unreachable", {
+    message: "last_error applies only when last_outcome is unreachable",
+    path: ["last_error"],
+  });
 
 /** The KMS lease as the report carries it, with JS numbers. */
 export interface StackReportKmsLease {
@@ -262,6 +288,7 @@ export interface StackReportKmsLease {
   readonly last_check_s: number | null;
   readonly last_outcome: KmsLeaseOutcome | null;
   readonly refused_reason: string | null;
+  readonly last_error?: string | null;
 }
 
 export const stackReportVaultSchema = z

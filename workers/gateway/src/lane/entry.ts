@@ -60,7 +60,7 @@ import { platformTimers } from "../client.ts";
 import { EntryRoleClient, entryReadiness, LaneEntryRole, laneReplicaIndex } from "./entry-role.ts";
 import { EntryStackKeysCache, EntryStackKeysClient } from "./entry-stack-keys.ts";
 import type { EntryReplica } from "@gray/request-index";
-import { API_FORWARD_HEADER, VIDEO_LEASE_MS } from "@gray/lane-wire";
+import { API_FORWARD_HEADER, isUnclassifiedKmsLeaseDenial, VIDEO_LEASE_MS } from "@gray/lane-wire";
 import { apiForwardOf, forwardedPath, forwardToApi, SERVED_BY_HEADER, type ApiForward } from "./api-forward.ts";
 import type { LanePeers, LaneVideos } from "./types.ts";
 
@@ -2289,8 +2289,23 @@ export const kmsLease = {
           ...(push.lease_ttl_ms === undefined ? {} : { lease_ttl_ms: push.lease_ttl_ms }),
           last_outcome: push.last_outcome,
           refused_reason: push.refused_reason,
+          ...(push.last_error === undefined ? {} : { last_error: push.last_error }),
         }),
       );
+      if (isUnclassifiedKmsLeaseDenial(push)) {
+        const relayId = state.stack?.relayId ?? null;
+        console.error(
+          JSON.stringify({
+            level: "alert",
+            event: "lane_kms_lease_unclassified_denial",
+            alert_key: `lane_kms_lease_unclassified_denial:${relayId ?? "lane"}`,
+            relay_id: relayId,
+            serving,
+            last_outcome: push.last_outcome,
+            last_error: push.last_error,
+          }),
+        );
+      }
       const stack = state.stack;
       // A lease that stopped serving empties egress's request table and own-call set at once, side by side: the table
       // push asks the bridge nothing first (a bridge that is slow or down must not hold it). New requests already plan on

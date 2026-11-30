@@ -1,5 +1,5 @@
 import { parsePlain } from "@gray/json";
-import { KMS_LEASE_OUTCOMES, KMS_LEASE_REASON_MAX, KMS_LEASE_REASON_PATTERN, type StackReportKmsLease } from "@gray/lane-wire";
+import { KMS_LEASE_ERROR_MAX, KMS_LEASE_OUTCOMES, KMS_LEASE_REASON_MAX, KMS_LEASE_REASON_PATTERN, type StackReportKmsLease } from "@gray/lane-wire";
 import { RelayConnectorError, type Credential, type StackSealedAccount } from "@gray/relay-connector";
 import { z } from "zod";
 import type { StackRelayConfigProvider } from "./stack-config.ts";
@@ -55,7 +55,7 @@ const msTime = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 // regresses below a previously observed reading while capping forwarded TTL strictly to <= push.lease_ttl_ms.
 const defaultWallNow = (): number => Date.now();
 
-/** The supervisor's push (kms-lease.mjs `kmsLeaseWire`): wall-clock fields plus optional monotonic remaining TTL (`lease_ttl_ms`). */
+/** The supervisor's push (kms-lease.mjs `kmsLeaseWire`): wall-clock fields plus optional monotonic remaining TTL (`lease_ttl_ms`) and unreachable `last_error`. */
 export const kmsLeasePushSchema = z
   .object({
     serving: z.boolean(),
@@ -64,8 +64,13 @@ export const kmsLeasePushSchema = z
     last_check_ms: msTime.nullable(),
     last_outcome: z.enum(KMS_LEASE_OUTCOMES).nullable(),
     refused_reason: z.string().min(1).max(KMS_LEASE_REASON_MAX).regex(KMS_LEASE_REASON_PATTERN).nullable(),
+    last_error: z.string().min(1).max(KMS_LEASE_ERROR_MAX).regex(KMS_LEASE_REASON_PATTERN).nullable().optional(),
   })
-  .strict();
+  .strict()
+  .refine((p) => p.last_error === undefined || p.last_error === null || p.last_outcome === "unreachable", {
+    message: "last_error applies only when last_outcome is unreachable",
+    path: ["last_error"],
+  });
 export type KmsLeasePush = z.infer<typeof kmsLeasePushSchema>;
 
 /** Both lease headers forwarded to egress, sampled from one clock reading, plus a stable dedup key. */
@@ -178,6 +183,7 @@ export class KmsLeaseGate {
       previous.lease_until_ms !== push.lease_until_ms ||
       previous.last_outcome !== push.last_outcome ||
       previous.refused_reason !== push.refused_reason ||
+      (previous.last_error ?? null) !== (push.last_error ?? null) ||
       (isServingNow && pushTtlMs > prevPushTtlMs);
     if (changed) this.#revision += 1;
     return changed;
@@ -249,16 +255,18 @@ export class KmsLeaseGate {
     return { until: state.lease_until_ms, ttlMs, key: `${this.#revision}:1` };
   }
 
-  /** The report's `kms_lease` (S42, P2c-2): seconds, closed words, the refusal reason as the supervisor cut it. */
+  /** The report's `kms_lease` (S42, P2c-2): seconds, closed words, the refusal reason or unreachable error as the supervisor cut it. */
   report(nowMs = this.#now()): StackReportKmsLease {
     const state = this.#state;
     if (state === null) return { serving: false, lease_until_s: null, last_check_s: null, last_outcome: null, refused_reason: null };
+    const lastOutcome = state.last_check_ms === null ? null : state.last_outcome;
     return {
       serving: this.serving(nowMs),
       lease_until_s: Math.floor(state.lease_until_ms / 1000),
       last_check_s: state.last_check_ms === null || state.last_outcome === null ? null : Math.floor(state.last_check_ms / 1000),
-      last_outcome: state.last_check_ms === null ? null : state.last_outcome,
+      last_outcome: lastOutcome,
       refused_reason: state.refused_reason,
+      ...(lastOutcome === "unreachable" && state.last_error !== undefined && state.last_error !== null ? { last_error: state.last_error } : {}),
     };
   }
 }

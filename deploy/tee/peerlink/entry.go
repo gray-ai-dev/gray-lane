@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"sort"
@@ -116,8 +117,9 @@ func (s *entrySession) tryAcquireStream(limit int64) bool {
 }
 
 type entry struct {
-	cfg config
-	now func() time.Time
+	cfg  config
+	now  func() time.Time
+	logf func(format string, args ...any)
 
 	mu                 sync.Mutex
 	sessions           map[string]*entrySession // by id
@@ -136,6 +138,7 @@ func newEntry(cfg config) *entry {
 	return &entry{
 		cfg:           cfg,
 		now:           time.Now,
+		logf:          log.Printf,
 		sessions:      map[string]*entrySession{},
 		tunnels:       map[string]int{},
 		authTunnels:   map[string]int{},
@@ -479,11 +482,27 @@ func (e *entry) pick(relay, keyset string, attest bool) *entrySession {
 	return candidates[e.next%uint64(len(candidates))]
 }
 
+func (e *entry) logStreamOpen(s *entrySession, acked bool, d time.Duration, code string) {
+	if e.logf == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	if acked {
+		e.logf("gray-peerlink: stream_open session=%s relay=%s keyset=%s acked=true duration_ms=%d", s.id, s.relay, s.keyset, d.Milliseconds())
+		return
+	}
+	e.logf("gray-peerlink: stream_open session=%s relay=%s keyset=%s acked=false duration_ms=%d code=%s", s.id, s.relay, s.keyset, d.Milliseconds(), code)
+}
+
 // openStream opens a stream on s and waits for the VM's ready byte (README "Interface"),
 // aborting promptly if ctx is cancelled.
 func (e *entry) openStream(ctx context.Context, s *entrySession) (net.Conn, string) {
+	start := e.now()
 	stream, err := s.mux.OpenStream()
 	if err != nil {
+		e.logStreamOpen(s, false, e.now().Sub(start), codeSessionMissing)
 		return nil, codeSessionMissing
 	}
 	stop := context.AfterFunc(ctx, func() { _ = stream.SetReadDeadline(time.Unix(1, 0)) })
@@ -492,13 +511,16 @@ func (e *entry) openStream(ctx context.Context, s *entrySession) (net.Conn, stri
 	var ready [1]byte
 	if _, err := io.ReadFull(stream, ready[:]); err != nil || ready[0] != readyByte {
 		_ = stream.Close()
+		e.logStreamOpen(s, false, e.now().Sub(start), codeSessionRefused)
 		return nil, codeSessionRefused
 	}
 	if !stop() || ctx.Err() != nil {
 		_ = stream.Close()
+		e.logStreamOpen(s, false, e.now().Sub(start), codeSessionRefused)
 		return nil, codeSessionRefused
 	}
 	_ = stream.SetReadDeadline(time.Time{})
+	e.logStreamOpen(s, true, e.now().Sub(start), "")
 	return stream, ""
 }
 

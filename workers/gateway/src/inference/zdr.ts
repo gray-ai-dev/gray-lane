@@ -19,6 +19,92 @@ import { type HoldRun, continuationStoreTiming } from "./hold.ts";
 
 const encoder = new TextEncoder();
 
+/**
+ * Dedicated total budget for background (`waitUntil`) `continuation.bind` calls on the lane entry.
+ * Measured staging bind wall times are 126–846 ms (z21-contin.md); the 14:45Z failure canceled at 191 ms when it
+ * inherited the shared `REQUEST_POST_BUDGET_MS` tail after settle/logging. 2500 ms holds two full 1250 ms attempts
+ * (attempt + brief backoff + 1 retry) without touching the shared post budget.
+ */
+export const LANE_BIND_WAIT_UNTIL_MIN_BUDGET_MS = 2_500;
+/** Brief pause before retrying a transient `continuation.bind` failure when budget remains. */
+export const LANE_BIND_RETRY_DELAY_MS = 100;
+/** Minimum remaining budget required to make a retry call worthwhile. */
+const LANE_BIND_RETRY_MIN_CALL_MS = 150;
+
+function retryableBindReason(reason: string | undefined): boolean {
+  if (reason === undefined) return true;
+  if (reason === "bridge_timeout" || reason === "bridge_transport" || reason === "bridge_partial_failure" || reason === "http_429") return true;
+  return /^http_5\d\d$/.test(reason);
+}
+
+async function pauseMs(run: ZdrRun, ms: number): Promise<void> {
+  if (ms <= 0) return;
+  const timers = run.deps.waitTimers ?? run.deps.timers;
+  await new Promise<void>((resolve) => {
+    if (timers !== undefined) timers.setTimeout(resolve, ms);
+    else setTimeout(resolve, ms);
+  });
+}
+
+async function bindContinuationWithRetry(
+  run: ZdrRun,
+  input: {
+    readonly workspace: string;
+    readonly endpoint: string;
+    readonly model: string;
+    readonly reply: Json;
+    readonly references: readonly BindReference[];
+    readonly stateTtlMs?: number;
+  },
+  options?: { readonly background?: boolean },
+): Promise<void> {
+  const continuation = run.lane?.continuation;
+  if (continuation === undefined) return;
+  const { cfg, clock } = run.deps;
+  const perAttemptCap = cfg.continuationCallTimeoutMs + cfg.laneBridgeAnswerMarginMs;
+  const background = options?.background === true;
+  // Background `waitUntil` binds get their own budget independent of shared post-phase spend; foreground buffered
+  // binds still take at least one full per-attempt cap so cold settle cannot starve continuation binding to ~190 ms.
+  const totalBudgetMs = background
+    ? Math.max(2 * perAttemptCap, LANE_BIND_WAIT_UNTIL_MIN_BUDGET_MS)
+    : Math.max(run.budget.postWait(2 * perAttemptCap), perAttemptCap);
+  const startedAt = clock();
+  const deadline = startedAt + totalBudgetMs;
+
+  let attempts = 1;
+  let lastTimeoutMs = Math.min(perAttemptCap, Math.max(1, totalBudgetMs));
+  let result = await continuation.bind({ ...input, timeoutMs: lastTimeoutMs });
+
+  if (result.failed > 0 && retryableBindReason(result.reason)) {
+    const remaining = deadline - clock();
+    if (remaining >= LANE_BIND_RETRY_DELAY_MS + LANE_BIND_RETRY_MIN_CALL_MS) {
+      await pauseMs(run, LANE_BIND_RETRY_DELAY_MS);
+      const retryTimeoutMs = Math.min(perAttemptCap, deadline - clock());
+      if (retryTimeoutMs >= LANE_BIND_RETRY_MIN_CALL_MS) {
+        attempts = 2;
+        lastTimeoutMs = retryTimeoutMs;
+        result = await continuation.bind({ ...input, timeoutMs: retryTimeoutMs });
+      }
+    }
+  }
+
+  if (result.failed > 0) {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "lane_continuation_unbound",
+        request_id: run.requestId,
+        endpoint: input.endpoint,
+        failed: result.failed,
+        attempts,
+        reason: result.reason ?? "unknown",
+        timeout_ms: lastTimeoutMs,
+        elapsed_ms: Math.max(0, clock() - startedAt),
+      }),
+    );
+  }
+}
+
 /** What zdr.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface ZdrRun extends HoldRun, StackRoutesRun {}
 
@@ -244,11 +330,16 @@ export function laneBinds(run: ZdrRun, a: Answering, attempt: Attempt): boolean 
  *   up to 64) under the per-app TEE key with `CONTINUATION_STATE_TTL_MS` (2h), never binding
  *   `conversation`, and falls back to hash-only references if a payload exceeds 512 KiB.
  */
-export async function laneBindState(run: ZdrRun, a: Answering, attempt: Attempt, captured: CapturedResponsesReply): Promise<void> {
+export async function laneBindState(
+  run: ZdrRun,
+  a: Answering,
+  attempt: Attempt,
+  captured: CapturedResponsesReply,
+  options?: { readonly background?: boolean },
+): Promise<void> {
   const lane = run.lane;
   const continuation = lane?.continuation;
   if (lane === null || continuation === undefined) return;
-  const { cfg } = run.deps;
   const workspace = run.caller.key!.workspaceId;
   const route = attempt.route.record;
   const zeroRetention = laneZeroRetentionRoute(run, route);
@@ -261,15 +352,11 @@ export async function laneBindState(run: ZdrRun, a: Answering, attempt: Attempt,
       references.push({ kind: "item", reference: itemId });
     }
     if (references.length === 0) return;
-    const result = await continuation.bind({
-      workspace,
-      endpoint: route.endpointId,
-      model: a.model,
-      reply: { id: captured.id },
-      references,
-      timeoutMs: run.budget.postWait(cfg.continuationCallTimeoutMs + cfg.laneBridgeAnswerMarginMs),
-    });
-    if (result.failed > 0) console.warn(JSON.stringify({ level: "warn", event: "lane_continuation_unbound", request_id: run.requestId, endpoint: route.endpointId, failed: result.failed }));
+    await bindContinuationWithRetry(
+      run,
+      { workspace, endpoint: route.endpointId, model: a.model, reply: { id: captured.id }, references },
+      options,
+    );
     return;
   }
 
@@ -317,16 +404,11 @@ export async function laneBindState(run: ZdrRun, a: Answering, attempt: Attempt,
   }
 
   if (references.length === 0) return;
-  const result = await continuation.bind({
-    workspace,
-    endpoint: route.endpointId,
-    model: a.model,
-    reply: { id: captured.id },
-    references,
-    stateTtlMs: CONTINUATION_STATE_TTL_MS,
-    timeoutMs: run.budget.postWait(cfg.continuationCallTimeoutMs + cfg.laneBridgeAnswerMarginMs),
-  });
-  if (result.failed > 0) console.warn(JSON.stringify({ level: "warn", event: "lane_continuation_unbound", request_id: run.requestId, endpoint: route.endpointId, failed: result.failed }));
+  await bindContinuationWithRetry(
+    run,
+    { workspace, endpoint: route.endpointId, model: a.model, reply: { id: captured.id }, references, stateTtlMs: CONTINUATION_STATE_TTL_MS },
+    options,
+  );
 }
 
 /** The continuation binding of the reply (an untranslated Responses reply to a request that stores), or null. */

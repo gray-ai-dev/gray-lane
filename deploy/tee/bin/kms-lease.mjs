@@ -14,19 +14,21 @@
 // - "allowed": GetTlsKey answered a key and a chain, the KMS's TLS certificate is pinned to the measured key
 //   provider (below), and the KMS answered 200 with a k256 key. Nothing else extends the lease, so a network that
 //   lies, drops or replays cannot produce it: it cannot complete a TLS handshake as the KMS.
-// - "refused": the KMS's own authorization said no, and only that. The KMS writes `Boot denied: <reason>` when the
-//   auth API answers `isAllowed: false` (dstack v0.6.1 kms/src/main_service.rs `ensure_app_attestation_allowed`);
-//   GetAppKey wraps it as `App not allowed: Boot denied: ...` and the guest agent's GetTlsKey as `Failed to sign the
-//   CSR: Request failed with status=400 Bad Request, error={"error": "Boot denied: paused"}` (A1b, 2026-11-09).
-//   The reason is the contract's (`paused`, `compose hash not effective`, ...) or DstackKms's (`App not registered`,
-//   `OS image is not allowed`, ...). One reason is not a decision: dstack's auth-eth answers `isAllowed: false` with
-//   `authorization backend unavailable` when it cannot read the chain (kms/auth-eth/src/server.ts), so that text is
-//   "unreachable": a Base RPC outage at the KMS must not drop every relay's accounts at once. A refusal counts only
-//   from a 4xx answer: the guest agent's (a local socket inside the measured VM) or a KMS pinned as below.
+// - "refused": the KMS's own app authorization said no, and only that. The KMS writes `Authorization denied: <reason>`
+//   (dstack v0.6.4+/v0.6.5+ kms/src/main_service.rs `authorized_epoch`) or `Boot denied: <reason>` (dstack v0.6.1
+//   `ensure_app_attestation_allowed`) when the auth API rejects the app; GetAppKey wraps it as `App not allowed: ...`
+//   and the guest agent's GetTlsKey as `Failed to sign the CSR: Request failed with status=400 Bad Request,
+//   error={"error": "Authorization denied: paused"}` (or `"Boot denied: paused"`, A1b 2026-11-09). The reason is the
+//   contract's (`paused`, `compose hash not effective`, ...) or DstackKms's (`App not registered`, `OS image is not
+//   allowed`, ...). Because dstack's ra-rpc returns HTTP 400 for every uncoded error, non-policy failures arrive as 400
+//   too and must stay "unreachable": `KMS self authorization failed: ...` (which in v0.6.4+ also contains
+//   `Authorization denied:`), `authorization backend unavailable` (auth-eth's chain outage), `auth api ... returned ...`
+//   (auth-eth 503/500), `Quote verification failed`, `the RPC root CA changed`, guest-agent transport errors, and any
+//   upstream 5xx wrapped by the guest agent. A refusal counts only from a 4xx answer: the guest agent's (a local socket
+//   inside the measured VM) or a KMS pinned as below.
 // - "unreachable": everything else. Socket and TLS errors, a KMS certificate not issued by the measured CA, time
-//   outs, 5xx, any 4xx without a decision (`App not allowed: auth api ... returned 500`, `Quote verification
-//   failed`, `KMS self authorization failed: KMS is not allowed: ...`, which is Phala's KMS and not the relay's
-//   choice), and malformed answers. The lease keeps its end; the accounts stop when it passes (at most 1 h).
+//   outs, 5xx, any 4xx without an app-authorization decision (above), and malformed answers. The lease keeps its end;
+//   the accounts stop when it passes (at most 1 h).
 //
 // The KMS's TLS certificate. The CA is the app's measured `key_provider_id`: the P-256 SubjectPublicKeyInfo DER of
 // the KMS root CA, as hex, which the guest agent's Info returns inside `key_provider_info` ({"name":"kms","id":...}).
@@ -43,14 +45,19 @@
 //
 // No key material leaves this file: results and log lines carry a 16-hex SHA-256 prefix of the k256 key (computed
 // over its hex text, as kms-probe-base computes `k256_key_fp`), the KMS's reason (cut to 120 printable characters)
-// or an error text, never a key, a certificate's private part or a 200 body.
+// or a bounded error text, never a key, a certificate's private part or a 200 body.
 import { createHash, createPublicKey, X509Certificate } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { isIP } from "node:net";
 import { setTimeout as sleepFor } from "node:timers/promises";
 import { connect as tlsConnect } from "node:tls";
 
-/** H9: one re-check every 10 minutes, so a pause takes effect within one interval (section 3.6, "≤ 10 min"). */
+/**
+ * H9: one re-check every 10 minutes. dstack's Base KMS defaults to reading the contract at finalized blocks
+ * (`ETH_BLOCK_TAG=finalized`, typically ~15-20 min after a transaction, though the KMS operator may configure another
+ * tag), so a guardian pause takes effect after that lag plus at most one re-check interval (~20-30 min), or at the
+ * 1-hour lease end from the last allowed check if the KMS is unreachable (docs/design/relay-no-always-on-host.md §3.6).
+ */
 export const KMS_RECHECK_MS = 10 * 60_000;
 /**
  * The re-check comes up to this much early, at random, so the VMs of one release do not ask the KMS in step. It is
@@ -78,13 +85,41 @@ const GET_APP_KEY_PATH = "/prpc/KMS.GetAppKey?json";
 const GUEST_ANSWER_MAX_BYTES = 256 * 1024;
 const KMS_ANSWER_MAX_BYTES = 64 * 1024;
 const REASON_MAX = 120;
+const REFUSAL_WIRE_MAX = 160;
 const ERROR_MAX = 200;
-/** `Boot denied: <reason>`, ending at a quote or backslash (the reason sits in a JSON string, escaped once or twice). */
-const BOOT_DENIED = /Boot denied: ([^"\\\r\n]*)/;
+/**
+ * `Boot denied: <reason>` (dstack v0.6.1) or `Authorization denied: <reason>` (dstack v0.6.4+/v0.6.5+), ending at a
+ * quote or backslash (the reason sits in a JSON string, escaped once or twice).
+ */
+const APP_DENIED = /(Boot|Authorization) denied: ([^"\\\r\n]*)/;
+/**
+ * Non-app-authorization errors that dstack's ra-rpc still returns as HTTP 400 (or that guest-agent wraps as HTTP 400).
+ * Checked BEFORE `APP_DENIED`, because v0.6.4+ `KMS self authorization failed:` also embeds `Authorization denied:`.
+ */
+const NON_REFUSAL_ERROR = /KMS self authorization failed|Quote verification failed|the RPC root CA changed|auth api\b[^\r\n]*\breturned\b|authorization backend unavailable|Request failed with status=5\d\d/i;
 /** The DER prefix of a P-256 SubjectPublicKeyInfo (app-compose.mjs `P256_SPKI_PREFIX`); 91 bytes in all. */
 const P256_SPKI = /^3059301306072a8648ce3d020106082a8648ce3d030107034200[0-9a-f]{130}$/;
 const HEX_32 = /^(0x)?[0-9a-fA-F]{64}$/;
 const UINT = /^(0|[1-9][0-9]*)$/;
+
+/** Keep scheme and host[:port] only on any http(s) URL in `text`, dropping credentials, path, query and fragment. */
+export function stripUrlPaths(text) {
+  return String(text).replace(
+    /\bhttps?:\/\/(?:[^\s"'\\<>(){},;@]+@)?(?:\[[0-9a-fA-F:.]+\]|[^\s"'\\<>()[\]{},;/?#]+)(?::\d+)?(?:[^\s"'\\<>()[\]{},;]*)/gi,
+    (raw) => {
+      let end = raw.length;
+      while (end > 0 && /[.:!?]/.test(raw[end - 1])) end--;
+      const candidate = raw.slice(0, end);
+      const trailing = raw.slice(end);
+      try {
+        const url = new URL(candidate);
+        return `${url.protocol}//${url.host}${trailing}`;
+      } catch {
+        return raw;
+      }
+    },
+  );
+}
 
 /** Printable ASCII only, one line, at most `max` characters. */
 function printable(text, max) {
@@ -97,7 +132,14 @@ function messageOf(thrown) {
 }
 
 function unreachable(step, error) {
-  return { outcome: "unreachable", step, error: printable(error, ERROR_MAX) };
+  return { outcome: "unreachable", step, error: printable(stripUrlPaths(error), ERROR_MAX) };
+}
+
+/** Format a non-200 status failure: include a sanitized body excerpt only for status >= 400. */
+function statusFailure(subject, answer) {
+  if (answer.status < 400) return `${subject} answered ${answer.status}`;
+  const excerpt = printable(stripUrlPaths(errorTextOf(answer.text).slice(0, 2048)), ERROR_MAX);
+  return excerpt === "" ? `${subject} answered ${answer.status}` : `${subject} answered ${answer.status}: ${excerpt}`;
 }
 
 /** The `error` member of a prpc error answer, else the text itself. */
@@ -112,15 +154,18 @@ function errorTextOf(text) {
 }
 
 /**
- * The KMS's refusal in a 4xx answer's text, as `Boot denied: <reason>`; null when the text holds no decision of the
- * app's authorization (including the auth API's own outage, KMS_BACKEND_UNAVAILABLE).
+ * The KMS's app-authorization refusal in a 4xx answer's text, preserving the matched label (`Boot denied: <reason>` or
+ * `Authorization denied: <reason>`); null when the text holds no app-authorization decision (including KMS self-auth,
+ * auth-eth chain outages, quote verification, RPC root CA rotation, upstream 5xx, transport errors, or empty reasons).
  */
 export function kmsRefusal(text) {
-  const match = BOOT_DENIED.exec(errorTextOf(String(text)));
+  const message = errorTextOf(String(text));
+  if (NON_REFUSAL_ERROR.test(message)) return null;
+  const match = APP_DENIED.exec(message);
   if (match === null) return null;
-  const reason = printable(match[1], REASON_MAX);
-  if (reason === "" || reason.startsWith(KMS_BACKEND_UNAVAILABLE)) return null;
-  return `Boot denied: ${reason}`;
+  const reason = printable(match[2], REASON_MAX);
+  if (reason === "" || reason.toLowerCase().includes(KMS_BACKEND_UNAVAILABLE)) return null;
+  return `${match[1]} denied: ${reason}`;
 }
 
 /** The KMS CA's public key from its SubjectPublicKeyInfo hex (the measured `key_provider_id`); throws when it is not P-256. */
@@ -344,7 +389,7 @@ export async function kmsAppKeyCheck({
     if (answer.status !== 200) {
       const reason = answer.status >= 400 && answer.status < 500 ? kmsRefusal(answer.text) : null;
       if (reason !== null) return { outcome: "refused", step: "GetTlsKey", reason };
-      return unreachable("GetTlsKey", `the guest agent answered ${answer.status}: ${errorTextOf(answer.text)}`);
+      return unreachable("GetTlsKey", statusFailure("the guest agent", answer));
     }
     let value;
     try {
@@ -378,7 +423,7 @@ export async function kmsAppKeyCheck({
   if (answer.status !== 200) {
     const reason = answer.status >= 400 && answer.status < 500 ? kmsRefusal(answer.text) : null;
     if (reason !== null) return { outcome: "refused", step: "GetAppKey", reason };
-    return unreachable("GetAppKey", `the KMS answered ${answer.status}: ${errorTextOf(answer.text)}`);
+    return unreachable("GetAppKey", statusFailure("the KMS", answer));
   }
   let value;
   try {
@@ -450,7 +495,8 @@ function tunable(env, name, fallback, min, max) {
 /**
  * The lease's settings from the environment, as entrypoint.mjs reads its tunables: unset or empty means the default,
  * anything else must be an integer in bounds. The bounds keep the design's promises: a re-check at most every
- * 10 minutes (a pause acts within one interval), a lease of at most 1 hour and at least two intervals (one missed
+ * 10 minutes (a pause acts within one interval once the KMS's configured block tag sees it — dstack defaults to
+ * finalized), a lease of at most 1 hour and at least two intervals (one missed
  * check never ends it), a jitter of at most a tenth of the interval, a check timeout below the interval.
  */
 export function kmsLeaseSettings(env = process.env) {
@@ -471,7 +517,13 @@ export function defaultMonoNow() {
 }
 
 function sameState(a, b) {
-  return a.serving === b.serving && a.leaseUntilMs === b.leaseUntilMs && a.lastOutcome === b.lastOutcome && a.refusedReason === b.refusedReason;
+  return (
+    a.serving === b.serving &&
+    a.leaseUntilMs === b.leaseUntilMs &&
+    a.lastOutcome === b.lastOutcome &&
+    a.refusedReason === b.refusedReason &&
+    a.lastError === b.lastError
+  );
 }
 
 function iso(ms) {
@@ -499,6 +551,7 @@ export class KmsLease {
   #refusedReason = null;
   #lastCheckMs = null;
   #lastOutcome = null;
+  #lastError = null;
   #controller = null;
 
   constructor({
@@ -524,7 +577,7 @@ export class KmsLease {
     this.#leaseUntilMonoMs = bootAllowedMonoMs + leaseMs;
   }
 
-  /** `{serving, leaseUntilMs, leaseTtlMs, lastCheckMs, lastOutcome, refusedReason}` at monotonic `monoMs`. */
+  /** `{serving, leaseUntilMs, leaseTtlMs, lastCheckMs, lastOutcome, refusedReason, lastError}` at monotonic `monoMs`. */
   state(monoMs) {
     const serving = !this.#refused && monoMs < this.#leaseUntilMonoMs;
     const leaseTtlMs = serving ? Math.max(0, Math.round(this.#leaseUntilMonoMs - monoMs)) : 0;
@@ -535,6 +588,7 @@ export class KmsLease {
       lastCheckMs: this.#lastCheckMs,
       lastOutcome: this.#lastOutcome,
       refusedReason: this.#refusedReason,
+      lastError: this.#lastError,
     };
   }
 
@@ -546,9 +600,15 @@ export class KmsLease {
       this.#leaseUntilMs = startedAtWallMs + this.#leaseMs;
       this.#refused = false;
       this.#refusedReason = null;
+      this.#lastError = null;
     } else if (outcome === "refused") {
       this.#refused = true;
-      this.#refusedReason = typeof result.reason === "string" ? printable(result.reason, REASON_MAX + 20) : "refused";
+      this.#refusedReason = typeof result.reason === "string" ? printable(result.reason, REFUSAL_WIRE_MAX) : "refused";
+      this.#lastError = null;
+    } else {
+      const step = typeof result?.step === "string" && result.step !== "" ? printable(result.step, 20) : "?";
+      const err = typeof result?.error === "string" && result.error !== "" ? printable(stripUrlPaths(result.error), ERROR_MAX) : "no result";
+      this.#lastError = printable(`${step}: ${err}`, ERROR_MAX);
     }
     this.#lastCheckMs = startedAtWallMs;
     this.#lastOutcome = outcome;
@@ -564,7 +624,7 @@ export class KmsLease {
    * Check every interval until `stop()`: the first check one interval after the boot's key fetch, each next one an
    * interval after the previous one started (all scheduled on `monoNow`). `check({signal})` is a `kmsAppKeyCheck` bound
    * to its inputs; a throw counts as unreachable. `onChange(state)` is called with the state at the start and whenever
-   * serving, the lease end, the last outcome or the refusal reason changes, including when the lease runs out between
+   * serving, the lease end, the last outcome, the refusal reason or the last unreachable error changes, including when the lease runs out between
    * checks (the loop wakes at the monotonic lease end with zero delay for that). `onHeartbeat(state)` is called on every
    * state change and every `reportIntervalMs` (default `KMS_HEARTBEAT_MS`, 30 s) with fresh monotonic `leaseTtlMs` and
    * zero KMS RPCs, so a Worker that failed closed on a backward wall-clock step recovers within one heartbeat. `log`
@@ -644,7 +704,7 @@ export class KmsLease {
           } else if (state.lastOutcome === "refused") {
             log(`kms-lease: refused at ${printable(result.step ?? "?", 20)}: ${state.refusedReason}; the accounts stop`);
           } else {
-            log(`kms-lease: unreachable at ${printable(result?.step ?? "?", 20)}: ${printable(result?.error ?? "no result", ERROR_MAX)}; lease until ${iso(state.leaseUntilMs)}`);
+            log(`kms-lease: unreachable at ${printable(result?.step ?? "?", 20)}: ${printable(stripUrlPaths(result?.error ?? "no result"), ERROR_MAX)}; lease until ${iso(state.leaseUntilMs)}`);
           }
           nextCheckAt = wokeAtMono + this.nextDelayMs();
           if (reportIntervalMs !== null) nextHeartbeatAt = monoClock() + reportIntervalMs;
@@ -680,21 +740,29 @@ export const KMS_LEASE_WORKER_PATH = "/v1/lane/kms-lease";
 const PUSH_TIMEOUT_MS = 2_000;
 const PUSH_RETRY_MS = 250;
 
-/** The state as the Worker reads it (`kmsLeasePushSchema`): wall-clock fields plus monotonic remaining TTL (`lease_ttl_ms`). */
+/** Printable ASCII bounded to `max` bytes after replacing Unicode ellipses (`printable` marks cuts with `…`). */
+function wireAscii(text, max) {
+  const clean = String(text).replace(/\u2026/g, "...").replace(/[^\x20-\x7e]+/g, "?").trim();
+  if (clean === "") return null;
+  return clean.length > max ? `${clean.slice(0, max - 3)}...` : clean;
+}
+
+/** The state as the Worker reads it (`kmsLeasePushSchema`): wall-clock fields, monotonic remaining TTL (`lease_ttl_ms`), and unreachable `last_error`. */
 export function kmsLeaseWire(state) {
   const leaseTtlMs = !state.serving
     ? 0
     : Number.isFinite(state.leaseTtlMs)
       ? Math.max(0, Math.round(state.leaseTtlMs))
       : 0;
+  const lastError = state.lastOutcome === "unreachable" && typeof state.lastError === "string" ? wireAscii(stripUrlPaths(state.lastError), ERROR_MAX) : null;
   return {
     serving: state.serving,
     lease_until_ms: Math.max(0, Math.round(state.leaseUntilMs)),
     lease_ttl_ms: leaseTtlMs,
     last_check_ms: state.lastCheckMs,
     last_outcome: state.lastOutcome,
-    // `printable` marks a cut reason with an ellipsis; the Worker and the report take printable ASCII only.
-    refused_reason: state.refusedReason === null ? null : state.refusedReason.replace(/\u2026/g, "...").replace(/[^\x20-\x7e]/g, "?"),
+    refused_reason: state.refusedReason === null ? null : wireAscii(state.refusedReason, REFUSAL_WIRE_MAX),
+    ...(lastError === null ? {} : { last_error: lastError }),
   };
 }
 

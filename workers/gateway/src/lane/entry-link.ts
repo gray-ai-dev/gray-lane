@@ -42,6 +42,13 @@ export const SESSIONS_PER_ENTRY = 2;
 export const ATTACH_RESIGN_MS = 5 * 60_000;
 
 /**
+ * Throttle for re-signing attaches while a pinned entry remains below `SESSIONS_PER_ENTRY` without a new drop
+ * transition (e.g. a slot that dropped before the first poll or stayed down across polls). An active drop transition
+ * (`prev.sessions > row.sessions`) re-signs immediately on the next `maintain()` run.
+ */
+export const ATTACH_DROP_RESIGN_MS = 30_000;
+
+/**
  * How long a refused entry rests before it is attested again (row 11 of section 8.1). An entry refused only because the
  * default list (read within LIST_REREAD_MS) does not name its release yet rests LIST_REREAD_MS instead: the next
  * attestation may read a list published since (D3), as an entry rests a stack VM refused on a list miss (#399).
@@ -247,6 +254,7 @@ export class EntryLink {
     }
     // Step 4: an entry peerlink dropped (another TLS key at a dial: the entry rebooted) is attested again now. The table
     // is read on every run, so `/healthz` shows peerlink's sessions as of the last run.
+    const prevRows = this.#peerlink?.rows;
     const unpinned = await this.#readPeerlink(run);
     if (!this.#current(run)) return;
     for (const entry of unpinned) {
@@ -254,6 +262,24 @@ export class EntryLink {
         this.#restUntil.delete(entry);
         this.#dirty = true;
         this.#deps.log({ level: "warn", event: "lane_entry_unpinned", entry });
+      }
+    }
+    // Re-sign immediately when a pinned entry loses an active session so peerlink redials with a strictly newer
+    // `issued_ms` instead of waiting up to ATTACH_RESIGN_MS (5 min); if a pinned entry stays below SESSIONS_PER_ENTRY,
+    // re-sign at most every ATTACH_DROP_RESIGN_MS so an unreachable entry cannot trigger a re-sign on every 5 s poll.
+    const observedRows = this.#peerlink?.rows;
+    if (observedRows !== undefined) {
+      const observedAt = this.#deps.clock();
+      for (const [entry, row] of observedRows) {
+        if (!row.pinned || !this.#pins.has(entry)) continue;
+        const prev = prevRows?.get(entry);
+        if (prev !== undefined && row.sessions < prev.sessions) {
+          this.#dirty = true;
+          this.#deps.log({ level: "info", event: "lane_entry_session_drop_resign", entry, prev_sessions: prev.sessions, sessions: row.sessions });
+        } else if (row.sessions < SESSIONS_PER_ENTRY && observedAt - this.#signedAt >= ATTACH_DROP_RESIGN_MS) {
+          this.#dirty = true;
+          this.#deps.log({ level: "info", event: "lane_entry_session_degraded_resign", entry, sessions: row.sessions, target: SESSIONS_PER_ENTRY });
+        }
       }
     }
     for (const entry of wanted) {

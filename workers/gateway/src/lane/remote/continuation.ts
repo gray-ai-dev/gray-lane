@@ -9,6 +9,7 @@ import {
 } from "@gray/continuation";
 import type { Json } from "@gray/json";
 import {
+  BridgeWireError,
   bridgeCall,
   continuationBindRequestDtoOf,
   continuationBoundOf,
@@ -18,7 +19,7 @@ import {
   type ContinuationBindReference,
 } from "@gray/lane-wire";
 import type { Protocol } from "@gray/protocol";
-import { BridgeClient, type BridgeClientOptions } from "./client.ts";
+import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
 
 /**
  * Where a lane VM that admits requests records which endpoint issued a Responses reply, and reads it back for the
@@ -51,7 +52,7 @@ export interface LaneContinuation {
     readonly timeoutMs: number;
     readonly references?: readonly BindReference[];
     readonly stateTtlMs?: number;
-  }): Promise<{ readonly bound: number; readonly failed: number }>;
+  }): Promise<{ readonly bound: number; readonly failed: number; readonly reason?: string }>;
 }
 
 function hashed(workspace: string, refs: readonly Reference[]): Promise<Reference[]> {
@@ -111,10 +112,10 @@ export class RemoteContinuation extends BridgeClient implements LaneContinuation
     readonly timeoutMs: number;
     readonly references?: readonly BindReference[];
     readonly stateTtlMs?: number;
-  }): Promise<{ readonly bound: number; readonly failed: number }> {
+  }): Promise<{ readonly bound: number; readonly failed: number; readonly reason?: string }> {
     const refs: readonly BindReference[] = input.references ?? replyReferences(input.reply);
     if (refs.length === 0) return { bound: 0, failed: 0 };
-    if (input.timeoutMs <= 0) return { bound: 0, failed: refs.length };
+    if (input.timeoutMs <= 0) return { bound: 0, failed: refs.length, reason: "budget_exhausted" };
     try {
       const request = continuationBindRequestDtoOf({
         workspaceId: input.workspace,
@@ -123,11 +124,24 @@ export class RemoteContinuation extends BridgeClient implements LaneContinuation
         references: await hashedBindRefs(input.workspace, refs),
         ...(input.stateTtlMs === undefined ? {} : { stateTtlMs: input.stateTtlMs }),
       });
-      return continuationBoundOf(await this.call("continuation.bind", bridgeCall("continuation.bind", continuationTarget(input.workspace)), request, { timeoutMs: input.timeoutMs }));
-    } catch {
-      return { bound: 0, failed: refs.length };
+      const result = continuationBoundOf(await this.call("continuation.bind", bridgeCall("continuation.bind", continuationTarget(input.workspace)), request, { timeoutMs: input.timeoutMs }));
+      return result.failed > 0 ? { ...result, reason: "bridge_partial_failure" } : result;
+    } catch (error) {
+      return { bound: 0, failed: refs.length, reason: bindFailureReason(error) };
     }
   }
+}
+
+/** Structured, low-cardinality failure reason for `lane_continuation_unbound` logs and retry decisions. */
+function bindFailureReason(error: unknown): string {
+  if (error instanceof BridgeCallError) {
+    if (error.code === "bridge_timeout") return "bridge_timeout";
+    if (error.bridgeCode !== null) return `bridge_${error.bridgeCode}`;
+    if (error.status !== null) return `http_${error.status}`;
+    return "bridge_transport";
+  }
+  if (error instanceof BridgeWireError) return "bridge_wire_invalid";
+  return "bind_error";
 }
 
 /** The lane's record of which endpoint issued a reply, over the bridge. */

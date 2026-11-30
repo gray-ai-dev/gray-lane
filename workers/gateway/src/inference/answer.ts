@@ -285,7 +285,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
     if (stateTap !== null) {
       const captured = stateTap.finishSse();
       if (run.lane !== null) {
-        run.ctx.waitUntil(laneBindState(run, a, attempt, captured));
+        run.ctx.waitUntil(laneBindState(run, a, attempt, captured, { background: true }));
       } else if (captured.outputIds.length > 0) {
         run.ctx.waitUntil(
           bindContinuation({

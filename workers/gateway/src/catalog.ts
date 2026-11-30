@@ -155,6 +155,7 @@ export function reachable(policy: TranslationRules, model: string, served: Reado
   return [...apis, ...sortProtocols(served).filter((p) => !isGeneration(p))];
 }
 
+const MILLION = 1_000_000n;
 const TRILLION = 1_000_000_000_000n;
 
 /** `per_token`: micro-USD per million as USD per token (OpenRouter's convention), an exact decimal string. */
@@ -163,6 +164,14 @@ export function perToken(microusdPerMillion: bigint): string {
   const fraction = microusdPerMillion % TRILLION;
   if (fraction === 0n) return whole.toString();
   return `${whole}.${fraction.toString().padStart(12, "0").replace(/0+$/, "")}`;
+}
+
+/** `per_million`: micro-USD per million as USD per million tokens, an exact decimal string. */
+export function perMillion(microusdPerMillion: bigint): string {
+  const whole = microusdPerMillion / MILLION;
+  const fraction = microusdPerMillion % MILLION;
+  if (fraction === 0n) return whole.toString();
+  return `${whole}.${fraction.toString().padStart(6, "0").replace(/0+$/, "")}`;
 }
 
 /** The cheapest rate of each priced component across a model's routes (`Prices`). */
@@ -245,6 +254,7 @@ export type CatalogJson = string | number | boolean | null | readonly CatalogJso
 export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis: readonly Protocol[]): { readonly [key: string]: CatalogJson } {
   const prices = pricesOf(listed.rates);
   const pricing: Record<string, CatalogJson> = {};
+  const pricingPerMillion: Record<string, CatalogJson> = {};
   const components: readonly (readonly [string, bigint | undefined])[] = [
     ["prompt", prices.input],
     ["completion", prices.output],
@@ -255,7 +265,12 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     ["audio", prices.audioInput],
     ["audio_output", prices.audioOutput],
   ];
-  for (const [key, rate] of components) if (rate !== undefined) pricing[key] = perToken(rate);
+  for (const [key, rate] of components) {
+    if (rate !== undefined) {
+      pricing[key] = perToken(rate);
+      pricingPerMillion[key] = perMillion(rate);
+    }
+  }
   const unit = sortProtocols(listed.protocols)
     .map(billingUnit)
     .find((u) => u !== undefined);
@@ -284,6 +299,7 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     context_length: contextLength,
     architecture: sorted({ input_modalities: inputModalities(facts, listed), output_modalities: outputModalities(facts, listed) }),
     pricing: sorted(pricing),
+    pricing_per_million: sorted(pricingPerMillion),
     top_provider: sorted({ context_length: contextLength, max_completion_tokens: facts.max_output_tokens ?? null }),
     supported_parameters: supportedParameters(listed),
     endpoints: apis.map((p) => sorted({ protocol: p, path: endpointPath(p, id, false) })),
