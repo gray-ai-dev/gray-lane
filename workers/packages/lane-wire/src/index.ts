@@ -60,6 +60,7 @@ export * from "./background.ts";
 export * from "./lane-acme.ts";
 export * from "./acme-challenge.ts";
 export * from "./entry-role.ts";
+export * from "./entry-stack-keys.ts";
 export * from "./endpoint-credential.ts";
 export * from "./video-jobs.ts";
 export * from "./continuation.ts";

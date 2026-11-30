@@ -25,9 +25,82 @@ const connectSuffix = ".peer.gray.invalid:443"
 type entrySession struct {
 	id, relay, keyset string
 	opened            time.Time
-	pinned            bool // guarded by entry.mu
+	pinned            bool        // guarded by entry.mu
+	cosigned          bool        // guarded by entry.mu; verified LANE_BRIDGE_KEY_SEED co-signature
+	issuedMS          int64       // guarded by entry.mu; monotonic on pinned/co-signed same-session redial
+	dropped           bool        // guarded by entry.mu
+	cancelFn          func()      // guarded by entry.mu; closes an in-progress attach handshake
+	unverifiedTimer   *time.Timer // guarded by entry.mu; bounds total unverified lifetime from opened
 	mux               *yamux.Session
 	streams           atomic.Int64
+}
+
+type tunnelPhase uint32
+
+const (
+	tunnelHandshaking tunnelPhase = iota
+	tunnelActive
+)
+
+type entryTunnel struct {
+	id                   uint64
+	relay                string
+	pool                 tunnelPool
+	streamOpenedAt       atomic.Pointer[time.Time] // set once openStream + websocket.Accept succeed
+	phase                atomic.Uint32
+	clientBytes          atomic.Int64
+	vmBytes              atomic.Int64
+	lastActivityOffsetNs atomic.Int64 // monotonic elapsed ns since streamOpenedAt of last forwarded byte
+	released             bool         // guarded by entry.mu
+
+	closeMu sync.Mutex
+	closed  bool
+	closeFn func()
+}
+
+func (t *entryTunnel) setCloseFn(fn func()) bool {
+	t.closeMu.Lock()
+	if t.closed {
+		t.closeMu.Unlock()
+		fn()
+		return false
+	}
+	t.closeFn = fn
+	t.closeMu.Unlock()
+	return true
+}
+
+func (t *entryTunnel) close() {
+	t.closeMu.Lock()
+	if t.closed {
+		t.closeMu.Unlock()
+		return
+	}
+	t.closed = true
+	fn := t.closeFn
+	t.closeMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (t *entryTunnel) noteIO(fromClient bool, n int, now time.Time) {
+	if n <= 0 {
+		return
+	}
+	if opened := t.streamOpenedAt.Load(); opened != nil {
+		if elapsed := now.Sub(*opened).Nanoseconds(); elapsed > 0 {
+			t.lastActivityOffsetNs.Store(elapsed)
+		}
+	}
+	if fromClient {
+		t.clientBytes.Add(int64(n))
+	} else {
+		t.vmBytes.Add(int64(n))
+	}
+	if t.phase.Load() == uint32(tunnelHandshaking) && t.clientBytes.Load() > 0 && t.vmBytes.Load() > 0 {
+		t.phase.CompareAndSwap(uint32(tunnelHandshaking), uint32(tunnelActive))
+	}
 }
 
 func (s *entrySession) tryAcquireStream(limit int64) bool {
@@ -46,15 +119,29 @@ type entry struct {
 	cfg config
 	now func() time.Time
 
-	mu           sync.Mutex
-	sessions     map[string]*entrySession // by id
-	tunnels      map[string]int           // open tunnels by relay
-	totalTunnels int                      // total open tunnels across all relays
-	next         uint64                   // round robin
+	mu                 sync.Mutex
+	sessions           map[string]*entrySession // by id
+	tunnels            map[string]int           // open tunnels by relay (all pools)
+	authTunnels        map[string]int           // open authenticated-ticket tunnels by relay
+	publicTunnels      map[string]int           // open split public/legacy tunnels by relay
+	activeTunnels      map[uint64]*entryTunnel  // live/handshaking tunnels by id
+	totalTunnels       int                      // total open tunnels across all relays
+	totalAuthTunnels   int                      // total open authenticated-ticket tunnels
+	totalPublicTunnels int                      // total open split public/legacy tunnels
+	nextTunnelID       uint64                   // monotonic tunnel id
+	next               uint64                   // round robin
 }
 
 func newEntry(cfg config) *entry {
-	return &entry{cfg: cfg, now: time.Now, sessions: map[string]*entrySession{}, tunnels: map[string]int{}}
+	return &entry{
+		cfg:           cfg,
+		now:           time.Now,
+		sessions:      map[string]*entrySession{},
+		tunnels:       map[string]int{},
+		authTunnels:   map[string]int{},
+		publicTunnels: map[string]int{},
+		activeTunnels: map[uint64]*entryTunnel{},
+	}
 }
 
 func (e *entry) handler() http.Handler {
@@ -74,41 +161,173 @@ func (e *entry) handler() http.Handler {
 }
 
 // reserve enters a session into the table under the caps of §3.5, before the WebSocket is accepted, so two
-// attaches never both pass a cap.
+// attaches never both pass a cap. Three session budgets are isolated from each other:
+//   - pinned (attested): capped by maxSessionsPerKeyset and maxSessions; counts only pinned sessions so
+//     co-signed-but-unattested sessions can never crowd out attested VMs.
+//   - co-signed unverified: capped per (relay, keyset) (maxSessionsPerKeyset), per relay across all keysets
+//     (maxCosignedUnverifiedPerRelay), and globally (maxCosignedUnverifiedSessions); preempts unsigned
+//     unverified sessions of that relay.
+//   - legacy unsigned unverified: capped by maxUnverifiedPerKeyset, maxUnverifiedPerRelay, maxUnverifiedSessions;
+//     stalled unhandshaken sockets older than attachHandshakeGrace are preempted when full.
+//
+// Redial replacement rules:
+//   - An unsigned unverified attach never replaces an existing session id.
+//   - When replacing a pinned or co-signed session, a redial must keep the same (relay, keyset), never
+//     downgrade pinned to unverified, and carry a strictly greater issuedMS.
+//   - A pinned or co-signed attach always replaces an unsigned unverified session (blocking session-id squatting).
 func (e *entry) reserve(a attachHeader) (*entrySession, int, string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if old := e.sessions[a.session]; old != nil {
-		if old.relay != a.relay || old.keyset != a.keyset || (old.pinned && !a.pinned) {
+	now := e.now()
+	reserved := a.pinned || a.cosigned
+	old := e.sessions[a.session]
+	if old != nil {
+		if !reserved {
 			return nil, http.StatusConflict, codeAttachConflict
 		}
+		if old.pinned || old.cosigned {
+			if old.relay != a.relay || old.keyset != a.keyset || (old.pinned && !a.pinned) {
+				return nil, http.StatusConflict, codeAttachConflict
+			}
+			if old.issuedMS > 0 && (a.issuedMS == 0 || a.issuedMS <= old.issuedMS) {
+				return nil, http.StatusConflict, codeAttachConflict
+			}
+		}
+	}
+	count := func() (pinnedKeyset, pinnedTotal, cosignedKeyset, cosignedRelay, cosignedTotal, unverifiedKeyset, unverifiedRelay, unverifiedTotal int) {
+		for _, s := range e.sessions {
+			if s == old {
+				continue
+			}
+			if s.pinned {
+				pinnedTotal++
+				if s.relay == a.relay && s.keyset == a.keyset {
+					pinnedKeyset++
+					cosignedKeyset++
+				}
+			} else if s.cosigned {
+				cosignedTotal++
+				if s.relay == a.relay {
+					cosignedRelay++
+					if s.keyset == a.keyset {
+						cosignedKeyset++
+					}
+				}
+			} else {
+				unverifiedTotal++
+				if s.relay == a.relay {
+					unverifiedRelay++
+					if s.keyset == a.keyset {
+						unverifiedKeyset++
+					}
+				}
+			}
+		}
+		return
+	}
+	preemptStalledHandshake := func(scope string) bool {
+		var victim *entrySession
+		for _, s := range e.sessions {
+			if s == old || s.pinned || s.cosigned || s.mux != nil {
+				continue
+			}
+			if scope == "keyset" && (s.relay != a.relay || s.keyset != a.keyset) {
+				continue
+			}
+			if scope == "relay" && s.relay != a.relay {
+				continue
+			}
+			if now.Sub(s.opened) < e.cfg.attachHandshakeGrace {
+				continue
+			}
+			if victim == nil || s.opened.Before(victim.opened) {
+				victim = s
+			}
+		}
+		if victim == nil {
+			return false
+		}
+		e.dropLocked(victim)
+		return true
+	}
+
+	pinnedKeyset, pinnedTotal, cosignedKeyset, cosignedRelay, cosignedTotal, unverifiedKeyset, unverifiedRelay, unverifiedTotal := count()
+	if a.pinned {
+		if pinnedKeyset >= e.cfg.maxSessionsPerKeyset || pinnedTotal >= e.cfg.maxSessions {
+			return nil, http.StatusTooManyRequests, codeAttachBusy
+		}
+	} else if a.cosigned {
+		if cosignedKeyset >= e.cfg.maxSessionsPerKeyset ||
+			cosignedRelay >= e.cfg.maxCosignedUnverifiedPerRelay ||
+			cosignedTotal >= e.cfg.maxCosignedUnverifiedSessions {
+			return nil, http.StatusTooManyRequests, codeAttachBusy
+		}
+	} else {
+		if unverifiedKeyset >= e.cfg.maxUnverifiedPerKeyset {
+			if preemptStalledHandshake("keyset") {
+				pinnedKeyset, pinnedTotal, cosignedKeyset, cosignedRelay, cosignedTotal, unverifiedKeyset, unverifiedRelay, unverifiedTotal = count()
+			}
+		}
+		if unverifiedRelay >= e.cfg.maxUnverifiedPerRelay {
+			if preemptStalledHandshake("relay") {
+				pinnedKeyset, pinnedTotal, cosignedKeyset, cosignedRelay, cosignedTotal, unverifiedKeyset, unverifiedRelay, unverifiedTotal = count()
+			}
+		}
+		if unverifiedTotal >= e.cfg.maxUnverifiedSessions {
+			if preemptStalledHandshake("global") {
+				pinnedKeyset, pinnedTotal, cosignedKeyset, cosignedRelay, cosignedTotal, unverifiedKeyset, unverifiedRelay, unverifiedTotal = count()
+			}
+		}
+		if unverifiedKeyset >= e.cfg.maxUnverifiedPerKeyset ||
+			unverifiedRelay >= e.cfg.maxUnverifiedPerRelay ||
+			unverifiedTotal >= e.cfg.maxUnverifiedSessions {
+			return nil, http.StatusTooManyRequests, codeAttachBusy
+		}
+	}
+	if old != nil {
 		// The VM redials a slot only after its session ended on its side; the old one here is a leftover.
 		e.dropLocked(old)
 	}
-	perKeyset, unverified := 0, 0
-	for _, s := range e.sessions {
-		if s.relay == a.relay && s.keyset == a.keyset {
-			perKeyset++
+	if a.cosigned {
+		var victims []*entrySession
+		for _, s := range e.sessions {
+			if s.relay == a.relay && !s.pinned && !s.cosigned {
+				victims = append(victims, s)
+			}
 		}
-		if s.relay == a.relay && !s.pinned {
-			unverified++
+		for _, victim := range victims {
+			e.dropLocked(victim)
 		}
 	}
-	if perKeyset >= e.cfg.maxSessionsPerKeyset || (!a.pinned && unverified >= e.cfg.maxUnverifiedPerRelay) ||
-		len(e.sessions) >= e.cfg.maxSessions {
-		return nil, http.StatusTooManyRequests, codeAttachBusy
+	s := &entrySession{
+		id:       a.session,
+		relay:    a.relay,
+		keyset:   a.keyset,
+		opened:   now,
+		pinned:   a.pinned,
+		cosigned: a.cosigned,
+		issuedMS: a.issuedMS,
 	}
-	s := &entrySession{id: a.session, relay: a.relay, keyset: a.keyset, opened: e.now(), pinned: a.pinned}
 	e.sessions[s.id] = s
 	return s, 0, ""
 }
 
 func (e *entry) dropLocked(s *entrySession) {
+	s.dropped = true
+	if s.unverifiedTimer != nil {
+		s.unverifiedTimer.Stop()
+		s.unverifiedTimer = nil
+	}
 	if e.sessions[s.id] == s {
 		delete(e.sessions, s.id)
 	}
 	if s.mux != nil {
-		go func() { _ = s.mux.Close() }()
+		mux := s.mux
+		go func() { _ = mux.Close() }()
+	} else if s.cancelFn != nil {
+		cancel := s.cancelFn
+		s.cancelFn = nil
+		go cancel()
 	}
 }
 
@@ -116,6 +335,29 @@ func (e *entry) drop(s *entrySession) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.dropLocked(s)
+}
+
+// handshakeYamux verifies that an unverified attach peer actually speaks yamux within timeout before the session
+// is exposed in /v1/sessions, so a silent or non-yamux WebSocket cannot squat on an unverified slot.
+func handshakeYamux(session *yamux.Session, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := session.Ping()
+		done <- err
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		_ = session.Close()
+		<-done
+		return context.DeadlineExceeded
+	case <-session.CloseChan():
+		<-done
+		return io.EOF
+	}
 }
 
 // serveAttach is the lane's hand-over of a VM's attach (§3.5). The lane has made its checks and says pinned or
@@ -145,50 +387,86 @@ func (e *entry) serveAttach(w http.ResponseWriter, r *http.Request) {
 		_ = ws.CloseNow()
 		return
 	}
-	// pinned is read under the lock: the lane may promote the session (servePromote) at any time from reserve on.
 	e.mu.Lock()
-	live := e.sessions[s.id] == s
-	s.mux = session
-	pinned := s.pinned
+	if s.dropped || e.sessions[s.id] != s {
+		e.mu.Unlock()
+		_ = session.Close()
+		return
+	}
+	s.cancelFn = func() { _ = session.Close() }
 	e.mu.Unlock()
-	if !live {
+
+	if !a.pinned {
+		if err := handshakeYamux(session, e.cfg.attachHandshakeTimeout); err != nil {
+			e.drop(s)
+			_ = session.Close()
+			return
+		}
+	}
+
+	// pinned is read under the lock: the lane may promote the session (servePromote) at any time from reserve on.
+	// Total unverified lifetime is bounded from s.opened (including handshake time), and any timer is stopped on
+	// promotion or drop.
+	e.mu.Lock()
+	live := !s.dropped && e.sessions[s.id] == s
+	s.cancelFn = nil
+	pinned := s.pinned
+	expired := false
+	if live {
+		if !pinned {
+			remaining := e.cfg.unverifiedTTL - e.now().Sub(s.opened)
+			if remaining <= 0 {
+				expired = true
+				e.dropLocked(s)
+			} else {
+				s.mux = session
+				s.unverifiedTimer = time.AfterFunc(remaining, func() {
+					e.mu.Lock()
+					defer e.mu.Unlock()
+					if !s.dropped && !s.pinned {
+						e.dropLocked(s)
+					}
+				})
+			}
+		} else {
+			s.mux = session
+		}
+	}
+	e.mu.Unlock()
+	if !live || expired {
 		_ = session.Close()
 		return
 	}
 	startKeepalive(e.cfg, session)
-	if !pinned {
-		timer := time.AfterFunc(e.cfg.unverifiedTTL, func() {
-			e.mu.Lock()
-			defer e.mu.Unlock()
-			if !s.pinned {
-				e.dropLocked(s)
-			}
-		})
-		defer timer.Stop()
-	}
 	<-session.CloseChan()
 	e.drop(s)
 }
 
 // pick is the session a CONNECT uses: the pinned sessions of (relay, keyset) in turn (§3.4); attest mode may also
-// take an unverified one, pinned ones first (§3.3).
+// take an unverified one, pinned first, then co-signed, then unsigned (§3.3).
 func (e *entry) pick(relay, keyset string, attest bool) *entrySession {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	var pinned, unverified []*entrySession
+	var pinned, cosigned, unverified []*entrySession
 	for _, s := range e.sessions {
 		if s.mux == nil || s.relay != relay || s.keyset != keyset || s.mux.IsClosed() {
 			continue
 		}
 		if s.pinned {
 			pinned = append(pinned, s)
+		} else if s.cosigned {
+			cosigned = append(cosigned, s)
 		} else {
 			unverified = append(unverified, s)
 		}
 	}
 	candidates := pinned
 	if len(candidates) == 0 && attest {
-		candidates = unverified
+		if len(cosigned) > 0 {
+			candidates = cosigned
+		} else {
+			candidates = unverified
+		}
 	}
 	if len(candidates) == 0 {
 		return nil
@@ -260,46 +538,258 @@ func (e *entry) serveConnect(w http.ResponseWriter, r *http.Request) {
 	pipe(&bufferedConn{Conn: conn, r: buffered.Reader}, stream)
 }
 
+func (e *entry) releaseTunnelLocked(t *entryTunnel) {
+	if t == nil || t.released {
+		return
+	}
+	t.released = true
+	delete(e.activeTunnels, t.id)
+	e.totalTunnels--
+	if e.tunnels[t.relay]--; e.tunnels[t.relay] <= 0 {
+		delete(e.tunnels, t.relay)
+	}
+	switch t.pool {
+	case tunnelPoolAuthenticated:
+		e.totalAuthTunnels--
+		if e.authTunnels[t.relay]--; e.authTunnels[t.relay] <= 0 {
+			delete(e.authTunnels, t.relay)
+		}
+	case tunnelPoolPublic:
+		e.totalPublicTunnels--
+		if e.publicTunnels[t.relay]--; e.publicTunnels[t.relay] <= 0 {
+			delete(e.publicTunnels, t.relay)
+		}
+	}
+}
+
+func (e *entry) releaseTunnel(t *entryTunnel) {
+	e.mu.Lock()
+	e.releaseTunnelLocked(t)
+	e.mu.Unlock()
+}
+
 // pickTunnelAndReserve selects a session for (relay, keyset) and atomically reserves a tunnel slot
-// under both per-relay and global caps, avoiding any map growth for relays with no live session.
-func (e *entry) pickTunnelAndReserve(relay, keyset string) (*entrySession, int, string) {
+// in the lane-designated pool (shared, public, or authenticated), avoiding any map growth for relays
+// with no live session. Authenticated-ticket tunnels hold reserved capacity that public tunnels can
+// neither consume nor evict; in split mode, silent zero-byte handshaking squatters in the public pool
+// whose stream has been open for at least tunnelHandshakeGrace are preempted when that pool is saturated.
+// In shared mode (no ticket key configured), main's behaviour is preserved with no preemption or new timeouts.
+func (e *entry) pickTunnelAndReserve(relay, keyset string, pool tunnelPool) (*entrySession, *entryTunnel, int, string) {
+	var evicted []*entryTunnel
+	defer func() {
+		for _, victim := range evicted {
+			go victim.close()
+		}
+	}()
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.tunnels[relay] >= e.cfg.maxTunnelsPerRelay || e.totalTunnels >= e.cfg.maxTunnels {
-		return nil, http.StatusTooManyRequests, codeTunnelBusy
-	}
+	now := e.now()
+
 	var pinned []*entrySession
-	var newest *entrySession
+	var newestCosigned, newestUnsigned *entrySession
 	for _, s := range e.sessions {
 		if s.mux == nil || s.relay != relay || (keyset != "" && s.keyset != keyset) || s.mux.IsClosed() {
 			continue
 		}
 		if s.pinned {
 			pinned = append(pinned, s)
-		} else if newest == nil || s.opened.After(newest.opened) {
-			newest = s
+		} else if s.cosigned {
+			if newestCosigned == nil || s.opened.After(newestCosigned.opened) {
+				newestCosigned = s
+			}
+		} else if newestUnsigned == nil || s.opened.After(newestUnsigned.opened) {
+			newestUnsigned = s
 		}
 	}
 	var chosen *entrySession
-	if len(pinned) == 0 {
-		chosen = newest
-	} else {
+	if len(pinned) > 0 {
 		sort.Slice(pinned, func(i, j int) bool { return pinned[i].id < pinned[j].id })
 		e.next++
 		chosen = pinned[e.next%uint64(len(pinned))]
+	} else if newestCosigned != nil {
+		chosen = newestCosigned
+	} else {
+		chosen = newestUnsigned
 	}
 	if chosen == nil {
-		return nil, http.StatusServiceUnavailable, codeSessionMissing
+		return nil, nil, http.StatusServiceUnavailable, codeSessionMissing
 	}
+
+	preemptSilentHandshake := func(matchRelay bool) bool {
+		var victim *entryTunnel
+		var victimOpened time.Time
+		for _, t := range e.activeTunnels {
+			if t.released || t.pool != tunnelPoolPublic || t.phase.Load() != uint32(tunnelHandshaking) || t.clientBytes.Load() > 0 {
+				continue
+			}
+			if matchRelay && t.relay != relay {
+				continue
+			}
+			opened := t.streamOpenedAt.Load()
+			if opened == nil || now.Sub(*opened) < e.cfg.tunnelHandshakeGrace {
+				continue
+			}
+			if victim == nil || opened.Before(victimOpened) {
+				victim = t
+				victimOpened = *opened
+			}
+		}
+		if victim == nil {
+			return false
+		}
+		e.releaseTunnelLocked(victim)
+		evicted = append(evicted, victim)
+		return true
+	}
+
+	switch pool {
+	case tunnelPoolAuthenticated:
+		if e.authTunnels[relay] >= e.cfg.maxAuthTunnelsPerRelay ||
+			e.totalAuthTunnels >= e.cfg.maxAuthTunnels ||
+			e.tunnels[relay] >= e.cfg.maxTunnelsPerRelay ||
+			e.totalTunnels >= e.cfg.maxTunnels {
+			return nil, nil, http.StatusTooManyRequests, codeTunnelBusy
+		}
+	case tunnelPoolPublic:
+		if e.publicTunnels[relay] >= e.cfg.maxPublicTunnelsPerRelay || e.tunnels[relay] >= e.cfg.maxTunnelsPerRelay {
+			_ = preemptSilentHandshake(true)
+		}
+		if e.totalPublicTunnels >= e.cfg.maxPublicTunnels || e.totalTunnels >= e.cfg.maxTunnels {
+			_ = preemptSilentHandshake(false)
+		}
+		if e.publicTunnels[relay] >= e.cfg.maxPublicTunnelsPerRelay ||
+			e.totalPublicTunnels >= e.cfg.maxPublicTunnels ||
+			e.tunnels[relay] >= e.cfg.maxTunnelsPerRelay ||
+			e.totalTunnels >= e.cfg.maxTunnels {
+			return nil, nil, http.StatusTooManyRequests, codeTunnelBusy
+		}
+	default: // tunnelPoolShared: preserve main's behaviour without preemption or new timeouts
+		if e.tunnels[relay] >= e.cfg.maxTunnelsPerRelay || e.totalTunnels >= e.cfg.maxTunnels {
+			return nil, nil, http.StatusTooManyRequests, codeTunnelBusy
+		}
+	}
+
+	e.nextTunnelID++
+	t := &entryTunnel{
+		id:    e.nextTunnelID,
+		relay: relay,
+		pool:  pool,
+	}
+	t.phase.Store(uint32(tunnelHandshaking))
+	e.activeTunnels[t.id] = t
 	e.tunnels[relay]++
 	e.totalTunnels++
-	return chosen, 0, ""
+	switch pool {
+	case tunnelPoolAuthenticated:
+		e.authTunnels[relay]++
+		e.totalAuthTunnels++
+	case tunnelPoolPublic:
+		e.publicTunnels[relay]++
+		e.totalPublicTunnels++
+	}
+	return chosen, t, 0, ""
+}
+
+type tunnelCopyReader struct {
+	r          io.Reader
+	tunnel     *entryTunnel
+	fromClient bool
+	now        func() time.Time
+}
+
+func (r *tunnelCopyReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.tunnel.noteIO(r.fromClient, n, r.now())
+	}
+	return n, err
+}
+
+// pipeTunnel copies both ways for split-pool tunnels while enforcing handshake, idle and per-pool
+// max-lifetime deadlines measured from the moment the stream and WebSocket are both open.
+func pipeTunnel(wsConn, stream net.Conn, t *entryTunnel, cfg config, now func() time.Time) {
+	opened := now()
+	t.streamOpenedAt.Store(&opened)
+	closeBoth := func() {
+		_ = wsConn.Close()
+		_ = stream.Close()
+	}
+	if !t.setCloseFn(closeBoth) {
+		return
+	}
+	maxLifetime := cfg.publicTunnelMaxLifetime
+	if t.pool == tunnelPoolAuthenticated {
+		maxLifetime = cfg.authTunnelMaxLifetime
+	}
+
+	watchDone := make(chan struct{})
+	watchStopped := make(chan struct{})
+	go func() {
+		defer close(watchStopped)
+		nextWait := func() (time.Duration, bool) {
+			elapsed := now().Sub(opened)
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			var limit time.Duration
+			if t.phase.Load() == uint32(tunnelHandshaking) {
+				limit = cfg.tunnelHandshakeTimeout
+			} else {
+				limit = time.Duration(t.lastActivityOffsetNs.Load()) + cfg.tunnelIdleTimeout
+			}
+			if maxLifetime < limit {
+				limit = maxLifetime
+			}
+			wait := limit - elapsed
+			if wait <= 0 {
+				return 0, true
+			}
+			return wait, false
+		}
+		wait, expired := nextWait()
+		if expired {
+			t.close()
+			return
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		for {
+			select {
+			case <-watchDone:
+				return
+			case <-timer.C:
+				wait, expired = nextWait()
+				if expired {
+					t.close()
+					return
+				}
+				timer.Reset(wait)
+			}
+		}
+	}()
+
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(stream, &tunnelCopyReader{r: wsConn, tunnel: t, fromClient: true, now: now})
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(wsConn, &tunnelCopyReader{r: stream, tunnel: t, fromClient: false, now: now})
+		done <- struct{}{}
+	}()
+	<-done
+	t.close()
+	<-done
+	close(watchDone)
+	<-watchStopped
 }
 
 // serveTunnel is the lane's hand-over of /v1/peer/tunnel/<relay> (§5): a WebSocket piped into a stream.
 func (e *entry) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	relays, keysets := r.Header.Values(headerRelay), r.Header.Values(headerKeyset)
-	if len(relays) != 1 || !validRelay(relays[0]) || len(keysets) > 1 || (len(keysets) == 1 && !validKeyset(keysets[0])) {
+	pool, poolOK := parseTunnelPool(r.Header)
+	if len(relays) != 1 || !validRelay(relays[0]) || len(keysets) > 1 || (len(keysets) == 1 && !validKeyset(keysets[0])) || !poolOK {
 		refuse(w, http.StatusBadRequest, codeConnectInvalid)
 		return
 	}
@@ -307,19 +797,12 @@ func (e *entry) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	if len(keysets) == 1 {
 		keyset = keysets[0]
 	}
-	s, status, code := e.pickTunnelAndReserve(relay, keyset)
+	s, tunnel, status, code := e.pickTunnelAndReserve(relay, keyset, pool)
 	if s == nil {
 		refuse(w, status, code)
 		return
 	}
-	defer func() {
-		e.mu.Lock()
-		e.totalTunnels--
-		if e.tunnels[relay]--; e.tunnels[relay] == 0 {
-			delete(e.tunnels, relay)
-		}
-		e.mu.Unlock()
-	}()
+	defer e.releaseTunnel(tunnel)
 	if !s.tryAcquireStream(int64(e.cfg.maxStreamsPerSession)) {
 		refuse(w, http.StatusTooManyRequests, codeTunnelBusy)
 		return
@@ -337,7 +820,12 @@ func (e *entry) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pipe(newWSConn(ctx, ws, e.cfg.maxMessage), stream)
+	wsConn := newWSConn(ctx, ws, e.cfg.maxMessage)
+	if tunnel.pool == tunnelPoolShared {
+		pipe(wsConn, stream)
+		return
+	}
+	pipeTunnel(wsConn, stream, tunnel, e.cfg, e.now)
 }
 
 type wireSession struct {
@@ -349,7 +837,17 @@ type wireSession struct {
 	Streams  int64  `json:"streams"`
 }
 
+const controlDeadline = 10 * time.Second
+
+func setControlDeadlines(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(controlDeadline)
+	_ = rc.SetReadDeadline(deadline)
+	_ = rc.SetWriteDeadline(deadline)
+}
+
 func (e *entry) serveSessions(w http.ResponseWriter, r *http.Request) {
+	setControlDeadlines(w)
 	relay := r.URL.Query().Get("relay")
 	e.mu.Lock()
 	list := []wireSession{}
@@ -370,6 +868,7 @@ func (e *entry) serveSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *entry) servePromote(w http.ResponseWriter, r *http.Request) {
+	setControlDeadlines(w)
 	id := r.PathValue("id")
 	if !validSessionID(id) {
 		refuse(w, http.StatusNotFound, codeSessionUnknown)
@@ -379,6 +878,10 @@ func (e *entry) servePromote(w http.ResponseWriter, r *http.Request) {
 	s := e.sessions[id]
 	if s != nil {
 		s.pinned = true
+		if s.unverifiedTimer != nil {
+			s.unverifiedTimer.Stop()
+			s.unverifiedTimer = nil
+		}
 	}
 	e.mu.Unlock()
 	if s == nil {
@@ -390,6 +893,7 @@ func (e *entry) servePromote(w http.ResponseWriter, r *http.Request) {
 
 // serveDelete condemns a session (§3.5 "A pin mismatch condemns the session, not the pin"; a refused attestation).
 func (e *entry) serveDelete(w http.ResponseWriter, r *http.Request) {
+	setControlDeadlines(w)
 	id := r.PathValue("id")
 	if !validSessionID(id) {
 		refuse(w, http.StatusNotFound, codeSessionUnknown)

@@ -2,6 +2,11 @@ import { parseStrict } from "@gray/json";
 import { aciJson, LANE_ORIGIN_HEADER } from "./receipts.ts";
 import type { PeerChannel } from "./peer-client.ts";
 import {
+  PEER_TUNNEL_TICKET_HEADER,
+  TunnelTicketVerifier,
+  type TunnelTicketRefusal,
+} from "./tunnel-ticket.ts";
+import {
   PEER_ATTACH_HEADERS,
   PEER_ATTACH_PATH,
   PEER_RELAYS_PREFIX,
@@ -47,6 +52,17 @@ export const PEERLINK_ORIGIN = "http://peerlink";
 
 /** The header the lane adds to an attach it forwards: the state peerlink records the session in. */
 export const PEER_SESSION_STATE_HEADER = "x-gray-peer-state";
+/** Internal-only header set by PeerLink when the attach's `LANE_BRIDGE_KEY_SEED` co-signature verified. */
+export const PEER_SESSION_COSIGNED_HEADER = "x-gray-peer-cosigned";
+
+/**
+ * Internal-only header set by PeerLink on the local peerlink socket to select the tunnel pool:
+ * - `"shared"`: ticket key not configured on this entry — all 16 slots per relay stay public;
+ * - `"public"`: ticket key configured, no ticket presented — uses the 8-slot bounded public/legacy pool;
+ * - `"authenticated"`: verified short-lived Ed25519 tunnel ticket — uses the 8-slot reserved pool.
+ */
+export const PEER_TUNNEL_POOL_HEADER = "x-gray-peer-tunnel-pool";
+export type TunnelPool = "shared" | "public" | "authenticated";
 
 /** The client's WebSocket handshake headers, and nothing else of its request. */
 function upgradeHeaders(request: Request): Headers {
@@ -75,18 +91,44 @@ export interface PeerLinkDeps extends Omit<PeerSessionsDeps, "pinOf"> {
   readonly bootOf?: (relay: string, keyset: string) => { readonly appId: string | null; readonly instanceId: string | null; readonly relayImage: string | null; readonly usable: boolean; readonly sealed: boolean | null } | null;
   /** An entry replica stopping (docs/design/entry-replicas.md ER9 as revised, `entry-role.ts`): attaches and tunnels are refused. */
   readonly stopping?: () => boolean;
+  /** Dedicated Ed25519 public key (64 lower hex) verifying `x-gray-tunnel-ticket`; unset/null keeps all 16 tunnel slots public. */
+  readonly tunnelTicketPublicKey?: string | null;
+  /** Entry hostnames accepted as tunnel ticket `aud` alongside the shared `"lane"` audience. */
+  readonly tunnelAudiences?: readonly string[];
+  /** Optional cap on unexpired ticket nonces held per relay (defaults to TUNNEL_TICKET_LIMITS.maxNoncesPerRelay). */
+  readonly tunnelTicketMaxNoncesPerRelay?: number;
+  /** Optional hook to refresh registered stack-VM bridge public keys on demand before admitting a co-signed attach. */
+  readonly refreshBridgeKeys?: () => Promise<void>;
 }
 
 /** The entry's channel: its sessions and its three routes; the registry's `PeerChannel`. */
 export class PeerLink implements PeerChannel {
   readonly #deps: PeerLinkDeps;
+  readonly #tunnelTickets: TunnelTicketVerifier | null;
   /** How many sessions peerlink's table listed at the last read (`sync`). */
   #listed = 0;
   readonly sessions: PeerSessions;
 
   constructor(deps: PeerLinkDeps) {
     this.#deps = deps;
-    this.sessions = new PeerSessions({ clock: deps.clock, isStackRelay: deps.isStackRelay, stackRelays: deps.stackRelays, pinOf: deps.pinOf, log: deps.log });
+    this.sessions = new PeerSessions({
+      clock: deps.clock,
+      isStackRelay: deps.isStackRelay,
+      stackRelays: deps.stackRelays,
+      pinOf: deps.pinOf,
+      bridgeKeysOf: deps.bridgeKeysOf,
+      refreshBridgeKeysOnMismatch: deps.refreshBridgeKeysOnMismatch,
+      log: deps.log,
+    });
+    this.#tunnelTickets =
+      deps.tunnelTicketPublicKey !== undefined && deps.tunnelTicketPublicKey !== null && deps.tunnelTicketPublicKey !== ""
+        ? new TunnelTicketVerifier({
+            publicKeyHex: deps.tunnelTicketPublicKey,
+            audiences: deps.tunnelAudiences,
+            clock: deps.clock,
+            maxNoncesPerRelay: deps.tunnelTicketMaxNoncesPerRelay,
+          })
+        : null;
   }
 
   /** Whether `path` is one of the channel's routes. */
@@ -133,22 +175,43 @@ export class PeerLink implements PeerChannel {
     if (!this.#deps.isStackRelay(read.claims.relay)) return this.#error(404, "peer_relay_unknown", "No relay by that name is routed here.");
     const synced = await this.sync();
     if (!synced) return this.#error(503, "peer_link_unavailable", "The entry cannot take sessions right now; try again shortly.");
-    const verdict = await this.sessions.admit(read.claims, read.signature);
+    const pin = this.#deps.pinOf(read.claims.relay, read.claims.keyset);
+    const hasValidPin = pin !== null && this.#deps.clock() < pin.notAfterMs;
+    if (!hasValidPin && read.bridgeSignature !== null && this.#deps.refreshBridgeKeys !== undefined) {
+      await this.#deps.refreshBridgeKeys();
+    }
+    const verdict = await this.sessions.admit(read.claims, read.signature, read.bridgeSignature);
     if (!verdict.ok) return this.#error(verdict.status, verdict.code, ATTACH_MESSAGES[verdict.code]);
-    const headers = upgradeHeaders(request);
-    for (const name of [PEER_ATTACH_HEADERS.relay, PEER_ATTACH_HEADERS.keyset, PEER_ATTACH_HEADERS.session]) headers.set(name, request.headers.get(name)!);
-    // The verdict is the lane's alone: whatever the VM sent under this name is not forwarded.
-    headers.set(PEER_SESSION_STATE_HEADER, verdict.state);
-    // The un-accepted WebSocket peerlink answers is returned as it is: workerd pumps it (X-O3).
-    const answer = await this.#deps.peerlink(new Request(`${PEERLINK_ORIGIN}/v1/attach`, { method: "GET", headers }));
-    // peerlink took the session: from the next read on, its table says whether it still holds it.
-    if (answer.status < 300) this.sessions.handedOver(read.claims.session);
-    return answer;
+    let handedOver = false;
+    try {
+      if (verdict.preempted.length > 0) {
+        await this.apply({ promoted: [], closed: verdict.preempted });
+      }
+      const headers = upgradeHeaders(request);
+      for (const name of [PEER_ATTACH_HEADERS.relay, PEER_ATTACH_HEADERS.keyset, PEER_ATTACH_HEADERS.session, PEER_ATTACH_HEADERS.issued]) {
+        headers.set(name, request.headers.get(name)!);
+      }
+      // The verdict and co-signature flag are the lane's alone: whatever the caller sent under these names is not forwarded.
+      headers.set(PEER_SESSION_STATE_HEADER, verdict.state);
+      if (verdict.cosigned) headers.set(PEER_SESSION_COSIGNED_HEADER, "1");
+      // The un-accepted WebSocket peerlink answers is returned as it is: workerd pumps it (X-O3).
+      const answer = await this.#deps.peerlink(new Request(`${PEERLINK_ORIGIN}/v1/attach`, { method: "GET", headers }));
+      // peerlink took the session: from the next read on, its table says whether it still holds it.
+      if (answer.status < 300) {
+        this.sessions.handedOver(read.claims.session, read.claims);
+        handedOver = true;
+      }
+      return answer;
+    } catch {
+      return this.#error(503, "peer_link_unavailable", "The entry cannot take sessions right now; try again shortly.");
+    } finally {
+      if (!handedOver) this.sessions.abortPending(read.claims.session, read.claims);
+    }
   }
 
   /**
    * `GET /v1/peer/tunnel/<relay>` (section 5). peerlink picks the session (a pinned one, of `keyset` when given, else
-   * the newest unverified one) and holds the 16 tunnels per relay atomically with its table; its refusals
+   * the newest unverified one) and holds the tunnel pools per relay atomically with its table; its refusals
    * (`503 peer_session_missing`, `429 peer_tunnel_busy`, `503 peer_session_refused`, `{"error": "<code>"}`) reach the
    * caller as peerlink gave them.
    */
@@ -157,9 +220,25 @@ export class PeerLink implements PeerChannel {
     // ER9 as revised: a stopping replica opens no tunnel; the caller asks another replica.
     if (this.#deps.stopping?.() === true) return this.#error(503, "peer_link_unavailable", "The entry cannot open tunnels right now; try again shortly.");
     if (!this.#deps.isStackRelay(relay)) return this.#error(404, "peer_relay_unknown", "No relay by that name is routed here.");
+    let pool: TunnelPool = "shared";
+    if (this.#tunnelTickets !== null) {
+      const rawTicket = request.headers.get(PEER_TUNNEL_TICKET_HEADER);
+      if (rawTicket === null) {
+        pool = "public";
+      } else {
+        const checked = await this.#tunnelTickets.verify(rawTicket, relay);
+        if (!checked.ok) {
+          this.#deps.log({ level: "warn", event: "lane_peer_tunnel_ticket_refused", relay, code: checked.code });
+          return this.#error(checked.status, checked.code, TUNNEL_TICKET_MESSAGES[checked.code]);
+        }
+        pool = "authenticated";
+      }
+    }
     const headers = upgradeHeaders(request);
     headers.set(PEER_ATTACH_HEADERS.relay, relay);
     if (keyset !== undefined) headers.set(PEER_ATTACH_HEADERS.keyset, keyset);
+    // Pool selection is the lane's alone: upgradeHeaders() drops any external x-gray-* header.
+    headers.set(PEER_TUNNEL_POOL_HEADER, pool);
     try {
       return await this.#deps.peerlink(new Request(`${PEERLINK_ORIGIN}/v1/tunnel`, { method: "GET", headers }));
     } catch {
@@ -232,6 +311,7 @@ export class PeerLink implements PeerChannel {
     } catch {
       return false;
     }
+    if (read <= this.sessions.appliedRead) return true;
     this.#listed = rows.length;
     const strangers = this.sessions.sync(rows, read);
     const closed = [...strangers, ...this.sessions.expired()];
@@ -351,6 +431,13 @@ const ATTACH_MESSAGES: Readonly<Record<AttachRefusal, string>> = {
   peer_keyset_refused: "This boot's attestation was refused recently; it is not accepted for a few minutes.",
   peer_attach_forged: "The attach is not signed by this boot's receipt key, is too old, or names another entry.",
   peer_attach_busy: "Too many sessions are attached for this relay; try again later.",
+};
+
+const TUNNEL_TICKET_MESSAGES: Readonly<Record<TunnelTicketRefusal, string>> = {
+  peer_tunnel_ticket_invalid: "The tunnel ticket is malformed, targets another relay or entry, or failed signature verification.",
+  peer_tunnel_ticket_expired: "The tunnel ticket has expired; request a fresh ticket.",
+  peer_tunnel_ticket_replayed: "This tunnel ticket has already been used; request a fresh ticket.",
+  peer_tunnel_overloaded: "The entry's tunnel ticket verifier is saturated right now; try again shortly.",
 };
 
 function isUpgrade(request: Request): boolean {

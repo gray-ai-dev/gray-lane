@@ -3,6 +3,7 @@ import { z } from "zod";
 import { acmeChallengeAnswerSchema, acmeChallengeSchema } from "./acme-challenge.ts";
 import { CONTINUATION_BIND_MAX_BYTES, continuationBindAnswerSchema, continuationBindRequestSchema, continuationPinAnswerSchema, continuationPinRequestSchema } from "./continuation.ts";
 import { entryRoleAnswerSchema, entryRoleRequestSchema } from "./entry-role.ts";
+import { entryStackKeysAnswerSchema, entryStackKeysRequestSchema } from "./entry-stack-keys.ts";
 import { endpointCredentialAnswerSchema, endpointCredentialRequestSchema } from "./endpoint-credential.ts";
 import { admitInputSchema, admitResultSchema, countInputSchema, countResultSchema, keyRevokedInputSchema, keyRevokedResultSchema, releaseInputSchema, releaseResultSchema, settleInputSchema, settleResultSchema } from "./account.ts";
 import { attestCollateralAnswerSchema, attestCollateralRequestSchema, releaseListsAnswerSchema, releaseListsRequestSchema } from "./background.ts";
@@ -187,6 +188,7 @@ export const BRIDGE_REQUEST_SCHEMAS = {
   "ticket.use": ticketUseInputSchema,
   "acme.challenge": acmeChallengeSchema,
   "entry.role": entryRoleRequestSchema,
+  "entry.stack_keys": entryStackKeysRequestSchema,
   "endpoint.credential": endpointCredentialRequestSchema,
   "video.put": videoPutRequestSchema,
   "video.get": videoGetRequestSchema,
@@ -235,6 +237,7 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
   "ticket.use": ticketUseAnswerSchema,
   "acme.challenge": acmeChallengeAnswerSchema,
   "entry.role": entryRoleAnswerSchema,
+  "entry.stack_keys": entryStackKeysAnswerSchema,
   "endpoint.credential": endpointCredentialAnswerSchema,
   "video.put": videoPutAnswerSchema,
   "video.get": videoGetAnswerSchema,

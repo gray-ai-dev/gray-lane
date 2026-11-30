@@ -416,8 +416,10 @@ const API_ORIGIN_ENV = "API_ORIGIN";
 const API_FORWARD_KEY_ENV = "LANE_API_FORWARD_PUBLIC_KEY";
 /** The one-address settings (docs/design/one-address.md) only an entry may carry. */
 const API_FORWARD_ENVS = Object.freeze([API_ORIGIN_ENV, API_FORWARD_KEY_ENV]);
+/** `--tunnel-ticket-public-key`, default layout only: dedicated Ed25519 public key verifying `x-gray-tunnel-ticket` (64 lower-case hex). */
+export const TUNNEL_TICKET_KEY_ENV = "LANE_TUNNEL_TICKET_PUBLIC_KEY";
 /** Every lane setting of routing PR 9 only an entry may carry. */
-const ENTRY_ENVS = Object.freeze([PEERS_ENV, ...PEER_TUNABLES]);
+const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, ...PEER_TUNABLES]);
 /** Go's flag package reads `-name`, `--name`, `-name=v` and `--name=v` alike; the gate reads every spelling. */
 function goFlag(name) {
   return new RegExp(`^--?${name}(?:=.*)?$`);
@@ -2068,6 +2070,14 @@ function checkEntryPeers(services, label, problems) {
   if (peers !== "true" && peers !== "false") {
     problems.push(`${label}: lane must set ${PEERS_ENV} to "true" or "false" (the generator's --lane-peers): whether this lane is an entry for the relay stacks is a measured decision (routing PR 9)`);
   }
+  const tunnelTicketKey = environment.get(TUNNEL_TICKET_KEY_ENV);
+  if (tunnelTicketKey !== undefined) {
+    if (typeof tunnelTicketKey !== "string" || !RELEASE_KEY.test(tunnelTicketKey)) {
+      problems.push(`${label}: lane.${TUNNEL_TICKET_KEY_ENV} must be 64 lower-case hex (dedicated Ed25519 tunnel ticket public key)`);
+    } else if (tunnelTicketKey === environment.get(RELEASE_KEY_ENVS[0]) || tunnelTicketKey === environment.get(RELEASE_KEY_ENVS[1])) {
+      problems.push(`${label}: lane.${TUNNEL_TICKET_KEY_ENV} must be distinct from ${RELEASE_KEY_ENVS.join(" and ")}`);
+    }
+  }
   for (const name of PEER_TUNABLES) {
     const value = environment.get(name);
     if (value === undefined) continue;
@@ -2448,6 +2458,13 @@ function applyComposeFlags(composeText, options) {
     if (options.lanePeers !== "true" && options.lanePeers !== "false") throw new Error(`--lane-peers '${options.lanePeers}' is not true or false`);
     measured = setEgressPeer(setEnvLines(measured, PEERS_ENV, options.lanePeers, "--lane-peers", 1), options.lanePeers === "true");
   }
+  if (options.tunnelTicketPublicKey !== undefined) {
+    if (layoutSpec(options).name === "stack") throw new Error("--tunnel-ticket-public-key is not a stack compose value: only the entry verifies tunnel tickets");
+    if (typeof options.tunnelTicketPublicKey !== "string" || !RELEASE_KEY.test(options.tunnelTicketPublicKey)) {
+      throw new Error("--tunnel-ticket-public-key is 64 lower-case hex (dedicated Ed25519 tunnel ticket public key)");
+    }
+    measured = addEnvLineAfter(measured, PEERS_ENV, TUNNEL_TICKET_KEY_ENV, options.tunnelTicketPublicKey, "--tunnel-ticket-public-key");
+  }
   for (const [option, flag] of [["laneKeyId", "--lane-key-id"], ["relayId", "--relay-id"], ["relayTokenUrl", "--relay-token-url"], ["relayRegistry", "--relay-registry"]]) {
     if (options[option] !== undefined) throw new Error(`${flag} is gone: the stack layout's relay identity is the app's encrypted env (S54), and the default layout has none`);
   }
@@ -2694,6 +2711,7 @@ const USAGE = `usage: app-compose.mjs [--check] [--out <file>] [--compose <file>
   [--tls-replica-domain-pattern <host with one {n}> (default layout only: the entry replicas' names, in --tls-domain's zone)]
   [--scheduler-pick-ms <ms>] [--release-public-key <64 hex>] [--release-freshness-public-key <64 hex>]
   [--lane-peers true|false (default layout only)] [--gateway-enabled true|false (default layout only; default true)]
+  [--tunnel-ticket-public-key <64 hex> (default layout only: dedicated Ed25519 key for tunnel tickets)]
   [--peer-entries <name>[,<name>...] (stack layout only: the entries the VM dials first)]
   [--kms-url <https url> (stack layout only: an app on an on-chain KMS, whose lane keeps the KMS lease)]
   [--image <name@sha256:<64 hex>>] [--pre-launch <file>] [--allow-placeholders]
@@ -2702,7 +2720,8 @@ const USAGE = `usage: app-compose.mjs [--check] [--out <file>] [--compose <file>
 const VALUE_OPTIONS = new Set([
   "--out", "--compose", "--image", "--target", "--kms-ca-pubkey", "--deploy-env", "--tls-domain", "--bridge-url",
   "--keyset-not-after", "--scheduler-pick-ms", "--layout", "--pre-launch", "--release-public-key",
-  "--release-freshness-public-key", "--lane-peers", "--gateway-enabled", "--peer-entries", "--kms-url",
+  "--release-freshness-public-key", "--lane-peers", "--gateway-enabled", "--tunnel-ticket-public-key",
+  "--peer-entries", "--kms-url",
   "--tls-replica-domain-pattern", "--console-origin", "--api-origin", "--api-forward-public-key",
 ]);
 const BOOLEAN_OPTIONS = new Set(["--check", "--allow-placeholders", "--help"]);
@@ -2765,6 +2784,7 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     releasePublicKey: values["--release-public-key"],
     releaseFreshnessPublicKey: values["--release-freshness-public-key"],
     lanePeers: values["--lane-peers"],
+    tunnelTicketPublicKey: values["--tunnel-ticket-public-key"],
     gatewayEnabled: values["--gateway-enabled"],
     peerEntries: values["--peer-entries"],
     kmsUrl: values["--kms-url"],

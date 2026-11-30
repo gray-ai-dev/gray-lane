@@ -538,17 +538,29 @@ export function peerLayout(env, stack) {
   const flag = env.LANE_PEERS ?? "";
   if (!["", "true", "false"].includes(flag)) fail("LANE_PEERS is true or false");
   const [release, freshness] = RELEASE_KEY_NAMES.map((name) => env[name] ?? "");
+  const tunnelTicketPublicKey = env.LANE_TUNNEL_TICKET_PUBLIC_KEY ?? "";
   const tunables = PEER_TUNABLE_NAMES.filter((name) => (env[name] ?? "") !== "");
   if (stack !== null && flag !== "") fail("LANE_PEERS is set in the relay-stack layout: a relay stack VM is never an entry");
+  if (stack !== null && tunnelTicketPublicKey !== "") fail("LANE_TUNNEL_TICKET_PUBLIC_KEY is an entry's setting, never set in the relay-stack layout");
   if (stack !== null && tunables.length > 0) fail(`${tunables.join(", ")} ${tunables.length === 1 ? "is an entry's setting" : "are an entry's settings"}, never set in the relay-stack layout`);
   if (release !== "" || freshness !== "") {
     if (!RELEASE_KEY.test(release) || !RELEASE_KEY.test(freshness)) fail(`${RELEASE_KEY_NAMES.join(" and ")} are both set, each 64 lower-case hex (the environment's release and freshness public keys)`);
     if (release === freshness) fail("LANE_RELEASE_FRESHNESS_PUBLIC_KEY is LANE_RELEASE_PUBLIC_KEY; the freshness key is a key of its own (D134)");
   }
+  if (tunnelTicketPublicKey !== "") {
+    if (!RELEASE_KEY.test(tunnelTicketPublicKey)) fail("LANE_TUNNEL_TICKET_PUBLIC_KEY is 64 lower-case hex (dedicated Ed25519 tunnel ticket public key)");
+    if (tunnelTicketPublicKey === release || tunnelTicketPublicKey === freshness) fail("LANE_TUNNEL_TICKET_PUBLIC_KEY must be a dedicated key distinct from the release and freshness keys");
+  }
   if (flag === "true" && release === "") fail(`LANE_PEERS is true without ${RELEASE_KEY_NAMES.join(" and ")}: an entry verifies the stack list with them`);
   for (const name of tunables) if (!/^[1-9][0-9]*$/.test(env[name])) fail(`${name} is a whole number of milliseconds`);
-  if (flag === "" && release === "" && tunables.length === 0) return null;
-  return { peers: flag, releasePublicKey: release, releaseFreshnessPublicKey: freshness, tunables: Object.fromEntries(tunables.map((name) => [name, env[name]])) };
+  if (flag === "" && release === "" && tunnelTicketPublicKey === "" && tunables.length === 0) return null;
+  return {
+    peers: flag,
+    releasePublicKey: release,
+    releaseFreshnessPublicKey: freshness,
+    ...(tunnelTicketPublicKey === "" ? {} : { tunnelTicketPublicKey }),
+    tunables: Object.fromEntries(tunables.map((name) => [name, env[name]])),
+  };
 }
 
 /**
@@ -567,6 +579,7 @@ export function peerFragments(peers) {
   const text = (name, value) => `          ( name = "${name}", text = "${value}" ),`;
   if (peers.peers !== "") lines.push(text("LANE_PEERS", peers.peers));
   if (peers.releasePublicKey !== "") lines.push(text("LANE_RELEASE_PUBLIC_KEY", peers.releasePublicKey), text("LANE_RELEASE_FRESHNESS_PUBLIC_KEY", peers.releaseFreshnessPublicKey));
+  if (typeof peers.tunnelTicketPublicKey === "string" && peers.tunnelTicketPublicKey !== "") lines.push(text("LANE_TUNNEL_TICKET_PUBLIC_KEY", peers.tunnelTicketPublicKey));
   for (const [name, value] of Object.entries(peers.tunables)) lines.push(text(name, value));
   return { PEER_BINDINGS: lines.join("\n") };
 }

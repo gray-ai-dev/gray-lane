@@ -6,28 +6,46 @@ import { base64Url, base64UrlBytes } from "@gray/lane-wire";
  * The entry's side of the outbound-only channel (docs/design/relay-outbound-only.md sections 3.5, 3.6 and 5): which
  * WebSocket session a stack VM's peerlink attached belongs to which relay and boot, and whether it may carry requests.
  *
- * A session is attached with `GET /v1/peer/attach` and four headers (`PEER_ATTACH_HEADERS`): the relay, the VM's keyset
- * digest (its boot), the session id the VM's lane chose, the time the VM signed, and the Ed25519 signature of that
- * keyset's receipt key over `"gray-lane-attach/v1\n" ‖ JCS{relay, keyset, entry, entry_spki, session, issued_ms}`.
+ * A session is attached with `GET /v1/peer/attach` and five required headers (`PEER_ATTACH_HEADERS`): the relay, the
+ * VM's keyset digest (its boot), the session id the VM's lane chose, the time the VM signed, and the Ed25519 signature
+ * of that keyset's receipt key over `"gray-lane-attach/v1\n" ‖ JCS{relay, keyset, entry, entry_spki, session, issued_ms}`.
  *
- * `PeerSessions` decides each attach before the upgrade reaches peerlink (section 3.5):
+ * For cold-start protection (entry restart, replica handoff, VM reboot/rollout, or 60 s pin gap), a stack VM also sends
+ * an Ed25519 co-signature in `x-gray-peer-attach-bridge` signed by its provisioned `LANE_BRIDGE_KEY_SEED` under the
+ * distinct domain prefix `"gray-peer-attach-v1\n"` over the same canonical attach claims. The entry verifies this
+ * co-signature against the relay's registered bridge public keys (polled from `lane-bridge` `entry.stack_keys`,
+ * including overlapping keys during a rotation handoff window) BEFORE reserving any slot:
  *
- * - a relay the snapshot does not route to a stack VM: 404 `peer_relay_unknown`;
- * - a keyset refused within the last 5 min: 403 `peer_keyset_refused`;
- * - a pinned keyset: the signature must verify under the pin's receipt key, `issued_ms` be within 10 min and
- *   `entry_spki` be this boot's (else 403 `peer_attach_forged`); the session is then `pinned`;
- * - a keyset not pinned: the session is `unverified`, at most 2 per relay (else 429 `peer_attach_busy`), kept 60 s for
- *   the registry to attest over it; when the attestation succeeds its signature is checked and it is promoted, when it
- *   fails it is closed and the keyset refused for 5 min (30 s, `peer.ts` LIST_REREAD_MS, when it failed only because
- *   the list did not name its release: the registry reads the list again before refusing, at most that often);
- * - at most 4 sessions per (relay, keyset) and 4 × stack relays + 64 in all (else 429 `peer_attach_busy`).
- *
- * peerlink holds the sessions themselves (the WebSocket, yamux, the streams); the lane learns which are still open from
- * peerlink's table (`sync`) before each decision, so a closed session never counts against a cap.
+ * - Pinned keyset (checked first): when a valid pin exists, the pin decides and no bridge co-signature is required or
+ *   checked (so a lagging bridge key cache never refuses an attested VM). Receipt signature is verified under
+ *   `pin.receiptKeys` before reserving a slot; pinned admission counts only pinned sessions so co-signed unverified
+ *   sessions can never crowd out attested VMs.
+ * - Valid co-signature (unpinned cold start): takes a per-relay-bounded co-signed unverified budget
+ *   (`perKeyset = 4`, `cosignedUnverifiedPerRelay = 8` across keysets, isolated from both pinned and legacy unsigned
+ *   pools) and preempts unsigned unverified sessions of that relay.
+ * - Invalid co-signature (when bridge keys are loaded): forces one rate-limited cache refresh and re-verifies once
+ *   before returning 403 `peer_attach_forged`, never falling back to the unsigned pool.
+ * - Bridge keys unavailable at boot (`bridgeKeysOf(relay) === null`): co-signed attaches fall back to the unsigned
+ *   cold-start pool as legacy rather than being refused for bridge unavailability.
+ * - Legacy unsigned attach (no `x-gray-peer-attach-bridge`): bounded unsigned cold-start pool (`2/relay`, `2/keyset`,
+ *   `64` total), never replacing an existing session id.
+ * - Redial monotonicity & clock skew: strictly greater `issued_ms` is required only when replacing a pinned or co-signed
+ *   session; a pinned or co-signed attach always replaces an unsigned unverified session (preventing unsigned session-id
+ *   squatting). All attaches use the ±10 min clock-skew window (`issuedMaxAgeMs`) so legacy partner VMs with >30 s drift
+ *   can still cold-start after an entry restart before the stack co-signing rollout completes. Any attach whose
+ *   `issued_ms` differs from `now` by more than 30 s (`clockSkewLogMs`) logs `lane_peer_attach_clock_skew` (`relay`, `skew_ms`).
  */
 
-/** The domain line the attach signature starts with. */
+/** The domain line the receipt-key attach signature starts with. */
 export const PEER_ATTACH_DOMAIN = "gray-lane-attach/v1\n";
+
+/**
+ * Distinct domain separation prefix for the stack VM's `LANE_BRIDGE_KEY_SEED` attach co-signature
+ * (`x-gray-peer-attach-bridge`). Disjoint from both `PEER_ATTACH_DOMAIN` (`gray-lane-attach/v1\n`)
+ * and `@gray/lane-wire`'s bridge request domain (`gray-lane-bridge-v1\n`), so no bridge request
+ * signature can verify as an attach co-signature and vice versa.
+ */
+export const PEER_ATTACH_BRIDGE_DOMAIN = "gray-peer-attach-v1\n";
 
 /** The attach route, the tunnel route's prefix and the health route's prefix on the entry (sections 3.5 and 5). */
 export const PEER_ATTACH_PATH = "/v1/peer/attach";
@@ -36,7 +54,7 @@ export const PEER_RELAYS_PREFIX = "/v1/peer/relays/";
 
 /**
  * The headers of an attach, as peerlink (PR #377, `deploy/tee/peerlink/README.md` "Interface") sends them: the keyset
- * as its digest's 64 lowercase hex (no `sha256:`), `issued_ms` in decimal, and the signature as unpadded base64url.
+ * as its digest's 64 lowercase hex (no `sha256:`), `issued_ms` in decimal, and signatures as unpadded base64url.
  */
 export const PEER_ATTACH_HEADERS = Object.freeze({
   relay: "x-gray-peer-relay",
@@ -44,25 +62,41 @@ export const PEER_ATTACH_HEADERS = Object.freeze({
   session: "x-gray-peer-session",
   issued: "x-gray-peer-issued",
   signature: "x-gray-peer-attach",
+  /** Optional Ed25519 co-signature under `LANE_BRIDGE_KEY_SEED` with domain `PEER_ATTACH_BRIDGE_DOMAIN`. */
+  bridgeSignature: "x-gray-peer-attach-bridge",
 });
 
 /** Section 3.5's bounds. */
 export const PEER_ATTACH_LIMITS = Object.freeze({
-  /** How old a signed attach may be. */
+  /** How old or ahead an attach's `issued_ms` may be (±10 min). */
   issuedMaxAgeMs: 10 * 60_000,
-  /** Unverified sessions one relay may hold. */
+  /** Threshold above which an attach's `|issued_ms - now|` logs `lane_peer_attach_clock_skew` (30 s). */
+  clockSkewLogMs: 30_000,
+  /** Legacy unsigned cold-start unverified sessions one (relay, keyset) may hold before first attestation. */
+  unverifiedPerKeyset: 2,
+  /** Legacy unsigned cold-start unverified sessions one relay may hold at once (§3.5: 2, isolated from reserved slots). */
   unverifiedPerRelay: 2,
-  /** How long an unverified session waits for the registry's attestation. */
+  /** Total legacy unsigned cold-start unverified sessions across all relays (strictly isolated from reserved slots). */
+  maxUnverifiedTotal: 64,
+  /** Co-signed unverified sessions one relay may hold across all keysets (prevents a leaked bridge key from exhausting global slots). */
+  cosignedUnverifiedPerRelay: 8,
+  /** How long an unverified session may stay un-seen by peerlink (handshake deadline). */
+  unverifiedHandshakeMs: 5_000,
+  /** How long a handshaken unverified session waits for the registry's attestation. */
   unverifiedMs: 60_000,
   /** How long a keyset whose attestation failed is refused. */
   refusedMs: 5 * 60_000,
-  /** Sessions per (relay, keyset). */
+  /** Reserved sessions per attested or co-signed (relay, keyset): 2 active + 2 handoff/restart slots. */
   perKeyset: 4,
-  /** Sessions in all: `perStackRelay` × stack relays + `totalSlack`. */
+  /** Pinned sessions in all: `perStackRelay` × stack relays + `totalSlack` (isolated from unverified pools). */
   perStackRelay: 4,
   totalSlack: 64,
-  /** Open tunnels per relay (section 5). */
+  /** Open tunnels per relay in total (section 5): all 16 public when unsplit, else 8 authenticated + 8 public. */
   tunnelsPerRelay: 16,
+  /** Reserved authenticated-ticket tunnels per relay when `LANE_TUNNEL_TICKET_PUBLIC_KEY` is configured. */
+  tunnelsAuthPerRelay: 8,
+  /** Bounded public/legacy tunnels per relay when `LANE_TUNNEL_TICKET_PUBLIC_KEY` is configured. */
+  tunnelsPublicPerRelay: 8,
   /** A pin with no session for this long ends (section 3.5, O6). */
   pinIdleMs: 60_000,
   /** Maximum refused (relay, keyset) entries held in memory at once. */
@@ -109,14 +143,23 @@ export function channelKeyset(digest: string): string {
   return digest.startsWith("sha256:") ? digest.slice("sha256:".length) : digest;
 }
 
-/** The bytes the attach signature covers. */
-export function attachMessage(claims: AttachClaims): Uint8Array {
+function attachDomainMessage(domainLine: string, claims: AttachClaims): Uint8Array {
   const body = jcsBytes({ relay: claims.relay, keyset: claims.keyset, entry: claims.entry, entry_spki: claims.entry_spki, session: claims.session, issued_ms: BigInt(claims.issued_ms) });
-  const domain = new TextEncoder().encode(PEER_ATTACH_DOMAIN);
+  const domain = new TextEncoder().encode(domainLine);
   const out = new Uint8Array(domain.length + body.length);
   out.set(domain);
   out.set(body, domain.length);
   return out;
+}
+
+/** The bytes the receipt-key attach signature covers. */
+export function attachMessage(claims: AttachClaims): Uint8Array {
+  return attachDomainMessage(PEER_ATTACH_DOMAIN, claims);
+}
+
+/** The bytes the `LANE_BRIDGE_KEY_SEED` attach co-signature covers (`PEER_ATTACH_BRIDGE_DOMAIN`). */
+export function attachBridgeMessage(claims: AttachClaims): Uint8Array {
+  return attachDomainMessage(PEER_ATTACH_BRIDGE_DOMAIN, claims);
 }
 
 /** The VM's lane signs one attach with its keyset's receipt key (`LaneProcessState.signer`). */
@@ -124,10 +167,14 @@ export async function signAttach(signer: { sign(message: Uint8Array): Promise<Ui
   return base64Url(await signer.sign(attachMessage(claims)));
 }
 
-/** Whether `signature` (unpadded base64url) verifies over `claims` under one of `publicKeys` (64 hex each). */
-export async function verifyAttach(publicKeys: readonly string[], claims: AttachClaims, signature: string): Promise<boolean> {
+/** The VM's lane co-signs one attach with its provisioned bridge key (`LaneProcessState.bridgeSigner`). */
+export async function signAttachBridge(signer: { sign(message: Uint8Array): Promise<Uint8Array> }, claims: AttachClaims): Promise<string> {
+  return base64Url(await signer.sign(attachBridgeMessage(claims)));
+}
+
+async function verifyUnderDomain(domainLine: string, publicKeys: readonly string[], claims: AttachClaims, signature: string): Promise<boolean> {
   if (!SIGNATURE.test(signature)) return false;
-  const message = attachMessage(claims);
+  const message = attachDomainMessage(domainLine, claims);
   const sig = base64UrlBytes(signature);
   if (sig === null || sig.length !== 64) return false;
   for (const key of publicKeys) {
@@ -137,8 +184,22 @@ export async function verifyAttach(publicKeys: readonly string[], claims: Attach
   return false;
 }
 
+/** Whether `signature` (unpadded base64url) verifies over `claims` under one of `publicKeys` (64 hex each). */
+export async function verifyAttach(publicKeys: readonly string[], claims: AttachClaims, signature: string): Promise<boolean> {
+  return verifyUnderDomain(PEER_ATTACH_DOMAIN, publicKeys, claims, signature);
+}
+
+/** Whether `signature` (unpadded base64url) verifies as a `LANE_BRIDGE_KEY_SEED` attach co-signature under one of `publicKeys` (64 hex each). */
+export async function verifyAttachBridge(publicKeys: readonly string[], claims: AttachClaims, signature: string): Promise<boolean> {
+  return verifyUnderDomain(PEER_ATTACH_BRIDGE_DOMAIN, publicKeys, claims, signature);
+}
+
 /** An attach's headers, read strictly: null when one is missing or malformed. `entry` is the host the VM dialed. */
-export function readAttach(headers: Headers, entry: string, entrySpki: string): { readonly claims: AttachClaims; readonly signature: string } | null {
+export function readAttach(
+  headers: Headers,
+  entry: string,
+  entrySpki: string,
+): { readonly claims: AttachClaims; readonly signature: string; readonly bridgeSignature: string | null } | null {
   const relay = headers.get(PEER_ATTACH_HEADERS.relay);
   const keyset = headers.get(PEER_ATTACH_HEADERS.keyset);
   const session = headers.get(PEER_ATTACH_HEADERS.session);
@@ -146,7 +207,9 @@ export function readAttach(headers: Headers, entry: string, entrySpki: string): 
   const signature = headers.get(PEER_ATTACH_HEADERS.signature);
   if (relay === null || keyset === null || session === null || issued === null || signature === null) return null;
   if (!RELAY_ID.test(relay) || !KEYSET.test(keyset) || !SESSION.test(session) || !ISSUED.test(issued) || !SIGNATURE.test(signature)) return null;
-  return { claims: { relay, keyset, entry, entry_spki: entrySpki, session, issued_ms: Number(issued) }, signature };
+  const bridgeSignature = headers.get(PEER_ATTACH_HEADERS.bridgeSignature);
+  if (bridgeSignature !== null && !SIGNATURE.test(bridgeSignature)) return null;
+  return { claims: { relay, keyset, entry, entry_spki: entrySpki, session, issued_ms: Number(issued) }, signature, bridgeSignature };
 }
 
 /** One row of peerlink's session table (`GET /v1/sessions`: `{id, relay, keyset, state, opened_ms, streams}`). */
@@ -160,30 +223,31 @@ export interface LiveSession {
 
 export type SessionState = "unverified" | "pinned";
 
+/**
+ * Explicit presence lifecycle of an admitted session relative to peerlink's table:
+ * - `admitted`: admitted by the lane; upgrade to peerlink is still in flight (carries nothing; releasable by `abortPending`).
+ * - `handed_over`: peerlink accepted the upgrade; a read from `heldFrom` on lists it while peerlink holds it.
+ * - `missed`: a read from `heldFrom` on did not list it (kept until `PENDING_MS` in case peerlink was still accepting).
+ * - `live`: listed by peerlink's `/v1/sessions` table.
+ */
+export type PeerSessionPresence =
+  | { readonly kind: "admitted" }
+  | { readonly kind: "handed_over"; readonly heldFrom: number }
+  | { readonly kind: "missed" }
+  | { readonly kind: "live" };
+
 export interface PeerSession {
   readonly session: string;
   readonly relay: string;
   readonly keyset: string;
   state: SessionState;
+  /** Whether this session's attach carried a verified `LANE_BRIDGE_KEY_SEED` co-signature. */
+  readonly cosigned: boolean;
   readonly attachedMs: number;
   readonly claims: AttachClaims;
   readonly signature: string;
   tunnels: number;
-  /** Whether peerlink's table has listed it (until then it is pending, PENDING_MS at most). */
-  seen: boolean;
-  /**
-   * The first read of peerlink's table (`PeerSessions.beginRead`) that began after peerlink answered the session's
-   * hand-over (`handedOver`), or null while that answer is on its way. A read from it on lists the session while
-   * peerlink holds it.
-   */
-  heldFrom: number | null;
-  /**
-   * A read from `heldFrom` on did not list it: peerlink took it and it ended before any read saw it (the VM closed it
-   * right after it attached). It carries nothing and counts for no boot; it is kept until PENDING_MS, as a read can
-   * miss a session peerlink is still accepting (its table lists one once the WebSocket is accepted, a moment after the
-   * answer), and a later read that lists it makes it live again rather than a stranger to close.
-   */
-  missed: boolean;
+  presence: PeerSessionPresence;
 }
 
 /**
@@ -194,13 +258,12 @@ export interface PeerSession {
 export const PENDING_MS = 10_000;
 
 /**
- * Whether peerlink holds the session as far as this boot knows: its last read listed it, or peerlink took the hand-over
- * and no read since missed it. Only such a session makes its boot routable and is counted (tee peer e2e D3: a session
- * the VM closed 3 ms after it attached was counted for 10 s, and every request for the relay's model went to a boot
- * peerlink held no session of).
+ * Whether peerlink holds the session as far as this boot knows: its last read listed it (`live`), or peerlink took
+ * the hand-over and no read since missed it (`handed_over`). Only such a session makes its boot routable and is
+ * counted (tee peer e2e D3).
  */
 function isHeld(session: PeerSession): boolean {
-  return session.seen || (session.heldFrom !== null && !session.missed);
+  return session.presence.kind === "live" || session.presence.kind === "handed_over";
 }
 
 /** A keyset pinned by the registry: its receipt keys (64 hex each) and how long the pin holds. */
@@ -217,11 +280,23 @@ export interface PeerSessionsDeps {
   readonly stackRelays: () => number;
   /** The registry's pin of (relay, keyset), or null. */
   readonly pinOf: (relay: string, keyset: string) => KeysetPin | null;
+  /**
+   * Registered stack-VM Ed25519 bridge public keys (64 hex) for `relay` (including rotation handoff keys),
+   * or `null` when the entry has not yet loaded the key registry (e.g. `lane-bridge` unreachable at boot).
+   */
+  readonly bridgeKeysOf?: (relay: string) => readonly string[] | null;
+  /**
+   * Rate-limited forced refresh invoked once when an unpinned attach's bridge co-signature fails against
+   * cached keys (e.g. rotation or newly provisioned relay). Returns true when a refresh ran.
+   */
+  readonly refreshBridgeKeysOnMismatch?: () => Promise<boolean>;
   readonly log: (line: Record<string, unknown>) => void;
 }
 
 /** An attach's verdict: forward it to peerlink in `state`, or refuse it. */
-export type AttachVerdict = { readonly ok: true; readonly state: SessionState } | { readonly ok: false; readonly status: 403 | 404 | 429; readonly code: AttachRefusal };
+export type AttachVerdict =
+  | { readonly ok: true; readonly state: SessionState; readonly cosigned: boolean; readonly preempted: readonly string[] }
+  | { readonly ok: false; readonly status: 403 | 404 | 429; readonly code: AttachRefusal };
 
 export type AttachRefusal = "peer_relay_unknown" | "peer_keyset_refused" | "peer_attach_forged" | "peer_attach_busy";
 
@@ -245,9 +320,16 @@ export class PeerSessions {
   readonly #firstSeen = new Map<string, number>();
   /** The reads of peerlink's table begun (`beginRead`). */
   #reads = 0;
+  /** Highest read number applied by `sync`: any older or duplicate read (`read <= #appliedRead`) is ignored. */
+  #appliedRead = 0;
 
   constructor(deps: PeerSessionsDeps) {
     this.#deps = deps;
+  }
+
+  /** Highest read number applied by `sync` so far. */
+  get appliedRead(): number {
+    return this.#appliedRead;
   }
 
   /** A read of peerlink's table begins, before its call: its number, for `sync`. */
@@ -256,20 +338,39 @@ export class PeerSessions {
     return this.#reads;
   }
 
-  /** peerlink answered the hand-over of `session` (it took the upgrade): a read begun from now on lists it while it holds it. */
-  handedOver(session: string): void {
+  /**
+   * peerlink answered the hand-over of `session` (it took the upgrade): a read begun from now on lists it while it
+   * holds it. When `claims` is provided, guards against mutating a newer redial that replaced `session` concurrently.
+   */
+  handedOver(session: string, claims?: AttachClaims): void {
     const known = this.#sessions.get(session);
-    if (known !== undefined && known.heldFrom === null) known.heldFrom = this.#reads + 1;
+    if (known !== undefined && (claims === undefined || known.claims === claims) && known.presence.kind === "admitted") {
+      known.presence = { kind: "handed_over", heldFrom: this.#reads + 1 };
+    }
   }
 
   /**
-   * peerlink's table as read by read number `read` (`beginRead`): a session peerlink no longer holds is forgotten (one
-   * admitted within PENDING_MS may not be in it yet: the upgrade is still on its way; one peerlink took is no longer
-   * held once a read begun after it took it does not list it), and the tunnel counts are peerlink's. Returns the
-   * sessions peerlink holds that this boot never admitted (the lane restarted under them, or they differ from what was
-   * admitted): the caller closes them, and the VM redials with freshly signed attaches.
+   * Releases an admitted pending session whose peerlink upgrade failed or threw before hand-over, so failed upgrades
+   * never leak slots. Guarded by exact `claims` object identity and `presence.kind === "admitted"` so a newer redial
+   * or an already-live session is never clobbered.
+   */
+  abortPending(session: string, claims: AttachClaims): boolean {
+    const known = this.#sessions.get(session);
+    if (known === undefined || known.claims !== claims || known.presence.kind !== "admitted") return false;
+    this.#sessions.delete(session);
+    return true;
+  }
+
+  /**
+   * peerlink's table as read by read number `read` (`beginRead`): a stale out-of-order read (`read <= #appliedRead`)
+   * is ignored so an older poll never deletes live sessions, marks them missed, or flags closed sessions as strangers.
+   * Otherwise a session peerlink no longer holds is forgotten (one admitted within PENDING_MS may not be in it yet;
+   * one peerlink took is no longer held once a read begun after it took it does not list it), and the tunnel counts
+   * are peerlink's. Returns the sessions peerlink holds that this boot never admitted: the caller closes them.
    */
   sync(live: readonly LiveSession[], read: number): readonly string[] {
+    if (read <= this.#appliedRead) return [];
+    this.#appliedRead = read;
     const now = this.#deps.clock();
     this.#prune(now);
     const open = new Map(live.map((row) => [row.session, row]));
@@ -281,9 +382,9 @@ export class PeerSessions {
     for (const [id, session] of this.#sessions) {
       const row = open.get(id);
       if (row === undefined) {
-        if (session.seen || now - session.attachedMs >= PENDING_MS) this.#sessions.delete(id);
-        else if (session.heldFrom !== null && read >= session.heldFrom && !session.missed) {
-          session.missed = true;
+        if (session.presence.kind === "live" || now - session.attachedMs >= PENDING_MS) this.#sessions.delete(id);
+        else if (session.presence.kind === "handed_over" && read >= session.presence.heldFrom) {
+          session.presence = { kind: "missed" };
           this.#deps.log({ level: "warn", event: "lane_peer_session_ended", relay: session.relay, keyset_digest: session.keyset, session: session.session, age_ms: now - session.attachedMs });
         }
         continue;
@@ -292,8 +393,7 @@ export class PeerSessions {
         this.#sessions.delete(id);
         continue;
       }
-      session.seen = true;
-      session.missed = false;
+      session.presence = { kind: "live" };
       session.tunnels = row.tunnels;
       if (session.state === "pinned") this.#touchSeen(pairKey(session.relay, session.keyset), now);
     }
@@ -301,59 +401,195 @@ export class PeerSessions {
   }
 
   /** Section 3.5's checks for one attach. Admitted sessions are recorded; peerlink is told their state. */
-  async admit(claims: AttachClaims, signature: string): Promise<AttachVerdict> {
+  async admit(claims: AttachClaims, signature: string, bridgeSignature: string | null = null): Promise<AttachVerdict> {
     const { clock, isStackRelay, stackRelays, pinOf } = this.#deps;
     const now = clock();
     this.#prune(now);
     if (!isStackRelay(claims.relay)) return { ok: false, status: 404, code: "peer_relay_unknown" };
+    const skewMs = claims.issued_ms - now;
+    if (Math.abs(skewMs) > PEER_ATTACH_LIMITS.issuedMaxAgeMs) {
+      this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged" });
+      return { ok: false, status: 403, code: "peer_attach_forged" };
+    }
     const refusedUntil = this.#refused.get(pairKey(claims.relay, claims.keyset));
     if (refusedUntil !== undefined) {
       if (now < refusedUntil) return { ok: false, status: 403, code: "peer_keyset_refused" };
       this.#refused.delete(pairKey(claims.relay, claims.keyset));
     }
-    // A redial of a slot replaces its old session (the old one is closed by then or about to be).
-    const previous = this.#sessions.get(claims.session);
-    if (previous !== undefined && (previous.relay !== claims.relay || previous.keyset !== claims.keyset)) return { ok: false, status: 403, code: "peer_attach_forged" };
-    const others = [...this.#sessions.values()].filter((s) => s.session !== claims.session);
-    const total = others.length;
-    if (total >= PEER_ATTACH_LIMITS.perStackRelay * stackRelays() + PEER_ATTACH_LIMITS.totalSlack) return this.#busy(claims, "total");
-    if (others.filter((s) => s.relay === claims.relay && s.keyset === claims.keyset).length >= PEER_ATTACH_LIMITS.perKeyset) return this.#busy(claims, "keyset");
+    this.#expire(now);
+
     const pin = pinOf(claims.relay, claims.keyset);
     let state: SessionState;
+    let cosigned = false;
+    let verifiedPin: KeysetPin | null = null;
+    const preempted: string[] = [];
+
     if (pin !== null && now < pin.notAfterMs) {
+      // When a valid pin exists, the pin decides and no bridge co-signature is required or checked,
+      // so a lagging bridge key cache (rotation or new relay) never refuses an attested VM.
       if (!(await this.#signed(claims, signature, pin, now))) {
         this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged" });
         return { ok: false, status: 403, code: "peer_attach_forged" };
       }
+      verifiedPin = pin;
       state = "pinned";
     } else {
-      this.#expire(now);
-      const unverified = others.filter((s) => s.relay === claims.relay && s.state === "unverified").length;
-      if (unverified >= PEER_ATTACH_LIMITS.unverifiedPerRelay) return this.#busy(claims, "unverified");
+      // Unpinned cold-start path: verify optional LANE_BRIDGE_KEY_SEED co-signature BEFORE touching any pool.
+      // - If bridge keys are loaded (`!== null`): on mismatch, force one rate-limited refresh and re-verify
+      //   once before returning a hard 403 (never falling back to unsigned).
+      // - If bridge keys have not loaded yet (`=== null`, e.g. lane-bridge unreachable at boot): fall back to legacy unsigned.
+      if (bridgeSignature !== null) {
+        let bridgeKeys = this.#deps.bridgeKeysOf?.(claims.relay) ?? null;
+        if (bridgeKeys !== null) {
+          let verified = bridgeKeys.length > 0 && (await verifyAttachBridge(bridgeKeys, claims, bridgeSignature));
+          if (!verified && this.#deps.refreshBridgeKeysOnMismatch !== undefined) {
+            const refreshed = await this.#deps.refreshBridgeKeysOnMismatch();
+            if (refreshed) {
+              bridgeKeys = this.#deps.bridgeKeysOf?.(claims.relay) ?? null;
+              verified = bridgeKeys !== null && bridgeKeys.length > 0 && (await verifyAttachBridge(bridgeKeys, claims, bridgeSignature));
+            }
+          }
+          if (bridgeKeys !== null && !verified) {
+            this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "bridge_cosign_invalid" });
+            return { ok: false, status: 403, code: "peer_attach_forged" };
+          }
+          if (verified) cosigned = true;
+        }
+      }
       state = "unverified";
     }
-    this.#sessions.set(claims.session, { session: claims.session, relay: claims.relay, keyset: claims.keyset, state, attachedMs: now, claims, signature, tunnels: 0, seen: false, heldFrom: null, missed: false });
+
+    // Synchronous commit phase after all async signature/key-refresh awaits: re-check relay, refusal ban,
+    // pin liveness, previous session fencing, and pool caps with zero interleaved awaits before inserting.
+    const commitNow = clock();
+    this.#prune(commitNow);
+    this.#expire(commitNow);
+    if (!isStackRelay(claims.relay)) return { ok: false, status: 404, code: "peer_relay_unknown" };
+    const refusedAfter = this.#refused.get(pairKey(claims.relay, claims.keyset));
+    if (refusedAfter !== undefined) {
+      if (commitNow < refusedAfter) return { ok: false, status: 403, code: "peer_keyset_refused" };
+      this.#refused.delete(pairKey(claims.relay, claims.keyset));
+    }
+    const previous = this.#sessions.get(claims.session);
+
+    if (state === "pinned") {
+      const livePin = pinOf(claims.relay, claims.keyset);
+      if (livePin === null || commitNow >= livePin.notAfterMs) {
+        this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "pin_lapsed" });
+        return { ok: false, status: 403, code: "peer_attach_forged" };
+      }
+      verifiedPin = livePin;
+      // Monotonic issued_ms and relay/keyset matching apply only when replacing a pinned or co-signed
+      // session; a pinned attach always replaces an unsigned unverified session (blocking session-id squatting).
+      if (previous !== undefined && (previous.state === "pinned" || previous.cosigned)) {
+        if (previous.relay !== claims.relay || previous.keyset !== claims.keyset) {
+          return { ok: false, status: 403, code: "peer_attach_forged" };
+        }
+        if (claims.issued_ms <= previous.claims.issued_ms) {
+          this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "stale_redial_issued_ms" });
+          return { ok: false, status: 403, code: "peer_attach_forged" };
+        }
+      }
+      // Pinned admission counts only pinned sessions so co-signed-but-unattested sessions can never crowd out attested VMs.
+      const pinnedOthers = [...this.#sessions.values()].filter((s) => s.session !== claims.session && s.state === "pinned");
+      if (pinnedOthers.length >= PEER_ATTACH_LIMITS.perStackRelay * stackRelays() + PEER_ATTACH_LIMITS.totalSlack) return this.#busy(claims, "total");
+      if (pinnedOthers.filter((s) => s.relay === claims.relay && s.keyset === claims.keyset).length >= PEER_ATTACH_LIMITS.perKeyset) return this.#busy(claims, "keyset");
+    } else {
+      const livePin = pinOf(claims.relay, claims.keyset);
+      if (livePin !== null && commitNow < livePin.notAfterMs) {
+        // A valid pin arrived while this unpinned-path attach sat across async awaits: return a retryable
+        // refusal so the VM redials straight into the pinned path rather than sitting unverified for up to 60 s.
+        return this.#busy(claims, "pin_arrived");
+      }
+      if (cosigned) {
+      // Cold-start attach verified with the relay's registered LANE_BRIDGE_KEY_SEED:
+      // never replaces a pinned session; requires same (relay, keyset) and strictly greater issued_ms
+      // when replacing a co-signed session; always replaces an unsigned unverified session.
+      if (previous !== undefined && (previous.state === "pinned" || previous.cosigned)) {
+        if (previous.state === "pinned" || previous.relay !== claims.relay || previous.keyset !== claims.keyset || claims.issued_ms <= previous.claims.issued_ms) {
+          this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "stale_redial_issued_ms" });
+          return { ok: false, status: 403, code: "peer_attach_forged" };
+        }
+      }
+      // Co-signed unverified sessions are bounded per relay across keysets, per (relay, keyset), and
+      // globally at min(8N, 4N + 64) (consistent with peerlink's maxCosignedUnverifiedSessions), isolated from pinned sessions.
+      const cosignedUnverifiedOthers = [...this.#sessions.values()].filter(
+        (s) => s.session !== claims.session && s.state === "unverified" && s.cosigned,
+      );
+      const cosignedTotalCap = Math.min(
+        PEER_ATTACH_LIMITS.cosignedUnverifiedPerRelay * stackRelays(),
+        PEER_ATTACH_LIMITS.perStackRelay * stackRelays() + PEER_ATTACH_LIMITS.totalSlack,
+      );
+      if (cosignedUnverifiedOthers.length >= cosignedTotalCap) {
+        return this.#busy(claims, "cosigned_total");
+      }
+      if (cosignedUnverifiedOthers.filter((s) => s.relay === claims.relay).length >= PEER_ATTACH_LIMITS.cosignedUnverifiedPerRelay) {
+        return this.#busy(claims, "cosigned_relay");
+      }
+      const keysetReservedOthers = [...this.#sessions.values()].filter(
+        (s) => s.session !== claims.session && s.relay === claims.relay && s.keyset === claims.keyset && (s.state === "pinned" || s.cosigned),
+      );
+      if (keysetReservedOthers.length >= PEER_ATTACH_LIMITS.perKeyset) return this.#busy(claims, "keyset");
+      for (const s of this.#sessions.values()) {
+        if (s.session !== claims.session && s.relay === claims.relay && s.state === "unverified" && !s.cosigned) {
+          preempted.push(s.session);
+        }
+      }
+      for (const id of preempted) this.#sessions.delete(id);
+      } else {
+      // Legacy unsigned cold-start unverified attach: uses the same ±10 min window as signed attaches so legacy
+      // partner VMs with >30 s clock drift still cold-start after entry restarts; never replaces an existing session id,
+      // and stays strictly inside the isolated unsigned unverified pool.
+      if (previous !== undefined) {
+        this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "unverified_session_conflict" });
+        return { ok: false, status: 403, code: "peer_attach_forged" };
+      }
+      const unverifiedAll = [...this.#sessions.values()].filter((s) => s.state === "unverified" && !s.cosigned);
+      if (unverifiedAll.length >= PEER_ATTACH_LIMITS.maxUnverifiedTotal) return this.#busy(claims, "unverified_total");
+      const unverifiedRelay = unverifiedAll.filter((s) => s.relay === claims.relay);
+      if (unverifiedRelay.filter((s) => s.keyset === claims.keyset).length >= PEER_ATTACH_LIMITS.unverifiedPerKeyset) return this.#busy(claims, "unverified_keyset");
+      if (unverifiedRelay.length >= PEER_ATTACH_LIMITS.unverifiedPerRelay) return this.#busy(claims, "unverified");
+      }
+    }
+
+    this.#sessions.set(claims.session, {
+      session: claims.session,
+      relay: claims.relay,
+      keyset: claims.keyset,
+      state,
+      cosigned,
+      attachedMs: commitNow,
+      claims,
+      signature,
+      tunnels: 0,
+      presence: { kind: "admitted" },
+    });
     // Only record boot-age and pin-retention timestamps once ownership of the keyset is verified, so an
     // unauthenticated caller cannot spoof boot ordering or grow `#lastSeen`/`#firstSeen` with arbitrary keysets.
     if (state === "pinned") {
       const key = pairKey(claims.relay, claims.keyset);
+      this.#touchSeen(key, commitNow);
       if (this.firstSeenOf(claims.relay, claims.keyset) === null) {
-        let earliest = now;
-        if (pin !== null) {
-          for (const existing of this.#sessions.values()) {
+        let earliest = commitNow;
+        if (verifiedPin !== null) {
+          for (const existing of [...this.#sessions.values()]) {
             if (existing.session === claims.session || existing.relay !== claims.relay || existing.keyset !== claims.keyset) continue;
             if (existing.attachedMs >= earliest) continue;
-            if (existing.state === "pinned" || (await verifyAttach(pin.receiptKeys, existing.claims, existing.signature))) {
+            if (existing.state === "pinned" || (await verifyAttach(verifiedPin.receiptKeys, existing.claims, existing.signature))) {
               earliest = existing.attachedMs;
             }
           }
         }
-        this.#setFirstSeen(key, earliest);
+        if (this.#sessions.get(claims.session)?.claims === claims && this.firstSeenOf(claims.relay, claims.keyset) === null) {
+          this.#setFirstSeen(key, earliest);
+        }
       }
-      this.#touchSeen(key, now);
     }
-    this.#deps.log({ level: "info", event: "lane_peer_attached", relay: claims.relay, keyset_digest: claims.keyset, session: claims.session, state });
-    return { ok: true, state };
+    if (Math.abs(skewMs) > PEER_ATTACH_LIMITS.clockSkewLogMs) {
+      this.#deps.log({ level: "warn", event: "lane_peer_attach_clock_skew", relay: claims.relay, skew_ms: skewMs });
+    }
+    this.#deps.log({ level: "info", event: "lane_peer_attached", relay: claims.relay, keyset_digest: claims.keyset, session: claims.session, state, cosigned, ...(preempted.length > 0 ? { preempted: preempted.length } : {}) });
+    return { ok: true, state, cosigned, preempted };
   }
 
   /**
@@ -532,7 +768,11 @@ export class PeerSessions {
   #expire(now: number): string[] {
     this.#prune(now);
     const out: string[] = [];
-    for (const s of this.#sessions.values()) if (s.state === "unverified" && now - s.attachedMs >= PEER_ATTACH_LIMITS.unverifiedMs) out.push(s.session);
+    for (const s of this.#sessions.values()) {
+      if (s.state !== "unverified") continue;
+      const deadline = s.presence.kind === "live" ? PEER_ATTACH_LIMITS.unverifiedMs : PEER_ATTACH_LIMITS.unverifiedHandshakeMs;
+      if (now - s.attachedMs >= deadline) out.push(s.session);
+    }
     for (const id of out) this.#sessions.delete(id);
     return out;
   }

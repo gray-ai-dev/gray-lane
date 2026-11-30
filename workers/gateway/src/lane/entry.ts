@@ -52,11 +52,13 @@ import type { LaneRequestState } from "./deps.ts";
 import { BridgePeerVerifier, peerListKeys, type PeerVerifier } from "./peer.ts";
 import { PeerCall, PeerRegistry, peerTimingOf, stackRelayKeysOf } from "./peer-client.ts";
 import { PeerLink } from "./peer-link.ts";
+import { isTunnelTicketPublicKey } from "./tunnel-ticket.ts";
 import { EntryLink } from "./entry-link.ts";
 import { BackgroundClient } from "./remote/background.ts";
 import { setLaneNonceReplica } from "./remote/nonces.ts";
 import { platformTimers } from "../client.ts";
 import { EntryRoleClient, entryReadiness, LaneEntryRole, laneReplicaIndex } from "./entry-role.ts";
+import { EntryStackKeysCache, EntryStackKeysClient } from "./entry-stack-keys.ts";
 import type { EntryReplica } from "@gray/request-index";
 import { API_FORWARD_HEADER, VIDEO_LEASE_MS } from "@gray/lane-wire";
 import { apiForwardOf, forwardedPath, forwardToApi, SERVED_BY_HEADER, type ApiForward } from "./api-forward.ts";
@@ -227,6 +229,8 @@ export interface LaneGatewayEnv extends LaneEnv {
   readonly LANE_STACK_RELAY_KEY?: unknown;
   /** `true`: this default-layout lane is an entry that routes stack routes over the peer hop (`peersOf`); off otherwise. */
   readonly LANE_PEERS?: unknown;
+  /** Dedicated Ed25519 public key (64 lower hex) verifying `x-gray-tunnel-ticket` on `/v1/peer/tunnel/<relay>`. */
+  readonly LANE_TUNNEL_TICKET_PUBLIC_KEY?: unknown;
   /**
    * docs/design/one-address.md, default layout only: the API Worker's origin (app-compose.mjs `--api-origin`, a measured
    * literal), where the entry forwards the paths that carry no model content (`api-forward.ts` `forwardedPath`). Unset
@@ -994,8 +998,28 @@ function bindingOf(value: unknown): FetchBinding | null {
  * channel's paths are the lane's as before.
  */
 const peerLinks = new WeakMap<LaneProcessState, PeerLink | null>();
+const entryStackKeys = new WeakMap<LaneProcessState, EntryStackKeysCache>();
 
-function peerLinkOf(state: LaneProcessState, env: LaneGatewayEnv, peers: EntryPeers | null, identity: LaneIdentity): PeerLink | null {
+function entryStackKeysOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig): EntryStackKeysCache {
+  let cache = entryStackKeys.get(state);
+  if (cache === undefined) {
+    cache = new EntryStackKeysCache({
+      source: new EntryStackKeysClient({
+        baseUrl: state.bridgeUrl,
+        keyId: state.laneKeyId,
+        signingKey: state.bridgeSigner,
+        fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv),
+        now: state.now,
+      }),
+      now: state.now,
+      log: (line) => console.log(JSON.stringify(line)),
+    });
+    entryStackKeys.set(state, cache);
+  }
+  return cache;
+}
+
+function peerLinkOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig, peers: EntryPeers | null, identity: LaneIdentity): PeerLink | null {
   const known = peerLinks.get(state);
   if (known !== undefined) return known;
   const binding = bindingOf(env.PEERLINK);
@@ -1004,12 +1028,43 @@ function peerLinkOf(state: LaneProcessState, env: LaneGatewayEnv, peers: EntryPe
     return null;
   }
   const { registry, egress } = peers;
+  const rawTicketKey = env.LANE_TUNNEL_TICKET_PUBLIC_KEY;
+  let tunnelTicketPublicKey: string | null = null;
+  if (rawTicketKey !== undefined && rawTicketKey !== null && rawTicketKey !== "") {
+    const releaseKey = typeof env.LANE_RELEASE_PUBLIC_KEY === "string" ? env.LANE_RELEASE_PUBLIC_KEY : "";
+    const freshnessKey = typeof env.LANE_RELEASE_FRESHNESS_PUBLIC_KEY === "string" ? env.LANE_RELEASE_FRESHNESS_PUBLIC_KEY : "";
+    if (
+      typeof rawTicketKey !== "string" ||
+      !isTunnelTicketPublicKey(rawTicketKey) ||
+      rawTicketKey === releaseKey ||
+      rawTicketKey === freshnessKey
+    ) {
+      console.error(JSON.stringify({ level: "error", event: "lane_tunnel_ticket_key_invalid" }));
+      peerLinks.set(state, null);
+      return null;
+    }
+    tunnelTicketPublicKey = rawTicketKey;
+  }
+  const tunnelAudiences: string[] = [];
+  if (identity.tls.domain !== null) tunnelAudiences.push(identity.tls.domain);
+  if (identity.tls.replicaDomain !== null) tunnelAudiences.push(identity.tls.replicaDomain);
+  if (state.laneOrigin !== null) {
+    try {
+      tunnelAudiences.push(new URL(state.laneOrigin).hostname);
+    } catch {
+      // Ignore malformed origin; TLS domains already provide the entry audiences.
+    }
+  }
+  const stackKeys = entryStackKeysOf(state, env, cfg);
   const link = new PeerLink({
     clock: state.now,
     isStackRelay: (relay) => registry.stackRelays().has(relay),
     stackRelays: () => registry.stackRelays().size,
     // The channel names a keyset by its 64 hex; the registry's pins by the digest.
     pinOf: (relay, keyset) => registry.keysetPin(relay, `sha256:${keyset}`),
+    bridgeKeysOf: (relay) => stackKeys.keysOf(relay),
+    refreshBridgeKeys: () => stackKeys.refresh(),
+    refreshBridgeKeysOnMismatch: () => stackKeys.refreshOnMismatch(),
     bootOf: (relay, keyset) => registry.bootOf(relay, keyset),
     log: (line) => console.log(JSON.stringify(line)),
     peerlink: (request) => binding.fetch(request),
@@ -1019,6 +1074,8 @@ function peerLinkOf(state: LaneProcessState, env: LaneGatewayEnv, peers: EntryPe
     laneOrigin: state.laneOrigin,
     // ER9 as revised: a stopping replica takes no new session or tunnel.
     stopping: () => entryRoles.get(state)?.stopping === true,
+    tunnelTicketPublicKey,
+    tunnelAudiences,
   });
   registry.setChannel(link);
   peerLinks.set(state, link);
@@ -1050,6 +1107,8 @@ function entryLinkOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayC
     peerlink: (request) => binding.fetch(request),
     verifier: verifier as PeerVerifier,
     signer: state.signer,
+    // Only co-sign attaches when LANE_BRIDGE_KEY_SEED was provisioned (state.bridgeSigner falls back to state.signer in seedless local tests).
+    ...(state.bridgeSigner !== state.signer ? { bridgeSigner: state.bridgeSigner } : {}),
     relayId,
     keysetDigest: state.keysetDigest,
     // The bridge's `stack.entries` once an answer named them; until then the image's default (section 3.2).
@@ -1078,6 +1137,8 @@ const SESSION_WAIT_STEP_MS = 250;
  */
 async function peerWarm(state: LaneProcessState, peers: EntryPeers, snapshot: Parameters<typeof stackRelayKeysOf>[0], cfg: GatewayConfig, mayWait: boolean): Promise<void> {
   peers.registry.syncRelays(stackRelayKeysOf(snapshot));
+  const stackKeys = entryStackKeys.get(state) ?? null;
+  if (stackKeys !== null) await stackKeys.refresh();
   const link = peerLinks.get(state) ?? null;
   if (link !== null) await link.sync();
   await peers.registry.maintain();
@@ -1331,7 +1392,7 @@ async function serveLane(request: Request, env: LaneGatewayEnv, ctx: ExecutionCo
   if (missing.length === 0) {
     const entryLink = entryLinkOf(state, env, cfg);
     if (entryLink !== null) ctx.waitUntil(entryLink.maintain());
-    const link = peerLinkOf(state, env, peers, identity);
+    const link = peerLinkOf(state, env, cfg, peers, identity);
     if (link !== null && PeerLink.handles(url.pathname)) return link.route(request, url);
   }
   // ER9 as revised: a replica counts every request but its health route's from here to its answer's end, and until the

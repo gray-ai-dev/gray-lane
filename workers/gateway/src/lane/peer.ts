@@ -162,24 +162,39 @@ export type PeerHelloRefusal = keyof typeof PEER_HELLO_REFUSAL_STATUS;
 /** What an attempt the stack VM served looks like to the follow-up (section 4.5's late facts). */
 interface PeerAttempt {
   state: PeerAttemptState;
+  /** True once `dialed()` was observed for this attempt (even after transitioning to `done`). */
+  everDialed: boolean;
   receipt: Json | null;
   /** The attempt's S43 trace once done (`end.trace`), for a follow-up that names `attempts_trace`. */
   trace: StackTraceDto | null;
-  readonly expiresAt: number;
+  expiresAt: number;
 }
 
 /**
  * The attempts this boot took, by `(entry, rid, n)`, for STREAM_TOTAL_SECONDS: check 4 (an attempt taken once) and the
- * follow-up's answer. Bounded by PEER_ATTEMPTS_MAX, the oldest dropped first.
+ * follow-up's answer.
+ *
+ * Safety invariants (DP2-13):
+ * 1. Live in-flight attempts (`registered` and `dialed`) are NEVER evicted on saturation; in-flight `dialed` attempts
+ *    are never swept while running. When all `#max` slots are live, `take()` returns `false` so the caller refuses the
+ *    new attempt before egress (503, `dialed: false`).
+ * 2. When `#max` is reached with completed (`done`) attempts, non-dialed `done` entries are reclaimed first. If an
+ *    unexpired dialed `done` entry must be reclaimed to admit new traffic, `#evictedDialedUntil` records its expiry so
+ *    any missing attempt queried before that deadline answers `{ state: "dialed", receipt: null, trace: null }`
+ *    ("dialed, unknown outcome") and NEVER `"unknown"` / `not_dialed`, preventing duplicate upstream execution.
  */
 export class PeerAttempts {
   readonly #entries = new Map<string, PeerAttempt>();
   readonly #ttlMs: number;
   readonly #max: number;
+  readonly #now: () => number;
+  /** High-water expiry timestamp of any unexpired dialed `done` attempt that was reclaimed under pressure. */
+  #evictedDialedUntil = 0;
 
-  constructor(ttlMs: number, max = PEER_ATTEMPTS_MAX) {
+  constructor(ttlMs: number, max = PEER_ATTEMPTS_MAX, now: () => number = Date.now) {
     this.#ttlMs = ttlMs;
     this.#max = max;
+    this.#now = now;
   }
 
   static key(envelope: Pick<PeerEnvelopeDto, "entry" | "rid" | "n">): string {
@@ -188,9 +203,21 @@ export class PeerAttempts {
 
   #sweep(now: number): void {
     for (const [key, entry] of this.#entries) {
-      if (entry.expiresAt > now) break;
-      this.#entries.delete(key);
+      // Never sweep an in-flight dialed attempt even if a long stream exceeds ttlMs.
+      if (entry.state === "dialed") continue;
+      if (entry.expiresAt <= now) this.#entries.delete(key);
     }
+    if (this.#evictedDialedUntil <= now) this.#evictedDialedUntil = 0;
+  }
+
+  /** Whether `#entries` cannot admit a new attempt without evicting a live (`registered`/`dialed`) entry. */
+  isSaturated(now: number): boolean {
+    this.#sweep(now);
+    if (this.#entries.size < this.#max) return false;
+    for (const entry of this.#entries.values()) {
+      if (entry.state === "done") return false;
+    }
+    return true;
   }
 
   has(key: string, now: number): boolean {
@@ -198,35 +225,65 @@ export class PeerAttempts {
     return this.#entries.has(key);
   }
 
-  /** The attempt starts: `registered` until the feed shows a vendor dialed. */
-  take(key: string, now: number): void {
+  /**
+   * Reserves an attempt slot (`registered` until the feed shows a vendor dialed).
+   * Returns `false` when all `#max` slots are occupied by live attempts (never evicts live entries).
+   */
+  take(key: string, now: number): boolean {
     this.#sweep(now);
-    this.#entries.set(key, { state: "registered", receipt: null, trace: null, expiresAt: now + this.#ttlMs });
-    while (this.#entries.size > this.#max) {
-      const oldest = this.#entries.keys().next();
-      if (oldest.done === true) break;
-      this.#entries.delete(oldest.value);
+    if (this.#entries.has(key)) return false;
+    if (this.#entries.size >= this.#max) {
+      // Reclaim oldest completed non-dialed entry first; fall back to oldest completed dialed entry while raising
+      // `#evictedDialedUntil` so follow-up never misclassifies an evicted dialed attempt as `unknown` / `not_dialed`.
+      let victimKey: string | null = null;
+      let victimEntry: PeerAttempt | null = null;
+      for (const [k, entry] of this.#entries) {
+        if (entry.state !== "done") continue;
+        if (!entry.everDialed) {
+          victimKey = k;
+          victimEntry = entry;
+          break;
+        }
+        if (victimKey === null) {
+          victimKey = k;
+          victimEntry = entry;
+        }
+      }
+      if (victimKey === null || victimEntry === null) return false;
+      if (victimEntry.everDialed && victimEntry.expiresAt > this.#evictedDialedUntil) {
+        this.#evictedDialedUntil = victimEntry.expiresAt;
+      }
+      this.#entries.delete(victimKey);
     }
+    this.#entries.set(key, { state: "registered", everDialed: false, receipt: null, trace: null, expiresAt: now + this.#ttlMs });
+    return true;
   }
 
   dialed(key: string): void {
     const entry = this.#entries.get(key);
-    if (entry !== undefined && entry.state === "registered") entry.state = "dialed";
+    if (entry !== undefined && entry.state === "registered") {
+      entry.state = "dialed";
+      entry.everDialed = true;
+    }
   }
 
   /** The attempt ended; its inner receipt, when it made one, and its trace. */
-  done(key: string, receipt: Json | null, trace: StackTraceDto | null = null): void {
+  done(key: string, receipt: Json | null, trace: StackTraceDto | null = null, now: number = this.#now()): void {
     const entry = this.#entries.get(key);
     if (entry === undefined) return;
     entry.state = "done";
     entry.receipt = receipt;
     entry.trace = trace;
+    entry.expiresAt = Math.max(entry.expiresAt, now + this.#ttlMs);
   }
 
   answer(key: string, now: number): { readonly state: PeerAttemptState; readonly receipt: Json | null; readonly trace: StackTraceDto | null } {
     this.#sweep(now);
     const entry = this.#entries.get(key);
-    if (entry === undefined) return { state: "unknown", receipt: null, trace: null };
+    if (entry === undefined) {
+      if (now < this.#evictedDialedUntil) return { state: "dialed", receipt: null, trace: null };
+      return { state: "unknown", receipt: null, trace: null };
+    }
     return entry.state === "done" ? { state: "done", receipt: entry.receipt, trace: entry.trace } : { state: entry.state, receipt: null, trace: null };
   }
 }
@@ -259,23 +316,68 @@ export interface PeerStateOptions {
   readonly now: () => number;
   /** STREAM_TOTAL_SECONDS in ms: how long an attempt's facts are kept. */
   readonly attemptsMs: number;
-  /** The challenge nonce source; random by default. */
+  /** The challenge nonce source; when omitted, stateless HMAC-SHA256 challenges are minted per boot. */
   readonly nonce?: () => string;
+  /** Maximum attempts held in PeerAttempts (default PEER_ATTEMPTS_MAX); injectable for tests. */
+  readonly maxAttempts?: number;
+  /** Maximum unexpired envelope nonces remembered (default PEER_NONCES_MAX); injectable for tests. */
+  readonly maxNonces?: number;
 }
 
-export type PeerCheck = { readonly ok: true; readonly envelope: PeerEnvelopeDto } | { readonly ok: false; readonly code: PeerRefusalCode };
+export type PeerCheck =
+  | { readonly ok: true; readonly envelope: PeerEnvelopeDto }
+  | { readonly ok: false; readonly code: PeerRefusalCode | "peer_overloaded" };
+
+const CHALLENGE_DOMAIN_ENCODER = new TextEncoder();
+
+/** Synchronous RFC 2104 HMAC-SHA256 using `@gray/attest`'s SHA-256 primitive (32-byte key). */
+function hmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array {
+  const ipad = new Uint8Array(64 + message.length);
+  const opad = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i += 1) {
+    const k = i < key.length ? key[i]! : 0;
+    ipad[i] = k ^ 0x36;
+    opad[i] = k ^ 0x5c;
+  }
+  ipad.set(message, 64);
+  opad.set(lowerHexBytes(sha256BareHex(ipad))!, 64);
+  return lowerHexBytes(sha256BareHex(opad))!;
+}
+
+function challengeMacInput(keysetDigest: string, payload16: Uint8Array): Uint8Array {
+  const prefix = CHALLENGE_DOMAIN_ENCODER.encode(`gray-peer-challenge/v1\n${keysetDigest}\n`);
+  const out = new Uint8Array(prefix.length + payload16.length);
+  out.set(prefix);
+  out.set(payload16, prefix.length);
+  return out;
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
+}
 
 /** The stack VM's peer state: one per boot. */
 export class PeerState {
   readonly attempts: PeerAttempts;
   readonly #options: PeerStateOptions;
-  readonly #challenges = new Map<string, number>();
+  readonly #challengeSecret = crypto.getRandomValues(new Uint8Array(32));
+  /** Used ONLY when a test injects a deterministic `options.nonce` seam (recorded-quote fixtures). */
+  readonly #injectedChallenges = new Map<string, number>();
+  /** Successfully consumed challenge nonces (bounded by PEER_CHALLENGE_MS expiry) to guarantee one-time use. */
+  readonly #usedChallenges = new Map<string, number>();
+  /** Currently verifying challenge nonces to block concurrent replay of the same nonce. */
+  readonly #inFlightChallenges = new Set<string>();
   readonly #entries = new Map<string, PeerEntry>();
   readonly #nonces = new Map<string, number>();
+  readonly #noncesMax: number;
 
   constructor(options: PeerStateOptions) {
     this.#options = options;
-    this.attempts = new PeerAttempts(options.attemptsMs);
+    this.#noncesMax = options.maxNonces ?? PEER_NONCES_MAX;
+    this.attempts = new PeerAttempts(options.attemptsMs, options.maxAttempts ?? PEER_ATTEMPTS_MAX, options.now);
   }
 
   /** How many entries are in the table now (lapsed ones dropped). */
@@ -285,18 +387,45 @@ export class PeerState {
     return this.#entries.size;
   }
 
-  /** `GET /v1/peer/challenge`: a fresh nonce, answerable once within PEER_CHALLENGE_MS. */
+  /**
+   * `GET /v1/peer/challenge`: mints a stateless HMAC-SHA256 challenge nonce (64 lower hex, 32 bytes:
+   * 8-byte big-endian issued_ms || 8-byte random || 16-byte HMAC tag). Allocates zero server state so
+   * unauthenticated GET floods cannot evict an entry's challenge (DP2-11b).
+   */
   challenge(): string {
     const now = this.#options.now();
-    for (const [nonce, until] of this.#challenges) if (until <= now) this.#challenges.delete(nonce);
-    const nonce = (this.#options.nonce ?? newPeerNonce)();
-    this.#challenges.set(nonce, now + PEER_CHALLENGE_MS);
-    while (this.#challenges.size > PEER_CHALLENGES_MAX) {
-      const oldest = this.#challenges.keys().next();
-      if (oldest.done === true) break;
-      this.#challenges.delete(oldest.value);
+    if (this.#options.nonce !== undefined) {
+      for (const [nonce, until] of this.#injectedChallenges) if (until <= now) this.#injectedChallenges.delete(nonce);
+      const nonce = this.#options.nonce();
+      this.#injectedChallenges.set(nonce, now + PEER_CHALLENGE_MS);
+      while (this.#injectedChallenges.size > PEER_CHALLENGES_MAX) {
+        const oldest = this.#injectedChallenges.keys().next();
+        if (oldest.done === true) break;
+        this.#injectedChallenges.delete(oldest.value);
+      }
+      return nonce;
     }
-    return nonce;
+    const out = new Uint8Array(32);
+    const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    view.setBigUint64(0, BigInt(Math.max(0, Math.trunc(now))), false);
+    crypto.getRandomValues(out.subarray(8, 16));
+    const tag = hmacSha256(this.#challengeSecret, challengeMacInput(this.#options.keysetDigest, out.subarray(0, 16)));
+    out.set(tag.subarray(0, 16), 16);
+    return bytesToLowerHex(out);
+  }
+
+  /** Verifies a stateless HMAC challenge nonce and returns its expiry timestamp, or null when invalid/expired. */
+  #verifyStatelessChallenge(nonce: string, now: number): number | null {
+    const raw = lowerHexBytes(nonce);
+    if (raw === null || raw.length !== 32) return null;
+    const expectedTag = hmacSha256(this.#challengeSecret, challengeMacInput(this.#options.keysetDigest, raw.subarray(0, 16))).subarray(0, 16);
+    if (!constantTimeEqual(raw.subarray(16, 32), expectedTag)) return null;
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const issuedAtMs = Number(view.getBigUint64(0, false));
+    if (!Number.isSafeInteger(issuedAtMs) || issuedAtMs > now) return null;
+    const until = issuedAtMs + PEER_CHALLENGE_MS;
+    if (until <= now) return null;
+    return until;
   }
 
   /**
@@ -306,11 +435,32 @@ export class PeerState {
    */
   async hello(nonce: unknown, report: Json): Promise<{ readonly ok: true; readonly entry: string; readonly notAfterMs: number } | { readonly ok: false; readonly code: PeerHelloRefusal }> {
     if (!isValidNonce(nonce)) return { ok: false, code: "peer_malformed" };
-    const until = this.#challenges.get(nonce);
-    this.#challenges.delete(nonce);
-    if (until === undefined || until <= this.#options.now()) return { ok: false, code: "peer_challenge_unknown" };
-    const verdict = await this.#options.verify(report, nonce);
+    const now = this.#options.now();
+    for (const [seen, until] of this.#usedChallenges) if (until <= now) this.#usedChallenges.delete(seen);
+    if (this.#usedChallenges.has(nonce) || this.#inFlightChallenges.has(nonce)) {
+      return { ok: false, code: "peer_challenge_unknown" };
+    }
+    let until: number | null;
+    if (this.#options.nonce !== undefined) {
+      const held = this.#injectedChallenges.get(nonce);
+      this.#injectedChallenges.delete(nonce);
+      until = held !== undefined && held > now ? held : null;
+    } else {
+      until = this.#verifyStatelessChallenge(nonce, now);
+    }
+    if (until === null) return { ok: false, code: "peer_challenge_unknown" };
+
+    this.#inFlightChallenges.add(nonce);
+    let verdict: HelloVerdict;
+    try {
+      verdict = await this.#options.verify(report, nonce);
+    } finally {
+      this.#inFlightChallenges.delete(nonce);
+    }
     if (!verdict.ok) return { ok: false, code: verdict.code };
+    // Record only verified hellos as consumed so unauthenticated callers sending forged reports cannot fill `#usedChallenges`.
+    if (this.#usedChallenges.has(nonce)) return { ok: false, code: "peer_challenge_unknown" };
+    this.#usedChallenges.set(nonce, until);
     this.#entries.delete(verdict.entry);
     this.#entries.set(verdict.entry, { publicKey: verdict.publicKey, notAfterMs: verdict.notAfterMs });
     while (this.#entries.size > PEER_ENTRIES_MAX) {
@@ -346,8 +496,14 @@ export class PeerState {
     const envelope = signed.envelope;
     if (envelope.aud !== this.#options.keysetDigest) return { ok: false, code: "peer_audience" };
     const issued = Number(envelope.issued_ms);
-    if (Math.abs(issued - now) > PEER_ISSUED_SKEW_MS || !this.#freshNonce(envelope.nonce, now)) return { ok: false, code: "peer_replayed" };
-    if (use === "request" && this.attempts.has(PeerAttempts.key(envelope), now)) return { ok: false, code: "peer_replayed" };
+    if (Math.abs(issued - now) > PEER_ISSUED_SKEW_MS) return { ok: false, code: "peer_replayed" };
+    if (use === "request") {
+      if (this.attempts.has(PeerAttempts.key(envelope), now)) return { ok: false, code: "peer_replayed" };
+      if (this.attempts.isSaturated(now)) return { ok: false, code: "peer_overloaded" };
+    }
+    const fresh = this.#freshNonce(envelope.nonce, now);
+    if (fresh === "replayed") return { ok: false, code: "peer_replayed" };
+    if (fresh === "overloaded") return { ok: false, code: "peer_overloaded" };
     return { ok: true, envelope };
   }
 
@@ -355,13 +511,16 @@ export class PeerState {
    * A debug hop's envelope (docs/design/relay-debug-sharing.md §4): checks 1 to 3 as for the follow-up, under the debug
    * domain line (`@gray/lane-wire` `peer-debug.ts`). The envelope names no body; a hop asked twice answers the first share.
    */
-  async checkDebug(header: string | null): Promise<{ readonly ok: true; readonly envelope: PeerDebugEnvelopeDto } | { readonly ok: false; readonly code: "peer_malformed" | "peer_unknown" | "peer_audience" | "peer_replayed" }> {
+  async checkDebug(header: string | null): Promise<{ readonly ok: true; readonly envelope: PeerDebugEnvelopeDto } | { readonly ok: false; readonly code: "peer_malformed" | "peer_unknown" | "peer_audience" | "peer_replayed" | "peer_overloaded" }> {
     const now = this.#options.now();
     const signed = await checkPeerDebugEnvelope(header, (entry) => this.#keyFor(entry));
     if (!signed.ok) return signed;
     const envelope = signed.envelope;
     if (envelope.aud !== this.#options.keysetDigest) return { ok: false, code: "peer_audience" };
-    if (Math.abs(Number(envelope.issued_ms) - now) > PEER_ISSUED_SKEW_MS || !this.#freshNonce(envelope.nonce, now)) return { ok: false, code: "peer_replayed" };
+    if (Math.abs(Number(envelope.issued_ms) - now) > PEER_ISSUED_SKEW_MS) return { ok: false, code: "peer_replayed" };
+    const fresh = this.#freshNonce(envelope.nonce, now);
+    if (fresh === "replayed") return { ok: false, code: "peer_replayed" };
+    if (fresh === "overloaded") return { ok: false, code: "peer_overloaded" };
     return { ok: true, envelope };
   }
 
@@ -372,21 +531,18 @@ export class PeerState {
 
   /**
    * Whether `nonce` is unseen within the issued window, remembering it: kept for twice the window, the longest an
-   * envelope that carries it can be accepted, as the bridge keeps its own (`BridgeReplayWindow`).
+   * envelope that carries it can be accepted, as the bridge keeps its own (`BridgeReplayWindow`). Never evicts an
+   * unexpired nonce at capacity: returns `"overloaded"` instead so the caller refuses fail-closed (DP2-13).
    */
-  #freshNonce(nonce: string, now: number): boolean {
+  #freshNonce(nonce: string, now: number): "ok" | "replayed" | "overloaded" {
     for (const [seen, until] of this.#nonces) {
       if (until > now) break;
       this.#nonces.delete(seen);
     }
-    if (this.#nonces.has(nonce)) return false;
+    if (this.#nonces.has(nonce)) return "replayed";
+    if (this.#nonces.size >= this.#noncesMax) return "overloaded";
     this.#nonces.set(nonce, now + 2 * PEER_ISSUED_SKEW_MS + 1);
-    while (this.#nonces.size > PEER_NONCES_MAX) {
-      const oldest = this.#nonces.keys().next();
-      if (oldest.done === true) break;
-      this.#nonces.delete(oldest.value);
-    }
-    return true;
+    return "ok";
   }
 }
 

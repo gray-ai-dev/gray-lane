@@ -114,6 +114,11 @@ export function peerRefusal(code: PeerRefusalCode): Response {
   return new Response(encodePeerRefusal(code), { status: PEER_REFUSAL_STATUS[code], headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
 
+/** Fail-closed capacity refusal before any frame (503, `dialed: false`) when live attempts or nonce window is saturated. */
+export function peerOverloaded(): Response {
+  return new Response(JSON.stringify({ code: "peer_overloaded", dialed: false }), { status: 503, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+}
+
 export interface BackendInput {
   readonly request: Request;
   readonly protocol: LaneProtocol;
@@ -160,7 +165,7 @@ export function serveBackend(input: BackendInput): Response {
   const route = config === null ? null : backendRouteOf(config, envelope, input.protocol);
   if (config !== null && route === null) return peerRefusal("route_unconfigured");
   const key = PeerAttempts.key(envelope);
-  input.peer.attempts.take(key, input.clock());
+  if (!input.peer.attempts.take(key, input.clock())) return peerOverloaded();
   const hop = new HopStream(input.timers, input.clock, input.cfg.streamClientStallMs);
   const run = new BackendRun(input, route, key, hop);
   input.waitUntil(run.run());

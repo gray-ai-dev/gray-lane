@@ -101,6 +101,10 @@ export const PEER_CONTROL_MAX_BYTES = 64 * 1024;
 export const PEER_ERROR_BODY_MAX_BYTES = 64 * 1024;
 /** Strict byte cap for unread SSE bytes buffered inside `HopReader` before a frame boundary arrives. */
 export const PEER_HOP_BUFFER_MAX_BYTES = 1024 * 1024;
+/** Maximum consecutive ignored/comment SSE frames (`:\n\n`) `HopReader` skips between real peer frames. */
+export const PEER_HOP_MAX_EMPTY_FRAMES = 256;
+/** Maximum cumulative bytes of consecutive ignored/comment SSE frames `HopReader` skips between real peer frames. */
+export const PEER_HOP_MAX_EMPTY_BYTES = 64 * 1024;
 /** Strict byte cap when peeking a refusal body (`{error}` / `{code}`). */
 const PEER_REFUSAL_MAX_BYTES = 8 * 1024;
 
@@ -282,10 +286,28 @@ export class PeerRegistry implements LanePeerRegistry {
   /** Changes asked to be pushed (`pushPins` calls), and how many of them the last table egress took (204) covered. */
   #changes = 0;
   #pushedChanges = 0;
+  /** Monotonic fencing counter for peer maintenance jobs (`maintain`). */
+  #nextJobId = 0;
 
   constructor(deps: PeerRegistryDeps) {
     this.#deps = deps;
     this.#epoch = deps.clock();
+  }
+
+  /** Whether `jobId` is still the active fenced job of a peer still present in this registry. */
+  #isCurrentJob(peer: Peer, jobId: number | undefined): boolean {
+    if (jobId === undefined) return true;
+    return peer.workId === jobId && this.#peers.get(peer.key) === peer;
+  }
+
+  /** Detaches and aborts any active job on `peer` when it lapses or the peer is dropped. */
+  #abortJob(peer: Peer, reason: string): void {
+    const controller = peer.workAbort;
+    peer.work = null;
+    peer.workAbort = null;
+    if (controller !== null && !controller.signal.aborted) {
+      controller.abort(reason);
+    }
   }
 
   /** The peers held, in the snapshot's order. */
@@ -308,6 +330,7 @@ export class PeerRegistry implements LanePeerRegistry {
     for (const [key, peer] of this.#peers) {
       if (!peer.channel || keys.get(peer.target.relayId) === peer.target.relayKey) continue;
       this.#peers.delete(key);
+      this.#abortJob(peer, "peer_removed");
       dropped ||= peer.pin !== null;
     }
     if (dropped) void this.pushPins();
@@ -458,18 +481,27 @@ export class PeerRegistry implements LanePeerRegistry {
       }
       if (peer.work !== null) {
         this.#deps.log({ level: "warn", event: "lane_peer_work_lapsed", relay: peer.target.relayId, origin: peer.target.origin, status: peer.status });
-        peer.work = null;
+        this.#abortJob(peer, "peer_job_lapsed");
       }
       const job = this.#due(peer, now);
       if (job === null) continue;
-      const work: Promise<void> = job()
+      const jobId = ++this.#nextJobId;
+      const abort = new AbortController();
+      peer.workId = jobId;
+      peer.workAbort = abort;
+      const work: Promise<void> = job(jobId, abort.signal)
         .catch(() => undefined)
         .then(() => {
-          if (peer.work === work && peer.status === "attesting") this.#down(peer, "peer_attest_failed", this.#deps.clock());
+          if (this.#isCurrentJob(peer, jobId) && peer.work === work && peer.status === "attesting") {
+            this.#down(peer, "peer_attest_failed", this.#deps.clock(), jobId);
+          }
         })
         .finally(() => {
           // A job let go may still end later: the job after it is then the peer's.
-          if (peer.work === work) peer.work = null;
+          if (peer.work === work) {
+            peer.work = null;
+            if (peer.workAbort === abort) peer.workAbort = null;
+          }
         });
       peer.work = work;
       peer.workUntil = now + PEER_JOB_CALLS * this.#deps.timing.callMs;
@@ -478,30 +510,30 @@ export class PeerRegistry implements LanePeerRegistry {
     return Promise.all(runs).then(() => undefined);
   }
 
-  #due(peer: Peer, now: number): (() => Promise<void>) | null {
+  #due(peer: Peer, now: number): ((jobId: number, signal: AbortSignal) => Promise<void>) | null {
     switch (peer.status) {
       case "unverified":
-        return () => this.#attest(peer);
+        return (jobId, signal) => this.#attest(peer, jobId, signal);
       case "attesting":
         // No job of its own (`maintain` let it go): attested again.
-        return () => this.#attest(peer);
+        return (jobId, signal) => this.#attest(peer, jobId, signal);
       case "refused":
-        return now >= peer.retryAt ? () => this.#attest(peer) : null;
+        return now >= peer.retryAt ? (jobId, signal) => this.#attest(peer, jobId, signal) : null;
       case "down": {
         if (now < peer.retryAt) return null;
         // Back from its rest by the step it failed at: an attestation without a current pin, the hello without a
         // current one, else a probe of the pinned session.
         const pin = peer.pin;
-        if (pin === null || pin.notAfterMs - this.#deps.timing.renewMs <= now) return () => this.#attest(peer);
-        if (peer.helloUntil - this.#deps.timing.renewMs <= now) return () => this.#hello(peer).then(() => undefined);
-        return () => this.#probe(peer);
+        if (pin === null || pin.notAfterMs - this.#deps.timing.renewMs <= now) return (jobId, signal) => this.#attest(peer, jobId, signal);
+        if (peer.helloUntil - this.#deps.timing.renewMs <= now) return (jobId, signal) => this.#hello(peer, undefined, jobId, signal).then(() => undefined);
+        return (jobId, signal) => this.#probe(peer, jobId, signal);
       }
       case "pinned": {
         const pin = peer.pin!;
-        if (pin.notAfterMs - this.#deps.timing.renewMs <= now) return () => this.#attest(peer);
-        if (peer.helloUntil - this.#deps.timing.renewMs <= now) return () => this.#hello(peer).then(() => undefined);
+        if (pin.notAfterMs - this.#deps.timing.renewMs <= now) return (jobId, signal) => this.#attest(peer, jobId, signal);
+        if (peer.helloUntil - this.#deps.timing.renewMs <= now) return (jobId, signal) => this.#hello(peer, undefined, jobId, signal).then(() => undefined);
         const probeMs = peer.sealed === true ? this.#deps.timing.probeMs : Math.min(this.#deps.timing.probeMs, PEER_UNSEALED_PROBE_MS);
-        if (now - peer.probedAt >= probeMs) return () => this.#probe(peer);
+        if (now - peer.probedAt >= probeMs) return (jobId, signal) => this.#probe(peer, jobId, signal);
         return null;
       }
     }
@@ -557,7 +589,8 @@ export class PeerRegistry implements LanePeerRegistry {
     return this.#hello(peer, untilMs);
   }
 
-  #down(peer: Peer, code: string, now: number): void {
+  #down(peer: Peer, code: string, now: number, jobId?: number): void {
+    if (!this.#isCurrentJob(peer, jobId)) return;
     peer.backoffMs = peer.backoffMs === 0 ? this.#deps.timing.downMs : Math.min(this.#deps.timing.downMaxMs, peer.backoffMs * 2);
     peer.status = "down";
     peer.code = code;
@@ -577,7 +610,9 @@ export class PeerRegistry implements LanePeerRegistry {
     peer: Peer,
     code: string,
     options: { readonly restMs?: number; readonly receiptKeys?: readonly string[]; readonly verified?: boolean } = {},
+    jobId?: number,
   ): Promise<void> {
+    if (!this.#isCurrentJob(peer, jobId)) return;
     const hadPin = peer.pin !== null;
     const rest = options.restMs ?? this.#deps.timing.recheckMs;
     const channel = this.#channel;
@@ -587,6 +622,7 @@ export class PeerRegistry implements LanePeerRegistry {
       const alreadyVerified = options.verified === true || hadPin || channel.hasPinnedSession(relay, keyset);
       if (!alreadyVerified && channel.refuseVerified !== undefined && options.receiptKeys !== undefined && options.receiptKeys.length > 0) {
         const outcome = await channel.refuseVerified(relay, keyset, options.receiptKeys, options.restMs);
+        if (!this.#isCurrentJob(peer, jobId)) return;
         if (!outcome.banned) {
           peer.status = "unverified";
           peer.code = code;
@@ -609,6 +645,7 @@ export class PeerRegistry implements LanePeerRegistry {
       }
       if (!alreadyVerified && channel.closeUnverified !== undefined) {
         await channel.closeUnverified(relay, keyset);
+        if (!this.#isCurrentJob(peer, jobId)) return;
         peer.status = "unverified";
         peer.code = code;
         peer.pin = null;
@@ -619,6 +656,7 @@ export class PeerRegistry implements LanePeerRegistry {
         return;
       }
     }
+    if (!this.#isCurrentJob(peer, jobId)) return;
     peer.status = "refused";
     peer.code = code;
     peer.pin = null;
@@ -628,6 +666,7 @@ export class PeerRegistry implements LanePeerRegistry {
     this.#deps.log({ level: "error", event: "lane_peer_refused", relay, origin: peer.target.origin, code, retry_ms: rest });
     // A channel boot that failed its attestation (verified owner or minimal test channel): close its sessions and refuse it.
     if (peer.channel && channel !== null && keyset !== undefined) await channel.refused(relay, keyset, options.restMs);
+    if (!this.#isCurrentJob(peer, jobId)) return;
     if (hadPin) void this.pushPins();
   }
 
@@ -640,10 +679,18 @@ export class PeerRegistry implements LanePeerRegistry {
     void this.pushPins();
   }
 
-  /** One call through egress, bounded by `untilMs` (the timing's `callMs` from now by default) and `maxBytes`. */
-  async #call(url: string, init: RequestInit, untilMs?: number, maxBytes: number = PEER_CONTROL_MAX_BYTES): Promise<Response> {
+  /** One call through egress, bounded by `untilMs` (the timing's `callMs` from now by default), `maxBytes`, and optional job `parentSignal`. */
+  async #call(url: string, init: RequestInit, untilMs?: number, maxBytes: number = PEER_CONTROL_MAX_BYTES, parentSignal?: AbortSignal): Promise<Response> {
     const { timers, clock } = this.#deps;
     const controller = new AbortController();
+    const onParentAbort = () => controller.abort(parentSignal?.reason ?? "peer_job_aborted");
+    if (parentSignal !== undefined) {
+      if (parentSignal.aborted) {
+        onParentAbort();
+      } else {
+        parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
     const timer = timers.setTimeout(() => controller.abort("peer_call_timeout"), Math.max(0, (untilMs ?? clock() + this.#deps.timing.callMs) - clock()));
     try {
       const response = await this.#deps.egress(url, { ...init, signal: controller.signal });
@@ -653,6 +700,7 @@ export class PeerRegistry implements LanePeerRegistry {
       return new Response(response.status === 204 || response.status === 304 ? null : bytes, { status: response.status, headers: response.headers });
     } finally {
       timers.clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParentAbort);
     }
   }
 
@@ -662,7 +710,8 @@ export class PeerRegistry implements LanePeerRegistry {
    * VM's challenge. A verification that fails on the evidence refuses the peer; one that could not get the list or the
    * collateral, or a call that failed, leaves it down with its backoff.
    */
-  async #attest(peer: Peer): Promise<void> {
+  async #attest(peer: Peer, jobId: number, signal: AbortSignal): Promise<void> {
+    if (!this.#isCurrentJob(peer, jobId)) return;
     const { clock, verifier } = this.#deps;
     // A pin still current keeps serving while its renewal runs: only a peer with none is attesting.
     if (peer.status !== "pinned") peer.status = "attesting";
@@ -673,47 +722,55 @@ export class PeerRegistry implements LanePeerRegistry {
     // relay and keyset).
     const attestPath = `${peer.target.relayId}/${peer.target.keyset!}`;
     try {
-      const answer = await this.#call(`${PEER_EGRESS_ORIGIN}/peer/attest/${attestPath}/v1/aci/attestation?nonce=${nonce}`, { method: "GET" }, undefined, PEER_ATTESTATION_MAX_BYTES);
+      const answer = await this.#call(`${PEER_EGRESS_ORIGIN}/peer/attest/${attestPath}/v1/aci/attestation?nonce=${nonce}`, { method: "GET" }, undefined, PEER_ATTESTATION_MAX_BYTES, signal);
+      if (!this.#isCurrentJob(peer, jobId)) return;
       spki = answer.headers.get("x-gray-peer-spki");
       if (peer.channel && answer.headers.get("x-gray-peer-sent") !== null) {
         const code = await refusalCode(answer);
+        if (!this.#isCurrentJob(peer, jobId)) return;
         if (SESSION_CODES.has(code)) {
           // The sessions went before the attestation could ride one: nothing to judge; the next attach brings it back.
-          this.#down(peer, code, clock());
+          this.#down(peer, code, clock(), jobId);
           return;
         }
       }
       if (answer.status >= 400 && answer.status < 500 && answer.headers.get("x-gray-peer-sent") === null) {
         // The VM answered, and not as a lane does (section 5, row 22: a peer that is no Gray TEE): refused (unverified).
-        await this.#refuse(peer, `attestation_refused:status_${answer.status}`);
+        await this.#refuse(peer, `attestation_refused:status_${answer.status}`, {}, jobId);
         return;
       }
       if (answer.status !== 200 || spki === null) {
-        this.#down(peer, attestCode(answer), clock());
+        this.#down(peer, attestCode(answer), clock(), jobId);
         return;
       }
-      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await answer.arrayBuffer());
+      const rawBytes = await answer.arrayBuffer();
+      if (!this.#isCurrentJob(peer, jobId)) return;
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(rawBytes);
       try {
         report = parseSerde(text);
       } catch {
-        await this.#refuse(peer, "attestation_refused:not_a_report");
+        await this.#refuse(peer, "attestation_refused:not_a_report", {}, jobId);
         return;
       }
     } catch (error) {
+      if (!this.#isCurrentJob(peer, jobId) || signal.aborted) return;
       if (error instanceof PeerBodyTooLargeError) {
-        await this.#refuse(peer, "attestation_refused:body_too_large");
+        await this.#refuse(peer, "attestation_refused:body_too_large", {}, jobId);
         return;
       }
-      this.#down(peer, "peer_attest_failed", clock());
+      this.#down(peer, "peer_attest_failed", clock(), jobId);
       return;
     }
     let list: PeerReleaseList;
     try {
       await verifier.refresh?.();
+      if (!this.#isCurrentJob(peer, jobId)) return;
       list = await verifier.list();
+      if (!this.#isCurrentJob(peer, jobId)) return;
     } catch {
+      if (!this.#isCurrentJob(peer, jobId) || signal.aborted) return;
       // C11/F17: no list can be had now; the peer is tried again after its backoff, never pinned without one.
-      this.#down(peer, "peer_list_unavailable", clock());
+      this.#down(peer, "peer_list_unavailable", clock(), jobId);
       return;
     }
     const quote = verifier.quoteVerifier();
@@ -739,8 +796,9 @@ export class PeerRegistry implements LanePeerRegistry {
         quoteVerifier: quote.verifier,
       }),
     );
+    if (!this.#isCurrentJob(peer, jobId)) return;
     if (verified === null) {
-      this.#down(peer, "peer_list_unavailable", clock());
+      this.#down(peer, "peer_list_unavailable", clock(), jobId);
       return;
     }
     const v = verified.verification;
@@ -748,7 +806,7 @@ export class PeerRegistry implements LanePeerRegistry {
     const phaseOk = facts !== null && (facts.phase === "sealed" || facts.phase === "empty_slot");
     if (!verified.ok || v === null || v.keysetDigest === null || v.keyset === null || v.composeHash === null || v.osImageHash === null || facts === null || !phaseOk || verified.listCurrentUntil === null) {
       if (quote.unavailable()) {
-        this.#down(peer, "peer_collateral_unavailable", clock());
+        this.#down(peer, "peer_collateral_unavailable", clock(), jobId);
         return;
       }
       const failed = verified.checks.find((check) => check.status === "fail");
@@ -758,10 +816,15 @@ export class PeerRegistry implements LanePeerRegistry {
       const bindsClaimedKeyset = peer.channel && v !== null && v.keyset !== null && v.keysetDigest === `sha256:${peer.target.keyset!}`;
       const listOnly = onlyListMiss(verified.checks) && (!peer.channel || bindsClaimedKeyset);
       const receiptKeys = bindsClaimedKeyset ? v.keyset.receipt_signing_keys.filter((key) => key.algo === "ed25519").map((key) => key.public_key) : undefined;
-      await this.#refuse(peer, `attestation_refused:${failed?.id ?? "unknown"}`, {
-        ...(listOnly ? { restMs: LIST_REREAD_MS } : {}),
-        ...(receiptKeys !== undefined ? { receiptKeys } : {}),
-      });
+      await this.#refuse(
+        peer,
+        `attestation_refused:${failed?.id ?? "unknown"}`,
+        {
+          ...(listOnly ? { restMs: LIST_REREAD_MS } : {}),
+          ...(receiptKeys !== undefined ? { receiptKeys } : {}),
+        },
+        jobId,
+      );
       return;
     }
     // The empty slot's identity is held to the relay's key here: @gray/lane-verify checks only its relay id there (it has
@@ -771,12 +834,12 @@ export class PeerRegistry implements LanePeerRegistry {
         peer.channel && v.keysetDigest === `sha256:${peer.target.keyset!}`
           ? v.keyset.receipt_signing_keys.filter((key) => key.algo === "ed25519").map((key) => key.public_key)
           : undefined;
-      await this.#refuse(peer, "attestation_refused:relay_key_pin", ...(receiptKeys !== undefined ? [{ receiptKeys }] : []));
+      await this.#refuse(peer, "attestation_refused:relay_key_pin", receiptKeys !== undefined ? { receiptKeys } : {}, jobId);
       return;
     }
     if (peer.channel && v.keysetDigest !== `sha256:${peer.target.keyset!}`) {
       // The session claimed one boot and the report binds another: a liar, whatever the report is (section 3.5).
-      await this.#refuse(peer, "attestation_refused:keyset_mismatch");
+      await this.#refuse(peer, "attestation_refused:keyset_mismatch", {}, jobId);
       return;
     }
     const notAfterMs = Math.min(Number(v.keyset.not_after) * 1000, Number(verified.listCurrentUntil) * 1000, clock() + PEER_PIN_MAX_MS);
@@ -806,13 +869,16 @@ export class PeerRegistry implements LanePeerRegistry {
     // egress may dial them for content: the hello below rides a promoted session (O5).
     if (peer.channel && this.#channel !== null) {
       await this.#channel.pinned(peer.target.relayId, peer.target.keyset!, { receiptKeys: v.keyset.receipt_signing_keys.filter((key) => key.algo === "ed25519").map((key) => key.public_key), notAfterMs });
+      if (!this.#isCurrentJob(peer, jobId)) return;
     }
     // The pin goes to egress in a push of this job's own, never by waiting on a background push: that one may belong to
     // a fetch whose context has ended and never settle, and the boot would stay unpinned behind it (tee peer e2e D3,
     // 2026-11-06). A push that fails leaves the change for the next maintenance; the hello below then fails and rests.
     this.#changes += 1;
     await this.#pushTable();
-    if (peer.helloUntil - this.#deps.timing.renewMs <= clock() && !(await this.#hello(peer))) return;
+    if (!this.#isCurrentJob(peer, jobId)) return;
+    if (peer.helloUntil - this.#deps.timing.renewMs <= clock() && !(await this.#hello(peer, undefined, jobId, signal))) return;
+    if (!this.#isCurrentJob(peer, jobId)) return;
     peer.status = "pinned";
     peer.code = null;
     peer.backoffMs = 0;
@@ -824,24 +890,32 @@ export class PeerRegistry implements LanePeerRegistry {
    * with this entry's report for that nonce. A refusal refuses the peer (rechecked later); `peer_hello_unavailable` and
    * a failed call leave it down with its backoff ("hello again later").
    */
-  async #hello(peer: Peer, untilMs?: number): Promise<boolean> {
+  async #hello(peer: Peer, untilMs?: number, jobId?: number, signal?: AbortSignal): Promise<boolean> {
+    if (!this.#isCurrentJob(peer, jobId)) return false;
     const { clock } = this.#deps;
     const pin = peer.pin;
     if (pin === null) return false;
     const base = `${PEER_EGRESS_ORIGIN}/peer/${pin.digest}`;
     try {
-      const challenge = await this.#call(`${base}/v1/peer/challenge`, { method: "GET" }, untilMs);
-      if (challenge.status !== 200) return this.#helloFailed(peer, challenge);
-      const nonce = (parseSerde(await challenge.text()) as { readonly nonce?: unknown }).nonce;
-      if (typeof nonce !== "string") return this.#helloFailed(peer, null);
+      const challenge = await this.#call(`${base}/v1/peer/challenge`, { method: "GET" }, untilMs, PEER_CONTROL_MAX_BYTES, signal);
+      if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return false;
+      if (challenge.status !== 200) return this.#helloFailed(peer, challenge, jobId);
+      const challengeText = await challenge.text();
+      if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return false;
+      const nonce = (parseSerde(challengeText) as { readonly nonce?: unknown }).nonce;
+      if (typeof nonce !== "string") return this.#helloFailed(peer, null, jobId);
       const report = await this.#deps.selfReport(nonce);
+      if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return false;
       // The report is this boot's own document text (`attestationFor`'s `json`), set in the body as it is.
       const body = `{"nonce":${toJsonString(nonce)},"report":${report}}`;
-      const answer = await this.#call(`${base}/v1/peer/hello`, { method: "POST", headers: { "content-type": "application/json" }, body }, untilMs);
-      if (answer.status !== 200) return this.#helloFailed(peer, answer);
-      const accepted = parseSerde(await answer.text()) as { readonly not_after_ms?: unknown };
+      const answer = await this.#call(`${base}/v1/peer/hello`, { method: "POST", headers: { "content-type": "application/json" }, body }, untilMs, PEER_CONTROL_MAX_BYTES, signal);
+      if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return false;
+      if (answer.status !== 200) return this.#helloFailed(peer, answer, jobId);
+      const answerText = await answer.text();
+      if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return false;
+      const accepted = parseSerde(answerText) as { readonly not_after_ms?: unknown };
       const until = typeof accepted.not_after_ms === "bigint" ? Number(accepted.not_after_ms) : typeof accepted.not_after_ms === "number" ? accepted.not_after_ms : null;
-      if (until === null || !Number.isSafeInteger(until)) return this.#helloFailed(peer, null);
+      if (until === null || !Number.isSafeInteger(until)) return this.#helloFailed(peer, null, jobId);
       peer.helloUntil = Math.min(until, pin.notAfterMs);
       if (peer.status === "pinned" || peer.status === "down") {
         peer.status = "pinned";
@@ -849,15 +923,18 @@ export class PeerRegistry implements LanePeerRegistry {
       }
       return true;
     } catch {
-      this.#down(peer, "peer_hello_failed", clock());
+      if (!this.#isCurrentJob(peer, jobId) || signal?.aborted === true || peer.pin !== pin) return false;
+      this.#down(peer, "peer_hello_failed", clock(), jobId);
       return false;
     }
   }
 
-  async #helloFailed(peer: Peer, answer: Response | null): Promise<false> {
+  async #helloFailed(peer: Peer, answer: Response | null, jobId?: number): Promise<false> {
+    if (!this.#isCurrentJob(peer, jobId)) return false;
     const code = answer === null ? "peer_hello_invalid" : await refusalCode(answer);
-    if (code === "peer_hello_refused") await this.#refuse(peer, code, { verified: true });
-    else this.#down(peer, code, this.#deps.clock());
+    if (!this.#isCurrentJob(peer, jobId)) return false;
+    if (code === "peer_hello_refused") await this.#refuse(peer, code, { verified: true }, jobId);
+    else this.#down(peer, code, this.#deps.clock(), jobId);
     return false;
   }
 
@@ -865,19 +942,24 @@ export class PeerRegistry implements LanePeerRegistry {
    * `GET /peer/<digest>/healthz?relay=<relay>` on the pinned session: a reboot is found as `peer_pin_mismatch` before a
    * request finds it, and the answer's `relay.sealed_version` says whether the boot holds the relay's credentials.
    */
-  async #probe(peer: Peer): Promise<void> {
+  async #probe(peer: Peer, jobId: number, signal: AbortSignal): Promise<void> {
+    if (!this.#isCurrentJob(peer, jobId)) return;
     const pin = peer.pin;
     if (pin === null) return;
     peer.probedAt = this.#deps.clock();
     let answer: Response;
     try {
-      answer = await this.#call(`${PEER_EGRESS_ORIGIN}/peer/${pin.digest}/healthz?relay=${encodeURIComponent(peer.target.relayId)}`, { method: "GET" });
+      answer = await this.#call(`${PEER_EGRESS_ORIGIN}/peer/${pin.digest}/healthz?relay=${encodeURIComponent(peer.target.relayId)}`, { method: "GET" }, undefined, PEER_CONTROL_MAX_BYTES, signal);
     } catch {
+      if (!this.#isCurrentJob(peer, jobId) || signal.aborted || peer.pin !== pin) return;
       this.failed(peer, "peer_probe_failed");
       return;
     }
+    if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return;
     if (answer.status === 200) {
-      peer.sealed = await sealedOf(answer, peer.target.relayId);
+      const sealed = await sealedOf(answer, peer.target.relayId);
+      if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return;
+      peer.sealed = sealed;
       peer.unsent = 0;
       if (peer.status === "down") {
         peer.status = "pinned";
@@ -886,7 +968,9 @@ export class PeerRegistry implements LanePeerRegistry {
       return;
     }
     const sent = answer.headers.get("x-gray-peer-sent");
-    this.failed(peer, sent === null ? "peer_probe_failed" : await refusalCode(answer));
+    const code = sent === null ? "peer_probe_failed" : await refusalCode(answer);
+    if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return;
+    this.failed(peer, code);
   }
 
   /**
@@ -1623,25 +1707,39 @@ function joined(chunks: readonly Uint8Array[]): Uint8Array {
   return out;
 }
 
-/** The hop's frames, read as they come (`@gray/protocol` SseFrames and SseDecoder); the hop's comments are skipped. */
+/** The hop's frames, read as they come (`@gray/protocol` SseFrames and SseDecoder); bounded ignored/comment frames are skipped. */
 class HopReader {
   readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
   readonly #frames = new SseFrames();
   readonly #decoder = new SseDecoder();
   readonly #queue: PeerFrame[] = [];
+  #emptyFrames = 0;
+  #emptyBytes = 0;
   #done = false;
 
   constructor(body: ReadableStream<Uint8Array>) {
     this.#reader = body.getReader();
   }
 
-  /** The next frame, or `eof`; throws when the hop broke or sent what is not the wire (`parsePeerFrame`). */
+  /** The next frame, or `eof`; throws when the hop broke, exceeded ignored-frame caps, or sent what is not the wire (`parsePeerFrame`). */
   async next(): Promise<PeerFrame | "eof"> {
     for (;;) {
       const queued = this.#queue.shift();
       if (queued !== undefined) return queued;
       for (let frame = this.#frames.nextFrame(); frame !== undefined; frame = this.#frames.nextFrame()) {
-        for (const event of this.#decoder.pushFrame(frame)) this.#queue.push(parsePeerFrame(event.event, event.data));
+        const events = this.#decoder.pushFrame(frame);
+        if (events.length === 0) {
+          this.#emptyFrames += 1;
+          this.#emptyBytes += frame.byteLength;
+          if (this.#emptyFrames > PEER_HOP_MAX_EMPTY_FRAMES || this.#emptyBytes > PEER_HOP_MAX_EMPTY_BYTES) {
+            this.cancel();
+            throw new Error(`peer hop exceeded ignored frame budget (${this.#emptyFrames} frames, ${this.#emptyBytes} bytes)`);
+          }
+          continue;
+        }
+        this.#emptyFrames = 0;
+        this.#emptyBytes = 0;
+        for (const event of events) this.#queue.push(parsePeerFrame(event.event, event.data));
       }
       if (this.#queue.length > 0) continue;
       if (this.#done) return "eof";

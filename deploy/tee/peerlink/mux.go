@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,16 +17,19 @@ import (
 
 // The headers of the attach and of the unix socket's routes (README "Interface").
 const (
-	headerRelay   = "X-Gray-Peer-Relay"
-	headerKeyset  = "X-Gray-Peer-Keyset"
-	headerSession = "X-Gray-Peer-Session"
-	headerState   = "X-Gray-Peer-State"
-	headerIssued  = "X-Gray-Peer-Issued"
-	headerAttach  = "X-Gray-Peer-Attach"
-	headerMode    = "X-Gray-Peer-Mode"
-	headerError   = "X-Gray-Peer-Error"
-	headerSPKI    = "X-Gray-Peer-Spki"
-	headerAddr    = "X-Gray-Peer-Addr"
+	headerRelay        = "X-Gray-Peer-Relay"
+	headerKeyset       = "X-Gray-Peer-Keyset"
+	headerSession      = "X-Gray-Peer-Session"
+	headerState        = "X-Gray-Peer-State"
+	headerCosigned     = "X-Gray-Peer-Cosigned"
+	headerIssued       = "X-Gray-Peer-Issued"
+	headerAttach       = "X-Gray-Peer-Attach"
+	headerAttachBridge = "X-Gray-Peer-Attach-Bridge"
+	headerMode         = "X-Gray-Peer-Mode"
+	headerError        = "X-Gray-Peer-Error"
+	headerSPKI         = "X-Gray-Peer-Spki"
+	headerAddr         = "X-Gray-Peer-Addr"
+	headerTunnelPool   = "X-Gray-Peer-Tunnel-Pool"
 )
 
 // The closed codes peerlink answers with (§3.5, §3.7, §5).
@@ -214,13 +218,41 @@ func validEntryName(host string) bool {
 	return strings.Trim(labels[len(labels)-1], "0123456789") != ""
 }
 
+type tunnelPool string
+
+const (
+	tunnelPoolShared        tunnelPool = "shared"
+	tunnelPoolPublic        tunnelPool = "public"
+	tunnelPoolAuthenticated tunnelPool = "authenticated"
+)
+
+// parseTunnelPool reads the internal X-Gray-Peer-Tunnel-Pool header set by the entry lane.
+// An absent header defaults to tunnelPoolShared (all 16 slots per relay public, backward-compatible).
+func parseTunnelPool(h http.Header) (tunnelPool, bool) {
+	values := h.Values(headerTunnelPool)
+	if len(values) == 0 {
+		return tunnelPoolShared, true
+	}
+	if len(values) != 1 {
+		return "", false
+	}
+	switch tunnelPool(values[0]) {
+	case tunnelPoolShared, tunnelPoolPublic, tunnelPoolAuthenticated:
+		return tunnelPool(values[0]), true
+	default:
+		return "", false
+	}
+}
+
 // attachHeader is what the entry's lane forwards with an attach (README "Interface").
 type attachHeader struct {
 	relay, keyset, session string
 	pinned                 bool
+	cosigned               bool
+	issuedMS               int64
 }
 
-// parseAttach reads an attach's headers. Each must appear exactly once.
+// parseAttach reads an attach's headers. Required headers must appear exactly once.
 func parseAttach(h http.Header) (attachHeader, bool) {
 	one := func(name string) (string, bool) {
 		values := h.Values(name)
@@ -237,5 +269,30 @@ func parseAttach(h http.Header) (attachHeader, bool) {
 		(state != "pinned" && state != "unverified") {
 		return attachHeader{}, false
 	}
-	return attachHeader{relay: relay, keyset: keyset, session: session, pinned: state == "pinned"}, true
+	cosigned := false
+	if cv := h.Values(headerCosigned); len(cv) > 0 {
+		if len(cv) != 1 || (cv[0] != "0" && cv[0] != "1") {
+			return attachHeader{}, false
+		}
+		cosigned = cv[0] == "1"
+	}
+	var issuedMS int64
+	if iv := h.Values(headerIssued); len(iv) > 0 {
+		if len(iv) != 1 || len(iv[0]) == 0 || len(iv[0]) > 15 {
+			return attachHeader{}, false
+		}
+		n, err := strconv.ParseInt(iv[0], 10, 64)
+		if err != nil || n <= 0 {
+			return attachHeader{}, false
+		}
+		issuedMS = n
+	}
+	return attachHeader{
+		relay:    relay,
+		keyset:   keyset,
+		session:  session,
+		pinned:   state == "pinned",
+		cosigned: cosigned,
+		issuedMS: issuedMS,
+	}, true
 }

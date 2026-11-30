@@ -41,9 +41,10 @@ const (
 )
 
 type attachToken struct {
-	Session   string `json:"session"`
-	IssuedMS  int64  `json:"issued_ms"`
-	Signature string `json:"signature"`
+	Session         string `json:"session"`
+	IssuedMS        int64  `json:"issued_ms"`
+	Signature       string `json:"signature"`
+	BridgeSignature string `json:"bridge_signature,omitempty"`
 }
 
 type wireEntry struct {
@@ -147,6 +148,7 @@ func (v *vm) bench(name, direct string, err error) {
 }
 
 func (v *vm) servePut(w http.ResponseWriter, r *http.Request) {
+	setControlDeadlines(w)
 	if r.ContentLength > maxEntriesBodyBytes {
 		refuse(w, http.StatusRequestEntityTooLarge, codeControlInvalid)
 		return
@@ -188,6 +190,12 @@ func (v *vm) validTable(t wireEntries) bool {
 			sig, err := base64.RawURLEncoding.DecodeString(a.Signature)
 			if !validSessionID(a.Session) || ids[a.Session] || a.IssuedMS <= 0 || err != nil || len(sig) != 64 {
 				return false
+			}
+			if a.BridgeSignature != "" {
+				bsig, berr := base64.RawURLEncoding.DecodeString(a.BridgeSignature)
+				if berr != nil || len(bsig) != 64 {
+					return false
+				}
 			}
 			ids[a.Session] = true
 		}
@@ -426,6 +434,9 @@ func (v *vm) session(ctx context.Context, e *vmEntry, token attachToken) error {
 	header.Set(headerSession, token.Session)
 	header.Set(headerIssued, strconv.FormatInt(token.IssuedMS, 10))
 	header.Set(headerAttach, token.Signature)
+	if token.BridgeSignature != "" {
+		header.Set(headerAttachBridge, token.BridgeSignature)
+	}
 	spki := e.spki
 	e.mu.Lock()
 	direct := v.directAddr(e.name, e.addr)
@@ -514,6 +525,7 @@ type wireEntryState struct {
 }
 
 func (v *vm) serveList(w http.ResponseWriter, _ *http.Request) {
+	setControlDeadlines(w)
 	v.mu.Lock()
 	list := []wireEntryState{}
 	for _, e := range v.entries {

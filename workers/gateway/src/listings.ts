@@ -97,20 +97,101 @@ export interface CatalogDeps {
    * (translate.ts `entryRules`). Absent: the main gateway's, by the operator's policy.
    */
   readonly lane?: boolean;
+  /** Optional clock override for deterministic tests; defaults to `Date.now`. */
+  readonly clock?: () => number;
+  /** Optional per-isolate burst token bucket override for tests; defaults to the module-level isolate bucket. */
+  readonly keyStatusBurst?: KeyStatusBurstLimiter;
 }
 
 /** Per-key `GET /v1/key` limit enforced by `KEY_STATUS_LIMIT` (wrangler.jsonc: 30 requests per 60 s per key id). */
 export const KEY_STATUS_RATE_LIMIT = 30;
 export const KEY_STATUS_RATE_PERIOD_SECONDS = 60n;
+/** Per-isolate burst capacity in front of `KEY_STATUS_LIMIT`, smoothing parallel bursts before Cloudflare's location counter syncs. */
+export const KEY_STATUS_BURST_LIMIT = 10;
+/** Per-isolate steady refill rate (0.5 tokens/sec = 30 requests / 60 s, matching `KEY_STATUS_LIMIT`). */
+export const KEY_STATUS_BURST_REFILL_PER_SECOND = 0.5;
+const KEY_STATUS_BUCKET_MAX_KEYS = 4096;
 
-/** `GET /v1/key`'s refusal when `KEY_STATUS_LIMIT` rejects: 429 `key_rate_limit` with `retry-after`. */
-function statusRateLimited(): ApiError {
+interface TokenBucketState {
+  tokens: number;
+  atMs: number;
+}
+
+/**
+ * Per-isolate token bucket keyed by API key id in front of `KEY_STATUS_LIMIT`: absorbs a short burst
+ * (`capacity` tokens, default 10) and refills at `refillPerSecond` (default 0.5/s), so parallel bursts on
+ * one isolate are smoothed immediately while `KEY_STATUS_LIMIT` caps sustained traffic across isolates.
+ */
+export class KeyStatusBurstLimiter {
+  readonly #capacity: number;
+  readonly #refillPerSecond: number;
+  readonly #maxKeys: number;
+  readonly #buckets = new Map<string, TokenBucketState>();
+
+  constructor(
+    capacity: number = KEY_STATUS_BURST_LIMIT,
+    refillPerSecond: number = KEY_STATUS_BURST_REFILL_PER_SECOND,
+    maxKeys: number = KEY_STATUS_BUCKET_MAX_KEYS,
+  ) {
+    this.#capacity = capacity;
+    this.#refillPerSecond = refillPerSecond;
+    this.#maxKeys = maxKeys;
+  }
+
+  take(keyId: string, nowMs: number): { readonly allowed: true } | { readonly allowed: false; readonly retryAfterSeconds: bigint } {
+    const existing = this.#buckets.get(keyId);
+    if (existing !== undefined) {
+      const elapsedSec = Math.max(0, (nowMs - existing.atMs) / 1000);
+      const tokens = Math.min(this.#capacity, existing.tokens + elapsedSec * this.#refillPerSecond);
+      this.#buckets.delete(keyId);
+      if (tokens < 1) {
+        this.#buckets.set(keyId, { tokens, atMs: nowMs });
+        const waitSec = Math.max(1, Math.ceil((1 - tokens) / this.#refillPerSecond));
+        return { allowed: false, retryAfterSeconds: BigInt(waitSec) };
+      }
+      this.#buckets.set(keyId, { tokens: tokens - 1, atMs: nowMs });
+      return { allowed: true };
+    }
+    if (this.#buckets.size >= this.#maxKeys) {
+      for (const [k, b] of this.#buckets) {
+        const refilled = b.tokens + Math.max(0, (nowMs - b.atMs) / 1000) * this.#refillPerSecond;
+        if (refilled >= this.#capacity) this.#buckets.delete(k);
+      }
+      while (this.#buckets.size >= this.#maxKeys) {
+        const oldest = this.#buckets.keys().next().value;
+        if (oldest === undefined) break;
+        this.#buckets.delete(oldest);
+      }
+    }
+    this.#buckets.set(keyId, { tokens: this.#capacity - 1, atMs: nowMs });
+    return { allowed: true };
+  }
+
+  /** Number of tracked key buckets (diagnostics / tests). */
+  get size(): number {
+    return this.#buckets.size;
+  }
+
+  reset(): void {
+    this.#buckets.clear();
+  }
+}
+
+const defaultKeyStatusBurst = new KeyStatusBurstLimiter();
+
+/** Resets the module-level per-isolate `GET /v1/key` burst limiter (tests only). */
+export function resetKeyStatusBurstLimiter(): void {
+  defaultKeyStatusBurst.reset();
+}
+
+/** `GET /v1/key`'s refusal when the burst bucket or `KEY_STATUS_LIMIT` rejects: 429 `key_rate_limit` with `retry-after`. */
+function statusRateLimited(retryAfterSeconds: bigint = KEY_STATUS_RATE_PERIOD_SECONDS): ApiError {
   return new ApiError(429, "key_rate_limit")
     .withMessage("Too many key status requests for this API key. Retry after the time in `retry-after`.")
     .withHelp(null)
     .withMeta("limit_source", "key_status_rate_limit")
     .withMeta("remedy_hint", "Wait for retry-after before checking key status again.")
-    .withRetryAfter(KEY_STATUS_RATE_PERIOD_SECONDS)
+    .withRetryAfter(retryAfterSeconds)
     .withHeader("x-ratelimit-limit", String(KEY_STATUS_RATE_LIMIT))
     .withHeader("x-ratelimit-remaining", "0");
 }
@@ -139,6 +220,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
   const url = new URL(request.url);
   const head = request.method === "HEAD";
   const outbound = new Outbound();
+  const clock = d.clock ?? Date.now;
   const baseAuth = {
     url,
     headers: request.headers,
@@ -147,7 +229,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
     source: d.source,
     background: d.background,
     outbound,
-    clock: Date.now,
+    clock,
     ...(d.lane === true ? { lane: true } : {}),
   };
   try {
@@ -184,6 +266,9 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
           stalePolicy: { kind: "root_verified", keyRevoked: d.keyRevoked, timeoutMs: d.cfg.internalCallTimeoutMs, event: "key_status_key_check_failed" },
           beforeStaleCheck: async (key) => {
             if (env.KEY_STATUS_LIMIT === undefined) return null;
+            // Smooth local bursts per key id in this isolate before calling Cloudflare's location-synced binding.
+            const burst = (d.keyStatusBurst ?? defaultKeyStatusBurst).take(key.keyId, clock());
+            if (!burst.allowed) return statusRateLimited(burst.retryAfterSeconds);
             let allowed: boolean;
             try {
               allowed = (await outbound.run(() => env.KEY_STATUS_LIMIT!.limit({ key: key.keyId }))).success;
@@ -191,7 +276,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
               console.warn(JSON.stringify({ level: "warn", event: "key_status_rate_limit_failed", key: key.keyId, message: error instanceof Error ? error.message : String(error) }));
               return statusUnavailable();
             }
-            return allowed ? null : statusRateLimited();
+            return allowed ? null : statusRateLimited(KEY_STATUS_RATE_PERIOD_SECONDS);
           },
         });
         if (auth.kind === "refused") throw auth.error;

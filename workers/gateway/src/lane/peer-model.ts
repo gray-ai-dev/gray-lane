@@ -156,6 +156,10 @@ export class Peer {
    */
   sealed: boolean | null = null;
   work: Promise<void> | null = null;
+  /** Monotonic fencing token of the current background job (`PeerRegistry.maintain`): superseded jobs cannot mutate this peer. */
+  workId = 0;
+  /** Abort controller cancelled when `work` lapses or the peer is removed so superseded in-flight calls stop promptly. */
+  workAbort: AbortController | null = null;
   /** When the job in `work` is let go (`PeerRegistry.maintain`): its start plus its calls' bounds. */
   workUntil = 0;
 

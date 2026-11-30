@@ -315,6 +315,7 @@ export class ResponsesStateTap {
   // SSE mode
   #sseDecoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false });
   #lineBuffer = "";
+  #pendingCr = false;
   #eventName = "";
   #dataLines: string[] = [];
   #frameBytes = 0;
@@ -443,14 +444,25 @@ export class ResponsesStateTap {
   }
 
   #consumeSseText(text: string): void {
+    if (text.length === 0) return;
     let start = 0;
-    for (let i = 0; i < text.length; i += 1) {
+    if (this.#pendingCr) {
+      this.#pendingCr = false;
+      if (text.charCodeAt(0) === 0x0a) start = 1;
+    }
+    for (let i = start; i < text.length; i += 1) {
       const code = text.charCodeAt(i);
-      if (code !== 0x0a) continue;
-      let line = this.#lineBuffer + text.slice(start, i);
+      if (code !== 0x0a && code !== 0x0d) continue;
+      const line = this.#lineBuffer + text.slice(start, i);
       this.#lineBuffer = "";
-      if (line.endsWith("\r")) line = line.slice(0, -1);
       this.#consumeSseLine(line);
+      if (code === 0x0d) {
+        if (i + 1 < text.length) {
+          if (text.charCodeAt(i + 1) === 0x0a) i += 1;
+        } else {
+          this.#pendingCr = true;
+        }
+      }
       start = i + 1;
     }
     if (start < text.length) {

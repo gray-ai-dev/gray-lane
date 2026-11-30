@@ -365,13 +365,17 @@ export class StreamTranslator {
     seen.pending += text;
   }
 
-  private static geminiPartsOf(v: Json): Json[] | undefined {
+  private static geminiPrimaryCandidate(v: Json): Json | undefined {
     const candidates = get(v, "candidates");
     if (!isArray(candidates)) return undefined;
-    const primary = candidates.find((c, position) => {
+    return candidates.find((c, position) => {
       const i = asU64(get(c, "index"));
       return i === undefined ? position === 0 : i === 0n;
     });
+  }
+
+  private static geminiPartsOf(v: Json): Json[] | undefined {
+    const primary = StreamTranslator.geminiPrimaryCandidate(v);
     if (primary === undefined) return undefined;
     const parts = pointer(primary, "/content/parts");
     return isArray(parts) ? parts : undefined;
@@ -519,7 +523,8 @@ export class StreamTranslator {
           }
           this.geminiParts += BigInt(parts.length);
         }
-        const reason = asStr(pointer(v, "/candidates/0/finishReason"));
+        const primary = StreamTranslator.geminiPrimaryCandidate(v);
+        const reason = primary === undefined ? undefined : asStr(get(primary, "finishReason"));
         if (reason !== undefined && reason !== "FINISH_REASON_UNSPECIFIED") this.finish = geminiFinish(reason);
         if (hasGeminiBlockReason(v)) this.finish = "content_filter";
       }

@@ -6,7 +6,7 @@ import { laneBodyCap } from "./body-limits.ts";
 import { platformTimers, type StreamTimers } from "../client.ts";
 import { countTokensProtocol, servedProtocol } from "../paths.ts";
 import { trustGate } from "../trust.ts";
-import { peerRefusal, serveBackend } from "./backend.ts";
+import { peerOverloaded, peerRefusal, serveBackend } from "./backend.ts";
 import { bridgeFetch, stackTransportOf, type LaneEnv, type LaneIsolate } from "./deps.ts";
 import { BridgePeerVerifier, PEER_HELLO_REFUSAL_STATUS, PeerAttempts, PeerState, peerListKeys, verifyEntryReport } from "./peer.ts";
 import { BackgroundClient } from "./remote/background.ts";
@@ -92,7 +92,7 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   if (path.startsWith(PEER_DEBUG_PREFIX)) {
     if (request.method !== "POST") return methodNotAllowed(state, "POST");
     const checked = await peer.checkDebug(request.headers.get(PEER_HEADER));
-    if (!checked.ok) return debugRefusal(checked.code);
+    if (!checked.ok) return checked.code === "peer_overloaded" ? peerOverloaded() : debugRefusal(checked.code);
     if (checked.envelope.rid !== path.slice(PEER_DEBUG_PREFIX.length)) return debugRefusal("peer_malformed");
     const store = stackDebugOf(state, env as LaneEnv & Readonly<Record<string, unknown>>, cfg);
     if (store === null) return debugRefusal("debug_unsupported");
@@ -104,7 +104,7 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   if (path.startsWith(PEER_ATTEMPTS_PREFIX)) {
     if (request.method !== "GET") return methodNotAllowed(state, "GET");
     const checked = await peer.check(request.headers.get(PEER_HEADER), "attempts");
-    if (!checked.ok) return peerRefusal(checked.code);
+    if (!checked.ok) return checked.code === "peer_overloaded" ? peerOverloaded() : peerRefusal(checked.code);
     if (checked.envelope.rid !== path.slice(PEER_ATTEMPTS_PREFIX.length)) return peerRefusal("peer_malformed");
     const answer = peer.attempts.answer(PeerAttempts.key(checked.envelope), state.now());
     // The trace goes only to an entry that reads it (`attempts_trace`): an older one parses the answer strictly.
@@ -120,7 +120,7 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   const isCount = counted !== null;
   if (target === null || target.protocol === "gemini" || path.startsWith(PEER_PREFIX)) return peerRefusal("peer_malformed");
   const checked = await peer.check(request.headers.get(PEER_HEADER), "request");
-  if (!checked.ok) return peerRefusal(checked.code);
+  if (!checked.ok) return checked.code === "peer_overloaded" ? peerOverloaded() : peerRefusal(checked.code);
   if ((checked.envelope.count_tokens === true) !== isCount) return peerRefusal("peer_malformed");
   const protocol = target.protocol;
   // The lane's body cap (as `InferenceRun.receive` reads a lane body): no spool, the bytes held whole.

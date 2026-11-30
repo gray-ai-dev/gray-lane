@@ -10,6 +10,7 @@ export * from "./text.ts";
 export * from "./coding-agent.ts";
 export * from "./opencode-thinking.ts";
 export * from "./traffic.ts";
+export * from "./reverify.ts";
 export * from "./stack.ts";
 
 // The public catalog, the offers' standing and the model-name keys are read by the main gateway's jobs

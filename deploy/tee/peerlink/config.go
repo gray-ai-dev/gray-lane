@@ -27,13 +27,28 @@ type config struct {
 	streamOpenTimeout time.Duration
 
 	// Entry role (§3.5, §5).
-	maxSessionsPerKeyset  int
-	maxUnverifiedPerRelay int
-	maxSessions           int
-	maxStreamsPerSession  int
-	unverifiedTTL         time.Duration
-	maxTunnelsPerRelay    int
-	maxTunnels            int
+	maxSessionsPerKeyset          int
+	maxCosignedUnverifiedPerRelay int
+	maxCosignedUnverifiedSessions int
+	maxUnverifiedPerKeyset        int
+	maxUnverifiedPerRelay         int
+	maxUnverifiedSessions         int
+	maxSessions                   int
+	maxStreamsPerSession          int
+	unverifiedTTL                 time.Duration
+	attachHandshakeTimeout        time.Duration
+	attachHandshakeGrace          time.Duration
+	maxTunnelsPerRelay            int
+	maxAuthTunnelsPerRelay        int
+	maxPublicTunnelsPerRelay      int
+	maxTunnels                    int
+	maxAuthTunnels                int
+	maxPublicTunnels              int
+	tunnelHandshakeTimeout        time.Duration
+	tunnelHandshakeGrace          time.Duration
+	tunnelIdleTimeout             time.Duration
+	publicTunnelMaxLifetime       time.Duration
+	authTunnelMaxLifetime         time.Duration
 
 	// VM role (§3.6).
 	lane             string
@@ -53,29 +68,44 @@ type config struct {
 
 func defaultConfig() config {
 	return config{
-		keepAliveInterval:     10 * time.Second, // below the 20 s idle close through Spectrum (G8)
-		pingTimeout:           30 * time.Second, // §3.6
-		writeTimeout:          10 * time.Second,
-		maxStreamWindow:       1 << 20, // one SSE stream is never held to yamux's 256 KiB default
-		acceptBacklog:         512,
-		maxMessage:            64 << 10, // below workerd's WebSocket message limit (X-O3)
-		streamOpenTimeout:     10 * time.Second,
-		maxSessionsPerKeyset:  4,
-		maxUnverifiedPerRelay: 2,
-		maxSessions:           4*256 + 64,
-		maxStreamsPerSession:  512,
-		unverifiedTTL:         60 * time.Second,
-		maxTunnelsPerRelay:    16,
-		maxTunnels:            256,
-		lane:                  "10.231.12.2:443",
-		sessionsPerEntry:      2, // R2
-		stagger:               5 * time.Second,
-		jitter:                time.Second,
-		backoffMin:            time.Second,
-		backoffMax:            30 * time.Second,
-		backoffReset:          60 * time.Second,
-		dialTimeout:           10 * time.Second,
-		entryAddrs:            map[string]string{},
+		keepAliveInterval:             10 * time.Second, // below the 20 s idle close through Spectrum (G8)
+		pingTimeout:                   30 * time.Second, // §3.6
+		writeTimeout:                  10 * time.Second,
+		maxStreamWindow:               1 << 20, // one SSE stream is never held to yamux's 256 KiB default
+		acceptBacklog:                 512,
+		maxMessage:                    64 << 10, // below workerd's WebSocket message limit (X-O3)
+		streamOpenTimeout:             10 * time.Second,
+		maxSessionsPerKeyset:          4,
+		maxCosignedUnverifiedPerRelay: 8,
+		maxCosignedUnverifiedSessions: 4*256 + 64,
+		maxUnverifiedPerKeyset:        2,
+		maxUnverifiedPerRelay:         2,
+		maxUnverifiedSessions:         64,
+		maxSessions:                   4*256 + 64,
+		maxStreamsPerSession:          512,
+		unverifiedTTL:                 60 * time.Second,
+		attachHandshakeTimeout:        5 * time.Second,
+		attachHandshakeGrace:          time.Second,
+		maxTunnelsPerRelay:            16,
+		maxAuthTunnelsPerRelay:        8,
+		maxPublicTunnelsPerRelay:      8,
+		maxTunnels:                    256,
+		maxAuthTunnels:                128,
+		maxPublicTunnels:              128,
+		tunnelHandshakeTimeout:        5 * time.Second,
+		tunnelHandshakeGrace:          time.Second,
+		tunnelIdleTimeout:             30 * time.Second,
+		publicTunnelMaxLifetime:       2 * time.Minute,
+		authTunnelMaxLifetime:         5 * time.Minute,
+		lane:                          "10.231.12.2:443",
+		sessionsPerEntry:              2, // R2
+		stagger:                       5 * time.Second,
+		jitter:                        time.Second,
+		backoffMin:                    time.Second,
+		backoffMax:                    30 * time.Second,
+		backoffReset:                  60 * time.Second,
+		dialTimeout:                   10 * time.Second,
+		entryAddrs:                    map[string]string{},
 	}
 }
 
@@ -92,13 +122,28 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	fs.IntVar(&cfg.acceptBacklog, "accept-backlog", cfg.acceptBacklog, "streams a session may have opening at once; above it the VM refuses")
 	fs.IntVar(&cfg.maxMessage, "max-message", cfg.maxMessage, "largest WebSocket message, both ways")
 	fs.DurationVar(&cfg.streamOpenTimeout, "stream-open-timeout", cfg.streamOpenTimeout, "how long the entry waits for the VM to accept a stream")
-	fs.IntVar(&cfg.maxSessionsPerKeyset, "max-sessions-per-keyset", cfg.maxSessionsPerKeyset, "entry: sessions per (relay, keyset)")
-	fs.IntVar(&cfg.maxUnverifiedPerRelay, "max-unverified-per-relay", cfg.maxUnverifiedPerRelay, "entry: unverified sessions per relay")
-	fs.IntVar(&cfg.maxSessions, "max-sessions", cfg.maxSessions, "entry: sessions in all")
+	fs.IntVar(&cfg.maxSessionsPerKeyset, "max-sessions-per-keyset", cfg.maxSessionsPerKeyset, "entry: reserved pinned sessions per attested (relay, keyset)")
+	fs.IntVar(&cfg.maxCosignedUnverifiedPerRelay, "max-cosigned-unverified-per-relay", cfg.maxCosignedUnverifiedPerRelay, "entry: co-signed unverified sessions per relay across all keysets")
+	fs.IntVar(&cfg.maxCosignedUnverifiedSessions, "max-cosigned-unverified-sessions", cfg.maxCosignedUnverifiedSessions, "entry: total co-signed unverified sessions across all relays (isolated from pinned sessions)")
+	fs.IntVar(&cfg.maxUnverifiedPerKeyset, "max-unverified-per-keyset", cfg.maxUnverifiedPerKeyset, "entry: cold-start unverified sessions per (relay, keyset)")
+	fs.IntVar(&cfg.maxUnverifiedPerRelay, "max-unverified-per-relay", cfg.maxUnverifiedPerRelay, "entry: cold-start unverified sessions per relay")
+	fs.IntVar(&cfg.maxUnverifiedSessions, "max-unverified-sessions", cfg.maxUnverifiedSessions, "entry: total cold-start unverified sessions across all relays (isolated from pinned sessions)")
+	fs.IntVar(&cfg.maxSessions, "max-sessions", cfg.maxSessions, "entry: pinned sessions in all")
 	fs.IntVar(&cfg.maxStreamsPerSession, "max-streams-per-session", cfg.maxStreamsPerSession, "entry: concurrent streams per session")
 	fs.DurationVar(&cfg.unverifiedTTL, "unverified-ttl", cfg.unverifiedTTL, "entry: an unverified session not promoted in this time is closed")
-	fs.IntVar(&cfg.maxTunnelsPerRelay, "max-tunnels-per-relay", cfg.maxTunnelsPerRelay, "entry: open tunnels per relay")
+	fs.DurationVar(&cfg.attachHandshakeTimeout, "attach-handshake-timeout", cfg.attachHandshakeTimeout, "entry: an unverified attach must answer yamux ping within this time")
+	fs.DurationVar(&cfg.attachHandshakeGrace, "attach-handshake-grace", cfg.attachHandshakeGrace, "entry: a stalled unhandshaken attach older than this may be preempted when full")
+	fs.IntVar(&cfg.maxTunnelsPerRelay, "max-tunnels-per-relay", cfg.maxTunnelsPerRelay, "entry: open tunnels per relay in total (and when unsplit)")
+	fs.IntVar(&cfg.maxAuthTunnelsPerRelay, "max-auth-tunnels-per-relay", cfg.maxAuthTunnelsPerRelay, "entry: reserved authenticated-ticket tunnels per relay")
+	fs.IntVar(&cfg.maxPublicTunnelsPerRelay, "max-public-tunnels-per-relay", cfg.maxPublicTunnelsPerRelay, "entry: bounded public/legacy tunnels per relay when split")
 	fs.IntVar(&cfg.maxTunnels, "max-tunnels", cfg.maxTunnels, "entry: open tunnels in all")
+	fs.IntVar(&cfg.maxAuthTunnels, "max-auth-tunnels", cfg.maxAuthTunnels, "entry: reserved authenticated-ticket tunnels across all relays")
+	fs.IntVar(&cfg.maxPublicTunnels, "max-public-tunnels", cfg.maxPublicTunnels, "entry: bounded public/legacy tunnels across all relays when split")
+	fs.DurationVar(&cfg.tunnelHandshakeTimeout, "tunnel-handshake-timeout", cfg.tunnelHandshakeTimeout, "entry: a tunnel must exchange initial bidirectional bytes within this time")
+	fs.DurationVar(&cfg.tunnelHandshakeGrace, "tunnel-handshake-grace", cfg.tunnelHandshakeGrace, "entry: a silent zero-byte tunnel older than this may be preempted when full")
+	fs.DurationVar(&cfg.tunnelIdleTimeout, "tunnel-idle-timeout", cfg.tunnelIdleTimeout, "entry: an active split-pool tunnel with no forwarded bytes for this long is closed")
+	fs.DurationVar(&cfg.publicTunnelMaxLifetime, "public-tunnel-max-lifetime", cfg.publicTunnelMaxLifetime, "entry: hard lifetime cap for a public-pool tunnel")
+	fs.DurationVar(&cfg.authTunnelMaxLifetime, "auth-tunnel-max-lifetime", cfg.authTunnelMaxLifetime, "entry: hard lifetime cap for an authenticated-ticket tunnel")
 	fs.StringVar(&cfg.lane, "lane", cfg.lane, "vm: the lane's address every stream is piped to")
 	fs.IntVar(&cfg.sessionsPerEntry, "sessions-per-entry", cfg.sessionsPerEntry, "vm: sessions kept to each entry")
 	fs.DurationVar(&cfg.stagger, "stagger", cfg.stagger, "vm: delay between an entry's session dials")
@@ -200,6 +245,13 @@ func (c config) validate() error {
 		{"write-timeout", c.writeTimeout, time.Second, time.Minute},
 		{"stream-open-timeout", c.streamOpenTimeout, 100 * time.Millisecond, time.Minute},
 		{"unverified-ttl", c.unverifiedTTL, time.Second, 10 * time.Minute},
+		{"attach-handshake-timeout", c.attachHandshakeTimeout, 50 * time.Millisecond, time.Minute},
+		{"attach-handshake-grace", c.attachHandshakeGrace, 10 * time.Millisecond, c.attachHandshakeTimeout},
+		{"tunnel-handshake-timeout", c.tunnelHandshakeTimeout, 50 * time.Millisecond, time.Minute},
+		{"tunnel-handshake-grace", c.tunnelHandshakeGrace, 10 * time.Millisecond, c.tunnelHandshakeTimeout},
+		{"tunnel-idle-timeout", c.tunnelIdleTimeout, 50 * time.Millisecond, 10 * time.Minute},
+		{"public-tunnel-max-lifetime", c.publicTunnelMaxLifetime, c.tunnelIdleTimeout, time.Hour},
+		{"auth-tunnel-max-lifetime", c.authTunnelMaxLifetime, c.tunnelIdleTimeout, time.Hour},
 		{"stagger", c.stagger, 0, time.Minute},
 		{"jitter", c.jitter, 0, time.Minute},
 		{"backoff-min", c.backoffMin, 10 * time.Millisecond, time.Minute},
@@ -211,6 +263,9 @@ func (c config) validate() error {
 			return fmt.Errorf("%s must be between %s and %s", b.name, b.min, b.max)
 		}
 	}
+	if c.pingTimeout <= c.keepAliveInterval {
+		return errors.New("ping-timeout must be greater than keepalive-interval")
+	}
 	type count struct {
 		name     string
 		value    int
@@ -221,16 +276,32 @@ func (c config) validate() error {
 		{"accept-backlog", c.acceptBacklog, 1, 4096},
 		{"max-message", c.maxMessage, 1 << 10, 1 << 20},
 		{"max-sessions-per-keyset", c.maxSessionsPerKeyset, 1, 64},
+		{"max-cosigned-unverified-per-relay", c.maxCosignedUnverifiedPerRelay, 1, 64},
+		{"max-cosigned-unverified-sessions", c.maxCosignedUnverifiedSessions, 1, 1 << 16},
+		{"max-unverified-per-keyset", c.maxUnverifiedPerKeyset, 1, 64},
 		{"max-unverified-per-relay", c.maxUnverifiedPerRelay, 1, 64},
+		{"max-unverified-sessions", c.maxUnverifiedSessions, 1, 1 << 12},
 		{"max-sessions", c.maxSessions, 1, 1 << 16},
 		{"max-streams-per-session", c.maxStreamsPerSession, 1, 1 << 16},
 		{"max-tunnels-per-relay", c.maxTunnelsPerRelay, 1, 1024},
+		{"max-auth-tunnels-per-relay", c.maxAuthTunnelsPerRelay, 1, 1024},
+		{"max-public-tunnels-per-relay", c.maxPublicTunnelsPerRelay, 1, 1024},
 		{"max-tunnels", c.maxTunnels, 1, 1 << 16},
+		{"max-auth-tunnels", c.maxAuthTunnels, 1, 1 << 16},
+		{"max-public-tunnels", c.maxPublicTunnels, 1, 1 << 16},
 		{"sessions-per-entry", c.sessionsPerEntry, 1, 8},
 	} {
 		if n.value < n.min || n.value > n.max {
 			return fmt.Errorf("%s must be between %d and %d", n.name, n.min, n.max)
 		}
+	}
+	if c.maxAuthTunnelsPerRelay+c.maxPublicTunnelsPerRelay > c.maxTunnelsPerRelay {
+		return fmt.Errorf("max-auth-tunnels-per-relay (%d) + max-public-tunnels-per-relay (%d) exceeds max-tunnels-per-relay (%d)",
+			c.maxAuthTunnelsPerRelay, c.maxPublicTunnelsPerRelay, c.maxTunnelsPerRelay)
+	}
+	if c.maxAuthTunnels+c.maxPublicTunnels > c.maxTunnels {
+		return fmt.Errorf("max-auth-tunnels (%d) + max-public-tunnels (%d) exceeds max-tunnels (%d)",
+			c.maxAuthTunnels, c.maxPublicTunnels, c.maxTunnels)
 	}
 	if host, port, err := net.SplitHostPort(c.lane); err != nil || host == "" || !validPort(port) {
 		return errors.New("lane must be <host>:<port>")

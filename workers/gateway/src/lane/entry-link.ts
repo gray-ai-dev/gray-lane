@@ -1,6 +1,6 @@
 import { bytesToLowerHex } from "@gray/attest";
 import { parseSerde, type Json } from "@gray/json";
-import { channelKeyset, isSpkiHex, newSessionId, signAttach } from "./peer-attach.ts";
+import { channelKeyset, isSpkiHex, newSessionId, signAttach, signAttachBridge } from "./peer-attach.ts";
 import { BRIDGE_READ_HOLD_MS, LIST_REREAD_MS, verifyEntryReport, type PeerVerifier } from "./peer.ts";
 
 /**
@@ -77,6 +77,12 @@ export interface EntryLinkDeps {
   readonly verifier: PeerVerifier;
   /** This boot's receipt key. */
   readonly signer: { sign(message: Uint8Array): Promise<Uint8Array> };
+  /**
+   * Optional provisioned `LANE_BRIDGE_KEY_SEED` signer (`state.bridgeSigner` when provisioned) used to co-sign each
+   * attach token under `PEER_ATTACH_BRIDGE_DOMAIN` (`x-gray-peer-attach-bridge`), giving the VM reserved cold-start
+   * attach slots across entry restarts and pin gaps. Omitted when no bridge key seed is provisioned.
+   */
+  readonly bridgeSigner?: { sign(message: Uint8Array): Promise<Uint8Array> };
   /** The relay this VM serves (`LANE_STACK_RELAY_ID`). */
   readonly relayId: string;
   /** This boot's keyset digest. */
@@ -315,7 +321,7 @@ export class EntryLink {
 
   /** Step 3: the whole table with fresh attaches, so peerlink always holds attaches the entry still takes. */
   async #push(run: Run): Promise<void> {
-    const { clock, relayId, keysetDigest, signer } = this.#deps;
+    const { clock, relayId, keysetDigest, signer, bridgeSigner } = this.#deps;
     const keyset = channelKeyset(keysetDigest);
     const issued = clock();
     const entries = [];
@@ -325,7 +331,14 @@ export class EntryLink {
       const attach = [];
       for (const session of slots) {
         const claims = { relay: relayId, keyset, entry, entry_spki: pin.spkiSha256, session, issued_ms: issued };
-        attach.push({ session, issued_ms: issued, signature: await signAttach(signer, claims) });
+        const signature = await signAttach(signer, claims);
+        const bridgeSignature = bridgeSigner === undefined ? undefined : await signAttachBridge(bridgeSigner, claims);
+        attach.push({
+          session,
+          issued_ms: issued,
+          signature,
+          ...(bridgeSignature === undefined ? {} : { bridge_signature: bridgeSignature }),
+        });
       }
       // Whole seconds, rounded down: peerlink never dials past the pin's end.
       const addr = addrs.get(entry);
