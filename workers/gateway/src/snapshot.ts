@@ -367,13 +367,6 @@ export interface SnapshotAnswer {
    */
   readonly rankingFailingSince?: number | null;
   /**
-   * The form of `ranking`'s records, from a source that negotiates it (r24, the TEE's bridge, lane/remote/snapshot.ts):
-   * true when the read asked for each record's estimate (`ranking_est`), false when it did not. Absent from every other
-   * source, whose records carry the estimates whenever the roots publish them. The base keeps the form it holds
-   * (ranking-base.ts `apply`).
-   */
-  readonly rankingEstimates?: boolean;
-  /**
    * The replica that answered (its name, `region/index`), from a `ReplicaSource`; absent from other sources. The soak reads
    * it on the `ranking_check` point (a fallback to another replica, a replica's restart) and the base's span for (b1)
    * counts only checks one replica answered (ranking-base.ts `spanAt`).
@@ -1116,8 +1109,8 @@ export class SnapshotCache {
    * Whether a request without a base it can use waits for one (`refreshRanking`). Not when the isolate has no usable copy,
    * nor when a wait cannot bring a base, so a request in an outage asks nothing and goes on at once: its source said it
    * keeps no copy of the collector (`keepsFeed`), or that its syncs with the collector fail (`rankingFailingSince`: its
-   * copy will not move); the base's producer carries no roots' records (a bridge before r17, or the TEE's source latched
-   * off them, lane/remote/snapshot.ts: its next answer has none either); or a request's wait ended without a base within
+   * copy will not move); the base's producer carries no roots' records (a source before r17: its next answer has none
+   * either); or a request's wait ended without a base within
    * RANKING_AHEAD_MS, which a check that brings one clears. The checks the requests and the entry start on their own
    * interval go on meanwhile and end the outage for the next request.
    */
@@ -1510,7 +1503,7 @@ export class SnapshotCache {
     // The ranking feed's changes go to the base whatever the snapshot's version says (the base outlives versions), after
     // the snapshot: an answer the base cannot read leaves ranking unmeasured, never the snapshot behind (`apply` never throws).
     // True when it brought a ranking answer the base took.
-    return answer.ranking !== undefined && this.base.apply(answer.ranking, gatewayNow(), timing.ranking, answer.rankingEstimates);
+    return answer.ranking !== undefined && this.base.apply(answer.ranking, gatewayNow(), timing.ranking);
   }
 
   /**

@@ -113,18 +113,30 @@ func isLowerHex(s string) bool {
 	return true
 }
 
+// wireAccountWindow is one optional pacing window on an S15 account row.
+// max_requests and max_tokens default to 0 (no cap) when omitted.
+type wireAccountWindow struct {
+	Seconds     *uint64 `json:"seconds"`
+	MaxRequests *uint64 `json:"max_requests"`
+	MaxTokens   *uint64 `json:"max_tokens"`
+}
+
 // wireAccount is one S15 account row as the entry sends it. proxy_id names the proxy for the feed's
 // `attempt` record (S17) and is present exactly when proxy is. credential_type (S38) is optional: when given, a
 // call whose header form names another type matches no account; absent, the call's form names it. A row names no
 // client identity (S32a's `identity` is retired, 2026-11-18): the vendor gets the client's own headers.
+// max_concurrency (0 = unset/no limit) and windows (omitted/empty = no window cap) are optional pacing limits
+// enforced pre-dial across the VM.
 type wireAccount struct {
-	AccountID        *string         `json:"account_id"`
-	Vendor           *string         `json:"vendor"`
-	CredentialSHA256 *string         `json:"credential_sha256"`
-	CredentialType   *string         `json:"credential_type"`
-	CredentialGen    *uint64         `json:"credential_gen"`
-	Proxy            json.RawMessage `json:"proxy"`
-	ProxyID          *string         `json:"proxy_id"`
+	AccountID        *string             `json:"account_id"`
+	Vendor           *string             `json:"vendor"`
+	CredentialSHA256 *string             `json:"credential_sha256"`
+	CredentialType   *string             `json:"credential_type"`
+	CredentialGen    *uint64             `json:"credential_gen"`
+	Proxy            json.RawMessage     `json:"proxy"`
+	ProxyID          *string             `json:"proxy_id"`
+	MaxConcurrency   *uint64             `json:"max_concurrency"`
+	Windows          []wireAccountWindow `json:"windows"`
 }
 
 // stackVendors are the account vendors of §8 and the route each one calls.
@@ -149,7 +161,7 @@ func (s *server) putAccounts(rec *responseRecorder, r *http.Request, entry *requ
 	}
 	version, versionOK := stackU64Header(r.Header, stackVersionHeader)
 	push, pushOK := stackU64Header(r.Header, stackPushHeader)
-	until, hasUntil, untilOK := leaseUntilOf(r.Header)
+	until, hasUntil, untilOK := s.leaseUntilOf(r.Header)
 	if !versionOK || !pushOK || !untilOK {
 		refuse()
 		return
@@ -236,6 +248,36 @@ func parseAccount(row wireAccount) (stackAccount, bool) {
 		}
 		account.spec = spec
 		account.proxyID = row.ProxyID
+	}
+	if row.MaxConcurrency != nil {
+		account.maxConcurrency = *row.MaxConcurrency
+	}
+	if len(row.Windows) > stackPacingMaxWindows {
+		return stackAccount{}, false
+	}
+	if len(row.Windows) > 0 {
+		windows := make([]stackAccountWindow, 0, len(row.Windows))
+		for _, w := range row.Windows {
+			if w.Seconds == nil || *w.Seconds < 1 || *w.Seconds > stackPacingMaxWindowSeconds {
+				return stackAccount{}, false
+			}
+			var maxReq, maxTok uint64
+			if w.MaxRequests != nil {
+				if *w.MaxRequests > stackPacingMaxRequests {
+					return stackAccount{}, false
+				}
+				maxReq = *w.MaxRequests
+			}
+			if w.MaxTokens != nil {
+				maxTok = *w.MaxTokens
+			}
+			windows = append(windows, stackAccountWindow{
+				seconds:     *w.Seconds,
+				maxRequests: maxReq,
+				maxTokens:   maxTok,
+			})
+		}
+		account.windows = windows
 	}
 	return account, true
 }

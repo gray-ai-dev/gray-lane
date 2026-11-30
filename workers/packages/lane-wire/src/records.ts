@@ -75,8 +75,8 @@ export const LANE_FORBIDDEN_EVENT_COLUMNS = Object.freeze(["client_app", "client
  * measures on each attempt are later still, docs/live-speed.md, and each attempt's `providerFailure` of 2026-11-23
  * later again; r18's `routing`, the routing record's confidential projection, workers/db/migrations/0101, and r20's
  * `mode_source` in it; the serving entry's `entryNode` and `entryRegion`, workers/db/migrations/0110, then the routing
- * record's `checks` (2026-11-26), the latest of all, which goes first when a bridge refuses a row, then the serving entry,
- * the preset's source, the routing record, the provider failure, the measures): absent from the wire document when null, and taken absent. A bridge that predates one still takes
+ * record's `checks` (2026-11-26), the latest of all, which is the only member `lane/remote/sinks.ts` still strips on a
+ * 400 (Z18's bridge knows `"unapplied"` but not #1130's `"relaxed"`)): absent from the wire document when null, and taken absent. A bridge that predates one still takes
  * every row that does not carry it (every row but a stack relay's), and a bridge that knows it takes
  * the rows of a lane that predates it, so neither deploy order loses rows of the lanes that existed
  * before.

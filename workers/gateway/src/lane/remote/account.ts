@@ -85,8 +85,8 @@ export function remoteShardLocator(options: BridgeClientOptions, answerMarginMs 
 
 /**
  * A workspace's account root over the bridge (`account.keyRevoked`, GL-20): read-only revocation
- * check while the snapshot is stale (`checkStaleKey`). Every failure throws (fail-closed, no
- * `LegacyLatch`), so an un-upgraded or unreachable bridge produces 503 `auth_snapshot_expired`
+ * check while the snapshot is stale (`checkStaleKey`). Every failure throws (fail-closed), so an
+ * un-upgraded or unreachable bridge produces 503 `auth_snapshot_expired`
  * with `Retry-After: 2` only when the snapshot is stale and a key was presented.
  */
 export class AccountRootClient extends BridgeClient {

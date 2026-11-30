@@ -12,12 +12,11 @@ import { billedInputOf } from "../billed.ts";
 import { keyRateRefusal } from "../key-rate.ts";
 import { appendReserveTokens } from "../lane/hooks.ts";
 import { stackCapOf } from "../lane/stack-document.ts";
-import { stackAppendReserveBytes } from "../lane/stack.ts";
 import { type PricingOptions, type Route, outputOverhead, priceRoutes, pricingRefusalError, promptOverhead, routeToolReserveMicrousd } from "../routes.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
 import { relayOf } from "./attempt-pure.ts";
 import { type StackPeerRun, stackPlan } from "./stack-peer.ts";
-import { entryPeers, stackConfig, stackRoute } from "./stack-routes.ts";
+import { stackRoute } from "./stack-routes.ts";
 
 /** What sizing.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface SizingRun extends StackPeerRun {}
@@ -187,15 +186,12 @@ export function laneAppendReserve(run: SizingRun, routes: readonly Route[]): big
     const relayId = relayOf(route);
     if (relayId === null) continue;
     if (stackRoute(run, route.record)) {
-      // A stack relay's appends are its config's (S18): the largest selection egress lets it make.
-      // On an entry (`stackConfig() === null`, `entryPeers() !== null`), the relay's config lives on the stack VM,
-      // where egress bounds total appends at `DEFAULT_MAX_TOTAL_BYTES` (8 KiB). Reserve that ceiling on entry so
-      // admission holds cover the stack VM's appends rather than reserving 0.
+      // A stack relay's appends are its config's (S18), which lives on its stack VM, where egress bounds total
+      // appends at `DEFAULT_MAX_TOTAL_BYTES` (8 KiB). The entry (the only lane that routes a stack route) reserves
+      // that ceiling, so admission holds cover the stack VM's appends.
       const protocol = route.record.protocol;
       if (protocol !== "anthropic_messages" && protocol !== "open_ai_chat" && protocol !== "open_ai_responses") continue;
-      const config = stackConfig(run);
-      const bytes = config !== null ? stackAppendReserveBytes(protocol, config.appends) : entryPeers(run) !== null ? DEFAULT_MAX_TOTAL_BYTES : 0;
-      largest = Math.max(largest, appendReserveTokens(bytes));
+      largest = Math.max(largest, appendReserveTokens(DEFAULT_MAX_TOTAL_BYTES));
       continue;
     }
     const record = lane.policies.get(relayId);
@@ -215,7 +211,7 @@ export function laneAppendReserve(run: SizingRun, routes: readonly Route[]): big
  * when the hold cannot cover it; `usage_exceeds_bound` stays the backstop at settlement. Other routes:
  * the request's own.
  *
- * An entry reads no relay config (`peerPlan`), so it computes the cap the route's stack VM gives it the way the VM
+ * An entry reads no relay config (`stackPlan`), so it computes the cap the route's stack VM gives it the way the VM
  * does (`stack-document.ts` `stackCapOf`): the requested model's `longestOutput` in the snapshot, which the VM's
  * config service reads from the same signed snapshot. A model with none gives the VM's route no cap either, and the
  * request is held and refused as above.
@@ -227,7 +223,7 @@ export function stackRequestedCap(run: SizingRun, routes: readonly Route[], stat
     if (!stackRoute(run, route.record)) continue;
     const plan = stackPlan(run, route);
     if (!plan.ok) continue;
-    // `peerPlan` is ok only for the three lane protocols.
+    // `stackPlan` is ok only for the three lane protocols.
     const cap = stackCapOf(route.record.protocol as LaneProtocol, models[route.record.model]?.longestOutput);
     if (cap !== null && (relay === undefined || cap.max > relay)) relay = cap.max;
   }

@@ -523,10 +523,9 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
       console.log(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
     }
   }
-  // The admission counted the request against its key's minute, or refused it for the minute: either way
-  // the request was counted as the server's preflight counts it, and its end makes no count of its own. No
-  // account shard answered the admission (`unavailable`, the budget spent): its end does not ask one again.
-  if (admitted.result.ok || admitted.result.code === "key_rate_limit" || admitted.result.code === "unavailable") run.caller.rateOpen = false;
+  // The admission counted the request against its key's minute, refused it for the minute or a revoked key, or
+  // no account shard answered (`unavailable`, the budget spent): either way its end makes no second shard count.
+  if (admitted.result.ok || admitted.result.code === "key_rate_limit" || admitted.result.code === "revoked" || admitted.result.code === "unavailable") run.caller.rateOpen = false;
   if (admitted.result.ok) {
     run.settlement.token = admitted.result.token;
     run.settlement.holdDegraded = admitted.degraded;

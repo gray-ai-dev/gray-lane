@@ -349,7 +349,8 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
   // go, the record written; the client gets 500 before the answer started, a cut body after.
   run.answer.relayed = reading.catch((error: unknown) => {
     const started = relay?.started === true;
-    if (!started && run.settlement.billing === "charged") {
+    const wasCharged = !started && run.settlement.billing === "charged";
+    if (wasCharged) {
       run.settlement.billing = "unsettled";
       run.settlement.charged = null;
       run.settlement.chargedSides = null;
@@ -365,7 +366,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
     }
     // Gray's own failure is final: no later model either.
     run.log.deferRecord = false;
-    handOver(refuse(run, new ApiError(500, "internal_error"), run.admitting.admission));
+    handOver(refuse(run, wasCharged ? new ApiError(503, "billing_finalize_failed") : new ApiError(500, "internal_error"), run.admitting.admission));
   });
   run.ctx.waitUntil(run.answer.relayed);
   return handed;

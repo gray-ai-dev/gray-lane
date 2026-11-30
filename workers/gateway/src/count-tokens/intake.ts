@@ -10,16 +10,16 @@ import { ProtocolError, countTarget, inspectedCountRequest, type CanonicalReques
 import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, resolveRoutingParams, takeRouting } from "@gray/routing";
 import { providerRef, supplierRef } from "@gray/snapshot";
 import { HandleWatch } from "@gray/tool-ids";
-import { hasQueryCredentials, keyHash, keyRefusal, modelScopeRefusal, presentedKey } from "../auth.ts";
+import { modelScopeRefusal } from "../auth.ts";
 import { billedInputOf } from "../billed.ts";
 import { readBody } from "../body.ts";
+import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { entryAnswerUsable, entryServesNative, entryUnreachable, forwardedAnswer, forwardedRequestHeaders, viaEntryOf, type EntryChatForward } from "../entry-forward.ts";
 import { GateCapacity, type GateVerdict } from "../gate.ts";
-import { checkStaleKey, type KeyLookup } from "../key-lookup.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
 import { laneBodyCap, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneToolHandlesUnsupported } from "../lane/hooks.ts";
-import { failureNames, laneEntryRequired } from "../lane/run-common.ts";
+import { failureNames } from "../lane/run-common.ts";
 import { generationPriceOf } from "../money.ts";
 import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
 import { noProvider, unrouted } from "../resolution.ts";
@@ -38,87 +38,44 @@ import { resolveToolIds, issuerRoutes } from "./tool-ids.ts";
 export async function serveRequest(run: CountRunCore): Promise<Response> {
   const { cfg, clock } = run.deps;
   const url = new URL(run.request.url);
-  if (hasQueryCredentials(url)) {
-    return renderError(run, new ApiError(400, "query_credentials_unsupported"), "query_credentials");
+  const timing = snapshotTiming(cfg);
+  const snapshotLeft = () => run.budget.preWait(timing.checkMaxMs ?? timing.waitMs);
+
+  // 1. Canonical customer edge authentication (query creds, presented key, snapshot, keyRefusal, stack-VM check,
+  // and unconditional stale-snapshot revocation check).
+  run.admission = "auth";
+  const auth = await authenticateCustomerEdge({
+    url,
+    headers: run.request.headers,
+    cfg,
+    snapshots: run.deps.snapshots,
+    source: run.deps.source,
+    background: (p) => run.ctx.waitUntil(p),
+    outbound: run.outbound,
+    clock,
+    startedAt: run.started,
+    waitBudgetMs: snapshotLeft,
+    ...(run.deps.waitTimers === undefined ? {} : { waitTimers: run.deps.waitTimers }),
+    stackRelayId: run.lane?.stackConfig?.relayId ?? null,
+    stalePolicy: { kind: "root_verified", keyRevoked: run.deps.keyRevoked, timeoutMs: cfg.internalCallTimeoutMs, event: "count_tokens_key_check_failed" },
+    ...(run.lane === null ? {} : { lane: true }),
+  });
+
+  if (auth.kind === "refused") {
+    if (auth.scheme !== null) run.authScheme = auth.scheme;
+    if (auth.authResult !== null) run.authResult = auth.authResult;
+    if (auth.gapMs !== undefined) run.isolateGapMs = auth.gapMs;
+    if (auth.tokenHash !== null) run.laneOwner = auth.tokenHash;
+    if (auth.snapshot !== null) run.snapshot = auth.snapshot;
+    if (auth.refusedKey !== null && auth.authResult !== "lane_entry_required") run.refusedKey = auth.refusedKey;
+    return renderError(run, auth.error, auth.stage);
   }
 
-  // 1. Authentication.
-  run.admission = "auth";
-  const presented = presentedKey(run.request.headers);
-  if (presented instanceof ApiError) {
-    run.authResult = presented.code === "missing_api_key" ? "missing" : "malformed";
-    return renderError(run, presented, "auth");
-  }
-  run.authScheme = presented.scheme;
-  const timing = run.deps.waitTimers === undefined ? snapshotTiming(cfg) : { ...snapshotTiming(cfg), timers: run.deps.waitTimers };
-  const snapshotLeft = () => run.budget.preWait(timing.checkMaxMs ?? timing.waitMs);
-  const read = await run.deps.snapshots.read(
-    run.deps.source,
-    timing,
-    clock(),
-    (p) => run.ctx.waitUntil(p),
-    (call) => run.outbound.run(call),
-    snapshotLeft(),
-  );
-  if (!read.ok) {
-    run.authResult = "unavailable";
-    return renderError(run, new ApiError(503, "auth_snapshot_expired").withRetryAfter(2n), "auth");
-  }
-  run.isolateGapMs = read.gapMs ?? null;
-  let snapshot = read.snapshot;
-  let snapshotStale = read.stale;
-  const hash = await keyHash(presented.token);
-  run.laneOwner = hash;
-  let key: KeyRecord | undefined = snapshot.keys[hash];
-  if (key === undefined) {
-    const confirmed = await run.deps.snapshots.confirm(
-      run.deps.source,
-      timing,
-      run.started,
-      (p) => run.ctx.waitUntil(p),
-      (call) => run.outbound.run(call),
-      snapshotLeft(),
-    );
-    if (confirmed.ok) {
-      snapshot = confirmed.snapshot;
-      snapshotStale = confirmed.stale;
-      key = snapshot.keys[hash];
-    }
-  }
+  const { snapshot, key } = auth;
+  run.authScheme = auth.scheme;
+  run.isolateGapMs = auth.gapMs ?? null;
+  run.laneOwner = auth.tokenHash;
   run.snapshot = snapshot;
-  if (key === undefined) {
-    run.authResult = "unknown";
-    return renderError(run, new ApiError(401, "invalid_api_key"), "auth");
-  }
-  const keyRefused = keyRefusal(key, Math.floor(clock() / 1000));
-  if (keyRefused !== null) {
-    run.authResult = keyRefused.code.replace("api_key_", "").replace("owner_", "");
-    run.refusedKey = key;
-    return renderError(run, keyRefused, "auth");
-  }
-  // A relay's stack VM never serves a customer key directly; customers go through an entry.
-  if ((run.lane?.stackConfig?.relayId ?? null) !== null) {
-    run.authResult = "lane_entry_required";
-    return renderError(run, laneEntryRequired(), "auth");
-  }
-  if (snapshotStale && run.deps.keyRevoked !== undefined) {
-    const lookup: KeyLookup = {
-      cfg,
-      snapshots: run.deps.snapshots,
-      source: run.deps.source,
-      background: (p) => run.ctx.waitUntil(p),
-      outbound: run.outbound,
-      ...(run.lane === null ? {} : { lane: true }),
-    };
-    try {
-      await checkStaleKey({ key, snapshot, stale: true }, run.deps.keyRevoked, lookup, "count_tokens_key_check_failed");
-    } catch (error) {
-      const refused = error instanceof ApiError ? error : new ApiError(503, "auth_snapshot_expired").withRetryAfter(2n);
-      run.authResult = refused.code === "api_key_revoked" ? "revoked" : "unavailable";
-      if (refused.code === "api_key_revoked") run.refusedKey = key;
-      return renderError(run, refused, "auth");
-    }
-  }
   run.authResult = "ok";
   run.key = key;
   run.rateOpen = true;

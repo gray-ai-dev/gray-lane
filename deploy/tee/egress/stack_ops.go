@@ -611,7 +611,7 @@ func (s *server) serveOpsControl(rec *responseRecorder, r *http.Request, entry *
 			refuse(code)
 			return
 		}
-		until, hasUntil, untilOK := leaseUntilOf(r.Header)
+		until, hasUntil, untilOK := s.leaseUntilOf(r.Header)
 		if !untilOK || !s.ops.put(body, until, hasUntil) {
 			refuse(errStackControlInvalid)
 			return

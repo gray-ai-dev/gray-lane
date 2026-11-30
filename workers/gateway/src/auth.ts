@@ -75,6 +75,16 @@ function pad(n: number): string {
   return String(n).padStart(2, "0");
 }
 
+/** Formats a 401 `api_key_expired` refusal for an expiry Unix timestamp in seconds (`%Y-%m-%d %H:%M UTC` + RFC 3339 meta). */
+export function expiredKeyRefusal(expiresAt: number): ApiError {
+  const at = new Date(expiresAt * 1000);
+  const valid = !Number.isNaN(at.getTime());
+  // chrono's `%Y-%m-%d %H:%M UTC` and `to_rfc3339` (`+00:00`, whole seconds).
+  const date = valid ? `${at.getUTCFullYear()}-${pad(at.getUTCMonth() + 1)}-${pad(at.getUTCDate())} ${pad(at.getUTCHours())}:${pad(at.getUTCMinutes())} UTC` : String(expiresAt);
+  const rfc3339 = valid ? `${at.toISOString().slice(0, 19)}+00:00` : null;
+  return new ApiError(401, "api_key_expired").withMessage(`This API key expired on ${date}. Create a new key.`).withMeta("expired_at", rfc3339);
+}
+
 /**
  * `key_state`: why a known key may not send requests at `nowSeconds`, checked in the server's
  * order: held by a Viewer, revoked, disabled, expired. Null when it may.
@@ -84,12 +94,7 @@ export function keyRefusal(key: KeyRecord, nowSeconds: number): ApiError | null 
   if (key.revoked) return new ApiError(401, "api_key_revoked");
   if (key.disabled) return new ApiError(401, "api_key_disabled");
   if (key.expiresAt !== null && key.expiresAt <= nowSeconds) {
-    const at = new Date(key.expiresAt * 1000);
-    const valid = !Number.isNaN(at.getTime());
-    // chrono's `%Y-%m-%d %H:%M UTC` and `to_rfc3339` (`+00:00`, whole seconds).
-    const date = valid ? `${at.getUTCFullYear()}-${pad(at.getUTCMonth() + 1)}-${pad(at.getUTCDate())} ${pad(at.getUTCHours())}:${pad(at.getUTCMinutes())} UTC` : String(key.expiresAt);
-    const rfc3339 = valid ? `${at.toISOString().slice(0, 19)}+00:00` : null;
-    return new ApiError(401, "api_key_expired").withMessage(`This API key expired on ${date}. Create a new key.`).withMeta("expired_at", rfc3339);
+    return expiredKeyRefusal(key.expiresAt);
   }
   return null;
 }

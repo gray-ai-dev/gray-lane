@@ -10,6 +10,7 @@
  * development only, as the server's `allow_private_upstreams` outside production.
  */
 import { ApiError } from "@gray/errors";
+import type { ScanStringSink } from "@gray/protocol";
 
 export interface EgressPolicy {
   /** http and IP-literal hosts are taken: local development and tests only. */
@@ -58,6 +59,27 @@ export function isImage(bytes: Uint8Array): boolean {
   );
 }
 
+/** Standard base64 data alphabet (`[A-Za-z0-9+/]`), indexed by byte value. */
+const BASE64_OK = (() => {
+  const table = new Uint8Array(256);
+  for (let b = 0x41; b <= 0x5a; b += 1) table[b] = 1; // A-Z
+  for (let b = 0x61; b <= 0x7a; b += 1) table[b] = 1; // a-z
+  for (let b = 0x30; b <= 0x39; b += 1) table[b] = 1; // 0-9
+  table[0x2b] = 1; // +
+  table[0x2f] = 1; // /
+  return table;
+})();
+
+function hasImageHeader(head16: string): boolean {
+  let binary: string;
+  try {
+    binary = atob(head16);
+  } catch {
+    return false;
+  }
+  return isImage(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
+}
+
 /**
  * `is_inline_image`: an image an answer carries inline. The entire string must be valid standard
  * base64 (padded canonically or unpadded, no whitespace, no embedded `=`, no 4k+1 data length,
@@ -73,22 +95,109 @@ export function isInlineImage(b64: string): boolean {
   if (padding > 2 || (padding > 0 && b64.length % 4 !== 0) || end % 4 === 1) return false;
   for (let i = 0; i < end; i += 1) {
     const c = b64.charCodeAt(i);
-    const ok =
-      (c >= 0x41 && c <= 0x5a) ||
-      (c >= 0x61 && c <= 0x7a) ||
-      (c >= 0x30 && c <= 0x39) ||
-      c === 0x2b ||
-      c === 0x2f;
-    if (!ok) return false;
+    if (c > 0x7f || BASE64_OK[c] !== 1) return false;
   }
-  const head = b64.slice(0, 16);
-  let binary: string;
-  try {
-    binary = atob(head);
-  } catch {
-    return false;
+  return hasImageHeader(b64.slice(0, 16));
+}
+
+/** Explicit finite states for streaming standard base64 validation. */
+type Base64State = "reading_data" | "padding_1" | "padding_2" | "invalid";
+
+/**
+ * Streaming O(1)-memory finite-state validator for an inline base64 image string (`ScanStringSink`):
+ * transitions `reading_data -> padding_1 -> padding_2 -> invalid` while tracking `dataMod4` (0..3)
+ * and the 16-byte image magic prefix (`headLen` 0..16). Checks every unescaped byte through the
+ * closing quote with the exact rules of `isInlineImage` without retaining the image body or any
+ * unbounded counter.
+ */
+export class InlineImageScan implements ScanStringSink {
+  private readonly head = new Uint8Array(16);
+  private headLen = 0;
+  private dataMod4 = 0;
+  private state: Base64State = "reading_data";
+
+  writeByte(byte: number): void {
+    if (this.state === "invalid") return;
+    if (byte === 0x3d) {
+      if (this.state === "reading_data") {
+        if (this.dataMod4 !== 2 && this.dataMod4 !== 3) {
+          this.state = "invalid";
+          return;
+        }
+        if (this.headLen < 16) this.head[this.headLen++] = byte;
+        this.state = "padding_1";
+        return;
+      }
+      if (this.state === "padding_1" && this.dataMod4 === 2) {
+        if (this.headLen < 16) this.head[this.headLen++] = byte;
+        this.state = "padding_2";
+        return;
+      }
+      this.state = "invalid";
+      return;
+    }
+    if (this.state !== "reading_data" || byte < 0 || byte > 0x7f || BASE64_OK[byte] !== 1) {
+      this.state = "invalid";
+      return;
+    }
+    if (this.headLen < 16) this.head[this.headLen++] = byte;
+    this.dataMod4 = (this.dataMod4 + 1) & 3;
   }
-  return isImage(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
+
+  writeBytes(buf: Uint8Array, start = 0, end: number = buf.length): void {
+    if (this.state === "invalid") return;
+    for (let i = start; i < end; i += 1) {
+      const byte = buf[i]!;
+      if (byte === 0x3d) {
+        if (this.state === "reading_data") {
+          if (this.dataMod4 !== 2 && this.dataMod4 !== 3) {
+            this.state = "invalid";
+            return;
+          }
+          if (this.headLen < 16) this.head[this.headLen++] = byte;
+          this.state = "padding_1";
+          continue;
+        }
+        if (this.state === "padding_1" && this.dataMod4 === 2) {
+          if (this.headLen < 16) this.head[this.headLen++] = byte;
+          this.state = "padding_2";
+          continue;
+        }
+        this.state = "invalid";
+        return;
+      }
+      if (this.state !== "reading_data" || BASE64_OK[byte] !== 1) {
+        this.state = "invalid";
+        return;
+      }
+      if (this.headLen < 16) this.head[this.headLen++] = byte;
+      this.dataMod4 = (this.dataMod4 + 1) & 3;
+    }
+  }
+
+  /** Whether the automaton ended in an accepting base64 state with a PNG, JPEG, or WebP header. */
+  valid(): boolean {
+    if (this.headLen < 16) return false;
+    const accepted =
+      (this.state === "reading_data" && this.dataMod4 !== 1) ||
+      (this.state === "padding_1" && this.dataMod4 === 3) ||
+      (this.state === "padding_2" && this.dataMod4 === 2);
+    if (!accepted) return false;
+    let head = "";
+    for (let i = 0; i < 16; i += 1) head += String.fromCharCode(this.head[i]!);
+    return hasImageHeader(head);
+  }
+
+  /**
+   * The validated 16-character head when `valid()` holds, else `""`: a value that passes
+   * `isInlineImage` if and only if the entire scanned string passed, without keeping the body.
+   */
+  summary(): string {
+    if (!this.valid()) return "";
+    let head = "";
+    for (let i = 0; i < 16; i += 1) head += String.fromCharCode(this.head[i]!);
+    return head;
+  }
 }
 
 /** Standard base64 with padding of `bytes` (the platform's `btoa`). */

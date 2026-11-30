@@ -8,7 +8,7 @@ import { RemoteSnapshotSource } from "./remote/snapshot.ts";
 import { StackConfigClient } from "./remote/stack.ts";
 import type { StackRelayConfig, StackRelayConfigProvider, StackViolationFound } from "./stack-config.ts";
 import { buildStackDocument, inboundTokenText, stackTableBody, StackDocumentError, type StackAccountRow, type StackDocument } from "./stack-document.ts";
-import { LEASE_UNTIL_HEADER, type KmsLeaseGate } from "./kms-lease.ts";
+import { LEASE_TTL_HEADER, LEASE_UNTIL_HEADER, type EgressLeaseBound, type KmsLeaseGate } from "./kms-lease.ts";
 import { StackHealthService, type StackHealthView } from "./stack-health.ts";
 
 /**
@@ -118,10 +118,10 @@ export interface StackConfigServiceOptions {
    */
   readonly onUnknownRelay?: (relayId: string) => boolean;
   /**
-   * P2c-2, review 11-09: the KMS lease's end each table is pushed with (`LEASE_UNTIL_HEADER`), egress's own bound on the
-   * table; a changed end is a new push. Absent without a lease (phase 1): no header.
+   * P2c-2, review 11-09: the KMS lease bound each table is pushed with (`LEASE_UNTIL_HEADER` + `LEASE_TTL_HEADER`),
+   * egress's own bound on the table; a changed bound is a new push. Absent without a lease (phase 1): no header.
    */
-  readonly leaseUntil?: () => number;
+  readonly leaseBound?: () => EgressLeaseBound;
 }
 
 /** Egress's control route for the account table (S15), on the unix socket. The host is not read there. */
@@ -216,9 +216,9 @@ export class StackConfigService implements StackRelayConfigProvider {
   #rotatedSince = new Map<string, number>();
   /**
    * What the relay's container last fetched: its routes are those of the routing version `routing`, its
-   * credentials this document's, at `credentials`.
+   * credentials table (hashes only, never plaintext credentials) at `credentials`.
    */
-  #fetched: { readonly routing: bigint; readonly credentials: bigint; readonly document: StackDocument; readonly config: StackRelayConfig } | null = null;
+  #fetched: { readonly routing: bigint; readonly credentials: bigint; readonly table: readonly StackAccountRow[]; readonly config: StackRelayConfig } | null = null;
   /** When the container last fetched a document (S42 `config.fetched_minute_ms`). */
   #fetchedAt: number | null = null;
   #queue: Promise<unknown> = Promise.resolve();
@@ -372,7 +372,7 @@ export class StackConfigService implements StackRelayConfigProvider {
   #setFetched(document: StackDocument, versions: Versions): readonly [string, string] {
     const routing = versions.routing.value.toString();
     const credentials = versions.credentials.value.toString();
-    this.#fetched = { routing: versions.routing.value, credentials: versions.credentials.value, document, config: { ...document.relay, version: routing, credentialsVersion: credentials } };
+    this.#fetched = { routing: versions.routing.value, credentials: versions.credentials.value, table: document.table, config: { ...document.relay, version: routing, credentialsVersion: credentials } };
     this.#fetchedAt = this.#options.now();
     this.#rotatedSince.clear();
     return [routing, credentials];
@@ -578,19 +578,28 @@ export class StackConfigService implements StackRelayConfigProvider {
     const metadata = this.#metadata;
     if (metadata === null) {
       this.#latest = null;
+      this.#fetched = null;
+      this.#rotatedSince.clear();
       // The console dropped the relay: egress's emptied table gets a version of its own, above the last
       // served one, so no older table can replace it (S15). Before any document there is nothing to push.
       if (this.#versions !== null && this.#versions.routing.digest !== NO_DOCUMENT) this.#numberVersions(NO_DOCUMENT, NO_DOCUMENT);
       return;
     }
     const options = this.#options;
+    const sealed = options.credentials.stackAccounts(options.relayId, options.now());
+    // AUD-02: once sealed credentials drop to empty (lease refusal/expiry or full revocation), discard any
+    // previously fetched config holding accounts so stale references do not linger before the relay re-fetches.
+    if (sealed.length === 0 && this.#fetched !== null && this.#fetched.table.length > 0) {
+      this.#fetched = null;
+      this.#rotatedSince.clear();
+    }
     let document: StackDocument;
     try {
       document = buildStackDocument({
         relayId: options.relayId,
         inboundToken: options.inboundToken,
         metadata,
-        sealed: options.credentials.stackAccounts(options.relayId, options.now()),
+        sealed,
         attemptsMax: options.attemptsMax,
         longestOutput: this.#longest,
       });
@@ -637,7 +646,7 @@ export class StackConfigService implements StackRelayConfigProvider {
     const versions = this.#versions;
     if (exact || fetched === null || versions === null || fetched.credentials === versions.credentials.value) return { rows: latest.table, rotated: [] };
     const now = this.#options.now();
-    const before = new Map(fetched.document.table.map((row) => [row.account_id, row]));
+    const before = new Map(fetched.table.map((row) => [row.account_id, row]));
     const hashes = new Set(latest.table.map((row) => row.credential_sha256));
     const rotated: string[] = [];
     const rows = latest.table.map((row) => {
@@ -673,9 +682,9 @@ export class StackConfigService implements StackRelayConfigProvider {
     const version = versions.routing.value > versions.credentials.value ? versions.routing.value : versions.credentials.value;
     const desired = this.#desired(exact);
     const body = stackTableBody(desired.rows);
-    const until = options.leaseUntil?.();
-    // The lease's end is part of what egress holds: a changed end (a renewal, a refusal) is pushed even with the same rows.
-    const digest = `${sha256BareHex(new TextEncoder().encode(body))}${until === undefined ? "" : `:${until}`}`;
+    const lease = options.leaseBound?.();
+    // The lease's bound is part of what egress holds: a changed revision or expiry (a renewal, a refusal) is pushed even with the same rows.
+    const digest = `${sha256BareHex(new TextEncoder().encode(body))}${lease === undefined ? "" : `:${lease.until}:${lease.key}`}`;
     const acked = this.#acked;
     if (acked !== null && acked.digest === digest && options.now() - acked.at < options.pollMs) {
       this.#announce(versions, desired.rotated);
@@ -696,7 +705,7 @@ export class StackConfigService implements StackRelayConfigProvider {
           "content-type": "application/json",
           [STACK_VERSION_HEADER]: version.toString(),
           [STACK_PUSH_HEADER]: (this.#pushes += 1n).toString(),
-          ...(until === undefined ? {} : { [LEASE_UNTIL_HEADER]: String(until) }),
+          ...(lease === undefined ? {} : { [LEASE_UNTIL_HEADER]: String(lease.until), [LEASE_TTL_HEADER]: String(lease.ttlMs) }),
         },
         body,
         signal: controller.signal,
@@ -801,7 +810,7 @@ export function laneStackService(
     egress: options.egress,
     onUnknownRelay: options.onUnknownRelay,
     now: options.now,
-    ...(kmsLease === null ? {} : { leaseUntil: () => kmsLease.servesUntil(options.now()) }),
+    ...(kmsLease === null ? {} : { leaseBound: () => kmsLease.egressBound() }),
     pollMs: options.pollMs,
     attemptsMax: options.attemptsMax,
     rotationGraceMs: options.rotationGraceMs,
@@ -815,7 +824,7 @@ export function laneStackService(
       pollMs: options.pollMs,
       reportMinMs: options.reportMinMs,
       reportHeartbeatMs: options.reportHeartbeatMs,
-      ...(kmsLease === null ? {} : { kmsLease: (nowMs: number) => kmsLease.report(nowMs) }),
+      ...(kmsLease === null ? {} : { kmsLease: () => kmsLease.report() }),
       ...(options.vault === undefined ? {} : { vault: options.vault }),
     }),
   });

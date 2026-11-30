@@ -233,6 +233,7 @@ const egressHealthSchema = z
         headers_changed: uintSchema,
         body_added_bytes: uintSchema,
         body_removed_bytes: uintSchema,
+        pacing_refused: uintSchema.optional(),
       })
       .strict(),
     accounts: z.array(
@@ -266,7 +267,7 @@ interface EgressWindow {
 interface EgressHealth {
   readonly started_ms: number;
   readonly rules: { readonly push: bigint; readonly digest: string | null; readonly mode: (typeof STACK_COOLING_MODES)[number] };
-  readonly counters: { readonly request_unknown: number; readonly attempts_exceeded: number } & StackRelayChangeCounters;
+  readonly counters: { readonly request_unknown: number; readonly attempts_exceeded: number; readonly pacing_refused?: number } & StackRelayChangeCounters;
   readonly accounts: readonly {
     readonly account_id: string;
     readonly in_flight: number;
@@ -760,7 +761,18 @@ export class StackHealthService {
       boot: { started_minute_ms: floorMinute(this.#bootedAt), egress_started_minute_ms: health === null ? null : floorMinute(health.started_ms), lease_expires_at_s: lease === null ? null : safeNumber(lease) },
       config: { console_version: view.consoleVersion, fetched_current: view.fetchedCurrent, fetched_minute_ms: view.fetchedAt === null ? null : floorMinute(view.fetchedAt), absent: view.absent },
       cooling: { mode: health?.rules.mode ?? null, digest: health?.rules.digest ?? null },
-      counters: health === null ? null : { ...health.counters },
+      counters:
+        health === null
+          ? null
+          : {
+              request_unknown: health.counters.request_unknown,
+              attempts_exceeded: health.counters.attempts_exceeded,
+              attempts_accepted: health.counters.attempts_accepted,
+              body_changed: health.counters.body_changed,
+              headers_changed: health.counters.headers_changed,
+              body_added_bytes: health.counters.body_added_bytes,
+              body_removed_bytes: health.counters.body_removed_bytes,
+            },
       accounts,
       sealed_unnamed: sealed.filter((account) => !named.has(account.account_id)).length,
       routes_excluded: excluded

@@ -1,4 +1,4 @@
-import { entryTranslations, entryTranslationTargets, type EntryOffer } from "@gray/snapshot";
+import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS, entryTranslations, entryTranslationTargets, type EntryOffer } from "@gray/snapshot";
 import type { Protocol } from "@gray/protocol";
 import { PolicyError, TranslationPolicy } from "@gray/translation";
 import type { GatewaySnapshot } from "./snapshot.ts";
@@ -60,12 +60,14 @@ let entry: { readonly snapshot: GatewaySnapshot; readonly rules: TranslationRule
 
 /**
  * `entryRulesOver` the entry's lane snapshot (every route of which is a lane relay's or an endpoint route the entry
- * serves), off while the snapshot says ConfigDO's ENTRY_TRANSLATION is (`entryTranslation`). Built once per snapshot.
+ * serves, excluding stack routes published with `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` so an uncovered or decline-suppressed
+ * stack route never blocks cross-protocol translation onto healthy endpoint routes), off while the snapshot says
+ * ConfigDO's ENTRY_TRANSLATION is (`entryTranslation`). Built once per snapshot.
  */
 export function entryRules(snapshot: GatewaySnapshot): TranslationRules {
   if (entry !== null && entry.snapshot === snapshot) return entry.rules;
   const rules = entryRulesOver(
-    snapshot.routes.map((r) => ({ model: r.model, protocol: r.protocol, endpoint: r.auth !== "lane_relay" })),
+    snapshot.routes.filter((r) => r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS).map((r) => ({ model: r.model, protocol: r.protocol, endpoint: r.auth !== "lane_relay" })),
     snapshot.entryTranslation === "off",
   );
   entry = { snapshot, rules };
@@ -85,7 +87,7 @@ export function entryRules(snapshot: GatewaySnapshot): TranslationRules {
 export function entryRulesWithout(snapshot: GatewaySnapshot, model: string, client: Protocol): TranslationRules {
   const rules = entryRules(snapshot);
   if (snapshot.entryTranslation === "off") return rules;
-  const endpoint = (api: Protocol) => snapshot.routes.some((r) => r.model === model && r.protocol === api && r.auth !== "lane_relay");
+  const endpoint = (api: Protocol) => snapshot.routes.some((r) => r.model === model && r.protocol === api && r.auth !== "lane_relay" && r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS);
   const targets = entryTranslationTargets(client, () => false, endpoint);
   if (targets.length === 0) return rules;
   return { upstreams: (m, c) => (m === model && c === client ? targets : rules.upstreams(m, c)) };

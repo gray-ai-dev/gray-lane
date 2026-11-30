@@ -123,12 +123,17 @@ export abstract class BridgeClient {
    * (D109', D122' c'): the bridge holds a forward open for that long from its own start, which may be
    * longer than `LANE_BRIDGE_CALL_MS`, so the client's default would cut a pick the setting allows.
    */
-  protected async call<O extends BridgeOp>(op: O, call: BridgeCall, request: BridgeRequestOf<O>, options: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<BridgeResponseOf<O>> {
+  protected async call<O extends BridgeOp>(
+    op: O,
+    call: BridgeCall,
+    request: BridgeRequestOf<O>,
+    options: { readonly signal?: AbortSignal; readonly timeoutMs?: number; readonly headers?: Readonly<Record<string, string>> } = {},
+  ): Promise<BridgeResponseOf<O>> {
     const timeoutMs = options.timeoutMs ?? this.inner.timeoutMs;
     const parsed = parseBridgeRequest(op, request);
     const body = encodeBridgeRequest(op, parsed);
     if (body.byteLength > BRIDGE_REQUEST_MAX_BYTES) throw new BridgeCallError("bridge_transport", `the ${op} request is over ${BRIDGE_REQUEST_MAX_BYTES} bytes`);
-    const headers = await signBridgeRequest({
+    const signed = await signBridgeRequest({
       call,
       keyId: this.inner.keyId,
       timestampMs: this.inner.now(),
@@ -137,6 +142,7 @@ export abstract class BridgeClient {
       body,
       signingKey: this.inner.signingKey,
     });
+    const headers = options.headers === undefined ? signed : { ...options.headers, ...signed };
     const url = `${this.inner.base}${call.path}`;
     let response: Response;
     const controller = new AbortController();

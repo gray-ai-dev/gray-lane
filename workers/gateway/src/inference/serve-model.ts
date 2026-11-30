@@ -8,6 +8,7 @@ import type { RateBound } from "@gray/holds";
 import type { JsonObject } from "@gray/json";
 import { type CanonicalRequest, NO_PRICING_FEATURES, type Protocol, type RequestedPricingFeatures, extractPricingFeatures, requestCompacts } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
+import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS } from "@gray/snapshot";
 import { admissionOutputCap, selectTranslation, translationTargets } from "@gray/translation";
 import { billedInputOf } from "../billed.ts";
 import type { Body } from "../body.ts";
@@ -251,7 +252,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     // keeps its own answer. A body not read whole, which no translation takes, and a continuation of an earlier
     // response, which no translation carries, keep the native answer too.
     if (laneMode && !run.routing.preference.verifiable && parsed.whole && rules.upstreams(canonical.model, protocol) === undefined && !continuesEarlierResponse(protocol, pinBody)) {
-      const offered = (r: RouteRecord) => routeServes(r.expiresAt, now) && r.model === canonical.model && r.protocol === protocol && tierAdmitted(run.routing.preference, r);
+      const offered = (r: RouteRecord) => routeServes(r.expiresAt, now) && r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS && r.model === canonical.model && r.protocol === protocol && tierAdmitted(run.routing.preference, r);
       if (snapshot.routes.some(offered) && !snapshot.routes.some((r) => offered(r) && capable(r, canonical, false))) rules = entryRulesWithout(snapshot, canonical.model, protocol);
     }
     const targets = translationTargets(rules, laneMode || viaEntry ? "off" : cfg.translationFallback, canonical.model, protocol, responsesMapped, live, laneMode ? "entry" : "operator");

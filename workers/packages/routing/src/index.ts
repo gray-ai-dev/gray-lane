@@ -1548,18 +1548,6 @@ export class Ranker {
     return this.feedHave;
   }
 
-  /**
-   * Forgets the buffered estimate of every record this ranker holds of the feed (r24): a TEE entry whose bridge no longer
-   * carries the estimates (ranking-base.ts) reads each route without one until a whole answer replaces the records.
-   */
-  dropFeedEstimates(): void {
-    for (const [root, summary] of this.feedRecords) {
-      if (summary.est === undefined) continue;
-      const { est: _est, ...rest } = summary;
-      this.feedRecords.set(root, rest);
-    }
-  }
-
   /** How many roots' records and keys' circuits this ranker holds of the feed (r17; the isolate's base, ranking-base.ts). */
   feedHeld(): { readonly records: number; readonly circuits: number } {
     return { records: this.feedRecords.size, circuits: this.feedCircuits.size };

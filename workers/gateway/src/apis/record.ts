@@ -235,6 +235,10 @@ export async function closeRate(run: ApiRunCore, response: Response): Promise<Re
     if (pending !== null) record(run, pending.status, pending.outcome, pending.code);
     return response;
   }
-  // The key's minute answers instead of the refusal that waited.
+  // The key's minute or live revocation answers instead of the refusal that waited.
+  if (over.code === "api_key_revoked") {
+    run.authResult = "revoked";
+    return refuse(run, over, "auth");
+  }
   return refuse(run, over, "key_rate");
 }

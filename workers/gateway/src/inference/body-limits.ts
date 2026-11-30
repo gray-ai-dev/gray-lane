@@ -69,8 +69,8 @@ export async function overRequestLimit(run: BodyLimitsRun, o: Dispatch, prepared
 
 /**
  * Whether a stack route would be sent a body past the lane's 4 MiB (relay standard v1.7 section 4): the client's
- * bytes, or their zero-retention expansion for the route. `stackPlan` and `peerPlan` refuse the same body; this
- * passes the route over before it takes a permit, as too small for the body.
+ * bytes, or their zero-retention expansion for the route. `stackPlan` refuses the same body; this passes the route
+ * over before it takes a permit, as too small for the body.
  */
 export function overStackLimit(run: BodyLimitsRun, route: RouteRecord, o: Dispatch, protocol: Protocol): boolean {
   const received = run.laneRelays.laneReceived;
@@ -93,7 +93,7 @@ export function overStackLimit(run: BodyLimitsRun, route: RouteRecord, o: Dispat
 
 /**
  * On an entry, the bytes its hop to `route`'s stack VM would carry for `baseBytes` (`peerHopBody`, out of its cache, so
- * the attempt sends what admission measured); null on a stack VM, or for a route `peerPlan` passes over for another
+ * the attempt sends what admission measured); null on a stack VM, or for a route `stackPlan` passes over for another
  * reason (no official upstream, a protocol the hop does not serve, ops that do not apply).
  */
 export function peerHopBytes(run: BodyLimitsRun, route: RouteRecord, baseBytes: Uint8Array, value: Json): Uint8Array | null {

@@ -395,7 +395,7 @@ export function passRoute(run: AttemptRun, d: Dispatcher, route: Route, label: s
 export function recordPass(run: AttemptRun, route: Route, label: string): void {
   run.admitting.skippedRoutes.push({ endpointId: route.record.endpointId, reason: label });
   run.admitting.modelPasses += 1;
-  if (label !== "circuit") run.admitting.recoveryOnly = false;
+  if (label !== "circuit" && label !== "relay_decline_rest") run.admitting.recoveryOnly = false;
 }
 
 /**

@@ -344,31 +344,77 @@ func (s *server) serveSignInControl(rec *responseRecorder, r *http.Request, entr
 	}
 }
 
+// signInGateState is the lease-gated account/vendor snapshot returned by stackOps.signInLeaseGate.
+type signInGateState struct {
+	now        time.Time
+	leaseEnded bool
+	known      bool
+	vendor     string
+	password   bool
+	held       bool
+	vendors    map[string]string
+}
+
+// signInLeaseGate is the single lease-enforcement gate shared by every sign-in control, prompt, view, pin,
+// and proxy route (DP2-04). Under o.mu it checks o.leaseEnded(now) and calls o.dropForLeaseLocked(), then
+// clears stale session state under st.mu when the lease has ended before returning the live account snapshot.
+func (o *stackOps) signInLeaseGate(st *signInState, accountID string, clearSessions bool) signInGateState {
+	o.mu.Lock()
+	now := o.now()
+	leaseEnded := o.leaseEnded(now)
+	if leaseEnded {
+		o.dropForLeaseLocked()
+	}
+	out := signInGateState{now: now, leaseEnded: leaseEnded, held: o.hold}
+	if !leaseEnded {
+		if accountID != "" {
+			if account := o.accounts[accountID]; account != nil && subscriptionAccount(account) {
+				out.known = true
+				out.vendor = account.vendor
+				out.password = account.login != nil
+			}
+		} else {
+			out.vendors = make(map[string]string, len(o.accounts))
+			for id, account := range o.accounts {
+				out.vendors[id] = account.vendor
+			}
+		}
+	}
+	o.mu.Unlock()
+	if leaseEnded && clearSessions && st != nil {
+		st.mu.Lock()
+		if accountID == "" {
+			clear(st.sessions)
+		} else {
+			delete(st.sessions, accountID)
+		}
+		st.mu.Unlock()
+	}
+	return out
+}
+
 // setPins takes the lane's pins and releases or ends the prompts that waited for one.
 func (s *server) setPins(pins map[string]string) {
-	o, st := s.ops, s.signIn
-	o.mu.Lock()
-	vendors := map[string]string{}
-	for id, account := range o.accounts {
-		vendors[id] = account.vendor
-	}
-	now := o.now()
-	o.mu.Unlock()
+	st := s.signIn
+	gate := s.ops.signInLeaseGate(st, "", true)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.pins = pins
+	if gate.leaseEnded {
+		return
+	}
 	for id := range st.sessions {
-		session := st.openLocked(id, now)
+		session := st.openLocked(id, gate.now)
 		if session == nil || session.template == "" || session.released {
 			continue
 		}
-		pinned, has := pins[vendors[id]+"\x00"+session.flow]
+		pinned, has := pins[gate.vendors[id]+"\x00"+session.flow]
 		switch {
 		case !has:
 		case pinned == session.template:
 			session.released, session.pinRequested = true, false
 		default:
-			st.refusePromptLocked(session, now)
+			st.refusePromptLocked(session, gate.now)
 		}
 	}
 }
@@ -391,12 +437,8 @@ func (s *server) serveLoginSession(rec *responseRecorder, r *http.Request, entry
 		return
 	}
 	o, st := s.ops, s.signIn
-	o.mu.Lock()
-	account := o.accounts[accountID]
-	known := account != nil && subscriptionAccount(account)
-	held := o.hold
-	now := o.now()
-	o.mu.Unlock()
+	gate := o.signInLeaseGate(st, accountID, !(action == "" && r.Method == http.MethodDelete))
+	now := gate.now
 	switch {
 	case action == "" && r.Method == http.MethodPut:
 		var wire wireLoginSession
@@ -409,11 +451,11 @@ func (s *server) serveLoginSession(rec *responseRecorder, r *http.Request, entry
 			refuse(errStackControlInvalid)
 			return
 		}
-		if !known {
+		if !gate.known {
 			refuse(errLoginAccountUnknown)
 			return
 		}
-		if held {
+		if gate.held {
 			refuse(errLoginHeld)
 			return
 		}
@@ -440,6 +482,10 @@ func (s *server) serveLoginSession(rec *responseRecorder, r *http.Request, entry
 			refuse(errLoginInputRefused)
 			return
 		}
+		if gate.leaseEnded {
+			refuse(errLoginSessionUnknown)
+			return
+		}
 		st.mu.Lock()
 		session := st.openLocked(accountID, now)
 		if session == nil || session.id != *wire.Session {
@@ -463,6 +509,10 @@ func (s *server) serveLoginSession(rec *responseRecorder, r *http.Request, entry
 			refuse(errStackControlInvalid)
 			return
 		}
+		if gate.leaseEnded {
+			refuse(errLoginSessionUnknown)
+			return
+		}
 		st.mu.Lock()
 		session := st.openLocked(accountID, now)
 		if session == nil || session.id != *wire.Session {
@@ -484,7 +534,9 @@ func (s *server) serveLoginSession(rec *responseRecorder, r *http.Request, entry
 			refuse(errLoginInputRefused)
 			return
 		}
-		if !st.deliverCallback(r.Context(), port, redirectPath, query) {
+		cbCtx, stopLease := o.withLeaseContext(r.Context())
+		defer stopLease()
+		if !st.deliverCallback(cbCtx, port, redirectPath, query) {
 			refuse(errLoginCallbackFailed)
 			return
 		}
@@ -612,15 +664,16 @@ func lastRun(outcome *loginOutcome) *opsLoginLastRun {
 }
 
 func (s *server) loginSessionsView() map[string]any {
-	o, st := s.ops, s.signIn
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	now := o.now()
+	st := s.signIn
+	gate := s.ops.signInLeaseGate(st, "", true)
+	views := []loginSessionView{}
+	if gate.leaseEnded {
+		return map[string]any{"as_of_ms": gate.now.UnixMilli(), "sessions": views}
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	views := []loginSessionView{}
 	for id := range st.sessions {
-		session := st.openLocked(id, now)
+		session := st.openLocked(id, gate.now)
 		if session == nil {
 			continue
 		}
@@ -642,13 +695,13 @@ func (s *server) loginSessionsView() map[string]any {
 				view.Prompt.CallbackPort = &port
 			}
 		case session.pinRequested:
-			if account := o.accounts[id]; account != nil {
-				view.PinRequest = &loginPinRequest{Vendor: account.vendor, Flow: session.flow, Template: session.template}
+			if vendor := gate.vendors[id]; vendor != "" {
+				view.PinRequest = &loginPinRequest{Vendor: vendor, Flow: session.flow, Template: session.template}
 			}
 		}
 		views = append(views, view)
 	}
-	return map[string]any{"as_of_ms": now.UnixMilli(), "sessions": views}
+	return map[string]any{"as_of_ms": gate.now.UnixMilli(), "sessions": views}
 }
 
 // ------------------------------------------------------------------------------------------- the container's view
@@ -769,25 +822,17 @@ func (s *server) serveLoginPrompt(rec *responseRecorder, r *http.Request, entry 
 		writePromptRefusal(rec, signInRuleForm)
 		return
 	}
-	o, st := s.ops, s.signIn
-	o.mu.Lock()
-	account := o.accounts[accountID]
-	known := account != nil && subscriptionAccount(account)
-	vendor := ""
-	if known {
-		vendor = account.vendor
-	}
-	held := o.hold
-	now := o.now()
-	o.mu.Unlock()
-	if !known {
+	st := s.signIn
+	gate := s.ops.signInLeaseGate(st, accountID, true)
+	if !gate.known {
 		refuse(errLoginAccountUnknown)
 		return
 	}
-	if held {
+	if gate.held {
 		refuse(errLoginHeld)
 		return
 	}
+	now, vendor := gate.now, gate.vendor
 	prompt, rule := checkPrompt(signInRows[vendor], *wire.URL, *wire.Flow)
 	st.mu.Lock()
 	defer st.mu.Unlock()

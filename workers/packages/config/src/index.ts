@@ -20,20 +20,14 @@
 
 import { DEPOSIT_TEXT_CROSS_CHECKS, depositLedgerProblem, depositSettings, type DepositConfig, type DepositJobsConfig } from "./deposit.ts";
 import { LEDGER_CROSS_CHECKS, ledgerSettings, type LedgerJobsConfig } from "./ledger.ts";
+import { LOCATION_HINTS, type LocationHint } from "./region.ts";
 
 export type WorkerName = "gateway" | "jobs" | "console" | "identity" | "alerts" | "content";
 export const DEPLOY_ENVS = ["local", "testnet", "production"] as const;
 export type DeployEnv = (typeof DEPLOY_ENVS)[number];
-/**
- * Durable Object location hints (C51 in docs/cloudflare-native.md section 14,
- * https://developers.cloudflare.com/durable-objects/reference/data-location/, read 2026-10-17); the same
- * list as workers/credit/src/lib/config.ts LOCATION_HINTS. @gray/account names its regions with these.
- */
-export const LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"] as const;
-export type LocationHint = (typeof LOCATION_HINTS)[number];
-/** The region rule itself (`region.ts`): the hint a request's `cf` blob names, shared by the gateway and the lane bridge. */
+/** The region rule and location hints (`region.ts`): shared by the gateway, account, and lane bridge. */
 export { durableObjectOverloaded, durableObjectReset } from "./platform.ts";
-export { DEFAULT_HOME_REGION, isLocationHint, requestRegion, type RequestPlace } from "./region.ts";
+export { DEFAULT_HOME_REGION, isLocationHint, LOCATION_HINTS, requestRegion, type LocationHint, type RequestPlace } from "./region.ts";
 /** The RPC surfaces between Workers and between two versions of one, and the rules a release keeps them by (`rpc.ts`). */
 export {
   ADDED_CALLS,
@@ -2930,6 +2924,20 @@ export const SETTINGS: readonly SettingSpec[] = [
     doc: "Wallets that become global administrators when they sign in (control_admins). The deploy task also syncs the table to this list.",
   },
   {
+    name: "AUTOMATION_WALLETS",
+    key: "automationWallets",
+    workers: ["console"],
+    type: "text",
+    default: "",
+    textCheck: walletListProblem,
+    source:
+      "Track B of the social sign-in switch (2026-11-27): under CONSOLE_SIGN_IN social only listed wallets sign in with a wallet, and Gray's own " +
+      "release and seeding tools sign in with wallets that are not administrators. The server has no such list.",
+    doc:
+      "Wallets that may still sign in with a wallet while CONSOLE_SIGN_IN is `social`, beside ADMIN_WALLETS: comma-separated, \"\" for none. " +
+      "A listed wallet gets no administrator row and no workspace role; its session has only what its account already has. Under `moss` the list changes nothing.",
+  },
+  {
     name: "CONSOLE_SIGN_IN",
     key: "consoleSignIn",
     workers: ["console"],
@@ -2971,11 +2979,11 @@ export const SETTINGS: readonly SettingSpec[] = [
         : "is not an e-mail address or `Name <address>`",
     source:
       "Sign-in codes and team invitations go out through Resend's HTTP API (POST https://api.resend.com/emails, resend.com/docs/api-reference, " +
-      "read 2026-11-24) with the secret RESEND_API_KEY, from an address on a sending domain of its own (auth.usefallback.com), so sign-in mail " +
+      "read 2026-11-24) with the secret RESEND_API_KEY, from an address on a sending domain of its own (auth.gray.ai), so sign-in mail " +
       "never shares a reputation with relay alerts.",
     doc:
       "The sender of sign-in codes and team invitation e-mails, an address or `Name <address>` on a domain verified with Resend (production: " +
-      "`Gray <noreply@auth.usefallback.com>`). Empty, or without the secret RESEND_API_KEY: those e-mails are not sent and their routes answer 503.",
+      "`Gray <noreply@auth.gray.ai>`). Empty, or without the secret RESEND_API_KEY: those e-mails are not sent and their routes answer 503.",
   },
   {
     name: "GOOGLE_OAUTH_CLIENT_ID",
@@ -6175,6 +6183,8 @@ export interface ConsoleConfig extends DepositConfig {
   readonly opencodeSmallModel: string;
   /** Comma-separated; workers/console reads it as a list. */
   readonly adminWallets: string;
+  /** AUTOMATION_WALLETS: comma-separated; the wallets besides adminWallets that sign in under `social`. */
+  readonly automationWallets: string;
   /** CONSOLE_SIGN_IN: which sign-in the console's pages offer. */
   readonly consoleSignIn: "moss" | "social";
   /** WEBAUTHN_RP_ID: the passkeys' relying party id; "" when passkeys are off. */

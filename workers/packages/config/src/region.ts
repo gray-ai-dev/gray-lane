@@ -1,4 +1,10 @@
-import { LOCATION_HINTS, type LocationHint } from "./index.ts";
+/**
+ * Durable Object location hints (C51 in docs/cloudflare-native.md section 14,
+ * https://developers.cloudflare.com/durable-objects/reference/data-location/, read 2026-10-17); the same
+ * list as workers/credit/src/lib/config.ts LOCATION_HINTS. @gray/account names its regions with these.
+ */
+export const LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"] as const;
+export type LocationHint = (typeof LOCATION_HINTS)[number];
 
 /**
  * The region of a request: the Durable Object location hint its account and endpoint shards live in,

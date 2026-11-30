@@ -38,20 +38,12 @@ import { requestDeadline } from "./request-body.ts";
 export interface StackPeerRun extends RecordRun, ZdrRun {}
 
 /**
- * What an attempt at a stack route is made of (S23), or why none can be made. Only an entry sends one, over the peer
- * hop (`peerPlan`); a stack relay's own VM serves no customer key (`lane_entry_required`), so any other lane has none.
+ * What an attempt at a stack route is made of (S23, docs/confidential-lane-stack-routing.md section 4.5), or why none
+ * can be made: the client's bytes held whole (or their zero-retention expanded bytes), a protocol the hop serves, an
+ * official upstream, and a usable peer of the route's relay. Only an entry plans one: a stack relay's own VM refuses
+ * every customer key (`lane_entry_required`), and a lane with no peers routes no stack route (`laneRoutes`).
  */
 export function stackPlan(run: StackPeerRun, route: Route, o?: Dispatch): StackPlan {
-  if (entryPeers(run) !== null) return peerPlan(run, route, o);
-  return { ok: false, code: "config_unready" };
-}
-
-/**
- * What an entry's attempt at a stack route is made of (docs/confidential-lane-stack-routing.md section 4.5): the
- * client's bytes held whole (or their zero-retention expanded bytes), a protocol the hop serves, an official
- * upstream, and a usable peer of the route's relay.
- */
-export function peerPlan(run: StackPeerRun, route: Route, o?: Dispatch): StackPlan {
   const peers = entryPeers(run)!;
   const lane = route.record.lane;
   if (run.laneRelays.laneReceived === null) return { ok: false, code: "body_not_held" };
@@ -136,7 +128,7 @@ export function peerCall(run: StackPeerRun, plan: Extract<StackPlan, { ok: true 
   run.receipt.laneReceiptId ??= newLaneReceiptId();
   const baseBytes = plan.expansion?.changed ? plan.expansion.expandedBytes : run.laneRelays.laneReceived!;
   const conversation = attempt.route.record.lane === undefined || attempt.route.record.lane === null ? undefined : laneConversationFor(run, attempt.route.record.lane.relayId);
-  // `peerPlan` made this relay's hop body (a usable peer of the route's relay), so it is there.
+  // `stackPlan` made this relay's hop body (a usable peer of the route's relay), so it is there.
   const hop = peerHopBody(run, protocol, attempt.route.record.lane!.relayId, plan.vendor, baseBytes, o.parsed.value)!;
   const url = run.request.url;
   const query = stackRawQuery(url);
@@ -270,10 +262,11 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
     return { kind: "stopped", stop: null, error };
   }
   if (outcome.kind === "not_dialed") {
-    // The container's decline, which the stack VM names only with egress's record of no vendor call, counts against nothing:
-    // with no outcome to observe and nothing sent, the recovery lease the attempt took over goes back, as the server's
-    // `close_attempt` gives back that of an attempt neither observed nor sent. Any other not dialed counts as a
-    // connection that failed, observed: the lease stays with it.
+    // The container's decline, which the stack VM names only with egress's record of no vendor call, stays out of the
+    // normal circuit breaker and ranking samples: the isolate-local ranking recovery lease goes back here
+    // (`abandonLease`), while `failAttempt(..., declined)` releases the endpoint shard permit as
+    // `not_counted: relay_declined` so `EndpointRootCore` tracks the separate per-route all-declined rest and advances
+    // backoff if this attempt held a decline-rest probe lease. Any other not dialed counts as a failed connection.
     const declined = outcome.code === RELAY_DECLINED;
     if (declined) abandonLease(run, attempt.route);
     failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, declined);

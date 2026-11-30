@@ -834,7 +834,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     closeScheduler,
   );
   // P2c-2: with a KMS lease, the stack services read the store through its gate (no account while it does not serve).
-  const kmsLease = options.kmsLease === true ? new KmsLeaseGate() : null;
+  const kmsLease = options.kmsLease === true ? new KmsLeaseGate(now) : null;
   const bridgeOptions = { baseUrl: options.bridgeUrl, keyId: options.laneKeyId, signingKey: bridgeSigner, ...(options.fetch === undefined ? {} : { fetch: options.fetch }), now };
   let vault: LaneVault | null = null;
   let bootBox: LaneBootBox | null = null;
@@ -869,6 +869,8 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
         previousDisk: vaultDiskClient(vaultSettings.disk, VAULT_PREV_DISK_URL),
         // P7 (13.4): a draining instance's last upload, marked final.
         final: (base) => pair.final(base),
+        // DP2-04: wait for a serving KMS lease before opening on boot or accepting deliveries/rewraps.
+        ...(kmsLease === null ? {} : { leaseServing: () => kmsLease.serving() }),
         now,
         background: keepRequestAlive,
         // P7 (13.4): only the serving instance writes; a merge's accounts reach the document at once.
@@ -894,6 +896,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
       disk: bootDiskClient(vaultSettings.disk),
       keys,
       copy: pair.member("boot"),
+      ...(kmsLease === null ? {} : { leaseServing: () => kmsLease.serving() }),
       now,
       background: keepRequestAlive,
       // The vault that follows the designation: the running one, or in the empty slot one made for an image.

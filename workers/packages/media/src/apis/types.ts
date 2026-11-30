@@ -109,8 +109,15 @@ export interface ApiRequest {
   readonly model: string;
   /** The upstream answers as a stream rather than one body. */
   readonly stream: boolean;
-  /** Unit-price selectors, most specific first, e.g. `["1024x1024:high", "1024x1024"]`; the offer's `*` price applies when none matches. */
+  /** Unit-price selectors, most specific first, e.g. `["1024x1024:high", "1024x1024"]`; the offer's `*` price applies when none matches unless `strictSelectors` is true. */
   readonly selectors: readonly string[];
+  /**
+   * When true, a route must explicitly price one of `selectors` in `unit_prices` and must not fall back to `*`
+   * (used by video requests with elevated pricing modifiers such as `audio`, non-default `mode`/`quality`, or `resolution`).
+   */
+  readonly strictSelectors?: boolean;
+  /** Human-readable detail of the strict pricing modifiers requested, for `400 unsupported_parameter` refusals. */
+  readonly strictSelectorDetail?: { readonly param: string; readonly summary: string };
   readonly bound: Bound;
   readonly body: ApiBody;
 }

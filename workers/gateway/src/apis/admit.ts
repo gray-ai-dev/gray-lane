@@ -266,9 +266,9 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     // the workspace id (deploy/tee/IMPLEMENTATION_NOTES.md §9, "public_logs").
     if (resolved !== null) console.log(JSON.stringify(laneSafeLog({ level: "info", event: "admission_degraded_resolved", alert_key: resolved, home_shard: shardName(admitted.home), workspace: key.workspaceId })));
   }
-  // The admission counted the request against its key's minute, or refused it for the minute: its end makes no count.
-  // No account shard answered the admission (`unavailable`): its end does not ask one again.
-  if (admitted.result.ok || admitted.result.code === "key_rate_limit" || admitted.result.code === "unavailable") run.rateOpen = false;
+  // The admission counted the request against its key's minute, refused it for the minute or a revoked key, or
+  // no account shard answered (`unavailable`): either way its end makes no second shard count.
+  if (admitted.result.ok || admitted.result.code === "key_rate_limit" || admitted.result.code === "revoked" || admitted.result.code === "unavailable") run.rateOpen = false;
   if (!admitted.result.ok) {
     if (headPermit !== null) run.ctx.waitUntil(headPermit.then((h) => (h.ok ? releasePermit(endpoints(run), run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
     // A media request's hold is its stated bound: no smaller one fits (apis/mod.rs `admit`), so nothing is refit. The

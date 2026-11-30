@@ -7,7 +7,7 @@ import type { Protocol } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RoutingEvidence, type RoutingParams } from "@gray/routing";
 import { accountBlockIsolate } from "./account-blocks.ts";
 import { RequestBudget } from "./budget.ts";
-import { ClientPresence } from "./client.ts";
+import { AFTER_CLIENT_LEFT_MS, ClientPresence } from "./client.ts";
 import { Dispatcher, type ColdPass } from "./dispatcher.ts";
 import type { ReleaseFacts } from "./endpoints.ts";
 import { originsOf } from "./hosts.ts";
@@ -59,8 +59,10 @@ export type { EntryDeps, MediaCandidate } from "./apis/state.ts";
  *  9. a video create records its job behind the lane bridge and hands the hold to it (`createEntryVideo`): any
  *     replica polls and settles it (lane/video-jobs.ts).
  *
- * A client that leaves ends the upstream at once and pays nothing, unless the upstream's answer is already whole
- * (docs/cloudflare-native.md 5.6). An answer that reports no usage is delivered free (USAGE_MISSING `free`, the owner's
+ * A client that leaves does not end an answer already underway: the upstream is read on within what is left of the
+ * Worker's post-disconnect window (AFTER_CLIENT_LEFT_MS less the settlement's budget) and charged when it finishes
+ * validly; an upstream still open then is cut and free (docs/cloudflare-native.md 5.6). An answer that reports no
+ * usage is delivered free (USAGE_MISSING `free`, the owner's
  * rule of 2026-10-16) or refused (`refuse`). The model's refusal of the request is delivered as it came, charged
  * nothing and neither for nor against the route. The request's record carries no client fingerprint, and a receipt
  * binds what was received, forwarded and returned. A request for a model the entry has no route of on its API gets the
@@ -307,7 +309,9 @@ export class ModelApiRun implements ApiRunCore {
     this.requestId = newRequestId(this.started);
     // As inference.ts: the pre phase runs from the arrival, the snapshot's read its first wait.
     this.budget = new RequestBudget(deps.clock, deps.cfg.requestPreBudgetMs, deps.cfg.requestPostBudgetMs, this.started);
-    this.presence = new ClientPresence(request.signal, deps.clock);
+    // As inference.ts: an answer already underway is read on for what is left of the 30 s after the client left
+    // (AFTER_CLIENT_LEFT_MS, C3) less the settlement's retries (client.ts `readOnMs`).
+    this.presence = new ClientPresence(request.signal, deps.clock, Math.max(0, AFTER_CLIENT_LEFT_MS - deps.cfg.accountAdmitBudgetMs));
     const url = new URL(request.url);
     this.path = declared?.path ?? url.pathname;
     this.origins = originsOf(deps.cfg, url);

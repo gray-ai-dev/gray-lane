@@ -285,6 +285,7 @@ export class LaneLoginSessions {
     const image = this.#options.image;
     // Egress keeps pins in memory: the image's table goes with every start (an egress restart lost it).
     if (image !== null) await this.#pushPins(image);
+    if (this.#options.held()) return withdraw(refusal(503, "login_held", "this VM is being replaced by a new release: run the command again in a few minutes"));
     const put = await this.#egress(`${LOGIN_SESSIONS_URL}${encodeURIComponent(account.account_id)}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
@@ -298,6 +299,10 @@ export class LaneLoginSessions {
       if (code === "route_refused" || put.status === 404 || put.status === 405) return withdraw(refusal(501, "login_unsupported", "this VM's Gray release has no sign-in inside the VM yet"));
       this.#log({ level: "warn", event: "lane_login_start_refused", relay_id: this.#options.relayId, account_id: account.account_id, status: put.status, code });
       return withdraw(refusal(502, "egress_refused", "this VM's egress refused the session"));
+    }
+    if (this.#options.held()) {
+      await this.#dropAtEgress(session);
+      return withdraw(refusal(503, "login_held", "this VM is being replaced by a new release: run the command again in a few minutes"));
     }
     session.keySha256 = await sha256Hex(key);
     this.#log({ level: "info", event: "lane_login_started", relay_id: this.#options.relayId, account_id: account.account_id });
@@ -319,6 +324,10 @@ export class LaneLoginSessions {
     if (session === null) return UNKNOWN_SESSION();
     await this.#refresh(session);
     if (session.endedMs !== null) return { status: 200, body: this.#view(session) };
+    if (this.#options.held()) {
+      await this.#end(session, "held");
+      return { status: 200, body: this.#view(session) };
+    }
     if (session.prompt === null || session.prompt.kind !== "url" || session.prompt.flow === "callback") {
       return refusal(409, "login_input_unexpected", "this sign-in does not take a pasted input now");
     }
@@ -340,6 +349,10 @@ export class LaneLoginSessions {
     if (session === null) return UNKNOWN_SESSION();
     await this.#refresh(session);
     if (session.endedMs !== null) return { status: 200, body: this.#view(session) };
+    if (this.#options.held()) {
+      await this.#end(session, "held");
+      return { status: 200, body: this.#view(session) };
+    }
     const prompt = session.prompt;
     if (prompt === null || prompt.kind !== "url" || prompt.flow !== "callback" || prompt.callback === null) {
       return refusal(409, "login_callback_unexpected", "this sign-in does not take a browser callback now");
@@ -378,6 +391,7 @@ export class LaneLoginSessions {
         continue;
       }
       if (now >= session.expiresMs) await this.#end(session, "expired");
+      else if (this.#options.held()) await this.#end(session, "held");
       else if (now - session.lastSeenMs >= RELAY_LOGIN_IDLE_MS) await this.#end(session, "idle");
     }
   }

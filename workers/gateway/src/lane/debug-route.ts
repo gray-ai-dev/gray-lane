@@ -9,10 +9,11 @@ import {
   type DebugSigner,
 } from "@gray/attest";
 import { get, parseSerde } from "@gray/json";
-import { keyHash } from "../auth.ts";
+import { hasQueryCredentials, keyHash } from "../auth.ts";
+import { QUERY_CREDENTIALS_UNSUPPORTED_MESSAGE } from "../customer-edge-auth.ts";
 import type { StoredPeerAttempt } from "./peer-model.ts";
 import { late, presentedToken } from "./receipt-route.ts";
-import { aciJson, receiptUnauthorized } from "./receipts.ts";
+import { aciJson, receiptLookupUnavailable, receiptUnauthorized } from "./receipts.ts";
 import type { LaneReceiptStore, StoredReceipt } from "./types.ts";
 
 /**
@@ -22,10 +23,13 @@ import type { LaneReceiptStore, StoredReceipt } from "./types.ts";
  * - `POST /v1/aci/requests/{request_id}/debug`: authorize; the answer is the signed grant (`@gray/attest` `debug_grant`).
  * - `GET /v1/aci/requests/{request_id}/debug`: the grant made for it, if any.
  *
- * **Who may.** The key that made the request, checked as the receipt route checks it: the SHA-256 of the presented key
- * against the owner this entry recorded when it served the request. Nothing Gray's control plane holds or says takes
- * part: the console, the bridge and the database cannot make this entry grant. No key is 401; a request this entry does
- * not hold (unknown, past its receipt's hour, or another key's) is one 404 `request_not_found`.
+ * **Who may.** The key that made the request, checked as the receipt route checks it: query-string credentials
+ * refused, canonical edge key check (`knownKey`: snapshot key active and bounded stale root check), AND the
+ * SHA-256 of the presented key against the owner this entry recorded when it served the request. Gray's control
+ * plane cannot forge a grant (the entry still requires the customer's own presented key matching the recorded
+ * owner), and revoking, disabling, or expiring a key blocks further grants and reads. No key is 401; an unusable
+ * key or a request this entry does not hold (unknown, past its receipt's hour, or another key's) is one 404
+ * `request_not_found`.
  *
  * **What it does.** For each relay attempt of the request (a peer attempt with an inner receipt: one the hop's `end`
  * carried, or one fetched late and checked as the peers route does), the entry asks that attempt's stack VM over the
@@ -120,6 +124,12 @@ export interface DebugRouteDeps {
   /** PEER_FOLLOW_UP_MS: the bound of one late inner-receipt fetch. */
   readonly followUpMs: number;
   readonly clock: () => number;
+  /**
+   * Whether the presented key is authorized by `authenticateCustomerEdge` (snapshot key present, not revoked,
+   * disabled, expired or viewer, and bounded stale root check when stale), asked before looking up the
+   * receipt or contacting a stack VM. Absent: unit tests without a snapshot.
+   */
+  readonly knownKey?: () => Promise<"known" | "unknown" | "unavailable">;
 }
 
 type GrantResult = { readonly ok: true; readonly grant: DebugGrant } | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
@@ -143,8 +153,20 @@ export function debugRequestIdOf(rest: string): string | null {
 
 export async function serveDebugGrant(request: Request, deps: DebugRouteDeps, requestId: string): Promise<Response> {
   if (request.method !== "POST" && request.method !== "GET") return aciJson(405, { error: "METHOD_NOT_ALLOWED" }, deps.keysetDigest, { allow: "GET, POST" });
+  if (hasQueryCredentials(new URL(request.url))) {
+    return aciJson(
+      400,
+      { error: { type: "invalid_request_error", code: "query_credentials_unsupported", message: QUERY_CREDENTIALS_UNSUPPORTED_MESSAGE } },
+      deps.keysetDigest,
+    );
+  }
   const presented = presentedToken(request.headers);
   if (presented === null) return receiptUnauthorized(deps.keysetDigest);
+  if (deps.knownKey !== undefined) {
+    const known = await deps.knownKey();
+    if (known === "unknown") return problem(deps, 404, "not_found", "request_not_found", "No request with this id was made with this key on this entry in the last hour.");
+    if (known === "unavailable") return receiptLookupUnavailable(deps.keysetDigest);
+  }
   const entry = deps.receipts.byRequest(requestId, await keyHash(presented));
   if (entry === null) return problem(deps, 404, "not_found", "request_not_found", "No request with this id was made with this key on this entry in the last hour.");
   if (request.method === "GET") {

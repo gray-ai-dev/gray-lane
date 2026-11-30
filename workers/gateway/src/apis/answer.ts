@@ -118,18 +118,27 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       }
       return;
     }
+    if (!current.started) {
+      handOver(errorResponse(run, new ApiError(499, "client_cancelled")));
+    }
     run.responseBytes = current.written;
     run.responseComplete = out.delivered;
     try {
-      record(run, 200, "completed", null);
+      if (out.delivered || !run.presence.gone) {
+        record(run, 200, "completed", null);
+      } else {
+        const code = run.presence.reason === "client_read_timeout" ? "client_read_timeout" : "client_cancelled";
+        record(run, current.started ? 200 : 499, "cancelled", code);
+      }
     } catch (error) {
       abandon(run, error, "record_failed");
     }
   })();
   const relayed = relay.catch((error: unknown) => {
     const started = reader?.started === true;
-    if (!started && run.billing === "charged") {
-      // Charged at the shard before `handOver`: mark unsettled so gray-jobs refunds the undelivered answer.
+    const wasCharged = !started && run.billing === "charged";
+    if (wasCharged) {
+      // Charged at the shard before `handOver`: mark unsettled with `billing_finalize_failed` so gray-jobs refunds the undelivered answer.
       run.billing = "unsettled";
       run.charged = null;
       run.chargedSides = null;
@@ -142,7 +151,7 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       record(run, 200, "failed", "internal_error");
       return;
     }
-    handOver(refuse(run, new ApiError(500, "internal_error"), run.admission));
+    handOver(refuse(run, wasCharged ? new ApiError(503, "billing_finalize_failed") : new ApiError(500, "internal_error"), run.admission));
   });
   run.ctx.waitUntil(relayed);
   return handed;
@@ -159,9 +168,9 @@ export function answerFailed(run: ApiRunCore, attempt: Attempt, reader: MediaAns
   if (reader.started) {
     reader.abort(error.code);
     run.responseBytes = reader.written;
-    record(run, 200, "interrupted", error.code);
+    record(run, 200, run.presence.gone ? "cancelled" : "interrupted", error.code);
     return;
   }
   handOver(errorResponse(run, error));
-  record(run, error.status, "failed", error.code);
+  record(run, error.status, run.presence.gone ? "cancelled" : "failed", error.code);
 }

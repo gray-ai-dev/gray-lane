@@ -35,8 +35,6 @@ import {
 import { ApiError, ERROR_BODY_LIMIT } from "@gray/errors";
 import { get, isObject, parseStrict, parseStrictBytes, type Json, type JsonObject } from "@gray/json";
 import {
-  DEFAULT_MAX_ITEMS,
-  DEFAULT_MAX_TOTAL_BYTES,
   GRAY_LANE_RESPONSE_REWRITES_V1_ID,
   GRAY_LANE_REWRITES_V1,
   isPositionForProtocol,
@@ -357,21 +355,6 @@ export function stackRouteOf(config: StackRelayConfig, route: { readonly model: 
   return config.routes.find((r) => r.requested_model === route.model && r.protocol === route.protocol && r.vendor === route.vendor && r.upstream_model === route.upstreamModel) ?? null;
 }
 
-/**
- * The prompt bytes a relay's appends can add to one request of `protocol` (the hold's reserve, design
- * v2 §C.4 as the sealed-credential lane applies it): its DEFAULT_MAX_ITEMS largest templates at the
- * protocol's positions, at most DEFAULT_MAX_TOTAL_BYTES — egress's append limits, whose defaults are
- * these constants (S18, the parity test in deploy/tee/egress).
- */
-export function stackAppendReserveBytes(protocol: LaneProtocol, appends: readonly StackRelayAppend[]): number {
-  const largest = appends
-    .filter((entry) => isPositionForProtocol(protocol, entry.position))
-    .map((entry) => entry.bytes)
-    .sort((left, right) => right - left)
-    .slice(0, DEFAULT_MAX_ITEMS)
-    .reduce((total, bytes) => total + bytes, 0);
-  return Math.min(largest, DEFAULT_MAX_TOTAL_BYTES);
-}
 
 /** A rid: 128 random bits in lower hex (§1). */
 export function newStackRid(): string {

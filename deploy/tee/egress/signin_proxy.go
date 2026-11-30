@@ -67,26 +67,17 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 		refuseHost()
 		return
 	}
-	o := s.ops
-	o.mu.Lock()
-	account := o.accounts[accountID]
-	vendor := ""
-	if account != nil && subscriptionAccount(account) {
-		vendor = account.vendor
-	}
-	password := account != nil && account.login != nil
-	held := o.hold
-	o.mu.Unlock()
-	if vendor == "" {
+	gate := s.ops.signInLeaseGate(st, accountID, true)
+	if !gate.known {
 		refuse(errLoginAccountUnknown)
 		return
 	}
-	if held {
+	if gate.held {
 		refuse(errLoginHeld)
 		return
 	}
 	// A host of the row's calls; for a password account also one of its sign-in steps' (signin_rows.go).
-	if !signInRows[vendor].tunnelHost(host, password) {
+	if !signInRows[gate.vendor].tunnelHost(host, gate.password) {
 		refuseHost()
 		return
 	}
@@ -124,7 +115,7 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 		defer st.tunnels.Add(-1)
 		defer func() { _ = conn.Close() }()
 		defer recoverTunnel("sign-in")
-		s.serveTunnel(&bufferedConn{Conn: conn, reader: buffered.Reader}, host, accountID, vendor, password, leaf)
+		s.serveTunnel(&bufferedConn{Conn: conn, reader: buffered.Reader}, host, accountID, leaf)
 	}()
 }
 
@@ -153,7 +144,7 @@ func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
 // serveTunnel ends TLS for host and serves the requests inside, over HTTP/2 or HTTP/1.1 as the handshake chose, until
 // the client closes or goes idle.
-func (s *server) serveTunnel(conn net.Conn, host, accountID, vendor string, password bool, leaf *tls.Certificate) {
+func (s *server) serveTunnel(conn net.Conn, host, accountID string, leaf *tls.Certificate) {
 	// The sign-in calls reach the vendor with the container's own handshake, session state and HTTP framing, as relay
 	// calls in a vendor tunnel do (mirror_tunnel.go).
 	tlsConn, hello, sessInfo, reason, err := tunnelHandshake(conn, host, leaf, signInHandshakeCap, tunnelProtocols, s.mirrorBinder(), func(h *mirroredHello) (*mirroredHello, string) {
@@ -198,7 +189,7 @@ func (s *server) serveTunnel(conn net.Conn, host, accountID, vendor string, pass
 					writeHelloRefusal(rec, reason)
 					return
 				}
-				s.tunnelCall(rec, r.WithContext(context.WithValue(r.Context(), mirrorHelloKey{}, hello)), entry, host, accountID, vendor, password)
+				s.tunnelCall(rec, r.WithContext(context.WithValue(r.Context(), mirrorHelloKey{}, hello)), entry, host, accountID)
 			})
 		}),
 		// A sign-in call is a few KiB: a tunnel that sends nothing gives its slot back within signInTunnelIdle.
@@ -221,7 +212,7 @@ func (s *server) serveTunnel(conn net.Conn, host, accountID, vendor string, pass
 }
 
 // tunnelCall is one request inside a tunnel: the sign-in route's checks and call, for the tunnel's account and host.
-func (s *server) tunnelCall(rec *responseRecorder, r *http.Request, entry *requestLog, host, accountID, vendor string, password bool) {
+func (s *server) tunnelCall(rec *responseRecorder, r *http.Request, entry *requestLog, host, accountID string) {
 	entry.Route = routeSignInProxyCall
 	refuse := func(code string) {
 		entry.Error = code
@@ -249,7 +240,8 @@ func (s *server) tunnelCall(rec *responseRecorder, r *http.Request, entry *reque
 		refuse(errLoginMethodRefused)
 		return
 	}
-	call := &signInCall{srv: s, account: accountID, vendor: vendor, password: password}
+	// vendor and password are read from the live account inside loginCall so an open tunnel tracks config pushes.
+	call := &signInCall{srv: s, account: accountID}
 	s.ops.loginCall(rec, r.WithContext(context.WithValue(r.Context(), signInCallKey{}, call)), accountID, host, rawPath, entry)
 }
 

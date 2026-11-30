@@ -10,9 +10,9 @@ import { customerRates, storedEvidence, usageCost } from "@gray/ledger-keys";
 import { type ApiRequest, DEFAULT_RESERVED_SECONDS, VIDEO_CREATE_RESPONSE_BYTES, videoJobId } from "@gray/media";
 import { ZERO_COUNTERS } from "@gray/protocol";
 import { workspaceHome } from "../account.ts";
+import { verifyStaleKey } from "../customer-edge-auth.ts";
 import { countedFailure } from "../dispatcher.ts";
 import { judgeEvidence, mediaEvidence } from "../evidence.ts";
-import { checkStaleKey, type KeyLookup } from "../key-lookup.ts";
 import { countLiveKeyRate } from "../key-rate.ts";
 import { laneSafeLog, responseHash } from "../lane/hooks.ts";
 import { type VideoJobIo, advanceVideoJob, pollVideoJob, readWhole, videoJobRoute, videoJobVisible } from "../lane/video-jobs.ts";
@@ -31,9 +31,27 @@ import { fail } from "./failure.ts";
  * is signed for it. Null when the store holds no such job: the request goes on as a new one. A store that cannot be
  * read is `503 video_store_unavailable`: going on would ask a provider for a second video.
  */
-export async function replayEntryVideo(run: ApiRunCore, snapshot: GatewaySnapshot, key: KeyRecord, snapshotStale: boolean): Promise<Response | null> {
+export async function replayEntryVideo(run: ApiRunCore, snapshot: GatewaySnapshot, key: KeyRecord, snapshotStale = false): Promise<Response | null> {
   const io = videoIo(run);
   if (io === null) return null;
+  if (snapshotStale) {
+    const staleErr = await verifyStaleKey({
+      key,
+      snapshot,
+      stale: true,
+      keyRevoked: run.deps.keyRevoked,
+      timeoutMs: Math.min(run.deps.cfg.internalCallTimeoutMs, run.budget.preWait(run.deps.cfg.internalCallTimeoutMs)),
+      event: "video_replay_key_check_failed",
+      outbound: run.outbound,
+      ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
+      lane: true,
+    });
+    if (staleErr !== null) {
+      run.rateOpen = false;
+      run.authResult = staleErr.code === "api_key_revoked" ? "revoked" : "unavailable";
+      return refuse(run, staleErr, "auth");
+    }
+  }
   run.admission = "idempotency";
   let job: LaneVideoJob | null;
   try {
@@ -43,23 +61,8 @@ export async function replayEntryVideo(run: ApiRunCore, snapshot: GatewaySnapsho
   }
   if (job === null || job.requestId !== run.requestKey || !videoJobVisible(job, key)) return null;
   run.model = job.model;
-  if (snapshotStale && run.deps.keyRevoked !== undefined) {
-    const lookup: KeyLookup = {
-      cfg: run.deps.cfg,
-      snapshots: run.deps.snapshots,
-      source: run.deps.source,
-      background: (p) => run.ctx.waitUntil(p),
-      outbound: run.outbound,
-      lane: true,
-    };
-    try {
-      await checkStaleKey({ key, snapshot, stale: true }, run.deps.keyRevoked, lookup, "video_replay_key_check_failed");
-    } catch (error) {
-      run.rateOpen = false;
-      return refuse(run, error instanceof ApiError ? error : new ApiError(503, "auth_snapshot_expired").withRetryAfter(2n), "auth");
-    }
-  }
-  // Count against the key's minute and enforce live revocation before polling upstream (`NEW-05`).
+  // Count against the key's minute and enforce live revocation before polling upstream (`NEW-05`; stale-snapshot check
+  // ran above via `verifyStaleKey` before touching the video store).
   const waitMs = run.budget.preWait(run.deps.cfg.accountAdmitAttemptMs);
   const over =
     waitMs <= 0
@@ -96,6 +99,11 @@ export async function replayEntryVideo(run: ApiRunCore, snapshot: GatewaySnapsho
   run.ttfbMs = run.deps.clock() - run.started;
   runRecord(run, 200, "completed", null);
   return new Response(body, { status: 200, headers: { "content-type": "application/json", "content-length": String(body.length), "x-request-id": run.requestKey! } });
+}
+
+/** Whether two hold tokens refer to the same shard hold. */
+function sameHold(a: LaneVideoJobCreate["hold"], b: LaneVideoJobCreate["hold"]): boolean {
+  return a.epoch === b.epoch && a.seq === b.seq && a.shard.workspace === b.shard.workspace && a.shard.region === b.shard.region && a.shard.index === b.shard.index;
 }
 
 /**
@@ -195,7 +203,21 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   };
   // The provider's answer is read: the record and a terminal object's settlement wait what the post phase leaves.
   run.budget.startPost();
-  const put = await putVideoJob(run, io, create);
+  let put = await putVideoJob(run, io, create);
+  if (put === null) {
+    // A put whose reply was lost may still have committed the record: probe before releasing the hold.
+    const probeMs = run.budget.postWait(LANE_BRIDGE_CALL_MS);
+    if (probeMs > 0) {
+      try {
+        const stored = await run.outbound.run(() => io.store.get(create.id, probeMs));
+        if (stored !== null) {
+          put = { outcome: sameHold(stored.hold, create.hold) ? "same" : "conflict", job: stored };
+        }
+      } catch {
+        console.warn(JSON.stringify({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: create.id, op: "get", tries: 1 }));
+      }
+    }
+  }
   if (put === null || put.outcome === "conflict") {
     const code = put === null ? "video_store_unavailable" : "video_job_unrecorded";
     console.error(
@@ -210,7 +232,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, code);
     // A hold the record under this id already owns stays that record's; any other is released.
     const recorded = put?.job.hold;
-    if (recorded !== undefined && recorded.epoch === create.hold.epoch && recorded.seq === create.hold.seq && recorded.shard.workspace === create.hold.shard.workspace && recorded.shard.region === create.hold.shard.region && recorded.shard.index === create.hold.shard.index) run.holdDecided = true;
+    if (recorded !== undefined && sameHold(recorded, create.hold)) run.holdDecided = true;
     return fail(run, put === null ? new ApiError(503, "video_store_unavailable").withRetryAfter(1n) : new ApiError(502, "video_job_unrecorded"), code, attempt, 0);
   }
   // The hold is the job's from here: the first read of a terminal state settles it, on any replica.

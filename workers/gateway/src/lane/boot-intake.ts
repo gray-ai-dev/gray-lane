@@ -100,6 +100,8 @@ export interface LaneBootBoxOptions {
   readonly log?: (line: Record<string, unknown>) => void;
   /** Keeps a queued step with the request that queued it (`background.ts`). */
   readonly background?: Background;
+  /** DP2-04: whether the KMS lease currently serves; checked inside `#deliver` and `deliverStaged` after each `await`. */
+  readonly leaseServing?: () => boolean;
 }
 
 /** What the relay's tool prints and acts on. Nothing secret: versions, the designation's public members. */
@@ -147,6 +149,17 @@ export async function recordSha256(text: string): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/**
+ * Explicit lifecycle state machine for `LaneBootBox` (DP2-04):
+ * - `active`: lease serves (or no lease gate is configured); owns a monotonic `epoch` bumped on every
+ *   committed box or drop so stale async deliveries and staged deliveries cannot commit past a transition.
+ * - `dropped`: KMS lease has not yet served, refused, or expired; refuses all `deliver()` and `deliverStaged()`
+ *   commits until activated under a serving lease.
+ */
+export type BootBoxPhase =
+  | { readonly kind: "active"; readonly epoch: number }
+  | { readonly kind: "dropped"; readonly epoch: number };
+
 export class LaneBootBox {
   readonly #options: LaneBootBoxOptions;
   readonly #binding: RecordBinding;
@@ -155,8 +168,8 @@ export class LaneBootBox {
   #lastVersion = 0n;
   /** The image the last box this boot took designates (the empty slot keeps the accounts for it). */
   #designated: string | null = null;
-  /** Grows with every box taken and every lease refusal: a staged delivery that began before one does not commit. */
-  #generation = 0;
+  /** Single discriminated-union phase + monotonic epoch governing boot-box and staged-vault commits. */
+  #phase: BootBoxPhase;
   /** The empty slot: the vault that follows the designation on the disk. */
   #staged: LaneVault | null = null;
   #pending: { readonly text: string; readonly version: number; readonly vaultVersion: number | null } | null = null;
@@ -176,6 +189,7 @@ export class LaneBootBox {
     this.#binding = { relayId: options.relayId, relayKey: options.relayKey };
     this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
     this.#background = options.background ?? ((work) => work);
+    this.#phase = options.leaseServing === undefined || options.leaseServing() ? { kind: "active", epoch: 0 } : { kind: "dropped", epoch: 0 };
   }
 
   /** The image the last box this boot took designates, or null. */
@@ -183,9 +197,14 @@ export class LaneBootBox {
     return this.#designated;
   }
 
+  /** Current lifecycle phase kind (read-only projection for lease coordination and tests). */
+  get phase(): BootBoxPhase["kind"] {
+    return this.#phase.kind;
+  }
+
   /** Read before a staged delivery waits for its body; `deliverStaged` refuses it once this moved. */
   get generation(): number {
-    return this.#generation;
+    return this.#phase.epoch;
   }
 
   /**
@@ -201,22 +220,51 @@ export class LaneBootBox {
     return this.#staged;
   }
 
+  #leaseAllows(): boolean {
+    return this.#options.leaseServing?.() ?? true;
+  }
+
+  #isActiveEpoch(epoch: number): boolean {
+    return this.#phase.kind === "active" && this.#phase.epoch === epoch && this.#leaseAllows();
+  }
+
+  #transitionToActive(): void {
+    if (this.#phase.kind === "active") return;
+    this.#phase = { kind: "active", epoch: this.#phase.epoch + 1 };
+  }
+
+  #advanceActiveEpoch(): void {
+    if (this.#phase.kind === "active") this.#phase = { kind: "active", epoch: this.#phase.epoch + 1 };
+  }
+
+  #transitionToDropped(): void {
+    if (this.#phase.kind !== "dropped") {
+      this.#phase = { kind: "dropped", epoch: this.#phase.epoch + 1 };
+    }
+    if (this.#options.runningImage === null) this.#staged?.drop();
+  }
+
+  /** Transition from `dropped` to `active` once the KMS lease serves. */
+  activate(): void {
+    if (!this.#leaseAllows()) return;
+    this.#transitionToActive();
+  }
+
   /**
    * A credential delivery in the empty slot, on the box's queue: `work` runs with the staged vault unless a box was taken
    * or the lease refused since `generation` was read (null then: the caller refuses it, and the relay sends it again).
    */
   deliverStaged<T>(generation: number, work: (vault: LaneVault) => Promise<T>): Promise<T | null> {
     return this.#serial(async () => {
-      if (generation !== this.#generation) return null;
+      if (!this.#isActiveEpoch(generation)) return null;
       const vault = this.stagedVault();
       return vault === null ? null : work(vault);
     });
   }
 
-  /** §3.6: the KMS lease refused. The staged vault drops its key and accounts; a staged delivery in flight fails. */
+  /** §3.6: the KMS lease refused or expired. Transitions to `dropped`, drops the staged vault, and invalidates in-flight work. */
   drop(): void {
-    this.#generation += 1;
-    if (this.#options.runningImage === null) this.#staged?.drop();
+    this.#transitionToDropped();
   }
 
   /**
@@ -224,14 +272,21 @@ export class LaneBootBox {
    * when its retry is due; and the staged vault's own step. Never throws.
    */
   async tick(leaseServing: boolean): Promise<void> {
+    if (leaseServing && this.#leaseAllows()) this.activate();
+    else if (!this.#leaseAllows()) this.drop();
     const now = this.#options.now();
-    if (!this.#resumed && now >= this.#nextResumeAt) await this.#serial(() => this.#resume());
-    if (this.#pending !== null && now >= this.#nextUploadAt) await this.#upload();
+    if (this.#phase.kind === "active" && this.#leaseAllows()) {
+      if (!this.#resumed && now >= this.#nextResumeAt) await this.#serial(() => this.#resume());
+      if (this.#pending !== null && now >= this.#nextUploadAt) await this.#upload();
+    }
     if (this.#options.runningImage === null) await this.#staged?.tick(leaseServing);
   }
 
   /** Take one opened delivery (see the module comment). One at a time. */
   deliver(delivery: BootBoxDelivery): Promise<BootBoxIntake> {
+    if (this.#phase.kind !== "active" || !this.#leaseAllows()) {
+      return Promise.resolve(refuse(503, "boot_box_unavailable", "this VM's KMS lease does not serve; send it again once it does"));
+    }
     return this.#serial(() => this.#deliver(delivery));
   }
 
@@ -243,6 +298,14 @@ export class LaneBootBox {
 
   async #deliver(delivery: BootBoxDelivery): Promise<BootBoxIntake> {
     const { relayId, relayKey, appId, runningImage, disk, now } = this.#options;
+    if (this.#phase.kind !== "active" || !this.#leaseAllows()) {
+      return refuse(503, "boot_box_unavailable", "this VM's KMS lease no longer serves; send it again once it does");
+    }
+    const requestedEpoch = this.#phase.epoch;
+    const lostLease = (): BootBoxIntake | null =>
+      !this.#isActiveEpoch(requestedEpoch)
+        ? refuse(503, "boot_box_unavailable", "this VM's KMS lease no longer serves; send it again once it does")
+        : null;
     if (delivery.relayId !== relayId) return refuse(403, "boot_box_relay_mismatch", "the box is not for the relay this VM measured");
     if (delivery.version <= this.#lastVersion) return refuse(409, "boot_box_replay", "this VM took a delivery of this version or a later one in this boot");
     let held: Awaited<ReturnType<LaneBootDisk["read"]>>;
@@ -252,6 +315,8 @@ export class LaneBootBox {
       this.#log({ level: "error", event: "lane_boot_box_disk_read_failed", relay_id: relayId, code: codeOf(error) });
       return refuse(503, "boot_box_unavailable", "this VM could not read its boot box files; send it again");
     }
+    const afterRead = lostLease();
+    if (afterRead !== null) return afterRead;
     const box = delivery.box;
     try {
       await checkBootBox(box, relayId, relayKey, held.seq);
@@ -265,12 +330,19 @@ export class LaneBootBox {
       }
       throw error;
     }
+    const afterCheck = lostLease();
+    if (afterCheck !== null) return afterCheck;
     // Above the disk's highest and Gray's copy's, so the copy's compare-and-swap can take it.
     let copyVersion: number | null = this.#copyVersion;
     try {
-      copyVersion = (await this.#options.copy.get()).version;
+      const readCopyVersion = (await this.#options.copy.get()).version;
+      const afterCopy = lostLease();
+      if (afterCopy !== null) return afterCopy;
+      copyVersion = readCopyVersion;
       this.#copyVersion = copyVersion;
     } catch (error) {
+      const afterCopyErr = lostLease();
+      if (afterCopyErr !== null) return afterCopyErr;
       this.#log({ level: "warn", event: "lane_boot_box_copy_read_failed", relay_id: relayId, code: codeOf(error) });
     }
     let key: CryptoKey;
@@ -280,8 +352,12 @@ export class LaneBootBox {
       this.#log({ level: "error", event: "lane_boot_box_key_failed", relay_id: relayId, code: codeOf(error) });
       return refuse(503, "boot_box_unavailable", "this VM could not derive its boot box key; send it again");
     }
+    const afterKey = lostLease();
+    if (afterKey !== null) return afterKey;
     const image = box.designation.image;
     const follow = runningImage !== null ? (this.#options.vault ?? null) : await this.#stagedFollow(held.record, key);
+    const afterFollow = lostLease();
+    if (afterFollow !== null) return afterFollow;
     const plaintext = bootBoxBytes(box);
     const seq = Math.max(held.seq, box.designation.seq);
     let next = Math.max(held.highestSeen, copyVersion ?? 0) + 1;
@@ -289,10 +365,15 @@ export class LaneBootBox {
     let vault: BootBoxReceipt["vault"] = "none";
     try {
       for (let attempt = 0; attempt < 2 && committed === null; attempt += 1) {
+        const beforeSeal = lostLease();
+        if (beforeSeal !== null) return beforeSeal;
         const text = serializeRecord(await sealRecord("boot", key, appId, this.#binding, next, plaintext, now()));
+        const afterSeal = lostLease();
+        if (afterSeal !== null) return afterSeal;
         const version = next;
         const outcome: { answer: VaultPairAnswer | null; vaultVersion: number | null } = { answer: null, vaultVersion: null };
         const commit = async (staged: { readonly text: string; readonly version: number } | null): Promise<VaultPairAnswer> => {
+          if (!this.#isActiveEpoch(requestedEpoch)) return "absent";
           outcome.vaultVersion = staged?.version ?? null;
           outcome.answer = await this.#commit(text, version, seq, staged);
           return outcome.answer;
@@ -301,9 +382,14 @@ export class LaneBootBox {
         if (follow === null) await commit(null);
         else {
           wrapped = await follow.rewrap(image, commit);
-          if (wrapped === "unchanged") await commit(null);
+          if (wrapped === "unchanged") {
+            const beforeUnchanged = lostLease();
+            if (beforeUnchanged !== null) return beforeUnchanged;
+            await commit(null);
+          }
         }
         const answer = outcome.answer;
+        if (answer === null && lostLease() !== null) return lostLease()!;
         if (answer === null && wrapped === "not_serving") {
           // P7 (13.4): a draining instance writes nothing; the box goes to the serving one.
           return refuse(409, "vault_not_serving", "this VM is not the relay's serving instance: deliver to the serving one");
@@ -333,12 +419,12 @@ export class LaneBootBox {
     if (committed === null) return refuse(503, "boot_box_write_failed", "the disk refused the box's version twice; send it again");
     this.#lastVersion = delivery.version;
     this.#designated = image;
-    this.#generation += 1;
+    this.#advanceActiveEpoch();
     this.#resumed = true;
     this.#pending = committed;
     this.#uploadFailures = 0;
     this.#nextUploadAt = now();
-    await this.#upload();
+    if (this.#phase.kind === "active" && this.#leaseAllows()) await this.#upload();
     const restart = runningImage === null || runningImage !== image;
     const copy = this.#pending === null ? "stored" : "pending";
     this.#log({ level: "info", event: "lane_boot_box_written", relay_id: relayId, version: committed.version, seq: box.designation.seq, restart, copy, vault });

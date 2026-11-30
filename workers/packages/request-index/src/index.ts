@@ -28,8 +28,7 @@ export const CONTENT_STATUSES = ["stored", "withheld", "truncated", "failed", "s
  * `keyless_rate`, which never reaches a row (a request past the keyless limit writes none). `confidential`, with the
  * status `withheld`: a request of the confidential entry, which keeps no request content by design. A consumer must know
  * a reason before a gateway sends it (gray-jobs and the lane bridge refuse a row whose reason they do not know), so the
- * Workers that take `confidential` deploy before the entry release that sends it; the entry sends a bridge older than
- * that the row as an entry before it did (lane/remote/sinks.ts).
+ * Workers that take `confidential` deploy before the entry release that sends it.
  */
 export const CONTENT_REASONS = ["no_recipient", "recipient_invalid", "store", "deadline", "cap", "capture_backpressure", "capture_budget", "isolate_budget", "confidential"] as const;
 /** How a request ended (record.rs Outcome). */

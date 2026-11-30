@@ -123,9 +123,16 @@ export interface StackExclusion {
   readonly route?: { readonly protocol: string; readonly requestedModel: string };
 }
 
+/** One pacing window pushed to egress (`PUT /v1/stack/accounts`): counts are omitted; egress tracks its own. */
+export interface StackAccountWindow {
+  readonly seconds: bigint;
+  readonly max_requests: bigint;
+  readonly max_tokens: bigint;
+}
+
 /**
  * One S15 row (`PUT /v1/stack/accounts`): `proxy` and `proxy_id` together or not at all; `credential_type`
- * the sealed credential's.
+ * the sealed credential's; `max_concurrency` and `windows` optional pacing limits enforced pre-dial by egress.
  */
 export interface StackAccountRow {
   readonly account_id: string;
@@ -135,6 +142,8 @@ export interface StackAccountRow {
   readonly credential_gen?: bigint;
   readonly proxy?: JsonObject;
   readonly proxy_id?: string;
+  readonly max_concurrency?: bigint;
+  readonly windows?: readonly StackAccountWindow[];
 }
 
 /** What a build needs. */
@@ -319,6 +328,11 @@ export function buildStackDocument(input: StackDocumentInput): StackDocument {
   const table: StackAccountRow[] = [];
   for (const { account, sealed, sha256 } of served) {
     if (account.status !== "active") continue;
+    const windows: StackAccountWindow[] = account.windows.map((window) => ({
+      seconds: BigInt(window.seconds),
+      max_requests: BigInt(window.max_requests),
+      max_tokens: BigInt(window.max_tokens),
+    }));
     table.push({
       account_id: account.id,
       vendor: account.vendor,
@@ -326,6 +340,8 @@ export function buildStackDocument(input: StackDocumentInput): StackDocument {
       credential_type: sealed.credential.type,
       credential_gen: sealed.credGen,
       ...(account.proxy_id === null || sealed.egress === undefined ? {} : { proxy: egressValue(sealed.egress), proxy_id: account.proxy_id }),
+      ...(account.max_concurrency > 0 ? { max_concurrency: BigInt(account.max_concurrency) } : {}),
+      ...(windows.length > 0 ? { windows } : {}),
     });
   }
 

@@ -7,7 +7,8 @@ import { UNDECODED } from "@gray/holds";
 import { type Json, isObject } from "@gray/json";
 import { type ApiRequest, type MediaRoute, decodeApi, serviceableApi, takesForm } from "@gray/media";
 import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, modeSourceOf, resolveRoutingParams, takeRouting as takeRoutingParams } from "@gray/routing";
-import { hasQueryCredentials, keyHash, keyRefusal, modelScopeRefusal, presentedKey } from "../auth.ts";
+import { modelScopeRefusal } from "../auth.ts";
+import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
 import { laneRoutingParamsInBody } from "../lane/hooks.ts";
 import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, statedModel } from "../lane/standard-api.ts";
@@ -33,11 +34,14 @@ export async function served(run: ApiRunCore): Promise<Response> {
   try {
     return await closeRate(run, await serveRequest(run));
   } catch (error) {
-    if (run.billing === "charged") {
+    const wasCharged = run.billing === "charged";
+    if (wasCharged) {
       run.billing = "unsettled";
       run.charged = null;
       run.chargedSides = null;
       run.chargeSeq = null;
+      abandon(run, error, "request_failed");
+      return await closeRate(run, refuse(run, new ApiError(503, "billing_finalize_failed"), run.admission));
     }
     if (error instanceof ApiError) {
       cleanupInflight(run, error.code);
@@ -51,48 +55,44 @@ export async function served(run: ApiRunCore): Promise<Response> {
 export async function serveRequest(run: ApiRunCore): Promise<Response> {
   const { cfg, clock } = run.deps;
   const url = new URL(run.request.url);
-  if (hasQueryCredentials(url)) return refuse(run, new ApiError(400, "query_credentials_unsupported"), "query_credentials");
-
-  // 1. The key, from the snapshot.
-  const presented = presentedKey(run.request.headers);
-  if (presented instanceof ApiError) {
-    run.authResult = presented.code === "missing_api_key" ? "missing" : "malformed";
-    return refuse(run, presented, "auth");
-  }
-  run.authScheme = presented.scheme;
   const timing = snapshotTiming(cfg);
   // The snapshot's waits (the read, an unknown key's confirmation) are the first of the request's budget before its
   // upstream; their own cap is one whole check (docs/request-path-availability.md 3.3, rule 1), as inference.ts.
   const snapshotLeft = () => run.budget.preWait(timing.checkMaxMs ?? timing.waitMs);
-  const read = await run.deps.snapshots.read(run.deps.source, timing, clock(), (p) => run.ctx.waitUntil(p), (call) => run.outbound.run(call), snapshotLeft());
-  if (!read.ok) {
-    run.authResult = "unavailable";
-    return refuse(run, new ApiError(503, "auth_snapshot_expired").withRetryAfter(2n), "auth");
+
+  // 1. Canonical customer edge auth: query creds, presented key, snapshot lookup, and keyRefusal.
+  // Non-replay media requests rely on `AccountShardDO` (`admit()` / `countKeyRate`) under `shard_admitted` so a
+  // Postgres outage does not funnel traffic through a single `AccountRootDO`; `replayEntryVideo` runs bounded
+  // `verifyStaleKey` before touching `VideoStore` when `Idempotency-Key` is present on a stale snapshot.
+  const auth = await authenticateCustomerEdge({
+    url,
+    headers: run.request.headers,
+    cfg,
+    snapshots: run.deps.snapshots,
+    source: run.deps.source,
+    background: (p) => run.ctx.waitUntil(p),
+    outbound: run.outbound,
+    clock,
+    startedAt: run.started,
+    waitBudgetMs: snapshotLeft,
+    stalePolicy: { kind: "shard_admitted" },
+    lane: true,
+  });
+
+  if (auth.kind === "refused") {
+    if (auth.scheme !== null) run.authScheme = auth.scheme;
+    if (auth.authResult !== null) run.authResult = auth.authResult;
+    if (auth.gapMs !== undefined) run.isolateGapMs = auth.gapMs;
+    if (auth.tokenHash !== null) run.laneOwner = auth.tokenHash;
+    if (auth.snapshot !== null) run.snapshot = auth.snapshot;
+    return refuse(run, auth.error, auth.stage);
   }
-  run.isolateGapMs = read.gapMs;
-  let snapshot = read.snapshot;
-  let snapshotStale = read.stale;
-  const hash = await keyHash(presented.token);
-  run.laneOwner = hash;
-  let key: KeyRecord | undefined = snapshot.keys[hash];
-  if (key === undefined) {
-    const confirmed = await run.deps.snapshots.confirm(run.deps.source, timing, run.started, (p) => run.ctx.waitUntil(p), (call) => run.outbound.run(call), snapshotLeft());
-    if (confirmed.ok) {
-      snapshot = confirmed.snapshot;
-      snapshotStale = confirmed.stale;
-      key = snapshot.keys[hash];
-    }
-  }
+
+  const { snapshot, key } = auth;
+  run.authScheme = auth.scheme;
+  run.isolateGapMs = auth.gapMs;
+  run.laneOwner = auth.tokenHash;
   run.snapshot = snapshot;
-  if (key === undefined) {
-    run.authResult = "unknown";
-    return refuse(run, new ApiError(401, "invalid_api_key"), "auth");
-  }
-  const keyRefused = keyRefusal(key, Math.floor(clock() / 1000));
-  if (keyRefused !== null) {
-    run.authResult = keyRefused.code.replace("api_key_", "").replace("owner_", "");
-    return refuse(run, keyRefused, "auth");
-  }
   run.authResult = "ok";
   run.key = key;
   // A usable key: the request counts against its minute, once (`closeRate`).
@@ -113,7 +113,7 @@ export async function serveRequest(run: ApiRunCore): Promise<Response> {
   if (!entryStandardApi(run.protocol) || (run.protocol === "open_ai_videos" && videoIo(run) === null)) return refuse(run, new ApiError(404, "unsupported_protocol"), "auth");
   // 0. A repeated video create answers with the job its key made, before its body is read (section 2.7).
   if (run.protocol === "open_ai_videos" && run.clientKey) {
-    const replayed = await replayEntryVideo(run, snapshot, key, snapshotStale);
+    const replayed = await replayEntryVideo(run, snapshot, key, auth.stale);
     if (replayed !== null) return replayed;
   }
   return serveEntry(run, snapshot, key, run.lane);
@@ -265,18 +265,30 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   if (inRegion.length === 0) return refuse(run, new ApiError(503, "region_unavailable"), "region");
   // The entry opens no Gray-sealed credential: an attempt takes its provider's key from the entry's own table
   // (`entryKey`), and a lane without that table (a relay stack VM) serves none of these routes.
+  const strictSelectors = api.strictSelectors === true;
   const candidates: MediaCandidate[] = [];
   const unpriced: RouteRecord[] = [];
+  let hasUnitPricedEntryRoute = false;
   for (const record of inRegion) {
     if (!entryRoute(run, record)) continue;
-    const priced = pricedQuoteOf(record.quote, cfg.platformFeeBps, api.selectors);
-    if (priced === undefined) {
+    if (Object.keys(record.quote.media.unitPrices).length > 0) hasUnitPricedEntryRoute = true;
+    const priced = pricedQuoteOf(record.quote, cfg.platformFeeBps, api.selectors, strictSelectors);
+    if (priced === undefined || (strictSelectors && priced.rate.media.unit === undefined)) {
       unpriced.push(record);
       continue;
     }
     candidates.push({ record, media: mediaRouteOf(record, priced.rate.media.unit !== undefined), priced });
   }
-  if (candidates.length === 0) return refuse(run, new ApiError(503, unpriced.length > 0 ? "supplier_quote_unavailable" : "provider_capacity_or_quote_unavailable"), "routes");
+  if (candidates.length === 0) {
+    if (strictSelectors && hasUnitPricedEntryRoute) {
+      const detail = api.strictSelectorDetail;
+      const err = new ApiError(400, "unsupported_parameter").withMessage(
+        `No verified provider of this model currently prices the requested video option(s)${detail === undefined ? "" : ` (${detail.summary})`}. Send the request without those options or choose another model.`,
+      );
+      return refuse(run, detail === undefined ? err : err.withParam(detail.param), "routes");
+    }
+    return refuse(run, new ApiError(503, unpriced.length > 0 ? "supplier_quote_unavailable" : "provider_capacity_or_quote_unavailable"), "routes");
+  }
   let kept: MediaRoute[];
   try {
     kept = serviceableApi(run.protocol, api, candidates.map((c) => c.media));

@@ -30,6 +30,49 @@ export type Outcome =
   | { readonly kind: "supplier_failure"; readonly reason: SupplierFailure }
   | { readonly kind: "not_counted"; readonly reason: NotCounted };
 
+/** Consecutive `relay_declined` outcomes with zero dialed calls required to enter per-route all-declined rest. */
+export const DECLINE_REST_MIN_STREAK = 5;
+/** Minimum elapsed span (ms) from streak start to triggering decline so a single burst does not trip all-declined rest. */
+export const DECLINE_REST_MIN_SPAN_MS = 60_000;
+/** Backoff steps (ms) for per-route all-declined rest: 5 min -> 15 min -> 60 min (capped at 60 min). */
+export const DECLINE_REST_BACKOFF_MS = [300_000, 900_000, 3_600_000] as const;
+/** Maximum backoff and Retry-After bound (ms) for per-route all-declined rest (60 min). */
+export const DECLINE_REST_MAX_BACKOFF_MS = DECLINE_REST_BACKOFF_MS[DECLINE_REST_BACKOFF_MS.length - 1]!;
+
+/**
+ * What an attempt's outcome tells the route's separate all-declined rest: `relay_declined` extends the decline streak,
+ * any dialed vendor response (success, supplier failure, or vendor refusal/defect) resets the streak and clears rest,
+ * and local/unsent aborts change neither.
+ */
+export function declineSignal(outcome: Outcome): "declined" | "dialed" | "neutral" {
+  if (outcome.kind === "success" || outcome.kind === "supplier_failure") return "dialed";
+  switch (outcome.reason) {
+    case "relay_declined":
+      return "declined";
+    case "request_refused":
+    case "no_image":
+    case "unvouched_tool_ids":
+    case "restored_too_large":
+      return "dialed";
+    case "client_left":
+    case "gray_error":
+    case "cancelled":
+    case "not_dispatched":
+      return "neutral";
+  }
+}
+
+/**
+ * Relay decline activity since the shard's last report, for the route's per-route all-declined rest: `dialed` when any
+ * dialed vendor response happened before the trailing declines, `count` consecutive `relay_declined` outcomes after the
+ * last dialed response, and `spanMs` between the first and last decline in that trailing run on the shard's clock.
+ */
+export interface DeclineReport {
+  readonly dialed: boolean;
+  readonly count: number;
+  readonly spanMs?: number;
+}
+
 /** Supplier failures by kind, as counted between two reports. */
 export type FailureCounts = Readonly<Record<SupplierFailure, number>>;
 
@@ -128,6 +171,13 @@ export interface RootView {
    * docs/utility-routing.md "The long record"). Absent: 5000.
    */
   readonly maxRateTps?: number;
+  /**
+   * Per-route all-declined rest (Unix ms), separate from the circuit breaker and utility ranking: set once persistent
+   * `relay_declined` outcomes (`>= 5` spanning `>= 60 s` with zero dialed calls) place the route at rest, and kept past
+   * expiry until a single recovery probe clears or re-arms it (`5 min -> 15 min -> 60 min`). Absent when not resting.
+   * Shards of earlier builds ignore it.
+   */
+  readonly declineRestUntil?: number;
 }
 
 /** A shard's identity: its Durable Object name is `shardName(endpointId, region, index)`. */
@@ -279,7 +329,9 @@ export type RefusalReason =
   /** A repeat's: its ticket is gone (expired, or the shard restarted). */
   | "retry_concurrency"
   /** A first call's: a failure rest covers its rank key (`restKey`) until `retryAfterMs`. */
-  | "resting";
+  | "resting"
+  /** The route is in per-route all-declined rest (cooling until `declineRestUntil` or probe in flight). */
+  | "relay_decline_rest";
 
 export type AcquireResult =
   | {
@@ -580,6 +632,12 @@ export interface ShardReport extends ShardIdentity {
    * (a root of an earlier release ignores it).
    */
   readonly est?: readonly EstPoint[];
+  /**
+   * Relay decline activity since the last report (`DeclineReport`), for the route's per-route all-declined rest. Absent
+   * when no `relay_declined` or uncounted dialed vendor response occurred since the last report, or from earlier shards;
+   * roots of earlier builds ignore it.
+   */
+  readonly declines?: DeclineReport;
 }
 
 /** A buffered success as a shard report carries it: uncached input, cache-read input and output tokens, latency in ms. */

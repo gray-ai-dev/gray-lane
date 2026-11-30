@@ -22,7 +22,12 @@ if [ -n "$unformatted" ]; then
 	exit 1
 fi
 
+test_flags=(-race -count=1)
+if [ "${GRAY_NO_SKIPS:-0}" = "1" ]; then
+	test_flags+=(-v)
+fi
+
 go vet ./...
-go test -race -count=1 ./...
+go test "${test_flags[@]}" ./...
 
 echo "check.sh: gofmt, vet and go test -race passed"

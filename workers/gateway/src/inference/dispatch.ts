@@ -169,12 +169,10 @@ export async function openStream(run: DispatchRun, d: Dispatcher, answering: Ans
     // The attempt failed before its first bytes: the client gets the refusal held for it.
     if (first !== null) return first;
   }
-  // S32 / L6: stack VM and stack-peer streams use SSE comment keep-alives (`STACK_KEEP_ALIVE`) so the events chain
-  // stays identical to the vendor's. Endpoint-only routes on an entry with `LANE_PEERS` (or streams already
-  // committed to an endpoint route) keep the client protocol's own keep-alive (e.g. Anthropic `event: ping`).
-  const stackKeepAlive =
-    (run.lane?.stackConfig?.relayId ?? null) !== null ||
-    (entryPeers(run) !== null && (early === "headers" ? hasStackPeerCandidate : early.attempt.peer !== undefined));
+  // S32 / L6: a stream an entry may send over the peer hop uses SSE comment keep-alives (`STACK_KEEP_ALIVE`) so the
+  // events chain stays identical to the vendor's. Endpoint-only routes on an entry with `LANE_PEERS` (or streams
+  // already committed to an endpoint route) keep the client protocol's own keep-alive (e.g. Anthropic `event: ping`).
+  const stackKeepAlive = entryPeers(run) !== null && (early === "headers" ? hasStackPeerCandidate : early.attempt.peer !== undefined);
   client.startKeepAlive(cfg.streamKeepAliveMs, stackKeepAlive ? STACK_KEEP_ALIVE : keepAliveFrame(run.protocol));
   run.answer.headersSent = true;
   const headers = new Headers({ "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no", "x-request-id": run.requestId });

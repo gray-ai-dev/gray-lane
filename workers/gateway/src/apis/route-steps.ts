@@ -201,7 +201,7 @@ export function passRoute(run: ApiRunCore, d: Dispatcher, route: Route, label: s
   d.pass(route, label, facts);
   run.skippedRoutes.push({ endpointId: route.record.endpointId, reason: label });
   run.passes += 1;
-  if (label !== "circuit") run.recoveryOnly = false;
+  if (label !== "circuit" && label !== "relay_decline_rest") run.recoveryOnly = false;
   abandonLease(run, route);
 }
 

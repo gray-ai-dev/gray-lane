@@ -11,17 +11,17 @@ import { requestLimit } from "@gray/limits";
 import { type CanonicalRequest, outputCandidateCount, unsupportedServiceTier } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, modeSourceOf, resolveRoutingParams, takeRouting } from "@gray/routing";
 import { HandleWatch } from "@gray/tool-ids";
-import { hasQueryCredentials, keyHash, keyRefusal, modelScopeRefusal, presentedKey } from "../auth.ts";
+import { modelScopeRefusal } from "../auth.ts";
 import { type Body, readBody } from "../body.ts";
 import { withinPhase } from "../budget.ts";
 import { platformTimers } from "../client.ts";
 import { RequestContent } from "../content.ts";
+import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain, entryUnreachable, forwardedAnswer, forwardedRequestHeaders } from "../entry-forward.ts";
 import { admissionUnavailable } from "../key-rate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
 import { VM_BODY_LIMIT_SOURCE, laneBodyCap } from "../lane/body-limits.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
-import { laneEntryRequired } from "../lane/run-common.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
 import { type ParsedRequest, parseHeld, parseStored } from "../parse.ts";
 import { laneServes, layeredOver, modelCheckPinned, modelCheckUnpinned, preferenceFacts, registeredOf, routingRefused, takeTags, unadmitted, unreadableDefault, unreadablePreference, verifiableUpFront } from "../preference.ts";
@@ -93,75 +93,58 @@ export function peekSnapshot(run: IntakeRun): GatewaySnapshot | null {
 export async function serveRequest(run: IntakeRun): Promise<Response> {
   const { cfg, clock } = run.deps;
   const url = new URL(run.request.url);
-  // Query credentials leak through URL logs (`preflight`).
-  if (hasQueryCredentials(url)) {
-    await openContent(run, { kind: "anonymous" }, peekSnapshot(run));
-    return refuse(run, new ApiError(400, "query_credentials_unsupported"), "query_credentials");
-  }
-
-  // 1. The key, from the snapshot.
-  const presented = presentedKey(run.request.headers);
-  if (presented instanceof ApiError) {
-    run.caller.authResult = presented.code === "missing_api_key" ? "missing" : "malformed";
-    await openContent(run, { kind: "anonymous" }, peekSnapshot(run));
-    return refuse(run, presented, "auth");
-  }
-  run.caller.authScheme = presented.scheme;
-  const timing = run.deps.waitTimers === undefined ? snapshotTiming(cfg) : { ...snapshotTiming(cfg), timers: run.deps.waitTimers };
+  const timing = snapshotTiming(cfg);
   // The snapshot's waits (the read, an unknown key's confirmation) are the first of the request's budget before its
   // upstream; their own cap is one whole check (docs/request-path-availability.md 3.3, rule 1).
   const snapshotLeft = () => run.budget.preWait(timing.checkMaxMs ?? timing.waitMs);
-  const read = await run.deps.snapshots.read(
-    run.deps.source,
-    timing,
-    clock(),
-    (p) => run.ctx.waitUntil(p),
-    (call) => run.outbound.run(call),
-    snapshotLeft(),
-  );
-  if (!read.ok) {
-    run.caller.authResult = "unavailable";
-    // No usable snapshot: no recipient either (content.md 3.7, `no_recipient`).
-    await openContent(run, { kind: "anonymous" }, null);
-    return refuse(run, new ApiError(503, "auth_snapshot_expired").withRetryAfter(2n), "auth");
-  }
-  run.routing.isolateGapMs = read.gapMs;
-  let snapshot = read.snapshot;
-  const hash = await keyHash(presented.token);
-  run.laneRelays.laneOwner = hash;
-  let key: KeyRecord | undefined = snapshot.keys[hash];
-  if (key === undefined) {
-    // A copy served for hours may lack a key made since it was last confirmed (an isolate idle for
-    // minutes, a replica that had not synced): the key is refused only from a copy confirmed
-    // current within one interval of this request (snapshot.ts `confirm`).
-    const confirmed = await run.deps.snapshots.confirm(run.deps.source, timing, run.started, (p) => run.ctx.waitUntil(p), (call) => run.outbound.run(call), snapshotLeft());
-    if (confirmed.ok) {
-      snapshot = confirmed.snapshot;
-      key = snapshot.keys[hash];
+
+  // 1. Canonical customer edge auth: query creds, presented key, snapshot lookup, keyRefusal, and stack-VM check.
+  // Stale-snapshot revocation is enforced by `AccountShardDO` in `admit()` and `countKeyRate` (`shard_admitted`),
+  // so a Postgres outage does not funnel every workspace's inference traffic through its single `AccountRootDO`.
+  const auth = await authenticateCustomerEdge({
+    url,
+    headers: run.request.headers,
+    cfg,
+    snapshots: run.deps.snapshots,
+    source: run.deps.source,
+    background: (p) => run.ctx.waitUntil(p),
+    outbound: run.outbound,
+    clock,
+    startedAt: run.started,
+    waitBudgetMs: snapshotLeft,
+    ...(run.deps.waitTimers === undefined ? {} : { waitTimers: run.deps.waitTimers }),
+    stackRelayId: run.lane?.stackConfig?.relayId ?? null,
+    stalePolicy: { kind: "shard_admitted" },
+    ...(run.lane === null ? {} : { lane: true }),
+  });
+
+  if (auth.kind === "refused") {
+    if (auth.scheme !== null) run.caller.authScheme = auth.scheme;
+    if (auth.authResult !== null) run.caller.authResult = auth.authResult;
+    if (auth.gapMs !== undefined) run.routing.isolateGapMs = auth.gapMs;
+    if (auth.tokenHash !== null) run.laneRelays.laneOwner = auth.tokenHash;
+    if (auth.snapshot !== null) run.routing.snapshot = auth.snapshot;
+    if (auth.refusedKey !== null && auth.authResult !== "lane_entry_required") run.caller.refusedKey = auth.refusedKey;
+
+    if (auth.stage === "query_credentials" || auth.authResult === "missing" || auth.authResult === "malformed") {
+      await openContent(run, { kind: "anonymous" }, peekSnapshot(run));
+    } else if (auth.authResult === "lane_entry_required" && auth.refusedKey !== null) {
+      await openContent(run, { kind: "workspace", workspace: auth.refusedKey.workspaceId }, auth.snapshot);
+    } else if (auth.refusedKey !== null) {
+      // A revoked, expired, disabled or viewer key still names its workspace: sealed to it (content.md 2.2).
+      await openContent(run, { kind: "revoked", workspace: auth.refusedKey.workspaceId }, auth.snapshot);
+    } else {
+      // No usable snapshot or unknown key: no workspace recipient (content.md 3.7, `no_recipient`).
+      await openContent(run, { kind: "anonymous" }, auth.snapshot);
     }
+    return refuse(run, auth.error, auth.stage);
   }
+
+  const { snapshot, key } = auth;
+  run.caller.authScheme = auth.scheme;
+  run.routing.isolateGapMs = auth.gapMs;
+  run.laneRelays.laneOwner = auth.tokenHash;
   run.routing.snapshot = snapshot;
-  if (key === undefined) {
-    run.caller.authResult = "unknown";
-    await openContent(run, { kind: "anonymous" }, snapshot);
-    return refuse(run, new ApiError(401, "invalid_api_key"), "auth");
-  }
-  const keyRefused = keyRefusal(key, Math.floor(clock() / 1000));
-  if (keyRefused !== null) {
-    run.caller.authResult = keyRefused.code.replace("api_key_", "").replace("owner_", "");
-    run.caller.refusedKey = key;
-    // A revoked, expired or disabled key still names its workspace: sealed to it (content.md 2.2).
-    await openContent(run, { kind: "revoked", workspace: key.workspaceId }, snapshot);
-    return refuse(run, keyRefused, "auth");
-  }
-  // docs/design/relay-outbound-only.md section 6: a relay's VM never serves a customer key itself; its customers go
-  // through an entry (what `direct: false` meant before the cleanup removed `direct`).
-  const own = run.lane?.stackConfig?.relayId ?? null;
-  if (own !== null) {
-    run.caller.authResult = "lane_entry_required";
-    await openContent(run, { kind: "workspace", workspace: key.workspaceId }, snapshot);
-    return refuse(run, laneEntryRequired(), "auth");
-  }
   run.caller.authResult = "ok";
   run.caller.key = key;
   // A usable key: the request counts against its minute, once (`closeRate`).

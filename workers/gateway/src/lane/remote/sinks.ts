@@ -1,5 +1,4 @@
 import { asNumber, bridgeCall, laneEventsDtoOf, laneIndexMessageDtoOf, lanePointsDtoOf, laneServiceEventsDtoOf, RECORDS_TARGET } from "@gray/lane-wire";
-import { isEntryRegion, isTeeEntryNode, type RouteAttempt } from "@gray/request-index";
 import type { RequestIndexMessage, Sinks } from "../../sinks.ts";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
 
@@ -28,7 +27,7 @@ import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./clien
 export interface LaneSinksOptions extends BridgeClientOptions {
   /**
    * Where a downgrade is said (`RemoteSinks.sendIndex`): one warn line, `lane_index_downgraded` with the member taken out
-   * as `reason`, as remote/endpoint.ts and remote/snapshot.ts say theirs; the console by default.
+   * as `reason`; the console by default.
    */
   readonly log?: (line: Record<string, unknown>) => void;
 }
@@ -42,10 +41,7 @@ export interface LaneSinkFlush {
   readonly failed: string | null;
 }
 
-/** A row whose routing record states where its preset came from (r20). */
-const statesModeSource = (row: RequestIndexMessage["rows"][number]): boolean => row.routing !== undefined && row.routing !== null && Object.hasOwn(row.routing, "mode_source");
-
-/** The row's routing record says its checks were not made (`checks`, 2026-11-26): a bridge before it refuses that member. */
+/** The row's routing record says how its checks that read the feed were made (`checks`): a bridge before a word refuses it. */
 const statesChecks = (row: RequestIndexMessage["rows"][number]): boolean => row.routing !== undefined && row.routing !== null && Object.hasOwn(row.routing, "checks");
 
 /** A routing record without `checks`: what a bridge before it knows (the member left out, not null). */
@@ -54,78 +50,19 @@ function withoutChecks<R extends object>(routing: R): R {
   return rest as R;
 }
 
-/** A routing record without where its preset came from: what a bridge of r18 knows (the member left out, not null). */
-function withoutModeSource<R extends object>(routing: R): R {
-  const { mode_source: _source, ...rest } = routing as Record<string, unknown>;
-  return rest as R;
-}
-
-/** A route attempt without its provider failure (2026-11-23): what a bridge before it knows. */
-const withoutProviderFailure = ({ providerFailure: _failure, ...a }: RouteAttempt): RouteAttempt => a;
-
-/** A row that says the entry kept no content (`withheld`, `confidential`, content.ts `confidentialContent`). */
-const confidential = (row: RequestIndexMessage["rows"][number]): boolean => row.contentReason === "confidential";
-
 /**
- * The row as an entry before `confidential` sent it: content `failed`, `no_recipient`, which a bridge and a console of
- * that time read as the entry's (console request-log.ts `laneServed`).
+ * `message` without its routing records' `checks`, after a bridge answered 400 to it (`RemoteSinks.sendIndex`); null when
+ * the failure is another, or no row states the member: the failure stands. The routing record's `checks` gains words
+ * after release Z18's bridge (main f95e9fa2f) took the member: that bridge knows `unapplied` and refuses `relaxed`
+ * (2026-11-26, docs/utility-routing.md "Constraints and the price cap"), so an entry at it, or before its bridge is
+ * deployed, loses only the word. Every other member of a row (the route attempts with their measures and provider
+ * failure, the routing record and its preset's source, the content reason `confidential`, the serving entry, a stack
+ * route's trace) is one Z18's bridge takes, so a refusal of those is not taken for a missing member. Only a bridge's
+ * answer comes here: a document the CVM's own check refused (`laneIndexRowDtoOf` projects nothing it would) was never sent.
  */
-function asBeforeConfidential<R extends RequestIndexMessage["rows"][number]>(row: R): R {
-  return { ...row, contentWithheld: false, contentStatus: "failed", contentReason: "no_recipient" };
-}
-
-/**
- * A row whose document names its serving entry (0110), what a bridge before it refuses: a TEE's pair, the only one
- * `laneIndexRowDtoOf` sends. Half a pair or a Workers gateway's was never in the document, so it is nothing to take out.
- */
-const namesEntry = (row: RequestIndexMessage["rows"][number]): boolean => isTeeEntryNode(row.entryNode) && isEntryRegion(row.entryRegion);
-
-/** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "checks" | "entry" | "confidential" | "mode_source" | "routing" | "provider_failure" | "trace";
-
-/**
- * `message` without what a bridge that answered `error` to it may have refused it for (`RemoteSinks.sendIndex`), and
- * what was taken: its rows' traces after a 404; after a 400 the newest member first, so a bridge that knows the older
- * ones still gets them: their routing records' `checks` (2026-11-26, the checks that read the feed not made), then their
- * serving entry (0110, docs/design/request-logs.md "The serving entry"), then their content
- * reason `confidential` (the row as an entry before it sent it, `asBeforeConfidential`), then their routing records'
- * preset source (r20), then their routing records (r18, docs/utility-routing-reads.md); then their route attempts'
- * provider failure (2026-11-23, docs/design/one-address.md "Provider defects at the entry"). Null when the failure is
- * another, or the rows carry nothing of that kind to take out: the failure stands. Every bridge deployed since release
- * Z12 knows the older members (the route attempts of r14 and their measures of r15, the charge sides and route API of
- * 0072/0076), so a refusal of those is not taken for a missing member. Only a bridge's answer comes here: a document the
- * CVM's own check refused (`laneIndexRowDtoOf` projects nothing it would) was never sent.
- */
-function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
-  if (!(error instanceof BridgeCallError)) return null;
-  const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
-  if (error.status === 404 && message.rows.some((row) => row.stackTrace !== undefined)) {
-    return { message: rows(({ stackTrace: _stackTrace, ...row }) => row), downgrade: "trace" };
-  }
-  // The routing record's `checks`, the newest: an entry deployed before its bridge (the wrong order) loses only the word.
-  if (error.status === 400 && message.rows.some(statesChecks)) {
-    return { message: rows((row) => (statesChecks(row) ? { ...row, routing: withoutChecks(row.routing!) } : row)), downgrade: "checks" };
-  }
-  // 0110's serving entry: a bridge that knows `confidential` knows every other member of the row.
-  if (error.status === 400 && message.rows.some(namesEntry)) {
-    return { message: rows(({ entryNode: _node, entryRegion: _region, ...row }) => row), downgrade: "entry" };
-  }
-  // The content reason `confidential`: a bridge before it gets the row as an entry before it sent it.
-  if (error.status === 400 && message.rows.some(confidential)) {
-    return { message: rows((row) => (confidential(row) ? asBeforeConfidential(row) : row)), downgrade: "confidential" };
-  }
-  // r20's member of the routing record, where its preset came from: a bridge of r18 knows the record without it.
-  if (error.status === 400 && message.rows.some(statesModeSource)) {
-    return { message: rows((row) => (statesModeSource(row) ? { ...row, routing: withoutModeSource(row.routing!) } : row)), downgrade: "mode_source" };
-  }
-  // r18's routing record (docs/utility-routing-reads.md "The confidential entry's record").
-  if (error.status === 400 && message.rows.some((row) => row.routing !== undefined)) {
-    return { message: rows(({ routing: _routing, ...row }) => row), downgrade: "routing" };
-  }
-  if (error.status === 400 && message.rows.some((row) => row.routeAttempts?.some((a) => a.providerFailure !== undefined) === true)) {
-    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutProviderFailure) })), downgrade: "provider_failure" };
-  }
-  return null;
+function withoutRefusedChecks(error: unknown, message: RequestIndexMessage): RequestIndexMessage | null {
+  if (!(error instanceof BridgeCallError) || error.status !== 400 || !message.rows.some(statesChecks)) return null;
+  return { ...message, rows: message.rows.map((row) => (statesChecks(row) ? { ...row, routing: withoutChecks(row.routing!) } : row)) };
 }
 
 export class RemoteSinks extends BridgeClient implements Sinks {
@@ -140,43 +77,27 @@ export class RemoteSinks extends BridgeClient implements Sinks {
     this.#log = options.log ?? ((line) => console.warn(JSON.stringify(line)));
   }
 
-  /** How many times these sinks sent index rows again without a member a bridge refused (`withoutRefused`). */
+  /** How many times these sinks sent index rows again without a member a bridge refused (`withoutRefusedChecks`). */
   get downgrades(): number {
     return this.#downgrades;
   }
 
   /**
-   * The index row as it is: `laneIndexMessageDtoOf` nulls the forbidden columns (M20). A bridge that predates an entry's
-   * traces (docs/confidential-lane-stack-routing.md section 4.10) refuses a trace of another relay than the key's with
-   * 404 `unknown_relay`: the rows go again without their traces, so neither deploy order loses a row, only its trace.
-   *
-   * A bridge that predates a member of the row does not know it, and refuses a document that carries one as it refuses
-   * any document that is not the op's: 400 `bad_request` (lane-bridge errors.ts), the one status of that. The rows go
-   * again without the member, so they are indexed, only without what that bridge could not have written. The bridge is
-   * still to be deployed first (docs/cloudflare-native/gateway.md). A bridge that predates the routing record (r18,
-   * docs/utility-routing-reads.md) refuses it so, and one that knows the record but not its preset's source (r20) that
-   * member. A bridge that predates the attempts' provider failure (2026-11-23) refuses it the same way: the rows go
-   * again without it, and gray-jobs reads their defects as it reads those of an entry before it (jobs
-   * traffic-evidence.ts `rowDefects`). A bridge that predates the content reason `confidential` refuses
-   * it the same way, so it goes before those: the rows go again as an entry before it sent them (`failed`,
-   * `no_recipient`). The Workers that take it deploy before the entry release that sends it (@gray/request-index
-   * CONTENT_REASONS), so this is the wrong order's fallback. A bridge that predates the serving entry (0110) refuses the
-   * pair the same way, so it goes first of all: the rows go again without it, every other member kept, and are indexed
-   * with both columns NULL, the identity unavailable (docs/design/request-logs.md "The serving entry"). A bridge that
- * predates the routing record's `checks` (2026-11-26) refuses it the same way, so it goes before even the serving
- * entry: the rows go again with the record as an entry before it wrote it, every other member kept. Each is tried
-   * once, since rows sent again carry nothing left to take out: a document refused for another reason throws as before.
-   * Each downgrade is counted (`downgrades`) and said in one line naming the member, never a value.
+   * The index row as it is: `laneIndexMessageDtoOf` nulls the forbidden columns (M20). A bridge that predates a word of the
+   * routing record's `checks` refuses the row as it refuses any document that is not the op's: 400 `bad_request`
+   * (lane-bridge errors.ts). The rows go again once without the member (`withoutRefusedChecks`), so they are indexed with
+   * the record as an entry before the word wrote it; a document refused for another reason throws. The downgrade is
+   * counted (`downgrades`) and said in one line naming the member, never a value.
    */
   async sendIndex(message: RequestIndexMessage): Promise<void> {
     try {
       await this.#sendIndex(message);
     } catch (error) {
-      const without = withoutRefused(error, message);
+      const without = withoutRefusedChecks(error, message);
       if (without === null) throw error;
       this.#downgrades += 1;
-      this.#log({ level: "warn", event: "lane_index_downgraded", reason: without.downgrade });
-      await this.sendIndex(without.message);
+      this.#log({ level: "warn", event: "lane_index_downgraded", reason: "checks" });
+      await this.#sendIndex(without);
     }
   }
 

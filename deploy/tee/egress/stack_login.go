@@ -708,6 +708,10 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 		if account.login != nil {
 			login = *account.login
 		}
+		if call != nil {
+			call.vendor = vendor
+			call.password = account.login != nil
+		}
 	}
 	held := o.hold
 	o.mu.Unlock()

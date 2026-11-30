@@ -59,6 +59,8 @@ export const KMS_RECHECK_MS = 10 * 60_000;
 export const KMS_RECHECK_JITTER_MS = 30_000;
 /** H9: an allowed answer serves for one hour; a VM that cannot reach the KMS stops when it ends (section 3.6, "≤ 1 h"). */
 export const KMS_LEASE_MS = 60 * 60_000;
+/** State-only loopback heartbeat interval from KmsLease.run() to workerd (zero KMS RPCs; bounds clock-regression recovery to <= 30 s). */
+export const KMS_HEARTBEAT_MS = 30_000;
 /** One check (GetTlsKey and GetAppKey together) gives up after this; the A1b probe used 30 s per call. */
 export const KMS_CHECK_TIMEOUT_MS = 30_000;
 /** The environment names that override the four values above (`kmsLeaseSettings`). */
@@ -463,6 +465,11 @@ function abortableSleep(ms, signal) {
   return sleepFor(ms, undefined, { signal });
 }
 
+/** Monotonic clock in integer milliseconds (`process.hrtime.bigint()`); immune to wall-clock steps. */
+export function defaultMonoNow() {
+  return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
 function sameState(a, b) {
   return a.serving === b.serving && a.leaseUntilMs === b.leaseUntilMs && a.lastOutcome === b.lastOutcome && a.refusedReason === b.refusedReason;
 }
@@ -472,62 +479,80 @@ function iso(ms) {
 }
 
 /**
- * The lease (H9). It starts from the boot's own successful key fetch (`bootAllowedAtMs`), since the KMS gave this
- * VM its keys then. An allowed answer sets the end to the check's start + `leaseMs` and serves; a refused answer
- * stops serving at once, until a later allowed answer; an unreachable answer keeps the end, so serving stops when
- * the clock passes it. Every time is a number of milliseconds from the injected clock.
+ * The lease (H9). It starts from the boot's own successful key fetch (`bootAllowedAtMs` on the wall clock and
+ * `bootAllowedMonoMs` on the monotonic clock), since the KMS gave this VM its keys then. All expiry checks and re-check
+ * schedules run on the monotonic clock so wall-clock steps never extend a lease or stall a re-check; wall-clock times
+ * are kept only for log lines and the `lease_until_ms` / `last_check_ms` wire fields. An allowed answer sets the end to
+ * the check's start + `leaseMs` and serves; a refused answer stops serving at once, until a later allowed answer; an
+ * unreachable answer keeps the end, so serving stops when the monotonic clock passes it.
  */
 export class KmsLease {
   #bootAllowedAtMs;
+  #bootAllowedMonoMs;
   #leaseMs;
   #recheckMs;
   #jitterMs;
   #random;
   #leaseUntilMs;
+  #leaseUntilMonoMs;
   #refused = false;
   #refusedReason = null;
   #lastCheckMs = null;
   #lastOutcome = null;
   #controller = null;
 
-  constructor({ bootAllowedAtMs, leaseMs = KMS_LEASE_MS, recheckMs = KMS_RECHECK_MS, jitterMs = Math.min(KMS_RECHECK_JITTER_MS, Math.floor(recheckMs / 10)), random = Math.random } = {}) {
+  constructor({
+    bootAllowedAtMs,
+    bootAllowedMonoMs = bootAllowedAtMs,
+    leaseMs = KMS_LEASE_MS,
+    recheckMs = KMS_RECHECK_MS,
+    jitterMs = Math.min(KMS_RECHECK_JITTER_MS, Math.floor(recheckMs / 10)),
+    random = Math.random,
+  } = {}) {
     if (!Number.isFinite(bootAllowedAtMs)) throw new Error("bootAllowedAtMs is the time of the boot's own key fetch");
+    if (!Number.isFinite(bootAllowedMonoMs)) throw new Error("bootAllowedMonoMs is a finite monotonic time");
     if (!Number.isInteger(recheckMs) || recheckMs <= 0) throw new Error("recheckMs is a positive integer");
     if (!Number.isInteger(jitterMs) || jitterMs < 0 || jitterMs >= recheckMs) throw new Error("jitterMs is a non-negative integer below recheckMs");
     if (!Number.isInteger(leaseMs) || leaseMs <= recheckMs) throw new Error("leaseMs is an integer above recheckMs");
     this.#bootAllowedAtMs = bootAllowedAtMs;
+    this.#bootAllowedMonoMs = bootAllowedMonoMs;
     this.#leaseMs = leaseMs;
     this.#recheckMs = recheckMs;
     this.#jitterMs = jitterMs;
     this.#random = random;
     this.#leaseUntilMs = bootAllowedAtMs + leaseMs;
+    this.#leaseUntilMonoMs = bootAllowedMonoMs + leaseMs;
   }
 
-  /** `{serving, leaseUntilMs, lastCheckMs, lastOutcome, refusedReason}` at `nowMs`. */
-  state(nowMs) {
+  /** `{serving, leaseUntilMs, leaseTtlMs, lastCheckMs, lastOutcome, refusedReason}` at monotonic `monoMs`. */
+  state(monoMs) {
+    const serving = !this.#refused && monoMs < this.#leaseUntilMonoMs;
+    const leaseTtlMs = serving ? Math.max(0, Math.round(this.#leaseUntilMonoMs - monoMs)) : 0;
     return {
-      serving: !this.#refused && nowMs < this.#leaseUntilMs,
+      serving,
       leaseUntilMs: this.#leaseUntilMs,
+      leaseTtlMs,
       lastCheckMs: this.#lastCheckMs,
       lastOutcome: this.#lastOutcome,
       refusedReason: this.#refusedReason,
     };
   }
 
-  /** Apply one check's result, the check having started at `startedAtMs`; anything but allowed or refused is unreachable. */
-  record(result, startedAtMs) {
+  /** Apply one check's result, started at monotonic `startedAtMonoMs` and wall `startedAtWallMs`; anything but allowed or refused is unreachable. */
+  record(result, startedAtMonoMs, startedAtWallMs = startedAtMonoMs) {
     const outcome = result?.outcome === "allowed" || result?.outcome === "refused" ? result.outcome : "unreachable";
     if (outcome === "allowed") {
-      this.#leaseUntilMs = startedAtMs + this.#leaseMs;
+      this.#leaseUntilMonoMs = startedAtMonoMs + this.#leaseMs;
+      this.#leaseUntilMs = startedAtWallMs + this.#leaseMs;
       this.#refused = false;
       this.#refusedReason = null;
     } else if (outcome === "refused") {
       this.#refused = true;
       this.#refusedReason = typeof result.reason === "string" ? printable(result.reason, REASON_MAX + 20) : "refused";
     }
-    this.#lastCheckMs = startedAtMs;
+    this.#lastCheckMs = startedAtWallMs;
     this.#lastOutcome = outcome;
-    return this.state(startedAtMs);
+    return this.state(startedAtMonoMs);
   }
 
   /** The wait before the next check: the interval less a random jitter in [0, jitterMs]. */
@@ -537,39 +562,75 @@ export class KmsLease {
 
   /**
    * Check every interval until `stop()`: the first check one interval after the boot's key fetch, each next one an
-   * interval after the previous one started. `check({signal})` is a `kmsAppKeyCheck` bound to its inputs; a throw
-   * counts as unreachable. `onChange(state)` is called with the state at the start and whenever serving, the lease
-   * end, the last outcome or the refusal reason changes, including when the lease runs out between checks (the loop
-   * wakes at the lease end for that). `log` gets one line per check, without key material. Resolves once stopped.
+   * interval after the previous one started (all scheduled on `monoNow`). `check({signal})` is a `kmsAppKeyCheck` bound
+   * to its inputs; a throw counts as unreachable. `onChange(state)` is called with the state at the start and whenever
+   * serving, the lease end, the last outcome or the refusal reason changes, including when the lease runs out between
+   * checks (the loop wakes at the monotonic lease end with zero delay for that). `onHeartbeat(state)` is called on every
+   * state change and every `reportIntervalMs` (default `KMS_HEARTBEAT_MS`, 30 s) with fresh monotonic `leaseTtlMs` and
+   * zero KMS RPCs, so a Worker that failed closed on a backward wall-clock step recovers within one heartbeat. `log`
+   * gets one line per check, without key material. Resolves once stopped.
    */
-  async run({ check, now = Date.now, sleep = abortableSleep, onChange = () => {}, log = () => {} } = {}) {
+  async run({
+    check,
+    monoNow,
+    wallNow,
+    now,
+    sleep = abortableSleep,
+    onChange = () => {},
+    onHeartbeat = () => {},
+    reportIntervalMs = KMS_HEARTBEAT_MS,
+    log = () => {},
+  } = {}) {
     if (typeof check !== "function") throw new Error("run needs a check function");
+    if (reportIntervalMs !== null && (!Number.isInteger(reportIntervalMs) || reportIntervalMs <= 0)) {
+      throw new Error("reportIntervalMs is a positive integer or null");
+    }
     if (this.#controller !== null) throw new Error("the lease is already running");
+    const monoClock = monoNow ?? now ?? defaultMonoNow;
+    const wallClock = wallNow ?? now ?? Date.now;
     const controller = new AbortController();
     this.#controller = controller;
     const { signal } = controller;
     let reported = null;
-    const report = () => {
-      const t = now();
+    const report = (heartbeat = false) => {
+      const t = monoClock();
       const state = this.state(t);
-      if (reported !== null && sameState(reported, state)) return;
-      if (reported !== null && reported.serving && !state.serving && state.lastOutcome !== "refused") {
+      const deadlineMono = this.#leaseUntilMonoMs;
+      const changed = reported === null || reported.deadlineMono !== deadlineMono || !sameState(reported.state, state);
+      if (!changed) {
+        if (heartbeat) onHeartbeat({ ...state });
+        return;
+      }
+      if (reported !== null && reported.state.serving && !state.serving && state.lastOutcome !== "refused") {
         log(`kms-lease: the lease ended at ${iso(state.leaseUntilMs)} without an allowed answer; the accounts stop`);
       }
-      reported = state;
+      reported = { state, deadlineMono };
       onChange({ ...state });
+      onHeartbeat({ ...state });
     };
-    let nextCheckAt = this.#bootAllowedAtMs + this.nextDelayMs();
+    let nextCheckAt = this.#bootAllowedMonoMs + this.nextDelayMs();
+    let nextHeartbeatAt = reportIntervalMs === null ? Infinity : monoClock() + reportIntervalMs;
     try {
       report();
       while (!signal.aborted) {
-        const t = now();
+        const t = monoClock();
         const current = this.state(t);
-        const wakeAt = current.serving ? Math.min(nextCheckAt, current.leaseUntilMs) : nextCheckAt;
+        const expiryWake = current.serving ? this.#leaseUntilMonoMs : Infinity;
+        const wakeAt = Math.min(nextCheckAt, expiryWake, nextHeartbeatAt);
         if (wakeAt > t) await sleep(wakeAt - t, signal);
         if (signal.aborted) break;
-        const startedAt = now();
-        if (startedAt >= nextCheckAt) {
+        const wokeAtMono = monoClock();
+        const heartbeatDue = wokeAtMono >= nextHeartbeatAt;
+        if (heartbeatDue && reportIntervalMs !== null) {
+          nextHeartbeatAt = wokeAtMono + reportIntervalMs;
+        }
+        // Report immediately on wake before starting any re-check:
+        // - if the monotonic lease deadline was reached (even when a re-check is due at the same instant and may block
+        //   until timeout), push serving=false with zero delay;
+        // - if the state-only heartbeat interval elapsed, push fresh lease_ttl_ms with zero KMS RPCs.
+        report(heartbeatDue);
+        if (wokeAtMono >= nextCheckAt) {
+          const startedAtWall = wallClock();
           let result;
           try {
             result = await check({ signal });
@@ -577,7 +638,7 @@ export class KmsLease {
             result = unreachable("check", messageOf(thrown));
           }
           if (signal.aborted) break;
-          const state = this.record(result, startedAt);
+          const state = this.record(result, wokeAtMono, startedAtWall);
           if (state.lastOutcome === "allowed") {
             log(`kms-lease: allowed (k256 ${printable(result.k256Fingerprint ?? "?", 16)}); lease until ${iso(state.leaseUntilMs)}`);
           } else if (state.lastOutcome === "refused") {
@@ -585,9 +646,10 @@ export class KmsLease {
           } else {
             log(`kms-lease: unreachable at ${printable(result?.step ?? "?", 20)}: ${printable(result?.error ?? "no result", ERROR_MAX)}; lease until ${iso(state.leaseUntilMs)}`);
           }
-          nextCheckAt = startedAt + this.nextDelayMs();
+          nextCheckAt = wokeAtMono + this.nextDelayMs();
+          if (reportIntervalMs !== null) nextHeartbeatAt = monoClock() + reportIntervalMs;
+          report();
         }
-        report();
       }
     } catch (thrown) {
       if (!signal.aborted) throw thrown;
@@ -618,11 +680,17 @@ export const KMS_LEASE_WORKER_PATH = "/v1/lane/kms-lease";
 const PUSH_TIMEOUT_MS = 2_000;
 const PUSH_RETRY_MS = 250;
 
-/** The state as the Worker reads it (`kmsLeasePushSchema`): times in milliseconds of the wall clock. */
+/** The state as the Worker reads it (`kmsLeasePushSchema`): wall-clock fields plus monotonic remaining TTL (`lease_ttl_ms`). */
 export function kmsLeaseWire(state) {
+  const leaseTtlMs = !state.serving
+    ? 0
+    : Number.isFinite(state.leaseTtlMs)
+      ? Math.max(0, Math.round(state.leaseTtlMs))
+      : 0;
   return {
     serving: state.serving,
-    lease_until_ms: state.leaseUntilMs,
+    lease_until_ms: Math.max(0, Math.round(state.leaseUntilMs)),
+    lease_ttl_ms: leaseTtlMs,
     last_check_ms: state.lastCheckMs,
     last_outcome: state.lastOutcome,
     // `printable` marks a cut reason with an ellipsis; the Worker and the report take printable ASCII only.
@@ -651,12 +719,12 @@ function putWorker(socketPath, body, timeoutMs) {
 
 /**
  * Run this boot's lease and tell the lane Worker (above). The lease starts from the boot's own key fetch
- * (`bootAllowedAtMs`, which the caller takes no later than the VM's start); the first allowed answer pins its k256
- * fingerprint, and every later answer must carry the same key (`expectedK256Fingerprint`), else it extends nothing.
- * `settings` is `kmsLeaseSettings`'s; `check` defaults to `kmsAppKeyCheck`. A loop that stops on an error (it should
- * not: `run` throws only when an injected function does) pushes "not serving" from then on. Returns
- * `{state(), pinned(), wake(), stop()}`: `wake` pushes now (the supervisor calls it when it starts workerd again),
- * `stop` ends the loop and the pushes.
+ * (`bootAllowedAtMs` on the wall clock and `bootAllowedMonoMs` on the monotonic clock, taken no later than the VM's
+ * start); the first allowed answer pins its k256 fingerprint, and every later answer must carry the same key
+ * (`expectedK256Fingerprint`), else it extends nothing. `settings` is `kmsLeaseSettings`'s; `check` defaults to
+ * `kmsAppKeyCheck`. A loop that stops on an error (it should not: `run` throws only when an injected function does)
+ * pushes "not serving" from then on. Returns `{state(), pinned(), wake(), stop()}`: `wake` pushes now (the supervisor
+ * calls it when it starts workerd again), `stop` ends the loop and the pushes.
  */
 export function startKmsLease({
   kmsUrl,
@@ -665,16 +733,22 @@ export function startKmsLease({
   caPublicKeyHex,
   settings,
   bootAllowedAtMs,
+  bootAllowedMonoMs,
   workerSocket,
   pushEveryMs = KMS_LEASE_PUSH_MS,
-  now = Date.now,
+  monoNow,
+  wallNow,
+  now,
   random = Math.random,
   check = kmsAppKeyCheck,
   log = console.log,
   error = console.error,
 }) {
   if (typeof workerSocket !== "string" || !workerSocket.startsWith("/")) throw new Error("the Worker's lease socket is an absolute path");
-  const lease = new KmsLease({ bootAllowedAtMs, leaseMs: settings.leaseMs, recheckMs: settings.recheckMs, jitterMs: settings.jitterMs, random });
+  const wallClock = wallNow ?? now ?? Date.now;
+  const monoClock = monoNow ?? defaultMonoNow;
+  const bootMono = bootAllowedMonoMs ?? monoClock() - (wallClock() - bootAllowedAtMs);
+  const lease = new KmsLease({ bootAllowedAtMs, bootAllowedMonoMs: bootMono, leaseMs: settings.leaseMs, recheckMs: settings.recheckMs, jitterMs: settings.jitterMs, random });
   let pinned;
   let failed = false;
   let stopped = false;
@@ -687,8 +761,8 @@ export function startKmsLease({
     resolve?.();
   };
   const stateNow = () => {
-    const state = lease.state(now());
-    return failed ? { ...state, serving: false } : state;
+    const state = lease.state(monoClock());
+    return failed ? { ...state, serving: false, leaseTtlMs: 0 } : state;
   };
   const pusher = (async () => {
     let retryMs = PUSH_RETRY_MS;
@@ -734,6 +808,7 @@ export function startKmsLease({
       vmConfig,
       timeoutMs: settings.timeoutMs,
       signal,
+      wallNow: wallClock,
       ...(pinned === undefined ? {} : { expectedK256Fingerprint: pinned }),
     });
     if (result?.outcome === "allowed" && pinned === undefined) {
@@ -742,7 +817,17 @@ export function startKmsLease({
     }
     return result;
   };
-  const running = lease.run({ check: pinnedCheck, now, onChange: () => wake(), log }).catch((thrown) => {
+  const running = lease
+    .run({
+      check: pinnedCheck,
+      monoNow: monoClock,
+      wallNow: wallClock,
+      onChange: () => wake(),
+      onHeartbeat: () => wake(),
+      reportIntervalMs: Math.min(KMS_HEARTBEAT_MS, pushEveryMs),
+      log,
+    })
+    .catch((thrown) => {
     failed = true;
     error(`kms-lease: the re-check loop stopped (${printable(messageOf(thrown), ERROR_MAX)}); the accounts stop`);
     wake();

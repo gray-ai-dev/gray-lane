@@ -467,6 +467,24 @@ export interface SnapshotWorkspace {
   readonly home: string;
 }
 
+/**
+ * Whether a relay stack's `(relay, base_url, upstream_model)` route can serve traffic, is temporarily unable to serve,
+ * or is statically absent:
+ * - `"serving"`: at least one active covering account can serve the model and it is not decline-suppressed.
+ * - `"temporary"`: at least one panel account declares the model, but none can currently serve (`paused`, `held`,
+ *   `waiting_credential`, `not_served`, `config_refused`) or the route is suppressed for persistent `relay_declined`.
+ *   Stays in `snapshot.mapped` (so callers see 503 with Retry-After, never 404) while taking no traffic.
+ * - `"absent"`: 0 panel accounts of the relay's vendor declare the upstream model. Excluded from `snapshot.mapped`
+ *   while staying in `snapshot.routes` with `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` to preserve relay discovery.
+ */
+export type StackCoverageStanding = "serving" | "temporary" | "absent";
+
+/**
+ * Predicate of a stack endpoint's relay, base URL and mapping's upstream model at `nowMs`. Boolean return values map
+ * `true` to `"serving"` and `false` to `"absent"`.
+ */
+export type StackCoveragePredicate = (relayId: string, baseUrl: string, upstreamModel: string) => boolean | StackCoverageStanding;
+
 export interface SnapshotReader {
   auth(): Promise<{ readonly revision: number; readonly rows: readonly AuthRow[] }>;
   /** The home region of each of `workspaceIds` (control_workspaces.home_region), every one of them answered. */
@@ -512,13 +530,12 @@ export interface SnapshotReader {
    */
   stackTraffic?(): Promise<ReadonlyMap<string, { readonly untilMs: number }>>;
   /**
-   * Which routes of the relay stacks `relayIds` an account of their relay can serve at `nowMs`: a predicate of a
-   * stack endpoint's relay, base URL and a mapping's upstream model (gray-jobs src/snapshot-reader.ts `stackCoverage`,
-   * @gray/lane-wire `stackRouteCovered`: an account of the endpoint's vendor with the model in its models that the VM's
-   * latest report does not hold, pause or leave out for it). A stack route it answers false for is not published; a
-   * reader without it publishes every stack route by its offer alone.
+   * Which routes of the relay stacks `relayIds` an account of their relay can serve at `nowMs` (`StackCoveragePredicate`,
+   * gray-jobs src/snapshot-reader.ts `stackCoverage`). A stack route with `"absent"` or `"temporary"` standing stays in
+   * `routes` only to name its relay (`STACK_UNCOVERED_TRAFFIC_UNTIL_MS`) and has `capacities[].enabled = false`; `"absent"`
+   * is also excluded from `mapped`, while `"temporary"` stays in `mapped` so callers see 503 rather than 404.
    */
-  stackCoverage?(relayIds: readonly string[], nowMs: number): Promise<(relayId: string, baseUrl: string, upstreamModel: string) => boolean>;
+  stackCoverage?(relayIds: readonly string[], nowMs: number): Promise<StackCoveragePredicate>;
   /**
    * What the VM deployments of the relay stacks `relayIds` serve (`StackDeploymentStanding`, gray-jobs
    * src/stack-coverage.ts `stackDeploymentStanding` over the console's lane_stack_deployments): a relay whose deployment
@@ -1170,12 +1187,38 @@ export async function buildSnapshot(
   const registry = registryOf(read.endpoints, read.verifications);
   for (const skip of registry.skipped) onSkip(skip);
   const { endpoints, evidence } = registry;
+  // Read stack deployments and account coverage across every routable stack relay before building `mapped`,
+  // `capacities`, and `routes`:
+  // - Static absence (VM deployment "gone", or 0 panel accounts of the relay's vendor declaring `upstream_model`,
+  //   including when the VM deployment is "named"): excluded from `mapped`, `capacities[].enabled = false`.
+  // - Temporary unservability (accounts declare `upstream_model` but are paused/held/waiting/not_served/config_refused,
+  //   or `(relay, upstream_model)` is suppressed for persistent `relay_declined`, or VM is "named" with declared
+  //   accounts): kept in `mapped` (so callers see 503 with Retry-After, never 404), `capacities[].enabled = false`,
+  //   and published in `routes` with `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` so relay discovery never loses the relay.
+  const stackRelays = [...new Set(endpoints.flatMap((e) => (e.config.lane?.mode === "stack" ? [e.config.lane.relay_id] : [])))].sort(byText);
+  const deployments = stackRelays.length > 0 && reader.stackDeployments ? await reader.stackDeployments(stackRelays) : new Map<string, StackDeploymentStanding>();
+  const covered = stackRelays.length > 0 && reader.stackCoverage ? await reader.stackCoverage(stackRelays, nowMs) : null;
+  const coverageOf = (relayId: string, baseUrl: string, upstreamModel: string): StackCoverageStanding => {
+    if (covered === null) return "serving";
+    const value = covered(relayId, baseUrl, upstreamModel);
+    return typeof value === "boolean" ? (value ? "serving" : "absent") : value;
+  };
+  const stackLive = (e: ProviderEndpoint, m: ModelMapping): boolean => {
+    if (e.config.lane?.mode !== "stack") return true;
+    const deployment = deployments.get(e.config.lane.relay_id) ?? "serving";
+    return deployment === "serving" && coverageOf(e.config.lane.relay_id, e.config.base_url, m.upstream_model) === "serving";
+  };
+
   const mapped = new Map<string, SnapshotMapped>();
   for (const e of endpoints) {
     // A confidential-lane endpoint's pairs are marked, so each gateway mode knows which of them it serves
     // (design v2 section B): the main lane does not claim a model only a relay maps, nor the lane a direct one.
     const lane = e.config.auth === "lane_relay";
+    const stackRelay = e.config.lane?.mode === "stack" ? e.config.lane.relay_id : null;
+    const deployment = stackRelay === null ? "serving" : (deployments.get(stackRelay) ?? "serving");
+    if (deployment === "gone") continue;
     for (const m of e.config.mappings) {
+      if (stackRelay !== null && coverageOf(stackRelay, e.config.base_url, m.upstream_model) === "absent") continue;
       const pair = (model: string, protocol: Protocol): SnapshotMapped => (lane ? { model, protocol, lane: true } : { model, protocol });
       mapped.set(`${m.requested_model}\u0000${m.protocol}\u0000${lane ? 1 : 0}`, pair(m.requested_model, m.protocol));
     }
@@ -1222,9 +1265,9 @@ export async function buildSnapshot(
         model: m.requested_model,
         protocol: m.protocol,
         maxConcurrency: quote ? quote.terms.max_concurrency : UNQUOTED_CONCURRENCY,
-        // A lane relay is enabled by its approved offer (what proves it is the lane's attestation, not a
-        // console probe); a direct endpoint by a current pass (inference.rs refresh: CapacityState).
-        enabled: e.config.auth === "lane_relay" ? quote !== null : routePass(e, m, evidence, at) !== undefined,
+        // A lane relay is enabled by its approved offer (and for a stack relay, a live deployment and covering
+        // account); a direct endpoint by a current pass (inference.rs refresh: CapacityState).
+        enabled: e.config.auth === "lane_relay" ? quote !== null && stackLive(e, m) : routePass(e, m, evidence, at) !== undefined,
         restChecks: routeRestChecks(restChecks, e.id, m.requested_model, m.protocol),
       });
     }
@@ -1278,16 +1321,6 @@ export async function buildSnapshot(
   const handleRows = reader.handles === undefined ? [] : [...(await reader.handles())].sort((a, b) => byText(a.handle, b.handle));
   const handleOf = new Map(handleRows.map((r) => [r.workspace_id, r.handle]));
   const traffic = published.some(({ e }) => e.config.lane?.mode === "stack") && reader.stackTraffic ? await reader.stackTraffic() : new Map<string, { readonly untilMs: number }>();
-  // A relay stack's route takes traffic only while an account of its relay can serve its upstream model (`stackCoverage`);
-  // one that none can is published to name its relay alone (`STACK_UNCOVERED_TRAFFIC_UNTIL_MS`): the lane's entry and the
-  // relay's VM keep the relay, the main view's `laneServed` and `laneOffers` and the catalog leave the route out.
-  const stackRelays = [...new Set(published.flatMap(({ e }) => (e.config.lane?.mode === "stack" ? [e.config.lane.relay_id] : [])))].sort(byText);
-  const covered = stackRelays.length > 0 && reader.stackCoverage ? await reader.stackCoverage(stackRelays, nowMs) : null;
-  // And only while its relay's VM serves (`stackDeployments`): a relay whose VM is gone publishes nothing, so nothing
-  // offers, lists or routes to it and neither its entry nor a VM knows it (production 2026-11-20: the catalog and the
-  // agent setups offered a deleted relay's Claude models, its account still active and its last report still served,
-  // and the entry answered 503); one whose VM is starting or failed publishes its routes to name it alone.
-  const deployments = stackRelays.length > 0 && reader.stackDeployments ? await reader.stackDeployments(stackRelays) : new Map<string, StackDeploymentStanding>();
   const routes: SnapshotRoute[] = [];
   for (const { e, snapshot } of published) {
     const deployment = e.config.lane?.mode === "stack" ? (deployments.get(e.config.lane.relay_id) ?? "serving") : "serving";
@@ -1312,7 +1345,7 @@ export async function buildSnapshot(
       // A lane relay earns its route by an approved offer alone; a direct route also by its current pass.
       if (lane && quote === null) continue;
       // A relay stack's route takes traffic by an account that can serve it too; without one it only names its relay.
-      const uncovered = deployment === "named" || (covered !== null && e.config.lane?.mode === "stack" && !covered(e.config.lane.relay_id, e.config.base_url, m.upstream_model));
+      const uncovered = !stackLive(e, m);
       const capabilities = lane ? laneRouteCapabilities(e, m.protocol, reference?.capabilities?.(m.requested_model) ?? null) : routeCapabilities(e, m.protocol, v!, proofs.get(v!.id));
       routes.push({
         capacityKey: capacityKey(e.id, m.requested_model, m.protocol),
@@ -1370,9 +1403,10 @@ export async function buildSnapshot(
   const usable = [...new Set(keys.filter((k) => keyRefusal(k, at) === null).map((k) => `workspace:${k.workspaceId}`))].sort(byText);
   const recipients = [...(await reader.contentRecipients(["anonymous", ...usable], recipientDays(nowMs)))].sort((a, b) => byText(a.scope, b.scope) || a.day - b.day || a.generation - b.generation);
 
-  const models = await routedModels(reader, routes, reference);
-  // The routing policy as stored, and each routed model's reference price (lane routes' models among them).
-  const routing = reader.routingPolicy === undefined ? undefined : snapshotRouting(await reader.routingPolicy(), routes.map((r) => r.mapping.requested_model), reference?.prices);
+  const liveRoutes = routes.filter((r) => !stackRouteNamesOnly(r));
+  const models = await routedModels(reader, liveRoutes, reference);
+  // The routing policy as stored, and each routed model's reference price (live lane routes' models among them).
+  const routing = reader.routingPolicy === undefined ? undefined : snapshotRouting(await reader.routingPolicy(), liveRoutes.map((r) => r.mapping.requested_model), reference?.prices);
   const sorted = routes.sort((a, b) => byText(a.capacityKey, b.capacityKey));
   const streamedOnly = sorted.filter((r) => r.capabilities.streamedOnly === true);
 

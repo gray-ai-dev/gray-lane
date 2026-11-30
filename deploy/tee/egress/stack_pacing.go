@@ -1,0 +1,386 @@
+package main
+
+import (
+	"encoding/json"
+	"slices"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Per-account pre-dial pacing caps across the stack VM: max_concurrency and sliding request windows.
+//
+// Each account's configured limits arrive in the S15 account table (`PUT /v1/stack/accounts`) as optional
+// `max_concurrency` and `windows` fields. Egress enforces `max_concurrency > 0` and every window with
+// `max_requests > 0` before writing an `attempt` record or dialing the vendor, using a sliding window of
+// accepted dial timestamps to avoid fixed-window boundary bursts. `max_tokens` is carried on the wire for
+// schema parity; egress does not parse 2xx response bodies for vendor token usage (stack.go), so token-based
+// windows remain enforced by the relay container and console usage accounting.
+//
+// Active in-flight counts and accepted call timestamps survive account-table reloads (`tableChanged`): only
+// the configured limits update. Refusals answer 429 `stack_account_cooling` with `not_dialed` (no `attempt`
+// record), emit one structured log line naming no secret, and increment `refusals`.
+//
+// Lock order: `stackPacing.mu` is a leaf lock, matching `stackHealth.mu`.
+const (
+	stackPacingMaxWindows       = 16
+	stackPacingMaxWindowSeconds = 604_800   // 7 days (matches console LaneStackWindow)
+	stackPacingMaxRequests      = 1_000_000 // bounds per-account sliding-window timestamp storage
+
+	pacingShrinkMinCap         = 64
+	pacingReasonConcurrency    = "pacing_concurrency"
+	pacingReasonWindow         = "pacing_window"
+	pacingConcurrencyBackoffMS = 1_000
+)
+
+type stackAccountWindow struct {
+	seconds     uint64
+	maxRequests uint64
+	maxTokens   uint64
+}
+
+type pacingRefusal struct {
+	accountID     string
+	reason        string
+	windowSeconds uint64
+	limit         uint64
+	count         uint64
+	untilMS       int64
+}
+
+func (r *pacingRefusal) coolingEntry() *coolingEntry {
+	return &coolingEntry{
+		account: r.accountID,
+		kind:    coolingCool,
+		untilMS: r.untilMS,
+	}
+}
+
+type pacingRefusalLog struct {
+	Event         string `json:"event"`
+	AccountID     string `json:"account_id"`
+	Reason        string `json:"reason"`
+	WindowSeconds uint64 `json:"window_seconds,omitempty"`
+	Limit         uint64 `json:"limit"`
+	Count         uint64 `json:"count"`
+}
+
+func (s *server) logPacingRefusal(r *pacingRefusal) {
+	payload, err := json.Marshal(pacingRefusalLog{
+		Event:         "stack_pacing_refused",
+		AccountID:     r.accountID,
+		Reason:        r.reason,
+		WindowSeconds: r.windowSeconds,
+		Limit:         r.limit,
+		Count:         r.count,
+	})
+	if err != nil {
+		return
+	}
+	s.logger.Print(string(payload))
+}
+
+type accountPacing struct {
+	inFlight   uint64
+	timestamps []int64 // sorted ascending monotonic ms (relative to stackPacing.origin) of accepted dials
+	maxSpanMS  int64   // retention span (ms) for pruning timestamps
+
+	// Latest table limits for this account_id (updated atomically on tableChanged).
+	fromTable      bool
+	maxConcurrency uint64
+	windows        []stackAccountWindow
+}
+
+func (a *accountPacing) shrinkTimestamps() {
+	if len(a.timestamps) == 0 {
+		a.timestamps = nil
+		return
+	}
+	if cap(a.timestamps) > pacingShrinkMinCap && cap(a.timestamps) > len(a.timestamps)*2 {
+		shrunk := make([]int64, len(a.timestamps))
+		copy(shrunk, a.timestamps)
+		a.timestamps = shrunk
+	}
+}
+
+func (a *accountPacing) prune(nowMS int64) {
+	if len(a.timestamps) == 0 {
+		a.timestamps = nil
+		return
+	}
+	if a.maxSpanMS <= 0 {
+		a.timestamps = nil
+		return
+	}
+	cutoff := nowMS - a.maxSpanMS
+	drop := sort.Search(len(a.timestamps), func(i int) bool { return a.timestamps[i] > cutoff })
+	if drop > 0 {
+		n := copy(a.timestamps, a.timestamps[drop:])
+		a.timestamps = a.timestamps[:n]
+		a.shrinkTimestamps()
+	}
+}
+
+func (a *accountPacing) insertTimestamp(nowMS int64) {
+	n := len(a.timestamps)
+	if n == 0 || a.timestamps[n-1] <= nowMS {
+		a.timestamps = append(a.timestamps, nowMS)
+		return
+	}
+	idx := sort.Search(n, func(i int) bool { return a.timestamps[i] > nowMS })
+	a.timestamps = append(a.timestamps, 0)
+	copy(a.timestamps[idx+1:], a.timestamps[idx:])
+	a.timestamps[idx] = nowMS
+}
+
+type stackPacing struct {
+	now      func() time.Time
+	monoNow  func() int64 // optional test hook: monotonic ms independent of wall clock
+	refusals *atomic.Uint64
+
+	mu         sync.Mutex
+	originOnce bool
+	origin     time.Time
+	accounts   map[string]*accountPacing // keyed by account_id
+}
+
+func newStackPacing(now func() time.Time, refusals *atomic.Uint64) *stackPacing {
+	if refusals == nil {
+		refusals = &atomic.Uint64{}
+	}
+	return &stackPacing{
+		now:      now,
+		refusals: refusals,
+		accounts: map[string]*accountPacing{},
+	}
+}
+
+// nowLocked returns (monotonic elapsed ms since origin, wall Unix ms).
+//
+// With time.Now in production, both p.origin and now carry Go's monotonic clock reading so
+// now.Sub(p.origin) ignores wall-clock steps (NTP jumps). With a wall-only fake clock in tests,
+// now.Sub(p.origin) tracks the fake clock delta cleanly.
+func (p *stackPacing) nowLocked() (relMS int64, wallMS int64) {
+	now := p.now()
+	wallMS = now.UnixMilli()
+	if p.monoNow != nil {
+		return p.monoNow(), wallMS
+	}
+	if !p.originOnce {
+		p.origin = now
+		p.originOnce = true
+	}
+	return now.Sub(p.origin).Milliseconds(), wallMS
+}
+
+func maxRequestWindowSpanMS(windows []stackAccountWindow) int64 {
+	var maxSec uint64
+	for _, w := range windows {
+		if w.maxRequests > 0 && w.seconds > maxSec {
+			maxSec = w.seconds
+		}
+	}
+	return int64(maxSec) * 1000
+}
+
+// tableChanged updates configured limits from a new account table without wiping in-flight
+// counts or accepted call timestamps. Accounts removed from the table are pruned only once
+// they have no in-flight calls and all retained timestamps have aged out.
+func (p *stackPacing) tableChanged(accounts map[string]stackAccount) {
+	byID := make(map[string]stackAccount, len(accounts))
+	for _, acct := range accounts {
+		byID[acct.id] = acct
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	relNowMS, _ := p.nowLocked()
+	for id, acct := range byID {
+		span := maxRequestWindowSpanMS(acct.windows)
+		st := p.accounts[id]
+		if st == nil {
+			if acct.maxConcurrency == 0 && span == 0 {
+				continue
+			}
+			st = &accountPacing{maxSpanMS: span}
+			p.accounts[id] = st
+		} else {
+			st.maxSpanMS = span
+			st.prune(relNowMS)
+		}
+		st.fromTable = true
+		st.maxConcurrency = acct.maxConcurrency
+		st.windows = slices.Clone(acct.windows)
+	}
+	for id, st := range p.accounts {
+		if _, listed := byID[id]; listed {
+			continue
+		}
+		st.fromTable = false
+		st.prune(relNowMS)
+		if st.inFlight == 0 && len(st.timestamps) == 0 {
+			delete(p.accounts, id)
+		}
+	}
+}
+
+type pacingTicket struct {
+	pacing   *stackPacing
+	account  string
+	recorded bool
+	ts       int64
+	released bool
+}
+
+// acquire checks per-account max_concurrency and sliding request windows before dialing the vendor.
+// On acceptance it atomically increments inFlight and records the dial timestamp when request windows
+// are configured, returning a ticket whose release() must be deferred. On refusal it leaves counters
+// unchanged, increments refusals, and returns the refusal details.
+func (p *stackPacing) acquire(account stackAccount) (*pacingTicket, *pacingRefusal) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	relNowMS, wallNowMS := p.nowLocked()
+
+	st := p.accounts[account.id]
+	maxConc := account.maxConcurrency
+	windows := account.windows
+	if st != nil && st.fromTable {
+		maxConc = st.maxConcurrency
+		windows = st.windows
+	}
+	spanMS := maxRequestWindowSpanMS(windows)
+
+	if st == nil {
+		st = &accountPacing{maxSpanMS: spanMS}
+		p.accounts[account.id] = st
+	} else {
+		if spanMS > st.maxSpanMS {
+			st.maxSpanMS = spanMS
+		}
+		st.prune(relNowMS)
+		if spanMS == 0 && len(st.timestamps) == 0 {
+			st.maxSpanMS = 0
+		}
+	}
+
+	if maxConc > 0 && st.inFlight >= maxConc {
+		p.refusals.Add(1)
+		return nil, &pacingRefusal{
+			accountID: account.id,
+			reason:    pacingReasonConcurrency,
+			limit:     maxConc,
+			count:     st.inFlight,
+			untilMS:   wallNowMS + pacingConcurrencyBackoffMS,
+		}
+	}
+
+	var winRefusal *pacingRefusal
+	var winWaitMS int64
+	for _, w := range windows {
+		if w.maxRequests == 0 {
+			continue
+		}
+		windowMS := int64(w.seconds) * 1000
+		cutoff := relNowMS - windowMS
+		idx := sort.Search(len(st.timestamps), func(i int) bool { return st.timestamps[i] > cutoff })
+		count := uint64(len(st.timestamps) - idx)
+		if count >= w.maxRequests {
+			// Window opens once enough oldest entries slide past cutoff that fewer than maxRequests remain.
+			releaseIdx := len(st.timestamps) - int(w.maxRequests)
+			waitMS := st.timestamps[releaseIdx] + windowMS - relNowMS
+			if waitMS < 1 {
+				waitMS = 1
+			}
+			if winRefusal == nil || waitMS > winWaitMS {
+				winWaitMS = waitMS
+				winRefusal = &pacingRefusal{
+					accountID:     account.id,
+					reason:        pacingReasonWindow,
+					windowSeconds: w.seconds,
+					limit:         w.maxRequests,
+					count:         count,
+					untilMS:       wallNowMS + waitMS,
+				}
+			}
+		}
+	}
+	if winRefusal != nil {
+		p.refusals.Add(1)
+		return nil, winRefusal
+	}
+
+	st.inFlight++
+	recorded := false
+	if spanMS > 0 {
+		st.insertTimestamp(relNowMS)
+		recorded = true
+	}
+	return &pacingTicket{
+		pacing:   p,
+		account:  account.id,
+		recorded: recorded,
+		ts:       relNowMS,
+	}, nil
+}
+
+func (t *pacingTicket) release() {
+	if t == nil {
+		return
+	}
+	p := t.pacing
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if t.released {
+		return
+	}
+	t.released = true
+	st := p.accounts[t.account]
+	if st == nil {
+		return
+	}
+	if st.inFlight > 0 {
+		st.inFlight--
+	}
+	relNowMS, _ := p.nowLocked()
+	st.prune(relNowMS)
+	if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
+		delete(p.accounts, t.account)
+	}
+}
+
+// rollback releases the concurrency slot and removes the dial timestamp when a call fails before
+// reaching the vendor (req.begin refusal or pre-connect transport failure).
+func (t *pacingTicket) rollback() {
+	if t == nil {
+		return
+	}
+	p := t.pacing
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if t.released {
+		return
+	}
+	t.released = true
+	st := p.accounts[t.account]
+	if st == nil {
+		return
+	}
+	if st.inFlight > 0 {
+		st.inFlight--
+	}
+	if t.recorded {
+		for i := len(st.timestamps) - 1; i >= 0; i-- {
+			if st.timestamps[i] == t.ts {
+				copy(st.timestamps[i:], st.timestamps[i+1:])
+				st.timestamps = st.timestamps[:len(st.timestamps)-1]
+				st.shrinkTimestamps()
+				break
+			}
+		}
+	}
+	relNowMS, _ := p.nowLocked()
+	st.prune(relNowMS)
+	if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
+		delete(p.accounts, t.account)
+	}
+}

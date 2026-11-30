@@ -1,9 +1,8 @@
 /**
  * Which routes of a confidential-lane request are a stack relay's, an endpoint route's or a peer's (`InferenceRun`,
- * inference.ts), with the region a route ranks in and the stack relay config the request uses.
+ * inference.ts), with the region a route ranks in.
  */
 import { LANE_BRIDGE_CALL_MS } from "@gray/lane-wire";
-import type { StackRelayConfig } from "../lane/stack-config.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import { REST_EGRESS_REGION } from "../rests.ts";
 import type { RouteRecord } from "../snapshot.ts";
@@ -63,15 +62,13 @@ export function stackRoute(run: StackRoutesRun, route: RouteRecord): boolean {
 }
 
 /**
- * S22: whether this lane routes `route`. A VM laid out for a stack relay (`stackConfig.relayId`,
- * fixed per boot) routes only that relay's stack endpoints and no sealed-credential lane route; any
- * other lane routes no stack endpoint. The main lane routes everything it routed before.
+ * S22: whether this lane routes `route`. A lane routes a stack route only as an entry, while a peer of its relay is
+ * usable (`peerRoutable`), and every other route. A relay's stack VM never gets here: it refuses every customer key
+ * first (`lane_entry_required`). The main lane routes everything it routed before.
  */
 export function laneRoutes(run: StackRoutesRun, route: RouteRecord): boolean {
   if (run.lane === null) return true;
-  const own = run.lane.stackConfig?.relayId ?? null;
-  if (own === null) return !stackRoute(run, route) || peerRoutable(run, route);
-  return stackRoute(run, route) && route.lane?.relayId === own;
+  return !stackRoute(run, route) || peerRoutable(run, route);
 }
 
 /** Whether this lane is an entry that routes stack routes over the peer hop (LANE_PEERS, a default-layout lane). */
@@ -91,10 +88,4 @@ export function peerRoutable(run: StackRoutesRun, route: RouteRecord): boolean {
   const lane = route.lane;
   if (peers === null || lane === undefined || lane === null) return false;
   return peers.registry.usable(lane.relayId).length > 0;
-}
-
-/** The relay config this request uses: one `current()` per request (one served version), null when none is ready. */
-export function stackConfig(run: StackRoutesRun): StackRelayConfig | null {
-  if (run.stackPeer.stackConfigRead === undefined) run.stackPeer.stackConfigRead = run.lane?.stackConfig?.current(run.ctx) ?? null;
-  return run.stackPeer.stackConfigRead;
 }

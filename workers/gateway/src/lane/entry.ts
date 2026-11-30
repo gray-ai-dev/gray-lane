@@ -36,7 +36,7 @@ import { remoteVideoStore } from "./remote/video.ts";
 import { RemoteReceiptObjects } from "./remote/receipts.ts";
 import { BootAttestation, bootCollateral } from "./receipt-boot.ts";
 import { ReceiptPersister } from "./receipt-persist.ts";
-import { lookUpKey } from "../key-lookup.ts";
+import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { Outbound } from "../outbound.ts";
 import { VideoJobPolls, videoJobIo } from "./video-jobs.ts";
 import { entryVideoRoute, serveEntryVideo } from "./video-routes.ts";
@@ -749,9 +749,10 @@ function receiptPersisterOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: G
 }
 
 /**
- * docs/design/persisted-receipts.md section 6: whether the presented key is one the entry knows, as the request path and
- * the video routes look a key up (`lookUpKey`: the snapshot's keys, a revoked, disabled or expired one refused), asked
- * before a stored copy is looked up. `unavailable` when no current snapshot can be read (503 `auth_snapshot_expired`).
+ * docs/design/persisted-receipts.md section 6: whether the presented key passes canonical customer edge auth
+ * (`authenticateCustomerEdge`: query creds refused, snapshot key present and not revoked/disabled/expired/viewer,
+ * and `checkStaleKey` against the account root when the snapshot is stale), asked before any memory, pending or
+ * persisted receipt lookup. `unavailable` when no current snapshot can be read or the stale-snapshot root check fails.
  */
 function receiptKeyCheck(request: Request, env: LaneGatewayEnv, cfg: GatewayConfig, state: LaneProcessState, ctx: ExecutionContext, peers: EntryPeers | null, entryReplica: EntryReplica | null): () => Promise<"known" | "unknown" | "unavailable"> {
   return async () => {
@@ -764,12 +765,20 @@ function receiptKeyCheck(request: Request, env: LaneGatewayEnv, cfg: GatewayConf
       entryReplica,
     };
     const deps = laneGatewayDeps(request, env, lane, laneIsolateOnce(), egressBindingOf(env));
-    try {
-      await lookUpKey(request.headers, { cfg, snapshots: deps.snapshots, source: deps.source, background: (p) => ctx.waitUntil(p), outbound: new Outbound(), lane: true }, false);
-      return "known";
-    } catch (error) {
-      return error instanceof ApiError && error.status === 503 ? "unavailable" : "unknown";
-    }
+    const auth = await authenticateCustomerEdge({
+      url: new URL(request.url),
+      headers: request.headers,
+      cfg,
+      snapshots: deps.snapshots,
+      source: deps.source,
+      background: (p) => ctx.waitUntil(p),
+      outbound: new Outbound(),
+      clock: state.now,
+      stalePolicy: { kind: "root_verified", keyRevoked: deps.keyRevoked, timeoutMs: cfg.internalCallTimeoutMs, event: "receipt_key_check_failed" },
+      lane: true,
+    });
+    if (auth.kind === "authorized") return "known";
+    return auth.error.status === 503 ? "unavailable" : "unknown";
   };
 }
 
@@ -1114,7 +1123,7 @@ function warmerOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
  * serves. Otherwise the copy is looked at (`peek`), and checked ahead of a route's expiry (`SnapshotCache.ahead`, M15):
  * the requests' own reads keep it current while they come, and these fetches while they do not. A route the reads
  * bring is warmed at the next fetch. The source reads as the request path's does (r16; lead's decision R1, 2026-11-15):
- * with the ranking members and the isolate's snapshot latch (`laneGatewayDeps`), so the boot's first copy brings the
+ * with the ranking members (`laneGatewayDeps`), so the boot's first copy brings the
  * D7 check for the whole ranking feed in its background, and the lane's first customer request ranks with samples.
  * After it, these fetches ask for the ranking at most once per RANKING_AHEAD_MS (`SnapshotCache.rankAhead`; no timer of
  * its own), so an entry the load balancer probes and no customer reaches keeps a base the next request can use.
@@ -1425,7 +1434,8 @@ async function route(
   if (path.startsWith(DEBUG_REQUESTS_PREFIX)) {
     const requestId = debugRequestIdOf(path.slice(DEBUG_REQUESTS_PREFIX.length));
     if (requestId === null) return unmatched(request, cfg, url, path);
-    return serveDebugGrant(request, { receipts: state.receipts, grants: debugGrantsOf(state), keysetDigest: state.keysetDigest, receiptKeyId: state.receiptKeyId, signer: state.signer, followUpMs: cfg.peerFollowUpMs, clock: state.now }, requestId);
+    const knownKey = receiptKeyCheck(request, env, cfg, state, ctx, peers, entryReplica);
+    return serveDebugGrant(request, { receipts: state.receipts, grants: debugGrantsOf(state), keysetDigest: state.keysetDigest, receiptKeyId: state.receiptKeyId, signer: state.signer, followUpMs: cfg.peerFollowUpMs, clock: state.now, knownKey }, requestId);
   }
   if (path === RELAY_DEBUG_PATH) return relayDebug(request, env, cfg, state, ctx);
   if (path === RELAY_LOGIN_PATH || path.startsWith(`${RELAY_LOGIN_PATH}/`)) return relayLogin(request, env, cfg, state, ctx, path.slice(RELAY_LOGIN_PATH.length));
@@ -1688,6 +1698,12 @@ async function credentials(request: Request, env: LaneGatewayEnv, cfg: GatewayCo
   // it serves. P4b: once the relay's boot box is taken, the accounts go into the vault of the designated image, which the
   // boot on that image opens after the restart; before one, the boot box comes first.
   if (state.stack !== null && state.stack.relayImage === null) return emptySlotCredentials(request, cfg, state);
+  // P2e / DP2-04: a vault VM takes deliveries only while its KMS lease serves (preventing pre-lease or post-expiry
+  // vault opens and disk writes); a lease-only VM without a vault keeps accepting gated intake.
+  if (state.vault !== null) {
+    const refused = leaseGateRefusal(state, "vault_unavailable");
+    if (refused !== null) return refused;
+  }
   const body = await readIntakeBody(request, cfg, state);
   if (!body.ok) return body.response;
   // P2e: a VM with a vault answers only once the change is on its disk (`vault.ts` deliver).
@@ -1714,8 +1730,8 @@ async function emptySlotCredentials(request: Request, cfg: GatewayConfig, state:
     return aciJson(409, { error: { code: "relay_empty_slot", message: "this VM runs the empty slot: deliver the boot box first" } }, state.keysetDigest);
   }
   const generation = boot.generation;
-  const lease = state.kmsLease;
-  if (lease !== null && !lease.serving(Date.now())) return aciJson(503, { error: { code: "vault_unavailable", message: "this VM's KMS lease does not serve; send it again once it does" } }, state.keysetDigest);
+  const refused = leaseGateRefusal(state, "vault_unavailable");
+  if (refused !== null) return refused;
   const body = await readIntakeBody(request, cfg, state);
   if (!body.ok) return body.response;
   const taken = await boot.deliverStaged(generation, async (staged) => ({ applied: await vaultDelivery(staged, body.value, Date.now()), image: staged.image, persists: staged.persists() }));
@@ -1741,8 +1757,8 @@ async function bootBoxIntake(request: Request, env: LaneGatewayEnv, cfg: Gateway
   const boot = state.bootBox;
   if (boot === null) return aciJson(404, { error: { code: "boot_box_unsupported", message: "this VM keeps no boot box: it is not a phase-2 VM" } }, state.keysetDigest);
   await primeRegistry(state, env, cfg);
-  const lease = state.kmsLease;
-  if (lease !== null && !lease.serving(Date.now())) return aciJson(503, { error: { code: "boot_box_unavailable", message: "this VM's KMS lease does not serve; send it again once it does" } }, state.keysetDigest);
+  const refused = leaseGateRefusal(state, "boot_box_unavailable");
+  if (refused !== null) return refused;
   // P7 (13.4): a designation goes to the serving instance, which re-wraps the vault; a draining one takes none.
   if (state.instanceRole !== null && !(await state.instanceRole.ensureServing())) {
     return aciJson(409, { error: { code: "vault_not_serving", message: "this VM is not the relay's serving instance (a rollout is moving to another): deliver to the serving one" } }, state.keysetDigest);
@@ -1756,7 +1772,7 @@ async function bootBoxIntake(request: Request, env: LaneGatewayEnv, cfg: Gateway
   }
   const taken = await boot.deliver(opened.delivery);
   if (!taken.ok) return aciJson(taken.status, { error: { code: taken.code, message: taken.detail } }, state.keysetDigest);
-  ctx.waitUntil(boot.tick(lease?.serving(Date.now()) ?? false).catch(() => undefined));
+  ctx.waitUntil(boot.tick(state.kmsLease?.serving() ?? false).catch(() => undefined));
   return aciJson(200, { ...taken.receipt }, state.keysetDigest);
 }
 
@@ -1774,10 +1790,55 @@ async function vaultDelivery(vault: LaneVault, value: Json, nowMs: number): Prom
   return { ok: false, refusal: { status: delivered.status, code: delivered.code, detail } };
 }
 
+/**
+ * Single vault/boot-box intake lease gate (DP2-04): refuses vault-backed credential deliveries and boot-box deliveries
+ * whenever the configured KMS lease does not serve, while preserving lease-only (`vault === null`) pre-lease intake.
+ */
+function leaseGateRefusal(state: LaneProcessState, code: "vault_unavailable" | "boot_box_unavailable"): Response | null {
+  const lease = state.kmsLease;
+  if (lease === null || lease.serving()) return null;
+  return aciJson(503, { error: { code, message: "this VM's KMS lease does not serve; send it again once it does" } }, state.keysetDigest);
+}
+
+/**
+ * Single unified KMS lease-transition handler (DP2-04, H9): synchronously drives `LaneVault`, `LaneBootBox`, and active
+ * `LaneLoginSessions` from the gate's live serving state.
+ * - When `serving` is true: activates `bootBox` (and `vaultTick` opens the vault once).
+ * - When `serving` is false: drops `vault` and `bootBox` on explicit refusal, on a live->expired transition, or whenever
+ *   either still holds an open/opening/active phase (never on pre-lease `awaiting_lease` boot, so boot logs zero spurious
+ *   `lane_vault_dropped`), and sweeps open sign-in sessions at egress.
+ */
+function syncLeaseState(state: LaneProcessState, ctx: ExecutionContext, options: { readonly refused?: boolean; readonly wasServing?: boolean } = {}): boolean {
+  const gate = state.kmsLease;
+  if (gate === null) return false;
+  const serving = gate.serving();
+  if (serving) {
+    state.bootBox?.activate();
+    return true;
+  }
+  const vault = state.vault;
+  const boot = state.bootBox;
+  const staged = boot?.stagedVault() ?? null;
+  const shouldDrop =
+    options.refused === true ||
+    options.wasServing === true ||
+    vault?.phase === "open" ||
+    vault?.phase === "opening" ||
+    boot?.phase === "active" ||
+    staged?.phase === "open" ||
+    staged?.phase === "opening";
+  if (shouldDrop) {
+    vault?.drop();
+    boot?.drop();
+  }
+  const sessions = loginSessions.get(state);
+  if (sessions?.open) ctx.waitUntil(sessions.sweep().catch(() => undefined));
+  return false;
+}
+
 /** P2e: the vault's background step behind a request (open when due, an upload when due); never throws. */
 function vaultTick(state: LaneProcessState, ctx: ExecutionContext): void {
-  const now = Date.now();
-  const serving = state.kmsLease?.serving(now) ?? false;
+  const serving = syncLeaseState(state, ctx);
   if (state.vault !== null) ctx.waitUntil(state.vault.tick(serving).catch(() => undefined));
   // P7: the instance's role, read on the same traffic (its listeners hold egress and sync the vault on a change).
   if (state.instanceRole !== null) ctx.waitUntil(state.instanceRole.tick().catch(() => undefined));
@@ -1805,8 +1866,8 @@ function stackOpsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayCo
       // the lease does not serve.
       credentials: gatedStackCredentials(state.credentials, state.kmsLease),
       now: () => Date.now(),
-      // Review 11-09: egress holds its own calls to the lease's end too.
-      ...(state.kmsLease === null ? {} : { leaseUntil: () => state.kmsLease!.servesUntil(Date.now()) }),
+      // Review 11-09: egress holds its own calls to the lease's end too (both wall-clock until and bounded TTL).
+      ...(state.kmsLease === null ? {} : { leaseBound: () => state.kmsLease!.egressBound() }),
       pollMs: settings?.pollMs ?? 5_000,
       // A token egress hands over moves the document at once. P2e-2: with a vault, persist first (the family is on the
       // disk before egress or the container uses it, `StackOpsService` and `LaneVault.persistToken`).
@@ -1831,17 +1892,17 @@ function stackOpsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayCo
  * egress refreshed and the lane has not written yet. Read from state the boot already holds:
  * - the lease's gate: a refusal (`LaneVault.dropped`) or a pushed state that does not serve (ran out) is never kept: that
  *   push empties egress at once. No state pushed yet (`KmsLeaseGate.state` null) is `lease_unknown`.
- * - the vault: not `open` and not `dropped` is `vault_closed`: it has not opened since the boot, or a close waits for its
- *   reopen (`LaneVault.tick` opens it whatever the lease, until a refusal).
+ * - the vault: not `open` and not `dropped` is `vault_closed`: on a KMS-leased VM it waits in `awaiting_lease` until the
+ *   first serving lease push, or in `closed` after an operational close/failed open until it reopens while the lease serves.
  * - the registry: the stack relay in `heldRelayIds()` (away from the snapshot; with a vault, held through any absence,
  *   `MutableRelayRegistry.trackStackRelay`) is `relay_away`. A definite end (`clearRelay`, back under another key) is no
  *   longer held, and its push empties egress.
  */
-function stackOpsKeep(state: LaneProcessState, relayId: string, now: number): StackOpsKeep | null {
+function stackOpsKeep(state: LaneProcessState, relayId: string, _now: number): StackOpsKeep | null {
   const vault = state.vault;
   const lease = state.kmsLease;
   if (vault === null) return null;
-  if (vault.dropped || (lease !== null && lease.state !== null && !lease.serving(now))) return null;
+  if (vault.dropped || (lease !== null && lease.state !== null && !lease.serving())) return null;
   if (!vault.open) return "vault_closed";
   if (lease !== null && lease.state === null) return "lease_unknown";
   if (state.registry.heldRelayIds().includes(relayId)) return "relay_away";
@@ -1854,7 +1915,7 @@ function stackOpsRound(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gatewa
   if (ops === null || stack === null) return Promise.resolve();
   const view = () => {
     const held = stack.healthView();
-    return { metadata: held.metadata, excluded: held.excluded };
+    return { metadata: held.metadata, excluded: held.excluded, absent: held.absent };
   };
   // Sign-in sessions whose person left are voided on the lane's own traffic too (30 s idle).
   const sweep = loginSessions.get(state)?.sweep() ?? Promise.resolve();
@@ -1885,8 +1946,11 @@ function loginSessionsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gate
       accounts: () => credentials.stackAccounts(stack.relayId, Date.now()),
       image: stack.relayImage,
       pins: state.vault ?? new MemoryLoginPins(),
-      // P7 (13.4): only the serving instance signs in, as egress's hold says.
-      held: () => (state.instanceRole !== null && !(state.instanceRole.serving ?? true)) || state.vault?.syncing === true,
+      // P7 (13.4) / DP2-04: only the serving instance with a serving KMS lease signs in, as egress's hold and lease say.
+      held: () =>
+        (state.kmsLease !== null && !state.kmsLease.serving()) ||
+        (state.instanceRole !== null && !(state.instanceRole.serving ?? true)) ||
+        state.vault?.syncing === true,
       now: () => Date.now(),
       random: (length) => crypto.getRandomValues(new Uint8Array(length)),
     });
@@ -1900,10 +1964,11 @@ function loginSessionsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gate
  * session's calls with its key. A VM outside the relay-stack layout, or the empty slot, has no sign-in.
  */
 async function relayLogin(request: Request, env: LaneGatewayEnv, cfg: GatewayConfig, state: LaneProcessState, ctx: ExecutionContext, rest: string): Promise<Response> {
+  syncLeaseState(state, ctx);
   const answer = (out: LoginAnswer): Response => {
     // A login call that passed its check (a signed start, a session's key) reads egress's tokens at once: a sign-in's
     // family waits on the lane's vault write (persist first). An unauthenticated call starts nothing.
-    if (out.status < 300) {
+    if (out.status < 300 && (state.kmsLease === null || state.kmsLease.serving())) {
       const ops = stackOpsOf(state, env, cfg);
       if (ops !== null) ctx.waitUntil(ops.tokensNow().catch(() => undefined));
     }
@@ -2068,8 +2133,9 @@ export const relayConfig = {
     const path = new URL(request.url).pathname;
     if (request.method !== "GET" || !RELAY_CONFIG_PATHS.has(path)) return relayNotFound();
     let state: LaneProcessState;
+    let cfg: GatewayConfig;
     try {
-      const cfg = gatewayConfig(env);
+      cfg = gatewayConfig(env);
       const deployed = cfg.deployEnv !== "local";
       const identityRead = readLaneIdentity(env, deployed);
       if (identityRead.identity === null) throw new LaneBootError(identityRead.problems);
@@ -2079,8 +2145,6 @@ export const relayConfig = {
       warmLane(state, env, cfg, ctx);
       // P2e: the same polls open the vault when it is due and retry an upload Gray has not taken.
       vaultTick(state, ctx);
-      // Own calls (§6): the same polls carry the round that gives egress its upkeep set and takes its refreshed tokens.
-      ctx.waitUntil(stackOpsRound(state, env, cfg));
       // docs/design/relay-outbound-only.md §3.2, §3.3: an outbound stack VM gets no request on its 443 until its
       // peerlink has dialed an entry, so the relay's config polls drive the entry link as every fetch does; without
       // them the VM would wait for a request that only the link can let in.
@@ -2096,14 +2160,24 @@ export const relayConfig = {
     }
     const stack = state.stack;
     if (stack === null) return relayNotFound();
-    if (path === RELAY_CONFIG_VERSION_PATH) return stack.serveVersion(ctx);
+    // Own calls (§6): the same polls carry the round that gives egress its upkeep set and takes its refreshed tokens.
+    // Run after config polls (`serveVersion`'s refresh / `serveConfig`) so a 404/409 transition empties egress at once.
+    if (path === RELAY_CONFIG_VERSION_PATH) {
+      const ops = () => stackOpsRound(state, env, cfg);
+      return stack.serveVersion({ waitUntil: (promise) => ctx.waitUntil(promise.then(ops, ops)) });
+    }
     // S40: egress's enforced entries as they are; it never changes `version`, and the read refreshes nothing.
-    if (path === RELAY_CONFIG_COOLING_PATH) return stack.serveCooling();
+    if (path === RELAY_CONFIG_COOLING_PATH) {
+      ctx.waitUntil(stackOpsRound(state, env, cfg));
+      return stack.serveCooling();
+    }
     try {
       return await (path === RELAY_CONFIG_CREDENTIALS_PATH ? stack.serveCredentials() : stack.serveConfig());
     } catch (thrown) {
       console.error(JSON.stringify({ level: "error", event: "lane_stack_config_failed", code: thrown instanceof Error ? thrown.name : "error" }));
       return relayUnavailable();
+    } finally {
+      ctx.waitUntil(stackOpsRound(state, env, cfg));
     }
   },
 } satisfies ExportedHandler<LaneGatewayEnv>;
@@ -2139,17 +2213,10 @@ export const kmsLease = {
     const text = await boundedText(request, KMS_LEASE_PUSH_MAX_BYTES);
     const push = text === null ? null : kmsLeasePushOf(text);
     if (push === null) return leaseAnswer(400, "invalid_body");
-    const now = Date.now();
-    const was = gate.serving(now);
-    // P2e, §3.6: a refusal drops the vault's key and the accounts it opened at once; the disk records stay, and the
-    // lease serving again opens the vault again (vaultTick below, then on every push). P4b: the empty slot's staged vault
-    // goes the same way, and a staged delivery that began before the refusal fails.
-    if (push.refused_reason !== null) {
-      state.vault?.drop();
-      state.bootBox?.drop();
-    }
-    if (gate.update(push, now)) {
-      const serving = gate.serving(now);
+    const was = gate.serving();
+    const updated = gate.update(push);
+    const serving = syncLeaseState(state, ctx, { refused: push.refused_reason !== null, wasServing: was });
+    if (updated || was !== serving) {
       // The lease's state only: no key, no account, no credential (the reason is the KMS's, cut by the supervisor).
       console.log(
         JSON.stringify({
@@ -2158,6 +2225,7 @@ export const kmsLease = {
           serving,
           was_serving: was,
           lease_until_ms: push.lease_until_ms,
+          ...(push.lease_ttl_ms === undefined ? {} : { lease_ttl_ms: push.lease_ttl_ms }),
           last_outcome: push.last_outcome,
           refused_reason: push.refused_reason,
         }),

@@ -14,6 +14,7 @@ import {
   entryImagesBilled,
   entryImagesStreamBilled,
   entryRerankAnswer,
+  InlineImageScan,
   isImageLink,
   isInlineImage,
   metered,
@@ -22,7 +23,7 @@ import {
   systemOneAnswer,
   transcriptAnswer,
 } from "@gray/media";
-import { type Protocol, type ScanListener, type ScanString, StrictJsonScan, ZERO_COUNTERS } from "@gray/protocol";
+import { type Protocol, type ScanListener, type ScanString, type ScanStringSink, StrictJsonScan, ZERO_COUNTERS } from "@gray/protocol";
 import { type ClientPresence, ClientStream, type StreamTimers } from "./client.ts";
 import { UpstreamReader } from "./relay.ts";
 import type { AnswerShare, Retained } from "./retained.ts";
@@ -40,11 +41,13 @@ import type { AnswerShare, Retained } from "./retained.ts";
  *   non-streaming generation answer does (answer.ts).
  * - Speech passes as it arrives too (`AudioPassAnswer`): it is billed at the characters Gray counted from the request,
  *   and its last bytes wait for the charge.
- * - Events (streamed images, transcriptions and speech) pass as they arrive (`SsePassAnswer`).
+ * - Events (streamed images, transcriptions and speech) pass event by event (`SsePassAnswer`), each held until its
+ *   terminating blank line completes and passes checks.
  *
  * Nothing is rebuilt: no image is fetched from a link, no transcript converted, no ranking cut. A client that leaves
- * ends the upstream at once, and the answer is free, unless the upstream's answer is already whole
- * (docs/cloudflare-native.md 5.6).
+ * does not end an answer already underway: output buffering stops, and the upstream is read on within `drainMs`
+ * (AFTER_CLIENT_LEFT_MS less the settlement's budget) and charged when it finishes validly; an upstream still open
+ * then is cut and free (docs/cloudflare-native.md 5.6).
  */
 export interface MediaAnswerInput {
   readonly protocol: Protocol;
@@ -62,7 +65,7 @@ export interface MediaAnswerInput {
   readonly retained: Retained;
   /** The isolate's shared answer memory pool (`deps.load.answers.share()`), when bounded across requests. */
   readonly isolate?: AnswerShare;
-  /** How long after the client left an answer whose upstream ended may still be read. */
+  /** How long after the client left an answer already underway is still drained before cutting upstream. */
   readonly drainMs: number;
   /** The response starts: the client's body and headers. Called at most once. */
   readonly start: (body: ReadableStream<Uint8Array>, headers: Headers) => void;
@@ -132,8 +135,8 @@ export const EMBEDDING_SPILL_BYTES = 128 * 1024;
 
 type Path = readonly (string | number)[];
 
-/** How a value at a path is kept: whole, as a container whose members are kept by rule, as its kind alone, as an embedding's shape, or not at all. */
-export type Keep = "whole" | "descend" | "kind" | "shape" | "skip";
+/** How a value at a path is kept: whole, as a container whose members are kept by rule, as its kind alone, as an embedding's shape, as a streaming-validated inline image head, or not at all. */
+export type Keep = "whole" | "descend" | "kind" | "shape" | "inline_image" | "skip";
 
 export type KeepRule = (path: Path) => Keep;
 
@@ -201,6 +204,7 @@ export class KeepProjection implements ScanListener {
   /** A non-null top-level member named `error` came: the answer is not let start (a 2xx body that is an error, answer.ts ERROR_KEYS). */
   sawError = false;
   private atRootError = false;
+  private activeImage: InlineImageScan | null = null;
 
   constructor(rule: KeepRule) {
     this.rule = rule;
@@ -210,8 +214,7 @@ export class KeepProjection implements ScanListener {
   private upcoming(): { readonly path: (string | number)[]; readonly keep: Keep } {
     const top = this.stack[this.stack.length - 1];
     if (top === undefined) return { path: [], keep: this.rule([]) };
-    if (top.keep === "skip" || top.keep === "kind") return { path: top.path, keep: "skip" };
-    if (top.keep === "shape") return { path: top.path, keep: "skip" };
+    if (top.keep === "skip" || top.keep === "kind" || top.keep === "shape" || top.keep === "inline_image") return { path: top.path, keep: "skip" };
     const step = top.array ? top.next : (top.key ?? "");
     const path = [...top.path, step];
     if (top.keep === "whole") return { path, keep: "whole" };
@@ -253,7 +256,7 @@ export class KeepProjection implements ScanListener {
     let node: JsonObject | JsonArray | null = null;
     if (keep === "whole" || keep === "descend") node = array ? [] : {};
     if (keep === "kind") this.place(kindOf(array));
-    this.stack.push({ path, keep: keep === "shape" && !array ? "skip" : keep, node, array, key: null, next: 0, numbers: 0, allNumbers: true });
+    this.stack.push({ path, keep: keep === "inline_image" || (keep === "shape" && !array) ? "skip" : keep, node, array, key: null, next: 0, numbers: 0, allNumbers: true });
     if (keep === "shape" && !array) this.placeShape({ kind: "other" });
   }
 
@@ -291,6 +294,12 @@ export class KeepProjection implements ScanListener {
       this.place("");
     } else if (keep === "shape") {
       this.placeShape(value.whole ? embeddingShape(value.text) : { kind: "base64", bytes: undefined });
+    } else if (keep === "inline_image") {
+      const scan = this.activeImage;
+      this.activeImage = null;
+      const summary = scan?.summary() ?? "";
+      this.place(summary);
+      this.bytes += summary.length;
     }
     this.advance();
   }
@@ -338,6 +347,13 @@ export class KeepProjection implements ScanListener {
     return keep === "whole" || keep === "shape";
   }
 
+  stringSink(): ScanStringSink | null {
+    if (this.upcoming().keep !== "inline_image") return null;
+    const scan = new InlineImageScan();
+    this.activeImage = scan;
+    return scan;
+  }
+
   private placeShape(shape: EmbeddingShape): void {
     this.place({ [SHAPE]: shape as unknown as Json });
     this.bytes += 24;
@@ -378,8 +394,6 @@ abstract class Relay implements MediaAnswer {
   protected client: ClientStream | null = null;
   protected gone = false;
   heldMost = 0;
-  /** The upstream's answer is whole: a client that leaves no longer ends it (5.6 rule 2). */
-  protected ended = false;
 
   constructor(o: MediaAnswerInput) {
     this.o = o;
@@ -396,15 +410,24 @@ abstract class Relay implements MediaAnswer {
 
   /** The next upstream chunk, or how the read stopped. */
   protected async next(): Promise<{ readonly kind: "chunk"; readonly bytes: Uint8Array } | { readonly kind: "eof" } | MediaRead> {
-    const { presence } = this.o;
-    const draining = this.ended && presence.at !== null;
-    const until = draining ? Math.min(this.o.deadline, presence.at! + this.o.drainMs) : this.o.deadline;
-    const next = await this.upstream.next(until, this.o.silenceMs, !this.ended);
-    if (next.kind === "chunk" || next.kind === "eof") return next;
-    if (next.kind === "left") return this.left();
-    this.upstream.cancel();
-    const why = next.kind === "broken" ? "the upstream connection broke" : next.kind === "deadline" ? "the request deadline passed" : "the upstream was silent past its limit";
-    return this.failed(new ApiError(502, "upstream_body_incomplete"), "upstream_body_incomplete", why, next.kind === "broken" ? "upstream_error" : "timeout", true);
+    const { presence, clock } = this.o;
+    for (;;) {
+      const draining = presence.at !== null;
+      const drainEnd = draining ? presence.at! + this.o.drainMs : Number.POSITIVE_INFINITY;
+      if (draining && clock() >= drainEnd) return this.left("client_left_unread");
+      const until = draining ? Math.min(this.o.deadline, drainEnd) : this.o.deadline;
+      const next = await this.upstream.next(until, this.o.silenceMs, !draining);
+      if (next.kind === "chunk" || next.kind === "eof") return next;
+      if (next.kind === "left") {
+        // Client left while waiting: when presence.readOnMs is shorter than drainMs, keep draining up to drainMs.
+        if (presence.at !== null && presence.readOnMs < this.o.drainMs) continue;
+        return this.left("client_left_unread");
+      }
+      if (next.kind === "deadline" && draining && drainEnd < this.o.deadline) return this.left("client_left_unread");
+      this.upstream.cancel();
+      const why = next.kind === "broken" ? "the upstream connection broke" : next.kind === "deadline" ? "the request deadline passed" : "the upstream was silent past its limit";
+      return this.failed(new ApiError(502, "upstream_body_incomplete"), "upstream_body_incomplete", why, next.kind === "broken" ? "upstream_error" : "timeout", true);
+    }
   }
 
   protected failed(error: ApiError, reason: string, why: string, supplierFailure: Extract<MediaRead, { kind: "failed" }>["supplierFailure"], stillWorking: boolean): MediaRead {
@@ -412,10 +435,18 @@ abstract class Relay implements MediaAnswer {
     return { kind: "failed", error, reason, why, supplierFailure, upstreamMayStillWork: stillWorking };
   }
 
-  protected left(): MediaRead {
+  protected left(why = "client_left_unread"): MediaRead {
     this.upstream.cancel();
     this.forget();
-    return { kind: "client_left", why: this.o.presence.reason ?? "client_left", received: this.received };
+    return { kind: "client_left", why, received: this.received };
+  }
+
+  /** Drops buffered output bytes once the client is gone: the upstream is still read and checked, never buffered. */
+  protected discardPending(): void {
+    this.gone = true;
+    this.pending = [];
+    this.pendingBytes = 0;
+    this.o.retained.set("held", 0);
   }
 
   protected forget(): void {
@@ -466,6 +497,8 @@ abstract class Relay implements MediaAnswer {
     this.pendingBytes = 0;
     this.o.retained.set("held", 0);
     if (this.client === null) {
+      this.o.isolate?.hold(0, this.o.cfg.answerHeldMaxBytes);
+      if (this.gone || this.o.presence.gone) return { kind: "streamed", delivered: false };
       const bytes = join(rest);
       this.o.isolate?.record(bytes.length);
       return { kind: "whole", bytes, headers };
@@ -473,7 +506,7 @@ abstract class Relay implements MediaAnswer {
     this.o.isolate?.hold(0, this.o.cfg.answerHeldMaxBytes);
     // Charged: the rest goes at the client's pace, at most until the request deadline (ClientStream `deliverBy`).
     this.client.deliverBy(this.o.deadline);
-    const delivered = !this.gone && (await this.client.writeAll(rest));
+    const delivered = !this.gone && !this.o.presence.gone && (await this.client.writeAll(rest));
     this.client.end();
     return { kind: "streamed", delivered };
   }
@@ -522,11 +555,14 @@ export class JsonPassAnswer extends Relay {
         if (!(error instanceof JsonError)) throw error;
         return this.failed(new ApiError(502, "invalid_upstream_json"), "invalid_upstream_json", "the answer is not strict JSON", "invalid_response", true);
       }
-      this.ended = this.scan.done;
-      this.pending.push(bytes);
-      this.pendingBytes += bytes.length;
-      if (this.pendingBytes > this.heldMost) this.heldMost = this.pendingBytes;
-      this.o.retained.set("held", this.pendingBytes);
+      if (this.gone || this.o.presence.gone) {
+        if (!this.gone) this.discardPending();
+      } else {
+        this.pending.push(bytes);
+        this.pendingBytes += bytes.length;
+        if (this.pendingBytes > this.heldMost) this.heldMost = this.pendingBytes;
+        this.o.retained.set("held", this.pendingBytes);
+      }
       this.o.retained.set("answer_value", this.scan.valueBytes);
       this.o.retained.set("answer_projection", this.projection.bytes);
       const weight = this.weight();
@@ -556,8 +592,9 @@ export class JsonPassAnswer extends Relay {
         this.begin(new Headers({ "content-type": "application/json" }));
       }
       if (this.client !== null && !(await this.release(frontier, this.sent))) {
-        this.gone = true;
-        if (!this.scan.done) return this.left();
+        // Client left: stop buffering/writing and keep draining upstream within drainMs to settle if it completes.
+        this.discardPending();
+        this.o.isolate?.hold(this.weight(), cfg.answerHeldMaxBytes);
       }
     }
     try {
@@ -611,6 +648,13 @@ export class AudioPassAnswer extends Relay {
         this.upstream.cancel();
         return this.failed(new ApiError(502, "upstream_body_limit"), "upstream_body_limit", `the audio passed its limit of ${cfg.mediaResponseBytes} bytes`, "invalid_response", true);
       }
+      if (this.gone || this.o.presence.gone) {
+        if (!this.gone) {
+          this.discardPending();
+          this.o.isolate?.hold(0, cfg.answerHeldMaxBytes);
+        }
+        continue;
+      }
       this.pending.push(next.bytes);
       this.pendingBytes += next.bytes.length;
       if (this.pendingBytes > this.heldMost) this.heldMost = this.pendingBytes;
@@ -625,13 +669,13 @@ export class AudioPassAnswer extends Relay {
           true,
         );
       }
-      if (this.gone) continue;
       // Everything but the last byte may go.
       const frontier = this.received - 1;
       if (this.client === null && frontier > cfg.answerPrimeBytes) this.begin(new Headers({ "content-type": this.contentType }));
       if (this.client !== null && !(await this.release(frontier, this.sent))) {
-        this.gone = true;
-        return this.left();
+        // Client left: stop buffering/writing and keep draining upstream within drainMs to settle if it completes.
+        this.discardPending();
+        this.o.isolate?.hold(0, cfg.answerHeldMaxBytes);
       }
     }
     if (this.received === 0) return this.failed(new ApiError(502, "invalid_upstream_response"), "invalid_upstream_response", "the upstream sent no audio", "invalid_response", false);
@@ -654,7 +698,7 @@ const ENTRY_IMAGES: KeepRule = (path) => {
   if (path.length === 1) return a === "usage" ? "whole" : a === "data" ? "descend" : "skip";
   if (a !== "data") return "skip";
   if (path.length === 2) return "descend";
-  if (path.length === 3) return c === "b64_json" || c === "url" ? "whole" : "skip";
+  if (path.length === 3) return c === "b64_json" ? "inline_image" : c === "url" ? "whole" : "skip";
   return "skip";
 };
 
@@ -669,12 +713,13 @@ const ENTRY_RERANK: KeepRule = (path) => {
   return "skip";
 };
 
-/** One event of a streamed answer: its type, the usage it reports, an image's head or link, and the kind of what else its checks ask after. */
+/** One event of a streamed answer: its type, the usage it reports, an image's validated head or link, and the kind of what else its checks ask after. */
 const ENTRY_EVENT: KeepRule = (path) => {
   if (path.length === 0) return "descend";
   if (path.length > 1) return "skip";
   const member = path[0];
-  if (member === "type" || member === "usage" || member === "b64_json" || member === "url" || member === "duration") return "whole";
+  if (member === "b64_json") return "inline_image";
+  if (member === "type" || member === "usage" || member === "url" || member === "duration") return "whole";
   return member === "text" || member === "audio" || member === "error" ? "kind" : "skip";
 };
 
@@ -777,20 +822,22 @@ const SSE_EVENT_NAME_BYTES = 128;
 const SSE_DONE = [0x5b, 0x44, 0x4f, 0x4e, 0x45, 0x5d];
 
 /**
- * A streamed answer that passes as it arrives (docs/design/standard-media-at-entry.md section 2.5): server-sent
+ * A streamed answer that passes event by event (docs/design/standard-media-at-entry.md section 2.5): server-sent
  * events, each event's `data` one JSON document, scanned strictly and projected as a JSON answer is (`ENTRY_EVENT`:
- * its type, its usage, an image's head; never an image's body or the audio), so nothing of an event is held whole
- * however large it is. `event` hears each complete event (its `type`, else its `event:` name, and its projection) and
- * says whether it is one that ends its answer (a completed image, the transcript's or the audio's `done`); `billed`
- * says at the stream's end what it is billed by.
+ * its type, its usage, an image's head; never an image's body or the audio). `event` hears each complete event (its
+ * `type`, else its `event:` name, and its projection) and says whether it is one that ends its answer (a completed
+ * image, the transcript's or the audio's `done`); `billed` says at the stream's end what it is billed by.
  *
- * An event goes to the client as it arrives. The blank line that ends an ending event waits: for the charge when the
- * stream ends there, or for the next event's first byte, so the client is never handed the end of its answer before
- * the checks and the charge. A failure after bytes went cuts the stream there, without that line; nothing is charged.
+ * Each event waits until its terminating blank line completes and passes checks (`endEvent`), so an invalid event (a
+ * provider storage link, an image past `n`, a raw upstream error, or invalid JSON) never leaks partial bytes before it
+ * is rejected. The blank line that ends an ending event waits further: for the charge when the stream ends there, or
+ * until a following valid event completes, so the client is never handed the end of its answer before the checks and
+ * the charge. A failure after bytes went cuts the stream there, without that line; nothing is charged.
  *
- * The response starts once an event is complete or more than ANSWER_PRIME_BYTES came, so an upstream that answers
- * something else under a 2xx gets Gray's error with its status. An answer that is not `text/event-stream`, an event
- * whose data is not strict JSON, and a stream past MEDIA_RESPONSE_BYTES fail, not charged.
+ * The response starts once an event is complete or more than ANSWER_PRIME_BYTES of validated bytes may go, so an
+ * upstream that answers something else under a 2xx gets Gray's error with its status. An answer that is not
+ * `text/event-stream`, an event whose data is not strict JSON, an unterminated trailing event, and a stream past
+ * MEDIA_RESPONSE_BYTES fail, not charged.
  */
 export class SsePassAnswer extends Relay {
   private readonly event: (type: string, data: Json) => boolean;
@@ -810,8 +857,10 @@ export class SsePassAnswer extends Relay {
   private dataLines = 0;
   private name: number[] = [];
   private events = 0;
-  /** Where the blank line of the last ending event starts, while nothing followed it: the bytes from there wait. */
+  /** Where the blank line of the last ending event starts, until a valid following event replaces or clears it. */
   private holdFrom: number | null = null;
+  /** Where the event currently being read starts, held until its blank line passes `endEvent`. */
+  private eventStart: number | null = null;
 
   constructor(o: MediaAnswerInput, event: (type: string, data: Json) => boolean, billed: () => Billed) {
     super(o);
@@ -876,17 +925,24 @@ export class SsePassAnswer extends Relay {
     this.dataLines = 0;
     this.name = [];
     // A comment or a field the checks do not read, or a `data:` with nothing after it: no event.
-    if (lines === 0 || (data === undefined && !sentinel)) return;
-    this.events += 1;
+    if (lines === 0 || (data === undefined && !sentinel)) {
+      this.eventStart = null;
+      return;
+    }
     if (data === undefined) {
       // The sentinel ends its answer.
+      this.events += 1;
+      this.eventStart = null;
       this.holdFrom ??= offset;
       return;
     }
     const type = textOf(memberOf(data, "type")) ?? named;
     // The provider's own error in a stream it began: the answer failed, and is not charged.
     if (type === "error") throw new ApiError(502, "upstream_error");
-    if (this.event(type, data)) this.holdFrom ??= offset;
+    const ends = this.event(type, data);
+    this.events += 1;
+    this.eventStart = null;
+    this.holdFrom = ends ? offset : null;
   }
 
   /** Reads `chunk`, whose first byte is the stream's byte `base`. */
@@ -916,8 +972,8 @@ export class SsePassAnswer extends Relay {
       }
       if (this.lineStart) {
         this.lineStart = false;
-        // Something follows the last ending event: it was not the end, and its blank line goes.
-        this.holdFrom = null;
+        // Hold the event from its first byte until its blank line completes and passes `endEvent`.
+        this.eventStart ??= base + at;
       }
       if (this.line === "name") {
         if (byte === COLON) {
@@ -980,11 +1036,14 @@ export class SsePassAnswer extends Relay {
         if (!(error instanceof JsonError)) throw error;
         return this.failed(new ApiError(502, "invalid_upstream_json"), "invalid_upstream_json", "an event's data is not strict JSON", "invalid_response", true);
       }
-      this.ended = this.holdFrom !== null;
-      this.pending.push(bytes);
-      this.pendingBytes += bytes.length;
-      if (this.pendingBytes > this.heldMost) this.heldMost = this.pendingBytes;
-      this.o.retained.set("held", this.pendingBytes);
+      if (this.gone || this.o.presence.gone) {
+        if (!this.gone) this.discardPending();
+      } else {
+        this.pending.push(bytes);
+        this.pendingBytes += bytes.length;
+        if (this.pendingBytes > this.heldMost) this.heldMost = this.pendingBytes;
+        this.o.retained.set("held", this.pendingBytes);
+      }
       this.o.retained.set("answer_value", this.scan?.valueBytes ?? 0);
       this.o.retained.set("answer_projection", this.projection?.bytes ?? 0);
       const weight = this.weight();
@@ -1000,12 +1059,21 @@ export class SsePassAnswer extends Relay {
         );
       }
       if (this.gone) continue;
-      const frontier = Math.max(this.sent.at, this.holdFrom ?? this.received);
-      if (this.client === null && (this.events > 0 || this.received > cfg.answerPrimeBytes)) this.begin(headers());
-      if (this.client !== null && !(await this.release(frontier, this.sent))) {
-        this.gone = true;
-        if (!this.ended) return this.left();
+      const holdAt = Math.min(this.holdFrom ?? this.received, this.eventStart ?? this.received);
+      const frontier = Math.max(this.sent.at, holdAt);
+      if (this.client === null && (this.events > 0 || frontier > cfg.answerPrimeBytes)) this.begin(headers());
+      if (this.client !== null) {
+        if (!(await this.release(frontier, this.sent))) {
+          // Client left: stop buffering/writing and keep draining upstream within drainMs to settle if it completes.
+          this.discardPending();
+        }
+        this.o.isolate?.hold(this.weight(), cfg.answerHeldMaxBytes);
       }
+    }
+    if (this.line === "name" && String.fromCharCode(...this.fieldName) === "data") this.dataLine();
+    const trailingSentinel = this.dataLines > 0 && this.scan === null && this.head !== null && this.head.length === SSE_DONE.length;
+    if ((this.dataLines > 0 && !trailingSentinel) || this.name.length > 0 || (this.line === "name" && this.fieldName.length > 0)) {
+      return this.failed(new ApiError(502, "invalid_upstream_response"), "invalid_upstream_response", "the stream ended mid-event", "invalid_response", false);
     }
     try {
       return { kind: "complete", billed: this.billed() };

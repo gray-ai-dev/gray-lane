@@ -56,12 +56,13 @@ async function countAtShard(o: KeyRateCount): Promise<CountResult> {
   }
 }
 
-/** The one count of a request no admission counted, where it ends (`closeRate`): the key's 429, or null (counted, or not answered: its own refusal stands). */
+/** The one count of a request no admission counted, where it ends (`closeRate`): the key's 429 or 401 `api_key_revoked`, or null (counted, or not answered: its own refusal stands). */
 export async function countKeyRate(o: KeyRateCount): Promise<ApiError | null> {
   const result = await countAtShard(o);
   if (result.ok) return null;
   if (result.code === "key_rate_limit") return keyRateRefusal(result.limit, result.retryAfterMs, o.clock());
-  // The key's own refusal at the shard (revoked, unknown there) or no answer: the request's refusal stands.
+  if (result.code === "revoked") return new ApiError(401, "api_key_revoked");
+  // Unknown key at the shard or no answer: the request's own refusal stands.
   if (result.code === "unavailable" || result.code === "bad_request" || result.code === "moved") {
     countFailed(o, result.code);
   }

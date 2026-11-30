@@ -2,7 +2,7 @@
  * The route after a failed model API attempt (`ModelApiRun`, apis.ts): another operator's at once, or the same
  * operator's after a wait and from the workspace's retry budget.
  */
-import type { BlockLease, PermitToken } from "@gray/endpoint";
+import { DECLINE_REST_MAX_BACKOFF_MS, type BlockLease, type PermitToken } from "@gray/endpoint";
 import { classCost, stopOfSkip, timeLeftNeededMs, waitMs, type Stop } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
 import type { ApiRequest } from "@gray/media";
@@ -61,8 +61,9 @@ export async function otherOperator(
     // Every refusal of a first call's permit, by its own reason, for the soak's `route_refusal` points (inference.ts).
     run.routeRefusals.push({ endpointId: route.record.endpointId, rankKey: rankKeyOf(route.record, run.stream, run.rankRegion), group: run.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
     if (acquired.reason === "busy" && acquired.retryAfterMs !== null) run.rebuildingEnds = Math.min(run.rebuildingEnds ?? Number.POSITIVE_INFINITY, clock() + acquired.retryAfterMs);
-    if (acquired.reason !== "breaker_recovering" && acquired.reason !== "breaker_open" && acquired.reason !== "resting") return;
-    const ends = acquired.awaitedMs ?? acquired.retryAfterMs;
+    if (acquired.reason !== "breaker_recovering" && acquired.reason !== "breaker_open" && acquired.reason !== "resting" && acquired.reason !== "relay_decline_rest") return;
+    const rawEnds = acquired.awaitedMs ?? acquired.retryAfterMs;
+    const ends = rawEnds === null ? null : acquired.reason === "relay_decline_rest" ? Math.min(Math.max(rawEnds, 0), DECLINE_REST_MAX_BACKOFF_MS) : rawEnds;
     if (ends !== null) run.recoveryEnds.set(route.record.endpointId, clock() + ends);
     else run.recoveryEnds.delete(route.record.endpointId);
     if (acquired.reason === "breaker_recovering") awaiting.push({ route, until: clock() + Math.min(Math.max(acquired.retryAfterMs ?? 0, 0), cfg.endpointRecoveryWaitMs) });
@@ -77,7 +78,7 @@ export async function otherOperator(
       return false;
     }
     breakerRefused(route, acquired);
-    if (skipLabel(acquired.reason) !== "circuit") return false;
+    if (skipLabel(acquired.reason) !== "circuit" && acquired.reason !== "relay_decline_rest") return false;
     leaveOut(run, d, route);
     return true;
   };

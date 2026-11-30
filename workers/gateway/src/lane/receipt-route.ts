@@ -1,5 +1,6 @@
 import { toJsonString, type Json } from "@gray/json";
-import { keyHash } from "../auth.ts";
+import { hasQueryCredentials, keyHash } from "../auth.ts";
+import { QUERY_CREDENTIALS_UNSUPPORTED_MESSAGE } from "../customer-edge-auth.ts";
 import { checkedInner } from "./peer-inner.ts";
 import type { StoredPeerAttempt } from "./peer-model.ts";
 import type { PersistedReceipts, RecalledPeer } from "./receipt-persist.ts";
@@ -54,9 +55,10 @@ export interface ReceiptRouteDeps {
   /** The sealed copies and this boot's report (`ReceiptPersister`); absent on a lane that keeps none. */
   readonly persisted?: PersistedReceipts | null;
   /**
-   * Whether the presented key is one the entry knows (its snapshot's, not revoked), asked before a stored copy is looked
-   * up: a key it does not know reads the one 404 and costs no lookup, so nobody without a key can use up the lookups the
-   * owners need. `unavailable` when the entry cannot tell (no current snapshot). Absent: every key may look up (tests).
+   * Whether the presented key is authorized by `authenticateCustomerEdge` (snapshot key present, not revoked, disabled,
+   * expired or viewer, and checked against the account root when the snapshot is stale), asked before any memory,
+   * pending or persisted receipt lookup: a key it does not know reads the one 404 and costs no lookup or late peer
+   * fetch. `unavailable` when the entry cannot verify the key. Absent: unit tests without a snapshot.
    */
   readonly knownKey?: () => Promise<"known" | "unknown" | "unavailable">;
   /** The request's context: a late inner receipt's write to the persisted copy goes in its `waitUntil`. */
@@ -66,8 +68,21 @@ export interface ReceiptRouteDeps {
 /** `rest` is the path after `/v1/aci/receipts/`. */
 export async function serveReceipt(request: Request, deps: ReceiptRouteDeps, rest: string): Promise<Response> {
   if (request.method !== "GET") return aciJson(405, { error: "METHOD_NOT_ALLOWED" }, deps.keysetDigest, { allow: "GET" });
+  // Query credentials leak through URL logs (`preflight`).
+  if (hasQueryCredentials(new URL(request.url))) {
+    return aciJson(
+      400,
+      { error: { type: "invalid_request_error", code: "query_credentials_unsupported", message: QUERY_CREDENTIALS_UNSUPPORTED_MESSAGE } },
+      deps.keysetDigest,
+    );
+  }
   const presented = presentedToken(request.headers);
   if (presented === null) return receiptUnauthorized(deps.keysetDigest);
+  if (deps.knownKey !== undefined) {
+    const known = await deps.knownKey();
+    if (known === "unknown") return receiptNotFound(deps.keysetDigest);
+    if (known === "unavailable") return receiptLookupUnavailable(deps.keysetDigest);
+  }
   const split = rest.indexOf(PEERS_SEGMENT);
   const attestation = split < 0 && rest.endsWith(ATTESTATION_SEGMENT);
   const id = split >= 0 ? rest.slice(0, split) : attestation ? rest.slice(0, -ATTESTATION_SEGMENT.length) : rest;
@@ -78,9 +93,6 @@ export async function serveReceipt(request: Request, deps: ReceiptRouteDeps, res
     if (deps.receipts.pending(id, owner)) return receiptPending(deps.keysetDigest);
     const persisted = deps.persisted ?? null;
     if (persisted === null || !RECEIPT_ID_FORM.test(id)) return receiptNotFound(deps.keysetDigest);
-    const known = deps.knownKey === undefined ? "known" : await deps.knownKey();
-    if (known === "unknown") return receiptNotFound(deps.keysetDigest);
-    if (known === "unavailable") return receiptLookupUnavailable(deps.keysetDigest);
     const recalled = await persisted.recall(id, owner);
     if (recalled.outcome === "missing") return receiptNotFound(deps.keysetDigest);
     if (recalled.outcome === "unavailable") return receiptLookupUnavailable(deps.keysetDigest);

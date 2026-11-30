@@ -177,6 +177,12 @@ export interface LaneVaultOptions {
   readonly previousCopy?: LaneVaultCopy;
   /** P7 (13.4): the final mark's put (`LanePairCopy.final`): the disk's pair, while Gray's vault record is at `base`. */
   readonly final?: (base: number) => Promise<StackVaultPutResult>;
+  /**
+   * P2e / DP2-04: whether the KMS lease currently serves (`KmsLeaseGate.serving`). When supplied, the vault waits for
+   * a serving lease before opening on boot (never opening and immediately dropping before the first push) and refuses
+   * `ensureOpen` / `rewrap` / `deliver` whenever the lease does not serve. Absent in non-leased unit tests.
+   */
+  readonly leaseServing?: () => boolean;
 }
 
 /** The report's `vault` (S42, P2e): versions and times only. */
@@ -369,17 +375,71 @@ function codeOf(error: unknown): string {
   return error instanceof Error ? error.name : "error";
 }
 
+/**
+ * Sensitive in-memory state owned exclusively by an open vault epoch (`VaultPhase.kind === "open"`).
+ * Leaving the `"open"` phase discards this entire object atomically so no `CryptoKey`, decrypted
+ * snapshot, upload queue, pacing entry, or pin can outlive a `drop()` or `#close()`.
+ */
+interface VaultOpenState {
+  key: CryptoKey;
+  /** P7 (13.4): derived key for `#previousBinding`, when present. */
+  previousKey: CryptoKey | null;
+  /** The newest version written to the disk and not yet at Gray, with the state it seals (P7: a merge's base once stored). */
+  pending: { readonly text: string; readonly version: number; readonly state: RelayVaultSnapshot | null } | null;
+  /** P7: the version this VM and Gray last agreed on and its state, the base of a merge; null when unknown. */
+  agreed: { readonly version: number; readonly state: RelayVaultSnapshot } | null;
+  /** P7: this VM's last uploads, to tell its own record at Gray (an answer that was lost) from another writer's. */
+  attempted: { readonly version: number; readonly text: string; readonly state: RelayVaultSnapshot | null }[];
+  /**
+   * Review 11-09b design #7: the vault opened from the disk while Gray's copy could not be read; the record it opened, read
+   * against Gray's copy once that answers (`#readCopyLate`). Uploads and merges wait for it.
+   */
+  copyUnread: { readonly version: number; readonly text: string; readonly state: RelayVaultSnapshot | null } | null;
+  copyReadFailures: number;
+  nextCopyReadAt: number;
+  uploadFailures: number;
+  nextUploadAt: number;
+  uploading: boolean;
+  /** The newest previous-image record written to its disk and not yet at Gray. */
+  prevPending: { readonly text: string; readonly version: number } | null;
+  prevUploadFailures: number;
+  prevNextUploadAt: number;
+  prevUploading: boolean;
+  /** P2e-2 (13.5): each password account's sign-in pacing, by account id, sealed with every version. */
+  pacing: Map<string, RelayVaultLogin>;
+  /** D7: the sign-in pins, by `vaultPinKey`, kept beside the store as the pacing is. */
+  pins: Map<string, RelayVaultPin>;
+  /** D7: pins being written, sealed with the next write but not served until it is on the disk. */
+  readonly pendingPins: Map<string, RelayVaultPin>;
+}
+
+type VaultOpenOrigin = "awaiting_lease" | "idle_unleased" | "dropped" | "closed";
+
+/**
+ * Explicit lifecycle state machine for `LaneVault` (DP2-01, DP2-04):
+ * - `awaiting_lease`: KMS lease gating is configured and no serving lease has authorized opening yet.
+ * - `idle_unleased`: no KMS lease gate is configured (non-leased harness); ready to open on demand.
+ * - `opening`: `#open()` is in flight on `#serial`; remembers `origin` so a transient failure restores the right closed phase.
+ * - `open`: live `CryptoKey` and epoch-scoped plaintext state (`VaultOpenState`).
+ * - `dropped`: KMS lease refused or expired; closed until `tick(true)` reopens under a serving lease.
+ * - `closed`: closed after an operational fault (e.g. `disk_write_uncertain`, `rewrap_uncertain`, transient open failure);
+ *   eligible to reopen while the lease serves (or without a lease gate).
+ */
+export type VaultPhase =
+  | { readonly kind: "awaiting_lease"; readonly epoch: number }
+  | { readonly kind: "idle_unleased"; readonly epoch: number }
+  | { readonly kind: "opening"; readonly epoch: number; promise: Promise<boolean>; readonly origin: VaultOpenOrigin }
+  | { readonly kind: "open"; readonly epoch: number; readonly state: VaultOpenState }
+  | { readonly kind: "dropped"; readonly epoch: number }
+  | { readonly kind: "closed"; readonly epoch: number; readonly reason: string };
+
 export class LaneVault implements LoginPins {
   readonly #options: LaneVaultOptions;
   /** The measured relay and the image whose `K_vault` seals the records; `rewrap` moves it to a designated image. */
   #binding: RecordBinding;
   readonly #log: (line: Record<string, unknown>) => void;
-  #key: CryptoKey | null = null;
-  #opening: Promise<boolean> | null = null;
-  /** The KMS lease refused: closed until it serves again. */
-  #dropped = false;
-  /** Grows with every drop: an open that began before one does not commit after it. */
-  #epoch = 0;
+  /** Single discriminated-union phase + monotonic epoch owning all live keys and plaintext state. */
+  #phase: VaultPhase;
   #openFailures = 0;
   #nextOpenAt = 0;
   /** The local version (the disk's highest seen once open). */
@@ -387,23 +447,12 @@ export class LaneVault implements LoginPins {
   #persistedMs: number | null = null;
   #copyVersion: number | null = null;
   #copyOk: boolean | null = null;
-  /** The newest version written to the disk and not yet at Gray, with the state it seals (P7: a merge's base once stored). */
-  #pending: { readonly text: string; readonly version: number; readonly state: RelayVaultSnapshot | null } | null = null;
-  /** P7: the version this VM and Gray last agreed on and its state, the base of a merge; null when unknown. */
-  #agreed: { readonly version: number; readonly state: RelayVaultSnapshot } | null = null;
-  /** P7: this VM's last uploads, to tell its own record at Gray (an answer that was lost) from another writer's. */
-  #attempted: { readonly version: number; readonly text: string; readonly state: RelayVaultSnapshot | null }[] = [];
   /**
-   * P7 (13.4): the one previous image the vault also seals each version for, and its key once derived: the designation's
-   * `previous` at boot, the image sealed before a `rewrap`. Null without one (or without its disk and copy).
+   * P7 (13.4): the one previous image binding the vault also seals each version for (non-secret metadata only;
+   * its `CryptoKey` lives exclusively in `VaultOpenState.previousKey`).
    */
-  #previous: { readonly binding: RecordBinding; key: CryptoKey | null } | null = null;
-  /** The newest previous-image record written to its disk and not yet at Gray, and Gray's version of that slot. */
-  #prevPending: { readonly text: string; readonly version: number } | null = null;
+  #previousBinding: RecordBinding | null = null;
   #prevCopyVersion: number | null = null;
-  #prevUploadFailures = 0;
-  #prevNextUploadAt = Number.POSITIVE_INFINITY;
-  #prevUploading = false;
   /** P7: the final mark is at Gray; its failures and next try. */
   #finalDone = false;
   #finalFailures = 0;
@@ -412,24 +461,8 @@ export class LaneVault implements LoginPins {
   #syncWanted = false;
   #syncRounds = 0;
   #nextSyncAt = 0;
-  /**
-   * Review 11-09b design #7: the vault opened from the disk while Gray's copy could not be read; the record it opened, read
-   * against Gray's copy once that answers (`#readCopyLate`). Uploads and merges wait for it.
-   */
-  #copyUnread: { readonly version: number; readonly text: string; readonly state: RelayVaultSnapshot | null } | null = null;
-  #copyReadFailures = 0;
-  #nextCopyReadAt = 0;
-  #uploadFailures = 0;
-  #nextUploadAt = Number.POSITIVE_INFINITY;
-  #uploading = false;
   /** H13: the record without accounts that replaces a persisted one is on the disk; nothing more is written. */
   #ramOnlyWritten = false;
-  /** P2e-2 (13.5): each password account's sign-in pacing, by account id, sealed with every version. */
-  #pacing = new Map<string, RelayVaultLogin>();
-  /** D7: the sign-in pins, by `vaultPinKey`, kept beside the store as the pacing is. */
-  #pins = new Map<string, RelayVaultPin>();
-  /** D7: pins being written, sealed with the next write but not served until it is on the disk. */
-  readonly #pendingPins = new Map<string, RelayVaultPin>();
   /** One change at a time: a version is sealed from the store as it is when its turn comes. */
   #queue: Promise<unknown> = Promise.resolve();
   readonly #background: Background;
@@ -439,50 +472,129 @@ export class LaneVault implements LoginPins {
     this.#binding = { relayId: options.relayId, relayKey: options.relayKey, image: options.image };
     this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
     this.#background = options.background ?? ((work) => work);
+    this.#phase = options.leaseServing !== undefined ? { kind: "awaiting_lease", epoch: 0 } : { kind: "idle_unleased", epoch: 0 };
     if (options.previousImage !== undefined && options.previousImage !== options.image && options.previousDisk !== undefined && options.previousCopy !== undefined) {
-      this.#previous = { binding: { ...this.#binding, image: options.previousImage }, key: null };
+      this.#previousBinding = { ...this.#binding, image: options.previousImage };
     }
   }
 
   /** P7: the previous image the vault also seals for, or null. */
   get previousImage(): string | null {
-    return (this.#previous?.binding.image as string | undefined) ?? null;
+    return (this.#previousBinding?.image as string | undefined) ?? null;
   }
 
   get relayId(): string {
     return this.#options.relayId;
   }
 
+  /** Current lifecycle phase kind (read-only projection for lease coordination and tests). */
+  get phase(): VaultPhase["kind"] {
+    return this.#phase.kind;
+  }
+
   /** Whether the key is held (the vault opened and the lease has not refused since). */
   get open(): boolean {
-    return this.#key !== null;
+    return this.#phase.kind === "open";
   }
 
   /**
-   * Whether a refusal of the KMS lease dropped the key (`drop`) and no open has succeeded since. Closed without it (the
-   * boot before its first open, a failed open waiting for its retry, a close waiting for its reopen), the vault is still
-   * to open, and the lane keeps egress's own-call set as it is meanwhile (review 11-16, `StackOpsKeep`).
+   * Whether a refusal or expiry of the KMS lease dropped the key (`drop`) and no open has succeeded since. Closed without
+   * it (the boot awaiting its first lease, a failed open waiting for its retry, a close waiting for its reopen), the vault
+   * is still to open, and the lane keeps egress's own-call set as it is meanwhile (review 11-16, `StackOpsKeep`).
    */
   get dropped(): boolean {
-    return this.#dropped;
+    return this.#phase.kind === "dropped";
   }
 
   report(): LaneVaultReport {
     return { version: this.#version, persisted_ms: this.#persistedMs, copy_version: this.#copyVersion, copy_ok: this.#copyOk };
   }
 
+  /** Whether the configured KMS lease currently allows opening and serving (always true when no gate is configured). */
+  #leaseAllows(): boolean {
+    return this.#options.leaseServing?.() ?? true;
+  }
+
+  /** Epoch fence for open-phase async continuations: returns the live open phase iff still open at `epoch`. */
+  #openPhase(epoch: number): Extract<VaultPhase, { kind: "open" }> | null {
+    return this.#phase.kind === "open" && this.#phase.epoch === epoch ? this.#phase : null;
+  }
+
+  /** Epoch fence for `#open()` continuations: true iff still in the same `"opening"` phase at `epoch`. */
+  #openingActive(epoch: number): boolean {
+    return this.#phase.kind === "opening" && this.#phase.epoch === epoch;
+  }
+
+  #transitionToOpening(origin: VaultOpenOrigin): Extract<VaultPhase, { kind: "opening" }> {
+    const next: Extract<VaultPhase, { kind: "opening" }> = { kind: "opening", epoch: this.#phase.epoch, promise: Promise.resolve(false), origin };
+    this.#phase = next;
+    return next;
+  }
+
+  #transitionToOpen(state: VaultOpenState): void {
+    this.#phase = { kind: "open", epoch: this.#phase.epoch + 1, state };
+  }
+
+  #transitionToDropped(): void {
+    this.#phase = { kind: "dropped", epoch: this.#phase.epoch + 1 };
+    this.#syncWanted = false;
+    this.#syncRounds = 0;
+    this.#nextSyncAt = 0;
+    this.#nextOpenAt = 0;
+  }
+
+  #transitionToClosed(reason: string): void {
+    this.#phase = { kind: "closed", epoch: this.#phase.epoch + 1, reason };
+    this.#syncWanted = false;
+    this.#syncRounds = 0;
+    this.#nextSyncAt = 0;
+    this.#nextOpenAt = 0;
+  }
+
+  #transitionAfterOpenFailed(openEpoch: number, origin: VaultOpenOrigin, reason: string): void {
+    if (this.#phase.kind !== "opening" || this.#phase.epoch !== openEpoch) return;
+    this.#phase = origin === "dropped" ? { kind: "dropped", epoch: openEpoch } : { kind: "closed", epoch: openEpoch, reason };
+  }
+
+  #transitionAfterOpenAborted(openEpoch: number, origin: VaultOpenOrigin): void {
+    if (this.#phase.kind !== "opening" || this.#phase.epoch !== openEpoch) return;
+    if (origin === "dropped") this.#phase = { kind: "dropped", epoch: openEpoch };
+    else if (origin === "awaiting_lease") this.#phase = { kind: "awaiting_lease", epoch: openEpoch };
+    else if (origin === "idle_unleased") this.#phase = { kind: "idle_unleased", epoch: openEpoch };
+    else this.#phase = { kind: "closed", epoch: openEpoch, reason: "open_aborted" };
+  }
+
   /**
    * The background step every lane request may drive (the supervisor's lease pushes every 15 s, the relay's config polls):
-   * open the vault when it is closed and its retry is due (after a refusal, only once the lease serves again), and upload
-   * a version Gray does not hold when its retry is due. Never throws.
+   * open the vault when its phase and lease allow and its retry is due, and upload/sync while open. Never throws.
    */
   async tick(leaseServing: boolean): Promise<void> {
     const now = this.#options.now();
-    if (this.#key === null && (!this.#dropped || leaseServing) && now >= this.#nextOpenAt) await this.#ensureOpen();
-    if (this.#key !== null && this.#copyUnread !== null && now >= this.#nextCopyReadAt) await this.#serial(() => this.#readCopyLate());
-    if (this.#key !== null && this.#syncWanted && this.#writes() && now >= this.#nextSyncAt) await this.#serial(() => this.#sync("retry"));
-    if (this.#pending !== null && now >= this.#nextUploadAt) await this.#upload();
-    if (this.#prevPending !== null && now >= this.#prevNextUploadAt) await this.#uploadPrevious();
+    switch (this.#phase.kind) {
+      case "awaiting_lease":
+        if (leaseServing && this.#leaseAllows() && now >= this.#nextOpenAt) await this.#ensureOpen(false);
+        return;
+      case "idle_unleased":
+        if (now >= this.#nextOpenAt) await this.#ensureOpen(false);
+        return;
+      case "dropped":
+        if (leaseServing && this.#leaseAllows() && now >= this.#nextOpenAt) await this.#ensureOpen(true);
+        return;
+      case "closed": {
+        const openAllowed = this.#options.leaseServing === undefined ? true : leaseServing && this.#leaseAllows();
+        if (openAllowed && now >= this.#nextOpenAt) await this.#ensureOpen(false);
+        return;
+      }
+      case "opening":
+        return;
+      case "open":
+        break;
+    }
+    if (!this.#leaseAllows()) return;
+    if (this.#phase.kind === "open" && this.#phase.state.copyUnread !== null && now >= this.#phase.state.nextCopyReadAt) await this.#serial(() => this.#readCopyLate());
+    if (this.#phase.kind === "open" && this.#syncWanted && this.#writes() && now >= this.#nextSyncAt) await this.#serial(() => this.#sync("retry"));
+    if (this.#phase.kind === "open" && this.#phase.state.pending !== null && now >= this.#phase.state.nextUploadAt) await this.#upload();
+    if (this.#phase.kind === "open" && this.#phase.state.prevPending !== null && now >= this.#phase.state.prevNextUploadAt) await this.#uploadPrevious();
   }
 
   /** P7: whether this instance may write now (the serving one; always without a writer rule). */
@@ -502,7 +614,7 @@ export class LaneVault implements LoginPins {
 
   /** P7: Gray's newest copy is still to be read and merged (egress holds meanwhile, so nothing refreshes from older). */
   get syncing(): boolean {
-    return this.#key !== null && this.#syncWanted;
+    return this.#phase.kind === "open" && this.#syncWanted;
   }
 
   /**
@@ -515,30 +627,34 @@ export class LaneVault implements LoginPins {
   async finalMark(egressIdle: boolean): Promise<boolean> {
     const final = this.#options.final;
     if (this.#finalDone || final === undefined) return this.#finalDone;
-    if (this.#options.writer?.role !== "draining" || this.#key === null || !egressIdle || this.#copyUnread !== null || this.#options.now() < this.#nextFinalAt) return false;
+    if (this.#options.writer?.role !== "draining" || this.#phase.kind !== "open" || !egressIdle || this.#phase.state.copyUnread !== null || this.#options.now() < this.#nextFinalAt) return false;
     return this.#serial(async () => {
-      if (this.#finalDone || this.#key === null) return this.#finalDone;
+      if (this.#finalDone || this.#phase.kind !== "open") return this.#finalDone;
+      const epoch = this.#phase.epoch;
       const { relayId, now } = this.#options;
       const base = this.#copyVersion ?? 0;
       let result: StackVaultPutResult;
       try {
         result = await final(base);
       } catch (error) {
+        if (this.#openPhase(epoch) === null) return false;
         this.#finalFailures += 1;
         this.#nextFinalAt = now() + this.#backoff(this.#finalFailures);
         this.#log({ level: "warn", event: "lane_vault_final_failed", relay_id: relayId, base_version: base, code: codeOf(error), failures: this.#finalFailures });
         return false;
       }
+      const active = this.#openPhase(epoch);
+      if (active === null) return false;
       if (result.stored) {
         this.#finalDone = true;
         this.#copyVersion = result.version;
-        const pending = this.#pending;
+        const pending = active.state.pending;
         if (pending !== null && pending.version <= result.version) {
-          if (pending.state !== null) this.#agreed = { version: pending.version, state: pending.state };
-          this.#pending = null;
-          this.#nextUploadAt = Number.POSITIVE_INFINITY;
+          if (pending.state !== null) active.state.agreed = { version: pending.version, state: pending.state };
+          active.state.pending = null;
+          active.state.nextUploadAt = Number.POSITIVE_INFINITY;
         }
-        this.#copyOk = this.#pending === null;
+        this.#copyOk = active.state.pending === null;
         this.#log({ level: "info", event: "lane_vault_final_mark", relay_id: relayId, version: result.version, failures: this.#finalFailures });
         return true;
       }
@@ -560,7 +676,7 @@ export class LaneVault implements LoginPins {
     this.#syncWanted = true;
     this.#syncRounds = 0;
     this.#nextSyncAt = 0;
-    if (this.#key === null || !this.#writes()) return;
+    if (this.#phase.kind !== "open" || !this.#writes()) return;
     await this.#serial(() => this.#sync("serving"));
   }
 
@@ -569,24 +685,46 @@ export class LaneVault implements LoginPins {
    * of the lease it stays closed: only `tick` with the lease serving opens it again.
    */
   async ensureOpen(): Promise<boolean> {
-    if (this.#key !== null) return true;
-    if (this.#dropped) return false;
-    return this.#ensureOpen();
-  }
-
-  async #ensureOpen(): Promise<boolean> {
-    if (this.#key !== null) return true;
-    if (this.#opening === null) {
-      this.#opening = this.#open().finally(() => {
-        this.#opening = null;
-      });
+    switch (this.#phase.kind) {
+      case "open":
+        return this.#leaseAllows();
+      case "dropped":
+        return false;
+      case "awaiting_lease":
+      case "closed":
+        if (!this.#leaseAllows()) return false;
+        return this.#ensureOpen(false);
+      case "idle_unleased":
+        return this.#ensureOpen(false);
+      case "opening":
+        if (this.#phase.origin === "dropped" || !this.#leaseAllows()) return false;
+        return this.#phase.promise;
     }
-    return this.#opening;
   }
 
-  async #open(): Promise<boolean> {
+  async #ensureOpen(allowDropped: boolean): Promise<boolean> {
+    if (this.#phase.kind === "open") return this.#leaseAllows();
+    if (!this.#leaseAllows()) return false;
+    if (this.#phase.kind === "opening") return this.#phase.promise;
+    if (this.#phase.kind === "dropped" && !allowDropped) return false;
+    const origin: VaultOpenOrigin = this.#phase.kind;
+    const opening = this.#transitionToOpening(origin);
+    const run = this.#serial(() => this.#open(opening.epoch, origin)).finally(() => {
+      if (this.#phase === opening) this.#transitionAfterOpenAborted(opening.epoch, origin);
+    });
+    opening.promise = run;
+    return run;
+  }
+
+  async #open(requestedEpoch: number, origin: VaultOpenOrigin): Promise<boolean> {
     const { relayId, appId } = this.#options;
-    const epoch = this.#epoch;
+    if (this.#phase.kind === "open") return this.#leaseAllows();
+    if (!this.#openingActive(requestedEpoch) || !this.#leaseAllows()) {
+      this.#transitionAfterOpenAborted(requestedEpoch, origin);
+      this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
+      return false;
+    }
+    const epoch = requestedEpoch;
     let key: CryptoKey;
     let disk: { readonly record: string | null; readonly highestSeen: number };
     // Gray's copy, or null when it could not be read: the disk's own record may still open (review 11-09b design #7).
@@ -606,6 +744,11 @@ export class LaneVault implements LoginPins {
     let prevDisk: { readonly record: string | null; readonly highestSeen: number } | null;
     let prevCopy: StackVaultCopy | null;
     const failed = (code: string, level: "warn" | "error" = "warn"): false => {
+      if (!this.#openingActive(epoch)) {
+        this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
+        return false;
+      }
+      this.#transitionAfterOpenFailed(epoch, origin, code);
       this.#openFailures += 1;
       const wait = Math.min(VAULT_RETRY_FIRST_MS * 2 ** Math.min(this.#openFailures - 1, 10), VAULT_RETRY_MAX_MS);
       this.#nextOpenAt = this.#options.now() + wait;
@@ -614,12 +757,20 @@ export class LaneVault implements LoginPins {
     };
     try {
       key = await this.#deriveKey();
+      if (!this.#openingActive(epoch)) {
+        this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
+        return false;
+      }
       const [diskRead, copyRead, prevDiskRead, prevCopyRead] = await Promise.allSettled([
         this.#options.disk.read(),
         this.#options.copy.get(),
         optional("disk", this.#options.previousDisk === undefined ? undefined : () => this.#options.previousDisk!.read()),
         optional("copy", this.#options.previousCopy === undefined ? undefined : () => this.#options.previousCopy!.get()),
       ]);
+      if (!this.#openingActive(epoch)) {
+        this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
+        return false;
+      }
       if (diskRead.status === "rejected") throw diskRead.reason;
       disk = diskRead.value;
       copy = copyRead.status === "fulfilled" ? copyRead.value : null;
@@ -660,7 +811,7 @@ export class LaneVault implements LoginPins {
     } finally {
       newest?.plaintext.fill(0);
     }
-    if (epoch !== this.#epoch) {
+    if (!this.#openingActive(epoch)) {
       // The lease refused while this open ran: nothing it read goes into the store.
       this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
       return false;
@@ -691,7 +842,12 @@ export class LaneVault implements LoginPins {
       } catch (error) {
         code = codeOf(error);
       }
+      if (!this.#openingActive(epoch)) {
+        this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
+        return false;
+      }
       if (written === null || !("written" in written)) {
+        this.#transitionAfterOpenFailed(epoch, origin, `disk_write_${code}`);
         this.#openFailures += 1;
         const wait = Math.min(VAULT_RETRY_FIRST_MS * 2 ** Math.min(this.#openFailures - 1, 10), VAULT_RETRY_MAX_MS);
         this.#nextOpenAt = this.#options.now() + wait;
@@ -699,10 +855,6 @@ export class LaneVault implements LoginPins {
         return false;
       }
       persistedMs = this.#options.now();
-      if (epoch !== this.#epoch) {
-        this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
-        return false;
-      }
     }
     // P7: this VM re-wrapped the vault for a designated image before its lane restarted (a workerd restart before the
     // VM's own): the disk's main record is that image's at the version opened here from the previous slot. It opens
@@ -713,6 +865,10 @@ export class LaneVault implements LoginPins {
       let check: Awaited<ReturnType<typeof newestRecord>> = null;
       try {
         const other = await this.#deriveKey(binding);
+        if (!this.#openingActive(epoch)) {
+          this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
+          return false;
+        }
         check = await newestRecord("vault", other, appId, binding, [diskMain], 0);
         if (check !== null) adopted = { binding, key: other };
       } catch (error) {
@@ -720,7 +876,7 @@ export class LaneVault implements LoginPins {
       } finally {
         check?.plaintext.fill(0);
       }
-      if (epoch !== this.#epoch) {
+      if (!this.#openingActive(epoch)) {
         this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
         return false;
       }
@@ -728,29 +884,33 @@ export class LaneVault implements LoginPins {
     // Opened from the previous slot alone, with Gray's copy unread and the disk's main record not restored: the copy may
     // hold newer versions for this image, so the open waits for it (review 11-09b design #7's rule).
     if (copy === null && source === "disk_prev" && adopted === null) return failed(`copy_${codeOf(copyError)}`);
+    const uploadPending = copy !== null && (source === "disk" || adopted !== null) && disk.record !== null && opened > copy.version;
+    const activeKey = adopted !== null ? adopted.key : key;
+    const activeBinding = adopted !== null ? adopted.binding : this.#binding;
+    const copyAgreed = uploadPending && copy !== null ? await this.#copyState(activeKey, copy, activeBinding) : null;
+    if (!this.#openingActive(epoch) || !this.#leaseAllows()) {
+      this.#transitionAfterOpenAborted(epoch, origin);
+      this.#log({ level: "warn", event: "lane_vault_open_dropped", relay_id: relayId });
+      return false;
+    }
     try {
       const dropped = this.#options.store.restoreVaultSnapshot(relayId, snapshot) ?? [];
       // A token of an account replaced since (another vendor, another sign-in e-mail, a newer sealed version) is left
       // out, not a reason to keep the whole vault shut: egress signs in or refreshes again.
       if (dropped.length > 0) this.#log({ level: "warn", event: "lane_vault_tokens_dropped", relay_id: relayId, accounts: dropped.length, account_ids: [...dropped] });
     } catch (error) {
+      this.#transitionAfterOpenFailed(epoch, origin, codeOf(error));
       this.#openFailures += 1;
       this.#nextOpenAt = this.#options.now() + VAULT_RETRY_MAX_MS;
       this.#log({ level: "error", event: "lane_vault_open_failed", relay_id: relayId, code: codeOf(error), failures: this.#openFailures, retry_ms: VAULT_RETRY_MAX_MS });
       return false;
     }
     if (adopted !== null) {
-      this.#previous = { binding: this.#binding, key };
+      this.#previousBinding = this.#binding;
       this.#binding = adopted.binding;
-      this.#key = adopted.key;
       this.#log({ level: "info", event: "lane_vault_rewrap_restored", relay_id: relayId, version: opened });
-    } else {
-      this.#key = key;
     }
     this.#prevCopyVersion = prevCopy?.version ?? null;
-    this.#pacing = new Map((snapshot?.logins ?? []).map((login) => [login.account_id, login]));
-    this.#pins = new Map((snapshot?.sign_in_pins ?? []).map((pin) => [vaultPinKey(pin), pin]));
-    this.#dropped = false;
     this.#openFailures = 0;
     this.#nextOpenAt = 0;
     this.#copyVersion = copy?.version ?? null;
@@ -759,28 +919,45 @@ export class LaneVault implements LoginPins {
     this.#copyOk = copy === null ? null : copy.version === this.#version;
     this.#ramOnlyWritten = snapshot !== null && !snapshot.persist;
     const withPacing = snapshot === null ? null : { ...snapshot, logins: snapshot.logins ?? [], sign_in_pins: snapshot.sign_in_pins ?? [] };
-    this.#copyUnread = null;
+    const openState: VaultOpenState = {
+      key: activeKey,
+      previousKey: adopted !== null ? key : null,
+      pending: null,
+      agreed: null,
+      attempted: [],
+      copyUnread: null,
+      copyReadFailures: 0,
+      nextCopyReadAt: 0,
+      uploadFailures: 0,
+      nextUploadAt: Number.POSITIVE_INFINITY,
+      uploading: false,
+      prevPending: null,
+      prevUploadFailures: 0,
+      prevNextUploadAt: Number.POSITIVE_INFINITY,
+      prevUploading: false,
+      pacing: new Map((snapshot?.logins ?? []).map((login) => [login.account_id, login])),
+      pins: new Map((snapshot?.sign_in_pins ?? []).map((pin) => [vaultPinKey(pin), pin])),
+      pendingPins: new Map(),
+    };
     if (copy === null) {
       // Opened from the disk alone (review 11-09b design #7; `source` is "disk" here, or P7's "disk_prev" with the
       // designated image's record adopted, which `disk.record` is). What Gray holds is read later, in
       // the background (`#readCopyLate`, from `tick`, with backoff), and decides then what the open would have decided:
       // the base of a merge, an upload of the disk's version, or a merge of another instance's newer one. Until then
       // nothing is uploaded or merged (a merge without its base could bring back what this VM removed).
-      this.#agreed = null;
-      this.#copyUnread = { version: opened, text: disk.record as string, state: withPacing };
-      this.#copyReadFailures = 0;
-      this.#nextCopyReadAt = this.#options.now() + VAULT_RETRY_FIRST_MS;
+      openState.copyUnread = { version: opened, text: disk.record as string, state: withPacing };
+      openState.nextCopyReadAt = this.#options.now() + VAULT_RETRY_FIRST_MS;
       this.#log({ level: "warn", event: "lane_vault_copy_unavailable", relay_id: relayId, version: opened, code: codeOf(copyError) });
-    } else {
-      this.#agreed = withPacing !== null && opened === copy.version ? { version: opened, state: withPacing } : null;
-    }
-    if (copy !== null && (source === "disk" || adopted !== null) && disk.record !== null && opened > copy.version) {
+    } else if (uploadPending) {
       // Gray's copy is behind this disk (an upload that never landed): upload it now. P7: Gray's version is the base of
       // a merge, should another instance have written past it.
-      this.#pending = { text: disk.record, version: opened, state: withPacing };
-      this.#nextUploadAt = this.#options.now();
-      this.#agreed = await this.#copyState(key, copy);
+      openState.pending = { text: disk.record as string, version: opened, state: withPacing };
+      openState.nextUploadAt = this.#options.now();
+      openState.agreed = copyAgreed;
+    } else {
+      openState.agreed = withPacing !== null && opened === copy.version ? { version: opened, state: withPacing } : null;
     }
+    this.#transitionToOpen(openState);
     this.#log({
       level: "info",
       event: "lane_vault_opened",
@@ -802,25 +979,30 @@ export class LaneVault implements LoginPins {
    * A failed read is retried with backoff. In the serial queue; never throws.
    */
   async #readCopyLate(): Promise<void> {
-    const unread = this.#copyUnread;
-    const key = this.#key;
+    if (this.#phase.kind !== "open") return;
+    const epoch = this.#phase.epoch;
+    const unread = this.#phase.state.copyUnread;
+    const key = this.#phase.state.key;
     const { relayId, copy, now } = this.#options;
-    if (unread === null || key === null) return;
+    if (unread === null) return;
     let held: StackVaultCopy;
     try {
       held = await copy.get();
     } catch (error) {
-      this.#copyReadFailures += 1;
-      this.#nextCopyReadAt = now() + this.#backoff(this.#copyReadFailures);
-      this.#log({ level: "warn", event: "lane_vault_copy_read_failed", relay_id: relayId, code: codeOf(error), failures: this.#copyReadFailures });
+      const active = this.#openPhase(epoch);
+      if (active === null || active.state.key !== key) return;
+      active.state.copyReadFailures += 1;
+      active.state.nextCopyReadAt = now() + this.#backoff(active.state.copyReadFailures);
+      this.#log({ level: "warn", event: "lane_vault_copy_read_failed", relay_id: relayId, code: codeOf(error), failures: active.state.copyReadFailures });
       return;
     }
-    if (this.#key !== key || this.#copyUnread !== unread) return; // a drop, a close or another open since
-    this.#copyUnread = null;
-    this.#copyVersion = held.version;
+    const afterGet = this.#openPhase(epoch);
+    if (afterGet === null || afterGet.state.key !== key || afterGet.state.copyUnread !== unread) return; // a drop, a close or another open since
     const atDisk = unread.state === null ? null : { version: unread.version, state: unread.state };
     if (held.version > unread.version) {
-      this.#agreed = atDisk;
+      afterGet.state.copyUnread = null;
+      this.#copyVersion = held.version;
+      afterGet.state.agreed = atDisk;
       this.#copyOk = false;
       this.#log({ level: "warn", event: "lane_vault_copy_read", relay_id: relayId, version: this.#version, copy_version: held.version, outcome: "newer" });
       if (!this.#writes()) return;
@@ -831,24 +1013,29 @@ export class LaneVault implements LoginPins {
       return;
     }
     // As the open decides it: Gray at the opened version agrees with it; Gray behind it is the base by its own state.
-    this.#agreed = held.version === unread.version ? atDisk : await this.#copyState(key, held);
-    if (held.version < unread.version && this.#pending === null) this.#pending = { text: unread.text, version: unread.version, state: unread.state };
-    const pending = this.#pending;
+    const agreed = held.version === unread.version ? atDisk : await this.#copyState(key, held);
+    const active = this.#openPhase(epoch);
+    if (active === null || active.state.key !== key || active.state.copyUnread !== unread) return;
+    active.state.copyUnread = null;
+    this.#copyVersion = held.version;
+    active.state.agreed = agreed;
+    if (held.version < unread.version && active.state.pending === null) active.state.pending = { text: unread.text, version: unread.version, state: unread.state };
+    const pending = active.state.pending;
     if (pending !== null && pending.version > held.version) {
-      this.#uploadFailures = 0;
-      this.#nextUploadAt = now();
+      active.state.uploadFailures = 0;
+      active.state.nextUploadAt = now();
     }
     this.#copyOk = pending === null && held.version === this.#version;
     this.#log({ level: "info", event: "lane_vault_copy_read", relay_id: relayId, version: this.#version, copy_version: held.version, outcome: held.version < unread.version ? "behind" : "same" });
     if (pending !== null) void this.#background(this.#upload());
   }
 
-  /** Gray's copy's state when it opens under `key` and this binding; null otherwise. Never throws. */
-  async #copyState(key: CryptoKey, copy: StackVaultCopy): Promise<{ readonly version: number; readonly state: RelayVaultSnapshot } | null> {
+  /** Gray's copy's state when it opens under `key` and `binding`; null otherwise. Never throws. */
+  async #copyState(key: CryptoKey, copy: StackVaultCopy, binding: RecordBinding = this.#binding): Promise<{ readonly version: number; readonly state: RelayVaultSnapshot } | null> {
     if (copy.record === null) return null;
     let opened: Awaited<ReturnType<typeof newestRecord>> = null;
     try {
-      opened = await newestRecord("vault", key, this.#options.appId, this.#binding, [parseRecord(copy.record)], 0);
+      opened = await newestRecord("vault", key, this.#options.appId, binding, [parseRecord(copy.record)], 0);
       if (opened === null) return null;
       const state = parseVaultState(this.#options.relayId, opened.plaintext);
       return { version: opened.header.version, state: { ...state, logins: state.logins ?? [], sign_in_pins: state.sign_in_pins ?? [] } };
@@ -906,13 +1093,31 @@ export class LaneVault implements LoginPins {
    * record and restores the designated image's binding from the disk's main record (`#open`).
    */
   async rewrap(image: string, commit: VaultPairCommit): Promise<"rewrapped" | "unchanged" | "closed" | "failed" | "not_serving"> {
+    // If the vault already seals for `image`, no rewrap is needed even while dropped or reopening after lease recovery;
+    // the boot-box intake enforces its own KMS lease gate before committing the box alone.
     if (this.#binding.image === image) return "unchanged";
-    if (!(await this.ensureOpen())) return "closed";
+    switch (this.#phase.kind) {
+      case "dropped":
+        return "closed";
+      case "awaiting_lease":
+      case "closed":
+        if (!this.#leaseAllows()) return "closed";
+        if (!(await this.ensureOpen())) return "closed";
+        break;
+      case "idle_unleased":
+      case "opening":
+        if (!(await this.ensureOpen())) return "closed";
+        break;
+      case "open":
+        if (!this.#leaseAllows()) return "closed";
+        break;
+    }
+    if (this.#phase.kind !== "open" || !this.#leaseAllows()) return "closed";
     if (this.#options.writer !== undefined && !(await this.#options.writer.ensureServing())) return "not_serving";
     return this.#serial(async () => {
       if (this.#binding.image === image) return "unchanged";
-      const epoch = this.#epoch;
-      if (this.#key === null) return "closed";
+      if (this.#phase.kind !== "open" || !this.#leaseAllows()) return "closed";
+      const epoch = this.#phase.epoch;
       if (!this.#writes()) return "not_serving";
       const { relayId, now } = this.#options;
       const binding: RecordBinding = { ...this.#binding, image };
@@ -920,18 +1125,29 @@ export class LaneVault implements LoginPins {
       let sealed: { readonly text: string; readonly version: number; readonly persist: boolean; readonly state: RelayVaultSnapshot } | null;
       try {
         key = await this.#deriveKey(binding);
-        sealed = epoch === this.#epoch ? await this.#sealForRewrap(key, binding) : null;
+        const afterDerive = this.#openPhase(epoch);
+        if (afterDerive === null) {
+          this.#log({ level: "warn", event: "lane_vault_rewrap_dropped", relay_id: relayId });
+          return "closed";
+        }
+        sealed = await this.#sealForRewrap(key, binding, afterDerive.state);
       } catch (error) {
+        if (this.#openPhase(epoch) === null) {
+          this.#log({ level: "warn", event: "lane_vault_rewrap_dropped", relay_id: relayId });
+          return "closed";
+        }
         this.#log({ level: "error", event: "lane_vault_rewrap_failed", relay_id: relayId, code: codeOf(error) });
         return "failed";
       }
       // P7: the image sealed until now, which becomes the one previous image once the pair commits.
-      const old = { binding: this.#binding, key: this.#key };
-      if (epoch !== this.#epoch || this.#key === null) {
+      const beforeCommit = this.#openPhase(epoch);
+      if (beforeCommit === null || !this.#leaseAllows()) {
         // The lease refused while the key was derived: nothing of it is kept, and no box commits on this vault.
         this.#log({ level: "warn", event: "lane_vault_rewrap_dropped", relay_id: relayId });
         return "closed";
       }
+      const oldBinding = this.#binding;
+      const oldKey = beforeCommit.state.key;
       let answer: VaultPairAnswer;
       try {
         answer = await commit(sealed === null ? null : { text: sealed.text, version: sealed.version });
@@ -939,6 +1155,10 @@ export class LaneVault implements LoginPins {
         answer = "unknown";
       }
       if (answer !== "committed") {
+        if (this.#openPhase(epoch) === null) {
+          this.#log({ level: "warn", event: "lane_vault_rewrap_dropped", relay_id: relayId });
+          return "closed";
+        }
         if (typeof answer === "object" && "vaultRefused" in answer) this.#version = Math.max(this.#version ?? 0, answer.vaultRefused);
         if (answer === "unknown") this.#close("rewrap_uncertain");
         this.#log({ level: "error", event: "lane_vault_rewrap_failed", relay_id: relayId, code: typeof answer === "string" ? `commit_${answer}` : "commit_refused" });
@@ -949,39 +1169,50 @@ export class LaneVault implements LoginPins {
       // P7 (13.4): the image sealed until now becomes the one previous image, so a rollback (or this lane after a workerd
       // restart) opens the vault for it at this version and every later one. Only with its disk and copy slots; its key
       // is kept unless the lease refused meanwhile (then derived again when needed).
+      const afterCommit = this.#openPhase(epoch);
+      if (afterCommit === null) {
+        // The lease refused while the pair committed: the binding follows the disk, the key and pending plaintext stay out (§3.6).
+        if (this.#options.previousDisk !== undefined && this.#options.previousCopy !== undefined) {
+          this.#previousBinding = oldBinding;
+        }
+        if (sealed !== null) this.#version = sealed.version;
+        this.#log({ level: "warn", event: "lane_vault_rewrap_dropped", relay_id: relayId, version: this.#version });
+        return "rewrapped";
+      }
       if (this.#options.previousDisk !== undefined && this.#options.previousCopy !== undefined) {
-        this.#previous = { binding: old.binding, key: epoch === this.#epoch ? old.key : null };
+        this.#previousBinding = oldBinding;
+        afterCommit.state.previousKey = oldKey;
       }
       if (sealed !== null) {
         this.#version = sealed.version;
         this.#persistedMs = now();
         this.#ramOnlyWritten = !sealed.persist;
-        this.#pending = { text: sealed.text, version: sealed.version, state: sealed.state };
+        afterCommit.state.pending = { text: sealed.text, version: sealed.version, state: sealed.state };
         this.#copyOk = false;
-        this.#uploadFailures = 0;
-        this.#nextUploadAt = now();
+        afterCommit.state.uploadFailures = 0;
+        afterCommit.state.nextUploadAt = now();
       }
-      if (epoch !== this.#epoch || this.#key === null) {
-        // The lease refused while the pair committed: the binding follows the disk, the key stays out (§3.6).
-        this.#log({ level: "warn", event: "lane_vault_rewrap_dropped", relay_id: relayId, version: this.#version });
-        return "rewrapped";
-      }
-      this.#key = key;
+      afterCommit.state.key = key;
       this.#log({ level: "info", event: "lane_vault_rewrapped", relay_id: relayId, version: this.#version });
       // Gray's copy of the vault goes before the boot box's (boot-intake.ts holds that upload until this one landed).
       if (sealed !== null) await this.#upload();
+      if (this.#openPhase(epoch) === null) return "rewrapped";
       // P7: the same version for the previous image (best effort, after the pair: the rollback's record).
-      if (sealed !== null) await this.#writePrevious(sealed.state, sealed.version);
+      if (sealed !== null) await this.#writePrevious(sealed.state, sealed.version, epoch);
       return "rewrapped";
     });
   }
 
   /** The store's state sealed as the next version for `binding` (`#write`'s state, not written); null with nothing to seal. */
-  async #sealForRewrap(key: CryptoKey, binding: RecordBinding): Promise<{ readonly text: string; readonly version: number; readonly persist: boolean; readonly state: RelayVaultSnapshot } | null> {
+  async #sealForRewrap(
+    key: CryptoKey,
+    binding: RecordBinding,
+    openState: VaultOpenState,
+  ): Promise<{ readonly text: string; readonly version: number; readonly persist: boolean; readonly state: RelayVaultSnapshot } | null> {
     const { relayId, appId, store, now } = this.#options;
     const stored = store.vaultSnapshot(relayId);
     if (stored === null) return null;
-    let state: RelayVaultSnapshot = this.#withSide(stored);
+    let state: RelayVaultSnapshot = this.#withSide(stored, openState);
     if (!stored.persist) {
       // H13: RAM-only; the record without accounts that replaced a persisted one follows the image too.
       if (this.#version === null || this.#version === 0) return null;
@@ -997,21 +1228,17 @@ export class LaneVault implements LoginPins {
   }
 
   /**
-   * §3.6: the KMS lease refused this app. The key and the accounts it opened leave memory at once; the disk records stay.
-   * Deliveries are refused until the lease serves again and the vault opens again.
+   * §3.6, H9: the KMS lease refused or expired. Transitioning out of `"open"` discards the key, previousKey, and every
+   * pending/agreed/pacing/pin snapshot atomically; the disk records stay. Deliveries are refused until the lease serves
+   * again and the vault opens again.
    */
   drop(): void {
-    if (this.#key === null && this.#dropped) return;
-    const wasOpen = this.#key !== null;
-    this.#key = null;
-    this.#dropped = true;
-    this.#epoch += 1;
-    this.#pacing.clear();
-    this.#pins.clear();
-    this.#agreed = null;
-    if (this.#previous !== null) this.#previous.key = null;
-    this.#nextOpenAt = 0;
-    if (wasOpen) this.#options.store.restoreVaultSnapshot(this.#options.relayId, null);
+    if (this.#phase.kind === "dropped") return;
+    const wasOpen = this.#phase.kind === "open";
+    this.#transitionToDropped();
+    if (wasOpen || this.#options.store.vaultSnapshot(this.#options.relayId) !== null) {
+      this.#options.store.restoreVaultSnapshot(this.#options.relayId, null);
+    }
     this.#log({ level: "warn", event: "lane_vault_dropped", relay_id: this.#options.relayId, version: this.#version });
   }
 
@@ -1025,23 +1252,34 @@ export class LaneVault implements LoginPins {
     // P7 (13.4): the tool delivers to the serving instance; a draining one, or one that cannot read its role, takes none.
     if (this.#options.writer !== undefined && !(await this.#options.writer.ensureServing())) return { ok: false, status: 409, code: "vault_not_serving" };
     return this.#serial(async (): Promise<VaultDelivery> => {
-      if (this.#key === null) return { ok: false, status: 503, code: "vault_unavailable" };
+      if (this.#phase.kind !== "open" || !this.#leaseAllows()) return { ok: false, status: 503, code: "vault_unavailable" };
       if (!this.#writes()) return { ok: false, status: 409, code: "vault_not_serving" };
+      const epoch = this.#phase.epoch;
       // Another instance's version at Gray goes in first, so this change is written on top of it.
       if (this.#syncWanted) await this.#sync("delivery");
-      if (this.#key === null) return { ok: false, status: 503, code: "vault_unavailable" };
+      if (this.#openPhase(epoch) === null || !this.#leaseAllows()) return { ok: false, status: 503, code: "vault_unavailable" };
+      if (!this.#writes()) return { ok: false, status: 409, code: "vault_not_serving" };
       const relayId = this.#options.relayId;
       const before = this.#options.store.vaultSnapshot(relayId);
       const applied = await this.#options.store.applySealed(value, nowMs);
+      if (this.#openPhase(epoch) === null) {
+        if (applied.ok && applied.relay_id === relayId && !this.open) this.#options.store.restoreVaultSnapshot(relayId, null);
+        return { ok: false, status: 503, code: "vault_unavailable" };
+      }
       if (!applied.ok) return { ok: false, applied };
       if (applied.relay_id !== relayId) return { ok: true, applied };
       try {
-        await this.#write("delivery");
+        await this.#write("delivery", undefined, epoch);
       } catch (error) {
-        // The change is not on the disk: undo it, so the relay's next try is not a replay of what this boot lost. After a
-        // drop meanwhile, or a write that closed the vault (its outcome unknown), the store holds nothing of the relay.
-        this.#options.store.restoreVaultSnapshot(relayId, this.#key === null ? null : before);
+        // The change is not on the disk: undo it only if this epoch is still open. After a drop or close meanwhile
+        // (or a later epoch), never restore a stale snapshot over the cleared or reopened store.
+        if (this.#openPhase(epoch) !== null) {
+          this.#options.store.restoreVaultSnapshot(relayId, before);
+        } else if (!this.open) {
+          this.#options.store.restoreVaultSnapshot(relayId, null);
+        }
         if (error instanceof VaultWriteError && error.message === "not_serving") return { ok: false, status: 409, code: "vault_not_serving" };
+        if (error instanceof VaultWriteError && error.message === "closed") return { ok: false, status: 503, code: "vault_unavailable" };
         return { ok: false, status: 503, code: "vault_write_failed" };
       }
       return { ok: true, applied };
@@ -1053,12 +1291,15 @@ export class LaneVault implements LoginPins {
    * then at Gray. False when it is not on the disk (closed, or the write failed: the next change writes it).
    */
   async changed(reason: "sign_in" | "token" | "pacing"): Promise<boolean> {
-    if (this.#key === null || !this.#writes()) return false;
+    if (this.#phase.kind !== "open" || !this.#writes()) return false;
     return this.#serial(async () => {
+      if (this.#phase.kind !== "open" || !this.#writes()) return false;
+      const epoch = this.#phase.epoch;
       if (this.#syncWanted) await this.#sync(reason);
+      if (this.#openPhase(epoch) === null || !this.#writes()) return false;
       try {
-        await this.#write(reason);
-        return true;
+        await this.#write(reason, undefined, epoch);
+        return this.#openPhase(epoch) !== null;
       } catch {
         return false;
       }
@@ -1072,11 +1313,12 @@ export class LaneVault implements LoginPins {
    * take it. `failed`: closed, or the write failed; egress keeps the token it had and offers the family again.
    */
   async persistToken(apply: () => boolean): Promise<"persisted" | "refused" | "failed"> {
-    if (this.#key === null || !this.#persists()) return "failed";
+    if (this.#phase.kind !== "open" || !this.#persists()) return "failed";
     return this.#serial(async () => {
-      if (this.#key === null || !this.#persists()) return "failed";
+      if (this.#phase.kind !== "open" || !this.#persists()) return "failed";
+      const epoch = this.#phase.epoch;
       if (this.#syncWanted) await this.#sync("token");
-      if (this.#key === null) return "failed";
+      if (this.#openPhase(epoch) === null || !this.#persists()) return "failed";
       const { relayId, store } = this.#options;
       const before = store.vaultSnapshot(relayId);
       if (!apply()) return "refused";
@@ -1084,61 +1326,77 @@ export class LaneVault implements LoginPins {
       // Nothing between here and the write's end may serve the family: the store holds what it held before.
       store.restoreVaultSnapshot(relayId, before);
       try {
-        await this.#write("token", after);
+        await this.#write("token", after, epoch);
       } catch {
         return "failed";
       }
-      if (this.#key === null) return "failed";
+      if (this.#openPhase(epoch) === null) return "failed";
       return apply() ? "persisted" : "refused";
     });
   }
 
   /** The store's snapshot with what the vault keeps beside it: the sign-in pacing and the sign-in pins, in key order. */
-  #withSide(stored: RelayVaultSnapshot): RelayVaultSnapshot {
+  #withSide(stored: RelayVaultSnapshot, openState: VaultOpenState): RelayVaultSnapshot {
     return {
       ...stored,
-      logins: [...this.#pacing.values()].sort(byAccount),
-      sign_in_pins: [...new Map([...this.#pendingPins, ...this.#pins]).values()].sort((l, r) => (vaultPinKey(l) < vaultPinKey(r) ? -1 : vaultPinKey(l) > vaultPinKey(r) ? 1 : 0)),
+      logins: [...openState.pacing.values()].sort(byAccount),
+      sign_in_pins: [...new Map([...openState.pendingPins, ...openState.pins]).values()].sort((l, r) => (vaultPinKey(l) < vaultPinKey(r) ? -1 : vaultPinKey(l) > vaultPinKey(r) ? 1 : 0)),
     };
   }
 
   /** D7 (`LoginPins`): the template pinned for (image, vendor, flow), or null. */
   get(image: string, vendor: string, flow: RelayVaultPin["flow"]): string | null {
-    return this.#pins.get(vaultPinKey({ image, vendor, flow }))?.template ?? null;
+    if (this.#phase.kind !== "open") return null;
+    return this.#phase.state.pins.get(vaultPinKey({ image, vendor, flow }))?.template ?? null;
   }
 
   /** D7: every pin of one image, for egress's table (`PUT /v1/stack/ops/login-pins`). */
   forImage(image: string): readonly { readonly vendor: string; readonly flow: RelayVaultPin["flow"]; readonly template: string }[] {
-    return [...this.#pins.values()].filter((pin) => pin.image === image).map((pin) => ({ vendor: pin.vendor, flow: pin.flow, template: pin.template }));
+    if (this.#phase.kind !== "open") return [];
+    return [...this.#phase.state.pins.values()].filter((pin) => pin.image === image).map((pin) => ({ vendor: pin.vendor, flow: pin.flow, template: pin.template }));
   }
 
   /**
-   * D7: pin a template. The pin waits in `#pendingPins` (sealed with the next write, not yet read by `get` or `forImage`)
-   * until the write is on the disk; only then is it the image's and handed to egress. A key already pinned is not
-   * replaced (the caller compares first). A RAM-only relay's vault writes nothing (H13): its pins last for this boot
+   * D7: pin a template. The pin waits in `openState.pendingPins` (sealed with the next write, not yet read by `get` or
+   * `forImage`) until the write is on the disk; only then is it the image's and handed to egress. A key already pinned is
+   * not replaced (the caller compares first). A RAM-only relay's vault writes nothing (H13): its pins last for this boot
    * (`boot_only`, accepted by the owner, design D7). `failed`: the vault is not open, this instance does not write, or
    * the write failed (the pin is dropped).
    */
   async put(image: string, vendor: string, flow: RelayVaultPin["flow"], template: string): Promise<"persisted" | "boot_only" | "failed"> {
-    if (this.#key === null || !this.#writes()) return "failed";
-    const key = vaultPinKey({ image, vendor, flow });
-    if (this.#pins.has(key)) return this.#pins.get(key)?.template === template ? "persisted" : "failed";
-    const pin = { image, vendor, flow, template };
-    if (this.#options.store.vaultSnapshot(this.#options.relayId)?.persist === false) {
-      this.#pins.set(key, pin);
-      return "boot_only";
-    }
-    this.#pendingPins.set(key, pin);
-    const written = await this.changed("sign_in");
-    this.#pendingPins.delete(key);
-    if (!written) return "failed";
-    this.#pins.set(key, pin);
-    return "persisted";
+    if (this.#phase.kind !== "open" || !this.#writes()) return "failed";
+    return this.#serial(async () => {
+      if (this.#phase.kind !== "open" || !this.#writes()) return "failed";
+      const epoch = this.#phase.epoch;
+      if (this.#syncWanted) await this.#sync("sign_in");
+      const beforeWrite = this.#openPhase(epoch);
+      if (beforeWrite === null || !this.#writes()) return "failed";
+      const key = vaultPinKey({ image, vendor, flow });
+      if (beforeWrite.state.pins.has(key)) return beforeWrite.state.pins.get(key)?.template === template ? "persisted" : "failed";
+      const pin = { image, vendor, flow, template };
+      if (this.#options.store.vaultSnapshot(this.#options.relayId)?.persist === false) {
+        beforeWrite.state.pins.set(key, pin);
+        return "boot_only";
+      }
+      beforeWrite.state.pendingPins.set(key, pin);
+      try {
+        await this.#write("sign_in", undefined, epoch);
+      } catch {
+        return "failed";
+      } finally {
+        beforeWrite.state.pendingPins.delete(key);
+      }
+      const afterWrite = this.#openPhase(epoch);
+      if (afterWrite === null) return "failed";
+      afterWrite.state.pins.set(key, pin);
+      return "persisted";
+    });
   }
 
   /** P2e-2: the sign-in pacing the vault holds for an account's current sign-in, for the push back to egress. */
   pacingFor(accountId: string, username: string): RelayVaultLogin | null {
-    const pacing = this.#pacing.get(accountId);
+    if (this.#phase.kind !== "open") return null;
+    const pacing = this.#phase.state.pacing.get(accountId);
     return pacing !== undefined && pacing.username === username ? pacing : null;
   }
 
@@ -1147,16 +1405,30 @@ export class LaneVault implements LoginPins {
    * writes nothing. False when it changed and could not be written (the next read tries again).
    */
   async notePacing(logins: readonly RelayVaultLogin[]): Promise<boolean> {
-    if (this.#key === null) return false;
+    if (this.#phase.kind !== "open") return false;
     // P7: a draining instance records nothing; the serving one keeps the pacing.
     if (!this.#writes()) return true;
     const next = new Map(logins.map((login) => [login.account_id, login]));
-    if (pacingText(next) === pacingText(this.#pacing)) return true;
-    const previous = this.#pacing;
-    this.#pacing = next;
-    const written = await this.changed("pacing");
-    if (!written && this.#key !== null) this.#pacing = previous;
-    return written;
+    return this.#serial(async () => {
+      if (this.#phase.kind !== "open") return false;
+      if (!this.#writes()) return true;
+      const epoch = this.#phase.epoch;
+      if (this.#syncWanted) await this.#sync("pacing");
+      const beforeWrite = this.#openPhase(epoch);
+      if (beforeWrite === null) return false;
+      if (!this.#writes()) return true;
+      if (pacingText(next) === pacingText(beforeWrite.state.pacing)) return true;
+      const previous = beforeWrite.state.pacing;
+      beforeWrite.state.pacing = next;
+      try {
+        await this.#write("pacing", undefined, epoch);
+        return this.#openPhase(epoch) !== null;
+      } catch {
+        const active = this.#openPhase(epoch);
+        if (active !== null) active.state.pacing = previous;
+        return false;
+      }
+    });
   }
 
   #serial<T>(work: () => Promise<T>): Promise<T> {
@@ -1167,14 +1439,17 @@ export class LaneVault implements LoginPins {
   }
 
   /** Seal the store's snapshot as the next version, write it to the disk, then start its upload. Throws VaultWriteError. */
-  async #write(reason: string, given?: RelayVaultSnapshot | null): Promise<void> {
-    const key = this.#key;
+  async #write(reason: string, given?: RelayVaultSnapshot | null, expectedEpoch?: number): Promise<void> {
+    if (this.#phase.kind !== "open") throw new VaultWriteError("closed");
+    const epoch = expectedEpoch ?? this.#phase.epoch;
+    const entry = this.#openPhase(epoch);
     const { relayId, appId, store, disk, now } = this.#options;
-    if (key === null) throw new VaultWriteError("closed");
+    if (entry === null || !this.#leaseAllows()) throw new VaultWriteError("closed");
+    const key = entry.state.key;
     if (!this.#persists()) throw new VaultWriteError("not_serving");
     const stored = given === undefined ? store.vaultSnapshot(relayId) : given;
     if (stored === null) return;
-    const snapshot: RelayVaultSnapshot = this.#withSide(stored);
+    const snapshot: RelayVaultSnapshot = this.#withSide(stored, entry.state);
     let state = snapshot;
     if (!snapshot.persist) {
       // H13: RAM-only. One record without accounts replaces a persisted one; after that nothing is written.
@@ -1186,6 +1461,7 @@ export class LaneVault implements LoginPins {
     let landed: number | null = null;
     let refusals = 0;
     for (let attempt = 0; attempt < 2 + VAULT_RECOMMITS; attempt += 1) {
+      if (this.#openPhase(epoch) === null || !this.#leaseAllows()) throw new VaultWriteError("closed");
       const plaintext = vaultStatePlaintext(relayId, state);
       let text: string;
       try {
@@ -1193,10 +1469,12 @@ export class LaneVault implements LoginPins {
       } finally {
         plaintext.fill(0);
       }
+      if (this.#openPhase(epoch) === null || !this.#leaseAllows()) throw new VaultWriteError("closed");
       let written: Awaited<ReturnType<LaneVaultDisk["write"]>>;
       try {
         written = await disk.write(text, next);
       } catch (error) {
+        if (this.#openPhase(epoch) === null) throw new VaultWriteError("closed");
         this.#log({ level: "error", event: "lane_vault_disk_write_failed", relay_id: relayId, version: next, reason, code: codeOf(error) });
         // Any failure is read back. `absent`: the disk holds what it held. `unknown`: memory cannot know what the disk
         // holds, so it holds nothing (`#close`). `landed`: a failure after the supervisor's rename (`vault_write_uncertain`:
@@ -1205,6 +1483,7 @@ export class LaneVault implements LoginPins {
         // reconciles the version only; the durability step is still owed, and nothing is answered or acknowledged until
         // it completes.
         const back = await this.#readBack(text, next);
+        if (this.#openPhase(epoch) === null) throw new VaultWriteError("closed");
         if (back === "unknown") {
           this.#close("disk_write_uncertain");
           throw new VaultWriteError("uncertain");
@@ -1223,6 +1502,8 @@ export class LaneVault implements LoginPins {
         next += 1;
         continue;
       }
+      const afterWrite = this.#openPhase(epoch);
+      if (afterWrite === null) throw new VaultWriteError("closed");
       if ("refused" in written) {
         // The disk has seen this version already (it should not: this lane is its only writer). Skip past it once.
         this.#log({ level: "warn", event: "lane_vault_disk_version_refused", relay_id: relayId, version: next, highest_seen: written.refused });
@@ -1234,10 +1515,10 @@ export class LaneVault implements LoginPins {
       this.#version = next;
       this.#persistedMs = now();
       this.#ramOnlyWritten = !state.persist;
-      this.#pending = { text, version: next, state };
+      afterWrite.state.pending = { text, version: next, state };
       this.#copyOk = false;
-      this.#uploadFailures = 0;
-      this.#nextUploadAt = now();
+      afterWrite.state.uploadFailures = 0;
+      afterWrite.state.nextUploadAt = now();
       this.#log({
         level: "info",
         event: "lane_vault_written",
@@ -1250,7 +1531,7 @@ export class LaneVault implements LoginPins {
       });
       // Behind this write, and kept by the request that made it: an upload workerd dropped would hold the copy's queue.
       void this.#background(this.#upload());
-      await this.#writePrevious(state, next);
+      await this.#writePrevious(state, next, epoch);
       return;
     }
     if (landed !== null) {
@@ -1266,33 +1547,46 @@ export class LaneVault implements LoginPins {
   /**
    * P7 (13.4): the same state sealed for the previous image as the same version, on its disk slot (`vault.v1.prev`) and
    * then at Gray (`vault_prev`). Best effort: the main record is the vault, so a failure here is logged and the next
-   * version tries again; nothing waits on it. Its key is derived once (GetKey and Gray's share) and kept.
+   * version tries again; nothing waits on it. Its key is derived once (GetKey and Gray's share) and kept for this epoch.
    */
-  async #writePrevious(state: RelayVaultSnapshot, version: number): Promise<void> {
-    const previous = this.#previous;
+  async #writePrevious(state: RelayVaultSnapshot, version: number, epoch: number): Promise<void> {
+    const start = this.#openPhase(epoch);
+    if (start === null) return;
+    const prevBinding = this.#previousBinding;
     const { relayId, appId, now, previousDisk } = this.#options;
-    if (previous === null || previousDisk === undefined) return;
+    if (prevBinding === null || previousDisk === undefined) return;
     let text: string;
     try {
-      previous.key ??= await this.#deriveKey(previous.binding);
+      let prevKey = start.state.previousKey;
+      if (prevKey === null) {
+        prevKey = await this.#deriveKey(prevBinding);
+        const afterDerive = this.#openPhase(epoch);
+        if (afterDerive === null || this.#previousBinding !== prevBinding) return;
+        afterDerive.state.previousKey = prevKey;
+      }
       const plaintext = vaultStatePlaintext(relayId, state);
       try {
-        text = serializeRecord(await sealRecord("vault", previous.key, appId, previous.binding, version, plaintext, now()));
+        text = serializeRecord(await sealRecord("vault", prevKey, appId, prevBinding, version, plaintext, now()));
       } finally {
         plaintext.fill(0);
       }
+      if (this.#openPhase(epoch) === null) return;
       const written = await previousDisk.write(text, version);
+      if (this.#openPhase(epoch) === null) return;
       if (!("written" in written)) {
         this.#log({ level: "warn", event: "lane_vault_previous_refused", relay_id: relayId, version, highest_seen: written.refused });
         return;
       }
     } catch (error) {
+      if (this.#openPhase(epoch) === null) return;
       this.#log({ level: "warn", event: "lane_vault_previous_failed", relay_id: relayId, version, code: codeOf(error) });
       return;
     }
-    this.#prevPending = { text, version };
-    this.#prevUploadFailures = 0;
-    this.#prevNextUploadAt = now();
+    const active = this.#openPhase(epoch);
+    if (active === null) return;
+    active.state.prevPending = { text, version };
+    active.state.prevUploadFailures = 0;
+    active.state.prevNextUploadAt = now();
     void this.#background(this.#uploadPrevious());
   }
 
@@ -1302,37 +1596,51 @@ export class LaneVault implements LoginPins {
    * newer one stands and this one is dropped. Never throws.
    */
   async #uploadPrevious(): Promise<void> {
-    const pending = this.#prevPending;
+    if (this.#phase.kind !== "open") return;
+    const epoch = this.#phase.epoch;
+    const openState = this.#phase.state;
+    const pending = openState.prevPending;
     const copy = this.#options.previousCopy;
-    if (pending === null || copy === undefined || this.#prevUploading || this.#options.writer?.role === "draining") return;
-    this.#prevUploading = true;
+    if (pending === null || copy === undefined || openState.prevUploading || this.#options.writer?.role === "draining") return;
+    openState.prevUploading = true;
     const { relayId, now } = this.#options;
     try {
       for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (this.#openPhase(epoch) === null) return;
         let result: StackVaultPutResult;
         try {
-          if (this.#prevCopyVersion === null) this.#prevCopyVersion = (await copy.get()).version;
+          if (this.#prevCopyVersion === null) {
+            const fetched = (await copy.get()).version;
+            if (this.#openPhase(epoch) === null) return;
+            this.#prevCopyVersion = fetched;
+          }
           result = await copy.put(this.#prevCopyVersion, pending.text);
         } catch (error) {
+          const onError = this.#openPhase(epoch);
+          if (onError === null) return;
           const refused = error instanceof BridgeCallError && error.status === 422;
-          this.#prevUploadFailures += 1;
-          this.#prevNextUploadAt = refused ? Number.POSITIVE_INFINITY : now() + this.#backoff(this.#prevUploadFailures);
-          this.#log({ level: "warn", event: "lane_vault_previous_copy_failed", relay_id: relayId, version: pending.version, code: codeOf(error), failures: this.#prevUploadFailures });
+          onError.state.prevUploadFailures += 1;
+          onError.state.prevNextUploadAt = refused ? Number.POSITIVE_INFINITY : now() + this.#backoff(onError.state.prevUploadFailures);
+          this.#log({ level: "warn", event: "lane_vault_previous_copy_failed", relay_id: relayId, version: pending.version, code: codeOf(error), failures: onError.state.prevUploadFailures });
           return;
         }
+        const afterPut = this.#openPhase(epoch);
+        if (afterPut === null) return;
         this.#prevCopyVersion = result.version;
         if (result.stored || result.version >= pending.version) {
           // Stored, or Gray holds this version or a newer one of the slot already.
-          if (this.#prevPending === pending) {
-            this.#prevPending = null;
-            this.#prevNextUploadAt = Number.POSITIVE_INFINITY;
+          if (afterPut.state.prevPending === pending) {
+            afterPut.state.prevPending = null;
+            afterPut.state.prevNextUploadAt = Number.POSITIVE_INFINITY;
           }
           return;
         }
       }
-      this.#prevNextUploadAt = now() + this.#backoff(++this.#prevUploadFailures);
+      const afterLoop = this.#openPhase(epoch);
+      if (afterLoop === null) return;
+      afterLoop.state.prevNextUploadAt = now() + this.#backoff(++afterLoop.state.prevUploadFailures);
     } finally {
-      this.#prevUploading = false;
+      openState.prevUploading = false;
     }
   }
 
@@ -1357,24 +1665,20 @@ export class LaneVault implements LoginPins {
    * never serves a version the disk does not have, or misses one it has.
    */
   #close(code: string): void {
-    this.#key = null;
-    this.#epoch += 1;
-    this.#pacing.clear();
-    this.#pins.clear();
-    this.#nextOpenAt = 0;
+    this.#transitionToClosed(code);
     this.#options.store.restoreVaultSnapshot(this.#options.relayId, null);
     this.#log({ level: "error", event: "lane_vault_closed", relay_id: this.#options.relayId, version: this.#version, code });
   }
 
   /** Remember an upload of this VM's (P7: its own record at Gray is not another writer's). */
-  #attempt(pending: { readonly text: string; readonly version: number; readonly state: RelayVaultSnapshot | null }): void {
-    if (this.#attempted.some((a) => a.version === pending.version && a.text === pending.text)) return;
-    this.#attempted.push(pending);
-    if (this.#attempted.length > VAULT_ATTEMPTS_KEPT) this.#attempted.shift();
+  #attempt(openState: VaultOpenState, pending: { readonly text: string; readonly version: number; readonly state: RelayVaultSnapshot | null }): void {
+    if (openState.attempted.some((a) => a.version === pending.version && a.text === pending.text)) return;
+    openState.attempted.push(pending);
+    if (openState.attempted.length > VAULT_ATTEMPTS_KEPT) openState.attempted.shift();
   }
 
-  #ownAt(version: number, record: string | null): { readonly version: number; readonly text: string; readonly state: RelayVaultSnapshot | null } | undefined {
-    return record === null ? undefined : this.#attempted.find((a) => a.version === version && a.text === record);
+  #ownAt(openState: VaultOpenState, version: number, record: string | null): { readonly version: number; readonly text: string; readonly state: RelayVaultSnapshot | null } | undefined {
+    return record === null ? undefined : openState.attempted.find((a) => a.version === version && a.text === record);
   }
 
   #backoff(failures: number): number {
@@ -1383,36 +1687,43 @@ export class LaneVault implements LoginPins {
 
   /** Upload the pending version to Gray, built on the version Gray last had. Never throws. */
   async #upload(): Promise<void> {
-    const pending = this.#pending;
+    if (this.#phase.kind !== "open") return;
+    const epoch = this.#phase.epoch;
+    const openState = this.#phase.state;
+    const pending = openState.pending;
     // Design #7: not before Gray's copy was read after an open without it (its version is the upload's base). P7: a
     // draining instance's versions go to Gray with its final mark (the console takes no other put of a draining key).
-    if (pending === null || this.#uploading || this.#copyUnread !== null || this.#options.writer?.role === "draining") return;
-    this.#uploading = true;
+    if (pending === null || openState.uploading || openState.copyUnread !== null || this.#options.writer?.role === "draining") return;
+    openState.uploading = true;
     const { relayId, copy, now } = this.#options;
     try {
       const base = this.#copyVersion ?? 0;
-      this.#attempt(pending);
+      this.#attempt(openState, pending);
       let result: StackVaultPutResult;
       try {
         result = await copy.put(base, pending.text);
       } catch (error) {
+        const onError = this.#openPhase(epoch);
+        if (onError === null) return;
         const refused = error instanceof BridgeCallError && error.status === 422;
-        this.#uploadFailures += 1;
+        onError.state.uploadFailures += 1;
         this.#copyOk = false;
         // A record Gray will not keep is not tried again until the next change; anything else backs off.
-        const wait = refused ? Number.POSITIVE_INFINITY : this.#backoff(this.#uploadFailures);
-        this.#nextUploadAt = now() + wait;
-        this.#log({ level: refused ? "error" : "warn", event: "lane_vault_copy_failed", relay_id: relayId, version: pending.version, base_version: base, code: codeOf(error), failures: this.#uploadFailures });
+        const wait = refused ? Number.POSITIVE_INFINITY : this.#backoff(onError.state.uploadFailures);
+        onError.state.nextUploadAt = now() + wait;
+        this.#log({ level: refused ? "error" : "warn", event: "lane_vault_copy_failed", relay_id: relayId, version: pending.version, base_version: base, code: codeOf(error), failures: onError.state.uploadFailures });
         return;
       }
+      const afterPut = this.#openPhase(epoch);
+      if (afterPut === null) return;
       if (result.stored) {
         this.#copyVersion = result.version;
-        this.#uploadFailures = 0;
+        afterPut.state.uploadFailures = 0;
         this.#syncRounds = 0;
-        if (pending.state !== null) this.#agreed = { version: pending.version, state: pending.state };
-        if (this.#pending === pending) {
-          this.#pending = null;
-          this.#nextUploadAt = Number.POSITIVE_INFINITY;
+        if (pending.state !== null) afterPut.state.agreed = { version: pending.version, state: pending.state };
+        if (afterPut.state.pending === pending) {
+          afterPut.state.pending = null;
+          afterPut.state.nextUploadAt = Number.POSITIVE_INFINITY;
           this.#copyOk = true;
         }
         return;
@@ -1429,34 +1740,36 @@ export class LaneVault implements LoginPins {
       } catch {
         // The put's answer named Gray's version; that stands.
       }
+      const afterGet = this.#openPhase(epoch);
+      if (afterGet === null) return;
       this.#copyVersion = gray;
       this.#copyOk = false;
-      const own = this.#ownAt(gray, grayRecord);
+      const own = this.#ownAt(afterGet.state, gray, grayRecord);
       if (own !== undefined) {
-        if (own.state !== null) this.#agreed = { version: own.version, state: own.state };
+        if (own.state !== null) afterGet.state.agreed = { version: own.version, state: own.state };
         if (gray === pending.version) {
           // This VM's own upload landed and its answer was lost: stored.
-          this.#uploadFailures = 0;
-          if (this.#pending === pending) {
-            this.#pending = null;
-            this.#nextUploadAt = Number.POSITIVE_INFINITY;
+          afterGet.state.uploadFailures = 0;
+          if (afterGet.state.pending === pending) {
+            afterGet.state.pending = null;
+            afterGet.state.nextUploadAt = Number.POSITIVE_INFINITY;
             this.#copyOk = true;
           }
           return;
         }
       }
-      const current = this.#pending;
+      const current = afterGet.state.pending;
       if (current !== null && (own !== undefined || grayRecord === null) && gray < current.version) {
         // Gray holds an older upload of this VM's (or nothing): the pending version follows on Gray's version, with the
         // backoff of a failed upload.
-        this.#uploadFailures += 1;
-        this.#nextUploadAt = now() + this.#backoff(this.#uploadFailures);
-        this.#log({ level: "warn", event: "lane_vault_copy_behind", relay_id: relayId, version: current.version, base_version: base, copy_version: gray, failures: this.#uploadFailures });
+        afterGet.state.uploadFailures += 1;
+        afterGet.state.nextUploadAt = now() + this.#backoff(afterGet.state.uploadFailures);
+        this.#log({ level: "warn", event: "lane_vault_copy_behind", relay_id: relayId, version: current.version, base_version: base, copy_version: gray, failures: afterGet.state.uploadFailures });
         return;
       }
       // 13.4: another writer's version. A serving instance merges it with its own state and writes the merge above it; a
       // draining one (or one that cannot read its role) stops: the serving instance holds the vault now.
-      this.#nextUploadAt = Number.POSITIVE_INFINITY;
+      afterGet.state.nextUploadAt = Number.POSITIVE_INFINITY;
       const serving = this.#writes();
       this.#log({ level: "warn", event: "lane_vault_copy_conflict", relay_id: relayId, version: pending.version, base_version: base, copy_version: gray, serving, rounds: this.#syncRounds });
       if (!serving) return;
@@ -1465,7 +1778,7 @@ export class LaneVault implements LoginPins {
       this.#nextSyncAt = this.#syncRounds > VAULT_MERGE_ROUNDS ? now() + this.#backoff(this.#syncRounds - VAULT_MERGE_ROUNDS) : 0;
       if (this.#nextSyncAt === 0) void this.#serial(() => this.#sync("conflict")).catch(() => undefined);
     } finally {
-      this.#uploading = false;
+      openState.uploading = false;
     }
   }
 
@@ -1473,9 +1786,9 @@ export class LaneVault implements LoginPins {
    * A copy this VM cannot open (another image's, another share's): a pending version above it uploads now on Gray's
    * version; one at or below it waits for the next change, which is sealed past Gray's version.
    */
-  #pastUnmerged(grayVersion: number): void {
-    const pending = this.#pending;
-    this.#nextUploadAt = pending !== null && pending.version > grayVersion ? this.#options.now() : Number.POSITIVE_INFINITY;
+  #pastUnmerged(openState: VaultOpenState, grayVersion: number): void {
+    const pending = openState.pending;
+    openState.nextUploadAt = pending !== null && pending.version > grayVersion ? this.#options.now() : Number.POSITIVE_INFINITY;
   }
 
   /**
@@ -1484,37 +1797,42 @@ export class LaneVault implements LoginPins {
    * since the base) goes to the disk as Gray's record. The serving instance only, inside the serial queue. Never throws.
    */
   async #sync(reason: string, final = false): Promise<void> {
-    const key = this.#key;
+    if (this.#phase.kind !== "open" || !this.#leaseAllows()) return;
+    const epoch = this.#phase.epoch;
+    const key = this.#phase.state.key;
     const { relayId, appId, store, disk, copy, now } = this.#options;
     // P7: `final`, a draining instance's merge before its final mark again.
-    if (key === null || !(final || this.#writes())) return;
-    if (this.#copyUnread !== null) {
+    if (!(final || this.#writes())) return;
+    if (this.#phase.state.copyUnread !== null) {
       // Design #7: an open without Gray's copy reads it first, which sets the merge's base (and merges when it must).
-      if (now() >= this.#nextCopyReadAt) await this.#readCopyLate();
+      if (now() >= this.#phase.state.nextCopyReadAt) await this.#readCopyLate();
       return;
     }
     let held: StackVaultCopy;
     try {
       held = await copy.get();
     } catch (error) {
+      if (this.#openPhase(epoch) === null) return;
       this.#syncRounds += 1;
       this.#nextSyncAt = now() + this.#backoff(this.#syncRounds);
       this.#log({ level: "warn", event: "lane_vault_sync_failed", relay_id: relayId, reason, code: codeOf(error) });
       return;
     }
+    const afterGet = this.#openPhase(epoch);
+    if (afterGet === null || !this.#leaseAllows()) return;
     this.#copyVersion = held.version;
-    const agreed = this.#agreed?.version ?? 0;
-    const own = this.#ownAt(held.version, held.record);
+    const agreed = afterGet.state.agreed?.version ?? 0;
+    const own = this.#ownAt(afterGet.state, held.version, held.record);
     if (held.record === null || held.version <= agreed || own !== undefined) {
       // Nothing of another writer's past what this VM and Gray agreed on.
-      if (own !== undefined && own.state !== null) this.#agreed = { version: own.version, state: own.state };
+      if (own !== undefined && own.state !== null) afterGet.state.agreed = { version: own.version, state: own.state };
       this.#syncWanted = false;
-      if (this.#pending !== null && this.#pending.version === held.version && this.#pending.text === held.record) {
-        this.#pending = null;
-        this.#nextUploadAt = Number.POSITIVE_INFINITY;
+      if (afterGet.state.pending !== null && afterGet.state.pending.version === held.version && afterGet.state.pending.text === held.record) {
+        afterGet.state.pending = null;
+        afterGet.state.nextUploadAt = Number.POSITIVE_INFINITY;
         this.#copyOk = true;
-      } else if (this.#pending !== null) {
-        this.#nextUploadAt = now();
+      } else if (afterGet.state.pending !== null) {
+        afterGet.state.nextUploadAt = now();
       }
       return;
     }
@@ -1522,30 +1840,37 @@ export class LaneVault implements LoginPins {
     let opened: Awaited<ReturnType<typeof newestRecord>> = null;
     try {
       opened = await newestRecord("vault", key, appId, this.#binding, [parseRecord(held.record)], 0);
+      const afterDecrypt = this.#openPhase(epoch);
+      if (afterDecrypt === null) return;
       if (opened === null) {
         // Another image's or another share's record: nothing to merge; the local version goes past it.
         this.#syncWanted = false;
         this.#log({ level: "warn", event: "lane_vault_copy_unopened", relay_id: relayId, reason, copy_version: held.version, version: this.#version });
-        this.#pastUnmerged(held.version);
+        this.#pastUnmerged(afterDecrypt.state, held.version);
         return;
       }
       const state = parseVaultState(relayId, opened.plaintext);
       gray = { ...state, logins: state.logins ?? [], sign_in_pins: state.sign_in_pins ?? [] };
     } catch (error) {
+      const onError = this.#openPhase(epoch);
+      if (onError === null) return;
       this.#syncWanted = false;
       this.#log({ level: "error", event: "lane_vault_copy_unopened", relay_id: relayId, reason, copy_version: held.version, code: codeOf(error) });
-      this.#pastUnmerged(held.version);
+      this.#pastUnmerged(onError.state, held.version);
       return;
     } finally {
       opened?.plaintext.fill(0);
     }
+    const beforeMerge = this.#openPhase(epoch);
+    if (beforeMerge === null || !this.#leaseAllows()) return;
     const before = store.vaultSnapshot(relayId);
-    const local = before === null ? null : this.#withSide(before);
+    const local = before === null ? null : this.#withSide(before, beforeMerge.state);
     // P7 (13.4): the serving instance's change to an account wins; a draining one's final merge lets Gray's win.
-    const base = this.#agreed?.state ?? null;
+    const base = beforeMerge.state.agreed?.state ?? null;
     const merged = local === null ? gray : final ? mergeVaultStates(relayId, base, gray, local) : mergeVaultStates(relayId, base, local, gray);
-    const previousPacing = this.#pacing;
-    const previousPins = this.#pins;
+    const previousPacing = beforeMerge.state.pacing;
+    const previousPins = beforeMerge.state.pins;
+    const previousAgreed = beforeMerge.state.agreed;
     let dropped: readonly string[] | void;
     try {
       dropped = store.restoreVaultSnapshot(relayId, {
@@ -1561,43 +1886,68 @@ export class LaneVault implements LoginPins {
       return;
     }
     if (dropped !== undefined && dropped.length > 0) this.#log({ level: "warn", event: "lane_vault_tokens_dropped", relay_id: relayId, accounts: dropped.length, account_ids: [...dropped] });
-    this.#pacing = new Map((merged.logins ?? []).map((login) => [login.account_id, login]));
-    this.#pins = new Map((merged.sign_in_pins ?? []).map((pin) => [vaultPinKey(pin), pin]));
-    this.#agreed = { version: held.version, state: gray };
+    beforeMerge.state.pacing = new Map((merged.logins ?? []).map((login) => [login.account_id, login]));
+    beforeMerge.state.pins = new Map((merged.sign_in_pins ?? []).map((pin) => [vaultPinKey(pin), pin]));
+    beforeMerge.state.agreed = { version: held.version, state: gray };
     this.#syncWanted = false;
     const grayAlone = sameVaultState(relayId, merged, gray);
     let written = false;
     if (grayAlone && held.version > (this.#version ?? 0)) {
+      if (!this.#leaseAllows()) {
+        this.drop();
+        return;
+      }
       // Nothing of this VM's to add: Gray's record is the new version on the disk, as an open of a newer copy writes it.
       try {
         const answer = await disk.write(held.record, held.version);
+        const afterDisk = this.#openPhase(epoch);
+        if (afterDisk === null) return;
+        if (!this.#leaseAllows()) {
+          this.drop();
+          return;
+        }
         if ("written" in answer) {
           this.#version = held.version;
           this.#persistedMs = now();
-          this.#pending = null;
-          this.#nextUploadAt = Number.POSITIVE_INFINITY;
+          afterDisk.state.pending = null;
+          afterDisk.state.nextUploadAt = Number.POSITIVE_INFINITY;
           this.#copyOk = true;
           written = true;
         }
       } catch {
+        if (this.#openPhase(epoch) === null) return;
+        if (!this.#leaseAllows()) {
+          this.drop();
+          return;
+        }
         // Written as a version of this VM's below.
       }
     }
     if (!written) {
       try {
-        await this.#write(`merge_${reason}`, merged);
+        await this.#write(`merge_${reason}`, merged, epoch);
       } catch {
-        // Not on the disk: the store goes back to what it held, and the merge is tried again with its backoff.
-        if (this.#key !== null) {
-          store.restoreVaultSnapshot(relayId, before);
-          this.#pacing = previousPacing;
-          this.#pins = previousPins;
+        // Not on the disk: the store goes back to what it held only if this epoch is still open.
+        const onRollback = this.#openPhase(epoch);
+        if (onRollback === null) return;
+        if (!this.#leaseAllows()) {
+          this.drop();
+          return;
         }
+        store.restoreVaultSnapshot(relayId, before);
+        onRollback.state.pacing = previousPacing;
+        onRollback.state.pins = previousPins;
+        onRollback.state.agreed = previousAgreed;
         this.#syncWanted = true;
         this.#syncRounds += 1;
         this.#nextSyncAt = now() + this.#backoff(this.#syncRounds);
         return;
       }
+    }
+    if (this.#openPhase(epoch) === null) return;
+    if (!this.#leaseAllows()) {
+      this.drop();
+      return;
     }
     this.#log({ level: "info", event: "lane_vault_merged", relay_id: relayId, reason, copy_version: held.version, version: this.#version, gray_alone: grayAlone, accounts: merged.accounts.length });
     try {

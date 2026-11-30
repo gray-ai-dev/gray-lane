@@ -15,7 +15,7 @@ import { applyGeminiCountModelRewrite } from "../lane/standard-api.ts";
 import type { LaneDeps, LaneEgress } from "../lane/types.ts";
 import type { Route } from "../routes.ts";
 import { upstreamHeaders } from "../upstream.ts";
-import { laneEndpointRoute, laneEndpointKey, stackRoute, entryPeers, runLanePolicy, laneAffinityFor, reportLaneNotSent, flushLaneReports } from "./lane.ts";
+import { laneEndpointRoute, laneEndpointKey, stackRoute, runLanePolicy, laneAffinityFor, reportLaneNotSent, flushLaneReports } from "./lane.ts";
 import { attemptPeer } from "./peer.ts";
 import { countedValue, countUrlOf, laneVendor, laneFailureCode, encoder } from "./pure.ts";
 import { skipRoute, sleepMs } from "./record.ts";
@@ -38,11 +38,8 @@ export async function runRoute(run: CountRunCore, input: {
   if (run.lane === null) {
     return attemptMain(run, input);
   }
-  if (stackRoute(run, route.record)) {
-    if (entryPeers(run) !== null) return attemptPeer(run, input);
-    skipRoute(run, route, "lane_stack_unavailable");
-    return { kind: "pass" };
-  }
+  // A stack route is routed only by an entry (`laneRoutes`): its attempt is the peer hop.
+  if (stackRoute(run, route.record)) return attemptPeer(run, input);
   if (route.record.auth === "lane_relay") {
     return attemptLaneRelay(run, input);
   }

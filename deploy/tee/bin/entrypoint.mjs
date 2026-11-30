@@ -106,7 +106,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { uptime as osUptime } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { kmsLeaseInputsFromInfo, kmsLeaseSettings, startKmsLease } from "./kms-lease.mjs";
+import { defaultMonoNow, kmsLeaseInputsFromInfo, kmsLeaseSettings, startKmsLease } from "./kms-lease.mjs";
 import { startVaultDisk, VAULT_DIR } from "./vault-disk.mjs";
 
 /** What a rendered value may contain: no quote, no backslash, no newline, no `__` sequence. */
@@ -1461,6 +1461,7 @@ export async function main({
   workerdOutput = { stdout: process.stdout, stderr: process.stderr },
   postBridge = postBridgeHttps,
   wallNow = Date.now,
+  monoNow = defaultMonoNow,
   uptime = osUptime,
   startLease = startKmsLease,
   startDisk = startVaultDisk,
@@ -1747,7 +1748,9 @@ export async function main({
   // container started again late in the VM's life therefore begins past its lease, not serving, and checks at once.
   let lease = null;
   if (kmsLease !== null) {
-    const bootAllowedAtMs = wallNow() - Math.ceil(uptime() * 1000);
+    const uptimeMs = Math.ceil(uptime() * 1000);
+    const bootAllowedAtMs = wallNow() - uptimeMs;
+    const bootAllowedMonoMs = monoNow() - uptimeMs;
     log(`lane: KMS lease on ${kmsLease.kmsUrl}: re-check every ${kmsLeaseTuning.recheckMs} ms, lease ${kmsLeaseTuning.leaseMs} ms from the VM's start at ${new Date(bootAllowedAtMs).toISOString()}; state to the Worker on unix:${kmsLeaseSocket}`);
     lease = startLease({
       kmsUrl: kmsLease.kmsUrl,
@@ -1756,8 +1759,10 @@ export async function main({
       caPublicKeyHex: kmsLeaseInputs.caPublicKeyHex,
       settings: kmsLeaseTuning,
       bootAllowedAtMs,
+      bootAllowedMonoMs,
       workerSocket: kmsLeaseSocket,
-      now: wallNow,
+      monoNow,
+      wallNow,
       log,
       error,
     });

@@ -66,12 +66,14 @@ export function customerRateOf(quote: SupplierQuote, feeBps: number): CustomerRa
 
 /**
  * The quote's unit price for a request with these unit-price selectors, most specific first, else its
- * `*` price (provider_offers.rs `OfferMediaTerms::unit_price`); undefined when the offer bills by
- * tokens. Only the offer's own entries count: a selector is client text, and `constructor` is a valid one.
+ * `*` price unless `strictSelectors` is true (provider_offers.rs `OfferMediaTerms::unit_price`);
+ * undefined when the offer bills by tokens or has no explicit price for strict selectors. Only the
+ * offer's own entries count: a selector is client text, and `constructor` is a valid one.
  */
-export function unitPriceOf(quote: SupplierQuote, selectors: readonly string[]): number | undefined {
+export function unitPriceOf(quote: SupplierQuote, selectors: readonly string[], strictSelectors = false): number | undefined {
   const prices = quote.media.unitPrices;
   for (const s of selectors) if (Object.hasOwn(prices, s)) return prices[s];
+  if (strictSelectors) return undefined;
   return Object.hasOwn(prices, "*") ? prices["*"] : undefined;
 }
 
@@ -80,7 +82,7 @@ export function unitPriceOf(quote: SupplierQuote, selectors: readonly string[]):
  * (inference.rs `supplier_media`), the ones the evidence freezes beside the customer's. Undefined when
  * a price is not a non-negative safe integer (the server's `u64::try_from` refusing a negative one).
  */
-export function supplierMediaOf(quote: SupplierQuote, selectors: readonly string[]): MediaRates | undefined {
+export function supplierMediaOf(quote: SupplierQuote, selectors: readonly string[], strictSelectors = false): MediaRates | undefined {
   const opt = (v: number | null | undefined): { ok: true; value: bigint | undefined } | { ok: false } => {
     if (v === null || v === undefined) return { ok: true, value: undefined };
     const p = price(v);
@@ -91,7 +93,7 @@ export function supplierMediaOf(quote: SupplierQuote, selectors: readonly string
   const audioInput = opt(m.audioInput);
   const imageOutput = opt(m.imageOutput);
   const audioOutput = opt(m.audioOutput);
-  const unit = opt(unitPriceOf(quote, selectors));
+  const unit = opt(unitPriceOf(quote, selectors, strictSelectors));
   if (!imageInput.ok || !audioInput.ok || !imageOutput.ok || !audioOutput.ok || !unit.ok) return undefined;
   return { imageInput: imageInput.value, audioInput: audioInput.value, imageOutput: imageOutput.value, audioOutput: audioOutput.value, unit: unit.value };
 }
@@ -113,9 +115,9 @@ export interface PricedQuote {
  * fee (`MediaRates::customer`). The rate bills units when the quote has a unit price for the request
  * (`bills_units`). Undefined when a price is not a non-negative integer or leaves u64.
  */
-export function pricedQuoteOf(quote: SupplierQuote, feeBps: number, selectors: readonly string[]): PricedQuote | undefined {
+export function pricedQuoteOf(quote: SupplierQuote, feeBps: number, selectors: readonly string[], strictSelectors = false): PricedQuote | undefined {
   const text = customerRateOf(quote, feeBps);
-  const supplier = supplierMediaOf(quote, selectors);
+  const supplier = supplierMediaOf(quote, selectors, strictSelectors);
   if (text === undefined || supplier === undefined) return undefined;
   const customer = (v: bigint | undefined): { ok: true; value: bigint | undefined } | { ok: false } => {
     if (v === undefined) return { ok: true, value: undefined };

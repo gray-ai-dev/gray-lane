@@ -116,6 +116,13 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
     );
     if (!read.ok) {
       held(0);
+      if (protocol === "open_ai_videos" && read.error.code === "request_body_limit") {
+        return new ApiError(413, "request_body_limit")
+          .withMessage(
+            `The JSON video request body is larger than ${limits.jsonBytes} bytes (${VM_BODY_LIMIT_SOURCE}). Send reference images with multipart/form-data (up to ${limits.formBytes} bytes) instead of inline base64 JSON.`,
+          )
+          .withMeta("limit_bytes", BigInt(limits.jsonBytes));
+      }
       return read.error;
     }
     if (read.body.tier === "C") return new ApiError(500, "internal_error");

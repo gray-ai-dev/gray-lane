@@ -659,6 +659,8 @@ export function skipLabel(reason: RefusalReason | RetryRefusal | "unanswered" | 
     case "withdrawn":
     case "unconfigured":
       return "route_inactive";
+    case "relay_decline_rest":
+      return "relay_decline_rest";
     default:
       return reason;
   }

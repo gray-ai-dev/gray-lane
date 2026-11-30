@@ -2,6 +2,7 @@
  * What the dispatcher is given (`InferenceRun`, inference.ts): its plan and retry settings, the account-block gates, the
  * permit of each attempt and the candidates it waited on, and its waits.
  */
+import { DECLINE_REST_MAX_BACKOFF_MS } from "@gray/endpoint";
 import { type RetryConfig, clientRetrying, stopOfSkip } from "@gray/errors";
 import { accountBlockIsolate, blockGates } from "../account-blocks.ts";
 import { type StreamTimers, platformTimers } from "../client.ts";
@@ -211,8 +212,9 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     // rank key and the routing group of the ranking that asked.
     run.routing.routeRefusals.push({ endpointId: route.record.endpointId, rankKey: rankKeyOf(route.record, run.facts.stream === true, rankRegion(run, route.record)), group: run.routing.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
     if (acquired.reason === "busy" && acquired.retryAfterMs !== null) run.admitting.rebuildingEnds = Math.min(run.admitting.rebuildingEnds ?? Number.POSITIVE_INFINITY, clock() + acquired.retryAfterMs);
-    if (acquired.reason !== "breaker_recovering" && acquired.reason !== "breaker_open" && acquired.reason !== "resting") return;
-    const ends = acquired.awaitedMs ?? acquired.retryAfterMs;
+    if (acquired.reason !== "breaker_recovering" && acquired.reason !== "breaker_open" && acquired.reason !== "resting" && acquired.reason !== "relay_decline_rest") return;
+    const rawEnds = acquired.awaitedMs ?? acquired.retryAfterMs;
+    const ends = rawEnds === null ? null : acquired.reason === "relay_decline_rest" ? Math.min(Math.max(rawEnds, 0), DECLINE_REST_MAX_BACKOFF_MS) : rawEnds;
     if (ends !== null) run.admitting.recoveryEnds.set(route.record.endpointId, clock() + ends);
     else run.admitting.recoveryEnds.delete(route.record.endpointId);
     if (acquired.reason === "breaker_recovering") awaiting.push({ route, until: clock() + Math.min(Math.max(acquired.retryAfterMs ?? 0, 0), cfg.endpointRecoveryWaitMs) });
@@ -353,7 +355,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         return false;
       }
       breakerRefused(route, acquired);
-      return skipLabel(acquired.reason) === "circuit";
+      return skipLabel(acquired.reason) === "circuit" || acquired.reason === "relay_decline_rest";
     },
     // Never sent: the permit goes back as nothing (`unsentOutcome`).
     giveBack: (acquired) => {

@@ -2,6 +2,7 @@ import { ApiError } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
 import { type CanonicalRequest, type Protocol, endpointPath, isGeneration, reasoningRequested, structured } from "@gray/protocol";
 import { protocolTitle } from "@gray/translation";
+import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS } from "@gray/snapshot";
 import { PRESETS, type Preference } from "@gray/routing";
 import { awaitsMode, laneModel, tierAdmitted } from "./preference.ts";
 import { chatFor, type GatewaySnapshot, type ModeCapabilities, type RouteRecord, routeServes, takesTraffic } from "./snapshot.ts";
@@ -37,12 +38,11 @@ export function noProvider(model: string, atLane: boolean): ApiError {
 }
 
 /**
- * 503 `no_available_provider` for a model whose unexpired routes on the API called are all past their traffic limit
- * (snapshot.ts `takesTraffic`: a relay stack still on an older release past its traffic window, or one whose route only
- * names it because no account of its relay can serve the model or its VM is not serving). No check of Gray's brings
- * such a route back: its provider has to act, and the gateway cannot tell when. So the answer names no time, in its
- * text or in a `retry-after`, where `noProvider` says a minute; the model lists leave the model out meanwhile
- * (catalog.ts `listedIn`). Nothing of the provider or of what keeps it out is said.
+ * 503 `no_available_provider` for a model whose unexpired serving routes on the API called are all past a positive
+ * release traffic window (snapshot.ts `takesTraffic`: a relay stack still on an older release past its traffic window).
+ * No check of Gray's brings such a route back: its provider has to upgrade, and the gateway cannot tell when. So the
+ * answer names no time, in its text or in a `retry-after`, where `noProvider` says a minute; the model lists leave the
+ * model out meanwhile (catalog.ts `listedIn`). Nothing of the provider or of what keeps it out is said.
  */
 export function noProviderUndated(model: string, atLane: boolean): ApiError {
   const lane = atLane ? " This model is also served at Gray's confidential VM address; the console shows it." : "";
@@ -156,9 +156,15 @@ export function unrouted(snapshot: GatewaySnapshot, request: CanonicalRequest, p
   const atLane = laneModel(snapshot, model, protocol, true, nowMs);
   const routes = snapshot.routes.filter((r) => r.model === model);
   const unexpired = routes.filter((r) => routeServes(r.expiresAt, nowMs));
+  // Stack routes published with `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` (0) are names-only placeholders: excluded from
+  // `serving` / `servingUnexpired` so statically uncovered models (also absent from `snapshot.mapped`) fall through to
+  // 404 or 400 `wrong_api_for_model`, while temporarily unservable models (cooling accounts or decline-suppressed, kept
+  // in `snapshot.mapped`) still hit the `mapped` check below and answer 503 with `Retry-After`.
+  const serving = routes.filter((r) => r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS);
+  const servingUnexpired = serving.filter((r) => routeServes(r.expiresAt, nowMs));
   // Live: the routes that may get traffic. One past its traffic limit proves nothing and names no path: no request
   // reaches it (routes.ts `releaseOutdated`).
-  const live = unexpired.filter((r) => takesTraffic(r, nowMs));
+  const live = servingUnexpired.filter((r) => takesTraffic(r, nowMs));
   // The upstream protocols that could serve a request through `protocol`: itself, and the translation
   // targets the rules allow for the model (the operator's, or the confidential entry's own).
   const targets: Protocol[] = [protocol, ...(policy?.upstreams(model, protocol) ?? [])];
@@ -183,12 +189,12 @@ export function unrouted(snapshot: GatewaySnapshot, request: CanonicalRequest, p
     if (preference !== undefined && here.some((r) => awaitsMode(preference, r)) && !unexpired.some((r) => reaches(r) && tierAdmitted(preference, r))) return modeRequired(model);
     return noProvider(model, atLane);
   }
-  // Its routes here have not expired, and every one is past its traffic limit: a pause with no time to name.
-  if (unexpired.some((r) => targets.includes(r.protocol))) return noProviderUndated(model, atLane);
+  // Its serving routes here have not expired, and every one is past its release traffic window: a pause with no time to name.
+  if (servingUnexpired.some(reaches)) return noProviderUndated(model, atLane);
   // A provider maps the model on this API (or on a translation target), but its route is not verified
-  // now: a pause, not a wrong API (`GatewaySnapshot.mapped`). A snapshot without the pairs says it by its routes.
+  // now: a pause, not a wrong API (`GatewaySnapshot.mapped`). A snapshot without the pairs says it by its serving routes.
   const mapped = snapshot.mapped;
-  const mappedHere = mapped !== undefined ? mapped.some((m) => m.model === model && targets.includes(m.protocol)) : routes.some((r) => r.protocol === protocol);
+  const mappedHere = mapped !== undefined ? mapped.some((m) => m.model === model && targets.includes(m.protocol)) : serving.some((r) => r.protocol === protocol);
   if (mappedHere) return noProvider(model, atLane);
   const served = new Set(live.map((r) => r.protocol));
   const paths: string[] = [];
@@ -202,7 +208,7 @@ export function unrouted(snapshot: GatewaySnapshot, request: CanonicalRequest, p
       .withMeta("paths", paths)
       .withHelp(null);
   }
-  if (routes.length > 0 || (mapped?.some((m) => m.model === model) ?? false)) return noProvider(model, atLane);
+  if (serving.length > 0 || (mapped?.some((m) => m.model === model) ?? false)) return noProvider(model, atLane);
   // A model only Gray's confidential VM serves, on this API there: not one it serves only on another API, which it does
   // not translate.
   if (atLane) return new ApiError(404, "model_at_lane");

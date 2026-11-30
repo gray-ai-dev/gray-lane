@@ -101,12 +101,17 @@ export async function closeRate(run: RecordRun, response: Response): Promise<Res
     flushRecord(run);
     return response;
   }
-  // The key's minute answers instead: the refusal that waited is not the answer (its body was hashed for the lane's
-  // receipt when it was rendered, so the lane hashes the answer's again from the start, as a later model's does).
+  // The key's minute or live revocation answers instead: the refusal that waited is not the answer (its body was hashed
+  // for the lane's receipt when it was rendered, so the lane hashes the answer's again from the start, as a later model's does).
   run.log.pendingRecord = null;
   run.answer.pendingErrorBody = null;
   run.log.deferRecord = false;
   if (run.lane !== null) restartLaneResponse(run);
+  if (over.code === "api_key_revoked") {
+    run.caller.authResult = "revoked";
+    run.caller.refusedKey = key;
+    return refuse(run, over, "auth");
+  }
   return refuse(run, over, "key_rate");
 }
 

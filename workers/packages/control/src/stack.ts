@@ -162,6 +162,41 @@ export const stackWindowSchema = z
   .strict();
 export type StackWindow = z.infer<typeof stackWindowSchema>;
 
+/** An account's limit windows (`[]` clears them). */
+export const stackWindowsSchema = z.array(stackWindowSchema);
+
+/** Default concurrency for an adopted API-key account when the source states none. */
+export const ADOPTED_API_KEY_CONCURRENCY = 10;
+/** Default concurrency for an adopted signed-in ChatGPT Codex account when the source states none. */
+export const ADOPTED_CHATGPT_CODEX_CONCURRENCY = 2;
+/** Default concurrency for an adopted signed-in account (Anthropic and other non-API-key vendors) when the source states none. */
+export const ADOPTED_SIGN_IN_CONCURRENCY = 3;
+
+/** Default request-rate windows for an adopted signed-in account (Anthropic and other non-API-key vendors). */
+export const ADOPTED_SIGN_IN_WINDOWS: readonly StackWindow[] = Object.freeze([
+  Object.freeze({ seconds: 60, max_requests: 10, max_tokens: 0 }),
+  Object.freeze({ seconds: 3600, max_requests: 150, max_tokens: 0 }),
+]);
+
+/** Default request-rate windows for an adopted signed-in ChatGPT Codex account. */
+export const ADOPTED_CHATGPT_CODEX_WINDOWS: readonly StackWindow[] = Object.freeze([
+  Object.freeze({ seconds: 60, max_requests: 5, max_tokens: 0 }),
+  Object.freeze({ seconds: 3600, max_requests: 60, max_tokens: 0 }),
+]);
+
+/** Default concurrency for a source account adopted without a stated `max_concurrency`, by vendor and credential type. */
+export function adoptedConcurrency(vendor: StackVendor, credentialType: string | null): number {
+  if (credentialType === "api_key") return ADOPTED_API_KEY_CONCURRENCY;
+  return vendor === "chatgpt_codex" ? ADOPTED_CHATGPT_CODEX_CONCURRENCY : ADOPTED_SIGN_IN_CONCURRENCY;
+}
+
+/** Default limit windows for a source account adopted from gray-assistant, by vendor and credential type. */
+export function adoptedWindows(vendor: StackVendor, credentialType: string | null): StackWindow[] {
+  if (credentialType === "api_key") return [];
+  const defaults = vendor === "chatgpt_codex" ? ADOPTED_CHATGPT_CODEX_WINDOWS : ADOPTED_SIGN_IN_WINDOWS;
+  return defaults.map((w) => ({ ...w }));
+}
+
 /** An identity profile's name (`.../identity-profiles/{name}`): lower-case letters, digits, `_` and `-`, a letter or digit first, at most 64. */
 export const STACK_IDENTITY_PROFILE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const STACK_IDENTITY_PROFILE_RULE = "An identity profile's name is 1 to 64 of a-z, 0-9, _ and -, starting with a letter or a digit.";
@@ -180,7 +215,7 @@ export const stackAccountInputSchema = z
     models: z.array(z.string()).default([]),
     weight: z.number().int().min(1).max(U32).default(1),
     max_concurrency: z.number().int().min(1).max(U32),
-    windows: z.array(stackWindowSchema).default([]),
+    windows: stackWindowsSchema.default([]),
     status: z.enum(STACK_ACCOUNT_STATUSES).default("active"),
     proxy_id: z.string().nullable().default(null),
     /** The sealed credential version the entry waits for; 0 takes any. */
@@ -236,9 +271,9 @@ export const stackAccountsGroupSchema = z
 export type StackAccountsGroup = z.infer<typeof stackAccountsGroupSchema>;
 
 /**
- * A batch's settings (`PATCH .../accounts` body): every listed account takes each of `models`, `weight` and
- * `max_concurrency` the body names, at least one, in the account PUT's ranges; a member it does not name stays as each
- * account has it.
+ * A batch's settings (`PATCH .../accounts` body): every listed account takes each of `models`, `weight`,
+ * `max_concurrency` and `windows` the body names, at least one, in the account PUT's ranges; a member it does not name
+ * stays as each account has it.
  */
 export const stackAccountsSettingsSchema = z
   .object({
@@ -246,9 +281,12 @@ export const stackAccountsSettingsSchema = z
     models: z.array(z.string()).optional(),
     weight: z.number().int().min(1).max(U32).optional(),
     max_concurrency: z.number().int().min(1).max(U32).optional(),
+    windows: stackWindowsSchema.optional(),
   })
   .strict()
-  .refine((b) => b.models !== undefined || b.weight !== undefined || b.max_concurrency !== undefined, { message: "a settings batch names models, weight or max_concurrency" });
+  .refine((b) => b.models !== undefined || b.weight !== undefined || b.max_concurrency !== undefined || b.windows !== undefined, {
+    message: "a settings batch names models, weight, max_concurrency or windows",
+  });
 export type StackAccountsSettings = z.infer<typeof stackAccountsSettingsSchema>;
 
 /** A proxy (`PUT .../proxies/{id}` body); its user name and password are sealed, never sent here. */
@@ -321,9 +359,10 @@ export function checkedStackGroup(name: string): string {
   return group;
 }
 
-/** A settings batch's own rules: its `models` as an account's. */
+/** A settings batch's own rules: its `models` and `windows` as an account's. */
 export function checkStackAccountsSettings(input: StackAccountsSettings): void {
   if (input.models !== undefined && (!input.models.every(validModelId) || !distinct(input.models))) refuse(STACK_MODELS_RULE);
+  if (input.windows !== undefined && !distinct(input.windows.map((w) => w.seconds))) refuse(STACK_WINDOWS_RULE);
 }
 
 /** A proxy's own rules: the egress sidecar's host rule (@gray/relay-connector `isValidEgressHost`). */

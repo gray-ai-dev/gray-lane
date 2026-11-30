@@ -3,10 +3,10 @@ import { VIDEO_JOB_ID_PATTERN, videoJobClosed, type LaneVideoJob } from "@gray/l
 import { type ContentLimits, streamMedia } from "@gray/media";
 import { newRequestId } from "@gray/ledger-keys";
 import { workspaceHome } from "../account.ts";
-import { hasQueryCredentials, keyHash, presentedKey } from "../auth.ts";
+import { hasQueryCredentials } from "../auth.ts";
+import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { originsOf } from "../hosts.ts";
 import type { GatewayDeps } from "../inference/types.ts";
-import { checkStaleKey, lookUpKey, type KeyLookup } from "../key-lookup.ts";
 import { countLiveKeyRate } from "../key-rate.ts";
 import { Outbound } from "../outbound.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
@@ -179,23 +179,33 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
   const { deps, request, route } = o;
   const { cfg, clock } = deps;
   const url = new URL(request.url);
-  // Query credentials leak through URL logs (`preflight`).
+  // Query credentials leak through URL logs (`preflight`): refuse before store-availability 404.
   if (hasQueryCredentials(url)) throw new ApiError(400, "query_credentials_unsupported");
+  const io = videoJobIo(deps, deps.lane);
+  if (io === null) throw new ApiError(404, "unsupported_protocol");
+
+  // 1. Canonical customer edge authentication (query creds, presented key, snapshot, keyRefusal,
+  // and bounded `root_verified` checkStaleKey when the snapshot is stale), then variant check and job lookup.
+  const outbound = new Outbound();
+  const auth = await authenticateCustomerEdge({
+    url,
+    headers: request.headers,
+    cfg,
+    snapshots: deps.snapshots,
+    source: deps.source,
+    background: (p) => o.ctx.waitUntil(p),
+    outbound,
+    clock,
+    stalePolicy: { kind: "root_verified", keyRevoked: deps.keyRevoked, timeoutMs: cfg.internalCallTimeoutMs, event: "video_key_check_failed" },
+    lane: true,
+  });
+  if (auth.kind === "refused") throw auth.error;
   let variant: string | null = null;
   if (route.kind === "content") {
     for (const [name, value] of url.searchParams) if (name === "variant") variant = value;
     if (variant !== null && variant !== "video" && variant !== "thumbnail" && variant !== "spritesheet") throw new ApiError(400, "invalid_variant");
   }
-  const io = videoJobIo(deps, deps.lane);
-  if (io === null) throw new ApiError(404, "unsupported_protocol");
-
-  // 1. The key (including live revocation check when the snapshot is stale), then the job's record.
-  const outbound = new Outbound();
-  const lookup: KeyLookup = { cfg, snapshots: deps.snapshots, source: deps.source, background: (p) => o.ctx.waitUntil(p), outbound, lane: true };
-  const read = await lookUpKey(request.headers, lookup, false);
-  if (deps.keyRevoked !== undefined) await checkStaleKey(read, deps.keyRevoked, lookup, "video_key_check_failed");
-  const key = read.key!;
-  const snapshot = read.snapshot!;
+  const { key, snapshot, tokenHash: owner } = auth;
   let job: LaneVideoJob | null;
   try {
     job = await io.store.get(route.id);
@@ -220,8 +230,6 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
     lane: true,
   });
   if (over !== null) throw over;
-  const presented = presentedKey(request.headers);
-  const owner = presented instanceof ApiError ? "" : await keyHash(presented.token);
   return route.kind === "get" ? retrieve(io, run, snapshot, job, owner, request.headers) : content(o, io, run, snapshot, job, owner, variant);
 }
 
@@ -257,6 +265,11 @@ async function content(o: EntryVideoRequest, io: VideoJobIo, run: VideoRouteRun,
   if (!videoJobTerminal(job)) throw new ApiError(409, "video_not_ready");
   // The bytes go out only once the hold is decided: a settlement that could not finish within this request is asked again.
   if (!videoJobClosed(job)) throw storeUnavailable();
+  // Deliver content for settled, free (usage_missing), and released+invalid_usage (provider standard clause 13.9 / p.254);
+  // refuse when the hold lapsed/ended externally or settlement was rejected.
+  if (job.billing === "external" || (job.billing === "released" && job.billingReason !== "invalid_usage")) {
+    throw new ApiError(409, "billing_finalize_failed");
+  }
   const route = videoJobRoute(snapshot, job);
   const target = route === undefined ? undefined : videoJobUrl(route, job, true);
   if (route === undefined || target === undefined) throw sourceUnavailable();

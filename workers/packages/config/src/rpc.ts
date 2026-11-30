@@ -82,7 +82,7 @@ export const RPC_SURFACES = {
     target: "RoundDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "handGrantToMinter", "runDue", "mintCaps"],
+    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps"],
   },
   endpointRoot: {
     callee: "gateway",
@@ -107,7 +107,7 @@ export const RPC_SURFACES = {
   publicSetup: { callee: "console", target: "PublicSetup", kind: "entrypoint", callers: ["gateway"], calls: ["fetch", "keyStatus"] },
   consoleBackground: { callee: "console", target: "ConsoleBackground", kind: "entrypoint", callers: ["jobs"], calls: ["refreshReconciliationCases"] },
   laneStackConfig: { callee: "console", target: "LaneStackConfig", kind: "entrypoint", callers: ["lane-bridge"], calls: ["bridgeKeys", "stackConfig", "proxyChecks", "stackRules", "stackReport", "stackTests", "debugShares", "vaultGet", "vaultPut", "vaultShareNonce", "vaultShare", "stackInstance", "entryRole"] },
-  laneStackSignals: { callee: "console", target: "LaneStackSignals", kind: "entrypoint", callers: ["lane-watch"], calls: ["releaseList"] },
+  laneStackSignals: { callee: "console", target: "LaneStackSignals", kind: "entrypoint", callers: ["lane-watch"], calls: ["releaseList", "runningRelays", "peerConnectivity"] },
   // `endpoint.credential` (docs/design/lane-provider-routes.md section 3.2): a provider endpoint's key sealed to a lane
   // entry's one-time key, an entrypoint of its own so the binding that reads relay stacks' configuration reaches no key.
   laneEndpointCredentials: { callee: "console", target: "LaneEndpointCredentials", kind: "entrypoint", callers: ["lane-bridge"], calls: ["endpointCredential"] },
@@ -122,10 +122,19 @@ export type RpcSurfaceId = keyof typeof RPC_SURFACES;
  * from workers/) that shows its callers' answer when an older callee lacks it. test/rpc.test.ts finds the test.
  */
 export const ADDED_CALLS: Readonly<Record<string, string>> = {
+  // gray-lane-watch reads running stack relays and reports 30-minute peer disconnects through LaneStackSignals:
+  // a gray-console from before these methods throws, and the watcher logs lane_watch_relays_failed /
+  // lane_watch_peer_notice_failed while keeping its own health and list checks running.
+  "laneStackSignals.runningRelays": "lane-watch/test/workerd/watch.test.ts > a gray-console of a release before runningRelays and peerConnectivity: warns and keeps its own lines",
+  "laneStackSignals.peerConnectivity": "lane-watch/test/workerd/watch.test.ts > a gray-console of a release before runningRelays and peerConnectivity: warns and keeps its own lines",
   // An operator's credit of a held deposit (gray-console POST /api/v1/ops/deposits/{id}/resolve) reads GrayCredit's caps
   // through the jobs' `chain` object first: a gray-jobs of a release before `mintCaps` throws, and the console answers
   // 503 mint_caps_unavailable and changes nothing.
   "round.mintCaps": "console/test/workerd/ops-deposits.test.ts > a gray-jobs of a release before mintCaps: 503 mint_caps_unavailable",
+  // An operator's retry of a rejected grant (gray-console POST /api/v1/ops/ledger/grants/{id}/attach-funding with its
+  // funding recorded) is done whole by the jobs' `grants` object: a gray-jobs of a release before `retryGrantMint`
+  // throws, and the console answers 503 credit_unavailable and changes nothing.
+  "round.retryGrantMint": "console/test/workerd/ops-actions.test.ts > a gray-jobs of a release before retryGrantMint: 503 credit_unavailable, the grant stays rejected",
   // An operator's read of a workspace's account root (gray-console GET /api/v1/ops/credit/roots/{workspace}): a
   // gray-credit-api of a release before `opsView` throws, and the console answers 503 credit_unavailable.
   "accountRoot.opsView": "console/test/workerd/ops-credit-roots.test.ts > a root of a release before opsView answers that it has no such method: 503 credit_unavailable",

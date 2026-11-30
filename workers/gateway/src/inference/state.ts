@@ -35,7 +35,6 @@ import type { RewriteDecisions } from "../lane/plan.ts";
 import type { ExpandZeroRetentionResult, SealedItemState, SealedResponseState } from "../lane/responses-continuation.ts";
 import type { LaneAttempt, LaneDeps, LanePolicyOutcome, LaneReceiptDraft } from "../lane/types.ts";
 import type { StackEventDigester } from "@gray/lane";
-import type { StackRelayConfig } from "../lane/stack-config.ts";
 import type { PeerHopBody } from "../lane/claude-code-user-id.ts";
 import type { LanePeerCall } from "../lane/peer-model.ts";
 import type { LanePolicyAnswer, GenerationProtocol, GatewayDeps, Attempt, StackPassthrough, Io } from "./types.ts";
@@ -622,11 +621,6 @@ export interface StackPeerState {
   readonly peerHopEvents: Map<LanePeerCall, readonly JsonObject[]>;
 /** Zero-retention continuation expansion recorded per peer hop call, if any. */
   readonly lanePeerExpansions: Map<LanePeerCall, ExpandZeroRetentionResult | null>;
-/**
- * The stack relay's config, read once per request (C2-config's rule: one value is one served
- * version, so a request never mixes two versions' routes, appends or token); undefined until read.
- */
-  stackConfigRead: StackRelayConfig | null | undefined;
 /** An entry's attempts over the peer hop, in order: the outer receipt's (docs/confidential-lane-stack-routing.md section 4.8). */
   readonly peerCalls: LanePeerCall[];
 /** The entry's request id on the hop (the envelopes' `rid`): one per request, made with its first peer attempt. */
@@ -937,7 +931,6 @@ export function newStackPeerState(): StackPeerState {
     peerHops: new Map<string, PeerHopBody & { readonly base: Uint8Array }>(),
     peerHopEvents: new Map<LanePeerCall, readonly JsonObject[]>(),
     lanePeerExpansions: new Map<LanePeerCall, ExpandZeroRetentionResult | null>(),
-    stackConfigRead: undefined,
     peerCalls: [],
     peerRid: null,
     stackClient: null,

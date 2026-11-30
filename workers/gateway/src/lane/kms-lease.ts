@@ -37,27 +37,43 @@ export const KMS_LEASE_PATH = "/v1/lane/kms-lease";
 export const KMS_LEASE_BINDING = "LANE_KMS_LEASE";
 export const KMS_LEASE_REQUIRED = "required";
 /**
- * The header egress takes the lease's end in, with every account table and own-call set (deploy/tee/egress
- * stack_lease.go): Unix milliseconds, 0 while the lease does not serve. Past it egress uses none of the relay's
- * accounts, whether or not another push comes (review 11-09).
+ * The headers egress takes the lease bound in, with every account table and own-call set (deploy/tee/egress
+ * stack_lease.go): `LEASE_UNTIL_HEADER` carries Unix milliseconds (0 while the lease does not serve) for rolling-deploy
+ * compatibility, and `LEASE_TTL_HEADER` carries remaining milliseconds strictly bounded to `<= push.lease_ttl_ms`
+ * (0 while not serving, expired, or after a backward clock reading) so egress anchors a monotonic Go `time.Now().Add(ttl)`
+ * deadline that a wall-clock step inside workerd can never inflate.
  */
 export const LEASE_UNTIL_HEADER = "x-gray-lease-until";
+export const LEASE_TTL_HEADER = "x-gray-lease-ttl-ms";
 /** A push is a few hundred bytes; anything larger is refused before it is parsed. */
 export const KMS_LEASE_PUSH_MAX_BYTES = 4096;
 
 const msTime = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+// workerd exposes only a wall-based clock (verified on workerd 2026-10-06: performance.timeOrigin === 0 and
+// performance.now() === Date.now()). KmsLeaseGate therefore does NOT rely on workerd for monotonicity: the supervisor
+// (Node process.hrtime.bigint()) is the monotonic authority, and this gate fails closed immediately if now() ever
+// regresses below a previously observed reading while capping forwarded TTL strictly to <= push.lease_ttl_ms.
+const defaultWallNow = (): number => Date.now();
 
-/** The supervisor's push (kms-lease.mjs `kmsLeaseWire`): the lease's state, times in milliseconds of the wall clock. */
+/** The supervisor's push (kms-lease.mjs `kmsLeaseWire`): wall-clock fields plus optional monotonic remaining TTL (`lease_ttl_ms`). */
 export const kmsLeasePushSchema = z
   .object({
     serving: z.boolean(),
     lease_until_ms: msTime,
+    lease_ttl_ms: msTime.optional(),
     last_check_ms: msTime.nullable(),
     last_outcome: z.enum(KMS_LEASE_OUTCOMES).nullable(),
     refused_reason: z.string().min(1).max(KMS_LEASE_REASON_MAX).regex(KMS_LEASE_REASON_PATTERN).nullable(),
   })
   .strict();
 export type KmsLeasePush = z.infer<typeof kmsLeasePushSchema>;
+
+/** Both lease headers forwarded to egress, sampled from one clock reading, plus a stable dedup key. */
+export interface EgressLeaseBound {
+  readonly until: number;
+  readonly ttlMs: number;
+  readonly key: string;
+}
 
 /** A push's text read as its state, or null when it is not one. */
 export function kmsLeasePushOf(text: string): KmsLeasePush | null {
@@ -71,9 +87,32 @@ export function kmsLeasePushOf(text: string): KmsLeasePush | null {
   return parsed.success ? parsed.data : null;
 }
 
+/**
+ * In-isolate gate for the supervisor's KMS lease.
+ *
+ * Because workerd's `Date.now()` and `performance.now()` share the same wall clock (not monotonic), this gate models
+ * explicit fail-closed state rather than pretending workerd has a monotonic clock:
+ * - Every push re-anchors from `push.lease_ttl_ms` (from the supervisor's Node `hrtime` clock), falling back to
+ *   `Math.max(0, push.lease_until_ms - nowMs)` only for legacy pre-TTL pushes.
+ * - Whenever `serving(now)` or `remainingTtlMs(now)` observes `now < lastObservedNow` (backward wall-clock step), the
+ *   gate immediately latches expired (`serving = false`, `ttl = 0`) instead of freezing or extending time.
+ * - `remainingTtlMs(now)` is strictly bounded to `[0, pushTtlMs]`, so forwarded `X-Gray-Lease-TTL-Ms` can never
+ *   inflate Go egress's monotonic deadline.
+ */
 export class KmsLeaseGate {
+  readonly #now: () => number;
   #state: KmsLeasePush | null = null;
   #receivedAt: number | null = null;
+  #anchorNow: number | null = null;
+  #pushTtlMs = 0;
+  #lastObservedNow: number | null = null;
+  #clockRegressed = false;
+  #lastServing = false;
+  #revision = 0;
+
+  constructor(now: () => number = defaultWallNow) {
+    this.#now = now;
+  }
 
   /** The state last pushed, or null before the first push. */
   get state(): KmsLeasePush | null {
@@ -85,40 +124,133 @@ export class KmsLeaseGate {
     return this.#receivedAt;
   }
 
+  #observe(nowMs: number): void {
+    if (this.#lastObservedNow !== null && nowMs < this.#lastObservedNow) {
+      this.#clockRegressed = true;
+    } else if (this.#lastObservedNow === null || nowMs > this.#lastObservedNow) {
+      this.#lastObservedNow = nowMs;
+    }
+  }
+
   /**
-   * Take a push. True when what the gate answers may have changed (serving, the lease end, the outcome or the reason):
-   * the caller then rebuilds what it serves and pushes egress's account sets at once.
+   * Take a push. True when what the gate answers may have changed (serving, an expiry or backward-clock transition,
+   * the lease end, the outcome, the reason, or a TTL renewal): the caller then rebuilds what it serves and pushes
+   * egress's account sets at once.
    */
-  update(push: KmsLeasePush, nowMs: number): boolean {
+  update(push: KmsLeasePush, nowMs = this.#now()): boolean {
     const previous = this.#state;
+    const prevNotifiedServing = this.#lastServing;
+    const prevPushTtlMs = this.#pushTtlMs;
+    const wasServing = this.serving(nowMs);
+    const regressedBeforePush = this.#clockRegressed;
+
+    let pushTtlMs: number;
+    if (!push.serving || push.refused_reason !== null) {
+      pushTtlMs = 0;
+    } else if (push.lease_ttl_ms !== undefined) {
+      // Authoritative remaining TTL from the supervisor's monotonic hrtime clock: re-anchor cleanly at nowMs.
+      pushTtlMs = push.lease_ttl_ms;
+    } else if (regressedBeforePush) {
+      // Legacy push without lease_ttl_ms after a backward wall-clock step: fail closed rather than computing an
+      // inflated (lease_until_ms - nowMs) TTL from the regressed wall clock.
+      pushTtlMs = 0;
+    } else {
+      pushTtlMs = Math.max(0, push.lease_until_ms - nowMs);
+    }
+
     this.#state = push;
     this.#receivedAt = nowMs;
-    return (
+    this.#anchorNow = nowMs;
+    this.#pushTtlMs = pushTtlMs;
+    if (push.lease_ttl_ms !== undefined || !regressedBeforePush) {
+      // Fresh authoritative TTL push (or normal forward legacy push) re-anchors the observation high-water mark.
+      this.#lastObservedNow = nowMs;
+      this.#clockRegressed = false;
+    }
+
+    const isServingNow = this.serving(nowMs);
+    this.#lastServing = isServingNow;
+    const changed =
       previous === null ||
+      wasServing !== isServingNow ||
+      prevNotifiedServing !== isServingNow ||
       previous.serving !== push.serving ||
       previous.lease_until_ms !== push.lease_until_ms ||
       previous.last_outcome !== push.last_outcome ||
-      previous.refused_reason !== push.refused_reason
-    );
+      previous.refused_reason !== push.refused_reason ||
+      (isServingNow && pushTtlMs > prevPushTtlMs);
+    if (changed) this.#revision += 1;
+    return changed;
   }
 
-  /** Whether the relay's accounts may be used at `nowMs` (the rule above). */
-  serving(nowMs: number): boolean {
+  /**
+   * Remaining milliseconds until the anchored TTL elapses at `nowMs`, strictly bounded to `[0, pushTtlMs]`.
+   * Returns 0 when not serving, expired, or if `nowMs` has regressed below a previously observed clock reading.
+   */
+  remainingTtlMs(nowMs = this.#now()): number {
+    this.#observe(nowMs);
     const state = this.#state;
-    return state !== null && state.serving && state.refused_reason === null && nowMs < state.lease_until_ms;
+    if (
+      state === null ||
+      !state.serving ||
+      state.refused_reason !== null ||
+      this.#clockRegressed ||
+      this.#anchorNow === null ||
+      this.#pushTtlMs <= 0
+    ) {
+      return 0;
+    }
+    const elapsed = nowMs - this.#anchorNow;
+    if (elapsed < 0) {
+      this.#clockRegressed = true;
+      return 0;
+    }
+    return Math.max(0, Math.min(this.#pushTtlMs, Math.round(this.#pushTtlMs - elapsed)));
+  }
+
+  /** Whether the relay's accounts may be used at `nowMs` (fail-closed on refusal, expiry, or backward clock step). */
+  serving(nowMs = this.#now()): boolean {
+    this.#observe(nowMs);
+    const state = this.#state;
+    if (
+      state === null ||
+      !state.serving ||
+      state.refused_reason !== null ||
+      this.#clockRegressed ||
+      this.#anchorNow === null ||
+      this.#pushTtlMs <= 0
+    ) {
+      return false;
+    }
+    const elapsed = nowMs - this.#anchorNow;
+    if (elapsed < 0) {
+      this.#clockRegressed = true;
+      return false;
+    }
+    return elapsed < this.#pushTtlMs;
   }
 
   /**
    * The lease's end egress holds the relay's accounts to (`LEASE_UNTIL_HEADER`): the pushed end while the lease serves
    * at `nowMs`, else 0 (already past).
    */
-  servesUntil(nowMs: number): number {
+  servesUntil(nowMs = this.#now()): number {
     const state = this.#state;
     return state !== null && this.serving(nowMs) ? state.lease_until_ms : 0;
   }
 
+  /** Both lease headers for egress (`LEASE_UNTIL_HEADER` + `LEASE_TTL_HEADER`), sampled from one clock reading. */
+  egressBound(nowMs = this.#now()): EgressLeaseBound {
+    const state = this.#state;
+    const ttlMs = this.remainingTtlMs(nowMs);
+    if (state === null || ttlMs <= 0) {
+      return { until: 0, ttlMs: 0, key: `${this.#revision}:0` };
+    }
+    return { until: state.lease_until_ms, ttlMs, key: `${this.#revision}:1` };
+  }
+
   /** The report's `kms_lease` (S42, P2c-2): seconds, closed words, the refusal reason as the supervisor cut it. */
-  report(nowMs: number): StackReportKmsLease {
+  report(nowMs = this.#now()): StackReportKmsLease {
     const state = this.#state;
     if (state === null) return { serving: false, lease_until_s: null, last_check_s: null, last_outcome: null, refused_reason: null };
     return {
@@ -146,7 +278,9 @@ export interface StackCredentialStore {
 export function gatedStackCredentials<T extends StackCredentialStore>(store: T, gate: KmsLeaseGate | null): StackCredentialStore {
   if (gate === null) return store;
   return {
-    stackAccounts: (relayId, nowMs) => (gate.serving(nowMs) ? store.stackAccounts(relayId, nowMs) : []),
+    // Sample the gate's own live clock (never a caller's pre-await nowMs, which can legitimately be older than a
+    // concurrent lease push or later live clock reading and would falsely trip backward-clock detection).
+    stackAccounts: (relayId, nowMs) => (gate.serving() ? store.stackAccounts(relayId, nowMs) : []),
     applyRefreshed: (relayId, accountId, basedOn, credential) => store.applyRefreshed(relayId, accountId, basedOn, credential),
     stackLease: (relayId) => store.stackLease(relayId),
   };
@@ -160,7 +294,7 @@ export function gatedUpstreamAuth(store: LaneCredentialSource, gate: KmsLeaseGat
   if (gate === null) return store;
   return {
     upstreamAuth: (accountId, nowMs, relayId) => {
-      if (!gate.serving(nowMs)) throw new RelayConnectorError("bundle_expired");
+      if (!gate.serving()) throw new RelayConnectorError("bundle_expired");
       return store.upstreamAuth(accountId, nowMs, relayId);
     },
   };
@@ -169,10 +303,10 @@ export function gatedUpstreamAuth(store: LaneCredentialSource, gate: KmsLeaseGat
 /**
  * The relay config the request path plans on (`StackRelayConfigProvider.current`), behind the gate: null while the lease
  * does not serve, so a request (the entry's peer hop or a direct one) is `config_unready` and dials nothing. Checked on
- * every request, on the request's own clock: a refusal or a lease end stops new vendor calls at once, whatever the
- * refresh that empties egress's table is still waiting for (the bridge). The service's own refresh still runs.
+ * every request, on the gate's live clock: a refusal, expiry, or backward clock step stops new vendor calls at once,
+ * whatever the refresh that empties egress's table is still waiting for (the bridge). The service's own refresh still runs.
  */
-export function gatedStackConfig(provider: StackRelayConfigProvider, gate: KmsLeaseGate | null, now: () => number): StackRelayConfigProvider {
+export function gatedStackConfig(provider: StackRelayConfigProvider, gate: KmsLeaseGate | null, _now?: () => number): StackRelayConfigProvider {
   if (gate === null) return provider;
   const violation = provider.violation;
   return {
@@ -181,7 +315,7 @@ export function gatedStackConfig(provider: StackRelayConfigProvider, gate: KmsLe
     relayImage: provider.relayImage ?? null,
     current: (ctx) => {
       const config = provider.current(ctx);
-      return gate.serving(now()) ? config : null;
+      return gate.serving() ? config : null;
     },
     ...(violation === undefined ? {} : { violation: (found, requestId, ctx) => violation.call(provider, found, requestId, ctx) }),
   };

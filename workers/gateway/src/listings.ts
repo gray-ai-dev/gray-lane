@@ -3,11 +3,12 @@ import { ApiError, shapeOf } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
 import { newRequestId } from "@gray/ledger-keys";
 import { within } from "@gray/snapshot";
+import { expiredKeyRefusal } from "./auth.ts";
 import { geminiModelValue, listedIn, openaiModelValue, reachable, suggest, type CatalogJson } from "./catalog.ts";
+import { authenticateCustomerEdge, authenticateOptionalCustomerEdge } from "./customer-edge-auth.ts";
 import type { GatewayEnv } from "./env.ts";
 import { originsOf } from "./hosts.ts";
-import { hasQueryCredentials } from "./auth.ts";
-import { checkStaleKey, lookUpKey, type KeyLookup, type KeyRevocationCheck } from "./key-lookup.ts";
+import type { KeyRevocationCheck } from "./key-lookup.ts";
 import { Outbound } from "./outbound.ts";
 import type { GatewaySnapshot, SnapshotCache, SnapshotSource } from "./snapshot.ts";
 import { viaEntryOf } from "./entry-forward.ts";
@@ -72,13 +73,18 @@ export interface KeyStatusInput {
   readonly limitPeriod: string | null;
 }
 
-/** The status's JSON text (`{"data": ...}`), or why it could not be read. */
-export type KeyStatusAnswer = { readonly ok: true; readonly body: string } | { readonly ok: false; readonly reason: string };
+/** Live key refusal reported by `keyStatus` when Postgres marks a key unusable before the snapshot rebuilds. */
+export type KeyStatusRefusal = "revoked" | "disabled" | "expired";
+
+/** The status's JSON text (`{"data": ...}`), or why it could not be read (a live key refusal, or an availability failure). */
+export type KeyStatusAnswer =
+  | { readonly ok: true; readonly body: string }
+  | { readonly ok: false; readonly reason: string; readonly refusal?: KeyStatusRefusal; readonly expiredAt?: number };
 
 export interface CatalogDeps {
   /** Whether this entry serves `GET /v1/key` (true on the main gateway, false on the confidential entry). */
   readonly serveKeyStatus: boolean;
-  /** The main gateway's bindings, for `/v1/key`'s console call; null on the lane, which serves only the listings. */
+  /** The main gateway's bindings, for `/v1/key`'s rate limit and console call; null on the lane, which serves only the listings. */
   readonly env: GatewayEnv | null;
   /** Real-time revocation check when the snapshot is stale (`checkStaleKey`). */
   readonly keyRevoked: KeyRevocationCheck;
@@ -93,48 +99,115 @@ export interface CatalogDeps {
   readonly lane?: boolean;
 }
 
+/** Per-key `GET /v1/key` limit enforced by `KEY_STATUS_LIMIT` (wrangler.jsonc: 30 requests per 60 s per key id). */
+export const KEY_STATUS_RATE_LIMIT = 30;
+export const KEY_STATUS_RATE_PERIOD_SECONDS = 60n;
+
+/** `GET /v1/key`'s refusal when `KEY_STATUS_LIMIT` rejects: 429 `key_rate_limit` with `retry-after`. */
+function statusRateLimited(): ApiError {
+  return new ApiError(429, "key_rate_limit")
+    .withMessage("Too many key status requests for this API key. Retry after the time in `retry-after`.")
+    .withHelp(null)
+    .withMeta("limit_source", "key_status_rate_limit")
+    .withMeta("remedy_hint", "Wait for retry-after before checking key status again.")
+    .withRetryAfter(KEY_STATUS_RATE_PERIOD_SECONDS)
+    .withHeader("x-ratelimit-limit", String(KEY_STATUS_RATE_LIMIT))
+    .withHeader("x-ratelimit-remaining", "0");
+}
+
 /** `key_status`'s refusal when the key's record, use or balance cannot be read. */
 function statusUnavailable(): ApiError {
   return new ApiError(503, "billing_admission_unavailable").withMessage("Gray could not read this key's usage right now. Retry in a moment.").withRetryAfter(5n);
+}
+
+/** Maps a live Postgres key refusal from `CONSOLE.keyStatus` onto the gateway's standard 401 error; null for availability failures or older console builds. */
+function keyStatusRefusal(answer: Extract<KeyStatusAnswer, { readonly ok: false }>, nowSeconds: number): ApiError | null {
+  switch (answer.refusal) {
+    case "revoked":
+      return new ApiError(401, "api_key_revoked");
+    case "disabled":
+      return new ApiError(401, "api_key_disabled");
+    case "expired":
+      return expiredKeyRefusal(answer.expiredAt ?? nowSeconds);
+    default:
+      return null;
+  }
 }
 
 /** Serves `route` (`path` is the request's, its client's base URL taken off) as the request `requestId` (its record's, public-record.ts). */
 export async function serveCatalog(request: Request, route: CatalogRoute, path: string, d: CatalogDeps, requestId: string = newRequestId(Date.now())): Promise<Response> {
   const url = new URL(request.url);
   const head = request.method === "HEAD";
-  const lookup: KeyLookup = { cfg: d.cfg, snapshots: d.snapshots, source: d.source, background: d.background, outbound: new Outbound(), ...(d.lane === true ? { lane: true } : {}) };
+  const outbound = new Outbound();
+  const baseAuth = {
+    url,
+    headers: request.headers,
+    cfg: d.cfg,
+    snapshots: d.snapshots,
+    source: d.source,
+    background: d.background,
+    outbound,
+    clock: Date.now,
+    ...(d.lane === true ? { lane: true } : {}),
+  };
   try {
-    if (hasQueryCredentials(url)) throw new ApiError(400, "query_credentials_unsupported");
     switch (route.kind) {
       case "models":
       case "model": {
-        const looked = await lookUpKey(request.headers, lookup, true);
-        await checkStaleKey(looked, d.keyRevoked, lookup, "catalog_key_check_failed");
-        return listing(route, looked.snapshot, looked.key?.models ?? null, d.cfg, requestId, head, rulesFor(d, request), url);
+        const auth = await authenticateOptionalCustomerEdge({
+          ...baseAuth,
+          stalePolicy: { kind: "root_verified", keyRevoked: d.keyRevoked, timeoutMs: d.cfg.internalCallTimeoutMs, event: "catalog_key_check_failed" },
+        });
+        if (auth.kind === "refused") throw auth.error;
+        const models = auth.kind === "authorized" ? auth.key.models : null;
+        return listing(route, auth.snapshot, models, d.cfg, requestId, head, rulesFor(d, request), url);
       }
       case "gemini_models":
       case "gemini_model": {
-        const looked = await lookUpKey(request.headers, lookup, true);
-        await checkStaleKey(looked, d.keyRevoked, lookup, "catalog_key_check_failed");
-        return geminiListing(route, looked.snapshot, looked.key?.models ?? null, d.cfg, requestId, head, rulesFor(d, request));
+        const auth = await authenticateOptionalCustomerEdge({
+          ...baseAuth,
+          stalePolicy: { kind: "root_verified", keyRevoked: d.keyRevoked, timeoutMs: d.cfg.internalCallTimeoutMs, event: "catalog_key_check_failed" },
+        });
+        if (auth.kind === "refused") throw auth.error;
+        const models = auth.kind === "authorized" ? auth.key.models : null;
+        return geminiListing(route, auth.snapshot, models, d.cfg, requestId, head, rulesFor(d, request));
       }
       case "key": {
         // The lane serves no key status (its entry routes only the listings here).
         if (!d.serveKeyStatus || d.env === null) throw new ApiError(404, "unsupported_protocol");
         const env = d.env;
-        const looked = await lookUpKey(request.headers, lookup, false);
-        await checkStaleKey(looked, d.keyRevoked, lookup, "key_status_key_check_failed");
-        const key = looked.key!;
+        // Fixed per-key status read cap (30 / 60 s per key id) runs in `beforeStaleCheck`, AFTER snapshot
+        // authentication and BEFORE any stale `AccountRootDO` call or `CONSOLE.keyStatus` Postgres query,
+        // bounding both live Postgres and `AccountRootDO` reads without spending the key's model inference RPM.
+        const auth = await authenticateCustomerEdge({
+          ...baseAuth,
+          stalePolicy: { kind: "root_verified", keyRevoked: d.keyRevoked, timeoutMs: d.cfg.internalCallTimeoutMs, event: "key_status_key_check_failed" },
+          beforeStaleCheck: async (key) => {
+            if (env.KEY_STATUS_LIMIT === undefined) return null;
+            let allowed: boolean;
+            try {
+              allowed = (await outbound.run(() => env.KEY_STATUS_LIMIT!.limit({ key: key.keyId }))).success;
+            } catch (error) {
+              console.warn(JSON.stringify({ level: "warn", event: "key_status_rate_limit_failed", key: key.keyId, message: error instanceof Error ? error.message : String(error) }));
+              return statusUnavailable();
+            }
+            return allowed ? null : statusRateLimited();
+          },
+        });
+        if (auth.kind === "refused") throw auth.error;
+        const key = auth.key;
         let answer: KeyStatusAnswer;
         try {
           const console_ = env.CONSOLE as unknown as KeyStatusRpc;
-          answer = await lookup.outbound.run(() =>
+          answer = await outbound.run(() =>
             within(console_.keyStatus({ keyId: key.keyId, workspaceId: key.workspaceId, limitMicrousd: key.limitMicrousd, limitPeriod: key.limitPeriod }), d.cfg.internalCallTimeoutMs, "the key status"),
           );
         } catch (error) {
           answer = { ok: false, reason: error instanceof Error ? error.message : String(error) };
         }
         if (!answer.ok) {
+          const refused = keyStatusRefusal(answer, Math.floor(Date.now() / 1000));
+          if (refused !== null) throw refused;
           console.warn(JSON.stringify({ level: "warn", event: "key_status_unavailable", key: key.keyId, reason: answer.reason }));
           throw statusUnavailable();
         }

@@ -76,6 +76,15 @@ export interface ScanOptions {
   readonly spillBytes?: number;
 }
 
+/**
+ * Receives the unescaped UTF-8 bytes of a string value as the scan reads them, in O(1) memory,
+ * even when the string is kept only as a prefix or spills past `spillBytes`. Must not throw.
+ */
+export interface ScanStringSink {
+  writeByte(byte: number): void;
+  writeBytes(buf: Uint8Array, start: number, end: number): void;
+}
+
 /** What a scan hands on, token by token, in document order. Offsets are bytes from the start of the text. */
 export interface ScanListener {
   /** `{` (`array` false) or `[` at `offset`. */
@@ -99,6 +108,11 @@ export interface ScanListener {
    * answer's text so, within a bound of its own (`AnswerProjectionOptions.wholeText`).
    */
   wholeStringBytes?(): number;
+  /**
+   * Called at the opening quote of a string value (never of a key): an optional streaming sink that
+   * observes every unescaped UTF-8 byte of the string through its closing quote.
+   */
+  stringSink?(): ScanStringSink | null;
   /**
    * A string value runs past the end of a chunk: heard once per string, at the end of the first
    * chunk it does not end in, before `releasable` is asked; `offset` is its opening quote. Its bytes
@@ -181,6 +195,13 @@ class GuardedListener implements ScanListener {
       throw new ListenerFailure(error);
     }
   }
+  stringSink(): ScanStringSink | null {
+    try {
+      return this.inner.stringSink?.() ?? null;
+    } catch (error) {
+      throw new ListenerFailure(error);
+    }
+  }
   stringRuns(offset: number): void {
     try {
       this.inner.stringRuns?.(offset);
@@ -248,18 +269,25 @@ class ScanStrings implements StringBuilder {
   /** What the string about to open is: a key, a value kept whole, its prefix, or a value kept whole up to that many bytes. */
   private readonly decide: () => "key" | "whole" | "prefix" | number;
   private readonly spill: number;
+  private readonly sinkFor: (() => ScanStringSink | null) | undefined;
+  private sink: ScanStringSink | null = null;
   /** The open string may spill: a value string kept whole (a key never does: the duplicate check compares keys whole). */
   private spills = false;
   /** The bytes the open string may hold whole before it spills: `spill`, or less where `decide` gave less. */
   private limit = Number.POSITIVE_INFINITY;
   private readonly decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-  constructor(decide: () => boolean | "key" | "whole" | "prefix" | number, spill = Number.POSITIVE_INFINITY) {
+  constructor(
+    decide: () => boolean | "key" | "whole" | "prefix" | number,
+    spill = Number.POSITIVE_INFINITY,
+    sink?: () => ScanStringSink | null,
+  ) {
     this.decide = () => {
       const d = decide();
       return d === true ? "whole" : d === false ? "prefix" : d;
     };
     this.spill = spill;
+    this.sinkFor = sink;
   }
 
   reset(): void {
@@ -275,6 +303,12 @@ class ScanStrings implements StringBuilder {
     this.whole = d !== "prefix";
     this.spills = d === "whole" || typeof d === "number";
     this.limit = typeof d === "number" ? Math.min(d, this.spill) : this.spill;
+    this.sink = d === "key" ? null : (this.sinkFor?.() ?? null);
+  }
+
+  close(): void {
+    this.open = false;
+    this.sink = null;
   }
 
   /**
@@ -306,6 +340,7 @@ class ScanStrings implements StringBuilder {
   }
 
   appendChar(char: number): void {
+    if (this.sink !== null) this.sink.writeByte(char);
     this.spillIfPast(1);
     this.byteLength += 1;
     if (this.whole) {
@@ -319,6 +354,7 @@ class ScanStrings implements StringBuilder {
   }
 
   appendBuf(buf: Uint8Array, start = 0, end: number = buf.length): void {
+    if (this.sink !== null) this.sink.writeBytes(buf, start, end);
     const size = end - start;
     this.spillIfPast(size);
     this.byteLength += size;
@@ -351,6 +387,7 @@ class ScanStrings implements StringBuilder {
   }
 
   appendCharCode(code: number): void {
+    if (this.sink !== null) this.sink.writeByte(0xff);
     this.spillIfPast(2);
     this.illFormed = true;
     if (this.whole) {
@@ -476,12 +513,16 @@ export class StrictJsonScan {
     refuseByteOrderMark(this.tokenizer);
     // A key is always whole (the duplicate check compares keys); a value the listener keeps whole spills past `spillBytes`,
     // or past the bytes it keeps whole of a value it did not ask for whole (`wholeStringBytes`).
-    this.strings = new ScanStrings(() => {
-      if (this.keyNext()) return "key";
-      if (this.listener.wholeString()) return "whole";
-      const bound = this.listener.wholeStringBytes();
-      return bound > 0 ? bound : "prefix";
-    }, options.spillBytes ?? Number.POSITIVE_INFINITY);
+    this.strings = new ScanStrings(
+      () => {
+        if (this.keyNext()) return "key";
+        if (this.listener.wholeString()) return "whole";
+        const bound = this.listener.wholeStringBytes();
+        return bound > 0 ? bound : "prefix";
+      },
+      options.spillBytes ?? Number.POSITIVE_INFINITY,
+      () => this.listener.stringSink(),
+    );
     (this.tokenizer as unknown as { bufferedString: StringBuilder }).bufferedString = this.strings;
     this.parser = new TokenParser({ paths: [], keepStack: false });
     this.parser.onValue = () => {};
@@ -615,7 +656,7 @@ export class StrictJsonScan {
         const illFormed = this.strings.illFormed;
         // The tokenizer counts a string's raw bytes as the bytes it appended and what its escapes took beyond them (tokenizer.js, STRING_DEFAULT).
         const end = offset + 1 + bytes + (this.tokenizer as unknown as { escapedCharsByteLength: number }).escapedCharsByteLength;
-        this.strings.open = false;
+        this.strings.close();
         if (illFormed) throw new JsonError("lone surrogate in a string escape");
         const text = value as string;
         this.parser.write({ token: type, value: text });

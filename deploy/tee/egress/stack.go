@@ -32,6 +32,8 @@ type stack struct {
 
 	// health is the accounts' live state and cooling (S37-S40).
 	health *stackHealth
+	// pacing enforces per-account max_concurrency and sliding request windows pre-dial across the VM.
+	pacing *stackPacing
 	// testsRunning counts the account tests in flight (S44: at most stackTestsMax).
 	testsRunning atomic.Int32
 	// lease is the KMS lease's end the lane last pushed (stack_lease.go): past it, no account of the relay is used.
@@ -59,8 +61,9 @@ func newStack(cfg config, check stackRequestCheck, newDigester func() stackEvent
 		accounts:       map[string]stackAccount{},
 		requests:       map[string]*stackRequest{},
 	}
-	// The health clock and lease bound read st.now / st.afterFunc at each call, so a test's clock replaces all of them.
+	// The health clock, pacing clock and lease bound read st.now / st.afterFunc at each call, so a test's clock replaces all of them.
 	st.health = newStackHealth(func() time.Time { return st.now() })
+	st.pacing = newStackPacing(func() time.Time { return st.now() }, &st.health.pacingRefused)
 	st.lease.now = func() time.Time { return st.now() }
 	st.lease.afterFunc = func(wait time.Duration, fire func()) *time.Timer { return st.afterFunc(wait, fire) }
 	st.budget.max.Store(cfg.stackMaxBytes)
@@ -77,6 +80,8 @@ type stackAccount struct {
 	credGen        uint64
 	proxyID        *string
 	spec           *egressSpec
+	maxConcurrency uint64
+	windows        []stackAccountWindow
 }
 
 // stackRequest is one registered rid (S15). The registration's fields never change; the call count, the
@@ -193,8 +198,9 @@ func (st *stack) setAccounts(version, push uint64, accounts map[string]stackAcco
 	st.accountsPush = push
 	st.accountsSet = true
 	// S40: a new credential clears the entries that say so, in the same step as the table, so no answer of the old
-	// credential can set an entry between the two.
+	// credential can set an entry between the two. Pacing updates configured limits while preserving active counters.
 	st.health.tableChanged(accountHashes(accounts), accountCredGens(accounts))
+	st.pacing.tableChanged(accounts)
 	return true
 }
 

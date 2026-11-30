@@ -42,6 +42,8 @@ type stackHealth struct {
 	headersChanged   atomic.Uint64
 	bodyAddedBytes   atomic.Uint64
 	bodyRemovedBytes atomic.Uint64
+	// pacingRefused counts relay calls refused pre-dial by per-account pacing caps (stack_pacing.go).
+	pacingRefused atomic.Uint64
 
 	mu       sync.Mutex
 	accounts map[string]*accountHealth
@@ -189,6 +191,7 @@ type stackHealthCounter struct {
 	HeadersChanged   uint64 `json:"headers_changed"`
 	BodyAddedBytes   uint64 `json:"body_added_bytes"`
 	BodyRemovedBytes uint64 `json:"body_removed_bytes"`
+	PacingRefused    uint64 `json:"pacing_refused,omitempty"`
 }
 
 // relayChanges counts one accepted call and the relay's changes to it.
@@ -248,7 +251,8 @@ func (h *stackHealth) snapshot(tableIDs []string) stackHealthDocument {
 		Rules: stackHealthRules{Push: strconv.FormatUint(h.push, 10), Mode: h.mode},
 		Counters: stackHealthCounter{RequestUnknown: h.requestUnknown.Load(), AttemptsExceeded: h.attemptsExceeded.Load(),
 			AttemptsAccepted: h.attemptsAccepted.Load(), BodyChanged: h.bodyChanged.Load(), HeadersChanged: h.headersChanged.Load(),
-			BodyAddedBytes: h.bodyAddedBytes.Load(), BodyRemovedBytes: h.bodyRemovedBytes.Load()}}
+			BodyAddedBytes: h.bodyAddedBytes.Load(), BodyRemovedBytes: h.bodyRemovedBytes.Load(),
+			PacingRefused: h.pacingRefused.Load()}}
 	if h.digest != "" {
 		digest := h.digest
 		doc.Rules.Digest = &digest

@@ -259,6 +259,17 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	if hello != nil {
 		tlsHello = stackTLSHelloRelay
 	}
+	// Pre-dial pacing cap (stack_pacing.go): enforce per-account max_concurrency and sliding request windows
+	// before writing an `attempt` record or dialing the vendor. Refusals answer 429 stack_account_cooling with
+	// no dialed attempt so the gateway treats them as relay_declined with zero breaker/ranking/usage penalty.
+	pacingTicket, pacingRefused := s.stack.pacing.acquire(account)
+	if pacingRefused != nil {
+		cooled = pacingRefused.coolingEntry()
+		s.logPacingRefusal(pacingRefused)
+		refuse(errStackAccountCooling, "", "")
+		return
+	}
+	defer pacingTicket.release()
 	attempt, code := req.begin(feedAttempt{
 		T:             "attempt",
 		AccountID:     account.id,
@@ -276,9 +287,11 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	})
 	switch code {
 	case errEgressLimit:
+		pacingTicket.rollback()
 		refuse(code, "", "")
 		return
 	case errStackRequestUnknown:
+		pacingTicket.rollback()
 		s.stack.health.requestUnknown.Add(1)
 		entry.Error = code
 		writeRefusal(rec, code)
@@ -302,6 +315,12 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		observer.hold.free()
 	}()
 	entry.Error = s.forward(ctx, s.relayClient, rec, r.Method, plan, header, body, letGo, observer)
+	switch entry.Error {
+	case errConnectFailed, errProxyFailed, errTLSFailed, errInternal:
+		// Pre-connect failure: zero bytes reached the vendor, so return the sliding-window quota
+		// as well as the concurrency slot.
+		pacingTicket.rollback()
+	}
 	if entry.Error == errEgressLimit || entry.Error == errResponseRead {
 		// S17: an answer egress could not hold or read whole is cut, not ended: the connection closes (in an HTTP/2
 		// tunnel, the call's stream is reset) without the response's end, so the relay cannot take what it got for the

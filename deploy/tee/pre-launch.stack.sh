@@ -58,6 +58,19 @@
 #   P4. `gray-relay-image` v2: {image, image_sig, issued_ms, previous, relay_id, seq} (the designation and its
 #       signature; no nonce), or {image: null, relay_id, seq: 0} for the empty slot; then the seal, as in step 9.
 #
+# Same-boot re-run (dstack-guest-agent restart without a VM reboot): dstack's app-compose.service has
+# `Requires=dstack-guest-agent.service`, so a guest-agent crash stops the compose services and runs this script again in
+# the same boot, with RTMR3 still holding the three sealed events and Docker's tmpfs intact. Before touching docker,
+# mounts or iptables, this script queries `POST /Info` on `/var/run/dstack.sock`:
+#   - 0 events after `system-ready`: fresh boot; run steps 1-9 (or P1-P4) and atomically write a root-only 0600
+#     `/run/gray-prelaunch.sealed` marker binding RTMR3's `gray-relay-image` payload to `gray-relay-slot:boot`'s Id.
+#   - exact 3 events `[gray-stack-identity, gray-relay-image, gray-prelaunch-sealed]`: verify host isolation (tmpfs,
+#     docker root/driver, all four bridge drops), encrypted env identity against RTMR3, `/run/gray-prelaunch.sealed`
+#     against RTMR3's `gray-relay-image` payload, local Gray images and `gray-relay-slot:boot` (by Id, Volumes, and
+#     RepoDigests when present or gray-idle shape when empty_slot), reset `isolation-check`, and resume without
+#     extending RTMR3 again.
+#   - anything else after `system-ready` (partial boot, extra event, wrong seal): fail closed before `compose up`.
+#
 # Fail-closed: the work is one function, gray_prelaunch_stack, called as the last command of this file.
 # Every command in it is checked explicitly (`|| { gray_prelaunch_stack_fail …; return 1; }`), so it does
 # not depend on errexit, which bash ignores inside a function called from a condition. Any failure removes
@@ -145,11 +158,188 @@ gray_prelaunch_stack_extend() {
     && dstack-util extend --event "$1" --payload "$payload" >/dev/null 2>&1
 }
 
+# Queries the local guest agent's v0 POST /Info for the boot's RTMR3 event log. Retries no-answer (socket not yet
+# bound, connection error, HTTP 000) and 5xx inside a ~15 s budget (1, 1, 2, 2, 3, 3, 3 s pauses) so an early fresh
+# boot or a just-restarted guest agent does not wedge the VM; fails at once on 4xx or other non-200.
+gray_prelaunch_stack_info() {
+  local delay code raw
+  for delay in 1 1 2 2 3 3 3 0; do
+    code=""
+    raw="$(curl --silent --connect-timeout 5 --max-time 15 --max-filesize 16777216 --unix-socket "$dstack_sock" \
+        -H 'Content-Type: application/json' --data-binary '{}' -w '\n%{http_code}' "http://dstack/Info" 2>/dev/null)" || code="err"
+    if [[ "$code" != "err" ]]; then
+      code="${raw##*$'\n'}"
+      if [[ "$code" == "200" ]]; then
+        printf '%s' "${raw%$'\n'*}"
+        return 0
+      fi
+      [[ "$code" == "000" || "$code" =~ ^5[0-9][0-9]$ ]] || return 1
+    fi
+    (( delay > 0 )) || return 1
+    sleep "$delay" >/dev/null 2>&1 || return 1
+  done
+  return 1
+}
+
+# $1: image.payload file (the exact bytes measured in gray-relay-image), $2: slot_id (sha256:<64 hex>).
+# Stages the root-only 0600 sealed marker inside $work; the caller moves it into place atomically right after
+# gray-prelaunch-sealed is extended so a failed seal never leaves a marker behind.
+gray_prelaunch_stack_stage_sealed() {
+  local image_payload_hex
+  image_payload_hex="$(od -An -v -tx1 < "$1" | tr -d ' \n')" \
+    && [[ "$image_payload_hex" =~ ^([0-9a-f]{2})+$ && "$2" =~ ^sha256:[0-9a-f]{64}$ ]] \
+    && (umask 077 && jq -cS --arg image_payload "$image_payload_hex" --arg slot_id "$2" \
+        '{image: .image, image_payload: $image_payload, slot_id: $slot_id}' "$1" > "$work/sealed" 2>/dev/null) \
+    && [[ -s "$work/sealed" ]]
+}
+
+# Same-boot verified resume (when RTMR3 already holds [gray-stack-identity, gray-relay-image, gray-prelaunch-sealed]):
+# verifies the host isolation, encrypted env identity, root-only sealed marker (tied directly to RTMR3's
+# gray-relay-image payload), local Gray images and gray-relay-slot:boot, then resets isolation-check so
+# `docker compose up` runs it fresh before relay. Never re-extends RTMR3, never remounts tmpfs, never pulls.
+# $1: measured gray-stack-identity hex payload from RTMR3; $2: measured gray-relay-image hex payload from RTMR3.
+# Reads root, stores, persist, slot, sealed_marker and image_pattern from gray_prelaunch_stack.
+gray_prelaunch_stack_resume() {
+  local measured_identity_hex="$1" measured_image_hex="$2"
+  local d fstype identity_json identity_hex relay_id measured_image_json measured_image marker_slot_id
+  local compose_facts gray_images kms_url image
+
+  fstype="$(stat -f -c %T "$root/run" 2>/dev/null)" && [[ "$fstype" == tmpfs ]] \
+    || { gray_prelaunch_stack_fail "/run is not on tmpfs"; return 1; }
+  rm -rf -- "$root/run/gray-pull" >/dev/null 2>&1 && [[ ! -e "$root/run/gray-pull" ]] \
+    || { gray_prelaunch_stack_fail "removing the work directory"; return 1; }
+  [[ -f "$sealed_marker" && ! -L "$sealed_marker" ]] \
+    && [[ "$(stat -c '%u:%g:%a' "$sealed_marker" 2>/dev/null)" == "0:0:600" ]] \
+    || { gray_prelaunch_stack_fail "the sealed boot marker is missing or invalid"; return 1; }
+
+  identity_json="$(jq -ncSj --arg relay_id "${GRAY_STACK_RELAY_ID:-}" --arg token_url "${GRAY_STACK_TOKEN_URL:-}" \
+      --arg public_key "${GRAY_STACK_RELAY_KEY:-}" \
+      '{relay_id: $relay_id, token_url: $token_url, public_key: $public_key}
+        | select(.relay_id | test("^[A-Za-z0-9_.:-]{1,128}$"))
+        | select(.token_url | test("^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$") and (endswith(":443") | not))
+        | select(.public_key | test("^[0-9a-f]{64}$"))' 2>/dev/null)" \
+    && [[ -n "$identity_json" ]] \
+    && identity_hex="$(printf '%s' "$identity_json" | od -An -v -tx1 | tr -d ' \n')" \
+    && [[ "$identity_hex" == "$measured_identity_hex" ]] \
+    && relay_id="$(jq -r .relay_id <<<"$identity_json" 2>/dev/null)" \
+    || { gray_prelaunch_stack_fail "the relay identity does not match the sealed boot"; return 1; }
+
+  # Decode RTMR3's gray-relay-image event payload directly and tie the sealed marker to it.
+  measured_image_json="$(gray_prelaunch_stack_hex_bytes "$measured_image_hex" 2>/dev/null)" \
+    && measured_image="$(jq -er --arg relay_id "$relay_id" --arg pattern "$image_pattern" '
+        select(type == "object" and .relay_id == $relay_id)
+        | if keys == ["image", "relay_id", "seq"] then
+            select(.image == null and .seq == 0) | "null"
+          elif keys == ["image", "image_sig", "nonce", "relay_id"] then
+            select((.image | type == "string" and length <= 512 and test($pattern))
+              and (.image_sig | type == "string" and test("^[0-9a-f]{128}$"))
+              and (.nonce | type == "string" and test("^([0-9a-f]{2}){16,64}$")))
+            | .image
+          elif keys == ["image", "image_sig", "issued_ms", "previous", "relay_id", "seq"] then
+            select((.image | type == "string" and length <= 512 and test($pattern))
+              and (.image_sig | type == "string" and test("^[0-9a-f]{128}$"))
+              and (.seq | type == "number" and . >= 1 and . == floor and . <= 9007199254740991)
+              and (.issued_ms | type == "number" and . >= 0 and . == floor and . <= 9007199254740991)
+              and (.previous == null or (.previous | type == "string" and length <= 512 and test($pattern))))
+            | .image
+          else empty end' <<<"$measured_image_json" 2>/dev/null)" \
+    || { gray_prelaunch_stack_fail "pre-launch measurements are inconsistent"; return 1; }
+
+  marker_slot_id="$(jq -er --arg image_payload "$measured_image_hex" --arg image "$measured_image" '
+      select(type == "object" and keys == ["image", "image_payload", "slot_id"]
+        and .image_payload == $image_payload
+        and (($image == "null" and .image == null) or ($image != "null" and .image == $image)))
+      | .slot_id | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$sealed_marker" 2>/dev/null)" \
+    || { gray_prelaunch_stack_fail "the sealed boot marker is missing or invalid"; return 1; }
+
+  for d in "${stores[@]}"; do
+    fstype="$(stat -f -c %T "$root$d" 2>/dev/null)" && [[ "$fstype" == tmpfs ]] \
+      || { gray_prelaunch_stack_fail "a runtime directory is not on tmpfs"; return 1; }
+  done
+  [[ -d "$persist" && ! -L "$persist" ]] \
+    || { gray_prelaunch_stack_fail "the persistent directory is missing"; return 1; }
+  [[ "$(docker info --format '{{.DockerRootDir}} {{.Driver}}' 2>/dev/null)" == "/var/lib/docker overlay2" ]] \
+    || { gray_prelaunch_stack_fail "docker is not on the expected root and driver"; return 1; }
+  iptables -w -C INPUT -i gr-relay-in -j DROP >/dev/null 2>&1 \
+    && iptables -w -C INPUT -i gr-relay-out -j DROP >/dev/null 2>&1 \
+    && ip6tables -w -C INPUT -i gr-relay-in -j DROP >/dev/null 2>&1 \
+    && ip6tables -w -C INPUT -i gr-relay-out -j DROP >/dev/null 2>&1 \
+    || { gray_prelaunch_stack_fail "closing the relay bridges to the host"; return 1; }
+
+  compose_facts="$(docker compose -f "$COMPOSE_FILE" config --format json 2>/dev/null \
+      | jq -ec '{images: ([.services | to_entries[] | select(.key != "relay") | .value.image] | unique),
+            kms_url: (.services.lane.environment.LANE_KMS_URL // "")}
+          | select((.images | length > 0 and all(type == "string" and test("^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$")))
+            and (.kms_url | type == "string"))' 2>/dev/null)" \
+    && gray_images="$(jq -er '.images[]' <<<"$compose_facts" 2>/dev/null)" \
+    && kms_url="$(jq -r .kms_url <<<"$compose_facts" 2>/dev/null)" \
+    || { gray_prelaunch_stack_fail "reading Gray's images from the compose"; return 1; }
+  if [[ -n "$kms_url" ]]; then
+    [[ -d "$persist/relay" && ! -L "$persist/relay" ]] \
+      && [[ "$(stat -c '%u:%g:%a' "$persist/relay" 2>/dev/null)" == "10001:10001:700" ]] \
+      || { gray_prelaunch_stack_fail "the relay's data-disk directory"; return 1; }
+  fi
+
+  while IFS= read -r image; do
+    docker image inspect -- "$image" >/dev/null 2>&1 \
+      || { gray_prelaunch_stack_fail "a required image is missing on resume"; return 1; }
+  done <<<"$gray_images"
+
+  # Check the relay image against both RTMR3 (measured_image) and the sealed marker (marker_slot_id).
+  # dstack's app-compose.sh runs `docker image prune -af` after compose up. In Docker 26.1, when the relay image has
+  # both its pulled digest reference and the `gray-relay-slot:boot` tag, `image prune -af` untags one of the two in
+  # map order (either stripping RepoDigests while keeping `gray-relay-slot:boot`, or untagging `gray-relay-slot:boot`
+  # while keeping the digest reference and the image Id).
+  # - If `gray-relay-slot:boot` still exists, its Id must match marker_slot_id (a re-tagged slot fails closed).
+  # - Inspect the image by marker_slot_id: verify no VOLUME, verify gray-idle shape when RTMR3 measured image=null,
+  #   or verify RepoDigests (when non-empty) contains RTMR3's exact measured_image and (if measured_image is still
+  #   indexed) its Id matches marker_slot_id.
+  # - If `image prune -af` untagged `gray-relay-slot:boot`, restore the tag from the verified marker_slot_id so
+  #   `docker compose up` (`pull_policy: never`) finds it locally.
+  local existing_slot_id="" slot_inspect slot_has_tag="" digest_id=""
+  if existing_slot_id="$(docker image inspect --format '{{.Id}}' -- "$slot" 2>/dev/null)"; then
+    [[ "$existing_slot_id" == "$marker_slot_id" ]] \
+      || { gray_prelaunch_stack_fail "the relay slot does not match the sealed boot"; return 1; }
+    slot_has_tag=1
+  fi
+  slot_inspect="$(docker image inspect -- "$marker_slot_id" 2>/dev/null)" \
+    || { gray_prelaunch_stack_fail "the relay slot does not match the sealed boot"; return 1; }
+  if [[ "$measured_image" == "null" ]]; then
+    jq -e --arg slot_id "$marker_slot_id" '
+        length == 1 and .[0].Id == $slot_id
+          and .[0].Config.Entrypoint == ["/gray-idle"] and .[0].Config.Cmd == null
+          and ((.[0].Config.Volumes // {}) | type == "object" and length == 0)
+          and (.[0].RootFS.Layers | length == 1)
+          and ((.[0].RepoDigests // []) | type == "array" and length == 0)' <<<"$slot_inspect" >/dev/null 2>&1 \
+      || { gray_prelaunch_stack_fail "the relay slot does not match the sealed boot"; return 1; }
+  else
+    jq -e --arg slot_id "$marker_slot_id" --arg image "$measured_image" '
+        length == 1 and .[0].Id == $slot_id
+          and ((.[0].Config.Volumes // {}) | type == "object" and length == 0)
+          and ((.[0].RepoDigests // []) | type == "array" and (length == 0 or index($image) != null))' <<<"$slot_inspect" >/dev/null 2>&1 \
+      || { gray_prelaunch_stack_fail "the relay slot does not match the sealed boot"; return 1; }
+    if digest_id="$(docker image inspect --format '{{.Id}}' -- "$measured_image" 2>/dev/null)"; then
+      [[ "$digest_id" == "$marker_slot_id" ]] \
+        || { gray_prelaunch_stack_fail "the relay slot does not match the sealed boot"; return 1; }
+    fi
+  fi
+  if [[ -z "$slot_has_tag" ]]; then
+    docker tag "$marker_slot_id" "$slot" >/dev/null 2>&1 \
+      && [[ "$(docker image inspect --format '{{.Id}}' -- "$slot" 2>/dev/null)" == "$marker_slot_id" ]] \
+      || { gray_prelaunch_stack_fail "the relay slot does not match the sealed boot"; return 1; }
+  fi
+
+  # Remove any stopped isolation-check container so `docker compose up` runs a fresh check before starting relay.
+  docker compose -f "$COMPOSE_FILE" rm -f -s isolation-check >/dev/null 2>&1 \
+    || { gray_prelaunch_stack_fail "resetting the isolation check"; return 1; }
+  gray_prelaunch_stack_status "already sealed in this boot; resuming containers"
+}
+
 # Phase 2, the empty slot (P3): the lane image's static gray-idle, alone in an image of its own, as the relay's slot.
 # `docker create` makes a container of the lane image that never starts, `docker cp` streams that one file as a tar,
 # `docker import` makes it an image whose entrypoint is that file (the relay service sets no command, S50), and the
 # result is checked: one layer, that entrypoint, no command, no VOLUME. Every byte comes from the lane image the
-# compose pins by digest. Reads lane_image and slot from the caller.
+# compose pins by digest. Reads lane_image and slot from the caller, and sets slot_id.
 gray_prelaunch_stack_empty_slot() {
   local container
   container="$(docker create --pull never --network none -- "$lane_image" 2>/dev/null)" \
@@ -161,17 +351,18 @@ gray_prelaunch_stack_empty_slot() {
   # -v: the lane image declares VOLUME /certs, so the container has an anonymous volume, removed with it.
   docker rm -v -- "$container" >/dev/null 2>&1 \
     || { gray_prelaunch_stack_fail "removing the empty slot's source container"; return 1; }
-  docker image inspect -- "$slot" 2>/dev/null \
-      | jq -e 'length == 1 and .[0].Config.Entrypoint == ["/gray-idle"] and .[0].Config.Cmd == null
-          and ((.[0].Config.Volumes // {}) | type == "object" and length == 0) and (.[0].RootFS.Layers | length == 1)' >/dev/null 2>&1 \
+  slot_id="$(docker image inspect -- "$slot" 2>/dev/null \
+      | jq -er 'select(length == 1 and .[0].Config.Entrypoint == ["/gray-idle"] and .[0].Config.Cmd == null
+          and ((.[0].Config.Volumes // {}) | type == "object" and length == 0) and (.[0].RootFS.Layers | length == 1))
+        | .[0].Id | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' 2>/dev/null)" \
     || { gray_prelaunch_stack_fail "the empty slot is not gray-idle alone"; return 1; }
   gray_prelaunch_stack_status "empty slot in the relay's slot"
 }
 
-# Phase 2 (P1-P4 in the header). Reads root, work, persist, dstack_sock, slot, seal_payload, image_pattern,
-# ed25519_spki_prefix, relay_id, relay_key, lane_image and bridge_url from gray_prelaunch_stack.
+# Phase 2 (P1-P4 in the header). Reads root, work, persist, dstack_sock, slot, sealed_marker, seal_payload,
+# image_pattern, ed25519_spki_prefix, relay_id, relay_key, lane_image and bridge_url from gray_prelaunch_stack.
 gray_prelaunch_stack_phase2() {
-  local relay_dir="$persist/relay" box="$work/box"
+  local relay_dir="$persist/relay" box="$work/box" slot_id=""
   # P1. The lane's directory on the data disk (P2e binds it into the lane): the boot box and the vault records.
   mkdir -p -- "$relay_dir" >/dev/null 2>&1 \
     && chown 10001:10001 "$relay_dir" >/dev/null 2>&1 \
@@ -322,7 +513,7 @@ gray_prelaunch_stack_phase2() {
         || { gray_prelaunch_stack_fail "measuring the relay image"; return 1; }
     else
       gray_prelaunch_stack_status "relay image declares no volume"
-      local pulled_id slot_id
+      local pulled_id
       docker tag "$image" "$slot" >/dev/null 2>&1 \
         && pulled_id="$(docker image inspect --format '{{.Id}}' -- "$image" 2>/dev/null)" \
         && slot_id="$(docker image inspect --format '{{.Id}}' -- "$slot" 2>/dev/null)" \
@@ -341,11 +532,15 @@ gray_prelaunch_stack_phase2() {
     return 1
   fi
 
+  gray_prelaunch_stack_stage_sealed "$work/image.payload" "$slot_id" \
+    || { gray_prelaunch_stack_fail "writing the sealed marker"; return 1; }
   gray_prelaunch_stack_extend gray-relay-image "$work/image.payload" \
     || { gray_prelaunch_stack_fail "measuring the relay image"; return 1; }
   gray_prelaunch_stack_status "relay image measured"
   dstack-util extend --event gray-prelaunch-sealed --payload "$seal_payload" >/dev/null 2>&1 \
     || { gray_prelaunch_stack_fail "sealing pre-launch"; return 1; }
+  [[ ! -d "$sealed_marker" ]] && mv -f -- "$work/sealed" "$sealed_marker" >/dev/null 2>&1 \
+    || { gray_prelaunch_stack_fail "writing the sealed marker"; return 1; }
   rm -rf -- "$work" >/dev/null 2>&1 && [[ ! -e "$work" ]] \
     || { gray_prelaunch_stack_fail "deleting the work directory"; return 1; }
   gray_prelaunch_stack_status "sealed"
@@ -362,6 +557,7 @@ gray_prelaunch_stack() {
   local persist_disk="$root/var/volatile/dstack/persistent/gray-persist"
   local persist="$root/var/lib/gray-persist"
   local dstack_sock="$root/var/run/dstack.sock"
+  local sealed_marker="$root/run/gray-prelaunch.sealed"
   # hex("gray-prelaunch-sealed-v1")
   local seal_payload=677261792d7072656c61756e63682d7365616c65642d7631
   # S50: the relay's slot, which the compose runs with pull_policy: never.
@@ -379,6 +575,39 @@ gray_prelaunch_stack() {
   for d in curl jq openssl od docker systemctl mount stat iptables ip6tables dstack-util; do
     command -v "$d" >/dev/null 2>&1 || { gray_prelaunch_stack_fail "a required tool is missing"; return 1; }
   done
+
+  # Same-boot check before touching docker, mounts or iptables: inspect RTMR3 after `system-ready`.
+  local info_json boot_state rtmr3_state measured_identity_hex measured_image_hex
+  info_json="$(gray_prelaunch_stack_info)" \
+    && boot_state="$(jq -ec --arg seal "$seal_payload" '
+        (.tcb_info | select(type == "string") | fromjson | .event_log | if type == "string" then fromjson else . end | select(type == "array")) as $log
+        | [range(0; $log | length) | select($log[.].imr == 3 and $log[.].event_type == 134217729 and $log[.].event == "system-ready")] as $ready
+        | select(($ready | length) == 1)
+        | ($log[$ready[0] + 1:]) as $after
+        | if ($after | length) == 0 then
+            {state: "fresh"}
+          elif ($after | length) == 3
+            and ($after | all(.imr == 3 and .event_type == 134217729))
+            and ($after | map(.event) == ["gray-stack-identity", "gray-relay-image", "gray-prelaunch-sealed"])
+            and $after[2].event_payload == $seal
+            and ($after[0].event_payload | type == "string" and test("^([0-9a-f]{2})+$"))
+            and ($after[1].event_payload | type == "string" and test("^([0-9a-f]{2})+$")) then
+            {state: "sealed", identity_payload: $after[0].event_payload, image_payload: $after[1].event_payload}
+          else
+            {state: "dirty"}
+          end' <<<"$info_json" 2>/dev/null)" \
+    && rtmr3_state="$(jq -r .state <<<"$boot_state" 2>/dev/null)" \
+    || { gray_prelaunch_stack_fail "reading pre-launch measurements"; return 1; }
+  if [[ "$rtmr3_state" == "sealed" ]]; then
+    measured_identity_hex="$(jq -r .identity_payload <<<"$boot_state" 2>/dev/null)" \
+      && measured_image_hex="$(jq -r .image_payload <<<"$boot_state" 2>/dev/null)" \
+      || { gray_prelaunch_stack_fail "reading pre-launch measurements"; return 1; }
+    gray_prelaunch_stack_resume "$measured_identity_hex" "$measured_image_hex" || return 1
+    return 0
+  elif [[ "$rtmr3_state" != "fresh" ]]; then
+    gray_prelaunch_stack_fail "pre-launch measurements are inconsistent"
+    return 1
+  fi
 
   # 1. The image store and the other runtime state on tmpfs; Gray's persistent directory on the data disk.
   # containerd-stargz-grpc holds /var/lib/containerd-stargz-grpc; the docker runner does not use it, so it
@@ -652,11 +881,16 @@ gray_prelaunch_stack() {
   # customer checks with the identity's key; then the seal, then nothing of this boot's pull is left.
   jq -ncSj --arg image "$image" --arg image_sig "$image_sig" --arg nonce "$nonce" --arg relay_id "$relay_id" \
       '{image: $image, image_sig: $image_sig, nonce: $nonce, relay_id: $relay_id}' > "$work/image.payload" 2>/dev/null \
-    && gray_prelaunch_stack_extend gray-relay-image "$work/image.payload" \
+    || { gray_prelaunch_stack_fail "measuring the relay image"; return 1; }
+  gray_prelaunch_stack_stage_sealed "$work/image.payload" "$slot_id" \
+    || { gray_prelaunch_stack_fail "writing the sealed marker"; return 1; }
+  gray_prelaunch_stack_extend gray-relay-image "$work/image.payload" \
     || { gray_prelaunch_stack_fail "measuring the relay image"; return 1; }
   gray_prelaunch_stack_status "relay image measured"
   dstack-util extend --event gray-prelaunch-sealed --payload "$seal_payload" >/dev/null 2>&1 \
     || { gray_prelaunch_stack_fail "sealing pre-launch"; return 1; }
+  [[ ! -d "$sealed_marker" ]] && mv -f -- "$work/sealed" "$sealed_marker" >/dev/null 2>&1 \
+    || { gray_prelaunch_stack_fail "writing the sealed marker"; return 1; }
   rm -rf -- "$work" >/dev/null 2>&1 && [[ ! -e "$work" ]] \
     || { gray_prelaunch_stack_fail "deleting the pull key"; return 1; }
   gray_prelaunch_stack_status "sealed"

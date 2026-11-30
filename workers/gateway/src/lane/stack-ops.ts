@@ -9,7 +9,7 @@ import {
   type StackSealedAccount,
 } from "@gray/relay-connector";
 import { z } from "zod";
-import { LEASE_UNTIL_HEADER } from "./kms-lease.ts";
+import { LEASE_TTL_HEADER, LEASE_UNTIL_HEADER, type EgressLeaseBound } from "./kms-lease.ts";
 import { BridgeCallError } from "./remote/client.ts";
 import { signInHandle, signsIn } from "./sign-in-proxy.ts";
 import type { StackExclusion } from "./stack-document.ts";
@@ -93,6 +93,8 @@ export const ownCallSettings = stackOwnCallSettings;
 export interface StackOpsView {
   readonly metadata: StackConfigDocument | null;
   readonly excluded: readonly StackExclusion[] | null;
+  /** Why the console serves nothing for the relay (`StackHealthView.absent`), or null/absent. */
+  readonly absent?: "unknown_relay" | "stack_config_refused" | null;
 }
 
 export interface StackOpsOptions {
@@ -109,10 +111,10 @@ export interface StackOpsOptions {
   /** A token was taken: rebuild the document and push egress's table now. */
   readonly onRefreshed?: () => Promise<void>;
   /**
-   * P2c-2, review 11-09: the KMS lease's end the set is pushed with (`LEASE_UNTIL_HEADER`), egress's own bound on its own
-   * calls; a changed end is a new push. Absent without a lease: no header.
+   * P2c-2, review 11-09: the KMS lease bound the set is pushed with (`LEASE_UNTIL_HEADER` + `LEASE_TTL_HEADER`),
+   * egress's own bound on its own calls; a changed bound is a new push. Absent without a lease: no header.
    */
-  readonly leaseUntil?: () => number;
+  readonly leaseBound?: () => EgressLeaseBound;
   /**
    * P2e-2: the VM's vault, for persist first. Absent (phase 1): no `persist_first` in the push, and egress installs every
    * family at once, as before.
@@ -233,8 +235,10 @@ export class StackOpsService {
   #running = false;
   /** A forced round was asked for while one ran: that round runs once more when it ends. */
   #again = false;
-  /** The account set egress last took (with its lease end, when there is one), and when. */
-  #sent: { readonly text: string; readonly at: number } | null = null;
+  /** The account set egress last took (with its lease end, when there is one), when, and whether it was empty. */
+  #sent: { readonly text: string; readonly at: number; readonly empty: boolean } | null = null;
+  /** When an empty push while metadata was null last failed (so retries respect pollMs). */
+  #emptyTriedAt: number | null = null;
   /** The highest token `seq` taken from egress, per account (a restarted egress numbers from 1 again: see #take). */
   #taken = new Map<string, { readonly seq: number; readonly value: string }>();
   /**
@@ -255,6 +259,21 @@ export class StackOpsService {
   }
 
   /**
+   * Whether a round with `metadata === null` must still run to empty egress:
+   * - `absent` is `unknown_relay` (404) or `stack_config_refused` (409): the console definitely serves nothing for this
+   *   relay, so egress must be emptied even on a fresh lane boot where egress outlived a restart;
+   * - this boot already pushed a set (`#sent !== null`): metadata was cleared, so egress must be emptied and retried
+   *   until egress confirms `204`;
+   * - a forced round with an ended KMS lease (`leaseBound().ttlMs === 0` or `until === 0`) and no `keep` reason holding egress.
+   */
+  #shouldEmpty(view: StackOpsView, force: boolean): boolean {
+    if (view.absent === "unknown_relay" || view.absent === "stack_config_refused") return true;
+    if (this.#sent !== null) return true;
+    const lease = this.#options.leaseBound?.();
+    return force && lease !== undefined && (lease.until === 0 || lease.ttlMs === 0) && (this.#options.keep?.() ?? null) === null;
+  }
+
+  /**
    * One round (see above). `force` (P2c-2: the KMS lease changed) runs it whatever the interval, and once more after a
    * round already running, so a lease that stopped serving empties egress's set at once rather than at the next poll.
    * `view` is read when the round starts, so pass a function for a round that may run later.
@@ -266,28 +285,64 @@ export class StackOpsService {
       return;
     }
     const now = this.#options.now();
-    if ((!force && this.#polledAt !== null && now - this.#polledAt < this.#options.pollMs) || viewNow().metadata === null) return;
+    const initial = viewNow();
+    if (initial.metadata === null && !this.#shouldEmpty(initial, force)) return;
+    // The first empty transition after holding accounts (or on a fresh boot with 404/409) runs at once without waiting
+    // on the previous poll interval; retries after a failed empty push respect pollMs.
+    const needsFirstEmpty = initial.metadata === null && this.#sent?.empty !== true && this.#emptyTriedAt === null;
+    if (!force && !needsFirstEmpty && this.#polledAt !== null && now - this.#polledAt < this.#options.pollMs) return;
     this.#running = true;
     try {
       if (this.#tokensRun !== null) await this.#tokensRun.catch(() => undefined);
       let again = true;
+      let forced = force;
       while (again) {
         this.#again = false;
         const at = this.#options.now();
         this.#polledAt = at;
         const current = viewNow();
-        if (current.metadata === null) break;
-        // Review 11-16: tokens first. A push that leaves an account out drops what egress holds of it, so whatever egress
-        // refreshed is taken and written before anything is pushed. Not while the vault is closed: nothing could be
-        // written, and a lease refusal (the vault dropped its key) empties egress without waiting on a read.
-        if (this.#options.persist?.open !== false && this.#options.keep?.() !== "vault_closed") await this.#readTokens();
-        const keep = this.#options.keep?.() ?? null;
-        if (keep === null) await this.#push(current, at, force);
-        else if (this.#kept !== keep) {
-          this.#kept = keep;
-          this.#log({ level: "info", event: "lane_stack_ops_push_kept", relay_id: this.#options.relayId, code: keep });
+        if (current.metadata === null) {
+          if (!this.#shouldEmpty(current, forced)) break;
+          const absent = current.absent === "unknown_relay" || current.absent === "stack_config_refused";
+          const keep = absent ? null : (this.#options.keep?.() ?? null);
+          // On 409 stack_config_refused (recoverable; sealed credentials remain held), take any token egress already
+          // rotated before emptying egress; on 404 unknown_relay (credentials already cleared), empty at once without
+          // reading tokens. Once egress confirmed the empty set, stop polling /v1/stack/ops/tokens.
+          if (
+            current.absent !== "unknown_relay" &&
+            this.#sent?.empty !== true &&
+            this.#options.persist?.open !== false &&
+            this.#options.keep?.() !== "vault_closed"
+          ) {
+            await this.#readTokens();
+          }
+          if (keep === null) {
+            const pushed = await this.#push(current, at, forced);
+            if (pushed) {
+              this.#emptyTriedAt = null;
+              this.#idle = false;
+            } else if (this.#sent?.empty !== true) {
+              this.#emptyTriedAt = at;
+            }
+          } else if (this.#kept !== keep) {
+            this.#kept = keep;
+            this.#log({ level: "info", event: "lane_stack_ops_push_kept", relay_id: this.#options.relayId, code: keep });
+          }
+        } else {
+          this.#emptyTriedAt = null;
+          // Review 11-16: tokens first. A push that leaves an account out drops what egress holds of it, so whatever egress
+          // refreshed is taken and written before anything is pushed. Not while the vault is closed: nothing could be
+          // written, and a lease refusal (the vault dropped its key) empties egress without waiting on a read.
+          if (this.#options.persist?.open !== false && this.#options.keep?.() !== "vault_closed") await this.#readTokens();
+          const keep = this.#options.keep?.() ?? null;
+          if (keep === null) await this.#push(current, at, forced);
+          else if (this.#kept !== keep) {
+            this.#kept = keep;
+            this.#log({ level: "info", event: "lane_stack_ops_push_kept", relay_id: this.#options.relayId, code: keep });
+          }
         }
         again = this.#again;
+        if (again) forced = true;
       }
     } finally {
       this.#running = false;
@@ -301,7 +356,19 @@ export class StackOpsService {
    */
   async tokensNow(): Promise<void> {
     const now = this.#options.now();
-    if (this.#running || this.#tokensRun !== null || this.#sent === null || (this.#tokensReadAt !== null && now - this.#tokensReadAt < 1_000)) return;
+    const lease = this.#options.leaseBound?.();
+    if (
+      this.#running ||
+      this.#tokensRun !== null ||
+      this.#sent === null ||
+      this.#sent.empty ||
+      this.#options.persist?.open === false ||
+      this.#options.keep?.() === "vault_closed" ||
+      (lease !== undefined && (lease.ttlMs <= 0 || lease.until <= now)) ||
+      (this.#tokensReadAt !== null && now - this.#tokensReadAt < 1_000)
+    ) {
+      return;
+    }
     this.#tokensReadAt = now;
     this.#tokensRun = this.#readTokens().finally(() => {
       this.#tokensRun = null;
@@ -312,61 +379,70 @@ export class StackOpsService {
   #tokensRun: Promise<void> | null = null;
   #tokensReadAt: number | null = null;
 
+  #accountsPayload(view: StackOpsView, now: number): { readonly body: string; readonly empty: boolean } {
+    const options = this.#options;
+    const accounts: Json[] = [];
+    if (view.metadata !== null) {
+      const settings = (options.settings ?? ownCallSettings)(view.metadata);
+      const notHeld = new Set((view.excluded ?? []).filter((e) => e.kind === "account" && NOT_HELD.has(e.reason)).map((e) => e.id));
+      const sealed = new Map(options.credentials.stackAccounts(options.relayId, now).map((account) => [account.account_id, account]));
+      for (const account of [...view.metadata.accounts].sort((l, r) => (l.id < r.id ? -1 : l.id > r.id ? 1 : 0))) {
+        const held = sealed.get(account.id);
+        if (held === undefined || notHeld.has(account.id) || held.vendor !== account.vendor) continue;
+        // One account, one address. An account sealed with a proxy the panel does not name, or named one it was not
+        // sealed with, is `proxy_mismatch` in the document; this table does not wait for that list to be current (it
+        // is the last rebuild's, and null before the first): pushed with no proxy, the account's sign-in and refresh
+        // would leave from the VM's own address.
+        if ((held.egress === undefined) !== (account.proxy_id === null)) continue;
+        let fields: Record<string, string>;
+        try {
+          if (held.credential.type !== "password" && held.credential.type !== "sign_in") authHeaders(account.vendor, held.credential);
+          fields = opsCredentialFields(account.vendor, held.credential);
+        } catch {
+          continue;
+        }
+        // A password account (docs/design/relay-in-cvm-login.md): egress holds its sign-in for the relay's sign-in calls;
+        // the account is an access-token account (ChatGPT or Claude) whose token exists only in the VM.
+        const login = held.login;
+        const every: Record<string, bigint> = {};
+        if (settings.everySeconds.limits !== undefined) every.limits = BigInt(settings.everySeconds.limits);
+        if (settings.everySeconds.models !== undefined) every.models = BigInt(settings.everySeconds.models);
+        accounts.push({
+          account_id: account.id,
+          vendor: account.vendor,
+          // A sign_in account is a subscription (access-token) account whose token its sign-in in the VM makes.
+          credential_type: login === undefined && held.credential.type !== "sign_in" ? held.credential.type : "oauth_access_token",
+          // The version the account is the same one from (D9): egress keeps the token and the pending family it made from
+          // it across a re-seal that changed nothing (stack_ops.go carries them while this is not past their `basedOn`).
+          credential_version: (held.since ?? held.version).toString(),
+          credential: fields,
+          ...(held.credential.expires_at === undefined ? {} : { expires_at_s: held.credential.expires_at }),
+          ...(held.egress === undefined || account.proxy_id === null ? {} : { proxy: egressValue(held.egress), proxy_id: account.proxy_id }),
+          every_seconds: every,
+          models: [...account.models],
+          ...(login === undefined
+            ? {}
+            : {
+                login: {
+                  username: login.username,
+                  password: login.password,
+                  ...(login.totp_secret === undefined ? {} : { totp_secret: login.totp_secret }),
+                  ...pacingMember(options.persist?.pacingFor(account.id, login.username) ?? null),
+                },
+              }),
+        });
+      }
+    }
+    const body =
+      options.persist === undefined
+        ? toJsonString({ accounts })
+        : toJsonString(options.hold?.() === true ? { accounts, persist_first: true, hold: true } : { accounts, persist_first: true });
+    return { body, empty: accounts.length === 0 };
+  }
+
   /** The `PUT /v1/stack/ops/accounts` body of now: served accounts only, in id order. */
   accountsBody(view: StackOpsView, now: number): string {
-    const options = this.#options;
-    const settings = (options.settings ?? ownCallSettings)(view.metadata);
-    const notHeld = new Set((view.excluded ?? []).filter((e) => e.kind === "account" && NOT_HELD.has(e.reason)).map((e) => e.id));
-    const sealed = new Map(options.credentials.stackAccounts(options.relayId, now).map((account) => [account.account_id, account]));
-    const accounts: Json[] = [];
-    for (const account of [...(view.metadata?.accounts ?? [])].sort((l, r) => (l.id < r.id ? -1 : l.id > r.id ? 1 : 0))) {
-      const held = sealed.get(account.id);
-      if (held === undefined || notHeld.has(account.id) || held.vendor !== account.vendor) continue;
-      // One account, one address. An account sealed with a proxy the panel does not name, or named one it was not
-      // sealed with, is `proxy_mismatch` in the document; this table does not wait for that list to be current (it
-      // is the last rebuild's, and null before the first): pushed with no proxy, the account's sign-in and refresh
-      // would leave from the VM's own address.
-      if ((held.egress === undefined) !== (account.proxy_id === null)) continue;
-      let fields: Record<string, string>;
-      try {
-        if (held.credential.type !== "password" && held.credential.type !== "sign_in") authHeaders(account.vendor, held.credential);
-        fields = opsCredentialFields(account.vendor, held.credential);
-      } catch {
-        continue;
-      }
-      // A password account (docs/design/relay-in-cvm-login.md): egress holds its sign-in for the relay's sign-in calls;
-      // the account is an access-token account (ChatGPT or Claude) whose token exists only in the VM.
-      const login = held.login;
-      const every: Record<string, bigint> = {};
-      if (settings.everySeconds.limits !== undefined) every.limits = BigInt(settings.everySeconds.limits);
-      if (settings.everySeconds.models !== undefined) every.models = BigInt(settings.everySeconds.models);
-      accounts.push({
-        account_id: account.id,
-        vendor: account.vendor,
-        // A sign_in account is a subscription (access-token) account whose token its sign-in in the VM makes.
-        credential_type: login === undefined && held.credential.type !== "sign_in" ? held.credential.type : "oauth_access_token",
-        // The version the account is the same one from (D9): egress keeps the token and the pending family it made from
-        // it across a re-seal that changed nothing (stack_ops.go carries them while this is not past their `basedOn`).
-        credential_version: (held.since ?? held.version).toString(),
-        credential: fields,
-        ...(held.credential.expires_at === undefined ? {} : { expires_at_s: held.credential.expires_at }),
-        ...(held.egress === undefined || account.proxy_id === null ? {} : { proxy: egressValue(held.egress), proxy_id: account.proxy_id }),
-        every_seconds: every,
-        models: [...account.models],
-        ...(login === undefined
-          ? {}
-          : {
-              login: {
-                username: login.username,
-                password: login.password,
-                ...(login.totp_secret === undefined ? {} : { totp_secret: login.totp_secret }),
-                ...pacingMember(options.persist?.pacingFor(account.id, login.username) ?? null),
-              },
-            }),
-      });
-    }
-    if (options.persist === undefined) return toJsonString({ accounts });
-    return toJsonString(options.hold?.() === true ? { accounts, persist_first: true, hold: true } : { accounts, persist_first: true });
+    return this.#accountsPayload(view, now).body;
   }
 
   /** `PUT /v1/stack/ops/sign-in-proxy`'s body: each pushed subscription account's handle, in id order (no password, D3). */
@@ -387,22 +463,32 @@ export class StackOpsService {
   }
   #signInProxySent: { readonly text: string; readonly at: number } | null = null;
 
-  async #push(view: StackOpsView, now: number, force = false): Promise<void> {
+  async #push(view: StackOpsView, now: number, force = false): Promise<boolean> {
     this.#kept = null;
     await this.#pushSignInProxy(view, now, force);
-    const body = this.accountsBody(view, now);
-    const until = this.#options.leaseUntil?.();
-    // The lease's end is part of what egress holds: a changed end (a renewal, a refusal) is pushed even with the same set.
-    const text = until === undefined ? body : `${body}\n${until}`;
+    const { body, empty } = this.#accountsPayload(view, now);
+    const lease = this.#options.leaseBound?.();
+    // The lease's bound is part of what egress holds: a changed revision or expiry (a renewal, a refusal) is pushed even with the same set.
+    const text = lease === undefined ? body : `${body}\n${lease.until}\n${lease.key}`;
     const sent = this.#sent;
-    if (!force && sent !== null && sent.text === text && now - sent.at < LANE_STACK_OPS_RESEND_MS) return;
-    const headers: Record<string, string> = { "content-type": "application/json", ...(until === undefined ? {} : { [LEASE_UNTIL_HEADER]: String(until) }) };
+    if (!force && sent !== null && sent.text === text && now - sent.at < LANE_STACK_OPS_RESEND_MS) return true;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      ...(lease === undefined ? {} : { [LEASE_UNTIL_HEADER]: String(lease.until), [LEASE_TTL_HEADER]: String(lease.ttlMs) }),
+    };
     const status = await this.#egress(STACK_OPS_ACCOUNTS_URL, { method: "PUT", headers, body });
-    if (status === null) return;
+    if (status === null) return false;
     if (status.status === 204) {
-      this.#sent = { text, at: now };
+      this.#sent = { text, at: now, empty };
       this.#sentHold = this.#options.persist !== undefined && this.#options.hold?.() === true;
-    } else this.#log({ level: "warn", event: "lane_stack_ops_push_failed", relay_id: this.#options.relayId, code: "status", status: status.status });
+      if (empty) {
+        this.#taken.clear();
+        this.#written.clear();
+      }
+      return true;
+    }
+    this.#log({ level: "warn", event: "lane_stack_ops_push_failed", relay_id: this.#options.relayId, code: "status", status: status.status });
+    return false;
   }
 
   async #readTokens(): Promise<void> {

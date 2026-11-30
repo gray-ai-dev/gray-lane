@@ -133,8 +133,7 @@ const filedRests = z.array(filedRestSchema).max(FILED_REST_KEYS_MAX);
 /**
  * `OutcomeMeasure` (@gray/endpoint `validMeasure`): latency, time to first token, output tokens, failure kind, and since
  * r17 a fifth member, 1 when the attempt's route was its session's established provider (else 0), which the shard
- * consumes for the long record. A bridge of an earlier release refuses five members (strict): the lane sends four then
- * (gateway lane/remote/endpoint.ts).
+ * consumes for the long record. The four-member tuple stays accepted for older entries; current entries always send five.
  */
 const measureMembers = [uintSchema, uintSchema.nullable(), uintSchema, z.enum(measureFailures).nullable()] as const;
 export const outcomeMeasureSchema = z.union([z.tuple(measureMembers), z.tuple([...measureMembers, z.union([z.literal(0n), z.literal(1n)])])]);
@@ -142,8 +141,7 @@ export type OutcomeMeasureDto = z.infer<typeof outcomeMeasureSchema>;
 
 /**
  * A buffered success's estimation point (r24, @gray/endpoint `ReleaseInput.est`): its uncached and cache-read input
- * tokens, two whole numbers. A bridge before r24 refuses the member (strict): the lane sends the release without it then
- * (gateway lane/remote/endpoint.ts), and the root counts no point of it.
+ * tokens, two whole numbers. Optional for older entries; current entries always send it when present.
  */
 export const estimationPointSchema = z.tuple([uintSchema, uintSchema]);
 
@@ -200,7 +198,14 @@ export const acquireInputSchema = z
 
 export type AcquireInputDto = z.infer<typeof acquireInputSchema>;
 
-const refusalReasons = ["unconfigured", "withdrawn", "breaker_open", "breaker_recovering", "busy", "circuit", "budget", "retry_concurrency", "resting"] as const satisfies readonly RefusalReason[];
+/**
+ * Header an entry sets on `endpoint.acquire` when its parser accepts `relay_decline_rest` as a refusal reason.
+ * Without it (an entry on a release before Z20), `gray-lane-bridge` maps `relay_decline_rest` to `breaker_open`
+ * with the same `retry_after_ms` so older strict parsers keep working across rolling deploys and rollbacks.
+ */
+export const ENDPOINT_DECLINE_REST_HEADER = "x-gray-endpoint-decline-rest";
+
+const refusalReasons = ["unconfigured", "withdrawn", "breaker_open", "breaker_recovering", "busy", "circuit", "budget", "retry_concurrency", "resting", "relay_decline_rest"] as const satisfies readonly RefusalReason[];
 
 /**
  * `AcquireResult`: a permit, or the shard's refusal with what it knows. `resting`, `rests` and `held_rests` (r16) come

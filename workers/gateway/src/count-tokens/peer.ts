@@ -56,7 +56,7 @@ export async function attemptPeer(run: CountRunCore, input: {
     return { kind: "pass" };
   }
   // The hop carries the entry's declared ops too, and Entry egress refuses a hop body past the stack's 4 MiB: the bytes
-  // measured are the hop's, as inference.ts `peerPlan` measures them.
+  // measured are the hop's, as inference.ts `stackPlan` measures them.
   if (overStackBody(received.length, hop.bytes.length)) return overStackLimit(run, route);
 
   const startedAt = clock();

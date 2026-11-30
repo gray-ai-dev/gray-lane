@@ -59,12 +59,13 @@ import type { LaneState, StackTransport } from "./types.ts";
 
 /**
  * A stack VM's backend mode (docs/confidential-lane-stack-routing.md section 4.5): a request an entry forwarded over
- * the peer hop, its envelope checked (`peer.ts`, checks 1 to 5), runs the S23 attempt exactly as the stack VM runs
- * one for a direct client, and answers in PR 2's frames (`@gray/lane-wire` peer.ts). It reads no snapshot and makes
- * no admission, permit, settle or record call (L3): money and records are the entry's, from the `end` frame.
+ * the peer hop, its envelope checked (`peer.ts`, checks 1 to 5), runs the S23 attempt and answers in PR 2's frames
+ * (`@gray/lane-wire` peer.ts). It is the only way a request reaches a stack VM's relay: the VM refuses every customer
+ * key (`lane_entry_required`). It reads no snapshot and makes no admission, permit, settle or record call (L3): money
+ * and records are the entry's, from the `end` frame.
  *
- * The attempt is the direct path's own pieces, in the order `InferenceRun` uses them for a stack route, so what a
- * direct client would have been written is what the `data` frames carry, byte for byte (L6):
+ * The attempt is made of the pieces `InferenceRun` answers a client with, so what the `data` frames carry is what a
+ * client of the relay's container is written, byte for byte (L6):
  *
  * - `StackCall` registers the rid at egress, calls the relay's container and releases what the feed records (S23,
  *   S24); its outcome when nothing can be released decides `vendor_error`, `relay_failed` or `not_dialed` (S25);
@@ -74,9 +75,9 @@ import type { LaneState, StackTransport } from "./types.ts";
  *   `response` (`completedResponse`, D129), and the hosted tool calls its stream reported go in `end.hosted_tool_calls`
  *   to an entry that reads them, since the entry gets that response alone.
  *
- * What differs from the direct path is only what is not the attempt's: the stream relay's `settle` records the usage
- * the vendor reported instead of charging it (the `end` frame's `usage`, `safe_usage_counters`' counters), the answer
- * limit is ANSWER_HELD_MAX_BYTES (the hold that sizes it is the entry's), and the client is the hop: no keep-alive is
+ * What differs from `InferenceRun`'s answer to a client is only what is not the attempt's: the stream relay's `settle`
+ * records the usage the vendor reported instead of charging it (the `end` frame's `usage`, `safe_usage_counters`'
+ * counters), the answer limit is ANSWER_HELD_MAX_BYTES (the hold that sizes it is the entry's), and the client is the hop: no keep-alive is
  * written into the bytes, the hop has its own comment from the moment the answer opens (egress's silence bound runs
  * from the connection, PR 3), and a hop that closes is a client that left with no read-on window (the entry has gone,
  * so nothing is read on for it). The hop closing is the request's signal aborting, which is reliable; the stream's
@@ -692,8 +693,8 @@ class BackendRun {
       return { outcome: "vendor_error", code: null };
     }
     const limited = call.feed.limited !== null;
-    // What a direct client would be answered: Gray's own 502 (`lane_relay_failed`, or `upstream_unavailable` when the
-    // attempt's bound ended it); the entry renders it.
+    // Gray's own 502 (`lane_relay_failed`, or `upstream_unavailable` when the attempt's bound ended it), which the
+    // entry renders for its client.
     this.#status = 502;
     this.#replacedError = true;
     this.#grayBody = true;

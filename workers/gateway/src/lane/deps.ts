@@ -271,7 +271,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     shardCounts: learned.shardCounts,
     // The endpoint ops over the bridge, and the roots a failure's rest is filed at (r16); the rests the shards said they
     // hold, which ranking reads, as the main gateway's index.ts wires them.
-    endpoints: remoteEndpointLocator(state.bridge, { now: state.state.now }),
+    endpoints: remoteEndpointLocator(state.bridge),
     endpointCounts: learned.endpointCounts,
     endpointRoots: remoteEndpointRootLocator(state.bridge),
     shardRests: learned.shardRests,

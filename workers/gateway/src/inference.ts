@@ -227,13 +227,16 @@ export class InferenceRun implements RunCore {
       response = await serving;
     } catch (error) {
       // A failure of Gray's own (a bug) before the response: free, recorded, and Gray's error.
-      if (this.settlement.billing === "charged") {
+      const wasCharged = this.settlement.billing === "charged";
+      if (wasCharged) {
         this.settlement.billing = "unsettled";
         this.settlement.charged = null;
         this.settlement.chargedSides = null;
         this.settlement.chargeSeq = null;
-      }
-      if (error instanceof ApiError) {
+        abandon(this, error, "request_failed");
+        this.log.deferRecord = false;
+        response = await closeRate(this, refuse(this, new ApiError(503, "billing_finalize_failed"), this.admitting.admission));
+      } else if (error instanceof ApiError) {
         cleanupInflight(this, error.code);
         response = await closeRate(this, refuse(this, error, this.admitting.admission));
       } else {

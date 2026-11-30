@@ -47,14 +47,18 @@ export { entryRerankAnswer } from "./apis/rerank.ts";
 export { systemOneAnswer } from "./apis/systemone.ts";
 export { audioContentType, audioTokenUsage, speechCharacters, transcriptAnswer, transcriptionBilled } from "./apis/audio.ts";
 export { entryImagesBilled, entryImagesStreamBilled, isImageLink } from "./apis/images.ts";
-export { type EgressPolicy, type Fetcher, isImage, isInlineImage, vetUrl } from "./apis/egress.ts";
+export { type EgressPolicy, type Fetcher, InlineImageScan, isImage, isInlineImage, vetUrl } from "./apis/egress.ts";
 export { MAX_PARTS, MAX_PART_LABEL, formBoundary, receiveForm } from "./apis/form.ts";
 export {
+  type VideoPricingModifiers,
+  type VideoSelectorPlan,
   DEFAULT_RESERVED_SECONDS,
   MAX_PROMPT_CHARS,
+  MAX_VIDEO_INPUT_IMAGES,
   VIDEO_CREATE_RESPONSE_BYTES,
   VIDEO_POLL_RESPONSE_BYTES,
   VIDEO_POLL_TIMEOUT_MS,
+  videoSelectors,
 } from "./apis/video.ts";
 export {
   type Billing,
