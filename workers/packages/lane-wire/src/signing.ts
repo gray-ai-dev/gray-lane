@@ -28,24 +28,25 @@ import { BRIDGE_LINE_PATTERN, type BridgeOp, type BridgeCall } from "./ops.ts";
  * - **body SHA-256**: the payload, exactly as sent. A GET (`snapshot.current`) signs the empty body,
  *   whose SHA-256 is the constant `e3b0c442...`.
  *
- * **The API version** (`x-gray-api-version`, D122'): version 2 means "`scheduler.forward` carries
- * `budget_ms`" (`scheduler.ts`); every other op is the same document at both versions. The CVM signs
- * with 2; the bridge accepts 1 and 2 and `checkBridgeRequestHeaders` says which arrived, so the bridge
- * reads a version-1 forward without `budget_ms` and gives it version 1's fixed deadline
- * (`SCHEDULER_FORWARD_V1_TIMEOUT_MS`), and refuses a version-1 forward that carries one and a
- * version-2 forward that does not. The version header is not in the signed message (the eight lines
- * above; signing it is the follow-up D118(a)), so whoever sits on the path can rewrite it, and that
- * buys a refusal only: the body is signed and each version's forward schema is strict, so a version-2
- * body read as version 1 is refused for its `budget_ms` and a version-1 body read as version 2 for
- * the lack of one, while every other op reads the same at both versions. Deploy order: lane-bridge
- * before a measured image built at or after this change (an older bridge refuses version 2 as
- * `bad_api_version`, so the mismatch fails loudly, never silently). A version-1 image built before
- * D109' sends no `budget_ms` and keeps working; one built between D109' and D122' sends it at version 1,
- * and every forward of its is refused, so it is replaced before or together with the bridge (D125).
- * Version 1 support is removed once no release list names a version-1 compose.
+ * **The API version** (`x-gray-api-version`, D122' & Z22):
+ * - version 2 means "`scheduler.forward` carries `budget_ms`" (`scheduler.ts`); every other op is the
+ *   same document at versions 1 and 2, and both versions sign the eight-line canonical string above.
+ * - version 3 means present extra headers listed in `LANE_BRIDGE_SIGNED_EXTRA_HEADERS`
+ *   (`x-gray-endpoint-decline-pacing`, `x-gray-endpoint-mode`) are bound into `canonicalBridgeMessage`
+ *   as sorted `name:value` lines appended after `body_sha256` (requests without those headers keep the
+ *   exact eight-line canonical string).
+ * The CVM signs with version 3; the bridge accepts 1, 2, and 3 (`LANE_BRIDGE_API_VERSIONS`) and
+ * `checkBridgeRequestHeaders` says which arrived. Calls arriving at version 1 or 2 verify over the
+ * eight-line string even if extra headers are present, so pre-Z22 entries, PR #1292 v2 entries, and
+ * R19b stack VMs continue working seamlessly during rollout. Deploy order: deploy `lane-bridge` before
+ * any Z22 entry image (an older bridge accepting `[1, 2]` refuses version 3 loudly with 401
+ * `bad_api_version`). Rewriting `x-gray-api-version` from 3 down to 2 on a v3 call that carries any
+ * `LANE_BRIDGE_SIGNED_EXTRA_HEADERS` header fails with 401 `bad_signature` because the bridge verifies
+ * eight lines against a 9/10-line signature. Version 1 and 2 support can be removed once no release
+ * list names a v1/v2 compose.
  *
  * Defaults, documented (design v2 section D and the precedent of `workers/credit/src/lib/auth.ts`):
- * - the API version is 2, and a bridge accepts 1 and 2 (`LANE_BRIDGE_API_VERSIONS`);
+ * - the API version is 3, and a bridge accepts 1, 2, and 3 (`LANE_BRIDGE_API_VERSIONS`);
  * - a timestamp may be at most 60 s from the verifier's clock (`LANE_BRIDGE_MAX_SKEW_MS`);
  * - a nonce is 16 random bytes as 32 lowercase hex characters, remembered for twice the window
  *   plus one millisecond (`LANE_BRIDGE_NONCE_TTL_MS`), so a timestamp's last accepted instant is
@@ -54,10 +55,10 @@ import { BRIDGE_LINE_PATTERN, type BridgeOp, type BridgeCall } from "./ops.ts";
  * - signatures are lowercase hex, 64 bytes, as every signature of this lane is (ACI Appendix A).
  */
 export const LANE_BRIDGE_DOMAIN = "gray-lane-bridge-v1";
-/** The version the CVM signs with (D122': `scheduler.forward` carries `budget_ms`). */
-export const LANE_BRIDGE_API_VERSION = 2;
-/** The versions a bridge accepts (D122'): 1 until no release list names a version-1 compose. */
-export const LANE_BRIDGE_API_VERSIONS = [1, 2] as const;
+/** The version the CVM signs with (v2: `scheduler.forward` carries `budget_ms`; v3: extra endpoint mode/pacing headers are bound into the signature). */
+export const LANE_BRIDGE_API_VERSION = 3;
+/** The versions a bridge accepts: 1 and 2 remain accepted during rollout for legacy entries and R19b stack VMs. */
+export const LANE_BRIDGE_API_VERSIONS = [1, 2, 3] as const;
 export type LaneBridgeApiVersion = (typeof LANE_BRIDGE_API_VERSIONS)[number];
 export const LANE_BRIDGE_MAX_SKEW_MS = 60_000;
 export const LANE_BRIDGE_NONCE_TTL_MS = 2 * LANE_BRIDGE_MAX_SKEW_MS + 1;
@@ -71,6 +72,31 @@ export const LANE_BRIDGE_HEADER = Object.freeze({
   nonce: "x-gray-nonce",
   signature: "x-gray-signature",
 } as const);
+
+/**
+ * Header an entry sets on `endpoint.acquire`, `endpoint.reserve_retry`, `endpoint.release`, and `endpoint.note`
+ * (`"stream"` or `"buffered"`) to tell the bridge the request's mode for per-mode `decline-rest` without adding
+ * new fields to the strict JSON request bodies. Covered by the Ed25519 bridge signature at API version 3+.
+ */
+export const ENDPOINT_MODE_HEADER = "x-gray-endpoint-mode";
+/**
+ * Header an entry sets on `endpoint.release` (`"1"`) alongside `outcome: { kind: "not_counted", reason: "relay_declined" }`
+ * when the decline was pacing/rate-limit caused (`relay_pacing_declined`). Z22 bridges upgrade it to
+ * `relay_pacing_declined` before calling `EndpointShardDO.release`. Covered by the Ed25519 bridge signature at API version 3+.
+ */
+export const ENDPOINT_DECLINE_PACING_HEADER = "x-gray-endpoint-decline-pacing";
+
+/**
+ * Extra request headers bound into `canonicalBridgeMessage` at bridge API version 3+ whenever present
+ * (in sorted lowercase order). Requests without these headers—and calls at API versions 1 and 2—keep
+ * the exact eight-line canonical string of `gray-lane-bridge-v1`; at API version 3+, adding, removing,
+ * or modifying any listed header (or downgrading `x-gray-api-version` to 2 when any is present)
+ * invalidates the Ed25519 signature.
+ */
+export const LANE_BRIDGE_SIGNED_EXTRA_HEADERS = [
+  ENDPOINT_DECLINE_PACING_HEADER,
+  ENDPOINT_MODE_HEADER,
+] as const;
 
 /**
  * Response header `gray-lane-bridge` puts on every error answer (`fail`), carrying the error table's
@@ -115,11 +141,49 @@ export interface BridgeSigningParts {
   readonly timestamp: string;
   readonly nonce: string;
   readonly bodySha256: string;
+  /**
+   * Extra signed headers (`LANE_BRIDGE_SIGNED_EXTRA_HEADERS`) present on the call, keyed by
+   * lowercase header name. Omitted or empty when none are sent (preserving the exact eight-line string).
+   */
+  readonly signedHeaders?: Readonly<Record<string, string>>;
 }
 
-/** The canonical string: eight lines joined by `\n`, no trailing newline. */
+function extractSignedExtraHeaders(source: Readonly<Record<string, string>> | BridgeHeaderReader | undefined): Record<string, string> | undefined {
+  if (source === undefined) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  if (typeof (source as BridgeHeaderReader).get === "function") {
+    const reader = source as BridgeHeaderReader;
+    for (const name of LANE_BRIDGE_SIGNED_EXTRA_HEADERS) {
+      const value = reader.get(name);
+      if (value !== null) {
+        out[name] = value;
+        count += 1;
+      }
+    }
+  } else {
+    const record = source as Readonly<Record<string, string>>;
+    const byLower = new Map<string, string>();
+    for (const [k, v] of Object.entries(record)) byLower.set(k.toLowerCase(), v);
+    for (const name of LANE_BRIDGE_SIGNED_EXTRA_HEADERS) {
+      const value = byLower.get(name);
+      if (value !== undefined) {
+        out[name] = value;
+        count += 1;
+      }
+    }
+  }
+  return count === 0 ? undefined : out;
+}
+
+/** The canonical string: eight lines (plus one `name:value` line per present signed extra header, sorted by name) joined by `\n`, no trailing newline. */
 export function canonicalBridgeMessage(parts: BridgeSigningParts): string {
-  return [LANE_BRIDGE_DOMAIN, parts.op, parts.target, parts.method.toUpperCase(), parts.path, parts.timestamp, parts.nonce, parts.bodySha256].join("\n");
+  const lines = [LANE_BRIDGE_DOMAIN, parts.op, parts.target, parts.method.toUpperCase(), parts.path, parts.timestamp, parts.nonce, parts.bodySha256];
+  if (parts.signedHeaders !== undefined) {
+    const extraNames = LANE_BRIDGE_SIGNED_EXTRA_HEADERS.filter((name) => parts.signedHeaders![name] !== undefined).sort();
+    for (const name of extraNames) lines.push(`${name}:${parts.signedHeaders[name]!}`);
+  }
+  return lines.join("\n");
 }
 
 /** An Ed25519 signer: the 32-byte seed, a function, or an object with `sign` (a `ReceiptKeyProvider` wrapper qualifies). */
@@ -140,15 +204,31 @@ export interface SignBridgeRequestInput {
   readonly nonce: string;
   readonly body: Uint8Array;
   readonly signingKey: BridgeSigner;
+  /** Optional request headers; any listed in `LANE_BRIDGE_SIGNED_EXTRA_HEADERS` are bound into the signature. */
+  readonly extraHeaders?: Readonly<Record<string, string>>;
 }
 
-function checkedParts(call: BridgeCall, timestamp: string, nonce: string, bodySha256: string): BridgeSigningParts {
+function checkedParts(call: BridgeCall, timestamp: string, nonce: string, bodySha256: string, signedHeaders?: Readonly<Record<string, string>>): BridgeSigningParts {
   if (!BRIDGE_LINE_PATTERN.test(call.target)) throw new BridgeWireError("invalid_target");
   if (!call.path.startsWith("/") || !BRIDGE_LINE_PATTERN.test(call.path)) throw new BridgeWireError("invalid_path");
   if (!LANE_BRIDGE_TIMESTAMP_PATTERN.test(timestamp)) throw new BridgeWireError("invalid_header", LANE_BRIDGE_HEADER.timestamp);
   if (!LANE_BRIDGE_NONCE_PATTERN.test(nonce)) throw new BridgeWireError("invalid_header", LANE_BRIDGE_HEADER.nonce);
   if (!LANE_BRIDGE_SHA256_PATTERN.test(bodySha256)) throw new BridgeWireError("invalid_header", "body_sha256");
-  return { op: call.op, target: call.target, method: call.method, path: call.path, timestamp, nonce, bodySha256 };
+  if (signedHeaders !== undefined) {
+    for (const [name, value] of Object.entries(signedHeaders)) {
+      if (!BRIDGE_LINE_PATTERN.test(value)) throw new BridgeWireError("invalid_header", name);
+    }
+  }
+  return {
+    op: call.op,
+    target: call.target,
+    method: call.method,
+    path: call.path,
+    timestamp,
+    nonce,
+    bodySha256,
+    ...(signedHeaders === undefined ? {} : { signedHeaders }),
+  };
 }
 
 /** The headers of one signed bridge call. */
@@ -157,7 +237,8 @@ export async function signBridgeRequest(input: SignBridgeRequestInput): Promise<
   if (!Number.isSafeInteger(input.timestampMs) || input.timestampMs <= 0) throw new BridgeWireError("invalid_timestamp", LANE_BRIDGE_HEADER.timestamp);
   const timestamp = String(input.timestampMs);
   const bodySha256 = sha256BareHex(input.body);
-  const parts = checkedParts(input.call, timestamp, input.nonce, bodySha256);
+  const signedHeaders = extractSignedExtraHeaders(input.extraHeaders);
+  const parts = checkedParts(input.call, timestamp, input.nonce, bodySha256, signedHeaders);
   const signature = await signWith(input.signingKey, new TextEncoder().encode(canonicalBridgeMessage(parts)));
   return {
     [LANE_BRIDGE_HEADER.apiVersion]: String(LANE_BRIDGE_API_VERSION),
@@ -203,7 +284,7 @@ export function checkBridgeRequestHeaders(input: CheckBridgeHeadersInput): Check
     return { ok: false, reason: "missing_header", detail: "a signed call carries all five headers" };
   }
   const version = LANE_BRIDGE_API_VERSIONS.find((accepted) => String(accepted) === apiVersion);
-  if (version === undefined) return { ok: false, reason: "bad_api_version", detail: `the bridge accepts versions ${LANE_BRIDGE_API_VERSIONS.join(" and ")}` };
+  if (version === undefined) return { ok: false, reason: "bad_api_version", detail: `the bridge accepts versions ${LANE_BRIDGE_API_VERSIONS.join(", ")}` };
   if (!LANE_BRIDGE_KEY_ID_PATTERN.test(keyId) || !LANE_BRIDGE_TIMESTAMP_PATTERN.test(timestamp) || !LANE_BRIDGE_NONCE_PATTERN.test(nonce) || !LANE_BRIDGE_SIGNATURE_PATTERN.test(signature)) {
     return { ok: false, reason: "bad_request", detail: "a header is not in its wire form" };
   }
@@ -237,9 +318,13 @@ export async function verifyBridgeRequest(input: VerifyBridgeRequestInput): Prom
   const signature = input.headers.get(LANE_BRIDGE_HEADER.signature)!;
   let parts: BridgeSigningParts;
   try {
-    parts = checkedParts(input.call, String(headers.timestampMs), headers.nonce, sha256BareHex(input.body));
+    // Extra endpoint mode/pacing headers are bound into the canonical string starting at API version 3.
+    // Versions 1 and 2 verify over the original eight-line string even if those headers are present
+    // (preserving rollout compatibility with PR #1292 v2 entries and R19b stack VMs).
+    const signedHeaders = headers.apiVersion >= 3 ? extractSignedExtraHeaders(input.headers) : undefined;
+    parts = checkedParts(input.call, String(headers.timestampMs), headers.nonce, sha256BareHex(input.body), signedHeaders);
   } catch {
-    return { ok: false, reason: "bad_request", detail: "the call's target or path is not a signed line" };
+    return { ok: false, reason: "bad_request", detail: "the call's target, path or signed header is not a signed line" };
   }
   const signatureBytes = lowerHexBytes(signature);
   if (signatureBytes === null) return { ok: false, reason: "bad_request", detail: "the signature is not hex" };

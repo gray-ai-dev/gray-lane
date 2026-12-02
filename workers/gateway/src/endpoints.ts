@@ -397,6 +397,8 @@ export interface ReleaseFacts {
    * tokens, beside the measure's output tokens and latency (inference.ts `estimationPoint`).
    */
   readonly est?: readonly [u: number, c: number];
+  /** Request delivery mode carried on release so restarted or reset shards keep stream vs buffered decline isolation. */
+  readonly stream?: boolean;
 }
 
 /**
@@ -407,10 +409,25 @@ export interface ReleaseFacts {
 export async function releasePermit(locate: EndpointLocator, region: LocationHint, permit: PermitToken, outcome: Outcome, upstreamMayStillWork: boolean, facts: ReleaseFacts = {}): Promise<void> {
   const input = { permit, outcome, upstreamMayStillWork, ...facts };
   const targetRegion = permitRegion(permit, region);
+  const isPacingDecline = outcome.kind === "not_counted" && outcome.reason === "relay_pacing_declined";
+  const isInvalidOutcome = (error: unknown): boolean => error instanceof Error && error.message.includes("invalid outcome");
   try {
     await bounded(locate(permit.shard, targetRegion).release({ ...input, retry: false }));
   } catch (error) {
     try {
+      // Rolling-deploy / partial-rollback safety (matching lane-bridge): an older EndpointShardDO rejects
+      // `relay_pacing_declined` with `RangeError: invalid outcome ...`. Fall back once to `relay_declined`
+      // with `retry: false` (the first call threw before mutating shard state) so permits never leak until deadline.
+      if (isPacingDecline && isInvalidOutcome(error)) {
+        await bounded(
+          locate(permit.shard, targetRegion).release({
+            ...input,
+            outcome: { kind: "not_counted", reason: "relay_declined" },
+            retry: false,
+          }),
+        );
+        return;
+      }
       // A first try lost in a reset of the shard is counted by the restarted shard (@gray/endpoint `ReleaseInput.afterReset`).
       await bounded(locate(permit.shard, targetRegion).release({ ...input, retry: true, ...(objectReset(error) ? { afterReset: true } : {}) }));
     } catch {

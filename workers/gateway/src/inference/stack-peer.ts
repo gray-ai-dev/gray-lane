@@ -4,7 +4,7 @@
  * the client and the receipt are told of the stack's stream.
  */
 import { StackEventsChain } from "@gray/attest";
-import { ApiError, type Outcome as RetryOutcome, type Stop, bareOutcome, classify, classifyEvent, headerReader, retryAfterSeconds, shapeOf, upstreamUnavailable } from "@gray/errors";
+import { ApiError, CLIENT_RETRY_AFTER_MAX_SECONDS, type Outcome as RetryOutcome, type Stop, bareOutcome, classify, classifyEvent, headerReader, retryAfterSeconds, shapeOf, upstreamUnavailable } from "@gray/errors";
 import type { Json } from "@gray/json";
 import { type LaneProtocol, type LaneStackVendor, StackEventDigester, checkOfficialUpstream } from "@gray/lane";
 import { PEER_GATE_REFUSED } from "@gray/lane-wire";
@@ -421,13 +421,34 @@ export function stackVendorAnswered(run: StackPeerRun, d: Dispatcher, stop: Stop
   const answer = run.stackPeer.stackVendorAnswer;
   run.stackPeer.stackVendorAnswer = null;
   if (answer === null || stop === "client_left" || d.heldToTell() !== null) return null;
-  // When every route failed with a rate limit or pacing decline and another route has a strictly shorter Retry-After
-  // than the earlier vendor 429, defer to `d.lastError()` so the earliest wait wins instead of the stale longer 429.
-  if (answer.throttled && d.allFailuresThrottled()) {
-    const leastMs = d.tried.leastRetryAfterMs;
-    if (leastMs !== undefined && (answer.retryAfterMs === undefined || retryAfterSeconds(leastMs) < retryAfterSeconds(answer.retryAfterMs))) {
+  if (answer.throttled) {
+    // Never pass through a vendor 429 whose Retry-After exceeds the outbound client cap (F5 / GW-11);
+    // defer to `d.lastError()` which chooses any shorter route wait or falls back to 502.
+    if (answer.retryAfterMs !== undefined && retryAfterSeconds(answer.retryAfterMs) > BigInt(CLIENT_RETRY_AFTER_MAX_SECONDS)) {
       return null;
     }
+    // Use the single canonical exhausted verdict over counted failures (matching `Dispatcher.lastError()`):
+    // when every counted failure was throttled/pacing-declined and the verdict picks a strictly shorter wait
+    // (or falls back to 502 because every counted wait exceeded the cap), defer to `d.lastError()`.
+    const verdict = d.exhaustedVerdict();
+    if (verdict.kind === "http429") {
+      if (verdict.retryAfterMs !== undefined && (answer.retryAfterMs === undefined || retryAfterSeconds(verdict.retryAfterMs) < retryAfterSeconds(answer.retryAfterMs))) {
+        return null;
+      }
+    } else if (d.allFailuresThrottled()) {
+      return null;
+    }
+  }
+  const capSeconds = BigInt(CLIENT_RETRY_AFTER_MAX_SECONDS);
+  if (answer.error.retryAfter !== undefined && answer.error.retryAfter > capSeconds) {
+    if (answer.error.status === 429) return null;
+    const cappedError = answer.error.withRetryAfter(capSeconds);
+    if (answer.passthrough === null) return { error: cappedError, vendorAnswer: true };
+    const cappedHeaders: Record<string, string> = {};
+    for (const [name, value] of Object.entries(answer.passthrough.headers)) {
+      cappedHeaders[name] = name.toLowerCase() === "retry-after" ? String(CLIENT_RETRY_AFTER_MAX_SECONDS) : value;
+    }
+    return { error: cappedError, vendorAnswer: true, passthrough: { ...answer.passthrough, headers: cappedHeaders }, served: answer.serve };
   }
   return { error: answer.error, vendorAnswer: true, ...(answer.passthrough === null ? {} : { passthrough: answer.passthrough, served: answer.serve }) };
 }

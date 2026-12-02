@@ -183,6 +183,7 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   const est = estimationPoint(attempt, charged);
   const release: ReleaseFacts = {
     ...rest,
+    stream: run.facts.stream === true,
     measure,
     ...(est === null ? {} : { est }),
     // The shard's view of the account-block gates hears the answer too (a refusal's block comes in `facts`).

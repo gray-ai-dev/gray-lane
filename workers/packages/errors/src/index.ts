@@ -17,6 +17,7 @@ export * from "./catalog.ts";
 export * from "./category.ts";
 export * from "./classify.ts";
 export * from "./dispatch.ts";
+export * from "./exhausted.ts";
 export * from "./money.ts";
 export * from "./upstream.ts";
 export * from "./rests.ts";

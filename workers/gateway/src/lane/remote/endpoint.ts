@@ -77,12 +77,16 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
   async release(input: ReleaseInput): Promise<ReleaseResult> {
     const pacing = input.outcome.kind === "not_counted" && input.outcome.reason === "relay_pacing_declined";
     const wireInput: ReleaseInput = pacing ? { ...input, outcome: { kind: "not_counted", reason: "relay_declined" } } : input;
+    const headers: Record<string, string> = {
+      ...(input.stream === undefined ? {} : { [ENDPOINT_MODE_HEADER]: input.stream === false ? "buffered" : "stream" }),
+      ...(pacing ? { [ENDPOINT_DECLINE_PACING_HEADER]: "1" } : {}),
+    };
     return endpointReleaseResultOf(
       await this.call(
         "endpoint.release",
         bridgeCall("endpoint.release", this.#target()),
         endpointReleaseInputDtoOf(wireInput),
-        pacing ? { headers: { [ENDPOINT_DECLINE_PACING_HEADER]: "1" } } : {},
+        Object.keys(headers).length === 0 ? {} : { headers },
       ),
     );
   }

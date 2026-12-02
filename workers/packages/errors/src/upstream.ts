@@ -523,6 +523,25 @@ export function rateLimited(retryAfterMs: number | undefined): ApiError {
     .withRetryAfter(seconds);
 }
 
+/**
+ * `429 upstream_rate_limited` when relay pacing or quota exhaustion caused every candidate route to decline
+ * (with or without vendor 429s). Uses quota wording instead of provider rate limiting while keeping the same
+ * machine-readable error code and `Retry-After` contract.
+ */
+export function quotaRateLimited(retryAfterMs: number | undefined): ApiError {
+  const error = new ApiError(429, "upstream_rate_limited").withMeta("limit_source", "provider_rate_limit");
+  if (retryAfterMs === undefined) {
+    return error
+      .withMessage("Every provider that could serve this request has reached its quota limit, and none said for how long. Retry later, or choose another model.")
+      .withMeta("remedy_hint", "Retry later, or choose another model.");
+  }
+  const seconds = retrySeconds(retryAfterMs);
+  return error
+    .withMessage(`Every provider that could serve this request has reached its quota limit. Retry in ${seconds} seconds.`)
+    .withMeta("remedy_hint", "Retry after retry-after, or choose another model.")
+    .withRetryAfter(seconds);
+}
+
 /** `502 upstream_auth_failed`: the provider's upstream refused Gray's credential or the provider's account. */
 export function credentialRefused(model: string): ApiError {
   return new ApiError(502, "upstream_auth_failed").withMessage(

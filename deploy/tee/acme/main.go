@@ -78,23 +78,42 @@ const (
 	tempPrefix = ".gray-acme-"
 	// The D96 symlink to the canonical pair.
 	legacyCurrent = "current"
+	// Maximum DNS names on one entry certificate, matching @gray/lane-wire ACME_NAMES_MAX (32).
+	acmeNamesMax = 32
 )
 
 var defaultDirectories = []string{googleDirectory, letsEncryptDirectory}
 
 // The DNS name the certificate is for. `localhost` is allowed for the simulator; production is a
-// usefallback.com subdomain (D45).
+// public hostname (D45).
 var domainRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+
+// Multi-label lower-case DNS hostname (2+ labels), matching app-compose TLS_HOST, entrypoint DNS_NAME,
+// gateway entry.ts DNS_NAME, and @gray/lane-wire ACME_CHALLENGE_NAME_PATTERN.
+var multiLabelDomainRE = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func isDNSName(name string) bool {
+	return len(name) > 0 && len(name) <= 253 && domainRE.MatchString(name)
+}
+
+// isCertifiableDNSName checks the unified multi-label DNS rule shared with Node and TypeScript:
+// lower-case, 2+ labels, 1..253 bytes, labels 1..63 bytes, no whitespace, and not RFC 2606 `.invalid`.
+func isCertifiableDNSName(name string) bool {
+	return len(name) > 0 && len(name) <= 253 && multiLabelDomainRE.MatchString(name) && !strings.HasSuffix(name, ".invalid")
+}
 
 type config struct {
 	// SelfSigned is self-signed mode (selfsigned.go): only KeyDir is set besides it.
 	SelfSigned bool
 	Domain     string
 	// ReplicaDomain is an entry replica's own name (TLS_REPLICA_DOMAIN), or "" for a single entry. When set, the
-	// certificate names Domain and ReplicaDomain, and both are validated by dns-01 through DNS01Socket.
+	// certificate names Domain and ReplicaDomain (plus any ExtraDomains), and all are validated by dns-01 through DNS01Socket.
 	ReplicaDomain string
+	// ExtraDomains are additional SANs (TLS_EXTRA_DOMAINS) ordered alongside Domain (and ReplicaDomain, when set).
+	// When non-empty, all names are validated by dns-01 through DNS01Socket.
+	ExtraDomains []string
 	// DNS01Socket is the entrypoint's unix socket lego's httpreq provider posts present and cleanup to; set exactly
-	// when ReplicaDomain is.
+	// when ReplicaDomain or ExtraDomains is set.
 	DNS01Socket string
 	// DNS01Resolvers are the simulator's DNS servers (host:port) for lego's propagation check; production leaves
 	// them unset and lego uses the system's resolvers and the zone's authoritative servers.
@@ -222,7 +241,7 @@ func configFromEnv(getenv func(string) string) (config, error) {
 	if domain == "" {
 		return config{}, usagef("TLS_DOMAIN is not set")
 	}
-	if len(domain) > 253 || !domainRE.MatchString(domain) {
+	if !isDNSName(domain) {
 		return config{}, usagef("TLS_DOMAIN %q is not a lower-case DNS name", domain)
 	}
 
@@ -259,7 +278,7 @@ func configFromEnv(getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 
-	replica, socket, resolvers, err := dns01FromEnv(getenv, domain)
+	replica, extraDomains, socket, resolvers, err := dns01FromEnv(getenv, domain)
 	if err != nil {
 		return config{}, err
 	}
@@ -282,33 +301,73 @@ func configFromEnv(getenv func(string) string) (config, error) {
 		eab = &eabCredentials{KID: kid, HMACKey: hmacKey}
 	}
 
-	return config{Domain: domain, ReplicaDomain: replica, DNS01Socket: socket, DNS01Resolvers: resolvers, CAs: cas, Email: email, StateDir: stateDir, KeyDir: keyDir, ChallengeHost: host, ChallengePort: port, EAB: eab}, nil
+	return config{Domain: domain, ReplicaDomain: replica, ExtraDomains: extraDomains, DNS01Socket: socket, DNS01Resolvers: resolvers, CAs: cas, Email: email, StateDir: stateDir, KeyDir: keyDir, ChallengeHost: host, ChallengePort: port, EAB: eab}, nil
 }
 
-// dns01FromEnv reads an entry replica's settings (docs/design/entry-replicas.md ER5): TLS_REPLICA_DOMAIN and
-// ACME_DNS01_SOCKET together or neither, and ACME_DNS01_RESOLVERS (the simulator's) only with them. A single entry
-// sets none, and its order is tls-alpn-01 for TLS_DOMAIN alone.
-func dns01FromEnv(getenv func(string) string, domain string) (string, string, []string, error) {
-	replica := strings.TrimSpace(getenv("TLS_REPLICA_DOMAIN"))
+// dns01FromEnv reads an entry replica's or multi-SAN order's settings (docs/design/entry-replicas.md ER5):
+// TLS_REPLICA_DOMAIN and/or TLS_EXTRA_DOMAINS require ACME_DNS01_SOCKET, and ACME_DNS01_RESOLVERS (the simulator's)
+// is accepted only with them. A single entry sets none, and its order is tls-alpn-01 for TLS_DOMAIN alone.
+func dns01FromEnv(getenv func(string) string, domain string) (string, []string, string, []string, error) {
+	replica := getenv("TLS_REPLICA_DOMAIN")
+	rawExtra := getenv("TLS_EXTRA_DOMAINS")
 	socket := strings.TrimSpace(getenv("ACME_DNS01_SOCKET"))
 	resolverList := strings.TrimSpace(getenv("ACME_DNS01_RESOLVERS"))
-	if replica == "" {
-		if socket != "" || resolverList != "" {
-			return "", "", nil, usagef("ACME_DNS01_SOCKET or ACME_DNS01_RESOLVERS is set without TLS_REPLICA_DOMAIN: only an entry replica orders by dns-01; a single entry orders by tls-alpn-01 (D45)")
+	if replica != "" {
+		if !isCertifiableDNSName(replica) {
+			return "", nil, "", nil, usagef("TLS_REPLICA_DOMAIN %q is not a lower-case DNS name", replica)
 		}
-		return "", "", nil, nil
+		if replica == domain {
+			return "", nil, "", nil, usagef("TLS_REPLICA_DOMAIN is TLS_DOMAIN: a replica's name is a name of its own (docs/design/entry-replicas.md ER2)")
+		}
 	}
-	if len(replica) > 253 || !domainRE.MatchString(replica) {
-		return "", "", nil, usagef("TLS_REPLICA_DOMAIN %q is not a lower-case DNS name", replica)
+	var extraDomains []string
+	if rawExtra != "" {
+		seen := map[string]bool{}
+		for _, name := range strings.Split(rawExtra, ",") {
+			if name == "" {
+				return "", nil, "", nil, usagef("TLS_EXTRA_DOMAINS has an empty entry")
+			}
+			if !isCertifiableDNSName(name) {
+				return "", nil, "", nil, usagef("TLS_EXTRA_DOMAINS entry %q is not a lower-case DNS name", name)
+			}
+			if name == domain {
+				return "", nil, "", nil, usagef("TLS_EXTRA_DOMAINS entry %q is TLS_DOMAIN: extra names must be distinct from the shared name", name)
+			}
+			if replica != "" && name == replica {
+				return "", nil, "", nil, usagef("TLS_EXTRA_DOMAINS entry %q is TLS_REPLICA_DOMAIN: extra names must be distinct from the replica name", name)
+			}
+			if seen[name] {
+				return "", nil, "", nil, usagef("TLS_EXTRA_DOMAINS lists %q more than once", name)
+			}
+			seen[name] = true
+			extraDomains = append(extraDomains, name)
+		}
 	}
-	if replica == domain {
-		return "", "", nil, usagef("TLS_REPLICA_DOMAIN is TLS_DOMAIN: a replica's name is a name of its own (docs/design/entry-replicas.md ER2)")
+	totalNames := 1 + len(extraDomains)
+	if replica != "" {
+		totalNames++
+	}
+	if totalNames > acmeNamesMax {
+		return "", nil, "", nil, usagef("certificate requests %d DNS names, exceeding ACME_NAMES_MAX (%d)", totalNames, acmeNamesMax)
+	}
+	if replica == "" && len(extraDomains) == 0 {
+		if socket != "" || resolverList != "" {
+			return "", nil, "", nil, usagef("ACME_DNS01_SOCKET or ACME_DNS01_RESOLVERS is set without TLS_REPLICA_DOMAIN or TLS_EXTRA_DOMAINS: only an entry replica or multi-SAN order uses dns-01; a single entry orders by tls-alpn-01 (D45)")
+		}
+		return "", nil, "", nil, nil
 	}
 	if socket == "" {
-		return "", "", nil, usagef("TLS_REPLICA_DOMAIN is set without ACME_DNS01_SOCKET: an entry replica orders by dns-01 through the entrypoint's endpoint (docs/design/entry-replicas.md ER5)")
+		switch {
+		case replica != "" && len(extraDomains) == 0:
+			return "", nil, "", nil, usagef("TLS_REPLICA_DOMAIN is set without ACME_DNS01_SOCKET: an entry replica orders by dns-01 through the entrypoint's endpoint (docs/design/entry-replicas.md ER5)")
+		case replica == "":
+			return "", nil, "", nil, usagef("TLS_EXTRA_DOMAINS is set without ACME_DNS01_SOCKET: a multi-SAN order uses dns-01 through the entrypoint's endpoint")
+		default:
+			return "", nil, "", nil, usagef("TLS_REPLICA_DOMAIN and TLS_EXTRA_DOMAINS are set without ACME_DNS01_SOCKET: a multi-SAN order uses dns-01 through the entrypoint's endpoint")
+		}
 	}
 	if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket {
-		return "", "", nil, usagef("ACME_DNS01_SOCKET %q is not a clean absolute path", socket)
+		return "", nil, "", nil, usagef("ACME_DNS01_SOCKET %q is not a clean absolute path", socket)
 	}
 	var resolvers []string
 	if resolverList != "" {
@@ -316,24 +375,26 @@ func dns01FromEnv(getenv func(string) string, domain string) (string, string, []
 			address := strings.TrimSpace(entry)
 			host, port, err := net.SplitHostPort(address)
 			if err != nil || net.ParseIP(host) == nil {
-				return "", "", nil, usagef("ACME_DNS01_RESOLVERS entry %q is not ip:port", address)
+				return "", nil, "", nil, usagef("ACME_DNS01_RESOLVERS entry %q is not ip:port", address)
 			}
 			if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
-				return "", "", nil, usagef("ACME_DNS01_RESOLVERS entry %q does not name a port", address)
+				return "", nil, "", nil, usagef("ACME_DNS01_RESOLVERS entry %q does not name a port", address)
 			}
 			resolvers = append(resolvers, address)
 		}
 	}
-	return replica, socket, resolvers, nil
+	return replica, extraDomains, socket, resolvers, nil
 }
 
-// names are the certificate's names, the shared name first: TLS_DOMAIN alone for a single entry, and the replica's
-// own name beside it for an entry replica.
+// names are the certificate's names, the shared name first, followed by the replica name (when set) and any extra SANs.
 func (cfg config) names() []string {
-	if cfg.ReplicaDomain == "" {
-		return []string{cfg.Domain}
+	out := make([]string, 0, 1+1+len(cfg.ExtraDomains))
+	out = append(out, cfg.Domain)
+	if cfg.ReplicaDomain != "" {
+		out = append(out, cfg.ReplicaDomain)
 	}
-	return []string{cfg.Domain, cfg.ReplicaDomain}
+	out = append(out, cfg.ExtraDomains...)
+	return out
 }
 
 // namesText is names for the log: TLS_DOMAIN alone, as before, for a single entry.
@@ -471,7 +532,7 @@ func execute(cfg config, d deps) error {
 	if err != nil {
 		return fmt.Errorf("generate the certificate key: %w", err)
 	}
-	if cfg.ReplicaDomain != "" {
+	if cfg.DNS01Socket != "" {
 		d.logf("gray-acme: challenge=dns-01 names=%s (the lane bridge writes the TXT record through the entrypoint)", cfg.namesText())
 	}
 	tried := make([]string, 0, len(cfg.CAs))

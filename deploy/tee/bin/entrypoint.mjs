@@ -713,6 +713,86 @@ export function replicaFragments(replica, stopSocket = null) {
   return { REPLICA_BINDINGS: lines.join("\n"), REPLICA_SERVICES: services.join("\n") };
 }
 
+/** Unified multi-label certifiable DNS check (matches app-compose TLS_HOST, gateway entry.ts, and gray-acme). */
+function isCertifiableDnsName(name) {
+  return DNS_NAME.test(name) && !name.endsWith(".invalid");
+}
+
+/**
+ * Multi-SAN extra TLS domains for an entry (TLS_EXTRA_DOMAINS and TLS_EXTRA_REPLICA_DOMAIN_PATTERNS): static
+ * lower-case multi-label DNS names and/or replica patterns each holding `{n}` once, rendered with LANE_REPLICA.
+ * Every rendered name is a certifiable lower-case DNS name (no whitespace, no `.invalid`) distinct from TLS_DOMAIN,
+ * TLS_REPLICA_DOMAIN, and every other extra name, and total SANs per entry cannot exceed ACME_NAMES_MAX (32).
+ * Refused in the relay-stack layout (a stack VM has no public name); TLS_EXTRA_REPLICA_DOMAIN_PATTERNS is refused
+ * without LANE_REPLICA. Returns [] when neither setting is set.
+ */
+export function extraTlsLayout(env, stack, replica) {
+  const rawDomains = env.TLS_EXTRA_DOMAINS ?? "";
+  const rawPatterns = env.TLS_EXTRA_REPLICA_DOMAIN_PATTERNS ?? "";
+  if (stack !== null && (rawDomains !== "" || rawPatterns !== "")) {
+    fail("TLS_EXTRA_DOMAINS and TLS_EXTRA_REPLICA_DOMAIN_PATTERNS are an entry's settings, never set in the relay-stack layout: a stack VM has no public name (relay-outbound-only §3.9)");
+  }
+  if (rawDomains === "" && rawPatterns === "") return [];
+  const shared = env.TLS_DOMAIN ?? "";
+  if (shared === "") fail("TLS_EXTRA_DOMAINS and TLS_EXTRA_REPLICA_DOMAIN_PATTERNS require TLS_DOMAIN: extra names stand beside the shared name");
+  const seen = new Set([shared]);
+  if (replica !== null) seen.add(replica.domain);
+  const extraDomains = [];
+  if (rawDomains !== "") {
+    for (const name of rawDomains.split(",")) {
+      if (name === "") fail("TLS_EXTRA_DOMAINS has an empty entry");
+      if (!isCertifiableDnsName(name)) fail(`TLS_EXTRA_DOMAINS entry ${name} is not a lower-case DNS name`);
+      if (name === shared) fail("TLS_EXTRA_DOMAINS must not repeat TLS_DOMAIN: extra names are distinct from the shared name");
+      if (replica !== null && name === replica.domain) fail("TLS_EXTRA_DOMAINS must not repeat TLS_REPLICA_DOMAIN: extra names are distinct from the replica name");
+      if (seen.has(name)) fail(`TLS_EXTRA_DOMAINS lists ${name} more than once`);
+      seen.add(name);
+      extraDomains.push(name);
+    }
+  }
+  if (rawPatterns !== "") {
+    const patterns = rawPatterns.split(",");
+    for (const pattern of patterns) {
+      if (pattern === "") fail("TLS_EXTRA_REPLICA_DOMAIN_PATTERNS has an empty entry");
+      if (pattern.split(REPLICA_PLACEHOLDER).length !== 2) {
+        fail(`TLS_EXTRA_REPLICA_DOMAIN_PATTERNS entries hold ${REPLICA_PLACEHOLDER} exactly once, where a replica's index goes`);
+      }
+    }
+    if (replica === null) {
+      fail("TLS_EXTRA_REPLICA_DOMAIN_PATTERNS is set without LANE_REPLICA: extra replica domain patterns need a replica's index");
+    }
+    for (const pattern of patterns) {
+      const domain = pattern.replace(REPLICA_PLACEHOLDER, replica.index);
+      if (!isCertifiableDnsName(domain)) fail("TLS_EXTRA_REPLICA_DOMAIN_PATTERNS does not render a lower-case DNS name for this replica's index");
+      if (domain === shared) fail("TLS_EXTRA_REPLICA_DOMAIN_PATTERNS renders TLS_DOMAIN for this replica's index: extra names are distinct from the shared name");
+      if (domain === replica.domain) fail("TLS_EXTRA_REPLICA_DOMAIN_PATTERNS renders TLS_REPLICA_DOMAIN for this replica's index: extra names are distinct from the replica name");
+      if (seen.has(domain)) fail(`TLS_EXTRA_REPLICA_DOMAIN_PATTERNS renders duplicate extra domain ${domain} for this replica's index`);
+      seen.add(domain);
+      extraDomains.push(domain);
+    }
+  }
+  const totalNames = 1 + (replica === null ? 0 : 1) + extraDomains.length;
+  if (totalNames > ACME_NAMES_MAX) {
+    fail(`certificate requests ${totalNames} DNS names, exceeding ACME_NAMES_MAX (${ACME_NAMES_MAX})`);
+  }
+  return extraDomains;
+}
+
+/**
+ * The template fragment for multi-SAN extra domains: binds TLS_EXTRA_DOMAINS only when non-empty so boots without
+ * extra domains render the template byte-for-byte identically. Exported for the host e2e's renderers.
+ */
+export function extraTlsFragments(extraDomains) {
+  if (!Array.isArray(extraDomains) || extraDomains.length === 0) return { EXTRA_TLS_BINDINGS: "" };
+  const joined = extraDomains.join(",");
+  if (!SAFE.test(joined)) fail("TLS_EXTRA_DOMAINS holds characters a workerd config string cannot carry");
+  const lines = [
+    "          # Multi-SAN extra domains attested beside TLS_DOMAIN.",
+    `          ( name = "TLS_EXTRA_DOMAINS", text = "${joined}" ),`,
+    "",
+  ];
+  return { EXTRA_TLS_BINDINGS: lines.join("\n") };
+}
+
 /**
  * docs/design/relay-outbound-only.md §3.2, §3.8: the lane's peerlink, or null when the compose names none. Both layouts
  * run gray-peerlink in its own container and share its unix socket with the lane (`PEERLINK_SOCKET`, an absolute path
@@ -904,19 +984,49 @@ export function passWorkerdOutput(child, { stdout = process.stdout, stderr = pro
 }
 
 /**
- * D133: run gray-acme and wait for its exit status and its stderr lines. Each line goes on to this process's stderr as
- * it arrives, without addresses (`withoutAddresses`); the lines are what a failed run reports (`acmeReport`). A child
- * without a stderr stream (a test's fake) has no lines.
+ * D133: run gray-acme and wait for its exit status and its stderr lines, bounded by an outer deadline strictly longer
+ * than the sum of gray-acme's inner per-name DNS-01 and per-CA timeouts (`acmeRunTimeoutMs`). Each line goes on to this
+ * process's stderr as it arrives, without addresses (`withoutAddresses`); the lines are what a failed run reports
+ * (`acmeReport`). A child without a stderr stream (a test's fake) has no lines.
  */
-function runAcme(spawnProcess, command, env, error) {
+function runAcme(spawnProcess, command, env, error, { timeoutMs, killGraceMs = ACME_KILL_GRACE_MS } = {}) {
   return new Promise((resolveRun, rejectRun) => {
     const child = spawnProcess(command, [], { stdio: ["ignore", "inherit", "pipe"], env });
     const lines = [];
     let exited = null;
     let closed = child.stderr === undefined || child.stderr === null;
-    const settle = () => {
-      if (exited !== null && closed) resolveRun({ ...exited, lines });
+    let timedOut = false;
+    let deadlineTimer = null;
+    let killTimer = null;
+    const clearTimers = () => {
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      if (killTimer !== null) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
     };
+    const settle = () => {
+      if (exited !== null && closed) {
+        clearTimers();
+        resolveRun({ ...exited, lines, timedOut });
+      }
+    };
+    if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      deadlineTimer = setTimeout(() => {
+        if (exited !== null) return;
+        timedOut = true;
+        error(`lane: ${command} exceeded its ${Math.ceil(timeoutMs / 1000)} s outer deadline; sending SIGTERM`);
+        child.kill?.("SIGTERM");
+        killTimer = setTimeout(() => {
+          if (exited !== null) return;
+          error(`lane: ${command} still running after SIGTERM; sending SIGKILL`);
+          child.kill?.("SIGKILL");
+        }, killGraceMs);
+      }, timeoutMs);
+    }
     if (!closed) {
       const reader = createInterface({ input: child.stderr, crlfDelay: Infinity });
       reader.on("line", (raw) => {
@@ -931,7 +1041,10 @@ function runAcme(spawnProcess, command, env, error) {
         settle();
       });
     }
-    child.on("error", rejectRun);
+    child.on("error", (thrown) => {
+      clearTimers();
+      rejectRun(thrown);
+    });
     child.on("exit", (code, signal) => {
       exited = { code, signal };
       settle();
@@ -1101,6 +1214,37 @@ const ACME_DNS01_BODY_MAX = 1024;
  * gray-acme's httpreq client waits 30 s (deploy/tee/acme/issuer.go `dns01CallTimeout`), so it reads this answer.
  */
 export const ACME_CHALLENGE_CALL_MS = 20_000;
+/** Maximum total DNS SANs an entry certificate may request, matching @gray/lane-wire ACME_NAMES_MAX (32). */
+export const ACME_NAMES_MAX = 32;
+/** Paired ACME outer/inner timeout budgets: outer deadline is strictly longer than the sum of inner waits. */
+export const ACME_DNS01_CALL_MS = 30_000;
+export const ACME_DNS01_PROPAGATION_WAIT_MS = 120_000;
+export const ACME_CA_ORDER_OVERHEAD_MS = 90_000;
+export const ACME_DEFAULT_CA_COUNT = 2;
+export const ACME_RUN_GRACE_MS = 30_000;
+export const ACME_KILL_GRACE_MS = 5_000;
+
+/** Number of CAs gray-acme will attempt for this boot (ACME_DIRECTORY_URLS, ACME_DIRECTORY_URL, or the 2 defaults). */
+export function acmeCaCount(env) {
+  const list = (env.ACME_DIRECTORY_URLS ?? "").trim();
+  if (list !== "") return Math.max(1, list.split(",").filter((entry) => entry.trim() !== "").length);
+  const single = (env.ACME_DIRECTORY_URL ?? "").trim();
+  if (single !== "") return 1;
+  return ACME_DEFAULT_CA_COUNT;
+}
+
+/**
+ * Outer deadline for one gray-acme run, strictly greater than the sum of inner per-name DNS-01 present/cleanup calls,
+ * propagation wait, and per-CA validation overhead across all configured CAs.
+ */
+export function acmeRunTimeoutMs(nameCount, caCount = ACME_DEFAULT_CA_COUNT, dns01 = true) {
+  const names = Math.max(1, Math.trunc(nameCount));
+  const cas = Math.max(1, Math.trunc(caCount));
+  const perCaInnerMs = dns01
+    ? ACME_DNS01_PROPAGATION_WAIT_MS + (2 * names * ACME_DNS01_CALL_MS) + ACME_CA_ORDER_OVERHEAD_MS
+    : ACME_CA_ORDER_OVERHEAD_MS + 60_000;
+  return cas * perCaInnerMs + ACME_RUN_GRACE_MS;
+}
 /** A bridge error code as the wire spells it (`@gray/lane-wire` error codes: lower-case words and underscores). */
 const BRIDGE_ERROR_CODE = /^[a-z0-9_]{1,64}$/;
 
@@ -1397,7 +1541,8 @@ export function acmeEnvironment(env, listenAddress, dns01 = null) {
   out.ACME_TLS_ALPN_ADDRESS = listenAddress;
   delete out.ACME_DNS01_SOCKET;
   if (dns01 !== null) {
-    out.TLS_REPLICA_DOMAIN = dns01.replicaDomain;
+    if (typeof dns01.replicaDomain === "string" && dns01.replicaDomain !== "") out.TLS_REPLICA_DOMAIN = dns01.replicaDomain;
+    if (Array.isArray(dns01.extraDomains) && dns01.extraDomains.length > 0) out.TLS_EXTRA_DOMAINS = dns01.extraDomains.join(",");
     out.ACME_DNS01_SOCKET = dns01.socketPath;
   }
   return out;
@@ -1479,6 +1624,8 @@ export async function main({
   startLease = startKmsLease,
   startDisk = startVaultDisk,
   vaultDir = VAULT_DIR,
+  acmeTimeoutMs = undefined,
+  acmeKillGraceMs = ACME_KILL_GRACE_MS,
 } = {}) {
   const templatePath = env.LANE_TEMPLATE ?? "/srv/lane/config.capnp";
   // D63: the rendered config carries the bridge seed, so it lives on the lane-only /run/lane tmpfs,
@@ -1516,6 +1663,7 @@ export async function main({
   if (!egressSocket.startsWith("/")) fail("EGRESS_SOCKET is an absolute path");
   const stack = stackLayout(env);
   const replica = replicaLayout(env, stack);
+  const extraDomains = extraTlsLayout(env, stack, replica);
   const api = apiForwardLayout(env, stack);
   const peers = peerLayout(env, stack);
   const peerlink = peerlinkLayout(env, stack);
@@ -1657,6 +1805,7 @@ export async function main({
     WASM_MODULES: wasmModules,
     ...stackFragments(stack),
     ...replicaFragments(replica, entryStopSocket),
+    ...extraTlsFragments(extraDomains),
     ...apiForwardFragments(api),
     ...peerFragments(peers),
     ...peerlinkFragments(peerlink),
@@ -1675,26 +1824,82 @@ export async function main({
   // lines (the issuing CA, the account URI, the certificate SHA-256) and never key material.
   const orderedAt = now();
   const attemptMs = wallNow();
-  let issued;
-  // docs/design/entry-replicas.md ER5: an entry replica's dns-01 endpoint lives exactly as long as this run.
-  let dns01 = null;
-  if (replica !== null) {
-    const socketPath = join(dirname(renderedPath), ACME_DNS01_SOCKET_NAME);
-    mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
-    try {
-      const endpoint = await serveAcmeDns01({ socketPath, names: [values.TLS_DOMAIN, replica.domain], bridgeUrl, keyId: values.LANE_KEY_ID, seed, postBridge, wallNow, log, error });
-      dns01 = { replicaDomain: replica.domain, socketPath, endpoint };
-    } catch (thrown) {
-      fail(`cannot serve gray-acme's dns-01 endpoint on ${socketPath}: ${thrown instanceof Error ? thrown.message : String(thrown)}`);
+  const caCount = acmeCaCount(env);
+  const runAcmeAttempt = async (attemptReplica, attemptExtras) => {
+    // docs/design/entry-replicas.md ER5: an entry replica's or multi-SAN entry's dns-01 endpoint lives exactly as long as this run.
+    let dns01 = null;
+    const dnsNames = [values.TLS_DOMAIN, ...(attemptReplica === null ? [] : [attemptReplica.domain]), ...attemptExtras];
+    if (attemptReplica !== null || attemptExtras.length > 0) {
+      const socketPath = join(dirname(renderedPath), ACME_DNS01_SOCKET_NAME);
+      mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
+      try {
+        const endpoint = await serveAcmeDns01({ socketPath, names: dnsNames, bridgeUrl, keyId: values.LANE_KEY_ID, seed, postBridge, wallNow, log, error });
+        dns01 = {
+          ...(attemptReplica === null ? {} : { replicaDomain: attemptReplica.domain }),
+          ...(attemptExtras.length === 0 ? {} : { extraDomains: attemptExtras }),
+          socketPath,
+          endpoint,
+        };
+      } catch (thrown) {
+        fail(`cannot serve gray-acme's dns-01 endpoint on ${socketPath}: ${thrown instanceof Error ? thrown.message : String(thrown)}`);
+      }
+      if (attemptReplica !== null && attemptExtras.length === 0) {
+        log(`lane: entry replica ${attemptReplica.index}: ordering ${values.TLS_DOMAIN} and ${attemptReplica.domain} by dns-01 through the bridge (unix:${socketPath})`);
+      } else if (attemptReplica !== null) {
+        log(`lane: entry replica ${attemptReplica.index}: ordering ${dnsNames.join(", ")} by dns-01 through the bridge (unix:${socketPath})`);
+      } else {
+        log(`lane: multi-SAN entry: ordering ${dnsNames.join(", ")} by dns-01 through the bridge (unix:${socketPath})`);
+      }
     }
-    log(`lane: entry replica ${replica.index}: ordering ${values.TLS_DOMAIN} and ${replica.domain} by dns-01 through the bridge (unix:${socketPath})`);
-  }
-  try {
-    issued = await runAcme(spawnAcme, acme, acmeEnvironment(env, listenAddress, dns01), error);
-  } catch (thrown) {
-    fail(`cannot run ${acme}: ${thrown instanceof Error ? thrown.message : String(thrown)}`);
-  } finally {
-    await dns01?.endpoint.close();
+    const timeoutMs = acmeTimeoutMs ?? acmeRunTimeoutMs(dnsNames.length, caCount, dns01 !== null);
+    try {
+      return await runAcme(spawnAcme, acme, acmeEnvironment(env, listenAddress, dns01), error, { timeoutMs, killGraceMs: acmeKillGraceMs });
+    } catch (thrown) {
+      fail(`cannot run ${acme}: ${thrown instanceof Error ? thrown.message : String(thrown)}`);
+    } finally {
+      await dns01?.endpoint.close();
+    }
+  };
+
+  let activeExtraDomains = extraDomains;
+  let issued = await runAcmeAttempt(replica, extraDomains);
+  // Availability fallback: when a multi-SAN order carrying extra domains fails at runtime (non-config error), retry
+  // once with the primary name(s) alone so a misconfigured or failing deprecated extra domain never takes the primary
+  // entry down. If the primary-only order succeeds, omit TLS_EXTRA_DOMAINS from workerd/config.capnp (so the keyset
+  // never claims uncertified extra domains) and emit a structured alert naming the dropped extra domains.
+  if (issued.code !== 0 && issued.code !== 2 && extraDomains.length > 0) {
+    const multiSanFailed = issued;
+    const primaryNames = [values.TLS_DOMAIN, ...(replica === null ? [] : [replica.domain])];
+    error(`lane: multi-SAN certificate order failed (${multiSanFailed.timedOut ? "timeout" : (multiSanFailed.signal ?? multiSanFailed.code)}) with extra domains [${extraDomains.join(", ")}]; retrying once with primary name(s) only (${primaryNames.join(", ")})`);
+    const retried = await runAcmeAttempt(replica, []);
+    if (retried.code === 0) {
+      activeExtraDomains = [];
+      Object.assign(renderable, extraTlsFragments([]));
+      error(JSON.stringify({
+        level: "alert",
+        event: "lane_acme_extra_domains_dropped",
+        domain: values.TLS_DOMAIN,
+        ...(replica === null ? {} : { replica_domain: replica.domain, replica_index: Number(replica.index) }),
+        dropped_extra_domains: extraDomains,
+        exit_code: multiSanFailed.code,
+        signal: multiSanFailed.signal,
+        timed_out: multiSanFailed.timedOut === true,
+      }));
+      const failedDocument = acmeReport({
+        appId,
+        domain: values.TLS_DOMAIN,
+        composeHash: info !== null && typeof info === "object" ? info.compose_hash : null,
+        attemptMs,
+        exitCode: multiSanFailed.code,
+        signal: multiSanFailed.signal,
+        lines: multiSanFailed.lines,
+        secrets: [seed, env.ACME_EAB_KID ?? "", env.ACME_EAB_HMAC_KEY ?? ""],
+      });
+      await reportAcmeFailure({ bridgeUrl, keyId: values.LANE_KEY_ID, seed, document: failedDocument, postBridge, wallNow, log, error });
+      issued = retried;
+    } else {
+      issued = retried;
+    }
   }
   if (issued.code !== 0) {
     // The reason exists only in this container's log, which nobody outside the CVM can read: report it first.
@@ -1745,6 +1950,8 @@ export async function main({
   log(`lane: deploy_env=${deployEnv} tee_type=${values.TEE_TYPE} subject=${values.KEYSET_SUBJECT} not_after=${values.KEYSET_NOT_AFTER}`);
   log(`lane: tls_domain=${values.TLS_DOMAIN || "(unscoped)"} tls_spki_sha256=${values.TLS_SPKI_SHA256}`);
   if (replica !== null) log(`lane: entry replica ${replica.index}: tls_replica_domain=${replica.domain} (the certificate names ${values.TLS_DOMAIN} and ${replica.domain})`);
+  if (activeExtraDomains.length > 0) log(`lane: tls_extra_domains=${activeExtraDomains.join(",")}`);
+  else if (extraDomains.length > 0) log("lane: tls_extra_domains=(dropped; serving primary names only)");
   log(`lane: bridge=${bridgeUrl} key_id=${values.LANE_KEY_ID} receipt_key_id=${values.LANE_RECEIPT_KEY_ID || "(per boot)"} seed=${seed === "" ? "(none)" : "set"}`);
   log(`lane: source=${values.SOURCE_REPO_URL || "(unknown)"}@${values.SOURCE_REPO_COMMIT || "(unknown)"} image=${values.SOURCE_IMAGE_DIGEST || "(unknown)"}`);
   if (stack !== null) {

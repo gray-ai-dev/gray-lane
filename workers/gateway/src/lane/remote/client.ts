@@ -146,6 +146,7 @@ export abstract class BridgeClient {
       nonce: laneNonceSpread(this.inner.keyId).next(this.inner.now()),
       body,
       signingKey: this.inner.signingKey,
+      ...(options.headers === undefined ? {} : { extraHeaders: options.headers }),
     });
     const headers = options.headers === undefined ? signed : { ...options.headers, ...signed };
     const url = `${this.inner.base}${call.path}`;

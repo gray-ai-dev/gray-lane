@@ -723,11 +723,3 @@ export function retryAfterSeconds(delayMs: number): bigint {
   return BigInt(Math.max(1, seconds));
 }
 
-/**
- * Whether every failure a request met was a rate limit: its client then gets 429 with the smallest delay
- * any upstream stated, rather than the last failure's error (`retry::all_throttled`).
- */
-export function allThrottled(classes: readonly Class[]): boolean {
-  return classes.length > 0 && classes.every((c) => c === "throttled");
-}
-

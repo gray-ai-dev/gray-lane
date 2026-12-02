@@ -473,19 +473,22 @@ class BackendRun {
     }
   }
 
-  /** Resolves the pacing/rate-limit wait (ms) for a `not_dialed` `relay_declined` attempt via Path A (feed) or Path B (egress status). */
+  /**
+   * Resolves the pacing/rate-limit wait (ms) for a `not_dialed` `relay_declined` attempt using a single
+   * all-active-accounts verdict (`POST /v1/stack/pacing/status`). When egress recorded attempts on the
+   * call's feed, `pacingRetryAfterMsFromFeed` first fails closed on any dialed attempt, hold, or
+   * non-cooling refusal before querying egress for the route's full active account pool.
+   */
   async #declineRetryAfterMs(call: StackCall): Promise<number | null> {
-    let ms: number | null;
-    if (call.feed.attempts.size > 0) {
-      ms = pacingRetryAfterMsFromFeed([...call.feed.attempts.values()]);
-    } else {
-      const config = this.#input.config;
-      const route = this.#route;
-      const egress = this.#input.transport?.egress;
-      if (config === null || route === null || egress === undefined) return null;
-      const accounts = stackRouteAccountIds(config, route.vendor, route.upstream_model);
-      ms = await queryStackPacingStatus(egress, accounts, route.upstream_model, this.#input.timers);
+    if (call.feed.attempts.size > 0 && pacingRetryAfterMsFromFeed([...call.feed.attempts.values()]) === null) {
+      return null;
     }
+    const config = this.#input.config;
+    const route = this.#route;
+    const egress = this.#input.transport?.egress;
+    if (config === null || route === null || egress === undefined) return null;
+    const accounts = stackRouteAccountIds(config, route.vendor, route.upstream_model);
+    const ms = await queryStackPacingStatus(egress, accounts, route.upstream_model, this.#input.timers);
     if (ms === null || !Number.isSafeInteger(ms) || ms < 1) return null;
     return Math.min(ms, PEER_DECLINE_RETRY_AFTER_MAX_MS);
   }

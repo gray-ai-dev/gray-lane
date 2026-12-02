@@ -130,6 +130,7 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
   run.attempts[recordAt] = { ...run.attempts[recordAt]!, measures: attemptMeasures(released, measure, charged, run.stream) };
   const release: ReleaseFacts = {
     ...rest,
+    stream: run.stream,
     measure,
     ...(outcome.kind === "success" ? { accountBlock: { kind: "served" as const, model: record.model, pattern: run.pattern } } : {}),
     ...(attempt.committed ? { served: true } : {}),

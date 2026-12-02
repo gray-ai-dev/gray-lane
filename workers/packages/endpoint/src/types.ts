@@ -482,6 +482,8 @@ export interface ReleaseInput {
    * gateway of an earlier release, a stream, any other attempt).
    */
   readonly est?: readonly [u: number, c: number];
+  /** Request delivery mode (`false` = buffered, `true`/omitted = stream) carried on release for restart/reset isolation. */
+  readonly stream?: boolean;
 }
 
 /**

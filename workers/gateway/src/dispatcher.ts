@@ -2,7 +2,10 @@ import {
   type AccountBlock,
   ApiError,
   type AttemptFailure,
+  CLIENT_RETRY_AFTER_MAX_SECONDS,
   type Class,
+  type ExhaustedAttemptFailure,
+  type ExhaustedVerdict,
   type Next,
   type Outcome,
   type Repeat,
@@ -11,14 +14,18 @@ import {
   type Stop,
   NO_IMAGE,
   accountRefused,
+  allThrottledOrPacing,
   bareOutcome,
   classCost,
   classDisposition,
   classFailure,
+  evaluateExhaustedVerdict,
   isColdPass,
   isRefusal,
+  leastRetryAfterMsOf,
   otherOperator,
   possibleWork,
+  quotaRateLimited,
   rateLimited,
   retryAfterSeconds,
   sameOperator,
@@ -433,10 +440,14 @@ export class Tried {
   followedWork = false;
   /** A failure so far may have done work upstream. */
   possibleWork = false;
-  /** The class of every failure so far, whether each was vendor-throttled or pacing-declined, and the least delay stated. */
+  /** The class of every failure so far and its exhausted-route verdict entry. */
   readonly classes: Class[] = [];
-  readonly throttled: boolean[] = [];
-  leastRetryAfterMs: number | undefined = undefined;
+  readonly failures: ExhaustedAttemptFailure[] = [];
+
+  /** Minimum stated `retryAfterMs` across throttled and pacing-declined attempts so far. */
+  get leastRetryAfterMs(): number | undefined {
+    return leastRetryAfterMsOf(this.failures);
+  }
   /** Routes whose upstream drew no image for the request and said to send it again. */
   readonly noImage = new Set<string>();
 
@@ -1544,15 +1555,21 @@ export class Dispatcher {
     const refusedAgain = this.gated && this.refused;
     this.gated = false;
     tried.classes.push(cls);
-    tried.throttled.push(cls === "throttled" || pacing);
+    const attemptFailure: ExhaustedAttemptFailure =
+      cls === "throttled"
+        ? outcome.retryAfterMs === undefined
+          ? { kind: "vendor_throttled" }
+          : { kind: "vendor_throttled", retryAfterMs: outcome.retryAfterMs }
+        : pacing
+          ? { kind: "pacing_declined", retryAfterMs: o.pacingRetryAfterMs! }
+          : { kind: "other" };
+    tried.failures.push(attemptFailure);
     if (o.unsent !== true) tried.possibleWork ||= possibleWork(outcome);
     tried.lastSkip = null;
     tried.lastSkipPool = null;
     tried.circuitPassed = false;
     this.stalled.clear();
     this.stall = null;
-    const retryAfter = cls === "throttled" ? outcome.retryAfterMs : pacing ? o.pacingRetryAfterMs : undefined;
-    if (retryAfter !== undefined) tried.leastRetryAfterMs = tried.leastRetryAfterMs === undefined ? retryAfter : Math.min(tried.leastRetryAfterMs, retryAfter);
     let end: AttemptEnd;
     if (o.unsent === true) {
       // Gray's own wait, not the route's: neither its breaker nor its capacity counts it, and a probe's lease goes back as never sent.
@@ -1639,18 +1656,38 @@ export class Dispatcher {
    * the provider did not draw, without a stated delay, waits what Gray's own repeat would have waited first
    * (RETRY_BACKOFF_MS, rounded up to seconds). Null when no attempt failed.
    */
+  private countedFailures(): readonly ExhaustedAttemptFailure[] {
+    const before = this.failedBeforeBlock;
+    return before === null ? this.tried.failures : this.tried.failures.slice(0, before.counted);
+  }
+
   /** True when at least one failure occurred (before trailing account blocks) and every failure was vendor-throttled or pacing-declined. */
   allFailuresThrottled(): boolean {
-    const before = this.failedBeforeBlock;
-    const throttled = before === null ? this.tried.throttled : this.tried.throttled.slice(0, before.counted);
-    return throttled.length > 0 && throttled.every(Boolean);
+    return allThrottledOrPacing(this.countedFailures());
+  }
+
+  /** Pure exhausted-route verdict over the counted failures (before trailing account blocks). */
+  exhaustedVerdict(): ExhaustedVerdict {
+    return evaluateExhaustedVerdict(this.countedFailures());
   }
 
   lastError(sendableElsewhere: () => boolean = () => this.sendableElsewhere()): ApiError | null {
     if (this.last === null) return null;
     const before = this.failedBeforeBlock;
     const { outcome, error } = before ?? this.last;
-    let told = this.allFailuresThrottled() ? rateLimited(this.tried.leastRetryAfterMs) : error;
+    const verdict = this.exhaustedVerdict();
+    let told: ApiError;
+    if (verdict.kind === "http429") {
+      told = verdict.source === "quota" ? quotaRateLimited(verdict.retryAfterMs) : rateLimited(verdict.retryAfterMs);
+    } else if (this.allFailuresThrottled()) {
+      // Every attempt was throttled or pacing-declined, but every stated wait exceeded CLIENT_RETRY_AFTER_MAX_SECONDS:
+      // fall back to 502 upstream_unavailable instead of handing the client a multi-hour or multi-day Retry-After.
+      told = upstreamUnavailable();
+    } else if (error.retryAfter !== undefined && error.retryAfter > BigInt(CLIENT_RETRY_AFTER_MAX_SECONDS)) {
+      told = error.status === 429 ? upstreamUnavailable() : error.withRetryAfter(BigInt(CLIENT_RETRY_AFTER_MAX_SECONDS));
+    } else {
+      told = error;
+    }
     if (outcome.shouldRetry === false && !sendableElsewhere()) told = told.noRetry();
     if (outcome.class === "no_image" && outcome.retryAfterMs === undefined) told = told.withRetryAfter(retryAfterSeconds(this.plan.retry.backoffMs));
     return told;

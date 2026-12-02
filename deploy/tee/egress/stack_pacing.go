@@ -37,6 +37,9 @@ const (
 	pacingReasonConcurrency    = "pacing_concurrency"
 	pacingReasonWindow         = "pacing_window"
 	pacingConcurrencyBackoffMS = 1_000
+	// Recent concurrency-saturation grace window (ms) closing the Path B in-VM loopback/UDS race where
+	// an in-flight call finishes right after max_concurrency refused a request and before statusBatch runs.
+	pacingConcurrencyGraceMS = 300
 
 	coolingKindPacing    = "pacing"
 	coolingKindRateLimit = "rate_limit"
@@ -140,14 +143,37 @@ func (s *server) logPacingRefusal(r *pacingRefusal) {
 }
 
 type accountPacing struct {
-	inFlight   uint64
-	timestamps []int64 // sorted ascending monotonic ms (relative to stackPacing.origin) of accepted dials
-	maxSpanMS  int64   // retention span (ms) for pruning timestamps
+	inFlight    uint64
+	timestamps  []int64 // sorted ascending monotonic ms (relative to stackPacing.origin) of accepted dials
+	maxSpanMS   int64   // retention span (ms) for pruning timestamps
+	concSatAtMS int64   // monotonic ms when inFlight last reached or held >= maxConcurrency
+	hasConcSat  bool    // whether concSatAtMS is valid for the current maxConcurrency cap
 
 	// Latest table limits for this account_id (updated atomically on tableChanged).
 	fromTable      bool
 	maxConcurrency uint64
 	windows        []stackAccountWindow
+}
+
+func (a *accountPacing) recordConcSat(relNowMS int64) {
+	if !a.hasConcSat || relNowMS >= a.concSatAtMS {
+		a.concSatAtMS = relNowMS
+		a.hasConcSat = true
+	}
+}
+
+func (a *accountPacing) concurrencyBlocked(relNowMS int64) bool {
+	if a.maxConcurrency == 0 {
+		return false
+	}
+	if a.inFlight >= a.maxConcurrency {
+		return true
+	}
+	if !a.hasConcSat {
+		return false
+	}
+	ageMS := relNowMS - a.concSatAtMS
+	return ageMS >= 0 && ageMS <= pacingConcurrencyGraceMS
 }
 
 func (a *accountPacing) shrinkTimestamps() {
@@ -242,6 +268,58 @@ func maxRequestWindowSpanMS(windows []stackAccountWindow) int64 {
 	return int64(maxSec) * 1000
 }
 
+func pacingCapMS(spanMS int64) int64 {
+	if spanMS < pacingConcurrencyBackoffMS {
+		return pacingConcurrencyBackoffMS
+	}
+	return spanMS
+}
+
+type pacingWindowHit struct {
+	windowSeconds uint64
+	limit         uint64
+	count         uint64
+	waitMS        int64
+}
+
+// evalPacingWindows evaluates every configured sliding request window against `timestamps` at `relNowMS`.
+// Returns the longest wait (in [1, capMS]) and its winning window metadata, or ok=false when no window is
+// saturated. Shared by `acquire` and `statusBatch` so Path A and Path B cannot diverge.
+func evalPacingWindows(timestamps []int64, windows []stackAccountWindow, relNowMS, capMS int64) (pacingWindowHit, bool) {
+	var hit pacingWindowHit
+	var found bool
+	for _, w := range windows {
+		if w.maxRequests == 0 {
+			continue
+		}
+		windowMS := int64(w.seconds) * 1000
+		cutoff := relNowMS - windowMS
+		idx := sort.Search(len(timestamps), func(i int) bool { return timestamps[i] > cutoff })
+		count := uint64(len(timestamps) - idx)
+		if count >= w.maxRequests {
+			// Window opens once enough oldest entries slide past cutoff that fewer than maxRequests remain.
+			releaseIdx := len(timestamps) - int(w.maxRequests)
+			waitMS := timestamps[releaseIdx] + windowMS - relNowMS
+			if waitMS < 1 {
+				waitMS = 1
+			}
+			if waitMS > capMS {
+				waitMS = capMS
+			}
+			if !found || waitMS > hit.waitMS {
+				found = true
+				hit = pacingWindowHit{
+					windowSeconds: w.seconds,
+					limit:         w.maxRequests,
+					count:         count,
+					waitMS:        waitMS,
+				}
+			}
+		}
+	}
+	return hit, found
+}
+
 // tableChanged updates configured limits from a new account table without wiping in-flight
 // counts or accepted call timestamps. Accounts removed from the table are pruned only once
 // they have no in-flight calls and all retained timestamps have aged out.
@@ -265,6 +343,9 @@ func (p *stackPacing) tableChanged(accounts map[string]stackAccount) {
 		} else {
 			st.maxSpanMS = span
 			st.prune(relNowMS)
+			if acct.maxConcurrency == 0 || (st.maxConcurrency > 0 && acct.maxConcurrency > st.maxConcurrency) {
+				st.hasConcSat = false
+			}
 		}
 		st.fromTable = true
 		st.maxConcurrency = acct.maxConcurrency
@@ -275,6 +356,7 @@ func (p *stackPacing) tableChanged(accounts map[string]stackAccount) {
 			continue
 		}
 		st.fromTable = false
+		st.hasConcSat = false
 		st.prune(relNowMS)
 		if st.inFlight == 0 && len(st.timestamps) == 0 {
 			delete(p.accounts, id)
@@ -321,12 +403,10 @@ func (p *stackPacing) acquire(account stackAccount) (*pacingTicket, *pacingRefus
 		}
 	}
 
-	capMS := spanMS
-	if capMS < pacingConcurrencyBackoffMS {
-		capMS = pacingConcurrencyBackoffMS
-	}
+	capMS := pacingCapMS(spanMS)
 
 	if maxConc > 0 && st.inFlight >= maxConc {
+		st.recordConcSat(relNowMS)
 		p.refusals.Add(1)
 		return nil, &pacingRefusal{
 			accountID: account.id,
@@ -338,43 +418,17 @@ func (p *stackPacing) acquire(account stackAccount) (*pacingTicket, *pacingRefus
 		}
 	}
 
-	var winRefusal *pacingRefusal
-	var winWaitMS int64
-	for _, w := range windows {
-		if w.maxRequests == 0 {
-			continue
-		}
-		windowMS := int64(w.seconds) * 1000
-		cutoff := relNowMS - windowMS
-		idx := sort.Search(len(st.timestamps), func(i int) bool { return st.timestamps[i] > cutoff })
-		count := uint64(len(st.timestamps) - idx)
-		if count >= w.maxRequests {
-			// Window opens once enough oldest entries slide past cutoff that fewer than maxRequests remain.
-			releaseIdx := len(st.timestamps) - int(w.maxRequests)
-			waitMS := st.timestamps[releaseIdx] + windowMS - relNowMS
-			if waitMS < 1 {
-				waitMS = 1
-			}
-			if waitMS > capMS {
-				waitMS = capMS
-			}
-			if winRefusal == nil || waitMS > winWaitMS {
-				winWaitMS = waitMS
-				winRefusal = &pacingRefusal{
-					accountID:     account.id,
-					reason:        pacingReasonWindow,
-					windowSeconds: w.seconds,
-					limit:         w.maxRequests,
-					count:         count,
-					untilMS:       wallNowMS + waitMS,
-					maxCapMS:      capMS,
-				}
-			}
-		}
-	}
-	if winRefusal != nil {
+	if hit, saturated := evalPacingWindows(st.timestamps, windows, relNowMS, capMS); saturated {
 		p.refusals.Add(1)
-		return nil, winRefusal
+		return nil, &pacingRefusal{
+			accountID:     account.id,
+			reason:        pacingReasonWindow,
+			windowSeconds: hit.windowSeconds,
+			limit:         hit.limit,
+			count:         hit.count,
+			untilMS:       wallNowMS + hit.waitMS,
+			maxCapMS:      capMS,
+		}
 	}
 
 	st.inFlight++
@@ -406,10 +460,13 @@ func (t *pacingTicket) release() {
 	if st == nil {
 		return
 	}
+	relNowMS, _ := p.nowLocked()
+	if st.maxConcurrency > 0 && st.inFlight >= st.maxConcurrency {
+		st.recordConcSat(relNowMS)
+	}
 	if st.inFlight > 0 {
 		st.inFlight--
 	}
-	relNowMS, _ := p.nowLocked()
 	st.prune(relNowMS)
 	if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
 		delete(p.accounts, t.account)
@@ -433,6 +490,7 @@ func (t *pacingTicket) rollback() {
 	if st == nil {
 		return
 	}
+	relNowMS, _ := p.nowLocked()
 	if st.inFlight > 0 {
 		st.inFlight--
 	}
@@ -446,7 +504,6 @@ func (t *pacingTicket) rollback() {
 			}
 		}
 	}
-	relNowMS, _ := p.nowLocked()
 	st.prune(relNowMS)
 	if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
 		delete(p.accounts, t.account)
@@ -454,9 +511,9 @@ func (t *pacingTicket) rollback() {
 }
 
 // statusBatch checks pacing status for every requested account under a single leaf-lock acquisition.
-// For each account blocked by max_concurrency or a sliding request window, waitByAccount records its
-// relative wait in milliseconds (>= 1, capped at the account's longest configured window / concurrency backoff).
-// Accounts not blocked by pacing are omitted from the returned map.
+// For each account blocked by max_concurrency (currently or within pacingConcurrencyGraceMS) or a
+// sliding request window, waitByAccount records its relative wait in milliseconds (>= 1, capped at
+// the account's longest configured window / concurrency backoff). Accounts not blocked are omitted.
 func (p *stackPacing) statusBatch(accountIDs []string) map[string]int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -468,43 +525,74 @@ func (p *stackPacing) statusBatch(accountIDs []string) map[string]int64 {
 			continue
 		}
 		st.prune(relNowMS)
-		spanMS := maxRequestWindowSpanMS(st.windows)
-		capMS := spanMS
-		if capMS < pacingConcurrencyBackoffMS {
-			capMS = pacingConcurrencyBackoffMS
+		capMS := pacingCapMS(maxRequestWindowSpanMS(st.windows))
+		var waitMS int64
+		if st.concurrencyBlocked(relNowMS) {
+			waitMS = pacingConcurrencyBackoffMS
 		}
-		if st.maxConcurrency > 0 && st.inFlight >= st.maxConcurrency {
-			blocked[id] = pacingConcurrencyBackoffMS
-			continue
+		if hit, saturated := evalPacingWindows(st.timestamps, st.windows, relNowMS, capMS); saturated && hit.waitMS > waitMS {
+			waitMS = hit.waitMS
 		}
-		var maxWaitMS int64
-		for _, w := range st.windows {
-			if w.maxRequests == 0 {
-				continue
-			}
-			windowMS := int64(w.seconds) * 1000
-			cutoff := relNowMS - windowMS
-			idx := sort.Search(len(st.timestamps), func(i int) bool { return st.timestamps[i] > cutoff })
-			count := uint64(len(st.timestamps) - idx)
-			if count >= w.maxRequests {
-				releaseIdx := len(st.timestamps) - int(w.maxRequests)
-				waitMS := st.timestamps[releaseIdx] + windowMS - relNowMS
-				if waitMS < 1 {
-					waitMS = 1
-				}
-				if waitMS > capMS {
-					waitMS = capMS
-				}
-				if waitMS > maxWaitMS {
-					maxWaitMS = waitMS
-				}
-			}
-		}
-		if maxWaitMS > 0 {
-			blocked[id] = maxWaitMS
+		if waitMS > 0 {
+			blocked[id] = waitMS
 		}
 	}
 	return blocked
+}
+
+type accountStatusSnapshot struct {
+	coolingKind string
+	coolingWait int64
+	pacingWait  int64
+}
+
+// evaluatePacingStatusBatch is the pure Path B all-active-accounts verdict core mirrored in
+// `specs/lean/GraySpecs/PacingVerdict.lean`.
+// Cooling is evaluated before pacing per account:
+//   - "hold" / "other" keep the account blocked without contributing any retry_after_ms;
+//   - "rate_limit" blocks the account for max(coolingWait, pacingWait) with kind "rate_limit";
+//   - otherwise pacingWait > 0 blocks the account for pacingWait with kind "pacing";
+//   - any unblocked account immediately yields Blocked=false.
+//
+// Across all accounts, returns the earliest (minimum) positive wait and its kind, or Blocked=false
+// when no account has a positive pacing/rate-limit wait.
+func evaluatePacingStatusBatch(accounts []accountStatusSnapshot) wirePacingStatusResponse {
+	if len(accounts) == 0 {
+		return wirePacingStatusResponse{Blocked: false}
+	}
+	var earliestMS int64
+	var earliestKind string
+	for _, a := range accounts {
+		if a.coolingKind != "" {
+			if a.coolingKind == coolingKindRateLimit {
+				waitMS := a.coolingWait
+				if a.pacingWait > waitMS {
+					waitMS = a.pacingWait
+				}
+				if waitMS > 0 && (earliestMS == 0 || waitMS < earliestMS) {
+					earliestMS = waitMS
+					earliestKind = coolingKindRateLimit
+				}
+			}
+			continue
+		}
+		if a.pacingWait > 0 {
+			if earliestMS == 0 || a.pacingWait < earliestMS {
+				earliestMS = a.pacingWait
+				earliestKind = coolingKindPacing
+			}
+			continue
+		}
+		return wirePacingStatusResponse{Blocked: false}
+	}
+	if earliestMS == 0 {
+		return wirePacingStatusResponse{Blocked: false}
+	}
+	return wirePacingStatusResponse{
+		Blocked:      true,
+		Kind:         earliestKind,
+		RetryAfterMS: earliestMS,
+	}
 }
 
 type wirePacingStatusRequest struct {
@@ -578,47 +666,17 @@ func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry
 	nowMS := s.stack.now().UnixMilli()
 
 	// Step 2: check cooling rules under stackHealth.mu BEFORE pacing for every account, matching Path A
-	// (stack_relay.go checks coolingRefusal before pacing.acquire). A held or non-rate-limit cooled account
-	// must never masquerade as pacing even when its sliding window still retains earlier dial timestamps.
-	var earliestMS int64
-	var earliestKind string
+	// (stack_relay.go checks coolingRefusal before pacing.acquire), then run the pure Path B verdict.
+	snapshots := make([]accountStatusSnapshot, 0, len(req.Accounts))
 	for _, id := range req.Accounts {
-		entry := s.stack.coolingRefusal(id, req.Model)
-		if entry != nil {
-			kind := coolingRefusalKind(entry, false)
-			if kind == coolingKindRateLimit {
-				waitMS := coolingRetryAfterMS(entry, false, 0, nowMS)
-				if pacingWait, pacingBlocked := pacingWaits[id]; pacingBlocked && pacingWait > waitMS {
-					waitMS = pacingWait
-				}
-				if waitMS > 0 && (earliestMS == 0 || waitMS < earliestMS) {
-					earliestMS = waitMS
-					earliestKind = coolingKindRateLimit
-				}
+		snap := accountStatusSnapshot{pacingWait: pacingWaits[id]}
+		if entry := s.stack.coolingRefusal(id, req.Model); entry != nil {
+			snap.coolingKind = coolingRefusalKind(entry, false)
+			if snap.coolingKind == coolingKindRateLimit {
+				snap.coolingWait = coolingRetryAfterMS(entry, false, 0, nowMS)
 			}
-			// Indefinite holds ("hold") and non-rate-limit cools ("other") keep the account blocked without
-			// contributing any retry_after_ms; if no account has a pacing/rate_limit wait, earliestMS stays 0 -> Blocked: false.
-			continue
 		}
-		if waitMS, ok := pacingWaits[id]; ok {
-			if waitMS > 0 && (earliestMS == 0 || waitMS < earliestMS) {
-				earliestMS = waitMS
-				earliestKind = coolingKindPacing
-			}
-			continue
-		}
-		// At least one active account is free (not blocked by cooling or pacing): do not report pacing saturation.
-		writeResp(wirePacingStatusResponse{Blocked: false})
-		return
+		snapshots = append(snapshots, snap)
 	}
-
-	if earliestMS == 0 {
-		writeResp(wirePacingStatusResponse{Blocked: false})
-		return
-	}
-	writeResp(wirePacingStatusResponse{
-		Blocked:      true,
-		Kind:         earliestKind,
-		RetryAfterMS: earliestMS,
-	})
+	writeResp(evaluatePacingStatusBatch(snapshots))
 }

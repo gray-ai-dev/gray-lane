@@ -56,6 +56,12 @@ export interface DeclineSlotDurable {
   readonly restUntil?: number;
   /** Single probe lease currently testing this mode after `restUntil` expired; absent: none. */
   readonly probe?: ProbeLease | null;
+  /**
+   * Rest deadline (`restUntil`) for which `endpoint_decline_mode_asymmetric` was already emitted.
+   * Persisted so the alert fires at most once per `(failingMode, restUntil)` escalation episode even
+   * across DO evictions, and re-arms automatically if a failed probe escalates to a newer `restUntil`.
+   */
+  readonly asymmetricAlertedUntil?: number;
 }
 
 /** Per-mode decline-rest slots stored on `RootDurable`. */
@@ -154,7 +160,8 @@ export function isDeclineSlotEmpty(slot: DeclineSlotDurable | undefined): boolea
     (slot.streak ?? 0) === 0 &&
     slot.streakStartMs === undefined &&
     (slot.backoffStep ?? 0) === 0 &&
-    slot.probe == null
+    slot.probe == null &&
+    (slot.asymmetricAlertedUntil ?? 0) === 0
   );
 }
 
@@ -269,9 +276,13 @@ export function settleDeclineProbeSlot(slot: DeclineSlotDurable | undefined, pro
 }
 
 /**
- * Pure asymmetric-mode detector: fires when one mode is resting at backoff step >= 2 (`15m` or `60m`)
- * while the opposite mode is not resting, has no active decline streak, and dialed traffic within
+ * Pure asymmetric-mode detector: fires when one mode is actively resting (`restUntilMs > now`) at
+ * backoff step >= 2 (`15m` or `60m`) and has not yet alerted for this `restUntilMs` episode, while
+ * the opposite mode is not resting, has no active decline streak, and dialed traffic within
  * `DECLINE_ASYMMETRIC_SERVED_WINDOW_MS`.
+ *
+ * Once `restUntilMs <= now` (expired rest with no further traffic on the failing mode), or once
+ * `asymmetricAlertedUntil === restUntilMs`, returns `null` so the alert never repeats every 30 min.
  */
 export function asymmetricDeclineMode(
   slots: DeclineSlotsDurable,
@@ -282,7 +293,8 @@ export function asymmetricDeclineMode(
     const failing = slots[failingMode];
     const restUntilMs = failing?.restUntil ?? 0;
     const backoffStep = failing?.backoffStep ?? 0;
-    if (restUntilMs <= 0 || backoffStep < DECLINE_ASYMMETRIC_MIN_STEP) continue;
+    if (restUntilMs <= now || backoffStep < DECLINE_ASYMMETRIC_MIN_STEP) continue;
+    if (failing?.asymmetricAlertedUntil === restUntilMs) continue;
     const servingMode = oppositeDeclineMode(failingMode);
     const serving = slots[servingMode];
     if ((serving?.restUntil ?? 0) > 0 || (serving?.streak ?? 0) > 0) continue;
@@ -306,6 +318,15 @@ export function evaluatePacingSaturation(pacingDeclines: number, totalAttempts: 
   );
 }
 
+/** Compact JSON-safe bucket persisted in `RootDurable.pacingBuckets` during active pacing episodes. */
+export interface PacingBucketDurable {
+  readonly minute: number;
+  readonly pacing: number;
+  readonly total: number;
+  readonly firstPacingAtMs?: number;
+  readonly lastPacingAtMs?: number;
+}
+
 interface PacingBucket {
   minute: number;
   pacing: number;
@@ -315,8 +336,12 @@ interface PacingBucket {
 }
 
 /**
- * Fixed-size 15-slot 1-minute ring buffer tracking sustained `relay_pacing_declined` share in memory
- * (zero SQLite writes, zero per-report heap allocation).
+ * Fixed-size 15-slot 1-minute ring buffer tracking sustained `relay_pacing_declined` share.
+ *
+ * Persistence invariant: `EndpointRootCore` persists `snapshot(now)` on `RootDurable.pacingBuckets`
+ * only while pacing declines are active (zero SQLite writes on healthy traffic), and restores it on
+ * same-build DO wakes so low-volume sustained saturation (e.g. 20 requests over 15 minutes across
+ * ~10s DO idle evictions) still fires reliably. Another build drops it via `restoreOtherBuild`.
  */
 export class PacingSaturationWindow {
   private readonly buckets: PacingBucket[];
@@ -329,6 +354,68 @@ export class PacingSaturationWindow {
       firstPacingAtMs: Number.POSITIVE_INFINITY,
       lastPacingAtMs: Number.NEGATIVE_INFINITY,
     }));
+  }
+
+  clear(): void {
+    for (let i = 0; i < PACING_SATURATION_BUCKETS; i += 1) {
+      const b = this.buckets[i]!;
+      b.minute = Number.NEGATIVE_INFINITY;
+      b.pacing = 0;
+      b.total = 0;
+      b.firstPacingAtMs = Number.POSITIVE_INFINITY;
+      b.lastPacingAtMs = Number.NEGATIVE_INFINITY;
+    }
+  }
+
+  restore(buckets: readonly PacingBucketDurable[] | undefined, now: number): void {
+    this.clear();
+    if (!Array.isArray(buckets) || buckets.length === 0 || !Number.isFinite(now)) return;
+    const minute = Math.floor(now / PACING_SATURATION_BUCKET_MS);
+    const minMinute = minute - PACING_SATURATION_BUCKETS;
+    for (const raw of buckets) {
+      if (
+        raw === null ||
+        typeof raw !== "object" ||
+        !Number.isSafeInteger(raw.minute) ||
+        !Number.isSafeInteger(raw.pacing) ||
+        !Number.isSafeInteger(raw.total) ||
+        raw.total <= 0 ||
+        raw.pacing < 0 ||
+        raw.pacing > raw.total ||
+        raw.minute <= minMinute ||
+        raw.minute > minute
+      ) {
+        continue;
+      }
+      const slotIdx = ((raw.minute % PACING_SATURATION_BUCKETS) + PACING_SATURATION_BUCKETS) % PACING_SATURATION_BUCKETS;
+      const slot = this.buckets[slotIdx]!;
+      const hasPacingTs = raw.pacing > 0 && Number.isFinite(raw.firstPacingAtMs) && Number.isFinite(raw.lastPacingAtMs);
+      slot.minute = raw.minute;
+      slot.pacing = raw.pacing;
+      slot.total = raw.total;
+      slot.firstPacingAtMs = hasPacingTs ? raw.firstPacingAtMs! : Number.POSITIVE_INFINITY;
+      slot.lastPacingAtMs = hasPacingTs ? raw.lastPacingAtMs! : Number.NEGATIVE_INFINITY;
+    }
+  }
+
+  snapshot(now: number): readonly PacingBucketDurable[] {
+    if (!Number.isFinite(now)) return [];
+    const minute = Math.floor(now / PACING_SATURATION_BUCKET_MS);
+    const minMinute = minute - PACING_SATURATION_BUCKETS;
+    const out: PacingBucketDurable[] = [];
+    for (let i = 0; i < PACING_SATURATION_BUCKETS; i += 1) {
+      const b = this.buckets[i]!;
+      if (b.minute <= minMinute || b.minute > minute || b.total <= 0) continue;
+      const hasPacingTs = b.pacing > 0 && Number.isFinite(b.firstPacingAtMs) && Number.isFinite(b.lastPacingAtMs);
+      out.push({
+        minute: b.minute,
+        pacing: b.pacing,
+        total: b.total,
+        ...(hasPacingTs ? { firstPacingAtMs: b.firstPacingAtMs, lastPacingAtMs: b.lastPacingAtMs } : {}),
+      });
+    }
+    out.sort((a, b) => a.minute - b.minute);
+    return out;
   }
 
   record(now: number, pacingDeclines: number, totalAttempts: number): PacingSaturationAlert | null {

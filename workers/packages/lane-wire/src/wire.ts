@@ -250,10 +250,11 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
 } as const satisfies Record<BridgeOp, z.ZodType>;
 
 /**
- * The request schema of `op` at bridge API `version` (D122'): version 2 is "`scheduler.forward`
- * carries `budget_ms`", so that op alone differs, and version 1 reads its forward without the member.
- * Every other op is the same document at both versions. The CVM signs version 2 and writes with
- * `BRIDGE_REQUEST_SCHEMAS`; the bridge reads with this, by the version its header check answered.
+ * The request schema of `op` at bridge API `version` (D122' & Z22): version 2 added `budget_ms` to
+ * `scheduler.forward` (version 1 reads its forward without the member), and version 3 binds extra
+ * endpoint mode/pacing headers into the signature with identical request bodies. The CVM signs the
+ * current version (`LANE_BRIDGE_API_VERSION`) and writes with `BRIDGE_REQUEST_SCHEMAS`; the bridge
+ * reads with this, by the version its header check answered.
  */
 export function bridgeRequestSchemaAt(op: BridgeOp, version: LaneBridgeApiVersion): z.ZodType {
   return op === "scheduler.forward" && version === 1 ? schedulerForwardRequestV1Schema : BRIDGE_REQUEST_SCHEMAS[op];

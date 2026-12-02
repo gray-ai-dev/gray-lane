@@ -35,6 +35,11 @@ export const ACME_CHALLENGE_VALUE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 export const ACME_CHALLENGE_NAME_PATTERN = /^_acme-challenge(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?){2,}$/;
 /** A DNS name's longest text form without the root's dot (RFC 1035 section 2.3.4: 255 octets on the wire). */
 export const ACME_CHALLENGE_NAME_MAX_CHARS = 253;
+/**
+ * Maximum DNS names an entry certificate or `LANE_BRIDGE_ACME_NAMES` allowlist may carry (shared name, replica name,
+ * and any extra SANs combined). Shared across lane-bridge, gateway, entrypoint, app-compose, and gray-acme.
+ */
+export const ACME_NAMES_MAX = 32;
 
 /** `fqdn` as both sides compare it: lower-case, without the root's trailing dot. Null when it is not a challenge record's name. */
 export function acmeChallengeNameOf(fqdn: string): string | null {

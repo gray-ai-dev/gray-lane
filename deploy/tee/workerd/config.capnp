@@ -94,7 +94,7 @@ __REPLICA_SERVICES__    # Nothing is reachable through this service: `allow` def
           ( name = "KEYSET_NOT_AFTER", text = "__KEYSET_NOT_AFTER__" ),
           ( name = "TLS_SPKI_SHA256", text = "__TLS_SPKI_SHA256__" ),
           ( name = "TLS_DOMAIN", text = "__TLS_DOMAIN__" ),__REPLICA_BINDINGS__
-          ( name = "GUEST_AGENT_URL", text = "__GUEST_AGENT_URL__" ),
+__EXTRA_TLS_BINDINGS__          ( name = "GUEST_AGENT_URL", text = "__GUEST_AGENT_URL__" ),
           ( name = "GUEST_AGENT_TIMEOUT_MS", text = "__GUEST_AGENT_TIMEOUT_MS__" ),
 
           # The lane's bridge identity (design v2 §D): where the signed calls go, which key id they

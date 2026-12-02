@@ -1,7 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
 import type { Protocol } from "@gray/protocol";
-import { parsePlain } from "@gray/json";
+import { parsePlain, utf8Length } from "@gray/json";
 import { DEFAULT_ROUTING_POLICY, referencePricesOf, routingPolicyOfText, type ReferencePrice, type ReferencePriceValues, type RoutingPolicy } from "@gray/routing";
 // The subpath, not the package: the gateway bundles this package, and @gray/control's other modules bring zod.
 import { binds, kept, recordFromRow, type CodingAgentRecord, type CodingAgentRow, type OpencodeThinking } from "@gray/control/coding-agent";
@@ -394,8 +394,11 @@ export interface StoredVerification {
 /** Why the rebuild left a routable endpoint or an offer out (`SkipReason`): a row stored for it does not parse. */
 export type RouteSkipReason = "endpoint_config_unparseable" | "verification_record_unparseable" | "probe_report_unparseable" | "offer_record_unparseable";
 
-/** Why the rebuild left a key out (`KeySkipReason`): its row does not parse. */
-export type KeySkipReason = "key_role_unknown" | "key_models_unparseable";
+/** Why the rebuild left a key out (`KeySkipReason`): its row does not parse or exceeds the per-key size budget. */
+export type KeySkipReason = "key_role_unknown" | "key_models_unparseable" | "key_record_oversized";
+
+/** Defensive UTF-8 byte ceiling (24 KiB) for a single serialized key record (or its models/routing text) in a snapshot (`OPS-06`), above the worst-case Console-accepted `models` + `routing` key while bounding corrupted DB rows well under a single chunk. */
+export const SNAPSHOT_KEY_MAX_BYTES = 24_576;
 
 /**
  * A key the rebuild left out (`SkippedKey`): not in the snapshot, so it is refused as an unknown key and never
@@ -684,6 +687,12 @@ export function parseAuthRow(r: AuthRow): SnapshotKey {
 export function authRecord(r: AuthRow): { readonly key: SnapshotKey } | { readonly skipped: KeySkip } {
   const skipped = (reason: KeySkipReason, detail: string) => ({ skipped: { keyId: r.id, workspaceId: r.workspace_id, reason, detail: detail.slice(0, ROUTE_SKIP_DETAIL_CHARS) } });
   if (!isRole(r.role)) return skipped("key_role_unknown", `the role ${JSON.stringify(r.role)} is not one this build knows`);
+  const modelsBytes = utf8Length(r.models);
+  if (modelsBytes > SNAPSHOT_KEY_MAX_BYTES) return skipped("key_record_oversized", `the models payload is ${modelsBytes} bytes, above ${SNAPSHOT_KEY_MAX_BYTES}`);
+  if (r.routing !== null) {
+    const routingBytes = utf8Length(r.routing);
+    if (routingBytes > SNAPSHOT_KEY_MAX_BYTES) return skipped("key_record_oversized", `the routing payload is ${routingBytes} bytes, above ${SNAPSHOT_KEY_MAX_BYTES}`);
+  }
   let models: unknown;
   try {
     models = parsePlain(r.models);
@@ -691,25 +700,26 @@ export function authRecord(r: AuthRow): { readonly key: SnapshotKey } | { readon
     return skipped("key_models_unparseable", "the models are not JSON");
   }
   if (!Array.isArray(models) || models.some((m) => typeof m !== "string")) return skipped("key_models_unparseable", "the models are not a list of strings");
-  return {
-    key: {
-      keyId: r.id,
-      tokenHash: r.token_hash,
-      workspaceId: r.workspace_id,
-      userId: r.user_id,
-      role: r.role,
-      disabled: r.disabled !== 0,
-      revoked: r.revoked !== 0 || r.role === "viewer",
-      limitMicrousd: r.limit_microusd,
-      limitPeriod: r.limit_period,
-      routing: r.routing,
-      models: models as string[],
-      // `rpm as u32` in gateway_auth_snapshot: the stored int8 taken modulo 2^32, as Rust's cast does
-      // (a negative or huge value is not one the console writes).
-      requestsPerMinute: Number(BigInt.asUintN(32, BigInt(r.rpm))),
-      expiresAt: keyExpiry(r.expires_at),
-    },
+  const key: SnapshotKey = {
+    keyId: r.id,
+    tokenHash: r.token_hash,
+    workspaceId: r.workspace_id,
+    userId: r.user_id,
+    role: r.role,
+    disabled: r.disabled !== 0,
+    revoked: r.revoked !== 0 || r.role === "viewer",
+    limitMicrousd: r.limit_microusd,
+    limitPeriod: r.limit_period,
+    routing: r.routing,
+    models: models as string[],
+    // `rpm as u32` in gateway_auth_snapshot: the stored int8 taken modulo 2^32, as Rust's cast does
+    // (a negative or huge value is not one the console writes).
+    requestsPerMinute: Number(BigInt.asUintN(32, BigInt(r.rpm))),
+    expiresAt: keyExpiry(r.expires_at),
   };
+  const keyBytes = utf8Length(JSON.stringify(key));
+  if (keyBytes > SNAPSHOT_KEY_MAX_BYTES) return skipped("key_record_oversized", `the key record is ${keyBytes} bytes, above ${SNAPSHOT_KEY_MAX_BYTES}`);
+  return { key };
 }
 
 /** What the gateway routes from (`GatewayRegistry`). */

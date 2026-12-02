@@ -3,6 +3,7 @@ import { declaredPath } from "@gray/client-apps";
 import { LANE_RELAY_ID_PATTERN } from "@gray/control";
 import { laneGatewayConfig, type GatewayConfig } from "@gray/config";
 import { allowOf, ApiError, isPublicPath, noApi, shapeOf, wrongMethod } from "@gray/errors";
+import { ACME_NAMES_MAX } from "@gray/lane-wire";
 import { newRequestId } from "@gray/ledger-keys";
 import { parseSerde, toJsonString, type Json } from "@gray/json";
 import { readBody } from "../body.ts";
@@ -184,9 +185,15 @@ export interface LaneIdentity {
    * Required — the lane has no no-TLS mode (`workers/lane-m0/src/config.ts` VG-07), and a keyset
    * without it would attest to an identity the client does not talk to. `replicaDomain` is an entry
    * replica's own name (`TLS_REPLICA_DOMAIN`, docs/design/entry-replicas.md ER2): the keyset then names
-   * it beside `domain`; null for a single entry.
+   * it beside `domain`; null for a single entry. `extraDomains` are additional multi-SAN hostnames
+   * (`TLS_EXTRA_DOMAINS`) attested with the same SPKI beside `domain` (and `replicaDomain`, when set).
    */
-  readonly tls: { readonly spkiSha256: string; readonly domain: string | null; readonly replicaDomain: string | null };
+  readonly tls: {
+    readonly spkiSha256: string;
+    readonly domain: string | null;
+    readonly replicaDomain: string | null;
+    readonly extraDomains: readonly string[];
+  };
 }
 
 /** The bindings the lane entry reads: the gateway env plus the lane's own. */
@@ -199,6 +206,11 @@ export interface LaneGatewayEnv extends LaneEnv {
    * pattern and the instance's index; absent for a single entry and in the relay-stack layout.
    */
   readonly TLS_REPLICA_DOMAIN?: unknown;
+  /**
+   * Optional comma-separated extra lower-case DNS names attested beside TLS_DOMAIN (and TLS_REPLICA_DOMAIN, when set).
+   * Rendered by the entrypoint from measured TLS_EXTRA_DOMAINS and TLS_EXTRA_REPLICA_DOMAIN_PATTERNS.
+   */
+  readonly TLS_EXTRA_DOMAINS?: unknown;
   /**
    * docs/design/entry-replicas.md ER9 as revised: this entry replica's index, 1 to 16, which the entrypoint renders beside
    * TLS_REPLICA_DOMAIN; with it the replica reads its role through the bridge and counts its requests (`entry-role.ts`).
@@ -335,6 +347,7 @@ export function readLaneIdentity(env: Readonly<Record<string, unknown>>, deploye
   const spkiSha256 = textBinding(env, "TLS_SPKI_SHA256", problems);
   const tlsDomain = textBinding(env, "TLS_DOMAIN", problems);
   const replicaDomain = textBinding(env, "TLS_REPLICA_DOMAIN", problems);
+  const extraDomainsRaw = textBinding(env, "TLS_EXTRA_DOMAINS", problems);
   const keysetSubject = textBinding(env, "KEYSET_SUBJECT", problems);
   const repoUrl = textBinding(env, "SOURCE_REPO_URL", problems);
   const repoCommit = textBinding(env, "SOURCE_REPO_COMMIT", problems);
@@ -363,6 +376,44 @@ export function readLaneIdentity(env: Readonly<Record<string, unknown>>, deploye
     if (tlsDomain === undefined) problems.push("TLS_REPLICA_DOMAIN is set without TLS_DOMAIN: a replica's name stands beside the shared name");
     else if (replicaDomain === tlsDomain) problems.push("TLS_REPLICA_DOMAIN is TLS_DOMAIN: a replica's name is a name of its own");
   }
+  const extraDomains: string[] = [];
+  if (extraDomainsRaw !== undefined) {
+    if (tlsDomain === undefined) {
+      problems.push("TLS_EXTRA_DOMAINS is set without TLS_DOMAIN: extra names stand beside the shared name");
+    }
+    const seen = new Set<string>();
+    const addProblem = (message: string): void => {
+      if (!problems.includes(message)) problems.push(message);
+    };
+    for (const name of extraDomainsRaw.split(",")) {
+      if (name === "") {
+        addProblem("TLS_EXTRA_DOMAINS has an empty entry");
+        continue;
+      }
+      if (!DNS_NAME.test(name) || name.endsWith(".invalid")) {
+        addProblem("TLS_EXTRA_DOMAINS entries are lower-case DNS names");
+        continue;
+      }
+      if (tlsDomain !== undefined && name === tlsDomain) {
+        addProblem("TLS_EXTRA_DOMAINS must not repeat TLS_DOMAIN: extra names are distinct from the shared name");
+        continue;
+      }
+      if (replicaDomain !== undefined && name === replicaDomain) {
+        addProblem("TLS_EXTRA_DOMAINS must not repeat TLS_REPLICA_DOMAIN: extra names are distinct from the replica name");
+        continue;
+      }
+      if (seen.has(name)) {
+        addProblem("TLS_EXTRA_DOMAINS must not repeat a name");
+        continue;
+      }
+      seen.add(name);
+      extraDomains.push(name);
+    }
+    const totalNames = 1 + (replicaDomain !== undefined ? 1 : 0) + extraDomains.length;
+    if (totalNames > ACME_NAMES_MAX) {
+      addProblem(`TLS_EXTRA_DOMAINS exceeds ACME_NAMES_MAX (${ACME_NAMES_MAX}) total certificate SANs`);
+    }
+  }
   let keysetNotAfter = DEFAULT_KEYSET_NOT_AFTER;
   if (keysetNotAfterText !== undefined) {
     if (!UNSIGNED.test(keysetNotAfterText) || !isU64(BigInt(keysetNotAfterText))) {
@@ -385,7 +436,7 @@ export function readLaneIdentity(env: Readonly<Record<string, unknown>>, deploye
       provenance: { repo_url: repoUrl ?? null, repo_commit: repoCommit ?? null, image_digest: imageDigest ?? null, image_provenance: null },
       keysetSubject: keysetSubject ?? null,
       keysetNotAfter,
-      tls: { spkiSha256: spkiSha256 as string, domain: tlsDomain ?? null, replicaDomain: replicaDomain ?? null },
+      tls: { spkiSha256: spkiSha256 as string, domain: tlsDomain ?? null, replicaDomain: replicaDomain ?? null, extraDomains },
     },
     problems,
     missing,
@@ -592,6 +643,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
     identity.tls.spkiSha256,
     identity.tls.domain ?? "",
     identity.tls.replicaDomain ?? "",
+    identity.tls.extraDomains.join(","),
     typeof env.LANE_REPLICA === "string" ? env.LANE_REPLICA : "",
     String(timing.policyStepMs),
     String(timing.policyFuelPerMs),
@@ -638,6 +690,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
         spkiSha256: identity.tls.spkiSha256,
         ...(identity.tls.domain === null ? {} : { domain: identity.tls.domain }),
         ...(identity.tls.replicaDomain === null ? {} : { replicaDomain: identity.tls.replicaDomain }),
+        ...(identity.tls.extraDomains.length === 0 ? {} : { extraDomains: identity.tls.extraDomains }),
       },
       policyStepMs: calibration.effective.stepMs,
       policyFuelPerMs: calibration.effective.fuelPerMs,
@@ -1048,9 +1101,11 @@ function peerLinkOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayCo
   const tunnelAudiences: string[] = [];
   if (identity.tls.domain !== null) tunnelAudiences.push(identity.tls.domain);
   if (identity.tls.replicaDomain !== null) tunnelAudiences.push(identity.tls.replicaDomain);
+  for (const extra of identity.tls.extraDomains) tunnelAudiences.push(extra);
   if (state.laneOrigin !== null) {
     try {
-      tunnelAudiences.push(new URL(state.laneOrigin).hostname);
+      const originHost = new URL(state.laneOrigin).hostname;
+      if (!tunnelAudiences.includes(originHost)) tunnelAudiences.push(originHost);
     } catch {
       // Ignore malformed origin; TLS domains already provide the entry audiences.
     }

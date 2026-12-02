@@ -19,6 +19,7 @@ import {
   type RelayIntakeKey,
   type RelayKeyRegistry,
 } from "@gray/relay-connector";
+import { ACME_NAMES_MAX } from "@gray/lane-wire";
 import { refusal, utf8Length, type Refusal, type RelayTemplate } from "@gray/lane";
 import { createPolicyStore, policyRunFuel, runPolicy, type PolicyRecord, type PolicyStore, type PolicyStoreOptions, type RelayPolicyBundle, type StoreRefusalCode } from "@gray/relay-policy";
 import type { Snapshot } from "@gray/snapshot";
@@ -635,28 +636,50 @@ export interface LaneProcessState extends LaneState {
   readonly persistingReceipts: PersistingReceiptStore;
 }
 
-/** A boot's TLS identity: its one SPKI, the name it is scoped to, and an entry replica's own name beside it. */
+/** A boot's TLS identity: its one SPKI, the name it is scoped to, an entry replica's own name, and any extra attested names. */
 export interface LaneTlsEntry {
   readonly spkiSha256: string;
   readonly domain?: string;
   readonly replicaDomain?: string;
+  readonly extraDomains?: readonly string[];
 }
 
 /**
- * The keyset's TLS records. One, as before, without a replica name. An entry replica's keyset has two, both with this
- * boot's one SPKI (docs/design/entry-replicas.md ER2, EI3): the shared name, then the replica's own. The shared name
- * stays record 0: a stack VM's hello reads that record (`peer.ts` `verifyEntryReport`), and a VM on an image older
- * than the replica names dials the shared name.
+ * The keyset's TLS records. One, as before, without a replica name or extra domains. An entry replica's or multi-SAN
+ * entry's keyset lists one record per attested hostname, all carrying this boot's one SPKI (ACI §3.1,
+ * docs/design/entry-replicas.md ER2, EI3): the shared name first, then the replica name (when set), then each extra
+ * domain. Keeping the shared name at record 0 preserves compatibility with already-deployed stack VMs (`peer.ts`
+ * `verifyEntryReport`) and already-released `@gray/lane-verify` (`tlsKeysForHost` checks every entry).
  */
 function laneTlsRecords(tls: LaneTlsEntry): WorkloadKeyset["tls_public_keys"] {
-  if (tls.replicaDomain === undefined) return [tls.domain === undefined ? { spki_sha256: tls.spkiSha256 } : { spki_sha256: tls.spkiSha256, domain: tls.domain }];
-  // A record without a domain applies to every host, so a replica name beside one would restrict nothing.
-  if (tls.domain === undefined) throw new Error("a replica name stands beside the shared name: the TLS entry has no domain");
-  if (tls.replicaDomain === tls.domain) throw new Error("the replica name is the shared name");
-  return [
-    { spki_sha256: tls.spkiSha256, domain: tls.domain },
-    { spki_sha256: tls.spkiSha256, domain: tls.replicaDomain },
-  ];
+  const extras = tls.extraDomains ?? [];
+  if (tls.replicaDomain === undefined && extras.length === 0) {
+    return [tls.domain === undefined ? { spki_sha256: tls.spkiSha256 } : { spki_sha256: tls.spkiSha256, domain: tls.domain }];
+  }
+  // A record without a domain applies to every host, so another named record beside one would restrict nothing.
+  if (tls.domain === undefined) {
+    throw new Error(
+      tls.replicaDomain !== undefined
+        ? "a replica name stands beside the shared name: the TLS entry has no domain"
+        : "extra TLS names stand beside the shared name: the TLS entry has no domain",
+    );
+  }
+  const seen = new Set<string>([tls.domain]);
+  const records: { readonly spki_sha256: string; readonly domain: string }[] = [{ spki_sha256: tls.spkiSha256, domain: tls.domain }];
+  if (tls.replicaDomain !== undefined) {
+    if (seen.has(tls.replicaDomain)) throw new Error("the replica name is the shared name");
+    seen.add(tls.replicaDomain);
+    records.push({ spki_sha256: tls.spkiSha256, domain: tls.replicaDomain });
+  }
+  for (const extra of extras) {
+    if (seen.has(extra)) throw new Error(`duplicate extra TLS domain: ${extra}`);
+    seen.add(extra);
+    records.push({ spki_sha256: tls.spkiSha256, domain: extra });
+  }
+  if (records.length > ACME_NAMES_MAX) {
+    throw new Error(`too many TLS records (${records.length}), exceeding ACME_NAMES_MAX (${ACME_NAMES_MAX})`);
+  }
+  return records;
 }
 
 /**

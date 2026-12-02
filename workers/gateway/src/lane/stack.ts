@@ -33,6 +33,24 @@ import {
   type StackTlsHello,
 } from "@gray/attest";
 import { ApiError, ERROR_BODY_LIMIT } from "@gray/errors";
+import {
+  STACK_COOLING_KINDS,
+  STACK_PACING_STATUS_MAX_ACCOUNTS,
+  STACK_PACING_STATUS_PATH,
+  STACK_PACING_STATUS_TIMEOUT_MS,
+  pacingRetryAfterMsFromFeed,
+  type PacingFeedAttemptShape,
+  type StackCoolingKind,
+} from "./pacing-verdict.ts";
+export {
+  STACK_COOLING_KINDS,
+  STACK_PACING_STATUS_MAX_ACCOUNTS,
+  STACK_PACING_STATUS_PATH,
+  STACK_PACING_STATUS_TIMEOUT_MS,
+  pacingRetryAfterMsFromFeed,
+  type PacingFeedAttemptShape,
+  type StackCoolingKind,
+};
 import { get, isObject, parseStrict, parseStrictBytes, type Json, type JsonObject } from "@gray/json";
 import {
   GRAY_LANE_RESPONSE_REWRITES_V1_ID,
@@ -437,15 +455,6 @@ export interface StackFeedAttempt {
 
 const LOWER_HEX_32 = /^[0-9a-f]{64}$/;
 
-/** Cooling refusal subtypes emitted by egress on `stack_account_cooling` refusals (`feedRefused.cooling_kind`). */
-export const STACK_COOLING_KINDS = ["pacing", "rate_limit", "hold", "other"] as const;
-export type StackCoolingKind = (typeof STACK_COOLING_KINDS)[number];
-
-/** Maximum time (ms) a stack VM waits for egress's Path B `/v1/stack/pacing/status` check before failing closed to null. */
-export const STACK_PACING_STATUS_TIMEOUT_MS = 1_000;
-/** Maximum account ids accepted by egress's `POST /v1/stack/pacing/status` (`stackPacingStatusMaxAccounts` in stack_pacing.go). */
-export const STACK_PACING_STATUS_MAX_ACCOUNTS = 256;
-
 function coolingKindOf(value: Json | undefined): StackCoolingKind | undefined {
   if (typeof value !== "string") return undefined;
   return (STACK_COOLING_KINDS as readonly string[]).includes(value) ? (value as StackCoolingKind) : undefined;
@@ -457,31 +466,10 @@ function positiveIntOf(value: Json | undefined): number | undefined {
 }
 
 /**
- * Path A pacing/rate-limit check from a closed call's egress feed: returns the minimum `retry_after_ms` (>= 1) iff
- * `attempts` is non-empty and EVERY attempt was refused before acceptance with `code === "stack_account_cooling"`,
- * `coolingKind === "pacing" | "rate_limit"`, and `retryAfterMs >= 1`. Any dialed attempt, hold, auth/config refusal,
- * or missing `retryAfterMs` returns `null` (fail closed to 502).
- */
-export function pacingRetryAfterMsFromFeed(attempts: readonly StackFeedAttempt[]): number | null {
-  if (attempts.length === 0) return null;
-  let minMs: number | null = null;
-  for (const attempt of attempts) {
-    if (attempt.accepted !== null || attempt.refused === null) return null;
-    if (attempt.refused.code !== "stack_account_cooling") return null;
-    const kind = attempt.refused.coolingKind;
-    const waitMs = attempt.refused.retryAfterMs;
-    if ((kind !== "pacing" && kind !== "rate_limit") || waitMs === undefined || !Number.isSafeInteger(waitMs) || waitMs < 1) {
-      return null;
-    }
-    minMs = minMs === null ? waitMs : Math.min(minMs, waitMs);
-  }
-  return minMs;
-}
-
-/**
- * Path B pacing/rate-limit check when the relay container declined locally before calling egress (`feed.attempts.size === 0`):
- * asks egress's `POST /v1/stack/pacing/status` whether every active account for `(vendor, model)` is blocked by pacing
- * or rate-limit cooling. Bounded by `STACK_PACING_STATUS_TIMEOUT_MS` and fails closed to `null` on any error or non-200.
+ * All-active-accounts pacing/rate-limit check (`POST /v1/stack/pacing/status`):
+ * asks egress (never trusting container headers) whether every active account for `(vendor, model)` is
+ * currently blocked by pacing or rate-limit cooling. Bounded by `STACK_PACING_STATUS_TIMEOUT_MS` and
+ * fails closed to `null` on any error or non-200.
  */
 export async function queryStackPacingStatus(
   egress: (url: string, init: RequestInit) => Promise<Response>,
@@ -493,7 +481,7 @@ export async function queryStackPacingStatus(
   const controller = new AbortController();
   const timer = timers.setTimeout(() => controller.abort("pacing_status_timeout"), STACK_PACING_STATUS_TIMEOUT_MS);
   try {
-    const response = await egress(`${STACK_EGRESS_ORIGIN}/v1/stack/pacing/status`, {
+    const response = await egress(`${STACK_EGRESS_ORIGIN}${STACK_PACING_STATUS_PATH}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ accounts: [...accounts], model }),

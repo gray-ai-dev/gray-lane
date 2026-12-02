@@ -408,6 +408,19 @@ export const REPLICA_EXPRESSION = "${LANE_REPLICA:-}";
 export const REPLICA_MAX = 16;
 const REPLICA_PLACEHOLDER = "{n}";
 const REPLICA_ENVS = Object.freeze([REPLICA_PATTERN_ENV, REPLICA_ENV]);
+/**
+ * Multi-SAN extra domains on an entry (default layout only): static lower-case DNS names (`--tls-extra-domains`)
+ * and/or extra replica name patterns (`--tls-extra-replica-patterns`, each holding `{n}` once in its first label).
+ * Omitted when unset so existing rendered compose hashes stay unchanged.
+ */
+export const EXTRA_TLS_DOMAINS_ENV = "TLS_EXTRA_DOMAINS";
+export const EXTRA_TLS_REPLICA_PATTERNS_ENV = "TLS_EXTRA_REPLICA_DOMAIN_PATTERNS";
+const EXTRA_TLS_ENVS = Object.freeze([EXTRA_TLS_DOMAINS_ENV, EXTRA_TLS_REPLICA_PATTERNS_ENV]);
+/**
+ * Maximum total DNS SANs an entry certificate may request (TLS_DOMAIN + optional TLS_REPLICA_DOMAIN + extra static
+ * domains + extra replica patterns), matching @gray/lane-wire ACME_NAMES_MAX (32).
+ */
+export const ACME_NAMES_MAX = 32;
 /** `--console-origin`, default layout only: the console's origin, a gateway var (@gray/config CONSOLE_ORIGIN). */
 const CONSOLE_ORIGIN_ENV = "CONSOLE_ORIGIN";
 /** `--api-origin`, default layout only: the API Worker the entry forwards the paths it does not serve to. */
@@ -1769,7 +1782,8 @@ export function checkCompose(composeText, options = {}) {
     checkEntryPeers(parsed.services, label, problems);
     checkEntryRoutes(parsed.services, label, problems);
     checkEntryPeerlink(parsed.services, label, problems);
-    replicas = checkEntryReplica(parsed.services, label, problems);
+    replicas = checkEntryReplica(parsed.services, options, label, problems);
+    checkEntryExtraTls(parsed.services, options, label, problems);
     checkConsoleOrigin(parsed.services, label, problems);
     checkApiForward(parsed.services, label, problems);
     // The stack settings are what makes the entrypoint render the relay listener (S28); the default
@@ -2236,21 +2250,29 @@ function checkEntryPeerlink(services, label, problems) {
 }
 
 /**
- * Why `pattern` is not a replica name pattern beside the shared name `domain`, or null: `{n}` once and in the first
- * label, a lowercase DNS hostname for every index (1 and REPLICA_MAX cover both lengths of the number), in the
- * shared name's parent zone, and never the shared name itself.
+ * Why `pattern` is not a replica name pattern, or null: `{n}` once and in the first label before a zone, rendering a
+ * lowercase multi-label DNS hostname for every index (1 and REPLICA_MAX cover both lengths of the number), and not
+ * `.invalid` unless `allowPlaceholders`. When `domain` is given and `allowCrossZone` is false (the primary
+ * `TLS_REPLICA_DOMAIN_PATTERN`), the pattern must share `domain`'s parent zone and never render `domain`; extra
+ * replica patterns (`allowCrossZone: true`) may live in another zone (e.g. `lane-{n}.usefallback.com` beside `api.gray.ai`).
  */
-function replicaPatternProblem(pattern, domain) {
+function replicaPatternProblem(pattern, domain, { allowCrossZone = false, allowPlaceholders = false } = {}) {
   if (typeof pattern !== "string") return "is not a string";
   if (pattern.split(REPLICA_PLACEHOLDER).length !== 2) return `does not hold ${REPLICA_PLACEHOLDER} exactly once`;
   const dot = pattern.indexOf(".");
   if (dot < 0 || pattern.indexOf(REPLICA_PLACEHOLDER) > dot) return `does not hold ${REPLICA_PLACEHOLDER} in its first label, before a zone`;
   const names = Array.from({ length: REPLICA_MAX }, (_unused, index) => pattern.replace(REPLICA_PLACEHOLDER, String(index + 1)));
   if (!TLS_HOST.test(names[0]) || !TLS_HOST.test(names[REPLICA_MAX - 1])) return `is not a lowercase DNS hostname once ${REPLICA_PLACEHOLDER} is a replica's index`;
-  if (typeof domain !== "string" || !TLS_HOST.test(domain)) return null;
-  const zone = domain.slice(domain.indexOf(".") + 1);
-  if (pattern.slice(dot + 1) !== zone) return `is not in the shared name's zone ${zone} (TLS_DOMAIN ${domain})`;
-  if (names.includes(domain)) return `renders the shared name ${domain} for a replica`;
+  if (!allowPlaceholders && (names[0].endsWith(".invalid") || names[0] === "invalid")) {
+    return "is reserved for documentation (RFC 2606) and cannot be certified";
+  }
+  if (typeof domain === "string" && TLS_HOST.test(domain)) {
+    if (!allowCrossZone) {
+      const zone = domain.slice(domain.indexOf(".") + 1);
+      if (pattern.slice(dot + 1) !== zone) return `is not in the shared name's zone ${zone} (TLS_DOMAIN ${domain})`;
+    }
+    if (names.includes(domain)) return `renders the shared name ${domain} for a replica`;
+  }
   return null;
 }
 
@@ -2265,7 +2287,7 @@ function validateReplicaPattern(pattern) {
  * docs/design/entry-replicas.md ER2, default layout: the replica settings (REPLICA_PATTERN_ENV), on lane only and
  * both or neither. Returns whether the compose carries them, which decides `allowed_envs`.
  */
-function checkEntryReplica(services, label, problems) {
+function checkEntryReplica(services, options, label, problems) {
   for (const [name, service] of services) {
     if (name === "lane" || !isMap(service)) continue;
     for (const key of REPLICA_ENVS) {
@@ -2284,12 +2306,175 @@ function checkEntryReplica(services, label, problems) {
     if (environment.has(REPLICA_ENV)) problems.push(`${label}: lane sets ${REPLICA_ENV} without ${REPLICA_PATTERN_ENV}: a replica's index needs the measured name pattern it renders (entry-replicas ER2)`);
     return false;
   }
-  const problem = replicaPatternProblem(pattern, environment.get("TLS_DOMAIN"));
+  const problem = replicaPatternProblem(pattern, environment.get("TLS_DOMAIN"), { allowPlaceholders: options.allowPlaceholders === true });
   if (problem !== null) problems.push(`${label}: lane.${REPLICA_PATTERN_ENV} ${JSON.stringify(pattern)} ${problem}; it is the replicas' name pattern, like lane-${REPLICA_PLACEHOLDER}.<zone> (--tls-replica-domain-pattern, entry-replicas ER2)`);
   if (environment.get(REPLICA_ENV) !== REPLICA_EXPRESSION) {
     problems.push(`${label}: lane must set ${REPLICA_ENV}: "${REPLICA_EXPRESSION}" beside ${REPLICA_PATTERN_ENV}; a replica's index comes from the instance's encrypted env and is never a measured literal (entry-replicas ER2)`);
   }
   return true;
+}
+
+/** `--tls-extra-domains`: one or more comma-separated lowercase DNS hostnames, none `.invalid`, no whitespace, no duplicates. */
+function validateExtraTlsDomains(text) {
+  if (typeof text !== "string" || text === "") {
+    throw new Error("--tls-extra-domains must be one or more comma-separated lowercase DNS hostnames");
+  }
+  const seen = new Set();
+  for (const name of text.split(",")) {
+    if (name === "") throw new Error(`--tls-extra-domains '${text}' has an empty entry`);
+    if (!TLS_HOST.test(name)) throw new Error(`--tls-extra-domains entry '${name}' is not a lowercase DNS hostname`);
+    if (name.endsWith(".invalid") || name === "invalid") {
+      throw new Error(`--tls-extra-domains entry '${name}' is reserved for documentation (RFC 2606) and cannot be certified`);
+    }
+    if (seen.has(name)) throw new Error(`--tls-extra-domains lists '${name}' more than once`);
+    seen.add(name);
+  }
+  return text;
+}
+
+/** `--tls-extra-replica-patterns`: one or more comma-separated patterns, each valid per `replicaPatternProblem`. */
+function validateExtraTlsReplicaPatterns(text) {
+  if (typeof text !== "string" || text === "") {
+    throw new Error("--tls-extra-replica-patterns must be one or more comma-separated replica name patterns");
+  }
+  const seen = new Set();
+  for (const pattern of text.split(",")) {
+    if (pattern === "") throw new Error(`--tls-extra-replica-patterns '${text}' has an empty entry`);
+    const problem = replicaPatternProblem(pattern, undefined, { allowCrossZone: true, allowPlaceholders: false });
+    if (problem !== null) throw new Error(`--tls-extra-replica-patterns entry '${pattern}' ${problem}`);
+    if (seen.has(pattern)) throw new Error(`--tls-extra-replica-patterns lists '${pattern}' more than once`);
+    seen.add(pattern);
+  }
+  return text;
+}
+
+/**
+ * Multi-SAN extra domains on the default layout's lane (`TLS_EXTRA_DOMAINS`, `TLS_EXTRA_REPLICA_DOMAIN_PATTERNS`):
+ * lane only, well-formed, no `.invalid` (unless `allowPlaceholders`), no collisions across ANY pair of names or
+ * replica indices 1..REPLICA_MAX, and total SANs per entry <= ACME_NAMES_MAX (32). Extra replica patterns require
+ * TLS_REPLICA_DOMAIN_PATTERN (which supplies LANE_REPLICA in allowed_envs).
+ */
+function checkEntryExtraTls(services, options, label, problems) {
+  for (const [name, service] of services) {
+    if (name === "lane" || !isMap(service)) continue;
+    for (const key of EXTRA_TLS_ENVS) {
+      let referenced = false;
+      forEachScalar(service, (text) => {
+        if (new RegExp(`\\b${key}\\b`).test(text)) referenced = true;
+      });
+      if (referenced || environmentOf(service).has(key)) {
+        problems.push(`${label}: ${name} references ${key}; only the lane takes multi-SAN extra domain settings`);
+      }
+    }
+  }
+  const lane = services.get("lane");
+  if (!isMap(lane)) return;
+  const environment = environmentOf(lane);
+  const rawDomains = environment.get(EXTRA_TLS_DOMAINS_ENV);
+  const rawPatterns = environment.get(EXTRA_TLS_REPLICA_PATTERNS_ENV);
+  if (rawDomains === undefined && rawPatterns === undefined) return;
+  const shared = environment.get("TLS_DOMAIN");
+  const replicaPattern = environment.get(REPLICA_PATTERN_ENV);
+  const allowPlaceholders = options.allowPlaceholders === true;
+
+  // All-pairs collision table across static TLS_DOMAIN, primary replica p(1..16), static extras, and extra patterns e_k(1..16).
+  const claimed = new Map();
+  if (typeof shared === "string" && shared !== "") {
+    claimed.set(shared, { source: "TLS_DOMAIN", text: `TLS_DOMAIN ${shared}` });
+  }
+  if (typeof replicaPattern === "string" && replicaPatternProblem(replicaPattern, undefined, { allowPlaceholders }) === null) {
+    for (let index = 1; index <= REPLICA_MAX; index += 1) {
+      const domain = replicaPattern.replace(REPLICA_PLACEHOLDER, String(index));
+      if (!claimed.has(domain)) claimed.set(domain, { source: REPLICA_PATTERN_ENV, text: `${REPLICA_PATTERN_ENV} (replica ${index})` });
+    }
+  }
+
+  let staticCount = 0;
+  if (rawDomains !== undefined) {
+    if (typeof rawDomains !== "string" || rawDomains === "") {
+      problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} must be one or more comma-separated lowercase DNS hostnames`);
+    } else {
+      for (const name of rawDomains.split(",")) {
+        if (name === "") {
+          problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} has an empty entry`);
+          continue;
+        }
+        if (!TLS_HOST.test(name)) {
+          problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} entry '${name}' is not a lowercase DNS hostname`);
+          continue;
+        }
+        if (!allowPlaceholders && (name.endsWith(".invalid") || name === "invalid")) {
+          problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} entry '${name}' is reserved for documentation (RFC 2606) and cannot be certified`);
+          continue;
+        }
+        const existing = claimed.get(name);
+        if (existing !== undefined) {
+          if (existing.source === "TLS_DOMAIN") problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} entry '${name}' repeats TLS_DOMAIN`);
+          else if (existing.source === REPLICA_PATTERN_ENV) problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} entry '${name}' collides with ${existing.text}`);
+          else problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} lists '${name}' more than once`);
+          continue;
+        }
+        claimed.set(name, { source: EXTRA_TLS_DOMAINS_ENV, text: `${EXTRA_TLS_DOMAINS_ENV} entry '${name}'` });
+        staticCount += 1;
+      }
+    }
+  }
+
+  let patternCount = 0;
+  if (rawPatterns !== undefined) {
+    if (replicaPattern === undefined) {
+      problems.push(`${label}: lane sets ${EXTRA_TLS_REPLICA_PATTERNS_ENV} without ${REPLICA_PATTERN_ENV}: extra replica patterns require ${REPLICA_PATTERN_ENV} and ${REPLICA_ENV}`);
+    }
+    if (typeof rawPatterns !== "string" || rawPatterns === "") {
+      problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} must be one or more comma-separated replica name patterns`);
+    } else {
+      const seenPatterns = new Set();
+      const parsedPatterns = [];
+      for (const pattern of rawPatterns.split(",")) {
+        if (pattern === "") {
+          problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} has an empty entry`);
+          continue;
+        }
+        const problem = replicaPatternProblem(pattern, undefined, { allowCrossZone: true, allowPlaceholders });
+        if (problem !== null) {
+          problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} entry ${JSON.stringify(pattern)} ${problem}`);
+          continue;
+        }
+        if (seenPatterns.has(pattern)) {
+          problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} lists ${JSON.stringify(pattern)} more than once`);
+          continue;
+        }
+        seenPatterns.add(pattern);
+        parsedPatterns.push(pattern);
+      }
+      patternCount = parsedPatterns.length;
+      const reportedCollision = new Set();
+      for (const pattern of parsedPatterns) {
+        for (let index = 1; index <= REPLICA_MAX; index += 1) {
+          const domain = pattern.replace(REPLICA_PLACEHOLDER, String(index));
+          const existing = claimed.get(domain);
+          if (existing !== undefined) {
+            const key = `${pattern}:${existing.source}:${existing.source === EXTRA_TLS_DOMAINS_ENV ? domain : ""}`;
+            if (!reportedCollision.has(key)) {
+              reportedCollision.add(key);
+              if (existing.source === "TLS_DOMAIN") {
+                problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} entry ${JSON.stringify(pattern)} renders TLS_DOMAIN ${shared} for replica ${index}`);
+              } else {
+                problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} entry ${JSON.stringify(pattern)} (replica ${index}) collides with ${existing.text} (${domain})`);
+              }
+            }
+            continue;
+          }
+          claimed.set(domain, { source: `${EXTRA_TLS_REPLICA_PATTERNS_ENV}:${pattern}`, text: `${EXTRA_TLS_REPLICA_PATTERNS_ENV} ${JSON.stringify(pattern)} (replica ${index})` });
+        }
+      }
+    }
+  }
+
+  const totalNames = 1 + (replicaPattern !== undefined ? 1 : 0) + staticCount + patternCount;
+  if (totalNames > ACME_NAMES_MAX) {
+    problems.push(`${label}: lane requests ${totalNames} certificate SANs per entry, exceeding ACME_NAMES_MAX (${ACME_NAMES_MAX})`);
+  }
 }
 
 /**
@@ -2304,6 +2489,7 @@ function checkStackNotEntry(services, label, problems) {
   for (const name of STACK_LAYOUT.entryEnvironment) {
     if (!environment.has(name)) continue;
     if (REPLICA_ENVS.includes(name)) problems.push(`${label}: lane sets ${name}, an entry replica's setting: a relay stack VM is never an entry and has no public name (entry-replicas ER2)`);
+    else if (EXTRA_TLS_ENVS.includes(name)) problems.push(`${label}: lane sets ${name}, an entry's multi-SAN setting: a relay stack VM is never an entry and has no public name`);
     else if (API_FORWARD_ENVS.includes(name)) problems.push(`${label}: lane sets ${name}, an entry's setting: only the entry forwards to and from the API Worker (one-address)`);
     else problems.push(`${label}: lane sets ${name}, an entry's setting: a relay stack VM is never an entry (routing PR 9)`);
   }
@@ -2332,7 +2518,7 @@ function checkStackEnvironmentNames(services, label, problems) {
 // C-4: the stack gate and @gray/lane-compose refuse the same names. A name this file refuses on a stack lane that the
 // layout's lists do not hold would pass the relay's policy, so the module refuses to load instead.
 for (const [list, names] of [
-  ["entryEnvironment", [...ENTRY_ENVS, ...REPLICA_ENVS, ...API_FORWARD_ENVS]],
+  ["entryEnvironment", [...ENTRY_ENVS, ...REPLICA_ENVS, ...EXTRA_TLS_ENVS, ...API_FORWARD_ENVS]],
   ["forbiddenEnvironment", STACK_OWN_ENV_CHECKS],
 ]) {
   const missing = names.filter((name) => !STACK_LAYOUT[list].includes(name));
@@ -2404,6 +2590,16 @@ function applyComposeFlags(composeText, options) {
     // without replicas measures exactly what it did before. The index's line first, so the pattern follows the name.
     measured = addEnvLineAfter(measured, "TLS_DOMAIN", REPLICA_ENV, REPLICA_EXPRESSION, "--tls-replica-domain-pattern");
     measured = addEnvLineAfter(measured, "TLS_DOMAIN", REPLICA_PATTERN_ENV, validateReplicaPattern(options.tlsReplicaDomainPattern), "--tls-replica-domain-pattern");
+  }
+  let extraTlsAnchor = options.tlsReplicaDomainPattern !== undefined ? REPLICA_ENV : "TLS_DOMAIN";
+  if (options.tlsExtraDomains !== undefined) {
+    if (layoutSpec(options).name === "stack") throw new Error("--tls-extra-domains is not a stack compose value: a relay stack VM is never an entry and has no public name");
+    measured = addEnvLineAfter(measured, extraTlsAnchor, EXTRA_TLS_DOMAINS_ENV, validateExtraTlsDomains(options.tlsExtraDomains), "--tls-extra-domains");
+    extraTlsAnchor = EXTRA_TLS_DOMAINS_ENV;
+  }
+  if (options.tlsExtraReplicaPatterns !== undefined) {
+    if (layoutSpec(options).name === "stack") throw new Error("--tls-extra-replica-patterns is not a stack compose value: a relay stack VM is never an entry and has no public name");
+    measured = addEnvLineAfter(measured, extraTlsAnchor, EXTRA_TLS_REPLICA_PATTERNS_ENV, validateExtraTlsReplicaPatterns(options.tlsExtraReplicaPatterns), "--tls-extra-replica-patterns");
   }
   if (options.bridgeUrl !== undefined) {
     measured = setEnvLines(measured, "LANE_BRIDGE_URL", validateBridgeUrl(options.bridgeUrl), "--bridge-url", 1);
@@ -2709,6 +2905,8 @@ const USAGE = `usage: app-compose.mjs [--check] [--out <file>] [--compose <file>
   [--api-origin <https origin> (default layout only: the API Worker the entry forwards the paths it does not serve to)]
   [--api-forward-public-key <key id>:<64 hex> (default layout only: the API Worker's forward key)]
   [--tls-replica-domain-pattern <host with one {n}> (default layout only: the entry replicas' names, in --tls-domain's zone)]
+  [--tls-extra-domains <host>[,<host>...] (default layout only: additional static SAN hostnames)]
+  [--tls-extra-replica-patterns <pattern>[,<pattern>...] (default layout only: additional replica SAN patterns with one {n})]
   [--scheduler-pick-ms <ms>] [--release-public-key <64 hex>] [--release-freshness-public-key <64 hex>]
   [--lane-peers true|false (default layout only)] [--gateway-enabled true|false (default layout only; default true)]
   [--tunnel-ticket-public-key <64 hex> (default layout only: dedicated Ed25519 key for tunnel tickets)]
@@ -2722,7 +2920,7 @@ const VALUE_OPTIONS = new Set([
   "--keyset-not-after", "--scheduler-pick-ms", "--layout", "--pre-launch", "--release-public-key",
   "--release-freshness-public-key", "--lane-peers", "--gateway-enabled", "--tunnel-ticket-public-key",
   "--peer-entries", "--kms-url",
-  "--tls-replica-domain-pattern", "--console-origin", "--api-origin", "--api-forward-public-key",
+  "--tls-replica-domain-pattern", "--tls-extra-domains", "--tls-extra-replica-patterns", "--console-origin", "--api-origin", "--api-forward-public-key",
 ]);
 const BOOLEAN_OPTIONS = new Set(["--check", "--allow-placeholders", "--help"]);
 
@@ -2775,6 +2973,8 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     deployEnv: values["--deploy-env"],
     tlsDomain: values["--tls-domain"],
     tlsReplicaDomainPattern: values["--tls-replica-domain-pattern"],
+    tlsExtraDomains: values["--tls-extra-domains"],
+    tlsExtraReplicaPatterns: values["--tls-extra-replica-patterns"],
     bridgeUrl: values["--bridge-url"],
     consoleOrigin: values["--console-origin"],
     apiOrigin: values["--api-origin"],
