@@ -29,9 +29,23 @@ import type { clientFields, AdmissionStage, AttemptRecord, BillingOutcome, Candi
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import type { AttemptEvidence, RequestEvidence } from "../traffic-evidence.ts";
 
+/**
+ * Dedicated bridge budgets for video job persistence and idempotency replay (Z22 Tier 1; measured 7-day unsampled
+ * staging wall times: video.get p99 706 ms / max 2,955 ms canceled; video.put p99 601 ms / max 601 ms).
+ * Decoupled from `REQUEST_PRE_BUDGET_MS` / `REQUEST_POST_BUDGET_MS` so slow `video.get` does not starve `account.admit`
+ * or `endpoint.acquire`, and slow `video.put` does not drop a provider-created video job (`video_job_unrecorded`).
+ */
+export const VIDEO_GET_ATTEMPT_MS = 6_000;
+export const VIDEO_GET_TRIES = 2;
+export const VIDEO_GET_PAUSE_MS = 200;
+export const VIDEO_GET_BUDGET_MS = VIDEO_GET_TRIES * VIDEO_GET_ATTEMPT_MS + (VIDEO_GET_TRIES - 1) * VIDEO_GET_PAUSE_MS;
 /** How often the entry tries to write a video job's record before it gives the job up, and the pause between two tries. */
 export const VIDEO_PUT_TRIES = 4;
 export const VIDEO_PUT_PAUSE_MS = 200;
+export const VIDEO_PUT_ATTEMPT_MS = 5_000;
+export const VIDEO_PUT_BUDGET_MS = 16_000;
+/** Dedicated timeout for the fallback `video.get` probe after `putVideoJob` fails, before releasing the hold. */
+export const VIDEO_PROBE_MS = 5_000;
 
 /** Why a request ended without a charge when its model refused it in an answer of its own (inference.rs `MODEL_REFUSED`). */
 export const MODEL_REFUSED = "model_refused";
@@ -151,6 +165,12 @@ export interface ApiRunCore {
   ttfbMs: number | null;
   heldBytes: number;
   admissionDegraded: boolean;
+  /** Whether the >2 s slow bridge pre-work warning was already emitted for this request. */
+  bridgePreWarned: boolean;
+  /** Endpoint permit acquisition time (ms) accumulated before the first upstream attempt. */
+  bridgeAcquireMs: number;
+  /** Time spent in decoupled pre-work bridge calls (e.g. `video.get` idempotency lookup) outside `RequestBudget`. */
+  bridgePreExtraMs: number;
   snapshot: GatewaySnapshot | null;
   recorded: boolean;
   rateOpen: boolean;

@@ -18,6 +18,7 @@
  * Pure code, erasable TypeScript only: loaded by workerd, vitest and Node (deploy checks).
  */
 
+import { CARD_CROSS_CHECKS, CARD_TEXT_CROSS_CHECKS, cardLedgerProblem, cardSettings, type CardConsoleConfig, type CardJobsConfig } from "./card.ts";
 import { DEPOSIT_TEXT_CROSS_CHECKS, depositLedgerProblem, depositSettings, type DepositConfig, type DepositJobsConfig } from "./deposit.ts";
 import { LEDGER_CROSS_CHECKS, ledgerSettings, type LedgerJobsConfig } from "./ledger.ts";
 import { LOCATION_HINTS, type LocationHint } from "./region.ts";
@@ -147,6 +148,11 @@ export interface SettingSpec {
   readonly type: "int" | "enum" | "text";
   /** Absent: required. */
   readonly default?: string;
+  /**
+   * Confidential lane entry default when unset or empty (`laneGatewayConfig`), where bridge round trips need a
+   * different default from the main gateway's direct Durable Object calls. Absent: uses `default`.
+   */
+  readonly laneDefault?: string;
   /** Inclusive bounds of an int. */
   readonly min?: number;
   readonly max?: number;
@@ -492,13 +498,17 @@ export const SETTINGS: readonly SettingSpec[] = [
     workers: ["gateway"],
     type: "int",
     default: "1500",
+    laneDefault: "3000",
     min: 100,
-    max: 3000,
+    max: 6000,
     source:
-      "Today's per-attempt admission timeout GRAY_CREDIT_ADMIT_ATTEMPT_MS = 1500 (deploy/runtime/compose.production.yaml:101). The maximum " +
-      "is the admission budget's default (ACCOUNT_ADMIT_BUDGET_MS).",
+      "Today's per-attempt admission timeout GRAY_CREDIT_ADMIT_ATTEMPT_MS = 1500 (deploy/runtime/compose.production.yaml:101) for direct " +
+      "same-region Durable Object calls; the confidential lane entry defaults to 3000 ms over the lane bridge (measured 7-day unsampled " +
+      "p99: 543 ms prod, 910 ms staging; >= 2x p99 plus the 500 ms bridge answer margin). Maximum 6000 ms leaves headroom above 2x p99 " +
+      "plus the bridge answer margin.",
     doc:
-      "How long the gateway waits for one admit. A failed or slow attempt goes to the shard of the next attempt number (scaling.md section 5, change 4).",
+      "How long the gateway waits for one admit (default 1500 ms on the main gateway, 3000 ms on the confidential lane entry). A failed or " +
+      "slow attempt goes to the shard of the next attempt number (scaling.md section 5, change 4).",
   },
   {
     name: "ACCOUNT_ADMIT_BUDGET_MS",
@@ -506,12 +516,16 @@ export const SETTINGS: readonly SettingSpec[] = [
     workers: ["gateway"],
     type: "int",
     default: "3000",
+    laneDefault: "6000",
     min: 100,
     max: 30000,
     source:
-      "Today's admission budget GRAY_CREDIT_ADMIT_BUDGET_MS = 3000 (deploy/runtime/compose.production.yaml:102). The maximum is the 30 s a " +
+      "Today's admission budget GRAY_CREDIT_ADMIT_BUDGET_MS = 3000 (deploy/runtime/compose.production.yaml:102) for direct Durable Object " +
+      "calls; the confidential lane entry defaults to 6000 ms (two 3000 ms attempts over the lane bridge). The maximum is the 30 s a " +
       "streamed response may wait for an upstream before Gray sends its headers (crates/gray-gateway/src/config/mod.rs:189, stream_headers).",
-    doc: "How long the gateway keeps trying admits for one request before it answers that credit is unavailable.",
+    doc:
+      "How long the gateway keeps trying admits for one request before it answers that credit is unavailable (default 3000 ms on the main " +
+      "gateway, 6000 ms on the confidential lane entry).",
   },
   {
     name: "REQUEST_PRE_BUDGET_MS",
@@ -519,16 +533,17 @@ export const SETTINGS: readonly SettingSpec[] = [
     workers: ["gateway"],
     type: "int",
     default: "3000",
+    laneDefault: "8000",
     min: 100,
     max: 30000,
     source:
       "The longest single cross-region root call measured, 3,056 ms (staging soak r4, ACCOUNT_ROOT_CALL_TIMEOUT_MS's source), and the " +
       "server's production admission budget GRAY_CREDIT_ADMIT_BUDGET_MS = 3000 (deploy/runtime/compose.production.yaml:108): one far call " +
-      "fits, two do not (docs/request-path-availability.md section 3.3). The maximum is ACCOUNT_ADMIT_BUDGET_MS's: the 30 s a streamed " +
-      "response may wait before Gray sends its headers.",
+      "fits, two do not (docs/request-path-availability.md section 3.3). The confidential lane entry defaults to 8000 ms to cover " +
+      "snapshot/continuation pin plus two 3000 ms admit attempts over the bridge. The maximum is ACCOUNT_ADMIT_BUDGET_MS's: 30 s.",
     doc:
-      "How long a request may wait on Gray's own dependencies before its first upstream byte, the client's own upload excluded " +
-      "(docs/request-path-availability.md section 3.3, M1).",
+      "How long a request may wait on Gray's own dependencies before its first upstream byte, the client's own upload excluded (default " +
+      "3000 ms on the main gateway, 8000 ms on the confidential lane entry; docs/request-path-availability.md section 3.3, M1).",
   },
   {
     name: "REQUEST_POST_BUDGET_MS",
@@ -536,16 +551,17 @@ export const SETTINGS: readonly SettingSpec[] = [
     workers: ["gateway"],
     type: "int",
     default: "3000",
+    laneDefault: "6000",
     min: 100,
     max: 30000,
     source:
       "The longest single cross-region root call measured, 3,056 ms (staging soak r4, ACCOUNT_ROOT_CALL_TIMEOUT_MS's source), and the " +
       "server's production admission budget GRAY_CREDIT_ADMIT_BUDGET_MS = 3000 (deploy/runtime/compose.production.yaml:108): one far call " +
-      "fits, two do not (docs/request-path-availability.md section 3.3). The maximum is ACCOUNT_ADMIT_BUDGET_MS's: the 30 s a streamed " +
-      "response may wait before Gray sends its headers.",
+      "fits, two do not (docs/request-path-availability.md section 3.3). The confidential lane entry defaults to 6000 ms to cover two " +
+      "3000 ms foreground settle attempts over the bridge. The maximum is ACCOUNT_ADMIT_BUDGET_MS's: 30 s.",
     doc:
-      "How long a request may wait on Gray's own dependencies between the last upstream byte and the final frame " +
-      "(docs/request-path-availability.md section 3.3, M1).",
+      "How long a request may wait on Gray's own dependencies between the last upstream byte and the final frame (default 3000 ms on the " +
+      "main gateway, 6000 ms on the confidential lane entry; docs/request-path-availability.md section 3.3, M1).",
   },
   {
     name: "ANSWER_MARGIN_MS",
@@ -554,7 +570,7 @@ export const SETTINGS: readonly SettingSpec[] = [
     type: "int",
     default: "100",
     min: 10,
-    max: 3000,
+    max: 6000,
     source:
       "A Durable Object call in one region takes 2-5 ms (docs/cloudflare-native/scaling.md section 1): the default is 20 times the slowest, " +
       "so a shard's answer reaches a gateway in its region before the gateway's own timer. Minimum: twice the slowest, the call's way there " +
@@ -889,20 +905,18 @@ export const SETTINGS: readonly SettingSpec[] = [
     key: "laneSchedulerPickMs",
     workers: ["gateway"],
     type: "int",
-    default: "1500",
+    default: "2500",
     min: 100,
     max: 30000,
     source:
-      "D109': the confidential lane's pick budget, until now @gray/relay-connector's DEFAULT_SCHEDULER_TIMINGS.pickTimeoutMs = 1500 " +
-      "(packages/relay-connector/src/scheduler/client.ts). One remote call on the request path, the class of ACCOUNT_ADMIT_ATTEMPT_MS " +
-      "(1500, min 100). D109'(c), measured at the maximum (D123: staging, real TDX, 2026-10-22 07:30-08:01Z, relay behind a " +
-      "trycloudflare quick tunnel): 48 picks, bridge forward wall time p50 674 ms, p90 866 ms, max 987 ms, none timed out, so the " +
-      "connector's 1500 stays the default. The maximum is STREAM_HEADERS_MS's default, 30000, by which a streamed answer must have sent " +
-      "its headers.",
+      "D109': the confidential lane's pick budget, initially @gray/relay-connector's DEFAULT_SCHEDULER_TIMINGS.pickTimeoutMs = 1500 " +
+      "(D123: staging 2026-10-22, 48 picks, max 987 ms), raised to 2500 ms after 7-day unsampled staging lane-bridge measurements " +
+      "(2026-11-23..30, 116 scheduler.forward calls: p50 77 ms, p90 317 ms, p99 918 ms, max 1,136 ms, 1 canceled): >= 2x p99 plus " +
+      "round-trip margin. Minimum matches ACCOUNT_ADMIT_ATTEMPT_MS (100 ms); maximum is STREAM_HEADERS_MS's default (30000 ms).",
     doc:
-      "How long the lane (the gateway in the TEE) waits for one scheduler pick, through the lane bridge to the relay's scheduler. Each " +
-      "forward carries what is left of it when the TEE sends as budget_ms, and the bridge's deadline for that forward is that remainder. " +
-      "Read by the lane only.",
+      "How long the lane (the gateway in the TEE) waits for one scheduler pick, through the lane bridge to the relay's scheduler (default " +
+      "2500 ms). Each forward carries what is left of it when the TEE sends as budget_ms, and the bridge's deadline for that forward is " +
+      "that remainder. Read by the lane only.",
   },
   {
     name: "LANE_ROUTE_WARM_MS",
@@ -928,14 +942,14 @@ export const SETTINGS: readonly SettingSpec[] = [
     key: "laneBridgeAnswerMarginMs",
     workers: ["gateway"],
     type: "int",
-    default: "250",
+    default: "500",
     min: 0,
-    max: 3000,
+    max: 6000,
     source:
-      "docs/request-path-availability.md M14, staging 2026-10-30 15:37 (the lane's first request after its boot; Workers Logs traces " +
-      "of its bridge calls): the bridge's own work after the object answered took 28, 112 and 124 ms, and the lane's request reached the " +
-      "bridge at most 73 ms after it began, the lane's own work included. 250 ms is their largest sum (197 ms) with a quarter more. The " +
-      "maximum is ACCOUNT_ADMIT_ATTEMPT_MS's maximum; it must also stay below ACCOUNT_ADMIT_ATTEMPT_MS (a check).",
+      "docs/request-path-availability.md M14, raised from 250 ms to 500 ms after 7-day unsampled lane-bridge measurements (2026-11-23..30; " +
+      "account.admit p99 543 ms prod / 910 ms staging, Z21b 19:02Z slow spell 2-3x medians): gives the bridge response and return trip twice " +
+      "the earlier margin so shard `unavailable` answers reach the entry before its attempt timer. Maximum: ACCOUNT_ADMIT_ATTEMPT_MS's " +
+      "maximum; it must also stay below ACCOUNT_ADMIT_ATTEMPT_MS (a check).",
     doc:
       "How much of an admission attempt's wait the lane keeps for the way back from the bridge: it tells the bridge the attempt's wait " +
       "less this margin (`wait_ms`), the bridge takes off its own time before it calls the account shard, and the shard answers by what " +
@@ -1493,16 +1507,16 @@ export const SETTINGS: readonly SettingSpec[] = [
     workers: ["gateway"],
     type: "text",
     default: "",
-    textCheck: (v) => (v === "" ? null : originProblem(v)),
+    textCheck: consoleOriginsProblem,
     source:
       "docs/two-region-launch.md section 3 (settled 2026-10-15): the console stays on the apex and the model API has its own host, so the " +
-      "console's Media Playground, which calls the model API as an application would, calls another origin. The console's ORIGIN; empty " +
-      "where both are one origin (the server, local development).",
+      "console's Media Playground, which calls the model API as an application would, calls another origin. The console's ORIGIN (or up to " +
+      "8 comma-separated origins during a domain move); empty where both are one origin (the server, local development).",
     doc:
-      "The console's origin (https://usefallback.com), the one origin whose pages may call the model API from a browser: the gateway answers " +
-      "its CORS preflight and lets its pages read the answers (workers/gateway/src/cors.ts). No credentials ride on such a call (the page " +
-      "sends an API key it created, never a cookie). The gateway's errors link to the console's pages there (`public_errors::Origins`). " +
-      "Empty: no cross-origin call is allowed, and the errors link to the request's own origin, as one origin for both.",
+      "The console's origin (https://usefallback.com) or a comma-separated list of up to 8 origins whose pages may call the model API from " +
+      "a browser: the gateway answers their CORS preflights and echoes the matched origin (workers/gateway/src/cors.ts). No credentials ride " +
+      "on such a call (the page sends an API key it created, never a cookie). The gateway's errors link to the first console origin listed " +
+      "(`public_errors::Origins`). Empty: no cross-origin call is allowed, and the errors link to the request's own origin, as one origin for both.",
   },
   {
     name: "LANE_ENTRY_PUBLIC_KEYS",
@@ -1861,21 +1875,24 @@ export const SETTINGS: readonly SettingSpec[] = [
     workers: ["gateway"],
     type: "int",
     default: "1500",
+    laneDefault: "3000",
     min: 100,
     max: 5500,
     source:
       "The same wait as one admission attempt (ACCOUNT_ADMIT_ATTEMPT_MS: today's GRAY_CREDIT_ADMIT_ATTEMPT_MS = 1500, " +
-      "deploy/runtime/compose.production.yaml:101), the other call of the request path to a regional shard that may wait for its root: the " +
-      "root wait (ENDPOINT_ROOT_CALL_TIMEOUT_MS, 1 s) leaves 0.5 s for the call to the shard, a same-region call taking 2-5 ms (scaling.md " +
+      "deploy/runtime/compose.production.yaml:101) for direct Durable Object calls, and 3000 ms on the confidential lane entry over the " +
+      "lane bridge (measured 7-day unsampled endpoint.acquire p99: 548 ms prod, 693 ms staging; max 2,743 ms). On direct calls the root " +
+      "wait (ENDPOINT_ROOT_CALL_TIMEOUT_MS, 1 s) leaves 0.5 s for the call to the shard, a same-region call taking 2-5 ms (scaling.md " +
       "section 1). Maximum: the root wait's maximum with the same margin. It does not cover a new shard's first borrow (production, " +
       "gray.requests_v2 and durableObjectsInvocationsAdaptiveGroups for gray-cf-prod-gateway, 2026-10-22/23: a new shard starts at least " +
       "0.2-0.66 s after the call, then runs 0.94-1.56 s wall; an apac report to a cold wnam root takes p50 0.56-0.70 s). That case is covered " +
       "by answerBy and the one cold repeat (docs/cloudflare-native/gateway.md section 14), not by a longer wait, so failover to another " +
       "operator stays fast.",
     doc:
-      "How long the gateway waits for an endpoint shard's permit (acquire), cut to what is left of the request's wait for an answer; it counts " +
-      "towards the time to first token. A permit that arrives later is handed back at once. A route passed over because its permit was still " +
-      "being borrowed is asked once more, after every other operator, when more than this wait is left (the cold repeat).",
+      "How long the gateway waits for an endpoint shard's permit (acquire), cut to what is left of the request's wait for an answer " +
+      "(default 1500 ms on the main gateway, 3000 ms on the confidential lane entry); it counts towards the time to first token. A permit " +
+      "that arrives later is handed back at once. A route passed over because its permit was still being borrowed is asked once more, after " +
+      "every other operator, when more than this wait is left (the cold repeat).",
   },
   // Retries (docs/cloudflare-native/gateway.md section 5; the server's GRAY_RETRY_*,
   // crates/gray-gateway/src/config/requests.rs, and docs/runtime-operations.md "Retries"). Each default is
@@ -2281,19 +2298,20 @@ export const SETTINGS: readonly SettingSpec[] = [
     workers: ["gateway"],
     type: "int",
     default: "1000",
+    laneDefault: "3000",
     min: 100,
-    max: 3000,
+    max: 6000,
     source:
       "A Durable Object call across regions took 156-229 ms at the median (E3-2, scaling.md section 1), and a " +
-      "lookup that misses asks the other regions; 1 s leaves room for a slow one (the account root's calls, measured to 3 s in the staging " +
-      "soak r4, wait longer: ACCOUNT_ROOT_CALL_TIMEOUT_MS). It bounds a whole lookup (the local store, then on a miss " +
-      "the other stores in parallel, on one deadline) and a whole binding; a request's references are looked up in parallel, so a request " +
-      "waits at most this long here. Minimum: 20 times the 2-5 ms of a same-region call. Maximum: the 3 s a request may spend on admission " +
-      "before dispatch (ACCOUNT_ADMIT_BUDGET_MS default).",
+      "lookup that misses asks the other regions; 1 s leaves room for a slow one on direct DO calls, while the confidential lane entry " +
+      "defaults to 3000 ms to match lane-bridge's LANE_CONTINUATION_CALL_MS (7-day unsampled continuation.bind p99 1,245 ms " +
+      "staging, 761 ms prod). It bounds a whole lookup (the local store, then on a miss the other stores in parallel, on one deadline) and " +
+      "a whole binding; a request's references are looked up in parallel, so a request waits at most this long here. Minimum: 20 times the " +
+      "2-5 ms of a same-region call. Maximum: 6000 ms leaves headroom above 2x p99.",
     doc:
       "How long the gateway waits for a continuation lookup (the local store and, on a miss, the other stores, on one deadline) or a " +
-      "binding. A lookup with no answer is 503 continuation_lookup_unavailable; a binding " +
-      "with no answer is left unbound (best effort, as in the server version).",
+      "binding (default 1000 ms on the main gateway, 3000 ms on the confidential lane entry). A lookup with no answer is 503 " +
+      "continuation_lookup_unavailable; a binding with no answer is left unbound (best effort, as in the server version).",
   },
   {
     name: "TOOL_CALL_ID_MINTING",
@@ -3056,9 +3074,9 @@ export const SETTINGS: readonly SettingSpec[] = [
     workers: ["console", "content"],
     type: "text",
     default: "",
-    textCheck: (v) => (v === "" || /^[0-9a-f]{64}$/.test(v) ? null : "is not an Access application audience tag (64 lowercase hex digits)"),
-    source: "The Access application's AUD tag (64 hex digits, Cloudflare Access docs, validating JWTs, read 2026-10-17); the console application of deploy/terraform-edge/main.tf:183.",
-    doc: "The audience the Access JWT must name. Set with ACCESS_TEAM_DOMAIN.",
+    textCheck: accessAudProblem,
+    source: "The Access application's AUD tag (64 hex digits, Cloudflare Access docs, validating JWTs, read 2026-10-17); accepts 1 to 8 unique comma-separated tags so a second Access app can be added during a domain move.",
+    doc: "The audience tag (or up to 8 comma-separated unique 64-hex tags) the Access JWT must name. Set with ACCESS_TEAM_DOMAIN.",
   },
   {
     name: "IDENTITY_TIMEOUT_MS",
@@ -5057,6 +5075,7 @@ export const SETTINGS: readonly SettingSpec[] = [
   },
   ...ledgerSettings(LOCATION_HINTS),
   ...depositSettings(),
+  ...cardSettings(),
 ];
 
 /** The server's GRAY_ORIGIN rule (crates/gray-gateway/src/config/mod.rs:331-343), parsed by the platform's URL parser. */
@@ -5072,6 +5091,38 @@ export function originProblem(value: string): string | null {
     return "must be an origin, without user, path, query or fragment";
   }
   if (value !== url.origin && value !== `${url.origin}/`) return "must be written as an origin (scheme://host[:port])";
+  return null;
+}
+
+/** Maximum number of origins CONSOLE_ORIGIN may list. */
+export const CONSOLE_ORIGINS_MAX = 8;
+
+/** CONSOLE_ORIGIN as a normalized list of unique origins; [] for "". */
+export function consoleOriginList(value: string): string[] {
+  if (value === "") return [];
+  return value.split(",").map((part) => {
+    const trimmed = part.trim();
+    try {
+      return new URL(trimmed).origin;
+    } catch {
+      return trimmed;
+    }
+  });
+}
+
+/** Why `value` is not CONSOLE_ORIGIN (empty, or 1 to CONSOLE_ORIGINS_MAX unique http(s) origins), or null. */
+export function consoleOriginsProblem(value: string): string | null {
+  if (value === "") return null;
+  const parts = value.split(",").map((part) => part.trim());
+  if (parts.length > CONSOLE_ORIGINS_MAX) return `has more than ${CONSOLE_ORIGINS_MAX} console origins`;
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const problem = originProblem(part);
+    if (problem !== null) return problem;
+    const normalized = new URL(part).origin;
+    if (seen.has(normalized)) return "lists a console origin twice";
+    seen.add(normalized);
+  }
   return null;
 }
 
@@ -5341,6 +5392,26 @@ function keyListProblem(value: string): string | null {
 function accessDomainProblem(value: string): string | null {
   if (value === "") return null;
   return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$/.test(value) ? null : "is not an Access team domain (<team>.cloudflareaccess.com)";
+}
+
+/** Maximum number of Access application audience tags ACCESS_AUD may list. */
+export const ACCESS_AUD_MAX = 8;
+
+/** ACCESS_AUD as a trimmed list of audience tags; [] for "". */
+export function accessAudList(value: string): string[] {
+  return value === "" ? [] : value.split(",").map((tag) => tag.trim());
+}
+
+/** Why `value` is not ACCESS_AUD (empty, or 1 to ACCESS_AUD_MAX unique 64-lowercase-hex tags), or null. */
+export function accessAudProblem(value: string): string | null {
+  if (value === "") return null;
+  const tags = accessAudList(value);
+  if (tags.length > ACCESS_AUD_MAX) return `has more than ${ACCESS_AUD_MAX} Access application audience tags`;
+  for (const tag of tags) {
+    if (!/^[0-9a-f]{64}$/.test(tag)) return "is not an Access application audience tag (64 lowercase hex digits)";
+  }
+  if (new Set(tags).size !== tags.length) return "lists an Access application audience tag twice";
+  return null;
 }
 
 
@@ -5695,6 +5766,7 @@ export const CROSS_CHECKS: readonly CrossCheck[] = [
     source: "A job the upstream no longer reports should fail as missing, which a grace period longer than the job's life never lets happen.",
   },
   ...LEDGER_CROSS_CHECKS,
+  ...CARD_CROSS_CHECKS,
 ];
 
 /** A bound between two text vars (CrossCheck's, for values that are not numbers). */
@@ -5740,6 +5812,7 @@ export const TEXT_CROSS_CHECKS: readonly TextCrossCheck[] = [
       "one replica's, and a relay's tunnel lane origin stays at it, so it must be set whenever replicas are.",
   },
   ...DEPOSIT_TEXT_CROSS_CHECKS,
+  ...CARD_TEXT_CROSS_CHECKS,
 ];
 
 /**
@@ -5803,10 +5876,11 @@ export function checkConfirmation(value: string | undefined): { readonly ok: tru
 }
 
 /**
- * Parses every var of `worker` (a pure function). Unset or "" takes the default; a var without a
- * default is required. Names the table does not know are ignored (env also holds bindings).
+ * Parses every var of `worker` (a pure function). Unset or "" takes the default (or `laneDefault` when `options.lane`
+ * is true); a var without a default is required. Names the table does not know are ignored (env also holds bindings).
  */
-export function parseSettings(worker: WorkerName, env: Readonly<Record<string, unknown>>): { values: Record<string, Value>; problems: Problem[] } {
+export function parseSettings(worker: WorkerName, env: Readonly<Record<string, unknown>>, options?: { readonly lane?: boolean }): { values: Record<string, Value>; problems: Problem[] } {
+  const lane = options?.lane === true;
   const values: Record<string, Value> = {};
   const problems: Problem[] = [];
   for (const row of settingsFor(worker)) {
@@ -5815,7 +5889,8 @@ export function parseSettings(worker: WorkerName, env: Readonly<Record<string, u
       problems.push({ name: row.name, message: "must be a string" });
       continue;
     }
-    const text = raw === undefined || raw === "" ? row.default : raw;
+    const fallback = lane && row.laneDefault !== undefined ? row.laneDefault : row.default;
+    const text = raw === undefined || raw === "" ? fallback : raw;
     if (text === undefined) {
       problems.push({ name: row.name, message: "required" });
       continue;
@@ -5841,6 +5916,8 @@ export function parseSettings(worker: WorkerName, env: Readonly<Record<string, u
   }
   const ledger = depositLedgerProblem(worker, values);
   if (ledger !== null) problems.push(ledger);
+  const cardLedger = cardLedgerProblem(worker, values);
+  if (cardLedger !== null) problems.push(cardLedger);
   return { values, problems };
 }
 
@@ -6030,7 +6107,7 @@ export interface GatewayConfig {
   readonly contentRecipientKeys: string;
 }
 
-export interface JobsConfig extends LedgerJobsConfig, DepositJobsConfig {
+export interface JobsConfig extends LedgerJobsConfig, DepositJobsConfig, CardJobsConfig {
   readonly deployEnv: DeployEnv;
   readonly endpointRootLocationHint: LocationHint;
   readonly configRebuildMs: number;
@@ -6082,6 +6159,26 @@ export interface JobsConfig extends LedgerJobsConfig, DepositJobsConfig {
   readonly modeltraceModels: string;
 }
 export { LEDGER_JOBS_KEYS, type LedgerJobsConfig } from "./ledger.ts";
+export {
+  JPAY_CONTRACT_MAX_ORDER_MICROUSD,
+  JPAY_DEFAULT_BANKCODE,
+  JPAY_DEFAULT_MIN_ORDER_MICROUSD,
+  JPAY_DEFAULT_TIMEOUT_MS,
+  JPAY_HOSTED_PAY_TYPES,
+  JPAY_MIN_ORDER_FLOOR_MICROUSD,
+  JPAY_SWITCHES,
+  cardTopupsEnabled,
+  checkJPayCrossWorkerConsistency,
+  parseJPayBlockedCountries,
+  parseJPayRedirectHosts,
+  readCardSignerConfig,
+  type CardConsoleConfig,
+  type CardJobsConfig,
+  type CardSignerConfig,
+  type JPayCrossWorkerProblem,
+  type JPayHostedPayType,
+  type JPaySwitch,
+} from "./card.ts";
 export {
   DEPOSIT_LEDGER_CHAIN_ID,
   DEPOSIT_CONTRACT_MAX_MICROUSD,
@@ -6163,7 +6260,7 @@ export function prepaidVmChargeProblem(rates: Readonly<Record<string, number>>, 
   return null;
 }
 
-export interface ConsoleConfig extends DepositConfig {
+export interface ConsoleConfig extends DepositConfig, CardConsoleConfig {
   readonly deployEnv: DeployEnv;
   readonly endpointRootLocationHint: LocationHint;
   /** GATEWAY_FALLBACK_REGION: a new workspace's home region when its request names no continent (`requestRegion`). */
@@ -6440,14 +6537,19 @@ export interface ContentConfig {
   readonly accessAud: string;
 }
 
-function parseFor(worker: WorkerName, env: Readonly<Record<string, unknown>>): Readonly<Record<string, Value>> {
-  const { values, problems } = parseSettings(worker, env);
+function parseFor(worker: WorkerName, env: Readonly<Record<string, unknown>>, options?: { readonly lane?: boolean }): Readonly<Record<string, Value>> {
+  const { values, problems } = parseSettings(worker, env, options);
   if (problems.length > 0) throw new ConfigError(worker, problems);
   return Object.freeze(values);
 }
 
 export function parseGatewayConfig(env: Readonly<Record<string, unknown>>): GatewayConfig {
   return parseFor("gateway", env) as unknown as GatewayConfig;
+}
+
+/** Parses gateway configuration using each setting's `laneDefault` when unset or empty (confidential lane entry). */
+export function parseLaneGatewayConfig(env: Readonly<Record<string, unknown>>): GatewayConfig {
+  return parseFor("gateway", env, { lane: true }) as unknown as GatewayConfig;
 }
 
 export function parseJobsConfig(env: Readonly<Record<string, unknown>>): JobsConfig {
@@ -6480,6 +6582,7 @@ export function parseContentConfig(env: Readonly<Record<string, unknown>>): Cont
 }
 
 const gatewayCache = new WeakMap<object, GatewayConfig>();
+const laneGatewayCache = new WeakMap<object, GatewayConfig>();
 const jobsCache = new WeakMap<object, JobsConfig>();
 const consoleCache = new WeakMap<object, ConsoleConfig>();
 const identityCache = new WeakMap<object, IdentityConfig>();
@@ -6492,6 +6595,16 @@ export function gatewayConfig(env: object): GatewayConfig {
   if (!cfg) {
     cfg = parseGatewayConfig(env as Readonly<Record<string, unknown>>);
     gatewayCache.set(env, cfg);
+  }
+  return cfg;
+}
+
+/** `parseLaneGatewayConfig`, once per env object (the confidential lane entry's env). Frozen. */
+export function laneGatewayConfig(env: object): GatewayConfig {
+  let cfg = laneGatewayCache.get(env);
+  if (!cfg) {
+    cfg = parseLaneGatewayConfig(env as Readonly<Record<string, unknown>>);
+    laneGatewayCache.set(env, cfg);
   }
   return cfg;
 }

@@ -24,9 +24,9 @@ import {
  * lease table pull.
  *
  * Defaults (all overridable; `IMPLEMENTATION_NOTES.md` records the reasoning behind each):
- * - `pickTimeoutMs` 1500: the pick is on the request path, and PAG retries a capacity refusal only
- *   after 2000 ms + up to 2000 ms jitter (`docs/api-reference.md:199-213`), so a pick that has not
- *   answered in 1.5 s is already slower than the fallback it triggers.
+ * - `pickTimeoutMs` 2500: the pick is on the request path; raised from 1500 to >= 2x measured
+ *   7-day unsampled staging p99 (918 ms, max 1,136 ms, 1 canceled at 1.5 s) while staying well
+ *   below `STREAM_HEADERS_MS`.
  * - `reportTimeoutMs` 3000, `reportBatchMs` 1000: the design's once-a-second report; a report is
  *   metadata only and may be retried, so it can afford a longer timeout than the pick.
  * - `leaseRefreshMs` 30000: PAG's upstream-config pull defaults to 300 s
@@ -57,7 +57,7 @@ export interface SchedulerTimings {
 }
 
 export const DEFAULT_SCHEDULER_TIMINGS: Readonly<SchedulerTimings> = Object.freeze({
-  pickTimeoutMs: 1500,
+  pickTimeoutMs: 2500,
   reportTimeoutMs: 3000,
   leaseTimeoutMs: 3000,
   reportBatchMs: 1000,

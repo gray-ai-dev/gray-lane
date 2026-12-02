@@ -87,13 +87,13 @@ export async function openContent(run: IntakeRun, placement: Placement, snapshot
 
 /** The isolate's copy of the snapshot as it is, without waiting (a request refused before its key is looked up). */
 export function peekSnapshot(run: IntakeRun): GatewaySnapshot | null {
-  return run.deps.snapshots.peek(snapshotTiming(run.deps.cfg), run.deps.clock());
+  return run.deps.snapshots.peek(snapshotTiming(run.deps.cfg, { lane: run.lane !== null }), run.deps.clock());
 }
 
 export async function serveRequest(run: IntakeRun): Promise<Response> {
   const { cfg, clock } = run.deps;
   const url = new URL(run.request.url);
-  const timing = snapshotTiming(cfg);
+  const timing = snapshotTiming(cfg, { lane: run.lane !== null });
   // The snapshot's waits (the read, an unknown key's confirmation) are the first of the request's budget before its
   // upstream; their own cap is one whole check (docs/request-path-availability.md 3.3, rule 1).
   const snapshotLeft = () => run.budget.preWait(timing.checkMaxMs ?? timing.waitMs);
@@ -116,6 +116,7 @@ export async function serveRequest(run: IntakeRun): Promise<Response> {
     stackRelayId: run.lane?.stackConfig?.relayId ?? null,
     stalePolicy: { kind: "shard_admitted" },
     ...(run.lane === null ? {} : { lane: true }),
+    signal: run.request.signal,
   });
 
   if (auth.kind === "refused") {
@@ -140,6 +141,7 @@ export async function serveRequest(run: IntakeRun): Promise<Response> {
     return refuse(run, auth.error, auth.stage);
   }
 
+  if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "auth");
   const { snapshot, key } = auth;
   run.caller.authScheme = auth.scheme;
   run.routing.isolateGapMs = auth.gapMs;
@@ -415,14 +417,17 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   if (run.lane === null && entry !== undefined && !run.routing.stripProvider && !run.routing.stripRouting && ticketHeader(run.request.headers) === null && entryServesChain(snapshot, chain, protocol)) return forwardToEntry(run, entry, body);
   // At the entry nothing is forwarded (docs/design/standard-media-at-entry.md section 2.9): a request for models the
   // entry has no route of, and translates onto none, gets the entry's own answer below (resolution.ts `unrouted`).
+  if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "body");
   // A ModelTrace probe is a model check only with the ticket the console signed for it (`takeModelCheck`). It checks one
   // route: its own preference names that endpoint alone, with fallbacks refused, for one model; the stored defaults
   // layered over it only narrow it. Anything else is refused before anything is held or sent.
   const checked = await takeModelCheck(run, snapshot, key, own, parsed.models, body);
   if (checked !== null) return checked;
+  if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "ranking");
 
   // The ranking base every model's ranking reads, refreshed first when the isolate has none it can use.
   await refreshedRanking(run);
+  if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "ranking");
 
   // Each model is tried only after the one before it had no eligible provider or failed every attempt it
   // was allowed, in the customer's order and never another (forward_traced). The last model's refusal is
@@ -432,6 +437,10 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   const first: { readonly parsed: ParsedRequest; readonly canonical: CanonicalRequest } = { parsed, canonical };
   let turn = first;
   for (let index = 0; index < chain.length; index++) {
+    if (run.presence.gone) {
+      run.log.deferRecord = false;
+      return refuse(run, new ApiError(499, "client_cancelled"), "routes");
+    }
     if (index > 0 && run.deps.clock() >= deadline) break;
     const last = index === chain.length - 1;
     const model = chain[index]!;
@@ -466,10 +475,14 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   // (docs/utility-routing.md "Constraints and the price cap"): a model or a translation target that passed as it is has
   // already been served by now, so a relaxed floor serves only a request that would otherwise be refused.
   const relaxable = [...run.routing.relaxable];
-  if (relaxable.length > 0 && run.deps.clock() < deadline) {
+  if (relaxable.length > 0 && !run.presence.gone && run.deps.clock() < deadline) {
     run.routing.relaxFloor = true;
     run.routing.lastOfPass = false;
     for (let i = 0; i < relaxable.length; i++) {
+      if (run.presence.gone) {
+        run.log.deferRecord = false;
+        return refuse(run, new ApiError(499, "client_cancelled"), "routes");
+      }
       if (i > 0 && run.deps.clock() >= deadline) break;
       const index = relaxable[i]!;
       const last = i === relaxable.length - 1;
@@ -527,7 +540,8 @@ async function refreshedRanking(run: IntakeRun): Promise<void> {
   if (run.deps.snapshots.fed(now + marginMs)) return;
   const reserveMs = Math.min(cfg.accountAdmitAttemptMs, cfg.accountAdmitBudgetMs);
   const waitMs = Math.min(RANKING_WAIT_MS, run.budget.preLeft() - reserveMs);
-  const timing = run.deps.waitTimers === undefined ? snapshotTiming(cfg) : { ...snapshotTiming(cfg), timers: run.deps.waitTimers };
+  const baseTiming = snapshotTiming(cfg, { lane: run.lane !== null, signal: run.request.signal });
+  const timing = run.deps.waitTimers === undefined ? baseTiming : { ...baseTiming, timers: run.deps.waitTimers };
   const refreshed = await run.deps.snapshots.refreshRanking(run.deps.source, timing, now, (p) => run.ctx.waitUntil(p), waitMs, (call) => run.outbound.run(call), marginMs);
   run.routing.rankingWaitMs = refreshed.waited ? Math.max(0, clock() - now) : 0;
 }

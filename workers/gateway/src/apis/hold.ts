@@ -9,11 +9,11 @@ import { servedLater, type HeldRefusal } from "../dispatcher.ts";
 import { notePermit, releasePermit, type ReleaseFacts } from "../endpoints.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { attemptMeasures, dispatchRecord, unbudgeted } from "../sinks.ts";
+import { releaseWithBackgroundFallback, withheldTiming } from "../withheld.ts";
 import type { Attempt, ApiRunCore } from "./state.ts";
 import { permitKey } from "./pure.ts";
 import { timing, accounts, endpoints, requestColumns } from "./io.ts";
 
-/** Releases the hold, once, with why nothing is charged; in the background. */
 /**
  * Releases the hold, once, with why nothing is charged; in the background. `free`: the client got its
  * answer (an answer its provider reported no usage for), so the request is no failure and its record
@@ -21,23 +21,39 @@ import { timing, accounts, endpoints, requestColumns } from "./io.ts";
  * (`unrouted`), whose record holds nothing.
  */
 export function releaseHold(run: ApiRunCore, reason: string, detail: Record<string, string | number | boolean | null>, billing: "released" | "free" | "none" = "released"): void {
-  void releasingHold(run, reason, detail, billing);
+  if (run.token === null || run.holdDecided) return;
+  run.holdDecided = true;
+  run.billing = billing;
+  run.releaseReason = billing === "released" ? reason : null;
+  const token = run.token;
+  const released = releaseWithRetry(accounts(run), { token, reason, detail: { ...detail, ...requestColumns(run) } }, withheldTiming(timing(run)))
+    .then((r) => {
+      if (!r.ok) console.warn(JSON.stringify({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }));
+    })
+    .catch(() => {});
+  run.ctx.waitUntil(released);
 }
 
-/** `releaseHold`, and the release's end, which a caller may wait for (it never rejects): `unrouted`'s. */
+/**
+ * Releases the hold for a caller that waits in the foreground (never rejects): `unrouted`'s. Keeps `timing(run)` in
+ * the foreground and hands any remaining `withheldTiming` retries to `waitUntil`.
+ */
 export function releasingHold(run: ApiRunCore, reason: string, detail: Record<string, string | number | boolean | null>, billing: "released" | "free" | "none"): Promise<void> {
   if (run.token === null || run.holdDecided) return Promise.resolve();
   run.holdDecided = true;
   run.billing = billing;
   run.releaseReason = billing === "released" ? reason : null;
   const token = run.token;
-  const released = releaseWithRetry(accounts(run), { token, reason, detail: { ...detail, ...requestColumns(run) } }, timing(run))
-    .then((r) => {
+  return releaseWithBackgroundFallback({
+    locate: accounts(run),
+    input: { token, reason, detail: { ...detail, ...requestColumns(run) } },
+    fg: timing(run),
+    withheld: true,
+    background: (work) => run.ctx.waitUntil(work),
+    onFinal: (r) => {
       if (!r.ok) console.warn(JSON.stringify({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }));
-    })
-    .catch(() => {});
-  run.ctx.waitUntil(released);
-  return released;
+    },
+  });
 }
 
 /**
@@ -195,6 +211,6 @@ export function settleHeld(run: ApiRunCore, served: boolean): void {
     run.deferred.delete(key);
     run.ctx.waitUntil(releasePermit(endpoints(run), run.deps.region, held.permit, failure, deferred.upstreamMayStillWork, { ...deferred.facts, measure }));
   } else {
-    run.ctx.waitUntil(notePermit(endpoints(run), run.deps.region, held.permit, failure, later.repeat, measure));
+    run.ctx.waitUntil(notePermit(endpoints(run), run.deps.region, held.permit, failure, later.repeat, measure, run.stream));
   }
 }

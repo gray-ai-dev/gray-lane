@@ -4,6 +4,7 @@
  */
 import { releaseWithRetry } from "@gray/account";
 import { type StoreTiming, continuationTiming } from "@gray/continuation";
+import { releaseWithBackgroundFallback, withheldTiming } from "../withheld.ts";
 import type { RunCore } from "./state.ts";
 import type { Release } from "./types.ts";
 
@@ -94,12 +95,25 @@ export function clientKeyRecord(run: HoldRun): { client_key?: true; admission_de
  * DELIVERED_FREE_REASONS). `none`: the hold was never the request's (`unroutedResult`), whose record holds nothing.
  */
 export function releaseHold(run: HoldRun, release: Release, billing: "released" | "free" | "none" = "released"): void {
-  void releasingHold(run, release, billing);
+  if (run.settlement.token === null || run.settlement.holdDecided) return;
+  run.settlement.holdDecided = true;
+  run.settlement.billing = billing;
+  run.settlement.releaseReason = billing === "released" ? release.reason : null;
+  const token = run.settlement.token;
+  const releaseTiming = run.lane !== null ? withheldTiming(timing(run)) : timing(run);
+  const released = releaseWithRetry(run.io.accounts, { token, reason: release.reason, detail: releaseDetail(run, release.detail) }, releaseTiming)
+    .then((r) => {
+      if (!r.ok) console.warn(JSON.stringify({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }));
+    })
+    .catch(() => {});
+  run.ctx.waitUntil(released);
 }
 
 /**
- * `releaseHold`, and the release's end, which a caller may wait for (it never rejects): an `UNROUTED` release that
- * must reach its shard before the request's key is admitted again (`unroutedResult`).
+ * Releases the hold for a caller that waits in the foreground (never rejects): an `UNROUTED` release that should reach
+ * its shard before the request's key is admitted again (`unroutedResult`). Waits at most `timing(run)` in the
+ * foreground so a client is never blocked for `withheldTiming`'s 15 s background budget; on lane, any remaining
+ * `withheldTiming` retries continue in `waitUntil`.
  */
 export function releasingHold(run: HoldRun, release: Release, billing: "released" | "free" | "none"): Promise<void> {
   if (run.settlement.token === null || run.settlement.holdDecided) return Promise.resolve();
@@ -107,11 +121,14 @@ export function releasingHold(run: HoldRun, release: Release, billing: "released
   run.settlement.billing = billing;
   run.settlement.releaseReason = billing === "released" ? release.reason : null;
   const token = run.settlement.token;
-  const released = releaseWithRetry(run.io.accounts, { token, reason: release.reason, detail: releaseDetail(run, release.detail) }, timing(run))
-    .then((r) => {
+  return releaseWithBackgroundFallback({
+    locate: run.io.accounts,
+    input: { token, reason: release.reason, detail: releaseDetail(run, release.detail) },
+    fg: timing(run),
+    withheld: run.lane !== null,
+    background: (work) => run.ctx.waitUntil(work),
+    onFinal: (r) => {
       if (!r.ok) console.warn(JSON.stringify({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }));
-    })
-    .catch(() => {});
-  run.ctx.waitUntil(released);
-  return released;
+    },
+  });
 }

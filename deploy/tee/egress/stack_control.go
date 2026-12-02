@@ -64,6 +64,9 @@ func (s *server) serveControl(rec *responseRecorder, r *http.Request, entry *req
 	case stackAccountTestsPath:
 		s.serveAccountTest(rec, r, entry)
 		return
+	case stackPacingStatusPath:
+		s.servePacingStatus(rec, r, entry)
+		return
 	}
 	if path == stackAccountsPath {
 		if r.Method != http.MethodPut {

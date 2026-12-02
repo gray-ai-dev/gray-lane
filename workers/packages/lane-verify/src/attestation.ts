@@ -87,6 +87,8 @@ export interface QuoteAppraisal {
   /** The DCAP TCB status, for the policy check and the transcript. */
   readonly tcbStatus?: string;
   readonly advisoryIds?: readonly string[];
+  /** True when the quote check failed because Intel PCS/PCCS collateral could not be reached. */
+  readonly collateralUnreachable?: boolean;
 }
 
 export type QuoteVerifier = (input: QuoteVerifierInput) => Promise<QuoteAppraisal>;
@@ -182,6 +184,11 @@ export interface AttestationVerification {
    * replayed to the quote's RTMR3; null when it did not (or the verification stopped before the log).
    */
   readonly stackBoot: StackBootResult | null;
+  /**
+   * True only when verification failed because Intel PCS/PCCS collateral was unreachable while every
+   * prior local check (nonce, ACI binding, keyset expiry/roles, TLS SPKI, evidence format) passed.
+   */
+  readonly collateralUnreachable: boolean;
 }
 
 /** The TCB statuses this policy accepts. A stale or revoked platform fails closed. */
@@ -213,6 +220,7 @@ export async function verifyAttestation(report: Json, options: VerifyAttestation
     keyProviderPayload: null,
     keyProvider: null,
     stackBoot: null,
+    collateralUnreachable: false,
     ...partial,
   });
 
@@ -279,8 +287,21 @@ export async function verifyAttestation(report: Json, options: VerifyAttestation
     return result({ keysetDigest: bound.keyset_digest, keyset, teeType });
   }
   if (!appraisal.ok) {
+    const priorFailed = checks.some((check) => check.status === "fail");
     const why = appraisal.problems?.join("; ") ?? "the quote did not verify";
     checks.push(fail("quote", why));
+    if (appraisal.collateralUnreachable === true && !priorFailed) {
+      // Run all checks that do not require a DCAP-verified quote so any non-collateral failure
+      // (wrong tee_type, mismatched quote_report_data, malformed event log, wrong compose hash,
+      // untrusted/dev OS image, invalid/wrong deployment boot) still fails and beats UNVERIFIED.
+      const localFailure = await checkUnverifiedEvidenceLocally(verdictEvidence, teeType, slot, options, checks);
+      return result({
+        keysetDigest: bound.keyset_digest,
+        keyset,
+        teeType,
+        collateralUnreachable: !localFailure,
+      });
+    }
     return result({ keysetDigest: bound.keyset_digest, keyset, teeType });
   }
   checks.push(pass("quote", `DCAP quote verified${appraisal.tcbStatus === undefined ? "" : ` (TCB ${appraisal.tcbStatus})`}`));
@@ -348,6 +369,116 @@ export async function verifyAttestation(report: Json, options: VerifyAttestation
     ...identity,
     stackBoot,
   });
+}
+
+/**
+ * Runs local evidence/policy checks when Intel DCAP collateral was unreachable, emitting only
+ * `fail` checks (never `pass` for unverified event-log fields) so a definite non-collateral
+ * violation (wrong tee_type, wrong compose hash, untrusted/dev OS image, invalid/wrong deployment
+ * boot) always produces `FAIL` rather than `UNVERIFIED`.
+ */
+async function checkUnverifiedEvidenceLocally(
+  verdictEvidence: Json,
+  teeType: string,
+  slot: Uint8Array,
+  options: VerifyAttestationOptions,
+  checks: VerifyCheck[],
+): Promise<boolean> {
+  const start = checks.length;
+  if (teeType !== "tdx") {
+    checks.push(fail("tee_type_tdx", `the report's tee_type is ${JSON.stringify(teeType)}, not "tdx"`));
+  }
+  const publishedSlot = hexBytes(get(verdictEvidence, "quote_report_data"));
+  if (publishedSlot !== null && bytesToLowerHex(publishedSlot) !== bytesToLowerHex(slot)) {
+    checks.push(fail("evidence_quote_report_data", "evidence.quote_report_data differs from the ACI report_data slot"));
+  }
+  const measured = measurementsFromEvidence(verdictEvidence);
+  if (!measured.ok) {
+    for (const problem of measured.problems) checks.push(fail("event_log", `${problem.code}: ${problem.message}`));
+    return true;
+  }
+  const dstack = measured.measurements;
+  const appCompose = get(verdictEvidence, "app_compose");
+  if (typeof appCompose === "string") {
+    const actual = sha256BareHex(utf8Bytes(appCompose));
+    if (actual !== dstack.composeHash) {
+      checks.push(fail("app_compose", `SHA-256(app_compose) = ${actual}, measured compose-hash = ${dstack.composeHash}`));
+    }
+  }
+  if (options.expectedComposeHashes.length > 0) {
+    const normalized = normalizeAllowlist(options.expectedComposeHashes);
+    if (!normalized.ok) {
+      checks.push(fail("compose_hash_allowlist", normalized.message));
+    } else if (!normalized.hashes.includes(dstack.composeHash)) {
+      checks.push(fail("compose_hash_allowlist", `${dstack.composeHash} is not in the release list`));
+    }
+  }
+  if (options.expectedOsImageHashes.length > 0) {
+    const normalizedOs = normalizeAllowlist(options.expectedOsImageHashes);
+    if (!normalizedOs.ok) {
+      checks.push(fail("os_image_hash_allowlist", normalizedOs.message));
+    }
+    const eventLogHash = dstack.osImageHash;
+    const claimed = vmConfigOsImageHash(verdictEvidence);
+    if (eventLogHash !== null && claimed !== null && claimed !== eventLogHash) {
+      checks.push(fail("os_image_hash", `vm_config carries ${claimed}, the event log carries ${eventLogHash}`));
+    }
+    const candidateOs = eventLogHash ?? claimed;
+    if (candidateOs === null) {
+      checks.push(fail("os_image_hash", "OS image pinning was requested, but the evidence carries no OS image hash bound to the quote"));
+    } else {
+      if (normalizedOs.ok && !normalizedOs.hashes.includes(candidateOs)) {
+        checks.push(fail("os_image_hash_allowlist", `${candidateOs} is not in the OS image allowlist`));
+      }
+      if (eventLogHash === null && options.osImageMeasurements?.[candidateOs] === undefined) {
+        checks.push(fail("os_image_hash", `vm_config carries os_image_hash ${candidateOs}, but no osImageMeasurements entry binds it to the quote`));
+      } else if (options.osImageMeasurements?.[candidateOs] === undefined && options.requireOsMeasurements !== false) {
+        checks.push(fail("os_image_measurements", `the release list pins os_image_hash ${candidateOs} without MRTD/RTMR0-2; a measured OS image entry is required`));
+      }
+      if (options.osImageProvenance !== undefined) {
+        const found = options.osImageProvenance[candidateOs];
+        if (found !== undefined && !found.ok && found.code !== "provenance_missing") {
+          checks.push(fail("os_image_provenance", `the release list's sha256sum.txt/metadata.json do not bind ${candidateOs} (${found.code})`));
+        } else if (found !== undefined && found.ok && found.isDev) {
+          checks.push(fail("os_image_provenance", `${candidateOs} is a dstack dev image (its metadata.json says is_dev: true): the host can enter the guest`));
+        }
+      }
+    }
+  }
+  const candidateStack = await laneStackBoot(dstack.events);
+  const pins: [string, string | undefined][] = [["relay_pin", options.expectedRelayId], ["relay_image_pin", options.expectedRelayImage]];
+  if (!candidateStack.ok) {
+    checks.push(fail("stack_boot", `${candidateStack.code}: ${candidateStack.message}`));
+    for (const [id, pin] of pins) if (pin !== undefined) checks.push(fail(id, "the lane's deployment events do not verify"));
+  } else if (candidateStack.facts === null) {
+    for (const [id, pin] of pins) if (pin !== undefined) checks.push(fail(id, "the lane is not a deployment lane: it measured no deployment identity or image"));
+  } else if (candidateStack.facts.phase === "empty_slot") {
+    if (options.allowEmptySlot !== true) {
+      checks.push(fail("stack_boot", `deployment ${candidateStack.facts.identity.relayId}'s lane runs the empty slot: no provider image was delivered to this boot, so it serves nothing`));
+      for (const [id, pin] of pins) if (pin !== undefined) checks.push(fail(id, "the lane runs the empty slot"));
+    } else {
+      if (options.expectedRelayId !== undefined && candidateStack.facts.identity.relayId !== options.expectedRelayId) {
+        checks.push(fail("relay_pin", `the lane serves deployment ${candidateStack.facts.identity.relayId}, not ${options.expectedRelayId}`));
+      }
+      if (options.expectedRelayImage !== undefined) checks.push(fail("relay_image_pin", "the lane runs the empty slot: no provider image"));
+    }
+  } else if (candidateStack.facts.phase !== "sealed") {
+    checks.push(fail("stack_boot", "the quote was taken before pre-launch's seal: a deployment lane serves only after it"));
+    for (const [id, pin] of pins) if (pin !== undefined) checks.push(fail(id, "the lane's deployment boot is not sealed"));
+  } else {
+    const facts = candidateStack.facts;
+    const host = options.host;
+    if (facts.identity.tlsDomain !== null && host !== undefined && host !== "" && !isIpHost(host) && host.toLowerCase() !== facts.identity.tlsDomain) {
+      checks.push(fail("relay_tls_domain", `the lane's identity names ${facts.identity.tlsDomain}, the client connected to ${host.toLowerCase()}`));
+    }
+    if (options.expectedRelayId !== undefined && facts.identity.relayId !== options.expectedRelayId) {
+      checks.push(fail("relay_pin", `the lane serves deployment ${facts.identity.relayId}, not ${options.expectedRelayId}`));
+    }
+    if (options.expectedRelayImage !== undefined && facts.image.image !== options.expectedRelayImage) {
+      checks.push(fail("relay_image_pin", `the lane runs ${facts.image.image}, not ${options.expectedRelayImage}`));
+    }
+  }
+  return checks.slice(start).some((check) => check.status === "fail");
 }
 
 const STACK_EVENT_NAMES: readonly string[] = [STACK_IDENTITY_EVENT, RELAY_IMAGE_EVENT, PRELAUNCH_SEALED_EVENT];
@@ -501,7 +632,11 @@ function resolveEvidence(evidence: Json, slot: Uint8Array): ResolvedEvidence {
   }
   checks.push(pass("attestation_v1_report_data", echo));
 
-  const effective: JsonObject = {
+  return { ok: true, quote: attestation.quote, evidence: buildV1EffectiveEvidence(evidence, attestation), checks };
+}
+
+function buildV1EffectiveEvidence(evidence: Json, attestation: DstackV1Attestation): JsonObject {
+  return {
     ...(evidence as JsonObject),
     quote: bytesToLowerHex(attestation.quote),
     event_log: toJsonString(
@@ -515,7 +650,44 @@ function resolveEvidence(evidence: Json, slot: Uint8Array): ResolvedEvidence {
     ),
     ...(attestation.config === null ? {} : { vm_config: attestation.config }),
   };
-  return { ok: true, quote: attestation.quote, evidence: effective, checks };
+}
+
+/**
+ * Candidate boot claims read from an attestation report's unverified event log and `vm_config`.
+ * Used strictly on the `collateralUnreachable` path to reject definite local policy mismatches
+ * (so `FAIL` always beats `UNVERIFIED`), never to accept a claim or emit `pass`.
+ */
+export interface UnverifiedBootClaims {
+  readonly composeHash: string;
+  readonly osImageHash: string | null;
+  readonly stackBoot: StackBootResult;
+}
+
+export async function readUnverifiedBootClaims(report: Json): Promise<UnverifiedBootClaims | null> {
+  const attestation = isObject(report) && isObject(report.attestation) ? report.attestation : null;
+  const evidence = attestation !== null && isObject(attestation.evidence) ? attestation.evidence : null;
+  if (evidence === null) return null;
+  let effective: Json = evidence;
+  const format = get(evidence, "attestation_format");
+  if (format !== undefined) {
+    if (format !== DSTACK_V1_ATTESTATION_FORMAT) return null;
+    const text = get(evidence, "quote");
+    if (typeof text !== "string") return null;
+    const decoded = decodeDstackV1AttestationHex(text);
+    if (!decoded.ok) return null;
+    effective = buildV1EffectiveEvidence(evidence, decoded.attestation);
+  }
+  const measured = measurementsFromEvidence(effective);
+  if (!measured.ok) return null;
+  const dstack = measured.measurements;
+  const eventLogHash = dstack.osImageHash;
+  const claimed = vmConfigOsImageHash(effective);
+  const osImageHash =
+    eventLogHash !== null && claimed !== null && claimed !== eventLogHash
+      ? null
+      : (eventLogHash ?? claimed);
+  const stackBoot = await laneStackBoot(dstack.events);
+  return { composeHash: dstack.composeHash, osImageHash, stackBoot };
 }
 
 function checkKeysetRoles(keyset: WorkloadKeyset, checks: VerifyCheck[]): void {

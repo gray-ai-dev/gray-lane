@@ -152,6 +152,9 @@ export class ModelApiRun implements ApiRunCore {
   ttfbMs: number | null = null;
   heldBytes = 0;
   admissionDegraded = false;
+  bridgePreWarned = false;
+  bridgeAcquireMs = 0;
+  bridgePreExtraMs = 0;
   snapshot: GatewaySnapshot | null = null;
   recorded = false;
   /**

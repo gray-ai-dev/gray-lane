@@ -8,7 +8,7 @@ import { accountInDebt, insufficientBalance, keySpendLimit } from "@gray/holds";
 import { DEFAULT_ROUTING_POLICY } from "@gray/routing";
 import { blockGates as accountBlockGates } from "../account-blocks.ts";
 import { Dispatcher, type BlockGates, type PassFacts } from "../dispatcher.ts";
-import { acquirePermit, settledWithin, shardFor, type ShardChoice } from "../endpoints.ts";
+import { acquirePermit, settledWithin, type ShardChoice } from "../endpoints.ts";
 import { keyRateRefusal } from "../key-rate.ts";
 import { preferenceRefusedFacts, routingFactsOf as routingFactsOfRoutes, type RoutingFacts } from "../request-routing.ts";
 import { fileRest, rankKey, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
@@ -96,13 +96,15 @@ export async function acquire(run: ApiRunCore, record: RouteRecord, requestKey: 
     if (filingWait > 0) await settledWithin(filing, filingWait, run.deps.permitTimers);
     budgetMs -= clock() - from;
   }
-  // Within the pre phase too; once it is spent no permit is asked for (inference.ts `acquire`).
-  const waitMs = run.budget.preWait(Math.max(1, Math.min(cfg.endpointAcquireWaitMs, budgetMs)));
-  if (waitMs === 0) return { ok: false, reason: "unanswered", retryAfterMs: null, borrowing: false, shardChoice: options.shard ?? (await shardFor(run.deps.endpointCounts, record.capacityKey, run.deps.region, requestKey, index)) };
+  // Model APIs run only at the confidential entry (over the lane bridge): decouple endpoint permit acquisition from
+  // `REQUEST_PRE_BUDGET_MS` just as `inference/dispatch-env.ts` does for the lane, bounding it by `endpointAcquireWaitMs`
+  // and the remaining answer budget so a slow snapshot/admit does not starve the first permit.
+  const waitMs = Math.max(1, Math.min(cfg.endpointAcquireWaitMs, budgetMs));
   // The attempt's rank key (`rank_key`, of the request's mode), as inference.ts `acquire` names it: its circuit
   // judges the attempt, a failure rest covering it refuses a first call to it at the shard, an answer at it ends
   // the rests on it, and a failure of it rests it (`restRoute`).
   const restKey = await rankKey(record, run.rankRegion, run.stream);
+  const acquireStart = clock();
   const acquired = await acquirePermit({
     locate: endpoints(run),
     counts: run.deps.endpointCounts,
@@ -125,10 +127,14 @@ export async function acquire(run: ApiRunCore, record: RouteRecord, requestKey: 
     ...(options.shard === undefined ? {} : { shard: options.shard }),
     ...(options.awaitLease === true ? { awaitLease: true } : {}),
     restKey,
+    stream: run.stream,
     // The request's snapshot (inference.ts `acquire`), and the rests an answer at this isolate ended there.
     ...(run.snapshot === null ? {} : { snapshotVersion: run.snapshot.version }),
     ...(run.deps.shardRests === undefined ? {} : { ended: run.deps.shardRests.endedFor(record.capacityKey, clock()) }),
   });
+  if (run.attempts.length === 0) {
+    run.bridgeAcquireMs += Math.max(0, clock() - acquireStart);
+  }
   if (acquired.ok) run.permitRests.set(permitKey(acquired.permit), { key: restKey, rests: acquired.rests ?? [] });
   // What the shard's view holds at the route, which ranking reads (`shardRestView`), under the request's snapshot; a
   // shard that did not answer said nothing.

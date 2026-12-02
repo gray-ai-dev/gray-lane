@@ -204,6 +204,18 @@ export type AcquireInputDto = z.infer<typeof acquireInputSchema>;
  * with the same `retry_after_ms` so older strict parsers keep working across rolling deploys and rollbacks.
  */
 export const ENDPOINT_DECLINE_REST_HEADER = "x-gray-endpoint-decline-rest";
+/**
+ * Header an entry sets on `endpoint.acquire` and `endpoint.reserve_retry` (`"stream"` or `"buffered"`) to tell the
+ * bridge the request's mode for per-mode `decline-rest` without adding new fields to the strict JSON request bodies
+ * (so pre-Z22 bridges never 400).
+ */
+export const ENDPOINT_MODE_HEADER = "x-gray-endpoint-mode";
+/**
+ * Header an entry sets on `endpoint.release` (`"1"`) alongside `outcome: { kind: "not_counted", reason: "relay_declined" }`
+ * when the decline was pacing/rate-limit caused (`relay_pacing_declined`). Pre-Z22 bridges ignore the header and accept
+ * `relay_declined`; Z22 bridges upgrade it to `relay_pacing_declined` before calling `EndpointShardDO.release`.
+ */
+export const ENDPOINT_DECLINE_PACING_HEADER = "x-gray-endpoint-decline-pacing";
 
 const refusalReasons = ["unconfigured", "withdrawn", "breaker_open", "breaker_recovering", "busy", "circuit", "budget", "retry_concurrency", "resting", "relay_decline_rest"] as const satisfies readonly RefusalReason[];
 

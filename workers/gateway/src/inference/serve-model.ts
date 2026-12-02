@@ -176,6 +176,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // tool-call ids are off by construction). Its continuation is pinned the same way through its own record
   // (`lanePin`): one bridge call, made only for a request that names an earlier response.
   run.admitting.admission = "continuation";
+  if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "continuation") };
   const laneMode = run.lane !== null;
   const resolving = laneMode || run.facts.toolIds !== null ? null : resolveToolIds(run, snapshot, key, parsed, body, run.facts.mayHoldHandles);
   // A binding found in another region's store is copied to this region's after the answer, so the conversation's next
@@ -185,6 +186,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     ? await lanePin(run, key, parsed, records)
     : await pinContinuation({ locate: run.io.continuation, workspace: key.workspaceId, region: run.deps.region, timing: continuationStoreTiming(run, "pre"), protocol, body: pinBody, background: (work) => run.ctx.waitUntil(work) });
   const unresolved = resolving === null ? null : await resolving;
+  if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "continuation") };
   if (!pin.ok) {
     // The stores that did not answer, by region: a miss asks every region, so one slow region turns every unknown
     // reference into a 503 everywhere (@gray/continuation `PinResult`).
@@ -365,11 +367,13 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     if (!cap.ok) return unserved(run, cap.error, "translation");
     run.facts.translation = selected.translation;
     run.facts.translation.noteClientHeaders(run.request.headers);
+    if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "translation") };
     // A translation was priced with its target (`select_translation`), before the request key.
     return admit(run, snapshot, key, parsed, body, { ...canonical, max_output_tokens: cap.cap }, candidates, { kind: "priced", routes: selected.value.routes, bound: selected.value.bound, toolReserve: selected.value.toolReserve, features: selected.value.features }, billed, bodyRead);
   }
   const region = snapshot.workspaces[key.workspaceId]?.region ?? "any";
   records = records.filter((r) => regionMatches(region, r.serviceRegion));
   if (records.length === 0) return unserved(run, new ApiError(503, "region_unavailable"), "region");
+  if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "routes") };
   return admit(run, snapshot, key, parsed, body, canonical, candidates, { kind: "native", records }, billed, bodyRead);
 }

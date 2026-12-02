@@ -24,6 +24,7 @@
     "packages/verifier",
     "packages/media",
     "packages/ledger-keys",
+    "packages/card-orders",
     "packages/lane",
     "packages/lane-wire",
     "packages/lane-compose",
@@ -71,7 +72,7 @@
   },
   "overrides": {
     "undici": "7.30.1",
-    "ws": "8.21.3",
+    "ws": "8.23.0",
     "zod": "4.6.6"
   }
 }

@@ -859,6 +859,8 @@ export interface SnapshotTiming {
    * hands a held clock (`GatewayDeps.waitTimers`), so a request that waited "one whole check" did so on its clock.
    */
   readonly timers?: CheckTimers;
+  /** Optional client request signal: aborts this request's wait without cancelling any shared background check. */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -872,19 +874,31 @@ export interface SnapshotTiming {
  * once refused it (staging 2026-10-18). A check still running when a request's wait ends goes on, and its
  * answer serves the next request.
  */
-export function snapshotTiming(cfg: GatewayConfig): SnapshotTiming {
+export function snapshotTiming(cfg: GatewayConfig, options?: { readonly lane?: boolean; readonly signal?: AbortSignal }): SnapshotTiming {
   let ranking = rankingConfigs.get(cfg);
   if (ranking === undefined) rankingConfigs.set(cfg, (ranking = rankingConfigOf(endpointSettings(cfg))));
+  // On the main gateway, `ReplicaSource` hedges across SNAPSHOT_SOURCES replicas/ConfigDO spaced by `configHedgeMs`
+  // (2 * 1 s + 5 s = 7 s). On the confidential lane, `lane-bridge` queries the same 3 sources sequentially (up to
+  // 3 * 5 s = 15 s inside `LANE_BRIDGE_CALL_MS = 20 s`), so abandoning at 7 s causes duplicate concurrent bridge calls
+  // during slow spells (Z21b staging 19:02Z: `snapshot_check_abandoned after 7211 ms`).
+  // Parity assumption: this formula assumes the bridge's `CONFIG_CALL_TIMEOUT_MS` equals the entry's (both default to
+  // 5,000 ms in @gray/config); if the bridge is raised above the entry's value, raise the entry's to match so
+  // `checkMaxMs` does not abandon an in-flight bridge check early.
+  const checkMaxMs =
+    options?.lane === true
+      ? SNAPSHOT_SOURCES * cfg.configCallTimeoutMs + 1_000
+      : (SNAPSHOT_SOURCES - 1) * cfg.configHedgeMs + cfg.configCallTimeoutMs;
   return {
     checkMs: cfg.configVersionCheckMs,
     maxAgeMs: cfg.configMaxAgeMs,
     alertAgeMs: cfg.configAlertAgeMs,
     waitMs: cfg.requestPreBudgetMs,
     hedgeMs: cfg.configHedgeMs,
-    checkMaxMs: (SNAPSHOT_SOURCES - 1) * cfg.configHedgeMs + cfg.configCallTimeoutMs,
+    checkMaxMs,
     alertGroupMs: cfg.alertGroupMs,
     ranking,
     ...(heldSnapshotTimers === null ? {} : { timers: heldSnapshotTimers }),
+    ...(options?.signal === undefined ? {} : { signal: options.signal }),
   };
 }
 
@@ -1096,9 +1110,10 @@ export class SnapshotCache {
   async refreshRanking(source: SnapshotSource, timing: SnapshotTiming, now: number, background: (p: Promise<unknown>) => void, waitMs: number, run?: Runner, marginMs = 0): Promise<{ readonly fed: boolean; readonly waited: boolean }> {
     const through = now + Math.max(0, marginMs);
     if (this.fed(through)) return { fed: true, waited: false };
-    if (waitMs <= 0 || !this.waitsForRanking(timing, now)) return { fed: this.fed(now), waited: false };
+    const isAborted = (): boolean => timing.signal?.aborted === true;
+    if (waitMs <= 0 || isAborted() || !this.waitsForRanking(timing, now)) return { fed: this.fed(now), waited: false };
     await this.awaitFeed(source, timing, now, background, waitMs, run, through);
-    if (!this.fed(through)) {
+    if (!this.fed(through) && !isAborted()) {
       this.rankingGaveUpAt = now;
       this.rankingGaveUpAsOf = this.base.heldAsOf();
     }
@@ -1122,7 +1137,8 @@ export class SnapshotCache {
 
   /** The wait of `readRanked` and `refreshRanking`, at most `waitMs`, for a base that serves through `through` (`now` by default). */
   private async awaitFeed(source: SnapshotSource, timing: SnapshotTiming, now: number, background: (p: Promise<unknown>) => void, waitMs: number, run?: Runner, through = now): Promise<void> {
-    const deadline = sleep(waitMs, timing.timers);
+    if (timing.signal?.aborted === true) return;
+    const deadline = sleep(waitMs, timing.timers, timing.signal);
     try {
       while (!this.fed(through) && !deadline.fired()) {
         const underWay = this.pending(timing, now);
@@ -1134,7 +1150,7 @@ export class SnapshotCache {
         background(asked);
         await Promise.race([asked, deadline.done]);
         if (this.fed(through) || deadline.fired() || this.keepsFeed !== true) break;
-        const pause = sleep(RANKED_RETRY_MS, timing.timers);
+        const pause = sleep(RANKED_RETRY_MS, timing.timers, timing.signal);
         try {
           await Promise.race([pause.done, deadline.done]);
         } finally {
@@ -1164,11 +1180,12 @@ export class SnapshotCache {
    * goes on in `background`.
    */
   private async awaitCopy(source: SnapshotSource, timing: SnapshotTiming, now: number, background: (p: Promise<unknown>) => void, run: Runner | undefined, waitMs: number): Promise<void> {
-    const deadline = sleep(waitMs, timing.timers);
+    if (timing.signal?.aborted === true) return;
+    const deadline = sleep(waitMs, timing.timers, timing.signal);
     try {
       const stored = this.fromStore(source, timing, now, background, run);
       if (stored !== null) {
-        const hedge = sleep(Math.min(timing.hedgeMs ?? 0, waitMs), timing.timers);
+        const hedge = sleep(Math.min(timing.hedgeMs ?? 0, waitMs), timing.timers, timing.signal);
         try {
           if (await Promise.race([stored, hedge.done.then(() => false), deadline.done.then(() => false)])) return;
         } finally {
@@ -1239,13 +1256,14 @@ export class SnapshotCache {
   async confirm(source: SnapshotSource, timing: SnapshotTiming, arrivedAt: number, background: (p: Promise<unknown>) => void, run?: Runner, waitMs: number = timing.waitMs): Promise<SnapshotRead> {
     const after = arrivedAt - timing.checkMs;
     if (this.copy !== null && this.confirmedAt >= after) return this.result(timing, arrivedAt);
+    if (timing.signal?.aborted === true) return this.result(timing, arrivedAt);
     let confirmation = this.confirming;
     if (confirmation === null) {
       if (arrivedAt - this.confirmStartedAt < timing.checkMs) return this.result(timing, arrivedAt);
       confirmation = this.check(source, arrivedAt, timing, run, after, false, background);
       background(confirmation);
     }
-    await waitAtMost(confirmation, Math.max(0, waitMs), timing.timers);
+    await waitAtMost(confirmation, Math.max(0, waitMs), timing.timers, timing.signal);
     return this.result(timing, arrivedAt);
   }
 
@@ -1587,35 +1605,62 @@ export function rankingMarginMs(alertAgeMs: number, preLeftMs: number): number {
   return Math.max(0, Math.min(preLeftMs, Math.floor(alertAgeMs / 6)));
 }
 
-/** A wait of `ms` on `timers` (the platform's when absent): `done` resolves then, unless `cancel` came first. */
-function sleep(ms: number, timers?: CheckTimers): { readonly done: Promise<void>; fired(): boolean; cancel(): void } {
+/** A wait of `ms` on `timers` (the platform's when absent): `done` resolves then, or when `signal` aborts, unless `cancel` came first. */
+function sleep(ms: number, timers?: CheckTimers, signal?: AbortSignal): { readonly done: Promise<void>; fired(): boolean; cancel(): void } {
   let timer: unknown = null;
   let fired = false;
+  let onAbort: (() => void) | null = null;
   const done = new Promise<void>((resolve) => {
     const fire = () => {
+      if (fired) return;
       fired = true;
+      if (timer !== null) {
+        if (timers === undefined) clearTimeout(timer as ReturnType<typeof setTimeout>);
+        else timers.clearTimeout(timer);
+        timer = null;
+      }
+      if (onAbort !== null) {
+        signal?.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
       resolve();
     };
+    if (signal?.aborted === true) {
+      fire();
+      return;
+    }
     timer = timers === undefined ? setTimeout(fire, ms) : timers.setTimeout(fire, ms);
+    if (signal !== undefined) {
+      onAbort = fire;
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
   return {
     done,
     fired: () => fired,
     cancel: () => {
-      if (fired || timer === null) return;
-      if (timers === undefined) clearTimeout(timer as ReturnType<typeof setTimeout>);
-      else timers.clearTimeout(timer);
+      if (fired) return;
+      if (timer !== null) {
+        if (timers === undefined) clearTimeout(timer as ReturnType<typeof setTimeout>);
+        else timers.clearTimeout(timer);
+        timer = null;
+      }
+      if (onAbort !== null) {
+        signal?.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
     },
   };
 }
 
-/** Waits for `p`, at most `ms` (on a timer of the caller's own request: `timers`, the platform's when absent). */
-async function waitAtMost(p: Promise<void>, ms: number, timers?: CheckTimers): Promise<void> {
-  let timer: unknown = null;
-  await Promise.race([p, new Promise<void>((resolve) => (timer = timers === undefined ? setTimeout(resolve, ms) : timers.setTimeout(resolve, ms)))]);
-  if (timer === null) return;
-  if (timers === undefined) clearTimeout(timer as ReturnType<typeof setTimeout>);
-  else timers.clearTimeout(timer);
+/** Waits for `p`, at most `ms` (on a timer of the caller's own request: `timers`, the platform's when absent), or until `signal` aborts. */
+async function waitAtMost(p: Promise<void>, ms: number, timers?: CheckTimers, signal?: AbortSignal): Promise<void> {
+  const wait = sleep(ms, timers, signal);
+  try {
+    await Promise.race([p, wait.done]);
+  } finally {
+    wait.cancel();
+  }
 }
 
 /** The isolate's cache. */

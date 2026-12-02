@@ -15,7 +15,7 @@ import type { ScanStringSink } from "@gray/protocol";
 export interface EgressPolicy {
   /** http and IP-literal hosts are taken: local development and tests only. */
   readonly allowPrivate: boolean;
-  /** Gray's own zones (`usefallback.com`): a URL on one, or under one, is never fetched. */
+  /** Gray's own zones (`usefallback.com`, `gray.ai`): a URL on one, or under one, is never fetched. */
   readonly ownZones: readonly string[];
 }
 

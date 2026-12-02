@@ -93,12 +93,18 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// cooled is the entry a stack_account_cooling refusal answers with.
 	var resolved *stackAccount
 	var cooled *coolingEntry
+	var cooledFromPacing bool
+	var cooledCapMS int64
 	refuse := func(code, path, header string) {
 		if counted {
 			record := feedRefused{T: "refused", Code: code, Path: path, Header: header,
 				Class: stackRefusalClass(code, resolved != nil && resolved.spec != nil)}
 			if resolved != nil {
 				record.AccountID, record.ProxyID = &resolved.id, resolved.proxyID
+			}
+			if code == errStackAccountCooling && cooled != nil {
+				record.CoolingKind = coolingRefusalKind(cooled, cooledFromPacing)
+				record.RetryAfterMS = coolingRetryAfterMS(cooled, cooledFromPacing, cooledCapMS, s.stack.now().UnixMilli())
 			}
 			req.refused(record)
 		}
@@ -265,6 +271,8 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	pacingTicket, pacingRefused := s.stack.pacing.acquire(account)
 	if pacingRefused != nil {
 		cooled = pacingRefused.coolingEntry()
+		cooledFromPacing = true
+		cooledCapMS = pacingRefused.maxCapMS
 		s.logPacingRefusal(pacingRefused)
 		refuse(errStackAccountCooling, "", "")
 		return

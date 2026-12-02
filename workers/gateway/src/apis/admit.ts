@@ -12,6 +12,7 @@ import { workspaceHome } from "../account.ts";
 import { admitOnce } from "../admission.ts";
 import { releasePermit } from "../endpoints.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
+import { withheldTiming } from "../withheld.ts";
 import { videoHoldLifetimeMs } from "../media.ts";
 import { safeAmount } from "../money.ts";
 import { orderPlan, planReasons, steering } from "../plan-order.ts";
@@ -227,6 +228,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   const deadline = runDeadline(run);
   const head = ordered[0] ?? null;
   // The workspace's home region, before any permit is asked for: a snapshot without it refuses the request.
+  if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "reservation");
   const home = workspaceHome(snapshot, key.workspaceId);
   const headPermit = head === null ? null : acquire(run, head.record, requestKey, deadline - clock(), { first: true });
 
@@ -259,7 +261,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     timing: admission,
     background: (work) => run.ctx.waitUntil(work),
     release: (token, detail, countedElsewhere) =>
-      releaseWithRetry(accounts(run), { token, reason: "superseded_by_attempt", detail: { ...detail, ...requestColumns(run) }, ...(countedElsewhere ? { countedElsewhere } : {}) }, timing(run)),
+      releaseWithRetry(accounts(run), { token, reason: "superseded_by_attempt", detail: { ...detail, ...requestColumns(run) }, ...(countedElsewhere ? { countedElsewhere } : {}) }, withheldTiming(timing(run))),
   });
   run.rateAdmission = admitted.mayHaveCounted;
   if (admitted.home !== null && !admitted.degraded && (admitted.result.ok || admitted.result.code !== "unavailable")) {

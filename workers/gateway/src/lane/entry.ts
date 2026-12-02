@@ -1,7 +1,7 @@
 import { bytesToLowerHex, dstackGuestAgentQuoter, ed25519Sign, isReceiptRelayImage, isU64, isValidNonce, type Quoter } from "@gray/attest";
 import { declaredPath } from "@gray/client-apps";
 import { LANE_RELAY_ID_PATTERN } from "@gray/control";
-import { gatewayConfig, type GatewayConfig } from "@gray/config";
+import { laneGatewayConfig, type GatewayConfig } from "@gray/config";
 import { allowOf, ApiError, isPublicPath, noApi, shapeOf, wrongMethod } from "@gray/errors";
 import { newRequestId } from "@gray/ledger-keys";
 import { parseSerde, toJsonString, type Json } from "@gray/json";
@@ -1203,7 +1203,7 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
         endpointRoutes?.sync(snapshot.version, endpointRowsOfSnapshot(snapshot));
       },
     });
-    const timing = snapshotTiming(cfg);
+    const timing = snapshotTiming(cfg, { lane: true });
     let snapshot = readyRelay === undefined ? snapshots.peek(timing, Date.now()) : null;
     // M15: a route about to lapse is renewed now, on this fetch (a relay's poll, a health probe), not by the next
     // customer request waiting for a check (staging 2026-10-30: 2.1 s after 190 s idle).
@@ -1329,7 +1329,7 @@ async function serveLane(request: Request, env: LaneGatewayEnv, ctx: ExecutionCo
   let cfg: GatewayConfig;
   try {
     // A bad var fails every request with the ConfigError, never a silent default (as `index.ts`).
-    cfg = gatewayConfig(env);
+    cfg = laneGatewayConfig(env);
   } catch (thrown) {
     return bootFailure(thrown);
   }
@@ -1420,7 +1420,12 @@ async function serveLane(request: Request, env: LaneGatewayEnv, ctx: ExecutionCo
     throw thrown;
   }
   // docs/design/entry-replicas.md ER6: an entry replica names its own origin wherever it names its keyset digest.
-  const served = withCors(withAciHeaders(answer, state.keysetDigest, state.laneOrigin), origin, laneExposed(state.laneOrigin, api.forward !== null));
+  const served = withCors(
+    withAciHeaders(answer, state.keysetDigest, state.laneOrigin),
+    origin,
+    laneExposed(state.laneOrigin, api.forward !== null),
+    cfg.consoleOrigin !== "",
+  );
   // ER9 as revised: `Connection: close` while draining, and the count ends with the body (a generation or a forwarded
   // answer's) or now.
   const live = liveAnswers.has(answer) && answer.status >= 200 && answer.status < 300;
@@ -2196,7 +2201,7 @@ export const relayConfig = {
     let state: LaneProcessState;
     let cfg: GatewayConfig;
     try {
-      cfg = gatewayConfig(env);
+      cfg = laneGatewayConfig(env);
       const deployed = cfg.deployEnv !== "local";
       const identityRead = readLaneIdentity(env, deployed);
       if (identityRead.identity === null) throw new LaneBootError(identityRead.problems);
@@ -2260,7 +2265,7 @@ export const kmsLease = {
     let state: LaneProcessState;
     let cfg: GatewayConfig;
     try {
-      cfg = gatewayConfig(env);
+      cfg = laneGatewayConfig(env);
       const identityRead = readLaneIdentity(env, cfg.deployEnv !== "local");
       if (identityRead.identity === null) throw new LaneBootError(identityRead.problems);
       state = await boot(env, cfg);

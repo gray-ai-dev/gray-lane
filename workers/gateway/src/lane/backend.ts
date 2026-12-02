@@ -11,6 +11,7 @@ import {
   laneReportedUsageDtoOf,
   PEER_CHECKS_WORDS,
   PEER_COMMENT,
+  PEER_DECLINE_RETRY_AFTER_MAX_MS,
   PEER_FRAME_MAX_BYTES,
   PEER_GATE_REFUSED,
   PEER_HOSTED_TOOL_WORDS,
@@ -42,6 +43,9 @@ import {
   addStackReceipt,
   LANE_RELAY_FAILED,
   newStackRid,
+  pacingRetryAfterMsFromFeed,
+  queryStackPacingStatus,
+  RELAY_DECLINED,
   reportViolation,
   StackCall,
   stackClientHeaders,
@@ -52,7 +56,7 @@ import {
   type StackOutcome,
   type StackReturned,
 } from "./stack.ts";
-import type { StackRelayConfig, StackRelayRoute, StackViolationFound } from "./stack-config.ts";
+import { stackRouteAccountIds, type StackRelayConfig, type StackRelayRoute, type StackViolationFound } from "./stack-config.ts";
 import { DEBUG_ANSWER_CAPTURE_MAX_BYTES } from "./stack-debug.ts";
 import type { CapturedCall } from "./stack-debug-record.ts";
 import { grayOwnsEnding, relayFaulted } from "./stack-fault.ts";
@@ -349,6 +353,8 @@ class BackendRun {
   #hostedTools: HostedToolCalls = {};
   /** The entry named `upstream_stream_timing`: it measures a buffered hop's forced stream from `end` (`#streamTiming`). */
   readonly #readsStreamTiming: boolean;
+  /** The entry named `decline_pacing`: it reads `end.decline_retry_after_ms` on pacing/rate-limit `relay_declined` ends. */
+  readonly #readsDeclinePacing: boolean;
   /**
    * A buffered Codex hop (D129): its vendor is asked for a stream (stack-rewrite.ts), decided before the call goes, so
    * a dialed call that failed before any read says so too (`#end`).
@@ -383,6 +389,7 @@ class BackendRun {
     this.#readsGateCut = reads.has("gate_cut");
     this.#readsHostedTools = reads.has("hosted_tools");
     this.#readsStreamTiming = reads.has("upstream_stream_timing");
+    this.#readsDeclinePacing = reads.has("decline_pacing");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
     // it, not once a full queue stopped it (case B, 2026-11-26), so the signal is what tells the hop left.
     this.#presence = new ClientPresence(input.request.signal, input.clock, 0);
@@ -411,6 +418,10 @@ class BackendRun {
     // The rid ends at egress and the feed is read through `done` before the receipt is written (S26).
     await call?.close();
     if (call !== null) reportViolation(call, this.#input.violation, this.#input.envelope.rid);
+    const declineRetryAfterMs =
+      this.#readsDeclinePacing && ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call !== null
+        ? await this.#declineRetryAfterMs(call)
+        : null;
     const receipt = call === null ? null : await this.#receipt(call, ended);
     // The trace goes with the attempt's facts too: an entry that let go of the hop before `end` asks the follow-up for it.
     const trace = this.#trace(call);
@@ -419,7 +430,7 @@ class BackendRun {
     if (!this.#headed) await this.#head(this.#status, false);
     let frame: Uint8Array | null = null;
     try {
-      frame = peerEndFrame(this.#end(call, ended, receipt, trace));
+      frame = peerEndFrame(this.#end(call, ended, receipt, trace, declineRetryAfterMs));
     } catch (error) {
       // An `end` the wire refuses (a dialed attempt whose receipt could not be signed, to an entry that does not read
       // `receipt_refused`): the hop ends without it, which the entry reads as a broken answer (after its commit,
@@ -462,8 +473,25 @@ class BackendRun {
     }
   }
 
+  /** Resolves the pacing/rate-limit wait (ms) for a `not_dialed` `relay_declined` attempt via Path A (feed) or Path B (egress status). */
+  async #declineRetryAfterMs(call: StackCall): Promise<number | null> {
+    let ms: number | null;
+    if (call.feed.attempts.size > 0) {
+      ms = pacingRetryAfterMsFromFeed([...call.feed.attempts.values()]);
+    } else {
+      const config = this.#input.config;
+      const route = this.#route;
+      const egress = this.#input.transport?.egress;
+      if (config === null || route === null || egress === undefined) return null;
+      const accounts = stackRouteAccountIds(config, route.vendor, route.upstream_model);
+      ms = await queryStackPacingStatus(egress, accounts, route.upstream_model, this.#input.timers);
+    }
+    if (ms === null || !Number.isSafeInteger(ms) || ms < 1) return null;
+    return Math.min(ms, PEER_DECLINE_RETRY_AFTER_MAX_MS);
+  }
+
   /** The `end` frame, held to `peerEndSchema`'s rules by its outcome. */
-  #end(call: StackCall | null, ended: Ended, receipt: SignedReceipt | null, trace: StackTraceDto | null): PeerEndDto {
+  #end(call: StackCall | null, ended: Ended, receipt: SignedReceipt | null, trace: StackTraceDto | null, declineRetryAfterMs: number | null): PeerEndDto {
     const dialed = ended.outcome !== "not_dialed";
     const attempts = call?.feed.dialed() ?? [];
     const served = ended.outcome === "served" || ended.outcome === "vendor_error" || ended.outcome === "cut" ? (call?.served?.n ?? attempts.at(-1)?.n ?? null) : null;
@@ -507,6 +535,8 @@ class BackendRun {
       // A dialed buffered Codex hop's stream, whatever became of it, to an entry that reads it, once egress's feed shows a
       // vendor reached: a `relay_failed` whose feed could not tell asked no vendor for a known stream.
       ...(dialed && reached && this.#forcedStream && this.#readsStreamTiming ? { upstream_stream_timing: this.#streamTiming() } : {}),
+      // Egress-verified pacing/rate-limit cooling wait on a `not_dialed` `relay_declined` end, to an entry that reads it.
+      ...(declineRetryAfterMs !== null ? { decline_retry_after_ms: BigInt(declineRetryAfterMs) } : {}),
     };
   }
 

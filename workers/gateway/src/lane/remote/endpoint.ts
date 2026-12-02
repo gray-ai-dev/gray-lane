@@ -2,7 +2,9 @@ import {
   acquireInputDtoOf,
   acquireResultOf,
   bridgeCall,
+  ENDPOINT_DECLINE_PACING_HEADER,
   ENDPOINT_DECLINE_REST_HEADER,
+  ENDPOINT_MODE_HEADER,
   endpointReleaseInputDtoOf,
   endpointReleaseResultOf,
   endpointRootTarget,
@@ -64,21 +66,39 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
   async acquire(input: AcquireInput): Promise<AcquireResult> {
     return acquireResultOf(
       await this.call("endpoint.acquire", bridgeCall("endpoint.acquire", this.#target()), acquireInputDtoOf(input), {
-        headers: { [ENDPOINT_DECLINE_REST_HEADER]: "1" },
+        headers: {
+          [ENDPOINT_DECLINE_REST_HEADER]: "1",
+          [ENDPOINT_MODE_HEADER]: input.stream === false ? "buffered" : "stream",
+        },
       }),
     );
   }
 
   async release(input: ReleaseInput): Promise<ReleaseResult> {
-    return endpointReleaseResultOf(await this.call("endpoint.release", bridgeCall("endpoint.release", this.#target()), endpointReleaseInputDtoOf(input)));
+    const pacing = input.outcome.kind === "not_counted" && input.outcome.reason === "relay_pacing_declined";
+    const wireInput: ReleaseInput = pacing ? { ...input, outcome: { kind: "not_counted", reason: "relay_declined" } } : input;
+    return endpointReleaseResultOf(
+      await this.call(
+        "endpoint.release",
+        bridgeCall("endpoint.release", this.#target()),
+        endpointReleaseInputDtoOf(wireInput),
+        pacing ? { headers: { [ENDPOINT_DECLINE_PACING_HEADER]: "1" } } : {},
+      ),
+    );
   }
 
   async reserveRetry(input: RetryReserveInput): Promise<RetryReserveResult> {
-    return retryReserveResultOf(await this.call("endpoint.reserve_retry", bridgeCall("endpoint.reserve_retry", this.#target()), retryReserveInputDtoOf(input)));
+    return retryReserveResultOf(
+      await this.call("endpoint.reserve_retry", bridgeCall("endpoint.reserve_retry", this.#target()), retryReserveInputDtoOf(input), {
+        headers: { [ENDPOINT_MODE_HEADER]: input.stream === false ? "buffered" : "stream" },
+      }),
+    );
   }
 
   async note(input: NoteInput): Promise<void> {
-    await this.call("endpoint.note", bridgeCall("endpoint.note", this.#target()), noteInputDtoOf(input));
+    await this.call("endpoint.note", bridgeCall("endpoint.note", this.#target()), noteInputDtoOf(input), {
+      headers: { [ENDPOINT_MODE_HEADER]: input.stream === false ? "buffered" : "stream" },
+    });
   }
 
   async releaseRetry(input: RetryReleaseInput): Promise<void> {

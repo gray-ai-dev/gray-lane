@@ -39,7 +39,7 @@ export interface LaneContinuation {
    * when the record gave no answer within `timeoutMs` (0 asks nothing). When sealed continuation blobs are present,
    * `sealed` carries the opaque ciphertext hits keyed by `(kind, referenceHash)`.
    */
-  pin(input: { readonly workspace: string; readonly protocol: Protocol; readonly body: Json; readonly timeoutMs: number }): Promise<PinResult>;
+  pin(input: { readonly workspace: string; readonly protocol: Protocol; readonly body: Json; readonly timeoutMs: number; readonly signal?: AbortSignal }): Promise<PinResult>;
   /**
    * Binds the references `reply` creates (or explicit `references`, with optional per-reference opaque `sealed`
    * ciphertext and `stateTtlMs`) to `endpoint`. Best effort, as the API Worker's bind.
@@ -74,16 +74,21 @@ export class RemoteContinuation extends BridgeClient implements LaneContinuation
     super(options);
   }
 
-  async pin(input: { readonly workspace: string; readonly protocol: Protocol; readonly body: Json; readonly timeoutMs: number }): Promise<PinResult> {
+  async pin(input: { readonly workspace: string; readonly protocol: Protocol; readonly body: Json; readonly timeoutMs: number; readonly signal?: AbortSignal }): Promise<PinResult> {
     if (input.protocol !== "open_ai_responses") return { ok: true, pinned: null };
     const refs = continuationReferences(input.body);
     if (refs === undefined) return { ok: false, error: CONTINUATION_ERRORS.invalidReference(), unanswered: [] };
     if (refs.length === 0) return { ok: true, pinned: null };
     const unavailable: PinResult = { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: [] };
-    if (input.timeoutMs <= 0) return unavailable;
+    if (input.timeoutMs <= 0 || input.signal?.aborted === true) return unavailable;
     try {
       const request = continuationPinRequestDtoOf({ workspaceId: input.workspace, references: await hashed(input.workspace, refs) });
-      const pin = continuationPinOf(await this.call("continuation.pin", bridgeCall("continuation.pin", continuationTarget(input.workspace)), request, { timeoutMs: input.timeoutMs }));
+      const pin = continuationPinOf(
+        await this.call("continuation.pin", bridgeCall("continuation.pin", continuationTarget(input.workspace)), request, {
+          timeoutMs: input.timeoutMs,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        }),
+      );
       switch (pin.outcome) {
         case "pinned":
           return pin.sealed !== undefined && pin.sealed.length > 0

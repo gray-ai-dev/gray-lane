@@ -398,7 +398,15 @@ export interface StackFeedAttempt {
    * The `refused` record: before acceptance (a check code, with the account egress resolved, null for
    * `stack_credential_unknown`), or after it (a dial code: the vendor was never reached, D72).
    */
-  refused: { readonly code: string; readonly path: string | null; readonly header: string | null; readonly accountId: string | null; readonly proxyId: string | null } | null;
+  refused: {
+    readonly code: string;
+    readonly path: string | null;
+    readonly header: string | null;
+    readonly accountId: string | null;
+    readonly proxyId: string | null;
+    readonly coolingKind?: StackCoolingKind;
+    readonly retryAfterMs?: number;
+  } | null;
   /**
    * The `response` record. `stream` is egress's own decision whether it digests the answer event by event
    * (S17, S21b): the one source of whether the container's answer is read as a stream.
@@ -428,6 +436,87 @@ export interface StackFeedAttempt {
 }
 
 const LOWER_HEX_32 = /^[0-9a-f]{64}$/;
+
+/** Cooling refusal subtypes emitted by egress on `stack_account_cooling` refusals (`feedRefused.cooling_kind`). */
+export const STACK_COOLING_KINDS = ["pacing", "rate_limit", "hold", "other"] as const;
+export type StackCoolingKind = (typeof STACK_COOLING_KINDS)[number];
+
+/** Maximum time (ms) a stack VM waits for egress's Path B `/v1/stack/pacing/status` check before failing closed to null. */
+export const STACK_PACING_STATUS_TIMEOUT_MS = 1_000;
+/** Maximum account ids accepted by egress's `POST /v1/stack/pacing/status` (`stackPacingStatusMaxAccounts` in stack_pacing.go). */
+export const STACK_PACING_STATUS_MAX_ACCOUNTS = 256;
+
+function coolingKindOf(value: Json | undefined): StackCoolingKind | undefined {
+  if (typeof value !== "string") return undefined;
+  return (STACK_COOLING_KINDS as readonly string[]).includes(value) ? (value as StackCoolingKind) : undefined;
+}
+
+function positiveIntOf(value: Json | undefined): number | undefined {
+  const n = typeof value === "bigint" ? Number(value) : value;
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 1 ? n : undefined;
+}
+
+/**
+ * Path A pacing/rate-limit check from a closed call's egress feed: returns the minimum `retry_after_ms` (>= 1) iff
+ * `attempts` is non-empty and EVERY attempt was refused before acceptance with `code === "stack_account_cooling"`,
+ * `coolingKind === "pacing" | "rate_limit"`, and `retryAfterMs >= 1`. Any dialed attempt, hold, auth/config refusal,
+ * or missing `retryAfterMs` returns `null` (fail closed to 502).
+ */
+export function pacingRetryAfterMsFromFeed(attempts: readonly StackFeedAttempt[]): number | null {
+  if (attempts.length === 0) return null;
+  let minMs: number | null = null;
+  for (const attempt of attempts) {
+    if (attempt.accepted !== null || attempt.refused === null) return null;
+    if (attempt.refused.code !== "stack_account_cooling") return null;
+    const kind = attempt.refused.coolingKind;
+    const waitMs = attempt.refused.retryAfterMs;
+    if ((kind !== "pacing" && kind !== "rate_limit") || waitMs === undefined || !Number.isSafeInteger(waitMs) || waitMs < 1) {
+      return null;
+    }
+    minMs = minMs === null ? waitMs : Math.min(minMs, waitMs);
+  }
+  return minMs;
+}
+
+/**
+ * Path B pacing/rate-limit check when the relay container declined locally before calling egress (`feed.attempts.size === 0`):
+ * asks egress's `POST /v1/stack/pacing/status` whether every active account for `(vendor, model)` is blocked by pacing
+ * or rate-limit cooling. Bounded by `STACK_PACING_STATUS_TIMEOUT_MS` and fails closed to `null` on any error or non-200.
+ */
+export async function queryStackPacingStatus(
+  egress: (url: string, init: RequestInit) => Promise<Response>,
+  accounts: readonly string[],
+  model: string,
+  timers: StreamTimers,
+): Promise<number | null> {
+  if (accounts.length === 0 || accounts.length > STACK_PACING_STATUS_MAX_ACCOUNTS) return null;
+  const controller = new AbortController();
+  const timer = timers.setTimeout(() => controller.abort("pacing_status_timeout"), STACK_PACING_STATUS_TIMEOUT_MS);
+  try {
+    const response = await egress(`${STACK_EGRESS_ORIGIN}/v1/stack/pacing/status`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ accounts: [...accounts], model }),
+      signal: controller.signal,
+    });
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    const raw = await readAtMost(response.body, DECLINE_READ_MAX_BYTES);
+    if (raw === null) return null;
+    const parsed = parseStrictBytes(raw);
+    if (!isObject(parsed) || get(parsed, "blocked") !== true) return null;
+    const kind = coolingKindOf(get(parsed, "kind"));
+    const waitMs = positiveIntOf(get(parsed, "retry_after_ms"));
+    if ((kind !== "pacing" && kind !== "rate_limit") || waitMs === undefined) return null;
+    return waitMs;
+  } catch {
+    return null;
+  } finally {
+    timers.clearTimeout(timer);
+  }
+}
 
 /**
  * The largest body a `forwarded` record carries: egress's -max-body-bytes, the stack's 4 MiB (body-limits.ts): a body
@@ -593,6 +682,8 @@ export class StackFeed {
         const header = get(record, "header");
         const account = get(record, "account_id");
         const proxy = get(record, "proxy_id");
+        const coolingKind = coolingKindOf(get(record, "cooling_kind"));
+        const retryAfterMs = positiveIntOf(get(record, "retry_after_ms"));
         attempt.refused = {
           code: str(get(record, "code")),
           path: path === undefined ? null : str(path),
@@ -602,6 +693,8 @@ export class StackFeed {
           // account egress resolved, or none (`stack_credential_unknown`, or an egress before S26's change).
           accountId: attempt.accepted?.accountId ?? (account === undefined || account === null ? null : stackId(account)),
           proxyId: attempt.accepted?.proxyId ?? (proxy === undefined || proxy === null ? null : stackId(proxy)),
+          ...(coolingKind === undefined ? {} : { coolingKind }),
+          ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
         };
         attempt.class = attemptClass(get(record, "class"));
         attempt.endedAt = this.#clock();

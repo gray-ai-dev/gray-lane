@@ -61,8 +61,7 @@
     "LANE_POLICY_FUEL_PER_MS": "188401",
     "LANE_POLICY_OVERHEAD_MS": "3",
     // D109': the scheduler pick budget, also each forward's `budget_ms` at the bridge. The compose
-    // literal (deploy/tee/compose.yaml), which is @gray/config's LANE_SCHEDULER_PICK_MS default, the
-    // connector's former pick budget, until D109'(c)'s staging measurement gives a cited value.
-    "LANE_SCHEDULER_PICK_MS": "1500"
+    // literal (deploy/tee/compose.yaml), which is @gray/config's LANE_SCHEDULER_PICK_MS default (2500 ms).
+    "LANE_SCHEDULER_PICK_MS": "2500"
   }
 }

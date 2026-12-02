@@ -24,7 +24,7 @@ import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
  * `-route-deny-suffix` set to these (deploy/tee/compose.yaml; the gate holds the two together), so no row can point
  * back at Gray.
  */
-export const ENTRY_ROUTE_DENY_SUFFIXES: readonly string[] = Object.freeze(["usefallback.com"]);
+export const ENTRY_ROUTE_DENY_SUFFIXES: readonly string[] = Object.freeze(["usefallback.com", "gray.ai"]);
 
 /**
  * The standard APIs of docs/design/standard-media-at-entry.md section 2.1: embeddings, rerank, image generations and

@@ -8,6 +8,7 @@ import type { RateBound } from "@gray/holds";
 import type { ApiRequest } from "@gray/media";
 import { Dispatcher } from "../dispatcher.ts";
 import { probeAnswered, releasePermit } from "../endpoints.ts";
+import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { egressCapacity, egressOwnAnswer, egressRefused, egressSentNothing } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { planPreference } from "../preference.ts";
@@ -108,9 +109,19 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
       backoffMs = got.backoffMs;
       retest = got.retest;
     }
+    if (run.presence.gone) {
+      if (retest !== null) run.gates.drop(retest);
+      run.ctx.waitUntil(releasePermit(endpoints(run), run.deps.region, permit, { kind: "not_counted", reason: "not_dispatched" }, false));
+      return await stopped(run, d, "client_left");
+    }
     // The provider's key from the entry's memory, or one `endpoint.credential` call within the attempt's own bound
     // (`entryKey`); none in time passes the route over, and nothing is sent.
     const credential = await entryKey(run, route.record, deadline);
+    if (run.presence.gone) {
+      if (retest !== null) run.gates.drop(retest);
+      run.ctx.waitUntil(releasePermit(endpoints(run), run.deps.region, permit, { kind: "not_counted", reason: "not_dispatched" }, false));
+      return await stopped(run, d, "client_left");
+    }
     const fetchFor = run.lane.endpointFetch;
     if (credential === null || fetchFor === undefined) {
       if (retest !== null) run.gates.drop(retest);
@@ -142,6 +153,13 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
     // The receipt id and forwarded draft this attempt may replace, kept so a failure of egress before it connected the
     // provider puts them back as they were (inference.ts, D72).
     const laneBefore = { receiptId: run.laneReceiptId, forwardedDraft: run.laneForwardedDraft };
+    if (!run.bridgePreWarned) {
+      warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.bridgePreExtraMs, "admitted", {
+        acquireMs: run.bridgeAcquireMs,
+        pickMs: 0,
+      });
+      run.bridgePreWarned = true;
+    }
     // The attempt's own wait is its upstream's, not the pre phase's.
     run.budget.pause();
     const result = await send(run, attempt, deadline);

@@ -1,0 +1,19 @@
+{
+  "name": "@gray/card-orders",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./phases": "./src/phases.ts",
+    "./signer": "./src/signer.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run -c vitest.config.ts",
+    "test:workerd": "vitest run -c vitest.workerd.config.ts"
+  },
+  "dependencies": {
+    "viem": "2.57.4"
+  }
+}

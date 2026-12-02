@@ -5,7 +5,7 @@
 import { ApiError } from "@gray/errors";
 import { get } from "@gray/json";
 import { isVideoProviderId, readVideoObject } from "@gray/lane";
-import { LANE_BRIDGE_CALL_MS, type LaneVideoJob, type LaneVideoJobCreate } from "@gray/lane-wire";
+import type { LaneVideoJob, LaneVideoJobCreate } from "@gray/lane-wire";
 import { customerRates, storedEvidence, usageCost } from "@gray/ledger-keys";
 import { type ApiRequest, DEFAULT_RESERVED_SECONDS, VIDEO_CREATE_RESPONSE_BYTES, videoJobId } from "@gray/media";
 import { ZERO_COUNTERS } from "@gray/protocol";
@@ -14,11 +14,24 @@ import { verifyStaleKey } from "../customer-edge-auth.ts";
 import { countedFailure } from "../dispatcher.ts";
 import { judgeEvidence, mediaEvidence } from "../evidence.ts";
 import { countLiveKeyRate } from "../key-rate.ts";
+import { pauseMs } from "../lane/bridge-budgets.ts";
 import { laneSafeLog, responseHash } from "../lane/hooks.ts";
 import { type VideoJobIo, advanceVideoJob, pollVideoJob, readWhole, videoJobRoute, videoJobVisible } from "../lane/video-jobs.ts";
 import type { GatewaySnapshot, KeyRecord } from "../snapshot.ts";
-import { VIDEO_PUT_TRIES, VIDEO_PUT_PAUSE_MS, type Attempt, type ApiRunCore } from "./state.ts";
-import { accounts, requestColumns, videoIo } from "./io.ts";
+import {
+  VIDEO_GET_ATTEMPT_MS,
+  VIDEO_GET_BUDGET_MS,
+  VIDEO_GET_PAUSE_MS,
+  VIDEO_GET_TRIES,
+  VIDEO_PROBE_MS,
+  VIDEO_PUT_ATTEMPT_MS,
+  VIDEO_PUT_BUDGET_MS,
+  VIDEO_PUT_PAUSE_MS,
+  VIDEO_PUT_TRIES,
+  type Attempt,
+  type ApiRunCore,
+} from "./state.ts";
+import { accounts, deadline as runDeadline, requestColumns, videoIo } from "./io.ts";
 import { endAttempt } from "./hold.ts";
 import { refuse, record as runRecord } from "./record.ts";
 import { dropEntryBody } from "./send.ts";
@@ -53,10 +66,12 @@ export async function replayEntryVideo(run: ApiRunCore, snapshot: GatewaySnapsho
     }
   }
   run.admission = "idempotency";
-  let job: LaneVideoJob | null;
-  try {
-    job = await io.store.get(videoJobId(key.workspaceId, run.requestKey!), Math.max(1, run.budget.preWait(LANE_BRIDGE_CALL_MS)));
-  } catch {
+  const jobId = videoJobId(key.workspaceId, run.requestKey!);
+  const job = await getVideoJobForReplay(run, io, jobId);
+  if (job === "cancelled") {
+    return refuse(run, new ApiError(499, "client_cancelled"), "idempotency");
+  }
+  if (job === "unavailable") {
     return refuse(run, new ApiError(503, "video_store_unavailable").withRetryAfter(1n), "idempotency");
   }
   if (job === null || job.requestId !== run.requestKey || !videoJobVisible(job, key)) return null;
@@ -107,23 +122,83 @@ function sameHold(a: LaneVideoJobCreate["hold"], b: LaneVideoJobCreate["hold"]):
 }
 
 /**
- * Writes the job's record (create step 3), retried within what the post phase leaves, VIDEO_PUT_TRIES times at most:
- * a put repeated after a lost answer finds the record it wrote (`same`). Null when the store did not take it.
+ * Looks up a video create's idempotency record (`video.get`) under its own bounded budget (`VIDEO_GET_ATTEMPT_MS` =
+ * 6,000 ms, up to `VIDEO_GET_TRIES` = 2 attempts, total <= `VIDEO_GET_BUDGET_MS`, capped by request deadline),
+ * decoupled from `REQUEST_PRE_BUDGET_MS` so a slow `video.get` neither cancels at 3 s nor starves `account.admit` /
+ * `endpoint.acquire` afterwards. Stops promptly if the client disconnects (`request.signal`), and records elapsed time
+ * in `run.bridgePreExtraMs` so slow pre-work still logs `lane_bridge_pre_work_slow`.
+ */
+async function getVideoJobForReplay(run: ApiRunCore, io: VideoJobIo, id: string): Promise<LaneVideoJob | null | "unavailable" | "cancelled"> {
+  const { clock } = run.deps;
+  const signal = run.request?.signal;
+  if (run.presence?.gone || signal?.aborted) return "cancelled";
+  const startedAt = clock();
+  const budgetDeadline = Math.min(startedAt + VIDEO_GET_BUDGET_MS, runDeadline(run));
+  const wasRunning = !run.budget.paused;
+  if (wasRunning) run.budget.pause();
+  try {
+    for (let tries = 1; tries <= VIDEO_GET_TRIES; tries += 1) {
+      if (run.presence?.gone || signal?.aborted) return "cancelled";
+      const leftMs = budgetDeadline - clock();
+      if (leftMs <= 0) return "unavailable";
+      const waitMs = Math.max(1, Math.min(VIDEO_GET_ATTEMPT_MS, leftMs));
+      try {
+        return await run.outbound.run(() => io.store.get(id, waitMs, signal), true, signal);
+      } catch {
+        if (run.presence?.gone || signal?.aborted) return "cancelled";
+        console.warn(JSON.stringify({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: id, op: "get", tries }));
+      }
+      const retryPauseMs = Math.min(VIDEO_GET_PAUSE_MS, Math.max(0, budgetDeadline - clock()));
+      if (tries === VIDEO_GET_TRIES || retryPauseMs <= 0) return "unavailable";
+      if (!(await pauseMs(run.deps.waitTimers ?? run.deps.timers, retryPauseMs, signal))) return "cancelled";
+    }
+    return "unavailable";
+  } finally {
+    run.bridgePreExtraMs += Math.max(0, clock() - startedAt);
+    if (wasRunning) run.budget.resume();
+  }
+}
+
+/**
+ * Writes the job's record (create step 3) under its own dedicated budget (`VIDEO_PUT_ATTEMPT_MS` = 5,000 ms,
+ * `VIDEO_PUT_BUDGET_MS` = 16,000 ms, up to `VIDEO_PUT_TRIES` = 4 tries), decoupled from `REQUEST_POST_BUDGET_MS`:
+ * a put repeated after a lost answer finds the record it wrote (`same`, idempotent by `videoJobId`). Null when the
+ * store did not take it.
  */
 export async function putVideoJob(run: ApiRunCore, io: VideoJobIo, job: LaneVideoJobCreate): Promise<Awaited<ReturnType<VideoJobIo["store"]["put"]>> | null> {
   const { cfg, clock } = run.deps;
+  const putDeadline = clock() + VIDEO_PUT_BUDGET_MS;
   for (let tries = 1; tries <= VIDEO_PUT_TRIES; tries += 1) {
-    const waitMs = run.budget.postWait(LANE_BRIDGE_CALL_MS);
-    if (waitMs === 0) return null;
+    const leftMs = putDeadline - clock();
+    if (leftMs <= 0) return null;
+    const waitMs = Math.max(1, Math.min(VIDEO_PUT_ATTEMPT_MS, leftMs));
     try {
       return await run.outbound.run(() => io.store.put(job, clock() + cfg.videoPollIntervalMs, waitMs));
     } catch {
       console.warn(JSON.stringify({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: job.id, op: "put", tries }));
     }
-    // A short pause before the next try, within the same phase.
-    const pauseMs = Math.min(VIDEO_PUT_PAUSE_MS, run.budget.postWait(VIDEO_PUT_PAUSE_MS));
-    if (tries === VIDEO_PUT_TRIES || pauseMs === 0) return null;
-    await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
+    const retryPauseMs = Math.min(VIDEO_PUT_PAUSE_MS, Math.max(0, putDeadline - clock()));
+    if (tries === VIDEO_PUT_TRIES || retryPauseMs <= 0) return null;
+    await pauseMs(run.deps.waitTimers ?? run.deps.timers, retryPauseMs);
+  }
+  return null;
+}
+
+/**
+ * Persists a newly created video job (`putVideoJob`) and, if every put attempt went unanswered, probes `video.get`
+ * once under its own dedicated bound (`VIDEO_PROBE_MS`) so a committed-but-unanswered write is adopted instead of
+ * releasing the hold and orphaning the upstream video job.
+ */
+export async function persistVideoJobOrProbe(run: ApiRunCore, io: VideoJobIo, create: LaneVideoJobCreate): Promise<Awaited<ReturnType<VideoJobIo["store"]["put"]>> | null> {
+  const put = await putVideoJob(run, io, create);
+  if (put !== null) return put;
+  try {
+    const stored = await run.outbound.run(() => io.store.get(create.id, VIDEO_PROBE_MS));
+    if (stored !== null) {
+      return { outcome: sameHold(stored.hold, create.hold) ? "same" : "conflict", job: stored };
+    }
+  } catch {
+    console.warn(JSON.stringify({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: create.id, op: "get", tries: 1 }));
   }
   return null;
 }
@@ -205,21 +280,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   };
   // The provider's answer is read: the record and a terminal object's settlement wait what the post phase leaves.
   run.budget.startPost();
-  let put = await putVideoJob(run, io, create);
-  if (put === null) {
-    // A put whose reply was lost may still have committed the record: probe before releasing the hold.
-    const probeMs = run.budget.postWait(LANE_BRIDGE_CALL_MS);
-    if (probeMs > 0) {
-      try {
-        const stored = await run.outbound.run(() => io.store.get(create.id, probeMs));
-        if (stored !== null) {
-          put = { outcome: sameHold(stored.hold, create.hold) ? "same" : "conflict", job: stored };
-        }
-      } catch {
-        console.warn(JSON.stringify({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: create.id, op: "get", tries: 1 }));
-      }
-    }
-  }
+  const put = await persistVideoJobOrProbe(run, io, create);
   if (put === null || put.outcome === "conflict") {
     const code = put === null ? "video_store_unavailable" : "video_job_unrecorded";
     console.error(

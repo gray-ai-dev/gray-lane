@@ -15,6 +15,7 @@
   },
   "devDependencies": {
     "@gray/account": "0.0.0",
+    "@gray/card-orders": "0.0.0",
     "@gray/config": "0.0.0"
   }
 }

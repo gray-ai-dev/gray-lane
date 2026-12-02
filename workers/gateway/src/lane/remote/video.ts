@@ -32,7 +32,7 @@ export interface LaneVideoStore {
   /** Writes the create's record, due its first background poll at `nextPollAtMs`: `created`, `same` (this create again) or `conflict` (another job under the id). */
   put(job: LaneVideoJobCreate, nextPollAtMs: number, timeoutMs?: number): Promise<{ readonly outcome: VideoPutOutcome; readonly job: LaneVideoJob }>;
   /** The record of `id`, or null. */
-  get(id: string, timeoutMs?: number): Promise<LaneVideoJob | null>;
+  get(id: string, timeoutMs?: number, signal?: AbortSignal): Promise<LaneVideoJob | null>;
   /** One change decided on `version` by `replica`, with what it does to the job's lease; `nextPollAtMs` reschedules its background poll. */
   update(input: VideoUpdate, timeoutMs?: number): Promise<{ readonly outcome: VideoUpdateOutcome; readonly job: LaneVideoJob | null }>;
   /** Up to `limit` jobs whose poll is due, leased to `replica`. */
@@ -59,8 +59,9 @@ export class RemoteVideoStore extends BridgeClient implements LaneVideoStore {
     return { outcome: answer.outcome, job: videoJobOf(answer.job) };
   }
 
-  async get(id: string, timeoutMs?: number): Promise<LaneVideoJob | null> {
-    const answer = await this.call("video.get", bridgeCall("video.get", videoJobTarget(id)), videoGetRequestDtoOf(id), timeoutMs === undefined ? {} : { timeoutMs });
+  async get(id: string, timeoutMs?: number, signal?: AbortSignal): Promise<LaneVideoJob | null> {
+    const options = { ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal === undefined ? {} : { signal }) };
+    const answer = await this.call("video.get", bridgeCall("video.get", videoJobTarget(id)), videoGetRequestDtoOf(id), options);
     return answer.job === null ? null : videoJobOf(answer.job);
   }
 

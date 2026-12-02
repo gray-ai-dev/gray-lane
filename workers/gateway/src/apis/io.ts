@@ -59,7 +59,7 @@ export function deadline(run: ApiRunCore): number {
 
 /** The job logic's dependencies for this request (lane/video-jobs.ts), its account calls through the request's outbound gate; null when the entry has no job store. */
 export function videoIo(run: ApiRunCore): VideoJobIo | null {
-  return videoJobIo(run.deps, run.lane, accounts(run));
+  return videoJobIo(run.deps, run.lane, accounts(run), (work) => run.ctx.waitUntil(work));
 }
 
 export function errorResponse(run: ApiRunCore, error: ApiError): Response {

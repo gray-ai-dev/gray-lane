@@ -7,6 +7,7 @@ import { ApiError } from "@gray/errors";
 import { type AppendedText, type LaneProtocol, checkOfficialUpstream } from "@gray/lane";
 import type { Protocol } from "@gray/protocol";
 import { CONVERSATION_DOMAIN, deriveAffinity } from "../lane/affinity.ts";
+import { pauseMs } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneHeaders, lanePolicyRefused, laneUpstreamOf, policyStep, receiptDraft } from "../lane/hooks.ts";
 import { codexBackend, storeOffBackend } from "../lane/plan.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
@@ -106,8 +107,11 @@ export async function laneAttempt(run: LaneAttemptRun, route: Route, o: Dispatch
       // The scheduler offered no account yet but said when: wait that long (bounded, the request's
       // own time is the outer bound) and ask once more, which is how a pool that is refilling is
       // used instead of passed over (design v2 §C.6).
+      if (run.presence.gone) return { ok: false, code: "client_cancelled" };
       const waitMs = Math.min(Number(picked.retry_after_ms), 250);
-      await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+      if (!(await pauseMs(run.deps.waitTimers ?? run.deps.timers, waitMs, run.request.signal)) || run.presence.gone) {
+        return { ok: false, code: "client_cancelled" };
+      }
     }
   } catch (error) {
     // F2 D27: lane v1 has no lease-table fallback. A scheduler timeout or any other scheduler error

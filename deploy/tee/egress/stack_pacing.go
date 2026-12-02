@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"slices"
 	"sort"
 	"sync"
@@ -28,11 +29,67 @@ const (
 	stackPacingMaxWindowSeconds = 604_800   // 7 days (matches console LaneStackWindow)
 	stackPacingMaxRequests      = 1_000_000 // bounds per-account sliding-window timestamp storage
 
+	stackPacingStatusPath        = "/v1/stack/pacing/status"
+	stackPacingStatusMaxAccounts = 256
+	stackPacingStatusMaxBytes    = 64 << 10
+
 	pacingShrinkMinCap         = 64
 	pacingReasonConcurrency    = "pacing_concurrency"
 	pacingReasonWindow         = "pacing_window"
 	pacingConcurrencyBackoffMS = 1_000
+
+	coolingKindPacing    = "pacing"
+	coolingKindRateLimit = "rate_limit"
+	coolingKindHold      = "hold"
+	coolingKindOther     = "other"
 )
+
+// coolingRefusalKind classifies a stack_account_cooling refusal for the feed and Path B status queries.
+// Only "pacing" and "rate_limit" carry a retry_after_ms that can surface as 429 upstream_rate_limited.
+// Indefinite holds (`coolingHold`: auth, billing, restricted, forbidden, model_gone) and non-rate-limit
+// cools (e.g. auth, challenge) never produce retry_after_ms and remain 502 upstream_unavailable
+// (matching PacingVerdict.lean's hold_and_other_never_pacing).
+func coolingRefusalKind(e *coolingEntry, fromPacing bool) string {
+	if fromPacing {
+		return coolingKindPacing
+	}
+	if e == nil {
+		return ""
+	}
+	if e.kind == coolingHold {
+		return coolingKindHold
+	}
+	switch e.class {
+	case classWindowExhausted, classRateLimit, classOverloaded:
+		return coolingKindRateLimit
+	default:
+		return coolingKindOther
+	}
+}
+
+// coolingRetryAfterMS computes a relative wait in milliseconds (>= 1, capped by maxCapMS) for pacing and
+// rate-limit cooling refusals, avoiding cross-VM clock skew. Returns 0 for holds and non-rate-limit cools.
+func coolingRetryAfterMS(e *coolingEntry, fromPacing bool, maxCapMS int64, nowMS int64) int64 {
+	kind := coolingRefusalKind(e, fromPacing)
+	if kind != coolingKindPacing && kind != coolingKindRateLimit {
+		return 0
+	}
+	if e == nil {
+		return 0
+	}
+	waitMS := e.untilMS - nowMS
+	if waitMS < 1 {
+		waitMS = 1
+	}
+	capMS := maxCapMS
+	if capMS <= 0 {
+		capMS = stackCoolingSecondsMax * 1000
+	}
+	if waitMS > capMS {
+		waitMS = capMS
+	}
+	return waitMS
+}
 
 type stackAccountWindow struct {
 	seconds     uint64
@@ -47,6 +104,7 @@ type pacingRefusal struct {
 	limit         uint64
 	count         uint64
 	untilMS       int64
+	maxCapMS      int64
 }
 
 func (r *pacingRefusal) coolingEntry() *coolingEntry {
@@ -263,6 +321,11 @@ func (p *stackPacing) acquire(account stackAccount) (*pacingTicket, *pacingRefus
 		}
 	}
 
+	capMS := spanMS
+	if capMS < pacingConcurrencyBackoffMS {
+		capMS = pacingConcurrencyBackoffMS
+	}
+
 	if maxConc > 0 && st.inFlight >= maxConc {
 		p.refusals.Add(1)
 		return nil, &pacingRefusal{
@@ -271,6 +334,7 @@ func (p *stackPacing) acquire(account stackAccount) (*pacingTicket, *pacingRefus
 			limit:     maxConc,
 			count:     st.inFlight,
 			untilMS:   wallNowMS + pacingConcurrencyBackoffMS,
+			maxCapMS:  capMS,
 		}
 	}
 
@@ -291,6 +355,9 @@ func (p *stackPacing) acquire(account stackAccount) (*pacingTicket, *pacingRefus
 			if waitMS < 1 {
 				waitMS = 1
 			}
+			if waitMS > capMS {
+				waitMS = capMS
+			}
 			if winRefusal == nil || waitMS > winWaitMS {
 				winWaitMS = waitMS
 				winRefusal = &pacingRefusal{
@@ -300,6 +367,7 @@ func (p *stackPacing) acquire(account stackAccount) (*pacingTicket, *pacingRefus
 					limit:         w.maxRequests,
 					count:         count,
 					untilMS:       wallNowMS + waitMS,
+					maxCapMS:      capMS,
 				}
 			}
 		}
@@ -383,4 +451,174 @@ func (t *pacingTicket) rollback() {
 	if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
 		delete(p.accounts, t.account)
 	}
+}
+
+// statusBatch checks pacing status for every requested account under a single leaf-lock acquisition.
+// For each account blocked by max_concurrency or a sliding request window, waitByAccount records its
+// relative wait in milliseconds (>= 1, capped at the account's longest configured window / concurrency backoff).
+// Accounts not blocked by pacing are omitted from the returned map.
+func (p *stackPacing) statusBatch(accountIDs []string) map[string]int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	relNowMS, _ := p.nowLocked()
+	blocked := make(map[string]int64, len(accountIDs))
+	for _, id := range accountIDs {
+		st := p.accounts[id]
+		if st == nil || !st.fromTable {
+			continue
+		}
+		st.prune(relNowMS)
+		spanMS := maxRequestWindowSpanMS(st.windows)
+		capMS := spanMS
+		if capMS < pacingConcurrencyBackoffMS {
+			capMS = pacingConcurrencyBackoffMS
+		}
+		if st.maxConcurrency > 0 && st.inFlight >= st.maxConcurrency {
+			blocked[id] = pacingConcurrencyBackoffMS
+			continue
+		}
+		var maxWaitMS int64
+		for _, w := range st.windows {
+			if w.maxRequests == 0 {
+				continue
+			}
+			windowMS := int64(w.seconds) * 1000
+			cutoff := relNowMS - windowMS
+			idx := sort.Search(len(st.timestamps), func(i int) bool { return st.timestamps[i] > cutoff })
+			count := uint64(len(st.timestamps) - idx)
+			if count >= w.maxRequests {
+				releaseIdx := len(st.timestamps) - int(w.maxRequests)
+				waitMS := st.timestamps[releaseIdx] + windowMS - relNowMS
+				if waitMS < 1 {
+					waitMS = 1
+				}
+				if waitMS > capMS {
+					waitMS = capMS
+				}
+				if waitMS > maxWaitMS {
+					maxWaitMS = waitMS
+				}
+			}
+		}
+		if maxWaitMS > 0 {
+			blocked[id] = maxWaitMS
+		}
+	}
+	return blocked
+}
+
+type wirePacingStatusRequest struct {
+	Accounts []string `json:"accounts"`
+	Model    string   `json:"model"`
+}
+
+type wirePacingStatusResponse struct {
+	Blocked      bool   `json:"blocked"`
+	Kind         string `json:"kind,omitempty"`
+	RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
+}
+
+// servePacingStatus handles POST /v1/stack/pacing/status on the unix control socket (Path B):
+// when the relay container enforces windows or cached /cooling locally and answers 503 relay_declined
+// without calling egress, the stack VM asks egress (never trusting container headers) whether every
+// active account for (vendor, model) is currently blocked by pacing or rate-limit cooling.
+// Lock discipline: stackPacing.mu and stackHealth.mu are acquired sequentially, never nested.
+func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry *requestLog) {
+	if r.Method != http.MethodPost {
+		entry.Error = errMethodRefused
+		writeRefusal(rec, errMethodRefused)
+		return
+	}
+	body, readBytes, release, err := s.readRequestBody(r, stackPacingStatusMaxBytes)
+	defer release()
+	entry.RequestBytes = readBytes
+	if code := bodyReadCode(err); code != "" {
+		entry.Error = code
+		writeRefusal(rec, code)
+		return
+	}
+	var req wirePacingStatusRequest
+	if checkStrictJSON(body) != nil || !decodeControl(body, &req) || req.Accounts == nil || len(req.Accounts) > stackPacingStatusMaxAccounts {
+		entry.Error = errStackControlInvalid
+		writeRefusal(rec, errStackControlInvalid)
+		return
+	}
+	if req.Model != "" && !validModelID(req.Model) {
+		entry.Error = errStackControlInvalid
+		writeRefusal(rec, errStackControlInvalid)
+		return
+	}
+	for _, id := range req.Accounts {
+		if id == "" || len(id) > maxStackIDBytes {
+			entry.Error = errStackControlInvalid
+			writeRefusal(rec, errStackControlInvalid)
+			return
+		}
+	}
+
+	writeResp := func(out wirePacingStatusResponse) {
+		payload, marshalErr := json.Marshal(out)
+		if marshalErr != nil {
+			entry.Error = errInternal
+			writeRefusal(rec, errInternal)
+			return
+		}
+		rec.Header().Set("Content-Type", "application/json")
+		rec.WriteHeader(http.StatusOK)
+		_, _ = rec.Write(payload)
+	}
+
+	if len(req.Accounts) == 0 {
+		writeResp(wirePacingStatusResponse{Blocked: false})
+		return
+	}
+
+	// Step 1: check pre-dial pacing state under stackPacing.mu (released before checking stackHealth.mu).
+	pacingWaits := s.stack.pacing.statusBatch(req.Accounts)
+	nowMS := s.stack.now().UnixMilli()
+
+	// Step 2: check cooling rules under stackHealth.mu BEFORE pacing for every account, matching Path A
+	// (stack_relay.go checks coolingRefusal before pacing.acquire). A held or non-rate-limit cooled account
+	// must never masquerade as pacing even when its sliding window still retains earlier dial timestamps.
+	var earliestMS int64
+	var earliestKind string
+	for _, id := range req.Accounts {
+		entry := s.stack.coolingRefusal(id, req.Model)
+		if entry != nil {
+			kind := coolingRefusalKind(entry, false)
+			if kind == coolingKindRateLimit {
+				waitMS := coolingRetryAfterMS(entry, false, 0, nowMS)
+				if pacingWait, pacingBlocked := pacingWaits[id]; pacingBlocked && pacingWait > waitMS {
+					waitMS = pacingWait
+				}
+				if waitMS > 0 && (earliestMS == 0 || waitMS < earliestMS) {
+					earliestMS = waitMS
+					earliestKind = coolingKindRateLimit
+				}
+			}
+			// Indefinite holds ("hold") and non-rate-limit cools ("other") keep the account blocked without
+			// contributing any retry_after_ms; if no account has a pacing/rate_limit wait, earliestMS stays 0 -> Blocked: false.
+			continue
+		}
+		if waitMS, ok := pacingWaits[id]; ok {
+			if waitMS > 0 && (earliestMS == 0 || waitMS < earliestMS) {
+				earliestMS = waitMS
+				earliestKind = coolingKindPacing
+			}
+			continue
+		}
+		// At least one active account is free (not blocked by cooling or pacing): do not report pacing saturation.
+		writeResp(wirePacingStatusResponse{Blocked: false})
+		return
+	}
+
+	if earliestMS == 0 {
+		writeResp(wirePacingStatusResponse{Blocked: false})
+		return
+	}
+	writeResp(wirePacingStatusResponse{
+		Blocked:      true,
+		Kind:         earliestKind,
+		RetryAfterMS: earliestMS,
+	})
 }

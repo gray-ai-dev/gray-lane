@@ -13,6 +13,7 @@ import type { KeyRecord, RouteRecord } from "../snapshot.ts";
 import { continuesEarlierResponse, laneContinuationConversation, laneContinuationSealed, laneContinuationUnrecorded } from "../lane/hooks.ts";
 import { ExpandedBodyTooLargeError, ResponsesStateTap, expandZeroRetentionContinuation, isInvalidEncryptedContentError, isUnsupportedIncludeEncryptedReasoningError, newContinuationAffinityId, normalizeResponsesInput, openContinuationState, routeEnforcesStoreFalse, sealContinuationState, shouldAddEncryptedReasoningInclude, type CapturedResponsesReply, type ExpandZeroRetentionResult, type SealedResponseState } from "../lane/responses-continuation.ts";
 import { laneBodyCap, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
+import { pauseMs } from "../lane/bridge-budgets.ts";
 import type { Attempt, Answering } from "./types.ts";
 import { type StackRoutesRun, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
 import { type HoldRun, continuationStoreTiming } from "./hold.ts";
@@ -21,11 +22,11 @@ const encoder = new TextEncoder();
 
 /**
  * Dedicated total budget for background (`waitUntil`) `continuation.bind` calls on the lane entry.
- * Measured staging bind wall times are 126–846 ms (z21-contin.md); the 14:45Z failure canceled at 191 ms when it
- * inherited the shared `REQUEST_POST_BUDGET_MS` tail after settle/logging. 2500 ms holds two full 1250 ms attempts
- * (attempt + brief backoff + 1 retry) without touching the shared post budget.
+ * 7-day unsampled staging `continuation.bind` p99 is 1,245 ms (max 1,428 ms, 5 canceled under the old 1,250 ms
+ * attempt cap). With per-attempt cap 3,500 ms (3,000 ms bridge timeout + 500 ms bridge answer margin), 7,500 ms holds
+ * two full attempts plus the 100 ms retry pause without touching the shared post budget.
  */
-export const LANE_BIND_WAIT_UNTIL_MIN_BUDGET_MS = 2_500;
+export const LANE_BIND_WAIT_UNTIL_MIN_BUDGET_MS = 7_500;
 /** Brief pause before retrying a transient `continuation.bind` failure when budget remains. */
 export const LANE_BIND_RETRY_DELAY_MS = 100;
 /** Minimum remaining budget required to make a retry call worthwhile. */
@@ -35,15 +36,6 @@ function retryableBindReason(reason: string | undefined): boolean {
   if (reason === undefined) return true;
   if (reason === "bridge_timeout" || reason === "bridge_transport" || reason === "bridge_partial_failure" || reason === "http_429") return true;
   return /^http_5\d\d$/.test(reason);
-}
-
-async function pauseMs(run: ZdrRun, ms: number): Promise<void> {
-  if (ms <= 0) return;
-  const timers = run.deps.waitTimers ?? run.deps.timers;
-  await new Promise<void>((resolve) => {
-    if (timers !== undefined) timers.setTimeout(resolve, ms);
-    else setTimeout(resolve, ms);
-  });
 }
 
 async function bindContinuationWithRetry(
@@ -65,9 +57,10 @@ async function bindContinuationWithRetry(
   const background = options?.background === true;
   // Background `waitUntil` binds get their own budget independent of shared post-phase spend; foreground buffered
   // binds still take at least one full per-attempt cap so cold settle cannot starve continuation binding to ~190 ms.
+  const twoAttempts = 2 * perAttemptCap + LANE_BIND_RETRY_DELAY_MS;
   const totalBudgetMs = background
-    ? Math.max(2 * perAttemptCap, LANE_BIND_WAIT_UNTIL_MIN_BUDGET_MS)
-    : Math.max(run.budget.postWait(2 * perAttemptCap), perAttemptCap);
+    ? Math.max(twoAttempts, LANE_BIND_WAIT_UNTIL_MIN_BUDGET_MS)
+    : Math.max(run.budget.postWait(twoAttempts), perAttemptCap);
   const startedAt = clock();
   const deadline = startedAt + totalBudgetMs;
 
@@ -78,7 +71,7 @@ async function bindContinuationWithRetry(
   if (result.failed > 0 && retryableBindReason(result.reason)) {
     const remaining = deadline - clock();
     if (remaining >= LANE_BIND_RETRY_DELAY_MS + LANE_BIND_RETRY_MIN_CALL_MS) {
-      await pauseMs(run, LANE_BIND_RETRY_DELAY_MS);
+      await pauseMs(run.deps.waitTimers ?? run.deps.timers, LANE_BIND_RETRY_DELAY_MS);
       const retryTimeoutMs = Math.min(perAttemptCap, deadline - clock());
       if (retryTimeoutMs >= LANE_BIND_RETRY_MIN_CALL_MS) {
         attempts = 2;
@@ -297,7 +290,7 @@ export async function lanePin(run: ZdrRun, key: KeyRecord, parsed: ParsedRequest
   const record = run.lane?.continuation;
   if (record === undefined) return { ok: false, error: laneContinuationUnrecorded(), unanswered: [] };
   const { cfg } = run.deps;
-  const pin = await record.pin({ workspace: key.workspaceId, protocol: run.protocol, body: pinBody, timeoutMs: run.budget.preWait(cfg.continuationCallTimeoutMs + cfg.laneBridgeAnswerMarginMs) });
+  const pin = await record.pin({ workspace: key.workspaceId, protocol: run.protocol, body: pinBody, timeoutMs: run.budget.preWait(cfg.continuationCallTimeoutMs + cfg.laneBridgeAnswerMarginMs), signal: run.request.signal });
   if (pin.ok) {
     const conversation = get(pinBody, "conversation");
     const named = conversation !== undefined && conversation !== null;

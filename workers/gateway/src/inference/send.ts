@@ -9,6 +9,7 @@ import { openCredential } from "../crypto.ts";
 import { Dispatcher } from "../dispatcher.ts";
 import { probeSent, releasePermit } from "../endpoints.ts";
 import { STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
+import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { EGRESS_HEADER, type EgressOwnAnswer, LANE_CODES, bodyHashOf, egressCapacity, egressHeader, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneDuplicateKey, laneUpstreamOf, officialUpstream, receiptDraft } from "../lane/hooks.ts";
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
@@ -18,7 +19,7 @@ import type { Selection } from "../sinks.ts";
 import { type BodyEdits, UPSTREAM_BODY_CHUNK_BYTES, type UpstreamBody, heldBody, releasedAtEnd, sendable, storedBody, upstreamHeaders } from "../upstream.ts";
 import { abandonLease, attemptBound, classifyContext, endAttempt, failAttempt, gates, inSessionNow, issuerOf, laneCompositionRefused, noteAgentRefusal, noteFollowed, overlayFor, passRoute, startEvidence } from "./attempt.ts";
 import { type BodyLimitsRun, bodyEdits, laneForwardedFor, overVmLimit } from "./body-limits.ts";
-import { laneAttempt, laneCodexBuffered, laneOutcomeFor } from "./lane-attempt.ts";
+import { laneAttempt, laneCodexBuffered, laneOutcomeFor, reportLaneNotSent } from "./lane-attempt.ts";
 import { peerReportsStream } from "./peer-end.ts";
 import { errorBody, unsentOutcome } from "./settle-pure.ts";
 import { peerCall, peerFailed, sendPeer, stackAttemptPlan, stackPlan, stackTap } from "./stack-peer.ts";
@@ -78,7 +79,19 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   // the relay itself (design v2 §C.6, B2). The main lane's `master`/`openCredential` is skipped for
   // it, because `master: () => null` in the lane would otherwise pass every lane route over as
   // `route_inactive` before anything was sent.
-  const lanePick = run.lane === null || route.record.auth !== "lane_relay" || stackPlan !== null ? null : await laneAttempt(run, route, o, prepared, d.tried.attempts);
+  const needsLanePick = run.lane !== null && route.record.auth === "lane_relay" && stackPlan === null;
+  if (needsLanePick && run.presence.gone) {
+    if (retest !== null) gates(run).drop(retest);
+    run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+    return { kind: "stopped", stop: "client_left" };
+  }
+  const pickStart = needsLanePick ? clock() : 0;
+  const lanePick = needsLanePick ? await laneAttempt(run, route, o, prepared, d.tried.attempts) : null;
+  if (lanePick !== null && run.log.attempts.length === 0) {
+    const pickMs = Math.max(0, clock() - pickStart);
+    run.admitting.bridgePickMs += pickMs;
+    run.admitting.bridgePreExtraMs += pickMs;
+  }
   if (lanePick !== null && !lanePick.ok) {
     // No account: the relay's scheduler said so, its pool answered with a wait, or its credential
     // store refused the account. The route is passed over like one that cannot serve; when every
@@ -87,10 +100,17 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     // A re-test lease it took goes back: nothing reached the vendor.
     if (retest !== null) gates(run).drop(retest);
     run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+    if (run.presence.gone) return { kind: "stopped", stop: "client_left" };
     passRoute(run, d, route, `lane_account_unavailable:${lanePick.code}`);
     return { kind: "continue" };
   }
   const lanePicked = lanePick?.attempt ?? null;
+  if (lanePicked !== null && run.presence.gone) {
+    reportLaneNotSent(run, lanePicked.relayId, lanePicked.accountId, lanePicked.requestRef);
+    if (retest !== null) gates(run).drop(retest);
+    run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+    return { kind: "stopped", stop: "client_left" };
+  }
   // An entry's endpoint route (docs/design/lane-provider-routes.md section 5): the provider's key from the entry's
   // memory, or one `endpoint.credential` call within the attempt's budget; none in time passes the route over below.
   // A lane without the entry's table (a relay stack VM) opens no key: its `master` is null, so the route is passed over.
@@ -101,7 +121,19 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   if (lanePicked !== null || stackPlan !== null) {
     credential = "";
   } else if (laneEndpoint !== undefined) {
+    if (run.presence.gone) {
+      if (retest !== null) gates(run).drop(retest);
+      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+      return { kind: "stopped", stop: "client_left" };
+    }
+    const keyStart = clock();
     credential = await laneEndpointKey(run, route.record, answerDeadline);
+    if (run.log.attempts.length === 0) run.admitting.bridgePreExtraMs += Math.max(0, clock() - keyStart);
+    if (run.presence.gone) {
+      if (retest !== null) gates(run).drop(retest);
+      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+      return { kind: "stopped", stop: "client_left" };
+    }
   } else {
     const master = await run.deps.master();
     credential = master === null ? null : await openCredential(master, route.record.endpointId, route.record.credential);
@@ -161,6 +193,13 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   run.admitting.current = attempt;
   run.facts.toolIds?.startAttempt();
   attempt.issuer = await issuerOf(run, route.record, credential);
+  if (run.lane !== null && !run.admitting.bridgePreWarned) {
+    warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.admitting.bridgePreExtraMs, "admitted", {
+      acquireMs: run.admitting.bridgeAcquireMs,
+      pickMs: run.admitting.bridgePickMs,
+    });
+    run.admitting.bridgePreWarned = true;
+  }
   const attemptUntil = bound ?? answerDeadline;
   let result = await send(run, o, prepared, attempt, attemptUntil);
   let prefetchedStatusBody: Uint8Array | null = null;

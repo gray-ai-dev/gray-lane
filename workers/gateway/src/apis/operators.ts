@@ -193,9 +193,8 @@ export async function sameOperator(
   if (clock() + waited.ms >= deadline) return { kind: "stop", stop: "deadline" };
   if (!withinBound(target, bound)) return { kind: "stop", stop: "price" };
   if (d.holdsOff(target) !== undefined) return { kind: "stop", stop: "account_block" };
-  // A repeat's place is asked for within the pre phase, as its permit is (`acquire`): none left, no repeat.
-  const reserveWait = run.budget.preWait(Math.max(1, Math.min(cfg.endpointAcquireWaitMs, deadline - clock())));
-  if (reserveWait === 0) return { kind: "stop", stop: stopOfSkip(skipLabel("unanswered")) };
+  // Model APIs run only at the confidential entry: decouple retry reservation from `REQUEST_PRE_BUDGET_MS`, matching `acquire`.
+  const reserveWait = Math.max(1, Math.min(cfg.endpointAcquireWaitMs, deadline - clock()));
   const requestKey = run.requestKey!;
   const attempt = run.permitAttempts++;
   const shard = await shardFor(run.deps.endpointCounts, target.record.capacityKey, run.deps.region, requestKey, attempt);
@@ -218,6 +217,7 @@ export async function sameOperator(
     timers: run.deps.permitTimers,
     // The repeat's circuit is its rank key's, as its permit's is (`acquire`): a key in recovery takes no repeat.
     restKey: await rankKey(target.record, run.rankRegion, run.stream),
+    stream: run.stream,
   });
   if (!reserved.ok) {
     // The key's circuit refused the repeat before its wait, where the server's `rank_repeats` leaves the route out.

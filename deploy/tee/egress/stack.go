@@ -620,6 +620,12 @@ type feedRefused struct {
 	Header string `json:"header,omitempty"`
 	// Class is S34's attempt class of the refusal (stackRefusalClass).
 	Class string `json:"class"`
+	// CoolingKind distinguishes pacing/rate-limit cooling from indefinite holds on stack_account_cooling refusals:
+	// "pacing", "rate_limit", "hold", or "other". Omitted for non-cooling refusals.
+	CoolingKind string `json:"cooling_kind,omitempty"`
+	// RetryAfterMS is the relative wait in milliseconds (>= 1) until the pacing or rate-limit window opens.
+	// Emitted only when CoolingKind is "pacing" or "rate_limit" so cross-VM clock skew cannot distort Retry-After.
+	RetryAfterMS int64 `json:"retry_after_ms,omitempty"`
 }
 
 // feedResponse's stream is egress's own reading of the vendor's answer (streamAnswer): whether it wrote, or

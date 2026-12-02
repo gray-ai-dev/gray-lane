@@ -9,6 +9,7 @@ import { decodeSchedulerBody, encodeSchedulerBody } from "./scheduler.ts";
 import type { BridgeSigner } from "./signing.ts";
 import { STACK_FAULT_WHYS } from "./stack-health.ts";
 import { STACK_VIOLATION_REQUEST_ID_PATTERN } from "./stack-report.ts";
+import { STACK_RULE_SECONDS_MAX } from "./stack-rules.ts";
 import { stackTraceSchema } from "./stack-trace.ts";
 
 /**
@@ -109,9 +110,17 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * hop (a Codex route's, D129, whose upstream takes streamed requests only), as ages on its clock up to its write of the
  * hop's `head`, so the entry measures the attempt as the stream it was (docs/live-speed.md "The upstream's form"). An
  * entry that did not name it gets no such member and keeps the attempt's buffered category, as before.
+ *
+ * `decline_pacing`: relative wait (`decline_retry_after_ms`, >= 1 ms, <= `PEER_DECLINE_RETRY_AFTER_MAX_MS`) on a
+ * `not_dialed` `relay_declined` `end` when egress proved every active account for the route was blocked by pacing or
+ * rate-limit cooling (never a hold or auth failure), so the entry returns 429 with `Retry-After` when all routes are
+ * throttled/pacing-declined and excludes the decline from `decline-rest`.
  */
-export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing"] as const;
+export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing"] as const;
 export type PeerEndRead = (typeof PEER_END_READS)[number];
+
+/** Maximum `end.decline_retry_after_ms` (8 days in ms, aligned with `STACK_RULE_SECONDS_MAX` and egress's `stackCoolingSecondsMax`). */
+export const PEER_DECLINE_RETRY_AFTER_MAX_MS = STACK_RULE_SECONDS_MAX * 1000;
 
 /**
  * The words the `checks` read names, frozen with it: r14's `ToolCallCheck` and `OutputCheck` (@gray/protocol
@@ -525,6 +534,12 @@ export const peerEndSchema = z
      * that failed before any read. Sent only to an entry that named `upstream_stream_timing` in PEER_READS_HEADER.
      */
     upstream_stream_timing: z.object({ first_content_to_head_ms: streamAge, read_end_to_head_ms: streamAge }).strict().optional(),
+    /**
+     * Relative wait in milliseconds (>= 1, <= `PEER_DECLINE_RETRY_AFTER_MAX_MS`) until a pacing- or rate-limit-cooled
+     * account opens, carried only on `outcome: "not_dialed", code: "relay_declined"` to an entry that named
+     * `decline_pacing` in `PEER_READS_HEADER`.
+     */
+    decline_retry_after_ms: uintSchema.min(1n).max(BigInt(PEER_DECLINE_RETRY_AFTER_MAX_MS)).optional(),
   })
   .strict()
   .superRefine((end, ctx) => {
@@ -546,6 +561,9 @@ export const peerEndSchema = z
     if (timing !== undefined && !dialed) issue("upstream_stream_timing", "no stream was read for an attempt not dialed");
     if (timing !== undefined && timing.first_content_to_head_ms !== null && timing.read_end_to_head_ms !== null && timing.first_content_to_head_ms < timing.read_end_to_head_ms) {
       issue("upstream_stream_timing", "the first content came no later than the stream's end");
+    }
+    if (end.decline_retry_after_ms !== undefined && (end.outcome !== "not_dialed" || end.code !== "relay_declined")) {
+      issue("decline_retry_after_ms", "decline_retry_after_ms is carried only on a not_dialed relay_declined end");
     }
   });
 export type PeerEndDto = z.infer<typeof peerEndSchema>;

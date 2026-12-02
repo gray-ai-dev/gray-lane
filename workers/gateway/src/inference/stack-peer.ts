@@ -4,7 +4,7 @@
  * the client and the receipt are told of the stack's stream.
  */
 import { StackEventsChain } from "@gray/attest";
-import { ApiError, type Outcome as RetryOutcome, type Stop, bareOutcome, classify, classifyEvent, headerReader, shapeOf, upstreamUnavailable } from "@gray/errors";
+import { ApiError, type Outcome as RetryOutcome, type Stop, bareOutcome, classify, classifyEvent, headerReader, retryAfterSeconds, shapeOf, upstreamUnavailable } from "@gray/errors";
 import type { Json } from "@gray/json";
 import { type LaneProtocol, type LaneStackVendor, StackEventDigester, checkOfficialUpstream } from "@gray/lane";
 import { PEER_GATE_REFUSED } from "@gray/lane-wire";
@@ -264,12 +264,14 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
   if (outcome.kind === "not_dialed") {
     // The container's decline, which the stack VM names only with egress's record of no vendor call, stays out of the
     // normal circuit breaker and ranking samples: the isolate-local ranking recovery lease goes back here
-    // (`abandonLease`), while `failAttempt(..., declined)` releases the endpoint shard permit as
-    // `not_counted: relay_declined` so `EndpointRootCore` tracks the separate per-route all-declined rest and advances
-    // backoff if this attempt held a decline-rest probe lease. Any other not dialed counts as a failed connection.
+    // (`abandonLease`), while `failAttempt(..., declined, pacingRetryAfterMs)` releases the endpoint shard permit as
+    // `not_counted: relay_pacing_declined` (when egress proved pacing/rate-limit saturation) or `relay_declined`
+    // (otherwise) so `EndpointRootCore` excludes pacing declines from `decline-rest` and tracks non-pacing declines per
+    // mode. Any other not dialed counts as a failed connection.
     const declined = outcome.code === RELAY_DECLINED;
     if (declined) abandonLease(run, attempt.route);
-    failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, declined);
+    const pacingRetryAfterMs = declined ? outcome.declineRetryAfterMs : undefined;
+    failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, declined, pacingRetryAfterMs);
     return { kind: "continue" };
   }
   if (outcome.kind === "vendor_error") {
@@ -287,7 +289,7 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
       if (peer !== undefined) peer.served = true;
       run.receipt.winningReceipt = "peer";
     };
-    if (passesToNextRoute(classified.outcome)) return stackVendorPassedOver(run, attempt, classified.error, outcome.accountId, passthrough, served);
+    if (passesToNextRoute(classified.outcome)) return stackVendorPassedOver(run, attempt, classified.outcome, classified.error, outcome.accountId, passthrough, served);
     if (outcome.changedBody && relayChangeRefused(run, d, attempt, outcome.status, classified.outcome, classified.error, outcome.accountId, passthrough, served)) return { kind: "continue" };
     served();
     return { kind: "stopped", stop: null, error: classified.error, passthrough };
@@ -302,7 +304,7 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
     if (refusedTheRelaysAccount(classified.outcome)) return relayAccountRefused(run, outcome.accountId);
     // A rate limit, an overload or a server error of the vendor's goes to the next route as the main gateway's does
     // (`passesToNextRoute`); with none left the client gets its classification (`stopError`).
-    if (passesToNextRoute(classified.outcome)) return stackVendorPassedOver(run, attempt, classified.error, outcome.accountId, null, () => {});
+    if (passesToNextRoute(classified.outcome)) return stackVendorPassedOver(run, attempt, classified.outcome, classified.error, outcome.accountId, null, () => {});
     return { kind: "stopped", stop: null, error: classified.error };
   }
   // The stack VM's verdict (its trace's fault, else `end.code`): an answer that failed Gray's check is the relay's
@@ -343,7 +345,13 @@ export async function peerUncommitted(run: StackPeerRun, d: Dispatcher, attempt:
   call.close();
   call.served = false;
   run.answerShare.hold(0, run.deps.cfg.answerHeldMaxBytes);
-  if (end !== null && !end.dialed) return peerFailed(run, d, attempt, model, { kind: "not_dialed", code: end.code ?? "peer_invalid" });
+  if (end !== null && !end.dialed) {
+    return peerFailed(run, d, attempt, model, {
+      kind: "not_dialed",
+      code: end.code ?? "peer_invalid",
+      ...(end.decline_retry_after_ms === undefined ? {} : { declineRetryAfterMs: Number(end.decline_retry_after_ms) }),
+    });
+  }
   // The stack VM ended an answer it had begun to release for a fault of the relay's (its error frame before the entry's
   // commit): its verdict decides the code, as `peerFailed`'s does, and it counts against the relay's route.
   const judged = verdict === null ? null : peerEndVerdict(call.trace?.calls.at(-1)?.fault ?? null, verdict);
@@ -384,8 +392,15 @@ export function relayAccountRefused(run: StackPeerRun, accountId: string | null)
  * the client's answer should the request end on it (`stackVendorAnswered`), as before; nothing of it was released.
  * The account stays named on the request's row (S27) unless a later attempt's answer ends the request.
  */
-export function stackVendorPassedOver(run: StackPeerRun, attempt: Attempt, error: ApiError, accountId: string | null, passthrough: StackPassthrough | null, served: () => void): { readonly kind: "continue" } {
-  run.stackPeer.stackVendorAnswer = { attempt, error, passthrough, serve: served };
+export function stackVendorPassedOver(run: StackPeerRun, attempt: Attempt, outcome: RetryOutcome, error: ApiError, accountId: string | null, passthrough: StackPassthrough | null, served: () => void): { readonly kind: "continue" } {
+  run.stackPeer.stackVendorAnswer = {
+    attempt,
+    error,
+    passthrough,
+    serve: served,
+    throttled: outcome.class === "throttled",
+    retryAfterMs: outcome.class === "throttled" ? outcome.retryAfterMs : undefined,
+  };
   run.stackPeer.stackAnsweredAccount = accountId;
   return { kind: "continue" };
 }
@@ -393,7 +408,9 @@ export function stackVendorPassedOver(run: StackPeerRun, attempt: Attempt, error
 /**
  * The stack relay's vendor error the dispatcher's stop ends the request on (`stackVendorPassedOver`): its error, its
  * status and body for the client (`passthrough`) and the mark of its attempt as served; none when the client left or
- * a refusal is held (that refusal is told). Taken once: a model the customer listed next starts without it.
+ * a refusal is held (that refusal is told), or when every attempt was throttled/pacing-declined and another route
+ * advertised a strictly shorter `Retry-After` (in which case `Dispatcher.lastError()` returns 429 with that shorter wait).
+ * Taken once: a model the customer listed next starts without it.
  */
 export function stackVendorAnswered(run: StackPeerRun, d: Dispatcher, stop: Stop | null): Pick<Stopped, "error" | "passthrough" | "served" | "vendorAnswer"> | null {
   const changed = relayChangeAnswer(run, d, stop);
@@ -404,6 +421,14 @@ export function stackVendorAnswered(run: StackPeerRun, d: Dispatcher, stop: Stop
   const answer = run.stackPeer.stackVendorAnswer;
   run.stackPeer.stackVendorAnswer = null;
   if (answer === null || stop === "client_left" || d.heldToTell() !== null) return null;
+  // When every route failed with a rate limit or pacing decline and another route has a strictly shorter Retry-After
+  // than the earlier vendor 429, defer to `d.lastError()` so the earliest wait wins instead of the stale longer 429.
+  if (answer.throttled && d.allFailuresThrottled()) {
+    const leastMs = d.tried.leastRetryAfterMs;
+    if (leastMs !== undefined && (answer.retryAfterMs === undefined || retryAfterSeconds(leastMs) < retryAfterSeconds(answer.retryAfterMs))) {
+      return null;
+    }
+  }
   return { error: answer.error, vendorAnswer: true, ...(answer.passthrough === null ? {} : { passthrough: answer.passthrough, served: answer.serve }) };
 }
 

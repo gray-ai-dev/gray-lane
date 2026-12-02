@@ -11,7 +11,7 @@ import { laneSafeLog } from "../lane/hooks.ts";
 import { chargeSidesMismatch, evidenceSides, recordedSides } from "../money.ts";
 import { FREE_NO_USAGE } from "../sinks.ts";
 import { usageRefusalEvent, type UsageOutcome } from "../usage-refusal.ts";
-import { logWithheld, resolveWithheld, withheldBilling, type WithheldEnd } from "../withheld.ts";
+import { logWithheld, resolveWithheld, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
 import { MODEL_REFUSED, type Attempt, type ApiRunCore } from "./state.ts";
 import { timing, accounts, requestColumns } from "./io.ts";
 import { releaseHold } from "./hold.ts";
@@ -163,7 +163,7 @@ export function withhold(run: ApiRunCore, input: SettleInput, attempt: number): 
   run.finalizeInDoubt = true;
   run.billing = "unsettled";
   const release = { reason: "billing_finalize_failed:unavailable", detail: { code: "billing_finalize_failed", attempt, ...requestColumns(run) } };
-  run.withheld = resolveWithheld(accounts(run), input, release, timing(run)).then((end) => withheldEnded(run, end, input.token.shard));
+  run.withheld = resolveWithheld(accounts(run), input, release, withheldTiming(timing(run))).then((end) => withheldEnded(run, end, input.token.shard));
   run.ctx.waitUntil(run.withheld);
 }
 

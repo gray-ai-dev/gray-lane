@@ -16,6 +16,7 @@ import { GateCapacity, type GateVerdict } from "../gate.ts";
 import { admissionUnavailable, countModelCheck } from "../key-rate.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { decisionOverlay, rewriteDecisions } from "../lane/plan.ts";
+import { withheldTiming } from "../withheld.ts";
 import { safeAmount } from "../money.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { type Route, priceRoutes, pricingRefusalError, rankKeyOf, screenConstraints } from "../routes.ts";
@@ -323,10 +324,15 @@ async function holdAndAdmit(run: AdmissionRun, a: AdmitInput): Promise<ModelResu
   const refits: Refits = { room, keySpend, baseKey, nextAttempt: baseKey ? run.caller.baseKeyAttempt : 0 };
   let previous: Refused | null = null;
   for (let refit = 0; ; refit++) {
+    if (run.presence.gone) return final(refuse(run, new ApiError(499, "client_cancelled"), "reservation"));
     const sized = sizeHold(run, a, refits, previous);
     if ("kind" in sized) return sized;
     const ranked = await rankPlan(run, a, sized.routes);
     if ("kind" in ranked) return ranked;
+    if (run.presence.gone) {
+      if (ranked.head !== null) run.ctx.waitUntil(ranked.head.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
+      return final(refuse(run, new ApiError(499, "client_cancelled"), "reservation"));
+    }
     const admitted = await admitHold(run, a, refits, sized, ranked, refit);
     if (admitted === "admitted") return { sized, ranked };
     if ("kind" in admitted) return admitted;
@@ -508,7 +514,11 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
     firstAttempt: refits.nextAttempt,
     background: (work) => run.ctx.waitUntil(work),
     release: (token, detail, countedElsewhere) =>
-      releaseWithRetry(run.io.accounts, { token, reason: "superseded_by_attempt", detail: releaseDetail(run, detail), ...(countedElsewhere ? { countedElsewhere } : {}) }, timing(run)),
+      releaseWithRetry(
+        run.io.accounts,
+        { token, reason: "superseded_by_attempt", detail: releaseDetail(run, detail), ...(countedElsewhere ? { countedElsewhere } : {}) },
+        run.lane !== null ? withheldTiming(timing(run)) : timing(run),
+      ),
     unit: run.caller.rateUnit,
   });
   refits.nextAttempt = admitted.attempt + 1;

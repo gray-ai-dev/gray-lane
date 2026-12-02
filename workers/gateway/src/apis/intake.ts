@@ -55,7 +55,7 @@ export async function served(run: ApiRunCore): Promise<Response> {
 export async function serveRequest(run: ApiRunCore): Promise<Response> {
   const { cfg, clock } = run.deps;
   const url = new URL(run.request.url);
-  const timing = snapshotTiming(cfg);
+  const timing = snapshotTiming(cfg, { lane: true });
   // The snapshot's waits (the read, an unknown key's confirmation) are the first of the request's budget before its
   // upstream; their own cap is one whole check (docs/request-path-availability.md 3.3, rule 1), as inference.ts.
   const snapshotLeft = () => run.budget.preWait(timing.checkMaxMs ?? timing.waitMs);
@@ -77,6 +77,7 @@ export async function serveRequest(run: ApiRunCore): Promise<Response> {
     waitBudgetMs: snapshotLeft,
     stalePolicy: { kind: "shard_admitted" },
     lane: true,
+    signal: run.request.signal,
   });
 
   if (auth.kind === "refused") {
@@ -88,6 +89,7 @@ export async function serveRequest(run: ApiRunCore): Promise<Response> {
     return refuse(run, auth.error, auth.stage);
   }
 
+  if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "auth");
   const { snapshot, key } = auth;
   run.authScheme = auth.scheme;
   run.isolateGapMs = auth.gapMs;
@@ -113,9 +115,11 @@ export async function serveRequest(run: ApiRunCore): Promise<Response> {
   if (!entryStandardApi(run.protocol) || (run.protocol === "open_ai_videos" && videoIo(run) === null)) return refuse(run, new ApiError(404, "unsupported_protocol"), "auth");
   // 0. A repeated video create answers with the job its key made, before its body is read (section 2.7).
   if (run.protocol === "open_ai_videos" && run.clientKey) {
+    if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "auth");
     const replayed = await replayEntryVideo(run, snapshot, key, auth.stale);
     if (replayed !== null) return replayed;
   }
+  if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "auth");
   return serveEntry(run, snapshot, key, run.lane);
 }
 
@@ -186,6 +190,7 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
   const body = await readEntryBody(run.request, run.protocol, form, { jsonBytes, formBytes: cfg.laneFormMaxBytes, waitMs: cfg.requestBodyMs, pooledBytes: cfg.laneFormHeldMaxBytes }, run.answerShare, (bytes) => run.retained.set("request_body", bytes));
   run.budget.resume();
   if (body instanceof ApiError) return refuse(run, body, "body");
+  if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "body");
   run.requestComplete = true;
   run.requestBytes = body.bytes.length;
   run.bodyTier = "A";
@@ -313,5 +318,6 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
     run.routingFacts = preferenceRefusedFactsOf(run, snapshot, api.model, filtered);
     return refuse(run, new ApiError(400, "routing_max_price_excluded_all"), "pricing");
   }
+  if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "pricing");
   return admit(run, snapshot, key, api, affordable);
 }

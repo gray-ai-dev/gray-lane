@@ -13,6 +13,7 @@
   "dependencies": {
     "@gray/account": "0.0.0",
     "@gray/attest": "0.0.0",
+    "@gray/card-orders": "0.0.0",
     "@gray/client-apps": "0.0.0",
     "@gray/config": "0.0.0",
     "@gray/content": "0.0.0",

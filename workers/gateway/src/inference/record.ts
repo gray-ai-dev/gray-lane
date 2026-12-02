@@ -15,6 +15,7 @@ import { viaEntryOf } from "../entry-forward.ts";
 import type { GateVerdict } from "../gate.ts";
 import { type KeyRateCount, countKeyRate } from "../key-rate.ts";
 import { laneSafeRecord } from "../lane/hooks.ts";
+import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { withoutTicket } from "../model-check.ts";
 import { redactedHeaders, redactedQuery } from "../redact.ts";
@@ -76,6 +77,16 @@ export function details(run: RecordRun, record: RequestRecord): DetailsRecord {
 /** A request that ends here with `error` and never reached the hold, or whose hold was released already. */
 export function refuse(run: RecordRun, error: ApiError, stage: AdmissionStage | "admitted"): Response {
   run.admitting.admission = stage;
+  if (run.lane !== null && !run.admitting.bridgePreWarned) {
+    if (
+      warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.admitting.bridgePreExtraMs, stage, {
+        acquireMs: run.admitting.bridgeAcquireMs,
+        pickMs: run.admitting.bridgePickMs,
+      })
+    ) {
+      run.admitting.bridgePreWarned = true;
+    }
+  }
   const response = errorResponse(run, error);
   record(run, error.status, error.status >= 500 ? "failed" : error.status === 499 ? "cancelled" : "rejected", error.code);
   return response;

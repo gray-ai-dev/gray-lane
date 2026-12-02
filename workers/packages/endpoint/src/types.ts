@@ -1,6 +1,35 @@
 import type { RestCause, RestScope } from "@gray/errors";
 import type { BufferedPoint, RecordDelta, RecordParams } from "@gray/routing";
 import type { CircuitView, KeyOutcomes, OutcomeMeasure } from "./circuit.ts";
+import type { DeclineMode, DeclineRestByMode, DeclineSignal } from "./decline-rest.ts";
+
+export {
+  DECLINE_ASYMMETRIC_MIN_STEP,
+  DECLINE_ASYMMETRIC_SERVED_WINDOW_MS,
+  DECLINE_MODES,
+  DECLINE_REST_BACKOFF_MS,
+  DECLINE_REST_MAX_BACKOFF_MS,
+  DECLINE_REST_MIN_SPAN_MS,
+  DECLINE_REST_MIN_STREAK,
+  PACING_SATURATION_BUCKET_MS,
+  PACING_SATURATION_BUCKETS,
+  PACING_SATURATION_MIN_SAMPLES,
+  PACING_SATURATION_MIN_SPAN_MS,
+  declineBackoffMs,
+  declineModeOf,
+  declineRestUntilFor,
+  makeDeclineProbeId,
+  nextDeclineBackoffStep,
+  oppositeDeclineMode,
+  parseDeclineProbeMode,
+  type DeclineAsymmetricAlert,
+  type DeclineMode,
+  type DeclineRestByMode,
+  type DeclineSignal,
+  type DeclineSlotDurable,
+  type DeclineSlotsDurable,
+  type PacingSaturationAlert,
+} from "./decline-rest.ts";
 
 /**
  * The messages between the gateway, the endpoint shards and the endpoint root. Plain data only:
@@ -21,7 +50,7 @@ export type SupplierFailure = (typeof SUPPLIER_FAILURES)[number];
  * docs/relay-integration-standard.en.md rule 1). The list is docs/cloudflare-native/endpoint.md section 4.4, and the
  * mapping of main's rules onto these its section 4.7.
  */
-export const NOT_COUNTED = ["client_left", "gray_error", "cancelled", "request_refused", "not_dispatched", "no_image", "unvouched_tool_ids", "restored_too_large", "relay_declined"] as const;
+export const NOT_COUNTED = ["client_left", "gray_error", "cancelled", "request_refused", "not_dispatched", "no_image", "unvouched_tool_ids", "restored_too_large", "relay_declined", "relay_pacing_declined"] as const;
 export type NotCounted = (typeof NOT_COUNTED)[number];
 
 /** How an attempt that held a permit ended, as the gateway classified it (@gray/errors). */
@@ -30,21 +59,12 @@ export type Outcome =
   | { readonly kind: "supplier_failure"; readonly reason: SupplierFailure }
   | { readonly kind: "not_counted"; readonly reason: NotCounted };
 
-/** Consecutive `relay_declined` outcomes with zero dialed calls required to enter per-route all-declined rest. */
-export const DECLINE_REST_MIN_STREAK = 5;
-/** Minimum elapsed span (ms) from streak start to triggering decline so a single burst does not trip all-declined rest. */
-export const DECLINE_REST_MIN_SPAN_MS = 60_000;
-/** Backoff steps (ms) for per-route all-declined rest: 5 min -> 15 min -> 60 min (capped at 60 min). */
-export const DECLINE_REST_BACKOFF_MS = [300_000, 900_000, 3_600_000] as const;
-/** Maximum backoff and Retry-After bound (ms) for per-route all-declined rest (60 min). */
-export const DECLINE_REST_MAX_BACKOFF_MS = DECLINE_REST_BACKOFF_MS[DECLINE_REST_BACKOFF_MS.length - 1]!;
-
 /**
- * What an attempt's outcome tells the route's separate all-declined rest: `relay_declined` extends the decline streak,
- * any dialed vendor response (success, supplier failure, or vendor refusal/defect) resets the streak and clears rest,
- * and local/unsent aborts change neither.
+ * What an attempt's outcome tells the route's separate per-mode all-declined rest: `relay_declined` extends the mode's
+ * decline streak, any dialed vendor response (success, supplier failure, or vendor refusal/defect) resets the mode's
+ * streak and clears its rest, and pacing declines (`relay_pacing_declined`) plus local/unsent aborts change neither.
  */
-export function declineSignal(outcome: Outcome): "declined" | "dialed" | "neutral" {
+export function declineSignal(outcome: Outcome): DeclineSignal {
   if (outcome.kind === "success" || outcome.kind === "supplier_failure") return "dialed";
   switch (outcome.reason) {
     case "relay_declined":
@@ -54,6 +74,7 @@ export function declineSignal(outcome: Outcome): "declined" | "dialed" | "neutra
     case "unvouched_tool_ids":
     case "restored_too_large":
       return "dialed";
+    case "relay_pacing_declined":
     case "client_left":
     case "gray_error":
     case "cancelled":
@@ -63,14 +84,21 @@ export function declineSignal(outcome: Outcome): "declined" | "dialed" | "neutra
 }
 
 /**
- * Relay decline activity since the shard's last report, for the route's per-route all-declined rest: `dialed` when any
- * dialed vendor response happened before the trailing declines, `count` consecutive `relay_declined` outcomes after the
- * last dialed response, and `spanMs` between the first and last decline in that trailing run on the shard's clock.
+ * Relay decline activity since the shard's last report, for one mode of the route's per-mode all-declined rest:
+ * `dialed` when any dialed vendor response happened before the trailing declines, `count` consecutive `relay_declined`
+ * outcomes after the last dialed response, and `spanMs` between the first and last decline in that trailing run on the
+ * shard's clock.
  */
 export interface DeclineReport {
   readonly dialed: boolean;
   readonly count: number;
   readonly spanMs?: number;
+}
+
+/** Per-mode relay decline activity since the shard's last report (`ShardReport.declinesByMode`). */
+export interface DeclineByModeReport {
+  readonly stream?: DeclineReport;
+  readonly buffered?: DeclineReport;
 }
 
 /** Supplier failures by kind, as counted between two reports. */
@@ -173,11 +201,17 @@ export interface RootView {
   readonly maxRateTps?: number;
   /**
    * Per-route all-declined rest (Unix ms), separate from the circuit breaker and utility ranking: set once persistent
-   * `relay_declined` outcomes (`>= 5` spanning `>= 60 s` with zero dialed calls) place the route at rest, and kept past
-   * expiry until a single recovery probe clears or re-arms it (`5 min -> 15 min -> 60 min`). Absent when not resting.
+   * `relay_declined` outcomes (`>= 5` spanning `>= 60 s` with zero dialed calls) place the route's `stream` mode at
+   * rest, and kept past expiry until a single recovery probe clears or re-arms it (`5 min -> 15 min -> 60 min`).
+   * Absent when `stream` is not resting (buffered-only rest publishes only `declineRestByMode`).
    * Shards of earlier builds ignore it.
    */
   readonly declineRestUntil?: number;
+  /**
+   * Per-mode all-declined rest deadlines (`stream` and `buffered`, Unix ms), independent per request mode so buffered
+   * declines never rest streamed traffic. Absent when neither mode is resting.
+   */
+  readonly declineRestByMode?: DeclineRestByMode;
 }
 
 /** A shard's identity: its Durable Object name is `shardName(endpointId, region, index)`. */
@@ -246,6 +280,8 @@ export interface AcquireInput extends ShardIdentity {
    * request is served (the product lead's answer 2 of 2026-10-24). Absent: none.
    */
   readonly ended?: readonly EndedRest[];
+  /** Whether the request streams (`true` or omitted -> `"stream"`, `false` -> `"buffered"`), for per-mode decline-rest. */
+  readonly stream?: boolean;
 }
 
 /** A rest an answer ended (`AcquireInput.ended`): its scope, and when the answering attempt was sent (shard clock ms). */
@@ -274,6 +310,8 @@ export interface RetryReserveInput extends ShardIdentity {
   readonly gate: { readonly signature: string; readonly status: number; readonly code: string | null } | null;
   /** The rank key the repeat goes to (`AcquireInput.restKey`), whose circuit must be closed; absent: the route's circuit. */
   readonly restKey?: string;
+  /** Whether the request streams (`true` or omitted -> `"stream"`, `false` -> `"buffered"`), for per-mode decline-rest. */
+  readonly stream?: boolean;
 }
 
 /**
@@ -512,6 +550,8 @@ export interface NoteInput {
   readonly repeat: boolean;
   /** The attempt's measures (src/circuit.ts `OutcomeMeasure`): a refusal served later is its held attempt's. */
   readonly measure?: OutcomeMeasure;
+  /** Whether the request streams (`false` -> `"buffered"`, `true` or omitted -> `"stream"`), for per-mode decline-rest. */
+  readonly stream?: boolean;
 }
 
 /** One second-opinion gate as operations health shows it (src/retry.ts `GateRow`, plain data). */
@@ -634,9 +674,13 @@ export interface ShardReport extends ShardIdentity {
   /**
    * Relay decline activity since the last report (`DeclineReport`), for the route's per-route all-declined rest. Absent
    * when no `relay_declined` or uncounted dialed vendor response occurred since the last report, or from earlier shards;
-   * roots of earlier builds ignore it.
+   * roots of earlier builds ignore it. Carries only `stream` mode activity from modern shards.
    */
   readonly declines?: DeclineReport;
+  /** Per-mode relay decline activity since the last report (`stream` and `buffered` tracked independently). */
+  readonly declinesByMode?: DeclineByModeReport;
+  /** Count of `relay_pacing_declined` outcomes since the last report (excluded from decline-rest; feeds pacing saturation monitor). */
+  readonly pacingDeclines?: number;
 }
 
 /**
@@ -693,6 +737,8 @@ export interface ProbeClaim {
   readonly attemptMs: number;
   /** The rank key whose circuit is in recovery (`AcquireInput.restKey`); absent: the route's circuit. */
   readonly key?: string;
+  /** Request mode for per-mode decline-rest probes; omitted defaults to `"stream"` for older shards. */
+  readonly mode?: DeclineMode;
 }
 
 /**
@@ -718,6 +764,8 @@ export interface ProbeResult {
   readonly key?: string;
   /** The attempt's measures (src/circuit.ts `OutcomeMeasure`); absent from a shard before ranking samples. */
   readonly measure?: OutcomeMeasure;
+  /** Request mode of the probe attempt; omitted defaults to `"stream"` (or the mode encoded in a decline-rest probe id). */
+  readonly mode?: DeclineMode;
 }
 
 /** The probe answered with a success status (`probe_answered`): the requests waiting on it go on as trials. */

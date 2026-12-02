@@ -38,7 +38,7 @@ import { resolveToolIds, issuerRoutes } from "./tool-ids.ts";
 export async function serveRequest(run: CountRunCore): Promise<Response> {
   const { cfg, clock } = run.deps;
   const url = new URL(run.request.url);
-  const timing = snapshotTiming(cfg);
+  const timing = snapshotTiming(cfg, { lane: run.lane !== null });
   const snapshotLeft = () => run.budget.preWait(timing.checkMaxMs ?? timing.waitMs);
 
   // 1. Canonical customer edge authentication (query creds, presented key, snapshot, keyRefusal, stack-VM check,

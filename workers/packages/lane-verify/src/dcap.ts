@@ -55,7 +55,12 @@ export function collateralQuoteVerifier(options: CollateralQuoteVerifierOptions)
     try {
       collateral = await options.collateral(input.quote);
     } catch (error) {
-      return { ok: false, problems: [messageOf(error)] };
+      const unreachable = isCollateralUnreachable(error);
+      return {
+        ok: false,
+        problems: [messageOf(error)],
+        ...(unreachable ? { collateralUnreachable: true } : {}),
+      };
     }
     let verified: VerifiedReport;
     try {
@@ -166,6 +171,12 @@ function vmConfigOsImageHash(evidence: Json): string | null {
   if (typeof found !== "string") return null;
   const normalized = found.toLowerCase();
   return /^[0-9a-f]{64}$/.test(normalized) ? normalized : null;
+}
+
+function isCollateralUnreachable(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const rec = error as { readonly code?: unknown; readonly name?: unknown };
+  return rec.code === "collateral_unreachable" || rec.name === "CollateralUnreachableError";
 }
 
 function messageOf(error: unknown): string {

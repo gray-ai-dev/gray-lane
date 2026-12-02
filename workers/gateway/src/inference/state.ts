@@ -352,6 +352,14 @@ export interface AdmissionState {
   readonly admissions: { model: string; atMs: number }[];
 /** Admitted on the request's own region after the client key's home shard did not answer (sinks.ts). */
   admissionDegraded: boolean;
+/** Whether the >2 s slow bridge pre-work warning was already emitted for this lane request. */
+  bridgePreWarned: boolean;
+/** Endpoint permit acquisition time (ms) accumulated before the first upstream attempt on lane. */
+  bridgeAcquireMs: number;
+/** Relay scheduler pick time (ms) accumulated before the first upstream attempt on lane. */
+  bridgePickMs: number;
+/** Pre-work bridge time (ms) spent while `RequestBudget` is paused (e.g. scheduler pick, endpoint credential) before first dial. */
+  bridgePreExtraMs: number;
 /** An earlier model of the request was admitted: a later model is a request of its own. */
   reserved: boolean;
 /**
@@ -656,7 +664,14 @@ export interface StackPeerState {
  * answer (its status and body, `passthrough`, when the vendor answered with a status; its classification for an
  * in-band error event) when the request ends on it with no later attempt that reached an upstream; null otherwise.
  */
-  stackVendorAnswer: { readonly attempt: Attempt; readonly error: ApiError; readonly passthrough: StackPassthrough | null; readonly serve: () => void } | null;
+  stackVendorAnswer: {
+    readonly attempt: Attempt;
+    readonly error: ApiError;
+    readonly passthrough: StackPassthrough | null;
+    readonly serve: () => void;
+    readonly throttled: boolean;
+    readonly retryAfterMs: number | undefined;
+  } | null;
 /**
  * A vendor's 400 of a body the relay's software changed, held while one other operator's route is tried
  * (`relayChangeRefused`): the client's answer, as before, unless that route serves the request or refuses it too.
@@ -797,6 +812,10 @@ export function newAdmissionState(): AdmissionState {
     admission: "auth",
     admissions: [],
     admissionDegraded: false,
+    bridgePreWarned: false,
+    bridgeAcquireMs: 0,
+    bridgePickMs: 0,
+    bridgePreExtraMs: 0,
     reserved: false,
     baseKeyModel: null,
     modelIndex: 0,

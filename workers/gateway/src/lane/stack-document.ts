@@ -441,6 +441,7 @@ export function buildStackDocument(input: StackDocumentInput): StackDocument {
       appendTexts: servedAppends.map((append) => ({ templateId: append.id, position: append.position, text: append.text })),
       appendsBy,
       limits,
+      accounts: served.filter(({ account }) => account.status === "active").map(({ account }) => ({ id: account.id, vendor: account.vendor, models: [...account.models] })),
     },
     table,
     excluded,

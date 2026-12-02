@@ -60,7 +60,7 @@ export const RPC_SURFACES = {
     target: "AccountDO",
     kind: "object",
     callers: ["gateway", "jobs", "console", "credit-signer", "credit-api", "lane-bridge"],
-    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView"],
+    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView"],
     // The tests' seams: the relayer stub of a lane, and the clock (an instance field, which RPC does not reach).
     hooks: ["relayer", "clock"],
   },
@@ -82,7 +82,7 @@ export const RPC_SURFACES = {
     target: "RoundDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps"],
+    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized"],
   },
   endpointRoot: {
     callee: "gateway",
@@ -187,6 +187,14 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // gray-console of a release before `requestReverify` throws, and gray-jobs logs a warning without failing queue acks
   // or snapshot rebuilds.
   "consoleBackground.requestReverify": "jobs/test/workerd/auto-reverify.test.ts > a gray-console of a release before requestReverify: warns without failing queue acks or routeFailureSignal",
+  // gray-console records a post-mint card chargeback clawback debit on AccountDO: a gray-credit-api of a release
+  // before `recordChargebackDebit` throws, and the dispute webhook still commits card_order_disputes +
+  // workspace_card_controls suspension and alerts without failing or losing the dispute notice.
+  "accountRoot.recordChargebackDebit": "console/test/workerd/card-orders.test.ts > a root of a release before recordChargebackDebit: dispute is recorded and workspace suspended without failing webhook",
+  // An operator's recovery or refund of a reverted card mint (gray-console POST /api/v1/ops/card-orders/{id}/resolve)
+  // verifies finalized revert proof on chain through jobs' `chain` object first: a gray-jobs of a release before
+  // `verifyCardMintRevertFinalized` throws, and the console answers 503 card_revert_proof_unavailable and changes nothing.
+  "round.verifyCardMintRevertFinalized": "console/test/workerd/card-orders-disputes.test.ts > a gray-jobs of a release before verifyCardMintRevertFinalized: 503 card_revert_proof_unavailable, nothing written",
 };
 
 /** Each call taken off a list since the previous release's lists, as `<surface>.<call>`: why no release that runs calls it. */

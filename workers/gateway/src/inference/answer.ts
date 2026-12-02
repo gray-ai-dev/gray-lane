@@ -15,6 +15,7 @@ import { AFTER_CLIENT_LEFT_MS, ClientStream, platformTimers } from "../client.ts
 import { countedFailure } from "../dispatcher.ts";
 import { type FragmentUse, PASS_THROUGH, type StreamInspector } from "../gate.ts";
 import { geminiImages } from "../image-usage.ts";
+import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { laneFaultCode, peerEndVerdict } from "../lane/stack.ts";
 import type { ParsedRequest } from "../parse.ts";
@@ -132,6 +133,16 @@ export function streamFailure(run: AnswerRun, a: Answering, attempt: Attempt, fa
  * next model the customer listed may replace (`errorResponse`).
  */
 export function fail(run: AnswerRun, error: ApiError, reason: string, attempt: Attempt | null, received: number, failed = false, handedOn = false): Sent {
+  if (run.lane !== null && !run.admitting.bridgePreWarned) {
+    if (
+      warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.admitting.bridgePreExtraMs, run.admitting.admission, {
+        acquireMs: run.admitting.bridgeAcquireMs,
+        pickMs: run.admitting.bridgePickMs,
+      })
+    ) {
+      run.admitting.bridgePreWarned = true;
+    }
+  }
   const left = reason === "client_left" || reason === "client_left_unread" || reason === "client_read_timeout";
   if (left) run.answer.leftBeforeFinal = true;
   releaseHold(run, { reason, detail: left ? leftDetail(run, attempt, received) : { code: error.code, endpoint: attempt?.route.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null } });

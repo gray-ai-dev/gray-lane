@@ -181,7 +181,7 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
   const url = new URL(request.url);
   // Query credentials leak through URL logs (`preflight`): refuse before store-availability 404.
   if (hasQueryCredentials(url)) throw new ApiError(400, "query_credentials_unsupported");
-  const io = videoJobIo(deps, deps.lane);
+  const io = videoJobIo(deps, deps.lane, deps.accounts, (work) => o.ctx.waitUntil(work));
   if (io === null) throw new ApiError(404, "unsupported_protocol");
 
   // 1. Canonical customer edge authentication (query creds, presented key, snapshot, keyRefusal,
@@ -198,8 +198,10 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
     clock,
     stalePolicy: { kind: "root_verified", keyRevoked: deps.keyRevoked, timeoutMs: cfg.internalCallTimeoutMs, event: "video_key_check_failed" },
     lane: true,
+    signal: request.signal,
   });
   if (auth.kind === "refused") throw auth.error;
+  if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
   let variant: string | null = null;
   if (route.kind === "content") {
     for (const [name, value] of url.searchParams) if (name === "variant") variant = value;
@@ -208,10 +210,12 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
   const { key, snapshot, tokenHash: owner } = auth;
   let job: LaneVideoJob | null;
   try {
-    job = await io.store.get(route.id);
+    job = await io.store.get(route.id, undefined, request.signal);
   } catch {
+    if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
     throw storeUnavailable();
   }
+  if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
   if (job === null || !videoJobVisible(job, key)) throw notFound();
 
   // 2. The key's minute and live revocation at its account shard (fail-closed before reaching upstream).
@@ -229,6 +233,7 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
     ...(deps.admissionTimers === undefined ? {} : { timers: deps.admissionTimers }),
     lane: true,
   });
+  if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
   if (over !== null) throw over;
   return route.kind === "get" ? retrieve(io, run, snapshot, job, owner, request.headers) : content(o, io, run, snapshot, job, owner, variant);
 }

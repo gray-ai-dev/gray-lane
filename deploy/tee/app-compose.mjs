@@ -358,12 +358,12 @@ export const ACME_STATE_DIR = "/certs";
 export const RELEASE_KEY_ENVS = Object.freeze(["LANE_RELEASE_PUBLIC_KEY", "LANE_RELEASE_FRESHNESS_PUBLIC_KEY"]);
 /**
  * docs/design/lane-provider-routes.md §4, default layout only: egress serves the endpoint routes (`-routes`) with the
- * deployment's own zone denied to every row (`-route-deny-suffix usefallback.com`, @gray/snapshot's
+ * deployment's own zones denied to every row (`-route-deny-suffix usefallback.com,gray.ai`, @gray/snapshot's
  * ENTRY_ROUTE_DENY_SUFFIXES, which the lane's view applies before it pushes a row). Each spelled so, once.
  */
 export const ROUTES_FLAG = "-routes";
 export const ROUTE_DENY_SUFFIX_FLAG = "-route-deny-suffix";
-export const ROUTE_DENY_SUFFIX = "usefallback.com";
+export const ROUTE_DENY_SUFFIX = "usefallback.com,gray.ai";
 /**
  * docs/design/standard-media-at-entry.md §2.3, default layout only: the /route/ kind's own body bound, spelled so,
  * once, with its value as the next argument. The entry forwards a held form whole through /route/, so the bound is at

@@ -1,4 +1,4 @@
-import type { GatewayConfig } from "@gray/config";
+import { consoleOriginList, type GatewayConfig } from "@gray/config";
 import { publicOrigins, type Origins } from "@gray/errors";
 
 /**
@@ -61,5 +61,6 @@ function internalV6(address: string): boolean {
  * one-origin setup that row describes.
  */
 export function originsOf(cfg: Pick<GatewayConfig, "consoleOrigin" | "clientContentOrigin">, url: URL): Origins {
-  return publicOrigins(cfg.consoleOrigin === "" ? url.origin : cfg.consoleOrigin, cfg.clientContentOrigin === "" ? url.origin : cfg.clientContentOrigin);
+  const primaryConsole = consoleOriginList(cfg.consoleOrigin)[0] ?? url.origin;
+  return publicOrigins(primaryConsole, cfg.clientContentOrigin === "" ? url.origin : cfg.clientContentOrigin);
 }

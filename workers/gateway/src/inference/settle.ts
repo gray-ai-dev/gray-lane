@@ -8,7 +8,7 @@ import { type MediaRates as HoldMediaRates, tokenRates } from "@gray/holds";
 import { type Json, toJsonString } from "@gray/json";
 import { accrualId, evidenceHash } from "@gray/ledger-keys";
 import { type Protocol, type Settlement, HOSTED_TOOL_NAMES, UNFINISHED_EMPTY, attachHostedToolCallsToRawUsage, reasoningTokens, resolveAppliedServiceTier, tokenSides, type ResponseBillingMeta } from "@gray/protocol";
-import { logWithheld, resolveWithheld, withheldBilling, type WithheldEnd } from "../withheld.ts";
+import { logWithheld, resolveWithheld, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
 import { evidenceFor, generationMediaEvidence, judgeEvidence } from "../evidence.ts";
 import { type FinishError, chargedUsageNote, deliveredFree, finishCode, freeDeliveryCode, freeReasonOf, imageUnsplitAlert, priced, usageCounters as countersOfUsage } from "../image-usage.ts";
 import { chargeSidesMismatch, customerTextRates, effectiveSupplierQuote, generationPriceOf, pricesModalities, quoteLongContextThreshold, quoteTextRates, recordedSides, safeAmount, toolChargeOf, toolPricesOf, usageCost, usageCostParts, type TokenSides } from "../money.ts";
@@ -539,7 +539,7 @@ export function withhold(run: SettleRun, input: SettleInput, attempt: number): v
   run.settlement.finalizeInDoubt = true;
   run.settlement.billing = "unsettled";
   const release = { reason: "billing_finalize_failed:unavailable", detail: releaseDetail(run, { code: "billing_finalize_failed", attempt }) };
-  run.settlement.withheld = resolveWithheld(run.io.accounts, input, release, timing(run)).then((end) => withheldEnded(run, end, input.token.shard));
+  run.settlement.withheld = resolveWithheld(run.io.accounts, input, release, withheldTiming(timing(run))).then((end) => withheldEnded(run, end, input.token.shard));
   run.ctx.waitUntil(run.settlement.withheld);
 }
 

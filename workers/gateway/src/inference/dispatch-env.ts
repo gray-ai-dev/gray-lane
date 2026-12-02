@@ -71,6 +71,7 @@ export async function acquire(run: DispatchEnvRun, route: Route, requestKey: str
   // The attempt's rank key (`rank_key`, of the request's stream): a failure rest covering it refuses a first call
   // to it at the shard, an answer at it ends the rests on it, and a failure of it rests it (`restRoute`).
   const restKey = await rankKey(route.record, rankRegion(run, route.record), run.facts.stream === true);
+  const acquireStart = clock();
   const acquired = await acquirePermit({
     locate: run.io.endpoints,
     counts: run.deps.endpointCounts,
@@ -90,12 +91,16 @@ export async function acquire(run: DispatchEnvRun, route: Route, requestKey: str
     ...(options.shard === undefined ? {} : { shard: options.shard }),
     ...(options.awaitLease === true ? { awaitLease: true } : {}),
     restKey,
+    stream: run.facts.stream === true,
     // The request's snapshot: a shard holding no permits checks a view it would refuse on when this is newer than its last check.
     ...(run.routing.snapshot === null ? {} : { snapshotVersion: run.routing.snapshot.version }),
     // The rests an answer at this isolate ended there, which the shard may not have heard of yet: the request is not
     // refused for them (rests.ts `ShardRests.endedFor`).
     ...(run.deps.shardRests === undefined ? {} : { ended: run.deps.shardRests.endedFor(route.record.capacityKey, clock()) }),
   });
+  if (run.lane !== null && run.log.attempts.length === 0) {
+    run.admitting.bridgeAcquireMs += Math.max(0, clock() - acquireStart);
+  }
   if (acquired.ok) run.admitting.permitRests.set(permitKey(acquired.permit), { key: restKey, rests: acquired.rests ?? [] });
   // What the shard's view holds at the route, which ranking reads (`shardRestView`), under the request's snapshot; a
   // shard that did not answer said nothing.
@@ -366,8 +371,10 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     // The second opinion's gate is the endpoint shard's, checked when the repeat reserves its place.
     secondOpinion: () => true,
     retryTicket: async (target, choice, waitMs, cost) => {
-      // A repeat's place is asked for within the pre phase, as its permit is (`acquire`): none left, no repeat.
-      const reserveWait = run.budget.preWait(Math.max(1, Math.min(cfg.endpointAcquireWaitMs, answerDeadline - clock())));
+      // A repeat's place is asked for within the pre phase on the main gateway; on the confidential lane it gets its
+      // own ENDPOINT_ACQUIRE_WAIT_MS bound within the answer deadline, matching `acquire` above.
+      const reserveCap = Math.max(1, Math.min(cfg.endpointAcquireWaitMs, answerDeadline - clock()));
+      const reserveWait = run.lane !== null ? reserveCap : run.budget.preWait(reserveCap);
       if (reserveWait === 0) return { ok: false, stop: stopOfSkip(skipLabel("unanswered")) };
       const attempt = run.admitting.permitAttempts++;
       const shard = await shardFor(run.deps.endpointCounts, target.record.capacityKey, run.deps.region, requestKey, attempt);
@@ -389,6 +396,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         timers: run.deps.permitTimers,
         // The repeat's circuit is its rank key's, as its permit's is (`acquire`): a key in recovery takes no repeat.
         restKey: await rankKey(target.record, rankRegion(run, target.record), run.facts.stream === true),
+        stream: run.facts.stream === true,
       });
       if (!reserved.ok) {
         // The key's circuit refused the repeat before its wait, where the server's `rank_repeats` leaves the route out.

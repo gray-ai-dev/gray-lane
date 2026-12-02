@@ -194,7 +194,13 @@ export function peerReportsStream(peer: LanePeerCall, clientStream: boolean): bo
  * end with a head that is not 200 is not one the backend writes (its head is 200 once bytes are released): Gray's 502.
  */
 export function peerEndedOutcome(end: PeerEndDto, head: PeerHeadDto, body: Uint8Array): PeerOutcome {
-  if (end.outcome === "not_dialed") return { kind: "not_dialed", code: end.code ?? "peer_invalid" };
+  if (end.outcome === "not_dialed") {
+    return {
+      kind: "not_dialed",
+      code: end.code ?? "peer_invalid",
+      ...(end.decline_retry_after_ms === undefined ? {} : { declineRetryAfterMs: Number(end.decline_retry_after_ms) }),
+    };
+  }
   // The stack VM's attempt whose error it released is `served_attempt`; its group in the inner receipt lists what the
   // relay's software changed (S26). A stack VM that sends no receipt, or one before `relay_stack.changed`, changed nothing.
   if (end.outcome === "vendor_error") {

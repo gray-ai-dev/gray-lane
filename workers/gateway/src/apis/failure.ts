@@ -5,6 +5,7 @@
 import { UNROUTED } from "@gray/account";
 import { accountRefused, ApiError, retryAfterSeconds, upstreamUnavailable, type Outcome as RetryOutcome, type Stop } from "@gray/errors";
 import { Dispatcher, noRouteRetryAfter, type AttemptEnd } from "../dispatcher.ts";
+import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import type { Attempt, ApiRunCore } from "./state.ts";
 import { permitKey } from "./pure.ts";
 import { errorResponse, told, leftDetail, noteFollowed } from "./io.ts";
@@ -63,6 +64,16 @@ export function failAttempt(run: ApiRunCore, d: Dispatcher, attempt: Attempt, ou
  * key is spent (`told`).
  */
 export function fail(run: ApiRunCore, error: ApiError, reason: string, attempt: Attempt | null, received: number): Response {
+  if (!run.bridgePreWarned) {
+    if (
+      warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.bridgePreExtraMs, run.admission, {
+        acquireMs: run.bridgeAcquireMs,
+        pickMs: 0,
+      })
+    ) {
+      run.bridgePreWarned = true;
+    }
+  }
   const left = reason === "client_left" || reason === "client_read_timeout";
   if (left) run.leftBeforeFinal = true;
   releaseHold(run, reason, left ? leftDetail(run, attempt, received) : { code: error.code, endpoint: attempt?.candidate.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null });

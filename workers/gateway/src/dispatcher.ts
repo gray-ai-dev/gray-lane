@@ -11,7 +11,6 @@ import {
   type Stop,
   NO_IMAGE,
   accountRefused,
-  allThrottled,
   bareOutcome,
   classCost,
   classDisposition,
@@ -434,8 +433,9 @@ export class Tried {
   followedWork = false;
   /** A failure so far may have done work upstream. */
   possibleWork = false;
-  /** The class of every failure so far, and the least delay a rate limit stated. */
+  /** The class of every failure so far, whether each was vendor-throttled or pacing-declined, and the least delay stated. */
   readonly classes: Class[] = [];
+  readonly throttled: boolean[] = [];
   leastRetryAfterMs: number | undefined = undefined;
   /** Routes whose upstream drew no image for the request and said to send it again. */
   readonly noImage = new Set<string>();
@@ -1510,9 +1510,16 @@ export class Dispatcher {
        * (docs/relay-integration-standard.en.md rule 1): its software does not take it, which is no failure of its route.
        */
       readonly declined?: boolean;
+      /**
+       * Relative wait (ms >= 1) from egress when a `relay_declined` attempt was caused by pacing or rate-limit cooling:
+       * releases the permit as `relay_pacing_declined` (excluded from `decline-rest`) and lets `lastError()` return 429
+       * with the minimum `Retry-After` when every failed attempt was vendor-throttled or pacing-declined.
+       */
+      readonly pacingRetryAfterMs?: number;
     },
   ): AttemptEnd {
     const cls = outcome.class;
+    const pacing = o.declined === true && o.pacingRetryAfterMs !== undefined;
     const tried = this.tried;
     const disposition = outcome.restoredTooLarge ? "request" : classDisposition(cls, outcome.status, outcome.serverCode);
     // A relay that checks the tool-call ids fails the request whoever serves it: such a failure is not held against the route.
@@ -1537,13 +1544,15 @@ export class Dispatcher {
     const refusedAgain = this.gated && this.refused;
     this.gated = false;
     tried.classes.push(cls);
+    tried.throttled.push(cls === "throttled" || pacing);
     if (o.unsent !== true) tried.possibleWork ||= possibleWork(outcome);
     tried.lastSkip = null;
     tried.lastSkipPool = null;
     tried.circuitPassed = false;
     this.stalled.clear();
     this.stall = null;
-    if (cls === "throttled" && outcome.retryAfterMs !== undefined) tried.leastRetryAfterMs = tried.leastRetryAfterMs === undefined ? outcome.retryAfterMs : Math.min(tried.leastRetryAfterMs, outcome.retryAfterMs);
+    const retryAfter = cls === "throttled" ? outcome.retryAfterMs : pacing ? o.pacingRetryAfterMs : undefined;
+    if (retryAfter !== undefined) tried.leastRetryAfterMs = tried.leastRetryAfterMs === undefined ? retryAfter : Math.min(tried.leastRetryAfterMs, retryAfter);
     let end: AttemptEnd;
     if (o.unsent === true) {
       // Gray's own wait, not the route's: neither its breaker nor its capacity counts it, and a probe's lease goes back as never sent.
@@ -1551,7 +1560,8 @@ export class Dispatcher {
     } else if (o.declined === true) {
       // The relay's own choice not to serve the request, before any vendor call: neither its breaker, its recovery nor its
       // ranking counts it (no sample, neither a success nor a failure), and the next route goes as after a connection failure.
-      end = { outcome: { kind: "not_counted", reason: "relay_declined" } };
+      // Pacing/rate-limit declines release as `relay_pacing_declined` so they never trip `decline-rest`.
+      end = { outcome: { kind: "not_counted", reason: pacing ? "relay_pacing_declined" : "relay_declined" } };
     } else if (unvouched) {
       end = { outcome: { kind: "not_counted", reason: "unvouched_tool_ids" } };
     } else if (outcome.restoredTooLarge) {
@@ -1629,12 +1639,18 @@ export class Dispatcher {
    * the provider did not draw, without a stated delay, waits what Gray's own repeat would have waited first
    * (RETRY_BACKOFF_MS, rounded up to seconds). Null when no attempt failed.
    */
+  /** True when at least one failure occurred (before trailing account blocks) and every failure was vendor-throttled or pacing-declined. */
+  allFailuresThrottled(): boolean {
+    const before = this.failedBeforeBlock;
+    const throttled = before === null ? this.tried.throttled : this.tried.throttled.slice(0, before.counted);
+    return throttled.length > 0 && throttled.every(Boolean);
+  }
+
   lastError(sendableElsewhere: () => boolean = () => this.sendableElsewhere()): ApiError | null {
     if (this.last === null) return null;
     const before = this.failedBeforeBlock;
     const { outcome, error } = before ?? this.last;
-    const classes = before === null ? this.tried.classes : this.tried.classes.slice(0, before.counted);
-    let told = allThrottled(classes) ? rateLimited(this.tried.leastRetryAfterMs) : error;
+    let told = this.allFailuresThrottled() ? rateLimited(this.tried.leastRetryAfterMs) : error;
     if (outcome.shouldRetry === false && !sendableElsewhere()) told = told.noRetry();
     if (outcome.class === "no_image" && outcome.retryAfterMs === undefined) told = told.withRetryAfter(retryAfterSeconds(this.plan.retry.backoffMs));
     return told;

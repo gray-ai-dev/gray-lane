@@ -1,4 +1,5 @@
-import { releaseWithRetry, settleWithRetry, type RetryTiming, type ScalarRecord, type SettleInput, type ShardLocator } from "@gray/account";
+import { releaseWithRetry, settleWithRetry, type ReleaseResult, type RetryTiming, type ScalarRecord, type SettleInput, type ShardLocator } from "@gray/account";
+import { withheldTiming } from "../withheld.ts";
 import type { GatewayConfig } from "@gray/config";
 import { readVideoObject, type VideoObject } from "@gray/lane";
 import { passedClientHeaders, videoJobClosed, type LaneVideoJob, type LaneVideoJobChange, type VideoBillingReason, type VideoJobFailure, type VideoLeaseAction } from "@gray/lane-wire";
@@ -64,6 +65,8 @@ export interface VideoJobIo {
   readonly credentials: LaneEndpointCredentials;
   readonly fetchFor: (route: Pick<RouteRecord, "endpointId" | "baseUrl">) => (input: string, init: RequestInit) => Promise<Response>;
   readonly log: (line: Record<string, unknown>) => void;
+  /** Request `waitUntil` hook for handing off slow foreground hold releases to background `withheldTiming` retries. */
+  readonly background?: (work: Promise<unknown>) => void;
 }
 
 /** A log line of the job logic, at its own level. It carries Gray's job id, closed words and counts, never content. */
@@ -83,6 +86,7 @@ export function videoJobIo(
   deps: Pick<GatewayDeps, "cfg" | "clock" | "accounts"> & Partial<Pick<GatewayDeps, "admissionTimers" | "waitTimers">>,
   lane: Pick<LaneDeps, "videos" | "endpointCredentials" | "endpointFetch">,
   accounts: ShardLocator = deps.accounts,
+  background?: (work: Promise<unknown>) => void,
 ): VideoJobIo | null {
   if (lane.videos === undefined || lane.endpointCredentials === undefined || lane.endpointFetch === undefined) return null;
   return {
@@ -101,6 +105,7 @@ export function videoJobIo(
     credentials: lane.endpointCredentials,
     fetchFor: lane.endpointFetch,
     log: videoLog,
+    ...(background === undefined ? {} : { background }),
   };
 }
 
@@ -349,7 +354,7 @@ function leasedElsewhere(io: VideoJobIo, job: LaneVideoJob, nowMs: number): bool
  * last update took it). The settlement's input comes from the record alone, so every replica that takes it over sends
  * the shard the same charge.
  */
-async function finishSettling(io: VideoJobIo, job: LaneVideoJob, held: boolean): Promise<LaneVideoJob> {
+async function finishSettling(io: VideoJobIo, job: LaneVideoJob, held: boolean, background: boolean): Promise<LaneVideoJob> {
   let current = job;
   if (!held) {
     if (leasedElsewhere(io, current, io.clock())) return current;
@@ -362,7 +367,7 @@ async function finishSettling(io: VideoJobIo, job: LaneVideoJob, held: boolean):
   const settlement = videoSettlement(current, seconds);
   if (!settlement.ok) {
     io.log({ level: "alert", event: "video_settlement_rejected", job: current.id, seconds, code: settlement.why });
-    return releaseHold(io, current, "video_settlement_rejected", "settlement_rejected", "released");
+    return releaseHold(io, current, "video_settlement_rejected", "settlement_rejected", "released", background);
   }
   const settled = await settleWithRetry(io.accounts, settlement.input, io.timing);
   if (settled.ok) {
@@ -376,16 +381,17 @@ async function finishSettling(io: VideoJobIo, job: LaneVideoJob, held: boolean):
     return current;
   }
   io.log({ level: "alert", event: "video_settlement_rejected", job: current.id, seconds, code: settled.code });
-  return releaseHold(io, current, "video_settlement_rejected", "settlement_rejected", "released");
+  return releaseHold(io, current, "video_settlement_rejected", "settlement_rejected", "released", background);
 }
 
-/**
- * Releases the job's hold at its shard with `reason` and writes how the hold stands: `billing` when this call or an
- * earlier one of this job released it, `external` when the shard says it ended otherwise (it lapsed, or was decided
- * elsewhere). A shard that does not answer leaves the record as it is, for the next reader.
- */
-async function releaseHold(io: VideoJobIo, job: LaneVideoJob, reason: string, written: Extract<VideoBillingReason, "video_failed" | "video_expired" | "invalid_usage" | "settlement_rejected" | "usage_missing">, billing: "released" | "free"): Promise<LaneVideoJob> {
-  const released = await releaseWithRetry(io.accounts, { token: job.hold, reason, detail: releaseDetail(job, written) }, io.timing);
+async function finalizeVideoRelease(
+  io: VideoJobIo,
+  job: LaneVideoJob,
+  reason: string,
+  written: Extract<VideoBillingReason, "video_failed" | "video_expired" | "invalid_usage" | "settlement_rejected" | "usage_missing">,
+  billing: "released" | "free",
+  released: ReleaseResult,
+): Promise<LaneVideoJob> {
   if (!released.ok && released.code === "unavailable") {
     io.log({ level: "warn", event: "lane_video_release_unanswered", job: job.id });
     return job;
@@ -414,12 +420,50 @@ async function releaseHold(io: VideoJobIo, job: LaneVideoJob, reason: string, wr
 }
 
 /**
+ * Releases the job's hold at its shard with `reason` and writes how the hold stands: `billing` when this call or an
+ * earlier one of this job released it, `external` when the shard says it ended otherwise (it lapsed, or was decided
+ * elsewhere). Background maintenance (`background = true`) uses `withheldTiming`; foreground reads keep `io.timing`
+ * in the foreground and hand any remaining `withheldTiming` retries and store update to `io.background` so a client
+ * never waits 15 s on release retries.
+ */
+async function releaseHold(
+  io: VideoJobIo,
+  job: LaneVideoJob,
+  reason: string,
+  written: Extract<VideoBillingReason, "video_failed" | "video_expired" | "invalid_usage" | "settlement_rejected" | "usage_missing">,
+  billing: "released" | "free",
+  background: boolean,
+): Promise<LaneVideoJob> {
+  const input = { token: job.hold, reason, detail: releaseDetail(job, written) };
+  if (background) {
+    const released = await releaseWithRetry(io.accounts, input, withheldTiming(io.timing));
+    return finalizeVideoRelease(io, job, reason, written, billing, released);
+  }
+  const clock = io.timing.clock ?? io.clock;
+  const startedAt = clock();
+  const released = await releaseWithRetry(io.accounts, input, io.timing);
+  if (!released.ok && released.code === "unavailable" && io.background !== undefined) {
+    const bg = withheldTiming(io.timing);
+    const leftMs = bg.budgetMs - Math.max(0, clock() - startedAt);
+    if (leftMs > 0) {
+      io.background(
+        releaseWithRetry(io.accounts, input, { ...bg, budgetMs: leftMs })
+          .then((later) => finalizeVideoRelease(io, job, reason, written, billing, later))
+          .catch(() => {}),
+      );
+      return job;
+    }
+  }
+  return finalizeVideoRelease(io, job, reason, written, billing, released);
+}
+
+/**
  * Decides the hold of `job` by `verdict`, under the job's lease, and answers the record as it stands afterwards. A
  * record another replica moved meanwhile, or holds the lease of, is left to that replica: its answer is the record as
  * the store gave it.
  */
-export async function concludeVideoJob(io: VideoJobIo, job: LaneVideoJob, verdict: VideoVerdict): Promise<LaneVideoJob> {
-  if (job.billing !== "pending") return job.billing === "settling" ? finishSettling(io, job, false) : job;
+export async function concludeVideoJob(io: VideoJobIo, job: LaneVideoJob, verdict: VideoVerdict, background = false): Promise<LaneVideoJob> {
+  if (job.billing !== "pending") return job.billing === "settling" ? finishSettling(io, job, false, background) : job;
   const nowMs = io.clock();
   if (leasedElsewhere(io, job, nowMs)) return job;
   if (verdict.kind === "charge") {
@@ -428,17 +472,17 @@ export async function concludeVideoJob(io: VideoJobIo, job: LaneVideoJob, verdic
       io.log({ level: "alert", event: "video_settlement_rejected", job: job.id, seconds: verdict.seconds, code: settlement.why });
       const noted = await update(io, job, "take", { ...(job.state === "completed" ? {} : { state: "completed" as const }), polledAtMs: nowMs }, null);
       if (noted === null || !noted.moved) return noted?.job ?? job;
-      return releaseHold(io, noted.job, "video_settlement_rejected", "settlement_rejected", "released");
+      return releaseHold(io, noted.job, "video_settlement_rejected", "settlement_rejected", "released", background);
     }
     const fixed = await update(io, job, "take", { ...(job.state === "completed" ? {} : { state: "completed" as const }), billing: "settling", secondsBilled: verdict.seconds, polledAtMs: nowMs }, null);
     if (fixed === null || !fixed.moved) return fixed?.job ?? job;
-    return finishSettling(io, fixed.job, true);
+    return finishSettling(io, fixed.job, true, background);
   }
   const state = verdict.kind === "free" ? "completed" : verdict.state;
   const failure = verdict.kind === "release" && verdict.state === "failed" ? verdict.failure : null;
   const noted = await update(io, job, "take", { ...(job.state === state ? {} : { state }), ...(failure !== null && job.failure === null ? { failure } : {}), polledAtMs: nowMs }, null);
   if (noted === null || !noted.moved) return noted?.job ?? job;
-  return verdict.kind === "free" ? releaseHold(io, noted.job, "usage_missing", "usage_missing", "free") : releaseHold(io, noted.job, verdict.reason, verdict.reason, "released");
+  return verdict.kind === "free" ? releaseHold(io, noted.job, "usage_missing", "usage_missing", "free", background) : releaseHold(io, noted.job, verdict.reason, verdict.reason, "released", background);
 }
 
 /**
@@ -449,10 +493,10 @@ export async function concludeVideoJob(io: VideoJobIo, job: LaneVideoJob, verdic
  */
 export async function advanceVideoJob(io: VideoJobIo, job: LaneVideoJob, observed: VideoObserved, background: boolean): Promise<LaneVideoJob> {
   if (videoJobClosed(job)) return job;
-  if (job.billing === "settling") return finishSettling(io, job, false);
+  if (job.billing === "settling") return finishSettling(io, job, false, background);
   const nowMs = io.clock();
   const step = videoStep(io.cfg, job, observed, nowMs);
-  if ("verdict" in step) return concludeVideoJob(io, job, step.verdict);
+  if ("verdict" in step) return concludeVideoJob(io, job, step.verdict, background);
   const next = nowMs + io.cfg.videoPollIntervalMs;
   if (background) {
     // The lease the due index gave goes back with the next poll's time, whether or not the poll said anything.

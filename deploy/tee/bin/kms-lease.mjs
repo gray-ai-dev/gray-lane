@@ -53,10 +53,11 @@ import { setTimeout as sleepFor } from "node:timers/promises";
 import { connect as tlsConnect } from "node:tls";
 
 /**
- * H9: one re-check every 10 minutes. dstack's Base KMS defaults to reading the contract at finalized blocks
- * (`ETH_BLOCK_TAG=finalized`, typically ~15-20 min after a transaction, though the KMS operator may configure another
- * tag), so a guardian pause takes effect after that lag plus at most one re-check interval (~20-30 min), or at the
- * 1-hour lease end from the last allowed check if the KMS is unreachable (docs/design/relay-no-always-on-host.md §3.6).
+ * H9: one re-check every 10 minutes. Phala's Base KMS reads the contract at finalized blocks
+ * (`ETH_BLOCK_TAG=finalized`, `finality_eta_seconds` 1235, about 20.6 min after a transaction, though another KMS
+ * operator may configure a different tag), so a guardian pause takes effect after that lag plus at most one re-check
+ * interval (about 21–31 min), or at the 1-hour lease end from the last allowed check if the KMS is unreachable
+ * (docs/design/relay-no-always-on-host.md §3.6).
  */
 export const KMS_RECHECK_MS = 10 * 60_000;
 /**
@@ -115,7 +116,8 @@ export function stripUrlPaths(text) {
         const url = new URL(candidate);
         return `${url.protocol}//${url.host}${trailing}`;
       } catch {
-        return raw;
+        const fallback = /^(https?):\/\/(?:[^\s"'\\<>()[\]{},;/?#]+@)?(\[[0-9a-fA-F:.]+\]|[^\s"'\\<>()[\]{},;/?#:@]+)/i.exec(candidate);
+        return fallback ? `${fallback[1].toLowerCase()}://${fallback[2]}${trailing}` : "";
       }
     },
   );

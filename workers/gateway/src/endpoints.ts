@@ -246,6 +246,8 @@ export async function acquirePermit(o: {
   readonly snapshotVersion?: number;
   /** Rests an answer at this isolate ended that the shard may not have heard of yet (@gray/endpoint `AcquireInput.ended`). */
   readonly ended?: readonly { readonly scopeId: string; readonly sentMs: number }[];
+  /** Whether the request streams (`false` -> `"buffered"`, `true` or omitted -> `"stream"`), for per-mode decline-rest. */
+  readonly stream?: boolean;
 }): Promise<Acquired> {
   const shard = o.shard ?? (await shardFor(o.counts, o.endpointId, o.region, o.requestKey, o.attempt));
   // A second object may be in another region (`otherShard`): its identity is its own region's.
@@ -271,6 +273,7 @@ export async function acquirePermit(o: {
     ...(o.restKey === undefined ? {} : { restKey: o.restKey }),
     ...(o.snapshotVersion === undefined ? {} : { snapshotVersion: o.snapshotVersion }),
     ...(o.ended === undefined || o.ended.length === 0 ? {} : { ended: o.ended }),
+    ...(o.stream === undefined ? {} : { stream: o.stream }),
   };
   const call = o.locate(shard.name, region).acquire(input);
   const result = await within(call, o.waitMs, o.timers);
@@ -318,6 +321,8 @@ export async function reserveRetry(o: {
   readonly timers?: StreamTimers;
   /** The repeat's rank key (rests.ts `rankKey`), whose circuit judges it; absent: the route's mode-less circuit (`ROUTE_CIRCUIT`). */
   readonly restKey?: string;
+  /** Whether the request streams (`false` -> `"buffered"`, `true` or omitted -> `"stream"`), for per-mode decline-rest. */
+  readonly stream?: boolean;
 }): Promise<Reserved> {
   const region = o.shard.region ?? o.region;
   const call = o.locate(o.shard.name, region).reserveRetry({
@@ -331,6 +336,7 @@ export async function reserveRetry(o: {
     holdMs: Math.max(1, Math.round(o.holdMs)),
     gate: o.gate,
     ...(o.restKey === undefined ? {} : { restKey: o.restKey }),
+    ...(o.stream === undefined ? {} : { stream: o.stream }),
   });
   const result = await within(call, o.waitMs, o.timers);
   if (result === "timeout" || "failed" in result) return { ok: false, reason: "unanswered" };
@@ -429,9 +435,9 @@ export function objectReset(error: unknown): boolean {
  * operator served is one failure of its route (the server's `refusal_served_later`). Best effort, in the
  * background: a lost note leaves the refusal uncounted, as before the failover served.
  */
-export async function notePermit(locate: EndpointLocator, region: LocationHint, permit: PermitToken, outcome: Outcome, repeat: boolean, measure?: OutcomeMeasure): Promise<void> {
+export async function notePermit(locate: EndpointLocator, region: LocationHint, permit: PermitToken, outcome: Outcome, repeat: boolean, measure?: OutcomeMeasure, stream?: boolean): Promise<void> {
   try {
-    await bounded(locate(permit.shard, permitRegion(permit, region)).note({ permit, outcome, repeat, ...(measure === undefined ? {} : { measure }) }));
+    await bounded(locate(permit.shard, permitRegion(permit, region)).note({ permit, outcome, repeat, ...(measure === undefined ? {} : { measure }), ...(stream === undefined ? {} : { stream }) }));
   } catch {
     // The refusal stays uncounted.
   }

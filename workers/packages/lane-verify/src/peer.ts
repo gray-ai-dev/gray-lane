@@ -20,7 +20,7 @@
  */
 import { lowerHexBytes } from "@gray/attest";
 import type { Json } from "@gray/json";
-import { verifyAttestation, type AttestationVerification, type QuoteVerifier, type VerifyCheck } from "./attestation.ts";
+import { readUnverifiedBootClaims, verifyAttestation, type AttestationVerification, type QuoteVerifier, type VerifyCheck } from "./attestation.ts";
 import { osImageProvenance, readReleaseListText, releaseListAt } from "./release-list.ts";
 
 /** Which compose a peer runs: `deploy/tee/compose.yaml` (an entry) or `compose.stack.yaml` (a stack VM). */
@@ -126,21 +126,41 @@ export async function verifyPeerAttestation(report: Json, options: VerifyPeerAtt
   });
   checks.push(...verification.checks);
 
-  const release = list.releases.find((entry) => entry.compose_hash === verification.composeHash) ?? null;
-  const facts = verification.stackBoot?.ok === true ? verification.stackBoot.facts : null;
+  const unverified = verification.collateralUnreachable ? await readUnverifiedBootClaims(report) : null;
+  const composeHash = verification.collateralUnreachable ? (unverified?.composeHash ?? null) : verification.composeHash;
+  const release = composeHash === null ? null : (list.releases.find((entry) => entry.compose_hash === composeHash) ?? null);
+  const stackBoot = verification.collateralUnreachable ? (unverified?.stackBoot ?? null) : verification.stackBoot;
+  const facts = stackBoot?.ok === true ? stackBoot.facts : null;
+  const extraStart = checks.length;
   if (release === null) {
     checks.push(fail("layout", "not checked: the measured compose hash is not a release of this list"));
   } else if (options.layout === "stack") {
     if (release.stack === null) checks.push(fail("layout", `release ${release.compose_hash} is not a stack release (no stack member)`));
-    else if (facts !== null && facts.phase === "empty_slot" && options.allowEmptySlot === true) checks.push(pass("layout", `stack release ${release.compose_hash}, empty slot of deployment ${facts.identity.relayId}`));
-    else if (facts === null || facts.phase !== "sealed") checks.push(fail("layout", "the boot measured no sealed deployment identity"));
-    else checks.push(pass("layout", `stack release ${release.compose_hash}, sealed boot of deployment ${facts.identity.relayId}`));
+    else if (facts !== null && facts.phase === "empty_slot" && options.allowEmptySlot === true) {
+      checks.push(
+        verification.collateralUnreachable
+          ? skip("layout", "not quote-bound: Intel DCAP collateral was unreachable")
+          : pass("layout", `stack release ${release.compose_hash}, empty slot of deployment ${facts.identity.relayId}`),
+      );
+    } else if (facts === null || facts.phase !== "sealed") {
+      checks.push(fail("layout", "the boot measured no sealed deployment identity"));
+    } else {
+      checks.push(
+        verification.collateralUnreachable
+          ? skip("layout", "not quote-bound: Intel DCAP collateral was unreachable")
+          : pass("layout", `stack release ${release.compose_hash}, sealed boot of deployment ${facts.identity.relayId}`),
+      );
+    }
   } else if (release.stack !== null) {
     checks.push(fail("layout", `release ${release.compose_hash} is a stack release, not a default-layout one`));
-  } else if (verification.stackBoot === null || !verification.stackBoot.ok || facts !== null) {
+  } else if (stackBoot === null || !stackBoot.ok || facts !== null) {
     checks.push(fail("layout", "the boot is not a default-layout boot: it measured deployment events"));
   } else {
-    checks.push(pass("layout", `default release ${release.compose_hash}`));
+    checks.push(
+      verification.collateralUnreachable
+        ? skip("layout", "not quote-bound: Intel DCAP collateral was unreachable")
+        : pass("layout", `default release ${release.compose_hash}`),
+    );
   }
 
   if (options.expectedRelayPublicKey !== undefined) {
@@ -148,13 +168,24 @@ export async function verifyPeerAttestation(report: Json, options: VerifyPeerAtt
     if (lowerHexBytes(wanted)?.length !== 32) checks.push(fail("relay_key_pin", "the expected deployment key is not 32 bytes as hex"));
     else if (facts === null) checks.push(fail("relay_key_pin", "the boot measured no deployment identity"));
     else if (facts.identity.publicKey !== wanted) checks.push(fail("relay_key_pin", `the identity names deployment key ${facts.identity.publicKey}, not ${wanted}`));
-    else checks.push(pass("relay_key_pin", wanted));
+    else {
+      checks.push(
+        verification.collateralUnreachable
+          ? skip("relay_key_pin", "not quote-bound: Intel DCAP collateral was unreachable")
+          : pass("relay_key_pin", wanted),
+      );
+    }
   }
 
+  const extraFailed = checks.slice(extraStart).some((check) => check.status === "fail");
+  const finalVerification =
+    verification.collateralUnreachable && extraFailed
+      ? { ...verification, collateralUnreachable: false }
+      : verification;
   return {
-    ok: verification.pinned && checks.every((check) => check.status !== "fail"),
+    ok: finalVerification.pinned && checks.every((check) => check.status !== "fail"),
     checks,
-    verification,
+    verification: finalVerification,
     listCurrentUntil: read.currentUntil,
   };
 }
@@ -165,4 +196,8 @@ function pass(id: string, detail: string): VerifyCheck {
 
 function fail(id: string, detail: string): VerifyCheck {
   return { id, status: "fail", detail };
+}
+
+function skip(id: string, detail: string): VerifyCheck {
+  return { id, status: "skip", detail };
 }

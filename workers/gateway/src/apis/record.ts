@@ -8,6 +8,7 @@ import { AFTER_CLIENT_LEFT_MS, platformTimers } from "../client.ts";
 import { confidentialContent } from "../content.ts";
 import { countKeyRate } from "../key-rate.ts";
 import { bodyHashOf, laneSafeRecord } from "../lane/hooks.ts";
+import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { signEntryReceipt } from "../lane/standard-api.ts";
 import { recordOfFacts } from "../request-routing.ts";
@@ -20,6 +21,16 @@ import { settleHeld } from "./hold.ts";
 /** A request that ends here with `error`, before the hold or after it was decided. */
 export function refuse(run: ApiRunCore, error: ApiError, stage: AdmissionStage | "admitted"): Response {
   run.admission = stage;
+  if (!run.bridgePreWarned) {
+    if (
+      warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.bridgePreExtraMs, stage, {
+        acquireMs: run.bridgeAcquireMs,
+        pickMs: 0,
+      })
+    ) {
+      run.bridgePreWarned = true;
+    }
+  }
   const response = errorResponse(run, error);
   record(run, error.status, error.status >= 500 ? "failed" : error.status === 499 ? "cancelled" : "rejected", error.code);
   return response;

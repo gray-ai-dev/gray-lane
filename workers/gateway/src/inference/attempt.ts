@@ -493,7 +493,7 @@ export function bodyPastOutputLimit(run: AttemptRun, attempt: Attempt): "upstrea
  * A refusal held before it and replaced by this one is dropped. `errorBody`: the upstream's error body as
  * read, for the attempt's record in the content.
  */
-export function failAttempt(run: AttemptRun, d: Dispatcher, attempt: Attempt, outcome: RetryOutcome, error: ApiError, code: string, upstreamMayStillWork: boolean, answered = false, errorBody?: Uint8Array, unsent = false, declined = false): void {
+export function failAttempt(run: AttemptRun, d: Dispatcher, attempt: Attempt, outcome: RetryOutcome, error: ApiError, code: string, upstreamMayStillWork: boolean, answered = false, errorBody?: Uint8Array, unsent = false, declined = false, pacingRetryAfterMs?: number): void {
   // A later attempt that reached an upstream is the request's last answer in place of a stack relay's vendor error
   // passed over (`stackVendorPassedOver`); one that reached none (a connection, a relay's decline, Gray's own wait)
   // leaves it the answer.
@@ -508,6 +508,7 @@ export function failAttempt(run: AttemptRun, d: Dispatcher, attempt: Attempt, ou
     answered,
     unsent,
     declined,
+    ...(pacingRetryAfterMs === undefined ? {} : { pacingRetryAfterMs }),
     attempt: attempt.index,
     permit: attempt.permit,
     retry: attempt.next === "same_operator" || attempt.next === "same_route" || attempt.next === "second_opinion",
@@ -676,7 +677,7 @@ export function settleHeld(run: AttemptRun, served: boolean): void {
     // One sample of its route's key, as the server's ranking observes it (`observe_attempt_with_reason`): a repeat's,
     // or one served at its own operator, as a repeat (`later.repeat`), which its circuit's samples and the route's
     // refused share count and its streak and trip do not.
-    run.ctx.waitUntil(notePermit(run.io.endpoints, run.deps.region, held.permit, failure, later.repeat, measure));
+    run.ctx.waitUntil(notePermit(run.io.endpoints, run.deps.region, held.permit, failure, later.repeat, measure, run.facts.stream === true));
   }
   console.log(JSON.stringify({ level: "info", event: "refusal_served_elsewhere", request_id: run.requestId, endpoint: held.route.record.endpointId, attempt: held.attempt, same_operator: held.sameOperator }));
 }

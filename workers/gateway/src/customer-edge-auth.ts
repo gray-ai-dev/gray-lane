@@ -126,6 +126,8 @@ export interface CustomerEdgeAuthInput {
   readonly beforeStaleCheck?: (key: KeyRecord) => Promise<ApiError | null>;
   /** Confidential entry container logs are readable outside the VM (`public_logs`): omit raw error messages. */
   readonly lane?: boolean;
+  /** Optional client request signal: stops waiting for snapshot/confirm/stale-key checks when the client disconnects. */
+  readonly signal?: AbortSignal;
 }
 
 export interface VerifyStaleKeyInput {
@@ -177,6 +179,20 @@ export async function verifyStaleKey(input: VerifyStaleKeyInput): Promise<ApiErr
 }
 
 async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boolean): Promise<CustomerEdgeAuthOptional> {
+  const aborted = (): boolean => input.signal?.aborted === true;
+  const cancelled = (scheme: KeyScheme | null, snapshot: GatewaySnapshot | null, gapMs: number | null | undefined): CustomerEdgeAuthRefused => ({
+    kind: "refused",
+    error: new ApiError(499, "client_cancelled"),
+    stage: "auth",
+    authResult: null,
+    scheme,
+    snapshot,
+    refusedKey: null,
+    tokenHash: null,
+    gapMs,
+  });
+  if (aborted()) return cancelled(null, null, undefined);
+
   // 1. Query credentials leak through URL logs (`preflight`).
   if (hasQueryCredentials(input.url)) {
     return {
@@ -194,7 +210,8 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
 
   // 2. Presented key header.
   const presented = presentedKey(input.headers);
-  const timing = input.waitTimers === undefined ? snapshotTiming(input.cfg) : { ...snapshotTiming(input.cfg), timers: input.waitTimers };
+  const baseTiming = snapshotTiming(input.cfg, { lane: input.lane === true, ...(input.signal === undefined ? {} : { signal: input.signal }) });
+  const timing = input.waitTimers === undefined ? baseTiming : { ...baseTiming, timers: input.waitTimers };
   const arrivedAt = input.clock();
   const run = <T>(call: () => Promise<T>) => input.outbound.run(call);
   const left = input.waitBudgetMs ?? (() => arrivedAt + timing.waitMs - input.clock());
@@ -202,6 +219,7 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
   if (presented instanceof ApiError) {
     if (optional && presented.code === "missing_api_key") {
       const read = await input.snapshots.read(input.source, timing, arrivedAt, input.background, run, left());
+      if (aborted()) return cancelled(null, read.ok ? read.snapshot : null, read.ok ? read.gapMs : undefined);
       return { kind: "anonymous", snapshot: read.ok ? read.snapshot : null, gapMs: read.ok ? read.gapMs : undefined };
     }
     return {
@@ -219,6 +237,7 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
 
   // 3. Snapshot read, confirm on unknown key, and key-state refusal.
   const read = await input.snapshots.read(input.source, timing, arrivedAt, input.background, run, left());
+  if (aborted()) return cancelled(presented.scheme, read.ok ? read.snapshot : null, read.ok ? read.gapMs : undefined);
   if (!read.ok) {
     return {
       kind: "refused",
@@ -239,6 +258,7 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
   let key: KeyRecord | undefined = snapshot.keys[tokenHash];
   if (key === undefined) {
     const confirmed = await input.snapshots.confirm(input.source, timing, input.startedAt ?? arrivedAt, input.background, run, left());
+    if (aborted()) return cancelled(presented.scheme, confirmed.ok ? confirmed.snapshot : snapshot, gapMs);
     if (confirmed.ok) {
       snapshot = confirmed.snapshot;
       stale = confirmed.stale;
@@ -309,6 +329,7 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
 
   // 6. Explicit stale-snapshot policy: `root_verified` unconditionally runs bounded `checkStaleKey` before
   // returning `authorized`; `shard_admitted` relies on subsequent `AccountShardDO` admission / `countKeyRate`.
+  if (aborted()) return cancelled(presented.scheme, snapshot, gapMs);
   let staleVerified = false;
   if (stale && input.stalePolicy.kind === "root_verified") {
     const timeoutMs = input.waitBudgetMs === undefined ? input.stalePolicy.timeoutMs : Math.min(input.stalePolicy.timeoutMs, left());
