@@ -13,14 +13,14 @@
   },
   "devDependencies": {
     "@gray/conformance": "0.0.0",
-    "fast-check": "4.10.2"
+    "fast-check": "4.11.0"
   },
   "dependencies": {
     "@gray/json": "0.0.0",
-    "@noble/hashes": "1.8.0",
-    "@scure/base": "1.2.6",
+    "@noble/hashes": "2.4.0",
+    "@scure/base": "2.4.0",
     "@streamparser/json": "0.0.26",
-    "image-size": "2.0.4",
+    "image-size": "2.3.0",
     "jsonc-parser": "3.3.1"
   }
 }

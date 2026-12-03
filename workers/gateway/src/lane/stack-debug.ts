@@ -327,7 +327,14 @@ export function stackDebugOf(state: LaneProcessState, env: LaneEnv & Readonly<Re
     stores.set(state, null);
     return null;
   }
-  const client = new StackConfigClient({ baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv), now: state.now });
+  const client = new StackConfigClient({
+    baseUrl: state.bridgeUrl,
+    keyId: state.laneKeyId,
+    signingKey: state.bridgeSigner,
+    fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv),
+    now: state.now,
+    onOk: (at) => state.bridgeLiveness.recordOk(at),
+  });
   const store = new StackDebugStore({
     relayId,
     relayKey: measuredRelayKey(env),

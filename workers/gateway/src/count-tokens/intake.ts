@@ -19,6 +19,7 @@ import { GateCapacity, type GateVerdict } from "../gate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
 import { laneBodyCap, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneToolHandlesUnsupported } from "../lane/hooks.ts";
+import { routeClassOfRoutes } from "../lane/observability.ts";
 import { failureNames } from "../lane/run-common.ts";
 import { generationPriceOf } from "../money.ts";
 import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
@@ -248,15 +249,20 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   // 10. Eligible native routes (no capability filter, no translation).
   run.admission = "routes";
   const now = clock();
-  const live = snapshot.routes.filter(
-    (r) =>
-      routeServes(r.expiresAt, now) &&
-      !releaseOutdated(r, now) &&
-      r.model === model &&
-      r.protocol === run.protocol &&
-      tierAdmitted(preference, r) &&
-      laneRoutes(run, r),
-  );
+  let peerSkipped = false;
+  const live = snapshot.routes.filter((r) => {
+    if (!(routeServes(r.expiresAt, now) && !releaseOutdated(r, now) && r.model === model && r.protocol === run.protocol && tierAdmitted(preference, r))) return false;
+    if (laneRoutes(run, r)) return true;
+    if (run.lane !== null && r.auth === "lane_relay" && r.lane?.mode === "stack") peerSkipped = true;
+    return false;
+  });
+  if (live.length > 0) {
+    run.routeClass = routeClassOfRoutes(live);
+    run.peerSkippedAll = false;
+  } else if (peerSkipped) {
+    run.routeClass = "relay_stack";
+    run.peerSkippedAll = true;
+  }
   run.nativeRoutesCount = live.length;
   const admitted = retainAdmitted(
     preference,
@@ -269,9 +275,11 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   if (!admitted.ok) {
     return renderError(run, atEntry(run, unadmitted(admitted.code, run.lane !== null).error), "preference");
   }
+  if (admitted.routes.length > 0) run.routeClass = routeClassOfRoutes(admitted.routes);
 
   const workspaceRegion = snapshot.workspaces[key.workspaceId]?.region ?? "any";
   const inRegion = admitted.routes.filter((r) => regionMatches(workspaceRegion, r.serviceRegion));
+  if (inRegion.length > 0) run.routeClass = routeClassOfRoutes(inRegion);
   const billed = billedInputOf(canonical, counted);
   let pricedOut = false;
   const routes: Route[] = [];

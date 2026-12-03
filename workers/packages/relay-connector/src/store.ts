@@ -324,11 +324,14 @@ export interface RelayCredentialStoreOptions {
    * integer (`1n .. 2^48`). Injectable for deterministic unit tests.
    */
   readonly initialCredGenSeq?: () => bigint;
+  /** Maximum per-boot `relayId -> lastAcceptedVersion` high-water tombstones retained across `removeRelay`. */
+  readonly maxHighWaterEntries?: number;
 }
 
 export const DEFAULT_MAX_SKEW_SECONDS = 300n;
 export const DEFAULT_MAX_ACCOUNTS_PER_RELAY = 1000;
 export const DEFAULT_MAX_TOTAL_ACCOUNTS = 10_000;
+export const DEFAULT_MAX_HIGH_WATER_ENTRIES = 10_000;
 
 export class RelayCredentialStore implements AccountMembership {
   readonly #intakeKey: RelayIntakeKey;
@@ -337,9 +340,15 @@ export class RelayCredentialStore implements AccountMembership {
   readonly #maxSkewSeconds: bigint;
   readonly #maxAccountsPerRelay: number;
   readonly #maxTotalAccounts: number;
+  readonly #maxHighWaterEntries: number;
   readonly #leaseGated: boolean;
   readonly #initialCredGenSeq: () => bigint;
   readonly #relays = new Map<string, RelayState>();
+  /**
+   * Per-boot monotonic version tombstones (`relayId -> lastAcceptedVersion`) surviving `removeRelay` / `clearRelay`,
+   * so re-registering a relay within the same boot still rejects older or replayed bundles.
+   */
+  readonly #highWater = new Map<string, bigint>();
   readonly #accounts = new Map<string, StoredAccount>();
   /**
    * Tokens egress handed over inside the VM (a sign-in's or a refresh's of the relay's software), by account id: each
@@ -355,6 +364,7 @@ export class RelayCredentialStore implements AccountMembership {
     this.#maxSkewSeconds = options.maxSkewSeconds ?? DEFAULT_MAX_SKEW_SECONDS;
     this.#maxAccountsPerRelay = options.maxAccountsPerRelay ?? DEFAULT_MAX_ACCOUNTS_PER_RELAY;
     this.#maxTotalAccounts = options.maxTotalAccounts ?? DEFAULT_MAX_TOTAL_ACCOUNTS;
+    this.#maxHighWaterEntries = options.maxHighWaterEntries ?? DEFAULT_MAX_HIGH_WATER_ENTRIES;
     this.#leaseGated = options.leaseGated === true;
     this.#initialCredGenSeq = options.initialCredGenSeq ?? randomInitialCredGenSeq;
   }
@@ -456,9 +466,10 @@ export class RelayCredentialStore implements AccountMembership {
     const { relayId, payload: signedPayload } = await this.#openSigned(value);
     const payload = parseCredentialPayload(signedPayload);
     const state = this.#relays.get(relayId);
-    if (state !== undefined) {
-      if (payload.version === state.version) throw new RelayConnectorError("bundle_replay", "version");
-      if (payload.version < state.version) throw new RelayConnectorError("bundle_rollback", "version");
+    const floor = state !== undefined ? state.version : this.#highWater.get(relayId);
+    if (floor !== undefined) {
+      if (payload.version === floor) throw new RelayConnectorError("bundle_replay", "version");
+      if (payload.version < floor) throw new RelayConnectorError("bundle_rollback", "version");
     }
     const nowSecs = BigInt(Math.floor(nowMs / 1000));
     if ("accounts" in payload) {
@@ -471,6 +482,28 @@ export class RelayCredentialStore implements AccountMembership {
     }
     this.#applyUpdate(relayId, payload, state, nowSecs);
     return { ok: true, relay_id: relayId, version: payload.version, kind: "update", accounts: this.#accountsOf(relayId).length };
+  }
+
+  #recordHighWater(relayId: string, version: bigint): void {
+    const previous = this.#highWater.get(relayId);
+    const next = previous !== undefined && previous > version ? previous : version;
+    if (previous !== undefined) {
+      this.#highWater.delete(relayId);
+    } else if (this.#highWater.size >= this.#maxHighWaterEntries) {
+      let evicted = false;
+      for (const key of this.#highWater.keys()) {
+        if (!this.#relays.has(key)) {
+          this.#highWater.delete(key);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) {
+        const oldest = this.#highWater.keys().next().value;
+        if (oldest !== undefined) this.#highWater.delete(oldest);
+      }
+    }
+    this.#highWater.set(relayId, next);
   }
 
   #applyBundle(relayId: string, bundle: CredentialBundle, state: RelayState | undefined, nowSecs: bigint): void {
@@ -532,6 +565,7 @@ export class RelayCredentialStore implements AccountMembership {
     next.expiresAt = this.#leaseGated ? NO_EXPIRY : bundle.expires_at;
     next.persist = bundle.vault?.persist ?? true;
     this.#relays.set(relayId, next);
+    this.#recordHighWater(relayId, bundle.version);
     // A replaced account's token goes with it (another vendor, another e-mail, a newer sealed token).
     for (const accountId of [...previous.keys(), ...next.accountIds]) this.#dropStaleToken(accountId);
   }
@@ -568,6 +602,7 @@ export class RelayCredentialStore implements AccountMembership {
     }
     existing.version = update.version;
     state.version = update.version;
+    this.#recordHighWater(relayId, update.version);
     this.#dropStaleToken(update.account_id);
     if (update.credential !== undefined && !this.#refreshed.has(update.account_id)) {
       if (sameEffectiveCredential(prevEff, { vendor: existing.vendor, credential: existing.credential })) {
@@ -590,6 +625,7 @@ export class RelayCredentialStore implements AccountMembership {
       this.#refreshed.delete(revocation.account_id);
       state.accountIds.delete(revocation.account_id);
       state.version = revocation.version;
+      this.#recordHighWater(relayId, revocation.version);
       return;
     }
     const next = state ?? { version: 0n, expiresAt: 0n, accountIds: new Set<string>(), persist: true, credGenSeq: this.#initialCredGenSeq() };
@@ -600,6 +636,7 @@ export class RelayCredentialStore implements AccountMembership {
     next.accountIds.clear();
     next.version = revocation.version;
     this.#relays.set(relayId, next);
+    this.#recordHighWater(relayId, revocation.version);
   }
 
   #accountsOf(relayId: string): readonly StoredAccount[] {
@@ -924,6 +961,7 @@ export class RelayCredentialStore implements AccountMembership {
       this.#refreshed.set(token.account_id, restored);
     }
     this.#relays.set(relayId, state);
+    this.#recordHighWater(relayId, state.version);
     return [...dropped].sort(compareIds);
   }
 
@@ -956,6 +994,7 @@ export class RelayCredentialStore implements AccountMembership {
   removeRelay(relayId: string): number {
     const state = this.#relays.get(relayId);
     if (state === undefined) return 0;
+    this.#recordHighWater(relayId, state.version);
     const removed = state.accountIds.size;
     for (const accountId of state.accountIds) {
       this.#accounts.delete(accountId);
@@ -973,6 +1012,7 @@ export class RelayCredentialStore implements AccountMembership {
   /** Remove every relay and every account (the gateway calls this on shutdown or a full revoke). */
   clear(): void {
     this.#relays.clear();
+    this.#highWater.clear();
     this.#accounts.clear();
     this.#refreshed.clear();
   }

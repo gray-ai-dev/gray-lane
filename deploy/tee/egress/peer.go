@@ -56,9 +56,9 @@ const (
 	// peerSessionHeader is peerlink's id of the session a channel peer's connection rode, on a peer_pin_mismatch
 	// answer (design §3.5). Egress removes it from the entry's request and the peer's answer, as the two above.
 	peerSessionHeader = "X-Gray-Peer-Session"
-	// peerLinkHostSuffix makes a channel peer's host: `<keyset digest>.peer.gray.invalid`, the CONNECT authority
-	// (design §3.2), the inner TLS's server name and the HTTP Host. `.invalid` never resolves (RFC 6761 §6.4), so
-	// no dial but peerlink's can reach it.
+	// peerLinkHostSuffix makes a channel peer's CONNECT authority (`<keyset digest>.peer.gray.invalid:443`,
+	// design §3.2) and inner host (`<digest[:32]>.<digest[32:]>.peer.gray.invalid`, peerLinkHost). `.invalid`
+	// never resolves (RFC 6761 §6.4), so no dial but peerlink's can reach it.
 	peerLinkHostSuffix = ".peer.gray.invalid"
 	// peerRelayMaxBytes is @gray/control's LANE_RELAY_ID_PATTERN length bound (validPeerRelay).
 	peerRelayMaxBytes = 128
@@ -89,7 +89,7 @@ var (
 // unchanged row's transport over, so the sessions pooled for it (verified against the same SPKI) stay.
 type peerPin struct {
 	digest string
-	// host is `<digest>.peer.gray.invalid`: peerlink's CONNECT authority, the inner TLS's server name and the Host.
+	// host is `<digest[:32]>.<digest[32:]>.peer.gray.invalid`: the inner TLS server name and HTTP Host.
 	host string
 	// relay is the peer's relay id, which peerlink's CONNECT names.
 	relay     string
@@ -97,6 +97,17 @@ type peerPin struct {
 	notAfter  time.Time
 	transport *http.Transport
 	client    *http.Client
+}
+
+// peerLinkHost formats a 64-hex keyset digest (pre-validated by validPeerDigest) into an RFC 1035 / RFC 6066
+// hostname for the inner TLS SNI and HTTP Host: `<digest[:32]>.<digest[32:]>.peer.gray.invalid`. A single
+// 64-byte label exceeds RFC 1035's 63-octet label limit, which strict TLS servers (workerd's rustls listener)
+// reject with ServerNameMustContainOneHostName.
+func peerLinkHost(digest string) string {
+	if len(digest) != 64 {
+		panic("peerLinkHost: invalid digest length")
+	}
+	return digest[:32] + "." + digest[32:] + peerLinkHostSuffix
 }
 
 // peerTable is the pin table and the per-peer transports. Attest mode makes a transport per attestation.
@@ -500,7 +511,7 @@ func (s *server) serveAttest(rec *responseRecorder, r *http.Request, rest string
 	transport := s.newPeerTransport(peerTarget{digest: digest, relay: relay, attest: true})
 	transport.DisableKeepAlives = true
 	defer transport.CloseIdleConnections()
-	target := &url.URL{Scheme: "https", Host: digest + peerLinkHostSuffix, Opaque: path, RawQuery: query}
+	target := &url.URL{Scheme: "https", Host: peerLinkHost(digest), Opaque: path, RawQuery: query}
 	s.forwardPeer(rec, r, entry, peerClient(transport), http.MethodGet, target, http.Header{}, nil, nil, true)
 }
 
@@ -786,7 +797,7 @@ func parsePin(row wirePin, ceiling int64, channels bool) (*peerPin, bool) {
 	if !validPeerDigest(*row.Peer) || !validPeerRelay(*row.Relay) || len(*row.SPKISHA256) != 64 || !isLowerHex(*row.SPKISHA256) || *row.NotAfter > uint64(ceiling) {
 		return nil, false
 	}
-	pin := &peerPin{digest: *row.Peer, relay: *row.Relay, host: *row.Peer + peerLinkHostSuffix, notAfter: time.Unix(int64(*row.NotAfter), 0)}
+	pin := &peerPin{digest: *row.Peer, relay: *row.Relay, host: peerLinkHost(*row.Peer), notAfter: time.Unix(int64(*row.NotAfter), 0)}
 	if _, err := hex.Decode(pin.spki[:], []byte(*row.SPKISHA256)); err != nil {
 		return nil, false
 	}

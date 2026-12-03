@@ -1,6 +1,7 @@
 import type { HoldToken } from "@gray/account";
 import type { AccountBlockGates, FiledRest, Pattern } from "@gray/endpoint";
 import type { Origins, AccountBlock, Stop } from "@gray/errors";
+import type { EntryRouteClass } from "@gray/lane-wire";
 import { newRequestId } from "@gray/ledger-keys";
 import { isMediaProtocol } from "@gray/media";
 import type { Protocol } from "@gray/protocol";
@@ -199,6 +200,8 @@ export class ModelApiRun implements ApiRunCore {
   routingCandidates: CandidateRecord[] = [];
   /** Why the plan's head is first (`routing_head_reason`): the plan's reason, as inference.ts records it. */
   headReason: string | null = null;
+  /** Route class of the active candidate pool for aggregate entry refusal counters. */
+  routeClass: EntryRouteClass = "unrouted";
   /** The probe the admission plan leased for its head (null: none), and whether every candidate was open with none. */
   planProbe: string | null = null;
   planAllOpen = false;
@@ -344,6 +347,12 @@ export class ModelApiRun implements ApiRunCore {
   async serve(): Promise<Response> {
     try {
       return named(this, await served(this));
+    } catch (error) {
+      if (!this.recorded) {
+        this.answerShare.release();
+        this.deps.load.leave();
+      }
+      throw error;
     } finally {
       this.markResponded();
     }

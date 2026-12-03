@@ -17,10 +17,10 @@
   "dependencies": {
     "@gray/json": "0.0.0",
     "@gray/protocol": "0.0.0",
-    "@hyperjump/json-schema-formats": "1.0.8",
-    "@scure/base": "1.2.6",
-    "json-schema-library": "11.6.6",
-    "tr46": "6.0.0"
+    "@hyperjump/json-schema-formats": "1.2.0",
+    "@scure/base": "2.4.0",
+    "json-schema-library": "11.6.16",
+    "tr46": "7.0.0"
   },
   "devDependencies": {
     "@gray/config": "0.0.0",

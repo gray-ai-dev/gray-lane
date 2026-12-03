@@ -160,6 +160,23 @@ export const STACK_VAULT_SHARE_EVENT_LOG_MAX_CHARS = 256 * 1024;
 export const STACK_VAULT_SHARE_MAX_BYTES = STACK_VAULT_SHARE_QUOTE_MAX_CHARS + 2 * STACK_VAULT_SHARE_EVENT_LOG_MAX_CHARS + 4 * 1024;
 /** The sealed share on the wire: 80 bytes as lower hex (`@gray/relay-connector/vault-share` VAULT_SHARE_SEALED_BYTES). */
 export const STACK_VAULT_SHARE_SEALED_PATTERN = /^[0-9a-f]{160}$/;
+/**
+ * Header a stack VM sets (`"1"`) on `stack.vault.share` when its parser accepts the optional anti-rollback floor
+ * (`min_boot_version`, `min_designation_seq`, authenticated in HPKE AAD) in the response JSON. Without it (deployed
+ * R19b VMs whose `stackVaultShareAnswerSchema` is `.strict()` over `{sealed}` alone), the bridge omits the fields and
+ * uses v1 AAD so R19b VMs keep working unchanged.
+ *
+ * Safe rollout order: deploy `gray-console` -> `gray-lane-bridge` -> stack VM images. Pre-upgrade `gray-console`'s
+ * `LaneStackConfig` Zod schemas (`shareSchema` and `vaultPutSchema`) are `.strict()`, so `gray-console` must roll out
+ * before `gray-lane-bridge` forwards `includeFloor` / `designationSeq`.
+ */
+export const STACK_VAULT_SHARE_FLOOR_HEADER = "x-gray-vault-share-floor";
+/**
+ * Optional header a stack VM sets on `stack.vault.put` with the boot box's designation `seq` (non-negative integer),
+ * so Gray's console can record a durable monotonic `designation_seq` floor alongside `boot` version without breaking
+ * pre-upgrade bridges' strict JSON request schema.
+ */
+export const STACK_VAULT_DESIGNATION_SEQ_HEADER = "x-gray-vault-designation-seq";
 
 const shareNonce = z.string().regex(STACK_VAULT_SHARE_NONCE_PATTERN);
 
@@ -181,8 +198,30 @@ export const stackVaultShareRequestSchema = z
   .strict();
 export type StackVaultShareRequestDto = z.infer<typeof stackVaultShareRequestSchema>;
 
-export const stackVaultShareAnswerSchema = z.object({ sealed: z.string().regex(STACK_VAULT_SHARE_SEALED_PATTERN) }).strict();
+export const stackVaultShareAnswerSchema = z
+  .object({
+    sealed: z.string().regex(STACK_VAULT_SHARE_SEALED_PATTERN),
+    min_boot_version: uintSchema.optional(),
+    min_designation_seq: uintSchema.optional(),
+  })
+  .strict()
+  .refine((a) => (a.min_boot_version === undefined) === (a.min_designation_seq === undefined), {
+    message: "min_boot_version and min_designation_seq must be sent together",
+    path: ["min_boot_version"],
+  });
 export type StackVaultShareAnswerDto = z.infer<typeof stackVaultShareAnswerSchema>;
+
+/** The durable anti-rollback floor Gray binds to `stack.vault.share` when requested via `STACK_VAULT_SHARE_FLOOR_HEADER`. */
+export interface StackVaultShareFloor {
+  readonly minBootVersion: number;
+  readonly minDesignationSeq: number;
+}
+
+/** `stack.vault.share`'s decoded answer with JS numbers. */
+export interface StackVaultShareAnswer {
+  readonly sealed: string;
+  readonly floor: StackVaultShareFloor | null;
+}
 
 /** The wire request of a share nonce. */
 export function stackVaultShareNonceRequestDtoOf(relayId: string, appId: string): StackVaultShareNonceRequestDto {
@@ -199,7 +238,18 @@ export function stackVaultShareNonceAnswerDtoOf(nonce: string): StackVaultShareN
   return checked(stackVaultShareNonceAnswerSchema, { nonce });
 }
 
-/** The console's sealed share as the wire answer. */
-export function stackVaultShareAnswerDtoOf(sealed: string): StackVaultShareAnswerDto {
-  return checked(stackVaultShareAnswerSchema, { sealed });
+/** The console's sealed share as the wire answer (omits floor fields when `floor` is undefined for R19b compatibility). */
+export function stackVaultShareAnswerDtoOf(sealed: string, floor?: StackVaultShareFloor): StackVaultShareAnswerDto {
+  if (floor === undefined) return checked(stackVaultShareAnswerSchema, { sealed });
+  return checked(stackVaultShareAnswerSchema, {
+    sealed,
+    min_boot_version: wireUint(floor.minBootVersion, "min_boot_version"),
+    min_designation_seq: wireUint(floor.minDesignationSeq, "min_designation_seq"),
+  });
+}
+
+/** The share wire answer with JS numbers. */
+export function stackVaultShareAnswerOf(dto: StackVaultShareAnswerDto): StackVaultShareAnswer {
+  if (dto.min_boot_version === undefined || dto.min_designation_seq === undefined) return { sealed: dto.sealed, floor: null };
+  return { sealed: dto.sealed, floor: { minBootVersion: Number(dto.min_boot_version), minDesignationSeq: Number(dto.min_designation_seq) } };
 }

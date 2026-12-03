@@ -405,12 +405,13 @@ export async function laneBindState(
 }
 
 /** The continuation binding of the reply (an untranslated Responses reply to a request that stores), or null. */
-export function binding(run: ZdrRun, a: Answering, attempt: Attempt): { readonly tap: ChunkTap | null; readonly stateTap: ResponsesStateTap | null } {
+export function binding(run: ZdrRun, a: Answering, attempt: Attempt): { readonly tap: ChunkTap | null; readonly stateTap: ResponsesStateTap | null; readonly streamBinding: StreamBinding | null } {
   if (run.lane !== null) {
-    if (!laneBinds(run, a, attempt)) return { tap: null, stateTap: null };
+    if (!laneBinds(run, a, attempt)) return { tap: null, stateTap: null, streamBinding: null };
     const stateTap = new ResponsesStateTap();
     return {
       stateTap,
+      streamBinding: null,
       tap: {
         observe: async (chunk: Uint8Array) => {
           stateTap.pushSseChunk(chunk);
@@ -429,10 +430,11 @@ export function binding(run: ZdrRun, a: Answering, attempt: Attempt): { readonly
     stores: a.stores,
     translated: run.facts.translation !== null,
   });
-  if (streamBinding === null) return { tap: null, stateTap: null };
+  if (streamBinding === null) return { tap: null, stateTap: null, streamBinding: null };
   const stateTap = new ResponsesStateTap();
   return {
     stateTap,
+    streamBinding,
     tap: {
       observe: async (chunk: Uint8Array) => {
         stateTap.pushSseChunk(chunk);

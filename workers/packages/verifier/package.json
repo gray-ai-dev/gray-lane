@@ -21,8 +21,8 @@
     "@gray/json": "0.0.0",
     "@gray/media": "0.0.0",
     "@gray/protocol": "0.0.0",
-    "json-schema-library": "11.6.6",
-    "zod": "4.6.6"
+    "json-schema-library": "11.6.16",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@gray/conformance": "0.0.0"

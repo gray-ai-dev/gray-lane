@@ -1,16 +1,22 @@
-import { shardName, type Region, type ShardAddress, type ShardLocator, type ShardRpc } from "@gray/account";
+import type { Region, ShardAddress, ShardLocator, ShardRpc } from "@gray/account";
 import { isLocationHint } from "@gray/config";
 import { ApiError } from "@gray/errors";
 import type { GatewayEnv } from "./env.ts";
 import type { KeyRevocationCheck } from "./key-lookup.ts";
 
 /**
- * The gateway's way to its account shards: a fresh stub per call (a stub breaks when its object
- * restarts), created in the shard's region so it stays there (C51). For `admitWithRetry`,
- * `settleWithRetry` and `releaseWithRetry` of @gray/account.
+ * The gateway's way to its account shards: routes through `gray-credit-api`'s narrow
+ * `AccountRuntimeEntrypoint` (`ACCOUNT_RUNTIME`, LED-34), which creates each shard stub with
+ * `{ locationHint: address.region }` (C51). For `admitWithRetry`, `settleWithRetry` and
+ * `releaseWithRetry` of @gray/account.
  */
-export function accountShards(env: Pick<GatewayEnv, "ACCOUNT_SHARD">): ShardLocator {
-  return (a: ShardAddress) => env.ACCOUNT_SHARD.get(env.ACCOUNT_SHARD.idFromName(shardName(a)), { locationHint: a.region }) as unknown as ShardRpc;
+export function accountShards(env: Pick<GatewayEnv, "ACCOUNT_RUNTIME">): ShardLocator {
+  return (address: ShardAddress): ShardRpc => ({
+    admit: async (input) => await env.ACCOUNT_RUNTIME.admit(address, input),
+    count: async (input) => await env.ACCOUNT_RUNTIME.count(address, input),
+    settle: async (input) => await env.ACCOUNT_RUNTIME.settle(address, input),
+    release: async (input) => await env.ACCOUNT_RUNTIME.release(address, input),
+  });
 }
 
 /**
@@ -26,15 +32,9 @@ export function workspaceHome(snapshot: { readonly workspaces: Readonly<Record<s
 }
 
 /**
- * A workspace's root, created in its home region (C51: the location hint of the first call places an
- * object for good). Every caller that may be first (shards, the console's top-ups and key changes)
- * passes the same home region, from the snapshot's workspace row (`workspaceHome`).
+ * Read-only `keyRevoked` check via `gray-credit-api`'s narrow `AccountRuntimeEntrypoint` for the main
+ * gateway's stale-snapshot revocation path (`checkStaleKey`, LED-34).
  */
-export function accountRoot(env: Pick<GatewayEnv, "ACCOUNT_ROOT">, workspace: string, home: Region) {
-  return env.ACCOUNT_ROOT.get(env.ACCOUNT_ROOT.idFromName(workspace), { locationHint: home });
-}
-
-/** Direct `AccountRootDO.keyRevoked` check for the main gateway's stale-snapshot revocation path (`checkStaleKey`). */
-export function accountRootKeyCheck(env: Pick<GatewayEnv, "ACCOUNT_ROOT">): KeyRevocationCheck {
-  return (workspace, home, keyId) => accountRoot(env, workspace, home).keyRevoked(keyId);
+export function accountRootKeyCheck(env: Pick<GatewayEnv, "ACCOUNT_RUNTIME">): KeyRevocationCheck {
+  return async (workspace, home, keyId) => await env.ACCOUNT_RUNTIME.keyRevoked(workspace, home, keyId);
 }

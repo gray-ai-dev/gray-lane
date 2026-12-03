@@ -36,6 +36,12 @@ export interface PolicyLimits {
   readonly maxModuleBytes: number;
   /** The largest memory a module may declare, in 64 KiB pages: 1024 = 64 MiB by default. */
   readonly maxMemoryPages: number;
+  /**
+   * TEE-09: the largest initial linear memory a module may declare, in 64 KiB pages (16 = 1 MiB by default).
+   * Modules grow dynamically up to `maxMemoryPages` under the interpreter's limiter; capping initial pages bounds
+   * per-request instantiation zeroing outside wasmi fuel.
+   */
+  readonly maxInitialMemoryPages: number;
   /** The most tables a module may declare: 2 by default (one for indirect calls, one reserved). */
   readonly maxTables: number;
   /** The most elements all of a module's tables may declare (a table's maximum, or its minimum). */
@@ -69,6 +75,22 @@ export type PolicyLimitOverrides = Partial<Omit<PolicyLimits, "maxInputBytes">> 
 
 /** 64 KiB: one WebAssembly memory page. */
 export const WASM_PAGE_BYTES = 65_536;
+
+/** TEE-09: default cap on declared initial linear memory pages (16 pages = 1 MiB). */
+export const DEFAULT_MAX_INITIAL_MEMORY_PAGES = 16;
+
+/** Baseline initial memory pages already covered by `fuelBase` calibration (standard policy modules use <= 4 pages). */
+export const BASELINE_INITIAL_MEMORY_PAGES = 4;
+
+/** Deterministic instantiation fuel charged per declared initial memory page above `BASELINE_INITIAL_MEMORY_PAGES`. */
+export const INSTANTIATION_FUEL_PER_EXTRA_PAGE = 5_000n;
+
+/** TEE-09: upfront instantiation fuel charged for modules declaring more initial pages than the baseline. */
+export function instantiationOverheadFuel(initialMemoryPages: number): bigint {
+  if (!Number.isFinite(initialMemoryPages)) throw new RangeError("initialMemoryPages must be a finite number");
+  const extra = Math.max(0, Math.trunc(initialMemoryPages) - BASELINE_INITIAL_MEMORY_PAGES);
+  return BigInt(extra) * INSTANTIATION_FUEL_PER_EXTRA_PAGE;
+}
 
 /** The largest fuel count the wrapper's i64 argument can carry. */
 export const MAX_FUEL = 0x7fff_ffff_ffff_ffffn;
@@ -119,6 +141,7 @@ export const LANE_MAX_INPUT_BYTES: LaneInputBytes = Object.freeze(
 export const DEFAULT_POLICY_LIMITS: PolicyLimits = Object.freeze({
   maxModuleBytes: 4 * 1024 * 1024,
   maxMemoryPages: 1024,
+  maxInitialMemoryPages: DEFAULT_MAX_INITIAL_MEMORY_PAGES,
   maxTables: 2,
   maxTableElements: 1024,
   maxInputBytes: LANE_MAX_INPUT_BYTES,
@@ -164,9 +187,12 @@ export function resolvePolicyLimits(overrides: PolicyLimitOverrides = {}): Polic
     if (value !== undefined) inputs[protocol] = value as number;
   }
 
+  const maxMemoryPages = base.maxMemoryPages ?? DEFAULT_POLICY_LIMITS.maxMemoryPages;
   const limits: PolicyLimits = {
     maxModuleBytes: base.maxModuleBytes ?? DEFAULT_POLICY_LIMITS.maxModuleBytes,
-    maxMemoryPages: base.maxMemoryPages ?? DEFAULT_POLICY_LIMITS.maxMemoryPages,
+    maxMemoryPages,
+    maxInitialMemoryPages:
+      base.maxInitialMemoryPages ?? Math.min(DEFAULT_POLICY_LIMITS.maxInitialMemoryPages, typeof maxMemoryPages === "number" && maxMemoryPages > 0 ? maxMemoryPages : DEFAULT_POLICY_LIMITS.maxInitialMemoryPages),
     maxTables: base.maxTables ?? DEFAULT_POLICY_LIMITS.maxTables,
     maxTableElements: base.maxTableElements ?? DEFAULT_POLICY_LIMITS.maxTableElements,
     maxInputBytes: inputs,
@@ -180,6 +206,7 @@ export function resolvePolicyLimits(overrides: PolicyLimitOverrides = {}): Polic
   const counts: readonly (keyof PolicyLimits)[] = [
     "maxModuleBytes",
     "maxMemoryPages",
+    "maxInitialMemoryPages",
     "maxTables",
     "maxTableElements",
     "maxOutputBytes",
@@ -193,6 +220,9 @@ export function resolvePolicyLimits(overrides: PolicyLimitOverrides = {}): Polic
     }
   }
   if (limits.maxMemoryPages > MAX_PAGES) return refusal("invalid_limit", `maxMemoryPages is over ${MAX_PAGES}`);
+  if (limits.maxInitialMemoryPages > limits.maxMemoryPages) {
+    return refusal("invalid_limit", "maxInitialMemoryPages is over maxMemoryPages");
+  }
   if (limits.maxStackSlots > 0x7fff_ffff) return refusal("invalid_limit", "maxStackSlots does not fit an i32");
   if (limits.maxOutputBytes > 1024 * 1024) return refusal("invalid_limit", "maxOutputBytes is over 1 MiB");
   for (const protocol of LANE_PROTOCOLS) {

@@ -66,6 +66,18 @@ export class SseFrames {
     return this.bytes.slice(this.start, this.end);
   }
 
+  /** Zero-copy prefix view of up to `maxBytes` bytes of the partial frame currently buffered. */
+  peek(maxBytes: number): Uint8Array {
+    const len = Math.min(this.end - this.start, Math.max(0, maxBytes));
+    return this.bytes.subarray(this.start, this.start + len);
+  }
+
+  /** Zero-copy suffix view of up to `maxBytes` bytes of the partial frame currently buffered. */
+  peekTail(maxBytes: number): Uint8Array {
+    const len = Math.min(this.end - this.start, Math.max(0, maxBytes));
+    return this.bytes.subarray(this.end - len, this.end);
+  }
+
   /** Removes and returns the first complete frame (a copy), if one has arrived. */
   nextFrame(): Uint8Array | undefined {
     const frameEnd = this.frameEnd();

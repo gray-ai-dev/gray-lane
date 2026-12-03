@@ -274,7 +274,7 @@ interface RuleSize {
  * check `image-size`'s answer; undefined where Rust finds none or reads another format. It follows
  * `formats/mod.rs` (`image_type`: a 12-byte header; JPEG `FF D8 FF`, PNG `89 'PNG'`, GIF `'GIF8'`,
  * WebP `'RIFF' .... 'WEBP'`, tried in that order, and no other format can match one of those
- * prefixes), `jpeg.rs`, `png.rs`, `gif.rs` and `webp.rs`. Where `image-size` 2.0.4 reads otherwise:
+ * prefixes), `jpeg.rs`, `png.rs`, `gif.rs` and `webp.rs`. Where `image-size` 2.3.0 reads otherwise:
  *
  * - JPEG: Rust walks the segment chain from offset 2 and stops (no size) at the first byte that is
  *   not 0xFF; it takes the first SOFn (C0–CF except C4, C8, CC) outside nested SOI/EOI pairs.

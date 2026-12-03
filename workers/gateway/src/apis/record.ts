@@ -8,6 +8,7 @@ import { AFTER_CLIENT_LEFT_MS, platformTimers } from "../client.ts";
 import { confidentialContent } from "../content.ts";
 import { countKeyRate } from "../key-rate.ts";
 import { bodyHashOf, laneSafeRecord } from "../lane/hooks.ts";
+import { entryRefusalReasonOf } from "../lane/observability.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { signEntryReceipt } from "../lane/standard-api.ts";
@@ -47,6 +48,9 @@ export function record(run: ApiRunCore, status: number, outcome: RequestOutcome,
   // the client, and is dropped otherwise (`close_request`).
   settleHeld(run, outcome === "completed");
   run.recorded = true;
+  if (status >= 400 && (run.admission !== "admitted" || run.attempts.length === 0)) {
+    (run.lane.refusals ?? run.lane.state.refusals)?.record(entryRefusalReasonOf(code), run.routeClass);
+  }
   run.answerShare.release();
   run.deps.load.leave();
   const finishedAt = run.deps.clock();
@@ -153,7 +157,20 @@ export function record(run: ApiRunCore, status: number, outcome: RequestOutcome,
     // A withheld answer's record says how its hold's resolution ended (`withhold`), when that ends while the record
     // still has its reserve (CONTENT_TAIL_RESERVE_MS, as on the inference path); past it the record says unsettled.
     const timers = run.deps.waitTimers ?? run.deps.timers ?? platformTimers;
-    const ended = withheld !== null && (await settledBy(withheld, end - run.deps.cfg.contentTailReserveMs, run.deps.clock, timers)) ? { ...safe, billing: run.billing, releaseReason: run.releaseReason } : safe;
+    const ended =
+      withheld !== null && (await settledBy(withheld, end - run.deps.cfg.contentTailReserveMs, run.deps.clock, timers))
+        ? run.billing === "charged"
+          ? {
+              ...safe,
+              billing: run.billing,
+              releaseReason: run.releaseReason,
+              chargedMicrousd: run.charged,
+              chargedInputMicrousd: run.chargedSides?.input ?? null,
+              chargedOutputMicrousd: run.chargedSides?.output ?? null,
+              chargeSeq: run.chargeSeq,
+            }
+          : { ...safe, billing: run.billing, releaseReason: run.releaseReason }
+        : safe;
     await emitRecord({ record: ended, sinks, content: confidentialContent(), service: run.deps.service, evidence: run.traffic.buffer.wire(), delivery });
     await receipt;
     // The lane's sinks buffer: the request's point and service events exist from here on (lane/remote/sinks.ts).

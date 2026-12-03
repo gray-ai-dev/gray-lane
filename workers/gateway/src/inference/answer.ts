@@ -11,7 +11,7 @@ import { AnswerBytes, requestsImages } from "@gray/limits";
 import { AnswerEnd, GeminiRefusal, StreamBillingObserver } from "@gray/protocol";
 import type { StreamStage } from "@gray/translation";
 import { AnswerRelay } from "../answer.ts";
-import { AFTER_CLIENT_LEFT_MS, ClientStream, platformTimers } from "../client.ts";
+import { AFTER_CLIENT_LEFT_MS, ClientStream, defaultClientLeftGuard, platformTimers } from "../client.ts";
 import { countedFailure } from "../dispatcher.ts";
 import { type FragmentUse, PASS_THROUGH, type StreamInspector } from "../gate.ts";
 import { geminiImages } from "../image-usage.ts";
@@ -196,7 +196,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
   // The upstream's stop reasons, read from its events for an end that is the chain's failure (`settle`).
   const answerEnd = new AnswerEnd(a.protocol);
   const billingObserver = new StreamBillingObserver(a.protocol, run.settlement.pricingFeatures);
-  const { tap, stateTap } = binding(run, a, attempt);
+  const { tap, stateTap, streamBinding } = binding(run, a, attempt);
   // The answer's tool-call ids that not every client keeps get handles (TOOL_CALL_ID_MINTING).
   const mapper = run.facts.toolIds?.beginAnswer(attempt.issuer, a.protocol) ?? null;
   const streamIds = mapper === null ? null : new StreamIds(mapper, () => holdToolIds(run) === null);
@@ -218,7 +218,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           silenceMs: cfg.upstreamSilenceMs,
           clock,
           outputLimit: outputLimit(a, route),
-          settle: (settlement, _usage, rawUsage) => settleAnswer(run, a, attempt, settlement, rawUsage, { failure: answerEnd.failure(), unfinished: false }, billingObserver.finish(rawUsage)),
+          settle: (settlement, _usage, rawUsage, streamReleased) => settleAnswer(run, a, attempt, settlement, rawUsage, { failure: answerEnd.failure(), unfinished: false, ...(streamReleased ? { streamReleased: true } : {}) }, billingObserver.finish(rawUsage)),
           // A Gemini answer is read for the model's refusal, delivered uncharged (`settleRefused`).
           refusal: a.protocol === "gemini" ? new GeminiRefusal() : undefined,
           // A refusal whose end is also its chain's failure is that failure (`answerEndFailed`).
@@ -297,18 +297,27 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
       const captured = stateTap.finishSse();
       if (run.lane !== null) {
         run.ctx.waitUntil(laneBindState(run, a, attempt, captured, { background: true }));
-      } else if (captured.outputIds.length > 0) {
-        run.ctx.waitUntil(
-          bindContinuation({
-            locate: run.io.continuation,
-            workspace: run.caller.key!.workspaceId,
-            region: run.deps.region,
-            timing: continuationStoreTiming(run, "post"),
-            endpoint: route.record.endpointId,
-            model: a.model,
-            reply: { output: captured.outputIds.map((id) => ({ id })) },
-          }),
-        );
+      } else {
+        const missingId = captured.id !== null && streamBinding?.hasBound("response", captured.id) !== true ? captured.id : null;
+        const missingConversation = captured.conversation !== null && streamBinding?.hasBound("conversation", captured.conversation) !== true ? captured.conversation : null;
+        const missingOutputIds = captured.outputIds.filter((id) => streamBinding?.hasBound("item", id) !== true);
+        if (missingId !== null || missingConversation !== null || missingOutputIds.length > 0) {
+          run.ctx.waitUntil(
+            bindContinuation({
+              locate: run.io.continuation,
+              workspace: run.caller.key!.workspaceId,
+              region: run.deps.region,
+              timing: continuationStoreTiming(run, "post"),
+              endpoint: route.record.endpointId,
+              model: a.model,
+              reply: {
+                ...(missingId !== null ? { id: missingId } : {}),
+                ...(missingConversation !== null ? { conversation: missingConversation } : {}),
+                ...(missingOutputIds.length > 0 ? { output: missingOutputIds.map((id) => ({ id })) } : {}),
+              },
+            }),
+          );
+        }
       }
     }
     endAttempt(run, attempt, { kind: "success" }, false, null);
@@ -327,6 +336,24 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
     run.answer.leftBeforeFinal = true;
     endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, end.why);
     releaseHold(run, { reason: end.why, detail: leftDetail(run, attempt, end.received) });
+    if (end.why === "client_left_unread" && client.written > 0 && run.caller.key !== null) {
+      const guard = run.deps.clientLeftGuard ?? defaultClientLeftGuard;
+      const status = guard.record(run.caller.key.keyId, client.written, clock());
+      if (status.alert) {
+        const line = {
+          level: "alert",
+          event: "client_left_unread_abuse",
+          request_id: run.requestId,
+          workspace: run.caller.key.workspaceId,
+          key: run.caller.key.keyId,
+          count: status.count,
+          delivered_bytes: client.written,
+          window_delivered_bytes: status.totalDeliveredBytes,
+          retry_after_seconds: status.retryAfterSeconds,
+        };
+        console.error(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+      }
+    }
     // The last frame follows how the client went, not why the read ended (`client_left_unread`): a client
     // that stopped reading is told its answer was cut off, never given an ordinary end that would pass the
     // cut answer for a whole one (request_logs.rs `a_client_that_stops_reading_a_stream_is_told_it_was_cut_off`).
@@ -363,7 +390,14 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
   // An answer that followed a held refusal and failed before its first bytes: the client, still without
   // headers, gets that refusal (`openStream`).
   if (failedBeforeBytes(run, client)) return;
-  endStream(run, client, errorFrameOf(run, stage, end.code));
+  if (end.code === "billing_finalize_delayed") {
+    // Tokens already reached the client and settlement is retrying in waitUntil: mark the stack receipt as cut
+    // (`replaced_error: true`) and close cleanly without sending a misleading "You are not charged for it" frame.
+    stackCut(run);
+    endStream(run, client);
+  } else {
+    endStream(run, client, errorFrameOf(run, stage, end.code));
+  }
   // An upstream that failed after its client left: free, and the record says the client went (request_logs.rs
   // `an_upstream_that_fails_after_its_client_left_charges_nothing`).
   record(run, 200, run.presence.gone ? "cancelled" : "interrupted", end.code);

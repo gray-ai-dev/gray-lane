@@ -6,7 +6,7 @@
  */
 import { compareUtf8, formatF64, serdeNumber } from "@gray/json";
 import { decodeTokensPerSecond, recordedEstimate, type RecordedEstimate } from "@gray/perf-metrics";
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { tauOf } from "./policy.ts";
 import { CONSTRAINTS, TTFT_PERCENTILES } from "./utility-types.ts";
 import type {

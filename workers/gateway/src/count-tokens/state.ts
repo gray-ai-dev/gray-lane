@@ -7,6 +7,7 @@ import type { ShardLocator } from "@gray/account";
 import type { ApiError, Origins } from "@gray/errors";
 import type { JsonObject } from "@gray/json";
 import type { AppendedText } from "@gray/lane";
+import type { EntryRouteClass } from "@gray/lane-wire";
 import type { Protocol } from "@gray/protocol";
 import type { ToolCallIdLocator } from "@gray/tool-ids";
 import type { RequestBudget } from "../budget.ts";
@@ -117,6 +118,8 @@ export interface CountRunCore {
   trustRejected: boolean;
   preferenceFacts: PreferenceFacts | undefined;
   nativeRoutesCount: number | null;
+  routeClass: EntryRouteClass;
+  peerSkippedAll: boolean;
   toolIds: RequestToolIds | null;
 
   // Lane receipt, policy, scheduler and peer state.

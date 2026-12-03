@@ -252,6 +252,12 @@ export const endpointReleaseInputSchema = z
     free_no_usage: z.boolean().nullable(),
     measure: outcomeMeasureSchema.optional(),
     est: estimationPointSchema.optional(),
+    /**
+     * `ReleaseInput.afterReset`, sent only when true (a retry whose first release was lost in a
+     * Durable Object reset, signaled by `x-gray-bridge-reset: 1`): absent on all other releases so
+     * older bridges (which never emit `x-gray-bridge-reset`) never see it.
+     */
+    after_reset: z.literal(true).optional(),
   })
   .strict();
 
@@ -533,6 +539,7 @@ export function endpointReleaseInputOf(dto: EndpointReleaseInputDto): ReleaseInp
     ...(dto.free_no_usage === null ? {} : { freeNoUsage: dto.free_no_usage }),
     ...(dto.measure === undefined ? {} : { measure: outcomeMeasureOf(dto.measure) }),
     ...(dto.est === undefined ? {} : { est: [asNumber(dto.est[0], "est.u"), asNumber(dto.est[1], "est.c")] as const }),
+    ...(dto.after_reset === true ? { afterReset: true } : {}),
   };
 }
 
@@ -558,6 +565,7 @@ export function endpointReleaseInputDtoOf(input: ReleaseInput): EndpointReleaseI
     free_no_usage: input.freeNoUsage === undefined ? null : input.freeNoUsage,
     ...measureMember(input.measure),
     ...estMember(input.est),
+    ...(input.afterReset === true ? { after_reset: true as const } : {}),
   };
 }
 

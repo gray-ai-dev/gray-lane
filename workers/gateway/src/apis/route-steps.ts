@@ -165,7 +165,7 @@ export function restRoute(run: ApiRunCore, attempt: Attempt, reading: RestReadin
   const roots = endpointRoots(run);
   if (roots === null || untilMs <= sinceMs) return;
   const routes = (run.snapshot?.routes ?? []).filter((route) => route.endpointId === r.endpointId);
-  const filing = fileRest(roots, routes, r, known.key, decided, { sinceMs, untilMs, status: status ?? null, said: reading.said ?? null }, run.rankRegion);
+  const filing = fileRest(roots, routes, r, known.key, decided, { sinceMs, untilMs, status: status ?? null, said: reading.said ?? null }, run.rankRegion, run.deps.cfg.endpointRootFileRestTimeoutMs);
   run.restFilings.add(restRoots(routes, r, decided.scope), filing);
   run.ctx.waitUntil(filing);
 }

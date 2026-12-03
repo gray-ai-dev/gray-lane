@@ -1,4 +1,4 @@
-import { RPC_SURFACES, durableObjectReset, type CallsOnly } from "@gray/config";
+import { RPC_SURFACES, durableObjectOverloaded, durableObjectReset, type CallsOnly } from "@gray/config";
 import { sameShard, shardIndex, type Region, type ShardAddress } from "./address.ts";
 import type { AdmitInput, AdmitResult, CountInput, CountResult, ReleaseInput, ReleaseResult, SettleInput, SettleResult } from "./protocol.ts";
 
@@ -155,13 +155,15 @@ export async function admitWithRetry(o: {
   let last: ShardAddress = { workspace: o.workspace, region: o.request.clientKey ? o.home : o.region, index: 0 };
   let degraded = false;
   let home: ShardAddress | null = null;
-  // How the attempt before ended, which decides where the next one goes (`nextShard`), and the shards asked once more
-  // after a reset.
+  // How the attempt before ended, which decides where the next one goes (`nextShard`), the shards asked once more
+  // after a reset, and shards that reported `.overloaded === true` (never retried there, P7).
   let ended: Ended | null = null;
   const againAfterReset = new Set<string>();
+  const overloadedShards = new Set<string>();
   while (attempt < attempts) {
     const picked = await nextShard(o, attempt, first, ended, againAfterReset);
     const shard = picked.shard;
+    if (overloadedShards.has(`${shard.region}/${shard.index}`)) break;
     const homeIndex = o.request.clientKey ? await shardIndex(o.request.requestKey, 0, o.counts.get(o.workspace, o.home)) : -1;
     const onHome = o.request.clientKey && shard.region === o.home && shard.index === homeIndex;
     degraded = picked.degraded && !onHome;
@@ -199,7 +201,8 @@ export async function admitWithRetry(o: {
       return { result, attempt, shard, degraded, home };
     } catch (error) {
       // No answer, an overloaded object or another failure: the next attempt goes to another object; a reset: once more
-      // to the same one, on a new stub (docs/request-path-availability.md M4).
+      // to the same one, on a new stub (docs/request-path-availability.md M4). Never retry an overloaded object (P7).
+      if (durableObjectOverloaded(error)) overloadedShards.add(`${shard.region}/${shard.index}`);
       ended = { shard, how: durableObjectReset(error) ? "reset" : "silent" };
       attempt++;
     }
@@ -321,7 +324,7 @@ export function shardRetryBackoffMs(attempt: number, random: () => number = Math
   return Math.min(SHARD_RETRY_MAX_MS, SHARD_RETRY_BASE_MS * random() * 2 ** attempt);
 }
 
-async function retrySame<T extends { ok: boolean; code?: string }>(call: () => Promise<T>, timing: RetryTiming, unavailable: T): Promise<T> {
+async function retrySame<T extends { ok: boolean; code?: string }>(call: () => Promise<T>, timing: RetryTiming, unavailable: T, overloaded: T): Promise<T> {
   const clock = timing.clock ?? Date.now;
   const deadline = clock() + timing.budgetMs;
   for (let failed = 0; ; failed++) {
@@ -330,8 +333,11 @@ async function retrySame<T extends { ok: boolean; code?: string }>(call: () => P
     try {
       const result = await within(call(), Math.min(timing.attemptMs, left), timing.retryTimers);
       // `unavailable` from the shard means its batch could not be written: it restarted, try again.
-      if (result.ok || result.code !== "unavailable") return result;
-    } catch {
+      // Never retry a result already marked `overloaded: true` (P7).
+      if (result.ok || result.code !== "unavailable" || (result as { overloaded?: unknown }).overloaded === true) return result;
+    } catch (error) {
+      // Never retry an overloaded Durable Object (P7); mark the local result so fg->bg wrappers also skip retrying.
+      if (durableObjectOverloaded(error)) return overloaded;
       // The shard restarted or did not answer; the same token settles exactly once.
     }
     // Backed off within the budget: a wait that would pass it ends the retries now.
@@ -343,10 +349,20 @@ async function retrySame<T extends { ok: boolean; code?: string }>(call: () => P
 
 /** Settles at the token's shard, retrying with the same token until it answers. */
 export function settleWithRetry(locate: ShardLocator, input: SettleInput, timing: RetryTiming): Promise<SettleResult> {
-  return retrySame(() => locate(input.token.shard).settle(input), timing, { ok: false, code: "unavailable", message: "the shard did not answer within the budget" });
+  return retrySame(
+    () => locate(input.token.shard).settle(input),
+    timing,
+    { ok: false, code: "unavailable", message: "the shard did not answer within the budget" },
+    { ok: false, code: "unavailable", message: "the account shard reported overloaded", overloaded: true },
+  );
 }
 
 /** Releases at the token's shard, retrying with the same token until it answers. */
 export function releaseWithRetry(locate: ShardLocator, input: ReleaseInput, timing: RetryTiming): Promise<ReleaseResult> {
-  return retrySame(() => locate(input.token.shard).release(input), timing, { ok: false, code: "unavailable", message: "the shard did not answer within the budget" });
+  return retrySame(
+    () => locate(input.token.shard).release(input),
+    timing,
+    { ok: false, code: "unavailable", message: "the shard did not answer within the budget" },
+    { ok: false, code: "unavailable", message: "the account shard reported overloaded", overloaded: true },
+  );
 }

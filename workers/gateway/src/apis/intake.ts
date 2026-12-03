@@ -8,9 +8,11 @@ import { type Json, isObject } from "@gray/json";
 import { type ApiRequest, type MediaRoute, decodeApi, serviceableApi, takesForm } from "@gray/media";
 import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, modeSourceOf, resolveRoutingParams, takeRouting as takeRoutingParams } from "@gray/routing";
 import { modelScopeRefusal } from "../auth.ts";
+import { defaultClientLeftGuard } from "../client.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
 import { laneRoutingParamsInBody } from "../lane/hooks.ts";
+import { routeClassOfRoutes } from "../lane/observability.ts";
 import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, statedModel } from "../lane/standard-api.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import { mediaRouteOf, mediaSettings } from "../media.ts";
@@ -187,7 +189,21 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
   const jsonBytes = Math.min(cfg.bodyParseMaxBytes, lane.timing.bodyMaxBytes);
   // The client's upload is REQUEST_BODY_MS's, not the pre phase's.
   run.budget.pause();
-  const body = await readEntryBody(run.request, run.protocol, form, { jsonBytes, formBytes: cfg.laneFormMaxBytes, waitMs: cfg.requestBodyMs, pooledBytes: cfg.laneFormHeldMaxBytes }, run.answerShare, (bytes) => run.retained.set("request_body", bytes));
+  const body = await readEntryBody(
+    run.request,
+    run.protocol,
+    form,
+    {
+      jsonBytes,
+      formBytes: cfg.laneFormMaxBytes,
+      waitMs: cfg.requestBodyMs,
+      pooledBytes: cfg.laneFormHeldMaxBytes,
+      owner: key.workspaceId,
+      ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
+    },
+    run.answerShare,
+    (bytes) => run.retained.set("request_body", bytes),
+  );
   run.budget.resume();
   if (body instanceof ApiError) return refuse(run, body, "body");
   if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "body");
@@ -238,6 +254,19 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
     throw error;
   }
   if (named.tag !== null) api = { ...api, model: named.model };
+  if (api.stream) {
+    const guard = run.deps.clientLeftGuard ?? defaultClientLeftGuard;
+    const allowed = guard.check(key.keyId, run.deps.clock());
+    if (!allowed.allowed) {
+      return refuse(
+        run,
+        new ApiError(429, "key_rate_limit")
+          .withRetryAfter(BigInt(allowed.retryAfterSeconds))
+          .withMessage("Streaming requests are temporarily throttled for this key after repeated disconnected streams that could not be billed. Retry after the backoff or use non-streaming requests."),
+        "key_rate",
+      );
+    }
+  }
   run.entryBody = body;
   run.laneReceivedHash = await entryBodyHash(body);
   return route(run, snapshot, key, api);
@@ -253,6 +282,7 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   // A streamed request that only routes without streaming could take is told which capability it needs (400
   // `unsupported_capability` naming streaming, apis/mod.rs `capability_unproved`), not to retry for a provider.
   if (records.length === 0) return refuse(run, unrouted(snapshot, { ...contract(api.model, run.protocol), stream: api.stream }, run.protocol, now, false, undefined, run.preference), "routes");
+  run.routeClass = routeClassOfRoutes(records);
   // The customer's own filter, applied as the generation path applies it (`retain_admitted`): a reference
   // naming nothing registered, or a filter that leaves no route, refuses the request (400). No lane relay serves a
   // model API, so no verifiable route does: a `verifiable` request is told none serves it.
@@ -265,9 +295,11 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
     }
     return refuse(run, new ApiError(400, admitted.code), "routes");
   }
+  if (admitted.routes.length > 0) run.routeClass = routeClassOfRoutes(admitted.routes);
   const region = snapshot.workspaces[key.workspaceId]?.region ?? "any";
   const inRegion = admitted.routes.filter((r) => regionMatches(region, r.serviceRegion));
   if (inRegion.length === 0) return refuse(run, new ApiError(503, "region_unavailable"), "region");
+  run.routeClass = routeClassOfRoutes(inRegion);
   // The entry opens no Gray-sealed credential: an attempt takes its provider's key from the entry's own table
   // (`entryKey`), and a lane without that table (a relay stack VM) serves none of these routes.
   const strictSelectors = api.strictSelectors === true;

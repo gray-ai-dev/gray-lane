@@ -345,7 +345,7 @@ export function restRoute(run: AttemptRun, attempt: Attempt, reading: RestReadin
   const roots = run.io.endpointRoots;
   if (roots === null || untilMs <= sinceMs) return;
   const routes = (run.routing.snapshot?.routes ?? []).filter((route) => route.endpointId === r.endpointId);
-  const filing = fileRest(roots, routes, r, known.key, decided, { sinceMs, untilMs, status: status ?? null, said: reading.said ?? null }, region);
+  const filing = fileRest(roots, routes, r, known.key, decided, { sinceMs, untilMs, status: status ?? null, said: reading.said ?? null }, region, run.deps.cfg.endpointRootFileRestTimeoutMs);
   run.admitting.restFilings.add(restRoots(routes, r, decided.scope), filing);
   run.ctx.waitUntil(filing);
 }

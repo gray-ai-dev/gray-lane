@@ -52,17 +52,25 @@ export const RPC_SURFACES = {
     callee: "credit-api",
     target: "AccountShardDO",
     kind: "object",
-    callers: ["gateway", "jobs", "lane-bridge", "credit-api", "console"],
+    callers: ["jobs", "credit-api", "console"],
     calls: ["admit", "count", "settle", "release", "push", "recall", "spendNow", "claim", "arbitrate", "drain", "refill", "audit", "storedItems", "books"],
   },
   accountRoot: {
     callee: "credit-api",
     target: "AccountDO",
     kind: "object",
-    callers: ["gateway", "jobs", "console", "credit-signer", "credit-api", "lane-bridge"],
+    callers: ["jobs", "console", "credit-signer", "credit-api"],
     calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView"],
     // The tests' seams: the relayer stub of a lane, and the clock (an instance field, which RPC does not reach).
     hooks: ["relayer", "clock"],
+  },
+  // Capability-scoped runtime entrypoint for internet-facing gateway and lane-bridge callers (LED-34).
+  accountRuntime: {
+    callee: "credit-api",
+    target: "AccountRuntimeEntrypoint",
+    kind: "entrypoint",
+    callers: ["gateway", "lane-bridge"],
+    calls: ["admit", "count", "settle", "release", "keyRevoked"],
   },
   // The signer's objects keep the tests' seams as instance fields (credit/src/signer/base.ts), which RPC does not reach.
   signerRelayer: { callee: "credit-signer", target: "RelayerDO", kind: "object", callers: ["credit-api", "credit-signer"], calls: ["enqueue", "inspect", "handleLane", "laneStatus"], hooks: ["clock", "rpcFetch"] },
@@ -73,8 +81,24 @@ export const RPC_SURFACES = {
     callee: "jobs",
     target: "ConfigDO",
     kind: "object",
-    callers: ["gateway", "lane-bridge", "console", "jobs"],
+    callers: ["console", "jobs"],
     calls: ["current", "putDebtMode", "debtMode", "catalog", "ensure", "rebuild", "status", "emergencyRevoke", "tellAgain", "syncReferenceCatalog", "routeFailureSignal"],
+  },
+  // Read-only ConfigDO entrypoint for lane-bridge (GW-33).
+  configReader: {
+    callee: "jobs",
+    target: "ConfigReaderEntrypoint",
+    kind: "entrypoint",
+    callers: ["lane-bridge"],
+    calls: ["current"],
+  },
+  // Narrow runtime ConfigDO entrypoint for gateway (GW-33, LED-39).
+  gatewayConfig: {
+    callee: "jobs",
+    target: "GatewayConfigEntrypoint",
+    kind: "entrypoint",
+    callers: ["gateway"],
+    calls: ["current", "tellAgain", "routeFailureSignal"],
   },
   configReplica: { callee: "jobs", target: "ConfigReplicaDO", kind: "object", callers: ["gateway", "lane-bridge", "jobs"], calls: ["current", "version", "snapshot", "gatewaySnapshot", "debtMode"] },
   round: {
@@ -82,7 +106,7 @@ export const RPC_SURFACES = {
     target: "RoundDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized"],
+    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint"],
   },
   endpointRoot: {
     callee: "gateway",
@@ -107,7 +131,7 @@ export const RPC_SURFACES = {
   publicSetup: { callee: "console", target: "PublicSetup", kind: "entrypoint", callers: ["gateway"], calls: ["fetch", "keyStatus"] },
   consoleBackground: { callee: "console", target: "ConsoleBackground", kind: "entrypoint", callers: ["jobs"], calls: ["refreshReconciliationCases", "requestReverify"] },
   laneStackConfig: { callee: "console", target: "LaneStackConfig", kind: "entrypoint", callers: ["lane-bridge"], calls: ["bridgeKeys", "stackConfig", "proxyChecks", "stackRules", "stackReport", "stackTests", "debugShares", "vaultGet", "vaultPut", "vaultShareNonce", "vaultShare", "stackInstance", "entryRole"] },
-  laneStackSignals: { callee: "console", target: "LaneStackSignals", kind: "entrypoint", callers: ["lane-watch"], calls: ["releaseList", "runningRelays", "peerConnectivity"] },
+  laneStackSignals: { callee: "console", target: "LaneStackSignals", kind: "entrypoint", callers: ["lane-watch"], calls: ["releaseList", "runningRelays", "peerConnectivity", "signEntryRefusalsRead"] },
   // `endpoint.credential` (docs/design/lane-provider-routes.md section 3.2): a provider endpoint's key sealed to a lane
   // entry's one-time key, an entrypoint of its own so the binding that reads relay stacks' configuration reaches no key.
   laneEndpointCredentials: { callee: "console", target: "LaneEndpointCredentials", kind: "entrypoint", callers: ["lane-bridge"], calls: ["endpointCredential"] },
@@ -127,6 +151,7 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // lane_watch_peer_notice_failed while keeping its own health and list checks running.
   "laneStackSignals.runningRelays": "lane-watch/test/workerd/watch.test.ts > a gray-console of a release before runningRelays and peerConnectivity: warns and keeps its own lines",
   "laneStackSignals.peerConnectivity": "lane-watch/test/workerd/watch.test.ts > a gray-console of a release before runningRelays and peerConnectivity: warns and keeps its own lines",
+  "laneStackSignals.signEntryRefusalsRead": "lane-watch/test/workerd/watch.test.ts > a gray-console of a release before runningRelays and peerConnectivity: warns and keeps its own lines",
   // An operator's credit of a held deposit (gray-console POST /api/v1/ops/deposits/{id}/resolve) reads GrayCredit's caps
   // through the jobs' `chain` object first: a gray-jobs of a release before `mintCaps` throws, and the console answers
   // 503 mint_caps_unavailable and changes nothing.
@@ -195,6 +220,29 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // verifies finalized revert proof on chain through jobs' `chain` object first: a gray-jobs of a release before
   // `verifyCardMintRevertFinalized` throws, and the console answers 503 card_revert_proof_unavailable and changes nothing.
   "round.verifyCardMintRevertFinalized": "console/test/workerd/card-orders-disputes.test.ts > a gray-jobs of a release before verifyCardMintRevertFinalized: 503 card_revert_proof_unavailable, nothing written",
+  // An operator's refund of a `mint_requested` deposit whose rejected mint has no recorded tx hash (gray-console
+  // POST /api/v1/ops/deposits/{id}/resolve) verifies finalized absence of a `Minted` event on chain through jobs'
+  // `chain` object first: an older gray-jobs lacks `verifyMintAbsentFinalized` and console answers 503 deposit_mint_proof_unavailable.
+  "round.verifyMintAbsentFinalized": "console/test/workerd/ops-deposits.test.ts > a gray-jobs of a release before verifyMintAbsentFinalized: 503 deposit_mint_proof_unavailable, nothing written",
+  // An operator's credit recovery of a recoverable rejected deposit mint routes `credit_mints` reopening through
+  // jobs' `mints` object (`reopenRejectedDepositMint`): an older gray-jobs lacks the method and console answers 503 credit_unavailable.
+  "round.reopenRejectedDepositMint": "console/test/workerd/ops-deposits.test.ts > a gray-jobs of a release before reopenRejectedDepositMint: 503 credit_unavailable, nothing written",
+  // Narrow runtime account entrypoint for gateway and lane-bridge (LED-34): credit-api deploys before gateway and
+  // lane-bridge; if a callee lacks a method during skew, admission/rate/revocation fail closed with 503/502 and
+  // settle/release retry cleanly without throwing 500.
+  "accountRuntime.admit": "gateway/test/workerd/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint missing methods fail closed without 500",
+  "accountRuntime.count": "gateway/test/workerd/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint missing methods fail closed without 500",
+  "accountRuntime.settle": "gateway/test/workerd/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint missing methods fail closed without 500",
+  "accountRuntime.release": "gateway/test/workerd/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint missing methods fail closed without 500",
+  "accountRuntime.keyRevoked": "gateway/test/workerd/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint missing methods fail closed without 500",
+  // Read-only ConfigDO entrypoint for lane-bridge (GW-33): jobs deploys before lane-bridge; if ConfigReaderEntrypoint
+  // lacks `current`, lane-bridge returns 502 object_unavailable.
+  "configReader.current": "lane-bridge/test/workerd/entrypoint-isolation.test.ts > ConfigReaderEntrypoint missing current returns 502 object_unavailable",
+  // Narrow runtime ConfigDO entrypoint for gateway (GW-33, LED-39): jobs deploys before gateway; missing methods fall
+  // back or warn cleanly without breaking serving.
+  "gatewayConfig.current": "gateway/test/workerd/entrypoint-isolation.test.ts > GatewayConfigEntrypoint missing current fails closed cleanly",
+  "gatewayConfig.tellAgain": "gateway/test/workerd/endpoint.test.ts > a root whose storage started over waits for the hourly re-send when gray-jobs is of a release before tellAgain",
+  "gatewayConfig.routeFailureSignal": "gateway/test/workerd/auto-reverify.test.ts > a gray-jobs of a release before routeFailureSignal: warns and keeps serving",
 };
 
 /** Each call taken off a list since the previous release's lists, as `<surface>.<call>`: why no release that runs calls it. */
@@ -254,4 +302,23 @@ export function rpcProblems(previous: Readonly<Record<string, readonly string[]>
     ...removed.filter((c) => RETIRED_CALLS[c] === undefined).map((c) => `${c} is gone, but an older caller may still call it: keep it, or name it in RETIRED_CALLS with why no release that runs calls it`),
     ...added.filter((c) => ADDED_CALLS[c] === undefined).map((c) => `${c} is new: an older callee lacks it; name in ADDED_CALLS the test of its callers' answer then (a missing() fault)`),
   ];
+}
+
+const RPC_DISPOSE = (Symbol as { readonly dispose?: symbol }).dispose;
+
+/**
+ * Materializes a plain-data Durable Object RPC return value via `structuredClone` and disposes any
+ * underlying workerd RPC stub handle (`Symbol.dispose`, including callable stubs where `typeof` is
+ * `"function"`) before returning it across a `WorkerEntrypoint` boundary.
+ */
+export function detachRpcValue<T>(value: T): T {
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) return value;
+  try {
+    return structuredClone(value);
+  } finally {
+    if (RPC_DISPOSE !== undefined) {
+      const dispose = (value as Record<symbol, unknown>)[RPC_DISPOSE];
+      if (typeof dispose === "function") (dispose as () => void).call(value);
+    }
+  }
 }

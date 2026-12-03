@@ -36,26 +36,6 @@ const ENVELOPE_BYTES = 4096n;
 
 const FIELDS = ["model", "input", "encoding_format", "dimensions"];
 
-/** Most model widths cached in one isolate (bounds global WIDTHS memory). */
-export const MAX_WIDTH_ENTRIES = 1024;
-
-/**
- * The width of the last valid answer without `dimensions`, by requested model: bounded to
- * MAX_WIDTH_ENTRIES and strictly within 1..=MAX_DIMENSIONS so a rogue upstream cannot poison or
- * exhaust the isolate's width cache.
- */
-const WIDTHS = new Map<string, bigint>();
-
-function rememberWidth(model: string, width: bigint): void {
-  if (width < 1n || width > MAX_DIMENSIONS) return;
-  if (WIDTHS.has(model)) WIDTHS.delete(model);
-  else if (WIDTHS.size >= MAX_WIDTH_ENTRIES) {
-    const oldest = WIDTHS.keys().next().value;
-    if (oldest !== undefined) WIDTHS.delete(oldest);
-  }
-  WIDTHS.set(model, width);
-}
-
 /** What a request asks for, and so what its answer must hold. */
 export interface Expected {
   readonly inputs: number;
@@ -75,7 +55,9 @@ export function decodeEmbeddings(received: Received, responseBytes: number): Api
     if (typeof error === "string") throw invalid(error);
     throw error;
   }
-  const width = expected.dimensions ?? WIDTHS.get(model) ?? ASSUMED_DIMENSIONS;
+  // Pre-routing sizing uses the client-requested `dimensions` or the static `ASSUMED_DIMENSIONS`
+  // floor (`GW-14`), avoiding mutable isolate-global width caches that a single rogue provider could poison.
+  const width = expected.dimensions ?? ASSUMED_DIMENSIONS;
   const max = maxInputs(width, expected.base64, responseBytes);
   if (BigInt(expected.inputs) > max) throw tooLarge(width, max, expected.base64, responseBytes);
   return {
@@ -226,7 +208,6 @@ export function embeddingsAnswer(api: ApiRequest, shape: EmbeddingsShape, billsU
   if (inputTokens === 0n) throw apiError(502, "billing_usage_invalid");
   const m = { counters: { ...ZERO_COUNTERS, input_tokens: inputTokens }, raw: present, unit: undefined };
   checkMetered("open_ai_embeddings", api.bound, m, billsUnits);
-  if (expected.dimensions === undefined) rememberWidth(api.model, width);
   return metered(m);
 }
 
@@ -321,14 +302,4 @@ export function inputUsage(usage: Json): bigint | undefined {
   }
   const evidenced = optionalCounter(usage, "prompt_tokens") !== undefined || optionalCounter(usage, "total_tokens") !== undefined;
   return evidenced ? tokens : undefined;
-}
-
-/** For tests: forget the widths learned so far. */
-export function forgetWidths(): void {
-  WIDTHS.clear();
-}
-
-/** For tests: `learn_width`. */
-export function learnWidth(model: string, width: bigint): void {
-  rememberWidth(model, width);
 }

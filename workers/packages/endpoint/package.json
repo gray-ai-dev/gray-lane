@@ -21,7 +21,7 @@
   },
   "devDependencies": {
     "@gray/conformance": "0.0.0",
-    "fast-check": "4.10.2",
+    "fast-check": "4.11.0",
     "pure-rand": "8.4.2"
   }
 }

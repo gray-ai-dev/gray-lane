@@ -30,12 +30,24 @@ export interface PolicyRecord {
   readonly claim: PolicyClaim;
 }
 
-/** The options of a store: the same caps `preparePolicy` takes. */
+/** The options of a store: the same caps `preparePolicy` takes, plus freshness and high-water bounds. */
 export interface PolicyStoreOptions {
   readonly limits?: PolicyLimitOverrides;
   readonly maxAppendBytes?: number;
   readonly maxAppendItems?: number;
+  /** TEE-06: clock in Unix seconds for `issued_at` / `expires_at` checks; defaults to `Math.floor(Date.now() / 1000)`. */
+  readonly now?: () => bigint;
+  /** TEE-06: maximum age in seconds for claims carrying `issued_at` without `expires_at`. */
+  readonly maxAgeSeconds?: bigint;
+  /** TEE-06: allowed future clock skew in seconds for `issued_at`. */
+  readonly maxSkewSeconds?: bigint;
+  /** TEE-06: bounded per-boot `relayId -> lastAcceptedVersion` tombstone table size. */
+  readonly maxHighWaterEntries?: number;
+  /** TEE-06: optional initial per-relay version floor carried across relay store recreation. */
+  readonly initialHighWater?: ReadonlyMap<string, bigint>;
 }
+
+export const DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES = 10_000;
 
 /** One relay's policy store. */
 export interface PolicyStore {
@@ -51,21 +63,53 @@ export interface PolicyStore {
   readonly get: (relayId: string) => PolicyRecord | undefined;
   /** The relays that have a policy, in the order they were accepted. */
   readonly relays: () => readonly string[];
+  /** TEE-06: drop a relay's prepared module and templates while retaining its monotonic version high-water for the boot. */
+  readonly clearRelay: (relayId: string) => boolean;
 }
 
 /** An empty store. Pure code: the map lives in this isolate, nothing is written anywhere. */
 export function createPolicyStore(options: PolicyStoreOptions = {}): PolicyStore {
   const records = new Map<string, PolicyRecord>();
+  const highWater = new Map<string, bigint>(options.initialHighWater);
+  const maxHighWaterEntries = options.maxHighWaterEntries ?? DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES;
+
+  function recordHighWater(relayId: string, version: bigint): void {
+    const prev = highWater.get(relayId);
+    const next = prev !== undefined && prev > version ? prev : version;
+    if (prev !== undefined) {
+      highWater.delete(relayId);
+    } else if (highWater.size >= maxHighWaterEntries) {
+      let evicted = false;
+      for (const key of highWater.keys()) {
+        if (!records.has(key)) {
+          highWater.delete(key);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) {
+        const oldest = highWater.keys().next().value;
+        if (oldest !== undefined) highWater.delete(oldest);
+      }
+    }
+    highWater.set(relayId, next);
+  }
+
   return {
     async accept(bundle, relayPublicKey) {
-      const verified = await verifyPolicyBundle(bundle, relayPublicKey);
+      const verified = await verifyPolicyBundle(bundle, relayPublicKey, {
+        ...(options.now === undefined ? {} : { nowSecs: options.now() }),
+        ...(options.maxAgeSeconds === undefined ? {} : { maxAgeSeconds: options.maxAgeSeconds }),
+        ...(options.maxSkewSeconds === undefined ? {} : { maxSkewSeconds: options.maxSkewSeconds }),
+      });
       if (!verified.ok) return verified;
       const previous = records.get(bundle.relayId);
-      if (previous !== undefined) {
-        if (bundle.version < previous.policy.version) {
+      const floor = previous !== undefined ? previous.policy.version : highWater.get(bundle.relayId);
+      if (floor !== undefined) {
+        if (bundle.version < floor) {
           return refusal("version_rollback", "the bundle's version is below the policy this relay already has");
         }
-        if (bundle.version === previous.policy.version) {
+        if (bundle.version === floor) {
           return refusal("version_replay", "the bundle's version is the policy this relay already has");
         }
       }
@@ -85,6 +129,7 @@ export function createPolicyStore(options: PolicyStoreOptions = {}): PolicyStore
       if (!prepared.ok) return prepared;
       const record: PolicyRecord = { policy: prepared.policy, claim: verified.claim };
       records.set(bundle.relayId, record);
+      recordHighWater(bundle.relayId, bundle.version);
       return { ok: true, record, previous: previous === undefined ? null : previous.policy.version };
     },
     get(relayId) {
@@ -92,6 +137,11 @@ export function createPolicyStore(options: PolicyStoreOptions = {}): PolicyStore
     },
     relays() {
       return [...records.keys()];
+    },
+    clearRelay(relayId) {
+      const held = records.get(relayId);
+      if (held !== undefined) recordHighWater(relayId, held.policy.version);
+      return records.delete(relayId);
     },
   };
 }

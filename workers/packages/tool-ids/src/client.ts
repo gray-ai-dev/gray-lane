@@ -6,7 +6,7 @@
  * (deletion.ts). Pure code: the calls go through the locator the caller hands in (the request's
  * connections, outbound.ts; a deletion's own calls).
  */
-import { durableObjectReset, type LocationHint } from "@gray/config";
+import { durableObjectRetryable, type LocationHint } from "@gray/config";
 import { FIND_MAX_BYTES } from "./find.ts";
 import type { FindAnswer, IssueAnswer, IssuedRow } from "./shard.ts";
 import { everyShard, type ShardPlace } from "./shards.ts";
@@ -100,18 +100,19 @@ export async function lookupRows(
 }
 
 /**
- * One call to an entry shard within `timeoutMs`, or null when it did not answer or failed. A shard reset under the call
- * (a deploy, a storage reset) restarts at once with its storage, and its rows live there alone: it is asked once more,
- * on a new stub, within what is left (docs/request-path-availability.md M4).
+ * One call to an entry shard within `timeoutMs`, or null when it did not answer or failed. On a retryable Durable
+ * Object failure (`.retryable === true` or a deploy / storage reset, never `.overloaded === true`), it is tried once
+ * more on a fresh stub within what is left (docs/request-path-availability.md M4).
  */
 async function onceMoreAfterReset<T>(call: (ms: number) => Promise<T>, timeoutMs: number, timers: CallTimers | undefined, clock: () => number): Promise<T | null> {
   const deadline = clock() + timeoutMs;
   for (let tries = 0; ; tries++) {
     const left = deadline - clock();
+    if (left <= 0) return null;
     try {
       return await within(call(left), left, timers);
     } catch (error) {
-      if (tries > 0 || !durableObjectReset(error) || deadline - clock() <= 0) return null;
+      if (tries > 0 || !durableObjectRetryable(error) || deadline - clock() <= 0) return null;
     }
   }
 }

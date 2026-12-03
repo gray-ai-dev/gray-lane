@@ -14,7 +14,7 @@ import { ApiError } from "@gray/errors";
 import { type Protocol, upstreamAuthHeaders } from "@gray/protocol";
 import { type Json, type SerdeObject, get, parseStrictBytes } from "@gray/json";
 import { checkEvidence, customerRates, parseEvidence, storedEvidence, usageCost } from "@gray/ledger-keys";
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { apiError, type Outgoing } from "./common.ts";
 import { type EgressPolicy, type Fetcher, readCapped, vetUrl } from "./egress.ts";
 import type { MediaRoute } from "./types.ts";
@@ -560,15 +560,27 @@ export async function contentSource(
   return mediaAnswer(fetcher, response, url.toString(), egress, limits, method);
 }
 
-/** `media_type`: a video or image type without parameters, else `application/octet-stream`. */
+/** Safe raster image and video MIME types allowed through `mediaType` (`GW-17`; excludes `image/svg+xml`). */
+const SAFE_MEDIA_TYPES = new Set([
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+  "video/ogg",
+  "video/mpeg",
+  "video/x-matroska",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/bmp",
+]);
+
+/** `media_type`: an allowlisted raster image or video type without parameters, else `application/octet-stream` (`GW-17`). */
 export function mediaType(contentType: string | null): string {
   if (contentType === null || !/^[\t\x20-\x7e]*$/.test(contentType)) return "application/octet-stream";
   const essence = (contentType.split(";")[0] as string).trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
-  const slash = essence.indexOf("/");
-  if (slash < 0) return "application/octet-stream";
-  const kind = essence.slice(0, slash);
-  const sub = essence.slice(slash + 1);
-  return (kind === "video" || kind === "image") && sub.length > 0 && sub.length <= 64 && /^[a-z0-9.+-]+$/.test(sub) ? essence : "application/octet-stream";
+  return SAFE_MEDIA_TYPES.has(essence) ? essence : "application/octet-stream";
 }
 
 /** What a caller of `streamMedia` hears of the transfer: each chunk as it is handed on, and how it ended, once. */
@@ -605,7 +617,12 @@ export function streamMedia(upstream: Response, limits: ContentLimits, hooks: St
     void upstream.body?.cancel().catch(() => {});
     throw badGateway("upstream_content_too_large");
   }
-  const headers = new Headers({ "content-type": mediaType(upstream.headers.get("content-type")) });
+  const headers = new Headers({
+    "content-type": mediaType(upstream.headers.get("content-type")),
+    "x-content-type-options": "nosniff",
+    "content-disposition": "attachment",
+    "content-security-policy": "default-src 'none'; sandbox",
+  });
   if (length !== null && /^[0-9]+$/.test(length)) headers.set("content-length", length);
   if (hooks.head === true) {
     void upstream.body?.cancel().catch(() => {});

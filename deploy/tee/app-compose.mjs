@@ -2256,7 +2256,7 @@ function checkEntryPeerlink(services, label, problems) {
  * `TLS_REPLICA_DOMAIN_PATTERN`), the pattern must share `domain`'s parent zone and never render `domain`; extra
  * replica patterns (`allowCrossZone: true`) may live in another zone (e.g. `lane-{n}.usefallback.com` beside `api.gray.ai`).
  */
-function replicaPatternProblem(pattern, domain, { allowCrossZone = false, allowPlaceholders = false } = {}) {
+export function replicaPatternProblem(pattern, domain, { allowCrossZone = false, allowPlaceholders = false } = {}) {
   if (typeof pattern !== "string") return "is not a string";
   if (pattern.split(REPLICA_PLACEHOLDER).length !== 2) return `does not hold ${REPLICA_PLACEHOLDER} exactly once`;
   const dot = pattern.indexOf(".");
@@ -2315,7 +2315,7 @@ function checkEntryReplica(services, options, label, problems) {
 }
 
 /** `--tls-extra-domains`: one or more comma-separated lowercase DNS hostnames, none `.invalid`, no whitespace, no duplicates. */
-function validateExtraTlsDomains(text) {
+export function validateExtraTlsDomains(text) {
   if (typeof text !== "string" || text === "") {
     throw new Error("--tls-extra-domains must be one or more comma-separated lowercase DNS hostnames");
   }
@@ -2333,7 +2333,7 @@ function validateExtraTlsDomains(text) {
 }
 
 /** `--tls-extra-replica-patterns`: one or more comma-separated patterns, each valid per `replicaPatternProblem`. */
-function validateExtraTlsReplicaPatterns(text) {
+export function validateExtraTlsReplicaPatterns(text) {
   if (typeof text !== "string" || text === "") {
     throw new Error("--tls-extra-replica-patterns must be one or more comma-separated replica name patterns");
   }
@@ -2346,6 +2346,139 @@ function validateExtraTlsReplicaPatterns(text) {
     seen.add(pattern);
   }
   return text;
+}
+
+/**
+ * Canonical validator for entry multi-SAN extra static domains and extra replica patterns, shared by
+ * `checkEntryExtraTls` (compose.yaml) and `release.mjs` (`environments.json` profile validation).
+ * Checks non-empty string arrays, valid lower-case DNS names / `{n}` patterns, no `.invalid` (unless
+ * `allowPlaceholders`), no duplicates, no all-pairs collisions across primary domain + primary replica pattern
+ * (1..REPLICA_MAX) + extra static domains + extra replica patterns (1..REPLICA_MAX), primary replica requirement for
+ * extra replica patterns, and total SAN count <= ACME_NAMES_MAX (32).
+ */
+export function extraTlsProblems({
+  domain,
+  replicaPattern,
+  extraDomains,
+  extraReplicaPatterns,
+  allowPlaceholders = false,
+  names = {},
+}) {
+  const domainLabel = names.domain ?? "TLS_DOMAIN";
+  const replicaLabel = names.replicaPattern ?? REPLICA_PATTERN_ENV;
+  const extraDomainsLabel = names.extraDomains ?? EXTRA_TLS_DOMAINS_ENV;
+  const extraPatternsLabel = names.extraReplicaPatterns ?? EXTRA_TLS_REPLICA_PATTERNS_ENV;
+  const replicaRequirement = names.replicaRequirement ?? `${REPLICA_PATTERN_ENV} and ${REPLICA_ENV}`;
+  const out = [];
+  if (extraDomains === undefined && extraReplicaPatterns === undefined) return out;
+
+  // All-pairs collision table across static domain, primary replica p(1..16), static extras, and extra patterns e_k(1..16).
+  const claimed = new Map();
+  if (typeof domain === "string" && domain !== "") {
+    claimed.set(domain, { source: "domain", text: `${domainLabel} ${domain}` });
+  }
+  if (typeof replicaPattern === "string" && replicaPatternProblem(replicaPattern, undefined, { allowPlaceholders }) === null) {
+    for (let index = 1; index <= REPLICA_MAX; index += 1) {
+      const host = replicaPattern.replace(REPLICA_PLACEHOLDER, String(index));
+      if (!claimed.has(host)) claimed.set(host, { source: "replicaPattern", text: `${replicaLabel} (replica ${index})` });
+    }
+  }
+
+  let staticCount = 0;
+  if (extraDomains !== undefined) {
+    if (!Array.isArray(extraDomains) || extraDomains.length === 0) {
+      out.push(`${extraDomainsLabel} must be a non-empty list of lowercase DNS hostnames`);
+    } else {
+      for (const name of extraDomains) {
+        if (typeof name !== "string") {
+          out.push(`${extraDomainsLabel} has a non-string entry`);
+          continue;
+        }
+        if (name === "") {
+          out.push(`${extraDomainsLabel} has an empty entry`);
+          continue;
+        }
+        if (!TLS_HOST.test(name)) {
+          out.push(`${extraDomainsLabel} entry '${name}' is not a lowercase DNS hostname`);
+          continue;
+        }
+        if (!allowPlaceholders && (name.endsWith(".invalid") || name === "invalid")) {
+          out.push(`${extraDomainsLabel} entry '${name}' is reserved for documentation (RFC 2606) and cannot be certified`);
+          continue;
+        }
+        const existing = claimed.get(name);
+        if (existing !== undefined) {
+          if (existing.source === "domain") out.push(`${extraDomainsLabel} entry '${name}' repeats ${domainLabel}`);
+          else if (existing.source === "replicaPattern") out.push(`${extraDomainsLabel} entry '${name}' collides with ${existing.text}`);
+          else out.push(`${extraDomainsLabel} lists '${name}' more than once`);
+          continue;
+        }
+        claimed.set(name, { source: "extraDomains", text: `${extraDomainsLabel} entry '${name}'` });
+        staticCount += 1;
+      }
+    }
+  }
+
+  let patternCount = 0;
+  if (extraReplicaPatterns !== undefined) {
+    if (replicaPattern === undefined) {
+      out.push(`sets ${extraPatternsLabel} without ${replicaLabel}: extra replica patterns require ${replicaRequirement}`);
+    }
+    if (!Array.isArray(extraReplicaPatterns) || extraReplicaPatterns.length === 0) {
+      out.push(`${extraPatternsLabel} must be a non-empty list of replica name patterns`);
+    } else {
+      const seenPatterns = new Set();
+      const parsedPatterns = [];
+      for (const pattern of extraReplicaPatterns) {
+        if (typeof pattern !== "string") {
+          out.push(`${extraPatternsLabel} has a non-string entry`);
+          continue;
+        }
+        if (pattern === "") {
+          out.push(`${extraPatternsLabel} has an empty entry`);
+          continue;
+        }
+        const problem = replicaPatternProblem(pattern, undefined, { allowCrossZone: true, allowPlaceholders });
+        if (problem !== null) {
+          out.push(`${extraPatternsLabel} entry ${JSON.stringify(pattern)} ${problem}`);
+          continue;
+        }
+        if (seenPatterns.has(pattern)) {
+          out.push(`${extraPatternsLabel} lists ${JSON.stringify(pattern)} more than once`);
+          continue;
+        }
+        seenPatterns.add(pattern);
+        parsedPatterns.push(pattern);
+      }
+      patternCount = parsedPatterns.length;
+      const reportedCollision = new Set();
+      for (const pattern of parsedPatterns) {
+        for (let index = 1; index <= REPLICA_MAX; index += 1) {
+          const host = pattern.replace(REPLICA_PLACEHOLDER, String(index));
+          const existing = claimed.get(host);
+          if (existing !== undefined) {
+            const key = `${pattern}:${existing.source}:${existing.source === "extraDomains" ? host : ""}`;
+            if (!reportedCollision.has(key)) {
+              reportedCollision.add(key);
+              if (existing.source === "domain") {
+                out.push(`${extraPatternsLabel} entry ${JSON.stringify(pattern)} renders ${domainLabel} ${domain} for replica ${index}`);
+              } else {
+                out.push(`${extraPatternsLabel} entry ${JSON.stringify(pattern)} (replica ${index}) collides with ${existing.text} (${host})`);
+              }
+            }
+            continue;
+          }
+          claimed.set(host, { source: `extraReplicaPatterns:${pattern}`, text: `${extraPatternsLabel} ${JSON.stringify(pattern)} (replica ${index})` });
+        }
+      }
+    }
+  }
+
+  const totalNames = 1 + (replicaPattern !== undefined ? 1 : 0) + staticCount + patternCount;
+  if (totalNames > ACME_NAMES_MAX) {
+    out.push(`requests ${totalNames} certificate SANs per entry, exceeding ACME_NAMES_MAX (${ACME_NAMES_MAX})`);
+  }
+  return out;
 }
 
 /**
@@ -2375,105 +2508,35 @@ function checkEntryExtraTls(services, options, label, problems) {
   if (rawDomains === undefined && rawPatterns === undefined) return;
   const shared = environment.get("TLS_DOMAIN");
   const replicaPattern = environment.get(REPLICA_PATTERN_ENV);
-  const allowPlaceholders = options.allowPlaceholders === true;
 
-  // All-pairs collision table across static TLS_DOMAIN, primary replica p(1..16), static extras, and extra patterns e_k(1..16).
-  const claimed = new Map();
-  if (typeof shared === "string" && shared !== "") {
-    claimed.set(shared, { source: "TLS_DOMAIN", text: `TLS_DOMAIN ${shared}` });
-  }
-  if (typeof replicaPattern === "string" && replicaPatternProblem(replicaPattern, undefined, { allowPlaceholders }) === null) {
-    for (let index = 1; index <= REPLICA_MAX; index += 1) {
-      const domain = replicaPattern.replace(REPLICA_PLACEHOLDER, String(index));
-      if (!claimed.has(domain)) claimed.set(domain, { source: REPLICA_PATTERN_ENV, text: `${REPLICA_PATTERN_ENV} (replica ${index})` });
-    }
-  }
-
-  let staticCount = 0;
+  let extraDomains;
   if (rawDomains !== undefined) {
     if (typeof rawDomains !== "string" || rawDomains === "") {
       problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} must be one or more comma-separated lowercase DNS hostnames`);
     } else {
-      for (const name of rawDomains.split(",")) {
-        if (name === "") {
-          problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} has an empty entry`);
-          continue;
-        }
-        if (!TLS_HOST.test(name)) {
-          problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} entry '${name}' is not a lowercase DNS hostname`);
-          continue;
-        }
-        if (!allowPlaceholders && (name.endsWith(".invalid") || name === "invalid")) {
-          problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} entry '${name}' is reserved for documentation (RFC 2606) and cannot be certified`);
-          continue;
-        }
-        const existing = claimed.get(name);
-        if (existing !== undefined) {
-          if (existing.source === "TLS_DOMAIN") problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} entry '${name}' repeats TLS_DOMAIN`);
-          else if (existing.source === REPLICA_PATTERN_ENV) problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} entry '${name}' collides with ${existing.text}`);
-          else problems.push(`${label}: lane.${EXTRA_TLS_DOMAINS_ENV} lists '${name}' more than once`);
-          continue;
-        }
-        claimed.set(name, { source: EXTRA_TLS_DOMAINS_ENV, text: `${EXTRA_TLS_DOMAINS_ENV} entry '${name}'` });
-        staticCount += 1;
-      }
+      extraDomains = rawDomains.split(",");
     }
   }
-
-  let patternCount = 0;
+  let extraReplicaPatterns;
   if (rawPatterns !== undefined) {
-    if (replicaPattern === undefined) {
-      problems.push(`${label}: lane sets ${EXTRA_TLS_REPLICA_PATTERNS_ENV} without ${REPLICA_PATTERN_ENV}: extra replica patterns require ${REPLICA_PATTERN_ENV} and ${REPLICA_ENV}`);
-    }
     if (typeof rawPatterns !== "string" || rawPatterns === "") {
+      if (replicaPattern === undefined) {
+        problems.push(`${label}: lane sets ${EXTRA_TLS_REPLICA_PATTERNS_ENV} without ${REPLICA_PATTERN_ENV}: extra replica patterns require ${REPLICA_PATTERN_ENV} and ${REPLICA_ENV}`);
+      }
       problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} must be one or more comma-separated replica name patterns`);
     } else {
-      const seenPatterns = new Set();
-      const parsedPatterns = [];
-      for (const pattern of rawPatterns.split(",")) {
-        if (pattern === "") {
-          problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} has an empty entry`);
-          continue;
-        }
-        const problem = replicaPatternProblem(pattern, undefined, { allowCrossZone: true, allowPlaceholders });
-        if (problem !== null) {
-          problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} entry ${JSON.stringify(pattern)} ${problem}`);
-          continue;
-        }
-        if (seenPatterns.has(pattern)) {
-          problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} lists ${JSON.stringify(pattern)} more than once`);
-          continue;
-        }
-        seenPatterns.add(pattern);
-        parsedPatterns.push(pattern);
-      }
-      patternCount = parsedPatterns.length;
-      const reportedCollision = new Set();
-      for (const pattern of parsedPatterns) {
-        for (let index = 1; index <= REPLICA_MAX; index += 1) {
-          const domain = pattern.replace(REPLICA_PLACEHOLDER, String(index));
-          const existing = claimed.get(domain);
-          if (existing !== undefined) {
-            const key = `${pattern}:${existing.source}:${existing.source === EXTRA_TLS_DOMAINS_ENV ? domain : ""}`;
-            if (!reportedCollision.has(key)) {
-              reportedCollision.add(key);
-              if (existing.source === "TLS_DOMAIN") {
-                problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} entry ${JSON.stringify(pattern)} renders TLS_DOMAIN ${shared} for replica ${index}`);
-              } else {
-                problems.push(`${label}: lane.${EXTRA_TLS_REPLICA_PATTERNS_ENV} entry ${JSON.stringify(pattern)} (replica ${index}) collides with ${existing.text} (${domain})`);
-              }
-            }
-            continue;
-          }
-          claimed.set(domain, { source: `${EXTRA_TLS_REPLICA_PATTERNS_ENV}:${pattern}`, text: `${EXTRA_TLS_REPLICA_PATTERNS_ENV} ${JSON.stringify(pattern)} (replica ${index})` });
-        }
-      }
+      extraReplicaPatterns = rawPatterns.split(",");
     }
   }
-
-  const totalNames = 1 + (replicaPattern !== undefined ? 1 : 0) + staticCount + patternCount;
-  if (totalNames > ACME_NAMES_MAX) {
-    problems.push(`${label}: lane requests ${totalNames} certificate SANs per entry, exceeding ACME_NAMES_MAX (${ACME_NAMES_MAX})`);
+  for (const problem of extraTlsProblems({
+    domain: shared,
+    replicaPattern,
+    extraDomains,
+    extraReplicaPatterns,
+    allowPlaceholders: options.allowPlaceholders === true,
+  })) {
+    const separator = problem.startsWith("sets ") || problem.startsWith("requests ") ? " " : ".";
+    problems.push(`${label}: lane${separator}${problem}`);
   }
 }
 

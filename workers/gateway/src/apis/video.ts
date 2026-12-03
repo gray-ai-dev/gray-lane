@@ -5,7 +5,7 @@
 import { ApiError } from "@gray/errors";
 import { get } from "@gray/json";
 import { isVideoProviderId, readVideoObject } from "@gray/lane";
-import type { LaneVideoJob, LaneVideoJobCreate } from "@gray/lane-wire";
+import { videoJobClosed, type LaneVideoJob, type LaneVideoJobCreate } from "@gray/lane-wire";
 import { customerRates, storedEvidence, usageCost } from "@gray/ledger-keys";
 import { type ApiRequest, DEFAULT_RESERVED_SECONDS, VIDEO_CREATE_RESPONSE_BYTES, videoJobId } from "@gray/media";
 import { ZERO_COUNTERS } from "@gray/protocol";
@@ -192,10 +192,23 @@ export async function putVideoJob(run: ApiRunCore, io: VideoJobIo, job: LaneVide
 export async function persistVideoJobOrProbe(run: ApiRunCore, io: VideoJobIo, create: LaneVideoJobCreate): Promise<Awaited<ReturnType<VideoJobIo["store"]["put"]>> | null> {
   const put = await putVideoJob(run, io, create);
   if (put !== null) return put;
+  const probeDeadline = run.deps.clock() + VIDEO_PROBE_MS;
   try {
     const stored = await run.outbound.run(() => io.store.get(create.id, VIDEO_PROBE_MS));
     if (stored !== null) {
-      return { outcome: sameHold(stored.hold, create.hold) ? "same" : "conflict", job: stored };
+      const outcome = sameHold(stored.hold, create.hold) ? "same" : "conflict";
+      if (outcome === "same" && !videoJobClosed(stored)) {
+        const leftMs = Math.max(0, probeDeadline - run.deps.clock());
+        if (leftMs > 0) {
+          try {
+            // Re-run idempotent put so adopted timed-out writes also guarantee due-index membership (GW-24).
+            await run.outbound.run(() => io.store.put(create, run.deps.clock() + run.deps.cfg.videoPollIntervalMs, leftMs));
+          } catch {
+            // Best-effort: bridge video.put registers due-index before writing the job record.
+          }
+        }
+      }
+      return { outcome, job: stored };
     }
   } catch {
     console.warn(JSON.stringify({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: create.id, op: "get", tries: 1 }));

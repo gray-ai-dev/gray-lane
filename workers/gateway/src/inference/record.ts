@@ -15,6 +15,7 @@ import { viaEntryOf } from "../entry-forward.ts";
 import type { GateVerdict } from "../gate.ts";
 import { type KeyRateCount, countKeyRate } from "../key-rate.ts";
 import { laneSafeRecord } from "../lane/hooks.ts";
+import { entryRefusalReasonOf } from "../lane/observability.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { withoutTicket } from "../model-check.ts";
@@ -202,6 +203,9 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
   settleHeld(run, outcome === "completed");
   run.log.recorded = true;
   run.log.recordedStatus = status;
+  if (run.lane !== null && status >= 400 && (run.admitting.admission !== "admitted" || run.log.attempts.length === 0)) {
+    (run.lane.refusals ?? run.lane.state.refusals)?.record(entryRefusalReasonOf(code, { peerSkippedAll: run.routing.peerSkippedAll }), run.routing.routeClass);
+  }
   for (const release of run.facts.holds) release();
   run.deps.load.leave();
   run.answerShare.release();
@@ -326,7 +330,17 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
     let ended = record;
     let endedSafe = safe;
     if (run.settlement.withheld !== null && (await settledBy(run.settlement.withheld, deadline, run.deps.clock, run.deps.waitTimers ?? run.deps.timers ?? platformTimers))) {
-      const billing = { billing: run.settlement.billing, releaseReason: run.settlement.releaseReason };
+      const billing =
+        run.settlement.billing === "charged"
+          ? {
+              billing: run.settlement.billing,
+              releaseReason: run.settlement.releaseReason,
+              chargedMicrousd: run.settlement.charged,
+              chargedInputMicrousd: run.settlement.chargedSides?.input ?? null,
+              chargedOutputMicrousd: run.settlement.chargedSides?.output ?? null,
+              chargeSeq: run.settlement.chargeSeq,
+            }
+          : { billing: run.settlement.billing, releaseReason: run.settlement.releaseReason };
       ended = { ...record, ...billing };
       endedSafe = { ...safe, ...billing };
     }

@@ -29,6 +29,7 @@ import {
   STACK_WIRE_ID_PATTERN,
   stackRulesDigest,
   uintSchema,
+  type EntryRefusalCounters,
   type PendingStackTest,
   type StackConfigDocument,
   type StackReport,
@@ -146,6 +147,8 @@ export interface StackHealthOptions {
   readonly kmsLease?: (nowMs: number) => StackReportKmsLease;
   /** P2e: the vault's versions for the report's `vault` (docs/design/relay-no-always-on-host.md 13.4); absent without a vault. */
   readonly vault?: () => StackReportVault;
+  /** Aggregate pre-admission and in-entry refusal counters for the report's `entry_refusals`; absent when omitted. */
+  readonly refusals?: () => EntryRefusalCounters;
   /** One JSON line per event; never a credential, a header value or a document. */
   readonly log?: (line: Record<string, unknown>) => void;
 }
@@ -432,6 +435,25 @@ function egressDocument<T>(text: string, schema: z.ZodType): T | null {
   }
 }
 
+/** How long a process suppresses `entry_refusals` on `stack.report` after an older bridge rejects it as an unrecognized key. */
+export const ENTRY_REFUSALS_REPROBE_MS = 3_600_000;
+
+/**
+ * True ONLY when a `stack.report` failure is an older bridge rejecting `entry_refusals` as an unrecognized top-level
+ * key (`HTTP 400 bad_request` with `unrecognizedKeys === ["entry_refusals"]`). Unrelated 400s, malformed-value 400s on
+ * `entry_refusals`, and `502 object_unavailable` from an older console behind a newer bridge all return false.
+ */
+function isUnrecognizedEntryRefusalsError(error: unknown): error is BridgeCallError {
+  return (
+    error instanceof BridgeCallError &&
+    error.status === 400 &&
+    (error.bridgeCode === "bad_request" || error.bridgeCode === null) &&
+    error.unrecognizedKeys !== null &&
+    error.unrecognizedKeys.length === 1 &&
+    error.unrecognizedKeys[0] === "entry_refusals"
+  );
+}
+
 export class StackHealthService {
   readonly #options: StackHealthOptions;
   readonly #log: (line: Record<string, unknown>) => void;
@@ -462,6 +484,8 @@ export class StackHealthService {
   #reported: { readonly text: string; readonly at: number } | null = null;
   #reportTriedAt: number | null = null;
   #seq = 0;
+  /** When an older bridge last rejected `entry_refusals` as unrecognized; omitted until `ENTRY_REFUSALS_REPROBE_MS` passes. */
+  #downgradedEntryRefusalsAt: number | null = null;
   /** Tests (S44): when the bridge was last asked, whether a round runs, and the results not yet reported. */
   #testsPolledAt: number | null = null;
   #testing = false;
@@ -686,9 +710,37 @@ export class StackHealthService {
     // is not refused as older than the boot before it (S42's order: boot minute, then seq).
     this.#seq = Math.max(this.#seq + 1, now);
     try {
-      const recorded = await options.source.report({ ...report, seq: this.#seq });
+      let recorded: boolean;
+      let reportedText = text;
+      try {
+        recorded = await options.source.report({ ...report, seq: this.#seq });
+        if (report.entry_refusals !== undefined) this.#downgradedEntryRefusalsAt = null;
+      } catch (error) {
+        // Rolling-upgrade fallback: an older lane-bridge rejects unknown `entry_refusals` with HTTP 400 `bad_request`
+        // (`unrecognized_keys: ["entry_refusals"]`). Cache the downgrade per process for ENTRY_REFUSALS_REPROBE_MS (1 h)
+        // so we do not send a failing request every minute, and NEVER downgrade unrelated 400s or malformed-value 400s.
+        // Rollback note: once console and lane-bridge deploy with `entry_refusals` and Z23 stack VMs emit it, console
+        // cannot roll back below this release (lane-bridge maps console's strict-schema throw to `502 object_unavailable`).
+        if (report.entry_refusals !== undefined && isUnrecognizedEntryRefusalsError(error)) {
+          this.#downgradedEntryRefusalsAt = now;
+          const { entry_refusals: _dropped, ...downgradedReport } = report;
+          const downgraded = this.#fitted(downgradedReport);
+          recorded = await options.source.report({ ...downgraded.report, seq: this.#seq });
+          reportedText = downgraded.text;
+          this.#log({
+            level: "warn",
+            event: "lane_stack_report_downgraded",
+            relay_id: options.relayId,
+            dropped: "entry_refusals",
+            bridge_code: error.bridgeCode ?? "bad_request",
+            reprobe_after_ms: ENTRY_REFUSALS_REPROBE_MS,
+          });
+        } else {
+          throw error;
+        }
+      }
       // A violation the console did not record is sent again after LANE_STACK_REPORT_MIN_MS, not at the heartbeat.
-      if (recorded || carried === null) this.#reported = { text, at: now };
+      if (recorded || carried === null) this.#reported = { text: reportedText, at: now };
       if (!recorded) this.#log({ level: "warn", event: "lane_stack_report_not_recorded", relay_id: options.relayId });
       // The console took the violation, and decided whether the relay routes.
       if (recorded && carried !== null && this.#violation?.id === carried.id) {
@@ -789,6 +841,9 @@ export class StackHealthService {
       ...(this.#violation === null ? {} : { violation: this.#violation }),
       ...(options.kmsLease === undefined ? {} : { kms_lease: options.kmsLease(now) }),
       ...(options.vault === undefined ? {} : { vault: options.vault() }),
+      ...(options.refusals !== undefined && (this.#downgradedEntryRefusalsAt === null || now - this.#downgradedEntryRefusalsAt >= ENTRY_REFUSALS_REPROBE_MS)
+        ? { entry_refusals: options.refusals() }
+        : {}),
     };
   }
 

@@ -17,10 +17,10 @@
     "@gray/snapshot": "0.0.0",
     "@gray/verifier": "0.0.0",
     "@streamparser/json": "0.0.26",
-    "cloudflare": "7.3.0",
+    "cloudflare": "7.5.0",
     "jsonc-parser": "3.3.1",
     "pg": "8.23.1",
     "pg-connection-string": "2.14.1",
-    "viem": "2.57.4"
+    "viem": "2.58.8"
   }
 }

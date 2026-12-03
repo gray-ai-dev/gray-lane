@@ -40,14 +40,14 @@ export interface PairDisk {
 /** The bridge operations the pair uses (`StackConfigClient`). */
 export interface PairBridge {
   vaultGet(relayId: string, appId: string): Promise<StackVaultCopy>;
-  vaultPut(relayId: string, appId: string, baseVersion: number, pair: StackVaultPair, final?: boolean): Promise<StackVaultPutResult>;
+  vaultPut(relayId: string, appId: string, baseVersion: number, pair: StackVaultPair, final?: boolean, designationSeq?: number): Promise<StackVaultPutResult>;
 }
 
 /** One record of Gray's pair as its writer sees it: the record and its own version (0 for none). */
 export interface MemberCopy {
   get(): Promise<{ readonly version: number; readonly record: string | null }>;
   /** Put the disk's pair while Gray's record in this slot is at `base`; `version` is Gray's record's version after. */
-  put(base: number, record: string): Promise<StackVaultPutResult>;
+  put(base: number, record: string, designationSeq?: number): Promise<StackVaultPutResult>;
 }
 
 class PairCopyError extends Error {
@@ -88,6 +88,8 @@ export class LanePairCopy {
   #reading: Promise<StackVaultCopy> | null = null;
   /** One put at a time: each reads the disk and Gray's version when its turn comes. */
   #queue: Promise<unknown> = Promise.resolve();
+  /** Highest boot designation seq already persisted via a successful `vaultPut` in this process. */
+  #recordedDesignationSeq = 0;
   /** Keeps a put or a shared read with the request that started it (`background.ts`): every later one waits for it. */
   readonly #background: Background;
 
@@ -129,7 +131,7 @@ export class LanePairCopy {
         const record = copy.pair?.[slot] ?? null;
         return { version: recordVersionOf(record), record };
       },
-      put: (base, record) => this.#serial(() => this.#putFor(slot, base, record)),
+      put: (base, record, designationSeq) => this.#serial(() => this.#putFor(slot, base, record, designationSeq)),
     };
   }
 
@@ -145,16 +147,18 @@ export class LanePairCopy {
   }
 
   /** `record` null: the final mark, of whatever the disk holds. */
-  async #putFor(slot: StackVaultKind, base: number, record: string | null): Promise<StackVaultPutResult> {
+  async #putFor(slot: StackVaultKind, base: number, record: string | null, designationSeq?: number): Promise<StackVaultPutResult> {
     const final = record === null;
     for (let round = 0; round <= PAIR_PUT_ROUNDS; round += 1) {
       const gray = this.#gray ?? (await this.read());
       const held = gray.pair?.[slot] ?? null;
       const heldVersion = recordVersionOf(held);
-      // This record is Gray's already (an answer that was lost, or another slot's put carried it): stored.
-      if (!final && held === record) return { stored: true, version: heldVersion };
+      // This record is Gray's already (an answer that was lost, or another slot's put carried it): stored,
+      // unless a newer boot designation seq still needs to be recorded in Gray's floor metadata.
+      const seqNeedsPut = designationSeq !== undefined && designationSeq > this.#recordedDesignationSeq;
+      if (!final && held === record && !seqNeedsPut) return { stored: true, version: heldVersion };
       // The writer's own compare-and-swap: Gray's record in its slot is not the one it built on.
-      if (heldVersion !== base) return { stored: false, version: heldVersion };
+      if (heldVersion !== base && !(held === record && seqNeedsPut)) return { stored: false, version: heldVersion };
       const disk = await this.#disk.read();
       if (!final && disk[slot] !== record) {
         // The disk holds another record in this slot now (a newer write, or a pair committed since): that one is uploaded
@@ -174,8 +178,12 @@ export class LanePairCopy {
           return { stored: false, version: heldVersion };
         }
       }
-      const result = await this.#bridge.vaultPut(this.#relayId, this.#appId, gray.version, next, final);
+      const result =
+        designationSeq === undefined
+          ? await this.#bridge.vaultPut(this.#relayId, this.#appId, gray.version, next, final)
+          : await this.#bridge.vaultPut(this.#relayId, this.#appId, gray.version, next, final, designationSeq);
       if (result.stored) {
+        if (designationSeq !== undefined) this.#recordedDesignationSeq = Math.max(this.#recordedDesignationSeq, designationSeq);
         this.#gray = { version: result.version, pair: next, finalFrom: gray.finalFrom ?? null };
         return { stored: true, version: recordVersionOf(next[slot]) };
       }

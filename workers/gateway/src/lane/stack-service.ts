@@ -1,6 +1,6 @@
 import { sha256BareHex } from "@gray/attest";
 import { parsePlain as parsePlainJson, toJsonString } from "@gray/json";
-import { floorMinute, PROXY_CHECK_CODES, PROXY_CHECK_RESULTS_MAX, type PendingProxyCheck, type ProxyCheckCode, type ProxyCheckResult, type StackConfigAnswer, type StackConfigDocument, type StackReportVault } from "@gray/lane-wire";
+import { floorMinute, PROXY_CHECK_CODES, PROXY_CHECK_RESULTS_MAX, type EntryRefusalCounters, type PendingProxyCheck, type ProxyCheckCode, type ProxyCheckResult, type StackConfigAnswer, type StackConfigDocument, type StackReportVault } from "@gray/lane-wire";
 import { egressValue, type EgressSpec, type StackSealedAccount } from "@gray/relay-connector";
 import type { Snapshot } from "@gray/snapshot";
 import { BridgeCallError, LANE_BRIDGE_CALL_MS, type BridgeClientOptions } from "./remote/client.ts";
@@ -858,6 +858,8 @@ export function laneStackService(
     readonly kmsLease?: KmsLeaseGate | null;
     /** P2e: the vault's versions for the report's `vault`; absent without a vault. */
     readonly vault?: () => StackReportVault;
+    /** Aggregate pre-admission and in-entry refusal counters for the report's `entry_refusals`. */
+    readonly refusals?: () => EntryRefusalCounters;
   },
 ): StackConfigService {
   const kmsLease = options.kmsLease ?? null;
@@ -896,6 +898,7 @@ export function laneStackService(
       reportHeartbeatMs: options.reportHeartbeatMs,
       ...(kmsLease === null ? {} : { kmsLease: () => kmsLease.report() }),
       ...(options.vault === undefined ? {} : { vault: options.vault }),
+      ...(options.refusals === undefined ? {} : { refusals: options.refusals }),
     }),
   });
 }

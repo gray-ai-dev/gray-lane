@@ -14,7 +14,6 @@ import {
   settleResultOf,
 } from "@gray/lane-wire";
 import type { AdmitInput, AdmitResult, CountInput, CountResult, Region, ReleaseInput, ReleaseResult, SettleInput, SettleResult, ShardAddress, ShardLocator, ShardRpc } from "@gray/account";
-import type { KeyRevocationCheck } from "../../key-lookup.ts";
 import { BridgeClient, type BridgeClientOptions } from "./client.ts";
 
 /**
@@ -104,7 +103,7 @@ export class AccountRootClient extends BridgeClient {
 }
 
 /** Remote `KeyRevocationCheck` over the lane bridge, failing closed on any bridge or root error. */
-export function remoteKeyRevoked(options: BridgeClientOptions): KeyRevocationCheck {
+export function remoteKeyRevoked(options: BridgeClientOptions): (workspace: string, home: Region, keyId: string) => Promise<boolean> {
   const client = new AccountRootClient(options);
   return (workspace, home, keyId) => client.keyRevoked(workspace, home, keyId);
 }

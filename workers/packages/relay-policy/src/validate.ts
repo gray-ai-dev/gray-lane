@@ -35,6 +35,7 @@ export type ModuleRefusalCode =
   | "module_memory64"
   | "module_memory_unbounded"
   | "module_memory_too_large"
+  | "module_initial_memory_too_large"
   | "module_tables"
   | "module_start"
   | "module_exports"
@@ -51,6 +52,8 @@ export interface ValidatedShape {
   readonly sha256: string;
   /** The declared maximum of the module's one memory, in 64 KiB pages. */
   readonly memoryPages: number;
+  /** The declared initial size of the module's one memory, in 64 KiB pages (TEE-09). */
+  readonly initialMemoryPages: number;
   /** The memory declarations the scanner read. */
   readonly memories: readonly MemoryDeclaration[];
 }
@@ -96,6 +99,7 @@ export function validatePolicyShape(
   if (memory.max === null) return refusal("module_memory_unbounded", "the module's memory declares no maximum");
   if (memory.min > memory.max) return refusal("module_invalid", "the memory's minimum is above its maximum");
   if (memory.max > limits.maxMemoryPages) return refusal("module_memory_too_large", "the memory's maximum is over the host's cap");
+  if (memory.min > limits.maxInitialMemoryPages) return refusal("module_initial_memory_too_large", "the memory's initial size is over the host's cap");
 
-  return { ok: true, module: { bytes, sha256: sha256Hex(bytes), memoryPages: memory.max, memories: scanned.memories } };
+  return { ok: true, module: { bytes, sha256: sha256Hex(bytes), memoryPages: memory.max, initialMemoryPages: memory.min, memories: scanned.memories } };
 }

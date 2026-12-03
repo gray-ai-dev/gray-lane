@@ -2,6 +2,7 @@
  * One model of the customer's list (`InferenceRun`, inference.ts): its state before it is served and after it failed,
  * and its service, from its routes, its continuation and its translation to admission.
  */
+import { parseContinuationEarlierBuckets } from "@gray/config";
 import { pinContinuation, restrictToPinned, storesContinuation } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
@@ -14,6 +15,7 @@ import { billedInputOf } from "../billed.ts";
 import type { Body } from "../body.ts";
 import { viaEntryOf } from "../entry-forward.ts";
 import { continuesEarlierResponse, laneContinuationTranslated } from "../lane/hooks.ts";
+import { routeClassOfRoutes } from "../lane/observability.ts";
 import { type ParsedRequest, continuationBody } from "../parse.ts";
 import { refsOf, registeredOf, retainAdmitted, tierAdmitted, unadmitted, unverifiable, verifiableRoute } from "../preference.ts";
 import { listFilter } from "../request-routing.ts";
@@ -62,6 +64,8 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   // Nor its routing record's facts: this model's routing replaces them (`next_model`), and a model that does not reach
   // routing leaves none.
   run.routing.routingFacts = null;
+  run.routing.routeClass = "unrouted";
+  run.routing.peerSkippedAll = false;
   run.settlement.token = null;
   run.settlement.holdDegraded = false;
   run.settlement.holdDecided = false;
@@ -133,11 +137,15 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   run.routing.session = run.routing.preference.affinityAllowed() ? { key: sessionKey(kind, key.workspaceId, canonical.model, protocol, id), kind } : null;
   // S22: a lane routes only what its VM is laid out for (`laneRoutes`), before anything weighs the routes.
   // A route with a tier is a candidate only for a request that opts in to it (`tierAdmitted`).
+  let peerSkipped = false;
   let records = nativeRoutes(snapshot, canonical, protocol, now, !parsed.whole).filter((r) => {
     if (!tierAdmitted(run.routing.preference, r)) return false;
     if (laneRoutes(run, r)) return true;
     // An entry's stack route whose relay's VM has no usable peer now: left out, and the record names it.
-    if (entryPeers(run) !== null && stackRoute(run, r)) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELAY_VM_UNAVAILABLE });
+    if (entryPeers(run) !== null && stackRoute(run, r)) {
+      run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELAY_VM_UNAVAILABLE });
+      peerSkipped = true;
+    }
     return false;
   });
   // The release traffic window: a relay stack still on an older release past its window is left out, as a route that
@@ -147,6 +155,13 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELEASE_OUTDATED });
     return false;
   });
+  if (records.length > 0) {
+    run.routing.routeClass = routeClassOfRoutes(records);
+    run.routing.peerSkippedAll = false;
+  } else if (peerSkipped) {
+    run.routing.routeClass = "relay_stack";
+    run.routing.peerSkippedAll = true;
+  }
   run.facts.nativeRouteCount = records.length;
   // The preference narrows the native routes before anything else considers them (`retain_admitted`), so a
   // request whose filter excludes every native route is refused here rather than served by a translation.
@@ -167,6 +182,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     return refused.next ? unserved(run, refused.error, "routes") : { kind: "response", response: refuse(run, refused.error, "routes") };
   }
   records = [...admitted.routes];
+  if (records.length > 0) run.routing.routeClass = routeClassOfRoutes(records);
 
   // A Responses request continuing an earlier reply is served only by the endpoint that made it. The
   // request's tool-call id handles are looked up beside it, both before any route is chosen; they depend
@@ -182,9 +198,10 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // A binding found in another region's store is copied to this region's after the answer, so the conversation's next
   // turn from here asks one store (docs/request-path-availability.md M10).
   const pinBody = continuationBody(protocol, parsed);
+  const earlierBuckets = parseContinuationEarlierBuckets(run.deps.cfg.continuationEarlierBuckets, run.deps.cfg.continuationBuckets);
   const pin = laneMode
     ? await lanePin(run, key, parsed, records)
-    : await pinContinuation({ locate: run.io.continuation, workspace: key.workspaceId, region: run.deps.region, timing: continuationStoreTiming(run, "pre"), protocol, body: pinBody, background: (work) => run.ctx.waitUntil(work) });
+    : await pinContinuation({ locate: run.io.continuation, workspace: key.workspaceId, region: run.deps.region, timing: continuationStoreTiming(run, "pre"), earlierBuckets, protocol, body: pinBody, background: (work) => run.ctx.waitUntil(work) });
   const unresolved = resolving === null ? null : await resolving;
   if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "continuation") };
   if (!pin.ok) {
@@ -203,6 +220,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     // listed may have one there (the model that served the turn before, when that turn fell back to it).
     if (!kept.ok) return kept.error.code === "continuation_endpoint_unavailable" ? unserved(run, kept.error, "continuation") : { kind: "response", response: refuse(run, kept.error, "continuation") };
     records = kept.routes;
+    if (records.length > 0) run.routing.routeClass = routeClassOfRoutes(records);
     run.admitting.pinned = true;
     if (laneMode && protocol === "open_ai_responses" && storesContinuation(protocol, pinBody) && records.some((r) => laneZeroRetentionRoute(run, r))) {
       const decrypted = await laneDecryptSealedContinuation(run, key.workspaceId, pinBody, pin.sealed, records);
@@ -367,6 +385,8 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     if (!cap.ok) return unserved(run, cap.error, "translation");
     run.facts.translation = selected.translation;
     run.facts.translation.noteClientHeaders(run.request.headers);
+    run.routing.routeClass = routeClassOfRoutes(selected.value.routes.map((r) => r.record));
+    run.routing.peerSkippedAll = false;
     if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "translation") };
     // A translation was priced with its target (`select_translation`), before the request key.
     return admit(run, snapshot, key, parsed, body, { ...canonical, max_output_tokens: cap.cap }, candidates, { kind: "priced", routes: selected.value.routes, bound: selected.value.bound, toolReserve: selected.value.toolReserve, features: selected.value.features }, billed, bodyRead);
@@ -374,6 +394,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   const region = snapshot.workspaces[key.workspaceId]?.region ?? "any";
   records = records.filter((r) => regionMatches(region, r.serviceRegion));
   if (records.length === 0) return unserved(run, new ApiError(503, "region_unavailable"), "region");
+  run.routing.routeClass = routeClassOfRoutes(records);
   if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "routes") };
   return admit(run, snapshot, key, parsed, body, canonical, candidates, { kind: "native", records }, billed, bodyRead);
 }

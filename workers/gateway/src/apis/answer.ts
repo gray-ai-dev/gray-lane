@@ -4,9 +4,9 @@
  */
 import { ApiError } from "@gray/errors";
 import type { ApiRequest } from "@gray/media";
-import { AFTER_CLIENT_LEFT_MS } from "../client.ts";
+import { AFTER_CLIENT_LEFT_MS, defaultClientLeftGuard } from "../client.ts";
 import { countedFailure } from "../dispatcher.ts";
-import { responseHash } from "../lane/hooks.ts";
+import { laneSafeLog, responseHash } from "../lane/hooks.ts";
 import { answerReader, type MediaAnswer } from "../media-answer.ts";
 import { MODEL_REFUSED, type Attempt, type ApiRunCore } from "./state.ts";
 import { errorResponse, leftDetail } from "./io.ts";
@@ -64,6 +64,24 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       run.leftBeforeFinal = true;
       endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, read.why);
       releaseHold(run, read.why, leftDetail(run, attempt, read.received));
+      if (read.why === "client_left_unread" && current.written > 0 && run.key !== null) {
+        const guard = run.deps.clientLeftGuard ?? defaultClientLeftGuard;
+        const status = guard.record(run.key.keyId, current.written, clock());
+        if (status.alert) {
+          const line = {
+            level: "alert",
+            event: "client_left_unread_abuse",
+            request_id: run.requestId,
+            workspace: run.key.workspaceId,
+            key: run.key.keyId,
+            count: status.count,
+            delivered_bytes: current.written,
+            window_delivered_bytes: status.totalDeliveredBytes,
+            retry_after_seconds: status.retryAfterSeconds,
+          };
+          console.error(JSON.stringify(run.deps.lane === undefined ? line : laneSafeLog(line)));
+        }
+      }
       if (current.started) {
         current.abort(read.why);
         run.responseBytes = current.written;
@@ -96,9 +114,20 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       endAttempt(run, attempt, { kind: "not_counted", reason: "request_refused" }, false, MODEL_REFUSED, { rejected: true });
       releaseHold(run, MODEL_REFUSED, { refusal: read.billed.reason, endpoint: routeRecord.endpointId, provider: routeRecord.operator, attempt: attempt.index });
     } else {
-      const settled = await settle(run, api, attempt, read.billed);
+      const settled = await settle(run, api, attempt, read.billed, current.started && current.written > 0);
       if (!settled.ok) {
-        answerFailed(run, attempt, current, handOver, settled.error, settled.reason, settled.why, settled.error.code === "billing_finalize_failed" ? null : "invalid_response", false);
+        answerFailed(
+          run,
+          attempt,
+          current,
+          handOver,
+          settled.error,
+          settled.reason,
+          settled.why,
+          settled.blameless === true || settled.error.code === "billing_finalize_failed" ? null : "invalid_response",
+          false,
+          settled.code,
+        );
         return;
       }
       endAttempt(run, attempt, { kind: "success" }, false, null);
@@ -177,19 +206,20 @@ function recordImages(run: ApiRunCore, attempt: Attempt, images: number | undefi
 }
 
 /** An answer's failure before or after its response started: the endpoint's outcome, the hold released, the client told. */
-export function answerFailed(run: ApiRunCore, attempt: Attempt, reader: MediaAnswer, handOver: (response: Response) => void, error: ApiError, reason: string, why: string, supplier: "timeout" | "upstream_error" | "invalid_response" | null, upstreamMayStillWork: boolean): void {
+export function answerFailed(run: ApiRunCore, attempt: Attempt, reader: MediaAnswer, handOver: (response: Response) => void, error: ApiError, reason: string, why: string, supplier: "timeout" | "upstream_error" | "invalid_response" | null, upstreamMayStillWork: boolean, errorCode?: string): void {
+  const code = errorCode ?? error.code;
   run.answerShare.hold(0, run.deps.cfg.answerHeldMaxBytes);
-  if (upstreamMayStillWork) attempt.controller.abort(error.code);
-  if (supplier !== null && run.traffic.committedFailed(attempt.evidence, error.code, run.deps.clock())) attempt.providerFailure = true;
-  endAttempt(run, attempt, supplier === null ? { kind: "not_counted", reason: "gray_error" } : { kind: "supplier_failure", reason: supplier }, upstreamMayStillWork, error.code, { failure: countedFailure(null, error.code) });
-  releaseHold(run, reason, { code: error.code, why: why.slice(0, 200), endpoint: attempt.candidate.record.endpointId, provider: attempt.candidate.record.operator, attempt: attempt.index });
+  if (upstreamMayStillWork) attempt.controller.abort(code);
+  if (supplier !== null && run.traffic.committedFailed(attempt.evidence, code, run.deps.clock())) attempt.providerFailure = true;
+  endAttempt(run, attempt, supplier === null ? { kind: "not_counted", reason: "gray_error" } : { kind: "supplier_failure", reason: supplier }, upstreamMayStillWork, code, { failure: countedFailure(null, code) });
+  releaseHold(run, reason, { code, why: why.slice(0, 200), endpoint: attempt.candidate.record.endpointId, provider: attempt.candidate.record.operator, attempt: attempt.index });
   run.heldBytes = Math.max(run.heldBytes, reader.heldMost);
   if (reader.started) {
-    reader.abort(error.code);
+    reader.abort(code);
     run.responseBytes = reader.written;
-    record(run, 200, run.presence.gone ? "cancelled" : "interrupted", error.code);
+    record(run, 200, run.presence.gone ? "cancelled" : "interrupted", code);
     return;
   }
   handOver(errorResponse(run, error));
-  record(run, error.status, run.presence.gone ? "cancelled" : "failed", error.code);
+  record(run, error.status, run.presence.gone ? "cancelled" : "failed", code);
 }

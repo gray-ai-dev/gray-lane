@@ -87,6 +87,7 @@ export class Retained {
 export class AnswerPool {
   private total = 0;
   private bodies = 0;
+  private readonly bodyByOwner = new Map<string, number>();
   /** The most held at once (tests). */
   peak = 0;
   /** The most the held bodies took at once (tests). */
@@ -102,6 +103,11 @@ export class AnswerPool {
     return this.bodies;
   }
 
+  /** What `owner`'s held bodies in flight take now. */
+  ownerBodyBytes(owner: string): number {
+    return this.bodyByOwner.get(owner) ?? 0;
+  }
+
   /** A request's part of the pool; `release` it when the request ends. */
   share(): AnswerShare {
     return new AnswerShare(this);
@@ -113,10 +119,15 @@ export class AnswerPool {
     if (this.total > this.peak) this.peak = this.total;
   }
 
-  /** Moves `delta` bytes of held bodies into (or out of) their sum. */
-  moveBody(delta: number): void {
+  /** Moves `delta` bytes of held bodies into (or out of) their sum (and optional per-owner bucket). */
+  moveBody(delta: number, owner?: string): void {
     this.bodies += delta;
     if (this.bodies > this.bodyPeak) this.bodyPeak = this.bodies;
+    if (owner !== undefined) {
+      const next = (this.bodyByOwner.get(owner) ?? 0) + delta;
+      if (next <= 0) this.bodyByOwner.delete(owner);
+      else this.bodyByOwner.set(owner, next);
+    }
   }
 }
 
@@ -131,6 +142,7 @@ export class AnswerShare {
   private mine = 0;
   private ids = 0;
   private body = 0;
+  private bodyOwner: string | undefined = undefined;
   private released = false;
 
   constructor(pool: AnswerPool) {
@@ -175,14 +187,33 @@ export class AnswerShare {
 
   /**
    * The request's held body now takes `bytes` (docs/design/standard-media-at-entry.md section 2.3: a form the
-   * entry holds whole counts against the process's memory): false, and nothing moved, when it grows and the
-   * bodies held in the isolate would then take more than `limit` together; letting go always succeeds.
+   * entry holds whole counts against the process's memory): false, and nothing moved, when it grows and either
+   * the bodies held in the isolate would exceed `limit` together or `owner`'s bodies would exceed `ownerLimit`;
+   * letting go always succeeds.
    */
-  holdBody(bytes: number, limit: number): boolean {
+  holdBody(bytes: number, limit: number, owner?: string, ownerLimit?: number): boolean {
     if (this.released) return true;
-    if (bytes > this.body && this.pool.bodyBytes - this.body + bytes > limit) return false;
-    this.pool.moveBody(bytes - this.body);
+    const effectiveOwner = owner ?? this.bodyOwner;
+    const switchingOwner = this.body > 0 && effectiveOwner !== this.bodyOwner;
+    if (bytes > this.body || switchingOwner) {
+      if (bytes > this.body && this.pool.bodyBytes - this.body + bytes > limit) return false;
+      if (effectiveOwner !== undefined && ownerLimit !== undefined) {
+        const currentForOwner = switchingOwner ? 0 : this.body;
+        if (this.pool.ownerBodyBytes(effectiveOwner) - currentForOwner + bytes > ownerLimit) {
+          return false;
+        }
+      }
+    }
+    if (switchingOwner) {
+      this.pool.moveBody(-this.body, this.bodyOwner);
+      this.bodyOwner = effectiveOwner;
+      this.pool.moveBody(bytes, this.bodyOwner);
+    } else {
+      if (effectiveOwner !== undefined) this.bodyOwner = effectiveOwner;
+      this.pool.moveBody(bytes - this.body, this.bodyOwner);
+    }
     this.body = bytes;
+    if (bytes === 0) this.bodyOwner = undefined;
     return true;
   }
 
@@ -201,10 +232,11 @@ export class AnswerShare {
   release(): void {
     if (this.released) return;
     this.pool.move(-(this.mine + this.ids));
-    this.pool.moveBody(-this.body);
+    this.pool.moveBody(-this.body, this.bodyOwner);
     this.mine = 0;
     this.ids = 0;
     this.body = 0;
+    this.bodyOwner = undefined;
     this.released = true;
   }
 }

@@ -12,6 +12,7 @@ import { workspaceHome } from "../account.ts";
 import { admitOnce } from "../admission.ts";
 import { releasePermit } from "../endpoints.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
+import { routeClassOfRoutes } from "../lane/observability.ts";
 import { withheldTiming } from "../withheld.ts";
 import { videoHoldLifetimeMs } from "../media.ts";
 import { safeAmount } from "../money.ts";
@@ -48,6 +49,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   const requestKey = run.requestKey!;
   const accountKey = ledgerRequestKey(key.workspaceId, requestKey);
   run.accountKey = accountKey;
+  run.routeClass = routeClassOfRoutes(candidates.map((c) => c.record));
 
   run.admission = "pricing";
   // The hold is sized over the routes the request's constraints and price cap pass, and the formula still ranks the

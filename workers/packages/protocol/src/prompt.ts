@@ -4,7 +4,7 @@
  * (crates/gray-protocol/src/prompt.rs). The input bound a request is held for counts and hashes
  * these units (src/reservation.ts).
  */
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { type Json, type JsonObject, asStr, compareUtf8, get, isArray, isObject, toJsonString } from "@gray/json";
 import type { Protocol } from "./types.ts";
 import { type Counting, type UnitMedia, scan, scanFields } from "./images.ts";

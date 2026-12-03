@@ -1,5 +1,5 @@
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import type { Protocol } from "@gray/protocol";
 import { parsePlain, utf8Length } from "@gray/json";
 import { DEFAULT_ROUTING_POLICY, referencePricesOf, routingPolicyOfText, type ReferencePrice, type ReferencePriceValues, type RoutingPolicy } from "@gray/routing";

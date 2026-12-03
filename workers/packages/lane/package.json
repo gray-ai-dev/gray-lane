@@ -16,7 +16,7 @@
     "@gray/attest": "0.0.0",
     "@gray/json": "0.0.0",
     "@gray/protocol": "0.0.0",
-    "@noble/hashes": "1.8.0",
+    "@noble/hashes": "2.4.0",
     "jsonc-parser": "3.3.1"
   },
   "devDependencies": {

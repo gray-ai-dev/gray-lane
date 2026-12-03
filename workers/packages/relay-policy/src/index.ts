@@ -50,22 +50,31 @@ export {
   type PolicyOutputRefusalCode,
 } from "./abi.ts";
 export {
+  DEFAULT_POLICY_MAX_AGE_SECONDS,
+  DEFAULT_POLICY_MAX_SKEW_SECONDS,
   canonicalTemplates,
+  checkPolicyFreshness,
   policyClaim,
   policyClaimBytes,
   templateDigest,
   verifyPolicyBundle,
+  verifyPolicyClaimSignature,
   type BundleRefusalCode,
   type PolicyClaim,
+  type PolicyFreshnessOptions,
   type RelayPolicyBundle,
 } from "./bundle.ts";
 export {
+  BASELINE_INITIAL_MEMORY_PAGES,
+  DEFAULT_MAX_INITIAL_MEMORY_PAGES,
   DEFAULT_POLICY_LIMITS,
+  INSTANTIATION_FUEL_PER_EXTRA_PAGE,
   LANE_BODY_MAX_BYTES,
   LANE_MAX_INPUT_BYTES,
   MAX_FUEL,
   MODULE_WORKING_BYTES,
   WASM_PAGE_BYTES,
+  instantiationOverheadFuel,
   policyFuel,
   resolvePolicyLimits,
   type LaneInputBytes,
@@ -122,7 +131,7 @@ export {
   type StepSpeedSizes,
   type StepSpeedTiming,
 } from "./step-speed.ts";
-export { createPolicyStore, type PolicyRecord, type PolicyStore, type PolicyStoreOptions, type StoreRefusalCode } from "./store.ts";
+export { DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES, createPolicyStore, type PolicyRecord, type PolicyStore, type PolicyStoreOptions, type StoreRefusalCode } from "./store.ts";
 export { validatePolicyShape, type ModuleRefusalCode, type ValidatedShape } from "./validate.ts";
 export {
   MAX_WASMI_MODULE_BYTES,

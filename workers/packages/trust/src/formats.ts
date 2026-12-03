@@ -29,10 +29,11 @@
  * jsonschema's verdicts; the survey also cross-checked them on every code point in six places of an
  * address (6.7 million addresses), 2.3 million random addresses, 500,000 random IP addresses and
  * 300,000 random hostnames, and found none decided apart. Internationalised hostnames (`idn-hostname`,
- * an `idn-email` domain) are UTS #46, which tr46 (jsdom's, maintained, MIT) implements as `idna` does,
- * on the same Unicode 17.0.0 tables: none decided apart over every code point in a label, the random
- * corpora's hostnames and domains and a million addresses; jsonschema's context rules around it are
- * ported.
+ * an `idn-email` domain) are UTS #46, which tr46 (jsdom's, maintained, MIT) implements as `idna` does;
+ * jsonschema's context rules around it are ported. Since upgrading to tr46 7.0.0 (Unicode 18.0.0
+ * tables), `idn-hostname` (and `idn-email` domains) accepts Unicode 18.0.0 characters (12,983 newly
+ * assigned code points) that the reference `idna` 1.1.0 crate (Unicode 17.0.0) refuses, while
+ * matching `idna` on all earlier code points and the `trust-schema` conformance suite.
  *
  * Strings here are well formed: the gateway's JSON reader refuses a lone surrogate as serde_json
  * does (@gray/json), so every string a schema checks is one Rust could hold. One that is not is no
@@ -330,9 +331,11 @@ const inRange = (c: number | undefined, low: number, high: number): boolean => c
  * 360-491): `idna` 1.1.0's UTS #46 ToASCII with the STD3 rules, hyphens checked and DNS lengths
  * verified (`Uts46::to_ascii(.., AsciiDenyList::STD3, Hyphens::Check, DnsLength::Verify)`, which always
  * checks bidi and joiners, nontransitionally), ToUnicode of that, RFC 5892's context rules over the
- * Unicode form, and `is_valid_hostname` on the ASCII form. UTS #46 is tr46 6.0.0's (jsdom's, under
- * whatwg-url; MIT), whose tables are Unicode 17.0.0, the version of `idna`'s (ICU4X 2.3, ICU 78); the
- * survey found no string they decide apart (docs/cloudflare-native/trust.md section 4.4). The context
+ * Unicode form, and `is_valid_hostname` on the ASCII form. UTS #46 is tr46 7.0.0's (jsdom's, under
+ * whatwg-url; MIT, Unicode 18.0.0 tables). Because tr46 7.0.0 uses Unicode 18.0.0 tables, it accepts
+ * Unicode 18.0.0 characters that the reference `idna` 1.1.0 package (Unicode 17.0.0) refuses; all
+ * earlier code points and the `trust-schema` conformance suite match jsonschema's verdicts
+ * (docs/cloudflare-native/trust.md section 4.4). The context
  * rules are jsonschema's, ported in its order: they run over the whole hostname, labels and dots alike.
  */
 export function isValidIdnHostname(hostname: string): boolean {

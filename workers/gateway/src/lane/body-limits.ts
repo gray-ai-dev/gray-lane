@@ -42,3 +42,11 @@ export function laneBodyCap(protocol: Protocol, laneBodyMaxBytes: number, parseM
 export function overStackBody(baseLen: number, hopLen: number | null = null): boolean {
   return baseLen > STACK_BODY_MAX_BYTES || (hopLen !== null && hopLen > STACK_BODY_MAX_BYTES);
 }
+
+/** Default fraction of `pooledBytes` any single workspace may hold concurrently (`64 MiB` of `256 MiB`, GW-12). */
+export const ENTRY_FORM_OWNER_SHARE = 0.25;
+
+/** Single-workspace concurrent multipart form cap for `pooledBytes` (`LANE_FORM_HELD_MAX_BYTES`) and `formBytes` (`LANE_FORM_MAX_BYTES`). */
+export function entryFormOwnerMaxBytes(pooledBytes: number, formBytes: number): number {
+  return Math.min(pooledBytes, Math.max(2 * formBytes, Math.floor(pooledBytes * ENTRY_FORM_OWNER_SHARE)));
+}

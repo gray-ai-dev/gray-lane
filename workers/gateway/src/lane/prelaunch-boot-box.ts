@@ -12,7 +12,7 @@ import {
   type RecordHeader,
   type SealedRecord,
 } from "@gray/relay-connector/vault";
-import type { StackVaultCopy } from "@gray/lane-wire";
+import type { StackVaultCopy, StackVaultShareAnswer, StackVaultShareFloor } from "@gray/lane-wire";
 import { BridgeCallError } from "./remote/client.ts";
 
 /**
@@ -111,7 +111,8 @@ export const STAGED_VAULT_PREFIX = "vault.v1.boot-";
 export interface BootBoxBridge {
   vaultGet(relayId: string, appId: string): Promise<StackVaultCopy>;
   vaultShareNonce(relayId: string, appId: string): Promise<string>;
-  vaultShare(relayId: string, appId: string, quote: string, eventLog: string, ephemeralPublicKey: string, nonce: string): Promise<string>;
+  vaultShare(relayId: string, appId: string, quote: string, eventLog: string, ephemeralPublicKey: string, nonce: string): Promise<string | StackVaultShareAnswer>;
+  vaultShareWithFloor?(relayId: string, appId: string, quote: string, eventLog: string, ephemeralPublicKey: string, nonce: string): Promise<StackVaultShareAnswer>;
 }
 
 export interface BootBoxDeps {
@@ -174,17 +175,22 @@ function refused(error: unknown): boolean {
 }
 
 /** Gray's pair: its boot box (a candidate, when it parses) and its vault record (staged with the box when it is taken). */
-async function grayCopy(deps: BootBoxDeps, haveDisk: boolean): Promise<{ readonly boot: SealedRecord | null; readonly vault: string | null }> {
+async function grayCopy(
+  deps: BootBoxDeps,
+  haveDisk: boolean,
+): Promise<{ readonly boot: SealedRecord | null; readonly vault: string | null; readonly unavailable: boolean }> {
   let copy: StackVaultCopy;
   try {
     copy = await deps.bridge.vaultGet(deps.relayId, deps.appId);
   } catch (error) {
-    if (haveDisk) return { boot: null, vault: null };
     if (refused(error)) throw new BootBoxFault("copy_refused", `stack.vault.get answered ${String(status(error))}`);
+    // TEE-01: when a disk record exists and vault.get fails transiently, defer fail-closed enforcement until
+    // stack.vault.share returns Gray's authenticated anti-rollback floor (or reject with copy_unavailable if absent).
+    if (haveDisk) return { boot: null, vault: null, unavailable: true };
     throw new BootBoxUnavailable("copy_unavailable");
   }
   // A copy that does not parse is no candidate; Gray cannot make one that opens.
-  return { boot: parsedOrNull(copy.pair?.boot ?? null), vault: copy.pair?.vault ?? null };
+  return { boot: parsedOrNull(copy.pair?.boot ?? null), vault: copy.pair?.vault ?? null, unavailable: false };
 }
 
 /** SHA-256 of a record's text (its UTF-8 bytes), lower hex: the staged vault's name (vault-disk.mjs `recordSha256`). */
@@ -195,7 +201,7 @@ async function textSha256(text: string): Promise<string> {
   return hex;
 }
 
-async function grayShare(deps: BootBoxDeps): Promise<Uint8Array | "refused"> {
+async function grayShare(deps: BootBoxDeps): Promise<{ readonly share: Uint8Array; readonly floor: StackVaultShareFloor | null } | "refused"> {
   try {
     const nonce = await deps.bridge.vaultShareNonce(deps.relayId, deps.appId);
     const request = await vaultShareRequest(deps.appId, nonce);
@@ -207,10 +213,15 @@ async function grayShare(deps: BootBoxDeps): Promise<Uint8Array | "refused"> {
     } catch (error) {
       throw new BootBoxFault("guest_agent", error instanceof Error ? error.message : "GetQuote");
     }
-    const sealed = await deps.bridge.vaultShare(deps.relayId, deps.appId, quoted.quote, quoted.eventLog, request.publicKey, nonce);
-    const share = await openVaultShare(request.privateKey, sealed, deps.relayId, deps.appId, nonce);
+    const raw =
+      deps.bridge.vaultShareWithFloor !== undefined
+        ? await deps.bridge.vaultShareWithFloor(deps.relayId, deps.appId, quoted.quote, quoted.eventLog, request.publicKey, nonce)
+        : await deps.bridge.vaultShare(deps.relayId, deps.appId, quoted.quote, quoted.eventLog, request.publicKey, nonce);
+    const sealed = typeof raw === "string" ? raw : raw.sealed;
+    const floor = typeof raw === "string" ? null : (raw.floor ?? null);
+    const share = await openVaultShare(request.privateKey, sealed, deps.relayId, deps.appId, nonce, floor ?? undefined);
     // A sealed answer that does not open for this request is Gray's to explain, not a reason to wait.
-    return share ?? "refused";
+    return share === null ? "refused" : { share, floor };
   } catch (error) {
     if (error instanceof BootBoxFault) throw error;
     if (refused(error)) return "refused";
@@ -235,8 +246,12 @@ export async function openBootBox(deps: BootBoxDeps): Promise<BootBoxOutcome> {
   const copy = pair.boot;
   if (disk === null && copy === null) return { kind: "empty", reason: seen.version > 0 ? "boot_box_missing" : "no_boot_box" };
 
-  const share = await grayShare(deps);
-  if (share === "refused") return { kind: "empty", reason: "share_refused" };
+  const shared = await grayShare(deps);
+  if (shared === "refused") return { kind: "empty", reason: "share_refused" };
+  // TEE-01: fail closed if stack.vault.get failed AND stack.vault.share returned no authenticated floor.
+  if (pair.unavailable && shared.floor === null) throw new BootBoxUnavailable("copy_unavailable");
+  const minVersion = Math.max(seen.version, shared.floor?.minBootVersion ?? 0);
+  const minSeq = Math.max(seen.seq, shared.floor?.minDesignationSeq ?? 0);
   let material: Uint8Array;
   try {
     material = await deps.getKey(await keyPath("boot", binding));
@@ -245,13 +260,13 @@ export async function openBootBox(deps: BootBoxDeps): Promise<BootBoxOutcome> {
   }
   let key: CryptoKey;
   try {
-    key = await recordKey("boot", binding, deps.appId, material, share);
+    key = await recordKey("boot", binding, deps.appId, material, shared.share);
   } catch (error) {
     throw new BootBoxFault("guest_agent", error instanceof RelayVaultError ? error.code : "GetKey answer");
   }
   let opened: { header: RecordHeader; plaintext: Uint8Array } | null;
   try {
-    opened = await newestRecord("boot", key, deps.appId, binding, [disk, copy], seen.version);
+    opened = await newestRecord("boot", key, deps.appId, binding, [disk, copy], minVersion);
   } catch (error) {
     if (error instanceof RelayVaultError && error.code === "record_rollback") return { kind: "empty", reason: "boot_box_rolled_back" };
     throw error;
@@ -268,13 +283,18 @@ export async function openBootBox(deps: BootBoxDeps): Promise<BootBoxOutcome> {
     opened.plaintext.fill(0);
   }
   try {
-    await checkBootBox(box, deps.relayId, deps.relayKey, seen.seq);
+    await checkBootBox(box, deps.relayId, deps.relayKey, minSeq);
   } catch (error) {
-    if (error instanceof BootBoxError || error instanceof RelayVaultError) return { kind: "empty", reason: "designation_refused" };
+    if (error instanceof BootBoxError || error instanceof RelayVaultError) {
+      if (shared.floor !== null && box.designation.seq >= seen.seq && box.designation.seq < shared.floor.minDesignationSeq) {
+        return { kind: "empty", reason: "boot_box_rolled_back" };
+      }
+      return { kind: "empty", reason: "designation_refused" };
+    }
     throw error;
   }
 
-  const next: BootBoxSeen = { version: Math.max(seen.version, opened.header.version), seq: Math.max(seen.seq, box.designation.seq) };
+  const next: BootBoxSeen = { version: Math.max(minVersion, opened.header.version), seq: Math.max(minSeq, box.designation.seq) };
   try {
     // The copy was the newest that opened: it becomes the disk's record (its own bytes, re-serialized from the parse).
     const fromCopy = copy !== null && opened.header.version === copy.header.version && (disk === null || copy.header.version > disk.header.version);

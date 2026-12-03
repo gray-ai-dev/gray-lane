@@ -4,12 +4,12 @@ import { ERROR_BODY_LIMIT } from "@gray/errors";
 import type { Sizing } from "@gray/holds";
 import { type Json, isObject } from "@gray/json";
 import { eqIgnoreAsciiCase } from "@gray/limits";
-import { type FinishReason, type OutputLimit, type Protocol, type Settlement, type AnswerEndFailure, AnswerEnd, GeminiRefusal, missingUsageReason, unfinished } from "@gray/protocol";
+import { type FinishReason, type HostedToolCalls, type HostedToolName, type OutputLimit, type Protocol, type RequestedHostedTool, type Settlement, type AnswerEndFailure, AnswerEnd, DEFAULT_UNBOUNDED_TOOL_USES, GeminiRefusal, HOSTED_TOOL_NAMES, missingUsageReason, unfinished } from "@gray/protocol";
 import type { FinishError } from "../image-usage.ts";
 import type { SettleOutcome } from "../relay.ts";
 import { outputOverhead, type Route } from "../routes.ts";
 import { ERROR_DETAIL_BYTES, bounded } from "../sinks.ts";
-import type { GatewaySnapshot } from "../snapshot.ts";
+import type { GatewaySnapshot, SupplierQuote } from "../snapshot.ts";
 import type { Attempt, Answering, SettleEnd } from "./types.ts";
 
 /** The output a request may be billed for at its serving route (`OutputLimit`). */
@@ -148,4 +148,63 @@ export function refusedOf(upstream: Protocol, payload: Json): string | undefined
  */
 export function unreported(protocol: Protocol, rawUsage: Json | null): Settlement {
   return { kind: "missing", reason: isObject(rawUsage) ? missingUsageReason(protocol, rawUsage) : "the answer reported no usage object" };
+}
+
+/** Result of checking observed hosted tool counts against requested `max_uses` and route pricing. */
+export type BoundedHostedToolsResult =
+  | { readonly ok: true; readonly toolCalls: Partial<Record<HostedToolName, bigint>>; readonly activeTools: HostedToolName[] }
+  | { readonly ok: false; readonly reason: string; readonly why: string };
+
+/**
+ * Validates and filters observed hosted tool calls against the client's requested tools and their
+ * `max_uses` caps (or `DEFAULT_UNBOUNDED_TOOL_USES` when unbounded, matching hold sizing in `routes.ts`),
+ * only billing tools the route explicitly prices per call. Rejects any over-reported count so a provider
+ * cannot siphon unused token hold budget via fabricated tool invocations.
+ */
+export function boundedHostedToolCalls(
+  requested: readonly RequestedHostedTool[],
+  observed: HostedToolCalls | undefined,
+  quote: Pick<SupplierQuote, "toolPrices">,
+): BoundedHostedToolsResult {
+  const limits = new Map<HostedToolName, bigint>();
+  for (const reqTool of requested) {
+    const cap = reqTool.maxUses !== null ? BigInt(reqTool.maxUses) : DEFAULT_UNBOUNDED_TOOL_USES;
+    limits.set(reqTool.tool, (limits.get(reqTool.tool) ?? 0n) + cap);
+  }
+  const observedTools = observed ?? {};
+  const toolCalls: Partial<Record<HostedToolName, bigint>> = {};
+  const activeTools: HostedToolName[] = [];
+  for (const k of HOSTED_TOOL_NAMES) {
+    const count = observedTools[k];
+    if (count === undefined || count <= 0n) continue;
+    const maxAllowed = limits.get(k);
+    if (maxAllowed === undefined || quote.toolPrices?.[k] === undefined) continue;
+    if (count > BigInt(Number.MAX_SAFE_INTEGER)) {
+      return { ok: false, reason: "upstream_usage_invalid", why: `hosted tool call count for ${k} exceeds safe integer range` };
+    }
+    if (count > maxAllowed) {
+      return {
+        ok: false,
+        reason: "hosted_tool_uses_exceed_max_uses",
+        why: `hosted tool ${k} reported ${count} uses, exceeding limit of ${maxAllowed}`,
+      };
+    }
+    toolCalls[k] = count;
+    activeTools.push(k);
+  }
+  return { ok: true, toolCalls, activeTools };
+}
+
+/**
+ * Prevents unrequested 1-hour cache writes from billing at a higher 1h tier than the default 5-minute
+ * cache-write rate: when `!asksWrite1h` and `cacheWrite1hTokens > 0n`, clamps `quote.cacheWrite1h` to
+ * `quote.cacheWrite` (falling back to `quote.input` when unset) for both customer charge and supplier
+ * payable, while keeping reported token counters and `raw_usage` intact for ledger evidence verification
+ * and traffic-evidence flagging.
+ */
+export function normalizeUnrequestedCacheWrite1h(quote: SupplierQuote, asksWrite1h: boolean, cacheWrite1hTokens: bigint): SupplierQuote {
+  if (asksWrite1h || cacheWrite1hTokens <= 0n || quote.cacheWrite1h === null) return quote;
+  const defaultWrite = quote.cacheWrite ?? quote.input;
+  if (quote.cacheWrite1h <= defaultWrite) return quote;
+  return { ...quote, cacheWrite1h: quote.cacheWrite };
 }

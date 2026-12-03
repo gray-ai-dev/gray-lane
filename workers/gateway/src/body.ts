@@ -49,6 +49,10 @@ export interface BodyLimits {
   readonly rawMax: number;
   /** REQUEST_BODY_MS. */
   readonly waitMs: number;
+  /** Optional inter-chunk upload idle timeout in ms: aborts stalled uploads before `waitMs` expires. */
+  readonly idleMs?: number;
+  /** Optional incremental pool reservation check as held bytes grow; returning false cancels the read with 429 gateway_capacity. */
+  readonly reserve?: (bytes: number) => boolean;
   /** The timers REQUEST_BODY_MS runs on: the platform's when absent (production); a fault test's held clock (`GatewayDeps.waitTimers`). */
   readonly timers?: { setTimeout(handler: () => void, ms: number): unknown; clearTimeout(handle: unknown): void };
   /**
@@ -115,12 +119,21 @@ function decodeInboundStream(
   onRawBroken: () => void,
 ): ReadableStream<Uint8Array> {
   const rawReader = rawBody.getReader();
+  let outerCancelled = false;
+  let baseCancelled = false;
   let wireRead = 0;
   let held: Uint8Array | null = null;
+  const cancelLayers: Array<(reason?: unknown) => Promise<void>> = [
+    (reason) => {
+      baseCancelled = true;
+      return rawReader.cancel(reason).catch(() => {});
+    },
+  ];
   let stream: ReadableStream<Uint8Array> = new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
         for (;;) {
+          if (baseCancelled || outerCancelled) return;
           if (held !== null && held.length > 0) {
             const piece = held.subarray(0, DECODE_PIECE_BYTES);
             held = held.subarray(piece.length);
@@ -131,10 +144,12 @@ function decodeInboundStream(
           try {
             next = await rawReader.read();
           } catch (error) {
+            if (baseCancelled || outerCancelled) return;
             onRawBroken();
             controller.error(error);
             return;
           }
+          if (baseCancelled || outerCancelled) return;
           if (next.done) {
             controller.close();
             return;
@@ -151,6 +166,7 @@ function decodeInboundStream(
         }
       },
       cancel(reason) {
+        baseCancelled = true;
         return rawReader.cancel(reason);
       },
     },
@@ -161,16 +177,26 @@ function decodeInboundStream(
   for (let i = codings.length - 1; i >= 0; i -= 1) {
     const coding = codings[i]!;
     const upstream = stream;
-    let openReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let layerCancelled = false;
+    let upstreamReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let decodedReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    const cancelThisLayer = (reason?: unknown): Promise<void> => {
+      layerCancelled = true;
+      return Promise.allSettled([
+        decodedReader !== null ? decodedReader.cancel(reason) : Promise.resolve(),
+        upstreamReader !== null ? upstreamReader.cancel(reason) : Promise.resolve(),
+      ]).then(() => {});
+    };
+    cancelLayers.push(cancelThisLayer);
     const open = async (): Promise<void> => {
       const r = upstream.getReader();
-      openReader = r;
+      upstreamReader = r;
       const head: Uint8Array[] = [];
       const first: number[] = [];
       const need = coding === "deflate" ? 2 : 1;
       while (first.length < need) {
         const res = await r.read();
+        if (layerCancelled || outerCancelled) return;
         if (res.done) {
           await r.cancel().catch(() => {});
           throw new InvalidEncodingStream();
@@ -180,39 +206,55 @@ function decodeInboundStream(
         for (const byte of res.value.subarray(0, need - first.length)) first.push(byte);
       }
       const format: "gzip" | "deflate" | "deflate-raw" = coding === "gzip" ? "gzip" : zlibHeader(first[0]!, first[1]!) ? "deflate" : "deflate-raw";
+      let feedCancelled = false;
       const feed = new ReadableStream<Uint8Array>(
         {
           async pull(controller) {
+            if (feedCancelled || layerCancelled || outerCancelled) return;
             const buffered = head.shift();
             if (buffered !== undefined) {
               controller.enqueue(buffered);
               return;
             }
             const next = await r.read();
+            if (feedCancelled || layerCancelled || outerCancelled) return;
             if (next.done) controller.close();
             else controller.enqueue(next.value);
           },
           cancel(reason) {
+            // An inner DecompressionStream abort cancels only `feed` and its upstream reader,
+            // leaving `layerCancelled`/`outerCancelled` untouched so the outer `decodedReader.read()`
+            // surfaces the decompression error immediately instead of stalling until body timeout.
+            feedCancelled = true;
             return r.cancel(reason);
           },
         },
         { highWaterMark: 0 },
       );
       decodedReader = feed.pipeThrough(new DecompressionStream(format)).getReader();
-      openReader = null;
     };
+    const isOuter = i === 0;
     stream = new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
-          if (decodedReader === null) await open();
-          const res = await decodedReader!.read();
+          if (layerCancelled || outerCancelled) return;
+          if (decodedReader === null) {
+            await open();
+            if (layerCancelled || outerCancelled || decodedReader === null) return;
+          }
+          const res = await decodedReader.read();
+          if (layerCancelled || outerCancelled) return;
           if (res.done) controller.close();
           else controller.enqueue(res.value);
         },
-        cancel(reason) {
-          if (decodedReader !== null) return decodedReader.cancel(reason);
-          if (openReader !== null) return openReader.cancel(reason);
-          return upstream.cancel(reason);
+        async cancel(reason) {
+          layerCancelled = true;
+          if (isOuter) {
+            outerCancelled = true;
+            await Promise.allSettled(cancelLayers.map((fn) => fn(reason)));
+          } else {
+            await cancelThisLayer(reason);
+          }
         },
       },
       { highWaterMark: 0 },
@@ -314,6 +356,12 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     if (spooled !== null) await store(() => spooled!.abort());
     return { ok: false, error };
   };
+  const reserveOrFail = async (bytes: number): Promise<BodyRead | null> => {
+    if (limits.reserve !== undefined && !limits.reserve(bytes)) {
+      return await fail(new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"));
+    }
+    return null;
+  };
   // Every spool step: past REQUEST_BODY_MS the client's 408, disabled bucket 413, a failed one Gray's store's 503.
   const spoolFailure = (outcome: unknown): Promise<BodyRead> | null =>
     outcome === "timeout"
@@ -326,13 +374,27 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   try {
     for (;;) {
       let next: ReadableStreamReadResult<Uint8Array> | "timeout" | "broken" | "wire_limit" | "bad_encoding";
+      let idleTimer: unknown = null;
       try {
-        next = await Promise.race([reader.read(), timeout]);
+        if (limits.idleMs !== undefined) {
+          const idle = new Promise<"timeout">((resolve) => {
+            const fire = () => resolve("timeout");
+            idleTimer = timers === undefined ? setTimeout(fire, limits.idleMs!) : timers.setTimeout(fire, limits.idleMs!);
+          });
+          next = await Promise.race([reader.read(), timeout, idle]);
+        } else {
+          next = await Promise.race([reader.read(), timeout]);
+        }
       } catch (err) {
         if (wireTooLarge || err instanceof WireLimitExceeded) next = "wire_limit";
         else if (rawBroken) next = "broken";
         else if (encoded) next = "bad_encoding";
         else next = "broken";
+      } finally {
+        if (idleTimer !== null) {
+          if (timers === undefined) clearTimeout(idleTimer as ReturnType<typeof setTimeout>);
+          else timers.clearTimeout(idleTimer);
+        }
       }
       if (next === "timeout") return await fail(new ApiError(408, "request_body_timeout"));
       if (next === "wire_limit") return await fail(bodyTooLarge(limits.protocol, wireLimitReported, limits.limitSource));
@@ -353,6 +415,8 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
         if (declared !== null && length > declared) return await fail(new ApiError(400, "request_body_incomplete"));
         if (length > buffer.length) {
           const nextSize = Math.min(declared ?? limits.rawMax, Math.max(buffer.length * 2, length));
+          const capped = await reserveOrFail(nextSize);
+          if (capped !== null) return capped;
           const grown = new Uint8Array(nextSize);
           grown.set(buffer.subarray(0, length - chunk.length), 0);
           buffer = grown;
@@ -378,6 +442,9 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
         }
         chunks.length = 0;
         chunked = 0;
+      } else {
+        const capped = await reserveOrFail(chunked);
+        if (capped !== null) return capped;
       }
       report();
     }
@@ -399,6 +466,8 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     bytes = chunks[0]!;
   } else {
     // Unknown length: the chunks and their join are both held until the join is done.
+    const capped = await reserveOrFail(chunked + length);
+    if (capped !== null) return capped;
     held?.(chunked + length);
     bytes = joinChunks(chunks, length);
   }

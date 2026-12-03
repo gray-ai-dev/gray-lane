@@ -27,11 +27,12 @@ export type WorkerName = "gateway" | "jobs" | "console" | "identity" | "alerts" 
 export const DEPLOY_ENVS = ["local", "testnet", "production"] as const;
 export type DeployEnv = (typeof DEPLOY_ENVS)[number];
 /** The region rule and location hints (`region.ts`): shared by the gateway, account, and lane bridge. */
-export { durableObjectOverloaded, durableObjectReset } from "./platform.ts";
+export { durableObjectOverloaded, durableObjectReset, durableObjectRetryable, retryOnceIfRetryable } from "./platform.ts";
 export { DEFAULT_HOME_REGION, isLocationHint, LOCATION_HINTS, requestRegion, type LocationHint, type RequestPlace } from "./region.ts";
 /** The RPC surfaces between Workers and between two versions of one, and the rules a release keeps them by (`rpc.ts`). */
 export {
   ADDED_CALLS,
+  detachRpcValue,
   RETIRED_CALLS,
   RPC_SURFACES,
   rpcChanges,
@@ -185,6 +186,42 @@ export interface SettingSpec {
 }
 
 const powerOfTwo = (n: number): string | null => ((n & (n - 1)) === 0 ? null : `${n} is not a power of two`);
+
+/**
+ * Validates `CONTINUATION_EARLIER_BUCKETS`: empty, or a comma-separated list of distinct
+ * power-of-two bucket counts in 1..1024.
+ */
+export function continuationEarlierBucketsProblem(value: string): string | null {
+  if (value === "") return null;
+  const seen = new Set<number>();
+  for (const raw of value.split(",")) {
+    const part = raw.trim();
+    if (!/^[1-9][0-9]*$/.test(part)) return "must be empty or a comma-separated list of distinct powers of two in 1..1024";
+    const n = Number(part);
+    if (!Number.isSafeInteger(n) || n < 1 || n > 1024 || powerOfTwo(n) !== null) {
+      return "must be empty or a comma-separated list of distinct powers of two in 1..1024";
+    }
+    if (seen.has(n)) return `lists duplicate bucket count ${n}`;
+    seen.add(n);
+  }
+  return null;
+}
+
+/**
+ * Parses `CONTINUATION_EARLIER_BUCKETS` into bucket counts to probe on a continuation miss,
+ * omitting `currentBuckets` if present.
+ */
+export function parseContinuationEarlierBuckets(value: string, currentBuckets?: number): number[] {
+  if (value === "") return [];
+  const out: number[] = [];
+  for (const raw of value.split(",")) {
+    const n = Number(raw.trim());
+    if (Number.isSafeInteger(n) && n >= 1 && n <= 1024 && (n & (n - 1)) === 0 && n !== currentBuckets && !out.includes(n)) {
+      out.push(n);
+    }
+  }
+  return out;
+}
 
 export const SETTINGS: readonly SettingSpec[] = [
   {
@@ -1870,6 +1907,24 @@ export const SETTINGS: readonly SettingSpec[] = [
       "stays pending in EndpointRootCore and is resent on the next alarm (`apply` is versioned and idempotent).",
   },
   {
+    name: "ENDPOINT_ROOT_FILE_REST_TIMEOUT_MS",
+    key: "endpointRootFileRestTimeoutMs",
+    workers: ["gateway"],
+    type: "int",
+    default: "10000",
+    min: 1000,
+    max: 30000,
+    source:
+      "Background `fileRest -> EndpointRootDO.rest` runs in `waitUntil` (Cloudflare's 30 s post-response ceiling, C3) with up to two " +
+      "attempts (`retryOnceIfRetryable`), each running an inner shard fan-out bounded by ENDPOINT_ROOT_DELIVERY_TIMEOUT_MS (default 3,000 ms) " +
+      "while a foreground retry may wait up to ENDPOINT_ROOT_CALL_TIMEOUT_MS (default 1,000 ms, `RestFilings.of`). 10 s leaves 4 s of " +
+      "headroom above two 3 s fan-outs inside C3. Minimum 1,000 ms matches ENDPOINT_ROOT_CALL_TIMEOUT_MS's default and exceeds twice " +
+      "ENDPOINT_ROOT_DELIVERY_TIMEOUT_MS's 250 ms minimum; maximum 30,000 ms is C3.",
+    doc:
+      "Total outer deadline for background `fileRest -> EndpointRootDO.rest` (up to two attempts in `waitUntil`). Must exceed twice " +
+      "ENDPOINT_ROOT_DELIVERY_TIMEOUT_MS and stay at least ENDPOINT_ROOT_CALL_TIMEOUT_MS (cross checks).",
+  },
+  {
     name: "ENDPOINT_ACQUIRE_WAIT_MS",
     key: "endpointAcquireWaitMs",
     workers: ["gateway"],
@@ -2289,8 +2344,20 @@ export const SETTINGS: readonly SettingSpec[] = [
       "Powers of two only: a bucket's references then split between it and one new bucket when the count doubles.",
     doc:
       "Continuation stores per workspace and region (@gray/continuation). A binding goes to bucket SHA-256(kind, reference) mod this count; a " +
-      "lookup that misses also asks the reference's bucket under every other power of two up to the maximum, so the count can change " +
-      "without losing bindings.",
+      "lookup that misses asks only this count across regions plus any counts named in CONTINUATION_EARLIER_BUCKETS during a 30-day resize window.",
+  },
+  {
+    name: "CONTINUATION_EARLIER_BUCKETS",
+    key: "continuationEarlierBuckets",
+    workers: ["gateway"],
+    type: "text",
+    default: "",
+    textCheck: continuationEarlierBucketsProblem,
+    source:
+      "Empty by default so an unknown continuation reference does not fan out across all 11 powers of two in every region (GW-07). " +
+      "When changing CONTINUATION_BUCKETS, set this to the replaced power-of-two bucket count(s) for 30 days until bindings written under the old count expire, then clear it.",
+    doc:
+      "Comma-separated earlier power-of-two CONTINUATION_BUCKETS counts (1..1024) probed on a continuation miss during a bucket-count resize. Empty outside a resize.",
   },
   {
     name: "CONTINUATION_CALL_TIMEOUT_MS",
@@ -5695,6 +5762,23 @@ export const CROSS_CHECKS: readonly CrossCheck[] = [
   },
   {
     workers: ["gateway"],
+    names: ["ENDPOINT_ROOT_FILE_REST_TIMEOUT_MS", "ENDPOINT_ROOT_CALL_TIMEOUT_MS"],
+    check: (a, b) => (a >= b ? null : `${a} must be at least ENDPOINT_ROOT_CALL_TIMEOUT_MS (${b})`),
+    source:
+      "A foreground retry waits up to ENDPOINT_ROOT_CALL_TIMEOUT_MS on its own rest filing (`RestFilings.of`); a background fileRest " +
+      "deadline below that would abort the filing before the foreground wait expires.",
+  },
+  {
+    workers: ["gateway"],
+    names: ["ENDPOINT_ROOT_FILE_REST_TIMEOUT_MS", "ENDPOINT_ROOT_DELIVERY_TIMEOUT_MS"],
+    check: (a, b) => (a > 2 * b ? null : `${a} must be above twice ENDPOINT_ROOT_DELIVERY_TIMEOUT_MS (2 x ${b})`),
+    source:
+      "Background `fileRest -> EndpointRootDO.rest` tries at most twice (`retryOnceIfRetryable`), and each `rest` call runs an inner shard " +
+      "fan-out bounded by ENDPOINT_ROOT_DELIVERY_TIMEOUT_MS; the outer deadline must stay strictly longer than two inner fan-outs while " +
+      "fitting within Cloudflare's 30 s `waitUntil` ceiling (C3).",
+  },
+  {
+    workers: ["gateway"],
     names: ["REST_RATE_MAX_SECONDS", "REST_QUOTA_MAX_SECONDS"],
     check: (a, b) => (a <= b ? null : `${a} must be at most REST_QUOTA_MAX_SECONDS (${b}), a used-up allowance's longest rest`),
     source: "A rate limit, which passes sooner, rests no longer than a used-up allowance may (config/requests.rs `rests`).",
@@ -6042,6 +6126,7 @@ export interface GatewayConfig {
   readonly endpointShardMax: number;
   readonly endpointRootCallTimeoutMs: number;
   readonly endpointRootDeliveryTimeoutMs: number;
+  readonly endpointRootFileRestTimeoutMs: number;
   readonly endpointAcquireWaitMs: number;
   readonly retryMaxAttempts: number;
   readonly retrySameOperator: number;
@@ -6075,6 +6160,7 @@ export interface GatewayConfig {
   /** TRUST_POLICY: the tool gate's policy, JSON text. */
   readonly trustPolicy: string;
   readonly continuationBuckets: number;
+  readonly continuationEarlierBuckets: string;
   readonly continuationCallTimeoutMs: number;
   /** TOOL_CALL_ID_MINTING. */
   readonly toolCallIdMinting: "off" | "on";
@@ -6165,6 +6251,7 @@ export {
   JPAY_DEFAULT_MIN_ORDER_MICROUSD,
   JPAY_DEFAULT_TIMEOUT_MS,
   JPAY_HOSTED_PAY_TYPES,
+  JPAY_HOSTED_PAY_TYPE_MODES,
   JPAY_MIN_ORDER_FLOOR_MICROUSD,
   JPAY_SWITCHES,
   cardTopupsEnabled,
@@ -6177,6 +6264,7 @@ export {
   type CardSignerConfig,
   type JPayCrossWorkerProblem,
   type JPayHostedPayType,
+  type JPayHostedPayTypeMode,
   type JPaySwitch,
 } from "./card.ts";
 export {

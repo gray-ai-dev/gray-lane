@@ -1,4 +1,4 @@
-import type { GatewayConfig, LocationHint } from "@gray/config";
+import { retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gray/config";
 import { REFERENCE_LARGEST_WINDOW } from "@gray/holds";
 import type { Protocol } from "@gray/protocol";
 import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, WithinTimeout, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, snapshotAlertKey, within } from "@gray/snapshot";
@@ -30,9 +30,10 @@ import { rankingCheckPoint } from "./ranking-points.ts";
  * or capacity is made in a Durable Object (section 2.3, rule 2), so a snapshot a few seconds old is
  * safe. A revoked key is refused by its account shard whatever the snapshot says.
  *
- * ConfigDO and its regional ConfigReplicaDO copies are gray-jobs' (docs/cloudflare-native/jobs.md
- * section 1, bound here by `script_name`): `ReplicaSource` asks them and maps their snapshot
- * (@gray/snapshot `Snapshot`) onto the gateway's shape. Tests publish to a `LocalSnapshotSource`.
+ * Regional ConfigReplicaDO copies are bound from gray-jobs by `script_name`, and the ConfigDO
+ * fallback goes through gray-jobs' narrow `GatewayConfigEntrypoint` (`GATEWAY_CONFIG`, GW-33):
+ * `ReplicaSource` asks them and maps their snapshot (@gray/snapshot `Snapshot`) onto the gateway's
+ * shape. Tests publish to a `LocalSnapshotSource`.
  */
 
 /** An API key as the snapshot holds it, under the lowercase hex SHA-256 of its token. */
@@ -590,16 +591,19 @@ export class ReplicaSource implements SnapshotSource {
   private readonly names: readonly string[];
   /** The timers each call's CONFIG_CALL_TIMEOUT_MS and the hedges run on: the platform's when absent (production); a fault test's held clock. */
   private readonly timers: CheckTimers | undefined;
+  private readonly clock: () => number;
   /** CONFIG_HEDGE_MS; the call timeout when not given: the sources in turn. */
   private readonly hedgeMs: number;
   private readonly store: SnapshotStore | null;
 
-  constructor(sources: readonly (() => ReplicaRpc)[], callTimeoutMs: number, names: readonly string[] = [], timers?: CheckTimers, options: { readonly hedgeMs?: number; readonly store?: SnapshotStore | null } = {}) {
+  constructor(sources: readonly (() => ReplicaRpc)[], callTimeoutMs: number, names: readonly string[] = [], timers?: CheckTimers, options: { readonly hedgeMs?: number; readonly store?: SnapshotStore | null; readonly clock?: () => number } = {}) {
     if (sources.length < 1) throw new RangeError("a replica source needs a source");
     this.sources = sources;
     this.callTimeoutMs = callTimeoutMs;
     this.names = names;
     this.timers = timers;
+    const timerClock = timers !== undefined && "now" in timers && typeof (timers as { now?: unknown }).now === "function" ? () => (timers as { now(): number }).now() : undefined;
+    this.clock = options.clock ?? timerClock ?? gatewayNow;
     this.hedgeMs = Math.min(options.hedgeMs ?? callTimeoutMs, callTimeoutMs);
     this.store = options.store ?? null;
   }
@@ -666,18 +670,28 @@ export class ReplicaSource implements SnapshotSource {
           return;
         }
         open += 1;
-        if (next < order.length) hedge = timers === undefined ? setTimeout(guarded(ask), this.hedgeMs) : timers.setTimeout(guarded(ask), this.hedgeMs);
+        const isFinal = next >= order.length;
+        if (!isFinal) hedge = timers === undefined ? setTimeout(guarded(ask), this.hedgeMs) : timers.setTimeout(guarded(ask), this.hedgeMs);
         // A call that throws as it is made (its stub, its runner) is that source's failure, as one that rejects.
-        let call: Promise<ReplicaAnswer>;
-        try {
-          // The replicas keep the ranking feed's copy (ConfigDO, the last source, keeps none and is not asked for it).
-          call = run(() => (ranking !== undefined && (index < n - 1 || n === 1) ? this.sources[index]!().current(have, confirmedAfter, ranking) : confirmedAfter === undefined ? this.sources[index]!().current(have) : this.sources[index]!().current(have, confirmedAfter)));
-        } catch (error) {
-          call = Promise.reject(error);
-        }
+        // Non-final sources fail over immediately to the next replica; the final/sole source retries once on a fresh
+        // stub when the error is `durableObjectRetryable` within its single `callTimeoutMs` deadline.
+        const deadline = this.clock() + this.callTimeoutMs;
+        const invoke = (): Promise<ReplicaAnswer> => {
+          const left = deadline - this.clock();
+          if (left <= 0) return Promise.reject(new WithinTimeout(`a snapshot check took longer than ${this.callTimeoutMs} ms`));
+          let call: Promise<ReplicaAnswer>;
+          try {
+            // The replicas keep the ranking feed's copy (ConfigDO, the last source, keeps none and is not asked for it).
+            call = run(() => (ranking !== undefined && (index < n - 1 || n === 1) ? this.sources[index]!().current(have, confirmedAfter, ranking) : confirmedAfter === undefined ? this.sources[index]!().current(have) : this.sources[index]!().current(have, confirmedAfter)));
+          } catch (error) {
+            call = Promise.reject(error);
+          }
+          return within(call, left, "a snapshot check", timers);
+        };
+        const attempt = isFinal ? retryOnceIfRetryable(invoke, () => (done ? 0 : deadline - this.clock())) : invoke();
         // Both outcomes are taken here, the moment the call is made: a call that settles after another source won the
         // check (a loser's rejection included) is observed, and dropped by `settled`.
-        within(call, this.callTimeoutMs, "a snapshot check", timers).then(
+        attempt.then(
           (answer) => guarded(() => settled(index, answer, false))(),
           (error: unknown) => {
             guarded(() => {
@@ -769,30 +783,42 @@ export class ReplicaSource implements SnapshotSource {
 /** The name an answer read from the writer's KV copy carries (`SnapshotAnswer.source`). */
 export const STORED_SOURCE = "kv";
 
-let replicas: { readonly key: string; readonly source: ReplicaSource } | null = null;
+let replicas: {
+  readonly key: string;
+  readonly config: GatewayEnv["GATEWAY_CONFIG"];
+  readonly replicaNs: GatewayEnv["CONFIG_REPLICA"];
+  readonly source: ReplicaSource;
+} | null = null;
 
 /**
  * The isolate's source for `region` (its replica drawn once per isolate, @gray/snapshot `replicaNames`).
- * Each stub carries the location hint of the object's own place, so a call from here can never create
- * one elsewhere (C51): a replica its region (the name's), ConfigDO gray-jobs' JOBS_LOCATION_HINT, next to
- * the database it rebuilds from. Without that hint the gateway, which runs next to its client, may be
- * the first caller of ConfigDO: staging's was created in Singapore that way and rebuilt across the
- * Pacific in 3.3 s (docs/cloudflare-native/gateway.md section 14). With SNAPSHOT_KV bound, the writer's
+ * Each replica stub carries the region's location hint (C51); the last fallback reaches `ConfigDO`
+ * through `gray-jobs`'s narrow `GatewayConfigEntrypoint` (`GATEWAY_CONFIG`, GW-33), which applies
+ * `gray-jobs`'s own `JOBS_LOCATION_HINT` next to the database. With SNAPSHOT_KV bound, the writer's
  * copy there too (M5).
  */
 export function replicaSource(
-  env: Pick<GatewayEnv, "CONFIG" | "CONFIG_REPLICA" | "SNAPSHOT_KV">,
+  env: Pick<GatewayEnv, "GATEWAY_CONFIG" | "CONFIG_REPLICA" | "SNAPSHOT_KV">,
   region: LocationHint,
-  cfg: Pick<GatewayConfig, "configReplicasPerRegion" | "configCallTimeoutMs" | "configHedgeMs" | "jobsLocationHint">,
+  cfg: Pick<GatewayConfig, "configReplicasPerRegion" | "configCallTimeoutMs" | "configHedgeMs">,
 ): ReplicaSource {
-  const key = `${region}/${cfg.configReplicasPerRegion}/${cfg.configCallTimeoutMs}/${cfg.configHedgeMs}/${cfg.jobsLocationHint}`;
-  if (replicas !== null && replicas.key === key) return replicas.source;
+  const key = `${region}/${cfg.configReplicasPerRegion}/${cfg.configCallTimeoutMs}/${cfg.configHedgeMs}`;
+  if (replicas !== null && replicas.key === key && replicas.config === env.GATEWAY_CONFIG && replicas.replicaNs === env.CONFIG_REPLICA) {
+    return replicas.source;
+  }
   const names = replicaNames(region, cfg.configReplicasPerRegion);
   const sources: (() => ReplicaRpc)[] = [
     ...names.map((name) => () => env.CONFIG_REPLICA.get(env.CONFIG_REPLICA.idFromName(name), { locationHint: region }) as unknown as ReplicaRpc),
-    () => env.CONFIG.get(env.CONFIG.idFromName(CONFIG_NAME), { locationHint: cfg.jobsLocationHint }) as unknown as ReplicaRpc,
+    () => ({
+      current: (have, confirmedAfter) => (confirmedAfter === undefined ? env.GATEWAY_CONFIG.current(have) : env.GATEWAY_CONFIG.current(have, confirmedAfter)),
+    }),
   ];
-  replicas = { key, source: new ReplicaSource(sources, cfg.configCallTimeoutMs, [...names, CONFIG_NAME], snapshotTimers, { hedgeMs: cfg.configHedgeMs, store: env.SNAPSHOT_KV ?? null }) };
+  replicas = {
+    key,
+    config: env.GATEWAY_CONFIG,
+    replicaNs: env.CONFIG_REPLICA,
+    source: new ReplicaSource(sources, cfg.configCallTimeoutMs, [...names, CONFIG_NAME], snapshotTimers, { hedgeMs: cfg.configHedgeMs, store: env.SNAPSHOT_KV ?? null }),
+  };
   return replicas.source;
 }
 

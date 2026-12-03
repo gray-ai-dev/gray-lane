@@ -14,7 +14,7 @@
     "@gray/config": "0.0.0",
     "@gray/content": "0.0.0",
     "@gray/json": "0.0.0",
-    "jose": "6.2.12",
+    "jose": "6.2.19",
     "pg": "8.23.1"
   },
   "devDependencies": {

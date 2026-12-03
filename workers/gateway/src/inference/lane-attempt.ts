@@ -6,10 +6,13 @@
 import { ApiError } from "@gray/errors";
 import { type AppendedText, type LaneProtocol, checkOfficialUpstream } from "@gray/lane";
 import type { Protocol } from "@gray/protocol";
+import { bodyTooLarge } from "../body.ts";
 import { CONVERSATION_DOMAIN, deriveAffinity } from "../lane/affinity.ts";
+import { VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneHeaders, lanePolicyRefused, laneUpstreamOf, policyStep, receiptDraft } from "../lane/hooks.ts";
 import { codexBackend, storeOffBackend } from "../lane/plan.ts";
+import { ExpandedBodyTooLargeError, type ExpandZeroRetentionResult } from "../lane/responses-continuation.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import type { LaneAttempt, LaneDeps, LanePolicyOutcome } from "../lane/types.ts";
 import type { Route } from "../routes.ts";
@@ -19,9 +22,10 @@ import { laneFailureCode } from "./errors.ts";
 import { type StackRoutesRun, stackRoute } from "./stack-routes.ts";
 import type { Attempt, Dispatch, LanePick, LanePolicyAnswer, LanePolicyStep, Prepared } from "./types.ts";
 import { type RequestBodyRun, upstreamPromptUnits } from "./request-body.ts";
+import { type ZdrRun, laneZdrExpansionFor } from "./zdr.ts";
 
 /** What lane-attempt.ts needs of the run beyond its state: the steps of other sections it calls. */
-export interface LaneAttemptRun extends RequestBodyRun, StackRoutesRun {}
+export interface LaneAttemptRun extends RequestBodyRun, StackRoutesRun, ZdrRun {}
 
 /** A lane route whose upstream is ChatGPT's Codex backend (D129, `plan.ts` `codexBackend`). */
 export function laneCodexRoute(run: LaneAttemptRun, route: RouteRecord): boolean {
@@ -273,6 +277,10 @@ export function laneHeadersFor(run: LaneAttemptRun, protocol: Protocol, account:
  * plan's head for tier A. A different route the ranking picks after the policy allowed is still the
  * same relay, so its decision holds and the cache answers it without a second step.
  */
+function lanePolicyCacheKey(relayId: string, protocol: Protocol, model: string, bodyTag: string): string {
+  return `${relayId}\u0000${protocol}\u0000${model}\u0000${bodyTag}`;
+}
+
 export async function lanePolicyStep(run: LaneAttemptRun, o: Dispatch, prepared: Prepared, target: Route, answerDeadline: number): Promise<LanePolicyStep> {
   const lane = run.lane;
   if (lane === null) return { kind: "go" };
@@ -289,10 +297,24 @@ export async function lanePolicyStep(run: LaneAttemptRun, o: Dispatch, prepared:
   // answered 403. "Not ready" is an availability state independent of the request's content, and a
   // 403 would tell the customer their request was refused when nothing about it was decided.
   if (lane.policies.get(relayId) === undefined) return { kind: "pass" };
-  const key = `${relayId}\u0000${protocol}\u0000${o.canonical.model}`;
+  // TEE-08: evaluate the relay policy against the actual post-ZDR continuation expanded bytes
+  // forwarded to the relay, not only the pre-expansion incoming turn.
+  let expansion: ExpandZeroRetentionResult | null;
+  try {
+    expansion = laneZdrExpansionFor(run, target.record, o.parsed.value);
+  } catch (error) {
+    if (error instanceof ExpandedBodyTooLargeError) {
+      run.zdr.bodyLimitRefusal = bodyTooLarge(protocol, error.limitBytes, VM_BODY_LIMIT_SOURCE);
+      return { kind: "pass" };
+    }
+    throw error;
+  }
+  const policyBody = expansion?.changed ? expansion.expandedBytes : received;
+  const bodyTag = expansion?.changed ? expansion.expandedBodySha256 : "";
+  const key = lanePolicyCacheKey(relayId, protocol, o.canonical.model, bodyTag);
   let decision = run.laneRelays.lanePolicy.get(key);
   if (decision === undefined) {
-    const running = runLanePolicy(run, lane, relayId, protocol as LaneProtocol, o.canonical.model, received);
+    const running = runLanePolicy(run, lane, relayId, protocol as LaneProtocol, o.canonical.model, policyBody);
     if (running === null) return { kind: "pass" };
     decision = running;
     run.laneRelays.lanePolicy.set(key, decision);
@@ -303,7 +325,14 @@ export async function lanePolicyStep(run: LaneAttemptRun, o: Dispatch, prepared:
   if (!answer.allow) {
     // A refusal forwarded nothing, so no attempt commits and the receipt is this step's own
     // (design v2 §C.8, M6): `request.received`, the refusal and the error body the client gets.
-    run.receipt.laneDraft = receiptDraft({ modifiedEvents: [], policy: answer.outcome, forwardedHash: null, accountId: null, upstreamModel: target.record.upstreamModel, upstream: laneUpstreamOf(target.record) });
+    run.receipt.laneDraft = receiptDraft({
+      modifiedEvents: [],
+      policy: answer.outcome,
+      forwardedHash: null,
+      accountId: null,
+      upstreamModel: target.record.upstreamModel,
+      upstream: laneUpstreamOf(target.record),
+    });
     run.receipt.winningReceipt = "lane";
     run.receipt.laneReceiptId ??= newLaneReceiptId();
     return { kind: "stop", stop: null, error: lanePolicyRefused() };
@@ -350,15 +379,15 @@ export function runLanePolicy(run: LaneAttemptRun, lane: LaneDeps, relayId: stri
 }
 
 /** The appends this request's relay policy chose for `relayId`, or none when its decision is not in yet. */
-export async function laneAppendsFor(run: LaneAttemptRun, relayId: string, protocol: Protocol, o: Dispatch): Promise<readonly AppendedText[]> {
-  const cached = run.laneRelays.lanePolicy.get(`${relayId}\u0000${protocol}\u0000${o.canonical.model}`);
+export async function laneAppendsFor(run: LaneAttemptRun, relayId: string, protocol: Protocol, o: Dispatch, bodyTag = ""): Promise<readonly AppendedText[]> {
+  const cached = run.laneRelays.lanePolicy.get(lanePolicyCacheKey(relayId, protocol, o.canonical.model, bodyTag));
   if (cached === undefined) return [];
   const answer = await cached;
   return answer instanceof ApiError ? [] : answer.appends;
 }
 
 /** The policy outcome the relay's decision recorded, for the receipt's `relay_policy.*` event; null when none ran. */
-export function laneOutcomeFor(run: LaneAttemptRun, relayId: string, protocol: Protocol, o: Dispatch): LanePolicyOutcome | null {
-  const cached = run.laneRelays.lanePolicyOutcomes.get(`${relayId}\u0000${protocol}\u0000${o.canonical.model}`);
+export function laneOutcomeFor(run: LaneAttemptRun, relayId: string, protocol: Protocol, o: Dispatch, bodyTag = ""): LanePolicyOutcome | null {
+  const cached = run.laneRelays.lanePolicyOutcomes.get(lanePolicyCacheKey(relayId, protocol, o.canonical.model, bodyTag));
   return cached ?? null;
 }

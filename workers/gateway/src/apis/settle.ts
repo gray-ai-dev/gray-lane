@@ -11,7 +11,7 @@ import { laneSafeLog } from "../lane/hooks.ts";
 import { chargeSidesMismatch, evidenceSides, recordedSides } from "../money.ts";
 import { FREE_NO_USAGE } from "../sinks.ts";
 import { usageRefusalEvent, type UsageOutcome } from "../usage-refusal.ts";
-import { logWithheld, resolveWithheld, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
+import { logDeliveredSettleFailed, logWithheld, overloadedBackgroundTiming, resolveWithheld, waitOverloadedDelay, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
 import { MODEL_REFUSED, type Attempt, type ApiRunCore } from "./state.ts";
 import { timing, accounts, requestColumns } from "./io.ts";
 import { releaseHold } from "./hold.ts";
@@ -21,7 +21,13 @@ import { releaseHold } from "./hold.ts";
  * a missing usage is free (USAGE_MISSING `free`) or refused (`refuse`); a charge above the bound, or
  * one whose evidence the ledger would refuse, is free with the reason. Waits for the shard's batch.
  */
-export async function settle(run: ApiRunCore, api: ApiRequest, attempt: Attempt, billed: Billed): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: ApiError; readonly reason: string; readonly why: string }> {
+export async function settle(
+  run: ApiRunCore,
+  api: ApiRequest,
+  attempt: Attempt,
+  billed: Billed,
+  streamReleased = false,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: ApiError; readonly code?: string; readonly reason: string; readonly why: string; readonly blameless?: boolean }> {
   // The answer is read: its settle waits what the post phase leaves (inference.ts `settle`).
   run.budget.startPost();
   const candidate = attempt.candidate;
@@ -103,30 +109,57 @@ export async function settle(run: ApiRunCore, api: ApiRequest, attempt: Attempt,
       output_cap_source: null,
     },
   };
-  // Within what the post phase leaves (B_post, inference.ts `settleTiming`): past it the answer is withheld and a charge
-  // that lands later is refunded.
+  // Within what the post phase leaves (B_post, inference.ts `settleTiming`): past it an unreleased answer is withheld
+  // and a charge that lands later is refunded; a streamed answer whose bytes already reached the client retries
+  // settlement in `waitUntil` without releasing the hold for $0 (`settleDeliveredLater`).
   const settled = await settleWithRetry(accounts(run), input, { ...timing(run), budgetMs: run.budget.postWait(run.deps.cfg.accountAdmitBudgetMs) });
-  if (!settled.ok && settled.code === "unavailable") withhold(run, input, attempt.index);
+  if (!settled.ok && settled.code === "unavailable") {
+    const overloaded = settled.overloaded === true;
+    if (streamReleased) {
+      settleDeliveredLater(run, attempt, input, evidence, overloaded);
+      return {
+        ok: false,
+        error: new ApiError(503, "billing_finalize_failed"),
+        code: "billing_finalize_delayed",
+        reason: "billing_finalize_delayed:unavailable",
+        why: settled.message,
+        blameless: true,
+      };
+    }
+    withhold(run, input, attempt.index, overloaded);
+  }
   if (!settled.ok) {
     // A refusal: released with the reason by the caller. A withheld answer's hold is resolved after the answer (`withhold`).
     if (!run.finalizeInDoubt) run.holdDecided = false;
     return { ok: false, error: new ApiError(503, "billing_finalize_failed"), reason: `billing_finalize_failed:${settled.code}`, why: settled.message };
   }
+  recordChargedOutcome(run, attempt, evidence, settled.amount, settled.chargeSeq);
+  return { ok: true };
+}
+
+/** Records a confirmed shard charge onto `run` and notes route evidence. */
+function recordChargedOutcome(
+  run: ApiRunCore,
+  attempt: Attempt,
+  evidence: Awaited<ReturnType<typeof mediaEvidence>>,
+  amount: number,
+  chargeSeq: number | null,
+): void {
+  const record = attempt.candidate.record;
   // A settled charge is `charged`, at 0 too, as on the inference path (inference.ts `settle`): `free` is an
   // answer delivered without usage, with its `free_reason`.
   run.billing = "charged";
-  run.charged = settled.amount;
+  run.charged = amount;
   // The record keeps the two sides of a charge billed by tokens (embeddings, an image model priced by its tokens);
   // one billed by units (`unit`) has none (docs/effective-prices.md). A token charge whose sides are missing or are
   // not the settled charge keeps none, and alerts: the charge stands as the shard settled it. A model API never takes
   // the lane path.
   const sides = evidenceSides(evidence);
-  const kept = recordedSides(sides, settled.amount, evidence.unit);
-  if (kept.mismatch) console.error(JSON.stringify(chargeSidesMismatch(run.requestId, record.endpointId, sides, settled.amount)));
+  const kept = recordedSides(sides, amount, evidence.unit);
+  if (kept.mismatch) console.error(JSON.stringify(chargeSidesMismatch(run.requestId, record.endpointId, sides, amount)));
   run.chargedSides = kept.sides;
-  run.chargeSeq = settled.chargeSeq;
+  run.chargeSeq = chargeSeq;
   run.traffic.answeredModelApi(attempt.evidence, run.deps.clock());
-  return { ok: true };
 }
 
 /** An answer's usage Gray did not bill, noted as a `gray.usage_refusal/1` event (inference.ts `noteUsage`). */
@@ -159,11 +192,53 @@ export function noteUsage(run: ApiRunCore, attempt: Attempt, outcome: UsageOutco
  * the request recorded unsettled; its hold is resolved after the client is answered (withheld.ts), and a charge that
  * lands for it is refunded by gray-jobs (docs/cloudflare-native/jobs.md 2.5).
  */
-export function withhold(run: ApiRunCore, input: SettleInput, attempt: number): void {
+export function withhold(run: ApiRunCore, input: SettleInput, attempt: number, overloaded = false): void {
   run.finalizeInDoubt = true;
   run.billing = "unsettled";
   const release = { reason: "billing_finalize_failed:unavailable", detail: { code: "billing_finalize_failed", attempt, ...requestColumns(run) } };
-  run.withheld = resolveWithheld(accounts(run), input, release, withheldTiming(timing(run))).then((end) => withheldEnded(run, end, input.token.shard));
+  const base = timing(run);
+  // On `overloaded`, wait one jittered backoff (2-4 s) before a delayed background resolution bounded to one 5 s
+  // `retrySame` window (`overloadedBackgroundTiming`, worst-case <= 10 s) so an overloaded shard is never piled onto
+  // immediately while withheld holds are still freed promptly once overload clears.
+  const work = overloaded
+    ? waitOverloadedDelay(base).then(() => resolveWithheld(accounts(run), input, release, overloadedBackgroundTiming(base)))
+    : resolveWithheld(accounts(run), input, release, withheldTiming(base));
+  run.withheld = work.then((end) => withheldEnded(run, end, input.token.shard));
+  run.ctx.waitUntil(run.withheld);
+}
+
+/**
+ * Background settlement retry for a streamed media answer whose bytes already reached the client:
+ * retries `settleWithRetry` under `withheldTiming` in `waitUntil` without releasing the hold for $0.
+ * When the foreground settle hit an overloaded shard (`overloaded === true`), sleeps one jittered
+ * backoff (2-4 s) before running a delayed background settle bounded to one 5 s `retrySame` window
+ * (`overloadedBackgroundTiming`, worst-case <= 10 s) so delivered output is billed once overload
+ * clears instead of expiring unbilled.
+ */
+export function settleDeliveredLater(
+  run: ApiRunCore,
+  attempt: Attempt,
+  input: SettleInput,
+  evidence: Awaited<ReturnType<typeof mediaEvidence>>,
+  overloaded = false,
+): void {
+  run.finalizeInDoubt = true;
+  run.billing = "unsettled";
+  const base = timing(run);
+  const work = overloaded
+    ? waitOverloadedDelay(base).then(() => settleWithRetry(accounts(run), input, overloadedBackgroundTiming(base)))
+    : settleWithRetry(accounts(run), input, withheldTiming(base));
+  run.withheld = work
+    .then((again) => {
+      if (again.ok) {
+        recordChargedOutcome(run, attempt, evidence, again.amount, again.chargeSeq);
+        return;
+      }
+      logDeliveredSettleFailed(run.requestId, input.token.shard, again.overloaded === true ? "overloaded" : again.code, input.amount, true);
+    })
+    .catch(() => {
+      logDeliveredSettleFailed(run.requestId, input.token.shard, "error", input.amount, true);
+    });
   run.ctx.waitUntil(run.withheld);
 }
 

@@ -63,7 +63,14 @@ export function backendOf(state: LaneProcessState, env: LaneEnv & Readonly<Recor
     return null;
   }
   if (keys === null) return null;
-  const background = new BackgroundClient({ baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv), now: state.now });
+  const background = new BackgroundClient({
+    baseUrl: state.bridgeUrl,
+    keyId: state.laneKeyId,
+    signingKey: state.bridgeSigner,
+    fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv),
+    now: state.now,
+    onOk: (at) => state.bridgeLiveness.recordOk(at),
+  });
   const verifier = new BridgePeerVerifier(background, keys, state.now);
   const peer = new PeerState({ keysetDigest: state.keysetDigest, verify: (report, nonce) => verifyEntryReport(report, nonce, verifier, state.now), now: state.now, attemptsMs: cfg.streamTotalSeconds * 1000 });
   const backend = { peer, verifier, timers: platformTimers };

@@ -1,11 +1,13 @@
-import type { GatewayConfig, LocationHint } from "@gray/config";
+import { SETTINGS, retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gray/config";
 import { REST_EGRESS_REGION, type FiledRest, type RestInput } from "@gray/endpoint";
 import { ApiError, type DecidedRest, type RestConfig, type RestScope } from "@gray/errors";
 import type { Protocol } from "@gray/protocol";
 import { measurementKey, type Rest, type RestView } from "@gray/routing";
 import { LRUCache } from "lru-cache";
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { platformTimers } from "./client.ts";
+import { gatewayNow, heldTimers } from "./clock.ts";
 import { endpointRootStub } from "./endpoints.ts";
 import type { GatewayEnv } from "./env.ts";
 
@@ -167,6 +169,22 @@ export interface RestRoute extends RestBinding {
  * route serves meanwhile. `egressRegion`: the failing attempt's (`failedKey`'s), whose keys alone the rest covers
  * (`restScopeId`): a confidential entry's failure rests the entry's keys, never the `api` address's.
  */
+const DEFAULT_FILE_REST_TIMEOUT_MS = Number(SETTINGS.find((s) => s.name === "ENDPOINT_ROOT_FILE_REST_TIMEOUT_MS")!.default);
+
+class RestTimeoutError extends Error {}
+
+function restWithin<T>(call: Promise<T>, ms: number): Promise<T> {
+  const timers = heldTimers() ?? platformTimers;
+  let handle: unknown = null;
+  call.catch(() => {});
+  const timeout = new Promise<never>((_resolve, reject) => {
+    handle = timers.setTimeout(() => reject(new RestTimeoutError(`rest filing took longer than ${ms} ms`)), Math.max(1, ms));
+  });
+  return Promise.race([call, timeout]).finally(() => {
+    if (handle !== null) timers.clearTimeout(handle);
+  });
+}
+
 export async function fileRest<R extends RestRoute>(
   locate: EndpointRootLocator,
   routes: readonly R[],
@@ -175,7 +193,9 @@ export async function fileRest<R extends RestRoute>(
   decided: DecidedRest,
   rest: { readonly sinceMs: number; readonly untilMs: number; readonly status: number | null; readonly said: string | null },
   egressRegion: string = REST_EGRESS_REGION,
+  timeoutMs: number = DEFAULT_FILE_REST_TIMEOUT_MS,
 ): Promise<void> {
+  if (timeoutMs <= 0) return;
   const covered = coveredBy(routes, failed, decided.scope);
   const roots = [...new Set(covered.map((r) => r.capacityKey))];
   const scopeId = restScopeId(decided.scope, failed.endpointId, failed.model, failed.configFingerprint, failed.credentialGeneration, failedKey, egressRegion);
@@ -197,7 +217,15 @@ export async function fileRest<R extends RestRoute>(
         status: rest.status,
         said: rest.said,
       };
-      await locate(root).rest({ endpointId: root, rest: filed });
+      const deadline = gatewayNow() + timeoutMs;
+      const input: RestInput = { endpointId: root, rest: filed };
+      await retryOnceIfRetryable(
+        () => {
+          const left = Math.max(1, deadline - gatewayNow());
+          return restWithin(locate(root).rest(input), left);
+        },
+        () => deadline - gatewayNow(),
+      );
     }),
   );
 }

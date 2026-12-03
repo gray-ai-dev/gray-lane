@@ -14,7 +14,7 @@
 # - gray-isolation-check is built from deploy/tee/isolation-check like gray-egress (standard library
 #   only, no network); so is gray-idle from deploy/tee/idle;
 # - boot-box.mjs is esbuild's bundle of deploy/tee/boot-box/main.mjs from the same lockfile (build.sh);
-# - gray-acme is built from deploy/tee/acme the same way. Its go.mod pins lego v5.6.0 and its
+# - gray-acme is built from deploy/tee/acme the same way. Its go.mod pins lego v5.8.2 and its
 #   go.sum pins every module content hash, so the Go stage downloads exactly those bytes from the
 #   module proxy (the only network step in the Go stages); `-mod=readonly` makes a missing go.sum entry
 #   fail the build instead of silently resolving something else;

@@ -1,8 +1,8 @@
 import { LANE_PROTOCOLS } from "@gray/control";
 import { get, isObject, parseStrict, type Json } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 
 /**
  * The endpoint routes the confidential lane's entry serves (docs/design/lane-provider-routes.md sections 2, 4.2, 5):

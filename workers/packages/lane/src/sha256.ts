@@ -3,8 +3,8 @@
  * (the ACI receipt's own digest fields carry the prefix; the lane events name bare digests).
  * `@noble/hashes` is the workspace's hash, as in @gray/protocol and @gray/ledger-keys.
  */
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 
 /** The length of a lower-case hex SHA-256. */
 export const SHA256_HEX_LENGTH = 64;

@@ -1,5 +1,5 @@
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { ReceiptBuilder } from "@gray/attest";
 import { ApiError } from "@gray/errors";
 import { type JsonObject, isObject, readSerdeBytes } from "@gray/json";
@@ -8,8 +8,8 @@ import { passedClientHeaders } from "@gray/lane-wire";
 import { type FormPart, formBoundary, partText } from "@gray/media";
 import { OPENAI_LINKING_FIELDS, withDefaultAccept, type Protocol } from "@gray/protocol";
 import { ENTRY_MEDIA_PROTOCOLS } from "@gray/snapshot";
-import { parseInboundCodings, readBody } from "../body.ts";
-import { VM_BODY_LIMIT_SOURCE } from "./body-limits.ts";
+import { type BodyLimits, parseInboundCodings, readBody } from "../body.ts";
+import { ENTRY_FORM_OWNER_SHARE, entryFormOwnerMaxBytes, VM_BODY_LIMIT_SOURCE } from "./body-limits.ts";
 import { readForm } from "../form.ts";
 import type { AnswerShare } from "../retained.ts";
 import { EGRESS_HEADER, addReceiptEvents, laneDuplicateKey } from "./hooks.ts";
@@ -58,6 +58,12 @@ export type EntryBody =
     }
   | { readonly kind: "form"; readonly bytes: Uint8Array; readonly contentType: string; readonly parts: readonly FormPart[] };
 
+/** Initial reservation quantum for chunked/compressed multipart forms before bytes arrive (GW-12). */
+export const ENTRY_FORM_INITIAL_RESERVE_BYTES = 64 * 1024;
+/** Inter-chunk upload idle timeout for multipart forms (15 s), preventing slow-drip pool pinning. */
+export const ENTRY_FORM_IDLE_MS = 15_000;
+export { ENTRY_FORM_OWNER_SHARE, entryFormOwnerMaxBytes };
+
 export interface EntryBodyLimits {
   /** The lane's body cap: `min(BODY_PARSE_MAX_BYTES, LANE_BODY_MAX_BYTES)`. */
   readonly jsonBytes: number;
@@ -67,6 +73,14 @@ export interface EntryBodyLimits {
   readonly waitMs: number;
   /** LANE_FORM_HELD_MAX_BYTES: what the process holds of forms in flight together. */
   readonly pooledBytes: number;
+  /** Inter-chunk idle timeout for multipart form uploads; defaults to ENTRY_FORM_IDLE_MS (15 s). */
+  readonly idleMs?: number;
+  /** Tenant owner key (workspaceId) for per-workspace concurrent form memory cap. */
+  readonly owner?: string;
+  /** Explicit per-workspace form memory cap; defaults to `entryFormOwnerMaxBytes(pooledBytes, formBytes)`. */
+  readonly ownerMaxBytes?: number;
+  /** Optional timers for deterministic upload timeout testing. */
+  readonly timers?: BodyLimits["timers"];
 }
 
 const invalidMultipart = (message: string): ApiError => new ApiError(400, "invalid_multipart").withMessage(message);
@@ -165,23 +179,56 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
     await cancelBody();
     return formTooLarge(limits.formBytes);
   }
-  // Room for the form before a byte is read; when compressed, declared Content-Length is the compressed size so reserve the upper bound.
-  const initialReserve = codings.length > 0 || declared === null ? 2 * limits.formBytes : declared;
-  if (!share.holdBody(initialReserve, limits.pooledBytes)) {
+  // Incremental reservation (GW-12): an uncompressed form with a declared Content-Length reserves that exact
+  // length upfront (still bounded by the per-owner cap and inter-chunk idle timeout); chunked or compressed forms
+  // reserve a small initial quantum and grow incrementally as decompressed bytes actually arrive so slow-drip
+  // requests cannot pin 2 * formBytes (50 MiB) each and starve other tenants.
+  const owner = limits.owner;
+  const ownerLimit = owner === undefined
+    ? undefined
+    : (limits.ownerMaxBytes ?? entryFormOwnerMaxBytes(limits.pooledBytes, limits.formBytes));
+  const incremental = codings.length > 0 || declared === null;
+  const initialReserve = incremental
+    ? Math.min(declared ?? ENTRY_FORM_INITIAL_RESERVE_BYTES, ENTRY_FORM_INITIAL_RESERVE_BYTES, limits.formBytes)
+    : declared;
+  if (!share.holdBody(initialReserve, limits.pooledBytes, owner, ownerLimit)) {
     await cancelBody();
     return formCapacity();
   }
   const letGo = (error: ApiError): ApiError => {
-    share.holdBody(0, limits.pooledBytes);
+    share.holdBody(0, limits.pooledBytes, owner, ownerLimit);
     held(0);
     return error;
   };
-  // `whole`: the stated length is reserved above, so the read takes one buffer of it and never a second while it grows.
-  const read = await readBody(request, { protocol, limit: limits.formBytes, parseMax: limits.formBytes, rawMax: limits.formBytes, waitMs: limits.waitMs, whole: true }, undefined, held);
+  let reserved = initialReserve;
+  const reserve = (needed: number): boolean => {
+    const target = Math.max(reserved, needed);
+    if (!share.holdBody(target, limits.pooledBytes, owner, ownerLimit)) return false;
+    reserved = target;
+    return true;
+  };
+  const idleMs = Math.min(limits.idleMs ?? ENTRY_FORM_IDLE_MS, limits.waitMs);
+  // `whole`: uncompressed declared forms pre-allocated one buffer of `declared`; chunked/compressed forms grow incrementally.
+  const read = await readBody(
+    request,
+    {
+      protocol,
+      limit: limits.formBytes,
+      parseMax: limits.formBytes,
+      rawMax: limits.formBytes,
+      waitMs: limits.waitMs,
+      idleMs,
+      reserve,
+      whole: !incremental,
+      ...(limits.timers === undefined ? {} : { timers: limits.timers }),
+    },
+    undefined,
+    held,
+  );
   if (!read.ok) return letGo(read.error.code === "request_body_limit" ? formTooLarge(limits.formBytes) : read.error);
   if (read.body.tier === "C") return letGo(new ApiError(500, "internal_error"));
   const bytes = read.body.bytes;
-  if (!share.holdBody(bytes.length, limits.pooledBytes)) return letGo(formCapacity());
+  if (!share.holdBody(bytes.length, limits.pooledBytes, owner, ownerLimit)) return letGo(formCapacity());
   held(bytes.length);
   // The fields and the file heads (form.ts): no file's bytes are copied.
   const parsed = await readForm({ headers: new Headers({ "content-type": contentType, "content-length": String(bytes.length) }), body: viewsOf(bytes, ENTRY_FORM_CHUNK_BYTES) }, { textBytes: limits.jsonBytes, waitMs: limits.waitMs });

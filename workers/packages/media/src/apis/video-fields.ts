@@ -159,15 +159,22 @@ function billingAliasRefusal(rawName: string, family: "duration_alias" | "count_
 }
 
 /**
- * Matches any string starting (after optional leading whitespace) with an RFC 3986 URI scheme
- * followed by `://` (for example `http://`, `https://`, `gs://`, `s3://`, `ftp://`, `file://`)
- * or a protocol-relative `//`. `data:` URIs (`data:<mediatype>;base64,...`, no `://`) do not
- * match and stay allowed wherever reference images are allowed.
+ * Matches external URIs (`GW-16`) after stripping leading C0 controls/whitespace, removing embedded
+ * ASCII tabs/newlines (WHATWG URL normalization), and mapping `\` to `/`: blocks `//host`,
+ * `\\host`, any `<scheme>://` URI, and scheme-without-`//` forms of fetchable/executable schemes
+ * (`http:`, `https:`, `ftp:`, `ws:`, `wss:`, `file:`, `data:`, `javascript:`, `blob:`), while
+ * allowing safe inline `data:image/(png|jpeg|webp);base64,...` data URIs and benign colon metadata
+ * such as `"env:prod"` or `"user:alice"`.
  */
-const FORBIDDEN_EXTERNAL_URI = /^[\t\n\r ]*(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|\/\/)/;
+const LEADING_CONTROLS_AND_WS = /^[\x00-\x20]+/;
+const SAFE_INLINE_IMAGE_DATA_URI = /^data:image\/(?:png|jpeg|webp);base64,/i;
+const FORBIDDEN_EXTERNAL_URI = /^(?:\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:https?|ftp|wss?|file|data|javascript|blob):[^\x00-\x20])/i;
 
 export function isForbiddenExternalUri(value: unknown): boolean {
-  return typeof value === "string" && FORBIDDEN_EXTERNAL_URI.test(value);
+  if (typeof value !== "string") return false;
+  const normalized = value.replace(LEADING_CONTROLS_AND_WS, "").replace(/[\t\n\r]+/g, "").replace(/\\/g, "/");
+  if (SAFE_INLINE_IMAGE_DATA_URI.test(normalized)) return false;
+  return FORBIDDEN_EXTERNAL_URI.test(normalized);
 }
 
 function externalUriRefusal(param: string) {

@@ -43,8 +43,8 @@ export const SCHEDULER_API_VERSIONS: readonly number[] = Object.freeze([1, SCHED
 export const SCHEDULER_DOMAIN = "gray-relay-scheduler-v1";
 /** Both sides accept a timestamp at most this far from their own clock. */
 export const SCHEDULER_MAX_SKEW_MS = 60_000;
-/** A nonce is remembered for the whole window a timestamp can be accepted in (credit's rule). */
-export const SCHEDULER_NONCE_TTL_MS = 2 * SCHEDULER_MAX_SKEW_MS;
+/** A nonce is remembered for the whole window a timestamp can be accepted in, plus 1 ms so the exact skew boundary cannot replay. */
+export const SCHEDULER_NONCE_TTL_MS = 2 * SCHEDULER_MAX_SKEW_MS + 1;
 
 export const HEADER = {
   apiVersion: "x-gray-api-version",

@@ -1,5 +1,5 @@
 import { releaseWithRetry, settleWithRetry, type ReleaseResult, type RetryTiming, type ScalarRecord, type SettleInput, type ShardLocator } from "@gray/account";
-import { withheldTiming } from "../withheld.ts";
+import { overloadedBackgroundTiming, waitOverloadedDelay, withheldTiming } from "../withheld.ts";
 import type { GatewayConfig } from "@gray/config";
 import { readVideoObject, type VideoObject } from "@gray/lane";
 import { passedClientHeaders, videoJobClosed, type LaneVideoJob, type LaneVideoJobChange, type VideoBillingReason, type VideoJobFailure, type VideoLeaseAction } from "@gray/lane-wire";
@@ -242,13 +242,20 @@ export type VideoVerdict =
 
 /**
  * The verdict of a finished object's `seconds` (the standard's billing table): the seconds rounded up, at most the
- * held ones; none named, free; malformed, released as `invalid_usage`.
+ * held ones (strictly positive); none named, free (or `invalid_usage` when `usageMissing === "refuse"`); malformed or
+ * non-positive (`<= 0`), released as `invalid_usage`.
  */
-export function completedVerdict(object: Pick<VideoObject, "seconds">, secondsHeld: number): VideoVerdict {
+export function completedVerdict(object: Pick<VideoObject, "seconds">, secondsHeld: number, usageMissing: GatewayConfig["usageMissing"] = "free"): VideoVerdict {
   const read = object.seconds;
-  if (read.kind === "absent") return { kind: "free" };
-  if (read.kind === "malformed") return { kind: "release", reason: "invalid_usage", state: "completed", failure: null };
-  return { kind: "charge", seconds: Math.min(Math.ceil(read.seconds), secondsHeld) };
+  if (read.kind === "absent") {
+    return usageMissing === "refuse" ? { kind: "release", reason: "invalid_usage", state: "completed", failure: null } : { kind: "free" };
+  }
+  if (read.kind === "malformed" || !Number.isFinite(read.seconds) || read.seconds <= 0) {
+    return { kind: "release", reason: "invalid_usage", state: "completed", failure: null };
+  }
+  const billed = Math.min(Math.ceil(read.seconds), secondsHeld);
+  if (billed <= 0) return { kind: "release", reason: "invalid_usage", state: "completed", failure: null };
+  return { kind: "charge", seconds: billed };
 }
 
 const FAILURE_REASON: Readonly<Record<VideoJobFailure, "video_failed" | "video_expired">> = { provider_failed: "video_failed", expired: "video_expired", provider_job_missing: "video_failed" };
@@ -262,13 +269,18 @@ function failedVerdict(failure: VideoJobFailure): VideoVerdict {
  * provider that no longer knows the job), else what the record notes of the poll (the state moved forward, a run of
  * "no such job" answers counted or ended), else nothing. Only a job whose hold is `pending` is asked.
  */
-export function videoStep(cfg: Pick<GatewayConfig, "videoMissingPolls" | "videoMissingGraceSeconds">, job: LaneVideoJob, observed: VideoObserved, nowMs: number): { readonly verdict: VideoVerdict } | { readonly progress: LaneVideoJobChange | null } {
+export function videoStep(
+  cfg: Pick<GatewayConfig, "videoMissingPolls" | "videoMissingGraceSeconds"> & { readonly usageMissing?: GatewayConfig["usageMissing"] },
+  job: LaneVideoJob,
+  observed: VideoObserved,
+  nowMs: number,
+): { readonly verdict: VideoVerdict } | { readonly progress: LaneVideoJobChange | null } {
   // A failure the record already names decides without the provider.
   if (job.state === "failed") return { verdict: failedVerdict(job.failure ?? "provider_failed") };
   const past = nowMs >= job.deadlineMs;
   if (observed.kind === "object") {
     const state = observed.object.state;
-    if (state === "completed") return { verdict: completedVerdict(observed.object, job.secondsHeld) };
+    if (state === "completed") return { verdict: completedVerdict(observed.object, job.secondsHeld, cfg.usageMissing) };
     // A record that says completed is not undone by a later answer: its hold waits for an object that says so again.
     if (job.state === "completed") return past ? { verdict: { kind: "release", reason: "video_expired", state: "completed", failure: null } } : { progress: null };
     if (state === "failed") return { verdict: failedVerdict("provider_failed") };
@@ -292,6 +304,7 @@ export function videoStep(cfg: Pick<GatewayConfig, "videoMissingPolls" | "videoM
 
 /** The settlement of `seconds` of a job, from its frozen evidence; or why the ledger would not take it. */
 export function videoSettlement(job: LaneVideoJob, seconds: number): { readonly ok: true; readonly input: SettleInput } | { readonly ok: false; readonly why: string } {
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return { ok: false, why: "invalid_seconds" };
   const frozen = parseEvidence(job.evidence);
   if (frozen === null) return { ok: false, why: "evidence_unreadable" };
   const units = BigInt(seconds);
@@ -443,6 +456,19 @@ async function releaseHold(
   const startedAt = clock();
   const released = await releaseWithRetry(io.accounts, input, io.timing);
   if (!released.ok && released.code === "unavailable" && io.background !== undefined) {
+    if (released.overloaded === true) {
+      // Sleep one jittered delay (2-4 s) before running a delayed background release bounded to one 5 s `retrySame`
+      // window (`overloadedBackgroundTiming`, worst-case <= 10 s) so an overloaded shard is never piled onto
+      // immediately while the hold is still freed promptly once overload clears.
+      const bg = overloadedBackgroundTiming(io.timing);
+      io.background(
+        waitOverloadedDelay(io.timing)
+          .then(() => releaseWithRetry(io.accounts, input, bg))
+          .then((later) => finalizeVideoRelease(io, job, reason, written, billing, later))
+          .catch(() => {}),
+      );
+      return job;
+    }
     const bg = withheldTiming(io.timing);
     const leftMs = bg.budgetMs - Math.max(0, clock() - startedAt);
     if (leftMs > 0) {

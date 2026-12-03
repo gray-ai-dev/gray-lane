@@ -123,6 +123,101 @@ export const HELD_FRAME_BYTES = 162;
  */
 export const FRAME_DECODE_HUNDREDTHS = 420;
 
+/**
+ * Maximum consecutive keep-alive frames (SSE comments or provider ping/keepalive events) and maximum
+ * cumulative keep-alive bytes across a stream before the relay aborts it (`GW-06`).
+ * Covers 1-2 Hz keep-alives across a full 600 s thinking window (`UPSTREAM_SILENCE_MS`) while still
+ * bounding runaway keep-alive floods; total silence duration is bounded separately by `silenceMs`.
+ */
+export const MAX_CONSECUTIVE_KEEPALIVES = 1024;
+export const MAX_KEEPALIVE_BYTES = 256 * 1024;
+
+const PARTIAL_PEEK_BYTES = 4096;
+const PARTIAL_TAIL_BYTES = 512;
+const partialUtf8 = new TextDecoder();
+
+/** True when a `data:` line value is empty or could still be a provider keep-alive JSON payload. */
+function isPotentialKeepaliveData(trimmed: string, complete: boolean): boolean {
+  const compact = trimmed.replace(/\s+/g, "");
+  if (compact.length === 0) return true;
+  const PING = '{"type":"ping"}';
+  const KEEPALIVE_PREFIX = '{"type":"keepalive"';
+  const HEARTBEAT_PREFIX = '{"type":"response.output_text.delta"';
+  if (compact === PING) return true;
+  if (!complete && PING.startsWith(compact)) return true;
+  if (compact.startsWith(KEEPALIVE_PREFIX) && compact.length <= 96) return true;
+  if (!complete && KEEPALIVE_PREFIX.startsWith(compact)) return true;
+  if (compact.includes('"SSE-Keep-Alive"')) return true;
+  if (!complete && (HEARTBEAT_PREFIX.startsWith(compact) || (compact.startsWith(HEARTBEAT_PREFIX) && compact.length <= 200))) return true;
+  return false;
+}
+
+/**
+ * Classifies one SSE line inside a partial frame:
+ * - `"progress"`: confirmed non-keepalive answer payload (`event:` or `data:`)
+ * - `"non_progress"`: comment (`:`), empty line, `id:`/`retry:`, incomplete field name, or potential keep-alive
+ */
+function classifyPartialLine(line: string, complete: boolean): "progress" | "non_progress" {
+  if (line.length === 0 || line.startsWith(":")) return "non_progress";
+  const colon = line.indexOf(":");
+  if (colon < 0) return "non_progress";
+  const field = line.slice(0, colon);
+  const value = line[colon + 1] === " " ? line.slice(colon + 2) : line.slice(colon + 1);
+  if (field === "id" || field === "retry") return "non_progress";
+  if (field === "event") {
+    if (!complete) return "non_progress";
+    const name = value.trim();
+    if (name.length === 0 || name === "ping" || name === "keepalive" || name === "response.output_text.delta") return "non_progress";
+    return "progress";
+  }
+  if (field === "data") {
+    return isPotentialKeepaliveData(value.trimStart(), complete) ? "non_progress" : "progress";
+  }
+  return "non_progress";
+}
+
+/**
+ * True only when the partial frame currently buffered in `frames` shows non-keepalive answer progress
+ * (not an SSE comment fragment like `": "` / `": keep-alive"`, not a split ping/keepalive/heartbeat event,
+ * and not a comment line appended inside an unclosed frame).
+ */
+export function partialHasAnswerProgress(frames: SseFrames): boolean {
+  if (frames.length === 0) return false;
+  if (frames.length > PARTIAL_PEEK_BYTES) {
+    const tailText = partialUtf8.decode(frames.peekTail(PARTIAL_TAIL_BYTES));
+    const tailLines = tailText.split(/\r\n|\r|\n/);
+    // If a newline appears in the tail, ensure the active trailing non-empty line is not a comment.
+    if (tailLines.length > 1) {
+      for (let i = tailLines.length - 1; i >= 1; i -= 1) {
+        const line = tailLines[i]!;
+        if (line.length === 0) continue;
+        if (line.startsWith(":")) return false;
+        break;
+      }
+    }
+  }
+  let raw = partialUtf8.decode(frames.peek(PARTIAL_PEEK_BYTES));
+  if (raw.startsWith("\uFEFF")) raw = raw.slice(1);
+  if (raw.length === 0) return false;
+  const endsWithBreak = raw[raw.length - 1] === "\n" || raw[raw.length - 1] === "\r";
+  const lines = raw.split(/\r\n|\r|\n/);
+  if (endsWithBreak && lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length === 0) return false;
+  const truncated = frames.length > PARTIAL_PEEK_BYTES;
+  let sawProgress = false;
+  let lastNonEmptyKind: "progress" | "non_progress" | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.length === 0) continue;
+    const isLast = i === lines.length - 1;
+    const complete = !isLast || (endsWithBreak && !truncated);
+    const kind = classifyPartialLine(line, complete);
+    lastNonEmptyKind = kind;
+    if (kind === "progress") sawProgress = true;
+  }
+  return sawProgress && lastNonEmptyKind === "progress";
+}
+
 /** What a stream keeps while it is relayed or primed, the parts `streamWeight` weighs. */
 export interface StreamParts {
   /** The frames held back (or, translated, the client bytes made of them), and how many. */
@@ -208,7 +303,7 @@ export interface StreamRelayInput {
   readonly silenceMs: number;
   readonly clock: () => number;
   readonly outputLimit: OutputLimit;
-  readonly settle: (settlement: Settlement, usage: Usage, rawUsage: Json) => Promise<SettleOutcome>;
+  readonly settle: (settlement: Settlement, usage: Usage, rawUsage: Json, streamReleased?: boolean) => Promise<SettleOutcome>;
   /**
    * A Gemini upstream's stream, read event by event for the model's refusal (@gray/protocol
    * `GeminiRefusal`): a stream that is the model's refusal is settled by `settleRefused` (delivered as it
@@ -509,12 +604,16 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   // The attempt's end for its measure and its record, before the tail, the charge and the held frames: told at once for
   // a stream its priming read to its end, so neither a slow client's writes since nor an early end of this relay is in it.
   if (input.onUpstreamEnd !== undefined) upstream.onEnd(input.onUpstreamEnd);
-  /** When the upstream last sent a byte; its headers, before any. */
+  /** When the upstream last made non-keepalive progress; its headers, before any. */
   let lastByteAt = clock();
   // The bytes the priming read and did not hand back (keep-alives it let go): the rest it handed
   // back are counted again as they are read again.
   let received = input.primed === undefined ? 0 : input.primed.received - upstream.queuedBytes;
   let total = 0;
+  let totalBefore = 0;
+  let partialBefore = 0;
+  let consecutiveKeepalives = 0;
+  let totalKeepaliveBytes = 0;
   let decodedAny = false;
   let released = false;
   let holding = false;
@@ -657,7 +756,20 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
       input.onEvents?.(events);
       observeRefusal(input.refusal, events);
       const ka = keepAlive(events);
-      if (!ka) {
+      if (ka) {
+        consecutiveKeepalives += 1;
+        totalKeepaliveBytes += frame.length;
+        if (consecutiveKeepalives > MAX_CONSECUTIVE_KEEPALIVES || totalKeepaliveBytes > MAX_KEEPALIVE_BYTES) {
+          return fail(
+            "upstream_stream_limit",
+            "upstream_stream_limit",
+            `upstream keep-alive frames exceeded limit (${consecutiveKeepalives} consecutive, ${totalKeepaliveBytes} bytes)`,
+            "invalid_response",
+            true,
+          );
+        }
+      } else {
+        consecutiveKeepalives = 0;
         total += frame.length;
         if (total > input.answerLimit) return overLimit("upstream_stream_limit", `the answer passed its limit of ${input.answerLimit} bytes`, true, "request_output_limit");
       }
@@ -700,16 +812,23 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   for (;;) {
     const ended = await drain();
     if (ended !== null) return ended;
+    // Advance silence watchdog only on non-keepalive progress (a completed answer frame or a growing partial
+    // frame carrying real non-keepalive payload), never on keepalive-only or comment fragments (GW-06).
+    if (total > totalBefore || (frames.length > partialBefore && partialHasAnswerProgress(frames))) {
+      lastByteAt = clock();
+    }
+    totalBefore = total;
+    partialBefore = frames.length;
     // A client gone after the final event: the rest is read only while the Worker still runs. A
     // client still there is watched after the final event too, so that its leaving during the wait
     // starts that bound at once (the wait begins again, draining).
     const draining = terminal && presence.at !== null;
     const until = draining ? Math.min(input.deadline, presence.at! + input.drainMs) : input.deadline;
-    const next = await upstream.next(until, input.silenceMs, !draining);
+    const silenceLeft = Math.max(0, lastByteAt + input.silenceMs - clock());
+    const next = await upstream.next(until, silenceLeft, !draining);
     if (next.kind === "left" && terminal) continue;
     if (next.kind === "chunk") {
       received += next.bytes.length;
-      if (next.bytes.length > 0) lastByteAt = clock();
       frames.push(next.bytes);
       // Weighed before a frame it completes is decoded: the decode's copy, text and parse.
       const over = weighed(true);
@@ -821,7 +940,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     // (`finalUsageMissingReason`, `missingUsageReason`): delivered free, or refused under GRAY_USAGE_MISSING
     // refuse, by the settlement (inference.ts `settle`).
     const settlement: Settlement = streamSettlement(protocol, observer, decoder.usage(), rawUsage, input.outputLimit);
-    settled = await input.settle(settlement, decoder.usage(), rawUsage);
+    settled = await input.settle(settlement, decoder.usage(), rawUsage, released && client.written > 0);
   }
   if (!settled.ok) return fail(settled.code, settled.reason, settled.why, settled.code === "billing_finalize_failed" || settled.blameless === true ? null : "invalid_response", false);
   // The upstream's work is done and paid for: its permit goes back now, not once a slow client has
@@ -1073,6 +1192,8 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   let held: { readonly bytes: Uint8Array; readonly ping: boolean }[] = [];
   let heldPings = 0;
   let heldAnswer = 0;
+  let consecutiveKeepalives = 0;
+  let totalKeepaliveBytes = 0;
   /** What priming holds, weighed as the relay weighs a stream (`streamWeight`), with its own decoder and inspector. */
   const weight = (): number => streamWeight({ heldBytes: heldPings + heldAnswer, heldFrames: held.length, frames, queuedBytes: 0, queuedChunks: 0, decoder, inspector, stage: null, repairs: null });
   // A comment or an empty frame carries no event, and is preamble. A frame commits when one of its
@@ -1118,6 +1239,11 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   /** One frame's events: null to read on, or how priming ends. */
   const take = (events: readonly CanonicalEvent[], frame: Uint8Array, tail: boolean): PrimeEnd | null => {
     if (keepAlive(events) && !tail) {
+      consecutiveKeepalives += 1;
+      totalKeepaliveBytes += frame.length;
+      if (consecutiveKeepalives > MAX_CONSECUTIVE_KEEPALIVES || totalKeepaliveBytes > MAX_KEEPALIVE_BYTES) {
+        return failed("answer_defect", "upstream_stream_limit", `upstream keep-alive frames exceeded limit (${consecutiveKeepalives} consecutive, ${totalKeepaliveBytes} bytes)`, true);
+      }
       // Held while all that is held stays within its room; past that, let go (the relay drops it too).
       if (heldPings + heldAnswer + frame.length <= room) {
         held.push({ bytes: frame, ping: true });
@@ -1125,6 +1251,7 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
       }
       return weighed();
     }
+    consecutiveKeepalives = 0;
     const verdict = inspector.observe(events);
     if (!verdict.ok) {
       input.onRefused?.(verdict);
@@ -1173,9 +1300,9 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
       const ended = take(events, frame, false);
       if (ended !== null) return ended;
     }
-    // The last chunk moved the answer when it completed an answer frame or grew the frame being assembled;
-    // one made only of keep-alives did not.
-    if (heldAnswer > answerBefore || frames.length > partialBefore) {
+    // The last chunk moved the answer when it completed an answer frame or grew a partial frame with real
+    // non-keepalive payload; keep-alives and split SSE comment/ping fragments did not (GW-06).
+    if (heldAnswer > answerBefore || (frames.length > partialBefore && partialHasAnswerProgress(frames))) {
       progressAt = clock();
       answered = true;
       receivedAtProgress = received;

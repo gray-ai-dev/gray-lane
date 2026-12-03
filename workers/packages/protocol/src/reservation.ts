@@ -10,7 +10,7 @@
  * than the text the upstream renders, which leaves room for template tokens. Counts are u64 and
  * saturate, as in Rust.
  */
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { type Json, asStr, get, isArray, isObject, sortedKeys } from "@gray/json";
 import { type Protocol, isGeneration } from "./types.ts";
 import { type Counting, NO_COUNTING, geminiImages, geminiImagesName, imageFamily, satAdd, scan } from "./images.ts";

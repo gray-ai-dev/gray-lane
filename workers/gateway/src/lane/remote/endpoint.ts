@@ -22,8 +22,23 @@ import {
 import type { AcquireInput, AcquireResult, NoteInput, PermitToken, ReleaseInput, ReleaseResult, RestInput, RetryReleaseInput, RetryReserveInput, RetryReserveResult, WarmResult } from "@gray/endpoint";
 import type { LocationHint } from "@gray/config";
 import type { EndpointLocator, EndpointShardRpc } from "../../endpoints.ts";
-import type { EndpointRootLocator, EndpointRootRests } from "../../rests.ts";
-import { BridgeClient, type BridgeClientOptions } from "./client.ts";
+import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
+
+/**
+ * True ONLY when an `endpoint.release` failure is a rolled-back or older bridge rejecting
+ * `after_reset` as the sole unrecognized top-level key (`HTTP 400 bad_request` with
+ * `unrecognizedKeys === ["after_reset"]`). Any other 400 or extra unrecognized key returns false.
+ */
+function isUnrecognizedAfterResetError(error: unknown): error is BridgeCallError {
+  return (
+    error instanceof BridgeCallError &&
+    error.status === 400 &&
+    (error.bridgeCode === "bad_request" || error.bridgeCode === null) &&
+    error.unrecognizedKeys !== null &&
+    error.unrecognizedKeys.length === 1 &&
+    error.unrecognizedKeys[0] === "after_reset"
+  );
+}
 
 /**
  * The endpoint shards over the bridge (design v2 section D, M16): the gateway's own
@@ -81,14 +96,32 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
       ...(input.stream === undefined ? {} : { [ENDPOINT_MODE_HEADER]: input.stream === false ? "buffered" : "stream" }),
       ...(pacing ? { [ENDPOINT_DECLINE_PACING_HEADER]: "1" } : {}),
     };
-    return endpointReleaseResultOf(
-      await this.call(
-        "endpoint.release",
-        bridgeCall("endpoint.release", this.#target()),
-        endpointReleaseInputDtoOf(wireInput),
-        Object.keys(headers).length === 0 ? {} : { headers },
-      ),
-    );
+    const baseOptions = Object.keys(headers).length === 0 ? {} : { headers };
+    const hasAfterReset = wireInput.afterReset === true;
+    try {
+      return endpointReleaseResultOf(
+        await this.call(
+          "endpoint.release",
+          bridgeCall("endpoint.release", this.#target()),
+          endpointReleaseInputDtoOf(wireInput),
+          hasAfterReset ? { ...baseOptions, readUnrecognizedKeysOn400: true } : baseOptions,
+        ),
+      );
+    } catch (error) {
+      if (!hasAfterReset || !isUnrecognizedAfterResetError(error)) throw error;
+      // Mixed-version rollback window: attempt 1 hit a newer bridge that emitted `x-gray-bridge-reset: 1`,
+      // and attempt 2 landed on an older bridge whose strict schema rejects `after_reset`. Retry once
+      // without `after_reset` so the release still reaches the shard instead of stranding the permit.
+      const { afterReset: _dropped, ...downgraded } = wireInput;
+      return endpointReleaseResultOf(
+        await this.call(
+          "endpoint.release",
+          bridgeCall("endpoint.release", this.#target()),
+          endpointReleaseInputDtoOf(downgraded),
+          baseOptions,
+        ),
+      );
+    }
   }
 
   async reserveRetry(input: RetryReserveInput): Promise<RetryReserveResult> {
@@ -153,7 +186,7 @@ export function remoteEndpointLocator(options: BridgeClientOptions): EndpointLoc
  * free text leaves the CVM (@gray/lane-wire allow.ts, M13). A failure throws as every failure does, and `fileRest`
  * takes it: no rest is filed there.
  */
-export class RemoteEndpointRoot extends BridgeClient implements EndpointRootRests {
+export class RemoteEndpointRoot extends BridgeClient {
   readonly #capacityKey: string;
 
   constructor(options: BridgeClientOptions, capacityKey: string) {
@@ -168,6 +201,6 @@ export class RemoteEndpointRoot extends BridgeClient implements EndpointRootRest
 }
 
 /** A fresh root per capacity key (`EndpointRootLocator`'s contract). */
-export function remoteEndpointRootLocator(options: BridgeClientOptions): EndpointRootLocator {
+export function remoteEndpointRootLocator(options: BridgeClientOptions): (capacityKey: string) => RemoteEndpointRoot {
   return (capacityKey) => new RemoteEndpointRoot(options, capacityKey);
 }

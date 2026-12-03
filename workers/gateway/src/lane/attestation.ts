@@ -142,3 +142,106 @@ export async function attestationFor(keyset: SealedKeyset, options: LaneAttestat
   });
   return { report, json: reportJson(report), reportData: binding.reportData, keysetDigest: keyset.digest };
 }
+
+/** Max concurrent in-process TDX quote generations (`GW-03`). */
+export const ATTESTATION_MAX_CONCURRENT = 8;
+/** Per-IP token bucket capacity and refill rate when `cf-connecting-ip` is present (`GW-03`). */
+export const ATTESTATION_IP_BURST = 10;
+export const ATTESTATION_IP_REFILL_PER_SECOND = 1;
+/** Shared fallback bucket when `cf-connecting-ip` is absent (for example Spectrum L4 `lane-watch`/`lane-verify`). */
+export const ATTESTATION_SHARED_BURST = 30;
+export const ATTESTATION_SHARED_REFILL_PER_SECOND = 5;
+const ATTESTATION_MAX_IPS = 4_096;
+const SHARED_BUCKET_KEY = "shared";
+
+interface IpBucket {
+  tokens: number;
+  atMs: number;
+}
+
+/**
+ * Extracts the rate-limit key for `GET /v1/aci/attestation`: uses `cf-connecting-ip` when set by
+ * Cloudflare and otherwise maps to a single shared fallback bucket (never trusting client-spoofable
+ * `x-forwarded-for`).
+ */
+export function clientIpOf(headers: Headers): string {
+  const cf = headers.get("cf-connecting-ip")?.trim();
+  if (cf) return cf;
+  return SHARED_BUCKET_KEY;
+}
+
+/**
+ * In-process concurrency semaphore + per-IP token bucket for `GET /v1/aci/attestation` (`GW-03`),
+ * preventing unauthenticated floods from saturating the dstack guest-agent quote socket.
+ */
+export class AttestationGuard {
+  readonly #maxConcurrent: number;
+  readonly #burst: number;
+  readonly #refillPerSecond: number;
+  readonly #maxIps: number;
+  readonly #sharedBurst: number;
+  readonly #sharedRefillPerSecond: number;
+  readonly #buckets = new Map<string, IpBucket>();
+  #inFlight = 0;
+
+  constructor(
+    maxConcurrent: number = ATTESTATION_MAX_CONCURRENT,
+    burst: number = ATTESTATION_IP_BURST,
+    refillPerSecond: number = ATTESTATION_IP_REFILL_PER_SECOND,
+    maxIps: number = ATTESTATION_MAX_IPS,
+    sharedBurst: number = ATTESTATION_SHARED_BURST,
+    sharedRefillPerSecond: number = ATTESTATION_SHARED_REFILL_PER_SECOND,
+  ) {
+    this.#maxConcurrent = maxConcurrent;
+    this.#burst = burst;
+    this.#refillPerSecond = refillPerSecond;
+    this.#maxIps = maxIps;
+    this.#sharedBurst = sharedBurst;
+    this.#sharedRefillPerSecond = sharedRefillPerSecond;
+  }
+
+  get inFlight(): number {
+    return this.#inFlight;
+  }
+
+  acquire(
+    headers: Headers,
+    nowMs: number,
+  ):
+    | { readonly ok: true; readonly release: () => void }
+    | { readonly ok: false; readonly reason: "saturated" | "rate_limited"; readonly retryAfterSeconds: number } {
+    if (this.#inFlight >= this.#maxConcurrent) {
+      return { ok: false, reason: "saturated", retryAfterSeconds: 1 };
+    }
+    const ip = clientIpOf(headers);
+    const burst = ip === SHARED_BUCKET_KEY ? this.#sharedBurst : this.#burst;
+    const refillPerSecond = ip === SHARED_BUCKET_KEY ? this.#sharedRefillPerSecond : this.#refillPerSecond;
+    const existing = this.#buckets.get(ip);
+    if (existing !== undefined) {
+      const elapsedSec = Math.max(0, (nowMs - existing.atMs) / 1000);
+      const tokens = Math.min(burst, existing.tokens + elapsedSec * refillPerSecond);
+      this.#buckets.delete(ip);
+      if (tokens < 1) {
+        this.#buckets.set(ip, { tokens, atMs: nowMs });
+        return { ok: false, reason: "rate_limited", retryAfterSeconds: Math.max(1, Math.ceil((1 - tokens) / refillPerSecond)) };
+      }
+      this.#buckets.set(ip, { tokens: tokens - 1, atMs: nowMs });
+    } else {
+      if (this.#buckets.size >= this.#maxIps) {
+        const oldest = this.#buckets.keys().next().value;
+        if (oldest !== undefined) this.#buckets.delete(oldest);
+      }
+      this.#buckets.set(ip, { tokens: Math.max(0, burst - 1), atMs: nowMs });
+    }
+    this.#inFlight += 1;
+    let released = false;
+    return {
+      ok: true,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.#inFlight = Math.max(0, this.#inFlight - 1);
+      },
+    };
+  }
+}

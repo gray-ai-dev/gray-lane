@@ -13,8 +13,8 @@
  * The store lives in the isolate and is never shared: a session another isolate serves is not established there.
  */
 import { compareUtf8, toJsonString } from "@gray/json";
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { AFFINITY_PER_WORKSPACE, AFFINITY_WORKSPACES, ANCHOR, READ_ONLY, keyAnchor, namedEntries } from "./preferences.ts";
 import { workloadCost } from "./utility.ts";
 import type { SessionKind, SessionRedraw, Workload } from "./utility-types.ts";

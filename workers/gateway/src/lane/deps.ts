@@ -27,6 +27,7 @@ import { LaneFetchRefusal } from "./fetch-refusal.ts";
 import { gatedUpstreamAuth } from "./kms-lease.ts";
 import { endpointRowsOfSnapshot, type EntryEndpointRoutes } from "./endpoint-routes.ts";
 import type { LaneDeps, LaneGatewayDeps, LanePeers, LaneVideos, StackTransport } from "./types.ts";
+import type { EntryRefusalRecorder } from "./observability.ts";
 import type { LaneProcessState } from "./state.ts";
 
 /**
@@ -186,6 +187,8 @@ export interface LaneRequestState {
    * constructor that forgets it fails the type check rather than recording `tee:single`.
    */
   readonly entryReplica: EntryReplica | null;
+  /** Per-request once-guarded refusal recorder so a request cannot count twice if `serveLane` catches after `record`. */
+  readonly refusals?: EntryRefusalRecorder;
 }
 
 /** The process's per-isolate tables and load, bounded as the main lane bounds them. */
@@ -315,6 +318,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     ...endpointRouteDeps(state.endpointRoutes),
     ...(state.videos === undefined ? {} : { videos: state.videos }),
     ...(state.arrival === undefined ? {} : { arrival: state.arrival }),
+    ...(state.refusals === undefined ? {} : { refusals: state.refusals }),
   };
   return { ...deps, lane };
 }

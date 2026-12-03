@@ -20,11 +20,15 @@ import {
   type RetryReserveInput,
   type RetryReserveResult,
 } from "@gray/endpoint";
-import { durableObjectReset, type LocationHint } from "@gray/config";
+import { durableObjectOverloaded, durableObjectReset, retryOnceIfRetryable, type LocationHint } from "@gray/config";
 import { LRUCache } from "lru-cache";
 import type { StreamTimers } from "./client.ts";
-import { gatewayNow } from "./clock.ts";
-import type { GatewayEnv } from "./env.ts";
+import { gatewayNow, heldTimers } from "./clock.ts";
+
+interface NamedObjectNamespace {
+  idFromName(name: string): DurableObjectId;
+  get(id: DurableObjectId, options?: { readonly locationHint?: LocationHint }): unknown;
+}
 
 /**
  * The gateway's side of the endpoint shards (docs/cloudflare-native/endpoint.md section 1 and
@@ -50,7 +54,7 @@ export interface EndpointShardRpc {
 /** A stub for the shard named `name`, created in `region` so it lives there (C51). Fresh per call: a stub breaks when its object restarts. */
 export type EndpointLocator = (name: string, region: LocationHint) => EndpointShardRpc;
 
-export function endpointShards(env: Pick<GatewayEnv, "ENDPOINT_SHARD">): EndpointLocator {
+export function endpointShards(env: { readonly ENDPOINT_SHARD: NamedObjectNamespace }): EndpointLocator {
   return (name, region) => env.ENDPOINT_SHARD.get(env.ENDPOINT_SHARD.idFromName(name), { locationHint: region }) as unknown as EndpointShardRpc;
 }
 
@@ -60,7 +64,7 @@ export function endpointShards(env: Pick<GatewayEnv, "ENDPOINT_SHARD">): Endpoin
  * the name and they are the same; here it is read back from the name, so a delivery to a shard whose
  * storage was lost cannot create it next to the root (C51).
  */
-export function endpointShardByName<T>(env: Pick<GatewayEnv, "ENDPOINT_SHARD">, name: string): T {
+export function endpointShardByName<T>(env: { readonly ENDPOINT_SHARD: NamedObjectNamespace }, name: string): T {
   return env.ENDPOINT_SHARD.get(env.ENDPOINT_SHARD.idFromName(name), { locationHint: shardRegion(name) as DurableObjectLocationHint }) as unknown as T;
 }
 
@@ -71,7 +75,7 @@ export function endpointShardByName<T>(env: Pick<GatewayEnv, "ENDPOINT_SHARD">, 
  * created without a hint by the first caller, sat in Hong Kong, 161 ms from a US shard's borrow
  * (docs/cloudflare-native/gateway.md section 14).
  */
-export function endpointRootStub<T>(env: Pick<GatewayEnv, "ENDPOINT_ROOT">, hint: LocationHint, endpointId: string): T {
+export function endpointRootStub<T>(env: { readonly ENDPOINT_ROOT: NamedObjectNamespace }, hint: LocationHint, endpointId: string): T {
   return env.ENDPOINT_ROOT.get(env.ENDPOINT_ROOT.idFromName(rootName(endpointId)), { locationHint: hint as DurableObjectLocationHint }) as unknown as T;
 }
 
@@ -82,7 +86,7 @@ export const RANKING_COLLECTOR = "ranking";
  * The ranking collector's stub, created next to the endpoint roots (ENDPOINT_ROOT_LOCATION_HINT; C51: a location hint
  * counts at the first call only, so every caller passes it); null in a Worker without the binding (no ranking feed).
  */
-export function rankingCollector<T = DurableObjectStub>(env: Pick<GatewayEnv, "ENDPOINT_RANKING">, hint: LocationHint): T | null {
+export function rankingCollector<T = DurableObjectStub>(env: { readonly ENDPOINT_RANKING?: NamedObjectNamespace }, hint: LocationHint): T | null {
   const ns = env.ENDPOINT_RANKING;
   if (ns === undefined) return null;
   return ns.get(ns.idFromName(RANKING_COLLECTOR), { locationHint: hint as DurableObjectLocationHint }) as unknown as T;
@@ -347,11 +351,24 @@ export async function reserveRetry(o: {
 /** Upper bound on best-effort background shard notifications so a wedged shard never pins `waitUntil` indefinitely. */
 const BACKGROUND_SHARD_CALL_MS = 10_000;
 
-async function bounded<T>(call: Promise<T>): Promise<T> {
-  const result = await within(call, BACKGROUND_SHARD_CALL_MS, undefined);
-  if (result === "timeout") throw new Error("endpoint shard call timed out");
+class BackgroundTimeoutError extends Error {}
+
+async function bounded<T>(call: Promise<T>, waitMs: number = BACKGROUND_SHARD_CALL_MS): Promise<T> {
+  const result = await within(call, waitMs, heldTimers());
+  if (result === "timeout") throw new BackgroundTimeoutError("endpoint shard call timed out");
   if (typeof result === "object" && result !== null && "failed" in result) throw result.failed;
   return result;
+}
+
+async function boundedRetryOnce<T>(call: () => Promise<T>, budgetMs: number = BACKGROUND_SHARD_CALL_MS): Promise<T> {
+  const deadline = gatewayNow() + budgetMs;
+  return retryOnceIfRetryable(
+    () => {
+      const left = Math.max(1, deadline - gatewayNow());
+      return bounded(call(), left);
+    },
+    () => deadline - gatewayNow(),
+  );
 }
 
 function permitRegion(permit: PermitToken, fallback: LocationHint): LocationHint {
@@ -369,8 +386,9 @@ function permitRegion(permit: PermitToken, fallback: LocationHint): LocationHint
  */
 export async function releaseRetry(locate: EndpointLocator, region: LocationHint, endpointId: string, shard: ShardChoice, requestKey: string, attempt: number, ticket: number): Promise<void> {
   const targetRegion = shard.region ?? region;
+  const input: RetryReleaseInput = { endpointId, region: targetRegion, index: shard.index, requestKey, attempt, ticket };
   try {
-    await bounded(locate(shard.name, targetRegion).releaseRetry({ endpointId, region: targetRegion, index: shard.index, requestKey, attempt, ticket }));
+    await boundedRetryOnce(() => locate(shard.name, targetRegion).releaseRetry(input));
   } catch {
     // The ticket ends with its hold.
   }
@@ -403,17 +421,23 @@ export interface ReleaseFacts {
 
 /**
  * Hands a permit back with how its attempt ended (@gray/endpoint `release`). A failed call is sent
- * once more with `retry`, which a restarted shard ignores for a permit of its previous epoch: the
- * first call may have reached the old instance.
+ * once more with `retry` within the same 10 s deadline unless the shard reported `.overloaded === true`
+ * (P7: never retry an overloaded Durable Object), which a restarted shard ignores for a permit of its
+ * previous epoch unless `afterReset` is set: the first call may have reached the old instance.
  */
 export async function releasePermit(locate: EndpointLocator, region: LocationHint, permit: PermitToken, outcome: Outcome, upstreamMayStillWork: boolean, facts: ReleaseFacts = {}): Promise<void> {
   const input = { permit, outcome, upstreamMayStillWork, ...facts };
   const targetRegion = permitRegion(permit, region);
   const isPacingDecline = outcome.kind === "not_counted" && outcome.reason === "relay_pacing_declined";
   const isInvalidOutcome = (error: unknown): boolean => error instanceof Error && error.message.includes("invalid outcome");
+  const deadline = gatewayNow() + BACKGROUND_SHARD_CALL_MS;
   try {
-    await bounded(locate(permit.shard, targetRegion).release({ ...input, retry: false }));
+    await bounded(locate(permit.shard, targetRegion).release({ ...input, retry: false }), BACKGROUND_SHARD_CALL_MS);
   } catch (error) {
+    // Never retry an overloaded Durable Object (P7) or a timed-out call: the permit's deadline and in-doubt pool bound leaked permits.
+    if (durableObjectOverloaded(error) || error instanceof BackgroundTimeoutError) return;
+    const remainingMs = deadline - gatewayNow();
+    if (remainingMs <= 0) return;
     try {
       // Rolling-deploy / partial-rollback safety (matching lane-bridge): an older EndpointShardDO rejects
       // `relay_pacing_declined` with `RangeError: invalid outcome ...`. Fall back once to `relay_declined`
@@ -425,11 +449,12 @@ export async function releasePermit(locate: EndpointLocator, region: LocationHin
             outcome: { kind: "not_counted", reason: "relay_declined" },
             retry: false,
           }),
+          remainingMs,
         );
         return;
       }
       // A first try lost in a reset of the shard is counted by the restarted shard (@gray/endpoint `ReleaseInput.afterReset`).
-      await bounded(locate(permit.shard, targetRegion).release({ ...input, retry: true, ...(objectReset(error) ? { afterReset: true } : {}) }));
+      await bounded(locate(permit.shard, targetRegion).release({ ...input, retry: true, ...(objectReset(error) ? { afterReset: true } : {}) }), remainingMs);
     } catch {
       // The permit's deadline and the shard's in-doubt pool bound what it holds (endpoint.md 2.3).
     }
@@ -463,8 +488,9 @@ export async function notePermit(locate: EndpointLocator, region: LocationHint, 
 /** The recovery probe `permit` carries answered (its answer committed): the root lets the requests waiting on it go on as trials. */
 export async function probeAnswered(locate: EndpointLocator, region: LocationHint, permit: PermitToken): Promise<void> {
   if (permit.probeId === null || permit.trial === true) return;
+  const targetRegion = permitRegion(permit, region);
   try {
-    await bounded(locate(permit.shard, permitRegion(permit, region)).probeAnswered(permit));
+    await boundedRetryOnce(() => locate(permit.shard, targetRegion).probeAnswered(permit));
   } catch {
     // The probe's own result decides the spell anyway.
   }
@@ -477,8 +503,9 @@ export async function probeAnswered(locate: EndpointLocator, region: LocationHin
  */
 export async function probeSent(locate: EndpointLocator, region: LocationHint, permit: PermitToken): Promise<void> {
   if (permit.probeId === null || permit.trial === true) return;
+  const targetRegion = permitRegion(permit, region);
   try {
-    await bounded(locate(permit.shard, permitRegion(permit, region)).probeSent(permit));
+    await boundedRetryOnce(() => locate(permit.shard, targetRegion).probeSent(permit));
   } catch {
     // The probe's result says it went out.
   }

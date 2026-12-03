@@ -45,6 +45,106 @@ export const ATTESTATION_SEGMENT = "/attestation";
 /** The one form of a receipt id this lane names (`rcpt_` and 32 hex): anything else is never looked up. */
 const RECEIPT_ID_FORM = /^rcpt_[0-9a-f]{32}$/;
 
+/** Per-key burst capacity and refill rate for `/v1/aci/receipts/*` (`GW-27`). */
+export const RECEIPT_BURST_LIMIT = 30;
+export const RECEIPT_REFILL_PER_SECOND = 5;
+/** Short TTL for negative-caching confirmed missing persisted receipts (`GW-27`). */
+export const RECEIPT_NEGATIVE_CACHE_TTL_MS = 1_500;
+const RECEIPT_GUARD_MAX_ENTRIES = 4_096;
+
+interface ReceiptBucket {
+  tokens: number;
+  atMs: number;
+}
+
+/**
+ * Per-boot receipt route guard (`GW-27`): smooths per-key bursts before stale `AccountRootDO` or
+ * `LANE_BRIDGE` `receipt.get` calls, and caches confirmed missing persisted receipt IDs for a short
+ * TTL so repeated bogus lookups cannot amplify bridge/DO traffic.
+ */
+export class ReceiptRouteGuard {
+  readonly #capacity: number;
+  readonly #refillPerSecond: number;
+  readonly #negativeTtlMs: number;
+  readonly #maxEntries: number;
+  readonly #buckets = new Map<string, ReceiptBucket>();
+  readonly #missing = new Map<string, number>();
+
+  constructor(
+    capacity: number = RECEIPT_BURST_LIMIT,
+    refillPerSecond: number = RECEIPT_REFILL_PER_SECOND,
+    negativeTtlMs: number = RECEIPT_NEGATIVE_CACHE_TTL_MS,
+    maxEntries: number = RECEIPT_GUARD_MAX_ENTRIES,
+  ) {
+    this.#capacity = capacity;
+    this.#refillPerSecond = refillPerSecond;
+    this.#negativeTtlMs = negativeTtlMs;
+    this.#maxEntries = maxEntries;
+  }
+
+  take(owner: string, nowMs: number): { readonly allowed: true } | { readonly allowed: false; readonly retryAfterSeconds: number } {
+    const existing = this.#buckets.get(owner);
+    if (existing !== undefined) {
+      const elapsedSec = Math.max(0, (nowMs - existing.atMs) / 1000);
+      const tokens = Math.min(this.#capacity, existing.tokens + elapsedSec * this.#refillPerSecond);
+      this.#buckets.delete(owner);
+      if (tokens < 1) {
+        this.#buckets.set(owner, { tokens, atMs: nowMs });
+        return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((1 - tokens) / this.#refillPerSecond)) };
+      }
+      this.#buckets.set(owner, { tokens: tokens - 1, atMs: nowMs });
+      return { allowed: true };
+    }
+    if (this.#buckets.size >= this.#maxEntries) {
+      const oldest = this.#buckets.keys().next().value;
+      if (oldest !== undefined) this.#buckets.delete(oldest);
+    }
+    this.#buckets.set(owner, { tokens: this.#capacity - 1, atMs: nowMs });
+    return { allowed: true };
+  }
+
+  isMissing(owner: string, id: string, nowMs: number): boolean {
+    if (this.#negativeTtlMs <= 0) return false;
+    const key = `${owner}:${id}`;
+    const until = this.#missing.get(key);
+    if (until === undefined) return false;
+    if (nowMs >= until) {
+      this.#missing.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  markMissing(owner: string, id: string, nowMs: number): void {
+    if (this.#negativeTtlMs <= 0) return;
+    const key = `${owner}:${id}`;
+    this.#missing.delete(key);
+    if (this.#missing.size >= this.#maxEntries) {
+      for (const [k, until] of this.#missing) {
+        if (nowMs >= until) this.#missing.delete(k);
+      }
+      while (this.#missing.size >= this.#maxEntries) {
+        const oldest = this.#missing.keys().next().value;
+        if (oldest === undefined) break;
+        this.#missing.delete(oldest);
+      }
+    }
+    this.#missing.set(key, nowMs + this.#negativeTtlMs);
+  }
+}
+
+const guardsByStore = new WeakMap<LaneReceiptStore, ReceiptRouteGuard>();
+
+function guardFor(deps: ReceiptRouteDeps): ReceiptRouteGuard {
+  if (deps.guard !== undefined) return deps.guard;
+  let guard = guardsByStore.get(deps.receipts);
+  if (guard === undefined) {
+    guard = new ReceiptRouteGuard();
+    guardsByStore.set(deps.receipts, guard);
+  }
+  return guard;
+}
+
 export interface ReceiptRouteDeps {
   readonly receipts: LaneReceiptStore;
   /** This boot's keyset digest: the ACI headers, and the entry a late inner receipt's `peer.entry` must name. */
@@ -63,6 +163,8 @@ export interface ReceiptRouteDeps {
   readonly knownKey?: () => Promise<"known" | "unknown" | "unavailable">;
   /** The request's context: a late inner receipt's write to the persisted copy goes in its `waitUntil`. */
   readonly ctx?: Pick<ExecutionContext, "waitUntil">;
+  /** Optional per-key burst limiter & missing-ID negative cache override (tests); defaults to one per `receipts` store. */
+  readonly guard?: ReceiptRouteGuard;
 }
 
 /** `rest` is the path after `/v1/aci/receipts/`. */
@@ -78,6 +180,18 @@ export async function serveReceipt(request: Request, deps: ReceiptRouteDeps, res
   }
   const presented = presentedToken(request.headers);
   if (presented === null) return receiptUnauthorized(deps.keysetDigest);
+  const owner = await keyHash(presented);
+  const guard = guardFor(deps);
+  const nowMs = deps.clock();
+  const limit = guard.take(owner, nowMs);
+  if (!limit.allowed) {
+    return aciJson(
+      429,
+      { error: { type: "rate_limit_error", code: "key_rate_limit", message: "Too many receipt requests for this API key." } },
+      deps.keysetDigest,
+      { "retry-after": String(limit.retryAfterSeconds) },
+    );
+  }
   if (deps.knownKey !== undefined) {
     const known = await deps.knownKey();
     if (known === "unknown") return receiptNotFound(deps.keysetDigest);
@@ -86,15 +200,18 @@ export async function serveReceipt(request: Request, deps: ReceiptRouteDeps, res
   const split = rest.indexOf(PEERS_SEGMENT);
   const attestation = split < 0 && rest.endsWith(ATTESTATION_SEGMENT);
   const id = split >= 0 ? rest.slice(0, split) : attestation ? rest.slice(0, -ATTESTATION_SEGMENT.length) : rest;
-  const owner = await keyHash(presented);
   const entry = deps.receipts.get(id, owner);
   if (entry === null) {
     // An id this boot named for this key whose receipt is not stored yet is retryable, not unknown.
     if (deps.receipts.pending(id, owner)) return receiptPending(deps.keysetDigest);
     const persisted = deps.persisted ?? null;
     if (persisted === null || !RECEIPT_ID_FORM.test(id)) return receiptNotFound(deps.keysetDigest);
+    if (guard.isMissing(owner, id, nowMs)) return receiptNotFound(deps.keysetDigest);
     const recalled = await persisted.recall(id, owner);
-    if (recalled.outcome === "missing") return receiptNotFound(deps.keysetDigest);
+    if (recalled.outcome === "missing") {
+      guard.markMissing(owner, id, deps.clock());
+      return receiptNotFound(deps.keysetDigest);
+    }
     if (recalled.outcome === "unavailable") return receiptLookupUnavailable(deps.keysetDigest);
     if (attestation) return attestationAnswer(id, recalled.boot, deps.keysetDigest);
     if (split < 0) return documentAnswer(recalled.receipt, deps.keysetDigest);

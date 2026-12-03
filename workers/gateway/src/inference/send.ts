@@ -19,7 +19,7 @@ import type { Selection } from "../sinks.ts";
 import { type BodyEdits, UPSTREAM_BODY_CHUNK_BYTES, type UpstreamBody, heldBody, releasedAtEnd, sendable, storedBody, upstreamHeaders } from "../upstream.ts";
 import { abandonLease, attemptBound, classifyContext, endAttempt, failAttempt, gates, inSessionNow, issuerOf, laneCompositionRefused, noteAgentRefusal, noteFollowed, overlayFor, passRoute, startEvidence } from "./attempt.ts";
 import { type BodyLimitsRun, bodyEdits, laneForwardedFor, overVmLimit } from "./body-limits.ts";
-import { laneAttempt, laneCodexBuffered, laneOutcomeFor, reportLaneNotSent } from "./lane-attempt.ts";
+import { laneAttempt, laneCodexBuffered, laneOutcomeFor, lanePolicyStep, reportLaneNotSent } from "./lane-attempt.ts";
 import { peerReportsStream } from "./peer-end.ts";
 import { errorBody, unsentOutcome } from "./settle-pure.ts";
 import { peerCall, peerFailed, sendPeer, stackAttemptPlan, stackPlan, stackTap } from "./stack-peer.ts";
@@ -299,8 +299,10 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       // hooks-10). A failed append composition is the lane's fixed 403 `relay_policy_refused`, the
       // same answer a policy refusal gets (F2 D3), never a bare 400 `invalid_json`; a body Gray
       // cannot rewrite is its own fixed 400. No upstream was asked.
+      // When `policyRefused` is true, `lanePolicyStep` already wrote the signed refusal receipt draft
+      // carrying the module's real `reasonCode`, so do not overwrite it with `policy_unavailable`.
       const refused = result.error;
-      if (refused.code === LANE_CODES.policyRefused) laneCompositionRefused(run, attempt.route);
+      if (refused.code === LANE_CODES.policyRefused && result.policyRefused !== true) laneCompositionRefused(run, attempt.route);
       endAttempt(run, attempt, unsentOutcome(attempt.permit), false, refused.code, { rejected: true });
       return { kind: "stopped", stop: null, error: refused };
     }
@@ -340,16 +342,25 @@ export async function retryZdrFallback(
     return await send(run, o, prepared, attempt, until);
   }
   if (attempt.lane !== undefined) {
-    run.laneRelays.laneForwarded.clear();
-    attempt.laneDraft = undefined;
-    run.receipt.laneReceiptId = laneBefore.receiptId;
-    run.receipt.laneForwardedDraft = laneBefore.forwardedDraft;
+    let nextExpansion: Attempt["zdrExpansion"];
     try {
-      attempt.zdrExpansion = laneZdrExpansionFor(run, route.record, o.parsed.value) ?? undefined;
+      nextExpansion = laneZdrExpansionFor(run, route.record, o.parsed.value) ?? undefined;
     } catch (error) {
       if (error instanceof ExpandedBodyTooLargeError) return null;
       throw error;
     }
+    // TEE-08: re-evaluate the relay policy on the ZDR fallback body before clearing the first
+    // upstream call's receipt state, so returning null preserves the first call's receipt (D53).
+    const policy = await lanePolicyStep(run, o, prepared, route, until);
+    if (policy.kind === "stop") {
+      return policy.error === undefined ? null : { kind: "lane_refused", error: policy.error, policyRefused: true };
+    }
+    if (policy.kind !== "go") return null;
+    run.laneRelays.laneForwarded.clear();
+    attempt.laneDraft = undefined;
+    run.receipt.laneReceiptId = laneBefore.receiptId;
+    run.receipt.laneForwardedDraft = laneBefore.forwardedDraft;
+    attempt.zdrExpansion = nextExpansion;
     // Its first call went to its upstream, which answered it (the refusal the fallback read).
     attempt.retriedInPlace = true;
     return await send(run, o, prepared, attempt, until);
@@ -543,7 +554,7 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
       attempt.laneDraft = receiptDraft({
         continuationExpanded: composed.continuationExpanded,
         modifiedEvents: composed.events,
-        policy: lane === undefined ? null : (laneOutcomeFor(run, lane.relayId, protocol, o) ?? null),
+        policy: lane === undefined ? null : (laneOutcomeFor(run, lane.relayId, protocol, o, composed.continuationExpanded?.expandedBodySha256 ?? "") ?? null),
         forwardedHash: bodyHashOf(composed.bytes),
         accountId: lane?.accountId ?? null,
         upstreamModel: route.upstreamModel,

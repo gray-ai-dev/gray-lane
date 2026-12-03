@@ -36,19 +36,20 @@
     "@gray/tool-ids": "0.0.0",
     "@gray/translation": "0.0.0",
     "@gray/verifier": "0.0.0",
-    "@noble/hashes": "1.8.0",
-    "@simplewebauthn/server": "14.0.3",
+    "@noble/hashes": "2.4.0",
+    "@simplewebauthn/server": "14.1.0",
     "fastest-levenshtein": "1.0.16",
-    "hono": "4.13.12",
+    "hono": "4.13.23",
     "ipaddr.js": "2.5.0",
-    "jose": "6.2.12",
+    "jose": "6.2.19",
     "pg": "8.23.1",
-    "viem": "2.57.4",
-    "zod": "4.6.6"
+    "viem": "2.58.8",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@cfworker/json-schema": "4.1.1",
-    "standardwebhooks": "1.1.1",
+    "@cfworker/json-schema": "4.1.7",
+    "fast-check": "4.11.0",
+    "standardwebhooks": "1.3.0",
     "@gray/conformance": "0.0.0"
   }
 }

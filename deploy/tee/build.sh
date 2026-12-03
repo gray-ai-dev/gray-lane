@@ -23,8 +23,8 @@ platform="${TEE_PLATFORM:-linux/amd64}"
 # The multi-arch index digest of node:24.22.1-bookworm-slim (Docker Hub official image, resolved 2026-11-21: Node
 # 24.22.1 is a security release, among its fixes CVE-2026-111497 in the bundled brotli).
 base_image="${TEE_BASE_IMAGE:-node:24.22.1-bookworm-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c}"
-# The multi-arch index digest of golang:1.27.2-bookworm (Docker Hub official image, resolved 2026-10-21).
-go_image="${TEE_GO_IMAGE:-golang:1.27.2-bookworm@sha256:5cf287a799e6b94384bad13d16b14904c531f51ba65792237e122ce42b392f61}"
+# The multi-arch index digest of golang:1.27.4-bookworm (Docker Hub official image, resolved 2026-12-02).
+go_image="${TEE_GO_IMAGE:-golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34}"
 tag="${TEE_TAG:-gray-lane:local}"
 source_date_epoch="${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct)}"
 local_build="${TEE_BUILD_LOCAL:-0}"

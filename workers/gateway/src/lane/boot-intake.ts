@@ -172,7 +172,7 @@ export class LaneBootBox {
   #phase: BootBoxPhase;
   /** The empty slot: the vault that follows the designation on the disk. */
   #staged: LaneVault | null = null;
-  #pending: { readonly text: string; readonly version: number; readonly vaultVersion: number | null } | null = null;
+  #pending: { readonly text: string; readonly version: number; readonly seq: number; readonly vaultVersion: number | null } | null = null;
   #copyVersion: number | null = null;
   #uploadFailures = 0;
   #nextUploadAt = Number.POSITIVE_INFINITY;
@@ -361,7 +361,7 @@ export class LaneBootBox {
     const plaintext = bootBoxBytes(box);
     const seq = Math.max(held.seq, box.designation.seq);
     let next = Math.max(held.highestSeen, copyVersion ?? 0) + 1;
-    let committed: { readonly text: string; readonly version: number; readonly vaultVersion: number | null } | null = null;
+    let committed: { readonly text: string; readonly version: number; readonly seq: number; readonly vaultVersion: number | null } | null = null;
     let vault: BootBoxReceipt["vault"] = "none";
     try {
       for (let attempt = 0; attempt < 2 && committed === null; attempt += 1) {
@@ -400,7 +400,7 @@ export class LaneBootBox {
           return refuse(503, "vault_unavailable", "this VM's vault could not be re-wrapped for the designated image; send it again");
         }
         if (answer === "committed") {
-          committed = { text, version, vaultVersion: outcome.vaultVersion };
+          committed = { text, version, seq, vaultVersion: outcome.vaultVersion };
           vault = wrapped === "rewrapped" ? "rewrapped" : follow === null ? "none" : "unchanged";
           break;
         }
@@ -544,7 +544,7 @@ export class LaneBootBox {
       if (held.record === null || this.#pending !== null) return;
       const version = parseRecord(held.record).header.version;
       if (version <= gray.version) return;
-      this.#pending = { text: held.record, version, vaultVersion: null };
+      this.#pending = { text: held.record, version, seq: held.seq, vaultVersion: null };
       this.#uploadFailures = 0;
       this.#nextUploadAt = now();
       this.#log({ level: "info", event: "lane_boot_box_copy_resumed", relay_id: relayId, version, copy_version: gray.version });
@@ -574,7 +574,7 @@ export class LaneBootBox {
       const base = this.#copyVersion ?? 0;
       let result: StackVaultPutResult;
       try {
-        result = await copy.put(base, pending.text);
+        result = await copy.put(base, pending.text, pending.seq);
       } catch (error) {
         const refused = error instanceof BridgeCallError && (error.bridgeCode !== null ? error.bridgeCode === "vault_record_refused" : error.status === 422);
         this.#uploadFailures += 1;

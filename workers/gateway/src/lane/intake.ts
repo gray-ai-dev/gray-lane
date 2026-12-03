@@ -1,6 +1,6 @@
 import { parseSerde, toJsonString, type Json } from "@gray/json";
 import { createTemplateRegistry, isLaneProtocol, isPosition, type LaneProtocol, type Position, type RelayTemplate } from "@gray/lane";
-import { canonicalTemplates, policyClaim, type RelayPolicyBundle } from "@gray/relay-policy";
+import { canonicalTemplates, policyClaim, verifyPolicyClaimSignature, type PolicyClaim, type RelayPolicyBundle } from "@gray/relay-policy";
 import { readLoginStart, RELAY_INTAKE_MAX_BODY_BYTES, type RelayLoginStart } from "@gray/relay-connector";
 import { z } from "zod";
 import type { LaneProcessState } from "./state.ts";
@@ -45,6 +45,7 @@ export const INTAKE_MAX_BYTES = RELAY_INTAKE_MAX_BODY_BYTES;
 const RELAY_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const LOWER_HEX_32 = /^[0-9a-f]{64}$/;
 const LOWER_HEX_64 = /^[0-9a-f]{128}$/;
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 /** The bundle document a relay posts, as `@gray/relay-kit` `policyBundleValue` writes it. */
 const bundleSchema = z
@@ -52,7 +53,9 @@ const bundleSchema = z
     api_version: z.literal(POLICY_BUNDLE_API_VERSION),
     relay_id: z.string().regex(RELAY_ID),
     // relay-kit writes the version as a `bigint`; `parseSerde` reads an integer back as one.
-    version: z.bigint().min(0n),
+    version: z.bigint().min(0n).max(U64_MAX),
+    issued_at: z.bigint().min(0n).max(U64_MAX).optional(),
+    expires_at: z.bigint().min(0n).max(U64_MAX).optional(),
     module: z.string().min(1),
     module_sha256: z.string().regex(LOWER_HEX_32),
     templates_sha256: z.string().regex(LOWER_HEX_32),
@@ -60,6 +63,8 @@ const bundleSchema = z
     signature: z.string().regex(LOWER_HEX_64),
   })
   .strict();
+
+type ParsedBundleEnvelope = z.infer<typeof bundleSchema>;
 
 /** One template entry of a bundle, as relay-kit writes it (`canonicalTemplates`). */
 const templateSchema = z
@@ -75,6 +80,38 @@ const templateSchema = z
 /** The result of reading a bundle document: the typed bundle or a refusal. */
 export type BundleRead = { readonly ok: true; readonly bundle: RelayPolicyBundle } | { readonly ok: false; readonly refusal: IntakeRefusal };
 
+/** Decode the multi-MiB module and templates from an already-validated envelope and verify their digests match the declared claim. */
+function decodePolicyEnvelope(data: ParsedBundleEnvelope, signature: Uint8Array): BundleRead {
+  const moduleBytes = base64Bytes(data.module);
+  if (moduleBytes === null || moduleBytes.length === 0) return refuse(400, "invalid_policy_bundle", "module");
+  const templates = readTemplates(data.templates);
+  if (!templates.ok) return templates;
+  const claim = policyClaim({
+    relayId: data.relay_id,
+    version: data.version,
+    moduleBytes,
+    templates: templates.templates,
+    ...(data.issued_at === undefined ? {} : { issuedAt: data.issued_at }),
+    ...(data.expires_at === undefined ? {} : { expiresAt: data.expires_at }),
+  });
+  if (!claim.ok) return refuse(400, "invalid_policy_bundle", claim.code);
+  if (claim.claim.module_sha256 !== data.module_sha256 || claim.claim.templates_sha256 !== data.templates_sha256) {
+    return refuse(400, "invalid_policy_bundle", "the digests do not describe the module and templates");
+  }
+  return {
+    ok: true,
+    bundle: {
+      relayId: data.relay_id,
+      version: data.version,
+      moduleBytes,
+      templates: templates.templates,
+      ...(data.issued_at === undefined ? {} : { issuedAt: data.issued_at }),
+      ...(data.expires_at === undefined ? {} : { expiresAt: data.expires_at }),
+      signature,
+    },
+  };
+}
+
 /**
  * Read a `@gray/relay-kit` policy bundle document into the `@gray/relay-policy` bundle the TEE
  * verifies. The two digests are recomputed and checked against the document, so a relay cannot post
@@ -84,18 +121,43 @@ export type BundleRead = { readonly ok: true; readonly bundle: RelayPolicyBundle
 export function readPolicyBundle(value: Json): BundleRead {
   const parsed = bundleSchema.safeParse(value);
   if (!parsed.success) return refuse(400, "invalid_policy_bundle", "the document is not a signed policy bundle");
-  const moduleBytes = base64Bytes(parsed.data.module);
-  if (moduleBytes === null || moduleBytes.length === 0) return refuse(400, "invalid_policy_bundle", "module");
-  const templates = readTemplates(parsed.data.templates);
-  if (!templates.ok) return templates;
-  const claim = policyClaim({ relayId: parsed.data.relay_id, version: parsed.data.version, moduleBytes, templates: templates.templates });
-  if (!claim.ok) return refuse(400, "invalid_policy_bundle", claim.code);
-  if (claim.claim.module_sha256 !== parsed.data.module_sha256 || claim.claim.templates_sha256 !== parsed.data.templates_sha256) {
-    return refuse(400, "invalid_policy_bundle", "the digests do not describe the module and templates");
-  }
   const signature = hexBytes(parsed.data.signature, 64);
   if (signature === null) return refuse(400, "invalid_policy_bundle", "signature");
-  return { ok: true, bundle: { relayId: parsed.data.relay_id, version: parsed.data.version, moduleBytes, templates: templates.templates, signature } };
+  return decodePolicyEnvelope(parsed.data, signature);
+}
+
+/**
+ * TEE-10: policy bundle intake that checks `state.registry.get(relay_id)` and verifies the Ed25519
+ * signature + optional freshness over the lightweight declared claim (~200 bytes) BEFORE base64-decoding
+ * or SHA-256 hashing the multi-MiB WASM module and templates payload.
+ */
+export async function intakePolicyBundle(
+  state: LaneProcessState,
+  value: Json,
+): Promise<{ readonly ok: true; readonly version: bigint; readonly moduleSha256: string } | { readonly ok: false; readonly refusal: IntakeRefusal }> {
+  const parsed = bundleSchema.safeParse(value);
+  if (!parsed.success) return refuse(400, "invalid_policy_bundle", "the document is not a signed policy bundle");
+  const relay = state.registry.get(parsed.data.relay_id);
+  if (relay === undefined) return refuse(403, "unknown_relay", "the relay is not in this boot's registry");
+  const key = hexBytes(relay.signingPublicKey, 32);
+  if (key === null) return refuse(503, "relay_key_invalid", "the registry's relay key is not 32 bytes of hex");
+  const signature = hexBytes(parsed.data.signature, 64);
+  if (signature === null) return refuse(400, "invalid_policy_bundle", "signature");
+  const declaredClaim: PolicyClaim = {
+    relay_id: parsed.data.relay_id,
+    version: parsed.data.version,
+    module_sha256: parsed.data.module_sha256,
+    templates_sha256: parsed.data.templates_sha256,
+    ...(parsed.data.issued_at === undefined ? {} : { issued_at: parsed.data.issued_at }),
+    ...(parsed.data.expires_at === undefined ? {} : { expires_at: parsed.data.expires_at }),
+  };
+  const precheck = await verifyPolicyClaimSignature(declaredClaim, signature, key, {
+    nowSecs: BigInt(Math.floor(state.now() / 1000)),
+  });
+  if (!precheck.ok) return refuse(400, precheck.code, precheck.detail);
+  const decoded = decodePolicyEnvelope(parsed.data, signature);
+  if (!decoded.ok) return decoded;
+  return acceptPolicyBundle(state, decoded.bundle);
 }
 
 function readTemplates(entries: readonly unknown[]): { readonly ok: true; readonly templates: readonly RelayTemplate[] } | { readonly ok: false; readonly refusal: IntakeRefusal } {
@@ -185,13 +247,22 @@ export async function acceptPolicyBundle(
 export function policyRegistryDocument(state: LaneProcessState, relayId: string): Record<string, unknown> | null {
   const record = state.policies.get(relayId);
   if (record === undefined) return null;
-  const claim = policyClaim({ relayId, version: record.policy.version, moduleBytes: record.policy.moduleBytes, templates: record.policy.registry.templates });
+  const claim = policyClaim({
+    relayId,
+    version: record.policy.version,
+    moduleBytes: record.policy.moduleBytes,
+    templates: record.policy.registry.templates,
+    ...(record.claim.issued_at === undefined ? {} : { issuedAt: record.claim.issued_at }),
+    ...(record.claim.expires_at === undefined ? {} : { expiresAt: record.claim.expires_at }),
+  });
   if (!claim.ok) return null;
   return {
     relay_id: relayId,
     version: record.policy.version,
     module_sha256: record.policy.moduleSha256,
     templates_sha256: claim.claim.templates_sha256,
+    ...(record.claim.issued_at === undefined ? {} : { issued_at: record.claim.issued_at }),
+    ...(record.claim.expires_at === undefined ? {} : { expires_at: record.claim.expires_at }),
     templates: canonicalTemplates(record.policy.registry.templates),
   };
 }

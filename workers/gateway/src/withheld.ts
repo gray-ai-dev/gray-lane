@@ -22,6 +22,9 @@ import { releaseWithRetry, settleWithRetry, type ReleaseInput, type ReleaseResul
 export const WITHHELD_ATTEMPT_MS = 5_000;
 /** Total retry budget for background hold release / withheld resolution (3 attempts inside Cloudflare's 30 s waitUntil minus 7 s content reserve). */
 export const WITHHELD_BUDGET_MS = 15_000;
+/** Jittered delay window before a delayed background settle/release after foreground hit an overloaded DO shard. */
+export const OVERLOADED_SETTLE_DELAY_MIN_MS = 2_000;
+export const OVERLOADED_SETTLE_DELAY_MAX_MS = 4_000;
 
 /** Background timing for `resolveWithheld`, decoupled from tight foreground admission/settle budgets. */
 export function withheldTiming(base: RetryTiming): RetryTiming {
@@ -32,10 +35,40 @@ export function withheldTiming(base: RetryTiming): RetryTiming {
   };
 }
 
+/** One jittered delay in `[OVERLOADED_SETTLE_DELAY_MIN_MS, OVERLOADED_SETTLE_DELAY_MAX_MS]`. */
+export function overloadedDelayMs(random: () => number = Math.random): number {
+  const r = Math.min(1, Math.max(0, random()));
+  const span = OVERLOADED_SETTLE_DELAY_MAX_MS - OVERLOADED_SETTLE_DELAY_MIN_MS;
+  return Math.min(OVERLOADED_SETTLE_DELAY_MAX_MS, OVERLOADED_SETTLE_DELAY_MIN_MS + Math.floor(r * span));
+}
+
+/** Sleeps one jittered delay on `timing.retryTimers` (or platform `setTimeout` when absent) before a delayed background settle/release. */
+export function waitOverloadedDelay(timing: Pick<RetryTiming, "retryTimers" | "random">): Promise<void> {
+  const ms = overloadedDelayMs(timing.random);
+  return new Promise((resolve) => {
+    if (timing.retryTimers === undefined) setTimeout(resolve, ms);
+    else timing.retryTimers.setTimeout(resolve, ms);
+  });
+}
+
 /**
- * Releases a hold on foreground timing `fg`, handing any remaining `withheldTiming(fg)` retries to `background` when
- * `fg` ends `unavailable` and `withheld` is true. Registers `background` synchronously so `waitUntil` owns the
- * follow-up even after the foreground caller moves on. Never rejects.
+ * Bounded background timing used after `waitOverloadedDelay`: caps the delayed follow-up to one 5 s `retrySame`
+ * window (`budgetMs = attemptMs`, 5 s default, up to 6 s at `ACCOUNT_ADMIT_ATTEMPT_MS` max, so 4 s max delay +
+ * window <= 10 s worst-case inside Cloudflare's 30 s `waitUntil` ceiling). Stops immediately on a repeated
+ * `overloaded` error or timeout, while bounding any fast non-overloaded retries to that single window.
+ */
+export function overloadedBackgroundTiming(base: RetryTiming): RetryTiming {
+  const bg = withheldTiming(base);
+  return { ...bg, budgetMs: bg.attemptMs };
+}
+
+/**
+ * Releases a hold on foreground timing `fg`, handing follow-up retries to `background` (`waitUntil`):
+ * - On `overloaded: true`: sleeps one jittered delay (`2–4 s`) and runs a delayed background release bounded to
+ *   one 5 s `retrySame` window (`overloadedBackgroundTiming`, worst-case <= 10 s total) so an overloaded shard is
+ *   never piled onto immediately while holds are freed promptly once overload clears.
+ * - On non-overloaded `unavailable` when `withheld` is true: hands remaining `withheldTiming(fg)` retries to `background`.
+ * Registers `background` synchronously so `waitUntil` owns the follow-up even after the foreground caller moves on. Never rejects.
  */
 export function releaseWithBackgroundFallback(o: {
   readonly locate: ShardLocator;
@@ -50,7 +83,18 @@ export function releaseWithBackgroundFallback(o: {
   const first = releaseWithRetry(o.locate, o.input, o.fg);
   const full = first
     .then(async (r) => {
-      if (r.ok || r.code !== "unavailable" || !o.withheld) {
+      if (r.ok || r.code !== "unavailable") {
+        o.onFinal?.(r);
+        return;
+      }
+      if (r.overloaded === true) {
+        const bg = overloadedBackgroundTiming(o.fg);
+        await waitOverloadedDelay(o.fg);
+        const final = await releaseWithRetry(o.locate, o.input, bg);
+        o.onFinal?.(final);
+        return;
+      }
+      if (!o.withheld) {
         o.onFinal?.(r);
         return;
       }
@@ -80,7 +124,7 @@ export async function resolveWithheld(locate: ShardLocator, input: SettleInput, 
     const clock = timing.clock ?? Date.now;
     const startedAt = clock();
     const released = await releaseWithRetry(locate, { ...release, token: input.token }, timing);
-    if (!released.ok) return { kind: "unresolved", release: released.code };
+    if (!released.ok) return { kind: "unresolved", release: released.overloaded === true ? "overloaded" : released.code };
     if (released.released) return { kind: "released" };
     if (released.prior !== undefined) {
       if (released.prior.outcome === "charged") return { kind: "charged", amount: null, chargeSeq: null };
@@ -120,6 +164,15 @@ export function logWithheld(end: WithheldEnd, requestId: string, shard: unknown,
   const where = lane ? shardPlace(shard) : { shard };
   if (end.kind === "unresolved") console.error(JSON.stringify({ level: "alert", event: "settle_in_doubt", request_id: requestId, ...where, ...fields }));
   else console.log(JSON.stringify({ level: end.kind === "charged" ? "warn" : "info", event: "withheld_hold_resolved", request_id: requestId, ...where, outcome: end.kind, ...fields }));
+}
+
+/**
+ * Alerts that background settlement retries for an already-released stream failed: the hold was NOT
+ * released for $0 so delivered tokens are not converted into free output on transient shard lag.
+ */
+export function logDeliveredSettleFailed(requestId: string, shard: unknown, code: string, amount: number, lane = false): void {
+  const where = lane ? shardPlace(shard) : { shard };
+  console.error(JSON.stringify({ level: "alert", event: "delivered_stream_settle_failed", request_id: requestId, ...where, code, amount }));
 }
 
 /** A shard address's region and index, without its workspace. */

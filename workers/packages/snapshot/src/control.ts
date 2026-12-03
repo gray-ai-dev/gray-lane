@@ -1,6 +1,6 @@
 import { rustTrim, type UpstreamAuth as ControlUpstreamAuth, type LaneEndpoint } from "@gray/control";
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { isProtocol, type Protocol } from "@gray/protocol";
 import { parsePlain } from "@gray/json";
 

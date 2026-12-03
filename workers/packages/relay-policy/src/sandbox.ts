@@ -33,7 +33,15 @@ import {
   type TemplateRegistry,
 } from "@gray/lane";
 import { buildPolicyInput, parsePolicyOutput, policyInputLength } from "./abi.ts";
-import { MAX_FUEL, policyFuel, resolvePolicyLimits, type LaneInputBytes, type LimitsRefusalCode, type PolicyLimitOverrides } from "./limits.ts";
+import {
+  instantiationOverheadFuel,
+  MAX_FUEL,
+  policyFuel,
+  resolvePolicyLimits,
+  type LaneInputBytes,
+  type LimitsRefusalCode,
+  type PolicyLimitOverrides,
+} from "./limits.ts";
 import { policyAllowed, policyBlocked, policyFailed, type PolicyCause, type PolicyResult } from "./outcome.ts";
 import { validatePolicyShape, type ModuleRefusalCode } from "./validate.ts";
 import { loadPolicyModule, memoryBytesOf, type WasmiCallFailureCode, type WasmiLoadFailureCode, type WasmiSession } from "./wasmi.ts";
@@ -58,6 +66,8 @@ export interface PreparedPolicy {
   readonly maxInputBytes: LaneInputBytes;
   readonly maxOutputBytes: number;
   readonly maxStackSlots: number;
+  /** Declared initial memory pages of the module (TEE-09), used for upfront instantiation fuel accounting. */
+  readonly initialMemoryPages?: number;
   readonly registry: TemplateRegistry;
   /** The loaded module and the interpreter's budgets. */
   readonly session: WasmiSession;
@@ -154,6 +164,7 @@ export function preparePolicy(
       maxInputBytes: Object.freeze({ ...limits.maxInputBytes }),
       maxOutputBytes: limits.maxOutputBytes,
       maxStackSlots: limits.maxStackSlots,
+      initialMemoryPages: shape.module.initialMemoryPages,
       registry,
       session: loaded.session,
       moduleBytes: shape.module.bytes,
@@ -184,8 +195,11 @@ export function runPolicy(policy: PreparedPolicy, request: PolicyRequest): Polic
   // never be `policy_unavailable` because the host's arithmetic overflowed (VERIFY RP-3).
   const fuel = runFuel(input.bytes.length, policy);
   if (fuel === null) return policyFailed("invalid_limit");
+  // TEE-09: deduct upfront instantiation overhead for initial memory pages above the calibrated baseline.
+  const overhead = instantiationOverheadFuel(policy.initialMemoryPages ?? 0);
+  if (fuel <= overhead) return policyFailed("out_of_fuel");
   const answer = policy.session.evaluate(input.bytes, {
-    fuel,
+    fuel: fuel - overhead,
     maxMemoryBytes: memoryBytesOf(policy.session),
     maxOutputBytes: policy.maxOutputBytes,
     stackSlots: policy.maxStackSlots,

@@ -14,7 +14,7 @@ import { HandleWatch } from "@gray/tool-ids";
 import { modelScopeRefusal } from "../auth.ts";
 import { type Body, readBody } from "../body.ts";
 import { withinPhase } from "../budget.ts";
-import { platformTimers } from "../client.ts";
+import { defaultClientLeftGuard, platformTimers } from "../client.ts";
 import { RequestContent } from "../content.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain, entryUnreachable, forwardedAnswer, forwardedRequestHeaders } from "../entry-forward.ts";
@@ -353,6 +353,20 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   run.facts.turnStart = parsed.whole ? turnStart(canonical) : null;
   run.admitting.listedModels = parsed.models;
   run.admitting.laneServed = run.lane === null && laneServes(snapshot, chain, protocol, run.deps.clock());
+
+  if (canonical.stream) {
+    const guard = run.deps.clientLeftGuard ?? defaultClientLeftGuard;
+    const allowed = guard.check(key.keyId, run.deps.clock());
+    if (!allowed.allowed) {
+      return refuse(
+        run,
+        new ApiError(429, "key_rate_limit")
+          .withRetryAfter(BigInt(allowed.retryAfterSeconds))
+          .withMessage("Streaming requests are temporarily throttled for this key after repeated disconnected streams that could not be billed. Retry after the backoff or use non-streaming requests."),
+        "key_rate",
+      );
+    }
+  }
 
   // The key's model scope. A key restricted to some models must allow every model the request lists, not
   // only the one it is served by: which one serves is decided later, by supply the customer does not control.

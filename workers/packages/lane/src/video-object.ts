@@ -82,12 +82,21 @@ export interface VideoObject {
   forClient(id: string, status: VideoState): Uint8Array;
 }
 
+const LEADING_CONTROLS_AND_WS = /^[\x00-\x20]+/;
+const EXTERNAL_LINK_PATTERN = /^(?:\/\/|[a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp|wss?|file):[^\x00-\x20])/i;
+
 /**
- * Whether a member's value or an array's element is a link: a string that starts with `http://` or `https://`, in any
- * case, after any leading whitespace. A text that only holds one further in is not.
+ * Whether a member's value or an array's element is an external link (`GW-15`): strips leading C0
+ * controls/whitespace, removes embedded ASCII tabs/newlines (WHATWG URL normalization), maps `\`
+ * to `/`, and matches protocol-relative `//`, any `<scheme>://`, or schemeless-slash special URLs
+ * (`http:host`, `https:/host`, etc.), while preserving `data:` URIs and prose that merely mentions
+ * a URL later in the string.
  */
 export function isHttpUrl(value: unknown): boolean {
-  return typeof value === "string" && /^[\t\n\r ]*https?:\/\//i.test(value);
+  if (typeof value !== "string") return false;
+  const normalized = value.replace(LEADING_CONTROLS_AND_WS, "").replace(/[\t\n\r]+/g, "").replace(/\\/g, "/");
+  if (/^data:/i.test(normalized)) return false;
+  return EXTERNAL_LINK_PATTERN.test(normalized);
 }
 
 /** A decimal number as clause 11.10 writes a string `seconds`: digits, optionally a point and digits. */
@@ -97,11 +106,13 @@ function secondsOf(node: Node | undefined): VideoSeconds {
   if (node === undefined || node.type === "null") return { kind: "absent" };
   if (node.type === "number") {
     const value: unknown = getNodeValue(node);
-    return typeof value === "number" && !Number.isNaN(value) && value >= 0 ? { kind: "seconds", seconds: value } : { kind: "malformed" };
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? { kind: "seconds", seconds: value } : { kind: "malformed" };
   }
   if (node.type === "string") {
     const text: unknown = getNodeValue(node);
-    return typeof text === "string" && DECIMAL.test(text) ? { kind: "seconds", seconds: Number(text) } : { kind: "malformed" };
+    if (typeof text !== "string" || !DECIMAL.test(text)) return { kind: "malformed" };
+    const value = Number(text);
+    return Number.isFinite(value) && value > 0 ? { kind: "seconds", seconds: value } : { kind: "malformed" };
   }
   return { kind: "malformed" };
 }

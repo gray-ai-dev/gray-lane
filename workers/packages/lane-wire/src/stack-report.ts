@@ -32,6 +32,24 @@ import {
   type StackWindowStatus,
 } from "./stack-health.ts";
 import { STACK_ACCOUNTS_MAX, STACK_RULE_ID_PATTERN, STACK_WIRE_ID_PATTERN } from "./stack-rules.ts";
+import {
+  ENTRY_REFUSAL_BUCKETS_MAX,
+  ENTRY_REFUSAL_REASONS,
+  ENTRY_ROUTE_CLASSES,
+  type EntryRefusalBucket,
+  type EntryRefusalCounters,
+  type EntryRefusalReason,
+  type EntryRouteClass,
+} from "./entry-refusals.ts";
+export {
+  ENTRY_REFUSAL_BUCKETS_MAX,
+  ENTRY_REFUSAL_REASONS,
+  ENTRY_ROUTE_CLASSES,
+  type EntryRefusalBucket,
+  type EntryRefusalCounters,
+  type EntryRefusalReason,
+  type EntryRouteClass,
+};
 
 /**
  * `stack.report` (docs/confidential-lane-supply-implementation.md S42): the relay VM's live state, as the entry reads it
@@ -313,6 +331,35 @@ export interface StackReportVault {
   readonly copy_ok: boolean | null;
 }
 
+/**
+ * Aggregate pre-admission and in-entry refusal counters reported by a confidential lane entry (both on `/healthz` and
+ * as an optional field of `stack.report`). Bounded closed enums and integer totals only; never carries workspace IDs,
+ * API keys, user IDs, request IDs, relay IDs, model names, or body content.
+ */
+export const entryRefusalBucketSchema = z
+  .object({
+    reason: z.enum(ENTRY_REFUSAL_REASONS),
+    route_class: z.enum(ENTRY_ROUTE_CLASSES),
+    count: uintSchema.min(1n),
+  })
+  .strict();
+
+export const entryRefusalsSchema = z
+  .object({
+    total: uintSchema,
+    by: z
+      .array(entryRefusalBucketSchema)
+      .max(ENTRY_REFUSAL_BUCKETS_MAX)
+      .refine((buckets) => new Set(buckets.map((b) => `${b.reason}\0${b.route_class}`)).size === buckets.length, {
+        message: "an entry refusal (reason, route_class) bucket is listed twice",
+      }),
+  })
+  .strict()
+  .refine((v) => v.by.reduce((sum, b) => sum + b.count, 0n) === v.total, {
+    message: "entry_refusals.total must equal the sum of bucket counts",
+    path: ["total"],
+  });
+
 export const stackReportSchema = z
   .object({
     relay_id: id,
@@ -350,6 +397,8 @@ export const stackReportSchema = z
     kms_lease: stackReportKmsLeaseSchema.optional(),
     /** P2e: the VM's vault (§3.1, 13.4); absent without one. */
     vault: stackReportVaultSchema.optional(),
+    /** Aggregate pre-admission and in-entry refusal counters since boot; absent from older entries. */
+    entry_refusals: entryRefusalsSchema.optional(),
   })
   .strict();
 export type StackReportDto = z.infer<typeof stackReportSchema>;
@@ -437,6 +486,8 @@ export interface StackReport {
   readonly kms_lease?: StackReportKmsLease;
   /** P2e: the VM's vault (§3.1, 13.4); absent from a VM without one and from an entry older than it. */
   readonly vault?: StackReportVault;
+  /** Aggregate pre-admission and in-entry refusal counters since boot; absent from older entries. */
+  readonly entry_refusals?: EntryRefusalCounters;
 }
 
 /** The report the console stores: the wire report with JS numbers. */

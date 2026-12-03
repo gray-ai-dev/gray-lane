@@ -12,6 +12,8 @@ export type JPaySwitch = (typeof JPAY_SWITCHES)[number];
 export const JPAY_DEFAULT_BANKCODE = "901";
 export const JPAY_HOSTED_PAY_TYPES = ["card", "apm"] as const;
 export type JPayHostedPayType = (typeof JPAY_HOSTED_PAY_TYPES)[number];
+export const JPAY_HOSTED_PAY_TYPE_MODES = ["card", "apm", "both"] as const;
+export type JPayHostedPayTypeMode = (typeof JPAY_HOSTED_PAY_TYPE_MODES)[number];
 
 /** Floor for configurable minimum card order in micro-USD ($1.00). */
 export const JPAY_MIN_ORDER_FLOOR_MICROUSD = 1_000_000;
@@ -144,10 +146,10 @@ export function cardSettings(): readonly SettingSpec[] {
       key: "jpayHostedPayType",
       workers: ["console"],
       type: "enum",
-      values: JPAY_HOSTED_PAY_TYPES,
+      values: JPAY_HOSTED_PAY_TYPE_MODES,
       default: "card",
-      source: `${CARD_SOURCE} Zero-migration hosted checkout toggle: card submits standard card checkout; apm sends pay_type=apm with pay_method omitted so J-PAY shows its hosted selector for merchant-enabled wallets.`,
-      doc: "Payment type sent for `hosted_redirect` orders (`card` or `apm`).",
+      source: `${CARD_SOURCE} Hosted checkout mode: card submits standard card checkout; apm enables J-PAY APM wallets (WeChat Pay, Alipay, and J-PAY's hosted wallet selector); both exposes card and APM methods concurrently on Credits.`,
+      doc: "Hosted checkout payment types enabled for `hosted_redirect` orders (`card`, `apm`, or `both`).",
     },
     {
       name: "JPAY_GOOGLE_PAY_ENABLED",
@@ -372,7 +374,7 @@ export interface CardConsoleConfig extends CardJobsConfig {
   readonly jpayAllowedRedirectHosts: string;
   readonly jpayBankcode: string;
   readonly jpayMerchantUrl: string;
-  readonly jpayHostedPayType: JPayHostedPayType;
+  readonly jpayHostedPayType: JPayHostedPayTypeMode;
   readonly jpayGooglePayEnabled: JPaySwitch;
   readonly jpayApplePayEnabled: JPaySwitch;
   readonly jpayChargebackFreezeKeys: JPaySwitch;

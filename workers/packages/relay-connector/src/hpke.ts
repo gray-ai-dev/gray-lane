@@ -16,7 +16,7 @@ import { utf8Bytes } from "./bytes.ts";
  * to the attestation the relay checked (`workload_keyset_digest`): a message sealed under one
  * attested keyset cannot be accepted under another, even if the key material is copied.
  *
- * The library is hpke-js (`@hpke/core` 1.9.0, MIT). Its X25519 KEM calls the runtime's WebCrypto
+ * The library is hpke-js (`@hpke/core` 1.10.1, MIT). Its X25519 KEM calls the runtime's WebCrypto
  * `X25519` (`crypto.subtle.deriveBits({name: "X25519"})` in
  * `@hpke/core/esm/src/kems/dhkemPrimitives/x25519.js`); HKDF and AES-256-GCM also go through
  * `crypto.subtle`. The package has no `@noble/curves` dependency. Node 22+ and workerd provide

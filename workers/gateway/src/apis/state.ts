@@ -6,6 +6,7 @@
 import type { HoldToken } from "@gray/account";
 import type { AccountBlockGates, BlockLease, FiledRest, Pattern, PermitToken } from "@gray/endpoint";
 import type { ApiError, Origins, AccountBlock, Class, Next, Stop } from "@gray/errors";
+import type { EntryRouteClass } from "@gray/lane-wire";
 import type { MediaRoute } from "@gray/media";
 import type { Protocol } from "@gray/protocol";
 import type { Preference, RecordedEstimate, RoutingEvidence, RoutingParams } from "@gray/routing";
@@ -214,6 +215,8 @@ export interface ApiRunCore {
   utilityAsk: UtilityAsk | null;
   /** The floor its ranking took in place of its preset's own, which alone left the model no route, and the preset's (admit.ts). */
   floorRelaxed: { readonly floor: number; readonly limit: number } | null;
+  /** Route class of the active candidate pool for aggregate entry refusal counters. */
+  routeClass: EntryRouteClass;
   modelTag: string | null;
   preferenceRecord: PreferenceFacts | null;
   steeredAway: ReadonlyMap<string, AccountBlock>;

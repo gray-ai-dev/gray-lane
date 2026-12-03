@@ -23,8 +23,8 @@
  *
  * Pure code: no I/O.
  */
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { type Json, type JsonObject, get, isArray, isObject, parseStrict, toJsonString } from "@gray/json";
 import { type CanonicalRequest, anthropicCache, promptBlocks } from "@gray/protocol";
 

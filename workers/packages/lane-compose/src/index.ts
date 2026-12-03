@@ -16,8 +16,8 @@
  * Pure code: no I/O, loaded in Node and in workerd.
  */
 import { get, isArray, isObject, parseStrict, type Json, type JsonObject } from "@gray/json";
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { kmsUrlProblem, STACK_LAYOUT } from "./layout.ts";
 import { isYamlMap, parseComposeText, type YamlMap, type YamlValue } from "./yaml.ts";
 

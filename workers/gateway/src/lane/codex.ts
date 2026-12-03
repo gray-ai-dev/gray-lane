@@ -3,7 +3,7 @@ import { type CanonicalEvent, ProtocolError, ProtocolStreamDecoder, SseFrames, t
 import { wholeAnswerWeight } from "../answer.ts";
 import type { ClientPresence } from "../client.ts";
 import type { StreamInspector } from "../gate.ts";
-import { type PrimeGray, type PrimeLeft, type Retaining, type Uncommitted, type UncommittedClass, UpstreamReader, eventStream, frameLimitSource, streamWeight } from "../relay.ts";
+import { MAX_CONSECUTIVE_KEEPALIVES, MAX_KEEPALIVE_BYTES, type PrimeGray, type PrimeLeft, type Retaining, type Uncommitted, type UncommittedClass, UpstreamReader, eventStream, frameLimitSource, partialHasAnswerProgress, streamWeight } from "../relay.ts";
 import type { AnswerShare, Retained } from "../retained.ts";
 
 /**
@@ -161,6 +161,11 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
   let terminal: { readonly response: Json; readonly bytes: Uint8Array; readonly weight: number } | null = null;
   const inspector = input.inspector;
   let contentObserved = false;
+  let consecutiveKeepalives = 0;
+  let totalKeepaliveBytes = 0;
+  let progressAt = clock();
+  let answerBefore = 0;
+  let partialBefore = 0;
   /** What the read holds, weighed as a stream is (`streamWeight`), with the terminal event's bytes and parse. */
   const weighed = (): PrimeGray | null => {
     const kept = terminal?.weight ?? 0;
@@ -182,7 +187,15 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
   };
   /** One frame's events: null to read on, or how the read ends. */
   const take = (events: readonly CanonicalEvent[], frame: Uint8Array): CompletedEnd | null => {
-    if (keepAlive(events)) return null;
+    if (keepAlive(events)) {
+      consecutiveKeepalives += 1;
+      totalKeepaliveBytes += frame.length;
+      if (consecutiveKeepalives > MAX_CONSECUTIVE_KEEPALIVES || totalKeepaliveBytes > MAX_KEEPALIVE_BYTES) {
+        return failed("answer_defect", "upstream_stream_limit", `upstream keep-alive frames exceeded limit (${consecutiveKeepalives} consecutive, ${totalKeepaliveBytes} bytes)`, true);
+      }
+      return null;
+    }
+    consecutiveKeepalives = 0;
     // Observed as it is read, before anything holds or delivers the answer (relay.ts `observeContent`).
     if (!contentObserved && carriesContent(events)) {
       contentObserved = true;
@@ -228,6 +241,11 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
       const ended = take(events, frame);
       if (ended !== null) return ended;
     }
+    if (answer > answerBefore || (frames.length > partialBefore && partialHasAnswerProgress(frames))) {
+      progressAt = clock();
+    }
+    answerBefore = answer;
+    partialBefore = frames.length;
     if (frames.length > frameLimit) return overLimit("upstream_frame_limit", frameLimit, `a frame passed its limit of ${frameLimit} bytes`);
     const over = weighed();
     if (over !== null) return over;
@@ -238,7 +256,8 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
     const final = terminal !== null;
     const draining = final && input.presence.at !== null;
     const until = draining ? Math.min(input.deadline, input.presence.at! + input.drainMs) : input.deadline;
-    const next = await upstream.next(until, input.silenceMs, !draining);
+    const silenceLeft = Math.max(0, progressAt + input.silenceMs - clock());
+    const next = await upstream.next(until, silenceLeft, !draining);
     if (next.kind === "left" && final) continue;
     if (next.kind === "left") {
       upstream.cancel();

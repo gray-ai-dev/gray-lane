@@ -57,20 +57,44 @@ export async function vaultShareReportData(appId: string, ephemeralPublicKey: st
   return new Uint8Array(await crypto.subtle.digest("SHA-256", preimage));
 }
 
-/** The sealed answer's AAD: the relay, the app and the nonce it was asked for. */
-export function vaultShareAad(relayId: string, appId: string, nonce: string): Uint8Array {
+/** The monotonic boot-box anti-rollback floor authenticated with Gray's share (TEE-01). */
+export interface VaultShareFloor {
+  readonly minBootVersion: number;
+  readonly minDesignationSeq: number;
+}
+
+function checkFloor(floor: VaultShareFloor): void {
+  if (!Number.isSafeInteger(floor.minBootVersion) || floor.minBootVersion < 0) {
+    throw new Error("a share floor minBootVersion is a non-negative safe integer");
+  }
+  if (!Number.isSafeInteger(floor.minDesignationSeq) || floor.minDesignationSeq < 0) {
+    throw new Error("a share floor minDesignationSeq is a non-negative safe integer");
+  }
+}
+
+/** The sealed answer's AAD: the relay, the app, the nonce, and when requested the authenticated floor. */
+export function vaultShareAad(relayId: string, appId: string, nonce: string, floor?: VaultShareFloor): Uint8Array {
   checkAppId(appId);
   checkNonce(nonce);
   if (relayId.length === 0 || relayId.includes("\n")) throw new Error("a relay id is one line");
-  return utf8Bytes(`${VAULT_SHARE_DOMAIN}\n${relayId}\n${appId}\n${nonce}`);
+  if (floor === undefined) return utf8Bytes(`${VAULT_SHARE_DOMAIN}\n${relayId}\n${appId}\n${nonce}`);
+  checkFloor(floor);
+  return utf8Bytes(`${VAULT_SHARE_DOMAIN}\n${relayId}\n${appId}\n${nonce}\n${floor.minBootVersion}\n${floor.minDesignationSeq}`);
 }
 
 /** Gray's side: the share sealed to the VM's key, as the wire's lower hex. */
-export async function sealVaultShare(ephemeralPublicKey: string, share: Uint8Array, relayId: string, appId: string, nonce: string): Promise<string> {
+export async function sealVaultShare(
+  ephemeralPublicKey: string,
+  share: Uint8Array,
+  relayId: string,
+  appId: string,
+  nonce: string,
+  floor?: VaultShareFloor,
+): Promise<string> {
   if (share.length !== VAULT_SHARE_BYTES) throw new Error(`a share is ${VAULT_SHARE_BYTES} bytes`);
   const recipient = hexBytes(ephemeralPublicKey, 32);
   if (recipient === null) throw new Error("an X25519 public key is 64 lowercase hex");
-  const sealed = await hpkeSeal(recipient, share, HPKE_INFO, vaultShareAad(relayId, appId, nonce));
+  const sealed = await hpkeSeal(recipient, share, HPKE_INFO, vaultShareAad(relayId, appId, nonce, floor));
   return bytesToHex(concatBytes(sealed.enc, sealed.ciphertext));
 }
 
@@ -91,9 +115,16 @@ export async function vaultShareRequest(appId: string, nonce: string): Promise<V
 }
 
 /** The VM's side, after the answer: the 32-byte share, or null when `sealed` does not open for this request. */
-export async function openVaultShare(privateKey: CryptoKey, sealed: string, relayId: string, appId: string, nonce: string): Promise<Uint8Array | null> {
+export async function openVaultShare(
+  privateKey: CryptoKey,
+  sealed: string,
+  relayId: string,
+  appId: string,
+  nonce: string,
+  floor?: VaultShareFloor,
+): Promise<Uint8Array | null> {
   const bytes = hexBytes(sealed, VAULT_SHARE_SEALED_BYTES);
   if (bytes === null) return null;
-  const share = await hpkeOpen(privateKey, bytes.subarray(0, 32), bytes.subarray(32), HPKE_INFO, vaultShareAad(relayId, appId, nonce));
+  const share = await hpkeOpen(privateKey, bytes.subarray(0, 32), bytes.subarray(32), HPKE_INFO, vaultShareAad(relayId, appId, nonce, floor));
   return share !== null && share.length === VAULT_SHARE_BYTES ? share : null;
 }

@@ -23,8 +23,8 @@
  * decide before the status for throttling and after it for server failures (OpenCode's
  * `classifyProviderFailure`). Wording never makes a failure retryable by itself.
  */
-import { sha256 } from "@noble/hashes/sha2";
-import { bytesToHex } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { asStr, asU64, get, type Json, toJsonString, utf8Length } from "@gray/json";
 import { madeNoImage, type Protocol } from "@gray/protocol";
 import { ApiError } from "./api-error.ts";

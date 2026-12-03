@@ -115,6 +115,38 @@ export function parseBridgeErrorCodeHeader(raw: string | null): string | null {
   return BRIDGE_ERROR_CODE_PATTERN.test(raw) ? raw : null;
 }
 
+/**
+ * Response header `gray-lane-bridge` puts on `502 object_unavailable` answers when the target
+ * Durable Object threw `.overloaded === true` (value `"1"`). Clients leave non-2xx bodies unread
+ * (bridge-5) and surface `.overloaded = true` on `BridgeCallError` so `admitWithRetry`,
+ * `settleWithRetry`, `releaseWithRetry`, `releasePermit`, and `checkStaleKey` never retry an
+ * overloaded object (P7).
+ */
+export const BRIDGE_ERROR_OVERLOADED_HEADER = "x-gray-bridge-overloaded";
+
+/**
+ * Response header `gray-lane-bridge` puts on `502 object_unavailable` answers when the target
+ * Durable Object threw a platform reset error (code update or storage reset, value `"1"`).
+ * Always paired with `BRIDGE_ERROR_RETRYABLE_HEADER = "1"` and mutually exclusive with
+ * `BRIDGE_ERROR_OVERLOADED_HEADER`. Clients surface `.bridgeReset = true` on `BridgeCallError`
+ * so `durableObjectReset` distinguishes a true DO reset (`admitWithRetry` and `acquirePermit`'s
+ * cold repeat retry the same shard once; `releasePermit` sends `afterReset: true`) from a
+ * generic retryable error.
+ */
+export const BRIDGE_ERROR_RESET_HEADER = "x-gray-bridge-reset";
+
+/**
+ * Response header `gray-lane-bridge` puts on `502 object_unavailable` answers when the target
+ * Durable Object threw a non-overloaded platform-retryable error (DO reset or `.retryable === true`,
+ * value `"1"`). Mutually exclusive with `BRIDGE_ERROR_OVERLOADED_HEADER`.
+ */
+export const BRIDGE_ERROR_RETRYABLE_HEADER = "x-gray-bridge-retryable";
+
+/** Strictly parses a boolean bridge error response flag header (`"1"` -> true; anything else -> false). */
+export function parseBridgeErrorFlagHeader(raw: string | null): boolean {
+  return raw === "1";
+}
+
 /** credit's `KEY_ID_RE`, and the bridge's: one capability's key id per list entry. */
 export const LANE_BRIDGE_KEY_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 /** A 16-byte nonce as lowercase hex. */

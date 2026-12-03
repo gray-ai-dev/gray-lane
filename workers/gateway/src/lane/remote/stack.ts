@@ -8,10 +8,13 @@ import {
   stackDebugSharesRequestDtoOf,
   stackInstanceRequestDtoOf,
   stackTarget,
+  STACK_VAULT_DESIGNATION_SEQ_HEADER,
+  STACK_VAULT_SHARE_FLOOR_HEADER,
   stackVaultCopyOf,
   stackVaultGetRequestDtoOf,
   stackVaultPutRequestDtoOf,
   stackVaultPutResultOf,
+  stackVaultShareAnswerOf,
   stackVaultShareNonceRequestDtoOf,
   stackVaultShareRequestDtoOf,
   type PendingProxyCheck,
@@ -27,6 +30,7 @@ import {
   type StackVaultCopy,
   type StackVaultPair,
   type StackVaultPutResult,
+  type StackVaultShareAnswer,
 } from "@gray/lane-wire";
 import { BridgeClient, type BridgeClientOptions } from "./client.ts";
 
@@ -84,7 +88,7 @@ export class StackConfigClient extends BridgeClient {
   /** `stack.report` (S42): whether the console recorded it (false for a `seq` not newer than its latest of the boot). */
   async report(report: StackReport): Promise<boolean> {
     const call = bridgeCall("stack.report", stackTarget(report.relay_id));
-    return (await this.call("stack.report", call, stackReportDtoOf(report))).recorded;
+    return (await this.call("stack.report", call, stackReportDtoOf(report), { readUnrecognizedKeysOn400: true })).recorded;
   }
 
   /** `stack.tests` (S44): the results this VM ran (at most STACK_TESTS_MAX), and the tests still pending with the relay's profiles. */
@@ -117,9 +121,10 @@ export class StackConfigClient extends BridgeClient {
    * pair Gray will not keep (another app, a record that does not fit its slot, one below Gray's in its slot) is the
    * bridge's 422 `vault_record_refused`, thrown as a `BridgeCallError`.
    */
-  async vaultPut(relayId: string, appId: string, baseVersion: number, pair: StackVaultPair, final = false): Promise<StackVaultPutResult> {
+  async vaultPut(relayId: string, appId: string, baseVersion: number, pair: StackVaultPair, final = false, designationSeq?: number): Promise<StackVaultPutResult> {
     const call = bridgeCall("stack.vault.put", stackTarget(relayId));
-    return stackVaultPutResultOf(await this.call("stack.vault.put", call, stackVaultPutRequestDtoOf(relayId, appId, baseVersion, pair, final)));
+    const headers = designationSeq === undefined ? undefined : { [STACK_VAULT_DESIGNATION_SEQ_HEADER]: String(designationSeq) };
+    return stackVaultPutResultOf(await this.call("stack.vault.put", call, stackVaultPutRequestDtoOf(relayId, appId, baseVersion, pair, final), headers === undefined ? {} : { headers }));
   }
 
   /**
@@ -153,5 +158,17 @@ export class StackConfigClient extends BridgeClient {
   async vaultShare(relayId: string, appId: string, quote: string, eventLog: string, ephemeralPublicKey: string, nonce: string): Promise<string> {
     const call = bridgeCall("stack.vault.share", stackTarget(relayId));
     return (await this.call("stack.vault.share", call, stackVaultShareRequestDtoOf(relayId, appId, quote, eventLog, ephemeralPublicKey, nonce))).sealed;
+  }
+
+  /**
+   * TEE-01: `stack.vault.share` opting into Gray's HPKE-authenticated anti-rollback floor via
+   * `STACK_VAULT_SHARE_FLOOR_HEADER`. Pre-upgrade bridges ignore the header and return `floor: null`.
+   */
+  async vaultShareWithFloor(relayId: string, appId: string, quote: string, eventLog: string, ephemeralPublicKey: string, nonce: string): Promise<StackVaultShareAnswer> {
+    const call = bridgeCall("stack.vault.share", stackTarget(relayId));
+    const dto = await this.call("stack.vault.share", call, stackVaultShareRequestDtoOf(relayId, appId, quote, eventLog, ephemeralPublicKey, nonce), {
+      headers: { [STACK_VAULT_SHARE_FLOOR_HEADER]: "1" },
+    });
+    return stackVaultShareAnswerOf(dto);
   }
 }

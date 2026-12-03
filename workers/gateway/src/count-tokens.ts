@@ -8,6 +8,8 @@ import { originsOf } from "./hosts.ts";
 import type { GatewayDeps, Served } from "./inference/types.ts";
 import type { PeerHopBody } from "./lane/claude-code-user-id.ts";
 import type { ResponseHash } from "./lane/hooks.ts";
+import type { EntryRouteClass } from "@gray/lane-wire";
+import { entryRefusalReasonOf } from "./lane/observability.ts";
 import type { LanePeerCall } from "./lane/peer-model.ts";
 import { RECEIPT_ID_HEADER } from "./lane/receipts.ts";
 import { failureNames } from "./lane/run-common.ts";
@@ -96,6 +98,8 @@ export class CountTokensRun implements CountRunCore {
   trustRejected = false;
   preferenceFacts: PreferenceFacts | undefined = undefined;
   nativeRoutesCount: number | null = null;
+  routeClass: EntryRouteClass = "unrouted";
+  peerSkippedAll = false;
   toolIds: RequestToolIds | null = null;
 
   // Lane receipt, policy, scheduler and peer state.
@@ -197,6 +201,9 @@ export class CountTokensRun implements CountRunCore {
     }
 
     const finishedAt = this.deps.clock();
+    if (this.lane !== null && this.recordedStatus >= 400 && this.attempts.length === 0) {
+      (this.lane.refusals ?? this.lane.state.refusals)?.record(entryRefusalReasonOf(this.recordedErrorCode, { peerSkippedAll: this.peerSkippedAll }), this.routeClass);
+    }
     const record = buildRecord(this, finishedAt);
     scheduleFinish(this, record, finishedAt, mode, named);
     this.markResponded();

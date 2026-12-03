@@ -101,6 +101,8 @@ export interface CatalogDeps {
   readonly clock?: () => number;
   /** Optional per-isolate burst token bucket override for tests; defaults to the module-level isolate bucket. */
   readonly keyStatusBurst?: KeyStatusBurstLimiter;
+  /** Optional per-isolate burst token bucket for keyed model listings (`GW-02`); defaults to the module-level listing bucket. */
+  readonly listingBurst?: KeyStatusBurstLimiter;
 }
 
 /** Per-key `GET /v1/key` limit enforced by `KEY_STATUS_LIMIT` (wrangler.jsonc: 30 requests per 60 s per key id). */
@@ -177,11 +179,29 @@ export class KeyStatusBurstLimiter {
   }
 }
 
-const defaultKeyStatusBurst = new KeyStatusBurstLimiter();
+/** Per-isolate burst capacity and refill rate for keyed model listings (`/v1/models`, `/v1beta/models`, `GW-02`). */
+export const LISTING_BURST_LIMIT = 30;
+export const LISTING_BURST_REFILL_PER_SECOND = 1;
 
-/** Resets the module-level per-isolate `GET /v1/key` burst limiter (tests only). */
+const defaultKeyStatusBurst = new KeyStatusBurstLimiter();
+const defaultListingBurst = new KeyStatusBurstLimiter(LISTING_BURST_LIMIT, LISTING_BURST_REFILL_PER_SECOND);
+
+/** Resets the module-level per-isolate catalog and `GET /v1/key` burst limiters (tests only). */
 export function resetKeyStatusBurstLimiter(): void {
   defaultKeyStatusBurst.reset();
+  defaultListingBurst.reset();
+}
+
+/** `GET /v1/models` and `/v1beta/models` refusal when the per-key burst/rate limit rejects (`GW-02`). */
+function listingRateLimited(retryAfterSeconds: bigint = KEY_STATUS_RATE_PERIOD_SECONDS): ApiError {
+  return new ApiError(429, "key_rate_limit")
+    .withMessage("Too many model catalog requests for this API key. Retry after the time in `retry-after`.")
+    .withHelp(null)
+    .withMeta("limit_source", "catalog_rate_limit")
+    .withMeta("remedy_hint", "Wait for retry-after before listing models again.")
+    .withRetryAfter(retryAfterSeconds)
+    .withHeader("x-ratelimit-limit", String(KEY_STATUS_RATE_LIMIT))
+    .withHeader("x-ratelimit-remaining", "0");
 }
 
 /** `GET /v1/key`'s refusal when the burst bucket or `KEY_STATUS_LIMIT` rejects: 429 `key_rate_limit` with `retry-after`. */
@@ -199,6 +219,13 @@ function statusRateLimited(retryAfterSeconds: bigint = KEY_STATUS_RATE_PERIOD_SE
 /** `key_status`'s refusal when the key's record, use or balance cannot be read. */
 function statusUnavailable(): ApiError {
   return new ApiError(503, "billing_admission_unavailable").withMessage("Gray could not read this key's usage right now. Retry in a moment.").withRetryAfter(5n);
+}
+
+/** `GET /v1/models` and `/v1beta/models` refusal when the catalog rate-limit binding fails. */
+function catalogRateLimitUnavailable(): ApiError {
+  return new ApiError(503, "billing_admission_unavailable")
+    .withMessage("Gray could not check the model catalog rate limit right now. Retry in a moment.")
+    .withRetryAfter(5n);
 }
 
 /** Maps a live Postgres key refusal from `CONSOLE.keyStatus` onto the gateway's standard 401 error; null for availability failures or older console builds. */
@@ -232,6 +259,22 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
     clock,
     ...(d.lane === true ? { lane: true } : {}),
   };
+  // Per-key burst + rate guard for keyed model listings (`GW-02`): runs AFTER snapshot auth and
+  // BEFORE any stale `AccountRootDO` revocation RPC so an authenticated flood cannot saturate root DO.
+  const listingBeforeStaleCheck = async (key: { readonly keyId: string }): Promise<ApiError | null> => {
+    const burst = (d.listingBurst ?? d.keyStatusBurst ?? defaultListingBurst).take(key.keyId, clock());
+    if (!burst.allowed) return listingRateLimited(burst.retryAfterSeconds);
+    const binding = d.env?.KEY_STATUS_LIMIT;
+    if (binding === undefined) return null;
+    let allowed: boolean;
+    try {
+      allowed = (await outbound.run(() => binding.limit({ key: `models:${key.keyId}` }))).success;
+    } catch (error) {
+      console.warn(JSON.stringify({ level: "warn", event: "catalog_rate_limit_failed", key: key.keyId, message: error instanceof Error ? error.message : String(error) }));
+      return catalogRateLimitUnavailable();
+    }
+    return allowed ? null : listingRateLimited(KEY_STATUS_RATE_PERIOD_SECONDS);
+  };
   try {
     switch (route.kind) {
       case "models":
@@ -239,6 +282,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
         const auth = await authenticateOptionalCustomerEdge({
           ...baseAuth,
           stalePolicy: { kind: "root_verified", keyRevoked: d.keyRevoked, timeoutMs: d.cfg.internalCallTimeoutMs, event: "catalog_key_check_failed" },
+          beforeStaleCheck: listingBeforeStaleCheck,
         });
         if (auth.kind === "refused") throw auth.error;
         const models = auth.kind === "authorized" ? auth.key.models : null;
@@ -249,6 +293,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
         const auth = await authenticateOptionalCustomerEdge({
           ...baseAuth,
           stalePolicy: { kind: "root_verified", keyRevoked: d.keyRevoked, timeoutMs: d.cfg.internalCallTimeoutMs, event: "catalog_key_check_failed" },
+          beforeStaleCheck: listingBeforeStaleCheck,
         });
         if (auth.kind === "refused") throw auth.error;
         const models = auth.kind === "authorized" ? auth.key.models : null;
@@ -319,7 +364,12 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
 }
 
 function json(body: string, requestId: string, head: boolean, anthropicId = false): Response {
-  const headers: Record<string, string> = { "content-type": "application/json", "x-request-id": requestId };
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-request-id": requestId,
+    "cache-control": "no-store",
+    vary: "Authorization, x-api-key, x-goog-api-key",
+  };
   if (anthropicId) headers["request-id"] = requestId;
   return new Response(head ? null : body, { status: 200, headers });
 }

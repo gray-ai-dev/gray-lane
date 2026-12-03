@@ -19,7 +19,7 @@
     "@gray/snapshot": "0.0.0",
     "@gray/verifier": "0.0.0",
     "pg": "8.23.1",
-    "viem": "2.57.4"
+    "viem": "2.58.8"
   },
   "devDependencies": {
     "@gray/conformance": "0.0.0"

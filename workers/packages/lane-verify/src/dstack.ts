@@ -28,7 +28,7 @@
  */
 import { isObject, parseStrict, type Json } from "@gray/json";
 import { lowerHexBytes } from "@gray/attest";
-import { sha384 } from "@noble/hashes/sha2";
+import { sha384 } from "@noble/hashes/sha2.js";
 
 /** `DSTACK_RUNTIME_EVENT_TYPE` in dstack's `cc-eventlog` crate. */
 export const DSTACK_RUNTIME_EVENT_TYPE = 0x08000001;

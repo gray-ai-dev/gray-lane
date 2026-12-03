@@ -1,11 +1,16 @@
+import { parsePlain } from "@gray/json";
 import {
   BRIDGE_ERROR_CODE_HEADER,
+  BRIDGE_ERROR_OVERLOADED_HEADER,
+  BRIDGE_ERROR_RESET_HEADER,
+  BRIDGE_ERROR_RETRYABLE_HEADER,
   BRIDGE_REQUEST_MAX_BYTES,
   bridgeResponseMaxBytes,
   BridgeWireError,
   LANE_BRIDGE_CALL_MS,
   encodeBridgeRequest,
   parseBridgeErrorCodeHeader,
+  parseBridgeErrorFlagHeader,
   parseBridgeRequest,
   parseBridgeResponse,
   signBridgeRequest,
@@ -45,12 +50,78 @@ export class BridgeCallError extends Error {
   readonly status: number | null;
   /** Validated `x-gray-bridge-code` error code header from the bridge; null when absent, malformed, or no answer arrived. */
   readonly bridgeCode: string | null;
+  /**
+   * Top-level unrecognized key names extracted from a bounded 400 `bad_request` schema-mismatch body when the caller
+   * opted in (`readUnrecognizedKeysOn400`), or null otherwise. Never carries raw body text.
+   */
+  readonly unrecognizedKeys: readonly string[] | null;
+  /** True iff the bridge reported that the target Durable Object threw `.overloaded === true` (never retry, P7). */
+  readonly overloaded?: true;
+  /** True iff the bridge reported a non-overloaded Durable Object reset (code update or storage reset). */
+  readonly bridgeReset?: true;
+  /** True iff the bridge reported a non-overloaded platform-retryable Durable Object failure (DO reset or `.retryable === true`). */
+  readonly retryable?: true;
 
-  constructor(code: "bridge_transport" | "bridge_timeout", message: string, status: number | null = null, bridgeCode: string | null = null) {
+  constructor(
+    code: "bridge_transport" | "bridge_timeout",
+    message: string,
+    status: number | null = null,
+    bridgeCode: string | null = null,
+    unrecognizedKeys: readonly string[] | null = null,
+    flags?: { readonly overloaded?: boolean; readonly bridgeReset?: boolean; readonly retryable?: boolean },
+  ) {
     super(message);
     this.code = code;
     this.status = status;
     this.bridgeCode = bridgeCode;
+    this.unrecognizedKeys = unrecognizedKeys;
+    if (flags?.overloaded === true) {
+      this.overloaded = true;
+    } else if (flags?.bridgeReset === true) {
+      this.bridgeReset = true;
+      this.retryable = true;
+    } else if (flags?.retryable === true) {
+      this.retryable = true;
+    }
+  }
+}
+
+/** Upper bound on a 400 `bad_request` body read when an op opts into `readUnrecognizedKeysOn400`. */
+const BAD_REQUEST_DETAIL_MAX_BYTES = 4096;
+const WIRE_KEY_NAME = /^[a-z0-9_]{1,64}$/;
+
+/**
+ * Strictly extracts top-level `unrecognized_keys` names from a bridge 400 `bad_request` JSON body
+ * (`{"ok":false,"error":{"code":"bad_request","detail":"[...]"}}` where `detail` is Zod's serialized issue array).
+ * Returns the key names ONLY when the error contains a single top-level (`path: []`) `unrecognized_keys` issue —
+ * never when another validation issue or a field-value error is present. Never throws or retains raw body text.
+ */
+export function parseBridgeUnrecognizedKeys(bytes: Uint8Array): readonly string[] | null {
+  try {
+    const parsed: unknown = parsePlain(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const envelope = parsed as Record<string, unknown>;
+    if (envelope.ok !== false) return null;
+    const err = envelope.error;
+    if (typeof err !== "object" || err === null || Array.isArray(err)) return null;
+    const errRec = err as Record<string, unknown>;
+    if (errRec.code !== "bad_request" || typeof errRec.detail !== "string") return null;
+    const issues: unknown = parsePlain(errRec.detail);
+    if (!Array.isArray(issues) || issues.length !== 1) return null;
+    const issue = issues[0];
+    if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return null;
+    const rec = issue as Record<string, unknown>;
+    if (rec.code !== "unrecognized_keys") return null;
+    if (!Array.isArray(rec.path) || rec.path.length !== 0) return null;
+    if (!Array.isArray(rec.keys) || rec.keys.length === 0 || rec.keys.length > 16) return null;
+    const keys: string[] = [];
+    for (const key of rec.keys) {
+      if (typeof key !== "string" || !WIRE_KEY_NAME.test(key)) return null;
+      keys.push(key);
+    }
+    return keys;
+  } catch {
+    return null;
   }
 }
 
@@ -75,6 +146,8 @@ export interface BridgeClientOptions {
   readonly now?: () => number;
   /** Per-call deadline in milliseconds, default `LANE_BRIDGE_CALL_MS`. */
   readonly timeoutMs?: number;
+  /** Invoked with the clock reading whenever a bridge RPC completes with a valid 2xx response document. */
+  readonly onOk?: (atMs: number) => void;
 }
 
 interface BridgeBase {
@@ -84,6 +157,7 @@ interface BridgeBase {
   readonly fetch: (input: string, init: RequestInit) => Promise<Response>;
   readonly now: () => number;
   readonly timeoutMs: number;
+  readonly onOk?: (atMs: number) => void;
 }
 
 function normalize(options: BridgeClientOptions): BridgeBase {
@@ -99,6 +173,7 @@ function normalize(options: BridgeClientOptions): BridgeBase {
     fetch: options.fetch ?? ((input, init) => fetch(input, init)),
     now: options.now ?? (() => Date.now()),
     timeoutMs: options.timeoutMs ?? LANE_BRIDGE_CALL_MS,
+    ...(options.onOk === undefined ? {} : { onOk: options.onOk }),
   };
 }
 
@@ -132,7 +207,12 @@ export abstract class BridgeClient {
     op: O,
     call: BridgeCall,
     request: BridgeRequestOf<O>,
-    options: { readonly signal?: AbortSignal; readonly timeoutMs?: number; readonly headers?: Readonly<Record<string, string>> } = {},
+    options: {
+      readonly signal?: AbortSignal;
+      readonly timeoutMs?: number;
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly readUnrecognizedKeysOn400?: boolean;
+    } = {},
   ): Promise<BridgeResponseOf<O>> {
     const timeoutMs = options.timeoutMs ?? this.inner.timeoutMs;
     const parsed = parseBridgeRequest(op, request);
@@ -180,10 +260,34 @@ export abstract class BridgeClient {
       ]);
       // A non-2xx body is never read (bridge-5): read the closed error-code header (if present),
       // cancel the body unread, and report status + bridgeCode so a bridge error stream is never buffered.
+      // Exception: ops opting into `readUnrecognizedKeysOn400` (rolling-upgrade unknown-key detection on
+      // `stack.report` and `endpoint.release` with `after_reset`) read at most `BAD_REQUEST_DETAIL_MAX_BYTES`
+      // (4 KiB) on HTTP 400 `bad_request` and extract only validated key names.
       if (response.status < 200 || response.status >= 300) {
         const bridgeCode = parseBridgeErrorCodeHeader(response.headers.get(BRIDGE_ERROR_CODE_HEADER));
-        await response.body?.cancel().catch(() => undefined);
-        throw new BridgeCallError("bridge_transport", `${op} answered ${response.status}`, response.status, bridgeCode);
+        const targetObjectFailure = response.status >= 500 && (bridgeCode === "object_unavailable" || bridgeCode === null);
+        const overloaded = targetObjectFailure && parseBridgeErrorFlagHeader(response.headers.get(BRIDGE_ERROR_OVERLOADED_HEADER));
+        const bridgeReset = targetObjectFailure && !overloaded && parseBridgeErrorFlagHeader(response.headers.get(BRIDGE_ERROR_RESET_HEADER));
+        const retryable = targetObjectFailure && !overloaded && (bridgeReset || parseBridgeErrorFlagHeader(response.headers.get(BRIDGE_ERROR_RETRYABLE_HEADER)));
+        let unrecognizedKeys: readonly string[] | null = null;
+        if (options.readUnrecognizedKeysOn400 === true && response.status === 400 && (bridgeCode === "bad_request" || bridgeCode === null)) {
+          const statedErr = response.headers.get("content-length");
+          if (statedErr === null || (/^[0-9]+$/.test(statedErr) && Number(statedErr) <= BAD_REQUEST_DETAIL_MAX_BYTES)) {
+            const errReading = readBoundedBody(op, response, BAD_REQUEST_DETAIL_MAX_BYTES);
+            errReading.catch(() => undefined);
+            const errBytes = await Promise.race([errReading, deadline]).catch(() => null);
+            if (errBytes !== null) unrecognizedKeys = parseBridgeUnrecognizedKeys(errBytes);
+          } else {
+            await response.body?.cancel().catch(() => undefined);
+          }
+        } else {
+          await response.body?.cancel().catch(() => undefined);
+        }
+        throw new BridgeCallError("bridge_transport", `${op} answered ${response.status}`, response.status, bridgeCode, unrecognizedKeys, {
+          overloaded,
+          bridgeReset,
+          retryable,
+        });
       }
       const stated = response.headers.get("content-length");
       if (stated !== null && /^[0-9]+$/.test(stated) && Number(stated) > bridgeResponseMaxBytes(op)) {
@@ -198,7 +302,9 @@ export abstract class BridgeClient {
       reading.catch(() => undefined);
       const bytes = await Promise.race([reading, deadline]);
       // A well-formed answer or a throw: `parseBridgeResponse` covers the schema half of the table.
-      return parseBridgeResponse(op, bytes);
+      const answer = parseBridgeResponse(op, bytes);
+      this.inner.onOk?.(this.inner.now());
+      return answer;
     } catch (error) {
       if (error instanceof BridgeCallError) throw error;
       // A 2xx answer that is not the op's document is a wire fault, not a transport one: this class

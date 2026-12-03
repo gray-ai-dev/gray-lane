@@ -17,7 +17,7 @@
  * and a miss asks only them. The lane bridge writes every binding in one region under a count that is a constant of
  * its code, so its lookup asks one store whether it hits or misses (workers/lane-bridge/src/continuation.ts).
  */
-import { type GatewayConfig, LOCATION_HINTS, type LocationHint, SETTINGS, durableObjectReset } from "@gray/config";
+import { type GatewayConfig, LOCATION_HINTS, type LocationHint, SETTINGS, durableObjectRetryable, retryOnceIfRetryable } from "@gray/config";
 import { ApiError } from "@gray/errors";
 import { type Json, parseSerdeBytes } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
@@ -144,15 +144,17 @@ type Resolution =
   | { readonly kind: "unavailable"; readonly unanswered: readonly ContinuationAddress[] };
 
 /**
- * One store's answer within `timeoutMs`. A store reset under the call (a deploy, a storage reset) restarts at once with
- * its storage: it is asked once more, on a new stub, within what is left (docs/request-path-availability.md M4); the
- * binding lives in that store alone, so no other one would know it.
+ * One store's answer within `timeoutMs`. On a retryable Durable Object failure (`.retryable === true` or a deploy /
+ * storage reset, never `.overloaded === true`), it is asked once more on a fresh stub within what is left
+ * (docs/request-path-availability.md M4); the binding lives in that store alone, so no other one would know it.
  */
 async function ask(locate: ContinuationLocator, address: ContinuationAddress, ref: Reference, timeoutMs: number, timers?: CallTimers, clock: () => number = Date.now): Promise<Resolution> {
   const deadline = clock() + timeoutMs;
   for (let tries = 0; ; tries++) {
+    const left = deadline - clock();
+    if (left <= 0) return { kind: "unavailable", unanswered: [address] };
     try {
-      const answer = await within(locate(address).lookup({ kind: ref.kind, reference: ref.reference }), deadline - clock(), timers);
+      const answer = await within(locate(address).lookup({ kind: ref.kind, reference: ref.reference }), left, timers);
       // A refused lookup is a bug in this code, not an answer: it counts as no answer.
       if (!answer.ok) return { kind: "unavailable", unanswered: [address] };
       if (!answer.found) return { kind: "missing" };
@@ -160,7 +162,7 @@ async function ask(locate: ContinuationLocator, address: ContinuationAddress, re
         ? { kind: "found", endpoint: answer.endpoint, model: answer.model, createdAt: answer.createdAt }
         : { kind: "found", endpoint: answer.endpoint, model: answer.model, createdAt: answer.createdAt, sealed: answer.sealed };
     } catch (error) {
-      if (tries > 0 || !durableObjectReset(error) || deadline - clock() <= 0) return { kind: "unavailable", unanswered: [address] };
+      if (tries > 0 || !durableObjectRetryable(error) || deadline - clock() <= 0) return { kind: "unavailable", unanswered: [address] };
     }
   }
 }
@@ -219,6 +221,10 @@ async function resolve(o: PinOptions, ref: Reference): Promise<Resolution> {
  */
 function copyHere(o: PinOptions, here: ContinuationAddress, ref: Reference, found: Extract<Resolution, { kind: "found" }>): void {
   if (o.background === undefined) return;
+  const timeoutMs = o.timing.timeoutMs;
+  if (timeoutMs <= 0) return;
+  const clock = o.timing.clock ?? Date.now;
+  const deadline = clock() + timeoutMs;
   const copy: BindInput = {
     kind: ref.kind,
     reference: ref.reference,
@@ -227,10 +233,15 @@ function copyHere(o: PinOptions, here: ContinuationAddress, ref: Reference, foun
     createdAt: found.createdAt,
     ...(found.sealed === undefined ? {} : { sealed: found.sealed }),
   };
-  o.background(within(o.locate(here).bind(copy), o.timing.timeoutMs, o.timing.timers).then(
-    (answer) => answer.ok,
-    () => false,
-  ));
+  o.background(
+    retryOnceIfRetryable(
+      () => within(o.locate(here).bind(copy), Math.max(1, deadline - clock()), o.timing.timers),
+      () => deadline - clock(),
+    ).then(
+      (answer) => answer.ok,
+      () => false,
+    ),
+  );
 }
 
 /** The public errors of continuation pinning (continuation.rs `restrict`; their sentences are @gray/errors' catalog). */
@@ -308,26 +319,64 @@ export async function pinContinuation(o: PinOptions & { readonly protocol: Proto
  * When any matched reference carries live sealed zero-retention state, `sealed` lists each hit in `refs` order.
  */
 export async function pinReferences(o: PinOptions, refs: readonly Reference[]): Promise<PinResult> {
+  if (refs.length === 0) return { ok: true, pinned: null };
   let cumulativeSealedBytes = 0;
   let sealedOverflow = false;
+  let aborted = false;
+  let firstEndpoint: string | null = null;
   const maxSealedBytes = o.maxSealedBytes;
-  const answers = await mapConcurrent(refs, REFERENCE_BATCH_CONCURRENCY, async (ref): Promise<{ readonly res: Resolution; readonly sealedBytes: number } | null> => {
-    if (sealedOverflow) return null;
+  type Entry = { readonly kind: "resolved"; readonly res: Resolution; readonly sealedBytes: number } | { readonly kind: "skipped" };
+
+  const resolveOne = async (ref: Reference): Promise<Entry> => {
+    if (aborted || sealedOverflow) return { kind: "skipped" };
     const res = await resolve(o, ref);
+    if (res.kind !== "found") {
+      aborted = true;
+      return { kind: "resolved", res, sealedBytes: 0 };
+    }
+    if (firstEndpoint === null) firstEndpoint = res.endpoint;
+    else if (firstEndpoint !== res.endpoint) aborted = true;
     let sealedBytes = 0;
-    if (res.kind === "found" && res.sealed !== undefined && maxSealedBytes !== undefined) {
+    if (res.sealed !== undefined && maxSealedBytes !== undefined) {
       sealedBytes = ENCODER.encode(res.sealed).byteLength;
       cumulativeSealedBytes += sealedBytes;
-      if (cumulativeSealedBytes > maxSealedBytes) sealedOverflow = true;
+      if (cumulativeSealedBytes > maxSealedBytes) {
+        sealedOverflow = true;
+        aborted = true;
+      }
     }
-    return { res, sealedBytes };
-  });
+    return { kind: "resolved", res, sealedBytes };
+  };
+
+  let answers: Entry[];
+  if (refs.length > REFERENCE_BATCH_CONCURRENCY) {
+    // Probe refs[0] first on large item_reference lists so a bogus batch fails fast without fanning out 16+ parallel misses (GW-07).
+    const first = await resolveOne(refs[0]!);
+    if (first.kind === "resolved" && first.res.kind === "unavailable") {
+      return { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: first.res.unanswered };
+    }
+    if (first.kind === "resolved" && first.res.kind === "missing") {
+      return { ok: false, error: CONTINUATION_ERRORS.notFound(), unanswered: [] };
+    }
+    if (sealedOverflow) {
+      return { ok: false, error: CONTINUATION_ERRORS.stateTooLarge(), unanswered: [] };
+    }
+    const rest = await mapConcurrent(refs.slice(1), REFERENCE_BATCH_CONCURRENCY, resolveOne);
+    answers = [first, ...rest];
+  } else {
+    answers = await mapConcurrent(refs, REFERENCE_BATCH_CONCURRENCY, resolveOne);
+  }
+
   let pinned: string | null = null;
   const sealed: SealedContinuationHit[] = [];
   let checkedSealedBytes = 0;
+  let sawSkipped = false;
   for (let i = 0; i < answers.length; i++) {
     const entry = answers[i];
-    if (entry === undefined || entry === null) return { ok: false, error: CONTINUATION_ERRORS.stateTooLarge(), unanswered: [] };
+    if (entry === undefined || entry.kind === "skipped") {
+      sawSkipped = true;
+      continue;
+    }
     const answer = entry.res;
     const ref = refs[i]!;
     if (answer.kind === "unavailable") return { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: answer.unanswered };
@@ -343,6 +392,7 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
     }
   }
   if (sealedOverflow) return { ok: false, error: CONTINUATION_ERRORS.stateTooLarge(), unanswered: [] };
+  if (sawSkipped) return { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: [] };
   return sealed.length === 0 ? { ok: true, pinned } : { ok: true, pinned, sealed };
 }
 
@@ -389,8 +439,11 @@ export async function bindReferences(o: BindOptions, refs: readonly BindReferenc
   // A deadline already spent (the gateway's request budget left none): nothing is asked, nothing bound.
   const timeoutMs = o.timing.timeoutMs;
   if (timeoutMs <= 0) return { bound: 0, failed: refs.length };
+  const clock = o.timing.clock ?? Date.now;
+  const deadline = clock() + timeoutMs;
   const results = await mapConcurrent(refs, REFERENCE_BATCH_CONCURRENCY, async (ref) => {
     try {
+      if (deadline - clock() <= 0) return false;
       const bucket = bucketOf(await referenceHash(ref), o.timing.buckets);
       const stateTtlMs = ref.stateTtlMs ?? o.stateTtlMs;
       const payload: BindInput = {
@@ -401,7 +454,11 @@ export async function bindReferences(o: BindOptions, refs: readonly BindReferenc
         ...(ref.sealed === undefined || ref.sealed === null ? {} : { sealed: ref.sealed }),
         ...(stateTtlMs === undefined ? {} : { stateTtlMs }),
       };
-      const answer = await within(o.locate({ workspace: o.workspace, region: o.region, bucket }).bind(payload), timeoutMs, o.timing.timers);
+      const address: ContinuationAddress = { workspace: o.workspace, region: o.region, bucket };
+      const answer = await retryOnceIfRetryable(
+        () => within(o.locate(address).bind(payload), Math.max(1, deadline - clock()), o.timing.timers),
+        () => deadline - clock(),
+      );
       return answer.ok;
     } catch {
       return false;
@@ -462,6 +519,7 @@ export async function bindReplyReferences(o: BindOptions & ReplyFacts & { readon
 export class StreamBinding {
   private readonly tap = new ResponseTap();
   private readonly bind: (reply: Json) => Promise<unknown>;
+  private readonly seen = new Set<string>();
 
   constructor(options: BindOptions | ((reply: Json) => Promise<unknown>)) {
     this.bind = typeof options === "function" ? options : (reply) => bindContinuation({ ...options, reply });
@@ -483,10 +541,26 @@ export class StreamBinding {
     return new StreamBinding(bind);
   }
 
+  /** Whether this binding already submitted a bind for `(kind, reference)` during streaming. */
+  hasBound(kind: ReferenceKind, reference: string): boolean {
+    return this.seen.has(`${kind}:${reference}`);
+  }
+
   /** Records the first `response` object `chunk` completes; resolves once it is bound (or the binding failed). */
   async observe(chunk: Uint8Array): Promise<void> {
     if (!this.tap.reading) return;
     const reply = this.tap.observe(chunk);
-    if (reply !== undefined) await this.bind(reply);
+    if (reply !== undefined) {
+      const result = await this.bind(reply);
+      const failed =
+        typeof result === "object" &&
+        result !== null &&
+        "failed" in result &&
+        typeof (result as { readonly failed?: unknown }).failed === "number" &&
+        (result as { readonly failed: number }).failed > 0;
+      if (!failed) {
+        for (const ref of replyReferences(reply)) this.seen.add(`${ref.kind}:${ref.reference}`);
+      }
+    }
   }
 }

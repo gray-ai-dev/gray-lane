@@ -137,7 +137,6 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
   // A Gemini body goes as it came: the rewrite policy declares no Gemini op, and the request is refused at admission
   // when Gray would have to write its cap (`geminiCapRequired`). Its model is in the URL, never in the body.
   if (endpoint && prepared.protocol === "gemini") return { ok: true, bytes: received, events: [], applied: [] };
-  const appends = relayId === null ? [] : await laneAppendsFor(run, relayId, prepared.protocol, o);
   const plan = planRewrites(decisions, route.record.upstreamModel, laneCodexRoute(run, route.record), laneStoreOffRoute(run, route.record));
   let expansion: ExpandZeroRetentionResult | null;
   try {
@@ -149,6 +148,8 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
     throw error;
   }
   const baseBytes = expansion?.changed ? expansion.expandedBytes : received;
+  const bodyTag = expansion?.changed ? expansion.expandedBodySha256 : "";
+  const appends = relayId === null ? [] : await laneAppendsFor(run, relayId, prepared.protocol, o, bodyTag);
   // F2 hooks-2: the key carries the route's upstream model too. Two models (a customer's fallback
   // list) or two endpoints of one relay (D13) with the same client cap and the same appends would
   // otherwise reuse the first route's composed bytes, so the vendor would be sent one model while

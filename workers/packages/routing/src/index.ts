@@ -20,7 +20,7 @@
  * Times and counts are `number` (milliseconds and counts stay far below 2^53; a checkpoint's u64 above that is held as
  * the nearest double); a quoted price is a `bigint` (u64).
  */
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { compareUtf8, isObject, asArray, asBool, asF64, asStr, asU64, get, item, toJsonString, type Json } from "@gray/json";
 import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import { recordParamsWithinBounds } from "./policy.ts";

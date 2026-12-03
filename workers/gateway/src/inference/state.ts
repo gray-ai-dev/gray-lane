@@ -33,6 +33,7 @@ import type { Forwarded, ResponseHash } from "../lane/hooks.ts";
 import type { StackEventsChain } from "@gray/attest";
 import type { RewriteDecisions } from "../lane/plan.ts";
 import type { ExpandZeroRetentionResult, SealedItemState, SealedResponseState } from "../lane/responses-continuation.ts";
+import type { EntryRouteClass } from "@gray/lane-wire";
 import type { LaneAttempt, LaneDeps, LanePolicyOutcome, LaneReceiptDraft } from "../lane/types.ts";
 import type { StackEventDigester } from "@gray/lane";
 import type { PeerHopBody } from "../lane/claude-code-user-id.ts";
@@ -343,6 +344,10 @@ export interface RoutingState {
   eligibleRoutes: number | null;
 /** The evidence of each refusal held, by its permit (`HeldRefusal::evidence`): it counts only once another operator served the request. */
   readonly heldEvidence: Map<string, AttemptEvidence>;
+/** Route class of the active candidate pool for aggregate entry refusal counters (`unrouted` before route selection). */
+  routeClass: EntryRouteClass;
+/** True when the active model's native candidate routes were all dropped due to `RELAY_VM_UNAVAILABLE`. */
+  peerSkippedAll: boolean;
 }
 
 /** Admission, the models listed, the candidates and the attempts: what the dispatcher and the retries decided. */
@@ -804,6 +809,8 @@ export function newRoutingState(): RoutingState {
     routingEvidence: null,
     eligibleRoutes: null,
     heldEvidence: new Map<string, AttemptEvidence>(),
+    routeClass: "unrouted",
+    peerSkippedAll: false,
   };
 }
 

@@ -1,5 +1,8 @@
 import { bytesToLowerHex, ed25519Sign, ed25519Verify, lowerHexBytes } from "@gray/attest";
+import { ENTRY_REFUSALS_PATH, LANE_WATCH_HEADER } from "./entry-refusals.ts";
 import { LANE_BRIDGE_KEY_ID_PATTERN, type BridgeSigner } from "./signing.ts";
+
+export { ENTRY_REFUSALS_PATH, LANE_WATCH_HEADER };
 
 /**
  * The marks the confidential entry and the API Worker put on a request one forwards to the other
@@ -39,10 +42,15 @@ export const VIA_ENTRY_HEADER = "x-gray-via-entry";
 
 export const ENTRY_FORWARD_DOMAIN = "gray-entry-forward/v1";
 export const API_FORWARD_DOMAIN = "gray-api-forward/v1";
+export const LANE_WATCH_DOMAIN = "gray-lane-watch/v1";
 
-export type ForwardMarkKind = "entry" | "api";
+export type ForwardMarkKind = "entry" | "api" | "watch";
 
-const DOMAINS: Readonly<Record<ForwardMarkKind, string>> = { entry: ENTRY_FORWARD_DOMAIN, api: API_FORWARD_DOMAIN };
+const DOMAINS: Readonly<Record<ForwardMarkKind, string>> = {
+  entry: ENTRY_FORWARD_DOMAIN,
+  api: API_FORWARD_DOMAIN,
+  watch: LANE_WATCH_DOMAIN,
+};
 
 /** How far a mark's time may be from the checking side's clock, either way. */
 export const FORWARD_MARK_MAX_SKEW_MS = 120_000;

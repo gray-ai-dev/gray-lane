@@ -1,6 +1,6 @@
 import { ApiError, shapeOf, type Origins } from "@gray/errors";
 import { newRequestId } from "@gray/ledger-keys";
-import { API_FORWARD_HEADER, checkForwardMark, forwardMarkKeys, type ForwardMarkProblem } from "@gray/lane-wire";
+import { API_FORWARD_HEADER, checkForwardMark, forwardMarkKeys, LANE_WATCH_HEADER, type ForwardMarkProblem } from "@gray/lane-wire";
 
 /**
  * A chat request the API Worker forwarded to the entry (docs/design/one-address.md, "API to entry"). The API Worker
@@ -65,4 +65,25 @@ export function verifiableViaApi(entryOrigin: string): ApiError {
   return new ApiError(400, "verifiable_routes_at_lane").withMessage(
     `The routing preference \`verifiable: true\` needs a connection that ends in Gray's confidential VM, and this request reached the VM through Gray's API. Send it to ${entryOrigin} directly.`,
   );
+}
+
+export type LaneWatchCheck =
+  | { readonly ok: true; readonly keyId: string }
+  | { readonly ok: false; readonly problem: ForwardMarkProblem | "missing_header" | "no_key" };
+
+/**
+ * Verifies a signed gray-lane-watch request (`x-gray-lane-watch`, domain `gray-lane-watch/v1`) against the entry's
+ * measured `LANE_API_FORWARD_PUBLIC_KEY`. Fails closed when no key is configured or the mark is missing/invalid.
+ */
+export async function verifyLaneWatchRequest(request: Request, keyValue: unknown, url: URL, nowMs: number): Promise<LaneWatchCheck> {
+  const mark = request.headers.get(LANE_WATCH_HEADER);
+  if (mark === null) return { ok: false, problem: "missing_header" };
+  const keys = acceptedKeys(keyValue);
+  if (keys.size === 0) return { ok: false, problem: "no_key" };
+  const checked = await checkForwardMark("watch", mark, {
+    keys,
+    nowMs,
+    target: { method: request.method, host: url.host, pathAndQuery: `${url.pathname}${url.search}` },
+  });
+  return checked.ok ? { ok: true, keyId: checked.keyId } : { ok: false, problem: checked.problem };
 }

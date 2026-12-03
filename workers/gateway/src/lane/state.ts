@@ -21,7 +21,17 @@ import {
 } from "@gray/relay-connector";
 import { ACME_NAMES_MAX } from "@gray/lane-wire";
 import { refusal, utf8Length, type Refusal, type RelayTemplate } from "@gray/lane";
-import { createPolicyStore, policyRunFuel, runPolicy, type PolicyRecord, type PolicyStore, type PolicyStoreOptions, type RelayPolicyBundle, type StoreRefusalCode } from "@gray/relay-policy";
+import {
+  DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES,
+  createPolicyStore,
+  policyRunFuel,
+  runPolicy,
+  type PolicyRecord,
+  type PolicyStore,
+  type PolicyStoreOptions,
+  type RelayPolicyBundle,
+  type StoreRefusalCode,
+} from "@gray/relay-policy";
 import type { Snapshot } from "@gray/snapshot";
 import { appendReserveTokens } from "./hooks.ts";
 import { remoteSchedulerFetch } from "./remote/scheduler.ts";
@@ -39,6 +49,7 @@ import { keepRequestAlive } from "./background.ts";
 import { bootDiskClient, LaneBootBox } from "./boot-intake.ts";
 import { LanePairCopy, pairDiskClient } from "./pair-copy.ts";
 import { laneStackService, type LaneStackOptions, type StackConfigService } from "./stack-service.ts";
+import { BridgeLiveness, EntryRefusalTracker } from "./observability.ts";
 import type { StoredPeerAttempt } from "./peer-model.ts";
 import type { LanePolicyRecord, LanePolicySource, LaneReceiptStore, LaneRelay, LaneRelayRegistry, LaneScheduler, LaneState, LaneTiming, StoredReceipt } from "./types.ts";
 
@@ -634,6 +645,10 @@ export interface LaneProcessState extends LaneState {
   readonly receiptsKey: LaneReceiptKey;
   /** The memory store with its persisted copy (`receipts` is the same object): the entry attaches the persister. */
   readonly persistingReceipts: PersistingReceiptStore;
+  /** Process-scoped tracker of the last successful `lane-bridge` RPC (for `/healthz` `bridge_last_ok_age_ms`). */
+  readonly bridgeLiveness: BridgeLiveness;
+  /** Pure aggregate pre-admission and in-entry refusal counters (zero per-customer data). */
+  readonly refusals: EntryRefusalTracker;
 }
 
 /** A boot's TLS identity: its one SPKI, the name it is scoped to, an entry replica's own name, and any extra attested names. */
@@ -758,9 +773,12 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
   };
   // P2e: with a vault, the KMS lease bounds the relay's accounts, not a bundle's end (`leaseGated`).
   const vaultSettings = options.vault !== undefined && options.stack !== undefined && options.kmsLease === true ? options.vault : null;
-  const credentials = new RelayCredentialStore({ intakeKey, keys: relayKeys, keysetDigest: keyset.digest, ...(vaultSettings === null ? {} : { leaseGated: true }) });
-  const policies = createLanePolicyStore();
   const now = options.now ?? (() => Date.now());
+  const bridgeLiveness = new BridgeLiveness(now);
+  const refusals = new EntryRefusalTracker();
+  const onBridgeOk = (at: number): void => bridgeLiveness.recordOk(at);
+  const credentials = new RelayCredentialStore({ intakeKey, keys: relayKeys, keysetDigest: keyset.digest, ...(vaultSettings === null ? {} : { leaseGated: true }) });
+  const policies = createLanePolicyStore({ now: () => BigInt(Math.floor(now() / 1000)) });
   const receipts = persistingReceiptStore(
     createReceiptStore({
       ...(options.receiptTtlMs === undefined ? {} : { ttlMs: options.receiptTtlMs }),
@@ -801,6 +819,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
         signingKey: bridgeSigner,
         ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
         now,
+        onOk: onBridgeOk,
         relayId,
         schedulerUrl: relay.schedulerUrl,
       }),
@@ -858,7 +877,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
   );
   // P2c-2: with a KMS lease, the stack services read the store through its gate (no account while it does not serve).
   const kmsLease = options.kmsLease === true ? new KmsLeaseGate(now) : null;
-  const bridgeOptions = { baseUrl: options.bridgeUrl, keyId: options.laneKeyId, signingKey: bridgeSigner, ...(options.fetch === undefined ? {} : { fetch: options.fetch }), now };
+  const bridgeOptions = { baseUrl: options.bridgeUrl, keyId: options.laneKeyId, signingKey: bridgeSigner, ...(options.fetch === undefined ? {} : { fetch: options.fetch }), now, onOk: onBridgeOk };
   let vault: LaneVault | null = null;
   let bootBox: LaneBootBox | null = null;
   let instanceRole: LaneInstanceRole | null = null;
@@ -938,6 +957,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
           credentials: gatedStackCredentials(credentials, kmsLease),
           kmsLease,
           ...(laneVault === null ? {} : { vault: () => laneVault.report() }),
+          refusals: () => refusals.snapshot(),
           onSnapshot: (snapshot) => {
             registry.refresh(snapshot);
           },
@@ -989,6 +1009,8 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     vault,
     bootBox,
     instanceRole,
+    bridgeLiveness,
+    refusals,
   };
 }
 
@@ -1024,25 +1046,54 @@ export interface LanePolicyStore extends Omit<PolicyStore, "accept"> {
   clearRelay(relayId: string): boolean;
 }
 
-/** The lane's policy store: one `createPolicyStore` per relay. */
+/** The lane's policy store: one `createPolicyStore` per relay, with a bounded per-boot version high-water map surviving `clearRelay` (TEE-06). */
 export function createLanePolicyStore(options: PolicyStoreOptions = {}): LanePolicyStore {
   const stores = new Map<string, PolicyStore>();
+  const highWater = new Map<string, bigint>();
+  const maxHighWaterEntries = options.maxHighWaterEntries ?? DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES;
+
+  function recordHighWater(relayId: string, version: bigint): void {
+    const prev = highWater.get(relayId);
+    const next = prev !== undefined && prev > version ? prev : version;
+    if (prev !== undefined) {
+      highWater.delete(relayId);
+    } else if (highWater.size >= maxHighWaterEntries) {
+      let evicted = false;
+      for (const key of highWater.keys()) {
+        if (!stores.has(key)) {
+          highWater.delete(key);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) {
+        const oldest = highWater.keys().next().value;
+        if (oldest !== undefined) highWater.delete(oldest);
+      }
+    }
+    highWater.set(relayId, next);
+  }
+
   return {
     async accept(bundle, relayPublicKey) {
       // Entry-5: register the store before the first await. Two concurrent first bundles for one relay
       // then share one store, so the second sees the first's version (`version_replay`/`version_
       // rollback`) instead of racing a fresh store that never saw it. A refused first bundle keeps the
-      // empty store — `get`/`relays` read a store with no record as absent (D7) — so a later accept
-      // still starts from no version.
+      // empty store — `get`/`relays` read a store with no record as absent (D7).
       let store = stores.get(bundle.relayId);
       if (store === undefined) {
-        store = createPolicyStore(options);
+        const floor = highWater.get(bundle.relayId);
+        store = createPolicyStore({
+          ...options,
+          ...(floor === undefined ? {} : { initialHighWater: new Map([[bundle.relayId, floor]]) }),
+        });
         stores.set(bundle.relayId, store);
       }
       const accepted = await store.accept(bundle, relayPublicKey);
       // Entry-6: a removal (or a replacement) during the await wins over the accept. Without this the
       // removed relay's module and templates would be stored after `clearRelay` ran.
       if (stores.get(bundle.relayId) !== store) return refusal("unknown_relay", "the relay left the registry while its bundle was being accepted");
+      if (accepted.ok) recordHighWater(bundle.relayId, accepted.record.policy.version);
       return accepted;
     },
     get(relayId) {
@@ -1056,6 +1107,8 @@ export function createLanePolicyStore(options: PolicyStoreOptions = {}): LanePol
       return holding;
     },
     clearRelay(relayId) {
+      const held = stores.get(relayId)?.get(relayId);
+      if (held !== undefined) recordHighWater(relayId, held.policy.version);
       return stores.delete(relayId);
     },
   };

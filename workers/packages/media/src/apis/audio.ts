@@ -384,10 +384,10 @@ export function transcriptionUsage(answer: Json, durationFallback: boolean): Met
   throw new UsageError("usage.type must be duration or tokens");
 }
 
-/** `billed_seconds`: `ceil(seconds)` as billed seconds, within a day. */
+/** `billed_seconds`: `ceil(seconds)` as billed seconds, positive and within a day. */
 function billedSeconds(seconds: Json): Metered {
   const s = typeof seconds === "number" ? seconds : typeof seconds === "bigint" ? Number(seconds) : undefined;
-  if (s === undefined || !Number.isFinite(s) || s < 0 || s > MAX_SECONDS) throw new UsageError("usage seconds must be a duration within a day");
+  if (s === undefined || !Number.isFinite(s) || s <= 0 || s > MAX_SECONDS) throw new UsageError("usage seconds must be a duration within a day");
   const units = BigInt(Math.ceil(s));
   return { counters: { ...ZERO_COUNTERS, units }, raw: { seconds: units }, unit: "seconds" };
 }

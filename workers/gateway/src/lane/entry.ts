@@ -16,10 +16,10 @@ import { CountTokensRun } from "../count-tokens.ts";
 import { entryStandardApi } from "./standard-api.ts";
 import { InferenceRun } from "../inference.ts";
 import "./policy-interpreter.ts";
-import { attestationFor } from "./attestation.ts";
+import { AttestationGuard, attestationFor } from "./attestation.ts";
 import { calibrateLaneStep, calibrationLogLine, LaneCalibrationError } from "./calibration.ts";
 import { bridgeFetch, egressBindingOf, endpointRouteDeps, laneBridgeKeySeed, laneGatewayDeps, laneIsolate, laneRegion, missingLaneBindings, type LaneEnv, type LaneIsolate } from "./deps.ts";
-import { acceptPolicyBundle, applyCredentialMessage, type CredentialIntake, policyRegistryDocument, readSignedLoginStart, readJsonBody, readPolicyBundle, refusalBody, INTAKE_MAX_BYTES, RELAY_CREDENTIALS_PATH, RELAY_POLICY_BUNDLE_PATH, RELAY_POLICY_PREFIX } from "./intake.ts";
+import { applyCredentialMessage, type CredentialIntake, intakePolicyBundle, policyRegistryDocument, readSignedLoginStart, readJsonBody, refusalBody, INTAKE_MAX_BYTES, RELAY_CREDENTIALS_PATH, RELAY_POLICY_BUNDLE_PATH, RELAY_POLICY_PREFIX } from "./intake.ts";
 import { StackOpsService, type StackOpsKeep } from "./stack-ops.ts";
 import { gatedStackCredentials, KMS_LEASE_BINDING, KMS_LEASE_PATH, KMS_LEASE_PUSH_MAX_BYTES, KMS_LEASE_REQUIRED, kmsLeasePushOf } from "./kms-lease.ts";
 import { ACI_API_VERSION, ACI_KEYSET_DIGEST_HEADER, ACI_VERSION_HEADER, aciHeaders, aciJson, LANE_ORIGIN_HEADER, RECEIPT_ID_HEADER, withAciHeaders, WORKLOAD_KEYSET_DIGEST_HEADER } from "./receipts.ts";
@@ -45,7 +45,7 @@ import { backendOf, isPeerRequest, peerRoute } from "./peer-routes.ts";
 import { serveReceipt } from "./receipt-route.ts";
 import { DEBUG_REQUESTS_PREFIX, debugCorsOrigin, debugGrantsOf, debugRequestIdOf, serveDebugGrant } from "./debug-route.ts";
 import { answerRelayDebug, stackDebugOf } from "./stack-debug.ts";
-import { apiArrival } from "./api-arrival.ts";
+import { apiArrival, verifyLaneWatchRequest } from "./api-arrival.ts";
 import { readLoginCallback, readLoginInput, RELAY_DEBUG_PATH, RELAY_LOGIN_KEY_HEADER, RELAY_LOGIN_PATH, RELAY_LOGIN_SESSION_PATTERN } from "@gray/relay-connector";
 import { LaneLoginSessions, MemoryLoginPins, UNKNOWN_SESSION, type LoginAnswer } from "./login-session.ts";
 import { BOOT_BOX_DELIVERY_PATH } from "@gray/relay-connector/boot-box";
@@ -53,6 +53,8 @@ import type { LaneRequestState } from "./deps.ts";
 import { BridgePeerVerifier, peerListKeys, type PeerVerifier } from "./peer.ts";
 import { PeerCall, PeerRegistry, peerTimingOf, stackRelayKeysOf } from "./peer-client.ts";
 import { PeerLink } from "./peer-link.ts";
+import { onceRefusalRecorder, type EntryRefusalRecorder } from "./observability.ts";
+import type { BridgeClientOptions } from "./remote/client.ts";
 import { isTunnelTicketPublicKey } from "./tunnel-ticket.ts";
 import { EntryLink } from "./entry-link.ts";
 import { BackgroundClient } from "./remote/background.ts";
@@ -61,7 +63,7 @@ import { platformTimers } from "../client.ts";
 import { EntryRoleClient, entryReadiness, LaneEntryRole, laneReplicaIndex } from "./entry-role.ts";
 import { EntryStackKeysCache, EntryStackKeysClient } from "./entry-stack-keys.ts";
 import type { EntryReplica } from "@gray/request-index";
-import { API_FORWARD_HEADER, isUnclassifiedKmsLeaseDenial, VIDEO_LEASE_MS } from "@gray/lane-wire";
+import { API_FORWARD_HEADER, ENTRY_REFUSALS_PATH, isUnclassifiedKmsLeaseDenial, VIDEO_LEASE_MS } from "@gray/lane-wire";
 import { apiForwardOf, forwardedPath, forwardToApi, SERVED_BY_HEADER, type ApiForward } from "./api-forward.ts";
 import type { LanePeers, LaneVideos } from "./types.ts";
 
@@ -723,6 +725,21 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
   return booted;
 }
 
+/** Single canonical `BridgeClientOptions` builder for this boot, wiring `now` and bridge liveness tracking. */
+function bridgeOptionsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig): BridgeClientOptions {
+  return {
+    baseUrl: state.bridgeUrl,
+    keyId: state.laneKeyId,
+    // Entry-1/D17: bridge calls are signed with the provisioned lane key, never the receipt key (the
+    // bridge verifies `LANE_BRIDGE_PUBLIC_KEYS`, fixed before the boot). `state.signer` stays the
+    // receipt and scheduler signer.
+    signingKey: state.bridgeSigner,
+    fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv),
+    now: state.now,
+    onOk: (at) => state.bridgeLiveness.recordOk(at),
+  };
+}
+
 /**
  * Reads one snapshot so the boot's relay registry knows the relays this deployment serves (design v2
  * section B). The intake routes call it before they look a relay up, so a relay that has been in the
@@ -732,14 +749,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
  */
 async function primeRegistry(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig): Promise<void> {
   const source = new RemoteSnapshotSource({
-    baseUrl: state.bridgeUrl,
-    keyId: state.laneKeyId,
-    // Entry-1/D17: bridge calls are signed with the provisioned lane key, never the receipt key (the
-    // bridge verifies `LANE_BRIDGE_PUBLIC_KEYS`, fixed before the boot). `state.signer` stays the
-    // receipt and scheduler signer.
-    signingKey: state.bridgeSigner,
-    fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv),
-    now: state.now,
+    ...bridgeOptionsOf(state, env, cfg),
     // The refresh is the same one the request path's snapshot read performs (§C.2): a relay the
     // snapshot no longer names is cleared from every store here, before the route looks it up.
     onSnapshot: (snapshot) => {
@@ -785,7 +795,7 @@ function receiptPersisterOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: G
     receiptPersisters.set(state, null);
     return null;
   }
-  const bridge = { baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv), now: state.now };
+  const bridge = bridgeOptionsOf(state, env, cfg);
   const boot = new BootAttestation({
     keysetDigest: state.keysetDigest,
     // The report the attestation route serves, under the nonce derived from the keyset: its exact JSON.
@@ -817,7 +827,7 @@ function receiptKeyCheck(request: Request, env: LaneGatewayEnv, cfg: GatewayConf
       cfg,
       env,
       state,
-      bridge: { baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv) },
+      bridge: bridgeOptionsOf(state, env, cfg),
       ...(peers === null ? {} : { peers }),
       entryReplica,
     };
@@ -903,7 +913,7 @@ function peersOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfi
   const egress = env.EGRESS;
   if (egress === undefined || typeof egress.fetch !== "function") return problem("LANE_PEERS needs the EGRESS binding");
   const toEgress = (input: string, init: RequestInit): Promise<Response> => egress.fetch(input, init);
-  const background = new BackgroundClient({ baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv), now: state.now });
+  const background = new BackgroundClient(bridgeOptionsOf(state, env, cfg));
   const registry = new PeerRegistry({
     egress: toEgress,
     verifier: new BridgePeerVerifier(background, keys, state.now, "stack"),
@@ -934,7 +944,7 @@ function endpointRoutesOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gat
     endpointRouteTables.set(state, null);
     return null;
   }
-  const keys = remoteEndpointCredentials({ baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv), now: state.now });
+  const keys = remoteEndpointCredentials(bridgeOptionsOf(state, env, cfg));
   const routes = new EntryEndpointRoutes({
     egress: (input, init) => egress.fetch(input, init),
     credential: (endpointId, generation, timeoutMs) => keys.credential(endpointId, generation, timeoutMs),
@@ -965,7 +975,7 @@ function entryVideosOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gatewa
     endpointRoutesOf(state, env, cfg) === null
       ? null
       : {
-          videos: { store: remoteVideoStore({ baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv), now: state.now }), replica: replicaIndex ?? 1 },
+          videos: { store: remoteVideoStore(bridgeOptionsOf(state, env, cfg)), replica: replicaIndex ?? 1 },
           polls: new VideoJobPolls(),
         };
   entryVideos.set(state, made);
@@ -999,7 +1009,7 @@ function entryRoleOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayC
       : new LaneEntryRole({
           index,
           origin: state.laneOrigin,
-          source: new EntryRoleClient({ baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv), now: state.now }),
+          source: new EntryRoleClient(bridgeOptionsOf(state, env, cfg)),
           now: state.now,
           pollMs: cfg.laneEntryRolePollMs,
           // ER9 as revised: at a stop, the stack VMs' channel sessions (the WebSockets workerd's SIGTERM drain waits for).
@@ -1057,13 +1067,7 @@ function entryStackKeysOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gat
   let cache = entryStackKeys.get(state);
   if (cache === undefined) {
     cache = new EntryStackKeysCache({
-      source: new EntryStackKeysClient({
-        baseUrl: state.bridgeUrl,
-        keyId: state.laneKeyId,
-        signingKey: state.bridgeSigner,
-        fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv),
-        now: state.now,
-      }),
+      source: new EntryStackKeysClient(bridgeOptionsOf(state, env, cfg)),
       now: state.now,
       log: (line) => console.log(JSON.stringify(line)),
     });
@@ -1215,7 +1219,7 @@ const warmers = new WeakMap<LaneProcessState, LaneRouteWarmer>();
 function warmerOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig): LaneRouteWarmer {
   let warmer = warmers.get(state);
   if (warmer === undefined) {
-    const bridge = { baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv) };
+    const bridge = bridgeOptionsOf(state, env, cfg);
     warmer = new LaneRouteWarmer({
       warm: (identity, timeoutMs) => new RemoteEndpointShard(bridge, identity.endpointId, identity.region, identity.index).warm(timeoutMs),
       clock: Date.now,
@@ -1244,55 +1248,92 @@ function warmerOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
  * After it, these fetches ask for the ranking at most once per RANKING_AHEAD_MS (`SnapshotCache.rankAhead`; no timer of
  * its own), so an entry the load balancer probes and no customer reaches keeps a base the next request can use.
  */
-function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig, ctx: ExecutionContext, readyRelay?: string, peers: EntryPeers | null = null, videos: EntryVideos | null = null): void {
+/**
+ * When `/healthz` observes `bridge_last_ok_age_ms` at or above this threshold (50 s), it awaits the already-scheduled
+ * `warmLane` bridge snapshot check for up to `HEALTH_BRIDGE_WAIT_MS` before serializing `bridge_last_ok_age_ms`.
+ * LB-probed entries (10 s probes, age <= ~25 s) never wait; an idle entry probed only by a 60 s cron survives a
+ * 30 s late tick (90 s gap) cleanly without false stale alerts, while a dead or hung bridge still answers 200 within
+ * `HEALTH_BRIDGE_WAIT_MS` and crosses 90 s / 120 s on time.
+ */
+const HEALTH_BRIDGE_REFRESH_WAIT_MS = 50_000;
+const HEALTH_BRIDGE_WAIT_MS = 1_500;
+
+function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig, ctx: ExecutionContext, readyRelay?: string, peers: EntryPeers | null = null, videos: EntryVideos | null = null): Promise<void> {
   const warmer = warmerOf(state, env, cfg);
   const endpointRoutes = endpointRoutesOf(state, env, cfg);
-  const bridge = { baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv) };
+  const bridge = bridgeOptionsOf(state, env, cfg);
+  let signalBridgeProbe!: (probe: Promise<unknown> | null) => void;
+  const bridgeProbeReady = new Promise<unknown>((resolve) => {
+    signalBridgeProbe = resolve;
+  });
   const work = (async () => {
-    const source = new RemoteSnapshotSource({
-      ...bridge,
-      now: state.now,
-      ranking: true,
-      onSnapshot: (snapshot) => {
-        state.registry.refresh(snapshot);
-        endpointRoutes?.sync(snapshot.version, endpointRowsOfSnapshot(snapshot));
-      },
-    });
-    const timing = snapshotTiming(cfg, { lane: true });
-    let snapshot = readyRelay === undefined ? snapshots.peek(timing, Date.now()) : null;
-    // M15: a route about to lapse is renewed now, on this fetch (a relay's poll, a health probe), not by the next
-    // customer request waiting for a check (staging 2026-10-30: 2.1 s after 190 s idle).
-    if (snapshot !== null) snapshots.ahead(source, timing, Date.now(), (p) => ctx.waitUntil(p));
-    // The ranking base kept current behind the same fetches (a probe every 10 s, production Z16), when `ahead` did not
-    // start a check that brings it.
-    if (snapshot !== null) snapshots.rankAhead(source, timing, Date.now(), (p) => ctx.waitUntil(p));
-    if (snapshot === null) {
-      const read = await snapshots.read(source, timing, Date.now(), (p) => ctx.waitUntil(p));
-      if (!read.ok) return;
-      snapshot = read.snapshot;
+    let probeSignalled = false;
+    const finishProbeSignal = (probe: Promise<unknown> | null): void => {
+      if (probeSignalled) return;
+      probeSignalled = true;
+      signalBridgeProbe(probe);
+    };
+    try {
+      const source = new RemoteSnapshotSource({
+        ...bridge,
+        now: state.now,
+        ranking: true,
+        onSnapshot: (snapshot) => {
+          state.registry.refresh(snapshot);
+          endpointRoutes?.sync(snapshot.version, endpointRowsOfSnapshot(snapshot));
+        },
+      });
+      const timing = snapshotTiming(cfg, { lane: true });
+      let bridgeProbe: Promise<unknown> | null = null;
+      const track = (p: Promise<unknown>): void => {
+        ctx.waitUntil(p);
+        bridgeProbe ??= p;
+      };
+      let snapshot = readyRelay === undefined ? snapshots.peek(timing, state.now()) : null;
+      // M15: a route about to lapse is renewed now, on this fetch (a relay's poll, a health probe), not by the next
+      // customer request waiting for a check (staging 2026-10-30: 2.1 s after 190 s idle).
+      if (snapshot !== null) snapshots.ahead(source, timing, state.now(), track);
+      // The ranking base kept current behind the same fetches (a probe every 10 s, production Z16), when `ahead` did not
+      // start a check that brings it.
+      if (snapshot !== null) snapshots.rankAhead(source, timing, state.now(), track);
+      if (snapshot === null) {
+        const readPromise = snapshots.read(source, timing, state.now(), track);
+        finishProbeSignal(readPromise);
+        const read = await readPromise;
+        if (!read.ok) return;
+        snapshot = read.snapshot;
+      } else {
+        finishProbeSignal(bridgeProbe);
+      }
+      // The entry's endpoint routes (lane-provider-routes.md section 5): the table of this copy (a boot that found the copy
+      // in the cache has seen no snapshot arrive), egress's table pushed and the keys prefetched when due.
+      endpointRoutes?.sync(snapshot.version, endpointRowsOfView(snapshot));
+      const endpointWork = endpointRoutes === null ? Promise.resolve() : endpointRoutes.maintain();
+      const relays = new Set(state.registry.relays.map((relay) => relay.relayId));
+      if (state.stack !== null) relays.add(state.stack.relayId);
+      // An entry (LANE_PEERS) routes every stack route too: their shards are warmed, and their stack VMs attested, pinned
+      // and helloed, at the boot and as the snapshot changes (docs/confidential-lane-stack-routing.md section 5, row 1).
+      const peerWork = peers === null ? Promise.resolve() : peerWarm(state, peers, snapshot, cfg, readyRelay === undefined);
+      if (peers !== null) for (const route of snapshot.routes) if (route.auth === "lane_relay" && route.lane?.mode === "stack") relays.add(route.lane.relayId);
+      // An entry warms its endpoint routes' shards too.
+      const routes = laneRoutesOf(snapshot, relays, endpointRoutes !== null);
+      const force = readyRelay === undefined ? new Set<string>() : new Set(laneRoutesOf(snapshot, new Set([readyRelay])));
+      // The entry's video jobs (docs/design/standard-media-at-entry.md section 2.7): the entry has no timer of its own, so
+      // the jobs whose poll is due are leased and polled behind this fetch, whatever it is (a readiness probe included).
+      const videoIo = videos === null || endpointRoutes === null ? null : videoJobIo({ cfg, clock: state.now, accounts: remoteShardLocator({ ...bridge, now: state.now }, cfg.laneBridgeAnswerMarginMs) }, { videos: videos.videos, ...endpointRouteDeps(endpointRoutes) });
+      const videoWork = videos === null || videoIo === null ? Promise.resolve(null) : videos.polls.run(videoIo, snapshot, VIDEO_LEASE_MS);
+      await Promise.all([warmer.run(routes, force), peerWork, endpointWork, videoWork]);
+    } finally {
+      finishProbeSignal(null);
     }
-    // The entry's endpoint routes (lane-provider-routes.md section 5): the table of this copy (a boot that found the copy
-    // in the cache has seen no snapshot arrive), egress's table pushed and the keys prefetched when due.
-    endpointRoutes?.sync(snapshot.version, endpointRowsOfView(snapshot));
-    const endpointWork = endpointRoutes === null ? Promise.resolve() : endpointRoutes.maintain();
-    const relays = new Set(state.registry.relays.map((relay) => relay.relayId));
-    if (state.stack !== null) relays.add(state.stack.relayId);
-    // An entry (LANE_PEERS) routes every stack route too: their shards are warmed, and their stack VMs attested, pinned
-    // and helloed, at the boot and as the snapshot changes (docs/confidential-lane-stack-routing.md section 5, row 1).
-    const peerWork = peers === null ? Promise.resolve() : peerWarm(state, peers, snapshot, cfg, readyRelay === undefined);
-    if (peers !== null) for (const route of snapshot.routes) if (route.auth === "lane_relay" && route.lane?.mode === "stack") relays.add(route.lane.relayId);
-    // An entry warms its endpoint routes' shards too.
-    const routes = laneRoutesOf(snapshot, relays, endpointRoutes !== null);
-    const force = readyRelay === undefined ? new Set<string>() : new Set(laneRoutesOf(snapshot, new Set([readyRelay])));
-    // The entry's video jobs (docs/design/standard-media-at-entry.md section 2.7): the entry has no timer of its own, so
-    // the jobs whose poll is due are leased and polled behind this fetch, whatever it is (a readiness probe included).
-    const videoIo = videos === null || endpointRoutes === null ? null : videoJobIo({ cfg, clock: state.now, accounts: remoteShardLocator({ ...bridge, now: state.now }, cfg.laneBridgeAnswerMarginMs) }, { videos: videos.videos, ...endpointRouteDeps(endpointRoutes) });
-    const videoWork = videos === null || videoIo === null ? Promise.resolve(null) : videos.polls.run(videoIo, snapshot, VIDEO_LEASE_MS);
-    await Promise.all([warmer.run(routes, force), peerWork, endpointWork, videoWork]);
   })().catch((thrown: unknown) => {
     console.warn(JSON.stringify({ level: "warn", event: "lane_route_warm_failed", code: thrown instanceof Error ? thrown.name : "error" }));
   });
   ctx.waitUntil(work);
+  return bridgeProbeReady.then(
+    () => undefined,
+    () => undefined,
+  );
 }
 
 function endpointRoutesField(routes: EntryEndpointRoutes | null): { readonly endpointRoutes?: EntryEndpointRoutes } {
@@ -1427,7 +1468,7 @@ async function serveLane(request: Request, env: LaneGatewayEnv, ctx: ExecutionCo
   const peers = missing.length === 0 ? peersOf(state, env, cfg, identity) : null;
   const videos = missing.length === 0 ? entryVideosOf(state, env, cfg, replicaIndex) : null;
   // M13: whatever this fetch is, the lane's routes are warmed behind it when due (the first one also primes the snapshot).
-  if (missing.length === 0) warmLane(state, env, cfg, ctx, undefined, peers, videos);
+  const warmBridge = missing.length === 0 ? warmLane(state, env, cfg, ctx, undefined, peers, videos) : null;
   // ER7: an affinity key whose GetKey failed at boot is derived again behind requests when its retry is due.
   if (state.affinity.source === "boot") ctx.waitUntil(state.affinity.tick());
   if (state.continuation.source === "boot") ctx.waitUntil(state.continuation.tick());
@@ -1454,15 +1495,16 @@ async function serveLane(request: Request, env: LaneGatewayEnv, ctx: ExecutionCo
   // work it leaves behind settled: the handler's run and its `ctx.waitUntil` (its record, receipt and the relay's
   // outcome report, which frees the pick's lease), which workerd's SIGTERM drain does not wait for (`entry-role.ts`).
   const probe = declaredPath(url.pathname)?.path ?? url.pathname;
-  const end = replica === null || probe === HEALTH_PATH || probe === READY_PATH ? null : replica.begin(request.signal);
+  const end = replica === null || probe === HEALTH_PATH || probe === READY_PATH || probe === ENTRY_REFUSALS_PATH ? null : replica.begin(request.signal);
+  const reqRefusals = onceRefusalRecorder(state.refusals);
   let answer: Response;
   try {
     if (missing.length > 0) {
-      answer = misconfigured(request, url, state, missing);
+      answer = misconfigured(request, url, state, missing, reqRefusals);
     } else {
       // The replica index as the boot validated it, 1 to 16 (`laneReplicaIndex`): the rows' node (0110).
       const work = persistingContext(ctx, persister);
-      const routed = route(request, env, cfg, state, identity, url, end === null ? work : heldContext(work, end.hold), origin, peers, replica, api.forward, videos, replicaIndex);
+      const routed = route(request, env, cfg, state, identity, url, end === null ? work : heldContext(work, end.hold), origin, peers, replica, api.forward, videos, replicaIndex, reqRefusals, warmBridge);
       end?.hold(routed);
       answer = await routed;
       // The request stays counted until the receipt its answer names is persisted (or counted lost): a planned stop's
@@ -1472,6 +1514,7 @@ async function serveLane(request: Request, env: LaneGatewayEnv, ctx: ExecutionCo
     }
   } catch (thrown) {
     end?.();
+    reqRefusals.record("entry_unavailable", "unrouted");
     throw thrown;
   }
   // docs/design/entry-replicas.md ER6: an entry replica names its own origin wherever it names its keyset digest.
@@ -1511,7 +1554,7 @@ function bootFailure(thrown: unknown): Response {
  * a variable: the operator reads the log line, the client only learns that this deployment cannot
  * serve. The keyset exists (the boot built it), so every answer carries the ACI headers.
  */
-function misconfigured(request: Request, url: URL, state: LaneProcessState, missing: readonly string[]): Response {
+function misconfigured(request: Request, url: URL, state: LaneProcessState, missing: readonly string[], refusals: EntryRefusalRecorder): Response {
   if (!misconfigurationLogged) {
     misconfigurationLogged = true;
     // The binding names, never a value; one line per isolate, not one per request.
@@ -1519,7 +1562,8 @@ function misconfigured(request: Request, url: URL, state: LaneProcessState, miss
   }
   const declared = declaredPath(url.pathname);
   const path = declared?.path ?? url.pathname;
-  if ((path === HEALTH_PATH || path === READY_PATH) && request.method === "GET") return aciJson(503, { status: "not_ready" }, state.keysetDigest);
+  if ((path === HEALTH_PATH || path === READY_PATH || path === ENTRY_REFUSALS_PATH) && request.method === "GET") return aciJson(503, { status: "not_ready" }, state.keysetDigest);
+  refusals.record("entry_unavailable", "unrouted");
   return aciJson(503, { status: "lane_misconfigured" }, state.keysetDigest);
 }
 
@@ -1538,14 +1582,17 @@ async function route(
   videos: EntryVideos | null = null,
   // The replica index the boot validated: required, so a caller that forgets it fails the type check.
   entryReplica: EntryReplica | null,
+  refusals: EntryRefusalRecorder,
+  warmBridge: Promise<void> | null,
 ): Promise<Response> {
   const preflighted = preflight(request, origin);
   if (preflighted !== null) return preflighted;
   const declared = declaredPath(url.pathname);
   const path = declared?.path ?? url.pathname;
   if (!isPublicPath(path) && path !== HEALTH_PATH && path !== READY_PATH) return unmatched(request, cfg, url, path);
-  if (path === HEALTH_PATH) return health(request, url, identity, state, warmerOf(state, env, cfg), peers, replica);
+  if (path === HEALTH_PATH) return health(request, url, identity, state, warmerOf(state, env, cfg), peers, replica, warmBridge);
   if (path === READY_PATH) return readiness(request, cfg, state, warmerOf(state, env, cfg), peers, replica);
+  if (path === ENTRY_REFUSALS_PATH) return entryRefusalsRoute(request, env, url, state);
   if (path === ATTESTATION_PATH) return attestation(request, env, url, state, identity);
   if (path.startsWith(RECEIPTS_PATH)) {
     const persisted = receiptPersisters.get(state) ?? null;
@@ -1606,19 +1653,23 @@ async function route(
   // docs/design/one-address.md: a chat or count_tokens request the API Worker forwarded is marked; the mark is checked
   // and taken off (`api-arrival.ts`), an invalid one refused, and a request without one served as before.
   const arrival = served === null && counted === null && standard === null && videoJob === null ? null : await apiArrival(request, env["LANE_API_FORWARD_PUBLIC_KEY"], url, path, state.now(), originsOf(cfg, url));
-  if (arrival?.kind === "refused") return arrival.response;
+  if (arrival?.kind === "refused") {
+    refusals.record("invalid_request", "unrouted");
+    return arrival.response;
+  }
   if (arrival?.kind === "gray_api") request = arrival.request;
   // The generation and token-counting paths: the same runs the main lane runs, with the lane's dependencies.
   const lane: LaneRequestState = {
     cfg,
     env,
     state,
-    bridge: { baseUrl: state.bridgeUrl, keyId: state.laneKeyId, signingKey: state.bridgeSigner, fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv) },
+    bridge: bridgeOptionsOf(state, env, cfg),
     ...(peers === null ? {} : { peers }),
     ...endpointRoutesField(endpointRoutes),
     ...(videos === null ? {} : { videos: videos.videos }),
     ...(arrival?.kind === "gray_api" ? { arrival: "gray_api" as const } : {}),
     entryReplica,
+    refusals,
   };
   const deps = laneGatewayDeps(request, env, lane, laneIsolateOnce(), egressBindingOf(env));
   if (listing !== null) {
@@ -1698,8 +1749,44 @@ function sessionsSummary(state: LaneProcessState): Record<string, unknown> {
   return {};
 }
 
-function health(request: Request, url: URL, identity: LaneIdentity, state: LaneProcessState, warmer: LaneRouteWarmer, peers: EntryPeers | null, replica: LaneEntryRole | null): Response {
+/**
+ * `GET /v1/aci/entry-refusals`: signed read of this entry's aggregate `(reason, route_class)` refusal breakdown for
+ * gray-lane-watch (authenticated with `x-gray-lane-watch`, domain `gray-lane-watch/v1`, verified against the entry's
+ * measured `LANE_API_FORWARD_PUBLIC_KEY`). Public `/healthz` exposes only `refusals: { total }`.
+ */
+async function entryRefusalsRoute(request: Request, env: LaneGatewayEnv, url: URL, state: LaneProcessState): Promise<Response> {
   if (request.method !== "GET") return methodNotAllowed(state.keysetDigest, "GET");
+  const checked = await verifyLaneWatchRequest(request, env["LANE_API_FORWARD_PUBLIC_KEY"], url, state.now());
+  if (!checked.ok) {
+    return aciJson(403, { error: { code: "unauthorized", message: "a valid lane-watch signature is required" } }, state.keysetDigest);
+  }
+  return aciJson(200, { boot_ms: state.bridgeLiveness.bootedAtMs, refusals: state.refusals.snapshot() }, state.keysetDigest, { "cache-control": "no-store" });
+}
+
+async function health(
+  request: Request,
+  url: URL,
+  identity: LaneIdentity,
+  state: LaneProcessState,
+  warmer: LaneRouteWarmer,
+  peers: EntryPeers | null,
+  replica: LaneEntryRole | null,
+  warmBridge: Promise<void> | null,
+): Promise<Response> {
+  if (request.method !== "GET") return methodNotAllowed(state.keysetDigest, "GET");
+  if (warmBridge !== null && state.bridgeLiveness.lastOkAgeMs() >= HEALTH_BRIDGE_REFRESH_WAIT_MS) {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        warmBridge,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, HEALTH_BRIDGE_WAIT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
   const warm = warmer.status();
   const relayId = url.searchParams.get("relay");
   const relay =
@@ -1724,6 +1811,9 @@ function health(request: Request, url: URL, identity: LaneIdentity, state: LaneP
       routes: warm.routes,
       routes_warm: warm.warm,
       ranking_fed: snapshots.fed(state.now()),
+      bridge_last_ok_age_ms: state.bridgeLiveness.lastOkAgeMs(),
+      // Public /healthz carries only the aggregate total; the (reason, route_class) breakdown requires GET /v1/aci/entry-refusals.
+      refusals: { total: state.refusals.total },
       ...(relay === null ? {} : { relay }),
       ...(peers === null ? {} : { peers: peers.registry.summary() }),
       // The outbound-only channel (docs/design/relay-outbound-only.md): counts only, the route is public.
@@ -1788,12 +1878,32 @@ function readiness(request: Request, cfg: GatewayConfig, state: LaneProcessState
   );
 }
 
+const attestationGuards = new WeakMap<LaneProcessState, AttestationGuard>();
+
+function attestationGuardOf(state: LaneProcessState): AttestationGuard {
+  let guard = attestationGuards.get(state);
+  if (guard === undefined) {
+    guard = new AttestationGuard();
+    attestationGuards.set(state, guard);
+  }
+  return guard;
+}
+
 /** `GET /v1/aci/attestation?nonce=` (ACI §4, M0's route). */
 async function attestation(request: Request, env: LaneGatewayEnv, url: URL, state: LaneProcessState, identity: LaneIdentity): Promise<Response> {
   if (request.method !== "GET") return methodNotAllowed(state.keysetDigest, "GET");
   const nonce = url.searchParams.get("nonce");
   if (nonce === null) return aciJson(400, { error: "NONCE_REQUIRED" }, state.keysetDigest);
   if (!isValidNonce(nonce)) return aciJson(400, { error: "INVALID_NONCE" }, state.keysetDigest);
+  const slot = attestationGuardOf(state).acquire(request.headers, state.now());
+  if (!slot.ok) {
+    return aciJson(
+      429,
+      { error: slot.reason === "saturated" ? "ATTESTATION_BUSY" : "RATE_LIMITED" },
+      state.keysetDigest,
+      { "retry-after": String(slot.retryAfterSeconds) },
+    );
+  }
   let answer;
   try {
     answer = await attestationFor(state.keyset, { teeType: identity.teeType, provenance: identity.provenance }, nonce, quoter(env, identity));
@@ -1803,6 +1913,8 @@ async function attestation(request: Request, env: LaneGatewayEnv, url: URL, stat
     const message = thrown instanceof Error ? thrown.message : String(thrown);
     console.error(`lane quote failed: ${message.slice(0, 300)}`);
     return aciJson(502, { error: "QUOTE_UNAVAILABLE" }, state.keysetDigest);
+  } finally {
+    slot.release();
   }
   const headers = new Headers(aciHeaders(state.keysetDigest));
   headers.set("content-type", "application/json; charset=utf-8");
@@ -2156,9 +2268,7 @@ async function policyBundle(request: Request, env: LaneGatewayEnv, cfg: GatewayC
   await primeRegistry(state, env, cfg);
   const body = await readIntakeBody(request, cfg, state);
   if (!body.ok) return body.response;
-  const read = readPolicyBundle(body.value);
-  if (!read.ok) return aciJson(read.refusal.status, { error: { code: read.refusal.code, message: read.refusal.detail } }, state.keysetDigest);
-  const accepted = await acceptPolicyBundle(state, read.bundle);
+  const accepted = await intakePolicyBundle(state, body.value);
   if (!accepted.ok) return aciJson(accepted.refusal.status, { error: { code: accepted.refusal.code, message: accepted.refusal.detail } }, state.keysetDigest);
   return aciJson(200, { version: accepted.version, module_sha256: accepted.moduleSha256 }, state.keysetDigest);
 }

@@ -1,4 +1,4 @@
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToLowerHex, lowerHexBytes, utf8Bytes } from "./digest.ts";
 
 /**
