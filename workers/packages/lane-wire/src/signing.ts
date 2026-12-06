@@ -74,6 +74,13 @@ export const LANE_BRIDGE_HEADER = Object.freeze({
 } as const);
 
 /**
+ * Header an entry sets on `endpoint.acquire`, `endpoint.release`, and `endpoint.note` (`"1"`) when the
+ * dispatcher checked and admitted the request against a non-empty `accepted_clients` allowlist on that
+ * route (B2). Covered by the Ed25519 bridge signature at API version 3+; omitted on unrestricted routes
+ * and pre-filter entries (preserving byte-identical signatures when absent).
+ */
+export const ENDPOINT_CLIENT_ADMITTED_HEADER = "x-gray-endpoint-client-admitted";
+/**
  * Header an entry sets on `endpoint.acquire`, `endpoint.reserve_retry`, `endpoint.release`, and `endpoint.note`
  * (`"stream"` or `"buffered"`) to tell the bridge the request's mode for per-mode `decline-rest` without adding
  * new fields to the strict JSON request bodies. Covered by the Ed25519 bridge signature at API version 3+.
@@ -94,6 +101,7 @@ export const ENDPOINT_DECLINE_PACING_HEADER = "x-gray-endpoint-decline-pacing";
  * invalidates the Ed25519 signature.
  */
 export const LANE_BRIDGE_SIGNED_EXTRA_HEADERS = [
+  ENDPOINT_CLIENT_ADMITTED_HEADER,
   ENDPOINT_DECLINE_PACING_HEADER,
   ENDPOINT_MODE_HEADER,
 ] as const;

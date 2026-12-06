@@ -102,7 +102,7 @@ import { createServer as createHttpServer, request as httpRequest } from "node:h
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import { isIPv4 } from "node:net";
 import { createInterface } from "node:readline";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { uptime as osUptime } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -172,6 +172,28 @@ export const GIVE_UP_WINDOW_MS = 30 * 60_000;
  * and a second run (compose.stack.yaml).
  */
 export const ISSUE_FAILURE_HOLD_MS = 5 * 60_000;
+/** Defect #9: supervisor liveness socket name on the lane-only tmpfs (/run/lane/liveness.sock). */
+export const LIVENESS_SOCKET_NAME = "liveness.sock";
+/**
+ * Defect #9: supervisor liveness watchdog defaults.
+ *
+ * The watchdog probes `GET /livez` on the local plain-HTTP Unix socket (`liveness` entrypoint on the
+ * same `lane` V8 isolate; answers immediately before `boot()` with zero I/O). The default per-step
+ * policy CPU cap in `deploy/tee/compose.yaml` is `LANE_POLICY_STEP_MS: "1500"` (1.5 s); 60 s
+ * continuous unresponsiveness leaves 40x margin over a single policy step while recovering a wedged
+ * isolate in ~1 minute instead of stalling indefinitely.
+ */
+export const WORKERD_LIVENESS_INTERVAL_MS = 10_000;
+export const WORKERD_LIVENESS_TIMEOUT_MS = 5_000;
+export const WORKERD_LIVENESS_UNRESPONSIVE_MS = 60_000;
+export const WORKERD_LIVENESS_KILL_GRACE_MS = 2_000;
+/** External SIGTERM/SIGINT escalation to SIGKILL if a wedged workerd ignores SIGTERM. */
+export const WORKERD_STOP_KILL_GRACE_MS = 8_000;
+/** Internal stdout progress marker consumed by `passWorkerdOutput` (never forwarded to container logs). */
+export const LANE_PROGRESS_LINE_PREFIX = "__lane_progress__ ";
+const LANE_PROGRESS_LINE_PATTERN = /^__lane_progress__ \d+$/;
+/** Minimum remaining validity on this boot's ACME certificate to reuse it in-place across give-up restarts (D133). */
+export const CERT_REUSE_MIN_REMAINING_MS = 24 * 60 * 60 * 1_000;
 
 /** A boot failure: the CLI wrapper prints `lane: <message>` and exits 1 (tests run this in-process). */
 class LaneError extends Error {}
@@ -898,6 +920,28 @@ export function kmsLeaseFragments(lease, socketPath) {
 }
 
 /**
+ * Defect #9: the supervisor's local plain-HTTP liveness listener on the lane container's own tmpfs
+ * (`unix:/run/lane/liveness.sock`), bound to the Worker's `liveness` entrypoint (`GET /livez`).
+ * Empty for null/empty so host e2e harnesses that render `config.capnp` without the supervisor do
+ * not create an unused socket.
+ */
+export function livenessFragments(socketPath) {
+  if (socketPath === null || socketPath === undefined || socketPath === "") return { LIVENESS_SOCKETS: "" };
+  if (!socketPath.startsWith("/") || !SAFE.test(socketPath)) fail("the liveness socket is an absolute path a workerd config string can carry");
+  const sockets = [
+    ",",
+    "    # Defect #9: supervisor liveness socket on the lane container's own tmpfs (plain HTTP, no TLS",
+    "    # chain, unreachable from any network), bound to the `liveness` entrypoint (GET /livez).",
+    '    ( name = "liveness",',
+    `      address = "unix:${socketPath}",`,
+    "      http = (),",
+    '      service = ( name = "lane", entrypoint = "liveness" )',
+    "    )",
+  ];
+  return { LIVENESS_SOCKETS: sockets.join("\n") };
+}
+
+/**
  * P2e: the template fragments of the relay's vault for a lease app (the vault exists exactly when the lease does): the
  * external service on the supervisor's vault-disk socket (vault-disk.mjs `startVaultDisk`) and the Worker's binding to
  * it. Both are empty for null, and each placeholder sits where the template had an empty line or a line's start, so a
@@ -960,27 +1004,300 @@ export function withoutAddresses(line) {
 }
 
 /** How long the entrypoint waits, once workerd has exited for good, for its last output before it exits itself. */
-const WORKERD_CLOSE_WAIT_MS = 2_000;
+export const WORKERD_CLOSE_WAIT_MS = 2_000;
+
+/** Defect #9: interval at which `passWorkerdOutput` emits a `lane_log_dropped` summary while dropping. */
+export const WORKERD_LOG_DROP_REPORT_MS = 10_000;
 
 /** How the entrypoint starts workerd: stdin as its own, stdout and stderr through `passWorkerdOutput`. */
 export const WORKERD_STDIO = Object.freeze(["inherit", "pipe", "pipe"]);
 
+const KNOWN_LOG_LEVELS = new Set(["debug", "info", "warn", "error", "alert"]);
+
 /**
- * workerd's stdout and stderr, line by line, on to `stdout` and `stderr` without addresses (`withoutAddresses`). A
- * child without the streams (a test's fake) passes nothing. A destination that cannot take more pauses the reading, so
- * workerd waits as it waited on the inherited descriptors before.
+ * Extract a structured log line's canonical level bucket (`debug`, `info`, `warn`, `error`, `alert`),
+ * or `other` for plain-text workerd/kj lines or unrecognized JSON shapes. Never throws.
  */
-export function passWorkerdOutput(child, { stdout = process.stdout, stderr = process.stderr } = {}) {
-  for (const [input, output] of [[child.stdout, stdout], [child.stderr, stderr]]) {
+function classifyLogLevel(line) {
+  if (line.length === 0 || line.charCodeAt(0) !== 0x7b /* '{' */) return "other";
+  try {
+    const parsed = JSON.parse(line);
+    if (parsed !== null && typeof parsed === "object" && typeof parsed.level === "string") {
+      const level = parsed.level.toLowerCase();
+      if (KNOWN_LOG_LEVELS.has(level)) return level;
+    }
+  } catch {
+    // Plain-text or truncated line.
+  }
+  return "other";
+}
+
+/**
+ * Defect #9: forward workerd's stdout and stderr, line by line, on to `stdout` and `stderr` without
+ * addresses (`withoutAddresses`), NEVER pausing the child's pipe readers.
+ *
+ * If the container's stdout/stderr consumer stalls and `output.write()` returns `false`, pausing
+ * the child's readline stream would fill the 64 KiB kernel pipe and block workerd's logging threads
+ * (freezing the whole process, listener included). Instead, while `output` is backpressured we keep
+ * draining the child pipe and drop incoming lines, counting drops per level (including any line
+ * whose `output.write()` throws synchronously). A structured `lane_log_dropped` summary (total +
+ * `by_level`) is emitted every `dropReportIntervalMs` (default 10 s) while dropping, on `drain`
+ * recovery, and unconditionally on stream close (child exit), with at most one `drain` listener
+ * attached per backpressure episode.
+ *
+ * On stream close, the exit summary is written synchronously with `writeSync` whenever `output` is
+ * backed by an unbuffered numeric fd, and otherwise queued via `output.write(..., cb)` so callers
+ * awaiting the returned `{ flushed }` promise (bounded by `WORKERD_CLOSE_WAIT_MS` in the CLI
+ * wrapper) do not lose buffered drop summaries at `process.exit()`.
+ */
+export function passWorkerdOutput(
+  child,
+  {
+    stdout = process.stdout,
+    stderr = process.stderr,
+    dropReportIntervalMs = WORKERD_LOG_DROP_REPORT_MS,
+    setIntervalFn = setInterval,
+    clearIntervalFn = clearInterval,
+    writeSyncFn = writeSync,
+    onProgress = null,
+  } = {},
+) {
+  /** @type {Promise<void>[]} */
+  const streamFlushed = [];
+  for (const [streamName, input, output] of [
+    ["stdout", child.stdout, stdout],
+    ["stderr", child.stderr, stderr],
+  ]) {
     if (input === undefined || input === null) continue;
+    /** @type {() => void} */
+    let resolveStreamFlushed = () => {};
+    streamFlushed.push(new Promise((resolveWait) => {
+      resolveStreamFlushed = resolveWait;
+    }));
     const reader = createInterface({ input, crlfDelay: Infinity });
+    let backpressured = false;
+    let droppedTotal = 0;
+    /** @type {Record<string, number>} */
+    let droppedByLevel = {};
+    let reportTimer = null;
+
+    const clearReportTimer = () => {
+      if (reportTimer !== null) {
+        clearIntervalFn(reportTimer);
+        reportTimer = null;
+      }
+    };
+
+    const ensureReportTimer = () => {
+      if (reportTimer !== null || !(dropReportIntervalMs > 0)) return;
+      reportTimer = setIntervalFn(() => {
+        if (droppedTotal > 0) emitDropSummary("interval");
+        else if (!backpressured) clearReportTimer();
+      }, dropReportIntervalMs);
+      if (reportTimer !== null && typeof reportTimer === "object" && typeof reportTimer.unref === "function") {
+        reportTimer.unref();
+      }
+    };
+
+    const recordDrop = (line) => {
+      droppedTotal += 1;
+      const level = classifyLogLevel(line);
+      droppedByLevel[level] = (droppedByLevel[level] ?? 0) + 1;
+      ensureReportTimer();
+    };
+
+    const detachEvent = (event, listener) => {
+      if (typeof output.off === "function") output.off(event, listener);
+      else if (typeof output.removeListener === "function") output.removeListener(event, listener);
+    };
+
+    const writeExitPayload = (payload, onSettled) => {
+      /** @type {string | Buffer} */
+      let remaining = payload;
+      // Fast path: when output has a numeric fd and no pending userspace buffer, deliver the exit
+      // summary synchronously before process.exit() so it never depends on async stream flushing.
+      if (
+        typeof output.fd === "number"
+        && (output.writableLength ?? 0) === 0
+        && output.writableNeedDrain !== true
+      ) {
+        const buf = Buffer.from(payload, "utf8");
+        let offset = 0;
+        let wouldBlock = false;
+        while (offset < buf.length) {
+          try {
+            const written = writeSyncFn(output.fd, buf, offset, buf.length - offset);
+            if (!(written > 0)) {
+              wouldBlock = true;
+              break;
+            }
+            offset += written;
+          } catch (err) {
+            const code = err !== null && typeof err === "object" ? err.code : undefined;
+            if (code === "EAGAIN" || code === "EWOULDBLOCK") {
+              wouldBlock = true;
+              break;
+            }
+            onSettled();
+            return;
+          }
+        }
+        if (offset === buf.length) {
+          onSettled();
+          return;
+        }
+        if (wouldBlock) {
+          remaining = buf.subarray(offset);
+        }
+      }
+
+      // Async Writable path (backpressured pipe with queued userspace bytes, EAGAIN, or non-fd
+      // Writable): queue behind existing chunks and resolve only once the write callback fires
+      // (or the stream closes/errors), bounded by WORKERD_CLOSE_WAIT_MS in the CLI wrapper.
+      if (typeof output.writable === "boolean") {
+        if (output.destroyed === true || output.writableEnded === true) {
+          onSettled();
+          return;
+        }
+        let settled = false;
+        const settle = () => {
+          if (settled) return;
+          settled = true;
+          detachEvent("close", settle);
+          detachEvent("error", settle);
+          onSettled();
+        };
+        if (typeof output.once === "function") {
+          output.once("close", settle);
+          output.once("error", settle);
+        }
+        try {
+          output.write(remaining, () => settle());
+        } catch {
+          settle();
+        }
+        return;
+      }
+
+      // Minimal test mock without Node Writable semantics.
+      try {
+        output.write(typeof remaining === "string" ? remaining : remaining.toString("utf8"));
+      } catch {
+        // Destination closed (e.g., EPIPE during shutdown); ignore.
+      }
+      onSettled();
+    };
+
+    const waitPendingDrain = (onSettled) => {
+      if (
+        typeof output.writable !== "boolean"
+        || output.destroyed === true
+        || output.writableEnded === true
+        || ((output.writableLength ?? 0) === 0 && output.writableNeedDrain !== true)
+      ) {
+        onSettled();
+        return;
+      }
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        detachEvent("drain", settle);
+        detachEvent("close", settle);
+        detachEvent("error", settle);
+        onSettled();
+      };
+      if (typeof output.once === "function") {
+        output.once("drain", settle);
+        output.once("close", settle);
+        output.once("error", settle);
+      } else {
+        settle();
+      }
+    };
+
+    const emitDropSummary = (reason, onSettled) => {
+      if (droppedTotal === 0) {
+        onSettled?.();
+        return;
+      }
+      const summary = JSON.stringify({
+        level: "warn",
+        event: "lane_log_dropped",
+        stream: streamName,
+        dropped: droppedTotal,
+        by_level: droppedByLevel,
+        reason,
+      });
+      droppedTotal = 0;
+      droppedByLevel = {};
+      if (reason === "exit") {
+        writeExitPayload(`${summary}\n`, onSettled ?? (() => {}));
+        return;
+      }
+      try {
+        const ok = output.write(`${summary}\n`);
+        if (!ok && !backpressured) {
+          backpressured = true;
+          attachDrain();
+          ensureReportTimer();
+        }
+      } catch {
+        // Destination closed (e.g., EPIPE during shutdown); ignore.
+      }
+      onSettled?.();
+    };
+
+    const onDrain = () => {
+      backpressured = false;
+      clearReportTimer();
+      if (droppedTotal > 0) emitDropSummary("drained");
+    };
+
+    const attachDrain = () => {
+      if (typeof output.once === "function") output.once("drain", onDrain);
+    };
+
+    const detachDrain = () => {
+      detachEvent("drain", onDrain);
+    };
+
     reader.on("line", (line) => {
-      if (!output.write(`${withoutAddresses(line)}\n`)) {
-        reader.pause();
-        output.once("drain", () => reader.resume());
+      // Internal request-completion progress marker from entry.ts: record progress for the
+      // liveness watchdog even while downstream logs are backpressured, and strip it from
+      // container logs. Ordinary stdout/stderr lines (e.g. timer-driven alerts) do NOT count.
+      if (LANE_PROGRESS_LINE_PATTERN.test(line)) {
+        onProgress?.();
+        return;
+      }
+      if (backpressured) {
+        recordDrop(line);
+        return;
+      }
+      let ok = true;
+      try {
+        ok = output.write(`${withoutAddresses(line)}\n`);
+      } catch {
+        // Line did not reach the destination; count it as dropped alongside entering backpressure.
+        recordDrop(line);
+        ok = false;
+      }
+      if (!ok) {
+        backpressured = true;
+        attachDrain();
+        ensureReportTimer();
       }
     });
+
+    reader.on("close", () => {
+      clearReportTimer();
+      detachDrain();
+      backpressured = false;
+      if (droppedTotal > 0) emitDropSummary("exit", resolveStreamFlushed);
+      else waitPendingDrain(resolveStreamFlushed);
+    });
   }
+  return { flushed: Promise.all(streamFlushed).then(() => undefined) };
 }
 
 /**
@@ -1563,23 +1880,202 @@ function exitOf(child) {
 }
 
 /**
+ * Defect #9: probe workerd's container-local plain-HTTP liveness socket (`GET /livez` on the
+ * `liveness` entrypoint of the `lane` V8 isolate). Resolves true iff workerd responds HTTP 200
+ * within `timeoutMs`; never throws and uses no TLS/cert chain.
+ */
+export function probeWorkerdLiveness({ socketPath, timeoutMs = WORKERD_LIVENESS_TIMEOUT_MS, request = httpRequest }) {
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    const finish = (alive) => {
+      if (settled) return;
+      settled = true;
+      resolveProbe(alive);
+    };
+    let req;
+    try {
+      req = request({ socketPath, path: "/livez", method: "GET", headers: { connection: "close" } }, (res) => {
+        const alive = res.statusCode === 200;
+        res.resume();
+        res.on("end", () => finish(alive));
+        res.on("close", () => finish(alive));
+        res.on("error", () => finish(false));
+      });
+    } catch {
+      finish(false);
+      return;
+    }
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on("error", () => finish(false));
+    req.end();
+  });
+}
+
+function waitWatchdog(ms, signal, sleep) {
+  if (signal.aborted) return Promise.resolve(false);
+  if (sleep === defaultSleep) {
+    return new Promise((resolveWait) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolveWait(false);
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolveWait(true);
+      }, ms);
+      timer.unref?.();
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  return new Promise((resolveWait) => {
+    let settled = false;
+    const finish = (woke) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolveWait(woke);
+    };
+    const onAbort = () => finish(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(sleep(ms)).then(
+      () => finish(true),
+      () => finish(false),
+    );
+  });
+}
+
+async function watchWorkerdLiveness({
+  child,
+  started,
+  stopped,
+  now,
+  sleep,
+  error,
+  probe,
+  lastProgressAt = null,
+  probeIntervalMs,
+  unresponsiveMs,
+  killGraceMs,
+  signal,
+}) {
+  let lastAliveAt = started;
+  let lastSlowProgressWarnAt = null;
+  while (!signal.aborted && !stopped()) {
+    const waited = await waitWatchdog(probeIntervalMs, signal, sleep);
+    if (!waited || signal.aborted || stopped()) return;
+    let alive = false;
+    try {
+      alive = Boolean(await probe());
+    } catch {
+      alive = false;
+    }
+    if (signal.aborted || stopped()) return;
+    const checkedAt = now();
+    if (alive) {
+      lastAliveAt = checkedAt;
+      lastSlowProgressWarnAt = null;
+      continue;
+    }
+    const unresponsiveFor = checkedAt - lastAliveAt;
+    if (unresponsiveFor < unresponsiveMs) continue;
+    if (lastProgressAt !== null) {
+      const noProgressFor = checkedAt - lastProgressAt();
+      if (noProgressFor < unresponsiveMs) {
+        if (lastSlowProgressWarnAt === null || checkedAt - lastSlowProgressWarnAt >= unresponsiveMs) {
+          lastSlowProgressWarnAt = checkedAt;
+          error(JSON.stringify({
+            level: "warn",
+            event: "lane_liveness_slow_progress",
+            livez_unresponsive_ms: Math.round(unresponsiveFor),
+            last_progress_age_ms: Math.round(noProgressFor),
+          }));
+        }
+        continue;
+      }
+    }
+    const progressSuffix = lastProgressAt === null ? "" : ` (no request progress for ${Math.round(checkedAt - lastProgressAt())} ms)`;
+    error(`lane: workerd unresponsive to liveness probe for ${Math.round(unresponsiveFor)} ms; sending SIGTERM (SIGKILL after ${killGraceMs} ms)${progressSuffix}`);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Child already exited; exitOf(child) handles supervision.
+      return;
+    }
+    const graceWaited = await waitWatchdog(killGraceMs, signal, sleep);
+    if (!graceWaited || signal.aborted || stopped()) return;
+    error(`lane: workerd did not exit within ${killGraceMs} ms after watchdog SIGTERM; sending SIGKILL`);
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Child exited just before SIGKILL.
+    }
+    return;
+  }
+}
+
+/**
  * D133: run workerd until a requested stop, restarting it in this container when it exits on its own.
  * The key and certificate stay on this container's /run/lane tmpfs and the rendered config names them,
  * so a restart serves the same attested keyset's certificate and orders nothing; only a container start
  * orders a certificate. The delay before each restart is Docker's restart backoff
  * (RESTART_BACKOFF_*). It gives up, and resolves 1 so the container exits, when workerd has exited
  * GIVE_UP_EXITS times within the last GIVE_UP_WINDOW_MS and that window has passed since this boot's
- * order (`orderedAt`); a broken workerd is therefore never kept "up" by this loop, and the next start's
- * order comes at most every GIVE_UP_WINDOW_MS. A requested stop (`stopped()` true when the child exits)
- * resolves 0. `restart()` spawns workerd again and returns the child; `first` is the one `main` started.
+ * order (`orderedAt`), EXCEPT when `certValidUntilMs` indicates this boot's public ACME certificate
+ * still has more than `CERT_REUSE_MIN_REMAINING_MS` (24 h) of validity left (and workerd did not fail
+ * to spawn): in that case it emits a `lane_workerd_give_up_cert_reused` alert and keeps restarting
+ * workerd in-place at capped `RESTART_BACKOFF_MAX_MS` (60 s) so a crash/kill loop cannot exhaust
+ * ACME quotas while the boot's certificate is still valid. A requested stop (`stopped()` true when
+ * the child exits) resolves 0.
+ *
+ * All elapsed-time checks (runtime, give-up window, and optional liveness watchdog) use the monotonic
+ * clock (`now = defaultMonoNow`) so NTP/wall-clock jumps never distort restart backoff or liveness.
  */
-export async function superviseWorkerd({ first, restart, orderedAt, stopped, now = Date.now, sleep = defaultSleep, error = console.error }) {
+export async function superviseWorkerd({
+  first,
+  restart,
+  orderedAt,
+  stopped,
+  now = defaultMonoNow,
+  wallNow = Date.now,
+  sleep = defaultSleep,
+  error = console.error,
+  probe = null,
+  lastProgressAt = null,
+  certValidUntilMs = null,
+  probeIntervalMs = WORKERD_LIVENESS_INTERVAL_MS,
+  unresponsiveMs = WORKERD_LIVENESS_UNRESPONSIVE_MS,
+  killGraceMs = WORKERD_LIVENESS_KILL_GRACE_MS,
+}) {
   const exits = [];
   let child = first;
   let started = now();
   let backoff = 0;
   for (;;) {
+    let watchAbort = null;
+    let watchDone = null;
+    if (probe !== null) {
+      watchAbort = new AbortController();
+      watchDone = watchWorkerdLiveness({
+        child,
+        started,
+        stopped,
+        now,
+        sleep,
+        error,
+        probe,
+        lastProgressAt,
+        probeIntervalMs,
+        unresponsiveMs,
+        killGraceMs,
+        signal: watchAbort.signal,
+      });
+    }
     const { code, signal, error: thrown } = await exitOf(child);
+    if (watchAbort !== null) watchAbort.abort();
+    if (watchDone !== null) await watchDone;
     if (stopped()) return 0;
     const at = now();
     const ran = at - started;
@@ -1587,6 +2083,23 @@ export async function superviseWorkerd({ first, restart, orderedAt, stopped, now
     while (exits.length > 0 && exits[0] <= at - GIVE_UP_WINDOW_MS) exits.shift();
     const how = thrown !== undefined ? `could not run (${thrown instanceof Error ? thrown.message : String(thrown)})` : `exited ${signal ?? code}`;
     if (exits.length >= GIVE_UP_EXITS && at - orderedAt >= GIVE_UP_WINDOW_MS) {
+      const certRemainingMs = certValidUntilMs === null ? null : certValidUntilMs - wallNow();
+      if (thrown === undefined && certRemainingMs !== null && certRemainingMs > CERT_REUSE_MIN_REMAINING_MS) {
+        error(JSON.stringify({
+          level: "alert",
+          event: "lane_workerd_give_up_cert_reused",
+          exits_in_window: exits.length,
+          window_ms: GIVE_UP_WINDOW_MS,
+          cert_remaining_hours: Math.floor(certRemainingMs / (60 * 60 * 1_000)),
+          backoff_ms: RESTART_BACKOFF_MAX_MS,
+        }));
+        backoff = RESTART_BACKOFF_MAX_MS;
+        await sleep(backoff);
+        if (stopped()) return 0;
+        child = restart();
+        started = now();
+        continue;
+      }
       error(`lane: workerd ${how} after ${ran} ms, ${exits.length} exits within ${GIVE_UP_WINDOW_MS / 60_000} minutes: giving up; the container's next start orders a new certificate (D133)`);
       return 1;
     }
@@ -1612,7 +2125,7 @@ export async function main({
   env = process.env,
   log = console.log,
   error = console.error,
-  now = Date.now,
+  now = defaultMonoNow,
   sleep = defaultSleep,
   spawnAcme = spawn,
   spawnWorker = spawn,
@@ -1798,11 +2311,14 @@ export async function main({
   const vaultDiskSocket = join(dirname(renderedPath), "vault-disk.sock");
   // ER9 as revised: an entry replica's stop socket, beside them.
   const entryStopSocket = join(dirname(renderedPath), ENTRY_STOP_SOCKET_NAME);
+  // Defect #9: local plain-HTTP liveness socket for the supervisor watchdog, beside them.
+  const livenessSocket = join(dirname(renderedPath), LIVENESS_SOCKET_NAME);
   const template = readFileSync(templatePath, "utf8");
   const renderable = {
     ...values,
     TLS_SPKI_SHA256: "",
     WASM_MODULES: wasmModules,
+    ...livenessFragments(livenessSocket),
     ...stackFragments(stack),
     ...replicaFragments(replica, entryStopSocket),
     ...extraTlsFragments(extraDomains),
@@ -1932,7 +2448,11 @@ export async function main({
     fail(`LANE_TLS_KEY names ${privateKey}, which does not exist: gray-acme must generate this boot's key inside the CVM (D133)`);
   }
   const leaf = new X509Certificate(readFileSync(certificate, "utf8"));
-  if (Date.parse(leaf.validTo) < now()) error(`lane: warning: the certificate expired at ${leaf.validTo}`);
+  const leafValidUntilMs = Date.parse(leaf.validTo);
+  if (leafValidUntilMs < wallNow()) error(`lane: warning: the certificate expired at ${leaf.validTo}`);
+  // Public ACME entries (non-stack, TLS_DOMAIN set) reuse their in-memory boot certificate across give-up
+  // restarts while > 24 h validity remains; stack VMs (self-signed, no ACME) keep container-exit give-up.
+  const certValidUntilMs = stack === null && values.TLS_DOMAIN !== "" && Number.isFinite(leafValidUntilMs) ? leafValidUntilMs : null;
 
   values.TLS_SPKI_SHA256 = spkiSha256(certificate);
   renderable.TLS_SPKI_SHA256 = values.TLS_SPKI_SHA256;
@@ -2002,10 +2522,19 @@ export async function main({
   // D133: the CLI wrapper supervises this child (superviseWorkerd) and restarts it with `restart`. P2c-2: workerd binds
   // the lease socket itself, so a socket file a previous workerd left is removed first, and the lease's state is pushed
   // to each new workerd as soon as it listens.
+  let lastOutputFlushed = Promise.resolve();
+  let lastProgressMonoMs = monoNow();
   const restart = () => {
+    rmSync(livenessSocket, { force: true });
     if (lease !== null) rmSync(kmsLeaseSocket, { force: true });
     const child = spawnWorker(workerd, ["serve", renderedPath], { stdio: [...WORKERD_STDIO] });
-    passWorkerdOutput(child, workerdOutput);
+    lastProgressMonoMs = now();
+    lastOutputFlushed = passWorkerdOutput(child, {
+      ...(workerdOutput ?? {}),
+      onProgress: () => {
+        lastProgressMonoMs = now();
+      },
+    }).flushed;
     lease?.wake();
     return child;
   };
@@ -2022,7 +2551,18 @@ export async function main({
     log(`lane: entry replica ${replica.index}: stop socket unix:${entryStopSocket} (the Worker's ENTRY_STOP)`);
     replicaStop = { replica: { index: Number(replica.index), origin: `https://${replica.domain}` }, listenAddress, certificate, privateKey, socketPath: entryStopSocket, endpoint };
   }
-  return { child: restart(), restart, orderedAt, kmsLease: lease, vaultDisk, replicaStop };
+  return {
+    child: restart(),
+    restart,
+    orderedAt,
+    livenessSocket,
+    kmsLease: lease,
+    vaultDisk,
+    replicaStop,
+    outputFlushed: () => lastOutputFlushed,
+    lastProgressAt: () => lastProgressMonoMs,
+    certValidUntilMs,
+  };
 }
 
 // The CLI wrapper: production gets the process defaults; the deploy-tee tests import main() and
@@ -2043,15 +2583,44 @@ if (isMainModule()) {
   // PID 1, which the kernel delivers no unhandled SIGTERM to, and a boot may be inside gray-acme or a D133
   // hold. While workerd runs the signal goes to it and its exit ends the supervision with 0; otherwise
   // this process exits at once (gray-acme, if running, goes with the container).
-  const state = { stopping: false, child: null, running: false, closed: Promise.resolve() };
+  const state = { stopping: false, child: null, running: false, closed: Promise.resolve(), killTimer: null };
+  const clearKillTimer = () => {
+    if (state.killTimer !== null) {
+      clearTimeout(state.killTimer);
+      state.killTimer = null;
+    }
+  };
   const stop = (signal) => {
     state.stopping = true;
-    if (state.running && state.child !== null) state.child.kill(signal);
-    else process.exit(0);
+    if (state.running && state.child !== null) {
+      const target = state.child;
+      try {
+        target.kill(signal);
+      } catch {
+        // Child already exited.
+      }
+      if (state.killTimer === null) {
+        state.killTimer = setTimeout(() => {
+          state.killTimer = null;
+          if (state.running && state.child === target) {
+            console.error(`lane: workerd did not exit within ${WORKERD_STOP_KILL_GRACE_MS} ms after ${signal}; sending SIGKILL`);
+            try {
+              target.kill("SIGKILL");
+            } catch {
+              // Child exited just before SIGKILL.
+            }
+          }
+        }, WORKERD_STOP_KILL_GRACE_MS);
+        state.killTimer.unref?.();
+      }
+    } else {
+      process.exit(0);
+    }
   };
   process.on("SIGTERM", () => stop("SIGTERM"));
   process.on("SIGINT", () => stop("SIGINT"));
   const track = (child) => {
+    clearKillTimer();
     state.child = child;
     state.running = true;
     // workerd's output passes through this process (passWorkerdOutput), and its pipes close after its exit: its last
@@ -2061,19 +2630,34 @@ if (isMainModule()) {
       child.on("error", () => resolveClose(undefined));
     });
     child.on("exit", () => {
-      if (state.child === child) state.running = false;
+      if (state.child === child) {
+        state.running = false;
+        clearKillTimer();
+      }
     });
     child.on("error", () => {
-      if (state.child === child) state.running = false;
+      if (state.child === child) {
+        state.running = false;
+        clearKillTimer();
+      }
     });
     return child;
   };
-  main().then(async ({ child, restart, orderedAt, kmsLease, vaultDisk, replicaStop }) => {
+  main().then(async ({ child, restart, orderedAt, livenessSocket, kmsLease, vaultDisk, replicaStop, outputFlushed, lastProgressAt, certValidUntilMs }) => {
     const first = track(child);
     // ER9 as revised: the Worker's POST /stop stops workerd for good.
     const stopper = replicaStop === null ? null : entryStopper({ workerd: () => (state.running ? state.child : null) });
     if (stopper !== null) replicaStop.endpoint.attach(() => stopper.stop());
-    const code = await superviseWorkerd({ first, restart: () => track(restart()), orderedAt, stopped: () => state.stopping || stopper?.stopping === true });
+    const code = await superviseWorkerd({
+      first,
+      restart: () => track(restart()),
+      orderedAt,
+      stopped: () => state.stopping || stopper?.stopping === true,
+      probe: () => probeWorkerdLiveness({ socketPath: livenessSocket }),
+      lastProgressAt,
+      certValidUntilMs,
+    });
+    rmSync(livenessSocket, { force: true });
     await kmsLease?.stop();
     await vaultDisk?.close();
     if (stopper?.stopping === true && !state.stopping) {
@@ -2089,7 +2673,10 @@ if (isMainModule()) {
       }
       return;
     }
-    await Promise.race([state.closed, new Promise((resolveWait) => setTimeout(resolveWait, WORKERD_CLOSE_WAIT_MS).unref())]);
+    await Promise.race([
+      Promise.all([state.closed, outputFlushed()]),
+      new Promise((resolveWait) => setTimeout(resolveWait, WORKERD_CLOSE_WAIT_MS).unref()),
+    ]);
     process.exit(code);
   }).catch((thrown) => {
     console.error(`lane: ${thrown instanceof Error ? thrown.message : String(thrown)}`);

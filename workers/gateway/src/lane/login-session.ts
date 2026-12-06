@@ -43,7 +43,7 @@ import { z } from "zod";
  * - `PUT /v1/stack/ops/login-pins` `{"pins":[{"vendor","flow","template"}]}`: this image's whole pin table, from the vault.
  *   A `pin_request` is pinned in the vault first, then the table is pushed again.
  * - `POST …/{account}/input` `{"session","input"}` → 204; 422 `login_input_refused`.
- * - `POST …/{account}/callback` `{"session","method":"GET","path","query"}` → 202 `{"delivered":true}`.
+ * - `POST …/{account}/callback` `{"session","method":"GET","path","query"}` → 200 `{"delivered":true}` (lane accepts 200, 202, 204).
  * - `DELETE …/{account}` → 204.
  *
  * Nothing logged names a token, a code, a URL or an input: events, account ids, closed codes.
@@ -181,6 +181,9 @@ interface Session {
   /** Browser returns forwarded (at most `MAX_CALLBACKS`). */
   callbacks: number;
 }
+
+/** HTTP status codes egress may return on a delivered browser callback (`signin_session.go` writes 200). */
+export const LOGIN_CALLBACK_OK_STATUSES = [200, 202, 204] as const;
 
 /** A session takes at most this many forwarded browser returns; more is 429 `login_callback_limit`. */
 export const MAX_CALLBACKS = 3;
@@ -366,7 +369,9 @@ export class LaneLoginSessions {
       body: toJsonString({ session: session.id, method: "GET", path: callback.path, query: callback.query }),
     });
     if (sent === null) return refusal(503, "egress_unavailable", "this VM's egress did not answer: try the address again");
-    if (sent.status !== 202 && sent.status !== 204) return refusal(502, "login_callback_failed", "the VM could not hand the browser's return to your software");
+    if (!(LOGIN_CALLBACK_OK_STATUSES as readonly number[]).includes(sent.status)) {
+      return refusal(502, "login_callback_failed", "the VM could not hand the browser's return to your software");
+    }
     session.inputSeq += 1;
     this.#options.onActivity?.();
     return { status: 200, body: this.#view(session) };

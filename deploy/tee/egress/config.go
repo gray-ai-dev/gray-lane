@@ -125,6 +125,24 @@ const (
 const (
 	defaultStackAppendMaxItems = 3
 	defaultStackAppendMaxBytes = 8192
+
+	// defaultStackEnforceHighRiskBeta controls Step 1 (observe-only: false) vs Step 2 (enforce: true)
+	// for BOTH P1-280 beta guards:
+	//   - relay_changes: "allow" mode: closed high-risk anthropic-beta blocklist (422 stack_high_risk_beta_refused);
+	//   - relay_changes: "exclude" mode: strict behaviour-header check refusing relay-added beta values and
+	//     client-absent beta headers (422 stack_header_refused; Step 1 observe preserves main's allow behaviour
+	//     for appends/absent headers while counting and logging hits).
+	//
+	// Unified Step 2 enforce gate before flipping this constant (or -stack-enforce-high-risk-beta) to true:
+	//   1. 72 consecutive hours of 0 unexpected production hits across BOTH
+	//      event="relay_high_risk_beta_observed" (mode="observe") AND
+	//      event="relay_exclude_beta_observed" (mode="observe"), measured after any observed relay updates
+	//      (any non-zero count must be reported by relay/account_id, header, and closed beta_id/value_id
+	//      before flipping); AND
+	//   2. >= 500 evaluated production stack requests (attempts_accepted >= 500) during that 72 h window; AND
+	//   3. gray-lane-verify 1.10.0 (or later, recognizing stack_high_risk_beta_refused in attemptRefusedSchema.code)
+	//      published to npm.
+	defaultStackEnforceHighRiskBeta = false
 )
 
 // The peer mode's bounds (docs/confidential-lane-stack-routing.md §4.4, §4.9, §5 rows 11-13). They matter only
@@ -184,6 +202,23 @@ const (
 	defaultLoginCallsPerMinute = 30
 	minLoginCallsPerMinute     = 6
 	maxLoginCallsPerMinute     = 600
+
+	// defaultLoginEnforceWholeValuePlaceholders controls P0-12 Step 1 (observe-only: false) vs Step 2 (enforce: true)
+	// for the whole-value login placeholder rule (stack_login.go).
+	//
+	// Observe-mode ceiling and Step 2 enforce criterion (target enforce date: 2026-12-18):
+	//   In Step 1 observe mode, key/host/path placements and post-expansion "@" address violations stay refused,
+	//   while prefix/suffix value affixes without "@" still expand to the vendor's login host; therefore every
+	//   observe hit emits a level="alert" structured log (event="login_placeholder_not_whole_value_observed",
+	//   mode="observe", closed enum fields only, zero secrets/URLs).
+	//   Flipping this constant (or -login-enforce-whole-value-placeholders) to true requires:
+	//     1. 72 consecutive hours of 0 unexpected mode="observe" alert hits on production across password-login
+	//        relays (after remediating any relay that used a value affix) AND >= 100 evaluated sign-in calls
+	//        (or every active password-login relay exercised through at least one sign-in cycle); AND
+	//     2. Hard observe-mode ceiling: flip to enforce on or before 2026-12-18 (14 days from 2026-12-04). If any
+	//        relay still emits observe alerts by 2026-12-18, remediate or quarantine that relay rather than
+	//        extending observe mode past the ceiling.
+	defaultLoginEnforceWholeValuePlaceholders = false
 )
 
 // config is the complete run-time configuration of the program. Every value is
@@ -207,6 +242,11 @@ type config struct {
 	memoryLimit         int64
 	stackAppendMaxItems int
 	stackAppendMaxBytes int
+	// stackEnforceHighRiskBeta switches P1-280 beta handling from Step 1 observe-only (false) to Step 2
+	// enforce (true) for both relay_changes: "allow" (closed high-risk anthropic-beta blocklist) and
+	// relay_changes: "exclude" (strict refusal of relay-added beta values and client-absent beta headers).
+	// See defaultStackEnforceHighRiskBeta for the unified Step 2 enforce gate.
+	stackEnforceHighRiskBeta bool
 	// peer turns on the peer mode on the unix socket (peer.go); off, its paths are refused as unknown routes. It is
 	// the entry's alone, so validate refuses it beside -relay-listen.
 	peer bool
@@ -244,6 +284,11 @@ type config struct {
 	// loginCallsPerMinute bounds one account's sign-in calls in a minute: past it 429 login_rate_limited with
 	// Retry-After (stack_login.go loginRate).
 	loginCallsPerMinute int
+	// loginEnforceWholeValuePlaceholders turns on P0-12 Step 2 enforcement of the whole-value login placeholder rule
+	// (stack_login.go): false (default in Step 1, hard ceiling 2026-12-18; see defaultLoginEnforceWholeValuePlaceholders)
+	// emits level="alert" observe logs on non-whole-value placements and runs the post-expansion address check while
+	// keeping existing refusals; true refuses every non-whole-value placement with 422 login_placeholder_not_whole_value.
+	loginEnforceWholeValuePlaceholders bool
 	// extraRootCAPath and directDialAddress are set only by the e2e-tagged build (roots_e2e.go);
 	// production keeps them empty and has no flag that could fill them.
 	extraRootCAPath   string
@@ -255,22 +300,24 @@ type config struct {
 
 func defaultConfig() config {
 	return config{
-		socketPath:             defaultSocketPath,
-		maxBodyBytes:           defaultMaxBodyBytes,
-		dialTimeout:            defaultPhaseTimeout,
-		tlsHandshakeTimeout:    defaultPhaseTimeout,
-		responseHeaderTimeout:  defaultPhaseTimeout,
-		idleConnTimeout:        defaultIdleConnTimeout,
-		stackMaxRequests:       defaultStackMaxRequests,
-		stackMaxBytes:          defaultStackMaxBytes,
-		stackMaxAnswerBytes:    defaultStackMaxAnswerBytes,
-		stackAppendMaxItems:    defaultStackAppendMaxItems,
-		stackAppendMaxBytes:    defaultStackAppendMaxBytes,
-		peerLinkConnectTimeout: defaultPeerLinkConnectTimeout,
-		peerSilenceTimeout:     defaultPeerSilenceTimeout,
-		peerIdleTimeout:        defaultPeerIdleTimeout,
-		loginPersistWait:       defaultLoginPersistWait,
-		loginCallsPerMinute:    defaultLoginCallsPerMinute,
+		socketPath:                         defaultSocketPath,
+		maxBodyBytes:                       defaultMaxBodyBytes,
+		dialTimeout:                        defaultPhaseTimeout,
+		tlsHandshakeTimeout:                defaultPhaseTimeout,
+		responseHeaderTimeout:              defaultPhaseTimeout,
+		idleConnTimeout:                    defaultIdleConnTimeout,
+		stackMaxRequests:                   defaultStackMaxRequests,
+		stackMaxBytes:                      defaultStackMaxBytes,
+		stackMaxAnswerBytes:                defaultStackMaxAnswerBytes,
+		stackAppendMaxItems:                defaultStackAppendMaxItems,
+		stackAppendMaxBytes:                defaultStackAppendMaxBytes,
+		stackEnforceHighRiskBeta:           defaultStackEnforceHighRiskBeta,
+		peerLinkConnectTimeout:             defaultPeerLinkConnectTimeout,
+		peerSilenceTimeout:                 defaultPeerSilenceTimeout,
+		peerIdleTimeout:                    defaultPeerIdleTimeout,
+		loginPersistWait:                   defaultLoginPersistWait,
+		loginCallsPerMinute:                defaultLoginCallsPerMinute,
+		loginEnforceWholeValuePlaceholders: defaultLoginEnforceWholeValuePlaceholders,
 	}
 }
 
@@ -345,6 +392,7 @@ func parseConfig(args []string, out io.Writer) (config, error) {
 	fs.Int64Var(&cfg.stackMaxAnswerBytes, "stack-max-answer-bytes", cfg.stackMaxAnswerBytes, "largest non-stream vendor answer held for its digest, in bytes")
 	fs.IntVar(&cfg.stackAppendMaxItems, "stack-append-max-items", cfg.stackAppendMaxItems, "most registered texts one relay-stack request may append")
 	fs.IntVar(&cfg.stackAppendMaxBytes, "stack-append-max-bytes", cfg.stackAppendMaxBytes, "most bytes of registered texts one relay-stack request may append")
+	fs.BoolVar(&cfg.stackEnforceHighRiskBeta, "stack-enforce-high-risk-beta", cfg.stackEnforceHighRiskBeta, "enforce P1-280 beta guards: refuse relay-added closed high-risk anthropic-beta flags in allow mode and strict relay-added/client-absent beta headers in exclude mode (false: observe and log only)")
 	fs.StringVar(&cfg.signInKeyDir, "sign-in-key-dir", cfg.signInKeyDir, "egress-only directory (a memory volume) holding this boot's sign-in CA key and certificate")
 	fs.StringVar(&cfg.signInBundle, "sign-in-bundle", cfg.signInBundle, "file egress writes the relay's trust bundle to (system roots and the sign-in CA)")
 	fs.StringVar(&cfg.checkFile, "check-file", cfg.checkFile, "health check mode: exit 0 if this file exists and is not empty, then stop")
@@ -355,6 +403,7 @@ func parseConfig(args []string, out io.Writer) (config, error) {
 	fs.StringVar(&cfg.peerLink, "peer-link", cfg.peerLink, "peerlink's unix socket: channel peers (pins by relay) are dialed through its CONNECT (needs -peer; empty: pins by origin only)")
 	fs.DurationVar(&cfg.loginPersistWait, "login-persist-wait", cfg.loginPersistWait, "how long a sign-in's token answer waits for the lane to persist its token family before 503 login_persist_pending")
 	fs.IntVar(&cfg.loginCallsPerMinute, "login-calls-per-minute", cfg.loginCallsPerMinute, "one account's sign-in calls in a minute before 429 login_rate_limited")
+	fs.BoolVar(&cfg.loginEnforceWholeValuePlaceholders, "login-enforce-whole-value-placeholders", cfg.loginEnforceWholeValuePlaceholders, "refuse non-whole-value login placeholders with 422 login_placeholder_not_whole_value (false: observe mode with alert logs; ceiling 2026-12-18)")
 	fs.BoolVar(&cfg.routes, "routes", cfg.routes, "serve the endpoint routes on the unix socket: /route/<id>/<path> to the host the pushed table names (an entry only; not with -relay-listen)")
 	fs.Var((*suffixList)(&cfg.routeDenySuffixes), "route-deny-suffix", "a zone no route table row's host may be or be under; repeatable or comma-separated (needs -routes)")
 	fs.Int64Var(&cfg.routeMaxBodyBytes, "route-max-body-bytes", cfg.routeMaxBodyBytes, "largest /route/ request body accepted, in bytes (0: -max-body-bytes; needs -routes)")

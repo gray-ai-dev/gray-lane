@@ -62,7 +62,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { chmodSync, closeSync, constants, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 /** The directory on the data disk the stack layout binds into lane (app-compose.mjs VAULT_BIND_SOURCE). */
@@ -79,17 +79,30 @@ export const VAULT_PREV_DISK_PATH = "/v1/lane/vault-prev";
 /** P4b: the boot box's record and seen file (prelaunch-boot-box.ts BOOT_BOX_FILE, BOOT_BOX_SEEN_FILE). */
 export const BOOT_FILE = "boot.v1";
 export const BOOT_SEEN_FILE = "boot.v1.seen";
+/** U-115: hard fail-closed byte cap for boot.v1.seen (JCS {"seq":N,"version":M} is at most 52 bytes). */
+export const BOOT_SEEN_MAX_BYTES = 256;
 /** P4b: the Worker's boot box route (workers/gateway/src/lane/boot-intake.ts BOOT_DISK_URL). */
 export const BOOT_DISK_PATH = "/v1/lane/boot";
 /** P4b: the route that stages the vault record a boot box commits with (boot-intake.ts BOOT_VAULT_URL). */
 export const BOOT_VAULT_PATH = "/v1/lane/boot/vault";
+/** D-10: persisted minimum policy version file beside boot.v1.seen, and its socket route. */
+export const POLICY_FLOOR_FILE = "policy.v1.seen";
+export const POLICY_FLOOR_DISK_PATH = "/v1/lane/policy-floor";
+/** D-10 / U-115: hard fail-closed byte cap for policy.v1.seen (JCS {"min_policy_version":<u64>} is at most 43 bytes). */
+export const POLICY_FLOOR_MAX_BYTES = 128;
 /** A staged vault record's name: this prefix and the SHA-256 (64 lower hex) of the boot record it commits with. */
 export const STAGED_VAULT_PREFIX = "vault.v1.boot-";
 const STAGED_VAULT_FORM = /^vault\.v1\.boot-([0-9a-f]{64})$/;
+/** Leftover atomic-write temp files (`writeAtomic` / `boot-box/main.mjs` `writeDurable`) cleaned at start. */
+const STALE_TEMP_FORM = /^\.(?:vault\.v1(?:\.prev|\.boot-[0-9a-f]{64})?|boot\.v1(?:\.seen)?|policy\.v1\.seen)\.[1-9][0-9]*\.[0-9a-f]{12}\.tmp$/;
 const BOOT_FORMAT = "gray-relay-boot/v1";
 const VAULT_FORMAT = "gray-relay-vault/v1";
 /** The seen file's one form (prelaunch-boot-box.ts parseSeen). */
 const SEEN_FORM = /^\{"seq":(0|[1-9][0-9]{0,15}),"version":(0|[1-9][0-9]{0,15})\}$/;
+/** D-10: the policy floor file's one form (JCS with u64 integer, no newline). */
+const POLICY_FLOOR_FORM = /^\{"min_policy_version":(0|[1-9][0-9]{0,19})\}$/;
+const U64_DECIMAL = /^(0|[1-9][0-9]{0,19})$/;
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
 /**
  * The largest record: `@gray/lane-wire` STACK_VAULT_RECORD_MAX_CHARS (1 MiB), the most Gray's copy keeps, so a record the
  * disk takes can always be uploaded.
@@ -144,6 +157,116 @@ function recordFormat(text) {
   }
 }
 
+/**
+ * U-115: read one file inside `dir` with O_NOFOLLOW and a hard fail-closed byte cap.
+ * Returns null only when `dir` exists and `name` is ENOENT; oversized files, symlinks, non-regular files,
+ * and missing directories throw VaultDiskError instead of silently falling back to an empty state.
+ */
+function readBoundedFile(dir, name, maxBytes, { oversizedCode, readFailedCode }) {
+  const path = join(dir, name);
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      try {
+        const dirStat = lstatSync(dir);
+        if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new VaultDiskError(readFailedCode, `directory ${dir} is invalid`);
+      } catch (dirError) {
+        if (dirError instanceof VaultDiskError) throw dirError;
+        throw new VaultDiskError(readFailedCode, `reading ${name}: ${dirError?.code ?? "error"}`);
+      }
+      return null;
+    }
+    if (error?.code === "ELOOP") throw new VaultDiskError(oversizedCode, `${name} is a symbolic link`);
+    throw new VaultDiskError(readFailedCode, `reading ${name}: ${error?.code ?? "error"}`);
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) throw new VaultDiskError(oversizedCode, `${name} exceeds ${maxBytes} bytes or is not a regular file`);
+    const buf = Buffer.allocUnsafe(maxBytes + 1);
+    let total = 0;
+    while (total <= maxBytes) {
+      const n = readSync(fd, buf, total, maxBytes + 1 - total, null);
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > maxBytes) throw new VaultDiskError(oversizedCode, `${name} exceeds ${maxBytes} bytes`);
+    return buf.subarray(0, total).toString("utf8");
+  } catch (error) {
+    if (error instanceof VaultDiskError) throw error;
+    throw new VaultDiskError(readFailedCode, `reading ${name}: ${error?.code ?? "error"}`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Normalize a non-negative u64 policy version (bigint or safe integer), or throw VaultDiskError. */
+function normalizePolicyVersion(value) {
+  let version;
+  if (typeof value === "bigint") {
+    version = value;
+  } else if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    version = BigInt(value);
+  } else {
+    throw new VaultDiskError("invalid_policy_version", "min_policy_version is not a non-negative u64");
+  }
+  if (version < 0n || version > U64_MAX) {
+    throw new VaultDiskError("invalid_policy_version", "min_policy_version is out of u64 range");
+  }
+  return version;
+}
+
+/** D-10: the policy floor file's text (JCS, no newline). */
+export function policyFloorText(minPolicyVersion) {
+  return `{"min_policy_version":${normalizePolicyVersion(minPolicyVersion).toString()}}`;
+}
+
+/** D-10 / U-115: parse policy.v1.seen strictly; null (absent) is 0n, anything oversized or malformed throws VaultDiskError. */
+export function parsePolicyFloor(text) {
+  if (text === null) return 0n;
+  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > POLICY_FLOOR_MAX_BYTES) {
+    throw new VaultDiskError("policy_floor_invalid", `${POLICY_FLOOR_FILE} exceeds ${POLICY_FLOOR_MAX_BYTES} bytes`);
+  }
+  const match = POLICY_FLOOR_FORM.exec(text);
+  if (match === null) throw new VaultDiskError("policy_floor_invalid", `${POLICY_FLOOR_FILE} is not {"min_policy_version":<u64>}`);
+  const value = BigInt(match[1]);
+  if (value < 0n || value > U64_MAX) throw new VaultDiskError("policy_floor_invalid", `${POLICY_FLOOR_FILE} is out of u64 range`);
+  return value;
+}
+
+/**
+ * D-10 / U-115: read persisted min_policy_version from `policy.v1.seen` beside `boot.v1.seen`.
+ * Absent file returns `{minPolicyVersion: 0n, present: false}`. Corrupt, truncated, symlinked, or oversized
+ * files throw `VaultDiskError("policy_floor_invalid")` fail-closed; missing dir or I/O errors throw `policy_floor_read_failed`.
+ */
+export function readPolicyFloor(dir) {
+  const text = readBoundedFile(dir, POLICY_FLOOR_FILE, POLICY_FLOOR_MAX_BYTES, {
+    oversizedCode: "policy_floor_invalid",
+    readFailedCode: "policy_floor_read_failed",
+  });
+  return { minPolicyVersion: parsePolicyFloor(text), present: text !== null };
+}
+
+/**
+ * D-10: persist `minPolicyVersion` atomically in the same directory as `boot.v1.seen` using `writeAtomic`.
+ * Refuses downgrades below the persisted floor (`policy_version_below`) and fails closed on corrupt/oversized existing state.
+ */
+export function writePolicyFloor(dir, minPolicyVersion, seams = {}) {
+  const next = normalizePolicyVersion(minPolicyVersion);
+  const held = readPolicyFloor(dir);
+  if (next < held.minPolicyVersion) {
+    throw new VaultDiskError("policy_version_below", `policy version ${next} is below persisted floor ${held.minPolicyVersion}`);
+  }
+  if (next === held.minPolicyVersion && held.present) return;
+  try {
+    writeAtomic(dir, POLICY_FLOOR_FILE, policyFloorText(next), seams);
+  } catch (thrown) {
+    const code = thrown?.code === "vault_write_uncertain" ? "policy_floor_write_uncertain" : "policy_floor_write_failed";
+    throw new VaultDiskError(code, thrown?.message ?? code);
+  }
+}
+
 /** The seen file's text for `{seq, version}`: JCS, as prelaunch-boot-box.ts `seenText` writes it. */
 export function bootSeenText(seen) {
   return `{"seq":${seen.seq},"version":${seen.version}}`;
@@ -154,15 +277,10 @@ export function bootSeenText(seen) {
  * VaultDiskError (`boot_record_unreadable`, `boot_seen_invalid`, `boot_read_failed`).
  */
 export function readBootRecord(dir) {
-  const read = (name) => {
-    try {
-      return readFileSync(join(dir, name), "utf8");
-    } catch (error) {
-      if (error?.code === "ENOENT") return null;
-      throw new VaultDiskError("boot_read_failed", `reading ${name}: ${error?.code ?? "error"}`);
-    }
-  };
-  const seenText = read(BOOT_SEEN_FILE);
+  const seenText = readBoundedFile(dir, BOOT_SEEN_FILE, BOOT_SEEN_MAX_BYTES, {
+    oversizedCode: "boot_seen_invalid",
+    readFailedCode: "boot_read_failed",
+  });
   let seen = { seq: 0, version: 0 };
   if (seenText !== null) {
     const match = SEEN_FORM.exec(seenText);
@@ -171,7 +289,10 @@ export function readBootRecord(dir) {
     if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(version)) throw new VaultDiskError("boot_seen_invalid", `${BOOT_SEEN_FILE} is not {"seq","version"}`);
     seen = { seq, version };
   }
-  const text = read(BOOT_FILE);
+  const text = readBoundedFile(dir, BOOT_FILE, VAULT_RECORD_MAX_BYTES, {
+    oversizedCode: "boot_record_unreadable",
+    readFailedCode: "boot_read_failed",
+  });
   if (text === null) return { record: null, version: 0, seen };
   const version = recordVersion(text);
   if (version === null || recordFormat(text) !== BOOT_FORMAT) throw new VaultDiskError("boot_record_unreadable", `${BOOT_FILE} is not a boot record`);
@@ -183,13 +304,11 @@ export function readBootRecord(dir) {
  * `vault.v1.prev`. Throws VaultDiskError.
  */
 export function readVaultRecord(dir, file = VAULT_FILE) {
-  let text;
-  try {
-    text = readFileSync(join(dir, file), "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT") return { record: null, version: 0 };
-    throw new VaultDiskError("vault_read_failed", `reading ${file}: ${error?.code ?? "error"}`);
-  }
+  const text = readBoundedFile(dir, file, VAULT_RECORD_MAX_BYTES, {
+    oversizedCode: "vault_record_unreadable",
+    readFailedCode: "vault_read_failed",
+  });
+  if (text === null) return { record: null, version: 0 };
   const version = recordVersion(text);
   // A record this code cannot read is never served: the Worker would refuse it anyway, and its version is unknown.
   if (version === null) throw new VaultDiskError("vault_record_unreadable", `${file} is not a vault record`);
@@ -262,6 +381,42 @@ function fsyncDir(dir, fs) {
 }
 
 /**
+ * Remove leftover `.<state-file>.<pid>.<12hex>.tmp` temp files from an earlier crashed atomic write.
+ * Only unlinks regular files matching the exact temp-file pattern (`lstatSync` + `isFile()`); live state
+ * files, symlinks, and non-matching entries are left untouched.
+ */
+export function cleanStaleTempFiles(dir, seams = {}) {
+  const fs = { lstatSync, readdirSync, unlinkSync, ...seams };
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch (error) {
+    throw new VaultDiskError("vault_read_failed", `listing the directory: ${error?.code ?? "error"}`);
+  }
+  const removed = [];
+  for (const name of names) {
+    if (!STALE_TEMP_FORM.test(name)) continue;
+    const path = join(dir, name);
+    let stat;
+    try {
+      stat = fs.lstatSync(path);
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw new VaultDiskError("vault_write_failed", `inspecting a stale temp file: ${error?.code ?? "error"}`);
+    }
+    if (!stat.isFile()) continue;
+    try {
+      fs.unlinkSync(path);
+      removed.push(name);
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw new VaultDiskError("vault_write_failed", `removing a stale temp file: ${error?.code ?? "error"}`);
+    }
+  }
+  return removed;
+}
+
+/**
  * Settle the staged vault records against the boot record on the disk (the module comment): the one staged for
  * `boot.v1` becomes `vault.v1` when above it; with `removeOthers`, every other is removed (at start, when no commit can
  * be in flight, and once a new stage or commit replaces them; a record staged for a box still on its way stays until
@@ -282,22 +437,20 @@ export function reconcileStagedVault(dir, seams = {}, { removeOthers = false } =
   });
   if (staged.length === 0) return null;
   let bootSha = null;
-  try {
-    bootSha = recordSha256(readFileSync(join(dir, BOOT_FILE), "utf8"));
-  } catch (error) {
-    if (error?.code !== "ENOENT") throw new VaultDiskError("boot_read_failed", `reading ${BOOT_FILE}: ${error?.code ?? "error"}`);
-  }
+  const bootText = readBoundedFile(dir, BOOT_FILE, VAULT_RECORD_MAX_BYTES, {
+    oversizedCode: "boot_record_unreadable",
+    readFailedCode: "boot_read_failed",
+  });
+  if (bootText !== null) bootSha = recordSha256(bootText);
   let promoted = null;
   for (const { name, bootSha: forBoot } of staged) {
     const path = join(dir, name);
     if (forBoot === bootSha) {
-      let text;
-      try {
-        text = readFileSync(path, "utf8");
-      } catch (error) {
-        throw new VaultDiskError("vault_read_failed", `reading a staged record: ${error?.code ?? "error"}`);
-      }
-      const version = recordVersion(text);
+      const text = readBoundedFile(dir, name, VAULT_RECORD_MAX_BYTES, {
+        oversizedCode: "vault_record_unreadable",
+        readFailedCode: "vault_read_failed",
+      });
+      const version = text === null ? null : recordVersion(text);
       if (version !== null && version > readVaultRecord(dir).version) {
         // The commit reached boot.v1 and stopped before its vault record took vault.v1's place: finish it.
         try {
@@ -476,7 +629,11 @@ export function vaultDiskHandler({ dir = VAULT_DIR, log = console.log, error = c
         // The vault record this box needs must be staged for exactly this record, at the version the Worker sealed.
         let staged = null;
         try {
-          staged = recordVersion(readFileSync(join(dir, stagedName), "utf8"));
+          const stagedText = readBoundedFile(dir, stagedName, VAULT_RECORD_MAX_BYTES, {
+            oversizedCode: "vault_record_unreadable",
+            readFailedCode: "vault_read_failed",
+          });
+          staged = stagedText === null ? null : recordVersion(stagedText);
         } catch {
           // Not staged: refused below.
         }
@@ -508,6 +665,71 @@ export function vaultDiskHandler({ dir = VAULT_DIR, log = console.log, error = c
       answer(response, 204, null);
     });
   };
+  /** D-10: GET and PUT /v1/lane/policy-floor (persisted min_policy_version beside boot.v1.seen). */
+  const policyFloor = async (request, response) => {
+    if (request.method === "GET") {
+      request.resume();
+      await serial(() => {
+        if (!ready(response)) return;
+        try {
+          const { minPolicyVersion } = readPolicyFloor(dir);
+          answer(response, 200, { min_policy_version: minPolicyVersion.toString() });
+        } catch (thrown) {
+          error(`lane: policy floor disk read failed: ${thrown?.code ?? "error"}`);
+          answer(response, 500, { error: thrown?.code ?? "policy_floor_read_failed" });
+        }
+      });
+      return;
+    }
+    const text = await readBody(request, POLICY_FLOOR_MAX_BYTES);
+    let next = null;
+    if (text !== null) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const keys = Object.keys(parsed);
+          if (keys.length === 1 && keys[0] === "min_policy_version" && typeof parsed.min_policy_version === "string" && U64_DECIMAL.test(parsed.min_policy_version)) {
+            const candidate = BigInt(parsed.min_policy_version);
+            if (candidate >= 0n && candidate <= U64_MAX) next = candidate;
+          }
+        }
+      } catch {
+        next = null;
+      }
+    }
+    if (next === null) {
+      answer(response, 400, { error: "invalid_policy_version" });
+      return;
+    }
+    await serial(() => {
+      if (!ready(response)) return;
+      let held;
+      try {
+        held = readPolicyFloor(dir);
+      } catch (thrown) {
+        error(`lane: policy floor disk read failed before a write: ${thrown?.code ?? "error"}`);
+        answer(response, 500, { error: thrown?.code ?? "policy_floor_read_failed" });
+        return;
+      }
+      if (next < held.minPolicyVersion) {
+        log(`lane: policy floor disk refused version ${next}: the disk has seen ${held.minPolicyVersion}`);
+        answer(response, 409, { error: "policy_version_below", min_policy_version: held.minPolicyVersion.toString() });
+        return;
+      }
+      if (next > held.minPolicyVersion || !held.present) {
+        try {
+          writeAtomic(dir, POLICY_FLOOR_FILE, policyFloorText(next), seams);
+        } catch (thrown) {
+          const code = thrown?.code === "vault_write_uncertain" ? "policy_floor_write_uncertain" : "policy_floor_write_failed";
+          error(`lane: policy floor disk write of version ${next} failed (${code}): ${thrown?.message ?? "error"}`);
+          answer(response, 500, { error: code });
+          return;
+        }
+        log(`lane: policy floor disk wrote min_policy_version ${next}`);
+      }
+      answer(response, 204, null);
+    });
+  };
   const unavailable = (response) => {
     const problem = vaultDirProblem(dir, uid);
     if (problem === null) {
@@ -522,10 +744,19 @@ export function vaultDiskHandler({ dir = VAULT_DIR, log = console.log, error = c
   return async (request, response) => {
     const path = (request.url ?? "").split("?")[0];
     const known =
-      path === VAULT_DISK_PATH || path === VAULT_PREV_DISK_PATH || path === BOOT_DISK_PATH || (path === BOOT_VAULT_PATH && request.method === "PUT") || (path === PAIR_DISK_PATH && request.method === "GET");
+      path === VAULT_DISK_PATH ||
+      path === VAULT_PREV_DISK_PATH ||
+      path === BOOT_DISK_PATH ||
+      path === POLICY_FLOOR_DISK_PATH ||
+      (path === BOOT_VAULT_PATH && request.method === "PUT") ||
+      (path === PAIR_DISK_PATH && request.method === "GET");
     if (!known || (request.method !== "GET" && request.method !== "PUT")) {
       request.resume();
       answer(response, 404, { error: "not_found" });
+      return;
+    }
+    if (path === POLICY_FLOOR_DISK_PATH) {
+      await policyFloor(request, response);
       return;
     }
     if (path === PAIR_DISK_PATH) {
@@ -611,8 +842,18 @@ export function vaultDiskHandler({ dir = VAULT_DIR, log = console.log, error = c
 export async function startVaultDisk({ dir = VAULT_DIR, socketPath, log = console.log, error = console.error, uid, seams } = {}) {
   if (typeof socketPath !== "string" || !socketPath.startsWith("/")) throw new Error("the vault disk socket is an absolute path");
   rmSync(socketPath, { force: true });
-  // No commit is in flight before the socket listens: a record staged for a box that never reached boot.v1 goes, and
-  // one whose box did becomes the vault (a failure here is answered by the first request's own settling).
+  // No commit is in flight before the socket listens: remove any leftover temp files from a prior crash, and
+  // settle staged records (a record staged for a box that never reached boot.v1 goes, one whose box did becomes
+  // the vault; a failure here is answered by the first request's own settling).
+  const initialProblem = vaultDirProblem(dir, uid ?? process.getuid?.() ?? null);
+  if (initialProblem === null) {
+    try {
+      const removed = cleanStaleTempFiles(dir, seams);
+      if (removed.length > 0) log(`lane: vault disk removed ${removed.length} stale temp file(s) at start`);
+    } catch (thrown) {
+      error(`lane: vault disk could not clean stale temp files at start: ${thrown?.code ?? "error"}`);
+    }
+  }
   try {
     const promoted = reconcileStagedVault(dir, seams, { removeOthers: true });
     if (promoted !== null) log(`lane: vault disk finished a boot box commit: vault version ${promoted}`);

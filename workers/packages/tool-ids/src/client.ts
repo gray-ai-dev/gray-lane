@@ -6,7 +6,7 @@
  * (deletion.ts). Pure code: the calls go through the locator the caller hands in (the request's
  * connections, outbound.ts; a deletion's own calls).
  */
-import { durableObjectRetryable, type LocationHint } from "@gray/config";
+import { durableObjectRetryable, type LocationHint } from "@gray/config/gateway";
 import { FIND_MAX_BYTES } from "./find.ts";
 import type { FindAnswer, IssueAnswer, IssuedRow } from "./shard.ts";
 import { everyShard, type ShardPlace } from "./shards.ts";

@@ -109,12 +109,13 @@ interface ClientTool {
   itemId: string;
   callId: string;
   name: string;
+  namespace: string | undefined;
   arguments: string;
   streamed: boolean;
 }
 
 function clientTool(fields: Partial<ClientTool>): ClientTool {
-  return { index: 0n, itemId: "", callId: "", name: "", arguments: "", streamed: false, ...fields };
+  return { index: 0n, itemId: "", callId: "", name: "", namespace: undefined, arguments: "", streamed: false, ...fields };
 }
 
 type Open = "text" | "thinking" | "tool";
@@ -218,8 +219,8 @@ export class StreamTranslator {
    * them, else whole, from the complete call, once it completes. A Responses upstream's complete
    * call is its done item, the one the Responses API's own clients run (Codex and the AI SDK run
    * each `response.output_item.done` item and never its argument deltas), and a relay's deltas may
-   * fall short of it: yylx's gpt-6.1-sol sent only the end of each call's arguments as deltas on 10
-   * of 18 streams (2026-10-17), which built into a client's call would be no call at all. The
+   * fall short of it: some OpenAI-compatible relays emit only the trailing tail of each call's
+   * arguments as deltas, which assembled into a client's call would not be valid JSON. The
    * gateway holds a translated stream from its first call to its end (`StreamStage.releasable`), so
    * the client gets the call no later for it.
    */
@@ -419,9 +420,9 @@ export class StreamTranslator {
             if ((asU64(get(v, "summary_index")) ?? 0n) > 0n && this.reasoningText.get(i) === true) ops.push({ kind: "reasoning", text: "\n\n" });
             break;
           }
-          // The decoder reads a reasoning item's done event sent again, its id and type as before,
-          // as a repeat that adds nothing (yylx, 2026-10-17): the item ends once, so a client does
-          // not get its reasoning twice nor send it back twice.
+          // The decoder reads a duplicate reasoning `output_item.done` event (same id and type)
+          // emitted by a relay as a no-op repeat: the item ends once, so a client does not get
+          // its reasoning twice nor send it back twice.
           case "response.output_item.done": {
             const item = get(v, "item") ?? null;
             if (asStr(get(item, "type")) !== "reasoning") break;
@@ -817,11 +818,23 @@ export class StreamTranslator {
         this.nextIndex += 1n;
         const callId = clientCallId({ id: op.id, signature: op.signature }, undefined);
         const itemId = `fc_${idSeed(this.ctx)}_${index}`;
+        const resolved = this.ctx.toolNamespaces?.get(op.name);
+        const clientName = resolved === undefined ? op.name : resolved.name;
+        const clientNamespace = resolved?.namespace;
+        const addedItem: JsonObject = {
+          type: "function_call",
+          id: itemId,
+          call_id: callId,
+          name: clientName,
+          arguments: "",
+          status: "in_progress",
+        };
+        if (clientNamespace !== undefined) addedItem.namespace = clientNamespace;
         this.event(out, "response.output_item.added", {
           output_index: index,
-          item: { type: "function_call", id: itemId, call_id: callId, name: op.name, arguments: "", status: "in_progress" },
+          item: addedItem,
         });
-        this.setClientTool(op.key, clientTool({ index, itemId, callId, name: op.name }));
+        this.setClientTool(op.key, clientTool({ index, itemId, callId, name: clientName, namespace: clientNamespace }));
         break;
       }
       case "tool_args": {
@@ -841,7 +854,7 @@ export class StreamTranslator {
             this.event(out, "response.function_call_arguments.delta", { item_id: tool.itemId, output_index: tool.index, delta: tool.arguments });
           }
         }
-        const item = {
+        const item: JsonObject = {
           type: "function_call",
           id: tool.itemId,
           call_id: tool.callId,
@@ -849,6 +862,7 @@ export class StreamTranslator {
           arguments: tool.arguments,
           status: "completed",
         };
+        if (tool.namespace !== undefined) item.namespace = tool.namespace;
         this.event(out, "response.function_call_arguments.done", {
           item_id: tool.itemId,
           output_index: tool.index,

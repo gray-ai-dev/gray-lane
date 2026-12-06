@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@gray/attest": "0.0.0",
+    "@gray/client-apps": "0.0.0",
     "@gray/holds": "0.0.0",
     "@gray/json": "0.0.0",
     "@gray/lane": "0.0.0",

@@ -1,4 +1,4 @@
-module github.com/megaeth-labs/gray/deploy/tee/acme
+module github.com/gray-ai-dev/gray-lane/deploy/tee/acme
 
 go 1.27
 

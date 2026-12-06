@@ -93,12 +93,23 @@ export interface DeclineReport {
   readonly dialed: boolean;
   readonly count: number;
   readonly spanMs?: number;
+  /** Consecutive `relay_declined` outcomes after the last dialed response whose request passed `accepted_clients` (`clientAdmitted: true`, B2). */
+  readonly admittedCount?: number;
+  /** Elapsed span (ms) between first and last admitted decline in the trailing run. */
+  readonly admittedSpanMs?: number;
 }
 
 /** Per-mode relay decline activity since the shard's last report (`ShardReport.declinesByMode`). */
 export interface DeclineByModeReport {
   readonly stream?: DeclineReport;
   readonly buffered?: DeclineReport;
+}
+
+/** Additive per-report relay attempt counts used by the root's 15-minute pacing saturation monitor. */
+export interface PacingCounts {
+  readonly dialed: number;
+  readonly declined: number;
+  readonly pacing: number;
 }
 
 /** Supplier failures by kind, as counted between two reports. */
@@ -282,6 +293,8 @@ export interface AcquireInput extends ShardIdentity {
   readonly ended?: readonly EndedRest[];
   /** Whether the request streams (`true` or omitted -> `"stream"`, `false` -> `"buffered"`), for per-mode decline-rest. */
   readonly stream?: boolean;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }
 
 /** A rest an answer ended (`AcquireInput.ended`): its scope, and when the answering attempt was sent (shard clock ms). */
@@ -312,6 +325,8 @@ export interface RetryReserveInput extends ShardIdentity {
   readonly restKey?: string;
   /** Whether the request streams (`true` or omitted -> `"stream"`, `false` -> `"buffered"`), for per-mode decline-rest. */
   readonly stream?: boolean;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }
 
 /**
@@ -352,6 +367,10 @@ export interface PermitToken {
   readonly trial?: boolean;
   /** The rank key whose circuit judges the attempt (`AcquireInput.restKey`); absent: the route's circuit. */
   readonly key?: string;
+  /** Request delivery mode (`stream` or `buffered`) carried on the permit token for restart/reset decline-rest isolation. */
+  readonly mode?: DeclineMode;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }
 
 export type RefusalReason =
@@ -482,8 +501,10 @@ export interface ReleaseInput {
    * gateway of an earlier release, a stream, any other attempt).
    */
   readonly est?: readonly [u: number, c: number];
-  /** Request delivery mode (`false` = buffered, `true`/omitted = stream) carried on release for restart/reset isolation. */
+  /** Request delivery mode (`false` = buffered, `true` = stream) carried on release for restart/reset isolation; absent falls back to token/shard state and skips decline-rest if unknown. */
   readonly stream?: boolean;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }
 
 /**
@@ -552,8 +573,10 @@ export interface NoteInput {
   readonly repeat: boolean;
   /** The attempt's measures (src/circuit.ts `OutcomeMeasure`): a refusal served later is its held attempt's. */
   readonly measure?: OutcomeMeasure;
-  /** Whether the request streams (`false` -> `"buffered"`, `true` or omitted -> `"stream"`), for per-mode decline-rest. */
+  /** Whether the request streams (`false` -> `"buffered"`, `true` -> `"stream"`); absent falls back to `permit.mode` and skips decline-rest if unknown. */
   readonly stream?: boolean;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }
 
 /** One second-opinion gate as operations health shows it (src/retry.ts `GateRow`, plain data). */
@@ -683,6 +706,8 @@ export interface ShardReport extends ShardIdentity {
   readonly declinesByMode?: DeclineByModeReport;
   /** Count of `relay_pacing_declined` outcomes since the last report (excluded from decline-rest; feeds pacing saturation monitor). */
   readonly pacingDeclines?: number;
+  /** Additive attempt counts since the last report (`dialed`, non-pacing `declined`, `pacing`), for pacing saturation share. */
+  readonly pacingCounts?: PacingCounts;
 }
 
 /**
@@ -741,6 +766,8 @@ export interface ProbeClaim {
   readonly key?: string;
   /** Request mode for per-mode decline-rest probes; omitted defaults to `"stream"` for older shards. */
   readonly mode?: DeclineMode;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }
 
 /**
@@ -766,8 +793,10 @@ export interface ProbeResult {
   readonly key?: string;
   /** The attempt's measures (src/circuit.ts `OutcomeMeasure`); absent from a shard before ranking samples. */
   readonly measure?: OutcomeMeasure;
-  /** Request mode of the probe attempt; omitted defaults to `"stream"` (or the mode encoded in a decline-rest probe id). */
+  /** Request mode of the probe attempt; omitted skips decline-rest attribution for non-decline probes (decline-rest probes encode mode in `probeId`). */
   readonly mode?: DeclineMode;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }
 
 /** The probe answered with a success status (`probe_answered`): the requests waiting on it go on as trials. */
@@ -810,6 +839,12 @@ export interface ConfigureInput {
    * version it has seen. Absent: a publisher of an earlier release; the root keeps what it has (the code's defaults).
    */
   readonly recordParams?: RecordParams;
+  /**
+   * True when the route declares a non-empty `accepted_clients` allowlist so `relay_declined` outcomes reflect
+   * client-policy rejections rather than broken supply and must never trip or escalate per-mode decline-rest.
+   * Turning this on immediately clears any active decline-rest slots; absent preserves existing config.
+   */
+  readonly declineRestExempt?: boolean;
 }
 
 /** A rest the gateway files at a root its scope covers, after a failure (gateway inference.ts `restRoute`). */

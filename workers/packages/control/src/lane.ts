@@ -156,6 +156,11 @@ export function isLaneEndpoint(config: Pick<EndpointConfig, "auth">): boolean {
   return config.auth === "lane_relay";
 }
 
+/** Whether `endpoint` is a relay-stack lane endpoint (`auth: "lane_relay"` with `lane.mode === "stack"`). */
+export function isStackEndpoint(config: Pick<EndpointConfig, "auth" | "lane">): boolean {
+  return config.auth === "lane_relay" && config.lane?.mode === "stack";
+}
+
 /**
  * Why a console probe or benchmark may not target this endpoint, or null when it may. A lane relay's
  * accounts are sealed to the TEE and its stored credential is the sentinel; the console's probe would send

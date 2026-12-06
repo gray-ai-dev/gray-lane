@@ -1,4 +1,5 @@
 import semver from "semver";
+import { ACCEPTED_CLIENTS_MAX } from "@gray/client-apps";
 import { DEFAULT_MAX_ITEMS, DEFAULT_MAX_TOTAL_BYTES, LANE_PROTOCOLS, LANE_STACK_VENDORS, OPENAI_COMPATIBLE_VENDORS, POSITIONS, POSITIONS_BY_PROTOCOL, type Position } from "@gray/lane";
 import { EGRESS_TYPES, isValidEgressHost } from "@gray/relay-connector/egress";
 import { z } from "zod";
@@ -304,8 +305,17 @@ export type StackProxyInput = z.infer<typeof stackProxyInputSchema>;
 export const stackAppendInputSchema = z.object({ position: z.enum(POSITIONS), text: z.string() }).strict();
 export type StackAppendInput = z.infer<typeof stackAppendInputSchema>;
 
-/** One route's visibility (`PUT .../routes` body): a mapping of one of the relay's stack endpoints. */
-export const stackRouteInputSchema = z.object({ endpoint_id: z.string(), requested_model: z.string(), protocol: z.string(), visible: z.boolean() }).strict();
+/** One route's visibility and optional accepted-client allowlist (`PUT .../routes` body): a mapping of one of the relay's stack endpoints. */
+export const stackRouteInputSchema = z
+  .object({
+    endpoint_id: z.string(),
+    requested_model: z.string(),
+    protocol: z.string(),
+    visible: z.boolean(),
+    /** Omit to keep the route's existing policy; `null` allows all clients; non-empty array restricts to those confirmed `@gray/client-apps` ids. */
+    accepted_clients: z.array(z.string().min(1)).min(1).max(ACCEPTED_CLIENTS_MAX).nullable().optional(),
+  })
+  .strict();
 export type StackRouteInput = z.infer<typeof stackRouteInputSchema>;
 
 /** Whether `id` is an account, proxy, append or issue id, or a label. */

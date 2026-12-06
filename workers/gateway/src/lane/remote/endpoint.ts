@@ -2,6 +2,7 @@ import {
   acquireInputDtoOf,
   acquireResultOf,
   bridgeCall,
+  ENDPOINT_CLIENT_ADMITTED_HEADER,
   ENDPOINT_DECLINE_PACING_HEADER,
   ENDPOINT_DECLINE_REST_HEADER,
   ENDPOINT_MODE_HEADER,
@@ -19,8 +20,21 @@ import {
   warmInputDtoOf,
   warmResultOf,
 } from "@gray/lane-wire";
-import type { AcquireInput, AcquireResult, NoteInput, PermitToken, ReleaseInput, ReleaseResult, RestInput, RetryReleaseInput, RetryReserveInput, RetryReserveResult, WarmResult } from "@gray/endpoint";
-import type { LocationHint } from "@gray/config";
+import {
+  declineModeOf,
+  type AcquireInput,
+  type AcquireResult,
+  type NoteInput,
+  type PermitToken,
+  type ReleaseInput,
+  type ReleaseResult,
+  type RestInput,
+  type RetryReleaseInput,
+  type RetryReserveInput,
+  type RetryReserveResult,
+  type WarmResult,
+} from "@gray/endpoint";
+import type { LocationHint } from "@gray/config/gateway";
 import type { EndpointLocator, EndpointShardRpc } from "../../endpoints.ts";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
 
@@ -79,22 +93,29 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
   }
 
   async acquire(input: AcquireInput): Promise<AcquireResult> {
-    return acquireResultOf(
+    const mode = declineModeOf(input.stream);
+    const clientAdmitted = input.clientAdmitted === true;
+    const result = acquireResultOf(
       await this.call("endpoint.acquire", bridgeCall("endpoint.acquire", this.#target()), acquireInputDtoOf(input), {
         headers: {
           [ENDPOINT_DECLINE_REST_HEADER]: "1",
-          [ENDPOINT_MODE_HEADER]: input.stream === false ? "buffered" : "stream",
+          [ENDPOINT_MODE_HEADER]: mode,
+          ...(clientAdmitted ? { [ENDPOINT_CLIENT_ADMITTED_HEADER]: "1" } : {}),
         },
       }),
     );
+    return result.ok ? { ...result, permit: { ...result.permit, mode, ...(clientAdmitted ? { clientAdmitted: true } : {}) } } : result;
   }
 
   async release(input: ReleaseInput): Promise<ReleaseResult> {
     const pacing = input.outcome.kind === "not_counted" && input.outcome.reason === "relay_pacing_declined";
     const wireInput: ReleaseInput = pacing ? { ...input, outcome: { kind: "not_counted", reason: "relay_declined" } } : input;
+    const mode = input.stream !== undefined ? declineModeOf(input.stream) : input.permit.mode;
+    const clientAdmitted = input.clientAdmitted === true || input.permit.clientAdmitted === true;
     const headers: Record<string, string> = {
-      ...(input.stream === undefined ? {} : { [ENDPOINT_MODE_HEADER]: input.stream === false ? "buffered" : "stream" }),
+      ...(mode === undefined ? {} : { [ENDPOINT_MODE_HEADER]: mode }),
       ...(pacing ? { [ENDPOINT_DECLINE_PACING_HEADER]: "1" } : {}),
+      ...(clientAdmitted ? { [ENDPOINT_CLIENT_ADMITTED_HEADER]: "1" } : {}),
     };
     const baseOptions = Object.keys(headers).length === 0 ? {} : { headers };
     const hasAfterReset = wireInput.afterReset === true;
@@ -127,15 +148,24 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
   async reserveRetry(input: RetryReserveInput): Promise<RetryReserveResult> {
     return retryReserveResultOf(
       await this.call("endpoint.reserve_retry", bridgeCall("endpoint.reserve_retry", this.#target()), retryReserveInputDtoOf(input), {
-        headers: { [ENDPOINT_MODE_HEADER]: input.stream === false ? "buffered" : "stream" },
+        headers: { [ENDPOINT_MODE_HEADER]: declineModeOf(input.stream) },
       }),
     );
   }
 
   async note(input: NoteInput): Promise<void> {
-    await this.call("endpoint.note", bridgeCall("endpoint.note", this.#target()), noteInputDtoOf(input), {
-      headers: { [ENDPOINT_MODE_HEADER]: input.stream === false ? "buffered" : "stream" },
-    });
+    const mode = input.stream !== undefined ? declineModeOf(input.stream) : input.permit.mode;
+    const clientAdmitted = input.clientAdmitted === true || input.permit.clientAdmitted === true;
+    const headers: Record<string, string> = {
+      ...(mode === undefined ? {} : { [ENDPOINT_MODE_HEADER]: mode }),
+      ...(clientAdmitted ? { [ENDPOINT_CLIENT_ADMITTED_HEADER]: "1" } : {}),
+    };
+    await this.call(
+      "endpoint.note",
+      bridgeCall("endpoint.note", this.#target()),
+      noteInputDtoOf(input),
+      Object.keys(headers).length === 0 ? {} : { headers },
+    );
   }
 
   async releaseRetry(input: RetryReleaseInput): Promise<void> {

@@ -93,6 +93,13 @@ type stackOps struct {
 	loginSlots loginSlots
 	// loginRate bounds one account's sign-in calls in a minute (stack_login.go, -login-calls-per-minute).
 	loginRate loginRate
+	// enforceWholeValuePlaceholders toggles Step 2 enforcement of the whole-value login placeholder rule
+	// (stack_login.go). Step 1 defaults to false (observe-first): value affixes log a structured counter event
+	// and proceed to the post-expansion address check, while existing key/host/path refusals stay refused.
+	enforceWholeValuePlaceholders bool
+	// placeholderObserver counts non-whole-value login placeholder placements by vendor, account, location,
+	// and closed placeholder name (stack_login.go).
+	placeholderObserver loginPlaceholderObserver
 	// tokenCalls: one token-endpoint call per account at a time, the relay's or egress's refresh (stack_persist.go).
 	tokenCalls tokenCalls
 	// familyChanged is closed and replaced when a family is installed or a push lands (wakeLocked), and persistWait

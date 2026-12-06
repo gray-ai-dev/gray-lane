@@ -15,6 +15,7 @@ import (
 // relay call it reports back. The checks of S18/S19 are values (S20a), so this file never parses a body.
 type stack struct {
 	check          stackRequestCheck
+	checkDetailed  stackRequestDetailedCheck
 	newDigester    func() stackEventDigester
 	bodyDigest     stackBodyDigest
 	maxRequests    int
@@ -34,6 +35,10 @@ type stack struct {
 	health *stackHealth
 	// pacing enforces per-account max_concurrency and sliding request windows pre-dial across the VM.
 	pacing *stackPacing
+	// highRiskBetas tracks monotonic per-(account, closed beta rule) hits for P1-280 allow-mode observe/enforce.
+	highRiskBetas *highRiskBetaTracker
+	// excludeBetas tracks monotonic per-(account, header, closed value) hits for P1-280 exclude-mode observe/enforce.
+	excludeBetas *excludeBetaTracker
 	// testsRunning counts the account tests in flight (S44: at most stackTestsMax).
 	testsRunning atomic.Int32
 	// lease is the KMS lease's end the lane last pushed (stack_lease.go): past it, no account of the relay is used.
@@ -64,6 +69,8 @@ func newStack(cfg config, check stackRequestCheck, newDigester func() stackEvent
 	// The health clock, pacing clock and lease bound read st.now / st.afterFunc at each call, so a test's clock replaces all of them.
 	st.health = newStackHealth(func() time.Time { return st.now() })
 	st.pacing = newStackPacing(func() time.Time { return st.now() }, &st.health.pacingRefused)
+	st.highRiskBetas = newHighRiskBetaTracker()
+	st.excludeBetas = newExcludeBetaTracker()
 	st.lease.now = func() time.Time { return st.now() }
 	st.lease.afterFunc = func(wait time.Duration, fire func()) *time.Timer { return st.afterFunc(wait, fire) }
 	st.budget.max.Store(cfg.stackMaxBytes)
@@ -596,6 +603,13 @@ type feedAttempt struct {
 	Appended      json.RawMessage `json:"appended"`
 	// Changed is the relay's own changes (stack_changes.go), absent when it made none.
 	Changed json.RawMessage `json:"changed,omitempty"`
+	// ChangesOverflow is present alongside Changed whenever Changed omitted values or dropped entries past
+	// stackChangedMaxBytes, carrying exact per-side counts, omitted byte totals and pre-truncation SHA-256 digests.
+	ChangesOverflow json.RawMessage `json:"changes_overflow,omitempty"`
+	// AppendedTexts carries the verified UTF-8 preimages of every entry in Appended (absent when Appended is empty).
+	AppendedTexts []stackAppendedText `json:"appended_texts,omitempty"`
+	// Model records the customer's requested /model (nil when absent) and the forwarded upstream /model.
+	Model *stackAttemptModel `json:"model,omitempty"`
 	// TLSHello is stackTLSHelloRelay for a call made in a vendor tunnel: the vendor's TLS handshake had the shape
 	// the relay's software showed egress (mirror_hello.go), not egress's own. Absent for every other call. The entry
 	// writes it into the receipt's `request.forwarded`.

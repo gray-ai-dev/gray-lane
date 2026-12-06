@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./gateway": "./src/gateway.ts",
     "./pg-retry": "./src/pg-retry.ts"
   },
   "scripts": {

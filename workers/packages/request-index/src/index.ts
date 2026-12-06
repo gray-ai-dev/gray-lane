@@ -315,6 +315,18 @@ export interface RouteAttempt {
    */
   readonly estimatedTtftP50Ms?: number;
   readonly estimatedOutputTps?: number;
+  /**
+   * Optional canonical closed-list `not_dialed` / attempt code (`@gray/lane-wire` `ROUTE_ATTEMPT_CODES`),
+   * never free text: coerced to `"unknown"` when outside the closed token set, omitted when absent.
+   */
+  readonly code?: string;
+  /** Optional relay-local 4xx HTTP status (`400..499`) when `code === "relay_error_status"` (N4). */
+  readonly relayStatus?: number;
+  /**
+   * True when the dispatcher checked and admitted this request against a non-empty `accepted_clients`
+   * allowlist on this route (B2). Omitted on unrestricted routes and pre-filter entries.
+   */
+  readonly clientAdmitted?: boolean;
 }
 
 /** The most images an image attempt may say it delivered: the images API's largest `n` (@gray/media images.ts `MAX_N`). */
@@ -816,6 +828,22 @@ function parseRoutes(v: unknown): RouteActivity[] {
   });
 }
 
+/** Strict closed snake_case token pattern for `RouteAttempt.code`: never allows free text, spaces, or punctuation. */
+const ROUTE_ATTEMPT_CODE_TOKEN = /^[a-z][a-z0-9_]{0,63}$/;
+
+/** Normalizes an optional `RouteAttempt.code` on parse: keeps closed snake_case tokens, coerces free text to `"unknown"`, omits empty/absent. */
+function routeAttemptCodeOf(v: unknown): { readonly code?: string } {
+  if (typeof v !== "string" || v.length === 0) return {};
+  return { code: ROUTE_ATTEMPT_CODE_TOKEN.test(v) ? v : "unknown" };
+}
+
+/** Normalizes an optional relay-local 4xx HTTP status (`400..499`), kept only when `code === "relay_error_status"`. */
+function routeAttemptRelayStatusOf(code: string | undefined, v: unknown): { readonly relayStatus?: number } {
+  if (code !== "relay_error_status") return {};
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 400 || v > 499) return {};
+  return { relayStatus: v };
+}
+
 /** A row's `routeAttempts`, each exactly a `RouteAttempt` with its closed words; members it does not know are not kept. */
 export function parseRouteAttempts(v: unknown): RouteAttempt[] {
   if (!Array.isArray(v)) throw new InvalidRow("routeAttempts", "must be an array");
@@ -848,6 +876,12 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       ...withDeliveredImages(o),
       // r29: a buffered text attempt's recorded estimates, each or neither, never refusing the list.
       ...attemptEstimatesOf(protocol, measures.streamed, o),
+      // Optional closed-list attempt code (never free text; coerces free text to `"unknown"`).
+      ...(() => {
+        const coded = routeAttemptCodeOf(o.code);
+        return { ...coded, ...routeAttemptRelayStatusOf(coded.code, o.relayStatus) };
+      })(),
+      ...(o.clientAdmitted === true ? { clientAdmitted: true } : {}),
     };
   });
 }
@@ -881,6 +915,9 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   deliveredImages: "delivered_images",
   estimatedTtftP50Ms: "estimated_ttft_p50_ms",
   estimatedOutputTps: "estimated_output_tps",
+  code: "code",
+  relayStatus: "relay_status",
+  clientAdmitted: "client_admitted",
 });
 
 /**

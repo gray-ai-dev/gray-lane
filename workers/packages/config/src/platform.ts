@@ -7,19 +7,44 @@ function hasBridgeResetTrue(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { bridgeReset?: unknown }).bridgeReset === true;
 }
 
+const CODE_UPDATED_RESET_MESSAGE = "Durable Object reset because its code was updated";
+const STORAGE_RESET_PREFIXES = [
+  "Internal error in Durable Object storage caused object to be reset",
+  "Internal error while starting up Durable Object storage caused object to be reset",
+  "Durable Object storage operation exceeded timeout which caused object to be reset",
+] as const;
+
+function errorText(error: unknown): string {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return raw.startsWith("Error: ") ? raw.slice("Error: ".length) : raw;
+}
+
+/**
+ * The object was reset because its Worker code was updated during a deploy
+ * ("Durable Object reset because its code was updated.", https://developers.cloudflare.com/durable-objects/observability/troubleshooting/).
+ * Excludes `.overloaded === true` and storage resets (which remain error-level).
+ */
+export function durableObjectCodeUpdatedReset(error: unknown): boolean {
+  if (durableObjectOverloaded(error)) return false;
+  return errorText(error).startsWith(CODE_UPDATED_RESET_MESSAGE);
+}
+
 /**
  * The object was reset, in the platform's own words: a deploy reached it ("Durable Object reset because its code was
- * updated.", https://developers.cloudflare.com/durable-objects/observability/troubleshooting/), its storage failed
- * ("Internal error in Durable Object storage caused object to be reset.", staging 2026-10-29 05:24:13Z), or the lane
- * bridge propagated a DO reset via `.bridgeReset === true`. It restarts at once with its storage, so the next try may go
- * to the same object, once, on a new stub (P7). Any other failure (a lost connection, an overloaded object, no answer)
- * may leave it stalled or alive with the call taken.
+ * updated.", https://developers.cloudflare.com/durable-objects/observability/troubleshooting/), its storage failed or
+ * timed out ("Internal error in Durable Object storage caused object to be reset.", staging 2026-10-29 05:24:13Z;
+ * "Internal error while starting up Durable Object storage caused object to be reset.", production 2026-11;
+ * "Durable Object storage operation exceeded timeout which caused object to be reset."), or the lane bridge propagated
+ * a DO reset via `.bridgeReset === true`. It restarts at once with its storage, so the next try may go to the same
+ * object, once, on a new stub (P7). Any other failure (a lost connection, an overloaded object, no answer) may leave
+ * it stalled or alive with the call taken.
  */
 export function durableObjectReset(error: unknown): boolean {
   if (durableObjectOverloaded(error)) return false;
   if (hasBridgeResetTrue(error)) return true;
-  const message = error instanceof Error ? error.message : "";
-  return message.startsWith("Durable Object reset because its code was updated") || message.startsWith("Internal error in Durable Object storage caused object to be reset");
+  if (durableObjectCodeUpdatedReset(error)) return true;
+  const message = errorText(error);
+  return STORAGE_RESET_PREFIXES.some((prefix) => message.startsWith(prefix));
 }
 
 /**

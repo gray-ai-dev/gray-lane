@@ -1,4 +1,4 @@
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 
 /**
  * The tunables the root and the shards run with. Every value comes from @gray/config, where each

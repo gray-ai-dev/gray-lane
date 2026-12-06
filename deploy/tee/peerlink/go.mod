@@ -1,4 +1,4 @@
-module github.com/megaeth-labs/gray/deploy/tee/peerlink
+module github.com/gray-ai-dev/gray-lane/deploy/tee/peerlink
 
 go 1.27
 

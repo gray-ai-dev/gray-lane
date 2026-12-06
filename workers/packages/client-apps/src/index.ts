@@ -213,3 +213,15 @@ export function declarable(): [string, string][] {
 export function label(id: string): string {
   return CATALOG.apps.get(id)?.name ?? (id.startsWith("ua:") ? id.slice("ua:".length) : id);
 }
+
+export {
+  ACCEPTED_CLIENTS_MAX,
+  CONFIRMED_CLIENT_APP_IDS,
+  canonicalAcceptedClients,
+  clientAdmitted,
+  isConfirmedClientAppId,
+  partitionAcceptedClients,
+  validateAcceptedClients,
+  type AcceptedClientsValidation,
+  type PartitionedAcceptedClients,
+} from "./policy.ts";

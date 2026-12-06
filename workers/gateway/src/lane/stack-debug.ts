@@ -1,11 +1,12 @@
 import { sha256BareHex, signDebugShare, type DebugShare, type DebugSigner } from "@gray/attest";
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import type { Json } from "@gray/json";
 import type { PeerDebugEnvelopeDto, PeerDebugRefusalCode, StackDebugShare } from "@gray/lane-wire";
 import { readDebugRequest, RELAY_DEBUG_RECORD_MAX_BYTES, sealDebugAnswer } from "@gray/relay-connector";
 import { bridgeFetch, type LaneEnv } from "./deps.ts";
 import { StackConfigClient } from "./remote/stack.ts";
-import { capturedBytes, debugRecordOf, type CapturedCall } from "./stack-debug-record.ts";
+import { KeyedSingleFlight, SingleFlight } from "./single-flight.ts";
+import { capturedBytes, debugRecordOf, sanitizeCapturedCall, type CapturedCall, type CapturedCallInput } from "./stack-debug-record.ts";
 import type { LaneProcessState } from "./state.ts";
 
 /**
@@ -13,11 +14,11 @@ import type { LaneProcessState } from "./state.ts";
  *
  * **What is kept.** Every call the backend makes (a request an entry forwarded) leaves its capture here, by the rid
  * the container saw: the client's bytes, egress's records of each call that named the rid (the body it forwarded,
- * the vendor's status, headers and error body, the account, the times, the end) and the bytes the client was
- * written (`stack-debug-record.ts`). All of it is what Gray's own programs saw; the relay's software cannot add to
- * it. A capture lives `DEBUG_CAPTURE_MS` (the entry keeps the receipt a grant needs that long), within
- * `DEBUG_CAPTURE_MAX_BYTES` for all of them, the oldest leaving first; nothing of it leaves the VM unless a grant
- * takes it.
+ * the vendor's status, headers and structured error metadata without raw error bodies, the account, the times, the end)
+ * and the bytes the client was written (`stack-debug-record.ts`). All of it is what Gray's own programs saw; the
+ * relay's software cannot add to it. A capture lives `DEBUG_CAPTURE_MS` (the entry keeps the receipt a grant needs that
+ * long), within `DEBUG_CAPTURE_MAX_BYTES` for all of them, the oldest leaving first; nothing of it leaves the VM unless
+ * a grant takes it.
  *
  * **A grant.** Only on an entry's debug hop (`POST /v1/peer/debug/<rid>`, signed by an entry this VM verified at
  * hello), which the entry sends only for a request whose customer authorized it with the key that made it. The
@@ -89,11 +90,11 @@ export class StackDebugStore {
   readonly #held = new Map<string, HeldDebugRecord>();
   /** The customer's request id → the rid of its newest kept record (or newest record when none was kept). */
   readonly #byRequest = new Map<string, string>();
-  readonly #running = new Map<string, Promise<DebugGrantOutcome>>();
+  readonly #running = new KeyedSingleFlight<string, DebugGrantOutcome>();
   #grants: number[] = [];
   #heldBytes = 0;
   readonly #outbox = new Map<string, StackDebugShare>();
-  #reporting: Promise<void> | null = null;
+  readonly #reporting = new SingleFlight<void>();
 
   constructor(deps: StackDebugDeps) {
     this.#deps = deps;
@@ -118,20 +119,21 @@ export class StackDebugStore {
     return this.#captureBytes;
   }
 
-  /** A backend call ended: keep what Gray's programs saw of it for a grant, within the time and the byte bound. */
-  capture(call: CapturedCall): void {
+  /** A backend call ended: strip raw `errorBody` bytes immediately and keep what Gray's programs saw within the time and byte bounds. */
+  capture(call: CapturedCallInput): void {
     const now = this.#deps.now();
     this.#sweep(now);
     if (this.#deps.relayKey === null) return;
+    const sanitized = sanitizeCapturedCall(call);
     const max = this.#deps.captureMaxBytes ?? DEBUG_CAPTURE_MAX_BYTES;
-    const size = capturedBytes(call);
+    const size = capturedBytes(sanitized);
     if (size > max) return;
-    const previous = this.#captures.get(call.rid);
+    const previous = this.#captures.get(sanitized.rid);
     if (previous !== undefined) {
-      this.#captures.delete(call.rid);
+      this.#captures.delete(sanitized.rid);
       this.#captureBytes -= previous.size;
     }
-    this.#captures.set(call.rid, { call, size, expiresAt: now + DEBUG_CAPTURE_MS });
+    this.#captures.set(sanitized.rid, { call: sanitized, size, expiresAt: now + DEBUG_CAPTURE_MS });
     this.#captureBytes += size;
     while (this.#captureBytes > max) {
       const oldest = this.#captures.entries().next();
@@ -149,11 +151,7 @@ export class StackDebugStore {
     const rid = envelope.inner_receipt_id.slice("rcpt_".length);
     const known = this.#held.get(rid);
     if (known !== undefined) return Promise.resolve({ ok: true, share: known.share });
-    const running = this.#running.get(rid);
-    if (running !== undefined) return running;
-    const started = this.#take(envelope, rid, now).finally(() => this.#running.delete(rid));
-    this.#running.set(rid, started);
-    return started;
+    return this.#running.run(rid, () => this.#take(envelope, rid, now));
   }
 
   /** The held record gray-relay names, by the customer's request id or the container's rid; null when none is held. */
@@ -174,23 +172,22 @@ export class StackDebugStore {
 
   /** Send what waits for the console, at most one call at a time; a failure keeps it for the next. */
   report(): Promise<void> {
-    if (this.#reporting !== null || this.#outbox.size === 0) return this.#reporting ?? Promise.resolve();
-    const batch = [...this.#outbox.entries()].slice(0, 32);
-    this.#reporting = this.#deps
-      .report(this.#deps.relayId, batch.map(([, share]) => share))
-      .then(
-        () => {
-          // A report made again while this one was out stays for the next call.
-          for (const [key, share] of batch) if (this.#outbox.get(key) === share) this.#outbox.delete(key);
-        },
-        (thrown: unknown) => {
-          console.error(JSON.stringify({ level: "error", event: "lane_debug_report_failed", code: thrown instanceof Error ? thrown.name : "error" }));
-        },
-      )
-      .finally(() => {
-        this.#reporting = null;
-      });
-    return this.#reporting;
+    if (!this.#reporting.active && this.#outbox.size === 0) return Promise.resolve();
+    return this.#reporting.run(() => {
+      const batch = [...this.#outbox.entries()].slice(0, 32);
+      if (batch.length === 0) return Promise.resolve();
+      return this.#deps
+        .report(this.#deps.relayId, batch.map(([, share]) => share))
+        .then(
+          () => {
+            // A report made again while this one was out stays for the next call.
+            for (const [key, share] of batch) if (this.#outbox.get(key) === share) this.#outbox.delete(key);
+          },
+          (thrown: unknown) => {
+            console.error(JSON.stringify({ level: "error", event: "lane_debug_report_failed", code: thrown instanceof Error ? thrown.name : "error" }));
+          },
+        );
+    });
   }
 
   async #take(envelope: PeerDebugEnvelopeDto, rid: string, now: number): Promise<DebugGrantOutcome> {
@@ -303,21 +300,6 @@ export async function answerRelayDebug(store: StackDebugStore, value: Json, nowM
 }
 
 const stores = new WeakMap<LaneProcessState, StackDebugStore | null>();
-let keyProblemLogged = false;
-
-/** The measured relay key the entrypoint bound (`LANE_STACK_RELAY_KEY`, 64 hex), or null. */
-export function measuredRelayKey(env: Readonly<Record<string, unknown>>): Uint8Array | null {
-  const text = env.LANE_STACK_RELAY_KEY;
-  if (typeof text !== "string" || text === "") return null;
-  if (!/^[0-9a-f]{64}$/.test(text)) {
-    if (!keyProblemLogged) console.error("lane debug sharing off: LANE_STACK_RELAY_KEY is not 64 lower-case hex");
-    keyProblemLogged = true;
-    return null;
-  }
-  const out = new Uint8Array(32);
-  for (let i = 0; i < 32; i += 1) out[i] = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
-  return out;
-}
 
 /** The boot's debug store, made at first use; null outside the relay-stack layout. */
 export function stackDebugOf(state: LaneProcessState, env: LaneEnv & Readonly<Record<string, unknown>>, cfg: GatewayConfig): StackDebugStore | null {
@@ -337,7 +319,7 @@ export function stackDebugOf(state: LaneProcessState, env: LaneEnv & Readonly<Re
   });
   const store = new StackDebugStore({
     relayId,
-    relayKey: measuredRelayKey(env),
+    relayKey: state.stackRelayKey,
     keysetDigest: state.keysetDigest,
     receiptKeyId: state.receiptKeyId,
     signer: state.signer,

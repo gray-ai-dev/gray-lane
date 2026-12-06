@@ -1,7 +1,7 @@
 import { get, isObject, setMember, type Json, type JsonObject } from "@gray/json";
 import { z } from "zod";
 import { jcsBytes } from "./canonical.ts";
-import { bytesToLowerHex, isDigestField } from "./digest.ts";
+import { bytesToLowerHex, isDigestField, isLowerHexOf } from "./digest.ts";
 import { ed25519VerifyHex } from "./ed25519.ts";
 import {
   EVENT_REQUEST_RECEIVED,
@@ -20,8 +20,11 @@ import {
   relayPolicyAppliedEvent,
   relayPolicyRefusedEvent,
   relayStackAppendedEvent,
+  relayStackAppendedTextsEvent,
   relayStackChangedEvent,
+  relayStackChangesOverflowEvent,
   relayStackFeedIncompleteEvent,
+  relayStackModelEvent,
   requestContinuationExpandedEvent,
   requestModifiedEvent,
   requestTranslatedEvent,
@@ -35,7 +38,9 @@ import {
   upstreamVerifiedEvent,
   type EventLogIssue,
   type RelayAppend,
+  type RelayAppendedText,
   type RelayStackChanges,
+  type RelayStackChangesOverflow,
   type RequestModifiedOp,
   type StackDroppedKind,
   type StackEndReason,
@@ -139,6 +144,14 @@ export interface ReceiptDocument {
    * document parsed and written again is the one that was signed.
    */
   readonly retention_seconds?: bigint;
+  /**
+   * Entry-attested Ed25519 relay signing public keys for peer attempts, keyed by canonical decimal attempt number
+   * (`"1"`, `"2"`, ...): set on an entry's outer peer receipt when peer attempts carry verified relay keys, absent
+   * on every other receipt, and absent from the parsed document too so a document parsed and written again is the one
+   * that was signed. Covered by the receipt's Ed25519 signature; a verifier that predates this member ignores it and
+   * still verifies the document.
+   */
+  readonly peer_relay_keys?: Readonly<Record<string, string>>;
 }
 
 /** The largest `retention_seconds` a receipt carries: 2^32 - 1 seconds, about 136 years. */
@@ -147,6 +160,21 @@ export const RECEIPT_RETENTION_SECONDS_MAX = 0xffff_ffffn;
 /** Whether `value` is a `retention_seconds` a receipt may carry: 1 ..= 2^32 - 1. */
 export function isReceiptRetentionSeconds(value: unknown): value is bigint {
   return typeof value === "bigint" && value >= 1n && value <= RECEIPT_RETENTION_SECONDS_MAX;
+}
+
+/** Canonical decimal attempt number key (1 ..= 2^64 - 1, no leading zeros) for `peer_relay_keys`. */
+const PEER_RELAY_KEY_ATTEMPT = /^[1-9][0-9]{0,19}$/;
+
+/** Whether `value` is a non-empty map from canonical attempt numbers to 64-char lowercase hex Ed25519 public keys. */
+export function isPeerRelayKeys(value: unknown): value is Readonly<Record<string, string>> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) return false;
+  for (const [attempt, publicKey] of entries) {
+    if (!PEER_RELAY_KEY_ATTEMPT.test(attempt) || !isU64(BigInt(attempt))) return false;
+    if (typeof publicKey !== "string" || !isLowerHexOf(publicKey, 32)) return false;
+  }
+  return true;
 }
 
 /** What the producer knows when it opens a receipt. */
@@ -169,6 +197,8 @@ export interface ReceiptMetadata {
   readonly arrival?: typeof RECEIPT_ARRIVAL_GRAY_API;
   /** How long the producer keeps the receipt, in seconds (`retention_seconds`); absent, the document has no such member. */
   readonly retentionSeconds?: bigint;
+  /** Entry-attested Ed25519 relay signing public keys per peer attempt (`peer_relay_keys`); absent on non-peer receipts. */
+  readonly peerRelayKeys?: Readonly<Record<string, string>>;
 }
 
 /** A finalized receipt: the served document bytes and the ids a store needs without parsing it. */
@@ -236,6 +266,10 @@ export const receiptDocumentSchema = z.object({
   // Optional and never filled in: a document parsed and written again (a peer hop's inner receipt) must be the one
   // that was signed, so an absent member stays absent, as `arrival`.
   retention_seconds: z.bigint().refine(isReceiptRetentionSeconds, "retention_seconds is an integer, 1 ..= 2^32 - 1").optional(),
+  peer_relay_keys: z
+    .record(z.string(), z.string())
+    .refine(isPeerRelayKeys, "peer_relay_keys maps canonical attempt numbers to 64-char lowercase hex Ed25519 public keys and is non-empty")
+    .optional(),
 });
 
 export type ParseReceiptResult =
@@ -452,6 +486,27 @@ export class ReceiptBuilder {
   }
 
   /**
+   * Structured overflow summary for attempt `n` when `relay_stack.changed` omitted values or dropped entries:
+   * sits right after `relay_stack.changed`, carrying exact omitted counts, byte totals and SHA-256 commitments.
+   */
+  addRelayStackChangesOverflow(input: { readonly n: bigint; readonly overflow: RelayStackChangesOverflow }): void {
+    this.#push(relayStackChangesOverflowEvent(input));
+  }
+
+  /**
+   * Deduplicated UTF-8 preimage texts of templates appended across the stack receipt's attempts: sits once
+   * after all attempt groups and before `relay_stack.feed_incomplete` and `response.returned`.
+   */
+  addRelayStackAppendedTexts(input: { readonly texts: readonly RelayAppendedText[]; readonly omitted: bigint }): void {
+    this.#push(relayStackAppendedTextsEvent(input));
+  }
+
+  /** Requested model (or null) and forwarded upstream model for attempt `n`, before `request.forwarded`. */
+  addRelayStackModel(input: { readonly n: bigint; readonly requestedModel: string | null; readonly upstreamModel: string }): void {
+    this.#push(relayStackModelEvent(input));
+  }
+
+  /**
    * Relay stack (S26): the call egress accepted for the current attempt, from its `attempt` record
    * (`bodySha256` is the record's bare-hex `body_sha256`, written as `body_hash`; `bodyJcsSha256` its
    * `body_jcs_sha256`; `tlsHello` its `tls_hello`, when the call was made in a vendor tunnel).
@@ -550,6 +605,9 @@ export class ReceiptBuilder {
     if (metadata.retentionSeconds !== undefined && !isReceiptRetentionSeconds(metadata.retentionSeconds)) {
       throw new ReceiptError("invalid_metadata", "retention_seconds is 1 ..= 2^32 - 1 seconds");
     }
+    if (metadata.peerRelayKeys !== undefined && !isPeerRelayKeys(metadata.peerRelayKeys)) {
+      throw new ReceiptError("invalid_metadata", "peer_relay_keys maps canonical attempt numbers to 64-char lowercase hex Ed25519 public keys and is non-empty");
+    }
     if (this.#events.length === 0) throw new ReceiptError("empty_receipt", "cannot finalize a receipt with no events");
     const first = this.#events[0];
     if (first === undefined || eventType(first) !== EVENT_REQUEST_RECEIVED) {
@@ -562,6 +620,13 @@ export class ReceiptBuilder {
     if (key === undefined) throw new ReceiptError("unknown_receipt_key", `the provider holds no receipt key ${keyId}`);
     if (key.algo !== ALGO_ED25519) throw new ReceiptError("unsupported_algo", `unsupported receipt key algorithm: ${key.algo}`);
 
+    let peerRelayKeysPayload: JsonObject | undefined;
+    if (metadata.peerRelayKeys !== undefined) {
+      peerRelayKeysPayload = {};
+      for (const [attempt, publicKey] of Object.entries(metadata.peerRelayKeys)) {
+        setMember(peerRelayKeysPayload, attempt, publicKey);
+      }
+    }
     const payload: JsonObject = {
       api_version: metadata.arrival === undefined ? ACI_API_VERSION : RECEIPT_API_VERSION_GRAY_API,
       receipt_id: metadata.receiptId,
@@ -576,6 +641,7 @@ export class ReceiptBuilder {
       ...(metadata.relayImage === undefined ? {} : { relay_image: metadata.relayImage }),
       ...(metadata.arrival === undefined ? {} : { arrival: metadata.arrival }),
       ...(metadata.retentionSeconds === undefined ? {} : { retention_seconds: metadata.retentionSeconds }),
+      ...(peerRelayKeysPayload === undefined ? {} : { peer_relay_keys: peerRelayKeysPayload }),
     };
     const signature = await keys.signReceipt(key.key_id, jcsBytes(payload));
     const signatureHex = bytesToLowerHex(signature);

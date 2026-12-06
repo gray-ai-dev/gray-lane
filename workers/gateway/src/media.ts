@@ -1,5 +1,5 @@
 import { accountSettings } from "@gray/account";
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import type { MediaRoute, MediaSettings } from "@gray/media";
 import type { RouteRecord } from "./snapshot.ts";
 

@@ -10,6 +10,7 @@ import { customerRates, storedEvidence, usageCost } from "@gray/ledger-keys";
 import { type ApiRequest, DEFAULT_RESERVED_SECONDS, VIDEO_CREATE_RESPONSE_BYTES, videoJobId } from "@gray/media";
 import { ZERO_COUNTERS } from "@gray/protocol";
 import { workspaceHome } from "../account.ts";
+import { authClockTimers } from "../clock.ts";
 import { verifyStaleKey } from "../customer-edge-auth.ts";
 import { countedFailure } from "../dispatcher.ts";
 import { judgeEvidence, mediaEvidence } from "../evidence.ts";
@@ -48,6 +49,7 @@ export async function replayEntryVideo(run: ApiRunCore, snapshot: GatewaySnapsho
   const io = videoIo(run);
   if (io === null) return null;
   if (snapshotStale) {
+    const staleClockTimers = authClockTimers(run.deps.clock, run.deps.waitTimers);
     const staleErr = await verifyStaleKey({
       key,
       snapshot,
@@ -56,7 +58,7 @@ export async function replayEntryVideo(run: ApiRunCore, snapshot: GatewaySnapsho
       timeoutMs: Math.min(run.deps.cfg.internalCallTimeoutMs, run.budget.preWait(run.deps.cfg.internalCallTimeoutMs)),
       event: "video_replay_key_check_failed",
       outbound: run.outbound,
-      ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
+      ...(staleClockTimers === undefined ? {} : { clockTimers: staleClockTimers }),
       lane: true,
     });
     if (staleErr !== null) {

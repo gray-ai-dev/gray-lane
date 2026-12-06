@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -73,6 +74,23 @@ const (
 	placeholderUsername = "{{gray.username}}"
 	placeholderPassword = "{{gray.password}}"
 	placeholderTOTP     = "{{gray.totp}}"
+
+	// Closed location kinds for the whole-value login placeholder rule and its observe/enforce logs.
+	placeholderLocJSONKey         = "json_key"
+	placeholderLocJSONValueAffix  = "json_value_affix"
+	placeholderLocFormKey         = "form_key"
+	placeholderLocFormValueAffix  = "form_value_affix"
+	placeholderLocQueryKey        = "query_key"
+	placeholderLocQueryValueAffix = "query_value_affix"
+	placeholderLocURLHost         = "url_host"
+	placeholderLocURLPath         = "url_path"
+
+	// loginPlaceholderObservedEvent is the structured log event emitted whenever a non-whole-value login
+	// placeholder is seen (in Step 1 observe mode and Step 2 enforce mode). It carries only closed strings,
+	// the vendor ID, the opaque account ID, and the counter value; never secrets, expanded text, or request bytes.
+	loginPlaceholderObservedEvent = "login_placeholder_not_whole_value_observed"
+	// loginPlaceholderCounterCap bounds the per-(vendor, account_id, location, placeholder) counter map in memory.
+	loginPlaceholderCounterCap = 16384
 )
 
 // loginHostRule is one host of a password account's sign-in steps: the paths it opens (nil: every path but the refused
@@ -182,7 +200,7 @@ func loginRefusalStatus(code string) (int, bool) {
 		return http.StatusForbidden, true
 	case errLoginHostRefused, errLoginMethodRefused, errLoginPathRefused:
 		return http.StatusBadRequest, true
-	case errLoginHeaderRefused, errLoginBodyRefused, errLoginPlaceholderRefused, errLoginGrantRefused:
+	case errLoginHeaderRefused, errLoginBodyRefused, errLoginPlaceholderRefused, errLoginPlaceholderNotWholeValue, errLoginGrantRefused:
 		return http.StatusUnprocessableEntity, true
 	case errLoginBodyTooLarge:
 		return http.StatusRequestEntityTooLarge, true
@@ -345,7 +363,11 @@ func writeLoginRefusal(w http.ResponseWriter, code, header string) {
 		writeRefusal(w, code)
 		return
 	}
-	writeError(w, status, errorBody{Error: code, Header: header})
+	body := errorBody{Error: code, Header: header}
+	if code == errLoginPlaceholderNotWholeValue {
+		body.Detail = loginPlaceholderNotWholeValueDetail
+	}
+	writeError(w, status, body)
 }
 
 // loginDeniedWords are words of a sign-in path that would send text the call chose to an address it names, or store it
@@ -468,6 +490,183 @@ func formNamesAddress(raw string, names func(string) bool) bool {
 	return false
 }
 
+type placeholderObserveKey struct {
+	vendor      string
+	accountID   string
+	location    string
+	placeholder string
+}
+
+type placeholderVendorLocKey struct {
+	vendor   string
+	location string
+}
+
+// loginPlaceholderObserver tracks non-whole-value placeholder observations per vendor, account, location,
+// and closed placeholder name for the Step 1 observe-first rollout.
+type loginPlaceholderObserver struct {
+	mu        sync.Mutex
+	counts    map[placeholderObserveKey]uint64
+	vendorLoc map[placeholderVendorLocKey]uint64
+	all       uint64
+}
+
+func (p *loginPlaceholderObserver) record(vendor, accountID, location, placeholder string) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.counts == nil {
+		p.counts = map[placeholderObserveKey]uint64{}
+	}
+	if p.vendorLoc == nil {
+		p.vendorLoc = map[placeholderVendorLocKey]uint64{}
+	}
+	p.all++
+	vlKey := placeholderVendorLocKey{vendor: vendor, location: location}
+	p.vendorLoc[vlKey]++
+	key := placeholderObserveKey{vendor: vendor, accountID: accountID, location: location, placeholder: placeholder}
+	if _, ok := p.counts[key]; ok || len(p.counts) < loginPlaceholderCounterCap {
+		p.counts[key]++
+		return p.counts[key]
+	}
+	return p.vendorLoc[vlKey]
+}
+
+func (p *loginPlaceholderObserver) count(vendor, location string) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.vendorLoc[placeholderVendorLocKey{vendor: vendor, location: location}]
+}
+
+func (p *loginPlaceholderObserver) countFor(vendor, accountID, location, placeholder string) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.counts[placeholderObserveKey{vendor: vendor, accountID: accountID, location: location, placeholder: placeholder}]
+}
+
+func (p *loginPlaceholderObserver) total() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.all
+}
+
+type loginPlaceholderObservedLog struct {
+	Level       string `json:"level"`
+	Event       string `json:"event"`
+	Mode        string `json:"mode"`
+	Vendor      string `json:"vendor"`
+	AccountID   string `json:"account_id"`
+	Location    string `json:"location"`
+	Placeholder string `json:"placeholder"`
+	Count       uint64 `json:"count"`
+}
+
+func (o *stackOps) recordNonWholeValuePlaceholder(vendor, accountID, location, placeholder string) {
+	if o == nil {
+		return
+	}
+	count := o.placeholderObserver.record(vendor, accountID, location, placeholder)
+	if o.srv == nil || o.srv.logger == nil {
+		return
+	}
+	// Step 1 observe hits emit level="alert" because prefix/suffix concatenation without "@" still expands
+	// and reaches the vendor's login host until Step 2 enforce mode is enabled (ceiling 2026-12-18).
+	level := "alert"
+	mode := "observe"
+	if o.enforceWholeValuePlaceholders {
+		level = "warn"
+		mode = "enforce"
+	}
+	payload, err := json.Marshal(loginPlaceholderObservedLog{
+		Level:       level,
+		Event:       loginPlaceholderObservedEvent,
+		Mode:        mode,
+		Vendor:      vendor,
+		AccountID:   accountID,
+		Location:    location,
+		Placeholder: placeholder,
+		Count:       count,
+	})
+	if err != nil {
+		return
+	}
+	o.srv.logger.Print(string(payload))
+}
+
+func (o *stackOps) accountVendor(accountID string) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.leaseEnded(o.now()) {
+		o.dropForLeaseLocked()
+		return ""
+	}
+	if account := o.accounts[accountID]; account != nil {
+		return account.vendor
+	}
+	return ""
+}
+
+// isWholePlaceholder reports whether s is exactly one supported login placeholder with no surrounding text.
+func isWholePlaceholder(s string) bool {
+	return s == placeholderUsername || s == placeholderPassword || s == placeholderTOTP
+}
+
+// observedKnownPlaceholderName returns the first supported placeholder appearing in s, or "" if none does.
+func observedKnownPlaceholderName(s string) string {
+	for rest := s; ; {
+		i := strings.Index(rest, placeholderMark)
+		if i < 0 {
+			return ""
+		}
+		rest = rest[i:]
+		switch {
+		case strings.HasPrefix(rest, placeholderUsername):
+			return placeholderUsername
+		case strings.HasPrefix(rest, placeholderPassword):
+			return placeholderPassword
+		case strings.HasPrefix(rest, placeholderTOTP):
+			return placeholderTOTP
+		}
+		rest = rest[len(placeholderMark):]
+	}
+}
+
+// observedPlaceholderName maps any string holding placeholderMark to a closed placeholder name
+// (one of the supported placeholders, or "unknown"), so no request-controlled bytes reach logs or counters.
+func observedPlaceholderName(s string) string {
+	if !strings.Contains(s, placeholderMark) {
+		return ""
+	}
+	if name := observedKnownPlaceholderName(s); name != "" {
+		return name
+	}
+	return "unknown"
+}
+
+func placeholderInHost(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if name := observedPlaceholderName(host); name != "" {
+		return name
+	}
+	if strings.Contains(host, "%") {
+		if unescaped, err := url.PathUnescape(host); err == nil {
+			return observedPlaceholderName(unescaped)
+		}
+	}
+	return ""
+}
+
+func placeholderInPath(rawPath, decodedPath string, decodedOK bool) string {
+	if name := observedPlaceholderName(rawPath); name != "" {
+		return name
+	}
+	if decodedOK {
+		return observedPlaceholderName(decodedPath)
+	}
+	return ""
+}
+
 // loginFill is what the placeholders of one call become; the TOTP code is computed once per call, at its start.
 type loginFill struct {
 	username, password string
@@ -480,6 +679,18 @@ type loginFill struct {
 	left int
 	// hold, when non-nil, charges the filled output buffer against the server's global bodyBudget.
 	hold *bodyHold
+	// enforceWholeValue switches Step 2 enforcement on: any placeholder in a key or concatenated with a prefix/suffix
+	// is refused with errLoginPlaceholderNotWholeValue. When false (Step 1 observe mode), keys stay refused with
+	// errLoginPlaceholderRefused and value affixes are observed before expanding.
+	enforceWholeValue bool
+	// onNonWholeValue, when non-nil, records each non-whole-value placeholder placement (location, closed placeholder name).
+	onNonWholeValue func(location, placeholder string)
+}
+
+func (f *loginFill) observeNonWholeValue(location, placeholder string) {
+	if f.onNonWholeValue != nil {
+		f.onNonWholeValue(location, placeholder)
+	}
 }
 
 // text fills s's placeholders; the result is at most limit bytes, or the code is login_body_too_large.
@@ -546,14 +757,16 @@ func jsonHasPlaceholder(body []byte) bool {
 }
 
 // fillJSON fills a JSON body's placeholders. A body that is not strict JSON is refused: egress could not tell where a
-// placeholder is. One without a placeholder passes as it came; one with any is re-written token by token, member order
-// and number spellings as written, its string values' placeholders filled, and a placeholder in a member name refused.
-func fillJSON(body []byte, fill *loginFill) ([]byte, string) {
+// placeholder is. One without a placeholder passes as it came (changed false); one with any is re-written token by
+// token, member order and number spellings as written, its string values' placeholders filled, and a placeholder in a
+// member name refused. Under enforceWholeValue, a placeholder in a key or concatenated with any prefix/suffix is
+// refused with errLoginPlaceholderNotWholeValue.
+func fillJSON(body []byte, fill *loginFill) ([]byte, bool, string) {
 	if checkStrictJSON(body) != nil {
-		return nil, errLoginBodyRefused
+		return nil, false, errLoginBodyRefused
 	}
 	if !jsonHasPlaceholder(body) {
-		return body, ""
+		return body, false, ""
 	}
 	dec := jsontext.NewDecoder(bytes.NewReader(body))
 	out := &budgetedBuffer{limit: int64(fill.left), hold: fill.hold}
@@ -564,44 +777,56 @@ func fillJSON(body []byte, fill *loginFill) ([]byte, string) {
 			break
 		}
 		if err != nil {
-			return nil, errLoginBodyRefused
+			return nil, false, errLoginBodyRefused
 		}
 		if tok.Kind() != '"' {
 			if enc.WriteToken(tok) != nil {
 				if out.budgetExceeded {
-					return nil, errEgressLimit
+					return nil, false, errEgressLimit
 				}
-				return nil, errLoginBodyRefused
+				return nil, false, errLoginBodyRefused
 			}
 		} else {
 			text := tok.String()
 			kind, length := dec.StackIndex(dec.StackDepth())
 			if kind == '{' && length%2 == 1 {
 				if strings.Contains(text, placeholderMark) {
-					return nil, errLoginPlaceholderRefused
+					fill.observeNonWholeValue(placeholderLocJSONKey, observedPlaceholderName(text))
+					if fill.enforceWholeValue {
+						return nil, false, errLoginPlaceholderNotWholeValue
+					}
+					return nil, false, errLoginPlaceholderRefused
 				}
-			} else {
+			} else if strings.Contains(text, placeholderMark) {
+				if !isWholePlaceholder(text) {
+					if name := observedKnownPlaceholderName(text); name != "" {
+						fill.observeNonWholeValue(placeholderLocJSONValueAffix, name)
+						if fill.enforceWholeValue {
+							return nil, false, errLoginPlaceholderNotWholeValue
+						}
+					}
+				}
 				filled, code := fill.text(text, fill.left-int(enc.OutputOffset()))
 				if code != "" {
-					return nil, code
+					return nil, false, code
 				}
 				text = filled
 			}
 			if enc.WriteToken(jsontext.String(text)) != nil {
 				if out.budgetExceeded {
-					return nil, errEgressLimit
+					return nil, false, errEgressLimit
 				}
-				return nil, errLoginBodyRefused
+				return nil, false, errLoginBodyRefused
 			}
 		}
 		// The encoded text, escapes included, counts: the output never grows past the bound by more than one token.
 		if int(enc.OutputOffset()) > fill.left {
-			return nil, errLoginBodyTooLarge
+			return nil, false, errLoginBodyTooLarge
 		}
 	}
 	filled := bytes.TrimSuffix(out.buf, []byte("\n"))
 	fill.left -= len(filled)
-	return filled, ""
+	return filled, true, ""
 }
 
 // fillForm fills an application/x-www-form-urlencoded text's placeholders (a body or a query), found in each pair as
@@ -609,6 +834,14 @@ func fillJSON(body []byte, fill *loginFill) ([]byte, string) {
 // none comes back as it came (changed false). refused is the code for a text that does not decode: egress could not
 // tell where a placeholder is.
 func fillForm(raw string, fill *loginFill, refused string) (string, bool, string) {
+	keyLoc, affixLoc := placeholderLocFormKey, placeholderLocFormValueAffix
+	if refused == errLoginPathRefused {
+		keyLoc, affixLoc = placeholderLocQueryKey, placeholderLocQueryValueAffix
+	}
+	return fillFormLocated(raw, fill, refused, keyLoc, affixLoc)
+}
+
+func fillFormLocated(raw string, fill *loginFill, refused, keyLoc, affixLoc string) (string, bool, string) {
 	out := &budgetedBuffer{limit: int64(fill.left), hold: fill.hold}
 	changed := false
 	copied, start := 0, 0 // raw[:copied] is in out; the pair being read starts at start
@@ -622,10 +855,22 @@ func fillForm(raw string, fill *loginFill, refused string) (string, bool, string
 			return "", false, refused
 		}
 		if strings.Contains(key, placeholderMark) {
+			fill.observeNonWholeValue(keyLoc, observedPlaceholderName(key))
+			if fill.enforceWholeValue {
+				return "", false, errLoginPlaceholderNotWholeValue
+			}
 			return "", false, errLoginPlaceholderRefused
 		}
 		if !strings.Contains(value, placeholderMark) {
 			continue
+		}
+		if !isWholePlaceholder(value) {
+			if name := observedKnownPlaceholderName(value); name != "" {
+				fill.observeNonWholeValue(affixLoc, name)
+				if fill.enforceWholeValue {
+					return "", false, errLoginPlaceholderNotWholeValue
+				}
+			}
 		}
 		// What the text is with this pair left out: out, the raw bytes before the pair, and those after it.
 		rest := out.Len() + (pairStart - copied) + len(raw) - (pairStart + len(part))
@@ -730,11 +975,29 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 	}
 	// Every account: the row's exact calls. A password account (a sealed sign-in) also: its own sign-in steps.
 	row, password := signInRows[vendor], login.username != ""
+	if name := placeholderInHost(host); name != "" {
+		o.recordNonWholeValuePlaceholder(vendor, accountID, placeholderLocURLHost, name)
+		if o.enforceWholeValuePlaceholders {
+			refuse(errLoginPlaceholderNotWholeValue, "")
+			return
+		}
+		refuse(errLoginHostRefused, "")
+		return
+	}
 	if !row.tunnelHost(host, password) {
 		refuse(errLoginHostRefused, "")
 		return
 	}
 	decodedPath, err := url.PathUnescape(vendorPath)
+	if name := placeholderInPath(vendorPath, decodedPath, err == nil); name != "" {
+		o.recordNonWholeValuePlaceholder(vendor, accountID, placeholderLocURLPath, name)
+		if o.enforceWholeValuePlaceholders {
+			refuse(errLoginPlaceholderNotWholeValue, "")
+			return
+		}
+		refuse(errLoginPathRefused, "")
+		return
+	}
 	if err != nil || (!row.call(r.Method, host, vendorPath) && !(password && row.passwordStep(host, decodedPath))) {
 		refuse(errLoginPathRefused, "")
 		return
@@ -802,18 +1065,30 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 	}
 	filledHold := &bodyHold{budget: &o.srv.bodyBudget}
 	defer filledHold.free()
-	fill := &loginFill{username: login.username, password: login.password, totp: login.totp, at: o.now(), left: loginBodyMax, hold: filledHold}
-	query, _, code := fillForm(r.URL.RawQuery, fill, errLoginPathRefused)
+	fill := &loginFill{
+		username:          login.username,
+		password:          login.password,
+		totp:              login.totp,
+		at:                o.now(),
+		left:              loginBodyMax,
+		hold:              filledHold,
+		enforceWholeValue: o.enforceWholeValuePlaceholders,
+		onNonWholeValue: func(location, placeholder string) {
+			o.recordNonWholeValuePlaceholder(vendor, accountID, location, placeholder)
+		},
+	}
+	query, queryChanged, code := fillFormLocated(r.URL.RawQuery, fill, errLoginPathRefused, placeholderLocQueryKey, placeholderLocQueryValueAffix)
+	bodyChanged := false
 	if code == "" && len(body) > 0 {
 		// A placeholder is found in the body as its type decodes it.
 		switch media {
 		case "application/json":
-			body, code = fillJSON(body, fill)
+			body, bodyChanged, code = fillJSON(body, fill)
 		case "application/x-www-form-urlencoded":
-			if text, changed, formCode := fillForm(string(body), fill, errLoginBodyRefused); formCode != "" {
+			if text, changed, formCode := fillFormLocated(string(body), fill, errLoginBodyRefused, placeholderLocFormKey, placeholderLocFormValueAffix); formCode != "" {
 				code = formCode
 			} else if changed {
-				body = []byte(text)
+				body, bodyChanged = []byte(text), true
 			}
 		default:
 			// Egress fills a placeholder only where it can find one: in a JSON string or a form value. And it reads
@@ -824,6 +1099,14 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 			} else {
 				code = errLoginBodyRefused
 			}
+		}
+	}
+	// Re-check the address rule after template expansion so a concatenated placeholder (for example
+	// "{{gray.username}}.evil.test" or "https://{{gray.username}}.evil.test") cannot bypass "@" checks when
+	// expanded, even while Step 1 observe mode is active.
+	if code == "" && (queryChanged || bodyChanged) {
+		if addrCode := loginAddressCode(query, media, body, login); addrCode != "" {
+			code = addrCode
 		}
 	}
 	if code == "" {

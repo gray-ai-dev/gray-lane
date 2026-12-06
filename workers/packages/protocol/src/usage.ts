@@ -295,9 +295,9 @@ function checkedAdd(a: bigint, b: bigint): bigint {
  * Messages: Usage), so `input_tokens + cache_creation_input_tokens` is still the request's input
  * beside its reads. The split is the cache writes and the rest of that sum is uncached input.
  *
- * aiincs answered so with a total of 0 on 2026-10-17 (a split of 847 beside a total of 0 and 848
- * input tokens: 1 uncached input token and 847 writes) and with part of its writes on 2026-10-18 (a
- * split of 7,961, a total of 7,930 and 32 input tokens: 1 and 7,961); compat/protocol has both,
+ * Observed from relays with a total of 0 (a split of 847 beside a total of 0 and 848 input
+ * tokens: 1 uncached input token and 847 writes) and with part of the writes folded in (a split
+ * of 7,961, a total of 7,930 and 32 input tokens: 1 and 7,961); compat/protocol covers both,
  * buffered and streamed (docs/supplier-accounting.md, "Cache writes counted inside the input").
  *
  * Undefined for every other disagreement: a total above the split, which holds writes the split does
@@ -545,8 +545,8 @@ export function reasoningTokens(protocol: Protocol, usage: Json): bigint | undef
 /**
  * `usage_rules::gemini_output_image_tokens`: the image output tokens a Gemini usage object (`usageMetadata`)
  * counts apart from text, the `tokenCount` of its `candidatesTokensDetails` entries whose `modality` is
- * `IMAGE` (saturating, as Rust's fold). Undefined when it lists no such entry with tokens, as a relay's pool
- * may answer an image without the split (yylx's Nano Banana preview, 2026-10-18). The verifier's image
+ * `IMAGE` (saturating, as Rust's fold). Undefined when it lists no such entry with tokens, as an upstream
+ * relay pool may answer a Gemini image request without the modality split. The verifier's image
  * output check requires it and customer traffic renews that check only with it. Serving does not bill
  * from it: `modalityUsage` (src/counters.ts) reads the same entries but refuses details that are not an
  * array and a count that is not a non-negative integer, where this skips them.

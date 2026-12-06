@@ -125,8 +125,8 @@ export interface ApiRequest {
 /** What an answer consumed, ready for settlement. */
 export interface Metered {
   readonly counters: UsageCounters;
-  /** Native usage counters, or `{unit: count}` for units Gray counts itself; recorded as evidence. */
-  readonly raw: Json;
+  /** Native usage object, or `{unit: count}` for units Gray counts itself; always a JSON object so ledger evidence projection never drops it to `{}`. */
+  readonly raw: JsonObject;
   /** The billing unit `counters.units` counts; undefined for token usage. */
   readonly unit: "images" | "seconds" | "characters" | "requests" | undefined;
 }

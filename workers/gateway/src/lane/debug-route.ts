@@ -14,6 +14,7 @@ import { QUERY_CREDENTIALS_UNSUPPORTED_MESSAGE } from "../customer-edge-auth.ts"
 import type { StoredPeerAttempt } from "./peer-model.ts";
 import { late, presentedToken } from "./receipt-route.ts";
 import { aciJson, receiptLookupUnavailable, receiptUnauthorized } from "./receipts.ts";
+import { KeyedSingleFlight } from "./single-flight.ts";
 import type { LaneReceiptStore, StoredReceipt } from "./types.ts";
 
 /**
@@ -63,7 +64,7 @@ interface HeldGrant {
 /** One entry boot's grants, by receipt id, and its recent grants per workspace. */
 export class DebugGrants {
   readonly #grants = new Map<string, HeldGrant>();
-  readonly #running = new Map<string, Promise<GrantResult>>();
+  readonly #running = new KeyedSingleFlight<string, GrantResult>();
   readonly #recent = new Map<string, number[]>();
 
   get(receiptId: string, now: number): DebugGrant | null {
@@ -89,11 +90,7 @@ export class DebugGrants {
 
   /** One run per receipt at a time: a second call waits for the first's. */
   once(receiptId: string, run: () => Promise<GrantResult>): Promise<GrantResult> {
-    const running = this.#running.get(receiptId);
-    if (running !== undefined) return running;
-    const started = run().finally(() => this.#running.delete(receiptId));
-    this.#running.set(receiptId, started);
-    return started;
+    return this.#running.run(receiptId, run);
   }
 
   #sweep(now: number): void {

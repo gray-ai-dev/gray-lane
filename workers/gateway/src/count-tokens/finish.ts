@@ -9,7 +9,7 @@ import { platformTimers } from "../client.ts";
 import { confidentialContent } from "../content.ts";
 import { addReceiptEvents, bodyHashOf, laneSafeRecord } from "../lane/hooks.ts";
 import { bindLateInners } from "../lane/peer-inner.ts";
-import { persistReceipts, retentionOf } from "../lane/receipts.ts";
+import { peerRelayKeysOf, persistReceipts, retentionOf } from "../lane/receipts.ts";
 import { failureNames } from "../lane/run-common.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import { emitRecord, recordDelivery, type RequestRecord } from "../sinks.ts";
@@ -105,6 +105,7 @@ export async function finishPeer(run: CountRunCore, lane: LaneDeps, receiptId: s
       model: run.model,
       workloadKeysetDigest: lane.state.keysetDigest,
       ...retentionOf(lane.state.receipts),
+      ...peerRelayKeysOf(run.peerCalls),
       endpoint: run.path,
       method: run.request.method,
       servedAt: BigInt(Math.floor(run.deps.clock() / 1000)),

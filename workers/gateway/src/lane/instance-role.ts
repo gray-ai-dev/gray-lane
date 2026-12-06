@@ -1,5 +1,6 @@
 import { LANE_FINAL_MARK_WAIT_MS, LANE_ROLE_TTL_MS, type StackInstanceRole } from "@gray/lane-wire";
 import { BridgeCallError } from "./remote/client.ts";
+import { SingleFlight } from "./single-flight.ts";
 
 /**
  * Whether this VM is its relay's serving instance (docs/design/relay-no-always-on-host.md 13.4, "Two instances, one
@@ -59,7 +60,7 @@ export class LaneInstanceRole {
   /** P7: the retiring key a serving answer waits for, since when, and whether its mark was seen. */
   #wait: { readonly retiring: string; readonly since: number; seen: boolean; missed: boolean } | null = null;
   #askedAt: number | null = null;
-  #asking: Promise<void> | null = null;
+  readonly #asking = new SingleFlight<void>();
   /** The role last told to the listeners. */
   #told: LaneRole = "unknown";
   readonly #listeners: ((role: LaneRole, previous: LaneRole) => void | Promise<void>)[] = [];
@@ -105,13 +106,10 @@ export class LaneInstanceRole {
     const now = this.#options.now();
     const due = this.#askedAt === null || now - this.#askedAt >= this.#options.pollMs || this.role === "unknown";
     if (force || due) {
-      if (this.#asking === null) {
-        this.#askedAt = now;
-        this.#asking = this.#ask().finally(() => {
-          this.#asking = null;
-        });
-      }
-      await this.#asking;
+      await this.#asking.run(() => {
+        this.#askedAt = this.#options.now();
+        return this.#ask();
+      });
     }
     await this.#lookForMark();
     await this.#tell();

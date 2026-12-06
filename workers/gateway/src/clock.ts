@@ -1,4 +1,5 @@
 import type { TimeoutTimers } from "@gray/account";
+import { clockTimersOf, type ClockTimers } from "@gray/snapshot";
 import type { StreamTimers } from "./client.ts";
 
 /**
@@ -29,6 +30,20 @@ export function heldTimers(): StreamTimers | undefined {
 /** From now on the isolate's clock is `clock`; null gives the machine's back. */
 export function holdGatewayClock(clock: HeldGatewayClock | null): void {
   held = clock;
+}
+
+/**
+ * Resolves the coupled `ClockTimers` for customer edge auth and stale-key deadlines:
+ * - when `waitTimers` is provided, uses `waitTimers` directly (its `now()` and timers are coupled by type);
+ * - when `waitTimers` is omitted, `clock` is `gatewayNow`, and no gateway clock is held (production, or
+ *   `holdSnapshotTimers` tests), returns `undefined` so `snapshotTiming` keeps held/platform timers with
+ *   zero per-request allocation;
+ * - otherwise pairs `clock` (including a held `gatewayNow`) with platform timers.
+ */
+export function authClockTimers(clock: () => number, waitTimers?: ClockTimers): ClockTimers | undefined {
+  if (waitTimers !== undefined) return waitTimers;
+  if (clock === gatewayNow && held === null) return undefined;
+  return clockTimersOf(clock);
 }
 
 /**

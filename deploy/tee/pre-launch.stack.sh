@@ -125,15 +125,36 @@ gray_prelaunch_stack_hex_bytes() {
   done
 }
 
-# $1: a token service URL, $2: the body (JSON text, or @file), $3: the answer's file. Returns 0 on a 200, 1 when
-# no answer came (no connection, a timeout), 3 when the service answered 5xx or 429 (it may answer later), 2 when it
-# refused (any other status). Without --fail, so the status can be read; the body of every status goes to the answer's
-# file in the work directory and nowhere else. The file is removed first, so it never holds an earlier call's body
-# (curl writes no file for an empty body).
+# $1: single-call cap in seconds, $2: total token_wait in seconds (0 = one-shot, no retries), $3: deadline in SECONDS.
+# Prints the remaining seconds capped to $1 (at least 1) and returns 0, or returns 1 once the total budget expired.
+gray_prelaunch_stack_call_budget() {
+  local cap="$1" wait_budget="$2" deadline="$3" remaining
+  if (( wait_budget == 0 )); then
+    printf '%d' "$cap"
+    return 0
+  fi
+  remaining=$(( deadline - SECONDS ))
+  if (( remaining <= 0 )); then
+    return 1
+  fi
+  if (( remaining > cap )); then
+    remaining="$cap"
+  fi
+  printf '%d' "$remaining"
+}
+
+# $1: a token service URL, $2: the body (JSON text, or @file), $3: the answer's file, $4: optional max-time cap in
+# seconds (default 30). Returns 0 on a 200, 1 when no answer came (no connection, a timeout), 3 when the service
+# answered 5xx or 429 (it may answer later), 2 when it refused (any other status). Without --fail, so the status can be
+# read; the body of every status goes to the answer's file in the work directory and nowhere else. The file is removed
+# first, so it never holds an earlier call's body (curl writes no file for an empty body).
 gray_prelaunch_stack_token_call() {
-  local code
+  local code max_time="${4:-30}" connect_time=10
+  if (( max_time < connect_time )); then
+    connect_time="$max_time"
+  fi
   rm -f -- "$3" >/dev/null 2>&1 || return 1
-  code="$(curl --silent --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 --max-filesize 1048576 \
+  code="$(curl --silent --proto '=https' --tlsv1.2 --connect-timeout "$connect_time" --max-time "$max_time" --max-filesize 1048576 \
       -H 'Content-Type: application/json' -w '%{http_code}' --data-binary "$2" -o "$3" "$1" 2>/dev/null)" || return 1
   [[ "$code" == 200 ]] && return 0
   [[ "$code" =~ ^(5[0-9][0-9]|429)$ ]] && return 3
@@ -375,11 +396,23 @@ gray_prelaunch_stack_phase2() {
     || { gray_prelaunch_stack_fail "the boot box helper's inputs"; return 1; }
 
   # P2. The helper, run again while Gray's copy or share is unavailable (exit 75), waiting 1 s, then doubling up to
-  # 32 s, at most the token wait (840 s, S51a's budget) in all; any other failure stops the boot.
+  # 32 s, with a hard total wall-clock ceiling of `token_wait` seconds (default 840 s, P1-323 / S51a's budget). Each
+  # attempt receives the exact remaining budget in `budget_ms` so no blocking call can overrun the deadline; exit 124
+  # or a late completion past `deadline` stops immediately; any other failure stops the boot.
   local token_wait="${GRAY_PRELAUNCH_TOKEN_WAIT_SECONDS:-840}"
   [[ "$token_wait" =~ ^[0-9]{1,5}$ ]] || { gray_prelaunch_stack_fail "the token wait is not whole seconds"; return 1; }
-  local started=$SECONDS delay=1 call
+  local deadline=$(( SECONDS + token_wait )) delay=1 call attempt_budget_s remaining
   while :; do
+    if (( token_wait > 0 )); then
+      remaining=$(( deadline - SECONDS ))
+      if (( remaining <= 0 )); then
+        gray_prelaunch_stack_fail "Gray's boot box copy or share did not answer in time"
+        return 1
+      fi
+      attempt_budget_s="$remaining"
+    else
+      attempt_budget_s=90
+    fi
     rm -rf -- "$box" >/dev/null 2>&1 \
       && mkdir -m 0700 -- "$box" >/dev/null 2>&1 \
       && chown 10001:10001 "$box" >/dev/null 2>&1 \
@@ -387,17 +420,27 @@ gray_prelaunch_stack_phase2() {
     call=0
     # The values are checked above to forms that need no JSON escaping; printf is a builtin, so the seed reaches the
     # helper's stdin and no process's arguments.
-    printf '{"bridge_url":"%s","key_seed":"%s","relay_id":"%s","relay_key":"%s"}' \
-        "$bridge_url" "$LANE_BRIDGE_KEY_SEED" "$relay_id" "$relay_key" \
+    printf '{"bridge_url":"%s","budget_ms":%d,"key_seed":"%s","relay_id":"%s","relay_key":"%s"}' \
+        "$bridge_url" "$(( attempt_budget_s * 1000 ))" "$LANE_BRIDGE_KEY_SEED" "$relay_id" "$relay_key" \
       | docker run --rm -i --pull never --network bridge --user 10001:10001 --read-only --cap-drop ALL \
           --security-opt no-new-privileges --tmpfs /tmp --entrypoint node \
           -v "$dstack_sock:/var/run/dstack.sock" -v "$relay_dir:/persist" -v "$box:/out" \
           "$lane_image" /srv/lane/boot-box.mjs --socket /var/run/dstack.sock --persist /persist --out /out \
           >/dev/null 2>&1 \
       || call=$?
-    [[ "$call" -eq 0 ]] && break
+    if [[ "$call" -eq 0 ]]; then
+      if (( token_wait > 0 && SECONDS > deadline )); then
+        gray_prelaunch_stack_fail "Gray's boot box copy or share did not answer in time"
+        return 1
+      fi
+      break
+    fi
+    if [[ "$call" -eq 124 ]]; then
+      gray_prelaunch_stack_fail "Gray's boot box copy or share did not answer in time"
+      return 1
+    fi
     [[ "$call" -eq 75 ]] || { gray_prelaunch_stack_fail "the boot box helper"; return 1; }
-    if (( SECONDS - started + delay > token_wait )); then
+    if (( token_wait == 0 || SECONDS + delay >= deadline )); then
       gray_prelaunch_stack_fail "Gray's boot box copy or share did not answer in time"
       return 1
     fi
@@ -752,11 +795,13 @@ gray_prelaunch_stack() {
   # the lines above.
   local token_wait="${GRAY_PRELAUNCH_TOKEN_WAIT_SECONDS:-840}"
   [[ "$token_wait" =~ ^[0-9]{1,5}$ ]] || { gray_prelaunch_stack_fail "the token wait is not whole seconds"; return 1; }
-  local started=$SECONDS delay=1 call answer refusal nonce report_data
+  local deadline=$(( SECONDS + token_wait )) delay=1 call call_max quote_connect answer refusal nonce report_data
   while :; do
+    call_max="$(gray_prelaunch_stack_call_budget 30 "$token_wait" "$deadline")" \
+      || { gray_prelaunch_stack_fail "the relay token service did not answer in time"; return 1; }
     call=0
     answer="$work/challenge.json"
-    gray_prelaunch_stack_token_call "$token_url/v1/pull-token/challenge" '{}' "$answer" || call=$?
+    gray_prelaunch_stack_token_call "$token_url/v1/pull-token/challenge" '{}' "$answer" "$call_max" || call=$?
     if [[ "$call" -eq 0 ]]; then
       nonce="$(jq -er '.nonce | select(type == "string" and test("^([0-9a-f]{2}){16,64}$"))' "$work/challenge.json" 2>/dev/null)" \
         || { gray_prelaunch_stack_fail "the pull-token challenge response"; return 1; }
@@ -766,8 +811,11 @@ gray_prelaunch_stack() {
           | openssl dgst -sha512 -binary | od -An -v -tx1 | tr -d ' \n')" \
         && [[ "$report_data" =~ ^[0-9a-f]{128}$ ]] \
         || { gray_prelaunch_stack_fail "computing report_data"; return 1; }
+      call_max="$(gray_prelaunch_stack_call_budget 30 "$token_wait" "$deadline")" \
+        || { gray_prelaunch_stack_fail "the relay token service did not answer in time"; return 1; }
+      quote_connect=$(( call_max < 10 ? call_max : 10 ))
       # 5. The quote of this boot, before the seal; it carries the identity measured above.
-      curl --silent --fail --connect-timeout 10 --max-time 30 --max-filesize 16777216 --unix-socket "$dstack_sock" \
+      curl --silent --fail --connect-timeout "$quote_connect" --max-time "$call_max" --max-filesize 16777216 --unix-socket "$dstack_sock" \
           -o "$work/quote.json" "http://dstack/GetQuote?report_data=$report_data" >/dev/null 2>&1 \
         && jq -e '(.quote | type == "string" and length > 0) and (.event_log | type == "string" and length > 0)' \
           "$work/quote.json" >/dev/null 2>&1 \
@@ -779,9 +827,17 @@ gray_prelaunch_stack() {
           '{nonce: $nonce, spki_der_b64: $spki, quote: .quote, event_log: .event_log, app_compose: $app_compose}' \
           "$work/quote.json" > "$work/request.json" 2>/dev/null \
         || { gray_prelaunch_stack_fail "the pull-token request"; return 1; }
+      call_max="$(gray_prelaunch_stack_call_budget 30 "$token_wait" "$deadline")" \
+        || { gray_prelaunch_stack_fail "the relay token service did not answer in time"; return 1; }
       answer="$work/response.json"
-      gray_prelaunch_stack_token_call "$token_url/v1/pull-token" "@$work/request.json" "$answer" || call=$?
-      [[ "$call" -eq 0 ]] && break
+      gray_prelaunch_stack_token_call "$token_url/v1/pull-token" "@$work/request.json" "$answer" "$call_max" || call=$?
+      if [[ "$call" -eq 0 ]]; then
+        if (( token_wait > 0 && SECONDS > deadline )); then
+          gray_prelaunch_stack_fail "the relay token service did not answer in time"
+          return 1
+        fi
+        break
+      fi
       if [[ "$call" -eq 2 ]]; then
         if refusal="$(gray_prelaunch_stack_refusal_code "$answer")"; then
           gray_prelaunch_stack_fail "the pull-token request ($refusal)"
@@ -798,7 +854,7 @@ gray_prelaunch_stack() {
       fi
       return 1
     fi
-    if (( SECONDS - started + delay > token_wait )); then
+    if (( token_wait == 0 || SECONDS + delay >= deadline )); then
       gray_prelaunch_stack_fail "the relay token service did not answer in time"
       return 1
     fi

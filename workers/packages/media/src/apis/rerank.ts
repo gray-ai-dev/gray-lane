@@ -171,6 +171,7 @@ export function entryRerankAnswer(api: ApiRequest, value: Json, billsUnits: bool
     const usage = get(value, "usage");
     const present = usage === undefined || usage === null ? undefined : usage;
     if (present === undefined) return missing("usage missing");
+    if (!isObject(present)) throw apiError(502, "billing_usage_invalid");
     let tokens: bigint | undefined;
     try {
       tokens = inputUsage(present);

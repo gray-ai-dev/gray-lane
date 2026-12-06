@@ -1,4 +1,4 @@
-import { ReceiptBuilder, type ReceiptKeyProvider, type SignedReceipt } from "@gray/attest";
+import { ReceiptBuilder, isLowerHexOf, type ReceiptKeyProvider, type SignedReceipt } from "@gray/attest";
 import { toJsonString } from "@gray/json";
 import type { LanePolicyOutcome, LaneReceiptDraft } from "./types.ts";
 import type { StoredReceipt } from "./state.ts";
@@ -11,6 +11,25 @@ import type { LaneReceiptStore } from "./types.ts";
  */
 export function retentionOf(store: Pick<LaneReceiptStore, "retentionSeconds">): { readonly retentionSeconds?: bigint } {
   return store.retentionSeconds === null ? {} : { retentionSeconds: store.retentionSeconds };
+}
+
+/**
+ * Entry-attested Ed25519 relay signing public keys for forwarded peer attempts (`peer_relay_keys`), keyed by
+ * decimal attempt number (`"1"`, `"2"`, ...). Spread into an outer peer `ReceiptBuilder`'s metadata; returns an
+ * empty object when no forwarded attempt carries a valid 64-hex relay key so non-peer receipts stay unchanged.
+ */
+export function peerRelayKeysOf(
+  calls: readonly { readonly envelopeSha256: string | null; readonly n: number; readonly peer: { readonly target: { readonly relayKey: string } } }[],
+): { readonly peerRelayKeys?: Readonly<Record<string, string>> } {
+  const keys: Record<string, string> = {};
+  for (const call of calls) {
+    if (call.envelopeSha256 === null) continue;
+    const key = call.peer.target.relayKey;
+    if (Number.isSafeInteger(call.n) && call.n >= 1 && isLowerHexOf(key, 32)) {
+      keys[String(call.n)] = key;
+    }
+  }
+  return Object.keys(keys).length === 0 ? {} : { peerRelayKeys: keys };
 }
 
 /**

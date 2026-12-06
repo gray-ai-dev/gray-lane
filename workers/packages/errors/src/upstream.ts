@@ -66,12 +66,11 @@ export const ACCOUNT_BLOCKS: readonly AccountBlock[] = ["flagged", "third_party_
  * evidence; unknown wording stays a refusal.
  */
 const ACCOUNT_BLOCK_OPENINGS: readonly (readonly [string, AccountBlock])[] = [
-  // yylx, 2026-10-15: "This request pattern was previously flagged as third-party by Anthropic. Check
-  // claude.ai/settings/usage, or wait up to 1 hour for the automatic block to expire."
+  // Observed from upstream Messages relays: "This request pattern was previously flagged as third-party
+  // by Anthropic. Check claude.ai/settings/usage, or wait up to 1 hour for the automatic block to expire."
   ["this request pattern was previously flagged as third-party", "flagged"],
-  // yylx, 2026-10-18, on every OpenCode tool turn of its Claude models (requests 6cbbdffc, 045d0f63,
-  // 310b8db2): "Third-party apps now draw from extra usage, not plan limits. Ask your workspace admin to add
-  // more and keep going." It served OpenCode's title requests, and on 2026-10-19 the same turns again.
+  // Observed on OpenCode tool turns of Claude models (while title requests still succeeded): "Third-party
+  // apps now draw from extra usage, not plan limits. Ask your workspace admin to add more and keep going."
   ["third-party apps now draw from extra usage", "third_party_apps"],
 ];
 /** Codes of a request longer than the context window. */
@@ -744,9 +743,9 @@ export function clean(original: string, model: string, upstreamModel: string, en
 
 /**
  * `message` without a parenthesis that names a request id, with whatever name a relay gives its own system
- * before it, and the white space before the parenthesis: yylx appends "(luban request id: req_…) (request id:
- * 2026…)" to the vendor's text (2026-10-18). `redact` would leave "(luban [redacted])" behind, and the relay's
- * internal name with it. Replaced as Rust's `replace_all` does: leftmost matches, each search from the end of
+ * before it, and the white space before the parenthesis: some relays append "(<internal> request id: req_…)
+ * (request id: 2026…)" to the vendor's text. `redact` alone would leave "(<internal> [redacted])" behind,
+ * and the relay's internal name with it. Replaced as Rust's `replace_all` does: leftmost matches, each search from the end of
  * the last. Linear in the message: every `(` is tried once with a bounded pattern, and the closing `)` is the
  * first after it, found once per match.
  */

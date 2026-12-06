@@ -5,14 +5,14 @@
 import { bindReplyReferences } from "@gray/continuation";
 import { answeredFailure } from "@gray/endpoint";
 import { ApiError, isErrorBody } from "@gray/errors";
-import { type Json, cloneJson, isObject, parseStrictBytes } from "@gray/json";
-import { PEER_GATE_REFUSED } from "@gray/lane-wire";
+import { type Json, cloneJson, get, isObject, parseStrictBytes } from "@gray/json";
+import { PEER_GATE_REFUSED, UPSTREAM_ANSWERED_CODE } from "@gray/lane-wire";
 import { generatedIdSeed } from "@gray/ledger-keys";
 import { type AnswerChecks, ProtocolError, StreamBillingObserver, UNCOUNTED_CHECKS, bufferedSettlement, bufferedUsage, extractBufferedBillingMeta, parseResponse } from "@gray/protocol";
 import { TranslationFailure } from "@gray/translation";
 import { AnswerRelay, keepsAnswerText, wholeAnswerWeight } from "../answer.ts";
 import { AFTER_CLIENT_LEFT_MS, ClientStream } from "../client.ts";
-import { Dispatcher } from "../dispatcher.ts";
+import { Dispatcher, countedFailure } from "../dispatcher.ts";
 import { PASS_THROUGH, type StreamInspector, refusedAnswerChecks } from "../gate.ts";
 import { geminiImages } from "../image-usage.ts";
 import { completedResponse, keptWeight } from "../lane/codex.ts";
@@ -26,18 +26,19 @@ import { type AnswerRun, answerFailed, defect, errorAnswer, recordCharged, strea
 import { contentObserved, cutByDeadline, providerRef, upstreamEnded } from "./attempt-pure.ts";
 import { capacityError } from "./errors.ts";
 import { PEER_END_WAIT_MS, peerBillingMeta } from "./peer-end.ts";
-import { bufferedEnd, grayAfterCheck, outputLimit, refusedOf, unreported } from "./settle-pure.ts";
+import { bufferedEnd, outputLimit, refusedOf, unreported } from "./settle-pure.ts";
+import { classifySettlementResult, deliveryStageOf, resolveRecordErrorCode, settlementDeliveryAction } from "./settlement-delivery.ts";
 // `settle` is a local of the buffered answer paths: the settlement step is imported under another name.
 import { settle as settleAnswer, settleRefused } from "./settle.ts";
 import type { Answering, Attempt, BufferedResult, Uncommitted } from "./types.ts";
-import { laneBindState, laneBinds } from "./zdr.ts";
+import { laneBindState, laneBinds, settledContinuationBounds } from "./zdr.ts";
 import { stackCut } from "./stack-peer.ts";
 import { laneCodexBuffered, laneCodexRoute } from "./lane-attempt.ts";
 import { bodyPastOutputLimit, commit, endAttempt, lateChecks, leftDetail } from "./attempt.ts";
 import { type SendRun, laneTap } from "./send.ts";
 import { abandon, answerLimitCut, capHeaders, heldLimitAlert, modelHeader } from "./stream.ts";
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
-import { droppedHeader, droppedNull, errorResponse, inspected, record, refuse } from "./record.ts";
+import { attachModelCheckAttemptHeaders, droppedHeader, droppedNull, errorResponse, inspected, record, refuse } from "./record.ts";
 import { holdToolIds } from "./tool-call-ids.ts";
 
 /** What answer-buffered.ts needs of the run beyond its state: the steps of other sections it calls. */
@@ -128,6 +129,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         if (!attempt.committed) commit(run, d, attempt);
         run.answer.ttfbMs = clock() - run.started;
         const h = headers();
+        attachModelCheckAttemptHeaders(run, h, UPSTREAM_ANSWERED_CODE);
         // An answer that never started goes whole with its length (answer.ts `deliver`).
         if (length !== undefined) h.set("content-length", String(length));
         handOver(new Response(stream, { status: 200, headers: h }));
@@ -151,7 +153,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       reason: string,
       why: string,
       supplier: "timeout" | "upstream_error" | "invalid_response" | null,
-      extra: { upstreamMayStillWork?: boolean; error?: ApiError; limitSource?: LimitSource } = {},
+      extra: { upstreamMayStillWork?: boolean; error?: ApiError; limitSource?: LimitSource; releaseHold?: boolean } = {},
     ) => answerFailed(run, { attempt, relay: current, handOver, code, reason, why, supplier, ...extra });
     if (read.kind === "client_left") {
       attempt.controller.abort(read.why);
@@ -275,6 +277,8 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
     if (upstream === "gemini") attempt.answeredImage = geminiImages(payload);
     // A served answer's checks are read once it went out (its attempt closes before).
     let later: (() => AnswerChecks) | undefined;
+    let delayedErrorCode: string | null = null;
+    let rawUsage: Json | null = null;
     if (refusedFor !== undefined) {
       // The model's refusal: its attempt is no route's answer, and nothing of it is counted.
       attempt.checksLater = undefined;
@@ -285,40 +289,70 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         return;
       }
     } else {
-      const rawUsage = bufferedUsage(upstream, payload) ?? null;
+      rawUsage = bufferedUsage(upstream, payload) ?? null;
       const reported = isObject(rawUsage) && parsedAnswer.usage !== null;
+      const deliveryStage = deliveryStageOf(current.started, current.written);
       // An answer without usage is missing what it is billed on: delivered free, or refused under
-      // GRAY_USAGE_MISSING refuse (`settle`), saying which.
+      // GRAY_USAGE_MISSING refuse (`settle`), saying which. Once >ANSWER_PRIME_BYTES already reached
+      // the client (`deliveryStage === "bytes_released"`), an unavailable shard launches background
+      // settlement immediately in `waitUntil` while delivering the complete buffered closing tail JSON.
       const settled = await settleAnswer(
         run,
         a,
         attempt,
         reported ? bufferedSettlement(upstream, parsedAnswer.usage!, rawUsage, outputLimit(a, route)) : unreported(upstream, rawUsage),
         rawUsage,
-        bufferedEnd(upstream, payload, parsedAnswer.finish_reason),
+        { ...bufferedEnd(upstream, payload, parsedAnswer.finish_reason), ...(deliveryStage === "bytes_released" ? { streamReleased: true } : {}) },
         peerBillingMeta(attempt, upstream, extractBufferedBillingMeta(upstream, payload, rawUsage, run.settlement.pricingFeatures)),
       );
+      const delivery = settlementDeliveryAction("buffered_json", deliveryStage, classifySettlementResult(settled));
       if (!settled.ok) {
-        // A usage the gateway would not bill charged nothing: another attempt may serve the request. A
-        // settlement that was not confirmed may have charged, and a failed review of Gray's own evidence
-        // is Gray's after a valid answer (`buffered_answer` settles after the commit): either is the
-        // committed answer's failure.
-        const grays = grayAfterCheck(settled);
-        if (!grays && uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code), reason: settled.reason })) return;
+        if (
+          delivery.retryOtherRoute &&
+          delivery.holdAction === "keep_for_retry" &&
+          delivery.bodyAction === "uncommitted_retry" &&
+          uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code), reason: settled.reason })
+        ) {
+          return;
+        }
+        const recordCode = resolveRecordErrorCode(delivery, settled.code) ?? settled.code;
+        if (delivery.bodyAction === "deliver_complete" && delivery.holdAction === "background_settle") {
+          delayedErrorCode = recordCode;
+          later = attempt.checksLater;
+          attempt.checksLater = undefined;
+          endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, false, delayedErrorCode, { failure: countedFailure(null, delayedErrorCode) });
+        } else {
+          // A usage the gateway would not bill charged nothing: another attempt may serve the request. A
+          // settlement that was not confirmed may have charged, and a failed review of Gray's own evidence
+          // is Gray's after a valid answer (`buffered_answer` settles after the commit): either is the
+          // committed answer's failure.
+          if (!current.started) commit(run, d, attempt);
+          failed(recordCode, settled.reason, settled.why, delivery.supplierFault ? "invalid_response" : null, { releaseHold: delivery.holdAction === "release" });
+          return;
+        }
+      } else {
         if (!current.started) commit(run, d, attempt);
-        failed(settled.code, settled.reason, settled.why, grays ? null : "invalid_response");
-        return;
+        later = attempt.checksLater;
+        attempt.checksLater = undefined;
+        endAttempt(run, attempt, { kind: "success" }, false, null);
       }
-      if (!current.started) commit(run, d, attempt);
-      later = attempt.checksLater;
-      attempt.checksLater = undefined;
-      endAttempt(run, attempt, { kind: "success" }, false, null);
     }
     // A Responses reply that stores is bound to its endpoint before the client has its last byte (`bind`); a lane's,
     // through its own record (`laneBindState`).
+    const rawOutput = get(payload, "output");
+    const bounds =
+      upstream === "open_ai_responses"
+        ? settledContinuationBounds({
+            settledUsage: run.settlement.usage,
+            rawUsage,
+            inputHasMedia: run.admitting.continuationInputHasMedia,
+            output: Array.isArray(rawOutput) ? rawOutput : undefined,
+            overflow: false,
+          })
+        : {};
     if (run.lane !== null) {
       if (stateTap !== null && response.status >= 200 && response.status <= 299) {
-        await laneBindState(run, a, attempt, stateTap.finishBuffered(payload));
+        await laneBindState(run, a, attempt, stateTap.finishBuffered(payload), { bounds });
       }
     } else {
       await bindReplyReferences({
@@ -333,6 +367,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         translated: false,
         status: response.status,
         reply: payload,
+        ...bounds,
       });
     }
     // The rest goes to the client at its pace, whole with its length when the answer never started
@@ -344,7 +379,12 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
     run.answer.responseComplete = out.delivered;
     // A peer attempt's are its stack VM's (`end.checks`): the entry's own would parse the answer for nothing.
     if (later !== undefined && attempt.peer === undefined) lateChecks(run, attempt, later());
-    recordCharged(run, out.delivered, current.started);
+    if (delayedErrorCode !== null) {
+      if (!out.delivered && run.presence.gone) run.stackPeer.stackUndelivered = true;
+      record(run, 200, out.delivered || !run.presence.gone ? "completed" : "cancelled", delayedErrorCode);
+    } else {
+      recordCharged(run, out.delivered, current.started);
+    }
   })();
   // A failure of Gray's own (a bug) still ends the request: free, the upstream and the permit let
   // go, the record written; the client gets 500 before the answer started, a cut body after.
@@ -402,7 +442,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     reason: string,
     why: string,
     supplier: "timeout" | "upstream_error" | "invalid_response" | null,
-    extra: { upstreamMayStillWork?: boolean; error?: ApiError; limitSource?: LimitSource } = {},
+    extra: { upstreamMayStillWork?: boolean; error?: ApiError; limitSource?: LimitSource; releaseHold?: boolean } = {},
   ): BufferedResult => {
     answerFailed(run, { attempt, relay: null, handOver, code, reason, why, supplier, ...extra });
     return { kind: "response", response: handed! };
@@ -553,10 +593,14 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
       bufferedEnd(upstream, payload, parsedAnswer.finish_reason),
       peerBillingMeta(attempt, upstream, extractBufferedBillingMeta(upstream, payload, rawUsage, run.settlement.pricingFeatures)),
     );
+    const delivery = settlementDeliveryAction("buffered_json", deliveryStageOf(false, 0), classifySettlementResult(settled));
     if (!settled.ok) {
-      if (!grayAfterCheck(settled)) return uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code), reason: settled.reason });
+      if (delivery.retryOtherRoute && delivery.holdAction === "keep_for_retry" && delivery.bodyAction === "uncommitted_retry") {
+        return uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code), reason: settled.reason });
+      }
+      const recordCode = resolveRecordErrorCode(delivery, settled.code) ?? settled.code;
       commit(run, d, attempt);
-      return failed(settled.code, settled.reason, settled.why, null);
+      return failed(recordCode, settled.reason, settled.why, delivery.supplierFault ? "invalid_response" : null, { releaseHold: delivery.holdAction === "release" });
     }
     commit(run, d, attempt);
     endAttempt(run, attempt, { kind: "success" }, false, null);
@@ -603,6 +647,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     record(run, 200, "failed", "internal_error");
   });
   run.ctx.waitUntil(run.answer.relayed);
+  attachModelCheckAttemptHeaders(run, headers, UPSTREAM_ANSWERED_CODE);
   return { kind: "response", response: new Response(fixed.readable, { status: 200, headers }) };
 }
 
@@ -631,7 +676,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   const upstream = a.protocol;
   let handed: Response | null = null;
   const handOver = (r: Response) => (handed = r);
-  const failed = (code: string, reason: string, why: string, supplier: "timeout" | "upstream_error" | "invalid_response" | null, extra: { upstreamMayStillWork?: boolean; error?: ApiError; limitSource?: LimitSource } = {}): BufferedResult => {
+  const failed = (code: string, reason: string, why: string, supplier: "timeout" | "upstream_error" | "invalid_response" | null, extra: { upstreamMayStillWork?: boolean; error?: ApiError; limitSource?: LimitSource; releaseHold?: boolean } = {}): BufferedResult => {
     answerFailed(run, { attempt, relay: null, handOver, code, reason, why, supplier, ...extra });
     return { kind: "response", response: handed! };
   };
@@ -737,17 +782,32 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
     // The stream's events, its terminal event's `response` (this answer) the last of them: read as a stream's are.
     billing.finish(rawUsage),
   );
+  const delivery = settlementDeliveryAction("buffered_json", deliveryStageOf(false, 0), classifySettlementResult(settled));
   if (!settled.ok) {
-    if (!grayAfterCheck(settled)) return uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code), reason: settled.reason });
+    if (delivery.retryOtherRoute && delivery.holdAction === "keep_for_retry" && delivery.bodyAction === "uncommitted_retry") {
+      return uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code), reason: settled.reason });
+    }
+    const recordCode = resolveRecordErrorCode(delivery, settled.code) ?? settled.code;
     commit(run, d, attempt);
-    return failed(settled.code, settled.reason, settled.why, null);
+    return failed(recordCode, settled.reason, settled.why, delivery.supplierFault ? "invalid_response" : null, { releaseHold: delivery.holdAction === "release" });
   }
   commit(run, d, attempt);
   endAttempt(run, attempt, { kind: "success" }, false, null);
   // The terminal response is the reply: recorded before the client has it, as `nativeAnswer` records a buffered one.
   if (laneBinds(run, a, attempt)) {
     const tap = new ResponsesStateTap();
-    await laneBindState(run, a, attempt, tap.setResponse(payload));
+    const rawOutput = get(payload, "output");
+    const bounds =
+      upstream === "open_ai_responses"
+        ? settledContinuationBounds({
+            settledUsage: run.settlement.usage,
+            rawUsage,
+            inputHasMedia: run.admitting.continuationInputHasMedia,
+            output: Array.isArray(rawOutput) ? rawOutput : undefined,
+            overflow: false,
+          })
+        : {};
+    await laneBindState(run, a, attempt, tap.setResponse(payload), { bounds });
   }
   const headers = new Headers({ "content-type": "application/json", "x-request-id": run.requestId, "x-gray-provider": await providerRef(route), "x-gray-attempt": String(attempt.index + 1) });
   if (run.protocol === "anthropic_messages") headers.set("request-id", run.requestId);
@@ -786,5 +846,6 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
     record(run, 200, "failed", "internal_error");
   });
   run.ctx.waitUntil(run.answer.relayed);
+  attachModelCheckAttemptHeaders(run, headers, UPSTREAM_ANSWERED_CODE);
   return { kind: "response", response: new Response(fixed.readable, { status: 200, headers }) };
 }

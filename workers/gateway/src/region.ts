@@ -1,4 +1,4 @@
-import type { LocationHint } from "@gray/config";
+import type { LocationHint } from "@gray/config/gateway";
 import { REGION_CODES } from "@gray/tool-ids";
 
 /**
@@ -11,7 +11,7 @@ import { REGION_CODES } from "@gray/tool-ids";
  *
  * What stays here is the gateway's own use of a region: the tool-call id handles' region code.
  */
-export { requestRegion, type RequestPlace } from "@gray/config";
+export { requestRegion, type RequestPlace } from "@gray/config/gateway";
 
 /**
  * The region code a request's tool-call id handles name, and where their rows are stored: its

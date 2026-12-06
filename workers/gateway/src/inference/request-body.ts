@@ -41,7 +41,24 @@ export function spoolOpener(run: RequestBodyRun, body: Body & { readonly tier: "
 export function upstreamPromptUnits(run: RequestBodyRun, parsed: ParsedRequest, canonical: CanonicalRequest): PromptUnits | null {
   const t = run.facts.translation;
   if (t !== null) return promptUnits(t.upstream, t.body, canonical.model);
+  if (run.admitting.continuationSizing?.kind === "zdr_expanded") return run.admitting.continuationSizing.units;
   return parsed.whole ? promptUnits(run.protocol, parsed.value, canonical.model) : null;
+}
+
+/**
+ * Conservative input token upper bound before `extra`, `reserve`, and `promptOverhead`:
+ * - ZDR expanded continuation: `expandedUnits.bodyBound()` directly on the expanded body.
+ * - General `previous_response_id` continuation with known parent usage: `parentTokens + ownInputTokens`.
+ * - Any other request: `units?.bodyBound()` (`undefined` when unbounded).
+ */
+export function inputTokenBound(run: RequestBodyRun, units: PromptUnits | null): bigint | undefined {
+  if (run.facts.translation === null) {
+    const sizing = run.admitting.continuationSizing;
+    if (sizing !== null) {
+      return sizing.kind === "zdr_expanded" ? sizing.units.bodyBound() : sizing.parentTokens + sizing.ownInputTokens;
+    }
+  }
+  return units?.bodyBound();
 }
 
 /** The request's deadline: the end of its body plus the stream or the buffered total (`Plan::deadline`). */

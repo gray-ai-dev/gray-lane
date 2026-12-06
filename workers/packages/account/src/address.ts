@@ -1,4 +1,4 @@
-import { LOCATION_HINTS, SETTINGS, type LocationHint } from "@gray/config";
+import { LOCATION_HINTS, GATEWAY_SETTINGS as SETTINGS, type LocationHint } from "@gray/config/gateway";
 import { InvalidInput, isId } from "./validate.ts";
 
 /**

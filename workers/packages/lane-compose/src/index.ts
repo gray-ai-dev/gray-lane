@@ -21,7 +21,7 @@ import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { kmsUrlProblem, STACK_LAYOUT } from "./layout.ts";
 import { isYamlMap, parseComposeText, type YamlMap, type YamlValue } from "./yaml.ts";
 
-export { kmsUrlProblem, STACK_LAYOUT, type StackLayout } from "./layout.ts";
+export { kmsUrlProblem, STACK_LAYOUT, YAML_CORE_SCHEMA_TAGS, type StackLayout } from "./layout.ts";
 // The strict compose reader, for relay-kit's `upgrade`, which reads the kit's own compose.yaml.
 export { isYamlMap, parseComposeText, type YamlMap } from "./yaml.ts";
 

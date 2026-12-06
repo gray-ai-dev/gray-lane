@@ -169,7 +169,7 @@ cp "$build/wrangler"/*.wasm "$context/worker/"
 # default one, `relayConfig` (S28: the relay-stack layout's config listener binds it; the default
 # layout binds no socket to it) and `kmsLease` (P2c-2: the supervisor's KMS lease socket binds it, only in an app
 # whose measured compose names the KMS); the bundle keeps its named exports for Node tests.
-printf 'import entry, { kmsLease, relayConfig } from "./entry.js";\nexport default entry;\nexport { kmsLease, relayConfig };\n' > "$context/worker/worker.mjs"
+printf 'import entry, { kmsLease, liveness, relayConfig } from "./entry.js";\nexport default entry;\nexport { kmsLease, liveness, relayConfig };\n' > "$context/worker/worker.mjs"
 
 # 4. What the image carries besides the bundle: the config template, the entrypoint and the three Go
 #    programs' sources. Tests and notes are not part of the measured image; go.mod/go.sum are, so
@@ -193,7 +193,7 @@ cp "$here/bin/vault-disk.mjs" "$context/vault-disk.mjs"
 # 5. Provenance, from the worktree the bundle was made of (§4.1 `source_provenance`). The image digest is
 #    not known until after the build, so it stays empty here and is a deployment-time value (README).
 {
-  echo "SOURCE_REPO_URL=https://github.com/megaeth-labs/gray"
+  echo "SOURCE_REPO_URL=https://github.com/gray-ai-dev/gray-lane"
   echo "SOURCE_REPO_COMMIT=$(git -C "$repo" rev-parse HEAD)"
   echo "SOURCE_IMAGE_DIGEST="
   echo "local=$local_build"

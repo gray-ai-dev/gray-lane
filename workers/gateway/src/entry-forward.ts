@@ -1,6 +1,19 @@
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { ApiError } from "@gray/errors";
-import { API_FORWARD_HEADER, API_FORWARD_KEY_ID, apiForwardSeed, checkForwardMark, ENTRY_FORWARD_HEADER, forwardMarkKeys, signForwardMark, VIA_ENTRY_HEADER, type ForwardMarkTarget } from "@gray/lane-wire";
+import {
+  API_FORWARD_HEADER,
+  API_FORWARD_KEY_ID,
+  apiForwardSeed,
+  checkForwardMark,
+  ENTRY_FORWARD_HEADER,
+  FORWARD_KEY_SHA256_HEADER,
+  forwardMarkKeys,
+  parseForwardMark,
+  signForwardMark,
+  VIA_ENTRY_HEADER,
+  type ForwardMarkProblem,
+  type ForwardMarkTarget,
+} from "@gray/lane-wire";
 import type { Protocol } from "@gray/protocol";
 import { entryEndpointRoute, entryTranslationTargets, laneServedKey } from "@gray/snapshot";
 import type { GatewaySnapshot } from "./snapshot.ts";
@@ -13,7 +26,10 @@ import type { GatewaySnapshot } from "./snapshot.ts";
  *   LANE_ENTRY_PUBLIC_KEYS and takes it off; a request it verifies goes on with `x-gray-via-entry: <key id>`, which says
  *   the client's address is unknown here (the address this Worker sees is the entry VM's own): its record keeps none
  *   (sinks.ts `clientFields`) and gray-console counts its per-network limits in the entry's window (console
- *   network.ts). A client's copy of either header, or of `x-gray-api-forward`, is taken off every request.
+ *   network.ts). A `v2` entry mark additionally binds `x-gray-key-sha256` (lowercase 64-hex SHA-256 of the raw
+ *   `gray_key_*` token), returned as `verifiedKeySha256` for `/v1/key` so the entry need not forward plaintext API keys.
+ *   A client's copy of any internal header (`x-gray-entry-forward`, `x-gray-api-forward`, `x-gray-via-entry`,
+ *   `x-gray-key-sha256`) is taken off every request.
  * - **To the entry.** With LANE_ENTRY_ORIGIN set, a chat request without a verifiable routing preference is forwarded
  *   to the entry (`EntryChatForward`, InferenceRun `forwardToEntry`), marked `x-gray-api-forward` with a key derived
  *   from MASTER_KEY, whose public half the entry's compose measures, when the entry serves one of the request's models
@@ -23,39 +39,85 @@ import type { GatewaySnapshot } from "./snapshot.ts";
  *   this address is the older one (`withDeprecation`).
  */
 
-/** What `takeEntryMark` gives the router: the request without Gray's internal headers, and the entry key id it verified. */
+/**
+ * Verification failures of a well-formed `v2` entry mark whose `keyId` is present in `LANE_ENTRY_PUBLIC_KEYS`.
+ * Only these fail closed on `GET/HEAD /v1/key` with 502 `entry_forward_invalid`; any malformed header, unknown key,
+ * unconfigured key list, or invalid `v1` header is stripped and ignored.
+ */
+export type EntryForwardFailureProblem = "stale" | "bad_signature" | "missing_key_hash";
+
+/** Alert reasons emitted on `entry_forward_mark_invalid`: known-key `v2` failures plus retired `v1` marks on `/v1/key`. */
+export type EntryForwardInvalidReason = EntryForwardFailureProblem | "v1_retired";
+
+/** Canonical outcome of inspecting an incoming `x-gray-entry-forward` header (`takeEntryMark`). */
+export type EntryForwardMark =
+  | { readonly kind: "none" }
+  | { readonly kind: "v1"; readonly keyId: string }
+  | { readonly kind: "v2"; readonly keyId: string; readonly keySha256: string }
+  | { readonly kind: "v2_failed"; readonly keyId: string; readonly problem: EntryForwardFailureProblem };
+
+/** What `takeEntryMark` gives the router: the request without Gray's internal headers, and the entry mark outcome. */
 export interface EntryMarked {
   readonly request: Request;
   /** The entry key id whose mark verified; null for a request from anyone else. */
   readonly viaEntry: string | null;
+  /** Verified lowercase 64-hex API key SHA-256 bound by a `v2` entry mark; null for `v1`, direct, or failed marks. */
+  readonly verifiedKeySha256: string | null;
+  /** Explicit discriminated outcome of `x-gray-entry-forward` verification. */
+  readonly mark: EntryForwardMark;
 }
 
 /** The headers only Gray's own services set on a request; a client's copy of any is taken off. */
-const INTERNAL = [ENTRY_FORWARD_HEADER, API_FORWARD_HEADER, VIA_ENTRY_HEADER] as const;
+const INTERNAL = [ENTRY_FORWARD_HEADER, API_FORWARD_HEADER, VIA_ENTRY_HEADER, FORWARD_KEY_SHA256_HEADER] as const;
 
 /** The mark's target as this Worker received the request. */
 export function markTarget(method: string, url: URL): ForwardMarkTarget {
   return { method, host: url.host, pathAndQuery: `${url.pathname}${url.search}` };
 }
 
+function isEntryForwardFailureProblem(problem: ForwardMarkProblem): problem is EntryForwardFailureProblem {
+  return problem === "stale" || problem === "bad_signature" || problem === "missing_key_hash";
+}
+
 /**
  * The request without Gray's internal headers; with `x-gray-via-entry` when its `x-gray-entry-forward` mark verifies
- * with one of LANE_ENTRY_PUBLIC_KEYS for this method, host, path and query, within the mark's time window. A mark that
- * does not verify is dropped like a client's header: the request is then any client's. A key list that does not parse
- * accepts nothing (the config check refuses it first).
+ * with one of LANE_ENTRY_PUBLIC_KEYS for this method, host, path and query (plus `x-gray-key-sha256` for `v2`), within
+ * the mark's time window. A client's copy of any internal header is always stripped.
+ *
+ * Only a well-formed `v2` mark whose `keyId` is present in `LANE_ENTRY_PUBLIC_KEYS` and fails `stale`, `bad_signature`,
+ * or `missing_key_hash` produces `mark.kind === "v2_failed"` (so `GET/HEAD /v1/key` fails closed with 502 + rate-limited
+ * alert instead of 401). Any malformed mark, malformed `x-gray-key-sha256`, unknown key, unconfigured
+ * `LANE_ENTRY_PUBLIC_KEYS`, or invalid `v1` mark is stripped and ignored (`mark.kind === "none"`).
  */
 export async function takeEntryMark(request: Request, cfg: Pick<GatewayConfig, "laneEntryPublicKeys">, nowMs: number): Promise<EntryMarked> {
   const present = INTERNAL.some((name) => request.headers.has(name));
-  if (!present) return { request, viaEntry: null };
-  const mark = request.headers.get(ENTRY_FORWARD_HEADER);
-  let viaEntry: string | null = null;
-  if (mark !== null) {
+  if (!present) return { request, viaEntry: null, verifiedKeySha256: null, mark: { kind: "none" } };
+  const rawMark = request.headers.get(ENTRY_FORWARD_HEADER);
+  let mark: EntryForwardMark = { kind: "none" };
+  if (rawMark !== null) {
     const keys = forwardMarkKeys(cfg.laneEntryPublicKeys);
     if (keys.ok && keys.keys.size > 0) {
-      const checked = await checkForwardMark("entry", mark, { keys: keys.keys, nowMs, target: markTarget(request.method, new URL(request.url)) });
-      if (checked.ok) viaEntry = checked.keyId;
+      const parsed = parseForwardMark("entry", rawMark);
+      if (parsed !== null && keys.keys.has(parsed.keyId)) {
+        const checked = await checkForwardMark("entry", rawMark, {
+          keys: keys.keys,
+          nowMs,
+          target: markTarget(request.method, new URL(request.url)),
+          keySha256: request.headers.get(FORWARD_KEY_SHA256_HEADER),
+        });
+        if (checked.ok) {
+          mark =
+            checked.keySha256 !== undefined
+              ? { kind: "v2", keyId: checked.keyId, keySha256: checked.keySha256 }
+              : { kind: "v1", keyId: checked.keyId };
+        } else if (parsed.version === "v2" && isEntryForwardFailureProblem(checked.problem)) {
+          mark = { kind: "v2_failed", keyId: parsed.keyId, problem: checked.problem };
+        }
+      }
     }
   }
+  const viaEntry = mark.kind === "v1" || mark.kind === "v2" ? mark.keyId : null;
+  const verifiedKeySha256 = mark.kind === "v2" ? mark.keySha256 : null;
   const headers = new Headers(request.headers);
   for (const name of INTERNAL) headers.delete(name);
   if (viaEntry !== null) headers.set(VIA_ENTRY_HEADER, viaEntry);
@@ -63,7 +125,96 @@ export async function takeEntryMark(request: Request, cfg: Pick<GatewayConfig, "
   // So does what Cloudflare states of the request (`cf`), which places it in its region (region.ts).
   const init: RequestInit = { headers, signal: request.signal };
   if (request.cf !== undefined) init.cf = request.cf;
-  return { request: new Request(request, init), viaEntry };
+  return { request: new Request(request, init), viaEntry, verifiedKeySha256, mark };
+}
+
+/**
+ * The 502 answered on `/v1/key` when an incoming request carried a known-key `v2` `x-gray-entry-forward` mark that
+ * failed verification (stale clock, bad signature, or missing key hash), or a `v1` mark once
+ * `ENTRY_FORWARD_KEY_REQUIRE_V2=on`. Never 401: a broken internal forward must not tell a customer their API key is
+ * invalid.
+ */
+export function entryForwardInvalid(): ApiError {
+  return new ApiError(502, "entry_forward_invalid")
+    .withMessage("Gray could not verify the internal forward from its confidential entry. Retry in a moment.")
+    .withHelp(null)
+    .withRetryAfter(5n);
+}
+
+interface EntryForwardAlertBucket {
+  lastEmittedAt: number;
+  suppressed: number;
+}
+
+const ENTRY_FORWARD_ALERT_MAX_BUCKETS = 128;
+
+/**
+ * Per-isolate rate limiter for `entry_forward_mark_invalid` alerts, keyed by `(keyId, reason)`: emits on the first
+ * failure (`count: 1`) and at most once per `windowMs` (`ALERT_GROUP_MS / 2`) thereafter, carrying the accumulated
+ * `count` of failures since the previous emission.
+ */
+export class EntryForwardAlertLimiter {
+  readonly #maxBuckets: number;
+  readonly #buckets = new Map<string, EntryForwardAlertBucket>();
+
+  constructor(maxBuckets: number = ENTRY_FORWARD_ALERT_MAX_BUCKETS) {
+    this.#maxBuckets = maxBuckets;
+  }
+
+  record(
+    keyId: string,
+    reason: EntryForwardInvalidReason,
+    nowMs: number,
+    windowMs: number,
+  ): { readonly emit: true; readonly count: number } | { readonly emit: false; readonly suppressed: number } {
+    const bucketKey = `${keyId}:${reason}`;
+    const existing = this.#buckets.get(bucketKey);
+    if (existing === undefined) {
+      while (this.#buckets.size >= this.#maxBuckets) {
+        const oldest = this.#buckets.keys().next().value;
+        if (oldest === undefined) break;
+        this.#buckets.delete(oldest);
+      }
+      this.#buckets.set(bucketKey, { lastEmittedAt: nowMs, suppressed: 0 });
+      return { emit: true, count: 1 };
+    }
+    if (nowMs - existing.lastEmittedAt >= windowMs) {
+      const count = existing.suppressed + 1;
+      this.#buckets.delete(bucketKey);
+      this.#buckets.set(bucketKey, { lastEmittedAt: nowMs, suppressed: 0 });
+      return { emit: true, count };
+    }
+    existing.suppressed += 1;
+    return { emit: false, suppressed: existing.suppressed };
+  }
+
+  /** Number of tracked `(keyId, reason)` buckets (tests). */
+  get size(): number {
+    return this.#buckets.size;
+  }
+
+  reset(): void {
+    this.#buckets.clear();
+  }
+}
+
+/** Forward-mark version accepted on `GET/HEAD /v1/key`: `"v1"`, `"v2"`, or `"none"` (direct client). */
+export type KeyForwardVersion = "v1" | "v2" | "none";
+
+/** Per-isolate counts of accepted `GET/HEAD /v1/key` requests by forward-mark version. */
+export interface KeyForwardAcceptCounts {
+  readonly v1: number;
+  readonly v2: number;
+  readonly none: number;
+}
+
+/**
+ * Analytics Engine counter point for accepted `GET/HEAD /v1/key` requests by entry forward-mark version (`v1`, `v2`,
+ * or `none`): index and blob 1 name the series (`key_forward_accept`), blob 2 the version, blob 3 the entry key id
+ * (`""` for direct clients); double 1 is the count (1).
+ */
+export function keyForwardAcceptPoint(version: KeyForwardVersion, entryKeyId: string | null): AnalyticsEngineDataPoint {
+  return { indexes: ["key_forward_accept"], blobs: ["key_forward_accept", version, entryKeyId ?? ""], doubles: [1] };
 }
 
 /** Whether `headers` say the request came through the entry (set only by `takeEntryMark`). */

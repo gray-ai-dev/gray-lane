@@ -1,5 +1,6 @@
 import type { ShardIdentity, WarmResult } from "@gray/endpoint";
 import type { GatewaySnapshot } from "../snapshot.ts";
+import { SingleFlight } from "./single-flight.ts";
 
 /**
  * A route goes live warm (docs/request-path-availability.md M13, C9). The lane knows its region (the CVM's,
@@ -46,7 +47,7 @@ interface RouteWarm {
   holding: number;
   /** The warms in a row that left it holding nothing (`#warm`'s backoff). */
   misses: number;
-  running: Promise<void> | null;
+  readonly running: SingleFlight<void>;
 }
 
 /**
@@ -90,19 +91,11 @@ export class LaneRouteWarmer {
     for (const key of capacityKeys) {
       let route = this.#routes.get(key);
       if (route === undefined) {
-        route = { identity: { endpointId: key, region: this.#deps.region, index: 0 }, dueAt: 0, holding: 0, misses: 0, running: null };
+        route = { identity: { endpointId: key, region: this.#deps.region, index: 0 }, dueAt: 0, holding: 0, misses: 0, running: new SingleFlight<void>() };
         this.#routes.set(key, route);
       }
-      if (route.running !== null) {
-        runs.push(route.running);
-        continue;
-      }
-      if (now < route.dueAt && !force.has(key)) continue;
-      const running = this.#warm(route).finally(() => {
-        route.running = null;
-      });
-      route.running = running;
-      runs.push(running);
+      if (!route.running.active && now < route.dueAt && !force.has(key)) continue;
+      runs.push(route.running.run(() => this.#warm(route)));
     }
     return Promise.all(runs).then(() => undefined);
   }

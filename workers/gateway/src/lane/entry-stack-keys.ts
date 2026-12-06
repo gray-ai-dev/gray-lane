@@ -1,5 +1,6 @@
 import { ENTRY_STACK_KEYS_TARGET, bridgeCall, entryStackKeysOf, entryStackKeysRequestDtoOf } from "@gray/lane-wire";
 import { BridgeClient, type BridgeClientOptions } from "./remote/client.ts";
+import { SingleFlight } from "./single-flight.ts";
 
 /** Default refresh cadence for registered relay stack VM bridge public keys (30 s). */
 export const ENTRY_STACK_KEYS_REFRESH_MS = 30_000;
@@ -48,7 +49,7 @@ export class EntryStackKeysCache {
   #keys: Map<string, readonly string[]> | null = null;
   #lastRefreshMs = Number.NEGATIVE_INFINITY;
   #lastMismatchRefreshMs = Number.NEGATIVE_INFINITY;
-  #inflight: Promise<void> | null = null;
+  readonly #inflight = new SingleFlight<void>();
 
   constructor(options: EntryStackKeysCacheOptions) {
     this.#source = options.source;
@@ -76,8 +77,8 @@ export class EntryStackKeysCache {
    * Returns true if a refresh ran (or joined an inflight refresh), false if skipped by cooldown.
    */
   async refreshOnMismatch(): Promise<boolean> {
-    if (this.#inflight !== null) {
-      await this.#inflight;
+    if (this.#inflight.active) {
+      await this.#inflight.run(() => this.#fetchKeys());
       return true;
     }
     const now = this.#now();
@@ -89,28 +90,26 @@ export class EntryStackKeysCache {
 
   /** Refreshes the key map when stale (or when `force` is true); never throws. */
   refresh(force = false): Promise<void> {
-    if (this.#inflight !== null) return this.#inflight;
-    const now = this.#now();
-    const minInterval = this.#keys === null ? Math.min(this.#refreshMs, UNLOADED_RETRY_MS) : this.#refreshMs;
-    if (!force && now - this.#lastRefreshMs < minInterval) return Promise.resolve();
-    const run = (async () => {
-      try {
-        this.#keys = await this.#source.stackKeys();
-        this.#lastRefreshMs = this.#now();
-      } catch (error) {
-        this.#lastRefreshMs = this.#now();
-        this.#log({
-          level: "warn",
-          event: "lane_stack_keys_unavailable",
-          loaded: this.#keys !== null,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    })();
-    this.#inflight = run;
-    void run.finally(() => {
-      if (this.#inflight === run) this.#inflight = null;
-    });
-    return run;
+    if (!this.#inflight.active) {
+      const now = this.#now();
+      const minInterval = this.#keys === null ? Math.min(this.#refreshMs, UNLOADED_RETRY_MS) : this.#refreshMs;
+      if (!force && now - this.#lastRefreshMs < minInterval) return Promise.resolve();
+    }
+    return this.#inflight.run(() => this.#fetchKeys());
+  }
+
+  async #fetchKeys(): Promise<void> {
+    try {
+      this.#keys = await this.#source.stackKeys();
+      this.#lastRefreshMs = this.#now();
+    } catch (error) {
+      this.#lastRefreshMs = this.#now();
+      this.#log({
+        level: "warn",
+        event: "lane_stack_keys_unavailable",
+        loaded: this.#keys !== null,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 }

@@ -7,8 +7,9 @@ import type { HoldToken } from "@gray/account";
 import type { FiledRest, Pattern } from "@gray/endpoint";
 import type { ApiError, Origins, AccountBlock, Stop } from "@gray/errors";
 import type { OpencodeThinking } from "@gray/control";
+import type { BilledInput } from "@gray/holds";
 import type { Json, JsonObject } from "@gray/json";
-import { NO_PRICING_FEATURES, type RequestedPricingFeatures } from "@gray/protocol";
+import { NO_PRICING_FEATURES, type PromptUnits, type RequestedPricingFeatures } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingEvidence, type RoutingParams, type SessionKind } from "@gray/routing";
 import type { Translation } from "@gray/translation";
 import { RateUnit } from "../admission.ts";
@@ -350,6 +351,17 @@ export interface RoutingState {
   peerSkippedAll: boolean;
 }
 
+/**
+ * Upper-bound input sizing resolved for a pinned OpenAI Responses continuation before admission:
+ * - `zdr_expanded`: every candidate route is ZDR (`store: false`) and the sealed state expanded cleanly
+ *   into a self-contained body; `units` and `billed` are measured directly on the expanded body.
+ * - `parent_bound`: general `previous_response_id`-only continuation (no `conversation`, `prompt`, or
+ *   `item_reference`) with known parent `parentTokens`; input upper bound is `parentTokens + ownInputTokens`.
+ */
+export type ContinuationSizing =
+  | { readonly kind: "zdr_expanded"; readonly units: PromptUnits; readonly billed: BilledInput }
+  | { readonly kind: "parent_bound"; readonly parentTokens: bigint; readonly ownInputTokens: bigint };
+
 /** Admission, the models listed, the candidates and the attempts: what the dispatcher and the retries decided. */
 export interface AdmissionState {
   admission: AdmissionStage | "admitted";
@@ -387,6 +399,17 @@ export interface AdmissionState {
   beforeAdmission: { readonly reserved: boolean; readonly firstAdmittedAt: number | null };
 /** A Responses continuation pinned the model being served to the endpoint that holds it. */
   pinned: boolean;
+/**
+ * Whether this Responses request's input chain (its own body and, when pinned, its parent chain's
+ * `hasMedia`) may include media: `false` only when proven text-only. Read by continuation writers
+ * when binding the reply's `has_media` column.
+ */
+  continuationInputHasMedia: boolean;
+/**
+ * Upper-bound input sizing for a pinned OpenAI Responses continuation (`serveModel`), or `null`
+ * when the request is not a bounded continuation and falls through to normal sizing / window ceiling.
+ */
+  continuationSizing: ContinuationSizing | null;
 /**
  * The routes of this model passed over so far, whether every one was refused by its breaker, and when each
  * route's latest such refusal ends (by endpoint; none when its shard said no time): the soonest of these is
@@ -466,6 +489,8 @@ export interface SettlementState {
   boundM: bigint;
   ceiling: bigint;
   pricingFeatures: RequestedPricingFeatures;
+  /** Informative header value (`tool=cap,...`) when unbounded hosted tool calls exceeded the default hold ceiling and were capped at settlement. */
+  hostedToolBillingCap: string | null;
 }
 
 /** The answer as it goes to the client: its timing, its bytes, its headers and the trust gate's verdicts. */
@@ -831,6 +856,8 @@ export function newAdmissionState(): AdmissionState {
     firstAdmittedAt: null,
     beforeAdmission: { reserved: false, firstAdmittedAt: null },
     pinned: false,
+    continuationInputHasMedia: true,
+    continuationSizing: null,
     modelPasses: 0,
     recoveryOnly: true,
     recoveryEnds: new Map<string, number>(),
@@ -877,6 +904,7 @@ export function newSettlementState(): SettlementState {
     boundM: 0n,
     ceiling: 0n,
     pricingFeatures: NO_PRICING_FEATURES,
+    hostedToolBillingCap: null,
   };
 }
 

@@ -83,7 +83,7 @@ export async function countModelCheck(o: KeyRateCount): Promise<ApiError | null>
   if (result.code === "key_rate_limit") return keyRateRefusal(result.limit, result.retryAfterMs, o.clock());
   if (result.code === "revoked") return new ApiError(401, "api_key_revoked");
   countFailed(o, result.code, { model_check: true });
-  return admissionUnavailable();
+  return admissionUnavailable(result.code === "unavailable" && result.quarantined === true);
 }
 
 /**
@@ -97,11 +97,20 @@ export async function countLiveKeyRate(o: KeyRateCount): Promise<ApiError | null
   if (result.code === "key_rate_limit") return keyRateRefusal(result.limit, result.retryAfterMs, o.clock());
   if (result.code === "revoked") return new ApiError(401, "api_key_revoked");
   countFailed(o, result.code);
-  return admissionUnavailable();
+  return admissionUnavailable(result.code === "unavailable" && result.quarantined === true);
 }
 
-/** What a request no admission could take is told (`admitRefusal`'s, and the spent pre phase's): 503 billing_admission_unavailable, retry in a second. */
-export function admissionUnavailable(): ApiError {
+export const QUARANTINED_ADMISSION_RETRY_AFTER_S = 30n;
+export const QUARANTINED_ADMISSION_MESSAGE =
+  "Gray's billing service for this workspace is temporarily unavailable pending operator recovery. Nothing was charged. Retry later or contact support if this persists.";
+
+/** What a request no admission could take is told (`admitRefusal`'s, and the spent pre phase's): 503 billing_admission_unavailable, retry in a second (or 30 s with honest copy when every candidate shard is quarantined). */
+export function admissionUnavailable(quarantined = false): ApiError {
+  if (quarantined) {
+    return new ApiError(503, "billing_admission_unavailable")
+      .withMessage(QUARANTINED_ADMISSION_MESSAGE)
+      .withRetryAfter(QUARANTINED_ADMISSION_RETRY_AFTER_S);
+  }
   return new ApiError(503, "billing_admission_unavailable").withRetryAfter(1n);
 }
 

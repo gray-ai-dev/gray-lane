@@ -661,7 +661,7 @@ func stackRefusalClass(code string, proxied bool) string {
 			return classProxy
 		}
 		return classConnect
-	case errSpecRefused, errStackRouteRefused, errStackHeaderRefused, errStackIdentityMismatch, errBodyTooLarge, errBodyInvalid,
+	case errSpecRefused, errStackRouteRefused, errStackHeaderRefused, errStackHighRiskBetaRefused, errStackIdentityMismatch, errBodyTooLarge, errBodyInvalid,
 		errStackRewriteRefused:
 		return classRelayRefused
 	}

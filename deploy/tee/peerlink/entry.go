@@ -23,6 +23,12 @@ import (
 
 const connectSuffix = ".peer.gray.invalid:443"
 
+type streamSession interface {
+	Open() (net.Conn, error)
+	IsClosed() bool
+	Close() error
+}
+
 type entrySession struct {
 	id, relay, keyset string
 	opened            time.Time
@@ -32,7 +38,7 @@ type entrySession struct {
 	dropped           bool        // guarded by entry.mu
 	cancelFn          func()      // guarded by entry.mu; closes an in-progress attach handshake
 	unverifiedTimer   *time.Timer // guarded by entry.mu; bounds total unverified lifetime from opened
-	mux               *yamux.Session
+	mux               streamSession
 	streams           atomic.Int64
 }
 
@@ -500,7 +506,7 @@ func (e *entry) logStreamOpen(s *entrySession, acked bool, d time.Duration, code
 // aborting promptly if ctx is cancelled.
 func (e *entry) openStream(ctx context.Context, s *entrySession) (net.Conn, string) {
 	start := e.now()
-	stream, err := s.mux.OpenStream()
+	stream, err := s.mux.Open()
 	if err != nil {
 		e.logStreamOpen(s, false, e.now().Sub(start), codeSessionMissing)
 		return nil, codeSessionMissing

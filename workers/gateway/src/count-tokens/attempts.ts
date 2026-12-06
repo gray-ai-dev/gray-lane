@@ -10,6 +10,7 @@ import { Overlay, countOverlay } from "@gray/protocol";
 import type { Preference } from "@gray/routing";
 import { openCredential } from "../crypto.ts";
 import { EGRESS_HEADER, bodyHashOf, egressHeader, laneDuplicateKey, laneHeaders, lanePolicyRefused, laneUpstreamOf, officialUpstream, receiptDraft } from "../lane/hooks.ts";
+import { LANE_POLICY_LEASE_GRACE_MS, lanePolicyCapacityError } from "../lane/policy-admission.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { applyGeminiCountModelRewrite } from "../lane/standard-api.ts";
 import type { LaneDeps, LaneEgress } from "../lane/types.ts";
@@ -250,12 +251,40 @@ export async function attemptLaneRelay(run: CountRunCore, input: {
   const policyKey = `${relayId}\u0000${run.protocol}\u0000${model}`;
   let decision = run.lanePolicy.get(policyKey);
   if (decision === undefined) {
-    const running = runLanePolicy(run, lane, relayId, run.protocol, model, received);
-    if (running === null) {
+    const record = lane.policies.get(relayId);
+    if (record === undefined) {
       skipRoute(run, route, "lane_policy_missing");
       return { kind: "pass" };
     }
-    decision = running;
+    let release: (() => void) | null = null;
+    if (lane.policyAdmission !== undefined) {
+      const granted = await lane.policyAdmission.acquire({
+        keyId: run.key?.keyId ?? "anonymous",
+        now: run.deps.clock,
+        sleep: (ms: number) => sleepMs(run, ms),
+        signal: run.request.signal,
+        leaseMs: lane.timing.policyStepMs + LANE_POLICY_LEASE_GRACE_MS,
+        deadlineMs: deadline,
+      });
+      if (!granted.ok) {
+        if (granted.aborted) return { kind: "unavailable" };
+        return { kind: "stop", stage: "routes", error: lanePolicyCapacityError(granted.scope, granted.retryAfterSeconds) };
+      }
+      release = granted.release;
+    }
+    let running: ReturnType<typeof runLanePolicy>;
+    try {
+      running = runLanePolicy(run, lane, relayId, run.protocol, model, received);
+    } catch (error) {
+      release?.();
+      throw error;
+    }
+    if (running === null) {
+      release?.();
+      skipRoute(run, route, "lane_policy_missing");
+      return { kind: "pass" };
+    }
+    decision = release === null ? running : running.finally(release);
     run.lanePolicy.set(policyKey, decision);
   }
   const policyAnswer = await decision;

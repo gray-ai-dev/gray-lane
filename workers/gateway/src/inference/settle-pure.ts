@@ -53,16 +53,6 @@ export function answerEndFailed(attempt: Attempt, failure: AnswerEndFailure): Se
 }
 
 /**
- * A settlement's failure that is Gray's after the answer passed its checks (the server settles after the
- * commit, `buffered_answer`): a charge the shard did not confirm, Gray's own evidence that its review
- * refused, or the answer's tool-call id rows that could not be stored (`blameless`). Any other failure is the usage's (missing, invalid, over the output limit or the bound), which
- * the server checks before the commit, so another attempt may serve the request.
- */
-export function grayAfterCheck(settled: Extract<SettleOutcome, { ok: false }>): boolean {
-  return settled.code === "billing_finalize_failed" || settled.reason === "usage_evidence_invalid" || settled.blameless === true;
-}
-
-/**
  * The estimation's point an attempt's release carries (r24, docs/utility-routing.md): its answer's uncached and
  * cache-read input (`estInput`), for a charged success or a model check's (`charged`: no free delivery, no answer Gray
  * failed), read from an upstream known to have answered buffered (`upstreamTransfer` `buffered`: never a stream, a
@@ -150,49 +140,89 @@ export function unreported(protocol: Protocol, rawUsage: Json | null): Settlemen
   return { kind: "missing", reason: isObject(rawUsage) ? missingUsageReason(protocol, rawUsage) : "the answer reported no usage object" };
 }
 
+/** An unbounded hosted tool whose observed count exceeded the default hold ceiling and was capped at settlement. */
+export interface CappedHostedTool {
+  readonly tool: HostedToolName;
+  readonly observed: bigint;
+  readonly billed: bigint;
+}
+
 /** Result of checking observed hosted tool counts against requested `max_uses` and route pricing. */
 export type BoundedHostedToolsResult =
-  | { readonly ok: true; readonly toolCalls: Partial<Record<HostedToolName, bigint>>; readonly activeTools: HostedToolName[] }
+  | {
+      readonly ok: true;
+      readonly toolCalls: Partial<Record<HostedToolName, bigint>>;
+      readonly observedToolCalls: Partial<Record<HostedToolName, bigint>>;
+      readonly toolMaxUses: Partial<Record<HostedToolName, bigint | null>>;
+      readonly activeTools: HostedToolName[];
+      readonly capped: readonly CappedHostedTool[];
+    }
   | { readonly ok: false; readonly reason: string; readonly why: string };
+
+/** Header value naming each unbounded hosted tool whose billed count was capped at the hold ceiling. */
+export function hostedToolBillingCapHeader(capped: readonly CappedHostedTool[]): string | null {
+  if (capped.length === 0) return null;
+  return capped.map((c) => `${c.tool}=${c.billed}`).join(",");
+}
 
 /**
  * Validates and filters observed hosted tool calls against the client's requested tools and their
  * `max_uses` caps (or `DEFAULT_UNBOUNDED_TOOL_USES` when unbounded, matching hold sizing in `routes.ts`),
- * only billing tools the route explicitly prices per call. Rejects any over-reported count so a provider
- * cannot siphon unused token hold budget via fabricated tool invocations.
+ * only billing tools the route explicitly prices per call.
+ *
+ * - When the client explicitly declared `max_uses`, over-reported counts are refused so a provider
+ *   cannot siphon unused token hold budget via fabricated tool invocations.
+ * - When the client omitted a limit (`maxUses === null`, default hold = 20 uses), observed counts
+ *   above the hold ceiling are capped at the hold ceiling (never zeroing out the turn and never
+ *   marking an honest provider faulty) while reporting the capped tools for telemetry and response headers.
  */
 export function boundedHostedToolCalls(
   requested: readonly RequestedHostedTool[],
   observed: HostedToolCalls | undefined,
   quote: Pick<SupplierQuote, "toolPrices">,
 ): BoundedHostedToolsResult {
-  const limits = new Map<HostedToolName, bigint>();
+  // `extractPricingFeatures` deduplicates `requested` by `HostedToolName`.
+  const caps = new Map<HostedToolName, { limit: bigint; explicit: boolean }>();
   for (const reqTool of requested) {
-    const cap = reqTool.maxUses !== null ? BigInt(reqTool.maxUses) : DEFAULT_UNBOUNDED_TOOL_USES;
-    limits.set(reqTool.tool, (limits.get(reqTool.tool) ?? 0n) + cap);
+    caps.set(reqTool.tool, {
+      limit: reqTool.maxUses !== null ? BigInt(reqTool.maxUses) : DEFAULT_UNBOUNDED_TOOL_USES,
+      explicit: reqTool.maxUses !== null,
+    });
   }
   const observedTools = observed ?? {};
   const toolCalls: Partial<Record<HostedToolName, bigint>> = {};
+  const observedToolCalls: Partial<Record<HostedToolName, bigint>> = {};
+  const toolMaxUses: Partial<Record<HostedToolName, bigint | null>> = {};
   const activeTools: HostedToolName[] = [];
+  const capped: CappedHostedTool[] = [];
   for (const k of HOSTED_TOOL_NAMES) {
     const count = observedTools[k];
     if (count === undefined || count <= 0n) continue;
-    const maxAllowed = limits.get(k);
-    if (maxAllowed === undefined || quote.toolPrices?.[k] === undefined) continue;
+    const cap = caps.get(k);
+    if (cap === undefined || quote.toolPrices?.[k] === undefined) continue;
     if (count > BigInt(Number.MAX_SAFE_INTEGER)) {
       return { ok: false, reason: "upstream_usage_invalid", why: `hosted tool call count for ${k} exceeds safe integer range` };
     }
-    if (count > maxAllowed) {
-      return {
-        ok: false,
-        reason: "hosted_tool_uses_exceed_max_uses",
-        why: `hosted tool ${k} reported ${count} uses, exceeding limit of ${maxAllowed}`,
-      };
+    if (count > cap.limit) {
+      if (cap.explicit) {
+        return {
+          ok: false,
+          reason: "hosted_tool_uses_exceed_max_uses",
+          why: `hosted tool ${k} reported ${count} uses, exceeding limit of ${cap.limit}`,
+        };
+      }
+      toolCalls[k] = cap.limit;
+      observedToolCalls[k] = count;
+      toolMaxUses[k] = null;
+      activeTools.push(k);
+      capped.push({ tool: k, observed: count, billed: cap.limit });
+      continue;
     }
     toolCalls[k] = count;
+    observedToolCalls[k] = count;
     activeTools.push(k);
   }
-  return { ok: true, toolCalls, activeTools };
+  return { ok: true, toolCalls, observedToolCalls, toolMaxUses, activeTools, capped };
 }
 
 /**

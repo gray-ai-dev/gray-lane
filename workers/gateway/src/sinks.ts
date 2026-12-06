@@ -1,6 +1,6 @@
 import { identify, withDeclared } from "@gray/client-apps";
-import { VIA_ENTRY_HEADER } from "@gray/lane-wire";
-import { IMAGE_USAGE_UNSPLIT_POLICIES } from "@gray/config";
+import { RELAY_ERROR_STATUS_CODE, VIA_ENTRY_HEADER, canonicalRouteAttemptCode, type RouteAttemptCode } from "@gray/lane-wire";
+import { IMAGE_USAGE_UNSPLIT_POLICIES } from "@gray/config/gateway";
 import { attemptRecord, type AttemptRecord as ContentAttempt, type AttemptToolCallIds, type ContentReason, type WriterResult } from "@gray/content";
 import { ACCOUNT_BLOCKS, errorCategory } from "@gray/errors";
 import type { Constraint, MetricSource, RankingResult, RecordedEstimate, RequestRoutingRecord, RoutingEvidence, SessionState, TtftPercentile, UtilityEvidence } from "@gray/routing";
@@ -308,6 +308,12 @@ export interface AttemptRecord {
    * later replaces, so nothing after the ranking changes it.
    */
   readonly rankedEstimate?: RecordedEstimate;
+  /** Canonical closed-list stack `not_dialed` code (`@gray/lane-wire` `ROUTE_ATTEMPT_CODES`), never free text. */
+  readonly routeAttemptCode?: RouteAttemptCode;
+  /** Container HTTP status on `relay_error_status` (in-memory only for authenticated model-check header emission, never serialized). */
+  readonly routeAttemptRelayStatus?: number;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }
 
 /**
@@ -521,7 +527,8 @@ export type RetryEvent =
   | { readonly kind: "retry_stop"; readonly stop: string }
   | { readonly kind: "refusal"; readonly cls: string }
   | { readonly kind: "account_block_steer"; readonly block: string }
-  | { readonly kind: "image_usage_unsplit"; readonly policy: string };
+  | { readonly kind: "image_usage_unsplit"; readonly policy: string }
+  | { readonly kind: "hosted_tool_billing_capped"; readonly tool: string; readonly excess: number };
 
 /** Everything a request's record holds; built by the request path, read only here. */
 export interface RequestRecord {
@@ -886,6 +893,58 @@ export function routeActivity(r: Pick<RequestRecord, "attempts" | "model" | "pro
  * its route's estimate as its ranking read it (r29); past MAX_ROW_ATTEMPTS the latest. The server derives the same list
  * (request_log/record.rs), without the last three.
  */
+/**
+ * Canonical closed-list attempt code for an attempt record (`ROUTE_ATTEMPT_CODES`, N3 soak + R4):
+ * - Uses the explicit closed-list `a.routeAttemptCode` when set (stack `not_dialed`, `relay_declined`,
+ *   `relay_pacing_declined`, `relay_error_status`, `relay_failed`, etc.).
+ * - For counted supplier failures and rate limits without an explicit code, derives a closed-list
+ *   `upstream_*` code purely from `(a.measures?.supplierOutcome, a.retryClass)` so the main gateway,
+ *   credential entry, and stack entry emit identical codes for identical upstream answers.
+ * - For authenticated model checks (`forModelCheck = true`), ONLY a real upstream refusal
+ *   (`outcome === "request_refused"` or `"no_image"`, with `rejected !== true`) synthesizes
+ *   `"upstream_refused"` when `supplierOutcome` is absent (`not_counted`). A Gray-side unsent wait
+ *   (e.g. `retryClass: "connect"` or `"timeout"`, `outcome: "gray_error"` / `"not_dispatched"`, no
+ *   explicit `routeAttemptCode`) or rejected/cancelled attempt MUST return `undefined` so
+ *   `stackCheckGrayWithdrawal` withdraws it instead of counting it as `upstream_transport` / `upstream_error`.
+ */
+export function attemptRouteCode(
+  a: Pick<AttemptRecord, "routeAttemptCode" | "retryClass" | "measures"> &
+    Partial<Pick<AttemptRecord, "outcome" | "rejected">>,
+  forModelCheck = false,
+): RouteAttemptCode | undefined {
+  if (a.routeAttemptCode !== undefined) return canonicalRouteAttemptCode(a.routeAttemptCode);
+  const supplierOutcome = a.measures?.supplierOutcome;
+  if (supplierOutcome === "rate_limited") return "upstream_429";
+  if (supplierOutcome === "failure") {
+    switch (a.retryClass) {
+      case "throttled":
+        return "upstream_429";
+      case "server_error":
+        return "upstream_5xx";
+      case "connect":
+      case "transport":
+      case "timeout":
+        return "upstream_transport";
+      case "credential":
+      case "account_request":
+        return "upstream_auth";
+      case "answer_defect":
+        return "upstream_answer_defect";
+      case "refusal":
+      case "final_refusal":
+      case "route_fault":
+      case "no_image":
+        return "upstream_refused";
+      default:
+        return "upstream_error";
+    }
+  }
+  if (forModelCheck && a.rejected !== true && (a.outcome === "request_refused" || a.outcome === "no_image")) {
+    return "upstream_refused";
+  }
+  return undefined;
+}
+
 export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "protocol" | "upstreamProtocol">): RouteAttempt[] {
   const out: RouteAttempt[] = [];
   for (const a of r.attempts) {
@@ -894,6 +953,15 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
     if (model === null) continue;
     const protocol = a.protocol ?? r.upstreamProtocol ?? r.protocol;
     if (protocol === null) continue;
+    const code = canonicalRouteAttemptCode(a.routeAttemptCode);
+    const relayStatus =
+      code === RELAY_ERROR_STATUS_CODE &&
+      typeof a.routeAttemptRelayStatus === "number" &&
+      Number.isInteger(a.routeAttemptRelayStatus) &&
+      a.routeAttemptRelayStatus >= 400 &&
+      a.routeAttemptRelayStatus <= 499
+        ? a.routeAttemptRelayStatus
+        : undefined;
     out.push({
       endpointId: a.endpointId,
       model,
@@ -908,6 +976,10 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       ...withDeliveredImages({ protocol, served: a.outcome === "success", deliveredImages: a.deliveredImages }),
       // r29: a buffered text attempt's route estimate as its ranking read it; nothing else of the ranking.
       ...attemptEstimatesOf(protocol, a.measures?.streamed, { estimatedTtftP50Ms: a.rankedEstimate?.ttftP50Ms, estimatedOutputTps: a.rankedEstimate?.outputTps }),
+      // Closed-list attempt code (`ROUTE_ATTEMPT_CODES`, N3) and optional relay 4xx status (N4), never free text.
+      ...(code === undefined ? {} : { code }),
+      ...(relayStatus === undefined ? {} : { relayStatus }),
+      ...(a.clientAdmitted === true ? { clientAdmitted: true } : {}),
     });
   }
   return out.slice(-MAX_ROW_ATTEMPTS);
@@ -1523,6 +1595,9 @@ export function retryPoint(event: RetryEvent): AnalyticsEngineDataPoint {
     // by IMAGE_USAGE_UNSPLIT (`ImageUsageUnsplitCount`).
     case "image_usage_unsplit":
       return { indexes: ["image_usage_unsplit"], blobs: ["image_usage_unsplit", event.policy, ""], doubles: [1] };
+    // gray_hosted_tool_billing_capped_total{tool}: unbounded hosted tool calls capped at the default hold ceiling.
+    case "hosted_tool_billing_capped":
+      return { indexes: ["hosted_tool_billing_capped"], blobs: ["hosted_tool_billing_capped", event.tool, ""], doubles: [1, event.excess] };
   }
 }
 

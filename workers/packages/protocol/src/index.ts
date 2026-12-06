@@ -171,6 +171,7 @@ export { KEPT_STRING_UNITS, SCAN_KEY_ENTRY_BYTES, STRING_BUFFER_BYTES, type Scan
 export { AnswerProjection, type AnswerProjectionOptions, type KeepRule, PROJECTION_NODE_BYTES, type PathKey, type ProjectionObserver, keepRule, keptString } from "./answer-projection.ts";
 export { jsonHeapBytes, stringHeapBytes } from "./heap.ts";
 export {
+  type NamespacedToolName,
   type ResponseContext,
   type TranslatedRequest,
   type TranslationCode,
@@ -182,9 +183,14 @@ export {
   applyOutputCap,
   checkRequest,
   errorFrame as translationErrorFrame,
+  flattenNamespacedTool,
+  hasGeminiModelFunctionResponse,
+  hasResponsesV4Features,
   scrubNative,
   toolCallIdInner,
   translateRequest,
+  translateRequestV2,
+  translateRequestV3,
   translateResponse,
 } from "./translate/index.ts";
 export { applyOutputCapV1, translateRequestV1, type TranslatedRequestV1 } from "./translate-v1/index.ts";

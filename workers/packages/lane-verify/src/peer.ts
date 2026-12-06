@@ -21,7 +21,7 @@
 import { lowerHexBytes } from "@gray/attest";
 import type { Json } from "@gray/json";
 import { readUnverifiedBootClaims, verifyAttestation, type AttestationVerification, type QuoteVerifier, type VerifyCheck } from "./attestation.ts";
-import { osImageProvenance, readReleaseListText, releaseListAt } from "./release-list.ts";
+import { osImageProvenance, readReleaseListText, releaseListAt, type ReleaseEntry } from "./release-list.ts";
 
 /** Which compose a peer runs: `deploy/tee/compose.yaml` (an entry) or `compose.stack.yaml` (a stack VM). */
 export type PeerLayout = "default" | "stack";
@@ -79,12 +79,14 @@ export interface PeerAttestationVerification {
   readonly verification: AttestationVerification | null;
   /** When the list stops being current (its `currentUntil`); a pin must not outlive it. Null when refused. */
   readonly listCurrentUntil: bigint | null;
+  /** The matched release entry from the verified signed list, or null when refused or unmatched. */
+  readonly releaseEntry?: ReleaseEntry | null;
 }
 
 /** Verify a peer lane's ACI report against the signed list of its layout, offline. */
 export async function verifyPeerAttestation(report: Json, options: VerifyPeerAttestationOptions): Promise<PeerAttestationVerification> {
   const checks: VerifyCheck[] = [];
-  const refused = (): PeerAttestationVerification => ({ ok: false, checks, verification: null, listCurrentUntil: null });
+  const refused = (): PeerAttestationVerification => ({ ok: false, checks, verification: null, listCurrentUntil: null, releaseEntry: null });
   if (options.layout === "default" && (options.expectedRelayId !== undefined || options.expectedRelayPublicKey !== undefined)) {
     checks.push(fail("layout", "a default-layout peer serves no deployment; a deployment pin needs layout stack"));
     return refused();
@@ -187,6 +189,7 @@ export async function verifyPeerAttestation(report: Json, options: VerifyPeerAtt
     checks,
     verification: finalVerification,
     listCurrentUntil: read.currentUntil,
+    releaseEntry: release,
   };
 }
 

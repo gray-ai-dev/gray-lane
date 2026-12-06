@@ -1,7 +1,7 @@
 import type { Region } from "@gray/account";
-import { retryOnceIfRetryable } from "@gray/config";
+import { retryOnceIfRetryable } from "@gray/config/gateway";
 import { ApiError } from "@gray/errors";
-import { within, type CheckTimers } from "@gray/snapshot";
+import { within, type ClockTimers } from "@gray/snapshot";
 import { workspaceHome } from "./account.ts";
 import { gatewayNow } from "./clock.ts";
 import type { Outbound } from "./outbound.ts";
@@ -11,8 +11,8 @@ import type { GatewaySnapshot, KeyRecord } from "./snapshot.ts";
 export interface KeyLookup {
   readonly outbound: Outbound;
   readonly timeoutMs: number;
-  readonly timers?: CheckTimers;
-  readonly clock?: () => number;
+  /** Coupled clock + timers pair so callers can never forward timers without the matching `now()` clock. */
+  readonly clockTimers?: ClockTimers;
   /** Confidential entry container logs are readable outside the VM (`public_logs`): omit raw error messages. */
   readonly lane?: boolean;
 }
@@ -45,7 +45,7 @@ export async function checkStaleKey(looked: Looked, keyRevoked: KeyRevocationChe
     console.error(JSON.stringify(line));
     throw new ApiError(503, "auth_snapshot_expired").withRetryAfter(2n);
   }
-  const clock = d.clock ?? gatewayNow;
+  const clock = d.clockTimers === undefined ? gatewayNow : () => d.clockTimers!.now();
   const deadline = clock() + d.timeoutMs;
   let revoked: boolean;
   try {
@@ -57,7 +57,7 @@ export async function checkStaleKey(looked: Looked, keyRevoked: KeyRevocationChe
           d.outbound.run(() => keyRevoked(key.workspaceId, home, key.keyId)),
           left,
           "the account root key check",
-          d.timers,
+          d.clockTimers,
         );
       },
       () => deadline - clock(),

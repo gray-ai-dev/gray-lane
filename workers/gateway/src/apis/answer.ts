@@ -13,6 +13,7 @@ import { errorResponse, leftDetail } from "./io.ts";
 import { releaseHold, endAttempt, abandon } from "./hold.ts";
 import { refuse, record } from "./record.ts";
 import { settle } from "./settle.ts";
+import { classifySettlementResult, deliveryStageOf, resolveRecordErrorCode, settlementDeliveryAction } from "../inference/settlement-delivery.ts";
 import { dropEntryBody } from "./send.ts";
 import { permitKey } from "./pure.ts";
 
@@ -107,6 +108,7 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
     }
     // r25: the images an image answer delivered, kept here until its client has them (`recordImages`).
     let images: number | undefined;
+    let delayedErrorCode: string | null = null;
     if (read.billed.kind === "refused") {
       // The model's refusal of the request in an answer of its own (inference.rs `refused_answer` on main):
       // delivered as it came, charged nothing, and neither for nor against the route.
@@ -114,24 +116,35 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       endAttempt(run, attempt, { kind: "not_counted", reason: "request_refused" }, false, MODEL_REFUSED, { rejected: true });
       releaseHold(run, MODEL_REFUSED, { refusal: read.billed.reason, endpoint: routeRecord.endpointId, provider: routeRecord.operator, attempt: attempt.index });
     } else {
-      const settled = await settle(run, api, attempt, read.billed, current.started && current.written > 0);
+      const deliveryStage = deliveryStageOf(current.started, current.written);
+      const settled = await settle(run, api, attempt, read.billed, deliveryStage === "bytes_released");
+      const delivery = settlementDeliveryAction("media_answer", deliveryStage, classifySettlementResult(settled));
       if (!settled.ok) {
-        answerFailed(
-          run,
-          attempt,
-          current,
-          handOver,
-          settled.error,
-          settled.reason,
-          settled.why,
-          settled.blameless === true || settled.error.code === "billing_finalize_failed" ? null : "invalid_response",
-          false,
-          settled.code,
-        );
-        return;
+        const recordCode = resolveRecordErrorCode(delivery, settled.code) ?? settled.code;
+        if (delivery.bodyAction === "deliver_complete" && delivery.holdAction === "background_settle") {
+          delayedErrorCode = recordCode;
+          endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, false, delayedErrorCode, { failure: countedFailure(null, delayedErrorCode) });
+          images = read.deliveredImages;
+        } else {
+          answerFailed(
+            run,
+            attempt,
+            current,
+            handOver,
+            settled.error,
+            settled.reason,
+            settled.why,
+            delivery.supplierFault ? "invalid_response" : null,
+            false,
+            recordCode,
+            delivery.holdAction === "release",
+          );
+          return;
+        }
+      } else {
+        endAttempt(run, attempt, { kind: "success" }, false, null);
+        images = read.deliveredImages;
       }
-      endAttempt(run, attempt, { kind: "success" }, false, null);
-      images = read.deliveredImages;
     }
     const out = await current.deliver();
     if (out.kind === "whole") {
@@ -147,7 +160,7 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       // Handed over to a client already gone (it left during the settlement) is not delivered (review r25 finding 2).
       if (!run.presence.gone) recordImages(run, attempt, images);
       try {
-        record(run, 200, "completed", null);
+        record(run, 200, "completed", delayedErrorCode);
       } catch (error) {
         abandon(run, error, "record_failed");
       }
@@ -161,9 +174,9 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
     if (out.delivered) recordImages(run, attempt, images);
     try {
       if (out.delivered || !run.presence.gone) {
-        record(run, 200, "completed", null);
+        record(run, 200, "completed", delayedErrorCode);
       } else {
-        const code = run.presence.reason === "client_read_timeout" ? "client_read_timeout" : "client_cancelled";
+        const code = delayedErrorCode ?? (run.presence.reason === "client_read_timeout" ? "client_read_timeout" : "client_cancelled");
         record(run, current.started ? 200 : 499, "cancelled", code);
       }
     } catch (error) {
@@ -206,13 +219,13 @@ function recordImages(run: ApiRunCore, attempt: Attempt, images: number | undefi
 }
 
 /** An answer's failure before or after its response started: the endpoint's outcome, the hold released, the client told. */
-export function answerFailed(run: ApiRunCore, attempt: Attempt, reader: MediaAnswer, handOver: (response: Response) => void, error: ApiError, reason: string, why: string, supplier: "timeout" | "upstream_error" | "invalid_response" | null, upstreamMayStillWork: boolean, errorCode?: string): void {
+export function answerFailed(run: ApiRunCore, attempt: Attempt, reader: MediaAnswer, handOver: (response: Response) => void, error: ApiError, reason: string, why: string, supplier: "timeout" | "upstream_error" | "invalid_response" | null, upstreamMayStillWork: boolean, errorCode?: string, shouldReleaseHold = true): void {
   const code = errorCode ?? error.code;
   run.answerShare.hold(0, run.deps.cfg.answerHeldMaxBytes);
   if (upstreamMayStillWork) attempt.controller.abort(code);
   if (supplier !== null && run.traffic.committedFailed(attempt.evidence, code, run.deps.clock())) attempt.providerFailure = true;
   endAttempt(run, attempt, supplier === null ? { kind: "not_counted", reason: "gray_error" } : { kind: "supplier_failure", reason: supplier }, upstreamMayStillWork, code, { failure: countedFailure(null, code) });
-  releaseHold(run, reason, { code, why: why.slice(0, 200), endpoint: attempt.candidate.record.endpointId, provider: attempt.candidate.record.operator, attempt: attempt.index });
+  if (shouldReleaseHold) releaseHold(run, reason, { code, why: why.slice(0, 200), endpoint: attempt.candidate.record.endpointId, provider: attempt.candidate.record.operator, attempt: attempt.index });
   run.heldBytes = Math.max(run.heldBytes, reader.heldMost);
   if (reader.started) {
     reader.abort(code);

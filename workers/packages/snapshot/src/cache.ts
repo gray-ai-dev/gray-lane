@@ -1,4 +1,4 @@
-import type { Snapshot } from "./snapshot.ts";
+import { assertSnapshotPreferencesLoaded, type Snapshot } from "./snapshot.ts";
 
 /**
  * The gateway isolate's copy of the snapshot (docs/cloudflare-native.md 2.4, step 1, and 4.1): it
@@ -17,8 +17,8 @@ import type { Snapshot } from "./snapshot.ts";
  * `alert_key` (`snapshotAlertKey`), so the lines of every isolate in one outage group into one page.
  */
 
-/** The two alerts on the age of a snapshot copy: still served past CONFIG_ALERT_AGE_MS, refused past CONFIG_MAX_AGE_MS. */
-export type SnapshotAlert = "snapshot_stale" | "snapshot_expired";
+/** The snapshot-plane alerts keyed by `snapshotAlertKey`: copy age (`snapshot_stale`, `snapshot_expired`) and serialized size bounds (`snapshot_size_pressure`, `snapshot_size_limit_exceeded`). */
+export type SnapshotAlert = "snapshot_stale" | "snapshot_expired" | "snapshot_size_pressure" | "snapshot_size_limit_exceeded";
 
 /**
  * The grouping key of an alert on the snapshot's age (docs/cloudflare-native/jobs.md section 1.4): the
@@ -92,6 +92,30 @@ export type CacheResult = { readonly ok: true; readonly snapshot: Snapshot; read
 export interface CheckTimers {
   setTimeout(handler: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+}
+
+/**
+ * Coupled clock + timers pair so a caller can never forward timers without their matching `now()` clock.
+ * `@gray/faults`'s `HeldClock` satisfies this interface directly.
+ */
+export interface ClockTimers extends CheckTimers {
+  now(): number;
+}
+
+/** Pairs a `now` clock with `timers` (or the platform's `setTimeout`/`clearTimeout` when `timers` is omitted). */
+export function clockTimersOf(now: () => number, timers?: CheckTimers): ClockTimers {
+  if (timers === undefined) {
+    return {
+      now,
+      setTimeout: (handler, ms) => globalThis.setTimeout(handler, ms),
+      clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+    };
+  }
+  return {
+    now,
+    setTimeout: (handler, ms) => timers.setTimeout(handler, ms),
+    clearTimeout: (handle) => timers.clearTimeout(handle),
+  };
 }
 
 /** What `within` rejects with when its time ran out: the call was given up, it did not fail. */
@@ -197,6 +221,7 @@ export class SnapshotCache {
       for (const index of this.order()) {
         try {
           const answer = await within(this.options.sources[index]!().current(have), this.options.callTimeoutMs, "a snapshot check");
+          if (answer.snapshot !== null) assertSnapshotPreferencesLoaded(answer.snapshot);
           if (answer.snapshot !== null && (this.snapshot === null || answer.snapshot.version > this.snapshot.version)) this.snapshot = answer.snapshot;
           if (this.snapshot !== null && answer.version === this.snapshot.version) this.refreshedAt = Math.max(this.refreshedAt, answer.refreshedAt);
           this.checkedAt = this.clock();

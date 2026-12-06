@@ -353,7 +353,10 @@ export async function retryZdrFallback(
     // upstream call's receipt state, so returning null preserves the first call's receipt (D53).
     const policy = await lanePolicyStep(run, o, prepared, route, until);
     if (policy.kind === "stop") {
-      return policy.error === undefined ? null : { kind: "lane_refused", error: policy.error, policyRefused: true };
+      if (policy.stop === "client_left") return { kind: "left" };
+      return policy.error === undefined
+        ? null
+        : { kind: "lane_refused", error: policy.error, policyRefused: policy.error.code === LANE_CODES.policyRefused };
     }
     if (policy.kind !== "go") return null;
     run.laneRelays.laneForwarded.clear();

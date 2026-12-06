@@ -51,6 +51,7 @@ import {
 import { authHeaders, credentialExpiry, egressValue, type StackSealedAccount } from "@gray/relay-connector";
 import { z } from "zod";
 import { BridgeCallError } from "./remote/client.ts";
+import { SingleFlight } from "./single-flight.ts";
 import type { StackExclusion, StackExclusionReason } from "./stack-document.ts";
 
 /**
@@ -237,6 +238,10 @@ const egressHealthSchema = z
         body_added_bytes: uintSchema,
         body_removed_bytes: uintSchema,
         pacing_refused: uintSchema.optional(),
+        high_risk_beta_observed: uintSchema.optional(),
+        high_risk_beta_refused: uintSchema.optional(),
+        exclude_beta_observed: uintSchema.optional(),
+        exclude_beta_refused: uintSchema.optional(),
       })
       .strict(),
     accounts: z.array(
@@ -492,7 +497,7 @@ export class StackHealthService {
   #testResults: StackTestResult[] = [];
   /** The container's view (S40): the last body egress gave and when, and a read in flight. */
   #view: { readonly body: string; readonly at: number } | null = null;
-  #viewRead: Promise<string | null> | null = null;
+  readonly #viewRead = new SingleFlight<string | null>();
   /**
    * The boot's first violation the console has not taken (docs/design/relay-ejection.md section 2): the report carries
    * it until a report that carried it is recorded. One is enough: a later one waits until the console took it.
@@ -1015,21 +1020,16 @@ export class StackHealthService {
     const now = this.#options.now();
     const cached = this.#view;
     if (cached !== null && now - cached.at < STACK_COOLING_VIEW_MS) return json(200, cached.body);
-    this.#viewRead ??= (async () => {
-      try {
-        const text = await this.#egressText(STACK_COOLING_URL, { method: "GET" }, "lane_stack_cooling_view_failed");
-        if (text === null) return null;
-        if (egressDocument(text, egressCoolingViewSchema) === null) {
-          this.#log({ level: "warn", event: "lane_stack_cooling_view_failed", relay_id: this.#options.relayId, code: "invalid_document" });
-          return null;
-        }
-        this.#view = { body: text, at: this.#options.now() };
-        return text;
-      } finally {
-        this.#viewRead = null;
+    const body = await this.#viewRead.run(async () => {
+      const text = await this.#egressText(STACK_COOLING_URL, { method: "GET" }, "lane_stack_cooling_view_failed");
+      if (text === null) return null;
+      if (egressDocument(text, egressCoolingViewSchema) === null) {
+        this.#log({ level: "warn", event: "lane_stack_cooling_view_failed", relay_id: this.#options.relayId, code: "invalid_document" });
+        return null;
       }
-    })();
-    const body = await this.#viewRead;
+      this.#view = { body: text, at: this.#options.now() };
+      return text;
+    });
     return body === null ? json(503, UNAVAILABLE) : json(200, body);
   }
 }

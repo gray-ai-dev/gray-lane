@@ -12,13 +12,16 @@
  */
 import { type Json, type JsonObject, isArray, isObject } from "@gray/json";
 import { type Protocol, isGeneration } from "../types.ts";
-import { decodeRequest } from "./decode.ts";
+import { type DecodeOptions, decodeRequest, hasGeminiModelFunctionResponse, hasResponsesV4Features } from "./decode.ts";
 import { encodeRequest } from "./encode.ts";
+import { type NamespacedToolName, flattenNamespacedTool } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES } from "./refusal.ts";
 import { type ResponseContext, decodeResponse, mintedReasoningId, renderResponse } from "./response.ts";
 import { Carrier, splitId } from "./carrier.ts";
 
 export { applyOutputCap } from "./encode.ts";
+export { flattenNamespacedTool, type NamespacedToolName };
+export { hasGeminiModelFunctionResponse, hasResponsesV4Features };
 export { Refusal, TRANSLATION_CODES, type TranslationCode } from "./refusal.ts";
 export type { ResponseContext } from "./response.ts";
 export { StreamTranslator, TRANSLATOR_CALL_BYTES, TRANSLATOR_OP_BYTES, errorFrame } from "./stream.ts";
@@ -76,6 +79,22 @@ export interface TranslatedRequest {
   readonly outputCap: bigint | undefined;
   /** A Chat client asked for the final usage chunk; see `ResponseContext.streamUsage`. */
   readonly streamUsage: boolean;
+  /** Flattened upstream tool name -> client Responses `{ namespace, name }` map, when any `namespace` tools were declared. */
+  readonly toolNamespaces?: ReadonlyMap<string, NamespacedToolName>;
+}
+
+function runTranslateRequest(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean, options?: DecodeOptions): TranslatedRequest {
+  if (from === to || !isGeneration(from) || !isGeneration(to)) throw new Refusal(TRANSLATION_CODES.FEATURE, "protocol");
+  const request = decodeRequest(from, body, pathModel, options);
+  request.stream = stream;
+  const encoded = encodeRequest(to, request);
+  return {
+    body: encoded,
+    dropped: [...request.dropped].sort(),
+    outputCap: request.maxTokens,
+    streamUsage: request.streamUsage,
+    ...(request.toolNamespaces.size === 0 ? {} : { toolNamespaces: request.toolNamespaces }),
+  };
 }
 
 /**
@@ -84,16 +103,32 @@ export interface TranslatedRequest {
  * client states it in the URL, the others in the body); it decides the upstream stream mode.
  */
 export function translateRequest(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
-  if (from === to || !isGeneration(from) || !isGeneration(to)) throw new Refusal(TRANSLATION_CODES.FEATURE, "protocol");
-  const request = decodeRequest(from, body, pathModel);
-  request.stream = stream;
-  const encoded = encodeRequest(to, request);
-  return {
-    body: encoded,
-    dropped: [...request.dropped].sort(),
-    outputCap: request.maxTokens,
-    streamUsage: request.streamUsage,
-  };
+  return runTranslateRequest(from, to, body, pathModel, stream);
+}
+
+/**
+ * `gray-lane-translation-v2`'s `translateRequest`, frozen before Responses top-level
+ * `client_metadata` was accepted in `gray-lane-translation-v3`.
+ */
+export function translateRequestV2(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
+  return runTranslateRequest(from, to, body, pathModel, stream, {
+    acceptClientMetadata: false,
+    acceptGeminiModelFunctionResponse: false,
+    acceptResponsesCodexTools: false,
+  });
+}
+
+/**
+ * `gray-lane-translation-v3`'s `translateRequest`, frozen before `gray-lane-translation-v4`
+ * additions (Gemini `role: "model"` `functionResponse`, Responses `namespace` and offline
+ * `web_search`).
+ */
+export function translateRequestV3(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
+  return runTranslateRequest(from, to, body, pathModel, stream, {
+    acceptClientMetadata: true,
+    acceptGeminiModelFunctionResponse: false,
+    acceptResponsesCodexTools: false,
+  });
 }
 
 /** Checks that a client request can be decoded at all, independently of any target: refusals that hold for every target surface before routing. */

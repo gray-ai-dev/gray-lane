@@ -10,6 +10,7 @@ import {
 import type { Json } from "@gray/json";
 import {
   BridgeWireError,
+  CONTINUATION_PIN_MAX_TIMEOUT_MS,
   bridgeCall,
   continuationBindRequestDtoOf,
   continuationBoundOf,
@@ -39,10 +40,11 @@ export interface LaneContinuation {
    * when the record gave no answer within `timeoutMs` (0 asks nothing). When sealed continuation blobs are present,
    * `sealed` carries the opaque ciphertext hits keyed by `(kind, referenceHash)`.
    */
-  pin(input: { readonly workspace: string; readonly protocol: Protocol; readonly body: Json; readonly timeoutMs: number; readonly signal?: AbortSignal }): Promise<PinResult>;
+  pin(input: { readonly workspace: string; readonly protocol: Protocol; readonly body: Json; readonly timeoutMs: number; readonly bridgeTimeoutMs?: number; readonly signal?: AbortSignal }): Promise<PinResult>;
   /**
    * Binds the references `reply` creates (or explicit `references`, with optional per-reference opaque `sealed`
-   * ciphertext and `stateTtlMs`) to `endpoint`. Best effort, as the API Worker's bind.
+   * ciphertext, `stateTtlMs`, and optional parent usage bounds `parentTokens` / `hasMedia`) to `endpoint`.
+   * Best effort, as the API Worker's bind.
    */
   bind(input: {
     readonly workspace: string;
@@ -52,6 +54,8 @@ export interface LaneContinuation {
     readonly timeoutMs: number;
     readonly references?: readonly BindReference[];
     readonly stateTtlMs?: number;
+    readonly parentTokens?: number;
+    readonly hasMedia?: boolean;
   }): Promise<{ readonly bound: number; readonly failed: number; readonly reason?: string }>;
 }
 
@@ -68,32 +72,108 @@ async function hashedBindRefs(workspace: string, refs: readonly BindReference[])
   );
 }
 
+const OPT_IN_PIN_KEYS: ReadonlySet<string> = new Set(["include_state_expiry", "include_parent_bounds", "include_parent_model", "timeout_ms"]);
+const OPT_IN_BIND_KEYS: ReadonlySet<string> = new Set(["parent_tokens", "has_media"]);
+
+/**
+ * Extracts unrecognized top-level opt-in keys from a `400 bad_request` bridge error ONLY when every
+ * reported unrecognized key belongs to `allowed`. Returns `null` on any other status, error code,
+ * or unexpected unrecognized key so non-rollback 400s are never retried.
+ */
+function unrecognizedOptInKeys(error: unknown, allowed: ReadonlySet<string>): ReadonlySet<string> | null {
+  if (
+    !(error instanceof BridgeCallError) ||
+    error.status !== 400 ||
+    (error.bridgeCode !== "bad_request" && error.bridgeCode !== null) ||
+    error.unrecognizedKeys === null ||
+    error.unrecognizedKeys.length === 0
+  ) {
+    return null;
+  }
+  const found = new Set<string>();
+  for (const key of error.unrecognizedKeys) {
+    if (!allowed.has(key)) return null;
+    found.add(key);
+  }
+  return found;
+}
+
 /** `LaneContinuation` over the bridge, signed with the lane's bridge key. */
 export class RemoteContinuation extends BridgeClient implements LaneContinuation {
+  readonly #now: () => number;
+
   constructor(options: BridgeClientOptions) {
     super(options);
+    this.#now = options.now ?? (() => Date.now());
   }
 
-  async pin(input: { readonly workspace: string; readonly protocol: Protocol; readonly body: Json; readonly timeoutMs: number; readonly signal?: AbortSignal }): Promise<PinResult> {
+  async pin(input: { readonly workspace: string; readonly protocol: Protocol; readonly body: Json; readonly timeoutMs: number; readonly bridgeTimeoutMs?: number; readonly signal?: AbortSignal }): Promise<PinResult> {
     if (input.protocol !== "open_ai_responses") return { ok: true, pinned: null };
     const refs = continuationReferences(input.body);
     if (refs === undefined) return { ok: false, error: CONTINUATION_ERRORS.invalidReference(), unanswered: [] };
     if (refs.length === 0) return { ok: true, pinned: null };
     const unavailable: PinResult = { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: [] };
     if (input.timeoutMs <= 0 || input.signal?.aborted === true) return unavailable;
+    const deadline = this.#now() + input.timeoutMs;
+    const wireTimeoutMs =
+      input.bridgeTimeoutMs === undefined
+        ? undefined
+        : Math.max(1, Math.min(CONTINUATION_PIN_MAX_TIMEOUT_MS, Math.floor(input.bridgeTimeoutMs)));
     try {
-      const request = continuationPinRequestDtoOf({ workspaceId: input.workspace, references: await hashed(input.workspace, refs) });
-      const pin = continuationPinOf(
-        await this.call("continuation.pin", bridgeCall("continuation.pin", continuationTarget(input.workspace)), request, {
-          timeoutMs: input.timeoutMs,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        }),
-      );
+      const hashedRefs = await hashed(input.workspace, refs);
+      const signalOpt = input.signal === undefined ? {} : { signal: input.signal };
+      const target = bridgeCall("continuation.pin", continuationTarget(input.workspace));
+      let rawPin;
+      try {
+        rawPin = await this.call(
+          "continuation.pin",
+          target,
+          continuationPinRequestDtoOf({
+            workspaceId: input.workspace,
+            references: hashedRefs,
+            includeStateExpiry: true,
+            includeParentBounds: true,
+            includeParentModel: true,
+            ...(wireTimeoutMs === undefined ? {} : { timeoutMs: wireTimeoutMs }),
+          }),
+          { timeoutMs: input.timeoutMs, ...signalOpt, readUnrecognizedKeysOn400: true },
+        );
+      } catch (error) {
+        // An older or rolled-back bridge rejects opt-in keys (`include_state_expiry` / `include_parent_bounds` / `include_parent_model` / `timeout_ms`):
+        // retry once stripping only the rejected opt-in keys within the remaining request budget.
+        const rejected = unrecognizedOptInKeys(error, OPT_IN_PIN_KEYS);
+        if (rejected === null) throw error;
+        const remainingMs = deadline - this.#now();
+        if (remainingMs <= 0 || Boolean(input.signal?.aborted)) throw error;
+        const retryWireTimeoutMs =
+          !rejected.has("timeout_ms") && wireTimeoutMs !== undefined
+            ? Math.max(1, Math.min(wireTimeoutMs, Math.floor(remainingMs)))
+            : undefined;
+        rawPin = await this.call(
+          "continuation.pin",
+          target,
+          continuationPinRequestDtoOf({
+            workspaceId: input.workspace,
+            references: hashedRefs,
+            ...(!rejected.has("include_state_expiry") ? { includeStateExpiry: true } : {}),
+            ...(!rejected.has("include_parent_bounds") ? { includeParentBounds: true } : {}),
+            ...(!rejected.has("include_parent_model") ? { includeParentModel: true } : {}),
+            ...(retryWireTimeoutMs === undefined ? {} : { timeoutMs: retryWireTimeoutMs }),
+          }),
+          { timeoutMs: remainingMs, ...signalOpt },
+        );
+      }
+      const pin = continuationPinOf(rawPin);
       switch (pin.outcome) {
         case "pinned":
-          return pin.sealed !== undefined && pin.sealed.length > 0
-            ? { ok: true, pinned: pin.endpointId, sealed: pin.sealed }
-            : { ok: true, pinned: pin.endpointId };
+          return {
+            ok: true,
+            pinned: pin.endpointId,
+            ...(pin.sealed !== undefined && pin.sealed.length > 0 ? { sealed: pin.sealed } : {}),
+            ...(pin.parentModel === undefined ? {} : { parentModel: pin.parentModel }),
+            ...(pin.parentTokens === undefined ? {} : { parentTokens: pin.parentTokens }),
+            ...(pin.hasMedia === undefined ? {} : { hasMedia: pin.hasMedia }),
+          };
         case "missing":
           return { ok: false, error: CONTINUATION_ERRORS.notFound(), unanswered: [] };
         case "conflict":
@@ -117,19 +197,47 @@ export class RemoteContinuation extends BridgeClient implements LaneContinuation
     readonly timeoutMs: number;
     readonly references?: readonly BindReference[];
     readonly stateTtlMs?: number;
+    readonly parentTokens?: number;
+    readonly hasMedia?: boolean;
   }): Promise<{ readonly bound: number; readonly failed: number; readonly reason?: string }> {
     const refs: readonly BindReference[] = input.references ?? replyReferences(input.reply);
     if (refs.length === 0) return { bound: 0, failed: 0 };
     if (input.timeoutMs <= 0) return { bound: 0, failed: refs.length, reason: "budget_exhausted" };
+    const deadline = this.#now() + input.timeoutMs;
     try {
-      const request = continuationBindRequestDtoOf({
+      const hashedRefs = await hashedBindRefs(input.workspace, refs);
+      const target = bridgeCall("continuation.bind", continuationTarget(input.workspace));
+      const hasBounds = input.parentTokens !== undefined || input.hasMedia !== undefined;
+      const baseFields = {
         workspaceId: input.workspace,
         endpointId: input.endpoint,
         model: input.model,
-        references: await hashedBindRefs(input.workspace, refs),
+        references: hashedRefs,
         ...(input.stateTtlMs === undefined ? {} : { stateTtlMs: input.stateTtlMs }),
-      });
-      const result = continuationBoundOf(await this.call("continuation.bind", bridgeCall("continuation.bind", continuationTarget(input.workspace)), request, { timeoutMs: input.timeoutMs }));
+      };
+      let rawBound;
+      try {
+        const request = continuationBindRequestDtoOf({
+          ...baseFields,
+          ...(input.parentTokens === undefined ? {} : { parentTokens: input.parentTokens }),
+          ...(input.hasMedia === undefined ? {} : { hasMedia: input.hasMedia }),
+        });
+        rawBound = await this.call("continuation.bind", target, request, {
+          timeoutMs: input.timeoutMs,
+          ...(hasBounds ? { readUnrecognizedKeysOn400: true } : {}),
+        });
+      } catch (error) {
+        // An older or rolled-back bridge rejects `parent_tokens` / `has_media`:
+        // retry once without them within the remaining budget so bindings are never dropped.
+        const rejected = hasBounds ? unrecognizedOptInKeys(error, OPT_IN_BIND_KEYS) : null;
+        if (rejected === null) throw error;
+        const remainingMs = deadline - this.#now();
+        if (remainingMs <= 0) throw error;
+        rawBound = await this.call("continuation.bind", target, continuationBindRequestDtoOf(baseFields), {
+          timeoutMs: remainingMs,
+        });
+      }
+      const result = continuationBoundOf(rawBound);
       return result.failed > 0 ? { ...result, reason: "bridge_partial_failure" } : result;
     } catch (error) {
       return { bound: 0, failed: refs.length, reason: bindFailureReason(error) };

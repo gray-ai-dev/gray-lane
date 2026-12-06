@@ -431,8 +431,8 @@ export function inBandStatus(protocol: Protocol, payload: Json): number {
       if (code === "rate_limit_exceeded") return 429;
       if (code === "vector_store_timeout") return 504;
       if (code !== undefined && RESPONSE_REQUEST_CODES.includes(code)) return 400;
-      // A code the API does not document, such as a relay's own `stream_timeout` after 189 s without an
-      // answer (yylx, 2026-10-17), is read as an unknown Chat code is.
+      // A code the API does not document, such as a relay's own `stream_timeout` after a long stall
+      // without an answer, is read as an unknown Chat code is.
       return codedStatus([code, kind].filter((c): c is string => c !== undefined));
     }
     // google.rpc.Code: INTERNAL 500, UNAVAILABLE 503, DEADLINE_EXCEEDED 504.
@@ -516,8 +516,8 @@ export function classify(status: number, headers: HeaderReader, body: Uint8Array
   const restoredTooLarge = (code === 413 || has(["request_too_large"])) && context.restored.some(([original, handle]) => utf8Length(original) > utf8Length(handle));
   let cls: Class;
   if (code >= 400 && block !== undefined) {
-    // On any error status, in-band included: an in-band error of a type the protocol does not know (yylx's
-    // `"<nil>"`) maps to 502.
+    // On any error status, in-band included: an in-band error of a type the protocol does not know (such as
+    // `"<nil>"` from a relay) maps to 502.
     cls = "account_request";
   } else if (code >= 300 && code <= 399) {
     blamesRoute = true;

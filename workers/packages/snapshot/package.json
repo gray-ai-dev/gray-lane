@@ -13,6 +13,7 @@
     "test:workerd": "vitest run -c vitest.workerd.config.ts"
   },
   "dependencies": {
+    "@gray/client-apps": "0.0.0",
     "@gray/control": "0.0.0",
     "@gray/json": "0.0.0",
     "@gray/protocol": "0.0.0",

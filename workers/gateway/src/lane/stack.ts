@@ -4,26 +4,37 @@ import {
   RELAY_APPEND_POSITIONS,
   RELAY_CHANGE_OPS,
   RELAY_CHANGE_VALUES,
+  RELAY_STACK_APPENDED_TEXTS_MAX_BYTES,
+  RELAY_STACK_APPENDED_TEXTS_MAX_ITEMS,
   STACK_EGRESS_END_REASONS,
   STACK_TLS_HELLOS,
   attemptRefusedEvent,
   attemptStartedEvent,
   bodyHash,
   checkEventLog,
+  jcsBytes,
   relayStackAppendedEvent,
+  relayStackAppendedTextsEvent,
   relayStackChangedEvent,
+  relayStackChangesOverflowEvent,
+  relayStackModelEvent,
   requestModifiedEvent,
   requestReceivedEvent,
+  sha256BareHex,
   stackEventsSha256,
   stackHeadersSha256,
   type StackResponseRewrite,
   stackRequestForwardedEvent,
   stackResponseReturnedEvent,
   upstreamResponseEvent,
+  utf8Bytes,
   type ReceiptBuilder,
   type RelayAppend,
+  type RelayAppendedText,
   type RelayChangeOp,
   type RelayStackChanges,
+  type RelayStackChangesOverflow,
+  type RelayStackModel,
   type RequestModifiedOp,
   type StackDroppedKind,
   type StackEndReason,
@@ -61,6 +72,7 @@ import {
   stackEventDigest,
   stackEventRewrite,
   stackStoreOff,
+  type AppendedText,
   type LaneProtocol,
   type StackRewritten,
 } from "@gray/lane";
@@ -205,10 +217,10 @@ export function upstreamAnswerRefused(why: string | null): ApiError {
  * (a stack VM before S43's traces, or one that could not build its trace), whose owner the word names (`STACK_FAULT_OWNER`).
  */
 export function laneFaultCode(fault: FaultLike | null, code: string | null = null): typeof UPSTREAM_ANSWER_REFUSED | typeof LANE_RELAY_FAILED | null {
-  const why = stackFaultWhy(fault?.why ?? code);
-  if (why === null) return null;
+  const why = stackFaultWhy(fault?.why) ?? stackFaultWhy(code);
+  if (why === null) return fault !== null && relayFaulted(fault) ? LANE_RELAY_FAILED : null;
   if (REFUSED_WHYS.has(why)) return UPSTREAM_ANSWER_REFUSED;
-  return relayFaulted(fault ?? { by: STACK_FAULT_OWNER[why], why }) ? LANE_RELAY_FAILED : null;
+  return relayFaulted({ by: fault?.by ?? STACK_FAULT_OWNER[why], why }) ? LANE_RELAY_FAILED : null;
 }
 
 /** What `peerEndVerdict` reads of a peer attempt's end: the lane's own code, its trust gate's refusal, or nothing. */
@@ -405,6 +417,15 @@ export interface StackFeedAttempt {
      * it changed nothing outside the declared rules: the receipt's `relay_stack.changed`.
      */
     readonly changed: RelayStackChanges | null;
+    /**
+     * Structured overflow summary and pre-truncation SHA-256 commitments (`changes_overflow`) when `changed`
+     * omitted values or dropped entries past the 8 KiB cap; null otherwise.
+     */
+    readonly changesOverflow: RelayStackChangesOverflow | null;
+    /** Verified UTF-8 preimages of templates appended in this attempt (`appended_texts`), empty when absent. */
+    readonly appendedTexts: readonly RelayAppendedText[];
+    /** Requested and upstream `/model` names verified by egress (`model`), or null when absent from the feed. */
+    readonly model: RelayStackModel | null;
     /**
      * The record's `tls_hello`: `relay` when the call was made in a vendor tunnel, so the vendor's TLS handshake had
      * the shape of the relay's software (egress mirror_hello.go); null otherwise. The receipt's
@@ -659,6 +680,9 @@ export class StackFeed {
           ops: ops as JsonObject[],
           appended: appended.map(relayAppend),
           changed: relayChanges(get(record, "changed")),
+          changesOverflow: relayChangesOverflow(get(record, "changes_overflow")),
+          appendedTexts: relayAppendedTexts(get(record, "appended_texts")),
+          model: relayStackModel(get(record, "model")),
           tlsHello: tlsHello(get(record, "tls_hello")),
         };
         this.current = attempt;
@@ -865,6 +889,63 @@ function relayChanges(value: Json | undefined): RelayStackChanges | null {
     removed_bytes: bytes(value, "removed_bytes"),
     omitted: bytes(value, "omitted"),
     values: values as RelayStackChanges["values"],
+  };
+}
+
+/** An `attempt` record's `changes_overflow` (egress stack_changes.go): absent when `changed` did not overflow. */
+function relayChangesOverflow(value: Json | undefined): RelayStackChangesOverflow | null {
+  if (value === undefined) return null;
+  if (!isObject(value)) throw new Error("changes_overflow");
+  const valuesOmitted = get(value, "values_omitted");
+  if (typeof valuesOmitted !== "boolean") throw new Error("changes_overflow");
+  const count = (member: string): bigint => {
+    const n = get(value, member);
+    if (typeof n !== "bigint" || n < 0n) throw new Error("changes_overflow");
+    return n;
+  };
+  return {
+    values_omitted: valuesOmitted,
+    total_body_changes: count("total_body_changes"),
+    total_header_changes: count("total_header_changes"),
+    omitted_body_changes: count("omitted_body_changes"),
+    omitted_header_changes: count("omitted_header_changes"),
+    omitted_body_added_bytes: count("omitted_body_added_bytes"),
+    omitted_body_removed_bytes: count("omitted_body_removed_bytes"),
+    omitted_header_added_bytes: count("omitted_header_added_bytes"),
+    omitted_header_removed_bytes: count("omitted_header_removed_bytes"),
+    total_header_added_bytes: count("total_header_added_bytes"),
+    total_header_removed_bytes: count("total_header_removed_bytes"),
+    changes_sha256: hex32(get(value, "changes_sha256")),
+    body_changes_sha256: hex32(get(value, "body_changes_sha256")),
+    header_changes_sha256: hex32(get(value, "header_changes_sha256")),
+    body_jcs_sha256: hex32(get(value, "body_jcs_sha256")),
+  };
+}
+
+/** An `attempt` record's `appended_texts` (egress stack_check.go): absent when nothing was appended. */
+function relayAppendedTexts(value: Json | undefined): readonly RelayAppendedText[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error("appended_texts");
+  return value.map((entry) => {
+    if (!isObject(entry)) throw new Error("appended_texts");
+    const base = relayAppend(entry);
+    const text = str(get(entry, "text"));
+    if (text.length === 0 || !text.isWellFormed() || sha256BareHex(utf8Bytes(text)) !== base.text_sha256) {
+      throw new Error("appended_texts");
+    }
+    return { ...base, text };
+  });
+}
+
+/** An `attempt` record's `model` (egress stack_check.go): absent from older egress or stub checks. */
+function relayStackModel(value: Json | undefined): RelayStackModel | null {
+  if (value === undefined) return null;
+  if (!isObject(value)) throw new Error("model");
+  const requested = get(value, "requested_model");
+  if (requested !== null && typeof requested !== "string") throw new Error("model");
+  return {
+    requested_model: requested,
+    upstream_model: str(get(value, "upstream_model")),
   };
 }
 
@@ -2082,6 +2163,9 @@ export interface StackReturned {
  * call's groups. Such a call is always the request's last: another route follows only a call whose feed
  * reached `done` with no vendor dialed (S25, `decided`).
  */
+/** Maximum JCS-encoded byte length of `relay_stack.appended_texts` so JSON escaping cannot exceed the 64 KiB peer frame budget. */
+const APPENDED_TEXTS_MAX_JCS_BYTES = 12 * 1024;
+
 export function addStackReceipt(
   builder: ReceiptBuilder,
   input: {
@@ -2090,6 +2174,8 @@ export function addStackReceipt(
     readonly continuationExpanded?: Parameters<ReceiptBuilder["addRequestContinuationExpanded"]>[0];
     readonly calls: readonly StackCall[];
     readonly returned: StackReturned;
+    /** Optional fallback preimage texts from the relay config, verified by SHA-256 against `relay_stack.appended`. */
+    readonly appendTexts?: readonly AppendedText[];
   },
 ): void {
   builder.addRequestReceivedHash(input.receivedHash);
@@ -2099,18 +2185,35 @@ export function addStackReceipt(
   const last = input.calls.at(-1);
   let n = 0n;
   let servedAttempt: bigint | null = null;
+  let incomplete: StackFeedIncompleteReason | null = null;
+  const distinctAppends = new Map<string, RelayAppend>();
+  const egressAppendedTexts = new Map<string, string>();
   for (const call of input.calls) {
     for (const attempt of [...call.feed.attempts.values()].sort((left, right) => left.n - right.n)) {
       if (attempt.accepted === null && attempt.refused === null) continue;
       n += 1n;
+      if (attempt.accepted !== null) {
+        for (const entry of attempt.accepted.appended) {
+          const key = appendEntryKey(entry);
+          if (!distinctAppends.has(key)) distinctAppends.set(key, entry);
+        }
+        for (const entry of attempt.accepted.appendedTexts) {
+          const key = appendEntryKey(entry);
+          if (!egressAppendedTexts.has(key)) egressAppendedTexts.set(key, entry.text);
+        }
+      }
       // Every accepted attempt of a whole record ends with an `end` record, Gray's own DELETE included
       // (`entry_closed`); only a record that stopped first leaves one open.
       if (writeStackAttempt(builder, attempt, n) === "open") builder.addUpstreamResponse(upstreamResponseOf(attempt, "unrecorded"));
       if (call === last && attempt === call.served) servedAttempt = n;
     }
-    const incomplete = call.recordIncomplete;
-    if (incomplete !== null) builder.addRelayStackFeedIncomplete({ reason: incomplete });
+    if (call.recordIncomplete !== null) incomplete = call.recordIncomplete;
   }
+  if (distinctAppends.size > 0) {
+    const preimages = buildAppendedTextsEvent(distinctAppends, egressAppendedTexts, input.appendTexts ?? []);
+    builder.addRelayStackAppendedTexts(preimages);
+  }
+  if (incomplete !== null) builder.addRelayStackFeedIncomplete({ reason: incomplete });
   const returned = input.returned;
   // An answer tied to its attempt (S32) declares Gray's own changes to it (`rewrites`, gray-lane-response-rewrites-v1);
   // one the request path changed otherwise is left as it is, which the grammar refuses (the stack VM's `end` then says so).
@@ -2129,16 +2232,75 @@ export function addStackReceipt(
   });
 }
 
+function appendEntryKey(entry: RelayAppend): string {
+  return `${entry.template_id}\0${entry.position}\0${entry.text_sha256}`;
+}
+
+function buildAppendedTextsEvent(
+  distinctAppends: ReadonlyMap<string, RelayAppend>,
+  egressTexts: ReadonlyMap<string, string>,
+  configTexts: readonly AppendedText[],
+): { readonly texts: readonly RelayAppendedText[]; readonly omitted: bigint } {
+  const fallbackByKey = new Map<string, string>();
+  for (const candidate of configTexts) {
+    if (candidate.text.length === 0 || !candidate.text.isWellFormed()) continue;
+    const digest = sha256BareHex(utf8Bytes(candidate.text));
+    const key = `${candidate.templateId}\0${candidate.position}\0${digest}`;
+    if (!fallbackByKey.has(key)) fallbackByKey.set(key, candidate.text);
+  }
+  const texts: RelayAppendedText[] = [];
+  let totalUtf8 = 0;
+  let omitted = 0n;
+  const totalDistinct = distinctAppends.size;
+  let processed = 0;
+  for (const [key, entry] of distinctAppends) {
+    processed += 1;
+    const text = egressTexts.get(key) ?? fallbackByKey.get(key);
+    if (text === undefined) {
+      omitted += 1n;
+      continue;
+    }
+    const textBytes = utf8Bytes(text).length;
+    if (texts.length >= RELAY_STACK_APPENDED_TEXTS_MAX_ITEMS || totalUtf8 + textBytes > RELAY_STACK_APPENDED_TEXTS_MAX_BYTES) {
+      omitted += 1n;
+      continue;
+    }
+    const candidate: RelayAppendedText = { ...entry, text };
+    const remaining = BigInt(totalDistinct - processed);
+    const probe = relayStackAppendedTextsEvent({ texts: [...texts, candidate], omitted: omitted + remaining });
+    if (jcsBytes(probe).length > APPENDED_TEXTS_MAX_JCS_BYTES) {
+      omitted += 1n;
+      continue;
+    }
+    texts.push(candidate);
+    totalUtf8 += textBytes;
+  }
+  return { texts, omitted };
+}
+
 /** The receipt methods an attempt's group is written with: a `ReceiptBuilder`'s, or the feed's check (S32). */
-type StackGroupWriter = Pick<ReceiptBuilder, "addAttemptStarted" | "addRequestModified" | "addRelayStackAppended" | "addRelayStackChanged" | "addStackRequestForwarded" | "addUpstreamResponse" | "addAttemptRefused">;
+type StackGroupWriter = Pick<
+  ReceiptBuilder,
+  | "addAttemptStarted"
+  | "addRequestModified"
+  | "addRelayStackAppended"
+  | "addRelayStackChanged"
+  | "addRelayStackChangesOverflow"
+  | "addRelayStackModel"
+  | "addStackRequestForwarded"
+  | "addUpstreamResponse"
+  | "addAttemptRefused"
+>;
 
 /**
  * One attempt's group, numbered `n` (S26): `attempt.started`, the attempt's `request.modified` ops and
  * `relay_stack.appended` (as egress's S18 check reported them), `relay_stack.changed` (the relay's own changes, when
- * egress reported any), `request.forwarded` (the call egress
- * accepted), then `upstream.response` or, for a call egress accepted and could not dial,
- * `attempt.refused` with its dial code. A call egress refused before accepting it is `attempt.started`
- * and `attempt.refused` with its check code. An accepted attempt with no last record yet stops after
+ * egress reported any), `relay_stack.changes_overflow` (when `changed` overflowed), `relay_stack.model` (only when
+ * egress verified and reported `attempt.model`; omitted otherwise, never falling back to declared `rewrite.model.to`;
+ * invalid model names throw in `@gray/attest`'s `shaped()` and fail closed during `checkReceiptGroup`),
+ * `request.forwarded` (the call egress accepted), then `upstream.response` or, for a call egress
+ * accepted and could not dial, `attempt.refused` with its dial code. A call egress refused before accepting it is
+ * `attempt.started` and `attempt.refused` with its check code. An accepted attempt with no last record yet stops after
  * `request.forwarded` (`open`). The group names no relay account or proxy and carries no digest of the
  * forwarded header lines, which hold the account's credential (owner, 10-29): the feed's account stays
  * Gray's own (`relay_account_id`, the relay's panel).
@@ -2157,6 +2319,9 @@ function writeStackAttempt(writer: StackGroupWriter, attempt: StackFeedAttempt, 
   if (accepted.appended.length > 0) writer.addRelayStackAppended({ n, appended: accepted.appended });
   // The relay's own changes (docs/relay-request-changes.md), between its appends and the call egress forwarded.
   if (accepted.changed !== null) writer.addRelayStackChanged({ n, changed: accepted.changed });
+  if (accepted.changesOverflow !== null) writer.addRelayStackChangesOverflow({ n, overflow: accepted.changesOverflow });
+  // Record ONLY egress-verified model values; omit when egress did not report attempt.model (invalid names throw in shaped()).
+  if (accepted.model !== null) writer.addRelayStackModel({ n, requestedModel: accepted.model.requested_model, upstreamModel: accepted.model.upstream_model });
   writer.addStackRequestForwarded({
     method: accepted.method,
     path: accepted.path,
@@ -2213,15 +2378,19 @@ function checkReceiptGroup(attempt: StackFeedAttempt): void {
     addRequestModified: (input) => void events.push(requestModifiedEvent(input)),
     addRelayStackAppended: (input) => void events.push(relayStackAppendedEvent(input)),
     addRelayStackChanged: (input) => void events.push(relayStackChangedEvent(input)),
+    addRelayStackChangesOverflow: (input) => void events.push(relayStackChangesOverflowEvent(input)),
+    addRelayStackModel: (input) => void events.push(relayStackModelEvent(input)),
     addStackRequestForwarded: (input) => void events.push(stackRequestForwardedEvent(input)),
     addUpstreamResponse: (input) => void events.push(upstreamResponseEvent(input)),
     addAttemptRefused: (input) => void events.push(attemptRefusedEvent(input)),
   };
+  const returned = stackResponseReturnedEvent({ bodyHash: EMPTY_BODY_HASH, status: 502n, bodySha256: "0".repeat(64), dropped: [], replacedError: true, servedAttempt: null });
   if (writeStackAttempt(writer, attempt, 1n) === "open") {
-    if (attempt.response !== null) upstreamResponseEvent(upstreamResponseOf(attempt, "eof"));
+    const closing = attempt.response !== null ? upstreamResponseEvent(upstreamResponseOf(attempt, "eof")) : upstreamResponseEvent({ status: null, headersSha256: null, endReason: "eof" });
+    const issues = checkEventLog([requestReceivedEvent(EMPTY_BODY_HASH), ...events, closing, returned]);
+    if (issues.length > 0) throw new Error(`the receipt cannot carry attempt ${attempt.n}: ${issues[0]!.code}`);
     return;
   }
-  const returned = stackResponseReturnedEvent({ bodyHash: EMPTY_BODY_HASH, status: 502n, bodySha256: "0".repeat(64), dropped: [], replacedError: true, servedAttempt: null });
   const issues = checkEventLog([requestReceivedEvent(EMPTY_BODY_HASH), ...events, returned]);
   if (issues.length > 0) throw new Error(`the receipt cannot carry attempt ${attempt.n}: ${issues[0]!.code}`);
 }

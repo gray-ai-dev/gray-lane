@@ -17,10 +17,19 @@
  * and a miss asks only them. The lane bridge writes every binding in one region under a count that is a constant of
  * its code, so its lookup asks one store whether it hits or misses (workers/lane-bridge/src/continuation.ts).
  */
-import { type GatewayConfig, LOCATION_HINTS, type LocationHint, SETTINGS, durableObjectRetryable, retryOnceIfRetryable } from "@gray/config";
+import {
+  type GatewayConfig,
+  LOCATION_HINTS,
+  type LocationHint,
+  GATEWAY_SETTINGS as SETTINGS,
+  durableObjectOverloaded,
+  durableObjectRetryable,
+  retryOnceIfRetryable,
+} from "@gray/config/gateway";
 import { ApiError } from "@gray/errors";
 import { type Json, parseSerdeBytes } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
+import { CONTINUATION_STATE_MAX_TTL_MS, CONTINUATION_STATE_TTL_MS } from "./limits.ts";
 import { type Reference, type ReferenceKind, ResponseTap, continuationReferences, replyReferences } from "./references.ts";
 import type { BindAnswer, BindInput, LookupAnswer, LookupInput } from "./store.ts";
 
@@ -79,17 +88,38 @@ export interface StoreTiming {
    */
   readonly timeoutMs: number;
   /**
-   * The timers the deadline runs on and the clock it is read from: the platform's when absent (production). A test
-   * hands a held clock for both (@gray/faults `HeldClock`), so "no answer within the deadline" is its clock's.
+   * Coupled clock + timers pair so a caller can never forward timers without their matching `now()` clock:
+   * omitted in production (uses `Date.now` and platform timers). A test hands a held clock (`@gray/faults`
+   * `HeldClock`), so "no answer within the deadline" is always measured on that clock.
    */
-  readonly timers?: CallTimers;
-  readonly clock?: () => number;
+  readonly clockTimers?: CallClockTimers;
 }
 
 /** The two timer calls a deadline makes (the gateway's `StreamTimers` and @gray/faults' `HeldClock` have them). */
 export interface CallTimers {
   setTimeout(handler: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+}
+
+/** Coupled clock + timers pair for continuation store deadlines (`HeldClock` satisfies this directly). */
+export interface CallClockTimers extends CallTimers {
+  now(): number;
+}
+
+/** Pairs a `now` clock with `timers` (or platform `setTimeout`/`clearTimeout` when `timers` is omitted). */
+export function callClockTimers(now: () => number, timers?: CallTimers): CallClockTimers {
+  if (timers === undefined) {
+    return {
+      now,
+      setTimeout: (handler, ms) => globalThis.setTimeout(handler, ms),
+      clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+    };
+  }
+  return {
+    now,
+    setTimeout: (handler, ms) => timers.setTimeout(handler, ms),
+    clearTimeout: (handle) => timers.clearTimeout(handle),
+  };
 }
 
 /** The store settings of a gateway configuration. */
@@ -138,52 +168,108 @@ async function mapConcurrent<T, U>(items: readonly T[], limit: number, fn: (item
 }
 
 type Resolution =
-  | { readonly kind: "found"; readonly endpoint: string; readonly model: string; readonly createdAt: number; readonly sealed?: string }
+  | {
+      readonly kind: "found";
+      readonly endpoint: string;
+      readonly model: string;
+      readonly createdAt: number;
+      readonly sealed?: string;
+      readonly stateExpiresAt?: number;
+      readonly parentTokens?: number;
+      readonly hasMedia?: boolean;
+    }
   | { readonly kind: "missing" }
   /** `unanswered`: the stores with no answer within the deadline. */
   | { readonly kind: "unavailable"; readonly unanswered: readonly ContinuationAddress[] };
 
+/** Maximum fresh-stub attempts for one idempotent read-only `lookup()` within a shared deadline. */
+export const CONTINUATION_LOOKUP_MAX_ATTEMPTS = 2;
+
 /**
- * One store's answer within `timeoutMs`. On a retryable Durable Object failure (`.retryable === true` or a deploy /
- * storage reset, never `.overloaded === true`), it is asked once more on a fresh stub within what is left
- * (docs/request-path-availability.md M4); the binding lives in that store alone, so no other one would know it.
+ * Minimum per-attempt timeout before splitting a `lookup()` across two fresh-stub attempts.
+ * Direct gateway lookups run under `CONTINUATION_CALL_TIMEOUT_MS = 1,000 ms`, where healthy cold or
+ * cross-region Durable Object calls can take 600–900 ms; keeping attempt 0 at least 1,000 ms avoids
+ * prematurely cutting those calls while still splitting lane-bridge's 3,000 ms budget (1,500 + 1,500 ms)
+ * and rebased budgets above 1,000 ms (e.g. 2,000 ms -> 1,000 + 1,000 ms; 1,500 ms -> 1,000 + 500 ms).
  */
-async function ask(locate: ContinuationLocator, address: ContinuationAddress, ref: Reference, timeoutMs: number, timers?: CallTimers, clock: () => number = Date.now): Promise<Resolution> {
-  const deadline = clock() + timeoutMs;
-  for (let tries = 0; ; tries++) {
-    const left = deadline - clock();
-    if (left <= 0) return { kind: "unavailable", unanswered: [address] };
-    try {
-      const answer = await within(locate(address).lookup({ kind: ref.kind, reference: ref.reference }), left, timers);
-      // A refused lookup is a bug in this code, not an answer: it counts as no answer.
-      if (!answer.ok) return { kind: "unavailable", unanswered: [address] };
-      if (!answer.found) return { kind: "missing" };
-      return answer.sealed === undefined
-        ? { kind: "found", endpoint: answer.endpoint, model: answer.model, createdAt: answer.createdAt }
-        : { kind: "found", endpoint: answer.endpoint, model: answer.model, createdAt: answer.createdAt, sealed: answer.sealed };
-    } catch (error) {
-      if (tries > 0 || !durableObjectRetryable(error) || deadline - clock() <= 0) return { kind: "unavailable", unanswered: [address] };
-    }
+export const CONTINUATION_LOOKUP_MIN_ATTEMPT_MS = 1_000;
+
+/**
+ * Per-attempt timeout for a read-only `lookup()` split across up to `CONTINUATION_LOOKUP_MAX_ATTEMPTS`
+ * fresh-stub attempts inside one shared deadline. Attempt 0 takes `min(remainingMs, max(1_000, floor(remainingMs / 2)))`,
+ * leaving the remainder for a fresh-stub retry when `remainingMs > 1_000`; attempt 1 takes the full
+ * remaining budget up to the shared deadline.
+ */
+export function continuationAttemptMs(remainingMs: number, attempt: number): number {
+  if (remainingMs <= 0) return 0;
+  if (attempt === 0) {
+    return Math.min(remainingMs, Math.max(CONTINUATION_LOOKUP_MIN_ATTEMPT_MS, Math.floor(remainingMs / 2)));
   }
+  return remainingMs;
 }
 
 /**
- * The endpoint a reference is bound to, wherever it was bound. The local store and the probes
- * after it share one deadline, so a lookup never waits longer than `timeoutMs` in all: the probes
- * get what the local store left, and none left is no answer. A binding found in another store while
- * the local one answered that it has none is copied to the local one (`copyHere`), so the next turn
- * of the conversation from this region asks one store, not every other again.
+ * One store's answer within the shared `deadline`. `lookup()` is a pure read-only SQL SELECT, so on a
+ * per-attempt timeout or a non-overloaded retryable Durable Object failure (`.retryable === true` or a
+ * deploy / storage reset, never `.overloaded === true`), it is asked once more on a fresh stub within
+ * what is left of `deadline` (docs/request-path-availability.md M4); the binding lives in that store
+ * alone, so no other one would know it.
  */
-async function resolve(o: PinOptions, ref: Reference): Promise<Resolution> {
+async function ask(
+  locate: ContinuationLocator,
+  address: ContinuationAddress,
+  ref: Reference,
+  deadline: number,
+  clockTimers?: CallClockTimers,
+): Promise<Resolution> {
+  const clock = clockTimers === undefined ? Date.now : () => clockTimers.now();
+  for (let tries = 0; tries < CONTINUATION_LOOKUP_MAX_ATTEMPTS; tries++) {
+    const left = deadline - clock();
+    if (left <= 0) return { kind: "unavailable", unanswered: [address] };
+    const attemptMs = continuationAttemptMs(left, tries);
+    try {
+      const answer = await within(locate(address).lookup({ kind: ref.kind, reference: ref.reference }), attemptMs, clockTimers);
+      // A refused lookup is a bug in this code, not an answer: it counts as no answer.
+      if (!answer.ok) return { kind: "unavailable", unanswered: [address] };
+      if (!answer.found) return { kind: "missing" };
+      return {
+        kind: "found",
+        endpoint: answer.endpoint,
+        model: answer.model,
+        createdAt: answer.createdAt,
+        ...(answer.sealed === undefined ? {} : { sealed: answer.sealed }),
+        ...(answer.sealed !== undefined && answer.stateExpiresAt !== undefined ? { stateExpiresAt: answer.stateExpiresAt } : {}),
+        ...(answer.parentTokens === undefined ? {} : { parentTokens: answer.parentTokens }),
+        ...(answer.hasMedia === undefined ? {} : { hasMedia: answer.hasMedia }),
+      };
+    } catch (error) {
+      if (durableObjectOverloaded(error)) return { kind: "unavailable", unanswered: [address] };
+      const retryable = error instanceof Timeout || durableObjectRetryable(error);
+      if (tries + 1 >= CONTINUATION_LOOKUP_MAX_ATTEMPTS || !retryable || deadline - clock() <= 0) {
+        return { kind: "unavailable", unanswered: [address] };
+      }
+    }
+  }
+  return { kind: "unavailable", unanswered: [address] };
+}
+
+/**
+ * The endpoint a reference is bound to, wherever it was bound. The local store, the probes after it,
+ * and every reference of the same `pinReferences` call share one `deadline`, so a lookup never waits
+ * longer than `timeoutMs` in all: the probes get what earlier work left, and none left is no answer.
+ * A binding found in another store while the local one answered that it has none is copied to the
+ * local one (`copyHere`), so the next turn of the conversation from this region asks one store, not
+ * every other again.
+ */
+async function resolve(o: PinOptions, ref: Reference, deadline: number): Promise<Resolution> {
   const hash = await referenceHash(ref);
   const current = bucketOf(hash, o.timing.buckets);
   const here: ContinuationAddress = { workspace: o.workspace, region: o.region, bucket: current };
-  const now = o.timing.clock ?? Date.now;
-  const timeoutMs = o.timing.timeoutMs;
-  // A deadline already spent (the gateway's request budget left none): no store is asked, and none answered.
-  if (timeoutMs <= 0) return { kind: "unavailable", unanswered: [here] };
-  const deadline = now() + timeoutMs;
-  const local = await ask(o.locate, here, ref, timeoutMs, o.timing.timers, now);
+  const clockTimers = o.timing.clockTimers;
+  const now = clockTimers === undefined ? Date.now : () => clockTimers.now();
+  // A deadline already spent (the gateway's request budget or an earlier reference left none): no store is asked.
+  if (o.timing.timeoutMs <= 0 || deadline - now() <= 0) return { kind: "unavailable", unanswered: [here] };
+  const local = await ask(o.locate, here, ref, deadline, clockTimers);
   if (local.kind === "found") return local;
   const addresses: ContinuationAddress[] = [];
   const seen = new Set<number>([current]);
@@ -198,10 +284,9 @@ async function resolve(o: PinOptions, ref: Reference): Promise<Resolution> {
   }
   // No other store can hold the binding: the local store's answer is the lookup's, a miss as soon as a hit.
   if (addresses.length === 0) return local;
-  const left = deadline - now();
   // No time left: none of the other stores could answer in time.
-  if (left <= 0) return { kind: "unavailable", unanswered: [...(local.kind === "unavailable" ? local.unanswered : []), ...addresses] };
-  const answers = await Promise.all(addresses.map((address) => ask(o.locate, address, ref, left, o.timing.timers, now)));
+  if (deadline - now() <= 0) return { kind: "unavailable", unanswered: [...(local.kind === "unavailable" ? local.unanswered : []), ...addresses] };
+  const answers = await Promise.all(addresses.map((address) => ask(o.locate, address, ref, deadline, clockTimers)));
   let best: Resolution | undefined;
   for (const answer of answers) {
     if (answer.kind === "found" && (best === undefined || best.kind !== "found" || answer.createdAt > best.createdAt)) best = answer;
@@ -223,19 +308,35 @@ function copyHere(o: PinOptions, here: ContinuationAddress, ref: Reference, foun
   if (o.background === undefined) return;
   const timeoutMs = o.timing.timeoutMs;
   if (timeoutMs <= 0) return;
-  const clock = o.timing.clock ?? Date.now;
-  const deadline = clock() + timeoutMs;
+  const clockTimers = o.timing.clockTimers;
+  const clock = clockTimers === undefined ? Date.now : () => clockTimers.now();
+  const now = clock();
+  const deadline = now + timeoutMs;
+  let sealedFields: { readonly sealed: string; readonly stateTtlMs: number } | undefined;
+  if (found.sealed !== undefined) {
+    // Preserve the source store's sealed-state deadline so cross-region/cross-bucket copies never
+    // extend the fixed 2-hour zero-retention ceiling.
+    const remainingMs =
+      found.stateExpiresAt !== undefined
+        ? Math.min(CONTINUATION_STATE_MAX_TTL_MS, Math.floor(found.stateExpiresAt - now))
+        : Math.min(CONTINUATION_STATE_TTL_MS, Math.floor(found.createdAt + CONTINUATION_STATE_TTL_MS - now));
+    if (remainingMs > 0) {
+      sealedFields = { sealed: found.sealed, stateTtlMs: remainingMs };
+    }
+  }
   const copy: BindInput = {
     kind: ref.kind,
     reference: ref.reference,
     endpoint: found.endpoint,
     model: found.model,
     createdAt: found.createdAt,
-    ...(found.sealed === undefined ? {} : { sealed: found.sealed }),
+    ...(sealedFields ?? {}),
+    ...(found.parentTokens === undefined ? {} : { parentTokens: found.parentTokens }),
+    ...(found.hasMedia === undefined ? {} : { hasMedia: found.hasMedia }),
   };
   o.background(
     retryOnceIfRetryable(
-      () => within(o.locate(here).bind(copy), Math.max(1, deadline - clock()), o.timing.timers),
+      () => within(o.locate(here).bind(copy), Math.max(1, deadline - clock()), clockTimers),
       () => deadline - clock(),
     ).then(
       (answer) => answer.ok,
@@ -287,6 +388,8 @@ export interface SealedContinuationHit {
   readonly kind: ReferenceKind;
   readonly reference: string;
   readonly sealed: string;
+  /** Store row expiry timestamp in Unix milliseconds (`continuation_states.expires_at`), when returned by the store/bridge. */
+  readonly stateExpiresAt?: number;
 }
 
 /**
@@ -296,7 +399,15 @@ export interface SealedContinuationHit {
  * counts these per region (the store's `region`) so operators see which one.
  */
 export type PinResult =
-  | { readonly ok: true; readonly pinned: string | null; readonly sealed?: readonly SealedContinuationHit[] }
+  | {
+      readonly ok: true;
+      readonly pinned: string | null;
+      readonly sealed?: readonly SealedContinuationHit[];
+      /** Common model stored across every resolved parent reference; omitted when any reference lacks a model or references disagree on model. */
+      readonly parentModel?: string;
+      readonly parentTokens?: number;
+      readonly hasMedia?: boolean;
+    }
   | { readonly ok: false; readonly error: ApiError; readonly unanswered: readonly ContinuationAddress[] };
 
 /**
@@ -320,6 +431,19 @@ export async function pinContinuation(o: PinOptions & { readonly protocol: Proto
  */
 export async function pinReferences(o: PinOptions, refs: readonly Reference[]): Promise<PinResult> {
   if (refs.length === 0) return { ok: true, pinned: null };
+  const clockTimers = o.timing.clockTimers;
+  const clock = clockTimers === undefined ? Date.now : () => clockTimers.now();
+  const timeoutMs = o.timing.timeoutMs;
+  const addressOf = async (ref: Reference): Promise<ContinuationAddress> => ({
+    workspace: o.workspace,
+    region: o.region,
+    bucket: bucketOf(await referenceHash(ref), o.timing.buckets),
+  });
+  if (timeoutMs <= 0) {
+    return { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: [await addressOf(refs[0]!)] };
+  }
+  // One shared deadline across every reference and every sequential batch of REFERENCE_BATCH_CONCURRENCY.
+  const deadline = clock() + timeoutMs;
   let cumulativeSealedBytes = 0;
   let sealedOverflow = false;
   let aborted = false;
@@ -329,7 +453,11 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
 
   const resolveOne = async (ref: Reference): Promise<Entry> => {
     if (aborted || sealedOverflow) return { kind: "skipped" };
-    const res = await resolve(o, ref);
+    if (deadline - clock() <= 0) {
+      aborted = true;
+      return { kind: "resolved", res: { kind: "unavailable", unanswered: [await addressOf(ref)] }, sealedBytes: 0 };
+    }
+    const res = await resolve(o, ref, deadline);
     if (res.kind !== "found") {
       aborted = true;
       return { kind: "resolved", res, sealedBytes: 0 };
@@ -361,6 +489,9 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
     if (sealedOverflow) {
       return { ok: false, error: CONTINUATION_ERRORS.stateTooLarge(), unanswered: [] };
     }
+    if (deadline - clock() <= 0) {
+      return { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: [await addressOf(refs[1]!)] };
+    }
     const rest = await mapConcurrent(refs.slice(1), REFERENCE_BATCH_CONCURRENCY, resolveOne);
     answers = [first, ...rest];
   } else {
@@ -371,6 +502,12 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
   const sealed: SealedContinuationHit[] = [];
   let checkedSealedBytes = 0;
   let sawSkipped = false;
+  let sameParentModel = true;
+  let resolvedParentModel: string | undefined;
+  let allHaveParentTokens = true;
+  let totalParentTokens = 0n;
+  let anyMediaTrue = false;
+  let allMediaFalse = true;
   for (let i = 0; i < answers.length; i++) {
     const entry = answers[i];
     if (entry === undefined || entry.kind === "skipped") {
@@ -383,17 +520,51 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
     if (answer.kind === "missing") return { ok: false, error: CONTINUATION_ERRORS.notFound(), unanswered: [] };
     if (pinned !== null && pinned !== answer.endpoint) return { ok: false, error: CONTINUATION_ERRORS.endpointConflict(), unanswered: [] };
     pinned = answer.endpoint;
+    if (typeof answer.model !== "string" || answer.model.length === 0) {
+      sameParentModel = false;
+    } else if (resolvedParentModel === undefined) {
+      resolvedParentModel = answer.model;
+    } else if (resolvedParentModel !== answer.model) {
+      sameParentModel = false;
+    }
+    if (answer.parentTokens === undefined) {
+      allHaveParentTokens = false;
+    } else if (allHaveParentTokens) {
+      totalParentTokens += BigInt(answer.parentTokens);
+      if (totalParentTokens > BigInt(Number.MAX_SAFE_INTEGER)) allHaveParentTokens = false;
+    }
+    if (answer.hasMedia === true) {
+      anyMediaTrue = true;
+      allMediaFalse = false;
+    } else if (answer.hasMedia !== false) {
+      allMediaFalse = false;
+    }
     if (answer.sealed !== undefined) {
       if (maxSealedBytes !== undefined) {
         checkedSealedBytes += entry.sealedBytes;
         if (checkedSealedBytes > maxSealedBytes) return { ok: false, error: CONTINUATION_ERRORS.stateTooLarge(), unanswered: [] };
       }
-      sealed.push({ kind: ref.kind, reference: ref.reference, sealed: answer.sealed });
+      sealed.push({
+        kind: ref.kind,
+        reference: ref.reference,
+        sealed: answer.sealed,
+        ...(answer.stateExpiresAt === undefined ? {} : { stateExpiresAt: answer.stateExpiresAt }),
+      });
     }
   }
   if (sealedOverflow) return { ok: false, error: CONTINUATION_ERRORS.stateTooLarge(), unanswered: [] };
   if (sawSkipped) return { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: [] };
-  return sealed.length === 0 ? { ok: true, pinned } : { ok: true, pinned, sealed };
+  const parentModel = sameParentModel ? resolvedParentModel : undefined;
+  const parentTokens = allHaveParentTokens ? Number(totalParentTokens) : undefined;
+  const hasMedia = anyMediaTrue ? true : allMediaFalse ? false : undefined;
+  return {
+    ok: true,
+    pinned,
+    ...(sealed.length === 0 ? {} : { sealed }),
+    ...(parentModel === undefined ? {} : { parentModel }),
+    ...(parentTokens === undefined ? {} : { parentTokens }),
+    ...(hasMedia === undefined ? {} : { hasMedia }),
+  };
 }
 
 /**
@@ -416,12 +587,25 @@ export interface BindOptions {
   readonly model: string;
   /** Default TTL in milliseconds for any sealed state in this batch (overridden per reference if set). */
   readonly stateTtlMs?: number;
+  /**
+   * Optional settled parent token upper bound (`input_tokens + output_tokens`) applied to `response`
+   * references in this batch unless overridden per reference. Not applied to mutable `conversation`
+   * or individual `item` references by default.
+   */
+  readonly parentTokens?: number;
+  /**
+   * Optional media presence flag (`false` only when proven text-only) applied to `response` references
+   * in this batch unless overridden per reference.
+   */
+  readonly hasMedia?: boolean;
 }
 
-/** One reference to bind, optionally carrying encrypted zero-retention continuation state. */
+/** One reference to bind, optionally carrying encrypted zero-retention continuation state or parent usage bounds. */
 export interface BindReference extends Reference {
   readonly sealed?: string | null;
   readonly stateTtlMs?: number;
+  readonly parentTokens?: number | null;
+  readonly hasMedia?: boolean | null;
 }
 
 /**
@@ -439,13 +623,16 @@ export async function bindReferences(o: BindOptions, refs: readonly BindReferenc
   // A deadline already spent (the gateway's request budget left none): nothing is asked, nothing bound.
   const timeoutMs = o.timing.timeoutMs;
   if (timeoutMs <= 0) return { bound: 0, failed: refs.length };
-  const clock = o.timing.clock ?? Date.now;
+  const clockTimers = o.timing.clockTimers;
+  const clock = clockTimers === undefined ? Date.now : () => clockTimers.now();
   const deadline = clock() + timeoutMs;
   const results = await mapConcurrent(refs, REFERENCE_BATCH_CONCURRENCY, async (ref) => {
     try {
       if (deadline - clock() <= 0) return false;
       const bucket = bucketOf(await referenceHash(ref), o.timing.buckets);
       const stateTtlMs = ref.stateTtlMs ?? o.stateTtlMs;
+      const parentTokens = ref.parentTokens !== undefined ? ref.parentTokens : ref.kind === "response" ? o.parentTokens : undefined;
+      const hasMedia = ref.hasMedia !== undefined ? ref.hasMedia : ref.kind === "response" ? o.hasMedia : undefined;
       const payload: BindInput = {
         kind: ref.kind,
         reference: ref.reference,
@@ -453,10 +640,12 @@ export async function bindReferences(o: BindOptions, refs: readonly BindReferenc
         model: o.model,
         ...(ref.sealed === undefined || ref.sealed === null ? {} : { sealed: ref.sealed }),
         ...(stateTtlMs === undefined ? {} : { stateTtlMs }),
+        ...(parentTokens === undefined || parentTokens === null ? {} : { parentTokens }),
+        ...(hasMedia === undefined || hasMedia === null ? {} : { hasMedia }),
       };
       const address: ContinuationAddress = { workspace: o.workspace, region: o.region, bucket };
       const answer = await retryOnceIfRetryable(
-        () => within(o.locate(address).bind(payload), Math.max(1, deadline - clock()), o.timing.timers),
+        () => within(o.locate(address).bind(payload), Math.max(1, deadline - clock()), clockTimers),
         () => deadline - clock(),
       );
       return answer.ok;

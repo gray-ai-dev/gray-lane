@@ -54,6 +54,14 @@ export interface SchedulerTimings {
   readonly maxSkewMs: number;
   /** The largest response body, in bytes, the client will buffer. */
   readonly maxResponseBytes: number;
+  /**
+   * Maximum wall/monotonic duration one `flushReports()` caller spends on inline release retries
+   * (`retryFailedReleases: true`), covering initial flush, retry waits, and retry exchanges.
+   * Defaults to 15 s: accommodates a full 3-attempt default cycle (3 x 3 s timeout + 2 x 1 s wait
+   * = 11 s) with 4 s headroom while staying well inside Cloudflare's 30 s `waitUntil` budget.
+   * If exceeded, the batch stays in `#pending` under its original `batch_id` for the next flush.
+   */
+  readonly releaseRetryMaxMs: number;
 }
 
 export const DEFAULT_SCHEDULER_TIMINGS: Readonly<SchedulerTimings> = Object.freeze({
@@ -66,6 +74,7 @@ export const DEFAULT_SCHEDULER_TIMINGS: Readonly<SchedulerTimings> = Object.free
   maxQueuedReports: 1024,
   maxSkewMs: 60_000,
   maxResponseBytes: 8 * 1024 * 1024,
+  releaseRetryMaxMs: 15_000,
 });
 
 /** A timer the client set; `cancel` clears it. */
@@ -140,6 +149,14 @@ export interface SchedulerClientOptions {
   /** Start the report-batch timer; tests that call `flushReports()` set this false. */
   readonly autoFlush?: boolean;
   /**
+   * When `autoFlush` is false (e.g. inside workerd where un-waitUntil'd timers can outlive a
+   * request's IoContext), retry failed `"release"` batches inline inside `flushReports()` with
+   * `reportBatchMs` spacing up to `maxReportAttempts` total attempts. Anchors the retry timer in
+   * the caller's live `waitUntil` context so lost-pick leases are not held until TTL when no
+   * subsequent request hits the same relay.
+   */
+  readonly retryFailedReleases?: boolean;
+  /**
    * Called once per report batch that failed (D116(b)), so the caller can log it: metadata only, never
    * a report. A throwing hook changes nothing.
    */
@@ -185,6 +202,8 @@ interface PendingBatch {
   readonly kind: ReportKind;
   readonly entries: readonly QueuedReport[];
   attempts: number;
+  /** Earliest `now()` timestamp for the next inline release retry, set from the previous attempt's end. */
+  nextRetryAtMs: number;
 }
 
 /** The order a flush sends the two kinds in (D116(b)). */
@@ -197,6 +216,10 @@ interface ExchangeResult {
   readonly status: number;
   readonly headers: HeaderReader;
   readonly body: Uint8Array;
+}
+
+interface FlushSlot {
+  promise: Promise<ReportFlushResult>;
 }
 
 export class SchedulerClient {
@@ -213,14 +236,17 @@ export class SchedulerClient {
   readonly #timings: SchedulerTimings;
   readonly #timers: SchedulerTimers;
   readonly #autoFlush: boolean;
+  readonly #retryFailedReleases: boolean;
   readonly #onReportFailed: ((failure: ReportBatchFailure) => void) | null;
   #queue: QueuedReport[] = [];
   /** The failed batch kept for its retry, one per kind (D116(b)): a refused kind never holds up the other. */
   readonly #pending = new Map<ReportKind, PendingBatch>();
   #timer: SchedulerTimer | null = null;
-  #flushing: Promise<ReportFlushResult> | null = null;
+  #flushing: FlushSlot | null = null;
   /** The one flush that follows the in-flight one, shared by every call made meanwhile (D116(d)). */
-  #followUp: Promise<ReportFlushResult> | null = null;
+  #followUp: FlushSlot | null = null;
+  /** Active in-context release-retry sleepers, cancelled immediately by `close()`. */
+  readonly #retrySleeps = new Set<() => void>();
   #leaseController: AbortController | null = null;
   /** Set by `close()`: no new batch timer, so an in-flight flush's retry cannot re-arm one (entry-7). */
   #closed = false;
@@ -244,6 +270,7 @@ export class SchedulerClient {
     this.#timings = { ...DEFAULT_SCHEDULER_TIMINGS, ...options.timings };
     this.#timers = options.timers ?? PLATFORM_TIMERS;
     this.#autoFlush = options.autoFlush ?? true;
+    this.#retryFailedReleases = options.retryFailedReleases ?? false;
     this.#onReportFailed = options.onReportFailed ?? null;
     // Fail at construction, not on the first request, for a URL this client could never sign.
     this.#endpoint("/");
@@ -395,31 +422,168 @@ export class SchedulerClient {
     // D40: close() is for good. Nothing is signed or sent after it, not even a batch a caller still
     // holds: the relay may no longer be in the registry.
     if (this.#closed) return Promise.resolve(CLOSED_FLUSH);
-    const inFlight = this.#flushing;
-    if (inFlight === null) return this.#startFlush();
-    if (this.#followUp === null) {
-      const followUp: Promise<ReportFlushResult> = inFlight
-        .then(
-          () => undefined,
-          () => undefined,
-        )
-        .then(() => {
-          if (this.#followUp === followUp) this.#followUp = null;
-          return this.flushReports();
-        });
-      this.#followUp = followUp;
-    }
-    return this.#followUp;
+    if (!this.#retryFailedReleases) return this.#flushLoop(new Set());
+    return this.#flushWithReleaseRetry();
   }
 
-  #startFlush(): Promise<ReportFlushResult> {
-    // `finally` clears the slot before anything chained on the promise runs, so a follow-up that
-    // waited for this flush always starts a fresh one.
-    const flushing: Promise<ReportFlushResult> = this.#flush().finally(() => {
-      if (this.#flushing === flushing) this.#flushing = null;
+  /**
+   * Serialised flush entry point safe against workerd cross-request IoContext cancellation.
+   *
+   * Live `#flushing` and `#followUp` promises never reject (both catch all internal errors), so a
+   * rejection observed by a waiter unambiguously means workerd dropped the slot owner's IoContext
+   * before its `.finally()` could run. When a dead slot rejects:
+   * - only that dead slot is CAS-evicted (never a live `#flushing` or a sibling caller's new slot);
+   * - concurrent callers re-enter this loop so the first caller installs one live slot and every
+   *   other waking caller joins it, guaranteeing at most one live `#flush()` runs at a time;
+   * - `dead` ensures no caller can ever re-await a slot it already observed fail.
+   */
+  async #flushLoop(dead: Set<FlushSlot>): Promise<ReportFlushResult> {
+    while (true) {
+      if (this.#closed) return CLOSED_FLUSH;
+      const inFlight = this.#flushing;
+      if (inFlight === null || dead.has(inFlight)) {
+        if (inFlight !== null && this.#flushing === inFlight) this.#flushing = null;
+        if (this.#queue.length === 0 && this.#pending.size === 0) {
+          return { ok: true, sent: 0, accepted: 0n, code: null };
+        }
+        const started = this.#startFlush();
+        return await started.promise;
+      }
+      const existing = this.#followUp;
+      if (existing !== null && !dead.has(existing)) {
+        try {
+          return await existing.promise;
+        } catch {
+          // Only evict the dead `#followUp`: `#flushing` may still be alive or already replaced by
+          // a sibling caller's live flush. Looping lets concurrent callers join the one live slot.
+          dead.add(existing);
+          if (this.#followUp === existing) this.#followUp = null;
+          continue;
+        }
+      }
+      if (existing !== null && this.#followUp === existing) this.#followUp = null;
+      const followUp = this.#createFollowUp(inFlight, dead);
+      return await followUp.promise;
+    }
+  }
+
+  #createFollowUp(waited: FlushSlot, callerDead: Set<FlushSlot>): FlushSlot {
+    const slot: FlushSlot = { promise: Promise.resolve(CLOSED_FLUSH) };
+    const promise: Promise<ReportFlushResult> = (async (): Promise<ReportFlushResult> => {
+      try {
+        await waited.promise;
+      } catch {
+        callerDead.add(waited);
+        if (this.#flushing === waited) this.#flushing = null;
+      } finally {
+        if (this.#followUp === slot) this.#followUp = null;
+      }
+      if (this.#flushing === waited) this.#flushing = null;
+      return await this.#flushLoop(callerDead);
+    })()
+      .catch(() => ({ ok: false, sent: 0, accepted: 0n, code: "scheduler_transport" as const }))
+      .finally(() => {
+        if (this.#followUp === slot) this.#followUp = null;
+      });
+    slot.promise = promise;
+    this.#followUp = slot;
+    return slot;
+  }
+
+  async #flushWithReleaseRetry(): Promise<ReportFlushResult> {
+    const deadline = this.#now() + this.#timings.releaseRetryMaxMs;
+    const initial = await this.#flushLoop(new Set());
+    if (this.#closed || !this.#pending.has("release")) return initial;
+    let sent = initial.sent;
+    let accepted = initial.accepted;
+    let last = initial;
+    const maxAttempts = Math.max(0, this.#timings.maxReportAttempts);
+    let attemptsRun = 0;
+    while (!this.#closed && attemptsRun < maxAttempts) {
+      const pending = this.#pending.get("release");
+      if (pending === undefined) break;
+      const now = this.#now();
+      if (now >= deadline) break;
+      const waitMs = Math.max(0, pending.nextRetryAtMs - now);
+      if (waitMs > 0) {
+        if (now + waitMs >= deadline) break;
+        const woke = await this.#sleepRetry(waitMs);
+        if (this.#closed) return CLOSED_FLUSH;
+        if (!woke) break;
+        continue;
+      }
+      // If another caller already started a live flush right now, wait for it instead of queueing
+      // a back-to-back follow-up that would burn the next attempt without spacing.
+      const inFlight = this.#flushing;
+      if (inFlight !== null) {
+        try {
+          const joined = await inFlight.promise;
+          if (this.#closed) return CLOSED_FLUSH;
+          if (!this.#pending.has("release")) {
+            last = joined;
+            break;
+          }
+        } catch {
+          if (this.#flushing === inFlight) this.#flushing = null;
+        }
+        continue;
+      }
+      attemptsRun += 1;
+      last = await this.#flushLoop(new Set());
+      if (this.#closed) return CLOSED_FLUSH;
+      sent += last.sent;
+      accepted += last.accepted;
+    }
+    if (last === initial) return initial;
+    return { ok: last.ok, sent, accepted, code: last.code };
+  }
+
+  #sleepRetry(ms: number): Promise<boolean> {
+    if (this.#closed) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: SchedulerTimer | null = null;
+      const cancel = (): void => {
+        this.#retrySleeps.delete(cancel);
+        finish(false);
+      };
+      const finish = (woke: boolean): void => {
+        if (settled) return;
+        settled = true;
+        this.#retrySleeps.delete(cancel);
+        if (timer !== null) {
+          timer.cancel();
+          timer = null;
+        }
+        resolve(woke);
+      };
+      this.#retrySleeps.add(cancel);
+      try {
+        timer = this.#timers.set(() => finish(true), ms, true);
+      } catch (error) {
+        this.#retrySleeps.delete(cancel);
+        throw error;
+      }
+      if (settled && timer !== null) {
+        timer.cancel();
+        timer = null;
+      }
     });
-    this.#flushing = flushing;
-    return flushing;
+  }
+
+  #startFlush(): FlushSlot {
+    const slot: FlushSlot = { promise: Promise.resolve(CLOSED_FLUSH) };
+    // `finally` clears the slot before anything chained on the promise runs, so a follow-up that
+    // waited for this flush always starts a fresh one. Catch guarantees a live flush never rejects,
+    // so any rejection observed by a waiter is unambiguously a dropped runtime IoContext.
+    const promise: Promise<ReportFlushResult> = this.#flush()
+      .catch(() => ({ ok: false, sent: 0, accepted: 0n, code: "scheduler_transport" as const }))
+      .finally(() => {
+        if (this.#flushing === slot) this.#flushing = null;
+      });
+    slot.promise = promise;
+    this.#flushing = slot;
+    return slot;
   }
 
   /**
@@ -443,7 +607,12 @@ export class SchedulerClient {
     };
     for (const kind of REPORT_KINDS) {
       const kept = this.#pending.get(kind);
-      if (kept !== undefined && !(await send(kept))) continue;
+      if (kept !== undefined) {
+        // Under inline release retries, enforce the shared per-batch retry clock so concurrent
+        // callers or follow-up flushes never burn attempts back-to-back before `nextRetryAtMs`.
+        if (this.#retryFailedReleases && kind === "release" && kept.nextRetryAtMs > this.#now()) continue;
+        if (!(await send(kept))) continue;
+      }
       if (this.#closed) break;
       const batch = this.#takeBatch(kind);
       if (batch !== null) await send(batch);
@@ -526,7 +695,7 @@ export class SchedulerClient {
     const entries = this.#queue.filter((entry) => entry.kind === kind);
     if (entries.length === 0) return null;
     this.#queue = this.#queue.filter((entry) => entry.kind !== kind);
-    return { batchId: bytesToHex(this.#random(16)), kind, entries, attempts: 0 };
+    return { batchId: bytesToHex(this.#random(16)), kind, entries, attempts: 0, nextRetryAtMs: 0 };
   }
 
   /**
@@ -540,6 +709,7 @@ export class SchedulerClient {
     batch.attempts += 1;
     const dropped = batch.attempts >= this.#timings.maxReportAttempts;
     if (!dropped) {
+      batch.nextRetryAtMs = this.#now() + this.#timings.reportBatchMs;
       this.#pending.set(batch.kind, batch);
       if (this.#autoFlush) this.#schedule();
     } else {
@@ -628,6 +798,8 @@ export class SchedulerClient {
       this.#timer.cancel();
       this.#timer = null;
     }
+    for (const cancel of [...this.#retrySleeps]) cancel();
+    this.#retrySleeps.clear();
     this.abortLeaseFetch();
   }
 

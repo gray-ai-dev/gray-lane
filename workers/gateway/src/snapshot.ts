@@ -1,7 +1,7 @@
-import { retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gray/config";
+import { retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gray/config/gateway";
 import { REFERENCE_LARGEST_WINDOW } from "@gray/holds";
 import type { Protocol } from "@gray/protocol";
-import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, WithinTimeout, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, snapshotAlertKey, within } from "@gray/snapshot";
+import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, snapshotAlertKey, within } from "@gray/snapshot";
 
 // The age rule lives in `@gray/snapshot` so the bridge's `snapshot.current` and the CVM's sources
 // judge an answer by the same function (bridge-3); the gateway's own importers keep the old names.
@@ -12,8 +12,8 @@ export type { GatewayRecipient };
  * Whether `route` may get traffic at `nowMs` (@gray/snapshot `routeTakesTraffic`, the one rule): it serves and its
  * traffic limit has not passed. What routing sends to and what the model lists list.
  */
-export function takesTraffic(route: { readonly expiresAt: number; readonly trafficUntil?: number }, nowMs: number): boolean {
-  return routeTakesTraffic(route.expiresAt, route.trafficUntil, nowMs);
+export function takesTraffic(route: { readonly expiresAt: number; readonly trafficUntil?: number; readonly availabilityDown?: boolean }, nowMs: number): boolean {
+  return route.availabilityDown !== true && routeTakesTraffic(route.expiresAt, route.trafficUntil, nowMs);
 }
 import { gatewayNow } from "./clock.ts";
 import type { GatewayEnv } from "./env.ts";
@@ -168,6 +168,10 @@ export interface RouteRecord {
    * `releaseOutdated` alone.
    */
   readonly trafficUntil?: number;
+  /** True when live route availability marks this route down (`GatewayRouteRecord.availabilityDown`). */
+  readonly availabilityDown?: true;
+  /** Confirmed `@gray/client-apps` application ids admitted on this route (`GatewayRouteRecord.acceptedClients`); absent allows all clients. */
+  readonly acceptedClients?: readonly string[];
   /**
    * The supplier credential, sealed: base64 of nonce (12 bytes) || AES-256-GCM ciphertext under the
    * master key, with the endpoint id as associated data, as the server stores credentials
@@ -236,6 +240,8 @@ export interface ModelInfo {
 export interface GatewaySnapshot {
   readonly version: number;
   readonly keys: Readonly<Record<string, KeyRecord>>;
+  /** Workspaces whose API keys are frozen (`SnapshotContent.frozenWorkspaces`, Step 2 of P1-091). Absent in Step 1. */
+  readonly frozenWorkspaces?: ReadonlySet<string>;
   readonly routes: readonly RouteRecord[];
   readonly models: Readonly<Record<string, ModelInfo>>;
   /** A workspace's region preference (`any` or an offer region), by workspace id. */
@@ -298,6 +304,12 @@ export interface GatewaySnapshot {
    * (a test's own snapshot): none.
    */
   readonly routingDefaults?: Readonly<Record<string, string>>;
+  /**
+   * Whether the snapshot's writer loaded workspace preferences and routing defaults cleanly (P0-13).
+   * Step 1 accepts `undefined` (pre-Step-1 snapshots) and `true`; explicit `false` (or non-boolean) is
+   * rejected at snapshot load time.
+   */
+  readonly preferencesLoaded?: boolean;
   /**
    * Every reference naming a registered endpoint, published or not (inference.rs `Snapshot.registered`): it
    * tells a reference a request mistyped from one whose routes left. Absent (a test's own snapshot): the
@@ -509,6 +521,7 @@ export function gatewaySnapshotOf(snapshot: Snapshot, mode: GatewayMode = "main"
   return {
     version: view.version,
     keys: view.keys,
+    ...(view.frozenWorkspaces === undefined || view.frozenWorkspaces.length === 0 ? {} : { frozenWorkspaces: new Set(view.frozenWorkspaces) }),
     routes: view.routes,
     models: view.models,
     largestWindow: view.largestWindow ?? Number(REFERENCE_LARGEST_WINDOW),
@@ -521,6 +534,7 @@ export function gatewaySnapshotOf(snapshot: Snapshot, mode: GatewayMode = "main"
     mapped: view.mapped,
     facts: view.facts,
     routingDefaults: view.routingDefaults,
+    ...(view.preferencesLoaded === undefined ? {} : { preferencesLoaded: view.preferencesLoaded }),
     // A set once per version (this mapping is cached by version): every request naming a reference asks it.
     registered: new Set(view.registered),
     published: view.published,
@@ -622,6 +636,7 @@ export class ReplicaSource implements SnapshotSource {
     const timers = this.timers;
     return new Promise<SnapshotAnswer>((resolve, reject) => {
       let best: { readonly answer: ReplicaAnswer; readonly index: number } | null = null;
+      let lastInvalid: unknown = null;
       /** A replica answered from a copy it could not confirm (its sync with ConfigDO is slow). */
       let replicaUnconfirmed = false;
       /** The place in `order` of the next source to ask; the calls asked and not settled. */
@@ -639,7 +654,7 @@ export class ReplicaSource implements SnapshotSource {
         done = true;
         stopHedge();
         if (best !== null) resolve(this.answerOf(best.answer, best.index));
-        else reject(new Error("no snapshot source answered"));
+        else reject(lastInvalid ?? new Error("no snapshot source answered"));
       };
       /**
        * `step` run from a timer or a call's settlement, where nothing awaits what it throws: a throw (an answer whose
@@ -707,14 +722,25 @@ export class ReplicaSource implements SnapshotSource {
         // A call given up at its timeout: its hedge has brought the next source in already, and the next one's hedge is set.
         if (givenUp && hedge !== null) return;
         if (answer !== null) {
+          if (answer.snapshot !== null) {
+            try {
+              assertSnapshotPreferencesLoaded(answer.snapshot);
+            } catch (error) {
+              lastInvalid = error;
+              console.warn(JSON.stringify({ level: "warn", event: "snapshot_source_failed", source: index, version: have, message: error instanceof Error ? error.message : String(error) }));
+              ask();
+              return;
+            }
+          }
           const confirmed = confirmedAtOf(answer);
           const confirms = confirmedAfter === undefined || (answer.version >= have && confirmed >= confirmedAfter);
           const lagging = judge !== undefined && !currentFor(answer, judge);
           if (answer.version > 0 && confirms && !lagging) {
+            const mapped = this.answerOf(answer, index);
             if (index < n - 1 || n === 1) this.preferred = index;
             done = true;
             stopHedge();
-            resolve(this.answerOf(answer, index));
+            resolve(mapped);
             return;
           }
           console.warn(
@@ -1169,7 +1195,13 @@ export class SnapshotCache {
       while (!this.fed(through) && !deadline.fired()) {
         const underWay = this.pending(timing, now);
         if (underWay !== null && this.checkingRanks) {
-          await Promise.race([underWay, deadline.done]);
+          await Promise.race([
+            underWay.catch(() => {
+              // `check()` catches all errors; a rejection means workerd dropped its IoContext.
+              if (this.checking === underWay) this.checking = null;
+            }),
+            deadline.done,
+          ]);
           continue;
         }
         const asked = this.check(source, now, timing, run, undefined, true, background);
@@ -1210,22 +1242,52 @@ export class SnapshotCache {
     const deadline = sleep(waitMs, timing.timers, timing.signal);
     try {
       const stored = this.fromStore(source, timing, now, background, run);
-      if (stored !== null) {
+      const safeStored =
+        stored === null
+          ? null
+          : stored.catch(() => {
+              if (this.storing === stored) this.storing = null;
+              return false;
+            });
+      if (safeStored !== null) {
         const hedge = sleep(Math.min(timing.hedgeMs ?? 0, waitMs), timing.timers, timing.signal);
         try {
-          if (await Promise.race([stored, hedge.done.then(() => false), deadline.done.then(() => false)])) return;
+          if (await Promise.race([safeStored, hedge.done.then(() => false), deadline.done.then(() => false)])) return;
         } finally {
           hedge.cancel();
         }
         if (deadline.fired() || this.ready(timing, now)) return;
       }
       let check = this.pending(timing, now);
+      let joinedExisting = check !== null;
       if (check === null) {
         check = this.check(source, now, timing, run, undefined, false, background);
         background(check);
       }
-      const served = stored === null ? NEVER : stored.then((ok) => (ok ? undefined : NEVER));
-      await Promise.race([check, served, deadline.done]);
+      let checkDropped = false;
+      const safeCheck = check.catch(() => {
+        checkDropped = true;
+        if (this.checking === check) this.checking = null;
+      });
+      const served = safeStored === null ? NEVER : safeStored.then((ok) => (ok ? undefined : NEVER));
+      await Promise.race([safeCheck, served, deadline.done]);
+      // If we joined a prior request's check whose workerd IoContext died, retry once immediately
+      // in this caller's live context (or join a sibling's live replacement) before returning.
+      if (joinedExisting && checkDropped && !deadline.fired() && !this.ready(timing, now)) {
+        let retry = this.pending(timing, now);
+        if (retry === null || retry === check) {
+          if (this.checking === check) this.checking = null;
+          retry = this.check(source, now, timing, run, undefined, false, background);
+          background(retry);
+        }
+        await Promise.race([
+          retry.catch(() => {
+            if (this.checking === retry) this.checking = null;
+          }),
+          served,
+          deadline.done,
+        ]);
+      }
     } finally {
       deadline.cancel();
     }
@@ -1239,6 +1301,9 @@ export class SnapshotCache {
    */
   private fromStore(source: SnapshotSource, timing: SnapshotTiming, now: number, background: (p: Promise<unknown>) => void, run: Runner | undefined): Promise<boolean> | null {
     if (source.stored === undefined) return null;
+    if (this.storing !== null && now - this.storedAt >= (timing.checkMaxMs ?? timing.waitMs)) {
+      this.storing = null;
+    }
     if (this.storing !== null) return this.storing;
     if (now - this.storedAt < timing.checkMs) return null;
     this.storedAt = now;
@@ -1282,14 +1347,43 @@ export class SnapshotCache {
   async confirm(source: SnapshotSource, timing: SnapshotTiming, arrivedAt: number, background: (p: Promise<unknown>) => void, run?: Runner, waitMs: number = timing.waitMs): Promise<SnapshotRead> {
     const after = arrivedAt - timing.checkMs;
     if (this.copy !== null && this.confirmedAt >= after) return this.result(timing, arrivedAt);
-    if (timing.signal?.aborted === true) return this.result(timing, arrivedAt);
+    const isAborted = (): boolean => timing.signal?.aborted === true;
+    if (isAborted()) return this.result(timing, arrivedAt);
+    if (this.confirming !== null && arrivedAt - this.confirmStartedAt >= (timing.checkMaxMs ?? timing.waitMs)) {
+      this.confirming = null;
+    }
     let confirmation = this.confirming;
+    const joinedExisting = confirmation !== null;
     if (confirmation === null) {
       if (arrivedAt - this.confirmStartedAt < timing.checkMs) return this.result(timing, arrivedAt);
       confirmation = this.check(source, arrivedAt, timing, run, after, false, background);
       background(confirmation);
     }
-    await waitAtMost(confirmation, Math.max(0, waitMs), timing.timers, timing.signal);
+    let dropped = false;
+    const safeConfirmation = confirmation.catch(() => {
+      dropped = true;
+      if (this.confirming === confirmation) this.confirming = null;
+    });
+    await waitAtMost(safeConfirmation, Math.max(0, waitMs), timing.timers, timing.signal);
+    // Normal `check()` catches all errors; a rejection means workerd dropped the prior caller's
+    // IoContext before settlement. Retry once immediately in this caller's live IoContext (or join
+    // a sibling's replacement), bypassing `confirmStartedAt < checkMs` since the prior check died.
+    if (joinedExisting && dropped && !isAborted() && !(this.copy !== null && this.confirmedAt >= after)) {
+      let retry = this.confirming;
+      if (retry === null || retry === confirmation) {
+        if (this.confirming === confirmation) this.confirming = null;
+        retry = this.check(source, arrivedAt, timing, run, after, false, background);
+        background(retry);
+      }
+      await waitAtMost(
+        retry.catch(() => {
+          if (this.confirming === retry) this.confirming = null;
+        }),
+        Math.max(0, waitMs),
+        timing.timers,
+        timing.signal,
+      );
+    }
     return this.result(timing, arrivedAt);
   }
 
@@ -1533,6 +1627,7 @@ export class SnapshotCache {
    */
   private take(answer: SnapshotAnswer, generation: number, timing: SnapshotTiming): boolean {
     if (generation !== this.generation) return false;
+    if (answer.snapshot !== null) assertSnapshotPreferencesLoaded(answer.snapshot);
     const confirmed = confirmedAtOf(answer);
     if (answer.snapshot !== null && (this.copy === null || answer.snapshot.version > this.copy.version)) {
       // A copy ranks with the isolate's base, unless it carries a checkpoint of its own (a test's).

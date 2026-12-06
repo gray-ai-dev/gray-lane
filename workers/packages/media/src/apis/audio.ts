@@ -400,6 +400,7 @@ const U64_MAX = 0xffff_ffff_ffff_ffffn;
  * also absent) is billed as `audio_input_tokens` so unsplit audio usage never falls back to the cheaper text input rate.
  */
 export function audioTokenUsage(usage: Json): Metered {
+  if (!isObject(usage)) throw new UsageError("usage.input_tokens missing");
   let counters: UsageCounters = tokenUsage(usage, "input_tokens", "output_tokens");
   const nested = (key: string) => {
     try {

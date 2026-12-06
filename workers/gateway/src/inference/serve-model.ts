@@ -2,8 +2,9 @@
  * One model of the customer's list (`InferenceRun`, inference.ts): its state before it is served and after it failed,
  * and its service, from its routes, its continuation and its translation to admission.
  */
-import { parseContinuationEarlierBuckets } from "@gray/config";
-import { pinContinuation, restrictToPinned, storesContinuation } from "@gray/continuation";
+import { clientAdmitted } from "@gray/client-apps";
+import { parseContinuationEarlierBuckets } from "@gray/config/gateway";
+import { continuationReferences, pinContinuation, restrictToPinned, storesContinuation } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
 import type { JsonObject } from "@gray/json";
@@ -11,7 +12,7 @@ import { type CanonicalRequest, NO_PRICING_FEATURES, type Protocol, type Request
 import { DEFAULT_ROUTING_POLICY, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
 import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS } from "@gray/snapshot";
 import { admissionOutputCap, selectTranslation, translationTargets } from "@gray/translation";
-import { billedInputOf } from "../billed.ts";
+import { billedInputOf, bodyWithoutPreviousResponseId, ownBodyHasMedia } from "../billed.ts";
 import type { Body } from "../body.ts";
 import { viaEntryOf } from "../entry-forward.ts";
 import { continuesEarlierResponse, laneContinuationTranslated } from "../lane/hooks.ts";
@@ -21,7 +22,7 @@ import { refsOf, registeredOf, retainAdmitted, tierAdmitted, unadmitted, unverif
 import { listFilter } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
-import { RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, type Route, type UtilityAsk, capable, constraintsExcludeAll, nativeRoutes, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
+import { CLIENT_NOT_ACCEPTED, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type Route, type UtilityAsk, capable, constraintsExcludeAll, nativeRoutes, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
 import { type GatewaySnapshot, type KeyRecord, type RouteRecord, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryRulesWithout, translationRules } from "../translate.ts";
 import { type AdmissionRun, admit } from "./admission.ts";
@@ -36,7 +37,7 @@ import { entryPeers, laneRoutes, rankRegion, stackRoute } from "./stack-routes.t
 import { rankingFeedAt } from "./state.ts";
 import { resolveToolIds } from "./tool-call-ids.ts";
 import type { ModelResult } from "./types.ts";
-import { laneDecryptSealedContinuation, lanePin, laneZeroRetentionRoute } from "./zdr.ts";
+import { laneDecryptSealedContinuation, lanePin, laneZdrSizingFor, laneZeroRetentionRoute } from "./zdr.ts";
 
 /** What serve-model.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface ServeModelRun extends AdmissionRun {}
@@ -53,6 +54,8 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   run.log.deferRecord = !last;
   run.log.pendingRecord = null;
   run.admitting.pinned = false;
+  run.admitting.continuationInputHasMedia = true;
+  run.admitting.continuationSizing = null;
   // The first model starts from the request's own state; a model served again (the relaxed floor's pass, intake.ts)
   // starts afresh like any later one.
   if (index === 0 && !again) return;
@@ -113,6 +116,52 @@ export function endModel(run: ServeModelRun): void {
   settleHeld(run, false);
 }
 
+function resolveTranslationTargets(
+  run: ServeModelRun,
+  snapshot: GatewaySnapshot,
+  canonical: CanonicalRequest,
+  protocol: Protocol,
+  now: number,
+  parsed: ParsedRequest,
+  pinBody: ReturnType<typeof continuationBody>,
+  laneMode: boolean,
+) {
+  const { cfg } = run.deps;
+  const live = (upstream: Protocol) =>
+    snapshot.routes.some(
+      (r) =>
+        routeServes(r.expiresAt, now) &&
+        r.availabilityDown !== true &&
+        r.model === canonical.model &&
+        r.protocol === upstream &&
+        tierAdmitted(run.routing.preference, r) &&
+        clientAdmitted(run.client.client, r.acceptedClients),
+    );
+  // A snapshot without the mapped pairs says it by its routes, as `unrouted` reads it.
+  const responsesMapped =
+    snapshot.mapped !== undefined ? snapshot.mapped.some((m) => m.model === canonical.model && m.protocol === "open_ai_responses") : snapshot.routes.some((r) => r.model === canonical.model && r.protocol === "open_ai_responses");
+  // The confidential entry translates by its own rule (docs/design/lane-provider-routes.md section 10, translate.ts
+  // `entryRules`): onto endpoint routes alone, never a lane relay's, whose receipt promises the vendor got the
+  // client's bytes; its receipt names each translation (`request.translated`). No operator rule and no implied
+  // fallback there, and never for a verifiable preference: an endpoint route is not one. A request the entry
+  // forwarded to this gateway is not translated here either (`translationRules`): the entry translates for itself.
+  const viaEntry = !laneMode && viaEntryOf(run.request.headers) !== null;
+  let rules = laneMode && run.routing.preference.verifiable ? NO_TRANSLATION : translationRules(snapshot, laneMode, viaEntry);
+  // At the entry, a model with routes of its own on this API gets no targets from `entryRules`. When the capability
+  // filter alone left the request none (each of its unexpired routes here lacks what the request needs in its mode,
+  // as a Chat route proved for buffered answers only lacks a stream), its native set is empty after filtering and it
+  // is translated onto the model's endpoint routes of the other text APIs (`entryRulesWithout`). A native route that
+  // could carry it and was left out for another reason (its traffic limit, its relay's VM, the customer's filter)
+  // keeps its own answer. A body not read whole, which no translation takes, and a continuation of an earlier
+  // response, which no translation carries, keep the native answer too.
+  if (laneMode && !run.routing.preference.verifiable && parsed.whole && rules.upstreams(canonical.model, protocol) === undefined && !continuesEarlierResponse(protocol, pinBody)) {
+    const offered = (r: RouteRecord) => routeServes(r.expiresAt, now) && r.availabilityDown !== true && r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS && r.model === canonical.model && r.protocol === protocol && tierAdmitted(run.routing.preference, r);
+    if (snapshot.routes.some(offered) && !snapshot.routes.some((r) => offered(r) && capable(r, canonical, false))) rules = entryRulesWithout(snapshot, canonical.model, protocol);
+  }
+  const targets = translationTargets(rules, laneMode || viaEntry ? "off" : cfg.translationFallback, canonical.model, protocol, responsesMapped, live, laneMode ? "entry" : "operator");
+  return { rules, targets };
+}
+
 /** Serves the request as the model `canonical` names (`serve_model`): routing, pricing, admission, dispatch and the answer. */
 export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, key: KeyRecord, parsed: ParsedRequest, body: Body, canonical: CanonicalRequest, candidates: number, bodyRead: number): Promise<ModelResult> {
   const { cfg, clock } = run.deps;
@@ -138,23 +187,53 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // S22: a lane routes only what its VM is laid out for (`laneRoutes`), before anything weighs the routes.
   // A route with a tier is a candidate only for a request that opts in to it (`tierAdmitted`).
   let peerSkipped = false;
+  let otherLiveRouteExcluded = false;
   let records = nativeRoutes(snapshot, canonical, protocol, now, !parsed.whole).filter((r) => {
-    if (!tierAdmitted(run.routing.preference, r)) return false;
+    if (!tierAdmitted(run.routing.preference, r)) {
+      otherLiveRouteExcluded = true;
+      return false;
+    }
     if (laneRoutes(run, r)) return true;
     // An entry's stack route whose relay's VM has no usable peer now: left out, and the record names it.
     if (entryPeers(run) !== null && stackRoute(run, r)) {
       run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELAY_VM_UNAVAILABLE });
       peerSkipped = true;
+      otherLiveRouteExcluded = true;
     }
     return false;
   });
-  // The release traffic window: a relay stack still on an older release past its window is left out, as a route that
-  // is not available, and the record says why (`routing_skipped` `release_outdated`).
+  // The release traffic window and live route availability: a relay stack still on an older release past its window is
+  // left out for every request (`release_outdated`); a route currently down by live availability (`availabilityDown`) is
+  // skipped for customer traffic (`route_availability_down`), while pinned model checks still reach it to probe recovery.
   records = records.filter((r) => {
-    if (!releaseOutdated(r, now)) return true;
-    run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELEASE_OUTDATED });
-    return false;
+    if (releaseOutdated(r, now)) {
+      run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELEASE_OUTDATED });
+      otherLiveRouteExcluded = true;
+      return false;
+    }
+    if (r.availabilityDown === true && !run.caller.modelCheck) {
+      run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: ROUTE_AVAILABILITY_DOWN });
+      otherLiveRouteExcluded = true;
+      return false;
+    }
+    return true;
   });
+  // B4 (M13): count nativeRoutes BEFORE per-route `accepted_clients` filtering so emitted route counts
+  // never reveal whether a lane request's client was excluded by client policy.
+  run.facts.nativeRouteCount = records.length;
+  let clientExcludedCount = 0;
+  records = records.filter((r) => {
+    if (!clientAdmitted(run.client.client, r.acceptedClients)) {
+      clientExcludedCount += 1;
+      // B4 (M13): never record client-policy skips in lane records at all (not even as route_ineligible).
+      if (run.lane === null) {
+        run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: CLIENT_NOT_ACCEPTED });
+      }
+      return false;
+    }
+    return true;
+  });
+  const clientPolicyExcludedAll = records.length === 0 && clientExcludedCount > 0 && !otherLiveRouteExcluded;
   if (records.length > 0) {
     run.routing.routeClass = routeClassOfRoutes(records);
     run.routing.peerSkippedAll = false;
@@ -162,7 +241,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     run.routing.routeClass = "relay_stack";
     run.routing.peerSkippedAll = true;
   }
-  run.facts.nativeRouteCount = records.length;
   // The preference narrows the native routes before anything else considers them (`retain_admitted`), so a
   // request whose filter excludes every native route is refused here rather than served by a translation.
   // Excluding every route is this model's lack of an eligible provider (a model listed next may serve);
@@ -199,6 +277,24 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // turn from here asks one store (docs/request-path-availability.md M10).
   const pinBody = continuationBody(protocol, parsed);
   const earlierBuckets = parseContinuationEarlierBuckets(run.deps.cfg.continuationEarlierBuckets, run.deps.cfg.continuationBuckets);
+  // On the confidential entry, when a single/last model has zero native routes on this protocol and would be served
+  // by translation (`entryRules`), short-circuit valid continuation references to 400 `lane_continuation_unsupported`
+  // before calling `lanePin` so a cold `LaneContinuationDO` cannot turn an unsupported continuation into a 503.
+  // Malformed references (`continuationReferences(pinBody) === undefined`) still reach `lanePin` for local 400
+  // `invalid_continuation_reference`, and non-final fallback models still pin so a later native model can serve.
+  if (
+    laneMode &&
+    records.length === 0 &&
+    !run.caller.modelCheck &&
+    run.routing.lastOfPass &&
+    continuesEarlierResponse(protocol, pinBody) &&
+    continuationReferences(pinBody) !== undefined
+  ) {
+    const { targets } = resolveTranslationTargets(run, snapshot, canonical, protocol, now, parsed, pinBody, true);
+    if (targets !== null) {
+      return { kind: "response", response: refuse(run, laneContinuationTranslated(), "continuation") };
+    }
+  }
   const pin = laneMode
     ? await lanePin(run, key, parsed, records)
     : await pinContinuation({ locate: run.io.continuation, workspace: key.workspaceId, region: run.deps.region, timing: continuationStoreTiming(run, "pre"), earlierBuckets, protocol, body: pinBody, background: (work) => run.ctx.waitUntil(work) });
@@ -227,13 +323,21 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       if (!decrypted.ok) return { kind: "response", response: refuse(run, decrypted.error, "continuation") };
     }
   }
+  if (protocol === "open_ai_responses") {
+    const ownMedia = !parsed.whole || ownBodyHasMedia(canonical, parsed.value);
+    const inheritedMedia = pin.pinned !== null && pin.hasMedia !== false;
+    run.admitting.continuationInputHasMedia = ownMedia || inheritedMedia;
+  }
   if (laneMode && protocol === "open_ai_responses") run.zdr.laneZdrRequestBody = parsed.value;
 
   run.admitting.admission = "routes";
   const billed = () => {
     const t = run.facts.translation;
     if (t !== null) return billedInputOf(t.contract, t.body);
-    if (parsed.whole) return billedInputOf(canonical, parsed.value);
+    if (parsed.whole) {
+      if (run.admitting.continuationSizing?.kind === "zdr_expanded") return run.admitting.continuationSizing.billed;
+      return billedInputOf(canonical, parsed.value, pin.pinned !== null ? { previousResponseHasMedia: pin.hasMedia } : undefined);
+    }
     // A body not read whole (tier B, C) is billed at what the server reads of the whole body (`BilledInput::of`):
     // its cache breakpoints are read from the conversation's elements that may state one (parse.ts
     // `BreakpointScan`), which tell a ceiling or a hold what the whole conversation would; past what the scan
@@ -244,40 +348,24 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     const unread = marked === null ? { cacheWrite: protocol !== "gemini", cacheWrite1h: protocol === "anthropic_messages" } : {};
     return { ...read, ...unread, media: protocol !== "anthropic_messages" };
   };
+  // N1: when every live route for the model is excluded solely by per-route `accepted_clients` (and no
+  // translation target serves), return 400 `client_not_accepted` with no `Retry-After` rather than 503.
+  const noRouteError = (rules?: Parameters<typeof unrouted>[5]) =>
+    clientPolicyExcludedAll
+      ? new ApiError(400, CLIENT_NOT_ACCEPTED)
+      : unrouted(snapshot, canonical, protocol, now, !parsed.whole, rules, run.routing.preference);
   // A model check is served on its route's own protocol only: no translation is considered, and a route that cannot
   // carry it natively leaves it the answer for no route, as if no operator had opted in to any translation.
-  if (records.length === 0 && run.caller.modelCheck) return unserved(run, unrouted(snapshot, canonical, protocol, now, !parsed.whole), "routes");
+  if (records.length === 0 && run.caller.modelCheck) return unserved(run, noRouteError(), "routes");
   if (records.length === 0) {
     // Native routes always win, including their failures. A translation is considered only when none can carry
     // the request, and then only into the upstream protocols an operator opted in for this exact model and client
     // protocol, or, for a Responses request of a model some endpoint maps on Responses, those of the implied rule
     // (decision (b) of 2026-10-23, `translationTargets`): fallback on proof only, so a native route that rests, is
     // out of region or unpriced keeps its own answer (translate.ts).
-    const live = (upstream: Protocol) => snapshot.routes.some((r) => routeServes(r.expiresAt, now) && r.model === canonical.model && r.protocol === upstream && tierAdmitted(run.routing.preference, r));
-    // A snapshot without the mapped pairs says it by its routes, as `unrouted` reads it.
-    const responsesMapped =
-      snapshot.mapped !== undefined ? snapshot.mapped.some((m) => m.model === canonical.model && m.protocol === "open_ai_responses") : snapshot.routes.some((r) => r.model === canonical.model && r.protocol === "open_ai_responses");
-    // The confidential entry translates by its own rule (docs/design/lane-provider-routes.md section 10, translate.ts
-    // `entryRules`): onto endpoint routes alone, never a lane relay's, whose receipt promises the vendor got the
-    // client's bytes; its receipt names each translation (`request.translated`). No operator rule and no implied
-    // fallback there, and never for a verifiable preference: an endpoint route is not one. A request the entry
-    // forwarded to this gateway is not translated here either (`translationRules`): the entry translates for itself.
-    const viaEntry = !laneMode && viaEntryOf(run.request.headers) !== null;
-    let rules = laneMode && run.routing.preference.verifiable ? NO_TRANSLATION : translationRules(snapshot, laneMode, viaEntry);
-    // At the entry, a model with routes of its own on this API gets no targets from `entryRules`. When the capability
-    // filter alone left the request none (each of its unexpired routes here lacks what the request needs in its mode,
-    // as a Chat route proved for buffered answers only lacks a stream), its native set is empty after filtering and it
-    // is translated onto the model's endpoint routes of the other text APIs (`entryRulesWithout`). A native route that
-    // could carry it and was left out for another reason (its traffic limit, its relay's VM, the customer's filter)
-    // keeps its own answer. A body not read whole, which no translation takes, and a continuation of an earlier
-    // response, which no translation carries, keep the native answer too.
-    if (laneMode && !run.routing.preference.verifiable && parsed.whole && rules.upstreams(canonical.model, protocol) === undefined && !continuesEarlierResponse(protocol, pinBody)) {
-      const offered = (r: RouteRecord) => routeServes(r.expiresAt, now) && r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS && r.model === canonical.model && r.protocol === protocol && tierAdmitted(run.routing.preference, r);
-      if (snapshot.routes.some(offered) && !snapshot.routes.some((r) => offered(r) && capable(r, canonical, false))) rules = entryRulesWithout(snapshot, canonical.model, protocol);
-    }
-    const targets = translationTargets(rules, laneMode || viaEntry ? "off" : cfg.translationFallback, canonical.model, protocol, responsesMapped, live, laneMode ? "entry" : "operator");
+    const { rules, targets } = resolveTranslationTargets(run, snapshot, canonical, protocol, now, parsed, pinBody, laneMode);
     if (targets === null) {
-      return unserved(run, unrouted(snapshot, canonical, protocol, now, !parsed.whole, rules, run.routing.preference), "routes");
+      return unserved(run, noRouteError(rules), "routes");
     }
     // A translated request has nothing but Gray's software between the client and the provider's other API, which has
     // no earlier response to continue: refused, whatever the model (`lanePin` left it to this point).
@@ -287,7 +375,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     // answer it gets without a translation (decisions of 2026-10-23, the critic's finding): the rule never turns
     // that answer into a refusal of its size.
     if (!parsed.whole && targets.rule === "implied") {
-      return unserved(run, unrouted(snapshot, canonical, protocol, now, true, rules, run.routing.preference), "routes");
+      return unserved(run, noRouteError(rules), "routes");
     }
     // A translated body is made from the parse: only a body read whole can be translated
     // (docs/cloudflare-native.md section 3, tier A).
@@ -316,7 +404,17 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       rule: targets.rule,
       // At the entry an endpoint route alone (`entryRules`): a lane relay's route, a relay stack's or a peer's is never a target.
       routes: (upstream) =>
-        snapshot.routes.filter((r) => routeServes(r.expiresAt, now) && !releaseOutdated(r, now) && r.model === canonical.model && r.protocol === upstream && tierAdmitted(run.routing.preference, r) && (!laneMode || (r.auth !== "lane_relay" && laneRoutes(run, r)))),
+        snapshot.routes.filter(
+          (r) =>
+            routeServes(r.expiresAt, now) &&
+            !releaseOutdated(r, now) &&
+            r.availabilityDown !== true &&
+            r.model === canonical.model &&
+            r.protocol === upstream &&
+            tierAdmitted(run.routing.preference, r) &&
+            clientAdmitted(run.client.client, r.acceptedClients) &&
+            (!laneMode || (r.auth !== "lane_relay" && laneRoutes(run, r))),
+        ),
       judge: async (t, candidates) => {
         const able = candidates.filter((r) => capable(r, t.contract, false));
         if (able.length === 0) return { kind: "skip" };
@@ -378,7 +476,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         }
         return { kind: "serve", value };
       },
-      unrouted: () => unrouted(snapshot, canonical, protocol, now, false, rules, run.routing.preference),
+      unrouted: () => noRouteError(rules),
     });
     if (!selected.ok) return unserved(run, selected.error, "translation");
     const cap = admissionOutputCap(canonical.max_output_tokens, selected.translation.outputCap);
@@ -396,5 +494,37 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   if (records.length === 0) return unserved(run, new ApiError(503, "region_unavailable"), "region");
   run.routing.routeClass = routeClassOfRoutes(records);
   if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "routes") };
+  // Continuation hold sizing (Z24):
+  // (a) All-ZDR sealed continuations: expand once and measure PromptUnits + BilledInput directly on the expanded body.
+  // (b) General `previous_response_id`-only continuations (no `conversation`, `prompt`, or `item_reference`) with
+  //     known positive parent settled `parentTokens` on the SAME model as `canonical.model`: upper-bound input as
+  //     `parentTokens + ownInput` (+ extra/reserve/overhead). Missing/zero `parentTokens` or any model mismatch
+  //     (including an older bridge omitting `parentModel`) falls back to the full window bound.
+  if (protocol === "open_ai_responses" && parsed.whole && pin.pinned !== null) {
+    const zdrSizing = laneMode ? laneZdrSizingFor(run, parsed, canonical, records) : null;
+    if (zdrSizing !== null) {
+      run.admitting.continuationSizing = { kind: "zdr_expanded", ...zdrSizing };
+      run.admitting.continuationInputHasMedia = zdrSizing.billed.media || pin.hasMedia === true;
+    } else if (
+      typeof pin.parentTokens === "number" &&
+      Number.isSafeInteger(pin.parentTokens) &&
+      pin.parentTokens > 0 &&
+      typeof pin.parentModel === "string" &&
+      pin.parentModel.length > 0 &&
+      pin.parentModel === canonical.model
+    ) {
+      const withoutPrev = bodyWithoutPreviousResponseId(protocol, parsed.value);
+      if (withoutPrev !== null) {
+        const ownInputTokens = promptUnits(protocol, withoutPrev, canonical.model)?.bodyBound();
+        if (ownInputTokens !== undefined) {
+          run.admitting.continuationSizing = {
+            kind: "parent_bound",
+            parentTokens: BigInt(pin.parentTokens),
+            ownInputTokens,
+          };
+        }
+      }
+    }
+  }
   return admit(run, snapshot, key, parsed, body, canonical, candidates, { kind: "native", records }, billed, bodyRead);
 }

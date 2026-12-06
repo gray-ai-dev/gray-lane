@@ -53,14 +53,14 @@ export const RPC_SURFACES = {
     target: "AccountShardDO",
     kind: "object",
     callers: ["jobs", "credit-api", "console"],
-    calls: ["admit", "count", "settle", "release", "push", "recall", "spendNow", "claim", "arbitrate", "drain", "refill", "audit", "storedItems", "books"],
+    calls: ["admit", "count", "settle", "release", "push", "recall", "spendNow", "claim", "arbitrate", "drain", "refill", "audit", "storedItems", "books", "repairQuarantine", "markWrittenOff"],
   },
   accountRoot: {
     callee: "credit-api",
     target: "AccountDO",
     kind: "object",
     callers: ["jobs", "console", "credit-signer", "credit-api"],
-    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView"],
+    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "writeOffQuarantinedShard", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView"],
     // The tests' seams: the relayer stub of a lane, and the clock (an instance field, which RPC does not reach).
     hooks: ["relayer", "clock"],
   },
@@ -106,7 +106,15 @@ export const RPC_SURFACES = {
     target: "RoundDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint"],
+    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk"],
+  },
+  contentUpkeep: {
+    callee: "jobs",
+    target: "ContentUpkeepDO",
+    kind: "object",
+    callers: ["console", "jobs"],
+    calls: ["ensure", "orphanSweepStatus", "resumeOrphanSweep"],
+    hooks: ["run", "state"],
   },
   endpointRoot: {
     callee: "gateway",
@@ -160,12 +168,26 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // funding recorded) is done whole by the jobs' `grants` object: a gray-jobs of a release before `retryGrantMint`
   // throws, and the console answers 503 credit_unavailable and changes nothing.
   "round.retryGrantMint": "console/test/workerd/ops-actions.test.ts > a gray-jobs of a release before retryGrantMint: 503 credit_unavailable, the grant stays rejected",
+  // An operator's cancel of an unfunded credit grant (gray-console POST /api/v1/ops/ledger/grants/{id}/cancel) cancels
+  // or tombstones the grant in FunderDO via jobs' `grants` object before mutating PostgreSQL: a gray-jobs of a release
+  // before `cancelGrantFunding` throws, and the console answers 503 credit_unavailable and changes nothing.
+  "round.cancelGrantFunding": "console/test/workerd/ops-actions.test.ts > a gray-jobs of a release before cancelGrantFunding: 503 credit_unavailable, the grant stays funding",
   // An operator's read of a workspace's account root (gray-console GET /api/v1/ops/credit/roots/{workspace}): a
   // gray-credit-api of a release before `opsView` throws, and the console answers 503 credit_unavailable.
   "accountRoot.opsView": "console/test/workerd/ops-credit-roots.test.ts > a root of a release before opsView answers that it has no such method: 503 credit_unavailable",
   // A root whose storage started over asks every shard address for its books (docs/request-path-availability.md M12): one
   // of a release before `books` stays missing, and the operator's end of the rebuild is refused until it answers.
   "accountShard.books": "packages/account/test/workerd/storage-loss.test.ts > a shard of a release before books keeps the rebuild open",
+  // An operator's repair of a quarantined account shard (gray-console POST /api/v1/ops/credit/shards/{workspace}/{region}/{index}/repair):
+  // a gray-credit-api of a release before `repairQuarantine` throws, and the console answers 503 credit_unavailable.
+  "accountShard.repairQuarantine": "console/test/workerd/ops-credit-shards.test.ts > a shard of a release before repairQuarantine answers that it has no such method: 503 credit_unavailable",
+  // AccountRoot.writeOffQuarantinedShard persists a durable shard write-off tombstone via shard.markWrittenOff before
+  // mutating root state: a gray-credit-api shard of a release before `markWrittenOff` fails closed without touching
+  // AccountRoot, and the console answers 503 credit_unavailable.
+  "accountShard.markWrittenOff": "console/test/workerd/ops-credit-shards.test.ts > a shard of a release before markWrittenOff answers that it has no such method: 503 credit_unavailable",
+  // An operator's root-side write-off of an unrepairable quarantined shard (gray-console POST /api/v1/ops/credit/shards/{workspace}/{region}/{index}/write-off):
+  // a gray-credit-api of a release before `writeOffQuarantinedShard` throws, and the console answers 503 credit_unavailable.
+  "accountRoot.writeOffQuarantinedShard": "console/test/workerd/ops-credit-shards.test.ts > a root of a release before writeOffQuarantinedShard answers that it has no such method: 503 credit_unavailable",
   // An endpoint root whose storage started over asks ConfigDO to tell it its terms again (M12): a gray-jobs of a release
   // before `tellAgain` throws, and the root waits for the hourly re-send as before.
   "config.tellAgain": "gateway/test/workerd/endpoint.test.ts > a root whose storage started over waits for the hourly re-send when gray-jobs is of a release before tellAgain",
@@ -243,6 +265,21 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   "gatewayConfig.current": "gateway/test/workerd/entrypoint-isolation.test.ts > GatewayConfigEntrypoint missing current fails closed cleanly",
   "gatewayConfig.tellAgain": "gateway/test/workerd/endpoint.test.ts > a root whose storage started over waits for the hourly re-send when gray-jobs is of a release before tellAgain",
   "gatewayConfig.routeFailureSignal": "gateway/test/workerd/auto-reverify.test.ts > a gray-jobs of a release before routeFailureSignal: warns and keeps serving",
+  // ContentUpkeepDO orphan-sweep circuit breaker inspection and operator resume (console GET/POST
+  // /api/v1/ops/content/orphan-sweep[/resume]): an older gray-jobs lacks these methods and console answers
+  // 503 content_upkeep_unavailable; jobs' own cron kick catches missing ensure without affecting other kicks.
+  "contentUpkeep.ensure": "jobs/test/workerd/content.test.ts > scheduled cron kick isolates a missing ContentUpkeepDO ensure method",
+  "contentUpkeep.orphanSweepStatus": "console/test/workerd/ops-content-upkeep.test.ts > a gray-jobs of a release before orphanSweepStatus: 503 content_upkeep_unavailable",
+  "contentUpkeep.resumeOrphanSweep": "console/test/workerd/ops-content-upkeep.test.ts > a gray-jobs of a release before resumeOrphanSweep: 503 content_upkeep_unavailable, audit records unknown",
+  // Audited ops round resume and chain halt clear endpoints (H3): an older gray-jobs lacks these methods on
+  // RoundDO("chain") and the console fails closed with 503 credit_unavailable without changing ledger state.
+  "round.roundPreflight": "console/test/workerd/ops-ledger-unhalt.test.ts > a gray-jobs of a release before roundPreflight: 503 credit_unavailable",
+  "round.resumeHaltedRound": "console/test/workerd/ops-ledger-unhalt.test.ts > a gray-jobs of a release before resumeHaltedRound: 503 credit_unavailable, audit records refused",
+  "round.clearLedgerChainHalt": "console/test/workerd/ops-ledger-unhalt.test.ts > a gray-jobs of a release before clearLedgerChainHalt: 503 credit_unavailable, audit records refused",
+  "round.confirmIncompletePayoutChunk": "console/test/workerd/ops-ledger-unhalt.test.ts > a gray-jobs of a release before confirmIncompletePayoutChunk: 503 credit_unavailable, audit records refused",
+  // Paused card-order manual ops refund routes unsubmitted mint cancellation through jobs' `mints` object
+  // (`cancelPausedCardMint`, D-12): an older gray-jobs lacks the method and console fails closed with 503 credit_unavailable.
+  "round.cancelPausedCardMint": "console/test/workerd/card-orders.test.ts > a gray-jobs of a release before cancelPausedCardMint: 503 credit_unavailable, nothing written",
 };
 
 /** Each call taken off a list since the previous release's lists, as `<surface>.<call>`: why no release that runs calls it. */

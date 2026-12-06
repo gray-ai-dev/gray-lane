@@ -14,14 +14,16 @@ import {
   SseFrames,
   StreamObserver,
   carriesContent,
+  completeUsage,
   dropNullsInFrame,
   isTerminalEvent,
   keepAlive,
   streamSettlement,
 } from "@gray/protocol";
 import { CODES as TOOL_ID_CODES, ToolIdFailure } from "@gray/tool-ids";
-import type { ClientPresence, ClientStream } from "./client.ts";
+import { type ClientPresence, type ClientStream, type StreamTimers, platformTimers } from "./client.ts";
 import type { GateVerdict, StreamInspector } from "./gate.ts";
+import { classifySettlementResult, deliveryStageOf, settlementDeliveryAction } from "./inference/settlement-delivery.ts";
 import type { AnswerShare, Retained } from "./retained.ts";
 import type { AnswerSink } from "./sinks.ts";
 
@@ -76,7 +78,16 @@ import type { AnswerSink } from "./sinks.ts";
  * How the money of a finished answer went, as the request path reports it back. `blameless`: the
  * failure is Gray's own (its handles could not be stored), not the route's.
  */
-export type SettleOutcome = { readonly ok: true } | { readonly ok: false; readonly code: string; readonly reason: string; readonly why: string; readonly blameless?: boolean };
+export type SettleOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly reason: string;
+      readonly why: string;
+      readonly blameless?: boolean;
+      readonly billingUnavailable?: boolean;
+    };
 
 /** The tool-call id handles of a stream's answer (tool-ids.ts `StreamIds`). */
 export interface StreamIdHooks {
@@ -302,6 +313,8 @@ export interface StreamRelayInput {
   readonly deadline: number;
   readonly silenceMs: number;
   readonly clock: () => number;
+  /** Optional timers seam for deterministic deadline/silence/drain tests (defaults to `platformTimers`). */
+  readonly timers?: StreamTimers;
   readonly outputLimit: OutputLimit;
   readonly settle: (settlement: Settlement, usage: Usage, rawUsage: Json, streamReleased?: boolean) => Promise<SettleOutcome>;
   /**
@@ -429,6 +442,8 @@ type RelayEnd =
        * provider's failure, for the evidence of its mapping (traffic_evidence.rs `cut_by_deadline`).
        */
       readonly cutByDeadline?: boolean;
+      /** Set when settlement failed specifically because the account shard was unavailable. */
+      readonly billingUnavailable?: boolean;
     }
   /** The client left and the upstream did not end while the Worker could still read (`client_left_unread`), or a priming's client left: free. */
   | { readonly kind: "client_left"; readonly why: string; readonly received: number };
@@ -462,6 +477,7 @@ export class UpstreamReader {
   private pending: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
   private readonly presence: ClientPresence;
   private readonly clock: () => number;
+  private readonly timers: StreamTimers;
   /** Chunks read once and handed back (`requeue`): the next reads return them first, in order. */
   private queued: Uint8Array[] = [];
   private queuedLength = 0;
@@ -469,10 +485,11 @@ export class UpstreamReader {
   private endedAtMs: number | null = null;
   /** Who is told the stream's end (`onEnd`), each once: when it was told, or will be. */
   private readonly endListeners = new Set<(atMs: number) => void>();
-  constructor(body: ReadableStream<Uint8Array>, presence: ClientPresence, clock: () => number) {
+  constructor(body: ReadableStream<Uint8Array>, presence: ClientPresence, clock: () => number, timers: StreamTimers = platformTimers) {
     this.reader = body.getReader();
     this.presence = presence;
     this.clock = clock;
+    this.timers = timers;
   }
 
   /**
@@ -532,7 +549,7 @@ export class UpstreamReader {
       const bound = window === null ? deadline : Math.min(deadline, window);
       const until = Math.min(bound, now + silenceMs);
       this.pending ??= this.reader.read();
-      let timer: ReturnType<typeof setTimeout> | null = null;
+      let timer: unknown = null;
       let unsubscribe: () => void = () => {};
       try {
         const result = await Promise.race([
@@ -540,7 +557,7 @@ export class UpstreamReader {
             (r) => ({ kind: "read" as const, r }),
             () => ({ kind: "broken" as const }),
           ),
-          new Promise<{ kind: "timer" }>((resolve) => (timer = setTimeout(() => resolve({ kind: "timer" }), Math.max(0, until - now)))),
+          new Promise<{ kind: "timer" }>((resolve) => (timer = this.timers.setTimeout(() => resolve({ kind: "timer" }), Math.max(0, until - now)))),
           new Promise<{ kind: "left" }>((resolve) => {
             if (watchClient && window === null) unsubscribe = this.presence.onLeave(() => resolve({ kind: "left" }));
           }),
@@ -557,19 +574,22 @@ export class UpstreamReader {
         this.pending = null;
         if (result.kind === "broken") return { kind: "broken" };
         if (result.r.done) {
-          if (this.endedAtMs === null) {
-            const at = this.clock();
-            this.endedAtMs = at;
-            for (const listener of this.endListeners) listener(at);
-          }
+          this.markEnded(this.clock());
           return { kind: "eof" };
         }
         return { kind: "chunk", bytes: result.r.value };
       } finally {
-        clearTimeout(timer);
+        if (timer !== null) this.timers.clearTimeout(timer);
         unsubscribe();
       }
     }
+  }
+
+  /** Records the stream's end when a complete terminal event ends a slow-EOF relay. */
+  markEnded(atMs: number): void {
+    if (this.endedAtMs !== null) return;
+    this.endedAtMs = atMs;
+    for (const listener of this.endListeners) listener(atMs);
   }
 
   cancel(): void {
@@ -600,7 +620,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   const decoder = new ProtocolStreamDecoder(protocol);
   const observer = new StreamObserver(protocol);
   const frames = new SseFrames();
-  const upstream = input.primed?.upstream ?? new UpstreamReader(input.body, presence, clock);
+  const upstream = input.primed?.upstream ?? new UpstreamReader(input.body, presence, clock, input.timers);
   // The attempt's end for its measure and its record, before the tail, the charge and the held frames: told at once for
   // a stream its priming read to its end, so neither a slow client's writes since nor an early end of this relay is in it.
   if (input.onUpstreamEnd !== undefined) upstream.onEnd(input.onUpstreamEnd);
@@ -837,6 +857,23 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     }
     // The reader told the upstream's end as it read it (`onUpstreamEnd`).
     if (next.kind === "eof") break;
+    // P1-050: Once the formal terminal event and complete billable usage have already been observed
+    // (with no partial frame buffered), a slow-EOF relay that fails to close TCP before the drain
+    // window, client disconnect, silence bound, or deadline has already delivered the complete answer.
+    // Treat it as normal EOF so the delivered answer settles accurately instead of failing for $0.
+    // Normal streaming paths and TTFB are untouched; streams without a formal terminal marker
+    // (for example OpenAI Chat without [DONE]) still fail as interrupted/incomplete.
+    const terminalComplete =
+      (decoder.isTerminal() || protocol === "gemini") &&
+      terminal &&
+      observer.finalUsageSeen &&
+      completeUsage(protocol, decoder.rawUsage()) &&
+      frames.length === 0;
+    if (terminalComplete && (next.kind === "deadline" || next.kind === "silence")) {
+      upstream.markEnded(lastByteAt);
+      upstream.cancel();
+      break;
+    }
     // The client left and the upstream did not end while the Worker could still read it.
     if (next.kind === "left") return left("client_left_unread");
     // The silence limit, the request deadline or a broken connection before the end.
@@ -932,6 +969,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   observer.observe(events);
   // Nothing held goes out while it holds a replaced id at a site the rewriting does not know.
   if (ids?.releasesAll(held) === true) return idFailure(new ToolIdFailure(TOOL_ID_CODES.rewriteIncomplete, "the held frames still held a replaced tool-call id"), false);
+  const deliveryStage = deliveryStageOf(true, released ? client.written : 0);
   let settled: SettleOutcome;
   if (refusedFor !== undefined && input.settleRefused !== undefined) {
     settled = await input.settleRefused(refusedFor);
@@ -940,9 +978,21 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     // (`finalUsageMissingReason`, `missingUsageReason`): delivered free, or refused under GRAY_USAGE_MISSING
     // refuse, by the settlement (inference.ts `settle`).
     const settlement: Settlement = streamSettlement(protocol, observer, decoder.usage(), rawUsage, input.outputLimit);
-    settled = await input.settle(settlement, decoder.usage(), rawUsage, released && client.written > 0);
+    settled = await input.settle(settlement, decoder.usage(), rawUsage, deliveryStage === "bytes_released");
   }
-  if (!settled.ok) return fail(settled.code, settled.reason, settled.why, settled.code === "billing_finalize_failed" || settled.blameless === true ? null : "invalid_response", false);
+  if (!settled.ok) {
+    const delivery = settlementDeliveryAction("sse_stream", deliveryStage, classifySettlementResult(settled));
+    return {
+      ...(fail(
+        settled.code,
+        settled.reason,
+        settled.why,
+        delivery.supplierFault ? "invalid_response" : null,
+        false,
+      ) as Extract<RelayEnd, { kind: "failed" }>),
+      ...(settled.billingUnavailable === true ? { billingUnavailable: true } : {}),
+    };
+  }
   // The upstream's work is done and paid for: its permit goes back now, not once a slow client has
   // read the held frames.
   input.upstreamDone();
@@ -1114,6 +1164,8 @@ export interface PrimeInput {
   readonly firstBytesBy?: number;
   readonly silenceMs: number;
   readonly clock: () => number;
+  /** Optional timers seam for deterministic deadline/silence tests (defaults to `platformTimers`). */
+  readonly timers?: StreamTimers;
   /** Where priming reports what it holds (the frames read before the commit). */
   readonly retained?: Retained;
   /**
@@ -1150,7 +1202,7 @@ export interface PrimeInput {
  */
 export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   const { protocol, inspector, clock } = input;
-  const upstream = input.response.body === null ? null : new UpstreamReader(input.response.body, input.presence, clock);
+  const upstream = input.response.body === null ? null : new UpstreamReader(input.response.body, input.presence, clock, input.timers);
   if (input.onUpstreamEnd !== undefined) upstream?.onEnd(input.onUpstreamEnd);
   const limit = input.answerLimit;
   // ANSWER_HELD_MAX_BYTES; tests that prime one stream alone may leave it out (only the answer limit then).

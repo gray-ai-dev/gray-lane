@@ -20,8 +20,15 @@ import { verifyPolicyBundle, type BundleRefusalCode, type PolicyClaim, type Rela
 import type { PolicyLimitOverrides } from "./limits.ts";
 import { preparePolicy, type PreparedPolicy, type PrepareRefusalCode } from "./sandbox.ts";
 
+/** Persisted policy-floor error codes propagated fail-closed from vault-disk (`policy.v1.seen`). */
+export type PolicyFloorRefusalCode =
+  | "policy_floor_invalid"
+  | "policy_floor_read_failed"
+  | "policy_floor_write_failed"
+  | "policy_floor_unavailable";
+
 /** Why the store refused a bundle. */
-export type StoreRefusalCode = PrepareRefusalCode | BundleRefusalCode | "version_rollback" | "version_replay";
+export type StoreRefusalCode = PrepareRefusalCode | BundleRefusalCode | "version_rollback" | "version_replay" | PolicyFloorRefusalCode;
 
 /** What the store knows about a relay's policy besides the policy itself. */
 export interface PolicyRecord {
@@ -43,8 +50,25 @@ export interface PolicyStoreOptions {
   readonly maxSkewSeconds?: bigint;
   /** TEE-06: bounded per-boot `relayId -> lastAcceptedVersion` tombstone table size. */
   readonly maxHighWaterEntries?: number;
-  /** TEE-06: optional initial per-relay version floor carried across relay store recreation. */
+  /** TEE-06: optional initial per-relay version floor carried across relay store recreation (rejects <=). */
   readonly initialHighWater?: ReadonlyMap<string, bigint>;
+  /**
+   * D-10: optional cross-restart persisted minimum policy version floor per relay.
+   * Rejects `version < floor` as `version_rollback`, while allowing `version === floor` once on a fresh boot
+   * (so a static policy bundle can re-install after restart; in-boot `records` / `highWater` then enforce strict `>`).
+   */
+  readonly persistedMinVersion?: ReadonlyMap<string, bigint>;
+  /**
+   * D-10: optional async reader invoked AFTER signature verification and freshness checks, and BEFORE
+   * checking the version floor. Keeps unsigned/forged bundles from acting as an oracle over persisted floor state
+   * and preserves exact disk failure codes (`policy_floor_invalid` vs `policy_floor_read_failed`).
+   */
+  readonly readPersistedFloor?: (relayId: string) => Promise<{ readonly ok: true; readonly floor: bigint } | Refusal<PolicyFloorRefusalCode>>;
+  /**
+   * D-10: optional persistence hook invoked after signature verification, version checks, and WASM preparation,
+   * and BEFORE mutating in-memory `records`/`highWater`. Must return `{ ok: true }` or a fail-closed refusal.
+   */
+  readonly beforeCommit?: (relayId: string, version: bigint) => Promise<{ readonly ok: true } | Refusal<"version_rollback" | PolicyFloorRefusalCode>>;
 }
 
 export const DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES = 10_000;
@@ -71,7 +95,26 @@ export interface PolicyStore {
 export function createPolicyStore(options: PolicyStoreOptions = {}): PolicyStore {
   const records = new Map<string, PolicyRecord>();
   const highWater = new Map<string, bigint>(options.initialHighWater);
+  const persistedMin = new Map<string, bigint>(options.persistedMinVersion);
   const maxHighWaterEntries = options.maxHighWaterEntries ?? DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES;
+
+  function checkVersionFloor(relayId: string, version: bigint): Refusal<"version_rollback" | "version_replay"> | null {
+    const previous = records.get(relayId);
+    const inBootFloor = previous !== undefined ? previous.policy.version : highWater.get(relayId);
+    if (inBootFloor !== undefined) {
+      if (version < inBootFloor) {
+        return refusal("version_rollback", "the bundle's version is below the policy this relay already has");
+      }
+      if (version === inBootFloor) {
+        return refusal("version_replay", "the bundle's version is the policy this relay already has");
+      }
+    }
+    const persistedFloor = persistedMin.get(relayId);
+    if (persistedFloor !== undefined && version < persistedFloor) {
+      return refusal("version_rollback", "the bundle's version is below the persisted minimum policy version");
+    }
+    return null;
+  }
 
   function recordHighWater(relayId: string, version: bigint): void {
     const prev = highWater.get(relayId);
@@ -103,16 +146,16 @@ export function createPolicyStore(options: PolicyStoreOptions = {}): PolicyStore
         ...(options.maxSkewSeconds === undefined ? {} : { maxSkewSeconds: options.maxSkewSeconds }),
       });
       if (!verified.ok) return verified;
-      const previous = records.get(bundle.relayId);
-      const floor = previous !== undefined ? previous.policy.version : highWater.get(bundle.relayId);
-      if (floor !== undefined) {
-        if (bundle.version < floor) {
-          return refusal("version_rollback", "the bundle's version is below the policy this relay already has");
-        }
-        if (bundle.version === floor) {
-          return refusal("version_replay", "the bundle's version is the policy this relay already has");
+      if (options.readPersistedFloor !== undefined) {
+        const persistedRead = await options.readPersistedFloor(bundle.relayId);
+        if (!persistedRead.ok) return persistedRead;
+        const prevPersisted = persistedMin.get(bundle.relayId);
+        if (prevPersisted === undefined || persistedRead.floor > prevPersisted) {
+          persistedMin.set(bundle.relayId, persistedRead.floor);
         }
       }
+      const versionRefusal = checkVersionFloor(bundle.relayId, bundle.version);
+      if (versionRefusal !== null) return versionRefusal;
       const prepared = preparePolicy(
         {
           relayId: bundle.relayId,
@@ -127,9 +170,19 @@ export function createPolicyStore(options: PolicyStoreOptions = {}): PolicyStore
         },
       );
       if (!prepared.ok) return prepared;
+      if (options.beforeCommit !== undefined) {
+        const persisted = await options.beforeCommit(bundle.relayId, bundle.version);
+        if (!persisted.ok) return persisted;
+        // Post-await guard re-check against concurrent accepts on the same store.
+        const postAwaitRefusal = checkVersionFloor(bundle.relayId, bundle.version);
+        if (postAwaitRefusal !== null) return postAwaitRefusal;
+      }
+      const previous = records.get(bundle.relayId);
       const record: PolicyRecord = { policy: prepared.policy, claim: verified.claim };
       records.set(bundle.relayId, record);
       recordHighWater(bundle.relayId, bundle.version);
+      const prevPersisted = persistedMin.get(bundle.relayId);
+      if (prevPersisted === undefined || bundle.version > prevPersisted) persistedMin.set(bundle.relayId, bundle.version);
       return { ok: true, record, previous: previous === undefined ? null : previous.policy.version };
     },
     get(relayId) {

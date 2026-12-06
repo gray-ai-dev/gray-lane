@@ -32,6 +32,14 @@ export const CONTINUATION_AAD_DOMAIN = "gray-responses-zdr-v1";
 /** Wire prefix for AES-256-GCM sealed continuation tokens. */
 export const SEALED_STATE_PREFIX = "v1.";
 
+/**
+ * Current inner JSON payload version written by Z24+ entries (`v: 2`, carrying mandatory `expiresAtMs`).
+ * Older Z23 replicas validate `v === 1` only and cleanly reject `v: 2` as `null` instead of stripping
+ * `expiresAtMs` and sliding the 2-hour window during a mixed-version rollout. Z24+ decoders still accept
+ * legacy `v: 1` payloads for graceful in-flight migration.
+ */
+export const SEALED_PAYLOAD_VERSION = 2 as const;
+
 /** Maximum plaintext JSON byte length accepted for sealing (512 KiB); larger payloads skip sealing gracefully. */
 export const MAX_SEALED_PLAINTEXT_BYTES = 512 * 1024;
 
@@ -69,19 +77,23 @@ export interface ContinuationSealScope {
 
 /** Sealed per-response continuation state for `previous_response_id` chaining. */
 export interface SealedResponseState {
-  readonly v: 1;
+  readonly v: 1 | 2;
   readonly kind: "response";
   readonly items: readonly Json[];
   readonly instructions?: string;
   readonly affinityId: string;
+  /** Fixed Unix-millisecond deadline inherited from the first turn in the chain (mandatory for v2, optional on legacy v1). */
+  readonly expiresAtMs?: number;
 }
 
 /** Sealed per-item continuation state for `input[].type = "item_reference"` resolution. */
 export interface SealedItemState {
-  readonly v: 1;
+  readonly v: 1 | 2;
   readonly kind: "item";
   readonly item: JsonObject;
   readonly affinityId: string;
+  /** Fixed Unix-millisecond deadline inherited from the first turn in the chain (mandatory for v2, optional on legacy v1). */
+  readonly expiresAtMs?: number;
 }
 
 export type SealedContinuationState = SealedResponseState | SealedItemState;
@@ -159,6 +171,9 @@ export async function sealContinuationState(
 ): Promise<string | null> {
   if (key.length !== 32) return null;
   if (payload.kind !== scope.kind) return null;
+  if (payload.v === 2 && (typeof payload.expiresAtMs !== "number" || !Number.isSafeInteger(payload.expiresAtMs) || payload.expiresAtMs < 0)) {
+    return null;
+  }
   let plaintext: Uint8Array;
   try {
     plaintext = encoder.encode(toJsonString(payload as unknown as Json));
@@ -214,29 +229,58 @@ export async function openContinuationState(
 
 function validateSealedPayload(value: Json, expectedKind: ReferenceKind): SealedContinuationState | null {
   if (!isObject(value)) return null;
-  const version = get(value, "v");
-  if (version !== 1n && version !== 1) return null;
+  const rawVersion = get(value, "v");
+  let v: 1 | 2;
+  if (rawVersion === 1n || rawVersion === 1) {
+    v = 1;
+  } else if (rawVersion === 2n || rawVersion === 2) {
+    v = 2;
+  } else {
+    return null;
+  }
   const kind = get(value, "kind");
   if (kind !== expectedKind) return null;
   const affinityId = get(value, "affinityId");
   if (typeof affinityId !== "string" || affinityId.length === 0 || affinityId.length > 256) return null;
+  const rawExpiresAt = get(value, "expiresAtMs");
+  let expiresAtMs: number | undefined;
+  if (rawExpiresAt !== undefined) {
+    if (typeof rawExpiresAt === "bigint") {
+      if (rawExpiresAt < 0n || rawExpiresAt > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+      expiresAtMs = Number(rawExpiresAt);
+    } else if (typeof rawExpiresAt === "number") {
+      if (!Number.isSafeInteger(rawExpiresAt) || rawExpiresAt < 0) return null;
+      expiresAtMs = rawExpiresAt;
+    } else {
+      return null;
+    }
+  } else if (v === 2) {
+    return null;
+  }
   if (kind === "response") {
     const items = get(value, "items");
     if (!Array.isArray(items)) return null;
     const instructions = get(value, "instructions");
     if (instructions !== undefined && typeof instructions !== "string") return null;
     return {
-      v: 1,
+      v,
       kind: "response",
       items,
       ...(instructions === undefined ? {} : { instructions }),
       affinityId,
+      ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
     };
   }
   if (kind === "item") {
     const item = get(value, "item");
     if (!isObject(item)) return null;
-    return { v: 1, kind: "item", item, affinityId };
+    return {
+      v,
+      kind: "item",
+      item,
+      affinityId,
+      ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+    };
   }
   return null;
 }
@@ -252,6 +296,8 @@ export interface CapturedResponsesReply {
   readonly output: readonly JsonObject[];
   readonly outputIds: readonly string[];
   readonly overflow: boolean;
+  /** Whether the stream reported an output array or at least one completed output item (false when omitted or overflowed). */
+  readonly outputObserved?: boolean;
 }
 
 function validReferenceId(value: Json | undefined): string | null {
@@ -424,6 +470,7 @@ export class ResponsesStateTap {
       output,
       outputIds: [...this.#outputIds],
       overflow: this.#overflow,
+      outputObserved: !this.#overflow && (this.#completedOutput !== null || this.#itemsByIndex.size > 0),
     };
   }
 
@@ -674,6 +721,8 @@ export interface ExpandZeroRetentionResult {
   readonly includeEncryptedReasoningAdded: boolean;
   readonly expandedBodySha256: string;
   readonly inheritedAffinityId: string | null;
+  /** Earliest fixed expiry timestamp across expanded parent/item sealed states, or null if starting a fresh chain. */
+  readonly inheritedExpiresAtMs: number | null;
   readonly replayedEncryptedReasoning: boolean;
 }
 
@@ -693,7 +742,12 @@ export function expandZeroRetentionContinuation(input: ExpandZeroRetentionInput)
   let itemReferencesExpanded = 0;
   let includeEncryptedReasoningAdded = false;
   let inheritedAffinityId: string | null = null;
+  let inheritedExpiresAtMs: number | null = null;
   let replayedEncryptedReasoning = false;
+  const inheritExpiry = (deadline: number | undefined): void => {
+    if (deadline === undefined) return;
+    inheritedExpiresAtMs = inheritedExpiresAtMs === null ? deadline : Math.min(inheritedExpiresAtMs, deadline);
+  };
 
   const currentItems = normalizeResponsesInput(expanded);
   const assembledInput: Json[] = [];
@@ -722,6 +776,7 @@ export function expandZeroRetentionContinuation(input: ExpandZeroRetentionInput)
   if (sealedParent !== undefined) {
     previousResponseIdExpanded = true;
     inheritedAffinityId = sealedParent.affinityId;
+    inheritExpiry(sealedParent.expiresAtMs);
     for (const parentItem of sealedParent.items) {
       const sanitized = sanitizeReplayedItem(parentItem, stripEncrypted);
       if (sanitized.replayedEncrypted) replayedEncryptedReasoning = true;
@@ -751,6 +806,7 @@ export function expandZeroRetentionContinuation(input: ExpandZeroRetentionInput)
           throw new ExpandedBodyTooLargeError(maxBytes ?? 0);
         }
         inheritedAffinityId ??= sealedItem.affinityId;
+        inheritExpiry(sealedItem.expiresAtMs);
         const cachedSize = maxBytes !== undefined ? sealedItemByteSizes.get(refId as string) : undefined;
         if (maxBytes !== undefined && cachedSize !== undefined && runningBytes + cachedSize + 1 > maxBytes) {
           throw new ExpandedBodyTooLargeError(maxBytes);
@@ -804,6 +860,7 @@ export function expandZeroRetentionContinuation(input: ExpandZeroRetentionInput)
     includeEncryptedReasoningAdded,
     expandedBodySha256: bodyHashOf(expandedBytes),
     inheritedAffinityId,
+    inheritedExpiresAtMs,
     replayedEncryptedReasoning,
   };
 }

@@ -1,5 +1,5 @@
 import type { Region, ShardAddress, ShardLocator, ShardRpc } from "@gray/account";
-import { isLocationHint } from "@gray/config";
+import { isLocationHint } from "@gray/config/gateway";
 import { ApiError } from "@gray/errors";
 import type { GatewayEnv } from "./env.ts";
 import type { KeyRevocationCheck } from "./key-lookup.ts";

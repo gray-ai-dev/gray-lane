@@ -19,7 +19,7 @@ import (
 	"net/textproto"
 	"strings"
 
-	"github.com/megaeth-labs/gray/deploy/tee/egress/third_party/stdhttp2/internal/httpcommon"
+	"github.com/gray-ai-dev/gray-lane/deploy/tee/egress/third_party/stdhttp2/internal/httpcommon"
 	"golang.org/x/net/http2/hpack"
 )
 

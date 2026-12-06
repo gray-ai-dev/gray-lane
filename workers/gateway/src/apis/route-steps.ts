@@ -9,7 +9,7 @@ import { DEFAULT_ROUTING_POLICY } from "@gray/routing";
 import { blockGates as accountBlockGates } from "../account-blocks.ts";
 import { Dispatcher, type BlockGates, type PassFacts } from "../dispatcher.ts";
 import { acquirePermit, settledWithin, type ShardChoice } from "../endpoints.ts";
-import { keyRateRefusal } from "../key-rate.ts";
+import { admissionUnavailable, keyRateRefusal } from "../key-rate.ts";
 import { preferenceRefusedFacts, routingFactsOf as routingFactsOfRoutes, type RoutingFacts } from "../request-routing.ts";
 import { fileRest, rankKey, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { rankKeyOf, feedAvailable, type Route, type UtilityRoutes } from "../routes.ts";
@@ -74,8 +74,10 @@ export function admitRefusal(run: ApiRunCore, result: AdmitRefusal, m: bigint): 
     case "duplicate":
     case "conflict":
       return new ApiError(409, "request_already_admitted");
+    case "unavailable":
+      return admissionUnavailable(result.quarantined === true);
     default:
-      return new ApiError(503, "billing_admission_unavailable").withRetryAfter(1n);
+      return admissionUnavailable();
   }
 }
 

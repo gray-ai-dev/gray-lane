@@ -302,9 +302,9 @@ export function inspectNativeStream(protocol: Protocol, raw: Json, buffered: boo
         // No call.
       } else if (kind === "response.metadata" || kind === "codex.response.metadata") {
         // What the ChatGPT backend adds to a Responses stream, and relays that serve the Responses
-        // API from it pass on: yylx sent a `response.metadata` holding
-        // `openai_chatgpt_moderation_metadata` just before `response.completed` on every
-        // gpt-6.1-sol stream (2026-10-16). OpenAI's own Codex client reads both kinds for their
+        // API from it pass on: some relays send a `response.metadata` holding
+        // `openai_chatgpt_moderation_metadata` just before `response.completed` on Responses
+        // streams. OpenAI's own Codex client reads both kinds for their
         // `metadata` and `headers` only, never as output (openai/codex
         // codex-rs/codex-api/src/sse/responses.rs at 16e578dd), so no client runs what they carry.
       } else if (kind === "response.function_call_arguments.delta" || kind === "response.function_call_arguments.done") {
@@ -353,8 +353,8 @@ export function inspectNativeStream(protocol: Protocol, raw: Json, buffered: boo
         }
       }
       // A field set to null is unset, as Google's JSON mapping reads it (@gray/protocol
-      // `geminiField`): yylx ends some streams with a chunk of `"candidates": null` and the final
-      // usage (2026-10-17).
+      // `geminiField`): some Gemini relays end streams with a chunk of `"candidates": null` and the
+      // final usage.
       const set = (key: string) => present(get(raw, key));
       if (set("candidates") || set("promptFeedback")) {
         calls.push(...responseCalls(protocol, raw));

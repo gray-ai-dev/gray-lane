@@ -15,7 +15,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-MODPATH=github.com/megaeth-labs/gray/deploy/tee/egress/third_party/stdhttp2
+MODPATH=github.com/gray-ai-dev/gray-lane/deploy/tee/egress/third_party/stdhttp2
 
 HTTP2_FILES=(
 	api.go

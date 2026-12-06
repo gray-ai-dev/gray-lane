@@ -106,10 +106,10 @@ export function renewedInVmNow(report: Pick<StackReportAccount, "sealed" | "logi
  * `renewalOverdue` for a credential the source renews. For one the relay renews in the VM (`renewedInVmNow`), only once
  * it ended `RENEWED_IN_VM_GRACE_MS` ago: egress keeps each refreshed token with the first seal's version, so the length
  * `renewalOverdue` measures from the seal grows with every refresh, a quarter of it outlasts a whole token, and such an
- * account read "expiring" most of the time, with an "Accounts that need attention" alert every few hours (Roteo, kit
- * 1.9.0). A refresh moves the token's end later, so the account reads as ended only when its token ended and no report
- * since named a later one. `rememberedVersion` keeps the rule on a new boot whose report has no `login` yet (Roteo,
- * 2026-11-25: an account read "ends soon" from a release move until its next refresh, six hours ahead). Routing reads
+ * account read "expiring" most of the time, with an "Accounts that need attention" alert every few hours (observed in
+ * kit 1.9.0). A refresh moves the token's end later, so the account reads as ended only when its token ended and no report
+ * since named a later one. `rememberedVersion` keeps the rule on a new boot whose report has no `login` yet (preventing
+ * an account from reading "ends soon" after a release move until its next refresh hours later). Routing reads
  * none of this: the state is the panel's, the alerts' and the setup status's.
  */
 export function credentialEndingMs(report: Pick<StackReportAccount, "sealed" | "login">, nowMs: number, rememberedVersion: number | null = null): number | null {

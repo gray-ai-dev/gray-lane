@@ -22,6 +22,7 @@ import {
   type Tool,
   type Turn,
   emptyRequest,
+  flattenNamespacedTool,
   normalizedEffort,
 } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES as code } from "./refusal.ts";
@@ -125,8 +126,107 @@ function detail(v: Json | undefined, req: Request): void {
   if (d !== undefined && d !== "auto") req.dropped.add("image_detail");
 }
 
+export interface DecodeOptions {
+  /**
+   * Accept top-level `client_metadata` on Responses requests (`gray-lane-translation-v3` and later).
+   * `false` keeps `gray-lane-translation-v2` frozen so it continues to refuse `client_metadata`.
+   */
+  readonly acceptClientMetadata?: boolean;
+  /**
+   * Accept Gemini `contents[]` turns whose `role` is `"model"` when every part is a
+   * `functionResponse` (`gray-lane-translation-v4`, live). `false` keeps `gray-lane-translation-v2`
+   * and `gray-lane-translation-v3` frozen so they continue to refuse `functionResponse` under `"model"`.
+   */
+  readonly acceptGeminiModelFunctionResponse?: boolean;
+  /**
+   * Accept OpenAI Responses `namespace` tool groups, `defer_loading: false`, `function_call` /
+   * `tool_choice` `namespace` fields, and offline `web_search` (`external_web_access: false`,
+   * dropped as `web_search`) (`gray-lane-translation-v4`, live). `false` keeps `v2` and `v3` frozen.
+   */
+  readonly acceptResponsesCodexTools?: boolean;
+}
+
+const RESPONSES_WEB_SEARCH_KEYS: readonly string[] = [
+  "type",
+  "external_web_access",
+  "filters",
+  "search_context_size",
+  "user_location",
+];
+
+function isOfflineResponsesWebSearch(t: JsonObject): boolean {
+  return get(t, "type") === "web_search" && get(t, "external_web_access") === false;
+}
+
+/**
+ * Whether an OpenAI Responses client request body uses `gray-lane-translation-v4` features
+ * (`namespace` tool groups, offline `web_search` with `external_web_access: false`, function
+ * `defer_loading: false`, or `namespace` on `tool_choice` / `input[].function_call`).
+ */
+export function hasResponsesV4Features(body: Json): boolean {
+  if (!isObject(body)) return false;
+  const tools = get(body, "tools");
+  if (isArray(tools)) {
+    for (const item of tools) {
+      if (!isObject(item)) continue;
+      const typ = get(item, "type");
+      if (typ === "namespace") return true;
+      if (isOfflineResponsesWebSearch(item)) return true;
+      if (typ === "function" && get(item, "defer_loading") === false) return true;
+    }
+  }
+  const choice = get(body, "tool_choice");
+  if (isObject(choice) && get(choice, "type") === "function" && present(get(choice, "namespace")) !== undefined) {
+    return true;
+  }
+  const input = get(body, "input");
+  if (isArray(input)) {
+    for (const item of input) {
+      if (isObject(item) && get(item, "type") === "function_call" && present(get(item, "namespace")) !== undefined) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a Gemini `contents[]` item's `parts` array is non-empty and holds exclusively
+ * `functionResponse` (or snake_case `function_response`) parts with no other part fields.
+ */
+function isGeminiFunctionResponseOnlyParts(rawParts: readonly Json[]): boolean {
+  if (rawParts.length === 0) return false;
+  for (const partValue of rawParts) {
+    if (!isObject(partValue)) return false;
+    let sawFunctionResponse = false;
+    for (const [k] of members(partValue)) {
+      if (camel(k) === "functionResponse") sawFunctionResponse = true;
+      else return false;
+    }
+    if (!sawFunctionResponse) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a Gemini client request body carries at least one `role: "model"` content whose parts are
+ * exclusively `functionResponse` (requiring `gray-lane-translation-v4`).
+ */
+export function hasGeminiModelFunctionResponse(body: Json): boolean {
+  if (!isObject(body)) return false;
+  const contents = get(body, "contents");
+  if (!isArray(contents)) return false;
+  for (const entry of contents) {
+    if (!isObject(entry)) continue;
+    if (get(entry, "role") !== "model") continue;
+    const parts = get(entry, "parts");
+    if (isArray(parts) && isGeminiFunctionResponseOnlyParts(parts)) return true;
+  }
+  return false;
+}
+
 /** `request`: decodes a client request of `protocol` into the IR, or throws a Refusal. */
-export function decodeRequest(protocol: Protocol, body: Json, pathModel: string | undefined): Request {
+export function decodeRequest(protocol: Protocol, body: Json, pathModel: string | undefined, options?: DecodeOptions): Request {
   const o = obj(body, "body");
   let model: string;
   const m = present(get(o, "model"));
@@ -143,13 +243,13 @@ export function decodeRequest(protocol: Protocol, body: Json, pathModel: string 
       chat(o, req);
       break;
     case "open_ai_responses":
-      responses(o, req);
+      responses(o, req, options?.acceptClientMetadata ?? true, options?.acceptResponsesCodexTools ?? true);
       break;
     case "anthropic_messages":
       anthropic(o, req);
       break;
     case "gemini":
-      gemini(o, req);
+      gemini(o, req, options?.acceptGeminiModelFunctionResponse ?? true);
       break;
     default:
       throw feature("protocol");
@@ -520,7 +620,18 @@ const RESPONSES_BUILTIN_ITEMS: readonly string[] = [
   "custom_tool_call_output",
 ];
 
-function responses(o: JsonObject, req: Request): void {
+function responsesFunctionTool(t: JsonObject, param: string, acceptDeferLoadingFalse: boolean): Tool {
+  const f: JsonObject = {};
+  for (const key of Object.keys(t)) {
+    if (key === "type") continue;
+    // `defer_loading: false` is a no-op default; `defer_loading: true` stays refused as unsupported feature.
+    if (acceptDeferLoadingFalse && key === "defer_loading" && t[key] === false) continue;
+    setMember(f, key, t[key] as Json);
+  }
+  return functionTool(f, param);
+}
+
+function responses(o: JsonObject, req: Request, acceptClientMetadata: boolean, acceptCodexTools: boolean): void {
   for (const [k, value] of members(o)) {
     const v = present(value);
     switch (k) {
@@ -530,6 +641,9 @@ function responses(o: JsonObject, req: Request): void {
       case "metadata":
       case "user":
       case "safety_identifier":
+        break;
+      case "client_metadata":
+        if (v !== undefined && !acceptClientMetadata) throw feature(k);
         break;
       case "stream":
         req.stream = boolean(v, k) ?? false;
@@ -551,13 +665,46 @@ function responses(o: JsonObject, req: Request): void {
         break;
       case "tools":
         if (v !== undefined) {
+          const seenToolNames = new Set<string>();
           arr(v, k).forEach((item, i) => {
             const param = `tools[${i}]`;
             const t = obj(item, param);
-            if (get(t, "type") !== "function") throw new Refusal(code.BUILTIN_TOOL, param);
-            const f: JsonObject = {};
-            for (const key of Object.keys(t)) if (key !== "type") setMember(f, key, t[key] as Json);
-            req.tools.push(functionTool(f, param));
+            const typ = get(t, "type");
+            if (typ === "function") {
+              const fn = responsesFunctionTool(t, param, acceptCodexTools);
+              if (req.toolNamespaces.has(fn.name)) throw new Refusal(code.VALUE, `${param}.name`);
+              seenToolNames.add(fn.name);
+              req.tools.push(fn);
+            } else if (acceptCodexTools && typ === "namespace") {
+              for (const key of sortedKeys(t)) {
+                if (present(get(t, key)) === undefined) continue;
+                if (!["type", "name", "description", "tools"].includes(key)) throw feature(`${param}.${key}`);
+              }
+              const nsName = text(get(t, "name"), `${param}.name`);
+              if (nsName.length === 0) throw invalid(`${param}.name`);
+              const nsDesc = present(get(t, "description"));
+              if (nsDesc !== undefined) text(nsDesc, `${param}.description`);
+              const nsTools = arr(get(t, "tools"), `${param}.tools`);
+              nsTools.forEach((nsItem, j) => {
+                const subParam = `${param}.tools[${j}]`;
+                const sub = obj(nsItem, subParam);
+                if (get(sub, "type") !== "function") throw new Refusal(code.BUILTIN_TOOL, subParam);
+                const fn = responsesFunctionTool(sub, subParam, true);
+                const flatName = flattenNamespacedTool(nsName, fn.name);
+                if (seenToolNames.has(flatName)) throw new Refusal(code.VALUE, `${subParam}.name`);
+                seenToolNames.add(flatName);
+                req.toolNamespaces.set(flatName, { namespace: nsName, name: fn.name });
+                req.tools.push({ ...fn, name: flatName });
+              });
+            } else if (acceptCodexTools && isOfflineResponsesWebSearch(t)) {
+              for (const key of sortedKeys(t)) {
+                if (present(get(t, key)) === undefined) continue;
+                if (!RESPONSES_WEB_SEARCH_KEYS.includes(key)) throw feature(`${param}.${key}`);
+              }
+              req.dropped.add("web_search");
+            } else {
+              throw new Refusal(code.BUILTIN_TOOL, param);
+            }
           });
         }
         break;
@@ -574,9 +721,17 @@ function responses(o: JsonObject, req: Request): void {
           if (typ === "function") {
             for (const key of sortedKeys(v)) {
               if (present(get(v, key)) === undefined) continue;
-              if (key !== "type" && key !== "name") throw feature(`${k}.${key}`);
+              if (key !== "type" && key !== "name" && !(acceptCodexTools && key === "namespace")) throw feature(`${k}.${key}`);
             }
-            req.toolChoice = { kind: "named", name: text(get(v, "name"), k) };
+            const rawName = text(get(v, "name"), k);
+            const rawNs = acceptCodexTools ? present(get(v, "namespace")) : undefined;
+            let name = rawName;
+            if (rawNs !== undefined) {
+              const ns = text(rawNs, `${k}.namespace`);
+              if (ns.length === 0) throw invalid(`${k}.namespace`);
+              name = flattenNamespacedTool(ns, rawName);
+            }
+            req.toolChoice = { kind: "named", name };
           } else if (typ === "allowed_tools") {
             throw feature(k);
           } else {
@@ -707,7 +862,14 @@ function responses(o: JsonObject, req: Request): void {
         }
         case "function_call": {
           const split = splitId(text(get(item, "call_id"), `${p}.call_id`));
-          const name = text(get(item, "name"), `${p}.name`);
+          const rawName = text(get(item, "name"), `${p}.name`);
+          const rawNs = acceptCodexTools ? present(get(item, "namespace")) : undefined;
+          let name = rawName;
+          if (rawNs !== undefined) {
+            const ns = text(rawNs, `${p}.namespace`);
+            if (ns.length === 0) throw invalid(`${p}.namespace`);
+            name = flattenNamespacedTool(ns, rawName);
+          }
           const args = text(get(item, "arguments"), `${p}.arguments`);
           role = "assistant";
           part = { kind: "call", call: { id: split.id, name, arguments: args, signature: split.signature } };
@@ -1216,7 +1378,7 @@ export function jsonSchema(schema: Json): Json {
 const I64_MIN = -9223372036854775808n;
 const I64_MAX = 9223372036854775807n;
 
-function gemini(body: JsonObject, req: Request): void {
+function gemini(body: JsonObject, req: Request, acceptModelFunctionResponse: boolean): void {
   const o = fields(body, "body");
   for (const [k, value] of members(o)) {
     const v = present(value);
@@ -1329,7 +1491,11 @@ function gemini(body: JsonObject, req: Request): void {
     let generated = 0;
     const partsValue = get(content, "parts");
     if (partsValue === undefined) throw invalid(p);
-    arr(partsValue, p).forEach((partValue, j) => {
+    const rawParts = arr(partsValue, p);
+    if (role === "assistant" && acceptModelFunctionResponse && isGeminiFunctionResponseOnlyParts(rawParts)) {
+      role = "user";
+    }
+    rawParts.forEach((partValue, j) => {
       const pp = `${p}.parts[${j}]`;
       const part = fields(obj(partValue, pp), pp);
       const sig = get(part, "thoughtSignature");

@@ -2,6 +2,7 @@
  * A count request from its arrival to its answer (`CountTokensRun`, count-tokens.ts): authentication, the body, the
  * checks before routing, the forward to the entry, the eligible routes and the failover loop.
  */
+import { clientAdmitted } from "@gray/client-apps";
 import { ApiError } from "@gray/errors";
 import { type JsonObject, isObject, readSerdeBytes, setMember } from "@gray/json";
 import { API_FORWARD_HEADER } from "@gray/lane-wire";
@@ -13,6 +14,7 @@ import { HandleWatch } from "@gray/tool-ids";
 import { modelScopeRefusal } from "../auth.ts";
 import { billedInputOf } from "../billed.ts";
 import { readBody } from "../body.ts";
+import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { entryAnswerUsable, entryServesNative, entryUnreachable, forwardedAnswer, forwardedRequestHeaders, viaEntryOf, type EntryChatForward } from "../entry-forward.ts";
 import { GateCapacity, type GateVerdict } from "../gate.ts";
@@ -25,7 +27,7 @@ import { generationPriceOf } from "../money.ts";
 import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
 import { noProvider, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
-import { rankDetailed, regionMatches, releaseOutdated, withinMaxPrice, type Route } from "../routes.ts";
+import { CLIENT_NOT_ACCEPTED, rankDetailed, regionMatches, releaseOutdated, withinMaxPrice, type Route } from "../routes.ts";
 import { routeServes, snapshotTiming, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
 import { handlesInBody } from "../tool-ids.ts";
 import { NO_TRANSLATION, translationRules } from "../translate.ts";
@@ -45,6 +47,7 @@ export async function serveRequest(run: CountRunCore): Promise<Response> {
   // 1. Canonical customer edge authentication (query creds, presented key, snapshot, keyRefusal, stack-VM check,
   // and unconditional stale-snapshot revocation check).
   run.admission = "auth";
+  const edgeClockTimers = authClockTimers(clock, run.deps.waitTimers);
   const auth = await authenticateCustomerEdge({
     url,
     headers: run.request.headers,
@@ -53,10 +56,9 @@ export async function serveRequest(run: CountRunCore): Promise<Response> {
     source: run.deps.source,
     background: (p) => run.ctx.waitUntil(p),
     outbound: run.outbound,
-    clock,
+    ...(edgeClockTimers === undefined ? {} : { clockTimers: edgeClockTimers }),
     startedAt: run.started,
     waitBudgetMs: snapshotLeft,
-    ...(run.deps.waitTimers === undefined ? {} : { waitTimers: run.deps.waitTimers }),
     stackRelayId: run.lane?.stackConfig?.relayId ?? null,
     stalePolicy: { kind: "root_verified", keyRevoked: run.deps.keyRevoked, timeoutMs: cfg.internalCallTimeoutMs, event: "count_tokens_key_check_failed" },
     ...(run.lane === null ? {} : { lane: true }),
@@ -250,12 +252,35 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   run.admission = "routes";
   const now = clock();
   let peerSkipped = false;
-  const live = snapshot.routes.filter((r) => {
-    if (!(routeServes(r.expiresAt, now) && !releaseOutdated(r, now) && r.model === model && r.protocol === run.protocol && tierAdmitted(preference, r))) return false;
+  let otherLiveRouteExcluded = false;
+  const liveBeforeClient = snapshot.routes.filter((r) => {
+    if (!(routeServes(r.expiresAt, now) && r.model === model && r.protocol === run.protocol)) return false;
+    if (!tierAdmitted(preference, r) || releaseOutdated(r, now) || r.availabilityDown === true) {
+      if (laneRoutes(run, r)) otherLiveRouteExcluded = true;
+      return false;
+    }
     if (laneRoutes(run, r)) return true;
-    if (run.lane !== null && r.auth === "lane_relay" && r.lane?.mode === "stack") peerSkipped = true;
+    if (run.lane !== null && r.auth === "lane_relay" && r.lane?.mode === "stack") {
+      peerSkipped = true;
+      otherLiveRouteExcluded = true;
+    }
     return false;
   });
+  // B4 (M13): count nativeRoutes BEFORE per-route `accepted_clients` filtering.
+  run.nativeRoutesCount = liveBeforeClient.length;
+  let clientExcludedCount = 0;
+  const live = liveBeforeClient.filter((r) => {
+    if (!clientAdmitted(run.client.client, r.acceptedClients)) {
+      clientExcludedCount += 1;
+      // B4 (M13): never record client-policy skips in lane records at all.
+      if (run.lane === null) {
+        run.skippedRoutes.push({ endpointId: r.endpointId, reason: CLIENT_NOT_ACCEPTED });
+      }
+      return false;
+    }
+    return true;
+  });
+  const clientPolicyExcludedAll = live.length === 0 && clientExcludedCount > 0 && !otherLiveRouteExcluded;
   if (live.length > 0) {
     run.routeClass = routeClassOfRoutes(live);
     run.peerSkippedAll = false;
@@ -263,7 +288,6 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     run.routeClass = "relay_stack";
     run.peerSkippedAll = true;
   }
-  run.nativeRoutesCount = live.length;
   const admitted = retainAdmitted(
     preference,
     registeredOf(snapshot),
@@ -304,13 +328,16 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
       return renderError(run, noProvider(model, laneModel(snapshot, model, run.protocol, true, now)), "region");
     }
     const routed = snapshot.routes.some(
-      (r) => routeServes(r.expiresAt, now) && !releaseOutdated(r, now) && r.model === model && r.protocol === run.protocol && laneRoutes(run, r),
+      (r) => routeServes(r.expiresAt, now) && !releaseOutdated(r, now) && r.availabilityDown !== true && r.model === model && r.protocol === run.protocol && laneRoutes(run, r),
     );
     const viaEntry = viaEntryOf(run.request.headers) !== null;
     const rules = run.lane !== null && preference.verifiable ? NO_TRANSLATION : translationRules(snapshot, run.lane !== null, viaEntry);
     const upstreams = rules.upstreams(model, run.protocol);
     if (!routed && upstreams !== undefined && upstreams.length > 0) {
       return renderError(run, new ApiError(400, "count_tokens_translation_unsupported"), "routes");
+    }
+    if (clientPolicyExcludedAll) {
+      return renderError(run, new ApiError(400, CLIENT_NOT_ACCEPTED), "routes");
     }
     return renderError(run, unrouted(snapshot, canonical, run.protocol, now, false, NO_TRANSLATION, preference), "routes");
   }

@@ -3,7 +3,7 @@
  * inspection found, the record, written once the request ends or held while a later model or the key's count may still
  * answer, and the count of a keyed request against its key's minute.
  */
-import { type LocationHint, isLocationHint } from "@gray/config";
+import { type LocationHint, isLocationHint } from "@gray/config/gateway";
 import { type DetailsRecord, type WriterResult, notWritten } from "@gray/content";
 import { ApiError, shapeOf } from "@gray/errors";
 import { droppedHeaders } from "@gray/translation";
@@ -21,7 +21,7 @@ import { flushSinks } from "../lane/remote/sinks.ts";
 import { withoutTicket } from "../model-check.ts";
 import { redactedHeaders, redactedQuery } from "../redact.ts";
 import { recordOfFacts } from "../request-routing.ts";
-import { type AdmissionStage, type RequestOutcome, type RequestRecord, contentAttempts, emitRecord, recordDelivery, usageCounters } from "../sinks.ts";
+import { type AdmissionStage, type RequestOutcome, type RequestRecord, attemptRouteCode, contentAttempts, emitRecord, recordDelivery, usageCounters } from "../sinks.ts";
 import type { KeyRecord } from "../snapshot.ts";
 import { settledBy } from "../withheld.ts";
 import { type AttemptRun, settleHeld } from "./attempt.ts";
@@ -33,6 +33,25 @@ const encoder = new TextEncoder();
 /** What record.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface RecordRun extends LaneReceiptRun, AttemptRun {
   readonly responded: Promise<void>;
+}
+
+/**
+ * For authenticated internal model checks only (never customers), attaches the closed-list attempt code
+ * (`x-gray-model-check-attempt-code`) and optional `relay_error_status` HTTP status
+ * (`x-gray-model-check-relay-status`) so the console enforces N3 (attempt-code soak) and N4 (relay 4xx).
+ */
+export function attachModelCheckAttemptHeaders(run: RecordRun, headers: Headers, explicitCode?: string): void {
+  if (!run.caller.modelCheck) return;
+  if (explicitCode !== undefined) {
+    headers.set("x-gray-model-check-attempt-code", explicitCode);
+    return;
+  }
+  if (run.log.attempts.length === 0) return;
+  const lastAttempt = run.log.attempts.at(-1)!;
+  const attemptCode = attemptRouteCode(lastAttempt, true);
+  if (attemptCode !== undefined) headers.set("x-gray-model-check-attempt-code", attemptCode);
+  const relayStatus = lastAttempt.routeAttemptRelayStatus;
+  if (relayStatus !== undefined) headers.set("x-gray-model-check-relay-status", String(relayStatus));
 }
 
 /**
@@ -55,6 +74,7 @@ export function errorResponse(run: RecordRun, error: ApiError, handedOn = false)
   // `serve_model` returns), except a refusal handed to the next model, which `serve_model` returns unmarked even
   // when no model follows. Nothing is dropped before the request is prepared (`prepare`).
   if (!handedOn) droppedHeader(run, response.headers);
+  attachModelCheckAttemptHeaders(run, response.headers);
   return response;
 }
 

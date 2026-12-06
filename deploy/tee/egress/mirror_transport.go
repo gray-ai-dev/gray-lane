@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"sync"
 
-	xh2 "github.com/megaeth-labs/gray/deploy/tee/egress/third_party/stdhttp2/http2"
+	xh2 "github.com/gray-ai-dev/gray-lane/deploy/tee/egress/third_party/stdhttp2/http2"
 )
 
 // Outbound HTTP/2 client transport for mirrored vendor connections: the Go standard library's HTTP/2 client

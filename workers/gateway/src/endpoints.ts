@@ -20,7 +20,7 @@ import {
   type RetryReserveInput,
   type RetryReserveResult,
 } from "@gray/endpoint";
-import { durableObjectOverloaded, durableObjectReset, retryOnceIfRetryable, type LocationHint } from "@gray/config";
+import { durableObjectOverloaded, durableObjectReset, retryOnceIfRetryable, type LocationHint } from "@gray/config/gateway";
 import { LRUCache } from "lru-cache";
 import type { StreamTimers } from "./client.ts";
 import { gatewayNow, heldTimers } from "./clock.ts";
@@ -252,6 +252,8 @@ export async function acquirePermit(o: {
   readonly ended?: readonly { readonly scopeId: string; readonly sentMs: number }[];
   /** Whether the request streams (`false` -> `"buffered"`, `true` or omitted -> `"stream"`), for per-mode decline-rest. */
   readonly stream?: boolean;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }): Promise<Acquired> {
   const shard = o.shard ?? (await shardFor(o.counts, o.endpointId, o.region, o.requestKey, o.attempt));
   // A second object may be in another region (`otherShard`): its identity is its own region's.
@@ -278,6 +280,7 @@ export async function acquirePermit(o: {
     ...(o.snapshotVersion === undefined ? {} : { snapshotVersion: o.snapshotVersion }),
     ...(o.ended === undefined || o.ended.length === 0 ? {} : { ended: o.ended }),
     ...(o.stream === undefined ? {} : { stream: o.stream }),
+    ...(o.clientAdmitted === true ? { clientAdmitted: true } : {}),
   };
   const call = o.locate(shard.name, region).acquire(input);
   const result = await within(call, o.waitMs, o.timers);
@@ -417,6 +420,8 @@ export interface ReleaseFacts {
   readonly est?: readonly [u: number, c: number];
   /** Request delivery mode carried on release so restarted or reset shards keep stream vs buffered decline isolation. */
   readonly stream?: boolean;
+  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+  readonly clientAdmitted?: boolean;
 }
 
 /**

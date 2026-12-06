@@ -1,7 +1,7 @@
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { ApiError, shapeOf } from "@gray/errors";
 import { newRequestId } from "@gray/ledger-keys";
-import { API_FORWARD_HEADER, ENTRY_FORWARD_HEADER, signForwardMark, VIA_ENTRY_HEADER, type BridgeSigner } from "@gray/lane-wire";
+import { API_FORWARD_HEADER, ENTRY_FORWARD_HEADER, FORWARD_KEY_SHA256_HEADER, signForwardMark, VIA_ENTRY_HEADER, type BridgeSigner } from "@gray/lane-wire";
 import { originsOf } from "../hosts.ts";
 import { catalogRoute } from "../listings.ts";
 import { isSetupPath } from "../paths.ts";
@@ -92,7 +92,7 @@ function isHttpsOrigin(text: string): boolean {
 /** Hop-by-hop headers (RFC 9110 section 7.6.1), and `host`, which the forwarded request's URL sets. */
 const HOP_BY_HOP: ReadonlySet<string> = new Set(["connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "host"]);
 /** What a client or a proxy in front of the entry states about the connection, credentials no API reads, Gray's own marks. */
-const REQUEST_DROPPED: ReadonlySet<string> = new Set(["forwarded", "via", "x-real-ip", "proxy-authorization", "cookie", ENTRY_FORWARD_HEADER, API_FORWARD_HEADER, VIA_ENTRY_HEADER]);
+const REQUEST_DROPPED: ReadonlySet<string> = new Set(["forwarded", "via", "x-real-ip", "proxy-authorization", "cookie", ENTRY_FORWARD_HEADER, FORWARD_KEY_SHA256_HEADER, API_FORWARD_HEADER, VIA_ENTRY_HEADER]);
 const REQUEST_DROPPED_PREFIXES: readonly string[] = ["x-forwarded-", "cf-"];
 
 /** The names a `connection` header lists, which are hop-by-hop for this one message (RFC 9110 section 7.6.1). */

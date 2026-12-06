@@ -3,15 +3,17 @@
  * request continues from, its expansion into the body a relay is sent, the fallbacks of an encrypted-content refusal, and
  * the continuation a lane answer pins and binds.
  */
-import { CONTINUATION_ERRORS, CONTINUATION_STATE_TTL_MS, MAX_REPLY_ITEM_REFERENCES, StreamBinding, continuationReferences, hashedReference, storesContinuation, type BindReference, type PinResult } from "@gray/continuation";
+import { CONTINUATION_ERRORS, CONTINUATION_STATE_TTL_MS, MAX_REPLY_ITEM_REFERENCES, StreamBinding, continuationReferences, hashedReference, storesContinuation, type BindReference, type PinResult, type SealedContinuationHit } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
-import { type Json, get, isObject, toJsonString } from "@gray/json";
-import type { Protocol } from "@gray/protocol";
+import type { BilledInput } from "@gray/holds";
+import { type Json, type JsonObject, asStr, get, isObject, toJsonString } from "@gray/json";
+import { type CanonicalRequest, PromptUnits, type Protocol, billedTokens, parseRequest } from "@gray/protocol";
+import { billedInputOf } from "../billed.ts";
 import { continuationBody, type ParsedRequest } from "../parse.ts";
 import type { ChunkTap } from "../relay.ts";
 import type { KeyRecord, RouteRecord } from "../snapshot.ts";
 import { continuesEarlierResponse, laneContinuationConversation, laneContinuationSealed, laneContinuationUnrecorded } from "../lane/hooks.ts";
-import { ExpandedBodyTooLargeError, ResponsesStateTap, expandZeroRetentionContinuation, isInvalidEncryptedContentError, isUnsupportedIncludeEncryptedReasoningError, newContinuationAffinityId, normalizeResponsesInput, openContinuationState, routeEnforcesStoreFalse, sealContinuationState, shouldAddEncryptedReasoningInclude, type CapturedResponsesReply, type ExpandZeroRetentionResult, type SealedResponseState } from "../lane/responses-continuation.ts";
+import { ExpandedBodyTooLargeError, ResponsesStateTap, SEALED_PAYLOAD_VERSION, expandZeroRetentionContinuation, isInvalidEncryptedContentError, isUnsupportedIncludeEncryptedReasoningError, newContinuationAffinityId, normalizeResponsesInput, openContinuationState, routeEnforcesStoreFalse, sealContinuationState, shouldAddEncryptedReasoningInclude, type CapturedResponsesReply, type ExpandZeroRetentionResult, type SealedResponseState } from "../lane/responses-continuation.ts";
 import { laneBodyCap, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import type { Attempt, Answering } from "./types.ts";
@@ -23,10 +25,10 @@ const encoder = new TextEncoder();
 /**
  * Dedicated total budget for background (`waitUntil`) `continuation.bind` calls on the lane entry.
  * 7-day unsampled staging `continuation.bind` p99 is 1,245 ms (max 1,428 ms, 5 canceled under the old 1,250 ms
- * attempt cap). With per-attempt cap 3,500 ms (3,000 ms bridge timeout + 500 ms bridge answer margin), 7,500 ms holds
+ * attempt cap). With per-attempt cap 4,500 ms (4,000 ms bridge timeout + 500 ms bridge answer margin), 9,100 ms holds
  * two full attempts plus the 100 ms retry pause without touching the shared post budget.
  */
-export const LANE_BIND_WAIT_UNTIL_MIN_BUDGET_MS = 7_500;
+export const LANE_BIND_WAIT_UNTIL_MIN_BUDGET_MS = 9_100;
 /** Brief pause before retrying a transient `continuation.bind` failure when budget remains. */
 export const LANE_BIND_RETRY_DELAY_MS = 100;
 /** Minimum remaining budget required to make a retry call worthwhile. */
@@ -47,6 +49,8 @@ async function bindContinuationWithRetry(
     readonly reply: Json;
     readonly references: readonly BindReference[];
     readonly stateTtlMs?: number;
+    readonly parentTokens?: number;
+    readonly hasMedia?: boolean;
   },
   options?: { readonly background?: boolean },
 ): Promise<void> {
@@ -122,7 +126,7 @@ export async function laneDecryptSealedContinuation(
   run: ZdrRun,
   workspaceId: string,
   body: Json,
-  sealedHits: readonly { readonly kind: "response" | "conversation" | "item"; readonly reference: string; readonly sealed: string }[] | undefined,
+  sealedHits: readonly SealedContinuationHit[] | undefined,
   records: readonly RouteRecord[],
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: ApiError }> {
   const lane = run.lane;
@@ -131,13 +135,14 @@ export async function laneDecryptSealedContinuation(
   run.zdr.laneSealedItems.clear();
   const refs = continuationReferences(body);
   if (refs === undefined || refs.length === 0) return { ok: true };
-  const hits = new Map<string, string>();
-  for (const hit of sealedHits ?? []) hits.set(`${hit.kind}\u0000${hit.reference}`, hit.sealed);
+  const hits = new Map<string, SealedContinuationHit>();
+  for (const hit of sealedHits ?? []) hits.set(`${hit.kind}\u0000${hit.reference}`, hit);
 
   let hasResponseRef = false;
   let hasItemRef = false;
   let missingResponseSealed = false;
   let missingItemSealed = false;
+  const now = run.deps.clock();
   const maxExpandedBytes =
     records.length > 0 ? Math.max(...records.map((r) => laneZdrBodyLimit(run, r))) : STACK_BODY_MAX_BYTES;
   let decryptedBytes = 0;
@@ -147,8 +152,8 @@ export async function laneDecryptSealedContinuation(
     if (ref.kind === "response") hasResponseRef = true;
     if (ref.kind === "item") hasItemRef = true;
     const hashed = await hashedReference(workspaceId, ref);
-    const token = hits.get(`${ref.kind}\u0000${hashed.reference}`);
-    if (token === undefined) {
+    const hit = hits.get(`${ref.kind}\u0000${hashed.reference}`);
+    if (hit === undefined) {
       if (ref.kind === "response") missingResponseSealed = true;
       if (ref.kind === "item") missingItemSealed = true;
       continue;
@@ -156,33 +161,46 @@ export async function laneDecryptSealedContinuation(
     const opened = await openContinuationState(
       lane.state.continuationKey,
       { workspaceId, kind: ref.kind, referenceHash: hashed.reference },
-      token,
+      hit.sealed,
     );
     if (opened === null) {
       if (ref.kind === "response") missingResponseSealed = true;
       if (ref.kind === "item") missingItemSealed = true;
       continue;
     }
-    if (opened.kind === "response") {
+    // For legacy Z23 v1 payloads lacking embedded `expiresAtMs`, inherit the parent store row's
+    // `stateExpiresAt` so pre-rollout chains cannot slide past their original 2-hour deadline on Z24.
+    // For v2 payloads, cap by the tighter of the TEE-sealed deadline and the store row's deadline.
+    const effectiveExpiresAtMs =
+      opened.expiresAtMs !== undefined && hit.stateExpiresAt !== undefined
+        ? Math.min(opened.expiresAtMs, hit.stateExpiresAt)
+        : (opened.expiresAtMs ?? hit.stateExpiresAt);
+    if (effectiveExpiresAtMs !== undefined && now >= effectiveExpiresAtMs) {
+      if (ref.kind === "response") missingResponseSealed = true;
+      if (ref.kind === "item") missingItemSealed = true;
+      continue;
+    }
+    const bounded = effectiveExpiresAtMs === undefined ? opened : { ...opened, expiresAtMs: effectiveExpiresAtMs };
+    if (bounded.kind === "response") {
       decryptedBytes +=
-        encoder.encode(toJsonString(opened.items)).byteLength +
-        (opened.instructions === undefined ? 0 : encoder.encode(opened.instructions).byteLength);
+        encoder.encode(toJsonString(bounded.items)).byteLength +
+        (bounded.instructions === undefined ? 0 : encoder.encode(bounded.instructions).byteLength);
       if (decryptedBytes > maxExpandedBytes) {
         run.zdr.laneSealedResponses.clear();
         run.zdr.laneSealedItems.clear();
         return { ok: false, error: CONTINUATION_ERRORS.stateTooLarge() };
       }
-      run.zdr.laneSealedResponses.set(ref.reference, opened);
-      run.zdr.laneZdrAffinityId ??= opened.affinityId;
-    } else if (opened.kind === "item") {
-      decryptedBytes += encoder.encode(toJsonString(opened.item)).byteLength;
+      run.zdr.laneSealedResponses.set(ref.reference, bounded);
+      run.zdr.laneZdrAffinityId ??= bounded.affinityId;
+    } else if (bounded.kind === "item") {
+      decryptedBytes += encoder.encode(toJsonString(bounded.item)).byteLength;
       if (decryptedBytes > maxExpandedBytes) {
         run.zdr.laneSealedResponses.clear();
         run.zdr.laneSealedItems.clear();
         return { ok: false, error: CONTINUATION_ERRORS.stateTooLarge() };
       }
-      run.zdr.laneSealedItems.set(ref.reference, opened);
-      run.zdr.laneZdrAffinityId ??= opened.affinityId;
+      run.zdr.laneSealedItems.set(ref.reference, bounded);
+      run.zdr.laneZdrAffinityId ??= bounded.affinityId;
     }
   }
 
@@ -253,6 +271,55 @@ export function laneZdrExpansionFor(run: ZdrRun, route: RouteRecord, parsedBody:
   return expanded;
 }
 
+/**
+ * Measures `PromptUnits.ofModel` and `billedInputOf` directly on the zero-retention expanded body
+ * when every candidate route is a ZDR OpenAI Responses route (`store: false`) and the sealed
+ * continuation state expands cleanly into a self-contained body (no remaining `previous_response_id`,
+ * `conversation`, `prompt`, or unresolved `item_reference`). Returns `null` on any guard miss or
+ * expansion/parse failure so admission falls through safely to Part (b) / existing ceiling.
+ */
+export function laneZdrSizingFor(
+  run: ZdrRun,
+  parsed: ParsedRequest,
+  canonical: CanonicalRequest,
+  records: readonly RouteRecord[],
+): { readonly units: PromptUnits; readonly billed: BilledInput } | null {
+  if (
+    run.lane === null ||
+    run.protocol !== "open_ai_responses" ||
+    !parsed.whole ||
+    run.facts.translation !== null ||
+    run.laneRelays.laneReceived === null ||
+    !storesContinuation(run.protocol, parsed.value) ||
+    records.length === 0 ||
+    !records.every((r) => laneZeroRetentionRoute(run, r)) ||
+    (run.zdr.laneSealedResponses.size === 0 && run.zdr.laneSealedItems.size === 0)
+  ) {
+    return null;
+  }
+  const addInclude = !run.zdr.zdrSuppressInclude && records.some((r) => shouldAddEncryptedReasoningInclude(parsed.value, r));
+  const maxExpandedBytes = Math.max(...records.map((r) => laneZdrBodyLimit(run, r)));
+  try {
+    const expanded = expandZeroRetentionContinuation({
+      receivedBytes: run.laneRelays.laneReceived,
+      parsedBody: parsed.value,
+      sealedResponses: run.zdr.laneSealedResponses,
+      sealedItems: run.zdr.laneSealedItems,
+      addEncryptedReasoningInclude: addInclude,
+      stripReplayedEncryptedReasoning: run.zdr.zdrStripEncryptedReasoning,
+      maxExpandedBytes,
+    });
+    if (!expanded.previousResponseIdExpanded && expanded.itemReferencesExpanded === 0) return null;
+    const expandedForSizing: JsonObject = { ...expanded.expandedValue, model: canonical.model };
+    const units = PromptUnits.ofModel("open_ai_responses", expandedForSizing, canonical.model);
+    const expandedCanonical = parseRequest("open_ai_responses", canonical.model, expandedForSizing);
+    const billed = billedInputOf(expandedCanonical, expandedForSizing);
+    return { units, billed };
+  } catch {
+    return null;
+  }
+}
+
 /** Activates at most one zero-retention fallback mode when upstream rejects an entry-added transform with 400. */
 export function activateZdrFallback(run: ZdrRun, attempt: Attempt, status: number, body: Uint8Array): boolean {
   const expansion = attempt.zdrExpansion;
@@ -290,7 +357,16 @@ export async function lanePin(run: ZdrRun, key: KeyRecord, parsed: ParsedRequest
   const record = run.lane?.continuation;
   if (record === undefined) return { ok: false, error: laneContinuationUnrecorded(), unanswered: [] };
   const { cfg } = run.deps;
-  const pin = await record.pin({ workspace: key.workspaceId, protocol: run.protocol, body: pinBody, timeoutMs: run.budget.preWait(cfg.continuationCallTimeoutMs + cfg.laneBridgeAnswerMarginMs), signal: run.request.signal });
+  const outerTimeoutMs = run.budget.preWait(cfg.continuationCallTimeoutMs + cfg.laneBridgeAnswerMarginMs);
+  const bridgeTimeoutMs = Math.max(1, Math.min(cfg.continuationCallTimeoutMs, outerTimeoutMs - cfg.laneBridgeAnswerMarginMs));
+  const pin = await record.pin({
+    workspace: key.workspaceId,
+    protocol: run.protocol,
+    body: pinBody,
+    timeoutMs: outerTimeoutMs,
+    bridgeTimeoutMs,
+    signal: run.request.signal,
+  });
   if (pin.ok) {
     const conversation = get(pinBody, "conversation");
     const named = conversation !== undefined && conversation !== null;
@@ -328,7 +404,7 @@ export async function laneBindState(
   a: Answering,
   attempt: Attempt,
   captured: CapturedResponsesReply,
-  options?: { readonly background?: boolean },
+  options?: { readonly background?: boolean; readonly bounds?: { readonly parentTokens?: number; readonly hasMedia?: boolean } },
 ): Promise<void> {
   const lane = run.lane;
   const continuation = lane?.continuation;
@@ -337,6 +413,13 @@ export async function laneBindState(
   const route = attempt.route.record;
   const zeroRetention = laneZeroRetentionRoute(run, route);
   const references: BindReference[] = [];
+  const bounds =
+    captured.id !== null && options?.bounds !== undefined
+      ? {
+          ...(options.bounds.parentTokens === undefined ? {} : { parentTokens: options.bounds.parentTokens }),
+          ...(options.bounds.hasMedia === undefined ? {} : { hasMedia: options.bounds.hasMedia }),
+        }
+      : {};
 
   if (!zeroRetention) {
     if (captured.id !== null) references.push({ kind: "response", reference: captured.id });
@@ -347,7 +430,7 @@ export async function laneBindState(
     if (references.length === 0) return;
     await bindContinuationWithRetry(
       run,
-      { workspace, endpoint: route.endpointId, model: a.model, reply: { id: captured.id }, references },
+      { workspace, endpoint: route.endpointId, model: a.model, reply: { id: captured.id }, references, ...bounds },
       options,
     );
     return;
@@ -362,24 +445,32 @@ export async function laneBindState(
       ? (get(requestBody, "instructions") as string)
       : undefined);
   const key = lane.state.continuationKey;
+  const now = run.deps.clock();
+  // Hard fixed 2-hour cap from chain creation: follow-up turns inherit the earliest prior deadline
+  // and never slide the retention window forward.
+  const inheritedExpiresAtMs = attempt.zdrExpansion?.inheritedExpiresAtMs ?? null;
+  const hardExpiresAtMs = inheritedExpiresAtMs === null ? now + CONTINUATION_STATE_TTL_MS : Math.min(inheritedExpiresAtMs, now + CONTINUATION_STATE_TTL_MS);
+  const remainingStateTtlMs = Math.min(CONTINUATION_STATE_TTL_MS, Math.floor(hardExpiresAtMs - now));
+  const canSeal = !captured.overflow && remainingStateTtlMs > 0;
 
   if (captured.id !== null) {
     let sealed: string | null = null;
-    if (!captured.overflow) {
+    if (canSeal) {
       const refHash = (await hashedReference(workspace, { kind: "response", reference: captured.id })).reference;
       const payload: SealedResponseState = {
-        v: 1,
+        v: SEALED_PAYLOAD_VERSION,
         kind: "response",
         items: [...effectiveInputs, ...captured.output],
         ...(effectiveInstructions === undefined ? {} : { instructions: effectiveInstructions }),
         affinityId,
+        expiresAtMs: hardExpiresAtMs,
       };
       sealed = await sealContinuationState(key, { workspaceId: workspace, kind: "response", referenceHash: refHash }, payload);
     }
     references.push(sealed === null ? { kind: "response", reference: captured.id } : { kind: "response", reference: captured.id, sealed });
   }
 
-  if (!captured.overflow && captured.output.length > 0) {
+  if (canSeal && captured.output.length > 0) {
     const seen = new Set<string>();
     for (const item of captured.output) {
       if (seen.size >= MAX_REPLY_ITEM_REFERENCES) break;
@@ -387,7 +478,11 @@ export async function laneBindState(
       if (typeof itemId !== "string" || itemId.length === 0 || seen.has(itemId)) continue;
       seen.add(itemId);
       const refHash = (await hashedReference(workspace, { kind: "item", reference: itemId })).reference;
-      const sealed = await sealContinuationState(key, { workspaceId: workspace, kind: "item", referenceHash: refHash }, { v: 1, kind: "item", item, affinityId });
+      const sealed = await sealContinuationState(
+        key,
+        { workspaceId: workspace, kind: "item", referenceHash: refHash },
+        { v: SEALED_PAYLOAD_VERSION, kind: "item", item, affinityId, expiresAtMs: hardExpiresAtMs },
+      );
       references.push(sealed === null ? { kind: "item", reference: itemId } : { kind: "item", reference: itemId, sealed });
     }
   } else {
@@ -399,9 +494,93 @@ export async function laneBindState(
   if (references.length === 0) return;
   await bindContinuationWithRetry(
     run,
-    { workspace, endpoint: route.endpointId, model: a.model, reply: { id: captured.id }, references, stateTtlMs: CONTINUATION_STATE_TTL_MS },
+    {
+      workspace,
+      endpoint: route.endpointId,
+      model: a.model,
+      reply: { id: captured.id },
+      references,
+      ...(canSeal ? { stateTtlMs: remainingStateTtlMs } : {}),
+      ...bounds,
+    },
     options,
   );
+}
+
+/**
+ * Whether an OpenAI Responses `output[]` list contains (or may contain) non-text media.
+ * Returns `false` only when `output` is present, did not overflow, and every item is a proven
+ * text-only `message` (`output_text` / `refusal` / `text` parts only), `reasoning`, or `function_call`.
+ */
+export function responsesOutputHasMedia(output: readonly Json[] | undefined, overflow: boolean): boolean {
+  if (overflow || output === undefined) return true;
+  for (const item of output) {
+    if (!isObject(item)) return true;
+    const typ = asStr(get(item, "type"));
+    if (typ === "reasoning" || typ === "function_call") continue;
+    if (typ === "message") {
+      const content = get(item, "content");
+      if (!Array.isArray(content)) return true;
+      for (const part of content) {
+        if (!isObject(part)) return true;
+        const partType = asStr(get(part, "type"));
+        if (partType !== "output_text" && partType !== "refusal" && partType !== "text") return true;
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function usageHasMedia(settledUsage: Record<string, number> | null, rawUsage: Json | null): boolean {
+  if (settledUsage !== null) {
+    if (
+      (settledUsage.image_input_tokens ?? 0) > 0 ||
+      (settledUsage.audio_input_tokens ?? 0) > 0 ||
+      (settledUsage.image_output_tokens ?? 0) > 0 ||
+      (settledUsage.audio_output_tokens ?? 0) > 0
+    ) {
+      return true;
+    }
+  }
+  if (rawUsage !== null && isObject(rawUsage)) {
+    for (const detailsKey of ["input_tokens_details", "output_tokens_details"] as const) {
+      const details = get(rawUsage, detailsKey);
+      if (!isObject(details)) continue;
+      for (const counterKey of ["image_tokens", "audio_tokens"] as const) {
+        const val = get(details, counterKey);
+        if (typeof val === "bigint" ? val > 0n : typeof val === "number" && val > 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes optional `parentTokens` (`input_tokens + output_tokens` via `@gray/protocol` `billedTokens`,
+ * inclusive of cached input and reasoning output tokens) and `hasMedia` (`false` only when the parent
+ * input chain, usage details, and reply output are all proven text-only) for a settled Responses reply.
+ * Returns `{}` when usage is missing, incomplete, invalid, or exceeds `Number.MAX_SAFE_INTEGER`.
+ */
+export function settledContinuationBounds(input: {
+  readonly settledUsage: Record<string, number> | null;
+  readonly rawUsage: Json | null;
+  readonly inputHasMedia: boolean;
+  readonly output: readonly Json[] | undefined;
+  readonly overflow: boolean;
+  readonly outputObserved?: boolean;
+}): { readonly parentTokens?: number; readonly hasMedia?: boolean } {
+  if (input.settledUsage === null || input.rawUsage === null) return {};
+  const billed = billedTokens("open_ai_responses", input.rawUsage);
+  if (billed.kind !== "billed") return {};
+  const total = billed.tokens.input + billed.tokens.output;
+  if (total <= 0n || total > BigInt(Number.MAX_SAFE_INTEGER)) return {};
+  const hasMedia =
+    input.inputHasMedia ||
+    usageHasMedia(input.settledUsage, input.rawUsage) ||
+    responsesOutputHasMedia(input.output, input.overflow || input.outputObserved === false);
+  return { parentTokens: Number(total), hasMedia };
 }
 
 /** The continuation binding of the reply (an untranslated Responses reply to a request that stores), or null. */

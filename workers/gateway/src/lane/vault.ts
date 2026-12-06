@@ -1,4 +1,5 @@
 import type { Background } from "./background.ts";
+import { lowerHexBytes } from "@gray/attest";
 import { parsePlain, toJsonString, type Json } from "@gray/json";
 import { VAULT_RETRY_FIRST_MS, type StackVaultPutResult } from "@gray/lane-wire";
 
@@ -144,7 +145,11 @@ export interface LaneVaultWriter {
 export interface LaneVaultStore {
   vaultSnapshot(relayId: string): RelayVaultSnapshot | null;
   /** The ids of accounts whose refreshed token the snapshot held but no longer stands in, left out (`@gray/relay-connector`). */
-  restoreVaultSnapshot(relayId: string, snapshot: RelayVaultSnapshot | null): readonly string[] | void;
+  restoreVaultSnapshot(
+    relayId: string,
+    snapshot: RelayVaultSnapshot | null,
+    options?: { readonly signingPublicKey?: Uint8Array },
+  ): readonly string[] | void;
   applySealed(value: Json, nowMs: number): Promise<ApplyResult>;
 }
 
@@ -435,6 +440,8 @@ export type VaultPhase =
 
 export class LaneVault implements LoginPins {
   readonly #options: LaneVaultOptions;
+  /** Boot-measured 32-byte Ed25519 key (`LANE_STACK_RELAY_KEY`) explicitly bound on every vault restore (no TOFU). */
+  readonly #relayKeyBytes: Uint8Array;
   /** The measured relay and the image whose `K_vault` seals the records; `rewrap` moves it to a designated image. */
   #binding: RecordBinding;
   readonly #log: (line: Record<string, unknown>) => void;
@@ -468,7 +475,12 @@ export class LaneVault implements LoginPins {
   readonly #background: Background;
 
   constructor(options: LaneVaultOptions) {
+    const relayKeyBytes = lowerHexBytes(options.relayKey);
+    if (relayKeyBytes === null || relayKeyBytes.length !== 32) {
+      throw new Error("vault relayKey must be 64 lower-case hex characters");
+    }
     this.#options = options;
+    this.#relayKeyBytes = relayKeyBytes;
     this.#binding = { relayId: options.relayId, relayKey: options.relayKey, image: options.image };
     this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
     this.#background = options.background ?? ((work) => work);
@@ -702,6 +714,25 @@ export class LaneVault implements LoginPins {
     }
   }
 
+  /**
+   * U-059: after an authoritative `unknown_relay` cleared the in-memory credential store while this
+   * vault stayed `open`, once the same verified relay returns, transition to `closed` inside `#serial`
+   * (bumping the epoch) and re-open from disk/copy. Never overrides a KMS lease `drop()`.
+   */
+  async reloadAfterClear(): Promise<boolean> {
+    if (this.#phase.kind === "dropped" || !this.#leaseAllows()) return false;
+    const needsReopen = await this.#serial(async () => {
+      if (this.#phase.kind !== "open") return false;
+      if (!this.#leaseAllows()) return false;
+      if (this.#options.store.vaultSnapshot(this.#options.relayId) !== null) return false;
+      this.#transitionToClosed("relay_restored");
+      this.#log({ level: "info", event: "lane_vault_reload_after_clear", relay_id: this.#options.relayId, version: this.#version });
+      return true;
+    });
+    if (!needsReopen) return this.#phase.kind === "open" && this.#leaseAllows();
+    return this.ensureOpen();
+  }
+
   async #ensureOpen(allowDropped: boolean): Promise<boolean> {
     if (this.#phase.kind === "open") return this.#leaseAllows();
     if (!this.#leaseAllows()) return false;
@@ -894,7 +925,7 @@ export class LaneVault implements LoginPins {
       return false;
     }
     try {
-      const dropped = this.#options.store.restoreVaultSnapshot(relayId, snapshot) ?? [];
+      const dropped = this.#options.store.restoreVaultSnapshot(relayId, snapshot, { signingPublicKey: this.#relayKeyBytes }) ?? [];
       // A token of an account replaced since (another vendor, another sign-in e-mail, a newer sealed version) is left
       // out, not a reason to keep the whole vault shut: egress signs in or refreshes again.
       if (dropped.length > 0) this.#log({ level: "warn", event: "lane_vault_tokens_dropped", relay_id: relayId, accounts: dropped.length, account_ids: [...dropped] });
@@ -1274,7 +1305,7 @@ export class LaneVault implements LoginPins {
         // The change is not on the disk: undo it only if this epoch is still open. After a drop or close meanwhile
         // (or a later epoch), never restore a stale snapshot over the cleared or reopened store.
         if (this.#openPhase(epoch) !== null) {
-          this.#options.store.restoreVaultSnapshot(relayId, before);
+          this.#options.store.restoreVaultSnapshot(relayId, before, { signingPublicKey: this.#relayKeyBytes });
         } else if (!this.open) {
           this.#options.store.restoreVaultSnapshot(relayId, null);
         }
@@ -1324,7 +1355,7 @@ export class LaneVault implements LoginPins {
       if (!apply()) return "refused";
       const after = store.vaultSnapshot(relayId);
       // Nothing between here and the write's end may serve the family: the store holds what it held before.
-      store.restoreVaultSnapshot(relayId, before);
+      store.restoreVaultSnapshot(relayId, before, { signingPublicKey: this.#relayKeyBytes });
       try {
         await this.#write("token", after, epoch);
       } catch {
@@ -1873,13 +1904,17 @@ export class LaneVault implements LoginPins {
     const previousAgreed = beforeMerge.state.agreed;
     let dropped: readonly string[] | void;
     try {
-      dropped = store.restoreVaultSnapshot(relayId, {
-        version: merged.version,
-        persist: merged.persist,
-        ...(merged.cred_gen_seq === undefined ? {} : { cred_gen_seq: merged.cred_gen_seq }),
-        accounts: merged.accounts,
-        refreshed: merged.refreshed,
-      });
+      dropped = store.restoreVaultSnapshot(
+        relayId,
+        {
+          version: merged.version,
+          persist: merged.persist,
+          ...(merged.cred_gen_seq === undefined ? {} : { cred_gen_seq: merged.cred_gen_seq }),
+          accounts: merged.accounts,
+          refreshed: merged.refreshed,
+        },
+        { signingPublicKey: this.#relayKeyBytes },
+      );
     } catch (error) {
       this.#syncWanted = false;
       this.#log({ level: "error", event: "lane_vault_merge_failed", relay_id: relayId, reason, copy_version: held.version, code: codeOf(error) });
@@ -1934,7 +1969,7 @@ export class LaneVault implements LoginPins {
           this.drop();
           return;
         }
-        store.restoreVaultSnapshot(relayId, before);
+        store.restoreVaultSnapshot(relayId, before, { signingPublicKey: this.#relayKeyBytes });
         onRollback.state.pacing = previousPacing;
         onRollback.state.pins = previousPins;
         onRollback.state.agreed = previousAgreed;
@@ -1966,6 +2001,45 @@ interface FetchLike {
   fetch(input: string, init?: RequestInit): Promise<Response>;
 }
 
+/** Bounded timeout for local unix-socket `LANE_VAULT_DISK` calls so a stalled disk cannot deadlock per-relay queues. */
+export const LANE_DISK_TIMEOUT_MS = 5_000;
+
+/**
+ * Runs one local unix-socket request against `LANE_VAULT_DISK` (`vault-disk.mjs`) bounded by `timeoutMs`,
+ * covering both header receipt and response-body reading. Aborts the underlying fetch on timeout and clears
+ * its timer on settlement with no unhandled rejection on the losing racer.
+ */
+export async function fetchLaneDiskWithTimeout(
+  binding: FetchLike,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  onTimeout: () => Error,
+): Promise<{ readonly status: number; readonly text: string }> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = onTimeout();
+      controller.abort(error);
+      reject(error);
+    }, timeoutMs);
+  });
+  const requestPromise = (async () => {
+    const response = await binding.fetch(url, { ...init, signal: controller.signal });
+    const text = await response.text();
+    return { status: response.status, text };
+  })();
+  // Avoid unhandled rejections on whichever racer loses after timeout or early failure.
+  requestPromise.catch(() => {});
+  timeoutPromise.catch(() => {});
+  try {
+    return await Promise.race([requestPromise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 const diskAnswerSchema = z.object({ record: z.string().min(1).nullable(), highest_seen: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }).strict();
 const diskRefusalSchema = z.object({ error: z.string(), highest_seen: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }).strict();
 
@@ -1978,13 +2052,23 @@ class VaultClientError extends Error {
   }
 }
 
-/** The supervisor's disk service over the `LANE_VAULT_DISK` binding (vault-disk.mjs). */
-export function vaultDiskClient(binding: FetchLike, url: string = VAULT_DISK_URL): LaneVaultDisk {
+/** The supervisor's disk service over the `LANE_VAULT_DISK` binding (vault-disk.mjs), bounded by `timeoutMs`. */
+export function vaultDiskClient(
+  binding: FetchLike,
+  url: string = VAULT_DISK_URL,
+  options: { readonly timeoutMs?: number } = {},
+): LaneVaultDisk {
+  const timeoutMs = options.timeoutMs ?? LANE_DISK_TIMEOUT_MS;
   return {
     async read() {
-      const response = await binding.fetch(url, { method: "GET" });
-      const text = await response.text();
-      if (response.status !== 200) throw new VaultClientError(`vault_disk_${response.status}`);
+      const { status, text } = await fetchLaneDiskWithTimeout(
+        binding,
+        url,
+        { method: "GET" },
+        timeoutMs,
+        () => new VaultClientError("vault_disk_timeout"),
+      );
+      if (status !== 200) throw new VaultClientError(`vault_disk_${status}`);
       let value: unknown;
       try {
         value = parsePlain(text);
@@ -1996,14 +2080,19 @@ export function vaultDiskClient(binding: FetchLike, url: string = VAULT_DISK_URL
       return { record: parsed.data.record, highestSeen: parsed.data.highest_seen };
     },
     async write(record, version) {
-      const response = await binding.fetch(url, {
-        method: "PUT",
-        headers: { "content-type": "application/json", "x-gray-vault-version": String(version) },
-        body: record,
-      });
-      const text = await response.text();
-      if (response.status === 204) return { written: true };
-      if (response.status === 409) {
+      const { status, text } = await fetchLaneDiskWithTimeout(
+        binding,
+        url,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json", "x-gray-vault-version": String(version) },
+          body: record,
+        },
+        timeoutMs,
+        () => new VaultClientError("vault_disk_timeout"),
+      );
+      if (status === 204) return { written: true };
+      if (status === 409) {
         let value: unknown = null;
         try {
           value = parsePlain(text);
@@ -2013,7 +2102,7 @@ export function vaultDiskClient(binding: FetchLike, url: string = VAULT_DISK_URL
         const parsed = diskRefusalSchema.safeParse(value);
         if (parsed.success) return { refused: parsed.data.highest_seen };
       }
-      throw new VaultClientError(`vault_disk_${response.status}`);
+      throw new VaultClientError(`vault_disk_${status}`);
     },
   };
 }

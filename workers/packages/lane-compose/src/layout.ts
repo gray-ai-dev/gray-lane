@@ -376,6 +376,21 @@ export const STACK_LAYOUT = deepFreeze({
 export type StackLayout = typeof STACK_LAYOUT;
 
 /**
+ * YAML 1.2 Core Schema tags only (U-103): refuses `!!set` (which `yaml` decodes to a JS Set), `!!omap`,
+ * `!!pairs`, `!!merge`, `!!binary`, `!!timestamp`, etc. Single source of truth shared by
+ * `@gray/lane-compose` (`yaml.ts`) and `deploy/tee/app-compose.mjs`.
+ */
+export const YAML_CORE_SCHEMA_TAGS = Object.freeze([
+  "tag:yaml.org,2002:null",
+  "tag:yaml.org,2002:bool",
+  "tag:yaml.org,2002:int",
+  "tag:yaml.org,2002:float",
+  "tag:yaml.org,2002:str",
+  "tag:yaml.org,2002:seq",
+  "tag:yaml.org,2002:map",
+] as const);
+
+/**
  * P2c-2: the problem with lane's `kmsUrlName` value, or null. It is https://<host>[:port][/path] without credentials,
  * query or fragment (the form deploy/tee/bin/kms-lease.mjs dials), never a reserved .invalid host. app-compose.mjs's
  * `--kms-url` and its stack gate use this function too.

@@ -1,6 +1,6 @@
 /// <reference path="../../packages/content/src/node.d.ts" />
 import { createHash } from "node:crypto";
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import {
   CHUNK_SEALED_BYTES,
   ContentBudget,

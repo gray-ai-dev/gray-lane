@@ -70,25 +70,45 @@ const withoutInSession = ({ inSession: _inSession, ...a }: RouteAttempt): RouteA
 /** A row whose document carries `inSession` on any route attempt. */
 const hasInSession = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.inSession !== undefined) === true;
 
+/** A route attempt without `clientAdmitted` (B2): what a bridge before PR #1632 knows. */
+const withoutClientAdmitted = ({ clientAdmitted: _admitted, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `clientAdmitted` on any route attempt. */
+const hasClientAdmitted = (row: RequestIndexMessage["rows"][number]): boolean =>
+  row.routeAttempts?.some((a) => a.clientAdmitted !== undefined) === true;
+
+/** A route attempt without `code` / `relayStatus` (closed-list attempt code + relay 4xx status): what a bridge before Z24 knows. */
+const withoutAttemptCode = ({ code: _code, relayStatus: _relayStatus, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `code` or `relayStatus` on any route attempt. */
+const hasAttemptCode = (row: RequestIndexMessage["rows"][number]): boolean =>
+  row.routeAttempts?.some((a) => a.code !== undefined || a.relayStatus !== undefined) === true;
+
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "client_admitted" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
- * was taken, the newest member first: its route attempts' delivered images (r25), recorded routing estimates (r29),
- * `inSession` (r28), then its routing records' `checks`. Null when the failure is another, or no row carries a member
- * of that kind: the failure stands. Release Z18's bridge (main f95e9fa2f), the oldest any environment runs or rolls
- * back to, refuses all four: it predates delivered images, recorded estimates, and `inSession`, and of `checks` it
- * knows `unapplied` and refuses `relaxed` (2026-11-26, docs/utility-routing.md "Constraints and the price cap"). So an
- * entry at a rolled-back bridge, or before its bridge is deployed, loses only those fields rather than dropping rows.
- * Every other member of a row (the route attempts with their measures and provider failure, the routing record and its
- * preset's source, the content reason `confidential`, the serving entry, a stack route's trace) is one Z18's bridge
- * takes, so a refusal of those is not taken for a missing member. Only a bridge's answer comes here: a document the
- * CVM's own check refused (`laneIndexRowDtoOf` projects nothing it would) was never sent.
+ * was taken, the newest member first: its route attempts' closed-list `code`, delivered images (r25), recorded routing
+ * estimates (r29), `inSession` (r28), then its routing records' `checks`. Null when the failure is another, or no row
+ * carries a member of that kind: the failure stands. Release Z18's bridge (main f95e9fa2f), the oldest any environment
+ * runs or rolls back to, refuses all five: it predates `code`, delivered images, recorded estimates, and `inSession`,
+ * and of `checks` it knows `unapplied` and refuses `relaxed` (2026-11-26, docs/utility-routing.md "Constraints and the
+ * price cap"). So an entry at a rolled-back bridge, or before its bridge is deployed, loses only those fields rather
+ * than dropping rows. Every other member of a row (the route attempts with their measures and provider failure, the
+ * routing record and its preset's source, the content reason `confidential`, the serving entry, a stack route's trace)
+ * is one Z18's bridge takes, so a refusal of those is not taken for a missing member. Only a bridge's answer comes
+ * here: a document the CVM's own check refused (`laneIndexRowDtoOf` projects nothing it would) was never sent.
  */
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(hasClientAdmitted)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutClientAdmitted) })), downgrade: "client_admitted" };
+  }
+  if (message.rows.some(hasAttemptCode)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutAttemptCode) })), downgrade: "attempt_code" };
+  }
   if (message.rows.some(countsImages)) {
     return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutDeliveredImages) })), downgrade: "delivered_images" };
   }
@@ -104,12 +124,23 @@ function withoutRefused(error: unknown, message: RequestIndexMessage): { readonl
   return null;
 }
 
+interface InFlightSinkFlush {
+  promise: Promise<LaneSinkFlush>;
+  pointsRemaining: number;
+  serviceEventsRemaining: number;
+  settled: boolean;
+  countedDropped: boolean;
+}
+
 export class RemoteSinks extends BridgeClient implements Sinks {
   readonly #points: AnalyticsEngineDataPoint[] = [];
   readonly #serviceEvents: Record<string, unknown>[] = [];
-  #flushing: Promise<LaneSinkFlush> | null = null;
+  #flushing: InFlightSinkFlush | null = null;
   readonly #log: (line: Record<string, unknown>) => void;
   #downgrades = 0;
+  #droppedFlushes = 0;
+  #droppedPoints = 0;
+  #droppedServiceEvents = 0;
 
   constructor(options: LaneSinksOptions) {
     super(options);
@@ -119,6 +150,21 @@ export class RemoteSinks extends BridgeClient implements Sinks {
   /** How many times these sinks sent index rows again without a member a bridge refused (`withoutRefused`). */
   get downgrades(): number {
     return this.#downgrades;
+  }
+
+  /** How many in-flight sink flushes were lost because workerd dropped the flushing request's IoContext. */
+  get droppedFlushes(): number {
+    return this.#droppedFlushes;
+  }
+
+  /** Total Analytics Engine points spliced out by dead-IoContext flushes before bridge acceptance. */
+  get droppedPoints(): number {
+    return this.#droppedPoints;
+  }
+
+  /** Total service events spliced out by dead-IoContext flushes before bridge acceptance. */
+  get droppedServiceEvents(): number {
+    return this.#droppedServiceEvents;
   }
 
   /**
@@ -175,27 +221,67 @@ export class RemoteSinks extends BridgeClient implements Sinks {
 
   /**
    * Sends what is buffered and never throws (the main lane's `emitRecord` rule). Coalesces with a
-   * flush in flight; a later flush sends what arrived meanwhile.
+   * flush in flight; a later flush sends what arrived meanwhile. If workerd drops the in-flight
+   * flush's `IoContext`, any unsent points/service events it had already spliced out are counted
+   * once in `droppedPoints`/`droppedServiceEvents`/`droppedFlushes` and logged (`lane_sinks_flush_dropped`).
    */
   async flush(): Promise<LaneSinkFlush> {
-    if (this.#flushing !== null) {
-      await this.#flushing;
-      return this.flush();
+    const waited = new Set<InFlightSinkFlush>();
+    while (this.#flushing !== null) {
+      const inFlight = this.#flushing;
+      if (waited.has(inFlight)) {
+        if (this.#flushing === inFlight) this.#flushing = null;
+        break;
+      }
+      waited.add(inFlight);
+      try {
+        await inFlight.promise;
+      } catch {
+        // `#sendPoints` never throws; a rejection means workerd dropped `inFlight`'s IoContext.
+        if (!inFlight.settled && !inFlight.countedDropped) {
+          inFlight.countedDropped = true;
+          this.#droppedFlushes += 1;
+          this.#droppedPoints += inFlight.pointsRemaining;
+          this.#droppedServiceEvents += inFlight.serviceEventsRemaining;
+          this.#log({
+            level: "warn",
+            event: "lane_sinks_flush_dropped",
+            points: inFlight.pointsRemaining,
+            service_events: inFlight.serviceEventsRemaining,
+            total_dropped_points: this.#droppedPoints,
+            total_dropped_service_events: this.#droppedServiceEvents,
+          });
+        }
+        if (this.#flushing === inFlight) this.#flushing = null;
+      }
+      if (this.#flushing === inFlight) this.#flushing = null;
     }
-    const running = this.#sendPoints();
-    this.#flushing = running;
+    const points = this.#points.splice(0, this.#points.length);
+    const events = this.#serviceEvents.splice(0, this.#serviceEvents.length);
+    if (points.length === 0 && events.length === 0) return { points: 0, serviceEvents: 0, failed: null };
+    const record: InFlightSinkFlush = {
+      promise: undefined as unknown as Promise<LaneSinkFlush>,
+      pointsRemaining: points.length,
+      serviceEventsRemaining: events.length,
+      settled: false,
+      countedDropped: false,
+    };
+    const running = this.#sendPoints(points, events, record);
+    record.promise = running;
+    this.#flushing = record;
     try {
       return await running;
     } finally {
-      if (this.#flushing === running) this.#flushing = null;
+      if (this.#flushing === record) this.#flushing = null;
     }
   }
 
   /** Sends both buffers; a failure in one does not hide the other's count, and neither throws. */
-  async #sendPoints(): Promise<LaneSinkFlush> {
-    const points = this.#points.splice(0, this.#points.length);
-    const events = this.#serviceEvents.splice(0, this.#serviceEvents.length);
-    if (points.length === 0 && events.length === 0) return { points: 0, serviceEvents: 0, failed: null };
+  async #sendPoints(
+    points: readonly AnalyticsEngineDataPoint[],
+    events: readonly Record<string, unknown>[],
+    record: InFlightSinkFlush,
+  ): Promise<LaneSinkFlush> {
     const failures: string[] = [];
     let written = 0;
     if (points.length > 0) {
@@ -203,6 +289,7 @@ export class RemoteSinks extends BridgeClient implements Sinks {
         const dto = lanePointsDtoOf(points);
         const answer = await this.call("records.points", bridgeCall("records.points", RECORDS_TARGET), dto);
         written = asNumber(answer.accepted, "accepted");
+        record.pointsRemaining = Math.max(0, points.length - written);
         if (written !== dto.points.length) failures.push("records_points");
       } catch (error) {
         failures.push(error instanceof Error ? error.name : "error");
@@ -214,11 +301,13 @@ export class RemoteSinks extends BridgeClient implements Sinks {
         const dto = laneServiceEventsDtoOf(events);
         const answer = await this.call("records.service_events", bridgeCall("records.service_events", RECORDS_TARGET), dto);
         const accepted = asNumber(answer.accepted, "accepted");
+        record.serviceEventsRemaining = Math.max(0, events.length - accepted);
         if (accepted !== dto.events.length) failures.push("records_service_events");
       } catch (error) {
         failures.push(error instanceof Error ? error.name : "error");
       }
     }
+    record.settled = true;
     return { points: written, serviceEvents: events.length, failed: failures.length === 0 ? null : failures[0]! };
   }
 }

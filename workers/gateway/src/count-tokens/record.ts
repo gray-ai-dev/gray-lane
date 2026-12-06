@@ -3,7 +3,7 @@
  * attempt and a passed-over route as the record keeps them, the record itself, and the count of the request against
  * its key's minute.
  */
-import { isLocationHint, type LocationHint } from "@gray/config";
+import { isLocationHint, type LocationHint } from "@gray/config/gateway";
 import { ApiError, shapeOf, type ClassifyContext } from "@gray/errors";
 import { type JsonObject, toJsonString } from "@gray/json";
 import { workspaceHome } from "../account.ts";

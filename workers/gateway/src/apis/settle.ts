@@ -12,6 +12,7 @@ import { chargeSidesMismatch, evidenceSides, recordedSides } from "../money.ts";
 import { FREE_NO_USAGE } from "../sinks.ts";
 import { usageRefusalEvent, type UsageOutcome } from "../usage-refusal.ts";
 import { logDeliveredSettleFailed, logWithheld, overloadedBackgroundTiming, resolveWithheld, waitOverloadedDelay, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
+import { chargeUnavailableMode } from "../inference/settlement-delivery.ts";
 import { MODEL_REFUSED, type Attempt, type ApiRunCore } from "./state.ts";
 import { timing, accounts, requestColumns } from "./io.ts";
 import { releaseHold } from "./hold.ts";
@@ -27,7 +28,18 @@ export async function settle(
   attempt: Attempt,
   billed: Billed,
   streamReleased = false,
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: ApiError; readonly code?: string; readonly reason: string; readonly why: string; readonly blameless?: boolean }> {
+): Promise<
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly error: ApiError;
+      readonly code: string;
+      readonly reason: string;
+      readonly why: string;
+      readonly blameless?: boolean;
+      readonly billingUnavailable?: boolean;
+    }
+> {
   // The answer is read: its settle waits what the post phase leaves (inference.ts `settle`).
   run.budget.startPost();
   const candidate = attempt.candidate;
@@ -35,7 +47,7 @@ export async function settle(
   if (billed.kind === "missing") {
     if (run.deps.cfg.usageMissing === "refuse") {
       noteUsage(run, attempt, "refused", "upstream_usage_missing", billed.reason);
-      return { ok: false, error: new ApiError(502, "upstream_usage_missing"), reason: "upstream_usage_missing", why: billed.reason };
+      return { ok: false, error: new ApiError(502, "upstream_usage_missing"), code: "upstream_usage_missing", reason: "upstream_usage_missing", why: billed.reason };
     }
     // Delivered free, as a generation answer without usage is (inference.ts `settleUncharged`; main's
     // `settle_billed` goes through `deliver_free`): the attempt is its route's success that says so, and
@@ -52,7 +64,7 @@ export async function settle(
     return { ok: true };
   }
   const m: Metered = billed.metered;
-  const invalid = (reason: string, why: string) => ({ ok: false as const, error: new ApiError(502, "billing_usage_invalid"), reason, why });
+  const invalid = (reason: string, why: string) => ({ ok: false as const, error: new ApiError(502, "billing_usage_invalid"), code: "billing_usage_invalid", reason, why });
   const evidence = await mediaEvidence({
     model: api.model,
     protocol: run.protocol,
@@ -113,9 +125,10 @@ export async function settle(
   // and a charge that lands later is refunded; a streamed answer whose bytes already reached the client retries
   // settlement in `waitUntil` without releasing the hold for $0 (`settleDeliveredLater`).
   const settled = await settleWithRetry(accounts(run), input, { ...timing(run), budgetMs: run.budget.postWait(run.deps.cfg.accountAdmitBudgetMs) });
-  if (!settled.ok && settled.code === "unavailable") {
+  const billingUnavailable = !settled.ok && settled.code === "unavailable";
+  if (billingUnavailable) {
     const overloaded = settled.overloaded === true;
-    if (streamReleased) {
+    if (chargeUnavailableMode(streamReleased) === "background_settle") {
       settleDeliveredLater(run, attempt, input, evidence, overloaded);
       return {
         ok: false,
@@ -124,6 +137,7 @@ export async function settle(
         reason: "billing_finalize_delayed:unavailable",
         why: settled.message,
         blameless: true,
+        billingUnavailable: true,
       };
     }
     withhold(run, input, attempt.index, overloaded);
@@ -131,7 +145,14 @@ export async function settle(
   if (!settled.ok) {
     // A refusal: released with the reason by the caller. A withheld answer's hold is resolved after the answer (`withhold`).
     if (!run.finalizeInDoubt) run.holdDecided = false;
-    return { ok: false, error: new ApiError(503, "billing_finalize_failed"), reason: `billing_finalize_failed:${settled.code}`, why: settled.message };
+    return {
+      ok: false,
+      error: new ApiError(503, "billing_finalize_failed"),
+      code: "billing_finalize_failed",
+      reason: `billing_finalize_failed:${settled.code}`,
+      why: settled.message,
+      ...(billingUnavailable ? { billingUnavailable: true } : {}),
+    };
   }
   recordChargedOutcome(run, attempt, evidence, settled.amount, settled.chargeSeq);
   return { ok: true };

@@ -30,8 +30,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"hash"
 	"mime"
 	"net/http"
 	"slices"
@@ -100,7 +104,107 @@ type stackChanged struct {
 const (
 	stackValuesIncluded = "included"
 	stackValuesOmitted  = "omitted"
+
+	// Domain tags for canonical streaming SHA-256 commitments over full pre-truncation relay changes.
+	stackBodyChangesHashDomain   = "gray-relay-stack-body-changes/v1\x00"
+	stackHeaderChangesHashDomain = "gray-relay-stack-header-changes/v1\x00"
+	stackChangesHashDomain       = "gray-relay-stack-changes/v1\x00"
 )
+
+// stackBodyChangesMeta holds O(1)-memory streaming overflow accounting and digest from stackChecker
+// over every body change before any cap truncation.
+type stackBodyChangesMeta struct {
+	totalBodyChanges        int
+	omittedBodyAddedBytes   int64
+	omittedBodyRemovedBytes int64
+	bodyChangesSum          [sha256.Size]byte
+}
+
+// stackChangesOverflow is emitted alongside `changed` on an attempt record (and as `relay_stack.changes_overflow`
+// in the inner stack receipt) whenever `changed` omits values or drops entries past stackChangedMaxBytes.
+type stackChangesOverflow struct {
+	ValuesOmitted             bool   `json:"values_omitted"`
+	TotalBodyChanges          int    `json:"total_body_changes"`
+	TotalHeaderChanges        int    `json:"total_header_changes"`
+	OmittedBodyChanges        int    `json:"omitted_body_changes"`
+	OmittedHeaderChanges      int    `json:"omitted_header_changes"`
+	OmittedBodyAddedBytes     int64  `json:"omitted_body_added_bytes"`
+	OmittedBodyRemovedBytes   int64  `json:"omitted_body_removed_bytes"`
+	OmittedHeaderAddedBytes   int64  `json:"omitted_header_added_bytes"`
+	OmittedHeaderRemovedBytes int64  `json:"omitted_header_removed_bytes"`
+	TotalHeaderAddedBytes     int64  `json:"total_header_added_bytes"`
+	TotalHeaderRemovedBytes   int64  `json:"total_header_removed_bytes"`
+	ChangesSHA256             string `json:"changes_sha256"`
+	BodyChangesSHA256         string `json:"body_changes_sha256"`
+	HeaderChangesSHA256       string `json:"header_changes_sha256"`
+	BodyJCSSHA256             string `json:"body_jcs_sha256"`
+}
+
+func writeHashLenPrefixed(h hash.Hash, s string) {
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(s))
+}
+
+func emptyStackBodyChangesSum() [sha256.Size]byte {
+	return sha256.Sum256([]byte(stackBodyChangesHashDomain))
+}
+
+func hashStackBodyChangesFallback(entries []stackChange) [sha256.Size]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(stackBodyChangesHashDomain))
+	for _, entry := range entries {
+		writeHashLenPrefixed(h, entry.Op)
+		writeHashLenPrefixed(h, entry.Path)
+		writeHashLenPrefixed(h, "")
+		writeHashLenPrefixed(h, entry.ValueJCS)
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
+func hashStackHeaderChangesSum(headers []stackChange, base, sent, relay http.Header) [sha256.Size]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(stackHeaderChangesHashDomain))
+	for _, entry := range headers {
+		beforeVal := ""
+		addedVal := entry.Value
+		if entry.Name == "accept-encoding" {
+			if relay != nil {
+				beforeVal = joinValues("", relay.Values("Accept-Encoding"))
+			}
+			if sent != nil {
+				addedVal = joinValues("", sent.Values("Accept-Encoding"))
+			}
+		} else {
+			if entry.Op != "add" && base != nil {
+				beforeVal = joinValues("", base.Values(entry.Name))
+			}
+			if entry.Op != "remove" && sent != nil {
+				addedVal = joinValues("", sent.Values(entry.Name))
+			}
+		}
+		writeHashLenPrefixed(h, entry.Op)
+		writeHashLenPrefixed(h, entry.Name)
+		writeHashLenPrefixed(h, beforeVal)
+		writeHashLenPrefixed(h, addedVal)
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
+func combineStackChangesSum(bodySum, headerSum [sha256.Size]byte) [sha256.Size]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(stackChangesHashDomain))
+	_, _ = h.Write(bodySum[:])
+	_, _ = h.Write(headerSum[:])
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
 
 // keeps is whether the top-level member name keeps a limit, so a difference there stays a refusal. A relay's change to
 // cache_control or to a prompt_cache* member is its change, declared like any other: P7 of docs/relay-changes-v2.md
@@ -309,13 +413,25 @@ func (c *stackChecker) diffElements(path string, left, right []jsontext.Value) {
 	}
 }
 
-// change records one body change; past stackChangeKeepMax entries it only counts.
+// change records one body change; past stackChangeKeepMax entries it only counts, while still streaming
+// every change into bodyDiffHash in O(1) memory so overflow digests cover the complete diff.
 func (c *stackChecker) change(op, path string, removed, added jsontext.Value) {
 	removedText, addedText := canonicalText(removed), canonicalText(added)
 	c.removedBytes += int64(len(removedText))
 	c.addedBytes += int64(len(addedText))
+	c.totalBodyChanges++
+	if c.bodyDiffHash == nil {
+		c.bodyDiffHash = sha256.New()
+		_, _ = c.bodyDiffHash.Write([]byte(stackBodyChangesHashDomain))
+	}
+	writeHashLenPrefixed(c.bodyDiffHash, op)
+	writeHashLenPrefixed(c.bodyDiffHash, path)
+	writeHashLenPrefixed(c.bodyDiffHash, removedText)
+	writeHashLenPrefixed(c.bodyDiffHash, addedText)
 	if len(c.changes) >= stackChangeKeepMax {
 		c.omitted++
+		c.omittedBodyAddedBytes += int64(len(addedText))
+		c.omittedBodyRemovedBytes += int64(len(removedText))
 		return
 	}
 	entry := stackChange{Op: op, Path: path, RemovedBytes: len(removedText), AddedBytes: len(addedText)}
@@ -327,6 +443,21 @@ func (c *stackChecker) change(op, path string, removed, added jsontext.Value) {
 		}
 	}
 	c.changes = append(c.changes, entry)
+}
+
+// bodyChangesMeta returns the streaming body change metadata and SHA-256 commitment, or nil when no body changed.
+func (c *stackChecker) bodyChangesMeta() *stackBodyChangesMeta {
+	if c.totalBodyChanges == 0 {
+		return nil
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], c.bodyDiffHash.Sum(nil))
+	return &stackBodyChangesMeta{
+		totalBodyChanges:        c.totalBodyChanges,
+		omittedBodyAddedBytes:   c.omittedBodyAddedBytes,
+		omittedBodyRemovedBytes: c.omittedBodyRemovedBytes,
+		bodyChangesSum:          sum,
+	}
 }
 
 // bodyChanged is the S18 answer's `changed`, or nil when the relay changed nothing outside the declared rules.
@@ -356,8 +487,16 @@ func marshalStackChanged(changed stackChanged) []byte {
 // within stackChangedMaxBytes. Over the bound it drops every value (`values: omitted`), then entries from the end,
 // body first, counting them in `omitted`; the byte totals always cover every change. Nil when nothing changed.
 func encodeStackChanged(body *stackChanged, headers []stackChange) json.RawMessage {
+	changed, _ := encodeStackChangedWithOverflow(body, nil, headers, nil, nil, nil, "")
+	return changed
+}
+
+// encodeStackChangedWithOverflow builds both the bounded `changed` payload (within stackChangedMaxBytes) and,
+// whenever values are omitted or entries are dropped, a fixed-size `changes_overflow` payload containing exact
+// per-side counts, omitted byte totals and SHA-256 commitments over all pre-truncation body and header changes.
+func encodeStackChangedWithOverflow(body *stackChanged, bodyMeta *stackBodyChangesMeta, headers []stackChange, baseHeader, sentHeader, relayHeader http.Header, forwardedJCSSHA256 string) (json.RawMessage, json.RawMessage) {
 	if body == nil && len(headers) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := stackChanged{Body: []stackChange{}, Headers: slices.Clone(headers), Values: stackValuesIncluded}
 	if out.Headers == nil {
@@ -379,9 +518,33 @@ func encodeStackChanged(body *stackChanged, headers []stackChange) json.RawMessa
 	}
 	if out.Values == stackValuesIncluded {
 		if text := marshalStackChanged(out); text != nil && len(text) <= stackChangedMaxBytes {
-			return text
+			return text, nil
 		}
 	}
+
+	var totalHeaderAdded, totalHeaderRemoved int64
+	for _, entry := range headers {
+		totalHeaderAdded += int64(entry.AddedBytes)
+		totalHeaderRemoved += int64(entry.RemovedBytes)
+	}
+	totalBodyChanges := 0
+	omittedBodyChanges := 0
+	var omittedBodyAdded, omittedBodyRemoved int64
+	if body != nil {
+		if bodyMeta != nil {
+			totalBodyChanges = bodyMeta.totalBodyChanges
+			omittedBodyChanges = body.Omitted
+			omittedBodyAdded = bodyMeta.omittedBodyAddedBytes
+			omittedBodyRemoved = bodyMeta.omittedBodyRemovedBytes
+		} else {
+			totalBodyChanges = len(body.Body) + body.Omitted
+			omittedBodyChanges = body.Omitted
+		}
+	}
+	totalHeaderChanges := len(headers)
+	omittedHeaderChanges := 0
+	var omittedHeaderAdded, omittedHeaderRemoved int64
+
 	out.Values = stackValuesOmitted
 	for _, list := range [][]stackChange{out.Body, out.Headers} {
 		for index := range list {
@@ -393,8 +556,9 @@ func encodeStackChanged(body *stackChanged, headers []stackChange) json.RawMessa
 		// Drop entries worth the excess (and room for the count's digits), then measure again.
 		excess := len(text) - stackChangedMaxBytes + 8
 		for excess > 0 && len(out.Body)+len(out.Headers) > 0 {
+			fromBody := len(out.Body) > 0
 			list := &out.Body
-			if len(out.Body) == 0 {
+			if !fromBody {
 				list = &out.Headers
 			}
 			last := (*list)[len(*list)-1]
@@ -402,10 +566,54 @@ func encodeStackChanged(body *stackChanged, headers []stackChange) json.RawMessa
 			excess -= len(entry) + 1
 			*list = (*list)[:len(*list)-1]
 			out.Omitted++
+			if fromBody {
+				omittedBodyChanges++
+				omittedBodyAdded += int64(last.AddedBytes)
+				omittedBodyRemoved += int64(last.RemovedBytes)
+			} else {
+				omittedHeaderChanges++
+				omittedHeaderAdded += int64(last.AddedBytes)
+				omittedHeaderRemoved += int64(last.RemovedBytes)
+			}
 		}
 		text = marshalStackChanged(out)
 	}
-	return text
+
+	var bodySum [sha256.Size]byte
+	switch {
+	case bodyMeta != nil:
+		bodySum = bodyMeta.bodyChangesSum
+	case body == nil:
+		bodySum = emptyStackBodyChangesSum()
+	default:
+		bodySum = hashStackBodyChangesFallback(body.Body)
+	}
+	headerSum := hashStackHeaderChangesSum(headers, baseHeader, sentHeader, relayHeader)
+	combinedSum := combineStackChangesSum(bodySum, headerSum)
+	overflowDoc := stackChangesOverflow{
+		ValuesOmitted:             true,
+		TotalBodyChanges:          totalBodyChanges,
+		TotalHeaderChanges:        totalHeaderChanges,
+		OmittedBodyChanges:        omittedBodyChanges,
+		OmittedHeaderChanges:      omittedHeaderChanges,
+		OmittedBodyAddedBytes:     omittedBodyAdded,
+		OmittedBodyRemovedBytes:   omittedBodyRemoved,
+		OmittedHeaderAddedBytes:   omittedHeaderAdded,
+		OmittedHeaderRemovedBytes: omittedHeaderRemoved,
+		TotalHeaderAddedBytes:     totalHeaderAdded,
+		TotalHeaderRemovedBytes:   totalHeaderRemoved,
+		ChangesSHA256:             hex.EncodeToString(combinedSum[:]),
+		BodyChangesSHA256:         hex.EncodeToString(bodySum[:]),
+		HeaderChangesSHA256:       hex.EncodeToString(headerSum[:]),
+		BodyJCSSHA256:             forwardedJCSSHA256,
+	}
+	var overflowBuf bytes.Buffer
+	enc := json.NewEncoder(&overflowBuf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(overflowDoc); err != nil {
+		return text, nil
+	}
+	return text, bytes.TrimSuffix(overflowBuf.Bytes(), []byte("\n"))
 }
 
 // ---------------------------------------------------------------------------------------------------

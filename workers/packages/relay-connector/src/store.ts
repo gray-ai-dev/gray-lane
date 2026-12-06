@@ -102,6 +102,8 @@ interface RelayState {
   persist: boolean;
   /** AF-06.3: relay-wide monotonic credential-generation counter (S33: CSPRNG 48-bit seed + 1 per credential transition). */
   credGenSeq: bigint;
+  /** N-1: 32-byte Ed25519 public key that authenticated this relay's active pool (always bound at write/restore; never TOFU). */
+  signingPublicKey: Uint8Array;
 }
 
 /**
@@ -419,8 +421,8 @@ export class RelayCredentialStore implements AccountMembership {
     }
   }
 
-  /** Decrypt one envelope with this boot's intake key and check the relay's signature over its payload. */
-  async #openSigned(value: Json): Promise<{ readonly relayId: string; readonly payload: Json }> {
+  /** Decrypt one envelope with this boot's intake key and check the relay's signature over its payload (side-effect free). */
+  async #openSigned(value: Json): Promise<{ readonly relayId: string; readonly payload: Json; readonly publicKey: Uint8Array }> {
     const message = parseSealedCredential(value);
     if (message.keyId !== this.#intakeKey.keyId) throw new RelayConnectorError("unknown_intake_key", "key_id");
     if (message.keysetDigest !== this.#keysetDigest) throw new RelayConnectorError("attestation_mismatch", "keyset_digest");
@@ -459,13 +461,19 @@ export class RelayCredentialStore implements AccountMembership {
     // writes the removed relay's accounts back (and a new key could have its accounts replaced by an
     // old key's bundle).
     if (!sameBytes(this.#keys.publicKeyFor(relayId), publicKey)) throw new RelayConnectorError("unknown_relay");
-    return { relayId, payload: signed.payload };
+    return { relayId, payload: signed.payload, publicKey: publicKey.slice() };
   }
 
   async #apply(value: Json, nowMs: number): Promise<ApplyResult> {
-    const { relayId, payload: signedPayload } = await this.#openSigned(value);
+    const { relayId, payload: signedPayload, publicKey } = await this.#openSigned(value);
     const payload = parseCredentialPayload(signedPayload);
-    const state = this.#relays.get(relayId);
+    let state = this.#relays.get(relayId);
+    if (state !== undefined && !sameBytes(publicKey, state.signingPublicKey)) {
+      // N-1: the message authenticated under a rotated key after an in-place swap; evict the old
+      // key's pool before applying updates or replacing it with a new bundle (high-water survives).
+      this.removeRelay(relayId);
+      state = undefined;
+    }
     const floor = state !== undefined ? state.version : this.#highWater.get(relayId);
     if (floor !== undefined) {
       if (payload.version === floor) throw new RelayConnectorError("bundle_replay", "version");
@@ -473,11 +481,11 @@ export class RelayCredentialStore implements AccountMembership {
     }
     const nowSecs = BigInt(Math.floor(nowMs / 1000));
     if ("accounts" in payload) {
-      this.#applyBundle(relayId, payload, state, nowSecs);
+      this.#applyBundle(relayId, payload, state, nowSecs, publicKey);
       return { ok: true, relay_id: relayId, version: payload.version, kind: "bundle", accounts: payload.accounts.length };
     }
     if ("revoke" in payload) {
-      this.#applyRevoke(relayId, payload, state);
+      this.#applyRevoke(relayId, payload, state, publicKey);
       return { ok: true, relay_id: relayId, version: payload.version, kind: "revoke", accounts: this.#accountsOf(relayId).length };
     }
     this.#applyUpdate(relayId, payload, state, nowSecs);
@@ -506,7 +514,7 @@ export class RelayCredentialStore implements AccountMembership {
     this.#highWater.set(relayId, next);
   }
 
-  #applyBundle(relayId: string, bundle: CredentialBundle, state: RelayState | undefined, nowSecs: bigint): void {
+  #applyBundle(relayId: string, bundle: CredentialBundle, state: RelayState | undefined, nowSecs: bigint, publicKey: Uint8Array): void {
     checkBundleFreshness(bundle, nowSecs, this.#maxSkewSeconds);
     if (bundle.accounts.length > this.#maxAccountsPerRelay) throw new RelayConnectorError("invalid_bundle", "accounts");
     const replaced = state?.accountIds.size ?? 0;
@@ -534,7 +542,15 @@ export class RelayCredentialStore implements AccountMembership {
       }
       state.accountIds.clear();
     }
-    const next = state ?? { version: 0n, expiresAt: 0n, accountIds: new Set<string>(), persist: true, credGenSeq: this.#initialCredGenSeq() };
+    const next = state ?? {
+      version: 0n,
+      expiresAt: 0n,
+      accountIds: new Set<string>(),
+      persist: true,
+      credGenSeq: this.#initialCredGenSeq(),
+      signingPublicKey: publicKey.slice(),
+    };
+    next.signingPublicKey = publicKey.slice();
     for (const account of bundle.accounts) {
       const prevAccount = previous.get(account.account_id);
       const prevEff = previousEffective.get(account.account_id);
@@ -615,7 +631,7 @@ export class RelayCredentialStore implements AccountMembership {
   }
 
   /** A signed removal: one account, or every account of the relay. Revocations share the version. */
-  #applyRevoke(relayId: string, revocation: CredentialRevoke, state: RelayState | undefined): void {
+  #applyRevoke(relayId: string, revocation: CredentialRevoke, state: RelayState | undefined, publicKey: Uint8Array): void {
     if (revocation.revoke === "account") {
       const existing = this.#accounts.get(revocation.account_id);
       if (state === undefined || existing === undefined || existing.relay_id !== relayId) {
@@ -628,7 +644,15 @@ export class RelayCredentialStore implements AccountMembership {
       this.#recordHighWater(relayId, revocation.version);
       return;
     }
-    const next = state ?? { version: 0n, expiresAt: 0n, accountIds: new Set<string>(), persist: true, credGenSeq: this.#initialCredGenSeq() };
+    const next = state ?? {
+      version: 0n,
+      expiresAt: 0n,
+      accountIds: new Set<string>(),
+      persist: true,
+      credGenSeq: this.#initialCredGenSeq(),
+      signingPublicKey: publicKey.slice(),
+    };
+    next.signingPublicKey = publicKey.slice();
     for (const accountId of next.accountIds) {
       this.#accounts.delete(accountId);
       this.#refreshed.delete(accountId);
@@ -693,19 +717,22 @@ export class RelayCredentialStore implements AccountMembership {
 
   /**
    * The only way out of the store: the exact auth headers for the credential's class, scoped to the
-   * caller's relay. Throws `unknown_account` for an id that no accepted bundle holds, that belongs
-   * to another relay, or that has been revoked; `bundle_expired` once the accepted bundle's
-   * `expires_at` has passed; and `credential_expired` for a credential past its own expiry (an
-   * OAuth token's `exp` included).
+   * caller's relay. Side-effect free: throws `unknown_account` for an id that no accepted bundle
+   * holds, that belongs to another relay, or that has been revoked; `unknown_relay` when the
+   * registry no longer publishes the relay's key or rotated it to another key (N-1);
+   * `bundle_expired` once the accepted bundle's `expires_at` has passed; and `credential_expired`
+   * for a credential past its own expiry (an OAuth token's `exp` included).
    */
   upstreamAuth(accountId: string, nowMs: number, relayId: string): UpstreamAuth {
     const account = this.#accounts.get(accountId);
     if (account === undefined || account.relay_id !== relayId) throw new RelayConnectorError("unknown_account");
-    // A relay whose key the registry no longer publishes is revoked for use as well as for intake;
-    // the gateway should still call `removeRelay` to free the memory and the version state.
-    if (this.#keys.publicKeyFor(relayId) === null) throw new RelayConnectorError("unknown_relay");
+    // A relay whose key the registry no longer publishes — or rotated in-place to another key (N-1) —
+    // is refused for use without mutating store state; the gateway owns cleanup via `removeRelay`.
+    const currentKey = this.#keys.publicKeyFor(relayId);
+    if (currentKey === null) throw new RelayConnectorError("unknown_relay");
     const state = this.#relays.get(relayId);
     if (state === undefined) throw new RelayConnectorError("unknown_account");
+    if (!sameBytes(currentKey, state.signingPublicKey)) throw new RelayConnectorError("unknown_relay");
     const nowSecs = BigInt(Math.floor(nowMs / 1000));
     if (nowSecs >= state.expiresAt) throw new RelayConnectorError("bundle_expired");
     const auth = upstreamHeaders(account.vendor, account.credential, nowMs);
@@ -716,14 +743,16 @@ export class RelayCredentialStore implements AccountMembership {
   /**
    * A relay's accounts with their sealed credentials, for a relay stack's entry only (§8, S28): the
    * entry serves them to the relay's own container and hashes their header form for egress (S15).
-   * Sorted by account id. Empty for a relay with no accepted bundle, for one whose key the registry
-   * no longer publishes, and once the accepted bundle's `expires_at` has passed (the relay's own
-   * bound on every use, as `upstreamAuth` applies it). A credential past its own expiry is returned:
-   * the relay owns its refresh (a sealed update replaces it) and the vendor refuses a stale token.
+   * Side-effect free and sorted by account id. Empty for a relay with no accepted bundle, for one
+   * whose key the registry no longer publishes or rotated in-place (N-1), and once the accepted
+   * bundle's `expires_at` has passed (the relay's own bound on every use, as `upstreamAuth` applies
+   * it). A credential past its own expiry is returned: the relay owns its refresh (a sealed update
+   * replaces it) and the vendor refuses a stale token.
    */
   stackAccounts(relayId: string, nowMs: number): readonly StackSealedAccount[] {
     const state = this.#relays.get(relayId);
-    if (state === undefined || this.#keys.publicKeyFor(relayId) === null) return [];
+    const currentKey = this.#keys.publicKeyFor(relayId);
+    if (state === undefined || currentKey === null || !sameBytes(currentKey, state.signingPublicKey)) return [];
     if (BigInt(Math.floor(nowMs / 1000)) >= state.expiresAt) return [];
     return this.#accountsOf(relayId)
       .map((account) => {
@@ -755,7 +784,8 @@ export class RelayCredentialStore implements AccountMembership {
    * credential of version `basedOn` and any older one, so the container's `/credentials` and egress's table follow
    * it; a sealed version past `basedOn` with another token (a new family in the relay's file or source) wins, and one
    * that seals the same token again, or the same `sign_in` account, keeps it (D9, `sameSealed`). False when the account
-   * is not this relay's, the token is not an access token of it, or a newer sealed token is held.
+   * is not this relay's, the token is not an access token of it, the relay's registered key rotated to another key, or a
+   * newer sealed token is held.
    *
    * A `password` account's token (its sign-in inside the VM, or egress's refresh of it) exists only in the VM, so no
    * sealed version replaces it: it stands in for as long as the sealed credential is a password for the same e-mail
@@ -766,6 +796,8 @@ export class RelayCredentialStore implements AccountMembership {
     const account = this.#accounts.get(accountId);
     const state = this.#relays.get(relayId);
     if (account === undefined || state === undefined || account.relay_id !== relayId || credential.type !== "oauth_access_token") return false;
+    const currentKey = this.#keys.publicKeyFor(relayId);
+    if (currentKey !== null && !sameBytes(currentKey, state.signingPublicKey)) return false;
     const username = loginOf(account.credential);
     const candidate: RefreshedToken = {
       relayId,
@@ -819,12 +851,10 @@ export class RelayCredentialStore implements AccountMembership {
     if (account === undefined || !this.#standsIn(account, token)) this.#refreshed.delete(accountId);
   }
 
-  /** The account's effective credential and generation: standing-in refreshed token if valid, else sealed account. */
+  /** The account's effective credential and generation: standing-in refreshed token if valid, else sealed account (side-effect free). */
   #currentEffective(relayId: string, account: StoredAccount): { readonly credential: Credential; readonly credGen: bigint } {
     const refreshed = this.#refreshed.get(account.account_id);
-    if (refreshed === undefined || refreshed.relayId !== relayId) return { credential: account.credential, credGen: account.credGen };
-    if (!this.#standsIn(account, refreshed)) {
-      this.#refreshed.delete(account.account_id);
+    if (refreshed === undefined || refreshed.relayId !== relayId || !this.#standsIn(account, refreshed)) {
       return { credential: account.credential, credGen: account.credGen };
     }
     return { credential: refreshed.credential, credGen: refreshed.credGen };
@@ -832,12 +862,13 @@ export class RelayCredentialStore implements AccountMembership {
 
   /**
    * The accepted bundle's `expires_at` for a relay stack's report (S42 `boot.lease_expires_at_s`, S45):
-   * the second from which `stackAccounts` serves nothing. Null for a relay with no accepted bundle and for
-   * one whose key the registry no longer publishes (it serves nothing whatever its lease says).
+   * the second from which `stackAccounts` serves nothing. Side-effect free; null for a relay with no
+   * accepted bundle and for one whose key the registry no longer publishes or rotated in-place (N-1).
    */
   stackLease(relayId: string): bigint | null {
     const state = this.#relays.get(relayId);
-    if (state === undefined || this.#keys.publicKeyFor(relayId) === null) return null;
+    const currentKey = this.#keys.publicKeyFor(relayId);
+    if (state === undefined || currentKey === null || !sameBytes(currentKey, state.signingPublicKey)) return null;
     // P2e: a lease-gated store's accounts have no bundle end; the report's `kms_lease` says when they stop.
     if (state.expiresAt === NO_EXPIRY) return null;
     return state.expiresAt;
@@ -845,7 +876,7 @@ export class RelayCredentialStore implements AccountMembership {
 
   /**
    * P2e (docs/design/relay-no-always-on-host.md §3.1): the relay's accounts, its sealed version, its H13 choice and the
-   * tokens refreshed inside the VM, for its vault to seal. Null for a relay the store holds nothing of.
+   * tokens refreshed inside the VM, for its vault to seal. Side-effect free; null for a relay the store holds nothing of.
    */
   vaultSnapshot(relayId: string): RelayVaultSnapshot | null {
     const state = this.#relays.get(relayId);
@@ -881,19 +912,30 @@ export class RelayCredentialStore implements AccountMembership {
   /**
    * P2e: put a relay's accounts back as its vault holds them (`vaultSnapshot`), replacing whatever the store holds of the
    * relay: the boot's load, and the undo of a change whose record could not be written. Only a lease-gated store takes
-   * one: the accounts have no bundle end, the KMS lease is their bound. `null` removes the relay. Nothing changes when an
-   * account's check fails (a credential not of its vendor's class, an id twice or another relay's, more accounts than
-   * the bounds): `invalid_credential`, `invalid_bundle` or `duplicate_account`, thrown. A refreshed token that does not
-   * stand in for its account as the snapshot holds it (no such account, another vendor's or e-mail's, an older version's:
-   * a record written before such tokens were dropped) is left out, not refused: the ids of those accounts are returned,
-   * for the caller's log.
+   * one: the accounts have no bundle end, the KMS lease is their bound. `null` removes the relay.
+   *
+   * Key binding (no TOFU): a non-null restore binds the restored pool to `options.signingPublicKey` when supplied (e.g.
+   * the boot-measured `LANE_STACK_RELAY_KEY` the vault's `K_vault` is HKDF-bound to), or else to the relay's current key
+   * in `this.#keys`. If neither provides a 32-byte key, the restore fails closed with `unknown_relay` without mutating
+   * the store. Nothing changes when an account's check fails (a credential not of its vendor's class, an id twice or
+   * another relay's, more accounts than the bounds): `invalid_credential`, `invalid_bundle` or `duplicate_account`,
+   * thrown. A refreshed token that does not stand in for its account as the snapshot holds it (no such account, another
+   * vendor's or e-mail's, an older version's: a record written before such tokens were dropped) is left out, not refused:
+   * the ids of those accounts are returned, for the caller's log.
    */
-  restoreVaultSnapshot(relayId: string, snapshot: RelayVaultSnapshot | null): readonly string[] {
+  restoreVaultSnapshot(
+    relayId: string,
+    snapshot: RelayVaultSnapshot | null,
+    options?: { readonly signingPublicKey?: Uint8Array },
+  ): readonly string[] {
     if (!this.#leaseGated) throw new Error("only a lease-gated store restores a vault's accounts");
     if (snapshot === null) {
       this.removeRelay(relayId);
       return [];
     }
+    const boundKey = options?.signingPublicKey ?? this.#keys.publicKeyFor(relayId);
+    if (boundKey === null) throw new RelayConnectorError("unknown_relay");
+    if (boundKey.length !== 32) throw new Error("a relay Ed25519 public key is 32 bytes");
     if (snapshot.accounts.length > this.#maxAccountsPerRelay) throw new RelayConnectorError("invalid_bundle", "accounts");
     const replaced = this.#relays.get(relayId)?.accountIds.size ?? 0;
     if (this.#accounts.size - replaced + snapshot.accounts.length > this.#maxTotalAccounts) throw new RelayConnectorError("invalid_bundle", "accounts");
@@ -922,7 +964,14 @@ export class RelayCredentialStore implements AccountMembership {
     }
     const baseSeq = snapshot.cred_gen_seq !== undefined ? snapshot.cred_gen_seq : snapshot.accounts.length === 0 && snapshot.refreshed.length === 0 ? 0n : 1n;
     const credGenSeq = baseSeq > maxGen ? baseSeq : maxGen;
-    const state: RelayState = { version: snapshot.version, expiresAt: NO_EXPIRY, accountIds: new Set<string>(), persist: snapshot.persist, credGenSeq };
+    const state: RelayState = {
+      version: snapshot.version,
+      expiresAt: NO_EXPIRY,
+      accountIds: new Set<string>(),
+      persist: snapshot.persist,
+      credGenSeq,
+      signingPublicKey: boundKey.slice(),
+    };
     for (const account of snapshot.accounts) {
       const login = loginOf(account.credential);
       // A record from before `login_since`: the sign-in its own token names (a token of the same e-mail) is the start.

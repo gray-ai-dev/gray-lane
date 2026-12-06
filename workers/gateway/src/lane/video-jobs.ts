@@ -1,6 +1,6 @@
 import { releaseWithRetry, settleWithRetry, type ReleaseResult, type RetryTiming, type ScalarRecord, type SettleInput, type ShardLocator } from "@gray/account";
 import { overloadedBackgroundTiming, waitOverloadedDelay, withheldTiming } from "../withheld.ts";
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { readVideoObject, type VideoObject } from "@gray/lane";
 import { passedClientHeaders, videoJobClosed, type LaneVideoJob, type LaneVideoJobChange, type VideoBillingReason, type VideoJobFailure, type VideoLeaseAction } from "@gray/lane-wire";
 import { accrualId, checkEvidence, customerRates, evidenceHash, parseEvidence, storedEvidence, usageCost } from "@gray/ledger-keys";

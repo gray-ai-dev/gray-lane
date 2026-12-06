@@ -1,4 +1,4 @@
-import type { DeployEnv, LocationHint } from "@gray/config";
+import type { DeployEnv, LocationHint } from "@gray/config/gateway";
 import type { EntryNode, EntryRegion, EntryReplica, ServingEntry } from "@gray/request-index";
 
 /**

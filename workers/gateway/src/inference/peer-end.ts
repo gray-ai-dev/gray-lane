@@ -199,6 +199,7 @@ export function peerEndedOutcome(end: PeerEndDto, head: PeerHeadDto, body: Uint8
       kind: "not_dialed",
       code: end.code ?? "peer_invalid",
       ...(end.decline_retry_after_ms === undefined ? {} : { declineRetryAfterMs: Number(end.decline_retry_after_ms) }),
+      ...(end.relay_status === undefined ? {} : { relayStatus: Number(end.relay_status) }),
     };
   }
   // The stack VM's attempt whose error it released is `served_attempt`; its group in the inner receipt lists what the

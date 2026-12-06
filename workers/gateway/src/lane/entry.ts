@@ -1,7 +1,7 @@
 import { bytesToLowerHex, dstackGuestAgentQuoter, ed25519Sign, isReceiptRelayImage, isU64, isValidNonce, type Quoter } from "@gray/attest";
 import { declaredPath } from "@gray/client-apps";
 import { LANE_RELAY_ID_PATTERN } from "@gray/control";
-import { laneGatewayConfig, type GatewayConfig } from "@gray/config";
+import { laneGatewayConfig, type GatewayConfig } from "@gray/config/gateway";
 import { allowOf, ApiError, isPublicPath, noApi, shapeOf, wrongMethod } from "@gray/errors";
 import { ACME_NAMES_MAX } from "@gray/lane-wire";
 import { newRequestId } from "@gray/ledger-keys";
@@ -37,6 +37,7 @@ import { remoteVideoStore } from "./remote/video.ts";
 import { RemoteReceiptObjects } from "./remote/receipts.ts";
 import { BootAttestation, bootCollateral } from "./receipt-boot.ts";
 import { ReceiptPersister } from "./receipt-persist.ts";
+import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { Outbound } from "../outbound.ts";
 import { VideoJobPolls, videoJobIo } from "./video-jobs.ts";
@@ -65,6 +66,7 @@ import { EntryStackKeysCache, EntryStackKeysClient } from "./entry-stack-keys.ts
 import type { EntryReplica } from "@gray/request-index";
 import { API_FORWARD_HEADER, ENTRY_REFUSALS_PATH, isUnclassifiedKmsLeaseDenial, VIDEO_LEASE_MS } from "@gray/lane-wire";
 import { apiForwardOf, forwardedPath, forwardToApi, SERVED_BY_HEADER, type ApiForward } from "./api-forward.ts";
+import { SingleFlight } from "./single-flight.ts";
 import type { LanePeers, LaneVideos } from "./types.ts";
 
 /**
@@ -238,7 +240,8 @@ export interface LaneGatewayEnv extends LaneEnv {
   readonly LANE_STACK_RELAY_PREVIOUS?: unknown;
   /**
    * The boot's measured relay key (`gray-stack-identity`'s `public_key`, 64 hex), which the entrypoint read from the
-   * guest agent; stack layout only. What gray-relay's debug fetch is checked against (docs/design/relay-debug-sharing.md).
+   * guest agent; stack layout only (required). Authenticates every relay-signed push on a stack VM (credentials/vault,
+   * boot boxes, login sessions, policy bundles, debug fetches), never a key Gray's snapshot names (P0-14).
    */
   readonly LANE_STACK_RELAY_KEY?: unknown;
   /** `true`: this default-layout lane is an entry that routes stack routes over the peer hop (`peersOf`); off otherwise. */
@@ -504,6 +507,8 @@ export function laneStackSettings(
   cfg: GatewayConfig,
 ): {
   readonly relayId: string;
+  /** P0-14: the boot's measured relay Ed25519 public key (LANE_STACK_RELAY_KEY, 64 lowercase hex). */
+  readonly relayKey: string;
   /** Null in the empty slot (P2d). */
   readonly relayImage: string | null;
   /** P7: the image the designation replaced; null when it names none (and in phase 1). */
@@ -516,12 +521,16 @@ export function laneStackSettings(
 } | null {
   const problems: string[] = [];
   const relayId = textBinding(env, "LANE_STACK_RELAY_ID", problems);
+  const relayKey = textBinding(env, "LANE_STACK_RELAY_KEY", problems);
   const relayImage = textBinding(env, "LANE_STACK_RELAY_IMAGE", problems);
   const emptySlot = textBinding(env, "LANE_STACK_EMPTY_SLOT", problems);
   const relayPrevious = textBinding(env, "LANE_STACK_RELAY_PREVIOUS", problems);
   if (relayPrevious !== undefined && relayImage === undefined) problems.push("LANE_STACK_RELAY_PREVIOUS is set without LANE_STACK_RELAY_IMAGE: only a designation names the image it replaced (P7)");
   if (relayPrevious !== undefined && (!isReceiptRelayImage(relayPrevious) || relayPrevious === relayImage)) problems.push("LANE_STACK_RELAY_PREVIOUS is <registry>/<repository>@sha256:<64 hex>, not the relay image (P7)");
   if (relayId !== undefined && !STACK_RELAY_ID_PATTERN.test(relayId)) problems.push("LANE_STACK_RELAY_ID is 1-128 characters of A-Z a-z 0-9 . _ : -");
+  if (relayId === undefined && relayKey !== undefined) problems.push("LANE_STACK_RELAY_KEY is set outside the relay-stack layout");
+  if (relayId !== undefined && relayKey === undefined) problems.push("LANE_STACK_RELAY_KEY is required in the relay-stack layout: the entrypoint reads it from the boot's gray-stack-identity event (P0-14)");
+  if (relayKey !== undefined && !LOWER_HEX_32_BYTES.test(relayKey)) problems.push("LANE_STACK_RELAY_KEY is 64 lowercase hex characters (the boot's measured relay key)");
   if (relayId === undefined && relayImage !== undefined) problems.push("LANE_STACK_RELAY_IMAGE is set outside the relay-stack layout");
   if (relayId === undefined && emptySlot !== undefined) problems.push("LANE_STACK_EMPTY_SLOT is set outside the relay-stack layout");
   if (emptySlot !== undefined && emptySlot !== "1") problems.push("LANE_STACK_EMPTY_SLOT is 1 or unset");
@@ -532,6 +541,7 @@ export function laneStackSettings(
   if (relayId === undefined) return null;
   return {
     relayId,
+    relayKey: relayKey as string,
     relayImage: relayImage ?? null,
     relayPrevious: relayPrevious ?? null,
     pollMs: cfg.laneStackPollMs,
@@ -593,7 +603,9 @@ export function laneVaultSettings(env: LaneGatewayEnv, identity: LaneIdentity, s
  * second configuration in one isolate builds its own keyset instead of reusing the first.
  */
 let booted: Promise<LaneProcessState> | null = null;
+let bootedState: LaneProcessState | null = null;
 let bootKey: string | null = null;
+const bootFlight = new SingleFlight<LaneProcessState>();
 let isolate: LaneIsolate | null = null;
 /** Whether this isolate has already logged the bindings a deployed lane is missing (once, not per request). */
 let misconfigurationLogged = false;
@@ -655,6 +667,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
     cfg.deployEnv,
     bridgeBound,
     stack === null ? "" : stack.relayId,
+    stack === null ? "" : stack.relayKey,
     stack === null ? "" : (stack.relayImage ?? "empty-slot"),
     stack === null ? "" : `${stack.pollMs}/${stack.attemptsMax}/${stack.rotationGraceMs}/${stack.reportMinMs}/${stack.reportHeartbeatMs}`,
     kmsLease ? "kms-lease" : "",
@@ -663,8 +676,16 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
   ]
     .map((part) => `${part.length}:${part}`)
     .join("|");
-  if (booted === null || bootKey !== key) {
+  if (bootKey === key && bootedState !== null) {
+    return Promise.resolve(bootedState);
+  }
+  if (bootKey !== key) {
+    booted = null;
+    bootedState = null;
+    bootFlight.clear();
     bootKey = key;
+  }
+  const next = bootFlight.run(() => {
     // F2 D128'(c): the step's settings are the slower rate and the larger overhead of the configured
     // ones and this machine's own calibration, run once per boot before anything is served. A failed
     // calibration fails the boot (no request is served on a rate this machine did not confirm); it is
@@ -675,13 +696,16 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
       try {
         return calibrateLaneStep({ fuelPerMs: timing.policyFuelPerMs, overheadMs: timing.policyOverheadMs, stepMs: timing.policyStepMs });
       } catch (thrown) {
-        booted = null;
-        bootKey = null;
+        if (bootKey === key) {
+          booted = null;
+          bootedState = null;
+          bootKey = null;
+        }
         throw thrown;
       }
     })();
     console.log(calibrationLogLine(calibration));
-    const next = createLaneState({
+    return createLaneState({
       bridgeUrl,
       laneKeyId,
       ...(receiptKeyId === undefined ? {} : { receiptKeyId }),
@@ -713,16 +737,23 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
       // ER7: one bounded GetKey before the first answer; a failure serves on a random key and retries (`LaneAffinityKey`).
       // The persisted receipts' key comes from the same guest agent (docs/design/persisted-receipts.md section 2).
       ...(affinity === null ? {} : { affinity, continuation: affinity, receiptsKey: affinity }),
-    }).catch((thrown) => {
-      if (booted === next) {
-        booted = null;
-        bootKey = null;
-      }
-      throw thrown;
-    });
-    booted = next;
-  }
-  return booted;
+    }).then(
+      (state) => {
+        if (bootKey === key) bootedState = state;
+        return state;
+      },
+      (thrown) => {
+        if (bootKey === key) {
+          booted = null;
+          bootedState = null;
+          bootKey = null;
+        }
+        throw thrown;
+      },
+    );
+  });
+  if (bootKey === key) booted = next;
+  return next;
 }
 
 /** Single canonical `BridgeClientOptions` builder for this boot, wiring `now` and bridge liveness tracking. */
@@ -832,6 +863,7 @@ function receiptKeyCheck(request: Request, env: LaneGatewayEnv, cfg: GatewayConf
       entryReplica,
     };
     const deps = laneGatewayDeps(request, env, lane, laneIsolateOnce(), egressBindingOf(env));
+    const authClock = authClockTimers(state.now);
     const auth = await authenticateCustomerEdge({
       url: new URL(request.url),
       headers: request.headers,
@@ -840,7 +872,7 @@ function receiptKeyCheck(request: Request, env: LaneGatewayEnv, cfg: GatewayConf
       source: deps.source,
       background: (p) => ctx.waitUntil(p),
       outbound: new Outbound(),
-      clock: state.now,
+      ...(authClock === undefined ? {} : { clockTimers: authClock }),
       stalePolicy: { kind: "root_verified", keyRevoked: deps.keyRevoked, timeoutMs: cfg.internalCallTimeoutMs, event: "receipt_key_check_failed" },
       lane: true,
     });
@@ -1309,15 +1341,22 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
       // in the cache has seen no snapshot arrive), egress's table pushed and the keys prefetched when due.
       endpointRoutes?.sync(snapshot.version, endpointRowsOfView(snapshot));
       const endpointWork = endpointRoutes === null ? Promise.resolve() : endpointRoutes.maintain();
-      const relays = new Set(state.registry.relays.map((relay) => relay.relayId));
-      if (state.stack !== null) relays.add(state.stack.relayId);
       // An entry (LANE_PEERS) routes every stack route too: their shards are warmed, and their stack VMs attested, pinned
       // and helloed, at the boot and as the snapshot changes (docs/confidential-lane-stack-routing.md section 5, row 1).
       const peerWork = peers === null ? Promise.resolve() : peerWarm(state, peers, snapshot, cfg, readyRelay === undefined);
-      if (peers !== null) for (const route of snapshot.routes) if (route.auth === "lane_relay" && route.lane?.mode === "stack") relays.add(route.lane.relayId);
-      // An entry warms its endpoint routes' shards too.
-      const routes = laneRoutesOf(snapshot, relays, endpointRoutes !== null);
-      const force = readyRelay === undefined ? new Set<string>() : new Set(laneRoutesOf(snapshot, new Set([readyRelay])));
+      // A relay-stack VM (`state.stack !== null`) never serves customer keys directly (403 `lane_entry_required`) and never
+      // acquires endpoint permits (`backend` bridge keys are refused `endpoint.warm` by lane-bridge). Only entries warm
+      // route shards; on a stack VM, `warmer.run([], ...)` marks the warmer listed with zero routes and makes no
+      // `endpoint.warm` calls, while snapshot priming and registry refresh above still run.
+      let routes: readonly string[] = [];
+      let force: ReadonlySet<string> = new Set();
+      if (state.stack === null) {
+        const relays = new Set(state.registry.relays.map((relay) => relay.relayId));
+        if (peers !== null) for (const route of snapshot.routes) if (route.auth === "lane_relay" && route.lane?.mode === "stack") relays.add(route.lane.relayId);
+        // An entry warms its endpoint routes' shards too.
+        routes = laneRoutesOf(snapshot, relays, endpointRoutes !== null);
+        force = readyRelay === undefined ? new Set<string>() : new Set(laneRoutesOf(snapshot, new Set([readyRelay])));
+      }
       // The entry's video jobs (docs/design/standard-media-at-entry.md section 2.7): the entry has no timer of its own, so
       // the jobs whose poll is due are leased and polled behind this fetch, whatever it is (a readiness probe included).
       const videoIo = videos === null || endpointRoutes === null ? null : videoJobIo({ cfg, clock: state.now, accounts: remoteShardLocator({ ...bridge, now: state.now }, cfg.laneBridgeAnswerMarginMs) }, { videos: videos.videos, ...endpointRouteDeps(endpointRoutes) });
@@ -1410,10 +1449,38 @@ function requestFailed(request: Request, thrown: unknown): Response {
   return new Response(request.method === "HEAD" ? null : rendered.body, { status: rendered.status, headers: { ...rendered.headers, [ACI_VERSION_HEADER]: ACI_API_VERSION } });
 }
 
+/**
+ * Internal progress marker emitted to stdout at most once per `LANE_PROGRESS_EMIT_MS` while
+ * handled requests are completing on `default.fetch()`. `deploy/tee/bin/entrypoint.mjs`
+ * `passWorkerdOutput` consumes exact `/^__lane_progress__ \d+$/` lines (never forwarding them to
+ * container logs) so the liveness watchdog distinguishes a slow saturated isolate making request
+ * progress from a wedged/spinning isolate making none.
+ */
+export const LANE_PROGRESS_LINE_PREFIX = "__lane_progress__ ";
+export const LANE_PROGRESS_EMIT_MS = 5_000;
+let laneRequestsCompleted = 0;
+let laneLastProgressEmitMs: number | null = null;
+
+export function recordLaneRequestProgress(nowMs: number = Date.now()): boolean {
+  laneRequestsCompleted += 1;
+  if (
+    laneLastProgressEmitMs === null
+    || nowMs < laneLastProgressEmitMs
+    || nowMs - laneLastProgressEmitMs >= LANE_PROGRESS_EMIT_MS
+  ) {
+    laneLastProgressEmitMs = nowMs;
+    console.log(`${LANE_PROGRESS_LINE_PREFIX}${laneRequestsCompleted}`);
+    return true;
+  }
+  return false;
+}
+
 export default {
   async fetch(request: Request, env: LaneGatewayEnv, ctx: ExecutionContext): Promise<Response> {
     try {
-      return await serveLane(request, env, ctx);
+      const response = await serveLane(request, env, ctx);
+      recordLaneRequestProgress();
+      return response;
     } catch (thrown) {
       return requestFailed(request, thrown);
     }
@@ -1814,6 +1881,8 @@ async function health(
       bridge_last_ok_age_ms: state.bridgeLiveness.lastOkAgeMs(),
       // Public /healthz carries only the aggregate total; the (reason, route_class) breakdown requires GET /v1/aci/entry-refusals.
       refusals: { total: state.refusals.total },
+      // Z24+: entry emits `x-gray-model-check-attempt-code` headers on model-check responses so MaintenanceDO can gate pre-Z24 checks without sending a probe.
+      model_check_attempt_codes: true,
       ...(relay === null ? {} : { relay }),
       ...(peers === null ? {} : { peers: peers.registry.summary() }),
       // The outbound-only channel (docs/design/relay-outbound-only.md): counts only, the route is public.
@@ -1945,7 +2014,8 @@ async function credentials(request: Request, env: LaneGatewayEnv, cfg: GatewayCo
   // S28/S15: a sealed bundle, update or revocation changes what the relay is served, so the stack's
   // document is rebuilt and egress's table pushed now, not at the next poll (a revocation holds at once).
   if (state.stack !== null) ctx.waitUntil(state.stack.refresh().then(() => stackOpsRound(state, env, cfg)));
-  // M13: a relay that can now be served reported ready: its routes are warmed now, whatever their last warm.
+  // M13: refresh the snapshot after credentials arrive; on an entry/default lane, warm the relay's routes now,
+  // whatever their last warm (a stack VM refreshes its snapshot and skips `endpoint.warm`).
   warmLane(state, env, cfg, ctx, applied.relayId);
   return aciJson(200, { relay_id: applied.relayId, version: applied.version, kind: applied.kind, accounts: applied.accounts }, state.keysetDigest);
 }
@@ -2372,7 +2442,8 @@ export const relayConfig = {
       if (identityRead.identity === null) throw new LaneBootError(identityRead.problems);
       state = await boot(env, cfg);
       if (deployed && [...identityRead.missing, ...missingLaneBindings(env)].length > 0) return relayUnavailable();
-      // M13: the relay's config polls (every LANE_STACK_POLL_MS) keep a stack lane's routes warm while it runs.
+      // M15: the relay's config polls (every LANE_STACK_POLL_MS) keep a stack VM's snapshot and relay registry current
+      // while it runs (`warmLane` skips `endpoint.warm` on stack VMs because only entries acquire endpoint permits).
       warmLane(state, env, cfg, ctx);
       // P2e: the same polls open the vault when it is due and retry an upload Gray has not taken.
       vaultTick(state, ctx);
@@ -2486,6 +2557,22 @@ export const kmsLease = {
     }
     vaultTick(state, ctx);
     return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  },
+} satisfies ExportedHandler<LaneGatewayEnv>;
+
+/**
+ * Dedicated plain-HTTP liveness entrypoint served over the container-local Unix socket
+ * (`unix:/run/lane/liveness.sock` in `deploy/tee/workerd/config.capnp`). Runs in the same `lane`
+ * V8 isolate as the default entrypoint so an isolate event-loop spin or wedge stops it from
+ * answering, while answering immediately before `boot()` with zero I/O so slow boots, WASM
+ * calibration, or upstream/bridge stalls never trigger a false watchdog restart.
+ */
+export const liveness = {
+  fetch(request: Request): Response {
+    if (request.method !== "GET") return new Response(null, { status: 405, headers: { "cache-control": "no-store" } });
+    const { pathname } = new URL(request.url);
+    if (pathname !== "/livez") return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    return new Response("ok\n", { status: 200, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
   },
 } satisfies ExportedHandler<LaneGatewayEnv>;
 

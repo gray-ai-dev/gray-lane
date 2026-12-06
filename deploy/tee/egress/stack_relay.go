@@ -95,6 +95,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	var cooled *coolingEntry
 	var cooledFromPacing bool
 	var cooledCapMS int64
+	var refusalDetail string
 	refuse := func(code, path, header string) {
 		if counted {
 			record := feedRefused{T: "refused", Code: code, Path: path, Header: header,
@@ -114,6 +115,8 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 			writeRewriteRefusal(rec, path)
 		case errStackHeaderRefused, errStackIdentityMismatch:
 			writeHeaderRefusal(rec, code, header)
+		case errStackHighRiskBetaRefused:
+			writeBetaRefusal(rec, header, refusalDetail)
 		case errStackAccountCooling:
 			writeCoolingRefusal(rec, cooled, s.stack.now())
 		default:
@@ -197,9 +200,55 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// The relay's header values reach the vendor, recorded (stack_changes.go), for every customer; `relay_changes`
 	// decides the body's rule, and whether the customer's own behaviour headers may change (stack_headers.go).
 	relayChanges := stackRelayChangesOn(req.rewrite)
-	if name := stackHeaderRefusal(plan.route, req, relayHeader, !relayChanges); name != "" {
+	if name := stackHeaderRefusal(plan.route, req, relayHeader, !relayChanges, oauth, false); name != "" {
 		refuse(errStackHeaderRefused, "", refusedHeaderName(name))
 		return
+	}
+	// P1-280: gate both new beta restrictions behind the same observe/enforce switch (-stack-enforce-high-risk-beta):
+	//   - relay_changes: "exclude" (!relayChanges): strict check on relay-added beta values and client-absent beta
+	//     headers. Step 1 (default false) preserves main's allow behaviour while logging and counting hits; Step 2
+	//     (true) refuses with 422 stack_header_refused.
+	//   - relay_changes: "allow" (relayChanges): closed high-risk anthropic-beta blocklist. Step 1 (default false)
+	//     observes and logs closed rule/category counters without rejecting; Step 2 (true) refuses with 422
+	//     stack_high_risk_beta_refused.
+	if !relayChanges {
+		if additions := stackExcludeBetaAdditions(req, relayHeader, oauth); len(additions) > 0 {
+			mode := "observe"
+			if s.cfg.stackEnforceHighRiskBeta {
+				mode = "enforce"
+			}
+			for _, addition := range additions {
+				for _, token := range addition.values {
+					valueID, valueHash := classifyExcludeBetaValue(addition.header, token)
+					keyCount, totalCount := s.stack.excludeBetas.record(account.id, addition.header, valueID)
+					s.logExcludeBeta(mode, account.id, req.vendor, addition.header, valueID, valueHash, addition.clientAbsent, keyCount, totalCount)
+				}
+			}
+			if s.cfg.stackEnforceHighRiskBeta {
+				s.stack.health.excludeBetaRefused.Add(1)
+				refuse(errStackHeaderRefused, "", refusedHeaderName(additions[0].header))
+				return
+			}
+			s.stack.health.excludeBetaObserved.Add(1)
+		}
+	} else {
+		if matches := stackRelayHighRiskBetas(req, relayHeader, oauth); len(matches) > 0 {
+			mode := "observe"
+			if s.cfg.stackEnforceHighRiskBeta {
+				mode = "enforce"
+			}
+			for _, rule := range matches {
+				keyCount, totalCount := s.stack.highRiskBetas.record(account.id, rule.ID)
+				s.logHighRiskBeta(mode, account.id, rule, keyCount, totalCount)
+			}
+			if s.cfg.stackEnforceHighRiskBeta {
+				s.stack.health.highRiskBetaRefused.Add(1)
+				refusalDetail = highRiskBetaRefusalDetail(matches[0])
+				refuse(errStackHighRiskBetaRefused, "", refusedHeaderName(stackHighRiskBetaHeader))
+				return
+			}
+			s.stack.health.highRiskBetaObserved.Add(1)
+		}
 	}
 	// The body is read under the rid and the KMS lease: when either ends, the read stops then (its connection's read
 	// deadline is set to now, bodyReadCut), so a relay that sends slowly holds no body past the rid whose bytes went
@@ -233,7 +282,19 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		refuse(code, "", "")
 		return
 	}
-	answer, refusedPath, err := s.stack.check(req.protocol, req.received, body, req.rewrite)
+	var (
+		answer         json.RawMessage
+		refusedPath    string
+		detail         stackCheckDetail
+		hasCheckDetail bool
+	)
+	if s.stack.checkDetailed != nil {
+		detail, refusedPath, err = s.stack.checkDetailed(req.protocol, req.received, body, req.rewrite)
+		answer = detail.answer
+		hasCheckDetail = true
+	} else {
+		answer, refusedPath, err = s.stack.check(req.protocol, req.received, body, req.rewrite)
+	}
 	if err == nil && refusedPath == "" {
 		// An OpenAI-compatible vendor's own kept members and tool types, on top of the protocol's (vendors.go).
 		refusedPath = compatKeptRefusal(plan.route.name, req.received, body)
@@ -252,10 +313,18 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// Gray's own header set, the client's own headers among it (S32a, 2026-11-18), then each header the relay sent in its
 	// place, recorded as the relay's change, then
 	// the relay's own content type and coding preference (stack_coding.go: egress decodes the answer for its digests).
-	header := stackVendorHeader(plan.route, relayHeader, req.headers, oauth)
-	header, headerChanges := stackRelayHeader(plan.route, header, relayHeader, oauth)
+	baseHeader := stackVendorHeader(plan.route, relayHeader, req.headers, oauth)
+	header, headerChanges := stackRelayHeader(plan.route, baseHeader, relayHeader, oauth)
 	headerChanges = stackRelayFraming(header, relayHeader, headerChanges)
-	changed := encodeStackChanged(accepted.Changed, headerChanges)
+	var bodyMeta *stackBodyChangesMeta
+	var appendedTexts []stackAppendedText
+	var attemptModel *stackAttemptModel
+	if hasCheckDetail {
+		bodyMeta = detail.bodyChangesMeta
+		appendedTexts = detail.appendedTexts
+		attemptModel = detail.model
+	}
+	changed, changesOverflow := encodeStackChangedWithOverflow(accepted.Changed, bodyMeta, headerChanges, baseHeader, header, relayHeader, accepted.ForwardedJCSSHA256)
 	if !hold.grow(headerBytes(header)) {
 		refuse(errEgressLimit, "", "")
 		return
@@ -279,19 +348,22 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	}
 	defer pacingTicket.release()
 	attempt, code := req.begin(feedAttempt{
-		T:             "attempt",
-		AccountID:     account.id,
-		ProxyID:       account.proxyID,
-		Method:        r.Method,
-		Path:          plan.target.Opaque,
-		QuerySHA256:   sha256Hex([]byte(plan.target.RawQuery)),
-		HeadersSHA256: headersSHA256(header),
-		BodySHA256:    sha256Hex(body),
-		BodyJCSSHA256: accepted.ForwardedJCSSHA256,
-		Ops:           accepted.Ops,
-		Appended:      accepted.Appended,
-		Changed:       changed,
-		TLSHello:      tlsHello,
+		T:               "attempt",
+		AccountID:       account.id,
+		ProxyID:         account.proxyID,
+		Method:          r.Method,
+		Path:            plan.target.Opaque,
+		QuerySHA256:     sha256Hex([]byte(plan.target.RawQuery)),
+		HeadersSHA256:   headersSHA256(header),
+		BodySHA256:      sha256Hex(body),
+		BodyJCSSHA256:   accepted.ForwardedJCSSHA256,
+		Ops:             accepted.Ops,
+		Appended:        accepted.Appended,
+		Changed:         changed,
+		ChangesOverflow: changesOverflow,
+		AppendedTexts:   appendedTexts,
+		Model:           attemptModel,
+		TLSHello:        tlsHello,
 	})
 	switch code {
 	case errEgressLimit:

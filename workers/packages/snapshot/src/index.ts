@@ -11,7 +11,9 @@
 
 export const PACKAGE = "@gray/snapshot";
 
+export * from "./accepted-clients.ts";
 export * from "./age.ts";
+export * from "./availability.ts";
 export * from "./cache.ts";
 export * from "./capabilities.ts";
 export * from "./control.ts";

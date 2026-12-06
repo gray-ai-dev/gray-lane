@@ -1,6 +1,6 @@
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { ApiError } from "@gray/errors";
-import { type Json, type JsonArray, type JsonObject, JsonError } from "@gray/json";
+import { type Json, type JsonArray, type JsonObject, JsonError, setMember } from "@gray/json";
 import {
   type ApiRequest,
   type Billed,
@@ -24,7 +24,7 @@ import {
   systemOneAnswer,
   transcriptAnswer,
 } from "@gray/media";
-import { type Protocol, type ScanListener, type ScanString, type ScanStringSink, StrictJsonScan, ZERO_COUNTERS } from "@gray/protocol";
+import { PROJECTION_NODE_BYTES, type Protocol, SCAN_KEY_ENTRY_BYTES, type ScanListener, type ScanString, type ScanStringSink, StrictJsonScan, ZERO_COUNTERS } from "@gray/protocol";
 import { type ClientPresence, ClientStream, type StreamTimers } from "./client.ts";
 import { UpstreamReader } from "./relay.ts";
 import type { AnswerShare, Retained } from "./retained.ts";
@@ -211,6 +211,8 @@ export class KeepProjection implements ScanListener {
   root: Json | undefined = undefined;
   /** The text bytes the projection holds, about. */
   bytes = 0;
+  /** What the projection's retained heap nodes cost beyond their text (`PROJECTION_NODE_BYTES`, U-043). */
+  nodeBytes = 0;
   /** A non-null top-level member named `error` came: the answer is not let start (a 2xx body that is an error, answer.ts ERROR_KEYS). */
   sawError = false;
   private atRootError = false;
@@ -232,15 +234,26 @@ export class KeepProjection implements ScanListener {
   }
 
   /** Puts a kept value where it belongs: the root, an object's member, or an array's next item. */
-  private place(value: Json): void {
+  private place(value: Json): boolean {
     const top = this.stack[this.stack.length - 1];
     if (top === undefined) {
       this.root = value;
-      return;
+      return true;
     }
-    if (top.node === null) return;
-    if (top.array) (top.node as JsonArray).push(value);
-    else (top.node as JsonObject)[top.key ?? ""] = value;
+    if (top.node === null) return false;
+    if (top.array) {
+      (top.node as JsonArray).push(value);
+      this.nodeBytes += PROJECTION_NODE_BYTES.item;
+    } else {
+      const key = top.key ?? "";
+      if (key === "__proto__") setMember(top.node as JsonObject, key, value);
+      else (top.node as JsonObject)[key] = value;
+      // Untrusted `whole` subtrees (e.g. `usage`) can carry arbitrary unique keys that allocate
+      // new V8 hidden classes (`PROJECTION_NODE_BYTES.member`); `descend` frames only retain a
+      // fixed 2-3 key schema defined by Gray's KeepRule (one 8-byte in-object slot per key).
+      this.nodeBytes += top.keep === "descend" ? 8 : PROJECTION_NODE_BYTES.member;
+    }
+    return true;
   }
 
   /** The member or item that was read is done. */
@@ -264,8 +277,13 @@ export class KeepProjection implements ScanListener {
     }
     const { path, keep } = this.upcoming();
     let node: JsonObject | JsonArray | null = null;
-    if (keep === "whole" || keep === "descend") node = array ? [] : {};
-    if (keep === "kind") this.place(kindOf(array));
+    if (keep === "whole" || keep === "descend") {
+      node = array ? [] : {};
+      this.nodeBytes += array ? PROJECTION_NODE_BYTES.array : PROJECTION_NODE_BYTES.object;
+    }
+    if (keep === "kind" && this.place(kindOf(array))) {
+      this.nodeBytes += array ? PROJECTION_NODE_BYTES.array : PROJECTION_NODE_BYTES.object;
+    }
     this.stack.push({ path, keep: keep === "inline_image" || (keep === "shape" && !array) ? "skip" : keep, node, array, key: null, next: 0, numbers: 0, allNumbers: true });
     if (keep === "shape" && !array) this.placeShape({ kind: "other" });
   }
@@ -298,7 +316,7 @@ export class KeepProjection implements ScanListener {
     const { keep } = this.upcoming();
     if (keep === "whole") {
       // A string kept whole that spilled is kept as its prefix: no check that reads it by value reads one that long.
-      this.place(value.text);
+      if (this.place(value.text)) this.nodeBytes += PROJECTION_NODE_BYTES.string;
       this.bytes += value.text.length;
     } else if (keep === "kind") {
       this.place("");
@@ -308,7 +326,7 @@ export class KeepProjection implements ScanListener {
       const scan = this.activeImage;
       this.activeImage = null;
       const summary = scan?.summary() ?? "";
-      this.place(summary);
+      if (this.place(summary)) this.nodeBytes += PROJECTION_NODE_BYTES.string;
       this.bytes += summary.length;
     }
     this.advance();
@@ -324,10 +342,9 @@ export class KeepProjection implements ScanListener {
     }
     const { keep } = this.upcoming();
     if (keep === "whole") {
-      this.place(value);
-      this.bytes += 16;
+      if (this.place(value)) this.nodeBytes += PROJECTION_NODE_BYTES.number;
     } else if (keep === "kind") {
-      this.place(kindOf(null, value));
+      if (this.place(kindOf(null, value))) this.nodeBytes += PROJECTION_NODE_BYTES.number;
     } else if (keep === "shape") {
       this.placeShape({ kind: "other" });
     }
@@ -365,8 +382,15 @@ export class KeepProjection implements ScanListener {
   }
 
   private placeShape(shape: EmbeddingShape): void {
-    this.place({ [SHAPE]: shape as unknown as Json });
-    this.bytes += 24;
+    // Common float-vector embeddings only need their element count: store a Smi number instead of
+    // two wrapper objects per embedding so large valid batches avoid unnecessary heap overhead.
+    if (shape.kind === "numbers") {
+      this.place(shape.count);
+      return;
+    }
+    if (this.place({ [SHAPE]: shape as unknown as Json })) {
+      this.nodeBytes += 2 * PROJECTION_NODE_BYTES.object + PROJECTION_NODE_BYTES.member;
+    }
   }
 }
 
@@ -375,6 +399,7 @@ export function embeddingsShape(projection: Json): EmbeddingsShape {
   const o = (projection ?? {}) as JsonObject;
   const data = o.data;
   const shapeOf = (v: Json | undefined): EmbeddingShape => {
+    if (typeof v === "number") return { kind: "numbers", count: v };
     if (v !== null && typeof v === "object" && !Array.isArray(v) && SHAPE in v) return (v as Record<string, unknown>)[SHAPE] as EmbeddingShape;
     return { kind: "other" };
   };
@@ -546,7 +571,14 @@ export class JsonPassAnswer extends Relay {
   }
 
   private weight(): number {
-    return this.pendingBytes + this.scan.valueBytes + this.projection.bytes + this.scan.keyBytes;
+    return (
+      this.pendingBytes +
+      this.scan.valueBytes +
+      this.projection.bytes +
+      this.projection.nodeBytes +
+      this.scan.keyBytes +
+      this.scan.openKeys * SCAN_KEY_ENTRY_BYTES
+    );
   }
 
   async read(): Promise<MediaRead> {
@@ -577,7 +609,7 @@ export class JsonPassAnswer extends Relay {
         this.o.retained.set("held", this.pendingBytes);
       }
       this.o.retained.set("answer_value", this.scan.valueBytes);
-      this.o.retained.set("answer_projection", this.projection.bytes);
+      this.o.retained.set("answer_projection", this.projection.bytes + this.projection.nodeBytes + this.scan.keyBytes + this.scan.openKeys * SCAN_KEY_ENTRY_BYTES);
       const weight = this.weight();
       if (weight > cfg.answerHeldMaxBytes) {
         this.upstream.cancel();
@@ -707,22 +739,22 @@ export class AudioPassAnswer extends Relay {
 
 /** An images answer at the entry: each image's head (its type signature) and any `url`, and the usage; never an image's body. */
 const ENTRY_IMAGES: KeepRule = (path) => {
-  const [a, , c] = path;
+  const [a, b, c] = path;
   if (path.length === 0) return "descend";
   if (path.length === 1) return a === "usage" ? "whole" : a === "data" ? "descend" : "skip";
   if (a !== "data") return "skip";
-  if (path.length === 2) return "descend";
+  if (path.length === 2) return typeof b === "number" ? "descend" : "skip";
   if (path.length === 3) return c === "b64_json" ? "inline_image" : c === "url" ? "whole" : "skip";
   return "skip";
 };
 
 /** A rerank answer at the entry: the ranking's indexes and scores and the usage; whether it has a `data` list, which the one shape has not. */
 const ENTRY_RERANK: KeepRule = (path) => {
-  const [a, , c] = path;
+  const [a, b, c] = path;
   if (path.length === 0) return "descend";
   if (path.length === 1) return a === "usage" ? "whole" : a === "results" ? "descend" : a === "data" ? "kind" : "skip";
   if (a !== "results") return "skip";
-  if (path.length === 2) return "descend";
+  if (path.length === 2) return typeof b === "number" ? "descend" : "skip";
   if (path.length === 3) return c === "index" || c === "relevance_score" ? "whole" : c === "document" ? "kind" : "skip";
   return "skip";
 };
@@ -880,6 +912,10 @@ export class SsePassAnswer extends Relay {
   private holdFrom: number | null = null;
   /** Where the event currently being read starts, held until its blank line passes `endEvent`. */
   private eventStart: number | null = null;
+  /** Heap bytes retained across completed events that stay referenced until EOF (`imageEvents` / `transcriptEvents`). */
+  private retainedEventBytes = 0;
+  /** Peak weight observed while ending events inside the current chunk (before clearing `scan`/`projection`). */
+  private peakEventWeight = 0;
 
   /** `count`: the images the stream delivered, read once `billed` passed it (`MediaRead.deliveredImages`). */
   constructor(o: MediaAnswerInput, event: (type: string, data: Json) => boolean, billed: () => Billed, count?: () => number | undefined) {
@@ -890,7 +926,15 @@ export class SsePassAnswer extends Relay {
   }
 
   private weight(): number {
-    return this.pendingBytes + (this.scan?.valueBytes ?? 0) + (this.scan?.keyBytes ?? 0) + (this.projection?.bytes ?? 0);
+    return (
+      this.pendingBytes +
+      this.retainedEventBytes +
+      (this.scan?.valueBytes ?? 0) +
+      (this.scan?.keyBytes ?? 0) +
+      (this.scan?.openKeys ?? 0) * SCAN_KEY_ENTRY_BYTES +
+      (this.projection?.bytes ?? 0) +
+      (this.projection?.nodeBytes ?? 0)
+    );
   }
 
   private scanOf(): StrictJsonScan {
@@ -934,9 +978,13 @@ export class SsePassAnswer extends Relay {
     const sentinel = this.scan === null && this.head !== null && this.head.length === SSE_DONE.length;
     const empty = this.scan === null && (this.head === null || this.head.length === 0);
     let data: Json | undefined;
+    let projBytes = 0;
     if (lines > 0 && !sentinel && !empty) {
       this.flushHead();
       this.scanOf().end();
+      projBytes = (this.projection?.bytes ?? 0) + (this.projection?.nodeBytes ?? 0);
+      const live = this.weight();
+      if (live > this.peakEventWeight) this.peakEventWeight = live;
       data = this.projection?.root as Json;
     }
     const named = String.fromCharCode(...this.name);
@@ -961,6 +1009,7 @@ export class SsePassAnswer extends Relay {
     // The provider's own error in a stream it began: the answer failed, and is not charged.
     if (type === "error") throw new ApiError(502, "upstream_error");
     const ends = this.event(type, data);
+    if (ends) this.retainedEventBytes += projBytes;
     this.events += 1;
     this.eventStart = null;
     this.holdFrom = ends ? offset : null;
@@ -970,6 +1019,7 @@ export class SsePassAnswer extends Relay {
   private feed(chunk: Uint8Array, base: number): void {
     let at = 0;
     while (at < chunk.length) {
+      if (this.peakEventWeight > this.o.cfg.answerHeldMaxBytes) return;
       const byte = chunk[at] as number;
       if (this.afterCr) {
         this.afterCr = false;
@@ -1049,6 +1099,7 @@ export class SsePassAnswer extends Relay {
         this.upstream.cancel();
         return this.failed(new ApiError(502, "upstream_body_limit"), "upstream_body_limit", `the stream passed its limit of ${cfg.mediaResponseBytes} bytes`, "invalid_response", true);
       }
+      this.peakEventWeight = 0;
       try {
         this.feed(bytes, base);
       } catch (error) {
@@ -1066,8 +1117,15 @@ export class SsePassAnswer extends Relay {
         this.o.retained.set("held", this.pendingBytes);
       }
       this.o.retained.set("answer_value", this.scan?.valueBytes ?? 0);
-      this.o.retained.set("answer_projection", this.projection?.bytes ?? 0);
-      const weight = this.weight();
+      this.o.retained.set(
+        "answer_projection",
+        this.retainedEventBytes +
+          (this.projection?.bytes ?? 0) +
+          (this.projection?.nodeBytes ?? 0) +
+          (this.scan?.keyBytes ?? 0) +
+          (this.scan?.openKeys ?? 0) * SCAN_KEY_ENTRY_BYTES,
+      );
+      const weight = Math.max(this.weight(), this.peakEventWeight);
       if (weight > cfg.answerHeldMaxBytes || (this.o.isolate !== undefined && !this.o.isolate.hold(weight, cfg.answerHeldMaxBytes))) {
         this.upstream.cancel();
         const own = weight > cfg.answerHeldMaxBytes;

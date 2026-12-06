@@ -2,6 +2,8 @@ import { parsePlain } from "@gray/json";
 import type { StackVaultCopy, StackVaultKind, StackVaultPair, StackVaultPutResult } from "@gray/lane-wire";
 import { z } from "zod";
 import type { Background } from "./background.ts";
+import { SingleFlight } from "./single-flight.ts";
+import { fetchLaneDiskWithTimeout, LANE_DISK_TIMEOUT_MS } from "./vault.ts";
 
 /**
  * Gray's copy of a VM's sealed records as **one pair** (docs/design/relay-no-always-on-host.md 13.4, P7-4): the boot box,
@@ -85,7 +87,7 @@ export class LanePairCopy {
   readonly #log: (line: Record<string, unknown>) => void;
   /** Gray's pair as last read or stored. */
   #gray: StackVaultCopy | null = null;
-  #reading: Promise<StackVaultCopy> | null = null;
+  readonly #reading = new SingleFlight<StackVaultCopy>();
   /** One put at a time: each reads the disk and Gray's version when its turn comes. */
   #queue: Promise<unknown> = Promise.resolve();
   /** Highest boot designation seq already persisted via a successful `vaultPut` in this process. */
@@ -111,14 +113,7 @@ export class LanePairCopy {
 
   /** Gray's pair now; reads that run together share one. */
   async read(): Promise<StackVaultCopy> {
-    if (this.#reading === null) {
-      this.#reading = this.#background(
-        this.#bridge.vaultGet(this.#relayId, this.#appId).finally(() => {
-          this.#reading = null;
-        }),
-      );
-    }
-    const copy = await this.#reading;
+    const copy = await this.#reading.run(() => this.#background(this.#bridge.vaultGet(this.#relayId, this.#appId)));
     this.#gray = copy;
     return copy;
   }
@@ -197,13 +192,22 @@ export class LanePairCopy {
 
 const pairAnswerSchema = z.object({ boot: z.string().min(1).nullable(), vault: z.string().min(1).nullable(), vault_prev: z.string().min(1).nullable() }).strict();
 
-/** The supervisor's pair read over the `LANE_VAULT_DISK` binding. */
-export function pairDiskClient(binding: { fetch(input: string, init?: RequestInit): Promise<Response> }): PairDisk {
+/** The supervisor's pair read over the `LANE_VAULT_DISK` binding, bounded by `timeoutMs`. */
+export function pairDiskClient(
+  binding: { fetch(input: string, init?: RequestInit): Promise<Response> },
+  options: { readonly timeoutMs?: number } = {},
+): PairDisk {
+  const timeoutMs = options.timeoutMs ?? LANE_DISK_TIMEOUT_MS;
   return {
     async read() {
-      const response = await binding.fetch(PAIR_DISK_URL, { method: "GET" });
-      const text = await response.text();
-      if (response.status !== 200) throw new PairCopyError(`vault_disk_${response.status}`);
+      const { status, text } = await fetchLaneDiskWithTimeout(
+        binding,
+        PAIR_DISK_URL,
+        { method: "GET" },
+        timeoutMs,
+        () => new PairCopyError("vault_disk_timeout"),
+      );
+      if (status !== 200) throw new PairCopyError(`vault_disk_${status}`);
       let value: unknown;
       try {
         value = parsePlain(text);

@@ -168,11 +168,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Alias, LineCounter, isScalar, isSeq, parseDocument } from "yaml";
-import { SETTINGS } from "../../workers/packages/config/src/index.ts";
+import { GATEWAY_SETTINGS as SETTINGS } from "../../workers/packages/config/src/gateway.ts";
 // The stack layout's environment rules (allowed_envs, the interpolations, the names no stack service sets and their
 // formats) come from @gray/lane-compose's layout, the one source both stack gates read. layout.ts imports nothing, so
 // it loads in a checkout that installed only deploy/tee, unlike the policy below.
-import { STACK_LAYOUT, kmsUrlProblem } from "../../workers/packages/lane-compose/src/layout.ts";
+import { STACK_LAYOUT, YAML_CORE_SCHEMA_TAGS, kmsUrlProblem } from "../../workers/packages/lane-compose/src/layout.ts";
 import { PEER_TUNABLE_NAMES } from "./bin/entrypoint.mjs";
 
 // S7: the stack layout's final gate is `@gray/lane-compose`, the policy the relay's pull-token service
@@ -790,13 +790,22 @@ function scalarText(value) {
   return undefined;
 }
 
+/** YAML 1.2 Core Schema tags only (U-103): refuses `!!set`, `!!omap`, `!!pairs`, `!!merge`, `!!binary`, `!!timestamp`, etc. */
+const ALLOWED_CORE_YAML_TAGS = new Set(YAML_CORE_SCHEMA_TAGS);
+
 /**
- * D93: anchors, aliases, merge keys and custom tags are refused before `toJS`. A merge key is an
- * ordinary `<<` key in YAML 1.2, and an unknown tag such as `!reset` is only a warning, so both have
- * to be found in the syntax tree: the resolved object would hide exactly the override compose-go
- * would apply. Standard tags (`tag:yaml.org,2002:*`, `!!str`, ...) are not custom and are allowed.
+ * D93 / U-103: anchors, aliases, merge keys, `%TAG` directives, custom tags and non-core YAML tags
+ * (such as `!!set`, which `yaml` decodes into a JS Set that `forEachScalar` would skip) are refused
+ * before `toJS`. Only the 7 YAML 1.2 Core Schema tags (`!!null`, `!!bool`, `!!int`, `!!float`,
+ * `!!str`, `!!seq`, `!!map`) are allowed.
  */
 function forbiddenYamlSyntax(document) {
+  const tagDirectives = document.directives?.tags;
+  if (tagDirectives !== undefined && tagDirectives !== null) {
+    for (const [handle, prefix] of Object.entries(tagDirectives)) {
+      if (handle !== "!!" || prefix !== "tag:yaml.org,2002:") return `a %TAG directive (${handle})`;
+    }
+  }
   let found;
   const walk = (node) => {
     if (found !== undefined || node === null || typeof node !== "object") return;
@@ -812,8 +821,8 @@ function forbiddenYamlSyntax(document) {
       found = "a merge key (<<)";
       return;
     }
-    if (typeof node.tag === "string" && !node.tag.startsWith("tag:yaml.org,2002:")) {
-      found = `a custom tag (${node.tag})`;
+    if (typeof node.tag === "string" && !ALLOWED_CORE_YAML_TAGS.has(node.tag)) {
+      found = node.tag.startsWith("tag:yaml.org,2002:") ? `a non-core YAML tag (${node.tag})` : `a custom tag (${node.tag})`;
       return;
     }
     if (node.key !== undefined) walk(node.key);
@@ -822,6 +831,28 @@ function forbiddenYamlSyntax(document) {
   };
   walk(document.contents);
   return found;
+}
+
+/** Defense-in-depth (U-103): ensure `toJS` produced only YAML 1.2 Core Schema primitives, arrays, and Maps. */
+function hasNonCoreJsValue(root) {
+  const stack = [root];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "bigint" || typeof value === "string") continue;
+    if (Array.isArray(value)) {
+      for (const item of value) stack.push(item);
+      continue;
+    }
+    if (value instanceof Map) {
+      for (const [key, member] of value) {
+        stack.push(key);
+        stack.push(member);
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 /** Parse the measured compose as YAML. A compose this checker cannot place is refused. */
@@ -838,16 +869,19 @@ function parseCompose(composeText) {
   }
   const syntax = forbiddenYamlSyntax(document);
   if (syntax !== undefined) {
-    return { error: `contains ${syntax}; YAML anchors, aliases, merge keys and custom tags are refused (D93)` };
+    return { error: `contains ${syntax}; YAML anchors, aliases, merge keys, non-core tags and custom tags are refused (D93, U-103)` };
   }
   if (document.warnings.length > 0) {
     return { error: `has a YAML warning the gate does not accept: ${document.warnings[0].message.split("\n")[0]}` };
   }
   let data;
   try {
-    data = document.toJS({ mapAsMap: true, maxAliasCount: 100 });
+    data = document.toJS({ mapAsMap: true, maxAliasCount: 0 });
   } catch (thrown) {
     return { error: `does not parse as YAML: ${thrown instanceof Error ? thrown.message : String(thrown)}` };
+  }
+  if (hasNonCoreJsValue(data)) {
+    return { error: "contains a non-core YAML value; only YAML 1.2 core types are allowed (U-103)" };
   }
   if (!isMap(data)) return { error: "does not parse as a YAML mapping" };
   const services = data.get("services");
@@ -1284,7 +1318,7 @@ function checkStackPeerlink(services, label, problems) {
 }
 
 /** --peer-entries: one or more lower-case DNS names, comma-separated, none of them `.invalid`. */
-function validatePeerEntries(text) {
+export function validatePeerEntries(text) {
   const names = typeof text === "string" ? text.split(",") : [];
   if (names.length === 0 || names.some((name) => !TLS_HOST.test(name) || name.endsWith(".invalid"))) {
     throw new Error(`--peer-entries '${text}' is not one or more lower-case DNS names, comma-separated (the environment's entry, e.g. lane.usefallback.com)`);

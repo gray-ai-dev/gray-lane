@@ -131,7 +131,15 @@ export {
   type StepSpeedSizes,
   type StepSpeedTiming,
 } from "./step-speed.ts";
-export { DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES, createPolicyStore, type PolicyRecord, type PolicyStore, type PolicyStoreOptions, type StoreRefusalCode } from "./store.ts";
+export {
+  DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES,
+  createPolicyStore,
+  type PolicyFloorRefusalCode,
+  type PolicyRecord,
+  type PolicyStore,
+  type PolicyStoreOptions,
+  type StoreRefusalCode,
+} from "./store.ts";
 export { validatePolicyShape, type ModuleRefusalCode, type ValidatedShape } from "./validate.ts";
 export {
   MAX_WASMI_MODULE_BYTES,

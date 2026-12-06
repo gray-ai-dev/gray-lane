@@ -19,6 +19,8 @@ import {
   type RelayIntakeKey,
   type RelayKeyRegistry,
 } from "@gray/relay-connector";
+import { parsePlain } from "@gray/json";
+import { SingleFlight } from "./single-flight.ts";
 import { ACME_NAMES_MAX } from "@gray/lane-wire";
 import { refusal, utf8Length, type Refusal, type RelayTemplate } from "@gray/lane";
 import {
@@ -26,6 +28,7 @@ import {
   createPolicyStore,
   policyRunFuel,
   runPolicy,
+  type PolicyFloorRefusalCode,
   type PolicyRecord,
   type PolicyStore,
   type PolicyStoreOptions,
@@ -39,7 +42,7 @@ import { laneRelaysOf, stackRelayOf } from "./remote/snapshot.ts";
 import type { StackRelayConfigProvider } from "./stack-config.ts";
 import { gatedStackConfig, gatedStackCredentials, KmsLeaseGate } from "./kms-lease.ts";
 import { StackConfigClient } from "./remote/stack.ts";
-import { guestGetKey, LaneVault, VAULT_PREV_DISK_URL, VAULT_RETRY_FIRST_MS, VAULT_RETRY_MAX_MS, vaultDiskClient, vaultKeys } from "./vault.ts";
+import { fetchLaneDiskWithTimeout, guestGetKey, LANE_DISK_TIMEOUT_MS, LaneVault, VAULT_PREV_DISK_URL, VAULT_RETRY_FIRST_MS, VAULT_RETRY_MAX_MS, vaultDiskClient, vaultKeys } from "./vault.ts";
 import { AFFINITY_KEY_PATH, affinityKeyFromMaterial } from "./affinity.ts";
 import { CONTINUATION_KEY_PATH, continuationKeyFromMaterial } from "./responses-continuation.ts";
 import { persistingReceiptStore, type PersistingReceiptStore } from "./receipt-persist.ts";
@@ -50,6 +53,7 @@ import { bootDiskClient, LaneBootBox } from "./boot-intake.ts";
 import { LanePairCopy, pairDiskClient } from "./pair-copy.ts";
 import { laneStackService, type LaneStackOptions, type StackConfigService } from "./stack-service.ts";
 import { BridgeLiveness, EntryRefusalTracker } from "./observability.ts";
+import { PolicyStepAdmission, type PolicyAdmissionLimits } from "./policy-admission.ts";
 import type { StoredPeerAttempt } from "./peer-model.ts";
 import type { LanePolicyRecord, LanePolicySource, LaneReceiptStore, LaneRelay, LaneRelayRegistry, LaneScheduler, LaneState, LaneTiming, StoredReceipt } from "./types.ts";
 
@@ -180,6 +184,8 @@ export interface LaneStateOptions {
    * receipts.md section 2). Absent (the relay-stack layout, local dev): no key, and no receipt is persisted.
    */
   readonly receiptsKey?: LaneAffinitySettings;
+  /** Optional override for policy-step admission caps (tests); defaults to `DEFAULT_POLICY_ADMISSION_LIMITS`. */
+  readonly policyAdmissionLimits?: Partial<PolicyAdmissionLimits>;
 }
 
 /** ER7: the guest agent (`GUEST_AGENT`) the entry's affinity key comes from, its base URL and the bound on one call. */
@@ -206,7 +212,7 @@ export class LaneAffinityKey {
   #derived = false;
   #failures = 0;
   #nextAt = 0;
-  #deriving: Promise<void> | null = null;
+  readonly #deriving = new SingleFlight<void>();
   readonly #settings: LaneAffinitySettings | null;
   readonly #now: () => number;
   readonly #log: (line: Record<string, unknown>) => void;
@@ -239,10 +245,7 @@ export class LaneAffinityKey {
   /** The retry behind a request: one `GetKey` when the key is still random and the retry is due. Never throws. */
   async tick(): Promise<void> {
     if (this.#derived || this.#settings === null || this.#now() < this.#nextAt) return;
-    this.#deriving ??= this.#derive().finally(() => {
-      this.#deriving = null;
-    });
-    await this.#deriving;
+    await this.#deriving.run(() => this.#derive());
   }
 
   async #derive(): Promise<void> {
@@ -276,7 +279,7 @@ export class LaneContinuationKey {
   #derived = false;
   #failures = 0;
   #nextAt = 0;
-  #deriving: Promise<void> | null = null;
+  readonly #deriving = new SingleFlight<void>();
   readonly #settings: LaneAffinitySettings | null;
   readonly #now: () => number;
   readonly #log: (line: Record<string, unknown>) => void;
@@ -327,10 +330,7 @@ export class LaneContinuationKey {
   /** Retries `GetKey` behind requests when the boot fell back to a random key and the retry backoff has elapsed. */
   async tick(): Promise<void> {
     if (this.#derived || this.#settings === null || this.#now() < this.#nextAt) return;
-    this.#deriving ??= this.#derive().finally(() => {
-      this.#deriving = null;
-    });
-    await this.#deriving;
+    await this.#deriving.run(() => this.#derive());
   }
 
   async #derive(): Promise<void> {
@@ -364,7 +364,7 @@ export class LaneReceiptKey {
   #keys: ReceiptSealKeys | null = null;
   #failures = 0;
   #nextAt = 0;
-  #deriving: Promise<void> | null = null;
+  readonly #deriving = new SingleFlight<void>();
   readonly #settings: LaneAffinitySettings | null;
   readonly #now: () => number;
   readonly #log: (line: Record<string, unknown>) => void;
@@ -399,10 +399,7 @@ export class LaneReceiptKey {
   /** Retries `GetKey` behind requests while the key is not derived and the backoff has passed. */
   async tick(): Promise<void> {
     if (this.#keys !== null || this.#settings === null || this.#now() < this.#nextAt) return;
-    this.#deriving ??= this.#derive().finally(() => {
-      this.#deriving = null;
-    });
-    await this.#deriving;
+    await this.#deriving.run(() => this.#derive());
   }
 
   async #derive(): Promise<void> {
@@ -602,6 +599,8 @@ export interface LaneProcessState extends LaneState {
   readonly policies: LanePolicyStore;
   /** The lane's view of the policy store (the seam's `LanePolicySource`). */
   readonly policySource: LanePolicySource;
+  /** Process-scoped per-key and per-entry concurrency admission for relay policy steps (`policy-admission.ts`). */
+  readonly policyAdmission: PolicyStepAdmission;
   /**
    * The relay registry, and the one place a snapshot may change it: a relay it drops is cleared from
    * every store in the same refresh (§C.2), so nothing of a removed relay stays in memory until reboot.
@@ -623,6 +622,8 @@ export interface LaneProcessState extends LaneState {
   readonly stackConfig: StackRelayConfigProvider;
   /** The stack layout's config service (the relay listener's two GETs, the egress table); null otherwise. */
   readonly stack: StackConfigService | null;
+  /** P0-14: the boot's measured relay Ed25519 public key (LANE_STACK_RELAY_KEY, 32 bytes); null outside the stack layout. */
+  readonly stackRelayKey: Uint8Array | null;
   /** P2c-2: the KMS lease's gate when the deployment keeps one (LANE_KMS_LEASE); null for a phase-1 boot. */
   readonly kmsLease: KmsLeaseGate | null;
   /** P2e: the relay's vault when the deployment keeps one (LANE_VAULT_DISK); null for a phase-1 boot and the empty slot. */
@@ -751,21 +752,34 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     notAfter: options.keysetNotAfter ?? DEFAULT_KEYSET_NOT_AFTER,
     tls: options.tls,
   });
+  const stackRelayId = options.stack?.relayId ?? null;
+  const measuredStackKey = options.stack === undefined ? null : requireKey(options.stack.relayKey, `stack relay ${options.stack.relayId}'s measured key`);
+  if (options.vault !== undefined && options.stack !== undefined && options.vault.relayKey !== options.stack.relayKey) {
+    throw new Error("vault relayKey does not match stack measured relayKey");
+  }
   const registry = new MutableRelayRegistry(options.relays ?? [], { now: options.now ?? (() => Date.now()), absenceMs: options.relayAbsenceMs ?? LANE_RELAY_ABSENCE_MS });
-  // S22/S28: a stack boot's relay is not a registry entry (no scheduler, no policy), but gray-relay
-  // seals its credentials to this boot like any relay's, so the registry tracks its signing key too.
+  // S22/S28/P0-14: a stack boot's relay is not a registry entry (no scheduler), and its signing key
+  // is fixed to the boot-measured LANE_STACK_RELAY_KEY (never a key pushed by Gray in a snapshot).
   // A boot that keeps the relay's accounts in a vault holds them through any absence (`trackStackRelay`).
   if (options.stack !== undefined) {
-    registry.trackStackRelay(options.stack.relayId, { vault: options.vault !== undefined && options.kmsLease === true && (options.stack.relayImage ?? null) !== null });
+    registry.trackStackRelay(options.stack.relayId, {
+      vault: options.vault !== undefined && options.kmsLease === true && (options.stack.relayImage ?? null) !== null,
+      measuredRelayKey: options.stack.relayKey,
+    });
   }
   // The relay key registry the credential store authenticates bundles against, read live from the
   // same registry the schedulers come from. Live matters: the first snapshot arrives after the boot
   // (`primeRegistry`), and a relay the snapshot no longer names is revoked for use as well as intake
-  // (the connector's `upstreamAuth` consults this registry).
+  // (the connector's `upstreamAuth` consults this registry). In stack layout, only the boot-measured
+  // LANE_STACK_RELAY_KEY is ever returned for the measured relay id (P0-14).
   const relayKeys: RelayKeyRegistry = {
     publicKeyFor(relayId: string): Uint8Array | null {
       const signingPublicKey = registry.signingKeyOf(relayId);
       if (signingPublicKey === undefined) return null;
+      if (stackRelayId !== null && measuredStackKey !== null) {
+        if (relayId !== stackRelayId) return null;
+        return measuredStackKey;
+      }
       const bytes = lowerHexBytes(signingPublicKey);
       // A registry entry whose key is not 32 bytes of hex names no usable key: refused, not thrown.
       return bytes !== null && bytes.length === 32 ? bytes : null;
@@ -776,9 +790,17 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
   const now = options.now ?? (() => Date.now());
   const bridgeLiveness = new BridgeLiveness(now);
   const refusals = new EntryRefusalTracker();
+  const policyAdmission = new PolicyStepAdmission(options.policyAdmissionLimits);
   const onBridgeOk = (at: number): void => bridgeLiveness.recordOk(at);
   const credentials = new RelayCredentialStore({ intakeKey, keys: relayKeys, keysetDigest: keyset.digest, ...(vaultSettings === null ? {} : { leaseGated: true }) });
-  const policies = createLanePolicyStore({ now: () => BigInt(Math.floor(now() / 1000)) });
+  const policies = createLanePolicyStore({
+    now: () => BigInt(Math.floor(now() / 1000)),
+    ...(vaultSettings === null || options.stack === undefined
+      ? {}
+      : { floorDisk: policyFloorDiskClient(vaultSettings.disk), floorRelayId: options.stack.relayId }),
+    ...(stackRelayId !== null && measuredStackKey !== null ? { pinnedRelay: { relayId: stackRelayId, publicKey: measuredStackKey } } : {}),
+    currentKeyFor: (relayId) => relayKeys.publicKeyFor(relayId),
+  });
   const receipts = persistingReceiptStore(
     createReceiptStore({
       ...(options.receiptTtlMs === undefined ? {} : { ttlMs: options.receiptTtlMs }),
@@ -824,6 +846,12 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
         schedulerUrl: relay.schedulerUrl,
       }),
       now,
+      // Defect #9: entry callers always flush via `ctx.waitUntil(scheduler.flushReports())`; never arm
+      // an un-waitUntil'd `setTimeout` inside workerd that can outlive its request's IoContext.
+      // Failed release batches retry inline inside the caller's live `waitUntil` context so lost-pick
+      // leases do not wait for another request or TTL.
+      autoFlush: false,
+      retryFailedReleases: true,
       // D109': the lane's pick budget, LANE_SCHEDULER_PICK_MS; the report and lease timeouts stay the
       // connector's.
       ...(options.schedulerPickMs === undefined ? {} : { timings: { pickTimeoutMs: options.schedulerPickMs } }),
@@ -962,6 +990,20 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
             registry.refresh(snapshot);
           },
           onUnknownRelay: (relayId) => registry.clearRelay(relayId),
+          ...(laneVault === null || vaultSettings === null
+            ? {}
+            : {
+                onRelayRestored: async (relayId: string): Promise<boolean> => {
+                  if (relayId !== laneVault.relayId) return true;
+                  const signingKey = registry.signingKeyOf(relayId);
+                  if (signingKey === undefined) return false;
+                  // U-059 + P0-14: after an authoritative unknown_relay clear, only reload the vault
+                  // when the snapshot itself names the boot-measured key (never under a rotated key).
+                  if (!registry.stackSnapshotKeyMatched(relayId) || signingKey !== vaultSettings.relayKey) return true;
+                  if (credentials.vaultSnapshot(relayId) !== null) return true;
+                  return laneVault.reloadAfterClear();
+                },
+              }),
           now,
         });
   if (stack !== null) restored = () => stack.refresh();
@@ -995,6 +1037,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     credentials,
     policies,
     policySource: lanePolicySource(policies),
+    policyAdmission,
     registry,
     timing,
     scheduler,
@@ -1005,6 +1048,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     // P2c-2: the request path plans on no config while the KMS lease does not serve (`gatedStackConfig`).
     stackConfig: stack === null ? { relayId: null, relayImage: null, current: () => null } : gatedStackConfig(stack, kmsLease, now),
     stack,
+    stackRelayKey: measuredStackKey,
     kmsLease,
     vault,
     bootBox,
@@ -1018,6 +1062,31 @@ function requireKey(hex: string, what: string): Uint8Array {
   const bytes = lowerHexBytes(hex);
   if (bytes === null || bytes.length !== 32) throw new Error(`${what} is not a 32-byte Ed25519 key`);
   return bytes;
+}
+
+function sameKeyBytes(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let index = 0; index < left.length; index += 1) diff |= left[index]! ^ right[index]!;
+  return diff === 0;
+}
+
+/** Options for {@link createLanePolicyStore}. */
+export interface LanePolicyStoreOptions extends PolicyStoreOptions {
+  /**
+   * P0-14: in stack layout, the boot-measured relay identity (`LANE_STACK_RELAY_ID` + `LANE_STACK_RELAY_KEY`).
+   * When set, `accept` rejects any other relay id and verifies only against the boot-measured key.
+   */
+  readonly pinnedRelay?: { readonly relayId: string; readonly publicKey: Uint8Array };
+  /**
+   * N-1: live signing key lookup for the post-await re-check in `accept` (non-stack layout).
+   * If a relay's effective signing key swapped in-place while `accept` awaited verification, the accept fails closed.
+   */
+  readonly currentKeyFor?: (relayId: string) => Uint8Array | null;
+  /** D-10: optional persistent policy version floor backed by vault-disk.mjs (`policy.v1.seen`). */
+  readonly floorDisk?: LanePolicyFloorDisk;
+  /** When set, restricts `floorDisk` persistence to this single relay (a relay-stack VM's own relay). */
+  readonly floorRelayId?: string;
 }
 
 /**
@@ -1046,11 +1115,155 @@ export interface LanePolicyStore extends Omit<PolicyStore, "accept"> {
   clearRelay(relayId: string): boolean;
 }
 
-/** The lane's policy store: one `createPolicyStore` per relay, with a bounded per-boot version high-water map surviving `clearRelay` (TEE-06). */
-export function createLanePolicyStore(options: PolicyStoreOptions = {}): LanePolicyStore {
+/** D-10: the supervisor's policy-floor route on `LANE_VAULT_DISK` (vault-disk.mjs `POLICY_FLOOR_DISK_PATH`). */
+export const POLICY_FLOOR_DISK_URL = "http://vault-disk/v1/lane/policy-floor";
+/** Bounded timeout for local unix-socket policy-floor calls so a stalled disk cannot deadlock the per-relay queue. */
+export const POLICY_FLOOR_DISK_TIMEOUT_MS = LANE_DISK_TIMEOUT_MS;
+
+const POLICY_FLOOR_U64_DECIMAL = /^(0|[1-9][0-9]{0,19})$/;
+const POLICY_FLOOR_U64_MAX = 0xffff_ffff_ffff_ffffn;
+const POLICY_FLOOR_ERROR_CODE = /^[a-z0-9_]{1,64}$/;
+
+/** D-10: persisted min_policy_version disk store beside boot.v1.seen. */
+export interface LanePolicyFloorDisk {
+  /** Read persisted min_policy_version (0n when absent); throws fail-closed on corrupt/oversized/unreadable disk state. */
+  read(): Promise<bigint>;
+  /** Persist min_policy_version atomically; returns `{refused}` with disk floor on downgrade, throws on I/O or corrupt disk state. */
+  write(minPolicyVersion: bigint): Promise<{ readonly written: true } | { readonly refused: bigint }>;
+}
+
+interface PolicyFloorFetchLike {
+  fetch(input: string, init?: RequestInit): Promise<Response>;
+}
+
+export class PolicyFloorDiskError extends Error {
+  override readonly name = "PolicyFloorDiskError";
+  readonly code: string;
+  constructor(code: string) {
+    super(code);
+    this.code = code;
+  }
+}
+
+function parsePolicyFloorDecimal(value: unknown): bigint | null {
+  if (typeof value !== "string" || !POLICY_FLOOR_U64_DECIMAL.test(value)) return null;
+  const n = BigInt(value);
+  return n >= 0n && n <= POLICY_FLOOR_U64_MAX ? n : null;
+}
+
+function parseDiskErrorCode(text: string, fallback: string): string {
+  try {
+    const parsed = parsePlain(text);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const code = (parsed as Record<string, unknown>).error;
+      if (typeof code === "string" && POLICY_FLOOR_ERROR_CODE.test(code)) return code;
+    }
+  } catch {
+    // Malformed or non-JSON error body: fall back to the HTTP status code.
+  }
+  return fallback;
+}
+
+/** D-10: client for vault-disk.mjs `/v1/lane/policy-floor` over `LANE_VAULT_DISK`, with bounded timeout and preserved disk error codes. */
+export function policyFloorDiskClient(binding: PolicyFloorFetchLike, options: { readonly timeoutMs?: number } = {}): LanePolicyFloorDisk {
+  const timeoutMs = options.timeoutMs ?? POLICY_FLOOR_DISK_TIMEOUT_MS;
+  return {
+    async read() {
+      const { status, text } = await fetchLaneDiskWithTimeout(
+        binding,
+        POLICY_FLOOR_DISK_URL,
+        { method: "GET" },
+        timeoutMs,
+        () => new PolicyFloorDiskError("policy_floor_read_failed"),
+      );
+      if (status !== 200) throw new PolicyFloorDiskError(parseDiskErrorCode(text, `policy_floor_disk_${status}`));
+      let parsed: unknown;
+      try {
+        parsed = parsePlain(text);
+      } catch {
+        throw new PolicyFloorDiskError("policy_floor_disk_invalid_answer");
+      }
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new PolicyFloorDiskError("policy_floor_disk_invalid_answer");
+      const record = parsed as Record<string, unknown>;
+      const keys = Object.keys(record);
+      const version = keys.length === 1 && keys[0] === "min_policy_version" ? parsePolicyFloorDecimal(record.min_policy_version) : null;
+      if (version === null) throw new PolicyFloorDiskError("policy_floor_disk_invalid_answer");
+      return version;
+    },
+    async write(minPolicyVersion) {
+      const { status, text } = await fetchLaneDiskWithTimeout(
+        binding,
+        POLICY_FLOOR_DISK_URL,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ min_policy_version: minPolicyVersion.toString() }),
+        },
+        timeoutMs,
+        () => new PolicyFloorDiskError("policy_floor_write_failed"),
+      );
+      if (status === 204) return { written: true };
+      if (status === 409) {
+        try {
+          const parsed = parsePlain(text) as Record<string, unknown>;
+          if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && parsed.error === "policy_version_below") {
+            const floor = parsePolicyFloorDecimal(parsed.min_policy_version);
+            if (floor !== null) return { refused: floor };
+          }
+        } catch {
+          // fall through to fail-closed error
+        }
+      }
+      throw new PolicyFloorDiskError(parseDiskErrorCode(text, `policy_floor_disk_${status}`));
+    },
+  };
+}
+
+function policyFloorRefusal(thrown: unknown, phase: "read" | "write"): Refusal<PolicyFloorRefusalCode> {
+  const code = thrown instanceof Error && "code" in thrown && typeof thrown.code === "string" ? thrown.code : null;
+  if (code === "policy_floor_invalid") {
+    return refusal("policy_floor_invalid", "this VM's persisted policy.v1.seen is corrupt or invalid; provision a fresh CVM with an empty volume");
+  }
+  if (code === "policy_floor_read_failed") {
+    return refusal("policy_floor_read_failed", "this VM could not read its persisted minimum policy version");
+  }
+  if (code === "policy_floor_write_failed" || code === "policy_floor_write_uncertain") {
+    return refusal("policy_floor_write_failed", "this VM could not persist its minimum policy version");
+  }
+  if (code === "vault_disk_unavailable" || code === "policy_floor_unavailable") {
+    return refusal("policy_floor_unavailable", "this VM's policy floor disk is unavailable");
+  }
+  return phase === "read"
+    ? refusal("policy_floor_read_failed", "this VM could not read its persisted minimum policy version")
+    : refusal("policy_floor_write_failed", "this VM could not persist its minimum policy version");
+}
+
+/** The lane's policy store: one `createPolicyStore` per relay, with per-boot high-water (TEE-06), optional persistent floor (D-10), and measured relay pin (P0-14/N-1). */
+export function createLanePolicyStore(options: LanePolicyStoreOptions = {}): LanePolicyStore {
+  const { pinnedRelay = null, currentKeyFor = null, floorDisk, floorRelayId, ...storeOptions } = options;
   const stores = new Map<string, PolicyStore>();
   const highWater = new Map<string, bigint>();
-  const maxHighWaterEntries = options.maxHighWaterEntries ?? DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES;
+  const clearEpochs = new Map<string, number>();
+  const queues = new Map<string, Promise<unknown>>();
+  const maxHighWaterEntries = storeOptions.maxHighWaterEntries ?? DEFAULT_POLICY_MAX_HIGH_WATER_ENTRIES;
+
+  function usesFloorDisk(relayId: string): boolean {
+    return floorDisk !== undefined && (floorRelayId === undefined || floorRelayId === relayId);
+  }
+
+  function serial<T>(relayId: string, work: () => Promise<T>): Promise<T> {
+    const prev = queues.get(relayId) ?? Promise.resolve();
+    const run = prev.then(work, work);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    queues.set(relayId, tail);
+    void tail.finally(() => {
+      if (queues.get(relayId) === tail) queues.delete(relayId);
+    });
+    return run;
+  }
 
   function recordHighWater(relayId: string, version: bigint): void {
     const prev = highWater.get(relayId);
@@ -1075,26 +1288,79 @@ export function createLanePolicyStore(options: PolicyStoreOptions = {}): LanePol
   }
 
   return {
-    async accept(bundle, relayPublicKey) {
-      // Entry-5: register the store before the first await. Two concurrent first bundles for one relay
-      // then share one store, so the second sees the first's version (`version_replay`/`version_
-      // rollback`) instead of racing a fresh store that never saw it. A refused first bundle keeps the
-      // empty store — `get`/`relays` read a store with no record as absent (D7).
-      let store = stores.get(bundle.relayId);
-      if (store === undefined) {
-        const floor = highWater.get(bundle.relayId);
-        store = createPolicyStore({
-          ...options,
-          ...(floor === undefined ? {} : { initialHighWater: new Map([[bundle.relayId, floor]]) }),
-        });
-        stores.set(bundle.relayId, store);
+    accept(bundle, relayPublicKey) {
+      if (pinnedRelay !== null) {
+        if (bundle.relayId !== pinnedRelay.relayId) {
+          return Promise.resolve(refusal("unknown_relay", "this stack VM accepts policy bundles only for its measured relay"));
+        }
+        if (!sameKeyBytes(relayPublicKey, pinnedRelay.publicKey)) {
+          return Promise.resolve(refusal("invalid_signature", "the policy bundle key does not match the boot-measured relay key"));
+        }
       }
-      const accepted = await store.accept(bundle, relayPublicKey);
-      // Entry-6: a removal (or a replacement) during the await wins over the accept. Without this the
-      // removed relay's module and templates would be stored after `clearRelay` ran.
-      if (stores.get(bundle.relayId) !== store) return refusal("unknown_relay", "the relay left the registry while its bundle was being accepted");
-      if (accepted.ok) recordHighWater(bundle.relayId, accepted.record.policy.version);
-      return accepted;
+      const verifyKey = pinnedRelay !== null ? pinnedRelay.publicKey : relayPublicKey;
+      const startEpoch = clearEpochs.get(bundle.relayId) ?? 0;
+      return serial(bundle.relayId, async () => {
+        if ((clearEpochs.get(bundle.relayId) ?? 0) !== startEpoch) {
+          return refusal("unknown_relay", "the relay left the registry while its bundle was being accepted");
+        }
+        const persistent = usesFloorDisk(bundle.relayId);
+        // Entry-5: register the store before the first await inside `store.accept`.
+        // Signature verification always runs inside `store.accept` BEFORE `readPersistedFloor` or version-floor checks,
+        // so unsigned/forged bundles get `invalid_signature` and never act as an oracle over persisted floor state.
+        let store = stores.get(bundle.relayId);
+        if (store === undefined) {
+          const floor = highWater.get(bundle.relayId);
+          const storeEpoch = startEpoch;
+          store = createPolicyStore({
+            ...storeOptions,
+            ...(floor === undefined ? {} : { initialHighWater: new Map([[bundle.relayId, floor]]) }),
+            ...(persistent
+              ? {
+                  readPersistedFloor: async (relayId) => {
+                    if (stores.get(relayId) !== store || (clearEpochs.get(relayId) ?? 0) !== storeEpoch) {
+                      return refusal("policy_floor_unavailable", "the relay store changed while reading the policy floor");
+                    }
+                    try {
+                      return { ok: true, floor: await floorDisk!.read() };
+                    } catch (thrown) {
+                      return policyFloorRefusal(thrown, "read");
+                    }
+                  },
+                  beforeCommit: async (relayId, version) => {
+                    if (stores.get(relayId) !== store || (clearEpochs.get(relayId) ?? 0) !== storeEpoch) {
+                      return refusal("policy_floor_unavailable", "the relay store changed while persisting the policy floor");
+                    }
+                    try {
+                      const written = await floorDisk!.write(version);
+                      if ("refused" in written) {
+                        return refusal("version_rollback", "the bundle's version is below the persisted minimum policy version");
+                      }
+                      return { ok: true };
+                    } catch (thrown) {
+                      return policyFloorRefusal(thrown, "write");
+                    }
+                  },
+                }
+              : {}),
+          });
+          stores.set(bundle.relayId, store);
+        }
+        const accepted = await store.accept(bundle, verifyKey);
+        // Entry-6 / N-1: a removal, replacement, or in-place key swap during the await wins over the accept.
+        // Without this the removed or rekeyed relay's module and templates would be stored after `clearRelay` ran.
+        if (stores.get(bundle.relayId) !== store || (clearEpochs.get(bundle.relayId) ?? 0) !== startEpoch) {
+          return refusal("unknown_relay", "the relay left the registry while its bundle was being accepted");
+        }
+        if (currentKeyFor !== null) {
+          const currentKey = currentKeyFor(bundle.relayId);
+          if (currentKey !== null && !sameKeyBytes(currentKey, verifyKey)) {
+            stores.delete(bundle.relayId);
+            return refusal("unknown_relay", "the relay's signing key changed while its bundle was being accepted");
+          }
+        }
+        if (accepted.ok) recordHighWater(bundle.relayId, accepted.record.policy.version);
+        return accepted;
+      });
     },
     get(relayId) {
       return stores.get(relayId)?.get(relayId);
@@ -1107,6 +1373,7 @@ export function createLanePolicyStore(options: PolicyStoreOptions = {}): LanePol
       return holding;
     },
     clearRelay(relayId) {
+      clearEpochs.set(relayId, (clearEpochs.get(relayId) ?? 0) + 1);
       const held = stores.get(relayId)?.get(relayId);
       if (held !== undefined) recordHighWater(relayId, held.policy.version);
       return stores.delete(relayId);
@@ -1213,27 +1480,33 @@ export const LANE_RELAY_ABSENCE_MS = 300_000;
  * for it, so the store serves no account of it and intake refuses it; the vault's records are on this
  * VM's disk under a key this boot holds either way; and what takes the accounts from a VM is the KMS
  * lease: a KMS that refuses the app (its contract paused) drops the vault's key and the accounts it
- * opened (`LaneVault.drop`). The two definite ends still clear it: back under another signing key, and
- * `clearRelay`.
+ * opened (`LaneVault.drop`). A definite end from the console (`clearRelay`) still clears it immediately.
  */
 export class MutableRelayRegistry implements LaneRelayRegistry {
   #byId = new Map<string, LaneRelay>();
   #removed: ((relayId: string) => void) | null = null;
   #changed: ((relayId: string) => void) | null = null;
-  /** The stack layout's relay id (`trackStackRelay`), and its record in the last snapshot. */
-  #stackRelayId: string | null = null;
-  /** The stack relay's accounts are in a vault of this boot: an absence alone never clears it. */
-  #stackVault = false;
-  #stack: { readonly relayId: string; readonly signingPublicKey: string } | null = null;
+  /** The stack layout's relay id, boot-measured Ed25519 key (P0-14, 64 lowercase hex), and vault flag (`trackStackRelay`). */
+  #stackTarget: { readonly relayId: string; readonly measuredKey: string; readonly vault: boolean } | null = null;
+  /** Latest snapshot observation for `#stackTarget`: absent, present with matching key, or present with mismatched key. */
+  #stackState: "absent" | "matched" | "mismatched" = "absent";
+  /** Once-per-onset dedupe flags for `lane_stack_relay_key_mismatch` alerts (reset when the snapshot key matches). */
+  #stackRouteMismatchAlerted = false;
+  #sealedRouteMismatchAlerted = false;
   /** Each relay that left the snapshot and is not cleared yet: its signing key, and when it left. */
   #held = new Map<string, { readonly signingPublicKey: string; readonly since: number }>();
   readonly #now: () => number;
   readonly #absenceMs: number;
+  readonly #log: (line: Record<string, unknown>) => void;
 
-  constructor(relays: readonly LaneRelay[] = [], options: { readonly now?: () => number; readonly absenceMs?: number } = {}) {
+  constructor(
+    relays: readonly LaneRelay[] = [],
+    options: { readonly now?: () => number; readonly absenceMs?: number; readonly log?: (line: Record<string, unknown>) => void } = {},
+  ) {
     for (const relay of relays) this.#byId.set(relay.relayId, relay);
     this.#now = options.now ?? (() => Date.now());
     this.#absenceMs = options.absenceMs ?? LANE_RELAY_ABSENCE_MS;
+    this.#log = options.log ?? ((line) => (line.level === "alert" ? console.error(JSON.stringify(line)) : console.warn(JSON.stringify(line))));
   }
 
   /**
@@ -1248,44 +1521,103 @@ export class MutableRelayRegistry implements LaneRelayRegistry {
 
   /**
    * Replace the registry with the snapshot's lane records. A relay the snapshot no longer names is
-   * held; one held past `absenceMs`, or back under another signing key, is cleared and named in
-   * `removed`. A relay whose records conflict is already dropped by `laneRelaysOf` (D8), so it is held
-   * like one the snapshot no longer names; the rest of the snapshot still refreshes.
+   * held; one held past `absenceMs`, back under another signing key, or whose `signingPublicKey`
+   * swapped in-place (N-1) is cleared immediately and named in `removed`. A relay whose records
+   * conflict is already dropped by `laneRelaysOf` (D8), so it is held like one the snapshot no longer
+   * names; the rest of the snapshot still refreshes.
    *
-   * A relay named twice with the same scheduler record is not a change; one whose scheduler URL or
-   * key differs is reported in `changed`, and `createLaneState` rebuilds its scheduler client at this
-   * refresh (D10). Its sealed credentials and accepted policy are untouched: those are authenticated
-   * by the relay's own signing key, not by the scheduler's.
+   * In stack layout (`trackStackRelay`, P0-14), the snapshot's `signingPublicKey` is never trusted:
+   * a snapshot advertising a different key for the stack relay emits a once-per-onset
+   * `lane_stack_relay_key_mismatch` alert (reset when the snapshot key matches again) and ignores
+   * the forged key, while sealed-relay entries are not admitted into `#byId`.
+   *
+   * A relay named twice with the same signing key and scheduler record is not a change; one whose
+   * scheduler URL or key differs (under the same signing key) is reported in `changed`, and
+   * `createLaneState` rebuilds its scheduler client at this refresh (D10).
    */
   refresh(snapshot: Snapshot): { readonly removed: readonly string[]; readonly added: readonly string[]; readonly changed: readonly string[] } {
     const now = this.#now();
     const next = laneRelaysOf(snapshot);
-    const nextById = new Map(next.relays.map((relay) => [relay.relayId, relay]));
+    const stackTarget = this.#stackTarget;
+    const nextById = stackTarget !== null ? new Map<string, LaneRelay>() : new Map(next.relays.map((relay) => [relay.relayId, relay]));
     const removed: string[] = [];
     const added = [...nextById.keys()].filter((relayId) => !this.#byId.has(relayId));
     const changed: string[] = [];
     for (const [relayId, previous] of this.#byId) {
       const nextRelay = nextById.get(relayId);
-      if (nextRelay === undefined) this.#hold(relayId, previous.signingPublicKey, now);
-      else if (schedulerRecordChanged(previous, nextRelay)) changed.push(relayId);
+      if (nextRelay === undefined) {
+        this.#hold(relayId, previous.signingPublicKey, now);
+      } else if (nextRelay.signingPublicKey !== previous.signingPublicKey) {
+        // N-1: an in-place signingPublicKey swap is another relay under the same id; evict cached
+        // credentials, policy store, and scheduler client immediately as if removed and re-added.
+        this.#held.delete(relayId);
+        removed.push(relayId);
+        added.push(relayId);
+      } else if (schedulerRecordChanged(previous, nextRelay)) {
+        changed.push(relayId);
+      }
     }
     this.#byId = nextById;
     // The stack relay leaves the same way: the snapshot no longer names its stack record.
-    const stackHeld = this.#stack;
-    if (this.#stackRelayId !== null) this.#stack = stackRelayOf(snapshot, this.#stackRelayId);
-    if (stackHeld !== null && this.#stack === null) this.#hold(stackHeld.relayId, stackHeld.signingPublicKey, now);
+    const wasStackPresent = this.#stackState !== "absent";
+    if (stackTarget !== null) {
+      // P0-14: detect and ignore any forged key advertised in either a sealed or stack route.
+      const forgedSealed = next.get(stackTarget.relayId);
+      if (forgedSealed !== undefined && forgedSealed.signingPublicKey !== stackTarget.measuredKey) {
+        if (!this.#sealedRouteMismatchAlerted) {
+          this.#sealedRouteMismatchAlerted = true;
+          this.#alertKeyMismatch(stackTarget.relayId, "sealed", stackTarget.measuredKey, forgedSealed.signingPublicKey);
+        }
+      }
+      const nextStack = stackRelayOf(snapshot, stackTarget.relayId);
+      if (nextStack === null) {
+        this.#stackState = "absent";
+        if (forgedSealed !== undefined && forgedSealed.signingPublicKey === stackTarget.measuredKey) {
+          this.#sealedRouteMismatchAlerted = false;
+        }
+      } else if (nextStack.signingPublicKey !== stackTarget.measuredKey) {
+        if (!this.#stackRouteMismatchAlerted) {
+          this.#stackRouteMismatchAlerted = true;
+          this.#alertKeyMismatch(stackTarget.relayId, "stack", stackTarget.measuredKey, nextStack.signingPublicKey);
+        }
+        // Pin to boot-measured LANE_STACK_RELAY_KEY; never trust a substituted snapshot key.
+        this.#stackState = "mismatched";
+      } else {
+        this.#stackRouteMismatchAlerted = false;
+        if (forgedSealed === undefined || forgedSealed.signingPublicKey === stackTarget.measuredKey) {
+          this.#sealedRouteMismatchAlerted = false;
+        }
+        this.#stackState = "matched";
+      }
+      if (wasStackPresent && this.#stackState === "absent") {
+        this.#hold(stackTarget.relayId, stackTarget.measuredKey, now);
+      }
+    }
     // A held relay back under its key is served from what it sealed; under another key it is another relay.
     for (const [relayId, held] of this.#held) {
       const key = this.signingKeyOf(relayId);
       // Away: held for the window, and with no end while this boot's vault keeps its accounts.
-      if (key === undefined && (now - held.since < this.#absenceMs || (this.#stackVault && relayId === this.#stackRelayId))) continue;
+      if (key === undefined && (now - held.since < this.#absenceMs || (stackTarget !== null && stackTarget.vault && relayId === stackTarget.relayId))) continue;
       this.#held.delete(relayId);
-      if (key !== held.signingPublicKey) removed.push(relayId);
+      if (key !== held.signingPublicKey && !removed.includes(relayId)) removed.push(relayId);
     }
-    // After the swap, so the credential store's live key lookup already reads "not in the registry".
+    // After the swap, so the credential store's live key lookup already reads the updated key or "not in the registry".
     for (const relayId of removed) this.#removed?.(relayId);
     for (const relayId of changed) this.#changed?.(relayId);
     return { removed, added, changed };
+  }
+
+  /** Emit the once-per-onset security alert when a snapshot advertises a key differing from `LANE_STACK_RELAY_KEY`. */
+  #alertKeyMismatch(relayId: string, source: "stack" | "sealed", measuredKey: string, snapshotKey: string): void {
+    this.#log({
+      level: "alert",
+      event: "lane_stack_relay_key_mismatch",
+      alert_key: `lane_stack_relay_key_mismatch:${relayId}`,
+      relay_id: relayId,
+      source,
+      measured_key_prefix: measuredKey.slice(0, 12),
+      snapshot_key_prefix: snapshotKey.slice(0, 12),
+    });
   }
 
   /** Start holding a relay that left the snapshot, unless it is held already (its absence runs from when it first left). */
@@ -1299,33 +1631,50 @@ export class MutableRelayRegistry implements LaneRelayRegistry {
   }
 
   /**
-   * S22/S28: follow the relay-stack layout's relay too. Its stack record is not a registry entry
-   * (`get` and `relays` never name it: it has no scheduler and runs no policy module), but its signing
-   * key authenticates the credentials gray-relay seals to this boot (`signingKeyOf`), and a snapshot
-   * that no longer names it clears it from every store, as a sealed relay's removal does.
+   * S22/S28/P0-14: follow the relay-stack layout's relay. Its stack record is not a registry entry
+   * (`get` and `relays` never name it: it has no scheduler), and `measuredRelayKey` (required, 64
+   * lowercase hex from `LANE_STACK_RELAY_KEY`) is the sole key `signingKeyOf` ever returns for it —
+   * any substituted `signingPublicKey` in a snapshot is ignored and alerted once per onset.
    *
    * `vault`: this boot keeps the relay's accounts in a vault (phase 2, on the relay's image). Then an
-   * absence of any length only holds it, and it is cleared when it is back under another signing key
-   * or by `clearRelay`: nothing would seal the accounts again (the class's note).
+   * absence of any length only holds it, and it is cleared by `clearRelay`: nothing would seal the
+   * accounts again (the class's note).
    */
-  trackStackRelay(relayId: string, options: { readonly vault?: boolean } = {}): void {
-    this.#stackRelayId = relayId;
-    this.#stackVault = options.vault === true;
+  trackStackRelay(relayId: string, options: { readonly measuredRelayKey: string; readonly vault?: boolean }): void {
+    if (typeof options?.measuredRelayKey !== "string") {
+      throw new Error(`stack relay ${relayId}'s measured key is required (64 lowercase hex)`);
+    }
+    requireKey(options.measuredRelayKey, `stack relay ${relayId}'s measured key`);
+    this.#byId.clear();
+    this.#stackTarget = { relayId, measuredKey: options.measuredRelayKey, vault: options.vault === true };
+    this.#stackState = "absent";
+    this.#stackRouteMismatchAlerted = false;
+    this.#sealedRouteMismatchAlerted = false;
   }
 
-  /** The Ed25519 key (lowercase hex) a relay signs its sealed credentials with: a registry entry's, or the tracked stack relay's. */
+  /** Whether the latest snapshot's stack route for `relayId` matched the boot-measured `LANE_STACK_RELAY_KEY`. */
+  stackSnapshotKeyMatched(relayId: string): boolean {
+    return this.#stackTarget !== null && relayId === this.#stackTarget.relayId && this.#stackState === "matched";
+  }
+
+  /**
+   * The Ed25519 key (lowercase hex) a relay signs its pushes with: in stack layout, always the
+   * boot-measured `LANE_STACK_RELAY_KEY` for the measured relay id (never a snapshot key and never
+   * another relay); outside stack layout, the registry entry's key.
+   */
   signingKeyOf(relayId: string): string | undefined {
-    const relay = this.#byId.get(relayId);
-    if (relay !== undefined) return relay.signingPublicKey;
-    return this.#stack !== null && this.#stack.relayId === relayId ? this.#stack.signingPublicKey : undefined;
+    if (this.#stackTarget !== null) {
+      return relayId === this.#stackTarget.relayId && this.#stackState !== "absent" ? this.#stackTarget.measuredKey : undefined;
+    }
+    return this.#byId.get(relayId)?.signingPublicKey;
   }
 
   /** Clear one relay now, a definite end (§C.2): the registry, its hold and every store. */
   clearRelay(relayId: string): boolean {
-    const stack = this.#stack !== null && this.#stack.relayId === relayId;
+    const stack = this.#stackTarget !== null && this.#stackState !== "absent" && this.#stackTarget.relayId === relayId;
     const held = this.#held.delete(relayId);
     if (!this.#byId.delete(relayId) && !stack && !held) return false;
-    if (stack) this.#stack = null;
+    if (stack) this.#stackState = "absent";
     this.#removed?.(relayId);
     return true;
   }

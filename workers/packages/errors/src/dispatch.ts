@@ -391,7 +391,7 @@ function nothing(v: Json | undefined): boolean {
  * one never permits a retry. Preamble is a keep-alive, a frame that opens the answer or an output item before
  * any of its content, and text made of whitespace alone (Unicode White_Space) together with the frames that
  * open, close or repeat that blank text: some relays send a blank placeholder message at once, before the
- * answer (yylx's `" "` on `/v1/responses`, 2026-10-18; owner direction of 2026-10-19). Held frames are
+ * answer (e.g., `" "` on `/v1/responses`; owner direction of 2026-10-19). Held frames are
  * released in order, exactly as received, once a frame with content arrives: non-blank text, a tool call, a
  * refusal, a signature, an image, a finish reason or an unknown event.
  *

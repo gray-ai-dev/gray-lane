@@ -1,4 +1,4 @@
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { type Json, parseStrict } from "@gray/json";
 import { type InspectionResult, OutputObserver, RegexEngineUnavailable, type StreamCheck, TrustPolicy, answerContract, configureTrust, outputCheck } from "@gray/trust/workerd";
 import { type AnswerChecks, type OutputCheck, type Protocol, type ToolCallCheck, UNCOUNTED_CHECKS } from "@gray/protocol";

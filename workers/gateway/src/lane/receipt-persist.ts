@@ -156,6 +156,14 @@ interface Patch {
   readonly innerReceipt: string;
 }
 
+interface PersistSlot {
+  promise: Promise<number | null>;
+  /** Receipts spliced from `#queue` by this flush that have not yet settled or been requeued. */
+  readonly inFlightReceipts: Map<string, Queued>;
+  /** Patches spliced from `#patches` by this flush that have not yet completed or been requeued. */
+  readonly inFlightPatches: Patch[];
+}
+
 export interface ReceiptPersisterOptions {
   /** The receipts keys, or null while the key is not the app's (`LaneReceiptKey`). */
   readonly keys: () => ReceiptSealKeys | null;
@@ -190,10 +198,10 @@ export class ReceiptPersister implements PersistedReceipts {
   /** Each key's lookups in the last second, by key hash; insertion-ordered, bounded to RECALL_KEYS keys. */
   readonly #keyLookups = new Map<string, number[]>();
   /** The flush running now, and the one flush every caller that came during it shares. */
-  #running: Promise<number | null> | null = null;
+  #running: PersistSlot | null = null;
   /** Announced receipts not yet settled, by id, insertion-ordered: when each was announced and who waits for it. */
-  readonly #pending = new Map<string, { readonly at: number; readonly done: Promise<void>; readonly resolve: () => void; queued: boolean }>();
-  #next: Promise<number | null> | null = null;
+  readonly #pending = new Map<string, { readonly at: number; readonly waiters: (() => void)[]; queued: boolean }>();
+  #next: PersistSlot | null = null;
   #nextWaiter: { bounded: boolean; deadlineMs: number } | null = null;
   #counters = { persisted: 0, failed: 0, dropped_backlog: 0, too_large: 0, skipped_no_key: 0, key_mismatch: 0, lookups: 0, lookup_unavailable: 0, last_failure_s: null as number | null };
 
@@ -216,9 +224,7 @@ export class ReceiptPersister implements PersistedReceipts {
   /** A response named `id`: its receipt is pending until its copy is written (or counted lost, or withdrawn). */
   announce(id: string): void {
     if (this.#options.keys() === null || this.#pending.has(id)) return;
-    let resolve: () => void = () => undefined;
-    const done = new Promise<void>((r) => (resolve = r));
-    this.#pending.set(id, { at: this.#options.now(), done, resolve, queued: false });
+    this.#pending.set(id, { at: this.#options.now(), waiters: [], queued: false });
     this.#sweepPending();
   }
 
@@ -233,14 +239,24 @@ export class ReceiptPersister implements PersistedReceipts {
 
   /** Resolves once `id` is no longer pending (at once when it is not). For the request count of a planned stop. */
   settled(id: string): Promise<void> {
-    return this.#pending.get(id)?.done ?? Promise.resolve();
+    const waiting = this.#pending.get(id);
+    if (waiting === undefined) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      waiting.waiters.push(resolve);
+    });
   }
 
   #settle(id: string): void {
     const waiting = this.#pending.get(id);
     if (waiting === undefined) return;
     this.#pending.delete(id);
-    waiting.resolve();
+    for (const resolve of waiting.waiters) {
+      try {
+        resolve();
+      } catch {
+        // Waiter's IoContext was already dropped by the runtime.
+      }
+    }
   }
 
   #sweepPending(): void {
@@ -248,7 +264,13 @@ export class ReceiptPersister implements PersistedReceipts {
     for (const [id, waiting] of this.#pending) {
       if (this.#pending.size <= PENDING_RECEIPTS && now - waiting.at <= PENDING_MAX_MS) break;
       this.#pending.delete(id);
-      waiting.resolve();
+      for (const resolve of waiting.waiters) {
+        try {
+          resolve();
+        } catch {
+          // Waiter's IoContext was already dropped by the runtime.
+        }
+      }
     }
   }
 
@@ -332,12 +354,15 @@ export class ReceiptPersister implements PersistedReceipts {
    */
   async settle(): Promise<void> {
     const deadlineMs = this.#options.now() + PERSIST_SETTLE_MAX_MS;
-    while (this.#queue.length > 0 || this.#patches.length > 0) {
+    while (this.#queue.length > 0 || this.#patches.length > 0 || this.#running !== null) {
       if (this.#options.now() >= deadlineMs) return;
-      const before = this.#queue.length + this.#patches.length;
+      const beforeQueued = this.#queue.length + this.#patches.length;
+      const beforeSettled = this.#counters.persisted + this.#counters.failed + this.#counters.dropped_backlog + this.#counters.too_large;
       const hitDeadlineMs = await this.#flush(deadlineMs);
       if (hitDeadlineMs !== null && hitDeadlineMs >= deadlineMs) return;
-      if (this.#queue.length + this.#patches.length >= before) return;
+      if (this.#queue.length === 0 && this.#patches.length === 0 && this.#running === null) return;
+      const afterSettled = this.#counters.persisted + this.#counters.failed + this.#counters.dropped_backlog + this.#counters.too_large;
+      if (this.#running === null && this.#queue.length + this.#patches.length >= beforeQueued && afterSettled === beforeSettled) return;
     }
   }
 
@@ -352,19 +377,56 @@ export class ReceiptPersister implements PersistedReceipts {
   }
 
   #flush(deadlineMs?: number): Promise<number | null> {
-    if (this.#running === null) {
-      // `finally` clears `#running` before any continuation attached to this promise runs, so the next flush starts anew.
-      const run = this.#flushOnce(deadlineMs)
-        .catch((error: unknown) => {
-          this.#fail(0, "flush", error);
-          return null;
-        })
-        .finally(() => {
-          this.#running = null;
-        });
-      this.#running = run;
-      return run;
+    return this.#flushLoop(new Set(), deadlineMs);
+  }
+
+  /**
+   * Serialised flush loop safe against workerd cross-request IoContext cancellation.
+   *
+   * Live `#running` and `#next` promises never reject; a rejection observed by a waiter means
+   * workerd dropped the owning request's IoContext. When a dead `#running` is evicted, any
+   * receipts/patches it spliced from the queues are put back onto the queues so they are never
+   * silently lost or left stranded in `#pending`. When a dead `#next` rejects, concurrent callers
+   * only clear that dead `#next` and re-enter this loop so they join one live `#next` (never
+   * clobbering a live `#running` or starting concurrent flushes).
+   */
+  async #flushLoop(dead: Set<PersistSlot>, deadlineMs?: number): Promise<number | null> {
+    while (true) {
+      const running = this.#running;
+      if (running === null || dead.has(running)) {
+        if (running !== null) {
+          this.#reclaimDeadFlush(running);
+          if (this.#running === running) this.#running = null;
+        }
+        const started = this.#startFlush(deadlineMs);
+        return await started.promise;
+      }
+      this.#mergeNextWaiter(deadlineMs);
+      const existing = this.#next;
+      if (existing !== null && !dead.has(existing)) {
+        try {
+          return await existing.promise;
+        } catch {
+          // Only evict the dead `#next`: `#running` may still be alive or already replaced by a
+          // sibling caller's live flush. Looping lets concurrent callers join the one live slot.
+          dead.add(existing);
+          if (this.#next === existing) {
+            this.#next = null;
+            this.#nextWaiter = null;
+          }
+          continue;
+        }
+      }
+      if (existing !== null && this.#next === existing) {
+        this.#next = null;
+        this.#nextWaiter = null;
+      }
+      const next = this.#createNext(running, dead, deadlineMs);
+      return await next.promise;
     }
+  }
+
+  #mergeNextWaiter(deadlineMs?: number): void {
     if (deadlineMs === undefined) {
       this.#nextWaiter = { bounded: false, deadlineMs: Number.POSITIVE_INFINITY };
     } else if (this.#nextWaiter === null) {
@@ -372,21 +434,141 @@ export class ReceiptPersister implements PersistedReceipts {
     } else if (this.#nextWaiter.bounded) {
       this.#nextWaiter.deadlineMs = Math.max(this.#nextWaiter.deadlineMs, deadlineMs);
     }
-    this.#next ??= this.#running.then(() => {
-      const next = this.#nextWaiter;
-      this.#nextWaiter = null;
-      this.#next = null;
-      return this.#flush(next?.bounded ? next.deadlineMs : undefined);
-    });
-    return this.#next;
   }
 
-  async #flushOnce(deadlineMs?: number): Promise<number | null> {
+  #createNext(waited: PersistSlot, callerDead: Set<PersistSlot>, fallbackDeadlineMs?: number): PersistSlot {
+    const slot: PersistSlot = { promise: Promise.resolve(null), inFlightReceipts: new Map(), inFlightPatches: [] };
+    const promise: Promise<number | null> = (async (): Promise<number | null> => {
+      try {
+        await waited.promise;
+      } catch {
+        callerDead.add(waited);
+        this.#reclaimDeadFlush(waited);
+        if (this.#running === waited) this.#running = null;
+      } finally {
+        if (this.#next === slot) this.#next = null;
+      }
+      const waiter = this.#nextWaiter;
+      this.#nextWaiter = null;
+      if (this.#running === waited) {
+        this.#reclaimDeadFlush(waited);
+        this.#running = null;
+      }
+      const nextDeadline = waiter === null ? fallbackDeadlineMs : waiter.bounded ? waiter.deadlineMs : undefined;
+      return await this.#flushLoop(callerDead, nextDeadline);
+    })()
+      .catch((error: unknown) => {
+        this.#fail(0, "flush", error);
+        return null;
+      })
+      .finally(() => {
+        if (this.#next === slot) this.#next = null;
+      });
+    slot.promise = promise;
+    this.#next = slot;
+    return slot;
+  }
+
+  #startFlush(deadlineMs?: number): PersistSlot {
+    const slot: PersistSlot = { promise: Promise.resolve(null), inFlightReceipts: new Map(), inFlightPatches: [] };
+    // `finally` clears `#running` before any continuation attached to this promise runs, so the next flush starts anew.
+    const promise: Promise<number | null> = this.#flushOnce(slot, deadlineMs)
+      .catch((error: unknown) => {
+        const remaining = [...slot.inFlightReceipts.values()];
+        slot.inFlightReceipts.clear();
+        const remainingPatches = slot.inFlightPatches.splice(0);
+        this.#fail(remaining.length + remainingPatches.length, "flush", error);
+        for (const item of remaining) this.#settle(item.receiptId);
+        return null;
+      })
+      .finally(() => {
+        if (this.#running === slot) this.#running = null;
+      });
+    slot.promise = promise;
+    this.#running = slot;
+    return slot;
+  }
+
+  /**
+   * Re-enqueue receipts and patches spliced by a flush whose owning workerd IoContext died mid-flight
+   * so they are retried by the recovering caller instead of silently vanishing and stranding `pending`.
+   *
+   * Any late patches already sitting in `#patches` for a reclaimed receipt are folded directly into
+   * that receipt before requeuing (and removed from `#patches`): `#flushOnce` runs `#applyPatches`
+   * before writing `#queue`, so leaving a late patch in `#patches` would otherwise either patch the
+   * stored copy and immediately overwrite it with the unpatched reclaimed receipt, or drop the patch
+   * if the dead write never landed.
+   */
+  #reclaimDeadFlush(slot: PersistSlot): void {
+    const receipts = [...slot.inFlightReceipts.values()];
+    slot.inFlightReceipts.clear();
+    const patches = slot.inFlightPatches.splice(0);
+    if (patches.length > 0) this.#requeuePatches(patches);
+    if (receipts.length > 0) {
+      this.#foldPatchesInto(receipts);
+      this.#requeueItems(receipts);
+    }
+    if (receipts.length > 0 || patches.length > 0) {
+      this.#log({ level: "warn", event: "lane_receipt_persist_reclaimed", receipts: receipts.length, patches: patches.length });
+    }
+  }
+
+  /** Fold pending `#patches` targeting any receipt in `items` directly into those items and consume those patches. */
+  #foldPatchesInto(items: readonly Queued[]): void {
+    if (this.#patches.length === 0 || items.length === 0) return;
+    const byId = new Map(items.map((item) => [item.receiptId, item]));
+    let write = 0;
+    for (let read = 0; read < this.#patches.length; read += 1) {
+      const patch = this.#patches[read]!;
+      const item = byId.get(patch.receiptId);
+      if (item !== undefined && item.owner === patch.owner) {
+        const peer = item.peers.find((p) => p.n === patch.n);
+        if (peer !== undefined) {
+          if (peer.innerReceipt === null) {
+            peer.innerReceipt = patch.innerReceipt;
+            item.bytes += patch.innerReceipt.length;
+          }
+          continue;
+        }
+      }
+      this.#patches[write] = patch;
+      write += 1;
+    }
+    this.#patches.length = write;
+  }
+
+  #requeueItems(items: readonly Queued[]): void {
+    if (items.length === 0) return;
+    const queuedIds = new Set(this.#queue.map((item) => item.receiptId));
+    const unique = items.filter((item) => !queuedIds.has(item.receiptId));
+    if (unique.length === 0) return;
+    this.#queue.unshift(...unique);
+    for (const item of unique) this.#queueBytes += item.bytes;
+    while (this.#queue.length > PERSIST_BACKLOG_RECEIPTS || this.#queueBytes > PERSIST_BACKLOG_BYTES) {
+      const dropped = this.#queue.shift() as Queued;
+      this.#queueBytes -= dropped.bytes;
+      this.#counters.dropped_backlog += 1;
+      this.#settle(dropped.receiptId);
+      this.#counters.last_failure_s = Math.floor(this.#options.now() / 1000);
+    }
+  }
+
+  #requeuePatches(patches: readonly Patch[]): void {
+    if (patches.length === 0) return;
+    this.#patches.unshift(...patches);
+    while (this.#patches.length > PATCH_BACKLOG) {
+      this.#patches.shift();
+      this.#counters.dropped_backlog += 1;
+      this.#counters.last_failure_s = Math.floor(this.#options.now() / 1000);
+    }
+  }
+
+  async #flushOnce(slot: PersistSlot, deadlineMs?: number): Promise<number | null> {
     this.#options.onFlush?.();
     const keys = this.#options.keys();
     if (keys === null) return null;
     if (deadlineMs !== undefined && this.#options.now() >= deadlineMs) return deadlineMs;
-    if (this.#patches.length > 0 && (await this.#applyPatches(keys, deadlineMs))) return deadlineMs ?? null;
+    if (this.#patches.length > 0 && (await this.#applyPatches(slot, keys, deadlineMs))) return deadlineMs ?? null;
     if (this.#queue.length === 0) return null;
     if (deadlineMs !== undefined && this.#options.now() >= deadlineMs) return deadlineMs;
     let boot: BootAttestationRecord;
@@ -398,7 +580,10 @@ export class ReceiptPersister implements PersistedReceipts {
     }
     if (deadlineMs !== undefined && this.#options.now() >= deadlineMs) return deadlineMs;
     const batch = this.#queue.splice(0, PERSIST_BATCH_RECEIPTS);
-    for (const item of batch) this.#queueBytes -= item.bytes;
+    for (const item of batch) {
+      this.#queueBytes -= item.bytes;
+      slot.inFlightReceipts.set(item.receiptId, item);
+    }
     const byId = new Map(batch.map((item) => [item.receiptId, item]));
     const bootDigest = await attestationDigest(boot);
     const now = this.#options.now();
@@ -421,6 +606,7 @@ export class ReceiptPersister implements PersistedReceipts {
       const plain = persistedReceiptBytes({ receiptId: item.receiptId, owner: item.owner, storedAtMs: item.storedAtMs, boot: bootDigest, receipt: item.receipt, peers });
       const bytes = await sealReceiptObject(keys, receiptAad(item.receiptId, item.owner), plain);
       if (bytes.length > RECEIPT_OBJECT_MAX_BYTES) {
+        slot.inFlightReceipts.delete(item.receiptId);
         this.#counters.too_large += 1;
         this.#settle(item.receiptId);
         continue;
@@ -442,19 +628,13 @@ export class ReceiptPersister implements PersistedReceipts {
       for (let rest = fromIndex; rest < list.length; rest += 1) {
         for (const entry of list[rest]!) {
           const item = entry.receiptId === null ? undefined : byId.get(entry.receiptId);
-          if (item !== undefined) requeue.push(item);
+          if (item !== undefined) {
+            slot.inFlightReceipts.delete(item.receiptId);
+            requeue.push(item);
+          }
         }
       }
-      if (requeue.length === 0) return;
-      this.#queue.unshift(...requeue);
-      for (const item of requeue) this.#queueBytes += item.bytes;
-      while (this.#queue.length > PERSIST_BACKLOG_RECEIPTS || this.#queueBytes > PERSIST_BACKLOG_BYTES) {
-        const dropped = this.#queue.shift() as Queued;
-        this.#queueBytes -= dropped.bytes;
-        this.#counters.dropped_backlog += 1;
-        this.#settle(dropped.receiptId);
-        this.#counters.last_failure_s = Math.floor(this.#options.now() / 1000);
-      }
+      this.#requeueItems(requeue);
     };
     for (let index = 0; index < list.length; index += 1) {
       if (deadlineMs !== undefined && this.#options.now() >= deadlineMs) {
@@ -482,6 +662,7 @@ export class ReceiptPersister implements PersistedReceipts {
           else failedDigests.add(entry.digest);
           continue;
         }
+        if (entry.receiptId !== null) slot.inFlightReceipts.delete(entry.receiptId);
         if (ok && !entry.needs.some((digest) => failedDigests.has(digest))) this.#counters.persisted += 1;
         else this.#fail(1, result === null ? "put" : "object", null);
         if (entry.receiptId !== null) this.#settle(entry.receiptId);
@@ -512,11 +693,13 @@ export class ReceiptPersister implements PersistedReceipts {
     return { kind: "failed" };
   }
 
-  async #applyPatches(keys: ReceiptSealKeys, deadlineMs?: number): Promise<boolean> {
+  async #applyPatches(slot: PersistSlot, keys: ReceiptSealKeys, deadlineMs?: number): Promise<boolean> {
     const patches = this.#patches.splice(0);
+    slot.inFlightPatches.push(...patches);
     for (let index = 0; index < patches.length; index += 1) {
       if (deadlineMs !== undefined && this.#options.now() >= deadlineMs) {
-        this.#patches.unshift(...patches.slice(index));
+        slot.inFlightPatches.length = 0;
+        this.#requeuePatches(patches.slice(index));
         return true;
       }
       const patch = patches[index]!;
@@ -524,26 +707,35 @@ export class ReceiptPersister implements PersistedReceipts {
         const key = await receiptObjectKey(keys, patch.receiptId);
         const leftMs = deadlineMs === undefined ? undefined : deadlineMs - this.#options.now();
         if (leftMs !== undefined && leftMs <= 0) {
-          this.#patches.unshift(...patches.slice(index));
+          slot.inFlightPatches.length = 0;
+          this.#requeuePatches(patches.slice(index));
           return true;
         }
         const [object] = await this.#options.objects.get([key], leftMs === undefined ? undefined : { timeoutMs: leftMs });
-        if (object === null || object === undefined || object.kid !== keys.kid) continue;
+        if (object === null || object === undefined || object.kid !== keys.kid) {
+          slot.inFlightPatches.shift();
+          continue;
+        }
         const aad = receiptAad(patch.receiptId, patch.owner);
         const plain = await openReceiptObject(keys, aad, object.sealed);
         const record = plain === null ? null : persistedReceiptOf(plain);
-        if (record === null) continue;
+        if (record === null) {
+          slot.inFlightPatches.shift();
+          continue;
+        }
         const peers = record.peers.map((peer) => (peer.n === patch.n && peer.innerReceipt === null ? { ...peer, innerReceipt: patch.innerReceipt } : peer));
         const sealedBytes = await sealReceiptObject(keys, aad, persistedReceiptBytes({ ...record, peers }));
         const outcome = await this.#put([{ key, kid: keys.kid, sealed: sealedBytes }], deadlineMs);
         if (outcome.kind === "deadline") {
-          this.#patches.unshift(...patches.slice(index));
+          slot.inFlightPatches.length = 0;
+          this.#requeuePatches(patches.slice(index));
           return true;
         }
         if (outcome.kind !== "ok" || !outcome.result.stored.includes(key)) this.#fail(1, "patch", null);
       } catch (error) {
         this.#fail(1, "patch", error);
       }
+      slot.inFlightPatches.shift();
     }
     return false;
   }

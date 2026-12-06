@@ -1,6 +1,7 @@
 import { bridgeCall, entryRoleOf, entryRoleRequestDtoOf, entryRoleTarget, type EntryRole } from "@gray/lane-wire";
 import type { EntryReplica } from "@gray/request-index";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./remote/client.ts";
+import { SingleFlight } from "./single-flight.ts";
 
 export type { EntryRole };
 
@@ -233,7 +234,7 @@ export class LaneEntryRole {
   #role: EntryRole = "serving";
   #updatedMs: number | null = null;
   #askedAt: number | null = null;
-  #asking: Promise<void> | null = null;
+  readonly #asking = new SingleFlight<void>();
   /** The counted requests not yet done with (`begin`); `inFlight` reads them. */
   readonly #requests = new Set<Counted>();
   /** When this holder began: a role written before it is this boot's predecessor's. */
@@ -244,7 +245,7 @@ export class LaneEntryRole {
   #loop: { readonly id: number; polledMs: number } | null = null;
   #loops = 0;
   /** The step running now: at most one, whether the loop or a request asked for it. */
-  #stepping: Promise<boolean> | null = null;
+  readonly #stepping = new SingleFlight<boolean>();
   /** When the last step began: a request asks for one at most every poll interval. */
   #steppedMs: number | null = null;
   /** The entrypoint answered the stop with 200: workerd's drain has begun, nothing undoes it. */
@@ -319,13 +320,11 @@ export class LaneEntryRole {
   /** Reads the role when a poll is due (one at a time). Never throws: a failed read keeps the role. */
   async tick(): Promise<void> {
     const now = this.#options.now();
-    if (this.#asking === null && (this.#askedAt === null || now - this.#askedAt >= this.#options.pollMs)) {
-      this.#askedAt = now;
-      this.#asking = this.#ask().finally(() => {
-        this.#asking = null;
-      });
-    }
-    if (this.#asking !== null) await this.#asking;
+    if (!this.#asking.active && this.#askedAt !== null && now - this.#askedAt < this.#options.pollMs) return;
+    await this.#asking.run(() => {
+      this.#askedAt = this.#options.now();
+      return this.#ask();
+    });
   }
 
   /** Whether the role last read was written during this boot. */
@@ -351,13 +350,10 @@ export class LaneEntryRole {
 
   /** One read now (or the one running). */
   async #askNow(): Promise<void> {
-    if (this.#asking === null) {
+    await this.#asking.run(() => {
       this.#askedAt = this.#options.now();
-      this.#asking = this.#ask().finally(() => {
-        this.#asking = null;
-      });
-    }
-    await this.#asking;
+      return this.#ask();
+    });
   }
 
   /**
@@ -379,7 +375,10 @@ export class LaneEntryRole {
       keepAlive(this.#runLoop());
       return;
     }
-    if (this.#stepping === null && (this.#steppedMs === null || now - this.#steppedMs >= this.#options.pollMs)) keepAlive(this.#step());
+    // Once `pollMs` has elapsed, call `#step()` even if `#stepping.active` is true: a live step
+    // coalesces without starting a second one, while a dead IoContext's `#stepping` is evicted and
+    // replaced by SingleFlight instead of staying wedged behind `!this.#stepping.active`.
+    if (this.#steppedMs === null || now - this.#steppedMs >= this.#options.pollMs) keepAlive(this.#step());
   }
 
   /** A new loop of the watch: a step, a poll interval, a read of the role, until a step says the watch is done. */
@@ -409,22 +408,20 @@ export class LaneEntryRole {
    * whose call never answers is let go (logged), and the next step runs.
    */
   #step(): Promise<boolean> {
-    if (this.#stepping !== null) return this.#stepping;
-    this.#steppedMs = this.#options.now();
-    const boundMs = this.#options.stepMaxMs ?? WATCH_GONE_POLLS * this.#options.pollMs;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const late = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => {
-        this.#log({ level: "error", event: "lane_entry_watch_step_timeout", index: this.#options.index, bound_ms: boundMs, stop_sent: this.#stopSent });
-        resolve(false);
-      }, boundMs);
+    return this.#stepping.run(() => {
+      this.#steppedMs = this.#options.now();
+      const boundMs = this.#options.stepMaxMs ?? WATCH_GONE_POLLS * this.#options.pollMs;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const late = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => {
+          this.#log({ level: "error", event: "lane_entry_watch_step_timeout", index: this.#options.index, bound_ms: boundMs, stop_sent: this.#stopSent });
+          resolve(false);
+        }, boundMs);
+      });
+      return Promise.race([this.#stepWork(), late]).finally(() => {
+        if (timer !== null) clearTimeout(timer);
+      });
     });
-    const stepping: Promise<boolean> = Promise.race([this.#stepWork(), late]).finally(() => {
-      if (timer !== null) clearTimeout(timer);
-      if (this.#stepping === stepping) this.#stepping = null;
-    });
-    this.#stepping = stepping;
-    return stepping;
   }
 
   async #stepWork(): Promise<boolean> {

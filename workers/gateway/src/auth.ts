@@ -1,4 +1,5 @@
 import { ApiError } from "@gray/errors";
+import { effectiveKeyState } from "@gray/snapshot";
 import type { KeyRecord } from "./snapshot.ts";
 
 /**
@@ -22,7 +23,7 @@ export function hasQueryCredentials(url: URL): boolean {
 /** How every Gray API key token starts (`gray_control::create_api_key`). */
 export const GRAY_KEY_PREFIX = "gray_key_";
 
-export type KeyScheme = "bearer" | "x-api-key" | "x-goog-api-key";
+export type KeyScheme = "bearer" | "x-api-key" | "x-goog-api-key" | "x-gray-key-sha256";
 
 export interface PresentedKey {
   readonly token: string;
@@ -86,13 +87,16 @@ export function expiredKeyRefusal(expiresAt: number): ApiError {
 }
 
 /**
- * `key_state`: why a known key may not send requests at `nowSeconds`, checked in the server's
- * order: held by a Viewer, revoked, disabled, expired. Null when it may.
+ * `key_state`: why a known key may not send requests at `nowSeconds`, checked in canonical
+ * precedence order (`effectiveKeyState`): held by a Viewer, revoked, workspace frozen, disabled, expired.
+ * Null when it may.
  */
-export function keyRefusal(key: KeyRecord, nowSeconds: number): ApiError | null {
+export function keyRefusal(key: KeyRecord, nowSeconds: number, workspaceKeysFrozen = false): ApiError | null {
   if (key.viewer) return new ApiError(403, "api_key_owner_viewer");
-  if (key.revoked) return new ApiError(401, "api_key_revoked");
-  if (key.disabled) return new ApiError(401, "api_key_disabled");
+  const state = effectiveKeyState({ revoked: key.revoked, disabled: key.disabled, workspaceKeysFrozen });
+  if (state === "revoked") return new ApiError(401, "api_key_revoked");
+  if (state === "frozen") return new ApiError(403, "card_keys_frozen");
+  if (state === "disabled") return new ApiError(401, "api_key_disabled");
   if (key.expiresAt !== null && key.expiresAt <= nowSeconds) {
     return expiredKeyRefusal(key.expiresAt);
   }

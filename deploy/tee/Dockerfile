@@ -109,7 +109,7 @@ ARG LOCAL_BUILD=0
 LABEL org.opencontainers.image.title="gray-lane" \
       com.gray.build.local="$LOCAL_BUILD" \
       org.opencontainers.image.description="Gray's confidential lane: the gateway Worker, its egress sidecar and its in-CVM ACME client inside a dstack CVM" \
-      org.opencontainers.image.source="https://github.com/megaeth-labs/gray" \
+      org.opencontainers.image.source="https://github.com/gray-ai-dev/gray-lane" \
       org.opencontainers.image.licenses="UNLICENSED"
 
 # workerd, the Engine the Worker runs on, from the same npm version the workspace tests use.

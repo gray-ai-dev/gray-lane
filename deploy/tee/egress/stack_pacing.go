@@ -219,9 +219,10 @@ func (a *accountPacing) insertTimestamp(nowMS int64) {
 }
 
 type stackPacing struct {
-	now      func() time.Time
-	monoNow  func() int64 // optional test hook: monotonic ms independent of wall clock
-	refusals *atomic.Uint64
+	now          func() time.Time
+	monoNow      func() int64 // optional test hook: monotonic ms independent of wall clock
+	onTicketDone func(string) // optional test hook: called once after release() or rollback() unlocks mu
+	refusals     *atomic.Uint64
 
 	mu         sync.Mutex
 	originOnce bool
@@ -450,26 +451,31 @@ func (t *pacingTicket) release() {
 		return
 	}
 	p := t.pacing
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if t.released {
-		return
-	}
-	t.released = true
-	st := p.accounts[t.account]
-	if st == nil {
-		return
-	}
-	relNowMS, _ := p.nowLocked()
-	if st.maxConcurrency > 0 && st.inFlight >= st.maxConcurrency {
-		st.recordConcSat(relNowMS)
-	}
-	if st.inFlight > 0 {
-		st.inFlight--
-	}
-	st.prune(relNowMS)
-	if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
-		delete(p.accounts, t.account)
+	var hook func(string)
+	func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if t.released {
+			return
+		}
+		t.released = true
+		if st := p.accounts[t.account]; st != nil {
+			relNowMS, _ := p.nowLocked()
+			if st.maxConcurrency > 0 && st.inFlight >= st.maxConcurrency {
+				st.recordConcSat(relNowMS)
+			}
+			if st.inFlight > 0 {
+				st.inFlight--
+			}
+			st.prune(relNowMS)
+			if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
+				delete(p.accounts, t.account)
+			}
+		}
+		hook = p.onTicketDone
+	}()
+	if hook != nil {
+		hook(t.account)
 	}
 }
 
@@ -480,33 +486,38 @@ func (t *pacingTicket) rollback() {
 		return
 	}
 	p := t.pacing
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if t.released {
-		return
-	}
-	t.released = true
-	st := p.accounts[t.account]
-	if st == nil {
-		return
-	}
-	relNowMS, _ := p.nowLocked()
-	if st.inFlight > 0 {
-		st.inFlight--
-	}
-	if t.recorded {
-		for i := len(st.timestamps) - 1; i >= 0; i-- {
-			if st.timestamps[i] == t.ts {
-				copy(st.timestamps[i:], st.timestamps[i+1:])
-				st.timestamps = st.timestamps[:len(st.timestamps)-1]
-				st.shrinkTimestamps()
-				break
+	var hook func(string)
+	func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if t.released {
+			return
+		}
+		t.released = true
+		if st := p.accounts[t.account]; st != nil {
+			relNowMS, _ := p.nowLocked()
+			if st.inFlight > 0 {
+				st.inFlight--
+			}
+			if t.recorded {
+				for i := len(st.timestamps) - 1; i >= 0; i-- {
+					if st.timestamps[i] == t.ts {
+						copy(st.timestamps[i:], st.timestamps[i+1:])
+						st.timestamps = st.timestamps[:len(st.timestamps)-1]
+						st.shrinkTimestamps()
+						break
+					}
+				}
+			}
+			st.prune(relNowMS)
+			if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
+				delete(p.accounts, t.account)
 			}
 		}
-	}
-	st.prune(relNowMS)
-	if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
-		delete(p.accounts, t.account)
+		hook = p.onTicketDone
+	}()
+	if hook != nil {
+		hook(t.account)
 	}
 }
 

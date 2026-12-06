@@ -26,10 +26,11 @@ import { contentObserved, cutByDeadline, upstreamEnded } from "./attempt-pure.ts
 import { capacityError, ownLimitError } from "./errors.ts";
 import { PEER_END_WAIT_MS, endKept } from "./peer-end.ts";
 import { answerEndFailed, answerTokens, outputLimit, outputsImages } from "./settle-pure.ts";
+import { classifySettlementResult, deliveryStageOf, resolveRecordErrorCode, settlementDeliveryAction } from "./settlement-delivery.ts";
 // The settlement step goes by the name answer-buffered.ts gives it, whose buffered paths keep a local `settle`.
 import { type SettleRun, settle as settleAnswer, settleRefused } from "./settle.ts";
 import type { Answering, Attempt, Dispatch, PrimeResult, Sent, Uncommitted } from "./types.ts";
-import { binding, laneBindState } from "./zdr.ts";
+import { binding, laneBindState, settledContinuationBounds } from "./zdr.ts";
 import { type StackPeerRun, stackCut } from "./stack-peer.ts";
 import { classifyContext, committedFailureEvidence, endAttempt, lateChecks, leftDetail, noteAgentRefusal } from "./attempt.ts";
 import { answerLimitCut, endStream, errorFrameOf, failedBeforeBytes, heldLimitAlert, told, type StreamRun } from "./stream.ts";
@@ -85,6 +86,7 @@ export async function prime(run: AnswerRun, a: Answering, attempt: Attempt, resp
     ...(firstBytesBy === null ? {} : { firstBytesBy }),
     silenceMs: cfg.upstreamSilenceMs,
     clock,
+    ...(run.deps.timers === undefined ? {} : { timers: run.deps.timers }),
     retained: run.retained,
     isolate: run.answerShare,
     heldLimit: cfg.answerHeldMaxBytes,
@@ -197,6 +199,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
   const answerEnd = new AnswerEnd(a.protocol);
   const billingObserver = new StreamBillingObserver(a.protocol, run.settlement.pricingFeatures);
   const { tap, stateTap, streamBinding } = binding(run, a, attempt);
+  let settledRawUsage: Json | null = null;
   // The answer's tool-call ids that not every client keeps get handles (TOOL_CALL_ID_MINTING).
   const mapper = run.facts.toolIds?.beginAnswer(attempt.issuer, a.protocol) ?? null;
   const streamIds = mapper === null ? null : new StreamIds(mapper, () => holdToolIds(run) === null);
@@ -217,8 +220,12 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           deadline,
           silenceMs: cfg.upstreamSilenceMs,
           clock,
+          ...(run.deps.timers === undefined ? {} : { timers: run.deps.timers }),
           outputLimit: outputLimit(a, route),
-          settle: (settlement, _usage, rawUsage, streamReleased) => settleAnswer(run, a, attempt, settlement, rawUsage, { failure: answerEnd.failure(), unfinished: false, ...(streamReleased ? { streamReleased: true } : {}) }, billingObserver.finish(rawUsage)),
+          settle: (settlement, _usage, rawUsage, streamReleased) => {
+            settledRawUsage = rawUsage;
+            return settleAnswer(run, a, attempt, settlement, rawUsage, { failure: answerEnd.failure(), unfinished: false, ...(streamReleased ? { streamReleased: true } : {}) }, billingObserver.finish(rawUsage));
+          },
           // A Gemini answer is read for the model's refusal, delivered uncharged (`settleRefused`).
           refusal: a.protocol === "gemini" ? new GeminiRefusal() : undefined,
           // A refusal whose end is also its chain's failure is that failure (`answerEndFailed`).
@@ -295,13 +302,25 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
   if (end.kind === "settled") {
     if (stateTap !== null) {
       const captured = stateTap.finishSse();
+      const bounds =
+        a.protocol === "open_ai_responses"
+          ? settledContinuationBounds({
+              settledUsage: run.settlement.usage,
+              rawUsage: settledRawUsage,
+              inputHasMedia: run.admitting.continuationInputHasMedia,
+              output: captured.output,
+              overflow: captured.overflow,
+              outputObserved: captured.outputObserved,
+            })
+          : {};
       if (run.lane !== null) {
-        run.ctx.waitUntil(laneBindState(run, a, attempt, captured, { background: true }));
+        run.ctx.waitUntil(laneBindState(run, a, attempt, captured, { background: true, bounds }));
       } else {
-        const missingId = captured.id !== null && streamBinding?.hasBound("response", captured.id) !== true ? captured.id : null;
+        const hasBounds = bounds.parentTokens !== undefined || bounds.hasMedia !== undefined;
+        const bindId = captured.id !== null && (streamBinding?.hasBound("response", captured.id) !== true || hasBounds) ? captured.id : null;
         const missingConversation = captured.conversation !== null && streamBinding?.hasBound("conversation", captured.conversation) !== true ? captured.conversation : null;
         const missingOutputIds = captured.outputIds.filter((id) => streamBinding?.hasBound("item", id) !== true);
-        if (missingId !== null || missingConversation !== null || missingOutputIds.length > 0) {
+        if (bindId !== null || missingConversation !== null || missingOutputIds.length > 0) {
           run.ctx.waitUntil(
             bindContinuation({
               locate: run.io.continuation,
@@ -311,10 +330,11 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
               endpoint: route.record.endpointId,
               model: a.model,
               reply: {
-                ...(missingId !== null ? { id: missingId } : {}),
+                ...(bindId !== null ? { id: bindId } : {}),
                 ...(missingConversation !== null ? { conversation: missingConversation } : {}),
                 ...(missingOutputIds.length > 0 ? { output: missingOutputIds.map((id) => ({ id })) } : {}),
               },
+              ...(bindId !== null ? bounds : {}),
             }),
           );
         }
@@ -368,39 +388,52 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
     if (attempt.hop !== undefined) attempt.hop.closeAfterEnd(end.code);
     else attempt.controller.abort(end.code);
   }
+  const delivery = settlementDeliveryAction(
+    "sse_stream",
+    deliveryStageOf(true, client.written),
+    classifySettlementResult({
+      ok: false,
+      code: end.code,
+      reason: end.reason,
+      billingUnavailable: end.billingUnavailable,
+      supplierFailure: end.supplierFailure,
+    }),
+  );
+  const recordCode = resolveRecordErrorCode(delivery, end.code) ?? end.code;
+  const supplier = delivery.supplierFault ? (end.supplierFailure ?? "invalid_response") : null;
   // An answer the upstream gave as its own API allows that Gray failed (tool arguments the client's API cannot carry,
   // Gray's own failure to account for its tool-call ids) is its route's success (`answered_by_upstream`).
-  const answered = answeredFailure(end.code);
-  const outcome: EndpointOutcome = answered ? { kind: "success" } : end.supplierFailure === null ? { kind: "not_counted", reason: "gray_error" } : { kind: "supplier_failure", reason: end.supplierFailure };
+  const answered = answeredFailure(recordCode);
+  const outcome: EndpointOutcome = answered ? { kind: "success" } : supplier === null ? { kind: "not_counted", reason: "gray_error" } : { kind: "supplier_failure", reason: supplier };
   if (end.cutByDeadline === true) cutByDeadline(attempt);
-  if (outcome.kind === "supplier_failure") committedFailureEvidence(run, attempt, end.code);
-  endAttempt(run, attempt, outcome, end.upstreamMayStillWork, end.code, answered ? { answered: true } : { failure: countedFailure(null, end.code) });
-  const detail: Record<string, string | number | boolean | null> = { code: end.code, why: end.why.slice(0, 200), endpoint: route.record.endpointId, provider: route.record.operator, attempt: attempt.index, bytes_received: end.received };
+  if (outcome.kind === "supplier_failure") committedFailureEvidence(run, attempt, recordCode);
+  endAttempt(run, attempt, outcome, end.upstreamMayStillWork, recordCode, answered ? { answered: true } : { failure: countedFailure(null, recordCode) });
+  const detail: Record<string, string | number | boolean | null> = { code: recordCode, why: end.why.slice(0, 200), endpoint: route.record.endpointId, provider: route.record.operator, attempt: attempt.index, bytes_received: end.received };
   if (end.limitSource !== undefined) detail.limit_source = end.limitSource;
   if (end.silenceMs !== undefined) {
     // What ended the read, and how long the upstream had been silent by then: an edge's read timeout
     // (a supplier behind Cloudflare is cut after 125 s without a byte) reads as a long silence, a
     // transfer that broke as a short one (staging 2026-10-18).
     detail.silence_ms = end.silenceMs;
-    console.warn(JSON.stringify(run.lane === null ? { level: "warn", event: "upstream_stream_cut", request_id: run.requestId, code: end.code, why: end.why.slice(0, 200), silence_ms: end.silenceMs, bytes_received: end.received, endpoint: route.record.endpointId } : laneSafeLog({ level: "warn", event: "upstream_stream_cut", request_id: run.requestId, code: end.code, silence_ms: end.silenceMs, bytes_received: end.received, endpoint: route.record.endpointId })));
+    console.warn(JSON.stringify(run.lane === null ? { level: "warn", event: "upstream_stream_cut", request_id: run.requestId, code: recordCode, why: end.why.slice(0, 200), silence_ms: end.silenceMs, bytes_received: end.received, endpoint: route.record.endpointId } : laneSafeLog({ level: "warn", event: "upstream_stream_cut", request_id: run.requestId, code: recordCode, silence_ms: end.silenceMs, bytes_received: end.received, endpoint: route.record.endpointId })));
   }
-  releaseHold(run, { reason: end.reason, detail });
+  if (delivery.holdAction === "release") releaseHold(run, { reason: end.reason, detail });
   if (end.limitSource === "gateway_memory") heldLimitAlert(run, route);
-  if (end.limitSource === "request_output_limit") answerLimitCut(run, route, end.code, null, end.received);
+  if (end.limitSource === "request_output_limit") answerLimitCut(run, route, recordCode, null, end.received);
   // An answer that followed a held refusal and failed before its first bytes: the client, still without
   // headers, gets that refusal (`openStream`).
   if (failedBeforeBytes(run, client)) return;
-  if (end.code === "billing_finalize_delayed") {
+  if (delivery.bodyAction === "close_stream_cleanly" && delivery.holdAction === "background_settle") {
     // Tokens already reached the client and settlement is retrying in waitUntil: mark the stack receipt as cut
     // (`replaced_error: true`) and close cleanly without sending a misleading "You are not charged for it" frame.
     stackCut(run);
     endStream(run, client);
   } else {
-    endStream(run, client, errorFrameOf(run, stage, end.code));
+    endStream(run, client, errorFrameOf(run, stage, recordCode));
   }
   // An upstream that failed after its client left: free, and the record says the client went (request_logs.rs
   // `an_upstream_that_fails_after_its_client_left_charges_nothing`).
-  record(run, 200, run.presence.gone ? "cancelled" : "interrupted", end.code);
+  record(run, 200, run.presence.gone ? "cancelled" : "interrupted", recordCode);
 }
 
 /**
@@ -438,6 +471,8 @@ export function answerFailed(run: AnswerRun, o: {
   readonly error?: ApiError;
   /** Gray's own bound ended the answer: the release's detail says so, as a held stream's does. */
   readonly limitSource?: LimitSource;
+  /** Whether to release the hold directly (false when `withhold()` already owns the hold). */
+  readonly releaseHold?: boolean;
 }): void {
   const { attempt, relay, code } = o;
   const route = attempt.route;
@@ -448,7 +483,7 @@ export function answerFailed(run: AnswerRun, o: {
   endAttempt(run, attempt, answered ? { kind: "success" } : o.supplier === null ? { kind: "not_counted", reason: "gray_error" } : { kind: "supplier_failure", reason: o.supplier }, o.upstreamMayStillWork === true, code, answered ? { answered: true } : { failure: countedFailure(null, code) });
   const detail: Record<string, string | number | boolean | null> = { code, why: o.why.slice(0, 200), endpoint: route.record.endpointId, provider: route.record.operator, attempt: attempt.index };
   if (o.limitSource !== undefined) detail.limit_source = o.limitSource;
-  releaseHold(run, { reason: o.reason, detail });
+  if (o.releaseHold !== false) releaseHold(run, { reason: o.reason, detail });
   if (relay !== null) run.answer.heldBytes = Math.max(run.answer.heldBytes, relay.heldMost);
   if (relay?.started) {
     stackCut(run);

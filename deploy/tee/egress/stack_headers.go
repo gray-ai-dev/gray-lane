@@ -46,13 +46,22 @@ func setOf(names ...string) map[string]bool {
 // sent them, each change recorded (stack_changes.go `stackRelayHeader`), whatever the customer chose (owner,
 // 2026-11-12: a customer who asks for relays that change nothing means the request's content, not the client's
 // headers). Refused are the headers that add a credential or switch the account (stackAccountRefusal), and, for a
-// customer who chose that (kept: the rid has no `relay_changes`), a change to a behaviour header the customer sent.
-func stackHeaderRefusal(rt route, req *stackRequest, relay http.Header, kept bool) string {
+// customer who chose that (kept: the rid has no `relay_changes`), a change to a behaviour header the customer sent
+// (stackKeptBehaviourRefusal), plus—only when enforceStrictExclude is true (Step 2)—any undeclared relay-added beta
+// value or client-absent beta header (stackExcludeBetaAdditions; oauth-2025-04-20 stays exempt on Anthropic OAuth).
+func stackHeaderRefusal(rt route, req *stackRequest, relay http.Header, kept, oauth, enforceStrictExclude bool) string {
 	if name := stackAccountRefusal(rt, relay); name != "" {
 		return name
 	}
 	if kept {
-		return stackKeptBehaviourRefusal(req, relay)
+		if name := stackKeptBehaviourRefusal(req, relay); name != "" {
+			return name
+		}
+		if enforceStrictExclude {
+			if additions := stackExcludeBetaAdditions(req, relay, oauth); len(additions) > 0 {
+				return additions[0].header
+			}
+		}
 	}
 	return ""
 }
@@ -60,7 +69,8 @@ func stackHeaderRefusal(rt route, req *stackRequest, relay http.Header, kept boo
 // stackKeptBehaviourRefusal names a behaviour header (`anthropic-version`, a beta list) the customer sent and the
 // relay's call would change: another version, or a beta list without one of the customer's values. They are the
 // customer's own request parameters, as the body is. A header the relay does not send keeps the customer's value
-// (Gray's set carries it), and a relay may add values to a list.
+// (Gray's set carries it), and in Step 1 observe mode a relay may append values to a list or add a beta header
+// the client did not send (observed by stackExcludeBetaAdditions and refused in Step 2 enforce mode).
 func stackKeptBehaviourRefusal(req *stackRequest, relay http.Header) string {
 	sent := map[string]string{}
 	present := map[string]bool{}
@@ -88,6 +98,56 @@ func stackKeptBehaviourRefusal(req *stackRequest, relay http.Header) string {
 		}
 	}
 	return ""
+}
+
+// stackExcludeHeaderAddition describes one behaviour beta header to which a relay added undeclared values under
+// relay_changes: "exclude" (including when the client did not send that header at all).
+type stackExcludeHeaderAddition struct {
+	header       string
+	clientAbsent bool
+	values       []string
+}
+
+// stackExcludeBetaAdditions reports every behaviour beta header (`anthropic-beta`, `openai-beta`) carrying values
+// added by the relay beyond the client's own list (and beyond oauth-2025-04-20 on Anthropic OAuth calls), including
+// beta headers the client did not send. Step 1 observe mode logs and counts these additions without refusing; Step 2
+// enforce mode refuses with 422 stack_header_refused naming the first header.
+func stackExcludeBetaAdditions(req *stackRequest, relay http.Header, oauth bool) []stackExcludeHeaderAddition {
+	sent := map[string]string{}
+	present := map[string]bool{}
+	for name, values := range relay {
+		lower := strings.ToLower(name)
+		sent[lower] = joinValues(sent[lower], values)
+		present[lower] = true
+	}
+	var out []stackExcludeHeaderAddition
+	for _, name := range stackBehaviourHeaders[req.vendor] {
+		if !present[name] || name == "anthropic-version" {
+			continue
+		}
+		client, asked := req.headers[name]
+		want := listValues(client)
+		got := listValues(sent[name])
+		var extras []string
+		if oauth && name == "anthropic-beta" {
+			extras = []string{stackOAuthBeta}
+		}
+		var added []string
+		for value := range got {
+			if !want[value] && !slices.Contains(extras, value) {
+				added = append(added, value)
+			}
+		}
+		if len(added) > 0 {
+			slices.Sort(added)
+			out = append(out, stackExcludeHeaderAddition{
+				header:       name,
+				clientAbsent: !asked,
+				values:       added,
+			})
+		}
+	}
+	return out
 }
 
 func joinValues(joined string, values []string) string {

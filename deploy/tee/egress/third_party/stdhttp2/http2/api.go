@@ -8,7 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"github.com/megaeth-labs/gray/deploy/tee/egress/third_party/stdhttp2/internal"
+	"github.com/gray-ai-dev/gray-lane/deploy/tee/egress/third_party/stdhttp2/internal"
 	"io"
 	"net/textproto"
 	"net/url"

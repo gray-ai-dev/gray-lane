@@ -1,4 +1,4 @@
-import { consoleOriginList } from "@gray/config";
+import { consoleOriginList } from "@gray/config/gateway";
 
 /**
  * The model API from the console's pages (docs/two-region-launch.md section 3): the console is on the apex, the model API

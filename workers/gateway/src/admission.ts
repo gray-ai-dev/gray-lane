@@ -1,6 +1,6 @@
 import { admitWithRetry, rpmWindowStart, shardName, type AdmitAttempt, type AdmitInput, type AdmitResult, type ClientKeyFallback, type HoldToken, type ShardCountTable, type ShardLocator } from "@gray/account";
 import type { StreamTimers } from "./client.ts";
-import type { LocationHint } from "@gray/config";
+import type { LocationHint } from "@gray/config/gateway";
 import { LRUCache } from "lru-cache";
 
 /**

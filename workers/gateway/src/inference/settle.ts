@@ -3,7 +3,7 @@
  * modalities of a generated answer, a withheld settlement, and a refusal's release.
  */
 import { settleWithRetry, type SettleInput, type HoldToken } from "@gray/account";
-import type { ImageUsageUnsplit } from "@gray/config";
+import type { ImageUsageUnsplit } from "@gray/config/gateway";
 import { type MediaRates as HoldMediaRates, tokenRates } from "@gray/holds";
 import { type Json, toJsonString } from "@gray/json";
 import { accrualId, evidenceHash } from "@gray/ledger-keys";
@@ -17,7 +17,8 @@ import { ERROR_DETAIL_BYTES, FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, MODEL_CHECK, bo
 import { usageRefusalEvent, type UsageOutcome } from "../usage-refusal.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import type { Attempt, Answering, SettleEnd } from "./types.ts";
-import { REFUSED_AS, answerEndFailed, boundedHostedToolCalls, normalizeUnrequestedCacheWrite1h } from "./settle-pure.ts";
+import { type CappedHostedTool, REFUSED_AS, answerEndFailed, boundedHostedToolCalls, hostedToolBillingCapHeader, normalizeUnrequestedCacheWrite1h } from "./settle-pure.ts";
+import { chargeUnavailableMode } from "./settlement-delivery.ts";
 import { type AttemptRun, dropHeld, endAttempt } from "./attempt.ts";
 import { type HoldRun, clientKeyRecord, listedRecord, releaseDetail, releaseHold, settleTiming, timing } from "./hold.ts";
 import { storeToolIds } from "./tool-call-ids.ts";
@@ -158,6 +159,7 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
   // The answer's last upstream byte is read: what follows (its tool-call id rows, a Responses bind) waits what the
   // post phase leaves (`RequestBudget`), and so do settle's own retries (`settleTiming`).
   run.budget.startPost();
+  run.settlement.hostedToolBillingCap = null;
   const route = attempt.route;
   // A handle reaches the client only with its row: the answer's rows are stored before it is charged
   // or delivered free, and an answer whose rows cannot be stored fails, not charged (tool-ids.ts `store`).
@@ -198,7 +200,8 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
     if (attempt.evidence !== undefined) attempt.evidence.providerFault = true;
     return usageRefused(run, attempt, "billing_usage_invalid", boundedTools.reason, boundedTools.why, rawUsage);
   }
-  const { toolCalls, activeTools } = boundedTools;
+  const { toolCalls, observedToolCalls, toolMaxUses, activeTools, capped } = boundedTools;
+  if (capped.length > 0) noteHostedToolsCapped(run, a, attempt, capped);
   const safe = [tokens.input, tokens.output, tokens.cache_read, tokens.cache_write, tokens.cache_write_1h].every((t) => t <= BigInt(Number.MAX_SAFE_INTEGER));
   if (!safe) return usageRefused(run, attempt, "billing_usage_invalid", "upstream_usage_invalid", `a usage counter is above the safe integer range of ${Number.MAX_SAFE_INTEGER}`, rawUsage);
   let customerToolCharge = 0n;
@@ -243,7 +246,7 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
     return usageRefused(run, attempt, "billing_usage_invalid", "usage_exceeds_bound", `the usage costs ${cost} micro-USD, more than the ${run.settlement.boundM} micro-USD held for the request`, rawUsage);
   }
   const protocol = run.upstreamProtocol;
-  const evidenceRawUsage = activeTools.length > 0 && rawUsage !== null ? attachHostedToolCallsToRawUsage(protocol, rawUsage, toolCalls) : rawUsage;
+  const evidenceRawUsage = activeTools.length > 0 && rawUsage !== null ? attachHostedToolCallsToRawUsage(protocol, rawUsage, observedToolCalls) : rawUsage;
   const evidence = await evidenceFor(
     {
       model: a.model,
@@ -259,6 +262,7 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
       ...(appliedTier !== null ? { serviceTier: appliedTier } : {}),
       ...(appliedLongContext ? { longContext: true } : {}),
       ...(activeTools.length > 0 ? { toolCalls, supplierToolPrices, customerToolPrices } : {}),
+      ...(capped.length > 0 ? { toolCallMaxUses: toolMaxUses } : {}),
     },
     cost,
   );
@@ -370,11 +374,12 @@ export async function charge(run: SettleRun, a: Answering, attempt: Attempt, cos
   // withheld and any late charge refunded (`withhold`, M8); a stream whose tokens already reached the client retries
   // settlement in `waitUntil` without releasing the hold for $0 (`settleDeliveredLater`).
   const settled = await settleWithRetry(run.io.accounts, input, settleTiming(run));
-  if (!settled.ok && settled.code === "unavailable") {
+  const billingUnavailable = !settled.ok && settled.code === "unavailable";
+  if (billingUnavailable) {
     const overloaded = settled.overloaded === true;
-    if (streamReleased) {
+    if (chargeUnavailableMode(streamReleased) === "background_settle") {
       settleDeliveredLater(run, a, attempt, input, sides, usage, rawUsage, extraMicrousd, overloaded);
-      return { ok: false, code: "billing_finalize_delayed", reason: "billing_finalize_delayed:unavailable", why: settled.message, blameless: true };
+      return { ok: false, code: "billing_finalize_delayed", reason: "billing_finalize_delayed:unavailable", why: settled.message, blameless: true, billingUnavailable: true };
     }
     withhold(run, input, attempt.index, overloaded);
   }
@@ -382,7 +387,7 @@ export async function charge(run: SettleRun, a: Answering, attempt: Attempt, cos
     // A refusal: the shard took no charge, and the hold is released with the reason. A withheld answer's
     // hold is resolved after the answer, so the release below changes nothing.
     if (!run.settlement.finalizeInDoubt) run.settlement.holdDecided = false;
-    return { ok: false, code: "billing_finalize_failed", reason: `billing_finalize_failed:${settled.code}`, why: settled.message };
+    return { ok: false, code: "billing_finalize_failed", reason: `billing_finalize_failed:${settled.code}`, why: settled.message, ...(billingUnavailable ? { billingUnavailable: true } : {}) };
   }
   recordChargedOutcome(run, a, attempt, settled.amount, settled.chargeSeq, sides, usage, rawUsage, extraMicrousd);
   return { ok: true };
@@ -452,7 +457,8 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
     if (attempt.evidence !== undefined) attempt.evidence.providerFault = true;
     return usageRefused(run, attempt, "billing_usage_invalid", boundedTools.reason, boundedTools.why, rawUsage);
   }
-  const { toolCalls, activeTools } = boundedTools;
+  const { toolCalls, observedToolCalls, toolMaxUses, activeTools, capped } = boundedTools;
+  if (capped.length > 0) noteHostedToolsCapped(run, a, attempt, capped);
   let customerToolCharge = 0n;
   let supplierToolPrices: Readonly<Partial<Record<(typeof HOSTED_TOOL_NAMES)[number], bigint>>> | undefined;
   let customerToolPrices: Readonly<Partial<Record<(typeof HOSTED_TOOL_NAMES)[number], bigint>>> | undefined;
@@ -495,7 +501,7 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
     audio_output_tokens: safe(counters.audio_output_tokens),
   };
   if (run.caller.modelCheck) return checkAnswered(run, a, attempt, usage, rawUsage);
-  const evidenceRawUsage = activeTools.length > 0 && raw !== null ? attachHostedToolCallsToRawUsage(protocol, raw, toolCalls) : raw;
+  const evidenceRawUsage = activeTools.length > 0 && raw !== null ? attachHostedToolCallsToRawUsage(protocol, raw, observedToolCalls) : raw;
   const evidenceUsage = activeTools.length > 0 ? { ...counters, tool_calls: toolCalls } : counters;
   const evidence = await generationMediaEvidence({
     model: a.model,
@@ -512,6 +518,7 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
     ...(appliedTier !== null ? { serviceTier: appliedTier } : {}),
     ...(appliedLongContext ? { longContext: true } : {}),
     ...(activeTools.length > 0 ? { supplierToolPrices, customerToolPrices } : {}),
+    ...(capped.length > 0 ? { toolCallMaxUses: toolMaxUses } : {}),
   });
   const verdict = judgeEvidence(evidence, cost);
   if (!verdict.ok) {
@@ -521,6 +528,27 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
   }
   // A generation route bills by tokens (`generationPriceOf` leaves a unit price out): its charge has the two sides.
   return charge(run, a, attempt, cost, tokenSides(amount.parts, null), verdict.text, verdict.payable ?? 0n, usage, rawUsage, customerToolCharge, streamReleased);
+}
+
+/**
+ * Records observability telemetry and response header metadata when an unbounded hosted tool
+ * exceeded `DEFAULT_UNBOUNDED_TOOL_USES` and was billed at the hold ceiling (D-01).
+ */
+function noteHostedToolsCapped(run: SettleRun, a: Answering, attempt: Attempt, capped: readonly CappedHostedTool[]): void {
+  run.settlement.hostedToolBillingCap = hostedToolBillingCapHeader(capped);
+  const line = {
+    level: "warn",
+    event: "hosted_tool_billing_capped",
+    request_id: run.requestId,
+    endpoint: attempt.route.record.endpointId,
+    model: a.model,
+    protocol: run.upstreamProtocol,
+    capped: capped.map((c) => ({ tool: c.tool, observed: Number(c.observed), billed: Number(c.billed) })),
+  };
+  console.warn(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+  for (const c of capped) {
+    run.admitting.retryEvents.push({ kind: "hosted_tool_billing_capped", tool: c.tool, excess: Number(c.observed - c.billed) });
+  }
 }
 
 /**

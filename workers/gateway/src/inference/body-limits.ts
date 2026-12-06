@@ -15,7 +15,7 @@ import { forwardedBody, type Forwarded } from "../lane/hooks.ts";
 import type { TranslatedApi } from "@gray/attest";
 import { planRewrites } from "../lane/plan.ts";
 import { ExpandedBodyTooLargeError, type ExpandZeroRetentionResult } from "../lane/responses-continuation.ts";
-import { type GrayRewriteOp, type LaneProtocol, applyDeclaredChanges, checkOfficialUpstream, GRAY_LANE_TRANSLATION, GRAY_LANE_TRANSLATION_ID, translatedForwarded } from "@gray/lane";
+import { type GrayRewriteOp, type LaneProtocol, applyDeclaredChanges, checkOfficialUpstream, translatedForwarded, translationPolicyForRequest } from "@gray/lane";
 import { overStackBody, STACK_BODY_MAX_BYTES, STACK_OVER_LIMIT_SKIP, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import type { Dispatch, Prepared } from "./types.ts";
 import { laneVendor, relayOf } from "./attempt-pure.ts";
@@ -182,8 +182,11 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
  * (docs/design/lane-provider-routes.md section 10; @gray/lane `translatedForwarded`, the function a verifier replays):
  * the client's bytes without the members the gateway took out of them (`remove_member /models`, `/provider`,
  * gray-lane-rewrites-v1), translated from the client's API to the route's with the cap Gray wrote, then the route's
- * upstream model (`set_member /model`, in the translation's own policy, gray-lane-translation-v2; a Gemini route names
- * it in its URL). The receipt names that translation, the one this gateway's @gray/protocol code writes. The bytes must
+ * upstream model (`set_member /model`, in the translation's own policy selected by `translationPolicyForRequest`:
+ * `gray-lane-translation-v4` for Gemini requests with `role: "model"` `functionResponse`-only turns,
+ * `gray-lane-translation-v3` for Responses requests with top-level `client_metadata`, and
+ * `gray-lane-translation-v2` for every other translated request; a Gemini route names its model in its URL). The
+ * receipt names that translation. The bytes must
  * be the translated body this request was inspected, priced and held for (`Translation.body`) with the same model:
  * otherwise the receipt could not prove what was sent, and the attempt is refused, never sent. Cached per upstream
  * model.
@@ -204,9 +207,10 @@ export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Ui
   if (o.parsed.strip && isObject(client) && Object.hasOwn(client, "models")) before.push({ op: "remove_member", path: "/models" });
   if (run.routing.stripProvider && isObject(client) && Object.hasOwn(client, "provider")) before.push({ op: "remove_member", path: "/provider" });
   const after: GrayRewriteOp[] = t.upstream === "gemini" ? [] : [{ op: Object.hasOwn(t.body, "model") ? "set_member" : "insert_member", path: "/model", value: model }];
-  const spec = { endpoint: run.path, from: t.client as TranslatedApi, to: t.upstream as TranslatedApi, declaredIn: GRAY_LANE_TRANSLATION_ID, ...(run.facts.translationCap === null ? {} : { outputCap: run.facts.translationCap }) };
+  const { id: translationId, policy: translationPolicy } = translationPolicyForRequest(t.client as TranslatedApi, client);
+  const spec = { endpoint: run.path, from: t.client as TranslatedApi, to: t.upstream as TranslatedApi, declaredIn: translationId, ...(run.facts.translationCap === null ? {} : { outputCap: run.facts.translationCap }) };
   const replayed = translatedForwarded(received, spec, before, after, t.dropped);
-  const own = after.length === 0 ? { ok: true as const, forwarded: t.upstreamBytes() } : applyDeclaredChanges(t.upstreamBytes(), t.upstream as LaneProtocol, { grayOps: after, appends: [], policy: GRAY_LANE_TRANSLATION });
+  const own = after.length === 0 ? { ok: true as const, forwarded: t.upstreamBytes() } : applyDeclaredChanges(t.upstreamBytes(), t.upstream as LaneProtocol, { grayOps: after, appends: [], policy: translationPolicy });
   let forwarded: Forwarded;
   if (replayed.ok && own.ok && bytesEqual(replayed.forwarded, own.forwarded)) {
     forwarded = { ok: true, bytes: replayed.forwarded, events: [...replayed.events.before, replayed.events.translated, ...replayed.events.after], applied: [] };

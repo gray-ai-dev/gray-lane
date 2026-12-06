@@ -1,7 +1,7 @@
 /**
  * An image upstream's answer that it made no image for a request and that the request may be sent
- * again (crates/gray-protocol/src/no_image.rs, `made_no_image`). yylx answered Nano Banana 2
- * `generateContent` requests so on 2026-10-17:
+ * again (crates/gray-protocol/src/no_image.rs, `made_no_image`). Some Gemini image relays answer
+ * `generateContent` requests like this:
  *
  *     HTTP 451
  *     {"error":{"code":451,"message":"upstream returned no image for this request, please retry; if it keeps failing, try adjusting the prompt or reference images","status":"FAILED_PRECONDITION"}}

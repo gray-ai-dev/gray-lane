@@ -9,12 +9,13 @@ import { type Hold, type KeySpend, type ModelLimits, type RateBound, Room, type 
 import { DEFAULT_MAX_TOTAL_BYTES, type LaneProtocol } from "@gray/lane";
 import { type CanonicalRequest, PromptUnits, type Protocol, RESERVED_PROMPT_OVERHEAD_TOKENS, type RequestedPricingFeatures } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
-import { keyRateRefusal } from "../key-rate.ts";
+import { admissionUnavailable, keyRateRefusal } from "../key-rate.ts";
 import { appendReserveTokens } from "../lane/hooks.ts";
 import { stackCapOf } from "../lane/stack-document.ts";
 import { type PricingOptions, type Route, outputOverhead, priceRoutes, pricingRefusalError, promptOverhead, routeToolReserveMicrousd } from "../routes.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
 import { relayOf } from "./attempt-pure.ts";
+import { inputTokenBound } from "./request-body.ts";
 import { type StackPeerRun, stackPlan } from "./stack-peer.ts";
 import { stackRoute } from "./stack-routes.ts";
 
@@ -34,7 +35,7 @@ export function pricingOptionsFor(
 ): PricingOptions {
   // Gemini hosted tools (google_search, code_execution) inject unbounded `toolUsePromptTokenCount` into billed input_tokens.
   const geminiHostedToolUnbounded = upstreamProto === "gemini" && features.hostedTools.length > 0;
-  const inputBound = geminiHostedToolUnbounded ? undefined : units?.bodyBound();
+  const inputBound = geminiHostedToolUnbounded ? undefined : inputTokenBound(run, units);
   let inputUpperBound: bigint | undefined;
   if (inputBound !== undefined) {
     const extra = BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0);
@@ -76,7 +77,8 @@ export function size(
   const largest = big(snapshot.largestWindow);
   // Gemini hosted tools inject unbounded `toolUsePromptTokenCount` into billed input_tokens, so body bytes cannot bound input.
   const geminiHostedToolUnbounded = upstreamProto === "gemini" && run.settlement.pricingFeatures.hostedTools.length > 0;
-  const inputBound = geminiHostedToolUnbounded ? undefined : units?.bodyBound();
+  const inputBound = geminiHostedToolUnbounded ? undefined : inputTokenBound(run, units);
+  const inputChained = run.facts.translation === null && run.admitting.continuationSizing?.kind === "parent_bound";
   const extra = BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0);
   // The lane's append reserve (design v2 §C.4, M5; F2 D2): the relay may add up to the largest
   // selection its accepted templates allow to the forwarded body, and the vendor bills those tokens,
@@ -109,7 +111,7 @@ export function size(
       // is sent, a token per byte as the bound counts the body (inference.rs `extra_bytes`), and a
       // lane relay's appends lengthen it again (`reserve`).
       inputTokens: inputBound === undefined ? undefined : inputBound + extra + reserve,
-      inputChained: false,
+      inputChained,
       passes,
       expected: undefined,
       toolCost: toolReserve,
@@ -250,8 +252,10 @@ export function admitRefusal(run: SizingRun, result: AdmitRefusal, m: bigint, ke
     case "duplicate":
     case "conflict":
       return { error: new ApiError(409, "request_already_admitted"), short: null };
+    case "unavailable":
+      return { error: admissionUnavailable(result.quarantined === true), short: null };
     default:
-      // `unknown_key` (the root has not got the key yet), `unavailable`, `bad_request`, `moved` past its limit.
-      return { error: new ApiError(503, "billing_admission_unavailable").withRetryAfter(1n), short: null };
+      // `unknown_key` (the root has not got the key yet), `bad_request`, `moved` past its limit.
+      return { error: admissionUnavailable(), short: null };
   }
 }

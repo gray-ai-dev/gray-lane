@@ -29,7 +29,10 @@ import (
 // and pipe every stream an entry opens to the lane. It never terminates TLS of a stream and holds no key (O4); the
 // attach signatures are made by the lane.
 
-var errEntryPinMismatch = errors.New("the entry's TLS key is not the pinned one")
+var (
+	errEntryPinMismatch = errors.New("the entry's TLS key is not the pinned one")
+	errEntryPinExpired  = errors.New("the entry's TLS pin expired")
+)
 
 const (
 	maxEntries          = 16
@@ -80,15 +83,26 @@ type vmEntry struct {
 	sessions  int
 	direct    int // sessions over the direct address
 	lastError string
+
+	// Pin-expiry watch (U-099): cancels active dials and sessions immediately when notAfter elapses,
+	// and reschedules cleanly without interrupting live sessions when a same-key renewal advances notAfter.
+	pinWaiters  map[uint64]context.CancelFunc
+	nextWaiter  uint64
+	expiryTimer *time.Timer
+	expiryGen   uint64
 }
 
 type vm struct {
-	cfg config
-	now func() time.Time
+	cfg       config
+	now       func() time.Time
+	afterFunc func(time.Duration, func()) *time.Timer
 	// dialContext reaches an entry's address; a test replaces it.
 	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// dialLane reaches the lane for one stream; a test replaces it.
 	dialLane func() (net.Conn, error)
+	// slotExited, nil in production, lets a test synchronize on keep() goroutine exit via a channel
+	// instead of polling on the wall clock.
+	slotExited func()
 
 	mu      sync.Mutex
 	entries map[string]*vmEntry
@@ -108,11 +122,120 @@ func newVM(cfg config) *vm {
 	d := &net.Dialer{}
 	lane := &net.Dialer{Timeout: cfg.streamOpenTimeout}
 	return &vm{
-		cfg: cfg, now: time.Now, dialContext: d.DialContext,
+		cfg: cfg, now: time.Now, afterFunc: time.AfterFunc, dialContext: d.DialContext,
 		dialLane: func() (net.Conn, error) { return lane.Dial("tcp", cfg.lane) },
 		entries:  map[string]*vmEntry{}, backlog: make(chan struct{}, cfg.acceptBacklog),
 		benched: map[string]benchedAddr{},
 	}
+}
+
+func (v *vm) schedule(wait time.Duration, fire func()) *time.Timer {
+	if v.afterFunc != nil {
+		return v.afterFunc(wait, fire)
+	}
+	return time.AfterFunc(wait, fire)
+}
+
+func (e *vmEntry) stopExpiryLocked() {
+	e.expiryGen++
+	if e.expiryTimer != nil {
+		e.expiryTimer.Stop()
+		e.expiryTimer = nil
+	}
+}
+
+func (v *vm) armExpiryLocked(e *vmEntry, wait time.Duration) {
+	e.stopExpiryLocked()
+	gen := e.expiryGen
+	e.expiryTimer = v.schedule(wait, func() { v.onPinTimer(e, gen) })
+}
+
+func (e *vmEntry) drainPinWaitersLocked() []context.CancelFunc {
+	if len(e.pinWaiters) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(e.pinWaiters))
+	for id, cancel := range e.pinWaiters {
+		cancels = append(cancels, cancel)
+		delete(e.pinWaiters, id)
+	}
+	return cancels
+}
+
+func (v *vm) onPinTimer(e *vmEntry, gen uint64) {
+	e.mu.Lock()
+	if e.expiryGen != gen {
+		e.mu.Unlock()
+		return
+	}
+	if e.ctx.Err() != nil {
+		e.expiryTimer = nil
+		toCancel := e.drainPinWaitersLocked()
+		e.mu.Unlock()
+		for _, cancel := range toCancel {
+			cancel()
+		}
+		return
+	}
+	rem := e.notAfter.Sub(v.now())
+	if e.pinned && rem > 0 {
+		if len(e.pinWaiters) > 0 {
+			v.armExpiryLocked(e, rem)
+		} else {
+			e.expiryTimer = nil
+		}
+		e.mu.Unlock()
+		return
+	}
+	e.expiryTimer = nil
+	toCancel := e.drainPinWaitersLocked()
+	e.mu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
+}
+
+func (v *vm) pinActive(e *vmEntry) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pinned && v.now().Before(e.notAfter)
+}
+
+// withPinContext derives a child context from parent that cancels immediately when e's pin is not active,
+// when e.notAfter elapses, or when a table update sets an expired notAfter. Callers must always call the
+// returned release function (via defer) to detach the waiter and stop the timer when idle.
+func (v *vm) withPinContext(parent context.Context, e *vmEntry) (context.Context, context.CancelFunc) {
+	pinCtx, cancel := context.WithCancel(parent)
+	e.mu.Lock()
+	rem := e.notAfter.Sub(v.now())
+	if !e.pinned || rem <= 0 {
+		e.mu.Unlock()
+		cancel()
+		return pinCtx, cancel
+	}
+	if e.pinWaiters == nil {
+		e.pinWaiters = map[uint64]context.CancelFunc{}
+	}
+	e.nextWaiter++
+	id := e.nextWaiter
+	e.pinWaiters[id] = cancel
+	if e.expiryTimer == nil {
+		v.armExpiryLocked(e, rem)
+	}
+	e.mu.Unlock()
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			e.mu.Lock()
+			delete(e.pinWaiters, id)
+			if len(e.pinWaiters) == 0 {
+				e.stopExpiryLocked()
+			}
+			e.mu.Unlock()
+			cancel()
+		})
+	}
+	return pinCtx, release
 }
 
 func (v *vm) handler() http.Handler {
@@ -219,11 +342,23 @@ func (v *vm) apply(t wireEntries) {
 			old.tokens, old.notAfter, old.addr = row.Attach, notAfter, row.Addr
 			if !old.pinned {
 				// The pin was dropped on a mismatch and the lane pinned the same key again: dial afresh.
+				old.stopExpiryLocked()
+				toCancel := old.drainPinWaitersLocked()
 				old.mu.Unlock()
+				for _, cancel := range toCancel {
+					cancel()
+				}
 				old.cancel()
 			} else {
-				// Respawn any slot whose keep goroutine exited (e.g. after notAfter elapsed before a renewal arrived).
-				if v.now().Before(notAfter) {
+				rem := notAfter.Sub(v.now())
+				var toCancel []context.CancelFunc
+				if rem > 0 {
+					if len(old.pinWaiters) > 0 {
+						v.armExpiryLocked(old, rem)
+					} else {
+						old.stopExpiryLocked()
+					}
+					// Respawn any slot whose keep goroutine exited (e.g. after notAfter elapsed before a renewal arrived).
 					for slot := 0; slot < v.cfg.sessionsPerEntry; slot++ {
 						if slot < len(old.slotGen) && old.slotGen[slot] == 0 {
 							old.nextGen++
@@ -232,8 +367,15 @@ func (v *vm) apply(t wireEntries) {
 							go v.keep(old.ctx, old, slot, gen)
 						}
 					}
+				} else {
+					// Table pushed an already-expired notAfter: disconnect active sessions immediately (U-099).
+					old.stopExpiryLocked()
+					toCancel = old.drainPinWaitersLocked()
 				}
 				old.mu.Unlock()
+				for _, cancel := range toCancel {
+					cancel()
+				}
 				next[row.Entry] = old
 				delete(v.entries, row.Entry)
 				continue
@@ -253,6 +395,13 @@ func (v *vm) apply(t wireEntries) {
 		}
 	}
 	for _, gone := range v.entries {
+		gone.mu.Lock()
+		gone.stopExpiryLocked()
+		toCancel := gone.drainPinWaitersLocked()
+		gone.mu.Unlock()
+		for _, cancel := range toCancel {
+			cancel()
+		}
 		gone.cancel()
 	}
 	v.entries = next
@@ -268,6 +417,9 @@ func (v *vm) keep(ctx context.Context, e *vmEntry, slot int, gen uint64) {
 			e.slotGen[slot] = 0
 		}
 		e.mu.Unlock()
+		if v.slotExited != nil {
+			v.slotExited()
+		}
 	}()
 	if !sleepCtx(ctx, time.Duration(slot)*v.cfg.stagger) {
 		return
@@ -298,6 +450,14 @@ func (v *vm) keep(ctx context.Context, e *vmEntry, slot int, gen uint64) {
 		if errors.Is(err, errEntryPinMismatch) {
 			// The entry rebooted (§3.3 step 4): the lane sees pinned false, attests it again and pushes a table.
 			e.pinned = false
+			if slot < len(e.slotGen) && e.slotGen[slot] == gen {
+				e.slotGen[slot] = 0
+			}
+			e.mu.Unlock()
+			return
+		}
+		if errors.Is(err, errEntryPinExpired) && !v.now().Before(e.notAfter) {
+			// Pin expired (U-099): exit immediately without backoff sleep; apply() respawns slots once renewed.
 			if slot < len(e.slotGen) && e.slotGen[slot] == gen {
 				e.slotGen[slot] = 0
 			}
@@ -424,9 +584,18 @@ func (v *vm) entryClient(name, direct string, pin *[sha256.Size]byte, observed *
 	}
 }
 
-// session dials one session (wss://<entry>/v1/peer/attach, §3.5), serves it until it ends, and returns why.
+// session dials one session (wss://<entry>/v1/peer/attach, §3.5), serves it until it ends or the pin expires
+// (U-099), and returns why.
 func (v *vm) session(ctx context.Context, e *vmEntry, token attachToken) error {
-	dialCtx, cancel := context.WithTimeout(ctx, v.cfg.dialTimeout)
+	pinCtx, releasePin := v.withPinContext(ctx, e)
+	defer releasePin()
+	if pinCtx.Err() != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errEntryPinExpired
+	}
+	dialCtx, cancel := context.WithTimeout(pinCtx, v.cfg.dialTimeout)
 	defer cancel()
 	header := http.Header{}
 	header.Set(headerRelay, e.relay)
@@ -447,21 +616,35 @@ func (v *vm) session(ctx context.Context, e *vmEntry, token attachToken) error {
 		HTTPHeader: header,
 	})
 	if err != nil {
+		if pinCtx.Err() != nil && ctx.Err() == nil {
+			return errEntryPinExpired
+		}
 		return err
 	}
+	if pinCtx.Err() != nil || !v.pinActive(e) {
+		_ = ws.CloseNow()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errEntryPinExpired
+	}
 	overDirect := direct != "" && dialed == direct
-	sessionCtx, stop := context.WithCancel(ctx)
+	sessionCtx, stop := context.WithCancel(pinCtx)
 	defer stop()
 	session, err := yamux.Server(newWSConn(sessionCtx, ws, v.cfg.maxMessage), muxConfig(v.cfg))
 	if err != nil {
 		_ = ws.CloseNow()
 		return err
 	}
-	defer session.Close()
+	defer func() {
+		_ = session.Close()
+		_ = ws.CloseNow()
+	}()
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-pinCtx.Done():
 			_ = session.Close()
+			_ = ws.CloseNow()
 		case <-session.CloseChan():
 		}
 	}()
@@ -483,7 +666,16 @@ func (v *vm) session(ctx context.Context, e *vmEntry, token attachToken) error {
 	for {
 		stream, err := session.AcceptStream()
 		if err != nil {
+			if pinCtx.Err() != nil && ctx.Err() == nil {
+				return errEntryPinExpired
+			}
 			return err
+		}
+		if !v.pinActive(e) {
+			_ = stream.Close()
+			_ = session.Close()
+			_ = ws.CloseNow()
+			return errEntryPinExpired
 		}
 		go v.serveStream(stream)
 	}
@@ -531,7 +723,8 @@ func (v *vm) serveList(w http.ResponseWriter, _ *http.Request) {
 	for _, e := range v.entries {
 		e.mu.Lock()
 		direct := v.directAddr(e.name, e.addr)
-		row := wireEntryState{Entry: e.name, Pinned: e.pinned, Sessions: e.sessions, Addr: direct, DirectSessions: e.direct, LastError: e.lastError}
+		pinned := e.pinned && v.now().Before(e.notAfter)
+		row := wireEntryState{Entry: e.name, Pinned: pinned, Sessions: e.sessions, Addr: direct, DirectSessions: e.direct, LastError: e.lastError}
 		e.mu.Unlock()
 		row.Benched = direct != "" && v.isBenched(e.name, direct)
 		list = append(list, row)

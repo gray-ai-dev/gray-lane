@@ -51,8 +51,22 @@ import { BridgeCallError } from "./remote/client.ts";
 export const BOOT_BOX_FILE = "boot.v1";
 /** The highest record version and designation seq this disk has seen, beside it. */
 export const BOOT_BOX_SEEN_FILE = "boot.v1.seen";
+/** The longest seen file read: JCS {"seq":N,"version":M} is at most 52 bytes; anything longer is refused fail-closed (U-115). */
+export const BOOT_BOX_SEEN_MAX_BYTES = 256;
 /** The longest record file read: Gray's copy bound (STACK_VAULT_RECORD_MAX_CHARS) with room for the JSON around it. */
 export const BOOT_BOX_FILE_MAX_BYTES = 1024 * 1024 + 4096;
+/**
+ * P1-323: hard total wall-clock budget ceiling for the phase-2 pre-launch boot-box retry loop (840 s,
+ * matching GRAY_PRELAUNCH_TOKEN_WAIT_SECONDS in deploy/tee/pre-launch.stack.sh and leaving 60 s margin
+ * inside WAITS.running = 900 s).
+ */
+export const BOOT_BOX_TOTAL_BUDGET_MS = 840_000;
+/** Per-call ceiling for one bridge or guest-agent RPC inside a boot-box attempt (30 s). */
+export const BOOT_BOX_CALL_CAP_MS = 30_000;
+/** Initial retry backoff between unavailable boot-box attempts (1 s). */
+export const BOOT_BOX_RETRY_FIRST_MS = 1_000;
+/** Maximum retry backoff between unavailable boot-box attempts (32 s). */
+export const BOOT_BOX_RETRY_MAX_MS = 32_000;
 
 /** Why a boot runs the empty slot: a closed set of codes pre-launch prints. */
 export const EMPTY_SLOT_REASONS = [
@@ -104,6 +118,27 @@ export class BootBoxFault extends Error {
   }
 }
 
+/** P1-323: thrown when the phase-2 boot-box total wall-clock budget expires (never retried). */
+export class BootBoxBudgetError extends Error {
+  override readonly name = "BootBoxBudgetError";
+  readonly code = "budget_exhausted" as const;
+  readonly elapsedMs: number;
+  readonly budgetMs: number;
+
+  constructor(elapsedMs: number, budgetMs: number) {
+    super(`boot box total budget exhausted (${elapsedMs} ms >= ${budgetMs} ms)`);
+    this.elapsedMs = elapsedMs;
+    this.budgetMs = budgetMs;
+  }
+}
+
+/** Optional monotonic deadline checked before and after every blocking step of `openBootBox`. */
+export interface BootBoxDeadline {
+  readonly now: () => number;
+  readonly deadlineMs: number;
+  readonly budgetMs: number;
+}
+
 /** P7-4: the staged vault record's name prefix (vault-disk.mjs `STAGED_VAULT_PREFIX`), then the box record's SHA-256. */
 export const STAGED_VAULT_PREFIX = "vault.v1.boot-";
 
@@ -130,6 +165,16 @@ export interface BootBoxDeps {
   readFile(name: string): Promise<string | null>;
   /** Replace a file of the relay's directory atomically and durably (temporary file, fsync, rename, fsync of the directory). */
   writeFile(name: string, text: string): Promise<void>;
+  /** P1-323: optional monotonic deadline enforced across every blocking I/O step inside `openBootBox`. */
+  readonly deadline?: BootBoxDeadline;
+}
+
+function assertWithinDeadline(deadline: BootBoxDeadline | undefined): void {
+  if (deadline === undefined) return;
+  const remaining = deadline.deadlineMs - deadline.now();
+  if (remaining <= 0) {
+    throw new BootBoxBudgetError(Math.max(deadline.budgetMs, deadline.budgetMs - remaining), deadline.budgetMs);
+  }
 }
 
 /** The bridge key id of a relay stack VM: `app-<app id>-<the first 16 hex of the key's public key>` (entrypoint.mjs `stackBridgeKeyId`). */
@@ -145,9 +190,10 @@ export function seenText(seen: BootBoxSeen): string {
   return `{"seq":${seen.seq},"version":${seen.version}}`;
 }
 
-/** The seen file read back, refusing any other text; absent is {0, 0}. */
+/** The seen file read back, refusing any other text or oversized input (U-115); absent is {0, 0}. */
 export function parseSeen(text: string | null): BootBoxSeen {
   if (text === null) return { version: 0, seq: 0 };
+  if (text.length > BOOT_BOX_SEEN_MAX_BYTES) throw new BootBoxFault("seen_invalid");
   const match = /^\{"seq":(0|[1-9][0-9]{0,15}),"version":(0|[1-9][0-9]{0,15})\}$/.exec(text);
   const seq = match === null ? NaN : Number(match[1]);
   const version = match === null ? NaN : Number(match[2]);
@@ -179,16 +225,20 @@ async function grayCopy(
   deps: BootBoxDeps,
   haveDisk: boolean,
 ): Promise<{ readonly boot: SealedRecord | null; readonly vault: string | null; readonly unavailable: boolean }> {
+  assertWithinDeadline(deps.deadline);
   let copy: StackVaultCopy;
   try {
     copy = await deps.bridge.vaultGet(deps.relayId, deps.appId);
   } catch (error) {
+    if (error instanceof BootBoxBudgetError) throw error;
+    assertWithinDeadline(deps.deadline);
     if (refused(error)) throw new BootBoxFault("copy_refused", `stack.vault.get answered ${String(status(error))}`);
     // TEE-01: when a disk record exists and vault.get fails transiently, defer fail-closed enforcement until
     // stack.vault.share returns Gray's authenticated anti-rollback floor (or reject with copy_unavailable if absent).
     if (haveDisk) return { boot: null, vault: null, unavailable: true };
     throw new BootBoxUnavailable("copy_unavailable");
   }
+  assertWithinDeadline(deps.deadline);
   // A copy that does not parse is no candidate; Gray cannot make one that opens.
   return { boot: parsedOrNull(copy.pair?.boot ?? null), vault: copy.pair?.vault ?? null, unavailable: false };
 }
@@ -202,8 +252,10 @@ async function textSha256(text: string): Promise<string> {
 }
 
 async function grayShare(deps: BootBoxDeps): Promise<{ readonly share: Uint8Array; readonly floor: StackVaultShareFloor | null } | "refused"> {
+  assertWithinDeadline(deps.deadline);
   try {
     const nonce = await deps.bridge.vaultShareNonce(deps.relayId, deps.appId);
+    assertWithinDeadline(deps.deadline);
     const request = await vaultShareRequest(deps.appId, nonce);
     const reportData = new Uint8Array(64);
     reportData.set(request.reportData);
@@ -211,26 +263,33 @@ async function grayShare(deps: BootBoxDeps): Promise<{ readonly share: Uint8Arra
     try {
       quoted = await deps.quote(reportData);
     } catch (error) {
+      if (error instanceof BootBoxBudgetError) throw error;
+      assertWithinDeadline(deps.deadline);
       throw new BootBoxFault("guest_agent", error instanceof Error ? error.message : "GetQuote");
     }
+    assertWithinDeadline(deps.deadline);
     const raw =
       deps.bridge.vaultShareWithFloor !== undefined
         ? await deps.bridge.vaultShareWithFloor(deps.relayId, deps.appId, quoted.quote, quoted.eventLog, request.publicKey, nonce)
         : await deps.bridge.vaultShare(deps.relayId, deps.appId, quoted.quote, quoted.eventLog, request.publicKey, nonce);
+    assertWithinDeadline(deps.deadline);
     const sealed = typeof raw === "string" ? raw : raw.sealed;
     const floor = typeof raw === "string" ? null : (raw.floor ?? null);
     const share = await openVaultShare(request.privateKey, sealed, deps.relayId, deps.appId, nonce, floor ?? undefined);
     // A sealed answer that does not open for this request is Gray's to explain, not a reason to wait.
     return share === null ? "refused" : { share, floor };
   } catch (error) {
+    if (error instanceof BootBoxBudgetError) throw error;
+    assertWithinDeadline(deps.deadline);
     if (error instanceof BootBoxFault) throw error;
     if (refused(error)) return "refused";
     throw new BootBoxUnavailable("share_unavailable");
   }
 }
 
-/** Steps 1-7 above. Throws BootBoxUnavailable (run again later) or BootBoxFault (stop the boot). */
+/** Steps 1-7 above. Throws BootBoxUnavailable (run again later), BootBoxBudgetError (budget expired) or BootBoxFault (stop the boot). */
 export async function openBootBox(deps: BootBoxDeps): Promise<BootBoxOutcome> {
+  assertWithinDeadline(deps.deadline);
   const binding: RecordBinding = { relayId: deps.relayId, relayKey: deps.relayKey };
   let seen: BootBoxSeen;
   let diskText: string | null;
@@ -238,6 +297,7 @@ export async function openBootBox(deps: BootBoxDeps): Promise<BootBoxOutcome> {
     seen = parseSeen(await deps.readFile(BOOT_BOX_SEEN_FILE));
     diskText = await deps.readFile(BOOT_BOX_FILE);
   } catch (error) {
+    if (error instanceof BootBoxBudgetError) throw error;
     if (error instanceof BootBoxFault) throw error;
     throw new BootBoxFault("disk", error instanceof Error ? error.message : "read");
   }
@@ -252,12 +312,16 @@ export async function openBootBox(deps: BootBoxDeps): Promise<BootBoxOutcome> {
   if (pair.unavailable && shared.floor === null) throw new BootBoxUnavailable("copy_unavailable");
   const minVersion = Math.max(seen.version, shared.floor?.minBootVersion ?? 0);
   const minSeq = Math.max(seen.seq, shared.floor?.minDesignationSeq ?? 0);
+  assertWithinDeadline(deps.deadline);
   let material: Uint8Array;
   try {
     material = await deps.getKey(await keyPath("boot", binding));
   } catch (error) {
+    if (error instanceof BootBoxBudgetError) throw error;
+    assertWithinDeadline(deps.deadline);
     throw new BootBoxFault("guest_agent", error instanceof Error ? error.message : "GetKey");
   }
+  assertWithinDeadline(deps.deadline);
   let key: CryptoKey;
   try {
     key = await recordKey("boot", binding, deps.appId, material, shared.share);
@@ -294,6 +358,7 @@ export async function openBootBox(deps: BootBoxDeps): Promise<BootBoxOutcome> {
     throw error;
   }
 
+  assertWithinDeadline(deps.deadline);
   const next: BootBoxSeen = { version: Math.max(minVersion, opened.header.version), seq: Math.max(minSeq, box.designation.seq) };
   try {
     // The copy was the newest that opened: it becomes the disk's record (its own bytes, re-serialized from the parse).
@@ -306,7 +371,86 @@ export async function openBootBox(deps: BootBoxDeps): Promise<BootBoxOutcome> {
     }
     if (next.version !== seen.version || next.seq !== seen.seq) await deps.writeFile(BOOT_BOX_SEEN_FILE, seenText(next));
   } catch (error) {
+    if (error instanceof BootBoxBudgetError) throw error;
     throw new BootBoxFault("disk", error instanceof Error ? error.message : "write");
   }
+  assertWithinDeadline(deps.deadline);
   return { kind: "designated", box, header: opened.header, seen: next };
+}
+
+export interface BootBoxRetryOptions<T = BootBoxOutcome> {
+  /**
+   * Total wall-clock ceiling in ms for the entire retry loop (default: BOOT_BOX_TOTAL_BUDGET_MS = 840_000 ms).
+   * When 0, runs one single attempt capped at `singleAttemptCapMs` with no retries.
+   */
+  readonly budgetMs?: number;
+  /** Per-attempt timeout ceiling when `budgetMs === 0` (one-shot mode). Default: 3 * BOOT_BOX_CALL_CAP_MS (90_000 ms). */
+  readonly singleAttemptCapMs?: number;
+  readonly initialDelayMs?: number;
+  readonly maxDelayMs?: number;
+  /** Injected monotonic clock in milliseconds. */
+  readonly now: () => number;
+  /** Injected sleep in milliseconds. */
+  readonly sleep: (ms: number) => Promise<void>;
+  /** Executes one attempt, receiving the remaining wall-clock budget in milliseconds and 1-based attempt number. */
+  readonly attempt: (remainingMs: number, attemptIndex: number) => Promise<T>;
+  /** Optional observer invoked immediately before each backoff sleep. */
+  readonly onRetry?: (info: {
+    readonly attempt: number;
+    readonly delayMs: number;
+    readonly remainingMs: number;
+    readonly code: BootBoxUnavailable["code"];
+  }) => void;
+}
+
+/**
+ * P1-323: canonical phase-2 startup/boot retry loop with a hard monotonic wall-clock ceiling.
+ *
+ * Guarantees:
+ * - Every attempt receives the exact remaining budget (`deadlineMs - now()`).
+ * - Never starts a new attempt or sleeps across `deadlineMs`.
+ * - Rejects late attempt results that arrive after `deadlineMs` (`BootBoxBudgetError`).
+ * - Stops immediately on `BootBoxBudgetError` or any non-retryable fault (`BootBoxFault`, etc.).
+ */
+export async function runBootBoxWithBudget<T = BootBoxOutcome>(options: BootBoxRetryOptions<T>): Promise<T> {
+  const budgetMs = options.budgetMs ?? BOOT_BOX_TOTAL_BUDGET_MS;
+  if (!Number.isFinite(budgetMs) || budgetMs < 0) {
+    throw new RangeError(`invalid boot box budgetMs: ${String(budgetMs)}`);
+  }
+  const singleCapMs = options.singleAttemptCapMs ?? 3 * BOOT_BOX_CALL_CAP_MS;
+  const maxDelayMs = options.maxDelayMs ?? BOOT_BOX_RETRY_MAX_MS;
+  let delayMs = options.initialDelayMs ?? BOOT_BOX_RETRY_FIRST_MS;
+  const startedMs = options.now();
+  const deadlineMs = budgetMs > 0 ? startedMs + budgetMs : startedMs + singleCapMs;
+
+  for (let attemptIndex = 1; ; attemptIndex += 1) {
+    const nowBefore = options.now();
+    const remainingMs = deadlineMs - nowBefore;
+    if ((budgetMs > 0 || attemptIndex > 1) && remainingMs <= 0) {
+      throw new BootBoxBudgetError(nowBefore - startedMs, budgetMs);
+    }
+    try {
+      const result = await options.attempt(remainingMs, attemptIndex);
+      const nowAfter = options.now();
+      if (budgetMs > 0 && nowAfter > deadlineMs) {
+        throw new BootBoxBudgetError(nowAfter - startedMs, budgetMs);
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof BootBoxBudgetError) throw error;
+      if (!(error instanceof BootBoxUnavailable)) throw error;
+      const nowFailed = options.now();
+      if (budgetMs === 0 || nowFailed + delayMs >= deadlineMs) {
+        throw new BootBoxBudgetError(nowFailed - startedMs, budgetMs);
+      }
+      options.onRetry?.({
+        attempt: attemptIndex,
+        delayMs,
+        remainingMs: deadlineMs - nowFailed,
+        code: error.code,
+      });
+      await options.sleep(delayMs);
+      delayMs = Math.min(maxDelayMs, delayMs * 2);
+    }
+  }
 }

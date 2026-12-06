@@ -91,6 +91,23 @@ export const RELEASE_OUTDATED = "release_outdated";
 export const RELAY_VM_UNAVAILABLE = "relay_vm_unavailable";
 
 /**
+ * The `routing_skipped` reason of a route currently down by live availability (`route_performance_hours` failure rule
+ * or a failed stack daily check): customer traffic skips it until the next success, while pinned model checks still reach it.
+ */
+export const ROUTE_AVAILABILITY_DOWN = "route_availability_down";
+
+/**
+ * The `routing_skipped` reason (main gateway only) and 400 error code when a route's declared
+ * `accepted_clients` allowlist does not admit this request's identified client (`@gray/client-apps`
+ * `clientAdmitted`). M13 (B4): lane records omit client-policy skips from `routing_skipped` entirely
+ * and rewrite `errorCode` from `CLIENT_NOT_ACCEPTED` to `ROUTE_INELIGIBLE` before leaving the CVM.
+ */
+export const CLIENT_NOT_ACCEPTED = "client_not_accepted";
+
+/** Generic non-identifying replacement for `CLIENT_NOT_ACCEPTED` on records and logs leaving the confidential entry CVM (M13). */
+export const ROUTE_INELIGIBLE = "route_ineligible";
+
+/**
  * Whether `route` is out of traffic at `nowMs` because its traffic limit has passed (@gray/snapshot `trafficEnded`, the
  * rule the model lists read too): its relay's VM still serves an older release, or it is published only to name its relay.
  */

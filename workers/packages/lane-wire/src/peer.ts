@@ -4,6 +4,7 @@ import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { z } from "zod";
 import { BridgeWireError } from "./error.ts";
 import { uintSchema } from "./ints.ts";
+import { PEER_GATE_REFUSED, PEER_PLAN_CODES, PEER_REFUSAL_CODES, PEER_REFUSAL_STATUS, type PeerRefusalCode } from "./not-dialed.ts";
 import { LANE_ROUTE_NAME_PATTERN, laneReportedUsageSchema } from "./records.ts";
 import { decodeSchedulerBody, encodeSchedulerBody } from "./scheduler.ts";
 import type { BridgeSigner } from "./signing.ts";
@@ -335,24 +336,7 @@ export async function checkPeerEnvelope(
  * The stack VM's refusals before any frame (section 4.5 checks 1 to 6, and the header that is not an envelope), each
  * with its status. None registers anything at egress, so every one is `dialed: false`.
  */
-export const PEER_REFUSAL_STATUS = Object.freeze({
-  /** The `x-gray-peer` header is missing or not an envelope, or the follow-up's path names another rid. */
-  peer_malformed: 400,
-  /** Check 1: no entry the stack VM verified signed it (or it rebooted and lost its table): hello again. */
-  peer_unknown: 401,
-  /** Check 2: `aud` is another keyset's digest. */
-  peer_audience: 403,
-  /** Checks 3 and 4: `issued_ms` outside the window, a nonce seen, or `(entry, rid, n)` seen. */
-  peer_replayed: 409,
-  /** Check 5: the body's SHA-256 is not `received_sha256`. */
-  peer_body_mismatch: 400,
-  /** Check 6: the stack configuration has no such route of its relay. */
-  route_unconfigured: 404,
-  /** Check 6: the route is another relay's. */
-  foreign_relay: 403,
-} as const);
-export type PeerRefusalCode = keyof typeof PEER_REFUSAL_STATUS;
-export const PEER_REFUSAL_CODES = Object.keys(PEER_REFUSAL_STATUS) as [PeerRefusalCode, ...PeerRefusalCode[]];
+export { PEER_REFUSAL_CODES, PEER_REFUSAL_STATUS, type PeerRefusalCode };
 
 export const peerRefusalSchema = z.object({ code: z.enum(PEER_REFUSAL_CODES), dialed: z.literal(false) }).strict();
 export type PeerRefusalDto = z.infer<typeof peerRefusalSchema>;
@@ -447,15 +431,7 @@ export type PeerHeadDto = z.infer<typeof peerHeadSchema>;
 export const PEER_END_OUTCOMES = ["served", "vendor_error", "relay_failed", "cut", "not_dialed"] as const;
 export type PeerEndOutcome = (typeof PEER_END_OUTCOMES)[number];
 
-/** Why an attempt was not made: the lane's `stackPlan` codes a backend can still meet after its envelope checks. */
-export const PEER_PLAN_CODES = ["config_unready", "no_relay_binding", "body_not_held", "upstream_not_official", "protocol", "stream_options_unusable", "body_over_stack_limit", "stack_rewrite_refused"] as const;
-/**
- * The stack VM's trust gate refused the vendor's answer: before its commit (`relay_failed`: a vendor was dialed, nothing
- * was released; sent only to an entry that named `gate_refused`), or after it (`cut`: sent only to an entry that named
- * `gate_cut`). Not a fault of the relay's container or of egress, so not one of `STACK_FAULT_WHYS`, which the trace,
- * egress and the console's health lists read as one.
- */
-export const PEER_GATE_REFUSED = "upstream_trust_policy_rejected";
+export { PEER_GATE_REFUSED, PEER_PLAN_CODES };
 /** `end.code`: a plan code, the closed word of what failed (`STACK_FAULT_WHYS`, the trace's), or `PEER_GATE_REFUSED`. */
 export const PEER_END_CODES = [...PEER_PLAN_CODES, ...STACK_FAULT_WHYS, PEER_GATE_REFUSED] as const;
 

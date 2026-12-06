@@ -809,6 +809,7 @@ export function startKmsLease({
   monoNow,
   wallNow,
   now,
+  sleep = abortableSleep,
   random = Math.random,
   check = kmsAppKeyCheck,
   log = console.log,
@@ -858,16 +859,16 @@ export function startKmsLease({
       if (stopped || dirty) continue;
       const waitMs = problem === null ? pushEveryMs : retryMs;
       if (problem !== null) retryMs = Math.min(retryMs * 2, pushEveryMs);
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          waiter = null;
-          resolve();
-        }, waitMs);
-        waiter = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-      });
+      const waitController = new AbortController();
+      const cancelWait = () => waitController.abort();
+      waiter = cancelWait;
+      try {
+        await sleep(waitMs, waitController.signal);
+      } catch (thrown) {
+        if (!waitController.signal.aborted) throw thrown;
+      } finally {
+        if (waiter === cancelWait) waiter = null;
+      }
     }
   })();
   const pinnedCheck = async ({ signal }) => {
@@ -892,6 +893,7 @@ export function startKmsLease({
       check: pinnedCheck,
       monoNow: monoClock,
       wallNow: wallClock,
+      sleep,
       onChange: () => wake(),
       onHeartbeat: () => wake(),
       reportIntervalMs: Math.min(KMS_HEARTBEAT_MS, pushEveryMs),

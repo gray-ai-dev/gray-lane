@@ -94,6 +94,10 @@ const PINNED_IMAGE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]*@sha256:[0-9a-f]{64}$/;
 const STANDARD_VERSION = /^[0-9]{1,4}\.[0-9]{1,4}$/;
 /** Strict semver for gray-assistant (`major.minor.patch`, optional pre-release/build). */
 const KIT_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z.-]+)?$/;
+/** Feature marker for `receipt_events` entries on a signed release (1 to 64 lower-case ASCII chars). */
+export const RECEIPT_EVENT_MARKER = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+/** Explicit release-list feature marker guaranteeing stack receipt transparency events. */
+export const RECEIPT_EVENT_RELAY_STACK_V2 = "relay_stack_v2";
 
 /** S11a/S55: the public parts of a relay-stack compose, which every relay's token service checks against. */
 export interface ReleaseStack {
@@ -116,6 +120,8 @@ export interface ReleaseEntry {
   readonly min_standard?: string | null;
   /** Minimum gray-assistant kit semver required before moving a VM onto this release; null when unrestricted. */
   readonly min_kit?: string | null;
+  /** Explicit receipt feature markers guaranteed by this release (e.g. `["relay_stack_v2"]`); absent/null when none declared. */
+  readonly receipt_events?: readonly string[] | null;
 }
 
 /** 1.8.0: a release the list keeps in its `superseded` array, with when it was replaced. */
@@ -273,8 +279,46 @@ function parseReleaseEntry(entry: Json | undefined, path: string, problems: Rele
   if (minKit !== null && (minKit.length > 80 || !KIT_VERSION.test(minKit))) {
     problems.push({ path: `${path}.min_kit`, message: "not a kit semver (<major>.<minor>.<patch>)" });
   }
+  const receiptEvents = optionalReceiptEvents(entry, path, problems);
   seen.add(composeHash);
-  return { compose_hash: composeHash, git_tag: gitTag, git_commit: gitCommit, published_at: publishedAt, stack, app_compose: appCompose, min_standard: minStandard, min_kit: minKit };
+  return {
+    compose_hash: composeHash,
+    git_tag: gitTag,
+    git_commit: gitCommit,
+    published_at: publishedAt,
+    stack,
+    app_compose: appCompose,
+    min_standard: minStandard,
+    min_kit: minKit,
+    ...(receiptEvents === null ? {} : { receipt_events: receiptEvents }),
+  };
+}
+
+/** Optional `receipt_events`: array of unique lower-case ASCII feature marker strings; absent or null for none. */
+function optionalReceiptEvents(entry: Json, path: string, problems: ReleaseListProblem[]): readonly string[] | null {
+  const value = get(entry, "receipt_events");
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value)) {
+    problems.push({ path: `${path}.receipt_events`, message: "not an array of feature marker strings" });
+    return null;
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const before = problems.length;
+  for (let index = 0; index < value.length; index += 1) {
+    const item = value[index];
+    if (typeof item !== "string" || !RECEIPT_EVENT_MARKER.test(item)) {
+      problems.push({ path: `${path}.receipt_events[${index}]`, message: "not a feature marker string (1 to 64 lower-case ASCII chars: a-z, 0-9, '_', '.', '-')" });
+      continue;
+    }
+    if (seen.has(item)) {
+      problems.push({ path: `${path}.receipt_events[${index}]`, message: `duplicate receipt_events marker ${item}` });
+      continue;
+    }
+    seen.add(item);
+    out.push(item);
+  }
+  return problems.length > before ? null : out;
 }
 
 /**
@@ -1457,4 +1501,28 @@ function missingGitCommit(list: ReleaseList): string | null {
     if (superseded[index]!.git_commit === null) return `superseded[${index}].git_commit is required in a signed release list`;
   }
   return null;
+}
+
+/**
+ * Look up the attested release entry for `composeHash` in a verified `ReleaseList` (current `releases`
+ * first, then `superseded`). Returns null when absent or `composeHash` is null.
+ */
+export function releaseEntryForCompose(list: ReleaseList, composeHash: string | null): ReleaseEntry | null {
+  if (composeHash === null) return null;
+  const active = list.releases.find((entry) => entry.compose_hash === composeHash);
+  if (active !== undefined) return active;
+  return (list.superseded ?? []).find((entry) => entry.compose_hash === composeHash) ?? null;
+}
+
+/**
+ * Whether an attested release entry explicitly guarantees stack receipt transparency events
+ * (`relay_stack.changes_overflow`, `relay_stack.appended_texts`, `relay_stack.model`) via the
+ * signed release-list feature marker `receipt_events: ["relay_stack_v2"]`.
+ *
+ * Releases without that explicit signed marker return false so receipts served by earlier boots
+ * keep verifying cleanly during rolling upgrades; date, semver, tag-series, and `min_standard`
+ * heuristics are intentionally never used.
+ */
+export function releaseRequiresStackTransparency(entry: ReleaseEntry | null): boolean {
+  return entry?.receipt_events?.includes(RECEIPT_EVENT_RELAY_STACK_V2) === true;
 }

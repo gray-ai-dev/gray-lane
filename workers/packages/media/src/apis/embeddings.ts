@@ -198,6 +198,7 @@ export function embeddingsAnswer(api: ApiRequest, shape: EmbeddingsShape, billsU
   const usage = shape.usage;
   const present = usage !== undefined && usage !== null ? usage : undefined;
   if (present === undefined) return missing("usage missing");
+  if (!isObject(present)) throw apiError(502, "billing_usage_invalid");
   let inputTokens: bigint | undefined;
   try {
     inputTokens = inputUsage(present);

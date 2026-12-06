@@ -364,6 +364,7 @@ export async function nextAttempt(run: DispatchRun, d: Dispatcher, o: Dispatch, 
     const failure = d.last?.outcome.class;
     if (failure !== undefined && chosen.next !== "none") run.admitting.retryEvents.push({ kind: "retry", next: chosen.next, cls: failure });
     run.budget.pause();
+    run.budget.resetPost();
     const opened = await openAttempt(run, d, o, prepared, chosen.route, chosen.acquired, chosen.next, chosen.selection, chosen.backoffMs, answerDeadline, chosen.retest);
     // The attempt after a vendor's 400 of a relay's change ended the request without an answer of a vendor's (a fault
     // of its relay's, Gray's check of its answer): that 400 is the client's, as before (`relayChangeAnswer`).

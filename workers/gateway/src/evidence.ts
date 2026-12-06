@@ -1,10 +1,11 @@
 import type { CustomerRate, MediaRates as HoldMediaRates } from "@gray/holds";
-import { type Json, type SerdeObject, type SerdeValue, toJsonString } from "@gray/json";
+import { type Json, type JsonObject, type SerdeObject, type SerdeValue, toJsonString } from "@gray/json";
 import {
   EVIDENCE_HOSTED_TOOLS,
   type EvidenceServiceTier,
   type FinalizationEvidence,
   type HostedToolCounts,
+  type HostedToolMaxUses,
   type HostedToolPrices,
   type MediaRates,
   type UsageCounters,
@@ -66,6 +67,7 @@ export interface EvidenceInput {
   readonly serviceTier?: EvidenceServiceTier | null;
   readonly longContext?: boolean;
   readonly toolCalls?: HostedToolCounts;
+  readonly toolCallMaxUses?: HostedToolMaxUses;
   readonly supplierToolPrices?: HostedToolPrices;
   readonly customerToolPrices?: HostedToolPrices;
 }
@@ -107,6 +109,7 @@ interface Basis {
   readonly rawUsage: Json;
   readonly serviceTier?: EvidenceServiceTier | null;
   readonly longContext?: boolean;
+  readonly toolCallMaxUses?: HostedToolMaxUses;
   readonly supplierToolPrices?: HostedToolPrices;
   readonly customerToolPrices?: HostedToolPrices;
 }
@@ -116,6 +119,15 @@ function nonEmptyToolPrices(prices: HostedToolPrices | undefined): HostedToolPri
   const out: Partial<Record<(typeof EVIDENCE_HOSTED_TOOLS)[number], bigint>> = {};
   for (const k of EVIDENCE_HOSTED_TOOLS) {
     if (prices[k] !== undefined) out[k] = prices[k]!;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function nonEmptyToolMaxUses(limits: HostedToolMaxUses | undefined): HostedToolMaxUses | undefined {
+  if (limits === undefined) return undefined;
+  const out: Partial<Record<(typeof EVIDENCE_HOSTED_TOOLS)[number], bigint | null>> = {};
+  for (const k of EVIDENCE_HOSTED_TOOLS) {
+    if (Object.hasOwn(limits, k) && limits[k] !== undefined) out[k] = limits[k]!;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -182,6 +194,7 @@ async function evidenceOf(b: Basis): Promise<FinalizationEvidence> {
   const workspace = b.record.operator;
   const stp = nonEmptyToolPrices(b.supplierToolPrices);
   const ctp = nonEmptyToolPrices(b.customerToolPrices);
+  const tmu = nonEmptyToolMaxUses(b.toolCallMaxUses);
   return {
     model: b.model,
     protocol: b.protocol,
@@ -218,6 +231,7 @@ async function evidenceOf(b: Basis): Promise<FinalizationEvidence> {
     ...(b.serviceTier == null ? {} : { service_tier: b.serviceTier }),
     ...(b.longContext === true ? { long_context: true } : {}),
     ...(ctp === undefined ? {} : { customer_tool_prices: ctp }),
+    ...(tmu === undefined ? {} : { tool_call_max_uses: tmu }),
   };
 }
 
@@ -253,6 +267,7 @@ export function finalizationEvidence(o: EvidenceInput): Promise<FinalizationEvid
     rawUsage: o.rawUsage,
     serviceTier: o.serviceTier,
     longContext: o.longContext,
+    toolCallMaxUses: o.toolCallMaxUses,
     supplierToolPrices: o.supplierToolPrices,
     customerToolPrices: o.customerToolPrices,
   });
@@ -271,8 +286,8 @@ export interface MediaEvidenceInput {
   readonly usage: UsageCounters;
   /** What `usage.units` counts (`images`, `seconds`, `characters`, `requests`); null for token usage. */
   readonly unit: string | null;
-  /** The native usage, or `{unit: count}` for units Gray counted (@gray/media `Metered.raw`). */
-  readonly rawUsage: Json;
+  /** The native usage object, or `{unit: count}` for units Gray counted (@gray/media `Metered.raw`). */
+  readonly rawUsage: JsonObject;
   /** The API the client spoke when it is not `protocol`: Gemini for a Gemini image request served by an image API. */
   readonly clientProtocol?: Protocol | null;
 }
@@ -312,6 +327,7 @@ export interface GenerationMediaInput {
   readonly rateOverride?: CustomerRate;
   readonly serviceTier?: EvidenceServiceTier | null;
   readonly longContext?: boolean;
+  readonly toolCallMaxUses?: HostedToolMaxUses;
   readonly supplierToolPrices?: HostedToolPrices;
   readonly customerToolPrices?: HostedToolPrices;
 }
@@ -337,6 +353,7 @@ export function generationMediaEvidence(o: GenerationMediaInput): Promise<Finali
     rawUsage: o.rawUsage,
     serviceTier: o.serviceTier,
     longContext: o.longContext,
+    toolCallMaxUses: o.toolCallMaxUses,
     supplierToolPrices: o.supplierToolPrices,
     customerToolPrices: o.customerToolPrices,
   });

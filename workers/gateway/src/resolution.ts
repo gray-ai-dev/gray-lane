@@ -189,8 +189,9 @@ export function unrouted(snapshot: GatewaySnapshot, request: CanonicalRequest, p
     if (preference !== undefined && here.some((r) => awaitsMode(preference, r)) && !unexpired.some((r) => reaches(r) && tierAdmitted(preference, r))) return modeRequired(model);
     return noProvider(model, atLane);
   }
-  // Its serving routes here have not expired, and every one is past its release traffic window: a pause with no time to name.
-  if (servingUnexpired.some(reaches)) return noProviderUndated(model, atLane);
+  // Its serving routes here have not expired, and every one is past its release traffic window (not availability-down,
+  // which falls through to `noProvider` with Retry-After): a pause with no time to name.
+  if (servingUnexpired.some((r) => reaches(r) && r.availabilityDown !== true)) return noProviderUndated(model, atLane);
   // A provider maps the model on this API (or on a translation target), but its route is not verified
   // now: a pause, not a wrong API (`GatewaySnapshot.mapped`). A snapshot without the pairs says it by its serving routes.
   const mapped = snapshot.mapped;

@@ -1,8 +1,8 @@
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { ApiError, shapeOf } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
 import { newRequestId } from "@gray/ledger-keys";
-import { within } from "@gray/snapshot";
+import { type ClockTimers, within } from "@gray/snapshot";
 import { expiredKeyRefusal } from "./auth.ts";
 import { geminiModelValue, listedIn, openaiModelValue, reachable, suggest, type CatalogJson } from "./catalog.ts";
 import { authenticateCustomerEdge, authenticateOptionalCustomerEdge } from "./customer-edge-auth.ts";
@@ -11,7 +11,16 @@ import { originsOf } from "./hosts.ts";
 import type { KeyRevocationCheck } from "./key-lookup.ts";
 import { Outbound } from "./outbound.ts";
 import type { GatewaySnapshot, SnapshotCache, SnapshotSource } from "./snapshot.ts";
-import { viaEntryOf } from "./entry-forward.ts";
+import {
+  EntryForwardAlertLimiter,
+  entryForwardInvalid,
+  keyForwardAcceptPoint,
+  viaEntryOf,
+  type EntryForwardInvalidReason,
+  type EntryForwardMark,
+  type KeyForwardAcceptCounts,
+  type KeyForwardVersion,
+} from "./entry-forward.ts";
 import { translationRules, type TranslationRules } from "./translate.ts";
 
 /**
@@ -74,7 +83,7 @@ export interface KeyStatusInput {
 }
 
 /** Live key refusal reported by `keyStatus` when Postgres marks a key unusable before the snapshot rebuilds. */
-export type KeyStatusRefusal = "revoked" | "disabled" | "expired";
+export type KeyStatusRefusal = "revoked" | "frozen" | "disabled" | "expired";
 
 /** The status's JSON text (`{"data": ...}`), or why it could not be read (a live key refusal, or an availability failure). */
 export type KeyStatusAnswer =
@@ -97,12 +106,19 @@ export interface CatalogDeps {
    * (translate.ts `entryRules`). Absent: the main gateway's, by the operator's policy.
    */
   readonly lane?: boolean;
-  /** Optional clock override for deterministic tests; defaults to `Date.now`. */
-  readonly clock?: () => number;
+  /**
+   * Optional coupled clock + timers pair for deterministic tests (snapshot/key-check waits and rate-limit
+   * buckets share one `now()` clock so timers can never be forwarded without their matching clock).
+   */
+  readonly clockTimers?: ClockTimers;
   /** Optional per-isolate burst token bucket override for tests; defaults to the module-level isolate bucket. */
   readonly keyStatusBurst?: KeyStatusBurstLimiter;
   /** Optional per-isolate burst token bucket for keyed model listings (`GW-02`); defaults to the module-level listing bucket. */
   readonly listingBurst?: KeyStatusBurstLimiter;
+  /** Entry forward-mark outcome from `takeEntryMark` on `GET/HEAD /v1/key`. */
+  readonly entryMark?: EntryForwardMark;
+  /** Optional per-isolate rate limiter for `entry_forward_mark_invalid` alerts (tests); defaults to the module-level limiter. */
+  readonly entryForwardAlerts?: EntryForwardAlertLimiter;
 }
 
 /** Per-key `GET /v1/key` limit enforced by `KEY_STATUS_LIMIT` (wrangler.jsonc: 30 requests per 60 s per key id). */
@@ -185,11 +201,79 @@ export const LISTING_BURST_REFILL_PER_SECOND = 1;
 
 const defaultKeyStatusBurst = new KeyStatusBurstLimiter();
 const defaultListingBurst = new KeyStatusBurstLimiter(LISTING_BURST_LIMIT, LISTING_BURST_REFILL_PER_SECOND);
+const defaultEntryForwardAlerts = new EntryForwardAlertLimiter();
+const keyForwardAccepts: { v1: number; v2: number; none: number } = { v1: 0, v2: 0, none: 0 };
 
 /** Resets the module-level per-isolate catalog and `GET /v1/key` burst limiters (tests only). */
 export function resetKeyStatusBurstLimiter(): void {
   defaultKeyStatusBurst.reset();
   defaultListingBurst.reset();
+}
+
+/** Resets the module-level per-isolate `entry_forward_mark_invalid` alert limiter (tests only). */
+export function resetEntryForwardAlertLimiter(): void {
+  defaultEntryForwardAlerts.reset();
+}
+
+/** Per-isolate counts of accepted `GET/HEAD /v1/key` requests by forward-mark version (`v1`, `v2`, `none`). */
+export function keyForwardAcceptCounts(): Readonly<KeyForwardAcceptCounts> {
+  return { ...keyForwardAccepts };
+}
+
+/** Resets the module-level per-isolate `/v1/key` forward-mark accept counters (tests only). */
+export function resetKeyForwardAcceptCounts(): void {
+  keyForwardAccepts.v1 = 0;
+  keyForwardAccepts.v2 = 0;
+  keyForwardAccepts.none = 0;
+}
+
+function emitEntryForwardInvalidAlert(
+  d: CatalogDeps,
+  request: Request,
+  path: string,
+  requestId: string,
+  keyId: string,
+  problem: EntryForwardInvalidReason,
+  nowMs: number,
+): void {
+  const windowMs = Math.floor(d.cfg.alertGroupMs / 2);
+  const outcome = (d.entryForwardAlerts ?? defaultEntryForwardAlerts).record(keyId, problem, nowMs, windowMs);
+  if (!outcome.emit) return;
+  console.error(
+    JSON.stringify({
+      level: "alert",
+      event: "entry_forward_mark_invalid",
+      alert_key: `entry_forward_mark_invalid:${keyId}:${problem}`,
+      request_id: requestId,
+      method: request.method,
+      path,
+      key_id: keyId,
+      problem,
+      count: outcome.count,
+    }),
+  );
+}
+
+function recordKeyForwardAccept(env: GatewayEnv, request: Request, requestId: string, mark: EntryForwardMark | undefined): void {
+  const version: KeyForwardVersion = mark?.kind === "v2" ? "v2" : mark?.kind === "v1" ? "v1" : "none";
+  const entryKeyId = mark?.kind === "v2" || mark?.kind === "v1" ? mark.keyId : null;
+  keyForwardAccepts[version] += 1;
+  try {
+    env.METRICS?.writeDataPoint(keyForwardAcceptPoint(version, entryKeyId));
+  } catch {
+    // Telemetry only: never fail `/v1/key` if Analytics Engine drops a point.
+  }
+  console.log(
+    JSON.stringify({
+      level: "info",
+      event: "key_forward_accepted",
+      request_id: requestId,
+      method: request.method,
+      entry_forward_version: version,
+      ...(entryKeyId === null ? {} : { entry_key_id: entryKeyId }),
+      isolate_counts: { ...keyForwardAccepts },
+    }),
+  );
 }
 
 /** `GET /v1/models` and `/v1beta/models` refusal when the per-key burst/rate limit rejects (`GW-02`). */
@@ -228,11 +312,13 @@ function catalogRateLimitUnavailable(): ApiError {
     .withRetryAfter(5n);
 }
 
-/** Maps a live Postgres key refusal from `CONSOLE.keyStatus` onto the gateway's standard 401 error; null for availability failures or older console builds. */
+/** Maps a live Postgres key refusal from `CONSOLE.keyStatus` onto the gateway's standard 401/403 error; null for availability failures or older console builds. */
 function keyStatusRefusal(answer: Extract<KeyStatusAnswer, { readonly ok: false }>, nowSeconds: number): ApiError | null {
   switch (answer.refusal) {
     case "revoked":
       return new ApiError(401, "api_key_revoked");
+    case "frozen":
+      return new ApiError(403, "card_keys_frozen");
     case "disabled":
       return new ApiError(401, "api_key_disabled");
     case "expired":
@@ -247,7 +333,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
   const url = new URL(request.url);
   const head = request.method === "HEAD";
   const outbound = new Outbound();
-  const clock = d.clock ?? Date.now;
+  const clock = d.clockTimers === undefined ? Date.now : () => d.clockTimers!.now();
   const baseAuth = {
     url,
     headers: request.headers,
@@ -256,7 +342,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
     source: d.source,
     background: d.background,
     outbound,
-    clock,
+    ...(d.clockTimers === undefined ? {} : { clockTimers: d.clockTimers }),
     ...(d.lane === true ? { lane: true } : {}),
   };
   // Per-key burst + rate guard for keyed model listings (`GW-02`): runs AFTER snapshot auth and
@@ -302,12 +388,21 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
       case "key": {
         // The lane serves no key status (its entry routes only the listings here).
         if (!d.serveKeyStatus || d.env === null) throw new ApiError(404, "unsupported_protocol");
+        if (d.entryMark?.kind === "v2_failed") {
+          emitEntryForwardInvalidAlert(d, request, path, requestId, d.entryMark.keyId, d.entryMark.problem, clock());
+          throw entryForwardInvalid();
+        }
+        if (d.entryMark?.kind === "v1" && d.cfg.entryForwardKeyRequireV2 === "on") {
+          emitEntryForwardInvalidAlert(d, request, path, requestId, d.entryMark.keyId, "v1_retired", clock());
+          throw entryForwardInvalid();
+        }
         const env = d.env;
         // Fixed per-key status read cap (30 / 60 s per key id) runs in `beforeStaleCheck`, AFTER snapshot
         // authentication and BEFORE any stale `AccountRootDO` call or `CONSOLE.keyStatus` Postgres query,
         // bounding both live Postgres and `AccountRootDO` reads without spending the key's model inference RPM.
         const auth = await authenticateCustomerEdge({
           ...baseAuth,
+          ...(d.entryMark?.kind === "v2" ? { verifiedKeySha256: d.entryMark.keySha256 } : {}),
           stalePolicy: { kind: "root_verified", keyRevoked: d.keyRevoked, timeoutMs: d.cfg.internalCallTimeoutMs, event: "key_status_key_check_failed" },
           beforeStaleCheck: async (key) => {
             if (env.KEY_STATUS_LIMIT === undefined) return null;
@@ -325,6 +420,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
           },
         });
         if (auth.kind === "refused") throw auth.error;
+        recordKeyForwardAccept(env, request, requestId, d.entryMark);
         const key = auth.key;
         let answer: KeyStatusAnswer;
         try {

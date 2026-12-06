@@ -16,7 +16,7 @@
 import { ApiError } from "@gray/errors";
 import { type Protocol, type UsageCounters, OPENAI_LINKING_FIELDS, ZERO_COUNTERS, rustTrim } from "@gray/protocol";
 import { type Json, type JsonObject, get, isObject } from "@gray/json";
-import { type Billed, apiError, billedBy, formText, invalid, jsonModel, metered, missing, optionalCounter, optionalDetails, tokenUsage } from "./common.ts";
+import { type Billed, UsageError, apiError, billedBy, formText, invalid, jsonModel, metered, missing, optionalCounter, optionalDetails, tokenUsage } from "./common.ts";
 import { isInlineImage } from "./egress.ts";
 import { type ApiRequest, type Bound, type FormPart, type Metered, type Received, partSize } from "./types.ts";
 
@@ -210,6 +210,7 @@ export function compatibleImagesBilled(api: ApiRequest, value: Json, billsUnits:
   const present = usage !== undefined && usage !== null ? usage : undefined;
   if (billsUnits) return metered(imageUnits(present !== undefined && isObject(present) ? present : undefined, count));
   if (present === undefined) return missing("usage missing");
+  if (!isObject(present)) throw apiError(502, "billing_usage_invalid");
   return billedBy(() => ({ counters: imageTokenUsage(present), raw: present, unit: undefined }), present);
 }
 
@@ -251,6 +252,43 @@ export function entryImagesBilled(api: ApiRequest, value: Json, billsUnits: bool
   return compatibleImagesBilled(api, value, billsUnits);
 }
 
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+function addU64(a: bigint, b: bigint): bigint {
+  const sum = a + b;
+  if (sum > U64_MAX) throw new UsageError("token counts overflow");
+  return sum;
+}
+
+/**
+ * Single summed native usage object for multi-image SSE token billing, retaining exact top-level
+ * and modality breakdown counters so `@gray/ledger-keys` `safeUsageCounters` and `validateEvidence`
+ * preserve and verify every billed counter instead of dropping a raw array to `{}`.
+ */
+function summedImageRawUsage(total: UsageCounters): JsonObject {
+  const raw: JsonObject = {
+    input_tokens: total.input_tokens,
+    output_tokens: total.output_tokens,
+  };
+  const textInput = total.input_tokens - total.image_input_tokens - total.audio_input_tokens;
+  if (total.image_input_tokens > 0n || total.audio_input_tokens > 0n) {
+    const inputDetails: JsonObject = {};
+    if (total.image_input_tokens > 0n) inputDetails.image_tokens = total.image_input_tokens;
+    if (total.audio_input_tokens > 0n) inputDetails.audio_tokens = total.audio_input_tokens;
+    if (textInput > 0n) inputDetails.text_tokens = textInput;
+    raw.input_tokens_details = inputDetails;
+  }
+  const textOutput = total.output_tokens - total.image_output_tokens - total.audio_output_tokens;
+  if (total.image_output_tokens > 0n || total.audio_output_tokens > 0n) {
+    const outputDetails: JsonObject = {};
+    if (total.image_output_tokens > 0n) outputDetails.image_tokens = total.image_output_tokens;
+    if (total.audio_output_tokens > 0n) outputDetails.audio_tokens = total.audio_output_tokens;
+    if (textOutput > 0n) outputDetails.text_tokens = textOutput;
+    raw.output_tokens_details = outputDetails;
+  }
+  return raw;
+}
+
 /**
  * The same for a streamed images answer (`image_generation.completed` or `image_edit.completed` events): one image a
  * completed event, at most the images asked for, none an answer with no image. A route priced per image is charged
@@ -270,15 +308,16 @@ export function entryImagesStreamBilled(api: ApiRequest, completed: readonly (Js
       const one = imageTokenUsage(usage);
       total = {
         ...total,
-        input_tokens: total.input_tokens + one.input_tokens,
-        output_tokens: total.output_tokens + one.output_tokens,
-        image_input_tokens: total.image_input_tokens + one.image_input_tokens,
-        audio_input_tokens: total.audio_input_tokens + one.audio_input_tokens,
-        image_output_tokens: total.image_output_tokens + one.image_output_tokens,
-        audio_output_tokens: total.audio_output_tokens + one.audio_output_tokens,
+        input_tokens: addU64(total.input_tokens, one.input_tokens),
+        output_tokens: addU64(total.output_tokens, one.output_tokens),
+        image_input_tokens: addU64(total.image_input_tokens, one.image_input_tokens),
+        audio_input_tokens: addU64(total.audio_input_tokens, one.audio_input_tokens),
+        image_output_tokens: addU64(total.image_output_tokens, one.image_output_tokens),
+        audio_output_tokens: addU64(total.audio_output_tokens, one.audio_output_tokens),
       };
     }
-    return { counters: total, raw: present.length === 1 ? (present[0] as Json) : present, unit: undefined };
+    const raw: JsonObject = present.length === 1 ? (present[0] as JsonObject) : summedImageRawUsage(total);
+    return { counters: total, raw, unit: undefined };
   }, present);
 }
 

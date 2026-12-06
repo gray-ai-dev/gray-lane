@@ -127,9 +127,11 @@ export function readPolicyBundle(value: Json): BundleRead {
 }
 
 /**
- * TEE-10: policy bundle intake that checks `state.registry.get(relay_id)` and verifies the Ed25519
- * signature + optional freshness over the lightweight declared claim (~200 bytes) BEFORE base64-decoding
- * or SHA-256 hashing the multi-MiB WASM module and templates payload.
+ * TEE-10 / P0-14: policy bundle intake that resolves the relay's canonical signing key via
+ * `state.registry.signingKeyOf(relay_id)` (the boot-measured `LANE_STACK_RELAY_KEY` in stack layout,
+ * or the registry entry's key outside it) and verifies the Ed25519 signature + optional freshness
+ * over the lightweight declared claim (~200 bytes) BEFORE base64-decoding or SHA-256 hashing the
+ * multi-MiB WASM module and templates payload.
  */
 export async function intakePolicyBundle(
   state: LaneProcessState,
@@ -137,9 +139,9 @@ export async function intakePolicyBundle(
 ): Promise<{ readonly ok: true; readonly version: bigint; readonly moduleSha256: string } | { readonly ok: false; readonly refusal: IntakeRefusal }> {
   const parsed = bundleSchema.safeParse(value);
   if (!parsed.success) return refuse(400, "invalid_policy_bundle", "the document is not a signed policy bundle");
-  const relay = state.registry.get(parsed.data.relay_id);
-  if (relay === undefined) return refuse(403, "unknown_relay", "the relay is not in this boot's registry");
-  const key = hexBytes(relay.signingPublicKey, 32);
+  const signingPublicKey = state.registry.signingKeyOf(parsed.data.relay_id);
+  if (signingPublicKey === undefined) return refuse(403, "unknown_relay", "the relay is not in this boot's registry");
+  const key = hexBytes(signingPublicKey, 32);
   if (key === null) return refuse(503, "relay_key_invalid", "the registry's relay key is not 32 bytes of hex");
   const signature = hexBytes(parsed.data.signature, 64);
   if (signature === null) return refuse(400, "invalid_policy_bundle", "signature");
@@ -222,14 +224,28 @@ export async function acceptPolicyBundle(
   state: LaneProcessState,
   bundle: RelayPolicyBundle,
 ): Promise<{ readonly ok: true; readonly version: bigint; readonly moduleSha256: string } | { readonly ok: false; readonly refusal: IntakeRefusal }> {
-  const relay = state.registry.get(bundle.relayId);
-  if (relay === undefined) return { ok: false, refusal: { status: 403, code: "unknown_relay", detail: "the relay is not in this boot's registry" } };
-  const key = hexBytes(relay.signingPublicKey, 32);
+  const signingPublicKey = state.registry.signingKeyOf(bundle.relayId);
+  if (signingPublicKey === undefined) return { ok: false, refusal: { status: 403, code: "unknown_relay", detail: "the relay is not in this boot's registry" } };
+  const key = hexBytes(signingPublicKey, 32);
   if (key === null) return { ok: false, refusal: { status: 503, code: "relay_key_invalid", detail: "the registry's relay key is not 32 bytes of hex" } };
   const accepted = await state.policies.accept(bundle, key);
   // A relay that leaves the registry while its bundle is in flight is the same refusal the pre-check
   // answers (403 unknown_relay), not a malformed document (F2 entry-6/G2 open question).
-  if (!accepted.ok) return { ok: false, refusal: { status: accepted.code === "unknown_relay" ? 403 : 400, code: accepted.code, detail: accepted.detail } };
+  // D-10: inability to read or persist min_policy_version (or corrupt policy.v1.seen) fails closed with 503
+  // while preserving the exact closed error code (`policy_floor_invalid` vs `policy_floor_read_failed` /
+  // `policy_floor_write_failed` / `policy_floor_unavailable`).
+  if (!accepted.ok) {
+    const status =
+      accepted.code === "unknown_relay"
+        ? 403
+        : accepted.code === "policy_floor_invalid" ||
+            accepted.code === "policy_floor_read_failed" ||
+            accepted.code === "policy_floor_write_failed" ||
+            accepted.code === "policy_floor_unavailable"
+          ? 503
+          : 400;
+    return { ok: false, refusal: { status, code: accepted.code, detail: accepted.detail } };
+  }
   return { ok: true, version: accepted.record.policy.version, moduleSha256: accepted.record.policy.moduleSha256 };
 }
 
@@ -268,8 +284,9 @@ export function policyRegistryDocument(state: LaneProcessState, relayId: string)
 }
 
 /**
- * `POST /v1/aci/relay-login` (docs/design/relay-sign-in-in-vm.md §1): the start checked against the relay's signing key
- * (`signingKeyOf`, not `get`: a stack VM's relay is known by its stack record, not as a registry entry). The nonce's replay check is the session store's (`login-session.ts`).
+ * `POST /v1/aci/relay-login` (docs/design/relay-sign-in-in-vm.md §1, P0-14): the start checked against the relay's
+ * signing key (`signingKeyOf`, which in stack layout is always the boot-measured `LANE_STACK_RELAY_KEY`, never a
+ * snapshot-substituted key). The nonce's replay check is the session store's (`login-session.ts`).
  */
 export async function readSignedLoginStart(state: LaneProcessState, value: Json, nowMs: number): Promise<{ readonly ok: true; readonly start: RelayLoginStart } | { readonly ok: false; readonly refusal: IntakeRefusal }> {
   const read = await readLoginStart(

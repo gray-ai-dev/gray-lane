@@ -1,4 +1,4 @@
-import type { ImageUsageUnsplit, UsageMissingRule } from "@gray/config";
+import type { ImageUsageUnsplit, UsageMissingRule } from "@gray/config/gateway";
 import type { MediaRates } from "@gray/holds";
 import { asArray, asU64, get, type Json } from "@gray/json";
 import { isInlineImage } from "@gray/media";
@@ -24,9 +24,8 @@ import { FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, type FreeReason } from "./sinks.ts"
  * `bill_unsplit_image`, traffic_evidence.rs `gemini_images`; GRAY_IMAGE_USAGE_UNSPLIT, here
  * IMAGE_USAGE_UNSPLIT). A route that prices image output tokens serves only while its image check proved
  * that its usage counts them apart (routes.ts `imageUsageKnown`), but a relay's pool may still answer without
- * the split: yylx answered request de93ee8a (Nano Banana preview, one image and 93 characters) with 1,522
- * output tokens and no `candidatesTokensDetails`, which Gray billed as text at $0 while yylx's own usage
- * summary charged $0.03 for the same call made direct (2026-10-19).
+ * the split: a relay can return a Gemini image response with output tokens and no `candidatesTokensDetails`,
+ * which would otherwise bill as text at $0 while the upstream charges per generated image.
  */
 
 /**
@@ -135,8 +134,8 @@ export type CountersRead = { readonly ok: true; readonly counters: UsageCounters
  * prices any of them apart (`modalityUsage`), and a generated image the usage does not count apart by
  * `policy` (`billUnsplitImage`): a Gemini answer that carried one (`answeredImage`, `geminiImages`) on a
  * route that prices image output tokens, whose image output tokens are 0. Such a route serves only while
- * its check proved the split, but a relay's pool does not always send it (yylx, request de93ee8a,
- * 2026-10-18), and billed as text it cost $0 where the relay charged $0.03.
+ * its check proved the split, but a relay's pool does not always include it, and billed as text alone it
+ * would bill $0 even though the relay still charges for the generated image.
  */
 export function usageCounters(protocol: Protocol, raw: Json, media: MediaRates, answeredImage: boolean, policy: ImageUsageUnsplit): CountersRead {
   const billed = billedTokens(protocol, raw);

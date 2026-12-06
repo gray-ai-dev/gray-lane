@@ -95,9 +95,11 @@ export interface StackConfigServiceOptions {
   /**
    * The longest output a request to each model may be sent with, from the latest snapshot (`longestOutput`
    * of `GatewaySnapshot.models`); null when the snapshot did not change since the last call. A throw
-   * keeps the previous lookup.
+   * keeps the previous lookup. When `force` is true (recovering after an authoritative `unknown_relay`
+   * cleared the relay), the snapshot is re-read from version 0 so the relay registry is refreshed even if
+   * the snapshot version did not advance.
    */
-  readonly models: () => Promise<((model: string) => number | undefined) | null>;
+  readonly models: (force?: boolean) => Promise<((model: string) => number | undefined) | null>;
   readonly credentials: { stackAccounts(relayId: string, nowMs: number): readonly StackSealedAccount[] };
   readonly egress: StackEgress | undefined;
   readonly now: () => number;
@@ -119,6 +121,12 @@ export interface StackConfigServiceOptions {
    * rather than after LANE_RELAY_ABSENCE_MS. True when there was something to clear.
    */
   readonly onUnknownRelay?: (relayId: string) => boolean;
+  /**
+   * U-059: called once `stack.config` answers 200 again after an authoritative `unknown_relay` cleared
+   * the relay, right after a forced snapshot refresh updated the relay registry. Return `false` if the
+   * vault could not yet reload (for example the snapshot has not propagated yet) so the next poll retries.
+   */
+  readonly onRelayRestored?: (relayId: string) => boolean | void | Promise<boolean | void>;
   /**
    * P2c-2, review 11-09: the KMS lease bound each table is pushed with (`LEASE_UNTIL_HEADER` + `LEASE_TTL_HEADER`),
    * egress's own bound on the table; a changed bound is a new push. Absent without a lease (phase 1): no header.
@@ -160,22 +168,17 @@ export const STACK_CONFIG_MAX_STALE_MS = 300_000;
 type StackAbsentCode = NonNullable<StackHealthView["absent"]>;
 
 /**
- * Fallback mapping when an older lane-bridge omits `x-gray-bridge-code`: 404 -> `unknown_relay`,
- * 409 -> `stack_config_refused`. When the bridge sends a validated `x-gray-bridge-code` header,
- * only the two named codes mean absent; any other code (such as `replayed_nonce` or an unknown code)
- * means not absent and falls through to the bounded poll-failure path.
+ * U-059: only an authoritative bridge response carrying both the expected HTTP status and the matching
+ * `x-gray-bridge-code` header declares a stack relay absent (`404` + `unknown_relay`, or `409` +
+ * `stack_config_refused`). A bare HTTP 404 or 409 without `x-gray-bridge-code` (for example from a proxy,
+ * edge outage, or misrouted worker) is never treated as `unknown_relay` and must never wipe live accounts;
+ * it falls through to the bounded poll-failure path (`STACK_CONFIG_MAX_STALE_MS`).
  */
-const STACK_ABSENT_BY_STATUS: ReadonlyMap<number, StackAbsentCode> = new Map([
-  [404, "unknown_relay"],
-  [409, "stack_config_refused"],
-]);
-
 function stackAbsentCode(error: unknown): StackAbsentCode | undefined {
   if (!(error instanceof BridgeCallError)) return undefined;
-  if (error.bridgeCode !== null) {
-    return error.bridgeCode === "unknown_relay" || error.bridgeCode === "stack_config_refused" ? error.bridgeCode : undefined;
-  }
-  return STACK_ABSENT_BY_STATUS.get(error.status ?? 0);
+  if (error.bridgeCode === "unknown_relay" && error.status === 404) return "unknown_relay";
+  if (error.bridgeCode === "stack_config_refused" && error.status === 409) return "stack_config_refused";
+  return undefined;
 }
 
 /** The fixed body of every answer the config listener refuses or cannot give. */
@@ -225,6 +228,8 @@ export class StackConfigService implements StackRelayConfigProvider {
   #have = 0;
   /** Why the bridge serves nothing for the relay (its closed code), or null: logged when it changes. */
   #absent: StackAbsentCode | null = null;
+  /** True after an authoritative `unknown_relay` cleared the relay, until a 200 poll restores it. */
+  #restorePending = false;
   #polledAt: number | null = null;
   /** When `stack.config` last succeeded while metadata was held; bounds how long failing polls keep serving it. */
   #lastConfigAt: number | null = null;
@@ -592,6 +597,7 @@ export class StackConfigService implements StackRelayConfigProvider {
     }
     this.#polledAt = this.#options.now();
     const relayId = this.#options.relayId;
+    let configOk = false;
     try {
       const answer = await this.#options.metadata.config(relayId, full ? 0 : this.#have);
       // `stack.entries` (docs/design/relay-outbound-only.md section 3.2): kept from the last answer that carried it.
@@ -606,19 +612,21 @@ export class StackConfigService implements StackRelayConfigProvider {
       if (this.#metadata !== null) this.#lastConfigAt = this.#options.now();
       this.#lastPollFailed = false;
       this.#absent = null;
+      configOk = true;
     } catch (error) {
       const absent = stackAbsentCode(error);
       if (absent !== undefined) {
-        // `unknown_relay` (404): the console has no stack for this relay; `stack_config_refused` (409): it has
-        // one that breaks a rule its panel checks did not stop. Either way nothing is served, fail closed:
-        // not the last good document, since a refused configuration can hide a pause or a removal. The
-        // next push empties egress's table under a version of its own, and the request path's provider
-        // answers null until the container fetched a document again. The console's detail is not read
-        // (the bridge client reads no error body, bridge-5): the panel shows it.
+        // `unknown_relay` (404 + x-gray-bridge-code: unknown_relay): the console has no stack for this relay;
+        // `stack_config_refused` (409 + x-gray-bridge-code: stack_config_refused): it has one that breaks a rule
+        // its panel checks did not stop. Either way nothing is served, fail closed: not the last good document,
+        // since a refused configuration can hide a pause or a removal. The next push empties egress's table under
+        // a version of its own, and the request path's provider answers null until the container fetched a document
+        // again. The console's detail is not read (the bridge client reads no error body, bridge-5): the panel shows it.
         if (this.#absent !== absent) this.#log({ level: "warn", event: "lane_stack_config_absent", relay_id: relayId, code: absent });
         this.#absent = absent;
         this.#lastPollFailed = false;
         if (absent === "unknown_relay" && this.#options.onUnknownRelay?.(relayId) === true) {
+          this.#restorePending = true;
           this.#log({ level: "warn", event: "lane_stack_relay_cleared", relay_id: relayId, code: absent });
         }
         this.#clearCachedMetadata();
@@ -635,11 +643,26 @@ export class StackConfigService implements StackRelayConfigProvider {
         this.#expireIfStale();
       }
     }
+    const forceSnapshot = configOk && this.#restorePending;
+    let snapshotOk = false;
     try {
-      const lookup = await this.#options.models();
+      const lookup = await this.#options.models(forceSnapshot);
       if (lookup !== null) this.#longest = lookup;
+      snapshotOk = true;
     } catch (error) {
       this.#log({ level: "warn", event: "lane_stack_snapshot_failed", relay_id: relayId, code: errorCode(error) });
+    }
+    if (forceSnapshot && snapshotOk) {
+      if (this.#options.onRelayRestored === undefined) {
+        this.#restorePending = false;
+      } else {
+        try {
+          const restored = await this.#options.onRelayRestored(relayId);
+          if (restored !== false) this.#restorePending = false;
+        } catch (error) {
+          this.#log({ level: "warn", event: "lane_stack_vault_reload_failed", relay_id: relayId, code: errorCode(error) });
+        }
+      }
     }
   }
 
@@ -827,6 +850,8 @@ function json(status: number, body: string): Response {
 /** What a boot passes to build its stack service (`createLaneState`'s `stack` option, filled by the entry). */
 export interface LaneStackOptions {
   readonly relayId: string;
+  /** P0-14: the boot's measured relay Ed25519 public key (LANE_STACK_RELAY_KEY, 64 lowercase hex). */
+  readonly relayKey: string;
   /** S52/S55: the boot's measured relay image (LANE_STACK_RELAY_IMAGE); null in the empty slot (P2d, LANE_STACK_EMPTY_SLOT). */
   readonly relayImage: string | null;
   /** P7: the image the boot's designation replaced (LANE_STACK_RELAY_PREVIOUS); absent or null when none. */
@@ -853,6 +878,7 @@ export function laneStackService(
     readonly credentials: StackConfigServiceOptions["credentials"] & { stackLease(relayId: string): bigint | null };
     readonly onSnapshot: (snapshot: Snapshot) => void;
     readonly onUnknownRelay: (relayId: string) => boolean;
+    readonly onRelayRestored?: (relayId: string) => boolean | void | Promise<boolean | void>;
     readonly now: () => number;
     /** P2c-2: the KMS lease's gate (`credentials` already reads through it); the report carries its state. Null without one. */
     readonly kmsLease?: KmsLeaseGate | null;
@@ -871,8 +897,8 @@ export function laneStackService(
     relayImage: options.relayImage,
     inboundToken: inboundTokenText(crypto.getRandomValues(new Uint8Array(32))),
     metadata,
-    models: async () => {
-      const answer = await snapshots.current(have);
+    models: async (force = false) => {
+      const answer = await snapshots.current(force ? 0 : have);
       if (answer.snapshot === null) return null;
       have = answer.version;
       const models = answer.snapshot.models;
@@ -881,6 +907,7 @@ export function laneStackService(
     credentials: options.credentials,
     egress: options.egress,
     onUnknownRelay: options.onUnknownRelay,
+    ...(options.onRelayRestored === undefined ? {} : { onRelayRestored: options.onRelayRestored }),
     now: options.now,
     ...(kmsLease === null ? {} : { leaseBound: () => kmsLease.egressBound() }),
     pollMs: options.pollMs,

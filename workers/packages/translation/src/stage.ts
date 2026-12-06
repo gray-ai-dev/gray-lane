@@ -10,6 +10,7 @@
 import {
   type CanonicalEvent,
   type CanonicalResponse,
+  type NamespacedToolName,
   PROJECTION_NODE_BYTES,
   type Protocol,
   ProtocolStreamDecoder,
@@ -22,7 +23,7 @@ import {
   translateResponse,
   translationErrorFrame,
 } from "@gray/protocol";
-import { type Json, asStr, get, isObject, toJsonString } from "@gray/json";
+import { type Json, asStr, get, isArray, isObject, toJsonString } from "@gray/json";
 import { CallSet, canonicalArguments } from "./calls.ts";
 
 /** Failure codes of the translation stages (HTTP 502 before the first release). */
@@ -70,18 +71,56 @@ export function answeredByUpstream(code: string): boolean {
  *   `TOOL_CALL_MISMATCH`, because `StreamTranslator` already emitted the first completion to the
  *   client and ignores subsequent completions for the same index.
  */
+function callIdentity(name: string, namespace: string | undefined): string {
+  return namespace === undefined ? name : `${namespace}\u0000${name}`;
+}
+
+function upstreamCallIdentity(name: string, toolNamespaces: ReadonlyMap<string, NamespacedToolName> | undefined): string {
+  const mapped = toolNamespaces?.get(name);
+  return mapped === undefined ? name : callIdentity(mapped.name, mapped.namespace);
+}
+
 class CallLedger {
   private readonly calls = new CallSet();
   private readonly byIndex = new Map<bigint, readonly [string, string]>();
   private readonly rawByIndex = new Map<bigint, string>();
+  private readonly addedNamespaceByIndex = new Map<bigint, string | null>();
+  private readonly toolNamespaces: ReadonlyMap<string, NamespacedToolName> | undefined;
+  private readonly trackResponsesNamespace: boolean;
   private conflict = false;
   private extraHeap = 0;
 
+  constructor(toolNamespaces?: ReadonlyMap<string, NamespacedToolName>, trackResponsesNamespace = false) {
+    this.toolNamespaces = toolNamespaces;
+    this.trackResponsesNamespace = trackResponsesNamespace;
+  }
+
   observe(events: readonly CanonicalEvent[], seen: { tool: boolean }): void {
+    if (this.trackResponsesNamespace) {
+      for (const event of events) {
+        if (event.type !== "native" || event.protocol !== "open_ai_responses" || !isObject(event.payload)) continue;
+        if (asStr(get(event.payload, "type")) !== "response.output_item.added") continue;
+        const item = get(event.payload, "item");
+        if (!isObject(item) || asStr(get(item, "type")) !== "function_call") continue;
+        const index = get(event.payload, "output_index");
+        if (typeof index !== "bigint") continue;
+        const ns = asStr(get(item, "namespace")) ?? null;
+        const prev = this.addedNamespaceByIndex.get(index);
+        if (prev === undefined) {
+          this.addedNamespaceByIndex.set(index, ns);
+          this.extraHeap += PROJECTION_NODE_BYTES.item + (ns === null ? 0 : stringHeapBytes(ns));
+        } else if (prev !== ns) {
+          this.conflict = true;
+        }
+      }
+    }
     for (const event of events) {
       if (event.type === "tool_call_complete") {
         seen.tool = true;
-        const name = event.name ?? "";
+        const rawName = event.name ?? "";
+        const name = this.trackResponsesNamespace
+          ? callIdentity(rawName, this.addedNamespaceByIndex.get(event.index) ?? undefined)
+          : upstreamCallIdentity(rawName, this.toolNamespaces);
         const key = canonicalArguments(event.arguments);
         const existing = this.byIndex.get(event.index);
         if (existing === undefined) {
@@ -114,7 +153,17 @@ class CallLedger {
           continue;
         }
         const itemName = asStr(get(item, "name"));
-        if (itemName !== undefined && recorded[0] !== itemName) this.conflict = true;
+        const doneNs = this.trackResponsesNamespace ? (asStr(get(item, "namespace")) ?? null) : null;
+        if (this.trackResponsesNamespace) {
+          const addedNs = this.addedNamespaceByIndex.get(index);
+          if (addedNs !== undefined && addedNs !== doneNs) this.conflict = true;
+        }
+        if (itemName !== undefined) {
+          const expected = this.trackResponsesNamespace
+            ? callIdentity(itemName, doneNs ?? undefined)
+            : upstreamCallIdentity(itemName, this.toolNamespaces);
+          if (recorded[0] !== expected) this.conflict = true;
+        }
         const raw = get(item, "arguments");
         if (typeof raw === "string") this.recordRaw(index, canonicalArguments(raw));
       }
@@ -144,8 +193,8 @@ export class StreamStage {
   private readonly client: Protocol;
   private readonly translator: StreamTranslator;
   private readonly clientDecoder: ProtocolStreamDecoder;
-  private readonly upstreamCalls = new CallLedger();
-  private readonly clientCalls = new CallLedger();
+  private readonly upstreamCalls: CallLedger;
+  private readonly clientCalls: CallLedger;
   /** Sticky: a tool call was seen on either side, so nothing more may be released before the end-of-stream comparison. */
   private readonly seen = { tool: false };
 
@@ -153,6 +202,8 @@ export class StreamStage {
     this.client = client;
     this.translator = new StreamTranslator(upstream, client, ctx);
     this.clientDecoder = new ProtocolStreamDecoder(client);
+    this.upstreamCalls = new CallLedger(client === "open_ai_responses" ? ctx.toolNamespaces : undefined, false);
+    this.clientCalls = new CallLedger(undefined, client === "open_ai_responses");
   }
 
   /** Translates the inspected events of one upstream frame. Returns the client bytes, which the caller holds or releases like native bytes. */
@@ -246,9 +297,24 @@ export function translateBody(upstream: Protocol, client: Protocol, payload: Jso
     throw new TranslationFailure(CLIENT_RESPONSE_INVALID);
   }
   const inspected = new CallSet();
-  for (const call of parsed.tool_calls) inspected.push(call.name, call.arguments);
+  const mapNamespaces = client === "open_ai_responses" ? ctx.toolNamespaces : undefined;
+  for (const call of parsed.tool_calls) inspected.push(upstreamCallIdentity(call.name, mapNamespaces), call.arguments);
   const delivered = new CallSet();
-  for (const call of reparsed.tool_calls) delivered.push(call.name, call.arguments);
+  if (client === "open_ai_responses") {
+    const output = get(body, "output");
+    const namespaces: Array<string | undefined> = [];
+    if (isArray(output)) {
+      for (const entry of output) {
+        if (isObject(entry) && asStr(get(entry, "type")) === "function_call") {
+          namespaces.push(asStr(get(entry, "namespace")));
+        }
+      }
+    }
+    if (namespaces.length !== reparsed.tool_calls.length) throw new TranslationFailure(TOOL_CALL_MISMATCH);
+    reparsed.tool_calls.forEach((call, idx) => delivered.push(callIdentity(call.name, namespaces[idx]), call.arguments));
+  } else {
+    for (const call of reparsed.tool_calls) delivered.push(call.name, call.arguments);
+  }
   if (!inspected.same(delivered)) throw new TranslationFailure(TOOL_CALL_MISMATCH);
   return utf8.encode(toJsonString(body));
 }

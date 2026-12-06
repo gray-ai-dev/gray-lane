@@ -44,6 +44,14 @@ type stackHealth struct {
 	bodyRemovedBytes atomic.Uint64
 	// pacingRefused counts relay calls refused pre-dial by per-account pacing caps (stack_pacing.go).
 	pacingRefused atomic.Uint64
+	// highRiskBetaObserved and highRiskBetaRefused count P1-280 closed high-risk anthropic-beta hits
+	// in default relay_changes: "allow" mode (Step 1 observe vs Step 2 enforce).
+	highRiskBetaObserved atomic.Uint64
+	highRiskBetaRefused  atomic.Uint64
+	// excludeBetaObserved and excludeBetaRefused count P1-280 strict relay-added/client-absent beta header
+	// hits in relay_changes: "exclude" mode (Step 1 observe preserves main's allow behaviour; Step 2 enforces 422).
+	excludeBetaObserved atomic.Uint64
+	excludeBetaRefused  atomic.Uint64
 
 	mu       sync.Mutex
 	accounts map[string]*accountHealth
@@ -184,14 +192,18 @@ type stackHealthRules struct {
 }
 
 type stackHealthCounter struct {
-	RequestUnknown   uint64 `json:"request_unknown"`
-	AttemptsExceeded uint64 `json:"attempts_exceeded"`
-	AttemptsAccepted uint64 `json:"attempts_accepted"`
-	BodyChanged      uint64 `json:"body_changed"`
-	HeadersChanged   uint64 `json:"headers_changed"`
-	BodyAddedBytes   uint64 `json:"body_added_bytes"`
-	BodyRemovedBytes uint64 `json:"body_removed_bytes"`
-	PacingRefused    uint64 `json:"pacing_refused,omitempty"`
+	RequestUnknown       uint64 `json:"request_unknown"`
+	AttemptsExceeded     uint64 `json:"attempts_exceeded"`
+	AttemptsAccepted     uint64 `json:"attempts_accepted"`
+	BodyChanged          uint64 `json:"body_changed"`
+	HeadersChanged       uint64 `json:"headers_changed"`
+	BodyAddedBytes       uint64 `json:"body_added_bytes"`
+	BodyRemovedBytes     uint64 `json:"body_removed_bytes"`
+	PacingRefused        uint64 `json:"pacing_refused,omitempty"`
+	HighRiskBetaObserved uint64 `json:"high_risk_beta_observed,omitempty"`
+	HighRiskBetaRefused  uint64 `json:"high_risk_beta_refused,omitempty"`
+	ExcludeBetaObserved  uint64 `json:"exclude_beta_observed,omitempty"`
+	ExcludeBetaRefused   uint64 `json:"exclude_beta_refused,omitempty"`
 }
 
 // relayChanges counts one accepted call and the relay's changes to it.
@@ -252,7 +264,9 @@ func (h *stackHealth) snapshot(tableIDs []string) stackHealthDocument {
 		Counters: stackHealthCounter{RequestUnknown: h.requestUnknown.Load(), AttemptsExceeded: h.attemptsExceeded.Load(),
 			AttemptsAccepted: h.attemptsAccepted.Load(), BodyChanged: h.bodyChanged.Load(), HeadersChanged: h.headersChanged.Load(),
 			BodyAddedBytes: h.bodyAddedBytes.Load(), BodyRemovedBytes: h.bodyRemovedBytes.Load(),
-			PacingRefused: h.pacingRefused.Load()}}
+			PacingRefused: h.pacingRefused.Load(), HighRiskBetaObserved: h.highRiskBetaObserved.Load(),
+			HighRiskBetaRefused: h.highRiskBetaRefused.Load(), ExcludeBetaObserved: h.excludeBetaObserved.Load(),
+			ExcludeBetaRefused: h.excludeBetaRefused.Load()}}
 	if h.digest != "" {
 		digest := h.digest
 		doc.Rules.Digest = &digest

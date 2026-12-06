@@ -398,6 +398,19 @@ export interface ContentLimits {
   readonly hops: number;
 }
 
+/** Optional virtual clock and timer seam for tests (`fetchResultUrl`, `contentSource`, `streamMedia`). */
+export interface MediaTimers {
+  now(): number;
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const SYSTEM_TIMERS: MediaTimers = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 const badGateway = (code: string) => new ApiError(502, code);
 
 /**
@@ -407,15 +420,15 @@ const badGateway = (code: string) => new ApiError(502, code);
  * body is then bounded by `streamMedia` (idle and total), whose end reaches the upstream through
  * `reader.cancel()`.
  */
-async function headersWithin(fetcher: Fetcher, request: Request, ms: number): Promise<Response> {
+async function headersWithin(fetcher: Fetcher, request: Request, ms: number, timers: MediaTimers = SYSTEM_TIMERS): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new DOMException("upstream headers timed out", "TimeoutError")), Math.max(1, ms));
+  const timer = timers.setTimeout(() => controller.abort(new DOMException("upstream headers timed out", "TimeoutError")), Math.max(1, ms));
   try {
     return await fetcher(new Request(request, { signal: controller.signal }));
   } catch {
     throw badGateway("upstream_unavailable");
   } finally {
-    clearTimeout(timer);
+    timers.clearTimeout(timer);
   }
 }
 
@@ -431,6 +444,7 @@ export async function fetchResultUrl(
   egress: EgressPolicy,
   limits: ContentLimits,
   method: "GET" | "HEAD" = "GET",
+  timers: MediaTimers = SYSTEM_TIMERS,
 ): Promise<Response> {
   let url: URL;
   try {
@@ -443,11 +457,11 @@ export async function fetchResultUrl(
     if (url.username !== "" || url.password !== "") throw badGateway("upstream_content_forbidden");
     const vetted = vetUrl(url.toString(), egress);
     if (vetted === undefined) throw badGateway("upstream_content_forbidden");
-    let response = await headersWithin(fetcher, new Request(vetted.toString(), { method: currentMethod, redirect: "manual" }), limits.headersMs);
+    let response = await headersWithin(fetcher, new Request(vetted.toString(), { method: currentMethod, redirect: "manual" }), limits.headersMs, timers);
     if (currentMethod === "HEAD" && (response.status === 403 || response.status === 405 || response.status === 501)) {
       await response.body?.cancel();
       currentMethod = "GET";
-      response = await headersWithin(fetcher, new Request(vetted.toString(), { method: "GET", redirect: "manual" }), limits.headersMs);
+      response = await headersWithin(fetcher, new Request(vetted.toString(), { method: "GET", redirect: "manual" }), limits.headersMs, timers);
     }
     if (response.status >= 200 && response.status < 300) return response;
     await response.body?.cancel();
@@ -471,6 +485,7 @@ async function mediaAnswer(
   egress: EgressPolicy,
   limits: ContentLimits,
   method: "GET" | "HEAD" = "GET",
+  timers: MediaTimers = SYSTEM_TIMERS,
 ): Promise<Response> {
   if (response.status >= 200 && response.status < 300) return response;
   await response.body?.cancel();
@@ -483,7 +498,7 @@ async function mediaAnswer(
     } catch {
       throw badGateway("upstream_content_unavailable");
     }
-    return fetchResultUrl(fetcher, next.toString(), egress, limits, method);
+    return fetchResultUrl(fetcher, next.toString(), egress, limits, method, timers);
   }
   throw badGateway("upstream_content_unavailable");
 }
@@ -546,18 +561,19 @@ export async function contentSource(
   egress: EgressPolicy,
   limits: ContentLimits,
   method: "GET" | "HEAD" = "GET",
+  timers: MediaTimers = SYSTEM_TIMERS,
 ): Promise<Response> {
   const base = jobUrl(route, [job.vendorJob, "content"]);
   if (base === undefined) throw badGateway("upstream_content_unavailable");
   const url = new URL(base);
   if (variant !== "video") url.searchParams.append("variant", variant);
   const headers = upstreamAuthHeaders(route.auth, "open_ai_videos", route.credential, new Headers());
-  let response = await headersWithin(fetcher, new Request(url.toString(), { method, headers, redirect: "manual" }), limits.headersMs);
+  let response = await headersWithin(fetcher, new Request(url.toString(), { method, headers, redirect: "manual" }), limits.headersMs, timers);
   if (method === "HEAD" && (response.status === 405 || response.status === 501)) {
     await response.body?.cancel();
-    response = await headersWithin(fetcher, new Request(url.toString(), { method: "GET", headers, redirect: "manual" }), limits.headersMs);
+    response = await headersWithin(fetcher, new Request(url.toString(), { method: "GET", headers, redirect: "manual" }), limits.headersMs, timers);
   }
-  return mediaAnswer(fetcher, response, url.toString(), egress, limits, method);
+  return mediaAnswer(fetcher, response, url.toString(), egress, limits, method, timers);
 }
 
 /** Safe raster image and video MIME types allowed through `mediaType` (`GW-17`; excludes `image/svg+xml`). */
@@ -597,6 +613,8 @@ export interface StreamMediaHooks {
    * stopped pulling (a full queue). Its abort ends the transfer as `cancelled`.
    */
   readonly signal?: AbortSignal;
+  /** Optional virtual clock and timer seam for tests. */
+  readonly timers?: MediaTimers;
 }
 
 /**
@@ -634,22 +652,23 @@ export function streamMedia(upstream: Response, limits: ContentLimits, hooks: St
     hooks.ended?.("complete");
     return new Response(null, { status: 200, headers });
   }
+  const timers = hooks.timers ?? SYSTEM_TIMERS;
   const reader = source.getReader();
-  const deadline = Date.now() + limits.totalMs;
+  const deadline = timers.now() + limits.totalMs;
   const signal = hooks.signal;
   let received = 0;
   let over = false;
   let downstream: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let totalTimer: ReturnType<typeof setTimeout> | undefined;
-  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  let totalTimer: unknown;
+  let stallTimer: unknown;
   const interrupted = (): Error => new Error("video content interrupted");
   // Ends the transfer once, however it ends: the timers and the signal's listener go, the upstream body is
   // cancelled, and the customer's stream is closed or errored, which drops any chunk still queued.
   const finish = (how: "complete" | "cut" | "cancelled", error?: unknown): Promise<void> => {
     if (over) return Promise.resolve();
     over = true;
-    if (totalTimer !== undefined) clearTimeout(totalTimer);
-    if (stallTimer !== undefined) clearTimeout(stallTimer);
+    if (totalTimer !== undefined) timers.clearTimeout(totalTimer);
+    if (stallTimer !== undefined) timers.clearTimeout(stallTimer);
     signal?.removeEventListener("abort", leave);
     try {
       if (how === "complete") downstream?.close();
@@ -668,16 +687,16 @@ export function streamMedia(upstream: Response, limits: ContentLimits, hooks: St
       downstream = controller;
       if (signal?.aborted === true) return leave();
       signal?.addEventListener("abort", leave, { once: true });
-      totalTimer = setTimeout(cut, Math.max(1, limits.totalMs));
+      totalTimer = timers.setTimeout(cut, Math.max(1, limits.totalMs));
     },
     async pull() {
-      if (stallTimer !== undefined) clearTimeout(stallTimer);
+      if (stallTimer !== undefined) timers.clearTimeout(stallTimer);
       if (over) return;
-      const wait = Math.min(limits.idleMs, deadline - Date.now());
+      const wait = Math.min(limits.idleMs, deadline - timers.now());
       if (wait <= 0) return finish("cut");
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timer: unknown;
       const timeout = new Promise<"timeout">((resolve) => {
-        timer = setTimeout(() => resolve("timeout"), Math.max(1, wait));
+        timer = timers.setTimeout(() => resolve("timeout"), Math.max(1, wait));
       });
       try {
         const next = await Promise.race([reader.read(), timeout]);
@@ -690,11 +709,11 @@ export function streamMedia(upstream: Response, limits: ContentLimits, hooks: St
         hooks.tap?.(next.value);
         downstream?.enqueue(next.value);
         // Until the customer asks for the next chunk, the idle bound runs on this timer.
-        stallTimer = setTimeout(cut, Math.max(1, Math.min(limits.idleMs, deadline - Date.now())));
+        stallTimer = timers.setTimeout(cut, Math.max(1, Math.min(limits.idleMs, deadline - timers.now())));
       } catch {
         await finish("cut");
       } finally {
-        if (timer !== undefined) clearTimeout(timer);
+        if (timer !== undefined) timers.clearTimeout(timer);
       }
     },
     cancel(reason) {

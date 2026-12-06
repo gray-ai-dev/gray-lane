@@ -14,7 +14,7 @@ export const PACKAGE = "@gray/endpoint";
 
 export * from "./types.ts";
 export { rootName, shardIndex, shardName, shardRegion } from "./naming.ts";
-export { circuitSettings, endpointSettings, feedLimits, headroom, inDoubtMs, rankingConfigOf, type EndpointSettings } from "./settings.ts";
+export { circuitSettings, endpointSettings, feedLimits, fnv1a32, headroom, inDoubtMs, rankingConfigOf, startupAlarmDelayMs, type EndpointSettings } from "./settings.ts";
 export { validMeasure, type OutcomeMeasure } from "./measure.ts";
 
 // The Durable Objects' cores, the circuit and the ranking feed: their values come from
@@ -38,12 +38,13 @@ export type {
   ModeFailing,
   ProbeLease,
 } from "./circuit.ts";
-export type { RankingFeed, RankingFeedLimits, RankingPush, RankingPushAck } from "./ranking-feed.ts";
-export type { RankingCollectorCore, RankingCollectorSettings, RankingCollectorStore } from "./ranking-collector.ts";
+export type { FeedMutation, PersistedFeedKey, PersistedFeedMeta, PersistedFeedRecord, RankingFeed, RankingFeedLimits, RankingPush, RankingPushAck } from "./ranking-feed.ts";
+export type { RankingCollectorCore, RankingCollectorSettings, RankingCollectorSnapshot, RankingCollectorStore, RankingCollectorWrite } from "./ranking-collector.ts";
 export type { EndpointRootCore, Behind, CircuitTrip, LeaseRow, Orphaned, ProbeClaimKey, RootDurable, RootHealth, RootState, RootStore, StartedOver } from "./root.ts";
+export type { DeclineRestHealth, DeclineSlotHealth } from "./decline-rest.ts";
 export type { OpsObservation } from "./ops-health.ts";
 export type { RetryBudgets, SecondOpinionGates, GateLease, GateRow } from "./retry.ts";
-export type { EndpointShardCore, InDoubtPool, RootPort, ShardDurable, ShardState, ShardStore, Wait } from "./shard.ts";
+export type { EndpointShardCore, InDoubtPool, RootPort, ShardDurable, ShardOptions, ShardState, ShardStore, Wait } from "./shard.ts";
 
 export { Breaker, Gates, type GateState } from "./gates.ts";
 export { AccountBlockGates, mergeAccountBlockViews, type AccountBlockRow, type BlockLease, type BlockPass, type Pattern } from "./account-blocks.ts";

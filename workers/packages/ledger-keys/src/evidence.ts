@@ -35,8 +35,12 @@ export type EvidenceServiceTier = (typeof EVIDENCE_SERVICE_TIERS)[number];
 /** Per-call billable hosted tool names that may appear in evidence usage and prices. */
 export const EVIDENCE_HOSTED_TOOLS = ["web_search", "google_search", "code_execution", "file_search"] as const;
 export type EvidenceHostedTool = (typeof EVIDENCE_HOSTED_TOOLS)[number];
+/** Default hold/billing ceiling for unbounded hosted tools (matches `@gray/protocol` `DEFAULT_UNBOUNDED_TOOL_USES`). */
+export const DEFAULT_UNBOUNDED_TOOL_USES = 20n;
 export type HostedToolCounts = Readonly<Partial<Record<EvidenceHostedTool, bigint>>>;
 export type HostedToolPrices = Readonly<Partial<Record<EvidenceHostedTool, bigint>>>;
+/** Effective per-tool `max_uses` limits from the client request (`null` = unbounded default 20). */
+export type HostedToolMaxUses = Readonly<Partial<Record<EvidenceHostedTool, bigint | null>>>;
 
 /** Why the ledger refuses: its Error::Transition, Error::Amount or Error::Conflict. */
 export type RefusalKind = "transition" | "amount" | "conflict";
@@ -169,6 +173,8 @@ export interface FinalizationEvidence {
   readonly long_context?: boolean;
   /** Per-call customer prices for billable hosted tools (micro-USD per call); absent when unset. */
   readonly customer_tool_prices?: HostedToolPrices;
+  /** Effective per-tool `max_uses` limits (`null` = unbounded default 20); absent when unset. */
+  readonly tool_call_max_uses?: HostedToolMaxUses;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -210,6 +216,25 @@ function readToolMap(o: JsonObject, key: string): HostedToolCounts | undefined {
   for (const k of Object.keys(m)) {
     if (!(EVIDENCE_HOSTED_TOOLS as readonly string[]).includes(k)) bad(`unknown field ${k} in ${key}`);
     out[k as EvidenceHostedTool] = u64(m[k]!, `${key}.${k}`);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function readToolMaxUses(o: JsonObject, key: string): HostedToolMaxUses | undefined {
+  const v = get(o, key);
+  if (v === undefined || v === null) return undefined;
+  const m = struct(v, key);
+  const out: Partial<Record<EvidenceHostedTool, bigint | null>> = {};
+  for (const k of Object.keys(m)) {
+    if (!(EVIDENCE_HOSTED_TOOLS as readonly string[]).includes(k)) bad(`unknown field ${k} in ${key}`);
+    const val = m[k];
+    if (val === null) {
+      out[k as EvidenceHostedTool] = null;
+    } else {
+      const n = u64(val!, `${key}.${k}`);
+      if (n === 0n) bad(`${key}.${k} must be at least 1`);
+      out[k as EvidenceHostedTool] = n;
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -283,6 +308,7 @@ export function parseEvidence(text: string): FinalizationEvidence | null {
     const serviceTier = readServiceTier(o, "service_tier");
     const longContext = readOptionalBool(o, "long_context");
     const customerToolPrices = readToolMap(o, "customer_tool_prices");
+    const toolCallMaxUses = readToolMaxUses(o, "tool_call_max_uses");
     return {
       model: str(required(o, "model"), "model"),
       protocol: str(required(o, "protocol"), "protocol"),
@@ -307,6 +333,7 @@ export function parseEvidence(text: string): FinalizationEvidence | null {
       ...(serviceTier === null ? {} : { service_tier: serviceTier }),
       ...(longContext ? { long_context: true } : {}),
       ...(customerToolPrices === undefined ? {} : { customer_tool_prices: customerToolPrices }),
+      ...(toolCallMaxUses === undefined ? {} : { tool_call_max_uses: toolCallMaxUses }),
     };
   } catch (err) {
     if (err instanceof NotEvidence || err instanceof JsonError) return null;
@@ -334,6 +361,18 @@ function toolMapJson(m: HostedToolCounts | HostedToolPrices | undefined, skipZer
     const v = m[k];
     if (v === undefined || (skipZero && v === 0n)) continue;
     members.push([k, toJsonString(v)]);
+  }
+  return members.length === 0 ? undefined : structJson(members);
+}
+
+function toolMaxUsesJson(m: HostedToolMaxUses | undefined): string | undefined {
+  if (m === undefined) return undefined;
+  const members: (readonly [string, string | undefined])[] = [];
+  for (const k of EVIDENCE_HOSTED_TOOLS) {
+    if (!Object.hasOwn(m, k)) continue;
+    const v = m[k];
+    if (v === undefined) continue;
+    members.push([k, v === null ? "null" : toJsonString(v)]);
   }
   return members.length === 0 ? undefined : structJson(members);
 }
@@ -392,6 +431,7 @@ export function storedEvidence(e: FinalizationEvidence): string {
     ["service_tier", e.service_tier == null ? undefined : toJsonString(e.service_tier)],
     ["long_context", e.long_context === true ? "true" : undefined],
     ["customer_tool_prices", toolMapJson(e.customer_tool_prices, false)],
+    ["tool_call_max_uses", toolMaxUsesJson(e.tool_call_max_uses)],
   ]);
 }
 
@@ -880,6 +920,18 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint): bigint | null
     if (native instanceof Refusal) throw native;
     if (native !== undefined && !sameCounters(native, withoutMedia(e.usage))) refuse("transition");
   }
+  if (e.tool_call_max_uses !== undefined) {
+    for (const k of EVIDENCE_HOSTED_TOOLS) {
+      if (!Object.hasOwn(e.tool_call_max_uses, k)) continue;
+      const cap = e.tool_call_max_uses[k];
+      if (cap === null) {
+        if ((e.usage.tool_calls?.[k] ?? 0n) === 0n) refuse("transition");
+      } else if (typeof cap === "bigint") {
+        if (cap === 0n) refuse("transition");
+        if (cap > I64_MAX) refuse("amount");
+      }
+    }
+  }
   if (e.usage.tool_calls !== undefined) {
     for (const k of EVIDENCE_HOSTED_TOOLS) {
       const count = e.usage.tool_calls[k];
@@ -894,7 +946,23 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint): bigint | null
       if (rawCount === undefined) {
         rawCount = asU64(get(get(raw, "hosted_tool_calls"), k));
       }
-      if (rawCount !== count) refuse("transition");
+      // Billed count must equal rawCount, except when `tool_call_max_uses[k]` is explicitly `null`
+      // (emitted only when an unbounded hosted tool exceeded `DEFAULT_UNBOUNDED_TOOL_USES` and was
+      // capped to exactly `DEFAULT_UNBOUNDED_TOOL_USES`). Absent `tool_call_max_uses` (all uncapped
+      // tools, explicit `max_uses`, and legacy evidence) or explicit numeric limits never permit
+      // silent capping to 20.
+      const declaredMax = e.tool_call_max_uses !== undefined && Object.hasOwn(e.tool_call_max_uses, k) ? e.tool_call_max_uses[k] : undefined;
+      let validCount = false;
+      if (rawCount !== undefined) {
+        if (declaredMax === null) {
+          validCount = rawCount > DEFAULT_UNBOUNDED_TOOL_USES && count === DEFAULT_UNBOUNDED_TOOL_USES;
+        } else if (typeof declaredMax === "bigint") {
+          validCount = count === rawCount && count <= declaredMax;
+        } else {
+          validCount = count === rawCount;
+        }
+      }
+      if (!validCount) refuse("transition");
     }
   }
   for (const k of COUNTERS) if (e.usage[k] > I64_MAX) refuse("amount");

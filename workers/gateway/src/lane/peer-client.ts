@@ -1,9 +1,10 @@
 import { bytesToLowerHex, jcsBytes, peerCommitment, sha256BareHex, type PeerFailedCode } from "@gray/attest";
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { get, isObject, parseSerde, parseStrict, toJsonString, type Json } from "@gray/json";
 import type { PeerReleaseList, QuoteVerifier } from "@gray/lane-verify";
 import { verifyPeerAttestation } from "@gray/lane-verify/peer";
 import {
+  EGRESS_PEER_UNSENT_CODES,
   parsePeerAttemptsAnswer,
   parsePeerDebugAnswer,
   parsePeerDebugRefusal,
@@ -174,7 +175,7 @@ export function peerTimingOf(cfg: GatewayConfig): PeerTiming {
 }
 
 /** The egress codes of a dial that sent nothing (README "Peer mode"): the next origin or route may go. */
-const UNSENT_CODES = new Set(["peer_unpinned", "peer_connect_failed", "peer_tls_failed", "peer_pin_mismatch", "peer_timeout", "peer_session_missing", "peer_session_refused"]);
+const UNSENT_CODES: ReadonlySet<string> = new Set(EGRESS_PEER_UNSENT_CODES);
 
 /**
  * The stack VM's refusal of an envelope for a keyset it does not hold (check 3): its workerd restarted within the boot

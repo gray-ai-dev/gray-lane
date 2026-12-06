@@ -28,6 +28,8 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
     ] as const
   ).map((code) => [code, "no_verified_route"] as const),
   ["region_unavailable", "region_unavailable"],
+  // Route-level `accepted_clients` allowlists excluded the caller's client (`client_not_accepted`, redacted to `route_ineligible` on lane records).
+  ...(["client_not_accepted", "route_ineligible"] as const).map((code) => [code, "routing_excluded"] as const),
   ...(
     [
       "request_body_limit",
@@ -44,6 +46,7 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "missing_api_key",
       "malformed_authorization_header",
       "api_key_disabled",
+      "card_keys_frozen",
       "api_key_revoked",
       "api_key_expired",
       "api_key_owner_viewer",
@@ -109,6 +112,9 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "provider_spec_conflict",
       "provider_request_invalid",
       "provider_probe_price_required",
+      "provider_traffic_breakdown_retired",
+      "provider_traffic_attempts_retired",
+      "provider_traffic_aggregate_retired",
       "lane_relay_not_probed",
     ] as const
   ).map((code) => [code, "invalid_request"] as const),
@@ -144,6 +150,9 @@ const MEDIA_AND_SETUP: ReadonlyMap<string, ErrorCategory> = new Map<string, Erro
       "provider_spec_conflict",
       "provider_request_invalid",
       "provider_probe_price_required",
+      "provider_traffic_breakdown_retired",
+      "provider_traffic_attempts_retired",
+      "provider_traffic_aggregate_retired",
       "lane_relay_not_probed",
     ] as const
   ).map((code) => [code, "invalid_request"] as const),

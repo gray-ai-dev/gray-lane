@@ -3,6 +3,7 @@ import { get, isObject, type Json } from "@gray/json";
 import type { CollateralCa, CollateralDto } from "@gray/lane-wire";
 import { collateralQuoteVerifier, collateralWithChain, quoteCollateralKey, type Collateral } from "@gray/lane-verify/dcap-offline";
 import { bootReportNonce, type BootAttestationRecord } from "./receipt-seal.ts";
+import { SingleFlight } from "./single-flight.ts";
 import { decodeDstackV1Attestation } from "./v1-attestation.ts";
 
 /**
@@ -47,7 +48,7 @@ export class BootAttestation {
   #collateral: BootCollateral | null = null;
   #collateralFailures = 0;
   #collateralNextAt = 0;
-  #running: Promise<BootAttestationRecord> | null = null;
+  readonly #running = new SingleFlight<BootAttestationRecord>();
 
   constructor(options: BootAttestationOptions) {
     this.#options = options;
@@ -56,10 +57,7 @@ export class BootAttestation {
 
   /** The boot's record as it stands now. Concurrent calls share one attempt. */
   record(): Promise<BootAttestationRecord> {
-    this.#running ??= this.#make().finally(() => {
-      this.#running = null;
-    });
-    return this.#running;
+    return this.#running.run(() => this.#make());
   }
 
   async #make(): Promise<BootAttestationRecord> {

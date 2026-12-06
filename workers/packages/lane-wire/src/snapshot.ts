@@ -741,6 +741,21 @@ function snapshotOfValue(value: unknown): Snapshot {
   for (const key of CONTENT_ARRAYS) {
     if (!Array.isArray(snapshot[key])) throw new BridgeWireError("invalid_document", `snapshot.${key}`, `a snapshot carries ${key} as an array`);
   }
+  if (
+    snapshot.frozenWorkspaces !== undefined &&
+    (!Array.isArray(snapshot.frozenWorkspaces) || snapshot.frozenWorkspaces.some((w) => typeof w !== "string"))
+  ) {
+    throw new BridgeWireError("invalid_document", "snapshot.frozenWorkspaces", "a snapshot carries frozenWorkspaces as an array of strings");
+  }
+  if (snapshot.preferencesLoaded !== undefined && snapshot.preferencesLoaded !== true) {
+    throw new BridgeWireError(
+      "invalid_document",
+      "snapshot.preferencesLoaded",
+      snapshot.preferencesLoaded === false
+        ? "snapshot has preferencesLoaded=false: refusing partial snapshot"
+        : "snapshot.preferencesLoaded must be a boolean",
+    );
+  }
   return numbersOfJson(snapshot, "snapshot") as Snapshot;
 }
 

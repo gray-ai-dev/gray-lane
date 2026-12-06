@@ -1,8 +1,8 @@
 /**
  * The repair of a forwarded Responses stream's argument text (crates/gray-gateway/src/inference.rs
  * `RepairSites`, `ArgumentSite`, `ToolGate::repair_fragments`; bf29a2c1, c41621be). A relay may send
- * a call's argument deltas short of its done item: yylx's gpt-6.1-sol sent only the end of each
- * call's arguments as deltas on 10 of 18 streams (2026-10-17). Clients that run the call read the
+ * a call's argument deltas short of its done item, emitting only the trailing tail of each call's
+ * arguments as deltas. Clients that run the call read the
  * done item (Codex, the AI SDK); clients that build it from the deltas would build no call at all.
  * The gate inspects the complete call; a stream held to its end (enforce mode, a declared tool) then
  * gets the done item's own text in place of the deltas, so every client reads the call the gate

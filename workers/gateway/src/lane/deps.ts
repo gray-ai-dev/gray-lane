@@ -1,5 +1,5 @@
 import { lowerHexBytes } from "@gray/attest";
-import type { DeployEnv, GatewayConfig, LocationHint } from "@gray/config";
+import type { DeployEnv, GatewayConfig, LocationHint } from "@gray/config/gateway";
 import type { ShardCountTable } from "@gray/account";
 import { checkOfficialUpstream, OPENAI_COMPATIBLE_VENDORS, type OfficialVendor } from "@gray/lane";
 import type { EntryReplica } from "@gray/request-index";
@@ -309,6 +309,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     credentials: gatedUpstreamAuth(state.state.credentials, state.state.kmsLease),
     schedulers: state.state.scheduler,
     policies: state.state.policySource,
+    policyAdmission: state.state.policyAdmission,
     timing: state.state.timing,
     stackConfig: state.state.stackConfig,
     // Which endpoint issued a Responses reply, shared with the other lane VMs that admit requests (the entry's replicas).

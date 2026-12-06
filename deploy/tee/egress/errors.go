@@ -28,17 +28,18 @@ const (
 	// The relay-stack codes (S16 for relay calls, S15 for the control API). stack_rewrite_refused is the
 	// only response that names anything from the request: the JSON pointer of the first difference S18
 	// did not allow, never a value.
-	errStackRequestUnknown    = "stack_request_unknown"
-	errStackCredentialUnknown = "stack_credential_unknown"
-	errStackAttemptsExceeded  = "stack_attempts_exceeded"
-	errStackRewriteRefused    = "stack_rewrite_refused"
-	errStackRouteRefused      = "stack_route_refused"
-	errStackHeaderRefused     = "stack_header_refused"
-	errStackControlInvalid    = "stack_control_invalid"
-	errStackRequestExists     = "stack_request_exists"
-	errStackRequestsFull      = "stack_requests_full"
-	errStackFeedBusy          = "stack_feed_busy"
-	errStackAccountsStale     = "stack_accounts_stale"
+	errStackRequestUnknown      = "stack_request_unknown"
+	errStackCredentialUnknown   = "stack_credential_unknown"
+	errStackAttemptsExceeded    = "stack_attempts_exceeded"
+	errStackRewriteRefused      = "stack_rewrite_refused"
+	errStackRouteRefused        = "stack_route_refused"
+	errStackHeaderRefused       = "stack_header_refused"
+	errStackHighRiskBetaRefused = "stack_high_risk_beta_refused"
+	errStackControlInvalid      = "stack_control_invalid"
+	errStackRequestExists       = "stack_request_exists"
+	errStackRequestsFull        = "stack_requests_full"
+	errStackFeedBusy            = "stack_feed_busy"
+	errStackAccountsStale       = "stack_accounts_stale"
 	// P2e-2 (persist first, stack_persist.go): an acknowledgement of a token family egress no longer holds as pending
 	// and has not installed (a newer one replaced it, or a push dropped it).
 	errStackOpsAckStale = "stack_ops_ack_stale"
@@ -86,6 +87,13 @@ const (
 	errRouteControlInvalid = "route_control_invalid"
 	errRoutesStale         = "routes_stale"
 
+	// errLoginPlaceholderNotWholeValue is the sign-in proxy's 422 refusal when a login placeholder does not
+	// occupy an entire JSON string value, form value, or decoded query parameter value (for example, in a key,
+	// host, path, or concatenated with a prefix or suffix). Distinct from errLoginPlaceholderRefused (unknown
+	// placeholder, missing TOTP secret, or unsupported media type).
+	errLoginPlaceholderNotWholeValue    = "login_placeholder_not_whole_value"
+	loginPlaceholderNotWholeValueDetail = "a placeholder must be the entire JSON string, form value, or decoded query parameter value, not part of a key, host, path, or concatenated string"
+
 	// These two are log-only: the response headers are already on the wire when
 	// they occur, so the status stays the upstream status and only the fixed log
 	// code records that the stream ended early.
@@ -95,13 +103,15 @@ const (
 
 // errorBody is the complete JSON body of every locally generated error. Stage
 // is present only for egress_proxy_failed, Path only for stack_rewrite_refused,
-// Header (a name, never a value) only for stack_header_refused.
+// Header (a name, never a value) only for stack_header_refused or
+// login_header_refused, and Detail (fixed words of egress's own, never request
+// bytes) for stack_hello_refused and login_placeholder_not_whole_value.
 type errorBody struct {
 	Error  string `json:"error"`
 	Stage  string `json:"stage,omitempty"`
 	Path   string `json:"path,omitempty"`
 	Header string `json:"header,omitempty"`
-	// Detail is stack_hello_refused's: what egress cannot repeat of a tunnel's ClientHello, in words of its own.
+	// Detail is fixed guidance of egress's own (stack_hello_refused, login_placeholder_not_whole_value).
 	Detail string `json:"detail,omitempty"`
 }
 
@@ -141,7 +151,7 @@ func refusalStatus(code string) int {
 		return http.StatusForbidden
 	case errStackAttemptsExceeded, errStackAccountCooling:
 		return http.StatusTooManyRequests
-	case errStackRewriteRefused, errStackRouteRefused, errStackHeaderRefused, errStackIdentityMismatch, errStackHelloRefused:
+	case errStackRewriteRefused, errStackRouteRefused, errStackHeaderRefused, errStackHighRiskBetaRefused, errStackIdentityMismatch, errStackHelloRefused:
 		return http.StatusUnprocessableEntity
 	case errStackRequestExists, errStackFeedBusy, errStackAccountsStale, errStackCoolingStale, errPeerPinsStale, errStackOpsAckStale,
 		errRoutesStale:
@@ -161,6 +171,12 @@ func refusalStatus(code string) int {
 // name and nothing else from the request.
 func writeHeaderRefusal(w http.ResponseWriter, code, name string) {
 	writeError(w, http.StatusUnprocessableEntity, errorBody{Error: code, Header: name})
+}
+
+// writeBetaRefusal is P1-280's 422 (stack_high_risk_beta_refused): the refused header name and an actionable
+// detail naming only the closed high-risk beta rule ID and category (never raw user or relay header values).
+func writeBetaRefusal(w http.ResponseWriter, name, detail string) {
+	writeError(w, http.StatusUnprocessableEntity, errorBody{Error: errStackHighRiskBetaRefused, Header: name, Detail: detail})
 }
 
 // coolingRefusalBody is S40's 429: whose cooling refused the call, and until when (null for a hold).

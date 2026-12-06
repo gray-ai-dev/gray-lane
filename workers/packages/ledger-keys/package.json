@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./credit-usage-spec": "./src/generated/credit-usage-spec.ts"
+    "./credit-usage-spec": "./src/generated/credit-usage-spec.ts",
+    "./round-states": "./src/round-states.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

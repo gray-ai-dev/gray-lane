@@ -92,6 +92,7 @@ export async function acquire(run: DispatchEnvRun, route: Route, requestKey: str
     ...(options.awaitLease === true ? { awaitLease: true } : {}),
     restKey,
     stream: run.facts.stream === true,
+    ...(route.record.acceptedClients !== undefined && route.record.acceptedClients.length > 0 ? { clientAdmitted: true } : {}),
     // The request's snapshot: a shard holding no permits checks a view it would refuse on when this is newer than its last check.
     ...(run.routing.snapshot === null ? {} : { snapshotVersion: run.routing.snapshot.version }),
     // The rests an answer at this isolate ended there, which the shard may not have heard of yet: the request is not

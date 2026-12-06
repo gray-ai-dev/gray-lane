@@ -32,6 +32,7 @@ import { SERVICE_REGIONS } from "@gray/snapshot";
 import { z } from "zod";
 import { BridgeWireError } from "./error.ts";
 import { MAX_SAFE_INTEGER, asBigint, asNumber, intSchema, uintSchema } from "./ints.ts";
+import { ROUTE_ATTEMPT_CODES, canonicalRouteAttemptCode } from "./not-dialed.ts";
 import { RANKING_EPOCH_PATTERN } from "./snapshot.ts";
 import { fitStackTrace, stackTraceDtoOf, stackTraceOf, stackTraceSchema, type StackTraceDto } from "./stack-trace.ts";
 
@@ -169,9 +170,16 @@ const laneRouteAttemptSchema = z
       .max(ATTEMPT_ESTIMATE_MAX_TPS)
       .refine((v) => Math.round(v * 10) / 10 === v, "a rate to one decimal")
       .optional(),
+    /** Canonical closed-list attempt code (`ROUTE_ATTEMPT_CODES`), never free text. */
+    code: z.enum(ROUTE_ATTEMPT_CODES).optional(),
+    /** Optional relay-local 4xx HTTP status (`400..499`) when `code === "relay_error_status"` (N4). */
+    relayStatus: z.bigint().min(400n).max(499n).optional(),
+    /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
+    clientAdmitted: z.literal(true).optional(),
   })
   .strict()
-  .refine((a) => (a.estimatedTtftP50Ms === undefined && a.estimatedOutputTps === undefined) || (a.streamed === false && TEXT_PROTOCOLS.has(a.protocol)), "an estimate is a buffered text attempt's");
+  .refine((a) => (a.estimatedTtftP50Ms === undefined && a.estimatedOutputTps === undefined) || (a.streamed === false && TEXT_PROTOCOLS.has(a.protocol)), "an estimate is a buffered text attempt's")
+  .refine((a) => a.relayStatus === undefined || a.code === "relay_error_status", "relayStatus requires code relay_error_status");
 type LaneRouteAttemptDto = z.infer<typeof laneRouteAttemptSchema>;
 
 const routeAttemptsSchema = z.array(laneRouteAttemptSchema).max(MAX_ROW_ATTEMPTS);
@@ -196,6 +204,11 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       if (typeof count === "number") measures[key] = BigInt(count);
     }
     const images = deliveredImagesOf(a);
+    const code = canonicalRouteAttemptCode(a.code);
+    const relayStatus =
+      code === "relay_error_status" && typeof a.relayStatus === "number" && Number.isInteger(a.relayStatus) && a.relayStatus >= 400 && a.relayStatus <= 499
+        ? BigInt(a.relayStatus)
+        : undefined;
     return {
       endpointId: a.endpointId,
       model: a.model,
@@ -209,6 +222,9 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       ...(images === undefined ? {} : { deliveredImages: BigInt(images) }),
       // r29: a buffered text attempt's recorded estimates, each when it is one (@gray/request-index `attemptEstimatesOf`).
       ...estimatesDtoOf(attemptEstimatesOf(a.protocol, typeof measures.streamed === "boolean" ? measures.streamed : undefined, a)),
+      ...(code === undefined ? {} : { code }),
+      ...(relayStatus === undefined ? {} : { relayStatus }),
+      ...(a.clientAdmitted === true ? { clientAdmitted: true as const } : {}),
     };
   });
   const parsed = routeAttemptsSchema.safeParse(projected);
@@ -417,6 +433,7 @@ function routeAttemptOf(dto: LaneRouteAttemptDto): RouteAttempt {
   }
   if (dto.deliveredImages !== undefined) out.deliveredImages = asNumber(dto.deliveredImages, "deliveredImages");
   if (dto.estimatedTtftP50Ms !== undefined) out.estimatedTtftP50Ms = asNumber(dto.estimatedTtftP50Ms, "estimatedTtftP50Ms");
+  if (dto.relayStatus !== undefined) out.relayStatus = asNumber(dto.relayStatus, "relayStatus");
   return out as unknown as RouteAttempt;
 }
 

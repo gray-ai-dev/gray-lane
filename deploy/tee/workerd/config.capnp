@@ -142,6 +142,6 @@ __VAULT_DISK_BINDINGS__          # Provenance from the build (§4.1 of the ACI s
         )
       ),
       service = "lane"
-    )__STACK_SOCKETS__
+    )__LIVENESS_SOCKETS__ __STACK_SOCKETS__
 __KMS_LEASE_SOCKETS__  ]
 );

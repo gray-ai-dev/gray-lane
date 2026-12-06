@@ -1,17 +1,36 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { partitionAcceptedClients } from "@gray/client-apps";
 import type { Protocol } from "@gray/protocol";
 import { parsePlain, utf8Length } from "@gray/json";
 import { DEFAULT_ROUTING_POLICY, referencePricesOf, routingPolicyOfText, type ReferencePrice, type ReferencePriceValues, type RoutingPolicy } from "@gray/routing";
 // The subpath, not the package: the gateway bundles this package, and @gray/control's other modules bring zod.
 import { binds, kept, recordFromRow, type CodingAgentRecord, type CodingAgentRow, type OpencodeThinking } from "@gray/control/coding-agent";
 import { streamsMedia } from "@gray/control";
+import type { StackRouteAcceptedClientsEntry } from "./accepted-clients.ts";
+import {
+  evaluateStackCorrelationGuard,
+  nextRestrictedRouteLapses,
+  nextStackCheckReadinessStaleState,
+  nextStackCorrelationState,
+  routeAvailabilityDownDetails,
+  STACK_CHECK_READINESS_MAX_AGE_MS,
+  type RestrictedRouteLapseState,
+  type RouteAvailabilityDecision,
+  type RouteAvailabilitySummary,
+  type StackCheckReadinessStaleState,
+  type StackCheckReadinessStaleTransition,
+  type StackCorrelationCandidate,
+  type StackCorrelationTransition,
+  type StackMassUnavailableIncident,
+  type StackMassUnavailableState,
+} from "./availability.ts";
 import { both, capabilityWords, CLAIM_WORDS, fromClaims, mappingCapabilities, NO_CAPABILITIES, type Capabilities } from "./capabilities.ts";
 import { endpointRow, parseVerification, providerRef, registeredRefs, supplierRef, type EndpointConfig, type ModelMapping, type ProviderEndpoint, type VerificationRecord } from "./control.ts";
 import { parseSignedProbeReport, probeEvidence, type ModeCapabilities, type ProbeEvidence } from "./evidence.ts";
 import { routeExpires } from "./expiry.ts";
 import { modelFacts, modelLimits, noLimits, parseModelRecord, type ModelFacts, type SnapshotModelFacts, type SnapshotModelLimits, type StoredModelRecord } from "./facts.ts";
-import { isRole, keyExpiry, keyRefusal, type SnapshotKey } from "./keys.ts";
+import { effectiveKeyState, isRole, keyExpiry, keyRefusal, type SnapshotKey } from "./keys.ts";
 import type { SnapshotModelCheckKey } from "./model-check-keys.ts";
 import {
   billingUnit,
@@ -20,6 +39,7 @@ import {
   LATEST_END_DATE,
   mergeLimits,
   meterShown,
+  offerKey,
   parseOfferVersion,
   quotaKey,
   recordBindingHolds,
@@ -169,6 +189,23 @@ export interface SnapshotRoute {
    * anonymous, as every relay is), and always on a lane relay's route.
    */
   readonly tag?: RouteTag;
+  /**
+   * True when live availability (`route_performance_hours` failure rule or a failed stack daily check)
+   * currently marks the route down. Excluded from customer traffic, `/v1/models`, and serving catalog
+   * rows until the next success; kept in `routes` so relay discovery stays intact and pinned model checks
+   * can still probe recovery.
+   */
+  readonly availabilityDown?: true;
+  /**
+   * True for a confidential stack route whose current binding holds a passing daily model check
+   * (`control_verifications`), so the catalog reports `verification.status: "passed"` instead of `"not_checked"`.
+   */
+  readonly stackVerified?: true;
+  /**
+   * Confirmed `@gray/client-apps` application ids admitted on this route (`lane_stack_routes.accepted_clients`).
+   * Absent means all clients are admitted.
+   */
+  readonly acceptedClients?: readonly string[];
 }
 
 /** One capacity key with its agreed concurrency; `enabled` while a current pass covers its mapping (inference.rs refresh: CapacityState). */
@@ -184,6 +221,8 @@ export interface SnapshotCapacity {
    * endpoint root holds that began no later. Absent in a snapshot older than the field: none known.
    */
   readonly restChecks?: RouteRestChecks;
+  /** True when the route declares non-empty `accepted_clients` so `EndpointRootDO` exempts it from decline-rest. */
+  readonly declineRestExempt?: true;
 }
 
 /**
@@ -219,6 +258,19 @@ export interface SnapshotContent {
   readonly authRevision: number;
   /** Every key, by token hash. */
   readonly keys: readonly SnapshotKey[];
+  /**
+   * Workspaces whose API keys are frozen (`workspace_card_controls.keys_frozen_at IS NOT NULL`, P1-091),
+   * sorted by workspace id. Kept at the snapshot level rather than on `SnapshotKey` so older strict
+   * key-record readers stay compatible.
+   *
+   * Two-step rollout:
+   * - Step 1 (current): gateway and lane readers accept `frozenWorkspaces` and return 403 `card_keys_frozen`
+   *   when present; `buildSnapshot` does NOT emit `frozenWorkspaces` yet and folds workspace freeze into
+   *   `SnapshotKey.disabled` via `effectiveKeyState(...)` (401 `api_key_disabled` with neutral copy).
+   * - Step 2 (after gateways roll out): emit sorted `frozenWorkspaces` from `buildSnapshot` so gateways
+   *   distinguish `403 card_keys_frozen` from user-disabled `401 api_key_disabled`.
+   */
+  readonly frozenWorkspaces?: readonly string[];
   readonly routes: readonly SnapshotRoute[];
   /**
    * The routes that serve streamed requests only (`RouteCapabilities.streamedOnly`, decision (a) of 2026-10-23),
@@ -233,6 +285,14 @@ export interface SnapshotContent {
   readonly quotaLimits: readonly { readonly key: string; readonly limits: DispatchLimits }[];
   /** Each customer workspace's preferences, for the workspaces with usable keys. */
   readonly preferences: readonly { readonly workspaceId: string; readonly region: string; readonly lowBalanceMicrousd: number | null }[];
+  /**
+   * Whether the snapshot builder loaded workspace preferences (`control_preferences`) and workspace routing
+   * defaults (`control_routing_defaults`, including workspace-level `verifiable: true`) cleanly (P0-13).
+   * Step 1 writes `true` on every complete build while serving ingress readers accept pre-Step-1 snapshots
+   * without the field (`undefined`) and reject explicit `false` (or non-boolean) values. Step 2 will require
+   * `preferencesLoaded === true` at serving ingress after Step 1 has run live for at least `CONFIG_MAX_AGE_MS`.
+   */
+  readonly preferencesLoaded?: boolean;
   /**
    * Each workspace a key of this snapshot belongs to, by id: its home region (control_workspaces.home_region,
    * the region of the request that made it, @gray/config `requestRegion`), a Durable Object location hint.
@@ -266,6 +326,12 @@ export interface SnapshotContent {
    * before the switch existed; the catalog reads the same value for the Model page.
    */
   readonly entryTranslation?: "off";
+  /**
+   * `on` when ConfigDO's ROUTE_AVAILABILITY_ENFORCE is `on`: `availabilityDown` hides routes and sole-provider models
+   * from `/v1/models`, `GET /api/v1/catalog` `models[]` and customer routing. Absent while `off` (default in every
+   * environment): availability is still computed, recorded and shown on uptime, but nothing is hidden from serving.
+   */
+  readonly routeAvailabilityEnforce?: "on";
   /**
    * The control database's replay key as stored (`control_master_key_state.replay_key`): base64 of
    * nonce || AES-256-GCM(master key, the key's 64 hex digits), additional data
@@ -374,6 +440,8 @@ export interface AuthRow {
   readonly models: string;
   readonly rpm: number;
   readonly expires_at: number | null;
+  /** True when `workspace_card_controls.keys_frozen_at IS NOT NULL` for `workspace_id` (P1-091 single owner). */
+  readonly workspace_keys_frozen?: boolean;
 }
 
 export interface EndpointRowRaw {
@@ -391,8 +459,13 @@ export interface StoredVerification {
   readonly record: string;
 }
 
-/** Why the rebuild left a routable endpoint or an offer out (`SkipReason`): a row stored for it does not parse. */
-export type RouteSkipReason = "endpoint_config_unparseable" | "verification_record_unparseable" | "probe_report_unparseable" | "offer_record_unparseable";
+/** Why the rebuild left a routable endpoint or an offer out, or alerted on a malformed route policy (`SkipReason`). */
+export type RouteSkipReason =
+  | "endpoint_config_unparseable"
+  | "verification_record_unparseable"
+  | "probe_report_unparseable"
+  | "offer_record_unparseable"
+  | "unknown_accepted_clients";
 
 /** Why the rebuild left a key out (`KeySkipReason`): its row does not parse or exceeds the per-key size budget. */
 export type KeySkipReason = "key_role_unknown" | "key_models_unparseable" | "key_record_oversized";
@@ -488,6 +561,33 @@ export type StackCoverageStanding = "serving" | "temporary" | "absent";
  */
 export type StackCoveragePredicate = (relayId: string, baseUrl: string, upstreamModel: string) => boolean | StackCoverageStanding;
 
+/** Shared stack-check readiness published by `MaintenanceDO` (`lane_stack_check_readiness`, N2). */
+export interface StackCheckReadiness {
+  readonly ready: boolean;
+  readonly reason: string | null;
+  readonly updatedAtMs: number;
+}
+
+/** Optional correlation-guard & readiness-staleness state and attempt-code validator passed to `buildSnapshot` by `ConfigDO`. */
+export interface StackCorrelationOptions {
+  /** Persisted `ConfigDO` incident state from previous rebuilds (`null` when no incident is active). */
+  readonly previousState?: StackMassUnavailableState | null;
+  /** Called with the state transition once correlation has been evaluated (persisted & alerted after read succeeds). */
+  readonly onTransition?: (transition: StackCorrelationTransition) => void;
+  /** Persisted `ConfigDO` stale-readiness incident state from previous rebuilds (R1). */
+  readonly previousReadinessStaleState?: StackCheckReadinessStaleState | null;
+  /** Timestamp when the caller (`ConfigDO`) started, anchoring the missing-row grace window before any state is persisted. */
+  readonly readinessStartedAtMs?: number;
+  /** Called with the stale-readiness state transition once readiness has been checked (R1). */
+  readonly onReadinessStaleTransition?: (transition: StackCheckReadinessStaleTransition) => void;
+  /** Optional closed-list attempt-code validator (`isRouteAttemptCode`) for stack check failure records (N3 soak). */
+  readonly isAttemptCode?: (code: string) => boolean;
+  /** Persisted `ConfigDO` per-route same-hour lapse anchors for client-restricted routes (B3). */
+  readonly previousRestrictedLapses?: ReadonlyMap<string, RestrictedRouteLapseState>;
+  /** Called with the updated per-route lapse anchors once all restricted routes have been evaluated (B3). */
+  readonly onRestrictedLapsesChange?: (next: ReadonlyMap<string, RestrictedRouteLapseState>) => void;
+}
+
 export interface SnapshotReader {
   auth(): Promise<{ readonly revision: number; readonly rows: readonly AuthRow[] }>;
   /** The home region of each of `workspaceIds` (control_workspaces.home_region), every one of them answered. */
@@ -546,8 +646,39 @@ export interface SnapshotReader {
    * leaves out (no deployment on record), and every relay for a reader without it, is judged by `stackCoverage` alone.
    */
   stackDeployments?(relayIds: readonly string[]): Promise<ReadonlyMap<string, StackDeploymentStanding>>;
+  /**
+   * Non-empty `lane_stack_routes.accepted_clients` allowlists for `relayIds`, keyed by
+   * `offerKey(endpointId, requestedModel, protocol)`. Absent keys (or omitted method) admit all clients.
+   */
+  stackRouteAcceptedClients?(
+    relayIds: readonly string[],
+  ): Promise<ReadonlyMap<string, StackRouteAcceptedClientsEntry | readonly string[]>>;
   /** Every registered public handle and its workspace (control_provider_handles); a reader without it reads none. */
   handles?(): Promise<readonly { readonly handle: string; readonly workspace_id: string; readonly show_name?: boolean }[]>;
+  /**
+   * Live traffic availability summaries from `route_performance_hours` for `endpointIds` over the
+   * uptime lookback window, keyed by `offerKey(endpointId, model, protocol)`. A reader without it
+   * treats every route as traffic-healthy. When `restrictedLapses` is supplied, the reader forwards
+   * same-hour lapse anchors into `routeAvailabilityByKey` (B3).
+   */
+  routeAvailability?(
+    endpointIds: readonly string[],
+    nowMs: number,
+    restrictedLapses?: ReadonlyMap<string, RestrictedRouteLapseState>,
+  ): Promise<ReadonlyMap<string, RouteAvailabilitySummary>>;
+  /**
+   * Up to 4 recent verification rows per binding (`RECENT_ENDPOINT_VERIFICATIONS_SQL`, newest-first) for
+   * `endpointIds`, used for the 2-consecutive-failed-checks availability rule. When omitted, `buildSnapshot`
+   * falls back to the single latest row per binding from `registry()`.
+   */
+  recentVerifications?(endpointIds: readonly string[]): Promise<readonly StoredVerification[]>;
+  /**
+   * Latest stack-check readiness published by `MaintenanceDO` (`lane_stack_check_readiness`, N2 + R1).
+   * An omitted method (minimal unit-test readers) treats stack checks as ready. A missing row (`null`) or stale
+   * heartbeat (`> STACK_CHECK_READINESS_MAX_AGE_MS`) is treated as not ready (hides no stack routes, traffic-down
+   * ones included); a missing row waits `STACK_CHECK_READINESS_MISSING_GRACE_MS` before paging.
+   */
+  stackCheckReadiness?(): Promise<StackCheckReadiness | null>;
   /**
    * The stored routing policy's row (`routing_policy`, id 1, crates/gray-gateway/src/routing_policy/store.rs `load`), or
    * null when none is stored; a reader without it reads none, and the snapshot carries no `routing`.
@@ -652,10 +783,51 @@ export function routingPolicyOfSnapshot(routing: SnapshotRouting | undefined): {
 
 /** A read the server's refresh would fail on: ConfigDO keeps the last snapshot and logs it. */
 export class SnapshotError extends Error {
-  constructor(what: string) {
-    super(what);
+  constructor(what: string, options?: { readonly cause?: unknown }) {
+    super(what, options);
     this.name = "SnapshotError";
   }
+}
+
+/** Which preferences check failed while building or loading a snapshot (P0-13). */
+export type PreferencesLoadSource = "preferences" | "routing_defaults" | "preferences_loaded_false";
+
+/**
+ * Raised when workspace preferences or workspace routing defaults fail to load during a snapshot build,
+ * or when a snapshot carries `preferencesLoaded: false` (or a non-boolean value). ConfigDO catches this
+ * to refuse building or publishing a partial snapshot and emit a structured error while retaining the
+ * previous complete snapshot.
+ */
+export class SnapshotPreferencesError extends SnapshotError {
+  readonly source: PreferencesLoadSource;
+
+  constructor(source: PreferencesLoadSource, message: string, options?: { readonly cause?: unknown }) {
+    super(message, options);
+    this.name = "SnapshotPreferencesError";
+    this.source = source;
+  }
+}
+
+/**
+ * Validates the `preferencesLoaded` marker at serving ingress (P0-13 Step 1):
+ * - `undefined`: accepted in Step 1 for rolling-deploy compatibility with snapshots built before Step 1.
+ * - `true`: accepted (preferences and workspace routing defaults loaded completely).
+ * - `false` or any non-boolean value: rejected so a partial or malformed snapshot never replaces the
+ *   last known good complete snapshot.
+ *
+ * Step 2 will tighten this single owner to require `preferencesLoaded === true` once Step 1 has been
+ * live for at least `CONFIG_MAX_AGE_MS`.
+ */
+export function assertSnapshotPreferencesLoaded(snapshot: { readonly preferencesLoaded?: unknown; readonly version?: unknown }): void {
+  const loaded = snapshot.preferencesLoaded;
+  if (loaded === undefined || loaded === true) return;
+  const version = typeof snapshot.version === "number" ? ` ${snapshot.version}` : "";
+  throw new SnapshotPreferencesError(
+    "preferences_loaded_false",
+    loaded === false
+      ? `snapshot${version} has preferencesLoaded=false: refusing partial snapshot`
+      : `snapshot${version} has invalid preferencesLoaded (${typeof loaded})`,
+  );
 }
 
 const ENCODER = new TextEncoder();
@@ -700,14 +872,21 @@ export function authRecord(r: AuthRow): { readonly key: SnapshotKey } | { readon
     return skipped("key_models_unparseable", "the models are not JSON");
   }
   if (!Array.isArray(models) || models.some((m) => typeof m !== "string")) return skipped("key_models_unparseable", "the models are not a list of strings");
+  const state = effectiveKeyState({
+    revoked: r.revoked !== 0 || r.role === "viewer",
+    disabled: r.disabled !== 0,
+    workspaceKeysFrozen: r.workspace_keys_frozen === true,
+  });
+  // Step 1 rolling-deploy compatibility (P1-091): fold workspace freeze into `disabled` on `SnapshotKey`
+  // until Step 2 begins emitting top-level `SnapshotContent.frozenWorkspaces` after all gateways upgrade.
   const key: SnapshotKey = {
     keyId: r.id,
     tokenHash: r.token_hash,
     workspaceId: r.workspace_id,
     userId: r.user_id,
     role: r.role,
-    disabled: r.disabled !== 0,
-    revoked: r.revoked !== 0 || r.role === "viewer",
+    disabled: r.disabled !== 0 || state === "frozen",
+    revoked: state === "revoked",
     limitMicrousd: r.limit_microusd,
     limitPeriod: r.limit_period,
     routing: r.routing,
@@ -788,14 +967,19 @@ export function registryOf(rows: readonly EndpointRowRaw[], verifications: reado
  * API, is not read; and a binding is the column's endpoint with the record's model and API (a record that names
  * another endpoint than its column, which the writers never store either, was a binding of its own).
  */
-function latestVerificationsSql(endpoints: string, extra = ""): string {
+/** Whether `snapshot` enforces `availabilityDown` hiding on `/v1/models`, catalog `models[]`, and customer routing. */
+export function routeAvailabilityEnforced(snapshot: Pick<SnapshotContent, "routeAvailabilityEnforce">): boolean {
+  return snapshot.routeAvailabilityEnforce === "on";
+}
+
+function latestVerificationsSql(endpoints: string, extra = "", limit = 1): string {
   const [model, protocol] = ["((v.record::jsonb #>> '{model}'))", "((v.record::jsonb #>> '{protocol}'))"];
   const next = (after: string) => `SELECT ${model} AS m,${protocol} AS p FROM control_verifications v WHERE v.endpoint_id=${after} ORDER BY ${model},${protocol} LIMIT 1`;
   return (
     `WITH RECURSIVE b(endpoint_id,m,p) AS (SELECT e.id,s.m,s.p FROM ${endpoints} CROSS JOIN LATERAL (${next("e.id")}) s ` +
     `UNION ALL SELECT b.endpoint_id,n.m,n.p FROM b CROSS JOIN LATERAL (${next(`b.endpoint_id AND (${model},${protocol})>(b.m,b.p)`)}) n) ` +
     `SELECT b.endpoint_id,r.record${extra} FROM b CROSS JOIN LATERAL (SELECT v.record FROM control_verifications v WHERE v.endpoint_id=b.endpoint_id AND ${model}=b.m AND ${protocol}=b.p ` +
-    "ORDER BY ((v.record::jsonb #>> '{checked_at}')::BIGINT) DESC,v.rowid DESC LIMIT 1) r ORDER BY b.endpoint_id,b.m,b.p"
+    `ORDER BY ((v.record::jsonb #>> '{checked_at}')::BIGINT) DESC,v.rowid DESC LIMIT ${limit}) r ORDER BY b.endpoint_id,b.m,b.p`
   );
 }
 
@@ -806,6 +990,9 @@ function latestVerificationsSql(endpoints: string, extra = ""): string {
  */
 export const LATEST_VERIFICATIONS_SQL = latestVerificationsSql("control_endpoints e");
 
+/** Up to 4 newest verification rows per binding (newest-first) across all endpoints for consecutive check-failure rules. */
+export const RECENT_VERIFICATIONS_SQL = latestVerificationsSql("control_endpoints e", "", 4);
+
 /**
  * `LATEST_VERIFICATIONS_SQL` of one workspace's endpoints only (`$1`, the workspace ID): the console's onboarding status
  * and a member's checks page read their own workspace's latest record of each binding, never every workspace's
@@ -815,6 +1002,9 @@ export const LATEST_WORKSPACE_VERIFICATIONS_SQL = latestVerificationsSql("(SELEC
 
 /** `LATEST_VERIFICATIONS_SQL` of the endpoints `$1` lists (a text array), each row with its binding's `model` and `protocol`. */
 export const LATEST_ENDPOINT_VERIFICATIONS_SQL = latestVerificationsSql("unnest($1::text[]) AS e(id)", ",b.m AS model,b.p AS protocol");
+
+/** Up to 4 newest verification rows per binding (newest-first) for the endpoints `$1` lists (a text array). */
+export const RECENT_ENDPOINT_VERIFICATIONS_SQL = latestVerificationsSql("unnest($1::text[]) AS e(id)", ",b.m AS model,b.p AS protocol", 4);
 
 /** `gateway_registry`'s evidence: the newest record per (endpoint, model, protocol), of the endpoint as it is now. */
 export function latestEvidence(records: readonly VerificationRecord[], endpoints: readonly ProviderEndpoint[]): VerificationRecord[] {
@@ -907,9 +1097,7 @@ export function activeOffers(facts: OfferFacts, at: number, onSkip: (skip: Route
   return active;
 }
 
-export function offerKey(endpointId: string, model: string, protocol: Protocol): string {
-  return `${endpointId}\u0000${model}\u0000${protocol}`;
-}
+export { offerKey };
 
 /**
  * The pass a route of `m` on `e` is built on at `at` (Unix seconds), as the server's refresh finds it: the first of
@@ -1166,6 +1354,7 @@ export async function buildSnapshot(
   trusted: VerifyingKeys,
   reference?: ModelReference,
   onSkip: (skip: RebuildSkip) => void = () => {},
+  stackCorrelation?: StackCorrelationOptions | ((incident: StackMassUnavailableIncident) => void),
 ): Promise<SnapshotContent> {
   const auth = await reader.auth();
   // The build's time, read once its first read has answered when `now` is a clock (the server's refresh reads its own
@@ -1207,6 +1396,42 @@ export async function buildSnapshot(
   //   and published in `routes` with `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` so relay discovery never loses the relay.
   const stackRelays = [...new Set(endpoints.flatMap((e) => (e.config.lane?.mode === "stack" ? [e.config.lane.relay_id] : [])))].sort(byText);
   const deployments = stackRelays.length > 0 && reader.stackDeployments ? await reader.stackDeployments(stackRelays) : new Map<string, StackDeploymentStanding>();
+  const routeAcceptedClients =
+    stackRelays.length > 0 && reader.stackRouteAcceptedClients
+      ? await reader.stackRouteAcceptedClients(stackRelays)
+      : new Map<string, StackRouteAcceptedClientsEntry | readonly string[]>();
+  const resolvedAcceptedClients = new Map<string, { readonly acceptedClients?: readonly string[]; readonly effectiveAtMs: number | null }>();
+  for (const e of endpoints) {
+    if (e.config.lane?.mode !== "stack") continue;
+    for (const m of e.config.mappings) {
+      const key = offerKey(e.id, m.requested_model, m.protocol);
+      const raw = routeAcceptedClients.get(key);
+      if (raw === undefined) continue;
+      const rawValues = "acceptedClients" in raw ? [...raw.acceptedClients, ...raw.unknownClients] : raw;
+      const effectiveAtMs = "acceptedClients" in raw ? raw.effectiveAtMs : null;
+      const { valid, unknown } = partitionAcceptedClients(rawValues);
+      if (unknown.length > 0) {
+        onSkip(
+          routeSkip(
+            e.id,
+            e.workspace_id,
+            "unknown_accepted_clients",
+            `dropped unknown accepted_clients for ${m.requested_model} (${m.protocol}): ${unknown.join(", ")}`,
+          ),
+        );
+      }
+      if (valid.length > 0) {
+        resolvedAcceptedClients.set(key, { acceptedClients: valid, effectiveAtMs });
+      }
+    }
+  }
+  const acceptedClientsEntryOf = (
+    e: ProviderEndpoint,
+    m: ModelMapping,
+  ): { readonly acceptedClients?: readonly string[]; readonly effectiveAtMs: number | null } | undefined => {
+    if (e.config.lane?.mode !== "stack") return undefined;
+    return resolvedAcceptedClients.get(offerKey(e.id, m.requested_model, m.protocol));
+  };
   const covered = stackRelays.length > 0 && reader.stackCoverage ? await reader.stackCoverage(stackRelays, nowMs) : null;
   const coverageOf = (relayId: string, baseUrl: string, upstreamModel: string): StackCoverageStanding => {
     if (covered === null) return "serving";
@@ -1269,6 +1494,7 @@ export async function buildSnapshot(
       const offer = offers.get(key);
       const quote = offer && bindingHolds(e, offer.terms) ? offer : null;
       quoteOf.set(key, quote);
+      const acceptedClients = acceptedClientsEntryOf(e, m)?.acceptedClients;
       capacities.push({
         capacityKey: capacityKey(e.id, m.requested_model, m.protocol),
         endpointId: e.id,
@@ -1279,6 +1505,7 @@ export async function buildSnapshot(
         // account); a direct endpoint by a current pass (inference.rs refresh: CapacityState).
         enabled: e.config.auth === "lane_relay" ? quote !== null && stackLive(e, m) : routePass(e, m, evidence, at) !== undefined,
         restChecks: routeRestChecks(restChecks, e.id, m.requested_model, m.protocol),
+        ...(acceptedClients === undefined ? {} : { declineRestExempt: true as const }),
       });
     }
   }
@@ -1330,8 +1557,78 @@ export async function buildSnapshot(
   // The public handles: a route of a workspace that holds one is tagged, and the snapshot carries them all.
   const handleRows = reader.handles === undefined ? [] : [...(await reader.handles())].sort((a, b) => byText(a.handle, b.handle));
   const handleOf = new Map(handleRows.map((r) => [r.workspace_id, r.handle]));
-  const traffic = published.some(({ e }) => e.config.lane?.mode === "stack") && reader.stackTraffic ? await reader.stackTraffic() : new Map<string, { readonly untilMs: number }>();
+  const hasPublishedStack = published.some(({ e }) => e.config.lane?.mode === "stack");
+  const traffic = hasPublishedStack && reader.stackTraffic ? await reader.stackTraffic() : new Map<string, { readonly untilMs: number }>();
+  const correlationOptions: StackCorrelationOptions =
+    typeof stackCorrelation === "function"
+      ? {
+          onTransition: (t) => {
+            if (t.alert?.event === "lane_stack_mass_unavailable") stackCorrelation(t.alert.incident);
+          },
+        }
+      : (stackCorrelation ?? {});
+  // N2 + R1: when `MaintenanceDO` reports `ready = false`, OR the readiness row is missing (`null`) or older
+  // than 5 minutes (`nowMs - updatedAtMs > STACK_CHECK_READINESS_MAX_AGE_MS`, whether `ready = true` or `false`),
+  // never hide ANY stack route (traffic-down ones included). An existing row going stale pages immediately once
+  // per state change; a missing row waits `STACK_CHECK_READINESS_MISSING_GRACE_MS` (10 min) before paging so a
+  // deploy where `jobs` starts before `console` writes its first heartbeat does not false-page. Readers that omit
+  // `stackCheckReadiness` entirely (minimal unit-test mocks) stay ready.
+  const hasReadinessReader = hasPublishedStack && reader.stackCheckReadiness !== undefined;
+  const stackReadiness = hasReadinessReader ? await reader.stackCheckReadiness!() : null;
+  const stackReadinessStale =
+    hasReadinessReader &&
+    (stackReadiness === null ||
+      !Number.isFinite(stackReadiness.updatedAtMs) ||
+      nowMs - stackReadiness.updatedAtMs > STACK_CHECK_READINESS_MAX_AGE_MS);
+  if (hasReadinessReader) {
+    correlationOptions.onReadinessStaleTransition?.(
+      nextStackCheckReadinessStaleState(
+        correlationOptions.previousReadinessStaleState ?? null,
+        stackReadinessStale,
+        nowMs,
+        stackReadiness,
+        correlationOptions.readinessStartedAtMs === undefined ? undefined : { startedAtMs: correlationOptions.readinessStartedAtMs },
+      ),
+    );
+  } else if (correlationOptions.previousReadinessStaleState !== undefined && correlationOptions.previousReadinessStaleState !== null) {
+    correlationOptions.onReadinessStaleTransition?.({ nextState: null, alert: null });
+  }
+  const stackChecksUnavailable = hasReadinessReader && (stackReadinessStale || stackReadiness!.ready === false);
+  const publishedEndpointIds = published.map(({ e }) => e.id);
+  const trackRestrictedLapses =
+    correlationOptions.previousRestrictedLapses !== undefined || correlationOptions.onRestrictedLapsesChange !== undefined;
+  const previousRestrictedLapses = correlationOptions.previousRestrictedLapses ?? new Map<string, RestrictedRouteLapseState>();
+  const routeAvailability =
+    publishedEndpointIds.length > 0 && reader.routeAvailability
+      ? await reader.routeAvailability(publishedEndpointIds, nowMs, trackRestrictedLapses ? previousRestrictedLapses : undefined)
+      : new Map<string, RouteAvailabilitySummary>();
+  const restrictedEvaluated: {
+    readonly key: string;
+    readonly summary: RouteAvailabilitySummary | undefined;
+    readonly decision: RouteAvailabilityDecision;
+  }[] = [];
+  const latestBindingEvidence = new Map<string, VerificationRecord>();
+  for (const v of evidence) latestBindingEvidence.set(`${v.endpoint_id}\u0000${v.model}\u0000${v.protocol}\u0000${v.credential_generation}\u0000${v.config_fingerprint}`, v);
+  const recentBindingEvidence = new Map<string, VerificationRecord[]>();
+  if (publishedEndpointIds.length > 0 && reader.recentVerifications) {
+    const rawRecent = await reader.recentVerifications(publishedEndpointIds);
+    for (const row of rawRecent) {
+      let parsed: VerificationRecord;
+      try {
+        parsed = parseVerification(parsePlain(row.record));
+      } catch {
+        continue;
+      }
+      const bKey = `${parsed.endpoint_id}\u0000${parsed.model}\u0000${parsed.protocol}\u0000${parsed.credential_generation}\u0000${parsed.config_fingerprint}`;
+      const list = recentBindingEvidence.get(bKey);
+      if (list === undefined) recentBindingEvidence.set(bKey, [parsed]);
+      else list.push(parsed);
+    }
+  }
   const routes: SnapshotRoute[] = [];
+  const activeStackRelays = new Set<string>();
+  let totalActiveStackRoutes = 0;
+  const trippedStackRoutes: StackCorrelationCandidate[] = [];
   for (const { e, snapshot } of published) {
     const deployment = e.config.lane?.mode === "stack" ? (deployments.get(e.config.lane.relay_id) ?? "serving") : "serving";
     if (deployment === "gone") continue;
@@ -1343,6 +1640,7 @@ export async function buildSnapshot(
     // console cannot probe it): its route serves on the lane's own attestation, so it needs the signed
     // snapshot listing it and an approved offer, and nothing else (design v2 section B, module L3).
     const lane = e.config.auth === "lane_relay";
+    const stack = lane && e.config.lane?.mode === "stack";
     for (const m of e.config.mappings) {
       const key = offerKey(e.id, m.requested_model, m.protocol);
       // A direct route stands on the pass the signed snapshot lists (`routeEvidence`).
@@ -1355,10 +1653,53 @@ export async function buildSnapshot(
       // A lane relay earns its route by an approved offer alone; a direct route also by its current pass.
       if (lane && quote === null) continue;
       // A relay stack's route takes traffic by an account that can serve it too; without one it only names its relay.
+      const acceptedEntry = acceptedClientsEntryOf(e, m);
+      const acceptedClients = acceptedEntry?.acceptedClients;
       const uncovered = !stackLive(e, m);
+      const bKey = `${e.id}\u0000${m.requested_model}\u0000${m.protocol}\u0000${e.credential_generation}\u0000${e.config_fingerprint}`;
+      const latestV = latestBindingEvidence.get(bKey);
+      const recentV = recentBindingEvidence.get(bKey);
+      const decision =
+        stack && stackChecksUnavailable
+          ? { down: false as const, firstProblemMs: null, trippedAtMs: null, reason: null }
+          : routeAvailabilityDownDetails({
+              summary: routeAvailability.get(key),
+              latestVerification: latestV,
+              ...(recentV === undefined ? {} : { recentVerifications: recentV }),
+              stack,
+              nowMs,
+              ...(acceptedClients === undefined
+                ? {}
+                : {
+                    restricted: true,
+                    ...(acceptedEntry?.effectiveAtMs === null || acceptedEntry?.effectiveAtMs === undefined
+                      ? {}
+                      : { ignoreDeclinesBeforeMs: acceptedEntry.effectiveAtMs }),
+                  }),
+              ...(correlationOptions.isAttemptCode === undefined ? {} : { isAttemptCode: correlationOptions.isAttemptCode }),
+            });
+      const availabilityDown = decision.down;
+      if (trackRestrictedLapses && acceptedClients !== undefined) {
+        restrictedEvaluated.push({ key, summary: routeAvailability.get(key), decision });
+      }
+      const capKey = capacityKey(e.id, m.requested_model, m.protocol);
+      if (stack && !uncovered && e.config.lane !== null) {
+        activeStackRelays.add(e.config.lane.relay_id);
+        totalActiveStackRoutes += 1;
+        if (availabilityDown) {
+          trippedStackRoutes.push({
+            routeKey: capKey,
+            endpointId: e.id,
+            workspaceId: e.workspace_id,
+            relayId: e.config.lane.relay_id,
+            firstProblemMs: decision.firstProblemMs ?? decision.trippedAtMs ?? nowMs,
+          });
+        }
+      }
+      const stackVerified = stack && routePass(e, m, evidence, at) !== undefined;
       const capabilities = lane ? laneRouteCapabilities(e, m.protocol, reference?.capabilities?.(m.requested_model) ?? null) : routeCapabilities(e, m.protocol, v!, proofs.get(v!.id));
       routes.push({
-        capacityKey: capacityKey(e.id, m.requested_model, m.protocol),
+        capacityKey: capKey,
         endpointId: e.id,
         workspaceId: e.workspace_id,
         ownerUserId: e.owner_user_id,
@@ -1376,14 +1717,51 @@ export async function buildSnapshot(
         maxConcurrency: quote ? quote.terms.max_concurrency : UNQUOTED_CONCURRENCY,
         capabilities,
         evidenceId: lane ? "" : v!.id,
-        behavioralScore: weights.get(capacityKey(e.id, m.requested_model, m.protocol)) ?? null,
+        behavioralScore: weights.get(capKey) ?? null,
         providerRef: providerRef(e.workspace_id, e.id),
         supplierRef: supplierRef(e.workspace_id),
         // A lane relay has no verification, so nothing it proved is being checked again.
         ...((recovering) => (recovering === null ? {} : { recovering }))(lane ? null : routeRecovering(e, m.protocol, v!, proofs.get(v!.id), nowMs)),
         ...(uncovered ? { trafficUntilMs: STACK_UNCOVERED_TRAFFIC_UNTIL_MS } : trafficUntilMs === undefined ? {} : { trafficUntilMs }),
         ...((tag) => (tag === null ? {} : { tag }))(routeTag(handleOf.get(e.workspace_id) ?? null, lane, quote?.terms ?? null)),
+        ...(availabilityDown ? { availabilityDown: true as const } : {}),
+        ...(stackVerified ? { stackVerified: true as const } : {}),
+        ...(acceptedClients === undefined ? {} : { acceptedClients }),
       });
+    }
+  }
+
+  if (trackRestrictedLapses) {
+    correlationOptions.onRestrictedLapsesChange?.(nextRestrictedRouteLapses(previousRestrictedLapses, restrictedEvaluated, nowMs));
+  }
+
+  // N1 mass-outage correlation guard: if tripped stack routes across >= 3 distinct supplier workspaces and >= 2
+  // distinct relays have `firstProblemMs` inside the same 10-minute window, suppress ONLY the routes in that
+  // 10-minute cluster (never pre-existing earlier outages) up to the 2-hour cap, and notify the caller of any
+  // state transition (`lane_stack_mass_unavailable` on onset, `lane_stack_mass_unavailable_cap_exceeded` on 2h cap).
+  const correlation = evaluateStackCorrelationGuard({
+    trippedStackRoutes,
+    totalActiveStackRelays: activeStackRelays.size,
+    totalActiveStackRoutes,
+  });
+  const correlationTransition = nextStackCorrelationState(
+    correlationOptions.previousState ?? null,
+    correlation.suppressed ? correlation.incident : null,
+    nowMs,
+  );
+  correlationOptions.onTransition?.(correlationTransition);
+  if (correlationTransition.suppressedRouteKeys.size > 0) {
+    for (let i = 0; i < routes.length; i++) {
+      const r = routes[i]!;
+      if (
+        r.config.auth === "lane_relay" &&
+        r.config.lane?.mode === "stack" &&
+        r.availabilityDown === true &&
+        correlationTransition.suppressedRouteKeys.has(r.capacityKey)
+      ) {
+        const { availabilityDown: _suppressed, ...rest } = r;
+        routes[i] = rest;
+      }
     }
   }
 
@@ -1398,16 +1776,42 @@ export async function buildSnapshot(
   }
   const preferences: { workspaceId: string; region: string; lowBalanceMicrousd: number | null }[] = [];
   if (holders.length > 0) {
-    const read = await reader.preferences(holders);
+    let read: readonly ({ readonly region: string; readonly low_balance_microusd: number | null } | null)[];
+    try {
+      read = await reader.preferences(holders);
+    } catch (err) {
+      throw new SnapshotPreferencesError("preferences", `failed to load workspace preferences: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+    }
+    if (!Array.isArray(read) || read.length !== holders.length) {
+      throw new SnapshotPreferencesError("preferences", `preferences query returned ${Array.isArray(read) ? read.length : typeof read} rows for ${holders.length} workspace(s)`);
+    }
     holders.forEach((h, i) => {
       const p = read[i];
       // `preferences_for` answers Forbidden for a holder without an active membership, and the
       // server's refresh fails on it (`read?`).
-      if (p === null || p === undefined) throw new SnapshotError(`no active membership behind a usable key of workspace ${h.workspace_id}`);
+      if (p === null || p === undefined || typeof p.region !== "string") {
+        throw new SnapshotPreferencesError("preferences", `no active membership behind a usable key of workspace ${h.workspace_id}`);
+      }
       preferences.push({ workspaceId: h.workspace_id, region: p.region, lowBalanceMicrousd: p.low_balance_microusd });
     });
   }
-  const routingDefaults = [...(await reader.routingDefaults())].map((r) => ({ workspaceId: r.workspace_id, routing: r.routing })).sort((a, b) => byText(a.workspaceId, b.workspaceId));
+  let rawRoutingDefaults: readonly { readonly workspace_id: string; readonly routing: string }[];
+  try {
+    rawRoutingDefaults = await reader.routingDefaults();
+  } catch (err) {
+    throw new SnapshotPreferencesError("routing_defaults", `failed to load workspace routing defaults: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+  }
+  if (!Array.isArray(rawRoutingDefaults)) {
+    throw new SnapshotPreferencesError("routing_defaults", "routing defaults query did not return an array");
+  }
+  const routingDefaults = rawRoutingDefaults
+    .map((r) => {
+      if (r === null || typeof r !== "object" || typeof r.workspace_id !== "string" || typeof r.routing !== "string") {
+        throw new SnapshotPreferencesError("routing_defaults", "routing defaults query returned a malformed row");
+      }
+      return { workspaceId: r.workspace_id, routing: r.routing };
+    })
+    .sort((a, b) => byText(a.workspaceId, b.workspaceId));
 
   // The content recipients of every workspace with a usable key, and of the anonymous scope (content.md 2.6).
   const usable = [...new Set(keys.filter((k) => keyRefusal(k, at) === null).map((k) => `workspace:${k.workspaceId}`))].sort(byText);
@@ -1429,6 +1833,7 @@ export async function buildSnapshot(
     capacities: capacities.sort((a, b) => byText(a.capacityKey, b.capacityKey)),
     quotaLimits: [...quotas].map(([key, limits]) => ({ key, limits })).sort((a, b) => byText(a.key, b.key)),
     preferences: preferences.sort((a, b) => byText(a.workspaceId, b.workspaceId)),
+    preferencesLoaded: true,
     workspaces: workspaceRows,
     routingDefaults,
     registered,
@@ -1442,6 +1847,9 @@ export async function buildSnapshot(
     ...((named) => (named.length === 0 ? {} : { names: Object.fromEntries(named.map((r) => [r.workspace_id, r.handle])) }))(
       handleRows.filter((r) => r.show_name === true).sort((a, b) => byText(a.workspace_id, b.workspace_id)),
     ),
+    // Step 1 (P1-091): `frozenWorkspaces` is intentionally omitted here while older gateways are still live.
+    // Step 2 (follow-up after gateway rollout): emit sorted workspace IDs where `workspace_keys_frozen === true`
+    // as `frozenWorkspaces` and keep `SnapshotKey.disabled` to user-set `r.disabled !== 0`.
     ...(routing === undefined ? {} : { routing }),
   };
 }
@@ -1455,7 +1863,7 @@ export async function buildSnapshot(
  * peer-client.ts `stackRelayKeysOf`), and the relay's VM, whose accounts are usable only while the snapshot names its
  * relay (lane/remote/snapshot.ts `stackRelayOf`). A relay none of whose routes was published was cut off from both:
  * its VM reported no account it could use, so no route was covered again, and a release move's new boot was never
- * found at the entry (production 2026-11-20, roteo and opensand). The main view's `laneServed` and `laneOffers` and
+ * found at the entry (observed in production when relays lost coverage). The main view's `laneServed` and `laneOffers` and
  * the catalog leave such a route out (`stackRouteNamesOnly`).
  */
 export const STACK_UNCOVERED_TRAFFIC_UNTIL_MS = 0;

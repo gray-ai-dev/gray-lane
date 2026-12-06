@@ -16,6 +16,7 @@ import { type Body, readBody } from "../body.ts";
 import { withinPhase } from "../budget.ts";
 import { defaultClientLeftGuard, platformTimers } from "../client.ts";
 import { RequestContent } from "../content.ts";
+import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain, entryUnreachable, forwardedAnswer, forwardedRequestHeaders } from "../entry-forward.ts";
 import { admissionUnavailable } from "../key-rate.ts";
@@ -101,6 +102,7 @@ export async function serveRequest(run: IntakeRun): Promise<Response> {
   // 1. Canonical customer edge auth: query creds, presented key, snapshot lookup, keyRefusal, and stack-VM check.
   // Stale-snapshot revocation is enforced by `AccountShardDO` in `admit()` and `countKeyRate` (`shard_admitted`),
   // so a Postgres outage does not funnel every workspace's inference traffic through its single `AccountRootDO`.
+  const edgeClockTimers = authClockTimers(clock, run.deps.waitTimers);
   const auth = await authenticateCustomerEdge({
     url,
     headers: run.request.headers,
@@ -109,10 +111,9 @@ export async function serveRequest(run: IntakeRun): Promise<Response> {
     source: run.deps.source,
     background: (p) => run.ctx.waitUntil(p),
     outbound: run.outbound,
-    clock,
+    ...(edgeClockTimers === undefined ? {} : { clockTimers: edgeClockTimers }),
     startedAt: run.started,
     waitBudgetMs: snapshotLeft,
-    ...(run.deps.waitTimers === undefined ? {} : { waitTimers: run.deps.waitTimers }),
     stackRelayId: run.lane?.stackConfig?.relayId ?? null,
     stalePolicy: { kind: "shard_admitted" },
     ...(run.lane === null ? {} : { lane: true }),

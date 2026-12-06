@@ -11,6 +11,7 @@ import {
 import { z } from "zod";
 import { LEASE_TTL_HEADER, LEASE_UNTIL_HEADER, type EgressLeaseBound } from "./kms-lease.ts";
 import { BridgeCallError } from "./remote/client.ts";
+import { SingleFlight } from "./single-flight.ts";
 import { signInHandle, signsIn } from "./sign-in-proxy.ts";
 import type { StackExclusion } from "./stack-document.ts";
 
@@ -232,7 +233,8 @@ export class StackOpsService {
   readonly #options: StackOpsOptions;
   readonly #log: (line: Record<string, unknown>) => void;
   #polledAt: number | null = null;
-  #running = false;
+  /** A round is in flight; replaced with SingleFlight so a dropped workerd IoContext cannot wedge future rounds. */
+  readonly #roundFlight = new SingleFlight<void>();
   /** A forced round was asked for while one ran: that round runs once more when it ends. */
   #again = false;
   /** The account set egress last took (with its lease end, when there is one), when, and whether it was empty. */
@@ -277,12 +279,19 @@ export class StackOpsService {
    * One round (see above). `force` (P2c-2: the KMS lease changed) runs it whatever the interval, and once more after a
    * round already running, so a lease that stopped serving empties egress's set at once rather than at the next poll.
    * `view` is read when the round starts, so pass a function for a round that may run later.
+   *
+   * Defect #9 (`#1647`): when a round is already active, callers now await `#roundFlight.wait()` instead of returning
+   * immediately on the same tick. A caller waiting on a live round resolves once that round (and any forced `#again`
+   * pass) finishes; if workerd dropped the active round's `IoContext`, `wait()` evicts the dead slot and returns
+   * `false` so this caller runs the recovery round in its own live context.
    */
   async round(view: StackOpsView | (() => StackOpsView), force = false): Promise<void> {
     const viewNow = (): StackOpsView => (typeof view === "function" ? view() : view);
-    if (this.#running) {
+    if (this.#roundFlight.active) {
       if (force) this.#again = true;
-      return;
+      // Live round: wait for it (which runs `#again` if forced) and return; dead IoContext:
+      // `wait()` evicts the stale slot and returns false so this caller runs the recovery round.
+      if (await this.#roundFlight.wait()) return;
     }
     const now = this.#options.now();
     const initial = viewNow();
@@ -291,9 +300,8 @@ export class StackOpsService {
     // on the previous poll interval; retries after a failed empty push respect pollMs.
     const needsFirstEmpty = initial.metadata === null && this.#sent?.empty !== true && this.#emptyTriedAt === null;
     if (!force && !needsFirstEmpty && this.#polledAt !== null && now - this.#polledAt < this.#options.pollMs) return;
-    this.#running = true;
-    try {
-      if (this.#tokensRun !== null) await this.#tokensRun.catch(() => undefined);
+    await this.#roundFlight.run(async () => {
+      await this.#tokensRun.wait();
       let again = true;
       let forced = force;
       while (again) {
@@ -344,39 +352,44 @@ export class StackOpsService {
         again = this.#again;
         if (again) forced = true;
       }
-    } finally {
-      this.#running = false;
-    }
+    });
   }
 
   /**
    * Sign-in inside the VM (docs/design/relay-sign-in-in-vm.md §4.2, "a round on every login-operation call"): egress's
    * tokens read now, without a push, so a sign-in's family egress holds pending is written and acknowledged within its
    * persist wait. Nothing while a round runs (it reads them itself), and at most once a second.
+   *
+   * Defect #9 (`#1647`): when a round or a `#tokensRun` read is already active, callers now await the active flight
+   * (`#roundFlight.wait()` or `#tokensRun.run(...)`) instead of returning immediately on the same tick, so a dead
+   * `IoContext` is detected, evicted, and recovered in the caller's live context rather than silently skipping reads.
    */
   async tokensNow(): Promise<void> {
+    if (this.#roundFlight.active) {
+      if (await this.#roundFlight.wait()) return;
+    }
     const now = this.#options.now();
     const lease = this.#options.leaseBound?.();
     if (
-      this.#running ||
-      this.#tokensRun !== null ||
       this.#sent === null ||
       this.#sent.empty ||
       this.#options.persist?.open === false ||
       this.#options.keep?.() === "vault_closed" ||
-      (lease !== undefined && (lease.ttlMs <= 0 || lease.until <= now)) ||
-      (this.#tokensReadAt !== null && now - this.#tokensReadAt < 1_000)
+      (lease !== undefined && (lease.ttlMs <= 0 || lease.until <= now))
     ) {
       return;
     }
+    if (this.#tokensRun.active) {
+      // Join a live read without starting another; evict and recover if its IoContext died.
+      await this.#tokensRun.run(() => this.#readTokens());
+      return;
+    }
+    if (this.#tokensReadAt !== null && now - this.#tokensReadAt < 1_000) return;
     this.#tokensReadAt = now;
-    this.#tokensRun = this.#readTokens().finally(() => {
-      this.#tokensRun = null;
-    });
-    await this.#tokensRun;
+    await this.#tokensRun.run(() => this.#readTokens());
   }
   /** The `tokensNow` read in flight: a round waits for it, so two reads never take one family twice. */
-  #tokensRun: Promise<void> | null = null;
+  readonly #tokensRun = new SingleFlight<void>();
   #tokensReadAt: number | null = null;
 
   #accountsPayload(view: StackOpsView, now: number): { readonly body: string; readonly empty: boolean } {

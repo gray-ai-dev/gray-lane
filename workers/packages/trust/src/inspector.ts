@@ -105,8 +105,8 @@ export class StreamToolInspector {
    * for that instead of refusing the answer: every statement of the call the client gets is the
    * inspected one. On the Responses API the complete call is the one clients run (Codex and the AI
    * SDK run each `response.output_item.done` item and never the argument deltas), so a relay whose
-   * deltas fall short of it is served as directly: yylx's gpt-6.1-sol sent only the end of each
-   * call's arguments as deltas on 10 of 18 streams (2026-10-17), and OpenCode 2.0.27 ran every one
+   * deltas fall short of it is served as directly: some Responses relays emit only the trailing tail of
+   * each call's arguments as deltas, and clients such as OpenCode 2.0.27 still run every one
    * of those calls. In audit and off a frame is released as it comes, so nothing is repaired and such
    * a call is still a violation.
    */

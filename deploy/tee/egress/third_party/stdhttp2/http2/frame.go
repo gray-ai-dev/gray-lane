@@ -15,7 +15,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/megaeth-labs/gray/deploy/tee/egress/third_party/stdhttp2/internal/httpsfv"
+	"github.com/gray-ai-dev/gray-lane/deploy/tee/egress/third_party/stdhttp2/internal/httpsfv"
 
 	"golang.org/x/net/http2/hpack"
 

@@ -1,4 +1,4 @@
-import { SETTINGS, retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gray/config";
+import { GATEWAY_SETTINGS as SETTINGS, retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gray/config/gateway";
 import { REST_EGRESS_REGION, type FiledRest, type RestInput } from "@gray/endpoint";
 import { ApiError, type DecidedRest, type RestConfig, type RestScope } from "@gray/errors";
 import type { Protocol } from "@gray/protocol";

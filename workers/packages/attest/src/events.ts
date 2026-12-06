@@ -97,11 +97,13 @@ export type TranslatedApi = (typeof TRANSLATED_APIS)[number];
 
 /**
  * The published translations a `request.translated` may name (`declared_in`): the translation code and the ops it allows
- * on a translated body (@gray/lane `GRAY_LANE_TRANSLATION_V1`, `GRAY_LANE_TRANSLATION_V2`). Each id is one translation's
- * output, which never changes: the entry signs the newest, and a verifier replays a receipt with the one it names and
- * fails one that names an id it does not carry.
+ * on a translated body (@gray/lane `GRAY_LANE_TRANSLATION_V1` through `GRAY_LANE_TRANSLATION_V4`).
+ * Each id is one translation's output, which never changes: the entry chooses via `@gray/lane`
+ * `translationPolicyForRequest` (`v2` by default, `v3` for Responses requests with top-level `client_metadata`, `v4`
+ * for Gemini requests carrying `role: "model"` `functionResponse`-only turns), and a verifier replays a receipt with
+ * the one it names and fails one that names an id it does not carry.
  */
-export const TRANSLATION_POLICIES = Object.freeze(["gray-lane-translation-v1", "gray-lane-translation-v2"] as const);
+export const TRANSLATION_POLICIES = Object.freeze(["gray-lane-translation-v1", "gray-lane-translation-v2", "gray-lane-translation-v3", "gray-lane-translation-v4"] as const);
 
 export type TranslationPolicyId = (typeof TRANSLATION_POLICIES)[number];
 
@@ -485,6 +487,26 @@ export const EVENT_RELAY_STACK_APPENDED = "relay_stack.appended";
  * relay changed something; an attempt without it forwarded the request as Gray declared it.
  */
 export const EVENT_RELAY_STACK_CHANGED = "relay_stack.changed";
+/**
+ * Structured overflow summary for an attempt whose `relay_stack.changed` omitted values or dropped entries
+ * past the 8 KiB inline cap (or past the 256-entry check cap, or carried a non-UTF-8 header value). Placed
+ * right after `relay_stack.changed` inside the same attempt group. Keeps `relay_stack.changed`'s strict shape
+ * intact so older verifiers ignore this event and still verify the receipt.
+ */
+export const EVENT_RELAY_STACK_CHANGES_OVERFLOW = "relay_stack.changes_overflow";
+/**
+ * Exact UTF-8 preimage texts for registered templates appended across the stack receipt's attempts, deduplicated
+ * and written once after all attempt groups (before `relay_stack.feed_incomplete` and `response.returned`).
+ * Bounded to `RELAY_STACK_APPENDED_TEXTS_MAX_BYTES` (8 KiB) total UTF-8 bytes; any distinct appended template
+ * left out is counted in `omitted`.
+ */
+export const EVENT_RELAY_STACK_APPENDED_TEXTS = "relay_stack.appended_texts";
+/**
+ * The customer's requested `/model` (null when the client sent no string `/model`) and the upstream `/model`
+ * forwarded by the stack relay in attempt `n`, verified by egress against the registered rewrite spec.
+ * Placed inside the attempt group before `request.forwarded`.
+ */
+export const EVENT_RELAY_STACK_MODEL = "relay_stack.model";
 export const EVENT_UPSTREAM_RESPONSE = "upstream.response";
 export const EVENT_ATTEMPT_REFUSED = "attempt.refused";
 /**
@@ -577,12 +599,13 @@ export const STACK_CHECK_REFUSAL_CODES = Object.freeze([
   "stack_rewrite_refused",
   "egress_limit",
   "stack_header_refused",
+  "stack_high_risk_beta_refused",
   "stack_account_cooling",
   "stack_identity_mismatch",
 ] as const);
 
-/** The refusals that name the refused header (its name only): S32's and S32a's header checks. */
-export const STACK_HEADER_REFUSAL_CODES = Object.freeze(["stack_header_refused", "stack_identity_mismatch"] as const);
+/** The refusals that name the refused header (its name only): S32's, S32a's, and P1-280's header checks. */
+export const STACK_HEADER_REFUSAL_CODES = Object.freeze(["stack_header_refused", "stack_high_risk_beta_refused", "stack_identity_mismatch"] as const);
 
 /**
  * The codes of an `attempt.refused` after egress accepted the call and wrote its `attempt` record,
@@ -805,6 +828,173 @@ export const relayStackChangedSchema = z
   });
 
 /**
+ * Overflow accounting and canonical SHA-256 commitments for an attempt whose `relay_stack.changed`
+ * omitted values or dropped entries past the 8 KiB inline budget.
+ */
+export interface RelayStackChangesOverflow {
+  readonly values_omitted: boolean;
+  readonly total_body_changes: bigint;
+  readonly total_header_changes: bigint;
+  readonly omitted_body_changes: bigint;
+  readonly omitted_header_changes: bigint;
+  readonly omitted_body_added_bytes: bigint;
+  readonly omitted_body_removed_bytes: bigint;
+  readonly omitted_header_added_bytes: bigint;
+  readonly omitted_header_removed_bytes: bigint;
+  readonly total_header_added_bytes: bigint;
+  readonly total_header_removed_bytes: bigint;
+  /** SHA-256("gray-relay-stack-changes/v1\0" || raw(body_changes_sha256) || raw(header_changes_sha256)), 64 lower hex. */
+  readonly changes_sha256: string;
+  /** Streaming SHA-256 over all body changes before truncation, 64 lower hex. */
+  readonly body_changes_sha256: string;
+  /** Streaming SHA-256 over all header changes before truncation, 64 lower hex. */
+  readonly header_changes_sha256: string;
+  /** Forwarded body JCS SHA-256 matching `request.forwarded.body_jcs_sha256`, 64 lower hex. */
+  readonly body_jcs_sha256: string;
+}
+
+/** `relay_stack.changes_overflow`: strict schema for overflowed `relay_stack.changed` accounting and digests. */
+export const relayStackChangesOverflowSchema = z
+  .object({
+    type: z.literal(EVENT_RELAY_STACK_CHANGES_OVERFLOW),
+    n: attemptNumberSchema,
+    values_omitted: z.boolean(),
+    total_body_changes: u64Schema,
+    total_header_changes: u64Schema,
+    omitted_body_changes: u64Schema,
+    omitted_header_changes: u64Schema,
+    omitted_body_added_bytes: u64Schema,
+    omitted_body_removed_bytes: u64Schema,
+    omitted_header_added_bytes: u64Schema,
+    omitted_header_removed_bytes: u64Schema,
+    total_header_added_bytes: u64Schema,
+    total_header_removed_bytes: u64Schema,
+    changes_sha256: hex32,
+    body_changes_sha256: hex32,
+    header_changes_sha256: hex32,
+    body_jcs_sha256: hex32,
+  })
+  .strict()
+  .superRefine((event, ctx) => {
+    if (!event.values_omitted && event.omitted_body_changes === 0n && event.omitted_header_changes === 0n) {
+      ctx.addIssue({ code: "custom", path: ["values_omitted"], message: "the event is written only when changes overflowed" });
+    }
+    if (event.omitted_body_changes > event.total_body_changes) {
+      ctx.addIssue({ code: "custom", path: ["omitted_body_changes"], message: "omitted_body_changes cannot exceed total_body_changes" });
+    }
+    if (event.omitted_header_changes > event.total_header_changes) {
+      ctx.addIssue({ code: "custom", path: ["omitted_header_changes"], message: "omitted_header_changes cannot exceed total_header_changes" });
+    }
+    if (event.omitted_header_added_bytes > event.total_header_added_bytes) {
+      ctx.addIssue({ code: "custom", path: ["omitted_header_added_bytes"], message: "omitted_header_added_bytes cannot exceed total_header_added_bytes" });
+    }
+    if (event.omitted_header_removed_bytes > event.total_header_removed_bytes) {
+      ctx.addIssue({ code: "custom", path: ["omitted_header_removed_bytes"], message: "omitted_header_removed_bytes cannot exceed total_header_removed_bytes" });
+    }
+    if (event.omitted_body_changes === 0n && (event.omitted_body_added_bytes !== 0n || event.omitted_body_removed_bytes !== 0n)) {
+      ctx.addIssue({ code: "custom", path: ["omitted_body_added_bytes"], message: "omitted body bytes are 0 when omitted_body_changes is 0" });
+    }
+    if (event.omitted_header_changes === 0n && (event.omitted_header_added_bytes !== 0n || event.omitted_header_removed_bytes !== 0n)) {
+      ctx.addIssue({ code: "custom", path: ["omitted_header_added_bytes"], message: "omitted header bytes are 0 when omitted_header_changes is 0" });
+    }
+  });
+
+/** Maximum number of distinct template text entries in one `relay_stack.appended_texts` event (matches egress spec limit). */
+export const RELAY_STACK_APPENDED_TEXTS_MAX_ITEMS = 64;
+/** Maximum total UTF-8 byte length across all `text` entries in one `relay_stack.appended_texts` event (matches DEFAULT_MAX_TOTAL_BYTES). */
+export const RELAY_STACK_APPENDED_TEXTS_MAX_BYTES = 8192;
+
+/** One appended template entry with its exact UTF-8 text preimage (`sha256(utf8(text)) === text_sha256`). */
+export interface RelayAppendedText extends RelayAppend {
+  readonly text: string;
+}
+
+/** The `relay_stack.appended_texts` event: deduplicated preimage texts of templates appended across attempts. */
+export interface RelayStackAppendedTextsEvent {
+  readonly type: typeof EVENT_RELAY_STACK_APPENDED_TEXTS;
+  readonly texts: readonly RelayAppendedText[];
+  readonly omitted: bigint;
+}
+
+export const relayAppendedTextSchema = z
+  .object({
+    template_id: z.string().min(1).max(128),
+    position: z.enum(RELAY_APPEND_POSITIONS),
+    text_sha256: hex32,
+    text: wellFormedText.min(1, "an appended text is non-empty"),
+  })
+  .strict()
+  .superRefine((entry, ctx) => {
+    if (sha256BareHex(utf8Bytes(entry.text)) !== entry.text_sha256) {
+      ctx.addIssue({ code: "custom", path: ["text"], message: "SHA-256 of text UTF-8 bytes does not match text_sha256" });
+    }
+  });
+
+export const relayStackAppendedTextsSchema = z
+  .object({
+    type: z.literal(EVENT_RELAY_STACK_APPENDED_TEXTS),
+    texts: z.array(relayAppendedTextSchema).max(RELAY_STACK_APPENDED_TEXTS_MAX_ITEMS),
+    omitted: u64Schema,
+  })
+  .strict()
+  .superRefine((event, ctx) => {
+    if (event.texts.length === 0 && event.omitted === 0n) {
+      ctx.addIssue({ code: "custom", path: ["texts"], message: "the event is written only when templates were appended" });
+    }
+    const seen = new Set<string>();
+    let totalBytes = 0;
+    event.texts.forEach((entry, index) => {
+      const key = `${entry.template_id}\0${entry.position}\0${entry.text_sha256}`;
+      if (seen.has(key)) {
+        ctx.addIssue({ code: "custom", path: ["texts", index], message: "each appended template text is listed at most once" });
+      }
+      seen.add(key);
+      totalBytes += utf8Bytes(entry.text).length;
+    });
+    if (totalBytes > RELAY_STACK_APPENDED_TEXTS_MAX_BYTES) {
+      ctx.addIssue({ code: "custom", path: ["texts"], message: `appended texts exceed ${RELAY_STACK_APPENDED_TEXTS_MAX_BYTES} UTF-8 bytes` });
+    }
+  });
+
+/** Maximum UTF-8 byte length of a model name in `relay_stack.model` (matches `gray-lane-rewrites-v1` `/model` max_bytes). */
+export const RELAY_STACK_MODEL_MAX_BYTES = 512;
+
+/** Egress-verified requested and forwarded upstream model names for one stack attempt. */
+export interface RelayStackModel {
+  readonly requested_model: string | null;
+  readonly upstream_model: string;
+}
+
+/**
+ * The `relay_stack.model` event: per-attempt requested and upstream model mapping verified by egress.
+ * Both model names are held to `stackModelNameSchema` (1..512 UTF-8 bytes, well-formed, no control chars);
+ * invalid names throw in `shaped()` (fail closed).
+ */
+export interface RelayStackModelEvent extends RelayStackModel {
+  readonly type: typeof EVENT_RELAY_STACK_MODEL;
+  readonly n: bigint;
+}
+
+const stackModelNameSchema = z.string().refine(
+  (text) => {
+    if (!text.isWellFormed()) return false;
+    if (/[\u0000-\u001f\u007f]/.test(text)) return false;
+    const len = utf8Bytes(text).length;
+    return len >= 1 && len <= RELAY_STACK_MODEL_MAX_BYTES;
+  },
+  `a model name is 1 to ${RELAY_STACK_MODEL_MAX_BYTES} UTF-8 bytes without control characters`,
+);
+
+export const relayStackModelSchema = z
+  .object({
+    type: z.literal(EVENT_RELAY_STACK_MODEL),
+    n: attemptNumberSchema,
+    requested_model: stackModelNameSchema.nullable(),
+    upstream_model: stackModelNameSchema,
+  })
+  .strict();
+
+/**
  * `request.forwarded.tls_hello`, present only when the call was made in a vendor tunnel (egress's `attempt` record's
  * `tls_hello`): `relay` says the TLS handshake egress made with the vendor had the shape the relay's software showed
  * it (cipher suites, extensions and their order), learned before the relay could hold any customer request; absent,
@@ -983,7 +1173,7 @@ export const attemptRefusedSchema = z
       ctx.addIssue({ code: "custom", path: ["path"], message: "only a stack_rewrite_refused names a path" });
     }
     if (event.header !== undefined && !(STACK_HEADER_REFUSAL_CODES as readonly string[]).includes(event.code)) {
-      ctx.addIssue({ code: "custom", path: ["header"], message: "only a stack_header_refused or a stack_identity_mismatch names a header" });
+      ctx.addIssue({ code: "custom", path: ["header"], message: "only a header refusal code names a header" });
     }
   });
 
@@ -1290,6 +1480,58 @@ export function relayStackChangedEvent(input: { readonly n: bigint; readonly cha
   });
 }
 
+/** `relay_stack.changes_overflow`: overflow counts, byte totals and SHA-256 commitments for attempt `n`. */
+export function relayStackChangesOverflowEvent(input: { readonly n: bigint; readonly overflow: RelayStackChangesOverflow }): JsonObject {
+  const { overflow } = input;
+  return shaped(relayStackChangesOverflowSchema, {
+    type: EVENT_RELAY_STACK_CHANGES_OVERFLOW,
+    n: input.n,
+    values_omitted: overflow.values_omitted,
+    total_body_changes: overflow.total_body_changes,
+    total_header_changes: overflow.total_header_changes,
+    omitted_body_changes: overflow.omitted_body_changes,
+    omitted_header_changes: overflow.omitted_header_changes,
+    omitted_body_added_bytes: overflow.omitted_body_added_bytes,
+    omitted_body_removed_bytes: overflow.omitted_body_removed_bytes,
+    omitted_header_added_bytes: overflow.omitted_header_added_bytes,
+    omitted_header_removed_bytes: overflow.omitted_header_removed_bytes,
+    total_header_added_bytes: overflow.total_header_added_bytes,
+    total_header_removed_bytes: overflow.total_header_removed_bytes,
+    changes_sha256: overflow.changes_sha256,
+    body_changes_sha256: overflow.body_changes_sha256,
+    header_changes_sha256: overflow.header_changes_sha256,
+    body_jcs_sha256: overflow.body_jcs_sha256,
+  });
+}
+
+/** `relay_stack.appended_texts`: deduplicated preimage texts of registered templates appended across attempts. */
+export function relayStackAppendedTextsEvent(input: { readonly texts: readonly RelayAppendedText[]; readonly omitted: bigint }): JsonObject {
+  return shaped(relayStackAppendedTextsSchema, {
+    type: EVENT_RELAY_STACK_APPENDED_TEXTS,
+    texts: input.texts.map((entry) => ({
+      template_id: entry.template_id,
+      position: entry.position,
+      text_sha256: entry.text_sha256,
+      text: entry.text,
+    })),
+    omitted: input.omitted,
+  });
+}
+
+/**
+ * `relay_stack.model`: egress-verified requested model (or null) and forwarded upstream model for attempt `n`.
+ * Throws in `shaped()` (fail closed) if either model name violates `stackModelNameSchema` (empty, > 512 UTF-8 bytes,
+ * control characters, or lone surrogates).
+ */
+export function relayStackModelEvent(input: { readonly n: bigint; readonly requestedModel: string | null; readonly upstreamModel: string }): JsonObject {
+  return shaped(relayStackModelSchema, {
+    type: EVENT_RELAY_STACK_MODEL,
+    n: input.n,
+    requested_model: input.requestedModel,
+    upstream_model: input.upstreamModel,
+  });
+}
+
 /**
  * The per-attempt `request.forwarded` from egress's `attempt` record: `bodySha256` is its bare-hex
  * `body_sha256`, written as §7.4's `body_hash` (`sha256:` + hex); `bodyJcsSha256` its
@@ -1475,6 +1717,9 @@ export function isStackEventLog(events: readonly Json[]): boolean {
       type === EVENT_ATTEMPT_STARTED ||
       type === EVENT_RELAY_STACK_APPENDED ||
       type === EVENT_RELAY_STACK_CHANGED ||
+      type === EVENT_RELAY_STACK_CHANGES_OVERFLOW ||
+      type === EVENT_RELAY_STACK_APPENDED_TEXTS ||
+      type === EVENT_RELAY_STACK_MODEL ||
       type === EVENT_UPSTREAM_RESPONSE ||
       type === EVENT_ATTEMPT_REFUSED ||
       type === EVENT_RELAY_STACK_FEED_INCOMPLETE
@@ -1542,6 +1787,9 @@ export type EventLogProblem =
   | "served_codex_mismatch"
   | "feed_incomplete_position"
   | "unrecorded_without_feed_incomplete"
+  | "changes_overflow_mismatch"
+  | "appended_texts_position"
+  | "appended_texts_mismatch"
   | "peer_entry_position"
   // An entry's outer receipt of a forwarded request (docs/confidential-lane-stack-routing.md §4.8):
   | "peer_foreign_event"
@@ -1791,7 +2039,7 @@ function checkPeerOrder(events: readonly Json[], types: readonly (string | undef
 }
 
 /** Where an open attempt group is: what its last grammar event was. */
-type AttemptStage = "started" | "modified" | "appended" | "changed" | "forwarded";
+type AttemptStage = "started" | "modified" | "appended" | "changed" | "changed_overflow" | "model" | "forwarded";
 
 /** The grammar event an attempt stage was reached by, for an order message. */
 const STAGE_EVENTS: Readonly<Record<AttemptStage, string>> = Object.freeze({
@@ -1799,6 +2047,8 @@ const STAGE_EVENTS: Readonly<Record<AttemptStage, string>> = Object.freeze({
   modified: EVENT_REQUEST_MODIFIED,
   appended: EVENT_RELAY_STACK_APPENDED,
   changed: EVENT_RELAY_STACK_CHANGED,
+  changed_overflow: EVENT_RELAY_STACK_CHANGES_OVERFLOW,
+  model: EVENT_RELAY_STACK_MODEL,
   forwarded: EVENT_REQUEST_FORWARDED,
 });
 
@@ -1807,9 +2057,10 @@ const STAGE_EVENTS: Readonly<Record<AttemptStage, string>> = Object.freeze({
  *
  *     request.received
  *     peer.entry?
- *     ( attempt.started  request.modified*  relay_stack.appended?  relay_stack.changed?  request.forwarded  upstream.response
- *     | attempt.started  request.modified*  relay_stack.appended?  relay_stack.changed?  request.forwarded  attempt.refused   (a dial code)
- *     | attempt.started  attempt.refused                                                                                        (a check code) )*
+ *     ( attempt.started  request.modified*  relay_stack.appended?  relay_stack.changed?  relay_stack.changes_overflow?  relay_stack.model?  request.forwarded  upstream.response
+ *     | attempt.started  request.modified*  relay_stack.appended?  relay_stack.changed?  relay_stack.changes_overflow?  relay_stack.model?  request.forwarded  attempt.refused   (a dial code)
+ *     | attempt.started  attempt.refused                                                                                                                                         (a check code) )*
+ *     relay_stack.appended_texts?
  *     relay_stack.feed_incomplete?
  *     response.returned
  *
@@ -1884,10 +2135,15 @@ function checkStackOrder(events: readonly Json[], types: readonly (string | unde
   if (entries.length > 1) push("stack_event_repeated", "peer.entry appears more than once");
   if (entries.some((index) => index !== 1)) push("peer_entry_position", "peer.entry is the event right after request.received (§4.8)");
 
-  let open: { n: bigint | null; stage: AttemptStage } | null = null;
+  let open: { n: bigint | null; stage: AttemptStage; changed?: Json; overflow?: Json } | null = null;
   let next = 1n;
   let vendorAnswered = false;
   let expandedSeen = false;
+  // Deduplicated template append keys (`template_id\0position\0text_sha256`) across all attempts,
+  // and the single optional `relay_stack.appended_texts` event after all attempts.
+  const appendedKeys = new Set<string>();
+  let appendedTextsAt: number | null = null;
+  let appendedTextsEvent: Json | null = null;
   // Where the entry's record of the relay's calls stopped (relay_stack.feed_incomplete), and the
   // upstream.response events whose end it never recorded (`unrecorded`).
   let feedIncompleteAt: number | null = null;
@@ -1921,6 +2177,7 @@ function checkStackOrder(events: readonly Json[], types: readonly (string | unde
           push("attempt_incomplete", `attempt ${String(open.n)} has no upstream.response or attempt.refused before event ${index}`);
           close();
         }
+        if (appendedTextsAt !== null) push("appended_texts_position", `attempt.started at event ${index} follows relay_stack.appended_texts, which stands after all attempts`);
         if (feedIncompleteAt !== null) push("feed_incomplete_position", `attempt.started at event ${index} follows relay_stack.feed_incomplete, after which nothing was recorded`);
         const n = get(event, "n");
         const number = typeof n === "bigint" ? n : null;
@@ -1938,7 +2195,7 @@ function checkStackOrder(events: readonly Json[], types: readonly (string | unde
         else if (open.stage !== "started" && open.stage !== "modified") push("attempt_order", `request.modified at event ${index} follows ${STAGE_EVENTS[open.stage]}`);
         else open.stage = "modified";
         break;
-      case EVENT_RELAY_STACK_APPENDED:
+      case EVENT_RELAY_STACK_APPENDED: {
         if (open === null) {
           outside(index, type);
           break;
@@ -1946,20 +2203,117 @@ function checkStackOrder(events: readonly Json[], types: readonly (string | unde
         sameAttempt(index, type);
         if (open.stage !== "started" && open.stage !== "modified") push("attempt_order", `relay_stack.appended at event ${index} follows ${open.stage === "appended" ? "another relay_stack.appended" : STAGE_EVENTS[open.stage]}`);
         else open.stage = "appended";
+        const list = get(event, "appended");
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            if (!isObject(item)) continue;
+            const tid = get(item, "template_id");
+            const pos = get(item, "position");
+            const sha = get(item, "text_sha256");
+            if (typeof tid === "string" && typeof pos === "string" && typeof sha === "string") {
+              appendedKeys.add(`${tid}\0${pos}\0${sha}`);
+            }
+          }
+        }
         break;
+      }
       case EVENT_RELAY_STACK_CHANGED:
         if (open === null) {
           outside(index, type);
           break;
         }
         sameAttempt(index, type);
-        if (open.stage === "changed" || open.stage === "forwarded") push("attempt_order", `relay_stack.changed at event ${index} follows ${open.stage === "changed" ? "another relay_stack.changed" : STAGE_EVENTS[open.stage]}`);
-        else open.stage = "changed";
+        if (open.stage === "changed" || open.stage === "changed_overflow" || open.stage === "model" || open.stage === "forwarded") {
+          push("attempt_order", `relay_stack.changed at event ${index} follows ${open.stage === "changed" ? "another relay_stack.changed" : STAGE_EVENTS[open.stage]}`);
+        } else {
+          open.stage = "changed";
+          open.changed = event;
+        }
+        break;
+      case EVENT_RELAY_STACK_CHANGES_OVERFLOW: {
+        if (open === null) {
+          outside(index, type);
+          break;
+        }
+        sameAttempt(index, type);
+        if (open.stage !== "changed") {
+          push("attempt_order", `relay_stack.changes_overflow at event ${index} must immediately follow relay_stack.changed (follows ${STAGE_EVENTS[open.stage]})`);
+          break;
+        }
+        open.stage = "changed_overflow";
+        open.overflow = event;
+        const changed = open.changed;
+        if (changed !== undefined) {
+          const changedBody = get(changed, "body");
+          const changedHeaders = get(changed, "headers");
+          const changedValues = get(changed, "values");
+          const changedOmitted = get(changed, "omitted");
+          const changedAdded = get(changed, "added_bytes");
+          const changedRemoved = get(changed, "removed_bytes");
+          const valuesOmitted = get(event, "values_omitted");
+          const totalBody = get(event, "total_body_changes");
+          const totalHeaders = get(event, "total_header_changes");
+          const omittedBody = get(event, "omitted_body_changes");
+          const omittedHeaders = get(event, "omitted_header_changes");
+          const omittedBodyAdded = get(event, "omitted_body_added_bytes");
+          const omittedBodyRemoved = get(event, "omitted_body_removed_bytes");
+          if (
+            Array.isArray(changedBody) &&
+            Array.isArray(changedHeaders) &&
+            typeof changedValues === "string" &&
+            typeof changedOmitted === "bigint" &&
+            typeof changedAdded === "bigint" &&
+            typeof changedRemoved === "bigint" &&
+            typeof valuesOmitted === "boolean" &&
+            typeof totalBody === "bigint" &&
+            typeof totalHeaders === "bigint" &&
+            typeof omittedBody === "bigint" &&
+            typeof omittedHeaders === "bigint" &&
+            typeof omittedBodyAdded === "bigint" &&
+            typeof omittedBodyRemoved === "bigint"
+          ) {
+            if (valuesOmitted !== (changedValues === "omitted")) {
+              push("changes_overflow_mismatch", `relay_stack.changes_overflow at event ${index} values_omitted=${String(valuesOmitted)} disagrees with relay_stack.changed values=${changedValues}`);
+            }
+            if (omittedBody + omittedHeaders !== changedOmitted) {
+              push("changes_overflow_mismatch", `relay_stack.changes_overflow at event ${index} omitted counts (${omittedBody} + ${omittedHeaders}) do not sum to relay_stack.changed omitted (${changedOmitted})`);
+            }
+            if (BigInt(changedBody.length) + omittedBody !== totalBody) {
+              push("changes_overflow_mismatch", `relay_stack.changes_overflow at event ${index} total_body_changes (${totalBody}) does not match listed (${changedBody.length}) + omitted (${omittedBody})`);
+            }
+            if (BigInt(changedHeaders.length) + omittedHeaders !== totalHeaders) {
+              push("changes_overflow_mismatch", `relay_stack.changes_overflow at event ${index} total_header_changes (${totalHeaders}) does not match listed (${changedHeaders.length}) + omitted (${omittedHeaders})`);
+            }
+            if (omittedBodyAdded > changedAdded || omittedBodyRemoved > changedRemoved) {
+              push("changes_overflow_mismatch", `relay_stack.changes_overflow at event ${index} omitted body bytes exceed relay_stack.changed totals`);
+            }
+          }
+        }
+        break;
+      }
+      case EVENT_RELAY_STACK_MODEL:
+        if (open === null) {
+          outside(index, type);
+          break;
+        }
+        sameAttempt(index, type);
+        if (open.stage === "model" || open.stage === "forwarded") {
+          push("attempt_order", `relay_stack.model at event ${index} follows ${open.stage === "model" ? "another relay_stack.model" : STAGE_EVENTS[open.stage]}`);
+        } else {
+          open.stage = "model";
+        }
         break;
       case EVENT_REQUEST_FORWARDED:
         if (open === null) outside(index, type);
         else if (open.stage === "forwarded") push("attempt_order", `a second request.forwarded at event ${index} in attempt ${String(open.n)}`);
         else {
+          if (open.overflow !== undefined) {
+            const overflowJcs = get(open.overflow, "body_jcs_sha256");
+            const forwardedJcs = get(event, "body_jcs_sha256");
+            if (typeof overflowJcs === "string" && typeof forwardedJcs === "string" && overflowJcs !== forwardedJcs) {
+              push("changes_overflow_mismatch", `relay_stack.changes_overflow body_jcs_sha256 (${overflowJcs}) disagrees with request.forwarded body_jcs_sha256 (${forwardedJcs})`);
+            }
+          }
           open.stage = "forwarded";
           const record = open.n === null ? undefined : attemptsByNumber.get(open.n);
           if (record !== undefined) record.path = get(event, "path");
@@ -1987,7 +2341,7 @@ function checkStackOrder(events: readonly Json[], types: readonly (string | unde
         }
         sameAttempt(index, type);
         const code = get(event, "code");
-        if (open.stage === "modified" || open.stage === "appended" || open.stage === "changed") {
+        if (open.stage === "modified" || open.stage === "appended" || open.stage === "changed" || open.stage === "changed_overflow" || open.stage === "model") {
           push("attempt_order", `attempt.refused at event ${index} follows the attempt's ops but no request.forwarded`);
         } else if (open.stage === "forwarded" && !(STACK_DIAL_REFUSAL_CODES as readonly unknown[]).includes(code)) {
           push("attempt_refused_code", `attempt.refused at event ${index} follows request.forwarded but ${String(code)} is not a dial failure`);
@@ -1998,6 +2352,18 @@ function checkStackOrder(events: readonly Json[], types: readonly (string | unde
         close();
         break;
       }
+      case EVENT_RELAY_STACK_APPENDED_TEXTS:
+        if (open !== null) {
+          push("attempt_incomplete", `attempt ${String(open.n)} has no upstream.response or attempt.refused before relay_stack.appended_texts at event ${index}`);
+          close();
+        }
+        if (appendedTextsAt !== null) push("appended_texts_position", `relay_stack.appended_texts appears again at event ${index}`);
+        else if (feedIncompleteAt !== null) push("appended_texts_position", `relay_stack.appended_texts at event ${index} follows relay_stack.feed_incomplete`);
+        else {
+          appendedTextsAt = index;
+          appendedTextsEvent = event;
+        }
+        break;
       case EVENT_RELAY_STACK_FEED_INCOMPLETE:
         if (open !== null) {
           push("attempt_incomplete", `attempt ${String(open.n)} has no upstream.response or attempt.refused before relay_stack.feed_incomplete at event ${index}`);
@@ -2018,7 +2384,7 @@ function checkStackOrder(events: readonly Json[], types: readonly (string | unde
         break;
       case EVENT_REQUEST_CONTINUATION_EXPANDED:
         if (expandedSeen) push("continuation_expanded_repeated", "request.continuation_expanded appears more than once");
-        else if (open !== null || next > 1n || feedIncompleteAt !== null) push("continuation_expanded_position", "request.continuation_expanded must precede every attempt");
+        else if (open !== null || next > 1n || appendedTextsAt !== null || feedIncompleteAt !== null) push("continuation_expanded_position", "request.continuation_expanded must precede every attempt");
         expandedSeen = true;
         break;
       default:
@@ -2028,6 +2394,25 @@ function checkStackOrder(events: readonly Json[], types: readonly (string | unde
   if (open !== null) {
     push("attempt_incomplete", `attempt ${String((open as { n: bigint | null }).n)} is not closed`);
     close();
+  }
+  if (appendedTextsEvent !== null) {
+    const texts = get(appendedTextsEvent, "texts");
+    const omitted = get(appendedTextsEvent, "omitted");
+    if (Array.isArray(texts) && typeof omitted === "bigint") {
+      for (let i = 0; i < texts.length; i += 1) {
+        const entry = texts[i];
+        if (!isObject(entry)) continue;
+        const tid = get(entry, "template_id");
+        const pos = get(entry, "position");
+        const sha = get(entry, "text_sha256");
+        if (typeof tid === "string" && typeof pos === "string" && typeof sha === "string" && !appendedKeys.has(`${tid}\0${pos}\0${sha}`)) {
+          push("appended_texts_mismatch", `relay_stack.appended_texts entry ${i} (${tid}) does not match any attempt's relay_stack.appended`);
+        }
+      }
+      if (BigInt(texts.length) + omitted !== BigInt(appendedKeys.size)) {
+        push("appended_texts_mismatch", `relay_stack.appended_texts accounts for ${BigInt(texts.length) + omitted} template(s), attempts appended ${appendedKeys.size} distinct template(s)`);
+      }
+    }
   }
   for (const index of unrecordedAt) {
     if (feedIncompleteAt === null || feedIncompleteAt < index) {
@@ -2127,6 +2512,32 @@ export function checkEventShape(event: Json): string | null {
   return checkEvent(event, type);
 }
 
+/** Every event type recognized by this version of `@gray/attest`'s event-log schemas (`checkEvent`). */
+export const KNOWN_EVENT_TYPES = Object.freeze([
+  EVENT_REQUEST_RECEIVED,
+  EVENT_REQUEST_FORWARDED,
+  EVENT_RESPONSE_RETURNED,
+  EVENT_UPSTREAM_VERIFIED,
+  EVENT_RELAY_POLICY_APPLIED,
+  EVENT_RELAY_POLICY_REFUSED,
+  EVENT_REQUEST_MODIFIED,
+  EVENT_REQUEST_TRANSLATED,
+  EVENT_REQUEST_CONTINUATION_EXPANDED,
+  EVENT_ATTEMPT_STARTED,
+  EVENT_RELAY_STACK_APPENDED,
+  EVENT_RELAY_STACK_CHANGED,
+  EVENT_RELAY_STACK_CHANGES_OVERFLOW,
+  EVENT_RELAY_STACK_APPENDED_TEXTS,
+  EVENT_RELAY_STACK_MODEL,
+  EVENT_UPSTREAM_RESPONSE,
+  EVENT_ATTEMPT_REFUSED,
+  EVENT_RELAY_STACK_FEED_INCOMPLETE,
+  EVENT_PEER_ENTRY,
+  EVENT_PEER_FORWARDED,
+  EVENT_PEER_ANSWERED,
+  EVENT_PEER_FAILED,
+] as const);
+
 /** The shape problem of one known event, or null (unknown types are accepted as they are). */
 function checkEvent(event: Json, type: string): string | null {
   let schemas: readonly z.ZodType[];
@@ -2142,6 +2553,12 @@ function checkEvent(event: Json, type: string): string | null {
     schemas = [relayStackAppendedSchema];
   } else if (type === EVENT_RELAY_STACK_CHANGED) {
     schemas = [relayStackChangedSchema];
+  } else if (type === EVENT_RELAY_STACK_CHANGES_OVERFLOW) {
+    schemas = [relayStackChangesOverflowSchema];
+  } else if (type === EVENT_RELAY_STACK_APPENDED_TEXTS) {
+    schemas = [relayStackAppendedTextsSchema];
+  } else if (type === EVENT_RELAY_STACK_MODEL) {
+    schemas = [relayStackModelSchema];
   } else if (type === EVENT_UPSTREAM_RESPONSE) {
     schemas = [upstreamResponseSchema];
   } else if (type === EVENT_ATTEMPT_REFUSED) {

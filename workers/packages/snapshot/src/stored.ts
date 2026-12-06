@@ -1,4 +1,4 @@
-import { SNAPSHOT_FORMAT, type Snapshot } from "./snapshot.ts";
+import { assertSnapshotPreferencesLoaded, SNAPSHOT_FORMAT, type Snapshot } from "./snapshot.ts";
 import { decodeSnapshot } from "./storage.ts";
 
 /**
@@ -80,6 +80,9 @@ export function readStoredSnapshot(value: ArrayBuffer | null, metadata: unknown,
   let snapshot: Snapshot;
   try {
     snapshot = decodeSnapshot(new Uint8Array(value));
+    if (snapshot !== null && typeof snapshot === "object" && !Array.isArray(snapshot)) {
+      assertSnapshotPreferencesLoaded(snapshot);
+    }
   } catch (error) {
     return { ok: false, reason: "unreadable", detail: error instanceof Error ? error.message : String(error) };
   }

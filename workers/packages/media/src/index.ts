@@ -67,6 +67,7 @@ export {
   type JobBinding,
   type JobPricing,
   type JobStatus,
+  type MediaTimers,
   type MissingRule,
   type Observed,
   type StreamMediaHooks,

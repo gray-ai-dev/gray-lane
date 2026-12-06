@@ -10,7 +10,7 @@ import { StackEventDigester, stackBodyDigest } from "@gray/lane";
 import { platformTimers } from "../client.ts";
 import { addReceiptEvents, bodyHashOf, laneOutcomeWord, laneUsage, latencyBand, responseHash } from "../lane/hooks.ts";
 import { bindLateInners } from "../lane/peer-inner.ts";
-import { persistReceipts, retentionOf } from "../lane/receipts.ts";
+import { peerRelayKeysOf, persistReceipts, retentionOf } from "../lane/receipts.ts";
 import type { LanePeerCall } from "../lane/peer-model.ts";
 import { failureNames } from "../lane/run-common.ts";
 import { addStackReceipt, peerTraceOf } from "../lane/stack.ts";
@@ -209,6 +209,7 @@ export async function finishPeer(run: LaneReceiptRun, lane: LaneDeps, receiptId:
       model: run.facts.model,
       workloadKeysetDigest: lane.state.keysetDigest,
       ...retentionOf(lane.state.receipts),
+      ...peerRelayKeysOf(run.stackPeer.peerCalls),
       endpoint: run.path,
       method: run.request.method,
       servedAt: BigInt(Math.floor(run.deps.clock() / 1000)),

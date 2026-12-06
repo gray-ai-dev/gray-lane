@@ -62,6 +62,12 @@ export interface DeclineSlotDurable {
    * across DO evictions, and re-arms automatically if a failed probe escalates to a newer `restUntil`.
    */
   readonly asymmetricAlertedUntil?: number;
+  /**
+   * True when this slot's decline streak/rest originated from requests that passed the route's
+   * `accepted_clients` check (`clientAdmitted: true`, B2). On an exempt route (`declineRestExempt: true`),
+   * only admitted-client slots survive config sync, hold recovery probe leases, or emit asymmetric alerts.
+   */
+  readonly admitted?: true;
 }
 
 /** Per-mode decline-rest slots stored on `RootDurable`. */
@@ -201,6 +207,39 @@ export function projectDeclineRestView(slots: DeclineSlotsDurable): { readonly d
   };
 }
 
+/** Per-mode decline-rest state projected into `RootHealth` and `ops/route-health`. */
+export interface DeclineSlotHealth {
+  readonly untilMs: number | null;
+  readonly step: number;
+  readonly streak: number;
+}
+
+/** Route-level decline-rest health across both modes plus whether client-policy exemption is active. */
+export interface DeclineRestHealth {
+  readonly exempt: boolean;
+  readonly stream: DeclineSlotHealth;
+  readonly buffered: DeclineSlotHealth;
+}
+
+/** Builds a compact per-mode decline-rest health summary from durable slot state. */
+export function declineSlotHealthOf(slot: DeclineSlotDurable | undefined): DeclineSlotHealth {
+  const until = slot?.restUntil ?? 0;
+  return {
+    untilMs: until > 0 ? until : null,
+    step: slot?.backoffStep ?? 0,
+    streak: slot?.streak ?? 0,
+  };
+}
+
+/** Builds route-level decline-rest health for `RootHealth` and `ops/route-health`. */
+export function declineRestHealthOf(slots: DeclineSlotsDurable, exempt: boolean): DeclineRestHealth {
+  return {
+    exempt,
+    stream: declineSlotHealthOf(slots.stream),
+    buffered: declineSlotHealthOf(slots.buffered),
+  };
+}
+
 export interface SlotStepResult {
   readonly slot: DeclineSlotDurable | undefined;
   readonly changed: boolean;
@@ -213,15 +252,117 @@ export function clearDeclineSlot(slot: DeclineSlotDurable | undefined): SlotStep
   return { slot: undefined, changed: true, viewChanged: (slot?.restUntil ?? 0) > 0 };
 }
 
+/** Result of updating `declineRestExempt` configuration against persisted mode slots (`applyDeclineRestExemptConfig`). */
+export interface DeclineRestExemptTransition {
+  readonly exempt: boolean;
+  readonly slots: DeclineSlotsDurable;
+  readonly changed: boolean;
+  readonly viewChanged: boolean;
+}
+
+/** Input to the pure decline-rest probe claim decision (`decideDeclineProbeClaim`). */
+export interface DeclineProbeClaimDecisionInput {
+  readonly slot: DeclineSlotDurable | undefined;
+  readonly now: number;
+  readonly exempt: boolean;
+  readonly clientAdmitted: boolean;
+  readonly sameExistingClaim: boolean;
+  readonly circuitQuarantinedUntil: number | null;
+}
+
+/** Pure outcome of evaluating a decline-rest probe claim before falling back to circuit-breaker probes. */
+export type DeclineProbeClaimDecision =
+  | { readonly kind: "not_resting" }
+  | { readonly kind: "idempotent"; readonly probeId: string; readonly leaseUntil: number }
+  | { readonly kind: "refuse"; readonly reason: "cooling" | "probe_in_flight"; readonly retryAt: number }
+  | { readonly kind: "grant" };
+
+/**
+ * Pure configuration transition for `declineRestExempt`:
+ * - When `nextExempt === true`: preserves any active `admitted: true` slot (so periodic `configure()` calls
+ *   never wipe an active admitted-client rest), while clearing any non-admitted pre-policy slots immediately
+ *   and flagging `viewChanged` if a cleared slot held `restUntil > 0`.
+ * - When `nextExempt === false`: clears `exempt`, keeps existing slots untouched.
+ * - When `nextExempt === undefined`: no-op.
+ */
+export function applyDeclineRestExemptConfig(
+  slots: DeclineSlotsDurable,
+  wasExempt: boolean,
+  nextExempt: boolean | undefined,
+): DeclineRestExemptTransition {
+  if (nextExempt === undefined) return { exempt: wasExempt, slots, changed: false, viewChanged: false };
+  if (!nextExempt) {
+    return { exempt: false, slots, changed: wasExempt, viewChanged: false };
+  }
+  const keepStream = !isDeclineSlotEmpty(slots.stream) && slots.stream?.admitted === true ? slots.stream : undefined;
+  const keepBuffered = !isDeclineSlotEmpty(slots.buffered) && slots.buffered?.admitted === true ? slots.buffered : undefined;
+  const streamCleared = !isDeclineSlotEmpty(slots.stream) && keepStream === undefined;
+  const bufferedCleared = !isDeclineSlotEmpty(slots.buffered) && keepBuffered === undefined;
+  const viewChanged =
+    (streamCleared && (slots.stream?.restUntil ?? 0) > 0) ||
+    (bufferedCleared && (slots.buffered?.restUntil ?? 0) > 0);
+  const changed = !wasExempt || streamCleared || bufferedCleared;
+  const nextSlots: DeclineSlotsDurable = {
+    ...(keepStream === undefined ? {} : { stream: keepStream }),
+    ...(keepBuffered === undefined ? {} : { buffered: keepBuffered }),
+  };
+  return { exempt: true, slots: nextSlots, changed, viewChanged };
+}
+
+/**
+ * Pure decision for decline-rest probe claims (`EndpointRootCore.claimProbe`):
+ * - Non-resting slots, or stale non-admitted slots on an exempt route, return `not_resting`.
+ * - Active admitted-client rests on an exempt route refuse unchecked (`!clientAdmitted`) callers
+ *   with `cooling` (`retryAt: slot.restUntil <= now`, zero shard cache poison) so only admitted
+ *   requests consume recovery probe leases.
+ */
+export function decideDeclineProbeClaim(input: DeclineProbeClaimDecisionInput): DeclineProbeClaimDecision {
+  const { slot, now, exempt, clientAdmitted, sameExistingClaim, circuitQuarantinedUntil } = input;
+  const restUntil = slot?.restUntil ?? 0;
+  if (restUntil <= 0) return { kind: "not_resting" };
+  if (exempt && slot?.admitted !== true) return { kind: "not_resting" };
+  if (slot!.probe != null && sameExistingClaim && now <= slot!.probe.leaseUntil) {
+    return { kind: "idempotent", probeId: slot!.probe.id, leaseUntil: slot!.probe.leaseUntil };
+  }
+  if (now < restUntil) {
+    return { kind: "refuse", reason: "cooling", retryAt: Math.max(restUntil, circuitQuarantinedUntil ?? restUntil) };
+  }
+  if (circuitQuarantinedUntil !== null && now < circuitQuarantinedUntil) {
+    return { kind: "refuse", reason: "cooling", retryAt: circuitQuarantinedUntil };
+  }
+  if (slot!.probe != null && now <= slot!.probe.leaseUntil) {
+    return { kind: "refuse", reason: "probe_in_flight", retryAt: slot!.probe.leaseUntil };
+  }
+  if (exempt && !clientAdmitted) {
+    return { kind: "refuse", reason: "cooling", retryAt: restUntil };
+  }
+  return { kind: "grant" };
+}
+
 /**
  * Extends a mode's consecutive `relay_declined` streak while not resting. Trips decline-rest
  * once `nextStreak >= DECLINE_REST_MIN_STREAK && now - startMs >= DECLINE_REST_MIN_SPAN_MS`.
+ *
+ * B2 exemption rule: when `exempt === true` (route declares non-empty `accepted_clients`) and
+ * `clientAdmitted === false` (request was not checked against `accepted_clients`, e.g. pre-filter
+ * lane entry), the decline is ignored without modifying or clearing any existing slot state.
+ * When `clientAdmitted === true` (or `exempt === false`), declines count normally and stamp
+ * `admitted: true` whenever `clientAdmitted` is set.
  */
-export function recordSlotDeclines(slot: DeclineSlotDurable | undefined, count: number, spanMs: number, now: number): SlotStepResult {
+export function recordSlotDeclines(
+  slot: DeclineSlotDurable | undefined,
+  count: number,
+  spanMs: number,
+  now: number,
+  exempt = false,
+  clientAdmitted = false,
+): SlotStepResult {
+  if (exempt && !clientAdmitted) return { slot, changed: false, viewChanged: false };
   if (count <= 0 || (slot?.restUntil ?? 0) > 0) return { slot, changed: false, viewChanged: false };
   const prevStreak = slot?.streak ?? 0;
   const startMs = prevStreak === 0 || slot?.streakStartMs === undefined ? Math.max(0, now - Math.max(0, spanMs)) : slot.streakStartMs;
   const nextStreak = prevStreak + count;
+  const admitted = clientAdmitted || slot?.admitted === true;
   if (nextStreak >= DECLINE_REST_MIN_STREAK && now - startMs >= DECLINE_REST_MIN_SPAN_MS) {
     const step = slot?.backoffStep ?? 0;
     const backoffMs = declineBackoffMs(step);
@@ -233,6 +374,7 @@ export function recordSlotDeclines(slot: DeclineSlotDurable | undefined, count: 
         backoffStep: nextStep,
         restUntil: now + backoffMs,
         probe: null,
+        ...(admitted ? { admitted: true as const } : {}),
       },
       changed: true,
       viewChanged: true,
@@ -243,14 +385,28 @@ export function recordSlotDeclines(slot: DeclineSlotDurable | undefined, count: 
       ...(slot ?? {}),
       streak: nextStreak,
       streakStartMs: startMs,
+      ...(admitted ? { admitted: true as const } : {}),
     },
     changed: true,
     viewChanged: false,
   };
 }
 
-/** Settles a decline-rest recovery probe outcome for one mode slot. */
-export function settleDeclineProbeSlot(slot: DeclineSlotDurable | undefined, probeId: string, signal: DeclineSignal, now: number): SlotStepResult {
+/**
+ * Settles a decline-rest recovery probe outcome for one mode slot.
+ *
+ * B2 exemption rule: when `exempt === true` and `clientAdmitted === false`, a `declined` probe never
+ * re-arms or escalates backoff (releases the lease on an `admitted` slot, or clears a stale non-admitted
+ * slot). An admitted probe (`clientAdmitted === true`) on an exempt route escalates normally (`5m -> 15m -> 60m`).
+ */
+export function settleDeclineProbeSlot(
+  slot: DeclineSlotDurable | undefined,
+  probeId: string,
+  signal: DeclineSignal,
+  now: number,
+  exempt = false,
+  clientAdmitted = false,
+): SlotStepResult {
   const matched = slot?.probe != null && slot.probe.id === probeId;
   if (signal === "neutral") {
     if (!matched) return { slot, changed: false, viewChanged: false };
@@ -258,15 +414,23 @@ export function settleDeclineProbeSlot(slot: DeclineSlotDurable | undefined, pro
   }
   if (signal === "declined") {
     if (!matched) return { slot, changed: false, viewChanged: false };
+    if (exempt && !clientAdmitted) {
+      if (slot!.admitted === true) {
+        return { slot: { ...slot!, probe: null }, changed: true, viewChanged: false };
+      }
+      return clearDeclineSlot(slot);
+    }
     const step = slot?.backoffStep ?? 0;
     const backoffMs = declineBackoffMs(step);
     const nextStep = nextDeclineBackoffStep(step);
+    const admitted = clientAdmitted || slot?.admitted === true;
     return {
       slot: {
         ...slot!,
         backoffStep: nextStep,
         restUntil: now + backoffMs,
         probe: null,
+        ...(admitted ? { admitted: true as const } : {}),
       },
       changed: true,
       viewChanged: true,
@@ -281,6 +445,9 @@ export function settleDeclineProbeSlot(slot: DeclineSlotDurable | undefined, pro
  * the opposite mode is not resting, has no active decline streak, and dialed traffic within
  * `DECLINE_ASYMMETRIC_SERVED_WINDOW_MS`.
  *
+ * When `exempt === true`, only a failing slot created by admitted-client declines (`failing.admitted === true`)
+ * can raise an asymmetric alert; non-admitted slots on exempt routes never alert.
+ *
  * Once `restUntilMs <= now` (expired rest with no further traffic on the failing mode), or once
  * `asymmetricAlertedUntil === restUntilMs`, returns `null` so the alert never repeats every 30 min.
  */
@@ -288,9 +455,11 @@ export function asymmetricDeclineMode(
   slots: DeclineSlotsDurable,
   lastDialedAt: Readonly<Record<DeclineMode, number | null>>,
   now: number,
+  exempt = false,
 ): DeclineAsymmetricAlert | null {
   for (const failingMode of DECLINE_MODES) {
     const failing = slots[failingMode];
+    if (exempt && failing?.admitted !== true) continue;
     const restUntilMs = failing?.restUntil ?? 0;
     const backoffStep = failing?.backoffStep ?? 0;
     if (restUntilMs <= now || backoffStep < DECLINE_ASYMMETRIC_MIN_STEP) continue;

@@ -1,4 +1,4 @@
-import { consoleOriginList, type GatewayConfig } from "@gray/config";
+import { consoleOriginList, type GatewayConfig } from "@gray/config/gateway";
 import { publicOrigins, type Origins } from "@gray/errors";
 
 /**

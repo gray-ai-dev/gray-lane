@@ -1,5 +1,5 @@
 import { ReceiptBuilder, StackEventsChain, type SignedReceipt } from "@gray/attest";
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { ApiError, ERROR_BODY_WAIT_MS, isErrorBody } from "@gray/errors";
 import { isObject, parseStrictBytes, readSerdeBytes, toJsonString, type Json } from "@gray/json";
 import { stackBodyDigest, StackEventDigester, type LaneProtocol } from "@gray/lane";
@@ -58,7 +58,7 @@ import {
 } from "./stack.ts";
 import { stackRouteAccountIds, type StackRelayConfig, type StackRelayRoute, type StackViolationFound } from "./stack-config.ts";
 import { DEBUG_ANSWER_CAPTURE_MAX_BYTES } from "./stack-debug.ts";
-import type { CapturedCall } from "./stack-debug-record.ts";
+import { sanitizeCapturedAttempt, type CapturedCall } from "./stack-debug-record.ts";
 import { grayOwnsEnding, relayFaulted } from "./stack-fault.ts";
 import { stackRequestBody } from "./stack-rewrite.ts";
 import type { LaneState, StackTransport } from "./types.ts";
@@ -465,7 +465,7 @@ class BackendRun {
         query: stackRawQuery(input.request.url),
         headers,
         body: input.body,
-        attempts: [...call.feed.attempts.values()].sort((left, right) => left.n - right.n),
+        attempts: [...call.feed.attempts.values()].sort((left, right) => left.n - right.n).map(sanitizeCapturedAttempt),
         answer: { status: this.#status, stream: this.#answerStream, outcome: ended.outcome, code: ended.code, servedAttempt: call.served?.n ?? null, bytes: answer, size: this.#writtenBytes },
       });
     } catch (error) {
@@ -528,9 +528,10 @@ class BackendRun {
       ...(ended.outcome === "relay_failed" && this.#readsVendorEvent && isObject(vendorEvent) && toJsonString(vendorEvent).length <= VENDOR_EVENT_MAX_BYTES
         ? { vendor_event: vendorEvent as Record<string, unknown> }
         : {}),
-      // A token count the container answered with an error of its own before any vendor call: its status, to an entry that
-      // reads it, which takes 404, 405 and 501 for a container without a count path (relay standard section 2).
-      ...(this.#input.countTokens === true && ended.outcome === "not_dialed" && ended.code === "relay_error_status" && call?.relayStatus !== null && call?.relayStatus !== undefined && this.#readsRelayStatus
+      // A container error before any vendor call (`not_dialed` + `relay_error_status`): carry its HTTP status to an entry
+      // that reads `relay_status`, so token counts read 404/405/501 and generation requests treat relay-local 4xx as
+      // request-caused rather than a route availability failure.
+      ...(ended.outcome === "not_dialed" && ended.code === "relay_error_status" && call?.relayStatus !== null && call?.relayStatus !== undefined && this.#readsRelayStatus
         ? { relay_status: BigInt(call.relayStatus) }
         : {}),
       // A served buffered Codex answer's hosted tool calls, counted from its stream, to an entry that reads them.
@@ -1140,6 +1141,7 @@ class BackendRun {
         peerEntry: { keysetDigest: envelope.entry, receiptId: envelope.receipt_id, rid: envelope.rid, n: envelope.n },
         calls: [call],
         returned: this.#returned(call, ended),
+        ...(input.config === null ? {} : { appendTexts: input.config.appendTexts }),
       });
       return await builder.finalize(input.state.receiptKey, input.state.receiptKeyId);
     } catch (error) {

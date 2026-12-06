@@ -1,4 +1,5 @@
 import { HOSTED_TOOL_NAMES, SERVICE_TIER_NAMES, isProtocol, type HostedToolName, type Protocol, type ServiceTierName } from "@gray/protocol";
+export { isProtocol };
 import { parsePlain } from "@gray/json";
 import { mappingFingerprint, type ProviderEndpoint, type VerificationRecord } from "./control.ts";
 import type { ProbeCost } from "./evidence.ts";
@@ -12,6 +13,10 @@ import type { ProbeCost } from "./evidence.ts";
  */
 
 export const MAX_PRICE_MICROUSD_PER_MILLION = 1_000_000_000_000;
+
+export function offerKey(endpointId: string, model: string, protocol: Protocol): string {
+  return `${endpointId}\u0000${model}\u0000${protocol}`;
+}
 /** A unit price may reach $100 a unit (MAX_UNIT_PRICE_MICROUSD_PER_MILLION). */
 export const MAX_UNIT_PRICE_MICROUSD_PER_MILLION = 100_000_000_000_000;
 /** A per-call hosted tool price may reach $100 per call (in micro-USD). */

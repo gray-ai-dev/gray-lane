@@ -45,7 +45,7 @@ export function continuationStoreTiming(run: HoldRun, phase: "pre" | "post"): St
     get timeoutMs() {
       return phase === "pre" ? budget.preWait(capMs) : budget.postWait(capMs);
     },
-    ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers, clock: run.deps.clock }),
+    ...(run.deps.waitTimers === undefined ? {} : { clockTimers: run.deps.waitTimers }),
   };
 }
 

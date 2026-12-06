@@ -1,4 +1,5 @@
 import { releaseWithRetry, settleWithRetry, type ReleaseInput, type ReleaseResult, type RetryTimers, type RetryTiming, type SettleInput, type ShardLocator } from "@gray/account";
+import { WITHHELD_BUDGET_MS } from "@gray/config/gateway";
 
 /**
  * A withheld answer's hold, resolved after its client was answered (docs/request-path-availability.md M8): a settlement the
@@ -20,8 +21,8 @@ import { releaseWithRetry, settleWithRetry, type ReleaseInput, type ReleaseResul
 
 /** Per-attempt timeout for background hold release / withheld resolution (2x measured staging account.release p99 = 2,366 ms -> 5,000 ms). */
 export const WITHHELD_ATTEMPT_MS = 5_000;
-/** Total retry budget for background hold release / withheld resolution (3 attempts inside Cloudflare's 30 s waitUntil minus 7 s content reserve). */
-export const WITHHELD_BUDGET_MS = 15_000;
+/** Total retry budget for background hold release / withheld resolution (single source of truth in `@gray/config`). */
+export { WITHHELD_BUDGET_MS };
 /** Jittered delay window before a delayed background settle/release after foreground hit an overloaded DO shard. */
 export const OVERLOADED_SETTLE_DELAY_MIN_MS = 2_000;
 export const OVERLOADED_SETTLE_DELAY_MAX_MS = 4_000;

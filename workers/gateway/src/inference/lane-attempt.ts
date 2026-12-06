@@ -11,6 +11,7 @@ import { CONVERSATION_DOMAIN, deriveAffinity } from "../lane/affinity.ts";
 import { VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneHeaders, lanePolicyRefused, laneUpstreamOf, policyStep, receiptDraft } from "../lane/hooks.ts";
+import { LANE_POLICY_LEASE_GRACE_MS, lanePolicyCapacityError } from "../lane/policy-admission.ts";
 import { codexBackend, storeOffBackend } from "../lane/plan.ts";
 import { ExpandedBodyTooLargeError, type ExpandZeroRetentionResult } from "../lane/responses-continuation.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
@@ -21,7 +22,7 @@ import { laneVendor, relayOf } from "./attempt-pure.ts";
 import { laneFailureCode } from "./errors.ts";
 import { type StackRoutesRun, stackRoute } from "./stack-routes.ts";
 import type { Attempt, Dispatch, LanePick, LanePolicyAnswer, LanePolicyStep, Prepared } from "./types.ts";
-import { type RequestBodyRun, upstreamPromptUnits } from "./request-body.ts";
+import { type RequestBodyRun, inputTokenBound, upstreamPromptUnits } from "./request-body.ts";
 import { type ZdrRun, laneZdrExpansionFor } from "./zdr.ts";
 
 /** What lane-attempt.ts needs of the run beyond its state: the steps of other sections it calls. */
@@ -100,7 +101,7 @@ export async function laneAttempt(run: LaneAttemptRun, route: Route, o: Dispatch
       picked = await lane.schedulers(relayId).pickFor({
         vendor,
         model: route.record.upstreamModel,
-        inputTokens: units?.bodyBound() ?? 0n,
+        inputTokens: inputTokenBound(run, units) ?? 0n,
         // The mode the vendor is asked in: a Codex route's Responses request always streams (D129).
         stream: run.facts.stream === true || (vendor === "chatgpt_codex" && prepared.protocol === "open_ai_responses"),
         attempt: BigInt(index),
@@ -314,9 +315,36 @@ export async function lanePolicyStep(run: LaneAttemptRun, o: Dispatch, prepared:
   const key = lanePolicyCacheKey(relayId, protocol, o.canonical.model, bodyTag);
   let decision = run.laneRelays.lanePolicy.get(key);
   if (decision === undefined) {
-    const running = runLanePolicy(run, lane, relayId, protocol as LaneProtocol, o.canonical.model, policyBody);
-    if (running === null) return { kind: "pass" };
-    decision = running;
+    const record = lane.policies.get(relayId);
+    if (record === undefined) return { kind: "pass" };
+    let release: (() => void) | null = null;
+    if (lane.policyAdmission !== undefined) {
+      const granted = await lane.policyAdmission.acquire({
+        keyId: run.caller.key?.keyId ?? "anonymous",
+        now: run.deps.clock,
+        sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+        signal: run.request.signal,
+        leaseMs: lane.timing.policyStepMs + LANE_POLICY_LEASE_GRACE_MS,
+        deadlineMs: answerDeadline,
+      });
+      if (!granted.ok) {
+        if (granted.aborted) return { kind: "stop", stop: "client_left" };
+        return { kind: "stop", stop: null, error: lanePolicyCapacityError(granted.scope, granted.retryAfterSeconds) };
+      }
+      release = granted.release;
+    }
+    let running: Promise<LanePolicyAnswer> | null;
+    try {
+      running = runLanePolicy(run, lane, relayId, protocol as LaneProtocol, o.canonical.model, policyBody);
+    } catch (error) {
+      release?.();
+      throw error;
+    }
+    if (running === null) {
+      release?.();
+      return { kind: "pass" };
+    }
+    decision = release === null ? running : running.finally(release);
     run.laneRelays.lanePolicy.set(key, decision);
   }
   const answer = await decision;

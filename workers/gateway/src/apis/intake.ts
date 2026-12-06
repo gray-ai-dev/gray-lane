@@ -9,6 +9,7 @@ import { type ApiRequest, type MediaRoute, decodeApi, serviceableApi, takesForm 
 import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, modeSourceOf, resolveRoutingParams, takeRouting as takeRoutingParams } from "@gray/routing";
 import { modelScopeRefusal } from "../auth.ts";
 import { defaultClientLeftGuard } from "../client.ts";
+import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
 import { laneRoutingParamsInBody } from "../lane/hooks.ts";
@@ -66,6 +67,7 @@ export async function serveRequest(run: ApiRunCore): Promise<Response> {
   // Non-replay media requests rely on `AccountShardDO` (`admit()` / `countKeyRate`) under `shard_admitted` so a
   // Postgres outage does not funnel traffic through a single `AccountRootDO`; `replayEntryVideo` runs bounded
   // `verifyStaleKey` before touching `VideoStore` when `Idempotency-Key` is present on a stale snapshot.
+  const edgeClockTimers = authClockTimers(clock, run.deps.waitTimers);
   const auth = await authenticateCustomerEdge({
     url,
     headers: run.request.headers,
@@ -74,7 +76,7 @@ export async function serveRequest(run: ApiRunCore): Promise<Response> {
     source: run.deps.source,
     background: (p) => run.ctx.waitUntil(p),
     outbound: run.outbound,
-    clock,
+    ...(edgeClockTimers === undefined ? {} : { clockTimers: edgeClockTimers }),
     startedAt: run.started,
     waitBudgetMs: snapshotLeft,
     stalePolicy: { kind: "shard_admitted" },
@@ -277,7 +279,7 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   const { cfg, clock } = run.deps;
   run.admission = "routes";
   const now = clock();
-  const live = snapshot.routes.filter((r) => routeServes(r.expiresAt, now) && !releaseOutdated(r, now) && r.model === api.model && r.protocol === run.protocol && tierAdmitted(run.preference, r));
+  const live = snapshot.routes.filter((r) => routeServes(r.expiresAt, now) && !releaseOutdated(r, now) && r.availabilityDown !== true && r.model === api.model && r.protocol === run.protocol && tierAdmitted(run.preference, r));
   const records = live.filter((r) => !api.stream || streams(r));
   // A streamed request that only routes without streaming could take is told which capability it needs (400
   // `unsupported_capability` naming streaming, apis/mod.rs `capability_unproved`), not to retry for a provider.

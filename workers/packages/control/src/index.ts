@@ -3,6 +3,7 @@
  * claims), shared by the console and the gateway's snapshot.
  */
 export * from "./capabilities.ts";
+export * from "./endpoint-origin.ts";
 export * from "./endpoint.ts";
 export * from "./streaming.ts";
 export * from "./lane.ts";

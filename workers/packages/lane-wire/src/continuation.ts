@@ -44,10 +44,12 @@ export const CONTINUATION_MODEL_MAX_LENGTH = 256;
 export const CONTINUATION_STATE_MAX_LENGTH = 700_000;
 /** Maximum total sealed-state UTF-8 bytes returned by a single `continuation.pin` answer (safely below `BRIDGE_RESPONSE_MAX_BYTES`). */
 export const CONTINUATION_PIN_MAX_SEALED_BYTES = 6 * 1024 * 1024;
-/** The longest TTL in milliseconds for encrypted zero-retention continuation state (24 hours). */
-export const CONTINUATION_STATE_MAX_TTL_MS = 24 * 3600 * 1000;
+/** The longest TTL in milliseconds for encrypted zero-retention continuation state (2 hours). */
+export const CONTINUATION_STATE_MAX_TTL_MS = 2 * 3600 * 1000;
 /** Request body limit for `continuation.bind` carrying sealed zero-retention state (2 MiB). */
 export const CONTINUATION_BIND_MAX_BYTES = 2 * 1024 * 1024;
+/** Maximum wire `timeout_ms` a lane entry may request for `continuation.pin` (matches `CONTINUATION_CALL_TIMEOUT_MS` max). */
+export const CONTINUATION_PIN_MAX_TIMEOUT_MS = 6_000;
 
 const UTF8 = new TextEncoder();
 
@@ -61,7 +63,14 @@ const sealedStateSchema = z
   .refine((value) => value.isWellFormed() && UTF8.encode(value).byteLength <= CONTINUATION_STATE_MAX_LENGTH, `a well-formed string of at most ${CONTINUATION_STATE_MAX_LENGTH} UTF-8 bytes`);
 const reference = z.object({ kind: referenceKind, reference: hashedReferenceSchema }).strict();
 const bindReference = z.object({ kind: referenceKind, reference: hashedReferenceSchema, sealed: sealedStateSchema.optional() }).strict();
-const sealedHitSchema = z.object({ kind: referenceKind, reference: hashedReferenceSchema, sealed: sealedStateSchema }).strict();
+const sealedHitSchema = z
+  .object({
+    kind: referenceKind,
+    reference: hashedReferenceSchema,
+    sealed: sealedStateSchema,
+    state_expires_at_ms: uintSchema.optional(),
+  })
+  .strict();
 const references = z.array(reference).min(1).max(CONTINUATION_MAX_REFERENCES);
 const bindReferences = z.array(bindReference).min(1).max(CONTINUATION_MAX_REFERENCES);
 const model = z
@@ -70,17 +79,50 @@ const model = z
   .max(CONTINUATION_MODEL_MAX_LENGTH)
   .refine((value) => value.isWellFormed(), "a string of Unicode scalar values");
 const stateTtlMsSchema = uintSchema.min(1n, "state_ttl_ms must be positive").max(BigInt(CONTINUATION_STATE_MAX_TTL_MS), `state_ttl_ms is at most ${CONTINUATION_STATE_MAX_TTL_MS}`);
+const pinTimeoutMsSchema = uintSchema.min(1n, "timeout_ms must be positive").max(BigInt(CONTINUATION_PIN_MAX_TIMEOUT_MS), `timeout_ms is at most ${CONTINUATION_PIN_MAX_TIMEOUT_MS}`);
 
-export const continuationPinRequestSchema = z.object({ workspace_id: id, references }).strict();
+export const continuationPinRequestSchema = z
+  .object({
+    workspace_id: id,
+    references,
+    /** Opt-in flag sent by Z24+ entries so the bridge includes `state_expires_at_ms` without breaking older Z23 strict readers. */
+    include_state_expiry: z.literal(true).optional(),
+    /** Opt-in flag sent by Z24+ entries so the bridge includes `parent_tokens` and `has_media` without breaking older Z23 strict readers. */
+    include_parent_bounds: z.literal(true).optional(),
+    /** Opt-in flag sent by Z24+ entries so the bridge includes `parent_model` without breaking older strict readers (Z23 / PR #1474). */
+    include_parent_model: z.literal(true).optional(),
+    /** Opt-in bridge budget in ms sent by Z24+ entries (outer wait minus answer margin); absent on older Z23 entries. */
+    timeout_ms: pinTimeoutMsSchema.optional(),
+  })
+  .strict();
 export type ContinuationPinRequestDto = z.infer<typeof continuationPinRequestSchema>;
 
 export const continuationPinAnswerSchema = z.union([
-  z.object({ outcome: z.literal("pinned"), endpoint_id: id, sealed: z.array(sealedHitSchema).max(CONTINUATION_MAX_REFERENCES).optional() }).strict(),
+  z
+    .object({
+      outcome: z.literal("pinned"),
+      endpoint_id: id,
+      sealed: z.array(sealedHitSchema).max(CONTINUATION_MAX_REFERENCES).optional(),
+      parent_tokens: uintSchema.optional(),
+      has_media: z.boolean().optional(),
+      parent_model: model.optional(),
+    })
+    .strict(),
   z.object({ outcome: z.enum(["missing", "conflict", "unavailable", "too_large"]) }).strict(),
 ]);
 export type ContinuationPinAnswerDto = z.infer<typeof continuationPinAnswerSchema>;
 
-export const continuationBindRequestSchema = z.object({ workspace_id: id, endpoint_id: id, model, references: bindReferences, state_ttl_ms: stateTtlMsSchema.optional() }).strict();
+export const continuationBindRequestSchema = z
+  .object({
+    workspace_id: id,
+    endpoint_id: id,
+    model,
+    references: bindReferences,
+    state_ttl_ms: stateTtlMsSchema.optional(),
+    parent_tokens: uintSchema.optional(),
+    has_media: z.boolean().optional(),
+  })
+  .strict();
 export type ContinuationBindRequestDto = z.infer<typeof continuationBindRequestSchema>;
 
 export const continuationBindAnswerSchema = z.object({ bound: uintSchema, failed: uintSchema }).strict();
@@ -105,11 +147,19 @@ export interface ContinuationSealedHit {
   readonly kind: ContinuationReferenceKind;
   readonly reference: string;
   readonly sealed: string;
+  readonly stateExpiresAt?: number;
 }
 
 /** What a pin found, as the lane and the bridge hold it. */
 export type ContinuationPin =
-  | { readonly outcome: "pinned"; readonly endpointId: string; readonly sealed?: readonly ContinuationSealedHit[] }
+  | {
+      readonly outcome: "pinned";
+      readonly endpointId: string;
+      readonly sealed?: readonly ContinuationSealedHit[];
+      readonly parentModel?: string;
+      readonly parentTokens?: number;
+      readonly hasMedia?: boolean;
+    }
   | { readonly outcome: "missing" | "conflict" | "unavailable" | "too_large" };
 
 function checked<T>(schema: z.ZodType<T>, value: unknown): T {
@@ -124,8 +174,22 @@ export function continuationTarget(workspaceId: string): string {
   return `${CONTINUATION_TARGET_PREFIX}${workspaceId}`;
 }
 
-export function continuationPinRequestDtoOf(input: { readonly workspaceId: string; readonly references: readonly ContinuationReference[] }): ContinuationPinRequestDto {
-  return checked(continuationPinRequestSchema, { workspace_id: input.workspaceId, references: input.references.map((ref) => ({ kind: ref.kind, reference: ref.reference })) });
+export function continuationPinRequestDtoOf(input: {
+  readonly workspaceId: string;
+  readonly references: readonly ContinuationReference[];
+  readonly includeStateExpiry?: boolean;
+  readonly includeParentBounds?: boolean;
+  readonly includeParentModel?: boolean;
+  readonly timeoutMs?: number;
+}): ContinuationPinRequestDto {
+  return checked(continuationPinRequestSchema, {
+    workspace_id: input.workspaceId,
+    references: input.references.map((ref) => ({ kind: ref.kind, reference: ref.reference })),
+    ...(input.includeStateExpiry === true ? { include_state_expiry: true as const } : {}),
+    ...(input.includeParentBounds === true ? { include_parent_bounds: true as const } : {}),
+    ...(input.includeParentModel === true ? { include_parent_model: true as const } : {}),
+    ...(input.timeoutMs === undefined ? {} : { timeout_ms: asBigint(input.timeoutMs, "timeout_ms") }),
+  });
 }
 
 export function continuationPinAnswerDtoOf(pin: ContinuationPin): ContinuationPinAnswerDto {
@@ -133,15 +197,41 @@ export function continuationPinAnswerDtoOf(pin: ContinuationPin): ContinuationPi
   return checked(continuationPinAnswerSchema, {
     outcome: "pinned",
     endpoint_id: pin.endpointId,
-    ...(pin.sealed === undefined || pin.sealed.length === 0 ? {} : { sealed: pin.sealed.map((entry) => ({ kind: entry.kind, reference: entry.reference, sealed: entry.sealed })) }),
+    ...(pin.sealed === undefined || pin.sealed.length === 0
+      ? {}
+      : {
+          sealed: pin.sealed.map((entry) => ({
+            kind: entry.kind,
+            reference: entry.reference,
+            sealed: entry.sealed,
+            ...(entry.stateExpiresAt === undefined ? {} : { state_expires_at_ms: asBigint(entry.stateExpiresAt, "state_expires_at_ms") }),
+          })),
+        }),
+    ...(pin.parentTokens === undefined ? {} : { parent_tokens: asBigint(pin.parentTokens, "parent_tokens") }),
+    ...(pin.hasMedia === undefined ? {} : { has_media: pin.hasMedia }),
+    ...(pin.parentModel === undefined ? {} : { parent_model: pin.parentModel }),
   });
 }
 
 export function continuationPinOf(dto: ContinuationPinAnswerDto): ContinuationPin {
   if (dto.outcome !== "pinned") return { outcome: dto.outcome };
-  return dto.sealed === undefined || dto.sealed.length === 0
-    ? { outcome: "pinned", endpointId: dto.endpoint_id }
-    : { outcome: "pinned", endpointId: dto.endpoint_id, sealed: dto.sealed.map((entry) => ({ kind: entry.kind, reference: entry.reference, sealed: entry.sealed })) };
+  return {
+    outcome: "pinned",
+    endpointId: dto.endpoint_id,
+    ...(dto.sealed === undefined || dto.sealed.length === 0
+      ? {}
+      : {
+          sealed: dto.sealed.map((entry) => ({
+            kind: entry.kind,
+            reference: entry.reference,
+            sealed: entry.sealed,
+            ...(entry.state_expires_at_ms === undefined ? {} : { stateExpiresAt: asNumber(entry.state_expires_at_ms, "state_expires_at_ms") }),
+          })),
+        }),
+    ...(dto.parent_model === undefined ? {} : { parentModel: dto.parent_model }),
+    ...(dto.parent_tokens === undefined ? {} : { parentTokens: asNumber(dto.parent_tokens, "parent_tokens") }),
+    ...(dto.has_media === undefined ? {} : { hasMedia: dto.has_media }),
+  };
 }
 
 export function continuationBindRequestDtoOf(input: {
@@ -150,6 +240,8 @@ export function continuationBindRequestDtoOf(input: {
   readonly model: string;
   readonly references: readonly ContinuationBindReference[];
   readonly stateTtlMs?: number;
+  readonly parentTokens?: number;
+  readonly hasMedia?: boolean;
 }): ContinuationBindRequestDto {
   return checked(continuationBindRequestSchema, {
     workspace_id: input.workspaceId,
@@ -161,6 +253,8 @@ export function continuationBindRequestDtoOf(input: {
       ...(ref.sealed === undefined ? {} : { sealed: ref.sealed }),
     })),
     ...(input.stateTtlMs === undefined ? {} : { state_ttl_ms: asBigint(input.stateTtlMs, "state_ttl_ms") }),
+    ...(input.parentTokens === undefined ? {} : { parent_tokens: asBigint(input.parentTokens, "parent_tokens") }),
+    ...(input.hasMedia === undefined ? {} : { has_media: input.hasMedia }),
   });
 }
 

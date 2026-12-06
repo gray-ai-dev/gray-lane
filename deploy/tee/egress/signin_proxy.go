@@ -63,21 +63,38 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 		writeError(rec, http.StatusForbidden, errorBody{Error: errLoginHostRefused})
 	}
 	host, port, err := net.SplitHostPort(r.Host)
-	if err != nil || port != signInConnectHostPort || host != strings.ToLower(host) {
+	if err != nil || port != signInConnectHostPort {
 		refuseHost()
 		return
 	}
 	gate := s.ops.signInLeaseGate(st, accountID, true)
 	if !gate.known {
+		if host != strings.ToLower(host) {
+			refuseHost()
+			return
+		}
 		refuse(errLoginAccountUnknown)
 		return
 	}
 	if gate.held {
+		if host != strings.ToLower(host) {
+			refuseHost()
+			return
+		}
 		refuse(errLoginHeld)
 		return
 	}
+	if name := placeholderInHost(host); name != "" {
+		s.ops.recordNonWholeValuePlaceholder(gate.vendor, accountID, placeholderLocURLHost, name)
+		if s.ops.enforceWholeValuePlaceholders {
+			refuse(errLoginPlaceholderNotWholeValue)
+			return
+		}
+		refuseHost()
+		return
+	}
 	// A host of the row's calls; for a password account also one of its sign-in steps' (signin_rows.go).
-	if !signInRows[gate.vendor].tunnelHost(host, gate.password) {
+	if host != strings.ToLower(host) || !signInRows[gate.vendor].tunnelHost(host, gate.password) {
 		refuseHost()
 		return
 	}
@@ -228,6 +245,15 @@ func (s *server) tunnelCall(rec *responseRecorder, r *http.Request, entry *reque
 		return
 	}
 	if requestHost := strings.ToLower(r.Host); requestHost != host && requestHost != host+":"+signInConnectHostPort {
+		if name := placeholderInHost(r.Host); name != "" {
+			if vendor := s.ops.accountVendor(accountID); vendor != "" {
+				s.ops.recordNonWholeValuePlaceholder(vendor, accountID, placeholderLocURLHost, name)
+				if s.ops.enforceWholeValuePlaceholders {
+					refuse(errLoginPlaceholderNotWholeValue)
+					return
+				}
+			}
+		}
 		refuse(errLoginHostRefused)
 		return
 	}

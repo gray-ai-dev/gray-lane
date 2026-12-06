@@ -1,4 +1,4 @@
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { DEFAULT_RANKING_CONFIG, type RankingConfig } from "@gray/routing";
 import type { CircuitSettings } from "./circuit.ts";
 import type { RankingFeedLimits } from "./ranking-feed.ts";
@@ -49,6 +49,13 @@ export interface EndpointSettings {
   readonly shardMax: number;
   /** The longest a request waits for the root: a borrow, or a probe lease. */
   readonly rootCallTimeoutMs: number;
+  /**
+   * Minimum delay before an endpoint root's lazily armed startup alarm runs to refit a restored buffered-estimate
+   * window or push a startup record revision; paired with `startupAlarmJitterMs` (default freshness bound 5 s..30 s).
+   */
+  readonly startupAlarmMinMs: number;
+  /** Deterministic per-root jitter span added to `startupAlarmMinMs` (`startupAlarmDelayMs`). */
+  readonly startupAlarmJitterMs: number;
   /** How long a recovery probe that went out holds back requests with nowhere else to go before they go on as trials. */
   readonly recoveryWaitMs: number;
   /** Each workspace's retry budget at the route, and what a repeat after a server error costs (the low-budget mark). */
@@ -83,6 +90,8 @@ export function endpointSettings(cfg: GatewayConfig): EndpointSettings {
     shardTargetRps: cfg.endpointShardTargetRps,
     shardMax: cfg.endpointShardMax,
     rootCallTimeoutMs: cfg.endpointRootCallTimeoutMs,
+    startupAlarmMinMs: cfg.endpointRootStartupAlarmMinMs,
+    startupAlarmJitterMs: cfg.endpointRootStartupAlarmJitterMs,
     recoveryWaitMs: cfg.endpointRecoveryWaitMs,
     retryBudgetTokens: cfg.retryBudgetTokens,
     retryTransientCost: cfg.retryTransientCost,
@@ -145,4 +154,26 @@ export function headroom(n: number, settings: EndpointSettings): number {
  */
 export function inDoubtMs(settings: EndpointSettings): number {
   return settings.permitMaxMs + settings.unobservedWorkMs;
+}
+
+/** Pure zero-I/O 32-bit FNV-1a hash of `text` for deterministic per-root alarm spread. */
+export function fnv1a32(text: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Deterministic startup alarm delay for `rootName`: `minMs + (fnv1a32(rootName) % (jitterMs + 1))`.
+ * Spreads post-deploy startup refit/push alarms across `[minMs, minMs + jitterMs]` (default `5 s .. 30 s`),
+ * bounding quiet-route staleness to `minMs + jitterMs` with zero randomness and zero I/O.
+ */
+export function startupAlarmDelayMs(rootName: string, minMs: number, jitterMs: number): number {
+  const base = Math.max(0, Math.floor(minMs));
+  const span = Math.max(0, Math.floor(jitterMs));
+  if (span === 0) return base;
+  return base + (fnv1a32(rootName) % (span + 1));
 }

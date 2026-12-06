@@ -58,11 +58,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"hash"
 	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // stackAppendLimits bound one request's appends: at most maxItems texts of at most maxBytes UTF-8
@@ -104,6 +106,39 @@ func (e *stackCheckError) Error() string { return "stack check: " + e.part + ": 
 
 func stackCheckErr(part, reason string) error { return &stackCheckError{part: part, reason: reason} }
 
+// stackAppendedText is one registered template matched in a forwarded body, carrying its verified UTF-8 preimage.
+type stackAppendedText struct {
+	TemplateID string `json:"template_id"`
+	Position   string `json:"position"`
+	TextSHA256 string `json:"text_sha256"`
+	Text       string `json:"text"`
+}
+
+// stackAttemptModel records the customer's requested `/model` (nil when absent or non-string) and the
+// upstream `/model` verified in the forwarded body.
+type stackAttemptModel struct {
+	RequestedModel *string `json:"requested_model"`
+	UpstreamModel  string  `json:"upstream_model"`
+}
+
+// stackCheckDetail is the complete internal output of S18: the canonical S20a JSON answer plus structured
+// per-attempt details emitted as additive fields on egress's `attempt` feed record.
+type stackCheckDetail struct {
+	answer          json.RawMessage
+	bodyChangesMeta *stackBodyChangesMeta
+	appendedTexts   []stackAppendedText
+	model           *stackAttemptModel
+}
+
+type stackRequestDetailedCheck func(protocol string, received, forwarded []byte, rewrite json.RawMessage) (stackCheckDetail, string, error)
+
+// newStackRequestDetailedCheck returns S18 with structured per-attempt details under the given append limits.
+func newStackRequestDetailedCheck(limits stackAppendLimits) stackRequestDetailedCheck {
+	return func(protocol string, received, forwarded []byte, rewrite json.RawMessage) (stackCheckDetail, string, error) {
+		return checkStackRequestDetailed(limits, protocol, received, forwarded, rewrite)
+	}
+}
+
 // newStackRequestCheck is S18 with S20a's signature, under the given append limits. run wires it with
 // the flags' values.
 func newStackRequestCheck(limits stackAppendLimits) stackRequestCheck {
@@ -120,22 +155,45 @@ func checkStackRequest(protocol string, received, forwarded []byte, rewrite json
 }
 
 func checkStackRequestWith(limits stackAppendLimits, protocol string, received, forwarded []byte, rewrite json.RawMessage) (json.RawMessage, string, error) {
+	detail, refused, err := checkStackRequestDetailed(limits, protocol, received, forwarded, rewrite)
+	if err != nil || refused != "" {
+		return nil, refused, err
+	}
+	return detail.answer, "", nil
+}
+
+// stackModelNameMaxBytes matches gray-lane-rewrites-v1 `/model` max_bytes and @gray/attest RELAY_STACK_MODEL_MAX_BYTES.
+const stackModelNameMaxBytes = 512
+
+func validStackModelName(s string) bool {
+	if len(s) == 0 || len(s) > stackModelNameMaxBytes || !utf8.ValidString(s) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func checkStackRequestDetailed(limits stackAppendLimits, protocol string, received, forwarded []byte, rewrite json.RawMessage) (stackCheckDetail, string, error) {
 	slots, ok := stackAppendSlotsByProtocol[protocol]
 	if !ok {
-		return nil, "", stackCheckErr(stackPartProtocol, "not one of the lane's three protocols")
+		return stackCheckDetail{}, "", stackCheckErr(stackPartProtocol, "not one of the lane's three protocols")
 	}
 	spec, err := parseRewriteSpec(protocol, slots, rewrite)
 	if err != nil {
-		return nil, "", err
+		return stackCheckDetail{}, "", err
 	}
 	spec.limits = limits
 	receivedBody, err := bodyObject(received, stackPartReceived)
 	if err != nil {
-		return nil, "", err
+		return stackCheckDetail{}, "", err
 	}
 	forwardedBody, err := bodyObject(forwarded, stackPartForwarded)
 	if err != nil {
-		return nil, "", err
+		return stackCheckDetail{}, "", err
 	}
 	check := stackChecker{protocol: protocol, spec: spec}
 	for _, name := range unionNames(receivedBody.names, forwardedBody.names, spec.required) {
@@ -150,12 +208,12 @@ func checkStackRequestWith(limits stackAppendLimits, protocol string, received, 
 		}
 		if path != "" {
 			if cut, ok := fitRefusalPath(path); ok {
-				return nil, cut, nil
+				return stackCheckDetail{}, cut, nil
 			}
 			// No token fits: the refusal names the whole body. The seam has no non-empty pointer for
 			// that, and an empty refusedPath means accepted, so it travels as an error, which the
 			// listener answers as a refusal without a path (S32; attempt.refused's path is optional).
-			return nil, "", stackCheckErr(stackPartForwarded, "differs at a member whose name is longer than a receipt path")
+			return stackCheckDetail{}, "", stackCheckErr(stackPartForwarded, "differs at a member whose name is longer than a receipt path")
 		}
 	}
 	// S26 body_jcs_sha256 is exactly digestStackBody's value (stackJCSSHA256 is its body): the customer's
@@ -163,9 +221,37 @@ func checkStackRequestWith(limits stackAppendLimits, protocol string, received, 
 	// the strict gate, so this is the SHA-256 of its comparison form.
 	answer, err := check.encode(stackJCSSHA256(forwarded))
 	if err != nil {
-		return nil, "", stackCheckErr(stackPartRewrite, "the accepted ops could not be written")
+		return stackCheckDetail{}, "", stackCheckErr(stackPartRewrite, "the accepted ops could not be written")
 	}
-	return answer, "", nil
+	var appendedTexts []stackAppendedText
+	if len(check.appended) > 0 {
+		appendedTexts = make([]stackAppendedText, 0, len(check.appended))
+		for _, entry := range check.appended {
+			appendedTexts = append(appendedTexts, stackAppendedText{
+				TemplateID: entry.templateID,
+				Position:   entry.position,
+				TextSHA256: hex.EncodeToString(entry.sum[:]),
+				Text:       entry.text,
+			})
+		}
+	}
+	var attemptModel *stackAttemptModel
+	if upstreamModel, ok := stringOf(forwardedBody.members["model"]); ok && validStackModelName(upstreamModel) {
+		var requestedModel *string
+		if reqModel, ok := stringOf(receivedBody.members["model"]); ok && validStackModelName(reqModel) {
+			requestedModel = &reqModel
+		}
+		attemptModel = &stackAttemptModel{
+			RequestedModel: requestedModel,
+			UpstreamModel:  upstreamModel,
+		}
+	}
+	return stackCheckDetail{
+		answer:          answer,
+		bodyChangesMeta: check.bodyChangesMeta(),
+		appendedTexts:   appendedTexts,
+		model:           attemptModel,
+	}, "", nil
 }
 
 func bodyObject(body []byte, part string) (stackObject, error) {
@@ -213,6 +299,8 @@ type stackAppendEntry struct {
 	start      bool
 	bytes      int
 	sum        [sha256.Size]byte
+	// text is populated by matchAppends when the entry matches a forwarded body's exact preimage.
+	text string
 }
 
 // validTemplateID is @gray/lane's TEMPLATE_ID: /^[A-Za-z0-9_.:-]{1,128}$/.
@@ -520,12 +608,17 @@ type stackChecker struct {
 	modified []stackModifiedOp
 	appended []stackAppendEntry
 	// The relay's changes outside the declared rules (stack_changes.go): the entries kept, the byte totals of
-	// all of them, the count past stackChangeKeepMax, and whether a value was too long to keep.
-	changes       []stackChange
-	addedBytes    int64
-	removedBytes  int64
-	omitted       int
-	valuesOmitted bool
+	// all of them, the count past stackChangeKeepMax, whether a value was too long to keep, and streaming
+	// overflow accounting + O(1)-memory SHA-256 commitment over all body changes before truncation.
+	changes                 []stackChange
+	addedBytes              int64
+	removedBytes            int64
+	omitted                 int
+	valuesOmitted           bool
+	totalBodyChanges        int
+	omittedBodyAddedBytes   int64
+	omittedBodyRemovedBytes int64
+	bodyDiffHash            hash.Hash
 }
 
 type stackModifiedOp struct {
@@ -856,7 +949,9 @@ func (t *appendTally) take(start bool, text string) bool {
 		if entry.start == start && t.used&(1<<index) == 0 && entry.bytes == len(text) && entry.sum == sum {
 			t.used |= 1 << index
 			t.bytes += len(text)
-			t.uses = append(t.uses, entry)
+			matched := entry
+			matched.text = text
+			t.uses = append(t.uses, matched)
 			return true
 		}
 	}
@@ -1001,7 +1096,9 @@ func (s *textSearch) from(state textState) bool {
 			if entry.start == state.after || state.used&(1<<index) != 0 || !s.fits(state.at, index, limit) {
 				continue
 			}
-			s.uses = append(s.uses, entry)
+			matched := entry
+			matched.text = s.forwarded[state.at : state.at+entry.bytes]
+			s.uses = append(s.uses, matched)
 			if s.from(textState{at: state.at + entry.bytes, after: state.after, used: state.used | 1<<index}) {
 				return true
 			}

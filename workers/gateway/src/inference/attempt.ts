@@ -5,6 +5,7 @@
  */
 import { type AccountBlockGates, type BlockLease, type Outcome as EndpointOutcome, FREE_DELIVERY, type OutcomeMeasure } from "@gray/endpoint";
 import { ApiError, type AttemptFailure, type ClassifyContext, ERROR_BODY_LIMIT, type Next, type RefusedWith, type RestReading, type Outcome as RetryOutcome, agentRefusal, decideRest, signatureReference } from "@gray/errors";
+import type { RouteAttemptCode } from "@gray/lane-wire";
 import { type AnswerChecks, type CanonicalRequest, Overlay, UNCOUNTED_CHECKS, attemptOverlay } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY } from "@gray/routing";
 import { accountBlockIsolate } from "../account-blocks.ts";
@@ -17,7 +18,7 @@ import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
 import { isolateSessions } from "../preference.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { type Route, probeLeases, rankKeyOf } from "../routes.ts";
-import { attemptMeasures, countedChecks, dispatchRecord, unbudgeted } from "../sinks.ts";
+import { attemptMeasures, attemptRouteCode, countedChecks, dispatchRecord, unbudgeted } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
 import { TOOL_ID_CODES, toolIdIsolate } from "../tool-ids.ts";
 import { AttemptEvidence, type FailedEnd, wantsJson } from "../traffic-evidence.ts";
@@ -51,7 +52,7 @@ export interface AttemptRun extends ToolCallIdsRun, LaneAttemptRun {
  * affinity), but no answer was delivered: no account-block gate hears it (the server's `answer_delivered`), and its
  * record says Gray failed it.
  */
-export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointOutcome, upstreamMayStillWork: boolean, code: string | null, facts: ReleaseFacts & { readonly defer?: boolean; readonly errorBody?: Uint8Array; readonly rejected?: boolean; readonly answered?: boolean; readonly failure?: AttemptFailure } = {}): void {
+export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointOutcome, upstreamMayStillWork: boolean, code: string | null, facts: ReleaseFacts & { readonly defer?: boolean; readonly errorBody?: Uint8Array; readonly rejected?: boolean; readonly answered?: boolean; readonly failure?: AttemptFailure; readonly routeAttemptCode?: RouteAttemptCode; readonly routeAttemptRelayStatus?: number } = {}): void {
   if (attempt.ended) return;
   attempt.ended = true;
   // A stack VM's report of the stream it read for a buffered hop is the attempt's own timing from here, before its end
@@ -113,6 +114,7 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   run.log.attemptAt.set(permitKey(attempt.permit), recordAt);
   const streamed = upstreamStreamed(run, attempt);
   run.log.measuredAs.set(permitKey(attempt.permit), { inSession: attempt.inSession, streamed });
+  const routeClientAdmitted = record.acceptedClients !== undefined && record.acceptedClients.length > 0;
   run.log.attempts.push({
     endpointId: record.endpointId,
     operator: record.operator,
@@ -150,6 +152,10 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     ...(run.lane === null ? {} : { providerFailure: attempt.providerFailure === true }),
     // Its route's estimate as its ranking read it (r29), apart from the measures a held refusal replaces.
     ...(attempt.estimate === undefined ? {} : { rankedEstimate: attempt.estimate }),
+    // Closed-list stack `not_dialed` code (`@gray/lane-wire` `ROUTE_ATTEMPT_CODES`), never free text.
+    ...(facts.routeAttemptCode === undefined ? {} : { routeAttemptCode: facts.routeAttemptCode }),
+    ...(facts.routeAttemptRelayStatus === undefined ? {} : { routeAttemptRelayStatus: facts.routeAttemptRelayStatus }),
+    ...(routeClientAdmitted ? { clientAdmitted: true } : {}),
   });
   // F2 D9/D111: every pick the TEE made is reported. A lane attempt whose fetch took the body is
   // reported as what the vendor did with it; one that ended before the body was taken (connect,
@@ -160,7 +166,7 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   if (run.lane !== null && attempt.lane !== undefined && (attempt.sentToVendor === true || attempt.laneNotSentReport === true)) {
     laneAttemptEnded(run, attempt, outcome, code, attempt.sentToVendor === true);
   }
-  const { defer, errorBody: _errorBody, rejected: _rejected, answered: _answered, failure, ...rest } = facts;
+  const { defer, errorBody: _errorBody, rejected: _rejected, answered: _answered, failure, routeAttemptCode: _routeAttemptCode, routeAttemptRelayStatus: _routeAttemptRelayStatus, ...rest } = facts;
   // An answer its client got free goes back as @gray/endpoint's FREE_DELIVERY says (the server's
   // `FreeDelivery::attempt_end`; area circuit, op `delivered_free`): its route's success, saying so, never a
   // supplier failure of its circuit.
@@ -178,12 +184,26 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     // when it opened (`inSession`); a rate limit outside a session counts against no availability.
     attempt.inSession ? 1 : 0,
   ];
-  // Its record's route attempt carries the same measures (r15, docs/live-speed.md), in its upstream's form.
-  run.log.attempts[recordAt] = { ...run.log.attempts[recordAt]!, measures: attemptMeasures(released, measure, charged, streamed) };
+  // Its record's route attempt carries the same measures (r15, docs/live-speed.md), in its upstream's form,
+  // plus the closed-list attempt code for failures/rate-limits (N3 soak enforcement).
+  const measures = attemptMeasures(released, measure, charged, streamed);
+  const derivedCode = attemptRouteCode({
+    routeAttemptCode: facts.routeAttemptCode,
+    retryClass: attempt.retry?.cls,
+    measures,
+    outcome: ended,
+    rejected,
+  });
+  run.log.attempts[recordAt] = {
+    ...run.log.attempts[recordAt]!,
+    measures,
+    ...(derivedCode === undefined ? {} : { routeAttemptCode: derivedCode }),
+  };
   const est = estimationPoint(attempt, charged);
   const release: ReleaseFacts = {
     ...rest,
     stream: run.facts.stream === true,
+    ...(routeClientAdmitted ? { clientAdmitted: true } : {}),
     measure,
     ...(est === null ? {} : { est }),
     // The shard's view of the account-block gates hears the answer too (a refusal's block comes in `facts`).
@@ -494,7 +514,24 @@ export function bodyPastOutputLimit(run: AttemptRun, attempt: Attempt): "upstrea
  * A refusal held before it and replaced by this one is dropped. `errorBody`: the upstream's error body as
  * read, for the attempt's record in the content.
  */
-export function failAttempt(run: AttemptRun, d: Dispatcher, attempt: Attempt, outcome: RetryOutcome, error: ApiError, code: string, upstreamMayStillWork: boolean, answered = false, errorBody?: Uint8Array, unsent = false, declined = false, pacingRetryAfterMs?: number): void {
+export function failAttempt(
+  run: AttemptRun,
+  d: Dispatcher,
+  attempt: Attempt,
+  outcome: RetryOutcome,
+  error: ApiError,
+  code: string,
+  upstreamMayStillWork: boolean,
+  answered = false,
+  errorBody?: Uint8Array,
+  unsent = false,
+  declined = false,
+  pacingRetryAfterMs?: number,
+  availabilityOnly = false,
+  routeAttemptCode?: RouteAttemptCode,
+  keepActivity = false,
+  routeAttemptRelayStatus?: number,
+): void {
   // A later attempt that reached an upstream is the request's last answer in place of a stack relay's vendor error
   // passed over (`stackVendorPassedOver`); one that reached none (a connection, a relay's decline, Gray's own wait)
   // leaves it the answer.
@@ -532,7 +569,8 @@ export function failAttempt(run: AttemptRun, d: Dispatcher, attempt: Attempt, ou
   if (attempt.next !== "none") run.admitting.retryEvents.push({ kind: "retry_outcome", next: attempt.next, outcome: d.refused ? "refused" : "failed" });
   if (d.refused) run.admitting.retryEvents.push({ kind: "refusal", cls: outcome.class });
   if (previous !== null && d.held !== previous) dropHeld(run, previous);
-  failureEvidence(run, d, attempt, outcome, end, code);
+  // Stack `not_dialed` route failures count in availability/ranking/uptime only, not as vendor-blaming `provider_failure`.
+  if (!availabilityOnly) failureEvidence(run, d, attempt, outcome, end, code);
   // The code the attempt's close names (`Dispatcher::fail`): an attempt the dispatcher did not hold against its
   // route for the ids it sent says so (`unvouched`); one excused only for the length the originals added is
   // recorded as the size it is (inference.rs `failed_attempt_unblamed(Stop::RequestBodyLimit)`); no image drawn
@@ -544,9 +582,11 @@ export function failAttempt(run: AttemptRun, d: Dispatcher, attempt: Attempt, ou
     ...(end.refusal === undefined ? {} : { refusal: end.refusal }),
     ...(end.refusedAgain === true ? { refusedAgain: true } : {}),
     ...(end.deferred === true ? { defer: true } : {}),
-    ...(unsent ? { rejected: true } : {}),
+    ...(unsent && !keepActivity ? { rejected: true } : {}),
     ...(end.answered === true ? { answered: true } : {}),
     ...(end.failure === undefined ? {} : { failure: end.failure }),
+    ...(routeAttemptCode === undefined ? {} : { routeAttemptCode }),
+    ...(routeAttemptRelayStatus === undefined ? {} : { routeAttemptRelayStatus }),
   });
 }
 
@@ -669,7 +709,22 @@ export function settleHeld(run: AttemptRun, served: boolean): void {
   // It is counted in the mode its attempt was measured in (`upstreamStreamed`).
   const measuredAs = run.log.measuredAs.get(key);
   const measure: OutcomeMeasure = [at === undefined ? 0 : run.log.attempts[at]!.durationMs, null, 0, later.failure, measuredAs?.inSession === true ? 1 : 0];
-  if (at !== undefined) run.log.attempts[at] = { ...run.log.attempts[at]!, measures: attemptMeasures(failure, measure, false, measuredAs?.streamed ?? run.facts.stream === true) };
+  if (at !== undefined) {
+    const heldMeasures = attemptMeasures(failure, measure, false, measuredAs?.streamed ?? run.facts.stream === true);
+    const prevAttempt = run.log.attempts[at]!;
+    const heldCode = attemptRouteCode({
+      routeAttemptCode: prevAttempt.routeAttemptCode,
+      retryClass: prevAttempt.retryClass,
+      measures: heldMeasures,
+      outcome: prevAttempt.outcome,
+      rejected: prevAttempt.rejected,
+    });
+    run.log.attempts[at] = {
+      ...prevAttempt,
+      measures: heldMeasures,
+      ...(heldCode === undefined ? {} : { routeAttemptCode: heldCode }),
+    };
+  }
   const deferred = run.admitting.deferred.get(key);
   if (deferred !== undefined) {
     run.admitting.deferred.delete(key);

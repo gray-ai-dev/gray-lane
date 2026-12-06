@@ -5,7 +5,7 @@ import { ENTRY_ENDPOINT_PROTOCOLS, entryEndpointRoute } from "./endpoint-route.t
 import { trafficEnds } from "./expiry.ts";
 import type { ModelFacts, ModelLimits } from "./facts.ts";
 import { HOSTED_TOOL_NAMES, SERVICE_TIER_NAMES, type HostedToolName, type OfferLongContextTerms, type OfferServiceTierTerms, type RouteTag, type ServiceTierName } from "./offers.ts";
-import { snapshotRoutes, stackRouteNamesOnly, type Snapshot, type SnapshotRoute, type SnapshotRouting } from "./snapshot.ts";
+import { assertSnapshotPreferencesLoaded, routeAvailabilityEnforced, snapshotRoutes, stackRouteNamesOnly, type Snapshot, type SnapshotRoute, type SnapshotRouting } from "./snapshot.ts";
 
 /** A recipient record as the gateway reads it (@gray/content `RecipientRecord`). */
 export interface GatewayRecipient {
@@ -251,6 +251,10 @@ export interface GatewayRouteRecord {
   readonly trafficUntil?: number;
   /** The tag of a route whose supplier workspace has a public handle (`SnapshotRoute.tag`). Absent: an anonymous supplier's route. */
   readonly tag?: RouteTag;
+  /** True when live route availability marks this route down (`SnapshotRoute.availabilityDown`). */
+  readonly availabilityDown?: true;
+  /** Confirmed `@gray/client-apps` application ids admitted on this route; absent allows all clients. */
+  readonly acceptedClients?: readonly string[];
 }
 
 /** A workspace row of the gateway's view (`GatewayView.workspaces`). */
@@ -285,6 +289,8 @@ export function gatewayModelLimits(limits: ModelLimits): GatewayModelLimits {
 export interface GatewayView {
   readonly version: number;
   readonly keys: Readonly<Record<string, GatewayKeyRecord>>;
+  /** Sorted workspace IDs whose API keys are frozen (`SnapshotContent.frozenWorkspaces`, Step 2 of P1-091). Absent in Step 1. */
+  readonly frozenWorkspaces?: readonly string[];
   readonly routes: readonly GatewayRouteRecord[];
   /**
    * The limits of each routed model a source states one for (`Snapshot.modelLimits`), by model; a model
@@ -322,6 +328,8 @@ export interface GatewayView {
   readonly laneRelays: readonly GatewayLaneRelay[];
   /** Each workspace's stated routing default, by workspace id (`Snapshot.routingDefaults`; inference.rs `Snapshot.routing_defaults`). */
   readonly routingDefaults: Readonly<Record<string, string>>;
+  /** Whether the snapshot writer loaded workspace preferences and routing defaults cleanly (P0-13). */
+  readonly preferencesLoaded?: boolean;
   /** Every reference naming a registered endpoint, published or not (`Snapshot.registered`, routing::registered_refs). */
   readonly registered: readonly string[];
   /** Every registered public handle with its supplier workspace id (`SnapshotContent.handles`). Absent: none registered. */
@@ -415,7 +423,7 @@ function gatewayToolPrices(prices: Readonly<Partial<Record<HostedToolName, numbe
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function routeRecord(r: SnapshotRoute): GatewayRouteRecord | null {
+function routeRecord(r: SnapshotRoute, enforceAvailability = true): GatewayRouteRecord | null {
   // A route without an approved price serves only non-production fixtures in the server
   // (inference.rs UNQUOTED_CONCURRENCY); the gateway prices every route from its quote.
   const offer = r.offer;
@@ -478,6 +486,8 @@ function routeRecord(r: SnapshotRoute): GatewayRouteRecord | null {
     lane: laneRelayOf(r.config.lane),
     ...(r.trafficUntilMs === undefined ? {} : { trafficUntil: r.trafficUntilMs }),
     ...(r.tag === undefined ? {} : { tag: r.tag }),
+    ...(enforceAvailability && r.availabilityDown === true ? { availabilityDown: true as const } : {}),
+    ...(r.acceptedClients === undefined || r.acceptedClients.length === 0 ? {} : { acceptedClients: [...r.acceptedClients] }),
   };
 }
 
@@ -509,10 +519,11 @@ export function laneServedKey(model: string, protocol: Protocol): string {
  * left out. These are the verifiable routes (the `verifiable` preference); the main view carries the pairs alone, never
  * the routes (inference.rs `Snapshot.lane_served`).
  */
-export function laneServedOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRoutes">): Record<string, number> {
+export function laneServedOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRoutes" | "routeAvailabilityEnforce">): Record<string, number> {
+  const enforceAvailability = routeAvailabilityEnforced(snapshot);
   const served: Record<string, number> = {};
   for (const r of snapshotRoutes(snapshot)) {
-    if (r.config.auth !== "lane_relay" || r.offer === null || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r)) continue;
+    if (r.config.auth !== "lane_relay" || r.offer === null || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || (enforceAvailability && r.availabilityDown === true)) continue;
     const key = laneServedKey(r.mapping.requested_model, r.mapping.protocol);
     served[key] = Math.max(served[key] ?? 0, trafficEnds(Math.min(r.expires, r.offer.eligible_until) * 1000, r.trafficUntilMs));
   }
@@ -525,11 +536,12 @@ export function laneServedOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRo
  * (`routeRecord`), its price, capabilities and output allowance alone, offered until it stops getting traffic
  * (`expiresAt`: expiry.ts `trafficEnds`).
  */
-export function laneOffersOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRoutes">): GatewayLaneOffer[] {
+export function laneOffersOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRoutes" | "routeAvailabilityEnforce">): GatewayLaneOffer[] {
+  const enforceAvailability = routeAvailabilityEnforced(snapshot);
   const offers: GatewayLaneOffer[] = [];
   for (const r of snapshotRoutes(snapshot)) {
-    if (r.config.auth !== "lane_relay" || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r)) continue;
-    const record = routeRecord(r);
+    if (r.config.auth !== "lane_relay" || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || (enforceAvailability && r.availabilityDown === true)) continue;
+    const record = routeRecord(r, enforceAvailability);
     if (record === null) continue;
     offers.push({
       model: record.model,
@@ -565,6 +577,7 @@ export function laneOffersOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRo
  * serve, a translation policy or content recipients is a boot error, not a runtime surprise.
  */
 export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): GatewayView {
+  assertSnapshotPreferencesLoaded(snapshot);
   const keys: Record<string, GatewayKeyRecord> = {};
   for (const k of snapshot.keys) {
     keys[k.tokenHash] = {
@@ -581,13 +594,14 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
       routing: k.routing ?? null,
     };
   }
+  const enforceAvailability = routeAvailabilityEnforced(snapshot);
   const routes: GatewayRouteRecord[] = [];
   const published: (readonly [string, string, true?])[] = [];
   // The routes that serve streamed requests only too: this gateway serves them in that mode alone.
   for (const r of snapshotRoutes(snapshot)) {
     if (!routeInMode(r, mode)) continue;
     published.push((r.tag?.tier ?? null) === null ? [r.providerRef, r.supplierRef] : [r.providerRef, r.supplierRef, true]);
-    const record = routeRecord(r);
+    const record = routeRecord(r, enforceAvailability);
     if (record !== null) routes.push(record);
   }
   // A snapshot stored before the defaults and the references travelled with it has none.
@@ -628,9 +642,13 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
   for (const { model, ...rest } of snapshot.modelFacts ?? []) facts[model] = rest;
   const models: Record<string, GatewayModelLimits> = {};
   for (const { model, ...limits } of snapshot.modelLimits ?? []) models[model] = gatewayModelLimits(limits);
+  const frozenWorkspaces = Array.isArray(snapshot.frozenWorkspaces)
+    ? [...new Set(snapshot.frozenWorkspaces.filter((w): w is string => typeof w === "string" && w.length > 0))].sort()
+    : [];
   return {
     version: snapshot.version,
     keys,
+    ...(frozenWorkspaces.length === 0 ? {} : { frozenWorkspaces }),
     routes,
     models,
     ...(snapshot.largestWindow === undefined ? {} : { largestWindow: snapshot.largestWindow }),
@@ -645,6 +663,7 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
     facts,
     laneRelays: mode === "lane" ? dedupedLaneRelays(routes.map((r) => r.lane)) : [],
     routingDefaults,
+    ...(snapshot.preferencesLoaded === undefined ? {} : { preferencesLoaded: snapshot.preferencesLoaded }),
     registered: snapshot.registered ?? [],
     published,
     ...(snapshot.handles === undefined ? {} : { handles: snapshot.handles }),

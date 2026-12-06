@@ -69,6 +69,7 @@ func run(cfg config, stdout, stderr io.Writer) error {
 		srv.ops = newStackOps(srv, stackOpsTable, srv.stack.now)
 		srv.ops.persistWait = cfg.loginPersistWait
 		srv.ops.loginRate.perMinute = cfg.loginCallsPerMinute
+		srv.ops.enforceWholeValuePlaceholders = cfg.loginEnforceWholeValuePlaceholders
 		// D1: the sign-in CA, made at the first start of the boot and kept on egress's own memory volume, and the
 		// relay's trust bundle, written before the relay listener serves (compose starts the relay after egress is
 		// healthy, which the bundle's presence is).
@@ -174,7 +175,10 @@ func applyMemoryLimit(limit int64) {
 // newRelayStack is the relay stack run serves (S20a): the S18 check under the flags' append limits,
 // the S19 digester and the body digest.
 func newRelayStack(cfg config) *stack {
-	return newStack(cfg, newStackRequestCheck(cfg.stackAppendLimits()), newStackEventDigester, digestStackBody)
+	limits := cfg.stackAppendLimits()
+	st := newStack(cfg, newStackRequestCheck(limits), newStackEventDigester, digestStackBody)
+	st.checkDetailed = newStackRequestDetailedCheck(limits)
+	return st
 }
 
 // writeReadyLine is the one startup event on stdout. The host harness (deploy/tee/e2e/lane-e2e.mjs)

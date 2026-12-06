@@ -23,6 +23,7 @@ import {
 } from "@gray/attest";
 import { passedClientHeaders } from "@gray/lane-wire";
 import { openAiFamily, withDefaultAccept, type Protocol } from "@gray/protocol";
+import { CLIENT_NOT_ACCEPTED, ROUTE_INELIGIBLE } from "../routes.ts";
 import type { RequestRecord } from "../sinks.ts";
 import type { LaneContinuationExpanded, LaneEgress, LanePolicyOutcome, LaneReceiptDraft, LaneTiming, RewritePlan } from "./types.ts";
 import { planOps, rewritePolicyOf } from "./plan.ts";
@@ -659,7 +660,7 @@ export function laneUsage(usage: Readonly<Record<string, number>> | null): { rea
 }
 
 /** How `laneSafeRecord` handles each field of `RequestRecord`. */
-export type LaneRecordFieldPolicy = "keep" | "null" | "empty_array" | "confidential_routing";
+export type LaneRecordFieldPolicy = "keep" | "null" | "empty_array" | "confidential_routing" | "lane_error_code" | "lane_retry";
 
 /**
  * Compile-time exhaustive policy for every field of `RequestRecord` (`sinks.ts`): adding a new
@@ -698,7 +699,7 @@ export const LANE_RECORD_POLICY = Object.freeze({
   attempts: "keep",
   status: "keep",
   outcome: "keep",
-  errorCode: "keep",
+  errorCode: "lane_error_code",
   billing: "keep",
   chargedMicrousd: "keep",
   chargedInputMicrousd: "keep",
@@ -741,7 +742,7 @@ export const LANE_RECORD_POLICY = Object.freeze({
   connectionsQueuedMs: "keep",
   retainedPeakBytes: "keep",
   admissions: "keep",
-  retry: "keep",
+  retry: "lane_retry",
   routingGroup: "keep",
   rankingBaseAgeMs: "keep",
   isolateGapMs: "keep",
@@ -772,11 +773,31 @@ export const LANE_RECORD_EMPTY_ARRAYS = Object.freeze(
     .map(([name]) => name),
 );
 
+/** M13 redaction: never emit `client_not_accepted` outside the confidential entry CVM; replace with generic `route_ineligible`. */
+function redactLaneClientCode(code: unknown): unknown {
+  return code === CLIENT_NOT_ACCEPTED ? ROUTE_INELIGIBLE : code;
+}
+
+function redactLaneRetry(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  const retry = value as { readonly stop?: unknown; readonly skipped?: readonly { readonly endpointId: string; readonly reason: string }[]; readonly [k: string]: unknown };
+  const stopChanged = retry.stop === CLIENT_NOT_ACCEPTED;
+  const skippedChanged = Array.isArray(retry.skipped) && retry.skipped.some((s) => s?.reason === CLIENT_NOT_ACCEPTED);
+  if (!stopChanged && !skippedChanged) return value;
+  return {
+    ...retry,
+    ...(stopChanged ? { stop: ROUTE_INELIGIBLE } : {}),
+    // B4 (M13): omit client-policy skips from lane records entirely (never emit even as `route_ineligible`).
+    ...(skippedChanged ? { skipped: retry.skipped!.filter((s) => s?.reason !== CLIENT_NOT_ACCEPTED) } : {}),
+  };
+}
+
 /**
  * `value` sanitized by `LANE_RECORD_POLICY`: `"null"` fields become `null`, `"empty_array"` fields
- * become `[]` when array-valued (`null` otherwise), the `"confidential_routing"` field becomes the confidential
- * entry's projection, `"keep"` fields are preserved, and any key not listed in `LANE_RECORD_POLICY` is dropped
- * fail-closed.
+ * become `[]` when array-valued (`null` otherwise), `"confidential_routing"` becomes the confidential
+ * entry's projection, `"lane_error_code"` and `"lane_retry"` redact `client_not_accepted` to generic
+ * `route_ineligible` (M13), `"keep"` fields are preserved, and any key not listed in `LANE_RECORD_POLICY`
+ * is dropped fail-closed.
  */
 export function laneSafeRecord<T extends object>(value: T): T {
   const out: Record<string, unknown> = {};
@@ -786,6 +807,8 @@ export function laneSafeRecord<T extends object>(value: T): T {
     if (policy === "null") out[name] = null;
     else if (policy === "empty_array") out[name] = Array.isArray(fieldValue) ? [] : null;
     else if (policy === "confidential_routing") out[name] = fieldValue === null || fieldValue === undefined ? fieldValue : confidentialRouting(fieldValue as RequestRoutingRecord);
+    else if (policy === "lane_error_code") out[name] = redactLaneClientCode(fieldValue);
+    else if (policy === "lane_retry") out[name] = redactLaneRetry(fieldValue);
     else out[name] = fieldValue;
   }
   return out as T;
@@ -801,9 +824,13 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "request_id",
   "stage",
   "endpoint",
+  "endpoint_id",
+  "relay",
   "code",
   "error",
   "reason",
+  "retry_after_ms",
+  "retry_after_present",
   "limit_bytes",
   "bytes_received",
   "silence_ms",
@@ -845,12 +872,12 @@ export const LANE_LOG_DROPPED = Object.freeze([
 const LANE_LOG_ALLOWED_SET: ReadonlySet<string> = new Set(LANE_LOG_ALLOWED);
 const LANE_LOG_DROPPED_SET: ReadonlySet<string> = new Set(LANE_LOG_DROPPED);
 
-/** `event` filtered to allowlisted content-free fields (`LANE_LOG_ALLOWED` minus `LANE_LOG_DROPPED`). */
+/** `event` filtered to allowlisted content-free fields (`LANE_LOG_ALLOWED` minus `LANE_LOG_DROPPED`), with M13 `client_not_accepted` redaction. */
 export function laneSafeLog<T extends object>(event: T): T {
   const out: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(event as Record<string, unknown>)) {
     if (LANE_LOG_DROPPED_SET.has(name) || !LANE_LOG_ALLOWED_SET.has(name)) continue;
-    out[name] = value;
+    out[name] = name === "code" || name === "reason" || name === "error" ? redactLaneClientCode(value) : value;
   }
   return out as T;
 }

@@ -14,6 +14,7 @@ import { jsonLen, requestLimit, requestLimitSource } from "@gray/limits";
 import {
   type CanonicalRequest,
   type CanonicalResponse,
+  type NamespacedToolName,
   type Protocol,
   ProtocolError,
   Refusal,
@@ -119,6 +120,8 @@ export class Translation {
   readonly outputCap: bigint | undefined;
   /** A Chat client asked for the final usage chunk (`ResponseContext.streamUsage`). */
   readonly streamUsage: boolean;
+  /** Flattened upstream tool name -> Responses `{ namespace, name }` map, when any `namespace` tools were declared. */
+  readonly toolNamespaces: ReadonlyMap<string, NamespacedToolName> | undefined;
 
   constructor(client: Protocol, upstream: Protocol, translated: TranslatedRequest, bodyBytes: bigint, contract: CanonicalRequest) {
     this.client = client;
@@ -129,6 +132,7 @@ export class Translation {
     this.dropped = [...translated.dropped];
     this.outputCap = translated.outputCap;
     this.streamUsage = translated.streamUsage;
+    this.toolNamespaces = translated.toolNamespaces;
   }
 
   /**
@@ -181,7 +185,13 @@ export class Translation {
 
   /** What generated ids and labels in the client answer take: the request id, now in Unix seconds, the model. */
   context(requestId: string, createdSeconds: bigint, model: string): ResponseContext {
-    return { requestId, created: createdSeconds < 0n ? 0n : createdSeconds, model, streamUsage: this.streamUsage };
+    return {
+      requestId,
+      created: createdSeconds < 0n ? 0n : createdSeconds,
+      model,
+      streamUsage: this.streamUsage,
+      ...(this.toolNamespaces === undefined ? {} : { toolNamespaces: this.toolNamespaces }),
+    };
   }
 
   /** The client side of a translated stream, fed with the tool gate's inspected events. */

@@ -1,6 +1,7 @@
-import type { GatewayConfig } from "@gray/config";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { ApiError } from "@gray/errors";
-import type { CheckTimers } from "@gray/snapshot";
+import { LANE_BRIDGE_SHA256_PATTERN } from "@gray/lane-wire";
+import type { ClockTimers } from "@gray/snapshot";
 import { hasQueryCredentials, keyHash, keyRefusal, presentedKey, type KeyScheme } from "./auth.ts";
 import { checkStaleKey, type KeyLookup, type KeyRevocationCheck } from "./key-lookup.ts";
 import { laneEntryRequired } from "./lane/run-common.ts";
@@ -44,6 +45,7 @@ export type CustomerEdgeAuthRefusal =
   | "unavailable"
   | "unknown"
   | "revoked"
+  | "frozen"
   | "disabled"
   | "expired"
   | "viewer"
@@ -108,15 +110,18 @@ export interface CustomerEdgeAuthInput {
   readonly source: SnapshotSource;
   readonly background: (p: Promise<unknown>) => void;
   readonly outbound: Outbound;
-  readonly clock: () => number;
+  /**
+   * Coupled clock + timers pair for snapshot waits, key expiry checks, and stale-key deadlines.
+   * Omitted in production (uses `gatewayNow` and the platform/held snapshot timers). Forwarding timers
+   * without the matching `now()` clock is impossible by type.
+   */
+  readonly clockTimers?: ClockTimers;
   /** Explicit stale-snapshot revocation policy (`shard_admitted` vs `root_verified`). */
   readonly stalePolicy: CustomerEdgeStalePolicy;
   /** Request start timestamp used when confirming an unknown key (defaults to `clock()`). */
   readonly startedAt?: number;
   /** Remaining pre-phase budget in ms for snapshot read, confirm, and bounded stale root check. */
   readonly waitBudgetMs?: () => number;
-  /** Override timers for snapshot read/confirm waits and stale root check deadlines. */
-  readonly waitTimers?: CheckTimers;
   /** Relay stack VM id when serving inside a relay stack VM; non-null refuses direct customer keys. */
   readonly stackRelayId?: string | null;
   /**
@@ -128,6 +133,12 @@ export interface CustomerEdgeAuthInput {
   readonly lane?: boolean;
   /** Optional client request signal: stops waiting for snapshot/confirm/stale-key checks when the client disconnects. */
   readonly signal?: AbortSignal;
+  /**
+   * Verified lowercase 64-hex API key SHA-256 bound by a `v2` `x-gray-entry-forward` mark (`entry-forward.ts`
+   * `takeEntryMark`), used by `GET /v1/key` when forwarded without plaintext `Authorization`. Never populated from an
+   * untrusted header.
+   */
+  readonly verifiedKeySha256?: string | null;
 }
 
 export interface VerifyStaleKeyInput {
@@ -138,7 +149,8 @@ export interface VerifyStaleKeyInput {
   readonly timeoutMs: number;
   readonly event: string;
   readonly outbound: Outbound;
-  readonly timers?: CheckTimers;
+  /** Coupled clock + timers pair for bounded stale-key revocation checks; omitted in production. */
+  readonly clockTimers?: ClockTimers;
   readonly lane?: boolean;
 }
 
@@ -148,6 +160,8 @@ function authResultForKeyRefusal(error: ApiError): CustomerEdgeAuthRefusal {
       return "viewer";
     case "api_key_revoked":
       return "revoked";
+    case "card_keys_frozen":
+      return "frozen";
     case "api_key_disabled":
       return "disabled";
     case "api_key_expired":
@@ -167,7 +181,7 @@ export async function verifyStaleKey(input: VerifyStaleKeyInput): Promise<ApiErr
   const lookup: KeyLookup = {
     outbound: input.outbound,
     timeoutMs: input.timeoutMs,
-    ...(input.timers === undefined ? {} : { timers: input.timers }),
+    ...(input.clockTimers === undefined ? {} : { clockTimers: input.clockTimers }),
     ...(input.lane === true ? { lane: true } : {}),
   };
   try {
@@ -208,13 +222,18 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
     };
   }
 
-  // 2. Presented key header.
-  const presented = presentedKey(input.headers);
+  // 2. Presented key header (or verified key hash bound by a `v2` entry forward mark).
+  const verifiedHash =
+    input.verifiedKeySha256 !== undefined && input.verifiedKeySha256 !== null && LANE_BRIDGE_SHA256_PATTERN.test(input.verifiedKeySha256)
+      ? input.verifiedKeySha256
+      : null;
+  const presented = verifiedHash !== null ? null : presentedKey(input.headers);
+  const clock = input.clockTimers === undefined ? Date.now : () => input.clockTimers!.now();
   const baseTiming = snapshotTiming(input.cfg, { lane: input.lane === true, ...(input.signal === undefined ? {} : { signal: input.signal }) });
-  const timing = input.waitTimers === undefined ? baseTiming : { ...baseTiming, timers: input.waitTimers };
-  const arrivedAt = input.clock();
+  const timing = input.clockTimers === undefined ? baseTiming : { ...baseTiming, timers: input.clockTimers };
+  const arrivedAt = clock();
   const run = <T>(call: () => Promise<T>) => input.outbound.run(call);
-  const left = input.waitBudgetMs ?? (() => arrivedAt + timing.waitMs - input.clock());
+  const left = input.waitBudgetMs ?? (() => arrivedAt + timing.waitMs - clock());
 
   if (presented instanceof ApiError) {
     if (optional && presented.code === "missing_api_key") {
@@ -235,16 +254,18 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
     };
   }
 
+  const scheme: KeyScheme = presented !== null ? presented.scheme : "x-gray-key-sha256";
+
   // 3. Snapshot read, confirm on unknown key, and key-state refusal.
   const read = await input.snapshots.read(input.source, timing, arrivedAt, input.background, run, left());
-  if (aborted()) return cancelled(presented.scheme, read.ok ? read.snapshot : null, read.ok ? read.gapMs : undefined);
+  if (aborted()) return cancelled(scheme, read.ok ? read.snapshot : null, read.ok ? read.gapMs : undefined);
   if (!read.ok) {
     return {
       kind: "refused",
       error: new ApiError(503, "auth_snapshot_expired").withRetryAfter(2n),
       stage: "auth",
       authResult: "unavailable",
-      scheme: presented.scheme,
+      scheme,
       snapshot: null,
       refusedKey: null,
       tokenHash: null,
@@ -254,11 +275,11 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
   const gapMs = read.gapMs;
   let snapshot = read.snapshot;
   let stale = read.stale;
-  const tokenHash = await keyHash(presented.token);
+  const tokenHash = verifiedHash ?? (await keyHash(presented!.token));
   let key: KeyRecord | undefined = snapshot.keys[tokenHash];
   if (key === undefined) {
     const confirmed = await input.snapshots.confirm(input.source, timing, input.startedAt ?? arrivedAt, input.background, run, left());
-    if (aborted()) return cancelled(presented.scheme, confirmed.ok ? confirmed.snapshot : snapshot, gapMs);
+    if (aborted()) return cancelled(scheme, confirmed.ok ? confirmed.snapshot : snapshot, gapMs);
     if (confirmed.ok) {
       snapshot = confirmed.snapshot;
       stale = confirmed.stale;
@@ -271,7 +292,7 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
       error: new ApiError(401, "invalid_api_key"),
       stage: "auth",
       authResult: "unknown",
-      scheme: presented.scheme,
+      scheme,
       snapshot,
       refusedKey: null,
       tokenHash,
@@ -279,14 +300,14 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
     };
   }
 
-  const keyRefused = keyRefusal(key, Math.floor(input.clock() / 1000));
+  const keyRefused = keyRefusal(key, Math.floor(clock() / 1000), snapshot.frozenWorkspaces?.has(key.workspaceId) === true);
   if (keyRefused !== null) {
     return {
       kind: "refused",
       error: keyRefused,
       stage: "auth",
       authResult: authResultForKeyRefusal(keyRefused),
-      scheme: presented.scheme,
+      scheme,
       snapshot,
       refusedKey: key,
       tokenHash,
@@ -301,7 +322,7 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
       error: laneEntryRequired(),
       stage: "auth",
       authResult: "lane_entry_required",
-      scheme: presented.scheme,
+      scheme,
       snapshot,
       refusedKey: key,
       tokenHash,
@@ -318,7 +339,7 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
         error: gateError,
         stage: "auth",
         authResult: null,
-        scheme: presented.scheme,
+        scheme,
         snapshot,
         refusedKey: key,
         tokenHash,
@@ -329,14 +350,14 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
 
   // 6. Explicit stale-snapshot policy: `root_verified` unconditionally runs bounded `checkStaleKey` before
   // returning `authorized`; `shard_admitted` relies on subsequent `AccountShardDO` admission / `countKeyRate`.
-  if (aborted()) return cancelled(presented.scheme, snapshot, gapMs);
+  if (aborted()) return cancelled(scheme, snapshot, gapMs);
   let staleVerified = false;
   if (stale && input.stalePolicy.kind === "root_verified") {
     const timeoutMs = input.waitBudgetMs === undefined ? input.stalePolicy.timeoutMs : Math.min(input.stalePolicy.timeoutMs, left());
     const lookup: KeyLookup = {
       outbound: input.outbound,
       timeoutMs,
-      ...(input.waitTimers === undefined ? {} : { timers: input.waitTimers }),
+      ...(input.clockTimers === undefined ? {} : { clockTimers: input.clockTimers }),
       ...(input.lane === true ? { lane: true } : {}),
     };
     try {
@@ -350,7 +371,7 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
         error: refused,
         stage: "auth",
         authResult: revoked ? "revoked" : "unavailable",
-        scheme: presented.scheme,
+        scheme,
         snapshot,
         refusedKey: revoked ? key : null,
         tokenHash,
@@ -363,7 +384,7 @@ async function runCustomerEdgeAuth(input: CustomerEdgeAuthInput, optional: boole
     kind: "authorized",
     key,
     tokenHash,
-    scheme: presented.scheme,
+    scheme,
     snapshot,
     stale,
     staleVerified,

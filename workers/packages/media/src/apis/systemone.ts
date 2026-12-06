@@ -36,6 +36,7 @@ export function systemOneAnswer(value: Json, billsUnits: boolean): Billed {
   if (!isObject(get(value, "answers"))) throw apiError(502, "invalid_upstream_response");
   const usage = get(value, "usage");
   if (usage === undefined || usage === null) return missing("usage missing");
+  if (!isObject(usage)) throw apiError(502, "billing_usage_invalid");
   const billed = billedBy(() => ({ counters: tokenUsage(usage, "input_tokens", "output_tokens"), raw: usage, unit: undefined }), usage);
   if (billed.kind === "metered") checkMetered("system_one", UNBOUNDED, billed.metered, billsUnits);
   return billed;

@@ -1,4 +1,4 @@
-import { RPC_SURFACES, durableObjectOverloaded, durableObjectReset, type CallsOnly } from "@gray/config";
+import { RPC_SURFACES, durableObjectOverloaded, durableObjectReset, type CallsOnly } from "@gray/config/gateway";
 import { sameShard, shardIndex, type Region, type ShardAddress } from "./address.ts";
 import type { AdmitInput, AdmitResult, CountInput, CountResult, ReleaseInput, ReleaseResult, SettleInput, SettleResult } from "./protocol.ts";
 
@@ -160,10 +160,13 @@ export async function admitWithRetry(o: {
   let ended: Ended | null = null;
   const againAfterReset = new Set<string>();
   const overloadedShards = new Set<string>();
+  const quarantinedShards = new Set<string>();
+  let lastAttemptQuarantined = false;
   while (attempt < attempts) {
     const picked = await nextShard(o, attempt, first, ended, againAfterReset);
     const shard = picked.shard;
-    if (overloadedShards.has(`${shard.region}/${shard.index}`)) break;
+    const shardKey = `${shard.region}/${shard.index}`;
+    if (overloadedShards.has(shardKey) || quarantinedShards.has(shardKey)) break;
     const homeIndex = o.request.clientKey ? await shardIndex(o.request.requestKey, 0, o.counts.get(o.workspace, o.home)) : -1;
     const onHome = o.request.clientKey && shard.region === o.home && shard.index === homeIndex;
     degraded = picked.degraded && !onHome;
@@ -175,13 +178,27 @@ export async function admitWithRetry(o: {
     const waitMs = Math.max(1, Math.min(o.timing.attemptMs, left));
     try {
       const request = degraded ? { ...o.request, clientKey: false } : o.request;
-      const result = await within(o.locate(shard).admit({ ...request, shard, attempt, waitMs, home: o.home, flow }), waitMs, o.timing.timers);
+      const result = await within(
+        o.locate(shard).admit({ ...request, shard, attempt, waitMs, home: o.home, flow, ...(quarantinedShards.size > 0 ? { afterQuarantine: true as const } : {}) }),
+        waitMs,
+        o.timing.timers,
+      );
       if (!result.ok && result.code === "moved" && moves < MAX_MOVES) {
         moves++;
         o.counts.learn(o.workspace, shard.region, result.shardCount);
         ended = null;
         continue;
       }
+      if (!result.ok && result.code === "unavailable" && result.quarantined === true) {
+        // Quarantined shard (or allowance locked in a quarantined shard): fail over immediately to the
+        // next/backup shard (same path as an unreachable shard exception) and never retry this shard (H4).
+        quarantinedShards.add(shardKey);
+        lastAttemptQuarantined = true;
+        ended = { shard, how: "silent" };
+        attempt++;
+        continue;
+      }
+      lastAttemptQuarantined = false;
       ended = { shard, how: "answered" };
       if (result.ok) o.counts.learn(o.workspace, shard.region, result.shardCount);
       // `unavailable`: this shard could not reach the root when it had to; another shard may not need to.
@@ -202,10 +219,20 @@ export async function admitWithRetry(o: {
     } catch (error) {
       // No answer, an overloaded object or another failure: the next attempt goes to another object; a reset: once more
       // to the same one, on a new stub (docs/request-path-availability.md M4). Never retry an overloaded object (P7).
-      if (durableObjectOverloaded(error)) overloadedShards.add(`${shard.region}/${shard.index}`);
+      lastAttemptQuarantined = false;
+      if (durableObjectOverloaded(error)) overloadedShards.add(shardKey);
       ended = { shard, how: durableObjectReset(error) ? "reset" : "silent" };
       attempt++;
     }
+  }
+  if (lastAttemptQuarantined) {
+    return {
+      result: { ok: false, code: "unavailable", quarantined: true, message: "account shard is quarantined and no backup shard could admit this request" },
+      attempt,
+      shard: last,
+      degraded,
+      home,
+    };
   }
   return { result: { ok: false, code: "unavailable", message: "no account shard answered within the admission budget" }, attempt, shard: last, degraded, home };
 }
@@ -269,9 +296,10 @@ function pause(ms: number, timers?: RetryTimers): Promise<void> {
  * Counts a keyed request that no admission counted against its key's requests per minute (protocol.ts
  * `CountInput`): one call, to hash(`requestKey`, 0) mod K in the region the request came in, following `moved` as
  * an admission does (K learned, the call made again at the right shard). A call that fails, outlasts its wait or
- * answers `unavailable` is not made again on another shard: an answer that was only late may have counted the
- * request there already, and the request is refused anyway, so it is answered `unavailable` and the caller lets
- * its own refusal stand.
+ * answers ordinary `unavailable` is not made again on another shard: an answer that was only late may have counted
+ * the request there already, and the request is refused anyway, so it is answered `unavailable` and the caller lets
+ * its own refusal stand. When a shard answers `unavailable` with `quarantined: true`, it never counted the request,
+ * so `countOnce` fails over once to a sibling (or spare) shard.
  */
 export async function countOnce(o: {
   readonly locate: ShardLocator;
@@ -290,10 +318,17 @@ export async function countOnce(o: {
   readonly timers?: RetryTimers;
 }): Promise<CountResult> {
   const waitMs = Math.max(1, o.waitMs);
+  let fallback: ShardAddress | null = null;
+  let failedOver = false;
   for (let moves = 0; ; moves++) {
-    const k = o.counts.get(o.workspace, o.region);
-    const index = await shardIndex(o.requestKey, 0, k);
-    const shard: ShardAddress = { workspace: o.workspace, region: o.region, index };
+    let shard: ShardAddress;
+    if (fallback !== null) {
+      shard = fallback;
+    } else {
+      const k = o.counts.get(o.workspace, o.region);
+      const index = await shardIndex(o.requestKey, 0, k);
+      shard = { workspace: o.workspace, region: o.region, index };
+    }
     let result: CountResult;
     try {
       result = await within(o.locate(shard).count({ shard, home: o.home, keyId: o.keyId, waitMs, minVersion: o.minVersion ?? 0 }), waitMs, o.timers);
@@ -301,10 +336,20 @@ export async function countOnce(o: {
       return { ok: false, code: "unavailable", message: "the account shard did not answer the count within its wait" };
     }
     if (!result.ok && result.code === "moved" && moves < MAX_MOVES) {
-      o.counts.learn(o.workspace, o.region, result.shardCount);
+      o.counts.learn(o.workspace, shard.region, result.shardCount);
+      fallback = null;
       continue;
     }
-    if (result.ok) o.counts.learn(o.workspace, o.region, result.shardCount);
+    if (!result.ok && result.code === "unavailable" && result.quarantined === true && !failedOver) {
+      // A quarantined shard definitely counted nothing: fail over once to the next/backup shard.
+      failedOver = true;
+      const k = o.counts.get(o.workspace, shard.region);
+      if (k >= 2) fallback = { ...shard, index: (shard.index + 1) % k };
+      else if (shard.region !== o.home) fallback = { workspace: o.workspace, region: o.home, index: await shardIndex(o.requestKey, 0, o.counts.get(o.workspace, o.home)) };
+      else fallback = { ...shard, index: k };
+      continue;
+    }
+    if (result.ok) o.counts.learn(o.workspace, shard.region, result.shardCount);
     return result;
   }
 }

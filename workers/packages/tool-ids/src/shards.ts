@@ -28,7 +28,7 @@
  *   gateway.md section 10). A conversation's turns go to one entry shard, the conversations of a
  *   workspace spread over SHARDS of them (shard.ts).
  */
-import type { LocationHint } from "@gray/config";
+import type { LocationHint } from "@gray/config/gateway";
 import { type Handle, parseHandle } from "./handle.ts";
 
 /** The region code of each location hint. Never changed or reused: codes are in the handles already issued. */

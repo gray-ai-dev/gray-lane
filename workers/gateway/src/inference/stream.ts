@@ -126,6 +126,7 @@ export function endStream(run: StreamRun, client: ClientStream, last?: Uint8Arra
 export function capHeaders(run: StreamRun, headers: Headers): void {
   if (run.facts.outputCap !== null) headers.set("x-gray-max-output-tokens", String(run.facts.outputCap));
   if (run.facts.outputCapReason !== null) headers.set("x-gray-output-limit-reason", run.facts.outputCapReason);
+  if (run.settlement.hostedToolBillingCap !== null) headers.set("x-gray-hosted-tool-billing-cap", run.settlement.hostedToolBillingCap);
 }
 
 /**

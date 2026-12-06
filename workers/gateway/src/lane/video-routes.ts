@@ -4,6 +4,7 @@ import { type ContentLimits, streamMedia } from "@gray/media";
 import { newRequestId } from "@gray/ledger-keys";
 import { workspaceHome } from "../account.ts";
 import { hasQueryCredentials } from "../auth.ts";
+import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { originsOf } from "../hosts.ts";
 import type { GatewayDeps } from "../inference/types.ts";
@@ -22,14 +23,17 @@ const CONTENT_ERROR_BYTES = 64 * 1024;
  * A video job's retrieve and content requests at the confidential entry (docs/design/standard-media-at-entry.md section
  * 2.7), at any replica:
  *
- *  1. the key, as the request path finds it; then the job's record (`video.get`). A job the store does not hold is
- *     `404 video_not_found`: the entry asks no other service for it. A job the key cannot see (another workspace's, a
- *     model outside the key's list) is the same 404;
- *  2. the request counts against the key's requests per minute, as the API Worker's job routes count it;
- *  3. the job's route, from the lane view (`videoJobRoute`); none, `503 video_source_unavailable`;
- *  4. retrieve: one poll of the provider. Its object, with Gray's job id, Gray's job state and no URL member, is the
+ *  1. the key, as the request path finds it, after strict canonical `video_<32 lower hex>` id validation;
+ *  2. the request counts against the key's requests per minute and live shard revocation (`countLiveKeyRate`) BEFORE
+ *     touching the video job store (`VideoJobDO`), so unknown or unauthorized id probes are rate-limited and cannot
+ *     flood the store;
+ *  3. the job's record (`video.get`), after any `variant` check. A job the store does not hold is `404 video_not_found`:
+ *     the entry asks no other service for it. A job the key cannot see (another workspace's, a model outside the key's
+ *     list) is the same 404;
+ *  4. the job's route, from the lane view (`videoJobRoute`); none, `503 video_source_unavailable`;
+ *  5. retrieve: one poll of the provider. Its object, with Gray's job id, Gray's job state and no URL member, is the
  *     answer; a terminal state it shows is recorded and the job's hold decided before the answer goes;
- *  5. content: a job not yet terminal is polled once first, which settles a job it finds finished. A job that is not
+ *  6. content: a job not yet terminal is polled once first, which settles a job it finds finished. A job that is not
  *     `completed` is `409` (`video_not_ready`, or `video_failed`), and the provider is not asked. A completed job's
  *     bytes go out only once its hold is decided; until then `503 video_store_unavailable` with `Retry-After`. Then
  *     `GET <create path>/<provider id>/content` with `variant` as sent, no redirect followed, streamed to the client
@@ -183,10 +187,15 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
   if (hasQueryCredentials(url)) throw new ApiError(400, "query_credentials_unsupported");
   const io = videoJobIo(deps, deps.lane, deps.accounts, (work) => o.ctx.waitUntil(work));
   if (io === null) throw new ApiError(404, "unsupported_protocol");
+  // Strict canonical `video_<32 lower hex>` ID pre-validation before auth, rate-limit, or VideoJobDO lookup (U-056).
+  if (route === null || !VIDEO_JOB_ID_PATTERN.test(route.id)) {
+    throw new ApiError(400, "invalid_request_field").withMessage("Invalid video job id.");
+  }
 
   // 1. Canonical customer edge authentication (query creds, presented key, snapshot, keyRefusal,
-  // and bounded `root_verified` checkStaleKey when the snapshot is stale), then variant check and job lookup.
+  // and bounded `root_verified` checkStaleKey when the snapshot is stale).
   const outbound = new Outbound();
+  const authClock = authClockTimers(clock, deps.waitTimers);
   const auth = await authenticateCustomerEdge({
     url,
     headers: request.headers,
@@ -195,30 +204,17 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
     source: deps.source,
     background: (p) => o.ctx.waitUntil(p),
     outbound,
-    clock,
+    ...(authClock === undefined ? {} : { clockTimers: authClock }),
     stalePolicy: { kind: "root_verified", keyRevoked: deps.keyRevoked, timeoutMs: cfg.internalCallTimeoutMs, event: "video_key_check_failed" },
     lane: true,
     signal: request.signal,
   });
   if (auth.kind === "refused") throw auth.error;
   if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
-  let variant: string | null = null;
-  if (route.kind === "content") {
-    for (const [name, value] of url.searchParams) if (name === "variant") variant = value;
-    if (variant !== null && variant !== "video" && variant !== "thumbnail" && variant !== "spritesheet") throw new ApiError(400, "invalid_variant");
-  }
   const { key, snapshot, tokenHash: owner } = auth;
-  let job: LaneVideoJob | null;
-  try {
-    job = await io.store.get(route.id, undefined, request.signal);
-  } catch {
-    if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
-    throw storeUnavailable();
-  }
-  if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
-  if (job === null || !videoJobVisible(job, key)) throw notFound();
 
-  // 2. The key's minute and live revocation at its account shard (fail-closed before reaching upstream).
+  // 2. The key's minute and live revocation at its account shard (fail-closed BEFORE hitting VideoJobDO,
+  // so flooded random valid-format unknown/unauthorized video IDs are counted and rate-limited before DO lookup: U-056).
   const home = workspaceHome(snapshot, key.workspaceId);
   const over = await countLiveKeyRate({
     locate: outbound.accounts(deps.accounts),
@@ -235,6 +231,22 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
   });
   if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
   if (over !== null) throw over;
+
+  // 3. Variant validation and job lookup (nonexistent and unauthorized jobs return identical 404 video_not_found).
+  let variant: string | null = null;
+  if (route.kind === "content") {
+    for (const [name, value] of url.searchParams) if (name === "variant") variant = value;
+    if (variant !== null && variant !== "video" && variant !== "thumbnail" && variant !== "spritesheet") throw new ApiError(400, "invalid_variant");
+  }
+  let job: LaneVideoJob | null;
+  try {
+    job = await io.store.get(route.id, undefined, request.signal);
+  } catch {
+    if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
+    throw storeUnavailable();
+  }
+  if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
+  if (job === null || !videoJobVisible(job, key)) throw notFound();
   return route.kind === "get" ? retrieve(io, run, snapshot, job, owner, request.headers) : content(o, io, run, snapshot, job, owner, variant);
 }
 
@@ -326,6 +338,7 @@ async function content(o: EntryVideoRequest, io: VideoJobIo, run: VideoRouteRun,
     const streamed = streamMedia(upstream, limits, {
       head: run.head,
       signal: client,
+      ...(o.deps.timers === undefined ? {} : { timers: { now: o.deps.clock, setTimeout: o.deps.timers.setTimeout, clearTimeout: o.deps.timers.clearTimeout } }),
       tap: (bytes) => hash.update(bytes),
       ended: (how) => {
         client.removeEventListener("abort", leave);

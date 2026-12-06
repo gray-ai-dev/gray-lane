@@ -636,7 +636,7 @@ export function parseRequest(protocol: Protocol, modelPath: string | null, body:
       break;
     }
     case "gemini": {
-      const system = orElse(get(o, "systemInstruction"), () => get(o, "system_instruction"));
+      const system = geminiFieldOrRefuse(o, "systemInstruction", p);
       if (system !== undefined && system !== null) messages.push({ role: "system", content: blocks(get(system, "parts"), p), name: null });
       for (const m of array(get(o, "contents"), "contents", p)) {
         object(m, p);

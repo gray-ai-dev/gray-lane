@@ -6,7 +6,7 @@ import { type Json, type JsonObject, asStr, get, isArray, isObject, parseStrict,
 import { rustTrim } from "../text.ts";
 import type { Protocol } from "../types.ts";
 import { Carrier, carrierId, signedId } from "./carrier.ts";
-import { type Call, type Output, type Response, type Thought, finishWithCalls } from "./ir.ts";
+import { type Call, type NamespacedToolName, type Output, type Response, type Thought, finishWithCalls } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES as code } from "./refusal.ts";
 import {
   anthropicFinish,
@@ -31,6 +31,12 @@ export interface ResponseContext {
   readonly model: string;
   /** A Chat client stream ends with the `choices: []` usage chunk only when the client set `stream_options.include_usage`. */
   readonly streamUsage: boolean;
+  /**
+   * Maps flattened upstream tool names (e.g. `multi_agent_v1__spawn_agent`) back to the client's
+   * Responses `{ namespace, name }` pair so non-stream and streaming Responses answers restore
+   * `namespace` on `function_call` items.
+   */
+  readonly toolNamespaces?: ReadonlyMap<string, NamespacedToolName>;
 }
 
 function upstream(param: string): Refusal {
@@ -387,14 +393,17 @@ export function renderResponse(client: Protocol, upstreamProtocol: Protocol, r: 
           if (last !== undefined && last.type === "message") (last.content as Json[]).push(part);
           else items.push({ type: "message", id: `msg_${seed}_${n}`, status: "completed", role: "assistant", content: [part] });
         } else {
-          items.push({
+          const resolved = ctx.toolNamespaces?.get(o.call.name);
+          const callItem: JsonObject = {
             type: "function_call",
             id: `fc_${seed}_${n}`,
             call_id: clientCallId(o.call, undefined),
-            name: o.call.name,
+            name: resolved === undefined ? o.call.name : resolved.name,
             arguments: o.call.arguments,
             status: "completed",
-          });
+          };
+          if (resolved !== undefined) callItem.namespace = resolved.namespace;
+          items.push(callItem);
         }
       });
       const [status, incomplete] = renderResponsesFinish(r.finish);

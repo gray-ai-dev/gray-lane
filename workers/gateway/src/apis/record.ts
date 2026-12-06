@@ -2,7 +2,7 @@
  * The model API request's refusals and its record (`ModelApiRun`, apis.ts): a refusal, the record and the receipt signed
  * after it, the receipt id on the response, and the key's rate count closed on the answer.
  */
-import { isLocationHint } from "@gray/config";
+import { isLocationHint } from "@gray/config/gateway";
 import { ApiError } from "@gray/errors";
 import { AFTER_CLIENT_LEFT_MS, platformTimers } from "../client.ts";
 import { confidentialContent } from "../content.ts";

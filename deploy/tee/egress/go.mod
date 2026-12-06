@@ -1,4 +1,4 @@
-module github.com/megaeth-labs/gray/deploy/tee/egress
+module github.com/gray-ai-dev/gray-lane/deploy/tee/egress
 
 go 1.27
 

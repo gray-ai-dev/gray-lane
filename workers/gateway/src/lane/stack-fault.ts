@@ -13,42 +13,9 @@
  * released after it), and its answer checks are Gray's hold limit (review r14 blocker 7). `timeout` and `entry_closed`
  * are Gray's own ending of the rid (IMPLEMENTATION_NOTES.md, "Whose an ending is"), never blamed on the relay.
  */
-import type { StackFaultBy, StackFaultWhy } from "@gray/lane-wire";
+import { STACK_FAULT_OWNER, type StackFaultWhy } from "@gray/lane-wire";
 
-/**
- * The `by` of each fault word, as lane/stack.ts sets it where the fault is found. The entry reads it when a peer's `end`
- * came with its `code` and no trace (a trace the stack VM could not build): the word alone then says whose it was.
- */
-export const STACK_FAULT_OWNER: Readonly<Record<StackFaultWhy, StackFaultBy>> = Object.freeze({
-  answer_too_large: "relay",
-  attempt_after_release: "relay",
-  attempt_ended: "gray",
-  body_mismatch: "relay",
-  body_unrecorded: "relay",
-  egress_control: "gray",
-  egress_limit: "egress",
-  end_hold_bound: "relay",
-  entry_closed: "gray",
-  entry_internal: "gray",
-  event_hold_bound: "relay",
-  event_missing: "relay",
-  event_mismatch: "relay",
-  event_unrecorded: "relay",
-  feed_invalid: "relay",
-  no_event: "relay",
-  no_vendor_answer: "relay",
-  queued_unrecorded: "relay",
-  relay_closed: "relay",
-  relay_declined: "relay",
-  relay_end_bound: "relay",
-  relay_error_as_success: "relay",
-  relay_error_status: "relay",
-  relay_no_body: "relay",
-  relay_stream_invalid: "relay",
-  relay_transport: "relay",
-  timeout: "gray",
-  vendor_reset: "vendor",
-});
+export { STACK_FAULT_OWNER };
 
 /** A fault as the stack VM records it (`StackFault`) or as a peer's trace carries it (any string, checked here). */
 export type FaultLike = { readonly by: string; readonly why: string };
@@ -62,12 +29,29 @@ export function stackFaultWhy(word: string | null | undefined): StackFaultWhy | 
  * Whether the relay's call failed the request (the `relay` and `egress` rows): the request ends with the lane's own
  * error, the fault's word stands over a gate refusal, and the attempt counts against the relay's route. `limited`: egress
  * cut the call's feed at its budget, which is egress's fault whatever was recorded first.
+ *
+ * Canonical owner resolution prevents a partner-reported `fault.by` from exculpating a fault whose canonical owner in
+ * `STACK_FAULT_OWNER` is `"relay"` or `"egress"`; a reported `fault.by` can only count more failures, never fewer.
  */
 export function relayFaulted(fault: FaultLike | null, limited = false): boolean {
-  return limited || fault?.by === "relay" || fault?.by === "egress";
+  if (limited) return true;
+  if (fault === null) return false;
+  const why = stackFaultWhy(fault.why);
+  const canonical = why === null ? null : STACK_FAULT_OWNER[why];
+  return canonical === "relay" || canonical === "egress" || fault.by === "relay" || fault.by === "egress";
 }
 
-/** Whether an ending is Gray's own for the answer checks (the `egress` and `gray` rows): counted as `gray_error`. */
+/**
+ * Whether an ending is Gray's own for the answer checks (the `egress` and `gray` rows): counted as `gray_error`.
+ * A partner-reported `fault.by: "gray"` cannot claim Gray ownership for a fault whose canonical owner is `"relay"` or `"vendor"`.
+ */
 export function grayOwnsEnding(fault: FaultLike | null, limited = false): boolean {
-  return limited || fault?.by === "egress" || fault?.by === "gray";
+  if (limited) return true;
+  if (fault === null) return false;
+  const why = stackFaultWhy(fault.why);
+  if (why === null) return fault.by === "egress";
+  const canonical = STACK_FAULT_OWNER[why];
+  if (canonical === "egress") return true;
+  if (canonical === "gray") return fault.by !== "relay";
+  return false;
 }

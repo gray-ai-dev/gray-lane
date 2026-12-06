@@ -1,6 +1,15 @@
 import type { BilledInput } from "@gray/holds";
-import { type Json, asStr, get, isArray, isObject, pointer } from "@gray/json";
-import { type CanonicalRequest, anthropicBlockBreakpoint, anthropicCacheControls } from "@gray/protocol";
+import { type Json, type JsonObject, asStr, get, isArray, isObject, pointer } from "@gray/json";
+import { type CanonicalRequest, type Protocol, anthropicBlockBreakpoint, anthropicCacheControls } from "@gray/protocol";
+
+export interface BilledInputOptions {
+  /**
+   * Proven modality of a pinned `previous_response_id` parent chain (`false` = proven text-only).
+   * When `false` and the request has no `conversation`, `prompt`, or `item_reference`,
+   * `previous_response_id` alone does not force `media = true`.
+   */
+  readonly previousResponseHasMedia?: boolean;
+}
 
 /**
  * What a request, as sent upstream, can be billed at (crates/gray-gateway/src/routing.rs
@@ -17,7 +26,7 @@ import { type CanonicalRequest, anthropicBlockBreakpoint, anthropicCacheControls
  * - Content is text only when every block is proven to be; Anthropic reports no modality split, so
  *   its media never raises the rate.
  */
-export function billedInputOf(request: CanonicalRequest, body: Json): BilledInput {
+export function billedInputOf(request: CanonicalRequest, body: Json, options?: BilledInputOptions): BilledInput {
   const protocol = request.protocol;
   const anthropic = protocol === "anthropic_messages" ? anthropicCacheControls(body) : [];
   const openAi = protocol === "open_ai_chat" || protocol === "open_ai_responses";
@@ -36,7 +45,47 @@ export function billedInputOf(request: CanonicalRequest, body: Json): BilledInpu
   const hasItemReference =
     protocol === "open_ai_responses" &&
     items(body, "input").some((entry) => isObject(entry) && asStr(get(entry, "type")) === "item_reference");
-  const continuation = stated("previous_response_id") || stated("conversation") || hasItemReference;
+  const unknownContinuationMedia =
+    stated("conversation") ||
+    hasItemReference ||
+    (stated("previous_response_id") && !(protocol === "open_ai_responses" && options?.previousResponseHasMedia === false));
+  const media = protocol !== "anthropic_messages" && (unknownContinuationMedia || ownBodyHasMedia(request, body));
+  return { cacheWrite, cacheWrite1h, media, unaskedWrite: protocol === "anthropic_messages" };
+}
+
+/**
+ * Returns a shallow copy of an OpenAI Responses request body with `previous_response_id` removed
+ * ONLY when `previous_response_id` is stated and the body has NO `conversation`, `prompt`, or
+ * `item_reference` entry; otherwise returns `null`. Never mutates `body`.
+ */
+export function bodyWithoutPreviousResponseId(protocol: Protocol, body: Json): JsonObject | null {
+  if (protocol !== "open_ai_responses" || !isObject(body)) return null;
+  const stated = (key: string) => {
+    const value = get(body, key);
+    return value !== undefined && value !== null;
+  };
+  if (!stated("previous_response_id") || stated("conversation") || stated("prompt")) return null;
+  if (items(body, "input").some((entry) => isObject(entry) && asStr(get(entry, "type")) === "item_reference")) return null;
+  const copy: JsonObject = {};
+  for (const [k, v] of Object.entries(body)) {
+    if (k !== "previous_response_id") copy[k] = v;
+  }
+  return copy;
+}
+
+/**
+ * Whether this request's own body carries media (or references external content such as a stored
+ * `prompt` or `item_reference`), ignoring top-level `previous_response_id` / `conversation`.
+ * Returns `false` only when every block in the request is proven text-only (or Anthropic, whose
+ * usage reports no modality split).
+ */
+export function ownBodyHasMedia(request: CanonicalRequest, body: Json): boolean {
+  const protocol = request.protocol;
+  if (protocol === "anthropic_messages") return false;
+  const stated = (key: string) => {
+    const value = get(body, key);
+    return value !== undefined && value !== null;
+  };
   const referenced =
     (protocol === "open_ai_chat" && items(body, "messages").some((m) => notNull(get(m, "audio")))) || (protocol === "open_ai_responses" && stated("prompt"));
   const geminiFunctionParts =
@@ -47,27 +96,25 @@ export function billedInputOf(request: CanonicalRequest, body: Json): BilledInpu
         return response !== undefined && notNull(get(response, "parts"));
       }),
     );
-  const media =
-    protocol !== "anthropic_messages" &&
-    (continuation ||
-      referenced ||
-      geminiFunctionParts ||
-      request.messages.some((m) =>
-        m.content.some((block) => {
-          switch (block.type) {
-            case "text":
-            case "reasoning":
-            case "tool_use":
-              return false;
-            // A Gemini `response` is JSON data, never media.
-            case "tool_result":
-              return protocol !== "gemini" && !textOutput(block.content);
-            default:
-              return true;
-          }
-        }),
-      ));
-  return { cacheWrite, cacheWrite1h, media, unaskedWrite: protocol === "anthropic_messages" };
+  return (
+    referenced ||
+    geminiFunctionParts ||
+    request.messages.some((m) =>
+      m.content.some((block) => {
+        switch (block.type) {
+          case "text":
+          case "reasoning":
+          case "tool_use":
+            return false;
+          // A Gemini `response` is JSON data, never media.
+          case "tool_result":
+            return protocol !== "gemini" && !textOutput(block.content);
+          default:
+            return true;
+        }
+      }),
+    )
+  );
 }
 
 function notNull(v: Json | undefined): boolean {

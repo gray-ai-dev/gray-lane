@@ -6,7 +6,7 @@ import { BootBoxError, bootBoxBytes, checkBootBox, parseBootBox, type BootBoxDel
 import { keyPath, newestRecord, parseRecord, recordKey, RelayVaultError, sealRecord, serializeRecord, type RecordBinding } from "@gray/relay-connector/vault";
 import { z } from "zod";
 import { BridgeCallError } from "./remote/client.ts";
-import type { LaneVault, LaneVaultKeys, VaultPairAnswer } from "./vault.ts";
+import { fetchLaneDiskWithTimeout, LANE_DISK_TIMEOUT_MS, type LaneVault, type LaneVaultKeys, type VaultPairAnswer } from "./vault.ts";
 
 /**
  * The lane's intake of a boot box (P4b, docs/design/relay-no-always-on-host.md §3.3, §3.5, 13.11): the one step that turns
@@ -660,50 +660,66 @@ function parsedOrNull(text: string): unknown {
   }
 }
 
-/** The supervisor's boot route over the `LANE_VAULT_DISK` binding (vault-disk.mjs). */
-export function bootDiskClient(binding: FetchLike): LaneBootDisk {
+/** The supervisor's boot route over the `LANE_VAULT_DISK` binding (vault-disk.mjs), bounded by `timeoutMs`. */
+export function bootDiskClient(binding: FetchLike, options: { readonly timeoutMs?: number } = {}): LaneBootDisk {
+  const timeoutMs = options.timeoutMs ?? LANE_DISK_TIMEOUT_MS;
   return {
     async read() {
-      const response = await binding.fetch(BOOT_DISK_URL, { method: "GET" });
-      const text = await response.text();
-      if (response.status !== 200) throw new BootClientError(`boot_disk_${response.status}`);
+      const { status, text } = await fetchLaneDiskWithTimeout(
+        binding,
+        BOOT_DISK_URL,
+        { method: "GET" },
+        timeoutMs,
+        () => new BootClientError("boot_disk_timeout"),
+      );
+      if (status !== 200) throw new BootClientError(`boot_disk_${status}`);
       const parsed = bootAnswerSchema.safeParse(parsedOrNull(text));
       if (!parsed.success) throw new BootClientError("boot_disk_invalid_answer");
       return { record: parsed.data.record, highestSeen: parsed.data.highest_seen, seq: parsed.data.seq };
     },
     async stageVault(record, version, bootSha) {
-      const response = await binding.fetch(BOOT_VAULT_URL, {
-        method: "PUT",
-        headers: { "content-type": "application/json", "x-gray-vault-version": String(version), "x-gray-boot-sha256": bootSha },
-        body: record,
-      });
-      const text = await response.text();
-      if (response.status === 204) return { written: true };
-      if (response.status === 409) {
+      const { status, text } = await fetchLaneDiskWithTimeout(
+        binding,
+        BOOT_VAULT_URL,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json", "x-gray-vault-version": String(version), "x-gray-boot-sha256": bootSha },
+          body: record,
+        },
+        timeoutMs,
+        () => new BootClientError("boot_disk_timeout"),
+      );
+      if (status === 204) return { written: true };
+      if (status === 409) {
         const parsed = stageRefusalSchema.safeParse(parsedOrNull(text));
         if (parsed.success) return { refused: parsed.data.highest_seen };
       }
-      throw new BootClientError(`boot_disk_${response.status}`);
+      throw new BootClientError(`boot_disk_${status}`);
     },
     async write(record, version, seq, vaultVersion) {
-      const response = await binding.fetch(BOOT_DISK_URL, {
-        method: "PUT",
-        headers: {
-          "content-type": "application/json",
-          "x-gray-vault-version": String(version),
-          "x-gray-boot-seq": String(seq),
-          ...(vaultVersion === undefined ? {} : { "x-gray-boot-vault": String(vaultVersion) }),
+      const { status, text } = await fetchLaneDiskWithTimeout(
+        binding,
+        BOOT_DISK_URL,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            "x-gray-vault-version": String(version),
+            "x-gray-boot-seq": String(seq),
+            ...(vaultVersion === undefined ? {} : { "x-gray-boot-vault": String(vaultVersion) }),
+          },
+          body: record,
         },
-        body: record,
-      });
-      const text = await response.text();
-      if (response.status === 204) return { written: true };
-      if (response.status === 409) {
+        timeoutMs,
+        () => new BootClientError("boot_disk_timeout"),
+      );
+      if (status === 204) return { written: true };
+      if (status === 409) {
         const parsed = bootRefusalSchema.safeParse(parsedOrNull(text));
         // A seq below the disk's was checked against the same file a moment ago: only another writer moves it.
         if (parsed.success && parsed.data.error === "boot_version_not_above") return { refused: parsed.data.highest_seen };
       }
-      throw new BootClientError(`boot_disk_${response.status}`);
+      throw new BootClientError(`boot_disk_${status}`);
     },
   };
 }

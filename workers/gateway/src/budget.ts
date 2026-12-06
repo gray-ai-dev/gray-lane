@@ -61,9 +61,18 @@ export class RequestBudget {
     return waitWithin(capMs, this.preLeft());
   }
 
-  /** The last upstream byte is read: the post phase starts now. A second call changes nothing. */
+  /** The last upstream byte is read: the post phase starts now. A second call within the same attempt changes nothing. */
   startPost(): void {
     if (this.postStartedAt === null) this.postStartedAt = this.clock();
+  }
+
+  /**
+   * Clears any earlier uncommitted attempt's post phase before a new attempt starts (`dispatch.ts`):
+   * an earlier attempt that failed inside `settle()` (e.g. an answer-end or usage refusal) must not
+   * leave its expired post-phase clock running for the failover attempt that succeeds later.
+   */
+  resetPost(): void {
+    this.postStartedAt = null;
   }
 
   /** What the post phase has left: all of it before `startPost`, 0 once it is spent. */

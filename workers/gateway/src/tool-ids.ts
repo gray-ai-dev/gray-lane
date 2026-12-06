@@ -1,4 +1,4 @@
-import type { GatewayConfig, LocationHint } from "@gray/config";
+import type { GatewayConfig, LocationHint } from "@gray/config/gateway";
 import { ApiError } from "@gray/errors";
 import { type Json, cloneJson, parsePlain } from "@gray/json";
 import { type BodyLayout, type CanonicalEvent, type ClientBody, type Protocol, SseFrames } from "@gray/protocol";

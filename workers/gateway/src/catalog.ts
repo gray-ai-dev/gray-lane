@@ -302,7 +302,11 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     pricing_per_million: sorted(pricingPerMillion),
     top_provider: sorted({ context_length: contextLength, max_completion_tokens: facts.max_output_tokens ?? null }),
     supported_parameters: supportedParameters(listed),
-    endpoints: apis.map((p) => sorted({ protocol: p, path: endpointPath(p, id, false) })),
+    endpoints: apis.map((p) =>
+      listed.protocols.has(p)
+        ? sorted({ protocol: p, path: endpointPath(p, id, false) })
+        : sorted({ protocol: p, path: endpointPath(p, id, false), translated: true }),
+    ),
   });
 }
 

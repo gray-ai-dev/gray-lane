@@ -22,8 +22,8 @@ import type { AccountBlockView } from "./types.ts";
  * The kind of request an account block refuses, as Gray tells requests apart for it (`Pattern`): the client
  * application (@gray/client-apps `identify`, "" when none is named) and whether the request declares tools.
  * A relay never sees the client: Gray forwards a request's body and, on the Messages API,
- * `anthropic-version` and `anthropic-beta`, never a User-Agent. yylx refused every OpenCode tool turn of its
- * Claude models while it served OpenCode's title requests (2026-10-18): it read the tool turn's body,
+ * `anthropic-version` and `anthropic-beta`, never a User-Agent. Some relays refused every OpenCode tool turn of
+ * their Claude models while still serving OpenCode's title requests: they read the tool turn's body,
  * OpenCode's prompt and tools. The client stands for that body here, and keeps a client the supplier does
  * serve, such as Claude Code with tools, from being steered.
  */

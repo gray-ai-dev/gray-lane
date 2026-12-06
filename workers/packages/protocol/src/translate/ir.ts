@@ -13,12 +13,24 @@ import type { Carrier } from "./carrier.ts";
 /** A serde_json `Number`: an integer (`bigint`) or a float (`number`). */
 export type JsonNumber = bigint | number;
 
+export interface NamespacedToolName {
+  readonly namespace: string;
+  readonly name: string;
+}
+
+/** Deterministic flat upstream name for an OpenAI Responses `namespace` function tool. */
+export function flattenNamespacedTool(namespace: string, name: string): string {
+  return `${namespace}__${name}`;
+}
+
 export interface Request {
   model: string;
   /** Leading system/developer instructions, one entry per text segment. */
   system: string[];
   turns: Turn[];
   tools: Tool[];
+  /** Maps flattened upstream tool names back to their Responses `{ namespace, name }` pair. */
+  toolNamespaces: Map<string, NamespacedToolName>;
   toolChoice: Choice | undefined;
   parallelToolCalls: boolean | undefined;
   format: Format | undefined;
@@ -47,6 +59,7 @@ export function emptyRequest(model: string): Request {
     system: [],
     turns: [],
     tools: [],
+    toolNamespaces: new Map(),
     toolChoice: undefined,
     parallelToolCalls: undefined,
     format: undefined,

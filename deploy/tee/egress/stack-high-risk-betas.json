@@ -1,0 +1,64 @@
+{
+  "id": "gray-stack-high-risk-betas-v1",
+  "version": 1,
+  "header": "anthropic-beta",
+  "oauth_exempt_beta": "oauth-2025-04-20",
+  "refusal_code": "stack_high_risk_beta_refused",
+  "observe_event": "relay_high_risk_beta_observed",
+  "rules": [
+    {
+      "id": "code-execution",
+      "prefix": "code-execution-",
+      "category": "data_retention",
+      "reason": "Enables Anthropic hosted code execution containers with server-side persisted files and per-session billing."
+    },
+    {
+      "id": "context-1m",
+      "prefix": "context-1m-",
+      "category": "billing_multiplier",
+      "reason": "Enables 1M context window pricing tiers that multiply input and output token rates above 200k tokens."
+    },
+    {
+      "id": "extended-cache-ttl",
+      "prefix": "extended-cache-ttl-",
+      "category": "billing_multiplier",
+      "reason": "Enables extended prompt-cache TTL with higher cache-write pricing and longer vendor-side cache retention."
+    },
+    {
+      "id": "fast-mode",
+      "prefix": "fast-mode-",
+      "category": "billing_multiplier",
+      "reason": "Enables Anthropic fast mode, multiplying token billing rates."
+    },
+    {
+      "id": "files-api",
+      "prefix": "files-api-",
+      "category": "data_retention",
+      "reason": "Enables Anthropic Files API server-side file storage under the relay account."
+    },
+    {
+      "id": "mcp-client",
+      "prefix": "mcp-client-",
+      "category": "vendor_fetch",
+      "reason": "Enables remote MCP connector calls from Anthropic servers to relay-chosen endpoints."
+    },
+    {
+      "id": "pdfs",
+      "prefix": "pdfs-",
+      "category": "billing_multiplier",
+      "reason": "Enables PDF document processing mode that alters token billing."
+    },
+    {
+      "id": "token-efficient-tools",
+      "prefix": "token-efficient-tools-",
+      "category": "billing_multiplier",
+      "reason": "Alters tool-use tokenization and billing behavior."
+    },
+    {
+      "id": "web-fetch",
+      "prefix": "web-fetch-",
+      "category": "vendor_fetch",
+      "reason": "Enables Anthropic server-side URL fetching."
+    }
+  ]
+}

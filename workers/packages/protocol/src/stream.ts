@@ -54,9 +54,9 @@ function string(v: Json | undefined, key: string, p: Protocol): string {
 /**
  * `responses_delta`: the `delta` of a Responses delta event, empty when the event has none. A relay
  * that writes these events from a Go struct with `omitempty` leaves out an empty delta (sub2api says
- * so of its own events: apicompat/responses_stream_event_wire.go at b0a02a33); yylx sent a first
- * `response.function_call_arguments.delta` without one on 10 of 18 streamed gpt-6.1-sol answers
- * (2026-10-17), and OpenCode 2.0.27 ran their calls. A delta that is there must be a string.
+ * so of its own events: apicompat/responses_stream_event_wire.go at b0a02a33); some Responses relays
+ * emit a first `response.function_call_arguments.delta` without a `delta` field, and clients such as
+ * OpenCode 2.0.27 still run their calls. A delta that is there must be a string.
  */
 function responsesDelta(v: Json): string {
   return get(v, "delta") === undefined ? "" : string(v, "delta", "open_ai_responses");
@@ -182,12 +182,12 @@ const RESPONSES_HEARTBEAT = "SSE-Keep-Alive";
  *
  * - the heartbeat a relay makes itself: a `response.output_text.delta` for an output item named
  *   `SSE-Keep-Alive` that the stream never adds, with an empty delta at indexes 0, the key
- *   `SSE-Keep-Alive` set to `true`, and nothing else (exactly 6 fields). yylx sent exactly that
- *   before `response.created` (2026-10-17), and clients skip it by that shape (Cherry Studio's patch
+ *   `SSE-Keep-Alive` set to `true`, and nothing else (exactly 6 fields). OpenAI-compatible relays
+ *   emit this before `response.created`, and clients skip it by that shape (Cherry Studio's patch
  *   of `@ai-sdk/open-responses` 1.0.34);
  * - the `keepalive` event, `{"type": "keepalive"}` with at most an integer `sequence_number`, which
- *   yylx passed on from its upstream while a gpt-6.1-sol stream waited in a queue (2026-10-17).
- *   sub2api reads that type as a transport heartbeat, Codex skips event types it does not handle.
+ *   relays pass on from upstreams while a Responses stream waits in a queue. sub2api reads that
+ *   type as a transport heartbeat, and Codex skips event types it does not handle.
  *
  * An event that differs from them in anything is read as what it claims to be. No other API
  * documents a keep-alive event: theirs are SSE comments, which carry no event at all.
@@ -504,8 +504,8 @@ function parseAnthropic(v: Json, out: CanonicalEvent[]): void {
       break;
     }
     case "message_delta": {
-      const usage = rawUsage(p, v);
-      if (usage !== undefined) out.push({ type: "usage", usage: parseUsage(p, usage) });
+      const raw = rawUsage(p, v);
+      if (raw !== undefined) out.push({ type: "usage", usage: parseUsage(p, normalizeAnthropicDeltaUsage(raw)) });
       const delta = get(v, "delta");
       if (delta !== undefined) {
         const reason = optionalFinishReason(delta, "stop_reason", p);
@@ -524,8 +524,8 @@ function parseAnthropic(v: Json, out: CanonicalEvent[]): void {
 function parseGemini(v: Json, out: CanonicalEvent[]): void {
   const p: Protocol = "gemini";
   // `candidates: null` is no candidates, as Google's JSON mapping reads a null (`geminiField`):
-  // yylx ends some streams with a chunk of only `"candidates": null` and the final usage
-  // (2026-10-17).
+  // some Gemini relays end a stream with a chunk containing only `"candidates": null` and the
+  // final usage.
   const candidates = geminiFieldOr(v, "candidates", p);
   if (candidates !== undefined) {
     if (!isArray(candidates)) throw invalid(p, "candidates must be an array");
@@ -734,9 +734,9 @@ export class ProtocolStreamDecoder {
     if (this.terminal || this.eof) {
       // A keep-alive after the terminal event carries nothing, as one before it does, and is read
       // as nothing: the answer has ended. Anthropic documents that a stream "may also include any
-      // number" of pings, and yylx sent them after `message_stop` every 10 s or so for up to 47 s
-      // before it closed the stream (2026-10-17). Anything else after the terminal event, and
-      // anything after EOF, fails the stream.
+      // number" of pings, and some relays continue sending them after `message_stop` until the
+      // connection closes. Anything else after the terminal event, and anything after EOF, fails
+      // the stream.
       if (!this.eof && this.trailingKeepAlive(frame)) return [];
       throw this.stateError("event after terminal state");
     }
@@ -855,8 +855,12 @@ export class ProtocolStreamDecoder {
   }
 
   private mergeUsage(v: Json): void {
-    const usage = rawUsage(this.protocol, v);
-    if (usage === undefined) return;
+    const raw = rawUsage(this.protocol, v);
+    if (raw === undefined) return;
+    const usage =
+      this.protocol === "anthropic_messages" && asStr(get(v, "type")) === "message_delta"
+        ? normalizeAnthropicDeltaUsage(raw)
+        : raw;
     parseUsage(this.protocol, usage);
     // Copied, not merged in place: a caller may still hold the object `rawUsage()` returned.
     this.accumulatedUsage = mergeJson(cloneJson(this.accumulatedUsage), usage) as JsonObject;
@@ -1002,9 +1006,8 @@ export class ProtocolStreamDecoder {
       const sequence = asU64(sequenceValue);
       if (sequence === undefined) throw invalid(p, "sequence_number must be a non-negative integer");
       // The stream's own order is the order of its events; a number that goes back is an event out
-      // of that order. One repeated is not: yylx sent an empty text delta and then the first real
-      // one under the same number, on 2 of 31 gpt-6.1-sol streams of one journey (2026-10-17),
-      // which clients read as they come.
+      // of that order. One repeated is not: some Responses relays emit an empty text delta and then
+      // the first real delta under the same `sequence_number`, which clients read as they come.
       if (this.sequence !== null && sequence < this.sequence) throw this.stateError("sequence_number went back");
       this.sequence = sequence;
     }
@@ -1070,9 +1073,9 @@ export class ProtocolStreamDecoder {
 
   /**
    * `added_call_snapshot`: a function call a Responses stream adds with its whole arguments already
-   * in the item. OpenAI adds the item with `arguments: ""` and builds them with deltas; a sub2api
-   * relay (yylx, 2026-10-15) adds it with the complete arguments and then sends them again as one
-   * delta and in both `done` events. Arguments that are already a complete JSON object cannot be
+   * in the item. OpenAI adds the item with `arguments: ""` and builds them with deltas; some
+   * sub2api-based relays add it with the complete arguments and then send them again as one delta
+   * and in both `done` events. Arguments that are already a complete JSON object cannot be
    * continued by a delta, so they are the call's snapshot and not its first fragment: kept for a
    * call that gets no delta, and left out of the deltas (clients that run the call read the
    * arguments from the deltas and the `done` events, never from the added item). Counted as a
@@ -1113,8 +1116,8 @@ export class ProtocolStreamDecoder {
    * canonical tool events moved to it. That is the item its `output_index` names, unless the item id
    * the event carries is another item's: then it is that item's, as clients take an event's item
    * from its id (the AI SDK matches text to its item by `item_id`) and read each done item as it is.
-   * A relay serving gpt-6.1-sol for yylx (2026-10-17) numbered events apart from their items: the
-   * done event of a message added at index 1 came at 0, a reasoning item's index. An id that names
+   * Some Responses relays number events apart from their items: the done event of a message added
+   * at index 1 can arrive at index 0, a reasoning item's index. An id that names
    * no single item, and an index that names no item and comes without an id, still fail the stream.
    * So does an event whose index and id do not name the same function call: clients key a call's
    * argument deltas by their index (openai-python, the AI SDK), so a call's event at another item's
@@ -1272,6 +1275,38 @@ function mergeIdentity(current: string | null, incoming: string | null, protocol
 /** What a fragment's event carries as its call's id or name: the merged one when the fragment says nothing. */
 function identityOf(own: string | null, merged: string | null): string | null {
   return own === null || own === "" ? merged : own;
+}
+
+/**
+ * Anthropic `MessageDeltaUsage` optional counters documented as `integer | null`:
+ * omitting `null` entries on `message_delta` lets `mergeJson` preserve the earlier `message_start`
+ * counters monotonically (non-null overwrites, null preserves prior value) instead of rejecting
+ * the entire usage object as invalid.
+ */
+const ANTHROPIC_DELTA_NULLABLE_COUNTERS: ReadonlySet<string> = new Set([
+  "input_tokens",
+  "cache_creation_input_tokens",
+  "cache_read_input_tokens",
+]);
+
+function normalizeAnthropicDeltaUsage(usage: Json): Json {
+  // Anthropic's MessageDeltaUsage schema requires a non-negative integer `output_tokens`
+  // alongside optional nullable `input_tokens` / cache counters. Without a valid `output_tokens`,
+  // keep the raw object untouched so malformed usage objects (e.g. `{"input_tokens": null}`)
+  // remain rejected consistently with the conformance corpus.
+  if (!isObject(usage) || asU64(usage.output_tokens) === undefined) return usage;
+  let stripped: JsonObject | null = null;
+  for (const key of Object.keys(usage)) {
+    if (usage[key] === null && ANTHROPIC_DELTA_NULLABLE_COUNTERS.has(key)) {
+      if (stripped === null) {
+        stripped = {};
+        for (const k of Object.keys(usage)) {
+          if (!(usage[k] === null && ANTHROPIC_DELTA_NULLABLE_COUNTERS.has(k))) stripped[k] = usage[k] as Json;
+        }
+      }
+    }
+  }
+  return stripped ?? usage;
 }
 
 /**

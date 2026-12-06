@@ -26,8 +26,11 @@ export { CONTINUATION_STATE_MAX_TTL_MS, CONTINUATION_STATE_TTL_MS, CONTINUATION_
 export type { ContinuationStore, BindAnswer, BindInput, LookupAnswer, LookupInput, Refused, StoreDeps } from "./store.ts";
 export {
   CONTINUATION_ERRORS,
+  CONTINUATION_LOOKUP_MAX_ATTEMPTS,
+  CONTINUATION_LOOKUP_MIN_ATTEMPT_MS,
   type BindOptions,
   type BindReference,
+  type CallClockTimers,
   type CallTimers,
   type ContinuationAddress,
   type ContinuationLocator,
@@ -44,6 +47,8 @@ export {
   bindReferences,
   bindReplyReferences,
   bucketOf,
+  callClockTimers,
+  continuationAttemptMs,
   continuationStoreName,
   continuationTiming,
   pinContinuation,
