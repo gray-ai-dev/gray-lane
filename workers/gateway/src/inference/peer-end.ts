@@ -66,9 +66,13 @@ export const PEER_END_WAIT_MS = 500;
  * (`end.usage` included). The hop is read one frame ahead meanwhile: this stream's own pull, and below it the call's
  * body's (each pulls again while its queue is empty), so the `end` that follows the last frame read lands in `ended`.
  */
-export function endKept(response: Response, timers: StreamTimers, abort: (reason: unknown) => void): { readonly response: Response; commit(): void; closeAfterEnd(reason: unknown): void } {
+export function endKept(
+  response: Response,
+  timers: StreamTimers,
+  abort: (reason: unknown) => void,
+): { readonly response: Response; commit(): void; closeAfterEnd(reason: unknown): void; closeNow(reason: unknown): void } {
   const source = response.body;
-  if (source === null) return { response, commit: () => {}, closeAfterEnd: abort };
+  if (source === null) return { response, commit: () => {}, closeAfterEnd: abort, closeNow: abort };
   const reader = source.getReader();
   let committed = false;
   let kept: { readonly reason: unknown } | null = null;
@@ -101,7 +105,7 @@ export function endKept(response: Response, timers: StreamTimers, abort: (reason
       try {
         read = await reader.read();
       } catch (error) {
-        const lettingGo = kept !== null || closing !== null;
+        const lettingGo = kept !== null || closing !== null || over;
         ended();
         // Let go of meanwhile, the read's failure is the call's alone; else it is the answer's.
         if (!lettingGo) controller.error(error);
@@ -127,6 +131,7 @@ export function endKept(response: Response, timers: StreamTimers, abort: (reason
       if (kept !== null) letGo(kept.reason, false);
     },
     closeAfterEnd,
+    closeNow: (reason: unknown) => letGo(reason, true),
   };
 }
 

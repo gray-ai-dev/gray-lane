@@ -10,7 +10,9 @@ import {
   COLUMNS,
   deliveredImagesOf,
   ENTRY_REGIONS,
+  FREE_DISCONNECT_CLASSES,
   isEntryRegion,
+  isFreeDisconnectClass,
   isTeeEntryNode,
   MAX_ROW_ATTEMPTS,
   ORIGINS,
@@ -176,6 +178,8 @@ const laneRouteAttemptSchema = z
     relayStatus: z.bigint().min(400n).max(499n).optional(),
     /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
     clientAdmitted: z.literal(true).optional(),
+    /** Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`, #1691 / Z26). */
+    freeDisconnectClass: z.enum(FREE_DISCONNECT_CLASSES).optional(),
   })
   .strict()
   .refine((a) => (a.estimatedTtftP50Ms === undefined && a.estimatedOutputTps === undefined) || (a.streamed === false && TEXT_PROTOCOLS.has(a.protocol)), "an estimate is a buffered text attempt's")
@@ -225,6 +229,7 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       ...(code === undefined ? {} : { code }),
       ...(relayStatus === undefined ? {} : { relayStatus }),
       ...(a.clientAdmitted === true ? { clientAdmitted: true as const } : {}),
+      ...(isFreeDisconnectClass(a.freeDisconnectClass) ? { freeDisconnectClass: a.freeDisconnectClass } : {}),
     };
   });
   const parsed = routeAttemptsSchema.safeParse(projected);

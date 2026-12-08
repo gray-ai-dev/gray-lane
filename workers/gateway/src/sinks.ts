@@ -13,6 +13,7 @@ import {
   attemptEstimatesOf,
   attemptMeasuresOf,
   type AttemptMeasures,
+  type FreeDisconnectClass,
   MAX_ROW_ATTEMPTS,
   MAX_ROW_ROUTES,
   REQUEST_INDEX_FORMAT,
@@ -692,6 +693,12 @@ export interface RequestRecord {
    * `completed`. Absent or null otherwise.
    */
   readonly freeReason?: FreeReason | null;
+  /**
+   * Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`, #1691 / Z26),
+   * persisted on the final `routeAttempts` entry as `free_disconnect_class`. Absent or null on
+   * billed requests and non-qualifying releases.
+   */
+  readonly freeDisconnectClass?: FreeDisconnectClass | null;
   /** The ranked candidates, best first (gray.request/1 `routing_candidates`); none are kept yet. */
   readonly routingCandidates?: readonly CandidateRecord[];
   /**
@@ -943,7 +950,7 @@ export function attemptRouteCode(
   return undefined;
 }
 
-export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "protocol" | "upstreamProtocol">): RouteAttempt[] {
+export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "protocol" | "upstreamProtocol" | "freeDisconnectClass">): RouteAttempt[] {
   const out: RouteAttempt[] = [];
   for (const a of r.attempts) {
     if (a.rejected === true || a.outcome === "not_dispatched") continue;
@@ -979,7 +986,12 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       ...(relayStatus === undefined ? {} : { relayStatus }),
     });
   }
-  return out.slice(-MAX_ROW_ATTEMPTS);
+  const sliced = out.slice(-MAX_ROW_ATTEMPTS);
+  if (r.freeDisconnectClass !== undefined && r.freeDisconnectClass !== null && sliced.length > 0) {
+    const last = sliced.length - 1;
+    sliced[last] = { ...sliced[last]!, freeDisconnectClass: r.freeDisconnectClass };
+  }
+  return sliced;
 }
 
 /** A reason as the index column takes it (@gray/request-index CONTENT_REASONS): `keyless_rate` never reaches a row. */

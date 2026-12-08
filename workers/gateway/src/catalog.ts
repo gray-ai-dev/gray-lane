@@ -213,9 +213,21 @@ export function pricesOf(rates: readonly CustomerRate[]): Prices {
   };
 }
 
-/** `input_modalities`: the metadata's, else text, with images where a route proved vision. */
-export function inputModalities(facts: Facts, listed: Pick<Listed, "capabilities">): string[] {
-  if ((facts.input_modalities ?? []).length > 0) return [...facts.input_modalities!];
+/**
+ * `input_modalities`: the metadata's, else text, with images where a route proved vision. For models
+ * served only through text generation APIs, metadata's `"image"` is published only when a live route
+ * has proved `vision`; non-generation APIs (such as image edits or videos) keep `"image"` from metadata.
+ */
+export function inputModalities(facts: Facts, listed: Pick<Listed, "capabilities" | "protocols">): string[] {
+  if ((facts.input_modalities ?? []).length > 0) {
+    const modalities = [...facts.input_modalities!];
+    const generationOnly = listed.protocols.size > 0 && [...listed.protocols].every(isGeneration);
+    if (modalities.includes("image") && generationOnly && !listed.capabilities.has("vision")) {
+      const filtered = modalities.filter((m) => m !== "image");
+      return filtered.length > 0 ? filtered : ["text"];
+    }
+    return modalities;
+  }
   return listed.capabilities.has("vision") ? ["text", "image"] : ["text"];
 }
 

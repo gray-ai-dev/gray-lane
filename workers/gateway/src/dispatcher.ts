@@ -432,6 +432,8 @@ export class Tried {
   readonly operators = new Map<string, OperatorTries>();
   /** Upstream attempts sent. */
   attempts = 0;
+  /** Pre-dial `relay_declined` / `relay_pacing_declined` attempts (zero vendor contact). */
+  declinedAttempts = 0;
   /** Second opinions sent through their gate. */
   secondOpinions = 0;
   /** The latest attempt followed a refusal of the request: after it at most one more attempt goes. */
@@ -859,6 +861,16 @@ export class Dispatcher {
     return this.dialedOperator;
   }
 
+  /** Attempts that actually dialed (or are in flight to dial) an upstream, excluding pre-dial `relay_declined`. */
+  nonDeclinedAttempts(): number {
+    return this.tried.attempts - this.tried.declinedAttempts;
+  }
+
+  /** Whether any non-declined attempt has been sent (or is in flight) on this dispatcher. */
+  hasNonDeclinedAttempt(): boolean {
+    return this.nonDeclinedAttempts() > 0;
+  }
+
   /** Whether cross-operator failover is currently allowed (`plan.otherOperators` and not locked to a dialed operator). */
   private allowsOtherOperators(): boolean {
     return this.plan.otherOperators && this.dialedOperator === null;
@@ -960,7 +972,23 @@ export class Dispatcher {
       if (this.last === null && env.clientGone()) return { kind: "stop", stop: "client_left" };
       const chosen = this.choose();
       env.note?.({ kind: "chose", chosen });
-      if (chosen.kind === "stop") return { kind: "stop", stop: chosen.stop };
+      if (chosen.kind === "stop") {
+        // If prior attempts only ended in pre-dial `relay_declined` (zero vendor contact), still give
+        // any `breaker_recovering` route held in `env.exhausted()` its probe wait before stopping.
+        if (
+          chosen.stop !== "attempts" &&
+          chosen.stop !== "client_left" &&
+          chosen.stop !== "deadline" &&
+          !this.hasNonDeclinedAttempt() &&
+          this.tried.attempts < this.plan.retry.maxAttempts &&
+          (this.tried.attempts === 0 || this.allowsOtherOperators())
+        ) {
+          const waited = await env.exhausted();
+          if (waited !== null) return { kind: "stop", stop: waited };
+          if (this.otherCandidates().length > 0) continue;
+        }
+        return { kind: "stop", stop: chosen.stop };
+      }
       if (env.clientGone()) return { kind: "stop", stop: "client_left" };
       // The time for an answer ran out: an attempt started now would time out at once.
       if (env.now() >= env.answerDeadline) return { kind: "stop", stop: "deadline" };
@@ -1008,7 +1036,7 @@ export class Dispatcher {
    */
   private async otherOperatorAttempt<A, T>(env: DispatchEnv<A, T>, lastResort: boolean): Promise<{ readonly kind: "attempt"; readonly route: Route; readonly acquired: A; readonly selection: Selection; readonly retest: BlockLease | null } | { readonly kind: "stop"; readonly stop: Stop | null; readonly error?: ApiError } | null> {
     const plan = this.plan;
-    const first = this.tried.attempts === 0;
+    const first = !this.hasNonDeclinedAttempt();
     let preferred = this.preferred(lastResort);
     for (;;) {
       let route: Route;
@@ -1381,7 +1409,7 @@ export class Dispatcher {
     // D30's label family: the pool's scheduler had no account to give (D111(d) appends the cause).
     if (pool !== null && label.startsWith("lane_account_unavailable")) this.dryPools.add(pool);
     this.tried.skipped(label, pool);
-    if (this.tried.attempts === 0 && isColdPass(label, facts.borrowing)) this.tried.coldPasses.push({ route, shard: facts.shard, why: facts.why ?? label, elsewhere: facts.elsewhere === true });
+    if (!this.hasNonDeclinedAttempt() && isColdPass(label, facts.borrowing)) this.tried.coldPasses.push({ route, shard: facts.shard, why: facts.why ?? label, elsewhere: facts.elsewhere === true });
     this.stall = null;
   }
 
@@ -1417,8 +1445,14 @@ export class Dispatcher {
 
   coldPass(): ColdPass | null {
     const tried = this.tried;
-    if (tried.attempts > 0) return null;
-    return tried.coldPasses.find((c) => tried.passed.has(c.route.record.endpointId)) ?? null;
+    if (this.hasNonDeclinedAttempt() || tried.attempts >= this.plan.retry.maxAttempts) return null;
+    return (
+      tried.coldPasses.find(
+        (c) =>
+          tried.passed.has(c.route.record.endpointId) &&
+          (tried.attempts === 0 || (this.allowsOtherOperators() && !tried.operatorTried(c.route.record.operator))),
+      ) ?? null
+    );
   }
 
   /**
@@ -1604,6 +1638,7 @@ export class Dispatcher {
       sent.unvouched = unvouched;
       sent.declined = o.declined === true;
     }
+    if (o.declined === true) tried.declinedAttempts += 1;
     this.last = { outcome, error };
     const dialed = o.unsent !== true && o.declined !== true && cls !== "connect";
     if (this.plan.lockOperatorOnDial === true && dialed && this.dialedOperator === null) {

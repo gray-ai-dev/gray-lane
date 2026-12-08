@@ -82,6 +82,7 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   run.settlement.pricingFeatures = NO_PRICING_FEATURES;
   run.settlement.billing = "none";
   run.settlement.releaseReason = null;
+  run.settlement.freeDisconnectClass = null;
   run.admitting.admission = "routes";
   run.admitting.current = null;
   // The model before this one refused: its error body was not the answer.

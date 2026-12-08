@@ -412,7 +412,10 @@ export function coldRepeat(run: DispatchRun, d: Dispatcher, answerDeadline: numb
   if (cold === null) return false;
   const { cfg, clock } = run.deps;
   const needMs = cfg.endpointAcquireWaitMs + (d.plan.accountPool(cold.route) !== null ? cfg.laneSchedulerPickMs : 0);
-  if (!coldRepeatAllowed({ sent: run.log.attempts.length, repeated: run.admitting.coldRepeated, clientGone: run.presence.gone, roomMs: answerDeadline - clock(), needMs })) return false;
+  // Pre-dial `relay_declined` / `relay_pacing_declined` attempts never dialed an upstream vendor and must not
+  // block repeating a cold pass on another eligible route.
+  const sent = run.log.attempts.filter((a) => a.outcome !== "relay_declined" && a.outcome !== "relay_pacing_declined").length;
+  if (!coldRepeatAllowed({ sent, repeated: run.admitting.coldRepeated, clientGone: run.presence.gone, roomMs: answerDeadline - clock(), needMs })) return false;
   // Its permit waits what the pre phase has left (`acquire`): none left, no repeat. In the lane the permit has its own
   // bound, and the room rule above is the repeat's bound (`acquire`).
   if (run.lane === null && run.budget.preLeft() === 0) return false;

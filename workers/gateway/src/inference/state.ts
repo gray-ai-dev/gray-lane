@@ -3,7 +3,7 @@
  * how it is routed and admitted, its settlement, its answer, its record, and the confidential lane's receipt, relays,
  * zero-retention continuations and stack relays. Each struct starts as its `new...` function makes it, once per run.
  */
-import type { HoldToken } from "@gray/account";
+import type { FreeDisconnectClass, HoldToken } from "@gray/account";
 import type { FiledRest, Pattern } from "@gray/endpoint";
 import type { ApiError, Origins, AccountBlock, Stop } from "@gray/errors";
 import type { OpencodeThinking } from "@gray/control";
@@ -333,6 +333,8 @@ export interface RoutingState {
   session: { readonly key: string; readonly kind: SessionKind } | null;
 /** The session's provider when the model was ranked, its live record's endpoint; null for none. */
   sessionProvider: string | null;
+/** When the session's live record was established when the model was ranked; null for none. */
+  sessionEstablishedAt: number | null;
 /** An attempt at the session's provider did not succeed this request: the session's route failed it. */
   sessionRouteFailed: boolean;
 /** The session hit its provider when the model was ranked: an answer there refreshes its record, never establishes another. */
@@ -478,6 +480,8 @@ export interface SettlementState {
   releaseReason: string | null;
 /** Why the client got its answer free (`settleUncharged`): its provider reported no usage for it. */
   freeReason: FreeReason | null;
+/** Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`, #1691 / Z26). */
+  freeDisconnectClass: FreeDisconnectClass | null;
   usage: Record<string, number> | null;
 /**
  * A settlement the shard did not confirm within its budget: the answer is withheld (503 billing_finalize_failed) and
@@ -828,6 +832,7 @@ export function newRoutingState(): RoutingState {
     affinityKey: null,
     session: null,
     sessionProvider: null,
+    sessionEstablishedAt: null,
     sessionRouteFailed: false,
     sessionHit: false,
     utilityAsk: null,
@@ -898,6 +903,7 @@ export function newSettlementState(): SettlementState {
     chargeSeq: null,
     releaseReason: null,
     freeReason: null,
+    freeDisconnectClass: null,
     usage: null,
     finalizeInDoubt: false,
     withheld: null,

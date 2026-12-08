@@ -3,12 +3,16 @@ import { InvalidInput, isId, object, uint } from "./validate.ts";
 
 /**
  * Pure, bounded, per-key ratio-based guard against abuse of disconnects that still end free ($0 release
- * with delivered bytes above a floor) when the upstream was actively producing/delivering and Gray
- * could not bill (`FREE_DISCONNECT_CLASSES`: `stack_peer`, `model_api_stream`, `buffered_delivering`).
+ * with delivered bytes above a floor) when Gray could not bill (`FREE_DISCONNECT_CLASSES`: `stack_peer`,
+ * `model_api_stream`, `buffered_delivering`). Under Z26, active stack-peer disconnects settle produced
+ * output (`client_left_partial`), while any stack-peer `$0` release after content (including pre-leave
+ * content bursts, tail pauses, or zero-cost routes) carries `free_disconnect_class: "stack_peer"` and
+ * counts toward this guard.
  *
- * Stalled upstreams (`!upstreamAlive`), priming cancels, and Gray's own internal partial-settle
- * failures (`usage_evidence_invalid`, shard refusal, clamp failure, zero cost, `upstream_usage_exceeds_limit`)
- * carry no `free_disconnect_class` and are NEVER counted against the customer's key.
+ * Direct-route stalled upstreams (`!upstreamAlive`), genuine upstream failures (`egress_limit`,
+ * `upstream_usage_exceeds_limit`), priming cancels before content, and Gray's own internal partial-settle
+ * failures (`usage_evidence_invalid`, shard refusal, clamp failure) carry no `free_disconnect_class`
+ * and are NEVER counted against the customer's key.
  *
  * Scoped strictly per API key (`keyId`) — never workspace-wide — and triggered only when ALL three
  * thresholds hold in the rolling window (`windowMs`):

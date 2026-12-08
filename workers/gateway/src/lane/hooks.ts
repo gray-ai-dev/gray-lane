@@ -750,6 +750,7 @@ export const LANE_RECORD_POLICY = Object.freeze({
   floorRelaxed: "keep",
   routeRefusals: "keep",
   freeReason: "keep",
+  freeDisconnectClass: "keep",
   routingCandidates: "keep",
   eligibleRoutes: "keep",
   routingEvidence: "keep",

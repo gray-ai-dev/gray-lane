@@ -68,6 +68,7 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
         read.why === "client_left_unread" && current.started && read.upstreamAlive === true
           ? ("model_api_stream" as const)
           : undefined;
+      if (run.token !== null && !run.holdDecided) run.freeDisconnectClass = freeClass ?? null;
       releaseHold(run, read.why, leftDetail(run, attempt, read.received, current.written, freeClass));
       if (current.started) {
         current.abort(read.why);

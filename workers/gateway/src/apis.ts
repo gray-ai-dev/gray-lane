@@ -1,4 +1,4 @@
-import type { HoldToken } from "@gray/account";
+import type { FreeDisconnectClass, HoldToken } from "@gray/account";
 import type { AccountBlockGates, FiledRest, Pattern } from "@gray/endpoint";
 import type { Origins, AccountBlock, Stop } from "@gray/errors";
 import type { EntryRouteClass } from "@gray/lane-wire";
@@ -188,6 +188,8 @@ export class ModelApiRun implements ApiRunCore {
   coldRepeatAt: ColdPass | null = null;
   /** Why the client got its answer free (`settle`): its provider reported no usage for it. */
   freeReason: FreeReason | null = null;
+  /** Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`, #1691 / Z26). */
+  freeDisconnectClass: FreeDisconnectClass | null = null;
   // The dispatch (dispatcher.ts): its state, the routes passed over, and the refusing recovery probes' permits.
   dispatcher: Dispatcher | null = null;
   // The retry record (sinks.ts `RetryRecord`), as InferenceRun keeps it: the attempts the plan allowed, why

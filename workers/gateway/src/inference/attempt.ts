@@ -16,7 +16,7 @@ import { laneOutcomeWord, laneUpstreamOf, laneUsage, latencyBand, receiptDraft }
 import { planOverlay, planRewrites } from "../lane/plan.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
-import { isolateSessions } from "../preference.ts";
+import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined } from "../preference.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { type Route, probeLeases, rankKeyOf } from "../routes.ts";
 import { attemptMeasures, attemptRouteCode, countedChecks, dispatchRecord, unbudgeted } from "../sinks.ts";
@@ -69,8 +69,20 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   const record = attempt.route.record;
   const answered = facts.answered === true;
   // An attempt at the session's provider that did not succeed: the session's route failed this request
-  // (docs/utility-routing.md "Sessions", `failed`).
-  if (outcome.kind !== "success" && run.routing.sessionProvider !== null && run.routing.sessionProvider === record.endpointId) run.routing.sessionRouteFailed = true;
+  // (docs/utility-routing.md "Sessions", `failed`). A pre-dial `relay_declined` / `relay_pacing_declined`
+  // invalidates the pin on this isolate so the next turn redraws instead of staying glued to the declining route.
+  if (outcome.kind !== "success" && run.routing.sessionProvider !== null && run.routing.sessionProvider === record.endpointId) {
+    run.routing.sessionRouteFailed = true;
+    if (
+      outcome.kind === "not_counted" &&
+      (outcome.reason === "relay_declined" || outcome.reason === "relay_pacing_declined") &&
+      run.routing.session !== null &&
+      run.caller.key !== null &&
+      run.routing.sessionEstablishedAt !== null
+    ) {
+      markSessionDeclined(run.deps.sessions ?? isolateSessions(run.deps.cfg), run.caller.key.workspaceId, run.routing.session.key, record.endpointId, run.routing.sessionEstablishedAt);
+    }
+  }
   // The serving supplier answered this client and tool shape: a block its gate remembered has lifted. A
   // re-test lease its answer or refusal did not settle goes back, for the next attempt of its shape to carry.
   if (outcome.kind === "success" && !answered) gates(run).served(record.operator, record.model, run.routing.pattern, run.blocksClock());
@@ -89,7 +101,9 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     // The session's route failed this request and another route answered: the record says the session re-drew for that
     // failure (review r17-gateway-5 finding 37; the server's `session_redrawn`).
     if (run.routing.sessionHit && run.routing.sessionRouteFailed && establish && run.routing.routingEvidence !== null) run.routing.routingEvidence = { ...run.routing.routingEvidence, session: { kind: "redraw", reason: "failed" } };
-    (run.deps.sessions ?? isolateSessions(run.deps.cfg)).answered(run.caller.key.workspaceId, run.routing.session.key, record.endpointId, prices, attempt.startedAt, run.deps.clock(), idle, establish);
+    const sessions = run.deps.sessions ?? isolateSessions(run.deps.cfg);
+    clearSessionDeclined(sessions, run.caller.key.workspaceId, run.routing.session.key);
+    sessions.answered(run.caller.key.workspaceId, run.routing.session.key, record.endpointId, prices, attempt.startedAt, run.deps.clock(), idle, establish);
   }
   if (attempt.retest !== undefined && attempt.retest !== null) {
     gates(run).drop(attempt.retest);
@@ -380,8 +394,9 @@ export function restRoute(run: AttemptRun, attempt: Attempt, reading: RestReadin
 export function inSessionNow(run: AttemptRun, route: Route): boolean {
   if (run.routing.session === null || run.caller.key === null) return false;
   const idle = (run.routing.snapshot?.routing?.policy ?? DEFAULT_ROUTING_POLICY).sessionIdleMs;
-  const record = (run.deps.sessions ?? isolateSessions(run.deps.cfg)).get(run.caller.key.workspaceId, run.routing.session.key, run.deps.clock(), idle);
-  return record?.endpointId === route.record.endpointId;
+  const sessions = run.deps.sessions ?? isolateSessions(run.deps.cfg);
+  const record = sessions.get(run.caller.key.workspaceId, run.routing.session.key, run.deps.clock(), idle);
+  return record !== null && record.endpointId === route.record.endpointId && !isSessionDeclined(sessions, run.caller.key.workspaceId, run.routing.session.key, record);
 }
 
 /** What classification words a refusal with, and whether the attempt asked its route for an image. */
@@ -617,6 +632,11 @@ export function reject(run: AttemptRun, d: Dispatcher, attempt: Attempt, failure
 export function commit(run: AttemptRun, d: Dispatcher, attempt: Attempt): void {
   d.commit();
   attempt.committed = true;
+  // Refresh the session's idle TTL once the pinned route actually commits a stream (never before dial or on decline).
+  if (run.routing.sessionHit && run.routing.session !== null && run.caller.key !== null && run.routing.snapshot !== null && run.routing.sessionProvider === attempt.route.record.endpointId) {
+    const idle = (run.routing.snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY).sessionIdleMs;
+    (run.deps.sessions ?? isolateSessions(run.deps.cfg)).touch(run.caller.key.workspaceId, run.routing.session.key, run.deps.clock(), idle);
+  }
   // A vendor's 400 of a relay's change held for this attempt is settled with the answer (`settleHeld`), not told.
   run.stackPeer.relayChangeHeld = null;
   run.log.deferRecord = false;

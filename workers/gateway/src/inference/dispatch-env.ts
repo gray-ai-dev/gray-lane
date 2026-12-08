@@ -205,8 +205,16 @@ export function releaseUnusedHead(run: DispatchEnvRun, head: { permit: Promise<H
 export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, prepared: Prepared, head: { permit: Promise<HeadPermit> | null }, answerDeadline: number, deadline: number): DispatchEnv<Acquired, RepeatTicket> {
   const { cfg, clock } = run.deps;
   const requestKey = run.caller.requestKey!;
-  // The routes passed over since tier A last acquired one whose shard holds requests for a recovery probe.
+  // The routes passed over since the last non-declined attempt whose shard holds requests for a recovery probe.
   let awaiting: { readonly route: Route; readonly until: number }[] = [];
+  let awaitingAt = 0;
+  const syncAwaiting = (): void => {
+    const dialed = d.nonDeclinedAttempts();
+    if (dialed !== awaitingAt) {
+      awaiting = [];
+      awaitingAt = dialed;
+    }
+  };
   // A first permit `route`'s breaker refused (its circuit, its probe out, a rest): when that refusal ends, the probe's
   // hold on waiting requests (`awaitedMs`, not when the shard asks its root again), or the cooldown; of a rest, the
   // later of its end and an open circuit's cooldown (the shard's `resting`, the server's ranking). It replaces the
@@ -222,7 +230,10 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     const ends = rawEnds === null ? null : acquired.reason === "relay_decline_rest" ? Math.min(Math.max(rawEnds, 0), DECLINE_REST_MAX_BACKOFF_MS) : rawEnds;
     if (ends !== null) run.admitting.recoveryEnds.set(route.record.endpointId, clock() + ends);
     else run.admitting.recoveryEnds.delete(route.record.endpointId);
-    if (acquired.reason === "breaker_recovering") awaiting.push({ route, until: clock() + Math.min(Math.max(acquired.retryAfterMs ?? 0, 0), cfg.endpointRecoveryWaitMs) });
+    if (acquired.reason === "breaker_recovering") {
+      syncAwaiting();
+      awaiting.push({ route, until: clock() + Math.min(Math.max(acquired.retryAfterMs ?? 0, 0), cfg.endpointRecoveryWaitMs) });
+    }
   };
   return {
     clientGone: () => run.presence.gone,
@@ -278,7 +289,13 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       return { head: ranked[0] ?? null, leftOut: ranked[0] === undefined ? [...left.values()] : [] };
     },
     exhausted: async () => {
-      const waiting = awaiting;
+      syncAwaiting();
+      const waiting = awaiting.filter(
+        (a) =>
+          d.tried.passed.has(a.route.record.endpointId) &&
+          !d.tried.wasSent(a.route) &&
+          (d.tried.attempts === 0 || (d.plan.otherOperators && d.lockedOperator === null && !d.tried.operatorTried(a.route.record.operator))),
+      );
       awaiting = [];
       if (waiting.length === 0) return null;
       // Ask again when the soonest hold ends, no sooner than the shard asks its root again.
@@ -317,8 +334,9 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         acquired = await acquire(run, route, requestKey, o.bodyRead, answerDeadline - clock(), { retryTicket: ticket.ticket, shard: ticket.shard, attempt: ticket.attempt });
       } else {
         // The first attempt at the plan's head takes the permit asked for beside admission.
-        const first = d.tried.attempts === 0;
-        const fromHead = first && route === o.plan[0] && head.permit !== null ? head.permit : null;
+        const attemptZero = d.tried.attempts === 0;
+        const first = !d.hasNonDeclinedAttempt();
+        const fromHead = attemptZero && route === o.plan[0] && head.permit !== null ? head.permit : null;
         if (fromHead !== null) head.permit = null;
         // A cold pass's repeat asks the shard its pass asked, where the borrow is on its way (`coldRepeat`).
         const cold = run.admitting.coldRepeatAt !== null && run.admitting.coldRepeatAt.route.record.endpointId === route.record.endpointId ? run.admitting.coldRepeatAt : null;
@@ -337,7 +355,6 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
             : await acquire(run, route, requestKey, o.bodyRead, answerDeadline - clock(), { first, ...(cold === null ? {} : repeatAt ?? { awaitLease: true as const }) });
       }
       if (acquired.ok) {
-        awaiting = [];
         const estimate = estimateOf(run.routing.estimates, route.record, run.facts.stream === true, run.rankRegionOf);
         return { ok: true, acquired: { route, permit: acquired.permit, group: run.routing.routingGroup, ranked: run.routing.ranked, ...(estimate === undefined ? {} : { estimate }) } };
       }

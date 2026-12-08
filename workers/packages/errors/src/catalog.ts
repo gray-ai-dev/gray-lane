@@ -18,13 +18,13 @@ export function helpSentence(help: Help, origins: Origins): string {
   const { console, api } = origins;
   switch (help) {
     case "keys":
-      return `Manage API keys at ${console}/#/app/keys.`;
+      return `Manage API keys at ${console}/app/keys.`;
     case "credits":
-      return `Add credits at ${console}/#/app/credits.`;
+      return `Add credits at ${console}/app/credits.`;
     case "models":
-      return `Available models: GET ${api}/v1/models or ${console}/#/app/models.`;
+      return `Available models: GET ${api}/v1/models or ${console}/app/models.`;
     case "docs":
-      return `API reference: ${console}/#/app/docs.`;
+      return `API reference: ${console}/app/docs.`;
     case "provider_setup":
       return `Provider setup: ${console}/provider/onboarding.`;
   }

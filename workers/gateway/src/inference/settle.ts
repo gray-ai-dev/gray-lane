@@ -171,10 +171,12 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
     const stored = await storeToolIds(run);
     if (stored !== null) return stored;
   }
-  // An entry settles a stack route's answer from the usage its stack VM read of it (`end.usage`, docs/confidential-lane-
-  // stack-routing.md section 4.10): the request path's own reading of the same released bytes must be that figure, and
-  // an answer whose two readings differ (or that has no `end`) is not charged.
-  if (attempt.peer !== undefined && !attempt.peer.usageAgrees(rawUsage)) {
+  // An entry settles a stack route's completed answer from the usage its stack VM read of it (`end.usage`,
+  // docs/confidential-lane-stack-routing.md section 4.10): the request path's own reading of the same released
+  // bytes must be that figure, and a completed answer whose two readings differ (or that has no `end`) is not
+  // charged. On an early client disconnect (`earlyDisconnectPartial`), no `end.usage` exists because the stream
+  // was cut mid-generation; entry settles its conservative lower-bound count over egress-attested `data` frames.
+  if (!earlyDisconnectPartial && attempt.peer !== undefined && !attempt.peer.usageAgrees(rawUsage)) {
     return usageRefused(run, attempt, "billing_usage_invalid", "peer_usage_mismatch", "the answer's usage is not the usage its stack VM reported in the hop's end frame", rawUsage);
   }
   // An end no API of the vendor's has is the chain's failure whatever the usage says (@gray/protocol answer-end.ts).

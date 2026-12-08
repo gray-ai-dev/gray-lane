@@ -77,15 +77,23 @@ const withoutAttemptCode = ({ code: _code, relayStatus: _relayStatus, ...a }: Ro
 const hasAttemptCode = (row: RequestIndexMessage["rows"][number]): boolean =>
   row.routeAttempts?.some((a) => a.code !== undefined || a.relayStatus !== undefined) === true;
 
+/** A route attempt without `freeDisconnectClass` (#1691 / Z26): what a bridge before Z26 knows. */
+const withoutFreeDisconnectClass = ({ freeDisconnectClass: _cls, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `freeDisconnectClass` on any route attempt. */
+const hasFreeDisconnectClass = (row: RequestIndexMessage["rows"][number]): boolean =>
+  row.routeAttempts?.some((a) => a.freeDisconnectClass !== undefined) === true;
+
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
- * was taken, the newest member first: its route attempts' closed-list `code`, delivered images (r25), recorded routing
- * estimates (r29), `inSession` (r28), then its routing records' `checks`. Null when the failure is another, or no row
- * carries a member of that kind: the failure stands. Release Z18's bridge (main f95e9fa2f), the oldest any environment
- * runs or rolls back to, refuses all five: it predates `code`, delivered images, recorded estimates, and `inSession`,
+ * was taken, the newest member first: `freeDisconnectClass` (#1691 / Z26), its route attempts' closed-list `code`,
+ * delivered images (r25), recorded routing estimates (r29), `inSession` (r28), then its routing records' `checks`.
+ * Null when the failure is another, or no row carries a member of that kind: the failure stands. Release Z18's bridge
+ * (main f95e9fa2f), the oldest any environment runs or rolls back to, refuses all six: it predates
+ * `freeDisconnectClass`, `code`, delivered images, recorded estimates, and `inSession`,
  * and of `checks` it knows `unapplied` and refuses `relaxed` (2026-11-26, docs/utility-routing.md "Constraints and the
  * price cap"). So an entry at a rolled-back bridge, or before its bridge is deployed, loses only those fields rather
  * than dropping rows. Every other member of a row (the route attempts with their measures and provider failure, the
@@ -96,6 +104,9 @@ type Downgrade = "attempt_code" | "delivered_images" | "recorded_estimates" | "i
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(hasFreeDisconnectClass)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutFreeDisconnectClass) })), downgrade: "free_disconnect_class" };
+  }
   if (message.rows.some(hasAttemptCode)) {
     return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutAttemptCode) })), downgrade: "attempt_code" };
   }

@@ -3,7 +3,7 @@
  * with, and `ApiRunCore`, the run's dependencies and state. A module under src/apis/ takes the run as its first argument
  * and never imports apis.ts at run time (test/run-imports.test.ts). The fields are documented on the class.
  */
-import type { HoldToken } from "@gray/account";
+import type { FreeDisconnectClass, HoldToken } from "@gray/account";
 import type { AccountBlockGates, BlockLease, FiledRest, Pattern, PermitToken } from "@gray/endpoint";
 import type { ApiError, Origins, AccountBlock, Class, Next, Stop } from "@gray/errors";
 import type { EntryRouteClass } from "@gray/lane-wire";
@@ -185,6 +185,7 @@ export interface ApiRunCore {
   coldRepeated: boolean;
   coldRepeatAt: ColdPass | null;
   freeReason: FreeReason | null;
+  freeDisconnectClass: FreeDisconnectClass | null;
   dispatcher: Dispatcher | null;
   attemptsAllowedCount: number | null;
   retryStop: Stop | null;

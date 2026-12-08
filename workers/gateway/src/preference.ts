@@ -1,8 +1,9 @@
 import { ApiError } from "@gray/errors";
 import { LANE_PROTOCOLS } from "@gray/lane";
 import type { Protocol } from "@gray/protocol";
-import { Preference, SessionStore, isRoutingRef, parseTagPattern, type Constraint, type RequestedSort, type RouteTag, type Tags, type TtftPercentile, type UtilityResult } from "@gray/routing";
+import { Preference, SessionStore, isRoutingRef, parseTagPattern, sessionSeed, type Constraint, type RequestedSort, type RouteTag, type SessionRecord, type Tags, type TtftPercentile, type UtilityResult } from "@gray/routing";
 import { laneServedKey, providerRef, routeServes, supplierRef } from "@gray/snapshot";
+import { LRUCache } from "lru-cache";
 import type { PlanPreference } from "./plan-order.ts";
 import type { GatewaySnapshot, RouteRecord } from "./snapshot.ts";
 
@@ -533,4 +534,38 @@ export function isolateSessions(cfg: { readonly affinityEntriesPerWorkspace: num
   const store = new SessionStore(cfg.affinityEntriesPerWorkspace, cfg.affinityWorkspaces);
   isolateStore = { store, perWorkspace: cfg.affinityEntriesPerWorkspace, workspaces: cfg.affinityWorkspaces };
   return store;
+}
+
+/**
+ * Bounded per-`SessionStore` markers for sessions whose pinned route returned a pre-dial `relay_declined` /
+ * `relay_pacing_declined`. Keyed by `(workspaceId, sessionSeed(key))` and scoped to the declined record's
+ * `(endpointId, establishedAt)` so a subsequent turn redraws instead of sticking to the declining route,
+ * while a newer `sessions.answered` record automatically supersedes the marker.
+ */
+const DECLINED_SESSIONS_MAX = 4096;
+const declinedSessions = new WeakMap<SessionStore, LRUCache<string, { readonly endpointId: string; readonly establishedAt: number }>>();
+
+function declinedSessionKey(workspaceId: string, key: string): string {
+  return `${workspaceId}\u0000${sessionSeed(key)}`;
+}
+
+/** Marks the session pin `(endpointId, establishedAt)` as declined so later turns redraw instead of keeping it. */
+export function markSessionDeclined(store: SessionStore, workspaceId: string, key: string, endpointId: string, establishedAt: number): void {
+  let table = declinedSessions.get(store);
+  if (table === undefined) {
+    table = new LRUCache({ max: DECLINED_SESSIONS_MAX });
+    declinedSessions.set(store, table);
+  }
+  table.set(declinedSessionKey(workspaceId, key), { endpointId, establishedAt });
+}
+
+/** True when `record` matches a session pin whose route declined and has not been re-established since. */
+export function isSessionDeclined(store: SessionStore, workspaceId: string, key: string, record: Pick<SessionRecord, "endpointId" | "establishedAt">): boolean {
+  const marked = declinedSessions.get(store)?.get(declinedSessionKey(workspaceId, key));
+  return marked !== undefined && marked.endpointId === record.endpointId && marked.establishedAt === record.establishedAt;
+}
+
+/** Clears any declined marker for `(workspaceId, key)` once a route actually serves the conversation. */
+export function clearSessionDeclined(store: SessionStore, workspaceId: string, key: string): void {
+  declinedSessions.get(store)?.delete(declinedSessionKey(workspaceId, key));
 }

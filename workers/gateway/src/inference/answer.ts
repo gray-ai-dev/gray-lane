@@ -193,9 +193,8 @@ export function keepUnsent(run: AnswerRun, attempt: Attempt, frames: readonly Ui
  * produced output tokens while an active non-stack upstream was still generating, enforcing
  * `output_over_limit` (S1), preserving observed mid-stream hosted tool calls (N2), never escalating
  * the long-context tier on counted input (B3), and capping safely at the hold bound inside
- * `settleAnswer`. Skips model checks, stack-peer attempts, and already-decided holds; if settlement
- * does not take ownership of the hold (e.g. $0 route or refusal), the caller's `finally` block
- * releases the hold cleanly.
+ * `settleAnswer`. Skips model checks and already-decided holds; if settlement does not take ownership
+ * of the hold (e.g. $0 route or refusal), the caller's `finally` block releases the hold cleanly.
  */
 export async function settleEarlyDisconnectProduced(
   run: AnswerRun,
@@ -205,7 +204,7 @@ export async function settleEarlyDisconnectProduced(
   streamReleased: boolean,
   billingObserver?: StreamBillingObserver,
 ): Promise<SettleOutcome | null> {
-  if (run.caller.modelCheck || attempt.peer !== undefined || run.settlement.token === null || run.settlement.holdDecided) return null;
+  if (run.caller.modelCheck || run.settlement.token === null || run.settlement.holdDecided) return null;
   // S1: apply streamSettlement's `output_over_limit` check to both the billed output and any uncapped
   // mid-stream upstream counter so an upstream reporting above the request cap is refused uncharged.
   const limit = outputLimit(a, attempt.route);
@@ -405,7 +404,9 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
     return;
   }
   if (end.kind === "client_left") {
-    attempt.controller.abort(end.why);
+    // Z26: cancel the peer hop immediately at drain end without waiting PEER_END_WAIT_MS (500 ms).
+    if (attempt.hop !== undefined) attempt.hop.closeNow(end.why);
+    else attempt.controller.abort(end.why);
     run.answer.leftBeforeFinal = true;
     endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, end.why);
     const streamReleased = client.written > 0;
@@ -413,18 +414,19 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
     // without waiting on settlement retries, and never mistakes the cut answer for a whole one
     // (request_logs.rs `a_client_that_stops_reading_a_stream_is_told_it_was_cut_off`).
     endStream(run, client, run.presence.reason === "client_read_timeout" ? errorFrameOf(run, stage, "client_read_timeout") : undefined);
-    // T1: Only active stack-peer streams that could not be billed carry `free_disconnect_class: "stack_peer"`.
-    // Stalled upstreams (`!end.upstreamAlive`) and Gray internal partial-settle failures carry no class
-    // and are NEVER counted against the customer's free-disconnect throttle.
+    // T1 + Z26: Any stack-peer `$0` release after content was delivered (`streamReleased`) MUST carry
+    // `free_disconnect_class: "stack_peer"` (covering pre-leave content and tail pauses alike) so the
+    // free-disconnect throttle counts it. Gray internal partial-settle failures and upstream limit
+    // violations strip the class so they are never counted against the customer.
     const freeClass =
-      end.why === "client_left_unread" && attempt.peer !== undefined && end.upstreamAlive === true
+      end.why === "client_left_unread" && attempt.peer !== undefined && streamReleased
         ? ("stack_peer" as const)
         : undefined;
     const release = { reason: end.why, detail: leftDetail(run, attempt, end.received, client.written, freeClass) };
+    const releaseWithoutClass = () => ({ reason: end.why, detail: leftDetail(run, attempt, end.received, client.written, undefined) });
     const tryPartial =
       end.why === "client_left_unread" &&
       end.partialUsage !== undefined &&
-      attempt.peer === undefined &&
       !run.caller.modelCheck &&
       run.settlement.token !== null &&
       !run.settlement.holdDecided;
@@ -438,22 +440,31 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
       followUp = (async () => {
         await Promise.resolve();
         let releaseWith = release;
+        let releaseFreeClass = freeClass;
         try {
           const outcome = await settleEarlyDisconnectProduced(run, a, attempt, partialUsage, streamReleased, billingObserver);
-          if (outcome !== null && !outcome.ok && outcome.reason === "upstream_usage_exceeds_limit") {
-            releaseWith = {
-              reason: outcome.reason,
-              detail: {
-                why: outcome.why,
-                endpoint: attempt.route.record.endpointId,
-                provider: attempt.route.record.operator,
-                attempt: attempt.index,
-              },
-            };
+          if (outcome !== null && !outcome.ok) {
+            if (outcome.reason === "upstream_usage_exceeds_limit") {
+              releaseFreeClass = undefined;
+              releaseWith = {
+                reason: outcome.reason,
+                detail: {
+                  why: outcome.why,
+                  endpoint: attempt.route.record.endpointId,
+                  provider: attempt.route.record.operator,
+                  attempt: attempt.index,
+                },
+              };
+            } else if (outcome.code !== "early_disconnect_zero_cost" && outcome.code !== "billing_finalize_delayed") {
+              releaseFreeClass = undefined;
+              releaseWith = releaseWithoutClass();
+            }
           }
           const bgSettle = run.settlement.withheld;
           if (bgSettle !== null && bgSettle !== followUp) await bgSettle;
         } catch (err) {
+          releaseFreeClass = undefined;
+          releaseWith = releaseWithoutClass();
           const line = {
             level: "error",
             event: "early_disconnect_partial_settle_failed",
@@ -464,6 +475,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
         } finally {
           // T6: upgrade attempt code to `client_left_partial` ONLY when actually charged (`billing === "charged"`).
           if (run.settlement.billing === "charged") {
+            run.settlement.freeDisconnectClass = null;
             const last = run.log.attempts.at(-1);
             if (last !== undefined && last.code === "client_left_unread") {
               run.log.attempts[run.log.attempts.length - 1] = {
@@ -473,6 +485,8 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
                 ...(attempt.usageNote !== undefined ? { usageNote: attempt.usageNote } : {}),
               };
             }
+          } else if (run.settlement.token !== null && !run.settlement.holdDecided) {
+            run.settlement.freeDisconnectClass = releaseFreeClass ?? null;
           }
           // No-op when settlement charged or entered background retry (`holdDecided === true`);
           // otherwise releases the hold cleanly with zero leaks even on unexpected throw.
@@ -484,11 +498,12 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
       record(run, 200, "cancelled", end.why);
       return;
     }
-    // S3: For $0 disconnects (stalled upstream, priming, stack-peer), mark the released billing state
-    // and queue `record()` FIRST before starting the background hold-release RPC.
+    // S3: For $0 disconnects (stalled upstream, priming, unbilled post-content release), mark the released
+    // billing state and freeDisconnectClass, then queue `record()` FIRST before starting the hold-release RPC.
     if (run.settlement.token !== null && !run.settlement.holdDecided) {
       run.settlement.billing = "released";
       run.settlement.releaseReason = release.reason;
+      run.settlement.freeDisconnectClass = freeClass ?? null;
     }
     record(run, 200, "cancelled", end.why);
     releaseHold(run, release);

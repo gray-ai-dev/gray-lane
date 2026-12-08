@@ -163,6 +163,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         read.why === "client_left_unread" && current.started && read.upstreamAlive === true
           ? ("buffered_delivering" as const)
           : undefined;
+      if (run.settlement.token !== null && !run.settlement.holdDecided) run.settlement.freeDisconnectClass = freeClass ?? null;
       releaseHold(run, { reason: read.why, detail: leftDetail(run, attempt, read.received, current.written, freeClass) });
       if (current.started) {
         current.abort(read.why);

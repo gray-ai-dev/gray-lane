@@ -436,7 +436,7 @@ export interface StreamRelayInput {
    * as fallback input count on active early disconnect when the protocol reports no upfront input usage.
    */
   readonly countedInputTokens?: bigint | null;
-  /** True when the attempt runs over a confidential-lane stack peer hop (S2: requires signed `end.usage`). */
+  /** True when the attempt runs over a confidential-lane stack peer hop (Z26: bills produced tokens like direct routes). */
   readonly stackPeer?: boolean;
 }
 
@@ -504,9 +504,10 @@ type RelayEnd =
     }
   /**
    * The client left and the upstream did not end while the Worker could still read (`client_left_unread`).
-   * `upstreamAlive` records whether non-whitespace output bytes grew during the post-disconnect drain window.
-   * When `disconnectSettlementDecision` selects `settle_partial_produced` (active non-stack upstream
-   * with non-zero produced input/output tokens), `partialUsage` carries the produced counters to settle.
+   * `upstreamAlive` records whether live output progress (non-whitespace output deltas or encrypted
+   * reasoning items) grew during the post-disconnect drain window.
+   * When `disconnectSettlementDecision` selects `settle_partial_produced` (active direct or stack-peer
+   * upstream with non-zero produced input/output tokens), `partialUsage` carries the produced counters to settle.
    */
   | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly upstreamAlive?: boolean; readonly partialUsage?: PartialProducedUsage };
 
@@ -911,7 +912,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   };
 
   for (;;) {
-    const nonWhitespaceBefore = observer.producedNonWhitespaceOutputUtf8Bytes;
+    const liveProgressBefore = observer.liveOutputProgressBytes;
     const ended = await drain();
     if (ended !== null) return ended;
     // Advance silence watchdog only on non-keepalive progress (a completed answer frame or a growing partial
@@ -919,10 +920,10 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     if (total > totalBefore || (frames.length > partialBefore && partialHasAnswerProgress(frames))) {
       lastByteAt = clock();
     }
-    // B2 / T3: Post-disconnect liveness advances ONLY on non-whitespace parsed output-byte growth
-    // after client leave — NEVER on empty-delta heartbeats, role-only chunks, whitespace-only deltas,
-    // counter-only chunks with no new non-whitespace output bytes, or partial-frame byte trickles.
-    if (readFromNetwork && readWhileGone && observer.producedNonWhitespaceOutputUtf8Bytes > nonWhitespaceBefore) {
+    // B2 / T3 / Z26: Post-disconnect liveness advances ONLY on live output progress (non-whitespace parsed
+    // output deltas or encrypted/redacted reasoning items) after client leave — NEVER on empty-delta
+    // heartbeats, role-only chunks, whitespace-only deltas, counter-only chunks, or partial-frame trickles.
+    if (readFromNetwork && readWhileGone && observer.liveOutputProgressBytes > liveProgressBefore) {
       lastProgressAfterLeaveAt = clock();
     }
     readFromNetwork = false;

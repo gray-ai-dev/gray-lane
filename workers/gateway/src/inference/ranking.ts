@@ -8,7 +8,7 @@ import { workspaceHome } from "../account.ts";
 import { billedInputOf } from "../billed.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { orderPlan, planReasons, sessionState, steering } from "../plan-order.ts";
-import { isolateSessions, planPreference, tierAdmitted, utilityRefusal } from "../preference.ts";
+import { isSessionDeclined, isolateSessions, planPreference, tierAdmitted, utilityRefusal } from "../preference.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
 import { REST_EGRESS_REGION, recoveryRefusal, shardRestView } from "../rests.ts";
@@ -98,10 +98,11 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // the constraints and the price cap, and its price against the record's.
   const sessions = run.deps.sessions ?? isolateSessions(cfg);
   const record = run.routing.session === null ? null : sessions.get(key.workspaceId, run.routing.session.key, rankedAt, policy.sessionIdleMs);
+  const sessionDeclined = record !== null && run.routing.session !== null && isSessionDeclined(sessions, key.workspaceId, run.routing.session.key, record);
   const strict: UtilityAsk = {
     params: run.routing.routingParams,
     policy,
-    seed: run.routing.session === null ? requestKey : sessionSeed(run.routing.session.key),
+    seed: run.routing.session === null || sessionDeclined ? requestKey : sessionSeed(run.routing.session.key),
     sessionHit: false,
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
@@ -115,7 +116,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const ask = run.routing.relaxFloor && relaxed !== null ? relaxed : strict;
   run.routing.floorRelaxed = ask === relaxed && relaxed !== null ? { floor: relaxed.params.minAvailability!, limit: strict.params.minAvailability! } : null;
   if (run.routing.floorRelaxed !== null) floorRelaxedLine(run, canonical.model, run.routing.floorRelaxed);
-  const route = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt);
+  const route = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt, sessionDeclined);
   const hitTarget = record !== null && route !== null && sessionRedraw(record, route, run.routing.routingParams.workload) === null ? record.endpointId : null;
   // The session's provider goes back in the session's place (cache affinity's before r17); the steering skips it when
   // a block holds its supplier off, and the session then re-draws for that.
@@ -123,8 +124,10 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const blocked = record !== null && routes.some((r) => r.record.endpointId === record.endpointId && steered.blocked.has(r.record.operator));
   const session = sessionState(run.routing.preference.affinityAllowed(), run.routing.session !== null, record, route, run.routing.routingParams.workload, blocked);
   run.routing.sessionProvider = record?.endpointId ?? null;
+  run.routing.sessionEstablishedAt = record?.establishedAt ?? null;
   run.routing.sessionHit = session.kind === "hit";
-  if (run.routing.sessionHit && run.routing.session !== null) sessions.touch(key.workspaceId, run.routing.session.key, rankedAt, policy.sessionIdleMs);
+  // Do not refresh the session TTL before an attempt actually commits or answers: a pre-dial decline or skipped route
+  // must never extend a dead pin (`commit` and `endAttempt` refresh once the pinned route serves).
   run.routing.utilityAsk = { ...ask, sessionHit: run.routing.sessionHit };
   let ranking = await rankUtility(snapshot, routes, utilityRoutes, run.routing.utilityAsk, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
   // The preset's own floor and another constraint both leave no route: the refusal names the other one (`floorHidesRefusal`).
@@ -322,7 +325,7 @@ export function preferenceRefusedFactsOf(run: RankingRun, snapshot: GatewaySnaps
  * formula reads them (`u`, `ask`), and its customer prices now; null when the model has no route there any more
  * (`gone`). An attempt's failure there is not known at admission: a re-draw for it is none.
  */
-export function sessionRoute(run: RankingRun, snapshot: GatewaySnapshot, model: string, record: SessionRecord, routes: readonly Route[], u: UtilityRoutes, ask: UtilityAsk, rests: RestView, nowMs: number): SessionRouteState | null {
+export function sessionRoute(run: RankingRun, snapshot: GatewaySnapshot, model: string, record: SessionRecord, routes: readonly Route[], u: UtilityRoutes, ask: UtilityAsk, rests: RestView, nowMs: number, failedHere = false): SessionRouteState | null {
   const id = record.endpointId;
   if (!snapshot.routes.some((r) => r.endpointId === id && r.model === model && routeServes(r.expiresAt, nowMs) && tierAdmitted(run.routing.preference, r))) return null;
   const route = routes.find((r) => r.record.endpointId === id);
@@ -331,7 +334,7 @@ export function sessionRoute(run: RankingRun, snapshot: GatewaySnapshot, model: 
     candidate: true,
     admitted: route !== undefined,
     passes: utility !== undefined && passesConstraints(utility, ask, u),
-    failedHere: false,
+    failedHere,
     circuitOpen: utility?.open === true,
     resting: utility !== undefined && rests(utility.key, nowMs) !== undefined,
     prices: route === undefined ? null : { input: route.rate.input, output: route.rate.output, cacheRead: route.rate.cacheRead ?? null },

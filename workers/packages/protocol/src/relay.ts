@@ -299,10 +299,36 @@ export function extractAnthropicMessageStartInputUsage(payload: Json): PartialPr
 }
 
 const MAX_TRACKED_TOOL_CALL_INDICES = 4_096;
+const MAX_INLINE_REASONING_ID_LENGTH = 64;
+const FNV32_PRIME = 0x01000193;
+
+function nonWhitespacePayload(text: string): { readonly stripped: string; readonly bytes: number } {
+  const stripped = text.replace(/\s+/g, "");
+  return stripped.length === 0 ? { stripped: "", bytes: 0 } : { stripped, bytes: utf8Length(stripped) };
+}
 
 function nonWhitespaceUtf8Length(text: string): number {
-  const stripped = text.replace(/\s+/g, "");
-  return stripped.length === 0 ? 0 : utf8Length(stripped);
+  return nonWhitespacePayload(text).bytes;
+}
+
+/**
+ * Fast, allocation-free, fixed-size 128-bit digest + UTF-8 byte length (~38 ASCII chars) for
+ * deduplicating opaque encrypted/redacted reasoning strings without retaining multi-KiB ciphertext
+ * in the `StreamObserver` heap.
+ */
+function encryptedReasoningDigest(normalized: string, utf8Bytes: number): string {
+  let h0 = 0x811c9dc5;
+  let h1 = 0x9e3779b9;
+  let h2 = 0x85ebca6b;
+  let h3 = 0xc2b2ae35;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized.charCodeAt(i);
+    h0 = Math.imul(h0 ^ ch, FNV32_PRIME);
+    h1 = Math.imul(h1 ^ (ch + (i & 0xff) + 1), FNV32_PRIME);
+    h2 = Math.imul(h2 ^ ((ch << 5) ^ (i & 0xffff)), FNV32_PRIME);
+    h3 = Math.imul(h3 ^ (ch + ((i >>> 8) & 0xff) + 17), FNV32_PRIME);
+  }
+  return `${(h0 >>> 0).toString(16).padStart(8, "0")}${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}${(h3 >>> 0).toString(16).padStart(8, "0")}:${utf8Bytes}`;
 }
 
 /**
@@ -338,6 +364,8 @@ export class StreamObserver {
   private upstreamOutput: bigint | null = null;
   private outputUtf8Bytes = 0n;
   private nonWhitespaceOutputUtf8Bytes = 0n;
+  private encryptedReasoningLivenessBytes = 0n;
+  private readonly seenEncryptedReasoningLengths = new Map<string, number>();
   private readonly streamedToolNames = new Set<bigint>();
   private readonly streamedToolArgs = new Set<bigint>();
 
@@ -383,6 +411,7 @@ export class StreamObserver {
         case "native":
           this.finalUsage ||= carriesFinalUsage(this.protocol, this.finish, event.payload);
           this.observeNativeUsage(event.payload);
+          this.observeEncryptedReasoningLiveness(event.payload);
           break;
         default:
           break;
@@ -426,6 +455,97 @@ export class StreamObserver {
     }
   }
 
+  /**
+   * Tracks opaque/encrypted reasoning events carried only on `native` payloads as upstream output
+   * liveness (Z26) without inflating plaintext `outputUtf8Bytes` with ciphertext overhead:
+   * - OpenAI Responses: `response.output_item.added` / `response.output_item.done` with
+   *   `item.type === "reasoning"` and non-whitespace `item.encrypted_content`.
+   * - Anthropic Messages: `content_block_start` with `content_block.type === "redacted_thinking"`
+   *   and non-whitespace `content_block.data`.
+   * - Gemini: `candidates[].content.parts[]` with non-whitespace `thoughtSignature` (matching
+   *   `parseGemini` in `stream.ts`, which emits `reasoning_signature` with or without `thought: true`).
+   *
+   * Keys are fixed-size (bounded IDs or 128-bit digests of the whitespace-normalized ciphertext) so
+   * `StreamObserver` memory stays O(1) bounded, anonymous replays collide on the same key, and map
+   * saturation past `MAX_TRACKED_TOOL_CALL_INDICES` fails closed without advancing liveness.
+   */
+  private observeEncryptedReasoningLiveness(payload: Json): void {
+    if (!isObject(payload)) return;
+    const recordItem = (key: string, bytes: number): void => {
+      if (bytes <= 0) return;
+      const prev = this.seenEncryptedReasoningLengths.get(key);
+      if (prev === undefined) {
+        if (this.seenEncryptedReasoningLengths.size >= MAX_TRACKED_TOOL_CALL_INDICES) return;
+        this.seenEncryptedReasoningLengths.set(key, bytes);
+        this.encryptedReasoningLivenessBytes += BigInt(bytes);
+        return;
+      }
+      if (bytes <= prev) return;
+      this.seenEncryptedReasoningLengths.set(key, bytes);
+      this.encryptedReasoningLivenessBytes += BigInt(bytes - prev);
+    };
+    switch (this.protocol) {
+      case "open_ai_responses": {
+        const typ = asStr(get(payload, "type"));
+        if (typ !== "response.output_item.added" && typ !== "response.output_item.done") break;
+        const item = get(payload, "item");
+        if (!isObject(item) || asStr(get(item, "type")) !== "reasoning") break;
+        const encrypted = asStr(get(item, "encrypted_content"));
+        if (encrypted === undefined) break;
+        const { stripped, bytes } = nonWhitespacePayload(encrypted);
+        if (bytes === 0) break;
+        const itemId = asStr(get(item, "id"));
+        const outIdx = asU64(get(payload, "output_index"));
+        const key =
+          itemId !== undefined && itemId.length > 0
+            ? itemId.length <= MAX_INLINE_REASONING_ID_LENGTH
+              ? `id:${itemId}`
+              : `idh:${encryptedReasoningDigest(itemId, utf8Length(itemId))}`
+            : outIdx !== undefined
+              ? `idx:${outIdx}`
+              : `anon:resp:${encryptedReasoningDigest(stripped, bytes)}`;
+        recordItem(key, bytes);
+        break;
+      }
+      case "anthropic_messages": {
+        if (asStr(get(payload, "type")) !== "content_block_start") break;
+        const block = get(payload, "content_block");
+        if (!isObject(block) || asStr(get(block, "type")) !== "redacted_thinking") break;
+        const data = asStr(get(block, "data"));
+        if (data === undefined) break;
+        const { stripped, bytes } = nonWhitespacePayload(data);
+        if (bytes === 0) break;
+        const idx = asU64(get(payload, "index"));
+        recordItem(idx !== undefined ? `block:${idx}` : `anon:anth:${encryptedReasoningDigest(stripped, bytes)}`, bytes);
+        break;
+      }
+      case "gemini": {
+        const candidates = get(payload, "candidates");
+        if (!isArray(candidates)) break;
+        for (let ci = 0; ci < candidates.length; ci += 1) {
+          const cand = candidates[ci];
+          if (!isObject(cand)) continue;
+          const content = get(cand, "content");
+          if (!isObject(content)) continue;
+          const parts = get(content, "parts");
+          if (!isArray(parts)) continue;
+          for (let pi = 0; pi < parts.length; pi += 1) {
+            const part = parts[pi];
+            if (!isObject(part)) continue;
+            const sig = asStr(get(part, "thoughtSignature"));
+            if (sig === undefined) continue;
+            const { stripped, bytes } = nonWhitespacePayload(sig);
+            if (bytes === 0) continue;
+            recordItem(`gem:${ci}:${encryptedReasoningDigest(stripped, bytes)}`, bytes);
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
   get sawFinish(): boolean {
     return this.finish;
   }
@@ -440,11 +560,19 @@ export class StreamObserver {
   }
 
   /**
-   * Total UTF-8 bytes of non-whitespace parsed output content deltas received from the upstream so far
-   * (CASE-05 T3: post-disconnect liveness advances ONLY on growth of this counter).
+   * Total UTF-8 bytes of non-whitespace parsed output content deltas received from the upstream so far.
    */
   get producedNonWhitespaceOutputUtf8Bytes(): bigint {
     return this.nonWhitespaceOutputUtf8Bytes;
+  }
+
+  /**
+   * Total live output progress bytes for post-disconnect upstream liveness (CASE-05 T3 + Z26):
+   * non-whitespace parsed output deltas plus encrypted/redacted reasoning payloads. Empty deltas,
+   * whitespace-only chunks, role-only chunks, keep-alives, and counter-only chunks never advance this.
+   */
+  get liveOutputProgressBytes(): bigint {
+    return this.nonWhitespaceOutputUtf8Bytes + this.encryptedReasoningLivenessBytes;
   }
 
   /** Largest cumulative output token count reported mid-stream (Gemini only), or null. */

@@ -247,6 +247,18 @@ export type RoutingColumn = object;
 const ROUTING_COLUMN_FORMAT = 1;
 
 /**
+ * Closed set of qualifying `$0` early-disconnect classes counted by the per-key ratio throttle
+ * (`@gray/account` `FREE_DISCONNECT_CLASSES`; gateway tests hold the two equal). Persisted on
+ * `request_logs.route_attempts` as `free_disconnect_class` (#1691 / Z26) so ops can audit every
+ * unbilled post-content disconnect by class.
+ */
+export const FREE_DISCONNECT_CLASSES = Object.freeze(["stack_peer", "model_api_stream", "buffered_delivering"] as const);
+export type FreeDisconnectClass = (typeof FREE_DISCONNECT_CLASSES)[number];
+
+const FREE_DISCONNECT_CLASS_SET: ReadonlySet<unknown> = new Set(FREE_DISCONNECT_CLASSES);
+export const isFreeDisconnectClass = (v: unknown): v is FreeDisconnectClass => FREE_DISCONNECT_CLASS_SET.has(v);
+
+/**
  * The class of an attempt's failure (record.rs Attempt `retry_class`, main's retry::Class; docs/api-errors.md,
  * Retries): the gateway's AttemptRecord `retryClass` and a row's `routeAttempts` share these words.
  */
@@ -327,6 +339,12 @@ export interface RouteAttempt {
    * allowlist on this route (B2). Omitted on unrestricted routes and pre-filter entries.
    */
   readonly clientAdmitted?: boolean;
+  /**
+   * Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`), persisted in
+   * `request_logs.route_attempts` as `free_disconnect_class` (#1691 / Z26). Omitted on billed
+   * requests and non-qualifying releases.
+   */
+  readonly freeDisconnectClass?: FreeDisconnectClass;
 }
 
 /** The most images an image attempt may say it delivered: the images API's largest `n` (@gray/media images.ts `MAX_N`). */
@@ -882,6 +900,7 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
         return { ...coded, ...routeAttemptRelayStatusOf(coded.code, o.relayStatus) };
       })(),
       ...(o.clientAdmitted === true ? { clientAdmitted: true } : {}),
+      ...(isFreeDisconnectClass(o.freeDisconnectClass) ? { freeDisconnectClass: o.freeDisconnectClass } : {}),
     };
   });
 }
@@ -918,6 +937,7 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   code: "code",
   relayStatus: "relay_status",
   clientAdmitted: "client_admitted",
+  freeDisconnectClass: "free_disconnect_class",
 });
 
 /**
