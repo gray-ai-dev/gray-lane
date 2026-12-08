@@ -148,6 +148,7 @@ const BILLING_REJECTED_CODES: ReadonlySet<string> = new Set([
 
 const RATE_LIMITED_CODES: ReadonlySet<string> = new Set([
   "key_rate_limit",
+  "free_disconnect_throttled",
   "gateway_capacity",
   "gateway_memory_insufficient",
   "provider_recovery_cooldown",

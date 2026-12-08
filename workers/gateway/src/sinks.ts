@@ -312,8 +312,6 @@ export interface AttemptRecord {
   readonly routeAttemptCode?: RouteAttemptCode;
   /** Container HTTP status on `relay_error_status` (in-memory only for authenticated model-check header emission, never serialized). */
   readonly routeAttemptRelayStatus?: number;
-  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
-  readonly clientAdmitted?: boolean;
 }
 
 /**
@@ -979,7 +977,6 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       // Closed-list attempt code (`ROUTE_ATTEMPT_CODES`, N3) and optional relay 4xx status (N4), never free text.
       ...(code === undefined ? {} : { code }),
       ...(relayStatus === undefined ? {} : { relayStatus }),
-      ...(a.clientAdmitted === true ? { clientAdmitted: true } : {}),
     });
   }
   return out.slice(-MAX_ROW_ATTEMPTS);

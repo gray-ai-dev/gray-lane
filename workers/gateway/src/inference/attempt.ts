@@ -3,6 +3,7 @@
  * files, its failure and refusal, its commit, the routes passed over, and the overlay and tool-call id issuer it is
  * sent with.
  */
+import type { FreeDisconnectClass } from "@gray/account";
 import { type AccountBlockGates, type BlockLease, type Outcome as EndpointOutcome, FREE_DELIVERY, type OutcomeMeasure } from "@gray/endpoint";
 import { ApiError, type AttemptFailure, type ClassifyContext, ERROR_BODY_LIMIT, type Next, type RefusedWith, type RestReading, type Outcome as RetryOutcome, agentRefusal, decideRest, signatureReference } from "@gray/errors";
 import type { RouteAttemptCode } from "@gray/lane-wire";
@@ -114,7 +115,6 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   run.log.attemptAt.set(permitKey(attempt.permit), recordAt);
   const streamed = upstreamStreamed(run, attempt);
   run.log.measuredAs.set(permitKey(attempt.permit), { inSession: attempt.inSession, streamed });
-  const routeClientAdmitted = record.acceptedClients !== undefined && record.acceptedClients.length > 0;
   run.log.attempts.push({
     endpointId: record.endpointId,
     operator: record.operator,
@@ -155,7 +155,6 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     // Closed-list stack `not_dialed` code (`@gray/lane-wire` `ROUTE_ATTEMPT_CODES`), never free text.
     ...(facts.routeAttemptCode === undefined ? {} : { routeAttemptCode: facts.routeAttemptCode }),
     ...(facts.routeAttemptRelayStatus === undefined ? {} : { routeAttemptRelayStatus: facts.routeAttemptRelayStatus }),
-    ...(routeClientAdmitted ? { clientAdmitted: true } : {}),
   });
   // F2 D9/D111: every pick the TEE made is reported. A lane attempt whose fetch took the body is
   // reported as what the vendor did with it; one that ended before the body was taken (connect,
@@ -203,7 +202,6 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   const release: ReleaseFacts = {
     ...rest,
     stream: run.facts.stream === true,
-    ...(routeClientAdmitted ? { clientAdmitted: true } : {}),
     measure,
     ...(est === null ? {} : { est }),
     // The shard's view of the account-block gates hears the answer too (a refusal's block comes in `facts`).
@@ -317,11 +315,19 @@ export function noteFollowed(run: AttemptRun, next: Next, backoffMs: number | nu
   run.log.attempts[at] = { ...last, retryNext: next, ...(backoffMs === null ? {} : { backoffMs: Math.round(backoffMs) }), ...(stop === undefined ? {} : { retryStop: stop }) };
 }
 
-export function leftDetail(run: AttemptRun, attempt: Attempt | null, received: number): Release["detail"] {
+export function leftDetail(
+  run: AttemptRun,
+  attempt: Attempt | null,
+  received: number,
+  delivered = 0,
+  freeDisconnectClass?: FreeDisconnectClass,
+): Release["detail"] {
   const at = run.presence.at ?? run.deps.clock();
   return {
     ms_read: attempt === null ? 0 : at - attempt.startedAt,
     bytes_received: received,
+    bytes_delivered: delivered,
+    ...(freeDisconnectClass === undefined ? {} : { free_disconnect_class: freeDisconnectClass }),
     endpoint: attempt?.route.record.endpointId ?? null,
     provider: attempt?.route.record.operator ?? null,
     attempt: attempt?.index ?? null,

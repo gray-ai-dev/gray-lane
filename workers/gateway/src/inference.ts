@@ -2,7 +2,7 @@ import { ApiError, type Origins } from "@gray/errors";
 import { newRequestId } from "@gray/ledger-keys";
 import type { Protocol } from "@gray/protocol";
 import { RequestBudget } from "./budget.ts";
-import { AFTER_CLIENT_LEFT_MS, ClientPresence } from "./client.ts";
+import { afterClientLeftDrainMs, ClientPresence } from "./client.ts";
 import { originsOf } from "./hosts.ts";
 import { responseHash } from "./lane/hooks.ts";
 import type { LaneDeps } from "./lane/types.ts";
@@ -48,8 +48,19 @@ export type { GenerationProtocol, Served, GatewayDeps } from "./inference/types.
  * Every outbound call goes through the request's `Outbound` (outbound.ts): at most six wait for
  * their response headers at once, retries included.
  *
- * A client that disconnects ends the upstream at once; the request is free, its supplier gets
- * nothing, and the record counts it against the key (docs/cloudflare-native.md 5.6).
+ * A client that disconnects does not stop an attempt already sent: the gateway keeps reading for up
+ * to `afterClientLeftDrainMs(ACCOUNT_ADMIT_BUDGET_MS, CONTENT_TAIL_RESERVE_MS)` (default 18 s on
+ * the main gateway, 15 s on the confidential entry, reserving settlement retries, record tail
+ * reserve, clock skew, and strict slack inside the 30 s post-disconnect budget) and settles
+ * authoritative final usage if the stream finishes in time. If the drain budget ends while the
+ * upstream is still actively producing output (direct non-stack routes), the gateway stops the
+ * upstream and settles input plus produced output tokens (`client_left_partial`, using
+ * upstream-reported counters capped at observed bytes or lower-bound `floor(utf8Bytes / 7)` counts
+ * with unreported input billed at the cache-read rate and never escalating long-context pricing),
+ * capped at the hold bound. Stalled or failed upstreams, priming disconnects, and still-free
+ * unfinished stack-peer / model-API / buffered disconnects release the hold for $0
+ * (`client_left_unread`) under the per-key ratio-based free-disconnect throttle
+ * (docs/cloudflare-native.md 5.6).
  *
  * The steps are functions of the run in the modules under src/inference/, each of which loads, of
  * these, only those before it (test/run-imports.test.ts): the body once read
@@ -171,8 +182,8 @@ export class InferenceRun implements RunCore {
     // The pre phase runs from the arrival: the snapshot's read is its first wait (snapshot.ts `SnapshotCache.read`).
     this.budget = new RequestBudget(deps.clock, deps.cfg.requestPreBudgetMs, deps.cfg.requestPostBudgetMs, this.started);
     // An attempt already sent is read on after the client left, while the Worker still runs: what is left of
-    // its 30 s (AFTER_CLIENT_LEFT_MS, C3) less the settlement's retries (client.ts `readOnMs`).
-    this.presence = new ClientPresence(request.signal, deps.clock, Math.max(0, AFTER_CLIENT_LEFT_MS - deps.cfg.accountAdmitBudgetMs));
+    // its 30 s (AFTER_CLIENT_LEFT_MS, C3) less settlement retries and finalization headroom (client.ts `readOnMs`).
+    this.presence = new ClientPresence(request.signal, deps.clock, afterClientLeftDrainMs(deps.cfg.accountAdmitBudgetMs, deps.cfg.contentTailReserveMs));
     const url = new URL(request.url);
     this.path = declared?.path ?? url.pathname;
     this.origins = originsOf(deps.cfg, url);

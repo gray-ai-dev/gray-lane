@@ -221,7 +221,7 @@ export interface SnapshotCapacity {
    * endpoint root holds that began no later. Absent in a snapshot older than the field: none known.
    */
   readonly restChecks?: RouteRestChecks;
-  /** True when the route declares non-empty `accepted_clients` so `EndpointRootDO` exempts it from decline-rest. */
+  /** Deprecated rolling-deploy compatibility field; no longer emitted under universal `relay_declined` exemption. */
   readonly declineRestExempt?: true;
 }
 
@@ -546,9 +546,9 @@ export interface SnapshotWorkspace {
 /**
  * Whether a relay stack's `(relay, base_url, upstream_model)` route can serve traffic, is temporarily unable to serve,
  * or is statically absent:
- * - `"serving"`: at least one active covering account can serve the model and it is not decline-suppressed.
+ * - `"serving"`: at least one active covering account can serve the model.
  * - `"temporary"`: at least one panel account declares the model, but none can currently serve (`paused`, `held`,
- *   `waiting_credential`, `not_served`, `config_refused`) or the route is suppressed for persistent `relay_declined`.
+ *   `waiting_credential`, `not_served`, `config_refused`).
  *   Stays in `snapshot.mapped` (so callers see 503 with Retry-After, never 404) while taking no traffic.
  * - `"absent"`: 0 panel accounts of the relay's vendor declare the upstream model. Excluded from `snapshot.mapped`
  *   while staying in `snapshot.routes` with `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` to preserve relay discovery.
@@ -642,8 +642,9 @@ export interface SnapshotReader {
   /**
    * What the VM deployments of the relay stacks `relayIds` serve (`StackDeploymentStanding`, gray-jobs
    * src/stack-coverage.ts `stackDeploymentStanding` over the console's lane_stack_deployments): a relay whose deployment
-   * is gone publishes no route, one whose VM is starting or failed publishes its routes to name it alone. A relay it
-   * leaves out (no deployment on record), and every relay for a reader without it, is judged by `stackCoverage` alone.
+   * is gone — or has no deployment row at all (fail-closed) — publishes no route, one whose VM is starting or failed
+   * publishes its routes to name it alone. A reader that omits `stackDeployments` (minimal unit-test mocks) treats
+   * relays as serving and judges them by `stackCoverage` alone.
    */
   stackDeployments?(relayIds: readonly string[]): Promise<ReadonlyMap<string, StackDeploymentStanding>>;
   /**
@@ -1391,11 +1392,11 @@ export async function buildSnapshot(
   // - Static absence (VM deployment "gone", or 0 panel accounts of the relay's vendor declaring `upstream_model`,
   //   including when the VM deployment is "named"): excluded from `mapped`, `capacities[].enabled = false`.
   // - Temporary unservability (accounts declare `upstream_model` but are paused/held/waiting/not_served/config_refused,
-  //   or `(relay, upstream_model)` is suppressed for persistent `relay_declined`, or VM is "named" with declared
-  //   accounts): kept in `mapped` (so callers see 503 with Retry-After, never 404), `capacities[].enabled = false`,
-  //   and published in `routes` with `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` so relay discovery never loses the relay.
+  //   or VM is "named" with declared accounts): kept in `mapped` (so callers see 503 with Retry-After, never 404),
+  //   `capacities[].enabled = false`, and published in `routes` with `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` so relay discovery never loses the relay.
   const stackRelays = [...new Set(endpoints.flatMap((e) => (e.config.lane?.mode === "stack" ? [e.config.lane.relay_id] : [])))].sort(byText);
-  const deployments = stackRelays.length > 0 && reader.stackDeployments ? await reader.stackDeployments(stackRelays) : new Map<string, StackDeploymentStanding>();
+  const deployments = stackRelays.length > 0 && reader.stackDeployments ? await reader.stackDeployments(stackRelays) : null;
+  const deploymentOf = (relayId: string): StackDeploymentStanding => (deployments === null ? "serving" : (deployments.get(relayId) ?? "gone"));
   const routeAcceptedClients =
     stackRelays.length > 0 && reader.stackRouteAcceptedClients
       ? await reader.stackRouteAcceptedClients(stackRelays)
@@ -1440,7 +1441,7 @@ export async function buildSnapshot(
   };
   const stackLive = (e: ProviderEndpoint, m: ModelMapping): boolean => {
     if (e.config.lane?.mode !== "stack") return true;
-    const deployment = deployments.get(e.config.lane.relay_id) ?? "serving";
+    const deployment = deploymentOf(e.config.lane.relay_id);
     return deployment === "serving" && coverageOf(e.config.lane.relay_id, e.config.base_url, m.upstream_model) === "serving";
   };
 
@@ -1450,7 +1451,7 @@ export async function buildSnapshot(
     // (design v2 section B): the main lane does not claim a model only a relay maps, nor the lane a direct one.
     const lane = e.config.auth === "lane_relay";
     const stackRelay = e.config.lane?.mode === "stack" ? e.config.lane.relay_id : null;
-    const deployment = stackRelay === null ? "serving" : (deployments.get(stackRelay) ?? "serving");
+    const deployment = stackRelay === null ? "serving" : deploymentOf(stackRelay);
     if (deployment === "gone") continue;
     for (const m of e.config.mappings) {
       if (stackRelay !== null && coverageOf(stackRelay, e.config.base_url, m.upstream_model) === "absent") continue;
@@ -1494,7 +1495,6 @@ export async function buildSnapshot(
       const offer = offers.get(key);
       const quote = offer && bindingHolds(e, offer.terms) ? offer : null;
       quoteOf.set(key, quote);
-      const acceptedClients = acceptedClientsEntryOf(e, m)?.acceptedClients;
       capacities.push({
         capacityKey: capacityKey(e.id, m.requested_model, m.protocol),
         endpointId: e.id,
@@ -1505,7 +1505,6 @@ export async function buildSnapshot(
         // account); a direct endpoint by a current pass (inference.rs refresh: CapacityState).
         enabled: e.config.auth === "lane_relay" ? quote !== null && stackLive(e, m) : routePass(e, m, evidence, at) !== undefined,
         restChecks: routeRestChecks(restChecks, e.id, m.requested_model, m.protocol),
-        ...(acceptedClients === undefined ? {} : { declineRestExempt: true as const }),
       });
     }
   }
@@ -1630,7 +1629,7 @@ export async function buildSnapshot(
   let totalActiveStackRoutes = 0;
   const trippedStackRoutes: StackCorrelationCandidate[] = [];
   for (const { e, snapshot } of published) {
-    const deployment = e.config.lane?.mode === "stack" ? (deployments.get(e.config.lane.relay_id) ?? "serving") : "serving";
+    const deployment = e.config.lane?.mode === "stack" ? deploymentOf(e.config.lane.relay_id) : "serving";
     if (deployment === "gone") continue;
     const trafficUntilMs = e.config.lane?.mode === "stack" ? traffic.get(e.config.lane.relay_id)?.untilMs : undefined;
     const credential = credentials.get(`${e.id}\u0000${e.workspace_id}\u0000${e.credential_generation}`);
@@ -1668,14 +1667,7 @@ export async function buildSnapshot(
               ...(recentV === undefined ? {} : { recentVerifications: recentV }),
               stack,
               nowMs,
-              ...(acceptedClients === undefined
-                ? {}
-                : {
-                    restricted: true,
-                    ...(acceptedEntry?.effectiveAtMs === null || acceptedEntry?.effectiveAtMs === undefined
-                      ? {}
-                      : { ignoreDeclinesBeforeMs: acceptedEntry.effectiveAtMs }),
-                  }),
+              ...(acceptedClients === undefined ? {} : { restricted: true }),
               ...(correlationOptions.isAttemptCode === undefined ? {} : { isAttemptCode: correlationOptions.isAttemptCode }),
             });
       const availabilityDown = decision.down;
@@ -1981,8 +1973,10 @@ async function routedModels(
   const records = new Map<string, StoredModelRecord>();
   if (models.length > 0 && reader.modelRecords !== undefined) {
     for (const row of await reader.modelRecords(models)) {
+      const source = row.source ?? "provider";
+      if (source !== "operator") continue;
       const metadata = parseModelRecord(row.record);
-      if (metadata !== null) records.set(row.model, { metadata, source: row.source ?? "provider" });
+      if (metadata !== null) records.set(row.model, { metadata, source });
     }
   }
   const facts: SnapshotModelFacts[] = [];
@@ -1990,7 +1984,7 @@ async function routedModels(
   for (const model of models) {
     const stated = reference?.facts(model) ?? null;
     const record = records.get(model) ?? null;
-    const known = modelFacts(stated, record?.metadata ?? null);
+    const known = modelFacts(stated, record);
     if (known !== null) facts.push({ model, ...known });
     const bounds = modelLimits(stated, record);
     const threshold = reference?.longContextThreshold?.(model) ?? null;

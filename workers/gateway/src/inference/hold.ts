@@ -4,6 +4,7 @@
  */
 import { releaseWithRetry } from "@gray/account";
 import { type StoreTiming, continuationTiming } from "@gray/continuation";
+import { AFTER_CLIENT_LEFT_MS, afterClientLeftFinalizeReserveMs } from "../client.ts";
 import { releaseWithBackgroundFallback, withheldTiming } from "../withheld.ts";
 import type { RunCore } from "./state.ts";
 import type { Release } from "./types.ts";
@@ -22,9 +23,21 @@ export function timing(run: HoldRun) {
   };
 }
 
-/** Settle's timing: its retries within what the post phase leaves (`RequestBudget.postWait`), 0 when none is. */
+/**
+ * Settle's timing: its retries within what the post phase leaves (`RequestBudget.postWait`), 0 when
+ * none is. When the client has already left (`presence.at !== null`), also capped by the remaining
+ * 30 s post-disconnect runtime less `AFTER_CLIENT_LEFT_FINALIZE_RESERVE_MS` so stream closure,
+ * fallback release, and request recording finish inside the platform window (S1).
+ */
 export function settleTiming(run: HoldRun) {
-  return { ...timing(run), budgetMs: run.budget.postWait(run.deps.cfg.accountAdmitBudgetMs) };
+  let budgetMs = run.budget.postWait(run.deps.cfg.accountAdmitBudgetMs);
+  const leftAt = run.presence?.at ?? null;
+  if (leftAt !== null) {
+    const reserve = afterClientLeftFinalizeReserveMs(run.deps.cfg.contentTailReserveMs);
+    const postLeftCap = Math.max(0, leftAt + AFTER_CLIENT_LEFT_MS - reserve - run.deps.clock());
+    budgetMs = Math.min(budgetMs, postLeftCap);
+  }
+  return { ...timing(run), budgetMs };
 }
 
 /** Admission's timing: its budget cut to what the pre phase has left (`RequestBudget.preWait`), 0 when none is. */

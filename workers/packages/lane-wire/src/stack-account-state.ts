@@ -330,40 +330,6 @@ export function stackRouteDeclared(relay: StackRouteAccounts, vendor: string, up
   return routeAccounts(relay, vendor, upstreamModel).length > 0;
 }
 
-/** Window over which persistent `relay_declined` attempts are counted (60 minutes). */
-export const STACK_DECLINED_WINDOW_MS = 60 * 60_000;
-/** Minimum `relay_declined` attempts with zero dialed attempts in the window to suppress a route. */
-export const STACK_DECLINED_MIN_COUNT = 10;
-/** How long suppression lasts after the latest declined minute before automatic re-admission (30 minutes). */
-export const STACK_DECLINED_TTL_MS = 30 * 60_000;
-
-/** Aggregated 60-minute `lane_stack_attempts` counts for one `(relay, upstream_model)`. */
-export interface StackDeclinedWindow {
-  /** Count of `class = 'relay_declined'` attempts in the 60-minute window. */
-  readonly declined: number;
-  /** Count of all other (`class <> 'relay_declined'`) attempts in the 60-minute window. */
-  readonly dialed: number;
-  /** Latest `minute_ms` with a `relay_declined` attempt, or null if `declined === 0`. */
-  readonly lastDeclinedMs: number | null;
-  /** Latest relay config or VM boot/deployment update timestamp, or null if unknown. */
-  readonly latestChangeMs: number | null;
-}
-
-/**
- * Whether a `(relay, upstream_model)` route is temporarily suppressed for persistent `relay_declined` refusals.
- *
- * Requires `declined >= 10` and `dialed === 0` in the 60-minute window (so at-cap refusals while a model is actively
- * dialing traffic never trip suppression), `nowMs - lastDeclinedMs < 30 min` (automatic re-admission after 30 minutes
- * without declines), and no relay config or VM boot/deployment update after `lastDeclinedMs`.
- */
-export function stackRouteDeclinedSuppressed(window: StackDeclinedWindow, nowMs: number): boolean {
-  if (window.declined < STACK_DECLINED_MIN_COUNT || window.dialed !== 0) return false;
-  if (window.lastDeclinedMs === null) return false;
-  if (nowMs - window.lastDeclinedMs >= STACK_DECLINED_TTL_MS) return false;
-  if (window.latestChangeMs !== null && window.latestChangeMs > window.lastDeclinedMs) return false;
-  return true;
-}
-
 /**
  * Whether an account of `routeAccounts` answers the route now (`STACK_ANSWERING_STATES`), for the lane routes' uptime
  * (workers/console/src/lane-stack/uptime.ts); null for a relay whose VM has never reported, of whose accounts nothing

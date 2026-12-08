@@ -4,7 +4,19 @@ import { capabilityWords, type Capabilities } from "./capabilities.ts";
 import { ENTRY_ENDPOINT_PROTOCOLS, entryEndpointRoute } from "./endpoint-route.ts";
 import { trafficEnds } from "./expiry.ts";
 import type { ModelFacts, ModelLimits } from "./facts.ts";
-import { HOSTED_TOOL_NAMES, SERVICE_TIER_NAMES, type HostedToolName, type OfferLongContextTerms, type OfferServiceTierTerms, type RouteTag, type ServiceTierName } from "./offers.ts";
+import {
+  HOSTED_TOOL_NAMES,
+  INPUT_MEDIA_PRICE_KINDS,
+  SERVICE_TIER_NAMES,
+  type HostedToolName,
+  type InputMediaPriceKind,
+  type OfferInputUnitPrices,
+  type OfferLongContextTerms,
+  type OfferServiceTierTerms,
+  type RouteTag,
+  type ServiceTierName,
+  type VideoPricingVersion,
+} from "./offers.ts";
 import { assertSnapshotPreferencesLoaded, routeAvailabilityEnforced, snapshotRoutes, stackRouteNamesOnly, type Snapshot, type SnapshotRoute, type SnapshotRouting } from "./snapshot.ts";
 
 /** A recipient record as the gateway reads it (@gray/content `RecipientRecord`). */
@@ -79,6 +91,10 @@ export interface GatewayMediaTerms {
   readonly imageOutput: number | null;
   readonly audioOutput: number | null;
   readonly unitPrices: Readonly<Record<string, number>>;
+  /** Optional additive input-media surcharges on `open_ai_videos` (micro-USD per image or input second); omitted when unset. */
+  readonly inputUnitPrices?: OfferInputUnitPrices;
+  /** Optional opt-in video pricing version (`"2.5"` enables strict v2.5 `size<->resolution` & modality matching); omitted on v2.4 offers. */
+  readonly pricingVersion?: VideoPricingVersion;
 }
 
 export interface GatewayLongContextQuote {
@@ -423,6 +439,16 @@ function gatewayToolPrices(prices: Readonly<Partial<Record<HostedToolName, numbe
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function gatewayInputUnitPrices(prices: OfferInputUnitPrices | null | undefined): OfferInputUnitPrices | undefined {
+  if (prices == null) return undefined;
+  const out: Partial<Record<InputMediaPriceKind, number>> = {};
+  for (const name of INPUT_MEDIA_PRICE_KINDS) {
+    const p = prices[name];
+    if (p != null) out[name] = p;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function routeRecord(r: SnapshotRoute, enforceAvailability = true): GatewayRouteRecord | null {
   // A route without an approved price serves only non-production fixtures in the server
   // (inference.rs UNQUOTED_CONCURRENCY); the gateway prices every route from its quote.
@@ -469,6 +495,8 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true): GatewayRoute
         imageOutput: t.media.image_output_microusd_per_million,
         audioOutput: t.media.audio_output_microusd_per_million,
         unitPrices: { ...t.media.unit_prices },
+        ...((ip) => (ip === undefined ? {} : { inputUnitPrices: ip }))(gatewayInputUnitPrices(t.media.input_unit_prices)),
+        ...(t.media.pricing_version === "2.5" ? { pricingVersion: "2.5" as const } : {}),
       },
       ...((lc) => (lc === undefined ? {} : { longContext: lc }))(gatewayLongContext(t.long_context)),
       ...((st) => (st === undefined ? {} : { serviceTiers: st }))(gatewayServiceTiers(t.service_tiers)),

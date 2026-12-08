@@ -29,7 +29,7 @@ import { safeUsageCounters } from "@gray/ledger-keys";
 import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { type AnswerChecks, bufferedUsage, COUNT_REPLY_LIMIT, countReply, countTarget, type HostedToolCalls, inspectedCountRequest, parseResponse, StreamBillingObserver, UNCOUNTED_CHECKS } from "@gray/protocol";
 import { AnswerRelay, keepsAnswerText } from "../answer.ts";
-import { AFTER_CLIENT_LEFT_MS, ClientPresence, ClientStream, errorFrame, type StreamTimers } from "../client.ts";
+import { afterClientLeftDrainMs, ClientPresence, ClientStream, errorFrame, type StreamTimers } from "../client.ts";
 import type { FragmentUse, StreamInspector, ToolGate } from "../gate.ts";
 import { PASS_THROUGH, refusedAnswerChecks } from "../gate.ts";
 import { parseHeld, type ParsedRequest } from "../parse.ts";
@@ -935,7 +935,7 @@ class BackendRun {
       primeBytes: cfg.answerPrimeBytes,
       stallMs: cfg.streamClientStallMs,
       timers: this.#input.timers,
-      drainMs: Math.max(0, AFTER_CLIENT_LEFT_MS - cfg.accountAdmitBudgetMs),
+      drainMs: afterClientLeftDrainMs(cfg.accountAdmitBudgetMs, cfg.contentTailReserveMs),
       inspector: answerInspector,
       // The structured output check reads the answer's text, which the projection keeps whole for it alone.
       wholeText: keepsAnswerText(this.#input.gate.mode, contract),

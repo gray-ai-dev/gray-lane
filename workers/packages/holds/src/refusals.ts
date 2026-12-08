@@ -89,6 +89,23 @@ export function keyRateLimit(limit: bigint, retryAfter: bigint, nowSeconds: bigi
 }
 
 /**
+ * 429 `free_disconnect_throttled` (CASE-05 T2): the key triggered the per-key ratio-based cooldown
+ * after repeated qualifying unbilled disconnects. Sends `Retry-After` only (no `x-ratelimit-*`
+ * headers, since this is not an RPM limit).
+ */
+export function freeDisconnectThrottled(retryAfter: bigint, nowSeconds: bigint): ApiError {
+  const seconds = retryAfter < 1n ? 1n : retryAfter;
+  const sum = nowSeconds + seconds;
+  const resetsAt = sum > I64_MAX ? I64_MAX : sum;
+  return new ApiError(429, "free_disconnect_throttled")
+    .withMessage(`This API key is temporarily throttled after repeated unbilled disconnects. Retry in ${seconds} seconds.`)
+    .withMeta("limit_source", "free_disconnect_throttled")
+    .withMeta("remedy_hint", "Wait for retry-after before sending new requests with this key.")
+    .withMeta("resets_at", rfc3339(resetsAt) ?? null)
+    .withRetryAfter(seconds);
+}
+
+/**
  * 429 `key_spend_limit`: the key's spend limit for its period cannot hold the request.
  * `retry-after` and `x-gray-key-limit-reset` (Unix seconds) name the end of the period (`resetMs`);
  * a lifetime limit has no end and sends neither. `limit` is the key's amount and period as its record

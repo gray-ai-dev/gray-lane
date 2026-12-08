@@ -83,10 +83,12 @@ export interface RestrictedRouteLapseState {
   readonly lapsedAtMs: number;
   readonly hourMs: number;
   readonly baselineCodedFailures: number;
-  readonly baselineDeclines: number;
+  /** Rollback compat for pre-#1661 ConfigDO readers (`config.ts:933`): always written as `0` for one release (issue #1662). */
+  readonly baselineDeclines?: number;
   readonly baselineRelay4xx: Readonly<Record<string, number>>;
   readonly postLapseFirstFailureMs: number | null;
-  readonly postLapseFirstDeclineMs: number | null;
+  /** Rollback compat for pre-#1661 ConfigDO readers (`config.ts:936`): always written as `null` for one release (issue #1662). */
+  readonly postLapseFirstDeclineMs?: number | null;
   readonly postLapseFirstRelay4xxMs: Readonly<Record<string, number>>;
 }
 
@@ -94,9 +96,7 @@ export interface RestrictedRouteLapseState {
 export interface RouteAvailabilityHourSnapshot {
   readonly hourMs: number;
   readonly codedFailures: number;
-  readonly declines: number;
   readonly lastFailureMs: number | null;
-  readonly lastDeclineMs: number | null;
   readonly relay4xx: Readonly<Record<string, { readonly count: number; readonly lastMs: number }>>;
 }
 
@@ -106,10 +106,6 @@ export interface RestrictedAvailabilityAfterLapse {
   readonly latestProblemMs: number | null;
   readonly firstProblemMs: number | null;
   readonly trippedAtMs: number | null;
-  readonly nonDeclineTrafficDown: boolean;
-  readonly nonDeclineLatestProblemMs: number | null;
-  readonly nonDeclineFirstProblemMs: number | null;
-  readonly nonDeclineTrippedAtMs: number | null;
 }
 
 /** Optional inputs for `routeAvailabilityByKey`. */
@@ -152,7 +148,7 @@ export const ROUTE_AVAILABILITY_SQL =
   "ARRAY_REMOVE(ARRAY_AGG(DISTINCT first_decline_workspace) || ARRAY_AGG(DISTINCT second_decline_workspace), NULL) AS decline_workspaces," +
   "JSONB_AGG(relay_4xx) FILTER (WHERE relay_4xx <> '{}'::jsonb) AS relay_4xx_list " +
   "FROM route_performance_hours " +
-  "WHERE endpoint_id=ANY($1::TEXT[]) AND hour_ms>=$2::BIGINT AND (s>0 OR f>0 OR coded_failures>0 OR rate_limited_outside>0 OR declines>0 OR relay_4xx<>'{}'::jsonb) " +
+  "WHERE endpoint_id=ANY($1::TEXT[]) AND hour_ms>=$2::BIGINT AND (s>0 OR f>0 OR coded_failures>0 OR rate_limited_outside>0 OR relay_4xx<>'{}'::jsonb) " +
   "GROUP BY endpoint_id,model,protocol,hour_ms";
 
 const HOUR_MS = 3_600_000;
@@ -260,22 +256,15 @@ export interface RouteAvailabilitySummary {
   readonly trafficDown: boolean;
   readonly latestSuccessMs: number | null;
   readonly latestFailureMs: number | null;
+  /** Always `null`: `relay_declined` is universally exempt from route availability on all routes. */
   readonly latestDeclineMs: number | null;
   readonly latestRelay4xxMs?: number | null;
-  /** Latest timestamp of the tripping failure/decline/same-4xx signal (or latest observed problem when healthy). */
+  /** Latest timestamp of the tripping coded failure or same-4xx signal (or latest observed problem when healthy). */
   readonly latestProblemMs: number | null;
   /** Earliest timestamp at which the active outage's first problem started (`firstProblemMs`), or null when healthy. */
   readonly firstProblemMs: number | null;
   /** Earliest timestamp at which the active outage crossed the 10-minute hysteresis threshold (`firstProblemMs + 10m`), or null when healthy. */
   readonly trippedAtMs: number | null;
-  /**
-   * Non-decline traffic-down evaluation (coded failures + same-4xx only, excluding `relay_declined`).
-   * Used for routes declaring non-empty `accepted_clients` so client-policy declines never mark them down.
-   */
-  readonly nonDeclineTrafficDown?: boolean;
-  readonly nonDeclineLatestProblemMs?: number | null;
-  readonly nonDeclineFirstProblemMs?: number | null;
-  readonly nonDeclineTrippedAtMs?: number | null;
   /**
    * Present when a client-restricted route had a 30-minute lapse reset its failure chain (either across
    * hourly buckets or via a persisted same-hour `RestrictedRouteLapseState`). `routeAvailabilityDownDetails`
@@ -314,15 +303,11 @@ interface MergedHour {
   f: number;
   codedFailures: number;
   rateLimitedOutside: number;
-  declines: number;
   lastSuccessMs: number | null;
   hasUntimedSuccess: boolean;
   firstFailureMs: number | null;
   lastFailureMs: number | null;
   failureWorkspaces: Set<string>;
-  firstDeclineMs: number | null;
-  lastDeclineMs: number | null;
-  declineWorkspaces: Set<string>;
   relay4xx: Map<string, MutableRelay4xx>;
 }
 
@@ -335,7 +320,6 @@ interface SignalSlice {
 
 interface EffectiveRestrictedBucket {
   readonly fail: SignalSlice | null;
-  readonly dec: SignalSlice | null;
   readonly r4: ReadonlyMap<string, SignalSlice>;
 }
 
@@ -349,7 +333,7 @@ interface RestrictedChainResult {
 
 /**
  * Evaluates a client-restricted route's sorted hourly buckets forward from the latest success (and
- * optional persisted same-hour `RestrictedRouteLapseState`), resetting the failure/decline/same-4xx
+ * optional persisted same-hour `RestrictedRouteLapseState`), resetting the coded-failure / same-4xx
  * chain at each 30-minute lapse moment (`trippingLastMs + RESTRICTED_ROUTE_AVAILABILITY_LAPSE_MS`)
  * so pre-lapse failures cannot combine with a single post-lapse failure to re-trip immediately.
  */
@@ -358,7 +342,6 @@ function evaluateRestrictedChain(
   latestSuccessMs: number | null,
   latestUntimedSuccessHourMs: number | null,
   inPostSuccessHold: boolean,
-  includeDeclines: boolean,
   lapse: RestrictedRouteLapseState | undefined,
 ): RestrictedChainResult {
   const activeLapse =
@@ -390,7 +373,6 @@ function evaluateRestrictedChain(
 
     const requireAfterSuccess = b.s > 0;
     let fail: SignalSlice | null = null;
-    let dec: SignalSlice | null = null;
     const r4 = new Map<string, SignalSlice>();
 
     if (activeLapse !== undefined && b.hourMs === activeLapse.hourMs) {
@@ -408,23 +390,6 @@ function evaluateRestrictedChain(
               ? Math.min(activeLapse.postLapseFirstFailureMs, b.lastFailureMs)
               : b.lastFailureMs;
         fail = { count: deltaFail, firstMs, lastMs: b.lastFailureMs, workspaces: b.failureWorkspaces };
-      }
-      if (includeDeclines) {
-        const deltaDec = Math.max(0, b.declines - activeLapse.baselineDeclines);
-        if (
-          deltaDec > 0 &&
-          b.lastDeclineMs !== null &&
-          b.lastDeclineMs >= activeLapse.lapsedAtMs &&
-          (!requireAfterSuccess || (latestSuccessMs !== null && b.lastDeclineMs > latestSuccessMs))
-        ) {
-          const firstMs =
-            b.firstDeclineMs !== null && b.firstDeclineMs >= activeLapse.lapsedAtMs
-              ? b.firstDeclineMs
-              : activeLapse.postLapseFirstDeclineMs !== null
-                ? Math.min(activeLapse.postLapseFirstDeclineMs, b.lastDeclineMs)
-                : b.lastDeclineMs;
-          dec = { count: deltaDec, firstMs, lastMs: b.lastDeclineMs, workspaces: b.declineWorkspaces };
-        }
       }
       for (const [status, entry] of b.relay4xx) {
         const delta = Math.max(0, entry.count - (activeLapse.baselineRelay4xx[status] ?? 0));
@@ -452,15 +417,6 @@ function evaluateRestrictedChain(
       ) {
         fail = { count: b.codedFailures, firstMs: b.firstFailureMs, lastMs: b.lastFailureMs, workspaces: b.failureWorkspaces };
       }
-      if (
-        includeDeclines &&
-        b.declines > 0 &&
-        b.firstDeclineMs !== null &&
-        b.lastDeclineMs !== null &&
-        (!requireAfterSuccess || (latestSuccessMs !== null && b.firstDeclineMs > latestSuccessMs))
-      ) {
-        dec = { count: b.declines, firstMs: b.firstDeclineMs, lastMs: b.lastDeclineMs, workspaces: b.declineWorkspaces };
-      }
       for (const [status, entry] of b.relay4xx) {
         if (!requireAfterSuccess || (latestSuccessMs !== null && entry.firstMs > latestSuccessMs)) {
           r4.set(status, { count: entry.count, firstMs: entry.firstMs, lastMs: entry.lastMs, workspaces: entry.workspaces });
@@ -468,8 +424,8 @@ function evaluateRestrictedChain(
       }
     }
 
-    if (fail !== null || dec !== null || r4.size > 0) {
-      effectiveBuckets.push({ fail, dec, r4 });
+    if (fail !== null || r4.size > 0) {
+      effectiveBuckets.push({ fail, r4 });
     }
   }
 
@@ -477,11 +433,6 @@ function evaluateRestrictedChain(
   let failFirstMs: number | null = null;
   let failLastMs: number | null = null;
   const failWs = new Set<string>();
-
-  let decCount = 0;
-  let decFirstMs: number | null = null;
-  let decLastMs: number | null = null;
-  const decWs = new Set<string>();
 
   const r4Chain = new Map<string, MutableRelay4xx>();
   let lapseOccurred = activeLapse !== undefined;
@@ -491,10 +442,6 @@ function evaluateRestrictedChain(
     failFirstMs = null;
     failLastMs = null;
     failWs.clear();
-    decCount = 0;
-    decFirstMs = null;
-    decLastMs = null;
-    decWs.clear();
     r4Chain.clear();
   };
 
@@ -506,14 +453,6 @@ function evaluateRestrictedChain(
       failLastMs !== null &&
       (latestSuccessMs === null || failFirstMs > latestSuccessMs) &&
       failLastMs - failFirstMs >= ROUTE_AVAILABILITY_HYSTERESIS_MS;
-    const decTripped =
-      includeDeclines &&
-      decCount >= ROUTE_AVAILABILITY_MIN_FAILURES &&
-      decWs.size >= ROUTE_AVAILABILITY_MIN_WORKSPACES &&
-      decFirstMs !== null &&
-      decLastMs !== null &&
-      (latestSuccessMs === null || decFirstMs > latestSuccessMs) &&
-      decLastMs - decFirstMs >= ROUTE_AVAILABILITY_HYSTERESIS_MS;
     let r4TripLastMs: number | null = null;
     let r4FirstMs: number | null = null;
     let r4TrippedAtMs: number | null = null;
@@ -531,22 +470,13 @@ function evaluateRestrictedChain(
         r4TrippedAtMs = minOpt(r4TrippedAtMs, entry.firstMs + ROUTE_AVAILABILITY_HYSTERESIS_MS);
       }
     }
-    const trippingLastMs = maxOpt(
-      maxOpt(failTripped ? failLastMs : null, decTripped ? decLastMs : null),
-      r4TripLastMs,
-    );
-    const firstProblemMs = minOpt(
-      minOpt(failTripped ? failFirstMs : null, decTripped ? decFirstMs : null),
-      r4FirstMs,
-    );
+    const trippingLastMs = maxOpt(failTripped ? failLastMs : null, r4TripLastMs);
+    const firstProblemMs = minOpt(failTripped ? failFirstMs : null, r4FirstMs);
     const trippedAtMs = minOpt(
-      minOpt(
-        failTripped && failFirstMs !== null ? failFirstMs + ROUTE_AVAILABILITY_HYSTERESIS_MS : null,
-        decTripped && decFirstMs !== null ? decFirstMs + ROUTE_AVAILABILITY_HYSTERESIS_MS : null,
-      ),
+      failTripped && failFirstMs !== null ? failFirstMs + ROUTE_AVAILABILITY_HYSTERESIS_MS : null,
       r4TrippedAtMs,
     );
-    return { failTripped, decTripped, r4TrippedStatuses, trippingLastMs, firstProblemMs, trippedAtMs };
+    return { failTripped, r4TrippedStatuses, trippingLastMs, firstProblemMs, trippedAtMs };
   };
 
   const foldBucket = (eb: EffectiveRestrictedBucket, minFirstMs: number | null): void => {
@@ -555,12 +485,6 @@ function evaluateRestrictedChain(
       failFirstMs = minOpt(failFirstMs, eb.fail.firstMs);
       failLastMs = maxOpt(failLastMs, eb.fail.lastMs);
       for (const w of eb.fail.workspaces) failWs.add(w);
-    }
-    if (eb.dec !== null && (minFirstMs === null || eb.dec.firstMs >= minFirstMs)) {
-      decCount += eb.dec.count;
-      decFirstMs = minOpt(decFirstMs, eb.dec.firstMs);
-      decLastMs = maxOpt(decLastMs, eb.dec.lastMs);
-      for (const w of eb.dec.workspaces) decWs.add(w);
     }
     for (const [status, entry] of eb.r4) {
       if (minFirstMs !== null && entry.firstMs < minFirstMs) continue;
@@ -582,14 +506,12 @@ function evaluateRestrictedChain(
       const lapseAtMs = cur.trippingLastMs + RESTRICTED_ROUTE_AVAILABILITY_LAPSE_MS;
       const extendsBeforeLapse =
         (cur.failTripped && eb.fail !== null && eb.fail.firstMs < lapseAtMs) ||
-        (cur.decTripped && eb.dec !== null && eb.dec.firstMs < lapseAtMs) ||
         [...cur.r4TrippedStatuses].some((status) => {
           const entry = eb.r4.get(status);
           return entry !== undefined && entry.firstMs < lapseAtMs;
         });
       const hasAtOrAfterLapse =
         (eb.fail !== null && eb.fail.firstMs >= lapseAtMs) ||
-        (eb.dec !== null && eb.dec.firstMs >= lapseAtMs) ||
         [...eb.r4.values()].some((entry) => entry.firstMs >= lapseAtMs);
       if (!extendsBeforeLapse && hasAtOrAfterLapse) {
         resetChain();
@@ -619,9 +541,7 @@ function hourSnapshotOf(b: MergedHour): RouteAvailabilityHourSnapshot {
   return {
     hourMs: b.hourMs,
     codedFailures: b.codedFailures,
-    declines: b.declines,
     lastFailureMs: b.lastFailureMs,
-    lastDeclineMs: b.lastDeclineMs,
     relay4xx,
   };
 }
@@ -636,8 +556,8 @@ function hourSnapshotOf(b: MergedHour): RouteAvailabilityHourSnapshot {
  * - N4 relay 4xx: the SAME 4xx HTTP status from >= 2 distinct customer workspaces with >= 5 occurrences over
  *   >= 10 minutes and strictly zero successes in the span counts toward traffic-down. Differing 4xx statuses
  *   or a single workspace never trip.
- * - Both coded traffic failures, sustained `relay_declined`, and same-4xx require >= 5 events, >= 2 distinct
- *   customer workspaces, and a sustained post-success span of >= 10 minutes with zero successes inside it.
+ * - `relay_declined` (`declines`) is universally exempt on all routes (including historical pre-deploy rows)
+ *   and never trips `trafficDown`, `availabilityDown`, `lane_stack_mass_unavailable`, or recovery checks.
  * - Any success strictly after the latest problem recovers the route, and the route stays up for at least
  *   `ROUTE_AVAILABILITY_HYSTERESIS_MS` after recovery.
  * - For client-restricted routes (B3), a 30-minute lapse starts a fresh failure chain at the lapse moment
@@ -650,10 +570,10 @@ export function routeAvailabilityByKey(
 ): Map<string, RouteAvailabilitySummary> {
   const byRoute = new Map<string, Map<number, MergedHour>>();
   for (const h of hours) {
-    const declines = h.declines ?? 0;
     const codedFailures = h.codedFailures ?? 0;
     const hasRelay4xx = h.relay4xx !== undefined && Object.keys(h.relay4xx).length > 0;
-    if (h.s <= 0 && h.f <= 0 && codedFailures <= 0 && h.rateLimitedOutside <= 0 && declines <= 0 && !hasRelay4xx) continue;
+    // Ignore historical `route_performance_hours.declines`: `relay_declined` never marks any route down.
+    if (h.s <= 0 && h.f <= 0 && codedFailures <= 0 && h.rateLimitedOutside <= 0 && !hasRelay4xx) continue;
     const key = offerKey(h.endpointId, h.model, h.protocol);
     let routeHoursMap = byRoute.get(key);
     if (routeHoursMap === undefined) {
@@ -668,15 +588,11 @@ export function routeAvailabilityByKey(
         f: 0,
         codedFailures: 0,
         rateLimitedOutside: 0,
-        declines: 0,
         lastSuccessMs: null,
         hasUntimedSuccess: false,
         firstFailureMs: null,
         lastFailureMs: null,
         failureWorkspaces: new Set(),
-        firstDeclineMs: null,
-        lastDeclineMs: null,
-        declineWorkspaces: new Set(),
         relay4xx: new Map(),
       };
       routeHoursMap.set(h.hourMs, bucket);
@@ -685,7 +601,6 @@ export function routeAvailabilityByKey(
     bucket.f += h.f;
     bucket.codedFailures += codedFailures;
     bucket.rateLimitedOutside += h.rateLimitedOutside;
-    bucket.declines += declines;
     // Never synthesize `h.hourMs` when timestamps are NULL (pre-migration rows stay unknown).
     if (h.lastSuccessMs !== null) bucket.lastSuccessMs = maxOpt(bucket.lastSuccessMs, h.lastSuccessMs);
     else if (h.s > 0) bucket.hasUntimedSuccess = true;
@@ -697,13 +612,6 @@ export function routeAvailabilityByKey(
       if (h.failureWorkspaces !== undefined) {
         for (const w of h.failureWorkspaces) if (w.length > 0) bucket.failureWorkspaces.add(w);
       }
-    }
-    const firstDec = h.firstDeclineMs ?? null;
-    const lastDec = h.lastDeclineMs ?? null;
-    if (firstDec !== null) bucket.firstDeclineMs = minOpt(bucket.firstDeclineMs, firstDec);
-    if (lastDec !== null) bucket.lastDeclineMs = maxOpt(bucket.lastDeclineMs, lastDec);
-    if (h.declineWorkspaces !== undefined) {
-      for (const w of h.declineWorkspaces) if (w.length > 0) bucket.declineWorkspaces.add(w);
     }
     if (h.relay4xx !== undefined) {
       for (const [status, entry] of Object.entries(h.relay4xx)) {
@@ -727,14 +635,12 @@ export function routeAvailabilityByKey(
     let latestSuccessMs: number | null = null;
     let latestUntimedSuccessHourMs: number | null = null;
     let latestFailureMs: number | null = null;
-    let latestDeclineMs: number | null = null;
     let latestRelay4xxMs: number | null = null;
     const seenRelay4xxStatuses = new Set<string>();
     for (const b of buckets) {
       latestSuccessMs = maxOpt(latestSuccessMs, b.lastSuccessMs);
       if (b.hasUntimedSuccess) latestUntimedSuccessHourMs = maxOpt(latestUntimedSuccessHourMs, b.hourMs);
       latestFailureMs = maxOpt(latestFailureMs, b.lastFailureMs);
-      latestDeclineMs = maxOpt(latestDeclineMs, b.lastDeclineMs);
       for (const [status, r4] of b.relay4xx) {
         seenRelay4xxStatuses.add(status);
         latestRelay4xxMs = maxOpt(latestRelay4xxMs, r4.lastMs);
@@ -794,56 +700,7 @@ export function routeAvailabilityByKey(
       }
     }
 
-    // 2. Sustained `relay_declined` check: strictly zero successes in the active decline span,
-    //    >= 5 declines, >= 2 distinct customer workspaces, sustained >= 10 minutes.
-    let declineTripLastMs: number | null = null;
-    let declineFirstProblemMs: number | null = null;
-    let declineTrippedAtMs: number | null = null;
-    if (!inPostSuccessHold && latestDeclineMs !== null && (latestSuccessMs === null || latestDeclineMs > latestSuccessMs)) {
-      let trailDeclines = 0;
-      let trailFirstDeclineMs: number | null = null;
-      let trailLastDeclineMs: number | null = null;
-      const trailDeclineWorkspaces = new Set<string>();
-      for (let i = buckets.length - 1; i >= 0; i--) {
-        const b = buckets[i]!;
-        if (latestUntimedSuccessHourMs !== null && b.hourMs <= latestUntimedSuccessHourMs) break;
-        if (b.s > 0) {
-          if (
-            b.declines > 0 &&
-            b.firstDeclineMs !== null &&
-            b.lastDeclineMs !== null &&
-            latestSuccessMs !== null &&
-            b.firstDeclineMs > latestSuccessMs
-          ) {
-            trailDeclines += b.declines;
-            trailFirstDeclineMs = minOpt(trailFirstDeclineMs, b.firstDeclineMs);
-            trailLastDeclineMs = maxOpt(trailLastDeclineMs, b.lastDeclineMs);
-            for (const w of b.declineWorkspaces) trailDeclineWorkspaces.add(w);
-          }
-          break;
-        }
-        if (b.declines > 0 && b.firstDeclineMs !== null && b.lastDeclineMs !== null) {
-          trailDeclines += b.declines;
-          trailFirstDeclineMs = minOpt(trailFirstDeclineMs, b.firstDeclineMs);
-          trailLastDeclineMs = maxOpt(trailLastDeclineMs, b.lastDeclineMs);
-          for (const w of b.declineWorkspaces) trailDeclineWorkspaces.add(w);
-        }
-      }
-      if (
-        trailDeclines >= ROUTE_AVAILABILITY_MIN_FAILURES &&
-        trailDeclineWorkspaces.size >= ROUTE_AVAILABILITY_MIN_WORKSPACES &&
-        trailFirstDeclineMs !== null &&
-        trailLastDeclineMs !== null &&
-        (latestSuccessMs === null || trailFirstDeclineMs > latestSuccessMs) &&
-        trailLastDeclineMs - trailFirstDeclineMs >= ROUTE_AVAILABILITY_HYSTERESIS_MS
-      ) {
-        declineTripLastMs = trailLastDeclineMs;
-        declineFirstProblemMs = trailFirstDeclineMs;
-        declineTrippedAtMs = trailFirstDeclineMs + ROUTE_AVAILABILITY_HYSTERESIS_MS;
-      }
-    }
-
-    // 3. Sustained same-4xx relay error status check (N4): evaluated per HTTP 4xx status independently so
+    // 2. Sustained same-4xx relay error status check (N4): evaluated per HTTP 4xx status independently so
     //    differing 4xxs across workspaces never combine, while the SAME 4xx from >= 2 workspaces with zero
     //    successes in span (>= 5 occurrences, >= 10 minutes) takes the route down.
     let relay4xxTripLastMs: number | null = null;
@@ -890,56 +747,33 @@ export function routeAvailabilityByKey(
       }
     }
 
-    const trippingProblemMs = maxOpt(maxOpt(failureTripLastMs, declineTripLastMs), relay4xxTripLastMs);
-    const firstProblemMs = minOpt(minOpt(failureFirstProblemMs, declineFirstProblemMs), relay4xxFirstProblemMs);
-    const trippedAtMs = minOpt(minOpt(failureTrippedAtMs, declineTrippedAtMs), relay4xxTrippedAtMs);
+    const trippingProblemMs = maxOpt(failureTripLastMs, relay4xxTripLastMs);
+    const firstProblemMs = minOpt(failureFirstProblemMs, relay4xxFirstProblemMs);
+    const trippedAtMs = minOpt(failureTrippedAtMs, relay4xxTrippedAtMs);
     const trafficDown = trippingProblemMs !== null;
-    const nonDeclineTrippingMs = maxOpt(failureTripLastMs, relay4xxTripLastMs);
-    const nonDeclineFirstProblemMs = minOpt(failureFirstProblemMs, relay4xxFirstProblemMs);
-    const nonDeclineTrippedAtMs = minOpt(failureTrippedAtMs, relay4xxTrippedAtMs);
-    const nonDeclineTrafficDown = nonDeclineTrippingMs !== null;
 
     const persistedLapse = options?.restrictedLapses?.get(key);
-    const restrictedWithDeclines = evaluateRestrictedChain(
+    const restrictedEval = evaluateRestrictedChain(
       buckets,
       latestSuccessMs,
       latestUntimedSuccessHourMs,
       inPostSuccessHold,
-      true,
       persistedLapse,
     );
-    const restrictedNonDecline = evaluateRestrictedChain(
-      buckets,
-      latestSuccessMs,
-      latestUntimedSuccessHourMs,
-      inPostSuccessHold,
-      false,
-      persistedLapse,
-    );
-    const restrictedAfterLapse: RestrictedAvailabilityAfterLapse | undefined =
-      restrictedWithDeclines.lapseOccurred || restrictedNonDecline.lapseOccurred
-        ? {
-            trafficDown: restrictedWithDeclines.down,
-            latestProblemMs: restrictedWithDeclines.latestProblemMs,
-            firstProblemMs: restrictedWithDeclines.firstProblemMs,
-            trippedAtMs: restrictedWithDeclines.trippedAtMs,
-            nonDeclineTrafficDown: restrictedNonDecline.down,
-            nonDeclineLatestProblemMs: restrictedNonDecline.latestProblemMs,
-            nonDeclineFirstProblemMs: restrictedNonDecline.firstProblemMs,
-            nonDeclineTrippedAtMs: restrictedNonDecline.trippedAtMs,
-          }
-        : undefined;
+    const restrictedAfterLapse: RestrictedAvailabilityAfterLapse | undefined = restrictedEval.lapseOccurred
+      ? {
+          trafficDown: restrictedEval.down,
+          latestProblemMs: restrictedEval.latestProblemMs,
+          firstProblemMs: restrictedEval.firstProblemMs,
+          trippedAtMs: restrictedEval.trippedAtMs,
+        }
+      : undefined;
 
     let lapseHourSnapshots: Record<string, RouteAvailabilityHourSnapshot> | undefined;
     if (options?.restrictedLapses !== undefined) {
       const candidateHours = new Set<number>();
       if (persistedLapse !== undefined) candidateHours.add(persistedLapse.hourMs);
-      for (const probMs of [
-        trippingProblemMs,
-        nonDeclineTrippingMs,
-        restrictedWithDeclines.latestProblemMs,
-        restrictedNonDecline.latestProblemMs,
-      ]) {
+      for (const probMs of [trippingProblemMs, restrictedEval.latestProblemMs]) {
         if (probMs !== null) {
           const lapseMs = probMs + RESTRICTED_ROUTE_AVAILABILITY_LAPSE_MS;
           candidateHours.add(lapseMs - (lapseMs % HOUR_MS));
@@ -958,15 +792,11 @@ export function routeAvailabilityByKey(
       trafficDown,
       latestSuccessMs,
       latestFailureMs,
-      latestDeclineMs,
+      latestDeclineMs: null,
       ...(latestRelay4xxMs === null ? {} : { latestRelay4xxMs }),
-      latestProblemMs: trafficDown ? trippingProblemMs : maxOpt(maxOpt(latestFailureMs, latestDeclineMs), latestRelay4xxMs),
+      latestProblemMs: trafficDown ? trippingProblemMs : maxOpt(latestFailureMs, latestRelay4xxMs),
       firstProblemMs: trafficDown ? firstProblemMs : null,
       trippedAtMs: trafficDown ? trippedAtMs : null,
-      nonDeclineTrafficDown,
-      nonDeclineLatestProblemMs: nonDeclineTrafficDown ? nonDeclineTrippingMs : maxOpt(latestFailureMs, latestRelay4xxMs),
-      nonDeclineFirstProblemMs: nonDeclineTrafficDown ? nonDeclineFirstProblemMs : null,
-      nonDeclineTrippedAtMs: nonDeclineTrafficDown ? nonDeclineTrippedAtMs : null,
       ...(restrictedAfterLapse === undefined ? {} : { restrictedAfterLapse }),
       ...(lapseHourSnapshots === undefined ? {} : { lapseHourSnapshots }),
     });
@@ -1008,15 +838,6 @@ export function routeAvailabilityDownDetails(input: {
   readonly stack: boolean;
   readonly nowMs?: number;
   readonly isAttemptCode?: (code: string) => boolean;
-  /** True when all `relay_declined` observations in the summary should be excluded from traffic-down while preserving coded failures and same-4xx. */
-  readonly ignoreDeclines?: boolean;
-  /**
-   * When set (Unix ms, `lane_stack_routes.accepted_clients_updated_ms` for a restricted route), excludes
-   * `relay_declined` observations when every decline in the lookback window occurred at or before this
-   * policy-effective timestamp (pre-policy declines before `accepted_clients` took effect). Visibility
-   * Hide/Show toggles do not advance this timestamp, and fresh post-policy admitted declines still count (B2).
-   */
-  readonly ignoreDeclinesBeforeMs?: number | null;
   /** True for routes declaring non-empty `accepted_clients`: applies the 30-minute bounded lapse (B3) so unavailability cannot deadlock for 168 h. */
   readonly restricted?: boolean;
 }): RouteAvailabilityDecision {
@@ -1027,60 +848,33 @@ export function routeAvailabilityDownDetails(input: {
     stack,
     nowMs,
     isAttemptCode,
-    ignoreDeclines,
-    ignoreDeclinesBeforeMs,
     restricted = false,
   } = input;
   const history = recentVerifications !== undefined ? recentVerifications : latestVerification !== undefined ? [latestVerification] : [];
   const effectiveLatest = history[0] ?? latestVerification;
 
-  const dropDeclines =
-    ignoreDeclines === true ||
-    (ignoreDeclinesBeforeMs !== undefined &&
-      ignoreDeclinesBeforeMs !== null &&
-      summary?.latestDeclineMs !== null &&
-      summary?.latestDeclineMs !== undefined &&
-      summary.latestDeclineMs <= ignoreDeclinesBeforeMs);
-
   let trafficDecision: RouteAvailabilityDecision | null = null;
   let trafficLapsedAtMs: number | undefined;
   const restrictedView = restricted ? summary?.restrictedAfterLapse : undefined;
-  const hasNonDeclineFields = restrictedView !== undefined || summary?.nonDeclineTrafficDown !== undefined;
   const effectiveTrafficDown =
     summary === undefined
       ? false
       : restrictedView !== undefined
-        ? dropDeclines
-          ? restrictedView.nonDeclineTrafficDown
-          : restrictedView.trafficDown
-        : dropDeclines
-          ? hasNonDeclineFields
-            ? summary.nonDeclineTrafficDown === true
-            : summary.trafficDown === true && (summary.latestFailureMs !== null || (summary.latestRelay4xxMs ?? null) !== null)
-          : summary.trafficDown === true;
+        ? restrictedView.trafficDown
+        : summary.trafficDown === true;
   if (summary !== undefined && effectiveTrafficDown) {
     const problemMs =
       restrictedView !== undefined
-        ? dropDeclines
-          ? restrictedView.nonDeclineLatestProblemMs
-          : restrictedView.latestProblemMs
-        : dropDeclines
-          ? hasNonDeclineFields
-            ? (summary.nonDeclineLatestProblemMs ?? summary.latestFailureMs ?? summary.latestRelay4xxMs ?? null)
-            : (maxOpt(summary.latestFailureMs, summary.latestRelay4xxMs ?? null) ?? summary.latestProblemMs)
-          : (summary.latestProblemMs ?? summary.latestFailureMs ?? summary.latestDeclineMs ?? summary.latestRelay4xxMs ?? null);
+        ? restrictedView.latestProblemMs
+        : (summary.latestProblemMs ?? summary.latestFailureMs ?? summary.latestRelay4xxMs ?? null);
     const firstProblemMs =
       restrictedView !== undefined
-        ? (dropDeclines ? restrictedView.nonDeclineFirstProblemMs : restrictedView.firstProblemMs) ?? problemMs ?? nowMs ?? null
-        : dropDeclines && hasNonDeclineFields
-          ? (summary.nonDeclineFirstProblemMs ?? problemMs ?? nowMs ?? null)
-          : (summary.firstProblemMs ?? problemMs ?? nowMs ?? null);
+        ? restrictedView.firstProblemMs ?? problemMs ?? nowMs ?? null
+        : (summary.firstProblemMs ?? problemMs ?? nowMs ?? null);
     const trippedAtMs =
       restrictedView !== undefined
-        ? (dropDeclines ? restrictedView.nonDeclineTrippedAtMs : restrictedView.trippedAtMs) ?? problemMs ?? nowMs ?? null
-        : dropDeclines && hasNonDeclineFields
-          ? (summary.nonDeclineTrippedAtMs ?? problemMs ?? nowMs ?? null)
-          : (summary.trippedAtMs ?? problemMs ?? nowMs ?? null);
+        ? restrictedView.trippedAtMs ?? problemMs ?? nowMs ?? null
+        : (summary.trippedAtMs ?? problemMs ?? nowMs ?? null);
     const latestProblemSec = problemMs === null ? null : Math.floor(problemMs / 1000);
     const version = effectiveLatest?.evaluator_version ?? "";
     // Only a genuine fresh passing probe recovers a traffic-down route: synthetic carried/held passes
@@ -1206,7 +1000,7 @@ export function nextRestrictedRouteLapses(
           lapsedAtMs,
           hourMs,
           baselineCodedFailures: snap?.codedFailures ?? 0,
-          baselineDeclines: snap?.declines ?? 0,
+          baselineDeclines: 0,
           baselineRelay4xx,
           postLapseFirstFailureMs: null,
           postLapseFirstDeclineMs: null,
@@ -1219,7 +1013,6 @@ export function nextRestrictedRouteLapses(
     if (prev !== undefined) {
       const snap = summary?.lapseHourSnapshots?.[String(prev.hourMs)];
       let postLapseFirstFailureMs = prev.postLapseFirstFailureMs;
-      let postLapseFirstDeclineMs = prev.postLapseFirstDeclineMs;
       let postLapseFirstRelay4xxMs = prev.postLapseFirstRelay4xxMs;
       if (snap !== undefined) {
         if (
@@ -1229,14 +1022,6 @@ export function nextRestrictedRouteLapses(
           snap.lastFailureMs >= prev.lapsedAtMs
         ) {
           postLapseFirstFailureMs = snap.lastFailureMs;
-        }
-        if (
-          postLapseFirstDeclineMs === null &&
-          snap.declines > prev.baselineDeclines &&
-          snap.lastDeclineMs !== null &&
-          snap.lastDeclineMs >= prev.lapsedAtMs
-        ) {
-          postLapseFirstDeclineMs = snap.lastDeclineMs;
         }
         let clonedRelay4xx: Record<string, number> | null = null;
         for (const [status, r4] of Object.entries(snap.relay4xx)) {
@@ -1253,8 +1038,9 @@ export function nextRestrictedRouteLapses(
       }
       next.set(key, {
         ...prev,
+        baselineDeclines: 0,
         postLapseFirstFailureMs,
-        postLapseFirstDeclineMs,
+        postLapseFirstDeclineMs: null,
         postLapseFirstRelay4xxMs,
       });
     }
@@ -1270,8 +1056,6 @@ export function isRouteAvailabilityDown(input: {
   readonly stack: boolean;
   readonly nowMs?: number;
   readonly isAttemptCode?: (code: string) => boolean;
-  readonly ignoreDeclines?: boolean;
-  readonly ignoreDeclinesBeforeMs?: number | null;
   readonly restricted?: boolean;
 }): boolean {
   return routeAvailabilityDownDetails(input).down;

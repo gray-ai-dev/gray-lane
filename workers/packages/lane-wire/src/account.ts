@@ -127,6 +127,7 @@ const admitRefusalSchema = z.union([
   z.object({ ok: z.literal(false), code: z.literal("insufficient"), available: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("key_limit"), remaining: uintSchema, reset_at_ms: uintSchema.nullable() }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("key_rate_limit"), limit: uintSchema, retry_after_ms: uintSchema }).strict(),
+  z.object({ ok: z.literal(false), code: z.literal("free_disconnect_throttled"), retry_after_ms: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["revoked", "unknown_key"]) }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("frozen"), reason: message, debt: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["duplicate", "conflict"]), message }).strict(),
@@ -161,6 +162,7 @@ export type CountInputDto = z.infer<typeof countInputSchema>;
 export const countResultSchema = z.union([
   z.object({ ok: z.literal(true), counted: z.boolean(), shard_count: uintSchema, version: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("key_rate_limit"), limit: uintSchema, retry_after_ms: uintSchema }).strict(),
+  z.object({ ok: z.literal(false), code: z.literal("free_disconnect_throttled"), retry_after_ms: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("moved"), shard_count: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["revoked", "unknown_key"]) }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["unavailable", "bad_request"]), message }).strict(),
@@ -361,6 +363,8 @@ export function countResultOf(dto: CountResultDto): CountResult {
   switch (dto.code) {
     case "key_rate_limit":
       return { ok: false, code: "key_rate_limit", limit: asNumber(dto.limit, "limit"), retryAfterMs: asNumber(dto.retry_after_ms, "retry_after_ms") };
+    case "free_disconnect_throttled":
+      return { ok: false, code: "free_disconnect_throttled", retryAfterMs: asNumber(dto.retry_after_ms, "retry_after_ms") };
     case "moved":
       return { ok: false, code: "moved", shardCount: asNumber(dto.shard_count, "shard_count") };
     case "revoked":
@@ -377,6 +381,8 @@ export function countResultDtoOf(result: CountResult): CountResultDto {
   switch (result.code) {
     case "key_rate_limit":
       return { ok: false, code: "key_rate_limit", limit: asBigint(result.limit, "limit"), retry_after_ms: asBigint(result.retryAfterMs, "retryAfterMs") };
+    case "free_disconnect_throttled":
+      return { ok: false, code: "free_disconnect_throttled", retry_after_ms: asBigint(result.retryAfterMs, "retryAfterMs") };
     case "moved":
       return { ok: false, code: "moved", shard_count: asBigint(result.shardCount, "shardCount") };
     case "revoked":
@@ -401,6 +407,8 @@ export function admitResultOf(dto: AdmitResultDto): AdmitResult {
       return { ok: false, code: "key_limit", remaining: asNumber(dto.remaining, "remaining"), resetAtMs: dto.reset_at_ms === null ? null : asNumber(dto.reset_at_ms, "reset_at_ms") };
     case "key_rate_limit":
       return { ok: false, code: "key_rate_limit", limit: asNumber(dto.limit, "limit"), retryAfterMs: asNumber(dto.retry_after_ms, "retry_after_ms") };
+    case "free_disconnect_throttled":
+      return { ok: false, code: "free_disconnect_throttled", retryAfterMs: asNumber(dto.retry_after_ms, "retry_after_ms") };
     case "revoked":
     case "unknown_key":
       return { ok: false, code: dto.code };
@@ -435,6 +443,8 @@ export function admitResultDtoOf(result: AdmitResult): AdmitResultDto {
       return { ok: false, code: "key_limit", remaining: asBigint(refusal.remaining, "remaining"), reset_at_ms: refusal.resetAtMs === null ? null : asBigint(refusal.resetAtMs, "resetAtMs") };
     case "key_rate_limit":
       return { ok: false, code: "key_rate_limit", limit: asBigint(refusal.limit, "limit"), retry_after_ms: asBigint(refusal.retryAfterMs, "retryAfterMs") };
+    case "free_disconnect_throttled":
+      return { ok: false, code: "free_disconnect_throttled", retry_after_ms: asBigint(refusal.retryAfterMs, "retryAfterMs") };
     case "revoked":
     case "unknown_key":
       return { ok: false, code: refusal.code };

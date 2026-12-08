@@ -337,6 +337,7 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
   // left (relay.ts `drainMs`), so a client that left first sets the start.
   const deadline = Math.min(finishedAt, run.presence.at ?? finishedAt) + AFTER_CLIENT_LEFT_MS - run.deps.cfg.contentTailReserveMs;
   const requestComplete = run.facts.requestComplete;
+  const withheld = run.settlement.withheld;
   run.log.emitted = (async () => {
     // The response's headers are the details' too: they are known once `serve` handed the response over.
     await run.responded;
@@ -345,11 +346,18 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
     // once finds it, where after the record's sends (two bridge calls, LANE_BRIDGE_CALL_MS each) it was 404 for
     // seconds (staging 2026-11-18, lane release V).
     const receipt = laneReceipt(run);
-    // A withheld answer's record says how its hold's resolution ended (`withhold`), when that ends before the content's
-    // deadline (at most two settle budgets after the answer); past it the record says unsettled.
+    // A withheld or async early-disconnect settlement's record says how its hold ended when that finishes before the
+    // content's deadline; past it the record emits with its full `contentTailReserveMs` headroom intact.
     let ended = record;
     let endedSafe = safe;
-    if (run.settlement.withheld !== null && (await settledBy(run.settlement.withheld, deadline, run.deps.clock, run.deps.waitTimers ?? run.deps.timers ?? platformTimers))) {
+    const resolvedWithheld = withheld !== null && (await settledBy(withheld, deadline, run.deps.clock, run.deps.waitTimers ?? run.deps.timers ?? platformTimers));
+    if (resolvedWithheld) {
+      // T6: write `client_left_partial` ONLY when actually charged (`billing === "charged"`); released $0 or
+      // unresolved `finalizeInDoubt` stays `client_left_unread` so request-log checks never see an uncharged `client_left_partial`.
+      const partialCode =
+        record.errorCode === "client_left_unread" && run.settlement.billing === "charged"
+          ? { errorCode: "client_left_partial" as const }
+          : {};
       const billing =
         run.settlement.billing === "charged"
           ? {
@@ -359,8 +367,23 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
               chargedInputMicrousd: run.settlement.chargedSides?.input ?? null,
               chargedOutputMicrousd: run.settlement.chargedSides?.output ?? null,
               chargeSeq: run.settlement.chargeSeq,
+              usage: run.settlement.usage,
+              reasoningTokens: run.facts.reasoningTokens,
+              attempts: [...run.log.attempts],
+              ...partialCode,
             }
-          : { billing: run.settlement.billing, releaseReason: run.settlement.releaseReason };
+          : {
+              billing: run.settlement.billing,
+              releaseReason: run.settlement.releaseReason,
+              attempts: [...run.log.attempts],
+            };
+      ended = { ...record, ...billing };
+      endedSafe = { ...safe, ...billing };
+    } else if (withheld !== null && record.errorCode === "client_left_unread" && run.settlement.finalizeInDoubt) {
+      const billing = {
+        billing: run.settlement.billing,
+        releaseReason: run.settlement.releaseReason,
+      };
       ended = { ...record, ...billing };
       endedSafe = { ...safe, ...billing };
     }

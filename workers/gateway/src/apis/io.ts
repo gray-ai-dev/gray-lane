@@ -3,6 +3,7 @@
  * endpoint shards, the projection's columns, the deadline, the video job store, an error rendered for the client, and
  * the small parts of the record a failure or a wait leaves.
  */
+import type { FreeDisconnectClass } from "@gray/account";
 import { ApiError, shapeOf, type Next } from "@gray/errors";
 import { responseHash } from "../lane/hooks.ts";
 import { type VideoJobIo, videoJobIo } from "../lane/video-jobs.ts";
@@ -82,11 +83,19 @@ export function told(run: ApiRunCore, error: ApiError): ApiError {
   return told.withMeta("idempotency_key", "spent").note("This Idempotency-Key is spent; send the request again with a new one.").noRetry();
 }
 
-export function leftDetail(run: ApiRunCore, attempt: Attempt | null, received: number): Record<string, string | number | boolean | null> {
+export function leftDetail(
+  run: ApiRunCore,
+  attempt: Attempt | null,
+  received: number,
+  delivered = 0,
+  freeDisconnectClass?: FreeDisconnectClass,
+): Record<string, string | number | boolean | null> {
   const at = run.presence.at ?? run.deps.clock();
   return {
     ms_read: attempt === null ? 0 : at - attempt.startedAt,
     bytes_received: received,
+    bytes_delivered: delivered,
+    ...(freeDisconnectClass === undefined ? {} : { free_disconnect_class: freeDisconnectClass }),
     endpoint: attempt?.candidate.record.endpointId ?? null,
     provider: attempt?.candidate.record.operator ?? null,
     attempt: attempt?.index ?? null,

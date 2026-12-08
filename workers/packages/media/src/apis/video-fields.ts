@@ -1,5 +1,5 @@
 /**
- * Pure functional-core validator for `POST /v1/videos` entry-mode fields (Video Protocol v2.4).
+ * Pure functional-core validator for `POST /v1/videos` entry-mode fields (Video Protocol v2.5).
  *
  * One declarative family table (`VIDEO_FIELD_FAMILIES`), one key normalizer
  * (`normalizeVideoFieldKey`), one billing-alias/conflict checker, one pricing-modifier extractor,
@@ -9,6 +9,7 @@
 import { rustTrim } from "@gray/protocol";
 import { type Json, type JsonObject, isObject, parseStrict } from "@gray/json";
 import { invalid } from "./common.ts";
+import { sniffSmuggledMedia } from "./media-duration.ts";
 
 /** Max nesting depth scanned for external URIs in request metadata and extension fields. */
 export const MAX_URL_SCAN_DEPTH = 64;
@@ -163,32 +164,73 @@ function billingAliasRefusal(rawName: string, family: "duration_alias" | "count_
  * ASCII tabs/newlines (WHATWG URL normalization), and mapping `\` to `/`: blocks `//host`,
  * `\\host`, any `<scheme>://` URI, and scheme-without-`//` forms of fetchable/executable schemes
  * (`http:`, `https:`, `ftp:`, `ws:`, `wss:`, `file:`, `data:`, `javascript:`, `blob:`), while
- * allowing safe inline `data:image/(png|jpeg|webp);base64,...` data URIs and benign colon metadata
- * such as `"env:prod"` or `"user:alice"`.
+ * allowing safe inline base64 data URIs for supported image, video, and audio reference types and
+ * benign colon metadata such as `"env:prod"` or `"user:alice"`.
  */
 const LEADING_CONTROLS_AND_WS = /^[\x00-\x20]+/;
 const SAFE_INLINE_IMAGE_DATA_URI = /^data:image\/(?:png|jpeg|webp);base64,/i;
+const SAFE_INLINE_VIDEO_DATA_URI = /^data:video\/(?:mp4|quicktime|webm);base64,/i;
+const SAFE_INLINE_AUDIO_DATA_URI = /^data:audio\/(?:mpeg|mp3|wav|x-wav|wave|mp4|x-m4a|m4a|ogg|flac|x-flac);base64,/i;
 const FORBIDDEN_EXTERNAL_URI = /^(?:\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:https?|ftp|wss?|file|data|javascript|blob):[^\x00-\x20])/i;
 
 export function isForbiddenExternalUri(value: unknown): boolean {
   if (typeof value !== "string") return false;
   const normalized = value.replace(LEADING_CONTROLS_AND_WS, "").replace(/[\t\n\r]+/g, "").replace(/\\/g, "/");
-  if (SAFE_INLINE_IMAGE_DATA_URI.test(normalized)) return false;
+  if (SAFE_INLINE_IMAGE_DATA_URI.test(normalized) || SAFE_INLINE_VIDEO_DATA_URI.test(normalized) || SAFE_INLINE_AUDIO_DATA_URI.test(normalized)) return false;
   return FORBIDDEN_EXTERNAL_URI.test(normalized);
+}
+
+/**
+ * Returns true if a string in an unrecognized extension field or `metadata` carries inline media
+ * (either a `data:image|video|audio/...;base64,...` URI or a bare base64 string whose decoded header
+ * sniffs as image, video, or audio). Prevents callers from smuggling reference media outside the
+ * canonical reference fields to bypass modality classification or composite input-media billing.
+ */
+export function isSmuggledInlineMedia(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const normalized = value.replace(LEADING_CONTROLS_AND_WS, "").replace(/[\t\n\r]+/g, "").replace(/\\/g, "/");
+  if (SAFE_INLINE_IMAGE_DATA_URI.test(normalized) || SAFE_INLINE_VIDEO_DATA_URI.test(normalized) || SAFE_INLINE_AUDIO_DATA_URI.test(normalized)) {
+    return true;
+  }
+  const trimmed = rustTrim(value);
+  // Smallest supported sniffable media header is 3-12 bytes (16+ base64 chars); decode at most the first 64 chars (48 bytes) in O(1).
+  if (trimmed.length < 16) return false;
+  const body = trimmed.replace(/=+$/, "");
+  const pad = trimmed.length - body.length;
+  if (pad > 2 || (pad > 0 && trimmed.length % 4 !== 0) || body.length % 4 === 1) return false;
+  if (!/^[A-Za-z0-9+/_-]+$/.test(body)) return false;
+  const prefixLen = Math.min(body.length, 64) & ~3;
+  if (prefixLen < 4) return false;
+  try {
+    const binary = atob(body.slice(0, prefixLen).replaceAll("-", "+").replaceAll("_", "/"));
+    const head = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    return sniffSmuggledMedia(head);
+  } catch {
+    return false;
+  }
 }
 
 function externalUriRefusal(param: string) {
   return invalid("unsupported_input_reference")
     .withParam(param)
-    .withMessage("Gray does not forward external URLs in video requests. Upload reference images inline with `multipart/form-data` instead.");
+    .withMessage("Gray does not forward external URLs in video requests. Upload reference images, video, or audio inline with `multipart/form-data` instead.");
 }
 
-/** Recursively verifies that no string inside a JSON value is a forbidden external URI. */
+function smuggledMediaRefusal(param: string) {
+  return invalid("unsupported_input_reference")
+    .withParam(param)
+    .withMessage(
+      "Reference images, video, and audio must be sent in the standard reference media fields (`input_reference`, `first_frame`, `last_frame`, `reference_images`, `input_video`, `reference_videos`, `input_audio`, `reference_audio`), not in extension fields or `metadata`.",
+    );
+}
+
+/** Recursively verifies that no string inside a JSON value is a forbidden external URI or smuggled inline media payload. */
 export function assertNoForbiddenUris(value: Json | undefined, param: string, depth = 0): void {
   if (value === undefined || value === null) return;
   if (depth > MAX_URL_SCAN_DEPTH) throw invalid("invalid_request_field").withParam(param);
   if (typeof value === "string") {
     if (isForbiddenExternalUri(value)) throw externalUriRefusal(param);
+    if (isSmuggledInlineMedia(value)) throw smuggledMediaRefusal(param);
     return;
   }
   if (Array.isArray(value)) {
@@ -201,12 +243,13 @@ export function assertNoForbiddenUris(value: Json | undefined, param: string, de
 }
 
 /**
- * Validates one field value (JSON value or multipart text field) against external URI isolation.
+ * Validates one field value (JSON value or multipart text field) against external URI isolation and media smuggling.
  * In multipart mode, JSON-encoded object/array strings are also parsed and scanned recursively.
  */
 export function validateVideoFieldValue(value: Json | string | undefined, param: string, fromForm: boolean): void {
   if (fromForm && typeof value === "string") {
     if (isForbiddenExternalUri(value)) throw externalUriRefusal(param);
+    if (isSmuggledInlineMedia(value)) throw smuggledMediaRefusal(param);
     const trimmed = rustTrim(value);
     if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
       let parsed: Json;

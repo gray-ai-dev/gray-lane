@@ -41,6 +41,11 @@ export type HostedToolCounts = Readonly<Partial<Record<EvidenceHostedTool, bigin
 export type HostedToolPrices = Readonly<Partial<Record<EvidenceHostedTool, bigint>>>;
 /** Effective per-tool `max_uses` limits from the client request (`null` = unbounded default 20). */
 export type HostedToolMaxUses = Readonly<Partial<Record<EvidenceHostedTool, bigint | null>>>;
+/** Composite input-media billing units on `open_ai_videos` (Video Protocol v2.5). */
+export const EVIDENCE_INPUT_MEDIA_KINDS = ["input_images", "input_video_seconds", "input_audio_seconds"] as const;
+export type EvidenceInputMediaKind = (typeof EVIDENCE_INPUT_MEDIA_KINDS)[number];
+export type InputMediaCounts = Readonly<Partial<Record<EvidenceInputMediaKind, bigint>>>;
+export type InputMediaPrices = Readonly<Partial<Record<EvidenceInputMediaKind, bigint>>>;
 
 /** Why the ledger refuses: its Error::Transition, Error::Amount or Error::Conflict. */
 export type RefusalKind = "transition" | "amount" | "conflict";
@@ -70,6 +75,8 @@ export interface UsageCounters {
   readonly units: bigint;
   /** Per-call billable hosted tool invocations; absent when none occurred. */
   readonly tool_calls?: HostedToolCounts;
+  /** Composite input-media units billed on `open_ai_videos`; absent when none occurred. */
+  readonly input_media?: InputMediaCounts;
 }
 
 /** The counters after the two required ones, in declaration order (all `#[serde(default, skip_serializing_if = "is_zero")]`). */
@@ -147,6 +154,8 @@ export interface SupplierQuote {
   readonly media: MediaRates;
   /** Per-call supplier prices for billable hosted tools (micro-USD per call); absent when unset. */
   readonly tool_prices?: HostedToolPrices;
+  /** Per-unit supplier prices for video input media (micro-USD per image or input second); absent when unset. */
+  readonly input_media_prices?: InputMediaPrices;
 }
 
 export interface FinalizationEvidence {
@@ -175,6 +184,8 @@ export interface FinalizationEvidence {
   readonly customer_tool_prices?: HostedToolPrices;
   /** Effective per-tool `max_uses` limits (`null` = unbounded default 20); absent when unset. */
   readonly tool_call_max_uses?: HostedToolMaxUses;
+  /** Per-unit customer prices for video input media (micro-USD per image or input second); absent when unset. */
+  readonly customer_input_media_prices?: InputMediaPrices;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -216,6 +227,18 @@ function readToolMap(o: JsonObject, key: string): HostedToolCounts | undefined {
   for (const k of Object.keys(m)) {
     if (!(EVIDENCE_HOSTED_TOOLS as readonly string[]).includes(k)) bad(`unknown field ${k} in ${key}`);
     out[k as EvidenceHostedTool] = u64(m[k]!, `${key}.${k}`);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function readInputMediaMap(o: JsonObject, key: string): InputMediaCounts | undefined {
+  const v = get(o, key);
+  if (v === undefined || v === null) return undefined;
+  const m = struct(v, key);
+  const out: Partial<Record<EvidenceInputMediaKind, bigint>> = {};
+  for (const k of Object.keys(m)) {
+    if (!(EVIDENCE_INPUT_MEDIA_KINDS as readonly string[]).includes(k)) bad(`unknown field ${k} in ${key}`);
+    out[k as EvidenceInputMediaKind] = u64(m[k]!, `${key}.${k}`);
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -263,6 +286,8 @@ function readUsage(v: Json): UsageCounters {
   }
   const toolCalls = readToolMap(o, "tool_calls");
   if (toolCalls !== undefined) out.tool_calls = toolCalls;
+  const inputMedia = readInputMediaMap(o, "input_media");
+  if (inputMedia !== undefined) out.input_media = inputMedia;
   return out as unknown as UsageCounters;
 }
 
@@ -280,6 +305,7 @@ function readMedia(o: JsonObject, key: string): MediaRates {
 function readQuote(v: Json): SupplierQuote {
   const o = struct(v, "quote");
   const toolPrices = readToolMap(o, "tool_prices");
+  const inputMediaPrices = readInputMediaMap(o, "input_media_prices");
   return {
     offer_id: str(required(o, "offer_id"), "offer_id"),
     offer_version: u64(required(o, "offer_version"), "offer_version"),
@@ -294,6 +320,7 @@ function readQuote(v: Json): SupplierQuote {
     cache_write_1h_microusd_per_million: option(o, "cache_write_1h_microusd_per_million", u64),
     media: readMedia(o, "media"),
     ...(toolPrices === undefined ? {} : { tool_prices: toolPrices }),
+    ...(inputMediaPrices === undefined ? {} : { input_media_prices: inputMediaPrices }),
   };
 }
 
@@ -309,6 +336,7 @@ export function parseEvidence(text: string): FinalizationEvidence | null {
     const longContext = readOptionalBool(o, "long_context");
     const customerToolPrices = readToolMap(o, "customer_tool_prices");
     const toolCallMaxUses = readToolMaxUses(o, "tool_call_max_uses");
+    const customerInputMediaPrices = readInputMediaMap(o, "customer_input_media_prices");
     return {
       model: str(required(o, "model"), "model"),
       protocol: str(required(o, "protocol"), "protocol"),
@@ -334,6 +362,7 @@ export function parseEvidence(text: string): FinalizationEvidence | null {
       ...(longContext ? { long_context: true } : {}),
       ...(customerToolPrices === undefined ? {} : { customer_tool_prices: customerToolPrices }),
       ...(toolCallMaxUses === undefined ? {} : { tool_call_max_uses: toolCallMaxUses }),
+      ...(customerInputMediaPrices === undefined ? {} : { customer_input_media_prices: customerInputMediaPrices }),
     };
   } catch (err) {
     if (err instanceof NotEvidence || err instanceof JsonError) return null;
@@ -377,12 +406,24 @@ function toolMaxUsesJson(m: HostedToolMaxUses | undefined): string | undefined {
   return members.length === 0 ? undefined : structJson(members);
 }
 
+function inputMediaMapJson(m: InputMediaCounts | InputMediaPrices | undefined, skipZero: boolean): string | undefined {
+  if (m === undefined) return undefined;
+  const members: (readonly [string, string | undefined])[] = [];
+  for (const k of EVIDENCE_INPUT_MEDIA_KINDS) {
+    const v = m[k];
+    if (v === undefined || (skipZero && v === 0n)) continue;
+    members.push([k, toJsonString(v)]);
+  }
+  return members.length === 0 ? undefined : structJson(members);
+}
+
 function usageJson(u: UsageCounters): string {
   return structJson([
     ["input_tokens", toJsonString(u.input_tokens)],
     ["output_tokens", toJsonString(u.output_tokens)],
     ...OPTIONAL_COUNTERS.map((k) => [k, u[k] === 0n ? undefined : toJsonString(u[k])] as const),
     ["tool_calls", toolMapJson(u.tool_calls, true)],
+    ["input_media", inputMediaMapJson(u.input_media, true)],
   ]);
 }
 
@@ -405,6 +446,7 @@ function quoteJson(q: SupplierQuote): string {
     ["cache_write_1h_microusd_per_million", opt(q.cache_write_1h_microusd_per_million)],
     ["media", mediaJson(q.media)],
     ["tool_prices", toolMapJson(q.tool_prices, false)],
+    ["input_media_prices", inputMediaMapJson(q.input_media_prices, false)],
   ]);
 }
 
@@ -432,6 +474,7 @@ export function storedEvidence(e: FinalizationEvidence): string {
     ["long_context", e.long_context === true ? "true" : undefined],
     ["customer_tool_prices", toolMapJson(e.customer_tool_prices, false)],
     ["tool_call_max_uses", toolMaxUsesJson(e.tool_call_max_uses)],
+    ["customer_input_media_prices", inputMediaMapJson(e.customer_input_media_prices, false)],
   ]);
 }
 
@@ -528,7 +571,24 @@ function toolChargeOrThrow(calls: HostedToolCounts | undefined, prices: HostedTo
   return total;
 }
 
-function usageCostOrThrow(u: UsageCounters, r: TokenRates, toolPrices?: HostedToolPrices): bigint {
+function inputMediaChargeOrThrow(counts: InputMediaCounts | undefined, prices: InputMediaPrices | undefined): bigint {
+  if (counts === undefined) return 0n;
+  let total = 0n;
+  for (const k of EVIDENCE_INPUT_MEDIA_KINDS) {
+    const count = counts[k];
+    if (count === undefined || count === 0n) continue;
+    if (count > I64_MAX) refuse("amount");
+    const rate = prices?.[k];
+    if (rate === undefined) return refuse("transition");
+    const charge = count * rate;
+    if (charge > I64_MAX) refuse("amount");
+    total += charge;
+    if (total > I64_MAX) refuse("amount");
+  }
+  return total;
+}
+
+function usageCostOrThrow(u: UsageCounters, r: TokenRates, toolPrices?: HostedToolPrices, inputMediaPrices?: InputMediaPrices): bigint {
   const uncached = sub(sub(u.input_tokens, u.cache_read_input_tokens), u.cache_write_input_tokens);
   const textInput = sub(sub(uncached, u.image_input_tokens), u.audio_input_tokens);
   const textOutput = sub(sub(u.output_tokens, u.image_output_tokens), u.audio_output_tokens);
@@ -549,14 +609,15 @@ function usageCostOrThrow(u: UsageCounters, r: TokenRates, toolPrices?: HostedTo
   // price_tokens (crates/gray-ledger/src/lib.rs): ceil(units x rate / 1e6), within i64.
   const units = whole(u.units * r.unit);
   const tools = toolChargeOrThrow(u.tool_calls, toolPrices);
-  const sum = whole(input) + whole(output) + units + tools;
+  const inputMedia = inputMediaChargeOrThrow(u.input_media, inputMediaPrices);
+  const sum = whole(input) + whole(output) + units + tools + inputMedia;
   return sum > I64_MAX ? refuse("amount") : sum;
 }
 
 /** `usage_cost`: the charge in micro-USD, or "amount" where the ledger refuses it. */
-export function usageCost(u: UsageCounters, r: TokenRates, toolPrices?: HostedToolPrices): bigint | "amount" {
+export function usageCost(u: UsageCounters, r: TokenRates, toolPrices?: HostedToolPrices, inputMediaPrices?: InputMediaPrices): bigint | "amount" {
   try {
-    return usageCostOrThrow(u, r, toolPrices);
+    return usageCostOrThrow(u, r, toolPrices, inputMediaPrices);
   } catch (err) {
     if (err instanceof Refusal) return "amount";
     throw err;
@@ -603,6 +664,7 @@ const SAFE_NESTED: readonly (readonly [string, readonly string[]])[] = [
   ["cache_creation", ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]],
   ["server_tool_use", ["web_search_requests", "web_fetch_requests", "code_execution_requests"]],
   ["hosted_tool_calls", ["web_search", "google_search", "code_execution", "file_search"]],
+  ["input_media", ["input_images", "input_video_seconds", "input_audio_seconds"]],
 ];
 const SAFE_MODALITY_LISTS = ["promptTokensDetails", "candidatesTokensDetails", "cacheTokensDetails", "toolUsePromptTokensDetails"];
 const MAX_USAGE_ITERATIONS = 32;
@@ -965,8 +1027,19 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint): bigint | null
       if (!validCount) refuse("transition");
     }
   }
+  if (e.usage.input_media !== undefined) {
+    if (e.protocol !== "open_ai_videos") refuse("transition");
+    const rawInputMedia = get(raw, "input_media");
+    for (const k of EVIDENCE_INPUT_MEDIA_KINDS) {
+      const count = e.usage.input_media[k];
+      if (count === undefined || count === 0n) continue;
+      if (count > I64_MAX) refuse("amount");
+      const rawCount = asU64(get(rawInputMedia, k));
+      if (rawCount !== count) refuse("transition");
+    }
+  }
   for (const k of COUNTERS) if (e.usage[k] > I64_MAX) refuse("amount");
-  if (amount < 0n || usageCostOrThrow(e.usage, customerRates(e), e.customer_tool_prices) !== amount) refuse("amount");
+  if (amount < 0n || usageCostOrThrow(e.usage, customerRates(e), e.customer_tool_prices, e.customer_input_media_prices) !== amount) refuse("amount");
   if (e.platform_fee_bps !== null) {
     if (e.quote === null) refuse("conflict");
     const q = quoteRates(e.quote!);
@@ -977,6 +1050,14 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint): bigint | null
     for (const k of EVIDENCE_HOSTED_TOOLS) {
       const qp = qt[k];
       const cp = ct[k];
+      if ((qp === undefined) !== (cp === undefined)) refuse("conflict");
+      if (qp !== undefined && customerRate(qp, e.platform_fee_bps) !== cp) refuse("conflict");
+    }
+    const qm = e.quote!.input_media_prices ?? {};
+    const cm = e.customer_input_media_prices ?? {};
+    for (const k of EVIDENCE_INPUT_MEDIA_KINDS) {
+      const qp = qm[k];
+      const cp = cm[k];
       if ((qp === undefined) !== (cp === undefined)) refuse("conflict");
       if (qp !== undefined && customerRate(qp, e.platform_fee_bps) !== cp) refuse("conflict");
     }
@@ -994,7 +1075,7 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint): bigint | null
     ) {
       refuse("conflict");
     }
-    payable = usageCostOrThrow(e.usage, quoteRates(q), q.tool_prices);
+    payable = usageCostOrThrow(e.usage, quoteRates(q), q.tool_prices, q.input_media_prices);
   }
   if (payable !== null && payable > amount) refuse("amount");
   return payable;

@@ -8,7 +8,7 @@ import { storesContinuation } from "@gray/continuation";
 import { ApiError, attemptsAllowed, coldRepeatAllowed, retryAfterSeconds } from "@gray/errors";
 import { type Json, type JsonObject, isObject, toJsonString } from "@gray/json";
 import { generatedIdSeed } from "@gray/ledger-keys";
-import { type BodyLayout, type ClientBody, Overlay, type ScrubSpan, attemptOverlay, locateMembers, scrubNative } from "@gray/protocol";
+import { type BodyLayout, type ClientBody, Overlay, type ScrubSpan, attemptOverlay, countCanonicalRequestInputTokens, locateMembers, scrubNative } from "@gray/protocol";
 import type { StreamStage } from "@gray/translation";
 import { ClientStream, keepAliveFrame } from "../client.ts";
 import { Dispatcher, noAttemptError, noRouteRetryAfter } from "../dispatcher.ts";
@@ -271,6 +271,11 @@ export function answeringOf(run: DispatchRun, o: Dispatch, prepared: Prepared): 
     outputCap: o.sizing.defaultCap ? (o.sizing.writeCap ? o.sizing.outputCap : undefined) : o.sizing.outputCap,
     candidates: o.candidates,
     answerLimit: answerLimit(run, o),
+    // B3: conservative lower-bound input count from visible bytes in `CanonicalRequest` (`floor(utf8Bytes / 7)`).
+    // Tier B/C bodies (`>4 MiB`, `o.parsed.whole === false`) yield `null` (0 unreported input billed);
+    // continuations (`previous_response_id`, `conversation`, `prompt`, `item_reference`) carry no prior
+    // server-side context in `o.canonical`, so hidden prior input contributes 0 tokens.
+    countedInputTokens: o.canonical.stream && o.parsed.whole ? countCanonicalRequestInputTokens(o.canonical) : null,
   };
 }
 
@@ -308,8 +313,10 @@ export async function primedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, p
       // stream hands back stay counted until the relay's first count replaces them (relay.ts `primeStream`).
       const primed = await prime(run, answering, sent.attempt, sent.response, deadline, sent.firstBytesBy, fragments);
       if (primed.kind === "left") {
-        // The client left and the stream did not commit while the Worker could still read it.
+        // The client left and the stream did not commit while the Worker could still read it (zero committing
+        // answer content produced -> upstreamAlive = false -> release hold for $0).
         run.answer.leftUnread = true;
+        run.answer.leftBeforeFinal = true;
         sent.attempt.controller.abort("client_left_unread");
         endAttempt(run, sent.attempt, { kind: "not_counted", reason: "client_left" }, true, "client_left_unread");
         return { kind: "stopped", stop: "client_left" };

@@ -177,7 +177,7 @@ export class PeerLink implements PeerChannel {
     if (!synced) return this.#error(503, "peer_link_unavailable", "The entry cannot take sessions right now; try again shortly.");
     const pin = this.#deps.pinOf(read.claims.relay, read.claims.keyset);
     const hasValidPin = pin !== null && this.#deps.clock() < pin.notAfterMs;
-    if (!hasValidPin && read.bridgeSignature !== null && this.#deps.refreshBridgeKeys !== undefined) {
+    if (!hasValidPin && this.#deps.refreshBridgeKeys !== undefined) {
       await this.#deps.refreshBridgeKeys();
     }
     const verdict = await this.sessions.admit(read.claims, read.signature, read.bridgeSignature);
@@ -430,6 +430,7 @@ const ATTACH_MESSAGES: Readonly<Record<AttachRefusal, string>> = {
   peer_relay_unknown: "No relay by that name is routed here.",
   peer_keyset_refused: "This boot's attestation was refused recently; it is not accepted for a few minutes.",
   peer_attach_forged: "The attach is not signed by this boot's receipt key, is too old, or names another entry.",
+  peer_attach_bridge_required: "Unpinned attaches for this relay require a bridge co-signature (x-gray-peer-attach-bridge).",
   peer_attach_busy: "Too many sessions are attached for this relay; try again later.",
 };
 

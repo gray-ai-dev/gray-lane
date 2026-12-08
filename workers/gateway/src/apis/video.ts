@@ -5,8 +5,8 @@
 import { ApiError } from "@gray/errors";
 import { get } from "@gray/json";
 import { isVideoProviderId, readVideoObject } from "@gray/lane";
-import { videoJobClosed, type LaneVideoJob, type LaneVideoJobCreate } from "@gray/lane-wire";
-import { customerRates, storedEvidence, usageCost } from "@gray/ledger-keys";
+import { videoJobClosed, type LaneVideoInputMediaCounts, type LaneVideoJob, type LaneVideoJobCreate } from "@gray/lane-wire";
+import { customerRates, EVIDENCE_INPUT_MEDIA_KINDS, storedEvidence, usageCost } from "@gray/ledger-keys";
 import { type ApiRequest, DEFAULT_RESERVED_SECONDS, VIDEO_CREATE_RESPONSE_BYTES, videoJobId } from "@gray/media";
 import { ZERO_COUNTERS } from "@gray/protocol";
 import { workspaceHome } from "../account.ts";
@@ -18,7 +18,8 @@ import { countLiveKeyRate } from "../key-rate.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import { laneSafeLog, responseHash } from "../lane/hooks.ts";
 import { type VideoJobIo, advanceVideoJob, pollVideoJob, readWhole, videoJobRoute, videoJobVisible } from "../lane/video-jobs.ts";
-import type { GatewaySnapshot, KeyRecord } from "../snapshot.ts";
+import { inputMediaPricesOf, videoInputMediaHoldBounds } from "../money.ts";
+import { isVideoOfferRoutable, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
 import {
   VIDEO_GET_ATTEMPT_MS,
   VIDEO_GET_BUDGET_MS,
@@ -105,7 +106,7 @@ export async function replayEntryVideo(run: ApiRunCore, snapshot: GatewaySnapsho
   const route = videoJobRoute(snapshot, job);
   if (route === undefined) return refuse(run, new ApiError(503, "video_source_unavailable").withRetryAfter(2n), "idempotency");
   const observed = await pollVideoJob(io, route, job, undefined, run.request.headers);
-  const after = await advanceVideoJob(io, job, observed, false);
+  const after = await advanceVideoJob(io, job, observed, false, route, run.request.headers);
   if (observed.kind !== "object") {
     const unreadable = observed.kind === "unknown" && (observed.why === "unreadable" || observed.why === "other_job");
     return refuse(run, unreadable ? new ApiError(502, "invalid_upstream_response") : new ApiError(503, "video_source_unavailable").withRetryAfter(2n), "idempotency");
@@ -247,10 +248,37 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
     endAttempt(run, attempt, { kind: "supplier_failure", reason: "invalid_response" }, false, error.code, { failure: countedFailure(null, error.code) });
     return fail(run, error, error.code, attempt, 0);
   }
-  // The evidence the job settles with, priced for the seconds held (the request's, or the default it names none of).
+  // Defense-in-depth flag-disagreement guard (F2): never freeze/commit a v2.5 video offer when LANE_VIDEO_V25_WIRE is off.
+  if (!isVideoOfferRoutable(record, cfg)) {
+    console.error(JSON.stringify(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "v25_offer_wire_disabled" })));
+    endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, "billing_usage_invalid");
+    return fail(run, new ApiError(502, "billing_usage_invalid"), "video_evidence_invalid", attempt, 0);
+  }
+  // The evidence the job settles with, priced for the seconds held (the request's, or the default it names none of)
+  // plus any composite input-media surcharges declared on the serving offer.
   const seconds = api.bound.units ?? DEFAULT_RESERVED_SECONDS;
-  const evidence = await mediaEvidence({ model: api.model, protocol: run.protocol, record, priced: candidate.priced, platformFeeBps: cfg.platformFeeBps, ceiling: run.ceiling, usage: { ...ZERO_COUNTERS, units: seconds }, unit: "seconds", rawUsage: { seconds } });
-  const cost = usageCost(evidence.usage, customerRates(evidence));
+  const imPrices = inputMediaPricesOf(record.quote, cfg.platformFeeBps);
+  if (imPrices === undefined) {
+    console.error(JSON.stringify(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "invalid input_unit_prices on offer" })));
+    endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, "billing_usage_invalid");
+    return fail(run, new ApiError(502, "billing_usage_invalid"), "video_evidence_invalid", attempt, 0);
+  }
+  const heldInputMedia = api.videoPricing === undefined || imPrices === null ? undefined : videoInputMediaHoldBounds(api.videoPricing.inputMedia, imPrices.customer);
+  const frozenUsage = { ...ZERO_COUNTERS, units: seconds, ...(heldInputMedia === undefined ? {} : { input_media: heldInputMedia }) };
+  const frozenRawUsage = { seconds, ...(heldInputMedia === undefined ? {} : { input_media: heldInputMedia }) };
+  const evidence = await mediaEvidence({
+    model: api.model,
+    protocol: run.protocol,
+    record,
+    priced: candidate.priced,
+    platformFeeBps: cfg.platformFeeBps,
+    ceiling: run.ceiling,
+    usage: frozenUsage,
+    unit: "seconds",
+    rawUsage: frozenRawUsage,
+    ...(imPrices === null ? {} : { supplierInputMediaPrices: imPrices.supplier, customerInputMediaPrices: imPrices.customer }),
+  });
+  const cost = usageCost(evidence.usage, customerRates(evidence), undefined, evidence.customer_input_media_prices);
   const verdict = cost === "amount" || cost > run.ceiling ? { ok: false as const, why: "the held seconds cannot be priced within the request's ceiling" } : judgeEvidence(evidence, cost);
   if (!verdict.ok) {
     console.error(JSON.stringify(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: verdict.why })));
@@ -259,6 +287,17 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   }
   const workspace = run.key!.workspaceId;
   const size = api.body.kind === "json" ? get(api.body.value, "size") : undefined;
+  const secondsRequested = api.videoPricing?.secondsRequested != null ? Number(api.videoPricing.secondsRequested) : null;
+  let inputMediaHeld: LaneVideoInputMediaCounts | undefined;
+  if (heldInputMedia !== undefined) {
+    const counts: Record<string, number> = {};
+    for (const kind of EVIDENCE_INPUT_MEDIA_KINDS) {
+      const v = heldInputMedia[kind];
+      if (v !== undefined && v > 0n) counts[kind] = Number(v);
+    }
+    if (Object.keys(counts).length > 0) inputMediaHeld = counts as LaneVideoInputMediaCounts;
+  }
+  const emitV25Wire = cfg.laneVideoV25Wire === "on";
   const createdAt = clock();
   const create: LaneVideoJobCreate = {
     id: videoJobId(workspace, run.requestKey!),
@@ -285,6 +324,8 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
     credentialGeneration: record.credentialGeneration,
     providerJobId: object.id,
     secondsHeld: Number(seconds),
+    ...(emitV25Wire && secondsRequested !== null ? { secondsRequested } : {}),
+    ...(emitV25Wire && inputMediaHeld !== undefined ? { inputMediaHeld } : {}),
     size: typeof size === "string" ? size : null,
     state: object.state,
     failure: object.state === "failed" ? "provider_failed" : null,
@@ -317,7 +358,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   run.holdDecided = true;
   endAttempt(run, attempt, { kind: "success" }, false, null);
   // A terminal object settles at once; an open one changes nothing of the record just written.
-  const job = await advanceVideoJob(io, put.job, { kind: "object", object }, false);
+  const job = await advanceVideoJob(io, put.job, { kind: "object", object }, false, record, run.request.headers);
   const body = object.forClient(job.id, job.state);
   run.laneResponse = responseHash();
   run.laneResponse.update(body);

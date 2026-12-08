@@ -44,6 +44,7 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["query_credentials_unsupported"], "API keys in the URL (`?key=`) are refused because URLs are logged. Send the key in a header: `x-goog-api-key: <key>` or `Authorization: Bearer <key>`.", null],
   [["auth_snapshot_expired"], "Gray cannot check API keys at the moment because its configuration is being refreshed. Retry in a few seconds.", null],
   [["key_rate_limit"], "This API key reached its requests-per-minute limit. Retry after the time in `retry-after`, or raise the key's limit.", "keys"],
+  [["free_disconnect_throttled"], "This API key is temporarily throttled after repeated unbilled disconnects. Retry after the time in `retry-after`.", null],
   [["key_spend_limit"], "This API key reached its spend limit, or has less of it left than the request can cost. Lower `max_tokens`, raise or remove the limit, or wait until it resets.", "keys"],
   [["gateway_capacity"], "Gray is handling too many requests at once. Retry in a moment.", null],
   [["gateway_memory_insufficient"], "The answer this request may get needs more memory than this Gray gateway gives one request. Lower `max_tokens` (the request's output limit) so its answer can be held.", null],

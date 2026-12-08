@@ -1,10 +1,42 @@
 import { releaseWithRetry, settleWithRetry, type ReleaseResult, type RetryTiming, type ScalarRecord, type SettleInput, type ShardLocator } from "@gray/account";
 import { overloadedBackgroundTiming, waitOverloadedDelay, withheldTiming } from "../withheld.ts";
 import type { GatewayConfig } from "@gray/config/gateway";
-import { readVideoObject, type VideoObject } from "@gray/lane";
-import { passedClientHeaders, videoJobClosed, type LaneVideoJob, type LaneVideoJobChange, type VideoBillingReason, type VideoJobFailure, type VideoLeaseAction } from "@gray/lane-wire";
-import { accrualId, checkEvidence, customerRates, evidenceHash, parseEvidence, storedEvidence, usageCost } from "@gray/ledger-keys";
-import { VIDEO_POLL_RESPONSE_BYTES, VIDEO_POLL_TIMEOUT_MS, jobUrl, type MediaRoute } from "@gray/media";
+import { readVideoObject, type VideoInputMediaUsage, type VideoObject } from "@gray/lane";
+import {
+  VIDEO_CREDENTIAL_TIMEOUT_MS,
+  VIDEO_LEASE_MS,
+  VIDEO_PROBE_MIN_REMAINING_MS,
+  VIDEO_PROBE_TIMEOUT_MS,
+  VIDEO_ROUND_BUDGET_MS,
+  VIDEO_ROUND_POLL_TIMEOUT_MS,
+  VIDEO_SETTLE_BUDGET_MS,
+  passedClientHeaders,
+  videoJobClosed,
+  type LaneVideoInputMediaCounts,
+  type LaneVideoJob,
+  type LaneVideoJobChange,
+  type VideoBillingReason,
+  type VideoJobFailure,
+  type VideoLeaseAction,
+} from "@gray/lane-wire";
+import { accrualId, checkEvidence, customerRates, EVIDENCE_INPUT_MEDIA_KINDS, evidenceHash, parseEvidence, storedEvidence, usageCost, type InputMediaCounts } from "@gray/ledger-keys";
+import {
+  VIDEO_POLL_RESPONSE_BYTES,
+  jobUrl,
+  measureVideoDurationSeconds,
+  parseVideoDurationFromTailSlice,
+  type MediaRoute,
+} from "@gray/media";
+
+export {
+  VIDEO_CREDENTIAL_TIMEOUT_MS,
+  VIDEO_LEASE_MS,
+  VIDEO_PROBE_MIN_REMAINING_MS,
+  VIDEO_PROBE_TIMEOUT_MS,
+  VIDEO_ROUND_BUDGET_MS,
+  VIDEO_ROUND_POLL_TIMEOUT_MS,
+  VIDEO_SETTLE_BUDGET_MS,
+};
 import { withDefaultAccept } from "@gray/protocol";
 import type { GatewayDeps } from "../inference/types.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
@@ -158,31 +190,36 @@ export type VideoObserved =
   /** Nothing that decides anything: no route or key, no answer, an error status, an object Gray does not read, another job's. */
   | { readonly kind: "unknown"; readonly why: "route" | "credential" | "transport" | "status" | "unreadable" | "other_job" };
 
-/** A body read whole within `limit` bytes before `deadlineMs`; null when it is longer, late or broken. */
-export async function readWhole(response: Response, limit: number, deadlineMs: number, clock: () => number): Promise<Uint8Array | null> {
+type ReadWholeResult =
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  | { readonly ok: false; readonly why: "oversize" | "timeout" | "transport" };
+
+async function readWholeClassified(response: Response, limit: number, deadlineMs: number, clock: () => number): Promise<ReadWholeResult> {
   const declared = response.headers.get("content-length");
   if (declared !== null && /^[0-9]+$/.test(declared) && Number(declared) > limit) {
     await response.body?.cancel().catch(() => {});
-    return null;
+    return { ok: false, why: "oversize" };
   }
-  if (response.body === null) return new Uint8Array(0);
+  if (response.body === null) return { ok: true, bytes: new Uint8Array(0) };
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     for (;;) {
+      const leftMs = deadlineMs - clock();
+      if (leftMs <= 0) return { ok: false, why: "timeout" };
       let timer: ReturnType<typeof setTimeout> | null = null;
-      const late = new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), Math.max(0, deadlineMs - clock()))));
+      const late = new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), leftMs)));
       const next = await Promise.race([reader.read(), late]);
       if (timer !== null) clearTimeout(timer);
-      if (next === "late") return null;
+      if (next === "late") return { ok: false, why: "timeout" };
       if (next.done) break;
       total += next.value.length;
-      if (total > limit) return null;
+      if (total > limit) return { ok: false, why: "oversize" };
       chunks.push(next.value);
     }
   } catch {
-    return null;
+    return { ok: false, why: clock() >= deadlineMs ? "timeout" : "transport" };
   } finally {
     reader.cancel().catch(() => {});
   }
@@ -192,28 +229,49 @@ export async function readWhole(response: Response, limit: number, deadlineMs: n
     out.set(chunk, at);
     at += chunk.length;
   }
-  return out;
+  return { ok: true, bytes: out };
+}
+
+/** A body read whole within `limit` bytes before `deadlineMs`; null when it is longer, late or broken. */
+export async function readWhole(response: Response, limit: number, deadlineMs: number, clock: () => number): Promise<Uint8Array | null> {
+  const result = await readWholeClassified(response, limit, deadlineMs, clock);
+  return result.ok ? result.bytes : null;
 }
 
 /**
  * One poll of `job` on `route`: `GET <create path>/<provider id>` through the route's own fetch with the provider's
- * key, no redirect followed. Never throws. `budgetMs` bounds the wait for the key; the exchange has
- * VIDEO_POLL_TIMEOUT_MS.
+ * key, no redirect followed. Never throws. `budgetMs` bounds the wait for the key (`VIDEO_CREDENTIAL_TIMEOUT_MS`);
+ * the HTTP exchange has `opts.pollTimeoutMs` (`VIDEO_ROUND_POLL_TIMEOUT_MS`), both dynamically clamped by
+ * `opts.deadlineMs` when running inside a background round.
  */
-export async function pollVideoJob(io: VideoJobIo, route: RouteRecord | undefined, job: LaneVideoJob, budgetMs: number = VIDEO_POLL_TIMEOUT_MS, client?: Headers): Promise<VideoObserved> {
+export async function pollVideoJob(
+  io: VideoJobIo,
+  route: RouteRecord | undefined,
+  job: LaneVideoJob,
+  budgetMs: number = VIDEO_CREDENTIAL_TIMEOUT_MS,
+  client?: Headers,
+  opts?: { readonly pollTimeoutMs?: number; readonly deadlineMs?: number },
+): Promise<VideoObserved> {
   if (route === undefined) return { kind: "unknown", why: "route" };
   const url = videoJobUrl(route, job, false);
   if (url === undefined) return { kind: "unknown", why: "route" };
+  const credBudgetMs =
+    opts?.deadlineMs === undefined ? budgetMs : Math.min(budgetMs, Math.max(0, opts.deadlineMs - io.clock()));
+  if (opts?.deadlineMs !== undefined && credBudgetMs <= 0) return { kind: "unknown", why: "transport" };
   let credential: string | null;
   try {
-    credential = await io.credentials.credential(route.endpointId, route.credentialGeneration, Math.max(0, budgetMs));
+    credential = await io.credentials.credential(route.endpointId, route.credentialGeneration, Math.max(0, credBudgetMs));
   } catch {
     credential = null;
   }
   if (credential === null) return { kind: "unknown", why: "credential" };
-  const deadline = io.clock() + VIDEO_POLL_TIMEOUT_MS;
+  const pollMaxMs = opts?.pollTimeoutMs ?? VIDEO_ROUND_POLL_TIMEOUT_MS;
+  const pollTimeoutMs =
+    opts?.deadlineMs === undefined ? pollMaxMs : Math.min(pollMaxMs, Math.max(0, opts.deadlineMs - io.clock()));
+  if (pollTimeoutMs <= 0) return { kind: "unknown", why: "transport" };
+  const deadline = io.clock() + pollTimeoutMs;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort("video_poll_timeout"), VIDEO_POLL_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort("video_poll_timeout"), pollTimeoutMs);
   try {
     const response = await io.fetchFor(route)(url, { method: "GET", headers: videoJobHeaders(credential, client), signal: controller.signal, redirect: "manual" });
     const body = await readWhole(response, VIDEO_POLL_RESPONSE_BYTES, deadline, io.clock);
@@ -234,20 +292,236 @@ export async function pollVideoJob(io: VideoJobIo, route: RouteRecord | undefine
   }
 }
 
+/** Head Range read size (256 KiB) for faststart MP4/MOV `moov`/`mvhd` or WebM EBML duration measurement on absent-`seconds` completion. */
+export const VIDEO_CONTENT_HEAD_PROBE_BYTES = 256 * 1024;
+/** Tail Range read size (1 MiB) and non-Range 200 cap for non-faststart MP4/MOV `moov` at EOF. */
+export const VIDEO_CONTENT_TAIL_PROBE_BYTES = 1024 * 1024;
+
+/** Parses total byte length from an HTTP `Content-Range: bytes <start>-<end>/<total>` header, or null. */
+export function parseContentRangeTotal(header: string | null): number | null {
+  if (header === null) return null;
+  const match = /^bytes\s+[0-9]+-[0-9]+\/([0-9]+)$/i.exec(header.trim());
+  if (match === null) return null;
+  const total = Number(match[1]);
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
+/**
+ * Outcome of one bounded `/content` duration probe (F3): cleanly separates measurable video duration,
+ * transient/transport failures (which MUST retry before `job.deadlineMs` instead of settling free),
+ * and permanent/unmeasurable content (which immediately honors `usageMissing`).
+ */
+export type VideoContentProbeResult =
+  | { readonly kind: "measured"; readonly seconds: number }
+  | {
+      readonly kind: "transient_error";
+      readonly why: "route" | "credential" | "timeout" | "transport" | "status_retryable" | "budget_exhausted" | "egress_error";
+    }
+  | {
+      readonly kind: "unmeasurable_content";
+      readonly why: "route" | "status_permanent" | "redirect" | "oversize" | "empty" | "unparseable";
+    };
+
+/**
+ * Pure remaining probe budget for a background round: capped at `VIDEO_PROBE_TIMEOUT_MS` and clamped
+ * to leave the full `VIDEO_SETTLE_BUDGET_MS` before `roundDeadlineMs` (which itself sits strictly
+ * below `VIDEO_LEASE_MS`).
+ */
+export function videoProbeBudgetMs(roundDeadlineMs: number | undefined, nowMs: number): number {
+  if (roundDeadlineMs === undefined) return VIDEO_PROBE_TIMEOUT_MS;
+  const preSettleRemaining = Math.max(0, roundDeadlineMs - VIDEO_SETTLE_BUDGET_MS - nowMs);
+  return Math.min(VIDEO_PROBE_TIMEOUT_MS, preSettleRemaining);
+}
+
+/**
+ * Bounded HTTP `Range` duration probe of `<create path>/<provider id>/content`, invoked ONLY from the
+ * background maintenance loop (`maintainVideoJobs`) when a completed video job omits `seconds` (Video
+ * Protocol v2.5 lower-bound rule; never invoked on customer-facing `GET /v1/videos/:id` or `POST /v1/videos`).
+ *
+ * 1. Computes remaining round probe budget (`videoProbeBudgetMs`); if below `VIDEO_PROBE_MIN_REMAINING_MS`,
+ *    returns `{ kind: "transient_error", why: "budget_exhausted" }` so the probe defers to the next round
+ *    without overrunning `VIDEO_LEASE_MS`.
+ * 2. Requests `Range: bytes=0-262143` (256 KiB cap on 206; 1 MiB cap if upstream ignores `Range` and answers 200)
+ *    with `redirect: "manual"` and parses MP4/MOV `moov`/`mvhd` (Pass 1) or WebM EBML `Segment`/`Info`.
+ * 3. If the response is `206` with `Content-Range` total length > 256 KiB and `moov` was not in the head, issues
+ *    ONE bounded tail `Range` read of the last 1 MiB (`bytes=<total-1048576>-<total-1>`) and parses `moov`/`mvhd`
+ *    via `parseVideoDurationFromTailSlice` (Pass 2 bounded strictly to the tail slice).
+ * 4. Returns a discriminated `VideoContentProbeResult` separating `measured`, `transient_error` (timeout,
+ *    network error, 408/429/5xx, credential/route unavailable, egress error, or round budget exhausted),
+ *    and `unmeasurable_content` (3xx redirect, permanent 4xx, >1 MiB non-Range response, empty/unparseable container).
+ */
+export async function measureCompletedVideoDuration(
+  io: VideoJobIo,
+  route: RouteRecord | undefined,
+  job: LaneVideoJob,
+  opts?: { readonly roundDeadlineMs?: number; readonly probeTimeoutMs?: number },
+): Promise<VideoContentProbeResult> {
+  if (route === undefined) return { kind: "transient_error", why: "route" };
+  const url = videoJobUrl(route, job, true);
+  if (url === undefined) return { kind: "unmeasurable_content", why: "route" };
+  const roundBudgetMs = videoProbeBudgetMs(opts?.roundDeadlineMs, io.clock());
+  const probeBudgetMs =
+    opts?.probeTimeoutMs === undefined ? roundBudgetMs : Math.min(Math.max(0, opts.probeTimeoutMs), roundBudgetMs);
+  if (opts?.roundDeadlineMs !== undefined && probeBudgetMs < VIDEO_PROBE_MIN_REMAINING_MS) {
+    return { kind: "transient_error", why: "budget_exhausted" };
+  }
+  if (probeBudgetMs <= 0) return { kind: "transient_error", why: "budget_exhausted" };
+
+  const deadline = io.clock() + probeBudgetMs;
+  const credBudgetMs = Math.min(VIDEO_CREDENTIAL_TIMEOUT_MS, Math.max(0, deadline - io.clock()));
+  let credential: string | null;
+  try {
+    credential = await io.credentials.credential(route.endpointId, route.credentialGeneration, credBudgetMs);
+  } catch {
+    credential = null;
+  }
+  if (credential === null) return { kind: "transient_error", why: "credential" };
+
+  type RangeFetchResult =
+    | { readonly ok: true; readonly status: number; readonly headers: Headers; readonly body: Uint8Array }
+    | { readonly ok: false; readonly result: Extract<VideoContentProbeResult, { readonly kind: "transient_error" | "unmeasurable_content" }> };
+
+  const fetchRange = async (rangeHeader: string, limit206: number): Promise<RangeFetchResult> => {
+    const leftMs = deadline - io.clock();
+    if (leftMs <= 0) return { ok: false, result: { kind: "transient_error", why: "timeout" } };
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort("video_content_probe_timeout");
+    }, leftMs);
+    try {
+      const headers = videoJobHeaders(credential);
+      headers.set("range", rangeHeader);
+      const response = await io.fetchFor(route)(url, {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+        redirect: "manual",
+      });
+      if (response.status === 408 || response.status === 429 || response.status >= 500) {
+        await response.body?.cancel().catch(() => {});
+        return { ok: false, result: { kind: "transient_error", why: "status_retryable" } };
+      }
+      if (response.status >= 300 && response.status <= 399) {
+        await response.body?.cancel().catch(() => {});
+        return { ok: false, result: { kind: "unmeasurable_content", why: "redirect" } };
+      }
+      if (response.status !== 200 && response.status !== 206) {
+        await response.body?.cancel().catch(() => {});
+        return { ok: false, result: { kind: "unmeasurable_content", why: "status_permanent" } };
+      }
+      const cap = response.status === 206 ? limit206 : VIDEO_CONTENT_TAIL_PROBE_BYTES;
+      const body = await readWholeClassified(response, cap, deadline, io.clock);
+      if (!body.ok) {
+        if (body.why === "oversize") return { ok: false, result: { kind: "unmeasurable_content", why: "oversize" } };
+        if (body.why === "timeout" || timedOut) return { ok: false, result: { kind: "transient_error", why: "timeout" } };
+        return { ok: false, result: { kind: "transient_error", why: "transport" } };
+      }
+      if (body.bytes.length === 0) return { ok: false, result: { kind: "unmeasurable_content", why: "empty" } };
+      if (egressOwnAnswer(response.headers, body.bytes) !== null) {
+        return { ok: false, result: { kind: "transient_error", why: "egress_error" } };
+      }
+      return { ok: true, status: response.status, headers: response.headers, body: body.bytes };
+    } catch {
+      return { ok: false, result: { kind: "transient_error", why: timedOut || io.clock() >= deadline ? "timeout" : "transport" } };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const head = await fetchRange(`bytes=0-${VIDEO_CONTENT_HEAD_PROBE_BYTES - 1}`, VIDEO_CONTENT_HEAD_PROBE_BYTES);
+  if (!head.ok) return head.result;
+  const headDuration = measureVideoDurationSeconds(head.body);
+  if (headDuration !== null) return { kind: "measured", seconds: headDuration };
+
+  if (head.status !== 206) return { kind: "unmeasurable_content", why: "unparseable" };
+  const total = parseContentRangeTotal(head.headers.get("content-range"));
+  if (total === null || total <= VIDEO_CONTENT_HEAD_PROBE_BYTES) return { kind: "unmeasurable_content", why: "unparseable" };
+  // Only issue a tail Range read for ISO BMFF containers (`ftyp`) where `moov` can live at EOF.
+  if (
+    head.body.length < 12 ||
+    head.body[4] !== 0x66 ||
+    head.body[5] !== 0x74 ||
+    head.body[6] !== 0x79 ||
+    head.body[7] !== 0x70
+  ) {
+    return { kind: "unmeasurable_content", why: "unparseable" };
+  }
+
+  const tailStart = Math.max(0, total - VIDEO_CONTENT_TAIL_PROBE_BYTES);
+  const tailEnd = total - 1;
+  const tail = await fetchRange(`bytes=${tailStart}-${tailEnd}`, VIDEO_CONTENT_TAIL_PROBE_BYTES);
+  if (!tail.ok) return tail.result;
+  const tailDuration = parseVideoDurationFromTailSlice(tail.body);
+  return tailDuration !== null ? { kind: "measured", seconds: tailDuration } : { kind: "unmeasurable_content", why: "unparseable" };
+}
+
 /** How a terminal job's hold is to be decided. */
 export type VideoVerdict =
-  | { readonly kind: "charge"; readonly seconds: number }
+  | { readonly kind: "charge"; readonly seconds: number; readonly inputMedia?: LaneVideoInputMediaCounts }
   | { readonly kind: "free" }
   | { readonly kind: "release"; readonly reason: Extract<VideoBillingReason, "video_failed" | "video_expired" | "invalid_usage">; readonly state: "completed" | "failed"; readonly failure: VideoJobFailure | null };
 
 /**
- * The verdict of a finished object's `seconds` (the standard's billing table): the seconds rounded up, at most the
- * held ones (strictly positive); none named, free (or `invalid_usage` when `usageMissing === "refuse"`); malformed or
- * non-positive (`<= 0`), released as `invalid_usage`.
+ * Resolves billed composite input-media counts for a completed video job against the held bounds:
+ * - `input_images`: deterministic from request upload, clamped to `held.input_images` (defaults to `held.input_images` if omitted)
+ * - `input_video_seconds` / `input_audio_seconds`: read from `usage` (falling back to `usage.input_seconds` when only one duration meter is held), clamped to held bounds, 0 when unreported.
  */
-export function completedVerdict(object: Pick<VideoObject, "seconds">, secondsHeld: number, usageMissing: GatewayConfig["usageMissing"] = "free"): VideoVerdict {
+function resolveInputMediaBilled(
+  reported: VideoInputMediaUsage | undefined,
+  held: LaneVideoInputMediaCounts | undefined,
+): LaneVideoInputMediaCounts | undefined {
+  if (held === undefined) return undefined;
+  const out: { input_images?: number; input_video_seconds?: number; input_audio_seconds?: number } = {};
+  if (held.input_images !== undefined && held.input_images > 0) {
+    const raw = reported?.input_images ?? held.input_images;
+    const clamped = Math.min(Math.max(0, raw), held.input_images);
+    if (clamped > 0) out.input_images = clamped;
+  }
+  if (held.input_video_seconds !== undefined && held.input_video_seconds > 0) {
+    const raw = reported?.input_video_seconds ?? (held.input_audio_seconds === undefined ? reported?.input_seconds : undefined) ?? 0;
+    const clamped = Math.min(Math.max(0, raw), held.input_video_seconds);
+    if (clamped > 0) out.input_video_seconds = clamped;
+  }
+  if (held.input_audio_seconds !== undefined && held.input_audio_seconds > 0) {
+    const raw = reported?.input_audio_seconds ?? (held.input_video_seconds === undefined ? reported?.input_seconds : undefined) ?? 0;
+    const clamped = Math.min(Math.max(0, raw), held.input_audio_seconds);
+    if (clamped > 0) out.input_audio_seconds = clamped;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * The verdict of a finished object's `seconds` (Video Protocol v2.5 lower-bound rule & composite billing):
+ * - When the provider reports `seconds`, round up and clamp to `secondsHeld` (strictly positive).
+ * - When the provider omits `seconds` and bounded `/content` Range probing measured a positive duration,
+ *   bill `min(secondsHeld, secondsRequested ?? secondsHeld, ceil(measuredSeconds))` so model duration snaps
+ *   (e.g. requested 10 s -> delivered 5 s) never overcharge.
+ * - When `seconds` is omitted and `/content` duration is unmeasurable, follow `usageMissing`: deliver free
+ *   (`"free"`) or release as `invalid_usage` (`"refuse"`).
+ * - When `seconds` is malformed or non-positive (`<= 0`), release as `invalid_usage`.
+ */
+export function completedVerdict(
+  object: Pick<VideoObject, "seconds"> & { readonly inputMedia?: VideoInputMediaUsage },
+  secondsHeld: number,
+  usageMissing: GatewayConfig["usageMissing"] = "free",
+  secondsRequested: number | null = null,
+  inputMediaHeld?: LaneVideoInputMediaCounts,
+  measuredSeconds: number | null = null,
+): VideoVerdict {
   const read = object.seconds;
   if (read.kind === "absent") {
+    if (measuredSeconds !== null && Number.isFinite(measuredSeconds) && measuredSeconds > 0) {
+      const requestCap =
+        secondsRequested !== null && Number.isSafeInteger(secondsRequested) && secondsRequested > 0
+          ? Math.min(secondsHeld, secondsRequested)
+          : secondsHeld;
+      const billed = Math.min(requestCap, Math.ceil(measuredSeconds));
+      if (billed <= 0) return { kind: "release", reason: "invalid_usage", state: "completed", failure: null };
+      const inputMedia = resolveInputMediaBilled(object.inputMedia, inputMediaHeld);
+      return { kind: "charge", seconds: billed, ...(inputMedia === undefined ? {} : { inputMedia }) };
+    }
     return usageMissing === "refuse" ? { kind: "release", reason: "invalid_usage", state: "completed", failure: null } : { kind: "free" };
   }
   if (read.kind === "malformed" || !Number.isFinite(read.seconds) || read.seconds <= 0) {
@@ -255,7 +529,8 @@ export function completedVerdict(object: Pick<VideoObject, "seconds">, secondsHe
   }
   const billed = Math.min(Math.ceil(read.seconds), secondsHeld);
   if (billed <= 0) return { kind: "release", reason: "invalid_usage", state: "completed", failure: null };
-  return { kind: "charge", seconds: billed };
+  const inputMedia = resolveInputMediaBilled(object.inputMedia, inputMediaHeld);
+  return { kind: "charge", seconds: billed, ...(inputMedia === undefined ? {} : { inputMedia }) };
 }
 
 const FAILURE_REASON: Readonly<Record<VideoJobFailure, "video_failed" | "video_expired">> = { provider_failed: "video_failed", expired: "video_expired", provider_job_missing: "video_failed" };
@@ -274,13 +549,52 @@ export function videoStep(
   job: LaneVideoJob,
   observed: VideoObserved,
   nowMs: number,
+  probe?: VideoContentProbeResult,
 ): { readonly verdict: VideoVerdict } | { readonly progress: LaneVideoJobChange | null } {
   // A failure the record already names decides without the provider.
   if (job.state === "failed") return { verdict: failedVerdict(job.failure ?? "provider_failed") };
   const past = nowMs >= job.deadlineMs;
   if (observed.kind === "object") {
     const state = observed.object.state;
-    if (state === "completed") return { verdict: completedVerdict(observed.object, job.secondsHeld, cfg.usageMissing) };
+    if (state === "completed") {
+      if (observed.object.seconds.kind === "absent") {
+        // Customer-facing paths pass `probe === undefined` (never probe `/content` on GET/create) and leave
+        // settlement to background maintenance; background transient errors retry before `job.deadlineMs`.
+        if (probe === undefined || (probe.kind === "transient_error" && !past)) {
+          const moved = job.state !== "completed";
+          const cleared = job.missingPolls > 0 || job.missingSinceMs !== null;
+          if (!moved && !cleared) return { progress: null };
+          return {
+            progress: {
+              ...(moved ? { state: "completed" as const } : {}),
+              ...(cleared ? { missingPolls: 0, missingSinceMs: null } : {}),
+              polledAtMs: nowMs,
+            },
+          };
+        }
+        const measuredSeconds = probe.kind === "measured" ? probe.seconds : null;
+        return {
+          verdict: completedVerdict(
+            observed.object,
+            job.secondsHeld,
+            cfg.usageMissing,
+            job.secondsRequested ?? null,
+            job.inputMediaHeld,
+            measuredSeconds,
+          ),
+        };
+      }
+      return {
+        verdict: completedVerdict(
+          observed.object,
+          job.secondsHeld,
+          cfg.usageMissing,
+          job.secondsRequested ?? null,
+          job.inputMediaHeld,
+          null,
+        ),
+      };
+    }
     // A record that says completed is not undone by a later answer: its hold waits for an object that says so again.
     if (job.state === "completed") return past ? { verdict: { kind: "release", reason: "video_expired", state: "completed", failure: null } } : { progress: null };
     if (state === "failed") return { verdict: failedVerdict("provider_failed") };
@@ -302,14 +616,34 @@ export function videoStep(
   return past ? { verdict: failedVerdict("expired") } : { progress: null };
 }
 
-/** The settlement of `seconds` of a job, from its frozen evidence; or why the ledger would not take it. */
-export function videoSettlement(job: LaneVideoJob, seconds: number): { readonly ok: true; readonly input: SettleInput } | { readonly ok: false; readonly why: string } {
+/** The settlement of `seconds` (and optional composite input-media counts) of a job, from its frozen evidence; or why the ledger would not take it. */
+export function videoSettlement(
+  job: LaneVideoJob,
+  seconds: number,
+  inputMediaOverride?: LaneVideoInputMediaCounts | null,
+): { readonly ok: true; readonly input: SettleInput } | { readonly ok: false; readonly why: string } {
   if (!Number.isSafeInteger(seconds) || seconds <= 0) return { ok: false, why: "invalid_seconds" };
   const frozen = parseEvidence(job.evidence);
   if (frozen === null) return { ok: false, why: "evidence_unreadable" };
   const units = BigInt(seconds);
-  const evidence = { ...frozen, usage: { ...frozen.usage, units }, raw_usage: { seconds: units } };
-  const amount = usageCost(evidence.usage, customerRates(evidence));
+  const chosenInputMedia = inputMediaOverride !== undefined ? inputMediaOverride : (job.inputMediaBilled ?? null);
+  let inputMediaCounters: InputMediaCounts | undefined;
+  if (chosenInputMedia !== null && frozen.customer_input_media_prices !== undefined) {
+    const built: Partial<Record<(typeof EVIDENCE_INPUT_MEDIA_KINDS)[number], bigint>> = {};
+    for (const kind of EVIDENCE_INPUT_MEDIA_KINDS) {
+      const count = chosenInputMedia[kind];
+      if (count === undefined || count === 0) continue;
+      if (!Number.isSafeInteger(count) || count < 0) return { ok: false, why: "invalid_input_media" };
+      if (frozen.customer_input_media_prices[kind] === undefined) return { ok: false, why: "unpriced_input_media" };
+      built[kind] = BigInt(count);
+    }
+    if (Object.keys(built).length > 0) inputMediaCounters = built;
+  }
+  const { input_media: _dropped, ...baseUsage } = frozen.usage;
+  const usage = { ...baseUsage, units, ...(inputMediaCounters === undefined ? {} : { input_media: inputMediaCounters }) };
+  const raw_usage = { seconds: units, ...(inputMediaCounters === undefined ? {} : { input_media: inputMediaCounters }) };
+  const evidence = { ...frozen, usage, raw_usage };
+  const amount = usageCost(evidence.usage, customerRates(evidence), undefined, evidence.customer_input_media_prices);
   if (amount === "amount") return { ok: false, why: "amount" };
   if (amount > BigInt(job.hold.held)) return { ok: false, why: "above_hold" };
   const text = storedEvidence(evidence);
@@ -382,7 +716,8 @@ async function finishSettling(io: VideoJobIo, job: LaneVideoJob, held: boolean, 
     io.log({ level: "alert", event: "video_settlement_rejected", job: current.id, seconds, code: settlement.why });
     return releaseHold(io, current, "video_settlement_rejected", "settlement_rejected", "released", background);
   }
-  const settled = await settleWithRetry(io.accounts, settlement.input, io.timing);
+  const settleTiming = background ? { ...io.timing, budgetMs: Math.min(io.timing.budgetMs, VIDEO_SETTLE_BUDGET_MS) } : io.timing;
+  const settled = await settleWithRetry(io.accounts, settlement.input, settleTiming);
   if (settled.ok) {
     const written = await update(io, current, "drop", { billing: "settled", chargedMicrousd: settled.amount }, null);
     io.log({ level: "info", event: "lane_video_settled", job: current.id, seconds, charged_microusd: settled.amount, replay: settled.replay, recorded: written?.moved === true });
@@ -493,14 +828,27 @@ export async function concludeVideoJob(io: VideoJobIo, job: LaneVideoJob, verdic
   const nowMs = io.clock();
   if (leasedElsewhere(io, job, nowMs)) return job;
   if (verdict.kind === "charge") {
-    const settlement = videoSettlement(job, verdict.seconds);
+    const settlement = videoSettlement(job, verdict.seconds, verdict.inputMedia ?? null);
     if (!settlement.ok) {
       io.log({ level: "alert", event: "video_settlement_rejected", job: job.id, seconds: verdict.seconds, code: settlement.why });
       const noted = await update(io, job, "take", { ...(job.state === "completed" ? {} : { state: "completed" as const }), polledAtMs: nowMs }, null);
       if (noted === null || !noted.moved) return noted?.job ?? job;
       return releaseHold(io, noted.job, "video_settlement_rejected", "settlement_rejected", "released", background);
     }
-    const fixed = await update(io, job, "take", { ...(job.state === "completed" ? {} : { state: "completed" as const }), billing: "settling", secondsBilled: verdict.seconds, polledAtMs: nowMs }, null);
+    const emitV25Wire = io.cfg.laneVideoV25Wire === "on";
+    const fixed = await update(
+      io,
+      job,
+      "take",
+      {
+        ...(job.state === "completed" ? {} : { state: "completed" as const }),
+        billing: "settling",
+        secondsBilled: verdict.seconds,
+        ...(emitV25Wire && verdict.inputMedia !== undefined ? { inputMediaBilled: verdict.inputMedia } : {}),
+        polledAtMs: nowMs,
+      },
+      null,
+    );
     if (fixed === null || !fixed.moved) return fixed?.job ?? job;
     return finishSettling(io, fixed.job, true, background);
   }
@@ -517,16 +865,42 @@ export async function concludeVideoJob(io: VideoJobIo, job: LaneVideoJob, verdic
  * job's next poll time; a client's read schedules nothing and takes no lease unless it decides the hold. Answers the
  * record as it stands afterwards.
  */
-export async function advanceVideoJob(io: VideoJobIo, job: LaneVideoJob, observed: VideoObserved, background: boolean): Promise<LaneVideoJob> {
+export async function advanceVideoJob(
+  io: VideoJobIo,
+  job: LaneVideoJob,
+  observed: VideoObserved,
+  background: boolean,
+  route?: RouteRecord,
+  _client?: Headers,
+  opts?: { readonly roundDeadlineMs?: number },
+): Promise<LaneVideoJob> {
   if (videoJobClosed(job)) return job;
   if (job.billing === "settling") return finishSettling(io, job, false, background);
   const nowMs = io.clock();
-  const step = videoStep(io.cfg, job, observed, nowMs);
+  let probe: VideoContentProbeResult | undefined;
+  // Run the `/content` duration probe ONLY from the background settle loop (`background === true`),
+  // never on customer-facing `GET /v1/videos/:id` or `POST /v1/videos`.
+  if (
+    background &&
+    job.billing === "pending" &&
+    job.state !== "failed" &&
+    observed.kind === "object" &&
+    observed.object.state === "completed" &&
+    observed.object.seconds.kind === "absent" &&
+    !leasedElsewhere(io, job, nowMs)
+  ) {
+    probe = await measureCompletedVideoDuration(io, route, job, opts);
+    if (probe.kind !== "measured") {
+      io.log({ level: probe.kind === "transient_error" ? "warn" : "info", event: "lane_video_content_probe", job: job.id, kind: probe.kind, why: probe.why });
+    }
+  }
+  const afterMs = io.clock();
+  const step = videoStep(io.cfg, job, observed, afterMs, probe);
   if ("verdict" in step) return concludeVideoJob(io, job, step.verdict, background);
-  const next = nowMs + io.cfg.videoPollIntervalMs;
+  const next = afterMs + io.cfg.videoPollIntervalMs;
   if (background) {
     // The lease the due index gave goes back with the next poll's time, whether or not the poll said anything.
-    const noted = await update(io, job, "drop", step.progress ?? { polledAtMs: nowMs }, next);
+    const noted = await update(io, job, "drop", step.progress ?? { polledAtMs: afterMs }, next);
     return noted?.job ?? job;
   }
   if (step.progress === null) return job;
@@ -542,10 +916,13 @@ export interface VideoMaintained {
 
 /**
  * The background polls of one fetch (section 2.7): up to VIDEO_DUE_MAX_JOBS due jobs leased to this replica, each
- * polled as a retrieve polls it and advanced. A job whose route or key the view does not hold is `unknown`, which
- * decides nothing until its deadline. Never throws.
+ * polled as a retrieve polls it and advanced within a single round deadline (`VIDEO_ROUND_BUDGET_MS < VIDEO_LEASE_MS`).
+ * A job whose route or key the view does not hold is `unknown`, which decides nothing until its deadline. Never throws.
  */
 export async function maintainVideoJobs(io: VideoJobIo, snapshot: GatewaySnapshot): Promise<VideoMaintained> {
+  const roundStartedAt = io.clock();
+  const roundDeadlineMs = roundStartedAt + VIDEO_ROUND_BUDGET_MS;
+  const preSettleDeadlineMs = roundDeadlineMs - VIDEO_SETTLE_BUDGET_MS;
   let jobs: LaneVideoJob[];
   try {
     jobs = await io.store.due(io.replica);
@@ -557,8 +934,15 @@ export async function maintainVideoJobs(io: VideoJobIo, snapshot: GatewaySnapsho
     jobs.map(async (job) => {
       try {
         // A hold already being charged needs no word from the provider.
-        const observed: VideoObserved = job.billing === "settling" || job.state === "failed" ? { kind: "unknown", why: "route" } : await pollVideoJob(io, videoJobRoute(snapshot, job), job);
-        return videoJobClosed(await advanceVideoJob(io, job, observed, true));
+        const route = videoJobRoute(snapshot, job);
+        const observed: VideoObserved =
+          job.billing === "settling" || job.state === "failed"
+            ? { kind: "unknown", why: "route" }
+            : await pollVideoJob(io, route, job, VIDEO_CREDENTIAL_TIMEOUT_MS, undefined, {
+                pollTimeoutMs: VIDEO_ROUND_POLL_TIMEOUT_MS,
+                deadlineMs: preSettleDeadlineMs,
+              });
+        return videoJobClosed(await advanceVideoJob(io, job, observed, true, route, undefined, { roundDeadlineMs }));
       } catch (thrown) {
         io.log({ level: "error", event: "lane_video_poll_failed", job: job.id, name: thrown instanceof Error ? thrown.name : "error" });
         return false;

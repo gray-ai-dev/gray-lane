@@ -50,9 +50,11 @@ export function videoStateOf(status: string): VideoState | null {
   return Object.hasOwn(STATE_OF_STATUS, status) ? (STATE_OF_STATUS[status] as VideoState) : null;
 }
 
-/** The provider's job id (clause 11.10): 1 to 256 characters of `[A-Za-z0-9_.:-]`, not `.` or `..`. */
+/** The provider's job id (clause 11.10; Video Protocol v2.5): 1 to 512 characters of `[A-Za-z0-9_.:-]`, not `.` or `..`. */
+export const MAX_VIDEO_PROVIDER_ID_LENGTH = 512;
+
 export function isVideoProviderId(id: string): boolean {
-  return /^[A-Za-z0-9_.:-]{1,256}$/.test(id) && id !== "." && id !== "..";
+  return /^[A-Za-z0-9_.:-]{1,512}$/.test(id) && id !== "." && id !== "..";
 }
 
 /**
@@ -67,6 +69,19 @@ export const VIDEO_OBJECT_MAX_DEPTH = 64;
  */
 export type VideoSeconds = { readonly kind: "absent" } | { readonly kind: "seconds"; readonly seconds: number } | { readonly kind: "malformed" };
 
+/**
+ * Optional input-media usage reported on a completed `video` object (Video Protocol v2.5 composite billing:
+ * `usage.input_images`, `usage.input_video_seconds`, `usage.input_audio_seconds`, `usage.input_seconds`,
+ * or nested `usage.input_media`). Each value is a non-negative integer (rounded up when fractional).
+ */
+export interface VideoInputMediaUsage {
+  readonly input_images?: number;
+  readonly input_video_seconds?: number;
+  readonly input_audio_seconds?: number;
+  /** Generic input media duration reported by upstream providers (`usage.input_seconds`). */
+  readonly input_seconds?: number;
+}
+
 /** What Gray reads of a provider's `video` object, and the object as the client gets it. */
 export interface VideoObject {
   /** The provider's job id as the object names it. Not checked against clause 11.10 here (`isVideoProviderId`). */
@@ -76,6 +91,8 @@ export interface VideoObject {
   /** Gray's job state for it; null for a word Gray does not read. */
   readonly state: VideoState | null;
   readonly seconds: VideoSeconds;
+  /** Optional input-media counters reported under top-level `usage` (undefined when none reported). */
+  readonly inputMedia?: VideoInputMediaUsage;
   /** How many links the client's copy leaves out: members whose value is one, and elements of arrays that are one. */
   readonly links: number;
   /** The object for the client: `id` and `status` written as given, every link removed, every other byte as sent. */
@@ -117,6 +134,48 @@ function secondsOf(node: Node | undefined): VideoSeconds {
   return { kind: "malformed" };
 }
 
+function nonNegCeilCount(node: Node | undefined): number | undefined {
+  if (node === undefined || node.type === "null") return undefined;
+  let value: number;
+  if (node.type === "number") {
+    const raw: unknown = getNodeValue(node);
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return undefined;
+    value = raw;
+  } else if (node.type === "string") {
+    const text: unknown = getNodeValue(node);
+    if (typeof text !== "string" || !DECIMAL.test(text)) return undefined;
+    value = Number(text);
+    if (!Number.isFinite(value) || value < 0) return undefined;
+  } else {
+    return undefined;
+  }
+  const rounded = Math.ceil(value);
+  return Number.isSafeInteger(rounded) ? rounded : undefined;
+}
+
+function inputMediaUsageOf(node: Node | undefined): VideoInputMediaUsage | undefined {
+  if (node === undefined || node.type !== "object") return undefined;
+  const members = membersOf(node);
+  if (members === null) return undefined;
+  const nested = members.find((m) => m.name === "input_media")?.value;
+  const nestedMembers = nested !== undefined && nested.type === "object" ? membersOf(nested) : null;
+  const pick = (name: string): number | undefined =>
+    nonNegCeilCount(members.find((m) => m.name === name)?.value) ??
+    (nestedMembers !== null ? nonNegCeilCount(nestedMembers.find((m) => m.name === name)?.value) : undefined);
+  const input_images = pick("input_images");
+  const input_video_seconds = pick("input_video_seconds");
+  const input_audio_seconds = pick("input_audio_seconds");
+  const input_seconds = pick("input_seconds");
+  if (input_images === undefined && input_video_seconds === undefined && input_audio_seconds === undefined && input_seconds === undefined) {
+    return undefined;
+  }
+  return {
+    ...(input_images === undefined ? {} : { input_images }),
+    ...(input_video_seconds === undefined ? {} : { input_video_seconds }),
+    ...(input_audio_seconds === undefined ? {} : { input_audio_seconds }),
+    ...(input_seconds === undefined ? {} : { input_seconds }),
+  };
+}
 /** A span of the object's text to replace: `[start, end)` with `text`. */
 interface Edit {
   readonly start: number;
@@ -236,6 +295,7 @@ export function readVideoObject(bytes: Uint8Array): VideoObject | null {
   let id: Member | undefined;
   let status: Member | undefined;
   let seconds: VideoSeconds;
+  let inputMedia: VideoInputMediaUsage | undefined;
   try {
     const parsed = parseStrictObject(text);
     if (!parsed.ok) return null;
@@ -249,6 +309,7 @@ export function readVideoObject(bytes: Uint8Array): VideoObject | null {
     // Checked after the depth bound, which the walk above holds: the duplicate check recurses.
     if (removals === null || hasDuplicateMember(root)) return null;
     seconds = secondsOf(top.find((member) => member.name === "seconds")?.value);
+    inputMedia = inputMediaUsageOf(top.find((member) => member.name === "usage")?.value);
   } catch {
     // A tree the parser or a walk could not finish (its own stack, on input no bound above caught).
     return null;
@@ -263,6 +324,7 @@ export function readVideoObject(bytes: Uint8Array): VideoObject | null {
     status: word,
     state: videoStateOf(word),
     seconds,
+    ...(inputMedia === undefined ? {} : { inputMedia }),
     links: removals.count,
     forClient(clientId, state) {
       const changed = applyEdits(text, [...spans, { ...idSpan, text: toJsonString(clientId) }, { ...statusSpan, text: toJsonString(state) }]);

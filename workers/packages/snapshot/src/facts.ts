@@ -3,14 +3,14 @@ import { parsePlain } from "@gray/json";
 /**
  * What Gray knows about a model besides its routes (crates/gray-gateway/src/model_metadata.rs
  * `ModelFacts`, the fields the model listings publish: `GET /v1/models`, the agent setup texts). Two
- * sources, in this order: the model's metadata record (`model_records`, crates/gray-gateway/src/
- * model_records.rs), which the first provider of a model the reference catalog does not know proposes
- * and operators correct; then the reference catalog (frontend/src/catalog/openrouter-models.json), which
- * the server embeds in its binary and gray-jobs bundles (workers/jobs/src/model-reference.ts).
+ * sources, in this order: an operator-reviewed metadata record (`model_records` with `source='operator'`),
+ * then the reference catalog (frontend/src/catalog/openrouter-models.json), which gray-jobs bundles
+ * (workers/jobs/src/model-reference.ts). Provider-proposed rows (`source='provider'`) never take effect
+ * globally.
  *
- * The server works the facts out from both at each request; here the snapshot's writer works them out at
- * each rebuild for the models its routes serve (`SnapshotContent.modelFacts`), so the gateway answers its
- * listings from the snapshot it already holds, without the 1.3 MB catalog in its own bundle.
+ * The snapshot's writer works the facts out at each rebuild for the models its routes serve
+ * (`SnapshotContent.modelFacts`), so the gateway answers its listings from the snapshot it already holds,
+ * without the 1.3 MB catalog in its own bundle.
  */
 export interface ModelFacts {
   readonly name: string | null;
@@ -72,31 +72,37 @@ export function parseModelRecord(text: string): ModelMetadata | null {
 }
 
 /**
- * `model_metadata::facts`: the record's statements, completed by the reference catalog's (its window and
- * maximum output where the record states none, its release time); null when neither source knows the
- * model.
- */
-export function modelFacts(reference: ModelFacts | null, record: ModelMetadata | null): ModelFacts | null {
-  if (reference === null && record === null) return null;
-  const base: ModelFacts = reference ?? { name: null, created: null, context_length: null, max_output_tokens: null, input_modalities: [], output_modalities: [] };
-  if (record === null) return base;
-  return {
-    name: record.name,
-    created: base.created,
-    context_length: record.context_length ?? base.context_length,
-    max_output_tokens: record.max_output_tokens ?? base.max_output_tokens,
-    input_modalities: record.input_modalities,
-    output_modalities: record.output_modalities,
-  };
-}
-
-/**
- * A stored metadata record with who wrote it last (`model_records.source`: `provider` until an operator
- * corrects it, then `operator`; model_records.rs `ModelRecord`).
+ * A stored metadata record with who wrote it last (`model_records.source`: only `operator` records apply
+ * globally; any other source, including legacy `provider` rows, is ignored).
  */
 export interface StoredModelRecord {
   readonly metadata: ModelMetadata;
   readonly source: string;
+}
+
+/** Returns `record.metadata` only when an operator wrote it last; any other source is ignored. */
+function approvedMetadata(record: StoredModelRecord | null): ModelMetadata | null {
+  return record !== null && record.source === "operator" ? record.metadata : null;
+}
+
+/**
+ * `model_metadata::facts`: an operator record's statements, completed by the reference catalog's (its window and
+ * maximum output where the record states none, its release time); null when neither trusted source knows the
+ * model. Legacy or unreviewed `source !== "operator"` records are ignored.
+ */
+export function modelFacts(reference: ModelFacts | null, record: StoredModelRecord | null): ModelFacts | null {
+  const approved = approvedMetadata(record);
+  if (reference === null && approved === null) return null;
+  const base: ModelFacts = reference ?? { name: null, created: null, context_length: null, max_output_tokens: null, input_modalities: [], output_modalities: [] };
+  if (approved === null) return base;
+  return {
+    name: approved.name,
+    created: base.created,
+    context_length: approved.context_length ?? base.context_length,
+    max_output_tokens: approved.max_output_tokens ?? base.max_output_tokens,
+    input_modalities: approved.input_modalities,
+    output_modalities: approved.output_modalities,
+  };
 }
 
 /**
@@ -118,26 +124,20 @@ export interface SnapshotModelLimits extends ModelLimits {
 }
 
 /**
- * `model_metadata::limits`: the limits the reference catalog (`reference`, what it states about the model)
- * and the model's stored record state. A hold below what a request may be billed lets it through unpaid on
- * every route of the model, so only a source Gray answers for bounds a hold: the window and the longest
- * output are the largest the catalog or an operator's record states, raised by a record a provider proposed
- * but never set by one alone. The maximum output is any record's, else the catalog's: it is written into
- * the request.
+ * `model_metadata::limits`: the limits stated by the reference catalog (`reference`) and an operator-reviewed
+ * stored record (`source === "operator"`). Unreviewed `source !== "operator"` rows (including legacy
+ * `provider` rows) are ignored completely so no workspace can truncate `maxOutput` or inflate `window` /
+ * `longestOutput` globally.
  */
 export function modelLimits(reference: ModelFacts | null, record: StoredModelRecord | null): ModelLimits {
-  const proposed = record?.metadata ?? null;
-  const corrected = record !== null && record.source === "operator" ? record.metadata : null;
+  const approved = approvedMetadata(record);
   const reviewed = (catalog: number | null, recorded: (m: ModelMetadata) => number | null): number | null => {
-    const stated = [catalog, corrected === null ? null : recorded(corrected)].filter((n): n is number => n !== null);
-    if (stated.length === 0) return null;
-    const most = Math.max(...stated);
-    const raised = proposed === null ? null : recorded(proposed);
-    return raised === null ? most : Math.max(raised, most);
+    const stated = [catalog, approved === null ? null : recorded(approved)].filter((n): n is number => n !== null);
+    return stated.length === 0 ? null : Math.max(...stated);
   };
   return {
     window: reviewed(reference?.context_length ?? null, (m) => m.context_length),
-    maxOutput: proposed?.max_output_tokens ?? reference?.max_output_tokens ?? null,
+    maxOutput: approved?.max_output_tokens ?? reference?.max_output_tokens ?? null,
     longestOutput: reviewed(reference?.max_output_tokens ?? null, (m) => m.max_output_tokens),
   };
 }

@@ -1,6 +1,6 @@
 import { countOnce, type CountResult, type Region, type RetryTimers, type ShardCountTable, type ShardLocator } from "@gray/account";
 import { ApiError } from "@gray/errors";
-import { keyRateLimit } from "@gray/holds";
+import { freeDisconnectThrottled, keyRateLimit } from "@gray/holds";
 
 /**
  * A key's requests per minute as the server counts them (crates/gray-gateway/src/inference.rs `preflight_with`,
@@ -122,4 +122,13 @@ export function admissionUnavailable(quarantined = false): ApiError {
 export function keyRateRefusal(limit: number, retryAfterMs: number, nowMs: number): ApiError {
   const seconds = BigInt(Math.max(1, Math.ceil(retryAfterMs / 1000)));
   return keyRateLimit(BigInt(limit), seconds, BigInt(Math.floor(nowMs / 1000)));
+}
+
+/**
+ * 429 `free_disconnect_throttled` (CASE-05 T2): dedicated non-RPM refusal sending `Retry-After` only
+ * (no `x-ratelimit-*` headers) when a key's qualifying unbilled-disconnect ratio triggers cooldown.
+ */
+export function freeDisconnectRefusal(retryAfterMs: number, nowMs: number): ApiError {
+  const seconds = BigInt(Math.max(1, Math.ceil(retryAfterMs / 1000)));
+  return freeDisconnectThrottled(seconds, BigInt(Math.floor(nowMs / 1000)));
 }

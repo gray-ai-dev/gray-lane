@@ -53,6 +53,18 @@ export interface AccountSettings {
   readonly projectionIntervalMs: number;
   /** The longest wait between projection retries after failed sends (PROJECTION_RETRY_MAX_MS). */
   readonly projectionRetryMaxMs: number;
+  /** Per-key ratio-based free-disconnect guard window (FREE_DISCONNECT_WINDOW_MS). */
+  readonly freeDisconnectWindowMs: number;
+  /** Per-key ratio-based free-disconnect cooldown (FREE_DISCONNECT_COOLDOWN_MS). */
+  readonly freeDisconnectCooldownMs: number;
+  /** Minimum delivered response bytes for a $0 client_left_unread release to count (FREE_DISCONNECT_MIN_BYTES). */
+  readonly freeDisconnectMinBytes: number;
+  /** Minimum admitted requests in window before ratio throttle can trigger (FREE_DISCONNECT_MIN_VOLUME). */
+  readonly freeDisconnectMinVolume: number;
+  /** Minimum qualifying $0 disconnects in window before ratio throttle can trigger (FREE_DISCONNECT_MIN_COUNT). */
+  readonly freeDisconnectMinCount: number;
+  /** Free-disconnect trigger ratio in basis points (FREE_DISCONNECT_RATIO_BPS, 10000 = 100%). */
+  readonly freeDisconnectRatioBps: number;
 }
 
 export function accountSettings(cfg: GatewayConfig): AccountSettings {
@@ -88,5 +100,11 @@ export function accountSettings(cfg: GatewayConfig): AccountSettings {
     minuteCeilingChunks: cfg.accountMinuteCeilingChunks,
     projectionIntervalMs: cfg.projectionIntervalMs,
     projectionRetryMaxMs: cfg.projectionRetryMaxMs,
+    freeDisconnectWindowMs: cfg.freeDisconnectWindowMs,
+    freeDisconnectCooldownMs: cfg.freeDisconnectCooldownMs,
+    freeDisconnectMinBytes: cfg.freeDisconnectMinBytes,
+    freeDisconnectMinVolume: cfg.freeDisconnectMinVolume,
+    freeDisconnectMinCount: cfg.freeDisconnectMinCount,
+    freeDisconnectRatioBps: cfg.freeDisconnectRatioBps,
   });
 }

@@ -9,7 +9,7 @@ import { type JsonObject, toJsonString } from "@gray/json";
 import { workspaceHome } from "../account.ts";
 import { bodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
-import { admissionUnavailable, keyRateRefusal, type KeyRateCount } from "../key-rate.ts";
+import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal, type KeyRateCount } from "../key-rate.ts";
 import { STACK_BODY_MAX_BYTES, STACK_OVER_LIMIT_SKIP, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { responseHash } from "../lane/hooks.ts";
 import type { Route } from "../routes.ts";
@@ -249,6 +249,9 @@ export async function checkKeyRate(
   if (result.ok) return null;
   if (result.code === "key_rate_limit") {
     return { error: keyRateRefusal(result.limit, result.retryAfterMs, input.clock()), stage: "key_rate" };
+  }
+  if (result.code === "free_disconnect_throttled") {
+    return { error: freeDisconnectRefusal(result.retryAfterMs, input.clock()), stage: "key_rate" };
   }
   if (result.code === "revoked") {
     return { error: new ApiError(401, "api_key_revoked"), stage: "auth" };

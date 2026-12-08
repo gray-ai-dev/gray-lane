@@ -14,7 +14,7 @@ import { HandleWatch } from "@gray/tool-ids";
 import { modelScopeRefusal } from "../auth.ts";
 import { type Body, readBody } from "../body.ts";
 import { withinPhase } from "../budget.ts";
-import { defaultClientLeftGuard, platformTimers } from "../client.ts";
+import { platformTimers } from "../client.ts";
 import { RequestContent } from "../content.ts";
 import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
@@ -27,6 +27,7 @@ import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHea
 import { type ParsedRequest, parseHeld, parseStored } from "../parse.ts";
 import { laneServes, layeredOver, modelCheckPinned, modelCheckUnpinned, preferenceFacts, registeredOf, routingRefused, takeTags, unadmitted, unreadableDefault, unreadablePreference, verifiableUpFront } from "../preference.ts";
 import { preferenceLevels, statedOf } from "../request-routing.ts";
+import { resolveAnthropicBareModel } from "../resolution.ts";
 import { turnStart } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, RANKING_WAIT_MS, rankingMarginMs, snapshotTiming } from "../snapshot.ts";
 import { spoolPlaintext } from "../spool.ts";
@@ -338,36 +339,27 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   }
   // A Gemini request streams by its method, whatever its body says (forward_traced).
   let canonical: CanonicalRequest = protocol === "gemini" ? { ...parsed.canonical, stream: geminiStream(run.path) } : parsed.canonical;
-  // Each model string gives up its tag (`model@pattern`, preference.ts `takeTags`): from here on the body, the
-  // path's model and the chain name the models alone; the request record keeps the list as the client sent it.
+  // Each model string gives up its tag (`model@pattern`, preference.ts `takeTags`), and on Anthropic Messages a bare
+  // model id without a vendor prefix resolves to `anthropic/<id>` when that exact id exists in the catalogue
+  // (`resolveAnthropicBareModel`): from here on the body, the path's model and the chain name the resolved models
+  // alone; `tagged.tags` is left untouched (still empty when no model carried `@`), the raw bytes stay untouched for
+  // receipts and `forwardToEntry`, and the request record keeps `models` as the client sent it.
   const tagged = takeTags(snapshot, canonical.model, parsed.models);
   if (!tagged.ok) return refuse(run, unreadablePreference(tagged.code), "preference");
-  if (tagged.tags.length > 0) {
-    canonical = { ...canonical, model: tagged.model };
-    if (run.facts.pathModel !== null) run.facts.pathModel = tagged.model;
-    else if (isObject(parsed.value)) (parsed.value as JsonObject).model = tagged.model;
+  const resolvedModel = protocol === "anthropic_messages" ? resolveAnthropicBareModel(snapshot, protocol, tagged.model) : tagged.model;
+  const resolvedModels = protocol === "anthropic_messages" ? tagged.models.map((m) => resolveAnthropicBareModel(snapshot, protocol, m)) : tagged.models;
+  if (tagged.tags.length > 0 || resolvedModel !== canonical.model) {
+    canonical = { ...canonical, model: resolvedModel };
+    if (run.facts.pathModel !== null) run.facts.pathModel = resolvedModel;
+    else if (isObject(parsed.value)) (parsed.value as JsonObject).model = resolvedModel;
   }
-  const chain = tagged.models.length === 0 ? [canonical.model] : tagged.models;
+  const chain = resolvedModels.length === 0 ? [canonical.model] : resolvedModels;
   run.facts.model = canonical.model;
   run.facts.stream = canonical.stream;
   run.facts.toolCount = canonical.tools.length;
   run.facts.turnStart = parsed.whole ? turnStart(canonical) : null;
   run.admitting.listedModels = parsed.models;
   run.admitting.laneServed = run.lane === null && laneServes(snapshot, chain, protocol, run.deps.clock());
-
-  if (canonical.stream) {
-    const guard = run.deps.clientLeftGuard ?? defaultClientLeftGuard;
-    const allowed = guard.check(key.keyId, run.deps.clock());
-    if (!allowed.allowed) {
-      return refuse(
-        run,
-        new ApiError(429, "key_rate_limit")
-          .withRetryAfter(BigInt(allowed.retryAfterSeconds))
-          .withMessage("Streaming requests are temporarily throttled for this key after repeated disconnected streams that could not be billed. Retry after the backoff or use non-streaming requests."),
-        "key_rate",
-      );
-    }
-  }
 
   // The key's model scope. A key restricted to some models must allow every model the request lists, not
   // only the one it is served by: which one serves is decided later, by supply the customer does not control.

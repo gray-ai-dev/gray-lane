@@ -15,14 +15,14 @@ import { laneSafeLog } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { withheldTiming } from "../withheld.ts";
 import { videoHoldLifetimeMs } from "../media.ts";
-import { safeAmount } from "../money.ts";
+import { safeAmount, videoReservationOf } from "../money.ts";
 import { orderPlan, planReasons, steering } from "../plan-order.ts";
 import { planPreference, utilityRefusal } from "../preference.ts";
 import { formulaRefusal, sharesOf } from "../request-routing.ts";
 import { recoveryRefusal, shardRestView } from "../rests.ts";
 import { noteEstimates, orderedOf, rankedFeed, rankedWith, rankingBaseAge, rankKeyOf, rankUtility, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, screenConstraints, unselectedOf, utilityRoutesOf, type Route, type UtilityAsk } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
-import type { GatewaySnapshot, KeyRecord } from "../snapshot.ts";
+import { isVideoOfferRoutable, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
 import type { MediaCandidate, Attempt, HeadPermit, ApiRunCore } from "./state.ts";
 import { timing, accounts, endpoints, requestColumns, deadline as runDeadline } from "./io.ts";
 import { refuse } from "./record.ts";
@@ -46,6 +46,9 @@ export async function admit(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
 /** 6. The price bound, the reservation and admission; then dispatch. */
 export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, key: KeyRecord, api: ApiRequest, candidates: readonly MediaCandidate[]): Promise<Response> {
   const { cfg, clock } = run.deps;
+  if (candidates.length === 0 || candidates.some((c) => !isVideoOfferRoutable(c.record, cfg))) {
+    return refuse(run, new ApiError(503, "no_available_provider"), "routes");
+  }
   const requestKey = run.requestKey!;
   const accountKey = ledgerRequestKey(key.workspaceId, requestKey);
   run.accountKey = accountKey;
@@ -78,11 +81,24 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   run.ceiling = requestCeiling(info.maxRequestMicrousd === undefined ? undefined : BigInt(info.maxRequestMicrousd), run.protocol);
   run.admission = "cost_ceiling";
   let reserved: bigint;
-  try {
-    reserved = reservation(api.bound, { input: bound.input, output: bound.output, unit: bound.unit }, run.ceiling);
-  } catch (error) {
-    if (error instanceof ApiError) return refuse(run, error, "cost_ceiling");
-    throw error;
+  if (api.videoPricing !== undefined) {
+    // Per-candidate total hold `max(candidateOutputHold + candidateInputMediaHold)` across passing candidates (Video Protocol v2.5).
+    const passing = candidates
+      .filter((c) => sized.has(c.record.endpointId))
+      .map((c) => ({ quote: c.record.quote, rate: c.priced.rate, cacheTtlAsRequested: c.record.cacheTtlAsRequested }));
+    const calc = videoReservationOf(api.bound, api.videoPricing.inputMedia, passing, cfg.platformFeeBps, run.ceiling);
+    if (!calc.ok) {
+      if (calc.reason === "quote_unavailable") return refuse(run, new ApiError(503, "supplier_quote_unavailable"), "pricing");
+      return refuse(run, new ApiError(400, "request_exceeds_cost_ceiling"), "cost_ceiling");
+    }
+    reserved = calc.reserved;
+  } else {
+    try {
+      reserved = reservation(api.bound, { input: bound.input, output: bound.output, unit: bound.unit }, run.ceiling);
+    } catch (error) {
+      if (error instanceof ApiError) return refuse(run, error, "cost_ceiling");
+      throw error;
+    }
   }
   const amount = safeAmount(reserved);
   if (amount === undefined) return refuse(run, new ApiError(400, "request_exceeds_cost_ceiling"), "cost_ceiling");
@@ -274,12 +290,24 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   }
   // The admission counted the request against its key's minute, refused it for the minute or a revoked key, or
   // no account shard answered (`unavailable`): either way its end makes no second shard count.
-  if (admitted.result.ok || admitted.result.code === "key_rate_limit" || admitted.result.code === "revoked" || admitted.result.code === "unavailable") run.rateOpen = false;
+  if (
+    admitted.result.ok ||
+    admitted.result.code === "key_rate_limit" ||
+    admitted.result.code === "free_disconnect_throttled" ||
+    admitted.result.code === "revoked" ||
+    admitted.result.code === "unavailable"
+  ) {
+    run.rateOpen = false;
+  }
   if (!admitted.result.ok) {
     if (headPermit !== null) run.ctx.waitUntil(headPermit.then((h) => (h.ok ? releasePermit(endpoints(run), run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
     // A media request's hold is its stated bound: no smaller one fits (apis/mod.rs `admit`), so nothing is refit. The
     // key's minute refuses where the server's preflight does (`Stage::KeyRate`); anything else at the hold.
-    return refuse(run, admitRefusal(run, admitted.result, reserved), admitted.result.code === "key_rate_limit" ? "key_rate" : "reservation");
+    return refuse(
+      run,
+      admitRefusal(run, admitted.result, reserved),
+      admitted.result.code === "key_rate_limit" || admitted.result.code === "free_disconnect_throttled" ? "key_rate" : "reservation",
+    );
   }
   run.token = admitted.result.token;
   run.heldMicrousd = admitted.result.held;

@@ -85,8 +85,8 @@ services:
       ACME_DIRECTORY_URLS: "https://dv.acme-v02.api.pki.goog/directory,https://acme-v02.api.letsencrypt.org/directory"
       ACME_STATE_DIR: "/certs"
       ACME_KEY_DIR: "/run/lane/tls"
-      # D45: no e-mail address. Set a measured literal here only if the operator wants one.
-      ACME_EMAIL: "tls@usefallback.com"
+      # D45: measured role address on Gray's domain (GTS requires a contact on ACME accounts).
+      ACME_EMAIL: "tls@gray.ai"
       # D133: Google Trust Services' External Account Binding, from the encrypted env. It only picks
       # which account registers; it never reaches the certificate key.
       ACME_EAB_KID: "${ACME_EAB_KID:-}"
@@ -164,12 +164,13 @@ services:
     # mode (pinned TLS to attested stack VMs, deploy/tee/egress README "Peer mode"), with `-peer-link
     # /run/peerlink/peerlink.sock` (a channel peer is dialed through peerlink's CONNECT, relay-outbound-only §3.2), and
     # nothing else adds either. `-routes` serves the endpoint routes on the socket (/route/<id>/<path> to the host of the
-    # row the lane pushed, docs/design/lane-provider-routes.md §4), and `-route-deny-suffix usefallback.com,gray.ai` keeps every
-    # row off the deployment's own zones: the lane's view admits only rows egress takes under it (@gray/snapshot
+    # row the lane pushed, docs/design/lane-provider-routes.md §4), and `-route-deny-suffix` keeps every
+    # row off the deployment's own and retired zones: the lane's view admits only rows egress takes under it (@gray/snapshot
     # ENTRY_ROUTE_DENY_SUFFIXES). The relay-stack layout's egress has neither (it refuses -routes beside -relay-listen).
-    # `-route-max-body-bytes 26214400` is the /route/ kind's own body bound (docs/design/standard-media-at-entry.md
-    # §2.3): 25 MiB, the lane's largest form (LANE_FORM_MAX_BYTES, @gray/config's default; the gate holds the flag to at
-    # least it), which the entry forwards whole to a provider. The vendor and peer paths keep -max-body-bytes.
+    # `-route-max-body-bytes 67108864` is the /route/ kind's own body bound (docs/design/video-protocol-v2.5.md and
+    # docs/design/standard-media-at-entry.md §2.3): 64 MiB, the lane's largest form (LANE_FORM_MAX_BYTES, @gray/config's
+    # default; the gate holds the flag to at least it), which the entry forwards whole to a provider. The vendor and peer
+    # paths keep -max-body-bytes.
     # `-max-inflight-body-bytes 402653184` (384 MiB) is what egress holds of request bodies at once, past which it
     # answers 503 egress_limit: the forms the lane holds together (LANE_FORM_HELD_MAX_BYTES, 256 MiB, @gray/config's
     # default; egress lets a body go once it is sent and its answer's head came, as the lane lets a form go at that
@@ -177,7 +178,7 @@ services:
     # is the Go runtime's soft limit: the budget and 128 MiB for the runtime and the answers' copy buffers. Ten 24 MiB
     # forms held took egress to 515 to 545 MiB with no limit (that design's §6.1). The gate holds both to these sums.
     entrypoint: ["/usr/local/bin/gray-egress"]
-    command: ["-socket", "/run/gray/egress.sock", "-routes", "-route-deny-suffix", "usefallback.com,gray.ai", "-route-max-body-bytes", "26214400", "-max-body-bytes", "4194304", "-max-inflight-body-bytes", "402653184", "-memory-limit", "536870912"]
+    command: ["-socket", "/run/gray/egress.sock", "-routes", "-route-deny-suffix", "usefallback.com,gray.ai", "-route-max-body-bytes", "67108864", "-max-body-bytes", "4194304", "-max-inflight-body-bytes", "402653184", "-memory-limit", "536870912"]
     volumes:
       # D63: the egress socket, shared with the lane; it holds only the socket.
       - egress-socket:/run/gray

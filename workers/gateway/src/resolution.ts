@@ -1,11 +1,13 @@
 import { ApiError } from "@gray/errors";
+import type { GatewayConfig } from "@gray/config/gateway";
 import { compareUtf8 } from "@gray/json";
+import { LANE_PROTOCOLS } from "@gray/lane";
 import { type CanonicalRequest, type Protocol, endpointPath, isGeneration, reasoningRequested, structured } from "@gray/protocol";
 import { protocolTitle } from "@gray/translation";
-import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS } from "@gray/snapshot";
+import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS, laneServedKey } from "@gray/snapshot";
 import { PRESETS, type Preference } from "@gray/routing";
 import { awaitsMode, laneModel, tierAdmitted } from "./preference.ts";
-import { chatFor, type GatewaySnapshot, type ModeCapabilities, type RouteRecord, routeServes, takesTraffic } from "./snapshot.ts";
+import { chatFor, type GatewaySnapshot, isVideoOfferRoutable, type ModeCapabilities, type RouteRecord, routeServes, takesTraffic } from "./snapshot.ts";
 import type { TranslationRules } from "./translate.ts";
 
 /**
@@ -143,13 +145,58 @@ export function missingCapability(model: string, protocol: Protocol, routes: rea
     .withHelp("models");
 }
 
+const ANTHROPIC_VENDOR_PREFIX = "anthropic/";
+
+/** What `resolveAnthropicBareModel` reads of a snapshot: serving routes, mapped pairs, and confidential-lane pairs. */
+export interface AnthropicCatalogueSnapshot {
+  readonly routes: readonly { readonly model: string; readonly trafficUntil?: number }[];
+  readonly mapped?: readonly { readonly model: string }[];
+  readonly laneServed?: Readonly<Record<string, number>>;
+}
+
+/**
+ * Whether `model` exists in Gray's live/mapped catalogue (`unrouted`'s rule): at least one serving route (excluding
+ * statically uncovered stack placeholders, `STACK_UNCOVERED_TRAFFIC_UNTIL_MS`), a mapped pair, or a confidential-lane
+ * pair.
+ */
+function catalogueHasModel(snapshot: AnthropicCatalogueSnapshot, model: string): boolean {
+  if (snapshot.routes.some((r) => r.model === model && r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS)) return true;
+  if (snapshot.mapped?.some((m) => m.model === model) === true) return true;
+  const served = snapshot.laneServed;
+  return served !== undefined && LANE_PROTOCOLS.some((p) => Object.hasOwn(served, laneServedKey(model, p)));
+}
+
+/**
+ * Resolves a bare model id (no `/` vendor prefix) on the Anthropic Messages API (`POST /v1/messages` and
+ * `POST /v1/messages/count_tokens`) to `anthropic/<id>` when that exact id exists in Gray's catalogue.
+ *
+ * Exact match only (no case-folding, no trimming, no fuzzy matching). An id that already contains `/`, an id
+ * that already exists verbatim in the catalogue, any other protocol, or any bare id whose `anthropic/<id>` is
+ * absent from the catalogue is returned unchanged so unknown bare ids still receive `404 model_not_found`.
+ */
+export function resolveAnthropicBareModel(snapshot: AnthropicCatalogueSnapshot, protocol: Protocol, model: string): string {
+  if (protocol !== "anthropic_messages" || model.length === 0 || model.includes("/")) return model;
+  if (catalogueHasModel(snapshot, model)) return model;
+  const prefixed = `${ANTHROPIC_VENDOR_PREFIX}${model}`;
+  return catalogueHasModel(snapshot, prefixed) ? prefixed : model;
+}
+
 /**
  * `policy`: the operator's translation policy; an API it lets reach a served one is named as a path
  * the model can be called through, as one that serves it natively is. `preference`: the request's layered preference,
  * which tells a model left without a route only because the request named no routing mode (`modeRequired`); without
  * it that model's answer is `no_available_provider`.
  */
-export function unrouted(snapshot: GatewaySnapshot, request: CanonicalRequest, protocol: Protocol, nowMs: number, mediaUnknown: boolean, policy?: TranslationRules, preference?: Preference): ApiError {
+export function unrouted(
+  snapshot: GatewaySnapshot,
+  request: CanonicalRequest,
+  protocol: Protocol,
+  nowMs: number,
+  mediaUnknown: boolean,
+  policy?: TranslationRules,
+  preference?: Preference,
+  laneVideoV25Wire: GatewayConfig["laneVideoV25Wire"] = "on",
+): ApiError {
   const model = request.model;
   // Whether Gray's confidential VM serves the model on this API there (`laneModel`): a pause here says so, and a model
   // this gateway does not know is served there. The lane's own snapshot carries no lane pairs, so in lane mode never.
@@ -162,9 +209,9 @@ export function unrouted(snapshot: GatewaySnapshot, request: CanonicalRequest, p
   // in `snapshot.mapped`) still hit the `mapped` check below and answer 503 with `Retry-After`.
   const serving = routes.filter((r) => r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS);
   const servingUnexpired = serving.filter((r) => routeServes(r.expiresAt, nowMs));
-  // Live: the routes that may get traffic. One past its traffic limit proves nothing and names no path: no request
-  // reaches it (routes.ts `releaseOutdated`).
-  const live = servingUnexpired.filter((r) => takesTraffic(r, nowMs));
+  // Live: the routes that may get traffic (including the Video v2.5 wire-flag eligibility guard). One past its traffic
+  // limit or blocked by `LANE_VIDEO_V25_WIRE=off` proves nothing and names no path: no request reaches it.
+  const live = servingUnexpired.filter((r) => takesTraffic(r, nowMs) && isVideoOfferRoutable(r, { laneVideoV25Wire }));
   // The upstream protocols that could serve a request through `protocol`: itself, and the translation
   // targets the rules allow for the model (the operator's, or the confidential entry's own).
   const targets: Protocol[] = [protocol, ...(policy?.upstreams(model, protocol) ?? [])];
@@ -186,12 +233,18 @@ export function unrouted(snapshot: GatewaySnapshot, request: CanonicalRequest, p
     if (missing !== null) return missing;
     // A mode would let a live route here serve, and no unexpired route here serves without one: a route the request may
     // use that is resting or out of traffic for now keeps the answer a pause.
-    if (preference !== undefined && here.some((r) => awaitsMode(preference, r)) && !unexpired.some((r) => reaches(r) && tierAdmitted(preference, r))) return modeRequired(model);
+    if (preference !== undefined && here.some((r) => awaitsMode(preference, r)) && !unexpired.some((r) => reaches(r) && isVideoOfferRoutable(r, { laneVideoV25Wire }) && tierAdmitted(preference, r))) return modeRequired(model);
     return noProvider(model, atLane);
   }
-  // Its serving routes here have not expired, and every one is past its release traffic window (not availability-down,
-  // which falls through to `noProvider` with Retry-After): a pause with no time to name.
-  if (servingUnexpired.some((r) => reaches(r) && r.availabilityDown !== true)) return noProviderUndated(model, atLane);
+  // Its serving routes here have not expired, and every one is past its release traffic window or requires v2.5 wire
+  // (not merely availability-down on an otherwise routable offer, which falls through to `noProvider` with Retry-After):
+  // a pause with no time to name.
+  if (
+    servingUnexpired.some((r) => reaches(r) && r.availabilityDown !== true) &&
+    !servingUnexpired.some((r) => reaches(r) && r.availabilityDown === true && isVideoOfferRoutable(r, { laneVideoV25Wire }))
+  ) {
+    return noProviderUndated(model, atLane);
+  }
   // A provider maps the model on this API (or on a translation target), but its route is not verified
   // now: a pause, not a wrong API (`GatewaySnapshot.mapped`). A snapshot without the pairs says it by its serving routes.
   const mapped = snapshot.mapped;

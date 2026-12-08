@@ -5,7 +5,7 @@ import { asksForStructuredOutput } from "@gray/trust";
 import { type ClientPresence, ClientStream, type StreamTimers } from "./client.ts";
 import type { AnswerInspector, GateRequest } from "./gate.ts";
 import { NullUsageWatch, TeeListener, watchesNulls } from "./nulls.ts";
-import { type LimitSource, UpstreamReader } from "./relay.ts";
+import { drainLivenessSilenceMs, hasNonWhitespaceTextBytes, type LimitSource, UpstreamReader } from "./relay.ts";
 import type { AnswerShare, Retained } from "./retained.ts";
 import type { AnswerSink } from "./sinks.ts";
 
@@ -215,7 +215,7 @@ export type AnswerRead =
       /** Gray's own request deadline ended the read (`read_whole`'s `cut_by_deadline`). */
       readonly cutByDeadline?: boolean;
     }
-  | { readonly kind: "client_left"; readonly why: string; readonly received: number };
+  | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly upstreamAlive?: boolean };
 
 /** The rest of the answer after its end checks, written to the client: whether it took all of it. */
 export interface AnswerDelivery {
@@ -240,6 +240,8 @@ export class AnswerRelay {
   private client: ClientStream | null = null;
   /** The client left or stopped reading after the start. */
   private gone = false;
+  /** Last clock time when a non-empty chunk arrived after the client left (for T1 `buffered_delivering` liveness). */
+  private lastProgressAfterLeaveAt: number | null = null;
   /** The most bytes held back at once (the record's `heldBytes`). */
   heldMost = 0;
 
@@ -283,8 +285,11 @@ export class AnswerRelay {
       const next = await this.upstream.next(until, this.input.silenceMs, !draining);
       if (next.kind === "left" && terminal) continue;
       if (next.kind === "chunk") {
+        const wasGone = presence.gone;
         const ended = await this.take(next.bytes);
         if (ended !== null) return ended;
+        // R2: count post-disconnect liveness strictly on validated non-whitespace JSON content, never whitespace keepalives.
+        if (wasGone && hasNonWhitespaceTextBytes(next.bytes)) this.lastProgressAfterLeaveAt = this.input.clock();
         continue;
       }
       if (next.kind === "eof") break;
@@ -605,7 +610,12 @@ export class AnswerRelay {
   private left(): AnswerRead {
     this.upstream.cancel();
     this.forget();
-    return { kind: "client_left", why: "client_left_unread", received: this.received };
+    const livenessBound = drainLivenessSilenceMs(this.input.drainMs);
+    const upstreamAlive =
+      this.lastProgressAfterLeaveAt !== null &&
+      livenessBound > 0 &&
+      this.input.clock() - this.lastProgressAfterLeaveAt <= livenessBound;
+    return { kind: "client_left", why: "client_left_unread", received: this.received, upstreamAlive };
   }
 
   /** Lets go of what the answer held. */

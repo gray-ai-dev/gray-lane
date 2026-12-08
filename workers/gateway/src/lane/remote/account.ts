@@ -14,7 +14,25 @@ import {
   settleResultOf,
 } from "@gray/lane-wire";
 import type { AdmitInput, AdmitResult, CountInput, CountResult, Region, ReleaseInput, ReleaseResult, SettleInput, SettleResult, ShardAddress, ShardLocator, ShardRpc } from "@gray/account";
-import { BridgeClient, type BridgeClientOptions } from "./client.ts";
+import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
+
+/**
+ * Release detail keys added for CASE-05 per-key free-disconnect throttling. An older lane-bridge
+ * whose strict `laneReleaseDetailSchema` predates them rejects `account.release` with HTTP 400
+ * `bad_request` naming only a non-empty subset of these keys under `path: ["detail"]`.
+ */
+const DOWNGRADABLE_RELEASE_DETAIL_KEYS = new Set<string>(["bytes_delivered", "free_disconnect_class"]);
+
+function isUnrecognizedReleaseDetailKeysError(error: unknown): error is BridgeCallError {
+  return (
+    error instanceof BridgeCallError &&
+    error.status === 400 &&
+    (error.bridgeCode === "bad_request" || error.bridgeCode === null) &&
+    error.unrecognizedKeys !== null &&
+    error.unrecognizedKeys.length > 0 &&
+    error.unrecognizedKeys.every((key) => DOWNGRADABLE_RELEASE_DETAIL_KEYS.has(key))
+  );
+}
 
 /**
  * The account shards over the bridge (design v2 section D, M16): an implementation of the gateway's
@@ -70,7 +88,38 @@ export class AccountShardRpc extends BridgeClient implements ShardRpc {
 
   async release(input: ReleaseInput): Promise<ReleaseResult> {
     const target = accountTarget(this.#address);
-    return releaseResultOf(await this.call("account.release", bridgeCall("account.release", target), releaseInputDtoOf(input)));
+    const dto = releaseInputDtoOf(input);
+    const hasNewDetailFields =
+      dto.detail !== null &&
+      (Object.hasOwn(dto.detail, "bytes_delivered") || Object.hasOwn(dto.detail, "free_disconnect_class"));
+    try {
+      return releaseResultOf(
+        await this.call(
+          "account.release",
+          bridgeCall("account.release", target),
+          dto,
+          hasNewDetailFields ? { readUnrecognizedKeysOn400: ["detail"] } : {},
+        ),
+      );
+    } catch (error) {
+      if (!hasNewDetailFields || !isUnrecognizedReleaseDetailKeysError(error)) throw error;
+      // Mixed-version / rollback safety (CASE-05 R1): an older lane-bridge whose strict detail schema
+      // predates `bytes_delivered` / `free_disconnect_class` rejected the release with 400. Strip only
+      // those two additive fields, warn, and retry once so the customer's hold never sticks open.
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "lane_account_release_detail_downgraded",
+          unrecognized_keys: error.unrecognizedKeys,
+        }),
+      );
+      const { bytes_delivered: _b, free_disconnect_class: _c, ...rest } = dto.detail!;
+      const downgraded = {
+        ...dto,
+        detail: Object.keys(rest).length === 0 ? null : rest,
+      };
+      return releaseResultOf(await this.call("account.release", bridgeCall("account.release", target), downgraded));
+    }
   }
 }
 

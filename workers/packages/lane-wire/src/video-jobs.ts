@@ -43,16 +43,34 @@ export const VIDEO_DUE_TARGET = "video-due";
 /** Gray's job id (`@gray/media` `videoJobId`): `video_` and 32 lower hex digits. */
 export const VIDEO_JOB_ID_PATTERN = /^video_[0-9a-f]{32}$/;
 /**
- * The provider's job id (standard v2 clause 11.10): 1 to 256 characters of `[A-Za-z0-9_.:-]`, not `.` or `..`. It
+ * The provider's job id (standard v2 clause 11.10; Video Protocol v2.5): 1 to 512 characters of `[A-Za-z0-9_.:-]`, not `.` or `..`. It
  * is a path segment of the retrieve and content requests (`<create path>/<id>`), so nothing in it can change a URL.
  */
-export const VIDEO_PROVIDER_JOB_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,256}$/;
+export const VIDEO_PROVIDER_JOB_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,512}$/;
 /** A video `size` as the decoder normalises it (`@gray/media` `normalSize`): `WIDTHxHEIGHT`, 2 to 5 digits a side. */
 export const VIDEO_SIZE_PATTERN = /^[1-9][0-9]{1,4}x[1-9][0-9]{1,4}$/;
 /** The most seconds a create may hold (`@gray/media`'s `seconds` bound). */
 export const VIDEO_SECONDS_MAX = 600;
 /** How long a lease lasts: a background poll's (`video.due`) and a settlement's (`video.update` with `take`). */
 export const VIDEO_LEASE_MS = 60_000;
+/**
+ * Paired per-round timeout budgets inside `VIDEO_LEASE_MS` (60 s) for background video maintenance
+ * (`workers/gateway/src/lane/video-jobs.ts`). The sum (`5 + 15 + 12 + 18 = 50 s`) stays strictly
+ * below `VIDEO_LEASE_MS` with 10 s of headroom for `video.due` (`LANE_VIDEO_DUE_CALL_MS = 5 s`),
+ * `video.update`, and clock skew, and every inner call is dynamically clamped to remaining round budget.
+ */
+export const VIDEO_CREDENTIAL_TIMEOUT_MS = 5_000;
+export const VIDEO_ROUND_POLL_TIMEOUT_MS = 15_000;
+export const VIDEO_PROBE_TIMEOUT_MS = 12_000;
+export const VIDEO_SETTLE_BUDGET_MS = 18_000;
+/** Minimum remaining pre-settle budget required to start a `/content` probe in the same round (else defer to next round). */
+export const VIDEO_PROBE_MIN_REMAINING_MS = 1_000;
+/** Hard ceiling on one background poll/probe/settle round (`< VIDEO_LEASE_MS`). */
+export const VIDEO_ROUND_BUDGET_MS =
+  VIDEO_CREDENTIAL_TIMEOUT_MS +
+  VIDEO_ROUND_POLL_TIMEOUT_MS +
+  VIDEO_PROBE_TIMEOUT_MS +
+  VIDEO_SETTLE_BUDGET_MS;
 /** The most jobs one `video.due` leases (section 2.7: "up to four due jobs"). */
 export const VIDEO_DUE_MAX_JOBS = 4;
 /** The request bound of `video.put`: the hold token, the evidence (MAX_EVIDENCE_BYTES) and the projection columns. */
@@ -97,7 +115,7 @@ const id = z.string().regex(ID_PATTERN, "an id is 1-128 characters of [A-Za-z0-9
 const jobId = z.string().regex(VIDEO_JOB_ID_PATTERN, "a job id is video_ and 32 lower hex digits");
 const providerJobId = z
   .string()
-  .regex(VIDEO_PROVIDER_JOB_ID_PATTERN, "a provider job id is 1-256 characters of [A-Za-z0-9_.:-]")
+  .regex(VIDEO_PROVIDER_JOB_ID_PATTERN, "a provider job id is 1-512 characters of [A-Za-z0-9_.:-]")
   .refine((value) => value !== "." && value !== "..", "a provider job id is not . or ..");
 const model = z
   .string()
@@ -107,10 +125,27 @@ const replica = z.bigint().min(1n).max(BigInt(ENTRY_REPLICA_MAX));
 const generation = z.bigint().min(1n).max(BigInt(Number.MAX_SAFE_INTEGER));
 const seconds = z.bigint().min(1n).max(BigInt(VIDEO_SECONDS_MAX));
 
+/** Optional input-media counts held or billed on a video job (Video Protocol v2.5 composite billing). */
+export const videoInputMediaCountsSchema = z
+  .object({
+    input_images: uintSchema.optional(),
+    input_video_seconds: uintSchema.optional(),
+    input_audio_seconds: uintSchema.optional(),
+  })
+  .strict();
+export type VideoInputMediaCountsDto = z.infer<typeof videoInputMediaCountsSchema>;
+export interface LaneVideoInputMediaCounts {
+  readonly input_images?: number;
+  readonly input_video_seconds?: number;
+  readonly input_audio_seconds?: number;
+}
+
+const INPUT_MEDIA_KEYS = ["input_images", "input_video_seconds", "input_audio_seconds"] as const;
+
 /**
  * Why `text` is not a video job's frozen evidence, or null: the ledger's FinalizationEvidence in its stored form (so no
  * member the reader would skip rides along), of `open_ai_videos` billed in `seconds`, whose raw usage is `{seconds}`
- * alone, within the ledger's bound, and with no URL anywhere in it.
+ * (optionally with `input_media`), within the ledger's bound, and with no URL anywhere in it.
  */
 export function videoEvidenceProblem(text: string): string | null {
   if (new TextEncoder().encode(text).byteLength > MAX_EVIDENCE_BYTES) return `evidence is at most ${MAX_EVIDENCE_BYTES} UTF-8 bytes`;
@@ -120,8 +155,23 @@ export function videoEvidenceProblem(text: string): string | null {
   if (evidence.protocol !== "open_ai_videos") return "evidence is of open_ai_videos";
   if (evidence.unit !== "seconds") return "evidence bills seconds";
   const raw = evidence.raw_usage;
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).join(",") !== "seconds" || typeof (raw as Record<string, unknown>).seconds !== "bigint") {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return "evidence's raw usage is {seconds} alone";
+  }
+  const rawObj = raw as Record<string, unknown>;
+  const rawKeys = Object.keys(rawObj);
+  if (typeof rawObj.seconds !== "bigint" || rawKeys.some((k) => k !== "seconds" && k !== "input_media")) {
+    return "evidence's raw usage is {seconds} alone";
+  }
+  if (rawObj.input_media !== undefined) {
+    const im = rawObj.input_media;
+    if (im === null || typeof im !== "object" || Array.isArray(im)) return "evidence's raw usage input_media must be an object";
+    const imObj = im as Record<string, unknown>;
+    for (const [k, v] of Object.entries(imObj)) {
+      if (!(INPUT_MEDIA_KEYS as readonly string[]).includes(k) || typeof v !== "bigint" || v < 0n) {
+        return "evidence's raw usage input_media holds only non-negative counts";
+      }
+    }
   }
   if (holdsUrl(text)) return "evidence holds no URL";
   return null;
@@ -153,6 +203,10 @@ const createMembers = {
   credential_generation: generation,
   provider_job_id: providerJobId,
   seconds_held: seconds,
+  /** Explicit `seconds` requested by the caller, when stated (used for v2.5 omitted-seconds completion fallback). */
+  seconds_requested: seconds.nullable().optional(),
+  /** Conservative upper-bound input-media counts included in the hold when the offer prices `input_unit_prices`. */
+  input_media_held: videoInputMediaCountsSchema.optional(),
   size: z.string().regex(VIDEO_SIZE_PATTERN, "a size is WIDTHxHEIGHT").nullable(),
   state: z.enum(VIDEO_JOB_STATES),
   failure: z.enum(VIDEO_JOB_FAILURES).nullable(),
@@ -196,6 +250,8 @@ export const videoJobSchema = z
     billing_reason: z.enum(BILLING_REASONS).nullable(),
     /** The seconds charged: fixed when billing moves to `settling`, at most the held seconds. */
     seconds_billed: uintSchema.nullable(),
+    /** Optional billed input-media counts fixed when billing moves to `settling`, each at most `input_media_held`. */
+    input_media_billed: videoInputMediaCountsSchema.nullable().optional(),
     /** What the account shard charged, in micro-USD: set when billing moves to `settled`. */
     charged_microusd: uintSchema.nullable(),
     updated_at_ms: uintSchema,
@@ -278,6 +334,7 @@ export const videoJobChangeSchema = z
     billing: z.enum(VIDEO_JOB_BILLINGS).exclude(["pending"]).optional(),
     billing_reason: z.enum(BILLING_REASONS).optional(),
     seconds_billed: uintSchema.optional(),
+    input_media_billed: videoInputMediaCountsSchema.optional(),
     charged_microusd: uintSchema.optional(),
   })
   .strict();
@@ -338,6 +395,8 @@ export interface LaneVideoJobCreate {
   readonly credentialGeneration: number;
   readonly providerJobId: string;
   readonly secondsHeld: number;
+  readonly secondsRequested?: number | null;
+  readonly inputMediaHeld?: LaneVideoInputMediaCounts;
   readonly size: string | null;
   readonly state: VideoJobState;
   readonly failure: VideoJobFailure | null;
@@ -354,6 +413,7 @@ export interface LaneVideoJob extends LaneVideoJobCreate {
   readonly billing: VideoJobBilling;
   readonly billingReason: VideoBillingReason | null;
   readonly secondsBilled: number | null;
+  readonly inputMediaBilled?: LaneVideoInputMediaCounts | null;
   readonly chargedMicrousd: number | null;
   readonly updatedAtMs: number;
   readonly completedAtMs: number | null;
@@ -370,7 +430,28 @@ export interface LaneVideoJobChange {
   readonly billing?: Exclude<VideoJobBilling, "pending">;
   readonly billingReason?: VideoBillingReason;
   readonly secondsBilled?: number;
+  readonly inputMediaBilled?: LaneVideoInputMediaCounts;
   readonly chargedMicrousd?: number;
+}
+
+function inputMediaDtoOf(counts: LaneVideoInputMediaCounts | undefined): VideoInputMediaCountsDto | undefined {
+  if (counts === undefined) return undefined;
+  const out: Record<string, bigint> = {};
+  for (const k of INPUT_MEDIA_KEYS) {
+    const v = counts[k];
+    if (v !== undefined) out[k] = big(v, `inputMedia.${k}`);
+  }
+  return Object.keys(out).length > 0 ? (out as VideoInputMediaCountsDto) : undefined;
+}
+
+function inputMediaOf(dto: VideoInputMediaCountsDto | null | undefined): LaneVideoInputMediaCounts | undefined {
+  if (dto === undefined || dto === null) return undefined;
+  const out: Record<string, number> = {};
+  for (const k of INPUT_MEDIA_KEYS) {
+    const v = dto[k];
+    if (v !== undefined) out[k] = num(v, `input_media.${k}`);
+  }
+  return Object.keys(out).length > 0 ? (out as LaneVideoInputMediaCounts) : undefined;
 }
 
 /**
@@ -380,6 +461,7 @@ export interface LaneVideoJobChange {
 export function videoPutRequestDtoOf(job: LaneVideoJobCreate, nextPollAtMs: number): VideoPutRequestDto {
   const own = new Set<string>(VIDEO_LEDGER_COLUMNS_OWN);
   const columns: LaneSettleMeta = laneSettleMetaOf(Object.fromEntries(Object.entries(job.ledgerColumns).filter(([key]) => !own.has(key)))) ?? {};
+  const inputMediaHeld = inputMediaDtoOf(job.inputMediaHeld);
   return checked(videoPutRequestSchema, {
     job: {
       id: job.id,
@@ -395,6 +477,8 @@ export function videoPutRequestDtoOf(job: LaneVideoJobCreate, nextPollAtMs: numb
       credential_generation: big(job.credentialGeneration, "credentialGeneration"),
       provider_job_id: job.providerJobId,
       seconds_held: big(job.secondsHeld, "secondsHeld"),
+      ...(job.secondsRequested !== undefined ? { seconds_requested: bigOrNull(job.secondsRequested, "secondsRequested") } : {}),
+      ...(inputMediaHeld !== undefined ? { input_media_held: inputMediaHeld } : {}),
       size: job.size,
       state: job.state,
       failure: job.failure,
@@ -427,6 +511,8 @@ export function videoUpdateRequestDtoOf(input: {
   if (c.billing !== undefined) change.billing = c.billing;
   if (c.billingReason !== undefined) change.billing_reason = c.billingReason;
   if (c.secondsBilled !== undefined) change.seconds_billed = big(c.secondsBilled, "secondsBilled");
+  const inputMediaBilled = inputMediaDtoOf(c.inputMediaBilled);
+  if (inputMediaBilled !== undefined) change.input_media_billed = inputMediaBilled;
   if (c.chargedMicrousd !== undefined) change.charged_microusd = big(c.chargedMicrousd, "chargedMicrousd");
   return checked(videoUpdateRequestSchema, {
     id: input.id,
@@ -458,6 +544,8 @@ export function videoJobOf(dto: VideoJobDto): LaneVideoJob {
     credentialGeneration: num(dto.credential_generation, "credential_generation"),
     providerJobId: dto.provider_job_id,
     secondsHeld: num(dto.seconds_held, "seconds_held"),
+    ...(dto.seconds_requested !== undefined ? { secondsRequested: numOrNull(dto.seconds_requested, "seconds_requested") } : {}),
+    ...(dto.input_media_held !== undefined ? { inputMediaHeld: inputMediaOf(dto.input_media_held) } : {}),
     size: dto.size,
     state: dto.state,
     failure: dto.failure,
@@ -470,6 +558,7 @@ export function videoJobOf(dto: VideoJobDto): LaneVideoJob {
     billing: dto.billing,
     billingReason: dto.billing_reason,
     secondsBilled: numOrNull(dto.seconds_billed, "seconds_billed"),
+    ...(dto.input_media_billed !== undefined ? { inputMediaBilled: inputMediaOf(dto.input_media_billed) ?? null } : {}),
     chargedMicrousd: numOrNull(dto.charged_microusd, "charged_microusd"),
     updatedAtMs: num(dto.updated_at_ms, "updated_at_ms"),
     completedAtMs: numOrNull(dto.completed_at_ms, "completed_at_ms"),

@@ -23,12 +23,14 @@ import { base64Url, base64UrlBytes } from "@gray/lane-wire";
  * - Valid co-signature (unpinned cold start): takes a per-relay-bounded co-signed unverified budget
  *   (`perKeyset = 4`, `cosignedUnverifiedPerRelay = 8` across keysets, isolated from both pinned and legacy unsigned
  *   pools) and preempts unsigned unverified sessions of that relay.
+ * - Missing co-signature when relay has registered bridge keys (`bridgeKeys.length > 0`): refused with 403
+ *   `peer_attach_bridge_required` before touching any pool (no unsigned cold-start admission).
  * - Invalid co-signature (when bridge keys are loaded): forces one rate-limited cache refresh and re-verifies once
  *   before returning 403 `peer_attach_forged`, never falling back to the unsigned pool.
- * - Bridge keys unavailable at boot (`bridgeKeysOf(relay) === null`): co-signed attaches fall back to the unsigned
- *   cold-start pool as legacy rather than being refused for bridge unavailability.
- * - Legacy unsigned attach (no `x-gray-peer-attach-bridge`): bounded unsigned cold-start pool (`2/relay`, `2/keyset`,
- *   `64` total), never replacing an active/held session id (only a `missed` record of the same `(relay, keyset)`).
+ * - Bridge keys unavailable at boot (`bridgeKeysOf(relay) === null`) or relay with no registered bridge keys
+ *   (`bridgeKeys.length === 0`): falls back to the strictly bounded legacy unsigned cold-start pool (`2/relay`,
+ *   `2/keyset`, `64` total), never exposed on `/v1/peer/relays/<relay>/boots`, and never replacing an active/held
+ *   session id (only a `missed` record of the same `(relay, keyset)`).
  * - Redial monotonicity & clock skew: non-decreasing `issued_ms` (equal or greater) is accepted when replacing a pinned
  *   or co-signed session of the same `(relay, keyset)` without downgrading a live/held pinned session (strictly older
  *   `issued_ms`, downgrades from a live/held pinned session, and cross-relay/keyset redials are refused); a pinned or
@@ -302,7 +304,7 @@ export type AttachVerdict =
   | { readonly ok: true; readonly state: SessionState; readonly cosigned: boolean; readonly preempted: readonly string[] }
   | { readonly ok: false; readonly status: 403 | 404 | 429; readonly code: AttachRefusal };
 
-export type AttachRefusal = "peer_relay_unknown" | "peer_keyset_refused" | "peer_attach_forged" | "peer_attach_busy";
+export type AttachRefusal = "peer_relay_unknown" | "peer_keyset_refused" | "peer_attach_forged" | "peer_attach_bridge_required" | "peer_attach_busy";
 
 /** What `promote` and `refuse` ask peerlink to do. */
 export interface SessionChanges {
@@ -455,27 +457,41 @@ export class PeerSessions {
       verifiedPin = pin;
       state = "pinned";
     } else {
-      // Unpinned cold-start path: verify optional LANE_BRIDGE_KEY_SEED co-signature BEFORE touching any pool.
-      // - If bridge keys are loaded (`!== null`): on mismatch, force one rate-limited refresh and re-verify
-      //   once before returning a hard 403 (never falling back to unsigned).
-      // - If bridge keys have not loaded yet (`=== null`, e.g. lane-bridge unreachable at boot): fall back to legacy unsigned.
-      if (bridgeSignature !== null) {
-        let bridgeKeys = this.#deps.bridgeKeysOf?.(claims.relay) ?? null;
-        if (bridgeKeys !== null) {
-          let verified = bridgeKeys.length > 0 && (await verifyAttachBridge(bridgeKeys, claims, bridgeSignature));
-          if (!verified && this.#deps.refreshBridgeKeysOnMismatch !== undefined) {
-            const refreshed = await this.#deps.refreshBridgeKeysOnMismatch();
-            if (refreshed) {
-              bridgeKeys = this.#deps.bridgeKeysOf?.(claims.relay) ?? null;
-              verified = bridgeKeys !== null && bridgeKeys.length > 0 && (await verifyAttachBridge(bridgeKeys, claims, bridgeSignature));
-            }
-          }
-          if (bridgeKeys !== null && !verified) {
-            this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "bridge_cosign_invalid" });
-            return { ok: false, status: 403, code: "peer_attach_forged" };
-          }
-          if (verified) cosigned = true;
+      // Unpinned cold-start path: verify LANE_BRIDGE_KEY_SEED co-signature BEFORE touching any pool.
+      // - If the relay has registered bridge keys (`bridgeKeys.length > 0`) and `x-gray-peer-attach-bridge` is omitted:
+      //   refuse 403 `peer_attach_bridge_required` immediately without admitting into the unsigned cold-start pool.
+      // - If bridge keys are loaded (`!== null`) and a co-signature is presented: on mismatch, force one rate-limited
+      //   refresh and re-verify once before returning a hard 403 (never falling back to unsigned).
+      // - If bridge keys have not loaded yet (`=== null`, e.g. lane-bridge unreachable at boot) or this relay has no
+      //   registered bridge keys (`length === 0`) and no co-signature was sent: fall back to legacy unsigned (bounded
+      //   and never exposed on `/v1/peer/relays/<relay>/boots`).
+      let bridgeKeys = this.#deps.bridgeKeysOf?.(claims.relay) ?? null;
+      if (bridgeSignature === null) {
+        if (bridgeKeys !== null && bridgeKeys.length > 0) {
+          this.#deps.log({
+            level: "warn",
+            event: "lane_peer_attach_refused",
+            relay: claims.relay,
+            keyset_digest: claims.keyset,
+            code: "peer_attach_bridge_required",
+            reason: "bridge_cosign_missing",
+          });
+          return { ok: false, status: 403, code: "peer_attach_bridge_required" };
         }
+      } else if (bridgeKeys !== null) {
+        let verified = bridgeKeys.length > 0 && (await verifyAttachBridge(bridgeKeys, claims, bridgeSignature));
+        if (!verified && this.#deps.refreshBridgeKeysOnMismatch !== undefined) {
+          const refreshed = await this.#deps.refreshBridgeKeysOnMismatch();
+          if (refreshed) {
+            bridgeKeys = this.#deps.bridgeKeysOf?.(claims.relay) ?? null;
+            verified = bridgeKeys !== null && bridgeKeys.length > 0 && (await verifyAttachBridge(bridgeKeys, claims, bridgeSignature));
+          }
+        }
+        if (bridgeKeys !== null && !verified) {
+          this.#deps.log({ level: "warn", event: "lane_peer_attach_refused", relay: claims.relay, keyset_digest: claims.keyset, code: "peer_attach_forged", reason: "bridge_cosign_invalid" });
+          return { ok: false, status: 403, code: "peer_attach_forged" };
+        }
+        if (verified) cosigned = true;
       }
       state = "unverified";
     }
@@ -758,14 +774,16 @@ export class PeerSessions {
   }
 
   /**
-   * The keysets of `relay` that have sessions peerlink holds (`isHeld`), the newest boot first (first seen, then latest
-   * attach), each with those sessions by state, its open streams (peerlink's count at the last sync: requests and
-   * tunnels) and when it was first seen.
+   * The verified keysets of `relay` that have sessions peerlink holds (`isHeld`) — pinned or bridge-co-signed only,
+   * never unverified unsigned sessions — the newest boot first (first seen, then latest attach), each with those
+   * sessions by state, its open streams (peerlink's count at the last sync: requests and tunnels) and when it was first
+   * seen.
    */
   keysetsOf(relay: string): readonly { readonly keyset: string; readonly pinned: number; readonly unverified: number; readonly streams: number; readonly firstSeenMs: number }[] {
     const by = new Map<string, { keyset: string; pinned: number; unverified: number; streams: number; firstSeenMs: number; newest: number }>();
     for (const s of this.#sessions.values()) {
       if (s.relay !== relay || !isHeld(s)) continue;
+      if (s.state !== "pinned" && !s.cosigned) continue;
       const row = by.get(s.keyset) ?? { keyset: s.keyset, pinned: 0, unverified: 0, streams: 0, firstSeenMs: this.firstSeenOf(relay, s.keyset) ?? s.attachedMs, newest: 0 };
       if (s.state === "pinned") row.pinned += 1;
       else row.unverified += 1;

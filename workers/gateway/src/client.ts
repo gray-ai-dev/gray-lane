@@ -1,7 +1,27 @@
+import {
+  AFTER_CLIENT_LEFT_CLOCK_SKEW_MS,
+  AFTER_CLIENT_LEFT_FINALIZE_RESERVE_MS,
+  AFTER_CLIENT_LEFT_MS,
+  AFTER_CLIENT_LEFT_RECORD_RESERVE_MS,
+  AFTER_CLIENT_LEFT_SLACK_MS,
+  afterClientLeftDrainMs,
+  afterClientLeftFinalizeReserveMs,
+  effectiveRecordReserveMs,
+} from "@gray/config/gateway";
 import { toJsonString } from "@gray/json";
 import { bytesPerToken } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
-import { LRUCache } from "lru-cache";
+
+export {
+  AFTER_CLIENT_LEFT_CLOCK_SKEW_MS,
+  AFTER_CLIENT_LEFT_FINALIZE_RESERVE_MS,
+  AFTER_CLIENT_LEFT_MS,
+  AFTER_CLIENT_LEFT_RECORD_RESERVE_MS,
+  AFTER_CLIENT_LEFT_SLACK_MS,
+  afterClientLeftDrainMs,
+  afterClientLeftFinalizeReserveMs,
+  effectiveRecordReserveMs,
+};
 
 /**
  * The client's side of a request: whether it is still there, and the body of a streamed answer.
@@ -105,89 +125,10 @@ export function errorFrame(protocol: Protocol, code: string, sequenceNumber: big
   }
 }
 
-/** How long a Worker keeps running after its client disconnected: 30 s, shared by all its `waitUntil` work (C3). */
-export const AFTER_CLIENT_LEFT_MS = 30_000;
-
-/** Rolling window for per-key `client_left_unread` free-riding detection (10 minutes). */
-export const CLIENT_LEFT_UNREAD_WINDOW_MS = 10 * 60_000;
-/** Number of free `client_left_unread` releases with delivered bytes in the rolling window before alerting and throttling streaming. */
-export const CLIENT_LEFT_UNREAD_MAX_EVENTS = 5;
-const CLIENT_LEFT_UNREAD_MAX_KEYS = 4_096;
-
-interface ClientLeftUnreadEvent {
-  readonly atMs: number;
-  readonly bytes: number;
-}
-
-export interface ClientLeftUnreadRecord {
-  readonly count: number;
-  readonly totalDeliveredBytes: number;
-  readonly alert: boolean;
-  readonly throttled: boolean;
-  readonly retryAfterSeconds: number;
-}
-
-export type ClientLeftUnreadCheck =
-  | { readonly allowed: true }
-  | { readonly allowed: false; readonly retryAfterSeconds: number; readonly count: number };
-
-/**
- * Isolate-local per-key guard against repeated streaming `client_left_unread` free-riding (GW-18).
- * Tracks only releases where bytes were already delivered to the client (`deliveredBytes > 0`) before
- * disconnect and upstream overran `readOnMs`, preserving honest single disconnects untouched while
- * alerting (`client_left_unread_abuse`) and throttling repeated abusive streaming loops per key.
- */
-export class ClientLeftUnreadGuard {
-  readonly #windowMs: number;
-  readonly #maxEvents: number;
-  readonly #entries: LRUCache<string, ClientLeftUnreadEvent[]>;
-
-  constructor(options?: { readonly windowMs?: number; readonly maxEvents?: number; readonly maxKeys?: number }) {
-    this.#windowMs = options?.windowMs ?? CLIENT_LEFT_UNREAD_WINDOW_MS;
-    this.#maxEvents = options?.maxEvents ?? CLIENT_LEFT_UNREAD_MAX_EVENTS;
-    this.#entries = new LRUCache<string, ClientLeftUnreadEvent[]>({ max: options?.maxKeys ?? CLIENT_LEFT_UNREAD_MAX_KEYS });
-  }
-
-  private prune(events: ClientLeftUnreadEvent[], nowMs: number): ClientLeftUnreadEvent[] {
-    const cutoff = nowMs - this.#windowMs;
-    let firstValid = 0;
-    while (firstValid < events.length && events[firstValid]!.atMs <= cutoff) firstValid++;
-    return firstValid === 0 ? events : events.slice(firstValid);
-  }
-
-  record(keyId: string, deliveredBytes: number, nowMs: number): ClientLeftUnreadRecord {
-    if (deliveredBytes <= 0) {
-      return { count: 0, totalDeliveredBytes: 0, alert: false, throttled: false, retryAfterSeconds: 0 };
-    }
-    const existing = this.#entries.get(keyId) ?? [];
-    const pruned = this.prune(existing, nowMs);
-    pruned.push({ atMs: nowMs, bytes: deliveredBytes });
-    this.#entries.set(keyId, pruned);
-    let totalDeliveredBytes = 0;
-    for (const ev of pruned) totalDeliveredBytes += ev.bytes;
-    const count = pruned.length;
-    const throttled = count >= this.#maxEvents;
-    const retryAfterSeconds = throttled ? Math.max(1, Math.ceil((pruned[0]!.atMs + this.#windowMs - nowMs) / 1000)) : 0;
-    return { count, totalDeliveredBytes, alert: throttled, throttled, retryAfterSeconds };
-  }
-
-  check(keyId: string, nowMs: number): ClientLeftUnreadCheck {
-    const existing = this.#entries.get(keyId);
-    if (existing === undefined) return { allowed: true };
-    const pruned = this.prune(existing, nowMs);
-    if (pruned.length === 0) {
-      this.#entries.delete(keyId);
-      return { allowed: true };
-    }
-    if (pruned !== existing) this.#entries.set(keyId, pruned);
-    if (pruned.length < this.#maxEvents) return { allowed: true };
-    const retryAfterSeconds = Math.max(1, Math.ceil((pruned[0]!.atMs + this.#windowMs - nowMs) / 1000));
-    return { allowed: false, retryAfterSeconds, count: pruned.length };
-  }
-}
-
-/** Module-level isolate guard shared across requests when `GatewayDeps.clientLeftGuard` is omitted. */
-export const defaultClientLeftGuard = new ClientLeftUnreadGuard();
+// Post-disconnect budget constants and helpers (`AFTER_CLIENT_LEFT_*`, `effectiveRecordReserveMs`,
+// `afterClientLeftFinalizeReserveMs`, `afterClientLeftDrainMs`) are defined once in
+// `@gray/config/gateway` and re-exported above so startup cross-checks, drain sizing, and
+// `hold.ts` `settleTiming` all use the exact same reserve.
 
 /** Frames the server buffers for its client (crates/gray-gateway/src/inference.rs CLIENT_FRAMES: "how many steps a streamed answer buffers"). */
 export const CLIENT_FRAMES = 64;

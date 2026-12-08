@@ -25,6 +25,8 @@ export interface FormPart {
   readonly size?: number;
   /** A deferred file's marker: `GRAYDEFERRED` and 32 lowercase hex digits (base64's alphabet, a multiple of four characters). */
   readonly marker?: string;
+  /** Optional zero-copy view over a deferred file's complete bytes for in-memory duration measurement; never serialized or forwarded. */
+  readonly fullData?: Uint8Array;
 }
 
 /**
@@ -97,6 +99,38 @@ export interface Bound {
 
 export const UNBOUNDED: Bound = { inputTokens: undefined, outputTokens: undefined, units: undefined };
 
+/** Canonical input modality derived from a video request's attached reference media (Video Protocol v2.5). */
+export type VideoInputModality = "t2v" | "i2v" | "ref2v" | "v2v";
+
+/** Canonical short-edge resolution tier for video pricing (Video Protocol v2.5). */
+export type VideoResolutionTier = "480p" | "540p" | "720p" | "768p" | "1080p" | "2k" | "4k";
+
+/** Decoded reference media counts and measured durations (ceiling seconds) used to compute composite input-media holds and billing. */
+export interface VideoInputMediaBounds {
+  readonly inputImages: number;
+  readonly inputVideos: number;
+  readonly inputAudio: number;
+  /** Sum of `ceil(measuredSeconds)` across attached reference videos (0 for unmeasurable clips). */
+  readonly inputVideoSeconds: number;
+  /** Sum of `ceil(measuredSeconds)` across attached reference audio clips (0 for unmeasurable clips). */
+  readonly inputAudioSeconds: number;
+}
+
+/** Structured pricing and hold metadata derived from a decoded `open_ai_videos` entry request. */
+export interface VideoPricingContext {
+  readonly size: string | null;
+  readonly explicitResolution: string | null;
+  readonly inferredResolution: VideoResolutionTier | null;
+  readonly tier: string | null;
+  readonly tierField: string | null;
+  readonly strictTier: boolean;
+  readonly audio: boolean | null;
+  readonly audioField: string | null;
+  readonly modality: VideoInputModality;
+  readonly secondsRequested: bigint | null;
+  readonly inputMedia: VideoInputMediaBounds;
+}
+
 /** A decoded API request. */
 export interface ApiRequest {
   /**
@@ -118,6 +152,8 @@ export interface ApiRequest {
   readonly strictSelectors?: boolean;
   /** Human-readable detail of the strict pricing modifiers requested, for `400 unsupported_parameter` refusals. */
   readonly strictSelectorDetail?: { readonly param: string; readonly summary: string };
+  /** Structured pricing and input-media bounds for `open_ai_videos` entry requests (Video Protocol v2.5). */
+  readonly videoPricing?: VideoPricingContext;
   readonly bound: Bound;
   readonly body: ApiBody;
 }

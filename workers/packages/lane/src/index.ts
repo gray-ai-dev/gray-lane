@@ -158,7 +158,19 @@ export {
   type LaneResponseRewriteRule,
   type StackRewritten,
 } from "./response-rewrites.ts";
-export { VIDEO_OBJECT_MAX_DEPTH, VIDEO_STATES, isHttpUrl, isVideoProviderId, readVideoObject, videoStateOf, type VideoObject, type VideoSeconds, type VideoState } from "./video-object.ts";
+export {
+  MAX_VIDEO_PROVIDER_ID_LENGTH,
+  VIDEO_OBJECT_MAX_DEPTH,
+  VIDEO_STATES,
+  isHttpUrl,
+  isVideoProviderId,
+  readVideoObject,
+  videoStateOf,
+  type VideoInputMediaUsage,
+  type VideoObject,
+  type VideoSeconds,
+  type VideoState,
+} from "./video-object.ts";
 export {
   applyDeclaredChanges,
   changeValueSha256,

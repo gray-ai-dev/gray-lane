@@ -11,7 +11,7 @@ import { generatedIdSeed } from "@gray/ledger-keys";
 import { type AnswerChecks, ProtocolError, StreamBillingObserver, UNCOUNTED_CHECKS, bufferedSettlement, bufferedUsage, extractBufferedBillingMeta, parseResponse } from "@gray/protocol";
 import { TranslationFailure } from "@gray/translation";
 import { AnswerRelay, keepsAnswerText, wholeAnswerWeight } from "../answer.ts";
-import { AFTER_CLIENT_LEFT_MS, ClientStream } from "../client.ts";
+import { afterClientLeftDrainMs, ClientStream } from "../client.ts";
 import { Dispatcher, countedFailure } from "../dispatcher.ts";
 import { PASS_THROUGH, type StreamInspector, refusedAnswerChecks } from "../gate.ts";
 import { geminiImages } from "../image-usage.ts";
@@ -111,7 +111,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       // D54: the client stall bound follows the request's timers seam like every other stream's.
       timers: run.deps.timers,
       // What is left of the 30 s after the client left, less the settlement's retries.
-      drainMs: Math.max(0, AFTER_CLIENT_LEFT_MS - cfg.accountAdmitBudgetMs),
+      drainMs: afterClientLeftDrainMs(cfg.accountAdmitBudgetMs, cfg.contentTailReserveMs),
       inspector: answerInspector,
       // The structured output check reads the answer's text, which the projection keeps whole for it alone.
       wholeText: keepsAnswerText(run.deps.gate.mode, a.contract),
@@ -159,7 +159,11 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       attempt.controller.abort(read.why);
       run.answer.leftBeforeFinal = true;
       endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, read.why);
-      releaseHold(run, { reason: read.why, detail: leftDetail(run, attempt, read.received) });
+      const freeClass =
+        read.why === "client_left_unread" && current.started && read.upstreamAlive === true
+          ? ("buffered_delivering" as const)
+          : undefined;
+      releaseHold(run, { reason: read.why, detail: leftDetail(run, attempt, read.received, current.written, freeClass) });
       if (current.started) {
         current.abort(read.why);
         run.answer.responseBytes = current.written;
@@ -705,7 +709,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
     deadline,
     silenceMs: cfg.upstreamSilenceMs,
     // What is left of the 30 s after the client left, less the settlement's retries (as the stream relay's).
-    drainMs: Math.max(0, AFTER_CLIENT_LEFT_MS - cfg.accountAdmitBudgetMs),
+    drainMs: afterClientLeftDrainMs(cfg.accountAdmitBudgetMs, cfg.contentTailReserveMs),
     clock,
     retained: run.retained,
     isolate: run.answerShare,

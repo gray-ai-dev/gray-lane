@@ -48,5 +48,5 @@ export const ENTRY_FORM_OWNER_SHARE = 0.25;
 
 /** Single-workspace concurrent multipart form cap for `pooledBytes` (`LANE_FORM_HELD_MAX_BYTES`) and `formBytes` (`LANE_FORM_MAX_BYTES`). */
 export function entryFormOwnerMaxBytes(pooledBytes: number, formBytes: number): number {
-  return Math.min(pooledBytes, Math.max(2 * formBytes, Math.floor(pooledBytes * ENTRY_FORM_OWNER_SHARE)));
+  return Math.min(pooledBytes, Math.max(formBytes, Math.floor(pooledBytes * ENTRY_FORM_OWNER_SHARE)));
 }

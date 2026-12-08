@@ -1,7 +1,7 @@
 import { retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gray/config/gateway";
 import { REFERENCE_LARGEST_WINDOW } from "@gray/holds";
 import type { Protocol } from "@gray/protocol";
-import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, snapshotAlertKey, within } from "@gray/snapshot";
+import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, snapshotAlertKey, within } from "@gray/snapshot";
 
 // The age rule lives in `@gray/snapshot` so the bridge's `snapshot.current` and the CVM's sources
 // judge an answer by the same function (bridge-3); the gateway's own importers keep the old names.
@@ -71,10 +71,39 @@ export interface MediaTerms {
   readonly imageOutput: number | null;
   readonly audioOutput: number | null;
   readonly unitPrices: Readonly<Record<string, number>>;
+  readonly inputUnitPrices?: OfferInputUnitPrices;
+  readonly pricingVersion?: VideoPricingVersion;
 }
 
 /** No image, audio or unit price: a text offer. */
 export const NO_MEDIA_TERMS: MediaTerms = { imageInput: null, audioInput: null, imageOutput: null, audioOutput: null, unitPrices: {} };
+
+/**
+ * Whether video offer media terms declare Video Protocol v2.5 pricing features (`pricingVersion: "2.5"`
+ * or non-empty `inputUnitPrices`), matching console's `hasVideoV25OfferTerms`.
+ */
+export function hasVideoV25MediaTerms(media: Pick<MediaTerms, "inputUnitPrices" | "pricingVersion">): boolean {
+  if (media.pricingVersion === "2.5") return true;
+  const inputPrices = media.inputUnitPrices;
+  return inputPrices !== undefined && Object.values(inputPrices).some((v) => v !== undefined && v !== null);
+}
+
+/**
+ * Canonical entry route-eligibility predicate for Video Protocol v2.5 offers (F2 flag-disagreement guard).
+ *
+ * While `LANE_VIDEO_V25_WIRE` is `"off"`, any `open_ai_videos` offer carrying non-empty `inputUnitPrices`
+ * or `pricingVersion === "2.5"` is unroutable so entry never holds input surcharges or routes v2.5 offers
+ * that settlement cannot bill over the v2.4 wire (preventing silent under-billing if `VIDEO_V25_OFFERS_ENABLED`
+ * is enabled before every entry replica turns `LANE_VIDEO_V25_WIRE` on).
+ */
+export function isVideoOfferRoutable(
+  offer: { readonly protocol: Protocol; readonly quote: { readonly media: Pick<MediaTerms, "inputUnitPrices" | "pricingVersion"> } },
+  opts: { readonly laneVideoV25Wire: GatewayConfig["laneVideoV25Wire"] },
+): boolean {
+  if (offer.protocol !== "open_ai_videos") return true;
+  if (opts.laneVideoV25Wire === "on") return true;
+  return !hasVideoV25MediaTerms(offer.quote.media);
+}
 
 /** A supplier's approved quote, micro-USD per million tokens; an unset cache rate falls back as gray-ledger's `TokenRates::with_cache`. */
 export interface SupplierQuote {

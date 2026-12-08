@@ -255,7 +255,7 @@ async function polled(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnaps
   const route = videoJobRoute(snapshot, job);
   const observed = await pollVideoJob(io, route, job, undefined, client);
   if (route !== undefined && (observed.kind !== "unknown" || observed.why === "status" || observed.why === "unreadable" || observed.why === "other_job")) run.forwarded(route, job, owner);
-  return { job: await advanceVideoJob(io, job, observed, false), observed };
+  return { job: await advanceVideoJob(io, job, observed, false, route, client), observed };
 }
 
 async function retrieve(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnapshot, job: LaneVideoJob, owner: string, client: Headers): Promise<Response> {
@@ -276,7 +276,7 @@ async function content(o: EntryVideoRequest, io: VideoJobIo, run: VideoRouteRun,
   if (!videoJobClosed(job) && !(job.state === "failed" && job.billing === "pending")) {
     job = (await polled(io, run, snapshot, job, owner, o.request.headers)).job;
   } else if (!videoJobClosed(job)) {
-    job = await advanceVideoJob(io, job, { kind: "unknown", why: "route" }, false);
+    job = await advanceVideoJob(io, job, { kind: "unknown", why: "route" }, false, videoJobRoute(snapshot, job), o.request.headers);
   }
   if (job.state === "failed") throw new ApiError(409, "video_failed");
   if (!videoJobTerminal(job)) throw new ApiError(409, "video_not_ready");

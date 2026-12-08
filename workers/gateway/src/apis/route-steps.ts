@@ -9,7 +9,7 @@ import { DEFAULT_ROUTING_POLICY } from "@gray/routing";
 import { blockGates as accountBlockGates } from "../account-blocks.ts";
 import { Dispatcher, type BlockGates, type PassFacts } from "../dispatcher.ts";
 import { acquirePermit, settledWithin, type ShardChoice } from "../endpoints.ts";
-import { admissionUnavailable, keyRateRefusal } from "../key-rate.ts";
+import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../key-rate.ts";
 import { preferenceRefusedFacts, routingFactsOf as routingFactsOfRoutes, type RoutingFacts } from "../request-routing.ts";
 import { fileRest, rankKey, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { rankKeyOf, feedAvailable, type Route, type UtilityRoutes } from "../routes.ts";
@@ -67,6 +67,8 @@ export function admitRefusal(run: ApiRunCore, result: AdmitRefusal, m: bigint): 
     }
     case "key_rate_limit":
       return keyRateRefusal(result.limit, result.retryAfterMs, run.deps.clock());
+    case "free_disconnect_throttled":
+      return freeDisconnectRefusal(result.retryAfterMs, run.deps.clock());
     case "revoked":
       return new ApiError(401, "api_key_revoked");
     case "frozen":

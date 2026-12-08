@@ -3,7 +3,7 @@ import type { JsonObject } from "@gray/json";
 import { newRequestId } from "@gray/ledger-keys";
 import type { Protocol } from "@gray/protocol";
 import { RequestBudget } from "./budget.ts";
-import { AFTER_CLIENT_LEFT_MS, ClientPresence } from "./client.ts";
+import { afterClientLeftDrainMs, ClientPresence } from "./client.ts";
 import { originsOf } from "./hosts.ts";
 import type { GatewayDeps, Served } from "./inference/types.ts";
 import type { PeerHopBody } from "./lane/claude-code-user-id.ts";
@@ -151,7 +151,7 @@ export class CountTokensRun implements CountRunCore {
     this.started = deps.clock();
     this.requestId = newRequestId(this.started);
     this.budget = new RequestBudget(deps.clock, deps.cfg.requestPreBudgetMs, deps.cfg.requestPostBudgetMs, this.started);
-    this.presence = new ClientPresence(request.signal, deps.clock, Math.max(0, AFTER_CLIENT_LEFT_MS - deps.cfg.accountAdmitBudgetMs));
+    this.presence = new ClientPresence(request.signal, deps.clock, afterClientLeftDrainMs(deps.cfg.accountAdmitBudgetMs, deps.cfg.contentTailReserveMs));
     const url = new URL(request.url);
     this.path = declared?.path ?? url.pathname;
     this.origins = originsOf(deps.cfg, url);

@@ -25,7 +25,7 @@ import { routeClassOfRoutes } from "../lane/observability.ts";
 import { failureNames } from "../lane/run-common.ts";
 import { generationPriceOf } from "../money.ts";
 import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
-import { noProvider, unrouted } from "../resolution.ts";
+import { noProvider, resolveAnthropicBareModel, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
 import { CLIENT_NOT_ACCEPTED, rankDetailed, regionMatches, releaseOutdated, withinMaxPrice, type Route } from "../routes.ts";
 import { routeServes, snapshotTiming, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
@@ -167,7 +167,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   if (!tagged.ok) {
     return renderError(run, unreadablePreference(tagged.code), "preference");
   }
-  const model = tagged.model;
+  const model = resolveAnthropicBareModel(snapshot, run.protocol, tagged.model);
   const tag = tagged.tags[0] ?? null;
   run.model = model;
   if (run.protocol === "anthropic_messages" && model !== rawTarget) {

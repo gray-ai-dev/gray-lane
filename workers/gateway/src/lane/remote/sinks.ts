@@ -70,13 +70,6 @@ const withoutInSession = ({ inSession: _inSession, ...a }: RouteAttempt): RouteA
 /** A row whose document carries `inSession` on any route attempt. */
 const hasInSession = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.inSession !== undefined) === true;
 
-/** A route attempt without `clientAdmitted` (B2): what a bridge before PR #1632 knows. */
-const withoutClientAdmitted = ({ clientAdmitted: _admitted, ...a }: RouteAttempt): RouteAttempt => a;
-
-/** A row whose document carries `clientAdmitted` on any route attempt. */
-const hasClientAdmitted = (row: RequestIndexMessage["rows"][number]): boolean =>
-  row.routeAttempts?.some((a) => a.clientAdmitted !== undefined) === true;
-
 /** A route attempt without `code` / `relayStatus` (closed-list attempt code + relay 4xx status): what a bridge before Z24 knows. */
 const withoutAttemptCode = ({ code: _code, relayStatus: _relayStatus, ...a }: RouteAttempt): RouteAttempt => a;
 
@@ -85,7 +78,7 @@ const hasAttemptCode = (row: RequestIndexMessage["rows"][number]): boolean =>
   row.routeAttempts?.some((a) => a.code !== undefined || a.relayStatus !== undefined) === true;
 
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "client_admitted" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
@@ -103,9 +96,6 @@ type Downgrade = "client_admitted" | "attempt_code" | "delivered_images" | "reco
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
-  if (message.rows.some(hasClientAdmitted)) {
-    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutClientAdmitted) })), downgrade: "client_admitted" };
-  }
   if (message.rows.some(hasAttemptCode)) {
     return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutAttemptCode) })), downgrade: "attempt_code" };
   }

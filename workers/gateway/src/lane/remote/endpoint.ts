@@ -2,7 +2,6 @@ import {
   acquireInputDtoOf,
   acquireResultOf,
   bridgeCall,
-  ENDPOINT_CLIENT_ADMITTED_HEADER,
   ENDPOINT_DECLINE_PACING_HEADER,
   ENDPOINT_DECLINE_REST_HEADER,
   ENDPOINT_MODE_HEADER,
@@ -94,28 +93,24 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
 
   async acquire(input: AcquireInput): Promise<AcquireResult> {
     const mode = declineModeOf(input.stream);
-    const clientAdmitted = input.clientAdmitted === true;
     const result = acquireResultOf(
       await this.call("endpoint.acquire", bridgeCall("endpoint.acquire", this.#target()), acquireInputDtoOf(input), {
         headers: {
           [ENDPOINT_DECLINE_REST_HEADER]: "1",
           [ENDPOINT_MODE_HEADER]: mode,
-          ...(clientAdmitted ? { [ENDPOINT_CLIENT_ADMITTED_HEADER]: "1" } : {}),
         },
       }),
     );
-    return result.ok ? { ...result, permit: { ...result.permit, mode, ...(clientAdmitted ? { clientAdmitted: true } : {}) } } : result;
+    return result.ok ? { ...result, permit: { ...result.permit, mode } } : result;
   }
 
   async release(input: ReleaseInput): Promise<ReleaseResult> {
     const pacing = input.outcome.kind === "not_counted" && input.outcome.reason === "relay_pacing_declined";
     const wireInput: ReleaseInput = pacing ? { ...input, outcome: { kind: "not_counted", reason: "relay_declined" } } : input;
     const mode = input.stream !== undefined ? declineModeOf(input.stream) : input.permit.mode;
-    const clientAdmitted = input.clientAdmitted === true || input.permit.clientAdmitted === true;
     const headers: Record<string, string> = {
       ...(mode === undefined ? {} : { [ENDPOINT_MODE_HEADER]: mode }),
       ...(pacing ? { [ENDPOINT_DECLINE_PACING_HEADER]: "1" } : {}),
-      ...(clientAdmitted ? { [ENDPOINT_CLIENT_ADMITTED_HEADER]: "1" } : {}),
     };
     const baseOptions = Object.keys(headers).length === 0 ? {} : { headers };
     const hasAfterReset = wireInput.afterReset === true;
@@ -155,10 +150,8 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
 
   async note(input: NoteInput): Promise<void> {
     const mode = input.stream !== undefined ? declineModeOf(input.stream) : input.permit.mode;
-    const clientAdmitted = input.clientAdmitted === true || input.permit.clientAdmitted === true;
     const headers: Record<string, string> = {
       ...(mode === undefined ? {} : { [ENDPOINT_MODE_HEADER]: mode }),
-      ...(clientAdmitted ? { [ENDPOINT_CLIENT_ADMITTED_HEADER]: "1" } : {}),
     };
     await this.call(
       "endpoint.note",

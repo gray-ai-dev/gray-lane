@@ -111,18 +111,32 @@ export {
   structured,
 } from "./request.ts";
 export {
+  type DisconnectSettlementAction,
+  type DisconnectSettlementInput,
   type OutputLimit,
+  type PartialProducedUsage,
   type Settlement,
   SseFrames,
   StreamObserver,
   bufferedSettlement,
   carriesContent,
   carriesFinalUsage,
+  checkOutputLimit,
+  disconnectSettlementDecision,
+  extractAnthropicMessageStartInputUsage,
   isTerminalEvent,
   keepAlive,
   keepAliveFrame,
+  protocolDefinesCumulativeMidStreamOutput,
   streamSettlement,
 } from "./relay.ts";
+export {
+  UTF8_BYTES_PER_TOKEN,
+  buildNativeUsageObject,
+  clampTokensToBound,
+  countCanonicalRequestInputTokens,
+  tokensFromUtf8Bytes,
+} from "./token-count.ts";
 export {
   type BodyLayout,
   type LayoutListener,

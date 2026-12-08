@@ -2,11 +2,13 @@ import type { CustomerRate, MediaRates as HoldMediaRates } from "@gray/holds";
 import { type Json, type JsonObject, type SerdeObject, type SerdeValue, toJsonString } from "@gray/json";
 import {
   EVIDENCE_HOSTED_TOOLS,
+  EVIDENCE_INPUT_MEDIA_KINDS,
   type EvidenceServiceTier,
   type FinalizationEvidence,
   type HostedToolCounts,
   type HostedToolMaxUses,
   type HostedToolPrices,
+  type InputMediaPrices,
   type MediaRates,
   type UsageCounters,
   checkEvidence,
@@ -70,6 +72,8 @@ export interface EvidenceInput {
   readonly toolCallMaxUses?: HostedToolMaxUses;
   readonly supplierToolPrices?: HostedToolPrices;
   readonly customerToolPrices?: HostedToolPrices;
+  readonly supplierInputMediaPrices?: InputMediaPrices;
+  readonly customerInputMediaPrices?: InputMediaPrices;
 }
 
 /** The ledger's `MediaRates` of a rate's media prices: null where unset. */
@@ -112,6 +116,8 @@ interface Basis {
   readonly toolCallMaxUses?: HostedToolMaxUses;
   readonly supplierToolPrices?: HostedToolPrices;
   readonly customerToolPrices?: HostedToolPrices;
+  readonly supplierInputMediaPrices?: InputMediaPrices;
+  readonly customerInputMediaPrices?: InputMediaPrices;
 }
 
 function nonEmptyToolPrices(prices: HostedToolPrices | undefined): HostedToolPrices | undefined {
@@ -135,6 +141,23 @@ function nonEmptyToolMaxUses(limits: HostedToolMaxUses | undefined): HostedToolM
 function toolPriceBasis(prices: HostedToolPrices): SerdeObject {
   const out: Record<string, SerdeValue> = {};
   for (const k of EVIDENCE_HOSTED_TOOLS) {
+    if (prices[k] !== undefined) out[k] = prices[k]!;
+  }
+  return out;
+}
+
+function nonEmptyInputMediaPrices(prices: InputMediaPrices | undefined): InputMediaPrices | undefined {
+  if (prices === undefined) return undefined;
+  const out: Partial<Record<(typeof EVIDENCE_INPUT_MEDIA_KINDS)[number], bigint>> = {};
+  for (const k of EVIDENCE_INPUT_MEDIA_KINDS) {
+    if (prices[k] !== undefined) out[k] = prices[k]!;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function inputMediaPriceBasis(prices: InputMediaPrices): SerdeObject {
+  const out: Record<string, SerdeValue> = {};
+  for (const k of EVIDENCE_INPUT_MEDIA_KINDS) {
     if (prices[k] !== undefined) out[k] = prices[k]!;
   }
   return out;
@@ -183,6 +206,12 @@ async function priceVersion(b: Basis): Promise<string> {
     basis.supplier_tool_prices_microusd = toolPriceBasis(stp);
     basis.tool_prices_microusd = toolPriceBasis(ctp);
   }
+  const simp = nonEmptyInputMediaPrices(b.supplierInputMediaPrices);
+  const cimp = nonEmptyInputMediaPrices(b.customerInputMediaPrices);
+  if (simp !== undefined && cimp !== undefined) {
+    basis.supplier_input_media_prices_microusd = inputMediaPriceBasis(simp);
+    basis.input_media_prices_microusd = inputMediaPriceBasis(cimp);
+  }
   return sha256Hex(toJsonString(basis));
 }
 
@@ -195,6 +224,8 @@ async function evidenceOf(b: Basis): Promise<FinalizationEvidence> {
   const stp = nonEmptyToolPrices(b.supplierToolPrices);
   const ctp = nonEmptyToolPrices(b.customerToolPrices);
   const tmu = nonEmptyToolMaxUses(b.toolCallMaxUses);
+  const simp = nonEmptyInputMediaPrices(b.supplierInputMediaPrices);
+  const cimp = nonEmptyInputMediaPrices(b.customerInputMediaPrices);
   return {
     model: b.model,
     protocol: b.protocol,
@@ -225,6 +256,7 @@ async function evidenceOf(b: Basis): Promise<FinalizationEvidence> {
       cache_write_1h_microusd_per_million: opt(q.cacheWrite1h),
       media: hasMedia(b.supplierMedia) ? ledgerMedia(b.supplierMedia) : NO_MEDIA,
       ...(stp === undefined ? {} : { tool_prices: stp }),
+      ...(simp === undefined ? {} : { input_media_prices: simp }),
     },
     platform_fee_bps: BigInt(b.platformFeeBps),
     client_protocol: b.clientProtocol,
@@ -232,6 +264,7 @@ async function evidenceOf(b: Basis): Promise<FinalizationEvidence> {
     ...(b.longContext === true ? { long_context: true } : {}),
     ...(ctp === undefined ? {} : { customer_tool_prices: ctp }),
     ...(tmu === undefined ? {} : { tool_call_max_uses: tmu }),
+    ...(cimp === undefined ? {} : { customer_input_media_prices: cimp }),
   };
 }
 
@@ -290,6 +323,8 @@ export interface MediaEvidenceInput {
   readonly rawUsage: JsonObject;
   /** The API the client spoke when it is not `protocol`: Gemini for a Gemini image request served by an image API. */
   readonly clientProtocol?: Protocol | null;
+  readonly supplierInputMediaPrices?: InputMediaPrices;
+  readonly customerInputMediaPrices?: InputMediaPrices;
 }
 
 /** The evidence of a model API answer (or a video job's creation): its counters at the route's price for the request's selectors. */
@@ -306,6 +341,8 @@ export function mediaEvidence(o: MediaEvidenceInput): Promise<FinalizationEviden
     usage: o.usage,
     unit: o.unit,
     rawUsage: o.rawUsage,
+    supplierInputMediaPrices: o.supplierInputMediaPrices,
+    customerInputMediaPrices: o.customerInputMediaPrices,
   });
 }
 
@@ -330,6 +367,8 @@ export interface GenerationMediaInput {
   readonly toolCallMaxUses?: HostedToolMaxUses;
   readonly supplierToolPrices?: HostedToolPrices;
   readonly customerToolPrices?: HostedToolPrices;
+  readonly supplierInputMediaPrices?: InputMediaPrices;
+  readonly customerInputMediaPrices?: InputMediaPrices;
 }
 
 /**

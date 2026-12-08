@@ -170,9 +170,12 @@ export function videoObject(job: VideoJob): SerdeObject {
   };
 }
 
+/** Largest provider job id length accepted across gateway, lane, and verifier (Video Protocol v2.5). */
+export const MAX_VIDEO_PROVIDER_ID_LENGTH = 512;
+
 /** `upstream_id`: a vendor job handle Gray stores and sends back: bounded, printable, nothing that could change a URL. */
 export function upstreamId(id: string): boolean {
-  return id.length > 0 && id.length <= 256 && id !== "." && id !== ".." && /^[A-Za-z0-9_.:-]+$/.test(id);
+  return id.length > 0 && id.length <= MAX_VIDEO_PROVIDER_ID_LENGTH && id !== "." && id !== ".." && /^[A-Za-z0-9_.:-]+$/.test(id);
 }
 
 /** `openai_failure`: an OpenAI-compatible upstream's failure code when it is lowercase words, else the generic code. */

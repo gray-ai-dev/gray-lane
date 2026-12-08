@@ -80,7 +80,7 @@ export async function send(run: ApiRunCore, attempt: Attempt, deadline: number):
   if (!forwarded.ok) return { kind: "refused", error: forwarded.error };
   // A form at the bound that the provider's longer name for the model takes past it: the bound is also what egress
   // carries to a route (`-route-max-body-bytes`), so the entry refuses it with the limit rather than send it.
-  if (body.kind === "form" && forwarded.length > run.deps.cfg.laneFormMaxBytes) return { kind: "refused", error: formTooLarge(run.deps.cfg.laneFormMaxBytes) };
+  if (body.kind === "form" && forwarded.length > run.deps.cfg.laneFormMaxBytes) return { kind: "refused", error: formTooLarge(run.deps.cfg.laneFormMaxBytes, run.protocol) };
   attempt.laneDraft = receiptDraft({
     modifiedEvents: forwarded.events,
     policy: null,

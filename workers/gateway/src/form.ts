@@ -30,6 +30,10 @@ export interface FormLimits {
   readonly textBytes: number;
   /** REQUEST_BODY_MS. */
   readonly waitMs: number;
+  /** Optional backing buffer when `request.body` streams views of one in-memory buffer, enabling zero-copy `fullData` slicing. */
+  readonly sourceBytes?: Uint8Array;
+  /** Optional predicate selecting file fields whose complete bytes should be attached as `FormPart.fullData` for duration measurement. */
+  readonly retainFile?: (name: string) => boolean;
 }
 
 const invalidMultipart = () => new ApiError(400, "invalid_multipart");
@@ -52,7 +56,18 @@ function newMarker(): string {
   return `GRAYDEFERRED${crypto.randomUUID().replaceAll("-", "")}`;
 }
 
-/** One file part as it arrives: its head and its size. */
+const RETAIN_TAIL_BYTES = 16;
+const RETAIN_FALLBACK_MAX_BYTES = 256 * 1024;
+
+function bytesMatchAt(haystack: Uint8Array, offset: number, needle: Uint8Array, len: number): boolean {
+  if (offset < 0 || offset + len > haystack.length) return false;
+  for (let i = 0; i < len; i += 1) {
+    if (haystack[offset + i] !== needle[i]) return false;
+  }
+  return true;
+}
+
+/** One file part as it arrives: its head, its size, and an optional zero-copy slice over `sourceBytes` for retained media parts. */
 class FileWriter {
   readonly head = new Uint8Array(DEFERRED_HEAD_BYTES);
   headLength = 0;
@@ -61,11 +76,30 @@ class FileWriter {
   readonly name: string;
   readonly fileName: string;
   readonly contentType: string | undefined;
+  readonly retain: boolean;
+  readonly sourceBytes: Uint8Array | undefined;
 
-  constructor(name: string, fileName: string, contentType: string | undefined) {
+  private readonly tail = new Uint8Array(RETAIN_TAIL_BYTES);
+  private tailLength = 0;
+  private firstSourceOffset: number | null = null;
+  private firstSourcePreSize = 0;
+  private lastSourceEnd = -1;
+  private contiguousSource = true;
+  private fallbackChunks: Uint8Array[] | null;
+
+  constructor(
+    name: string,
+    fileName: string,
+    contentType: string | undefined,
+    retain = false,
+    sourceBytes?: Uint8Array,
+  ) {
     this.name = name;
     this.fileName = fileName;
     this.contentType = contentType;
+    this.retain = retain;
+    this.sourceBytes = sourceBytes;
+    this.fallbackChunks = retain ? [] : null;
   }
 
   write(chunk: Uint8Array): void {
@@ -74,7 +108,70 @@ class FileWriter {
       this.head.set(chunk.subarray(0, n), this.headLength);
       this.headLength += n;
     }
+    if (this.retain && chunk.length > 0) {
+      // Maintain the last RETAIN_TAIL_BYTES bytes so a zero-copy source slice is verified at both ends.
+      if (chunk.length >= RETAIN_TAIL_BYTES) {
+        this.tail.set(chunk.subarray(chunk.length - RETAIN_TAIL_BYTES), 0);
+        this.tailLength = RETAIN_TAIL_BYTES;
+      } else {
+        const keep = Math.min(this.tailLength, RETAIN_TAIL_BYTES - chunk.length);
+        if (keep > 0) this.tail.copyWithin(0, this.tailLength - keep, this.tailLength);
+        this.tail.set(chunk, keep);
+        this.tailLength = keep + chunk.length;
+      }
+
+      if (
+        this.sourceBytes !== undefined &&
+        chunk.buffer === this.sourceBytes.buffer &&
+        chunk.byteOffset >= this.sourceBytes.byteOffset &&
+        chunk.byteOffset + chunk.length <= this.sourceBytes.byteOffset + this.sourceBytes.byteLength
+      ) {
+        const relOffset = chunk.byteOffset - this.sourceBytes.byteOffset;
+        if (this.firstSourceOffset === null) {
+          this.firstSourceOffset = relOffset;
+          this.firstSourcePreSize = this.size;
+          this.lastSourceEnd = relOffset + chunk.length;
+          this.fallbackChunks = null;
+        } else if (relOffset === this.lastSourceEnd) {
+          this.lastSourceEnd = relOffset + chunk.length;
+        } else {
+          this.contiguousSource = false;
+        }
+      } else if (this.fallbackChunks !== null) {
+        if (this.size + chunk.length <= RETAIN_FALLBACK_MAX_BYTES) {
+          this.fallbackChunks.push(chunk.slice());
+        } else {
+          this.fallbackChunks = null;
+        }
+      }
+    }
     this.size += chunk.length;
+  }
+
+  fullData(): Uint8Array | undefined {
+    if (!this.retain || this.size === 0) return undefined;
+    if (this.firstSourceOffset !== null && this.contiguousSource && this.sourceBytes !== undefined) {
+      const start = this.firstSourceOffset - this.firstSourcePreSize;
+      const end = start + this.size;
+      if (
+        start >= 0 &&
+        end <= this.sourceBytes.length &&
+        bytesMatchAt(this.sourceBytes, start, this.head, this.headLength) &&
+        bytesMatchAt(this.sourceBytes, end - this.tailLength, this.tail, this.tailLength)
+      ) {
+        return this.sourceBytes.subarray(start, end);
+      }
+    }
+    if (this.fallbackChunks !== null) {
+      const out = new Uint8Array(this.size);
+      let at = 0;
+      for (const c of this.fallbackChunks) {
+        out.set(c, at);
+        at += c.length;
+      }
+      return out;
+    }
+    return undefined;
   }
 }
 
@@ -167,7 +264,13 @@ export async function readForm(request: Pick<Request, "headers" | "body">, limit
           const raw = event.info.headers["content-type"];
           const type = Array.isArray(raw) ? raw.join(", ") : raw;
           if (type !== undefined && encoder.encode(type).length > MAX_PART_LABEL) return invalidMultipart();
-          current = new FileWriter(name, fileName, type === undefined || type.length === 0 ? undefined : type);
+          current = new FileWriter(
+            name,
+            fileName,
+            type === undefined || type.length === 0 ? undefined : type,
+            limits.retainFile?.(name) === true,
+            limits.sourceBytes,
+          );
           // A placeholder in the field order; the part is made once the file is whole.
           parts.push(current);
           break;
@@ -239,7 +342,16 @@ export async function readForm(request: Pick<Request, "headers" | "body">, limit
       out.push({ name: part.name, fileName: part.fileName, contentType: part.contentType, data: part.head.slice(0, part.size) });
       continue;
     }
-    out.push({ name: part.name, fileName: part.fileName, contentType: part.contentType, data: part.head.slice(0, part.headLength), size: part.size, marker: newMarker() });
+    const fullData = part.fullData();
+    out.push({
+      name: part.name,
+      fileName: part.fileName,
+      contentType: part.contentType,
+      data: part.head.slice(0, part.headLength),
+      size: part.size,
+      marker: newMarker(),
+      ...(fullData === undefined ? {} : { fullData }),
+    });
   }
   return { ok: true, form: { parts: out, length } };
 }

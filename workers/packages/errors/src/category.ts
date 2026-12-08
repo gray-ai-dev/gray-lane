@@ -14,7 +14,7 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
   // A supplier's daily check budget: raised in its spec, or reset at midnight UTC.
   ["provider_check_budget_exhausted", "budget_exhausted"],
   ["key_spend_limit", "key_limit"],
-  ...(["key_rate_limit", "gateway_capacity", "upstream_rate_limited", "setup_claim_rate_limit", "provider_setup_rate_limit", "provider_setup_busy"] as const).map((code) => [code, "rate_limited"] as const),
+  ...(["key_rate_limit", "free_disconnect_throttled", "gateway_capacity", "upstream_rate_limited", "setup_claim_rate_limit", "provider_setup_rate_limit", "provider_setup_busy"] as const).map((code) => [code, "rate_limited"] as const),
   ...(
     [
       "no_verified_endpoint",
@@ -123,7 +123,7 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
   // the request. A video job its provider failed, and a token count no provider answered.
   ...(["upstream_account_refused", "video_failed", "count_tokens_unavailable"] as const).map((code) => [code, "upstream_error"] as const),
   // A body that did not arrive whole or in time: its client stopped sending it.
-  ...(["client_cancelled", "request_body_timeout", "request_body_incomplete"] as const).map((code) => [code, "cancelled"] as const),
+  ...(["client_cancelled", "client_left_partial", "request_body_timeout", "request_body_incomplete"] as const).map((code) => [code, "cancelled"] as const),
 ]);
 
 /**

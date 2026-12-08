@@ -91,12 +91,13 @@ const BAD_REQUEST_DETAIL_MAX_BYTES = 4096;
 const WIRE_KEY_NAME = /^[a-z0-9_]{1,64}$/;
 
 /**
- * Strictly extracts top-level `unrecognized_keys` names from a bridge 400 `bad_request` JSON body
- * (`{"ok":false,"error":{"code":"bad_request","detail":"[...]"}}` where `detail` is Zod's serialized issue array).
- * Returns the key names ONLY when the error contains a single top-level (`path: []`) `unrecognized_keys` issue —
- * never when another validation issue or a field-value error is present. Never throws or retains raw body text.
+ * Strictly extracts `unrecognized_keys` names from a bridge 400 `bad_request` JSON body
+ * (`{"ok":false,"error":{"code":"bad_request","detail":"[...]"}}` where `detail` is Zod's serialized issue array)
+ * at `expectedPath` (default `[]`, top-level).
+ * Returns the key names ONLY when the error contains a single `unrecognized_keys` issue at `expectedPath` —
+ * never when another validation issue, another path, or a field-value error is present. Never throws or retains raw body text.
  */
-export function parseBridgeUnrecognizedKeys(bytes: Uint8Array): readonly string[] | null {
+export function parseBridgeUnrecognizedKeys(bytes: Uint8Array, expectedPath: readonly string[] = []): readonly string[] | null {
   try {
     const parsed: unknown = parsePlain(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
@@ -112,7 +113,10 @@ export function parseBridgeUnrecognizedKeys(bytes: Uint8Array): readonly string[
     if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return null;
     const rec = issue as Record<string, unknown>;
     if (rec.code !== "unrecognized_keys") return null;
-    if (!Array.isArray(rec.path) || rec.path.length !== 0) return null;
+    if (!Array.isArray(rec.path) || rec.path.length !== expectedPath.length) return null;
+    for (let i = 0; i < expectedPath.length; i += 1) {
+      if (rec.path[i] !== expectedPath[i]) return null;
+    }
     if (!Array.isArray(rec.keys) || rec.keys.length === 0 || rec.keys.length > 16) return null;
     const keys: string[] = [];
     for (const key of rec.keys) {
@@ -211,7 +215,7 @@ export abstract class BridgeClient {
       readonly signal?: AbortSignal;
       readonly timeoutMs?: number;
       readonly headers?: Readonly<Record<string, string>>;
-      readonly readUnrecognizedKeysOn400?: boolean;
+      readonly readUnrecognizedKeysOn400?: boolean | readonly string[];
     } = {},
   ): Promise<BridgeResponseOf<O>> {
     const timeoutMs = options.timeoutMs ?? this.inner.timeoutMs;
@@ -270,13 +274,15 @@ export abstract class BridgeClient {
         const bridgeReset = targetObjectFailure && !overloaded && parseBridgeErrorFlagHeader(response.headers.get(BRIDGE_ERROR_RESET_HEADER));
         const retryable = targetObjectFailure && !overloaded && (bridgeReset || parseBridgeErrorFlagHeader(response.headers.get(BRIDGE_ERROR_RETRYABLE_HEADER)));
         let unrecognizedKeys: readonly string[] | null = null;
-        if (options.readUnrecognizedKeysOn400 === true && response.status === 400 && (bridgeCode === "bad_request" || bridgeCode === null)) {
+        const readUnrecognized = options.readUnrecognizedKeysOn400;
+        const unrecognizedPath = Array.isArray(readUnrecognized) ? readUnrecognized : readUnrecognized === true ? [] : null;
+        if (unrecognizedPath !== null && response.status === 400 && (bridgeCode === "bad_request" || bridgeCode === null)) {
           const statedErr = response.headers.get("content-length");
           if (statedErr === null || (/^[0-9]+$/.test(statedErr) && Number(statedErr) <= BAD_REQUEST_DETAIL_MAX_BYTES)) {
             const errReading = readBoundedBody(op, response, BAD_REQUEST_DETAIL_MAX_BYTES);
             errReading.catch(() => undefined);
             const errBytes = await Promise.race([errReading, deadline]).catch(() => null);
-            if (errBytes !== null) unrecognizedKeys = parseBridgeUnrecognizedKeys(errBytes);
+            if (errBytes !== null) unrecognizedKeys = parseBridgeUnrecognizedKeys(errBytes, unrecognizedPath);
           } else {
             await response.body?.cancel().catch(() => undefined);
           }

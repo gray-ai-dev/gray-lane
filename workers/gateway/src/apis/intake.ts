@@ -5,10 +5,9 @@
 import { ApiError } from "@gray/errors";
 import { UNDECODED } from "@gray/holds";
 import { type Json, isObject } from "@gray/json";
-import { type ApiRequest, type MediaRoute, decodeApi, serviceableApi, takesForm } from "@gray/media";
+import { type ApiRequest, type MediaRoute, decodeApi, matchVideoUnitPrice, serviceableApi, takesForm } from "@gray/media";
 import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, modeSourceOf, resolveRoutingParams, takeRouting as takeRoutingParams } from "@gray/routing";
 import { modelScopeRefusal } from "../auth.ts";
-import { defaultClientLeftGuard } from "../client.ts";
 import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
@@ -22,7 +21,7 @@ import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registere
 import { listFilter, preferenceLevels, statedOf } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
 import { rankKeyOf, regionMatches, releaseOutdated, withinMaxPrice, comparedRates } from "../routes.ts";
-import { type GatewaySnapshot, type KeyRecord, type RouteRecord, routeServes, snapshotTiming } from "../snapshot.ts";
+import { type GatewaySnapshot, isVideoOfferRoutable, type KeyRecord, type RouteRecord, routeServes, snapshotTiming } from "../snapshot.ts";
 import type { MediaCandidate, ApiRunCore } from "./state.ts";
 import { encoder, hexDigest, contract, streams } from "./pure.ts";
 import { videoIo } from "./io.ts";
@@ -256,19 +255,6 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
     throw error;
   }
   if (named.tag !== null) api = { ...api, model: named.model };
-  if (api.stream) {
-    const guard = run.deps.clientLeftGuard ?? defaultClientLeftGuard;
-    const allowed = guard.check(key.keyId, run.deps.clock());
-    if (!allowed.allowed) {
-      return refuse(
-        run,
-        new ApiError(429, "key_rate_limit")
-          .withRetryAfter(BigInt(allowed.retryAfterSeconds))
-          .withMessage("Streaming requests are temporarily throttled for this key after repeated disconnected streams that could not be billed. Retry after the backoff or use non-streaming requests."),
-        "key_rate",
-      );
-    }
-  }
   run.entryBody = body;
   run.laneReceivedHash = await entryBodyHash(body);
   return route(run, snapshot, key, api);
@@ -279,11 +265,20 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   const { cfg, clock } = run.deps;
   run.admission = "routes";
   const now = clock();
-  const live = snapshot.routes.filter((r) => routeServes(r.expiresAt, now) && !releaseOutdated(r, now) && r.availabilityDown !== true && r.model === api.model && r.protocol === run.protocol && tierAdmitted(run.preference, r));
+  const live = snapshot.routes.filter(
+    (r) =>
+      routeServes(r.expiresAt, now) &&
+      !releaseOutdated(r, now) &&
+      r.availabilityDown !== true &&
+      r.model === api.model &&
+      r.protocol === run.protocol &&
+      tierAdmitted(run.preference, r) &&
+      isVideoOfferRoutable(r, cfg),
+  );
   const records = live.filter((r) => !api.stream || streams(r));
   // A streamed request that only routes without streaming could take is told which capability it needs (400
   // `unsupported_capability` naming streaming, apis/mod.rs `capability_unproved`), not to retry for a provider.
-  if (records.length === 0) return refuse(run, unrouted(snapshot, { ...contract(api.model, run.protocol), stream: api.stream }, run.protocol, now, false, undefined, run.preference), "routes");
+  if (records.length === 0) return refuse(run, unrouted(snapshot, { ...contract(api.model, run.protocol), stream: api.stream }, run.protocol, now, false, undefined, run.preference, cfg.laneVideoV25Wire), "routes");
   run.routeClass = routeClassOfRoutes(records);
   // The customer's own filter, applied as the generation path applies it (`retain_admitted`): a reference
   // naming nothing registered, or a filter that leaves no route, refuses the request (400). No lane relay serves a
@@ -308,19 +303,32 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   const candidates: MediaCandidate[] = [];
   const unpriced: RouteRecord[] = [];
   let hasUnitPricedEntryRoute = false;
+  let videoPricingRefusal: { readonly param: string; readonly summary: string } | undefined;
   for (const record of inRegion) {
-    if (!entryRoute(run, record)) continue;
-    if (Object.keys(record.quote.media.unitPrices).length > 0) hasUnitPricedEntryRoute = true;
-    const priced = pricedQuoteOf(record.quote, cfg.platformFeeBps, api.selectors, strictSelectors);
-    if (priced === undefined || (strictSelectors && priced.rate.media.unit === undefined)) {
+    if (!entryRoute(run, record) || !isVideoOfferRoutable(record, cfg)) continue;
+    const hasUnitPrices = Object.keys(record.quote.media.unitPrices).length > 0;
+    if (hasUnitPrices) hasUnitPricedEntryRoute = true;
+    const isV25Offer = api.videoPricing !== undefined && record.quote.media.pricingVersion === "2.5";
+    if (isV25Offer && hasUnitPrices) {
+      const matched = matchVideoUnitPrice(record.quote.media.unitPrices, api.videoPricing);
+      if (!matched.ok) {
+        if (matched.reason !== "no_price" && videoPricingRefusal === undefined) {
+          videoPricingRefusal = { param: matched.param, summary: matched.summary };
+        }
+        unpriced.push(record);
+        continue;
+      }
+    }
+    const priced = pricedQuoteOf(record.quote, cfg.platformFeeBps, api.selectors, strictSelectors, api.videoPricing);
+    if (priced === undefined || ((strictSelectors || isV25Offer) && priced.rate.media.unit === undefined)) {
       unpriced.push(record);
       continue;
     }
     candidates.push({ record, media: mediaRouteOf(record, priced.rate.media.unit !== undefined), priced });
   }
   if (candidates.length === 0) {
-    if (strictSelectors && hasUnitPricedEntryRoute) {
-      const detail = api.strictSelectorDetail;
+    if (hasUnitPricedEntryRoute && (strictSelectors || videoPricingRefusal !== undefined)) {
+      const detail = api.strictSelectorDetail ?? videoPricingRefusal;
       const err = new ApiError(400, "unsupported_parameter").withMessage(
         `No verified provider of this model currently prices the requested video option(s)${detail === undefined ? "" : ` (${detail.summary})`}. Send the request without those options or choose another model.`,
       );

@@ -4,9 +4,9 @@
  */
 import { ApiError } from "@gray/errors";
 import type { ApiRequest } from "@gray/media";
-import { AFTER_CLIENT_LEFT_MS, defaultClientLeftGuard } from "../client.ts";
+import { afterClientLeftDrainMs } from "../client.ts";
 import { countedFailure } from "../dispatcher.ts";
-import { laneSafeLog, responseHash } from "../lane/hooks.ts";
+import { responseHash } from "../lane/hooks.ts";
 import { answerReader, type MediaAnswer } from "../media-answer.ts";
 import { MODEL_REFUSED, type Attempt, type ApiRunCore } from "./state.ts";
 import { errorResponse, leftDetail } from "./io.ts";
@@ -48,7 +48,7 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       cfg,
       retained: run.retained,
       isolate: run.answerShare,
-      drainMs: Math.max(0, AFTER_CLIENT_LEFT_MS - cfg.accountAdmitBudgetMs),
+      drainMs: afterClientLeftDrainMs(cfg.accountAdmitBudgetMs, cfg.contentTailReserveMs),
       endpoint: { name: attempt.candidate.record.name, baseUrl: attempt.candidate.record.baseUrl },
       start: (stream, headers) => {
         run.ttfbMs = clock() - run.started;
@@ -64,25 +64,11 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       attempt.controller.abort("client_left");
       run.leftBeforeFinal = true;
       endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, read.why);
-      releaseHold(run, read.why, leftDetail(run, attempt, read.received));
-      if (read.why === "client_left_unread" && current.written > 0 && run.key !== null) {
-        const guard = run.deps.clientLeftGuard ?? defaultClientLeftGuard;
-        const status = guard.record(run.key.keyId, current.written, clock());
-        if (status.alert) {
-          const line = {
-            level: "alert",
-            event: "client_left_unread_abuse",
-            request_id: run.requestId,
-            workspace: run.key.workspaceId,
-            key: run.key.keyId,
-            count: status.count,
-            delivered_bytes: current.written,
-            window_delivered_bytes: status.totalDeliveredBytes,
-            retry_after_seconds: status.retryAfterSeconds,
-          };
-          console.error(JSON.stringify(run.deps.lane === undefined ? line : laneSafeLog(line)));
-        }
-      }
+      const freeClass =
+        read.why === "client_left_unread" && current.started && read.upstreamAlive === true
+          ? ("model_api_stream" as const)
+          : undefined;
+      releaseHold(run, read.why, leftDetail(run, attempt, read.received, current.written, freeClass));
       if (current.started) {
         current.abort(read.why);
         run.responseBytes = current.written;

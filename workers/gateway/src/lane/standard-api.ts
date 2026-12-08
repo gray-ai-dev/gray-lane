@@ -5,7 +5,7 @@ import { ApiError } from "@gray/errors";
 import { type JsonObject, isObject, readSerdeBytes } from "@gray/json";
 import { GRAY_LANE_REWRITES_V2, apiChangeSegments, apiRewriteRuleFor, applyApiChanges, formBodyBoundary, formBoundaryOf, isRewriteApi, type GrayApiOp, type RewriteApi } from "@gray/lane";
 import { passedClientHeaders } from "@gray/lane-wire";
-import { type FormPart, formBoundary, partText } from "@gray/media";
+import { type FormPart, formBoundary, isVideoReferenceMediaFormField, partText } from "@gray/media";
 import { OPENAI_LINKING_FIELDS, withDefaultAccept, type Protocol } from "@gray/protocol";
 import { ENTRY_MEDIA_PROTOCOLS } from "@gray/snapshot";
 import { type BodyLimits, parseInboundCodings, readBody } from "../body.ts";
@@ -133,7 +133,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
       if (protocol === "open_ai_videos" && read.error.code === "request_body_limit") {
         return new ApiError(413, "request_body_limit")
           .withMessage(
-            `The JSON video request body is larger than ${limits.jsonBytes} bytes (${VM_BODY_LIMIT_SOURCE}). Send reference images with multipart/form-data (up to ${limits.formBytes} bytes) instead of inline base64 JSON.`,
+            `The JSON video request body is larger than ${limits.jsonBytes} bytes (${VM_BODY_LIMIT_SOURCE}). Use multipart/form-data (up to ${limits.formBytes} bytes total; up to 9 reference images at 20 MiB each, 3 reference videos at 50 MiB each, or 3 reference audio clips at 20 MiB each) instead of inline base64 JSON.`,
           )
           .withMeta("limit_bytes", BigInt(limits.jsonBytes));
       }
@@ -177,7 +177,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
   const declared = header !== null && /^[0-9]+$/.test(header) ? Number(header) : null;
   if (declared !== null && declared > limits.formBytes) {
     await cancelBody();
-    return formTooLarge(limits.formBytes);
+    return formTooLarge(limits.formBytes, protocol);
   }
   // Incremental reservation (GW-12): an uncompressed form with a declared Content-Length reserves that exact
   // length upfront (still bounded by the per-owner cap and inter-chunk idle timeout); chunked or compressed forms
@@ -225,21 +225,32 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
     undefined,
     held,
   );
-  if (!read.ok) return letGo(read.error.code === "request_body_limit" ? formTooLarge(limits.formBytes) : read.error);
+  if (!read.ok) return letGo(read.error.code === "request_body_limit" ? formTooLarge(limits.formBytes, protocol) : read.error);
   if (read.body.tier === "C") return letGo(new ApiError(500, "internal_error"));
   const bytes = read.body.bytes;
   if (!share.holdBody(bytes.length, limits.pooledBytes, owner, ownerLimit)) return letGo(formCapacity());
   held(bytes.length);
-  // The fields and the file heads (form.ts): no file's bytes are copied.
-  const parsed = await readForm({ headers: new Headers({ "content-type": contentType, "content-length": String(bytes.length) }), body: viewsOf(bytes, ENTRY_FORM_CHUNK_BYTES) }, { textBytes: limits.jsonBytes, waitMs: limits.waitMs });
+  // The fields and the file heads (form.ts): no file's bytes are copied (reference video/audio parts get a zero-copy slice over `bytes`).
+  const parsed = await readForm(
+    { headers: new Headers({ "content-type": contentType, "content-length": String(bytes.length) }), body: viewsOf(bytes, ENTRY_FORM_CHUNK_BYTES) },
+    {
+      textBytes: limits.jsonBytes,
+      waitMs: limits.waitMs,
+      ...(protocol === "open_ai_videos" ? { sourceBytes: bytes, retainFile: isVideoReferenceMediaFormField } : {}),
+    },
+  );
   if (!parsed.ok) return letGo(parsed.error);
   return { kind: "form", bytes, contentType, parts: parsed.form.parts };
 }
 
 /** 413 for a form larger than LANE_FORM_MAX_BYTES, as received or as it would be forwarded. */
-export function formTooLarge(limit: number): ApiError {
+export function formTooLarge(limit: number, protocol?: Protocol): ApiError {
+  const detail =
+    protocol === "open_ai_videos"
+      ? `The multipart video form is larger than ${limit} bytes, the maximum Gray accepts for one request. Per-file limits are 20 MiB per reference image (up to 9), 50 MiB per reference video (up to 3), and 20 MiB per reference audio clip (up to 3) within the ${limit}-byte multipart total. Compress or trim reference media and retry with multipart/form-data.`
+      : `The multipart form is larger than ${limit} bytes, the most Gray's confidential VM holds of one form. Send a smaller file.`;
   return new ApiError(413, "request_body_limit")
-    .withMessage(`The multipart form is larger than ${limit} bytes, the most Gray's confidential VM holds of one form. Send a smaller file.`)
+    .withMessage(detail)
     .withMeta("limit_bytes", BigInt(limit));
 }
 

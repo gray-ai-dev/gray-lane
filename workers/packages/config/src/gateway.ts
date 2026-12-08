@@ -278,6 +278,55 @@ export interface TextCrossCheck {
 export const WITHHELD_BUDGET_MS = 15_000;
 
 /**
+ * Paired post-disconnect budget constants (single source of truth shared between `@gray/config` startup
+ * cross-checks, `workers/gateway/src/client.ts` drain window, and `workers/gateway/src/inference/hold.ts`
+ * `settleTiming`):
+ *
+ * - `AFTER_CLIENT_LEFT_MS` (30,000 ms): Cloudflare Workers `waitUntil` cap after client disconnect (C3).
+ * - `AFTER_CLIENT_LEFT_CLOCK_SKEW_MS` (1,000 ms): isolate/DO clock skew & stream teardown headroom.
+ * - `AFTER_CLIENT_LEFT_RECORD_RESERVE_MS` (7,000 ms): minimum record-emission reserve (queue send + retry + R2 outbox).
+ * - `AFTER_CLIENT_LEFT_SLACK_MS` (1,000 ms): strict positive slack so outer 30 s > sum of inner budgets.
+ * - `effectiveRecordReserveMs(contentTailReserveMs)`: single canonical reserve `max(7 s, contentTailReserveMs)`.
+ * - `afterClientLeftFinalizeReserveMs(contentTailReserveMs)`: `effectiveRecordReserve + clockSkew + slack` (9 s default).
+ * - `afterClientLeftDrainMs(accountAdmitBudgetMs, contentTailReserveMs)`: remaining drain window inside 30 s.
+ */
+export const AFTER_CLIENT_LEFT_MS = 30_000;
+export const AFTER_CLIENT_LEFT_CLOCK_SKEW_MS = 1_000;
+export const AFTER_CLIENT_LEFT_RECORD_RESERVE_MS = 7_000;
+export const AFTER_CLIENT_LEFT_SLACK_MS = 1_000;
+export const AFTER_CLIENT_LEFT_FINALIZE_RESERVE_MS =
+  AFTER_CLIENT_LEFT_RECORD_RESERVE_MS + AFTER_CLIENT_LEFT_CLOCK_SKEW_MS + AFTER_CLIENT_LEFT_SLACK_MS;
+
+/** Canonical post-disconnect record-emission reserve used by BOTH drain sizing and `settleTiming`. */
+export function effectiveRecordReserveMs(contentTailReserveMs: number): number {
+  return Math.max(AFTER_CLIENT_LEFT_RECORD_RESERVE_MS, Math.max(0, contentTailReserveMs));
+}
+
+/** Combined non-drain finalization reserve (`effectiveRecordReserve + clockSkew + slack`). */
+export function afterClientLeftFinalizeReserveMs(
+  contentTailReserveMs: number = AFTER_CLIENT_LEFT_RECORD_RESERVE_MS,
+): number {
+  return effectiveRecordReserveMs(contentTailReserveMs) + AFTER_CLIENT_LEFT_CLOCK_SKEW_MS + AFTER_CLIENT_LEFT_SLACK_MS;
+}
+
+/**
+ * Post-disconnect upstream drain window paired with `accountAdmitBudgetMs` and `effectiveRecordReserveMs(contentTailReserveMs)`.
+ * For every config passing `CROSS_CHECKS`:
+ *   `drain + accountAdmitBudgetMs + effectiveRecordReserveMs(contentTailReserveMs) + AFTER_CLIENT_LEFT_CLOCK_SKEW_MS
+ *    === AFTER_CLIENT_LEFT_MS - AFTER_CLIENT_LEFT_SLACK_MS < AFTER_CLIENT_LEFT_MS`
+ * and `settleTiming` sees the full `accountAdmitBudgetMs` when the drain window ends.
+ */
+export function afterClientLeftDrainMs(
+  accountAdmitBudgetMs: number,
+  contentTailReserveMs: number = AFTER_CLIENT_LEFT_RECORD_RESERVE_MS,
+): number {
+  return Math.max(
+    0,
+    AFTER_CLIENT_LEFT_MS - Math.max(0, accountAdmitBudgetMs) - afterClientLeftFinalizeReserveMs(contentTailReserveMs),
+  );
+}
+
+/**
  * Paired confidential-lane continuation budgets (single source of truth shared between the lane entry's
  * outer wait `CONTINUATION_CALL_TIMEOUT_MS + LANE_BRIDGE_ANSWER_MARGIN_MS` inside `REQUEST_PRE_BUDGET_MS`
  * and `lane-bridge`'s inner ceilings):
@@ -601,7 +650,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     type: "int",
     default: "3000",
     min: 100,
-    max: 30000,
+    max: AFTER_CLIENT_LEFT_MS - AFTER_CLIENT_LEFT_FINALIZE_RESERVE_MS,
     source:
       "Staging soak r4 (2026-10-29), the account roots' own wall time for the 29,904 calls of its two runs (Workers Logs, AccountDO jsrpc; " +
       "an apac root, its shards in apac and wnam): median 106 and 143 ms, p99 267 and 326 ms, p99.9 747 and 399 ms, longest 3,056 and 2,724 ms " +
@@ -647,11 +696,12 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     default: "3000",
     laneDefault: "6000",
     min: 100,
-    max: 30000,
+    max: AFTER_CLIENT_LEFT_MS - AFTER_CLIENT_LEFT_FINALIZE_RESERVE_MS,
     source:
       "Today's admission budget GRAY_CREDIT_ADMIT_BUDGET_MS = 3000 (deploy/runtime/compose.production.yaml:102) for direct Durable Object " +
-      "calls; the confidential lane entry defaults to 6000 ms (two 3000 ms attempts over the lane bridge). The maximum is the 30 s a " +
-      "streamed response may wait for an upstream before Gray sends its headers (crates/gray-gateway/src/config/mod.rs:189, stream_headers).",
+      "calls; the confidential lane entry defaults to 6000 ms (two 3000 ms attempts over the lane bridge). The maximum (21,000 ms) is " +
+      "AFTER_CLIENT_LEFT_MS (30,000 ms) minus the minimum post-disconnect finalize reserve (9,000 ms: 7 s record reserve + 1 s clock skew + 1 s slack), " +
+      "and a cross check tightens it further when CONTENT_TAIL_RESERVE_MS exceeds 7,000 ms.",
     doc:
       "How long the gateway keeps trying admits for one request before it answers that credit is unavailable (default 3000 ms on the main " +
       "gateway, 6000 ms on the confidential lane entry).",
@@ -754,6 +804,84 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "every shard's watermark (docs/cloudflare-native.md 5.4); a longer gap would hold that close for a large part of the hour. It is at " +
       "least PROJECTION_INTERVAL_MS (a cross check).",
     doc: "After a failed send to the projection queue a shard waits PROJECTION_INTERVAL_MS doubling with each failure, at most this long.",
+  },
+  {
+    name: "FREE_DISCONNECT_WINDOW_MS",
+    key: "freeDisconnectWindowMs",
+    workers: ["gateway"],
+    type: "int",
+    default: "600000",
+    min: 60000,
+    max: 3600000,
+    source:
+      "Ten minutes: long enough to separate repeated free-disconnect abuse (on still-free paths such as unfinished stack-peer hops, " +
+      "model-API streams, and buffered responses) from isolated network drops while keeping per-key bucket state bounded (CASE-05 B1).",
+    doc: "Rolling observation window in milliseconds for per-key free-disconnect ratio throttling.",
+  },
+  {
+    name: "FREE_DISCONNECT_COOLDOWN_MS",
+    key: "freeDisconnectCooldownMs",
+    workers: ["gateway"],
+    type: "int",
+    default: "60000",
+    min: 5000,
+    max: 600000,
+    source:
+      "Sixty seconds: short enough for a misconfigured client to recover quickly once it stops dropping streams, long enough to stop " +
+      "tight $0 disconnect loops across isolates and POPs (CASE-05 B1).",
+    doc: "Cooldown duration in milliseconds for which a key exceeding the free-disconnect ratio threshold receives 429 free_disconnect_throttled.",
+  },
+  {
+    name: "FREE_DISCONNECT_MIN_BYTES",
+    key: "freeDisconnectMinBytes",
+    workers: ["gateway"],
+    type: "int",
+    default: "1024",
+    min: 0,
+    max: 1048576,
+    source:
+      "1 KiB of response bytes delivered to the client before disconnect: excludes zero-byte priming cancellations and tiny pre-content " +
+      "cancels while catching clients reading substantive answers before disconnecting free (CASE-05 B1).",
+    doc: "Minimum bytes delivered to the client before a $0 client_left_unread release counts toward per-key free-disconnect throttling.",
+  },
+  {
+    name: "FREE_DISCONNECT_MIN_VOLUME",
+    key: "freeDisconnectMinVolume",
+    workers: ["gateway"],
+    type: "int",
+    default: "8",
+    min: 1,
+    max: 10000,
+    source:
+      "Eight admitted requests in the rolling window: prevents a fresh key hitting a few honest cancellations or stalled upstreams from " +
+      "tripping the ratio throttle while capping sustained abuse loops promptly (CASE-05 B1).",
+    doc: "Minimum admitted requests for a key within FREE_DISCONNECT_WINDOW_MS before free-disconnect ratio throttling can trigger.",
+  },
+  {
+    name: "FREE_DISCONNECT_MIN_COUNT",
+    key: "freeDisconnectMinCount",
+    workers: ["gateway"],
+    type: "int",
+    default: "5",
+    min: 1,
+    max: 10000,
+    source:
+      "Five qualifying $0 disconnects with >= FREE_DISCONNECT_MIN_BYTES delivered: at most FREE_DISCONNECT_MIN_VOLUME (a cross check) " +
+      "so the ratio threshold requires both repeated free disconnects and sufficient volume (CASE-05 B1).",
+    doc: "Minimum qualifying $0 disconnects for a key within FREE_DISCONNECT_WINDOW_MS before free-disconnect ratio throttling can trigger.",
+  },
+  {
+    name: "FREE_DISCONNECT_RATIO_BPS",
+    key: "freeDisconnectRatioBps",
+    workers: ["gateway"],
+    type: "int",
+    default: "3000",
+    min: 100,
+    max: 10000,
+    source:
+      "3000 bps (30%): over 400x above the measured 0.07% production baseline of unread disconnects, leaving honest high-cancel sessions " +
+      "(such as Claude Code Esc cancellations) unthrottled while stopping abusive $0 disconnect loops (CASE-05 B1).",
+    doc: "Minimum ratio of qualifying $0 disconnects to admitted requests for a key (in basis points, 10000 = 100%) required to trigger throttling.",
   },
   {
     name: "ENDPOINT_ROOT_LOCATION_HINT",
@@ -1129,21 +1257,21 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     key: "laneFormMaxBytes",
     workers: ["gateway"],
     type: "int",
-    default: "26214400",
+    default: "67108864",
     min: 1048576,
-    max: 26214400,
+    max: 67108864,
     source:
-      "docs/design/standard-media-at-entry.md section 2.3 and D4: 25 MiB, OpenAI's documented file limit for transcriptions " +
-      "(25 MB), with room for the form's other parts. Measured on staging's two entry replicas (tdx.medium, 3,729 MiB of " +
-      "guest memory each; scripts/cf-staging.sh form-bound, 2026-11-21 UTC): a 25 MiB form was served by each " +
-      "(23.7 to 24.5 s with the stand-in provider holding its answer 20 s), a 26 MiB one refused with 413 half a second " +
-      "after its head, and the replicas' available memory never fell below 2,897 MiB. Maximum: the default. Nothing larger " +
-      "was measured, and egress's `-route-max-body-bytes` in the entry's compose carries exactly this value " +
-      "(deploy/tee/app-compose.mjs holds the two together).",
+      "docs/design/video-protocol-v2.5.md and docs/design/standard-media-at-entry.md section 2.3 and D4: 64 MiB, aligned " +
+      "with egress's maxRouteMaxBodyBytes (64 MiB in deploy/tee/egress/config.go and deploy/tee/app-compose.mjs), " +
+      "supporting Video Protocol v2.5 multi-reference uploads (up to 9 images at 20 MiB each, reference videos up to " +
+      "50 MiB, and reference audio up to 20 MiB) within Cloudflare Workers' 100 MiB Free/Pro cap and LANE_FORM_HELD_MAX_BYTES " +
+      "(256 MiB, four concurrent 64 MiB forms). Egress's `-route-max-body-bytes` in the entry's compose carries exactly " +
+      "this value (deploy/tee/app-compose.mjs holds the two together). Pre-entry-release staging re-measurement required: " +
+      "form-bound, 64 MiB, 4 concurrent, lane and egress against the 512 MiB limit.",
     doc:
       "The largest multipart form the confidential entry reads for the standard APIs it serves itself (image edits, " +
-      "transcriptions, translations). The form is held whole in memory, never written to disk; a larger one is refused " +
-      "with 413 request_body_limit before anything is sent. Read by the lane in the entry layout.",
+      "transcriptions, translations, videos). The form is held whole in memory, never written to disk; a larger one is " +
+      "refused with 413 request_body_limit before anything is sent. Read by the lane in the entry layout.",
   },
   {
     name: "LANE_FORM_HELD_MAX_BYTES",
@@ -1547,7 +1675,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "console's Media Playground, which calls the model API as an application would, calls another origin. The console's ORIGIN (or up to " +
       "8 comma-separated origins during a domain move); empty where both are one origin (the server, local development).",
     doc:
-      "The console's origin (https://usefallback.com) or a comma-separated list of up to 8 origins whose pages may call the model API from " +
+      "The console's origin (https://gray.ai) or a comma-separated list of up to 8 origins whose pages may call the model API from " +
       "a browser: the gateway answers their CORS preflights and echoes the matched origin (workers/gateway/src/cors.ts). No credentials ride " +
       "on such a call (the page sends an API key it created, never a cookie). The gateway's errors link to the first console origin listed " +
       "(`public_errors::Origins`). Empty: no cross-origin call is allowed, and the errors link to the request's own origin, as one origin for both.",
@@ -1596,7 +1724,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "Set by the deploy session once every entry replica accepts this Worker's x-gray-api-forward mark (its compose measures " +
       "LANE_API_FORWARD_PUBLIC_KEY); empty until then.",
     doc:
-      "The confidential entry's origin (https://lane.usefallback.com). Set: a chat request without a verifiable routing preference is " +
+      "The confidential entry's origin (https://api.gray.ai). Set: a chat request without a verifiable routing preference is " +
       "forwarded there with this Worker's signed mark, a verifiable one is refused naming it, and every answer to a request that did not come " +
       "through the entry carries Deprecation and a successor-version Link naming it. Empty: chat is answered here, as before.",
   },
@@ -1612,7 +1740,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "the confidential entry's, where TLS ends in the VM and request content is not stored, so this Worker stops taking model content " +
       "straight from clients. The deploy session sets it to the environment's entry (<env:laneStackEntryOrigin>), staging first.",
     doc:
-      "The confidential entry's origin (https://lane.usefallback.com), where clients send model requests. Set: every request to a model " +
+      "The confidential entry's origin (https://api.gray.ai), where clients send model requests. Set: every request to a model " +
       "path (chat, Gemini generation, embeddings, rerank, images, audio, video jobs and their polling, System One) that did not come " +
       "through the entry (a verified x-gray-entry-forward mark) is answered 410 served_at_lane naming it, before its body is read, so " +
       "nothing of it is spooled or stored; the console's model checks pass with their signed ticket over the console's service binding, and " +
@@ -2531,6 +2659,23 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "The console's checks read a speech or image answer under the same bound, so that admission reads what serving reads: set it alike on both.",
   },
   {
+    name: "LANE_VIDEO_V25_WIRE",
+    key: "laneVideoV25Wire",
+    workers: ["gateway"],
+    type: "enum",
+    values: ["off", "on"],
+    default: "off",
+    source:
+      "docs/design/video-protocol-v2.5.md (two-phase lane-wire rollout): off by default while lane-bridge and entry " +
+      "replicas roll out v2.5 readers so writers do not emit `seconds_requested`, `input_media_held`, or `input_media_billed` " +
+      "to older strict lane-bridge schemas or older entry replicas polling due batches. Flip to `on` only after lane-bridge, " +
+      "account, jobs, and every entry replica run v2.5 (one-way door for lane-bridge once v2.5 records are written).",
+    doc:
+      "Whether gateway/entry video job writers emit Video Protocol v2.5 wire fields (`seconds_requested`, `input_media_held`, " +
+      "`input_media_billed`) on `video.put` and `video.update`. Off still reads those fields; turn on only after lane-bridge and " +
+      "every entry replica run v2.5.",
+  },
+  {
     name: "VIDEO_POLL_INTERVAL_MS",
     key: "videoPollIntervalMs",
     workers: ["gateway"],
@@ -3045,6 +3190,27 @@ export const GATEWAY_CROSS_CHECKS: readonly CrossCheck[] = [
   },
   {
     workers: ["gateway"],
+    names: ["ACCOUNT_ADMIT_BUDGET_MS", "CONTENT_TAIL_RESERVE_MS"],
+    check: (a, b) => {
+      const reserve = afterClientLeftFinalizeReserveMs(b);
+      const maxBudget = AFTER_CLIENT_LEFT_MS - reserve;
+      return a <= maxBudget
+        ? null
+        : `${a} plus post-disconnect finalize reserve (${reserve} ms from CONTENT_TAIL_RESERVE_MS ${b}) must be at most AFTER_CLIENT_LEFT_MS (${AFTER_CLIENT_LEFT_MS})`;
+    },
+    source:
+      "Post-disconnect foreground settlement (ACCOUNT_ADMIT_BUDGET_MS) plus effective record reserve " +
+      "(max(7 s, CONTENT_TAIL_RESERVE_MS)), 1 s clock skew, and 1 s slack must fit inside the platform's " +
+      "30 s waitUntil cap (AFTER_CLIENT_LEFT_MS) so drain + settle + effectiveRecordReserve + skew < 30 s holds universally.",
+  },
+  {
+    workers: ["gateway"],
+    names: ["FREE_DISCONNECT_MIN_COUNT", "FREE_DISCONNECT_MIN_VOLUME"],
+    check: (a, b) => (a <= b ? null : `${a} must be at most FREE_DISCONNECT_MIN_VOLUME (${b})`),
+    source: "A key cannot record more qualifying free disconnects than total admitted requests before reaching minimum volume (CASE-05 B1).",
+  },
+  {
+    workers: ["gateway"],
     names: ["CONFIG_CALL_TIMEOUT_MS", "CONFIG_ALERT_AGE_MS"],
     check: (a, b) => (3 * a <= b ? null : `three calls of ${a} must fit in CONFIG_ALERT_AGE_MS (${b})`),
     source:
@@ -3336,6 +3502,12 @@ export interface GatewayConfig {
   readonly accountMinuteCeilingChunks: number;
   readonly projectionIntervalMs: number;
   readonly projectionRetryMaxMs: number;
+  readonly freeDisconnectWindowMs: number;
+  readonly freeDisconnectCooldownMs: number;
+  readonly freeDisconnectMinBytes: number;
+  readonly freeDisconnectMinVolume: number;
+  readonly freeDisconnectMinCount: number;
+  readonly freeDisconnectRatioBps: number;
   readonly endpointRootLocationHint: LocationHint;
   readonly streamTotalSeconds: number;
   readonly bodyParseMaxBytes: number;
@@ -3474,6 +3646,8 @@ export interface GatewayConfig {
   readonly toolCallIdCacheBytes: number;
   readonly toolCallIdCallTimeoutMs: number;
   readonly mediaResponseBytes: number;
+  /** LANE_VIDEO_V25_WIRE: whether gateway/entry writers emit Video Protocol v2.5 fields on `video.put` / `video.update`. */
+  readonly laneVideoV25Wire: "off" | "on";
   readonly videoPollIntervalMs: number;
   readonly videoPollMinMs: number;
   readonly videoJobTtlSeconds: number;

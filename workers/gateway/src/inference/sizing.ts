@@ -9,7 +9,7 @@ import { type Hold, type KeySpend, type ModelLimits, type RateBound, Room, type 
 import { DEFAULT_MAX_TOTAL_BYTES, type LaneProtocol } from "@gray/lane";
 import { type CanonicalRequest, PromptUnits, type Protocol, RESERVED_PROMPT_OVERHEAD_TOKENS, type RequestedPricingFeatures } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
-import { admissionUnavailable, keyRateRefusal } from "../key-rate.ts";
+import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../key-rate.ts";
 import { appendReserveTokens } from "../lane/hooks.ts";
 import { stackCapOf } from "../lane/stack-document.ts";
 import { type PricingOptions, type Route, outputOverhead, priceRoutes, pricingRefusalError, promptOverhead, routeToolReserveMicrousd } from "../routes.ts";
@@ -245,6 +245,8 @@ export function admitRefusal(run: SizingRun, result: AdmitRefusal, m: bigint, ke
     }
     case "key_rate_limit":
       return { error: keyRateRefusal(result.limit, result.retryAfterMs, run.deps.clock()), short: null };
+    case "free_disconnect_throttled":
+      return { error: freeDisconnectRefusal(result.retryAfterMs, run.deps.clock()), short: null };
     case "revoked":
       return { error: new ApiError(401, "api_key_revoked"), short: null };
     case "frozen":

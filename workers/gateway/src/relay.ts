@@ -5,6 +5,7 @@ import {
   type CanonicalEvent,
   type GeminiRefusal,
   type OutputLimit,
+  type PartialProducedUsage,
   type Protocol,
   type Settlement,
   type Usage,
@@ -15,6 +16,7 @@ import {
   StreamObserver,
   carriesContent,
   completeUsage,
+  disconnectSettlementDecision,
   dropNullsInFrame,
   isTerminalEvent,
   keepAlive,
@@ -57,9 +59,11 @@ import type { AnswerSink } from "./sinks.ts";
  * - A client that leaves does not end the stream: nothing more is written to it, and the upstream is
  *   read on to its end and charged by the usage received, as the server's `feed_client` reads it
  *   (docs/prepaid-billing.md item 4). A Worker runs at most 30 s after its client left (C3), so the read
- *   goes on only while that allows (`ClientPresence.readOnUntil`); an upstream still sending then is
- *   cut and the answer is free (`client_left_unread`). An upstream that fails meanwhile is free as
- *   always (docs/cloudflare-native.md 5.6).
+ *   goes on only while that allows (`ClientPresence.readOnUntil`); if the drain budget ends while a
+ *   non-stack upstream is still actively sending non-keepalive payload (`upstreamAlive`), the gateway
+ *   stops it and settles input plus produced output tokens (upstream-reported counters when present,
+ *   UTF-8 token counting on parsed content otherwise, capped at the hold). A stalled or failed upstream
+ *   always releases the hold for $0 (docs/cloudflare-native.md 5.6).
  * - Each read waits at most until the request deadline and at most UPSTREAM_SILENCE_MS.
  * - The answer's bytes are bounded by its answer limit (@gray/limits `answerLimit`).
  *
@@ -142,6 +146,52 @@ export const FRAME_DECODE_HUNDREDTHS = 420;
  */
 export const MAX_CONSECUTIVE_KEEPALIVES = 1024;
 export const MAX_KEEPALIVE_BYTES = 256 * 1024;
+
+/**
+ * Maximum silence before drain end for an upstream to still count as actively generating on early
+ * client disconnect (`upstreamAlive = true`, B1). Scaled down to half of `drainMs` when a shorter
+ * drain window is configured so a backpressure buffer flush right at disconnect followed by a hang
+ * never reads as an active upstream.
+ */
+export const DRAIN_LIVENESS_MAX_SILENCE_MS = 10_000;
+
+export function drainLivenessSilenceMs(drainMs: number): number {
+  if (drainMs <= 0) return 0;
+  return Math.min(DRAIN_LIVENESS_MAX_SILENCE_MS, Math.floor(drainMs / 2));
+}
+
+const LIVENESS_TEXT_DECODER = new TextDecoder();
+
+/**
+ * True iff `bytes` contains at least one non-whitespace character (for JSON / SSE text payloads).
+ * Uses a zero-allocation byte loop for pure ASCII chunks and checks Unicode `\s` when non-ASCII
+ * bytes are present so whitespace keepalives never mark a stalled upstream alive (CASE-05 R2).
+ */
+export function hasNonWhitespaceTextBytes(bytes: Uint8Array): boolean {
+  let hasNonAscii = false;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i]!;
+    if (b >= 0x80) {
+      hasNonAscii = true;
+    } else if (b !== 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) {
+      return true;
+    }
+  }
+  if (!hasNonAscii) return false;
+  return !/^\s*$/.test(LIVENESS_TEXT_DECODER.decode(bytes));
+}
+
+/**
+ * True iff `bytes` contains at least one non-ASCII-whitespace byte (for binary media streams such
+ * as `audio/mpeg` where bytes >= 0x80 are compressed binary payload rather than UTF-8 text).
+ */
+export function hasNonWhitespaceBinaryBytes(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i]!;
+    if (b !== 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) return true;
+  }
+  return false;
+}
 
 const PARTIAL_PEEK_BYTES = 4096;
 const PARTIAL_TAIL_BYTES = 512;
@@ -381,6 +431,13 @@ export interface StreamRelayInput {
    * and nothing follows it.
    */
   readonly stalledEnd?: Uint8Array;
+  /**
+   * Counted prompt input tokens from `CanonicalRequest` when the request body was parsed whole, used
+   * as fallback input count on active early disconnect when the protocol reports no upfront input usage.
+   */
+  readonly countedInputTokens?: bigint | null;
+  /** True when the attempt runs over a confidential-lane stack peer hop (S2: requires signed `end.usage`). */
+  readonly stackPeer?: boolean;
 }
 
 /**
@@ -445,8 +502,13 @@ type RelayEnd =
       /** Set when settlement failed specifically because the account shard was unavailable. */
       readonly billingUnavailable?: boolean;
     }
-  /** The client left and the upstream did not end while the Worker could still read (`client_left_unread`), or a priming's client left: free. */
-  | { readonly kind: "client_left"; readonly why: string; readonly received: number };
+  /**
+   * The client left and the upstream did not end while the Worker could still read (`client_left_unread`).
+   * `upstreamAlive` records whether non-whitespace output bytes grew during the post-disconnect drain window.
+   * When `disconnectSettlementDecision` selects `settle_partial_produced` (active non-stack upstream
+   * with non-zero produced input/output tokens), `partialUsage` carries the produced counters to settle.
+   */
+  | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly upstreamAlive?: boolean; readonly partialUsage?: PartialProducedUsage };
 
 /**
  * `after_commit`: the code a frame the decoder refuses fails a stream with: an error event from the
@@ -626,6 +688,10 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   if (input.onUpstreamEnd !== undefined) upstream.onEnd(input.onUpstreamEnd);
   /** When the upstream last made non-keepalive progress; its headers, before any. */
   let lastByteAt = clock();
+  /** When the upstream last made non-keepalive progress from a network chunk received after the client left (B1). */
+  let lastProgressAfterLeaveAt: number | null = null;
+  let readFromNetwork = false;
+  let readWhileGone = false;
   // The bytes the priming read and did not hand back (keep-alives it let go): the rest it handed
   // back are counted again as they are read again.
   let received = input.primed === undefined ? 0 : input.primed.received - upstream.queuedBytes;
@@ -678,7 +744,22 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   };
   const left = (why: string): RelayEnd => {
     upstream.cancel();
-    return { kind: "client_left", why, received };
+    const livenessBound = drainLivenessSilenceMs(input.drainMs);
+    const upstreamAlive =
+      lastProgressAfterLeaveAt !== null &&
+      livenessBound > 0 &&
+      clock() - lastProgressAfterLeaveAt <= livenessBound;
+    const partial = observer.partialProducedUsage(input.countedInputTokens);
+    const action = disconnectSettlementDecision({
+      clientLeft: true,
+      upstreamFinished: false,
+      hasFinalUsage: observer.finalUsageSeen,
+      upstreamAlive,
+      hasProducedUsage: partial !== null,
+      stackPeer: input.stackPeer === true,
+    });
+    const partialUsage = action === "settle_partial_produced" && partial !== null ? partial : undefined;
+    return { kind: "client_left", why, received, upstreamAlive, ...(partialUsage === undefined ? {} : { partialUsage }) };
   };
   presence.onLeave(() => {
     if (!terminal) input.onLeftBeforeFinal?.();
@@ -830,6 +911,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   };
 
   for (;;) {
+    const nonWhitespaceBefore = observer.producedNonWhitespaceOutputUtf8Bytes;
     const ended = await drain();
     if (ended !== null) return ended;
     // Advance silence watchdog only on non-keepalive progress (a completed answer frame or a growing partial
@@ -837,6 +919,14 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     if (total > totalBefore || (frames.length > partialBefore && partialHasAnswerProgress(frames))) {
       lastByteAt = clock();
     }
+    // B2 / T3: Post-disconnect liveness advances ONLY on non-whitespace parsed output-byte growth
+    // after client leave — NEVER on empty-delta heartbeats, role-only chunks, whitespace-only deltas,
+    // counter-only chunks with no new non-whitespace output bytes, or partial-frame byte trickles.
+    if (readFromNetwork && readWhileGone && observer.producedNonWhitespaceOutputUtf8Bytes > nonWhitespaceBefore) {
+      lastProgressAfterLeaveAt = clock();
+    }
+    readFromNetwork = false;
+    readWhileGone = false;
     totalBefore = total;
     partialBefore = frames.length;
     // A client gone after the final event: the rest is read only while the Worker still runs. A
@@ -845,9 +935,12 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     const draining = terminal && presence.at !== null;
     const until = draining ? Math.min(input.deadline, presence.at! + input.drainMs) : input.deadline;
     const silenceLeft = Math.max(0, lastByteAt + input.silenceMs - clock());
+    const hadQueued = upstream.queuedChunks > 0;
     const next = await upstream.next(until, silenceLeft, !draining);
     if (next.kind === "left" && terminal) continue;
     if (next.kind === "chunk") {
+      readFromNetwork = !hadQueued;
+      readWhileGone = presence.gone;
       received += next.bytes.length;
       frames.push(next.bytes);
       // Weighed before a frame it completes is decoded: the decode's copy, text and parse.
@@ -1121,7 +1214,10 @@ export function frameLimitSource(frameLimit: number, answerLimit: number): Limit
   return frameLimit < answerLimit ? "gateway_memory" : "request_output_limit";
 }
 
-/** The client left before the stream committed: the attempt ends, free (docs/cloudflare-native.md 5.6 rule 1). */
+/**
+ * The client left before the stream committed (zero non-preamble answer content was produced):
+ * always releases for $0 (B1: stalled/uncommitted upstream is never charged).
+ */
 export interface PrimeLeft {
   readonly kind: "left";
   readonly received: number;
@@ -1372,6 +1468,8 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
     if (next.kind === "left") {
       upstream.cancel();
       forget();
+      // Reaching `left` in priming means no committing answer content was ever produced (`upstreamAlive = false`),
+      // so `disconnectSettlementDecision` always yields `release_hold` ($0).
       return { kind: "left", received };
     }
     if (next.kind === "chunk") {

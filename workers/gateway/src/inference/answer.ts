@@ -8,10 +8,10 @@ import { ApiError, bareOutcome, classifyEvent } from "@gray/errors";
 import type { Json } from "@gray/json";
 import { PEER_GATE_REFUSED } from "@gray/lane-wire";
 import { AnswerBytes, requestsImages } from "@gray/limits";
-import { AnswerEnd, GeminiRefusal, StreamBillingObserver } from "@gray/protocol";
+import { AnswerEnd, GeminiRefusal, type PartialProducedUsage, type ResponseBillingMeta, type Settlement, StreamBillingObserver, checkOutputLimit } from "@gray/protocol";
 import type { StreamStage } from "@gray/translation";
 import { AnswerRelay } from "../answer.ts";
-import { AFTER_CLIENT_LEFT_MS, ClientStream, defaultClientLeftGuard, platformTimers } from "../client.ts";
+import { ClientStream, afterClientLeftDrainMs, platformTimers } from "../client.ts";
 import { countedFailure } from "../dispatcher.ts";
 import { type FragmentUse, PASS_THROUGH, type StreamInspector } from "../gate.ts";
 import { geminiImages } from "../image-usage.ts";
@@ -19,7 +19,7 @@ import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { laneFaultCode, peerEndVerdict } from "../lane/stack.ts";
 import type { ParsedRequest } from "../parse.ts";
-import { type LimitSource, type Primed as PrimedStream, type StreamEnd, type Uncommitted as StreamUncommitted, primeStream, relayStream } from "../relay.ts";
+import { type LimitSource, type Primed as PrimedStream, type SettleOutcome, type StreamEnd, type Uncommitted as StreamUncommitted, primeStream, relayStream } from "../relay.ts";
 import { type RequestOutcome, ToolCallNames } from "../sinks.ts";
 import { StreamIds, TOOL_ID_CODES } from "../tool-ids.ts";
 import { contentObserved, cutByDeadline, upstreamEnded } from "./attempt-pure.ts";
@@ -188,6 +188,57 @@ export function keepUnsent(run: AnswerRun, attempt: Attempt, frames: readonly Ui
   for (const frame of frames) run.facts.content?.push(frame);
 }
 
+/**
+ * Server-side partial settlement on early client disconnect past drain (CASE-05): settles input plus
+ * produced output tokens while an active non-stack upstream was still generating, enforcing
+ * `output_over_limit` (S1), preserving observed mid-stream hosted tool calls (N2), never escalating
+ * the long-context tier on counted input (B3), and capping safely at the hold bound inside
+ * `settleAnswer`. Skips model checks, stack-peer attempts, and already-decided holds; if settlement
+ * does not take ownership of the hold (e.g. $0 route or refusal), the caller's `finally` block
+ * releases the hold cleanly.
+ */
+export async function settleEarlyDisconnectProduced(
+  run: AnswerRun,
+  a: Answering,
+  attempt: Attempt,
+  partialUsage: PartialProducedUsage,
+  streamReleased: boolean,
+  billingObserver?: StreamBillingObserver,
+): Promise<SettleOutcome | null> {
+  if (run.caller.modelCheck || attempt.peer !== undefined || run.settlement.token === null || run.settlement.holdDecided) return null;
+  // S1: apply streamSettlement's `output_over_limit` check to both the billed output and any uncapped
+  // mid-stream upstream counter so an upstream reporting above the request cap is refused uncharged.
+  const limit = outputLimit(a, attempt.route);
+  const over =
+    checkOutputLimit(partialUsage.tokens.output, limit) ??
+    (partialUsage.rawUpstreamOutputTokens !== null ? checkOutputLimit(partialUsage.rawUpstreamOutputTokens, limit) : null);
+  const settlement: Settlement = over ?? { kind: "billed", tokens: partialUsage.tokens };
+  // N2: preserve hosted tool calls observed mid-stream (Responses `output_item.done`, Gemini grounding /
+  // code execution, Chat web-search annotations). Anthropic `server_tool_use` arrives only in final
+  // `message_delta`, so unannounced Anthropic server tool calls remain unbilled on partial disconnect.
+  const observedMeta = billingObserver?.finish(partialUsage.rawUsage);
+  const billingMeta: ResponseBillingMeta = {
+    reportedTier: partialUsage.reportedTier ?? observedMeta?.reportedTier ?? null,
+    toolCalls: observedMeta?.toolCalls ?? {},
+  };
+  return await settleAnswer(
+    run,
+    a,
+    attempt,
+    settlement,
+    partialUsage.rawUsage,
+    {
+      failure: undefined,
+      unfinished: false,
+      earlyDisconnectPartial: true,
+      estimatedInput: partialUsage.inputSource === "counted",
+      estimatedOutput: partialUsage.outputSource === "counted",
+      ...(streamReleased ? { streamReleased: true } : {}),
+    },
+    billingMeta,
+  );
+}
+
 /** Steps 8-10 for a stream: relay, settle or release, the permit back, the record. */
 export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, response: Response, primed: PrimedStream, client: ClientStream, deadline: number, inspector: StreamInspector, stage: StreamStage | null, answerLimit: number): Promise<void> {
   const { cfg, clock } = run.deps;
@@ -246,8 +297,10 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           // Never past the attempt's end: content read with the upstream's end, or in its tail, is no later than it. The
           // end itself is told by the reader this relay reads through, to the priming's `onUpstreamEnd` (`prime`).
           onContentObserved: (at) => contentObserved(attempt, at),
-          // What is left of the 30 s after the client left, less the settlement's retries.
-          drainMs: Math.max(0, AFTER_CLIENT_LEFT_MS - cfg.accountAdmitBudgetMs),
+          // What is left of the 30 s after the client left, less settlement retries, record reserve, skew and slack (S3).
+          drainMs: afterClientLeftDrainMs(cfg.accountAdmitBudgetMs, cfg.contentTailReserveMs),
+          countedInputTokens: a.countedInputTokens,
+          stackPeer: attempt.peer !== undefined,
           onLeftBeforeFinal: () => {
             run.answer.leftBeforeFinal = true;
           },
@@ -355,30 +408,90 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
     attempt.controller.abort(end.why);
     run.answer.leftBeforeFinal = true;
     endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, end.why);
-    releaseHold(run, { reason: end.why, detail: leftDetail(run, attempt, end.received) });
-    if (end.why === "client_left_unread" && client.written > 0 && run.caller.key !== null) {
-      const guard = run.deps.clientLeftGuard ?? defaultClientLeftGuard;
-      const status = guard.record(run.caller.key.keyId, client.written, clock());
-      if (status.alert) {
-        const line = {
-          level: "alert",
-          event: "client_left_unread_abuse",
-          request_id: run.requestId,
-          workspace: run.caller.key.workspaceId,
-          key: run.caller.key.keyId,
-          count: status.count,
-          delivered_bytes: client.written,
-          window_delivered_bytes: status.totalDeliveredBytes,
-          retry_after_seconds: status.retryAfterSeconds,
-        };
-        console.error(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
-      }
-    }
-    // The last frame follows how the client went, not why the read ended (`client_left_unread`): a client
-    // that stopped reading is told its answer was cut off, never given an ordinary end that would pass the
-    // cut answer for a whole one (request_logs.rs `a_client_that_stops_reading_a_stream_is_told_it_was_cut_off`).
+    const streamReleased = client.written > 0;
+    // Close the client stream first so a client that stopped reading gets its cut-off frame immediately
+    // without waiting on settlement retries, and never mistakes the cut answer for a whole one
+    // (request_logs.rs `a_client_that_stops_reading_a_stream_is_told_it_was_cut_off`).
     endStream(run, client, run.presence.reason === "client_read_timeout" ? errorFrameOf(run, stage, "client_read_timeout") : undefined);
+    // T1: Only active stack-peer streams that could not be billed carry `free_disconnect_class: "stack_peer"`.
+    // Stalled upstreams (`!end.upstreamAlive`) and Gray internal partial-settle failures carry no class
+    // and are NEVER counted against the customer's free-disconnect throttle.
+    const freeClass =
+      end.why === "client_left_unread" && attempt.peer !== undefined && end.upstreamAlive === true
+        ? ("stack_peer" as const)
+        : undefined;
+    const release = { reason: end.why, detail: leftDetail(run, attempt, end.received, client.written, freeClass) };
+    const tryPartial =
+      end.why === "client_left_unread" &&
+      end.partialUsage !== undefined &&
+      attempt.peer === undefined &&
+      !run.caller.modelCheck &&
+      run.settlement.token !== null &&
+      !run.settlement.holdDecided;
+    if (tryPartial) {
+      // S2 + S3: Start partial settlement + fallback release asynchronously and bind it to
+      // `run.settlement.withheld` so `record()` runs FIRST immediately and waits at most until the
+      // content deadline (`presence.at + AFTER_CLIENT_LEFT_MS - contentTailReserveMs`), preserving
+      // the full record-emission reserve even if settlement stalls or falls back to background retries.
+      const partialUsage = end.partialUsage!;
+      let followUp!: Promise<void>;
+      followUp = (async () => {
+        await Promise.resolve();
+        let releaseWith = release;
+        try {
+          const outcome = await settleEarlyDisconnectProduced(run, a, attempt, partialUsage, streamReleased, billingObserver);
+          if (outcome !== null && !outcome.ok && outcome.reason === "upstream_usage_exceeds_limit") {
+            releaseWith = {
+              reason: outcome.reason,
+              detail: {
+                why: outcome.why,
+                endpoint: attempt.route.record.endpointId,
+                provider: attempt.route.record.operator,
+                attempt: attempt.index,
+              },
+            };
+          }
+          const bgSettle = run.settlement.withheld;
+          if (bgSettle !== null && bgSettle !== followUp) await bgSettle;
+        } catch (err) {
+          const line = {
+            level: "error",
+            event: "early_disconnect_partial_settle_failed",
+            request_id: run.requestId,
+            error: err instanceof Error ? err.message : String(err),
+          };
+          console.error(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+        } finally {
+          // T6: upgrade attempt code to `client_left_partial` ONLY when actually charged (`billing === "charged"`).
+          if (run.settlement.billing === "charged") {
+            const last = run.log.attempts.at(-1);
+            if (last !== undefined && last.code === "client_left_unread") {
+              run.log.attempts[run.log.attempts.length - 1] = {
+                ...last,
+                code: "client_left_partial",
+                ...(attempt.outputTokens !== undefined ? { outputTokens: attempt.outputTokens } : {}),
+                ...(attempt.usageNote !== undefined ? { usageNote: attempt.usageNote } : {}),
+              };
+            }
+          }
+          // No-op when settlement charged or entered background retry (`holdDecided === true`);
+          // otherwise releases the hold cleanly with zero leaks even on unexpected throw.
+          releaseHold(run, releaseWith);
+        }
+      })();
+      run.settlement.withheld = followUp;
+      run.ctx.waitUntil(followUp);
+      record(run, 200, "cancelled", end.why);
+      return;
+    }
+    // S3: For $0 disconnects (stalled upstream, priming, stack-peer), mark the released billing state
+    // and queue `record()` FIRST before starting the background hold-release RPC.
+    if (run.settlement.token !== null && !run.settlement.holdDecided) {
+      run.settlement.billing = "released";
+      run.settlement.releaseReason = release.reason;
+    }
     record(run, 200, "cancelled", end.why);
+    releaseHold(run, release);
     return;
   }
   // A peer stream's hop still has the stack VM's `end` on its way, which the attempt's record takes its checks from

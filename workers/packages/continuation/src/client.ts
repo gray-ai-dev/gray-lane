@@ -149,8 +149,8 @@ function within<T>(promise: Promise<T>, ms: number, timers?: CallTimers): Promis
   });
 }
 
-/** Bounded concurrency for multi-reference pin/bind batches (item_reference lists up to 256). */
-const REFERENCE_BATCH_CONCURRENCY = 16;
+/** Bounded worker-pool concurrency for multi-reference pin/bind lookups (item_reference lists up to 256). */
+const REFERENCE_POOL_CONCURRENCY = 16;
 
 async function mapConcurrent<T, U>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<U>): Promise<U[]> {
   if (items.length <= limit) return Promise.all(items.map(fn));
@@ -442,7 +442,7 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
   if (timeoutMs <= 0) {
     return { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: [await addressOf(refs[0]!)] };
   }
-  // One shared deadline across every reference and every sequential batch of REFERENCE_BATCH_CONCURRENCY.
+  // One shared deadline across refs[0] and the bounded lookup worker pool.
   const deadline = clock() + timeoutMs;
   let cumulativeSealedBytes = 0;
   let sealedOverflow = false;
@@ -477,8 +477,8 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
   };
 
   let answers: Entry[];
-  if (refs.length > REFERENCE_BATCH_CONCURRENCY) {
-    // Probe refs[0] first on large item_reference lists so a bogus batch fails fast without fanning out 16+ parallel misses (GW-07).
+  if (refs.length > REFERENCE_POOL_CONCURRENCY) {
+    // Probe refs[0] first on large item_reference lists so an unknown set fails fast without fanning out 16+ parallel misses (GW-07).
     const first = await resolveOne(refs[0]!);
     if (first.kind === "resolved" && first.res.kind === "unavailable") {
       return { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: first.res.unanswered };
@@ -492,10 +492,10 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
     if (deadline - clock() <= 0) {
       return { ok: false, error: CONTINUATION_ERRORS.lookupUnavailable(), unanswered: [await addressOf(refs[1]!)] };
     }
-    const rest = await mapConcurrent(refs.slice(1), REFERENCE_BATCH_CONCURRENCY, resolveOne);
+    const rest = await mapConcurrent(refs.slice(1), REFERENCE_POOL_CONCURRENCY, resolveOne);
     answers = [first, ...rest];
   } else {
-    answers = await mapConcurrent(refs, REFERENCE_BATCH_CONCURRENCY, resolveOne);
+    answers = await mapConcurrent(refs, REFERENCE_POOL_CONCURRENCY, resolveOne);
   }
 
   let pinned: string | null = null;
@@ -626,7 +626,7 @@ export async function bindReferences(o: BindOptions, refs: readonly BindReferenc
   const clockTimers = o.timing.clockTimers;
   const clock = clockTimers === undefined ? Date.now : () => clockTimers.now();
   const deadline = clock() + timeoutMs;
-  const results = await mapConcurrent(refs, REFERENCE_BATCH_CONCURRENCY, async (ref) => {
+  const results = await mapConcurrent(refs, REFERENCE_POOL_CONCURRENCY, async (ref) => {
     try {
       if (deadline - clock() <= 0) return false;
       const bucket = bucketOf(await referenceHash(ref), o.timing.buckets);

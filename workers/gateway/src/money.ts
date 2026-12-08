@@ -1,7 +1,25 @@
-import { customerRate, maxCustomerRate, type CustomerRate, type MediaRates } from "@gray/holds";
-import { customerRates, EVIDENCE_HOSTED_TOOLS, type FinalizationEvidence, type HostedToolCounts, type HostedToolPrices } from "@gray/ledger-keys";
+import { customerRate, includeRate, maxCustomerRate, rateBound, UNDECODED, type CustomerRate, type MediaRates } from "@gray/holds";
+import {
+  customerRates,
+  EVIDENCE_HOSTED_TOOLS,
+  EVIDENCE_INPUT_MEDIA_KINDS,
+  type EvidenceInputMediaKind,
+  type FinalizationEvidence,
+  type HostedToolCounts,
+  type HostedToolPrices,
+  type InputMediaCounts,
+  type InputMediaPrices,
+} from "@gray/ledger-keys";
+import {
+  matchVideoUnitPrice,
+  reservation,
+  type Bound,
+  type VideoInputMediaBounds,
+  type VideoPricingContext,
+} from "@gray/media";
 import { tokenSides, usageCostParts as counterCostParts, type BilledTokens, type HostedToolName, type ServiceTierName } from "@gray/protocol";
-import type { SupplierQuote } from "./snapshot.ts";
+import { hasVideoV25MediaTerms, isVideoOfferRoutable, type SupplierQuote } from "./snapshot.ts";
+export { hasVideoV25MediaTerms, isVideoOfferRoutable };
 
 /**
  * The charge of an answer and what its supplier is owed, as gray-ledger computes them so the
@@ -70,8 +88,17 @@ export function customerRateOf(quote: SupplierQuote, feeBps: number): CustomerRa
  * undefined when the offer bills by tokens or has no explicit price for strict selectors. Only the
  * offer's own entries count: a selector is client text, and `constructor` is a valid one.
  */
-export function unitPriceOf(quote: SupplierQuote, selectors: readonly string[], strictSelectors = false): number | undefined {
+export function unitPriceOf(
+  quote: SupplierQuote,
+  selectors: readonly string[],
+  strictSelectors = false,
+  videoPricing?: VideoPricingContext,
+): number | undefined {
   const prices = quote.media.unitPrices;
+  if (videoPricing !== undefined && quote.media.pricingVersion === "2.5") {
+    const matched = matchVideoUnitPrice(prices, videoPricing);
+    return matched.ok ? matched.rate : undefined;
+  }
   for (const s of selectors) if (Object.hasOwn(prices, s)) return prices[s];
   if (strictSelectors) return undefined;
   return Object.hasOwn(prices, "*") ? prices["*"] : undefined;
@@ -82,7 +109,12 @@ export function unitPriceOf(quote: SupplierQuote, selectors: readonly string[], 
  * (inference.rs `supplier_media`), the ones the evidence freezes beside the customer's. Undefined when
  * a price is not a non-negative safe integer (the server's `u64::try_from` refusing a negative one).
  */
-export function supplierMediaOf(quote: SupplierQuote, selectors: readonly string[], strictSelectors = false): MediaRates | undefined {
+export function supplierMediaOf(
+  quote: SupplierQuote,
+  selectors: readonly string[],
+  strictSelectors = false,
+  videoPricing?: VideoPricingContext,
+): MediaRates | undefined {
   const opt = (v: number | null | undefined): { ok: true; value: bigint | undefined } | { ok: false } => {
     if (v === null || v === undefined) return { ok: true, value: undefined };
     const p = price(v);
@@ -93,7 +125,7 @@ export function supplierMediaOf(quote: SupplierQuote, selectors: readonly string
   const audioInput = opt(m.audioInput);
   const imageOutput = opt(m.imageOutput);
   const audioOutput = opt(m.audioOutput);
-  const unit = opt(unitPriceOf(quote, selectors, strictSelectors));
+  const unit = opt(unitPriceOf(quote, selectors, strictSelectors, videoPricing));
   if (!imageInput.ok || !audioInput.ok || !imageOutput.ok || !audioOutput.ok || !unit.ok) return undefined;
   return { imageInput: imageInput.value, audioInput: audioInput.value, imageOutput: imageOutput.value, audioOutput: audioOutput.value, unit: unit.value };
 }
@@ -115,9 +147,15 @@ export interface PricedQuote {
  * fee (`MediaRates::customer`). The rate bills units when the quote has a unit price for the request
  * (`bills_units`). Undefined when a price is not a non-negative integer or leaves u64.
  */
-export function pricedQuoteOf(quote: SupplierQuote, feeBps: number, selectors: readonly string[], strictSelectors = false): PricedQuote | undefined {
+export function pricedQuoteOf(
+  quote: SupplierQuote,
+  feeBps: number,
+  selectors: readonly string[],
+  strictSelectors = false,
+  videoPricing?: VideoPricingContext,
+): PricedQuote | undefined {
   const text = customerRateOf(quote, feeBps);
-  const supplier = supplierMediaOf(quote, selectors, strictSelectors);
+  const supplier = supplierMediaOf(quote, selectors, strictSelectors, videoPricing);
   if (text === undefined || supplier === undefined) return undefined;
   const customer = (v: bigint | undefined): { ok: true; value: bigint | undefined } | { ok: false } => {
     if (v === undefined) return { ok: true, value: undefined };
@@ -281,6 +319,105 @@ export function toolChargeOf(calls: HostedToolCounts, prices: HostedToolPrices):
     const count = calls[tool];
     if (count === undefined || count === 0n) continue;
     const rate = prices[tool];
+    if (rate === undefined) return undefined;
+    const part = count * rate;
+    if (part > I64_MAX || total + part > I64_MAX) return undefined;
+    total += part;
+  }
+  return total;
+}
+
+/**
+ * Supplier and customer per-unit prices (micro-USD per image or input second) for optional composite video
+ * input-media billing (`OfferMediaTerms.input_unit_prices`). Returns `null` when the offer declares none,
+ * or `undefined` if any declared price is invalid or overflows.
+ */
+export function inputMediaPricesOf(
+  quote: SupplierQuote,
+  feeBps: number,
+): { readonly supplier: InputMediaPrices; readonly customer: InputMediaPrices } | null | undefined {
+  const rawMap = quote.media.inputUnitPrices;
+  if (rawMap === undefined) return null;
+  const supplier: Partial<Record<EvidenceInputMediaKind, bigint>> = {};
+  const customer: Partial<Record<EvidenceInputMediaKind, bigint>> = {};
+  for (const kind of EVIDENCE_INPUT_MEDIA_KINDS) {
+    const raw = rawMap[kind];
+    if (raw === undefined) continue;
+    const sp = price(raw);
+    if (sp === undefined) return undefined;
+    const cp = customerRate(sp, feeBps);
+    if (cp === undefined) return undefined;
+    supplier[kind] = sp;
+    customer[kind] = cp;
+  }
+  return Object.keys(supplier).length > 0 ? { supplier, customer } : null;
+}
+
+/** Measured upper-bound input-media counts to reserve on a video hold for the priced kinds on `prices` (0 for unmeasurable clips). */
+export function videoInputMediaHoldBounds(bounds: VideoInputMediaBounds, prices: InputMediaPrices | undefined): InputMediaCounts | undefined {
+  if (prices === undefined) return undefined;
+  const out: Partial<Record<EvidenceInputMediaKind, bigint>> = {};
+  if (prices.input_images !== undefined && bounds.inputImages > 0) {
+    out.input_images = BigInt(bounds.inputImages);
+  }
+  if (prices.input_video_seconds !== undefined && bounds.inputVideoSeconds > 0) {
+    out.input_video_seconds = BigInt(bounds.inputVideoSeconds);
+  }
+  if (prices.input_audio_seconds !== undefined && bounds.inputAudioSeconds > 0) {
+    out.input_audio_seconds = BigInt(bounds.inputAudioSeconds);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Per-candidate worst-case total reservation for a video request (`max(candidateOutputHold + candidateInputMediaHold)`
+ * across passing candidates), avoiding over-holding from combining one candidate's output rate with a different
+ * candidate's input-media surcharge.
+ */
+export function videoReservationOf(
+  bound: Bound,
+  inputMedia: VideoInputMediaBounds,
+  candidates: readonly {
+    readonly quote: SupplierQuote;
+    readonly rate: CustomerRate;
+    readonly cacheTtlAsRequested: boolean;
+  }[],
+  platformFeeBps: number,
+  ceiling: bigint,
+): { readonly ok: true; readonly reserved: bigint } | { readonly ok: false; readonly reason: "quote_unavailable" | "cost_ceiling" } {
+  let maxTotal = 0n;
+  for (const c of candidates) {
+    const cBound = includeRate(rateBound(UNDECODED), c.rate, c.cacheTtlAsRequested);
+    let outputHold: bigint;
+    try {
+      outputHold = reservation(bound, { input: cBound.input, output: cBound.output, unit: cBound.unit }, ceiling);
+    } catch {
+      return { ok: false, reason: "cost_ceiling" };
+    }
+    const imPrices = inputMediaPricesOf(c.quote, platformFeeBps);
+    if (imPrices === undefined) return { ok: false, reason: "quote_unavailable" };
+    let inputHold = 0n;
+    if (imPrices !== null) {
+      const imBounds = videoInputMediaHoldBounds(inputMedia, imPrices.customer);
+      const imCharge = inputMediaChargeOf(imBounds, imPrices.customer);
+      if (imCharge === undefined) return { ok: false, reason: "cost_ceiling" };
+      inputHold = imCharge;
+    }
+    const total = outputHold + inputHold;
+    if (total > ceiling) return { ok: false, reason: "cost_ceiling" };
+    if (total > maxTotal) maxTotal = total;
+  }
+  return { ok: true, reserved: maxTotal };
+}
+
+/** Total micro-USD charge for composite video input-media counts at `prices`; undefined on missing price or overflow. */
+export function inputMediaChargeOf(counts: InputMediaCounts | undefined, prices: InputMediaPrices | undefined): bigint | undefined {
+  if (counts === undefined) return 0n;
+  let total = 0n;
+  for (const kind of EVIDENCE_INPUT_MEDIA_KINDS) {
+    const count = counts[kind];
+    if (count === undefined || count === 0n) continue;
+    const rate = prices?.[kind];
     if (rate === undefined) return undefined;
     const part = count * rate;
     if (part > I64_MAX || total + part > I64_MAX) return undefined;

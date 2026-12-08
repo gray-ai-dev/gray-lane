@@ -332,8 +332,9 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
       // normal circuit breaker, ranking samples and `route_performance_hours.f`: the isolate-local ranking recovery lease
       // goes back here (`abandonLease`), while `failAttempt(..., declined, pacingRetryAfterMs)` releases the endpoint shard
       // permit as `not_counted: relay_pacing_declined` (when egress proved pacing/rate-limit saturation) or `relay_declined`.
-      // Non-pacing declines emit `code: "relay_declined"` (counted toward sustained multi-workspace decline unavailability);
-      // egress-proven pacing declines emit `code: "relay_pacing_declined"` so they never take a route down.
+      // Neither `relay_declined` nor `relay_pacing_declined` ever takes a route down, rests it, or suppresses it;
+      // egress-proven pacing declines still emit `code: "relay_pacing_declined"` for pacing saturation telemetry and
+      // 429 `upstream_rate_limited` exhausted-route replies.
       abandonLease(run, attempt.route);
       const declineCode = outcome.declineRetryAfterMs !== undefined ? RELAY_PACING_DECLINED_CODE : attemptCode;
       failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, true, outcome.declineRetryAfterMs, true, declineCode, false, outcome.relayStatus);

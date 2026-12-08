@@ -6,20 +6,42 @@
  * API. Customers only ever see Gray's job id.
  *
  * Billing: per output second at the serving offer's unit price for the request's selectors
- * (size, resolution, mode/quality/tier, and audio; docs/design/video-protocol-v2.4.md).
+ * (size, resolution, mode/quality/tier, input modality, and audio; docs/design/video-protocol-v2.5.md),
+ * plus optional additive input-media surcharges (`input_unit_prices`).
  * Standard requests fall back to `*`; requests with explicit elevated modifiers (`resolution`,
- * non-base `mode`/`quality`/`tier`, or `generate_audio`/`with_audio`/`audio`/`enable_audio: true`,
- * matched after normalizing keys to lowercase without `_` or `-`) require an exact
- * selector match so unpriced offers never underbill, matching text models' `service_tiers` routing.
- * The request reserves its `seconds` (8 when absent). Once the provider accepts the job, the hold
- * belongs to the job, which settles it once from its terminal state.
+ * inferred elevated resolution on offers that price resolution tiers, non-base `mode`/`quality`/`tier`,
+ * elevated/unpriced input modality on offers that price modalities, or `generate_audio`/`with_audio`/
+ * `audio`/`enable_audio: true`, matched after normalizing keys to lowercase without `_` or `-`) require
+ * a matching selector so unpriced offers never underbill, matching text models' `service_tiers` routing.
+ * The request reserves its `seconds` (`DEFAULT_RESERVED_SECONDS` when absent). Once the provider accepts
+ * the job, the hold belongs to the job, which settles it once from its terminal state.
  */
 import { type Protocol, rustTrim } from "@gray/protocol";
 import { type Json, type JsonObject, get, isObject, parseStrict } from "@gray/json";
 import { formText, invalid, jsonModel } from "./common.ts";
 import { base64Encode } from "./egress.ts";
 import { validSelector } from "./images.ts";
-import { type ApiRequest, type FormPart, type MediaRoute, type Received, isDeferred, partBase64, partSize, partText } from "./types.ts";
+import {
+  type ApiRequest,
+  type FormPart,
+  type MediaRoute,
+  type Received,
+  type VideoInputMediaBounds,
+  type VideoInputModality,
+  type VideoPricingContext,
+  type VideoResolutionTier,
+  isDeferred,
+  partBase64,
+  partSize,
+  partText,
+} from "./types.ts";
+import {
+  measureAudioDurationSeconds,
+  measureVideoDurationSeconds,
+  sniffAudio,
+  sniffImage,
+  sniffVideo,
+} from "./media-duration.ts";
 import {
   BASE_VIDEO_TIERS,
   EMPTY_VIDEO_PRICING,
@@ -38,14 +60,22 @@ import {
   type VideoPricingModifiers,
 } from "./video-fields.ts";
 
-export { VIDEO_FIELD_FAMILIES, isForbiddenExternalUri, normalizeVideoFieldKey, type VideoPricingModifiers };
+export { VIDEO_FIELD_FAMILIES, isForbiddenExternalUri, normalizeVideoFieldKey, sniffAudio, sniffVideo, type VideoPricingModifiers };
 
-/** Seconds reserved when the request names none: the longest default length among the video models Gray has served. */
-export const DEFAULT_RESERVED_SECONDS = 8n;
-/** Largest reference image, decoded (10 MiB). */
-export const MAX_REFERENCE_BYTES = 10 * 1024 * 1024;
-/** Most reference images one video create request may carry across all image fields. */
-export const MAX_VIDEO_INPUT_IMAGES = 8;
+/** Seconds reserved when the request names none: covers 10s-15s default-duration flagship video models (Video Protocol v2.5). */
+export const DEFAULT_RESERVED_SECONDS = 15n;
+/** Largest reference image, decoded (20 MiB; Video Protocol v2.5). */
+export const MAX_REFERENCE_BYTES = 20 * 1024 * 1024;
+/** Most reference images one video create request may carry across all image fields (Video Protocol v2.5). */
+export const MAX_VIDEO_INPUT_IMAGES = 9;
+/** Most reference videos one video create request may carry across all reference video fields (Video Protocol v2.5). */
+export const MAX_VIDEO_INPUT_VIDEOS = 3;
+/** Largest reference video part, decoded (50 MiB; Video Protocol v2.5). */
+export const MAX_REFERENCE_VIDEO_BYTES = 50 * 1024 * 1024;
+/** Most reference audio clips one video create request may carry across all reference audio fields (Video Protocol v2.5). */
+export const MAX_VIDEO_INPUT_AUDIO = 3;
+/** Largest reference audio part, decoded (20 MiB; Video Protocol v2.5). */
+export const MAX_REFERENCE_AUDIO_BYTES = 20 * 1024 * 1024;
 /** Longest prompt a create may carry, in characters (Unicode scalar values). */
 export const MAX_PROMPT_CHARS = 32_000;
 /** Largest answer read to a video create; the video check reads its probe's create under the same bound (crates/gray-protocol/src/video_limits.rs). */
@@ -55,14 +85,94 @@ export const VIDEO_POLL_RESPONSE_BYTES = 4 * 1024 * 1024;
 /** Bound on one video poll or delete exchange, connecting and reading the whole answer (video_limits.rs, 15 s). */
 export const VIDEO_POLL_TIMEOUT_MS = 15_000;
 
+/** Canonical resolution tiers ordered from lowest to highest short-edge tier. */
+export const VIDEO_RESOLUTION_TIERS: readonly VideoResolutionTier[] = ["480p", "540p", "720p", "768p", "1080p", "2k", "4k"];
+const VIDEO_RESOLUTION_RANK: ReadonlyMap<string, number> = new Map(VIDEO_RESOLUTION_TIERS.map((tier, idx) => [tier, idx + 1]));
+/** Elevated resolution tiers that must never fall back to `*` when an offer declares resolution-tier pricing. */
+export const ELEVATED_VIDEO_RESOLUTIONS: ReadonlySet<VideoResolutionTier> = new Set(["1080p", "2k", "4k"]);
+
+/** Canonical input modalities ordered from base to most resource-intensive conditioning. */
+export const VIDEO_INPUT_MODALITIES: readonly VideoInputModality[] = ["t2v", "i2v", "ref2v", "v2v"];
+const VIDEO_MODALITY_RANK: ReadonlyMap<string, number> = new Map(VIDEO_INPUT_MODALITIES.map((mod, idx) => [mod, idx]));
+
+/**
+ * Maps a canonical `WIDTHxHEIGHT` size to its standard video resolution tier by short edge, rounding DOWN
+ * (a tier applies only when `shortEdge >= tierHeight`, and sizes with `shortEdge < 480` return `null`).
+ */
+export function resolutionTierFromSize(size: string): VideoResolutionTier | null {
+  const match = /^([1-9][0-9]{1,4})[xX]([1-9][0-9]{1,4})$/.exec(size);
+  if (match === null) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  const shortEdge = Math.min(width, height);
+  if (shortEdge >= 2160) return "4k";
+  if (shortEdge >= 1440) return "2k";
+  if (shortEdge >= 1080) return "1080p";
+  if (shortEdge >= 768) return "768p";
+  if (shortEdge >= 720) return "720p";
+  if (shortEdge >= 540) return "540p";
+  if (shortEdge >= 480) return "480p";
+  return null;
+}
+
+/** Monotonic rank of a known video resolution tier (`480p`..`4k`), or null for unrecognized tokens. */
+export function videoResolutionRank(token: string): number | null {
+  return VIDEO_RESOLUTION_RANK.get(token.toLowerCase()) ?? null;
+}
+
+/** Monotonic rank of a known video input modality (`t2v`..`v2v`), or null for unrecognized tokens. */
+export function videoModalityRank(token: string): number | null {
+  return VIDEO_MODALITY_RANK.get(token.toLowerCase()) ?? null;
+}
+
+/**
+ * Pure total classifier for canonical video input modality:
+ * - `v2v` when any reference video is attached
+ * - `ref2v` when any reference audio is attached, `reference_images`/`input_references` carries an image, or more than 2 reference images are attached
+ * - `i2v` when 1 or 2 reference images are attached without `reference_images`/`input_references` (covers single image and `first_frame` + `last_frame` / `end_reference`)
+ * - `t2v` when no reference media is attached
+ */
+export function videoInputModality(input: {
+  readonly inputImages: number;
+  readonly inputVideos: number;
+  readonly inputAudio: number;
+  readonly hasReferenceImagesField?: boolean;
+}): VideoInputModality {
+  if (input.inputVideos > 0) return "v2v";
+  if (input.inputAudio > 0 || input.hasReferenceImagesField === true || input.inputImages > 2) return "ref2v";
+  if (input.inputImages >= 1 && input.inputImages <= 2) return "i2v";
+  return "t2v";
+}
+
+/** Whether a multipart field name carries a reference video or reference audio clip whose full bytes should be retained zero-copy for duration measurement. */
+export function isVideoReferenceMediaFormField(rawName: string): boolean {
+  const norm = normalizeVideoFieldKey(rawName);
+  return (
+    FORM_SINGULAR_VIDEO_KEYS.has(norm) ||
+    FORM_ARRAY_VIDEO_KEYS.has(norm) ||
+    FORM_SINGULAR_AUDIO_KEYS.has(norm) ||
+    FORM_ARRAY_AUDIO_KEYS.has(norm)
+  );
+}
+
 /** Legacy closed field list for non-entry (`entry = false`) decoding kept for Rust conformance fixtures. */
 const LEGACY_FIELDS = ["model", "prompt", "seconds", "size", "input_reference", "user"];
 
 /** Normalized multipart form fields that carry binary or text reference images. */
-const FORM_SINGULAR_IMAGE_KEYS = new Set(["inputreference", "lastframe", "endreference"]);
+const FORM_SINGULAR_IMAGE_KEYS = new Set(["inputreference", "firstframe", "lastframe", "endreference"]);
 const FORM_ARRAY_IMAGE_KEYS = new Set(["inputreference[]", "referenceimages", "referenceimages[]"]);
+/** Normalized multipart form fields that carry binary or text reference videos. */
+const FORM_SINGULAR_VIDEO_KEYS = new Set(["inputvideo"]);
+const FORM_ARRAY_VIDEO_KEYS = new Set(["referencevideos", "referencevideos[]"]);
+/** Normalized multipart form fields that carry binary or text reference audio. */
+const FORM_SINGULAR_AUDIO_KEYS = new Set(["inputaudio"]);
+const FORM_ARRAY_AUDIO_KEYS = new Set(["referenceaudio", "referenceaudio[]"]);
 /** Normalized JSON fields that carry inline reference images (`data:` URIs or bare base64). */
-const JSON_IMAGE_KEYS = new Set(["inputreference", "lastframe", "endreference", "inputreferences", "referenceimages"]);
+const JSON_IMAGE_KEYS = new Set(["inputreference", "firstframe", "lastframe", "endreference", "inputreferences", "referenceimages"]);
+/** Normalized JSON fields that carry inline reference videos (`data:` URIs or bare base64). */
+const JSON_VIDEO_KEYS = new Set(["inputvideo", "referencevideos"]);
+/** Normalized JSON fields that carry inline reference audio (`data:` URIs or bare base64). */
+const JSON_AUDIO_KEYS = new Set(["inputaudio", "referenceaudio"]);
 /** Normalized singular multipart text fields that may appear at most once (derived from `VIDEO_FIELD_FAMILIES`). */
 const FORM_SINGULAR_TEXT_KEYS = new Set([
   "model",
@@ -91,6 +201,15 @@ export interface VideoSelectorPlan {
   readonly strictSelectorDetail?: { readonly param: string; readonly summary: string };
 }
 
+export type VideoUnitPriceMatch =
+  | { readonly ok: true; readonly selector: string; readonly rate: number }
+  | {
+      readonly ok: false;
+      readonly reason: "unpriced_resolution" | "unpriced_modality" | "unpriced_modifier" | "no_price";
+      readonly param: string;
+      readonly summary: string;
+    };
+
 /** The fields of a create request, validated. */
 interface VideoFields {
   readonly model: string;
@@ -100,27 +219,64 @@ interface VideoFields {
   /** A sniffed PNG, JPEG or WebP image as a `data:` URI (legacy non-entry mode only). */
   readonly inputReference: string | undefined;
   readonly pricing?: VideoPricingModifiers;
+  readonly inputMedia?: VideoInputMediaBounds;
+  readonly modality?: VideoInputModality;
 }
 
 /**
  * `entry`: as the confidential entry serves a create on a provider's own API (docs/design/standard-media-at-entry.md
- * section 2.7 and docs/design/video-protocol-v2.4.md). Core fields, reference images, pricing modifiers, billing
- * aliases, and URL isolation are validated while benign top-level extensions and `metadata` pass through in the
+ * section 2.7 and docs/design/video-protocol-v2.5.md). Core fields, reference images/video/audio, pricing modifiers,
+ * billing aliases, and URL isolation are validated while benign top-level extensions and `metadata` pass through in the
  * client's original bytes (`gray-lane-rewrites-v2` unchanged). The returned `ApiRequest` keeps only what hold sizing
- * and routing need (`model`, `seconds`, `size`, selectors), never prompts, `metadata`, or images.
+ * and routing need (`model`, `seconds`, `size`, selectors, `videoPricing`), never prompts, `metadata`, or reference bytes.
  */
 export function decodeVideo(received: Received, entry = false): ApiRequest {
   const parsed = received.kind === "json" ? jsonFields(received.value, entry) : formFields(received.parts, entry);
   if (entry) {
+    const pricing = parsed.pricing ?? EMPTY_VIDEO_PRICING;
+    const inferredResolution = parsed.size !== undefined ? resolutionTierFromSize(parsed.size) : null;
+    // Prevent resolution downgrade bypass: explicit `resolution` cannot be strictly lower than `size`'s inferred tier.
+    if (parsed.size !== undefined && pricing.resolution !== undefined && inferredResolution !== null) {
+      const explicitRank = videoResolutionRank(pricing.resolution);
+      const inferredRank = videoResolutionRank(inferredResolution);
+      if (explicitRank !== null && inferredRank !== null && explicitRank < inferredRank) {
+        throw invalid("invalid_request_field")
+          .withParam("resolution")
+          .withMessage(`\`resolution=${pricing.resolution}\` is lower than the resolution implied by \`size=${parsed.size}\` (${inferredResolution}).`);
+      }
+    }
+    const modality: VideoInputModality = parsed.modality ?? "t2v";
+    const inputMedia: VideoInputMediaBounds = parsed.inputMedia ?? {
+      inputImages: 0,
+      inputVideos: 0,
+      inputAudio: 0,
+      inputVideoSeconds: 0,
+      inputAudioSeconds: 0,
+    };
     const kept: JsonObject = { model: parsed.model };
     if (parsed.seconds !== undefined) kept.seconds = parsed.seconds.toString();
     if (parsed.size !== undefined) kept.size = parsed.size;
-    const plan = videoSelectors(parsed.size, parsed.pricing ?? EMPTY_VIDEO_PRICING);
+    const plan = videoSelectors(parsed.size, pricing);
+    const isStrictTier = pricing.tier !== undefined && !BASE_VIDEO_TIERS.has(pricing.tier);
+    const videoPricing: VideoPricingContext = {
+      size: parsed.size !== undefined && validSelector(parsed.size) ? parsed.size : null,
+      explicitResolution: pricing.resolution ?? null,
+      inferredResolution,
+      tier: pricing.tier ?? null,
+      tierField: pricing.tierField ?? null,
+      strictTier: isStrictTier,
+      audio: pricing.audio ?? null,
+      audioField: pricing.audioField ?? null,
+      modality,
+      secondsRequested: parsed.seconds ?? null,
+      inputMedia,
+    };
     return {
       model: parsed.model,
       stream: false,
       selectors: plan.selectors,
       ...(plan.strictSelectors ? { strictSelectors: true, strictSelectorDetail: plan.strictSelectorDetail } : {}),
+      videoPricing,
       bound: { inputTokens: 0n, outputTokens: 0n, units: parsed.seconds ?? DEFAULT_RESERVED_SECONDS },
       body: { kind: "json", value: kept },
     };
@@ -142,15 +298,14 @@ export function decodeVideo(received: Received, entry = false): ApiRequest {
 }
 
 /**
- * Builds canonical `unit_prices` selectors for a video request from `(size, resolution, tier, audio)`.
- * Canonical segment order is `size:resolution:tier:audioTag` (`audio` or `no_audio`).
- *
- * When any strict modifier is present (`resolution`, a non-base `tier`, or `audio === true`), every
- * candidate selector preserves all active strict modifiers and `strictSelectors` is true so `unitPriceOf`
- * never falls back to bare `size` or `*`. When no strict modifier is present, base modifiers (`std`,
- * `no_audio`) are tried before bare `size` and `*`.
+ * Builds canonical v2.4 `unit_prices` selectors for a video request from `(size, resolution, tier, audio)`.
+ * Used directly by v2.4 offers (`pricing_version` absent); v2.5 offers (`pricing_version: "2.5"`) resolve
+ * `size<->resolution` alignment and input modalities through `matchVideoUnitPrice(unitPrices, videoPricing)`.
  */
-export function videoSelectors(size: string | undefined, pricing: VideoPricingModifiers): VideoSelectorPlan {
+export function videoSelectors(
+  size: string | undefined,
+  pricing: VideoPricingModifiers,
+): VideoSelectorPlan {
   const normalizedSize = size !== undefined && validSelector(size) ? size : undefined;
   const resolution = pricing.resolution;
   const tier = pricing.tier;
@@ -205,6 +360,131 @@ export function videoSelectors(size: string | undefined, pricing: VideoPricingMo
   return { selectors: out, strictSelectors: false };
 }
 
+/**
+ * Resolves the authoritative unit price for a video request against one offer's `unit_prices` map
+ * (Video Protocol v2.5 fixes #1 and #2):
+ *
+ * - Enforces strict `size` <-> `resolution` alignment whenever the offer declares resolution-tier keys:
+ *   `size: "1920x1080"` maps to `1080p`, hits `"1920x1080"` or `"1080p"`, and refuses to fall back to `"*"`
+ *   when an elevated tier (`1080p`, `2k`, `4k`) or a tier above the offer's highest priced tier is unpriced.
+ * - Enforces input-modality pricing (`t2v`, `i2v`, `ref2v`, `v2v`) whenever the offer declares modality keys:
+ *   matches the request's derived modality and refuses to fall back to `"*"` for unpriced `ref2v`, `v2v`,
+ *   or any modality above the offer's highest priced modality.
+ * - Remains 100% backward compatible for offers that declare only `"*"` or exact `WIDTHxHEIGHT` selectors.
+ */
+export function matchVideoUnitPrice(unitPrices: Readonly<Record<string, number>>, ctx: VideoPricingContext): VideoUnitPriceMatch {
+  let maxOfferResRank = 0;
+  let offerPricesResolutions = false;
+  let maxOfferModRank = -1;
+  let offerPricesModalities = false;
+
+  for (const key of Object.keys(unitPrices)) {
+    if (key === "*") continue;
+    for (const seg of key.split(":")) {
+      const r = videoResolutionRank(seg);
+      if (r !== null) {
+        offerPricesResolutions = true;
+        if (r > maxOfferResRank) maxOfferResRank = r;
+      }
+      const m = videoModalityRank(seg);
+      if (m !== null) {
+        offerPricesModalities = true;
+        if (m > maxOfferModRank) maxOfferModRank = m;
+      }
+    }
+  }
+
+  const strictExplicitRes = ctx.explicitResolution !== null;
+  const inferredRank = ctx.inferredResolution !== null ? videoResolutionRank(ctx.inferredResolution) : null;
+  const strictInferredRes =
+    !strictExplicitRes &&
+    ctx.inferredResolution !== null &&
+    offerPricesResolutions &&
+    (ELEVATED_VIDEO_RESOLUTIONS.has(ctx.inferredResolution) || (inferredRank !== null && inferredRank > maxOfferResRank));
+  const strictTier = ctx.strictTier && ctx.tier !== null;
+  const modRank = videoModalityRank(ctx.modality) ?? 0;
+  const strictModality =
+    offerPricesModalities &&
+    (ctx.modality === "v2v" || ctx.modality === "ref2v" || modRank > maxOfferModRank);
+  const strictAudio = ctx.audio === true;
+  const anyStrict = strictExplicitRes || strictInferredRes || strictTier || strictModality || strictAudio;
+
+  const sizeResChoices: (readonly string[])[] = [];
+  if (strictExplicitRes && ctx.explicitResolution !== null) {
+    if (ctx.size !== null) sizeResChoices.push([ctx.size, ctx.explicitResolution]);
+    sizeResChoices.push([ctx.explicitResolution]);
+  } else if (ctx.size !== null) {
+    if (ctx.inferredResolution !== null) sizeResChoices.push([ctx.size, ctx.inferredResolution]);
+    sizeResChoices.push([ctx.size]);
+    if (ctx.inferredResolution !== null) sizeResChoices.push([ctx.inferredResolution]);
+    if (!strictInferredRes) sizeResChoices.push([]);
+  } else {
+    sizeResChoices.push([]);
+  }
+
+  const tierChoices: (readonly string[])[] = strictTier && ctx.tier !== null
+    ? [[ctx.tier]]
+    : ctx.tier !== null
+      ? [[ctx.tier], []]
+      : [[]];
+  const modChoices: (readonly string[])[] = strictModality
+    ? [[ctx.modality]]
+    : offerPricesModalities
+      ? [[ctx.modality], []]
+      : [[]];
+  const audioChoices: (readonly string[])[] = strictAudio
+    ? [["audio"]]
+    : ctx.audio === false
+      ? [["no_audio"], []]
+      : [[]];
+
+  for (const sr of sizeResChoices) {
+    for (const t of tierChoices) {
+      for (const m of modChoices) {
+        for (const a of audioChoices) {
+          const parts = [...sr, ...t, ...m, ...a];
+          if (parts.length === 0) continue;
+          const candidate = parts.join(":");
+          if (Object.hasOwn(unitPrices, candidate)) {
+            return { ok: true, selector: candidate, rate: unitPrices[candidate]! };
+          }
+        }
+      }
+    }
+  }
+
+  if (!anyStrict && Object.hasOwn(unitPrices, "*")) {
+    return { ok: true, selector: "*", rate: unitPrices["*"]! };
+  }
+
+  const summaryParts: string[] = [];
+  if (strictExplicitRes && ctx.explicitResolution !== null) summaryParts.push(`resolution=${ctx.explicitResolution}`);
+  else if (strictInferredRes && ctx.size !== null && ctx.inferredResolution !== null) summaryParts.push(`size=${ctx.size} (${ctx.inferredResolution})`);
+  if (strictTier && ctx.tier !== null) summaryParts.push(`${ctx.tierField ?? "mode"}=${ctx.tier}`);
+  if (strictModality) summaryParts.push(`modality=${ctx.modality}`);
+  if (strictAudio) summaryParts.push(`${ctx.audioField ?? "generate_audio"}=true`);
+
+  if (!anyStrict) {
+    return { ok: false, reason: "no_price", param: "model", summary: "no unit price" };
+  }
+  const reason: "unpriced_resolution" | "unpriced_modality" | "unpriced_modifier" =
+    strictInferredRes && !strictTier && !strictAudio && !strictModality
+      ? "unpriced_resolution"
+      : strictModality && !strictExplicitRes && !strictInferredRes && !strictTier && !strictAudio
+        ? "unpriced_modality"
+        : "unpriced_modifier";
+  const param = strictAudio
+    ? (ctx.audioField ?? "generate_audio")
+    : strictTier
+      ? (ctx.tierField ?? "mode")
+      : strictExplicitRes
+        ? "resolution"
+        : strictInferredRes
+          ? "size"
+          : "input_reference";
+  return { ok: false, reason, param, summary: summaryParts.join(", ") };
+}
+
 function jsonFields(body: Json, entry: boolean): VideoFields {
   if (!isObject(body)) throw invalid("invalid_protocol_request");
   if (!entry) {
@@ -237,8 +517,10 @@ function jsonFields(body: Json, entry: boolean): VideoFields {
   text("user");
   text("safety_identifier");
 
-  // Validate single and multi-reference image fields (all inline base64 / data: URIs, at most MAX_VIDEO_INPUT_IMAGES).
-  validateJsonImages(topScope);
+  // Validate single and multi-reference image, video, and audio fields (all inline base64 / data: URIs).
+  const images = validateJsonImages(topScope);
+  const inputVideos = validateJsonVideos(topScope);
+  const inputAudio = validateJsonAudio(topScope);
 
   // Validate metadata (optional JSON object) and inspect both top-level and metadata for conflicts, billing aliases, pricing, and URLs.
   const metaEntry = topScope.get("metadata");
@@ -252,11 +534,25 @@ function jsonFields(body: Json, entry: boolean): VideoFields {
     validateVideoFieldValue(metaEntry.value, metaEntry.rawKey, false);
   }
   for (const entry of topScope.values()) {
-    if (JSON_URL_SCAN_SKIP_EXACT.has(entry.rawKey) || JSON_IMAGE_KEYS.has(entry.normalizedKey) || entry.normalizedKey === "metadata") continue;
+    if (
+      JSON_URL_SCAN_SKIP_EXACT.has(entry.rawKey) ||
+      JSON_IMAGE_KEYS.has(entry.normalizedKey) ||
+      JSON_VIDEO_KEYS.has(entry.normalizedKey) ||
+      JSON_AUDIO_KEYS.has(entry.normalizedKey) ||
+      entry.normalizedKey === "metadata"
+    ) continue;
     validateVideoFieldValue(entry.value, entry.rawKey, false);
   }
   const pricing = extractVideoPricingModifiers(topScope, metaScope, false);
-  return { ...fields(model, text("prompt"), seconds, text("size"), undefined), pricing };
+  const inputMedia: VideoInputMediaBounds = {
+    inputImages: images.count,
+    inputVideos: inputVideos.count,
+    inputAudio: inputAudio.count,
+    inputVideoSeconds: inputVideos.seconds,
+    inputAudioSeconds: inputAudio.seconds,
+  };
+  const modality = videoInputModality({ ...inputMedia, hasReferenceImagesField: images.hasReferenceImagesField });
+  return { ...fields(model, text("prompt"), seconds, text("size"), undefined), pricing, inputMedia, modality };
 }
 
 function formFields(parts: readonly FormPart[], entry: boolean): VideoFields {
@@ -278,10 +574,15 @@ function formFields(parts: readonly FormPart[], entry: boolean): VideoFields {
     return fields(model, formText(parts, "prompt"), seconds, formText(parts, "size"), inputReference);
   }
 
-  // Entry mode (v2.4): normalize every part name and check normalized-key conflicts up front (matching JSON),
-  // then run billing-alias, image, metadata, URL, and pricing checks.
+  // Entry mode (v2.5): normalize every part name and check normalized-key conflicts up front (matching JSON),
+  // then run billing-alias, reference media (images/videos/audio), metadata, URL, and pricing checks.
   const normalizedNames = normalizeFormFieldNames(parts);
   let imageCount = 0;
+  let videoCount = 0;
+  let audioCount = 0;
+  let videoSeconds = 0;
+  let audioSeconds = 0;
+  let hasReferenceImagesField = false;
   let hasLastFrame = false;
   let hasEndReference = false;
   const seenSingular = new Set<string>();
@@ -320,17 +621,44 @@ function formFields(parts: readonly FormPart[], entry: boolean): VideoFields {
       continue;
     }
     if (FORM_ARRAY_IMAGE_KEYS.has(norm)) {
+      if (norm === "referenceimages" || norm === "referenceimages[]") hasReferenceImagesField = true;
       validateFormImagePart(part);
       imageCount += 1;
       continue;
     }
+    if (FORM_SINGULAR_VIDEO_KEYS.has(norm)) {
+      if (seenSingular.has(norm)) throw invalid("duplicate_form_field").withParam(rawName);
+      seenSingular.add(norm);
+      videoSeconds += validateFormVideoPart(part, rawName);
+      videoCount += 1;
+      continue;
+    }
+    if (FORM_ARRAY_VIDEO_KEYS.has(norm)) {
+      videoSeconds += validateFormVideoPart(part, rawName);
+      videoCount += 1;
+      continue;
+    }
+    if (FORM_SINGULAR_AUDIO_KEYS.has(norm)) {
+      if (seenSingular.has(norm)) throw invalid("duplicate_form_field").withParam(rawName);
+      seenSingular.add(norm);
+      audioSeconds += validateFormAudioPart(part, rawName);
+      audioCount += 1;
+      continue;
+    }
+    if (FORM_ARRAY_AUDIO_KEYS.has(norm)) {
+      audioSeconds += validateFormAudioPart(part, rawName);
+      audioCount += 1;
+      continue;
+    }
 
-    // Any field outside the known image fields must be a UTF-8 text part, never an unvalidated binary file upload.
+    // Any field outside the known reference media fields must be a UTF-8 text part, never an unvalidated binary file upload.
     const text = part.fileName !== undefined ? undefined : partText(part);
     if (text === undefined) {
       throw invalid("unsupported_request_field")
         .withParam(rawName)
-        .withMessage(`Multipart file uploads on /v1/videos are only accepted on reference image fields (\`input_reference\`, \`input_reference[]\`, \`last_frame\`, \`end_reference\`, \`reference_images[]\`).`);
+        .withMessage(
+          "Multipart file uploads on /v1/videos are only accepted on reference media fields (`input_reference`, `input_reference[]`, `first_frame`, `last_frame`, `end_reference`, `reference_images[]`, `input_video`, `reference_videos[]`, `input_audio`, `reference_audio[]`).",
+        );
     }
     if (FORM_SINGULAR_TEXT_KEYS.has(norm)) {
       if (seenSingular.has(norm)) throw invalid("duplicate_form_field").withParam(rawName);
@@ -349,6 +677,12 @@ function formFields(parts: readonly FormPart[], entry: boolean): VideoFields {
   }
   if (imageCount > MAX_VIDEO_INPUT_IMAGES) {
     throw invalid("invalid_input_reference").withMessage(`At most ${MAX_VIDEO_INPUT_IMAGES} reference images may be sent per video request.`);
+  }
+  if (videoCount > MAX_VIDEO_INPUT_VIDEOS) {
+    throw invalid("invalid_input_reference").withMessage(`At most ${MAX_VIDEO_INPUT_VIDEOS} reference videos may be sent per video request.`);
+  }
+  if (audioCount > MAX_VIDEO_INPUT_AUDIO) {
+    throw invalid("invalid_input_reference").withMessage(`At most ${MAX_VIDEO_INPUT_AUDIO} reference audio clips may be sent per video request.`);
   }
 
   const exactTop = (name: string): string | undefined => {
@@ -378,7 +712,15 @@ function formFields(parts: readonly FormPart[], entry: boolean): VideoFields {
   }
 
   const pricing = extractVideoPricingModifiers(topScope, metaScope, true);
-  return { ...fields(model, exactTop("prompt"), seconds, exactTop("size"), undefined), pricing };
+  const inputMedia: VideoInputMediaBounds = {
+    inputImages: imageCount,
+    inputVideos: videoCount,
+    inputAudio: audioCount,
+    inputVideoSeconds: videoSeconds,
+    inputAudioSeconds: audioSeconds,
+  };
+  const modality = videoInputModality({ ...inputMedia, hasReferenceImagesField });
+  return { ...fields(model, exactTop("prompt"), seconds, exactTop("size"), undefined), pricing, inputMedia, modality };
 }
 
 function parseJsonSeconds(s: Json | undefined): bigint | undefined {
@@ -391,8 +733,9 @@ function parseJsonSeconds(s: Json | undefined): bigint | undefined {
   throw invalid("invalid_seconds");
 }
 
-function validateJsonImages(topScope: NormalizedVideoScope<Json>): void {
+function validateJsonImages(topScope: NormalizedVideoScope<Json>): { readonly count: number; readonly hasReferenceImagesField: boolean } {
   let count = 0;
+  let hasReferenceImagesField = false;
   const checkSingle = (norm: string): boolean => {
     const entry = topScope.get(norm);
     if (entry === undefined || entry.value === null) return false;
@@ -402,6 +745,7 @@ function validateJsonImages(topScope: NormalizedVideoScope<Json>): void {
     return true;
   };
   checkSingle("inputreference");
+  checkSingle("firstframe");
   const hasLast = checkSingle("lastframe");
   const hasEnd = checkSingle("endreference");
   if (hasLast && hasEnd) {
@@ -412,6 +756,7 @@ function validateJsonImages(topScope: NormalizedVideoScope<Json>): void {
     const entry = topScope.get(norm);
     if (entry === undefined || entry.value === null) continue;
     if (!Array.isArray(entry.value)) throw invalid("invalid_input_reference").withParam(entry.rawKey);
+    if (entry.value.length > 0) hasReferenceImagesField = true;
     for (const item of entry.value) {
       if (typeof item !== "string") throw invalid("invalid_input_reference").withParam(entry.rawKey);
       count += 1;
@@ -424,12 +769,83 @@ function validateJsonImages(topScope: NormalizedVideoScope<Json>): void {
   if (count > MAX_VIDEO_INPUT_IMAGES) {
     throw invalid("invalid_input_reference").withMessage(`At most ${MAX_VIDEO_INPUT_IMAGES} reference images may be sent per video request.`);
   }
+  return { count, hasReferenceImagesField };
+}
+
+function ceilMeasuredSeconds(seconds: number | null): number {
+  return seconds !== null && Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : 0;
+}
+
+function validateJsonVideos(topScope: NormalizedVideoScope<Json>): { readonly count: number; readonly seconds: number } {
+  let count = 0;
+  let seconds = 0;
+  const single = topScope.get("inputvideo");
+  if (single !== undefined && single.value !== null) {
+    if (typeof single.value !== "string") throw invalid("invalid_input_reference").withParam(single.rawKey);
+    seconds += referenceVideoFromText(single.value, single.rawKey);
+    count += 1;
+  }
+  const multi = topScope.get("referencevideos");
+  if (multi !== undefined && multi.value !== null) {
+    if (!Array.isArray(multi.value)) throw invalid("invalid_input_reference").withParam(multi.rawKey);
+    for (const item of multi.value) {
+      if (typeof item !== "string") throw invalid("invalid_input_reference").withParam(multi.rawKey);
+      count += 1;
+      if (count > MAX_VIDEO_INPUT_VIDEOS) {
+        throw invalid("invalid_input_reference").withParam(multi.rawKey).withMessage(`At most ${MAX_VIDEO_INPUT_VIDEOS} reference videos may be sent per video request.`);
+      }
+      seconds += referenceVideoFromText(item, multi.rawKey);
+    }
+  }
+  if (count > MAX_VIDEO_INPUT_VIDEOS) {
+    throw invalid("invalid_input_reference").withMessage(`At most ${MAX_VIDEO_INPUT_VIDEOS} reference videos may be sent per video request.`);
+  }
+  return { count, seconds };
+}
+
+function validateJsonAudio(topScope: NormalizedVideoScope<Json>): { readonly count: number; readonly seconds: number } {
+  let count = 0;
+  let seconds = 0;
+  const single = topScope.get("inputaudio");
+  if (single !== undefined && single.value !== null) {
+    if (typeof single.value !== "string") throw invalid("invalid_input_reference").withParam(single.rawKey);
+    seconds += referenceAudioFromText(single.value, single.rawKey);
+    count += 1;
+  }
+  const multi = topScope.get("referenceaudio");
+  if (multi !== undefined && multi.value !== null) {
+    if (!Array.isArray(multi.value)) throw invalid("invalid_input_reference").withParam(multi.rawKey);
+    for (const item of multi.value) {
+      if (typeof item !== "string") throw invalid("invalid_input_reference").withParam(multi.rawKey);
+      count += 1;
+      if (count > MAX_VIDEO_INPUT_AUDIO) {
+        throw invalid("invalid_input_reference").withParam(multi.rawKey).withMessage(`At most ${MAX_VIDEO_INPUT_AUDIO} reference audio clips may be sent per video request.`);
+      }
+      seconds += referenceAudioFromText(item, multi.rawKey);
+    }
+  }
+  if (count > MAX_VIDEO_INPUT_AUDIO) {
+    throw invalid("invalid_input_reference").withMessage(`At most ${MAX_VIDEO_INPUT_AUDIO} reference audio clips may be sent per video request.`);
+  }
+  return { count, seconds };
 }
 
 function validateFormImagePart(part: FormPart): void {
   const text = part.fileName !== undefined ? undefined : partText(part);
   if (text === undefined) referenceHead(part);
   else referenceFromText(text);
+}
+
+function validateFormVideoPart(part: FormPart, param: string): number {
+  const text = part.fileName !== undefined ? undefined : partText(part);
+  if (text === undefined) return referenceVideoHead(part, param);
+  return referenceVideoFromText(text, param);
+}
+
+function validateFormAudioPart(part: FormPart, param: string): number {
+  const text = part.fileName !== undefined ? undefined : partText(part);
+  if (text === undefined) return referenceAudioHead(part, param);
+  return referenceAudioFromText(text, param);
 }
 
 function fields(model: string, prompt: string | undefined, seconds: bigint | undefined, size: string | undefined, inputReference: string | undefined): VideoFields {
@@ -501,15 +917,55 @@ function referenceHead(part: FormPart): void {
   if (sniffImage(part.data) === undefined) throw invalid("unsupported_input_reference");
 }
 
-/** The media type and file extension of a PNG, JPEG or WebP image. */
-function sniffImage(bytes: Uint8Array): readonly [string, string] | undefined {
-  const starts = (sig: readonly number[]) => sig.every((b, i) => bytes[i] === b);
-  if (starts([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return ["image/png", "png"];
-  if (starts([0xff, 0xd8, 0xff])) return ["image/jpeg", "jpg"];
-  if (bytes.length >= 12 && starts([0x52, 0x49, 0x46, 0x46]) && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
-    return ["image/webp", "webp"];
+function decodeReferenceBase64(text: string, maxBytes: number, param: string): Uint8Array {
+  let encoded = text;
+  if (text.startsWith("data:")) {
+    const uri = text.slice(5);
+    const comma = uri.indexOf(",");
+    if (comma < 0 || !uri.slice(0, comma).endsWith(";base64")) throw invalid("invalid_input_reference").withParam(param);
+    encoded = uri.slice(comma + 1);
+  } else if (isForbiddenExternalUri(text)) {
+    throw invalid("unsupported_input_reference").withParam(param);
   }
-  return undefined;
+  if (new TextEncoder().encode(encoded).length > Math.ceil(maxBytes / 3) * 4) throw invalid("input_reference_too_large").withParam(param);
+  const bytes = base64Decode(encoded);
+  if (bytes === undefined) throw invalid("invalid_input_reference").withParam(param);
+  if (bytes.length > maxBytes) throw invalid("input_reference_too_large").withParam(param);
+  return bytes;
+}
+
+function referenceVideoFromText(text: string, param: string): number {
+  const bytes = decodeReferenceBase64(text, MAX_REFERENCE_VIDEO_BYTES, param);
+  if (sniffVideo(bytes) === undefined) {
+    throw invalid("unsupported_input_reference").withParam(param).withMessage("Reference video must be an MP4, QuickTime MOV, or WebM file.");
+  }
+  return ceilMeasuredSeconds(measureVideoDurationSeconds(bytes));
+}
+
+function referenceVideoHead(part: FormPart, param: string): number {
+  if (partSize(part) > MAX_REFERENCE_VIDEO_BYTES) throw invalid("input_reference_too_large").withParam(param);
+  const bytes = part.fullData ?? part.data;
+  if (sniffVideo(bytes) === undefined) {
+    throw invalid("unsupported_input_reference").withParam(param).withMessage("Reference video must be an MP4, QuickTime MOV, or WebM file.");
+  }
+  return ceilMeasuredSeconds(measureVideoDurationSeconds(bytes));
+}
+
+function referenceAudioFromText(text: string, param: string): number {
+  const bytes = decodeReferenceBase64(text, MAX_REFERENCE_AUDIO_BYTES, param);
+  if (sniffAudio(bytes) === undefined) {
+    throw invalid("unsupported_input_reference").withParam(param).withMessage("Reference audio must be an MP3, WAV, M4A, OGG, or FLAC file.");
+  }
+  return ceilMeasuredSeconds(measureAudioDurationSeconds(bytes));
+}
+
+function referenceAudioHead(part: FormPart, param: string): number {
+  if (partSize(part) > MAX_REFERENCE_AUDIO_BYTES) throw invalid("input_reference_too_large").withParam(param);
+  const bytes = part.fullData ?? part.data;
+  if (sniffAudio(bytes) === undefined) {
+    throw invalid("unsupported_input_reference").withParam(param).withMessage("Reference audio must be an MP3, WAV, M4A, OGG, or FLAC file.");
+  }
+  return ceilMeasuredSeconds(measureAudioDurationSeconds(bytes));
 }
 
 /**

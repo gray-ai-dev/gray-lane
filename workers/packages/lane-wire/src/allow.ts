@@ -1,4 +1,4 @@
-import { ID_PATTERN } from "@gray/account";
+import { FREE_DISCONNECT_CLASSES, ID_PATTERN } from "@gray/account";
 import { MAX_EVIDENCE_BYTES, USAGE_KINDS } from "@gray/ledger-keys";
 import { z } from "zod";
 import { asBigint } from "./ints.ts";
@@ -48,7 +48,8 @@ type FieldKind =
   | "usage_kind"
   | "video"
   | "worst_case"
-  | "cap_source";
+  | "cap_source"
+  | "free_disconnect_class";
 
 interface Field {
   readonly name: string;
@@ -70,6 +71,10 @@ export const RELEASE_DETAIL_FIELDS: readonly Field[] = Object.freeze([
   { name: "fallback_models", kind: "text" },
   { name: "ms_read", kind: "uint" },
   { name: "bytes_received", kind: "uint" },
+  // Delivered bytes and qualifying unbillable active-upstream disconnect class for the per-key ratio throttle (CASE-05 T1).
+  // Deploy the bridge before the CVM (IMPLEMENTATION_NOTES).
+  { name: "bytes_delivered", kind: "uint" },
+  { name: "free_disconnect_class", kind: "free_disconnect_class" },
   { name: "endpoint", kind: "id_nullable" },
   { name: "provider", kind: "id_nullable" },
   { name: "attempt", kind: "uint_nullable" },
@@ -151,6 +156,8 @@ function base(kind: FieldKind): z.ZodType {
       return z.literal("worst_case");
     case "cap_source":
       return z.enum(["client", "gray"]);
+    case "free_disconnect_class":
+      return z.enum(FREE_DISCONNECT_CLASSES);
   }
 }
 
@@ -212,6 +219,8 @@ function wireValue(field: Field, value: unknown): unknown {
       return value === "worst_case" ? "worst_case" : undefined;
     case "cap_source":
       return value === "client" || value === "gray" ? value : undefined;
+    case "free_disconnect_class":
+      return typeof value === "string" && (FREE_DISCONNECT_CLASSES as readonly string[]).includes(value) ? value : undefined;
   }
 }
 

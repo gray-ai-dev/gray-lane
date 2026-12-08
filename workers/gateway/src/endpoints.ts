@@ -250,10 +250,8 @@ export async function acquirePermit(o: {
   readonly snapshotVersion?: number;
   /** Rests an answer at this isolate ended that the shard may not have heard of yet (@gray/endpoint `AcquireInput.ended`). */
   readonly ended?: readonly { readonly scopeId: string; readonly sentMs: number }[];
-  /** Whether the request streams (`false` -> `"buffered"`, `true` or omitted -> `"stream"`), for per-mode decline-rest. */
+  /** Whether the request streams (`false` -> `"buffered"`, `true` or omitted -> `"stream"`). */
   readonly stream?: boolean;
-  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
-  readonly clientAdmitted?: boolean;
 }): Promise<Acquired> {
   const shard = o.shard ?? (await shardFor(o.counts, o.endpointId, o.region, o.requestKey, o.attempt));
   // A second object may be in another region (`otherShard`): its identity is its own region's.
@@ -280,7 +278,6 @@ export async function acquirePermit(o: {
     ...(o.snapshotVersion === undefined ? {} : { snapshotVersion: o.snapshotVersion }),
     ...(o.ended === undefined || o.ended.length === 0 ? {} : { ended: o.ended }),
     ...(o.stream === undefined ? {} : { stream: o.stream }),
-    ...(o.clientAdmitted === true ? { clientAdmitted: true } : {}),
   };
   const call = o.locate(shard.name, region).acquire(input);
   const result = await within(call, o.waitMs, o.timers);
@@ -418,10 +415,8 @@ export interface ReleaseFacts {
    * tokens, beside the measure's output tokens and latency (inference.ts `estimationPoint`).
    */
   readonly est?: readonly [u: number, c: number];
-  /** Request delivery mode carried on release so restarted or reset shards keep stream vs buffered decline isolation. */
+  /** Request delivery mode carried on release. */
   readonly stream?: boolean;
-  /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
-  readonly clientAdmitted?: boolean;
 }
 
 /**

@@ -488,7 +488,7 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
     }
     if (refused !== null) {
       if (headPermit !== null) run.ctx.waitUntil(headPermit.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
-      return final(refuse(run, refused, refused.code === "key_rate_limit" ? "key_rate" : "reservation"));
+      return final(refuse(run, refused, refused.code === "key_rate_limit" || refused.code === "free_disconnect_throttled" ? "key_rate" : "reservation"));
     }
     return "admitted";
   }
@@ -535,7 +535,15 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   }
   // The admission counted the request against its key's minute, refused it for the minute or a revoked key, or
   // no account shard answered (`unavailable`, the budget spent): either way its end makes no second shard count.
-  if (admitted.result.ok || admitted.result.code === "key_rate_limit" || admitted.result.code === "revoked" || admitted.result.code === "unavailable") run.caller.rateOpen = false;
+  if (
+    admitted.result.ok ||
+    admitted.result.code === "key_rate_limit" ||
+    admitted.result.code === "free_disconnect_throttled" ||
+    admitted.result.code === "revoked" ||
+    admitted.result.code === "unavailable"
+  ) {
+    run.caller.rateOpen = false;
+  }
   if (admitted.result.ok) {
     run.settlement.token = admitted.result.token;
     run.settlement.holdDegraded = admitted.degraded;
@@ -581,7 +589,13 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   if (refusal.short === null || refit >= MAX_REFITS) {
     run.ctx.waitUntil(unused);
     // The key's minute refuses where the server's preflight does (`Stage::KeyRate`); anything else at the hold.
-    return final(refuse(run, refusal.error, admitted.result.code === "key_rate_limit" ? "key_rate" : "reservation"));
+    return final(
+      refuse(
+        run,
+        refusal.error,
+        admitted.result.code === "key_rate_limit" || admitted.result.code === "free_disconnect_throttled" ? "key_rate" : "reservation",
+      ),
+    );
   }
   run.ctx.waitUntil(unused);
   const releaseWait = run.budget.preWait(cfg.endpointAcquireWaitMs);

@@ -8,7 +8,7 @@ import type { Protocol } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingEvidence, type RoutingParams } from "@gray/routing";
 import { accountBlockIsolate } from "./account-blocks.ts";
 import { RequestBudget } from "./budget.ts";
-import { AFTER_CLIENT_LEFT_MS, ClientPresence } from "./client.ts";
+import { afterClientLeftDrainMs, ClientPresence } from "./client.ts";
 import { Dispatcher, type ColdPass } from "./dispatcher.ts";
 import type { ReleaseFacts } from "./endpoints.ts";
 import { originsOf } from "./hosts.ts";
@@ -318,8 +318,8 @@ export class ModelApiRun implements ApiRunCore {
     // As inference.ts: the pre phase runs from the arrival, the snapshot's read its first wait.
     this.budget = new RequestBudget(deps.clock, deps.cfg.requestPreBudgetMs, deps.cfg.requestPostBudgetMs, this.started);
     // As inference.ts: an answer already underway is read on for what is left of the 30 s after the client left
-    // (AFTER_CLIENT_LEFT_MS, C3) less the settlement's retries (client.ts `readOnMs`).
-    this.presence = new ClientPresence(request.signal, deps.clock, Math.max(0, AFTER_CLIENT_LEFT_MS - deps.cfg.accountAdmitBudgetMs));
+    // (AFTER_CLIENT_LEFT_MS, C3) less settlement retries and finalization headroom (client.ts `readOnMs`).
+    this.presence = new ClientPresence(request.signal, deps.clock, afterClientLeftDrainMs(deps.cfg.accountAdmitBudgetMs, deps.cfg.contentTailReserveMs));
     const url = new URL(request.url);
     this.path = declared?.path ?? url.pathname;
     this.origins = originsOf(deps.cfg, url);

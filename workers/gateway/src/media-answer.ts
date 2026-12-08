@@ -26,7 +26,7 @@ import {
 } from "@gray/media";
 import { PROJECTION_NODE_BYTES, type Protocol, SCAN_KEY_ENTRY_BYTES, type ScanListener, type ScanString, type ScanStringSink, StrictJsonScan, ZERO_COUNTERS } from "@gray/protocol";
 import { type ClientPresence, ClientStream, type StreamTimers } from "./client.ts";
-import { UpstreamReader } from "./relay.ts";
+import { drainLivenessSilenceMs, hasNonWhitespaceBinaryBytes, hasNonWhitespaceTextBytes, UpstreamReader } from "./relay.ts";
 import type { AnswerShare, Retained } from "./retained.ts";
 
 /**
@@ -98,7 +98,7 @@ export type MediaRead =
       readonly supplierFailure: "timeout" | "upstream_error" | "invalid_response" | null;
       readonly upstreamMayStillWork: boolean;
     }
-  | { readonly kind: "client_left"; readonly why: string; readonly received: number }
+  | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly upstreamAlive?: boolean }
   /**
    * The model refused the request for its content (@gray/media `ModelRefused`): 400
    * `provider_request_rejected` naming its reason, not charged, the attempt neither for nor against the
@@ -428,6 +428,7 @@ abstract class Relay implements MediaAnswer {
   protected received = 0;
   protected client: ClientStream | null = null;
   protected gone = false;
+  protected lastProgressAfterLeaveAt: number | null = null;
   heldMost = 0;
 
   constructor(o: MediaAnswerInput) {
@@ -452,7 +453,10 @@ abstract class Relay implements MediaAnswer {
       if (draining && clock() >= drainEnd) return this.left("client_left_unread");
       const until = draining ? Math.min(this.o.deadline, drainEnd) : this.o.deadline;
       const next = await this.upstream.next(until, this.o.silenceMs, !draining);
-      if (next.kind === "chunk" || next.kind === "eof") return next;
+      if (next.kind === "chunk") {
+        return next;
+      }
+      if (next.kind === "eof") return next;
       if (next.kind === "left") {
         // Client left while waiting: when presence.readOnMs is shorter than drainMs, keep draining up to drainMs.
         if (presence.at !== null && presence.readOnMs < this.o.drainMs) continue;
@@ -470,10 +474,19 @@ abstract class Relay implements MediaAnswer {
     return { kind: "failed", error, reason, why, supplierFailure, upstreamMayStillWork: stillWorking };
   }
 
+  protected markProgressAfterLeave(): void {
+    this.lastProgressAfterLeaveAt = this.o.clock();
+  }
+
   protected left(why = "client_left_unread"): MediaRead {
     this.upstream.cancel();
     this.forget();
-    return { kind: "client_left", why, received: this.received };
+    const livenessBound = drainLivenessSilenceMs(this.o.drainMs);
+    const upstreamAlive =
+      this.lastProgressAfterLeaveAt !== null &&
+      livenessBound > 0 &&
+      this.o.clock() - this.lastProgressAfterLeaveAt <= livenessBound;
+    return { kind: "client_left", why, received: this.received, upstreamAlive };
   }
 
   /** Drops buffered output bytes once the client is gone: the upstream is still read and checked, never buffered. */
@@ -587,6 +600,7 @@ export class JsonPassAnswer extends Relay {
       const next = await this.next();
       if (next.kind === "eof") break;
       if (next.kind !== "chunk") return next;
+      const wasGone = this.o.presence.gone;
       const bytes = next.bytes;
       this.received += bytes.length;
       if (this.received > cfg.mediaResponseBytes) {
@@ -600,6 +614,8 @@ export class JsonPassAnswer extends Relay {
         if (!(error instanceof JsonError)) throw error;
         return this.failed(new ApiError(502, "invalid_upstream_json"), "invalid_upstream_json", "the answer is not strict JSON", "invalid_response", true);
       }
+      // R2: count post-disconnect liveness strictly on validated non-whitespace JSON content, never whitespace keepalives.
+      if (wasGone && hasNonWhitespaceTextBytes(bytes)) this.markProgressAfterLeave();
       if (this.gone || this.o.presence.gone) {
         if (!this.gone) this.discardPending();
       } else {
@@ -689,11 +705,14 @@ export class AudioPassAnswer extends Relay {
       const next = await this.next();
       if (next.kind === "eof") break;
       if (next.kind !== "chunk") return next;
+      const wasGone = this.o.presence.gone;
       this.received += next.bytes.length;
       if (this.received > cfg.mediaResponseBytes) {
         this.upstream.cancel();
         return this.failed(new ApiError(502, "upstream_body_limit"), "upstream_body_limit", `the audio passed its limit of ${cfg.mediaResponseBytes} bytes`, "invalid_response", true);
       }
+      // R2: ignore ASCII whitespace-only keepalives on binary audio streams.
+      if (wasGone && hasNonWhitespaceBinaryBytes(next.bytes)) this.markProgressAfterLeave();
       if (this.gone || this.o.presence.gone) {
         if (!this.gone) {
           this.discardPending();
@@ -916,6 +935,8 @@ export class SsePassAnswer extends Relay {
   private retainedEventBytes = 0;
   /** Peak weight observed while ending events inside the current chunk (before clearing `scan`/`projection`). */
   private peakEventWeight = 0;
+  /** Whether the client had already disconnected when the current chunk arrived from upstream (R2). */
+  private wasGoneForChunk = false;
 
   /** `count`: the images the stream delivered, read once `billed` passed it (`MediaRead.deliveredImages`). */
   constructor(o: MediaAnswerInput, event: (type: string, data: Json) => boolean, billed: () => Billed, count?: () => number | undefined) {
@@ -963,6 +984,17 @@ export class SsePassAnswer extends Relay {
       bytes = bytes.subarray(at);
     }
     this.scanOf().write(bytes);
+    // R2: advance liveness mid-event only for substantial non-whitespace streaming data (not SSE comments,
+    // blank lines, whitespace data, or ping events).
+    if (
+      this.wasGoneForChunk &&
+      hasNonWhitespaceTextBytes(bytes) &&
+      this.scan !== null &&
+      this.scan.valueBytes >= 64 &&
+      String.fromCharCode(...this.name) !== "ping"
+    ) {
+      this.markProgressAfterLeave();
+    }
   }
 
   /** A `data` line begins: a line break stands between it and the event's data line before it. */
@@ -1008,6 +1040,11 @@ export class SsePassAnswer extends Relay {
     const type = textOf(memberOf(data, "type")) ?? named;
     // The provider's own error in a stream it began: the answer failed, and is not charged.
     if (type === "error") throw new ApiError(502, "upstream_error");
+    // R2: SSE comments, blank lines, ping events, and whitespace-only text deltas do NOT mark upstream alive.
+    if (this.wasGoneForChunk && type !== "ping") {
+      const delta = type === "transcript.text.delta" ? textOf(memberOf(data, "delta")) : undefined;
+      if (delta === undefined || !/^\s*$/.test(delta)) this.markProgressAfterLeave();
+    }
     const ends = this.event(type, data);
     if (ends) this.retainedEventBytes += projBytes;
     this.events += 1;
@@ -1092,6 +1129,7 @@ export class SsePassAnswer extends Relay {
       const next = await this.next();
       if (next.kind === "eof") break;
       if (next.kind !== "chunk") return next;
+      this.wasGoneForChunk = this.o.presence.gone;
       const bytes = next.bytes;
       const base = this.received;
       this.received += bytes.length;
