@@ -23,7 +23,7 @@ import (
 //
 //   - A refresh or a sign-in that yields a family makes it the account's `pending` family, with a new `seq`. Egress
 //     keeps the access token, refresh token and expiry it had; no refresh runs while a family is pending (the refresh
-//     token egress holds may already be dead). The sign-in's pacing counts the success at once (stack_login.go).
+//     token egress holds may already be dead). Password-account ok pacing updates once the ack installs the family.
 //   - `GET /v1/stack/ops/tokens` lists the pending family after the account's installed token, with `"pending": true`,
 //     and (persist first only) `logins`: each password account's pacing (failures, the last token exchange, the last
 //     successful one), which the lane keeps in the vault too.
@@ -103,16 +103,7 @@ func (o *stackOps) installPendingLocked(account *opsAccount, now time.Time) {
 	family := account.pending
 	account.pending = nil
 	o.wakeLocked()
-	if family.login {
-		o.installLoginFamilyLocked(account, family, now)
-		return
-	}
-	account.token = family
-	account.fields["access_token"] = family.access
-	if family.refresh != "" {
-		account.fields["refresh_token"] = family.refresh
-	}
-	account.expiresAt = family.expiresAt
+	o.installLoginFamilyLocked(account, family, now)
 }
 
 // wakeLocked tells the token answers waiting for their family (awaitPersisted) that a family was installed or a push
@@ -247,11 +238,13 @@ func allGrantsKnown(grants []string) bool {
 }
 
 // tokenCallRefusal checks a token-endpoint call holding its account's slot, just before it goes out: `login_held`
-// under the lane's hold (a draining instance, or one that has not read the vault's newest version), and
-// `login_refresh_stale` for a refresh token other than the account's current one: the pending family's while one waits
-// for the lane, else the installed one's (the vault's). It answers the account's current refresh token as the call goes
-// out: a token the call brings back is installed only while the account still holds it (recordLogin).
-func (o *stackOps) tokenCallRefusal(accountID string, presented []string) (string, string) {
+// under the lane's hold (a draining instance, or one that has not read the vault's newest version),
+// `login_refresh_stale` for a refresh token other than the account's current one (the pending family's while one waits
+// for the lane, else the installed one's), and `login_persist_pending` for a refresh while a family is already pending
+// persistence (even when the pending refresh omitted refresh_token and kept the same token; a fresh authorization_code
+// sign-in may still replace the pending family). It answers the account's current refresh token as the call goes out:
+// a token the call brings back is installed only while the account still holds it (recordLogin).
+func (o *stackOps) tokenCallRefusal(accountID string, presented []string, isRefresh bool) (string, string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.leaseEnded(o.now()) {
@@ -271,6 +264,9 @@ func (o *stackOps) tokenCallRefusal(accountID string, presented []string) (strin
 		if current == "" || subtle.ConstantTimeCompare([]byte(token), []byte(current)) != 1 {
 			return errLoginRefreshStale, ""
 		}
+	}
+	if (isRefresh || len(presented) > 0) && account.pending != nil {
+		return errLoginPersistPending, ""
 	}
 	return "", current
 }
@@ -306,8 +302,7 @@ type wireLoginPacingLast struct {
 	AtMS    *int64  `json:"at_ms"`
 }
 
-var loginOutcomeCodes = map[string]bool{loginCodeVendorRejected: true, loginCodeInvalidAnswer: true, loginCodeProxyFailed: true,
-	loginCodeConnectFailed: true, loginCodeTimeout: true, loginCodeEgressError: true}
+var loginOutcomeCodes = setOf(stackLoginCodes...)
 
 // parseLoginPacing checks a pushed pacing: a failure count in bounds, an outcome `ok` without a code or `failed` with
 // one of the closed codes, and positive times.
@@ -363,27 +358,44 @@ type opsLoginPacingLast struct {
 	AtMS    int64   `json:"at_ms"`
 }
 
-// loginPacingLocked lists every password account's pacing, by account id.
+func makeOpsLoginPacing(accountID, username string, failures int, last *loginOutcome, lastOK time.Time) opsLoginPacing {
+	view := opsLoginPacing{AccountID: accountID, Username: username, Failures: failures}
+	if last != nil {
+		view.Last = &opsLoginPacingLast{Outcome: last.outcome, AtMS: last.at.UnixMilli()}
+		if last.code != "" {
+			code := last.code
+			view.Last.Code = &code
+		}
+	}
+	if !lastOK.IsZero() {
+		ms := lastOK.UnixMilli()
+		view.LastOKMS = &ms
+	}
+	return view
+}
+
+// loginPacingLocked lists every account's sign-in/refresh pacing, by account id: password accounts carry their
+// sealed username, and non-password subscription accounts with proxy records carry username "".
 func (o *stackOps) loginPacingLocked() []opsLoginPacing {
 	out := []opsLoginPacing{}
+	var st *signInState
+	if o.srv != nil {
+		st = o.srv.signIn
+	}
+	if st != nil {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+	}
 	for _, account := range o.accounts {
-		l := account.login
-		if l == nil {
+		if l := account.login; l != nil {
+			out = append(out, makeOpsLoginPacing(account.id, l.username, l.failures, l.last, l.lastOK))
 			continue
 		}
-		view := opsLoginPacing{AccountID: account.id, Username: l.username, Failures: l.failures}
-		if l.last != nil {
-			view.Last = &opsLoginPacingLast{Outcome: l.last.outcome, AtMS: l.last.at.UnixMilli()}
-			if l.last.code != "" {
-				code := l.last.code
-				view.Last.Code = &code
+		if st != nil && subscriptionAccount(account) {
+			if record := st.records[account.id]; record != nil {
+				out = append(out, makeOpsLoginPacing(account.id, "", record.failures, record.last, record.lastOK))
 			}
 		}
-		if !l.lastOK.IsZero() {
-			ms := l.lastOK.UnixMilli()
-			view.LastOKMS = &ms
-		}
-		out = append(out, view)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].AccountID < out[j].AccountID })
 	return out

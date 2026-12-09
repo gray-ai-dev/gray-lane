@@ -7,7 +7,8 @@ import type { LaneStackVendor, OfficialVendor } from "@gray/lane";
 import type { PeerEndDto, PeerHeadDto } from "@gray/lane-wire";
 import { countReply, countUpstreamPath, type Protocol } from "@gray/protocol";
 import type { KeyRateCount } from "../key-rate.ts";
-import { LANE_CONNECTOR_CODES } from "../lane/hooks.ts";
+import { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS } from "../lane/hooks.ts";
+import { CLIENT_NOT_ACCEPTED } from "../routes.ts";
 import type { PeerOutcome } from "./state.ts";
 
 export const encoder = new TextEncoder();
@@ -172,4 +173,19 @@ export function hostOf(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Summarizes skipped routes into a closed-list `{ reason: count }` map; unknown strings map fail-closed to `"other"`. */
+export function summarizeCountTokenSkips(skipped: readonly { readonly reason: string }[], omitClientNotAccepted: boolean): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const entry of skipped) {
+    if (entry.reason === CLIENT_NOT_ACCEPTED) {
+      if (omitClientNotAccepted) continue;
+      counts[CLIENT_NOT_ACCEPTED] = (counts[CLIENT_NOT_ACCEPTED] ?? 0) + 1;
+      continue;
+    }
+    const key = LANE_SAFE_SKIP_REASONS.has(entry.reason) ? entry.reason : "other";
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
+  return counts;
 }

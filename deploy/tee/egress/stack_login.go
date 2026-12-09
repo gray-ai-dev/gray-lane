@@ -145,6 +145,61 @@ func (rule loginTokenRule) tokenEndpoint(method, host, decodedPath string) bool 
 	return false
 }
 
+func (rule loginTokenRule) hasHost(host string) bool {
+	for _, endpoint := range rule.endpoints {
+		if host == endpoint.host {
+			return true
+		}
+	}
+	return false
+}
+
+func anyVendorTokenPath(decodedPath string) bool {
+	clean := path.Clean(strings.ToLower(decodedPath))
+	for _, rule := range loginTokenEndpoints {
+		for _, endpoint := range rule.endpoints {
+			if clean == endpoint.path {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDeviceFlowPath(vendor, decodedPath string) bool {
+	device := signInRows[vendor].DeviceCode
+	if device == nil {
+		return false
+	}
+	clean := path.Clean(strings.ToLower(decodedPath))
+	return clean == device.Path || (device.TokenPath != "" && clean == device.TokenPath)
+}
+
+// isTokenAttempt reports whether a sign-in proxy request is attempting a token exchange or refresh (including
+// misspelled paths, wrong methods on a token endpoint, wrong hosts with a known token path, or non-device POSTs
+// on a non-password subscription account's sign-in proxy). Password accounts' non-token sign-in steps and
+// device-code flow endpoints return false so they do not count as token-exchange failures.
+func isTokenAttempt(vendor string, password bool, method, host, rawPath string) bool {
+	rule := loginTokenEndpoints[vendor]
+	decodedPath, err := url.PathUnescape(rawPath)
+	if err == nil {
+		if rule.tokenEndpoint(method, host, decodedPath) {
+			return true
+		}
+		if method != http.MethodPost && rule.tokenEndpoint(http.MethodPost, host, decodedPath) {
+			return true
+		}
+		if method == http.MethodPost && anyVendorTokenPath(decodedPath) {
+			return true
+		}
+		if !password && method == http.MethodPost && !isDeviceFlowPath(vendor, decodedPath) {
+			return true
+		}
+		return false
+	}
+	return !password && method == http.MethodPost
+}
+
 // The sign-in channel's refusals: closed codes, never a value from the call.
 const (
 	errLoginAccountUnknown     = "login_account_unknown"
@@ -166,17 +221,21 @@ const (
 	// errLoginRefreshStale: a token-endpoint call presents a refresh token that is not the account's current one (the
 	// vault's, or the pending family's): another call rotated it, and using it again could revoke the account's family.
 	errLoginRefreshStale = "login_refresh_stale"
-	// errLoginPersistPending: the vendor answered a token, but the lane has not written it to the vault within
+	// errLoginPersistPending: a refresh arrived while a previous token family already awaits persist-first
+	// acknowledgement, or the vendor answered a token that the lane has not written to the vault within
 	// loginPersistWait; the family stays pending and is persisted on a later poll. The answer is withheld.
 	errLoginPersistPending = "login_persist_pending"
-	// errLoginGrantRefused: a token-endpoint call names no grant type, or one outside loginGrantTypes.
+	// errLoginGrantRefused: a token-endpoint call names no grant type, one outside loginGrantTypes, or both
+	// authorization_code and refresh_token in the same request.
 	errLoginGrantRefused = "login_grant_refused"
 	// errLoginAnswerUnreadable: the vendor answered 2xx but egress cannot read a token family from the answer (RFC 6749's
 	// fields, and the vendor's required claim); the answer, which may hold a token, is not handed out.
 	errLoginAnswerUnreadable = "login_answer_unreadable"
 )
 
-// The closed outcome codes of a token exchange, as the container's view and Gray's report carry them.
+// The closed outcome codes of a token exchange, as the container's view and Gray's report carry them
+// (@gray/lane-wire STACK_LOGIN_CODES). Includes vendor/network faults, pre-vendor egress refusals on the token
+// endpoint, and persist timeouts so opsLoginHealth never hides failed refreshes behind failures: 0.
 const (
 	loginCodeVendorRejected = "vendor_rejected"
 	loginCodeInvalidAnswer  = "invalid_answer"
@@ -185,6 +244,41 @@ const (
 	loginCodeTimeout        = "timeout"
 	loginCodeEgressError    = "egress_error"
 )
+
+var stackLoginCodes = []string{
+	loginCodeVendorRejected, loginCodeInvalidAnswer, loginCodeProxyFailed, loginCodeConnectFailed, loginCodeTimeout, loginCodeEgressError,
+	errStackHelloRefused, errLoginHeld, errLoginRateLimited, errLoginHostRefused, errLoginPathRefused, errLoginHeaderRefused,
+	errLoginBusy, errLoginBodyRefused, errLoginGrantRefused, errLoginRefreshStale, errLoginNoSession, errLoginPersistPending,
+}
+
+// loginRefusalOutcome maps an egress refusal code to its closed STACK_LOGIN_CODES value; false when the code is not
+// attributable to a held account (e.g. login_account_unknown).
+func loginRefusalOutcome(code string) (string, bool) {
+	switch code {
+	case errStackHelloRefused,
+		errLoginHeld,
+		errLoginRateLimited,
+		errLoginHostRefused,
+		errLoginPathRefused,
+		errLoginHeaderRefused,
+		errLoginBusy,
+		errLoginBodyRefused,
+		errLoginGrantRefused,
+		errLoginRefreshStale,
+		errLoginNoSession,
+		errLoginPersistPending:
+		return code, true
+	case errLoginBodyTooLarge, errLoginPlaceholderRefused, errLoginPlaceholderNotWholeValue:
+		return errLoginBodyRefused, true
+	case errLoginRequestBound:
+		return errLoginHeaderRefused, true
+	case errLoginMethodRefused:
+		return errLoginPathRefused, true
+	case errEgressLimit, errLoginProxyReady, errInternal:
+		return loginCodeEgressError, true
+	}
+	return "", false
+}
 
 // The states of a password account's sign-in: egress holds a good token, or it does not.
 const (
@@ -932,7 +1026,7 @@ func loginHeader(in http.Header) (http.Header, string) {
 
 // loginCall is one sign-in call: the account and its hosts, the fill, the call through the account's proxy, the answer.
 func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, host, vendorPath string, entry *requestLog) {
-	refuse := func(code, header string) {
+	refuseRaw := func(code, header string) {
 		entry.Error = code
 		writeLoginRefusal(rec, code, header)
 	}
@@ -961,8 +1055,16 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 	held := o.hold
 	o.mu.Unlock()
 	if vendor == "" {
-		refuse(errLoginAccountUnknown, "")
+		refuseRaw(errLoginAccountUnknown, "")
 		return
+	}
+	row, password := signInRows[vendor], login.username != ""
+	tokenAttempt := isTokenAttempt(vendor, password, r.Method, host, vendorPath)
+	refuse := func(code, header string) {
+		if tokenAttempt {
+			o.recordTokenFailure(accountID, code)
+		}
+		refuseRaw(code, header)
 	}
 	if held {
 		refuse(errLoginHeld, "")
@@ -974,11 +1076,13 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 		return
 	}
 	// Every account: the row's exact calls. A password account (a sealed sign-in) also: its own sign-in steps.
-	row, password := signInRows[vendor], login.username != ""
 	if name := placeholderInHost(host); name != "" {
 		o.recordNonWholeValuePlaceholder(vendor, accountID, placeholderLocURLHost, name)
 		if o.enforceWholeValuePlaceholders {
-			refuse(errLoginPlaceholderNotWholeValue, "")
+			if tokenAttempt {
+				o.recordTokenFailure(accountID, errLoginHostRefused)
+			}
+			refuseRaw(errLoginPlaceholderNotWholeValue, "")
 			return
 		}
 		refuse(errLoginHostRefused, "")
@@ -992,7 +1096,10 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 	if name := placeholderInPath(vendorPath, decodedPath, err == nil); name != "" {
 		o.recordNonWholeValuePlaceholder(vendor, accountID, placeholderLocURLPath, name)
 		if o.enforceWholeValuePlaceholders {
-			refuse(errLoginPlaceholderNotWholeValue, "")
+			if tokenAttempt {
+				o.recordTokenFailure(accountID, errLoginPathRefused)
+			}
+			refuseRaw(errLoginPlaceholderNotWholeValue, "")
 			return
 		}
 		refuse(errLoginPathRefused, "")
@@ -1144,12 +1251,13 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 	// The token exchange, holding the account's slot: a grant type a token family comes from, and only the account's
 	// current refresh token (a second use of a rotated one fails, and may revoke the family).
 	grants, presented, code := readTokenCall(query, body)
-	if code == "" && (len(grants) == 0 || !allGrantsKnown(grants)) {
+	if code == "" && (len(grants) == 0 || !allGrantsKnown(grants) || (inList(grants, "refresh_token") && inList(grants, "authorization_code"))) {
 		code = errLoginGrantRefused
 	}
+	isRefresh := inList(grants, "refresh_token")
 	var basis string
 	if code == "" {
-		code, basis = o.tokenCallRefusal(accountID, presented)
+		code, basis = o.tokenCallRefusal(accountID, presented, isRefresh)
 	}
 	if code != "" {
 		refuse(code, "")
@@ -1197,23 +1305,24 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 	default:
 		outcome = loginCodeEgressError
 	}
-	seq := o.recordLogin(accountID, login.username, basis, token, outcome, rejected)
+	seq := o.recordLogin(accountID, login.username, basis, token, outcome, rejected, isRefresh)
 	if capture.budgetExceeded {
 		call.exchanged(false, outcome)
-		refuse(errEgressLimit, "")
+		refuseRaw(errEgressLimit, "")
 		return
 	}
 	if forwardCode == "" && capture.status >= 200 && capture.status <= 299 && token == nil {
 		// A 2xx answer egress cannot read may still hold a token: never handed out unpersisted, never the vendor's words.
 		call.exchanged(false, outcome)
-		refuse(errLoginAnswerUnreadable, "")
+		refuseRaw(errLoginAnswerUnreadable, "")
 		return
 	}
 	// Persist first: no token leaves before the lane has written its family to the vault and acknowledged it, nor one
 	// egress did not keep (a push removed the account or changed its sign-in while the call ran).
 	if token != nil && (seq == 0 || !o.awaitPersisted(r.Context(), accountID, seq)) {
 		call.persistFailed()
-		refuse(errLoginPersistPending, "")
+		o.recordTokenFailure(accountID, errLoginPersistPending)
+		refuseRaw(errLoginPersistPending, "")
 		return
 	}
 	// A session's code exchange counts once its family is in the vault (or the vendor refused it).
@@ -1352,13 +1461,78 @@ func readLoginToken(answer []byte, accountIDClaim bool, now time.Time) (*loginTo
 	return token, ""
 }
 
+// recordTokenFailure records a pre-vendor refusal or persist timeout on a token-endpoint call against the account's
+// login pacing (account.login for password accounts; signInState.records for non-password subscription accounts).
+func (o *stackOps) recordTokenFailure(accountID, code string) {
+	if o == nil {
+		return
+	}
+	outcome, ok := loginRefusalOutcome(code)
+	if !ok {
+		return
+	}
+	now := o.now()
+	o.mu.Lock()
+	if o.leaseEnded(now) {
+		o.dropForLeaseLocked()
+		o.mu.Unlock()
+		return
+	}
+	account := o.accounts[accountID]
+	if account == nil {
+		o.mu.Unlock()
+		return
+	}
+	if l := account.login; l != nil {
+		if l.failures < loginPacingFailuresMax {
+			l.failures++
+		}
+		l.last = &loginOutcome{outcome: "failed", code: outcome, at: now}
+		o.mu.Unlock()
+		return
+	}
+	isSub := subscriptionAccount(account)
+	var st *signInState
+	if o.srv != nil {
+		st = o.srv.signIn
+	}
+	o.mu.Unlock()
+	if isSub && st != nil {
+		st.recordFailure(accountID, outcome, now)
+	}
+}
+
+// recordTokenFailureIfTokenCall records code when (method, host, rawPath) is a token-endpoint attempt for accountID.
+func (o *stackOps) recordTokenFailureIfTokenCall(accountID, method, host, rawPath, code string) {
+	if o == nil {
+		return
+	}
+	now := o.now()
+	o.mu.Lock()
+	if o.leaseEnded(now) {
+		o.dropForLeaseLocked()
+		o.mu.Unlock()
+		return
+	}
+	account := o.accounts[accountID]
+	if account == nil {
+		o.mu.Unlock()
+		return
+	}
+	vendor, password := account.vendor, account.login != nil
+	o.mu.Unlock()
+	if isTokenAttempt(vendor, password, method, host, rawPath) {
+		o.recordTokenFailure(accountID, code)
+	}
+}
+
 // recordLogin keeps a token exchange's outcome and installs its token, unless a push removed the account or changed its
 // identity while the call ran, or sealed a refresh token other than the one the account held as the call went out
 // (`basis`): a family refreshed from the old refresh token must not cover the maintainer's new token, so only the
 // pacing counts it (a re-seal of the same tokens, or a password account's lease renewal, changes nothing). A
 // refusal of a refresh token (`rejected`) marks the account as needing a sign-in until a token replaces it. It answers
 // the token's family's seq (0: no token, or not kept).
-func (o *stackOps) recordLogin(accountID, username, basis string, token *loginToken, outcome string, rejected bool) uint64 {
+func (o *stackOps) recordLogin(accountID, username, basis string, token *loginToken, outcome string, rejected, isRefresh bool) uint64 {
 	now := o.now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1373,7 +1547,9 @@ func (o *stackOps) recordLogin(accountID, username, basis string, token *loginTo
 	}
 	if token == nil {
 		if l := account.login; l != nil {
-			l.failures++
+			if l.failures < loginPacingFailuresMax {
+				l.failures++
+			}
 			l.last = &loginOutcome{outcome: "failed", code: outcome, at: now}
 		}
 		if rejected && currentRefresh(account) == basis {
@@ -1381,28 +1557,31 @@ func (o *stackOps) recordLogin(accountID, username, basis string, token *loginTo
 		}
 		return 0
 	}
-	if currentRefresh(account) != basis {
-		if l := account.login; l != nil {
-			l.failures, l.last, l.lastOK = 0, &loginOutcome{outcome: "ok", at: now}, now
-		}
+	if currentRefresh(account) != basis || (isRefresh && account.pending != nil) {
+		// The sealed/current refresh token changed or another pending family already awaits persistence; discard this
+		// family without overwriting account.pending, clearing prior failure telemetry, or stamping a spurious lastOK
+		// (caller surfaces 503 login_persist_pending).
 		return 0
 	}
-	return o.installLoginTokenLocked(account, token, now)
+	return o.installLoginTokenLocked(account, token, now, isRefresh)
 }
 
-// installLoginTokenLocked makes a sign-in's tokens the account's: an own-call token (stack_ops.go), which the lane
-// reads at `GET /v1/stack/ops/tokens` and serves through /credentials, refreshed by egress from now on. Persist first
-// (stack_persist.go): the family is pending until the lane acknowledges it; the sign-in's pacing counts it at once.
-func (o *stackOps) installLoginTokenLocked(account *opsAccount, token *loginToken, now time.Time) uint64 {
+// installLoginTokenLocked makes a sign-in's or refresh's tokens the account's: an own-call token (stack_ops.go), which
+// the lane reads at `GET /v1/stack/ops/tokens` and serves through /credentials. For a refresh_token grant (`isRefresh`)
+// whose vendor answer omitted refresh_token (allowed by RFC 6749 §6), family.login is false and the account's current
+// refresh_token is preserved in both memory and vault; for an authorization_code sign-in (`!isRefresh`), family.login
+// is true so omitting refresh_token clears any previous refresh_token cleanly. Persist first (stack_persist.go): the
+// family is pending until the lane acknowledges it; password-account ok pacing is deferred until installation so a
+// timed-out persist never clears a failure streak or stamps a spurious last_ok_hour_ms.
+func (o *stackOps) installLoginTokenLocked(account *opsAccount, token *loginToken, now time.Time, isRefresh bool) uint64 {
 	o.tokenSeq++
-	family := &opsToken{seq: o.tokenSeq, basedOn: account.credentialVersion, access: token.access, refresh: token.refresh, expiresAt: token.expiresAt,
-		login: true, accountID: token.accountID}
-	account.rejected = false
-	if l := account.login; l != nil {
-		l.failures = 0
-		l.last = &loginOutcome{outcome: "ok", at: now}
-		l.lastOK = now
+	refresh := token.refresh
+	if isRefresh && refresh == "" {
+		refresh = currentRefresh(account)
 	}
+	family := &opsToken{seq: o.tokenSeq, basedOn: account.credentialVersion, access: token.access, refresh: refresh, expiresAt: token.expiresAt,
+		login: !isRefresh, accountID: token.accountID}
+	account.rejected = false
 	if o.persistFirst {
 		account.pending = family
 		return family.seq
@@ -1411,20 +1590,27 @@ func (o *stackOps) installLoginTokenLocked(account *opsAccount, token *loginToke
 	return family.seq
 }
 
-// installLoginFamilyLocked puts a sign-in's family in use: its access token, ChatGPT account id and refresh token (none
-// when the answer had none), its expiry, and a refresh schedule of its own.
+// installLoginFamilyLocked puts a token family in use: its access token, ChatGPT account id, refresh token (a sign-in
+// without one clears any old refresh token; a refresh without one preserves the existing refresh token), its expiry,
+// its upkeep schedule, and (for password accounts) its ok pacing once installed.
 func (o *stackOps) installLoginFamilyLocked(account *opsAccount, family *opsToken, now time.Time) {
 	account.token = family
+	account.rejected = false
 	account.fields["access_token"] = family.access
 	if family.accountID != "" {
 		account.fields["chatgpt_account_id"] = family.accountID
 	}
 	if family.refresh != "" {
 		account.fields["refresh_token"] = family.refresh
-	} else {
+	} else if family.login {
 		delete(account.fields, "refresh_token")
 	}
 	account.expiresAt = family.expiresAt
+	if l := account.login; l != nil {
+		l.failures = 0
+		l.last = &loginOutcome{outcome: "ok", at: now}
+		l.lastOK = now
+	}
 	o.scheduleLocked(account, now)
 }
 
@@ -1484,16 +1670,21 @@ func (o *stackOps) passwordLoginViewLocked(account *opsAccount, now time.Time) *
 	return view
 }
 
-// opsLoginHealth is a password account's sign-in as `GET /v1/stack/health` carries it to the entry, which reports it
-// to Gray: who signs in (the relay's software, in the VM), the state, and the last token exchange and the last
-// successful one to the hour (the container chooses when it signs in: relay-changes-v2 V8). No value in it is a
-// credential.
+// opsLoginHealth is a subscription/password account's sign-in as `GET /v1/stack/health` carries it to the entry, which
+// reports it to Gray: who signs in (the relay's software, in the VM), the state, the last token exchange and the last
+// successful one to the hour (the container chooses when it signs in: relay-changes-v2 V8), and a boolean indicating
+// whether egress holds a non-empty refresh_token. No value in it is a credential.
 type opsLoginHealth struct {
-	By           string            `json:"by"`
-	State        string            `json:"state"`
-	Failures     int               `json:"failures"`
-	Last         *opsLoginLastHour `json:"last"`
-	LastOKHourMS *int64            `json:"last_ok_hour_ms"`
+	By              string            `json:"by"`
+	State           string            `json:"state"`
+	Failures        int               `json:"failures"`
+	Last            *opsLoginLastHour `json:"last"`
+	LastOKHourMS    *int64            `json:"last_ok_hour_ms"`
+	HasRefreshToken bool              `json:"has_refresh_token"`
+}
+
+func hasRefreshToken(account *opsAccount) bool {
+	return account != nil && strings.TrimSpace(currentRefresh(account)) != ""
 }
 
 type opsLoginLastHour struct {
@@ -1524,7 +1715,7 @@ func (o *stackOps) loginHealth() map[string]*opsLoginHealth {
 			}
 			continue
 		}
-		view := &opsLoginHealth{By: "relay", State: o.loginState(account, now), Failures: l.failures}
+		view := &opsLoginHealth{By: "relay", State: o.loginState(account, now), Failures: l.failures, HasRefreshToken: hasRefreshToken(account)}
 		if l.last != nil {
 			view.Last = &opsLoginLastHour{Outcome: l.last.outcome, HourMS: floorHour(l.last.at)}
 			if l.last.code != "" {

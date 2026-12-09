@@ -62,8 +62,22 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 		entry.Error = errLoginHostRefused
 		writeError(rec, http.StatusForbidden, errorBody{Error: errLoginHostRefused})
 	}
+	recordConnectFailure := func(gate signInGateState, h, code string) {
+		if !gate.known {
+			return
+		}
+		if !gate.password || loginTokenEndpoints[gate.vendor].hasHost(strings.ToLower(h)) {
+			s.ops.recordTokenFailure(accountID, code)
+		}
+	}
 	host, port, err := net.SplitHostPort(r.Host)
 	if err != nil || port != signInConnectHostPort {
+		gate := s.ops.signInLeaseGate(st, accountID, true)
+		h := host
+		if err != nil {
+			h = r.Host
+		}
+		recordConnectFailure(gate, h, errLoginHostRefused)
 		refuseHost()
 		return
 	}
@@ -78,14 +92,17 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 	}
 	if gate.held {
 		if host != strings.ToLower(host) {
+			recordConnectFailure(gate, host, errLoginHostRefused)
 			refuseHost()
 			return
 		}
+		recordConnectFailure(gate, host, errLoginHeld)
 		refuse(errLoginHeld)
 		return
 	}
 	if name := placeholderInHost(host); name != "" {
 		s.ops.recordNonWholeValuePlaceholder(gate.vendor, accountID, placeholderLocURLHost, name)
+		recordConnectFailure(gate, host, errLoginHostRefused)
 		if s.ops.enforceWholeValuePlaceholders {
 			refuse(errLoginPlaceholderNotWholeValue)
 			return
@@ -95,6 +112,7 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 	}
 	// A host of the row's calls; for a password account also one of its sign-in steps' (signin_rows.go).
 	if host != strings.ToLower(host) || !signInRows[gate.vendor].tunnelHost(host, gate.password) {
+		recordConnectFailure(gate, host, errLoginHostRefused)
 		refuseHost()
 		return
 	}
@@ -102,22 +120,26 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 	ca := st.ca
 	st.mu.Unlock()
 	if ca == nil {
+		recordConnectFailure(gate, host, errLoginProxyReady)
 		refuse(errLoginProxyReady)
 		return
 	}
 	leaf, err := ca.leaf(host, st.clock())
 	if err != nil {
+		recordConnectFailure(gate, host, errLoginProxyReady)
 		refuse(errLoginProxyReady)
 		return
 	}
 	if st.tunnels.Add(1) > signInTunnelsMax {
 		st.tunnels.Add(-1)
+		recordConnectFailure(gate, host, errLoginBusy)
 		refuse(errLoginBusy)
 		return
 	}
 	conn, buffered, err := http.NewResponseController(rec).Hijack()
 	if err != nil {
 		st.tunnels.Add(-1)
+		recordConnectFailure(gate, host, errInternal)
 		refuse(errInternal)
 		return
 	}
@@ -202,6 +224,9 @@ func (s *server) serveTunnel(conn net.Conn, host, accountID string, leaf *tls.Ce
 			r = r.WithContext(ctx)
 			s.handled(w, r, func(rec *responseRecorder, r *http.Request, entry *requestLog) {
 				if hello == nil {
+					if s.ops != nil {
+						s.ops.recordTokenFailureIfTokenCall(accountID, r.Method, host, rawPathOf(r), errStackHelloRefused)
+					}
 					entry.Route, entry.Error = routeSignInProxyCall, errStackHelloRefused
 					writeHelloRefusal(rec, reason)
 					return
@@ -232,6 +257,9 @@ func (s *server) serveTunnel(conn net.Conn, host, accountID string, leaf *tls.Ce
 func (s *server) tunnelCall(rec *responseRecorder, r *http.Request, entry *requestLog, host, accountID string) {
 	entry.Route = routeSignInProxyCall
 	refuse := func(code string) {
+		if s.ops != nil {
+			s.ops.recordTokenFailureIfTokenCall(accountID, r.Method, host, rawPathOf(r), code)
+		}
 		entry.Error = code
 		writeLoginRefusal(rec, code, "")
 	}
@@ -249,7 +277,11 @@ func (s *server) tunnelCall(rec *responseRecorder, r *http.Request, entry *reque
 			if vendor := s.ops.accountVendor(accountID); vendor != "" {
 				s.ops.recordNonWholeValuePlaceholder(vendor, accountID, placeholderLocURLHost, name)
 				if s.ops.enforceWholeValuePlaceholders {
-					refuse(errLoginPlaceholderNotWholeValue)
+					if s.ops != nil {
+						s.ops.recordTokenFailureIfTokenCall(accountID, r.Method, host, rawPathOf(r), errLoginHostRefused)
+					}
+					entry.Error = errLoginPlaceholderNotWholeValue
+					writeLoginRefusal(rec, errLoginPlaceholderNotWholeValue, "")
 					return
 				}
 			}

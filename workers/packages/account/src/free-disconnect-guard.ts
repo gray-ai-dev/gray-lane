@@ -19,7 +19,7 @@ import { InvalidInput, isId, object, uint } from "./validate.ts";
  *   1. `admitted >= minVolume` (total admitted requests for this key),
  *   2. `freeDisconnects >= minCount` (qualifying `$0` `client_left_unread` releases carrying a valid
  *      `free_disconnect_class` and `bytes_delivered >= minBytes`; billed `client_left_partial` and
- *      `client_cancelled` requests call `settle`, never `release`, so they never count), AND
+ *      `client_left_complete` requests call `settle`, never `release`, so they never count), AND
  *   3. `freeDisconnects / admitted >= ratioBps / 10_000`.
  *
  * Rolling 1-minute window counts live in `AccountShard` / `AccountRoot` DO memory (resetting on DO

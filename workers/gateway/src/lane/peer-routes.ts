@@ -2,7 +2,7 @@ import type { GatewayConfig } from "@gray/config/gateway";
 import { parseStrict, type Json } from "@gray/json";
 import { encodePeerAttemptsAnswer, encodePeerDebugAnswer, encodePeerDebugRefusal, PEER_DEBUG_PREFIX, PEER_DEBUG_REFUSAL_STATUS, PEER_HEADER, peerReadsOf, peerRequestIdOf, type PeerDebugRefusalCode } from "@gray/lane-wire";
 import { readBody } from "../body.ts";
-import { laneBodyCap } from "./body-limits.ts";
+import { laneBodyCap, laneJsonBodyReservation, laneJsonPoolBounds } from "./body-limits.ts";
 import { platformTimers, type StreamTimers } from "../client.ts";
 import { countTokensProtocol, servedProtocol } from "../paths.ts";
 import { trustGate } from "../trust.ts";
@@ -132,31 +132,58 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   const protocol = target.protocol;
   // The lane's body cap (as `InferenceRun.receive` reads a lane body): no spool, the bytes held whole.
   const cap = laneBodyCap(protocol, state.timing.bodyMaxBytes, cfg.bodyParseMaxBytes);
-  const read = await readBody(request, { protocol, limit: cap, parseMax: cfg.bodyParseMaxBytes, rawMax: cap, waitMs: cfg.requestBodyMs }, undefined);
-  // A body that cannot be read whole is not the one the envelope names.
-  if (!read.ok || read.body.tier === "C" || !peer.bodyMatches(checked.envelope, read.body.bytes)) return peerRefusal("peer_body_mismatch");
-  return serveBackend({
+  const share = isolate.load.answers.share();
+  const jsonReserve = laneJsonBodyReservation(share, laneJsonPoolBounds(true, state.timing.jsonBodyHeldMaxBytes), checked.envelope.entry);
+  const read = await readBody(
     request,
-    protocol,
-    path,
-    envelope: checked.envelope,
-    body: read.body.bytes,
-    ...(isCount ? { countTokens: true } : {}),
-    cfg,
-    state,
-    relayImage: state.stackConfig.relayImage ?? null,
-    config: state.stackConfig.current(ctx),
-    transport: stackTransportOf(env.RELAY, env.EGRESS).stackTransport,
-    peer,
-    gate: trustGate(cfg),
-    share: isolate.load.answers.share(),
-    clock: state.now,
-    timers: backend.timers,
-    waitUntil: (promise) => ctx.waitUntil(promise),
-    // Gray's request id, for the console's account of a violation only (docs/design/relay-ejection.md section 3).
-    violation: (found) => state.stackConfig.violation?.(found, peerRequestIdOf(request.headers), ctx),
-    ...debugCapture(state, env, cfg),
-  });
+    { protocol, limit: cap, parseMax: cfg.bodyParseMaxBytes, rawMax: cap, waitMs: cfg.requestBodyMs, reserve: jsonReserve.reserve },
+    undefined,
+  );
+  if (!read.ok) {
+    share.release();
+    if (read.error.status === 429 && read.error.code === "gateway_capacity") return peerOverloaded();
+    return peerRefusal("peer_body_mismatch");
+  }
+  // A body that cannot be read whole is not the one the envelope names.
+  if (read.body.tier === "C") {
+    share.release();
+    return peerRefusal("peer_body_mismatch");
+  }
+  if (!jsonReserve.settle(read.body.bytes.length)) {
+    share.release();
+    return peerOverloaded();
+  }
+  if (!peer.bodyMatches(checked.envelope, read.body.bytes)) {
+    share.release();
+    return peerRefusal("peer_body_mismatch");
+  }
+  try {
+    return serveBackend({
+      request,
+      protocol,
+      path,
+      envelope: checked.envelope,
+      body: read.body.bytes,
+      ...(isCount ? { countTokens: true } : {}),
+      cfg,
+      state,
+      relayImage: state.stackConfig.relayImage ?? null,
+      config: state.stackConfig.current(ctx),
+      transport: stackTransportOf(env.RELAY, env.EGRESS).stackTransport,
+      peer,
+      gate: trustGate(cfg),
+      share,
+      clock: state.now,
+      timers: backend.timers,
+      waitUntil: (promise) => ctx.waitUntil(promise),
+      // Gray's request id, for the console's account of a violation only (docs/design/relay-ejection.md section 3).
+      violation: (found) => state.stackConfig.violation?.(found, peerRequestIdOf(request.headers), ctx),
+      ...debugCapture(state, env, cfg),
+    });
+  } catch (error) {
+    share.release();
+    throw error;
+  }
 }
 
 /** `POST /v1/peer/hello`: `{nonce, report}`, read within PEER_HELLO_MAX_BYTES by the strict reader. */

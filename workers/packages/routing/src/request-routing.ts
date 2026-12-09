@@ -131,10 +131,68 @@ export interface OpsRequestRouting {
    * floor is relaxed only where it was checked.
    */
   readonly checks?: RoutingChecks;
+  /**
+   * Candidate skip reasons recorded on 0-attempt capacity/quote/rest refusals (operators only; absent on
+   * normal served requests, customer views, confidential projections, and records written before this field).
+   */
+  readonly skipped?: readonly RoutingSkippedCandidate[];
+  /**
+   * Terminal post-choice dispatch skip recorded on 0-attempt refusals where `refusal === null` (operators only;
+   * carried by both main and confidential entries, never in customer views, and absent on normal served requests
+   * or any request with >= 1 attempt).
+   */
+  readonly dispatch_skip?: RoutingDispatchSkip;
 }
 
 /** What the record says of the checks that read the feed (`OpsRequestRouting.checks`): one closed word. */
 export type RoutingChecks = "unapplied" | "relaxed";
+
+/** High-level cause of a candidate skip on a 0-attempt refusal (`OpsRequestRouting.skipped`). */
+export const ROUTING_SKIP_REASONS = ["capacity", "quote", "rest"] as const;
+export type RoutingSkipReason = (typeof ROUTING_SKIP_REASONS)[number];
+
+/** One candidate skipped before a 0-attempt refusal (operators only). */
+export interface RoutingSkippedCandidate {
+  readonly endpoint_id: string;
+  readonly reason: RoutingSkipReason;
+  /** Underlying gateway skip or shard refusal label (e.g. `busy`, `unanswered`, `price_above_bound`, `resting`). */
+  readonly detail: string;
+}
+
+/** Closed post-choice dispatch step where a candidate was passed over without sending an attempt (`OpsRequestRouting.dispatch_skip`). */
+export const ROUTING_DISPATCH_SKIP_STEPS = ["permit", "policy", "stack_plan", "lane_pick", "bound", "body_limit", "other"] as const;
+export type RoutingDispatchSkipStep = (typeof ROUTING_DISPATCH_SKIP_STEPS)[number];
+
+/** Closed permit refusal reasons recorded when `dispatch_skip.step === "permit"` (`@gray/endpoint` `RefusalReason | "unanswered"`). */
+export const ROUTING_DISPATCH_PERMIT_REASONS = [
+  "unconfigured",
+  "withdrawn",
+  "breaker_open",
+  "breaker_recovering",
+  "busy",
+  "circuit",
+  "budget",
+  "retry_concurrency",
+  "resting",
+  "relay_decline_rest",
+  "unanswered",
+] as const;
+export type RoutingDispatchPermitReason = (typeof ROUTING_DISPATCH_PERMIT_REASONS)[number];
+
+/** Closed token pattern for `dispatch_skip.reason` (1..128 chars, e.g. `capacity`, `lane_stack_unavailable:peer_unpinned`). */
+export const ROUTING_DISPATCH_SKIP_REASON_PATTERN = /^[a-z][a-z0-9_]{0,63}(?::[a-z][a-z0-9_]{0,62})?$/;
+
+/** Opaque `<region>/<index>` shard label pattern for `dispatch_skip.shard` (3..39 chars, e.g. `wnam/0`). */
+export const ROUTING_DISPATCH_SHARD_PATTERN = /^[A-Za-z0-9._:-]{1,32}\/(?:0|[1-9][0-9]{0,5})$/;
+
+/** Terminal post-choice dispatch skip recorded on 0-attempt refusals (operators only). */
+export interface RoutingDispatchSkip {
+  readonly step: RoutingDispatchSkipStep;
+  readonly reason: string;
+  readonly permit_reason?: RoutingDispatchPermitReason;
+  readonly borrowing?: boolean;
+  readonly shard?: string;
+}
 
 export interface RequestRoutingRecord extends OpsRequestRouting {
   readonly v: typeof REQUEST_ROUTING_VERSION;
@@ -352,6 +410,44 @@ const candidates: Read<RoutingCandidate[]> = (v) => {
   return read.length <= MAX_CANDIDATES ? read : fail();
 };
 
+const MAX_SKIPPED = 32;
+
+const skippedCandidate: Read<RoutingSkippedCandidate> = (v) => {
+  const o = object(v, ["endpoint_id", "reason", "detail"]);
+  const endpoint_id = text(at(o, "endpoint_id"));
+  const reason = word(ROUTING_SKIP_REASONS)(at(o, "reason"));
+  const detail = text(at(o, "detail"));
+  if (endpoint_id.length === 0 || endpoint_id.length > 256 || detail.length === 0 || detail.length > 128) fail();
+  return { endpoint_id, reason, detail };
+};
+
+const skippedCandidates: Read<RoutingSkippedCandidate[]> = (v) => {
+  const read = list(skippedCandidate)(v);
+  return read.length <= MAX_SKIPPED ? read : fail();
+};
+
+const dispatchSkip: Read<RoutingDispatchSkip> = (v) => {
+  const o = object(v, ["step", "reason"], ["permit_reason", "borrowing", "shard"]);
+  const step = word(ROUTING_DISPATCH_SKIP_STEPS)(at(o, "step"));
+  const reason = text(at(o, "reason"));
+  if (!ROUTING_DISPATCH_SKIP_REASON_PATTERN.test(reason)) fail();
+  const hasPermitReason = Object.hasOwn(o, "permit_reason");
+  const hasBorrowing = Object.hasOwn(o, "borrowing");
+  const hasShard = Object.hasOwn(o, "shard");
+  if (step !== "permit" && (hasPermitReason || hasBorrowing || hasShard)) fail();
+  const permit_reason = hasPermitReason ? word(ROUTING_DISPATCH_PERMIT_REASONS)(at(o, "permit_reason")) : undefined;
+  const borrowing = hasBorrowing ? flag(at(o, "borrowing")) : undefined;
+  const shard = hasShard ? text(at(o, "shard")) : undefined;
+  if (shard !== undefined && !ROUTING_DISPATCH_SHARD_PATTERN.test(shard)) fail();
+  return {
+    step,
+    reason,
+    ...(permit_reason === undefined ? {} : { permit_reason }),
+    ...(borrowing === undefined ? {} : { borrowing }),
+    ...(shard === undefined ? {} : { shard }),
+  };
+};
+
 /** The record's members (docs/utility-routing-reads.md "The record"), every one present. */
 const RECORD = [
   "v",
@@ -382,11 +478,14 @@ const RECORD = [
  * The record's members a later release added, which a record written before it lacks: `mode_source` absent reads as
  * null; `checks` absent stays absent (never null: the record has it only when the checks were not made).
  */
-const RECORD_LATER = ["mode_source", "checks"];
+const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip"];
 
 /** The members after `v`, in the server's order (`OpsRequestRouting`). */
 function opsMembers(o: JsonObject): OpsRequestRouting {
   const thresholds = object(at(o, "thresholds"), ["own", "p99"]);
+  const refusal = nullable((r) => ({ exclusion: exclusion(at(object(r, ["exclusion"]), "exclusion")) }))(at(o, "refusal"));
+  const parsedDispatchSkip = Object.hasOwn(o, "dispatch_skip") ? dispatchSkip(at(o, "dispatch_skip")) : undefined;
+  if (refusal !== null && parsedDispatchSkip !== undefined) fail();
   return {
     entry: word(ENTRIES)(at(o, "entry")),
     policy_version: count(at(o, "policy_version")),
@@ -409,8 +508,10 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     chosen: nullable(chosen)(at(o, "chosen")),
     candidates: nullable(candidates)(at(o, "candidates")),
     omitted: count(at(o, "omitted")),
-    refusal: nullable((r) => ({ exclusion: exclusion(at(object(r, ["exclusion"]), "exclusion")) }))(at(o, "refusal")),
+    refusal,
     ...(Object.hasOwn(o, "checks") ? { checks: word(CHECKS)(at(o, "checks")) } : {}),
+    ...(Object.hasOwn(o, "skipped") ? { skipped: skippedCandidates(at(o, "skipped")) } : {}),
+    ...(parsedDispatchSkip === undefined ? {} : { dispatch_skip: parsedDispatchSkip }),
   };
 }
 

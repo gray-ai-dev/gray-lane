@@ -238,6 +238,8 @@ export const stackReportLoginSchema = z
      * `gray-assistant login` only for these, or for an account whose last token exchange was a sign-in in the VM.
      */
     vm_sign_in: z.literal(true).optional(),
+    /** Whether egress holds a non-empty refresh_token for this account (boolean only; never the secret). Absent from older VMs. */
+    has_refresh_token: z.boolean().optional(),
   })
   .strict();
 
@@ -452,6 +454,7 @@ export interface StackReportLogin {
   readonly last: { readonly outcome: "ok" | "failed"; readonly code: StackLoginCode | null; readonly hour_ms: number } | null;
   readonly last_ok_hour_ms: number | null;
   readonly vm_sign_in?: true;
+  readonly has_refresh_token?: boolean;
 }
 /** The report with JS numbers. */
 /**

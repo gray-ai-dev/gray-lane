@@ -40,6 +40,8 @@ const CREDENTIAL_WORDS = new Set([
 const NOT_CREDENTIALS = new Set(["idempotency-key", "sec-websocket-key", "x-gray-key-limit-reset"]);
 /** Header prefixes of credentials no word marks: Cloudflare Access service tokens. */
 const CREDENTIAL_HEADER_PREFIXES = ["cf-access-"];
+/** Exact header names carrying caller secrets that none of CREDENTIAL_WORDS matches. */
+const CREDENTIAL_HEADERS = new Set(["x-gray-claim-nonce"]);
 /** Query parameters that are credentials without a word: OAuth's authorization `code`. */
 const CREDENTIAL_QUERY_KEYS = new Set(["code"]);
 /** Headers that carry a challenge in a credential's syntax (RFC 9110 11.3). */
@@ -102,7 +104,7 @@ function credentialNamed(name: string): boolean {
 }
 
 function credentialHeader(name: string): boolean {
-  return credentialNamed(name) || CREDENTIAL_HEADER_PREFIXES.some((p) => name.startsWith(p));
+  return CREDENTIAL_HEADERS.has(name) || credentialNamed(name) || CREDENTIAL_HEADER_PREFIXES.some((p) => name.startsWith(p));
 }
 
 const utf8 = new TextEncoder();

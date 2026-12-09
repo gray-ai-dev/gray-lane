@@ -200,6 +200,7 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
       waitMs: cfg.requestBodyMs,
       pooledBytes: cfg.laneFormHeldMaxBytes,
       owner: key.workspaceId,
+      ...(lane.timing.jsonBodyHeldMaxBytes === undefined ? {} : { jsonPooledBytes: lane.timing.jsonBodyHeldMaxBytes }),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     },
     run.answerShare,

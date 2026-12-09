@@ -240,6 +240,9 @@ function pricedRoutes(
       }
       return unserved(run, pricingRefusalError(priced), "pricing");
     }
+    if (priced.unpriced !== undefined) {
+      for (const r of priced.unpriced) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: "unpriced" });
+    }
     initialRoutes = priced.routes;
     initialBound = priced.bound;
     initialToolReserve = priced.toolReserve;

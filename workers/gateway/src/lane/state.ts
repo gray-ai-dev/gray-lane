@@ -131,6 +131,8 @@ export interface LaneStateOptions {
   readonly policyOverheadMs: number;
   /** `LANE_BODY_MAX_BYTES` (B3, B5). */
   readonly bodyMaxBytes: number;
+  /** Optional override for the isolate's concurrent JSON request-body pool cap (tests; defaults to 128 MiB entry / 64 MiB stack). */
+  readonly jsonBodyHeldMaxBytes?: number;
   /**
    * `LANE_SCHEDULER_PICK_MS` (D109'): every relay scheduler client's `pickTimeoutMs`, and so the most
    * a pick's `scheduler.forward` carries as `budget_ms` (what is left of it when the transport sends,
@@ -1012,6 +1014,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     policyFuelPerMs: options.policyFuelPerMs,
     policyOverheadMs: options.policyOverheadMs,
     bodyMaxBytes: options.bodyMaxBytes,
+    ...(options.jsonBodyHeldMaxBytes === undefined ? {} : { jsonBodyHeldMaxBytes: options.jsonBodyHeldMaxBytes }),
   });
   return {
     receiptKey,

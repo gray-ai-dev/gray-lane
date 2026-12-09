@@ -12,7 +12,7 @@ import { entryRefusalReasonOf } from "../lane/observability.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { signEntryReceipt } from "../lane/standard-api.ts";
-import { recordOfFacts } from "../request-routing.ts";
+import { recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
 import { emitRecord, recordDelivery, type AdmissionStage, type RequestOutcome, type RequestRecord } from "../sinks.ts";
 import { settledBy } from "../withheld.ts";
 import type { ApiRunCore } from "./state.ts";
@@ -125,7 +125,15 @@ export function record(run: ApiRunCore, status: number, outcome: RequestOutcome,
     routingCandidates: run.routingCandidates,
     // How the request was routed (request_logs.routing): the record of the facts as they stand now; at the entry its
     // projection, bounded as it leaves the CVM (inference.ts).
-    routing: recordOfFacts(run.routingFacts, run.preferenceLevels, run.preference.order, run.routingEvidence, run.headReason, run.lane !== null),
+    routing: recordOfFacts(
+      run.routingFacts,
+      run.preferenceLevels,
+      run.preference.order,
+      run.routingEvidence,
+      run.headReason,
+      run.lane !== null,
+      zeroAttemptSkips({ attempts: run.attempts.length, status, code, skipped: run.skippedRoutes, refusals: run.routeRefusals }),
+    ),
     ...(run.isolateGapMs === undefined ? {} : { isolateGapMs: run.isolateGapMs }),
     routeRefusals: [...run.routeRefusals],
     retry: {

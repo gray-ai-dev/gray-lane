@@ -217,6 +217,36 @@ export type VaultPairAnswer = "committed" | "absent" | "unknown" | { readonly bo
 /** Commits a boot box with the vault record `LaneVault.rewrap` sealed for it (null: nothing to re-wrap). */
 export type VaultPairCommit = (vault: { readonly text: string; readonly version: number } | null) => Promise<VaultPairAnswer>;
 
+/** The 6 legacy login codes understood by pre-Z26 stack images (`vault.v1.prev` rollback compatibility). */
+const LEGACY_VAULT_LOGIN_CODES: ReadonlySet<string> = new Set([
+  "vendor_rejected",
+  "invalid_answer",
+  "proxy_failed",
+  "connect_failed",
+  "timeout",
+  "egress_error",
+]);
+
+/**
+ * Downgrade `state.logins` for `vault.v1.prev` / `vault_prev` so rolling back to an older stack image whose
+ * `parseVaultState` requires `username.min(1)` and only accepts the 6 legacy `LOGIN_CODES` opens cleanly instead of
+ * failing closed with `invalid_plaintext`. The main vault slot keeps all 18 codes and non-password pacing untouched.
+ */
+function previousSlotSnapshot(state: RelayVaultSnapshot): RelayVaultSnapshot {
+  if (state.logins === undefined || state.logins.length === 0) return state;
+  const logins: RelayVaultLogin[] = [];
+  for (const login of state.logins) {
+    if (login.username.length === 0) continue;
+    const code = login.last?.code ?? null;
+    if (login.last !== null && code !== null && !LEGACY_VAULT_LOGIN_CODES.has(code)) {
+      logins.push({ ...login, last: { ...login.last, code: "egress_error" } });
+    } else {
+      logins.push(login);
+    }
+  }
+  return { ...state, logins };
+}
+
 /** The pacing map as comparable text (bigints written as decimal). */
 function pacingText(map: ReadonlyMap<string, RelayVaultLogin>): string {
   return JSON.stringify([...map.values()].sort((l, r) => (l.account_id < r.account_id ? -1 : 1)), (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value));
@@ -1595,7 +1625,7 @@ export class LaneVault implements LoginPins {
         if (afterDerive === null || this.#previousBinding !== prevBinding) return;
         afterDerive.state.previousKey = prevKey;
       }
-      const plaintext = vaultStatePlaintext(relayId, state);
+      const plaintext = vaultStatePlaintext(relayId, previousSlotSnapshot(state));
       try {
         text = serializeRecord(await sealRecord("vault", prevKey, appId, prevBinding, version, plaintext, now()));
       } finally {

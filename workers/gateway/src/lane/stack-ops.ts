@@ -148,7 +148,8 @@ const msTime = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const pacingSchema = z
   .object({
     account_id: z.string().regex(/^[\x21-\x7e]{1,128}$/),
-    username: z.string().min(1).max(254),
+    // Empty string for non-password subscription accounts whose refresh/sign-in pacing is tracked by account_id.
+    username: z.string().max(254),
     failures: z.number().int().min(0).max(1_000_000),
     last: z
       .object({ outcome: z.enum(["ok", "failed"]), code: z.enum(STACK_LOGIN_CODES).nullable(), at_ms: msTime })
@@ -417,6 +418,7 @@ export class StackOpsService {
         // A password account (docs/design/relay-in-cvm-login.md): egress holds its sign-in for the relay's sign-in calls;
         // the account is an access-token account (ChatGPT or Claude) whose token exists only in the VM.
         const login = held.login;
+        const credentialType = login === undefined && held.credential.type !== "sign_in" ? held.credential.type : "oauth_access_token";
         const every: Record<string, bigint> = {};
         if (settings.everySeconds.limits !== undefined) every.limits = BigInt(settings.everySeconds.limits);
         if (settings.everySeconds.models !== undefined) every.models = BigInt(settings.everySeconds.models);
@@ -424,7 +426,7 @@ export class StackOpsService {
           account_id: account.id,
           vendor: account.vendor,
           // A sign_in account is a subscription (access-token) account whose token its sign-in in the VM makes.
-          credential_type: login === undefined && held.credential.type !== "sign_in" ? held.credential.type : "oauth_access_token",
+          credential_type: credentialType,
           // The version the account is the same one from (D9): egress keeps the token and the pending family it made from
           // it across a re-seal that changed nothing (stack_ops.go carries them while this is not past their `basedOn`).
           credential_version: (held.since ?? held.version).toString(),
@@ -434,7 +436,9 @@ export class StackOpsService {
           every_seconds: every,
           models: [...account.models],
           ...(login === undefined
-            ? {}
+            ? signsIn(account.vendor, credentialType)
+              ? pacingMember(options.persist?.pacingFor(account.id, "") ?? null)
+              : {}
             : {
                 login: {
                   username: login.username,

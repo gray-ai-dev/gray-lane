@@ -47,7 +47,7 @@ export function renderError(run: CountRunCore, error: ApiError, stage: Admission
   run.responseBytes = bytes.length;
   run.responseComplete = true;
   run.recordedStatus = rendered.status;
-  run.recordedOutcome = rendered.status >= 500 || rendered.status === 429 ? "failed" : "rejected";
+  run.recordedOutcome = rendered.status >= 500 || rendered.status === 429 ? "failed" : rendered.status === 499 ? "cancelled" : "rejected";
   run.recordedErrorCode = error.code;
   if (run.lane !== null) {
     run.laneResponse = responseHash();

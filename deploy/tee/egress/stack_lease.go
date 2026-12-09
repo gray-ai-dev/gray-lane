@@ -280,7 +280,9 @@ func (o *stackOps) leaseEnded(now time.Time) bool {
 	return o.srv != nil && o.srv.stack != nil && o.srv.stack.lease.ended(now)
 }
 
-// dropForLeaseLocked empties the own-call set once the lease has ended; o.mu is held.
+// dropForLeaseLocked empties the own-call set once the lease has ended and clears persistFirst so a subsequent
+// GET /v1/stack/ops/tokens before the lane's next push does not emit `"logins": []` and overwrite vault pacing.
+// o.mu is held.
 func (o *stackOps) dropForLeaseLocked() {
 	if len(o.accounts) > 0 {
 		o.accounts = map[string]*opsAccount{}
@@ -288,6 +290,7 @@ func (o *stackOps) dropForLeaseLocked() {
 			o.wakeLocked()
 		}
 	}
+	o.persistFirst = false
 }
 
 // dropIfLeaseEnded checks whether the lease has ended and, if so, re-checks under o.mu and drops

@@ -49,6 +49,8 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch): Promise<M
   const d = new Dispatcher(plan);
   run.admitting.dispatcher = d;
   run.admitting.modelPasses = 0;
+  run.admitting.dispatchSkip = null;
+  run.admitting.noAttemptRefusal = null;
   run.admitting.recoveryOnly = true;
   run.admitting.recoveryEnds.clear();
   run.admitting.rebuildingEnds = null;
@@ -427,6 +429,29 @@ export function coldRepeat(run: DispatchRun, d: Dispatcher, answerDeadline: numb
 }
 
 /**
+ * Records a pending 0-attempt 503 refusal (`d.last === null && error.status === 503 && run.log.attempts.length === 0`)
+ * on `run.admitting.noAttemptRefusal` so `record()` emits ONE structured lane-safe `dispatch_no_attempt_refusal` warn
+ * line only when the request actually commits that final 503 (never on a deferred non-last fallback model or after
+ * an earlier model already sent an attempt).
+ */
+function noteNoAttemptRefusal(run: DispatchRun, d: Dispatcher, s: Stopped, error: ApiError): void {
+  if (run.log.attempts.length !== 0 || error.status !== 503) return;
+  const skip = run.admitting.dispatchSkip;
+  const endpointId = skip?.endpointId ?? d.plan.routes[0]?.record.endpointId;
+  const reason = skip?.reason ?? d.tried.skipReason() ?? s.stop ?? "no_route";
+  run.admitting.noAttemptRefusal = {
+    code: error.code,
+    ...(endpointId === undefined ? {} : { endpointId }),
+    step: skip?.step ?? "other",
+    reason,
+    ...(skip?.permit_reason === undefined ? {} : { permit_reason: skip.permit_reason }),
+    ...(skip?.borrowing === undefined ? {} : { borrowing: skip.borrowing }),
+    ...(skip?.shard === undefined ? {} : { shard: skip.shard }),
+    retryAfterS: error.retryAfter === undefined ? null : Number(error.retryAfter),
+  };
+}
+
+/**
  * The client's error after the dispatcher stopped (`stop` and `fail_request`): with a refusal held for
  * the last attempt, that refusal, as a call straight to the refusing route would have answered; with no
  * attempt failed, why none could go (the time for an answer ran out, every route's breaker refused, or no
@@ -434,7 +459,13 @@ export function coldRepeat(run: DispatchRun, d: Dispatcher, answerDeadline: numb
  * error carries the attempts sent and says when its Idempotency-Key was spent (`told`).
  */
 export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readonly error: ApiError; readonly left: boolean; readonly next: boolean; readonly unrouted?: true } {
-  if (s.stop === null) return { error: told(run, s.error!), left: false, next: false };
+  if (s.stop === null) {
+    // Non-skip terminal stop (e.g. 403 relay_policy_refused, 429 gateway_capacity, 400 stream_options):
+    // clear any prior skipped route so it is never misattributed onto this record.
+    run.admitting.dispatchSkip = null;
+    run.admitting.noAttemptRefusal = null;
+    return { error: told(run, s.error!), left: false, next: false };
+  }
   d.stop(s.stop);
   if (d.last !== null || s.stop === "invariant") {
     run.admitting.retryEvents.push({ kind: "retry_stop", stop: s.stop });
@@ -466,10 +497,14 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
       }
       // This model sent no attempt and the client has no headers: the server's admission refused it (`unrouted`).
       // A lane request is the lane's own (Workers alone).
-      if (d.tried.attempts === 0 && run.lane === null && !run.answer.headersSent) return { error, left: false, next: false, unrouted: true };
+      if (d.tried.attempts === 0 && run.lane === null && !run.answer.headersSent) {
+        noteNoAttemptRefusal(run, d, s, error);
+        return { error, left: false, next: false, unrouted: true };
+      }
     } else {
       error = noRouteRetryAfter(new ApiError(none.status, none.code), d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()));
     }
+    if (error.status === 503) noteNoAttemptRefusal(run, d, s, error);
   } else if (s.vendorAnswer === true && s.error !== undefined) {
     // A stack relay's vendor error the request ended on after the other routes (`stackVendorAnswered`): its own.
     error = s.error;

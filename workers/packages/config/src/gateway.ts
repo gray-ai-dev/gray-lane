@@ -364,6 +364,15 @@ export const LANE_BRIDGE_ANSWER_MARGIN_DEFAULT_MS = 500;
  */
 export const LANE_VIDEO_DUE_CALL_MS = 5_000;
 
+/**
+ * Paired `video.put` and `video.get` inner DO call budget: `lane-bridge`'s shared deadline across
+ * attempt 1 and at most one deploy-reset retry from request arrival (`arrivedMs`), leaving
+ * `LANE_BRIDGE_ANSWER_MARGIN_DEFAULT_MS` (500 ms) of headroom inside the entry's outer 5,000 ms
+ * `VIDEO_PUT_ATTEMPT_MS` and `VIDEO_PROBE_MS` (and 6,000 ms `VIDEO_GET_ATTEMPT_MS`) so a stalled
+ * DO fails cleanly with 502 `object_unavailable` before the entry aborts the bridge call.
+ */
+export const LANE_VIDEO_OP_CALL_MS = LANE_VIDEO_DUE_CALL_MS - LANE_BRIDGE_ANSWER_MARGIN_DEFAULT_MS;
+
 export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
   {
     name: "DEPLOY_ENV",

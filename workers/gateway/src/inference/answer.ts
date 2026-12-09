@@ -4,7 +4,7 @@
  */
 import { bindContinuation } from "@gray/continuation";
 import { type Outcome as EndpointOutcome, answeredFailure } from "@gray/endpoint";
-import { ApiError, bareOutcome, classifyEvent } from "@gray/errors";
+import { ApiError, bareOutcome, classifyEvent, completeDisconnectCode } from "@gray/errors";
 import type { Json } from "@gray/json";
 import { PEER_GATE_REFUSED } from "@gray/lane-wire";
 import { AnswerBytes, requestsImages } from "@gray/limits";
@@ -565,9 +565,9 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
 }
 
 /**
- * The record of an answer read to its end and charged: completed, or cancelled (`client_cancelled`) with
- * its charge when the client left before it had all of it, as the server records a client that went away
- * mid-answer (request_logs.rs `a_client_that_goes_away_mid_stream_is_charged_for_the_answer_read_to_its_end`).
+ * The record of an answer read to its end and settled: completed, or cancelled (`client_left_complete`,
+ * or `client_read_timeout` when stalled) with its charge when the client left before receiving all of it.
+ * `client_cancelled` stays strictly 499 and uncharged only.
  * `started`: the client had the response's status (a stream's always is 200); a buffered answer whose client
  * left before then is 499.
  */
@@ -578,7 +578,12 @@ export function recordCharged(run: AnswerRun, delivered: boolean, started: boole
   }
   // The client left before its answer was all delivered: a stack receipt's `client_left` (S32).
   run.stackPeer.stackUndelivered = true;
-  record(run, started ? 200 : 499, "cancelled", run.presence.reason === "client_read_timeout" ? "client_read_timeout" : "client_cancelled");
+  const code = completeDisconnectCode({
+    presenceReason: run.presence.reason,
+    charged: run.settlement.billing === "charged",
+    started,
+  });
+  record(run, started ? 200 : 499, "cancelled", code);
 }
 
 /**

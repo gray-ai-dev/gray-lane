@@ -2,7 +2,7 @@
  * The answer of a model API other than video creation (`ModelApiRun`, apis.ts): read, checked and metered, charged or
  * released, and handed to the client.
  */
-import { ApiError } from "@gray/errors";
+import { ApiError, completeDisconnectCode } from "@gray/errors";
 import type { ApiRequest } from "@gray/media";
 import { afterClientLeftDrainMs } from "../client.ts";
 import { countedFailure } from "../dispatcher.ts";
@@ -153,8 +153,13 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       }
       return;
     }
+    const disconnectCode = completeDisconnectCode({
+      presenceReason: run.presence.reason,
+      charged: run.billing === "charged",
+      started: current.started,
+    });
     if (!current.started) {
-      handOver(errorResponse(run, new ApiError(499, "client_cancelled")));
+      handOver(errorResponse(run, new ApiError(499, delayedErrorCode ?? disconnectCode)));
     }
     run.responseBytes = current.written;
     run.responseComplete = out.delivered;
@@ -163,7 +168,7 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       if (out.delivered || !run.presence.gone) {
         record(run, 200, "completed", delayedErrorCode);
       } else {
-        const code = delayedErrorCode ?? (run.presence.reason === "client_read_timeout" ? "client_read_timeout" : "client_cancelled");
+        const code = delayedErrorCode ?? disconnectCode;
         record(run, current.started ? 200 : 499, "cancelled", code);
       }
     } catch (error) {

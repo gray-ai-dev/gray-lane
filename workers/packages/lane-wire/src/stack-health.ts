@@ -314,10 +314,30 @@ export const STACK_LOGIN_BY = ["relay"] as const;
 export const STACK_LOGIN_STATES = ["signed_in", "needed", "requested"] as const;
 export type StackLoginState = (typeof STACK_LOGIN_STATES)[number];
 /**
- * Why a token exchange gave egress no token: the vendor refused it, its answer held no usable token, or the call met a
- * proxy, connection, time or egress fault.
+ * Why a token exchange gave egress no token: the vendor refused it, its answer held no usable token, the call met a
+ * proxy, connection, time or egress fault, or egress refused it before reaching the vendor (or timed out waiting for
+ * vault persistence).
  */
-export const STACK_LOGIN_CODES = ["vendor_rejected", "invalid_answer", "proxy_failed", "connect_failed", "timeout", "egress_error"] as const;
+export const STACK_LOGIN_CODES = [
+  "vendor_rejected",
+  "invalid_answer",
+  "proxy_failed",
+  "connect_failed",
+  "timeout",
+  "egress_error",
+  "stack_hello_refused",
+  "login_held",
+  "login_rate_limited",
+  "login_host_refused",
+  "login_path_refused",
+  "login_header_refused",
+  "login_busy",
+  "login_body_refused",
+  "login_grant_refused",
+  "login_refresh_stale",
+  "login_no_session",
+  "login_persist_pending",
+] as const;
 export type StackLoginCode = (typeof STACK_LOGIN_CODES)[number];
 
 /**

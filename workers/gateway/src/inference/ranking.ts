@@ -232,6 +232,12 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // Every route rests or cools down (ranking left them all out for it): the client is told the soonest one may
   // serve, as the server's admission tells it when ranking leaves no route (`recovery_refusal`).
   if (plan.length === 0 && (ranking.result.cooldownUntilMs !== undefined || ranking.result.awaitedProbeUntilMs !== undefined)) {
+    const excludedKeys = new Set((formula?.evidence.routes ?? []).filter((e) => e.excludedBy !== null).map((e) => e.key));
+    for (const r of routes) {
+      const key = rankKeyOf(r.record, stream, rankRegion(run, r.record));
+      if (excludedKeys.has(key)) continue;
+      run.admitting.skippedRoutes.push({ endpointId: r.record.endpointId, reason: rests(key, rankedAt) !== undefined ? "resting" : "circuit" });
+    }
     return unserved(run, recoveryRefusal(ranking.result.cooldownUntilMs, ranking.result.awaitedProbeUntilMs, clock()), "ranking");
   }
   run.routing.steeredAway = steered.blocked;

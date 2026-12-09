@@ -142,7 +142,7 @@ export interface PricingOptions {
 }
 
 export type Priced =
-  | { readonly ok: true; readonly routes: Route[]; readonly bound: RateBound; readonly toolReserve: bigint }
+  | { readonly ok: true; readonly routes: Route[]; readonly bound: RateBound; readonly toolReserve: bigint; readonly unpriced?: readonly RouteRecord[] }
   | { readonly ok: false; readonly status: 400 | 503; readonly code: PricingRefusalCode; readonly serviceTier?: ServiceTierName; readonly pricedOut?: readonly PricedOut<RouteRecord>[] };
 
 /** Turns a `priceRoutes` refusal into a public `ApiError`, naming the requested service tier when `unsupported_service_tier`. */
@@ -231,7 +231,7 @@ export function boundRoutes<T>(
   maxPrice: MaxPrice | null,
   billed: BilledInput,
 ):
-  | { readonly ok: true; readonly kept: { readonly route: T; readonly rate: CustomerRate }[]; readonly bound: RateBound }
+  | { readonly ok: true; readonly kept: { readonly route: T; readonly rate: CustomerRate }[]; readonly bound: RateBound; readonly unpriced?: readonly T[] }
   | { readonly ok: false; readonly status: 400 | 503; readonly code: "routing_max_price_excluded_all" | "supplier_quote_unavailable"; readonly pricedOut?: readonly PricedOut<T>[] } {
   const gated = routes.filter((r) => {
     const gate = gateOf(r);
@@ -241,10 +241,14 @@ export function boundRoutes<T>(
   // A customer price ceiling is applied here rather than after ranking, so the reservation is sized
   // from the routes that survive it.
   const pricedOut: PricedOut<T>[] = [];
+  const unpriced: T[] = [];
   const kept: { route: T; rate: CustomerRate }[] = [];
   for (const route of gated) {
     const rate = rateOf(route);
-    if (rate === undefined) continue;
+    if (rate === undefined) {
+      unpriced.push(route);
+      continue;
+    }
     if (!withinMaxPrice(maxPrice, rate, billed)) {
       pricedOut.push({ route, ...comparedRates(rate, billed) });
       continue;
@@ -253,7 +257,7 @@ export function boundRoutes<T>(
     kept.push({ route, rate });
   }
   if (kept.length === 0) return pricedOut.length > 0 ? { ok: false, status: 400, code: "routing_max_price_excluded_all", pricedOut } : { ok: false, status: 503, code: "supplier_quote_unavailable" };
-  return { ok: true, kept, bound };
+  return unpriced.length > 0 ? { ok: true, kept, bound, unpriced } : { ok: true, kept, bound };
 }
 
 const I64_MAX = 0x7fff_ffff_ffff_ffffn;
@@ -345,7 +349,7 @@ export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput
   );
   if (!bounded.ok) return bounded;
   const routes = bounded.kept.map(({ route, rate }) => ({ record: route, rate }));
-  return { ok: true, routes, bound: bounded.bound, toolReserve: toolReserveMicrousd(routes, features, feeBps) };
+  return { ok: true, routes, bound: bounded.bound, toolReserve: toolReserveMicrousd(routes, features, feeBps), ...(bounded.unpriced !== undefined ? { unpriced: bounded.unpriced } : {}) };
 }
 
 /** A route still priced within the admitted bound (`CustomerRate::within`): failover never moves above it. */

@@ -5,7 +5,7 @@
  * outcome report.
  */
 import { ReceiptBuilder, StackEventsChain, checkEventLog } from "@gray/attest";
-import { ERROR_BODY_WAIT_MS } from "@gray/errors";
+import { ERROR_BODY_WAIT_MS, isLaneClientLeftCode } from "@gray/errors";
 import { StackEventDigester, stackBodyDigest } from "@gray/lane";
 import { platformTimers } from "../client.ts";
 import { addReceiptEvents, bodyHashOf, laneOutcomeWord, laneUsage, latencyBand, responseHash } from "../lane/hooks.ts";
@@ -153,8 +153,8 @@ export async function signLaneReceipt(run: LaneReceiptRun, lane: LaneDeps, recei
     // neither may cancel the receipt the response already named (GW-03).
     const draft = laneReceiptToSign(run);
     if (draft !== null && receiptId !== null) {
-      const received = run.laneRelays.laneReceived;
-      if (received !== null) {
+      const receivedHash = run.laneRelays.laneReceivedHash ?? (run.laneRelays.laneReceived !== null ? bodyHashOf(run.laneRelays.laneReceived) : null);
+      if (receivedHash !== null) {
         const builder = new ReceiptBuilder({
           receiptId,
           // F2 D4: `chat_id` stays null in v1. ACI §7.3 allows it, and the lane's answer id lives at the
@@ -168,7 +168,7 @@ export async function signLaneReceipt(run: LaneReceiptRun, lane: LaneDeps, recei
           servedAt: BigInt(Math.floor(run.deps.clock() / 1000)),
           ...laneArrival(lane),
         });
-        addReceiptEvents(builder, { receivedHash: bodyHashOf(received), draft, responseHash: run.receipt.laneResponse?.bodyHash() ?? bodyHashOf(new Uint8Array(0)) });
+        addReceiptEvents(builder, { receivedHash, draft, responseHash: run.receipt.laneResponse?.bodyHash() ?? bodyHashOf(new Uint8Array(0)) });
         const signed = await builder.finalize(lane.state.receiptKey, lane.state.receiptKeyId);
         // The lane refuses a keyless request before its body is read, so a finalised receipt always has an owner.
         if (run.laneRelays.laneOwner === null) throw new Error("a lane receipt without a key hash");
@@ -200,8 +200,8 @@ export async function finishPeer(run: LaneReceiptRun, lane: LaneDeps, receiptId:
     await peersEnded(run);
     for (const call of run.stackPeer.peerCalls) call.close();
     await Promise.all(run.stackPeer.peerCalls.map((call) => call.ended));
-    const received = run.laneRelays.laneReceived;
-    if (receiptId === null || received === null) return;
+    const receivedHash = run.laneRelays.laneReceivedHash ?? (run.laneRelays.laneReceived !== null ? bodyHashOf(run.laneRelays.laneReceived) : null);
+    if (receiptId === null || receivedHash === null) return;
     await bindLateInners(run.stackPeer.peerCalls, { receiptId, entryKeysetDigest: lane.state.keysetDigest, requestId: run.requestId }, run.deps.clock() + run.deps.cfg.peerFollowUpMs);
     builder = new ReceiptBuilder({
       receiptId,
@@ -215,7 +215,7 @@ export async function finishPeer(run: LaneReceiptRun, lane: LaneDeps, receiptId:
       servedAt: BigInt(Math.floor(run.deps.clock() / 1000)),
       ...laneArrival(lane),
     });
-    builder.addRequestReceivedHash(bodyHashOf(received));
+    builder.addRequestReceivedHash(receivedHash);
     let servedPeerCall: LanePeerCall | null = null;
     for (const call of run.stackPeer.peerCalls) {
       if (call.envelopeSha256 !== null && call.head !== null && call.served) servedPeerCall = call;
@@ -282,7 +282,7 @@ export function reportLaneOutcome(run: LaneReceiptRun, lane: LaneDeps, record: R
   const word = laneOutcomeWord({
     ok: record.status !== null && record.status >= 200 && record.status <= 299 && code === "",
     status: record.status,
-    clientLeft: code === "client_cancelled" || code === "client_left",
+    clientLeft: isLaneClientLeftCode(code),
     timedOut: code.includes("timeout") || code === "upstream_unavailable",
     rateLimited: record.status === 429,
     authFailed: record.status === 401 || record.status === 403,

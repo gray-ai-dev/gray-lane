@@ -18,6 +18,7 @@ import {
   type ReferencePrice,
   type RequestRoutingRecord,
   type RoutingCandidate,
+  type RoutingDispatchSkip,
   type RoutingEvidence,
   type RoutingExclusion,
   type RoutingHeadReason,
@@ -28,6 +29,8 @@ import {
   type RoutingRequest,
   type RoutingRequirement,
   type RoutingSession,
+  type RoutingSkipReason,
+  type RoutingSkippedCandidate,
   type SessionRecord,
   type TtftPercentile,
   type UtilityCandidateEvidence,
@@ -202,6 +205,10 @@ export interface RoutingFacts {
    * written in the record.
    */
   readonly orderInForce: readonly string[];
+  /** Candidate skip reasons recorded on 0-attempt capacity/quote/rest refusals (operators only). */
+  readonly skipped?: readonly RoutingSkippedCandidate[];
+  /** Terminal post-choice dispatch skip recorded on 0-attempt refusals where `refusal === null` (operators only). */
+  readonly dispatchSkip?: RoutingDispatchSkip;
 }
 
 /** The candidates a record keeps (`omitted` counts the rest). */
@@ -642,6 +649,8 @@ export function routingRecord(facts: RoutingFacts): RequestRoutingRecord {
     // The preset's own floor, relaxed: the chosen route is below the requirement's limit (never with `unapplied`, since a
     // floor relaxes only where it was checked).
     ...(facts.relaxed === true && facts.feedAvailable ? { checks: "relaxed" as const } : {}),
+    ...(facts.skipped !== undefined && facts.skipped.length > 0 ? { skipped: facts.skipped } : {}),
+    ...(!refused && facts.dispatchSkip !== undefined ? { dispatch_skip: facts.dispatchSkip } : {}),
   };
 }
 
@@ -860,6 +869,94 @@ export function preferenceRefusedFacts(o: {
  * failed, a first attempt that carried a probe). The confidential entry's (`confidential`) is its projection. Null
  * without facts.
  */
+const MAX_ZERO_ATTEMPT_SKIPS = 32;
+
+const CAPACITY_SKIP_LABELS: ReadonlySet<string> = new Set([
+  "busy",
+  "capacity",
+  "unanswered",
+  "overloaded",
+  "unavailable",
+  "withdrawn",
+  "unconfigured",
+  "lease_pending",
+  "retry_concurrency",
+  "budget",
+  "relay_vm_unavailable",
+]);
+
+const QUOTE_SKIP_LABELS: ReadonlySet<string> = new Set([
+  "price_above_bound",
+  "quote",
+  "unpriced",
+  "supplier_quote_unavailable",
+  "max_price",
+]);
+
+const REST_SKIP_LABELS: ReadonlySet<string> = new Set([
+  "resting",
+  "relay_decline_rest",
+  "breaker_open",
+  "breaker_recovering",
+  "circuit",
+  "rest",
+  "route_availability_down",
+  "release_outdated",
+  "cooldown",
+]);
+
+/** Maps a raw gateway skip or shard refusal label into the 0-attempt attribution category (`capacity`, `quote`, `rest`). */
+export function routingSkipReasonOf(raw: string): RoutingSkipReason | null {
+  if (CAPACITY_SKIP_LABELS.has(raw)) return "capacity";
+  if (QUOTE_SKIP_LABELS.has(raw)) return "quote";
+  if (REST_SKIP_LABELS.has(raw)) return "rest";
+  return null;
+}
+
+/**
+ * Collects per-candidate skip reasons (`capacity`, `quote`, `rest`) for 0-attempt capacity/quote/rest
+ * refusals so `request_logs.routing.skipped` attributes 0-attempt 503s directly without a DB migration.
+ * Returns undefined on served or multi-attempt requests so normal records stay byte-identical.
+ */
+export function zeroAttemptSkips(o: {
+  readonly attempts: number;
+  readonly status: number;
+  readonly code: string | null;
+  readonly skipped: readonly { readonly endpointId: string; readonly reason: string }[];
+  readonly refusals: readonly { readonly endpointId: string; readonly reason: string }[];
+}): RoutingSkippedCandidate[] | undefined {
+  if (o.attempts !== 0) return undefined;
+  const relevant =
+    o.status === 503 ||
+    o.code === "provider_capacity_or_quote_unavailable" ||
+    o.code === "all_endpoints_in_recovery" ||
+    o.code === "supplier_quote_unavailable";
+  if (!relevant) return undefined;
+  const out: RoutingSkippedCandidate[] = [];
+  const seenExact = new Set<string>();
+  const seenSpecific = new Set<string>();
+  const push = (endpointId: string, rawReason: string, generic: boolean) => {
+    if (out.length >= MAX_ZERO_ATTEMPT_SKIPS) return;
+    if (endpointId.length === 0 || endpointId.length > 256 || rawReason.length === 0 || rawReason.length > 128) return;
+    const reason = routingSkipReasonOf(rawReason);
+    if (reason === null) return;
+    const pairKey = `${endpointId}\0${reason}`;
+    // If a specific shard refusal (e.g. `busy`, `resting`, `breaker_open`) was already recorded for this
+    // (endpoint, reason), do not append a redundant generic skip label (`capacity`, `circuit`).
+    if (generic && (rawReason === "capacity" || rawReason === "circuit") && seenSpecific.has(pairKey)) return;
+    const exactKey = `${pairKey}\0${rawReason}`;
+    if (seenExact.has(exactKey)) return;
+    seenExact.add(exactKey);
+    if (!generic) seenSpecific.add(pairKey);
+    out.push({ endpoint_id: endpointId, reason, detail: rawReason });
+  };
+  // Shard refusals first: they carry exact labels (`busy`, `unanswered`, `resting`, `breaker_open`, `relay_decline_rest`)
+  // including `leftOut` routes that `skippedRoutes` does not record.
+  for (const r of o.refusals) push(r.endpointId, r.reason, false);
+  for (const s of o.skipped) push(s.endpointId, s.reason, true);
+  return out.length > 0 ? out : undefined;
+}
+
 export function recordOfFacts(
   facts: RoutingFacts | null,
   levels: readonly PreferenceLevelFacts[],
@@ -867,8 +964,20 @@ export function recordOfFacts(
   evidence: RoutingEvidence | null,
   headReason: string | null,
   confidential = false,
+  skipped?: readonly RoutingSkippedCandidate[],
+  dispatchSkip?: RoutingDispatchSkip | null,
 ): RequestRoutingRecord | null {
   if (facts === null) return null;
   const live = facts.refused?.kind === "preference" ? {} : { evidence, headReason: headReasonOf(headReason) };
-  return routingRecordOrNull({ ...facts, preference: levels, orderInForce, ...live }, confidential);
+  return routingRecordOrNull(
+    {
+      ...facts,
+      preference: levels,
+      orderInForce,
+      ...live,
+      ...(skipped !== undefined && skipped.length > 0 ? { skipped } : {}),
+      ...(dispatchSkip !== undefined && dispatchSkip !== null ? { dispatchSkip } : {}),
+    },
+    confidential,
+  );
 }

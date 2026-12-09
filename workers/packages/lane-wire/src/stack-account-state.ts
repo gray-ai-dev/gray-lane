@@ -20,10 +20,10 @@ import type { StackReport, StackReportAccount, StackReportCooling } from "./stac
  *    reset is ahead; `until_ms` the latest of their ends.
  * 6. `cooling`: an enforced cool; `until_ms` the latest end of the account-wide ones (or of one model's).
  * 7. `proxy_failing`: ≥ 5 `proxy` attempts and none `ok` in 15 min.
- * 8. `credential_expiring`: the sealed credential's renewal is overdue (`renewalOverdue`: under a quarter of its sealed
- *    length left, at most 24 h ahead, or ended) and no `ok` agent login covers it; for an account the relay renews in
- *    the VM (by the report's `login`, or on a later boot by the console's memory of it), only once its token ended
- *    (`credentialEndingMs`).
+ * 8. `credential_expiring`: the sealed credential is expiring within `CREDENTIAL_EXPIRING_LEAD_MS` (2 h) or expired
+ *    (`credentialStateOf` / `credentialEndingMs`), whoever renews it; for an account with an in-VM renewal in flight
+ *    (`renewalInFlight`), `RENEWED_IN_VM_GRACE_MS` (15 min) only delays calling it `credential_expired` while it still
+ *    shows `credential_expiring`.
  * 9. `failing`: ≥ 20 attempts in 1 h, at least half of them failures (FAILURE_CLASSES).
  * 10. `serving`.
  *
@@ -51,8 +51,8 @@ export const FAILING_WINDOW_MS = 60 * 60_000;
  */
 export const EXPIRING_WITHIN_MS = 24 * 60 * 60_000;
 export const RENEWAL_OVERDUE_SHARE = 0.25;
-/** A credential version at or above this is the seal's time in milliseconds (the panel's `isClockVersion`), not a counter. */
-const CLOCK_VERSION_MIN = 1_000_000_000_000;
+/** Lead time ahead of `expires_at` at which any sealed credential reads `expiring`, whoever renews it (2 hours). */
+export const CREDENTIAL_EXPIRING_LEAD_MS = 2 * 60 * 60_000;
 
 /**
  * Whether what ends at `endsMs` is past its renewal at `nowMs`: under `RENEWAL_OVERDUE_SHARE` of its length left (or
@@ -64,12 +64,9 @@ export function renewalOverdue(endsMs: number, givenMs: number | null, nowMs: nu
   return endsMs - nowMs < margin;
 }
 
-/** When a sealed credential was sealed, from its version when that is a clock; null for a counter. */
-const sealedAtMs = (version: number): number | null => (version >= CLOCK_VERSION_MIN ? version : null);
-
 /**
- * How long past its end the token of an account the relay renews in the VM may be before the account is shown as
- * expired: the relay's software refreshes ahead of the end, and the report naming the new token comes a moment later.
+ * How long past its end an in-VM renewed account's token may stay `expiring` (rather than `expired`) while a renewal
+ * is in flight: the relay's software refreshes ahead of the end, and the report naming the new token comes a moment later.
  */
 export const RENEWED_IN_VM_GRACE_MS = 15 * 60_000;
 /**
@@ -102,22 +99,73 @@ export function renewedInVmNow(report: Pick<StackReportAccount, "sealed" | "logi
 }
 
 /**
- * When an account's sealed credential ends, if the panel shows it as ending now (`credential_expiring`), else null.
- * `renewalOverdue` for a credential the source renews. For one the relay renews in the VM (`renewedInVmNow`), only once
- * it ended `RENEWED_IN_VM_GRACE_MS` ago: egress keeps each refreshed token with the first seal's version, so the length
- * `renewalOverdue` measures from the seal grows with every refresh, a quarter of it outlasts a whole token, and such an
- * account read "expiring" most of the time, with an "Accounts that need attention" alert every few hours (observed in
- * kit 1.9.0). A refresh moves the token's end later, so the account reads as ended only when its token ended and no report
- * since named a later one. `rememberedVersion` keeps the rule on a new boot whose report has no `login` yet (preventing
- * an account from reading "ends soon" after a release move until its next refresh hours later). Routing reads
- * none of this: the state is the panel's, the alerts' and the setup status's.
+ * Whether an in-VM credential renewal may still be in flight for `report`: the relay renews the account in the VM
+ * (`renewedInVmNow`) and the report's `login` health does not show a failed refresh (`failures > 0` or
+ * `last.outcome === "failed"`). Egress flips `login.state` to `"needed"` purely from the clock 5 minutes before
+ * `expires_at` (`deploy/tee/egress/stack_login.go` `loginNeeded`), so `"needed"` with zero failures does not indicate
+ * a failed renewal.
+ */
+export function renewalInFlight(report: Pick<StackReportAccount, "sealed" | "login">, rememberedVersion: number | null = null): boolean {
+  if (!renewedInVmNow(report, rememberedVersion)) return false;
+  const login = report.login;
+  if (login === null || login === undefined) return true;
+  if (login.failures > 0 || login.last?.outcome === "failed") return false;
+  return true;
+}
+
+/**
+ * Canonical sealed-credential expiry state of one account (Root Fix 1D): read by every panel (`accountStateOf`,
+ * `credentialIssues`) and by the owner-only credential expiry watch (`credential-expiry-watch.ts`).
+ *
+ * - `none`: no report, no sealed credential, or non-finite/negative `expires_at_s`.
+ * - `non_expiring`: sealed credential with `expires_at_s === null` (API key).
+ * - `fresh`: `expires_at_ms > nowMs + CREDENTIAL_EXPIRING_LEAD_MS` (more than 2 hours left).
+ * - `expiring`: within `CREDENTIAL_EXPIRING_LEAD_MS` (2 hours) of expiry (`in_grace: false`), whoever renews; OR past
+ *   `expires_at` within `RENEWED_IN_VM_GRACE_MS` (15 min) while an in-VM renewal is in flight (`in_grace: true`,
+ *   `remaining_ms: 0`). The grace only delays calling it `expired` — it never hides `expiring`.
+ * - `expired`: `expires_at_ms <= nowMs` and either no in-VM renewal is in flight or `RENEWED_IN_VM_GRACE_MS` has elapsed.
+ */
+export type CredentialState =
+  | { readonly status: "none" }
+  | { readonly status: "non_expiring" }
+  | { readonly status: "fresh"; readonly expires_at_ms: number; readonly remaining_ms: number }
+  | { readonly status: "expiring"; readonly expires_at_ms: number; readonly remaining_ms: number; readonly in_grace: boolean }
+  | { readonly status: "expired"; readonly expires_at_ms: number };
+
+/** Single pure owner of an account's sealed-credential expiry state (`CredentialState`). */
+export function credentialStateOf(
+  report: Pick<StackReportAccount, "sealed" | "login"> | null,
+  nowMs: number,
+  rememberedVersion: number | null = null,
+): CredentialState {
+  const sealed = report?.sealed ?? null;
+  if (report === null || sealed === null) return { status: "none" };
+  if (sealed.expires_at_s === null) return { status: "non_expiring" };
+  if (typeof sealed.expires_at_s !== "number" || !Number.isFinite(sealed.expires_at_s) || sealed.expires_at_s < 0) {
+    return { status: "none" };
+  }
+  const endsMs = sealed.expires_at_s * 1000;
+  if (endsMs <= nowMs) {
+    if (renewalInFlight(report, rememberedVersion) && nowMs < endsMs + RENEWED_IN_VM_GRACE_MS) {
+      return { status: "expiring", expires_at_ms: endsMs, remaining_ms: 0, in_grace: true };
+    }
+    return { status: "expired", expires_at_ms: endsMs };
+  }
+  const remainingMs = endsMs - nowMs;
+  if (remainingMs <= CREDENTIAL_EXPIRING_LEAD_MS) {
+    return { status: "expiring", expires_at_ms: endsMs, remaining_ms: remainingMs, in_grace: false };
+  }
+  return { status: "fresh", expires_at_ms: endsMs, remaining_ms: remainingMs };
+}
+
+/**
+ * When an account's sealed credential ends if `credentialStateOf` reads `expiring` or `expired`, else null.
+ * Shows 2 hours ahead of `expires_at` (`CREDENTIAL_EXPIRING_LEAD_MS`) whoever renews; `RENEWED_IN_VM_GRACE_MS` only
+ * delays `expired` while an in-VM renewal is in flight (`credentialStateOf`).
  */
 export function credentialEndingMs(report: Pick<StackReportAccount, "sealed" | "login">, nowMs: number, rememberedVersion: number | null = null): number | null {
-  const sealed = report.sealed;
-  if (sealed === null || sealed.expires_at_s === null) return null;
-  const endsMs = sealed.expires_at_s * 1000;
-  if (renewedInVmNow(report, rememberedVersion)) return endsMs + RENEWED_IN_VM_GRACE_MS <= nowMs ? endsMs : null;
-  return renewalOverdue(endsMs, sealedAtMs(sealed.version), nowMs) ? endsMs : null;
+  const state = credentialStateOf(report, nowMs, rememberedVersion);
+  return state.status === "expiring" || state.status === "expired" ? state.expires_at_ms : null;
 }
 
 /**
@@ -235,8 +283,9 @@ export function accountStateOf(input: StateInput): AccountState {
   const quarter = input.attempts.quarter;
   if ((quarter.get("proxy") ?? 0) >= PROXY_FAILING_MIN && (quarter.get("ok") ?? 0) === 0) return of("proxy_failing", "proxy_failing");
 
-  const expires = credentialEndingMs(report, nowMs, input.renewedInVmVersion ?? null);
-  if (expires !== null) return of("credential_expiring", expires <= nowMs ? "credential_expired" : "credential_expiring", expires);
+  const cred = credentialStateOf(report, nowMs, input.renewedInVmVersion ?? null);
+  if (cred.status === "expiring") return of("credential_expiring", "credential_expiring", cred.expires_at_ms);
+  if (cred.status === "expired") return of("credential_expiring", "credential_expired", cred.expires_at_ms);
 
   const hour = input.attempts.hour;
   const failures = sum(hour, FAILURE_CLASSES);

@@ -82,6 +82,7 @@ func run(cfg config, stdout, stderr io.Writer) error {
 				return fmt.Errorf("sign-in bundle: %w", err)
 			}
 			srv.signIn.ca = ca
+			srv.signIn.loadRecords(cfg.signInKeyDir)
 			// The learned handshake shapes live beside the CA, for this boot (mirror_profiles.go).
 			srv.profiles = newHelloProfilesWithin(cfg.signInKeyDir, cfg.stackMaxBytes)
 		}

@@ -61,6 +61,9 @@ export async function attemptMain(run: CountRunCore, input: {
   const { route, model, value, deadline, repeatedConnect } = input;
   const master = await run.deps.master();
   const credential = master === null ? null : await openCredential(master, route.record.endpointId, route.record.credential);
+  if (run.presence.gone) {
+    return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
+  }
   if (credential === null) {
     skipRoute(run, route, "route_inactive");
     return { kind: "pass" };
@@ -86,6 +89,9 @@ export async function attemptMain(run: CountRunCore, input: {
   if (run.toolIds !== null) {
     run.toolIds.startAttempt();
     const issuer = await issuerOf(run, route.record, credential);
+    if (run.presence.gone) {
+      return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
+    }
     const change = run.toolIds.forAttempt(issuer, run.protocol);
     if (change.value !== null) {
       change.value(countedValue(run.protocol, cloned));
@@ -133,6 +139,9 @@ export async function attemptLaneEndpoint(run: CountRunCore, input: {
   const lane = run.lane!;
   const { route, model, value, received, statedProvider, deadline, repeatedConnect } = input;
   const credential = await laneEndpointKey(run, route.record, deadline);
+  if (run.presence.gone) {
+    return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
+  }
   if (credential === null) {
     skipRoute(run, route, "route_inactive");
     return { kind: "pass" };
@@ -267,7 +276,7 @@ export async function attemptLaneRelay(run: CountRunCore, input: {
         deadlineMs: deadline,
       });
       if (!granted.ok) {
-        if (granted.aborted) return { kind: "unavailable" };
+        if (granted.aborted) return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
         return { kind: "stop", stage: "routes", error: lanePolicyCapacityError(granted.scope, granted.retryAfterSeconds) };
       }
       release = granted.release;
@@ -301,8 +310,12 @@ export async function attemptLaneRelay(run: CountRunCore, input: {
     run.laneReceiptId ??= newLaneReceiptId();
     return { kind: "stop", stage: "routes", error: lanePolicyRefused() };
   }
+  if (run.presence.gone) {
+    return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
+  }
   if (run.deps.clock() >= deadline) {
-    return { kind: "unavailable" };
+    skipRoute(run, route, "deadline_exceeded");
+    return { kind: "pass" };
   }
 
   // 2. Scheduler pick (inputTokens: 0n, stream: false).
@@ -320,14 +333,27 @@ export async function attemptLaneRelay(run: CountRunCore, input: {
         previous: run.lanePrevious.get(relayId) ?? [],
         ...(affinity === undefined ? {} : { affinity }),
       });
+      if (run.presence.gone) break;
       if (picked.kind !== "retry_after" || tries === 1) break;
       const waitMs = Math.min(Number(picked.retry_after_ms), 250);
       await sleepMs(run, waitMs);
+      if (run.presence.gone) break;
     }
   } catch (error) {
     flushLaneReports(run, relayId);
+    if (run.presence.gone) {
+      return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
+    }
     skipRoute(run, route, `lane_account_unavailable:${laneFailureCode(error)}`);
     return { kind: "pass" };
+  }
+  if (run.presence.gone) {
+    if (picked !== null && picked.kind === "account") {
+      reportLaneNotSent(run, relayId, picked.account_id, picked.request_ref);
+    } else {
+      flushLaneReports(run, relayId);
+    }
+    return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
   }
   if (picked === null || picked.kind !== "account") {
     flushLaneReports(run, relayId);

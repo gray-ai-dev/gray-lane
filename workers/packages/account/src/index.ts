@@ -26,6 +26,7 @@ export * from "./validate.ts";
 // load them. Their types stay here.
 export { FREE_DISCONNECT_CLASSES } from "./free-disconnect-guard.ts";
 export type * from "./free-disconnect-guard.ts";
+export type * from "./in-doubt.ts";
 export type * from "./periods.ts";
 export type * from "./pools.ts";
 export type * from "./projection.ts";

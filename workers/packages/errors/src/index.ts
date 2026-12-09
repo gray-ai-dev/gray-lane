@@ -16,6 +16,7 @@ export * from "./api-error.ts";
 export * from "./catalog.ts";
 export * from "./category.ts";
 export * from "./classify.ts";
+export * from "./disconnect-codes.ts";
 export * from "./dispatch.ts";
 export * from "./exhausted.ts";
 export * from "./money.ts";

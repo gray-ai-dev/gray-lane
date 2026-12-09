@@ -10,11 +10,14 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -84,6 +87,11 @@ const (
 	signInRuleForm             = "form"
 	signInOutcomeTemplate      = "template"
 	signInOutcomePersistFailed = "persist_failed"
+
+	// signInRecordsFile persists non-password sign-in/refresh pacing (counts, closed outcome codes, timestamps — never
+	// secrets) on egress's own memory volume (-sign-in-key-dir) so an egress process restart preserves failures/last.
+	signInRecordsFile = "sign-in-records.json"
+	signInRecordsMax  = stackOpsAccountsMax
 )
 
 func signInRefusalStatus(code string) (int, bool) {
@@ -150,6 +158,9 @@ type signInState struct {
 	sessions map[string]*signInSession
 	// records are the proxied token exchanges of accounts without a sealed sign-in, for the panel (loginHealth).
 	records map[string]*signInRecord
+	// recordsFile keeps records across an egress process restart (empty keeps them in memory only).
+	recordsFile string
+	logger      *log.Logger
 
 	tunnels      atomic.Int32
 	callbackHost string
@@ -1083,6 +1094,189 @@ func (c *signInCall) observer(method, host, decodedPath string) upstreamObserver
 	return &deviceObserver{call: c, row: signInRows[c.vendor]}
 }
 
+type signInRecordsFileBody struct {
+	Records map[string]signInRecordFileEntry `json:"records"`
+}
+
+type signInRecordFileEntry struct {
+	Failures int                 `json:"failures"`
+	Last     *opsLoginPacingLast `json:"last"`
+	LastOKMS *int64              `json:"last_ok_ms"`
+}
+
+const signInRecordsFileMax = 4 << 20 // 4 MiB hard cap on sign-in-records.json startup read
+
+// loadRecords restores persisted sign-in/refresh pacing records from dir (egress's -sign-in-key-dir volume) on startup.
+// Missing, oversized, or unreadable files leave records empty rather than crash-looping.
+func (st *signInState) loadRecords(dir string) {
+	if dir == "" {
+		return
+	}
+	file := filepath.Join(dir, signInRecordsFile)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.recordsFile = file
+	f, err := os.Open(file)
+	if err != nil {
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(f, signInRecordsFileMax+1))
+	_ = f.Close()
+	if err != nil || len(data) > signInRecordsFileMax {
+		return
+	}
+	var wire struct {
+		Records map[string]*wireLoginPacing `json:"records"`
+	}
+	if checkStrictJSON(data) != nil || !decodeControl(data, &wire) || wire.Records == nil {
+		return
+	}
+	loaded := map[string]*signInRecord{}
+	for id, entry := range wire.Records {
+		if len(loaded) >= signInRecordsMax || !validStackID(id) || entry == nil {
+			continue
+		}
+		pacing, ok := parseLoginPacing(entry)
+		if !ok {
+			continue
+		}
+		loaded[id] = &signInRecord{failures: pacing.failures, last: pacing.last, lastOK: pacing.lastOK}
+	}
+	st.records = loaded
+}
+
+func recordActivityTime(last *loginOutcome, lastOK time.Time) time.Time {
+	var t time.Time
+	if last != nil {
+		t = last.at
+	}
+	if lastOK.After(t) {
+		t = lastOK
+	}
+	return t
+}
+
+// evictOldestRecordLocked removes the record with the oldest activity timestamp (tie-broken by account id).
+// Caller holds st.mu.
+func (st *signInState) evictOldestRecordLocked() {
+	var oldestID string
+	var oldestAt time.Time
+	first := true
+	for id, rec := range st.records {
+		var at time.Time
+		if rec != nil {
+			at = recordActivityTime(rec.last, rec.lastOK)
+		}
+		if first || at.Before(oldestAt) || (at.Equal(oldestAt) && id < oldestID) {
+			oldestID, oldestAt, first = id, at, false
+		}
+	}
+	if !first {
+		delete(st.records, oldestID)
+	}
+}
+
+// pruneRecordsMem drops records for accounts removed from a non-empty pushed account set so deleted account IDs do not
+// accumulate or resurrect stale counts if re-created later. Caller may hold stackOps.mu; disk write happens after unlock.
+func (st *signInState) pruneRecordsMem(present map[string]*opsAccount) bool {
+	if len(present) == 0 {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	pruned := false
+	for id := range st.records {
+		if _, exists := present[id]; !exists {
+			delete(st.records, id)
+			pruned = true
+		}
+	}
+	return pruned
+}
+
+// saveRecordsLocked writes st.records atomically to st.recordsFile (metadata only: counts, closed codes, timestamps).
+// Caller holds st.mu.
+func (st *signInState) saveRecordsLocked() {
+	if st.recordsFile == "" {
+		return
+	}
+	entries := make(map[string]signInRecordFileEntry, len(st.records))
+	for id, record := range st.records {
+		if record == nil {
+			continue
+		}
+		entry := signInRecordFileEntry{Failures: record.failures}
+		if record.last != nil {
+			entry.Last = &opsLoginPacingLast{Outcome: record.last.outcome, AtMS: record.last.at.UnixMilli()}
+			if record.last.code != "" {
+				code := record.last.code
+				entry.Last.Code = &code
+			}
+		}
+		if !record.lastOK.IsZero() {
+			ms := record.lastOK.UnixMilli()
+			entry.LastOKMS = &ms
+		}
+		entries[id] = entry
+	}
+	data, err := json.Marshal(signInRecordsFileBody{Records: entries})
+	if err != nil {
+		return
+	}
+	if err := writeFileAtomic(st.recordsFile, data, 0o600); err != nil && st.logger != nil {
+		st.logger.Printf("egress: sign-in records write failed: %v", err)
+	}
+}
+
+func (st *signInState) saveRecords() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.saveRecordsLocked()
+}
+
+// recordFailure increments accountID's failure count and records the closed refusal code in st.records and on disk.
+func (st *signInState) recordFailure(accountID, code string, now time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	record := st.records[accountID]
+	if record == nil {
+		if len(st.records) >= signInRecordsMax {
+			st.evictOldestRecordLocked()
+		}
+		record = &signInRecord{}
+		st.records[accountID] = record
+	}
+	if record.failures < loginPacingFailuresMax {
+		record.failures++
+	}
+	record.last = &loginOutcome{outcome: "failed", code: code, at: now}
+	st.saveRecordsLocked()
+}
+
+// adoptPushedPacingMem takes the vault's pacing for a non-password subscription account when egress holds no record
+// for that account OR the vault's pacing is strictly newer than the local record (for example when a local
+// sign-in-records.json is stale relative to a failover/rollback vault write). Caller may hold stackOps.mu; disk write
+// is performed separately via saveRecords after releasing stackOps.mu.
+func (st *signInState) adoptPushedPacingMem(accountID string, pacing *loginPacing) bool {
+	if pacing == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if existing := st.records[accountID]; existing != nil {
+		if !recordActivityTime(pacing.last, pacing.lastOK).After(recordActivityTime(existing.last, existing.lastOK)) {
+			return false
+		}
+		st.records[accountID] = &signInRecord{failures: pacing.failures, last: pacing.last, lastOK: pacing.lastOK}
+		return true
+	}
+	if len(st.records) >= signInRecordsMax {
+		st.evictOldestRecordLocked()
+	}
+	st.records[accountID] = &signInRecord{failures: pacing.failures, last: pacing.last, lastOK: pacing.lastOK}
+	return true
+}
+
 // exchanged is a token exchange's outcome; the session's when it was the session's code exchange.
 func (c *signInCall) exchanged(ok bool, outcome string) {
 	if c == nil {
@@ -1095,14 +1289,22 @@ func (c *signInCall) exchanged(ok bool, outcome string) {
 	if !c.password {
 		record := st.records[c.account]
 		if record == nil {
+			if len(st.records) >= signInRecordsMax {
+				st.evictOldestRecordLocked()
+			}
 			record = &signInRecord{}
 			st.records[c.account] = record
 		}
-		if ok {
-			record.failures, record.last, record.lastOK = 0, &loginOutcome{outcome: "ok", at: now}, now
-		} else {
-			record.failures++
-			record.last = &loginOutcome{outcome: "failed", code: outcome, at: now}
+		if record != nil {
+			if ok {
+				record.failures, record.last, record.lastOK = 0, &loginOutcome{outcome: "ok", at: now}, now
+			} else {
+				if record.failures < loginPacingFailuresMax {
+					record.failures++
+				}
+				record.last = &loginOutcome{outcome: "failed", code: outcome, at: now}
+			}
+			st.saveRecordsLocked()
 		}
 	}
 	if !c.exchange {
@@ -1351,7 +1553,7 @@ func (o *stackOps) signInHealthLocked(account *opsAccount, now time.Time) *opsLo
 	if record == nil && account.fields["access_token"] != "" {
 		return nil
 	}
-	view := &opsLoginHealth{By: "relay", State: o.loginState(account, now)}
+	view := &opsLoginHealth{By: "relay", State: o.loginState(account, now), HasRefreshToken: hasRefreshToken(account)}
 	if st.openLocked(account.id, now) != nil {
 		view.State = loginStateRequested
 	}

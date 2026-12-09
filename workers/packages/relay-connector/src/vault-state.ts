@@ -43,14 +43,34 @@ const refreshedSchema = z
   .strict();
 
 /** P2e-2 (13.5): a sign-in's pacing; the codes are egress's closed sign-in codes (`@gray/lane-wire` STACK_LOGIN_CODES). */
-const LOGIN_CODES = ["vendor_rejected", "invalid_answer", "proxy_failed", "connect_failed", "timeout", "egress_error"] as const;
+export const VAULT_LOGIN_CODES = [
+  "vendor_rejected",
+  "invalid_answer",
+  "proxy_failed",
+  "connect_failed",
+  "timeout",
+  "egress_error",
+  "stack_hello_refused",
+  "login_held",
+  "login_rate_limited",
+  "login_host_refused",
+  "login_path_refused",
+  "login_header_refused",
+  "login_busy",
+  "login_body_refused",
+  "login_grant_refused",
+  "login_refresh_stale",
+  "login_no_session",
+  "login_persist_pending",
+] as const;
 const loginSchema = z
   .object({
     account_id: z.string().regex(RESOURCE_ID),
-    username: z.string().min(1).max(254),
+    // Empty string for non-password subscription accounts whose refresh/sign-in pacing is tracked by account_id.
+    username: z.string().max(254),
     failures: u64,
     last: z
-      .object({ outcome: z.enum(["ok", "failed"]), code: z.enum(LOGIN_CODES).nullable(), at_ms: u64.min(1n) })
+      .object({ outcome: z.enum(["ok", "failed"]), code: z.enum(VAULT_LOGIN_CODES).nullable(), at_ms: u64.min(1n) })
       .strict()
       .refine((l) => (l.outcome === "ok") === (l.code === null), { message: "an ok exchange has no code, a failed one names one" })
       .nullable(),

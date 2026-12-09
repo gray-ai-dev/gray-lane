@@ -41,12 +41,14 @@ export function entryPeers(run: CountRunCore): NonNullable<LaneDeps["peers"]> | 
 }
 
 /**
- * Whether this lane counts on `route` (inference's `laneRoutes`): a stack route only on an entry with a usable peer of
- * its relay, and every other route. A relay's stack VM never gets here: it refuses every customer key first
- * (`lane_entry_required`).
+ * Whether this lane counts on `route`: on a confidential lane, non-relay routes only when `laneEndpointRoute` can
+ * execute them (`endpointFetch` and `endpointCredentials` configured), stack routes only on an entry with a usable
+ * peer of their relay, and direct `lane_relay` routes. A relay's stack VM never gets here: it refuses every
+ * customer key first (`lane_entry_required`).
  */
 export function laneRoutes(run: CountRunCore, route: RouteRecord): boolean {
   if (run.lane === null) return true;
+  if (route.auth !== "lane_relay") return laneEndpointRoute(run, route);
   if (!stackRoute(run, route)) return true;
   const peers = entryPeers(run);
   const lane = route.lane;

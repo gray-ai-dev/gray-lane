@@ -33,6 +33,7 @@ import {
 import { SERVICE_REGIONS } from "@gray/snapshot";
 import { z } from "zod";
 import { BridgeWireError } from "./error.ts";
+import { ENDPOINT_REFUSAL_REASONS } from "./endpoint.ts";
 import { MAX_SAFE_INTEGER, asBigint, asNumber, intSchema, uintSchema } from "./ints.ts";
 import { ROUTE_ATTEMPT_CODES, canonicalRouteAttemptCode } from "./not-dialed.ts";
 import { RANKING_EPOCH_PATTERN } from "./snapshot.ts";
@@ -258,6 +259,33 @@ const ROUTING_SESSION_STATES = ["new", "kept", "changed", "off"] as const;
 const ROUTING_REDRAWS = ["failed", "circuit", "rest", "blocked", "price", "preference", "constraint", "gone"] as const;
 const ROUTING_LEVELS = ["request", "key", "workspace"] as const;
 const SUPPLIER_REF = /^[0-9a-f]{64}$/;
+/** Closed post-choice dispatch skip steps (`@gray/routing` `ROUTING_DISPATCH_SKIP_STEPS`). */
+export const LANE_ROUTING_DISPATCH_SKIP_STEPS = ["permit", "policy", "stack_plan", "lane_pick", "bound", "body_limit", "other"] as const;
+/** Closed permit refusal reasons (`ENDPOINT_REFUSAL_REASONS` + `"unanswered"`). */
+export const LANE_ROUTING_DISPATCH_PERMIT_REASONS = [...ENDPOINT_REFUSAL_REASONS, "unanswered"] as const;
+/** Closed token pattern for `dispatch_skip.reason` (1..128 chars; parity-tested against `@gray/routing`). */
+export const LANE_DISPATCH_SKIP_REASON = /^[a-z][a-z0-9_]{0,63}(?::[a-z][a-z0-9_]{0,62})?$/;
+/** Opaque `<region>/<index>` shard label pattern for `dispatch_skip.shard` (3..39 chars; parity-tested against `@gray/routing`). */
+export const LANE_DISPATCH_SHARD = /^[A-Za-z0-9._:-]{1,32}\/(?:0|[1-9][0-9]{0,5})$/;
+
+const laneDispatchSkipSchema = z
+  .object({
+    step: z.enum(LANE_ROUTING_DISPATCH_SKIP_STEPS),
+    reason: z
+      .string()
+      .min(1)
+      .max(128)
+      .regex(LANE_DISPATCH_SKIP_REASON)
+      .refine((v) => v !== "client_not_accepted", "client_not_accepted is redacted from lane records"),
+    permit_reason: z.enum(LANE_ROUTING_DISPATCH_PERMIT_REASONS).optional(),
+    borrowing: z.boolean().optional(),
+    shard: z.string().min(3).max(39).regex(LANE_DISPATCH_SHARD).optional(),
+  })
+  .strict()
+  .refine(
+    (s) => s.step === "permit" || (s.permit_reason === undefined && s.borrowing === undefined && s.shard === undefined),
+    "permit_reason, borrowing, and shard require step === permit",
+  );
 
 /**
  * A requirement's exclusion, each of its own kind: the percentile on `max_ttft_ms` alone, every value finite and within
@@ -336,10 +364,13 @@ const laneRoutingSchema = z
     // relaxed: one fixed word, nothing of a route. Optional: a record whose checks were made as they are has none, and an
     // entry before it sends none.
     checks: z.enum(ROUTING_CHECKS).optional(),
+    // Terminal post-choice dispatch skip on a 0-attempt refusal (`refusal === null`): closed step and reason token,
+    // plus closed permit metadata when `step === "permit"`. Optional: absent on normal served requests and pre-upgrade entries.
+    dispatch_skip: laneDispatchSkipSchema.optional(),
   })
   .strict()
   // A refused request chose no route, kept no session, put no route first and drew from none.
-  .refine((r) => r.refusal === null || (r.chosen === null && r.session === null && r.head_reason === null && r.in_draw === 0n), {
+  .refine((r) => r.refusal === null || (r.chosen === null && r.session === null && r.head_reason === null && r.in_draw === 0n && r.dispatch_skip === undefined), {
     message: "a refused request chose no route, kept no session, put no route first and drew from none",
   });
 type LaneRoutingDto = z.infer<typeof laneRoutingSchema>;
@@ -355,6 +386,18 @@ function exclusionDtoOf(e: Record<string, unknown> | null): unknown {
   if (e.name === "max_price") return { name: e.name, rate: e.rate, value: wireInt(e.value), limit: wireInt(e.limit), source: e.source };
   if (e.name === "only" || e.name === "ignore") return { name: e.name, source: e.source };
   return { name: e.name, ...(e.percentile === undefined ? {} : { percentile: e.percentile }), value: e.value, limit: e.limit, source: e.source };
+}
+
+function dispatchSkipDtoOf(raw: unknown): unknown {
+  const s = membersOf(raw);
+  if (s === null) return raw;
+  return {
+    step: s.step,
+    reason: s.reason,
+    ...(s.permit_reason === undefined ? {} : { permit_reason: s.permit_reason }),
+    ...(s.borrowing === undefined ? {} : { borrowing: s.borrowing }),
+    ...(s.shard === undefined ? {} : { shard: s.shard }),
+  };
 }
 
 /**
@@ -405,6 +448,7 @@ function routingDtoOf(routing: object): LaneRoutingDto | null {
     omitted: wireInt(r.omitted),
     refusal: refusal === null ? (r.refusal ?? null) : { exclusion: exclusionDtoOf(membersOf(refusal.exclusion)) },
     ...(r.checks === undefined ? {} : { checks: r.checks }),
+    ...(r.dispatch_skip === undefined ? {} : { dispatch_skip: dispatchSkipDtoOf(r.dispatch_skip) }),
   };
   const parsed = laneRoutingSchema.safeParse(projected);
   if (parsed.success) return parsed.data;

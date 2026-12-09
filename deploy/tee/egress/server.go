@@ -138,6 +138,7 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 		roots:                 roots,
 		dial:                  dial,
 	}
+	srv.signIn.logger = logger
 	// Relay calls made in a vendor tunnel repeat the tunnel's ClientHello (mirror_dial.go).
 	srv.relayClient.Transport.(*modeRoundTripper).mirror = mirror
 	srv.bodyBudget.max.Store(cfg.inflightBodyBudget())

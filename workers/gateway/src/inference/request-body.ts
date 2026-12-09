@@ -6,6 +6,7 @@ import { ApiError } from "@gray/errors";
 import type { Json } from "@gray/json";
 import { type CanonicalRequest, type Protocol, PromptUnits } from "@gray/protocol";
 import { type Body, spoolReadBack } from "../body.ts";
+import { bodyHashOf } from "../lane/hooks.ts";
 import type { ContentBucket } from "../outbound.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { spoolPlaintext } from "../spool.ts";
@@ -23,7 +24,14 @@ export interface RequestBodyRun extends RunCore {}
 export function releaseRequestBody(run: RequestBodyRun): void {
   run.facts.content?.releaseRequest();
   run.facts.requestBody = null;
+  if (run.laneRelays.laneReceived !== null) {
+    run.laneRelays.laneReceivedHash ??= bodyHashOf(run.laneRelays.laneReceived);
+    run.laneRelays.laneReceived = null;
+  }
+  run.laneRelays.laneForwarded.clear();
+  run.stackPeer.peerHops.clear();
   run.retained.set("request_body", 0);
+  run.answerShare.releaseJsonBody();
 }
 
 /**

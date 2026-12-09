@@ -318,7 +318,12 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   // A stated length (tiers A and B): start with a modest buffer (at most 64 KiB) and grow as bytes arrive so an
   // unauthenticated request naming a 64 MiB Content-Length cannot pre-allocate 64 MiB before sending a byte.
   const INITIAL_DECLARED_BUFFER = 65_536;
-  let buffer: Uint8Array | null = !encoded && declared !== null && declared <= limits.rawMax ? new Uint8Array(limits.whole === true ? declared : Math.min(declared, INITIAL_DECLARED_BUFFER)) : null;
+  const initialBufferSize = !encoded && declared !== null && declared <= limits.rawMax ? (limits.whole === true ? declared : Math.min(declared, INITIAL_DECLARED_BUFFER)) : null;
+  if (initialBufferSize !== null && initialBufferSize > 0 && limits.reserve !== undefined && !limits.reserve(initialBufferSize)) {
+    await reader.cancel().catch(() => {});
+    return { ok: false, error: new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory") };
+  }
+  let buffer: Uint8Array | null = initialBufferSize !== null ? new Uint8Array(initialBufferSize) : null;
   let spooled: Spool | null = null;
   if (!encoded && declared !== null && declared > limits.rawMax) {
     try {

@@ -818,8 +818,37 @@ const SNAPSHOT_ANSWER_BOUNDS: SnapshotAnswerBounds = { snapshotBytes: SNAPSHOT_R
 /** A snapshot answer's bytes as the bridge writes them, and whether the ranking was left out. */
 export interface SnapshotAnswerBytes {
   readonly bytes: Uint8Array;
+  /** Exact UTF-8 byte length of the serialized answer without its ranking members (bounded by `SNAPSHOT_RESPONSE_MAX_BYTES`). */
+  readonly snapshotBytes: number;
   /** What the ranking part came to when it was past its bound and `ranking` was left out (the bridge logs it); else null. */
   readonly rankingLeftOut: number | null;
+}
+
+/** Result of encoding a snapshot answer with exact UTF-8 byte measurement even when the base snapshot exceeds its bound. */
+export type EncodedSnapshotAnswer =
+  | ({ readonly ok: true } & SnapshotAnswerBytes)
+  | { readonly ok: false; readonly snapshotBytes: number; readonly boundBytes: number };
+
+/**
+ * Encodes one snapshot answer without throwing on `body_too_large` for the base snapshot, returning its exact UTF-8
+ * byte count in both branches so callers can log and alert without serializing twice.
+ */
+export function encodeSnapshotAnswerBytes(dto: SnapshotAnswerDto, bounds: SnapshotAnswerBounds = SNAPSHOT_ANSWER_BOUNDS): EncodedSnapshotAnswer {
+  const { ranking, ranking_failing_since: failingSince, ...rest } = dto;
+  const plain = ENCODER.encode(toJsonString(rest as unknown as Json));
+  if (plain.byteLength > bounds.snapshotBytes) {
+    return { ok: false, snapshotBytes: plain.byteLength, boundBytes: bounds.snapshotBytes };
+  }
+  if (ranking === undefined && failingSince === undefined) {
+    return { ok: true, bytes: plain, snapshotBytes: plain.byteLength, rankingLeftOut: null };
+  }
+  const whole = ENCODER.encode(toJsonString(dto as unknown as Json));
+  const part = whole.byteLength - plain.byteLength;
+  if (part <= bounds.rankingBytes) {
+    return { ok: true, bytes: whole, snapshotBytes: plain.byteLength, rankingLeftOut: null };
+  }
+  const { ranking: _left, ...without } = dto;
+  return { ok: true, bytes: ENCODER.encode(toJsonString(without as unknown as Json)), snapshotBytes: plain.byteLength, rankingLeftOut: part };
 }
 
 /**
@@ -830,15 +859,9 @@ export interface SnapshotAnswerBytes {
  * is the text of before r16.
  */
 export function snapshotAnswerBytes(dto: SnapshotAnswerDto, bounds: SnapshotAnswerBounds = SNAPSHOT_ANSWER_BOUNDS): SnapshotAnswerBytes {
-  const { ranking, ranking_failing_since: failingSince, ...rest } = dto;
-  const plain = ENCODER.encode(toJsonString(rest as unknown as Json));
-  if (plain.byteLength > bounds.snapshotBytes) throw new BridgeWireError("body_too_large", null, `the snapshot answer is over ${bounds.snapshotBytes} bytes`);
-  if (ranking === undefined && failingSince === undefined) return { bytes: plain, rankingLeftOut: null };
-  const whole = ENCODER.encode(toJsonString(dto as unknown as Json));
-  const part = whole.byteLength - plain.byteLength;
-  if (part <= bounds.rankingBytes) return { bytes: whole, rankingLeftOut: null };
-  const { ranking: _left, ...without } = dto;
-  return { bytes: ENCODER.encode(toJsonString(without as unknown as Json)), rankingLeftOut: part };
+  const encoded = encodeSnapshotAnswerBytes(dto, bounds);
+  if (!encoded.ok) throw new BridgeWireError("body_too_large", null, `the snapshot answer is over ${encoded.boundBytes} bytes`);
+  return { bytes: encoded.bytes, snapshotBytes: encoded.snapshotBytes, rankingLeftOut: encoded.rankingLeftOut };
 }
 
 /** The bytes of one snapshot answer within both bounds (`snapshotAnswerBytes`); a throw when either is passed. */

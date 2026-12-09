@@ -88,7 +88,7 @@ export class StackConfigClient extends BridgeClient {
   /** `stack.report` (S42): whether the console recorded it (false for a `seq` not newer than its latest of the boot). */
   async report(report: StackReport): Promise<boolean> {
     const call = bridgeCall("stack.report", stackTarget(report.relay_id));
-    return (await this.call("stack.report", call, stackReportDtoOf(report), { readUnrecognizedKeysOn400: true })).recorded;
+    return (await this.call("stack.report", call, stackReportDtoOf(report), { readUnrecognizedKeysOn400: true, readStackReportDowngradesOn400: true })).recorded;
   }
 
   /** `stack.tests` (S44): the results this VM ran (at most STACK_TESTS_MAX), and the tests still pending with the relay's profiles. */

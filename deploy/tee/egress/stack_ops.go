@@ -127,6 +127,9 @@ type opsAccount struct {
 	test    *opsTestResult
 	// login is a `password` account's sealed sign-in (stack_login.go); nil for every other account.
 	login *opsLogin
+	// pushedPacing is a non-password subscription account's vault pacing (stack_persist.go), adopted into
+	// signInState.records on put only when egress holds no record of its own.
+	pushedPacing *loginPacing
 	// rejected: the vendor refused the refresh token of the account's current credential (stack_login.go recordLogin);
 	// it needs a sign-in until a token replaces that credential.
 	rejected bool
@@ -593,6 +596,9 @@ type wireOpsAccount struct {
 	// Login is a `password` account's sealed sign-in (stack_login.go): its e-mail, password and TOTP secret. Such an
 	// account is pushed as an access-token account whose credential holds the token of its last sign-in, or none.
 	Login *wireOpsLogin `json:"login"`
+	// Pacing (optional): a non-password subscription account's sign-in/refresh pacing from the vault (password accounts
+	// carry pacing inside login.pacing).
+	Pacing *wireLoginPacing `json:"pacing"`
 }
 
 func (s *server) serveOpsControl(rec *responseRecorder, r *http.Request, entry *requestLog) {
@@ -674,7 +680,6 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 		pushed[account.id] = account
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	now := o.now()
 	if hasUntil && o.srv != nil && o.srv.stack != nil {
 		o.srv.stack.lease.setUntil(until)
@@ -683,11 +688,13 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 	o.hold = hold
 	if o.leaseEnded(now) {
 		o.accounts = map[string]*opsAccount{}
-		o.persistFirst = wire.PersistFirst != nil && *wire.PersistFirst
+		o.persistFirst = false
 		o.wakeLocked()
+		o.mu.Unlock()
 		return true
 	}
 	next := make(map[string]*opsAccount, len(pushed))
+	adoptedRecords := false
 	for id, account := range pushed {
 		held := o.accounts[id]
 		carried := false
@@ -706,6 +713,10 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 				account.fields["access_token"] = held.token.access
 				if held.token.refresh != "" {
 					account.fields["refresh_token"] = held.token.refresh
+				} else if held.token.login {
+					delete(account.fields, "refresh_token")
+				} else if held.fields["refresh_token"] != "" {
+					account.fields["refresh_token"] = held.fields["refresh_token"]
 				}
 				account.expiresAt = held.token.expiresAt
 				account.credentialVersion = held.credentialVersion
@@ -731,13 +742,27 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 		// Persist first: a sign-in's pacing from the VM's vault, only when egress holds none of its own (stack_persist.go).
 		if account.login != nil && !carried {
 			account.login.adoptPushedPacing()
+		} else if account.login == nil && account.pushedPacing != nil && o.srv != nil && o.srv.signIn != nil {
+			if o.srv.signIn.adoptPushedPacingMem(id, account.pushedPacing) {
+				adoptedRecords = true
+			}
+			account.pushedPacing = nil
 		}
 		o.scheduleLocked(account, now)
 		next[id] = account
 	}
 	o.accounts = next
 	o.persistFirst = wire.PersistFirst != nil && *wire.PersistFirst
+	if len(next) > 0 && o.srv != nil && o.srv.signIn != nil {
+		if o.srv.signIn.pruneRecordsMem(next) {
+			adoptedRecords = true
+		}
+	}
 	o.wakeLocked()
+	o.mu.Unlock()
+	if adoptedRecords && o.srv != nil && o.srv.signIn != nil {
+		o.srv.signIn.saveRecords()
+	}
 	return true
 }
 
@@ -764,6 +789,9 @@ func (o *stackOps) parseAccount(w wireOpsAccount) (*opsAccount, bool) {
 		account.fields[name] = value
 	}
 	if w.Login != nil {
+		if w.Pacing != nil {
+			return nil, false
+		}
 		// A password account (ChatGPT or Claude) signs in inside the VM: an access-token account whose token comes from
 		// its sign-in, refreshed by egress alone (the token exists only in the VM).
 		login, ok := parseLogin(w.Login)
@@ -771,11 +799,23 @@ func (o *stackOps) parseAccount(w wireOpsAccount) (*opsAccount, bool) {
 			return nil, false
 		}
 		account.login = login
-	} else if account.fields["access_token"] == "" && account.fields["api_key"] == "" && !subscriptionAccount(account) {
-		// A subscription account with no credential yet is waiting for its first sign-in through the proxy
-		// (docs/design/relay-sign-in-in-vm.md): it is kept, with no upkeep and no refresh until a sign-in installs a
-		// token (scheduleLocked runs nothing without one); the lane serves it only once it has one.
-		return nil, false
+	} else {
+		if account.fields["access_token"] == "" && account.fields["api_key"] == "" && !subscriptionAccount(account) {
+			// A subscription account with no credential yet is waiting for its first sign-in through the proxy
+			// (docs/design/relay-sign-in-in-vm.md): it is kept, with no upkeep and no refresh until a sign-in installs a
+			// token (scheduleLocked runs nothing without one); the lane serves it only once it has one.
+			return nil, false
+		}
+		if w.Pacing != nil {
+			if !subscriptionAccount(account) {
+				return nil, false
+			}
+			pacing, ok := parseLoginPacing(w.Pacing)
+			if !ok {
+				return nil, false
+			}
+			account.pushedPacing = pacing
+		}
 	}
 	if w.ExpiresAt != nil {
 		if *w.ExpiresAt <= 0 {

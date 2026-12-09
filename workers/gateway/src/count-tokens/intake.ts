@@ -19,8 +19,8 @@ import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { entryAnswerUsable, entryServesNative, entryUnreachable, forwardedAnswer, forwardedRequestHeaders, viaEntryOf, type EntryChatForward } from "../entry-forward.ts";
 import { GateCapacity, type GateVerdict } from "../gate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
-import { laneBodyCap, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
-import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneToolHandlesUnsupported } from "../lane/hooks.ts";
+import { laneBodyCap, laneJsonBodyReservation, laneJsonPoolBounds, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
+import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { failureNames } from "../lane/run-common.ts";
 import { generationPriceOf } from "../money.ts";
@@ -33,8 +33,8 @@ import { handlesInBody } from "../tool-ids.ts";
 import { NO_TRANSLATION, translationRules } from "../translate.ts";
 import { runRoute } from "./attempts.ts";
 import { laneRoutes } from "./lane.ts";
-import { countedValue } from "./pure.ts";
-import { renderSuccess, renderError, atEntry, closeRate, checkKeyRate } from "./record.ts";
+import { countedValue, summarizeCountTokenSkips } from "./pure.ts";
+import { renderSuccess, renderError, atEntry, closeRate, checkKeyRate, skipRoute } from "./record.ts";
 import { type CountRunCore, COUNT_MAX_DEADLINE_MS } from "./state.ts";
 import { resolveToolIds, issuerRoutes } from "./tool-ids.ts";
 
@@ -90,6 +90,10 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   const { cfg, clock } = run.deps;
   run.admission = "body";
   const cap = run.lane === null ? Math.min(Number(requestLimit(run.protocol)), cfg.bodyParseMaxBytes) : laneBodyCap(run.protocol, run.lane.timing.bodyMaxBytes, cfg.bodyParseMaxBytes);
+  const jsonReserve =
+    run.lane === null
+      ? null
+      : laneJsonBodyReservation(run.answerShare, laneJsonPoolBounds((run.lane.stackConfig?.relayId ?? null) !== null, run.lane.timing.jsonBodyHeldMaxBytes), key.workspaceId);
   const handles = new HandleWatch();
   run.budget.pause();
   const read = await readBody(
@@ -101,6 +105,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
       rawMax: cap,
       waitMs: cfg.requestBodyMs,
       ...(run.lane === null ? {} : { limitSource: VM_BODY_LIMIT_SOURCE }),
+      ...(jsonReserve === null ? {} : { reserve: jsonReserve.reserve }),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     },
     undefined,
@@ -109,11 +114,17 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   );
   run.budget.resume();
   if (!read.ok) {
+    jsonReserve?.release();
     return renderError(run, read.error, "body");
   }
   const body = read.body;
   if (body.tier === "C") {
+    jsonReserve?.release();
     return renderError(run, new ApiError(413, "request_body_limit"), "body");
+  }
+  if (jsonReserve !== null && !jsonReserve.settle(body.length)) {
+    jsonReserve.release();
+    return renderError(run, new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"), "body");
   }
   const received = body.bytes;
   run.requestComplete = true;
@@ -371,13 +382,19 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   let failed = false;
 
   while (spent < maxAttempts) {
-    if (clock() >= deadline || run.presence.gone) break;
+    if (run.presence.gone) {
+      return renderError(run, new ApiError(499, "client_cancelled"), "routes");
+    }
+    if (clock() >= deadline) break;
     let route: Route | null;
     if (repeat !== null) {
       route = repeat;
       repeat = null;
     } else {
       route = await nextRoute(run, snapshot, routes, preference, issuedRoutes, attempted, failedOwner, preference.allowsOtherOperators() ? null : onlyOperator);
+      if (run.presence.gone) {
+        return renderError(run, new ApiError(499, "client_cancelled"), "routes");
+      }
       if (route === null) break;
     }
     attempted.add(route.record.endpointId);
@@ -425,13 +442,66 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     }
   }
 
+  if (run.presence.gone) {
+    return renderError(run, new ApiError(499, "client_cancelled"), "routes");
+  }
   if (index === 0 && oversized !== null) return renderError(run, oversized, "routes");
   // Every route asked has no token count, which the provider standard leaves optional: the model cannot be counted, and
   // asking again changes nothing. A route that counts and failed makes it the 502 that says to retry.
   if (uncounted > 0 && !failed) {
     return renderError(run, new ApiError(400, "count_tokens_unsupported"), "routes");
   }
+  if (run.attempts.length === 0) {
+    const deadlineHit = clock() >= deadline;
+    if (deadlineHit) {
+      for (const r of routes) {
+        if (!attempted.has(r.record.endpointId)) {
+          skipRoute(run, r, "deadline_exceeded");
+        }
+      }
+    }
+    // Filter with `omitClientNotAccepted: true` so `reason` and the `laneSafeLog`-filtered `skipped` payload agree.
+    const skipped = summarizeCountTokenSkips(run.skippedRoutes, true);
+    const skipKeys = Object.keys(skipped);
+    const reason =
+      deadlineHit && skipKeys.every((k) => k === "deadline_exceeded")
+        ? "deadline_exceeded"
+        : skipKeys.length > 0
+          ? "routes_skipped"
+          : "no_route";
+    console.warn(
+      JSON.stringify(
+        laneSafeLog({
+          level: "warn",
+          event: "count_tokens_no_attempt_refusal",
+          request_id: run.requestId,
+          code: "count_tokens_unavailable",
+          reason,
+          candidates: routes.length,
+          skipped,
+        }),
+      ),
+    );
+  }
   return renderError(run, new ApiError(502, "count_tokens_unavailable"), "routes");
+}
+
+function closedFromRanking(ranking: Awaited<ReturnType<typeof rankDetailed>>): Route[] {
+  const closedIds = new Set(
+    ranking.result.evidence
+      .filter((e) => e.stage === "normal" && e.reasons.length === 0)
+      .map((e) => e.endpointId),
+  );
+  return ranking.ordered.filter((r) => closedIds.has(r.record.endpointId));
+}
+
+function dueFromRanking(remaining: readonly Route[], ranking: Awaited<ReturnType<typeof rankDetailed>>): Route[] {
+  const dueIds = new Set(
+    ranking.result.evidence
+      .filter((e) => e.reasons.includes("recovery_probe_due"))
+      .map((e) => e.endpointId),
+  );
+  return remaining.filter((r) => dueIds.has(r.record.endpointId));
 }
 
 export async function nextRoute(
@@ -448,14 +518,31 @@ export async function nextRoute(
   if (remaining.length === 0) return null;
   const now = run.deps.clock();
   const rests = await shardRestView(run.deps.shardRests, remaining, false, now, run.deps.cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
-  // The routes as the ranker's circuits leave them (routes.ts `rankDetailed`): the ranking policies and exploration
-  // this ordered by are gone (r17, docs/utility-routing.md "The rankers"), and a count serves no completion for the
-  // utility formula to rank (open point in the r17 sync hand-in).
+  // Prefer routes whose `stream: false` circuit is closed and not resting without leasing probes (`probe = false`).
+  // Because `count_tokens` never mutates circuits or acquires endpoint permits, and mainstream `stream: true`
+  // completions never clear a separate `stream: false` circuit, fall back cleanly when no `stream: false` route is
+  // closed: prefer `stream: true`-closed routes first, then due/trial routes, then all `remaining` routes so
+  // `nextRoute` never returns `null` while eligible routes remain.
   const ranking = await rankDetailed(snapshot, remaining, run.requestId, now, rests, false, false, run.rankRegionOf);
-  const ordered = ranking.ordered;
-  if (ordered.length === 0) return null;
+  let pool: readonly Route[] = closedFromRanking(ranking);
+  if (pool.length === 0) {
+    const streamRests = await shardRestView(run.deps.shardRests, remaining, true, now, run.deps.cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
+    const streamRanking = await rankDetailed(snapshot, remaining, run.requestId, now, streamRests, true, false, run.rankRegionOf);
+    pool = closedFromRanking(streamRanking);
+    if (pool.length === 0) {
+      const due = dueFromRanking(remaining, ranking);
+      if (due.length > 0) pool = due;
+      else if (ranking.ordered.length > 0) pool = ranking.ordered;
+      else {
+        const streamDue = dueFromRanking(remaining, streamRanking);
+        if (streamDue.length > 0) pool = streamDue;
+        else if (streamRanking.ordered.length > 0) pool = streamRanking.ordered;
+        else pool = remaining;
+      }
+    }
+  }
   if (preference.order.length > 0) {
-    const sorted = [...ordered].sort((a, b) => {
+    const sorted = [...pool].sort((a, b) => {
       const pa = preference.position(providerRef(a.record.operator, a.record.endpointId), supplierRef(a.record.operator)) ?? Number.MAX_SAFE_INTEGER;
       const pb = preference.position(providerRef(b.record.operator, b.record.endpointId), supplierRef(b.record.operator)) ?? Number.MAX_SAFE_INTEGER;
       return pa - pb;
@@ -463,16 +550,16 @@ export async function nextRoute(
     return sorted[0] ?? null;
   }
   if (issuedRoutes !== null) {
-    // The tool-call issuer takes the head among the routes the circuits left, as admission's plan gives it (plan-order.ts
+    // The tool-call issuer takes the head among the selected pool, as admission's plan gives it (plan-order.ts
     // `issuerTarget`; r17 removed the reliability pin, `pinHolds`).
-    const pinned = ordered.find((r) => issuedRoutes.has(r.record.endpointId));
+    const pinned = pool.find((r) => issuedRoutes.has(r.record.endpointId));
     if (pinned !== undefined) return pinned;
   }
   if (avoidOwner !== null) {
-    const other = ordered.find((r) => r.record.operator !== avoidOwner);
+    const other = pool.find((r) => r.record.operator !== avoidOwner);
     if (other !== undefined) return other;
   }
-  return ordered[0] ?? null;
+  return pool[0] ?? null;
 }
 
 export async function forwardToEntry(run: CountRunCore, entry: EntryChatForward, received: Uint8Array): Promise<Response> {

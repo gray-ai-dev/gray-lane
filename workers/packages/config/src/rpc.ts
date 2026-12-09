@@ -53,7 +53,7 @@ export const RPC_SURFACES = {
     target: "AccountShardDO",
     kind: "object",
     callers: ["jobs", "credit-api", "console"],
-    calls: ["admit", "count", "settle", "release", "push", "recall", "spendNow", "claim", "arbitrate", "drain", "refill", "audit", "storedItems", "books", "repairQuarantine", "markWrittenOff"],
+    calls: ["admit", "count", "settle", "release", "push", "recall", "spendNow", "claim", "arbitrate", "drain", "refill", "audit", "storedItems", "books", "repairQuarantine", "markWrittenOff", "releaseInDoubt"],
   },
   accountRoot: {
     callee: "credit-api",
@@ -181,6 +181,9 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // An operator's repair of a quarantined account shard (gray-console POST /api/v1/ops/credit/shards/{workspace}/{region}/{index}/repair):
   // a gray-credit-api of a release before `repairQuarantine` throws, and the console answers 503 credit_unavailable.
   "accountShard.repairQuarantine": "console/test/workerd/ops-credit-shards.test.ts > a shard of a release before repairQuarantine answers that it has no such method: 503 credit_unavailable",
+  // An operator's audited release of stale in-doubt allowance on a healthy idle shard (gray-console POST /api/v1/ops/credit/shards/{workspace}/{region}/{index}/release-in-doubt):
+  // a gray-credit-api of a release before `releaseInDoubt` throws, and the console answers 503 credit_unavailable.
+  "accountShard.releaseInDoubt": "console/test/workerd/ops-credit-shards.test.ts > a shard of a release before releaseInDoubt answers that it has no such method: 503 credit_unavailable",
   // AccountRoot.writeOffQuarantinedShard persists a durable shard write-off tombstone via shard.markWrittenOff before
   // mutating root state: a gray-credit-api shard of a release before `markWrittenOff` fails closed without touching
   // AccountRoot, and the console answers 503 credit_unavailable.

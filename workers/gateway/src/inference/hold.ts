@@ -2,10 +2,9 @@
  * The request's hold (`InferenceRun`, inference.ts): the timing of the account shards' admission and settlement and of
  * the continuation stores, the detail every release carries, and the hold's release.
  */
-import { releaseWithRetry } from "@gray/account";
 import { type StoreTiming, continuationTiming } from "@gray/continuation";
 import { AFTER_CLIENT_LEFT_MS, afterClientLeftFinalizeReserveMs } from "../client.ts";
-import { releaseWithBackgroundFallback, withheldTiming } from "../withheld.ts";
+import { releaseWithBackgroundFallback } from "../withheld.ts";
 import type { RunCore } from "./state.ts";
 import type { Release } from "./types.ts";
 
@@ -113,13 +112,18 @@ export function releaseHold(run: HoldRun, release: Release, billing: "released" 
   run.settlement.billing = billing;
   run.settlement.releaseReason = billing === "released" ? release.reason : null;
   const token = run.settlement.token;
-  const releaseTiming = run.lane !== null ? withheldTiming(timing(run)) : timing(run);
-  const released = releaseWithRetry(run.io.accounts, { token, reason: release.reason, detail: releaseDetail(run, release.detail) }, releaseTiming)
-    .then((r) => {
+  // `releaseWithBackgroundFallback` registers its full foreground + delayed-overloaded-retry promise
+  // via `background(full)` synchronously, so `waitUntil` owns it from start to finish.
+  void releaseWithBackgroundFallback({
+    locate: run.io.accounts,
+    input: { token, reason: release.reason, detail: releaseDetail(run, release.detail) },
+    fg: timing(run),
+    withheld: run.lane !== null,
+    background: (bg) => run.ctx.waitUntil(bg),
+    onFinal: (r) => {
       if (!r.ok) console.warn(JSON.stringify({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }));
-    })
-    .catch(() => {});
-  run.ctx.waitUntil(released);
+    },
+  });
 }
 
 /**

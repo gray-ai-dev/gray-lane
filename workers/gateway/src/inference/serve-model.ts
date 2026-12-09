@@ -56,6 +56,8 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   run.admitting.pinned = false;
   run.admitting.continuationInputHasMedia = true;
   run.admitting.continuationSizing = null;
+  run.admitting.dispatchSkip = null;
+  run.admitting.noAttemptRefusal = null;
   // The first model starts from the request's own state; a model served again (the relaxed floor's pass, intake.ts)
   // starts afresh like any later one.
   if (index === 0 && !again) return;

@@ -4,6 +4,7 @@
  */
 import { DECLINE_REST_MAX_BACKOFF_MS } from "@gray/endpoint";
 import { type RetryConfig, clientRetrying, stopOfSkip } from "@gray/errors";
+import { ROUTING_DISPATCH_SHARD_PATTERN } from "@gray/routing";
 import { accountBlockIsolate, blockGates } from "../account-blocks.ts";
 import { type StreamTimers, platformTimers } from "../client.ts";
 import { type BlockGates, type DispatchEnv, type DispatchPlan, Dispatcher, skipLabel } from "../dispatcher.ts";
@@ -15,12 +16,12 @@ import { type Route, estimateOf, noteEstimates, orderedOf, rankDetailed, rankKey
 import { MAX_CANDIDATES } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
 import { permitKey } from "./attempt-pure.ts";
-import { abandonLease, gates, recordPass } from "./attempt.ts";
+import { abandonLease, gates, noteDispatchSkip, recordPass } from "./attempt.ts";
 import { type BodyLimitsRun, overRequestLimit } from "./body-limits.ts";
 import { laneAccountPool, lanePolicyStep } from "./lane-attempt.ts";
 import { unsentOutcome } from "./settle-pure.ts";
 import { rankRegion } from "./stack-routes.ts";
-import { rankingFeedAt } from "./state.ts";
+import { type RecordedDispatchSkip, rankingFeedAt } from "./state.ts";
 import type { Acquired, Dispatch, HeadPermit, Prepared, RepeatTicket } from "./types.ts";
 import { requestDeadline } from "./request-body.ts";
 
@@ -202,9 +203,24 @@ export function releaseUnusedHead(run: DispatchEnvRun, head: { permit: Promise<H
  * A probe that failed starts a cooldown, and the request is then refused `all_endpoints_in_recovery` with the
  * rest of it as Retry-After.
  */
+/** Opaque `<region>/<index>` shard label (e.g. `wnam/0`) derived from `ShardChoice`, or undefined if malformed. */
+export function shardLabelOf(shard: ShardChoice | null | undefined, fallbackRegion: string): string | undefined {
+  if (shard === null || shard === undefined) return undefined;
+  if (!Number.isSafeInteger(shard.index) || shard.index < 0) return undefined;
+  const parts = shard.name.split("/");
+  const region =
+    shard.region ??
+    (parts.length >= 2 && parts.at(-1) === String(shard.index) && parts.at(-2)!.length > 0 ? parts.at(-2)! : fallbackRegion);
+  const label = `${region}/${shard.index}`;
+  return ROUTING_DISPATCH_SHARD_PATTERN.test(label) ? label : undefined;
+}
+
 export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, prepared: Prepared, head: { permit: Promise<HeadPermit> | null }, answerDeadline: number, deadline: number): DispatchEnv<Acquired, RepeatTicket> {
   const { cfg, clock } = run.deps;
   const requestKey = run.caller.requestKey!;
+  // Structured permit refusal captured in `acquire` / `circuitOf` and consumed by the immediately following
+  // `skipped` / `leftOut` callback so `dispatchSkip` preserves exact permit metadata (`permit_reason`, `borrowing`, `shard`).
+  let pendingPermitSkip: RecordedDispatchSkip | null = null;
   // The routes passed over since the last non-declined attempt whose shard holds requests for a recovery probe.
   let awaiting: { readonly route: Route; readonly until: number }[] = [];
   let awaitingAt = 0;
@@ -244,13 +260,18 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     // A route passed over without an attempt gives back a recovery lease the request's ranking or plan took for it, as
     // the server's `skipped` does: held, it kept every other request of the isolate from carrying that probe.
     skipped: (route, label) => {
-      recordPass(run, route, label);
+      const permit = pendingPermitSkip !== null && pendingPermitSkip.endpointId === route.record.endpointId && pendingPermitSkip.reason === label ? pendingPermitSkip : undefined;
+      pendingPermitSkip = null;
+      recordPass(run, route, label, permit);
       abandonLease(run, route);
     },
     // Left out for its circuit, as the server's ranking leaves it out: no skip on the record, one route more refused
     // by its breaker (`stopError`'s `all_endpoints_in_recovery`); a lease taken for it goes back as for a skip.
     leftOut: (route) => {
+      const permit = pendingPermitSkip !== null && pendingPermitSkip.endpointId === route.record.endpointId ? pendingPermitSkip : null;
+      pendingPermitSkip = null;
       run.admitting.modelPasses += 1;
+      noteDispatchSkip(run, permit ?? { endpointId: route.record.endpointId, step: "permit", reason: "circuit", priority: 0 });
       abandonLease(run, route);
     },
     abandonRecovery: (route) => abandonLease(run, route),
@@ -327,6 +348,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       return { kind: "go" };
     },
     acquire: async (route, ticket) => {
+      pendingPermitSkip = null;
       // Failover never moves above the admitted bound.
       if (!withinBound(route, o.bound)) return { ok: false, label: "price_above_bound" };
       let acquired: HeadPermit;
@@ -362,12 +384,25 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       // What the acquire said goes with the pass: a permit still being borrowed is a cold pass (`Dispatcher.pass`);
       // a refusal by the route's circuit is the server ranking's to make (`DispatchEnv.acquire`'s `circuit`).
       const label = skipLabel(acquired.reason);
+      if (ticket === null) {
+        const shard = shardLabelOf(acquired.shardChoice, run.deps.region);
+        pendingPermitSkip = {
+          endpointId: route.record.endpointId,
+          step: "permit",
+          reason: label,
+          permit_reason: acquired.reason,
+          borrowing: acquired.borrowing,
+          ...(shard === undefined ? {} : { shard }),
+          priority: label === "circuit" ? 0 : 3,
+        };
+      }
       return { ok: false, label, facts: { borrowing: acquired.borrowing, shard: acquired.shardChoice, why: acquired.reason, ...(acquired.elsewhere === true ? { elsewhere: true } : {}) }, ...(label === "circuit" ? { circuit: true as const } : {}) };
     },
     // The route's circuit or a rest, as its shard says, of a route about to be passed over for another reason: its
     // permit asked for (the head's, asked beside admission, when it is the head) and given back unsent. A lane route
     // is not asked: its relay policy goes before any permit (F2 hooks-5).
     circuitOf: async (route) => {
+      pendingPermitSkip = null;
       if (run.lane !== null) return false;
       const first = d.tried.attempts === 0;
       const fromHead = first && route === o.plan[0] && head.permit !== null ? head.permit : null;
@@ -378,7 +413,21 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         return false;
       }
       breakerRefused(route, acquired);
-      return skipLabel(acquired.reason) === "circuit" || acquired.reason === "relay_decline_rest";
+      const label = skipLabel(acquired.reason);
+      if (label === "circuit" || acquired.reason === "relay_decline_rest") {
+        const shard = shardLabelOf(acquired.shardChoice, run.deps.region);
+        pendingPermitSkip = {
+          endpointId: route.record.endpointId,
+          step: "permit",
+          reason: label,
+          permit_reason: acquired.reason,
+          borrowing: acquired.borrowing,
+          ...(shard === undefined ? {} : { shard }),
+          priority: 0,
+        };
+        return true;
+      }
+      return false;
     },
     // Never sent: the permit goes back as nothing (`unsentOutcome`).
     giveBack: (acquired) => {

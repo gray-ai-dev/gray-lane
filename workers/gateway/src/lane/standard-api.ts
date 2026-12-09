@@ -9,7 +9,7 @@ import { type FormPart, formBoundary, isVideoReferenceMediaFormField, partText }
 import { OPENAI_LINKING_FIELDS, withDefaultAccept, type Protocol } from "@gray/protocol";
 import { ENTRY_MEDIA_PROTOCOLS } from "@gray/snapshot";
 import { type BodyLimits, parseInboundCodings, readBody } from "../body.ts";
-import { ENTRY_FORM_OWNER_SHARE, entryFormOwnerMaxBytes, VM_BODY_LIMIT_SOURCE } from "./body-limits.ts";
+import { ENTRY_FORM_OWNER_SHARE, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, VM_BODY_LIMIT_SOURCE } from "./body-limits.ts";
 import { readForm } from "../form.ts";
 import type { AnswerShare } from "../retained.ts";
 import { EGRESS_HEADER, addReceiptEvents, laneDuplicateKey } from "./hooks.ts";
@@ -79,6 +79,8 @@ export interface EntryBodyLimits {
   readonly owner?: string;
   /** Explicit per-workspace form memory cap; defaults to `entryFormOwnerMaxBytes(pooledBytes, formBytes)`. */
   readonly ownerMaxBytes?: number;
+  /** Optional override for the isolate's concurrent JSON request-body pool cap; defaults to `LANE_JSON_HELD_MAX_BYTES` (128 MiB). */
+  readonly jsonPooledBytes?: number;
   /** Optional timers for deterministic upload timeout testing. */
   readonly timers?: BodyLimits["timers"];
 }
@@ -121,14 +123,26 @@ export const ENTRY_FORM_CHUNK_BYTES = 64 * 1024;
  */
 export async function readEntryBody(request: Request, protocol: Protocol, form: boolean, limits: EntryBodyLimits, share: AnswerShare, held: (bytes: number) => void): Promise<EntryBody | ApiError> {
   if (!form) {
+    const jsonBounds = laneJsonPoolBounds(false, limits.jsonPooledBytes);
+    const jsonReserve = laneJsonBodyReservation(share, jsonBounds, limits.owner);
     // The cap is the lane's (`jsonBytes`), so a 413 names it as the text APIs' lane does (inference.ts `receive`).
     const read = await readBody(
       request,
-      { protocol, limit: limits.jsonBytes, parseMax: limits.jsonBytes, rawMax: limits.jsonBytes, waitMs: limits.waitMs, limitSource: VM_BODY_LIMIT_SOURCE },
+      {
+        protocol,
+        limit: limits.jsonBytes,
+        parseMax: limits.jsonBytes,
+        rawMax: limits.jsonBytes,
+        waitMs: limits.waitMs,
+        limitSource: VM_BODY_LIMIT_SOURCE,
+        reserve: jsonReserve.reserve,
+        ...(limits.timers === undefined ? {} : { timers: limits.timers }),
+      },
       undefined,
       held,
     );
     if (!read.ok) {
+      jsonReserve.release();
       held(0);
       if (protocol === "open_ai_videos" && read.error.code === "request_body_limit") {
         return new ApiError(413, "request_body_limit")
@@ -139,17 +153,28 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
       }
       return read.error;
     }
-    if (read.body.tier === "C") return new ApiError(500, "internal_error");
+    if (read.body.tier === "C") {
+      jsonReserve.release();
+      held(0);
+      return new ApiError(500, "internal_error");
+    }
     const bytes = read.body.bytes;
+    if (!jsonReserve.settle(bytes.length)) {
+      jsonReserve.release();
+      held(0);
+      return formCapacity();
+    }
     held(bytes.length);
     let document: ReturnType<typeof readSerdeBytes>;
     try {
       document = readSerdeBytes(bytes);
     } catch {
+      jsonReserve.release();
       held(0);
       return new ApiError(400, "invalid_json");
     }
     if (!isObject(document.value)) {
+      jsonReserve.release();
       held(0);
       return new ApiError(400, "invalid_protocol_request");
     }

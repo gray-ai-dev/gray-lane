@@ -21,7 +21,7 @@ import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain, entryUnreachable, forwardedAnswer, forwardedRequestHeaders } from "../entry-forward.ts";
 import { admissionUnavailable } from "../key-rate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
-import { VM_BODY_LIMIT_SOURCE, laneBodyCap } from "../lane/body-limits.ts";
+import { VM_BODY_LIMIT_SOURCE, laneBodyCap, laneJsonBodyReservation, laneJsonPoolBounds } from "../lane/body-limits.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
 import { type ParsedRequest, parseHeld, parseStored } from "../parse.ts";
@@ -185,6 +185,10 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
   // whole for the lane's own ops and hashes (`laneReceived`); tier A/B already hold them.
   const lane = run.lane;
   const laneCap = lane === null ? null : laneBodyCap(run.protocol, lane.timing.bodyMaxBytes, cfg.bodyParseMaxBytes);
+  const jsonReserve =
+    lane === null
+      ? null
+      : laneJsonBodyReservation(run.answerShare, laneJsonPoolBounds((lane.stackConfig?.relayId ?? null) !== null, lane.timing.jsonBodyHeldMaxBytes), key.workspaceId);
   // The client's upload and its spool are REQUEST_BODY_MS's, not the pre phase's.
   run.facts.bodyDeadline = clock() + cfg.requestBodyMs;
   run.budget.pause();
@@ -197,6 +201,7 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
       rawMax: laneCap ?? cfg.bodyRawMaxBytes,
       waitMs: cfg.requestBodyMs,
       ...(lane === null ? {} : { limitSource: VM_BODY_LIMIT_SOURCE }),
+      ...(jsonReserve === null ? {} : { reserve: jsonReserve.reserve }),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     },
     lane === null ? run.io.content : undefined,
@@ -205,10 +210,20 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
   );
   run.budget.resume();
   if (!read.ok) {
+    jsonReserve?.release();
     run.retained.set("request_body", 0);
     return refuse(run, read.error, "body");
   }
   const body = read.body;
+  if (jsonReserve !== null) {
+    if (body.tier === "C") {
+      jsonReserve.release();
+    } else if (!jsonReserve.settle(body.length)) {
+      jsonReserve.release();
+      run.retained.set("request_body", 0);
+      return refuse(run, new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"), "body");
+    }
+  }
   const bodyRead = clock();
   run.facts.requestComplete = true;
   run.facts.bodyReadMs = bodyRead - run.started;

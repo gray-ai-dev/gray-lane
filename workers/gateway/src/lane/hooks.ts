@@ -2,7 +2,14 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { continuationReferences } from "@gray/continuation";
 import { get, isObject, parsePlain, readSerdeBytes, toJsonString, type Json, type JsonObject } from "@gray/json";
 import { ApiError } from "@gray/errors";
-import { confidentialRouting, ROUTING_PARAMS_HEADER, type RequestRoutingRecord } from "@gray/routing";
+import {
+  confidentialRouting,
+  ROUTING_DISPATCH_PERMIT_REASONS,
+  ROUTING_DISPATCH_SHARD_PATTERN,
+  ROUTING_DISPATCH_SKIP_STEPS,
+  ROUTING_PARAMS_HEADER,
+  type RequestRoutingRecord,
+} from "@gray/routing";
 import {
   applyDeclaredChanges,
   checkOfficialUpstream,
@@ -830,6 +837,11 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "code",
   "error",
   "reason",
+  "step",
+  "permit_reason",
+  "borrowing",
+  "endpoint_shard",
+  "retry_after_s",
   "retry_after_ms",
   "retry_after_present",
   "limit_bytes",
@@ -847,6 +859,8 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "failed",
   "stores",
   "regions",
+  "candidates",
+  "skipped",
 ] as const);
 
 /**
@@ -868,16 +882,68 @@ export const LANE_LOG_DROPPED = Object.freeze([
   "text",
   "user_agent",
   "client_ip",
+  // Account shards carry `<workspace_id>/<region>/<index>` (`admission_degraded`); never allow generic `shard`.
+  "shard",
 ] as const);
 
 const LANE_LOG_ALLOWED_SET: ReadonlySet<string> = new Set(LANE_LOG_ALLOWED);
 const LANE_LOG_DROPPED_SET: ReadonlySet<string> = new Set(LANE_LOG_DROPPED);
+const LANE_LOG_DISPATCH_STEPS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_SKIP_STEPS);
+const LANE_LOG_DISPATCH_PERMIT_REASONS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_PERMIT_REASONS);
 
-/** `event` filtered to allowlisted content-free fields (`LANE_LOG_ALLOWED` minus `LANE_LOG_DROPPED`), with M13 `client_not_accepted` redaction. */
+/**
+ * Closed set of skip reasons permitted inside `laneSafeLog`'s `skipped` summary (M13: excludes
+ * `client_not_accepted`, derived from `LANE_CONNECTOR_CODES`).
+ */
+export const LANE_SAFE_SKIP_REASONS: ReadonlySet<string> = new Set([
+  "route_inactive",
+  "invalid_native_mapping",
+  "request_body_limit",
+  "invalid_protocol_request",
+  "lane_upstream_not_official",
+  "lane_policy_missing",
+  "lane_account_unavailable:lane_no_account",
+  ...LANE_CONNECTOR_CODES.map((code) => `lane_account_unavailable:${code}`),
+  "lane_account_unavailable:unknown",
+  "lane_stack_unavailable:protocol",
+  "lane_stack_unavailable:upstream_not_official",
+  "lane_stack_unavailable:peer_unpinned",
+  "lane_stack_unavailable:stack_rewrite_refused",
+  "deadline_exceeded",
+  "other",
+]);
+
+function redactLaneSkipped(value: unknown): Record<string, number> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (!Object.hasOwn(value, k) || !LANE_SAFE_SKIP_REASONS.has(k)) continue;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) continue;
+    Object.defineProperty(out, k, { value: Math.trunc(v), enumerable: true, configurable: true, writable: true });
+  }
+  return out;
+}
+
+/** `event` filtered to allowlisted content-free fields (`LANE_LOG_ALLOWED` minus `LANE_LOG_DROPPED`), with strict value validation and M13 `client_not_accepted` redaction. */
 export function laneSafeLog<T extends object>(event: T): T {
   const out: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(event as Record<string, unknown>)) {
     if (LANE_LOG_DROPPED_SET.has(name) || !LANE_LOG_ALLOWED_SET.has(name)) continue;
+    if (name === "skipped") {
+      out[name] = redactLaneSkipped(value);
+      continue;
+    }
+    if (name === "step") {
+      if (typeof value !== "string" || !LANE_LOG_DISPATCH_STEPS.has(value)) continue;
+    } else if (name === "permit_reason") {
+      if (typeof value !== "string" || !LANE_LOG_DISPATCH_PERMIT_REASONS.has(value)) continue;
+    } else if (name === "borrowing") {
+      if (typeof value !== "boolean") continue;
+    } else if (name === "endpoint_shard") {
+      if (typeof value !== "string" || !ROUTING_DISPATCH_SHARD_PATTERN.test(value)) continue;
+    } else if (name === "retry_after_s") {
+      if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) continue;
+    }
     out[name] = name === "code" || name === "reason" || name === "error" ? redactLaneClientCode(value) : value;
   }
   return out as T;

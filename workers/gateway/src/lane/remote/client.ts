@@ -42,6 +42,9 @@ import { laneNonceSpread } from "./nonces.ts";
  * be replayed as another op, at another target or inside another path (M26).
  */
 
+/** Narrow rolling-upgrade downgrade reasons parsed from a 400 `bad_request` `stack.report` rejection. */
+export type StackReportDowngrade = "entry_refusals" | "login_telemetry";
+
 /** Why a call could not be read as a result: transport or timeout, never a schema problem. */
 export class BridgeCallError extends Error {
   override readonly name = "BridgeCallError";
@@ -55,6 +58,11 @@ export class BridgeCallError extends Error {
    * opted in (`readUnrecognizedKeysOn400`), or null otherwise. Never carries raw body text.
    */
   readonly unrecognizedKeys: readonly string[] | null;
+  /**
+   * Narrowly matched rolling-upgrade downgrade reasons extracted from a bounded 400 `bad_request` `stack.report`
+   * schema-mismatch body when the caller opted in (`readStackReportDowngradesOn400`), or null otherwise.
+   */
+  readonly stackReportDowngrades: readonly StackReportDowngrade[] | null;
   /** True iff the bridge reported that the target Durable Object threw `.overloaded === true` (never retry, P7). */
   readonly overloaded?: true;
   /** True iff the bridge reported a non-overloaded Durable Object reset (code update or storage reset). */
@@ -68,13 +76,19 @@ export class BridgeCallError extends Error {
     status: number | null = null,
     bridgeCode: string | null = null,
     unrecognizedKeys: readonly string[] | null = null,
-    flags?: { readonly overloaded?: boolean; readonly bridgeReset?: boolean; readonly retryable?: boolean },
+    flags?: {
+      readonly overloaded?: boolean;
+      readonly bridgeReset?: boolean;
+      readonly retryable?: boolean;
+      readonly stackReportDowngrades?: readonly StackReportDowngrade[] | null;
+    },
   ) {
     super(message);
     this.code = code;
     this.status = status;
     this.bridgeCode = bridgeCode;
     this.unrecognizedKeys = unrecognizedKeys;
+    this.stackReportDowngrades = flags?.stackReportDowngrades ?? null;
     if (flags?.overloaded === true) {
       this.overloaded = true;
     } else if (flags?.bridgeReset === true) {
@@ -88,7 +102,94 @@ export class BridgeCallError extends Error {
 
 /** Upper bound on a 400 `bad_request` body read when an op opts into `readUnrecognizedKeysOn400`. */
 const BAD_REQUEST_DETAIL_MAX_BYTES = 4096;
+/** Upper bound when reading multi-account `stack.report` 400 Zod issue lists (up to `STACK_ACCOUNTS_MAX` accounts) for rolling-upgrade downgrade detection. */
+const STACK_REPORT_BAD_REQUEST_DETAIL_MAX_BYTES = 1_048_576;
 const WIRE_KEY_NAME = /^[a-z0-9_]{1,64}$/;
+const LEGACY_BRIDGE_LOGIN_CODES: readonly string[] = ["vendor_rejected", "invalid_answer", "proxy_failed", "connect_failed", "timeout", "egress_error"];
+
+/**
+ * Strictly extracts rolling-upgrade downgrade reasons from a bridge 400 `bad_request` JSON body on `stack.report`.
+ * Returns non-null ONLY when EVERY Zod issue in `detail` is one of:
+ * - top-level `unrecognized_keys: ["entry_refusals"]` (pre-Z23 bridge),
+ * - `accounts[i].login` `unrecognized_keys: ["has_refresh_token"]` (pre-Z26 bridge), or
+ * - `accounts[i].login.last.code` `invalid_value`/`invalid_enum_value` listing exactly the 6 legacy login codes.
+ * Any unrelated issue, malformed-value error, or unexpected key returns `null` so real validation defects never downgrade.
+ */
+export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly StackReportDowngrade[] | null {
+  try {
+    const parsed: unknown = parsePlain(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const envelope = parsed as Record<string, unknown>;
+    if (envelope.ok !== false) return null;
+    const err = envelope.error;
+    if (typeof err !== "object" || err === null || Array.isArray(err)) return null;
+    const errRec = err as Record<string, unknown>;
+    if (errRec.code !== "bad_request" || typeof errRec.detail !== "string") return null;
+    const issues: unknown = parsePlain(errRec.detail);
+    if (!Array.isArray(issues) || issues.length === 0 || issues.length > 2048) return null;
+    let entryRefusals = false;
+    let loginTelemetry = false;
+    for (const issue of issues) {
+      if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return null;
+      const rec = issue as Record<string, unknown>;
+      const path = rec.path;
+      if (!Array.isArray(path)) return null;
+      if (
+        rec.code === "unrecognized_keys" &&
+        path.length === 0 &&
+        Array.isArray(rec.keys) &&
+        rec.keys.length === 1 &&
+        rec.keys[0] === "entry_refusals"
+      ) {
+        entryRefusals = true;
+        continue;
+      }
+      if (
+        rec.code === "unrecognized_keys" &&
+        path.length === 3 &&
+        path[0] === "accounts" &&
+        typeof path[1] === "number" &&
+        Number.isInteger(path[1]) &&
+        path[1] >= 0 &&
+        path[2] === "login" &&
+        Array.isArray(rec.keys) &&
+        rec.keys.length === 1 &&
+        rec.keys[0] === "has_refresh_token"
+      ) {
+        loginTelemetry = true;
+        continue;
+      }
+      if (
+        (rec.code === "invalid_value" || rec.code === "invalid_enum_value") &&
+        path.length === 5 &&
+        path[0] === "accounts" &&
+        typeof path[1] === "number" &&
+        Number.isInteger(path[1]) &&
+        path[1] >= 0 &&
+        path[2] === "login" &&
+        path[3] === "last" &&
+        path[4] === "code"
+      ) {
+        const allowed = Array.isArray(rec.values) ? rec.values : Array.isArray(rec.options) ? rec.options : null;
+        if (
+          allowed !== null &&
+          allowed.length === LEGACY_BRIDGE_LOGIN_CODES.length &&
+          LEGACY_BRIDGE_LOGIN_CODES.every((c) => allowed.includes(c))
+        ) {
+          loginTelemetry = true;
+          continue;
+        }
+      }
+      return null;
+    }
+    const out: StackReportDowngrade[] = [];
+    if (entryRefusals) out.push("entry_refusals");
+    if (loginTelemetry) out.push("login_telemetry");
+    return out.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Strictly extracts `unrecognized_keys` names from a bridge 400 `bad_request` JSON body
@@ -216,6 +317,7 @@ export abstract class BridgeClient {
       readonly timeoutMs?: number;
       readonly headers?: Readonly<Record<string, string>>;
       readonly readUnrecognizedKeysOn400?: boolean | readonly string[];
+      readonly readStackReportDowngradesOn400?: boolean;
     } = {},
   ): Promise<BridgeResponseOf<O>> {
     const timeoutMs = options.timeoutMs ?? this.inner.timeoutMs;
@@ -274,15 +376,21 @@ export abstract class BridgeClient {
         const bridgeReset = targetObjectFailure && !overloaded && parseBridgeErrorFlagHeader(response.headers.get(BRIDGE_ERROR_RESET_HEADER));
         const retryable = targetObjectFailure && !overloaded && (bridgeReset || parseBridgeErrorFlagHeader(response.headers.get(BRIDGE_ERROR_RETRYABLE_HEADER)));
         let unrecognizedKeys: readonly string[] | null = null;
+        let stackReportDowngrades: readonly StackReportDowngrade[] | null = null;
         const readUnrecognized = options.readUnrecognizedKeysOn400;
         const unrecognizedPath = Array.isArray(readUnrecognized) ? readUnrecognized : readUnrecognized === true ? [] : null;
-        if (unrecognizedPath !== null && response.status === 400 && (bridgeCode === "bad_request" || bridgeCode === null)) {
+        const readDowngrades = options.readStackReportDowngradesOn400 === true;
+        if ((unrecognizedPath !== null || readDowngrades) && response.status === 400 && (bridgeCode === "bad_request" || bridgeCode === null)) {
+          const maxBytes = readDowngrades ? STACK_REPORT_BAD_REQUEST_DETAIL_MAX_BYTES : BAD_REQUEST_DETAIL_MAX_BYTES;
           const statedErr = response.headers.get("content-length");
-          if (statedErr === null || (/^[0-9]+$/.test(statedErr) && Number(statedErr) <= BAD_REQUEST_DETAIL_MAX_BYTES)) {
-            const errReading = readBoundedBody(op, response, BAD_REQUEST_DETAIL_MAX_BYTES);
+          if (statedErr === null || (/^[0-9]+$/.test(statedErr) && Number(statedErr) <= maxBytes)) {
+            const errReading = readBoundedBody(op, response, maxBytes);
             errReading.catch(() => undefined);
             const errBytes = await Promise.race([errReading, deadline]).catch(() => null);
-            if (errBytes !== null) unrecognizedKeys = parseBridgeUnrecognizedKeys(errBytes, unrecognizedPath);
+            if (errBytes !== null) {
+              if (unrecognizedPath !== null) unrecognizedKeys = parseBridgeUnrecognizedKeys(errBytes, unrecognizedPath);
+              if (readDowngrades) stackReportDowngrades = parseBridgeStackReportDowngrades(errBytes);
+            }
           } else {
             await response.body?.cancel().catch(() => undefined);
           }
@@ -293,6 +401,7 @@ export abstract class BridgeClient {
           overloaded,
           bridgeReset,
           retryable,
+          stackReportDowngrades,
         });
       }
       const stated = response.headers.get("content-length");

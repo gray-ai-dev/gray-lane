@@ -211,7 +211,7 @@ const egressCoolingSchema = z
   .strict()
   .refine((e) => e.cred_gen === undefined || e.clears.includes("credential"), { message: "cred_gen is only allowed when clears includes credential", path: ["cred_gen"] });
 
-/** A password account's sign-in (egress stack_login.go `loginHealth`): its times are already whole hours. */
+/** A subscription or password account's sign-in (egress stack_login.go `loginHealth`): its times are already whole hours. */
 const egressLoginSchema = z
   .object({
     by: z.enum(STACK_LOGIN_BY),
@@ -219,6 +219,7 @@ const egressLoginSchema = z
     failures: uintSchema.max(4_294_967_295n),
     last: z.object({ outcome: z.enum(["ok", "failed"]), code: z.enum(STACK_LOGIN_CODES).nullable(), hour_ms: uintSchema }).strict().nullable(),
     last_ok_hour_ms: uintSchema.nullable(),
+    has_refresh_token: z.boolean().optional(),
   })
   .strict();
 
@@ -442,6 +443,9 @@ function egressDocument<T>(text: string, schema: z.ZodType): T | null {
 
 /** How long a process suppresses `entry_refusals` on `stack.report` after an older bridge rejects it as an unrecognized key. */
 export const ENTRY_REFUSALS_REPROBE_MS = 3_600_000;
+/** How long a process suppresses `has_refresh_token` and non-legacy login codes after an older bridge rejects them. */
+export const LOGIN_TELEMETRY_REPROBE_MS = 3_600_000;
+const LEGACY_STACK_LOGIN_CODES: ReadonlySet<string> = new Set(["vendor_rejected", "invalid_answer", "proxy_failed", "connect_failed", "timeout", "egress_error"]);
 
 /**
  * True ONLY when a `stack.report` failure is an older bridge rejecting `entry_refusals` as an unrecognized top-level
@@ -457,6 +461,43 @@ function isUnrecognizedEntryRefusalsError(error: unknown): error is BridgeCallEr
     error.unrecognizedKeys.length === 1 &&
     error.unrecognizedKeys[0] === "entry_refusals"
   );
+}
+
+function hasStackReportDowngrade(error: unknown, kind: "entry_refusals" | "login_telemetry"): error is BridgeCallError {
+  return (
+    error instanceof BridgeCallError &&
+    error.status === 400 &&
+    (error.bridgeCode === "bad_request" || error.bridgeCode === null) &&
+    error.stackReportDowngrades !== null &&
+    error.stackReportDowngrades.includes(kind)
+  );
+}
+
+function loginHasNewTelemetry(login: StackReportLogin | null | undefined): boolean {
+  if (login === null || login === undefined) return false;
+  if (login.has_refresh_token !== undefined) return true;
+  return login.last !== null && login.last.code !== null && !LEGACY_STACK_LOGIN_CODES.has(login.last.code);
+}
+
+function reportHasNewLoginTelemetry(report: StackReport): boolean {
+  return report.accounts.some((account) => loginHasNewTelemetry(account.login));
+}
+
+function downgradeLogin(login: StackReportLogin): StackReportLogin {
+  const { has_refresh_token: _dropped, ...rest } = login;
+  if (rest.last !== null && rest.last.code !== null && !LEGACY_STACK_LOGIN_CODES.has(rest.last.code)) {
+    return { ...rest, last: { ...rest.last, code: "egress_error" } };
+  }
+  return rest;
+}
+
+function downgradeReportLoginTelemetry(report: StackReport): StackReport {
+  return {
+    ...report,
+    accounts: report.accounts.map((account) =>
+      account.login === undefined || account.login === null ? account : { ...account, login: downgradeLogin(account.login) },
+    ),
+  };
 }
 
 export class StackHealthService {
@@ -491,6 +532,8 @@ export class StackHealthService {
   #seq = 0;
   /** When an older bridge last rejected `entry_refusals` as unrecognized; omitted until `ENTRY_REFUSALS_REPROBE_MS` passes. */
   #downgradedEntryRefusalsAt: number | null = null;
+  /** When an older bridge last rejected `has_refresh_token` or non-legacy login codes; downgraded until `LOGIN_TELEMETRY_REPROBE_MS` passes. */
+  #downgradedLoginTelemetryAt: number | null = null;
   /** Tests (S44): when the bridge was last asked, whether a round runs, and the results not yet reported. */
   #testsPolledAt: number | null = null;
   #testing = false;
@@ -720,15 +763,28 @@ export class StackHealthService {
       try {
         recorded = await options.source.report({ ...report, seq: this.#seq });
         if (report.entry_refusals !== undefined) this.#downgradedEntryRefusalsAt = null;
+        if (reportHasNewLoginTelemetry(report)) this.#downgradedLoginTelemetryAt = null;
       } catch (error) {
-        // Rolling-upgrade fallback: an older lane-bridge rejects unknown `entry_refusals` with HTTP 400 `bad_request`
-        // (`unrecognized_keys: ["entry_refusals"]`). Cache the downgrade per process for ENTRY_REFUSALS_REPROBE_MS (1 h)
-        // so we do not send a failing request every minute, and NEVER downgrade unrelated 400s or malformed-value 400s.
-        // Rollback note: once console and lane-bridge deploy with `entry_refusals` and Z23 stack VMs emit it, console
-        // cannot roll back below this release (lane-bridge maps console's strict-schema throw to `502 object_unavailable`).
-        if (report.entry_refusals !== undefined && isUnrecognizedEntryRefusalsError(error)) {
-          this.#downgradedEntryRefusalsAt = now;
-          const { entry_refusals: _dropped, ...downgradedReport } = report;
+        // Rolling-upgrade fallback: an older lane-bridge rejects unknown `entry_refusals` and/or new login telemetry
+        // (`has_refresh_token`, non-legacy `STACK_LOGIN_CODES`) with HTTP 400 `bad_request`. Cache each downgrade per
+        // process for 1 h (`ENTRY_REFUSALS_REPROBE_MS` / `LOGIN_TELEMETRY_REPROBE_MS`) so we do not send a failing
+        // request every minute, and NEVER downgrade unrelated 400s or malformed-value 400s.
+        const dropEntryRefusals = report.entry_refusals !== undefined && (isUnrecognizedEntryRefusalsError(error) || hasStackReportDowngrade(error, "entry_refusals"));
+        const dropLoginTelemetry = reportHasNewLoginTelemetry(report) && hasStackReportDowngrade(error, "login_telemetry");
+        if (dropEntryRefusals || dropLoginTelemetry) {
+          let downgradedReport: StackReport = report;
+          const dropped: string[] = [];
+          if (dropEntryRefusals) {
+            this.#downgradedEntryRefusalsAt = now;
+            const { entry_refusals: _dropped, ...withoutRefusals } = downgradedReport;
+            downgradedReport = withoutRefusals;
+            dropped.push("entry_refusals");
+          }
+          if (dropLoginTelemetry) {
+            this.#downgradedLoginTelemetryAt = now;
+            downgradedReport = downgradeReportLoginTelemetry(downgradedReport);
+            dropped.push("login_telemetry");
+          }
           const downgraded = this.#fitted(downgradedReport);
           recorded = await options.source.report({ ...downgraded.report, seq: this.#seq });
           reportedText = downgraded.text;
@@ -736,9 +792,9 @@ export class StackHealthService {
             level: "warn",
             event: "lane_stack_report_downgraded",
             relay_id: options.relayId,
-            dropped: "entry_refusals",
-            bridge_code: error.bridgeCode ?? "bad_request",
-            reprobe_after_ms: ENTRY_REFUSALS_REPROBE_MS,
+            dropped: dropped.length === 1 ? dropped[0] : dropped.join(","),
+            bridge_code: (error as BridgeCallError).bridgeCode ?? "bad_request",
+            reprobe_after_ms: dropLoginTelemetry ? LOGIN_TELEMETRY_REPROBE_MS : ENTRY_REFUSALS_REPROBE_MS,
           });
         } else {
           throw error;
@@ -790,12 +846,16 @@ export class StackHealthService {
       // nothing of yet (a `sign_in` account before its first sign-in) needs one.
       const vmSignIn = held !== undefined && (held.credential.type === "sign_in" || held.credential.type === "password");
       const reported = this.#login.get(account.id);
-      const login: StackReportLogin | undefined =
+      const rawLogin: StackReportLogin | undefined =
         reported !== undefined
           ? { ...reported, ...(vmSignIn ? { vm_sign_in: true as const } : {}) }
           : held?.credential.type === "sign_in"
-            ? { by: "relay", state: "needed", failures: 0, last: null, last_ok_hour_ms: null, vm_sign_in: true }
+            ? { by: "relay", state: "needed", failures: 0, last: null, last_ok_hour_ms: null, vm_sign_in: true, has_refresh_token: false }
             : undefined;
+      const login: StackReportLogin | undefined =
+        rawLogin !== undefined && this.#downgradedLoginTelemetryAt !== null && now - this.#downgradedLoginTelemetryAt < LOGIN_TELEMETRY_REPROBE_MS
+          ? downgradeLogin(rawLogin)
+          : rawLogin;
       return {
         account_id: account.id,
         served: reason !== null ? "excluded" : account.status === "paused" ? "paused" : "served",

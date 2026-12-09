@@ -6,6 +6,7 @@
  */
 
 import type { Origins } from "./api-error.ts";
+import { CLIENT_DISCONNECT_CODES, CLIENT_DISCONNECT_SPECS } from "./disconnect-codes.ts";
 
 /** Where a caller can fix what an error describes, rendered as a sentence with its URL (`Help`). */
 export type Help = "keys" | "credits" | "models" | "docs" | "provider_setup";
@@ -155,8 +156,7 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["upstream_account_refused"], "The provider serving this model cannot take this request on its upstream account right now (`metadata.account_block` names why), and no other provider could take it. Sending it again now fails the same way: choose another model, or retry later.", null],
   [["upstream_rejected"], "The provider serving this model returned an error, and no other provider could take the request. You are not charged for it; retry.", null],
   [["upstream_unavailable"], "Gray could not get an answer from a provider of this model. You are not charged for it; retry.", null],
-  [["client_cancelled"], "The client closed this request before any provider answered, so Gray asked no other provider. You are not charged for it.", null],
-  [["client_read_timeout"], "Your client read nothing of this streamed answer for a minute, so Gray stopped sending it. Gray still read the whole answer from the provider and charged it; the request log holds it. Read streams as they arrive.", null],
+  ...CLIENT_DISCONNECT_CODES.map((code) => [[code], CLIENT_DISCONNECT_SPECS[code].catalog, null] as const),
   [["upstream_body_incomplete", "upstream_stream_incomplete", "upstream_stream_interrupted", "upstream_stream_empty"], "The provider's answer broke off before it was complete. You are not charged for it; retry the request.", null],
   [["upstream_body_limit", "upstream_frame_limit", "upstream_stream_limit"], "The provider's answer was larger than Gray accepts for this request. You are not charged for it; retry, or ask for less output.", null],
   [["upstream_stream_type", "upstream_stream_invalid", "invalid_upstream_json", "invalid_upstream_protocol", "invalid_upstream_response", "invalid_upstream_stream", "invalid_vendor_call"], "The provider's answer was not a valid response for this API. You are not charged for it; retry the request.", null],

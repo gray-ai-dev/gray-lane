@@ -10,7 +10,7 @@ import type { OpencodeThinking } from "@gray/control";
 import type { BilledInput } from "@gray/holds";
 import type { Json, JsonObject } from "@gray/json";
 import { NO_PRICING_FEATURES, type PromptUnits, type RequestedPricingFeatures } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingEvidence, type RoutingParams, type SessionKind } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type SessionKind } from "@gray/routing";
 import type { Translation } from "@gray/translation";
 import { RateUnit } from "../admission.ts";
 import type { RequestBudget } from "../budget.ts";
@@ -364,6 +364,33 @@ export type ContinuationSizing =
   | { readonly kind: "zdr_expanded"; readonly units: PromptUnits; readonly billed: BilledInput }
   | { readonly kind: "parent_bound"; readonly parentTokens: bigint; readonly ownInputTokens: bigint };
 
+/**
+ * Terminal post-choice dispatch skip recorded on `AdmissionState` (`dispatchSkip`): carries the
+ * closed `RoutingDispatchSkip` payload persisted on `request_logs.routing.dispatch_skip` (when
+ * `attempts === 0 && refusal === null`) plus the internal endpoint id (for the `dispatch_no_attempt_refusal`
+ * warn log) and precedence matching `Tried.skipped` / `leaveOut`.
+ */
+export interface RecordedDispatchSkip extends RoutingDispatchSkip {
+  readonly endpointId: string;
+  readonly priority: 0 | 1 | 2 | 3;
+}
+
+/**
+ * Stashed 0-attempt 503 refusal metadata (`stopError`) emitted as ONE `dispatch_no_attempt_refusal` warn line
+ * in `record()` only when the request actually commits its final 0-attempt 503 (never on a deferred non-last
+ * fallback model or a request that already sent an upstream attempt).
+ */
+export interface PendingNoAttemptRefusal {
+  readonly code: string;
+  readonly endpointId?: string;
+  readonly step: RoutingDispatchSkipStep;
+  readonly reason: string;
+  readonly permit_reason?: RoutingDispatchPermitReason;
+  readonly borrowing?: boolean;
+  readonly shard?: string;
+  readonly retryAfterS: number | null;
+}
+
 /** Admission, the models listed, the candidates and the attempts: what the dispatcher and the retries decided. */
 export interface AdmissionState {
   admission: AdmissionStage | "admitted";
@@ -433,6 +460,10 @@ export interface AdmissionState {
   attemptsAllowedCount: number | null;
   retryStop: Stop | null;
   readonly skippedRoutes: { endpointId: string; reason: string }[];
+  /** Terminal post-choice dispatch skip for the active model (`noteDispatchSkip`), cleared per model. */
+  dispatchSkip: RecordedDispatchSkip | null;
+  /** Pending 0-attempt 503 refusal warn payload (`stopError`), emitted once in `record()` on final commit. */
+  noAttemptRefusal: PendingNoAttemptRefusal | null;
 /** Why the plan's head is first (`routing_head_reason`): the plan's reason, as the server's admission logs it. */
   headReason: string | null;
 /** The ranked candidates admission ordered its plan from, best first, with their reasons (`routing_candidates`). */
@@ -591,6 +622,8 @@ export interface LaneReceiptState {
 export interface LanePolicyState {
 /** The body the request was received with, exactly as it arrived: what every lane op and hash covers. */
   laneReceived: Uint8Array | null;
+/** `sha256:` digest of `laneReceived`, captured before `releaseRequestBody` drops the raw bytes at commit. */
+  laneReceivedHash: string | null;
 /**
  * The request's rewrite decisions (design v2 §C.7, M2): made in `admit`, and the one source of the
  * main lane's request overlay and the lane's declared ops.
@@ -872,6 +905,8 @@ export function newAdmissionState(): AdmissionState {
     attemptsAllowedCount: null,
     retryStop: null,
     skippedRoutes: [],
+    dispatchSkip: null,
+    noAttemptRefusal: null,
     headReason: null,
     routingCandidates: [],
     recoveryProbeEndpoint: null,
@@ -967,6 +1002,7 @@ export function newLaneReceiptState(): LaneReceiptState {
 export function newLanePolicyState(): LanePolicyState {
   return {
     laneReceived: null,
+    laneReceivedHash: null,
     laneDecisions: null,
     lanePolicy: new Map<string, Promise<LanePolicyAnswer | ApiError>>(),
     lanePolicyOutcomes: new Map<string, LanePolicyOutcome>(),

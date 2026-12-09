@@ -3,6 +3,8 @@
  * error code names an internal cause precisely; its category says what a customer can do about it.
  */
 
+import { CLIENT_DISCONNECT_CODES, CLIENT_DISCONNECT_SPECS } from "./disconnect-codes.ts";
+
 /** Every category, in a stable order. Anything not mapped is `internal`. */
 export const ERROR_CATEGORIES = ["budget_exhausted", "key_limit", "rate_limited", "no_verified_route", "routing_excluded", "region_unavailable", "invalid_request", "upstream_error", "upstream_timeout", "cancelled", "internal"] as const;
 export type ErrorCategory = (typeof ERROR_CATEGORIES)[number];
@@ -122,8 +124,9 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
   // The upstream refused this conversation on the provider's own account: the provider's, not a fault of
   // the request. A video job its provider failed, and a token count no provider answered.
   ...(["upstream_account_refused", "video_failed", "count_tokens_unavailable"] as const).map((code) => [code, "upstream_error"] as const),
-  // A body that did not arrive whole or in time: its client stopped sending it.
-  ...(["client_cancelled", "client_left_partial", "request_body_timeout", "request_body_incomplete"] as const).map((code) => [code, "cancelled"] as const),
+  // Client disconnects (sourced from the producer table in disconnect-codes.ts) and incomplete request bodies.
+  ...CLIENT_DISCONNECT_CODES.filter((code) => CLIENT_DISCONNECT_SPECS[code].category === "cancelled").map((code) => [code, "cancelled"] as const),
+  ...(["request_body_timeout", "request_body_incomplete"] as const).map((code) => [code, "cancelled"] as const),
 ]);
 
 /**

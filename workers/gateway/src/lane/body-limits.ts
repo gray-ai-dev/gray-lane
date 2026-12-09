@@ -1,5 +1,6 @@
 import { requestLimit } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
+import type { AnswerShare } from "../retained.ts";
 
 /**
  * How large a request body the confidential lane takes, in one place: the cap a lane reads a body up to, and the
@@ -49,4 +50,73 @@ export const ENTRY_FORM_OWNER_SHARE = 0.25;
 /** Single-workspace concurrent multipart form cap for `pooledBytes` (`LANE_FORM_HELD_MAX_BYTES`) and `formBytes` (`LANE_FORM_MAX_BYTES`). */
 export function entryFormOwnerMaxBytes(pooledBytes: number, formBytes: number): number {
   return Math.min(pooledBytes, Math.max(formBytes, Math.floor(pooledBytes * ENTRY_FORM_OWNER_SHARE)));
+}
+
+/**
+ * Total concurrent in-flight JSON request body bytes an entry isolate holds (128 MiB, matching
+ * `ENTRY_OTHER_BODY_BYTES` in `deploy/tee/app-compose.mjs` beside the 256 MiB multipart form pool).
+ */
+export const LANE_JSON_HELD_MAX_BYTES = 128 * 1024 * 1024;
+
+/**
+ * Total concurrent in-flight JSON request body bytes a relay-stack VM isolate holds (64 MiB, matching
+ * stack egress's 64 MiB default in-flight body budget beside its 192 MiB stack budget).
+ */
+export const STACK_JSON_HELD_MAX_BYTES = 64 * 1024 * 1024;
+
+/** Maximum fraction of the isolate's JSON request-body pool any single owner may hold concurrently (64 MiB entry, 32 MiB stack). */
+export const LANE_JSON_OWNER_SHARE = 0.5;
+
+/** Resolved global and per-owner JSON request-body pool bounds for a confidential lane isolate. */
+export interface LaneJsonPoolBounds {
+  readonly pooledBytes: number;
+  readonly ownerMaxBytes: number;
+}
+
+/** Single-owner concurrent JSON request-body cap for `pooledBytes`. */
+export function laneJsonOwnerMaxBytes(pooledBytes: number): number {
+  return Math.max(1, Math.min(pooledBytes, Math.floor(pooledBytes * LANE_JSON_OWNER_SHARE)));
+}
+
+/** Global and per-owner JSON request-body pool bounds for an entry (`stack = false`) or stack VM (`stack = true`). */
+export function laneJsonPoolBounds(stack: boolean, overridePooledBytes?: number): LaneJsonPoolBounds {
+  const pooledBytes = overridePooledBytes ?? (stack ? STACK_JSON_HELD_MAX_BYTES : LANE_JSON_HELD_MAX_BYTES);
+  return { pooledBytes, ownerMaxBytes: laneJsonOwnerMaxBytes(pooledBytes) };
+}
+
+/** Monotonic read-time reservation handle for one confidential-lane JSON request body. */
+export interface LaneJsonReservation {
+  /** Passed to `readBody` as `limits.reserve`: grows reservation monotonically and fails closed when capped. */
+  readonly reserve: (needed: number) => boolean;
+  /** Shrinks or updates reservation to the exact retained byte count once `readBody` finishes. */
+  readonly settle: (finalBytes: number) => boolean;
+  /** Immediately releases any reserved JSON body bytes for this request. */
+  readonly release: () => void;
+}
+
+/** Creates a monotonic JSON request-body reservation backed by `share.holdJsonBody`. */
+export function laneJsonBodyReservation(
+  share: Pick<AnswerShare, "holdJsonBody" | "releaseJsonBody">,
+  bounds: LaneJsonPoolBounds,
+  owner?: string,
+): LaneJsonReservation {
+  let reserved = 0;
+  const ownerLimit = owner === undefined ? undefined : bounds.ownerMaxBytes;
+  return {
+    reserve(needed: number): boolean {
+      const target = Math.max(reserved, needed);
+      if (!share.holdJsonBody(target, bounds.pooledBytes, owner, ownerLimit)) return false;
+      reserved = target;
+      return true;
+    },
+    settle(finalBytes: number): boolean {
+      if (!share.holdJsonBody(finalBytes, bounds.pooledBytes, owner, ownerLimit)) return false;
+      reserved = finalBytes;
+      return true;
+    },
+    release(): void {
+      reserved = 0;
+      share.releaseJsonBody();
+    },
+  };
 }

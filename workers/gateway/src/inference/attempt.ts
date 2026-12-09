@@ -8,7 +8,7 @@ import { type AccountBlockGates, type BlockLease, type Outcome as EndpointOutcom
 import { ApiError, type AttemptFailure, type ClassifyContext, ERROR_BODY_LIMIT, type Next, type RefusedWith, type RestReading, type Outcome as RetryOutcome, agentRefusal, decideRest, signatureReference } from "@gray/errors";
 import type { RouteAttemptCode } from "@gray/lane-wire";
 import { type AnswerChecks, type CanonicalRequest, Overlay, UNCOUNTED_CHECKS, attemptOverlay } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, ROUTING_DISPATCH_SKIP_REASON_PATTERN, type RoutingDispatchSkip, type RoutingDispatchSkipStep } from "@gray/routing";
 import { accountBlockIsolate } from "../account-blocks.ts";
 import { type AttemptEnd, Dispatcher, type HeldRefusal, type PassFacts, attemptCode, failureEnd, servedLater } from "../dispatcher.ts";
 import { type ReleaseFacts, notePermit, probeAnswered, releasePermit } from "../endpoints.ts";
@@ -28,7 +28,7 @@ import { type LaneAttemptRun, laneCodexRoute, laneStoreOffRoute, reportLaneNotSe
 import { peerAttemptChecks, peerStreamTiming } from "./peer-end.ts";
 import { estimationPoint } from "./settle-pure.ts";
 import { rankRegion } from "./stack-routes.ts";
-import { rankingFeedAt } from "./state.ts";
+import { type AdmissionState, type RecordedDispatchSkip, rankingFeedAt } from "./state.ts";
 import type { Attempt, Dispatch, Prepared, Release, Uncommitted } from "./types.ts";
 import { releaseRequestBody } from "./request-body.ts";
 import { type ToolCallIdsRun, attemptIds } from "./tool-call-ids.ts";
@@ -452,11 +452,59 @@ export function passRoute(run: AttemptRun, d: Dispatcher, route: Route, label: s
   abandonLease(run, route);
 }
 
+/** Maps a post-choice skip label to its closed `RoutingDispatchSkipStep`. */
+export function dispatchSkipStepOf(label: string): RoutingDispatchSkipStep {
+  if (label === "lane_policy_unavailable") return "policy";
+  if (label.startsWith("lane_stack_unavailable:")) return "stack_plan";
+  if (label.startsWith("lane_account_unavailable:")) return "lane_pick";
+  if (label === "price_above_bound") return "bound";
+  if (label === "request_body_limit") return "body_limit";
+  return "other";
+}
+
+/** Precedence matching `Tried.skipped` / `leaveOut` (0=leftOut/circuit, 1=account_block, 2=request_body_limit, 3=other). */
+export function dispatchSkipPriorityOf(label: string, leftOut = false): 0 | 1 | 2 | 3 {
+  if (leftOut) return 0;
+  if (label === "account_block") return 1;
+  if (label === "request_body_limit") return 2;
+  return 3;
+}
+
+/** Records the terminal post-choice dispatch skip on `run.admitting.dispatchSkip` according to `Tried.skipped` precedence. */
+export function noteDispatchSkip(run: { readonly admitting: Pick<AdmissionState, "dispatchSkip"> }, next: RecordedDispatchSkip): void {
+  const safeReason = ROUTING_DISPATCH_SKIP_REASON_PATTERN.test(next.reason) ? next.reason : "other";
+  const candidate: RecordedDispatchSkip = safeReason === next.reason ? next : { ...next, reason: safeReason };
+  const current = run.admitting.dispatchSkip;
+  if (current === null || candidate.priority >= current.priority) {
+    run.admitting.dispatchSkip = candidate;
+  }
+}
+
+/** Projects internal `RecordedDispatchSkip` to the wire-safe `RoutingDispatchSkip` stored on `request_logs.routing.dispatch_skip`. */
+export function toRoutingDispatchSkip(skip: RecordedDispatchSkip): RoutingDispatchSkip {
+  return {
+    step: skip.step,
+    reason: skip.reason,
+    ...(skip.step === "permit" && skip.permit_reason !== undefined ? { permit_reason: skip.permit_reason } : {}),
+    ...(skip.step === "permit" && skip.borrowing !== undefined ? { borrowing: skip.borrowing } : {}),
+    ...(skip.step === "permit" && skip.shard !== undefined ? { shard: skip.shard } : {}),
+  };
+}
+
 /** The record lists `route` as passed over for `label` (the dispatcher's `skipped`). */
-export function recordPass(run: AttemptRun, route: Route, label: string): void {
+export function recordPass(run: AttemptRun, route: Route, label: string, explicitSkip?: RecordedDispatchSkip): void {
   run.admitting.skippedRoutes.push({ endpointId: route.record.endpointId, reason: label });
   run.admitting.modelPasses += 1;
   if (label !== "circuit" && label !== "relay_decline_rest") run.admitting.recoveryOnly = false;
+  noteDispatchSkip(
+    run,
+    explicitSkip ?? {
+      endpointId: route.record.endpointId,
+      step: dispatchSkipStepOf(label),
+      reason: label,
+      priority: dispatchSkipPriorityOf(label),
+    },
+  );
 }
 
 /**

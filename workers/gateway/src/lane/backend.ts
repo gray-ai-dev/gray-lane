@@ -170,9 +170,15 @@ interface Ended {
 export function serveBackend(input: BackendInput): Response {
   const { envelope, config } = input;
   const route = config === null ? null : backendRouteOf(config, envelope, input.protocol);
-  if (config !== null && route === null) return peerRefusal("route_unconfigured");
+  if (config !== null && route === null) {
+    input.share.release();
+    return peerRefusal("route_unconfigured");
+  }
   const key = PeerAttempts.key(envelope);
-  if (!input.peer.attempts.take(key, input.clock())) return peerOverloaded();
+  if (!input.peer.attempts.take(key, input.clock())) {
+    input.share.release();
+    return peerOverloaded();
+  }
   const hop = new HopStream(input.timers, input.clock, input.cfg.streamClientStallMs);
   const run = new BackendRun(input, route, key, hop);
   input.waitUntil(run.run());
@@ -402,43 +408,47 @@ class BackendRun {
   }
 
   async run(): Promise<void> {
-    let ended: Ended;
     try {
-      ended = await this.#attempt();
-    } catch (error) {
-      // A failure of the lane's own (a bug): whatever was released ends with Gray's error, as `InferenceRun.relayed`'s.
-      console.error(JSON.stringify({ level: "error", event: "lane_backend_failed", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }));
-      const dialed = (this.#call?.feed.dialed().length ?? 0) > 0;
-      ended = { outcome: !dialed ? "not_dialed" : this.#headed && this.#status === 200 ? "cut" : "relay_failed", code: "entry_internal" };
-      this.#replacedError = true;
-      this.#ownEnd = "gray_error";
-      if (ended.outcome === "cut" && this.#stream) await this.#data(errorFrame(this.#input.protocol, "internal_error", 0n));
+      let ended: Ended;
+      try {
+        ended = await this.#attempt();
+      } catch (error) {
+        // A failure of the lane's own (a bug): whatever was released ends with Gray's error, as `InferenceRun.relayed`'s.
+        console.error(JSON.stringify({ level: "error", event: "lane_backend_failed", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }));
+        const dialed = (this.#call?.feed.dialed().length ?? 0) > 0;
+        ended = { outcome: !dialed ? "not_dialed" : this.#headed && this.#status === 200 ? "cut" : "relay_failed", code: "entry_internal" };
+        this.#replacedError = true;
+        this.#ownEnd = "gray_error";
+        if (ended.outcome === "cut" && this.#stream) await this.#data(errorFrame(this.#input.protocol, "internal_error", 0n));
+      }
+      const call = this.#call;
+      // The rid ends at egress and the feed is read through `done` before the receipt is written (S26).
+      await call?.close();
+      if (call !== null) reportViolation(call, this.#input.violation, this.#input.envelope.rid);
+      const declineRetryAfterMs =
+        this.#readsDeclinePacing && ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call !== null
+          ? await this.#declineRetryAfterMs(call)
+          : null;
+      const receipt = call === null ? null : await this.#receipt(call, ended);
+      // The trace goes with the attempt's facts too: an entry that let go of the hop before `end` asks the follow-up for it.
+      const trace = this.#trace(call);
+      this.#input.peer.attempts.done(this.#key, receipt === null ? null : receiptDocument(receipt), trace);
+      if (call !== null) this.#capture(call, ended);
+      if (!this.#headed) await this.#head(this.#status, false);
+      let frame: Uint8Array | null = null;
+      try {
+        frame = peerEndFrame(this.#end(call, ended, receipt, trace, declineRetryAfterMs));
+      } catch (error) {
+        // An `end` the wire refuses (a dialed attempt whose receipt could not be signed, to an entry that does not read
+        // `receipt_refused`): the hop ends without it, which the entry reads as a broken answer (after its commit,
+        // `upstream_stream_interrupted`), with no inner receipt, trace or attempt row (production 2026-11-19/20).
+        console.error(JSON.stringify({ level: "error", event: "lane_backend_end_refused", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }));
+      }
+      if (frame !== null) await this.#hop.write(frame);
+      this.#hop.close();
+    } finally {
+      this.#input.share.release();
     }
-    const call = this.#call;
-    // The rid ends at egress and the feed is read through `done` before the receipt is written (S26).
-    await call?.close();
-    if (call !== null) reportViolation(call, this.#input.violation, this.#input.envelope.rid);
-    const declineRetryAfterMs =
-      this.#readsDeclinePacing && ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call !== null
-        ? await this.#declineRetryAfterMs(call)
-        : null;
-    const receipt = call === null ? null : await this.#receipt(call, ended);
-    // The trace goes with the attempt's facts too: an entry that let go of the hop before `end` asks the follow-up for it.
-    const trace = this.#trace(call);
-    this.#input.peer.attempts.done(this.#key, receipt === null ? null : receiptDocument(receipt), trace);
-    if (call !== null) this.#capture(call, ended);
-    if (!this.#headed) await this.#head(this.#status, false);
-    let frame: Uint8Array | null = null;
-    try {
-      frame = peerEndFrame(this.#end(call, ended, receipt, trace, declineRetryAfterMs));
-    } catch (error) {
-      // An `end` the wire refuses (a dialed attempt whose receipt could not be signed, to an entry that does not read
-      // `receipt_refused`): the hop ends without it, which the entry reads as a broken answer (after its commit,
-      // `upstream_stream_interrupted`), with no inner receipt, trace or attempt row (production 2026-11-19/20).
-      console.error(JSON.stringify({ level: "error", event: "lane_backend_end_refused", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }));
-    }
-    if (frame !== null) await this.#hop.write(frame);
-    this.#hop.close();
   }
 
   /**

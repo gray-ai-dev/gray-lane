@@ -14,17 +14,17 @@ import { type KeylessLimits, confidentialContent } from "../content.ts";
 import { viaEntryOf } from "../entry-forward.ts";
 import type { GateVerdict } from "../gate.ts";
 import { type KeyRateCount, countKeyRate } from "../key-rate.ts";
-import { laneSafeRecord } from "../lane/hooks.ts";
+import { laneSafeLog, laneSafeRecord } from "../lane/hooks.ts";
 import { entryRefusalReasonOf } from "../lane/observability.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { withoutTicket } from "../model-check.ts";
 import { redactedHeaders, redactedQuery } from "../redact.ts";
-import { recordOfFacts } from "../request-routing.ts";
+import { recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
 import { type AdmissionStage, type RequestOutcome, type RequestRecord, attemptRouteCode, contentAttempts, emitRecord, recordDelivery, usageCounters } from "../sinks.ts";
 import type { KeyRecord } from "../snapshot.ts";
 import { settledBy } from "../withheld.ts";
-import { type AttemptRun, settleHeld } from "./attempt.ts";
+import { type AttemptRun, settleHeld, toRoutingDispatchSkip } from "./attempt.ts";
 import { type LaneReceiptRun, finishLane, laneReceipt, restartLaneResponse, stackErrorWritten, withPeerTrace } from "./lane-receipt.ts";
 import type { Attempt, ModelResult } from "./types.ts";
 
@@ -138,6 +138,8 @@ export async function closeRate(run: RecordRun, response: Response): Promise<Res
   run.log.pendingRecord = null;
   run.answer.pendingErrorBody = null;
   run.log.deferRecord = false;
+  run.admitting.dispatchSkip = null;
+  run.admitting.noAttemptRefusal = null;
   if (run.lane !== null) restartLaneResponse(run);
   if (over.code === "api_key_revoked") {
     run.caller.authResult = "revoked";
@@ -223,6 +225,32 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
   settleHeld(run, outcome === "completed");
   run.log.recorded = true;
   run.log.recordedStatus = status;
+  const noAttempt = run.admitting.noAttemptRefusal;
+  run.admitting.noAttemptRefusal = null;
+  if (
+    noAttempt !== null &&
+    run.log.attempts.length === 0 &&
+    code === noAttempt.code &&
+    (status === 503 || (status === 200 && run.answer.headersSent && (outcome === "failed" || outcome === "interrupted")))
+  ) {
+    console.warn(
+      JSON.stringify(
+        laneSafeLog({
+          level: "warn",
+          event: "dispatch_no_attempt_refusal",
+          request_id: run.requestId,
+          code: noAttempt.code,
+          ...(noAttempt.endpointId === undefined ? {} : { endpoint_id: noAttempt.endpointId }),
+          step: noAttempt.step,
+          reason: noAttempt.reason,
+          ...(noAttempt.permit_reason === undefined ? {} : { permit_reason: noAttempt.permit_reason }),
+          ...(noAttempt.borrowing === undefined ? {} : { borrowing: noAttempt.borrowing }),
+          ...(noAttempt.shard === undefined ? {} : { endpoint_shard: noAttempt.shard }),
+          retry_after_s: noAttempt.retryAfterS,
+        }),
+      ),
+    );
+  }
   if (run.lane !== null && status >= 400 && (run.admitting.admission !== "admitted" || run.log.attempts.length === 0)) {
     (run.lane.refusals ?? run.lane.state.refusals)?.record(entryRefusalReasonOf(code, { peerSkippedAll: run.routing.peerSkippedAll }), run.routing.routeClass);
   }
@@ -306,7 +334,16 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
     routingCandidates: run.admitting.routingCandidates,
     // How the request was routed (request_logs.routing): the record of the facts as they stand now; in lane mode the
     // confidential entry's projection, bounded as it leaves the CVM.
-    routing: recordOfFacts(run.routing.routingFacts, run.routing.preferenceLevels, run.routing.preference.order, run.routing.routingEvidence, run.admitting.headReason, run.lane !== null),
+    routing: recordOfFacts(
+      run.routing.routingFacts,
+      run.routing.preferenceLevels,
+      run.routing.preference.order,
+      run.routing.routingEvidence,
+      run.admitting.headReason,
+      run.lane !== null,
+      zeroAttemptSkips({ attempts: run.log.attempts.length, status, code, skipped: run.admitting.skippedRoutes, refusals: run.routing.routeRefusals }),
+      run.log.attempts.length === 0 && run.admitting.dispatchSkip !== null ? toRoutingDispatchSkip(run.admitting.dispatchSkip) : undefined,
+    ),
     ...(run.routing.preferenceRecord === null ? {} : { preference: run.routing.preferenceRecord }),
     ...(run.routing.routingGroup === "" ? {} : { routingGroup: run.routing.routingGroup, rankingBaseAgeMs: run.routing.rankingBaseAgeMs }),
     ...(run.routing.routingEvidence === null ? {} : { routingEvidence: run.routing.routingEvidence }),

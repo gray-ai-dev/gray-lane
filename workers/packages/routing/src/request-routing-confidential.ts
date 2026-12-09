@@ -2,10 +2,52 @@
 // entry's record"): only what may leave the CVM, the rest null. lane-wire's index message holds a record of exactly
 // this shape; the server's request_log/routing_build.rs is the same, for the `request-routing` vectors.
 
-import type { RequestRoutingRecord, RoutingChecks, RoutingExclusion } from "./request-routing.ts";
+import {
+  ROUTING_DISPATCH_PERMIT_REASONS,
+  ROUTING_DISPATCH_SHARD_PATTERN,
+  ROUTING_DISPATCH_SKIP_REASON_PATTERN,
+  ROUTING_DISPATCH_SKIP_STEPS,
+  type OpsRequestRouting,
+  type RequestRoutingRecord,
+  type RoutingChecks,
+  type RoutingDispatchPermitReason,
+  type RoutingDispatchSkip,
+  type RoutingDispatchSkipStep,
+  type RoutingExclusion,
+} from "./request-routing.ts";
 
 /** `checks` when it is one of the words it may be: a fixed word, nothing of the request or a route. */
 const checksOnly = (checks: RoutingChecks | undefined): { readonly checks?: RoutingChecks } => (checks === "unapplied" || checks === "relaxed" ? { checks } : {});
+
+const DISPATCH_SKIP_STEPS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_SKIP_STEPS);
+const DISPATCH_PERMIT_REASONS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_PERMIT_REASONS);
+
+/**
+ * `dispatch_skip` copied member-by-member when valid and `refusal === null`: closed step, closed reason token
+ * (never `client_not_accepted`), and for `step === "permit"` alone its closed permit reason, borrowing flag, and
+ * opaque `<region>/<index>` shard label. Any invalid or extra field is dropped fail-closed.
+ */
+function dispatchSkipOnly(skip: RoutingDispatchSkip | undefined, refusal: OpsRequestRouting["refusal"]): { readonly dispatch_skip?: RoutingDispatchSkip } {
+  if (skip === undefined || skip === null || typeof skip !== "object" || refusal !== null) return {};
+  if (typeof skip.step !== "string" || !DISPATCH_SKIP_STEPS.has(skip.step)) return {};
+  if (typeof skip.reason !== "string" || skip.reason === "client_not_accepted" || !ROUTING_DISPATCH_SKIP_REASON_PATTERN.test(skip.reason)) return {};
+  const step = skip.step as RoutingDispatchSkipStep;
+  const permit_reason =
+    step === "permit" && typeof skip.permit_reason === "string" && DISPATCH_PERMIT_REASONS.has(skip.permit_reason)
+      ? (skip.permit_reason as RoutingDispatchPermitReason)
+      : undefined;
+  const borrowing = step === "permit" && typeof skip.borrowing === "boolean" ? skip.borrowing : undefined;
+  const shard = step === "permit" && typeof skip.shard === "string" && ROUTING_DISPATCH_SHARD_PATTERN.test(skip.shard) ? skip.shard : undefined;
+  return {
+    dispatch_skip: {
+      step,
+      reason: skip.reason,
+      ...(permit_reason === undefined ? {} : { permit_reason }),
+      ...(borrowing === undefined ? {} : { borrowing }),
+      ...(shard === undefined ? {} : { shard }),
+    },
+  };
+}
 
 /** A refusal's exclusion with its own members and no other: it names a requirement or a list, never a route. */
 function exclusionOnly(e: RoutingExclusion): RoutingExclusion {
@@ -58,5 +100,6 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     omitted: 0,
     refusal: record.refusal === null ? null : { exclusion: exclusionOnly(record.refusal.exclusion) },
     ...checksOnly(record.checks),
+    ...dispatchSkipOnly(record.dispatch_skip, record.refusal),
   };
 }

@@ -84,16 +84,25 @@ const withoutFreeDisconnectClass = ({ freeDisconnectClass: _cls, ...a }: RouteAt
 const hasFreeDisconnectClass = (row: RequestIndexMessage["rows"][number]): boolean =>
   row.routeAttempts?.some((a) => a.freeDisconnectClass !== undefined) === true;
 
+/** A routing record without `dispatch_skip`: what a bridge before it knows (the member left out, not null). */
+const hasDispatchSkip = (row: RequestIndexMessage["rows"][number]): boolean =>
+  row.routing !== undefined && row.routing !== null && Object.hasOwn(row.routing, "dispatch_skip");
+
+function withoutDispatchSkip<R extends object>(routing: R): R {
+  const { dispatch_skip: _dispatchSkip, ...rest } = routing as Record<string, unknown>;
+  return rest as R;
+}
+
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
- * was taken, the newest member first: `freeDisconnectClass` (#1691 / Z26), its route attempts' closed-list `code`,
- * delivered images (r25), recorded routing estimates (r29), `inSession` (r28), then its routing records' `checks`.
- * Null when the failure is another, or no row carries a member of that kind: the failure stands. Release Z18's bridge
- * (main f95e9fa2f), the oldest any environment runs or rolls back to, refuses all six: it predates
- * `freeDisconnectClass`, `code`, delivered images, recorded estimates, and `inSession`,
+ * was taken, the newest member first: `dispatch_skip` on `routing`, `freeDisconnectClass` (#1691 / Z26), its route
+ * attempts' closed-list `code`, delivered images (r25), recorded routing estimates (r29), `inSession` (r28), then its
+ * routing records' `checks`. Null when the failure is another, or no row carries a member of that kind: the failure
+ * stands. Release Z18's bridge (main f95e9fa2f), the oldest any environment runs or rolls back to, refuses all seven:
+ * it predates `dispatch_skip`, `freeDisconnectClass`, `code`, delivered images, recorded estimates, and `inSession`,
  * and of `checks` it knows `unapplied` and refuses `relaxed` (2026-11-26, docs/utility-routing.md "Constraints and the
  * price cap"). So an entry at a rolled-back bridge, or before its bridge is deployed, loses only those fields rather
  * than dropping rows. Every other member of a row (the route attempts with their measures and provider failure, the
@@ -104,6 +113,9 @@ type Downgrade = "free_disconnect_class" | "attempt_code" | "delivered_images" |
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(hasDispatchSkip)) {
+    return { message: rows((row) => (hasDispatchSkip(row) ? { ...row, routing: withoutDispatchSkip(row.routing!) } : row)), downgrade: "dispatch_skip" };
+  }
   if (message.rows.some(hasFreeDisconnectClass)) {
     return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutFreeDisconnectClass) })), downgrade: "free_disconnect_class" };
   }

@@ -206,7 +206,8 @@ export type AcquireInputDto = z.infer<typeof acquireInputSchema>;
 export const ENDPOINT_DECLINE_REST_HEADER = "x-gray-endpoint-decline-rest";
 export { ENDPOINT_CLIENT_ADMITTED_HEADER, ENDPOINT_DECLINE_PACING_HEADER, ENDPOINT_MODE_HEADER } from "./signing.ts";
 
-const refusalReasons = ["unconfigured", "withdrawn", "breaker_open", "breaker_recovering", "busy", "circuit", "budget", "retry_concurrency", "resting", "relay_decline_rest"] as const satisfies readonly RefusalReason[];
+export const ENDPOINT_REFUSAL_REASONS = ["unconfigured", "withdrawn", "breaker_open", "breaker_recovering", "busy", "circuit", "budget", "retry_concurrency", "resting", "relay_decline_rest"] as const satisfies readonly RefusalReason[];
+const refusalReasons = ENDPOINT_REFUSAL_REASONS;
 
 /**
  * `AcquireResult`: a permit, or the shard's refusal with what it knows. `resting`, `rests` and `held_rests` (r16) come

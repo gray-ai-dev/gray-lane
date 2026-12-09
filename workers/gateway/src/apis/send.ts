@@ -61,6 +61,7 @@ export function dropEntryBody(run: ApiRunCore): void {
   run.entryForwards = null;
   run.retained.set("request_body", 0);
   run.answerShare.holdBody(0, run.deps.cfg.laneFormHeldMaxBytes);
+  run.answerShare.releaseJsonBody();
 }
 
 /**
