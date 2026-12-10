@@ -5,10 +5,11 @@
 import { classify, countStep, headerReader, noCountStatus } from "@gray/errors";
 import { type JsonObject, toJsonString } from "@gray/json";
 import { checkOfficialUpstream, stackBodyDigest } from "@gray/lane";
-import { COUNT_REPLY_LIMIT } from "@gray/protocol";
+import { type BodyLayout, COUNT_REPLY_LIMIT } from "@gray/protocol";
 import type { Preference } from "@gray/routing";
+import { egressBodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
-import { overStackBody } from "../lane/body-limits.ts";
+import { PEER_DEFAULT_MAX_BODY_BYTES, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, overStackBody } from "../lane/body-limits.ts";
 import { egressCapacity, egressRefused } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { newStackRid, stackPeerHeaders, stackRawQuery } from "../lane/stack.ts";
@@ -24,6 +25,7 @@ export async function attemptPeer(run: CountRunCore, input: {
   readonly received: Uint8Array;
   /** The body as the gateway read it. */
   readonly value?: JsonObject;
+  readonly layout?: BodyLayout | null;
   readonly statedProvider: boolean;
   readonly preference: Preference;
   readonly deadline: number;
@@ -38,7 +40,6 @@ export async function attemptPeer(run: CountRunCore, input: {
     skipRoute(run, route, "lane_stack_unavailable:protocol");
     return { kind: "pass" };
   }
-  if (overStackBody(received.length)) return overStackLimit(run, route);
   const official = checkOfficialUpstream(route.record.url);
   if (!official.ok) {
     skipRoute(run, route, "lane_stack_unavailable:upstream_not_official");
@@ -50,14 +51,16 @@ export async function attemptPeer(run: CountRunCore, input: {
     skipRoute(run, route, "lane_stack_unavailable:peer_unpinned");
     return { kind: "pass" };
   }
-  const hop = peerHopBody(run, received, statedProvider, relayId!, input.value);
+  const peerMax = usable.length === 0 ? PEER_DEFAULT_MAX_BODY_BYTES : Math.max(...usable.map((p) => p.maxBodyBytes));
+  if (overStackBody(received.length, null, peerMax)) return overStackLimit(run, route, peerMax, received.length);
+  const hop = peerHopBody(run, received, statedProvider, relayId!, input.value, input.layout);
   if (hop === null) {
     skipRoute(run, route, "lane_stack_unavailable:stack_rewrite_refused");
     return { kind: "pass" };
   }
-  // The hop carries the entry's declared ops too, and Entry egress refuses a hop body past the stack's 4 MiB: the bytes
-  // measured are the hop's, as inference.ts `stackPlan` measures them.
-  if (overStackBody(received.length, hop.bytes.length)) return overStackLimit(run, route);
+  // Filter peers by their negotiated `max_body_bytes` against both base and hop lengths.
+  const eligible = usable.filter((peer) => !overStackBody(received.length, hop.bytes.length, peer.maxBodyBytes));
+  if (eligible.length === 0) return overStackLimit(run, route, peerMax, Math.max(received.length, hop.bytes.length));
 
   const startedAt = clock();
   const laneBefore = {
@@ -74,7 +77,7 @@ export async function attemptPeer(run: CountRunCore, input: {
   const unsubscribe = run.presence.onLeave(() => controller.abort("client_left"));
 
   const call = peers.call({
-    peers: usable,
+    peers: eligible,
     entry: lane.state.keysetDigest,
     rid: run.peerRid,
     n: attemptIndex + 1,
@@ -118,7 +121,16 @@ export async function attemptPeer(run: CountRunCore, input: {
     if (sent.kind === "unsent") {
       call.close();
       if (call.egressRefusal !== null) {
-        return { kind: "stop", stage: "routes", error: call.egressRefusal === "capacity" ? egressCapacity() : egressRefused() };
+        return {
+          kind: "stop",
+          stage: "routes",
+          error:
+            call.egressRefusal === "capacity"
+              ? egressCapacity()
+              : call.egressRefusal === "body_too_large"
+                ? egressBodyTooLarge(run.protocol, peerMax, Math.max(received.length, hop.bytes.length), VM_BODY_LIMIT_SOURCE)
+                : egressRefused(),
+        };
       }
       if (call.predatesCountHop) {
         // Its stack VMs run a release before the count hop: the route has no counter until they take one, as a route
@@ -139,6 +151,10 @@ export async function attemptPeer(run: CountRunCore, input: {
       const outcome = peerEndedOutcome(sent.end, sent.head, sent.body);
       call.close();
       if (outcome.kind === "not_dialed") {
+        if (outcome.code === "body_over_stack_limit") {
+          call.peer.maxBodyBytes = Math.min(call.peer.maxBodyBytes, STACK_BODY_MAX_BYTES);
+          return overStackLimit(run, route, STACK_BODY_MAX_BYTES, received.length);
+        }
         if (outcome.code === "relay_error_status" && noCountStatus(outcome.relayStatus)) {
           // The relay's container has no count path: it answered 404, 405 or 501 before any vendor call (relay standard
           // section 2), as a route whose API answers the count path so (#972). Its decline (503 `relay_declined`) stays one.

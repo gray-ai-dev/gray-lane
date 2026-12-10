@@ -819,7 +819,7 @@ func (s *server) serveLoginPrompt(rec *responseRecorder, r *http.Request, entry 
 	defer release()
 	entry.RequestBytes = readBytes
 	if err != nil {
-		if errors.Is(err, errBodyBudgetExceeded) {
+		if errors.Is(err, errBodyBudgetExceeded) || errors.Is(err, errLargeBodyCapExceeded) {
 			refuse(errEgressLimit)
 			return
 		}
@@ -1234,10 +1234,8 @@ func (st *signInState) saveRecords() {
 	st.saveRecordsLocked()
 }
 
-// recordFailure increments accountID's failure count and records the closed refusal code in st.records and on disk.
-func (st *signInState) recordFailure(accountID, code string, now time.Time) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
+// ensureRecordLocked returns accountID's pacing record, creating one (evicting the oldest if full). Caller holds st.mu.
+func (st *signInState) ensureRecordLocked(accountID string) *signInRecord {
 	record := st.records[accountID]
 	if record == nil {
 		if len(st.records) >= signInRecordsMax {
@@ -1246,11 +1244,36 @@ func (st *signInState) recordFailure(accountID, code string, now time.Time) {
 		record = &signInRecord{}
 		st.records[accountID] = record
 	}
+	return record
+}
+
+func (st *signInState) recordOKLocked(accountID string, now time.Time) {
+	record := st.ensureRecordLocked(accountID)
+	record.failures, record.last, record.lastOK = 0, &loginOutcome{outcome: "ok", at: now}, now
+}
+
+func (st *signInState) recordFailureLocked(accountID, code string, now time.Time) {
+	record := st.ensureRecordLocked(accountID)
 	if record.failures < loginPacingFailuresMax {
 		record.failures++
 	}
 	record.last = &loginOutcome{outcome: "failed", code: code, at: now}
-	st.saveRecordsLocked()
+}
+
+// recordOKMem resets accountID's failure streak and records a successful exchange in memory without disk I/O.
+// Caller may hold stackOps.mu; disk persistence is performed separately via saveRecords after releasing stackOps.mu.
+func (st *signInState) recordOKMem(accountID string, now time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.recordOKLocked(accountID, now)
+}
+
+// recordFailureMem increments accountID's failure count and records the closed refusal code in memory without disk I/O.
+// Caller may hold stackOps.mu; disk persistence is performed separately via saveRecords after releasing stackOps.mu.
+func (st *signInState) recordFailureMem(accountID, code string, now time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.recordFailureLocked(accountID, code, now)
 }
 
 // adoptPushedPacingMem takes the vault's pacing for a non-password subscription account when egress holds no record
@@ -1287,25 +1310,12 @@ func (c *signInCall) exchanged(ok bool, outcome string) {
 	defer st.mu.Unlock()
 	// The account's token exchanges through the proxy (a password account's are in its sealed sign-in's record).
 	if !c.password {
-		record := st.records[c.account]
-		if record == nil {
-			if len(st.records) >= signInRecordsMax {
-				st.evictOldestRecordLocked()
-			}
-			record = &signInRecord{}
-			st.records[c.account] = record
+		if ok {
+			st.recordOKLocked(c.account, now)
+		} else {
+			st.recordFailureLocked(c.account, outcome, now)
 		}
-		if record != nil {
-			if ok {
-				record.failures, record.last, record.lastOK = 0, &loginOutcome{outcome: "ok", at: now}, now
-			} else {
-				if record.failures < loginPacingFailuresMax {
-					record.failures++
-				}
-				record.last = &loginOutcome{outcome: "failed", code: outcome, at: now}
-			}
-			st.saveRecordsLocked()
-		}
+		st.saveRecordsLocked()
 	}
 	if !c.exchange {
 		return

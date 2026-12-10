@@ -78,7 +78,7 @@ __REPLICA_SERVICES__    # Nothing is reachable through this service: `allow` def
           __WASM_MODULES__
         ],
         # The workspace's compatibility date (workers/README.md, tooling/vitest.ts).
-        compatibilityDate = "2026-10-01",
+        compatibilityDate = "2026-12-07",
         compatibilityFlags = [ "enable_request_signal", "global_fetch_strictly_public" ],
         globalOutbound = "no-network",
         bindings = [
@@ -108,6 +108,7 @@ __EXTRA_TLS_BINDINGS__          ( name = "GUEST_AGENT_URL", text = "__GUEST_AGEN
           ( name = "GATEWAY_FALLBACK_REGION", text = "__GATEWAY_FALLBACK_REGION__" ),
           ( name = "CONSOLE_ORIGIN", text = "__CONSOLE_ORIGIN__" ),__API_BINDINGS__
           ( name = "BODY_PARSE_MAX_BYTES", text = "__BODY_PARSE_MAX_BYTES__" ),
+          ( name = "BODY_RAW_MAX_BYTES", text = "__BODY_RAW_MAX_BYTES__" ),
           ( name = "LANE_POLICY_STEP_MS", text = "__LANE_POLICY_STEP_MS__" ),
           ( name = "LANE_POLICY_FUEL_PER_MS", text = "__LANE_POLICY_FUEL_PER_MS__" ),
           ( name = "LANE_POLICY_OVERHEAD_MS", text = "__LANE_POLICY_OVERHEAD_MS__" ),

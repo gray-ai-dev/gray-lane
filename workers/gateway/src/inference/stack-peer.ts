@@ -8,12 +8,14 @@ import { ApiError, CLIENT_RETRY_AFTER_MAX_SECONDS, type Outcome as RetryOutcome,
 import type { Json } from "@gray/json";
 import { type LaneProtocol, type LaneStackVendor, StackEventDigester, checkOfficialUpstream } from "@gray/lane";
 import { PEER_GATE_REFUSED, PEER_PLAN_CODES, RELAY_ERROR_STATUS_CODE, RELAY_PACING_DECLINED_CODE, STACK_FAULT_WHYS, canonicalRouteAttemptCode, classifyStackNotDialed } from "@gray/lane-wire";
+import type { BodyLayout } from "@gray/protocol";
+import { bodyTooLarge, egressBodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
 import { Dispatcher } from "../dispatcher.ts";
-import { STACK_BODY_MAX_BYTES, overStackBody } from "../lane/body-limits.ts";
+import { PEER_DEFAULT_MAX_BODY_BYTES, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, overStackBody } from "../lane/body-limits.ts";
 import { type PeerHopBody, peerHopBody as composePeerHop } from "../lane/claude-code-user-id.ts";
 import { bodyHashOf, egressCapacity, egressRefused, laneSafeLog } from "../lane/hooks.ts";
-import type { LanePeerCall } from "../lane/peer-model.ts";
+import type { LanePeerCall, Peer } from "../lane/peer-model.ts";
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { stackStreamOptionsUnusable } from "../lane/stack-rewrite.ts";
@@ -49,39 +51,61 @@ export function canonicalNotDialedCode(code: string): string {
   return STACK_NOT_DIALED_CODES.has(code) ? code : "other";
 }
 
+/** Highest advertised `maxBodyBytes` across `peers`, or conservative 4 MiB default when none are present. */
+export function maxPeerBodyLimit(peers: readonly Peer[]): number {
+  if (peers.length === 0) return PEER_DEFAULT_MAX_BODY_BYTES;
+  let max = peers[0]!.maxBodyBytes;
+  for (let i = 1; i < peers.length; i += 1) {
+    if (peers[i]!.maxBodyBytes > max) max = peers[i]!.maxBodyBytes;
+  }
+  return max;
+}
+
+/** Filters `peers` to those whose advertised `maxBodyBytes` can hold both `baseLen` and `hopLen`. */
+export function eligiblePeersForBody(peers: readonly Peer[], baseLen: number, hopLen: number | null = null): Peer[] {
+  return peers.filter((peer) => !overStackBody(baseLen, hopLen, peer.maxBodyBytes));
+}
+
 /**
  * What an attempt at a stack route is made of (S23, docs/confidential-lane-stack-routing.md section 4.5), or why none
  * can be made: the client's bytes held whole (or their zero-retention expanded bytes), a protocol the hop serves, an
- * official upstream, and a usable peer of the route's relay. Only an entry plans one: a stack relay's own VM refuses
- * every customer key (`lane_entry_required`), and a lane with no peers routes no stack route (`laneRoutes`).
+ * official upstream, and a usable peer of the route's relay whose advertised `max_body_bytes` fits the body. Only an
+ * entry plans one: a stack relay's own VM refuses every customer key (`lane_entry_required`), and a lane with no peers
+ * routes no stack route (`laneRoutes`).
  */
 export function stackPlan(run: StackPeerRun, route: Route, o?: Dispatch): StackPlan {
   const peers = entryPeers(run)!;
   const lane = route.record.lane;
   if (run.laneRelays.laneReceived === null) return { ok: false, code: "body_not_held" };
+  const usable = lane === undefined || lane === null ? [] : peers.registry.usable(lane.relayId);
+  if (usable.length === 0) return { ok: false, code: "peer_unpinned" };
+  const peerMax = maxPeerBodyLimit(usable);
   const parsedBody = o?.parsed.value ?? run.zdr.laneZdrRequestBody;
   let expansion: ExpandZeroRetentionResult | null;
   try {
-    expansion = parsedBody === null ? null : laneZdrExpansionFor(run, route.record, parsedBody, STACK_BODY_MAX_BYTES);
+    expansion = parsedBody === null ? null : laneZdrExpansionFor(run, route.record, parsedBody, peerMax);
   } catch (error) {
-    if (error instanceof ExpandedBodyTooLargeError) return { ok: false, code: "body_over_stack_limit" };
+    if (error instanceof ExpandedBodyTooLargeError) return { ok: false, code: "body_over_stack_limit", limitBytes: error.limitBytes };
     throw error;
   }
   const baseBytes = expansion?.changed ? expansion.expandedBytes : run.laneRelays.laneReceived;
-  if (overStackBody(baseBytes.length)) return { ok: false, code: "body_over_stack_limit" };
+  if (overStackBody(baseBytes.length, null, peerMax)) {
+    return { ok: false, code: "body_over_stack_limit", limitBytes: peerMax, actualBytes: baseBytes.length };
+  }
   const official = checkOfficialUpstream(route.record.url);
   if (!official.ok) return { ok: false, code: "upstream_not_official" };
   const protocol = route.record.protocol;
   if (protocol !== "anthropic_messages" && protocol !== "open_ai_chat" && protocol !== "open_ai_responses") return { ok: false, code: "protocol" };
-  const usable = lane === undefined || lane === null ? [] : peers.registry.usable(lane.relayId);
-  if (usable.length === 0) return { ok: false, code: "peer_unpinned" };
   const vendor = laneVendor(official.vendor);
-  const hop = peerHopBody(run, protocol, lane!.relayId, vendor, baseBytes, o?.parsed.value);
+  const hop = peerHopBody(run, protocol, lane!.relayId, vendor, baseBytes, o?.parsed.value, expansion?.changed ? null : o?.parsed.layout);
   if (hop === null) return { ok: false, code: "stack_rewrite_refused" };
-  // The hop carries the entry's declared ops too (a Codex route's `wrap_input_text`), and Entry egress refuses a hop
-  // body past the lane's 4 MiB: the bytes measured are the hop's, as admission measures them (`overStackLimit`).
-  if (overStackBody(baseBytes.length, hop.bytes.length)) return { ok: false, code: "body_over_stack_limit" };
-  return { ok: true, vendor, peers: usable, expansion };
+  // Filter peers by their negotiated `max_body_bytes` against both base and hop lengths so mixed-version
+  // partner relays running 4 MiB patches never receive >4 MiB bodies from Entry CVMs.
+  const eligible = eligiblePeersForBody(usable, baseBytes.length, hop.bytes.length);
+  if (eligible.length === 0) {
+    return { ok: false, code: "body_over_stack_limit", limitBytes: peerMax, actualBytes: Math.max(baseBytes.length, hop.bytes.length) };
+  }
+  return { ok: true, vendor, peers: eligible, expansion };
 }
 
 /**
@@ -94,7 +118,15 @@ export function stackPlan(run: StackPeerRun, route: Route, o?: Dispatch): StackP
  * do not apply (the route is passed over). Cached per relay and vendor: one relay may serve a Responses model on
  * api.openai.com and on chatgpt.com, and only the Codex route's hop body carries the wrap.
  */
-export function peerHopBody(run: StackPeerRun, protocol: LaneProtocol, relayId: string, vendor: LaneStackVendor, baseBytes?: Uint8Array, value?: Json): PeerHopBody | null {
+export function peerHopBody(
+  run: StackPeerRun,
+  protocol: LaneProtocol,
+  relayId: string,
+  vendor: LaneStackVendor,
+  baseBytes?: Uint8Array,
+  value?: Json,
+  layout?: BodyLayout | null,
+): PeerHopBody | null {
   const base = baseBytes ?? run.laneRelays.laneReceived;
   if (base === null || run.lane === null) return null;
   const cacheKey = `${relayId}\u0000${vendor}`;
@@ -105,6 +137,7 @@ export function peerHopBody(run: StackPeerRun, protocol: LaneProtocol, relayId: 
     protocol,
     base,
     ...(value === undefined || base !== run.laneRelays.laneReceived ? {} : { value }),
+    ...(layout === undefined || base !== run.laneRelays.laneReceived ? {} : { layout }),
     stripProvider: run.routing.stripProvider,
     key: run.lane.state.affinityKey,
     owner: key === null ? null : { workspaceId: key.workspaceId, keyId: key.keyId },
@@ -266,6 +299,16 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
   const elapsed = clock() - attempt.startedAt;
   attempt.peer?.close();
   if (outcome.kind === "not_dialed") {
+    if (outcome.egress === "body_too_large") {
+      const cap = maxPeerBodyLimit(attempt.peer === undefined ? [] : [attempt.peer.peer]);
+      const requiredBytes = Math.max(run.facts.requestBytes, attempt.peer?.bodyBytes ?? 0);
+      const error = egressBodyTooLarge(run.protocol, cap, requiredBytes, VM_BODY_LIMIT_SOURCE);
+      endAttempt(run, attempt, unsentOutcome(attempt.permit), false, error.code, {
+        rejected: true,
+        routeAttemptCode: "egress_body_too_large",
+      });
+      return { kind: "stopped", stop: null, error };
+    }
     const cls = classifyStackNotDialed(outcome.code, outcome.egress, outcome.relayStatus);
     const attemptCode = canonicalRouteAttemptCode(outcome.code);
     if (cls === "entry_egress_refusal" && outcome.egress !== undefined) {
@@ -283,6 +326,39 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
         ...(outcome.relayStatus === undefined ? {} : { routeAttemptRelayStatus: outcome.relayStatus }),
       });
       return { kind: "stopped", stop: null, error };
+    }
+    if (outcome.code === "body_over_stack_limit") {
+      // The stack VM (or an older stack egress refusing >4 MiB binary PUT with 400 stack_control_invalid / 413)
+      // could not accept the body size without dialing any vendor. Downgrade the peer's advertised ceiling to
+      // 4 MiB, leave the route unblamed, and let failover try another compatible route (or return 413 in the
+      // client's protocol error shape when no other route can serve it).
+      if (attempt.peer !== undefined) {
+        attempt.peer.peer.maxBodyBytes = Math.min(attempt.peer.peer.maxBodyBytes, STACK_BODY_MAX_BYTES);
+      }
+      const requiredBytes = Math.max(run.facts.requestBytes, attempt.peer?.bodyBytes ?? 0);
+      const error = bodyTooLarge(run.protocol, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, requiredBytes);
+      run.zdr.bodyLimitRefusal = error;
+      abandonLease(run, attempt.route);
+      failAttempt(
+        run,
+        d,
+        attempt,
+        { ...bareOutcome("connect", elapsed), restoredTooLarge: true },
+        error,
+        "request_body_limit",
+        false,
+        false,
+        undefined,
+        true,
+        false,
+        undefined,
+        true,
+        attemptCode,
+      );
+      const relayId = attempt.route.record.lane?.relayId ?? null;
+      const remaining = relayId === null ? [] : eligiblePeersForBody(entryPeers(run)?.registry.usable(relayId) ?? [], requiredBytes);
+      if (remaining.length === 0) d.stallRepeat(attempt.route, "request_body_limit");
+      return { kind: "continue" };
     }
     const pacingRetryAfterMs = cls === "relay_declined" ? outcome.declineRetryAfterMs : undefined;
     const retryAfterMs =

@@ -14,10 +14,10 @@ import type { ChunkTap } from "../relay.ts";
 import type { KeyRecord, RouteRecord } from "../snapshot.ts";
 import { continuesEarlierResponse, laneContinuationConversation, laneContinuationSealed, laneContinuationUnrecorded } from "../lane/hooks.ts";
 import { ExpandedBodyTooLargeError, ResponsesStateTap, SEALED_PAYLOAD_VERSION, expandZeroRetentionContinuation, isInvalidEncryptedContentError, isUnsupportedIncludeEncryptedReasoningError, newContinuationAffinityId, normalizeResponsesInput, openContinuationState, routeEnforcesStoreFalse, sealContinuationState, shouldAddEncryptedReasoningInclude, type CapturedResponsesReply, type ExpandZeroRetentionResult, type SealedResponseState } from "../lane/responses-continuation.ts";
-import { laneBodyCap, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
+import { laneRawBodyCap, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import type { Attempt, Answering } from "./types.ts";
-import { type StackRoutesRun, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
+import { type StackRoutesRun, entryPeers, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
 import { type HoldRun, continuationStoreTiming } from "./hold.ts";
 
 const encoder = new TextEncoder();
@@ -224,13 +224,18 @@ export async function laneDecryptSealedContinuation(
 }
 
 export function laneZdrBodyLimit(run: ZdrRun, route: RouteRecord): number {
-  if (stackRoute(run, route)) return STACK_BODY_MAX_BYTES;
+  if (stackRoute(run, route)) {
+    const relayId = route.lane?.relayId ?? null;
+    const usable = relayId === null ? [] : (entryPeers(run)?.registry.usable(relayId) ?? []);
+    if (usable.length === 0) return STACK_BODY_MAX_BYTES;
+    return Math.max(...usable.map((p) => p.maxBodyBytes));
+  }
   return laneVmBodyLimit(run, run.protocol);
 }
 
-/** The most a lane route other than a stack route is sent of one request in `protocol`: the API's limit within the lane's cap. */
+/** The most a lane route other than a stack route is sent of one request in `protocol`: the API's limit within the lane's raw body cap. */
 export function laneVmBodyLimit(run: ZdrRun, protocol: Protocol): number {
-  return laneBodyCap(protocol, run.lane!.timing.bodyMaxBytes, run.deps.cfg.bodyParseMaxBytes);
+  return laneRawBodyCap(protocol, run.lane!.timing.bodyMaxBytes);
 }
 
 /**
@@ -247,6 +252,19 @@ export function laneZdrExpansionFor(run: ZdrRun, route: RouteRecord, parsedBody:
     !laneZeroRetentionRoute(run, route) ||
     !storesContinuation(run.protocol, parsedBody)
   ) {
+    return null;
+  }
+  // Tier B bodies (> BODY_PARSE_MAX_BYTES) with no sealed continuations to expand skip full AST parsing
+  // in `expandZeroRetentionContinuation`: they already exceed `MAX_SEALED_PLAINTEXT_BYTES` (512 KiB) so
+  // nothing would be expanded or sealed.
+  if (
+    run.laneRelays.laneReceived.length > run.deps.cfg.bodyParseMaxBytes &&
+    run.zdr.laneSealedResponses.size === 0 &&
+    run.zdr.laneSealedItems.size === 0
+  ) {
+    if (run.lane.continuation !== undefined) {
+      run.zdr.laneZdrAffinityId ??= newContinuationAffinityId();
+    }
     return null;
   }
   const addInclude = !run.zdr.zdrSuppressInclude && shouldAddEncryptedReasoningInclude(parsedBody, route);

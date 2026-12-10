@@ -1284,7 +1284,8 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 	outcome := ""
 	var token *loginToken
 	// rejected: the vendor refused a refresh token (a 4xx answer to a refresh_token grant, such as invalid_grant): the
-	// account needs a sign-in now, not once its access token nears its end. A 5xx or a failed connection is not a refusal.
+	// account needs a sign-in now, not once its access token nears its end. Transient 408/429 and 5xx or a failed
+	// connection are not refusals of the refresh token.
 	rejected := false
 	switch {
 	case capture.budgetExceeded:
@@ -1293,7 +1294,9 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 		token, outcome = readLoginToken(capture.body, tokenRule.accountIDClaim, o.now())
 	case forwardCode == "":
 		outcome = loginCodeVendorRejected
-		rejected = capture.status >= 400 && capture.status <= 499 && inList(grants, "refresh_token")
+		rejected = capture.status >= 400 && capture.status <= 499 &&
+			capture.status != http.StatusTooManyRequests && capture.status != http.StatusRequestTimeout &&
+			inList(grants, "refresh_token")
 	case ctx.Err() != nil:
 		outcome = loginCodeTimeout
 	case forwardCode == errClientWrite:
@@ -1321,7 +1324,7 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 	// egress did not keep (a push removed the account or changed its sign-in while the call ran).
 	if token != nil && (seq == 0 || !o.awaitPersisted(r.Context(), accountID, seq)) {
 		call.persistFailed()
-		o.recordTokenFailure(accountID, errLoginPersistPending)
+		o.recordTokenFailureIfUninstalled(accountID, errLoginPersistPending, seq)
 		refuseRaw(errLoginPersistPending, "")
 		return
 	}
@@ -1464,6 +1467,13 @@ func readLoginToken(answer []byte, accountIDClaim bool, now time.Time) (*loginTo
 // recordTokenFailure records a pre-vendor refusal or persist timeout on a token-endpoint call against the account's
 // login pacing (account.login for password accounts; signInState.records for non-password subscription accounts).
 func (o *stackOps) recordTokenFailure(accountID, code string) {
+	o.recordTokenFailureIfUninstalled(accountID, code, 0)
+}
+
+// recordTokenFailureIfUninstalled records code unless seq is non-zero and already installed (closing the race where
+// delayed ack installs seq right as awaitPersisted times out). Updates signInState.records in memory under o.mu before
+// writing sign-in-records.json outside o.mu (matching put and ack).
+func (o *stackOps) recordTokenFailureIfUninstalled(accountID, code string, seq uint64) {
 	if o == nil {
 		return
 	}
@@ -1483,6 +1493,10 @@ func (o *stackOps) recordTokenFailure(accountID, code string) {
 		o.mu.Unlock()
 		return
 	}
+	if seq != 0 && account.token != nil && account.token.seq == seq {
+		o.mu.Unlock()
+		return
+	}
 	if l := account.login; l != nil {
 		if l.failures < loginPacingFailuresMax {
 			l.failures++
@@ -1491,14 +1505,14 @@ func (o *stackOps) recordTokenFailure(accountID, code string) {
 		o.mu.Unlock()
 		return
 	}
-	isSub := subscriptionAccount(account)
 	var st *signInState
-	if o.srv != nil {
+	if subscriptionAccount(account) && o.srv != nil && o.srv.signIn != nil {
 		st = o.srv.signIn
+		st.recordFailureMem(accountID, outcome, now)
 	}
 	o.mu.Unlock()
-	if isSub && st != nil {
-		st.recordFailure(accountID, outcome, now)
+	if st != nil {
+		st.saveRecords()
 	}
 }
 

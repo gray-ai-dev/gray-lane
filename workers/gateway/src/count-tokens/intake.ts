@@ -4,9 +4,8 @@
  */
 import { clientAdmitted } from "@gray/client-apps";
 import { ApiError } from "@gray/errors";
-import { type JsonObject, isObject, readSerdeBytes, setMember } from "@gray/json";
+import { type JsonObject, setMember } from "@gray/json";
 import { API_FORWARD_HEADER } from "@gray/lane-wire";
-import { requestLimit } from "@gray/limits";
 import { ProtocolError, countTarget, inspectedCountRequest, type CanonicalRequest } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, resolveRoutingParams, takeRouting } from "@gray/routing";
 import { providerRef, supplierRef } from "@gray/snapshot";
@@ -19,17 +18,31 @@ import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { entryAnswerUsable, entryServesNative, entryUnreachable, forwardedAnswer, forwardedRequestHeaders, viaEntryOf, type EntryChatForward } from "../entry-forward.ts";
 import { GateCapacity, type GateVerdict } from "../gate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
-import { laneBodyCap, laneJsonBodyReservation, laneJsonPoolBounds, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
+import {
+  CF_COUNT_TOKENS_JSON_HELD_MAX_BYTES,
+  CF_LARGE_BODY_MAX_CONCURRENT,
+  LANE_LARGE_BODY_MAX_CONCURRENT,
+  LARGE_BODY_RETRY_AFTER_SECONDS,
+  STACK_LARGE_BODY_MAX_CONCURRENT,
+  VM_BODY_LIMIT_SOURCE,
+  cfCountTokensBodyCap,
+  laneJsonBodyReservation,
+  laneJsonPoolBounds,
+  laneRawBodyCap,
+  largeBodyGate,
+} from "../lane/body-limits.ts";
+import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { failureNames } from "../lane/run-common.ts";
 import { generationPriceOf } from "../money.ts";
+import { parseCountBodyHeld } from "../parse.ts";
 import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
 import { noProvider, resolveAnthropicBareModel, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
 import { CLIENT_NOT_ACCEPTED, rankDetailed, regionMatches, releaseOutdated, withinMaxPrice, type Route } from "../routes.ts";
 import { routeServes, snapshotTiming, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
-import { handlesInBody } from "../tool-ids.ts";
+import { handlesInBody, handlesInSpan, siteMember } from "../tool-ids.ts";
 import { NO_TRANSLATION, translationRules } from "../translate.ts";
 import { runRoute } from "./attempts.ts";
 import { laneRoutes } from "./lane.ts";
@@ -89,11 +102,23 @@ export async function serveRequest(run: CountRunCore): Promise<Response> {
 export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key: KeyRecord): Promise<Response> {
   const { cfg, clock } = run.deps;
   run.admission = "body";
-  const cap = run.lane === null ? Math.min(Number(requestLimit(run.protocol)), cfg.bodyParseMaxBytes) : laneBodyCap(run.protocol, run.lane.timing.bodyMaxBytes, cfg.bodyParseMaxBytes);
+  const isStack = (run.lane?.stackConfig?.relayId ?? null) !== null;
+  const cap =
+    run.lane === null
+      ? cfCountTokensBodyCap(run.protocol, cfg.bodyParseMaxBytes, run.deps.cfCountTokensMaxBytes)
+      : laneRawBodyCap(run.protocol, run.lane.timing.bodyMaxBytes);
+  const parseMax = Math.min(cfg.bodyParseMaxBytes, cap);
+  const maxLargeConcurrent =
+    run.lane === null
+      ? (run.deps.largeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)
+      : (run.lane.timing.largeBodyMaxConcurrent ?? (isStack ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT));
   const jsonReserve =
     run.lane === null
-      ? null
-      : laneJsonBodyReservation(run.answerShare, laneJsonPoolBounds((run.lane.stackConfig?.relayId ?? null) !== null, run.lane.timing.jsonBodyHeldMaxBytes), key.workspaceId);
+      ? laneJsonBodyReservation(run.answerShare, { pooledBytes: CF_COUNT_TOKENS_JSON_HELD_MAX_BYTES, ownerMaxBytes: CF_COUNT_TOKENS_JSON_HELD_MAX_BYTES })
+      : laneJsonBodyReservation(run.answerShare, laneJsonPoolBounds(isStack, run.lane.timing.jsonBodyHeldMaxBytes), key.workspaceId);
+  const largeBody = largeBodyGate(run.answerShare, maxLargeConcurrent, () => {
+    warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId);
+  });
   const handles = new HandleWatch();
   run.budget.pause();
   const read = await readBody(
@@ -101,11 +126,12 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     {
       protocol: run.protocol,
       limit: cap,
-      parseMax: cap,
+      parseMax,
       rawMax: cap,
       waitMs: cfg.requestBodyMs,
+      largeBody,
       ...(run.lane === null ? {} : { limitSource: VM_BODY_LIMIT_SOURCE }),
-      ...(jsonReserve === null ? {} : { reserve: jsonReserve.reserve }),
+      reserve: jsonReserve.reserve,
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     },
     undefined,
@@ -114,15 +140,15 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   );
   run.budget.resume();
   if (!read.ok) {
-    jsonReserve?.release();
+    jsonReserve.release();
     return renderError(run, read.error, "body");
   }
   const body = read.body;
   if (body.tier === "C") {
-    jsonReserve?.release();
+    jsonReserve.release();
     return renderError(run, new ApiError(413, "request_body_limit"), "body");
   }
-  if (jsonReserve !== null && !jsonReserve.settle(body.length)) {
+  if (!jsonReserve.settle(body.length)) {
     jsonReserve.release();
     return renderError(run, new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"), "body");
   }
@@ -133,21 +159,16 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   run.requestBytes = body.length;
   if (run.lane !== null) run.laneReceived = received;
 
-  // 2. Strict JSON parse.
+  // 2. Strict JSON parse (Tier A whole parse <= BODY_PARSE_MAX_BYTES; Tier B streaming layout > BODY_PARSE_MAX_BYTES).
   run.admission = "parse";
-  let parsedRead: ReturnType<typeof readSerdeBytes>;
-  try {
-    parsedRead = readSerdeBytes(received);
-  } catch {
-    return renderError(run, new ApiError(400, "invalid_json"), "parse");
+  const parsedCount = parseCountBodyHeld(run.protocol, received, parseMax, run.lane !== null);
+  if (!parsedCount.ok) {
+    return renderError(run, parsedCount.error, "parse");
   }
-  if (!isObject(parsedRead.value)) {
-    return renderError(run, new ApiError(400, "invalid_json"), "parse");
-  }
-  if (run.lane !== null && parsedRead.duplicateKeys) {
+  if (run.lane !== null && parsedCount.duplicateKeys) {
     return renderError(run, laneDuplicateKey(), "parse");
   }
-  const value: JsonObject = parsedRead.value;
+  const value: JsonObject = parsedCount.value;
 
   // 3. Routing preference, routing parameters & model target.
   run.admission = "preference";
@@ -192,10 +213,18 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     return renderError(run, scopeRefused, "model_scope");
   }
 
-  // 5. Lane tool-call handles refusal (including inside Gemini generateContentRequest).
+  // 5. Lane tool-call handles refusal (including inside Gemini generateContentRequest and Tier B spans).
   const counted = countedValue(run.protocol, value);
-  if (run.lane !== null && handles.found && handlesInBody(run.protocol, counted).length > 0) {
-    return renderError(run, laneToolHandlesUnsupported(), "parse");
+  if (run.lane !== null && handles.found) {
+    const holds = parsedCount.whole
+      ? handlesInBody(run.protocol, counted).length > 0
+      : (() => {
+          const member = siteMember(run.protocol);
+          const span = member === null ? undefined : parsedCount.layout?.members.find((m) => m.key === member);
+          if (member === null || span === undefined) return false;
+          return handlesInSpan(run.protocol, member, received, span.valueStart, span.valueEnd).sites.length > 0;
+        })();
+    if (holds) return renderError(run, laneToolHandlesUnsupported(), "parse");
   }
 
   // 6. Inspected canonical request & trust gate.
@@ -357,7 +386,11 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   let issuedRoutes: ReadonlySet<string> | null = null;
   if (run.lane === null && handles.found && run.io.toolCallIds !== null) {
     run.admission = "tool_ids";
-    const toolRefused = await resolveToolIds(run, snapshot, key, counted, canonical, body, received);
+    const toolRefused = await resolveToolIds(run, snapshot, key, counted, canonical, body, received, {
+      whole: parsedCount.whole,
+      layout: parsedCount.layout,
+      collapsed: parsedCount.collapsed,
+    });
     if (toolRefused !== null) {
       return renderError(run, toolRefused, "tool_ids");
     }
@@ -404,7 +437,11 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
       model,
       value,
       received,
+      whole: parsedCount.whole,
+      layout: parsedCount.layout,
+      collapsed: parsedCount.collapsed,
       statedProvider,
+      statedRouting,
       preference,
       deadline,
       attemptIndex: index,

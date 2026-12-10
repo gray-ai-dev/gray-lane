@@ -5,10 +5,13 @@
 import type { BlockLease, PermitToken } from "@gray/endpoint";
 import { attemptsAllowed, ERROR_BODY_WAIT_MS, bareOutcome, classify, clientRetrying, headerReader, upstreamUnavailable, type Next } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
+import { requestLimit } from "@gray/limits";
 import type { ApiRequest } from "@gray/media";
 import { Dispatcher } from "../dispatcher.ts";
 import { probeAnswered, releasePermit } from "../endpoints.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
+import { egressBodyTooLarge } from "../body.ts";
+import { VM_BODY_LIMIT_SOURCE, laneRawBodyCap } from "../lane/body-limits.ts";
 import { egressCapacity, egressOwnAnswer, egressRefused, egressSentNothing } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { planPreference } from "../preference.ts";
@@ -230,7 +233,12 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
           // Egress's body budget full is Gray's capacity (429), a request egress refused as handed to it Gray's error
           // (500): the attempt is Gray's own, counted against nothing, and no other route is tried, every route
           // leaving through the same egress.
-          const error = own.kind === "capacity" ? egressCapacity() : egressRefused();
+          const error =
+            own.kind === "capacity"
+              ? egressCapacity()
+              : own.kind === "body_too_large"
+                ? egressBodyTooLarge(run.protocol, run.lane === null ? Number(requestLimit(run.protocol)) : laneRawBodyCap(run.protocol, run.lane.timing.bodyMaxBytes), run.requestBytes, VM_BODY_LIMIT_SOURCE)
+                : egressRefused();
           endAttempt(run, attempt, { kind: "not_counted", reason: permit.probeId !== null ? "not_dispatched" : "gray_error" }, own.kind === "refused" && own.sent, error.code, { rejected: true });
           return fail(run, error, error.code, attempt, 0);
         }

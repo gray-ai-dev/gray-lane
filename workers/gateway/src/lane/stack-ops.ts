@@ -3,6 +3,7 @@ import { STACK_LOGIN_CODES, stackOwnCallSettings, type StackConfigDocument, type
 import {
   authHeaders,
   chatgptAccountId,
+  credentialExpiry,
   egressValue,
   type Credential,
   type RelayVaultLogin,
@@ -409,9 +410,11 @@ export class StackOpsService {
         // would leave from the VM's own address.
         if ((held.egress === undefined) !== (account.proxy_id === null)) continue;
         let fields: Record<string, string>;
+        let expiresAt: bigint | null;
         try {
           if (held.credential.type !== "password" && held.credential.type !== "sign_in") authHeaders(account.vendor, held.credential);
           fields = opsCredentialFields(account.vendor, held.credential);
+          expiresAt = credentialExpiry(held.credential);
         } catch {
           continue;
         }
@@ -431,7 +434,7 @@ export class StackOpsService {
           // it across a re-seal that changed nothing (stack_ops.go carries them while this is not past their `basedOn`).
           credential_version: (held.since ?? held.version).toString(),
           credential: fields,
-          ...(held.credential.expires_at === undefined ? {} : { expires_at_s: held.credential.expires_at }),
+          ...(expiresAt === null ? {} : { expires_at_s: expiresAt }),
           ...(held.egress === undefined || account.proxy_id === null ? {} : { proxy: egressValue(held.egress), proxy_id: account.proxy_id }),
           every_seconds: every,
           models: [...account.models],

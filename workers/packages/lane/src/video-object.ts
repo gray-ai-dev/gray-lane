@@ -27,8 +27,7 @@
  * value after the other was rewritten.
  */
 import { toJsonString } from "@gray/json";
-import { getNodeValue, type Node } from "jsonc-parser";
-import { hasDuplicateMember, nodesOf, parseStrictObject } from "./changes.ts";
+import { getNodeValue, parseTree, type Node, type ParseError } from "jsonc-parser";
 import { decodeUtf8, encodeUtf8 } from "./utf8.ts";
 
 /** Gray's job states: OpenAI's status words. */
@@ -281,6 +280,39 @@ function applyEdits(text: string, edits: readonly Edit[]): string {
   return out + text.slice(at);
 }
 
+function parseStrictObject(text: string): Node | null {
+  const errors: ParseError[] = [];
+  const root = parseTree(text, errors, { disallowComments: true, allowTrailingComma: false, allowEmptyContent: false });
+  if (root === undefined || errors.length > 0 || root.type !== "object") return null;
+  return root;
+}
+
+function nodesOf(node: Node): Node[] {
+  return node.children ?? [];
+}
+
+function hasDuplicateMember(node: Node): boolean {
+  if (node.type === "object") {
+    const seen = new Set<string>();
+    for (const child of nodesOf(node)) {
+      if (child.type !== "property") continue;
+      const key = child.children?.[0];
+      const name = key === undefined ? undefined : getNodeValue(key);
+      if (typeof name === "string") {
+        if (seen.has(name)) return true;
+        seen.add(name);
+      }
+      const value = child.children?.[1];
+      if (value !== undefined && hasDuplicateMember(value)) return true;
+    }
+    return false;
+  }
+  if (node.type === "array") {
+    for (const child of nodesOf(node)) if (hasDuplicateMember(child)) return true;
+  }
+  return false;
+}
+
 /**
  * Reads `bytes` as a provider's `video` object: null when it is not one Gray reads and hands on (not strict UTF-8 JSON,
  * not an object, a member name twice, nested past the bound, or no string `id` and string `status` at its top level).
@@ -298,8 +330,8 @@ export function readVideoObject(bytes: Uint8Array): VideoObject | null {
   let inputMedia: VideoInputMediaUsage | undefined;
   try {
     const parsed = parseStrictObject(text);
-    if (!parsed.ok) return null;
-    root = parsed.root;
+    if (parsed === null) return null;
+    root = parsed;
     const top = membersOf(root);
     if (top === null) return null;
     id = top.find((member) => member.name === "id");

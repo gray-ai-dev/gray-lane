@@ -96,7 +96,7 @@ import type { StackRelayAppend, StackRelayConfig, StackRelayRoute, StackVendor, 
 import { StackDecodeError, stackDecodedBody } from "./stack-coding.ts";
 import { STACK_FAULT_OWNER, relayFaulted, stackFaultWhy, type FaultLike } from "./stack-fault.ts";
 import { STACK_CONVERSATION_HEADER, STACK_ROUTE_MODEL_HEADER } from "./stack-rewrite.ts";
-import { STACK_BODY_MAX_BYTES } from "./body-limits.ts";
+import { LANE_BODY_RAW_MAX_BYTES, RELAY_MAX_BODY_BYTES_HEADER, STACK_BODY_MAX_BYTES } from "./body-limits.ts";
 
 /**
  * The entry's stack mode (docs/confidential-lane-supply-implementation.md S22–S27): one call to the
@@ -527,9 +527,39 @@ export async function queryStackPacingStatus(
   }
 }
 
+/** Exact `Content-Type` header for PR 1B binary stack registration framing (`PUT /v1/stack/requests/<rid>`). */
+export const STACK_BINARY_CONTENT_TYPE = "application/octet-stream";
+
 /**
- * The largest body a `forwarded` record carries: egress's -max-body-bytes, the stack's 4 MiB (body-limits.ts): a body
- * over it is refused before it is forwarded (`egress_body_too_large`).
+ * Encodes a `PUT /v1/stack/requests/<rid>` binary registration frame matching `deploy/tee/egress/stack_control.go`:
+ * `[4-byte big-endian uint32 metaLen][metaLen bytes UTF-8 JSON metadata (no received_b64)][raw received bytes]`.
+ */
+export function encodeStackBinaryRegistration(meta: Readonly<Record<string, unknown>>, received: Uint8Array): Uint8Array {
+  const metaBytes = utf8.encode(JSON.stringify(meta));
+  const frame = new Uint8Array(4 + metaBytes.length + received.length);
+  new DataView(frame.buffer).setUint32(0, metaBytes.length, false);
+  frame.set(metaBytes, 4);
+  frame.set(received, 4 + metaBytes.length);
+  return frame;
+}
+
+/** Extracts the closed `error` string from a short egress JSON refusal body, or null. */
+async function readEgressErrorCode(response: Response): Promise<string | null> {
+  const raw = await readAtMost(response.body, DECLINE_READ_MAX_BYTES);
+  if (raw === null || raw.length === 0) return null;
+  try {
+    const parsed = parseStrictBytes(raw);
+    if (!isObject(parsed)) return null;
+    const code = get(parsed, "error");
+    return typeof code === "string" ? code : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The largest body a `forwarded` record carries by default: 4 MiB (`STACK_BODY_MAX_BYTES`).
+ * Calls with larger received bodies scale up to `LANE_BODY_RAW_MAX_BYTES` (32 MiB).
  */
 export const STACK_FORWARDED_MAX_BYTES = STACK_BODY_MAX_BYTES;
 
@@ -579,9 +609,11 @@ export class StackFeed {
   #notify!: () => void;
   /** Stamps each record as it is taken (S43's trace times). */
   readonly #clock: () => number;
+  readonly #maxForwardedBytes: number;
 
-  constructor(clock: () => number) {
+  constructor(clock: () => number, maxForwardedBytes: number = STACK_FORWARDED_MAX_BYTES) {
     this.#clock = clock;
+    this.#maxForwardedBytes = Math.min(LANE_BODY_RAW_MAX_BYTES, Math.max(STACK_FORWARDED_MAX_BYTES, maxForwardedBytes));
     this.#wake = new Promise<void>((resolve) => (this.#notify = resolve));
   }
 
@@ -748,7 +780,7 @@ export class StackFeed {
         // An empty body's base64 is "", which egress leaves out (`omitempty`).
         const b64 = get(record, "b64");
         const bytes = b64 === undefined && size === 0 ? new Uint8Array(0) : base64Bytes(str(b64));
-        if (bytes.length !== size || size > STACK_FORWARDED_MAX_BYTES) throw new Error("forwarded");
+        if (bytes.length !== size || size > this.#maxForwardedBytes) throw new Error("forwarded");
         attempt.forwarded = { bytes, size };
         return null;
       }
@@ -1022,6 +1054,12 @@ export interface StackCallInput {
   readonly deleteBackoffMaxMs: number;
   /** Where a failed DELETE is reported (one JSON line each); `console.warn` by default. */
   readonly log?: (line: Readonly<Record<string, string | number | null>>) => void;
+  /** Called with the partner relay's `X-Gray-Max-Body-Bytes` response header (if any) on every relay call. */
+  readonly onRelayMaxBodyBytes?: (headerValue: string | null) => void;
+  /** Called with an observed egress body limit (e.g., 4 MiB when an older egress refuses binary PUT). */
+  readonly onEgressMaxBodyBytes?: (limitBytes: number) => void;
+  /** Current advertised body ceiling of this stack VM (`state.advertisedMaxBodyBytes()`); `> 4 MiB` fails closed with 0 PUTs when exceeded. */
+  readonly stackMaxBodyBytes?: number;
 }
 
 /** Why a call's answer was not released, for the record and the error frame. */
@@ -1133,8 +1171,8 @@ export type StackOutcome =
    * (the DELETE or the feed's `done` never came, S32).
    */
   | { readonly kind: "relay_failed"; readonly attempt: StackFeedAttempt | null }
-  /** No attempt reached a vendor: another route may be tried (S25). */
-  | { readonly kind: "not_dialed" };
+  /** No attempt reached a vendor: another route may be tried (S25). `code` names a known refusal like `body_over_stack_limit`. */
+  | { readonly kind: "not_dialed"; readonly code?: "body_over_stack_limit" };
 
 /** How `send` ended: a released answer, the outcome of a failure, or the attempt's own end (deadline, client). */
 export type StackSent = { readonly kind: "answered"; readonly response: Response } | { readonly kind: "failed"; readonly outcome: StackOutcome } | { readonly kind: "aborted" };
@@ -1221,7 +1259,8 @@ export class StackCall {
 
   constructor(input: StackCallInput) {
     this.rid = input.rid;
-    this.feed = new StackFeed(input.clock);
+    const maxForwardedBytes = input.captureForwarded === true ? Math.max(STACK_FORWARDED_MAX_BYTES, input.received.length + 65_536) : STACK_FORWARDED_MAX_BYTES;
+    this.feed = new StackFeed(input.clock, maxForwardedBytes);
     this.endpointId = input.endpointId;
     this.upstreamModel = input.rewrite.model.to;
     this.startedAt = input.clock();
@@ -1234,26 +1273,84 @@ export class StackCall {
   async send(): Promise<StackSent> {
     const input = this.#input;
     try {
-      const registered = await input.egress(`${STACK_EGRESS_ORIGIN}/v1/stack/requests/${this.rid}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          protocol: input.protocol,
-          received_b64: bytesBase64(input.received),
-          query: input.query,
-          headers: input.clientHeaders,
-          vendor: input.vendor,
-          rewrite: input.rewrite,
-          attempts_max: input.attemptsMax,
-          expires_at: input.expiresAt,
-          ...(input.captureForwarded === true ? { forwarded: true } : {}),
-          ...(input.countTokens === true ? { count_tokens: true } : {}),
-        }),
-        signal: input.signal,
-      });
-      await registered.body?.cancel().catch(() => {});
-      // A refusal (`stack_requests_full`, a malformed spec) reached no vendor: another route may go.
-      if (registered.status !== 204) return { kind: "failed", outcome: { kind: "not_dialed" } };
+      const meta: Record<string, unknown> = {
+        protocol: input.protocol,
+        query: input.query,
+        headers: input.clientHeaders,
+        vendor: input.vendor,
+        rewrite: input.rewrite,
+        attempts_max: input.attemptsMax,
+        expires_at: input.expiresAt,
+        ...(input.captureForwarded === true ? { forwarded: true } : {}),
+        ...(input.countTokens === true ? { count_tokens: true } : {}),
+      };
+      const registerUrl = `${STACK_EGRESS_ORIGIN}/v1/stack/requests/${this.rid}`;
+      if (input.received.length <= STACK_BODY_MAX_BYTES) {
+        // Bodies <= 4 MiB always register via legacy JSON `received_b64` (1 PUT, zero wasted 400s or double uploads on pre-PR 1B stacks).
+        const registered = await input.egress(registerUrl, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ...meta, received_b64: bytesBase64(input.received) }),
+          signal: input.signal,
+        });
+        if (registered.status !== 204) {
+          const errCode = await readEgressErrorCode(registered);
+          if (registered.status === 413 || errCode === "egress_body_too_large") {
+            return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+          }
+          // A refusal (`stack_requests_full`, a malformed spec) reached no vendor: another route may go.
+          return { kind: "failed", outcome: { kind: "not_dialed" } };
+        }
+        await registered.body?.cancel().catch(() => {});
+      } else {
+        // Binary `application/octet-stream` registration is used ONLY for >4 MiB bodies on stacks advertising >4 MiB.
+        if (input.stackMaxBodyBytes !== undefined && input.received.length > input.stackMaxBodyBytes) {
+          return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+        }
+        const registered = await input.egress(registerUrl, {
+          method: "PUT",
+          headers: { "content-type": STACK_BINARY_CONTENT_TYPE },
+          body: encodeStackBinaryRegistration(meta, input.received),
+          signal: input.signal,
+        });
+        if (registered.status !== 204) {
+          const errCode = await readEgressErrorCode(registered);
+          if (registered.status === 413 || errCode === "egress_body_too_large") {
+            input.onEgressMaxBodyBytes?.(STACK_BODY_MAX_BYTES);
+            return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+          }
+          // Rolling-upgrade compatibility with older egress binaries (pre-PR 1B): old egress rejects
+          // `application/octet-stream` with `400 stack_control_invalid` (or a proxy with `415`).
+          if (registered.status === 415) {
+            input.onEgressMaxBodyBytes?.(STACK_BODY_MAX_BYTES);
+            return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+          }
+          if (registered.status === 400 && errCode === "stack_control_invalid") {
+            // Modern PR 1B egress also returns `400 stack_control_invalid` for client-influenced metadata
+            // refusals (e.g. >16 KiB header set, control byte, disallowed header, or expired `expires_at`).
+            // Probe with the exact same `meta` and a 2-byte JSON body (`"{}"`, `received_b64: "e30="`):
+            // ONLY a `204` proves egress accepted the metadata in JSON mode and therefore lacks binary framing.
+            const probe = await input.egress(registerUrl, {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ ...meta, received_b64: "e30=" }),
+              signal: input.signal,
+            });
+            await probe.body?.cancel().catch(() => {});
+            if (probe.status === 204) {
+              // Clean up the dummy probe slot without `input.signal` so client abort cannot leak the rid.
+              const cleanup = await input.egress(registerUrl, { method: "DELETE" }).catch(() => null);
+              await cleanup?.body?.cancel().catch(() => {});
+              input.onEgressMaxBodyBytes?.(STACK_BODY_MAX_BYTES);
+              return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+            }
+            return { kind: "failed", outcome: { kind: "not_dialed" } };
+          }
+          // A refusal (`stack_requests_full`, a malformed spec) reached no vendor: another route may go.
+          return { kind: "failed", outcome: { kind: "not_dialed" } };
+        }
+        await registered.body?.cancel().catch(() => {});
+      }
       this.registered = true;
       const feed = await input.egress(`${STACK_EGRESS_ORIGIN}/v1/stack/requests/${this.rid}/events`, { method: "GET", signal: this.#feedAbort.signal });
       if (feed.status !== 200 || feed.body === null) {
@@ -1270,6 +1367,7 @@ export class StackCall {
       try {
         this.#relayCalled = true;
         response = await input.relay(`${STACK_RELAY_ORIGIN}${path}`, { method: "POST", headers: input.headers, body: input.forwarded, signal: this.#relayAbort.signal, redirect: "manual" });
+        input.onRelayMaxBodyBytes?.(response.headers.get(RELAY_MAX_BODY_BYTES_HEADER));
         if (response.status < 200 || response.status > 299) {
           // A container's own error never reaches the client (S24): the vendor's, or Gray's fixed one. Its decline
           // (`relayDeclined`) is named apart; whether it is one is the feed's to say (no vendor dialed, `decided`).
@@ -1672,6 +1770,8 @@ export class StackCall {
     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
     let pending = "";
     let broken = false;
+    const maxForwarded = this.#input.captureForwarded === true ? Math.min(LANE_BODY_RAW_MAX_BYTES, Math.max(STACK_FORWARDED_MAX_BYTES, this.#input.received.length + 65_536)) : STACK_FORWARDED_MAX_BYTES;
+    const feedLineMax = Math.max(FEED_LINE_MAX, 4 * Math.ceil(maxForwarded / 3) + 1024);
     try {
       for (;;) {
         const { done, value } = await reader.read();
@@ -1682,7 +1782,7 @@ export class StackCall {
           pending = pending.slice(at + 1);
           if (line.length > 0) this.feed.takeLine(line);
         }
-        if (pending.length > FEED_LINE_MAX) {
+        if (pending.length > feedLineMax) {
           broken = true;
           break;
         }

@@ -84,9 +84,14 @@ export function classifyContext(run: CountRunCore, model: string, route: Route, 
  * A stack route too small for the body (relay standard v1.7 section 4): passed over as `request_body_limit`, and the
  * client's 413 names the VM's limit when no route is asked (inference/body-limits.ts `overVmLimit`).
  */
-export function overStackLimit(run: CountRunCore, route: Route): AttemptResult {
+export function overStackLimit(
+  run: CountRunCore,
+  route: Route,
+  limitBytes: number = STACK_BODY_MAX_BYTES,
+  actualBytes?: number,
+): AttemptResult {
   skipRoute(run, route, STACK_OVER_LIMIT_SKIP);
-  return { kind: "oversized", error: bodyTooLarge(run.protocol, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE) };
+  return { kind: "oversized", error: bodyTooLarge(run.protocol, limitBytes, VM_BODY_LIMIT_SOURCE, actualBytes) };
 }
 
 export function skipRoute(run: CountRunCore, route: Route, reason: string): void {

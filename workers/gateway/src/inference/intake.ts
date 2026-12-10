@@ -5,10 +5,10 @@
  */
 import type { Placement } from "@gray/content";
 import { ApiError } from "@gray/errors";
-import { type Json, type JsonObject, isObject, readSerdeBytes } from "@gray/json";
+import { type Json, type JsonObject, isObject } from "@gray/json";
 import { API_FORWARD_HEADER, type TicketUseOutcome } from "@gray/lane-wire";
 import { requestLimit } from "@gray/limits";
-import { type CanonicalRequest, outputCandidateCount, unsupportedServiceTier } from "@gray/protocol";
+import { type CanonicalRequest, TooManyMembers, outputCandidateCount, unsupportedServiceTier } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, modeSourceOf, resolveRoutingParams, takeRouting } from "@gray/routing";
 import { HandleWatch } from "@gray/tool-ids";
 import { modelScopeRefusal } from "../auth.ts";
@@ -21,10 +21,21 @@ import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain, entryUnreachable, forwardedAnswer, forwardedRequestHeaders } from "../entry-forward.ts";
 import { admissionUnavailable } from "../key-rate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
-import { VM_BODY_LIMIT_SOURCE, laneBodyCap, laneJsonBodyReservation, laneJsonPoolBounds } from "../lane/body-limits.ts";
+import {
+  CF_LARGE_BODY_MAX_CONCURRENT,
+  LANE_LARGE_BODY_MAX_CONCURRENT,
+  LARGE_BODY_RETRY_AFTER_SECONDS,
+  STACK_LARGE_BODY_MAX_CONCURRENT,
+  VM_BODY_LIMIT_SOURCE,
+  laneJsonBodyReservation,
+  laneJsonPoolBounds,
+  laneRawBodyCap,
+  largeBodyGate,
+} from "../lane/body-limits.ts";
+import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
-import { type ParsedRequest, parseHeld, parseStored } from "../parse.ts";
+import { type ParsedRequest, hasDuplicateKeysBytes, parseHeld, parseStored } from "../parse.ts";
 import { laneServes, layeredOver, modelCheckPinned, modelCheckUnpinned, preferenceFacts, registeredOf, routingRefused, takeTags, unadmitted, unreadableDefault, unreadablePreference, verifiableUpFront } from "../preference.ts";
 import { preferenceLevels, statedOf } from "../request-routing.ts";
 import { resolveAnthropicBareModel } from "../resolution.ts";
@@ -184,11 +195,20 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
   // the existing 413 `request_body_limit` above it once `spool` is undefined. The bytes are kept
   // whole for the lane's own ops and hashes (`laneReceived`); tier A/B already hold them.
   const lane = run.lane;
-  const laneCap = lane === null ? null : laneBodyCap(run.protocol, lane.timing.bodyMaxBytes, cfg.bodyParseMaxBytes);
+  const isStack = (lane?.stackConfig?.relayId ?? null) !== null;
+  const laneCap = lane === null ? null : laneRawBodyCap(run.protocol, lane.timing.bodyMaxBytes);
+  const parseMax = laneCap === null ? cfg.bodyParseMaxBytes : Math.min(cfg.bodyParseMaxBytes, laneCap);
+  const maxLargeConcurrent =
+    lane === null
+      ? (run.deps.largeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)
+      : (lane.timing.largeBodyMaxConcurrent ?? (isStack ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT));
   const jsonReserve =
     lane === null
       ? null
-      : laneJsonBodyReservation(run.answerShare, laneJsonPoolBounds((lane.stackConfig?.relayId ?? null) !== null, lane.timing.jsonBodyHeldMaxBytes), key.workspaceId);
+      : laneJsonBodyReservation(run.answerShare, laneJsonPoolBounds(isStack, lane.timing.jsonBodyHeldMaxBytes), key.workspaceId);
+  const largeBody = largeBodyGate(run.answerShare, maxLargeConcurrent, () => {
+    warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId);
+  });
   // The client's upload and its spool are REQUEST_BODY_MS's, not the pre phase's.
   run.facts.bodyDeadline = clock() + cfg.requestBodyMs;
   run.budget.pause();
@@ -197,9 +217,10 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     {
       protocol: run.protocol,
       limit: laneCap ?? limit,
-      parseMax: cfg.bodyParseMaxBytes,
+      parseMax,
       rawMax: laneCap ?? cfg.bodyRawMaxBytes,
       waitMs: cfg.requestBodyMs,
+      largeBody,
       ...(lane === null ? {} : { limitSource: VM_BODY_LIMIT_SOURCE }),
       ...(jsonReserve === null ? {} : { reserve: jsonReserve.reserve }),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
@@ -272,15 +293,26 @@ export function laneBodyRefusal(run: IntakeRun, bytes: Uint8Array, parsed: Parse
   if (run.lane === null) return null;
   // A Gemini request is served too, on the entry's endpoint routes (docs/design/lane-provider-routes.md sections 2, 7),
   // under the same refusals: Gray forwards its bytes as they came (`laneForwardedFor`).
-  // A duplicate anywhere is the lane's fixed 400. `readSerdeBytes` is the reader the main lane's
-  // own parse uses, so the rule is the same one that decided the body's meaning upstream.
-  const read = readSerdeBytes(bytes);
-  if (read.duplicateKeys) return laneDuplicateKey();
+  // A duplicate anywhere is the lane's fixed 400. Tier A records `duplicateKeys` from `parseClientBody`;
+  // Tier B detects duplicates in streaming mode (`DuplicateKeyScan`) without materializing a conversation AST.
+  let duplicateKeys: boolean;
+  try {
+    duplicateKeys = parsed.duplicateKeys ?? (parsed.whole && parsed.body !== null ? parsed.body.duplicateKeys : hasDuplicateKeysBytes(bytes, run.deps.cfg.bodyParseMaxBytes));
+  } catch (error) {
+    if (error instanceof TooManyMembers) {
+      return new ApiError(413, "request_body_limit")
+        .withMessage(`The request body's JSON members exceed the ${error.limit}-byte limit Gray holds of one request. Send a smaller request.`)
+        .withMeta("limit_bytes", BigInt(error.limit))
+        .withMeta("limit_source", "gateway_memory");
+    }
+    throw error;
+  }
+  if (duplicateKeys) return laneDuplicateKey();
   // `mayHoldHandles` is only a prefilter: it also fires on the escaped `<`/`>` that Go's and
   // Gson's JSON writers emit by default, and on any literal `gtc1_` in ordinary text. The lane
   // refuses only a body that really holds a handle **at a tool-call id site** (F2 hooks-3), which
   // is the search `RequestToolIds.resolve` makes with the same two helpers.
-  if (run.facts.mayHoldHandles && laneBodyHoldsHandles(run, bytes, parsed, read.value)) return laneToolHandlesUnsupported();
+  if (run.facts.mayHoldHandles && laneBodyHoldsHandles(run, bytes, parsed, parsed.value)) return laneToolHandlesUnsupported();
   return null;
 }
 
@@ -345,7 +377,7 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   const parsed =
     body.tier === "C"
       ? await spoolRead(run, () => parseStored(protocol, spoolOpener(run, body), cfg.bodyParseMaxBytes, run.facts.pathModel, cfg.bodyRawMaxBytes, take))
-      : parseHeld(protocol, body.tier, body.bytes, run.facts.pathModel, cfg.bodyParseMaxBytes, take);
+      : parseHeld(protocol, body.tier, body.bytes, run.facts.pathModel, cfg.bodyParseMaxBytes, take, { detectDuplicates: run.lane !== null });
   if (parsed instanceof ApiError) return refuse(run, parsed, preferenceRefused ? "preference" : "parse");
   if (body.tier !== "C") {
     run.facts.requestBody = body.bytes;

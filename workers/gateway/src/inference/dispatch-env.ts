@@ -343,7 +343,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     policy: async (route) => {
       if (run.lane === null) return { kind: "go" };
       const step = await lanePolicyStep(run, o, prepared, route, answerDeadline);
-      if (step.kind === "pass") return { kind: "pass", label: "lane_policy_unavailable" };
+      if (step.kind === "pass") return { kind: "pass", label: step.label ?? "lane_policy_unavailable" };
       if (step.kind === "stop") return { kind: "stop", stop: step.stop, ...(step.error === undefined ? {} : { error: step.error }) };
       return { kind: "go" };
     },

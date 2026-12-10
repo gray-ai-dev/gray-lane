@@ -1,4 +1,4 @@
-import { bridgeCall, COLLATERAL_TARGET, RELEASES_TARGET, releaseListsAnswerOf, type CollateralCa, type CollateralDto, type ReleaseListName, type ReleaseListsAnswer } from "@gray/lane-wire";
+import { bridgeCall, COLLATERAL_TARGET, LANE_BACKGROUND_CALL_MS, RELEASES_TARGET, releaseListsAnswerOf, type CollateralCa, type CollateralDto, type ReleaseListName, type ReleaseListsAnswer } from "@gray/lane-wire";
 import { BridgeClient, type BridgeClientOptions } from "./client.ts";
 
 /**
@@ -7,8 +7,9 @@ import { BridgeClient, type BridgeClientOptions } from "./client.ts";
  * collateral of one platform. Both answer signed data the VM verifies itself; neither is called inside a request's wait
  * (L5). Each call is bounded past the bridge's own upstream bound (LANE_BRIDGE_LISTS_TIMEOUT_MS and
  * LANE_BRIDGE_COLLATERAL_TIMEOUT_MS, 10 s each), so the bridge's `upstream_timeout` is what a slow source answers.
+ * The bound itself is `@gray/lane-wire`'s LANE_BACKGROUND_CALL_MS, which the bridge's settings are checked against.
  */
-export const BACKGROUND_CALL_MS = 15_000;
+export const BACKGROUND_CALL_MS = LANE_BACKGROUND_CALL_MS;
 
 export class BackgroundClient extends BridgeClient {
   constructor(options: BridgeClientOptions) {

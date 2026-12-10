@@ -9,7 +9,46 @@ import (
 	"sync/atomic"
 )
 
-var errBodyBudgetExceeded = errors.New("egress in-flight body budget exceeded")
+const (
+	// largeBodyThresholdBytes is the request body size above which a request must acquire
+	// one of -large-body-max-concurrent concurrency slots before buffering past 4 MiB.
+	// Bodies <= 4 MiB never consume a large-body slot and are never blocked by the cap.
+	largeBodyThresholdBytes = int64(4 << 20)
+)
+
+var (
+	errBodyBudgetExceeded   = errors.New("egress in-flight body budget exceeded")
+	errLargeBodyCapExceeded = errors.New("egress in-flight large-body concurrency cap exceeded")
+)
+
+// largeBodyGate caps the number of concurrently in-flight HTTP request bodies larger than
+// largeBodyThresholdBytes (4 MiB) across the egress process.
+type largeBodyGate struct {
+	max      atomic.Int64
+	inFlight atomic.Int64
+}
+
+func (g *largeBodyGate) tryAcquire() bool {
+	if g == nil {
+		return true
+	}
+	for {
+		cur := g.inFlight.Load()
+		if cur >= g.max.Load() {
+			return false
+		}
+		if g.inFlight.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (g *largeBodyGate) release() {
+	if g == nil {
+		return
+	}
+	g.inFlight.Add(-1)
+}
 
 // bodyBudget bounds the total bytes of request bodies held in memory across all
 // in-flight requests at once (vendor, /route/, /peer/, control and relay-stack).
@@ -41,11 +80,25 @@ func (b *bodyBudget) give(n int64) {
 	}
 }
 
-// bodyHold tracks one request's share of a bodyBudget so it can grow while a
-// chunked body is read and always be released once via defer.
+// bodyHold tracks one request's share of a bodyBudget (and optional large-body
+// concurrency slot) so it can grow while a chunked body is read and always be
+// released once via defer or sentBody.
 type bodyHold struct {
-	budget *bodyBudget
-	bytes  int64
+	budget        *bodyBudget
+	bytes         int64
+	largeGate     *largeBodyGate
+	largeSlotHeld bool
+}
+
+func (h *bodyHold) acquireLargeSlot() bool {
+	if h == nil || h.largeGate == nil || h.largeSlotHeld {
+		return true
+	}
+	if !h.largeGate.tryAcquire() {
+		return false
+	}
+	h.largeSlotHeld = true
+	return true
 }
 
 func (h *bodyHold) grow(n int64) bool {
@@ -69,11 +122,17 @@ func (h *bodyHold) shrink(n int64) {
 }
 
 func (h *bodyHold) free() {
-	if h == nil || h.budget == nil || h.bytes == 0 {
+	if h == nil {
 		return
 	}
-	h.budget.give(h.bytes)
-	h.bytes = 0
+	if h.budget != nil && h.bytes != 0 {
+		h.budget.give(h.bytes)
+		h.bytes = 0
+	}
+	if h.largeSlotHeld {
+		h.largeGate.release()
+		h.largeSlotHeld = false
+	}
 }
 
 func noopRelease() {}
@@ -90,9 +149,13 @@ func (s *server) readRequestBody(r *http.Request, maxBytes int64) ([]byte, int64
 	if r.ContentLength > maxBytes {
 		return nil, 0, noopRelease, errBodyTooLargeRequest
 	}
-	hold := &bodyHold{budget: &s.bodyBudget}
+	hold := &bodyHold{budget: &s.bodyBudget, largeGate: &s.largeBodies}
 	if r.ContentLength > 0 {
+		if r.ContentLength > largeBodyThresholdBytes && !hold.acquireLargeSlot() {
+			return nil, 0, noopRelease, errLargeBodyCapExceeded
+		}
 		if !hold.grow(r.ContentLength) {
+			hold.free()
 			return nil, 0, noopRelease, errBodyBudgetExceeded
 		}
 		body := make([]byte, r.ContentLength)
@@ -115,6 +178,10 @@ func (s *server) readRequestBody(r *http.Request, maxBytes int64) ([]byte, int64
 			return nil, int64(len(body) + n), noopRelease, errBodyTooLargeRequest
 		}
 		if n > 0 {
+			if int64(len(body)+n) > largeBodyThresholdBytes && !hold.acquireLargeSlot() {
+				hold.free()
+				return nil, int64(len(body)), noopRelease, errLargeBodyCapExceeded
+			}
 			var ok bool
 			if body, ok = growBudgeted(body, n, maxBytes, hold); !ok {
 				hold.free()
@@ -137,7 +204,11 @@ func growBudgeted(held []byte, n int, limit int64, hold *bodyHold) ([]byte, bool
 	if need <= int64(cap(held)) {
 		return held, true
 	}
-	size := min(max(2*int64(cap(held)), need), max(limit, need))
+	capLimit := max(limit, need)
+	if hold != nil && hold.largeGate != nil && need <= largeBodyThresholdBytes && capLimit > largeBodyThresholdBytes {
+		capLimit = largeBodyThresholdBytes
+	}
+	size := min(max(2*int64(cap(held)), need), capLimit)
 	if !hold.grow(size - int64(cap(held))) {
 		size = need
 		if !hold.grow(size - int64(cap(held))) {

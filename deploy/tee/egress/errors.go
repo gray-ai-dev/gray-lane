@@ -127,7 +127,14 @@ func writeError(w http.ResponseWriter, status int, body errorBody) {
 	_, _ = w.Write(payload)
 }
 
+// egressLimitRetryAfterSeconds is the Retry-After value (whole seconds) emitted on 503 egress_limit
+// capacity refusals (in-flight body byte budget, large-body concurrency cap, or stack budget).
+const egressLimitRetryAfterSeconds = "2"
+
 func writeRefusal(w http.ResponseWriter, code string) {
+	if code == errEgressLimit {
+		w.Header().Set("Retry-After", egressLimitRetryAfterSeconds)
+	}
 	writeError(w, refusalStatus(code), errorBody{Error: code})
 }
 

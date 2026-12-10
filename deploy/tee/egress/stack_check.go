@@ -216,6 +216,21 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 			return stackCheckDetail{}, "", stackCheckErr(stackPartForwarded, "differs at a member whose name is longer than a receipt path")
 		}
 	}
+	// Extract attemptModel before clearing the parsed top-level maps so both intermediate objectOf maps
+	// are eligible for collection before stackJCSSHA256 streams the canonical SHA-256 of forwarded.
+	var attemptModel *stackAttemptModel
+	if upstreamModel, ok := stringOf(forwardedBody.members["model"]); ok && validStackModelName(upstreamModel) {
+		var requestedModel *string
+		if reqModel, ok := stringOf(receivedBody.members["model"]); ok && validStackModelName(reqModel) {
+			requestedModel = &reqModel
+		}
+		attemptModel = &stackAttemptModel{
+			RequestedModel: requestedModel,
+			UpstreamModel:  upstreamModel,
+		}
+	}
+	receivedBody = stackObject{}
+	forwardedBody = stackObject{}
 	// S26 body_jcs_sha256 is exactly digestStackBody's value (stackJCSSHA256 is its body): the customer's
 	// check computes the same over its replay (@gray/lane's stackBodyDigest). The forwarded body passed
 	// the strict gate, so this is the SHA-256 of its comparison form.
@@ -233,17 +248,6 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 				TextSHA256: hex.EncodeToString(entry.sum[:]),
 				Text:       entry.text,
 			})
-		}
-	}
-	var attemptModel *stackAttemptModel
-	if upstreamModel, ok := stringOf(forwardedBody.members["model"]); ok && validStackModelName(upstreamModel) {
-		var requestedModel *string
-		if reqModel, ok := stringOf(receivedBody.members["model"]); ok && validStackModelName(reqModel) {
-			requestedModel = &reqModel
-		}
-		attemptModel = &stackAttemptModel{
-			RequestedModel: requestedModel,
-			UpstreamModel:  upstreamModel,
 		}
 	}
 	return stackCheckDetail{

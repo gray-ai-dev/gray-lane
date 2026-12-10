@@ -13,7 +13,7 @@ import { DEFAULT_ROUTING_POLICY, type SessionKind, affinityKey, sessionKey } fro
 import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS } from "@gray/snapshot";
 import { admissionOutputCap, selectTranslation, translationTargets } from "@gray/translation";
 import { billedInputOf, bodyWithoutPreviousResponseId, ownBodyHasMedia } from "../billed.ts";
-import type { Body } from "../body.ts";
+import { type Body, formatMiB } from "../body.ts";
 import { viaEntryOf } from "../entry-forward.ts";
 import { continuesEarlierResponse, laneContinuationTranslated } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
@@ -388,7 +388,9 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         response: refuse(
           run,
           new ApiError(413, "request_body_limit")
-            .withMessage(`This model is served through another API here, and Gray translates request bodies of at most ${cfg.bodyParseMaxBytes} bytes; this one is ${body.length} bytes. Send a smaller request.`)
+            .withMessage(
+              `This model is served through another API here, and Gray translates request bodies of at most ${formatMiB(cfg.bodyParseMaxBytes)} (${cfg.bodyParseMaxBytes} bytes); this request is ${formatMiB(body.length)} (${body.length} bytes). Send a smaller request.`,
+            )
             .withMeta("limit_bytes", BigInt(cfg.bodyParseMaxBytes)),
           "translation",
         ),
@@ -405,6 +407,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       stream: canonical.stream,
       upstreams,
       rule: targets.rule,
+      maxBodyBytes: BigInt(cfg.bodyParseMaxBytes),
       // At the entry an endpoint route alone (`entryRules`): a lane relay's route, a relay stack's or a peer's is never a target.
       routes: (upstream) =>
         snapshot.routes.filter(

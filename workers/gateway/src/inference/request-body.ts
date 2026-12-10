@@ -32,6 +32,7 @@ export function releaseRequestBody(run: RequestBodyRun): void {
   run.stackPeer.peerHops.clear();
   run.retained.set("request_body", 0);
   run.answerShare.releaseJsonBody();
+  run.answerShare.releaseLargeBody();
 }
 
 /**

@@ -6,6 +6,7 @@
 import type { JsonObject } from "@gray/json";
 import type { LaneProtocol } from "@gray/lane";
 import { LANE_BRIDGE_CALL_MS } from "@gray/lane-wire";
+import type { BodyLayout } from "@gray/protocol";
 import { CONVERSATION_DOMAIN, deriveAffinity } from "../lane/affinity.ts";
 import { peerHopBody as composePeerHop, type PeerHopBody } from "../lane/claude-code-user-id.ts";
 import { laneOutcomeWord, latencyBand, policyStep } from "../lane/hooks.ts";
@@ -61,7 +62,14 @@ export function laneRoutes(run: CountRunCore, route: RouteRecord): boolean {
  * client stated its routing preference in the body, as on the inference path (`inference.ts` `peerHopBody`). Null
  * when the ops do not apply (the route is passed over).
  */
-export function peerHopBody(run: CountRunCore, received: Uint8Array, statedProvider: boolean, relayId: string, value?: JsonObject): PeerHopBody | null {
+export function peerHopBody(
+  run: CountRunCore,
+  received: Uint8Array,
+  statedProvider: boolean,
+  relayId: string,
+  value?: JsonObject,
+  layout?: BodyLayout | null,
+): PeerHopBody | null {
   const cached = run.peerHops.get(relayId);
   if (cached !== undefined) return cached;
   const key = run.key;
@@ -69,6 +77,7 @@ export function peerHopBody(run: CountRunCore, received: Uint8Array, statedProvi
     protocol: "anthropic_messages",
     base: received,
     ...(value === undefined ? {} : { value }),
+    ...(layout === undefined ? {} : { layout }),
     stripProvider: statedProvider,
     key: run.lane!.state.affinityKey,
     owner: key === null ? null : { workspaceId: key.workspaceId, keyId: key.keyId },

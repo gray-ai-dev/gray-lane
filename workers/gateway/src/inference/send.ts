@@ -5,10 +5,11 @@
 import type { BlockLease } from "@gray/endpoint";
 import { ApiError, ERROR_BODY_WAIT_MS, type Next, bareOutcome, classify, headerReader, stopOfSkip, upstreamUnavailable } from "@gray/errors";
 import { Overlay, geminiOperationUrl } from "@gray/protocol";
+import { bodyTooLarge, egressBodyTooLarge } from "../body.ts";
 import { openCredential } from "../crypto.ts";
 import { Dispatcher } from "../dispatcher.ts";
 import { probeSent, releasePermit } from "../endpoints.ts";
-import { STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
+import { STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { EGRESS_HEADER, type EgressOwnAnswer, LANE_CODES, bodyHashOf, egressCapacity, egressHeader, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneDuplicateKey, laneUpstreamOf, officialUpstream, receiptDraft } from "../lane/hooks.ts";
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
@@ -25,7 +26,7 @@ import { errorBody, unsentOutcome } from "./settle-pure.ts";
 import { peerCall, peerFailed, sendPeer, stackAttemptPlan, stackPlan, stackTap } from "./stack-peer.ts";
 import { laneEndpointKey, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
 import type { Acquired, Answered, Attempt, Dispatch, Prepared, SendResult, Stopped } from "./types.ts";
-import { activateZdrFallback, laneZdrExpansionFor } from "./zdr.ts";
+import { activateZdrFallback, laneVmBodyLimit, laneZdrExpansionFor } from "./zdr.ts";
 import { openLaneSent, resetLaneSent } from "./lane-receipt.ts";
 import { spoolOpener } from "./request-body.ts";
 
@@ -66,7 +67,10 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
     // A body too large for the stack is the request's to change, as at admission (`overRequestLimit`), not a route
     // that cannot be made now: its pass weighs as any other route's too small for the body (`Tried.skipped`).
-    const label = stackPlan.code === "body_over_stack_limit" ? overVmLimit(run, prepared.protocol, STACK_BODY_MAX_BYTES) : `lane_stack_unavailable:${stackPlan.code}`;
+    const label =
+      stackPlan.code === "body_over_stack_limit"
+        ? overVmLimit(run, prepared.protocol, stackPlan.limitBytes ?? STACK_BODY_MAX_BYTES, stackPlan.actualBytes)
+        : `lane_stack_unavailable:${stackPlan.code}`;
     passRoute(run, d, route, label);
     // The repeat of a route that failed, which cannot be made now (an entry's peer left usable only by a re-pin in
     // the background, L5), keeps only itself from the attempt, as a repeat the dispatcher could not acquire does: a
@@ -410,6 +414,12 @@ export function egressAnswered(run: SendRun, d: Dispatcher, attempt: Attempt, ow
       return { kind: "continue" };
     case "capacity": {
       const error = egressCapacity();
+      endAttempt(run, attempt, unsentOutcome(attempt.permit), false, error.code, { rejected: true });
+      return { kind: "stopped", stop: null, error };
+    }
+    case "body_too_large": {
+      const cap = laneVmBodyLimit(run, run.protocol);
+      const error = egressBodyTooLarge(run.protocol, cap, run.facts.requestBytes, VM_BODY_LIMIT_SOURCE);
       endAttempt(run, attempt, unsentOutcome(attempt.permit), false, error.code, { rejected: true });
       return { kind: "stopped", stop: null, error };
     }

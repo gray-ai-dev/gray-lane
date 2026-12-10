@@ -5,7 +5,7 @@
 import { ApiError } from "@gray/errors";
 import { type Json, isObject, readSerdeBytes } from "@gray/json";
 import { requestLimit } from "@gray/limits";
-import type { Protocol, ScrubSpan } from "@gray/protocol";
+import type { BodyLayout, Protocol, ScrubSpan } from "@gray/protocol";
 import { bodyTooLarge } from "../body.ts";
 import type { Route } from "../routes.ts";
 import type { RouteRecord } from "../snapshot.ts";
@@ -16,12 +16,12 @@ import type { TranslatedApi } from "@gray/attest";
 import { planRewrites } from "../lane/plan.ts";
 import { ExpandedBodyTooLargeError, type ExpandZeroRetentionResult } from "../lane/responses-continuation.ts";
 import { type GrayRewriteOp, type LaneProtocol, applyDeclaredChanges, checkOfficialUpstream, translatedForwarded, translationPolicyForRequest } from "@gray/lane";
-import { overStackBody, STACK_BODY_MAX_BYTES, STACK_OVER_LIMIT_SKIP, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
+import { LANE_POLICY_BODY_MAX_BYTES, overStackBody, STACK_BODY_MAX_BYTES, STACK_OVER_LIMIT_SKIP, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import type { Dispatch, Prepared } from "./types.ts";
 import { laneVendor, relayOf } from "./attempt-pure.ts";
 import { laneVmBodyLimit, laneZdrExpansionFor } from "./zdr.ts";
 import { entryPeers, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
-import { type StackPeerRun, peerHopBody } from "./stack-peer.ts";
+import { type StackPeerRun, eligiblePeersForBody, maxPeerBodyLimit, peerHopBody } from "./stack-peer.ts";
 import { laneAppendsFor, laneCodexRoute, laneStoreOffRoute } from "./lane-attempt.ts";
 import { overlayFor } from "./attempt.ts";
 import { spoolOpener } from "./request-body.ts";
@@ -41,6 +41,16 @@ export async function overRequestLimit(run: BodyLimitsRun, o: Dispatch, prepared
   // A stack relay's container is sent the client's own bytes (S23), or their zero-retention expansion, which
   // admission did not measure (GL-29).
   if (stackRoute(run, candidate.record)) return overStackLimit(run, candidate.record, o, prepared.protocol);
+  // WASM relay-policy hard 4 MiB ceiling: skip sealed-credential `lane_relay` routes before
+  // composing forwarded bytes or invoking synchronous `wasmi`, allowing failover to direct/endpoint
+  // or compatible 32 MiB stack routes.
+  if (run.lane !== null && candidate.record.auth === "lane_relay") {
+    const received = run.laneRelays.laneReceived;
+    if (received !== null && received.length > LANE_POLICY_BODY_MAX_BYTES) {
+      overVmLimit(run, prepared.protocol, LANE_POLICY_BODY_MAX_BYTES, received.length);
+      return true;
+    }
+  }
   const laneForwards = run.lane === null || (candidate.record.auth !== "lane_relay" && !laneEndpointRoute(run, candidate.record)) ? null : await laneForwardedFor(run, candidate, prepared, o);
   if (laneForwards !== null) {
     if (!laneForwards.ok) {
@@ -48,11 +58,12 @@ export async function overRequestLimit(run: BodyLimitsRun, o: Dispatch, prepared
       run.zdr.bodyLimitRefusal = laneForwards.error;
       return true;
     }
-    // What the route is sent goes through Gray's confidential VM and its egress, which hold no more than the lane's
-    // cap: a body the declared ops or the appends push past it is too large for the route, as at a stack route.
-    const cap = laneVmBodyLimit(run, prepared.protocol);
+    // What the route is sent goes through Gray's confidential VM and its egress (up to the lane raw cap;
+    // sealed-credential `lane_relay` routes are additionally capped at WASM policy's 4 MiB ceiling).
+    const rawCap = laneVmBodyLimit(run, prepared.protocol);
+    const cap = candidate.record.auth === "lane_relay" ? Math.min(rawCap, LANE_POLICY_BODY_MAX_BYTES) : rawCap;
     if (laneForwards.bytes.length <= cap) return false;
-    overVmLimit(run, prepared.protocol, cap);
+    overVmLimit(run, prepared.protocol, cap, laneForwards.bytes.length);
     return true;
   }
   const ids = run.facts.toolIds;
@@ -75,19 +86,25 @@ export async function overRequestLimit(run: BodyLimitsRun, o: Dispatch, prepared
 export function overStackLimit(run: BodyLimitsRun, route: RouteRecord, o: Dispatch, protocol: Protocol): boolean {
   const received = run.laneRelays.laneReceived;
   if (received === null) return false;
+  const relayId = route.lane?.relayId ?? null;
+  const usable = relayId === null ? [] : (entryPeers(run)?.registry.usable(relayId) ?? []);
+  const peerMax = maxPeerBodyLimit(usable);
   let expansion: ExpandZeroRetentionResult | null;
   try {
-    expansion = laneZdrExpansionFor(run, route, o.parsed.value, STACK_BODY_MAX_BYTES);
+    expansion = laneZdrExpansionFor(run, route, o.parsed.value, peerMax);
   } catch (error) {
     if (!(error instanceof ExpandedBodyTooLargeError)) throw error;
     overVmLimit(run, protocol, error.limitBytes);
     return true;
   }
   const baseBytes = expansion?.changed ? expansion.expandedBytes : received;
-  // The hop is composed (and cached for the attempt) only for a base that fits.
-  const hopLen = overStackBody(baseBytes.length) ? null : (peerHopBytes(run, route, baseBytes, o.parsed.value)?.length ?? null);
-  if (!overStackBody(baseBytes.length, hopLen)) return false;
-  overVmLimit(run, protocol, STACK_BODY_MAX_BYTES);
+  // The hop is composed (and cached for the attempt) only for a base that fits at least one usable peer.
+  const hopLen = overStackBody(baseBytes.length, null, peerMax)
+    ? null
+    : (peerHopBytes(run, route, baseBytes, o.parsed.value, expansion?.changed ? null : o.parsed.layout)?.length ?? null);
+  const fits = usable.length === 0 ? !overStackBody(baseBytes.length, hopLen, STACK_BODY_MAX_BYTES) : eligiblePeersForBody(usable, baseBytes.length, hopLen).length > 0;
+  if (fits) return false;
+  overVmLimit(run, protocol, peerMax, Math.max(baseBytes.length, hopLen ?? 0));
   return true;
 }
 
@@ -96,21 +113,21 @@ export function overStackLimit(run: BodyLimitsRun, route: RouteRecord, o: Dispat
  * the attempt sends what admission measured); null on a stack VM, or for a route `stackPlan` passes over for another
  * reason (no official upstream, a protocol the hop does not serve, ops that do not apply).
  */
-export function peerHopBytes(run: BodyLimitsRun, route: RouteRecord, baseBytes: Uint8Array, value: Json): Uint8Array | null {
+export function peerHopBytes(run: BodyLimitsRun, route: RouteRecord, baseBytes: Uint8Array, value: Json, layout?: BodyLayout | null): Uint8Array | null {
   const lane = route.lane;
   if (entryPeers(run) === null || lane === undefined || lane === null) return null;
   const official = checkOfficialUpstream(route.url);
   const protocol = route.protocol;
   if (!official.ok || (protocol !== "anthropic_messages" && protocol !== "open_ai_chat" && protocol !== "open_ai_responses")) return null;
-  return peerHopBody(run, protocol, lane.relayId, laneVendor(official.vendor), baseBytes, value)?.bytes ?? null;
+  return peerHopBody(run, protocol, lane.relayId, laneVendor(official.vendor), baseBytes, value, layout)?.bytes ?? null;
 }
 
 /**
  * Notes the 413 of a route the body is too large for in Gray's confidential VM (`limitBytes`), and gives the label
  * the route is passed over with: `request_body_limit`, which the request stops with when no other route is left.
  */
-export function overVmLimit(run: BodyLimitsRun, protocol: Protocol, limitBytes: number): typeof STACK_OVER_LIMIT_SKIP {
-  run.zdr.bodyLimitRefusal = bodyTooLarge(protocol, limitBytes, VM_BODY_LIMIT_SOURCE);
+export function overVmLimit(run: BodyLimitsRun, protocol: Protocol, limitBytes: number, actualBytes?: number): typeof STACK_OVER_LIMIT_SKIP {
+  run.zdr.bodyLimitRefusal = bodyTooLarge(protocol, limitBytes, VM_BODY_LIMIT_SOURCE, actualBytes);
   return STACK_OVER_LIMIT_SKIP;
 }
 
@@ -159,7 +176,7 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
   const key = `${relayId ?? "\u0001endpoint"}\u0000${route.record.upstreamModel}\u0000${plan.codex ? "codex" : ""}\u0000${plan.storeOff ? "store_off" : ""}\u0000${plan.cap === null ? "" : `${plan.cap.field}=${plan.cap.value}`}\u0000${expansion?.changed ? expansion.expandedBodySha256 : ""}\u0000${appends.map((a) => `${a.templateId}:${a.position}:${a.text}`).join("\u0001")}`;
   let forwarded = run.laneRelays.laneForwarded.get(key);
   if (forwarded === undefined) {
-    const composed = forwardedBody(baseBytes, prepared.protocol, plan, appends);
+    const composed = forwardedBody(baseBytes, prepared.protocol, plan, appends, expansion?.changed ? null : o.parsed.layout);
     forwarded =
       composed.ok && expansion?.changed
         ? {

@@ -1129,7 +1129,13 @@ export class Dispatcher {
     // can only target a relay that already served an attempt, so a relay without a policy now had it cleared
     // mid-request: never refused, passed by.
     const policy = await env.policy(target);
-    if (policy.kind === "pass") return { kind: "stop", stop: "no_route" };
+    if (policy.kind === "pass") {
+      if (policy.label === "request_body_limit") {
+        this.passRoute(env, target, policy.label);
+        return { kind: "stop", stop: "request_body_limit" };
+      }
+      return { kind: "stop", stop: "no_route" };
+    }
     if (policy.kind === "stop") return { kind: "refused", stop: policy.stop, ...(policy.error === undefined ? {} : { error: policy.error }) };
     // A route that took this body before takes it again; one that can never take it is passed over before any wait.
     if (!this.tried.wasSent(target)) {

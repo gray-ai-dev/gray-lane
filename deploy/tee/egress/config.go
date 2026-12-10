@@ -17,9 +17,13 @@ import (
 // short before the gateway's own deadline does, or a slow-but-legal attempt
 // would look like a transport failure created by the TEE.
 //
-// workers/packages/config/src/index.ts:
+// workers/packages/config/src/gateway.ts:
 //   - BODY_PARSE_MAX_BYTES: default 4,194,304 (4 MiB), min 1 MiB, max 16 MiB.
-//     The lane's body cap (DESIGN-lane-gateway-v2.md section B3) is this row.
+//     The lane's parsed tier-A body cap (DESIGN-lane-gateway-v2.md section B3).
+//   - BODY_RAW_MAX_BYTES: min 1 MiB, max 64 MiB. The lane's raw tier-B body cap;
+//     egress allows up to 32 MiB (Anthropic's ANTHROPIC_REQUEST_BYTES = 32 MiB) on
+//     the vendor, peer and stack paths while /route/ allows up to 64 MiB via
+//     -route-max-body-bytes.
 //   - REQUEST_BODY_MS: default 600,000 (10 min).
 //   - UPSTREAM_HEADER_MS: default 600,000 (10 min), max 3,600,000 (1 h).
 //   - UPSTREAM_SILENCE_MS: default 600,000 (10 min), max 3,600,000 (1 h).
@@ -34,8 +38,8 @@ const (
 	defaultSocketPath = "/run/egress.sock"
 
 	defaultMaxBodyBytes = int64(4 << 20)  // 4,194,304: BODY_PARSE_MAX_BYTES default
-	minMaxBodyBytes     = int64(1 << 20)  // 1 MiB: BODY_PARSE_MAX_BYTES min
-	maxMaxBodyBytes     = int64(16 << 20) // 16 MiB: BODY_PARSE_MAX_BYTES max
+	minMaxBodyBytes     = int64(1 << 20)  // 1 MiB: BODY_PARSE_MAX_BYTES / BODY_RAW_MAX_BYTES min
+	maxMaxBodyBytes     = int64(32 << 20) // 32 MiB: Anthropic ANTHROPIC_REQUEST_BYTES max (tier-B raw body cap)
 
 	// -route-max-body-bytes is the endpoint routes' own body bound (docs/design/standard-media-at-entry.md §2.3): a
 	// /route/ request carries the entry's media forms (LANE_FORM_MAX_BYTES, proposed 25 MiB, to be measured on staging,
@@ -51,6 +55,12 @@ const (
 	// floored at max(-max-body-bytes, -route-max-body-bytes)).
 	defaultMaxInflightBodyBytes = int64(128 << 20)
 	maxMaxInflightBodyBytes     = int64(1 << 30)
+
+	// -large-body-max-concurrent bounds how many HTTP request bodies larger than largeBodyThresholdBytes (4 MiB)
+	// may be held in flight concurrently per egress process across all paths. Bodies <= 4 MiB never consume a slot.
+	defaultLargeBodyMaxConcurrent = 4
+	minLargeBodyMaxConcurrent     = 1
+	maxLargeBodyMaxConcurrent     = 64
 
 	defaultPhaseTimeout = 10 * time.Minute // UPSTREAM_HEADER_MS default
 	minPhaseTimeout     = 10 * time.Minute // never shorter than the gateway's header wait
@@ -102,8 +112,13 @@ const (
 	maxStackMaxBytes     = int64(1 << 30)
 	// stackMemoryHeadroomCap caps the Go runtime headroom required above -stack-max-bytes and the in-flight
 	// body budget when both -relay-listen and -memory-limit are set (headroom is
-	// min(stackMaxBytes/4, stackMemoryHeadroomCap), i.e. 32 MiB at the 192 MiB default). compose.stack.yaml's
-	// 288 MiB limit is exactly 192 MiB of stack budget, 64 MiB of in-flight bodies and this headroom.
+	// min(stackMaxBytes/4, stackMemoryHeadroomCap), i.e. 32 MiB at both the 192 MiB default and the 320 MiB
+	// 32 MiB-body profile). Exact budget math:
+	//   - 4 MiB compose.stack.yaml: 192 MiB stack + 32 MiB headroom + 64 MiB default inflight = 288 MiB limit.
+	//   - 32 MiB stack profile (-max-body-bytes 33554432 -stack-max-bytes 335544320 -memory-limit 536870912):
+	//     320 MiB stack + 32 MiB headroom + 128 MiB default inflight = 480 MiB <= 512 MiB limit.
+	//   - 32 MiB entry profile (-max-body-bytes 33554432 -route-max-body-bytes 67108864
+	//     -max-inflight-body-bytes 402653184 -memory-limit 536870912): 384 MiB inflight + 128 MiB runtime = 512 MiB.
 	stackMemoryHeadroomCap = int64(32 << 20)
 
 	defaultStackMaxRequests = 1024
@@ -271,6 +286,8 @@ type config struct {
 	// 0 selects the default (128 MiB, capped to -memory-limit when lower, floored at largestBodyBytes). Read it
 	// through inflightBodyBudget.
 	maxInflightBodyBytes int64
+	// largeBodyMaxConcurrent caps concurrently in-flight request bodies larger than 4 MiB (-large-body-max-concurrent).
+	largeBodyMaxConcurrent int
 	// signInKeyDir and signInBundle (signin_ca.go, docs/design/relay-sign-in-in-vm.md D1): the egress-only memory volume
 	// the sign-in CA's key and certificate live on, and the file on the relay's read-only memory volume egress writes
 	// the trust bundle to (the system roots and the sign-in CA). Both or neither, both absolute, with -relay-listen.
@@ -302,6 +319,7 @@ func defaultConfig() config {
 	return config{
 		socketPath:                         defaultSocketPath,
 		maxBodyBytes:                       defaultMaxBodyBytes,
+		largeBodyMaxConcurrent:             defaultLargeBodyMaxConcurrent,
 		dialTimeout:                        defaultPhaseTimeout,
 		tlsHandshakeTimeout:                defaultPhaseTimeout,
 		responseHeaderTimeout:              defaultPhaseTimeout,
@@ -408,6 +426,7 @@ func parseConfig(args []string, out io.Writer) (config, error) {
 	fs.Var((*suffixList)(&cfg.routeDenySuffixes), "route-deny-suffix", "a zone no route table row's host may be or be under; repeatable or comma-separated (needs -routes)")
 	fs.Int64Var(&cfg.routeMaxBodyBytes, "route-max-body-bytes", cfg.routeMaxBodyBytes, "largest /route/ request body accepted, in bytes (0: -max-body-bytes; needs -routes)")
 	fs.Int64Var(&cfg.maxInflightBodyBytes, "max-inflight-body-bytes", cfg.maxInflightBodyBytes, "most request body bytes held across all in-flight requests at once (0: 128 MiB, bounded by -memory-limit)")
+	fs.IntVar(&cfg.largeBodyMaxConcurrent, "large-body-max-concurrent", cfg.largeBodyMaxConcurrent, "most in-flight request bodies larger than 4 MiB held concurrently")
 	addExtraRootCAFlag(fs, &cfg)
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
@@ -448,6 +467,9 @@ func (c config) validate() error {
 	}
 	if c.maxBodyBytes < minMaxBodyBytes || c.maxBodyBytes > maxMaxBodyBytes {
 		return fmt.Errorf("max-body-bytes must be between %d and %d", minMaxBodyBytes, maxMaxBodyBytes)
+	}
+	if c.largeBodyMaxConcurrent < minLargeBodyMaxConcurrent || c.largeBodyMaxConcurrent > maxLargeBodyMaxConcurrent {
+		return fmt.Errorf("large-body-max-concurrent must be between %d and %d", minLargeBodyMaxConcurrent, maxLargeBodyMaxConcurrent)
 	}
 	if c.dialTimeout < minPhaseTimeout || c.dialTimeout > maxPhaseTimeout {
 		return fmt.Errorf("dial-timeout must be between %s and %s", minPhaseTimeout, maxPhaseTimeout)

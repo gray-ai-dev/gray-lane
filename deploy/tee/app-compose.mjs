@@ -12,8 +12,8 @@
 //
 //   node deploy/tee/app-compose.mjs \
 //     --deploy-env testnet \
-//     --tls-domain lane-staging.usefallback.com \
-//     --bridge-url https://gray-lane-staging.example.workers.dev \
+//     --tls-domain lane-staging.gray.ai \
+//     --bridge-url https://lane-bridge-staging.gray.ai \
 //     --keyset-not-after 1798761600 \
 //     --image ghcr.io/gray-ai-dev/gray-lane@sha256:<64 hex>
 //
@@ -373,6 +373,11 @@ export const ROUTE_DENY_SUFFIX = "usefallback.com,gray.ai";
  */
 export const ROUTE_MAX_BODY_FLAG = "-route-max-body-bytes";
 export const ROUTE_MAX_BODY_BYTES_MAX = 64 * 1024 * 1024;
+/**
+ * Largest `-max-body-bytes` egress accepts (deploy/tee/egress/config.go `maxMaxBodyBytes`, 32 MiB,
+ * matching Anthropic's ANTHROPIC_REQUEST_BYTES). Above it egress refuses to start.
+ */
+export const EGRESS_MAX_BODY_BYTES_MAX = 32 * 1024 * 1024;
 /**
  * docs/design/standard-media-at-entry.md §2.3, default layout only: what egress holds of request bodies at once
  * (`-max-inflight-body-bytes`, past which it answers 503 egress_limit) and its Go runtime's soft memory limit
@@ -2624,38 +2629,64 @@ for (const [list, names] of [
 
 /**
  * Routing PR 9: egress's -max-body-bytes is at least the lane's body cap. The lane accepts a body of at most
- * BODY_PARSE_MAX_BYTES (`inference.ts` laneCap, `peer-routes.ts`; also `requestLimit`'s, which is never larger here),
- * and every byte of it crosses egress: to the vendor, to a stack VM over the peer hop (an entry forwards the client's
- * exact bytes), and in the stack layout to egress's registration. A lower egress bound would refuse a body the lane
- * accepted after its admission. Both are literals here (the egress flag spelled once), each inside its own bounds.
+ * BODY_PARSE_MAX_BYTES (and, when declared, BODY_RAW_MAX_BYTES for tier-B raw bodies, which must stay inside
+ * @gray/config's 1 MiB..64 MiB bounds and be at least BODY_PARSE_MAX_BYTES), and every byte of it crosses egress:
+ * to the vendor, to a stack VM over the peer hop (an entry forwards the client's exact bytes), and in the stack
+ * layout to egress's registration. A lower egress bound would refuse a body the lane accepted after its admission.
+ * Both are literals here (the egress flag spelled once), each inside its own bounds.
  */
 function checkBodyCap(services, label, problems) {
   const lane = services.get("lane");
   const egress = services.get("egress");
   if (!isMap(lane) || !isMap(egress)) return;
-  const raw = environmentOf(lane).get("BODY_PARSE_MAX_BYTES");
-  if (raw === undefined) {
+  const laneEnv = environmentOf(lane);
+  const parseRaw = laneEnv.get("BODY_PARSE_MAX_BYTES");
+  if (parseRaw === undefined) {
     problems.push(`${label}: lane has no BODY_PARSE_MAX_BYTES literal: the lane's body cap, which egress's -max-body-bytes must cover (routing PR 9)`);
     return;
   }
-  const problem = boundedIntProblem("BODY_PARSE_MAX_BYTES", raw, "bytes", "bytes");
-  if (problem !== null) {
-    problems.push(`${label}: lane.BODY_PARSE_MAX_BYTES ${problem}`);
+  const parseProblem = boundedIntProblem("BODY_PARSE_MAX_BYTES", parseRaw, "bytes", "bytes");
+  if (parseProblem !== null) {
+    problems.push(`${label}: lane.BODY_PARSE_MAX_BYTES ${parseProblem}`);
     return;
+  }
+  const parseBytes = Number(parseRaw);
+  const rawMax = laneEnv.get("BODY_RAW_MAX_BYTES");
+  let capName = "BODY_PARSE_MAX_BYTES";
+  let capRaw = parseRaw;
+  let capBytes = parseBytes;
+  if (rawMax !== undefined) {
+    const rawProblem = boundedIntProblem("BODY_RAW_MAX_BYTES", rawMax, "bytes", "bytes");
+    if (rawProblem !== null) {
+      problems.push(`${label}: lane.BODY_RAW_MAX_BYTES ${rawProblem}`);
+      return;
+    }
+    const rawBytes = Number(rawMax);
+    if (rawBytes < parseBytes) {
+      problems.push(`${label}: lane.BODY_RAW_MAX_BYTES ${rawMax} is below lane.BODY_PARSE_MAX_BYTES ${parseRaw}: BODY_RAW_MAX_BYTES must be at least BODY_PARSE_MAX_BYTES (@gray/config)`);
+      return;
+    }
+    if (rawBytes > parseBytes) {
+      capName = "BODY_RAW_MAX_BYTES";
+      capRaw = rawMax;
+      capBytes = rawBytes;
+    }
   }
   const command = egress.get("command");
   if (!isList(command) || !command.every((arg) => typeof arg === "string")) return;
   const at = command.flatMap((arg, index) => (goFlag("max-body-bytes").test(arg) ? [index] : []));
   if (at.length !== 1) {
-    problems.push(`${label}: egress.command ${at.length === 0 ? "has no" : "repeats"} -max-body-bytes; the gate holds one literal to the lane's body cap (BODY_PARSE_MAX_BYTES ${raw})`);
+    problems.push(`${label}: egress.command ${at.length === 0 ? "has no" : "repeats"} -max-body-bytes; the gate holds one literal to the lane's body cap (${capName} ${capRaw})`);
     return;
   }
   const flag = command[at[0]];
   const value = flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : command[at[0] + 1];
   if (value === undefined || !/^[1-9][0-9]*$/.test(value)) {
     problems.push(`${label}: egress's -max-body-bytes is not a whole number of bytes`);
-  } else if (Number(value) < Number(raw)) {
-    problems.push(`${label}: egress's -max-body-bytes ${value} is below the lane's body cap BODY_PARSE_MAX_BYTES ${raw}: egress would refuse a body the lane accepted (routing PR 9)`);
+  } else if (Number(value) < capBytes) {
+    problems.push(`${label}: egress's -max-body-bytes ${value} is below the lane's body cap ${capName} ${capRaw}: egress would refuse a body the lane accepted (routing PR 9)`);
+  } else if (Number(value) > EGRESS_MAX_BODY_BYTES_MAX) {
+    problems.push(`${label}: egress's -max-body-bytes ${value} is above ${EGRESS_MAX_BODY_BYTES_MAX}, the most egress takes (deploy/tee/egress/config.go): it would refuse to start`);
   }
 }
 

@@ -29,6 +29,24 @@ export function pauseMs(timers: Pick<StreamTimers, "setTimeout" | "clearTimeout"
   });
 }
 
+/** Emits one structured, content-free warning line through `laneSafeLog` via the single shared `console.warn` emitter. */
+export function emitLaneSafeWarn(event: Record<string, unknown>): void {
+  console.warn(JSON.stringify(laneSafeLog(event)));
+}
+
+/** Emits one structured `large_body_concurrency_rejected` warning with zero raw body or secret fields. */
+export function warnLargeBodyConcurrencyRejected(retryAfterS: number, requestId?: string): void {
+  emitLaneSafeWarn({
+    level: "warn",
+    event: "large_body_concurrency_rejected",
+    ...(requestId === undefined ? {} : { request_id: requestId }),
+    stage: "body",
+    code: "gateway_capacity",
+    status: 503,
+    retry_after_s: retryAfterS,
+  });
+}
+
 /**
  * Emits one structured, content-free `warn` line when a confidential lane request spends more than
  * {@link LANE_BRIDGE_PRE_WORK_WARN_MS} in Gray bridge pre-work before its first upstream dial (or pre-phase refusal),
@@ -44,19 +62,15 @@ export function warnSlowBridgePreWork(
   if (rounded <= LANE_BRIDGE_PRE_WORK_WARN_MS) return false;
   const acquireMs = Math.round(Math.max(0, timing?.acquireMs ?? 0));
   const pickMs = Math.round(Math.max(0, timing?.pickMs ?? 0));
-  console.warn(
-    JSON.stringify(
-      laneSafeLog({
-        level: "warn",
-        event: "lane_bridge_pre_work_slow",
-        request_id: requestId,
-        stage,
-        pre_ms: rounded,
-        acquire_ms: acquireMs,
-        pick_ms: pickMs,
-        threshold_ms: LANE_BRIDGE_PRE_WORK_WARN_MS,
-      }),
-    ),
-  );
+  emitLaneSafeWarn({
+    level: "warn",
+    event: "lane_bridge_pre_work_slow",
+    request_id: requestId,
+    stage,
+    pre_ms: rounded,
+    acquire_ms: acquireMs,
+    pick_ms: pickMs,
+    threshold_ms: LANE_BRIDGE_PRE_WORK_WARN_MS,
+  });
   return true;
 }

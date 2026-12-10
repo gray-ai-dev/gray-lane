@@ -8,6 +8,7 @@ import {
   STACK_ATTEMPT_CLASSES,
   STACK_COOLING_KINDS,
   STACK_COOLING_MODES,
+  STACK_RESTRICTED_CODES,
   STACK_RULE_CLEARS,
   STACK_RULE_CREDENTIALS,
   STACK_RULE_SCOPES,
@@ -249,9 +250,12 @@ export const GRAY_COOLING_V1: StackRuleLists = Object.freeze({
  * Gray's default rules, `gray-cooling-v2` (S39's table, in its order; first match wins). A relay whose `cooling_rules`
  * is null is served these. No window rule: S38's "rest at 90 %" is off by default.
  *
- * v1's rules, but two that cooled an account for 10 min on one answer that is often a moment's (the owner, 2026-11-19:
- * one transient failure pauses nothing):
+ * Compared to `gray-cooling-v1`:
  *
+ * - `restricted`: matches `STACK_RESTRICTED_CODES` only (omitting `detail_unauthorized`). ChatGPT returns `401
+ *   {"detail":"Unauthorized"}` for expired or transiently rejected OAuth tokens; letting it fall through to `oauth_auth`
+ *   cools an OAuth account for 600 s (cleared by credential or test) instead of placing it in an indefinite hold, keeps
+ *   `key_auth` holding a 401 API key, and stops `400 {"detail":"Unauthorized"}` from creating a client-error hold.
  * - `overloaded`: a 529 is Anthropic's service overloaded, not the account. It cools the account only long enough for
  *   the relay's own retry of that request to go to another account: the vendor's stated delay, else 5 s
  *   (STACK_RULE_SECONDS_MIN, the fallback a 429 that states none gets), at most 60 s. A relay that keeps getting 529s
@@ -262,7 +266,9 @@ export const GRAY_COOLING_V1: StackRuleLists = Object.freeze({
  */
 export const GRAY_COOLING_V2: StackRuleLists = Object.freeze({
   rules: Object.freeze([
-    ...GRAY_COOLING_V1.rules.slice(0, 6),
+    ...GRAY_COOLING_V1.rules.slice(0, 3),
+    hold("restricted", [400, 401, 402, 403], [...STACK_RESTRICTED_CODES], "account", ["credential", "test"]),
+    ...GRAY_COOLING_V1.rules.slice(4, 6),
     fixed("challenge", [403], ["html_challenge"], 600, "account", ["test"]),
     hold("forbidden", [403], [], "model", ["test"]),
     stated("rate_limit", [429], [], 5, 3600, "account", []),

@@ -3,8 +3,11 @@ import { requestLimit, requestLimitSource } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
 import type { RequestBudget } from "./budget.ts";
 import { isDisabledBucket, LaneContentDisabled } from "./lane/deps.ts";
+import { formatMiB } from "./lane/peer-model.ts";
 import type { ContentBucket } from "./outbound.ts";
 import { SPOOL_PREFIX, Spool, spoolPartBytes } from "./spool.ts";
+
+export { formatMiB };
 
 /**
  * Reading a request body in three tiers (docs/cloudflare-native.md section 3, the owner's rule that
@@ -63,13 +66,55 @@ export interface BodyLimits {
   readonly whole?: boolean;
   /** Whose limit applies when `limit` (or `rawMax` without a spool) is below the provider API's `requestLimit`. */
   readonly limitSource?: string;
+  /**
+   * Optional large-body concurrency gate for held (non-spooled) bodies above `thresholdBytes` (4 MiB).
+   * Checked before allocating a declared >threshold buffer and as soon as a chunked held body crosses
+   * `thresholdBytes`, releasing automatically if the body spills to Tier C R2 or fails. Returning false
+   * fails closed with 503 `gateway_capacity` + `Retry-After`.
+   */
+  readonly largeBody?: {
+    readonly thresholdBytes: number;
+    readonly acquire: () => boolean;
+    readonly release?: () => void;
+    readonly error: () => ApiError;
+  };
 }
 
-export function bodyTooLarge(protocol: Protocol, limit: number, limitSource?: string): ApiError {
+const BYTES_PER_MIB = 1024 * 1024;
+
+export function bodyTooLarge(protocol: Protocol, limit: number, limitSource?: string, actualBytes?: number): ApiError {
   const source = BigInt(limit) < requestLimit(protocol) ? (limitSource ?? "the gateway's configured limit") : requestLimitSource(protocol);
+  const ceiling = limit >= BYTES_PER_MIB ? `${formatMiB(limit)} (${limit} bytes)` : `${limit} bytes`;
+  const actual =
+    actualBytes !== undefined && Number.isFinite(actualBytes) && actualBytes > limit
+      ? actualBytes >= BYTES_PER_MIB
+        ? ` This request is ${formatMiB(actualBytes)} (${actualBytes} bytes).`
+        : ` This request is ${actualBytes} bytes.`
+      : "";
   return new ApiError(413, "request_body_limit")
-    .withMessage(`The request body is larger than ${limit} bytes, ${source}.`)
+    .withMessage(`The request body is larger than ${ceiling}, ${source}.${actual}`)
     .withMeta("limit_bytes", BigInt(limit));
+}
+
+/**
+ * Formats a client-facing 413 `request_body_limit` when upstream egress itself returns `413 egress_body_too_large`.
+ * When `actualBytes > configuredCap`, names `configuredCap` and attaches `limit_bytes`; when `actualBytes <= configuredCap`
+ * (e.g. a rolling upgrade where egress has a lower ceiling than the gateway), omits any contradictory `limit_bytes`
+ * so the client is never told a 5 MiB request is "larger than 32 MiB".
+ */
+export function egressBodyTooLarge(protocol: Protocol, configuredCap: number, actualBytes?: number, limitSource?: string): ApiError {
+  if (actualBytes !== undefined && Number.isFinite(actualBytes) && actualBytes > configuredCap) {
+    return bodyTooLarge(protocol, configuredCap, limitSource, actualBytes);
+  }
+  const actual =
+    actualBytes !== undefined && Number.isFinite(actualBytes) && actualBytes > 0
+      ? actualBytes >= BYTES_PER_MIB
+        ? ` (${formatMiB(actualBytes)}, ${actualBytes} bytes)`
+        : ` (${actualBytes} bytes)`
+      : "";
+  return new ApiError(413, "request_body_limit").withMessage(
+    `The request body${actual} exceeds the size limit accepted by the upstream egress path. Send a smaller request.`,
+  );
 }
 
 type InboundCoding = "gzip" | "deflate";
@@ -285,7 +330,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   const declared = header !== null && /^[0-9]+$/.test(header) ? Number(header) : null;
   if (declared !== null && declared > limits.limit) {
     await request.body?.cancel().catch(() => {});
-    return { ok: false, error: bodyTooLarge(limits.protocol, limits.limit, limits.limitSource) };
+    return { ok: false, error: bodyTooLarge(limits.protocol, limits.limit, limits.limitSource, declared) };
   }
   const activeSpool = isDisabledBucket(spool) ? undefined : spool;
   if (request.body === null) {
@@ -294,7 +339,21 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   }
   if (!encoded && declared !== null && declared > limits.rawMax && activeSpool === undefined) {
     await request.body.cancel().catch(() => {});
-    return { ok: false, error: bodyTooLarge(limits.protocol, limits.rawMax, limits.limitSource) };
+    return { ok: false, error: bodyTooLarge(limits.protocol, limits.rawMax, limits.limitSource, declared) };
+  }
+  // Enforce large-body concurrency gate before allocating any buffer when Content-Length declares a >threshold held body.
+  let largeAcquired = false;
+  const releaseLarge = (): void => {
+    if (!largeAcquired) return;
+    largeAcquired = false;
+    limits.largeBody?.release?.();
+  };
+  if (limits.largeBody !== undefined && !encoded && declared !== null && declared <= limits.rawMax && declared > limits.largeBody.thresholdBytes) {
+    if (!limits.largeBody.acquire()) {
+      await request.body.cancel().catch(() => {});
+      return { ok: false, error: limits.largeBody.error() };
+    }
+    largeAcquired = true;
   }
   const wireLimit = activeSpool === undefined ? Math.min(limits.limit, limits.rawMax + 1024) : limits.limit;
   const wireLimitReported = activeSpool === undefined && limits.rawMax < limits.limit ? limits.rawMax : limits.limit;
@@ -320,6 +379,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   const INITIAL_DECLARED_BUFFER = 65_536;
   const initialBufferSize = !encoded && declared !== null && declared <= limits.rawMax ? (limits.whole === true ? declared : Math.min(declared, INITIAL_DECLARED_BUFFER)) : null;
   if (initialBufferSize !== null && initialBufferSize > 0 && limits.reserve !== undefined && !limits.reserve(initialBufferSize)) {
+    releaseLarge();
     await reader.cancel().catch(() => {});
     return { ok: false, error: new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory") };
   }
@@ -329,8 +389,9 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     try {
       spooled = await newSpool();
     } catch (error) {
+      releaseLarge();
       await reader.cancel().catch(() => {});
-      if (error instanceof LaneContentDisabled) return { ok: false, error: bodyTooLarge(limits.protocol, limits.rawMax, limits.limitSource) };
+      if (error instanceof LaneContentDisabled) return { ok: false, error: bodyTooLarge(limits.protocol, limits.rawMax, limits.limitSource, declared) };
       return { ok: false, error: storeUnavailable() };
     }
   }
@@ -356,6 +417,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     }
   };
   const fail = async (error: ApiError): Promise<BodyRead> => {
+    releaseLarge();
     await reader.cancel().catch(() => {});
     // A lifecycle rule on the spool prefix removes what an abort that did not answer leaves.
     if (spooled !== null) await store(() => spooled!.abort());
@@ -408,12 +470,16 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
       if (next.done) break;
       const chunk = next.value;
       length += chunk.length;
-      if (length > limits.limit) return await fail(bodyTooLarge(limits.protocol, limits.limit, limits.limitSource));
+      if (length > limits.limit) return await fail(bodyTooLarge(limits.protocol, limits.limit, limits.limitSource, length));
       watch?.(chunk);
       if (spooled !== null) {
         const wrote = spoolFailure(await store(() => spooled!.write(chunk)));
         if (wrote !== null) return await wrote;
         continue;
+      }
+      if (limits.largeBody !== undefined && !largeAcquired && length > limits.largeBody.thresholdBytes && length <= limits.rawMax) {
+        if (!limits.largeBody.acquire()) return await fail(limits.largeBody.error());
+        largeAcquired = true;
       }
       if (buffer !== null) {
         // More than the client stated: the body is not what its header says.
@@ -433,13 +499,14 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
       chunks.push(chunk);
       chunked += chunk.length;
       if (length > limits.rawMax) {
-        if (activeSpool === undefined) return await fail(bodyTooLarge(limits.protocol, limits.rawMax, limits.limitSource));
+        if (activeSpool === undefined) return await fail(bodyTooLarge(limits.protocol, limits.rawMax, limits.limitSource, length));
         try {
           spooled = await newSpool();
         } catch (error) {
-          if (error instanceof LaneContentDisabled) return await fail(bodyTooLarge(limits.protocol, limits.rawMax, limits.limitSource));
+          if (error instanceof LaneContentDisabled) return await fail(bodyTooLarge(limits.protocol, limits.rawMax, limits.limitSource, length));
           return await fail(storeUnavailable());
         }
+        releaseLarge();
         report();
         for (const piece of chunks) {
           const wrote = spoolFailure(await store(() => spooled!.write(piece)));
@@ -478,6 +545,11 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   }
   buffer = null;
   chunks.length = 0;
+  // If Content-Length declared >threshold (acquiring a large-body slot) but the client closed early with <=threshold bytes,
+  // release the slot immediately so Tier A bodies never occupy a large-body slot.
+  if (largeAcquired && limits.largeBody !== undefined && length <= limits.largeBody.thresholdBytes) {
+    releaseLarge();
+  }
   return { ok: true, body: { tier: length <= limits.parseMax ? "A" : "B", bytes, length } };
 }
 

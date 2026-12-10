@@ -823,6 +823,9 @@ func (o *stackOps) parseAccount(w wireOpsAccount) (*opsAccount, bool) {
 		}
 		account.expiresAt = *w.ExpiresAt
 	}
+	if fromJWT := jwtExpiry(account.fields["access_token"]); fromJWT > 0 && (account.expiresAt == 0 || fromJWT < account.expiresAt) {
+		account.expiresAt = fromJWT
+	}
 	for op, seconds := range *w.Every {
 		if op != opLimits && op != opModels {
 			return nil, false

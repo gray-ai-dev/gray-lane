@@ -197,7 +197,7 @@ func (r coolingRule) coolEnd(o stackObservation, nowMS int64) int64 {
 // an entry did not fit (stack_cooling_full).
 //
 // One rule is fixed and comes before the document's: an answer that says the call's upstream model does not exist
-// (stackModelGone) holds the account for that model until a test of it passes, as `forbidden` holds it on a 403.
+// (stackModelGone) holds the account for that model until a test of it passes or its credential is replaced.
 // The document cannot say it, since its rules match a status and a vendor code and read no model.
 func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool) {
 	if h.mode == coolingOff {
@@ -207,7 +207,7 @@ func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool
 	case o.status < 400:
 	case o.modelGone:
 		entry := &coolingEntry{kind: coolingHold, ruleID: stackModelGoneRule, class: o.answer.class, vendorCode: o.answer.vendorCode,
-			clears: coolingClears{test: true}}
+			clears: coolingClears{credential: true, test: true}}
 		full = h.makeEntryLocked(entry, o, "model", nowMS) || full
 	default:
 		for _, rule := range h.rules {

@@ -97,8 +97,10 @@ type server struct {
 	signIn *signInState
 	// bodyBudget caps total request body bytes held in memory across all concurrent requests.
 	bodyBudget bodyBudget
-	roots      *x509.CertPool
-	dial       dialFunc
+	// largeBodies caps concurrent in-flight HTTP request bodies larger than largeBodyThresholdBytes (4 MiB).
+	largeBodies largeBodyGate
+	roots       *x509.CertPool
+	dial        dialFunc
 }
 
 // newServer builds the transports the program uses. Production passes the pool
@@ -142,6 +144,11 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 	// Relay calls made in a vendor tunnel repeat the tunnel's ClientHello (mirror_dial.go).
 	srv.relayClient.Transport.(*modeRoundTripper).mirror = mirror
 	srv.bodyBudget.max.Store(cfg.inflightBodyBudget())
+	largeCap := cfg.largeBodyMaxConcurrent
+	if largeCap <= 0 {
+		largeCap = defaultLargeBodyMaxConcurrent
+	}
+	srv.largeBodies.max.Store(int64(largeCap))
 	if cfg.peer {
 		srv.peers = newPeerTable(srv)
 	}
@@ -425,7 +432,7 @@ func bodyReadCode(err error) string {
 		return ""
 	case errors.Is(err, errBodyTooLargeRequest):
 		return errBodyTooLarge
-	case errors.Is(err, errBodyBudgetExceeded):
+	case errors.Is(err, errBodyBudgetExceeded), errors.Is(err, errLargeBodyCapExceeded):
 		return errEgressLimit
 	default:
 		return errBodyInvalid

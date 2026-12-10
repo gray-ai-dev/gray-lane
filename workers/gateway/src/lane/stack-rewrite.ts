@@ -130,9 +130,11 @@ export function stackRequestBody(input: {
   readonly stripModels?: boolean;
   /** The received body carried `provider` (which `Preference.take` already deleted from `value`). */
   readonly stripProvider?: boolean;
+  /** Effective max body bytes on this stack VM (defaults to `STACK_BODY_MAX_BYTES`, 4 MiB). */
+  readonly maxBodyBytes?: number;
 }): StackRequestBody {
   const { config, route, protocol, received } = input;
-  if (overStackBody(received.length)) return { ok: false, code: "body_over_stack_limit" };
+  if (overStackBody(received.length, null, input.maxBodyBytes)) return { ok: false, code: "body_over_stack_limit" };
   if (stackStreamOptionsUnusable(protocol, input.stream, input.value)) return { ok: false, code: "stream_options_unusable" };
   const changed = applyDeclaredChanges(received, protocol, {
     grayOps: stackRequiredOps({

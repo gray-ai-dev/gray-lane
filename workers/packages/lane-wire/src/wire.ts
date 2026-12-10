@@ -129,6 +129,13 @@ export function bridgeResponseMaxBytes(op: BridgeOp): number {
  */
 export const LANE_BRIDGE_CALL_MS = 20_000;
 
+/**
+ * A lane VM's bound on one background bridge call, `release.lists` or `attest.collateral` (workers/gateway/src/lane/
+ * remote/background.ts). The bridge's own upstream bound for each op stays under it (gray-lane-bridge's
+ * BACKGROUND_TIMEOUTS), so a slow source is answered as the bridge's `upstream_timeout` before the VM gives up.
+ */
+export const LANE_BACKGROUND_CALL_MS = 15_000;
+
 /** P7 (stack-instance.ts): how long a role answer stands on the VM without a newer one: a few of the lane's polls, and of the 15 s lease pushes. */
 export const LANE_ROLE_TTL_MS = 20_000;
 /** egress's cap on one vendor call (deploy/tee/egress stack_ops.go `stackOpsCallCap`, stack_login.go `loginCallCap`). */

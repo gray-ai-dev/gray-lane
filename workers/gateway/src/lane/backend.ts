@@ -1,7 +1,7 @@
 import { ReceiptBuilder, StackEventsChain, type SignedReceipt } from "@gray/attest";
 import type { GatewayConfig } from "@gray/config/gateway";
 import { ApiError, ERROR_BODY_WAIT_MS, isErrorBody } from "@gray/errors";
-import { isObject, parseStrictBytes, readSerdeBytes, toJsonString, type Json } from "@gray/json";
+import { isObject, parseStrictBytes, toJsonString, type Json } from "@gray/json";
 import { stackBodyDigest, StackEventDigester, type LaneProtocol } from "@gray/lane";
 import {
   BridgeWireError,
@@ -32,7 +32,7 @@ import { AnswerRelay, keepsAnswerText } from "../answer.ts";
 import { afterClientLeftDrainMs, ClientPresence, ClientStream, errorFrame, type StreamTimers } from "../client.ts";
 import type { FragmentUse, StreamInspector, ToolGate } from "../gate.ts";
 import { PASS_THROUGH, refusedAnswerChecks } from "../gate.ts";
-import { parseHeld, type ParsedRequest } from "../parse.ts";
+import { parseCountBodyHeld, parseHeld, type ParsedRequest } from "../parse.ts";
 import { primeStream, relayStream } from "../relay.ts";
 import { countedChecks } from "../sinks.ts";
 import { AnswerShare, Retained } from "../retained.ts";
@@ -61,7 +61,7 @@ import { DEBUG_ANSWER_CAPTURE_MAX_BYTES } from "./stack-debug.ts";
 import { sanitizeCapturedAttempt, type CapturedCall } from "./stack-debug-record.ts";
 import { grayOwnsEnding, relayFaulted } from "./stack-fault.ts";
 import { stackRequestBody } from "./stack-rewrite.ts";
-import type { LaneState, StackTransport } from "./types.ts";
+import type { LaneState, LaneTiming, StackTransport } from "./types.ts";
 
 /**
  * A stack VM's backend mode (docs/confidential-lane-stack-routing.md section 4.5): a request an entry forwarded over
@@ -121,9 +121,13 @@ export function peerRefusal(code: PeerRefusalCode): Response {
   return new Response(encodePeerRefusal(code), { status: PEER_REFUSAL_STATUS[code], headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
 
-/** Fail-closed capacity refusal before any frame (503, `dialed: false`) when live attempts or nonce window is saturated. */
-export function peerOverloaded(): Response {
-  return new Response(JSON.stringify({ code: "peer_overloaded", dialed: false }), { status: 503, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+/** Fail-closed capacity refusal before any frame (503, `dialed: false`) when live attempts, nonce window, or large-body concurrency is saturated. */
+export function peerOverloaded(retryAfterSeconds?: number): Response {
+  const headers: Record<string, string> = { "content-type": "application/json", "cache-control": "no-store" };
+  if (retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 1) {
+    headers["retry-after"] = String(Math.ceil(retryAfterSeconds));
+  }
+  return new Response(JSON.stringify({ code: "peer_overloaded", dialed: false }), { status: 503, headers });
 }
 
 export interface BackendInput {
@@ -137,7 +141,12 @@ export interface BackendInput {
   /** True for Anthropic `/v1/messages/count_tokens`. */
   readonly countTokens?: boolean;
   readonly cfg: GatewayConfig;
-  readonly state: Pick<LaneState, "receiptKey" | "receiptKeyId" | "keysetDigest">;
+  readonly state: Pick<LaneState, "receiptKey" | "receiptKeyId" | "keysetDigest"> & {
+    readonly timing?: Pick<LaneTiming, "bodyMaxBytes">;
+    readonly advertisedMaxBodyBytes?: () => number;
+    readonly observeRelayMaxBodyBytes?: (headerValue: string | null) => void;
+    readonly noteEgressMaxBodyBytes?: (limitBytes: number) => void;
+  };
   readonly relayImage: string | null;
   readonly config: StackRelayConfig | null;
   readonly transport: StackTransport | undefined;
@@ -623,13 +632,8 @@ class BackendRun {
     let stream = false;
     if (isCount) {
       if (protocol !== "anthropic_messages") return { outcome: "not_dialed", code: "protocol" };
-      let read: ReturnType<typeof readSerdeBytes>;
-      try {
-        read = readSerdeBytes(input.body);
-      } catch {
-        return { outcome: "not_dialed", code: "protocol" };
-      }
-      if (read.duplicateKeys || !isObject(read.value)) return { outcome: "not_dialed", code: "protocol" };
+      const read = parseCountBodyHeld(protocol, input.body, cfg.bodyParseMaxBytes, true);
+      if (!read.ok || read.duplicateKeys) return { outcome: "not_dialed", code: "protocol" };
       const rawModel = countTarget(protocol, input.path, read.value);
       if (rawModel === undefined) return { outcome: "not_dialed", code: "protocol" };
       try {
@@ -639,9 +643,11 @@ class BackendRun {
       }
       bodyValue = read.value;
     } else {
-      // The entry parsed these bytes before it forwarded them; a body that does not parse here is refused before egress.
-      const held = parseHeld(protocol, "A", input.body, null);
-      if (held instanceof ApiError) return { outcome: "not_dialed", code: "protocol" };
+      // The entry parsed these bytes before it forwarded them; Tier B (> BODY_PARSE_MAX_BYTES) uses streaming layout
+      // + DuplicateKeyScan so 32 MiB multimodal payloads never materialize a full conversation AST on the stack VM.
+      const tier = input.body.length <= cfg.bodyParseMaxBytes ? "A" : "B";
+      const held = parseHeld(protocol, tier, input.body, null, cfg.bodyParseMaxBytes, null, { detectDuplicates: true });
+      if (held instanceof ApiError || held.duplicateKeys === true) return { outcome: "not_dialed", code: "protocol" };
       parsed = held;
       bodyValue = held.value;
       stripModels = held.strip;
@@ -652,7 +658,16 @@ class BackendRun {
     this.#forcedStream = !isCount && !stream && protocol === "open_ai_responses" && route.vendor === "chatgpt_codex";
     // What the relay's container is sent (relay standard v1.7): the entry forwarded the client's bytes, and the required
     // changes are applied here, so the hop's `received_sha256` stays the client's.
-    const body = stackRequestBody({ config: input.config, route, protocol, stream, received: input.body, value: bodyValue, stripModels });
+    const body = stackRequestBody({
+      config: input.config,
+      route,
+      protocol,
+      stream,
+      received: input.body,
+      value: bodyValue,
+      stripModels,
+      ...(input.state.timing === undefined ? {} : { maxBodyBytes: input.state.timing.bodyMaxBytes }),
+    });
     if (!body.ok) return { outcome: "not_dialed", code: body.code };
     const rid = newStackRid();
     const conversation = envelope.conversation;
@@ -700,6 +715,9 @@ class BackendRun {
       answerMaxBytes: isCount ? COUNT_REPLY_LIMIT : cfg.answerHeldMaxBytes,
       deleteBackoffMs: cfg.retryBackoffMs,
       deleteBackoffMaxMs: cfg.retryBackoffMaxMs,
+      ...(input.state.advertisedMaxBodyBytes === undefined ? {} : { stackMaxBodyBytes: input.state.advertisedMaxBodyBytes() }),
+      onRelayMaxBodyBytes: (headerValue) => input.state.observeRelayMaxBodyBytes?.(headerValue),
+      onEgressMaxBodyBytes: (limitBytes) => input.state.noteEgressMaxBodyBytes?.(limitBytes),
     });
     this.#call = call;
     // S25 across the hop: the follow-up says `dialed` once the feed shows a vendor attempt.
@@ -711,6 +729,9 @@ class BackendRun {
       const sent = await call.send();
       if (sent.kind === "aborted") return this.#failed(call, await call.decided(), controller.signal.reason === "attempt_deadline");
       if (sent.kind === "failed") return this.#failed(call, sent.outcome, false);
+      // Upstream accepted the request and began answering: release the large-body admission slot before
+      // potentially multi-minute SSE streaming so concurrent >4 MiB slots are not held by open streams.
+      this.#input.share.releaseLargeBody();
       if (isCount) return await this.#countTokens(call, sent.response, deadline);
       if (stream) return await this.#relayStream(call, sent.response, deadline, parsed!);
       if (protocol === "open_ai_responses" && route.vendor === "chatgpt_codex") return await this.#codex(call, sent.response, deadline, parsed!);
@@ -775,7 +796,7 @@ class BackendRun {
       // Nothing of the container's reaches the client: its answer is the entry's (another route, or Gray's error).
       this.#replacedError = true;
       this.#grayBody = true;
-      return { outcome: "not_dialed", code: fault?.why ?? "relay_transport" };
+      return { outcome: "not_dialed", code: outcome.code ?? fault?.why ?? "relay_transport" };
     }
     if (outcome.kind === "vendor_error") {
       const headers = this.#readsErrorHeaders ? peerErrorHeadersOf(outcome.headers) : undefined;

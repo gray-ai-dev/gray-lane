@@ -6,8 +6,10 @@
  * `Overlay`): the route's upstream model, an output cap Gray chose when the client wrote none, the
  * end-user identifiers it strips, the `models` fallback field, and Chat's `stream_options.
  * include_usage`. This module turns each of those into a `request.modified` event and applies them
- * with the same byte discipline as F: parse only to find the member's offsets, splice the value or
- * remove the member and exactly one adjacent comma, and never re-serialize the rest of the body.
+ * with the same byte discipline as F: a single-pass UTF-8 structural scan finds member byte spans
+ * without decoding untouched regions, splices values or removes a member and exactly one adjacent
+ * comma on a byte piece table, and materializes the forwarded `Uint8Array` once without ever
+ * re-serializing the rest of the body.
  *
  * **Order.** Gray's ops run first, in the order given; then F appends the relay's texts. That is the
  * gateway's order: admission and the attempt's overlay determine the request Gray will send, and
@@ -37,16 +39,40 @@
  * the client wrote it (its quotes and escapes kept). The receipt holds no prompt text and the replay is a splice of the
  * customer's own bytes. An `input` that is absent or not a string is refused (`not_found`, `not_a_string`).
  */
-import { toJsonString, type Json } from "@gray/json";
-import { getNodeValue, parseTree, printParseErrorCode, type Node, type ParseError } from "jsonc-parser";
+import { SERDE_MAX_DEPTH, toJsonString, type Json } from "@gray/json";
 import { isModifiedValue, requestModifiedEvent, type RequestModifiedEvent } from "@gray/attest";
-import { appendTemplates, type AppendRefusalCode, type AppendedText, type AppliedRecord } from "./append.ts";
-import { GRAY_LANE_REWRITES_V1, WRAP_INPUT_TEXT_PATH, rewriteRuleFor, ruleAllowsValue, validateRewritePolicy, type LaneRewritePolicy, type RewriteRule } from "./policy.ts";
+import {
+  appendRecord,
+  appendTemplates,
+  checkAppends,
+  planAppendSplices,
+  type AppendRefusalCode,
+  type AppendedText,
+  type AppliedRecord,
+} from "./append.ts";
+import {
+  materializePieces,
+  scanStrictJsonObject,
+  splicePieces,
+  type BytePiece,
+  type JsonValueKind,
+  type ScannedMember,
+  type ScannedObject,
+} from "./json-bytes.ts";
+import {
+  GRAY_LANE_REWRITES_V1,
+  WRAP_INPUT_TEXT_PATH,
+  rewriteRuleFor,
+  ruleAllowsValue,
+  validateRewritePolicy,
+  type LaneRewritePolicy,
+  type RewriteRule,
+} from "./policy.ts";
 import { parseJsonPointer } from "./pointer.ts";
 import { isLaneProtocol, type LaneProtocol } from "./protocol.ts";
 import { LaneError, refusal, type Refusal } from "./refusal.ts";
 import { textSha256Hex } from "./sha256.ts";
-import { decodeUtf8, encodeUtf8 } from "./utf8.ts";
+import { encodeUtf8 } from "./utf8.ts";
 
 /** One byte-level op Gray applied to the request, before the relay's appends. */
 export type GrayRewriteOp =
@@ -55,9 +81,11 @@ export type GrayRewriteOp =
   | { readonly op: "remove_member"; readonly path: string }
   | { readonly op: "wrap_input_text"; readonly path: string };
 
+const ENCODER = new TextEncoder();
+
 /** What `wrap_input_text` writes before and after the client's string token. */
-const WRAP_INPUT_TEXT_OPEN = '[{"type":"message","role":"user","content":[{"type":"input_text","text":';
-const WRAP_INPUT_TEXT_CLOSE = "}]}]";
+const WRAP_INPUT_TEXT_OPEN_BYTES = ENCODER.encode('[{"type":"message","role":"user","content":[{"type":"input_text","text":');
+const WRAP_INPUT_TEXT_CLOSE_BYTES = ENCODER.encode("}]}]");
 
 /** What the host hands to `applyDeclaredChanges`. */
 export interface ApplyChangesOptions {
@@ -77,7 +105,35 @@ export interface ApplyChangesOk {
   readonly applied: readonly AppliedRecord[];
 }
 
-export type ChangeRefusalCode = AppendRefusalCode | "op_shape" | "policy" | "path" | "not_found" | "already_exists" | "duplicate_key" | "duplicate_op" | "not_a_string";
+export type ChangeRefusalCode =
+  | AppendRefusalCode
+  | "op_shape"
+  | "policy"
+  | "path"
+  | "not_found"
+  | "already_exists"
+  | "duplicate_key"
+  | "duplicate_op"
+  | "not_a_string";
+
+interface CheckedOp {
+  readonly op: GrayRewriteOp;
+  readonly tokens: readonly string[];
+}
+
+interface MemberOpsState {
+  readonly ok: true;
+  readonly root: ScannedObject;
+  readonly pieces: BytePiece[];
+  readonly events: readonly RequestModifiedEvent[];
+  readonly grayTouchesTarget: boolean;
+}
+
+function appendTargetOf(protocol: LaneProtocol): string {
+  if (protocol === "anthropic_messages") return "system";
+  if (protocol === "open_ai_chat") return "messages";
+  return "instructions";
+}
 
 /**
  * Apply Gray's declared ops and then the relay's appends. Every op is checked against `policy`
@@ -100,11 +156,57 @@ export function applyDeclaredChanges(
       return refusal("policy", "the caller's lane rewrite policy is not a valid policy document");
     }
   }
-  const changed = applyMemberOps(received, options.grayOps, (op) => rewriteRuleFor(policy, protocol, op), policy.id);
-  if (!changed.ok) return changed;
-  const appended = appendTemplates(changed.bytes, protocol, options.appends);
+
+  const wantsAppends = Array.isArray(options.appends) && options.appends.length > 0;
+  const targetField = appendTargetOf(protocol);
+  const state = runMemberOps(
+    received,
+    options.grayOps,
+    (op) => rewriteRuleFor(policy, protocol, op),
+    policy.id,
+    wantsAppends ? protocol : undefined,
+    targetField,
+  );
+  if (!state.ok) return state;
+
+  const badAppends = checkAppends(protocol, options.appends);
+  if (badAppends !== undefined) return badAppends;
+
+  if (options.appends.length === 0) {
+    return {
+      ok: true,
+      forwarded: materializePieces(state.pieces),
+      events: state.events,
+      applied: [],
+    };
+  }
+
+  // Fast single-pass path: when no Gray op modified the protocol's append target (true under all
+  // published policies), plan and splice the appends straight into the live piece table so large
+  // bodies are scanned once and allocated once.
+  if (!state.grayTouchesTarget) {
+    const planned = planAppendSplices(state.root, protocol, options.appends);
+    if (!planned.ok) return planned;
+    let pieces = state.pieces;
+    let shifted = 0;
+    for (const splice of planned.splices) {
+      const at = splice.byteOffset + shifted;
+      pieces = splicePieces(pieces, at, at, splice.bytes);
+      shifted += splice.bytes.length;
+    }
+    return {
+      ok: true,
+      forwarded: materializePieces(pieces),
+      events: state.events,
+      applied: options.appends.map(appendRecord),
+    };
+  }
+
+  // Fallback for a custom policy whose op rewrote the append target itself.
+  const changedBytes = materializePieces(state.pieces);
+  const appended = appendTemplates(changedBytes, protocol, options.appends);
   if (!appended.ok) return appended;
-  return { ok: true, forwarded: appended.forwarded, events: changed.events, applied: appended.applied };
+  return { ok: true, forwarded: appended.forwarded, events: state.events, applied: appended.applied };
 }
 
 /**
@@ -119,36 +221,70 @@ export function applyMemberOps(
   ruleFor: (op: GrayRewriteOp) => RewriteRule | undefined,
   declaredIn: string,
 ): { readonly ok: true; readonly bytes: Uint8Array; readonly events: readonly RequestModifiedEvent[] } | Refusal<ChangeRefusalCode> {
+  const state = runMemberOps(received, ops, ruleFor, declaredIn, undefined, undefined);
+  if (!state.ok) return state;
+  return { ok: true, bytes: materializePieces(state.pieces), events: state.events };
+}
+
+/** The SHA-256 an event's `value_sha256` would carry: of the serialized value's UTF-8 bytes. */
+export function changeValueSha256(value: Json): string {
+  if (!isModifiedValue(value)) throw new LaneError("lane/value", "the value is not one a request.modified event may carry");
+  return textSha256Hex(toJsonString(value));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Single-pass byte scan + piece-table execution.
+// ---------------------------------------------------------------------------------------------
+
+function runMemberOps(
+  received: Uint8Array,
+  ops: readonly GrayRewriteOp[],
+  ruleFor: (op: GrayRewriteOp) => RewriteRule | undefined,
+  declaredIn: string,
+  appendProtocol: LaneProtocol | undefined,
+  appendTarget: string | undefined,
+): MemberOpsState | Refusal<ChangeRefusalCode> {
   const seen = new Set<string>();
+  const checkedOps: CheckedOp[] = [];
+  let trackChildObjects: Set<string> | undefined;
+  let grayTouchesTarget = false;
+
   for (const op of ops) {
-    const shape = checkOpShape(op);
-    if (shape !== undefined) return shape;
+    const checked = checkOpShape(op);
+    if (!checked.ok) return checked;
     const rule = ruleFor(op);
     if (rule === undefined) return refusal("policy", "the op is not in the lane rewrite policy for this protocol");
     const value = op.op === "remove_member" || op.op === "wrap_input_text" ? undefined : op.value;
     if (!ruleAllowsValue(rule, value)) return refusal("policy", "the op's value is not allowed by the lane rewrite policy");
     if (seen.has(op.path)) return refusal("duplicate_op", "two ops name the same path");
     seen.add(op.path);
+    const tokens = checked.tokens;
+    if (tokens.length === 2) {
+      trackChildObjects ??= new Set<string>();
+      trackChildObjects.add(tokens[0]!);
+    }
+    if (appendTarget !== undefined && tokens[0] === appendTarget) grayTouchesTarget = true;
+    checkedOps.push({ op, tokens });
   }
 
-  const decoded = decodeUtf8(received);
-  if (!decoded.ok) return decoded;
-  let text = decoded.text;
-  const first = parseStrictObject(text);
-  if (!first.ok) return first;
-  if (hasDuplicateMember(first.root)) {
-    return refusal("duplicate_key", "the body holds a member name twice; the lane refuses rather than re-serializing it");
-  }
+  const trackAppends = appendProtocol !== undefined && !grayTouchesTarget;
+  const scanned = scanStrictJsonObject(received, {
+    maxDepth: SERDE_MAX_DEPTH,
+    duplicateKeys: "all",
+    ...(trackChildObjects === undefined ? {} : { trackChildObjects }),
+    ...(trackAppends && appendProtocol === "anthropic_messages" ? { trackArrayMember: "system" } : {}),
+    ...(trackAppends && appendProtocol === "open_ai_chat" ? { trackChatMessages: true } : {}),
+  });
+  if (!scanned.ok) return scanned;
+
+  const root = scanned.root;
+  let pieces: BytePiece[] = [{ src: received, start: 0, end: received.length }];
   const events: RequestModifiedEvent[] = [];
-  for (const op of ops) {
-    const parsed = parseStrictObject(text);
-    if (!parsed.ok) return parsed;
-    if (hasDuplicateMember(parsed.root)) {
-      return refusal("duplicate_key", "the body holds a member name twice; the lane refuses rather than re-serializing it");
-    }
-    const next = applyOne(text, parsed.root, op);
-    if (!next.ok) return next;
-    text = next.text;
+
+  for (const { op, tokens } of checkedOps) {
+    const applied = applyOne(pieces, root, op, tokens);
+    if (!applied.ok) return applied;
+    pieces = applied.pieces;
     events.push(
       requestModifiedEvent({
         op: op.op,
@@ -159,82 +295,214 @@ export function applyMemberOps(
     );
   }
 
-  const encoded = encodeUtf8(text);
-  if (!encoded.ok) return encoded;
-  return { ok: true, bytes: encoded.bytes, events };
-}
-
-/** The SHA-256 an event's `value_sha256` would carry: of the serialized value's UTF-8 bytes. */
-export function changeValueSha256(value: Json): string {
-  if (!isModifiedValue(value)) throw new LaneError("lane/value", "the value is not one a request.modified event may carry");
-  return textSha256Hex(toJsonString(value));
+  return { ok: true, root, pieces, events, grayTouchesTarget };
 }
 
 // ---------------------------------------------------------------------------------------------
-// Op shape, then bytes.
+// Op shape, then byte-level splices on the piece table.
 // ---------------------------------------------------------------------------------------------
 
-function checkOpShape(op: unknown): Refusal<ChangeRefusalCode> | undefined {
+function checkOpShape(op: unknown): { readonly ok: true; readonly tokens: readonly string[] } | Refusal<ChangeRefusalCode> {
   if (op === null || typeof op !== "object") return refusal("op_shape", "an op is not an object");
   const candidate = op as { readonly op?: unknown; readonly path?: unknown; readonly value?: unknown };
-  if (candidate.op !== "set_member" && candidate.op !== "insert_member" && candidate.op !== "remove_member" && candidate.op !== "wrap_input_text") {
+  if (
+    candidate.op !== "set_member" &&
+    candidate.op !== "insert_member" &&
+    candidate.op !== "remove_member" &&
+    candidate.op !== "wrap_input_text"
+  ) {
     return refusal("op_shape", "the op is not one of set_member, insert_member, remove_member, wrap_input_text");
   }
   if (typeof candidate.path !== "string") return refusal("op_shape", "the op has no path");
-  if (!parseJsonPointer(candidate.path).ok) return refusal("path", "the op path is not a JSON Pointer the lane accepts");
+  const pointer = parseJsonPointer(candidate.path);
+  if (!pointer.ok) return refusal("path", "the op path is not a JSON Pointer the lane accepts");
   if (candidate.op === "remove_member" || candidate.op === "wrap_input_text") {
     if (candidate.value !== undefined) return refusal("op_shape", `${candidate.op} carries no value`);
-    return undefined;
+    return { ok: true, tokens: pointer.pointer.tokens };
   }
   if (candidate.value === undefined) return refusal("op_shape", "a set or insert op has no value");
   if (!isModifiedValue(candidate.value)) return refusal("op_shape", "the op value is not a scalar or a declared object a receipt may carry");
-  return undefined;
+  return { ok: true, tokens: pointer.pointer.tokens };
 }
 
-/** Apply one op to `text`, whose strict parse is `root`. */
-function applyOne(text: string, root: Node, op: GrayRewriteOp): { readonly ok: true; readonly text: string } | Refusal<ChangeRefusalCode> {
-  if (op.op === "wrap_input_text") return wrapInputText(text, root, op.path);
-  const pointer = parseJsonPointer(op.path);
-  if (!pointer.ok) return pointer;
-  const tokens = pointer.pointer.tokens;
-  const parent = tokens.length === 1 ? root : memberValueNode(root, tokens[0] as string);
-  if (parent === undefined) return refusal("not_found", "the op's parent member does not exist");
-  if (parent.type !== "object") return refusal("not_found", "the op's parent member is not an object");
-  const name = tokens[tokens.length - 1] as string;
-  const property = findMember(parent, name);
+function findMemberIndex(obj: ScannedObject, name: string): number {
+  for (let i = 0; i < obj.members.length; i += 1) {
+    if (obj.members[i]!.name === name) return i;
+  }
+  return -1;
+}
+
+function shiftMember(member: ScannedMember, delta: number): void {
+  member.keyStart += delta;
+  member.keyEnd += delta;
+  member.valStart += delta;
+  member.valEnd += delta;
+  if (member.childObject !== undefined) shiftObject(member.childObject, delta);
+  if (member.chatMessages !== undefined && member.chatMessages.lastLeadingEndByte >= 0) {
+    member.chatMessages.lastLeadingEndByte += delta;
+  }
+}
+
+function shiftObject(obj: ScannedObject, delta: number): void {
+  obj.openPos += delta;
+  obj.closePos += delta;
+  for (const m of obj.members) shiftMember(m, delta);
+}
+
+function shiftMembersFrom(obj: ScannedObject, fromIndex: number, delta: number): void {
+  for (let i = fromIndex; i < obj.members.length; i += 1) shiftMember(obj.members[i]!, delta);
+  obj.closePos += delta;
+}
+
+function serializedKindOf(bytes: Uint8Array): JsonValueKind {
+  const b = bytes[0];
+  if (b === 0x7b) return "object";
+  if (b === 0x5b) return "array";
+  if (b === 0x22) return "string";
+  return "other";
+}
+
+function parseSmallChildObject(bytes: Uint8Array, baseOffset: number): ScannedObject | undefined {
+  if (bytes[0] !== 0x7b) return undefined;
+  const scanned = scanStrictJsonObject(bytes, { maxDepth: SERDE_MAX_DEPTH, duplicateKeys: "all" });
+  if (!scanned.ok) return undefined;
+  shiftObject(scanned.root, baseOffset);
+  return scanned.root;
+}
+
+/** Apply one op to `pieces` and keep `root`'s byte coordinates in sync. */
+function applyOne(
+  pieces: BytePiece[],
+  root: ScannedObject,
+  op: GrayRewriteOp,
+  tokens: readonly string[],
+): { readonly ok: true; readonly pieces: BytePiece[] } | Refusal<ChangeRefusalCode> {
+  if (op.op === "wrap_input_text") return wrapInputText(pieces, root, op.path);
+
+  const nested = tokens.length === 2;
+  let parentIdx = -1;
+  let parent: ScannedObject;
+  if (!nested) {
+    parent = root;
+  } else {
+    parentIdx = findMemberIndex(root, tokens[0]!);
+    if (parentIdx < 0) return refusal("not_found", "the op's parent member does not exist");
+    const parentMember = root.members[parentIdx]!;
+    if (parentMember.valKind !== "object" || parentMember.childObject === undefined) {
+      return refusal("not_found", "the op's parent member is not an object");
+    }
+    parent = parentMember.childObject;
+  }
+
+  const name = tokens[tokens.length - 1]!;
+  const memberIdx = findMemberIndex(parent, name);
 
   if (op.op === "set_member") {
-    if (property === undefined) return refusal("not_found", "set_member names a member the body does not have");
-    const value = memberValueNode(parent, name);
-    if (value === undefined) return refusal("not_found", "the member has no value");
-    const serialized = serializeValue(op.value);
-    if (serialized === undefined) return refusal("op_shape", "the value cannot be written as JSON");
-    return { ok: true, text: `${text.slice(0, value.offset)}${serialized}${text.slice(value.offset + value.length)}` };
+    if (memberIdx < 0) return refusal("not_found", "set_member names a member the body does not have");
+    const serialized = serializeValueBytes(op.value);
+    if (!serialized.ok) return serialized;
+    const member = parent.members[memberIdx]!;
+    const oldStart = member.valStart;
+    const oldEnd = member.valEnd;
+    const nextPieces = splicePieces(pieces, oldStart, oldEnd, serialized.bytes);
+    const delta = serialized.bytes.length - (oldEnd - oldStart);
+    member.valEnd = oldStart + serialized.bytes.length;
+    member.valKind = serializedKindOf(serialized.bytes);
+    member.childObject = !nested ? parseSmallChildObject(serialized.bytes, oldStart) : undefined;
+    member.arrayEmpty = undefined;
+    member.chatMessages = undefined;
+    shiftMembersFrom(parent, memberIdx + 1, delta);
+    if (nested) {
+      root.members[parentIdx]!.valEnd += delta;
+      shiftMembersFrom(root, parentIdx + 1, delta);
+    }
+    return { ok: true, pieces: nextPieces };
   }
 
   if (op.op === "insert_member") {
-    if (property !== undefined) return refusal("already_exists", "insert_member names a member the body already has");
-    const serialized = serializeValue(op.value);
-    if (serialized === undefined) return refusal("op_shape", "the value cannot be written as JSON");
-    return { ok: true, text: insertIntoObject(text, parent, name, serialized) };
+    if (memberIdx >= 0) return refusal("already_exists", "insert_member names a member the body already has");
+    const serialized = serializeValueBytes(op.value);
+    if (!serialized.ok) return serialized;
+    const keyEncoded = encodeUtf8(`${toJsonString(name)}:`);
+    if (!keyEncoded.ok) return keyEncoded;
+
+    const empty = parent.members.length === 0;
+    const insPos = empty ? parent.openPos + 1 : parent.closePos;
+    const prefixLen = empty ? 0 : 1; // leading ',' when non-empty
+    const insertedBytes = new Uint8Array(prefixLen + keyEncoded.bytes.length + serialized.bytes.length);
+    if (!empty) insertedBytes[0] = 0x2c; // ','
+    insertedBytes.set(keyEncoded.bytes, prefixLen);
+    insertedBytes.set(serialized.bytes, prefixLen + keyEncoded.bytes.length);
+
+    const nextPieces = splicePieces(pieces, insPos, insPos, insertedBytes);
+    const keyStart = insPos + prefixLen;
+    const valStart = keyStart + keyEncoded.bytes.length;
+    const valEnd = insPos + insertedBytes.length;
+    const newMember: ScannedMember = {
+      name,
+      keyStart,
+      keyEnd: valStart - 1,
+      valStart,
+      valEnd,
+      valStartUtf16: 0,
+      valEndUtf16: 0,
+      valKind: serializedKindOf(serialized.bytes),
+      ...(!nested ? { childObject: parseSmallChildObject(serialized.bytes, valStart) } : {}),
+    };
+    parent.members.push(newMember);
+    parent.closePos += insertedBytes.length;
+    if (nested) {
+      root.members[parentIdx]!.valEnd += insertedBytes.length;
+      shiftMembersFrom(root, parentIdx + 1, insertedBytes.length);
+    }
+    return { ok: true, pieces: nextPieces };
   }
 
-  if (property === undefined) return refusal("not_found", "remove_member names a member the body does not have");
-  const removed = removeFromObject(text, parent, property);
-  if (tokens.length === 1) return { ok: true, text: removed };
-
-  // A nested removal that empties its parent removes the parent too, exactly as the main lane's
-  // `without_end_user_ids` drops an Anthropic `metadata` that held only `user_id`.
-  const reparsed = parseStrictObject(removed);
-  if (!reparsed.ok) return reparsed;
-  const outer = reparsed.root;
-  const parentProperty = findMember(outer, tokens[0] as string);
-  if (parentProperty === undefined) return { ok: true, text: removed };
-  const parentValue = memberValueNode(outer, tokens[0] as string);
-  if (parentValue === undefined || parentValue.type !== "object" || nodesOf(parentValue).length !== 0) {
-    return { ok: true, text: removed };
+  // remove_member
+  if (memberIdx < 0) return refusal("not_found", "remove_member names a member the body does not have");
+  let nextPieces = removeMemberAt(pieces, parent, memberIdx, nested ? root : undefined, parentIdx);
+  if (nested && parent.members.length === 0) {
+    // A nested removal that empties its parent removes the parent too, exactly as the main lane's
+    // `without_end_user_ids` drops an Anthropic `metadata` that held only `user_id`.
+    nextPieces = removeMemberAt(nextPieces, root, parentIdx, undefined, -1);
   }
-  return { ok: true, text: removeFromObject(removed, outer, parentProperty) };
+  return { ok: true, pieces: nextPieces };
+}
+
+/**
+ * Remove `obj.members[idx]` and exactly one adjacent comma. With a following member that is the
+ * comma and whitespace after the value (the next member's key stays); otherwise the comma and
+ * whitespace before the key. The only member leaves its surrounding whitespace inside the braces.
+ */
+function removeMemberAt(
+  pieces: BytePiece[],
+  obj: ScannedObject,
+  idx: number,
+  outerRoot: ScannedObject | undefined,
+  outerParentIdx: number,
+): BytePiece[] {
+  const member = obj.members[idx]!;
+  let delStart: number;
+  let delEnd: number;
+  if (idx + 1 < obj.members.length) {
+    delStart = member.keyStart;
+    delEnd = obj.members[idx + 1]!.keyStart;
+  } else if (idx > 0) {
+    delStart = obj.members[idx - 1]!.valEnd;
+    delEnd = member.valEnd;
+  } else {
+    delStart = member.keyStart;
+    delEnd = member.valEnd;
+  }
+  const nextPieces = splicePieces(pieces, delStart, delEnd);
+  const delta = -(delEnd - delStart);
+  obj.members.splice(idx, 1);
+  shiftMembersFrom(obj, idx, delta);
+  if (outerRoot !== undefined) {
+    outerRoot.members[outerParentIdx]!.valEnd += delta;
+    shiftMembersFrom(outerRoot, outerParentIdx + 1, delta);
+  }
+  return nextPieces;
 }
 
 /**
@@ -242,116 +510,38 @@ function applyOne(text: string, root: Node, op: GrayRewriteOp): { readonly ok: t
  * (@gray/protocol reads a string `input` as that message). Any other path, an absent `input` or one that is not a
  * string is refused, so the op never re-wraps a list.
  */
-function wrapInputText(text: string, root: Node, path: string): { readonly ok: true; readonly text: string } | Refusal<ChangeRefusalCode> {
+function wrapInputText(
+  pieces: BytePiece[],
+  root: ScannedObject,
+  path: string,
+): { readonly ok: true; readonly pieces: BytePiece[] } | Refusal<ChangeRefusalCode> {
   if (path !== WRAP_INPUT_TEXT_PATH) return refusal("path", `wrap_input_text is defined on ${WRAP_INPUT_TEXT_PATH} alone`);
-  const value = memberValueNode(root, "input");
-  if (value === undefined) return refusal("not_found", "wrap_input_text names an input the body does not have");
-  if (value.type !== "string") return refusal("not_a_string", "wrap_input_text needs input to be a JSON string");
-  const token = text.slice(value.offset, value.offset + value.length);
-  return { ok: true, text: `${text.slice(0, value.offset)}${WRAP_INPUT_TEXT_OPEN}${token}${WRAP_INPUT_TEXT_CLOSE}${text.slice(value.offset + value.length)}` };
+  const idx = findMemberIndex(root, "input");
+  if (idx < 0) return refusal("not_found", "wrap_input_text names an input the body does not have");
+  const member = root.members[idx]!;
+  if (member.valKind !== "string") return refusal("not_a_string", "wrap_input_text needs input to be a JSON string");
+  let nextPieces = splicePieces(pieces, member.valStart, member.valStart, WRAP_INPUT_TEXT_OPEN_BYTES);
+  nextPieces = splicePieces(
+    nextPieces,
+    member.valEnd + WRAP_INPUT_TEXT_OPEN_BYTES.length,
+    member.valEnd + WRAP_INPUT_TEXT_OPEN_BYTES.length,
+    WRAP_INPUT_TEXT_CLOSE_BYTES,
+  );
+  const delta = WRAP_INPUT_TEXT_OPEN_BYTES.length + WRAP_INPUT_TEXT_CLOSE_BYTES.length;
+  member.valEnd += delta;
+  member.valKind = "array";
+  member.childObject = undefined;
+  shiftMembersFrom(root, idx + 1, delta);
+  return { ok: true, pieces: nextPieces };
 }
 
-function serializeValue(value: Json): string | undefined {
-  if (!isModifiedValue(value)) return undefined;
+function serializeValueBytes(value: Json): { readonly ok: true; readonly bytes: Uint8Array } | Refusal<ChangeRefusalCode> {
+  if (!isModifiedValue(value)) return refusal("op_shape", "the value cannot be written as JSON");
+  let text: string;
   try {
-    return toJsonString(value);
+    text = toJsonString(value);
   } catch {
-    return undefined;
+    return refusal("op_shape", "the value cannot be written as JSON");
   }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Splices. These are the byte rules; the tests pin every one with a golden vector.
-// ---------------------------------------------------------------------------------------------
-
-/** Insert `name:value` as the last member of an object; first member when the object is empty. */
-export function insertIntoObject(text: string, object: Node, name: string, serialized: string): string {
-  const member = `${toJsonString(name)}:${serialized}`;
-  if (nodesOf(object).length === 0) {
-    return `${text.slice(0, object.offset + 1)}${member}${text.slice(object.offset + 1)}`;
-  }
-  const close = object.offset + object.length - 1;
-  return `${text.slice(0, close)},${member}${text.slice(close)}`;
-}
-
-/**
- * Remove one member and exactly one adjacent comma. With a following member that is the comma and
- * whitespace after the value (the next member's key stays); otherwise the comma and whitespace
- * before the key. The only member leaves its surrounding whitespace inside the braces.
- */
-export function removeFromObject(text: string, object: Node, property: Node): string {
-  const members = nodesOf(object);
-  const index = members.indexOf(property);
-  if (index < 0) throw new LaneError("lane/remove", "the member is not a child of its object");
-  const value = property.children?.[1];
-  if (value === undefined) throw new LaneError("lane/remove", "the member has no value");
-  const memberEnd = value.offset + value.length;
-  const next = members[index + 1];
-  if (next !== undefined) return `${text.slice(0, property.offset)}${text.slice(next.offset)}`;
-  const previous = members[index - 1];
-  if (previous !== undefined) {
-    const previousValue = previous.children?.[1];
-    if (previousValue === undefined) throw new LaneError("lane/remove", "the previous member has no value");
-    const start = previousValue.offset + previousValue.length;
-    return `${text.slice(0, start)}${text.slice(memberEnd)}`;
-  }
-  return `${text.slice(0, property.offset)}${text.slice(memberEnd)}`;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Reading the strict tree.
-// ---------------------------------------------------------------------------------------------
-
-export function parseStrictObject(text: string): { readonly ok: true; readonly root: Node } | Refusal<ChangeRefusalCode> {
-  const errors: ParseError[] = [];
-  const root = parseTree(text, errors, { disallowComments: true, allowTrailingComma: false, allowEmptyContent: false });
-  const first = errors[0];
-  if (root === undefined || first !== undefined) {
-    const why = first === undefined ? "no value" : printParseErrorCode(first.error);
-    return refusal("invalid_json", `the body is not strict JSON (${why})`);
-  }
-  if (root.type !== "object") return refusal("not_an_object", "the body is not a JSON object");
-  return { ok: true, root };
-}
-
-export function nodesOf(node: Node): Node[] {
-  return node.children ?? [];
-}
-
-export function findMember(object: Node, name: string): Node | undefined {
-  for (const child of nodesOf(object)) {
-    if (child.type !== "property") continue;
-    const key = child.children?.[0];
-    if (key === undefined) continue;
-    if (getNodeValue(key) === name) return child;
-  }
-  return undefined;
-}
-
-export function memberValueNode(object: Node, name: string): Node | undefined {
-  const property = findMember(object, name);
-  return property?.children?.[1];
-}
-
-/** Whether any object in the tree holds a member name twice (decoded, so escapes are compared). */
-export function hasDuplicateMember(node: Node): boolean {
-  if (node.type === "object") {
-    const seen = new Set<string>();
-    for (const child of nodesOf(node)) {
-      if (child.type !== "property") continue;
-      const key = child.children?.[0];
-      const name = key === undefined ? undefined : getNodeValue(key);
-      if (typeof name === "string") {
-        if (seen.has(name)) return true;
-        seen.add(name);
-      }
-      const value = child.children?.[1];
-      if (value !== undefined && hasDuplicateMember(value)) return true;
-    }
-    return false;
-  }
-  if (node.type === "array") {
-    for (const child of nodesOf(node)) if (hasDuplicateMember(child)) return true;
-  }
-  return false;
+  return encodeUtf8(text);
 }

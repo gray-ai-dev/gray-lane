@@ -29,7 +29,8 @@ import {
   type ReceiptBuilder,
 } from "@gray/attest";
 import { passedClientHeaders } from "@gray/lane-wire";
-import { openAiFamily, withDefaultAccept, type Protocol } from "@gray/protocol";
+import { openAiFamily, withDefaultAccept, type BodyLayout, type Protocol } from "@gray/protocol";
+import { readTopLevelRewriteView } from "../parse.ts";
 import { CLIENT_NOT_ACCEPTED, ROUTE_INELIGIBLE } from "../routes.ts";
 import type { RequestRecord } from "../sinks.ts";
 import type { LaneContinuationExpanded, LaneEgress, LanePolicyOutcome, LaneReceiptDraft, LaneTiming, RewritePlan } from "./types.ts";
@@ -78,6 +79,7 @@ const EGRESS_BEFORE_VENDOR = ["egress_connect_failed", "egress_proxy_failed", "e
  */
 export type EgressOwnAnswer =
   | { readonly kind: "capacity" }
+  | { readonly kind: "body_too_large" }
   | { readonly kind: "before_vendor"; readonly code: string }
   | { readonly kind: "after_vendor" }
   | { readonly kind: "refused"; readonly sent: boolean };
@@ -104,6 +106,7 @@ export function egressOwnAnswer(headers: Headers, body: Uint8Array): EgressOwnAn
   const sent = mark.trim() !== "0";
   const code = egressCode(body);
   if (!sent && code === "egress_limit") return { kind: "capacity" };
+  if (!sent && code === "egress_body_too_large") return { kind: "body_too_large" };
   if (!sent && code !== null && (EGRESS_BEFORE_VENDOR as readonly string[]).includes(code)) return { kind: "before_vendor", code };
   if (code === "egress_upstream_failed") return { kind: "after_vendor" };
   return { kind: "refused", sent };
@@ -111,7 +114,7 @@ export function egressOwnAnswer(headers: Headers, body: Uint8Array): EgressOwnAn
 
 /** Whether egress's own answer says no byte of the request reached the vendor or provider (D72): no receipt may say it was forwarded. */
 export function egressSentNothing(own: EgressOwnAnswer): boolean {
-  return own.kind === "capacity" || own.kind === "before_vendor" || (own.kind === "refused" && !own.sent);
+  return own.kind === "capacity" || own.kind === "body_too_large" || own.kind === "before_vendor" || (own.kind === "refused" && !own.sent);
 }
 
 /** 429 for an attempt egress's in-flight body budget refused: Gray's capacity, with no `retry-after`, as the entry's own (standard-api.ts `formCapacity`). */
@@ -415,20 +418,28 @@ export type Forwarded =
     }
   | { readonly ok: false; readonly error: ApiError };
 
-export function forwardedBody(received: Uint8Array, protocol: Protocol, plan: RewritePlan, appends: readonly AppendedText[]): Forwarded {
+export function forwardedBody(
+  received: Uint8Array,
+  protocol: Protocol,
+  plan: RewritePlan,
+  appends: readonly AppendedText[],
+  layout?: BodyLayout | null,
+): Forwarded {
   if (protocol !== "anthropic_messages" && protocol !== "open_ai_chat" && protocol !== "open_ai_responses") {
     return { ok: false, error: new ApiError(400, "invalid_protocol_request").withMessage("The confidential lane serves the Anthropic Chat Completions and Responses APIs.") };
   }
   // The ops are decided against the body as received, never the gateway's parse of it: the parse has
   // already deleted the customer's `models` list, so a removal judged by it would never be emitted
-  // (design v2 §C.7, M2: "and the received body").
-  let body: Json;
-  try {
-    body = readSerdeBytes(received).value;
-  } catch {
-    return { ok: false, error: new ApiError(400, "invalid_json") };
+  // (design v2 §C.7, M2: "and the received body"). Read only top-level control fields (zero conversation AST)
+  // so Tier B bodies up to 32 MiB never materialize a multi-tens-of-MiB V8 object tree.
+  const view = readTopLevelRewriteView(received, {
+    ...(layout === undefined ? {} : { layout }),
+    checkInputString: plan.codex && protocol === "open_ai_responses",
+  });
+  if (!view.ok) {
+    return { ok: false, error: view.reason === "duplicate_key" ? laneDuplicateKey() : new ApiError(400, "invalid_json") };
   }
-  const ops = planOps(plan, protocol, body);
+  const ops = planOps(plan, protocol, view.value);
   if (!ops.ok) {
     return { ok: false, error: ops.reason === "duplicate_key" ? laneDuplicateKey() : new ApiError(400, "invalid_stream_options") };
   }

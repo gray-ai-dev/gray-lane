@@ -39,6 +39,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // stackMaxDepth is serde_json's recursion limit as @gray/json holds it (SERDE_MAX_DEPTH,
@@ -46,12 +47,22 @@ import (
 // with that parser, so no stack request is nested deeper.
 const stackMaxDepth = 127
 
+// jsonWhitespace is the exact set of RFC 8259 §2 insignificant whitespace bytes (space, tab, CR, LF).
+// Unlike bytes.TrimSpace, trimJSONSpace never strips \v, \f, or Unicode whitespace.
+const jsonWhitespace = " \t\r\n"
+
+func trimJSONSpace(b []byte) []byte {
+	return bytes.Trim(b, jsonWhitespace)
+}
+
 var errStackNotJSON = errors.New("not strict JSON")
 
 // checkStrictJSON accepts exactly one JSON value, optionally surrounded by whitespace, under
 // jsontext's default rules plus the depth and finite-number rules above.
 func checkStrictJSON(data []byte) error {
-	dec := jsontext.NewDecoder(bytes.NewReader(data))
+	// bytes.NewBuffer lets jsontext.NewDecoder parse directly from data without copying into an
+	// intermediate buffer (important on 32 MiB bodies).
+	dec := jsontext.NewDecoder(bytes.NewBuffer(data))
 	values := 0
 	for {
 		tok, err := dec.ReadToken()
@@ -84,10 +95,254 @@ func checkStrictJSON(data []byte) error {
 	return nil
 }
 
-// comparisonForm rewrites *value, a copy, into the comparison form (see the top of this file). Format
-// works in place and may shorten the slice, so it takes the pointer.
-func comparisonForm(value *jsontext.Value) error {
-	return value.Format(jsontext.ReorderRawObjects(true), jsontext.CanonicalizeRawInts(false), jsontext.CanonicalizeRawFloats(false))
+// formatComparisonForm returns the comparison form of a single strict JSON value via jsontext without
+// mutating data. Used as the fallback for non-minimal string escapes in writeStackCanonical and sameStackJSON.
+func formatComparisonForm(data []byte) ([]byte, error) {
+	var out bytes.Buffer
+	out.Grow(len(data) + 1)
+	enc := jsontext.NewEncoder(&out,
+		jsontext.ReorderRawObjects(true),
+		jsontext.CanonicalizeRawInts(false),
+		jsontext.CanonicalizeRawFloats(false),
+	)
+	if err := enc.WriteValue(jsontext.Value(data)); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
+}
+
+// validStackNumber reports whether b is an exact RFC 8259 JSON number token with no surrounding
+// whitespace, trailing bytes, or overflow to ±Inf (matching checkStrictJSON).
+func validStackNumber(b []byte) bool {
+	n := len(b)
+	if n == 0 {
+		return false
+	}
+	i := 0
+	if b[i] == '-' {
+		i++
+		if i == n {
+			return false
+		}
+	}
+	if b[i] == '0' {
+		i++
+	} else if b[i] >= '1' && b[i] <= '9' {
+		i++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < n && b[i] == '.' {
+		i++
+		if i == n || b[i] < '0' || b[i] > '9' {
+			return false
+		}
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	hasExp := false
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		hasExp = true
+		i++
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i == n || b[i] < '0' || b[i] > '9' {
+			return false
+		}
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i != n {
+		return false
+	}
+	// Any valid JSON number without an exponent and <= 300 digits is strictly finite (< 1e300 < MaxFloat64).
+	if hasExp || n > 300 {
+		if f, _ := strconv.ParseFloat(string(b), 64); math.IsInf(f, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// isMinimalJSONString reports whether s is a single valid JSON string token (no surrounding whitespace)
+// already in jsontext's minimal escaped form (RFC 8785 §3.2.2.2). Safe on unvalidated inputs: unescaped
+// control bytes, interior quotes, trailing backslashes, invalid UTF-8, and non-minimal escapes all
+// return false so callers fall back to strict jsontext validation/formatting.
+func isMinimalJSONString(s []byte) bool {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return false
+	}
+	hasNonASCII := false
+	for i := 1; i < len(s)-1; i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' {
+			return false
+		}
+		if c >= utf8.RuneSelf {
+			hasNonASCII = true
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 >= len(s)-1 {
+			return false
+		}
+		switch s[i+1] {
+		case '"', '\\', 'b', 'f', 'n', 'r', 't':
+			i++
+		case 'u':
+			// Only control characters U+0000..U+001F (other than \b, \f, \n, \r, \t) stay \u00xx
+			// in lowercase hex; every other \uXXXX escape (uppercase hex, printable ASCII, or
+			// surrogate pairs) rewrites under minimal escaping.
+			if i+5 >= len(s)-1 || s[i+2] != '0' || s[i+3] != '0' {
+				return false
+			}
+			hi, lo := s[i+4], s[i+5]
+			if hi != '0' && hi != '1' {
+				return false
+			}
+			if !((lo >= '0' && lo <= '9') || (lo >= 'a' && lo <= 'f')) {
+				return false
+			}
+			var b byte
+			if hi == '1' {
+				b = 0x10
+			}
+			if lo <= '9' {
+				b |= lo - '0'
+			} else {
+				b |= lo - 'a' + 10
+			}
+			if b == '\b' || b == '\f' || b == '\n' || b == '\r' || b == '\t' {
+				return false
+			}
+			i += 5
+		default:
+			return false
+		}
+	}
+	if hasNonASCII && !utf8.Valid(s[1:len(s)-1]) {
+		return false
+	}
+	return true
+}
+
+// writeStackCanonical streams the comparison form of a single strict JSON value into w without cloning
+// member values or materializing a full reordered copy of the document. Fails closed on invalid JSON,
+// non-RFC-8259 whitespace, trailing tokens, overflowing numbers, or nesting past stackMaxDepth.
+func writeStackCanonical(w io.Writer, value jsontext.Value) error {
+	return writeStackCanonicalDepth(w, value, 0)
+}
+
+func writeStackCanonicalDepth(w io.Writer, value jsontext.Value, depth int) error {
+	value = jsontext.Value(trimJSONSpace(value))
+	if len(value) == 0 {
+		return errStackNotJSON
+	}
+	switch value.Kind() {
+	case jsontext.KindBeginObject:
+		if depth >= stackMaxDepth {
+			return errStackNotJSON
+		}
+		obj, ok := objectOf(value)
+		if !ok {
+			return errStackNotJSON
+		}
+		if _, err := w.Write([]byte{'{'}); err != nil {
+			return err
+		}
+		var quoteBuf []byte
+		for i, name := range obj.names {
+			if i > 0 {
+				if _, err := w.Write([]byte{','}); err != nil {
+					return err
+				}
+			}
+			var err error
+			quoteBuf, err = jsontext.AppendQuote(quoteBuf[:0], name)
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write(quoteBuf); err != nil {
+				return err
+			}
+			if _, err := w.Write([]byte{':'}); err != nil {
+				return err
+			}
+			if err := writeStackCanonicalDepth(w, obj.members[name], depth+1); err != nil {
+				return err
+			}
+		}
+		_, err := w.Write([]byte{'}'})
+		return err
+	case jsontext.KindBeginArray:
+		if depth >= stackMaxDepth {
+			return errStackNotJSON
+		}
+		elems, ok := elementsOf(value)
+		if !ok {
+			return errStackNotJSON
+		}
+		if _, err := w.Write([]byte{'['}); err != nil {
+			return err
+		}
+		for i, elem := range elems {
+			if i > 0 {
+				if _, err := w.Write([]byte{','}); err != nil {
+					return err
+				}
+			}
+			if err := writeStackCanonicalDepth(w, elem, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err := w.Write([]byte{']'})
+		return err
+	case jsontext.KindString:
+		if isMinimalJSONString(value) {
+			_, err := w.Write(value)
+			return err
+		}
+		formatted, err := formatComparisonForm(value)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(formatted)
+		return err
+	case jsontext.KindNull:
+		if !bytes.Equal(value, []byte("null")) {
+			return errStackNotJSON
+		}
+		_, err := w.Write(value)
+		return err
+	case jsontext.KindTrue:
+		if !bytes.Equal(value, []byte("true")) {
+			return errStackNotJSON
+		}
+		_, err := w.Write(value)
+		return err
+	case jsontext.KindFalse:
+		if !bytes.Equal(value, []byte("false")) {
+			return errStackNotJSON
+		}
+		_, err := w.Write(value)
+		return err
+	case jsontext.KindNumber:
+		if !validStackNumber(value) {
+			return errStackNotJSON
+		}
+		_, err := w.Write(value)
+		return err
+	default:
+		return errStackNotJSON
+	}
 }
 
 // stackCanonical is S19's canon: the comparison form of data when it is strict JSON, else data itself.
@@ -95,21 +350,31 @@ func stackCanonical(data []byte) []byte {
 	if checkStrictJSON(data) != nil {
 		return data
 	}
-	value := jsontext.Value(slices.Clone(data))
-	if err := comparisonForm(&value); err != nil {
+	var out bytes.Buffer
+	out.Grow(len(data))
+	if err := writeStackCanonical(&out, jsontext.Value(trimJSONSpace(data))); err != nil {
 		return data
 	}
-	return value
+	return out.Bytes()
 }
 
 // stackJCSSHA256 is SHA-256 of stackCanonical(data), lower hex: S19's non-stream body digest
 // (digestStackBody) and S18's forwarded_jcs_sha256 (S26 body_jcs_sha256), one function so the two are
-// the same value by construction. It lives here because the conformance tool compiles the S18 check
-// from stack_check.go, stack_policy.go, stack_json.go and stack_seam.go alone
+// the same value by construction. It streams directly into SHA-256 so hashing a 32 MiB body allocates
+// only O(object keys) metadata instead of a full copy. It lives here because the conformance tool
+// compiles the S18 check from stack_check.go, stack_policy.go, stack_json.go and stack_seam.go alone
 // (deploy/relay/conformance/Dockerfile).
 func stackJCSSHA256(data []byte) string {
-	sum := sha256.Sum256(stackCanonical(data))
-	return hex.EncodeToString(sum[:])
+	if checkStrictJSON(data) != nil {
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:])
+	}
+	h := sha256.New()
+	if err := writeStackCanonical(h, jsontext.Value(trimJSONSpace(data))); err != nil {
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:])
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // canonicalText is the comparison form of a value already accepted by checkStrictJSON. Raw values of a
@@ -119,21 +384,120 @@ func canonicalText(value jsontext.Value) string {
 	if value == nil {
 		return ""
 	}
-	canonical := jsontext.Value(slices.Clone(value))
-	if err := comparisonForm(&canonical); err != nil {
+	var out bytes.Buffer
+	out.Grow(len(value))
+	if err := writeStackCanonical(&out, jsontext.Value(trimJSONSpace(value))); err != nil {
 		return ""
 	}
-	return string(canonical)
+	return out.String()
 }
 
-// sameStackJSON is equality of two present values under the comparison form. Equal bytes are equal
-// values, so a relay that forwards a member unchanged costs no formatting.
+// sameStackJSON reports equality of two present strict JSON values under the comparison form without
+// materializing full canonical copies. Equal bytes short-circuit immediately; differing bytes are
+// compared recursively via zero-copy objectOf/elementsOf and minimal-string fast paths so a relay
+// that reorders keys in a 32 MiB messages array allocates only O(metadata) KiB.
 func sameStackJSON(left, right jsontext.Value) bool {
-	if bytes.Equal(left, right) {
+	return sameStackJSONDepth(left, right, 0)
+}
+
+func sameStackJSONDepth(left, right jsontext.Value, depth int) bool {
+	if left == nil || right == nil {
+		return false
+	}
+	if len(left) > 0 && bytes.Equal(left, right) && left.Kind() != jsontext.KindInvalid {
 		return true
 	}
-	a := canonicalText(left)
-	return a != "" && a == canonicalText(right)
+	left = jsontext.Value(trimJSONSpace(left))
+	right = jsontext.Value(trimJSONSpace(right))
+	if len(left) == 0 || len(right) == 0 {
+		return false
+	}
+	lk, rk := left.Kind(), right.Kind()
+	if lk != rk {
+		return false
+	}
+	switch lk {
+	case jsontext.KindBeginObject:
+		if depth >= stackMaxDepth {
+			return false
+		}
+		lo, ok := objectOf(left)
+		if !ok {
+			return false
+		}
+		ro, ok := objectOf(right)
+		if !ok {
+			return false
+		}
+		if len(lo.names) != len(ro.names) {
+			return false
+		}
+		for i, name := range lo.names {
+			if ro.names[i] != name {
+				return false
+			}
+			if !sameStackJSONDepth(lo.members[name], ro.members[name], depth+1) {
+				return false
+			}
+		}
+		return true
+	case jsontext.KindBeginArray:
+		if depth >= stackMaxDepth {
+			return false
+		}
+		le, ok := elementsOf(left)
+		if !ok {
+			return false
+		}
+		re, ok := elementsOf(right)
+		if !ok {
+			return false
+		}
+		if len(le) != len(re) {
+			return false
+		}
+		for i := range le {
+			if !sameStackJSONDepth(le[i], re[i], depth+1) {
+				return false
+			}
+		}
+		return true
+	case jsontext.KindString:
+		lMin := isMinimalJSONString(left)
+		rMin := isMinimalJSONString(right)
+		if lMin && rMin {
+			return bytes.Equal(left, right)
+		}
+		var lb, rb []byte
+		var err error
+		if lMin {
+			lb = left
+		} else {
+			lb, err = formatComparisonForm(left)
+			if err != nil {
+				return false
+			}
+		}
+		if rMin {
+			rb = right
+		} else {
+			rb, err = formatComparisonForm(right)
+			if err != nil {
+				return false
+			}
+		}
+		return bytes.Equal(lb, rb)
+	case jsontext.KindNull:
+		return bytes.Equal(left, []byte("null")) && bytes.Equal(right, []byte("null"))
+	case jsontext.KindTrue:
+		return bytes.Equal(left, []byte("true")) && bytes.Equal(right, []byte("true"))
+	case jsontext.KindFalse:
+		return bytes.Equal(left, []byte("false")) && bytes.Equal(right, []byte("false"))
+	case jsontext.KindNumber:
+		return bytes.Equal(left, right) && validStackNumber(left)
+	default:
+		return false
+	}
 }
 
 // stackObject is one JSON object: its members' exact texts by name, and the names in JCS order
@@ -144,12 +508,13 @@ type stackObject struct {
 }
 
 // objectOf reads value as an object, or reports false when it is not one. value must come from a
-// text checkStrictJSON accepted (no duplicate names, valid UTF-8).
+// text checkStrictJSON accepted (no duplicate names, valid UTF-8). Returned member slices are
+// read-only 3-index sub-slices into value (zero clones); callers must not mutate them.
 func objectOf(value jsontext.Value) (stackObject, bool) {
 	if value.Kind() != jsontext.KindBeginObject {
 		return stackObject{}, false
 	}
-	dec := jsontext.NewDecoder(bytes.NewReader(value))
+	dec := jsontext.NewDecoder(bytes.NewBuffer(value))
 	if _, err := dec.ReadToken(); err != nil {
 		return stackObject{}, false
 	}
@@ -165,19 +530,32 @@ func objectOf(value jsontext.Value) (stackObject, bool) {
 		if err != nil {
 			return stackObject{}, false
 		}
+		end := int(dec.InputOffset())
+		start := end - len(member)
+		if start < 0 || end > len(value) {
+			return stackObject{}, false
+		}
 		object.names = append(object.names, name)
-		object.members[name] = slices.Clone(member)
+		object.members[name] = value[start:end:end]
+	}
+	endTok, err := dec.ReadToken()
+	if err != nil || endTok.Kind() != jsontext.KindEndObject {
+		return stackObject{}, false
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return stackObject{}, false
 	}
 	slices.SortFunc(object.names, compareUTF16)
 	return object, true
 }
 
-// elementsOf reads value as an array, or reports false when it is not one.
+// elementsOf reads value as an array, or reports false when it is not one. Returned element slices
+// are read-only 3-index sub-slices into value (zero clones); callers must not mutate them.
 func elementsOf(value jsontext.Value) ([]jsontext.Value, bool) {
 	if value.Kind() != jsontext.KindBeginArray {
 		return nil, false
 	}
-	dec := jsontext.NewDecoder(bytes.NewReader(value))
+	dec := jsontext.NewDecoder(bytes.NewBuffer(value))
 	if _, err := dec.ReadToken(); err != nil {
 		return nil, false
 	}
@@ -187,7 +565,19 @@ func elementsOf(value jsontext.Value) ([]jsontext.Value, bool) {
 		if err != nil {
 			return nil, false
 		}
-		elements = append(elements, slices.Clone(element))
+		end := int(dec.InputOffset())
+		start := end - len(element)
+		if start < 0 || end > len(value) {
+			return nil, false
+		}
+		elements = append(elements, value[start:end:end])
+	}
+	endTok, err := dec.ReadToken()
+	if err != nil || endTok.Kind() != jsontext.KindEndArray {
+		return nil, false
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return nil, false
 	}
 	return elements, true
 }

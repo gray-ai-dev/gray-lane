@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,6 +31,18 @@ const (
 	// a cap, a few sets and removals and at most four appends (S18), a few hundred bytes, so this only stops a
 	// broken caller.
 	stackRegistrationSlack = 64 << 10
+	// stackBinaryContentType selects binary length-prefixed framing on PUT /v1/stack/requests/<rid>:
+	//   [4-byte big-endian uint32 metaLen][metaLen bytes strict UTF-8 JSON metadata][raw received bytes]
+	// The metadata carries the exact same fields as JSON registration except received_b64 is absent/forbidden.
+	// This avoids the 1.33x base64 expansion on wire/bodyBudget and base64 encode/decode overhead on 32 MiB bodies.
+	stackBinaryContentType = "application/octet-stream"
+	// stackBinaryMetaMax bounds the JSON metadata prefix of a binary registration.
+	stackBinaryMetaMax = 256 << 10
+	// stackBinaryZeroCopyMaxSlack bounds the non-payload bytes (header + metadata + any chunked
+	// over-allocation) a binary registration may retain in body's backing array without trim-cloning.
+	// Normal Content-Length registrations (~300 B..2 KiB metadata) stay zero-copy; larger metadata
+	// blocks or chunked capacity doubling are trim-cloned so they cannot pin oversized arrays.
+	stackBinaryZeroCopyMaxSlack = 8 << 10
 	// maxStackIDBytes bounds an account or proxy id; both are the control plane's opaque ids (§9 E), and both
 	// go into every attempt record.
 	maxStackIDBytes = 128
@@ -290,17 +304,18 @@ func validStackID(id string) bool {
 	return id != "" && len(id) <= maxStackIDBytes && validCredential(id)
 }
 
-// wireRegistration is S15's request registration. protocol is one of stackProtocolRoutes' names; expires_at is
-// Unix seconds (as the bundles' expires_at); received_b64 is standard base64 with padding.
+// wireRegistrationMeta holds the fields shared by JSON and binary PUT /v1/stack/requests/<rid>
+// registrations. protocol is one of stackProtocolRoutes' names; expires_at is Unix seconds (as the
+// bundles' expires_at). Binary mode decodes directly into this struct with DisallowUnknownFields so
+// any received_b64 member (including null) is refused.
 //
 // S32 adds three members, all required: query (the client's raw query, no leading `?`, "" for none), headers (the
 // client's own headers the entry passed, by lower-case name, values joined with ", ", {} for none: the closed rule of
 // stack_client_headers.go, its behaviour headers among them) and vendor (the route's account vendor). S32a's
 // conversation, the token egress derived session ids from, is retired with the identities (2026-11-18): egress makes no
 // id of its own, and a registration that names one is refused as any unknown member is.
-type wireRegistration struct {
+type wireRegistrationMeta struct {
 	Protocol    *string            `json:"protocol"`
-	ReceivedB64 *string            `json:"received_b64"`
 	Rewrite     json.RawMessage    `json:"rewrite"`
 	AttemptsMax *int               `json:"attempts_max"`
 	ExpiresAt   *int64             `json:"expires_at"`
@@ -315,44 +330,167 @@ type wireRegistration struct {
 	CountTokens bool `json:"count_tokens,omitempty"`
 }
 
+// wireRegistration is S15's JSON request registration; received_b64 is standard base64 with padding.
+// Kept for backward compatibility during rolling upgrades alongside binary framing.
+type wireRegistration struct {
+	wireRegistrationMeta
+	ReceivedB64 *string `json:"received_b64"`
+}
+
+// registrationContentType classifies PUT /v1/stack/requests/<rid>'s Content-Type:
+//   - absent or application/json (optional charset=utf-8): legacy JSON (received_b64) framing;
+//   - application/octet-stream (no parameters): binary length-prefixed framing;
+//   - anything else (multiple headers, malformed, unknown type or unexpected params): refused.
+func registrationContentType(h http.Header) (binaryMode bool, ok bool) {
+	values := h.Values("Content-Type")
+	if len(values) == 0 {
+		return false, true
+	}
+	if len(values) != 1 {
+		return false, false
+	}
+	mediaType, params, err := mime.ParseMediaType(values[0])
+	if err != nil {
+		return false, false
+	}
+	switch mediaType {
+	case stackBinaryContentType:
+		return true, len(params) == 0
+	case "application/json":
+		for name, val := range params {
+			if name != "charset" || !strings.EqualFold(val, "utf-8") {
+				return false, false
+			}
+		}
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func (s *server) putRequest(rec *responseRecorder, r *http.Request, rid string, entry *requestLog) {
 	refuse := func(code string) {
 		entry.Error = code
 		writeRefusal(rec, code)
 	}
-	limit := int64(base64.StdEncoding.EncodedLen(int(s.cfg.maxBodyBytes))) + stackRegistrationSlack
-	body, readBytes, release, err := s.readRequestBody(r, limit)
-	defer release()
-	entry.RequestBytes = readBytes
-	if code := bodyReadCode(err); code != "" {
-		refuse(code)
-		return
-	}
-	var wire wireRegistration
-	if !decodeControl(body, &wire) || wire.Protocol == nil || wire.ReceivedB64 == nil || wire.Rewrite == nil ||
-		wire.AttemptsMax == nil || wire.ExpiresAt == nil || wire.Query == nil || wire.Headers == nil || wire.Vendor == nil {
+	binaryMode, ctOK := registrationContentType(r.Header)
+	if !ctOK {
 		refuse(errStackControlInvalid)
 		return
 	}
-	received, err := base64.StdEncoding.Strict().DecodeString(*wire.ReceivedB64)
-	if err != nil || int64(len(received)) > s.cfg.maxBodyBytes {
+	var (
+		meta          wireRegistrationMeta
+		received      []byte
+		receivedBytes int64
+	)
+	if binaryMode {
+		limit := int64(4) + stackBinaryMetaMax + s.cfg.maxBodyBytes
+		body, readBytes, release, err := s.readRequestBody(r, limit)
+		defer release()
+		entry.RequestBytes = readBytes
+		if code := bodyReadCode(err); code != "" {
+			refuse(code)
+			return
+		}
+		if len(body) < 4 {
+			refuse(errStackControlInvalid)
+			return
+		}
+		metaLen := binary.BigEndian.Uint32(body[:4])
+		if metaLen == 0 || int64(metaLen) > stackBinaryMetaMax || int64(len(body)-4) < int64(metaLen) {
+			refuse(errStackControlInvalid)
+			return
+		}
+		metaBytes := body[4 : 4+metaLen]
+		rawReceived := body[4+metaLen:]
+		if int64(len(rawReceived)) > s.cfg.maxBodyBytes {
+			refuse(errBodyTooLarge)
+			return
+		}
+		if checkStrictJSON(metaBytes) != nil || !decodeControl(metaBytes, &meta) {
+			refuse(errStackControlInvalid)
+			return
+		}
+		// Keep rawReceived zero-copy only when non-payload backing-array slack is <= 8 KiB.
+		// Empty payloads drop any interior pointer into body; larger metadata blocks or chunked
+		// over-allocations are trim-cloned. stackBudget is charged the true retained backing bytes.
+		switch {
+		case len(rawReceived) == 0:
+			received = []byte{}
+			receivedBytes = 0
+		case cap(body)-len(rawReceived) > stackBinaryZeroCopyMaxSlack:
+			received = bytes.Clone(rawReceived)
+			receivedBytes = int64(cap(received))
+		default:
+			received = rawReceived[:len(rawReceived):len(rawReceived)]
+			receivedBytes = int64(cap(body))
+		}
+	} else {
+		// Legacy JSON (received_b64) framing is capped at 4 MiB decoded even when -max-body-bytes is
+		// higher: encoding/json + base64 decode of a 32 MiB JSON registration allocates ~245 MiB
+		// transiently. Callers sending > 4 MiB bodies must use binary application/octet-stream framing.
+		jsonMaxBodyBytes := min(s.cfg.maxBodyBytes, largeBodyThresholdBytes)
+		limit := int64(base64.StdEncoding.EncodedLen(int(jsonMaxBodyBytes))) + stackRegistrationSlack
+		body, readBytes, release, err := s.readRequestBody(r, limit)
+		defer release()
+		entry.RequestBytes = readBytes
+		if code := bodyReadCode(err); code != "" {
+			refuse(code)
+			return
+		}
+		var wire wireRegistration
+		if !decodeControl(body, &wire) || wire.ReceivedB64 == nil {
+			refuse(errStackControlInvalid)
+			return
+		}
+		// Guard on EncodedLen (not DecodedLen, since 4 MiB % 3 == 1 gives DecodedLen(EncodedLen(4 MiB)) == 4 MiB + 2)
+		// before reserving decodeHold or allocating the decoded slice.
+		if len(*wire.ReceivedB64) > base64.StdEncoding.EncodedLen(int(jsonMaxBodyBytes)) {
+			refuse(errBodyTooLarge)
+			return
+		}
+		// Reserve the transient base64 decode buffer from bodyBudget while body is still held so
+		// legacy JSON registration cannot double-allocate past -max-inflight-body-bytes. No largeGate
+		// is attached here because readRequestBody already holds the request's single large-body slot.
+		decodedUpper := int64(base64.StdEncoding.DecodedLen(len(*wire.ReceivedB64)))
+		decodeHold := &bodyHold{budget: &s.bodyBudget}
+		defer decodeHold.free()
+		if !decodeHold.grow(decodedUpper) {
+			refuse(errEgressLimit)
+			return
+		}
+		decoded, err := base64.StdEncoding.Strict().DecodeString(*wire.ReceivedB64)
+		if err != nil || int64(len(decoded)) > s.cfg.maxBodyBytes {
+			refuse(errStackControlInvalid)
+			return
+		}
+		if int64(len(decoded)) > jsonMaxBodyBytes {
+			refuse(errBodyTooLarge)
+			return
+		}
+		meta = wire.wireRegistrationMeta
+		received = decoded
+		receivedBytes = int64(len(received))
+	}
+	if meta.Protocol == nil || meta.Rewrite == nil || meta.AttemptsMax == nil ||
+		meta.ExpiresAt == nil || meta.Query == nil || meta.Headers == nil || meta.Vendor == nil {
 		refuse(errStackControlInvalid)
 		return
 	}
 	// The protocol must have a route for the vendor (S16, S32); a rid no call could use is refused here, not on
 	// every call.
-	protocol, vendor := *wire.Protocol, *wire.Vendor
-	if _, routed := stackProtocolRoutes[protocol][vendor]; !routed || string(wire.Rewrite) == "null" || *wire.AttemptsMax < 1 ||
-		!validQueryText(*wire.Query) || !validClientHeaders(protocol, *wire.Headers) {
+	protocol, vendor := *meta.Protocol, *meta.Vendor
+	if _, routed := stackProtocolRoutes[protocol][vendor]; !routed || string(bytes.TrimSpace(meta.Rewrite)) == "null" || *meta.AttemptsMax < 1 ||
+		!validQueryText(*meta.Query) || !validClientHeaders(protocol, *meta.Headers) {
 		refuse(errStackControlInvalid)
 		return
 	}
-	if wire.CountTokens && (protocol != protocolAnthropicMessages || vendor != "anthropic" || !countTokensRewriteValid(wire.Rewrite)) {
+	if meta.CountTokens && (protocol != protocolAnthropicMessages || vendor != "anthropic" || !countTokensRewriteValid(meta.Rewrite)) {
 		refuse(errStackControlInvalid)
 		return
 	}
-	size := int64(len(received) + len(wire.Rewrite) + len(protocol) + len(*wire.Query))
-	for name, value := range *wire.Headers {
+	size := receivedBytes + int64(len(meta.Rewrite)+len(protocol)+len(*meta.Query))
+	for name, value := range *meta.Headers {
 		size += int64(len(name) + len(value))
 	}
 	// TTL = the request's deadline (S15), at most stackMaxTTL away. The entry may round its deadline up to a
@@ -362,8 +500,8 @@ func (s *server) putRequest(rec *responseRecorder, r *http.Request, rid string, 
 	if now.Nanosecond() > 0 {
 		ceiling++
 	}
-	expiresAt := time.Unix(*wire.ExpiresAt, 0)
-	if !expiresAt.After(now) || *wire.ExpiresAt > ceiling+int64(stackMaxTTL/time.Second) {
+	expiresAt := time.Unix(*meta.ExpiresAt, 0)
+	if !expiresAt.After(now) || *meta.ExpiresAt > ceiling+int64(stackMaxTTL/time.Second) {
 		refuse(errStackControlInvalid)
 		return
 	}
@@ -377,16 +515,16 @@ func (s *server) putRequest(rec *responseRecorder, r *http.Request, rid string, 
 		rid:         rid,
 		protocol:    protocol,
 		vendor:      vendor,
-		query:       *wire.Query,
-		headers:     *wire.Headers,
+		query:       *meta.Query,
+		headers:     *meta.Headers,
 		received:    received,
-		rewrite:     wire.Rewrite,
-		model:       rewriteModel(wire.Rewrite),
-		attemptsMax: *wire.AttemptsMax,
+		rewrite:     meta.Rewrite,
+		model:       rewriteModel(meta.Rewrite),
+		attemptsMax: *meta.AttemptsMax,
 		expiresAt:   expiresAt,
 		size:        size,
-		forwarded:   wire.Forwarded != nil && *wire.Forwarded,
-		countTokens: wire.CountTokens,
+		forwarded:   meta.Forwarded != nil && *meta.Forwarded,
+		countTokens: meta.CountTokens,
 	})
 	if code != "" {
 		refuse(code)
@@ -444,7 +582,7 @@ func validQueryText(query string) bool {
 // decodeControl decodes one JSON value with no unknown member and nothing after it. The entry is Gray's own
 // code; this strictness turns a drifted field name into a refusal instead of a silently absent value.
 func decodeControl(body []byte, into any) bool {
-	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(into); err != nil {
 		return false

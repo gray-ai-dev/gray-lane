@@ -1,7 +1,7 @@
 /** The main gateway's tool-call ids for a count (`CountTokensRun`, count-tokens.ts): restoring them and the issuer's routes. */
 import { ApiError } from "@gray/errors";
 import type { Json } from "@gray/json";
-import type { CanonicalRequest } from "@gray/protocol";
+import type { BodyLayout, CanonicalRequest } from "@gray/protocol";
 import type { Body } from "../body.ts";
 import type { ParsedRequest } from "../parse.ts";
 import type { Route } from "../routes.ts";
@@ -17,6 +17,7 @@ export async function resolveToolIds(
   canonical: CanonicalRequest,
   body: Body,
   received: Uint8Array,
+  options?: { readonly whole?: boolean; readonly layout?: BodyLayout | null; readonly collapsed?: ReadonlyMap<string, Json> },
 ): Promise<ApiError | null> {
   const locate = run.io.toolCallIds;
   if (locate === null) return null;
@@ -41,14 +42,17 @@ export async function resolveToolIds(
     hold: (bytes) => run.answerShare.holdIds(bytes, run.deps.cfg.answerHeldMaxBytes),
     room: () => run.answerShare.idsRoom(run.deps.cfg.answerHeldMaxBytes),
   });
+  const whole = options?.whole ?? true;
+  const layout = options?.layout ?? null;
+  const collapsed = options?.collapsed ?? new Map<string, Json>();
   const parsed: ParsedRequest = {
     tier: body.tier,
     value: counted,
     canonical,
-    layout: null,
-    body: { bytes: received, value: counted, duplicateKeys: true },
-    collapsed: new Map(),
-    whole: true,
+    layout,
+    body: { bytes: received, value: counted, duplicateKeys: whole },
+    collapsed,
+    whole,
     breakpoints: {},
     models: [],
     strip: false,
@@ -70,8 +74,8 @@ export async function resolveToolIds(
   }
   run.toolIds.prepare({
     protocol: run.protocol,
-    body: { bytes: received, value: counted, duplicateKeys: true },
-    layout: null,
+    body: { bytes: received, value: counted, duplicateKeys: whole },
+    layout,
     translated: false,
   });
   return null;

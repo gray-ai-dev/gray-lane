@@ -2,7 +2,7 @@ import { sha256BareHex } from "@gray/attest";
 import { isObject, parseStrict, toJsonString, type JsonObject } from "@gray/json";
 import { DEFAULT_MAX_ITEMS, DEFAULT_MAX_TOTAL_BYTES, isLaneProtocol, OPENAI_COMPATIBLE_VENDOR_IDS, POSITIONS_BY_PROTOCOL, utf8Length, type LaneProtocol } from "@gray/lane";
 import type { StackConfigAccount, StackConfigDocument, StackConfigProxy } from "@gray/lane-wire";
-import { authHeaders, egressValue, type Credential, type CredentialType, type EgressSpec, type StackSealedAccount } from "@gray/relay-connector";
+import { authHeaders, credentialExpiry, egressValue, type Credential, type CredentialType, type EgressSpec, type StackSealedAccount } from "@gray/relay-connector";
 import type { StackRelayAppend, StackRelayCap, StackRelayConfig, StackRelayRoute, StackVendor } from "./stack-config.ts";
 
 /**
@@ -233,12 +233,13 @@ function proxyMatches(panel: StackConfigProxy, sealed: EgressSpec): boolean {
   return panel.type === sealed.type && panel.host === sealed.host && panel.port === sealed.port;
 }
 
-/** The served credential object (§8): exactly as sealed. */
+/** The served credential object (§8): the sealed credential with JWT `exp` fallback for `expires_at`. */
 function servedCredential(credential: Credential): JsonObject {
+  const expiresAt = credentialExpiry(credential);
   return {
     type: credential.type,
     value: credential.value,
-    ...(credential.expires_at === undefined ? {} : { expires_at: credential.expires_at }),
+    ...(expiresAt === null ? {} : { expires_at: expiresAt }),
   };
 }
 

@@ -3,19 +3,21 @@
  * attempt, an entry's endpoint route and an entry's lane relay route.
  */
 import { ApiError } from "@gray/errors";
-import { type JsonObject, get, isObject, setMember, toJsonString } from "@gray/json";
+import { type Json, type JsonObject, get, isObject, setMember, toJsonString } from "@gray/json";
 import { applyDeclaredChanges, checkOfficialUpstream, type GrayRewriteOp } from "@gray/lane";
 import { requestLimit } from "@gray/limits";
-import { Overlay, countOverlay } from "@gray/protocol";
+import { type BodyLayout, Overlay, countOverlay } from "@gray/protocol";
 import type { Preference } from "@gray/routing";
+import { bodyTooLarge } from "../body.ts";
 import { openCredential } from "../crypto.ts";
+import { LANE_POLICY_BODY_MAX_BYTES, STACK_OVER_LIMIT_SKIP, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { EGRESS_HEADER, bodyHashOf, egressHeader, laneDuplicateKey, laneHeaders, lanePolicyRefused, laneUpstreamOf, officialUpstream, receiptDraft } from "../lane/hooks.ts";
 import { LANE_POLICY_LEASE_GRACE_MS, lanePolicyCapacityError } from "../lane/policy-admission.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { applyGeminiCountModelRewrite } from "../lane/standard-api.ts";
 import type { LaneDeps, LaneEgress } from "../lane/types.ts";
 import type { Route } from "../routes.ts";
-import { upstreamHeaders } from "../upstream.ts";
+import { type UpstreamBody, heldBody, upstreamHeaders } from "../upstream.ts";
 import { laneEndpointRoute, laneEndpointKey, stackRoute, runLanePolicy, laneAffinityFor, reportLaneNotSent, flushLaneReports } from "./lane.ts";
 import { attemptPeer } from "./peer.ts";
 import { countedValue, countUrlOf, laneVendor, laneFailureCode, encoder } from "./pure.ts";
@@ -29,7 +31,11 @@ export async function runRoute(run: CountRunCore, input: {
   readonly model: string;
   readonly value: JsonObject;
   readonly received: Uint8Array;
+  readonly whole?: boolean;
+  readonly layout?: BodyLayout | null;
+  readonly collapsed?: ReadonlyMap<string, Json>;
   readonly statedProvider: boolean;
+  readonly statedRouting?: boolean;
   readonly preference: Preference;
   readonly deadline: number;
   readonly attemptIndex: number;
@@ -55,6 +61,12 @@ export async function attemptMain(run: CountRunCore, input: {
   readonly route: Route;
   readonly model: string;
   readonly value: JsonObject;
+  readonly received?: Uint8Array;
+  readonly whole?: boolean;
+  readonly layout?: BodyLayout | null;
+  readonly collapsed?: ReadonlyMap<string, Json>;
+  readonly statedProvider?: boolean;
+  readonly statedRouting?: boolean;
   readonly deadline: number;
   readonly repeatedConnect: boolean;
 }): Promise<AttemptResult> {
@@ -75,35 +87,68 @@ export async function attemptMain(run: CountRunCore, input: {
     return { kind: "pass" };
   }
 
-  // End-user identifiers never reach the provider (docs/api-provider-standard.en.md 2.3): Anthropic's
-  // `metadata.user_id` is taken out, and `metadata` with it when it held nothing else, as on generation.
-  const cloned = new Overlay().withoutEndUserIds(run.protocol, value).apply(value) as JsonObject;
-  const overlay = countOverlay(run.protocol, cloned, route.record.upstreamModel);
-  if (overlay !== undefined) {
-    setMember(cloned, overlay[0], overlay[1]);
-  }
-
   let restored = 0;
   let unvouched = false;
   let restoredPairs: readonly (readonly [string, string])[] = [];
-  if (run.toolIds !== null) {
-    run.toolIds.startAttempt();
-    const issuer = await issuerOf(run, route.record, credential);
-    if (run.presence.gone) {
-      return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
+  let payload: Uint8Array | UpstreamBody;
+  let payloadLength: number;
+
+  if (input.whole !== false || input.layout === null || input.layout === undefined || input.received === undefined) {
+    // End-user identifiers never reach the provider (docs/api-provider-standard.en.md 2.3): Anthropic's
+    // `metadata.user_id` is taken out, and `metadata` with it when it held nothing else, as on generation.
+    const cloned = new Overlay().withoutEndUserIds(run.protocol, value).apply(value) as JsonObject;
+    const overlay = countOverlay(run.protocol, cloned, route.record.upstreamModel);
+    if (overlay !== undefined) {
+      setMember(cloned, overlay[0], overlay[1]);
     }
-    const change = run.toolIds.forAttempt(issuer, run.protocol);
-    if (change.value !== null) {
-      change.value(countedValue(run.protocol, cloned));
+    if (run.toolIds !== null) {
+      run.toolIds.startAttempt();
+      const issuer = await issuerOf(run, route.record, credential);
+      if (run.presence.gone) {
+        return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
+      }
+      const change = run.toolIds.forAttempt(issuer, run.protocol);
+      if (change.value !== null) {
+        change.value(countedValue(run.protocol, cloned));
+      }
+      const rec = run.toolIds.record();
+      restored = rec?.restored ?? 0;
+      unvouched = run.toolIds.sentUnvouched;
+      restoredPairs = run.toolIds.restoredPairs;
     }
-    const rec = run.toolIds.record();
-    restored = rec?.restored ?? 0;
-    unvouched = run.toolIds.sentUnvouched;
-    restoredPairs = run.toolIds.restoredPairs;
+    const bytes = encoder.encode(toJsonString(cloned));
+    payload = bytes;
+    payloadLength = bytes.length;
+  } else {
+    // Tier B zero-AST streaming splice: avoids serializing large conversation arrays in a 128 MiB Worker isolate.
+    let toolChange: ReturnType<NonNullable<CountRunCore["toolIds"]>["forAttempt"]> | undefined;
+    if (run.toolIds !== null) {
+      run.toolIds.startAttempt();
+      const issuer = await issuerOf(run, route.record, credential);
+      if (run.presence.gone) {
+        return { kind: "stop", stage: "routes", error: new ApiError(499, "client_cancelled") };
+      }
+      toolChange = run.toolIds.forAttempt(issuer, run.protocol);
+      const rec = run.toolIds.record();
+      restored = rec?.restored ?? 0;
+      unvouched = run.toolIds.sentUnvouched;
+      restoredPairs = run.toolIds.restoredPairs;
+    }
+    const overlay = new Overlay().withoutEndUserIds(run.protocol, value);
+    if (input.collapsed !== undefined) {
+      for (const [k, v] of input.collapsed) overlay.set(k, v);
+    }
+    if (input.statedProvider === true) overlay.remove("provider");
+    if (input.statedRouting === true) overlay.remove("routing");
+    if (run.protocol === "anthropic_messages") {
+      overlay.set("model", route.record.upstreamModel);
+    }
+    const spliced = heldBody({ bytes: input.received, value, duplicateKeys: false }, input.layout, overlay, undefined, toolChange);
+    payload = spliced;
+    payloadLength = spliced.length;
   }
 
-  const payloadBytes = encoder.encode(toJsonString(cloned));
-  if (restored > 0 && payloadBytes.length > Number(requestLimit(run.protocol))) {
+  if (restored > 0 && payloadLength > Number(requestLimit(run.protocol))) {
     skipRoute(run, route, "request_body_limit");
     return {
       kind: "oversized",
@@ -112,12 +157,13 @@ export async function attemptMain(run: CountRunCore, input: {
   }
 
   const headers = upstreamHeaders(run.protocol, route.record, credential, run.request.headers);
+  if (!(payload instanceof Uint8Array)) headers.set("content-length", String(payloadLength));
   return executeHttpAttempt(run, {
     route,
     model,
     url: targetUrl,
     headers,
-    bodyBytes: payloadBytes,
+    bodyBytes: payload,
     fetcher: run.io.fetch,
     deadline,
     unvouched,
@@ -250,6 +296,13 @@ export async function attemptLaneRelay(run: CountRunCore, input: {
   if (relayId === null || targetUrl === null || !official.ok || !officialUpstream(targetUrl)) {
     skipRoute(run, route, "lane_upstream_not_official");
     return { kind: "pass" };
+  }
+
+  // 0. WASM relay-policy hard 4 MiB ceiling: skip sealed-credential `lane_relay` routes before
+  // invoking synchronous `wasmi`, allowing failover to direct/endpoint or compatible 32 MiB stack routes.
+  if (received.length > LANE_POLICY_BODY_MAX_BYTES) {
+    skipRoute(run, route, STACK_OVER_LIMIT_SKIP);
+    return { kind: "oversized", error: bodyTooLarge(run.protocol, LANE_POLICY_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, received.length) };
   }
 
   // 1. Relay policy step (cached per (relayId, protocol, model), missing policy passes route).

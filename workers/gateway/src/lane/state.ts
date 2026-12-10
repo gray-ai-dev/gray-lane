@@ -54,7 +54,12 @@ import { LanePairCopy, pairDiskClient } from "./pair-copy.ts";
 import { laneStackService, type LaneStackOptions, type StackConfigService } from "./stack-service.ts";
 import { BridgeLiveness, EntryRefusalTracker } from "./observability.ts";
 import { PolicyStepAdmission, type PolicyAdmissionLimits } from "./policy-admission.ts";
-import type { StoredPeerAttempt } from "./peer-model.ts";
+import {
+  LANE_BODY_RAW_MAX_BYTES,
+  PEER_DEFAULT_MAX_BODY_BYTES,
+  parseObservedRelayMaxBodyBytes,
+  type StoredPeerAttempt,
+} from "./peer-model.ts";
 import type { LanePolicyRecord, LanePolicySource, LaneReceiptStore, LaneRelay, LaneRelayRegistry, LaneScheduler, LaneState, LaneTiming, StoredReceipt } from "./types.ts";
 
 /**
@@ -129,10 +134,14 @@ export interface LaneStateOptions {
   readonly policyFuelPerMs: number;
   /** `LANE_POLICY_OVERHEAD_MS` (F2 D128), or the boot's calibration where larger (D128'): the fixed cost around a module's run, for the step's budget. */
   readonly policyOverheadMs: number;
-  /** `LANE_BODY_MAX_BYTES` (B3, B5). */
+  /** `LANE_BODY_MAX_BYTES` (Tier A + Tier B raw body ceiling, up to 32 MiB). */
   readonly bodyMaxBytes: number;
-  /** Optional override for the isolate's concurrent JSON request-body pool cap (tests; defaults to 128 MiB entry / 64 MiB stack). */
+  /** Optional override for the isolate's concurrent JSON request-body pool cap (tests; defaults to 128 MiB entry / 128 MiB stack). */
   readonly jsonBodyHeldMaxBytes?: number;
+  /** Optional override for concurrent >4 MiB large-body slots (tests; defaults to 4). */
+  readonly largeBodyMaxConcurrent?: number;
+  /** Optional known egress `-max-body-bytes` ceiling on this VM (null when unknown). */
+  readonly egressMaxBodyBytes?: number | null;
   /**
    * `LANE_SCHEDULER_PICK_MS` (D109'): every relay scheduler client's `pickTimeoutMs`, and so the most
    * a pick's `scheduler.forward` carries as `budget_ms` (what is left of it when the transport sends,
@@ -652,6 +661,20 @@ export interface LaneProcessState extends LaneState {
   readonly bridgeLiveness: BridgeLiveness;
   /** Pure aggregate pre-admission and in-entry refusal counters (zero per-customer data). */
   readonly refusals: EntryRefusalTracker;
+  /** Records the local partner relay's `X-Gray-Max-Body-Bytes` header (clamped to `[4 MiB, 32 MiB]`). */
+  readonly observeRelayMaxBodyBytes: (headerValue: string | null) => void;
+  /** Records a known egress `-max-body-bytes` cap (e.g., 4 MiB after an old-egress binary refusal). */
+  readonly noteEgressMaxBodyBytes: (limitBytes: number) => void;
+  /** Latest valid partner relay body cap observed from `X-Gray-Max-Body-Bytes`, or null before observed. */
+  readonly observedRelayMaxBodyBytes: () => number | null;
+  /** Known egress body cap, or null when not yet observed/configured. */
+  readonly egressMaxBodyBytes: () => number | null;
+  /**
+   * Effective `max_body_bytes` advertised on `/v1/peer/hello` and `/healthz`:
+   * on a Stack VM, `min(bodyRawMaxBytes, egressMaxBodyBytesIfKnown, observedRelayMaxBodyBytes ?? 4 MiB)`;
+   * on an Entry CVM, `min(bodyRawMaxBytes, egressMaxBodyBytesIfKnown)`.
+   */
+  readonly advertisedMaxBodyBytes: () => number;
 }
 
 /** A boot's TLS identity: its one SPKI, the name it is scoped to, an entry replica's own name, and any extra attested names. */
@@ -1015,7 +1038,29 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     policyOverheadMs: options.policyOverheadMs,
     bodyMaxBytes: options.bodyMaxBytes,
     ...(options.jsonBodyHeldMaxBytes === undefined ? {} : { jsonBodyHeldMaxBytes: options.jsonBodyHeldMaxBytes }),
+    ...(options.largeBodyMaxConcurrent === undefined ? {} : { largeBodyMaxConcurrent: options.largeBodyMaxConcurrent }),
   });
+  let observedRelayMax: number | null = null;
+  let egressMax: number | null =
+    options.egressMaxBodyBytes !== undefined && options.egressMaxBodyBytes !== null && Number.isSafeInteger(options.egressMaxBodyBytes) && options.egressMaxBodyBytes > 0
+      ? Math.min(options.egressMaxBodyBytes, LANE_BODY_RAW_MAX_BYTES)
+      : null;
+  const observeRelayMaxBodyBytes = (headerValue: string | null): void => {
+    const parsed = parseObservedRelayMaxBodyBytes(headerValue);
+    if (parsed !== null) observedRelayMax = parsed;
+  };
+  const noteEgressMaxBodyBytes = (limitBytes: number): void => {
+    if (!Number.isSafeInteger(limitBytes) || limitBytes <= 0) return;
+    const bounded = Math.min(limitBytes, LANE_BODY_RAW_MAX_BYTES);
+    egressMax = egressMax === null ? bounded : Math.min(egressMax, bounded);
+  };
+  const advertisedMaxBodyBytes = (): number => {
+    if (stack !== null) {
+      const observed = observedRelayMax ?? PEER_DEFAULT_MAX_BODY_BYTES;
+      return egressMax === null ? Math.min(timing.bodyMaxBytes, observed) : Math.min(timing.bodyMaxBytes, egressMax, observed);
+    }
+    return egressMax === null ? timing.bodyMaxBytes : Math.min(timing.bodyMaxBytes, egressMax);
+  };
   return {
     receiptKey,
     // ER7: read on each use, so a key a retried GetKey derived later serves the next request.
@@ -1058,6 +1103,11 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     instanceRole,
     bridgeLiveness,
     refusals,
+    observeRelayMaxBodyBytes,
+    noteEgressMaxBodyBytes,
+    observedRelayMaxBodyBytes: () => observedRelayMax,
+    egressMaxBodyBytes: () => egressMax,
+    advertisedMaxBodyBytes,
   };
 }
 

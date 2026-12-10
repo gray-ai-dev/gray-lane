@@ -3,13 +3,14 @@
  *
  * F(received_bytes, protocol, appends) -> forwarded_bytes
  *
- * F parses the customer's body just enough to find the one field the appends target, splices the
- * template text (or the JSON elements built from it) into the *text* of the body at offsets the
- * parser reports, and re-encodes. Nothing else is touched: whitespace, member order, escape
- * sequences, number literals (`0.7`, `1e-3`), the customer's own `cache_control` blocks and every
- * other byte stay exactly as received. There is no parse-and-reserialize step, so the
- * "only the declared appends differ" claim of the lane (review.md section 2.3) is a property of the
- * implementation and not a hope about a serializer.
+ * F scans the customer's UTF-8 bytes in a single pass to validate strict UTF-8 and strict RFC 8259
+ * JSON and locate the one field the appends target, then splices the encoded template bytes
+ * directly into a `Uint8Array` at those byte offsets. Nothing else is decoded or touched:
+ * whitespace, member order, escape sequences, number literals (`0.7`, `1e-3`), the customer's own
+ * `cache_control` blocks, multi-megabyte base64 media strings and every other byte stay exactly as
+ * received. There is no parse-and-reserialize step, so the "only the declared appends differ" claim
+ * of the lane (review.md section 2.3) is a property of the implementation and not a hope about a
+ * serializer.
  *
  * The insertion points are structural, and that is the whole byte rule:
  * - inside a JSON string (Anthropic's string `system`, Responses' string `instructions`): right
@@ -37,9 +38,9 @@
  *
  * Rules that F refuses rather than guesses (every one is a typed refusal):
  * - a body that is not strict UTF-8, or starts with a BOM;
- * - a body that is not strict JSON: comments and trailing commas are accepted by jsonc-parser and
- *   refused here, because the lane's parser is the vendor's and a body that two parsers read
- *   differently is not a body the lane can promise anything about;
+ * - a body that is not strict RFC 8259 JSON: comments and trailing commas are refused, because the
+ *   lane's parser is the vendor's and a body that two parsers read differently is not a body the
+ *   lane can promise anything about;
  * - a duplicate member name in either object F reads: the top-level object and every Chat
  *   Completions `messages` element. The rule is deliberately about the whole object, not only the
  *   member F writes (`system`, `role`): a body whose meaning depends on which of two equal members
@@ -65,8 +66,8 @@
  * differently is not a body the lane can promise anything about, so it is refused rather than
  * forwarded. With no appends, every body F accepts is forwarded byte for byte.
  */
-import { toJsonString } from "@gray/json";
-import { getNodeValue, parseTree, printParseErrorCode, type Node, type ParseError } from "jsonc-parser";
+import { PLAIN_REBUILD_MAX_DEPTH, toJsonString } from "@gray/json";
+import { scanStrictJsonObject, type ScannedMember, type ScannedObject } from "./json-bytes.ts";
 import {
   isLaneProtocol,
   isPosition,
@@ -76,7 +77,8 @@ import {
 } from "./protocol.ts";
 import { LaneError, refusal, type Refusal } from "./refusal.ts";
 import { textSha256Hex } from "./sha256.ts";
-import { decodeUtf8, encodeUtf8 } from "./utf8.ts";
+
+const ENCODER = new TextEncoder();
 
 /** One append as the host applies it: the registry's text, and where it goes. */
 export interface AppendedText {
@@ -120,10 +122,12 @@ export type AppendRefusalCode =
   | "unexpected_type"
   | "messages_absent";
 
-/** A place the forwarded text gets text inserted, at an offset of the received text. */
-interface Splice {
-  readonly offset: number;
-  readonly text: string;
+/** One planned insertion, in both byte space (for splicing) and UTF-16 code-unit space (for `insertions`). */
+export interface ByteAppendSplice {
+  readonly byteOffset: number;
+  readonly utf16Offset: number;
+  readonly bytes: Uint8Array;
+  readonly utf16Length: number;
 }
 
 /**
@@ -137,14 +141,67 @@ export function appendTemplates(
 ): AppendOk | Refusal<AppendRefusalCode> {
   const malformed = checkAppends(protocol, appends);
   if (malformed !== undefined) return malformed;
-  const decoded = decodeUtf8(received);
-  if (!decoded.ok) return decoded;
-  const text = decoded.text;
-  const parsed = parseStrictObject(text);
-  if (!parsed.ok) return parsed;
-  const root = parsed.root;
 
-  const splices: Splice[] = [];
+  const hasAppends = appends.length > 0;
+  const scanned = scanStrictJsonObject(received, {
+    maxDepth: PLAIN_REBUILD_MAX_DEPTH,
+    duplicateKeys: "top_only",
+    ...(hasAppends && protocol === "anthropic_messages" ? { trackArrayMember: "system" } : {}),
+    ...(hasAppends && protocol === "open_ai_chat" ? { trackChatMessages: true } : {}),
+  });
+  if (!scanned.ok) return scanned;
+
+  const planned = planAppendSplices(scanned.root, protocol, appends);
+  if (!planned.ok) return planned;
+  const splices = planned.splices;
+
+  if (splices.length === 0) {
+    return { ok: true, forwarded: received.slice(), applied: appends.map(appendRecord), insertions: [] };
+  }
+
+  let addedBytes = 0;
+  for (const splice of splices) addedBytes += splice.bytes.length;
+  const forwarded = new Uint8Array(received.length + addedBytes);
+  const insertions: Insertion[] = [];
+  let srcCursor = 0;
+  let dstCursor = 0;
+  let shiftedUtf16 = 0;
+  for (const splice of splices) {
+    if (splice.byteOffset < srcCursor || splice.byteOffset > received.length) {
+      throw new LaneError("lane/splice", "a splice is out of order or outside the text");
+    }
+    const unchangedLen = splice.byteOffset - srcCursor;
+    if (unchangedLen > 0) {
+      forwarded.set(received.subarray(srcCursor, splice.byteOffset), dstCursor);
+      dstCursor += unchangedLen;
+    }
+    forwarded.set(splice.bytes, dstCursor);
+    dstCursor += splice.bytes.length;
+    insertions.push({ offset: splice.utf16Offset + shiftedUtf16, length: splice.utf16Length });
+    shiftedUtf16 += splice.utf16Length;
+    srcCursor = splice.byteOffset;
+  }
+  if (srcCursor < received.length) {
+    forwarded.set(received.subarray(srcCursor), dstCursor);
+  }
+  return { ok: true, forwarded, applied: appends.map(appendRecord), insertions };
+}
+
+/** The receipt record of one append: the wire shape's `{template_id, position, text_sha256}`. */
+export function appendRecord(append: AppendedText): AppliedRecord {
+  return { template_id: append.templateId, position: append.position, text_sha256: textSha256Hex(append.text) };
+}
+
+/**
+ * Plan the ordered byte/UTF-16 splices for `appends` against an already-scanned `root`.
+ * Shared between `appendTemplates` and `applyDeclaredChanges`'s single-pass fast path.
+ */
+export function planAppendSplices(
+  root: ScannedObject,
+  protocol: LaneProtocol,
+  appends: readonly AppendedText[],
+): { readonly ok: true; readonly splices: ByteAppendSplice[] } | Refusal<AppendRefusalCode> {
+  const splices: ByteAppendSplice[] = [];
   switch (protocol) {
     case "anthropic_messages": {
       const bad = planAnthropic(root, appends, splices);
@@ -162,43 +219,25 @@ export function appendTemplates(
       break;
     }
   }
-
   // Stable sort: two splices at one offset (an empty string with both positions, an empty array)
   // keep the order they were planned in, so a start group always precedes an end group.
-  splices.sort((left, right) => left.offset - right.offset);
-  let cursor = 0;
-  let shifted = 0;
-  let forwardedText = "";
-  const insertions: Insertion[] = [];
-  for (const splice of splices) {
-    if (splice.offset < cursor || splice.offset > text.length) {
-      throw new LaneError("lane/splice", "a splice is out of order or outside the text");
-    }
-    forwardedText += text.slice(cursor, splice.offset) + splice.text;
-    insertions.push({ offset: splice.offset + shifted, length: splice.text.length });
-    shifted += splice.text.length;
-    cursor = splice.offset;
-  }
-  forwardedText += text.slice(cursor);
-  const encoded = encodeUtf8(forwardedText);
-  if (!encoded.ok) throw new LaneError("lane/encoding", "the forwarded text is not well formed");
-  return { ok: true, forwarded: encoded.bytes, applied: appends.map(appendRecord), insertions };
-}
-
-/** The receipt record of one append: the wire shape's `{template_id, position, text_sha256}`. */
-export function appendRecord(append: AppendedText): AppliedRecord {
-  return { template_id: append.templateId, position: append.position, text_sha256: textSha256Hex(append.text) };
+  splices.sort((left, right) => left.byteOffset - right.byteOffset);
+  return { ok: true, splices };
 }
 
 // ---------------------------------------------------------------------------------------------
 // Anthropic Messages: `system`, a string or an array of blocks or absent.
 // ---------------------------------------------------------------------------------------------
 
-function planAnthropic(root: Node, appends: readonly AppendedText[], splices: Splice[]): Refusal<AppendRefusalCode> | undefined {
+function planAnthropic(
+  root: ScannedObject,
+  appends: readonly AppendedText[],
+  splices: ByteAppendSplice[],
+): Refusal<AppendRefusalCode> | undefined {
   const startTexts = textsAt(appends, "system_start");
   const endTexts = textsAt(appends, "system_end");
   if (startTexts.length === 0 && endTexts.length === 0) return undefined;
-  const system = findMember(root, "system");
+  const system = findTopMember(root, "system");
   if (system === undefined) {
     // Absent: one new first member holding every block, start group first. Never a type change of
     // an existing member, for the reason review.md section 3.2 gives (a string `system` stays one).
@@ -206,14 +245,12 @@ function planAnthropic(root: Node, appends: readonly AppendedText[], splices: Sp
     addMemberSplice(root, `"system":${inlineArray(blocks)}`, splices);
     return undefined;
   }
-  const value = memberValue(system);
-  if (value === undefined) return refusal("unexpected_type", "the system member has no value");
-  if (value.type === "string") {
-    insertIntoString(value, startTexts.join(""), endTexts.join(""), splices);
+  if (system.valKind === "string") {
+    insertIntoString(system, startTexts.join(""), endTexts.join(""), splices);
     return undefined;
   }
-  if (value.type === "array") {
-    insertIntoArray(value, startTexts.map(textBlock), endTexts.map(textBlock), splices);
+  if (system.valKind === "array") {
+    insertIntoArray(system, startTexts.map(textBlock), endTexts.map(textBlock), splices);
     return undefined;
   }
   return refusal("unexpected_type", "system is neither a string nor an array of blocks");
@@ -223,48 +260,35 @@ function planAnthropic(root: Node, appends: readonly AppendedText[], splices: Sp
 // OpenAI Chat Completions: a new message in `messages`, never an edit of one.
 // ---------------------------------------------------------------------------------------------
 
-function planChat(root: Node, appends: readonly AppendedText[], splices: Splice[]): Refusal<AppendRefusalCode> | undefined {
+function planChat(
+  root: ScannedObject,
+  appends: readonly AppendedText[],
+  splices: ByteAppendSplice[],
+): Refusal<AppendRefusalCode> | undefined {
   const before = textsAt(appends, "instructions_before").map(developerMessage);
   const after = textsAt(appends, "instructions_after").map(developerMessage);
   if (before.length === 0 && after.length === 0) return undefined;
-  const messages = findMember(root, "messages");
+  const messages = findTopMember(root, "messages");
   if (messages === undefined) return refusal("messages_absent", "the request has no messages member to insert a message into");
-  const value = memberValue(messages);
-  if (value === undefined || value.type !== "array") return refusal("unexpected_type", "messages is not an array");
-  const elements = nodesOf(value);
-  for (const element of elements) {
-    if (element.type !== "object") return refusal("unexpected_type", "a messages element is not an object");
-    if (duplicateMember(element) !== undefined) {
-      return refusal("duplicate_key", "a messages element holds a member name twice, so its role is not determined");
-    }
+  if (messages.valKind !== "array" || messages.chatMessages === undefined) {
+    return refusal("unexpected_type", "messages is not an array");
   }
+  const chat = messages.chatMessages;
+  if (chat.firstError !== undefined) return refusal(chat.firstError.code, chat.firstError.detail);
 
-  // `instructions_after` goes after the last leading system/developer message: before the first
-  // message whose role is neither, and at the front when there is no such leading message.
-  let last = -1;
-  for (let index = 0; index < elements.length; index += 1) {
-    const element = elements[index];
-    if (element === undefined) break;
-    const role = roleOf(element);
-    if (role === "system" || role === "developer") last = index;
-    else break;
-  }
-
-  if (elements.length === 0) {
+  if (chat.count === 0) {
     const all = [...before, ...after];
-    if (all.length !== 0) splices.push({ offset: value.offset + 1, text: all.join(",") });
+    if (all.length !== 0) pushSplice(splices, messages.valStart + 1, messages.valStartUtf16 + 1, all.join(","));
     return undefined;
   }
-  if (last < 0) {
+  if (chat.lastLeadingEndByte < 0) {
     const all = [...before, ...after];
-    if (all.length !== 0) splices.push({ offset: value.offset + 1, text: `${all.join(",")},` });
+    if (all.length !== 0) pushSplice(splices, messages.valStart + 1, messages.valStartUtf16 + 1, `${all.join(",")},`);
     return undefined;
   }
-  if (before.length !== 0) splices.push({ offset: value.offset + 1, text: `${before.join(",")},` });
+  if (before.length !== 0) pushSplice(splices, messages.valStart + 1, messages.valStartUtf16 + 1, `${before.join(",")},`);
   if (after.length !== 0) {
-    const anchor = elements[last];
-    if (anchor === undefined) throw new LaneError("lane/anchor", "the leading message vanished");
-    splices.push({ offset: anchor.offset + anchor.length, text: `,${after.join(",")}` });
+    pushSplice(splices, chat.lastLeadingEndByte, chat.lastLeadingEndUtf16, `,${after.join(",")}`);
   }
   return undefined;
 }
@@ -273,20 +297,23 @@ function planChat(root: Node, appends: readonly AppendedText[], splices: Splice[
 // OpenAI Responses: `instructions`, a string or absent. `input` is never touched.
 // ---------------------------------------------------------------------------------------------
 
-function planResponses(root: Node, appends: readonly AppendedText[], splices: Splice[]): Refusal<AppendRefusalCode> | undefined {
+function planResponses(
+  root: ScannedObject,
+  appends: readonly AppendedText[],
+  splices: ByteAppendSplice[],
+): Refusal<AppendRefusalCode> | undefined {
   const start = textsAt(appends, "instructions_before").join("");
   const end = textsAt(appends, "instructions_after").join("");
   if (start.length === 0 && end.length === 0) return undefined;
-  const instructions = findMember(root, "instructions");
+  const instructions = findTopMember(root, "instructions");
   if (instructions === undefined) {
     addMemberSplice(root, `"instructions":${toJsonString(`${start}${end}`)}`, splices);
     return undefined;
   }
-  const value = memberValue(instructions);
-  if (value === undefined || value.type !== "string") {
+  if (instructions.valKind !== "string") {
     return refusal("unexpected_type", "instructions is not a string, and the lane does not convert a field's type");
   }
-  insertIntoString(value, start, end, splices);
+  insertIntoString(instructions, start, end, splices);
   return undefined;
 }
 
@@ -294,28 +321,42 @@ function planResponses(root: Node, appends: readonly AppendedText[], splices: Sp
 // Splices.
 // ---------------------------------------------------------------------------------------------
 
+function pushSplice(splices: ByteAppendSplice[], byteOffset: number, utf16Offset: number, text: string): void {
+  if (!text.isWellFormed()) throw new LaneError("lane/encoding", "the forwarded text is not well formed");
+  splices.push({
+    byteOffset,
+    utf16Offset,
+    bytes: ENCODER.encode(text),
+    utf16Length: text.length,
+  });
+}
+
 /** Insert escaped text just inside the quotes of a string value: start after the opening quote, end before the closing one. */
-function insertIntoString(value: Node, start: string, end: string, splices: Splice[]): void {
-  if (start.length !== 0) splices.push({ offset: value.offset + 1, text: escapeFragment(start) });
-  if (end.length !== 0) splices.push({ offset: value.offset + value.length - 1, text: escapeFragment(end) });
+function insertIntoString(member: ScannedMember, start: string, end: string, splices: ByteAppendSplice[]): void {
+  if (start.length !== 0) pushSplice(splices, member.valStart + 1, member.valStartUtf16 + 1, escapeFragment(start));
+  if (end.length !== 0) pushSplice(splices, member.valEnd - 1, member.valEndUtf16 - 1, escapeFragment(end));
 }
 
 /** Insert elements just inside an array: a start group after `[`, an end group before `]`, with the commas they need. */
-function insertIntoArray(array: Node, before: readonly string[], after: readonly string[], splices: Splice[]): void {
+function insertIntoArray(
+  member: ScannedMember,
+  before: readonly string[],
+  after: readonly string[],
+  splices: ByteAppendSplice[],
+): void {
   if (before.length === 0 && after.length === 0) return;
-  const elements = nodesOf(array);
-  if (elements.length === 0) {
-    splices.push({ offset: array.offset + 1, text: [...before, ...after].join(",") });
+  if (member.arrayEmpty === true) {
+    pushSplice(splices, member.valStart + 1, member.valStartUtf16 + 1, [...before, ...after].join(","));
     return;
   }
-  if (before.length !== 0) splices.push({ offset: array.offset + 1, text: `${before.join(",")},` });
-  if (after.length !== 0) splices.push({ offset: array.offset + array.length - 1, text: `,${after.join(",")}` });
+  if (before.length !== 0) pushSplice(splices, member.valStart + 1, member.valStartUtf16 + 1, `${before.join(",")},`);
+  if (after.length !== 0) pushSplice(splices, member.valEnd - 1, member.valEndUtf16 - 1, `,${after.join(",")}`);
 }
 
 /** Insert a member as the first member of an object. */
-function addMemberSplice(object: Node, member: string, splices: Splice[]): void {
-  const members = nodesOf(object);
-  splices.push({ offset: object.offset + 1, text: members.length === 0 ? member : `${member},` });
+function addMemberSplice(object: ScannedObject, member: string, splices: ByteAppendSplice[]): void {
+  const text = object.members.length === 0 ? member : `${member},`;
+  pushSplice(splices, object.openPos + 1, object.openUtf16 + 1, text);
 }
 
 /** `{"type":"text","text":…}` — the block an Anthropic `system` array takes. */
@@ -339,79 +380,22 @@ export function escapeFragment(text: string): string {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Reading the body.
+// Helpers & append validation.
 // ---------------------------------------------------------------------------------------------
 
-/** The appends of one position, in the order given. */
 function textsAt(appends: readonly AppendedText[], position: Position): string[] {
   return appends.filter((append) => append.position === position).map((append) => append.text);
 }
 
-/** Parse `text` as strict JSON and require an object at the top. Comments and trailing commas are refused. */
-function parseStrictObject(text: string): { readonly ok: true; readonly root: Node } | Refusal<AppendRefusalCode> {
-  const errors: ParseError[] = [];
-  const root = parseTree(text, errors, { disallowComments: true, allowTrailingComma: false, allowEmptyContent: false });
-  const first = errors[0];
-  if (root === undefined || first !== undefined) {
-    const why = first === undefined ? "no value" : printParseErrorCode(first.error);
-    return refusal("invalid_json", `the body is not strict JSON (${why}); the lane refuses comments, trailing commas and trailing content`);
-  }
-  if (root.type !== "object") return refusal("not_an_object", "the body is not a JSON object");
-  if (duplicateMember(root) !== undefined) {
-    return refusal("duplicate_key", "the top-level object holds a member name twice, so the field to append to is not determined");
-  }
-  return { ok: true, root };
-}
-
-/** The members of an object node, or the elements of an array node. */
-function nodesOf(node: Node): Node[] {
-  return node.children ?? [];
-}
-
-/** The property node of `name` in an object node, or `undefined`. Duplicates are refused by the caller. */
-function findMember(object: Node, name: string): Node | undefined {
-  for (const child of nodesOf(object)) {
-    if (child.type !== "property") continue;
-    const key = child.children?.[0];
-    if (key === undefined) continue;
-    const value = getNodeValue(key);
-    if (value === name) return child;
-  }
-  return undefined;
-}
-
-/** A property node's value node. */
-function memberValue(property: Node): Node | undefined {
-  return property.children?.[1];
-}
-
-/** A message's `role`, when it is a string. */
-function roleOf(element: Node): string | undefined {
-  const role = findMember(element, "role");
-  if (role === undefined) return undefined;
-  const value = memberValue(role);
-  if (value === undefined || value.type !== "string") return undefined;
-  const name = getNodeValue(value);
-  return typeof name === "string" ? name : undefined;
-}
-
-/** The first member name written twice in an object, or `undefined`. Escapes are compared decoded. */
-function duplicateMember(object: Node): string | undefined {
-  const seen = new Set<string>();
-  for (const child of nodesOf(object)) {
-    if (child.type !== "property") continue;
-    const key = child.children?.[0];
-    if (key === undefined) continue;
-    const name = getNodeValue(key);
-    if (typeof name !== "string") continue;
-    if (seen.has(name)) return name;
-    seen.add(name);
+function findTopMember(object: ScannedObject, name: string): ScannedMember | undefined {
+  for (const member of object.members) {
+    if (member.name === name) return member;
   }
   return undefined;
 }
 
 /** Whether the appends are well formed for `protocol`, before any byte is looked at. */
-function checkAppends(protocol: LaneProtocol, appends: readonly AppendedText[]): Refusal<AppendRefusalCode> | undefined {
+export function checkAppends(protocol: LaneProtocol, appends: readonly AppendedText[]): Refusal<AppendRefusalCode> | undefined {
   if (!isLaneProtocol(protocol)) return refusal("unknown_protocol", "the protocol is not one of the lane's three");
   if (!Array.isArray(appends)) return refusal("append_shape", "the appends are not an array");
   for (const append of appends) {

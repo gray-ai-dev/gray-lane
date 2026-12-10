@@ -227,7 +227,7 @@ const heldBodyChunkBytes = forwardBufferBytes
 // read, a chunked body as its buffer grows (doubling, or exactly what is needed
 // when doubling does not fit). The buffer's capacity is what both holds cover;
 // a chunked body's read buffer is in the call's own share (heldBodyChunkBytes).
-// The errors are readRequestBody's, plus errStackBudget and errBodyBudgetExceeded.
+// The errors are readRequestBody's, plus errStackBudget, errBodyBudgetExceeded and errLargeBodyCapExceeded.
 func readHeldBody(r *http.Request, max int64, hold *stackHold, global *bodyHold) ([]byte, int64, error) {
 	if r.Body == nil || r.ContentLength == 0 {
 		return nil, 0, nil
@@ -236,7 +236,11 @@ func readHeldBody(r *http.Request, max int64, hold *stackHold, global *bodyHold)
 		return nil, 0, errBodyTooLargeRequest
 	}
 	if r.ContentLength > 0 {
+		if r.ContentLength > largeBodyThresholdBytes && !global.acquireLargeSlot() {
+			return nil, 0, errLargeBodyCapExceeded
+		}
 		if !global.grow(r.ContentLength) {
+			global.free()
 			return nil, 0, errBodyBudgetExceeded
 		}
 		if !hold.grow(r.ContentLength) {
@@ -255,6 +259,9 @@ func readHeldBody(r *http.Request, max int64, hold *stackHold, global *bodyHold)
 			return body, int64(len(body) + n), errBodyTooLargeRequest
 		}
 		if n > 0 {
+			if int64(len(body)+n) > largeBodyThresholdBytes && !global.acquireLargeSlot() {
+				return body, int64(len(body)), errLargeBodyCapExceeded
+			}
 			var budgetErr error
 			if body, budgetErr = growHeldBoth(body, n, max, hold, global); budgetErr != nil {
 				return body, int64(len(body)), budgetErr
@@ -276,7 +283,11 @@ func growHeldBoth(held []byte, n int, limit int64, hold *stackHold, global *body
 		return held, nil
 	}
 	oldCap := int64(cap(held))
-	size := min(max(2*oldCap, need), max(limit, need))
+	capLimit := max(limit, need)
+	if global != nil && global.largeGate != nil && need <= largeBodyThresholdBytes && capLimit > largeBodyThresholdBytes {
+		capLimit = largeBodyThresholdBytes
+	}
+	size := min(max(2*oldCap, need), capLimit)
 	delta := size - oldCap
 	tryGrow := func(d int64) error {
 		if !global.grow(d) {

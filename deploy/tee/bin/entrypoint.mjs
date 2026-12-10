@@ -2243,6 +2243,7 @@ export async function main({
   // environment. A host that sets it (or a test) changes nothing; the compose allowlist does not even
   // include the name.
   const listenAddress = fromEnvironment(env, "LISTEN_ADDRESS", "*:443");
+  const bodyParseMaxBytes = fromEnvironment(env, "BODY_PARSE_MAX_BYTES", "4194304");
   const values = {
     DEPLOY_ENV: deployEnv,
     TEE_TYPE: fromEnvironment(env, "TEE_TYPE", "tdx"),
@@ -2267,7 +2268,10 @@ export async function main({
     // literal (app-compose.mjs --console-origin, environments.json console_url). No default here: an empty binding is
     // unset to `@gray/config`, and the errors then name the entry's own origin.
     CONSOLE_ORIGIN: env.CONSOLE_ORIGIN ?? "",
-    BODY_PARSE_MAX_BYTES: fromEnvironment(env, "BODY_PARSE_MAX_BYTES", "4194304"),
+    BODY_PARSE_MAX_BYTES: bodyParseMaxBytes,
+    // Optional tier-B raw body cap: defaults to BODY_PARSE_MAX_BYTES when unset so existing composes
+    // without BODY_RAW_MAX_BYTES keep their exact effective cap and @gray/config cross-check invariant.
+    BODY_RAW_MAX_BYTES: fromEnvironment(env, "BODY_RAW_MAX_BYTES", bodyParseMaxBytes),
     LANE_POLICY_STEP_MS: fromEnvironment(env, "LANE_POLICY_STEP_MS", "1500"),
     // D128: the compose literals (D128': the build box's measurement). No default here: an empty
     // binding is unset to `@gray/config`, which then takes each row's own default and refuses a value

@@ -2,7 +2,15 @@ import type { GatewayConfig } from "@gray/config/gateway";
 import { parseStrict, type Json } from "@gray/json";
 import { encodePeerAttemptsAnswer, encodePeerDebugAnswer, encodePeerDebugRefusal, PEER_DEBUG_PREFIX, PEER_DEBUG_REFUSAL_STATUS, PEER_HEADER, peerReadsOf, peerRequestIdOf, type PeerDebugRefusalCode } from "@gray/lane-wire";
 import { readBody } from "../body.ts";
-import { laneBodyCap, laneJsonBodyReservation, laneJsonPoolBounds } from "./body-limits.ts";
+import {
+  LARGE_BODY_RETRY_AFTER_SECONDS,
+  STACK_LARGE_BODY_MAX_CONCURRENT,
+  laneJsonBodyReservation,
+  laneJsonPoolBounds,
+  laneRawBodyCap,
+  largeBodyGate,
+} from "./body-limits.ts";
+import { warnLargeBodyConcurrencyRejected } from "./bridge-budgets.ts";
 import { platformTimers, type StreamTimers } from "../client.ts";
 import { countTokensProtocol, servedProtocol } from "../paths.ts";
 import { trustGate } from "../trust.ts";
@@ -130,18 +138,25 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   if (!checked.ok) return checked.code === "peer_overloaded" ? peerOverloaded() : peerRefusal(checked.code);
   if ((checked.envelope.count_tokens === true) !== isCount) return peerRefusal("peer_malformed");
   const protocol = target.protocol;
-  // The lane's body cap (as `InferenceRun.receive` reads a lane body): no spool, the bytes held whole.
-  const cap = laneBodyCap(protocol, state.timing.bodyMaxBytes, cfg.bodyParseMaxBytes);
+  // The lane's raw body cap (Tier A + Tier B, up to 32 MiB): no spool, the bytes held whole.
+  const cap = laneRawBodyCap(protocol, state.timing.bodyMaxBytes);
+  const parseMax = Math.min(cfg.bodyParseMaxBytes, cap);
   const share = isolate.load.answers.share();
   const jsonReserve = laneJsonBodyReservation(share, laneJsonPoolBounds(true, state.timing.jsonBodyHeldMaxBytes), checked.envelope.entry);
+  const largeBody = largeBodyGate(share, state.timing.largeBodyMaxConcurrent ?? STACK_LARGE_BODY_MAX_CONCURRENT);
   const read = await readBody(
     request,
-    { protocol, limit: cap, parseMax: cfg.bodyParseMaxBytes, rawMax: cap, waitMs: cfg.requestBodyMs, reserve: jsonReserve.reserve },
+    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, reserve: jsonReserve.reserve, largeBody },
     undefined,
   );
   if (!read.ok) {
     share.release();
-    if (read.error.status === 429 && read.error.code === "gateway_capacity") return peerOverloaded();
+    if (read.error.code === "gateway_capacity") {
+      if (read.error.status === 503) {
+        warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, peerRequestIdOf(request.headers) ?? undefined);
+      }
+      return peerOverloaded(read.error.retryAfter === undefined ? undefined : Number(read.error.retryAfter));
+    }
     return peerRefusal("peer_body_mismatch");
   }
   // A body that cannot be read whole is not the one the envelope names.
@@ -201,7 +216,12 @@ async function hello(request: Request, cfg: GatewayConfig, state: LaneProcessSta
   if (body === null || Object.keys(body).some((key) => key !== "nonce" && key !== "report") || body.report === undefined) return refused("peer_malformed");
   const accepted = await peer.hello(body.nonce, body.report);
   if (!accepted.ok) return refused(accepted.code);
-  return aciJson(200, { entry: accepted.entry, not_after_ms: accepted.notAfterMs }, state.keysetDigest);
+  const advertised = state.advertisedMaxBodyBytes?.();
+  return aciJson(
+    200,
+    { entry: accepted.entry, not_after_ms: accepted.notAfterMs, ...(advertised === undefined ? {} : { max_body_bytes: advertised }) },
+    state.keysetDigest,
+  );
 }
 
 /** The debug store's capture of a backend call (docs/design/relay-debug-sharing.md §2), when this VM can share one. */

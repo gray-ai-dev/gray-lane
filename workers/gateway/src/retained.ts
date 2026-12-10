@@ -90,12 +90,15 @@ export class AnswerPool {
   private readonly bodyByOwner = new Map<string, number>();
   private jsonBodies = 0;
   private readonly jsonBodyByOwner = new Map<string, number>();
+  private largeBodies = 0;
   /** The most held at once (tests). */
   peak = 0;
   /** The most the held bodies took at once (tests). */
   bodyPeak = 0;
   /** The most the held confidential-lane JSON request bodies took at once (tests). */
   jsonBodyPeak = 0;
+  /** The most concurrent large (>4 MiB) held JSON request bodies in flight at once (tests). */
+  largeBodyPeak = 0;
 
   /** What the answers in flight hold now. */
   get bytes(): number {
@@ -120,6 +123,11 @@ export class AnswerPool {
   /** What `owner`'s held confidential-lane JSON request bodies in flight take now. */
   ownerJsonBodyBytes(owner: string): number {
     return this.jsonBodyByOwner.get(owner) ?? 0;
+  }
+
+  /** How many large (>4 MiB) held JSON request bodies are active in flight right now. */
+  get largeBodyActive(): number {
+    return this.largeBodies;
   }
 
   /** A request's part of the pool; `release` it when the request ends. */
@@ -154,6 +162,12 @@ export class AnswerPool {
       else this.jsonBodyByOwner.set(owner, next);
     }
   }
+
+  /** Moves `delta` active large-body slots into (+1) or out of (-1) the pool. */
+  moveLargeBody(delta: number): void {
+    this.largeBodies = Math.max(0, this.largeBodies + delta);
+    if (this.largeBodies > this.largeBodyPeak) this.largeBodyPeak = this.largeBodies;
+  }
 }
 
 /**
@@ -171,6 +185,7 @@ export class AnswerShare {
   private bodyOwner: string | undefined = undefined;
   private jsonBody = 0;
   private jsonBodyOwner: string | undefined = undefined;
+  private largeBody = false;
   private released = false;
 
   constructor(pool: AnswerPool) {
@@ -286,6 +301,26 @@ export class AnswerShare {
   }
 
   /**
+   * Acquires one concurrent large-body (>4 MiB) admission slot against `maxConcurrent`: idempotent if
+   * already held by this request, returns false without mutating the pool when saturated or released.
+   */
+  acquireLargeBody(maxConcurrent: number): boolean {
+    if (this.released) return false;
+    if (this.largeBody) return true;
+    if (!Number.isFinite(maxConcurrent) || maxConcurrent < 1 || this.pool.largeBodyActive >= Math.floor(maxConcurrent)) return false;
+    this.largeBody = true;
+    this.pool.moveLargeBody(1);
+    return true;
+  }
+
+  /** Releases this request's large-body admission slot if held. Idempotent. */
+  releaseLargeBody(): void {
+    if (!this.largeBody) return;
+    this.largeBody = false;
+    this.pool.moveLargeBody(-1);
+  }
+
+  /**
    * Records `bytes` already allocated in memory (a whole answer whose upstream body has finished): counted
    * in the pool until `release()` so concurrent mid-read requests see the weight, without refusing a
    * completed answer.
@@ -302,12 +337,14 @@ export class AnswerShare {
     this.pool.move(-(this.mine + this.ids));
     this.pool.moveBody(-this.body, this.bodyOwner);
     this.pool.moveJsonBody(-this.jsonBody, this.jsonBodyOwner);
+    if (this.largeBody) this.pool.moveLargeBody(-1);
     this.mine = 0;
     this.ids = 0;
     this.body = 0;
     this.bodyOwner = undefined;
     this.jsonBody = 0;
     this.jsonBodyOwner = undefined;
+    this.largeBody = false;
     this.released = true;
   }
 }

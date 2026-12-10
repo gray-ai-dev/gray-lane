@@ -175,7 +175,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	hold := stackHold{budget: &s.stack.budget}
 	defer hold.free()
 	bodyStack := stackHold{budget: &s.stack.budget}
-	bHold := bodyHold{budget: &s.bodyBudget}
+	bHold := bodyHold{budget: &s.bodyBudget, largeGate: &s.largeBodies}
 	letGo := sync.OnceFunc(func() {
 		bodyStack.free()
 		bHold.free()
@@ -274,7 +274,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		refuse(errStackCredentialUnknown, "", "")
 		return
 	}
-	if errors.Is(err, errStackBudget) || errors.Is(err, errBodyBudgetExceeded) {
+	if errors.Is(err, errStackBudget) || errors.Is(err, errBodyBudgetExceeded) || errors.Is(err, errLargeBodyCapExceeded) {
 		refuse(errEgressLimit, "", "")
 		return
 	}

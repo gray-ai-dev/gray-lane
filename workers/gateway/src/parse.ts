@@ -25,6 +25,7 @@ import {
 } from "@gray/protocol";
 import { Tokenizer, TokenType } from "@streamparser/json";
 import type { Body } from "./body.ts";
+import { formatMiB } from "./lane/peer-model.ts";
 import { PlainCursor, SpoolBroken } from "./spool.ts";
 
 /**
@@ -91,6 +92,12 @@ export interface ParsedRequest {
    * Tier A (whole parse) and Tier B/C (streaming token scan without holding the conversation).
    */
   readonly opaqueProviderState: boolean;
+  /**
+   * Whether any object in the JSON body (top-level or nested) repeated a member name. Always set on
+   * Tier A (from `parseClientBody`) and on Tier B when `detectDuplicates` is enabled on `parseHeld`
+   * (via streaming `DuplicateKeyScan`, with zero conversation AST allocation).
+   */
+  readonly duplicateKeys?: boolean;
 }
 
 const UTF8_ENCODER = new TextEncoder();
@@ -206,7 +213,15 @@ function lastOfEach(layout: BodyLayout): BodyLayout {
  * its layout is read, at most `heldMax` bytes of them (`memberHeldBytes`; BODY_PARSE_MAX_BYTES, the most
  * of one document the gateway parses whole): a body naming more is refused with 413 (`membersTooMany`).
  */
-export function parseHeld(protocol: Protocol, tier: "A" | "B", bytes: Uint8Array, modelPath: string | null, heldMax: number = Number.MAX_SAFE_INTEGER, take: TakeFromBody | null = null): ParsedRequest | ApiError {
+export function parseHeld(
+  protocol: Protocol,
+  tier: "A" | "B",
+  bytes: Uint8Array,
+  modelPath: string | null,
+  heldMax: number = Number.MAX_SAFE_INTEGER,
+  take: TakeFromBody | null = null,
+  options?: { readonly detectDuplicates?: boolean },
+): ParsedRequest | ApiError {
   if (tier === "A") {
     let body: ClientBody;
     try {
@@ -244,6 +259,7 @@ export function parseHeld(protocol: Protocol, tier: "A" | "B", bytes: Uint8Array
       scrubbed: [],
       itemReferences: [],
       opaqueProviderState: hasOpaqueProviderState(protocol, body.value),
+      duplicateKeys: body.duplicateKeys,
       ...listed,
     };
   }
@@ -251,16 +267,20 @@ export function parseHeld(protocol: Protocol, tier: "A" | "B", bytes: Uint8Array
   const scrub = ScrubScan.of(protocol, heldMax);
   const itemRefs = ItemReferenceScan.of(protocol);
   const opaque = OpaqueStateScan.of(protocol);
+  const dupScan = options?.detectDuplicates === true ? new DuplicateKeyScan(heldMax) : null;
+  let rawLayout: BodyLayout;
   let layout: BodyLayout;
   let scrubbed: ScrubSpan[];
   try {
-    layout = lastOfEach(locateMembers(bytes, heldMax, listeners(scan?.listen, scrub?.listen, itemRefs?.listen, opaque?.listen)));
+    rawLayout = locateMembers(bytes, heldMax, listeners(scan?.listen, scrub?.listen, itemRefs?.listen, opaque?.listen, dupScan?.listen));
+    layout = lastOfEach(rawLayout);
     scrubbed = scrub?.spans(layout) ?? [];
   } catch (error) {
     if (error instanceof TooManyMembers) return membersTooMany(error.limit);
     if (error instanceof ScrubSpansTooMany) return scrubbedTooMany(error.limit);
     return new ApiError(400, "invalid_json");
   }
+  if (dupScan?.limitExceeded) return membersTooMany(heldMax);
   const breakpoints = scan === null ? {} : scan.read(layout, (span) => bytes.subarray(span.start, span.end));
   return fromMembers(
     protocol,
@@ -274,6 +294,7 @@ export function parseHeld(protocol: Protocol, tier: "A" | "B", bytes: Uint8Array
     scrubbed,
     itemRefs === null ? [] : itemRefs.result(),
     opaque?.found ?? false,
+    dupScan === null ? undefined : dupScan.found || rawLayout.members.length !== layout.members.length,
   );
 }
 
@@ -893,6 +914,283 @@ export class OpaqueStateScan {
   }
 }
 
+type DuplicateKeyFrame = { readonly kind: "object"; expectKey: boolean; readonly keys: Set<string>; keyBytes: number } | { readonly kind: "array" };
+
+/**
+ * Streaming JSON duplicate-key detector (`LayoutListener`) for Tier B bodies: tracks open object key sets
+ * across arbitrary nesting depths with zero AST allocation and zero value retention, stopping immediately
+ * on the first repeated member name (including escaped names decoded by `Tokenizer` + `exactStrings`).
+ * Bounds cumulative active key bytes across open objects against `maxActiveKeyBytes`, throwing
+ * `TooManyMembers` fail-closed so a crafted 32 MiB payload with millions of unique nested keys cannot
+ * exhaust isolate heap.
+ */
+export class DuplicateKeyScan {
+  private readonly frames: DuplicateKeyFrame[] = [];
+  private readonly maxActiveKeyBytes: number;
+  private activeKeyBytes = 0;
+  private detected = false;
+  private overflowed = false;
+
+  constructor(maxActiveKeyBytes: number = Number.MAX_SAFE_INTEGER) {
+    this.maxActiveKeyBytes = maxActiveKeyBytes;
+  }
+
+  get found(): boolean {
+    return this.detected;
+  }
+
+  get limitExceeded(): boolean {
+    return this.overflowed;
+  }
+
+  readonly listen: LayoutListener = (token, value) => {
+    if (this.detected || this.overflowed) return;
+    switch (token) {
+      case TokenType.LEFT_BRACE:
+        this.frames.push({ kind: "object", expectKey: true, keys: new Set<string>(), keyBytes: 0 });
+        return;
+      case TokenType.LEFT_BRACKET:
+        this.frames.push({ kind: "array" });
+        return;
+      case TokenType.RIGHT_BRACE:
+      case TokenType.RIGHT_BRACKET: {
+        const popped = this.frames.pop();
+        if (popped?.kind === "object") this.activeKeyBytes -= popped.keyBytes;
+        return;
+      }
+      case TokenType.COMMA: {
+        const top = this.frames[this.frames.length - 1];
+        if (top?.kind === "object") top.expectKey = true;
+        return;
+      }
+      case TokenType.STRING: {
+        const top = this.frames[this.frames.length - 1];
+        if (top?.kind === "object" && top.expectKey) {
+          top.expectKey = false;
+          const key = value as string;
+          if (top.keys.has(key)) {
+            this.detected = true;
+            this.frames.length = 0;
+            this.activeKeyBytes = 0;
+          } else {
+            const keySize = memberHeldBytes(key);
+            if (this.activeKeyBytes + keySize > this.maxActiveKeyBytes) {
+              this.overflowed = true;
+              this.frames.length = 0;
+              this.activeKeyBytes = 0;
+              throw new TooManyMembers(this.maxActiveKeyBytes);
+            }
+            top.keys.add(key);
+            top.keyBytes += keySize;
+            this.activeKeyBytes += keySize;
+          }
+        }
+        return;
+      }
+      default:
+        return;
+    }
+  };
+}
+
+/**
+ * Streaming check for duplicate JSON keys anywhere in `bytes` (zero full-document AST allocation).
+ * Re-throws `TooManyMembers` when active nested key storage exceeds `heldMax`; returns `false` if
+ * `bytes` is not valid JSON object text (callers validate JSON separately).
+ */
+export function hasDuplicateKeysBytes(bytes: Uint8Array, heldMax: number = Number.MAX_SAFE_INTEGER): boolean {
+  const dup = new DuplicateKeyScan(heldMax);
+  try {
+    locateMembers(bytes, heldMax, dup.listen);
+    if (dup.limitExceeded) throw new TooManyMembers(heldMax);
+    return dup.found;
+  } catch (error) {
+    if (error instanceof TooManyMembers) throw error;
+    return false;
+  }
+}
+
+/** Top-level control keys inspected by lane declared rewrites (`planOps`, `peerHopBody`) without parsing conversation arrays. */
+const REWRITE_CONTROL_KEYS: ReadonlySet<string> = new Set([
+  "model",
+  "models",
+  "provider",
+  "routing",
+  "max_tokens",
+  "max_completion_tokens",
+  "max_output_tokens",
+  "stream_options",
+  "stream",
+  "store",
+  "metadata",
+  "user",
+  "safety_identifier",
+]);
+
+/**
+ * Zero-AST reader of the small top-level control members needed by `planOps` and `peerHopBody`.
+ * Uses `layout` directly (O(1)) when available, or streams `locateMembers(bytes)` without materializing
+ * conversation arrays (`messages`, `input`, `contents`). For Responses `input`, inspects only the first
+ * byte at `valueStart` (`0x22` `"`) to detect string `input` for Codex `wrap_input_text`.
+ */
+export function readTopLevelRewriteView(
+  bytes: Uint8Array,
+  options?: { readonly layout?: BodyLayout | null; readonly keys?: ReadonlySet<string>; readonly checkInputString?: boolean },
+): { readonly ok: true; readonly value: JsonObject; readonly inputIsString: boolean } | { readonly ok: false; readonly reason: "invalid_json" | "duplicate_key" } {
+  const keys = options?.keys ?? REWRITE_CONTROL_KEYS;
+  const checkInputString = options?.checkInputString ?? true;
+  let layout = options?.layout ?? null;
+  if (layout === null) {
+    try {
+      const raw = locateMembers(bytes);
+      const deduped = lastOfEach(raw);
+      if (deduped.members.length !== raw.members.length) return { ok: false, reason: "duplicate_key" };
+      layout = deduped;
+    } catch {
+      return { ok: false, reason: "invalid_json" };
+    }
+  }
+  const value: JsonObject = {};
+  let inputIsString = false;
+  for (const member of layout.members) {
+    if (checkInputString && member.key === "input") {
+      if (member.valueStart < member.valueEnd && bytes[member.valueStart] === 0x22) {
+        inputIsString = true;
+        value.input = "";
+      }
+      continue;
+    }
+    if (!keys.has(member.key)) continue;
+    try {
+      const read = readSerdeBytes(bytes.subarray(member.valueStart, member.valueEnd));
+      if (read.duplicateKeys) return { ok: false, reason: "duplicate_key" };
+      value[member.key] = read.value;
+    } catch {
+      return { ok: false, reason: "invalid_json" };
+    }
+  }
+  return { ok: true, value, inputIsString };
+}
+
+/** Parsed result of a `count_tokens` request body across Tier A (whole) and Tier B (streaming layout, zero conversation AST). */
+export type ParsedCountBody =
+  | {
+      readonly ok: true;
+      readonly whole: boolean;
+      readonly value: JsonObject;
+      readonly layout: BodyLayout | null;
+      readonly collapsed: ReadonlyMap<string, Json>;
+      readonly duplicateKeys: boolean;
+    }
+  | { readonly ok: false; readonly error: ApiError };
+
+/**
+ * Parses a `count_tokens` JSON body (`anthropic_messages` or `gemini`):
+ * - Tier A (`bytes.length <= parseMax`): parses whole via `readSerdeBytes`.
+ * - Tier B (`bytes.length > parseMax`): uses streaming `locateMembers` + optional `DuplicateKeyScan`,
+ *   skipping large conversation arrays (`messages`, `system`, `contents`, or inner `generateContentRequest.contents`)
+ *   and substituting an empty placeholder array only after verifying the raw JSON value starts with `[`,
+ *   so 32 MiB `count_tokens` bodies never materialize a multi-tens-of-MiB V8 AST.
+ */
+export function parseCountBodyHeld(
+  protocol: Protocol,
+  bytes: Uint8Array,
+  parseMax: number,
+  detectDuplicates: boolean,
+): ParsedCountBody {
+  if (bytes.length <= parseMax) {
+    let read: ReturnType<typeof readSerdeBytes>;
+    try {
+      read = readSerdeBytes(bytes);
+    } catch {
+      return { ok: false, error: new ApiError(400, "invalid_json") };
+    }
+    if (!isObject(read.value)) return { ok: false, error: new ApiError(400, "invalid_json") };
+    return {
+      ok: true,
+      whole: true,
+      value: read.value,
+      layout: null,
+      collapsed: new Map(),
+      duplicateKeys: read.duplicateKeys,
+    };
+  }
+  const dup = detectDuplicates ? new DuplicateKeyScan(parseMax) : null;
+  let rawLayout: BodyLayout;
+  try {
+    rawLayout = locateMembers(bytes, parseMax, dup?.listen);
+  } catch (error) {
+    if (error instanceof TooManyMembers) return { ok: false, error: membersTooMany(error.limit) };
+    return { ok: false, error: new ApiError(400, "invalid_json") };
+  }
+  if (dup?.limitExceeded) return { ok: false, error: membersTooMany(parseMax) };
+  const layout = lastOfEach(rawLayout);
+  const topDuplicate = rawLayout.members.length !== layout.members.length;
+  const value: JsonObject = {};
+  const collapsed = new Map<string, Json>();
+  let anyNestedDuplicate = false;
+
+  if (protocol === "gemini") {
+    for (const m of layout.members) {
+      if (m.key === "contents") {
+        // Preserve JSON array shape check for `countTarget` without materializing `contents`.
+        value.contents = m.valueStart < m.valueEnd && bytes[m.valueStart] === 0x5b ? [] : null;
+        continue;
+      }
+      if (m.key === "generateContentRequest") {
+        // Fail closed for Tier B Gemini `generateContentRequest` wrappers: nested `/generateContentRequest/contents`
+        // cannot use top-level zero-AST splicing or `handlesInSpan`, and parsing 32 MiB via `parseTree` risks OOM.
+        return {
+          ok: false,
+          error: new ApiError(413, "request_body_limit")
+            .withMessage(
+              `Gemini countTokens requests using \`generateContentRequest\` are limited to ${formatMiB(parseMax)} (${parseMax} bytes); this request is ${formatMiB(bytes.length)} (${bytes.length} bytes). Use top-level \`contents\` for larger requests.`,
+            )
+            .withMeta("limit_bytes", BigInt(parseMax)),
+        };
+      }
+      try {
+        const read = readSerdeBytes(bytes.subarray(m.valueStart, m.valueEnd));
+        value[m.key] = read.value;
+        if (read.duplicateKeys) {
+          anyNestedDuplicate = true;
+          collapsed.set(m.key, read.value);
+        }
+      } catch {
+        return { ok: false, error: new ApiError(400, "invalid_json") };
+      }
+    }
+  } else {
+    const conv = conversationFields(protocol);
+    for (const m of layout.members) {
+      if (conv.includes(m.key)) {
+        if (m.key === "messages") {
+          value.messages = m.valueStart < m.valueEnd && bytes[m.valueStart] === 0x5b ? [] : null;
+        }
+        continue;
+      }
+      try {
+        const read = readSerdeBytes(bytes.subarray(m.valueStart, m.valueEnd));
+        value[m.key] = read.value;
+        if (read.duplicateKeys) {
+          anyNestedDuplicate = true;
+          collapsed.set(m.key, read.value);
+        }
+      } catch {
+        return { ok: false, error: new ApiError(400, "invalid_json") };
+      }
+    }
+  }
+  return {
+    ok: true,
+    whole: false,
+    value,
+    layout,
+    collapsed,
+    duplicateKeys: (dup?.found ?? false) || topDuplicate || anyNestedDuplicate,
+  };
+}
+
 /**
  * The members other than the conversation, parsed as serde_json reads them, and the canonical
  * projection with an empty conversation. Whole-body nesting depth (`SERDE_MAX_DEPTH`) is enforced
@@ -911,6 +1209,7 @@ function fromMembers(
   scrubbed: readonly ScrubSpan[],
   itemReferences: readonly string[] | null,
   scannedOpaqueState: boolean,
+  scannedDuplicateKeys?: boolean,
 ): ParsedRequest | ApiError {
   const conversation = conversationFields(protocol);
   const value: JsonObject = {};
@@ -940,7 +1239,22 @@ function fromMembers(
   }
   const body: ClientBody | null = bytes === null ? null : { bytes, value, duplicateKeys: false };
   const opaqueProviderState = scannedOpaqueState || (protocol === "open_ai_responses" && hasEncryptedContent(value));
-  return { tier, value, canonical, layout, body, collapsed, whole: false, breakpoints, scrubbed, itemReferences, opaqueProviderState, ...listed };
+  const duplicateKeys = scannedDuplicateKeys === undefined ? undefined : scannedDuplicateKeys || collapsed.size > 0;
+  return {
+    tier,
+    value,
+    canonical,
+    layout,
+    body,
+    collapsed,
+    whole: false,
+    breakpoints,
+    scrubbed,
+    itemReferences,
+    opaqueProviderState,
+    ...(duplicateKeys === undefined ? {} : { duplicateKeys }),
+    ...listed,
+  };
 }
 
 /**

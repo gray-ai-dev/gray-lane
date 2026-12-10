@@ -79,22 +79,35 @@ func (o *stackOps) ack(body []byte) string {
 		return errStackControlInvalid
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.leaseEnded(o.now()) {
+	now := o.now()
+	if o.leaseEnded(now) {
 		o.dropForLeaseLocked()
+		o.mu.Unlock()
 		return errStackOpsAckStale
 	}
 	account := o.accounts[*wire.AccountID]
 	if account == nil {
+		o.mu.Unlock()
 		return errStackOpsAckStale
 	}
 	if account.token != nil && account.token.seq == *wire.Seq {
+		o.mu.Unlock()
 		return "" // installed already: the lane's ack came again
 	}
 	if account.pending == nil || account.pending.seq != *wire.Seq {
+		o.mu.Unlock()
 		return errStackOpsAckStale
 	}
-	o.installPendingLocked(account, o.now())
+	var signIn *signInState
+	if account.login == nil && subscriptionAccount(account) && o.srv != nil && o.srv.signIn != nil {
+		signIn = o.srv.signIn
+		signIn.recordOKMem(account.id, now)
+	}
+	o.installPendingLocked(account, now)
+	o.mu.Unlock()
+	if signIn != nil {
+		signIn.saveRecords()
+	}
 	return ""
 }
 

@@ -1,7 +1,12 @@
-import { get, isObject, parseStrict, readSerdeBytes, type Json, type JsonObject } from "@gray/json";
+import { get, isObject, parseStrict, type Json, type JsonObject } from "@gray/json";
 import { applyDeclaredChanges, type GrayRewriteOp, type LaneProtocol } from "@gray/lane";
+import type { BodyLayout } from "@gray/protocol";
+import { readTopLevelRewriteView } from "../parse.ts";
 import { deriveClaudeCodeDevice } from "./affinity.ts";
 import { codexInputOp, rewritePolicyOf } from "./plan.ts";
+
+const METADATA_ONLY_KEYS: ReadonlySet<string> = new Set(["metadata"]);
+const EMPTY_KEYS: ReadonlySet<string> = new Set();
 
 /**
  * What an entry sends a relay's VM in place of a Messages request's `metadata.user_id` (docs/relay-request-changes.md,
@@ -109,6 +114,7 @@ export function peerHopBody(input: {
   readonly protocol: LaneProtocol;
   readonly base: Uint8Array;
   readonly value?: Json;
+  readonly layout?: BodyLayout | null;
   readonly stripProvider: boolean;
   readonly key: Uint8Array;
   readonly owner: StandInOwner | null;
@@ -120,25 +126,27 @@ export function peerHopBody(input: {
   if (input.protocol === "anthropic_messages") {
     let body = input.value;
     if (body === undefined) {
-      try {
-        body = readSerdeBytes(input.base).value;
-      } catch {
-        return null;
-      }
+      const view = readTopLevelRewriteView(input.base, {
+        ...(input.layout === undefined ? {} : { layout: input.layout }),
+        keys: METADATA_ONLY_KEYS,
+        checkInputString: false,
+      });
+      if (!view.ok) return null;
+      body = view.value;
     }
     const op = userIdOp(body, input.key, input.owner, input.relayId);
     if (op !== null) grayOps.push(op);
   }
   if (input.stripProvider) grayOps.push({ op: "remove_member", path: "/provider" });
   if (input.codex === true && input.protocol === "open_ai_responses") {
-    // Read from `base` itself: the gateway's parse of a large body may leave the conversation out, and `input` is it.
-    let body: Json;
-    try {
-      body = readSerdeBytes(input.base).value;
-    } catch {
-      return null;
-    }
-    const op = codexInputOp(body);
+    // Inspect the raw first byte of `/input` without materializing a full conversation AST on Tier B bodies.
+    const view = readTopLevelRewriteView(input.base, {
+      ...(input.layout === undefined ? {} : { layout: input.layout }),
+      keys: EMPTY_KEYS,
+      checkInputString: true,
+    });
+    if (!view.ok) return null;
+    const op = codexInputOp(view.value);
     if (op !== null) grayOps.push(op);
   }
   if (grayOps.length === 0) return { bytes: input.base, events: [] };

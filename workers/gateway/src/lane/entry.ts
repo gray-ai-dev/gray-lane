@@ -63,6 +63,7 @@ import { setLaneNonceReplica } from "./remote/nonces.ts";
 import { platformTimers } from "../client.ts";
 import { EntryRoleClient, entryReadiness, LaneEntryRole, laneReplicaIndex } from "./entry-role.ts";
 import { EntryStackKeysCache, EntryStackKeysClient } from "./entry-stack-keys.ts";
+import { CONFIG_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MIN_BYTES, RELAY_MAX_BODY_BYTES_HEADER, resolveLaneBodyRawMaxBytes } from "./body-limits.ts";
 import type { EntryReplica } from "@gray/request-index";
 import { API_FORWARD_HEADER, ENTRY_REFUSALS_PATH, isUnclassifiedKmsLeaseDenial, VIDEO_LEASE_MS } from "@gray/lane-wire";
 import { apiForwardOf, forwardedPath, forwardToApi, SERVED_BY_HEADER, type ApiForward } from "./api-forward.ts";
@@ -230,6 +231,10 @@ export interface LaneGatewayEnv extends LaneEnv {
   readonly KEYSET_SUBJECT?: unknown;
   readonly KEYSET_NOT_AFTER?: unknown;
   readonly LANE_POLICY_STEP_MS?: unknown;
+  /** Optional Tier B raw body ceiling on the lane (1 MiB..64 MiB, clamped to 32 MiB; defaults to max(BODY_PARSE_MAX_BYTES, 4 MiB) when unset). */
+  readonly BODY_RAW_MAX_BYTES?: unknown;
+  /** Optional known egress `-max-body-bytes` cap on this VM (1 MiB..32 MiB). */
+  readonly EGRESS_MAX_BODY_BYTES?: unknown;
   /** The relay-stack layout's relay id (S28; x-gray-relay's `relay_id`); absent in the default layout. */
   readonly LANE_STACK_RELAY_ID?: unknown;
   /** S52/S55: the boot's measured relay image, which the entrypoint read from `gray-relay-image`; stack layout only. */
@@ -466,8 +471,14 @@ export function laneIdentity(env: Readonly<Record<string, unknown>>, deployed = 
 export function laneTiming(
   env: Readonly<Record<string, unknown>>,
   cfg: GatewayConfig,
-): { readonly policyStepMs: number; readonly policyFuelPerMs: number; readonly policyOverheadMs: number; readonly bodyMaxBytes: number } {
+): { readonly policyStepMs: number; readonly policyFuelPerMs: number; readonly policyOverheadMs: number; readonly bodyMaxBytes: number; readonly egressMaxBodyBytes: number | null } {
   const problems: string[] = [];
+  const rawEgressMax = env.EGRESS_MAX_BODY_BYTES;
+  let egressMaxBodyBytes: number | null = null;
+  if (rawEgressMax !== undefined && rawEgressMax !== null && (typeof rawEgressMax !== "string" || rawEgressMax.trim() !== "")) {
+    const parsed = intBinding(env, "EGRESS_MAX_BODY_BYTES", LANE_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MIN_BYTES, CONFIG_BODY_RAW_MAX_BYTES, problems);
+    egressMaxBodyBytes = Math.min(parsed, LANE_BODY_RAW_MAX_BYTES);
+  }
   const timing = {
     // The policy step's cap (D1 as amended by D32 and D128, §C.5, M14): the measured worst case
     // at the body cap plus margin. A request's own budget is at most the cap; a run past its budget
@@ -479,8 +490,10 @@ export function laneTiming(
     // slower (D128', `calibration.ts`).
     policyFuelPerMs: cfg.lanePolicyFuelPerMs,
     policyOverheadMs: cfg.lanePolicyOverheadMs,
-    // B3/B5: the lane's body cap is the parse cap until the lane's byte path is measured.
-    bodyMaxBytes: cfg.bodyParseMaxBytes,
+    // Tier B raw body cap on the lane: respects BODY_RAW_MAX_BYTES when set (validated fail-closed, clamped to 32 MiB),
+    // or defaults to max(BODY_PARSE_MAX_BYTES, 4 MiB) when unset so existing composes keep their 4 MiB ceiling.
+    bodyMaxBytes: resolveLaneBodyRawMaxBytes(env, cfg.bodyParseMaxBytes, problems),
+    egressMaxBodyBytes,
   };
   if (problems.length > 0) throw new LaneBootError(problems);
   return timing;
@@ -663,6 +676,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
     String(timing.policyFuelPerMs),
     String(timing.policyOverheadMs),
     String(timing.bodyMaxBytes),
+    timing.egressMaxBodyBytes === null ? "" : String(timing.egressMaxBodyBytes),
     String(cfg.laneSchedulerPickMs),
     cfg.deployEnv,
     bridgeBound,
@@ -722,6 +736,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
       policyFuelPerMs: calibration.effective.fuelPerMs,
       policyOverheadMs: calibration.effective.overheadMs,
       bodyMaxBytes: timing.bodyMaxBytes,
+      ...(timing.egressMaxBodyBytes === null ? {} : { egressMaxBodyBytes: timing.egressMaxBodyBytes }),
       // D109': the pick budget is `@gray/config`'s LANE_SCHEDULER_PICK_MS; each pick's forward carries
       // what is left of it when the transport sends (`budget_ms`, D122' c'), from the bridge's own start.
       schedulerPickMs: cfg.laneSchedulerPickMs,
@@ -1883,6 +1898,7 @@ async function health(
       refusals: { total: state.refusals.total },
       // Z24+: entry emits `x-gray-model-check-attempt-code` headers on model-check responses so MaintenanceDO can gate pre-Z24 checks without sending a probe.
       model_check_attempt_codes: true,
+      max_body_bytes: state.advertisedMaxBodyBytes(),
       ...(relay === null ? {} : { relay }),
       ...(peers === null ? {} : { peers: peers.registry.summary() }),
       // The outbound-only channel (docs/design/relay-outbound-only.md): counts only, the route is public.
@@ -2462,6 +2478,8 @@ export const relayConfig = {
     }
     const stack = state.stack;
     if (stack === null) return relayNotFound();
+    // Observe the local partner relay's advertised body ceiling on config polls before customer traffic arrives.
+    state.observeRelayMaxBodyBytes(request.headers.get(RELAY_MAX_BODY_BYTES_HEADER));
     // Own calls (§6): the same polls carry the round that gives egress its upkeep set and takes its refreshed tokens.
     // Run after config polls (`serveVersion`'s refresh / `serveConfig`) so a 404/409 transition empties egress at once.
     if (path === RELAY_CONFIG_VERSION_PATH) {

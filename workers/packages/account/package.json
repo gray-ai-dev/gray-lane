@@ -17,6 +17,6 @@
   },
   "devDependencies": {
     "fast-check": "4.11.0",
-    "viem": "2.58.8"
+    "viem": "2.58.10"
   }
 }

@@ -34,6 +34,7 @@ import { SseDecoder, SseFrames } from "@gray/protocol";
 import type { StackTrace } from "@gray/request-index";
 import type { StreamTimers } from "../client.ts";
 import type { GatewaySnapshot } from "../snapshot.ts";
+import { PEER_DEFAULT_MAX_BODY_BYTES, parsePeerMaxBodyBytes } from "./body-limits.ts";
 import { peerUsageOf } from "./backend.ts";
 import { LIST_REREAD_MS, onlyListMiss, verifyWithReread } from "./peer.ts";
 import {
@@ -864,6 +865,7 @@ export class PeerRegistry implements LanePeerRegistry {
     if (!sameBoot) {
       peer.helloUntil = 0;
       peer.sealed = null;
+      peer.maxBodyBytes = PEER_DEFAULT_MAX_BODY_BYTES;
     }
     peer.probedAt = clock();
     // A channel peer's sessions are promoted (their attach signatures checked under this keyset's receipt key) before
@@ -914,10 +916,11 @@ export class PeerRegistry implements LanePeerRegistry {
       if (answer.status !== 200) return this.#helloFailed(peer, answer, jobId);
       const answerText = await answer.text();
       if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return false;
-      const accepted = parseSerde(answerText) as { readonly not_after_ms?: unknown };
+      const accepted = parseSerde(answerText) as { readonly not_after_ms?: unknown; readonly max_body_bytes?: unknown };
       const until = typeof accepted.not_after_ms === "bigint" ? Number(accepted.not_after_ms) : typeof accepted.not_after_ms === "number" ? accepted.not_after_ms : null;
       if (until === null || !Number.isSafeInteger(until)) return this.#helloFailed(peer, null, jobId);
       peer.helloUntil = Math.min(until, pin.notAfterMs);
+      peer.maxBodyBytes = parsePeerMaxBodyBytes(accepted.max_body_bytes) ?? PEER_DEFAULT_MAX_BODY_BYTES;
       if (peer.status === "pinned" || peer.status === "down") {
         peer.status = "pinned";
         peer.code = null;
@@ -958,9 +961,12 @@ export class PeerRegistry implements LanePeerRegistry {
     }
     if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return;
     if (answer.status === 200) {
-      const sealed = await sealedOf(answer, peer.target.relayId);
+      const probe = await probeHealthOf(answer, peer.target.relayId);
       if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return;
-      peer.sealed = sealed;
+      peer.sealed = probe.sealed;
+      if (probe.parsed) {
+        peer.maxBodyBytes = probe.maxBodyBytes ?? PEER_DEFAULT_MAX_BODY_BYTES;
+      }
       peer.unsent = 0;
       if (peer.status === "down") {
         peer.status = "pinned";
@@ -1096,22 +1102,30 @@ async function refusalCode(answer: Response): Promise<string> {
 }
 
 /**
- * Whether a VM's `/healthz?relay=` answer says it can serve the relay: it holds the relay's sealed credentials
- * (`relay.sealed_version` a string) and its relay container fetched a configuration (`relay.config_version` a string),
- * without which a request finds `config_unready`. A VM of a release before `config_version` says only the first. Null
- * for an answer that does not say (a body that is not that shape): unknown, not unsealed.
+ * Reads a VM's `/healthz?relay=` answer once: whether it holds the relay's sealed credentials and fetched
+ * configuration (`sealed`), and its advertised `max_body_bytes` (top-level or under `relay`; null when
+ * omitted by an older VM so the registry defaults conservatively to 4 MiB).
  */
-async function sealedOf(answer: Response, relayId: string): Promise<boolean | null> {
+async function probeHealthOf(answer: Response, relayId: string): Promise<{ readonly parsed: boolean; readonly sealed: boolean | null; readonly maxBodyBytes: number | null }> {
   try {
-    const relay = get(parseStrict(await answer.text()), "relay");
-    if (!isObject(relay) || get(relay, "relay_id") !== relayId) return null;
-    const version = get(relay, "sealed_version");
-    if (version === null) return false;
-    if (typeof version !== "string") return null;
-    const config = get(relay, "config_version");
-    return config === undefined || typeof config === "string";
+    const doc = parseStrict(await answer.text());
+    if (!isObject(doc)) return { parsed: false, sealed: null, maxBodyBytes: null };
+    const relay = get(doc, "relay");
+    let sealed: boolean | null = null;
+    let relayMax: number | null = null;
+    if (isObject(relay) && get(relay, "relay_id") === relayId) {
+      const version = get(relay, "sealed_version");
+      if (version === null) sealed = false;
+      else if (typeof version === "string") {
+        const config = get(relay, "config_version");
+        sealed = config === undefined || typeof config === "string";
+      }
+      relayMax = parsePeerMaxBodyBytes(get(relay, "max_body_bytes"));
+    }
+    const maxBodyBytes = parsePeerMaxBodyBytes(get(doc, "max_body_bytes")) ?? relayMax;
+    return { parsed: true, sealed, maxBodyBytes };
   } catch {
-    return null;
+    return { parsed: false, sealed: null, maxBodyBytes: null };
   }
 }
 
@@ -1146,7 +1160,7 @@ export class PeerCall implements LanePeerCall {
    * in-flight body budget full (`capacity`, Gray's capacity) or anything else (`refused`, Gray's own error). The receipt
    * says `peer_invalid`, sent 0, as before; the attempt is Gray's own (inference.ts `peerFailed`).
    */
-  egressRefusal: "capacity" | "refused" | null = null;
+  egressRefusal: "capacity" | "refused" | "body_too_large" | null = null;
   /** The channel session egress named on its last own answer (`x-gray-peer-session`, a pin mismatch's). */
   #session: string | null = null;
   /** The follow-up's state, when one was asked. */
@@ -1297,6 +1311,10 @@ export class PeerCall implements LanePeerCall {
     return this.followed === "dialed" || this.followed === "done";
   }
 
+  get bodyBytes(): number {
+    return this.#input.body.length;
+  }
+
   /** The commitment of the receipt's peer events (`@gray/attest` `peerCommitment`), over `end`'s inner receipt when it came. */
   commitment(): string {
     const pin = this.pin;
@@ -1443,7 +1461,7 @@ export class PeerCall implements LanePeerCall {
       // Any other answer of egress's after a byte may have gone (its own fault mid-call): what became of it is the
       // follow-up's to say, as for a hop that failed after it sent.
       if (sent !== "0") return this.#unknown("peer_failed_after_send", true);
-      this.egressRefusal = code === "egress_limit" ? "capacity" : "refused";
+      this.egressRefusal = code === "egress_limit" ? "capacity" : code === "egress_body_too_large" ? "body_too_large" : "refused";
       return this.#failed("peer_invalid", false);
     }
     if (response.status !== 200 || !(response.headers.get("content-type") ?? "").startsWith("text/event-stream")) {

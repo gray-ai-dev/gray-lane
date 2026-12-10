@@ -8,7 +8,7 @@ import { type AppendedText, type LaneProtocol, checkOfficialUpstream } from "@gr
 import type { Protocol } from "@gray/protocol";
 import { bodyTooLarge } from "../body.ts";
 import { CONVERSATION_DOMAIN, deriveAffinity } from "../lane/affinity.ts";
-import { VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
+import { LANE_POLICY_BODY_MAX_BYTES, STACK_OVER_LIMIT_SKIP, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneHeaders, lanePolicyRefused, laneUpstreamOf, policyStep, receiptDraft } from "../lane/hooks.ts";
 import { LANE_POLICY_LEASE_GRACE_MS, lanePolicyCapacityError } from "../lane/policy-admission.ts";
@@ -294,6 +294,12 @@ export async function lanePolicyStep(run: LaneAttemptRun, o: Dispatch, prepared:
   }
   const received = run.laneRelays.laneReceived;
   if (received === null) return { kind: "stop", stop: null, error: laneDuplicateKey() };
+  // WASM relay-policy hard 4 MiB ceiling: never feed >4 MiB into synchronous `wasmi`; skip this
+  // sealed-credential `lane_relay` route with `request_body_limit` before touching policies or leases.
+  if (received.length > LANE_POLICY_BODY_MAX_BYTES) {
+    run.zdr.bodyLimitRefusal = bodyTooLarge(protocol, LANE_POLICY_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, received.length);
+    return { kind: "pass", label: STACK_OVER_LIMIT_SKIP };
+  }
   // F2 D7: a relay with no accepted policy is **passed over** like an unavailable relay, never
   // answered 403. "Not ready" is an availability state independent of the request's content, and a
   // 403 would tell the customer their request was refused when nothing about it was decided.
@@ -302,15 +308,19 @@ export async function lanePolicyStep(run: LaneAttemptRun, o: Dispatch, prepared:
   // forwarded to the relay, not only the pre-expansion incoming turn.
   let expansion: ExpandZeroRetentionResult | null;
   try {
-    expansion = laneZdrExpansionFor(run, target.record, o.parsed.value);
+    expansion = laneZdrExpansionFor(run, target.record, o.parsed.value, LANE_POLICY_BODY_MAX_BYTES);
   } catch (error) {
     if (error instanceof ExpandedBodyTooLargeError) {
       run.zdr.bodyLimitRefusal = bodyTooLarge(protocol, error.limitBytes, VM_BODY_LIMIT_SOURCE);
-      return { kind: "pass" };
+      return { kind: "pass", label: STACK_OVER_LIMIT_SKIP };
     }
     throw error;
   }
   const policyBody = expansion?.changed ? expansion.expandedBytes : received;
+  if (policyBody.length > LANE_POLICY_BODY_MAX_BYTES) {
+    run.zdr.bodyLimitRefusal = bodyTooLarge(protocol, LANE_POLICY_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, policyBody.length);
+    return { kind: "pass", label: STACK_OVER_LIMIT_SKIP };
+  }
   const bodyTag = expansion?.changed ? expansion.expandedBodySha256 : "";
   const key = lanePolicyCacheKey(relayId, protocol, o.canonical.model, bodyTag);
   let decision = run.laneRelays.lanePolicy.get(key);

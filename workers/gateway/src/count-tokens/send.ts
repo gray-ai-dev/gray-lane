@@ -4,12 +4,14 @@
  */
 import { ERROR_BODY_WAIT_MS, bareOutcome, classify, countStep, headerReader } from "@gray/errors";
 import { COUNT_REPLY_LIMIT } from "@gray/protocol";
+import { egressBodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
+import { VM_BODY_LIMIT_SOURCE, cfCountTokensBodyCap, laneRawBodyCap } from "../lane/body-limits.ts";
 import { egressCapacity, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneOutcomeWord, latencyBand } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import type { Route } from "../routes.ts";
-import { UPSTREAM_BODY_CHUNK_BYTES, sendable } from "../upstream.ts";
+import { UPSTREAM_BODY_CHUNK_BYTES, type UpstreamBody, sendable } from "../upstream.ts";
 import { recordLanePrevious, reportLaneNotSent, reportLanePick } from "./lane.ts";
 import { parseCountReply, readBoundedWithin, errorBody } from "./pure.ts";
 import { classifyContext, pushAttempt } from "./record.ts";
@@ -20,7 +22,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
   readonly model: string;
   readonly url: string;
   readonly headers: Headers;
-  readonly bodyBytes: Uint8Array;
+  readonly bodyBytes: Uint8Array | UpstreamBody;
   readonly fetcher: (input: string, init: RequestInit, started?: () => void) => Promise<Response>;
   readonly deadline: number;
   readonly unvouched: boolean;
@@ -52,7 +54,8 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
   let taken = false;
   let body: ReadableStream<Uint8Array> | null = null;
   try {
-    body = sendable(forwardedStream(bodyBytes, UPSTREAM_BODY_CHUNK_BYTES), () => {
+    const stream = bodyBytes instanceof Uint8Array ? forwardedStream(bodyBytes, UPSTREAM_BODY_CHUNK_BYTES) : bodyBytes;
+    body = sendable(stream, () => {
       taken = true;
       if (laneContext !== null) {
         run.laneReceiptId ??= newLaneReceiptId();
@@ -121,6 +124,13 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
             return { kind: "unavailable" };
           case "capacity":
             return { kind: "stop", stage: "routes", error: egressCapacity() };
+          case "body_too_large": {
+            const cap =
+              run.lane === null
+                ? cfCountTokensBodyCap(run.protocol, run.deps.cfg.bodyParseMaxBytes, run.deps.cfCountTokensMaxBytes)
+                : laneRawBodyCap(run.protocol, run.lane.timing.bodyMaxBytes);
+            return { kind: "stop", stage: "routes", error: egressBodyTooLarge(run.protocol, cap, run.requestBytes, VM_BODY_LIMIT_SOURCE) };
+          }
           case "refused":
             if (own.sent && laneContext!.kind === "relay") {
               recordLanePrevious(run, laneContext!.relayId, laneContext!.accountId, "upstream_error");

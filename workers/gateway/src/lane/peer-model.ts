@@ -15,6 +15,56 @@ import type { GatewaySnapshot } from "../snapshot.ts";
  * so every program that type-checks against it (console, e2e), names only this module.
  */
 
+/**
+ * Pure peer/relay body-capability constants and parsers live in this zero-import leaf module (re-exported by
+ * `lane/body-limits.ts`) so `peer-model.ts` and `lane/state.ts` stay decoupled from `@gray/errors`/`@gray/limits`
+ * for `console`, `content`, and `jobs` type-checking and `ci-map.mjs` unit isolation.
+ */
+export const PEER_DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+/** Upper bound for raw Tier B bodies on the confidential lane and negotiated stack peers (32 MiB). */
+export const LANE_BODY_RAW_MAX_BYTES = 32 * 1024 * 1024;
+
+const BYTES_PER_MIB = 1024 * 1024;
+
+/** Formats `bytes` in exact MiB (whole integer when divisible by 1 MiB, otherwise 2 decimals). */
+export function formatMiB(bytes: number): string {
+  if (bytes % BYTES_PER_MIB === 0) return `${bytes / BYTES_PER_MIB} MiB`;
+  return `${(bytes / BYTES_PER_MIB).toFixed(2)} MiB`;
+}
+
+const POSITIVE_INT_HEADER = /^[1-9][0-9]{0,14}$/;
+
+/**
+ * Parses a partner relay's `X-Gray-Max-Body-Bytes` header value: positive ASCII decimal integer clamped to
+ * `[4 MiB, 32 MiB]`; returns `null` when absent or invalid so callers keep their conservative default.
+ */
+export function parseObservedRelayMaxBodyBytes(headerValue: string | null): number | null {
+  if (headerValue === null) return null;
+  const trimmed = headerValue.trim();
+  if (!POSITIVE_INT_HEADER.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
+  return Math.min(LANE_BODY_RAW_MAX_BYTES, Math.max(PEER_DEFAULT_MAX_BODY_BYTES, parsed));
+}
+
+/**
+ * Parses an advertised `max_body_bytes` JSON field from a peer's `/v1/peer/hello` or `/healthz` answer
+ * (`bigint` from strict/serde JSON or safe `number`): positive integer upper-clamped to 32 MiB, or `null`
+ * when absent or invalid (callers fall back conservatively to `PEER_DEFAULT_MAX_BODY_BYTES`, 4 MiB).
+ */
+export function parsePeerMaxBodyBytes(raw: unknown): number | null {
+  if (typeof raw === "bigint") {
+    if (raw <= 0n) return null;
+    return raw > BigInt(LANE_BODY_RAW_MAX_BYTES) ? LANE_BODY_RAW_MAX_BYTES : Number(raw);
+  }
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw <= 0) return null;
+    return Math.min(raw, LANE_BODY_RAW_MAX_BYTES);
+  }
+  return null;
+}
+
 /** A route's lane record, as the snapshot carries it. */
 export type RouteLane = NonNullable<GatewaySnapshot["routes"][number]["lane"]>;
 
@@ -155,6 +205,12 @@ export class Peer {
    * null before one answered. Of two boots of a relay, a sealed one is sent requests first (`PeerRegistry.usable`).
    */
   sealed: boolean | null = null;
+  /**
+   * Maximum request body bytes advertised by this peer on `/v1/peer/hello` and `/healthz` (`max_body_bytes`).
+   * Defaults conservatively to 4 MiB (`PEER_DEFAULT_MAX_BODY_BYTES`) for older peers that omit it, and is
+   * downgraded to 4 MiB if the peer or its egress refuses a >4 MiB body with `body_over_stack_limit`.
+   */
+  maxBodyBytes: number = PEER_DEFAULT_MAX_BODY_BYTES;
   work: Promise<void> | null = null;
   /** Monotonic fencing token of the current background job (`PeerRegistry.maintain`): superseded jobs cannot mutate this peer. */
   workId = 0;
@@ -270,6 +326,8 @@ export type PeerSent =
 export interface LanePeerCall {
   /** The peer the request went to last. */
   readonly peer: Peer;
+  /** Byte length of the hop payload carried to the peer (including any ZDR expansion or Codex wrap). */
+  readonly bodyBytes: number;
   /** The attempt's number within the request (the envelope's `n`). */
   readonly n: number;
   /** When the attempt was made, by the entry's clock. */
@@ -287,8 +345,8 @@ export interface LanePeerCall {
   readonly end: PeerEndDto | null;
   /** Why the hop gave no answer (`peer.failed`). */
   readonly failure: { readonly code: PeerFailedCode; readonly sent: boolean } | null;
-  /** Egress refused the request itself, nothing sent: its body budget full (`capacity`), or anything else (`refused`). */
-  readonly egressRefusal: "capacity" | "refused" | null;
+  /** Egress refused the request itself, nothing sent: its body budget full (`capacity`), oversized (`body_too_large`), or anything else (`refused`). */
+  readonly egressRefusal: "capacity" | "refused" | "body_too_large" | null;
   /**
    * A token count whose every stack VM refused it as a release before the count hop does (`peer_malformed` before any
    * frame, for a header that reads as an envelope): its route has no counter (`PeerCall.predatesCountHop`).
