@@ -25,6 +25,7 @@ export * from "./gateway.ts";
 export * from "./image-gate.ts";
 export * from "./keys.ts";
 export * from "./offers.ts";
+export * from "./rate-overlay.ts";
 export * from "./rests.ts";
 export * from "./signed.ts";
 export * from "./snapshot.ts";

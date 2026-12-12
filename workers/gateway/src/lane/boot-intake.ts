@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { Background } from "./background.ts";
 import { parsePlain } from "@gray/json";
 import type { StackVaultPutResult } from "@gray/lane-wire";
@@ -187,7 +188,7 @@ export class LaneBootBox {
   constructor(options: LaneBootBoxOptions) {
     this.#options = options;
     this.#binding = { relayId: options.relayId, relayKey: options.relayKey };
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
     this.#background = options.background ?? ((work) => work);
     this.#phase = options.leaseServing === undefined || options.leaseServing() ? { kind: "active", epoch: 0 } : { kind: "dropped", epoch: 0 };
   }

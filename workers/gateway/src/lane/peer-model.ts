@@ -315,7 +315,7 @@ export type PeerSent =
   /** `head` and `end` with nothing released, or the vendor's error released: `end` says which. */
   | { readonly kind: "ended"; readonly head: PeerHeadDto; readonly end: PeerEndDto; readonly body: Uint8Array }
   /** Nothing reached a vendor: a dial that sent nothing at every origin, a refusal before any frame. */
-  | { readonly kind: "unsent"; readonly code: PeerFailedCode | string }
+  | { readonly kind: "unsent"; readonly code: PeerFailedCode | string; readonly retryAfterSeconds?: number }
   /** The request may have reached the stack VM and nothing says whether a vendor was dialed: the follow-up decides. */
   | { readonly kind: "unknown"; readonly code: PeerFailedCode }
   /** The attempt ended first: its signal (the client left, the attempt's bound). */
@@ -326,6 +326,8 @@ export type PeerSent =
 export interface LanePeerCall {
   /** The peer the request went to last. */
   readonly peer: Peer;
+  /** The peers that refused the hop's stream at their capacity (`PEER_CAPACITY_CODES`) in this call, in order. */
+  readonly capacityRefused?: readonly Peer[];
   /** Byte length of the hop payload carried to the peer (including any ZDR expansion or Codex wrap). */
   readonly bodyBytes: number;
   /** The attempt's number within the request (the envelope's `n`). */
@@ -377,6 +379,8 @@ export interface LanePeerCall {
   receiptLate(untilMs: number): Promise<Json | null>;
   /** Binds a checked late inner receipt: `inner()`, `commitment()` and `stored()` name it as one `end` carried. */
   bindInner(receipt: Json): void;
+  /** Releases the retained request payload bytes once no further send or `peer_unknown` retry can run. Idempotent. */
+  releaseBody(): void;
   close(): void;
   /** The commitment naming the peer in the outer receipt (`@gray/attest` `peerCommitment`). */
   commitment(): string;

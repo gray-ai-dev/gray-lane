@@ -67,6 +67,12 @@ export interface RemoteSnapshotSourceOptions extends BridgeClientOptions {
    * Absent (the registry's boot read, intake's): the read of before r16, which no bridge refuses.
    */
   readonly ranking?: boolean;
+  /**
+   * LANE_PRIVATE_POOLS (an entry's reads only): ask for the private pools too (`private_pools=1`), so a member's request
+   * is resolved into its pool at the entry. The bridge answers them to an entry's key alone, a pool it cannot settle as a
+   * paused stub (its member is refused `private_pool_unavailable`, never served publicly). Absent or false: not asked.
+   */
+  readonly privatePools?: boolean;
 }
 
 /** What a read of the feed's changes asks for: the records with their estimates' percentiles, or the records alone. */
@@ -86,11 +92,13 @@ export class RemoteSnapshotSource extends BridgeClient implements SnapshotSource
 
   readonly #onSnapshot: ((snapshot: Snapshot) => void) | undefined;
   readonly #ranking: boolean;
+  readonly #privatePools: boolean;
 
   constructor(options: RemoteSnapshotSourceOptions) {
     super(options);
     this.#onSnapshot = options.onSnapshot;
     this.#ranking = options.ranking === true;
+    this.#privatePools = options.privatePools === true;
   }
 
   async current(have: number, run: Runner = (call) => call(), confirmedAfter?: number, judge?: AgeJudgement, ranking?: FeedHave | null): Promise<SnapshotAnswer> {
@@ -104,6 +112,7 @@ export class RemoteSnapshotSource extends BridgeClient implements SnapshotSource
       confirmed_after: confirmedAfter === undefined ? null : BigInt(confirmedAfter),
       judge_now: judge === undefined ? null : BigInt(judge.now),
       judge_age_ms: judge === undefined ? null : BigInt(judge.ageMs),
+      ...(this.#privatePools ? { private_pools: "1" as const } : {}),
     };
     if (!this.#ranking) return this.#answer(await run(() => this.#read(request)), false);
     const asked: SnapshotCurrentRequest = { ...request, ...snapshotRankingRequestOf(ranking) };
@@ -218,7 +227,7 @@ export function assertLaneSnapshot(version: number, routes: readonly EntryRouteF
 export function laneRelaysOf(snapshot: Snapshot): LaneRelayRegistry {
   // The sealed-credential relays: a relay stack has no scheduler for this registry's clients (S22, S23); the stack
   // mode keeps its own.
-  const sealed = dedupedLaneRelays(snapshot.routes.map((route) => laneRelayOf(route.config.lane))).filter((lane): lane is GatewaySealedLaneRelay => lane.mode === undefined);
+  const sealed = dedupedLaneRelays(relayRoutesOf(snapshot).map((route) => laneRelayOf(route.config.lane))).filter((lane): lane is GatewaySealedLaneRelay => lane.mode === undefined);
   const relays: LaneRelay[] = sealed.map((lane) => ({
     relayId: lane.relayId,
     signingPublicKey: lane.signingPublicKey,
@@ -242,6 +251,15 @@ export function stackRelayOf(
   snapshot: Snapshot,
   relayId: string,
 ): { readonly relayId: string; readonly signingPublicKey: string } | null {
-  const lane = dedupedLaneRelays(snapshot.routes.map((route) => laneRelayOf(route.config.lane))).find((relay): relay is GatewayStackLaneRelay => relay.mode === "stack" && relay.relayId === relayId);
+  const lane = dedupedLaneRelays(relayRoutesOf(snapshot).map((route) => laneRelayOf(route.config.lane))).find((relay): relay is GatewayStackLaneRelay => relay.mode === "stack" && relay.relayId === relayId);
   return lane === undefined ? null : { relayId: lane.relayId, signingPublicKey: lane.signingPublicKey };
+}
+
+/**
+ * The routes a relay record is read from: the public routes and the reserved ones (`Snapshot.poolRoutes`), so the entry
+ * knows a relay whose routes are all reserved for a group (a group's dedicated relay) as it knows every other. Knowing
+ * a relay serves nothing by itself: only a request resolved into the route's group is routed to a reserved route.
+ */
+function relayRoutesOf(snapshot: Snapshot): readonly Snapshot["routes"][number][] {
+  return snapshot.poolRoutes === undefined || snapshot.poolRoutes.length === 0 ? snapshot.routes : [...snapshot.routes, ...snapshot.poolRoutes];
 }

@@ -9,7 +9,7 @@ import { type FormPart, formBoundary, isVideoReferenceMediaFormField, partText }
 import { OPENAI_LINKING_FIELDS, withDefaultAccept, type Protocol } from "@gray/protocol";
 import { ENTRY_MEDIA_PROTOCOLS } from "@gray/snapshot";
 import { type BodyLimits, parseInboundCodings, readBody } from "../body.ts";
-import { ENTRY_FORM_OWNER_SHARE, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, VM_BODY_LIMIT_SOURCE } from "./body-limits.ts";
+import { ENTRY_FORM_OWNER_SHARE, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
 import { readForm } from "../form.ts";
 import type { AnswerShare } from "../retained.ts";
 import { EGRESS_HEADER, addReceiptEvents, laneDuplicateKey } from "./hooks.ts";
@@ -87,15 +87,6 @@ export interface EntryBodyLimits {
 
 const invalidMultipart = (message: string): ApiError => new ApiError(400, "invalid_multipart").withMessage(message);
 
-/**
- * 429 for a form the process cannot hold now: Gray's own limit, answered from the request's head, before the form is
- * read, and nothing was sent. No `retry-after`, as the catalog has it for `gateway_memory` (docs/api-errors.md): room
- * comes back when another request's provider answers, a time Gray does not know, so the client's own backoff applies.
- */
-function formCapacity(): ApiError {
-  return new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory");
-}
-
 /** The bytes of `whole` as a stream of views, for a reader that takes a body in chunks. */
 function viewsOf(whole: Uint8Array, chunkBytes: number): ReadableStream<Uint8Array> {
   let at = 0;
@@ -162,7 +153,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
     if (!jsonReserve.settle(bytes.length)) {
       jsonReserve.release();
       held(0);
-      return formCapacity();
+      return gatewayMemoryCapacityError();
     }
     held(bytes.length);
     let document: ReturnType<typeof readSerdeBytes>;
@@ -218,7 +209,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
     : declared;
   if (!share.holdBody(initialReserve, limits.pooledBytes, owner, ownerLimit)) {
     await cancelBody();
-    return formCapacity();
+    return gatewayMemoryCapacityError();
   }
   const letGo = (error: ApiError): ApiError => {
     share.holdBody(0, limits.pooledBytes, owner, ownerLimit);
@@ -253,7 +244,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
   if (!read.ok) return letGo(read.error.code === "request_body_limit" ? formTooLarge(limits.formBytes, protocol) : read.error);
   if (read.body.tier === "C") return letGo(new ApiError(500, "internal_error"));
   const bytes = read.body.bytes;
-  if (!share.holdBody(bytes.length, limits.pooledBytes, owner, ownerLimit)) return letGo(formCapacity());
+  if (!share.holdBody(bytes.length, limits.pooledBytes, owner, ownerLimit)) return letGo(gatewayMemoryCapacityError());
   held(bytes.length);
   // The fields and the file heads (form.ts): no file's bytes are copied (reference video/audio parts get a zero-copy slice over `bytes`).
   const parsed = await readForm(

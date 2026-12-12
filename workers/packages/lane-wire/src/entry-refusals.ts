@@ -48,3 +48,37 @@ export interface EntryRefusalCounters {
   readonly total: number;
   readonly by: readonly EntryRefusalBucket[];
 }
+
+/**
+ * The entry's 0-attempt dispatch refusals since boot (the `dispatch_no_attempt_refusal` warn line, gateway
+ * inference/record.ts), aggregated: an optional `dispatch_no_attempt` member of the signed `GET /v1/aci/entry-refusals`
+ * answer, which a reader before it ignores. Each bucket holds closed words and counts only: the dispatch step and
+ * permit refusal from `@gray/routing`'s closed lists, the skip reason as a closed token (`DISPATCH_NO_ATTEMPT_TOKEN_PATTERN`,
+ * `client_not_accepted` already redacted to `route_ineligible`, M13), whether the shard was borrowing, the shard's
+ * `<region>/<index>` label, and the largest Retry-After the refusals answered. Never a request ID, key, workspace,
+ * endpoint, model or any request content.
+ */
+export const DISPATCH_NO_ATTEMPT_BUCKETS_MAX = 64;
+/** The skip reason's token (`@gray/routing` `ROUTING_DISPATCH_SKIP_REASON_PATTERN`, kept equal by a gateway test). */
+export const DISPATCH_NO_ATTEMPT_TOKEN_PATTERN = /^[a-z][a-z0-9_]{0,63}(?::[a-z][a-z0-9_]{0,62})?$/;
+/** The shard label (`@gray/routing` `ROUTING_DISPATCH_SHARD_PATTERN`, kept equal by a gateway test). */
+export const DISPATCH_NO_ATTEMPT_SHARD_PATTERN = /^[A-Za-z0-9._:-]{1,32}\/(?:0|[1-9][0-9]{0,5})$/;
+
+export interface DispatchNoAttemptBucket {
+  readonly step: string;
+  readonly reason: string;
+  readonly permit_reason: string | null;
+  readonly borrowing: boolean | null;
+  readonly shard: string | null;
+  readonly count: number;
+  /** The largest Retry-After (seconds) the bucket's refusals answered; null when none carried one. */
+  readonly retry_after_s_max: number | null;
+}
+
+export interface DispatchNoAttemptCounters {
+  /** Every 0-attempt dispatch refusal since boot, the overflow included. */
+  readonly total: number;
+  /** Refusals of a bucket beyond the first `DISPATCH_NO_ATTEMPT_BUCKETS_MAX`, counted here only. */
+  readonly overflow: number;
+  readonly by: readonly DispatchNoAttemptBucket[];
+}

@@ -9,9 +9,9 @@ import { bodyTooLarge, egressBodyTooLarge } from "../body.ts";
 import { openCredential } from "../crypto.ts";
 import { Dispatcher } from "../dispatcher.ts";
 import { probeSent, releasePermit } from "../endpoints.ts";
-import { STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
+import { STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
-import { EGRESS_HEADER, type EgressOwnAnswer, LANE_CODES, bodyHashOf, egressCapacity, egressHeader, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneDuplicateKey, laneUpstreamOf, officialUpstream, receiptDraft } from "../lane/hooks.ts";
+import { EGRESS_HEADER, type EgressOwnAnswer, LANE_CODES, bodyHashOf, egressHeader, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneDuplicateKey, laneUpstreamOf, officialUpstream, receiptDraft } from "../lane/hooks.ts";
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
@@ -386,10 +386,11 @@ export async function retryZdrFallback(
  * - A connection that failed (D18/E1) is a failure of the egress path, not of the account, so a dead proxy cannot
  *   look like a banned credential to the relay: a `connect` failure before the vendor, else `transport`, and the next
  *   route may go. Its status stays the attempt's, as before.
- * - Egress's body budget full (`capacity`) is Gray's capacity: 429 `gateway_capacity` with no `retry-after`, the
- *   attempt Gray's own (not counted, no `providerFailure`, no rest). No other route is tried: every route of this
- *   entry leaves through the same egress and its one budget, so the next would wait on the same bytes, and the
- *   entry answers its own capacity (the forms it holds, the answers it keeps) the same way.
+ * - Egress's body budget full (`capacity`) is Gray's capacity: 429 `gateway_capacity` with the `retry-after` of the
+ *   503 large-body refusal (`gatewayMemoryCapacityError`), the attempt Gray's own (not counted, no `providerFailure`, no rest).
+ *   No other route is tried: every route of this entry leaves through the same egress and its one budget, so the
+ *   next would wait on the same bytes, and the entry's own capacity (the forms it holds, the answers it keeps) ends
+ *   the request the same way.
  * - Egress refusing the request as handed to it, or failing itself (`refused`), is Gray's error: 500
  *   `internal_error`, the attempt Gray's own. No other route is tried either: the next attempt is built by the same
  *   code and handed to the same egress.
@@ -413,7 +414,7 @@ export function egressAnswered(run: SendRun, d: Dispatcher, attempt: Attempt, ow
       failAttempt(run, d, attempt, bareOutcome(unsent ? "connect" : "transport", clock() - attempt.startedAt), upstreamUnavailable(), "upstream_unavailable", false);
       return { kind: "continue" };
     case "capacity": {
-      const error = egressCapacity();
+      const error = gatewayMemoryCapacityError();
       endAttempt(run, attempt, unsentOutcome(attempt.permit), false, error.code, { rejected: true });
       return { kind: "stopped", stop: null, error };
     }

@@ -96,6 +96,8 @@ export const snapshotCurrentRequestSchema = z
     ranking_seq: uintSchema.optional(),
     ranking_records: z.literal("1").optional(),
     ranking_est: z.enum(SNAPSHOT_RANKING_ESTIMATES).optional(),
+    /** Opt-in flag (`private_pools=1`) for confidential-lane entries that understand `snapshot.privatePools`; absent strips `privatePools` at `lane-bridge` so deployed entries stay untouched. */
+    private_pools: z.literal("1").optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -156,6 +158,7 @@ export function snapshotCurrentQuery(request: SnapshotCurrentRequest): string {
   if (parsed.ranking === "since") parts.push(`ranking_epoch=${parsed.ranking_epoch}`, `ranking_seq=${parsed.ranking_seq}`);
   if (parsed.ranking_records !== undefined) parts.push("ranking_records=1");
   if (parsed.ranking_est !== undefined) parts.push(`ranking_est=${parsed.ranking_est}`);
+  if (parsed.private_pools !== undefined) parts.push("private_pools=1");
   return parts.join("&");
 }
 
@@ -165,7 +168,18 @@ export function snapshotCurrentCall(request: SnapshotCurrentRequest): BridgeCall
 }
 
 /** The names a snapshot read's query may carry: before r16's, then the ranking members. */
-const SNAPSHOT_PARAMETERS: ReadonlySet<string> = new Set(["have", "confirmed_after", "judge_now", "judge_age_ms", "ranking", "ranking_epoch", "ranking_seq", "ranking_records", "ranking_est"]);
+const SNAPSHOT_PARAMETERS: ReadonlySet<string> = new Set([
+  "have",
+  "confirmed_after",
+  "judge_now",
+  "judge_age_ms",
+  "ranking",
+  "ranking_epoch",
+  "ranking_seq",
+  "ranking_records",
+  "ranking_est",
+  "private_pools",
+]);
 
 /**
  * Read a `current` request from its query; refuses another name. A repeated name reads as its first
@@ -199,6 +213,8 @@ export function snapshotCurrentRequestOf(search: string): SnapshotCurrentRequest
   if (records !== null && records !== "1") throw new BridgeWireError("invalid_document", "ranking_records", "ranking_records is 1");
   const est = params.get("ranking_est");
   if (est !== null && !(SNAPSHOT_RANKING_ESTIMATES as readonly string[]).includes(est)) throw new BridgeWireError("invalid_document", "ranking_est", "ranking_est is 1 or quantiles");
+  const privatePools = params.get("private_pools");
+  if (privatePools !== null && privatePools !== "1") throw new BridgeWireError("invalid_document", "private_pools", "private_pools is 1");
   const request = {
     have,
     confirmed_after: after,
@@ -209,6 +225,7 @@ export function snapshotCurrentRequestOf(search: string): SnapshotCurrentRequest
     ...(seq === null ? {} : { ranking_seq: seq }),
     ...(records === null ? {} : { ranking_records: "1" as const }),
     ...(est === null ? {} : { ranking_est: est as (typeof SNAPSHOT_RANKING_ESTIMATES)[number] }),
+    ...(privatePools === null ? {} : { private_pools: "1" as const }),
   };
   const parsed = snapshotCurrentRequestSchema.safeParse(request);
   if (!parsed.success) {
@@ -746,6 +763,9 @@ function snapshotOfValue(value: unknown): Snapshot {
     (!Array.isArray(snapshot.frozenWorkspaces) || snapshot.frozenWorkspaces.some((w) => typeof w !== "string"))
   ) {
     throw new BridgeWireError("invalid_document", "snapshot.frozenWorkspaces", "a snapshot carries frozenWorkspaces as an array of strings");
+  }
+  if (snapshot.privatePools !== undefined && !Array.isArray(snapshot.privatePools)) {
+    throw new BridgeWireError("invalid_document", "snapshot.privatePools", "a snapshot carries privatePools as an array");
   }
   if (snapshot.preferencesLoaded !== undefined && snapshot.preferencesLoaded !== true) {
     throw new BridgeWireError(

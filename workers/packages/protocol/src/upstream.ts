@@ -22,7 +22,7 @@ import { Tokenizer, TokenType } from "@streamparser/json";
 import { type Json, type JsonObject, JsonError, SERDE_MAX_DEPTH, cloneJson, get, isObject, setMember, toJsonString } from "@gray/json";
 import type { Protocol } from "./types.ts";
 import { type ClientBody, geminiKey, geminiObjectMut } from "./request.ts";
-import { exactStrings, refuseByteOrderMark } from "./answer-scan.ts";
+import { KEPT_STRING_UNITS, type StringPolicy, attachScanStrings, exactStrings, refuseByteOrderMark } from "./answer-scan.ts";
 
 /** One top-level member of an object body, by byte offsets into the body. */
 export interface MemberSpan {
@@ -78,13 +78,47 @@ export class TooManyMembers extends Error {
 export type LayoutListener = (token: TokenType, value: unknown, offset: number) => void;
 
 /**
+ * Controls how `locateMembers` decodes non-top-level strings when a `listen` callback is supplied.
+ * When `listen` is omitted, only top-level member keys are decoded whole and all other strings are
+ * validated for UTF-8 without retaining characters.
+ */
+export interface LocateMembersOptions {
+  /**
+   * Maximum UTF-8 bytes of a non-top-level string (or top-level value string) kept whole before
+   * spilling to `prefixUnits` UTF-16 code units. `0` skips decoding non-exempt strings altogether
+   * (UTF-8 is still validated fatally). When omitted, all strings are decoded whole for backward
+   * compatibility with arbitrary listeners.
+   */
+  readonly valueLimit?: number;
+  /**
+   * UTF-16 code units retained when a string exceeds `valueLimit` (or when `valueLimit === 0`),
+   * cut without splitting a surrogate pair. Defaults to `KEPT_STRING_UNITS` when `valueLimit > 0`,
+   * or `0` when `valueLimit === 0`.
+   */
+  readonly prefixUnits?: number;
+  /**
+   * Called at the opening quote of a non-top-level (or value) string when `valueLimit` is set:
+   * - `true`: keep this string whole (e.g. nested object keys when duplicate-key scanning is active);
+   * - a non-empty ASCII string prefix (e.g. `"gr1."`): keep whole when the decoded string starts
+   *   with that prefix, otherwise spill past `valueLimit`;
+   * - `false`: apply `valueLimit`.
+   */
+  readonly keepWhole?: () => boolean | string;
+}
+
+/**
  * The layout of `bytes`, a JSON object `parseClientBody` read without duplicate keys (so it is
  * valid, and each top-level key appears once), or a body too large to parse whole. Throws if the
  * tokenizer disagrees, and `TooManyMembers` when its members take more than `heldMax` bytes to hold
  * (`memberHeldBytes`, every member counted, a repeated key too). `listen` hears each token the scan
  * reads, so a caller learns more of a body too large to parse whole in the same pass.
  */
-export function locateMembers(bytes: Uint8Array, heldMax: number = Number.MAX_SAFE_INTEGER, listen?: LayoutListener): BodyLayout {
+export function locateMembers(
+  bytes: Uint8Array,
+  heldMax: number = Number.MAX_SAFE_INTEGER,
+  listen?: LayoutListener,
+  options?: LocateMembersOptions,
+): BodyLayout {
   let depth = 0;
   let open = -1;
   let close = -1;
@@ -104,12 +138,41 @@ export function locateMembers(bytes: Uint8Array, heldMax: number = Number.MAX_SA
     key = undefined;
     colon = -1;
   };
-  // Every string read whole and exactly (`exactStrings`): the library's own builder drops a U+FEFF at the start of a
-  // string, which would read a key `"\uFEFFinput"` as `"input"`, and a listener's values likewise. A byte order mark
-  // is refused wherever it is (`refuseByteOrderMark`): one skipped before the first key would put every offset after
-  // it 3 bytes short, and a tier B body is located without being parsed whole.
+  // Top-level keys are always read whole and BOM-preserving (`ignoreBOM: true`), so a key `"\uFEFFinput"`
+  // never aliases `"input"`. Without a listener, only top-level keys are decoded; every value string and
+  // nested key is validated for UTF-8 with zero retained characters (`prefixUnits = 0`). With a listener
+  // and `options.valueLimit`, non-exempt strings are bounded to `valueLimit` UTF-8 bytes (spilling to
+  // `prefixUnits` UTF-16 units) so multi-MiB payloads never materialize on the V8 heap. A byte order mark
+  // outside strings is refused wherever it appears (`refuseByteOrderMark`).
   const tokenizer = new Tokenizer({ stringBufferSize: 0 });
-  exactStrings(tokenizer);
+  if (listen === undefined) {
+    attachScanStrings(tokenizer, () => (depth === 1 && key === undefined ? "key" : "prefix"), 0);
+  } else if (options?.valueLimit !== undefined) {
+    const valueLimit = options.valueLimit;
+    const prefixUnits = options.prefixUnits ?? (valueLimit <= 0 ? 0 : KEPT_STRING_UNITS);
+    const keepWhole = options.keepWhole;
+    let cachedPrefix: string | null = null;
+    let cachedPrefixPolicy: StringPolicy | null = null;
+    attachScanStrings(
+      tokenizer,
+      () => {
+        if (depth === 1 && key === undefined) return "key";
+        const keep = keepWhole?.();
+        if (keep === true) return "key";
+        if (typeof keep === "string" && keep.length > 0) {
+          if (cachedPrefix !== keep) {
+            cachedPrefix = keep;
+            cachedPrefixPolicy = { limit: valueLimit, wholePrefix: keep };
+          }
+          return cachedPrefixPolicy!;
+        }
+        return valueLimit > 0 ? valueLimit : "prefix";
+      },
+      prefixUnits,
+    );
+  } else {
+    exactStrings(tokenizer);
+  }
   refuseByteOrderMark(tokenizer);
   tokenizer.onToken = ({ token, value, offset }) => {
     listen?.(token, value, offset);

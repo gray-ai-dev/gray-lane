@@ -12,8 +12,8 @@
  */
 import { type Json, type JsonObject, isArray, isObject } from "@gray/json";
 import { type Protocol, isGeneration } from "../types.ts";
-import { type DecodeOptions, decodeRequest, hasGeminiModelFunctionResponse, hasResponsesV4Features } from "./decode.ts";
-import { encodeRequest } from "./encode.ts";
+import { type DecodeOptions, decodeRequest, hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features } from "./decode.ts";
+import { type EncodeOptions, encodeRequest } from "./encode.ts";
 import { type NamespacedToolName, flattenNamespacedTool } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES } from "./refusal.ts";
 import { type ResponseContext, decodeResponse, mintedReasoningId, renderResponse } from "./response.ts";
@@ -21,7 +21,7 @@ import { Carrier, splitId } from "./carrier.ts";
 
 export { applyOutputCap } from "./encode.ts";
 export { flattenNamespacedTool, type NamespacedToolName };
-export { hasGeminiModelFunctionResponse, hasResponsesV4Features };
+export { hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features };
 export { Refusal, TRANSLATION_CODES, type TranslationCode } from "./refusal.ts";
 export type { ResponseContext } from "./response.ts";
 export { StreamTranslator, TRANSLATOR_CALL_BYTES, TRANSLATOR_OP_BYTES, errorFrame } from "./stream.ts";
@@ -83,11 +83,18 @@ export interface TranslatedRequest {
   readonly toolNamespaces?: ReadonlyMap<string, NamespacedToolName>;
 }
 
-function runTranslateRequest(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean, options?: DecodeOptions): TranslatedRequest {
+function runTranslateRequest(
+  from: Protocol,
+  to: Protocol,
+  body: Json,
+  pathModel: string | undefined,
+  stream: boolean,
+  options?: DecodeOptions & EncodeOptions,
+): TranslatedRequest {
   if (from === to || !isGeneration(from) || !isGeneration(to)) throw new Refusal(TRANSLATION_CODES.FEATURE, "protocol");
   const request = decodeRequest(from, body, pathModel, options);
   request.stream = stream;
-  const encoded = encodeRequest(to, request);
+  const encoded = encodeRequest(to, request, options);
   return {
     body: encoded,
     dropped: [...request.dropped].sort(),
@@ -107,6 +114,19 @@ export function translateRequest(from: Protocol, to: Protocol, body: Json, pathM
 }
 
 /**
+ * What `gray-lane-translation-v5` added, off: a frozen translation passes these so that the live defaults never reach
+ * it (a Responses live `web_search`, a Messages `context_management`, a Gemini `functionResponse.parts`, a tool result
+ * with images sent to Chat or Gemini).
+ */
+const WITHOUT_V5: DecodeOptions & EncodeOptions = Object.freeze({
+  acceptLiveWebSearch: false,
+  acceptMessagesContextManagement: false,
+  acceptGeminiFunctionResponseParts: false,
+  spillToolResultImages: false,
+  geminiFunctionResponseParts: false,
+});
+
+/**
  * `gray-lane-translation-v2`'s `translateRequest`, frozen before Responses top-level
  * `client_metadata` was accepted in `gray-lane-translation-v3`.
  */
@@ -115,6 +135,7 @@ export function translateRequestV2(from: Protocol, to: Protocol, body: Json, pat
     acceptClientMetadata: false,
     acceptGeminiModelFunctionResponse: false,
     acceptResponsesCodexTools: false,
+    ...WITHOUT_V5,
   });
 }
 
@@ -128,6 +149,21 @@ export function translateRequestV3(from: Protocol, to: Protocol, body: Json, pat
     acceptClientMetadata: true,
     acceptGeminiModelFunctionResponse: false,
     acceptResponsesCodexTools: false,
+    ...WITHOUT_V5,
+  });
+}
+
+/**
+ * `gray-lane-translation-v4`'s `translateRequest`, frozen before `gray-lane-translation-v5` additions (a Responses
+ * `web_search` that may search the web, a Messages `context_management`, a Gemini `functionResponse.parts`, and tool
+ * result images sent to Chat or Gemini).
+ */
+export function translateRequestV4(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
+  return runTranslateRequest(from, to, body, pathModel, stream, {
+    acceptClientMetadata: true,
+    acceptGeminiModelFunctionResponse: true,
+    acceptResponsesCodexTools: true,
+    ...WITHOUT_V5,
   });
 }
 

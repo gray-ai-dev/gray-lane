@@ -18,7 +18,7 @@
 import { get, isArray, isObject, parseStrict, type Json, type JsonObject } from "@gray/json";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import { kmsUrlProblem, STACK_LAYOUT } from "./layout.ts";
+import { kmsUrlProblem, STACK_LAYOUT, type StackLayout } from "./layout.ts";
 import { isYamlMap, parseComposeText, type YamlMap, type YamlValue } from "./yaml.ts";
 
 export { kmsUrlProblem, STACK_LAYOUT, YAML_CORE_SCHEMA_TAGS, type StackLayout } from "./layout.ts";
@@ -92,7 +92,8 @@ const PROBLEM_TEXT = {
   restart_mismatch: "the restart policy is not the layout's",
   depends_on_mismatch: "the dependencies are not the layout's",
   healthcheck_mismatch: "the health check is not the layout's (egress: the relay's trust bundle is written, D1)",
-  command_mismatch: "the entrypoint or command is not the layout's",
+  command_mismatch: "the entrypoint or command is not the layout's (egress: one body profile's command)",
+  body_profile_mismatch: "lane's body caps (BODY_PARSE_MAX_BYTES, BODY_RAW_MAX_BYTES) are not those of egress's body profile",
   listen_address_mismatch: "lane's client listener is not its front address (S3)",
   lane_environment_mismatch: "a fixed lane literal (relay config listener, relay address) is not the layout's",
   acme_key_dir_mismatch: "lane's gray-acme does not keep this boot's certificate key on its /run/lane tmpfs and its accounts on the S2a directory (D133)",
@@ -628,6 +629,50 @@ function checkService(name: string, service: YamlMap, expect: SupplyExpectation,
 
 const SEED_PATH = `services.lane.environment.${STACK_LAYOUT.seed.name}`;
 
+type BodyProfile = StackLayout["bodyProfiles"][number];
+
+/**
+ * The body profile (`STACK_LAYOUT.bodyProfiles`) egress's command is, exactly, or undefined. One that is not a profile's
+ * is refused here (command_mismatch), whichever size differs: a stack egress runs only the sizes a profile measured.
+ */
+function egressBodyProfile(services: YamlMap, problems: Problems): BodyProfile | undefined {
+  const egress = services.get("egress");
+  if (!isYamlMap(egress)) return undefined;
+  const command = egress.get("command");
+  const profile = STACK_LAYOUT.bodyProfiles.find((candidate) => sameValue(command, candidate.egressCommand));
+  if (profile === undefined) problems.add("command_mismatch", "services.egress.command");
+  return profile;
+}
+
+/**
+ * Lane's body caps go with egress's sizes: lane names exactly its body profile's `laneEnvironment` (each of
+ * `bodyEnvironment` set to the profile's literal, or absent where the profile has none). A compose whose egress is no
+ * profile's (refused as command_mismatch) holds its lane to the profile it differs from least, so its lane reports only
+ * what is wrong with it: nothing when it is one profile's. A raised lane behind a 4 MiB egress would admit bodies its
+ * egress refuses; a raised egress behind a 4 MiB lane is a release that did not raise what it says.
+ */
+function checkBodyProfile(services: YamlMap, problems: Problems): void {
+  // Egress's command first: it is refused when it is no profile's, whatever lane is.
+  const egressProfile = egressBodyProfile(services, problems);
+  const lane = services.get("lane");
+  if (!isYamlMap(lane)) return;
+  const environment = lane.get("environment");
+  // environmentOf reports an unreadable block; without one there is nothing to hold to a profile.
+  if (environment !== undefined && !isYamlMap(environment)) return;
+  const valueOf = (name: string): string | undefined => {
+    const value = environment?.get(name);
+    return value === undefined ? undefined : (scalarText(value) ?? "");
+  };
+  const differences = (profile: BodyProfile): string[] => {
+    const expected = profile.laneEnvironment as Readonly<Record<string, string>>;
+    return STACK_LAYOUT.bodyEnvironment.filter((name) => valueOf(name) !== expected[name]);
+  };
+  const wrong = egressProfile !== undefined
+    ? differences(egressProfile)
+    : STACK_LAYOUT.bodyProfiles.map(differences).reduce((least, next) => (next.length < least.length ? next : least));
+  for (const name of wrong) problems.add("body_profile_mismatch", `services.lane.environment.${name}`);
+}
+
 function checkComposeDocument(data: YamlMap, expect: SupplyExpectation, problems: Problems): void {
   for (const key of data.keys()) {
     if (typeof key !== "string" || !COMPOSE_TOP_KEYS.includes(key)) problems.add("compose_key_unknown", keyText(key));
@@ -656,6 +701,7 @@ function checkComposeDocument(data: YamlMap, expect: SupplyExpectation, problems
   }
   checkTopNetworks(data.get("networks"), problems);
   checkIdentityInterpolations(services, problems);
+  checkBodyProfile(services, problems);
 
   // Document-wide: the only interpolations are the layout's (the seed, the EAB and the identity's two, each exactly
   // its expression at its place); no service names Gray's registry credential.

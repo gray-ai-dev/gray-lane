@@ -1,7 +1,8 @@
 import { retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { REFERENCE_LARGEST_WINDOW } from "@gray/holds";
 import type { Protocol } from "@gray/protocol";
-import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, snapshotAlertKey, within } from "@gray/snapshot";
+import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type PrivatePoolOverlay, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, snapshotAlertKey, within } from "@gray/snapshot";
 
 // The age rule lives in `@gray/snapshot` so the bridge's `snapshot.current` and the CVM's sources
 // judge an answer by the same function (bridge-3); the gateway's own importers keep the old names.
@@ -213,6 +214,11 @@ export interface RouteRecord {
   readonly promptOverheadTokens: number | null;
   /** Output tokens past the request's limit the provider may bill (declared); null: none. */
   readonly outputOverheadTokens: number | null;
+  /**
+   * The most output a request that states no limit is sent with on this route (@gray/snapshot
+   * `GatewayRouteRecord.maxOutputTokens`, the mapping's `max_output_tokens`). Absent: none declared.
+   */
+  readonly maxOutputTokens?: number;
   /** The endpoint bills a cache write for the lifetime asked for only (`cache_ttl_as_requested`). */
   readonly cacheTtlAsRequested: boolean;
   readonly quote: SupplierQuote;
@@ -250,6 +256,11 @@ export interface RouteRecord {
    * 0.05..=1: what ranking multiplies the route's score by. Absent: none, ranked at 1.
    */
   readonly behavioralScore?: number;
+  /**
+   * The membership group the route is reserved for (@gray/snapshot `GatewayRouteRecord.reservedFor`): set on a route of
+   * `GatewaySnapshot.poolRoutes` alone. A public read that meets one drops it (routes.ts `nativeRoutes`).
+   */
+  readonly reservedFor?: string;
 }
 
 /**
@@ -373,6 +384,15 @@ export interface GatewaySnapshot {
    * none, and no request is a model check.
    */
   readonly modelCheckKeys?: Readonly<Record<string, string>>;
+  /**
+   * Normalized private rate overlays (`GatewayView.privatePools`). Omitted when no rate overlay pools exist.
+   */
+  readonly privatePools?: readonly PrivatePoolOverlay[];
+  /**
+   * The routes reserved for one membership group each (@gray/snapshot `GatewayView.poolRoutes`), this gateway's mode's.
+   * Read only through `poolRoutesOf` (routes.ts `nativeRoutesForPool`, the pool branch of serve-model.ts). Absent: none.
+   */
+  readonly poolRoutes?: readonly RouteRecord[];
 }
 
 /**
@@ -575,6 +595,8 @@ export function gatewaySnapshotOf(snapshot: Snapshot, mode: GatewayMode = "main"
     ...(view.laneOffers === undefined ? {} : { laneOffers: view.laneOffers }),
     // The model-check tickets' keys, the main gateway's and the lane entry's alike (both map through here).
     ...(snapshot.modelCheckKeys === undefined || snapshot.modelCheckKeys.length === 0 ? {} : { modelCheckKeys: modelCheckKeysOf(snapshot.modelCheckKeys) }),
+    ...(view.privatePools === undefined || view.privatePools.length === 0 ? {} : { privatePools: view.privatePools }),
+    ...(view.poolRoutes === undefined || view.poolRoutes.length === 0 ? {} : { poolRoutes: view.poolRoutes }),
   };
 }
 
@@ -708,7 +730,7 @@ export class ReplicaSource implements SnapshotSource {
         }
         const index = order[next++]!;
         if (confirmedAfter !== undefined && replicaUnconfirmed && n > 1 && index === n - 1) {
-          console.warn(JSON.stringify({ level: "warn", event: "snapshot_confirm_from_replica", version: best?.answer.version ?? 0, have, confirmed_at: best === null ? null : confirmedAtOf(best.answer), confirmed_after: confirmedAfter }));
+          emitStructuredLog({ level: "warn", event: "snapshot_confirm_from_replica", version: best?.answer.version ?? 0, have, confirmed_at: best === null ? null : confirmedAtOf(best.answer), confirmed_after: confirmedAfter }, { stream: "warn" });
           next = order.length;
           if (open === 0) end();
           return;
@@ -739,7 +761,7 @@ export class ReplicaSource implements SnapshotSource {
           (answer) => guarded(() => settled(index, answer, false))(),
           (error: unknown) => {
             guarded(() => {
-              console.warn(JSON.stringify({ level: "warn", event: "snapshot_source_failed", source: index, version: have, message: error instanceof Error ? error.message : String(error) }));
+              emitStructuredLog({ level: "warn", event: "snapshot_source_failed", source: index, version: have, message: error instanceof Error ? error.message : String(error) }, { stream: "warn" });
               settled(index, null, error instanceof WithinTimeout);
             })();
           },
@@ -756,7 +778,7 @@ export class ReplicaSource implements SnapshotSource {
               assertSnapshotPreferencesLoaded(answer.snapshot);
             } catch (error) {
               lastInvalid = error;
-              console.warn(JSON.stringify({ level: "warn", event: "snapshot_source_failed", source: index, version: have, message: error instanceof Error ? error.message : String(error) }));
+              emitStructuredLog({ level: "warn", event: "snapshot_source_failed", source: index, version: have, message: error instanceof Error ? error.message : String(error) }, { stream: "warn" });
               ask();
               return;
             }
@@ -772,8 +794,7 @@ export class ReplicaSource implements SnapshotSource {
             resolve(mapped);
             return;
           }
-          console.warn(
-            JSON.stringify({
+          emitStructuredLog({
               level: "warn",
               event: answer.version === 0 ? "snapshot_source_empty" : confirms ? "snapshot_source_lagging" : "snapshot_source_unconfirmed",
               source: index,
@@ -783,8 +804,7 @@ export class ReplicaSource implements SnapshotSource {
               confirmed_at: confirmed,
               confirmed_after: confirmedAfter ?? null,
               judged_age_ms: judge?.ageMs ?? null,
-            }),
-          );
+            }, { stream: "warn" });
           if (answer.version > 0 && index < n - 1) replicaUnconfirmed = true;
           if (best === null || answer.version > best.answer.version || (answer.version === best.answer.version && confirmed > confirmedAtOf(best.answer))) best = { answer, index };
         }
@@ -810,7 +830,7 @@ export class ReplicaSource implements SnapshotSource {
     );
     const read = readStoredSnapshot(got.value, got.metadata, have);
     if (!read.ok) {
-      if (read.reason === "unreadable") console.warn(JSON.stringify({ level: "warn", event: "snapshot_kv_unreadable", key: STORED_SNAPSHOT_KEY, detail: read.detail ?? null }));
+      if (read.reason === "unreadable") emitStructuredLog({ level: "warn", event: "snapshot_kv_unreadable", key: STORED_SNAPSHOT_KEY, detail: read.detail ?? null }, { stream: "warn" });
       return null;
     }
     return { version: read.meta.version, refreshedAt: read.meta.refreshedAt, confirmedAt: read.meta.confirmedAt, snapshot: read.snapshot === null ? null : this.map(read.snapshot), source: STORED_SOURCE };
@@ -989,7 +1009,7 @@ const rankingConfigs = new WeakMap<GatewayConfig, RankingConfig>();
 /** A line of the request path's log; an alert is `{"level":"alert",...}` on console.error (Workers Logs), as media.ts `alert` writes it. */
 export type SnapshotLog = (event: Record<string, unknown>) => void;
 
-const consoleLog: SnapshotLog = (event) => (event.level === "alert" ? console.error : console.warn)(JSON.stringify(event));
+const consoleLog: SnapshotLog = (event) => emitStructuredLog(event, { stream: event.level === "alert" ? "error" : "warn" });
 
 /**
  * A read of the copy. `stale`: the copy is older than CONFIG_ALERT_AGE_MS (still served); a route
@@ -1032,12 +1052,13 @@ export type SnapshotRead = { readonly ok: true; readonly snapshot: GatewaySnapsh
  * their roots, which hear of them directly (docs/cloudflare-native.md 2.3, rule 2).
  *
  * A copy served for hours is also a copy that may lack what was made since: an isolate that served
- * nothing for minutes, or one whose first copy came from a replica that had not synced, holds a copy
- * older than its age says nothing about (staging 2026-10-18: working keys refused as unknown). So a key
- * the copy lacks is refused only from a copy confirmed current within one CONFIG_VERSION_CHECK_MS
- * before the request (`confirm`); otherwise the request waits, at most what its budget leaves after the
- * read, for a source that confirms it. A key made in the database is usable once a rebuild and a check
- * have seen it.
+ * nothing for minutes, one whose first copy came from a replica that had not synced, or one that just
+ * checked right before `POST /keys` completed holds a copy from before a newly created key existed.
+ * So a key the copy lacks is refused only from a copy confirmed at or after the request arrived
+ * (`confirm`), subject to single-flight coalescing and a bounded cooldown (`CONFIRM_COOLDOWN_MS`, or
+ * full CONFIG_VERSION_CHECK_MS after a failed/unconfirmed check) so unauthenticated random-key floods
+ * cannot amplify upstream load. A key made in the database is usable once `ConfigDO.rebuild()` has
+ * saved it and a confirmation has seen it.
  *
  * A copy is also not read as it is once one of its routes reached its expiry after the copy was last
  * confirmed current (`lapsed`; a route's expiry is its provider workspace's signed snapshot's, 300 s
@@ -1072,6 +1093,8 @@ export class SnapshotCache {
   private refreshedAt = 0;
   /** When the copy's version was last confirmed current by a source (`confirmedAtOf`); 0: never. */
   private confirmedAt = 0;
+  /** Isolate-local timestamp when `confirmedAt` last advanced (guards against a source clock ahead of the isolate). */
+  private confirmedLocalAt = 0;
   private checkedAt = -Infinity;
   /** When the last check that asked for the ranking started (`rankAhead`); never before one. */
   private rankingCheckedAt = -Infinity;
@@ -1092,9 +1115,10 @@ export class SnapshotCache {
    * one ends the cooldown. A base that still serves inside a request's margin (`refreshRanking`'s `marginMs`) is not one.
    */
   private rankingGaveUpAsOf = 0;
-  /** The confirmation in flight (`confirm`), and when the last one started. */
+  /** The confirmation in flight (`confirm`), when the last one started, and its outcome for cooldown vs outage backoff. */
   private confirming: Promise<void> | null = null;
   private confirmStartedAt = -Infinity;
+  private confirmOutcome: "none" | "advanced" | "unchanged" | "failed" = "none";
   /** Numbers the checks, so a check given up does not clear the one after it. */
   private checks = 0;
   private checkingId = 0;
@@ -1343,7 +1367,7 @@ export class SnapshotCache {
         await null;
         const answer = await source.stored!(this.copy?.version ?? 0, run);
         if (answer === null || generation !== this.generation) return false;
-        this.take(answer, generation, timing);
+        this.take(answer, generation, timing, now);
         if (!this.ready(timing, now)) return false;
         if (this.pending(timing, now) === null) background(this.check(source, now, timing, run, undefined, true));
         return true;
@@ -1364,18 +1388,44 @@ export class SnapshotCache {
     return this.usable(timing, now) && !this.lapsed(now);
   }
 
+  /** Whether the cached copy was confirmed at or after `arrivedAt` on both source and isolate clocks. */
+  private confirmedFor(arrivedAt: number): boolean {
+    return this.copy !== null && this.confirmedAt >= arrivedAt && this.confirmedLocalAt >= arrivedAt;
+  }
+
   /**
-   * The copy, confirmed current at or after one CONFIG_VERSION_CHECK_MS before `arrivedAt` when a
-   * source can confirm it within `waitMs` (what the request's budget leaves; absent: `timing.waitMs`):
-   * what a request reads before it refuses a key the copy lacks. A copy confirmed that recently is returned as it is; otherwise the request joins the
-   * confirmation in flight or starts one (`background` keeps it running), which asks each source for a
-   * version confirmed since then and takes the first that is (`ReplicaSource`). At most one starts per
-   * interval: one that found no source to confirm the copy is not repeated within it, and the request
-   * reads the copy as it is.
+   * The `confirmedAfter` floor sent upstream on an unknown key: `arrivedAt`, or `this.confirmedAt + 1`
+   * when the source's clock was ahead of the isolate's (`confirmedAt >= arrivedAt` while
+   * `confirmedLocalAt < arrivedAt`) so `ConfigReplicaDO` does not short-circuit on a stale copy.
+   */
+  private confirmAfter(arrivedAt: number): number {
+    const floor = this.copy !== null && this.confirmedAt >= arrivedAt ? this.confirmedAt + 1 : arrivedAt;
+    return Math.max(0, floor);
+  }
+
+  /**
+   * Cooldown before starting a new confirmation: full `timing.checkMs` after a failed or stale-unconfirmed
+   * check (outage backoff), `CONFIRM_COOLDOWN_MS` (capped by `timing.checkMs`) after an unchanged
+   * confirmation (bounds random-key floods to <= 4 checks/s per isolate), and 0 after a real version
+   * advance (only authenticated control-plane writes advance snapshot versions).
+   */
+  private confirmCooldownMs(timing: SnapshotTiming): number {
+    if (this.confirmOutcome === "failed") return timing.checkMs;
+    if (this.confirmOutcome === "unchanged") return Math.min(timing.checkMs, CONFIRM_COOLDOWN_MS);
+    return 0;
+  }
+
+  /**
+   * The copy, confirmed current at or after `arrivedAt` when a source can confirm it within `waitMs`
+   * (what the request's budget leaves; absent: `timing.waitMs`): what a request reads before it refuses
+   * a key the copy lacks. A copy already confirmed at or after `arrivedAt` is returned as it is;
+   * otherwise the request joins the confirmation in flight or starts one (`background` keeps it
+   * running), asking each source for a version confirmed since `confirmAfter(arrivedAt)`. Starting a
+   * new confirmation is rate-bounded by `confirmCooldownMs` so unauthenticated random-key floods are
+   * coalesced in flight and capped once settled.
    */
   async confirm(source: SnapshotSource, timing: SnapshotTiming, arrivedAt: number, background: (p: Promise<unknown>) => void, run?: Runner, waitMs: number = timing.waitMs): Promise<SnapshotRead> {
-    const after = arrivedAt - timing.checkMs;
-    if (this.copy !== null && this.confirmedAt >= after) return this.result(timing, arrivedAt);
+    if (this.confirmedFor(arrivedAt)) return this.result(timing, arrivedAt);
     const isAborted = (): boolean => timing.signal?.aborted === true;
     if (isAborted()) return this.result(timing, arrivedAt);
     if (this.confirming !== null && arrivedAt - this.confirmStartedAt >= (timing.checkMaxMs ?? timing.waitMs)) {
@@ -1384,7 +1434,11 @@ export class SnapshotCache {
     let confirmation = this.confirming;
     const joinedExisting = confirmation !== null;
     if (confirmation === null) {
-      if (arrivedAt - this.confirmStartedAt < timing.checkMs) return this.result(timing, arrivedAt);
+      const cooldownMs = this.confirmCooldownMs(timing);
+      if (cooldownMs > 0 && arrivedAt >= this.confirmStartedAt && arrivedAt - this.confirmStartedAt < cooldownMs) {
+        return this.result(timing, arrivedAt);
+      }
+      const after = this.confirmAfter(arrivedAt);
       confirmation = this.check(source, arrivedAt, timing, run, after, false, background);
       background(confirmation);
     }
@@ -1393,25 +1447,36 @@ export class SnapshotCache {
       dropped = true;
       if (this.confirming === confirmation) this.confirming = null;
     });
-    await waitAtMost(safeConfirmation, Math.max(0, waitMs), timing.timers, timing.signal);
-    // Normal `check()` catches all errors; a rejection means workerd dropped the prior caller's
-    // IoContext before settlement. Retry once immediately in this caller's live IoContext (or join
-    // a sibling's replacement), bypassing `confirmStartedAt < checkMs` since the prior check died.
-    if (joinedExisting && dropped && !isAborted() && !(this.copy !== null && this.confirmedAt >= after)) {
-      let retry = this.confirming;
-      if (retry === null || retry === confirmation) {
-        if (this.confirming === confirmation) this.confirming = null;
-        retry = this.check(source, arrivedAt, timing, run, after, false, background);
-        background(retry);
+    const deadline = sleep(Math.max(0, waitMs), timing.timers, timing.signal);
+    try {
+      await Promise.race([safeConfirmation, deadline.done]);
+      // Retry once within the same wait budget when either:
+      // - workerd dropped the prior caller's IoContext before settlement (`dropped`), bypassing cooldown; or
+      // - the joined in-flight confirmation advanced the snapshot version (`confirmOutcome === "advanced"`)
+      //   for an earlier arrival, so a second freshly created key arriving mid-flight is not falsely 401'd.
+      if (
+        joinedExisting &&
+        !deadline.fired() &&
+        !isAborted() &&
+        !this.confirmedFor(arrivedAt) &&
+        (dropped || this.confirmOutcome === "advanced")
+      ) {
+        const retryAfter = this.confirmAfter(arrivedAt);
+        let retry = this.confirming;
+        if (retry === null || retry === confirmation) {
+          if (this.confirming === confirmation) this.confirming = null;
+          retry = this.check(source, arrivedAt, timing, run, retryAfter, false, background);
+          background(retry);
+        }
+        await Promise.race([
+          retry.catch(() => {
+            if (this.confirming === retry) this.confirming = null;
+          }),
+          deadline.done,
+        ]);
       }
-      await waitAtMost(
-        retry.catch(() => {
-          if (this.confirming === retry) this.confirming = null;
-        }),
-        Math.max(0, waitMs),
-        timing.timers,
-        timing.signal,
-      );
+    } finally {
+      deadline.cancel();
     }
     return this.result(timing, arrivedAt);
   }
@@ -1607,13 +1672,19 @@ export class SnapshotCache {
       try {
         // Asked after this function returned, so the bookkeeping below always follows it.
         await null;
-        const answer = await source.current(this.copy?.version ?? 0, via, confirmedAfter, judge, asked);
+        const prevVersion = this.copy?.version ?? 0;
+        const answer = await source.current(prevVersion, via, confirmedAfter, judge, asked);
         feedKept = answer.rankingFailingSince !== undefined;
         if (generation === this.generation) {
           this.keepsFeed = feedKept;
           this.feedFailing = answer.rankingFailingSince !== undefined && answer.rankingFailingSince !== null;
         }
-        const took = this.take(answer, generation, timing);
+        const took = this.take(answer, generation, timing, now);
+        if (confirming && generation === this.generation && this.confirmingId === id) {
+          const advanced = (this.copy?.version ?? 0) > prevVersion;
+          const staleUnconfirmed = answer.version === 0 || confirmedAtOf(answer) < confirmedAfter! - timing.checkMs;
+          this.confirmOutcome = advanced ? "advanced" : staleUnconfirmed ? "failed" : "unchanged";
+        }
         // A base the requests can use again, newer than the one the last wait gave up on, ends the requests' cooldown at once
         // (`waitsForRanking`). The same copy again (a slow check that settles after the wait, inside the margin) does not.
         if (generation === this.generation && this.fed(gatewayNow()) && (this.copy?.ranking !== this.base || this.base.heldAsOf() > this.rankingGaveUpAsOf)) this.rankingGaveUpAt = -Infinity;
@@ -1625,7 +1696,10 @@ export class SnapshotCache {
           this.pointOf(answer.ranking, asked, answer.source ?? "", at);
         }
       } catch (error) {
-        if (generation === this.generation) this.log({ level: "warn", event: confirming ? "snapshot_confirm_failed" : "snapshot_check_failed", version: this.copy?.version ?? 0, message: error instanceof Error ? error.message : String(error) });
+        if (generation === this.generation) {
+          if (confirming && this.confirmingId === id) this.confirmOutcome = "failed";
+          this.log({ level: "warn", event: confirming ? "snapshot_confirm_failed" : "snapshot_check_failed", version: this.copy?.version ?? 0, message: error instanceof Error ? error.message : String(error) });
+        }
       } finally {
         // A check given up meanwhile leaves the newer one in place, and says nothing for it; one from
         // before a `reset` touches nothing (the reset already let it go).
@@ -1654,7 +1728,7 @@ export class SnapshotCache {
    * replica behind the one read before must not move the copy back, nor confirm it), and neither does
    * an answer to a check started before a `reset` (`generation`): it would put the forgotten copy back.
    */
-  private take(answer: SnapshotAnswer, generation: number, timing: SnapshotTiming): boolean {
+  private take(answer: SnapshotAnswer, generation: number, timing: SnapshotTiming, localAt: number): boolean {
     if (generation !== this.generation) return false;
     if (answer.snapshot !== null) assertSnapshotPreferencesLoaded(answer.snapshot);
     const confirmed = confirmedAtOf(answer);
@@ -1663,10 +1737,14 @@ export class SnapshotCache {
       this.copy = answer.snapshot.ranking === null ? { ...answer.snapshot, ranking: this.base } : answer.snapshot;
       this.expiries = [...new Set(answer.snapshot.routes.map((r) => r.expiresAt))].sort((a, b) => a - b);
       this.confirmedAt = confirmed;
+      this.confirmedLocalAt = localAt;
       this.refreshedAt = Math.max(this.refreshedAt, answer.refreshedAt);
     } else if (this.copy !== null && answer.version === this.copy.version) {
       this.refreshedAt = Math.max(this.refreshedAt, answer.refreshedAt);
-      this.confirmedAt = Math.max(this.confirmedAt, confirmed);
+      if (confirmed > this.confirmedAt) {
+        this.confirmedAt = confirmed;
+        this.confirmedLocalAt = Math.max(this.confirmedLocalAt, localAt);
+      }
     }
     // The ranking feed's changes go to the base whatever the snapshot's version says (the base outlives versions), after
     // the snapshot: an answer the base cannot read leaves ranking unmeasured, never the snapshot behind (`apply` never throws).
@@ -1707,6 +1785,7 @@ export class SnapshotCache {
     this.expiries = [];
     this.refreshedAt = 0;
     this.confirmedAt = 0;
+    this.confirmedLocalAt = 0;
     this.checkedAt = -Infinity;
     this.rankingCheckedAt = -Infinity;
     this.checking = null;
@@ -1717,6 +1796,7 @@ export class SnapshotCache {
     this.rankingGaveUpAsOf = 0;
     this.confirming = null;
     this.confirmStartedAt = -Infinity;
+    this.confirmOutcome = "none";
     this.storing = null;
     this.storedAt = -Infinity;
     this.said = "nothing";
@@ -1738,6 +1818,14 @@ const RANKED_RETRY_MS = 150;
  * only the load balancer's probes reach the entry.
  */
 export const RANKING_AHEAD_MS = 20_000;
+
+/**
+ * Minimum spacing between unknown-key confirmations (`SnapshotCache.confirm`) after a confirmation
+ * found no newer snapshot version. Bounds upstream confirmation load under unauthenticated random-key
+ * floods (at most 4 checks/s per isolate) while allowing freshly created keys to confirm immediately
+ * after normal periodic checks or once this cooldown passes.
+ */
+export const CONFIRM_COOLDOWN_MS = 250;
 
 /** The most a request waits for a ranking base before it ranks (`refreshRanking`, inference/intake.ts `refreshedRanking`). */
 export const RANKING_WAIT_MS = 500;
@@ -1801,16 +1889,6 @@ function sleep(ms: number, timers?: CheckTimers, signal?: AbortSignal): { readon
       }
     },
   };
-}
-
-/** Waits for `p`, at most `ms` (on a timer of the caller's own request: `timers`, the platform's when absent), or until `signal` aborts. */
-async function waitAtMost(p: Promise<void>, ms: number, timers?: CheckTimers, signal?: AbortSignal): Promise<void> {
-  const wait = sleep(ms, timers, signal);
-  try {
-    await Promise.race([p, wait.done]);
-  } finally {
-    wait.cancel();
-  }
 }
 
 /** The isolate's cache. */

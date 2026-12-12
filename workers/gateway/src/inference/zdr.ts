@@ -3,6 +3,7 @@
  * request continues from, its expansion into the body a relay is sent, the fallbacks of an encrypted-content refusal, and
  * the continuation a lane answer pins and binds.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { CONTINUATION_ERRORS, CONTINUATION_STATE_TTL_MS, MAX_REPLY_ITEM_REFERENCES, StreamBinding, continuationReferences, hashedReference, storesContinuation, type BindReference, type PinResult, type SealedContinuationHit } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
 import type { BilledInput } from "@gray/holds";
@@ -86,8 +87,7 @@ async function bindContinuationWithRetry(
   }
 
   if (result.failed > 0) {
-    console.warn(
-      JSON.stringify({
+    emitStructuredLog({
         level: "warn",
         event: "lane_continuation_unbound",
         request_id: run.requestId,
@@ -97,8 +97,7 @@ async function bindContinuationWithRetry(
         reason: result.reason ?? "unknown",
         timeout_ms: lastTimeoutMs,
         elapsed_ms: Math.max(0, clock() - startedAt),
-      }),
-    );
+      }, { stream: "warn" });
   }
 }
 
@@ -455,25 +454,31 @@ export async function laneBindState(
   }
 
   const affinityId = run.zdr.laneZdrAffinityId ?? run.client.sessionId ?? newContinuationAffinityId();
+  const bindState = attempt.zdrBindState;
   const requestBody = run.zdr.laneZdrRequestBody;
-  const effectiveInputs = attempt.zdrExpansion?.effectiveInputItems ?? (requestBody === null ? [] : normalizeResponsesInput(requestBody));
+  const effectiveInputs =
+    bindState?.effectiveInputItems ??
+    attempt.zdrExpansion?.effectiveInputItems ??
+    (requestBody === null ? [] : normalizeResponsesInput(requestBody));
   const effectiveInstructions =
-    attempt.zdrExpansion?.effectiveInstructions ??
-    (requestBody !== null && isObject(requestBody) && typeof get(requestBody, "instructions") === "string"
-      ? (get(requestBody, "instructions") as string)
-      : undefined);
+    bindState !== undefined
+      ? bindState.effectiveInstructions
+      : (attempt.zdrExpansion?.effectiveInstructions ??
+        (requestBody !== null && isObject(requestBody) && typeof get(requestBody, "instructions") === "string"
+          ? (get(requestBody, "instructions") as string)
+          : undefined));
   const key = lane.state.continuationKey;
   const now = run.deps.clock();
   // Hard fixed 2-hour cap from chain creation: follow-up turns inherit the earliest prior deadline
   // and never slide the retention window forward.
-  const inheritedExpiresAtMs = attempt.zdrExpansion?.inheritedExpiresAtMs ?? null;
+  const inheritedExpiresAtMs = bindState?.inheritedExpiresAtMs ?? attempt.zdrExpansion?.inheritedExpiresAtMs ?? null;
   const hardExpiresAtMs = inheritedExpiresAtMs === null ? now + CONTINUATION_STATE_TTL_MS : Math.min(inheritedExpiresAtMs, now + CONTINUATION_STATE_TTL_MS);
   const remainingStateTtlMs = Math.min(CONTINUATION_STATE_TTL_MS, Math.floor(hardExpiresAtMs - now));
   const canSeal = !captured.overflow && remainingStateTtlMs > 0;
 
   if (captured.id !== null) {
     let sealed: string | null = null;
-    if (canSeal) {
+    if (canSeal && bindState?.overflow !== true) {
       const refHash = (await hashedReference(workspace, { kind: "response", reference: captured.id })).reference;
       const payload: SealedResponseState = {
         v: SEALED_PAYLOAD_VERSION,

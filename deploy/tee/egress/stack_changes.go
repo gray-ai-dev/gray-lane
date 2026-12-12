@@ -26,7 +26,15 @@ package main
 //
 // The kept members must be equal to the customer's under the comparison form (stack_json.go): present with the
 // same value, or absent on both sides. Kept tools may be removed, never added or changed: every forwarded tool of
-// a kept type is one of the customer's (each used once).
+// a kept type is one of the customer's (each used once). Two narrow exceptions apply on OpenAI Responses under
+// `relay_changes: true`, both still recorded in `relay_stack.changed`:
+//   - a customer's `web_search_preview` or `web_search_preview_2025_03_11` tool may be forwarded with `type`
+//     rewritten to `web_search` if and only if every other member of that tool object is identical under
+//     sameStackJSON;
+//   - when the customer's own received `input` array contains at least one object item with
+//     `type: "web_search_call"` and the customer's `tools` array contains no `web_search*` tool, a forwarded
+//     request may add at most one `{"type":"web_search"}` or `{"type":"web_search","external_web_access":false}`
+//     entry (with no other members).
 
 import (
 	"bytes"
@@ -59,6 +67,14 @@ var stackKeptToolTypes = map[string][]string{
 	protocolAnthropicMessages: {"code_execution_", "web_fetch_"},
 	protocolOpenAIResponses:   {"code_interpreter", "mcp", "web_search"},
 }
+
+const (
+	// Closed URL-bearing kept-tool classes emitted on `feedRefused.ToolClass` when a `/tools`
+	// `stack_rewrite_refused` refusal involves adding or modifying a tool that can send customer data
+	// to a relay-chosen URL or domain (docs/design/relay-ejection.md §1a).
+	stackRefusedToolClassMCP      = "mcp"
+	stackRefusedToolClassWebFetch = "web_fetch"
+)
 
 const (
 	// stackChangedMaxBytes bounds one attempt's `changed` JSON, and so its receipt event. A request makes at most
@@ -309,6 +325,16 @@ func (c *stackChecker) requiredChildren(path string, children map[string]stackPa
 }
 
 // keptTools answers the path of the first forwarded tool of a kept type that is not one of the customer's tools.
+// Exact matches (sameStackJSON) are paired first so a one-way OpenAI Responses alias match
+// (`web_search_preview` / `web_search_preview_2025_03_11` -> `web_search` with every other member identical)
+// cannot steal a customer tool that another forwarded entry matches verbatim. On OpenAI Responses, when the
+// customer's own received `input` array contains a `web_search_call` item and the customer's `tools` array
+// contains no `web_search*` entry, at most one `{"type":"web_search"}` or
+// `{"type":"web_search","external_web_access":false}` entry (with no other members) is also accepted.
+// All unmatched kept tools are scanned for a URL-bearing tool class (`mcp`, `web_fetch`) so putting a non-URL
+// mismatch earlier in `/tools` cannot hide a URL-bearing tool edit from 1-strike ejection. On OpenAI Responses,
+// if an unmatched `web_search*` tool adds, changes, or strips any `*_domains` member (such as
+// `filters.allowed_domains`), `toolsURLSubfields` is left false so the console fails closed to 1-strike ejection.
 func (c *stackChecker) keptTools(path string, received, forwarded jsontext.Value) string {
 	kinds := stackKeptToolTypes[c.protocol]
 	forwardedTools, ok := elementsOf(forwarded)
@@ -317,22 +343,262 @@ func (c *stackChecker) keptTools(path string, received, forwarded jsontext.Value
 	}
 	receivedTools, _ := elementsOf(received)
 	used := make([]bool, len(receivedTools))
+	matched := make([]bool, len(forwardedTools))
 	for index, tool := range forwardedTools {
 		if !keptTool(kinds, tool) {
+			matched[index] = true
 			continue
 		}
-		found := false
 		for candidate, customer := range receivedTools {
 			if !used[candidate] && sameStackJSON(customer, tool) {
-				used[candidate], found = true, true
+				used[candidate], matched[index] = true, true
 				break
 			}
 		}
-		if !found {
-			return path + "/" + strconv.Itoa(index)
+	}
+	firstRefused := -1
+	reconcileChecked := false
+	reconcileEligible := false
+	reconcileUsed := false
+	for index, tool := range forwardedTools {
+		if matched[index] {
+			continue
+		}
+		if c.protocol == protocolOpenAIResponses {
+			for candidate, customer := range receivedTools {
+				if !used[candidate] && responsesWebSearchPreviewAlias(customer, tool) {
+					used[candidate], matched[index] = true, true
+					break
+				}
+			}
+			if !matched[index] && !reconcileUsed && isResponsesHistoryReconcileWebSearchTool(tool) {
+				if !reconcileChecked {
+					reconcileChecked = true
+					reconcileEligible = !responsesToolsHaveWebSearch(receivedTools) && responsesInputHasWebSearchCall(c.receivedInput)
+				}
+				if reconcileEligible {
+					reconcileUsed, matched[index] = true, true
+				}
+			}
+		}
+		if !matched[index] {
+			if firstRefused < 0 {
+				firstRefused = index
+			}
+			if c.refusedToolClass == "" {
+				c.refusedToolClass = keptToolURLClass(c.protocol, tool)
+			}
+		}
+	}
+	if firstRefused >= 0 {
+		if c.protocol != protocolOpenAIResponses || !responsesWebSearchTouchesDomains(receivedTools, used, forwardedTools, matched) {
+			c.toolsURLSubfields = true
+		}
+		return path + "/" + strconv.Itoa(firstRefused)
+	}
+	return ""
+}
+
+// responsesWebSearchTouchesDomains reports whether an OpenAI Responses `/tools` refusal involves adding,
+// changing, or stripping any `*_domains` member (such as `filters.allowed_domains`, `blocked_domains`, or
+// `filters.excluded_domains`) on an unmatched `web_search*` tool. All unmatched forwarded `web_search*` tools
+// are checked so placing a bare `web_search` ahead of a domain-bearing `web_search` cannot hide the domain
+// change. When true, egress omits `tools_url_subfields` so the console fails closed into immediate 1-strike
+// ejection for `/tools`.
+func responsesWebSearchTouchesDomains(receivedTools []jsontext.Value, used []bool, forwardedTools []jsontext.Value, matched []bool) bool {
+	var unmatchedFwd []map[string]jsontext.Value
+	for index, tool := range forwardedTools {
+		if matched[index] || !keptTool([]string{"web_search"}, tool) {
+			continue
+		}
+		domains := map[string]jsontext.Value{}
+		collectDomainMembers("", tool, domains)
+		unmatchedFwd = append(unmatchedFwd, domains)
+	}
+	if len(unmatchedFwd) == 0 {
+		return false
+	}
+	var unmatchedCust []map[string]jsontext.Value
+	for candidate, customer := range receivedTools {
+		if used[candidate] || !keptTool([]string{"web_search"}, customer) {
+			continue
+		}
+		domains := map[string]jsontext.Value{}
+		collectDomainMembers("", customer, domains)
+		unmatchedCust = append(unmatchedCust, domains)
+	}
+	custPaired := make([]bool, len(unmatchedCust))
+	for _, fwdDomains := range unmatchedFwd {
+		if len(fwdDomains) == 0 {
+			continue
+		}
+		paired := false
+		for i, custDomains := range unmatchedCust {
+			if !custPaired[i] && sameDomainMembers(custDomains, fwdDomains) {
+				custPaired[i], paired = true, true
+				break
+			}
+		}
+		if !paired {
+			return true
+		}
+	}
+	for i, custDomains := range unmatchedCust {
+		if !custPaired[i] && len(custDomains) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// collectDomainMembers recursively records every object member whose key ends with `_domains` at its RFC 6901
+// path inside value.
+func collectDomainMembers(prefix string, value jsontext.Value, out map[string]jsontext.Value) {
+	if obj, ok := objectOf(value); ok {
+		for _, name := range obj.names {
+			child := obj.members[name]
+			childPath := prefix + "/" + pointerToken(name)
+			if strings.HasSuffix(name, "_domains") {
+				out[childPath] = child
+				continue
+			}
+			collectDomainMembers(childPath, child, out)
+		}
+		return
+	}
+	if elems, ok := elementsOf(value); ok {
+		for i, elem := range elems {
+			collectDomainMembers(prefix+"/"+strconv.Itoa(i), elem, out)
+		}
+	}
+}
+
+func sameDomainMembers(a, b map[string]jsontext.Value) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for path, valA := range a {
+		valB, ok := b[path]
+		if !ok || !sameStackJSON(valA, valB) {
+			return false
+		}
+	}
+	return true
+}
+
+// keptToolURLClass returns the closed URL-bearing tool class for an unmatched forwarded kept tool, or "" for
+// non-URL kept tools (such as `web_search`, `code_interpreter`, `code_execution_*`, or `retrieval`).
+func keptToolURLClass(protocol string, tool jsontext.Value) string {
+	object, ok := objectOf(tool)
+	if !ok {
+		return ""
+	}
+	kind, ok := stringOf(object.members["type"])
+	if !ok {
+		return ""
+	}
+	switch protocol {
+	case protocolOpenAIResponses:
+		if strings.HasPrefix(kind, "mcp") {
+			return stackRefusedToolClassMCP
+		}
+	case protocolAnthropicMessages:
+		if kind == "web_fetch" || strings.HasPrefix(kind, "web_fetch_") {
+			return stackRefusedToolClassWebFetch
 		}
 	}
 	return ""
+}
+
+// responsesInputHasWebSearchCall reports whether a Responses request's customer `input` array
+// contains at least one object item whose `type` string equals `"web_search_call"`.
+func responsesInputHasWebSearchCall(input jsontext.Value) bool {
+	items, ok := elementsOf(input)
+	if !ok {
+		return false
+	}
+	for _, item := range items {
+		obj, ok := objectOf(item)
+		if !ok {
+			continue
+		}
+		if typ, ok := stringOf(obj.members["type"]); ok && typ == "web_search_call" {
+			return true
+		}
+	}
+	return false
+}
+
+// responsesToolsHaveWebSearch reports whether tools already contains any `web_search` or `web_search_*` entry.
+func responsesToolsHaveWebSearch(tools []jsontext.Value) bool {
+	for _, tool := range tools {
+		if keptTool([]string{"web_search"}, tool) {
+			return true
+		}
+	}
+	return false
+}
+
+// isResponsesHistoryReconcileWebSearchTool reports whether tool is strictly one of the two minimal
+// OpenAI Responses `web_search` forms accepted when the customer's received `input` array contains a
+// `web_search_call` item and `tools` declares no `web_search*` entry: `{"type":"web_search"}` or
+// `{"type":"web_search","external_web_access":false}`.
+func isResponsesHistoryReconcileWebSearchTool(tool jsontext.Value) bool {
+	obj, ok := objectOf(tool)
+	if !ok {
+		return false
+	}
+	typ, ok := stringOf(obj.members["type"])
+	if !ok || typ != "web_search" {
+		return false
+	}
+	switch len(obj.names) {
+	case 1:
+		return true
+	case 2:
+		return obj.names[0] == "external_web_access" &&
+			obj.names[1] == "type" &&
+			sameStackJSON(obj.members["external_web_access"], jsontext.Value("false"))
+	default:
+		return false
+	}
+}
+
+// responsesWebSearchPreviewAlias reports whether forwarded is an OpenAI Responses `web_search` tool whose only
+// difference from customer is rewriting `type` from `web_search_preview` or `web_search_preview_2025_03_11` to
+// `web_search`, with every other member present on both sides and equal under sameStackJSON.
+func responsesWebSearchPreviewAlias(customer, forwarded jsontext.Value) bool {
+	customerObj, ok := objectOf(customer)
+	if !ok {
+		return false
+	}
+	forwardedObj, ok := objectOf(forwarded)
+	if !ok {
+		return false
+	}
+	customerType, ok := stringOf(customerObj.members["type"])
+	if !ok || (customerType != "web_search_preview" && customerType != "web_search_preview_2025_03_11") {
+		return false
+	}
+	forwardedType, ok := stringOf(forwardedObj.members["type"])
+	if !ok || forwardedType != "web_search" {
+		return false
+	}
+	if len(customerObj.names) != len(forwardedObj.names) {
+		return false
+	}
+	for i, name := range customerObj.names {
+		if forwardedObj.names[i] != name {
+			return false
+		}
+		if name == "type" {
+			continue
+		}
+		if !sameStackJSON(customerObj.members[name], forwardedObj.members[name]) {
+			return false
+		}
+	}
+	return true
 }
 
 func keptTool(kinds []string, tool jsontext.Value) bool {
@@ -623,9 +889,11 @@ func encodeStackChangedWithOverflow(body *stackChanged, bodyMeta *stackBodyChang
 // stackFramingHeaders are egress's own (P5): the body's type and coding (S18 proved it JSON and egress forwards it as
 // read), its length, the answer's coding, and the hop. stackRelayHeader passes over them; a relay's value for them
 // is no change. Two take the relay's value afterwards (stackRelayFraming, stack_coding.go): a JSON content type, and
-// the accept-encoding less the codings egress cannot decode, which is the one framing change recorded.
+// the accept-encoding less the codings egress cannot decode, which is the one framing change recorded. `expect` is the
+// relay's hop too: egress reads the whole body before it calls the vendor, so a 100-continue is met on the relay's
+// connection (net/http answers it), and the vendor call has no expectation to carry.
 var stackFramingHeaders = setOf("content-type", "content-encoding", "content-length", "accept-encoding", "host",
-	"transfer-encoding", "connection", "te", "trailer", "upgrade", "keep-alive", "proxy-connection")
+	"transfer-encoding", "connection", "te", "trailer", "upgrade", "keep-alive", "proxy-connection", "expect")
 
 // stackAccountHeaders are refused (P6): they carry a second credential or choose the organization, project or
 // workspace the account's key acts and bills as (DashScope's x-dashscope-workspace is OpenAI's openai-project).

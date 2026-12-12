@@ -1,9 +1,10 @@
 import { checkOfficialUpstream } from "@gray/lane";
 import { PROTOCOLS, type Protocol, geminiMethodPath } from "@gray/protocol";
 import { z } from "zod";
-import { capabilitiesFromClaims, UnsupportedClaim } from "./capabilities.ts";
+import { capabilitiesFromClaims, isGeneration, UnsupportedClaim } from "./capabilities.ts";
 import { streamsMedia } from "./streaming.ts";
 import { rustTrim, utf8Length } from "./text.ts";
+import { MAPPINGS_RULE, MAX_ENDPOINT_MAPPINGS } from "./endpoint-limits.ts";
 
 /**
  * A provider endpoint's configuration and the rules registration applies to it, ported from
@@ -121,11 +122,31 @@ export interface ModelMapping {
    * only when true, as serde writes it, so a mapping that declares nothing keeps the bytes and fingerprint it had.
    */
   readonly streaming?: boolean;
+  /**
+   * The most output tokens Gray writes into a request to the route when its client states no limit, 1..u32
+   * (MAX_MAPPING_OUTPUT_TOKENS) on a text generation API: an upstream that refuses larger caps declares its own here.
+   * A request served by several routes is sent the smallest cap any of them declares; a client's own limit is never
+   * changed. Written only when set, as serde writes it, so a mapping without it keeps the bytes and fingerprint it had.
+   */
+  readonly max_output_tokens?: number;
 }
+
+/**
+ * The largest `ModelMapping.max_output_tokens`: u32, the bound of `gray-lane-rewrites-v1`'s integer rule on an output
+ * cap (`deploy/tee/egress/gray-lane-rewrites-v1.json`).
+ */
+export const MAX_MAPPING_OUTPUT_TOKENS = 4_294_967_295;
+/** Why registration refuses a mapping's `max_output_tokens`. */
+export const MAPPING_MAX_OUTPUT_RULE = `A mapping's max_output_tokens is a whole number of tokens from 1 to ${MAX_MAPPING_OUTPUT_TOKENS}, on Chat Completions, Responses, Anthropic Messages or Gemini only.`;
 
 /** Whether `m` declares that its model streams on its API (`ModelMapping::streaming`). */
 export function mappingStreams(m: Pick<ModelMapping, "streaming">): boolean {
   return m.streaming === true;
+}
+
+/** Whether `cap` is a `ModelMapping.max_output_tokens` registration takes on `protocol` (MAPPING_MAX_OUTPUT_RULE). */
+export function validMappingOutputCap(protocol: Protocol, cap: number): boolean {
+  return isGeneration(protocol) && Number.isSafeInteger(cap) && cap >= 1 && cap <= MAX_MAPPING_OUTPUT_TOKENS;
 }
 
 /** Why registration refuses a mapping that declares streaming on an API without a streamed form (lib.rs `MAPPING_STREAMING_RULE`). */
@@ -153,9 +174,8 @@ export const MAX_OUTPUT_OVERHEAD_TOKENS = 65_536;
 export const MODEL_ID_RULE = "A model ID starts with a letter or digit and uses only letters, digits and . _ : @ + / -, at most 256 characters.";
 export const PROMPT_OVERHEAD_RULE = "The hidden prompt allowance is a whole number of tokens from 4096 to 65536.";
 export const OUTPUT_OVERHEAD_RULE = "The output allowance is a whole number of tokens from 1 to 65536.";
-/** The most mappings one endpoint may hold: a check run covers at most this many (console verification `MAX_MAPPINGS`). */
-export const MAX_ENDPOINT_MAPPINGS = 32;
-export const MAPPINGS_RULE = `An endpoint holds at most ${MAX_ENDPOINT_MAPPINGS} model mappings. Register the other models on another endpoint with the same base URL and credential.`;
+// The mapping limit, from a file that imports nothing (the console pages read it too).
+export { MAPPINGS_RULE, MAX_ENDPOINT_MAPPINGS };
 export const NATIVE_PATH_TEMPLATE =
   'A native request path cannot contain "{" or "}": Gray sends the path exactly as written and fills in no placeholder. Write the upstream model ID into the path, for example /v1beta/models/gemini-2.5-flash:generateContent for a Gemini mapping.';
 /** Why registration refuses a Gemini mapping's native path that names no model and generation method (lib.rs `GEMINI_PATH_RULE`). */
@@ -185,6 +205,8 @@ export const modelMappingSchema = z.object({
   protocol: z.enum(PROTOCOLS as [Protocol, ...Protocol[]]),
   native_path: z.string(),
   streaming: z.boolean().optional(),
+  // `Option<u32>`: registration holds it to 1..u32 on a text generation API (`validateEndpoint`).
+  max_output_tokens: u64.optional(),
 });
 
 /**
@@ -241,6 +263,7 @@ export function decodeEndpointConfig(value: unknown): EndpointConfig {
 export function modelMappingValue(m: ModelMapping): Record<string, unknown> {
   const out: Record<string, unknown> = { requested_model: m.requested_model, upstream_model: m.upstream_model, protocol: m.protocol, native_path: m.native_path };
   if (mappingStreams(m)) out.streaming = true;
+  if (m.max_output_tokens !== undefined) out.max_output_tokens = m.max_output_tokens;
   return out;
 }
 
@@ -436,6 +459,7 @@ export function validateEndpoint(c: EndpointConfig, credential?: string | null):
   if (c.mappings.some((m) => m.protocol === "gemini" && geminiMethodPath(m.native_path, "generateContent") === undefined)) throw new InvalidConfig(GEMINI_PATH_RULE);
   if (c.mappings.some((m) => !validModelId(m.requested_model))) throw new InvalidConfig(MODEL_ID_RULE);
   if (c.mappings.some((m) => mappingStreams(m) && !streamsMedia(m.protocol))) throw new InvalidConfig(MAPPING_STREAMING_RULE);
+  if (c.mappings.some((m) => m.max_output_tokens !== undefined && !validMappingOutputCap(m.protocol, m.max_output_tokens))) throw new InvalidConfig(MAPPING_MAX_OUTPUT_RULE);
   if (c.prompt_overhead_tokens !== null && !(c.prompt_overhead_tokens >= RESERVED_PROMPT_OVERHEAD_TOKENS && c.prompt_overhead_tokens <= MAX_PROMPT_OVERHEAD_TOKENS)) {
     throw new InvalidConfig(PROMPT_OVERHEAD_RULE);
   }

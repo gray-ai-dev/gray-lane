@@ -3,8 +3,9 @@
  * answer names its cap, model and dropped members in, the log lines of an answer Gray's own bound cut, the end of a
  * stream, and Gray's own failure, which abandons the attempt and releases the hold.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf } from "@gray/errors";
-import { ClientStream, errorFrame } from "../client.ts";
+import type { ClientStream } from "../client.ts";
 import { lanePolicyRefused, laneSafeLog } from "../lane/hooks.ts";
 import { failureNames } from "../lane/run-common.ts";
 import type { Route } from "../routes.ts";
@@ -17,9 +18,12 @@ const encoder = new TextEncoder();
 /** What stream.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface StreamRun extends HoldRun, RecordRun {}
 
-/** The client protocol's error event (a translated stream's from its stage, which numbers it). */
+/**
+ * The client protocol's error event: a translated stream's from its stage, which numbers it; a forwarded one's numbered
+ * after the events its relay decoded (`RelayedSequence`), 0 before any.
+ */
 export function errorFrameOf(run: StreamRun, stage: { errorFrame(code: string): Uint8Array } | null, code: string): Uint8Array {
-  return stage !== null ? stage.errorFrame(code) : errorFrame(run.protocol, code, 0n);
+  return stage !== null ? stage.errorFrame(code) : run.answer.relayedSequence.errorFrame(run.protocol, code);
 }
 
 /**
@@ -77,13 +81,10 @@ export function cleanupInflight(run: StreamRun, reason: string): void {
  * back as Gray's fault, and the hold released. Nothing is charged.
  */
 export function abandon(run: StreamRun, error: unknown, event: string): void {
-  console.error(
-    JSON.stringify(
+  emitStructuredLog(
       run.lane === null
         ? { level: "error", event, request_id: run.requestId, stage: run.admitting.admission, message: error instanceof Error ? error.message : String(error) }
-        : laneSafeLog({ level: "error", event, request_id: run.requestId, stage: run.admitting.admission, ...failureNames(error) }),
-    ),
-  );
+        : laneSafeLog({ level: "error", event, request_id: run.requestId, stage: run.admitting.admission, ...failureNames(error) }), { stream: "error" });
   cleanupInflight(run, "internal_error");
 }
 
@@ -101,14 +102,14 @@ export function answerLimitCut(run: StreamRun, route: Route, code: string, limit
   // `bodyPastOutputLimit`). A real answer of the cap that passes it means the bound is too small for that API's
   // answers (docs/limits.md section 6): a warning with what it read, so a bound to raise is seen.
   const line = { level: "warn", event: "answer_limit_cut", request_id: run.requestId, code, limit_bytes: limitBytes, bytes_received: received, endpoint: route.record.endpointId };
-  console.warn(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+  emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "warn" });
 }
 
 export function heldLimitAlert(run: StreamRun, route: Route): void {
   // The entry's line has no key and no workspace (laneSafeLog; deploy/tee/IMPLEMENTATION_NOTES.md §9, "public_logs"):
   // the request id finds them in the request's record.
   const line = { level: "alert", event: "answer_held_limit", request_id: run.requestId, workspace: run.caller.key?.workspaceId ?? null, key: run.caller.key?.keyId ?? null, held_bytes: run.answer.heldBytes, limit_bytes: run.deps.cfg.answerHeldMaxBytes, endpoint: route.record.endpointId };
-  console.error(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+  emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "error" });
 }
 
 /**

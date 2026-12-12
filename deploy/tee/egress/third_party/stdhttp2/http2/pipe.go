@@ -70,7 +70,7 @@ func (p *pipe) Read(d []byte) (n int, err error) {
 				p.readFn()     // e.g. copy trailers
 				p.readFn = nil // not sticky like p.err
 			}
-			p.b = nil
+			p.releaseBufferLocked() // Gray: return any remaining chunks and StreamBudget
 			return 0, p.err
 		}
 		p.c.Wait()
@@ -137,11 +137,35 @@ func (p *pipe) closeWithError(dst *error, err error, fn func()) {
 	if dst == &p.breakErr {
 		if p.b != nil {
 			p.unread += p.b.Len()
+			p.releaseBufferLocked() // Gray: return unread chunks and StreamBudget immediately
 		}
-		p.b = nil
+	} else if p.b != nil && p.b.Len() == 0 {
+		p.releaseBufferLocked() // Gray: buffer already empty; return it immediately
 	}
 	*dst = err
 	p.closeDoneLocked()
+}
+
+// releaseBufferLocked releases the underlying pipeBuffer's chunks and StreamBudget once.
+// Gray: requires p.mu be held.
+func (p *pipe) releaseBufferLocked() {
+	if p.b == nil {
+		return
+	}
+	if rel, ok := p.b.(interface{ release() }); ok {
+		rel.release()
+	}
+	p.b = nil
+}
+
+// takeUnread returns and zeroes any unread byte count recorded when BreakWithError dropped p.b.
+// Gray: guarantees connection-level flow control is refunded at most once.
+func (p *pipe) takeUnread() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := p.unread
+	p.unread = 0
+	return n
 }
 
 // requires p.mu be held.

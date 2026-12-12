@@ -477,7 +477,9 @@ func (s *server) servePeer(rec *responseRecorder, r *http.Request, entry *reques
 	header.Del(peerSPKIHeader)
 	header.Del(peerSessionHeader)
 	target := &url.URL{Scheme: "https", Host: pin.host, Opaque: "/" + tail, RawQuery: r.URL.RawQuery, ForceQuery: r.URL.ForceQuery}
-	s.forwardPeer(rec, r, entry, pin.client, r.Method, target, header, body, release, false)
+	fwdBody := body
+	body = nil
+	s.forwardPeer(rec, r, entry, pin.client, r.Method, target, header, fwdBody, release, false)
 }
 
 // serveAttest is attest mode (§4.3 step 1): /peer/attest/<relay>/<keyset>/<GET>, one of two content-free GETs over a
@@ -535,7 +537,11 @@ func (s *server) forwardPeer(rec *responseRecorder, r *http.Request, entry *requ
 	trace := &peerTrace{start: time.Now(), silence: silence}
 	defer func() { entry.Peer = trace.snapshot() }()
 	// As forward: a constant URL first, then the target this program built, never its text reparsed (D59).
-	outReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace.clientTrace()), method, "https://"+target.Host, bytes.NewReader(body))
+	var reqBody io.Reader
+	if len(body) > 0 && letGo == nil {
+		reqBody = bytes.NewReader(body)
+	}
+	outReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace.clientTrace()), method, "https://"+target.Host, reqBody)
 	if err != nil {
 		entry.Error = errInternal
 		writePeerRefusal(rec, errInternal, false)
@@ -556,12 +562,14 @@ func (s *server) forwardPeer(rec *responseRecorder, r *http.Request, entry *requ
 		// As forward's: the body is let go once the peer has it and its head came back (sentBody).
 		sent = newSentBody(body, letGo)
 		sent.attach(outReq)
+		body = nil
 	}
 
 	rec.sent = true
 	resp, err := client.Do(outReq)
 	if sent != nil {
 		sent.responded()
+		sent = nil
 	}
 	if err == nil && ctx.Err() != nil {
 		// A head read after egress canceled the call (the entry left, or the silence bound fired) is the cancel's,
@@ -613,7 +621,8 @@ func (s *server) forwardPeer(rec *responseRecorder, r *http.Request, entry *requ
 		entry.Error = errClientWrite
 		return
 	}
-	buffer := make([]byte, forwardBufferBytes)
+	buffer, pooled := acquireForwardBuffer(eventStream(resp.Header))
+	defer releaseForwardBuffer(pooled)
 	var written int64
 	for {
 		n, readErr := resp.Body.Read(buffer)

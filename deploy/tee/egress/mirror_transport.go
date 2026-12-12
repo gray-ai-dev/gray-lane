@@ -30,6 +30,12 @@ const h2MaxResponseHeaderBytes = 10 << 20
 // h2DefaultWindowSize is the RFC 9113 initial flow-control window of a connection and of a stream.
 const h2DefaultWindowSize = 65535
 
+// mirrorFallbackStreamWindow is the SETTINGS_INITIAL_WINDOW_SIZE announced by mirrorConnPreface
+// when no learned preface is present (unlearned fallback); kept at 1 MiB for wire compatibility.
+const mirrorFallbackStreamWindow = 1 << 20
+
+var _ xh2.StreamBudget = serverStreamBudget{}
+
 // errMirrorNoDial is a mirrored transport made without its dial function: it never dials the vendor itself.
 var errMirrorNoDial = errors.New("mirror transport: no dial function")
 
@@ -38,22 +44,24 @@ type mirrorLayoutKey struct{}
 // mirrorH2Client is one pool entry's HTTP/2 transport. It is rebuilt when the hello's learned preface changes during
 // the pre-freeze warm-up window, so new connections replay the latest preface; connections already open keep theirs.
 type mirrorH2Client struct {
-	cfg   config
-	hello *mirroredHello
-	dial  func(ctx context.Context) (net.Conn, error)
+	cfg    config
+	hello  *mirroredHello
+	budget xh2.StreamBudget
+	dial   func(ctx context.Context) (net.Conn, error)
 
 	mu     sync.Mutex
 	tr     *xh2.HTTPTransport
 	prefID string
 }
 
-func newMirrorH2Client(cfg config, hello *mirroredHello, dial func(ctx context.Context) (net.Conn, error)) *mirrorH2Client {
+func newMirrorH2Client(cfg config, hello *mirroredHello, budget xh2.StreamBudget, dial func(ctx context.Context) (net.Conn, error)) *mirrorH2Client {
 	pref := hello.h2Preface()
 	return &mirrorH2Client{
 		cfg:    cfg,
 		hello:  hello,
+		budget: budget,
 		dial:   dial,
-		tr:     buildMirrorH2Transport(cfg, pref, dial),
+		tr:     buildMirrorH2Transport(cfg, pref, budget, dial),
 		prefID: h2PrefaceID(pref),
 	}
 }
@@ -80,7 +88,7 @@ func (c *mirrorH2Client) transport() *xh2.HTTPTransport {
 		return tr
 	}
 	old := c.tr
-	tr := buildMirrorH2Transport(c.cfg, pref, c.dial)
+	tr := buildMirrorH2Transport(c.cfg, pref, c.budget, c.dial)
 	c.tr, c.prefID = tr, id
 	c.mu.Unlock()
 	if old != nil {
@@ -125,7 +133,7 @@ func (c *mirrorH2Client) CloseIdleConnections() {
 }
 
 // buildMirrorH2Transport is an HTTP/2 transport that dials only through dial and writes mirrorConnPreface(pref).
-func buildMirrorH2Transport(cfg config, pref *h2Preface, dial func(ctx context.Context) (net.Conn, error)) *xh2.HTTPTransport {
+func buildMirrorH2Transport(cfg config, pref *h2Preface, budget xh2.StreamBudget, dial func(ctx context.Context) (net.Conn, error)) *xh2.HTTPTransport {
 	preface := mirrorConnPreface(cfg, pref)
 	return &xh2.HTTPTransport{
 		DisableCompression:    true,
@@ -152,20 +160,38 @@ func buildMirrorH2Transport(cfg config, pref *h2Preface, dial func(ctx context.C
 			MaxHeaderValueCount:  http.DefaultMaxHeaderValueCount,
 			MaxConcurrentStreams: mirrorStreamCap(preface),
 			Refund:               mirrorRefund(pref, preface),
+			StreamBudget:         budget,
 		},
 	}
 }
 
-// mirrorStreamWindow is the most an HTTP/2 vendor stream of hello's entry may hold unread: the
-// SETTINGS_INITIAL_WINDOW_SIZE its connections announce (mirrorConnPreface of the hello's current preface), and at
-// least relayStreamWindow, the window of connections made before the preface was learned. A relay call takes it
-// from the budget (relayCallBytes), so a learned window above egress's own (a browser's 6 MiB) is paid for, not
-// lowered: lowering it would change what the vendor sees.
-//
-// It counts the connection's frame read buffer too (SETTINGS_MAX_FRAME_SIZE, 16 KiB when not announced): the
-// vendor's frames are read into it, one connection's calls share it, and each call is counted as if it held it alone.
+// mirrorUpfrontBytes is what a mirrored HTTP/2 relay call reserves upfront in stackBudget when dynamic
+// StreamBudget accounting is active on mirrorPool: only the connection's frame read buffer
+// (SETTINGS_MAX_FRAME_SIZE, 16 KiB per RFC 9113 when not announced, capped at h2MaxLearnedFrameSize).
+// Unread response DATA payload bytes are charged dynamically chunk-by-chunk in stdhttp2's dataBuffer via
+// GrayConfig.StreamBudget, so a learned 6 MiB Chrome window stays unchanged on the wire without pinning
+// 6 MiB per stream in stackBudget (S17).
+func mirrorUpfrontBytes(cfg config, hello *mirroredHello) int64 {
+	frame := int64(16384)
+	pref := mirrorConnPreface(cfg, hello.h2Preface())
+	if pref == nil || len(pref.Frames) == 0 {
+		return frame
+	}
+	for _, s := range pref.Frames[0].Settings {
+		if s.ID == xh2.SettingMaxFrameSize {
+			frame = min(int64(s.Val), h2MaxLearnedFrameSize)
+		}
+	}
+	return frame
+}
+
+// mirrorStreamWindow is the static upper bound on what an HTTP/2 vendor stream of hello's entry may hold unread
+// without dynamic StreamBudget accounting: the SETTINGS_INITIAL_WINDOW_SIZE its connections announce
+// (mirrorConnPreface of the hello's current preface, and at least mirrorFallbackStreamWindow, the window of
+// unlearned fallback connections), plus the connection's frame read buffer (SETTINGS_MAX_FRAME_SIZE, 16 KiB
+// when not announced). Used as the fail-closed fallback when dynamic StreamBudget is not wired.
 func mirrorStreamWindow(cfg config, hello *mirroredHello) int64 {
-	window, frame := int64(relayStreamWindow), int64(16384)
+	window, frame := int64(mirrorFallbackStreamWindow), int64(16384)
 	pref := mirrorConnPreface(cfg, hello.h2Preface())
 	if pref == nil || len(pref.Frames) == 0 {
 		return window + frame
@@ -248,13 +274,13 @@ const h2MaxConnIncrement = 0x7fffffff - h2DefaultWindowSize
 // client sent none, and, when that is unknown (a profile from before the field), as the learned increment or else
 // egress's default. Frames go in the learned order; with no usable learned order, SETTINGS, PRIORITY frames, then
 // WINDOW_UPDATE (the order of the transport before this one). Without a learned preface, Go's own client preface
-// with relayHTTP2Config's windows: relayStreamWindow per stream, -stack-max-bytes as the connection increment.
+// with fallback windows: mirrorFallbackStreamWindow per stream, -stack-max-bytes as the connection increment.
 func mirrorConnPreface(cfg config, pref *h2Preface) *xh2.ConnPreface {
 	defaultIncrement := uint32(min(max(cfg.stackMaxBytes, 0), h2MaxConnIncrement))
 	if pref == nil {
 		frames := []xh2.PrefaceFrame{{Type: xh2.FrameSettings, Settings: []xh2.Setting{
 			{ID: xh2.SettingEnablePush, Val: 0},
-			{ID: xh2.SettingInitialWindowSize, Val: relayStreamWindow},
+			{ID: xh2.SettingInitialWindowSize, Val: mirrorFallbackStreamWindow},
 			{ID: xh2.SettingMaxFrameSize, Val: 1 << 20},
 			{ID: xh2.SettingMaxHeaderListSize, Val: h2MaxResponseHeaderBytes},
 		}}}

@@ -1,5 +1,6 @@
 import { sha256BareHex, signDebugShare, type DebugShare, type DebugSigner } from "@gray/attest";
 import type { GatewayConfig } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { Json } from "@gray/json";
 import type { PeerDebugEnvelopeDto, PeerDebugRefusalCode, StackDebugShare } from "@gray/lane-wire";
 import { readDebugRequest, RELAY_DEBUG_RECORD_MAX_BYTES, sealDebugAnswer } from "@gray/relay-connector";
@@ -184,7 +185,7 @@ export class StackDebugStore {
             for (const [key, share] of batch) if (this.#outbox.get(key) === share) this.#outbox.delete(key);
           },
           (thrown: unknown) => {
-            console.error(JSON.stringify({ level: "error", event: "lane_debug_report_failed", code: thrown instanceof Error ? thrown.name : "error" }));
+            emitStructuredLog({ level: "error", event: "lane_debug_report_failed", code: thrown instanceof Error ? thrown.name : "error" }, { stream: "error" });
           },
         );
     });

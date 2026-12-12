@@ -130,11 +130,53 @@ export function bridgeResponseMaxBytes(op: BridgeOp): number {
 export const LANE_BRIDGE_CALL_MS = 20_000;
 
 /**
+ * What a bridge op made of several upstream calls (`acme.challenge`, `stack.vault.share`) leaves of LANE_BRIDGE_CALL_MS
+ * for the rest of the call: the signature check and the nonce's object before the op starts its budget's clock, and the
+ * answer's way back after it. The op's budget is the call's bound less this, so the bridge answers `upstream_timeout`
+ * before the VM's client gives up on the call.
+ */
+export const LANE_BRIDGE_BUDGET_MARGIN_MS = 2_000;
+
+/**
+ * `stack.vault.share`'s one budget at the bridge (18 s), counted from the request's arrival: the quote's collateral, the
+ * stack release list and the console's sealed answer all end inside it, whichever of them is slow (gray-lane-bridge
+ * src/vault-share.ts `ShareBudget`).
+ */
+export const LANE_VAULT_SHARE_BUDGET_MS = LANE_BRIDGE_CALL_MS - LANE_BRIDGE_BUDGET_MARGIN_MS;
+
+/**
  * A lane VM's bound on one background bridge call, `release.lists` or `attest.collateral` (workers/gateway/src/lane/
  * remote/background.ts). The bridge's own upstream bound for each op stays under it (gray-lane-bridge's
  * BACKGROUND_TIMEOUTS), so a slow source is answered as the bridge's `upstream_timeout` before the VM gives up.
  */
 export const LANE_BACKGROUND_CALL_MS = 15_000;
+
+/** One deadline of a chain: its name, for the problem that names it, and its length in ms. */
+export interface NamedDeadline {
+  readonly name: string;
+  readonly ms: number;
+}
+
+/**
+ * What is wrong with a chain of nested deadlines, outermost first: each must be a positive whole number of ms and
+ * strictly under the one around it, so an inner call always ends, and answers, before its caller gives up on it. A
+ * chain of fewer than two holds nothing and is a problem too. Empty: the chain nests. The tests of each side that holds
+ * a deadline (the bridge, the gateway) run their chains through it, so a constant that drifts to or past its outer one
+ * fails them.
+ */
+export function deadlineChainProblems(chain: readonly NamedDeadline[]): string[] {
+  const problems: string[] = [];
+  if (chain.length < 2) problems.push(`a chain of ${chain.length} deadline(s) nests nothing`);
+  for (const deadline of chain) {
+    if (!Number.isSafeInteger(deadline.ms) || deadline.ms <= 0) problems.push(`${deadline.name} = ${deadline.ms} ms is not a positive whole number of ms`);
+  }
+  for (let index = 1; index < chain.length; index += 1) {
+    const outer = chain[index - 1]!;
+    const inner = chain[index]!;
+    if (!(inner.ms < outer.ms)) problems.push(`${inner.name} = ${inner.ms} ms is not under ${outer.name} = ${outer.ms} ms`);
+  }
+  return problems;
+}
 
 /** P7 (stack-instance.ts): how long a role answer stands on the VM without a newer one: a few of the lane's polls, and of the 15 s lease pushes. */
 export const LANE_ROLE_TTL_MS = 20_000;

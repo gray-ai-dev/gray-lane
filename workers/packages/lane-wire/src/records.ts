@@ -96,7 +96,7 @@ export const LANE_FORBIDDEN_EVENT_COLUMNS = Object.freeze(["client_app", "client
  * (and an entry is rolled back before its bridge). A buffered text attempt's recorded estimates (r29) are the same: a
  * bridge before them refuses a document that carries one, nothing strips them, and that bridge goes out first.
  */
-export const LANE_LATER_ROW_FIELDS = Object.freeze(["relayAccountId", "stackTrace", "chargedInputMicrousd", "chargedOutputMicrousd", "upstreamProtocol", "routeAttempts", "routing", "entryNode", "entryRegion"] as const);
+export const LANE_LATER_ROW_FIELDS = Object.freeze(["relayAccountId", "stackTrace", "chargedInputMicrousd", "chargedOutputMicrousd", "upstreamProtocol", "routeAttempts", "routing", "entryNode", "entryRegion", "privatePoolId", "settlementMode", "clearingVersion"] as const);
 
 /**
  * A lane row's serving entry (docs/design/request-logs.md "The serving entry", 0110): one of the TEE's seventeen node
@@ -268,6 +268,13 @@ export const LANE_DISPATCH_SKIP_REASON = /^[a-z][a-z0-9_]{0,63}(?::[a-z][a-z0-9_
 /** Opaque `<region>/<index>` shard label pattern for `dispatch_skip.shard` (3..39 chars; parity-tested against `@gray/routing`). */
 export const LANE_DISPATCH_SHARD = /^[A-Za-z0-9._:-]{1,32}\/(?:0|[1-9][0-9]{0,5})$/;
 
+/** Closed reasons a pool's fallback is recorded with (`@gray/routing` `ROUTING_POOL_FALLBACK_REASONS`). */
+export const LANE_ROUTING_POOL_FALLBACK_REASONS = ["pool_paused", "pool_no_active_supply", "pool_capacity_saturated", "pool_lane_unpriceable"] as const;
+/** A dark pool's opaque id in `pool_fallback.pool_id` (`@gray/routing` `ROUTING_POOL_ID_PATTERN`). */
+export const LANE_POOL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+const lanePoolFallbackSchema = z.object({ pool_id: z.string().regex(LANE_POOL_ID), reason: z.enum(LANE_ROUTING_POOL_FALLBACK_REASONS) }).strict();
+
 const laneDispatchSkipSchema = z
   .object({
     step: z.enum(LANE_ROUTING_DISPATCH_SKIP_STEPS),
@@ -367,6 +374,9 @@ const laneRoutingSchema = z
     // Terminal post-choice dispatch skip on a 0-attempt refusal (`refusal === null`): closed step and reason token,
     // plus closed permit metadata when `step === "permit"`. Optional: absent on normal served requests and pre-upgrade entries.
     dispatch_skip: laneDispatchSkipSchema.optional(),
+    // A request a private pool covered and let go to the lane's public routes (design note item 8): the pool's opaque
+    // id and a closed word. Optional: absent on every other request and from pre-upgrade entries.
+    pool_fallback: lanePoolFallbackSchema.optional(),
   })
   .strict()
   // A refused request chose no route, kept no session, put no route first and drew from none.
@@ -386,6 +396,11 @@ function exclusionDtoOf(e: Record<string, unknown> | null): unknown {
   if (e.name === "max_price") return { name: e.name, rate: e.rate, value: wireInt(e.value), limit: wireInt(e.limit), source: e.source };
   if (e.name === "only" || e.name === "ignore") return { name: e.name, source: e.source };
   return { name: e.name, ...(e.percentile === undefined ? {} : { percentile: e.percentile }), value: e.value, limit: e.limit, source: e.source };
+}
+
+function poolFallbackDtoOf(raw: unknown): unknown {
+  const f = membersOf(raw);
+  return f === null ? raw : { pool_id: f.pool_id, reason: f.reason };
 }
 
 function dispatchSkipDtoOf(raw: unknown): unknown {
@@ -449,6 +464,7 @@ function routingDtoOf(routing: object): LaneRoutingDto | null {
     refusal: refusal === null ? (r.refusal ?? null) : { exclusion: exclusionDtoOf(membersOf(refusal.exclusion)) },
     ...(r.checks === undefined ? {} : { checks: r.checks }),
     ...(r.dispatch_skip === undefined ? {} : { dispatch_skip: dispatchSkipDtoOf(r.dispatch_skip) }),
+    ...(r.pool_fallback === undefined ? {} : { pool_fallback: poolFallbackDtoOf(r.pool_fallback) }),
   };
   const parsed = laneRoutingSchema.safeParse(projected);
   if (parsed.success) return parsed.data;
@@ -529,6 +545,9 @@ const LANE_ROW_SHAPE: Record<string, z.ZodType> = {
   routing: laneRoutingSchema.optional(),
   entryNode: laneEntryNodeSchema.optional(),
   entryRegion: laneEntryRegionSchema.optional(),
+  privatePoolId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).optional(),
+  settlementMode: z.literal("public").optional(),
+  clearingVersion: z.never().optional(),
 };
 export const laneIndexRowSchema = z
   .object(LANE_ROW_SHAPE)
@@ -565,6 +584,7 @@ export function laneIndexRowDtoOf(row: RequestIndexRow): LaneIndexRowDto {
   for (const column of COLUMNS) {
     if (column.key === "entryNode" || column.key === "entryRegion") continue;
     const value = row[column.key] ?? null;
+    if (column.key === "settlementMode" && (value === null || value === "public")) continue;
     if (LATER_ROW.has(column.key) && value === null) continue;
     if (FORBIDDEN_ROW.has(column.key) || value === null) {
       out[column.key] = null;

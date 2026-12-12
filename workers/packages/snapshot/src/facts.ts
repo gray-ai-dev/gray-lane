@@ -20,6 +20,12 @@ export interface ModelFacts {
   readonly max_output_tokens: number | null;
   readonly input_modalities: readonly string[];
   readonly output_modalities: readonly string[];
+  /**
+   * The reference catalog's listed maximum output where `max_output_tokens` sets it aside as the source's placeholder
+   * (`@gray/snapshot/publisher` `referenceMaxOutput`); absent otherwise. Only `modelLimits`' `longestOutput` reads it,
+   * so the hold's upper bound and a stack route's cap stay as listed; `modelFacts` never publishes it.
+   */
+  readonly listed_max_output_tokens?: number;
 }
 
 /** `ModelFacts` of one model, as the snapshot carries them (by model, in byte order). */
@@ -94,7 +100,11 @@ export function modelFacts(reference: ModelFacts | null, record: StoredModelReco
   const approved = approvedMetadata(record);
   if (reference === null && approved === null) return null;
   const base: ModelFacts = reference ?? { name: null, created: null, context_length: null, max_output_tokens: null, input_modalities: [], output_modalities: [] };
-  if (approved === null) return base;
+  if (approved === null) {
+    if (base.listed_max_output_tokens === undefined) return base;
+    const { listed_max_output_tokens: _listed, ...stated } = base;
+    return stated;
+  }
   return {
     name: approved.name,
     created: base.created,
@@ -135,10 +145,12 @@ export function modelLimits(reference: ModelFacts | null, record: StoredModelRec
     const stated = [catalog, approved === null ? null : recorded(approved)].filter((n): n is number => n !== null);
     return stated.length === 0 ? null : Math.max(...stated);
   };
+  const referenceMax = reference?.max_output_tokens ?? null;
   return {
     window: reviewed(reference?.context_length ?? null, (m) => m.context_length),
-    maxOutput: approved?.max_output_tokens ?? reference?.max_output_tokens ?? null,
-    longestOutput: reviewed(reference?.max_output_tokens ?? null, (m) => m.max_output_tokens),
+    maxOutput: approved?.max_output_tokens ?? referenceMax,
+    // The listed value, a placeholder included: the hold's upper bound never falls below what the catalog lists.
+    longestOutput: reviewed(reference?.listed_max_output_tokens ?? referenceMax, (m) => m.max_output_tokens),
   };
 }
 

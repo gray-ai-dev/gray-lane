@@ -186,6 +186,40 @@ export interface FinalizationEvidence {
   readonly tool_call_max_uses?: HostedToolMaxUses;
   /** Per-unit customer prices for video input media (micro-USD per image or input second); absent when unset. */
   readonly customer_input_media_prices?: InputMediaPrices;
+  /** Settlement mode; absent on legacy/public evidence (defaults to `"public"`). Non-public modes require an explicit `EvidenceSettlementPolicy`. */
+  readonly settlement_mode?: string;
+  /** Companion pool identifier; must be absent or null for public evidence. */
+  readonly private_pool_id?: string | null;
+  /** Companion tariff version; must be absent or null for public evidence. */
+  readonly clearing_version?: bigint | null;
+}
+
+/** Input passed to an injected `EvidenceSettlementPolicy.validateRow` hook. */
+export interface EvidenceSettlementPolicyInput {
+  readonly settlementMode: string | undefined;
+  readonly privatePoolId: string | null;
+  readonly clearingVersion: bigint | null;
+  readonly platformFeeBps: bigint | null;
+  readonly hasQuote: boolean;
+  readonly amount: bigint;
+  readonly payable: bigint | null;
+}
+
+/**
+ * Optional pluggable settlement-mode validator for `parseEvidence` / `validateEvidence` /
+ * `checkEvidence`. When omitted, non-public `settlement_mode` values and companion fields fail
+ * closed (`conflict` / parse rejection).
+ */
+export interface EvidenceSettlementPolicy {
+  readonly isKnownMode: (mode: string) => boolean;
+  readonly skipsQuoteFeeCheck: (mode: string | undefined) => boolean;
+  readonly validateRow: (
+    input: EvidenceSettlementPolicyInput,
+  ) => { readonly ok: true } | { readonly ok: false; readonly code: "amount" | "conflict" };
+}
+
+export interface EvidenceCheckOptions {
+  readonly settlementPolicy?: EvidenceSettlementPolicy;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -277,6 +311,18 @@ function readOptionalBool(o: JsonObject, key: string): boolean {
   return v;
 }
 
+function readSettlementMode(o: JsonObject, key: string, policy?: EvidenceSettlementPolicy): string | null {
+  const v = get(o, key);
+  if (v === undefined || v === null) return null;
+  const s = str(v, key);
+  if (policy !== undefined) {
+    if (!policy.isKnownMode(s)) return bad(`invalid ${key}`);
+    return s;
+  }
+  if (s !== "public") return bad(`invalid ${key}`);
+  return "public";
+}
+
 function readUsage(v: Json): UsageCounters {
   const o = struct(v, "usage");
   const out: Record<string, unknown> = { input_tokens: u64(required(o, "input_tokens"), "input_tokens"), output_tokens: u64(required(o, "output_tokens"), "output_tokens") };
@@ -329,7 +375,7 @@ function readQuote(v: Json): SupplierQuote {
  * known member given twice is an error to serde and the last value here (the projection refuses
  * such a text anyway, since it is not the stored form).
  */
-export function parseEvidence(text: string): FinalizationEvidence | null {
+export function parseEvidence(text: string, options?: EvidenceCheckOptions): FinalizationEvidence | null {
   try {
     const o = struct(parseSerde(text), "evidence");
     const serviceTier = readServiceTier(o, "service_tier");
@@ -337,6 +383,9 @@ export function parseEvidence(text: string): FinalizationEvidence | null {
     const customerToolPrices = readToolMap(o, "customer_tool_prices");
     const toolCallMaxUses = readToolMaxUses(o, "tool_call_max_uses");
     const customerInputMediaPrices = readInputMediaMap(o, "customer_input_media_prices");
+    const settlementMode = readSettlementMode(o, "settlement_mode", options?.settlementPolicy);
+    const privatePoolId = option(o, "private_pool_id", str);
+    const clearingVersion = option(o, "clearing_version", u64);
     return {
       model: str(required(o, "model"), "model"),
       protocol: str(required(o, "protocol"), "protocol"),
@@ -363,6 +412,9 @@ export function parseEvidence(text: string): FinalizationEvidence | null {
       ...(customerToolPrices === undefined ? {} : { customer_tool_prices: customerToolPrices }),
       ...(toolCallMaxUses === undefined ? {} : { tool_call_max_uses: toolCallMaxUses }),
       ...(customerInputMediaPrices === undefined ? {} : { customer_input_media_prices: customerInputMediaPrices }),
+      ...(settlementMode === null ? {} : { settlement_mode: settlementMode }),
+      ...(privatePoolId === null ? {} : { private_pool_id: privatePoolId }),
+      ...(clearingVersion === null ? {} : { clearing_version: clearingVersion }),
     };
   } catch (err) {
     if (err instanceof NotEvidence || err instanceof JsonError) return null;
@@ -452,6 +504,11 @@ function quoteJson(q: SupplierQuote): string {
 
 /** `serde_json::to_string(&evidence)`: the JSON the ledger stores and hashes. */
 export function storedEvidence(e: FinalizationEvidence): string {
+  // Omit Dark Pool settlement keys for legacy/public evidence with null pool/version so stored JSON
+  // and evidence SHA-256 / keccak256 hashes remain 100% byte-identical across rolling upgrades.
+  const emitSettlementMode =
+    e.settlement_mode !== undefined &&
+    (e.settlement_mode !== "public" || e.private_pool_id != null || e.clearing_version != null);
   return structJson([
     ["model", toJsonString(e.model)],
     ["protocol", toJsonString(e.protocol)],
@@ -475,6 +532,9 @@ export function storedEvidence(e: FinalizationEvidence): string {
     ["customer_tool_prices", toolMapJson(e.customer_tool_prices, false)],
     ["tool_call_max_uses", toolMaxUsesJson(e.tool_call_max_uses)],
     ["customer_input_media_prices", inputMediaMapJson(e.customer_input_media_prices, false)],
+    ["settlement_mode", emitSettlementMode ? toJsonString(e.settlement_mode!) : undefined],
+    ["private_pool_id", e.private_pool_id == null ? undefined : toJsonString(e.private_pool_id)],
+    ["clearing_version", e.clearing_version == null ? undefined : toJsonString(e.clearing_version)],
   ]);
 }
 
@@ -956,7 +1016,7 @@ function geminiImageTokensBackTheCharge(e: FinalizationEvidence): boolean {
 
 const label = (s: string): boolean => isLabel(s);
 
-function validateOrThrow(e: FinalizationEvidence, amount: bigint): bigint | null {
+function validateOrThrow(e: FinalizationEvidence, amount: bigint, options?: EvidenceCheckOptions): bigint | null {
   const raw = e.raw_usage;
   if (
     [e.model, e.protocol, e.price_version, e.provider_endpoint, e.provider_workspace].some((s) => !label(s)) ||
@@ -1040,7 +1100,15 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint): bigint | null
   }
   for (const k of COUNTERS) if (e.usage[k] > I64_MAX) refuse("amount");
   if (amount < 0n || usageCostOrThrow(e.usage, customerRates(e), e.customer_tool_prices, e.customer_input_media_prices) !== amount) refuse("amount");
-  if (e.platform_fee_bps !== null) {
+  const policy = options?.settlementPolicy;
+  if (policy === undefined) {
+    if (e.settlement_mode !== undefined && e.settlement_mode !== "public") refuse("conflict");
+    if (e.private_pool_id != null || e.clearing_version != null) refuse("conflict");
+  } else if (e.settlement_mode !== undefined && !policy.isKnownMode(e.settlement_mode)) {
+    refuse("conflict");
+  }
+  const skipQuoteFeeCheck = policy !== undefined && policy.skipsQuoteFeeCheck(e.settlement_mode);
+  if (e.platform_fee_bps !== null && !skipQuoteFeeCheck) {
     if (e.quote === null) refuse("conflict");
     const q = quoteRates(e.quote!);
     const c = customerRates(e);
@@ -1077,14 +1145,31 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint): bigint | null
     }
     payable = usageCostOrThrow(e.usage, quoteRates(q), q.tool_prices, q.input_media_prices);
   }
-  if (payable !== null && payable > amount) refuse("amount");
+  if (policy !== undefined) {
+    const modeCheck = policy.validateRow({
+      settlementMode: e.settlement_mode,
+      privatePoolId: e.private_pool_id ?? null,
+      clearingVersion: e.clearing_version ?? null,
+      platformFeeBps: e.platform_fee_bps,
+      hasQuote: e.quote !== null,
+      amount,
+      payable,
+    });
+    if (!modeCheck.ok) refuse(modeCheck.code);
+  } else if (payable !== null && payable > amount) {
+    refuse("amount");
+  }
   return payable;
 }
 
 /** `FinalizationEvidence::validate(amount)`: the supplier's payable (null without a quote), or why the ledger refuses. */
-export function validateEvidence(e: FinalizationEvidence, amount: bigint): { readonly payable: bigint | null } | { readonly refused: RefusalKind } {
+export function validateEvidence(
+  e: FinalizationEvidence,
+  amount: bigint,
+  options?: EvidenceCheckOptions,
+): { readonly payable: bigint | null } | { readonly refused: RefusalKind } {
   try {
-    return { payable: validateOrThrow(e, amount) };
+    return { payable: validateOrThrow(e, amount, options) };
   } catch (err) {
     if (err instanceof Refusal) return { refused: err.kind };
     throw err;
@@ -1103,6 +1188,9 @@ export type EvidenceCheck =
       readonly payable: bigint | null;
       readonly inputTokens: bigint;
       readonly outputTokens: bigint;
+      readonly settlementMode: string;
+      readonly privatePoolId: string | null;
+      readonly clearingVersion: bigint | null;
     };
 
 /**
@@ -1110,11 +1198,22 @@ export type EvidenceCheck =
  * FinalizationEvidence, the JSON it would store, and the accrual it would record, from the
  * evidence alone: the supplier (`provider_workspace`), the payable (`validate`) and the tokens.
  */
-export function checkEvidence(text: string, amount: bigint): EvidenceCheck {
-  const e = parseEvidence(text);
+export function checkEvidence(text: string, amount: bigint, options?: EvidenceCheckOptions): EvidenceCheck {
+  const e = parseEvidence(text, options);
   if (e === null) return { parsed: false };
   const stored = storedEvidence(e);
-  const v = validateEvidence(e, amount);
+  const v = validateEvidence(e, amount, options);
   if ("refused" in v) return { parsed: true, stored, refused: v.refused };
-  return { parsed: true, stored, refused: null, provider: e.provider_workspace, payable: v.payable, inputTokens: e.usage.input_tokens, outputTokens: e.usage.output_tokens };
+  return {
+    parsed: true,
+    stored,
+    refused: null,
+    provider: e.provider_workspace,
+    payable: v.payable,
+    inputTokens: e.usage.input_tokens,
+    outputTokens: e.usage.output_tokens,
+    settlementMode: e.settlement_mode ?? "public",
+    privatePoolId: e.private_pool_id ?? null,
+    clearingVersion: e.clearing_version ?? null,
+  };
 }

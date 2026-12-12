@@ -279,7 +279,7 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   const records = live.filter((r) => !api.stream || streams(r));
   // A streamed request that only routes without streaming could take is told which capability it needs (400
   // `unsupported_capability` naming streaming, apis/mod.rs `capability_unproved`), not to retry for a provider.
-  if (records.length === 0) return refuse(run, unrouted(snapshot, { ...contract(api.model, run.protocol), stream: api.stream }, run.protocol, now, false, undefined, run.preference, cfg.laneVideoV25Wire), "routes");
+  if (records.length === 0) return refuse(run, unrouted(snapshot, { ...contract(api.model, run.protocol), stream: api.stream }, run.protocol, now, false, undefined, run.preference, cfg.laneVideoV25Wire, { scope: key.models, feeBps: cfg.platformFeeBps }), "routes");
   run.routeClass = routeClassOfRoutes(records);
   // The customer's own filter, applied as the generation path applies it (`retain_admitted`): a reference
   // naming nothing registered, or a filter that leaves no route, refuses the request (400). No lane relay serves a

@@ -1,5 +1,6 @@
 import { ReceiptBuilder, StackEventsChain, type SignedReceipt } from "@gray/attest";
 import type { GatewayConfig } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, ERROR_BODY_WAIT_MS, isErrorBody } from "@gray/errors";
 import { isObject, parseStrictBytes, toJsonString, type Json } from "@gray/json";
 import { stackBodyDigest, StackEventDigester, type LaneProtocol } from "@gray/lane";
@@ -14,6 +15,7 @@ import {
   PEER_DECLINE_RETRY_AFTER_MAX_MS,
   PEER_FRAME_MAX_BYTES,
   PEER_GATE_REFUSED,
+  EGRESS_CHECK_FAILED_CODE,
   PEER_HOSTED_TOOL_WORDS,
   PEER_REFUSAL_STATUS,
   peerErrorHeadersOf,
@@ -29,19 +31,22 @@ import { safeUsageCounters } from "@gray/ledger-keys";
 import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { type AnswerChecks, bufferedUsage, COUNT_REPLY_LIMIT, countReply, countTarget, type HostedToolCalls, inspectedCountRequest, parseResponse, StreamBillingObserver, UNCOUNTED_CHECKS } from "@gray/protocol";
 import { AnswerRelay, keepsAnswerText } from "../answer.ts";
-import { afterClientLeftDrainMs, ClientPresence, ClientStream, errorFrame, type StreamTimers } from "../client.ts";
+import { afterClientLeftDrainMs, ClientPresence, ClientStream, RelayedSequence, type StreamTimers } from "../client.ts";
 import type { FragmentUse, StreamInspector, ToolGate } from "../gate.ts";
 import { PASS_THROUGH, refusedAnswerChecks } from "../gate.ts";
+import type { GateRequest } from "../gate.ts";
 import { parseCountBodyHeld, parseHeld, type ParsedRequest } from "../parse.ts";
 import { primeStream, relayStream } from "../relay.ts";
 import { countedChecks } from "../sinks.ts";
 import { AnswerShare, Retained } from "../retained.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS } from "./body-limits.ts";
 import { completedResponse } from "./codex.ts";
 import { bodyHashOf, responseHash } from "./hooks.ts";
 import { PeerAttempts, type PeerState } from "./peer.ts";
 import {
   addStackReceipt,
   LANE_RELAY_FAILED,
+  heldFeed,
   newStackRid,
   pacingRetryAfterMsFromFeed,
   queryStackPacingStatus,
@@ -54,12 +59,14 @@ import {
   stackRewriteSpec,
   stackTraceOf,
   type StackOutcome,
+  type StackPoolVerdict,
   type StackReturned,
 } from "./stack.ts";
 import { stackRouteAccountIds, type StackRelayConfig, type StackRelayRoute, type StackViolationFound } from "./stack-config.ts";
 import { DEBUG_ANSWER_CAPTURE_MAX_BYTES } from "./stack-debug.ts";
-import { sanitizeCapturedAttempt, type CapturedCall } from "./stack-debug-record.ts";
+import { keptDebugBody, sanitizeCapturedAttempt, type CapturedCallInput } from "./stack-debug-record.ts";
 import { grayOwnsEnding, relayFaulted } from "./stack-fault.ts";
+import { noteStackCheck, type StackCheckSeen } from "./stack-check-alert.ts";
 import { stackRequestBody } from "./stack-rewrite.ts";
 import type { LaneState, LaneTiming, StackTransport } from "./types.ts";
 
@@ -121,13 +128,13 @@ export function peerRefusal(code: PeerRefusalCode): Response {
   return new Response(encodePeerRefusal(code), { status: PEER_REFUSAL_STATUS[code], headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
 
-/** Fail-closed capacity refusal before any frame (503, `dialed: false`) when live attempts, nonce window, or large-body concurrency is saturated. */
-export function peerOverloaded(retryAfterSeconds?: number): Response {
-  const headers: Record<string, string> = { "content-type": "application/json", "cache-control": "no-store" };
-  if (retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 1) {
-    headers["retry-after"] = String(Math.ceil(retryAfterSeconds));
-  }
-  return new Response(JSON.stringify({ code: "peer_overloaded", dialed: false }), { status: 503, headers });
+/** Fail-closed capacity refusal before any frame (503, `dialed: false`) when live attempts, nonce window, JSON body pool, or large-body concurrency is saturated. */
+export function peerOverloaded(retryAfterSeconds: number = LARGE_BODY_RETRY_AFTER_SECONDS): Response {
+  const seconds = Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 1 ? Math.ceil(retryAfterSeconds) : LARGE_BODY_RETRY_AFTER_SECONDS;
+  return new Response(JSON.stringify({ code: "peer_overloaded", dialed: false }), {
+    status: 503,
+    headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": String(seconds) },
+  });
 }
 
 export interface BackendInput {
@@ -163,7 +170,7 @@ export interface BackendInput {
    * The stack VM's debug store (docs/design/relay-debug-sharing.md §2): what Gray's programs saw of the call, once it
    * ended. Present, the call asks egress for its forwarded bodies too. Absent (a VM that shares nothing): neither.
    */
-  readonly debug?: (call: CapturedCall) => void;
+  readonly debug?: (call: CapturedCallInput) => void;
 }
 
 /** How the attempt ended, for `end`. */
@@ -314,7 +321,14 @@ class HopStream {
 }
 
 class BackendRun {
-  readonly #input: BackendInput;
+  /** The input without the client's bytes, which `#received` holds until `#prepare` takes them. */
+  readonly #input: Omit<BackendInput, "body">;
+  /** The client's bytes, until `#prepare` takes them: nothing of the run holds them through the vendor's wait. */
+  #received: Uint8Array | null;
+  /** The inner receipt's `request.received` hash, taken when the run starts (S26 v2). */
+  readonly #receivedHash: string;
+  /** The debug capture's copy of the client's bytes (at most DEBUG_BODY_KEPT_MAX_BYTES) and their size; null: no store. */
+  readonly #capturedBody: { readonly bytes: Uint8Array; readonly size: number } | null;
   readonly #route: StackRelayRoute | null;
   readonly #key: string;
   readonly #hop: HopStream;
@@ -343,6 +357,8 @@ class BackendRun {
   #headed = false;
   #status = 502;
   #replacedError = false;
+  /** Where the relayed stream stands for Gray's own error event after it (`RelayedSequence`). */
+  readonly #sequence = new RelayedSequence();
   #grayBody = false;
   #leftAnswered: boolean | null = null;
   #undelivered = false;
@@ -370,6 +386,12 @@ class BackendRun {
   readonly #readsStreamTiming: boolean;
   /** The entry named `decline_pacing`: it reads `end.decline_retry_after_ms` on pacing/rate-limit `relay_declined` ends. */
   readonly #readsDeclinePacing: boolean;
+  /** The entry named `decline_status`: it reads `end.decline_status`, the container's decline form, on `relay_declined` ends. */
+  readonly #readsDeclineStatus: boolean;
+  /** The entry named `decline_held`: it reads `end.decline_held`, egress holding every account of the route, on `relay_declined` ends. */
+  readonly #readsDeclineHeld: boolean;
+  /** The entry named `check_failed`: it reads `EGRESS_CHECK_FAILED_CODE` on a `not_dialed` end. */
+  readonly #readsCheckFailed: boolean;
   /**
    * A buffered Codex hop (D129): its vendor is asked for a stream (stack-rewrite.ts), decided before the call goes, so
    * a dialed call that failed before any read says so too (`#end`).
@@ -390,7 +412,11 @@ class BackendRun {
   #deadlineCut = false;
 
   constructor(input: BackendInput, route: StackRelayRoute | null, key: string, hop: HopStream) {
-    this.#input = input;
+    const { body, ...rest } = input;
+    this.#input = rest;
+    this.#received = body;
+    this.#receivedHash = bodyHashOf(body);
+    this.#capturedBody = input.debug === undefined ? null : { bytes: keptDebugBody(body), size: body.length };
     this.#route = route;
     this.#key = key;
     this.#hop = hop;
@@ -405,6 +431,9 @@ class BackendRun {
     this.#readsHostedTools = reads.has("hosted_tools");
     this.#readsStreamTiming = reads.has("upstream_stream_timing");
     this.#readsDeclinePacing = reads.has("decline_pacing");
+    this.#readsDeclineStatus = reads.has("decline_status");
+    this.#readsDeclineHeld = reads.has("decline_held");
+    this.#readsCheckFailed = reads.has("check_failed");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
     // it, not once a full queue stopped it (case B, 2026-11-26), so the signal is what tells the hop left.
     this.#presence = new ClientPresence(input.request.signal, input.clock, 0);
@@ -423,20 +452,22 @@ class BackendRun {
         ended = await this.#attempt();
       } catch (error) {
         // A failure of the lane's own (a bug): whatever was released ends with Gray's error, as `InferenceRun.relayed`'s.
-        console.error(JSON.stringify({ level: "error", event: "lane_backend_failed", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }));
+        emitStructuredLog({ level: "error", event: "lane_backend_failed", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }, { stream: "error" });
         const dialed = (this.#call?.feed.dialed().length ?? 0) > 0;
         ended = { outcome: !dialed ? "not_dialed" : this.#headed && this.#status === 200 ? "cut" : "relay_failed", code: "entry_internal" };
         this.#replacedError = true;
         this.#ownEnd = "gray_error";
-        if (ended.outcome === "cut" && this.#stream) await this.#data(errorFrame(this.#input.protocol, "internal_error", 0n));
+        if (ended.outcome === "cut" && this.#stream) await this.#data(this.#sequence.errorFrame(this.#input.protocol, "internal_error"));
       }
       const call = this.#call;
       // The rid ends at egress and the feed is read through `done` before the receipt is written (S26).
       await call?.close();
       if (call !== null) reportViolation(call, this.#input.violation, this.#input.envelope.rid);
-      const declineRetryAfterMs =
-        this.#readsDeclinePacing && ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call !== null
-          ? await this.#declineRetryAfterMs(call)
+      // Gray's own S18 check: failed on this call (alert, said again while it goes on), or passed (resolves it).
+      if (call !== null) noteStackCheck(this.#input.config?.relayId ?? null, stackCheckSeen(call), this.#input.clock());
+      const declineVerdict =
+        (this.#readsDeclinePacing || this.#readsDeclineHeld) && ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call !== null
+          ? await this.#declineVerdict(call)
           : null;
       const receipt = call === null ? null : await this.#receipt(call, ended);
       // The trace goes with the attempt's facts too: an entry that let go of the hop before `end` asks the follow-up for it.
@@ -446,12 +477,12 @@ class BackendRun {
       if (!this.#headed) await this.#head(this.#status, false);
       let frame: Uint8Array | null = null;
       try {
-        frame = peerEndFrame(this.#end(call, ended, receipt, trace, declineRetryAfterMs));
+        frame = peerEndFrame(this.#end(call, ended, receipt, trace, declineVerdict));
       } catch (error) {
         // An `end` the wire refuses (a dialed attempt whose receipt could not be signed, to an entry that does not read
         // `receipt_refused`): the hop ends without it, which the entry reads as a broken answer (after its commit,
         // `upstream_stream_interrupted`), with no inner receipt, trace or attempt row (production 2026-11-19/20).
-        console.error(JSON.stringify({ level: "error", event: "lane_backend_end_refused", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }));
+        emitStructuredLog({ level: "error", event: "lane_backend_end_refused", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }, { stream: "error" });
       }
       if (frame !== null) await this.#hop.write(frame);
       this.#hop.close();
@@ -483,37 +514,42 @@ class BackendRun {
         path: input.path,
         query: stackRawQuery(input.request.url),
         headers,
-        body: input.body,
+        body: this.#capturedBody?.bytes ?? new Uint8Array(0),
+        bodySize: this.#capturedBody?.size ?? 0,
         attempts: [...call.feed.attempts.values()].sort((left, right) => left.n - right.n).map(sanitizeCapturedAttempt),
         answer: { status: this.#status, stream: this.#answerStream, outcome: ended.outcome, code: ended.code, servedAttempt: call.served?.n ?? null, bytes: answer, size: this.#writtenBytes },
       });
     } catch (error) {
-      console.error(JSON.stringify({ level: "error", event: "lane_debug_capture_failed", rid: input.envelope.rid, error: error instanceof Error ? error.name : "error" }));
+      emitStructuredLog({ level: "error", event: "lane_debug_capture_failed", rid: input.envelope.rid, error: error instanceof Error ? error.name : "error" }, { stream: "error" });
     }
   }
 
   /**
-   * Resolves the pacing/rate-limit wait (ms) for a `not_dialed` `relay_declined` attempt using a single
-   * all-active-accounts verdict (`POST /v1/stack/pacing/status`). When egress recorded attempts on the
-   * call's feed, `pacingRetryAfterMsFromFeed` first fails closed on any dialed attempt, hold, or
-   * non-cooling refusal before querying egress for the route's full active account pool.
+   * Egress's verdict on the route's whole active account pool for a `not_dialed` `relay_declined` attempt, from one
+   * all-active-accounts check (`POST /v1/stack/pacing/status`): the pacing/rate-limit wait (ms), to an entry that reads
+   * `decline_pacing`, or every account held, to one that reads `decline_held`. When egress recorded the relay's calls on
+   * the feed, each verdict needs them to agree first: a wait needs every call refused as pacing or rate-limit cooling
+   * (`pacingRetryAfterMsFromFeed`), a hold every call refused as held (`heldFeed`); any dialed call or other refusal
+   * fails closed to null.
    */
-  async #declineRetryAfterMs(call: StackCall): Promise<number | null> {
-    if (call.feed.attempts.size > 0 && pacingRetryAfterMsFromFeed([...call.feed.attempts.values()]) === null) {
-      return null;
-    }
+  async #declineVerdict(call: StackCall): Promise<StackPoolVerdict | null> {
+    const attempts = [...call.feed.attempts.values()];
+    const waitAgrees = this.#readsDeclinePacing && (attempts.length === 0 || pacingRetryAfterMsFromFeed(attempts) !== null);
+    const heldAgrees = this.#readsDeclineHeld && heldFeed(attempts);
+    if (!waitAgrees && !heldAgrees) return null;
     const config = this.#input.config;
     const route = this.#route;
     const egress = this.#input.transport?.egress;
     if (config === null || route === null || egress === undefined) return null;
     const accounts = stackRouteAccountIds(config, route.vendor, route.upstream_model);
-    const ms = await queryStackPacingStatus(egress, accounts, route.upstream_model, this.#input.timers);
-    if (ms === null || !Number.isSafeInteger(ms) || ms < 1) return null;
-    return Math.min(ms, PEER_DECLINE_RETRY_AFTER_MAX_MS);
+    const verdict = await queryStackPacingStatus(egress, accounts, route.upstream_model, this.#input.timers);
+    if (verdict?.kind === "held") return heldAgrees ? verdict : null;
+    if (verdict?.kind === "wait" && waitAgrees && Number.isSafeInteger(verdict.ms) && verdict.ms >= 1) return { kind: "wait", ms: Math.min(verdict.ms, PEER_DECLINE_RETRY_AFTER_MAX_MS) };
+    return null;
   }
 
   /** The `end` frame, held to `peerEndSchema`'s rules by its outcome. */
-  #end(call: StackCall | null, ended: Ended, receipt: SignedReceipt | null, trace: StackTraceDto | null, declineRetryAfterMs: number | null): PeerEndDto {
+  #end(call: StackCall | null, ended: Ended, receipt: SignedReceipt | null, trace: StackTraceDto | null, declineVerdict: StackPoolVerdict | null): PeerEndDto {
     const dialed = ended.outcome !== "not_dialed";
     const attempts = call?.feed.dialed() ?? [];
     const served = ended.outcome === "served" || ended.outcome === "vendor_error" || ended.outcome === "cut" ? (call?.served?.n ?? attempts.at(-1)?.n ?? null) : null;
@@ -549,8 +585,10 @@ class BackendRun {
         : {}),
       // A container error before any vendor call (`not_dialed` + `relay_error_status`): carry its HTTP status to an entry
       // that reads `relay_status`, so token counts read 404/405/501 and generation requests treat relay-local 4xx as
-      // request-caused rather than a route availability failure.
-      ...(ended.outcome === "not_dialed" && ended.code === "relay_error_status" && call?.relayStatus !== null && call?.relayStatus !== undefined && this.#readsRelayStatus
+      // request-caused rather than a route availability failure. Not when egress refused the relay's own call for what
+      // it changed (`egressRefusedRelayChange`): the status passes on that refusal, the client's request did not cause
+      // it, and without `relay_status` the entry counts it against the route and tries the next one.
+      ...(ended.outcome === "not_dialed" && ended.code === "relay_error_status" && call?.relayStatus !== null && call?.relayStatus !== undefined && this.#readsRelayStatus && !call.egressRefusedRelayChange
         ? { relay_status: BigInt(call.relayStatus) }
         : {}),
       // A served buffered Codex answer's hosted tool calls, counted from its stream, to an entry that reads them.
@@ -559,7 +597,15 @@ class BackendRun {
       // vendor reached: a `relay_failed` whose feed could not tell asked no vendor for a known stream.
       ...(dialed && reached && this.#forcedStream && this.#readsStreamTiming ? { upstream_stream_timing: this.#streamTiming() } : {}),
       // Egress-verified pacing/rate-limit cooling wait on a `not_dialed` `relay_declined` end, to an entry that reads it.
-      ...(declineRetryAfterMs !== null ? { decline_retry_after_ms: BigInt(declineRetryAfterMs) } : {}),
+      ...(declineVerdict?.kind === "wait" ? { decline_retry_after_ms: BigInt(declineVerdict.ms) } : {}),
+      // Egress holds every active account of the route for its model, to an entry that reads it (`#declineVerdict`).
+      ...(declineVerdict?.kind === "held" ? { decline_held: true as const } : {}),
+      // The container's decline form on a `not_dialed` `relay_declined` end (503 `relay_declined`, 429
+      // `stack_account_cooling`), to an entry that reads it: only the 503 form without a pacing wait tells its client
+      // not to repeat the request once every route refused it.
+      ...(ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call?.declineStatus !== null && call?.declineStatus !== undefined && this.#readsDeclineStatus
+        ? { decline_status: BigInt(call.declineStatus) }
+        : {}),
     };
   }
 
@@ -612,13 +658,37 @@ class BackendRun {
       const trace = stackTraceOf({ relayId, requestStart: call.startedAt, calls: [call] });
       return trace === null ? null : stackTraceDtoOf(fitStackTrace(trace));
     } catch (error) {
-      console.error(JSON.stringify({ level: "error", event: "lane_stack_trace_failed", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }));
+      emitStructuredLog({ level: "error", event: "lane_stack_trace_failed", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }, { stream: "error" });
       return null;
     }
   }
 
   /** The attempt (S23): planned from the configuration, sent, its answer released into frames. */
-  async #attempt(): Promise<Ended> {
+  /** The client's bytes, handed out once to `#prepare`. */
+  #takeReceived(): Uint8Array {
+    const bytes = this.#received;
+    if (bytes === null) throw new Error("backend run: the client's bytes were already taken");
+    this.#received = null;
+    return bytes;
+  }
+
+  /**
+   * Parses the client's bytes, builds the container's and the StackCall that sends both: the one place that reads them.
+   * Its frame ends before the vendor's wait; what the answer paths need of the parse is the gate's request alone.
+   */
+  #prepare():
+    | Ended
+    | {
+        readonly call: StackCall;
+        readonly controller: AbortController;
+        readonly timer: ReturnType<BackendInput["timers"]["setTimeout"]>;
+        readonly deadline: number;
+        readonly stream: boolean;
+        readonly isCount: boolean;
+        readonly protocol: LaneProtocol;
+        readonly route: StackRelayRoute;
+        readonly gateRequest: GateRequest | null;
+      } {
     const input = this.#input;
     const { cfg, envelope, clock } = input;
     if (input.config === null) return { outcome: "not_dialed", code: "config_unready" };
@@ -626,13 +696,14 @@ class BackendRun {
     const route = this.#route!;
     const protocol = input.protocol;
     const isCount = input.countTokens === true;
+    const received = this.#takeReceived();
     let parsed: ParsedRequest | null = null;
     let bodyValue: Json;
     let stripModels = false;
     let stream = false;
     if (isCount) {
       if (protocol !== "anthropic_messages") return { outcome: "not_dialed", code: "protocol" };
-      const read = parseCountBodyHeld(protocol, input.body, cfg.bodyParseMaxBytes, true);
+      const read = parseCountBodyHeld(protocol, received, cfg.bodyParseMaxBytes, true);
       if (!read.ok || read.duplicateKeys) return { outcome: "not_dialed", code: "protocol" };
       const rawModel = countTarget(protocol, input.path, read.value);
       if (rawModel === undefined) return { outcome: "not_dialed", code: "protocol" };
@@ -645,8 +716,8 @@ class BackendRun {
     } else {
       // The entry parsed these bytes before it forwarded them; Tier B (> BODY_PARSE_MAX_BYTES) uses streaming layout
       // + DuplicateKeyScan so 32 MiB multimodal payloads never materialize a full conversation AST on the stack VM.
-      const tier = input.body.length <= cfg.bodyParseMaxBytes ? "A" : "B";
-      const held = parseHeld(protocol, tier, input.body, null, cfg.bodyParseMaxBytes, null, { detectDuplicates: true });
+      const tier = received.length <= cfg.bodyParseMaxBytes ? "A" : "B";
+      const held = parseHeld(protocol, tier, received, null, cfg.bodyParseMaxBytes, null, { detectDuplicates: true });
       if (held instanceof ApiError || held.duplicateKeys === true) return { outcome: "not_dialed", code: "protocol" };
       parsed = held;
       bodyValue = held.value;
@@ -663,7 +734,7 @@ class BackendRun {
       route,
       protocol,
       stream,
-      received: input.body,
+      received: received,
       value: bodyValue,
       stripModels,
       ...(input.state.timing === undefined ? {} : { maxBodyBytes: input.state.timing.bodyMaxBytes }),
@@ -682,7 +753,7 @@ class BackendRun {
       rid,
       endpointId: envelope.route.endpoint,
       protocol,
-      received: input.body,
+      received: received,
       forwarded: body.forwarded,
       query: stackRawQuery(input.request.url),
       // The client's own headers, as the entry passed them over the hop, under the same rule again.
@@ -719,6 +790,16 @@ class BackendRun {
       onRelayMaxBodyBytes: (headerValue) => input.state.observeRelayMaxBodyBytes?.(headerValue),
       onEgressMaxBodyBytes: (limitBytes) => input.state.noteEgressMaxBodyBytes?.(limitBytes),
     });
+    return { call, controller, timer, deadline, stream, isCount, protocol, route, gateRequest: parsed === null ? null : { request: parsed.canonical, body: parsed.value } };
+  }
+
+  async #attempt(): Promise<Ended> {
+    const input = this.#input;
+    // Everything that reads the client's or the container's bytes runs in #prepare, whose frame ends here: the vendor's
+    // wait below holds neither (StackCall hands them to egress and the relay POST and keeps no reference).
+    const prepared = this.#prepare();
+    if ("outcome" in prepared) return prepared;
+    const { call, controller, timer, deadline, stream, isCount, protocol, route, gateRequest } = prepared;
     this.#call = call;
     // S25 across the hop: the follow-up says `dialed` once the feed shows a vendor attempt.
     void (async () => {
@@ -733,9 +814,9 @@ class BackendRun {
       // potentially multi-minute SSE streaming so concurrent >4 MiB slots are not held by open streams.
       this.#input.share.releaseLargeBody();
       if (isCount) return await this.#countTokens(call, sent.response, deadline);
-      if (stream) return await this.#relayStream(call, sent.response, deadline, parsed!);
-      if (protocol === "open_ai_responses" && route.vendor === "chatgpt_codex") return await this.#codex(call, sent.response, deadline, parsed!);
-      return await this.#buffered(call, sent.response, deadline, parsed!);
+      if (stream) return await this.#relayStream(call, sent.response, deadline, gateRequest!);
+      if (protocol === "open_ai_responses" && route.vendor === "chatgpt_codex") return await this.#codex(call, sent.response, deadline, gateRequest!);
+      return await this.#buffered(call, sent.response, deadline, gateRequest!);
     } finally {
       input.timers.clearTimeout(timer);
     }
@@ -796,6 +877,13 @@ class BackendRun {
       // Nothing of the container's reaches the client: its answer is the entry's (another route, or Gray's error).
       this.#replacedError = true;
       this.#grayBody = true;
+      if (outcome.code === undefined && call.egressCheckFailed) {
+        // Gray's own S18 check failed on the relay's call: whatever the container answered after it is no fault of its
+        // own and no refusal of the request. The attempt is Gray's (its trace and checks say so); the entry tries the next
+        // route and counts it against nothing. Gray is told once the feed is whole (`noteStackCheck`).
+        call.fault = { by: "gray", why: "egress_control" };
+        return { outcome: "not_dialed", code: this.#readsCheckFailed ? EGRESS_CHECK_FAILED_CODE : "egress_control" };
+      }
       return { outcome: "not_dialed", code: outcome.code ?? fault?.why ?? "relay_transport" };
     }
     if (outcome.kind === "vendor_error") {
@@ -804,6 +892,13 @@ class BackendRun {
       // The vendor's error is the served attempt's answer, tied by its body digest (S32), not a replacement.
       await this.#data(outcome.body);
       return { outcome: "vendor_error", code: null };
+    }
+    if (await refusedAtBudgetUndialed(call)) {
+      // No vendor was asked: the entry tries another route, and answers the stack's capacity (503 `gateway_capacity`,
+      // `stack_capacity`, with Retry-After) when none is left.
+      this.#replacedError = true;
+      this.#grayBody = true;
+      return { outcome: "not_dialed", code: "egress_limit" };
     }
     const limited = call.feed.limited !== null;
     // Gray's own 502 (`lane_relay_failed`, or `upstream_unavailable` when the attempt's bound ended it), which the
@@ -845,12 +940,12 @@ class BackendRun {
   }
 
   /** A stream (S24 released events), primed to its commit and relayed as `InferenceRun.relay` relays one. */
-  async #relayStream(call: StackCall, response: Response, deadline: number, parsed: ParsedRequest): Promise<Ended> {
+  async #relayStream(call: StackCall, response: Response, deadline: number, gateRequest: GateRequest): Promise<Ended> {
     const { cfg, clock, protocol } = this.#input;
     const fragments: FragmentUse = protocol === "open_ai_responses" ? "repaired" : "forwarded";
     // The lane's trust gate over the request as it keeps it after admission, as `InferenceRun.prime` and `openStream` build
     // it: one inspector for the priming, a fresh one for the relay, which inspects the same frames again from the start.
-    const contract = this.#input.gate.contract({ request: parsed.canonical, body: parsed.value });
+    const contract = this.#input.gate.contract(gateRequest);
     const inspector = (): StreamInspector => {
       try {
         return this.#input.gate.stream(contract, Number.MAX_SAFE_INTEGER, false, fragments);
@@ -919,7 +1014,8 @@ class BackendRun {
       retained: this.#retained,
       onFirstContent: () => {},
       drainMs: 0,
-      stalledEnd: errorFrame(protocol, "client_read_timeout", 0n),
+      stalledEnd: () => this.#sequence.errorFrame(protocol, "client_read_timeout"),
+      sequence: this.#sequence,
     });
     // The answer's checks as the relay read them once the stream ended (`InferenceRun.relay`).
     this.#checks = end.checks;
@@ -940,18 +1036,18 @@ class BackendRun {
     // S24: a container whose answer stopped matching the feed, or egress's cut at its budget, ends the stream with
     // the lane's own error; a vendor stream that was cut keeps the relay's own code.
     const code = relayFaulted(call.fault, call.feed.limited !== null) ? LANE_RELAY_FAILED : end.code;
-    client.end(errorFrame(protocol, code, 0n));
+    client.end(this.#sequence.errorFrame(protocol, code));
     this.#replacedError = true;
     await pumped;
     return this.#cut(call, end.code === PEER_GATE_REFUSED);
   }
 
   /** A buffered answer, passed through `AnswerRelay` as `InferenceRun.nativeAnswer` passes one. */
-  async #buffered(call: StackCall, response: Response, deadline: number, parsed: ParsedRequest): Promise<Ended> {
+  async #buffered(call: StackCall, response: Response, deadline: number, gateRequest: GateRequest): Promise<Ended> {
     const { cfg, clock, protocol } = this.#input;
     if (response.body === null) return this.#uncommitted(call);
     let pumped: Promise<void> = Promise.resolve();
-    const contract = this.#input.gate.contract({ request: parsed.canonical, body: parsed.value });
+    const contract = this.#input.gate.contract(gateRequest);
     const answerInspector = this.#input.gate.answer(contract, protocol, Number.MAX_SAFE_INTEGER);
     const relay = new AnswerRelay({
       protocol,
@@ -1038,9 +1134,9 @@ class BackendRun {
   }
 
   /** A buffered Codex request (D129): the terminal event's `response`, as `InferenceRun.codexAnswer` answers it. */
-  async #codex(call: StackCall, response: Response, deadline: number, parsed: ParsedRequest): Promise<Ended> {
+  async #codex(call: StackCall, response: Response, deadline: number, gateRequest: GateRequest): Promise<Ended> {
     const { cfg, clock, protocol } = this.#input;
-    const contract = this.#input.gate.contract({ request: parsed.canonical, body: parsed.value });
+    const contract = this.#input.gate.contract(gateRequest);
     // The stream's inspector, for the checks of a stream that ends before its terminal event, gated as
     // `InferenceRun.codexAnswer` makes it (the whole stream is held for the client's one answer).
     let inspector: StreamInspector;
@@ -1168,7 +1264,7 @@ class BackendRun {
     });
     try {
       addStackReceipt(builder, {
-        receivedHash: bodyHashOf(input.body),
+        receivedHash: this.#receivedHash,
         peerEntry: { keysetDigest: envelope.entry, receiptId: envelope.receipt_id, rid: envelope.rid, n: envelope.n },
         calls: [call],
         returned: this.#returned(call, ended),
@@ -1178,7 +1274,7 @@ class BackendRun {
     } catch (error) {
       // What the grammar refused, a closed word: `end` names it to an entry that reads it (`receipt_refused`).
       this.#receiptRefused = receiptProblem(error);
-      console.error(JSON.stringify({ level: "error", event: "lane_backend_receipt_failed", rid: envelope.rid, error: error instanceof Error ? error.name : "error", problem: this.#receiptRefused }));
+      emitStructuredLog({ level: "error", event: "lane_backend_receipt_failed", rid: envelope.rid, error: error instanceof Error ? error.name : "error", problem: this.#receiptRefused }, { stream: "error" });
       return null;
     }
   }
@@ -1290,6 +1386,19 @@ async function readBoundedWithin(
 }
 
 /**
+ * Whether egress refused the call at its budget before any vendor was dialed: its `refused` record (`egress_limit`),
+ * never an answer it cut at its budget (`end` `egress_limit`, after a vendor answered), with no attempt dialed. The rid
+ * is ended at egress first (`close`), so the container cannot dial after the refusal and be lost to the entry's next
+ * route; only a feed that then read through `done` with no attempt dialed says so, as `StackCall.decided` confirms a
+ * call not dialed. A retry the container made after the refusal stays Gray's 502: a vendor was asked.
+ */
+async function refusedAtBudgetUndialed(call: StackCall): Promise<boolean> {
+  if (call.feed.limited?.refused?.code !== "egress_limit" || call.feed.dialed().length > 0) return false;
+  await call.close();
+  return call.feed.done && call.feed.dialed().length === 0;
+}
+
+/**
  * The word `end.receipt_refused` gives for a receipt that was not signed: the receipt grammar's first problem (a
  * `ReceiptError` `invalid_event_log`, whose message is each problem's code and description, `; `-separated), else the
  * error's own code (`ReceiptError.code`), else `receipt_failed`. A closed lower-case word, never content.
@@ -1340,4 +1449,14 @@ export function peerUsageOf(raw: Json): PeerEndDto["usage"] {
   } catch {
     return null;
   }
+}
+
+/**
+ * What a call whose feed is whole says of Gray's own S18 check: failed on Gray's side on any of its calls (egress's
+ * `check_failed`, whatever came after it), else passed (egress accepted a call), else neither.
+ */
+export function stackCheckSeen(call: StackCall): StackCheckSeen {
+  const attempts = [...call.feed.attempts.values()];
+  if (attempts.some((attempt) => attempt.refused?.checkFailed === true)) return "failed";
+  return attempts.some((attempt) => attempt.accepted !== null) ? "passed" : "none";
 }

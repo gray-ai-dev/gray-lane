@@ -12,6 +12,7 @@ import {
   type Snapshot,
 } from "@gray/snapshot";
 import { parseSerde } from "@gray/json";
+import { LANE_BACKGROUND_CALL_MS } from "@gray/lane-wire";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
 import { BridgeCallError } from "./remote/client.ts";
 import { LaneFetchRefusal } from "./fetch-refusal.ts";
@@ -46,8 +47,11 @@ export const ROUTES_CONTROL_URL = "http://egress/v1/routes";
 /** The fixed host of a `/route/` request: egress ignores it and takes the host from the table (design 4.1). */
 export const ROUTE_ORIGIN = "http://route.gray.invalid";
 
-/** The bound of one background call: the bridge's background reads' (`remote/background.ts` BACKGROUND_CALL_MS). */
-const CALL_MS = 15_000;
+/**
+ * The bound of one background call: the bridge's background reads' bound (`remote/background.ts` BACKGROUND_CALL_MS),
+ * `@gray/lane-wire`'s LANE_BACKGROUND_CALL_MS. test/lane/deadline-chain.test.ts holds the deadlines around it.
+ */
+export const ROUTES_CALL_MS = LANE_BACKGROUND_CALL_MS;
 /** The keys fetched at once after a snapshot change (a bound on the bridge's and the console's load, not a measure). */
 const PREFETCH_CONCURRENCY = 4;
 /** A row's lifetime as pushed: egress's most (an hour); the table is pushed again when half of it is gone. */
@@ -87,7 +91,7 @@ export interface EntryEndpointRoutesDeps {
   readonly credential: (endpointId: string, generation: number, timeoutMs: number) => Promise<Uint8Array>;
   readonly clock: () => number;
   readonly log: (line: Record<string, unknown>) => void;
-  /** The background call bound (CALL_MS by default; a test's own). */
+  /** The background call bound (ROUTES_CALL_MS by default; a test's own). */
   readonly callMs?: number;
 }
 
@@ -127,7 +131,7 @@ export class EntryEndpointRoutes {
 
   constructor(deps: EntryEndpointRoutesDeps) {
     this.#deps = deps;
-    this.#callMs = deps.callMs ?? CALL_MS;
+    this.#callMs = deps.callMs ?? ROUTES_CALL_MS;
     this.#epoch = deps.clock();
   }
 
@@ -197,7 +201,7 @@ export class EntryEndpointRoutes {
    * (the table's snapshot is another), or its last fetch failed within its rest (the console refused it, or the bridge
    * did not answer): the attempt passes its route over as `route_inactive`.
    *
-   * A fetch the attempt starts has the background bound (CALL_MS), as a prefetch has, whatever the attempt waits: an
+   * A fetch the attempt starts has the background bound (ROUTES_CALL_MS), as a prefetch has, whatever the attempt waits: an
    * attempt that stops waiting lets it go on, so the key is in memory for the next attempt. Cut at the attempt's own
    * wait, a cold `endpoint.credential` slower than that wait never landed, and its failure rested the key five seconds
    * (staging 2026-11-18, lane release V: a replica's first request to a quick route was 503 with no attempt).

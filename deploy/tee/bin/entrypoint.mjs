@@ -564,6 +564,9 @@ export function peerLayout(env, stack) {
   const tunables = PEER_TUNABLE_NAMES.filter((name) => (env[name] ?? "") !== "");
   if (stack !== null && flag !== "") fail("LANE_PEERS is set in the relay-stack layout: a relay stack VM is never an entry");
   if (stack !== null && tunnelTicketPublicKey !== "") fail("LANE_TUNNEL_TICKET_PUBLIC_KEY is an entry's setting, never set in the relay-stack layout");
+  const privatePools = env.LANE_PRIVATE_POOLS ?? "";
+  if (stack !== null && privatePools !== "") fail("LANE_PRIVATE_POOLS is an entry's setting, never set in the relay-stack layout");
+  if (!["", "on", "off"].includes(privatePools)) fail("LANE_PRIVATE_POOLS is on or off");
   if (stack !== null && tunables.length > 0) fail(`${tunables.join(", ")} ${tunables.length === 1 ? "is an entry's setting" : "are an entry's settings"}, never set in the relay-stack layout`);
   if (release !== "" || freshness !== "") {
     if (!RELEASE_KEY.test(release) || !RELEASE_KEY.test(freshness)) fail(`${RELEASE_KEY_NAMES.join(" and ")} are both set, each 64 lower-case hex (the environment's release and freshness public keys)`);
@@ -575,12 +578,13 @@ export function peerLayout(env, stack) {
   }
   if (flag === "true" && release === "") fail(`LANE_PEERS is true without ${RELEASE_KEY_NAMES.join(" and ")}: an entry verifies the stack list with them`);
   for (const name of tunables) if (!/^[1-9][0-9]*$/.test(env[name])) fail(`${name} is a whole number of milliseconds`);
-  if (flag === "" && release === "" && tunnelTicketPublicKey === "" && tunables.length === 0) return null;
+  if (flag === "" && release === "" && tunnelTicketPublicKey === "" && privatePools === "" && tunables.length === 0) return null;
   return {
     peers: flag,
     releasePublicKey: release,
     releaseFreshnessPublicKey: freshness,
     ...(tunnelTicketPublicKey === "" ? {} : { tunnelTicketPublicKey }),
+    ...(privatePools === "" ? {} : { privatePools }),
     tunables: Object.fromEntries(tunables.map((name) => [name, env[name]])),
   };
 }
@@ -602,6 +606,7 @@ export function peerFragments(peers) {
   if (peers.peers !== "") lines.push(text("LANE_PEERS", peers.peers));
   if (peers.releasePublicKey !== "") lines.push(text("LANE_RELEASE_PUBLIC_KEY", peers.releasePublicKey), text("LANE_RELEASE_FRESHNESS_PUBLIC_KEY", peers.releaseFreshnessPublicKey));
   if (typeof peers.tunnelTicketPublicKey === "string" && peers.tunnelTicketPublicKey !== "") lines.push(text("LANE_TUNNEL_TICKET_PUBLIC_KEY", peers.tunnelTicketPublicKey));
+  if (typeof peers.privatePools === "string" && peers.privatePools !== "") lines.push(text("LANE_PRIVATE_POOLS", peers.privatePools));
   for (const [name, value] of Object.entries(peers.tunables)) lines.push(text(name, value));
   return { PEER_BINDINGS: lines.join("\n") };
 }

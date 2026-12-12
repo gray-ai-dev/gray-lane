@@ -1,4 +1,5 @@
 import type { GatewayConfig } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf } from "@gray/errors";
 import { newRequestId } from "@gray/ledger-keys";
 import { API_FORWARD_HEADER, ENTRY_FORWARD_HEADER, FORWARD_KEY_SHA256_HEADER, signForwardMark, VIA_ENTRY_HEADER, type BridgeSigner } from "@gray/lane-wire";
@@ -175,12 +176,12 @@ export async function forwardToApi(request: Request, url: URL, forward: ApiForwa
     // The entry's container log is readable outside the VM (deploy/tee/IMPLEMENTATION_NOTES.md §9, "public_logs"): the
     // path's kind, never the client's path (which carries ids and whatever a client put after the prefix), and the
     // error's class, never its message.
-    console.error(JSON.stringify({ level: "error", event: "lane_api_forward_failed", method: request.method, kind: forwardedKind(url.pathname), code: thrown instanceof Error ? thrown.name : "error" }));
+    emitStructuredLog({ level: "error", event: "lane_api_forward_failed", method: request.method, kind: forwardedKind(url.pathname), code: thrown instanceof Error ? thrown.name : "error" }, { stream: "error" });
     return unreachable(context);
   }
   if (answer.status < 200 || answer.status > 599) {
     await answer.body?.cancel().catch(() => undefined);
-    console.error(JSON.stringify({ level: "error", event: "lane_api_forward_failed", method: request.method, kind: forwardedKind(url.pathname), status: answer.status }));
+    emitStructuredLog({ level: "error", event: "lane_api_forward_failed", method: request.method, kind: forwardedKind(url.pathname), status: answer.status }, { stream: "error" });
     return unreachable(context);
   }
   const out = forwardedAnswerHeaders(answer.headers);

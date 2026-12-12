@@ -3,6 +3,7 @@
  * the lane's refusals of a body, the routing preference and parameters taken out of it, the key's model scope, a
  * request forwarded to the confidential entry, a model check's ticket, and the loop over the models the customer listed.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { Placement } from "@gray/content";
 import { ApiError } from "@gray/errors";
 import { type Json, type JsonObject, isObject } from "@gray/json";
@@ -31,6 +32,7 @@ import {
   laneJsonPoolBounds,
   laneRawBodyCap,
   largeBodyGate,
+  gatewayMemoryCapacityError,
 } from "../lane/body-limits.ts";
 import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
@@ -89,7 +91,7 @@ export async function openContent(run: IntakeRun, placement: Placement, snapshot
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
       background: (p) => run.ctx.waitUntil(p),
       retained: run.retained,
-      log: (event) => (event.level === "alert" ? console.error : console.warn)(JSON.stringify(event)),
+      log: (event) => emitStructuredLog(event, { stream: event.level === "alert" ? "error" : "warn" }),
     },
     snapshot,
     placement,
@@ -242,7 +244,7 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     } else if (!jsonReserve.settle(body.length)) {
       jsonReserve.release();
       run.retained.set("request_body", 0);
-      return refuse(run, new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"), "body");
+      return refuse(run, gatewayMemoryCapacityError(), "body");
     }
   }
   const bodyRead = clock();
@@ -651,18 +653,20 @@ export async function forwardToEntry(run: IntakeRun, entry: EntryChatForward, bo
     );
   } catch (error) {
     bodyDone();
-    console.error(JSON.stringify({ level: "error", event: "lane_entry_unreachable", request_id: run.requestId, error: error instanceof Error ? error.message : String(error) }));
+    emitStructuredLog({ level: "error", event: "lane_entry_unreachable", request_id: run.requestId, error: error instanceof Error ? error.message : String(error) }, { stream: "error" });
     return refuse(run, entryUnreachable(), "preference");
   }
   if (!entryAnswerUsable(answer)) {
     bodyDone();
     await answer.body?.cancel().catch(() => undefined);
-    console.error(JSON.stringify({ level: "error", event: "lane_entry_unreachable", request_id: run.requestId, status: answer.status }));
+    emitStructuredLog({ level: "error", event: "lane_entry_unreachable", request_id: run.requestId, status: answer.status }, { stream: "error" });
     return refuse(run, entryUnreachable(), "preference");
   }
   // Its place in the count is given back once, by whoever took the request's end (`forwarded`, or `record` before it).
   const counted = forwarded(run);
-  console.log(JSON.stringify({ level: "info", event: "chat_forwarded_to_entry", request_id: run.requestId, status: answer.status }));
+  if (answer.status < 200 || answer.status >= 300) {
+    emitStructuredLog({ level: "warn", event: "chat_forwarded_to_entry", request_id: run.requestId, status: answer.status }, { stream: "warn" });
+  }
   return forwardedAnswer(answer, () => {
     bodyDone();
     if (counted) run.deps.load.leave();
@@ -750,14 +754,14 @@ export async function takeModelCheck(run: IntakeRun, snapshot: GatewaySnapshot, 
  * 503 `billing_admission_unavailable`, never free, said at warn level with why.
  */
 export function ticketStoreUnavailable(run: IntakeRun, reason: TicketStoreUnavailable): Response {
-  console.warn(JSON.stringify(laneSafeLog({ level: "warn", event: "model_check_ticket_store_unavailable", request_id: run.requestId, reason })));
+  emitStructuredLog(laneSafeLog({ level: "warn", event: "model_check_ticket_store_unavailable", request_id: run.requestId, reason }), { stream: "warn" });
   return refuse(run, admissionUnavailable(), "preference");
 }
 
 /** A ticket that made no model check, said with its reason and the request's id only: never the ticket or any of its claims. */
 export function ticketRefused(run: IntakeRun, reason: TicketRefusal): void {
   const line = { level: "warn", event: "model_check_ticket_refused", request_id: run.requestId, reason };
-  console.warn(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+  emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "warn" });
 }
 
 /**

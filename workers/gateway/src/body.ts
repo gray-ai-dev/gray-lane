@@ -6,6 +6,7 @@ import { isDisabledBucket, LaneContentDisabled } from "./lane/deps.ts";
 import { formatMiB } from "./lane/peer-model.ts";
 import type { ContentBucket } from "./outbound.ts";
 import { SPOOL_PREFIX, Spool, spoolPartBytes } from "./spool.ts";
+import { gatewayMemoryCapacityError } from "./lane/body-limits.ts";
 
 export { formatMiB };
 
@@ -381,7 +382,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   if (initialBufferSize !== null && initialBufferSize > 0 && limits.reserve !== undefined && !limits.reserve(initialBufferSize)) {
     releaseLarge();
     await reader.cancel().catch(() => {});
-    return { ok: false, error: new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory") };
+    return { ok: false, error: gatewayMemoryCapacityError() };
   }
   let buffer: Uint8Array | null = initialBufferSize !== null ? new Uint8Array(initialBufferSize) : null;
   let spooled: Spool | null = null;
@@ -425,7 +426,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   };
   const reserveOrFail = async (bytes: number): Promise<BodyRead | null> => {
     if (limits.reserve !== undefined && !limits.reserve(bytes)) {
-      return await fail(new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"));
+      return await fail(gatewayMemoryCapacityError());
     }
     return null;
   };

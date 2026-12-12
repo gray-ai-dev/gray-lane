@@ -28,6 +28,7 @@ import { PROJECTION_NODE_BYTES, type Protocol, SCAN_KEY_ENTRY_BYTES, type ScanLi
 import { type ClientPresence, ClientStream, type StreamTimers } from "./client.ts";
 import { drainLivenessSilenceMs, hasNonWhitespaceBinaryBytes, hasNonWhitespaceTextBytes, UpstreamReader } from "./relay.ts";
 import type { AnswerShare, Retained } from "./retained.ts";
+import { gatewayMemoryCapacityError } from "./lane/body-limits.ts";
 
 /**
  * The answer of a model API request the confidential entry serves on a provider's own API
@@ -640,7 +641,7 @@ export class JsonPassAnswer extends Relay {
       if (this.o.isolate !== undefined && !this.o.isolate.hold(weight, cfg.answerHeldMaxBytes)) {
         this.upstream.cancel();
         return this.failed(
-          new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"),
+          gatewayMemoryCapacityError(),
           "gateway_capacity",
           `the answers in flight in this isolate would keep more than the ${cfg.answerHeldMaxBytes} bytes the gateway holds of them together`,
           null,
@@ -727,7 +728,7 @@ export class AudioPassAnswer extends Relay {
       if (this.o.isolate !== undefined && !this.o.isolate.hold(this.pendingBytes, cfg.answerHeldMaxBytes)) {
         this.upstream.cancel();
         return this.failed(
-          new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"),
+          gatewayMemoryCapacityError(),
           "gateway_capacity",
           `the answers in flight in this isolate would keep more than the ${cfg.answerHeldMaxBytes} bytes the gateway holds of them together`,
           null,
@@ -1168,7 +1169,7 @@ export class SsePassAnswer extends Relay {
         this.upstream.cancel();
         const own = weight > cfg.answerHeldMaxBytes;
         return this.failed(
-          new ApiError(own ? 502 : 429, own ? "upstream_body_limit" : "gateway_capacity").withMeta("limit_source", "gateway_memory"),
+          own ? new ApiError(502, "upstream_body_limit").withMeta("limit_source", "gateway_memory") : gatewayMemoryCapacityError(),
           own ? "upstream_body_limit" : "gateway_capacity",
           `the stream kept ${weight} bytes, past what the gateway holds of ${own ? "one answer" : "the answers in flight together"}`,
           null,

@@ -39,6 +39,19 @@ export const CREDIT_REFUND_CREDITED_STATES = [
   "resolved_credited",
 ] as const;
 
+/**
+ * Credited by an on-chain `Refunded` event: the jobs' scan delivers it to the account root as top-up
+ * `refunded:<refund_id>` (credit/src/api/account-root.ts), which the root holds once the event's block is final.
+ * The credited states that carry a transaction.
+ */
+export const CREDIT_REFUND_CHAIN_CREDITED_STATES = ["refunded", "resolved_credited"] as const satisfies readonly CreditRefundState[];
+
+/**
+ * Credited by Gray at the account root (jobs/src/refund-credits.ts) as top-up `refunded:<refund_id>`, with no
+ * transaction; `root_credited_ms` says the root took it.
+ */
+export const CREDIT_REFUND_ROOT_CREDITED_STATES = ["credited"] as const satisfies readonly CreditRefundState[];
+
 /** States requiring a non-null `detail` column (`credit_refunds_check2`). */
 export const CREDIT_REFUND_DETAIL_REQUIRED_STATES = [
   "cancelled",

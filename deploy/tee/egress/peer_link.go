@@ -29,10 +29,11 @@ const (
 )
 
 // dialPeerLink asks peerlink for a stream to (target.relay, target.digest) and answers the connection and the
-// session id peerlink named. ctx carries -peer-link-connect-timeout. peerlink's two refusals are their own codes with
-// sent 0 (§3.7): peer_session_missing (no session for the keyset; routing skips the peer, §3.6) and
-// peer_session_refused (the VM refused the stream, §3.4's backlog); anything else that keeps a stream from opening
-// is peer_connect_failed, as the TCP connect it replaces.
+// session id peerlink named. ctx carries -peer-link-connect-timeout. peerlink's three refusals are their own codes with
+// sent 0 (§3.7): peer_session_missing (no session for the keyset; routing skips the peer, §3.6), peer_session_full
+// (every session at its stream cap, or the VM's accept backlog full: capacity, §3.4) and peer_session_refused (the VM
+// refused the stream otherwise); anything else that keeps a stream from opening is peer_connect_failed, as the TCP
+// connect it replaces.
 func (s *server) dialPeerLink(ctx context.Context, target peerTarget) (net.Conn, string, error) {
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "unix", s.cfg.peerLink)
@@ -75,7 +76,7 @@ func (s *server) dialPeerLink(ctx context.Context, target peerTarget) (net.Conn,
 		code := errPeerConnectFailed
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			switch refusal := resp.Header.Get(peerLinkErrorHeader); refusal {
-			case errPeerSessionMissing, errPeerSessionRefused:
+			case errPeerSessionMissing, errPeerSessionRefused, errPeerSessionFull:
 				code = refusal
 			}
 		}

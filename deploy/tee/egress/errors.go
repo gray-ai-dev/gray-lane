@@ -29,6 +29,7 @@ const (
 	// only response that names anything from the request: the JSON pointer of the first difference S18
 	// did not allow, never a value.
 	errStackRequestUnknown      = "stack_request_unknown"
+	errStackRequestCommitted    = "stack_request_committed"
 	errStackCredentialUnknown   = "stack_credential_unknown"
 	errStackAttemptsExceeded    = "stack_attempts_exceeded"
 	errStackRewriteRefused      = "stack_rewrite_refused"
@@ -73,11 +74,13 @@ const (
 	errPeerAttestRefused   = "peer_attest_refused"
 	errPeerControlInvalid  = "peer_control_invalid"
 	errPeerPinsStale       = "peer_pins_stale"
-	// A channel peer's two dial codes (docs/design/relay-outbound-only.md §3.6, §3.7), both sent 0: peerlink has
-	// no session for the (relay, keyset), or the stack VM refused the stream (its backlog, or its lane did not take
-	// the local connection).
+	// A channel peer's dial codes (docs/design/relay-outbound-only.md §3.6, §3.7), all sent 0: peerlink has no
+	// session for the (relay, keyset); the stack VM refused the stream (its lane did not take the local connection, or
+	// it did not answer within peerlink's open bound); or every session was full (peerlink's per-session stream cap, or
+	// the stack VM's accept backlog), which is capacity, not a fault of the hop.
 	errPeerSessionMissing = "peer_session_missing"
 	errPeerSessionRefused = "peer_session_refused"
+	errPeerSessionFull    = "peer_session_full"
 
 	// The endpoint routes' codes (endpoint_routes.go; docs/design/lane-provider-routes.md §4). route_unknown is an id
 	// with no live row, a 502 like peer_unpinned: nothing was dialed, and a listener that serves /route/ cannot answer
@@ -160,10 +163,10 @@ func refusalStatus(code string) int {
 		return http.StatusTooManyRequests
 	case errStackRewriteRefused, errStackRouteRefused, errStackHeaderRefused, errStackHighRiskBetaRefused, errStackIdentityMismatch, errStackHelloRefused:
 		return http.StatusUnprocessableEntity
-	case errStackRequestExists, errStackFeedBusy, errStackAccountsStale, errStackCoolingStale, errPeerPinsStale, errStackOpsAckStale,
+	case errStackRequestExists, errStackRequestCommitted, errStackFeedBusy, errStackAccountsStale, errStackCoolingStale, errPeerPinsStale, errStackOpsAckStale,
 		errRoutesStale:
 		return http.StatusConflict
-	case errStackRequestsFull, errEgressLimit, errStackTestsBusy, errStackTunnelReady, errStackRelayNotReady:
+	case errStackRequestsFull, errEgressLimit, errStackTestsBusy, errStackTunnelReady, errStackRelayNotReady, errPeerSessionFull:
 		return http.StatusServiceUnavailable
 	// The hop's own failures are 502 like a vendor connection's: the peer was not reached, or failed.
 	case errPeerUnpinned, errPeerConnectFailed, errPeerTLSFailed, errPeerPinMismatch, errPeerFailedAfterSend, errPeerTimeout,

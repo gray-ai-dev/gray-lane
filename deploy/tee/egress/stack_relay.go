@@ -89,6 +89,14 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// holds no budget past the rid.
 	_ = controller.SetWriteDeadline(req.expiresAt)
 	counted := req.countCall()
+	checkSlotHeld := counted
+	if checkSlotHeld {
+		defer func() {
+			if checkSlotHeld {
+				req.finishCheck()
+			}
+		}()
+	}
 	// resolved is the call's account once the credential check passed; a refusal after it names the account.
 	// cooled is the entry a stack_account_cooling refusal answers with.
 	var resolved *stackAccount
@@ -96,10 +104,25 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	var cooledFromPacing bool
 	var cooledCapMS int64
 	var refusalDetail string
+	var refusalToolClass string
+	var refusalToolsURLSubfields bool
+	var refusalCheckFailed bool
 	refuse := func(code, path, header string) {
 		if counted {
 			record := feedRefused{T: "refused", Code: code, Path: path, Header: header,
 				Class: stackRefusalClass(code, resolved != nil && resolved.spec != nil)}
+			if code == errStackRewriteRefused {
+				if refusalToolClass != "" {
+					record.ToolClass = refusalToolClass
+				}
+				if refusalToolsURLSubfields {
+					record.ToolsURLSubfields = true
+				}
+				if refusalCheckFailed && path == "" {
+					record.CheckFailed = true
+					record.Class = classGrayEnded
+				}
+			}
 			if resolved != nil {
 				record.AccountID, record.ProxyID = &resolved.id, resolved.proxyID
 			}
@@ -181,20 +204,58 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		bHold.free()
 	})
 	defer letGo()
-	// A call in a vendor tunnel whose hello offers HTTP/2 may get an HTTP/2 vendor connection through a proxy too.
-	// Its window is the one the vendor connection announces: relayStreamWindow on the direct transport, the
-	// learned preface's on a mirrored HTTP/2 connection (mirrorStreamWindow).
+	// A call in a vendor tunnel routes through s.mirror (HTTP/2 with dynamic StreamBudget when hello.h2,
+	// or HTTP/1.1 otherwise). On mirrored HTTP/2, unread response DATA chunks are charged dynamically in
+	// stdhttp2's dataBuffer, so upfront reservation is only the frame read buffer (mirrorUpfrontBytes);
+	// on direct HTTP/2 (stdlib net/http), upfront reservation is relayDirectStreamWindow (64 KiB).
 	hello := mirroredHelloOf(r.Context())
 	var window int64
-	if account.spec == nil {
-		window = relayStreamWindow
+	mirroredH2Dynamic := false
+	switch {
+	case hello != nil && s.mirror != nil:
+		if hello.h2 {
+			if s.mirror.streamBudget != nil {
+				window = mirrorUpfrontBytes(s.cfg, hello)
+				mirroredH2Dynamic = true
+			} else {
+				window = mirrorStreamWindow(s.cfg, hello)
+			}
+		}
+	case account.spec == nil:
+		window = relayDirectStreamWindow
 	}
-	if hello != nil && hello.h2 {
-		window = max(window, mirrorStreamWindow(s.cfg, hello))
+	callBytes := max(headerBytes(r.Header), headerBytes(relayHeader)) + relayCallBytes(window)
+	dialLimit := s.stack.dialLimit
+	if mirroredH2Dynamic {
+		dialLimit = s.stack.dialLimitMirroredH2
 	}
-	if !hold.grow(max(headerBytes(r.Header), headerBytes(relayHeader)) + relayCallBytes(window)) {
-		refuse(errEgressLimit, "", "")
-		return
+	if !hold.growWithin(callBytes, dialLimit) {
+		waitCtx, waitCancel := s.stack.lease.withContext(r.Context())
+		stopReqWait := context.AfterFunc(req.ctx, waitCancel)
+		admitted := hold.growWithWait(waitCtx, callBytes, dialLimit, s.stack.dialWaitUntil(req.expiresAt), s.stack.dialQueueMax)
+		stopReqWait()
+		waitCancel()
+		if !admitted {
+			if req.ctx.Err() != nil {
+				s.stack.health.requestUnknown.Add(1)
+				entry.Error = errStackRequestUnknown
+				writeRefusal(rec, errStackRequestUnknown)
+				return
+			}
+			if s.stack.leaseEnded() {
+				refuse(errStackCredentialUnknown, "", "")
+				return
+			}
+			refuse(errEgressLimit, "", "")
+			return
+		}
+	}
+	if mirroredH2Dynamic {
+		s.stack.activeMirroredH2.Add(1)
+		defer func() {
+			s.stack.activeMirroredH2.Add(-1)
+			s.stack.budget.notify()
+		}()
 	}
 	oauth := plan.route.name == "/anthropic" && callType == "oauth_access_token"
 	// The relay's header values reach the vendor, recorded (stack_changes.go), for every customer; `relay_changes`
@@ -282,32 +343,102 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		refuse(code, "", "")
 		return
 	}
+	bodySHA256 := sha256Hex(body)
 	var (
-		answer         json.RawMessage
-		refusedPath    string
-		detail         stackCheckDetail
-		hasCheckDetail bool
+		accepted         stackAcceptance
+		bodyMeta         *stackBodyChangesMeta
+		appendedTexts    []stackAppendedText
+		attemptModel     *stackAttemptModel
+		attemptCommitted *stackCommittedCheck
 	)
-	if s.stack.checkDetailed != nil {
-		detail, refusedPath, err = s.stack.checkDetailed(req.protocol, req.received, body, req.rewrite)
-		answer = detail.answer
-		hasCheckDetail = true
+	received, committed, receivedReleased, ridClosed := req.snapshotReceived()
+	if ridClosed {
+		// The rid ended in the window between the ctx check and snapshotReceived: leave no feed record.
+		s.stack.health.requestUnknown.Add(1)
+		entry.Error = errStackRequestUnknown
+		writeRefusal(rec, errStackRequestUnknown)
+		return
+	}
+	if receivedReleased {
+		if committed == nil || bodySHA256 != committed.bodySHA256 {
+			// req.received was intentionally released once an earlier attempt received a 2xx vendor response
+			// head, so egress cannot re-run S18 against the customer's original body. Fail closed with 409
+			// stack_request_committed and zero vendor contact, and emit no `refused` feed record (like
+			// stack_attempts_exceeded and stack_request_unknown): emitting stack_rewrite_refused would falsely
+			// blame the relay with class relay_refused, while adding a new code to `refused` feed records would
+			// break @gray/attest's closed STACK_CHECK_REFUSAL_CODES, @gray/lane-wire's STACK_TRACE_REFUSAL_CODES,
+			// and published gray-lane-verify receipts.
+			entry.Error = errStackRequestCommitted
+			writeRefusal(rec, errStackRequestCommitted)
+			return
+		}
+		accepted = committed.accepted
+		bodyMeta = committed.bodyMeta
+		appendedTexts = committed.appendedTexts
+		attemptModel = committed.model
+		attemptCommitted = committed
 	} else {
-		answer, refusedPath, err = s.stack.check(req.protocol, req.received, body, req.rewrite)
+		var (
+			answer         json.RawMessage
+			refusedPath    string
+			detail         stackCheckDetail
+			hasCheckDetail bool
+		)
+		if s.stack.checkDetailed != nil {
+			detail, refusedPath, err = s.stack.checkDetailed(req.protocol, received, body, req.rewrite)
+			answer = detail.answer
+			hasCheckDetail = true
+		} else {
+			answer, refusedPath, err = s.stack.check(req.protocol, received, body, req.rewrite)
+		}
+		var compatToolsRefusal bool
+		if err == nil && refusedPath == "" {
+			// An OpenAI-compatible vendor's own kept members and tool types, on top of the protocol's (vendors.go).
+			refusedPath = compatKeptRefusal(plan.route.name, received, body)
+			compatToolsRefusal = strings.HasPrefix(refusedPath, "/tools/")
+		}
+		// Drop the local reference to received's backing array before dialing or streaming so GC can reclaim
+		// it as soon as finishCheck or a 2xx response releases req.received.
+		received = nil
+		if err != nil || refusedPath != "" {
+			if err == nil {
+				if hasCheckDetail {
+					refusalToolClass = detail.refusedToolClass
+					refusalToolsURLSubfields = detail.toolsURLSubfields
+				}
+				if compatToolsRefusal {
+					refusalToolsURLSubfields = true
+				}
+			}
+			refusalCheckFailed = stackCheckFailedOnGray(err)
+			refuse(errStackRewriteRefused, refusedPath, "")
+			return
+		}
+		// The two arrays go into the record as they are; any other answer is a check that failed.
+		var ok bool
+		accepted, ok = parseStackAcceptance(answer)
+		if !ok {
+			// The check answered other than its acceptance: Gray's own failure, not the relay's body.
+			refusalCheckFailed = true
+			refuse(errStackRewriteRefused, "", "")
+			return
+		}
+		if hasCheckDetail {
+			bodyMeta = detail.bodyChangesMeta
+			appendedTexts = detail.appendedTexts
+			attemptModel = detail.model
+		}
+		attemptCommitted = &stackCommittedCheck{
+			bodySHA256:    bodySHA256,
+			accepted:      accepted,
+			bodyMeta:      bodyMeta,
+			appendedTexts: appendedTexts,
+			model:         attemptModel,
+		}
 	}
-	if err == nil && refusedPath == "" {
-		// An OpenAI-compatible vendor's own kept members and tool types, on top of the protocol's (vendors.go).
-		refusedPath = compatKeptRefusal(plan.route.name, req.received, body)
-	}
-	if err != nil || refusedPath != "" {
-		refuse(errStackRewriteRefused, refusedPath, "")
-		return
-	}
-	// The two arrays go into the record as they are; any other answer is a check that failed.
-	accepted, ok := parseStackAcceptance(answer)
-	if !ok {
-		refuse(errStackRewriteRefused, "", "")
-		return
+	if checkSlotHeld {
+		checkSlotHeld = false
+		req.finishCheck()
 	}
 
 	// Gray's own header set, the client's own headers among it (S32a, 2026-11-18), then each header the relay sent in its
@@ -316,14 +447,6 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	baseHeader := stackVendorHeader(plan.route, relayHeader, req.headers, oauth)
 	header, headerChanges := stackRelayHeader(plan.route, baseHeader, relayHeader, oauth)
 	headerChanges = stackRelayFraming(header, relayHeader, headerChanges)
-	var bodyMeta *stackBodyChangesMeta
-	var appendedTexts []stackAppendedText
-	var attemptModel *stackAttemptModel
-	if hasCheckDetail {
-		bodyMeta = detail.bodyChangesMeta
-		appendedTexts = detail.appendedTexts
-		attemptModel = detail.model
-	}
 	changed, changesOverflow := encodeStackChangedWithOverflow(accepted.Changed, bodyMeta, headerChanges, baseHeader, header, relayHeader, accepted.ForwardedJCSSHA256)
 	if !hold.grow(headerBytes(header)) {
 		refuse(errEgressLimit, "", "")
@@ -355,7 +478,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		Path:            plan.target.Opaque,
 		QuerySHA256:     sha256Hex([]byte(plan.target.RawQuery)),
 		HeadersSHA256:   headersSHA256(header),
-		BodySHA256:      sha256Hex(body),
+		BodySHA256:      bodySHA256,
 		BodyJCSSHA256:   accepted.ForwardedJCSSHA256,
 		Ops:             accepted.Ops,
 		Appended:        accepted.Appended,
@@ -386,7 +509,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	stop := context.AfterFunc(req.ctx, cancel)
 	defer stop()
 	observer := &attemptObserver{stack: s.stack, req: req, attempt: attempt, account: account, credHash: credential, route: plan.route,
-		relay: r.Context(), hold: stackHold{budget: &s.stack.budget}}
+		relay: r.Context(), committed: attemptCommitted, hold: stackHold{budget: &s.stack.budget}}
 	defer func() {
 		if observer.decoder != nil {
 			observer.decoder.close()
@@ -394,7 +517,9 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		}
 		observer.hold.free()
 	}()
-	entry.Error = s.forward(ctx, s.relayClient, rec, r.Method, plan, header, body, letGo, observer)
+	fwdBody := body
+	body = nil
+	entry.Error = s.forward(ctx, s.relayClient, rec, r.Method, plan, header, fwdBody, letGo, observer)
 	switch entry.Error {
 	case errConnectFailed, errProxyFailed, errTLSFailed, errInternal:
 		// Pre-connect failure: zero bytes reached the vendor, so return the sliding-window quota
@@ -590,6 +715,8 @@ type attemptObserver struct {
 	route route
 	// relay is the relay's request context: done when the relay closed its connection.
 	relay context.Context
+	// committed is this attempt's verified S18 result, handed to req.releaseReceived on a 2xx response head.
+	committed *stackCommittedCheck
 
 	status int
 	// digester is set for an SSE answer, whole for any other answer: egress digests what the vendor's bytes say,
@@ -716,6 +843,7 @@ func (o *attemptObserver) observe(status int, header http.Header, body []byte, c
 // relay going away (relay_closed). egress_internal is Gray's own whatever else ended.
 func (o *attemptObserver) failed(code string) {
 	n := o.attempt.n
+	o.committed = nil
 	o.hold.free()
 	if reason := o.cancelledBy(); reason != "" && code != errInternal {
 		o.req.finish(n, nil, reason, false)
@@ -748,6 +876,10 @@ func (o *attemptObserver) response(status int, header http.Header) bool {
 		o.observe(status, header, nil, false)
 	}
 	o.status = status
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		o.req.releaseReceived(o.committed)
+		o.committed = nil
+	}
 	if !o.hold.grow(headerBytes(header)) {
 		return false
 	}
@@ -775,7 +907,7 @@ func (o *attemptObserver) response(status int, header http.Header) bool {
 		return false
 	}
 	if len(codings) > 0 {
-		decoder, err := newStackDecoder(codings, o)
+		decoder, err := newStackDecoderForStream(codings, o, stream)
 		if err != nil {
 			o.decodeFailed(err)
 			return false
@@ -905,7 +1037,7 @@ func (o *attemptObserver) finished(code string) {
 	}
 	// The held answer and the digester go now; the trailing records take their own bytes, and an `end` with
 	// egress_limit replaces them when the budget cannot hold them.
-	o.held, o.digester, o.pending = nil, nil, nil
+	o.held, o.digester, o.pending, o.committed = nil, nil, nil, nil
 	o.hold.free()
 	o.req.finish(n, records, reason, streamFailed)
 }

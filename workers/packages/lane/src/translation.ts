@@ -11,17 +11,21 @@
  *   takes out, which the translation would refuse as unknown fields. A Gemini client has none.
  * - `T`: the published translation the event names (`declared_in`). The body as serde_json reads it, translated from
  *   the event's `from` to its `to`, then, when the event names an `output_cap`, that cap written into it; written as
- *   serde_json writes it. `translationPolicyForRequest` selects `gray-lane-translation-v4` for Gemini requests carrying
- *   `role: "model"` `functionResponse`-only turns or OpenAI Responses requests using v4 tool features (`namespace`
- *   tool groups, offline `web_search` with `external_web_access: false`, function `defer_loading`, or `namespace` on
- *   `tool_choice` / `input[].function_call`), `gray-lane-translation-v3` for OpenAI Responses requests carrying
- *   top-level `client_metadata` without v4 features, and `gray-lane-translation-v2` for every other translated
- *   request, so unchanged receipts stay byte-identical for `gray-lane-verify` 1.6.0–1.10.0.
- *   `gray-lane-translation-v4` is @gray/protocol `translateRequest` and `applyOutputCap` (the open-source code the
- *   gateway runs); `gray-lane-translation-v3` is frozen via `translateRequestV3` (accepting Responses
- *   `client_metadata`, refusing v4 additions); `gray-lane-translation-v2` is frozen via
- *   `translateRequestV2` (refusing v3 and v4 additions); `gray-lane-translation-v1` is the frozen copy @gray/protocol
- *   `translateRequestV1` and `applyOutputCapV1`, with v1's reading of a Gemini path.
+ *   serde_json writes it. `translationPolicyForRequest` selects the lowest translation that writes the request:
+ *   `gray-lane-translation-v5` for requests only v5 translates (@gray/protocol `hasTranslationV5Features`: a Responses
+ *   `web_search` that may search the web, a Messages `context_management`, a Gemini `functionResponse.parts`, or a
+ *   tool result carrying images sent to a Chat or Gemini upstream), `gray-lane-translation-v4` for Gemini requests
+ *   carrying `role: "model"` `functionResponse`-only turns or OpenAI Responses requests using v4 tool features
+ *   (`namespace` tool groups, offline `web_search` with `external_web_access: false`, function `defer_loading`, or
+ *   `namespace` on `tool_choice` / `input[].function_call`), `gray-lane-translation-v3` for OpenAI Responses requests
+ *   carrying top-level `client_metadata` without v4 features, and `gray-lane-translation-v2` for every other
+ *   translated request, so unchanged receipts stay byte-identical for `gray-lane-verify` 1.6.0–1.11.0.
+ *   `gray-lane-translation-v5` is @gray/protocol `translateRequest` and `applyOutputCap` (the open-source code the
+ *   gateway runs); `gray-lane-translation-v4` is frozen via `translateRequestV4` (refusing v5 additions);
+ *   `gray-lane-translation-v3` is frozen via `translateRequestV3` (accepting Responses `client_metadata`, refusing v4
+ *   and v5 additions); `gray-lane-translation-v2` is frozen via `translateRequestV2` (refusing v3, v4 and v5
+ *   additions); `gray-lane-translation-v1` is the frozen copy @gray/protocol `translateRequestV1` and
+ *   `applyOutputCapV1`, with v1's reading of a Gemini path.
  * - `after`: Gray's ops on the translated body, the `request.modified` events after `request.translated`, declared in
  *   the same policy (the upstream's API): the route's upstream model. A Gemini upstream names its model in the URL and
  *   has none.
@@ -33,7 +37,7 @@
  * the answer, which the receipt names by the hash of the bytes the client got.
  *
  * A receipt replays only under the translation it names, never another. A change to what `translateRequest` or
- * `applyOutputCap` writes for some request is therefore a new translation: a new policy id (`gray-lane-translation-v5`,
+ * `applyOutputCap` writes for some request is therefore a new translation: a new policy id (`gray-lane-translation-v6`,
  * in @gray/attest `TRANSLATION_POLICIES` and `TRANSLATIONS` below), the previous output frozen, and a verifier that
  * carries every id, since a receipt signed under the old code must still replay.
  * The translation vectors pin what each id writes: test/translation-vectors.test.ts in this package, over the corpus
@@ -46,11 +50,13 @@ import {
   applyOutputCapV1,
   hasGeminiModelFunctionResponse,
   hasResponsesV4Features,
+  hasTranslationV5Features,
   Refusal,
   translateRequest,
   translateRequestV1,
   translateRequestV2,
   translateRequestV3,
+  translateRequestV4,
 } from "@gray/protocol";
 import {
   TRANSLATED_APIS,
@@ -113,15 +119,30 @@ export const GRAY_LANE_TRANSLATION_V4_ID = "gray-lane-translation-v4" as const;
 if (GRAY_LANE_TRANSLATION_V4.id !== GRAY_LANE_TRANSLATION_V4_ID) throw new Error("gray-lane-translation-v4's id");
 
 /**
- * Default translation policy the entry signs for requests using neither v3 nor v4 additions
- * (keeping v2 receipts byte-identical for `gray-lane-verify` 1.6.0–1.10.0). Use {@link translationPolicyForRequest}
- * when signing a request so v3/v4 shapes select their respective policies.
+ * `gray-lane-translation-v5`: v1's ops on the translated body, signed for requests only v5 translates: a Responses
+ * `web_search` that may search the web and a Messages `context_management` (each dropped and named), a Gemini
+ * `functionResponse.parts` (its images kept), and a tool result carrying images sent to Chat (the images follow the
+ * `tool` messages in a `user` message) or Gemini (`functionResponse.parts`).
+ */
+export const GRAY_LANE_TRANSLATION_V5: LaneRewritePolicy = validateRewritePolicy({ id: "gray-lane-translation-v5", version: 5, protocols: TRANSLATED_BODY_RULES });
+export const GRAY_LANE_TRANSLATION_V5_ID = "gray-lane-translation-v5" as const;
+if (GRAY_LANE_TRANSLATION_V5.id !== GRAY_LANE_TRANSLATION_V5_ID) throw new Error("gray-lane-translation-v5's id");
+
+/**
+ * Default translation policy the entry signs for requests using none of the v3, v4 or v5 additions
+ * (keeping v2 receipts byte-identical for `gray-lane-verify` 1.6.0–1.11.0). Use {@link translationPolicyForRequest}
+ * when signing a request so v3/v4/v5 shapes select their respective policies.
  */
 export const GRAY_LANE_TRANSLATION_ID: TranslationPolicyId = GRAY_LANE_TRANSLATION_V2_ID;
 export const GRAY_LANE_TRANSLATION: LaneRewritePolicy = GRAY_LANE_TRANSLATION_V2;
 
 /**
- * Selects the translation policy id and rewrite policy the entry signs for one translated request:
+ * Selects the translation policy id and rewrite policy the entry signs for one translated request from `from` to
+ * `to`, the lowest one that writes it (v5 writes what v4 writes for every request v4 translates, and so on down):
+ * `gray-lane-translation-v5` when @gray/protocol `hasTranslationV5Features(from, to, clientBody)`: a Responses
+ * `web_search` that may search the web, a Messages `context_management` that is not null, a Gemini
+ * `functionResponse.parts`, or, only when `to` is Chat or Gemini, a tool result carrying images (to Messages and
+ * Responses such a result keeps its v2 to v4 id, as before);
  * `gray-lane-translation-v4` when `from === "gemini"` and `clientBody` carries a `role: "model"`
  * `functionResponse`-only turn, or when `from === "open_ai_responses"` and `clientBody` uses v4
  * Responses tool features (`namespace` tool groups, offline `web_search` with
@@ -130,10 +151,13 @@ export const GRAY_LANE_TRANSLATION: LaneRewritePolicy = GRAY_LANE_TRANSLATION_V2
  * `clientBody` is a JSON object carrying a top-level `client_metadata` member without v4 features;
  * `gray-lane-translation-v2` for every other translated request.
  */
-export function translationPolicyForRequest(from: TranslatedApi, clientBody: Json): {
+export function translationPolicyForRequest(from: TranslatedApi, to: TranslatedApi, clientBody: Json): {
   readonly id: TranslationPolicyId;
   readonly policy: LaneRewritePolicy;
 } {
+  if (hasTranslationV5Features(from, to, clientBody)) {
+    return { id: GRAY_LANE_TRANSLATION_V5_ID, policy: GRAY_LANE_TRANSLATION_V5 };
+  }
   if (
     (from === "gemini" && hasGeminiModelFunctionResponse(clientBody)) ||
     (from === "open_ai_responses" && hasResponsesV4Features(clientBody))
@@ -200,7 +224,8 @@ const TRANSLATIONS: Readonly<Record<TranslationPolicyId, Translation>> = {
   "gray-lane-translation-v1": { policy: GRAY_LANE_TRANSLATION_V1, geminiPath: geminiPathOfV1, translate: translateRequestV1, applyOutputCap: applyOutputCapV1 },
   "gray-lane-translation-v2": { policy: GRAY_LANE_TRANSLATION_V2, geminiPath: geminiPathOf, translate: translateRequestV2, applyOutputCap },
   "gray-lane-translation-v3": { policy: GRAY_LANE_TRANSLATION_V3, geminiPath: geminiPathOf, translate: translateRequestV3, applyOutputCap },
-  "gray-lane-translation-v4": { policy: GRAY_LANE_TRANSLATION_V4, geminiPath: geminiPathOf, translate: translateRequest, applyOutputCap },
+  "gray-lane-translation-v4": { policy: GRAY_LANE_TRANSLATION_V4, geminiPath: geminiPathOf, translate: translateRequestV4, applyOutputCap },
+  "gray-lane-translation-v5": { policy: GRAY_LANE_TRANSLATION_V5, geminiPath: geminiPathOf, translate: translateRequest, applyOutputCap },
 };
 for (const id of TRANSLATION_POLICIES) if (TRANSLATIONS[id]?.policy.id !== id) throw new Error(`${id} has no translation`);
 

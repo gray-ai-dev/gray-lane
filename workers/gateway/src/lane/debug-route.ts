@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import {
   DEBUG_REQUEST_ID_PATTERN,
   sha256BareHex,
@@ -166,6 +167,9 @@ export async function serveDebugGrant(request: Request, deps: DebugRouteDeps, re
   }
   const entry = deps.receipts.byRequest(requestId, await keyHash(presented));
   if (entry === null) return problem(deps, 404, "not_found", "request_not_found", "No request with this id was made with this key on this entry in the last hour.");
+  if (entry.privatePoolId != null) {
+    return problem(deps, 403, "invalid_request_error", "debug_share_disabled", "Debug sharing is disabled for requests served through a private pool.");
+  }
   if (request.method === "GET") {
     const grant = deps.grants.get(entry.receipt.receiptId, deps.clock());
     return grant === null ? problem(deps, 404, "not_found", "debug_grant_not_found", "This request has not been authorized for debugging.") : aciJson(200, grant as unknown as Record<string, unknown>, deps.keysetDigest);
@@ -214,7 +218,7 @@ async function grantFor(entry: StoredReceipt, requestId: string, deps: DebugRout
       if (reply.outcome !== "shared") return { ...base, outcome: reply.outcome, share: null };
       const share = await checkedShare(reply.value, peer, innerReceiptId, receiptId, requestId, deps);
       if (share === null) {
-        console.error(JSON.stringify({ level: "error", event: "lane_debug_share_refused", receipt_id: receiptId, n: peer.n }));
+        emitStructuredLog({ level: "error", event: "lane_debug_share_refused", receipt_id: receiptId, n: peer.n }, { stream: "error" });
         return { ...base, outcome: "unavailable", share: null };
       }
       return { ...base, outcome: "shared", share };

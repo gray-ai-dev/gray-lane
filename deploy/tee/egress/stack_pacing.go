@@ -566,14 +566,20 @@ type accountStatusSnapshot struct {
 //   - any unblocked account immediately yields Blocked=false.
 //
 // Across all accounts, returns the earliest (minimum) positive wait and its kind, or Blocked=false
-// when no account has a positive pacing/rate-limit wait.
+// when no account has a positive pacing/rate-limit wait. Blocked=false says Held=true when every
+// account is held ("hold"): no account is free, none has a wait and none is cooled otherwise, so the
+// model comes back only when a hold ends (a passing test, a new credential), never by waiting.
 func evaluatePacingStatusBatch(accounts []accountStatusSnapshot) wirePacingStatusResponse {
 	if len(accounts) == 0 {
 		return wirePacingStatusResponse{Blocked: false}
 	}
 	var earliestMS int64
 	var earliestKind string
+	allHeld := true
 	for _, a := range accounts {
+		if a.coolingKind != coolingKindHold {
+			allHeld = false
+		}
 		if a.coolingKind != "" {
 			if a.coolingKind == coolingKindRateLimit {
 				waitMS := a.coolingWait
@@ -597,7 +603,7 @@ func evaluatePacingStatusBatch(accounts []accountStatusSnapshot) wirePacingStatu
 		return wirePacingStatusResponse{Blocked: false}
 	}
 	if earliestMS == 0 {
-		return wirePacingStatusResponse{Blocked: false}
+		return wirePacingStatusResponse{Blocked: false, Held: allHeld}
 	}
 	return wirePacingStatusResponse{
 		Blocked:      true,
@@ -615,6 +621,9 @@ type wirePacingStatusResponse struct {
 	Blocked      bool   `json:"blocked"`
 	Kind         string `json:"kind,omitempty"`
 	RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
+	// Held is true only with Blocked=false, when every account is held (coolingKindHold) for the model
+	// or account-wide (evaluatePacingStatusBatch).
+	Held bool `json:"held,omitempty"`
 }
 
 // servePacingStatus handles POST /v1/stack/pacing/status on the unix control socket (Path B):

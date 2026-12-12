@@ -11,8 +11,8 @@ import { Dispatcher } from "../dispatcher.ts";
 import { probeAnswered, releasePermit } from "../endpoints.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { egressBodyTooLarge } from "../body.ts";
-import { VM_BODY_LIMIT_SOURCE, laneRawBodyCap } from "../lane/body-limits.ts";
-import { egressCapacity, egressOwnAnswer, egressRefused, egressSentNothing } from "../lane/hooks.ts";
+import { VM_BODY_LIMIT_SOURCE, laneRawBodyCap, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
+import { egressOwnAnswer, egressRefused, egressSentNothing } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { planPreference } from "../preference.ts";
 import { estimateOf, type Route } from "../routes.ts";
@@ -235,7 +235,7 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
           // leaving through the same egress.
           const error =
             own.kind === "capacity"
-              ? egressCapacity()
+              ? gatewayMemoryCapacityError()
               : own.kind === "body_too_large"
                 ? egressBodyTooLarge(run.protocol, run.lane === null ? Number(requestLimit(run.protocol)) : laneRawBodyCap(run.protocol, run.lane.timing.bodyMaxBytes), run.requestBytes, VM_BODY_LIMIT_SOURCE)
                 : egressRefused();

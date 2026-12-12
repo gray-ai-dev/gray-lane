@@ -1,6 +1,7 @@
 import { releaseWithRetry, settleWithRetry, type ReleaseResult, type RetryTiming, type ScalarRecord, type SettleInput, type ShardLocator } from "@gray/account";
 import { overloadedBackgroundTiming, waitOverloadedDelay, withheldTiming } from "../withheld.ts";
 import type { GatewayConfig } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { readVideoObject, type VideoInputMediaUsage, type VideoObject } from "@gray/lane";
 import {
   VIDEO_CREDENTIAL_TIMEOUT_MS,
@@ -103,10 +104,7 @@ export interface VideoJobIo {
 
 /** A log line of the job logic, at its own level. It carries Gray's job id, closed words and counts, never content. */
 export function videoLog(line: Record<string, unknown>): void {
-  const text = JSON.stringify(line);
-  if (line.level === "alert" || line.level === "error") console.error(text);
-  else if (line.level === "warn") console.warn(text);
-  else console.log(text);
+  emitStructuredLog(line);
 }
 
 /**

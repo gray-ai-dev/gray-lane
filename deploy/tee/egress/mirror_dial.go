@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	xh2 "github.com/gray-ai-dev/gray-lane/deploy/tee/egress/third_party/stdhttp2/http2"
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/proxy"
 )
@@ -92,10 +93,11 @@ const (
 type proxyConnectStatusKey struct{}
 
 type mirrorPool struct {
-	cfg    config
-	roots  *x509.CertPool
-	dial   dialFunc
-	binder *sessionBinder
+	cfg          config
+	roots        *x509.CertPool
+	dial         dialFunc
+	binder       *sessionBinder
+	streamBudget xh2.StreamBudget
 	// connectCap bounds one vendor dial (proxyConnectCap; tests shorten it).
 	connectCap time.Duration
 
@@ -208,7 +210,7 @@ func (p *mirrorPool) entry(hello *mirroredHello, spec *egressSpec, addr, account
 		return dial(ctx, false)
 	})
 	if hello.h2 {
-		e.h2 = newMirrorH2Client(p.cfg, hello, func(ctx context.Context) (net.Conn, error) {
+		e.h2 = newMirrorH2Client(p.cfg, hello, p.streamBudget, func(ctx context.Context) (net.Conn, error) {
 			return dial(ctx, true)
 		})
 	}
@@ -417,6 +419,7 @@ func (p *mirrorPool) dialVendor(ctx context.Context, hello *mirroredHello, spec 
 	if ccs != nil {
 		ccs.done.Store(true)
 	}
+	scrubUTLSHandshakeState(conn)
 	state := conn.ConnectionState()
 	if trace != nil && trace.TLSHandshakeDone != nil {
 		trace.TLSHandshakeDone(tls.ConnectionState{
@@ -429,6 +432,25 @@ func (p *mirrorPool) dialVendor(ctx context.Context, hello *mirroredHello, spec 
 		}, nil)
 	}
 	return conn, state.NegotiatedProtocol, nil
+}
+
+// scrubUTLSHandshakeState clears handshake-only fields uTLS retains on UConn after a completed TLS 1.3 handshake
+// (ephemeral ML-KEM/ECDHE key-share private keys, transcript hash, handshake secrets, ClientHello and ServerHello
+// copies) while keeping HandshakeState.C, HandshakeState.Session, and post-handshake TLS 1.3 state on Conn intact.
+// TLS 1.2 and earlier are left untouched because uTLS's renegotiation path (RenegotiateOnceAsClient) reads
+// HandshakeState.Hello on a post-handshake HelloRequest.
+func scrubUTLSHandshakeState(conn *utls.UConn) {
+	if conn == nil {
+		return
+	}
+	if conn.ConnectionState().Version != tls.VersionTLS13 {
+		return
+	}
+	conn.HandshakeState.State13 = utls.TLS13OnlyState{}
+	conn.HandshakeState.State12 = utls.TLS12OnlyState{}
+	conn.HandshakeState.Hello = nil
+	conn.HandshakeState.ServerHello = nil
+	conn.HandshakeState.MasterSecret = nil
 }
 
 // proxyConnectMaxHead bounds what egress reads of an http(s) proxy's answer to its CONNECT before the stream: the

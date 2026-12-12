@@ -14,8 +14,11 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	xh2 "github.com/gray-ai-dev/gray-lane/deploy/tee/egress/third_party/stdhttp2/http2"
 )
 
 const egressHeader = "x-gray-egress"
@@ -42,9 +45,42 @@ const ownAnswerHeader = "X-Gray-Peer-Sent"
 // at most one minute.
 const proxyConnectCap = time.Minute
 
-// forwardBufferBytes is the copy buffer of one vendor answer: forward reads at most this much at a time and
-// writes it on before reading again.
+// forwardBufferBytes is the copy buffer of one non-streamed vendor answer: forward reads at most this much at a time
+// and writes it on before reading again.
 const forwardBufferBytes = 32 << 10
+
+// forwardSSEBufferBytes is the copy buffer of one SSE vendor answer (streamAnswer): SSE streams carry small token
+// events and stay open for tens of seconds, so a 4 KiB buffer avoids pinning 32 KiB per open stream while forwarding
+// multi-KiB events intact across iterations.
+const forwardSSEBufferBytes = 4 << 10
+
+// forwardBufferPool reuses short-lived 32 KiB copy buffers for non-streamed answers (and chunked reads / non-stream
+// decoders), returning them on completion so they are not retained across long-lived streams.
+var forwardBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, forwardBufferBytes)
+		return &buf
+	},
+}
+
+func acquireForwardBuffer(sse bool) ([]byte, *[]byte) {
+	if sse {
+		return make([]byte, forwardSSEBufferBytes), nil
+	}
+	bp := forwardBufferPool.Get().(*[]byte)
+	return *bp, bp
+}
+
+func releaseForwardBuffer(bp *[]byte) {
+	releaseForwardBufferTo(&forwardBufferPool, bp)
+}
+
+func releaseForwardBufferTo(pool *sync.Pool, bp *[]byte) {
+	if bp != nil {
+		clear(*bp)
+		pool.Put(bp)
+	}
+}
 
 // proxyContextKey carries the per-request spec from ServeHTTP to Transport.Proxy.
 // A context value is needed because the Transport is shared and the proxy choice
@@ -99,8 +135,15 @@ type server struct {
 	bodyBudget bodyBudget
 	// largeBodies caps concurrent in-flight HTTP request bodies larger than largeBodyThresholdBytes (4 MiB).
 	largeBodies largeBodyGate
-	roots       *x509.CertPool
-	dial        dialFunc
+	// Process observability state exported on GET /v1/egress/health (egress_health.go).
+	startedMS           int64
+	now                 func() time.Time
+	readRSS             func() uint64
+	h2StreamBudgetUsed  atomic.Int64
+	h2StreamBudgetPeak  atomic.Int64
+	egressLimitRefusals atomic.Uint64
+	roots               *x509.CertPool
+	dial                dialFunc
 }
 
 // newServer builds the transports the program uses. Production passes the pool
@@ -124,6 +167,7 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 	relayDirect.HTTP2 = relayHTTP2Config(cfg)
 	relayProxied := newTransport(cfg, roots, dial, false)
 	mirror := newMirrorPool(cfg, roots, dial)
+	nowFn := time.Now
 	srv := &server{
 		cfg:                   cfg,
 		client:                newVendorClient(direct, proxied),
@@ -137,11 +181,16 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 		logger:                logger,
 		afterFunc:             time.AfterFunc,
 		signIn:                newSignInState(),
+		startedMS:             nowFn().UnixMilli(),
+		now:                   nowFn,
+		readRSS:               readProcStatmRSS,
 		roots:                 roots,
 		dial:                  dial,
 	}
 	srv.signIn.logger = logger
-	// Relay calls made in a vendor tunnel repeat the tunnel's ClientHello (mirror_dial.go).
+	// Relay calls made in a vendor tunnel repeat the tunnel's ClientHello (mirror_dial.go), and account
+	// unread HTTP/2 response DATA chunks dynamically against srv.stack.budget via stdhttp2's StreamBudget.
+	mirror.streamBudget = serverStreamBudget{srv: srv}
 	srv.relayClient.Transport.(*modeRoundTripper).mirror = mirror
 	srv.bodyBudget.max.Store(cfg.inflightBodyBudget())
 	largeCap := cfg.largeBodyMaxConcurrent
@@ -342,13 +391,17 @@ func planTarget(r *http.Request, checkHost bool) (requestPlan, string) {
 	return plan, ""
 }
 
-// ServeHTTP is the unix socket's handler: the entry's direct vendor traffic, with a relay stack the
-// control API under /v1/stack/ (S14, S15), with -peer the peer mode under /v1/peer/ and /peer/
-// (peer.go), and with -routes the endpoint routes, /v1/routes and /route/ (endpoint_routes.go). The relay
-// listener has its own handler (serveRelay), which has none of them.
+// ServeHTTP is the unix socket's handler: the entry's direct vendor traffic, with a relay stack
+// (-relay-listen) the control API under /v1/stack/ (S14, S15) and GET /v1/egress/health, with -peer
+// the peer mode under /v1/peer/ and /peer/ (peer.go), and with -routes the endpoint routes, /v1/routes
+// and /route/ (endpoint_routes.go). Entry mode (without -relay-listen) refuses /v1/egress/health with
+// egress_route_refused; the relay listener has its own handler (serveRelay), which serves none of these
+// control endpoints.
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := rawPathOf(r)
 	switch {
+	case s.stack != nil && path == egressHealthPath:
+		s.handled(w, r, s.serveEgressHealth)
 	case s.ops != nil && strings.HasPrefix(path, stackOpsControlPrefix):
 		s.handled(w, r, s.serveOpsControl)
 	case s.stack != nil && strings.HasPrefix(path, stackControlPrefix):
@@ -367,12 +420,24 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *server) clockNow() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
 // handled runs one request with the panic guard and writes the one log line every handled
 // request produces (README "Logs"); serve fills the route, the request byte count and the code.
 func (s *server) handled(w http.ResponseWriter, r *http.Request, serve func(*responseRecorder, *http.Request, *requestLog)) {
-	start := time.Now()
+	start := s.clockNow()
 	rec := &responseRecorder{ResponseWriter: w}
 	var entry requestLog
+	var reqMethod, reqPath string
+	if r != nil {
+		reqMethod = r.Method
+		reqPath = rawPathOf(r)
+	}
 	defer func() {
 		recovered := recover()
 		// http.ErrAbortHandler is a handler's request to close the connection without finishing the
@@ -387,9 +452,18 @@ func (s *server) handled(w http.ResponseWriter, r *http.Request, serve func(*res
 		if entry.Status == 0 {
 			entry.Status = http.StatusOK
 		}
-		entry.DurationMS = time.Since(start).Milliseconds()
+		end := s.clockNow()
+		entry.DurationMS = max(0, end.Sub(start).Milliseconds())
 		entry.ResponseBytes = rec.bytes
-		s.logRequest(entry)
+		entry.TS = logTimestamp(end)
+		entry.Event = egressRequestEvent
+		entry.Level = requestLogLevel(entry.Status, entry.Error)
+		if entry.Error == errEgressLimit {
+			s.egressLimitRefusals.Add(1)
+		}
+		if !shouldSuppressRequestLog(reqMethod, reqPath, entry) {
+			s.logRequest(entry)
+		}
 		if recovered == http.ErrAbortHandler {
 			panic(http.ErrAbortHandler)
 		}
@@ -419,7 +493,9 @@ func (s *server) serveDirect(rec *responseRecorder, r *http.Request, entry *requ
 		writeRefusal(rec, code)
 		return
 	}
-	entry.Error = s.forward(r.Context(), s.client, rec, r.Method, plan, outboundHeader(r.Header), body, release, nil)
+	fwdBody := body
+	body = nil
+	entry.Error = s.forward(r.Context(), s.client, rec, r.Method, plan, outboundHeader(r.Header), fwdBody, release, nil)
 	if entry.Error == errResponseRead {
 		// Headers are already on the wire: abort so the client sees a broken stream rather than a clean EOF.
 		panic(http.ErrAbortHandler)
@@ -510,7 +586,11 @@ func (s *server) forward(ctx context.Context, client *http.Client, rec *response
 	// plan.target.String() would parse the URL a second time and could change it (a raw '#', for
 	// example, would move from the query to a fragment); the target this program validated is the
 	// one that must reach the vendor (D59).
-	outReq, err := http.NewRequestWithContext(ctx, method, "https://"+plan.route.host, bytes.NewReader(body))
+	var reqBody io.Reader
+	if len(body) > 0 && letGo == nil {
+		reqBody = bytes.NewReader(body)
+	}
+	outReq, err := http.NewRequestWithContext(ctx, method, "https://"+plan.route.host, reqBody)
 	if err != nil {
 		if obs != nil {
 			obs.failed(errInternal)
@@ -534,6 +614,7 @@ func (s *server) forward(ctx context.Context, client *http.Client, rec *response
 	} else if letGo != nil {
 		sent = newSentBody(body, letGo)
 		sent.attach(outReq)
+		body = nil
 	}
 
 	// From here a byte of the request may reach the vendor: an answer egress gives itself after a fault in the call says
@@ -542,6 +623,7 @@ func (s *server) forward(ctx context.Context, client *http.Client, rec *response
 	resp, err := client.Do(outReq)
 	if sent != nil {
 		sent.responded()
+		sent = nil
 	}
 	if err != nil {
 		if resp != nil && resp.Body != nil {
@@ -580,7 +662,8 @@ func (s *server) forward(ctx context.Context, client *http.Client, rec *response
 	if flushErr := controller.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
 		return finish(errClientWrite)
 	}
-	buffer := make([]byte, forwardBufferBytes)
+	buffer, pooled := acquireForwardBuffer(streamAnswer(plan.route, resp.StatusCode, resp.Header))
+	defer releaseForwardBuffer(pooled)
 	var written int64
 	for {
 		n, readErr := resp.Body.Read(buffer)
@@ -602,9 +685,18 @@ func (s *server) forward(ctx context.Context, client *http.Client, rec *response
 			return finish("")
 		}
 		if readErr != nil {
-			return finish(errResponseRead)
+			return finish(responseReadCode(readErr))
 		}
 	}
+}
+
+// responseReadCode maps a vendor response body read failure to egress's fixed error code:
+// dynamic HTTP/2 stream buffer exhaustion is S17's egress_limit rather than a vendor read failure.
+func responseReadCode(err error) string {
+	if errors.Is(err, xh2.ErrStreamBudgetExceeded) {
+		return errEgressLimit
+	}
+	return errResponseRead
 }
 
 // declaredLengthWritten is true once an answer that declared its length (Content-Length, which egress passes on)
@@ -780,6 +872,9 @@ func (w *responseRecorder) Unwrap() http.ResponseWriter {
 }
 
 type requestLog struct {
+	TS            string `json:"ts"`
+	Level         string `json:"level"`
+	Event         string `json:"event"`
 	Route         string `json:"route"`
 	Status        int    `json:"status"`
 	DurationMS    int64  `json:"duration_ms"`
@@ -791,6 +886,15 @@ type requestLog struct {
 }
 
 func (s *server) logRequest(entry requestLog) {
+	if entry.TS == "" {
+		entry.TS = logTimestamp(s.clockNow())
+	}
+	if entry.Event == "" {
+		entry.Event = egressRequestEvent
+	}
+	if entry.Level == "" {
+		entry.Level = requestLogLevel(entry.Status, entry.Error)
+	}
 	payload, err := json.Marshal(entry)
 	if err != nil {
 		return

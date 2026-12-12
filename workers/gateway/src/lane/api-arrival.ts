@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf, type Origins } from "@gray/errors";
 import { newRequestId } from "@gray/ledger-keys";
 import { API_FORWARD_HEADER, checkForwardMark, forwardMarkKeys, LANE_WATCH_HEADER, type ForwardMarkProblem } from "@gray/lane-wire";
@@ -32,7 +33,7 @@ function acceptedKeys(value: unknown): ReadonlyMap<string, Uint8Array> {
   if (keysRead !== null && keysRead.text === text) return keysRead.keys;
   const read = forwardMarkKeys(text);
   // The binding's name and the reason, never its value (the compose gate checks the form before a release).
-  if (!read.ok) console.error(JSON.stringify({ level: "error", event: "lane_api_forward_key_invalid", binding: "LANE_API_FORWARD_PUBLIC_KEY", problem: read.problem }));
+  if (!read.ok) emitStructuredLog({ level: "error", event: "lane_api_forward_key_invalid", binding: "LANE_API_FORWARD_PUBLIC_KEY", problem: read.problem }, { stream: "error" });
   keysRead = { text, keys: read.ok ? read.keys : new Map() };
   return keysRead.keys;
 }

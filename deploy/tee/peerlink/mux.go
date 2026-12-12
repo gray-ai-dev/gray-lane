@@ -36,6 +36,7 @@ const (
 const (
 	codeSessionMissing   = "peer_session_missing"
 	codeSessionRefused   = "peer_session_refused"
+	codeSessionFull      = "peer_session_full"
 	codeConnectInvalid   = "peer_connect_invalid"
 	codeAttachInvalid    = "peer_attach_invalid"
 	codeAttachBusy       = "peer_attach_busy"
@@ -51,6 +52,11 @@ const (
 // CONNECT only after it (README "Interface"): a refused stream is then peer_session_refused with nothing sent
 // (§3.7, fault test 15), not a broken TLS handshake.
 const readyByte = 0x00
+
+// fullByte is what the VM writes on a stream, in place of readyByte, when its accept backlog is full: the entry
+// answers peer_session_full (capacity) rather than peer_session_refused (a hop fault). An entry that predates it
+// reads any byte other than readyByte as peer_session_refused, as it reads a plain close.
+const fullByte = 0x01
 
 func refuse(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/json")

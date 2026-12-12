@@ -142,7 +142,35 @@ export interface OpsRequestRouting {
    * or any request with >= 1 attempt).
    */
   readonly dispatch_skip?: RoutingDispatchSkip;
+  /**
+   * A request a private pool covers but could not serve, served as plain public traffic because the pool allows it
+   * (dark pool public fallback): the pool and why. Written by both entries (a lane falls back to its own public
+   * routes, design note item 8); absent on every other request and in records written before it. Never in customer
+   * views.
+   */
+  readonly pool_fallback?: RoutingPoolFallback;
 }
+
+/**
+ * Why a request a private pool covers went public (`OpsRequestRouting.pool_fallback.reason`), a closed set:
+ * - `pool_paused`: the pool or every overlay for the pair is paused;
+ * - `pool_no_active_supply`: the pool's candidate routes came out empty after filtering (reserved routes absent, down,
+ *   outdated, not admitting the client, out of region);
+ * - `pool_capacity_saturated`: a clearing pool's reservation was refused at admission for its loss budget (exhausted,
+ *   halted, its solvency lease or UTC day not synced);
+ * - `pool_lane_unpriceable`: on a lane, a clearing pool the lane cannot price (lane-bridge's stub of it).
+ */
+export const ROUTING_POOL_FALLBACK_REASONS = ["pool_paused", "pool_no_active_supply", "pool_capacity_saturated", "pool_lane_unpriceable"] as const;
+export type RoutingPoolFallbackReason = (typeof ROUTING_POOL_FALLBACK_REASONS)[number];
+
+/** `OpsRequestRouting.pool_fallback`: the pool's opaque id and the reason. */
+export interface RoutingPoolFallback {
+  readonly pool_id: string;
+  readonly reason: RoutingPoolFallbackReason;
+}
+
+/** The pattern of `pool_fallback.pool_id` (a dark pool id, as @gray/snapshot validates it). */
+export const ROUTING_POOL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /** What the record says of the checks that read the feed (`OpsRequestRouting.checks`): one closed word. */
 export type RoutingChecks = "unapplied" | "relaxed";
@@ -448,6 +476,13 @@ const dispatchSkip: Read<RoutingDispatchSkip> = (v) => {
   };
 };
 
+const poolFallback: Read<RoutingPoolFallback> = (v) => {
+  const o = object(v, ["pool_id", "reason"]);
+  const pool_id = text(at(o, "pool_id"));
+  if (!ROUTING_POOL_ID_PATTERN.test(pool_id)) fail();
+  return { pool_id, reason: word(ROUTING_POOL_FALLBACK_REASONS)(at(o, "reason")) };
+};
+
 /** The record's members (docs/utility-routing-reads.md "The record"), every one present. */
 const RECORD = [
   "v",
@@ -478,7 +513,7 @@ const RECORD = [
  * The record's members a later release added, which a record written before it lacks: `mode_source` absent reads as
  * null; `checks` absent stays absent (never null: the record has it only when the checks were not made).
  */
-const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip"];
+const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback"];
 
 /** The members after `v`, in the server's order (`OpsRequestRouting`). */
 function opsMembers(o: JsonObject): OpsRequestRouting {
@@ -512,6 +547,7 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     ...(Object.hasOwn(o, "checks") ? { checks: word(CHECKS)(at(o, "checks")) } : {}),
     ...(Object.hasOwn(o, "skipped") ? { skipped: skippedCandidates(at(o, "skipped")) } : {}),
     ...(parsedDispatchSkip === undefined ? {} : { dispatch_skip: parsedDispatchSkip }),
+    ...(Object.hasOwn(o, "pool_fallback") ? { pool_fallback: poolFallback(at(o, "pool_fallback")) } : {}),
   };
 }
 

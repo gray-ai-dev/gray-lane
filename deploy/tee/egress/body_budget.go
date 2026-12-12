@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -14,6 +16,10 @@ const (
 	// one of -large-body-max-concurrent concurrency slots before buffering past 4 MiB.
 	// Bodies <= 4 MiB never consume a large-body slot and are never blocked by the cap.
 	largeBodyThresholdBytes = int64(4 << 20)
+
+	// defaultLargeBodyFreeDebounce is the quiet window after the last > 4 MiB request body
+	// finishes (inFlight 1 -> 0) before returning idle heap spans to the OS.
+	defaultLargeBodyFreeDebounce = time.Second
 )
 
 var (
@@ -22,32 +28,116 @@ var (
 )
 
 // largeBodyGate caps the number of concurrently in-flight HTTP request bodies larger than
-// largeBodyThresholdBytes (4 MiB) across the egress process.
+// largeBodyThresholdBytes (4 MiB) across the egress process. When inFlight drains to 0, it
+// schedules a debounced debug.FreeOSMemory() so idle multi-MiB spans return to the OS after
+// a burst ends without paying GC/scavenge overhead while another large body is active.
 type largeBodyGate struct {
 	max      atomic.Int64
 	inFlight atomic.Int64
+	peak     atomic.Int64
+
+	mu        sync.Mutex
+	freeTimer *time.Timer
+	freeGen   uint64
+	closed    bool
+	// Test seams; zero values default to defaultLargeBodyFreeDebounce, debug.FreeOSMemory, and time.AfterFunc.
+	freeDelay time.Duration
+	freeMem   func()
+	afterFunc func(time.Duration, func()) *time.Timer
 }
 
 func (g *largeBodyGate) tryAcquire() bool {
 	if g == nil {
 		return true
 	}
-	for {
-		cur := g.inFlight.Load()
-		if cur >= g.max.Load() {
-			return false
-		}
-		if g.inFlight.CompareAndSwap(cur, cur+1) {
-			return true
-		}
+	g.mu.Lock()
+	cur := g.inFlight.Load()
+	if cur >= g.max.Load() {
+		g.mu.Unlock()
+		return false
 	}
+	g.inFlight.Store(cur + 1)
+	g.cancelFreeLocked()
+	recordPeakInt64(&g.peak, cur+1)
+	g.mu.Unlock()
+	return true
 }
 
 func (g *largeBodyGate) release() {
 	if g == nil {
 		return
 	}
-	g.inFlight.Add(-1)
+	g.mu.Lock()
+	cur := g.inFlight.Load()
+	if cur <= 0 {
+		g.mu.Unlock()
+		return
+	}
+	next := cur - 1
+	g.inFlight.Store(next)
+	if next != 0 || g.closed {
+		g.mu.Unlock()
+		return
+	}
+	g.cancelFreeLocked()
+	gen := g.freeGen
+	delay := g.freeDelay
+	if delay <= 0 {
+		delay = defaultLargeBodyFreeDebounce
+	}
+	after := g.afterFunc
+	if after == nil {
+		after = time.AfterFunc
+	}
+	g.mu.Unlock()
+
+	timer := after(delay, func() { g.runDeferredFree(gen) })
+
+	g.mu.Lock()
+	if g.closed || g.freeGen != gen {
+		g.mu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
+		return
+	}
+	g.freeTimer = timer
+	g.mu.Unlock()
+}
+
+func (g *largeBodyGate) runDeferredFree(gen uint64) {
+	g.mu.Lock()
+	if g.closed || g.freeGen != gen || g.inFlight.Load() != 0 {
+		g.mu.Unlock()
+		return
+	}
+	g.freeGen++
+	g.freeTimer = nil
+	freeFn := g.freeMem
+	if freeFn == nil {
+		freeFn = debug.FreeOSMemory
+	}
+	g.mu.Unlock()
+
+	freeFn()
+}
+
+func (g *largeBodyGate) cancelFreeLocked() {
+	g.freeGen++
+	if g.freeTimer != nil {
+		g.freeTimer.Stop()
+		g.freeTimer = nil
+	}
+}
+
+func (g *largeBodyGate) close() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.closed = true
+	g.cancelFreeLocked()
+	g.mu.Unlock()
 }
 
 // bodyBudget bounds the total bytes of request bodies held in memory across all
@@ -57,6 +147,7 @@ func (g *largeBodyGate) release() {
 type bodyBudget struct {
 	max  atomic.Int64
 	used atomic.Int64
+	peak atomic.Int64
 }
 
 func (b *bodyBudget) tryTake(n int64) bool {
@@ -68,7 +159,9 @@ func (b *bodyBudget) tryTake(n int64) bool {
 		if used+n > b.max.Load() {
 			return false
 		}
-		if b.used.CompareAndSwap(used, used+n) {
+		next := used + n
+		if b.used.CompareAndSwap(used, next) {
+			recordPeakInt64(&b.peak, next)
 			return true
 		}
 	}
@@ -138,18 +231,28 @@ func (h *bodyHold) free() {
 func noopRelease() {}
 
 // readRequestBody reads a request body up to max bytes under the server's
-// global in-flight body budget. It always returns a non-nil release function
-// (idempotent and safe from any goroutine, so a handler may defer it and also
-// hand it to sentBody; safe to defer immediately). On any error, reserved bytes
-// are released before returning.
+// global in-flight body budget and large-body concurrency cap. It always returns
+// a non-nil release function (idempotent and safe from any goroutine, so a
+// handler may defer it and also hand it to sentBody; safe to defer immediately).
+// On any error, reserved bytes and any acquired large-body slot are released
+// before returning.
 func (s *server) readRequestBody(r *http.Request, maxBytes int64) ([]byte, int64, func(), error) {
+	return s.readRequestBodyWithGate(r, maxBytes, &s.largeBodies)
+}
+
+// readRequestBodyWithGate reads a request body up to max bytes under the server's
+// global in-flight body budget, applying gate (when non-nil) to bodies larger than
+// largeBodyThresholdBytes. Callers whose decoded payload is already bounded to
+// <= largeBodyThresholdBytes (such as legacy base64-encoded JSON registrations)
+// pass nil so wire encoding inflation does not consume a large-body slot.
+func (s *server) readRequestBodyWithGate(r *http.Request, maxBytes int64, gate *largeBodyGate) ([]byte, int64, func(), error) {
 	if r.Body == nil || r.ContentLength == 0 {
 		return nil, 0, noopRelease, nil
 	}
 	if r.ContentLength > maxBytes {
 		return nil, 0, noopRelease, errBodyTooLargeRequest
 	}
-	hold := &bodyHold{budget: &s.bodyBudget, largeGate: &s.largeBodies}
+	hold := &bodyHold{budget: &s.bodyBudget, largeGate: gate}
 	if r.ContentLength > 0 {
 		if r.ContentLength > largeBodyThresholdBytes && !hold.acquireLargeSlot() {
 			return nil, 0, noopRelease, errLargeBodyCapExceeded

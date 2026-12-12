@@ -2,6 +2,7 @@ import { bytesToLowerHex, dstackGuestAgentQuoter, ed25519Sign, isReceiptRelayIma
 import { declaredPath } from "@gray/client-apps";
 import { LANE_RELAY_ID_PATTERN } from "@gray/control";
 import { laneGatewayConfig, type GatewayConfig } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { allowOf, ApiError, isPublicPath, noApi, shapeOf, wrongMethod } from "@gray/errors";
 import { ACME_NAMES_MAX } from "@gray/lane-wire";
 import { newRequestId } from "@gray/ledger-keys";
@@ -17,7 +18,7 @@ import { entryStandardApi } from "./standard-api.ts";
 import { InferenceRun } from "../inference.ts";
 import "./policy-interpreter.ts";
 import { AttestationGuard, attestationFor } from "./attestation.ts";
-import { calibrateLaneStep, calibrationLogLine, LaneCalibrationError } from "./calibration.ts";
+import { calibrateLaneStep, calibrationLogRecord, LaneCalibrationError } from "./calibration.ts";
 import { bridgeFetch, egressBindingOf, endpointRouteDeps, laneBridgeKeySeed, laneGatewayDeps, laneIsolate, laneRegion, missingLaneBindings, type LaneEnv, type LaneIsolate } from "./deps.ts";
 import { applyCredentialMessage, type CredentialIntake, intakePolicyBundle, policyRegistryDocument, readSignedLoginStart, readJsonBody, refusalBody, INTAKE_MAX_BYTES, RELAY_CREDENTIALS_PATH, RELAY_POLICY_BUNDLE_PATH, RELAY_POLICY_PREFIX } from "./intake.ts";
 import { StackOpsService, type StackOpsKeep } from "./stack-ops.ts";
@@ -32,7 +33,7 @@ import { snapshots, snapshotTiming } from "../snapshot.ts";
 import { LaneRouteWarmer, laneRoutesOf } from "./warm.ts";
 import { EntryEndpointRoutes, endpointRowsOfSnapshot, endpointRowsOfView } from "./endpoint-routes.ts";
 import { remoteEndpointCredentials } from "./remote/endpoint-credential.ts";
-import { remoteKeyRevoked, remoteShardLocator } from "./remote/account.ts";
+import { remoteShardLocator } from "./remote/account.ts";
 import { remoteVideoStore } from "./remote/video.ts";
 import { RemoteReceiptObjects } from "./remote/receipts.ts";
 import { BootAttestation, bootCollateral } from "./receipt-boot.ts";
@@ -52,7 +53,7 @@ import { LaneLoginSessions, MemoryLoginPins, UNKNOWN_SESSION, type LoginAnswer }
 import { BOOT_BOX_DELIVERY_PATH } from "@gray/relay-connector/boot-box";
 import type { LaneRequestState } from "./deps.ts";
 import { BridgePeerVerifier, peerListKeys, type PeerVerifier } from "./peer.ts";
-import { PeerCall, PeerRegistry, peerTimingOf, stackRelayKeysOf } from "./peer-client.ts";
+import { PeerCall, PeerRegistry, peerTimingOf, reservedStackRelaysOf, stackRelayKeysOf } from "./peer-client.ts";
 import { PeerLink } from "./peer-link.ts";
 import { onceRefusalRecorder, type EntryRefusalRecorder } from "./observability.ts";
 import type { BridgeClientOptions } from "./remote/client.ts";
@@ -718,7 +719,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
         throw thrown;
       }
     })();
-    console.log(calibrationLogLine(calibration));
+    emitStructuredLog(calibrationLogRecord(calibration), { stream: "log" });
     return createLaneState({
       bridgeUrl,
       laneKeyId,
@@ -796,6 +797,7 @@ function bridgeOptionsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gate
 async function primeRegistry(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig): Promise<void> {
   const source = new RemoteSnapshotSource({
     ...bridgeOptionsOf(state, env, cfg),
+    privatePools: cfg.lanePrivatePools === "on",
     // The refresh is the same one the request path's snapshot read performs (§C.2): a relay the
     // snapshot no longer names is cleared from every store here, before the route looks it up.
     onSnapshot: (snapshot) => {
@@ -807,7 +809,7 @@ async function primeRegistry(state: LaneProcessState, env: LaneGatewayEnv, cfg: 
     await source.current(0);
   } catch (error) {
     // A bridge that cannot answer leaves the registry as it was; the route's own lookup decides.
-    console.warn(JSON.stringify({ level: "warn", event: "lane_registry_prime_failed", code: error instanceof Error ? error.name : "error" }));
+    emitStructuredLog({ level: "warn", event: "lane_registry_prime_failed", code: error instanceof Error ? error.name : "error" }, { stream: "warn" });
   }
 }
 
@@ -877,6 +879,7 @@ function receiptKeyCheck(request: Request, env: LaneGatewayEnv, cfg: GatewayConf
       ...(peers === null ? {} : { peers }),
       entryReplica,
     };
+    // `laneGatewayDeps` mints a fresh lane-generated `newRequestId` (never client-supplied `x-request-id`).
     const deps = laneGatewayDeps(request, env, lane, laneIsolateOnce(), egressBindingOf(env));
     const authClock = authClockTimers(state.now);
     const auth = await authenticateCustomerEdge({
@@ -929,6 +932,10 @@ function persistingContext(ctx: ExecutionContext, persister: ReceiptPersister | 
 
 const peerClients = new WeakMap<LaneProcessState, EntryPeers | null>();
 
+/** Scoped opaque-ID opt-ins for peer-client (`channel:<64-hex>` `origin`) and peer-link (`32-hex` `session`) logs. */
+export const PEER_CLIENT_LOG_OPAQUE_KEYS: ReadonlySet<string> = new Set(["origin"]);
+export const PEER_LINK_LOG_OPAQUE_KEYS: ReadonlySet<string> = new Set(["session"]);
+
 /**
  * An entry's peer client: the request path's view of it (`LanePeers`), over the boot's own registry, which the warm
  * and `/healthz` read.
@@ -942,7 +949,7 @@ function peersOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfi
   const known = peerClients.get(state);
   if (known !== undefined) return known;
   const problem = (message: string): null => {
-    if (!peersProblemLogged) console.error(`lane peers refused: ${message}`);
+    if (!peersProblemLogged) emitStructuredLog({ level: "error", event: "lane_peers_refused", message: `lane peers refused: ${message}` }, { stream: "error" });
     peersProblemLogged = true;
     peerClients.set(state, null);
     return null;
@@ -969,7 +976,7 @@ function peersOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfi
     timers: platformTimers,
     // Routing PR 9: the probe, backoff, recheck, renewal and call bounds are `@gray/config`'s PEER_* rows.
     timing: peerTimingOf(cfg),
-    log: (line) => console.log(JSON.stringify(line)),
+    log: (line) => emitStructuredLog(line, { stream: "log", opaqueKeys: PEER_CLIENT_LOG_OPAQUE_KEYS }),
   });
   const peers: EntryPeers = { registry, call: (input) => new PeerCall({ ...input, registry, signer: state.signer }), egress: toEgress };
   peerClients.set(state, peers);
@@ -996,7 +1003,7 @@ function endpointRoutesOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gat
     egress: (input, init) => egress.fetch(input, init),
     credential: (endpointId, generation, timeoutMs) => keys.credential(endpointId, generation, timeoutMs),
     clock: state.now,
-    log: (line) => console.log(JSON.stringify(line)),
+    log: (line) => emitStructuredLog(line, { stream: "log" }),
   });
   endpointRouteTables.set(state, routes);
   return routes;
@@ -1116,7 +1123,7 @@ function entryStackKeysOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gat
     cache = new EntryStackKeysCache({
       source: new EntryStackKeysClient(bridgeOptionsOf(state, env, cfg)),
       now: state.now,
-      log: (line) => console.log(JSON.stringify(line)),
+      log: (line) => emitStructuredLog(line, { stream: "log" }),
     });
     entryStackKeys.set(state, cache);
   }
@@ -1143,7 +1150,7 @@ function peerLinkOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayCo
       rawTicketKey === releaseKey ||
       rawTicketKey === freshnessKey
     ) {
-      console.error(JSON.stringify({ level: "error", event: "lane_tunnel_ticket_key_invalid" }));
+      emitStructuredLog({ level: "error", event: "lane_tunnel_ticket_key_invalid" }, { stream: "error" });
       peerLinks.set(state, null);
       return null;
     }
@@ -1172,7 +1179,7 @@ function peerLinkOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayCo
     refreshBridgeKeys: () => stackKeys.refresh(),
     refreshBridgeKeysOnMismatch: () => stackKeys.refreshOnMismatch(),
     bootOf: (relay, keyset) => registry.bootOf(relay, keyset),
-    log: (line) => console.log(JSON.stringify(line)),
+    log: (line) => emitStructuredLog(line, { stream: "log", opaqueKeys: PEER_LINK_LOG_OPAQUE_KEYS }),
     peerlink: (request) => binding.fetch(request),
     egress,
     entrySpki: identity.tls.spkiSha256,
@@ -1182,6 +1189,8 @@ function peerLinkOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayCo
     stopping: () => entryRoles.get(state)?.stopping === true,
     tunnelTicketPublicKey,
     tunnelAudiences,
+    // A group's dedicated relays, as the last snapshot this boot read names them (`peerWarm`).
+    isReservedRelay: (relay) => reservedRelays.get(state)?.has(relay) === true,
   });
   registry.setChannel(link);
   peerLinks.set(state, link);
@@ -1222,7 +1231,7 @@ function entryLinkOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayC
     // `entry_addrs` (section 8.4): where peerlink dials each entry before `<entry>:443`.
     entryAddrs: () => stack?.entryAddrs() ?? new Map(),
     clock: state.now,
-    log: (line) => console.log(JSON.stringify(line)),
+    log: (line) => emitStructuredLog(line, { stream: "log" }),
   });
   entryLinks.set(state, link);
   return link;
@@ -1230,6 +1239,9 @@ function entryLinkOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayC
 
 /** The boots whose first warm already waited for the stack relays' attaches. */
 const sessionWaits = new WeakSet<LaneProcessState>();
+
+/** Each boot's dedicated group relays, from the snapshot its peer work last read (`peerWarm`; peer-link.ts `isReservedRelay`). */
+const reservedRelays = new WeakMap<LaneProcessState, ReadonlySet<string>>();
 
 /** How often the boot's warm looks again for attaches while it waits. */
 const SESSION_WAIT_STEP_MS = 250;
@@ -1243,6 +1255,7 @@ const SESSION_WAIT_STEP_MS = 250;
  */
 async function peerWarm(state: LaneProcessState, peers: EntryPeers, snapshot: Parameters<typeof stackRelayKeysOf>[0], cfg: GatewayConfig, mayWait: boolean): Promise<void> {
   peers.registry.syncRelays(stackRelayKeysOf(snapshot));
+  reservedRelays.set(state, reservedStackRelaysOf(snapshot));
   const stackKeys = entryStackKeys.get(state) ?? null;
   if (stackKeys !== null) await stackKeys.refresh();
   const link = peerLinks.get(state) ?? null;
@@ -1257,7 +1270,7 @@ async function peerWarm(state: LaneProcessState, peers: EntryPeers, snapshot: Pa
     await link.sync();
     await peers.registry.maintain();
   }
-  console.log(JSON.stringify({ level: "info", event: "lane_peer_sessions_warm", relays: relays.length, connected: relays.filter((relay) => peers.registry.hasSession(relay)).length }));
+  emitStructuredLog({ level: "info", event: "lane_peer_sessions_warm", relays: relays.length, connected: relays.filter((relay) => peers.registry.hasSession(relay)).length }, { stream: "log" });
 }
 
 /** The warm-up of each boot's lane routes (`warm.ts`, docs/request-path-availability.md M13): one per boot state. */
@@ -1275,7 +1288,7 @@ function warmerOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
       warmMs: cfg.laneRouteWarmMs,
       askEveryMs: cfg.endpointRootCallTimeoutMs,
       rewarmMs: (cfg.endpointStandingReturnSeconds * 1000) / 2,
-      log: (line) => console.log(JSON.stringify(line)),
+      log: (line) => emitStructuredLog(line, { stream: "log" }),
     });
     warmers.set(state, warmer);
   }
@@ -1325,6 +1338,7 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
         ...bridge,
         now: state.now,
         ranking: true,
+        privatePools: cfg.lanePrivatePools === "on",
         onSnapshot: (snapshot) => {
           state.registry.refresh(snapshot);
           endpointRoutes?.sync(snapshot.version, endpointRowsOfSnapshot(snapshot));
@@ -1381,7 +1395,7 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
       finishProbeSignal(null);
     }
   })().catch((thrown: unknown) => {
-    console.warn(JSON.stringify({ level: "warn", event: "lane_route_warm_failed", code: thrown instanceof Error ? thrown.name : "error" }));
+    emitStructuredLog({ level: "warn", event: "lane_route_warm_failed", code: thrown instanceof Error ? thrown.name : "error" }, { stream: "warn" });
   });
   ctx.waitUntil(work);
   return bridgeProbeReady.then(
@@ -1453,7 +1467,7 @@ function quoter(env: LaneGatewayEnv, identity: LaneIdentity): Quoter {
  * (deploy/tee/IMPLEMENTATION_NOTES.md §9, "public_logs").
  */
 function requestFailed(request: Request, thrown: unknown): Response {
-  console.error(JSON.stringify({ level: "error", event: "lane_request_failed", code: thrown instanceof Error ? thrown.name : "error" }));
+  emitStructuredLog({ level: "error", event: "lane_request_failed", code: thrown instanceof Error ? thrown.name : "error" }, { stream: "error" });
   let path = "/";
   try {
     path = declaredPath(new URL(request.url).pathname)?.path ?? new URL(request.url).pathname;
@@ -1473,8 +1487,12 @@ function requestFailed(request: Request, thrown: unknown): Response {
  */
 export const LANE_PROGRESS_LINE_PREFIX = "__lane_progress__ ";
 export const LANE_PROGRESS_EMIT_MS = 5_000;
+/** Interval at which the lane emits a structured 60 s request summary line (`lane_requests_summary`). */
+export const LANE_SUMMARY_EMIT_MS = 60_000;
 let laneRequestsCompleted = 0;
 let laneLastProgressEmitMs: number | null = null;
+let laneLastSummaryEmitMs: number | null = null;
+let laneLastSummaryRequests = 0;
 
 export function recordLaneRequestProgress(nowMs: number = Date.now()): boolean {
   laneRequestsCompleted += 1;
@@ -1490,11 +1508,42 @@ export function recordLaneRequestProgress(nowMs: number = Date.now()): boolean {
   return false;
 }
 
+/**
+ * Emits a structured `lane_requests_summary` log line at most once per `LANE_SUMMARY_EMIT_MS` (60 s)
+ * while requests are completing. Separate from `recordLaneRequestProgress` so the 5 s stripped
+ * `__lane_progress__` watchdog IPC contract stays intact.
+ */
+export function recordLaneRequestSummary(nowMs: number = Date.now()): boolean {
+  if (laneLastSummaryEmitMs === null || nowMs < laneLastSummaryEmitMs) {
+    laneLastSummaryEmitMs = nowMs;
+    laneLastSummaryRequests = laneRequestsCompleted;
+    return false;
+  }
+  const windowMs = nowMs - laneLastSummaryEmitMs;
+  if (windowMs < LANE_SUMMARY_EMIT_MS) return false;
+  const delta = Math.max(0, laneRequestsCompleted - laneLastSummaryRequests);
+  laneLastSummaryEmitMs = nowMs;
+  laneLastSummaryRequests = laneRequestsCompleted;
+  emitStructuredLog(
+    {
+      level: "info",
+      event: "lane_requests_summary",
+      requests_total: laneRequestsCompleted,
+      requests_delta: delta,
+      window_ms: windowMs,
+    },
+    { stream: "log" },
+  );
+  return true;
+}
+
 export default {
   async fetch(request: Request, env: LaneGatewayEnv, ctx: ExecutionContext): Promise<Response> {
     try {
       const response = await serveLane(request, env, ctx);
-      recordLaneRequestProgress();
+      const nowMs = Date.now();
+      recordLaneRequestProgress(nowMs);
+      recordLaneRequestSummary(nowMs);
       return response;
     } catch (thrown) {
       return requestFailed(request, thrown);
@@ -1620,12 +1669,12 @@ function bootFailure(thrown: unknown): Response {
   const answer = (status: string): Response => new Response(toJsonString({ status }), { status: 503, headers });
   if (thrown instanceof LaneBootError || (thrown instanceof Error && thrown.name === "ConfigError")) {
     // Binding names and the reason, never the values (the two readers' vocabulary).
-    console.error(`lane configuration refused: ${thrown.message}`);
+    emitStructuredLog({ level: "error", event: "lane_configuration_refused", message: `lane configuration refused: ${thrown.message}` }, { stream: "error" });
     return answer("config_invalid");
   }
   if (thrown instanceof LaneCalibrationError) {
     // F2 D128'(c): the reason (which module answered what, or that the clock saw nothing); no request.
-    console.error(`lane boot refused: ${thrown.message}`);
+    emitStructuredLog({ level: "error", event: "lane_boot_refused", message: `lane boot refused: ${thrown.message}` }, { stream: "error" });
   }
   return answer("boot_failed");
 }
@@ -1640,7 +1689,7 @@ function misconfigured(request: Request, url: URL, state: LaneProcessState, miss
   if (!misconfigurationLogged) {
     misconfigurationLogged = true;
     // The binding names, never a value; one line per isolate, not one per request.
-    console.error(`lane misconfigured: the deployment has no ${missing.join(", ")}`);
+    emitStructuredLog({ level: "error", event: "lane_misconfigured", message: `lane misconfigured: the deployment has no ${missing.join(", ")}` }, { stream: "error" });
   }
   const declared = declaredPath(url.pathname);
   const path = declared?.path ?? url.pathname;
@@ -1756,16 +1805,24 @@ async function route(
   const deps = laneGatewayDeps(request, env, lane, laneIsolateOnce(), egressBindingOf(env));
   if (listing !== null) {
     // The entry's own listing (OpenAI's or Gemini's): exactly the models it serves (@gray/snapshot `routeTakesTraffic`).
-    return serveCatalog(request, listing, path, {
-      serveKeyStatus: false,
-      env: null,
-      keyRevoked: remoteKeyRevoked({ ...lane.bridge, now: state.now }),
-      cfg,
-      snapshots: deps.snapshots,
-      source: deps.source,
-      background: (p: Promise<unknown>) => ctx.waitUntil(p),
-      lane: true,
-    });
+    const catalogRequestId = newRequestId(Date.now());
+    deps.lane.setRequestId?.(catalogRequestId);
+    return serveCatalog(
+      request,
+      listing,
+      path,
+      {
+        serveKeyStatus: false,
+        env: null,
+        keyRevoked: deps.keyRevoked,
+        cfg,
+        snapshots: deps.snapshots,
+        source: deps.source,
+        background: (p: Promise<unknown>) => ctx.waitUntil(p),
+        lane: true,
+      },
+      catalogRequestId,
+    );
   }
   if (videoJob !== null) {
     // A job the entry's store holds is answered here, on any replica; one it does not hold is `404 video_not_found`.
@@ -1842,7 +1899,12 @@ async function entryRefusalsRoute(request: Request, env: LaneGatewayEnv, url: UR
   if (!checked.ok) {
     return aciJson(403, { error: { code: "unauthorized", message: "a valid lane-watch signature is required" } }, state.keysetDigest);
   }
-  return aciJson(200, { boot_ms: state.bridgeLiveness.bootedAtMs, refusals: state.refusals.snapshot() }, state.keysetDigest, { "cache-control": "no-store" });
+  return aciJson(
+    200,
+    { boot_ms: state.bridgeLiveness.bootedAtMs, refusals: state.refusals.snapshot(), dispatch_no_attempt: state.dispatchNoAttempt.snapshot() },
+    state.keysetDigest,
+    { "cache-control": "no-store" },
+  );
 }
 
 async function health(
@@ -1996,7 +2058,7 @@ async function attestation(request: Request, env: LaneGatewayEnv, url: URL, stat
     // The agent's answer is quoted in the error, which is not a client body but is not ours either:
     // it is bounded and logged, and the client only learns that no quote was available (M0's rule).
     const message = thrown instanceof Error ? thrown.message : String(thrown);
-    console.error(`lane quote failed: ${message.slice(0, 300)}`);
+    emitStructuredLog({ level: "error", event: "lane_quote_failed", message: `lane quote failed: ${message.slice(0, 300)}` }, { stream: "error" });
     return aciJson(502, { error: "QUOTE_UNAVAILABLE" }, state.keysetDigest);
   } finally {
     slot.release();
@@ -2243,7 +2305,7 @@ function stackOpsRound(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gatewa
     if (state.vault !== null && state.instanceRole?.retiring === true) await state.vault.finalMark(ops.idle());
   });
   return round.catch((thrown: unknown) => {
-    console.error(JSON.stringify({ level: "error", event: "lane_stack_ops_round_failed", code: thrown instanceof Error ? thrown.name : "error" }));
+    emitStructuredLog({ level: "error", event: "lane_stack_ops_round_failed", code: thrown instanceof Error ? thrown.name : "error" }, { stream: "error" });
   });
 }
 
@@ -2494,7 +2556,7 @@ export const relayConfig = {
     try {
       return await (path === RELAY_CONFIG_CREDENTIALS_PATH ? stack.serveCredentials() : stack.serveConfig());
     } catch (thrown) {
-      console.error(JSON.stringify({ level: "error", event: "lane_stack_config_failed", code: thrown instanceof Error ? thrown.name : "error" }));
+      emitStructuredLog({ level: "error", event: "lane_stack_config_failed", code: thrown instanceof Error ? thrown.name : "error" }, { stream: "error" });
       return relayUnavailable();
     } finally {
       ctx.waitUntil(stackOpsRound(state, env, cfg));
@@ -2538,8 +2600,8 @@ export const kmsLease = {
     const serving = syncLeaseState(state, ctx, { refused: push.refused_reason !== null, wasServing: was });
     if (updated || was !== serving) {
       // The lease's state only: no key, no account, no credential (the reason is the KMS's, cut by the supervisor).
-      console.log(
-        JSON.stringify({
+      emitStructuredLog(
+        {
           level: serving ? "info" : "warn",
           event: "lane_kms_lease",
           serving,
@@ -2549,12 +2611,13 @@ export const kmsLease = {
           last_outcome: push.last_outcome,
           refused_reason: push.refused_reason,
           ...(push.last_error === undefined ? {} : { last_error: push.last_error }),
-        }),
+        },
+        { stream: "log" },
       );
       if (isUnclassifiedKmsLeaseDenial(push)) {
         const relayId = state.stack?.relayId ?? null;
-        console.error(
-          JSON.stringify({
+        emitStructuredLog(
+          {
             level: "alert",
             event: "lane_kms_lease_unclassified_denial",
             alert_key: `lane_kms_lease_unclassified_denial:${relayId ?? "lane"}`,
@@ -2562,7 +2625,8 @@ export const kmsLease = {
             serving,
             last_outcome: push.last_outcome,
             last_error: push.last_error,
-          }),
+          },
+          { stream: "error" },
         );
       }
       const stack = state.stack;

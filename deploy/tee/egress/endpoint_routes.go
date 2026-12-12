@@ -197,7 +197,9 @@ func (s *server) serveEndpointRoute(rec *responseRecorder, r *http.Request, entr
 		refuse(code)
 		return
 	}
-	entry.Error = s.forward(r.Context(), plan.client, rec, r.Method, plan.request, outboundHeader(r.Header), body, release, nil)
+	fwdBody := body
+	body = nil
+	entry.Error = s.forward(r.Context(), plan.client, rec, r.Method, plan.request, outboundHeader(r.Header), fwdBody, release, nil)
 	if entry.Error == errResponseRead {
 		// Headers are already on the wire: abort so the client sees a broken stream rather than a clean EOF.
 		panic(http.ErrAbortHandler)

@@ -726,6 +726,21 @@ export interface ExpandZeroRetentionResult {
   readonly replayedEncryptedReasoning: boolean;
 }
 
+/** Receipt-only metadata retained for a peer hop's zero-retention expansion (holds no body bytes or AST). */
+export type PeerExpansionReceiptMeta = Pick<
+  ExpandZeroRetentionResult,
+  "changed" | "previousResponseIdExpanded" | "itemReferencesExpanded" | "includeEncryptedReasoningAdded" | "expandedBodySha256"
+>;
+
+/** Post-commit binding state kept for ZDR Responses sealing after `releaseRequestBody` drops the request AST and expanded bytes. */
+export interface ZdrCommitBindState {
+  readonly effectiveInputItems: readonly Json[];
+  readonly effectiveInstructions: string | undefined;
+  readonly inheritedExpiresAtMs: number | null;
+  /** True when the turn's effective input/instructions already exceed `MAX_SEALED_PLAINTEXT_BYTES` and cannot seal. */
+  readonly overflow: boolean;
+}
+
 /**
  * Expands zero-retention continuation references (`previous_response_id` and `item_reference`)
  * and optionally adds `"reasoning.encrypted_content"` to `include`, operating directly on the

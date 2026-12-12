@@ -103,6 +103,18 @@ export interface ParsedRequest {
 const UTF8_ENCODER = new TextEncoder();
 
 /**
+ * Tier B bounded layout scan bounds: every short key, enum, or ID read by Tier B listeners fits
+ * within 512 UTF-8 bytes (the longest is `MAX_REFERENCE_BYTES` = 256 bytes; `mintedReasoningId`
+ * caps minted reasoning IDs at 48 ASCII bytes, 1..24-char seed + 1..20-digit index). Strings past
+ * 512 UTF-8 bytes spill to 260 UTF-16 code units (>= 259 even if trimmed by 1 at a surrogate pair,
+ * or all code units if < 260 which still exceeds 512 UTF-8 bytes), keeping `ItemReferenceScan`,
+ * `BreakpointScan`, `OpaqueStateScan`, and `ScrubScan` decisions identical without decoding
+ * multi-MiB prompts, IDs, or base64 images onto the V8 heap.
+ */
+const TIER_B_VALUE_STRING_LIMIT_BYTES = 512;
+const TIER_B_STRING_PREFIX_UNITS = MAX_REFERENCE_BYTES + 4;
+
+/**
  * Returns the body view read by continuation pinning and reference extraction (`continuationReferences`,
  * `continuesEarlierResponse`, `pinContinuation`, `lanePin`): Tier A and non-Responses return `parsed.value`
  * directly; Tier B/C Responses requests graft the streamed `itemReferences` back into `input` (or a
@@ -268,11 +280,29 @@ export function parseHeld(
   const itemRefs = ItemReferenceScan.of(protocol);
   const opaque = OpaqueStateScan.of(protocol);
   const dupScan = options?.detectDuplicates === true ? new DuplicateKeyScan(heldMax) : null;
+  const needsShortValues = scan !== null || scrub !== null || itemRefs !== null || opaque !== null;
+  const keepWhole =
+    dupScan !== null || scrub !== null
+      ? (): boolean | string => {
+          if (dupScan?.expectingKey()) return true;
+          if (scrub?.expectingEncryptedContent()) return "gr1.";
+          return false;
+        }
+      : undefined;
   let rawLayout: BodyLayout;
   let layout: BodyLayout;
   let scrubbed: ScrubSpan[];
   try {
-    rawLayout = locateMembers(bytes, heldMax, listeners(scan?.listen, scrub?.listen, itemRefs?.listen, opaque?.listen, dupScan?.listen));
+    rawLayout = locateMembers(
+      bytes,
+      heldMax,
+      listeners(scan?.listen, scrub?.listen, itemRefs?.listen, opaque?.listen, dupScan?.listen),
+      {
+        valueLimit: needsShortValues ? TIER_B_VALUE_STRING_LIMIT_BYTES : 0,
+        prefixUnits: needsShortValues ? TIER_B_STRING_PREFIX_UNITS : 0,
+        ...(keepWhole === undefined ? {} : { keepWhole }),
+      },
+    );
     layout = lastOfEach(rawLayout);
     scrubbed = scrub?.spans(layout) ?? [];
   } catch (error) {
@@ -943,6 +973,13 @@ export class DuplicateKeyScan {
     return this.overflowed;
   }
 
+  /** Whether the next string token will be read as an object member key by this scan. */
+  expectingKey(): boolean {
+    if (this.detected || this.overflowed) return false;
+    const top = this.frames[this.frames.length - 1];
+    return top?.kind === "object" && top.expectKey;
+  }
+
   readonly listen: LayoutListener = (token, value) => {
     if (this.detected || this.overflowed) return;
     switch (token) {
@@ -1001,7 +1038,7 @@ export class DuplicateKeyScan {
 export function hasDuplicateKeysBytes(bytes: Uint8Array, heldMax: number = Number.MAX_SAFE_INTEGER): boolean {
   const dup = new DuplicateKeyScan(heldMax);
   try {
-    locateMembers(bytes, heldMax, dup.listen);
+    locateMembers(bytes, heldMax, dup.listen, { valueLimit: 0, prefixUnits: 0, keepWhole: () => dup.expectingKey() });
     if (dup.limitExceeded) throw new TooManyMembers(heldMax);
     return dup.found;
   } catch (error) {
@@ -1118,7 +1155,10 @@ export function parseCountBodyHeld(
   const dup = detectDuplicates ? new DuplicateKeyScan(parseMax) : null;
   let rawLayout: BodyLayout;
   try {
-    rawLayout = locateMembers(bytes, parseMax, dup?.listen);
+    rawLayout =
+      dup === null
+        ? locateMembers(bytes, parseMax)
+        : locateMembers(bytes, parseMax, dup.listen, { valueLimit: 0, prefixUnits: 0, keepWhole: () => dup.expectingKey() });
   } catch (error) {
     if (error instanceof TooManyMembers) return { ok: false, error: membersTooMany(error.limit) };
     return { ok: false, error: new ApiError(400, "invalid_json") };

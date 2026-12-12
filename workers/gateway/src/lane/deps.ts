@@ -2,6 +2,7 @@ import { lowerHexBytes } from "@gray/attest";
 import type { DeployEnv, GatewayConfig, LocationHint } from "@gray/config/gateway";
 import type { ShardCountTable } from "@gray/account";
 import { checkOfficialUpstream, OPENAI_COMPATIBLE_VENDORS, type OfficialVendor } from "@gray/lane";
+import { newRequestId } from "@gray/ledger-keys";
 import type { EntryReplica } from "@gray/request-index";
 import { DegradedAdmissions } from "../admission.ts";
 import { ENTRY_INVENTORIES, teeEntry } from "../entry-location.ts";
@@ -16,7 +17,7 @@ import { snapshots } from "../snapshot.ts";
 import { requestRegion } from "../region.ts";
 import { IsolateTables } from "../tables.ts";
 import { trustGate } from "../trust.ts";
-import { BridgeCallError, type BridgeClientOptions } from "./remote/client.ts";
+import { BridgeCallError, sanitizeBridgeRequestId, type BridgeClientOptions } from "./remote/client.ts";
 import { remoteEndpointLocator, remoteEndpointRootLocator } from "./remote/endpoint.ts";
 import { remoteKeyRevoked, remoteShardLocator } from "./remote/account.ts";
 import { remoteSinks } from "./remote/sinks.ts";
@@ -244,13 +245,23 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
   // the CVM this is the configured fallback region; when a proxy does supply one, the request's own
   // location wins, which is what the main lane's `gatewayDeps` does (`requestRegion`).
   const region = requestRegion(request.cf as { continent?: string; country?: string; longitude?: string } | undefined, laneRegion(cfg));
+  // Per-request x-request-id propagation across gateway/entry -> lane-bridge remote calls.
+  // Always mint a fresh lane-generated UUIDv7 and never read untrusted client request headers,
+  // so zero customer bytes leave the TEE lane to `lane-bridge`. Run constructors replace this
+  // with their canonical lane-minted `newRequestId` via `lane.setRequestId`.
+  let activeRequestId: string = newRequestId(Math.floor(state.state.now()));
+  const bridge: BridgeClientOptions = {
+    ...state.bridge,
+    requestId: () => activeRequestId,
+  };
   // The process clock: `Date.now` in production, a fixed one in tests. Every bridge call signs its
   // timestamp with it, so a test's fake bridge and the client agree on "now".
   // The registry the snapshot names, refreshed on the request path as well as on the intake routes:
   // a refresh clears every relay the snapshot dropped from every store (§C.2).
   const source = new RemoteSnapshotSource({
-    ...state.bridge,
+    ...bridge,
     now: state.state.now,
+    privatePools: cfg.lanePrivatePools === "on",
     // The request path's source: the snapshot cache asks it for the ranking feed (r16).
     ranking: true,
     onSnapshot: (snapshot) => {
@@ -259,7 +270,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
       state.endpointRoutes?.sync(snapshot.version, endpointRowsOfSnapshot(snapshot));
     },
   });
-  const sinks = remoteSinks(state.bridge);
+  const sinks = remoteSinks(bridge);
   const deps: GatewayDeps = {
     cfg,
     // The content bucket is present structurally and throws on every call: the lane's snapshots carry
@@ -269,21 +280,21 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     source,
     sinks,
     gate: trustGate(cfg),
-    accounts: remoteShardLocator(state.bridge, cfg.laneBridgeAnswerMarginMs),
-    keyRevoked: remoteKeyRevoked({ ...state.bridge, now: state.state.now }),
+    accounts: remoteShardLocator(bridge, cfg.laneBridgeAnswerMarginMs),
+    keyRevoked: remoteKeyRevoked({ ...bridge, now: state.state.now }),
     shardCounts: learned.shardCounts,
     // The endpoint ops over the bridge, and the roots a failure's rest is filed at (r16); the rests the shards said they
     // hold, which ranking reads, as the main gateway's index.ts wires them.
-    endpoints: remoteEndpointLocator(state.bridge),
+    endpoints: remoteEndpointLocator(bridge),
     endpointCounts: learned.endpointCounts,
-    endpointRoots: remoteEndpointRootLocator(state.bridge),
+    endpointRoots: remoteEndpointRootLocator(bridge),
     shardRests: learned.shardRests,
     continuation: laneContinuation(),
     // Off: the lane refuses a body carrying a `gtc1_` handle (documents not resolved, M25).
     toolCallIds: undefined,
     // The lane VMs' one record of the model-check tickets used, the only one (the main gateway keeps none): the bridge op
     // `ticket.use` (remote/tickets.ts).
-    modelCheckTickets: remoteModelCheckTickets(state.bridge),
+    modelCheckTickets: remoteModelCheckTickets(bridge),
     clock: Date.now,
     fetch: laneFetch(egressBinding),
     // The lane opens no Gray-sealed credential: a lane route's auth headers come from the relay's store, an endpoint
@@ -301,6 +312,9 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     // The lane has no fingerprints to key: `details(record)` (which reads this) is never called for a lane
     // record (the record has no headers or query).
     fingerprintKey: null,
+    // TEE lanes never carry the hosted uniform-tariff extension; uniform-tariff pools fail closed here while
+    // Stage 1 rate-overlay pools continue running directly inside `workers/gateway`.
+    privatePricing: null,
   };
   // The seam's per-request view of the same boot state: the stores and clients the hooks call.
   const lane: LaneDeps = {
@@ -313,13 +327,17 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     timing: state.state.timing,
     stackConfig: state.state.stackConfig,
     // Which endpoint issued a Responses reply, shared with the other lane VMs that admit requests (the entry's replicas).
-    continuation: remoteContinuation(state.bridge),
+    continuation: remoteContinuation(bridge),
     ...stackTransportOf(env.RELAY, egressBinding),
     ...(state.peers === undefined ? {} : { peers: state.peers }),
     ...endpointRouteDeps(state.endpointRoutes),
     ...(state.videos === undefined ? {} : { videos: state.videos }),
     ...(state.arrival === undefined ? {} : { arrival: state.arrival }),
     ...(state.refusals === undefined ? {} : { refusals: state.refusals }),
+    setRequestId: (requestId: string) => {
+      const clean = sanitizeBridgeRequestId(requestId);
+      if (clean !== undefined) activeRequestId = clean;
+    },
   };
   return { ...deps, lane };
 }

@@ -6,7 +6,7 @@
  * shape not listed is refused as opaque.
  */
 import { type Json, asStr, asU64, get, isArray, isObject, pointer } from "@gray/json";
-import { type Protocol, argumentValue, geminiField, isKeepAlive } from "@gray/protocol";
+import { type Protocol, argumentValue, geminiField, isKeepAlive, isResponsesNonContentMetadataEvent } from "@gray/protocol";
 import { MAX_TOOLS } from "./limits.ts";
 import type { ArgumentsReading } from "./tool-call-check.ts";
 import { refuse } from "./violations.ts";
@@ -300,13 +300,11 @@ export function inspectNativeStream(protocol: Protocol, raw: Json, buffered: boo
         contentCalls(protocol, [part], calls);
       } else if (RESPONSES_QUIET.has(kind)) {
         // No call.
-      } else if (kind === "response.metadata" || kind === "codex.response.metadata") {
-        // What the ChatGPT backend adds to a Responses stream, and relays that serve the Responses
-        // API from it pass on: some relays send a `response.metadata` holding
-        // `openai_chatgpt_moderation_metadata` just before `response.completed` on Responses
-        // streams. OpenAI's own Codex client reads both kinds for their
-        // `metadata` and `headers` only, never as output (openai/codex
-        // codex-rs/codex-api/src/sse/responses.rs at 16e578dd), so no client runs what they carry.
+      } else if (isResponsesNonContentMetadataEvent(kind)) {
+        // Non-content ChatGPT backend / Codex metadata events (@gray/protocol
+        // `RESPONSES_NON_CONTENT_METADATA_EVENTS`, shared with @gray/errors `responsesPreamble`):
+        // OpenAI's Codex client reads them for `metadata` and `headers` only, never as output, so
+        // no client runs what they carry.
       } else if (kind === "response.function_call_arguments.delta" || kind === "response.function_call_arguments.done") {
         if (!buffered) refuse("trust_streaming_tools_unsupported");
       } else {

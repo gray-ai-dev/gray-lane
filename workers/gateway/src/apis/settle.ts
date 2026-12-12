@@ -2,6 +2,7 @@
  * The charge of a model API answer (`ModelApiRun`, apis.ts): settled with the ledger's evidence, delivered free or
  * released, an answer without usage noted, and a withheld settlement handed to the background.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { settleWithRetry, type HoldToken, type SettleInput } from "@gray/account";
 import { ApiError } from "@gray/errors";
 import { accrualId, customerRates, evidenceHash, usageCost } from "@gray/ledger-keys";
@@ -83,7 +84,7 @@ export async function settle(
   const verdict = judgeEvidence(evidence, cost);
   if (!verdict.ok) {
     const line = { level: "alert", event: "usage_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: verdict.why };
-    console.error(JSON.stringify(laneSafeLog(line)));
+    emitStructuredLog(laneSafeLog(line), { stream: "error" });
     return invalid("usage_evidence_invalid", verdict.why);
   }
   const safe = (n: bigint) => (n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : Number.MAX_SAFE_INTEGER);
@@ -177,7 +178,7 @@ function recordChargedOutcome(
   // the lane path.
   const sides = evidenceSides(evidence);
   const kept = recordedSides(sides, amount, evidence.unit);
-  if (kept.mismatch) console.error(JSON.stringify(chargeSidesMismatch(run.requestId, record.endpointId, sides, amount)));
+  if (kept.mismatch) emitStructuredLog(chargeSidesMismatch(run.requestId, record.endpointId, sides, amount), { stream: "error" });
   run.chargedSides = kept.sides;
   run.chargeSeq = chargeSeq;
   run.traffic.answeredModelApi(attempt.evidence, run.deps.clock());

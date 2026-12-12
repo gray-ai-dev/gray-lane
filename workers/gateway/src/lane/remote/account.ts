@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import {
   accountRootTarget,
   accountTarget,
@@ -106,13 +107,11 @@ export class AccountShardRpc extends BridgeClient implements ShardRpc {
       // Mixed-version / rollback safety (CASE-05 R1): an older lane-bridge whose strict detail schema
       // predates `bytes_delivered` / `free_disconnect_class` rejected the release with 400. Strip only
       // those two additive fields, warn, and retry once so the customer's hold never sticks open.
-      console.warn(
-        JSON.stringify({
+      emitStructuredLog({
           level: "warn",
           event: "lane_account_release_detail_downgraded",
           unrecognized_keys: error.unrecognizedKeys,
-        }),
-      );
+        }, { stream: "warn" });
       const { bytes_delivered: _b, free_disconnect_class: _c, ...rest } = dto.detail!;
       const downgraded = {
         ...dto,

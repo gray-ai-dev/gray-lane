@@ -4,6 +4,7 @@
  * receipt of an entry's peer attempts and the trace they carried, what a stack request's client got, and the relay's
  * outcome report.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ReceiptBuilder, StackEventsChain, checkEventLog } from "@gray/attest";
 import { ERROR_BODY_WAIT_MS, isLaneClientLeftCode } from "@gray/errors";
 import { StackEventDigester, stackBodyDigest } from "@gray/lane";
@@ -70,7 +71,7 @@ export async function withPeerTrace(run: LaneReceiptRun, record: RequestRecord):
     const stackTrace = peerTraceOf({ requestStart: run.started, calls: run.stackPeer.peerCalls.map((call) => ({ relayId: call.peer.target.relayId, startedAt: call.startedAt, trace: call.trace })) });
     return stackTrace === null ? { ...record, attempts } : { ...record, attempts, stackTrace };
   } catch (error) {
-    console.error(JSON.stringify({ level: "error", event: "lane_stack_trace_failed", request_id: run.requestId, ...failureNames(error) }));
+    emitStructuredLog({ level: "error", event: "lane_stack_trace_failed", request_id: run.requestId, ...failureNames(error) }, { stream: "error" });
     return record;
   }
 }
@@ -178,7 +179,7 @@ export async function signLaneReceipt(run: LaneReceiptRun, lane: LaneDeps, recei
     }
   } catch (error) {
     // Content-free by construction: the event, the id, and whether it was a receipt or a report.
-    console.error(JSON.stringify({ level: "error", event: "lane_finish_failed", request_id: run.requestId, receipt_id: receiptId, ...failureNames(error) }));
+    emitStructuredLog({ level: "error", event: "lane_finish_failed", request_id: run.requestId, receipt_id: receiptId, ...failureNames(error) }, { stream: "error" });
   }
 }
 
@@ -262,11 +263,15 @@ export async function finishPeer(run: LaneReceiptRun, lane: LaneDeps, receiptId:
     });
     const signed = await builder.finalize(lane.state.receiptKey, lane.state.receiptKeyId);
     if (run.laneRelays.laneOwner === null) throw new Error("a lane receipt without a key hash");
-    lane.state.receipts.put(signed, run.laneRelays.laneOwner, peers, { requestId: run.requestId, workspaceId: run.caller.key?.workspaceId ?? null });
+    lane.state.receipts.put(signed, run.laneRelays.laneOwner, peers, {
+      requestId: run.requestId,
+      workspaceId: run.caller.key?.workspaceId ?? null,
+      ...(run.facts.privatePoolId !== null ? { privatePoolId: run.facts.privatePoolId } : {}),
+    });
     persistReceipts(lane.state.receipts, run.ctx);
   } catch (error) {
     const issues = builder === null ? [] : [...new Set(checkEventLog(builder.events()).map((issue) => issue.code))];
-    console.error(JSON.stringify({ level: "error", event: "lane_finish_failed", request_id: run.requestId, receipt_id: receiptId, ...failureNames(error), ...(issues.length > 0 ? { issues } : {}) }));
+    emitStructuredLog({ level: "error", event: "lane_finish_failed", request_id: run.requestId, receipt_id: receiptId, ...failureNames(error), ...(issues.length > 0 ? { issues } : {}) }, { stream: "error" });
   }
 }
 

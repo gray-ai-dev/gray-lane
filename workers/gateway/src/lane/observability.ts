@@ -1,11 +1,17 @@
 import {
+  DISPATCH_NO_ATTEMPT_BUCKETS_MAX,
+  DISPATCH_NO_ATTEMPT_SHARD_PATTERN,
   ENTRY_REFUSAL_REASONS,
   ENTRY_ROUTE_CLASSES,
+  type DispatchNoAttemptBucket,
+  type DispatchNoAttemptCounters,
   type EntryRefusalBucket,
   type EntryRefusalCounters,
   type EntryRefusalReason,
   type EntryRouteClass,
 } from "@gray/lane-wire";
+import { ROUTING_DISPATCH_PERMIT_REASONS, ROUTING_DISPATCH_SKIP_STEPS } from "@gray/routing";
+import { dispatchNoAttemptReason } from "./dispatch-reasons.ts";
 
 /**
  * Process-scoped observability for a confidential lane entry:
@@ -117,6 +123,61 @@ export class EntryRefusalTracker implements EntryRefusalRecorder {
       .sort((a, b) => (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : a.routeClass < b.routeClass ? -1 : a.routeClass > b.routeClass ? 1 : 0))
       .map((entry) => ({ reason: entry.reason, route_class: entry.routeClass, count: entry.count }));
     return { total: this.#total, by };
+  }
+}
+
+const DISPATCH_STEPS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_SKIP_STEPS);
+const DISPATCH_PERMIT_REASONS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_PERMIT_REASONS);
+
+/** Records one 0-attempt dispatch refusal from its lane-safe warn line (`laneSafeLog` output, inference/record.ts). */
+export interface DispatchNoAttemptRecorder {
+  record(line: Readonly<Record<string, unknown>>): void;
+}
+
+/**
+ * Bounded aggregate of the entry's `dispatch_no_attempt_refusal` lines for the signed `GET /v1/aci/entry-refusals`
+ * (`dispatch_no_attempt`), so a burst of them inside the VM is seen from outside it (gray-lane-watch). It reads only
+ * `step`, `reason`, `permit_reason`, `borrowing`, `endpoint_shard` and `retry_after_s` of a line already filtered by
+ * `laneSafeLog`, and checks each again against its closed list or token: a value outside it becomes `other` (step,
+ * reason) or is left out (the rest). At most `DISPATCH_NO_ATTEMPT_BUCKETS_MAX` buckets; later ones count in `overflow`.
+ */
+export class DispatchNoAttemptTracker implements DispatchNoAttemptRecorder {
+  readonly #buckets = new Map<string, { -readonly [K in keyof DispatchNoAttemptBucket]: DispatchNoAttemptBucket[K] }>();
+  #total = 0;
+  #overflow = 0;
+
+  get total(): number {
+    return this.#total;
+  }
+
+  record(line: Readonly<Record<string, unknown>>): void {
+    const step = typeof line.step === "string" && DISPATCH_STEPS.has(line.step) ? line.step : "other";
+    const reason = dispatchNoAttemptReason(line.reason);
+    const permitReason = typeof line.permit_reason === "string" && DISPATCH_PERMIT_REASONS.has(line.permit_reason) ? line.permit_reason : null;
+    const borrowing = typeof line.borrowing === "boolean" ? line.borrowing : null;
+    const shard = typeof line.endpoint_shard === "string" && DISPATCH_NO_ATTEMPT_SHARD_PATTERN.test(line.endpoint_shard) ? line.endpoint_shard : null;
+    const retry = line.retry_after_s;
+    const retryAfterS = typeof retry === "number" && Number.isFinite(retry) && retry >= 0 ? Math.ceil(retry) : null;
+    this.#total += 1;
+    const key = JSON.stringify([step, reason, permitReason, borrowing, shard]);
+    let bucket = this.#buckets.get(key);
+    if (bucket === undefined) {
+      if (this.#buckets.size >= DISPATCH_NO_ATTEMPT_BUCKETS_MAX) {
+        this.#overflow += 1;
+        return;
+      }
+      bucket = { step, reason, permit_reason: permitReason, borrowing, shard, count: 0, retry_after_s_max: null };
+      this.#buckets.set(key, bucket);
+    }
+    bucket.count += 1;
+    if (retryAfterS !== null && (bucket.retry_after_s_max === null || retryAfterS > bucket.retry_after_s_max)) bucket.retry_after_s_max = retryAfterS;
+  }
+
+  /** Deterministic snapshot: buckets sorted by their key fields. */
+  snapshot(): DispatchNoAttemptCounters {
+    const keyOf = (b: DispatchNoAttemptBucket): string => JSON.stringify([b.step, b.reason, b.permit_reason, b.borrowing, b.shard]);
+    const by = [...this.#buckets.values()].map((b) => ({ ...b })).sort((a, b) => (keyOf(a) < keyOf(b) ? -1 : keyOf(a) > keyOf(b) ? 1 : 0));
+    return { total: this.#total, overflow: this.#overflow, by };
   }
 }
 

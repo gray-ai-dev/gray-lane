@@ -417,6 +417,8 @@ export interface ReleaseFacts {
   readonly est?: readonly [u: number, c: number];
   /** Request delivery mode carried on release. */
   readonly stream?: boolean;
+  /** Total tokens (`input_tokens + output_tokens`) consumed by the attempt, for provider TPM saturation monitoring. */
+  readonly tokens?: number;
 }
 
 /**

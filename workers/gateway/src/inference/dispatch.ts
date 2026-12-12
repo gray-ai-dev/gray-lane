@@ -3,6 +3,7 @@
  * attempts until one answers or the request stops, a stream's headers, the cold repeat, and what the client is told when
  * the request stops.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { UNROUTED } from "@gray/account";
 import { storesContinuation } from "@gray/continuation";
 import { ApiError, attemptsAllowed, coldRepeatAllowed, retryAfterSeconds } from "@gray/errors";
@@ -180,7 +181,7 @@ export async function openStream(run: DispatchRun, d: Dispatcher, answering: Ans
   const headers = new Headers({ "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no", "x-request-id": run.requestId });
   if (run.protocol === "anthropic_messages") headers.set("request-id", run.requestId);
   if (early !== "headers") {
-    headers.set("x-gray-provider", await providerRef(early.attempt.route));
+    if (run.facts.privatePoolId === null) headers.set("x-gray-provider", await providerRef(early.attempt.route));
     headers.set("x-gray-attempt", String(early.attempt.index + 1));
   }
   if (run.answer.gated) headers.set("x-gray-stream-gated", "tool-calls");
@@ -424,7 +425,7 @@ export function coldRepeat(run: DispatchRun, d: Dispatcher, answerDeadline: numb
   run.admitting.coldRepeated = true;
   run.admitting.coldRepeatAt = cold;
   d.repeatPass(cold);
-  console.log(JSON.stringify({ level: "info", event: "cold_repeat", request_id: run.requestId, endpoint: cold.route.record.endpointId, shard: cold.shard?.name ?? null, why: cold.why }));
+  emitStructuredLog({ level: "info", event: "cold_repeat", request_id: run.requestId, endpoint: cold.route.record.endpointId, shard: cold.shard?.name ?? null, why: cold.why }, { stream: "log" });
   return true;
 }
 
@@ -526,8 +527,8 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
     error = d.lastError()!;
   }
   // The next model the customer listed may serve the request: the dispatcher gave up for this model alone,
-  // and the client has no headers yet.
-  return { error: told(run, error), left: false, next: d.leavesToNextModel() && !run.answer.headersSent };
+  // and the client has no headers yet. Private-pool requests never fall back to a later model.
+  return { error: told(run, error), left: false, next: run.facts.privatePoolId === null && d.leavesToNextModel() && !run.answer.headersSent };
 }
 
 /**

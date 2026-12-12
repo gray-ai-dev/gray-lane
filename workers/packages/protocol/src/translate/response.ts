@@ -70,15 +70,30 @@ export function reasoningItemId(seed: string, n: number | bigint): string {
   return `rs_${seed}_${n}`;
 }
 
-/** `minted_reasoning_id`: whether `id` is one `reasoningItemId` makes: `rs_`, a seed of one to 24 ASCII letters and digits (`idSeed`), `_` and an output index. */
+const MAX_MINTED_REASONING_INDEX_DIGITS = 20;
+const MAX_MINTED_REASONING_ID_BYTES = 3 + 24 + 1 + MAX_MINTED_REASONING_INDEX_DIGITS;
+
+/**
+ * `minted_reasoning_id`: whether `id` is one `reasoningItemId` makes: `rs_`, a seed of one to 24
+ * ASCII letters and digits (`idSeed`), `_` and an output index of one to 20 ASCII digits (the
+ * decimal width of a `u64` / Rust `usize` output index, capping minted ids at 48 ASCII bytes so
+ * bounded layout scans never mistake a truncated longer id for a minted one).
+ */
 export function mintedReasoningId(id: string): boolean {
-  if (!id.startsWith("rs_")) return false;
+  if (id.length > MAX_MINTED_REASONING_ID_BYTES || !id.startsWith("rs_")) return false;
   const rest = id.slice(3);
   const split = rest.indexOf("_");
   if (split < 0) return false;
   const seed = rest.slice(0, split);
   const n = rest.slice(split + 1);
-  return seed.length >= 1 && seed.length <= 24 && /^[A-Za-z0-9]+$/.test(seed) && /^[0-9]+$/.test(n);
+  return (
+    seed.length >= 1 &&
+    seed.length <= 24 &&
+    /^[A-Za-z0-9]+$/.test(seed) &&
+    n.length >= 1 &&
+    n.length <= MAX_MINTED_REASONING_INDEX_DIGITS &&
+    /^[0-9]+$/.test(n)
+  );
 }
 
 /** An id for a Gemini call that came without one. */

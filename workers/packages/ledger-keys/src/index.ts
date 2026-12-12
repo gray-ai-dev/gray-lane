@@ -18,8 +18,10 @@ import { CONTROL, isLabel, utf8Length } from "./label.ts";
 
 export const PACKAGE = "@gray/ledger-keys";
 
+export * from "./deposit-states.ts";
 export * from "./evidence.ts";
 export * from "./grant-states.ts";
+export * from "./mint-states.ts";
 export * from "./refund-states.ts";
 export * from "./request-id.ts";
 export * from "./round-states.ts";

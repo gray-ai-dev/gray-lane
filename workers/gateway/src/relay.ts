@@ -23,7 +23,7 @@ import {
   streamSettlement,
 } from "@gray/protocol";
 import { CODES as TOOL_ID_CODES, ToolIdFailure } from "@gray/tool-ids";
-import { type ClientPresence, type ClientStream, type StreamTimers, platformTimers } from "./client.ts";
+import { type ClientPresence, type ClientStream, type RelayedSequence, type StreamTimers, platformTimers } from "./client.ts";
 import type { GateVerdict, StreamInspector } from "./gate.ts";
 import { classifySettlementResult, deliveryStageOf, settlementDeliveryAction } from "./inference/settlement-delivery.ts";
 import type { AnswerShare, Retained } from "./retained.ts";
@@ -428,9 +428,11 @@ export interface StreamRelayInput {
   /**
    * The error event a client that stopped reading (`client_read_timeout`) gets as the stream's last frame, when a frame
    * of the answer was not queued for it. A client that stopped on the last frame's write has the answer's end queued,
-   * and nothing follows it.
+   * and nothing follows it. Made when it is sent, so it is numbered after the events relayed (`RelayedSequence`).
    */
-  readonly stalledEnd?: Uint8Array;
+  readonly stalledEnd?: () => Uint8Array;
+  /** Follows this relay's decoder, for an error event Gray adds after the relayed ones (`RelayedSequence`). */
+  readonly sequence?: RelayedSequence;
   /**
    * Counted prompt input tokens from `CanonicalRequest` when the request body was parsed whole, used
    * as fallback input count on active early disconnect when the protocol reports no upfront input usage.
@@ -681,6 +683,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   const { protocol, client, presence, inspector, stage, clock } = input;
   const gated = inspector.holdsToolCalls || stage !== null;
   const decoder = new ProtocolStreamDecoder(protocol);
+  input.sequence?.follow(decoder);
   const observer = new StreamObserver(protocol);
   const frames = new SseFrames();
   const upstream = input.primed?.upstream ?? new UpstreamReader(input.body, presence, clock, input.timers);
@@ -1135,7 +1138,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     heldBytes = 0;
     input.retained?.set("held", 0);
   }
-  client.end(!delivered && notQueued && presence.reason === "client_read_timeout" ? input.stalledEnd : undefined);
+  client.end(!delivered && notQueued && presence.reason === "client_read_timeout" ? input.stalledEnd?.() : undefined);
   return { kind: "settled", received, delivered, unsent };
 }
 

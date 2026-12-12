@@ -2,6 +2,7 @@
  * Video creation at the confidential entry (`ModelApiRun`, apis.ts): a create answered from the job its Idempotency-Key
  * names, the job's record behind the lane bridge, and the hold handed to the job.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import { get } from "@gray/json";
 import { isVideoProviderId, readVideoObject } from "@gray/lane";
@@ -149,7 +150,7 @@ async function getVideoJobForReplay(run: ApiRunCore, io: VideoJobIo, id: string)
         return await run.outbound.run(() => io.store.get(id, waitMs, signal), true, signal);
       } catch {
         if (run.presence?.gone || signal?.aborted) return "cancelled";
-        console.warn(JSON.stringify({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: id, op: "get", tries }));
+        emitStructuredLog({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: id, op: "get", tries }, { stream: "warn" });
       }
       const retryPauseMs = Math.min(VIDEO_GET_PAUSE_MS, Math.max(0, budgetDeadline - clock()));
       if (tries === VIDEO_GET_TRIES || retryPauseMs <= 0) return "unavailable";
@@ -178,7 +179,7 @@ export async function putVideoJob(run: ApiRunCore, io: VideoJobIo, job: LaneVide
     try {
       return await run.outbound.run(() => io.store.put(job, clock() + cfg.videoPollIntervalMs, waitMs));
     } catch {
-      console.warn(JSON.stringify({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: job.id, op: "put", tries }));
+      emitStructuredLog({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: job.id, op: "put", tries }, { stream: "warn" });
     }
     const retryPauseMs = Math.min(VIDEO_PUT_PAUSE_MS, Math.max(0, putDeadline - clock()));
     if (tries === VIDEO_PUT_TRIES || retryPauseMs <= 0) return null;
@@ -214,7 +215,7 @@ export async function persistVideoJobOrProbe(run: ApiRunCore, io: VideoJobIo, cr
       return { outcome, job: stored };
     }
   } catch {
-    console.warn(JSON.stringify({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: create.id, op: "get", tries: 1 }));
+    emitStructuredLog({ level: "warn", event: "lane_video_store_unanswered", request_id: run.requestId, job: create.id, op: "get", tries: 1 }, { stream: "warn" });
   }
   return null;
 }
@@ -250,7 +251,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   }
   // Defense-in-depth flag-disagreement guard (F2): never freeze/commit a v2.5 video offer when LANE_VIDEO_V25_WIRE is off.
   if (!isVideoOfferRoutable(record, cfg)) {
-    console.error(JSON.stringify(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "v25_offer_wire_disabled" })));
+    emitStructuredLog(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "v25_offer_wire_disabled" }), { stream: "error" });
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, "billing_usage_invalid");
     return fail(run, new ApiError(502, "billing_usage_invalid"), "video_evidence_invalid", attempt, 0);
   }
@@ -259,7 +260,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   const seconds = api.bound.units ?? DEFAULT_RESERVED_SECONDS;
   const imPrices = inputMediaPricesOf(record.quote, cfg.platformFeeBps);
   if (imPrices === undefined) {
-    console.error(JSON.stringify(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "invalid input_unit_prices on offer" })));
+    emitStructuredLog(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "invalid input_unit_prices on offer" }), { stream: "error" });
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, "billing_usage_invalid");
     return fail(run, new ApiError(502, "billing_usage_invalid"), "video_evidence_invalid", attempt, 0);
   }
@@ -281,7 +282,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   const cost = usageCost(evidence.usage, customerRates(evidence), undefined, evidence.customer_input_media_prices);
   const verdict = cost === "amount" || cost > run.ceiling ? { ok: false as const, why: "the held seconds cannot be priced within the request's ceiling" } : judgeEvidence(evidence, cost);
   if (!verdict.ok) {
-    console.error(JSON.stringify(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: verdict.why })));
+    emitStructuredLog(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: verdict.why }), { stream: "error" });
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, "billing_usage_invalid");
     return fail(run, new ApiError(502, "billing_usage_invalid"), "video_evidence_invalid", attempt, 0);
   }
@@ -339,15 +340,12 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   const put = await persistVideoJobOrProbe(run, io, create);
   if (put === null || put.outcome === "conflict") {
     const code = put === null ? "video_store_unavailable" : "video_job_unrecorded";
-    console.error(
-      JSON.stringify(
+    emitStructuredLog(
         laneSafeLog(
           put === null
             ? { level: "alert", event: "video_job_unrecorded", request_id: run.requestId, job: create.id }
             : { level: "alert", event: "video_job_conflict", request_id: run.requestId, job: create.id },
-        ),
-      ),
-    );
+        ), { stream: "error" });
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, code);
     // A hold the record under this id already owns stays that record's; any other is released.
     const recorded = put?.job.hold;

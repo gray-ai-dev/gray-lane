@@ -184,6 +184,41 @@ export interface RequestIndexRow {
    */
   readonly entryNode?: EntryNode | null;
   readonly entryRegion?: EntryRegion | null;
+  /**
+   * Private pool id (`request_logs.private_pool_id`, migration 0169) when the request
+   * routed through a private rate overlay; null/absent for public requests.
+   */
+  readonly privatePoolId?: string | null;
+  /**
+   * Closed settlement mode tag (`request_logs.settlement_mode`, migration 0171).
+   * Absent on older rows (normalized by `parseRow` / `RequestIndexSettlementPolicy`).
+   */
+  readonly settlementMode?: string;
+  /**
+   * Positive monotonic tariff version (`request_logs.clearing_version`, migration 0171);
+   * null/absent when not applicable.
+   */
+  readonly clearingVersion?: number | null;
+}
+
+export type RequestIndexSettlementNormalization =
+  | { readonly ok: true; readonly settlementMode: string }
+  | { readonly ok: false; readonly field: string; readonly message: string };
+
+/**
+ * Optional pluggable settlement-mode normalizer/validator for `parseRow`.
+ * When omitted, non-public `settlementMode` values and non-null `clearingVersion` fail closed.
+ */
+export interface RequestIndexSettlementPolicy {
+  readonly normalizeRow: (input: {
+    readonly rawSettlementMode: unknown;
+    readonly privatePoolId: string | null;
+    readonly clearingVersion: number | null;
+  }) => RequestIndexSettlementNormalization;
+}
+
+export interface ParseRowOptions {
+  readonly settlementPolicy?: RequestIndexSettlementPolicy;
 }
 
 /** An entry replica's index: LANE_REPLICA is a whole number from 1 to 16 (gateway lane/entry-role.ts `laneReplicaIndex`). */
@@ -651,6 +686,10 @@ export const COLUMNS: readonly { readonly key: keyof RequestIndexRow; readonly c
   // 0110: the serving entry, read as a pair (`entryPairOf`) before the loop of `parseRow`.
   { key: "entryNode", column: "entry_node", kind: "text", nullable: true },
   { key: "entryRegion", column: "entry_region", kind: "text", nullable: true, values: ENTRY_REGIONS },
+  // 0169 / 0171: private pool & settlement-mode tags; excluded from every public rollup trigger and jobs aggregate.
+  { key: "privatePoolId", column: "private_pool_id", kind: "text", nullable: true },
+  { key: "settlementMode", column: "settlement_mode", kind: "text", nullable: false, values: ["public"] },
+  { key: "clearingVersion", column: "clearing_version", kind: "int8", nullable: true },
 ];
 
 function column(kind: Kind, field: string, v: unknown): unknown {
@@ -681,7 +720,7 @@ function column(kind: Kind, field: string, v: unknown): unknown {
  * null and `onEntryDropped` hears of it (once per row, without the values), where the column loop would refuse the row
  * and gray-jobs then the whole message.
  */
-export function parseRow(v: unknown, onEntryDropped?: () => void): RequestIndexRow {
+export function parseRow(v: unknown, onEntryDropped?: () => void, options?: ParseRowOptions): RequestIndexRow {
   if (v === null || typeof v !== "object" || Array.isArray(v)) throw new InvalidRow("row", "must be an object");
   const o = v as Record<string, unknown>;
   const out: Record<string, unknown> = {};
@@ -690,6 +729,9 @@ export function parseRow(v: unknown, onEntryDropped?: () => void): RequestIndexR
   for (const c of COLUMNS) {
     if (ENTRY_KEYS.has(c.key)) {
       out[c.key] = entry === null || entry === "invalid" ? null : c.key === "entryNode" ? entry.node : entry.region;
+      continue;
+    }
+    if (c.key === "settlementMode") {
       continue;
     }
     const value = o[c.key];
@@ -701,6 +743,41 @@ export function parseRow(v: unknown, onEntryDropped?: () => void): RequestIndexR
     const parsed = column(c.kind, c.key, value);
     if (c.values && !c.values.includes(parsed as string)) throw new InvalidRow(c.key, `must be one of ${c.values.join(", ")}`);
     out[c.key] = parsed;
+  }
+  const privatePoolId = out.privatePoolId as string | null;
+  if (privatePoolId !== null && privatePoolId.length === 0) {
+    throw new InvalidRow("privatePoolId", "must not be empty");
+  }
+  const clearingVersion = out.clearingVersion as number | null;
+  if (clearingVersion !== null && clearingVersion <= 0) {
+    throw new InvalidRow("clearingVersion", "must be a positive integer");
+  }
+  if (options?.settlementPolicy !== undefined) {
+    const normalized = options.settlementPolicy.normalizeRow({
+      rawSettlementMode: o.settlementMode,
+      privatePoolId,
+      clearingVersion,
+    });
+    if (!normalized.ok) {
+      throw new InvalidRow(normalized.field, normalized.message);
+    }
+    out.settlementMode = normalized.settlementMode;
+  } else {
+    if (clearingVersion !== null) {
+      throw new InvalidRow("clearingVersion", "requires a settlement policy");
+    }
+    if (o.settlementMode !== undefined && o.settlementMode !== null) {
+      const parsedMode = column("text", "settlementMode", o.settlementMode) as string;
+      if (parsedMode !== "public") {
+        throw new InvalidRow("settlementMode", "only public is allowed without a settlement policy");
+      }
+      if (privatePoolId !== null) {
+        throw new InvalidRow("settlementMode", "public mode cannot carry privatePoolId");
+      }
+      out.settlementMode = "public";
+    } else if (privatePoolId === null) {
+      out.settlementMode = "public";
+    }
   }
   if ((out.id as string).length === 0) throw new InvalidRow("id", "must not be empty");
   if (o.routes !== undefined && o.routes !== null) out.routes = parseRoutes(o.routes);
@@ -956,7 +1033,15 @@ export function routeAttemptsColumn(row: Pick<RequestIndexRow, "routeAttempts">)
 /** The row with the column names as keys, for jsonb_to_recordset. */
 export function rowColumns(row: RequestIndexRow): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const c of COLUMNS) out[c.column] = row[c.key];
+  for (const c of COLUMNS) {
+    if (c.key === "settlementMode") {
+      out[c.column] = row.settlementMode ?? "public";
+    } else if (c.key === "clearingVersion") {
+      out[c.column] = row.clearingVersion ?? null;
+    } else {
+      out[c.column] = row[c.key];
+    }
+  }
   return out;
 }
 

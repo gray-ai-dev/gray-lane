@@ -50,12 +50,35 @@ export const MIN_AFFORDABLE_OUTPUT_TOKENS = 8_653n;
  * (docs/limits.md section 4): 1,024 tokens; below it the request is one no idle gateway could hold.
  */
 export const MIN_MEMORY_OUTPUT_TOKENS = 1_024n;
+/**
+ * The most output Gray writes into a request that states no limit for a model whose maximum nobody states (none listed,
+ * or the reference catalog's placeholder set aside at ingestion, `@gray/snapshot` `sanitizeReferenceMaxOutput`) when it
+ * must write one (the window, the ceiling, the memory room, the balance or the key's limit lowers the output): 65,536
+ * tokens. Such a cap is no number the upstream stated it takes. A stated maximum, an operator's or one the reference
+ * catalog lists, is written as it is, and a request's own limit is never lowered to it.
+ */
+export const REFERENCE_OUTPUT_CAP_CEILING = 65_536n;
 
 /** A model's context window (W), maximum output and longest output, as its sources state them (`model_metadata::ModelLimits`). */
 export interface ModelLimits {
   readonly window?: bigint | undefined;
   readonly maxOutput?: bigint | undefined;
   readonly longestOutput?: bigint | undefined;
+  /** The smallest output cap a candidate route declares (`ModelMapping.max_output_tokens`); unset when none does. */
+  readonly routeOutputCap?: bigint | undefined;
+}
+
+/**
+ * The maximum output a request that states no limit is sent with (and held for) before what it can afford lowers it:
+ * the model's maximum and every candidate route's declared cap, the smallest of them. Unset when the model states no
+ * maximum and no route declares one: the window bounds the output and nothing is written (`defaultOutputCap`), and a
+ * cap that must be written then is at most REFERENCE_OUTPUT_CAP_CEILING. `/v1/models` publishes the same number
+ * (`max_completion_tokens`).
+ */
+export function defaultMaxOutput(limits: Pick<ModelLimits, "maxOutput" | "routeOutputCap">): bigint | undefined {
+  const { maxOutput, routeOutputCap } = limits;
+  if (routeOutputCap === undefined) return maxOutput;
+  return maxOutput === undefined ? routeOutputCap : min(maxOutput, routeOutputCap);
 }
 
 /** What a request is expected to cost, in debt mode (docs/holds-debt-mode.md 3.1). */
@@ -420,7 +443,10 @@ export function sizeReservation(hold: Hold, room: Room, checkFunds: boolean, key
     const heldBack = fixedCost !== undefined && checkFunds && room.shortHold(min(addI64(fixedCost, outputCost), ceiling), priced.expected(statedOutput)) !== undefined;
     return { inputCost, inputKind, ceiling, outputCap: requestedCap, heldOutput: statedOutput, defaultCap: false, writeCap: false, outputLimitReason: undefined, heldBack, priced };
   }
-  const chosen = defaultOutputCap(limits.maxOutput, limits.window, outputRoom, bound.output, outputCandidates, largestWindow);
+  // The model's maximum as far as the routes allow (`defaultMaxOutput`); the hold below covers exactly the cap that is
+  // written.
+  const maxOutput = defaultMaxOutput(limits);
+  const chosen = defaultOutputCap(maxOutput, limits.window, outputRoom, bound.output, outputCandidates, largestWindow);
   if (chosen === undefined) return model(new ApiError(402, "reservation_cannot_cover_output"));
   let { cap, reason, write } = chosen;
   let heldBack = reason === "request_cost_ceiling";
@@ -484,7 +510,7 @@ export function sizeReservation(hold: Hold, room: Room, checkFunds: boolean, key
       }
       // A model no source states limits for is still sent no limit while what is held covers the
       // largest window of any listed model (`default_output_cap`).
-      const covered = limits.maxOutput === undefined && limits.window === undefined && largestWindow !== undefined && fits >= largestWindow;
+      const covered = maxOutput === undefined && limits.window === undefined && largestWindow !== undefined && fits >= largestWindow;
       if (!covered) {
         reason = source;
         write = true;
@@ -493,5 +519,9 @@ export function sizeReservation(hold: Hold, room: Room, checkFunds: boolean, key
       heldBack = true;
     }
   }
+  // A cap written for a model whose maximum nobody states (lowered from its window, or from what the ceiling, the
+  // memory room, the balance or the key's limit pays for) is no number the upstream stated it takes: at most
+  // REFERENCE_OUTPUT_CAP_CEILING, and the hold covers that written cap, not the larger one.
+  if (write && maxOutput === undefined && cap > REFERENCE_OUTPUT_CAP_CEILING) cap = REFERENCE_OUTPUT_CAP_CEILING;
   return { inputCost, inputKind, ceiling, outputCap: u32Saturating(cap), heldOutput: cap, defaultCap: true, writeCap: write, outputLimitReason: reason, heldBack, priced };
 }

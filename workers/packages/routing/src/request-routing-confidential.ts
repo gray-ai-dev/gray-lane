@@ -7,6 +7,8 @@ import {
   ROUTING_DISPATCH_SHARD_PATTERN,
   ROUTING_DISPATCH_SKIP_REASON_PATTERN,
   ROUTING_DISPATCH_SKIP_STEPS,
+  ROUTING_POOL_FALLBACK_REASONS,
+  ROUTING_POOL_ID_PATTERN,
   type OpsRequestRouting,
   type RequestRoutingRecord,
   type RoutingChecks,
@@ -14,6 +16,7 @@ import {
   type RoutingDispatchSkip,
   type RoutingDispatchSkipStep,
   type RoutingExclusion,
+  type RoutingPoolFallback,
 } from "./request-routing.ts";
 
 /** `checks` when it is one of the words it may be: a fixed word, nothing of the request or a route. */
@@ -101,5 +104,16 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     refusal: record.refusal === null ? null : { exclusion: exclusionOnly(record.refusal.exclusion) },
     ...checksOnly(record.checks),
     ...dispatchSkipOnly(record.dispatch_skip, record.refusal),
+    ...poolFallbackOnly(record.pool_fallback),
   };
+}
+
+/**
+ * A lane request a private pool covered and let go to the lane's public routes (design note item 8): the pool's opaque
+ * id, already on the row as `private_pool_id` for a pool request, and a closed word. Copied by name; anything else
+ * leaves nothing.
+ */
+function poolFallbackOnly(fallback: RoutingPoolFallback | undefined): { readonly pool_fallback?: RoutingPoolFallback } {
+  if (fallback === undefined || !ROUTING_POOL_ID_PATTERN.test(fallback.pool_id) || !(ROUTING_POOL_FALLBACK_REASONS as readonly string[]).includes(fallback.reason)) return {};
+  return { pool_fallback: { pool_id: fallback.pool_id, reason: fallback.reason } };
 }

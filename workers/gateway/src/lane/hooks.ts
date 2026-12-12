@@ -35,6 +35,9 @@ import { CLIENT_NOT_ACCEPTED, ROUTE_INELIGIBLE } from "../routes.ts";
 import type { RequestRecord } from "../sinks.ts";
 import type { LaneContinuationExpanded, LaneEgress, LanePolicyOutcome, LaneReceiptDraft, LaneTiming, RewritePlan } from "./types.ts";
 import { planOps, rewritePolicyOf } from "./plan.ts";
+import { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS } from "./lane-codes.ts";
+
+export { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS };
 
 /**
  * The lane's request-path rules that are not one line at a hook site: the body cap's refusal, the
@@ -115,11 +118,6 @@ export function egressOwnAnswer(headers: Headers, body: Uint8Array): EgressOwnAn
 /** Whether egress's own answer says no byte of the request reached the vendor or provider (D72): no receipt may say it was forwarded. */
 export function egressSentNothing(own: EgressOwnAnswer): boolean {
   return own.kind === "capacity" || own.kind === "body_too_large" || own.kind === "before_vendor" || (own.kind === "refused" && !own.sent);
-}
-
-/** 429 for an attempt egress's in-flight body budget refused: Gray's capacity, with no `retry-after`, as the entry's own (standard-api.ts `formCapacity`). */
-export function egressCapacity(): ApiError {
-  return new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory");
 }
 
 /** 500 for an attempt egress refused as handed to it, or failed on itself: Gray's error, not charged. */
@@ -598,48 +596,6 @@ export function laneOutcomeWord(o: {
 export const CLIENT_FAULT_STATUSES: ReadonlySet<number> = new Set([400, 404, 413, 422]);
 
 /**
- * The connector's closed error codes (`@gray/relay-connector` `RELAY_CONNECTOR_ERROR_CODES`), copied
- * here so the gateway does not import the connector's value code; `test/lane-hooks/lane-units.test.ts`
- * holds the copy to the connector's list. A lane pick or credential failure's cause is one of these
- * or `unknown` (D116(e)), never a string a thrower chose.
- */
-export const LANE_CONNECTOR_CODES = [
-  "quote_not_verified",
-  "report_binding_invalid",
-  "keyset_expired",
-  "no_intake_key",
-  "invalid_bundle",
-  "invalid_envelope",
-  "unknown_intake_key",
-  "attestation_mismatch",
-  "decryption_failed",
-  "invalid_plaintext",
-  "unknown_relay",
-  "bad_relay_signature",
-  "bundle_rollback",
-  "bundle_replay",
-  "bundle_expired",
-  "bundle_not_yet_valid",
-  "invalid_credential",
-  "duplicate_account",
-  "unknown_account",
-  "credential_expired",
-  "invalid_scheduler_request",
-  "scheduler_timeout",
-  "scheduler_transport",
-  "scheduler_unauthorized",
-  "scheduler_bad_response",
-  "scheduler_bad_signature",
-  "scheduler_stale_timestamp",
-  "scheduler_unknown_account",
-  "invalid_table",
-  "table_rollback",
-  "table_expired",
-  "report_schema",
-  "closed",
-] as const;
-
-/**
  * The latency band a report carries (design v2 §C.10, M14): a coarse band, never a duration, because
  * a precise one is the side channel the policy padding exists to close. The bands are
  * `@gray/relay-connector`'s own (`LATENCY_BUCKETS`), copied here so the gateway does not import the
@@ -776,6 +732,9 @@ export const LANE_RECORD_POLICY = Object.freeze({
   preference: "keep",
   relayAccountId: "keep",
   stackTrace: "keep",
+  privatePoolId: "keep",
+  settlementMode: "keep",
+  clearingVersion: "keep",
 } as const satisfies Record<keyof RequestRecord, LaneRecordFieldPolicy>);
 
 /** Fields of `RequestRecord` nulled before leaving the lane, derived from `LANE_RECORD_POLICY`. */
@@ -901,28 +860,6 @@ const LANE_LOG_ALLOWED_SET: ReadonlySet<string> = new Set(LANE_LOG_ALLOWED);
 const LANE_LOG_DROPPED_SET: ReadonlySet<string> = new Set(LANE_LOG_DROPPED);
 const LANE_LOG_DISPATCH_STEPS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_SKIP_STEPS);
 const LANE_LOG_DISPATCH_PERMIT_REASONS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_PERMIT_REASONS);
-
-/**
- * Closed set of skip reasons permitted inside `laneSafeLog`'s `skipped` summary (M13: excludes
- * `client_not_accepted`, derived from `LANE_CONNECTOR_CODES`).
- */
-export const LANE_SAFE_SKIP_REASONS: ReadonlySet<string> = new Set([
-  "route_inactive",
-  "invalid_native_mapping",
-  "request_body_limit",
-  "invalid_protocol_request",
-  "lane_upstream_not_official",
-  "lane_policy_missing",
-  "lane_account_unavailable:lane_no_account",
-  ...LANE_CONNECTOR_CODES.map((code) => `lane_account_unavailable:${code}`),
-  "lane_account_unavailable:unknown",
-  "lane_stack_unavailable:protocol",
-  "lane_stack_unavailable:upstream_not_official",
-  "lane_stack_unavailable:peer_unpinned",
-  "lane_stack_unavailable:stack_rewrite_refused",
-  "deadline_exceeded",
-  "other",
-]);
 
 function redactLaneSkipped(value: unknown): Record<string, number> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return {};

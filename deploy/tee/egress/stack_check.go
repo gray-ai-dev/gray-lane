@@ -58,6 +58,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"errors"
 	"hash"
 	"math/bits"
 	"slices"
@@ -106,6 +107,16 @@ func (e *stackCheckError) Error() string { return "stack check: " + e.part + ": 
 
 func stackCheckErr(part, reason string) error { return &stackCheckError{part: part, reason: reason} }
 
+// stackCheckFailedOnGray says whether a failed S18 check is Gray's own: any error but one that names the forwarded
+// body, which is the relay's (a body that is not one JSON object, a change at a member past the receipt path bound,
+// ops written from its changes). The other parts are the entry's, registered before the relay's call (the protocol,
+// the rewrite spec, the client's received body), so a relay cannot make one fail. An error that is no
+// stackCheckError is the checker's own failure, Gray's too.
+func stackCheckFailedOnGray(err error) bool {
+	var checkErr *stackCheckError
+	return err != nil && (!errors.As(err, &checkErr) || checkErr.part != stackPartForwarded)
+}
+
 // stackAppendedText is one registered template matched in a forwarded body, carrying its verified UTF-8 preimage.
 type stackAppendedText struct {
 	TemplateID string `json:"template_id"`
@@ -122,12 +133,14 @@ type stackAttemptModel struct {
 }
 
 // stackCheckDetail is the complete internal output of S18: the canonical S20a JSON answer plus structured
-// per-attempt details emitted as additive fields on egress's `attempt` feed record.
+// per-attempt details emitted as additive fields on egress's `attempt` (and URL-bearing `/tools` `refused`) feed records.
 type stackCheckDetail struct {
-	answer          json.RawMessage
-	bodyChangesMeta *stackBodyChangesMeta
-	appendedTexts   []stackAppendedText
-	model           *stackAttemptModel
+	answer            json.RawMessage
+	bodyChangesMeta   *stackBodyChangesMeta
+	appendedTexts     []stackAppendedText
+	model             *stackAttemptModel
+	refusedToolClass  string
+	toolsURLSubfields bool
 }
 
 type stackRequestDetailedCheck func(protocol string, received, forwarded []byte, rewrite json.RawMessage) (stackCheckDetail, string, error)
@@ -195,7 +208,7 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 	if err != nil {
 		return stackCheckDetail{}, "", err
 	}
-	check := stackChecker{protocol: protocol, spec: spec}
+	check := stackChecker{protocol: protocol, spec: spec, receivedInput: receivedBody.members["input"]}
 	for _, name := range unionNames(receivedBody.names, forwardedBody.names, spec.required) {
 		received, forwarded := receivedBody.members[name], forwardedBody.members[name]
 		mark := len(check.modified)
@@ -208,7 +221,10 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 		}
 		if path != "" {
 			if cut, ok := fitRefusalPath(path); ok {
-				return stackCheckDetail{}, cut, nil
+				return stackCheckDetail{
+					refusedToolClass:  check.refusedToolClass,
+					toolsURLSubfields: check.toolsURLSubfields,
+				}, cut, nil
 			}
 			// No token fits: the refusal names the whole body. The seam has no non-empty pointer for
 			// that, and an empty refusedPath means accepted, so it travels as an error, which the
@@ -231,12 +247,15 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 	}
 	receivedBody = stackObject{}
 	forwardedBody = stackObject{}
+	check.receivedInput = nil
 	// S26 body_jcs_sha256 is exactly digestStackBody's value (stackJCSSHA256 is its body): the customer's
 	// check computes the same over its replay (@gray/lane's stackBodyDigest). The forwarded body passed
 	// the strict gate, so this is the SHA-256 of its comparison form.
 	answer, err := check.encode(stackJCSSHA256(forwarded))
 	if err != nil {
-		return stackCheckDetail{}, "", stackCheckErr(stackPartRewrite, "the accepted ops could not be written")
+		// The ops are the relay's changes, their values its forwarded body's: a failure to write them is the
+		// relay's input, never Gray's own (stackCheckFailedOnGray).
+		return stackCheckDetail{}, "", stackCheckErr(stackPartForwarded, "the accepted ops could not be written")
 	}
 	var appendedTexts []stackAppendedText
 	if len(check.appended) > 0 {
@@ -607,13 +626,16 @@ func parseStackPointer(path string) ([]string, bool) {
 // ---------------------------------------------------------------------------------------------------
 
 type stackChecker struct {
-	protocol string
-	spec     *stackRewriteSpec
-	modified []stackModifiedOp
-	appended []stackAppendEntry
+	protocol      string
+	spec          *stackRewriteSpec
+	receivedInput jsontext.Value // customer's raw /input member for lazy kept-tool history checks
+	modified      []stackModifiedOp
+	appended      []stackAppendEntry
 	// The relay's changes outside the declared rules (stack_changes.go): the entries kept, the byte totals of
 	// all of them, the count past stackChangeKeepMax, whether a value was too long to keep, and streaming
 	// overflow accounting + O(1)-memory SHA-256 commitment over all body changes before truncation.
+	refusedToolClass        string
+	toolsURLSubfields       bool
 	changes                 []stackChange
 	addedBytes              int64
 	removedBytes            int64

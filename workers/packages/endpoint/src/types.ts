@@ -2,6 +2,7 @@ import type { RestCause, RestScope } from "@gray/errors";
 import type { BufferedPoint, RecordDelta, RecordParams } from "@gray/routing";
 import type { CircuitView, KeyOutcomes, OutcomeMeasure } from "./circuit.ts";
 import type { DeclineMode, DeclineRestByMode, DeclineSignal } from "./decline-rest.ts";
+import type { ConfiguredQuotaLimits } from "./quota-saturation.ts";
 
 export {
   DECLINE_ASYMMETRIC_MIN_STEP,
@@ -30,6 +31,27 @@ export {
   type DeclineSlotsDurable,
   type PacingSaturationAlert,
 } from "./decline-rest.ts";
+export {
+  PROVIDER_QUOTA_LIMIT_KINDS,
+  QUOTA_SATURATION_BUCKET_MS,
+  QUOTA_SATURATION_BUCKETS,
+  QUOTA_SATURATION_CAP_MIN_MINUTES,
+  QUOTA_SATURATION_CAP_PCT_DEN,
+  QUOTA_SATURATION_CAP_PCT_NUM,
+  QUOTA_SATURATION_MIN_CONCURRENT_DENIED,
+  QUOTA_SATURATION_MIN_RATE_LIMITED,
+  QUOTA_SATURATION_MIN_SPAN_MS,
+  QUOTA_SATURATION_PERSIST_PCT_DEN,
+  QUOTA_SATURATION_PERSIST_PCT_NUM,
+  QUOTA_SATURATION_SHARE_DEN,
+  QUOTA_SATURATION_SHARE_NUM,
+  QUOTA_SATURATION_WINDOW_MS,
+  type ConfiguredQuotaLimits,
+  type ProviderQuotaLimitKind,
+  type QuotaBucketDurable,
+  type QuotaSaturationAlert,
+  type QuotaSaturationSample,
+} from "./quota-saturation.ts";
 
 /**
  * The messages between the gateway, the endpoint shards and the endpoint root. Plain data only:
@@ -489,6 +511,8 @@ export interface ReleaseInput {
   readonly est?: readonly [u: number, c: number];
   /** Request delivery mode (`false` = buffered, `true` = stream) carried on release. */
   readonly stream?: boolean;
+  /** Total tokens (`input_tokens + output_tokens`) consumed by the attempt, for provider TPM saturation monitoring. */
+  readonly tokens?: number;
 }
 
 /**
@@ -690,6 +714,10 @@ export interface ShardReport extends ShardIdentity {
   readonly pacingDeclines?: number;
   /** Additive attempt counts since the last report (`dialed`, non-pacing `declined`, `pacing`), for pacing saturation share. */
   readonly pacingCounts?: PacingCounts;
+  /** Total tokens (`input_tokens + output_tokens`) consumed by released attempts since the last report. */
+  readonly tokens?: number;
+  /** Upstream HTTP 429 / `rate_limited` outcomes (first calls and repeats) since the last report. */
+  readonly rateLimited?: number;
 }
 
 /**
@@ -775,6 +803,8 @@ export interface ProbeResult {
   readonly measure?: OutcomeMeasure;
   /** Request mode of the probe attempt. */
   readonly mode?: DeclineMode;
+  /** Total tokens (`input_tokens + output_tokens`) consumed by the probe attempt, if any. */
+  readonly tokens?: number;
 }
 
 /** The probe answered with a success status (`probe_answered`): the requests waiting on it go on as trials. */
@@ -822,6 +852,10 @@ export interface ConfigureInput {
    * on all routes, so roots accept and ignore this field from older publishers.
    */
   readonly declineRestExempt?: boolean;
+  /** Requested model identifier served by this capacity key (opaque slug for saturation telemetry). */
+  readonly model?: string;
+  /** Configured provider RPM/TPM limits for this route's offer, if any. */
+  readonly limits?: ConfiguredQuotaLimits;
 }
 
 /** A rest the gateway files at a root its scope covers, after a failure (gateway inference.ts `restRoute`). */

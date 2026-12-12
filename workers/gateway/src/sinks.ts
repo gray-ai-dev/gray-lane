@@ -1,6 +1,7 @@
 import { identify, withDeclared } from "@gray/client-apps";
 import { RELAY_ERROR_STATUS_CODE, VIA_ENTRY_HEADER, canonicalRouteAttemptCode, type RouteAttemptCode } from "@gray/lane-wire";
 import { IMAGE_USAGE_UNSPLIT_POLICIES } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { attemptRecord, type AttemptRecord as ContentAttempt, type AttemptToolCallIds, type ContentReason, type WriterResult } from "@gray/content";
 import { ACCOUNT_BLOCKS, errorCategory } from "@gray/errors";
 import type { Constraint, MetricSource, RankingResult, RecordedEstimate, RequestRoutingRecord, RoutingEvidence, SessionState, TtftPercentile, UtilityEvidence } from "@gray/routing";
@@ -720,6 +721,11 @@ export interface RequestRecord {
   readonly relayAccountId?: string | null;
   /** A stack relay's vendor attempts for the request (S43, `stack.ts` `stackTraceOf`); absent on every other request. */
   readonly stackTrace?: StackTrace;
+  /** Private pool id when routed through a private rate overlay; absent/null on public requests. */
+  readonly privatePoolId?: string | null;
+  /** Optional neutral settlement mode and tariff version metadata supplied by a hosted `PrivatePricingSession`. */
+  readonly settlementMode?: string;
+  readonly clearingVersion?: number | null;
 }
 
 /** What became of a request's content (crates/gray-gateway/src/request_log/store.rs `ContentStatus`). */
@@ -816,6 +822,9 @@ export function indexRow(r: RequestRecord, result: WriterResult): RequestIndexRo
     // S27: the CF database's own column (0029_lane_stack.sql), set on a stack relay's rows only, so every
     // other row keeps the server's insert columns (store.rs).
     ...(r.relayAccountId === undefined || r.relayAccountId === null ? {} : { relayAccountId: r.relayAccountId }),
+    ...(r.privatePoolId === undefined || r.privatePoolId === null ? {} : { privatePoolId: r.privatePoolId }),
+    ...(r.settlementMode === undefined ? {} : { settlementMode: r.settlementMode }),
+    ...(r.clearingVersion === undefined || r.clearingVersion === null ? {} : { clearingVersion: r.clearingVersion }),
     // 0076 (docs/effective-prices.md): what a route's effective prices are summed from. Like the relay account, set
     // only on the rows that have them, so every other row is the one a gateway before them sent (and a lane's row one a
     // bridge before them takes, `LANE_LATER_ROW_FIELDS`).
@@ -1440,7 +1449,7 @@ function toolCallIdsOf(ids: ToolCallIds | null | undefined): AttemptToolCallIds 
 
 function log(event: string, requestId: string, error: unknown, extra: Record<string, unknown> = {}): void {
   // An error's name, never its message: a binding's message may carry details (content.md section 10, logs).
-  console.warn(JSON.stringify({ level: "warn", event, request_id: requestId, code: errorName(error), ...extra }));
+  emitStructuredLog({ level: "warn", event, request_id: requestId, code: errorName(error), ...extra }, { stream: "warn" });
 }
 
 function errorName(error: unknown): string {
@@ -1487,7 +1496,7 @@ async function deliverIndex(sinks: Sinks, message: RequestIndexMessage, record: 
   for (let tries = 1; ; tries++) {
     const sent = await sendOnce(() => sinks.sendIndex(message), delivery, sinks.outbox !== undefined);
     if (sent.kind === "ok") {
-      if (tries > 1) console.log(JSON.stringify({ level: "info", event: "index_send_retried", request_id: record.requestId, tries }));
+      if (tries > 1) emitStructuredLog({ level: "info", event: "index_send_retried", request_id: record.requestId, tries }, { stream: "log" });
       return;
     }
     const retry = sent.kind === "error" && delivery !== undefined && delivery.clock() + wait + delivery.sendTimeoutMs <= delivery.until - delivery.putShareMs;
@@ -1521,7 +1530,7 @@ async function toOutbox(sinks: Sinks, kind: OutboxKind, body: string, record: Re
   } catch (error) {
     return log(lost, record.requestId, error, { ...why, send_code: errorName(failed.error), outbox: "error" });
   }
-  console.warn(JSON.stringify({ level: "warn", event: "record_outboxed", request_id: record.requestId, kind, ...why, code: errorName(failed.error), outbox: found }));
+  emitStructuredLog({ level: "warn", event: "record_outboxed", request_id: record.requestId, kind, ...why, code: errorName(failed.error), outbox: found }, { stream: "warn" });
 }
 
 /**

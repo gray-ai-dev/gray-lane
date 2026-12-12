@@ -5,6 +5,7 @@
 // and resolved, the policy members the record reads, the provider preference by level, and what routing did with it (the
 // formula's evidence, the routes it read, the plan, the session, the first-choice shares, or the refusal).
 
+import { emitStructuredLog } from "@gray/config/wide-log";
 import {
   confidentialRouting,
   firstChoiceShares,
@@ -20,6 +21,7 @@ import {
   type RoutingCandidate,
   type RoutingDispatchSkip,
   type RoutingEvidence,
+  type RoutingPoolFallback,
   type RoutingExclusion,
   type RoutingHeadReason,
   type RoutingParams,
@@ -209,6 +211,8 @@ export interface RoutingFacts {
   readonly skipped?: readonly RoutingSkippedCandidate[];
   /** Terminal post-choice dispatch skip recorded on 0-attempt refusals where `refusal === null` (operators only). */
   readonly dispatchSkip?: RoutingDispatchSkip;
+  /** The private pool that covered the request and let it go public (serve-model.ts), and why (operators only). */
+  readonly poolFallback?: RoutingPoolFallback;
 }
 
 /** The candidates a record keeps (`omitted` counts the rest). */
@@ -651,6 +655,7 @@ export function routingRecord(facts: RoutingFacts): RequestRoutingRecord {
     ...(facts.relaxed === true && facts.feedAvailable ? { checks: "relaxed" as const } : {}),
     ...(facts.skipped !== undefined && facts.skipped.length > 0 ? { skipped: facts.skipped } : {}),
     ...(!refused && facts.dispatchSkip !== undefined ? { dispatch_skip: facts.dispatchSkip } : {}),
+    ...(facts.poolFallback === undefined ? {} : { pool_fallback: { pool_id: facts.poolFallback.pool_id, reason: facts.poolFallback.reason } }),
   };
 }
 
@@ -667,7 +672,7 @@ export function routingRecordOrNull(facts: RoutingFacts | null, confidential = f
   if (facts === null) return null;
   // A line names why a record goes without its row, nothing it holds.
   const dropped = (reason: "build" | "too_large") => {
-    console.warn(JSON.stringify({ level: "warn", event: "routing_record_dropped", reason }));
+    emitStructuredLog({ level: "warn", event: "routing_record_dropped", reason }, { stream: "warn" });
     return null;
   };
   let record: RequestRoutingRecord;
@@ -966,6 +971,7 @@ export function recordOfFacts(
   confidential = false,
   skipped?: readonly RoutingSkippedCandidate[],
   dispatchSkip?: RoutingDispatchSkip | null,
+  poolFallback?: RoutingPoolFallback | null,
 ): RequestRoutingRecord | null {
   if (facts === null) return null;
   const live = facts.refused?.kind === "preference" ? {} : { evidence, headReason: headReasonOf(headReason) };
@@ -977,6 +983,7 @@ export function recordOfFacts(
       ...live,
       ...(skipped !== undefined && skipped.length > 0 ? { skipped } : {}),
       ...(dispatchSkip !== undefined && dispatchSkip !== null ? { dispatchSkip } : {}),
+      ...(poolFallback !== undefined && poolFallback !== null ? { poolFallback } : {}),
     },
     confidential,
   );

@@ -5,8 +5,10 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./alert-resay": "./src/alert-resay.ts",
     "./gateway": "./src/gateway.ts",
-    "./pg-retry": "./src/pg-retry.ts"
+    "./pg-retry": "./src/pg-retry.ts",
+    "./wide-log": "./src/wide-log.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

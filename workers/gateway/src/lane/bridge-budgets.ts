@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { StreamTimers } from "../client.ts";
 import { laneSafeLog } from "./hooks.ts";
 
@@ -31,7 +32,7 @@ export function pauseMs(timers: Pick<StreamTimers, "setTimeout" | "clearTimeout"
 
 /** Emits one structured, content-free warning line through `laneSafeLog` via the single shared `console.warn` emitter. */
 export function emitLaneSafeWarn(event: Record<string, unknown>): void {
-  console.warn(JSON.stringify(laneSafeLog(event)));
+  emitStructuredLog(laneSafeLog(event), { stream: "warn" });
 }
 
 /** Emits one structured `large_body_concurrency_rejected` warning with zero raw body or secret fields. */

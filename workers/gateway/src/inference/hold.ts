@@ -2,6 +2,7 @@
  * The request's hold (`InferenceRun`, inference.ts): the timing of the account shards' admission and settlement and of
  * the continuation stores, the detail every release carries, and the hold's release.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { type StoreTiming, continuationTiming } from "@gray/continuation";
 import { AFTER_CLIENT_LEFT_MS, afterClientLeftFinalizeReserveMs } from "../client.ts";
 import { releaseWithBackgroundFallback } from "../withheld.ts";
@@ -111,6 +112,11 @@ export function releaseHold(run: HoldRun, release: Release, billing: "released" 
   run.settlement.holdDecided = true;
   run.settlement.billing = billing;
   run.settlement.releaseReason = billing === "released" ? release.reason : null;
+  run.facts.privatePricingSession?.onHoldReleased({
+    requestId: run.requestId,
+    runOutbound: (call, countAsWait) => run.outbound.run(call, countAsWait),
+    waitUntil: (work) => run.ctx.waitUntil(work),
+  });
   const token = run.settlement.token;
   // `releaseWithBackgroundFallback` registers its full foreground + delayed-overloaded-retry promise
   // via `background(full)` synchronously, so `waitUntil` owns it from start to finish.
@@ -121,7 +127,7 @@ export function releaseHold(run: HoldRun, release: Release, billing: "released" 
     withheld: run.lane !== null,
     background: (bg) => run.ctx.waitUntil(bg),
     onFinal: (r) => {
-      if (!r.ok) console.warn(JSON.stringify({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }));
+      if (!r.ok) emitStructuredLog({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }, { stream: "warn" });
     },
   });
 }
@@ -137,6 +143,11 @@ export function releasingHold(run: HoldRun, release: Release, billing: "released
   run.settlement.holdDecided = true;
   run.settlement.billing = billing;
   run.settlement.releaseReason = billing === "released" ? release.reason : null;
+  run.facts.privatePricingSession?.onHoldReleased({
+    requestId: run.requestId,
+    runOutbound: (call, countAsWait) => run.outbound.run(call, countAsWait),
+    waitUntil: (work) => run.ctx.waitUntil(work),
+  });
   const token = run.settlement.token;
   return releaseWithBackgroundFallback({
     locate: run.io.accounts,
@@ -145,7 +156,7 @@ export function releasingHold(run: HoldRun, release: Release, billing: "released
     withheld: run.lane !== null,
     background: (work) => run.ctx.waitUntil(work),
     onFinal: (r) => {
-      if (!r.ok) console.warn(JSON.stringify({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }));
+      if (!r.ok) emitStructuredLog({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }, { stream: "warn" });
     },
   });
 }

@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { lowerHexBytes } from "@gray/attest";
 import { get, isObject, type Json } from "@gray/json";
 import type { CollateralCa, CollateralDto } from "@gray/lane-wire";
@@ -52,7 +53,7 @@ export class BootAttestation {
 
   constructor(options: BootAttestationOptions) {
     this.#options = options;
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
   }
 
   /** The boot's record as it stands now. Concurrent calls share one attempt. */

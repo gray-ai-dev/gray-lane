@@ -338,7 +338,7 @@ function withoutSelfReferences(schema: Json): Json {
  * and it compiles the referenced meta-schema again each time it follows one (11.6.6, `compileNext` in
  * src/keywords/$ref.ts); it compiles the target of each of the schema's own references again the
  * same way when the gate resolves them. So the cost grows with the number of subschemas, not with the
- * bytes: measured in Node 26 on the development iMac (docs/cloudflare-native/trust.md section 4.3),
+ * bytes: measured in Node 26 on a desktop CPU,
  * 20,000 empty subschemas in one 60 KB schema take 7.2 s, where the real-shaped tool schemas of the
  * `trust-schema` area take 0.5 to 3.3 ms each. Rust's jsonschema builds the same schemas in
  * microseconds. Workers cannot time CPU work (the clock moves only on I/O), and a compile blocks every

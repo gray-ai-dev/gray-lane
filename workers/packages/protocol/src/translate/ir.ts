@@ -51,6 +51,11 @@ export interface Request {
   promptCacheRetention: Json | undefined;
   /** Advisory fields dropped while decoding (see the design doc). */
   dropped: Set<string>;
+  /**
+   * A Responses `web_search` tool that may search the web was dropped (`gray-lane-translation-v5`). When it leaves no
+   * tool, the Chat encoder writes no `tool_choice: "auto"` of its own for it.
+   */
+  droppedLiveWebSearch: boolean;
 }
 
 export function emptyRequest(model: string): Request {
@@ -77,6 +82,7 @@ export function emptyRequest(model: string): Request {
     promptCacheKey: undefined,
     promptCacheRetention: undefined,
     dropped: new Set(),
+    droppedLiveWebSearch: false,
   };
 }
 

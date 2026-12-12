@@ -3,9 +3,9 @@
 // license that can be found in the LICENSE file.
 
 // Gray: the wire layout of the client connection preface and of each request's HEADERS frame, the Transport's dial
-// function and response field count limit. This file, gray_nethttp.go and the hunks marked "Gray:" in transport.go,
-// api.go, config.go and ../internal/httpcommon/httpcommon.go are the whole patch on Go's net/http/internal/http2
-// (../README.md, ../gray.patch).
+// function, response field count limit and dynamic response stream buffer budget. This file, gray_nethttp.go and
+// the hunks marked "Gray:" in transport.go, databuffer.go, pipe.go, api.go, config.go and
+// ../internal/httpcommon/httpcommon.go are the whole patch on Go's net/http/internal/http2 (../README.md, ../gray.patch).
 
 package http2
 
@@ -50,6 +50,48 @@ type GrayConfig struct {
 	// net/http sets only on its server). 0 means 500, net/http's DefaultMaxHeaderValueCount; a negative value means
 	// no limit.
 	MaxHeaderValueCount int
+
+	// StreamBudget, when non-nil, dynamically bounds unread response DATA chunks buffered in dataBuffer without
+	// changing wire SETTINGS_INITIAL_WINDOW_SIZE or WINDOW_UPDATE behavior. When Take returns false, the overflowing
+	// stream is reset with CANCEL and fails with ErrStreamBudgetExceeded while other streams on the connection continue.
+	StreamBudget StreamBudget
+}
+
+// StreamBudget dynamically accounts for unread HTTP/2 response DATA chunk allocations in dataBuffer.
+// Take reserves n bytes before a chunk is appended; Give returns n bytes when a chunk is consumed by Read
+// or discarded on stream close, reset, cancel, or budget overflow.
+type StreamBudget interface {
+	Take(n int64) bool
+	Give(n int64)
+}
+
+// ErrStreamBudgetExceeded is returned when buffering an HTTP/2 response DATA frame would exceed GrayConfig.StreamBudget.
+var ErrStreamBudgetExceeded = errors.New("http2: stream buffer budget exceeded")
+
+func (t *Transport) grayStreamBudget() StreamBudget {
+	if t.gray == nil {
+		return nil
+	}
+	return t.gray.StreamBudget
+}
+
+// refundUnreadInflow returns connection-level flow control for any unread bytes discarded by bufPipe.BreakWithError.
+// Calling takeUnread guarantees each discarded byte is refunded to cc.inflow at most once.
+func (cs *clientStream) refundUnreadInflow() {
+	unread := cs.bufPipe.takeUnread()
+	if unread <= 0 {
+		return
+	}
+	cc := cs.cc
+	cc.mu.Lock()
+	connAdd := cc.inflow.add(unread)
+	cc.mu.Unlock()
+	if connAdd > 0 {
+		cc.wmu.Lock()
+		cc.fr.WriteWindowUpdate(0, uint32(connAdd))
+		cc.bw.Flush()
+		cc.wmu.Unlock()
+	}
 }
 
 var errNoDialTLSContext = errors.New("http2: Transport has no DialTLSContext")

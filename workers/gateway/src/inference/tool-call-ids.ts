@@ -2,6 +2,7 @@
  * The request's tool-call id handles (`InferenceRun`, inference.ts; tool-ids.ts): their resolution before any route is
  * chosen, what they hold in memory, the routes of their issuer, an attempt's record of them, and the answer's rows.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import type { Body } from "../body.ts";
 import type { ParsedRequest } from "../parse.ts";
@@ -10,9 +11,9 @@ import type { Route } from "../routes.ts";
 import type { ToolCallIds } from "../sinks.ts";
 import type { GatewaySnapshot, KeyRecord } from "../snapshot.ts";
 import { RequestToolIds, TOOL_ID_CODES, toolIdIsolate } from "../tool-ids.ts";
-import { capacityError } from "./errors.ts";
 import { type RequestBodyRun, spoolRead } from "./request-body.ts";
 import type { Attempt } from "./types.ts";
+import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 
 /** What tool-call-ids.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface ToolCallIdsRun extends RequestBodyRun {}
@@ -44,7 +45,7 @@ export async function resolveToolIds(run: ToolCallIdsRun, snapshot: GatewaySnaps
     ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     budget: run.budget,
     // `tool_call_id_integrity`: why a stored handle was not used; never a value.
-    alert: (reason) => console.error(JSON.stringify({ level: "error", event: "tool_call_id_integrity", reason, workspace_id: workspace, request_id: requestId })),
+    alert: (reason) => emitStructuredLog({ level: "error", event: "tool_call_id_integrity", reason, workspace_id: workspace, request_id: requestId }, { stream: "error" }),
     hold: (bytes) => holdIdBytes(run, bytes) === null,
     room: () => run.answerShare.idsRoom(run.deps.cfg.answerHeldMaxBytes),
   });
@@ -66,7 +67,7 @@ export function holdToolIds(run: ToolCallIdsRun): ApiError | null {
 export function holdIdBytes(run: ToolCallIdsRun, bytes: number): ApiError | null {
   run.retained.set("tool_ids", bytes);
   if (run.answerShare.holdIds(bytes, run.deps.cfg.answerHeldMaxBytes)) return null;
-  return capacityError();
+  return gatewayMemoryCapacityError();
 }
 
 /**
@@ -100,6 +101,6 @@ export async function storeToolIds(run: ToolCallIdsRun): Promise<SettleOutcome |
   const written = await ids.store();
   holdToolIds(run);
   if (written.ok) return null;
-  console.error(JSON.stringify({ level: "error", event: "tool_call_id_store_unavailable", request_id: run.requestId, why: written.why }));
+  emitStructuredLog({ level: "error", event: "tool_call_id_store_unavailable", request_id: run.requestId, why: written.why }, { stream: "error" });
   return { ok: false, code: TOOL_ID_CODES.storeUnavailable, reason: TOOL_ID_CODES.storeUnavailable, why: written.why, blameless: true };
 }

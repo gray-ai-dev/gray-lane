@@ -52,6 +52,14 @@ export interface HoldClaims {
   /** When this shard issued the hold, by its own clock. */
   readonly issuedAt: number;
   readonly expiresAt: number;
+  /** Optional authenticated settlement mode bound at admit (omitted on standard public/v2 tokens). */
+  readonly settlementMode?: string;
+  /** Optional authenticated pool id bound at admit (omitted on standard public/v2 tokens). */
+  readonly privatePoolId?: string;
+  /** Optional authenticated tariff version (> 0) bound at admit (omitted on standard public/v2 tokens). */
+  readonly clearingVersion?: number;
+  /** Optional authenticated reserved worst-case loss (micro-USD, >= 0) bound at admit (omitted on standard public/v2 tokens). */
+  readonly reservedWorstCaseLoss?: number;
 }
 
 export interface HoldToken extends HoldClaims {
@@ -61,8 +69,25 @@ export interface HoldToken extends HoldClaims {
   readonly sig: string;
 }
 
+/** Strict single-line claim token check: matches `ID_PATTERN` (non-empty, 1..128 safe chars, zero CR/LF). */
+function isTokenClaimWord(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0 && !v.includes("\n") && !v.includes("\r") && isId(v);
+}
+
 export function canonicalHold(kid: string, c: HoldClaims): string {
-  return [
+  if (c.settlementMode !== undefined && !isTokenClaimWord(c.settlementMode)) {
+    throw new RangeError("invalid hold settlementMode claim");
+  }
+  if (c.privatePoolId !== undefined && !isTokenClaimWord(c.privatePoolId)) {
+    throw new RangeError("invalid hold privatePoolId claim");
+  }
+  if (c.clearingVersion !== undefined && (!isUint(c.clearingVersion) || c.clearingVersion === 0)) {
+    throw new RangeError("invalid hold clearingVersion claim");
+  }
+  if (c.reservedWorstCaseLoss !== undefined && !isAmount(c.reservedWorstCaseLoss)) {
+    throw new RangeError("invalid hold reservedWorstCaseLoss claim");
+  }
+  const base = [
     TOKEN_DOMAIN,
     kid,
     c.shard.workspace,
@@ -80,7 +105,22 @@ export function canonicalHold(kid: string, c: HoldClaims): string {
     String(c.requestAt),
     String(c.issuedAt),
     String(c.expiresAt),
-  ].join("\n");
+  ];
+  // Byte-identical 17-line format when all optional claims are absent (public / Stage 1 overlay / lane tokens).
+  if (
+    c.settlementMode !== undefined ||
+    c.privatePoolId !== undefined ||
+    c.clearingVersion !== undefined ||
+    c.reservedWorstCaseLoss !== undefined
+  ) {
+    base.push(
+      c.settlementMode ?? "",
+      c.privatePoolId ?? "",
+      c.clearingVersion === undefined ? "" : String(c.clearingVersion),
+      c.reservedWorstCaseLoss === undefined ? "" : String(c.reservedWorstCaseLoss),
+    );
+  }
+  return base.join("\n");
 }
 
 /**
@@ -193,6 +233,10 @@ function claimsOf(t: HoldToken): HoldClaims {
     requestAt: t.requestAt,
     issuedAt: t.issuedAt,
     expiresAt: t.expiresAt,
+    ...(t.settlementMode === undefined ? {} : { settlementMode: t.settlementMode }),
+    ...(t.privatePoolId === undefined ? {} : { privatePoolId: t.privatePoolId }),
+    ...(t.clearingVersion === undefined ? {} : { clearingVersion: t.clearingVersion }),
+    ...(t.reservedWorstCaseLoss === undefined ? {} : { reservedWorstCaseLoss: t.reservedWorstCaseLoss }),
   };
 }
 
@@ -209,5 +253,9 @@ function holdTokenShape(v: unknown): HoldToken | null {
   if (!(t.keyId === null || isId(t.keyId)) || !(t.keyPeriod === null || isUint(t.keyPeriod))) return null;
   if (t.keyId === null && t.keyPeriod !== null) return null;
   if (!isAmount(t.bound) || !isAmount(t.held) || t.held > t.bound || !isUint(t.requestAt) || !isUint(t.issuedAt) || !isUint(t.expiresAt)) return null;
+  if (t.settlementMode !== undefined && !isTokenClaimWord(t.settlementMode)) return null;
+  if (t.privatePoolId !== undefined && !isTokenClaimWord(t.privatePoolId)) return null;
+  if (t.clearingVersion !== undefined && (!isUint(t.clearingVersion) || t.clearingVersion === 0)) return null;
+  if (t.reservedWorstCaseLoss !== undefined && !isAmount(t.reservedWorstCaseLoss)) return null;
   return t as unknown as HoldToken;
 }

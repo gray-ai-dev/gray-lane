@@ -1,5 +1,6 @@
 import type { Region } from "@gray/account";
 import { retryOnceIfRetryable } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import { within, type ClockTimers } from "@gray/snapshot";
 import { workspaceHome } from "./account.ts";
@@ -42,7 +43,7 @@ export async function checkStaleKey(looked: Looked, keyRevoked: KeyRevocationChe
   if (key === null || !looked.stale) return;
   if (d.timeoutMs <= 0) {
     const line = d.lane === true ? { level: "error", event, code: "budget_exhausted" } : { level: "error", event, message: "stale key check budget exhausted" };
-    console.error(JSON.stringify(line));
+    emitStructuredLog(line, { stream: "error" });
     throw new ApiError(503, "auth_snapshot_expired").withRetryAfter(2n);
   }
   const clock = d.clockTimers === undefined ? gatewayNow : () => d.clockTimers!.now();
@@ -67,7 +68,7 @@ export async function checkStaleKey(looked: Looked, keyRevoked: KeyRevocationChe
       d.lane === true
         ? { level: "error", event, code: error instanceof Error ? error.name : "error" }
         : { level: "error", event, message: error instanceof Error ? error.message : String(error) };
-    console.error(JSON.stringify(line));
+    emitStructuredLog(line, { stream: "error" });
     throw new ApiError(503, "auth_snapshot_expired").withRetryAfter(2n);
   }
   if (revoked) throw new ApiError(401, "api_key_revoked");

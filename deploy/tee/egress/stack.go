@@ -22,10 +22,21 @@ type stack struct {
 	maxAnswerBytes int64
 	// budget is -stack-max-bytes: every byte egress holds on the stack path (stack_budget.go).
 	budget stackBudget
+	// activeMirroredH2 counts admitted mirrored HTTP/2 calls using dynamic StreamBudget so
+	// pre-dial admission reserves streamDataHeadroom for their in-flight dataBuffer bursts.
+	activeMirroredH2 atomic.Int64
+	// dialQueueWait and dialQueueMax bound pre-dial stackBudget queuing (tests override them).
+	dialQueueWait time.Duration
+	dialQueueMax  int
 	// relayConns counts the relay connections the budget holds; relayConnClosed, nil in production, lets a
 	// test wait for a connection's bytes to come back instead of waiting on the wall clock.
-	relayConns      atomic.Int64
-	relayConnClosed func()
+	relayConns        atomic.Int64
+	connLimitRefusals atomic.Uint64
+	// pressure is the self-regulating live-memory pressure guard configured from -memory-limit
+	// (stack_budget.go); memPressureRefusals counts relay connections and H2 tunnel streams refused under pressure.
+	pressure            memoryPressureGuard
+	memPressureRefusals atomic.Uint64
+	relayConnClosed     func()
 	// now and afterFunc are time.Now and time.AfterFunc in production; a test replaces them to expire a
 	// registration deterministically instead of waiting on the wall clock.
 	now       func() time.Time
@@ -61,6 +72,8 @@ func newStack(cfg config, check stackRequestCheck, newDigester func() stackEvent
 		bodyDigest:     bodyDigest,
 		maxRequests:    cfg.stackMaxRequests,
 		maxAnswerBytes: cfg.stackMaxAnswerBytes,
+		dialQueueWait:  stackDialQueueWait,
+		dialQueueMax:   stackDialQueueMax,
 		now:            time.Now,
 		afterFunc:      time.AfterFunc,
 		accounts:       map[string]stackAccount{},
@@ -74,7 +87,58 @@ func newStack(cfg config, check stackRequestCheck, newDigester func() stackEvent
 	st.lease.now = func() time.Time { return st.now() }
 	st.lease.afterFunc = func(wait time.Duration, fire func()) *time.Timer { return st.afterFunc(wait, fire) }
 	st.budget.max.Store(cfg.stackMaxBytes)
+	st.pressure.init(cfg.memoryLimit, func() time.Time { return st.now() })
 	return st
+}
+
+// memoryPressured reports whether live process memory has reached the self-regulating
+// -memory-limit pressure ceiling (78% of -memory-limit; always false when -memory-limit is 0).
+func (st *stack) memoryPressured() bool {
+	if st == nil {
+		return false
+	}
+	return st.pressure.pressured()
+}
+
+// dialLimit is the stackBudget ceiling for pre-dial relay call admission, holding back
+// streamDataHeadroom for already-active mirrored HTTP/2 streams.
+func (st *stack) dialLimit() int64 {
+	return st.dialLimitForActive(st.activeMirroredH2.Load())
+}
+
+// dialLimitMirroredH2 is the stackBudget ceiling when admitting an additional mirrored HTTP/2
+// stream with dynamic StreamBudget, ensuring even the first stream reserves dataBuffer headroom.
+func (st *stack) dialLimitMirroredH2() int64 {
+	return st.dialLimitForActive(st.activeMirroredH2.Load() + 1)
+}
+
+func (st *stack) dialLimitForActive(activeMirroredH2 int64) int64 {
+	maxBytes := st.budget.max.Load()
+	takeMax := maxBytes - stackBudgetReserve(maxBytes)
+	headroom := streamDataHeadroom(maxBytes, activeMirroredH2)
+	if headroom >= takeMax {
+		return 0
+	}
+	return takeMax - headroom
+}
+
+func (st *stack) dialWait() time.Duration {
+	if st.dialQueueWait <= 0 {
+		return 0
+	}
+	return st.dialQueueWait
+}
+
+func (st *stack) dialWaitUntil(expiresAt time.Time) time.Duration {
+	wait := st.dialWait()
+	if wait <= 0 || expiresAt.IsZero() {
+		return wait
+	}
+	rem := expiresAt.Sub(st.now())
+	if rem <= 0 {
+		return 0
+	}
+	return min(wait, rem)
 }
 
 // stackAccount is one row of the S15 account table: the account a credential names and the proxy its calls
@@ -91,8 +155,20 @@ type stackAccount struct {
 	windows        []stackAccountWindow
 }
 
-// stackRequest is one registered rid (S15). The registration's fields never change; the call count, the
-// attempts in flight and the feed are guarded by mu.
+// stackCommittedCheck holds the immutable, bounded S18 verification result of an accepted call on a rid so
+// req.received (up to 32 MiB) can be dropped once a 2xx vendor response head arrives while still allowing an
+// identical-body call on the same rid (same SHA-256) to pass S18 without keeping received pinned. It holds
+// zero pointers into received or forwarded body buffers.
+type stackCommittedCheck struct {
+	bodySHA256    string
+	accepted      stackAcceptance
+	bodyMeta      *stackBodyChangesMeta
+	appendedTexts []stackAppendedText
+	model         *stackAttemptModel
+}
+
+// stackRequest is one registered rid (S15). The registration's metadata never changes; received, its budget
+// share, the call count, the attempts in flight and the feed are guarded by mu.
 type stackRequest struct {
 	rid      string
 	protocol string
@@ -108,9 +184,11 @@ type stackRequest struct {
 	model       string
 	attemptsMax int
 	expiresAt   time.Time
-	size        int64 // the registration's share of the budget, held until the rid ends
-	budget      *stackBudget
-	health      *stackHealth
+	size        int64 // the registration's remaining share of the budget, guarded by mu after register
+	// receivedBytes is received's share of size in budget; returned once by releaseReceivedLocked.
+	receivedBytes int64
+	budget        *stackBudget
+	health        *stackHealth
 	// forwarded: the registration asked for each accepted call's forwarded body in the feed (recordForwarded).
 	forwarded bool
 	// countTokens: true for an Anthropic /v1/messages/count_tokens registration, isolating it from /v1/messages.
@@ -124,10 +202,13 @@ type stackRequest struct {
 	// calls counts the calls naming the rid, against attempts_max; numbered is the last attempt number given.
 	// A number is given with the call's first record, so the feed's numbers follow its order (S32): a call
 	// whose body was slow can be accepted after a later one.
-	calls    int
-	numbered int
-	active   map[int]*stackAttempt
-	feed     stackFeed
+	calls            int
+	finishedChecks   int
+	receivedReleased bool
+	committed        *stackCommittedCheck
+	numbered         int
+	active           map[int]*stackAttempt
+	feed             stackFeed
 }
 
 // stackAttempt is one accepted call in flight; bytes counts the vendor body bytes read so far, for an end
@@ -296,7 +377,6 @@ func (st *stack) end(req *stackRequest, expired bool) bool {
 	}
 	delete(st.requests, req.rid)
 	st.mu.Unlock()
-	st.budget.give(req.size)
 
 	req.timer.Stop()
 	reason := endEntryClosed
@@ -304,6 +384,15 @@ func (st *stack) end(req *stackRequest, expired bool) bool {
 		reason = endTimeout
 	}
 	req.mu.Lock()
+	give := req.size
+	req.size = 0
+	req.received = nil
+	req.receivedBytes = 0
+	req.receivedReleased = true
+	req.committed = nil
+	if give > 0 {
+		st.budget.give(give)
+	}
 	for n := 1; n <= req.numbered; n++ {
 		if attempt := req.active[n]; attempt != nil {
 			req.putLocked(true, attempt.endOf(reason, false))
@@ -331,6 +420,55 @@ func (req *stackRequest) countCall() bool {
 	defer req.mu.Unlock()
 	req.calls++
 	return req.calls <= req.attemptsMax
+}
+
+// snapshotReceived returns the registration's received bytes while still held, or (nil, committed, true, closed)
+// once released (after a 2xx vendor response head, after the final permitted check, or on rid end). The
+// returned slice refers to an immutable backing array, so callers may read it without holding req.mu and
+// clear their local reference once S18 finishes. closed is true once the rid ended (DELETE or expiry).
+func (req *stackRequest) snapshotReceived() ([]byte, *stackCommittedCheck, bool, bool) {
+	req.mu.Lock()
+	defer req.mu.Unlock()
+	return req.received, req.committed, req.receivedReleased, req.feed.closed
+}
+
+// releaseReceived drops req.received and returns its share of stackBudget once, recording committed when
+// called from a 2xx vendor response head so an identical-body call on the same rid still matches.
+func (req *stackRequest) releaseReceived(committed *stackCommittedCheck) {
+	req.mu.Lock()
+	if committed != nil && req.committed == nil && !req.feed.closed {
+		req.committed = committed
+	}
+	give := req.releaseReceivedLocked()
+	req.mu.Unlock()
+	if give > 0 && req.budget != nil {
+		req.budget.give(give)
+	}
+}
+
+// finishCheck records that one counted call no longer needs req.received (it finished S18 or returned before
+// S18). Once all attemptsMax permitted calls have passed this point, no future call can pass countCall, so
+// req.received is released immediately even before the final attempt dials the vendor.
+func (req *stackRequest) finishCheck() {
+	req.mu.Lock()
+	req.finishedChecks++
+	var give int64
+	if req.finishedChecks >= req.attemptsMax {
+		give = req.releaseReceivedLocked()
+	}
+	req.mu.Unlock()
+	if give > 0 && req.budget != nil {
+		req.budget.give(give)
+	}
+}
+
+func (req *stackRequest) releaseReceivedLocked() int64 {
+	req.receivedReleased = true
+	req.received = nil
+	give := req.receivedBytes
+	req.receivedBytes = 0
+	req.size -= give
+	return give
 }
 
 // begin numbers an accepted call (§1: attempts are numbered 1, 2, … by egress), writes its `attempt` record and
@@ -640,6 +778,19 @@ type feedRefused struct {
 	// RetryAfterMS is the relative wait in milliseconds (>= 1) until the pacing or rate-limit window opens.
 	// Emitted only when CoolingKind is "pacing" or "rate_limit" so cross-VM clock skew cannot distort Retry-After.
 	RetryAfterMS int64 `json:"retry_after_ms,omitempty"`
+	// ToolClass names the closed URL-bearing kept-tool class ("mcp" or "web_fetch") when a stack_rewrite_refused
+	// refusal under /tools involved adding or modifying a URL-bearing tool (docs/design/relay-ejection.md §1a).
+	// Omitted for every other refusal so existing feed lines remain unchanged.
+	ToolClass string `json:"tool_class,omitempty"`
+	// ToolsURLSubfields is true when egress ran URL-bearing kept-tool classification on a /tools refusal
+	// (relay_changes keptTools or compatKeptRefusal under /tools/). Propagated into stack.report so the console
+	// fails closed (1-strike) on un-upgraded stacks that omit this capability flag.
+	ToolsURLSubfields bool `json:"tools_url_subfields,omitempty"`
+	// CheckFailed is true on a stack_rewrite_refused without a path that Gray's own S18 check caused
+	// (stackCheckFailedOnGray): an input of the entry's failed it, or the check answered other than its
+	// acceptance. The relay's body was never judged, so the refusal's class is classGrayEnded, not
+	// classRelayRefused. The relay's 422 body and the code stay as they are; omitted for every other refusal.
+	CheckFailed bool `json:"check_failed,omitempty"`
 }
 
 // feedResponse's stream is egress's own reading of the vendor's answer (streamAnswer): whether it wrote, or

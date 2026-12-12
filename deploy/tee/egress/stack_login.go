@@ -1243,7 +1243,7 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 		ctx, cancel := context.WithTimeout(leaseCtx, loginCallCap)
 		defer cancel()
 		entry.Error = o.srv.forward(ctx, o.srv.relayClient, rec, r.Method, plan, header, body, nil, call.observer(r.Method, host, decodedPath))
-		if entry.Error == errResponseRead {
+		if entry.Error == errResponseRead || entry.Error == errEgressLimit {
 			panic(http.ErrAbortHandler)
 		}
 		return

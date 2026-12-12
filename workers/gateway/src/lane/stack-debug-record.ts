@@ -2,7 +2,15 @@ import { jcsBytes, type RelayStackChanges } from "@gray/attest";
 import type { Json, JsonObject } from "@gray/json";
 import type { LaneProtocol } from "@gray/lane";
 import { STACK_ATTEMPT_CLASSES, STACK_VENDOR_CODES, type StackAttemptClass, type StackVendorCode } from "@gray/lane-wire";
+import { STACK_BODY_MAX_BYTES } from "./body-limits.ts";
 import type { StackFeedAttempt } from "./stack.ts";
+
+/**
+ * The most raw bytes of one body (the client's, or a forwarded one) a capture keeps: 4 MiB (`STACK_BODY_MAX_BYTES`), as
+ * much as a record can carry (`RELAY_DEBUG_RECORD_MAX_BYTES`). A larger body is kept as a copy of its first bytes and its
+ * full size, so a 32 MiB request's buffer is never held for a grant (the record cuts it anyway).
+ */
+export const DEBUG_BODY_KEPT_MAX_BYTES = STACK_BODY_MAX_BYTES;
 
 /**
  * A request's debug record (docs/design/relay-debug-sharing.md §2, P0-10): what Gray's own programs in the relay's VM
@@ -59,8 +67,10 @@ export interface CapturedCall {
   readonly query: string;
   /** The client's headers the record names (behaviour headers, `user-agent`, `accept`): never a credential. */
   readonly headers: Readonly<Record<string, string>>;
-  /** The client's exact bytes. */
+  /** The client's bytes, up to `DEBUG_BODY_KEPT_MAX_BYTES` of them. */
   readonly body: Uint8Array;
+  /** The client's body's full size (more than `body` when the capture cut it). */
+  readonly bodySize: number;
   /** Sanitized records of each egress call that named the rid (never holds raw `errorBody` bytes). */
   readonly attempts: readonly CapturedAttempt[];
   readonly answer: {
@@ -77,8 +87,15 @@ export interface CapturedCall {
 }
 
 /** Input accepted by `capture()` / `debugRecordOf()`: raw `StackFeedAttempt` entries are stripped at capture time. */
-export interface CapturedCallInput extends Omit<CapturedCall, "attempts"> {
+export interface CapturedCallInput extends Omit<CapturedCall, "attempts" | "bodySize"> {
   readonly attempts: readonly (CapturedAttempt | StackFeedAttempt)[];
+  /** Absent: the whole body was passed. */
+  readonly bodySize?: number;
+}
+
+/** A body's first `DEBUG_BODY_KEPT_MAX_BYTES`, copied (a view would keep the whole buffer), or the body itself. */
+export function keptDebugBody(bytes: Uint8Array): Uint8Array {
+  return bytes.length > DEBUG_BODY_KEPT_MAX_BYTES ? bytes.slice(0, DEBUG_BODY_KEPT_MAX_BYTES) : bytes;
 }
 
 /** Strip raw `errorBody` bytes (and event digest arrays) from an attempt, retaining only `errorBodyBytes` and `eventCount`. */
@@ -92,7 +109,7 @@ export function sanitizeCapturedAttempt(attempt: CapturedAttempt | StackFeedAtte
     response: attempt.response,
     eventCount,
     errorBodyBytes,
-    forwarded: attempt.forwarded,
+    forwarded: attempt.forwarded === null || attempt.forwarded.bytes === null ? attempt.forwarded : { bytes: keptDebugBody(attempt.forwarded.bytes), size: attempt.forwarded.size },
     end: attempt.end,
     class: attempt.class,
     vendorCode: attempt.vendorCode,
@@ -102,7 +119,7 @@ export function sanitizeCapturedAttempt(attempt: CapturedAttempt | StackFeedAtte
   };
 }
 
-/** Strip raw `errorBody` bytes from every attempt on a call before storing it in memory. */
+/** Strip raw `errorBody` bytes from every attempt on a call, and cut every body to `DEBUG_BODY_KEPT_MAX_BYTES`, before storing it in memory. */
 export function sanitizeCapturedCall(call: CapturedCallInput): CapturedCall {
   return {
     rid: call.rid,
@@ -111,7 +128,8 @@ export function sanitizeCapturedCall(call: CapturedCallInput): CapturedCall {
     path: call.path,
     query: call.query,
     headers: call.headers,
-    body: call.body,
+    body: keptDebugBody(call.body),
+    bodySize: call.bodySize ?? call.body.length,
     attempts: call.attempts.map(sanitizeCapturedAttempt),
     answer: call.answer,
   };
@@ -266,7 +284,7 @@ function document(call: CapturedCall, relayId: string, max: number): JsonObject 
     format: DEBUG_RECORD_FORMAT,
     relay_id: relayId,
     request: {
-      body: bodyJson({ bytes: call.body, size: call.body.length }, max),
+      body: bodyJson({ bytes: call.body, size: call.bodySize }, max),
       headers: asciiHeaders(call.headers),
       path: call.path,
       protocol: call.protocol,

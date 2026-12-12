@@ -52,18 +52,34 @@ const (
 	// one frame and its 9-byte header; the two HPACK tables at their initial size (initialHeaderTableSize, 4,096
 	// bytes: egress raises neither limit); and the 4 KiB write buffer (bufWriterPoolBufferSize).
 	vendorTunnelHTTP2Bytes = vendorTunnelWindow + vendorTunnelFrame + 9 + 2*4096 + 4<<10
+	// vendorTunnelFixedBytes is the fixed per-tunnel share beside its inner relayConnBytes request-head slot:
+	// crypto/tls's record buffers (one record each way: 16 KiB of content and its 5+256 bytes of framing, RFC 8446 5.2),
+	// the kept ClientHello (at most one record), an HTTP/2 connection's buffers (held by every tunnel since the
+	// protocol is known only after the handshake), and the tap's records no handler took yet (tapMaxPendingBytes).
+	vendorTunnelFixedBytes = 2*(16384+5+256) + helloMaxBytes + vendorTunnelHTTP2Bytes + tapMaxPendingBytes
 	// vendorTunnelBytes is what a tunnel holds beside its connection's own share (relayConnBytes, the outer CONNECT's):
 	// the inner server's buffers for one request (relayConnBytes again: on HTTP/1.1 the tunnel's one call at a time,
-	// on HTTP/2 the request head being read); crypto/tls's record buffers, one record each way (16 KiB of content
-	// and its 5+256 bytes of framing, RFC 8446 5.2); the kept ClientHello, at most one record; and an HTTP/2
-	// connection's buffers, held by every tunnel since the protocol is known only after the handshake; and the tap's
-	// records no handler took yet (tapMaxPendingBytes; mirror_http_tap.go).
-	vendorTunnelBytes = relayConnBytes + 2*(16384+5+256) + helloMaxBytes + vendorTunnelHTTP2Bytes + tapMaxPendingBytes
-	// vendorTunnelStreamBytes is what net/http holds for one call of an HTTP/2 tunnel: a request's head and the
-	// response's write buffer, as for a relay connection's one request (relayConnBytes). The call takes it first
-	// thing and gives it back when it returns.
+	// on HTTP/2 the request head being read) plus vendorTunnelFixedBytes.
+	vendorTunnelBytes = relayConnBytes + vendorTunnelFixedBytes
+	// vendorTunnelOpenBytes is what an idle open vendor tunnel holds once CONNECT has hijacked the outer
+	// connection: the outer heldConn shrinks from relayConnBytes to relayConnFixedBytes (no further HTTP/1.1
+	// requests are read on it) while the tunnel owns vendorTunnelBytes.
+	vendorTunnelOpenBytes = relayConnFixedBytes + vendorTunnelBytes
+	// vendorTunnelStreamBytes is the upper bound net/http holds for one call of an HTTP/2 tunnel: a request's head
+	// and the response's write buffer, as for a relay connection's one request (relayConnBytes). Active streams
+	// charge vendorTunnelStreamActiveBytes(r), clamped to vendorTunnelStreamBytes.
 	vendorTunnelStreamBytes = relayConnBytes
 )
+
+// vendorTunnelStreamActiveBytes is the budget share held by one active call of an HTTP/2 vendor
+// tunnel once net/http has parsed r: the fixed per-stream floor plus the actual parsed request
+// head, clamped to vendorTunnelStreamBytes.
+func vendorTunnelStreamActiveBytes(r *http.Request) int64 {
+	if r == nil {
+		return vendorTunnelStreamBytes
+	}
+	return min(relayConnFixedBytes+requestHeadActualBytes(r), int64(vendorTunnelStreamBytes))
+}
 
 // routeForHost is the route whose vendor host is host, spelled in lower case.
 func routeForHost(host string) (route, bool) {
@@ -133,6 +149,16 @@ func (s *server) serveVendorConnect(rec *responseRecorder, r *http.Request, entr
 		refuse(errInternal)
 		return
 	}
+	// The outer TCP connection will never parse another HTTP/1.1 request once hijacked; shrink its
+	// heldConn reservation from worst-case relayConnBytes to relayConnFixedBytes unless the memory
+	// pressure guard is engaged.
+	if cb := heldConnOf(r.Context()).connBudget(); cb != nil {
+		hijackTarget := int64(relayConnFixedBytes)
+		if s.stack.memoryPressured() {
+			hijackTarget = relayConnBytes
+		}
+		cb.markHijacked(hijackTarget)
+	}
 	rec.status = http.StatusOK
 	_ = conn.SetDeadline(time.Time{})
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
@@ -140,14 +166,20 @@ func (s *server) serveVendorConnect(rec *responseRecorder, r *http.Request, entr
 		_ = conn.Close()
 		return
 	}
-	// The tunnel's bytes go back at the connection's first close, before the connection gives its own share back, so
-	// a peer that sees the tunnel end finds the budget free.
-	held := &tunnelConn{Conn: conn, release: func() { s.stack.budget.give(vendorTunnelBytes) }}
+	// Split vendorTunnelBytes ownership into innerBudget (the inner relayConnBytes request-head slot,
+	// which shrinks dynamically during HTTP/1.1 calls) and vendorTunnelFixedBytes. Both go back at
+	// the connection's first close, before the outer connection gives its own share back, so a peer
+	// that sees the tunnel end finds the budget free.
+	innerBudget := &connBudget{budget: &s.stack.budget, pressure: &s.stack.pressure, maxBytes: relayConnBytes}
+	held := &tunnelConn{Conn: conn, release: func() {
+		innerBudget.close()
+		s.stack.budget.give(vendorTunnelFixedBytes)
+	}}
 	go func() {
 		defer func() { _ = held.Close() }()
 		// A fault in the tunnel's handshake or serving ends the tunnel, not the process (the deferred Close runs).
-		defer recoverTunnel("vendor")
-		s.serveVendorTunnel(&bufferedConn{Conn: held, reader: buffered.Reader}, rt, leaf)
+		defer recoverTunnelWith(s.logger, s.now, "vendor")
+		s.serveVendorTunnel(&bufferedConn{Conn: held, reader: buffered.Reader}, rt, leaf, innerBudget)
 	}()
 }
 
@@ -240,7 +272,7 @@ func tunnelHandshake(conn net.Conn, host string, leaf *tls.Certificate, wait tim
 }
 
 // serveVendorTunnel serves the relay calls of one tunnel until the client closes or goes idle.
-func (s *server) serveVendorTunnel(conn net.Conn, rt route, leaf *tls.Certificate) {
+func (s *server) serveVendorTunnel(conn net.Conn, rt route, leaf *tls.Certificate, innerBudget *connBudget) {
 	tlsConn, hello, sessInfo, reason, err := tunnelHandshake(conn, rt.host, leaf, vendorTunnelShake, tunnelProtocols, s.mirrorBinder(), func(h *mirroredHello) (*mirroredHello, string) {
 		return s.profiles.admitFor(h, false)
 	})
@@ -255,29 +287,42 @@ func (s *server) serveVendorTunnel(conn net.Conn, rt route, leaf *tls.Certificat
 			s.profiles.recordH2Preface(hello, p)
 		})
 		h2Tap.signals = &s.mirrorSignals
+		h2Tap.logger = s.logger
+		h2Tap.now = s.now
 		innerConn = h2Tap
 	} else {
 		h1Tap = newH1TapConn(tlsConn)
 		h1Tap.signals = &s.mirrorSignals
+		h1Tap.logger = s.logger
+		h1Tap.now = s.now
 		innerConn = h1Tap
 	}
 	done := make(chan struct{})
 	var once sync.Once
+	// Only HTTP/1.1 tunnels shrink innerBudget during an active call; HTTP/2 tunnels keep innerBudget
+	// at full relayConnBytes because readFrames can decode the next stream's headers concurrently,
+	// while each individual HTTP/2 stream charges vendorTunnelStreamActiveBytes(r) in vendorTunnelCall.
+	var h1Budget *connBudget
+	if h1Tap != nil {
+		h1Budget = innerBudget
+	}
 	inner := newHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var meta *wireRequestMeta
-		if h2Tap != nil {
-			meta = h2Tap.take(r)
-		} else if h1Tap != nil {
-			meta = h1Tap.takeFor(r)
-		}
-		s.mirrorSignals.wireMeta(meta)
-		ctx := withTunnelSession(r.Context(), sessInfo)
-		if meta != nil {
-			ctx = context.WithValue(ctx, wireMetaKey{}, meta)
-		}
-		r = r.WithContext(ctx)
-		s.handled(w, r, func(rec *responseRecorder, r *http.Request, entry *requestLog) {
-			s.vendorTunnelCall(rec, r, entry, rt, hello, reason)
+		withActiveConnBudget(h1Budget, r, func() {
+			var meta *wireRequestMeta
+			if h2Tap != nil {
+				meta = h2Tap.take(r)
+			} else if h1Tap != nil {
+				meta = h1Tap.takeFor(r)
+			}
+			s.mirrorSignals.wireMeta(meta)
+			ctx := withTunnelSession(r.Context(), sessInfo)
+			if meta != nil {
+				ctx = context.WithValue(ctx, wireMetaKey{}, meta)
+			}
+			r = r.WithContext(ctx)
+			s.handled(w, r, func(rec *responseRecorder, r *http.Request, entry *requestLog) {
+				s.vendorTunnelCall(rec, r, entry, rt, hello, reason)
+			})
 		})
 	}))
 	inner.MaxHeaderBytes = relayMaxHeaderBytes
@@ -287,6 +332,9 @@ func (s *server) serveVendorTunnel(conn net.Conn, rt route, leaf *tls.Certificat
 	inner.HTTP2 = tunnelHTTP2Config(vendorTunnelStreams)
 	inner.ErrorLog = log.New(io.Discard, "", 0)
 	inner.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateIdle && h1Budget != nil && h1Budget.mustClose() {
+			_ = innerConn.Close()
+		}
 		if state == http.StateClosed || state == http.StateHijacked {
 			once.Do(func() { close(done) })
 		}
@@ -333,7 +381,13 @@ func recordSizeObserver(hello *mirroredHello) func(byte, int) bool {
 // connection. net/http recovers its handlers' panics, not this goroutine's (the handshake, the taps' setup).
 func recoverTunnel(kind string) {
 	if r := recover(); r != nil {
-		log.Printf("egress: a %s tunnel ended after a fault: %v", kind, r)
+		logTunnelPanic(nil, nil, kind, r)
+	}
+}
+
+func recoverTunnelWith(logger *log.Logger, now func() time.Time, kind string) {
+	if r := recover(); r != nil {
+		logTunnelPanic(logger, now, kind, r)
 	}
 }
 
@@ -346,13 +400,29 @@ func writeHelloRefusal(w http.ResponseWriter, reason string) {
 func (s *server) vendorTunnelCall(rec *responseRecorder, r *http.Request, entry *requestLog, rt route, hello *mirroredHello, reason string) {
 	entry.Route = rt.name
 	// An HTTP/2 tunnel carries many calls at once, and each holds a request of its own in net/http.
+	// Headers are already parsed before vendorTunnelCall runs, so charge vendorTunnelStreamActiveBytes(r)
+	// (fixed floor + actual parsed head, clamped to vendorTunnelStreamBytes) rather than worst-case 254 KiB.
+	// Admission uses dialLimit (preserving mirrored H2 headroom) and queues pre-dial up to dialWait
+	// before failing closed with 503 egress_limit.
 	if r.ProtoMajor == 2 {
-		if !s.stack.budget.take(vendorTunnelStreamBytes) {
+		if s.stack.memoryPressured() {
+			s.stack.memPressureRefusals.Add(1)
 			entry.Error = errEgressLimit
 			writeRefusal(rec, errEgressLimit)
 			return
 		}
-		defer s.stack.budget.give(vendorTunnelStreamBytes)
+		streamBytes := vendorTunnelStreamActiveBytes(r)
+		if !s.stack.budget.takeWithin(streamBytes, s.stack.dialLimit) {
+			waitCtx, waitCancel := s.stack.lease.withContext(r.Context())
+			admitted := s.stack.budget.takeWithWait(waitCtx, streamBytes, s.stack.dialLimit, s.stack.dialWait(), s.stack.dialQueueMax)
+			waitCancel()
+			if !admitted {
+				entry.Error = errEgressLimit
+				writeRefusal(rec, errEgressLimit)
+				return
+			}
+		}
+		defer s.stack.budget.give(streamBytes)
 	}
 	if hello == nil {
 		entry.Error = errStackHelloRefused

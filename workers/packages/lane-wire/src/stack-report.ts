@@ -33,15 +33,25 @@ import {
 } from "./stack-health.ts";
 import { STACK_ACCOUNTS_MAX, STACK_RULE_ID_PATTERN, STACK_WIRE_ID_PATTERN } from "./stack-rules.ts";
 import {
+  DISPATCH_NO_ATTEMPT_BUCKETS_MAX,
+  DISPATCH_NO_ATTEMPT_SHARD_PATTERN,
+  DISPATCH_NO_ATTEMPT_TOKEN_PATTERN,
   ENTRY_REFUSAL_BUCKETS_MAX,
   ENTRY_REFUSAL_REASONS,
   ENTRY_ROUTE_CLASSES,
+  type DispatchNoAttemptBucket,
+  type DispatchNoAttemptCounters,
   type EntryRefusalBucket,
   type EntryRefusalCounters,
   type EntryRefusalReason,
   type EntryRouteClass,
 } from "./entry-refusals.ts";
 export {
+  DISPATCH_NO_ATTEMPT_BUCKETS_MAX,
+  DISPATCH_NO_ATTEMPT_SHARD_PATTERN,
+  DISPATCH_NO_ATTEMPT_TOKEN_PATTERN,
+  type DispatchNoAttemptBucket,
+  type DispatchNoAttemptCounters,
   ENTRY_REFUSAL_BUCKETS_MAX,
   ENTRY_REFUSAL_REASONS,
   ENTRY_ROUTE_CLASSES,
@@ -126,10 +136,23 @@ export const STACK_VIOLATION_CODES = [...STACK_VIOLATION_REQUEST_CODES, ...STACK
 export type StackViolationCode = (typeof STACK_VIOLATION_CODES)[number];
 /** A kept body member as the refusal path's first token (`/model`, `/stream_options`, `/tools`): names from egress's lists. */
 export const STACK_VIOLATION_BODY_FIELD_PATTERN = /^\/[A-Za-z0-9_]{1,64}$/;
+/**
+ * Closed set of URL-bearing kept-tool sub-fields under `/tools` (P1 destination: Responses `mcp` `server_url` and
+ * Messages `web_fetch_*` domains). Accepted alongside top-level body fields so the lane image can keep URL-bearing
+ * `/tools` refusals in the immediate 1-strike ejection tier while non-URL `/tools` refusals use the threshold tier
+ * (docs/design/relay-ejection.md); arbitrary sub-paths such as `/tools/0` remain rejected.
+ */
+export const STACK_VIOLATION_TOOL_URL_FIELDS = ["/tools/mcp", "/tools/web_fetch"] as const;
+export type StackViolationToolUrlField = (typeof STACK_VIOLATION_TOOL_URL_FIELDS)[number];
 /** A refused header's name (egress writes it lower-case): `openai-organization`, `cookie`, `x-api-key`. */
 export const STACK_VIOLATION_HEADER_FIELD_PATTERN = /^[a-z0-9-]{1,64}$/;
 /** Gray's public request id (`x-request-id`, @gray/ledger-keys `newRequestId`): a UUIDv7's 32 lower-case hex digits. */
 export const STACK_VIOLATION_REQUEST_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+/** Whether `field` is a valid request-body violation field (top-level kept member or a closed URL-bearing tool tag). */
+export function isValidStackViolationBodyField(field: string): boolean {
+  return STACK_VIOLATION_BODY_FIELD_PATTERN.test(field) || (STACK_VIOLATION_TOOL_URL_FIELDS as readonly string[]).includes(field);
+}
 
 export const stackViolationSchema = z
   .object({
@@ -137,11 +160,17 @@ export const stackViolationSchema = z
     id: z.string().regex(/^[0-9a-f]{32}$/),
     kind: z.enum(STACK_VIOLATION_KINDS),
     code: z.enum(STACK_VIOLATION_CODES),
-    /** The kept member (`/model`) or the header name a request violation names; null for an answer. */
+    /** The kept member (`/model`), closed URL-bearing tool tag (`/tools/mcp`, `/tools/web_fetch`), or header name a request violation names; null for an answer. */
     field: z.string().max(65).nullable(),
     /** Gray's request id the entry named, or null (a direct client's lane always knows it). */
     request_id: z.string().regex(STACK_VIOLATION_REQUEST_ID_PATTERN).nullable(),
     at_minute_ms: minute,
+    /**
+     * True when egress classified URL-bearing kept tools under `/tools` (`/tools/mcp`, `/tools/web_fetch`) for this
+     * violation. Absent or false from un-upgraded stack images so the console fails closed (1-strike immediate ejection)
+     * on `/tools` refusals.
+     */
+    tools_url_subfields: z.boolean().optional(),
   })
   .strict()
   .superRefine((v, ctx) => {
@@ -149,8 +178,11 @@ export const stackViolationSchema = z
     if (request !== (v.kind === "request")) ctx.addIssue({ code: "custom", path: ["code"], message: "a request violation has a request code, an answer one an answer code" });
     if (v.kind === "answer" && v.field !== null) ctx.addIssue({ code: "custom", path: ["field"], message: "an answer violation names no field" });
     if (v.kind === "request") {
-      const pattern = v.code === "stack_header_refused" ? STACK_VIOLATION_HEADER_FIELD_PATTERN : STACK_VIOLATION_BODY_FIELD_PATTERN;
-      if (v.field === null || !pattern.test(v.field)) ctx.addIssue({ code: "custom", path: ["field"], message: "a request violation names the kept member or the header" });
+      const valid =
+        v.code === "stack_header_refused"
+          ? v.field !== null && STACK_VIOLATION_HEADER_FIELD_PATTERN.test(v.field)
+          : v.field !== null && isValidStackViolationBodyField(v.field);
+      if (!valid) ctx.addIssue({ code: "custom", path: ["field"], message: "a request violation names the kept member or the header" });
     }
   });
 
@@ -162,6 +194,7 @@ export interface StackViolation {
   readonly field: string | null;
   readonly request_id: string | null;
   readonly at_minute_ms: number;
+  readonly tools_url_subfields?: boolean;
 }
 
 /** The exclusions of an account (`StackExclusionReason`'s account words). */
@@ -520,3 +553,5 @@ export function ceilMinute(ms: number): number {
   const rest = ms % 60_000;
   return rest === 0 ? ms : ms - rest + 60_000;
 }
+
+export { THRESHOLD_TIER_FIELDS, violationEjectionTier, type EjectionTier } from "./ejection-tier.ts";

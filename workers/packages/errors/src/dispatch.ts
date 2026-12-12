@@ -22,7 +22,7 @@
  * `RETRY_*`).
  */
 import { asArray, asStr, asU64, get, isObject, type Json } from "@gray/json";
-import { type Protocol, isKeepAlive } from "@gray/protocol";
+import { type Protocol, isKeepAlive, isResponsesNonContentMetadataEvent } from "@gray/protocol";
 import { type Class, type Outcome, possibleWork } from "./classify.ts";
 import { rustTrim } from "./upstream.ts";
 
@@ -494,6 +494,11 @@ function blankMessage(item: Json | undefined): boolean {
 }
 
 function responsesPreamble(kind: string | undefined, frame: Json): boolean {
+  // ChatGPT backend / Codex metadata events carry moderation or turn metadata only, never
+  // user-visible output (@gray/protocol `RESPONSES_NON_CONTENT_METADATA_EVENTS`, shared with
+  // @gray/trust `inspectNativeStream`), so an early metadata event before content stays
+  // uncommitted until real content or a terminal event arrives.
+  if (isResponsesNonContentMetadataEvent(kind)) return true;
   switch (kind) {
     case "response.created":
     case "response.queued":

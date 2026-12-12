@@ -1,6 +1,7 @@
 /// <reference path="../../packages/content/src/node.d.ts" />
 import { createHash } from "node:crypto";
 import type { GatewayConfig } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import {
   CHUNK_SEALED_BYTES,
   ContentBudget,
@@ -72,7 +73,7 @@ export class RecipientBook {
   private version = -1;
   private readonly log: (event: Record<string, unknown>) => void;
 
-  constructor(log: (event: Record<string, unknown>) => void = (e) => console.error(JSON.stringify(e))) {
+  constructor(log: (event: Record<string, unknown>) => void = (e) => emitStructuredLog(e, { stream: "error" })) {
     this.log = log;
   }
 
@@ -214,7 +215,7 @@ export function keylessLimits(perSender: RateLimit | undefined, perLocation: Rat
       // A binding that fails does not stop the request's record: it fails open.
       if (viaEntry !== null && perEntry !== undefined) {
         const within = await perEntry.limit({ key: `entry:${viaEntry}` }).then((r) => r.success, () => true);
-        if (!within) console.error(JSON.stringify({ level: "alert", event: "keyless_entry_window_full", entry_key_id: viaEntry }));
+        if (!within) emitStructuredLog({ level: "alert", event: "keyless_entry_window_full", entry_key_id: viaEntry }, { stream: "error" });
         return within;
       }
       const sent = perSender === undefined ? true : await perSender.limit({ key: `sender:${sender ?? "unknown"}` }).then((r) => r.success, () => true);

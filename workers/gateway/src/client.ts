@@ -125,6 +125,26 @@ export function errorFrame(protocol: Protocol, code: string, sequenceNumber: big
   }
 }
 
+/**
+ * Where a forwarded stream stands for an event Gray adds after the upstream's (HARNESS-REPORT P2-09): an OpenAI
+ * Responses error event takes the `sequence_number` after the relayed ones (the relay's decoder's
+ * `nextSequenceNumber`), 0 while the relay decoded none, so a client that reads the numbers in order reads Gray's error
+ * event in order. A translated stream's stage numbers its own (@gray/translation `StreamStage.errorFrame`).
+ */
+export class RelayedSequence {
+  #decoder: { nextSequenceNumber(): bigint } | null = null;
+
+  /** The relay's decoder (`relayStream`): it decodes every frame the client may have been sent. */
+  follow(decoder: { nextSequenceNumber(): bigint }): void {
+    this.#decoder = decoder;
+  }
+
+  /** The client protocol's error event (`errorFrame`), numbered after the events relayed. */
+  errorFrame(protocol: Protocol, code: string): Uint8Array {
+    return errorFrame(protocol, code, this.#decoder?.nextSequenceNumber() ?? 0n);
+  }
+}
+
 // Post-disconnect budget constants and helpers (`AFTER_CLIENT_LEFT_*`, `effectiveRecordReserveMs`,
 // `afterClientLeftFinalizeReserveMs`, `afterClientLeftDrainMs`) are defined once in
 // `@gray/config/gateway` and re-exported above so startup cross-checks, drain sizing, and

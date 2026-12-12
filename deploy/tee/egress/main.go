@@ -50,9 +50,10 @@ func run(cfg config, stdout, stderr io.Writer) error {
 	// harness's listener (`roots_e2e.go`). The hook cannot be reached from the production build.
 	srv := newServer(cfg, roots, directDial(cfg), logger)
 	defer srv.closeIdleConnections()
+	defer srv.largeBodies.close()
 
-	// S14: the relay listener exists only with -relay-listen, and only then does the unix socket serve
-	// the control API. It is bound before the unix socket, so the ready line below means both listen.
+	// S14: the relay listener, the /v1/stack/ control API, and GET /v1/egress/health exist only with
+	// -relay-listen. The relay listener is bound before the unix socket, so the ready line below means both listen.
 	var relayListener net.Listener
 	if cfg.relayListen != "" {
 		srv.stack = newRelayStack(cfg)
@@ -162,6 +163,10 @@ func newHTTPServer(handler http.Handler) *http.Server {
 func newRelayHTTPServer(srv *server) *http.Server {
 	relayServer := newHTTPServer(http.HandlerFunc(srv.relayHandler))
 	relayServer.MaxHeaderBytes = relayMaxHeaderBytes
+	if srv != nil && srv.stack != nil {
+		srv.stack.pressure.setLogger(srv.logger)
+		srv.stack.configureRelayServer(relayServer)
+	}
 	return relayServer
 }
 

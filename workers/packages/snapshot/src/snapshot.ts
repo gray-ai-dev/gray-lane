@@ -50,6 +50,7 @@ import {
   type OfferVersion,
   type RouteTag,
 } from "./offers.ts";
+import { validateRateOverlayPool, type PrivatePoolOverlay } from "./rate-overlay.ts";
 import { restEndingChecks, routeRestChecks, type RouteRestChecks } from "./rests.ts";
 import { recoverSnapshot, type SnapshotPayload, type VerifyingKeys } from "./signed.ts";
 
@@ -206,6 +207,18 @@ export interface SnapshotRoute {
    * Absent means all clients are admitted.
    */
   readonly acceptedClients?: readonly string[];
+  /**
+   * The id of the one membership group this route is reserved for (`SnapshotContent.poolRoutes`). Set on every route
+   * of `poolRoutes` and on no route of `routes` or `streamedOnlyRoutes`: a gateway serves a reserved route only to a
+   * request resolved into that group, and drops one it finds anywhere else.
+   */
+  readonly reservedFor?: string;
+}
+
+/** Configured provider offer RPM/TPM limits propagated onto a route's capacity record. */
+export interface CapacityQuotaLimits {
+  readonly requestsPerMinute: number | null;
+  readonly tokensPerMinute: number | null;
 }
 
 /** One capacity key with its agreed concurrency; `enabled` while a current pass covers its mapping (inference.rs refresh: CapacityState). */
@@ -223,6 +236,8 @@ export interface SnapshotCapacity {
   readonly restChecks?: RouteRestChecks;
   /** Deprecated rolling-deploy compatibility field; no longer emitted under universal `relay_declined` exemption. */
   readonly declineRestExempt?: true;
+  /** Provider offer RPM/TPM limits for saturation monitoring; omitted when neither RPM nor TPM is configured. */
+  readonly limits?: CapacityQuotaLimits;
 }
 
 /**
@@ -398,7 +413,66 @@ export interface SnapshotContent {
    * and from a reader without the row's read: the code's defaults at version 0, and no reference prices.
    */
   readonly routing?: SnapshotRouting;
+  /**
+   * Normalized private rate overlays, sorted by pool id. Omitted (`undefined`) whenever
+   * no rate overlay pools exist so the serialized snapshot adds 0 bytes while unused.
+   */
+  readonly privatePools?: readonly PrivatePoolOverlay[];
+  /**
+   * Routes reserved for one membership group each (`SnapshotRoute.reservedFor`), kept apart from `routes` as
+   * `streamedOnlyRoutes` is: a reader older than the field reads `routes` alone and never serves them, and no reader
+   * of the public surfaces (`snapshotRoutes`, `mapped`, `registered`, `laneServed`, `laneOffers`, `modelFacts`) sees
+   * them. Read only through `poolRoutesOf`. Sorted by capacity key; absent while there is none.
+   */
+  readonly poolRoutes?: readonly SnapshotRoute[];
+  /** The capacities of `poolRoutes`' endpoints, kept apart from `capacities` for the same reason. Absent while none. */
+  readonly poolCapacities?: readonly SnapshotCapacity[];
 }
+
+/**
+ * What the confidential lane bridge does with each field of a stored snapshot before a lane VM gets it (lane-bridge
+ * snapshot-budget.ts `pruneLaneUnusedSnapshotFields`), an explicit allowlist: `keep` passes it as stored; `empty`
+ * passes the field with no content (`[]`, or null for `translation`), which every lane view discards
+ * (`gatewayView(snapshot, "lane")`); `opt_in` passes it only to a read that asks for it under the bridge's own rules;
+ * `drop` never passes it. A field the bridge does not find here is dropped, and the mapped type makes adding a field to
+ * `Snapshot` without a rule here a type error: a new field reaches no lane until someone says it should.
+ */
+export type LaneSnapshotFieldRule = "keep" | "empty" | "opt_in" | "drop";
+
+export const LANE_SNAPSHOT_FIELD_RULES: { readonly [K in keyof Required<Snapshot>]: LaneSnapshotFieldRule } = Object.freeze({
+  format: "keep",
+  authRevision: "keep",
+  keys: "keep",
+  frozenWorkspaces: "keep",
+  routes: "keep",
+  streamedOnlyRoutes: "keep",
+  capacities: "keep",
+  quotaLimits: "keep",
+  preferences: "keep",
+  preferencesLoaded: "keep",
+  workspaces: "keep",
+  routingDefaults: "keep",
+  registered: "keep",
+  mapped: "keep",
+  translation: "empty",
+  entryTranslation: "keep",
+  routeAvailabilityEnforce: "keep",
+  replayKey: "keep",
+  contentRecipients: "empty",
+  modelFacts: "keep",
+  modelLimits: "keep",
+  largestWindow: "keep",
+  modelCheckKeys: "keep",
+  handles: "keep",
+  names: "keep",
+  routing: "keep",
+  privatePools: "opt_in",
+  poolRoutes: "opt_in",
+  poolCapacities: "drop",
+  version: "keep",
+  digest: "keep",
+  builtAt: "keep",
+});
 
 /** `SnapshotContent.routing`. */
 export interface SnapshotRouting {
@@ -465,7 +539,13 @@ export type RouteSkipReason =
   | "verification_record_unparseable"
   | "probe_report_unparseable"
   | "offer_record_unparseable"
-  | "unknown_accepted_clients";
+  | "unknown_accepted_clients"
+  /** A reserved endpoint also in the public registry: kept out of every public field (fail closed). */
+  | "reserved_endpoint_also_public"
+  /** A reserved route whose group is not in `privatePools` (inactive, or the overlays are off): not published. */
+  | "reserved_group_unlisted"
+  /** A reserved `lane_relay` route whose group does not price by overlay: the lane cannot settle it, not published. */
+  | "reserved_lane_route_unsupported_pricing";
 
 /** Why the rebuild left a key out (`KeySkipReason`): its row does not parse or exceeds the per-key size budget. */
 export type KeySkipReason = "key_role_unknown" | "key_models_unparseable" | "key_record_oversized";
@@ -685,6 +765,17 @@ export interface SnapshotReader {
    * null when none is stored; a reader without it reads none, and the snapshot carries no `routing`.
    */
   routingPolicy?(): Promise<RoutingPolicyRow | null>;
+  /**
+   * Normalized private rate overlay pools with active route overlays and active member workspaces.
+   * Omitted when unused (adds 0 bytes to the snapshot).
+   */
+  privatePools?(nowMs: number): Promise<readonly PrivatePoolOverlay[]>;
+  /**
+   * The routable endpoints reserved for one membership group each, with that group's id, read in the transaction
+   * `registry()` reads in. `registry()` must not return them; one it returns anyway is kept out of every public field
+   * (`reserved_endpoint_also_public`). Their verifications come with `registry()`'s. Absent: none (adds 0 bytes).
+   */
+  reservedEndpoints?(): Promise<readonly { readonly reservedFor: string; readonly endpoint: EndpointRowRaw }[]>;
 }
 
 /** modeltrace.rs `PROFILE_ID`: the profile prefix of ModelTrace's records. */
@@ -1384,9 +1475,27 @@ export async function buildSnapshot(
   });
 
   const read = await reader.registry();
-  const registry = registryOf(read.endpoints, read.verifications);
+  // The reserved endpoints (`poolRoutes`): built as every other route is, then kept out of every public field. An id the
+  // public registry returns too is a reader fault: it is reserved, never public (fail closed).
+  const reservedRows = reader.reservedEndpoints === undefined ? [] : await reader.reservedEndpoints();
+  const reservedFor = new Map<string, string>();
+  for (const row of reservedRows) {
+    if (typeof row.reservedFor !== "string" || row.reservedFor === "") throw new SnapshotError(`reserved endpoint ${row.endpoint.id} names no group`);
+    const prior = reservedFor.get(row.endpoint.id);
+    if (prior !== undefined && prior !== row.reservedFor) throw new SnapshotError(`reserved endpoint ${row.endpoint.id} is reserved for two groups`);
+    reservedFor.set(row.endpoint.id, row.reservedFor);
+  }
+  const publicRows = read.endpoints.filter((row) => {
+    if (!reservedFor.has(row.id)) return true;
+    onSkip(routeSkip(row.id, row.workspace_id, "reserved_endpoint_also_public", "the public registry returned a reserved endpoint"));
+    return false;
+  });
+  const seenReserved = new Set<string>();
+  const reservedEndpointRows = reservedRows.flatMap((row) => (seenReserved.has(row.endpoint.id) ? [] : (seenReserved.add(row.endpoint.id), [row.endpoint])));
+  const registry = registryOf([...publicRows, ...reservedEndpointRows], read.verifications);
   for (const skip of registry.skipped) onSkip(skip);
   const { endpoints, evidence } = registry;
+  const reserved = (endpointId: string): boolean => reservedFor.has(endpointId);
   // Read stack deployments and account coverage across every routable stack relay before building `mapped`,
   // `capacities`, and `routes`:
   // - Static absence (VM deployment "gone", or 0 panel accounts of the relay's vendor declaring `upstream_model`,
@@ -1447,6 +1556,8 @@ export async function buildSnapshot(
 
   const mapped = new Map<string, SnapshotMapped>();
   for (const e of endpoints) {
+    // A reserved endpoint maps nothing a public reader sees: its model is not known to the public (404, never 503).
+    if (reserved(e.id)) continue;
     // A confidential-lane endpoint's pairs are marked, so each gateway mode knows which of them it serves
     // (design v2 section B): the main lane does not claim a model only a relay maps, nor the lane a direct one.
     const lane = e.config.auth === "lane_relay";
@@ -1469,16 +1580,19 @@ export async function buildSnapshot(
       if (p) proofs.set(row.verification_id, p);
     }
   }
-  const registered = [...registeredRefs(await reader.registeredEndpoints())].sort(byText);
+  const registered = [...registeredRefs((await reader.registeredEndpoints()).filter(([, endpointId]) => !reserved(endpointId)))].sort(byText);
 
   const offers = activeOffers(await reader.offers(), at, onSkip);
   const quotas = new Map<string, DispatchLimits>();
+  // The quota groups of public offers, the ones `quotaLimits` publishes (a key names its endpoint and model).
+  const publicQuotaKeys = new Set<string>();
   for (const offer of offers.values()) {
     const e = endpoints.find((x) => x.id === offer.terms.endpoint_id);
     const limits = offer.terms.limits;
     if (!e || !limits) continue;
     const key = quotaKey(e.workspace_id, offer.terms);
     if (key === null) continue;
+    if (!reserved(e.id)) publicQuotaKeys.add(key);
     const group: DispatchLimits = { concurrent: limits.shared_max_concurrency, requests_per_minute: limits.requests_per_minute, tokens_per_minute: limits.tokens_per_minute };
     const prior = quotas.get(key);
     quotas.set(key, prior ? mergeLimits(prior, group) : group);
@@ -1495,6 +1609,10 @@ export async function buildSnapshot(
       const offer = offers.get(key);
       const quote = offer && bindingHolds(e, offer.terms) ? offer : null;
       quoteOf.set(key, quote);
+      const qKey = quote ? quotaKey(e.workspace_id, quote.terms) : null;
+      const merged = qKey !== null ? quotas.get(qKey) : undefined;
+      const rpm = merged?.requests_per_minute ?? null;
+      const tpm = merged?.tokens_per_minute ?? null;
       capacities.push({
         capacityKey: capacityKey(e.id, m.requested_model, m.protocol),
         endpointId: e.id,
@@ -1505,6 +1623,7 @@ export async function buildSnapshot(
         // account); a direct endpoint by a current pass (inference.rs refresh: CapacityState).
         enabled: e.config.auth === "lane_relay" ? quote !== null && stackLive(e, m) : routePass(e, m, evidence, at) !== undefined,
         restChecks: routeRestChecks(restChecks, e.id, m.requested_model, m.protocol),
+        ...(rpm === null && tpm === null ? {} : { limits: { requestsPerMinute: rpm, tokensPerMinute: tpm } }),
       });
     }
   }
@@ -1809,21 +1928,48 @@ export async function buildSnapshot(
   const usable = [...new Set(keys.filter((k) => keyRefusal(k, at) === null).map((k) => `workspace:${k.workspaceId}`))].sort(byText);
   const recipients = [...(await reader.contentRecipients(["anonymous", ...usable], recipientDays(nowMs)))].sort((a, b) => byText(a.scope, b.scope) || a.day - b.day || a.generation - b.generation);
 
-  const liveRoutes = routes.filter((r) => !stackRouteNamesOnly(r));
+  // Reserved routes name no model to the public: neither facts, limits nor a reference price come from them.
+  const liveRoutes = routes.filter((r) => !stackRouteNamesOnly(r) && !reserved(r.endpointId));
   const models = await routedModels(reader, liveRoutes, reference);
   // The routing policy as stored, and each routed model's reference price (live lane routes' models among them).
   const routing = reader.routingPolicy === undefined ? undefined : snapshotRouting(await reader.routingPolicy(), liveRoutes.map((r) => r.mapping.requested_model), reference?.prices);
+  let privatePools: PrivatePoolOverlay[] | undefined;
+  if (reader.privatePools !== undefined) {
+    const rawPools = await reader.privatePools(nowMs);
+    if (rawPools.length > 0) {
+      const normalized: PrivatePoolOverlay[] = [];
+      const seenPoolIds = new Set<string>();
+      for (const rawPool of rawPools) {
+        const checked = validateRateOverlayPool(rawPool);
+        if (!checked.ok) {
+          const first = checked.errors[0];
+          throw new Error(
+            `invalid rate overlay pool ${String(rawPool?.id ?? "(unknown)")}: ${first?.field ?? "pool"} (${first?.code ?? "invalid"}): ${first?.message ?? "validation failed"}`,
+          );
+        }
+        if (seenPoolIds.has(checked.value.id)) {
+          throw new Error(`duplicate rate overlay pool id in snapshot reader output: ${checked.value.id}`);
+        }
+        seenPoolIds.add(checked.value.id);
+        normalized.push(checked.value);
+      }
+      normalized.sort((a, b) => byText(a.id, b.id));
+      privatePools = normalized;
+    }
+  }
   const sorted = routes.sort((a, b) => byText(a.capacityKey, b.capacityKey));
-  const streamedOnly = sorted.filter((r) => r.capabilities.streamedOnly === true);
+  const reservedSplit = splitReserved(sorted, capacities, reservedFor, privatePools, onSkip);
+  const publicRoutes = reservedSplit.routes;
+  const streamedOnly = publicRoutes.filter((r) => r.capabilities.streamedOnly === true);
 
   return {
     format: SNAPSHOT_FORMAT,
     authRevision: auth.revision,
     keys,
-    routes: sorted.filter((r) => r.capabilities.streamedOnly !== true),
+    routes: publicRoutes.filter((r) => r.capabilities.streamedOnly !== true),
     ...(streamedOnly.length === 0 ? {} : { streamedOnlyRoutes: streamedOnly }),
-    capacities: capacities.sort((a, b) => byText(a.capacityKey, b.capacityKey)),
-    quotaLimits: [...quotas].map(([key, limits]) => ({ key, limits })).sort((a, b) => byText(a.key, b.key)),
+    capacities: reservedSplit.capacities.sort((a, b) => byText(a.capacityKey, b.capacityKey)),
+    quotaLimits: [...quotas].filter(([key]) => publicQuotaKeys.has(key)).map(([key, limits]) => ({ key, limits })).sort((a, b) => byText(a.key, b.key)),
     preferences: preferences.sort((a, b) => byText(a.workspaceId, b.workspaceId)),
     preferencesLoaded: true,
     workspaces: workspaceRows,
@@ -1843,7 +1989,54 @@ export async function buildSnapshot(
     // Step 2 (follow-up after gateway rollout): emit sorted workspace IDs where `workspace_keys_frozen === true`
     // as `frozenWorkspaces` and keep `SnapshotKey.disabled` to user-set `r.disabled !== 0`.
     ...(routing === undefined ? {} : { routing }),
+    ...(privatePools === undefined ? {} : { privatePools }),
+    ...(reservedSplit.poolRoutes.length === 0 ? {} : { poolRoutes: reservedSplit.poolRoutes }),
+    ...(reservedSplit.poolCapacities.length === 0 ? {} : { poolCapacities: reservedSplit.poolCapacities.sort((a, b) => byText(a.capacityKey, b.capacityKey)) }),
   };
+}
+
+/**
+ * Splits the built routes and capacities into the public ones and the reserved ones (`poolRoutes`, `poolCapacities`).
+ * A reserved route is published only for a group `privatePools` lists, and a reserved `lane_relay` route only for a
+ * group priced by overlay: the confidential lane settles no other pricing, so such a route would only fail there. Every
+ * reserved route left out is said once to `onSkip` (an alert line at the writer). A reserved endpoint's capacity is
+ * reserved too, whether or not its route was published.
+ */
+function splitReserved(
+  routes: readonly SnapshotRoute[],
+  capacities: readonly SnapshotCapacity[],
+  reservedFor: ReadonlyMap<string, string>,
+  pools: readonly PrivatePoolOverlay[] | undefined,
+  onSkip: (skip: RebuildSkip) => void,
+): { routes: SnapshotRoute[]; poolRoutes: SnapshotRoute[]; capacities: SnapshotCapacity[]; poolCapacities: SnapshotCapacity[] } {
+  if (reservedFor.size === 0) return { routes: [...routes], poolRoutes: [], capacities: [...capacities], poolCapacities: [] };
+  const poolById = new Map((pools ?? []).map((p) => [p.id, p] as const));
+  const out = { routes: [] as SnapshotRoute[], poolRoutes: [] as SnapshotRoute[], capacities: [] as SnapshotCapacity[], poolCapacities: [] as SnapshotCapacity[] };
+  const said = new Set<string>();
+  const say = (r: SnapshotRoute, reason: RouteSkipReason, detail: string) => {
+    if (said.has(`${r.endpointId}\u0000${reason}`)) return;
+    said.add(`${r.endpointId}\u0000${reason}`);
+    onSkip(routeSkip(r.endpointId, r.workspaceId, reason, detail));
+  };
+  for (const r of routes) {
+    const group = reservedFor.get(r.endpointId);
+    if (group === undefined) {
+      out.routes.push(r);
+      continue;
+    }
+    const pool = poolById.get(group);
+    if (pool === undefined) {
+      say(r, "reserved_group_unlisted", "its group is not listed in privatePools");
+      continue;
+    }
+    if (r.config.auth === "lane_relay" && pool.pricingMode !== undefined && pool.pricingMode !== "overlay") {
+      say(r, "reserved_lane_route_unsupported_pricing", `its group prices by ${String(pool.pricingMode)}`);
+      continue;
+    }
+    out.poolRoutes.push({ ...r, reservedFor: group });
+  }
+  for (const c of capacities) (reservedFor.has(c.endpointId) ? out.poolCapacities : out.capacities).push(c);
+  return out;
 }
 
 /**

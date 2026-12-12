@@ -2,15 +2,22 @@
  * The request's body once it is read (`InferenceRun`, inference.ts): its release once an upstream answered, a spooled
  * body read back, the prompt units of the body the upstream executes, and the deadline the body's end sets.
  */
+import { storesContinuation } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
-import type { Json } from "@gray/json";
-import { type CanonicalRequest, type Protocol, PromptUnits } from "@gray/protocol";
+import { get, isObject, toJsonString, type Json } from "@gray/json";
+import { type CanonicalRequest, type Protocol, PromptUnits, utf8Length } from "@gray/protocol";
 import { type Body, spoolReadBack } from "../body.ts";
 import { bodyHashOf } from "../lane/hooks.ts";
+import {
+  MAX_SEALED_PLAINTEXT_BYTES,
+  normalizeResponsesInput,
+  routeEnforcesStoreFalse,
+} from "../lane/responses-continuation.ts";
 import type { ContentBucket } from "../outbound.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { spoolPlaintext } from "../spool.ts";
 import type { RunCore } from "./state.ts";
+import type { Attempt } from "./types.ts";
 
 /** What request-body.ts needs of the run: its state alone. */
 export interface RequestBodyRun extends RunCore {}
@@ -21,7 +28,7 @@ export interface RequestBodyRun extends RunCore {}
  * section 3). The content writer copies out what it has not sealed yet, if its budget has room, or
  * ends the request part there (content.md 3.1 step 3); either way it keeps no reference to the body.
  */
-export function releaseRequestBody(run: RequestBodyRun): void {
+export function releaseRequestBody(run: RequestBodyRun, committedAttempt?: Attempt): void {
   run.facts.content?.releaseRequest();
   run.facts.requestBody = null;
   if (run.laneRelays.laneReceived !== null) {
@@ -30,6 +37,61 @@ export function releaseRequestBody(run: RequestBodyRun): void {
   }
   run.laneRelays.laneForwarded.clear();
   run.stackPeer.peerHops.clear();
+  for (const call of run.stackPeer.peerCalls) call.releaseBody();
+  const attempt = committedAttempt ?? run.admitting.current ?? undefined;
+  // Keep only the winning peer call's receipt metadata (if any); drop failed attempts' entries.
+  const winningPeer = attempt?.peer;
+  if (winningPeer === undefined) {
+    run.stackPeer.lanePeerExpansions.clear();
+  } else {
+    const winningExpansion = run.stackPeer.lanePeerExpansions.get(winningPeer);
+    run.stackPeer.lanePeerExpansions.clear();
+    if (winningExpansion !== undefined && winningExpansion !== null) {
+      run.stackPeer.lanePeerExpansions.set(winningPeer, winningExpansion);
+    }
+  }
+  // Decrypted prior-turn continuation state is only read before commit (`laneZdrExpansionFor` / `laneZdrSizingFor`).
+  run.zdr.laneSealedResponses.clear();
+  run.zdr.laneSealedItems.clear();
+  // Release `laneZdrRequestBody` and `attempt.zdrExpansion` (`expandedBytes` / `expandedValue`) at TTFT:
+  // non-ZDR, non-Responses, translated, and `store: false` routes drop both unconditionally; ZDR Responses routes
+  // retain only the <=512 KiB effective input/instructions needed by `laneBindState` (or mark overflow if >512 KiB).
+  const requestBody = run.zdr.laneZdrRequestBody;
+  run.zdr.laneZdrRequestBody = null;
+  if (attempt !== undefined) {
+    const expansion = attempt.zdrExpansion;
+    attempt.zdrExpansion = undefined;
+    const needsZdrSealing =
+      run.lane !== null &&
+      run.lane.continuation !== undefined &&
+      run.protocol === "open_ai_responses" &&
+      run.facts.translation === null &&
+      attempt.route.record.protocol === "open_ai_responses" &&
+      routeEnforcesStoreFalse(attempt.route.record) &&
+      (requestBody === null || storesContinuation(run.protocol, requestBody));
+    if (needsZdrSealing && attempt.zdrBindState === undefined) {
+      const effectiveInputItems =
+        expansion?.effectiveInputItems ?? (requestBody === null ? [] : normalizeResponsesInput(requestBody));
+      const effectiveInstructions =
+        expansion?.effectiveInstructions ??
+        (requestBody !== null && isObject(requestBody) && typeof get(requestBody, "instructions") === "string"
+          ? (get(requestBody, "instructions") as string)
+          : undefined);
+      const inheritedExpiresAtMs = expansion?.inheritedExpiresAtMs ?? null;
+      let overflow = false;
+      try {
+        const inputBytes =
+          utf8Length(toJsonString(effectiveInputItems)) +
+          (effectiveInstructions === undefined ? 0 : utf8Length(toJsonString(effectiveInstructions)));
+        overflow = inputBytes > MAX_SEALED_PLAINTEXT_BYTES;
+      } catch {
+        overflow = true;
+      }
+      attempt.zdrBindState = overflow
+        ? { effectiveInputItems: [], effectiveInstructions: undefined, inheritedExpiresAtMs, overflow: true }
+        : { effectiveInputItems, effectiveInstructions, inheritedExpiresAtMs, overflow: false };
+    }
+  }
   run.retained.set("request_body", 0);
   run.answerShare.releaseJsonBody();
   run.answerShare.releaseLargeBody();

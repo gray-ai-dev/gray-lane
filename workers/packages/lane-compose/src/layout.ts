@@ -2,7 +2,8 @@
  * The relay-stack layout's fixed values (docs/confidential-lane-supply-implementation.md §2, S2–S5, S8, S50, S54),
  * in one object: `checkSupplyAppCompose` checks a compose against exactly these. Every value here is the
  * one deploy/tee/app-compose.mjs renders and its stack gate pins (`STACK_FIXED`, `STACK_NETWORKS`,
- * `STACK_VOLUMES`, `STACK_SERVICE_KEYS`, `appComposeFor`, `phalaAppCompose`); the cross-check in
+ * `STACK_VOLUMES`, `STACK_SERVICE_KEYS`, `appComposeFor`, `phalaAppCompose`), except the `32mib` body profile, which
+ * relays' kits accept before Gray's tooling renders it (`STACK_BODY_PROFILES`); the cross-check in
  * workers/packages/lane-verify/test/deploy-tee-stack-gates.test.ts keeps the two in step.
  */
 
@@ -89,6 +90,46 @@ const RELAY_ENVIRONMENT = {
   REQUESTS_CA_BUNDLE: RELAY_SIGN_IN_CA_FILE,
   CURL_CA_BUNDLE: RELAY_SIGN_IN_CA_FILE,
 };
+
+/**
+ * S17: egress's command in the relay-stack layout, which differs between body profiles only in its three sizes:
+ * `-max-body-bytes` (the largest request body egress takes), `-stack-max-bytes` (the one budget of what egress holds on
+ * the stack path) and `-memory-limit` (Go's soft limit). There is no -max-inflight-body-bytes: with -relay-listen and
+ * -memory-limit egress defaults the in-flight body budget to what the limit leaves beside the stack budget and its
+ * 32 MiB of headroom (deploy/tee/egress/config.go `stackMemoryHeadroomCap`).
+ */
+function stackEgressCommand(maxBodyBytes: string, stackMaxBytes: string, memoryLimit: string): string[] {
+  return ["-socket", `${EGRESS_MOUNT}/egress.sock`, "-max-body-bytes", maxBodyBytes, "-relay-listen", `${EGRESS_ADDRESS}:${EGRESS_RELAY_PORT}`, "-stack-max-bytes", stackMaxBytes, "-memory-limit", memoryLimit,
+    "-sign-in-key-dir", SIGN_IN_KEY_MOUNT, "-sign-in-bundle", SIGN_IN_BUNDLE];
+}
+
+/**
+ * The request body profiles a relay-stack compose may carry. Relays' kits accept both before Gray's release tooling
+ * renders the second, so a relay that upgraded its kit can boot either kind of stack release. A profile is egress's whole command and lane's body-cap literals together; the policy accepts a
+ * compose whose egress command is one profile's and whose lane names exactly that profile's body literals, and refuses
+ * every other combination, so a half-raised compose (egress raised and lane not, or the reverse, or one egress size
+ * raised without the others) never passes.
+ *
+ * - `4mib`: the layout every stack release so far renders. 192 MiB stack budget, 288 MiB soft limit, so 288 - 192 - 32 =
+ *   64 MiB of in-flight bodies. Deployed relay kits up to 1.11.2 hold the stack's egress command to exactly this list,
+ *   so their pull-token service refuses any other (app_compose_refused) until the relay upgrades its kit.
+ * - `32mib`: lane parses (Tier A) up to 8 MiB and reads raw bodies (Tier B) up to 32 MiB, egress takes 32 MiB bodies
+ *   (`maxMaxBodyBytes`, the most it takes), with a 320 MiB stack budget and a 512 MiB soft limit: 320 + 32 + 128 MiB of
+ *   in-flight bodies = 480 MiB (config.go's budget math). The relay container learns nothing from the compose: the lane
+ *   offers entries more than 4 MiB only after the relay's own `X-Gray-Max-Body-Bytes` says it takes it.
+ */
+const STACK_BODY_PROFILES = [
+  {
+    name: "4mib",
+    egressCommand: stackEgressCommand("4194304", "201326592", "301989888"),
+    laneEnvironment: { BODY_PARSE_MAX_BYTES: "4194304" },
+  },
+  {
+    name: "32mib",
+    egressCommand: stackEgressCommand("33554432", "335544320", "536870912"),
+    laneEnvironment: { BODY_PARSE_MAX_BYTES: "8388608", BODY_RAW_MAX_BYTES: "33554432" },
+  },
+];
 
 export const STACK_LAYOUT = deepFreeze({
   /** The app-compose runner (dstack `runner`). */
@@ -213,13 +254,7 @@ export const STACK_LAYOUT = deepFreeze({
     egress: {
       restart: "unless-stopped",
       entrypoint: ["/usr/local/bin/gray-egress"],
-      // S17: the stack budget (192 MiB) and Go's soft limit (288 MiB), fixed; deploy/tee/compose.stack.yaml names
-      // the measurement they come from. There is no -max-inflight-body-bytes: with -relay-listen and -memory-limit
-      // egress defaults the in-flight body budget to what the limit leaves, 288 - 192 - 32 MiB of headroom = 64 MiB.
-      // Deployed Phase-1 relay kits (1.4.5) hold a stack's egress command to this exact list, so a change here
-      // makes their pull-token service refuse the compose (app_compose_refused).
-      command: ["-socket", `${EGRESS_MOUNT}/egress.sock`, "-max-body-bytes", "4194304", "-relay-listen", `${EGRESS_ADDRESS}:${EGRESS_RELAY_PORT}`, "-stack-max-bytes", "201326592", "-memory-limit", "301989888",
-        "-sign-in-key-dir", SIGN_IN_KEY_MOUNT, "-sign-in-bundle", SIGN_IN_BUNDLE],
+      // S17: egress's command is one of `bodyProfiles` (its sizes go with lane's body literals), so it is not here.
       user: "10002:10002",
       group_add: [SOCKET_GROUP],
       networks: { front: { ipv4_address: EGRESS_FRONT_ADDRESS }, relay_out: { ipv4_address: EGRESS_ADDRESS } },
@@ -279,6 +314,12 @@ export const STACK_LAYOUT = deepFreeze({
       logging: { driver: "none" },
     },
   },
+  /**
+   * The request body profiles (`STACK_BODY_PROFILES`): egress's command and lane's body literals, one profile per
+   * compose. `bodyEnvironment` names every lane body literal a profile may set; lane sets exactly its profile's.
+   */
+  bodyProfiles: STACK_BODY_PROFILES,
+  bodyEnvironment: ["BODY_PARSE_MAX_BYTES", "BODY_RAW_MAX_BYTES"],
   /** S3: lane's listener is its front address (peerlink's streams' target), never `*:443`. */
   laneListenAddress: `${LANE_FRONT_ADDRESS}:443`,
   /**
@@ -320,7 +361,7 @@ export const STACK_LAYOUT = deepFreeze({
    * the entry forwards to and from the API Worker.
    */
   entryEnvironment: [
-    "LANE_PEERS", "LANE_TUNNEL_TICKET_PUBLIC_KEY", "PEER_PROBE_MS", "PEER_DOWN_MS", "PEER_DOWN_MAX_MS", "PEER_RECHECK_MS", "PEER_RENEW_MS", "PEER_CALL_MS", "PEER_FOLLOW_UP_MS",
+    "LANE_PEERS", "LANE_TUNNEL_TICKET_PUBLIC_KEY", "LANE_PRIVATE_POOLS", "PEER_PROBE_MS", "PEER_DOWN_MS", "PEER_DOWN_MAX_MS", "PEER_RECHECK_MS", "PEER_RENEW_MS", "PEER_CALL_MS", "PEER_FOLLOW_UP_MS",
     "TLS_REPLICA_DOMAIN_PATTERN", "LANE_REPLICA",
     "TLS_EXTRA_DOMAINS", "TLS_EXTRA_REPLICA_DOMAIN_PATTERNS",
     "API_ORIGIN", "LANE_API_FORWARD_PUBLIC_KEY",

@@ -56,9 +56,9 @@ export interface CodingAgentRecord {
   /** The evidence id of the signed report that carried the check. */
   readonly verification_id: string | null;
   /**
-   * What the check of the kept result was counted at against the daily check budget: the kept result's cost,
-   * not the latest try's. A result that replaced it without a cost of its own keeps the one before. What the
-   * provider setup status estimates the next check at, unless the latest try is newer and cost something.
+   * Check-budget valuation counted for the kept result's check (floored at check-budget minimums and the
+   * per-request check-budget minimum; may exceed actual upstream invoice cost on free or discounted offers).
+   * Kept from the prior result when a replacement carries no cost of its own.
    */
   readonly cost_microusd: number | null;
   /** When this result was found. */

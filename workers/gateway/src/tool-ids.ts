@@ -51,6 +51,7 @@ import type { ParsedRequest } from "./parse.ts";
 import { handleRegion } from "./region.ts";
 import { PlainCursor, SpoolBroken, type SpoolRef, spoolPlaintext } from "./spool.ts";
 import type { RouteRecord, GatewaySnapshot } from "./snapshot.ts";
+import { gatewayMemoryCapacityError } from "./lane/body-limits.ts";
 
 /**
  * Tool-call id handles on the request path (docs/design/tool-call-ids.md; docs/cloudflare-native/
@@ -378,7 +379,7 @@ export class RequestToolIds {
       const handle = parseHandle(text)!;
       const cached = isolate.row(workspace, text, now);
       if (cached !== undefined) {
-        if (!holdFor(text, cached)) return gatewayCapacity();
+        if (!holdFor(text, cached)) return gatewayMemoryCapacityError();
         found.push([text, cached]);
         this.anchor ??= text;
       }
@@ -397,7 +398,7 @@ export class RequestToolIds {
       let asking: readonly string[] = missing;
       while (asking.length > 0) {
         const room = this.o.room() - this.heldBytes - pending;
-        if (room < 1) return gatewayCapacity();
+        if (room < 1) return gatewayMemoryCapacityError();
         // The pre phase spent (a lookup that pages, or the request's other waits before it): no further call.
         const waitMs = this.o.budget?.preWait(this.o.cfg.toolCallIdCallTimeoutMs) ?? this.o.cfg.toolCallIdCallTimeoutMs;
         if (waitMs === 0) return lookupUnavailable();
@@ -407,7 +408,7 @@ export class RequestToolIds {
         for (const row of looked.rows) {
           // Only the rows asked for: an entry shard answers for the handles it was given.
           if (!wanted.has(row.label.handle) || stored.has(row.label.handle)) continue;
-          if (!holdFor(row.label.handle, row)) return gatewayCapacity();
+          if (!holdFor(row.label.handle, row)) return gatewayMemoryCapacityError();
           isolate.remember(workspace, row.label.handle, row, now, this.o.cfg.toolCallIdCacheBytes);
           stored.add(row.label.handle);
           found.push([row.label.handle, row]);
@@ -416,7 +417,7 @@ export class RequestToolIds {
         // The rows left out did not fit what the request may still hold (or one shard's answer): with
         // none taken, the next one alone is more than that.
         const rest = looked.rest.filter((h) => wanted.has(h) && !stored.has(h));
-        if (rest.length > 0 && took === 0) return gatewayCapacity();
+        if (rest.length > 0 && took === 0) return gatewayMemoryCapacityError();
         asking = rest;
       }
       this.resolution.counts.lost += missing.filter((m) => !stored.has(m)).length;
@@ -646,11 +647,6 @@ export const CONTENT_KEY_GENERATION = 0;
 
 function lookupUnavailable(): ApiError {
   return new ApiError(503, CODES.lookupUnavailable).withRetryAfter(1n);
-}
-
-/** The isolate's answers cannot hold what the request's handles open (Gray's limit, not the client's). */
-function gatewayCapacity(): ApiError {
-  return new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory");
 }
 
 /**

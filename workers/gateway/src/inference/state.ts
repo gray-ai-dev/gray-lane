@@ -10,15 +10,16 @@ import type { OpencodeThinking } from "@gray/control";
 import type { BilledInput } from "@gray/holds";
 import type { Json, JsonObject } from "@gray/json";
 import { NO_PRICING_FEATURES, type PromptUnits, type RequestedPricingFeatures } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type SessionKind } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type RoutingPoolFallback, type SessionKind } from "@gray/routing";
 import type { Translation } from "@gray/translation";
 import { RateUnit } from "../admission.ts";
 import type { RequestBudget } from "../budget.ts";
-import type { ClientPresence } from "../client.ts";
+import { type ClientPresence, RelayedSequence } from "../client.ts";
 import type { RequestContent } from "../content.ts";
 import type { Dispatcher, ColdPass } from "../dispatcher.ts";
 import { HeldProbe } from "../plan-order.ts";
 import type { PreferenceFacts } from "../preference.ts";
+import type { PrivatePricingSession } from "../private-pricing.ts";
 import type { ReleaseFacts } from "../endpoints.ts";
 import { RestFilings } from "../rests.ts";
 import type { AttemptEvidence, ProviderFailures, RequestEvidence } from "../traffic-evidence.ts";
@@ -33,12 +34,12 @@ import type { RequestToolIds } from "../tool-ids.ts";
 import type { Forwarded, ResponseHash } from "../lane/hooks.ts";
 import type { StackEventsChain } from "@gray/attest";
 import type { RewriteDecisions } from "../lane/plan.ts";
-import type { ExpandZeroRetentionResult, SealedItemState, SealedResponseState } from "../lane/responses-continuation.ts";
+import type { PeerExpansionReceiptMeta, SealedItemState, SealedResponseState } from "../lane/responses-continuation.ts";
 import type { EntryRouteClass } from "@gray/lane-wire";
 import type { LaneAttempt, LaneDeps, LanePolicyOutcome, LaneReceiptDraft } from "../lane/types.ts";
 import type { StackEventDigester } from "@gray/lane";
 import type { PeerHopBody } from "../lane/claude-code-user-id.ts";
-import type { LanePeerCall } from "../lane/peer-model.ts";
+import type { LanePeerCall, Peer } from "../lane/peer-model.ts";
 import type { LanePolicyAnswer, GenerationProtocol, GatewayDeps, Attempt, StackPassthrough, Io } from "./types.ts";
 
 /** What the run is given or builds once in its constructor, and never replaces. */
@@ -223,6 +224,12 @@ export interface RequestFacts {
   turnThinking: OpencodeThinking | null;
 /** The request asks for a 1-hour cache write (`asks_write_1h`): an answer billing one unasked fails its route's cache lifetime evidence. */
   asksWrite1h: boolean;
+/** Matched private pool id (null for public traffic). Drives response header scrubbing and rollup exclusion. */
+  privatePoolId: string | null;
+/** Matched private pool fee in basis points (null for public traffic, which uses `cfg.platformFeeBps`). */
+  privatePoolFeeBps: number | null;
+/** Active hosted uniform-tariff session for the current model (`null` for public, Stage 1 overlay, and TEE lane traffic). */
+  privatePricingSession: PrivatePricingSession | null;
 }
 
 /** How the request is routed: its preference and parameters, its session, the snapshot and the ranking it read. */
@@ -322,6 +329,11 @@ export interface RoutingState {
  * for a request that did not reach routing.
  */
   routingFacts: RoutingFacts | null;
+/**
+ * The private pool that covered the model being served and let it go public (serve-model.ts `serveModel`), and why: the
+ * record's `pool_fallback`. Null for every other request; each model sets it again.
+ */
+  poolFallback: RoutingPoolFallback | null;
 /** The recovery lease the plan's head took, until an attempt is sent (the server's `ProbeLease`). */
   readonly heldProbe: HeldProbe;
 /** The conversation's cache affinity key for the model being served (`affinity_key`); null without a cache intent, under an order, or with affinity off. */
@@ -556,6 +568,8 @@ export interface StreamState {
   headersSent: boolean;
 /** A stream whose headers wait for its first bytes after a held refusal (`openStream`): how a failure before them answers. */
   preHeaders: { readonly told: (response: Response) => void } | null;
+/** Where the relayed stream stands for Gray's own error event after it (`errorFrameOf`): the relay's decoder, once one runs. */
+  readonly relayedSequence: RelayedSequence;
 }
 
 /** The request's record: its attempts' records, when it is written, and what it is written with. */
@@ -699,8 +713,8 @@ export interface StackPeerState {
   readonly peerHops: Map<string, PeerHopBody & { readonly base: Uint8Array }>;
 /** The ops each peer call's body carries, which its `peer.forwarded` declares. */
   readonly peerHopEvents: Map<LanePeerCall, readonly JsonObject[]>;
-/** Zero-retention continuation expansion recorded per peer hop call, if any. */
-  readonly lanePeerExpansions: Map<LanePeerCall, ExpandZeroRetentionResult | null>;
+/** Zero-retention continuation receipt metadata recorded per peer hop call, if any (holds no body bytes or AST). */
+  readonly lanePeerExpansions: Map<LanePeerCall, PeerExpansionReceiptMeta | null>;
 /** An entry's attempts over the peer hop, in order: the outer receipt's (docs/confidential-lane-stack-routing.md section 4.8). */
   readonly peerCalls: LanePeerCall[];
 /** The entry's request id on the hop (the envelopes' `rid`): one per request, made with its first peer attempt. */
@@ -726,6 +740,14 @@ export interface StackPeerState {
  * charge settles, or the attempt's whose vendor error the client was served.
  */
   stackAnsweredAccount: string | null;
+/**
+ * The stack VMs that turned this request away at their capacity: their egress budget ended a dialed answer before any of
+ * it was released, or peerlink refused the hop's stream at its cap (`PEER_CAPACITY_CODES`) (`peerFailed`). No other
+ * route of this request goes to such a VM (d053e2dd, 2026-12-10). `failovers` counts dialed egress cuts: one failover
+ * to another VM is all a dialed cut gets, and once it is spent a hop capacity refusal ends the request too; hop
+ * refusals alone are bounded by the plan's attempts. Null until the first.
+ */
+  stackCapacityCut?: { readonly peers: Set<Peer>; failovers: number } | null;
 /**
  * A stack relay's vendor error the dispatcher passed over for another route (`stackVendorPassedOver`): the client's
  * answer (its status and body, `passthrough`, when the vendor answered with a status; its classification for an
@@ -822,6 +844,9 @@ export function newRequestFacts(): RequestFacts {
     opencodeTurn: false,
     turnThinking: null,
     asksWrite1h: false,
+    privatePoolId: null,
+    privatePoolFeeBps: null,
+    privatePricingSession: null,
   };
 }
 
@@ -861,6 +886,7 @@ export function newRoutingState(): RoutingState {
     routingModeSource: null,
     preferenceLevels: [],
     routingFacts: null,
+    poolFallback: null,
     heldProbe: new HeldProbe(),
     affinityKey: null,
     session: null,
@@ -967,6 +993,7 @@ export function newStreamState(): StreamState {
     relayed: Promise.resolve(),
     headersSent: false,
     preHeaders: null,
+    relayedSequence: new RelayedSequence(),
   };
 }
 
@@ -1032,7 +1059,7 @@ export function newStackPeerState(): StackPeerState {
   return {
     peerHops: new Map<string, PeerHopBody & { readonly base: Uint8Array }>(),
     peerHopEvents: new Map<LanePeerCall, readonly JsonObject[]>(),
-    lanePeerExpansions: new Map<LanePeerCall, ExpandZeroRetentionResult | null>(),
+    lanePeerExpansions: new Map<LanePeerCall, PeerExpansionReceiptMeta | null>(),
     peerCalls: [],
     peerRid: null,
     stackClient: null,

@@ -616,6 +616,16 @@ export function upstreamUnavailable(): ApiError {
   return new ApiError(502, "upstream_unavailable");
 }
 
+/**
+ * `422 request_refused_by_routes`: every route that could take this request refused it before dialing any upstream
+ * (a relay-local request-refusal 4xx: 400, 404, 413, 422, on at least one route; the rest declined). Every route only
+ * declining is `modelUnavailable` (503), not this.
+ * Non-retryable (`x-should-retry: false`) with wording that never tells the caller to retry.
+ */
+export function requestRefusedByRoutes(): ApiError {
+  return new ApiError(422, "request_refused_by_routes").noRetry();
+}
+
 /** What identifies a route's provider in its messages: its name and base URL. */
 export interface EndpointNames {
   readonly name: string;

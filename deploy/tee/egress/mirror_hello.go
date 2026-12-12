@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -59,10 +60,34 @@ const helloEarlyData = 42
 // helloProtocols are the ALPN names a mirrored hello may offer: the two the vendors' API hosts speak.
 var helloProtocols = map[string]bool{"h2": true, "http/1.1": true}
 
-// helloKeyShareGroups are the groups uTLS makes a key share for (u_parrots.go ApplyPreset).
-var helloKeyShareGroups = map[utls.CurveID]bool{
+const (
+	// IANA NamedGroup IDs for ML-KEM hybrids Go 1.26+/1.27+ advertise (crypto/tls SecP256r1MLKEM768 and
+	// SecP384r1MLKEM1024). uTLS v1.8.2 does not implement either group; leaving them in supported_groups lets a
+	// server pick one in HelloRetryRequest, which uTLS answers with alertInternalError.
+	helloGroupSecP256r1MLKEM768  utls.CurveID = 0x11eb
+	helloGroupSecP384r1MLKEM1024 utls.CurveID = 0x11ed
+)
+
+// helloClassicalKeyShareGroups are the classical ECDHE groups uTLS v1.8.2 generates keys for in both ApplyPreset
+// (u_parrots.go) and HelloRetryRequest (key_schedule.go curveForCurveID).
+var helloClassicalKeyShareGroups = map[utls.CurveID]bool{
 	utls.X25519: true, utls.CurveP256: true, utls.CurveP384: true, utls.CurveP521: true,
+}
+
+// helloHybridKeyShareGroups are the X25519-based hybrid PQ groups uTLS v1.8.2 generates keys for in ApplyPreset
+// (u_parrots.go). uTLS establishHandshakeKeys (handshake_client_tls13.go) parses the 32-byte X25519 peer share with
+// hs.keyShareKeys.ecdhe before checking the hybrid key, and ApplyPreset sets ecdhe from the first classical key
+// share; a hybrid share therefore completes only when X25519 is the first classical key share, and uTLS cannot
+// generate any hybrid share on HelloRetryRequest.
+var helloHybridKeyShareGroups = map[utls.CurveID]bool{
 	utls.X25519MLKEM768: true, utls.X25519Kyber768Draft00: true,
+}
+
+// helloDropPQGroups are PQ groups real clients advertise that uTLS v1.8.2 does not implement; they are dropped from
+// both key_share and supported_groups.
+var helloDropPQGroups = map[utls.CurveID]bool{
+	helloGroupSecP256r1MLKEM768:  true,
+	helloGroupSecP384r1MLKEM1024: true,
 }
 
 // helloCertCompression are the certificate compression algorithms uTLS decompresses.
@@ -516,9 +541,14 @@ func helloSpec(raw []byte) (*utls.ClientHelloSpec, string, string, string, strin
 	// One line per extension, in the hello's order.
 	var lines []string
 	h2 := false
+	offersTLS13 := false
 	offeredResumption := false
 	dropLastPSK := false
 	earlyData := -1
+	var curvesExt *utls.SupportedCurvesExtension
+	curvesLineIdx := -1
+	var ksExt *utls.KeyShareExtension
+	ksLineIdx := -1
 	protocols := func(name string, list []string) string {
 		for _, protocol := range list {
 			if !helloProtocols[protocol] {
@@ -564,8 +594,11 @@ func helloSpec(raw []byte) (*utls.ClientHelloSpec, string, string, string, strin
 		case *utls.SupportedCurvesExtension:
 			if len(e.Curves) > helloMaxGroups {
 				reason = "too many supported groups"
+				break
 			}
-			lines = append(lines, fmt.Sprintf("groups %v\n", e.Curves))
+			curvesExt = e
+			curvesLineIdx = len(lines)
+			lines = append(lines, "")
 		case *utls.SupportedPointsExtension:
 			if len(e.SupportedPoints) > helloMaxSmallList {
 				reason = "too many point formats"
@@ -635,6 +668,9 @@ func helloSpec(raw []byte) (*utls.ClientHelloSpec, string, string, string, strin
 			if len(e.Versions) > helloMaxSmallList {
 				reason = "too many supported versions"
 			}
+			for _, version := range e.Versions {
+				offersTLS13 = offersTLS13 || version == utls.VersionTLS13
+			}
 			lines = append(lines, fmt.Sprintf("versions %v\n", e.Versions))
 		case *utls.SessionTicketExtension:
 			// On a cold handshake the extension is empty; a client resuming a TLS 1.2 ticket carries its ticket
@@ -647,22 +683,11 @@ func helloSpec(raw []byte) (*utls.ClientHelloSpec, string, string, string, strin
 		case *utls.KeyShareExtension:
 			if len(e.KeyShares) > helloMaxSmallList {
 				reason = "too many key shares"
+				break
 			}
-			groups := make([]utls.CurveID, 0, len(e.KeyShares))
-			for j := range e.KeyShares {
-				group := e.KeyShares[j].Group
-				groups = append(groups, group)
-				if group == utls.GREASE_PLACEHOLDER {
-					// A GREASE share's key is one byte in every client that sends one.
-					e.KeyShares[j].Data = []byte{0}
-					continue
-				}
-				if !helloKeyShareGroups[group] {
-					reason = fmt.Sprintf("a key share of group %d", group)
-				}
-				e.KeyShares[j].Data = nil
-			}
-			lines = append(lines, fmt.Sprintf("keyshare %v\n", groups))
+			ksExt = e
+			ksLineIdx = len(lines)
+			lines = append(lines, "")
 		case *utls.UtlsGREASEExtension:
 			// Chrome's second GREASE extension holds one zero byte; nothing measured holds more.
 			if len(e.Body) > 1 {
@@ -701,6 +726,19 @@ func helloSpec(raw []byte) (*utls.ClientHelloSpec, string, string, string, strin
 			return nil, "", "", "", "", false, false, reason
 		}
 	}
+	if reason := normalizeHelloGroups(ksExt, curvesExt, offersTLS13); reason != "" {
+		return nil, "", "", "", "", false, false, reason
+	}
+	if curvesExt != nil {
+		lines[curvesLineIdx] = fmt.Sprintf("groups %v\n", curvesExt.Curves)
+	}
+	if ksExt != nil {
+		groups := make([]utls.CurveID, len(ksExt.KeyShares))
+		for j := range ksExt.KeyShares {
+			groups[j] = ksExt.KeyShares[j].Group
+		}
+		lines[ksLineIdx] = fmt.Sprintf("keyshare %v\n", groups)
+	}
 	if earlyData >= 0 && !dropLastPSK {
 		// RFC 8446 4.2.10: early data is sent under a pre-shared key; the extension alone is no client's handshake.
 		return nil, "", "", "", "", false, false, "early_data without a pre-shared key"
@@ -734,6 +772,92 @@ func helloSpec(raw []byte) (*utls.ClientHelloSpec, string, string, string, strin
 	resumedSorted := append([]string(nil), resumedLines...)
 	sort.Strings(resumedSorted)
 	return spec, key, sum(head, sorted), resumedKey, sum(resumedHead, resumedSorted), h2, offeredResumption, ""
+}
+
+// normalizeHelloGroups normalizes key_share and supported_groups for uTLS v1.8.2 or returns a refusal reason:
+//   - Rule 1: keep an X25519-based hybrid PQ group (0x11ec, 0x6399) in key_share and supported_groups only when
+//     X25519 is the first classical key share and the group is offered in both extensions (uTLS's
+//     establishHandshakeKeys parses the peer's 32-byte X25519 key through hs.keyShareKeys.ecdhe, which ApplyPreset
+//     sets to the first classical share, and uTLS cannot generate hybrids on HelloRetryRequest).
+//   - Rule 2: drop unsupported PQ groups (SecP256r1MLKEM768 0x11eb, SecP384r1MLKEM1024 0x11ed) from both key_share
+//     and supported_groups so a server cannot trigger an HRR alertInternalError.
+//   - Rule 3: refuse any key_share extension with no classical ECDHE share (e.g., hybrid-only or empty), any hybrid
+//     key_share group absent from supported_groups, any TLS 1.3 ClientHello with no key_share extension, and any
+//     supported_groups extension left with no usable group.
+func normalizeHelloGroups(ksExt *utls.KeyShareExtension, curvesExt *utls.SupportedCurvesExtension, offersTLS13 bool) string {
+	var firstClassical utls.CurveID
+	var keptHybrid utls.CurveID
+
+	if ksExt != nil {
+		for _, ks := range ksExt.KeyShares {
+			group := ks.Group
+			if group == utls.GREASE_PLACEHOLDER || helloDropPQGroups[group] {
+				continue
+			}
+			if helloHybridKeyShareGroups[group] {
+				if curvesExt == nil || !slices.Contains(curvesExt.Curves, group) {
+					return fmt.Sprintf("a hybrid key share of group %d not listed in supported_groups", group)
+				}
+				continue
+			}
+			if helloClassicalKeyShareGroups[group] {
+				if firstClassical == 0 {
+					firstClassical = group
+				}
+				continue
+			}
+			return fmt.Sprintf("a key share of group %d", group)
+		}
+		if firstClassical == 0 {
+			return "a key_share extension with no classical ECDHE key share"
+		}
+		filtered := make([]utls.KeyShare, 0, len(ksExt.KeyShares))
+		for _, ks := range ksExt.KeyShares {
+			group := ks.Group
+			if group == utls.GREASE_PLACEHOLDER {
+				// A GREASE share's key is one byte in every client that sends one.
+				filtered = append(filtered, utls.KeyShare{Group: group, Data: []byte{0}})
+				continue
+			}
+			if helloDropPQGroups[group] {
+				continue
+			}
+			if helloHybridKeyShareGroups[group] {
+				if firstClassical == utls.X25519 && keptHybrid == 0 {
+					keptHybrid = group
+					filtered = append(filtered, utls.KeyShare{Group: group, Data: nil})
+				}
+				continue
+			}
+			filtered = append(filtered, utls.KeyShare{Group: group, Data: nil})
+		}
+		ksExt.KeyShares = filtered
+	} else if offersTLS13 {
+		return "a TLS 1.3 ClientHello with no key_share extension"
+	}
+
+	if curvesExt != nil {
+		filtered := make([]utls.CurveID, 0, len(curvesExt.Curves))
+		nonGrease := 0
+		for _, group := range curvesExt.Curves {
+			if helloDropPQGroups[group] {
+				continue
+			}
+			if helloHybridKeyShareGroups[group] && group != keptHybrid {
+				continue
+			}
+			filtered = append(filtered, group)
+			if group != utls.GREASE_PLACEHOLDER {
+				nonGrease++
+			}
+		}
+		if nonGrease == 0 {
+			return "no usable supported groups"
+		}
+		curvesExt.Curves = filtered
+	}
+
+	return ""
 }
 
 // shuffleHelloExtensions puts exts in a new random order, as a client that permutes its extensions per connection

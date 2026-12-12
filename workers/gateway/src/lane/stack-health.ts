@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { parseStrict, toJsonString, type Json } from "@gray/json";
 import { OPENAI_COMPATIBLE_VENDOR_IDS } from "@gray/lane";
 import {
@@ -29,6 +30,7 @@ import {
   STACK_WIRE_ID_PATTERN,
   stackRulesDigest,
   uintSchema,
+  violationEjectionTier,
   type EntryRefusalCounters,
   type PendingStackTest,
   type StackConfigDocument,
@@ -542,8 +544,10 @@ export class StackHealthService {
   #view: { readonly body: string; readonly at: number } | null = null;
   readonly #viewRead = new SingleFlight<string | null>();
   /**
-   * The boot's first violation the console has not taken (docs/design/relay-ejection.md section 2): the report carries
-   * it until a report that carried it is recorded. One is enough: a later one waits until the console took it.
+   * The boot's held violation the console has not taken (docs/design/relay-ejection.md section 2): the report carries
+   * it until a report that carried it is recorded. While a threshold-tier violation is held, an immediate-tier
+   * violation supersedes it so a non-URL `/tools` refusal cannot mask a 1-strike violation; once an immediate-tier
+   * violation is held, nothing replaces it until the console takes it.
    */
   #violation: StackViolation | null = null;
   /** Whether a report carried the held violation yet: its first send does not wait for LANE_STACK_REPORT_MIN_MS. */
@@ -551,13 +555,21 @@ export class StackHealthService {
 
   constructor(options: StackHealthOptions) {
     this.#options = options;
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
     this.#bootedAt = options.now();
   }
 
-  /** Holds `violation` for the next report unless one is held already; true when it is now held. */
+  /**
+   * Holds `violation` for the next report unless an equal- or higher-tier violation is held already; true when
+   * `violation` is now held. An immediate-tier violation supersedes a held threshold-tier violation.
+   */
   hold(violation: StackViolation): boolean {
-    if (this.#violation !== null) return false;
+    if (this.#violation !== null) {
+      const supersedes =
+        violationEjectionTier(this.#violation) === "threshold" &&
+        violationEjectionTier(violation) === "immediate";
+      if (!supersedes) return false;
+    }
     this.#violation = violation;
     this.#violationSent = false;
     return true;

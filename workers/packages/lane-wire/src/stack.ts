@@ -233,6 +233,7 @@ export const stackConfigAnswerSchema = z
     config: stackConfigDocumentSchema.nullable(),
     entries: z.array(entryName).min(1).max(STACK_ENTRIES_MAX).optional(),
     entry_addrs: z.array(entryAddrSchema).min(1).max(STACK_ENTRIES_MAX).optional(),
+    relay_record: z.object({ signing_public_key: hex64 }).strict().optional(),
   })
   .strict()
   .refine(
@@ -337,6 +338,13 @@ export interface StackConfigAnswer {
   readonly entries?: readonly string[];
   /** For some of `entries`, the address dialed before `<entry>:443` (section 8.4); absent, none. */
   readonly entry_addrs?: readonly { readonly entry: string; readonly addr: string }[];
+  /**
+   * The calling relay's own record, its signing key, when no public route of the snapshot names the relay because its
+   * routes are all reserved for a group (a group's dedicated relay): the snapshot a relay's VM reads carries no reserved
+   * route, so this is where its VM learns Gray still lists it (gateway lane/state.ts `MutableRelayRegistry`). Only the
+   * caller's own relay, only this member; absent for every other relay.
+   */
+  readonly relay_record?: { readonly signing_public_key: string };
 }
 
 /** The wire answer of the console's answer: integers to bigints, then the strict schema (a malformed one throws). */

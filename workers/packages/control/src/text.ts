@@ -2,7 +2,8 @@
  * Rust's string facts the control rules depend on, so a rule reads a string as the server does.
  */
 
-const encoder = new TextEncoder();
+// Pure, so a bundle that imports this file but never counts bytes (the relay page) drops it.
+const encoder = /* @__PURE__ */ new TextEncoder();
 
 /** `str::len`: the UTF-8 byte length (JavaScript's `length` counts UTF-16 units). */
 export function utf8Length(text: string): number {

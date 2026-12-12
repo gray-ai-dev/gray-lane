@@ -5,7 +5,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./publisher": "./src/publisher.ts"
+    "./publisher": "./src/publisher.ts",
+    "./rate-overlay": "./src/rate-overlay.ts",
+    "./rate-overlay-constants": "./src/rate-overlay-constants.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

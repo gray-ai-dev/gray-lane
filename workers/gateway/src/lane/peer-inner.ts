@@ -3,6 +3,7 @@
  * (docs/confidential-lane-stack-routing.md sections 4.5 and 4.8): the one check every late inner receipt passes, on the
  * receipt route (`receipt-route.ts` `late`) and before the outer receipt is signed (`bindLateInners`).
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { EVENT_PEER_ENTRY, eventType, jcsBytes, sha256BareHex, verifyReceipt } from "@gray/attest";
 import { get, type Json } from "@gray/json";
 import type { LanePeerCall, StoredPeerAttempt } from "./peer-model.ts";
@@ -62,7 +63,7 @@ export async function bindLateInners(calls: readonly LanePeerCall[], outer: { re
       } catch {
         // A receipt that does not parse or canonicalize is one that does not check.
       }
-      console.warn(JSON.stringify({ level: "warn", event: "lane_peer_inner_refused", request_id: outer.requestId, relay_id: call.peer.target.relayId, n: call.n }));
+      emitStructuredLog({ level: "warn", event: "lane_peer_inner_refused", request_id: outer.requestId, relay_id: call.peer.target.relayId, n: call.n }, { stream: "warn" });
     }),
   );
 }

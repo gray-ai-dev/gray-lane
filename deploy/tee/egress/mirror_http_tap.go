@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
@@ -251,6 +252,8 @@ type h2TapConn struct {
 
 	// signals, when set, counts the tap's stop and the requests no record matched (mirror_signals.go).
 	signals *mirrorSignals
+	logger  *log.Logger
+	now     func() time.Time
 }
 
 var h2TapSourceSeq atomic.Uint64
@@ -312,7 +315,7 @@ func (t *h2TapConn) Read(p []byte) (int, error) {
 	if n > 0 || err != nil {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		defer recoverTap(t.stop)
+		defer recoverTapWith(t.logger, t.now, "h2_tap", t.stop)
 		if n > 0 {
 			t.feed(p[:n])
 		}
@@ -361,7 +364,14 @@ func (t *h2TapConn) closed() {
 func recoverTap(stop func()) {
 	if r := recover(); r != nil {
 		stop()
-		log.Printf("egress: the tunnel's request tap stopped after a fault: %v", r)
+		logTunnelPanic(nil, nil, "tap", r)
+	}
+}
+
+func recoverTapWith(logger *log.Logger, now func() time.Time, kind string, stop func()) {
+	if r := recover(); r != nil {
+		stop()
+		logTunnelPanic(logger, now, kind, r)
 	}
 }
 
@@ -648,6 +658,8 @@ type h1TapConn struct {
 
 	// signals, when set, counts the tap's stop and the requests no record matched (mirror_signals.go).
 	signals *mirrorSignals
+	logger  *log.Logger
+	now     func() time.Time
 }
 
 func newH1TapConn(conn *tls.Conn) *h1TapConn {
@@ -659,7 +671,7 @@ func (t *h1TapConn) Read(p []byte) (int, error) {
 	if n > 0 {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		defer recoverTap(t.stop)
+		defer recoverTapWith(t.logger, t.now, "h1_tap", t.stop)
 		t.feed(p[:n])
 	}
 	return n, err

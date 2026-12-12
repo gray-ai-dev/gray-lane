@@ -107,6 +107,23 @@ export const LANE_BRIDGE_SIGNED_EXTRA_HEADERS = [
 ] as const;
 
 /**
+ * Lane->bridge correlation header (`x-request-id`, kind `id`), minted solely by the lane via
+ * `@gray/ledger-keys` `newRequestId` and never copied from client-supplied request headers.
+ * Intentionally unsigned (excluded from `LANE_BRIDGE_SIGNED_EXTRA_HEADERS`): it is a correlation
+ * label for bridge logs and response echoes, not signed evidence or a billing/policy input.
+ */
+export const BRIDGE_REQUEST_ID_HEADER = "x-request-id";
+
+/** Exact wire form of a lane-minted `x-request-id` (`newRequestId`): compact lowercase RFC 9562 UUIDv7. */
+export const BRIDGE_REQUEST_ID_PATTERN = /^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$/;
+
+/** Strictly validates a `BRIDGE_REQUEST_ID_HEADER` value; returns undefined when absent or off-shape. */
+export function parseBridgeRequestIdHeader(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  return BRIDGE_REQUEST_ID_PATTERN.test(raw) ? raw : undefined;
+}
+
+/**
  * Response header `gray-lane-bridge` puts on every error answer (`fail`), carrying the error table's
  * closed code (e.g. `replayed_nonce`, `stack_config_refused`, `unknown_relay`, `nonce_unavailable`).
  * Clients leave non-2xx bodies unread (bridge-5) and read this header instead to distinguish codes

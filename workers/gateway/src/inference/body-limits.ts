@@ -2,6 +2,7 @@
  * Whether a request's body fits where an attempt would send it (`InferenceRun`, inference.ts): the request's own limit,
  * a stack relay's and its VM's, the peer hop's bytes, and the body a confidential-lane relay is forwarded or translated.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import { type Json, isObject, readSerdeBytes } from "@gray/json";
 import { requestLimit } from "@gray/limits";
@@ -199,10 +200,13 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
  * (docs/design/lane-provider-routes.md section 10; @gray/lane `translatedForwarded`, the function a verifier replays):
  * the client's bytes without the members the gateway took out of them (`remove_member /models`, `/provider`,
  * gray-lane-rewrites-v1), translated from the client's API to the route's with the cap Gray wrote, then the route's
- * upstream model (`set_member /model`, in the translation's own policy selected by `translationPolicyForRequest`:
- * `gray-lane-translation-v4` for Gemini requests with `role: "model"` `functionResponse`-only turns,
- * `gray-lane-translation-v3` for Responses requests with top-level `client_metadata`, and
- * `gray-lane-translation-v2` for every other translated request; a Gemini route names its model in its URL). The
+ * upstream model (`set_member /model`, in the translation's own policy selected by `translationPolicyForRequest` from
+ * the client's API, the route's and the client's body: `gray-lane-translation-v5` for requests only v5 translates (a
+ * Responses live `web_search`, a Messages `context_management`, a Gemini `functionResponse.parts`, tool result images
+ * sent to Chat or Gemini), `gray-lane-translation-v4` for Gemini requests with `role: "model"` `functionResponse`-only
+ * turns and Responses Codex tool shapes, `gray-lane-translation-v3` for Responses requests with top-level
+ * `client_metadata`, and `gray-lane-translation-v2` for every other translated request; a Gemini route names its
+ * model in its URL). The
  * receipt names that translation. The bytes must
  * be the translated body this request was inspected, priced and held for (`Translation.body`) with the same model:
  * otherwise the receipt could not prove what was sent, and the attempt is refused, never sent. Cached per upstream
@@ -224,7 +228,7 @@ export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Ui
   if (o.parsed.strip && isObject(client) && Object.hasOwn(client, "models")) before.push({ op: "remove_member", path: "/models" });
   if (run.routing.stripProvider && isObject(client) && Object.hasOwn(client, "provider")) before.push({ op: "remove_member", path: "/provider" });
   const after: GrayRewriteOp[] = t.upstream === "gemini" ? [] : [{ op: Object.hasOwn(t.body, "model") ? "set_member" : "insert_member", path: "/model", value: model }];
-  const { id: translationId, policy: translationPolicy } = translationPolicyForRequest(t.client as TranslatedApi, client);
+  const { id: translationId, policy: translationPolicy } = translationPolicyForRequest(t.client as TranslatedApi, t.upstream as TranslatedApi, client);
   const spec = { endpoint: run.path, from: t.client as TranslatedApi, to: t.upstream as TranslatedApi, declaredIn: translationId, ...(run.facts.translationCap === null ? {} : { outputCap: run.facts.translationCap }) };
   const replayed = translatedForwarded(received, spec, before, after, t.dropped);
   const own = after.length === 0 ? { ok: true as const, forwarded: t.upstreamBytes() } : applyDeclaredChanges(t.upstreamBytes(), t.upstream as LaneProtocol, { grayOps: after, appends: [], policy: translationPolicy });
@@ -233,7 +237,7 @@ export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Ui
     forwarded = { ok: true, bytes: replayed.forwarded, events: [...replayed.events.before, replayed.events.translated, ...replayed.events.after], applied: [] };
   } else {
     // Gray's own failure: what the receipt's replay gives is not the body admission inspected. Content-free.
-    console.error(JSON.stringify({ level: "error", event: "lane_translation_unreplayable", request_id: run.requestId, from: t.client, to: t.upstream, replayed: replayed.ok, rewritten: own.ok }));
+    emitStructuredLog({ level: "error", event: "lane_translation_unreplayable", request_id: run.requestId, from: t.client, to: t.upstream, replayed: replayed.ok, rewritten: own.ok }, { stream: "error" });
     forwarded = { ok: false, error: new ApiError(500, "internal_error") };
   }
   run.laneRelays.laneForwarded.set(key, forwarded);

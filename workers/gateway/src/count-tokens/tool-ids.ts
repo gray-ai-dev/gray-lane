@@ -1,4 +1,5 @@
 /** The main gateway's tool-call ids for a count (`CountTokensRun`, count-tokens.ts): restoring them and the issuer's routes. */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import type { Json } from "@gray/json";
 import type { BodyLayout, CanonicalRequest } from "@gray/protocol";
@@ -8,6 +9,7 @@ import type { Route } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { RequestToolIds, toolIdIsolate } from "../tool-ids.ts";
 import type { CountRunCore } from "./state.ts";
+import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 
 export async function resolveToolIds(
   run: CountRunCore,
@@ -38,7 +40,7 @@ export async function resolveToolIds(
     clock: run.deps.clock,
     ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     budget: run.budget,
-    alert: (reason) => console.error(JSON.stringify({ level: "error", event: "tool_call_id_integrity", reason, workspace_id: workspace, request_id: requestId })),
+    alert: (reason) => emitStructuredLog({ level: "error", event: "tool_call_id_integrity", reason, workspace_id: workspace, request_id: requestId }, { stream: "error" }),
     hold: (bytes) => run.answerShare.holdIds(bytes, run.deps.cfg.answerHeldMaxBytes),
     room: () => run.answerShare.idsRoom(run.deps.cfg.answerHeldMaxBytes),
   });
@@ -70,7 +72,7 @@ export async function resolveToolIds(
   });
   if (refused !== null) return refused;
   if (!run.answerShare.holdIds(run.toolIds.heldBytes, run.deps.cfg.answerHeldMaxBytes)) {
-    return new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory");
+    return gatewayMemoryCapacityError();
   }
   run.toolIds.prepare({
     protocol: run.protocol,

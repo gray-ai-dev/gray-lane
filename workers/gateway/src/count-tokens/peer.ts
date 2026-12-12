@@ -9,8 +9,8 @@ import { type BodyLayout, COUNT_REPLY_LIMIT } from "@gray/protocol";
 import type { Preference } from "@gray/routing";
 import { egressBodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
-import { PEER_DEFAULT_MAX_BODY_BYTES, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, overStackBody } from "../lane/body-limits.ts";
-import { egressCapacity, egressRefused } from "../lane/hooks.ts";
+import { PEER_DEFAULT_MAX_BODY_BYTES, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, overStackBody, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
+import { egressRefused } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { newStackRid, stackPeerHeaders, stackRawQuery } from "../lane/stack.ts";
 import type { Route } from "../routes.ts";
@@ -126,7 +126,7 @@ export async function attemptPeer(run: CountRunCore, input: {
           stage: "routes",
           error:
             call.egressRefusal === "capacity"
-              ? egressCapacity()
+              ? gatewayMemoryCapacityError()
               : call.egressRefusal === "body_too_large"
                 ? egressBodyTooLarge(run.protocol, peerMax, Math.max(received.length, hop.bytes.length), VM_BODY_LIMIT_SOURCE)
                 : egressRefused(),

@@ -3,18 +3,19 @@
  * follow-up, a failed or uncommitted hop, a vendor's answer passed over or served, a relay change's refusal, and what
  * the client and the receipt are told of the stack's stream.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { PEER_FAILED_CODES, StackEventsChain } from "@gray/attest";
-import { ApiError, CLIENT_RETRY_AFTER_MAX_SECONDS, type Outcome as RetryOutcome, type Stop, bareOutcome, classify, classifyEvent, headerReader, retryAfterSeconds, shapeOf, upstreamUnavailable } from "@gray/errors";
+import { ApiError, CLIENT_RETRY_AFTER_MAX_SECONDS, type Outcome as RetryOutcome, type Stop, bareOutcome, classify, classifyEvent, headerReader, modelUnavailable, retryAfterSeconds, shapeOf, upstreamUnavailable } from "@gray/errors";
 import type { Json } from "@gray/json";
 import { type LaneProtocol, type LaneStackVendor, StackEventDigester, checkOfficialUpstream } from "@gray/lane";
-import { PEER_GATE_REFUSED, PEER_PLAN_CODES, RELAY_ERROR_STATUS_CODE, RELAY_PACING_DECLINED_CODE, STACK_FAULT_WHYS, canonicalRouteAttemptCode, classifyStackNotDialed } from "@gray/lane-wire";
+import { EGRESS_PEER_UNSENT_CODES, PEER_GATE_REFUSED, PEER_OVERLOADED_CODE, PEER_PLAN_CODES, RELAY_ERROR_STATUS_CODE, RELAY_PACING_DECLINED_CODE, STACK_FAULT_WHYS, canonicalRouteAttemptCode, classifyStackNotDialed } from "@gray/lane-wire";
 import type { BodyLayout } from "@gray/protocol";
 import { bodyTooLarge, egressBodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
 import { Dispatcher } from "../dispatcher.ts";
-import { PEER_DEFAULT_MAX_BODY_BYTES, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, overStackBody } from "../lane/body-limits.ts";
+import { PEER_CAPACITY_CODES, PEER_DEFAULT_MAX_BODY_BYTES, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, overStackBody, gatewayMemoryCapacityError, stackPeerCapacityError } from "../lane/body-limits.ts";
 import { type PeerHopBody, peerHopBody as composePeerHop } from "../lane/claude-code-user-id.ts";
-import { bodyHashOf, egressCapacity, egressRefused, laneSafeLog } from "../lane/hooks.ts";
+import { bodyHashOf, egressRefused, laneSafeLog } from "../lane/hooks.ts";
 import type { LanePeerCall, Peer } from "../lane/peer-model.ts";
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
@@ -44,7 +45,13 @@ const STACK_NOT_DIALED_CODES: ReadonlySet<string> = new Set<string>([
   ...PEER_PLAN_CODES,
   ...STACK_FAULT_WHYS,
   ...PEER_FAILED_CODES,
+  PEER_OVERLOADED_CODE,
+  // Egress's wire codes, `peer_session_full` among them (recorded in the receipt as `peer_session_refused`).
+  ...EGRESS_PEER_UNSENT_CODES,
 ]);
+
+/** A stack VM's `not_dialed` `egress_limit`: its egress refused the call at its budget before any vendor dial. */
+const STACK_EGRESS_LIMIT_CODE = "egress_limit" satisfies (typeof STACK_FAULT_WHYS)[number];
 
 /** Maps a `not_dialed` code through the closed wire allowlist, falling back to `"other"` so arbitrary partner text is never logged. */
 export function canonicalNotDialedCode(code: string): string {
@@ -77,8 +84,12 @@ export function stackPlan(run: StackPeerRun, route: Route, o?: Dispatch): StackP
   const peers = entryPeers(run)!;
   const lane = route.record.lane;
   if (run.laneRelays.laneReceived === null) return { ok: false, code: "body_not_held" };
-  const usable = lane === undefined || lane === null ? [] : peers.registry.usable(lane.relayId);
-  if (usable.length === 0) return { ok: false, code: "peer_unpinned" };
+  const pinned = lane === undefined || lane === null ? [] : peers.registry.usable(lane.relayId);
+  if (pinned.length === 0) return { ok: false, code: "peer_unpinned" };
+  // A stack VM whose egress budget already cut a dialed answer of this request gets none of its other routes.
+  const cut = run.stackPeer.stackCapacityCut?.peers;
+  const usable = cut === undefined ? pinned : pinned.filter((peer) => !cut.has(peer));
+  if (usable.length === 0) return { ok: false, code: "peer_capacity" };
   const peerMax = maxPeerBodyLimit(usable);
   const parsedBody = o?.parsed.value ?? run.zdr.laneZdrRequestBody;
   let expansion: ExpandZeroRetentionResult | null;
@@ -200,7 +211,19 @@ export function peerCall(run: StackPeerRun, plan: Extract<StackPlan, { ok: true 
     timers: run.deps.timers ?? platformTimers,
     signal: attempt.controller.signal,
   });
-  run.stackPeer.lanePeerExpansions.set(call, plan.expansion ?? null);
+  const expansion = plan.expansion;
+  run.stackPeer.lanePeerExpansions.set(
+    call,
+    expansion !== undefined && expansion !== null && expansion.changed
+      ? {
+          changed: expansion.changed,
+          previousResponseIdExpanded: expansion.previousResponseIdExpanded,
+          itemReferencesExpanded: expansion.itemReferencesExpanded,
+          includeEncryptedReasoningAdded: expansion.includeEncryptedReasoningAdded,
+          expandedBodySha256: expansion.expandedBodySha256,
+        }
+      : null,
+  );
   run.stackPeer.peerHopEvents.set(call, hop.events);
   return call;
 }
@@ -250,7 +273,15 @@ export async function sendPeer(run: StackPeerRun, attempt: Attempt, call: LanePe
       case "ended":
         return { kind: "peer", outcome: peerEndedOutcome(sent.end, sent.head, sent.body) };
       case "unsent":
-        return { kind: "peer", outcome: { kind: "not_dialed", code: sent.code, ...(call.egressRefusal === null ? {} : { egress: call.egressRefusal }) } };
+        return {
+          kind: "peer",
+          outcome: {
+            kind: "not_dialed",
+            code: sent.code,
+            ...(call.egressRefusal === null ? {} : { egress: call.egressRefusal }),
+            ...(sent.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: sent.retryAfterSeconds }),
+          },
+        };
       case "aborted":
         // The client left: the attempt counts nothing. Its recovery lease goes back only when the request never reached the
         // stack VM, or the follow-up says no vendor was dialed (review r17-gateway-5 minor 39).
@@ -284,6 +315,25 @@ export async function peerFollowUp(run: StackPeerRun, call: LanePeerCall, code: 
 }
 
 /**
+ * Explicit allowlist of relay-local 4xx statuses before any vendor call that refuse the request itself (`400`, `404`,
+ * `413`, `422`): the route is not asked again within the request, and when every route refused the request before any
+ * vendor call the client gets `422 request_refused_by_routes` (`x-should-retry: false`). A relay's `401`, `403` or
+ * `407` refuses Gray rather than the request: it skips that route for this request, stays retryable, and never makes
+ * the answer `request_refused_by_routes`.
+ */
+export const REQUEST_REFUSAL_RELAY_STATUSES: ReadonlySet<number> = new Set([400, 404, 413, 422]);
+
+/**
+ * A relay's own 4xx before any vendor call that may pass on a later try (408 Request Timeout, 425 Too Early, 429 Too
+ * Many Requests): N4 route activity as any relay-local 4xx, neither a refusal of the request (`refusedPreDial`) nor
+ * skipped for same-route repeat.
+ */
+export const TRANSIENT_RELAY_4XX: ReadonlySet<number> = new Set([408, 425, 429]);
+
+/** The status of the container's `relay_declined` form (`end.decline_status`), the decline that refuses the request itself. */
+const RELAY_DECLINED_STATUS = 503;
+
+/**
  * An entry's peer attempt that ended without an answer the request path relays (section 4.7): not dialed is closed
  * as a connection that never reached an upstream, and the next route may go (with none left, the client gets a
  * connection's `upstream_unavailable`; the attempt's record keeps the stack VM's code); the vendor's error that is the
@@ -292,6 +342,8 @@ export async function peerFollowUp(run: StackPeerRun, call: LanePeerCall, code: 
  * too but is never the client's answer (`relayAccountRefused`: Gray's error), a 400 of a body the relay's software
  * changed lets one other operator's route go (`relayChangeRefused`), and any other (a refusal of the request) ends the
  * request with it (`passthrough`); an answer the stack VM's trust gate refused is `upstream_trust_policy_rejected`;
+ * an answer egress's budget ended before anything was released (`egress_limit`) is the relay's stack overloaded: the
+ * next route goes, and with none left the client gets 503 `gateway_capacity` (`stack_capacity`) with Retry-After;
  * anything else is `lane_relay_failed`; either way no other route, nothing charged.
  */
 export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, model: string, outcome: PeerOutcome): { readonly kind: "continue" } | Stopped {
@@ -318,7 +370,7 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
       // `peer-client.ts` maps egress refusals to `outcome.code = "peer_invalid"` for receipt compatibility while
       // setting `outcome.egress = "capacity" | "refused"`; emit an explicit entry/egress closed code (`egress_limit`
       // or `egress_internal`), NEVER `"peer_invalid"`, so model checks withdraw it as `entry_egress_refusal`.
-      const error = outcome.egress === "capacity" ? egressCapacity() : egressRefused();
+      const error = outcome.egress === "capacity" ? gatewayMemoryCapacityError() : egressRefused();
       const egressAttemptCode = outcome.egress === "capacity" ? "egress_limit" : "egress_internal";
       endAttempt(run, attempt, unsentOutcome(attempt.permit), false, error.code, {
         rejected: true,
@@ -364,9 +416,12 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
     const retryAfterMs =
       pacingRetryAfterMs !== undefined && Number.isFinite(pacingRetryAfterMs) && pacingRetryAfterMs >= 0
         ? Math.round(pacingRetryAfterMs)
-        : null;
-    console.warn(
-      JSON.stringify(
+        : outcome.code === PEER_OVERLOADED_CODE && outcome.retryAfterSeconds !== undefined && Number.isFinite(outcome.retryAfterSeconds) && outcome.retryAfterSeconds >= 1
+          ? Math.round(Math.min(Math.ceil(outcome.retryAfterSeconds), CLIENT_RETRY_AFTER_MAX_SECONDS) * 1000)
+          : outcome.code === STACK_EGRESS_LIMIT_CODE || PEER_CAPACITY_CODES.has(outcome.code)
+            ? Number(stackPeerCapacityError().retryAfter ?? 0n) * 1000
+            : null;
+    emitStructuredLog(
         laneSafeLog({
           level: "warn",
           event: "lane_stack_not_dialed",
@@ -376,31 +431,53 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
           code: canonicalNotDialedCode(outcome.code),
           retry_after_ms: retryAfterMs,
           retry_after_present: retryAfterMs !== null,
-        }),
-      ),
-    );
+        }), { stream: "warn" });
     if (cls === "entry_egress_refusal") {
       // Entry/egress/client/policy refusal: excluded from route availability failures (`unsent = true` releases
       // `not_counted` + `providerFailure: false`), continue to next route.
       // N4: for relay-local 4xx on `relay_error_status`, keep the attempt in `routeAttempts` (`keepActivity = true`)
       // with its closed-list `code: "relay_error_status"` and `relayStatus` (`400..499`) so `gray-jobs` can detect
       // the SAME 4xx from >= 2 customer workspaces with zero successes, while keeping single/differing 4xxs out of
-      // `f`, breaker, and ranking.
+      // `f`, breaker, and ranking. Only the explicit allowlist `REQUEST_REFUSAL_RELAY_STATUSES` ({400, 404, 413, 422})
+      // counts as refusing the request (`refusedPreDial` -> `422 request_refused_by_routes` when every route refused).
+      // Any other non-transient 4xx (including 401, 403, 407, which refuse Gray rather than the request) skips that
+      // route for this request (`skipSameRoute`) while staying retryable (`502 upstream_unavailable`). Transient 4xx
+      // (`TRANSIENT_RELAY_4XX`: 408, 425, 429) stay retryable and may repeat as a connect failure.
       const relayLocal4xx =
         outcome.code === RELAY_ERROR_STATUS_CODE &&
         typeof outcome.relayStatus === "number" &&
         Number.isInteger(outcome.relayStatus) &&
         outcome.relayStatus >= 400 &&
         outcome.relayStatus <= 499;
+      // The stack VM's egress refused the call at its budget before any vendor dial (`backend.ts`
+      // `refusedAtBudgetUndialed`): capacity, so the next route goes, and when none is left the client gets
+      // 503 `gateway_capacity` (`stack_capacity`) with Retry-After, never a bare 502.
+      const error = outcome.code === STACK_EGRESS_LIMIT_CODE ? stackPeerCapacityError() : upstreamUnavailable();
+      const refusedPreDial = relayLocal4xx && REQUEST_REFUSAL_RELAY_STATUSES.has(outcome.relayStatus!);
+      const skipSameRoute = relayLocal4xx && !TRANSIENT_RELAY_4XX.has(outcome.relayStatus!);
       abandonLease(run, attempt.route);
-      failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, true, false, undefined, true, attemptCode, relayLocal4xx, outcome.relayStatus);
+      failAttempt(run, d, attempt, bareOutcome("connect", elapsed), error, outcome.code, false, false, undefined, true, false, undefined, true, attemptCode, relayLocal4xx, outcome.relayStatus, refusedPreDial, skipSameRoute);
       return { kind: "continue" };
     }
     if (cls === "peer_hop_infra") {
       // Our-side entry->VM hop / pin / session / audience failure: excluded from route availability failures (`f`,
       // breaker, ranking, `provider_failure`), while keeping route activity and closed-list `route_attempts.code`.
+      // peerlink refusing the stream at its cap (`PEER_CAPACITY_CODES`) is the stack's capacity: with
+      // no route left the client gets 503 `gateway_capacity` (`stack_capacity`) with Retry-After, never a bare 502.
+      const capacity = PEER_CAPACITY_CODES.has(outcome.code);
+      const error = capacity ? stackPeerCapacityError() : upstreamUnavailable();
+      const cut = capacity ? (run.stackPeer.stackCapacityCut ??= { peers: new Set(), failovers: 0 }) : null;
+      if (cut !== null) {
+        // Never the same stack VM again in this request (d053e2dd, 2026-12-10): the VMs that refused at capacity join
+        // the cut set `stackPlan` leaves out, and the route is not repeated (`skipSameRoute`).
+        for (const peer of attempt.peer?.capacityRefused ?? []) cut.peers.add(peer);
+        if (attempt.peer !== undefined) cut.peers.add(attempt.peer.peer);
+      }
       abandonLease(run, attempt.route);
-      failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, true, false, undefined, true, attemptCode, true, outcome.relayStatus);
+      failAttempt(run, d, attempt, bareOutcome("connect", elapsed), error, outcome.code, false, false, undefined, true, false, undefined, true, attemptCode, true, outcome.relayStatus, false, capacity);
+      // Hop refusals alone are bounded by the plan's attempts, not here. Once the request had a dialed egress cut, that
+      // cut's one failover is spent: a capacity refusal then ends it with this 503 at once (d053e2dd, 21:11:22Z).
+      if (cut !== null && cut.failovers >= 1) return { kind: "stopped", stop: null, error };
       return { kind: "continue" };
     }
     if (cls === "relay_declined") {
@@ -410,16 +487,28 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
       // permit as `not_counted: relay_pacing_declined` (when egress proved pacing/rate-limit saturation) or `relay_declined`.
       // Neither `relay_declined` nor `relay_pacing_declined` ever takes a route down, rests it, or suppresses it;
       // egress-proven pacing declines still emit `code: "relay_pacing_declined"` for pacing saturation telemetry and
-      // 429 `upstream_rate_limited` exhausted-route replies.
+      // 429 `upstream_rate_limited` exhausted-route replies. A decline in the 503 `relay_declined` form without that wait
+      // (`end.decline_status` 503) is the relay's capacity: when every route that could take the request declined it so
+      // (or was held), the client gets 503 `upstream_model_unavailable` with Retry-After, retryable
+      // (`Dispatcher.unavailableAtEveryRoute`); beside a relay's own request-refusal 4xx on every other route it ends as
+      // 422 `request_refused_by_routes` (`Dispatcher.refusedByEveryRoute`). The 429 `stack_account_cooling` form is accounts cooling, which
+      // pass, and a decline whose form the stack VM did not send may be that one: both stay retryable.
       abandonLease(run, attempt.route);
       const declineCode = outcome.declineRetryAfterMs !== undefined ? RELAY_PACING_DECLINED_CODE : attemptCode;
-      failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, true, outcome.declineRetryAfterMs, true, declineCode, false, outcome.relayStatus);
+      // Egress holds every account of the route for the model (`end.decline_held`): the model is out until a test of it
+      // passes, which is no refusal of the request. When every route that could take it was held so, the client gets 503
+      // `upstream_model_unavailable` with Retry-After, retryable (`Dispatcher.heldByEveryRoute`).
+      const heldDecline = outcome.declineHeld === true && outcome.declineRetryAfterMs === undefined;
+      const refusedPreDial = !heldDecline && outcome.declineRetryAfterMs === undefined && outcome.declineStatus === RELAY_DECLINED_STATUS;
+      failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, true, outcome.declineRetryAfterMs, true, declineCode, false, outcome.relayStatus, refusedPreDial, false, heldDecline ? modelUnavailable(model) : undefined, refusedPreDial ? modelUnavailable(model) : undefined);
       return { kind: "continue" };
     }
     // Route availability failure (relay-side `not_dialed` answer, route misconfiguration, or unknown code fail-closed):
     // counts in availability/ranking/`route_performance_hours.f` only — never `provider_failure` (blaming the upstream
-    // vendor) and never billing.
-    failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, false, undefined, true, attemptCode, false, outcome.relayStatus);
+    // vendor) and never billing. A stack VM's `503 peer_overloaded` capacity refusal preserves `503 gateway_capacity`
+    // with `Retry-After` if no other candidate route serves the request; failover to healthy candidates still runs.
+    const error = outcome.code === PEER_OVERLOADED_CODE ? stackPeerCapacityError(outcome.retryAfterSeconds) : upstreamUnavailable();
+    failAttempt(run, d, attempt, bareOutcome("connect", elapsed), error, outcome.code, false, false, undefined, false, false, undefined, true, attemptCode, false, outcome.relayStatus);
     return { kind: "continue" };
   }
   if (outcome.kind === "vendor_error") {
@@ -468,8 +557,25 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
     return { kind: "stopped", stop: null, error };
   }
   const code = verdict.kind === "lane" ? verdict.code : LANE_RELAY_FAILED;
-  const error = laneFaultError(code, fault?.why ?? stackFaultWhy(outcome.code));
   const faultCode = canonicalRouteAttemptCode(fault?.why ?? outcome.code);
+  if ((fault?.why ?? outcome.code) === STACK_EGRESS_LIMIT_CODE) {
+    // Egress's budget ended a dialed attempt before anything of it was released: the relay's stack is overloaded, the
+    // supplier's error (d053e2dd's ruling 2026-12-10 on S25, which lets a supplier's error after a dial go to the next
+    // route). Classed as a vendor's 503 overload (`server_error`): the dispatcher's rules for that class pick the next
+    // route, and with none left the client gets this attempt's 503 `gateway_capacity` (`stack_capacity`) with
+    // Retry-After. Not `throttled`: when every failure is that class the client is told 429 or 502
+    // (`Dispatcher.lastError`), never the stack's 503. Nothing was released, so nothing is charged.
+    // Never the same stack VM again in this request (`skipSameRoute`, and `stackPlan` leaves its other routes out);
+    // one failover to another VM; a second cut ends the request with this 503 (d053e2dd, 2026-12-10).
+    const error = stackPeerCapacityError();
+    const cut = (run.stackPeer.stackCapacityCut ??= { peers: new Set(), failovers: 0 });
+    if (attempt.peer !== undefined) cut.peers.add(attempt.peer.peer);
+    failAttempt(run, d, attempt, { ...bareOutcome("server_error", elapsed), status: 503 }, error, code, false, false, undefined, false, false, undefined, false, faultCode, false, undefined, false, true);
+    if (cut.failovers >= 1) return { kind: "stopped", stop: null, error };
+    cut.failovers += 1;
+    return { kind: "continue" };
+  }
+  const error = laneFaultError(code, fault?.why ?? stackFaultWhy(outcome.code));
   if (outcome.followUpHung === true && fault === null) {
     // Follow-up hung without an answer (`answer === null`) and no VM fault was recorded: still answer 502 with no retry
     // (I3, a vendor may have been dialed), but exclude this ambiguous hop failure from route availability (`f`, breaker,
@@ -508,6 +614,8 @@ export async function peerUncommitted(run: StackPeerRun, d: Dispatcher, attempt:
       code: end.code ?? "peer_invalid",
       ...(end.decline_retry_after_ms === undefined ? {} : { declineRetryAfterMs: Number(end.decline_retry_after_ms) }),
       ...(end.relay_status === undefined ? {} : { relayStatus: Number(end.relay_status) }),
+      ...(end.decline_status === undefined ? {} : { declineStatus: Number(end.decline_status) }),
+      ...(end.decline_held === true ? { declineHeld: true as const } : {}),
     });
   }
   // The stack VM ended an answer it had begun to release for a fault of the relay's (its error frame before the entry's
@@ -634,7 +742,7 @@ export function relayChangeRefused(run: StackPeerRun, d: Dispatcher, attempt: At
   d.otherOperatorsOnly = true;
   run.stackPeer.relayChangeHeld = { attempt, error, passthrough, serve };
   run.stackPeer.stackAnsweredAccount = accountId;
-  console.log(JSON.stringify({ level: "info", event: "relay_change_refused", request_id: run.requestId, endpoint: attempt.route.record.endpointId, attempt: attempt.index }));
+  emitStructuredLog({ level: "info", event: "relay_change_refused", request_id: run.requestId, endpoint: attempt.route.record.endpointId, attempt: attempt.index }, { stream: "log" });
   return true;
 }
 

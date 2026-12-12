@@ -28,6 +28,13 @@ import { asBigint } from "./ints.ts";
  * only well-formed values, integers as `bigint` (ints.ts). It never throws: a lost detail field must
  * never lose the release itself (that would leave a hold open for an hour). The bridge then
  * validates the document strictly, so a caller that skipped the projection is caught.
+ *
+ * Outbound correlation header (`BRIDGE_REQUEST_ID_HEADER`, `signing.ts`):
+ * - `x-request-id` (kind `id`): a lane->bridge correlation header minted solely by the lane via
+ *   `@gray/ledger-keys` `newRequestId` (compact lowercase RFC 9562 UUIDv7, `BRIDGE_REQUEST_ID_PATTERN`),
+ *   never copied from client-supplied request headers so zero untrusted customer bytes cross the CVM
+ *   boundary. It is unsigned (not in `LANE_BRIDGE_SIGNED_EXTRA_HEADERS`): a correlation label for
+ *   logs and response echoes, not signed evidence.
  */
 
 /** A string that is one fixed code: lower-case, no space, at most 64 characters. Never free text. */

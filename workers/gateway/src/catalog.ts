@@ -1,11 +1,11 @@
 import { thinkingSent } from "@gray/control/opencode-thinking";
 import { rustTrim } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
-import type { CustomerRate } from "@gray/holds";
+import { type CustomerRate, defaultMaxOutput } from "@gray/holds";
 import { billingUnit, endpointPath, geminiModelValue as geminiModel, isGeneration, modality, PROTOCOLS, type Protocol } from "@gray/protocol";
 import { pricedQuoteOf } from "./money.ts";
 import { jaroWinkler } from "./similarity.ts";
-import { type GatewaySnapshot, takesTraffic } from "./snapshot.ts";
+import { type GatewaySnapshot, type ModelInfo, takesTraffic } from "./snapshot.ts";
 import type { TranslationRules } from "./translate.ts";
 
 /**
@@ -40,6 +40,8 @@ export interface Listed {
   readonly rates: CustomerRate[];
   /** The largest output allowance one of its routes declared (`inference::output_overhead`). */
   outputOverhead: number;
+  /** The smallest output cap one of its routes declared (`RouteRecord.maxOutputTokens`); unset when none did. */
+  routeOutputCap?: number;
   /** What the routes' probe reports proved (`catalog::capability_words`). */
   readonly capabilities: Set<string>;
   /** A route proved streaming. */
@@ -83,6 +85,17 @@ export function agentTier(streaming: boolean, tools: boolean, reasoning: boolean
   return reasoning ? 3 : 2;
 }
 
+/**
+ * The output cap a listing publishes for a model (`top_provider.max_completion_tokens`, the setups' `limit.output`): the
+ * one a request that states no limit is sent with (@gray/holds `defaultMaxOutput`), from the model's maximum (`info`,
+ * else its facts') and its routes' smallest declared cap (`routeOutputCap`). Null when nothing states one.
+ */
+export function publishedMaxOutput(facts: Facts, info: ModelInfo | undefined, routeOutputCap: number | undefined): number | null {
+  const big = (n: number | null | undefined) => (typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? BigInt(n) : undefined);
+  const cap = defaultMaxOutput({ maxOutput: big(info?.maxOutput) ?? big(facts.max_output_tokens), routeOutputCap: big(routeOutputCap) });
+  return cap === undefined ? null : Number(cap);
+}
+
 /** A `BTreeSet<Protocol>`'s order: the enum's (@gray/protocol `PROTOCOLS`). */
 export function sortProtocols(protocols: Iterable<Protocol>): Protocol[] {
   return [...new Set(protocols)].sort((a, b) => PROTOCOLS.indexOf(a) - PROTOCOLS.indexOf(b));
@@ -124,6 +137,7 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
     entry.protocols.add(r.protocol);
     entry.rates.push(priced.rate);
     entry.outputOverhead = Math.max(entry.outputOverhead, r.outputOverheadTokens ?? 0);
+    if (r.maxOutputTokens !== undefined && (entry.routeOutputCap === undefined || r.maxOutputTokens < entry.routeOutputCap)) entry.routeOutputCap = r.maxOutputTokens;
     for (const word of r.proved ?? []) entry.capabilities.add(word);
     // As the rebuild found them (@gray/snapshot `routeRecovering`), until the next one: the server's catalog judges
     // them at each refresh, not at each read (catalog.rs `projection`, run by inference.rs `refresh_catalog`).

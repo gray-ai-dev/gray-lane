@@ -1,4 +1,5 @@
 import type { GatewayConfig } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { parseStrict, type Json } from "@gray/json";
 import { encodePeerAttemptsAnswer, encodePeerDebugAnswer, encodePeerDebugRefusal, PEER_DEBUG_PREFIX, PEER_DEBUG_REFUSAL_STATUS, PEER_HEADER, peerReadsOf, peerRequestIdOf, type PeerDebugRefusalCode } from "@gray/lane-wire";
 import { readBody } from "../body.ts";
@@ -21,7 +22,7 @@ import { BackgroundClient } from "./remote/background.ts";
 import type { LaneProcessState } from "./state.ts";
 import { aciJson } from "./receipts.ts";
 import { stackDebugOf } from "./stack-debug.ts";
-import type { CapturedCall } from "./stack-debug-record.ts";
+import type { CapturedCallInput } from "./stack-debug-record.ts";
 
 /**
  * The peer routes of a stack VM in backend mode (docs/confidential-lane-stack-routing.md sections 4.3, 4.5, 4.6), on
@@ -66,7 +67,7 @@ export function backendOf(state: LaneProcessState, env: LaneEnv & Readonly<Recor
   if (known !== undefined) return known;
   const keys = peerListKeys(env);
   if (typeof keys === "string") {
-    if (!keysProblemLogged) console.error(`lane backend mode refused: ${keys}`);
+    if (!keysProblemLogged) emitStructuredLog({ level: "error", event: "lane_backend_mode_refused", message: `lane backend mode refused: ${keys}` }, { stream: "error" });
     keysProblemLogged = true;
     return null;
   }
@@ -142,11 +143,15 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   const cap = laneRawBodyCap(protocol, state.timing.bodyMaxBytes);
   const parseMax = Math.min(cfg.bodyParseMaxBytes, cap);
   const share = isolate.load.answers.share();
-  const jsonReserve = laneJsonBodyReservation(share, laneJsonPoolBounds(true, state.timing.jsonBodyHeldMaxBytes), checked.envelope.entry);
+  // Per-workspace fairness stays at the entry; the stack VM is guarded by its total JSON pool
+  // (`STACK_JSON_HELD_MAX_BYTES`) and large-body concurrency cap only.
+  const jsonReserve = laneJsonBodyReservation(share, laneJsonPoolBounds(true, state.timing.jsonBodyHeldMaxBytes));
   const largeBody = largeBodyGate(share, state.timing.largeBodyMaxConcurrent ?? STACK_LARGE_BODY_MAX_CONCURRENT);
+  // Attested Entry CVM caller (`peer.check` passed above): pre-allocate the declared Content-Length once
+  // after `reserve` admits it, avoiding doubling reallocations and copies on 4–32 MiB peer hops.
   const read = await readBody(
     request,
-    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, reserve: jsonReserve.reserve, largeBody },
+    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, reserve: jsonReserve.reserve, largeBody, whole: true },
     undefined,
   );
   if (!read.ok) {
@@ -225,7 +230,7 @@ async function hello(request: Request, cfg: GatewayConfig, state: LaneProcessSta
 }
 
 /** The debug store's capture of a backend call (docs/design/relay-debug-sharing.md §2), when this VM can share one. */
-function debugCapture(state: LaneProcessState, env: LaneEnv, cfg: GatewayConfig): { readonly debug?: (call: CapturedCall) => void } {
+function debugCapture(state: LaneProcessState, env: LaneEnv, cfg: GatewayConfig): { readonly debug?: (call: CapturedCallInput) => void } {
   const store = stackDebugOf(state, env as LaneEnv & Readonly<Record<string, unknown>>, cfg);
   return store === null || store.relayKey === null ? {} : { debug: (call) => store.capture(call) };
 }

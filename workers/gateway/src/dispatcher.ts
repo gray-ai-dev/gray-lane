@@ -16,6 +16,7 @@ import {
   accountRefused,
   allThrottledOrPacing,
   bareOutcome,
+  catalog,
   classCost,
   classDisposition,
   classFailure,
@@ -27,6 +28,7 @@ import {
   possibleWork,
   quotaRateLimited,
   rateLimited,
+  requestRefusedByRoutes,
   retryAfterSeconds,
   sameOperator,
   stopOfSkip,
@@ -39,6 +41,8 @@ import { requestLimit, requestLimitSource } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
 import { bodyTooLarge } from "./body.ts";
 import type { ShardChoice } from "./endpoints.ts";
+import { stackPeerCapacityError } from "./lane/body-limits.ts";
+import type { DispatchSkipLabel } from "./lane/dispatch-reasons.ts";
 import type { Route } from "./routes.ts";
 import type { Selection } from "./sinks.ts";
 
@@ -118,6 +122,11 @@ export interface DispatchPlan {
    * cross-operator failover and stopping model fallback chains).
    */
   readonly lockOperatorOnDial?: boolean;
+  /**
+   * The request continues a response and is pinned to the endpoint that issued it (`run.admitting.pinned`): no other
+   * route may serve it, so a bare decline there is answered as capacity (`Dispatcher.declinedWhilePinned`).
+   */
+  readonly continuationPinned?: boolean;
 }
 
 /**
@@ -307,22 +316,29 @@ export function noAttemptError(stop: Stop, heldOffBy: AccountBlock | null, model
 }
 
 /**
- * `error`, the 503 of a request no route could take, with a `Retry-After` when an endpoint shard did not give its
- * permit because it had not heard from its root (`Dispatcher.shardsUnanswered`): such a shard answers `busy` for a report
- * interval and then asks its root again (ENDPOINT_ROOT_CALL_TIMEOUT_MS doc), so the request may be served after
- * ENDPOINT_REPORT_MS. Gray's own objects stalled, not the providers: the request is still refused, as provider capacity
- * is never passed over, and the code and its retryable wording stay `provider_capacity_or_quote_unavailable`'s. The
- * server's permits are in-process and never leave a request unanswered, so it sends no `Retry-After` here
- * (conformance/README.md, declared differences; staging 2026-10-29 13:50:14Z, shard-verify run A: both routes' shards
- * stalled for 25 s and the request got this 503 after its one cold repeat).
+ * Short retry delay when every candidate route is exhausted by permit saturation (`noRouteRetryAfter`):
+ * Gray's own offer concurrency cap was reached rather than an upstream rate limit, so a brief delay lets
+ * callers back off without hammering saturated routes (`docs/api-errors.md`).
+ */
+export const PERMIT_SATURATION_RETRY_AFTER_S = 2n;
+
+/**
+ * `error`, the 503 of a request no route could take, with a `Retry-After` when:
+ * 1. an endpoint shard did not give its permit because it had not heard from its root (`Dispatcher.shardsUnanswered`):
+ *    such a shard answers `busy` for a report interval and then asks its root again, so the request may be served after
+ *    `ENDPOINT_REPORT_MS`;
+ * 2. a shard answered `busy` while its route's root storage was restarting (`rebuildingMs`, docs/request-path-availability.md M12);
+ * 3. at least one candidate route was passed over for permit saturation (`Dispatcher.permitSaturated`): Gray's own
+ *    offer concurrency cap was hit, so a short `PERMIT_SATURATION_RETRY_AFTER_S` (2 s) lets callers back off cleanly.
+ *
+ * Non-capacity refusals (inactive routes, quotes above the admitted bound, lane policy/account/stack skips, or an empty
+ * plan) keep no `Retry-After`.
  */
 export function noRouteRetryAfter(error: ApiError, d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null): ApiError {
   if (d.shardsUnanswered()) return error.withRetryAfter(retryAfterSeconds(cfg.endpointReportMs));
-  // A shard answered `busy` because its route's root, whose storage started over, grants only what its known shards held
-  // for a while (docs/request-path-availability.md M12; @gray/endpoint RootView `rebuildingUntil`): its 503 says when to
-  // ask again (`rebuildingMs`, the soonest: a report interval at most). Gray's own state, not the providers: Workers
-  // alone, as above.
-  return rebuildingMs === null ? error : error.withRetryAfter(retryAfterSeconds(rebuildingMs));
+  if (rebuildingMs !== null) return error.withRetryAfter(retryAfterSeconds(rebuildingMs));
+  if (d.permitSaturated()) return error.withRetryAfter(PERMIT_SATURATION_RETRY_AFTER_S);
+  return error;
 }
 
 /**
@@ -400,6 +416,12 @@ interface Sent {
   unvouched: boolean;
   /** It declined the request before any vendor call (`relay_declined`): not asked it again (tier C). */
   declined: boolean;
+  /**
+   * Its relay refused this request or refused Gray before any vendor call without a transient condition:
+   * not asked again within this request (tier C). Distinct from `Tried.preDialRefusals`: a relay 401, 403 or
+   * 407 skips its route here without making the client's error `422 request_refused_by_routes`.
+   */
+  skipSameRoute: boolean;
 }
 
 /** What the attempts at one operator have been. */
@@ -410,11 +432,20 @@ interface OperatorTries {
   waits: number;
 }
 
+/**
+ * `Retry-After` seconds on the answer for a model no route could serve before any vendor call: held at every route
+ * (`Dispatcher.heldByEveryRoute`) or declined by every route (`Dispatcher.unavailableAtEveryRoute`). The floor the
+ * answer names until the stack VM carries the next scheduled test of a held model (d053e2dd, 2026-12-12).
+ */
+export const MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS = 60;
+
 /** What a request's attempts have been so far (`Tried`). */
 export class Tried {
   readonly sent: Sent[] = [];
   /** Routes passed over without an attempt: not asked again within the request. */
   readonly passed = new Set<string>();
+  /** Routes passed over for permit saturation (`label === "capacity"`) since the last failure. */
+  readonly capacityPassed = new Set<string>();
   /** Why the routes passed over since the last failure were not sent the request (`Tried::skipped`). */
   lastSkip: string | null = null;
   /** The account pool of the route `lastSkip` names, if it has one (F2 D124', read only by the lane's terminal rule). */
@@ -445,6 +476,30 @@ export class Tried {
   /** The class of every failure so far and its exhausted-route verdict entry. */
   readonly classes: Class[] = [];
   readonly failures: ExhaustedAttemptFailure[] = [];
+  /**
+   * For each failure in `failures`, whether it was a relay's refusal of the request itself before any vendor call
+   * that names no wait (`refusedPreDial`): the 503 `relay_declined` form without egress's pacing wait, or a
+   * relay-local request-refusal 4xx (`relay_error_status` in `{400, 404, 413, 422}`). A 429 `stack_account_cooling`
+   * decline, a relay auth/config refusal (`401`, `403`, `407`), and transient 4xx (`408`, `425`, `429`) are not.
+   */
+  readonly preDialRefusals: boolean[] = [];
+  /**
+   * For each failure in `failures`, the answer for the model held when it was a confidential lane relay's decline
+   * while egress held every account of the route for the model (`end.decline_held`), or null. A held route is no
+   * refusal of the request: a hold ends when a test of the model passes or its credential is replaced.
+   */
+  readonly heldAnswers: (ApiError | null)[] = [];
+  /**
+   * For each failure in `failures`, whether it was a relay's bare decline before any vendor call: the 503
+   * `relay_declined` form without egress's pacing wait (`refusedPreDial` with `declined`). A relay-local request-refusal
+   * 4xx is a pre-dial refusal and not a decline.
+   */
+  readonly preDialDeclines: boolean[] = [];
+  /**
+   * For each failure in `failures`, the answer for the model unavailable when the route could not serve it before any
+   * vendor call: held (`heldAnswers`) or a bare decline (`preDialDeclines`), else null.
+   */
+  readonly unavailableAnswers: (ApiError | null)[] = [];
 
   /** Minimum stated `retryAfterMs` across throttled and pacing-declined attempts so far. */
   get leastRetryAfterMs(): number | undefined {
@@ -658,7 +713,7 @@ export function countedOutcome(cls: Class, code: string, answered: boolean): End
  * (or that refuses a repeat for its breaker), is `circuit`, a withdrawn or unconfigured one names no route, and the retry refusals name
  * themselves. A shard that did not answer in time is treated as a full route: nothing was sent.
  */
-export function skipLabel(reason: RefusalReason | RetryRefusal | "unanswered" | "price_above_bound" | "time_left"): string {
+export function skipLabel(reason: RefusalReason | RetryRefusal | "unanswered" | "price_above_bound" | "time_left"): DispatchSkipLabel {
   switch (reason) {
     case "busy":
     case "unanswered":
@@ -1358,9 +1413,10 @@ export class Dispatcher {
       for (const own of failed) {
         if (own.sent.unvouched) continue;
         vouched = true;
-        // A route that declined the request (rule 1 of the relay integration standard) is not asked it again: with
-        // nothing else left, the request stops at once (`no_route`) and its client is told the decline's error.
-        if (own.sent.declined) continue;
+        // A route that declined the request (rule 1 of the relay integration standard) or returned a non-transient
+        // pre-dial refusal (including relay 401/403/407 or request-refusal 4xx) is not asked it again within this
+        // request: with nothing else left, the request stops at once (`no_route`).
+        if (own.sent.declined || own.sent.skipSameRoute) continue;
         const id = own.sent.route.record.endpointId;
         if (tried.passed.has(id) && plan.accountPool(own.sent.route) !== null) continue;
         passedOnly = false;
@@ -1411,6 +1467,7 @@ export class Dispatcher {
    */
   pass(route: Route, label: string, facts: PassFacts = { borrowing: false, shard: null }): void {
     this.tried.passed.add(route.record.endpointId);
+    if (label === "capacity") this.tried.capacityPassed.add(route.record.endpointId);
     const pool = this.plan.accountPool(route);
     // D30's label family: the pool's scheduler had no account to give (D111(d) appends the cause).
     if (pool !== null && label.startsWith("lane_account_unavailable")) this.dryPools.add(pool);
@@ -1449,6 +1506,15 @@ export class Dispatcher {
     return this.tried.attempts === 0 && this.tried.coldPasses.some((c) => c.shard !== null);
   }
 
+  /**
+   * Whether at least one candidate route was passed over for permit saturation (`label === "capacity"`) before any
+   * attempt was sent (`noRouteRetryAfter`). Non-capacity skips (`route_inactive`, `price_above_bound`,
+   * `relay_decline_rest`, lane policy/account/stack skips) leave this false.
+   */
+  permitSaturated(): boolean {
+    return this.tried.attempts === 0 && this.tried.capacityPassed.size > 0;
+  }
+
   coldPass(): ColdPass | null {
     const tried = this.tried;
     if (this.hasNonDeclinedAttempt() || tried.attempts >= this.plan.retry.maxAttempts) return null;
@@ -1470,6 +1536,7 @@ export class Dispatcher {
    */
   repeatPass(cold: ColdPass): void {
     this.tried.passed.delete(cold.route.record.endpointId);
+    this.tried.capacityPassed.delete(cold.route.record.endpointId);
     const at = this.tried.coldPasses.indexOf(cold);
     if (at !== -1) this.tried.coldPasses.splice(at, 1);
     const pool = this.plan.accountPool(cold.route);
@@ -1525,7 +1592,7 @@ export class Dispatcher {
     const operator = route.record.operator;
     const at = tried.sent.findIndex((s) => s.route.record.endpointId === route.record.endpointId);
     if (at !== -1) tried.sent.splice(at, 1);
-    tried.sent.push({ route, operator, outcome: null, unvouched: false, declined: false });
+    tried.sent.push({ route, operator, outcome: null, unvouched: false, declined: false, skipSameRoute: false });
     tried.attempts += 1;
     const tries = tried.tries(operator);
     if (next === "same_operator" || next === "same_route") tries.repeats += 1;
@@ -1567,6 +1634,33 @@ export class Dispatcher {
        * with the minimum `Retry-After` when every failed attempt was vendor-throttled or pacing-declined.
        */
       readonly pacingRetryAfterMs?: number;
+      /**
+       * A confidential lane relay refused this request itself before any vendor call, naming no wait: its decline in the
+       * 503 `relay_declined` form without a pacing wait, or its own request-refusal 4xx (`400`, `404`, `413`, `422` on
+       * `relay_error_status`, released `unsent`). The route is not asked it again within the request (tier C), and when
+       * every route refused it so the client gets `422 request_refused_by_routes` (`refusedByEveryRoute`). The caller
+       * decides: a decline whose form is unknown, the 429 `stack_account_cooling` form, relay auth/config refusals
+       * (`401`, `403`, `407`), and transient 4xx (`408`, `425`, `429`) are not.
+       */
+      readonly refusedPreDial?: boolean;
+      /**
+       * Do not repeat this route within the current request (tier C) without counting it as a request refusal: used
+       * for non-transient pre-dial relay errors that refuse Gray rather than the request (such as relay `401`, `403`,
+       * `407`), so the route is skipped for this request while the answer stays retryable (`502 upstream_unavailable`).
+       */
+      readonly skipSameRoute?: boolean;
+      /**
+       * A confidential lane relay declined while egress held every account of the route for the model
+       * (`end.decline_held`): what the client is told for the model held (503 `upstream_model_unavailable`) when every
+       * route that could take the request was held so (`heldByEveryRoute`). Not a refusal of the request.
+       */
+      readonly heldAnswer?: ApiError;
+      /**
+       * What the client is told for the model unavailable (503 `upstream_model_unavailable`) when this attempt is a bare
+       * pre-dial decline (`refusedPreDial` with `declined`, no pacing wait) and every route that could take the request
+       * declined or was held so (`unavailableAtEveryRoute`). The dispatcher takes it only for such a decline.
+       */
+      readonly declineAnswer?: ApiError;
     },
   ): AttemptEnd {
     const cls = outcome.class;
@@ -1604,10 +1698,16 @@ export class Dispatcher {
           ? { kind: "pacing_declined", retryAfterMs: o.pacingRetryAfterMs! }
           : { kind: "other" };
     tried.failures.push(attemptFailure);
+    tried.preDialRefusals.push(o.refusedPreDial === true && !pacing && cls !== "throttled");
+    tried.heldAnswers.push(o.heldAnswer !== undefined && !pacing && cls !== "throttled" ? o.heldAnswer : null);
+    const preDialDecline = o.refusedPreDial === true && o.declined === true && !pacing && cls !== "throttled";
+    tried.preDialDeclines.push(preDialDecline);
+    tried.unavailableAnswers.push(tried.heldAnswers.at(-1) ?? (preDialDecline ? (o.declineAnswer ?? null) : null));
     if (o.unsent !== true) tried.possibleWork ||= possibleWork(outcome);
     tried.lastSkip = null;
     tried.lastSkipPool = null;
     tried.circuitPassed = false;
+    tried.capacityPassed.clear();
     this.stalled.clear();
     this.stall = null;
     let end: AttemptEnd;
@@ -1643,6 +1743,7 @@ export class Dispatcher {
       sent.outcome = outcome;
       sent.unvouched = unvouched;
       sent.declined = o.declined === true;
+      sent.skipSameRoute = o.skipSameRoute === true || o.refusedPreDial === true;
     }
     if (o.declined === true) tried.declinedAttempts += 1;
     this.last = { outcome, error };
@@ -1712,6 +1813,68 @@ export class Dispatcher {
     return evaluateExhaustedVerdict(this.countedFailures());
   }
 
+  /**
+   * Whether every route that could take the request refused it before any vendor call, naming no wait
+   * (`refused_by_every_route`): every failure so far was such a refusal (`preDialRefusals`: the 503 `relay_declined`
+   * form without a pacing wait, or a relay-local request-refusal 4xx in `{400, 404, 413, 422}`), and every eligible
+   * route was sent the request, save those of operators the request may not go to. Sending the same request again
+   * unchanged meets the same refusals, so `lastError` answers `422 request_refused_by_routes` (`x-should-retry: false`).
+   * A route passed over (full, in recovery, held off), an untried one, a pacing decline, a 429 `stack_account_cooling`
+   * decline, a decline of unknown form, a relay auth/config refusal (`401`, `403`, `407`), a transient 4xx (`408`,
+   * `425`, `429`), or any other failure leaves the answer retryable.
+   */
+  refusedByEveryRoute(): boolean {
+    const tried = this.tried;
+    if (tried.preDialRefusals.length === 0 || !tried.preDialRefusals.every(Boolean)) return false;
+    const otherOperators = this.allowsOtherOperators();
+    return this.plan.eligible.every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)));
+  }
+
+  /**
+   * The answer for the model held when every route that could take the request declined while egress held every
+   * account of its route for the model (`heldAnswers`), and every eligible route was sent the request, save those of
+   * operators the request may not go to; null otherwise. A hold ends when a test of the model passes, so the answer
+   * is retryable, with `Retry-After` `MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS`. A route passed over, an untried one, or any
+   * other failure among them leaves the request to the other rules of `lastError`.
+   */
+  heldByEveryRoute(): ApiError | null {
+    const tried = this.tried;
+    const answer = tried.heldAnswers.at(-1) ?? null;
+    if (answer === null || !tried.heldAnswers.every((held) => held !== null)) return null;
+    const otherOperators = this.allowsOtherOperators();
+    if (!this.plan.eligible.every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)))) return null;
+    return answer.withRetryAfter(BigInt(MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS));
+  }
+
+  /**
+   * The answer for the model unavailable when every route that could take the request failed only before any vendor
+   * call because it could not serve the model: a bare decline in the 503 `relay_declined` form without a pacing wait
+   * (the relay's capacity, never a failure of the route), or a hold (`unavailableAnswers`); every eligible route was sent
+   * the request, save those of operators the request may not go to. Nothing was asked of a vendor and the same request
+   * may pass later, so the client gets 503 `upstream_model_unavailable`, retryable, `Retry-After`
+   * `MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS` (d053e2dd, 2026-12-12), not `request_refused_by_routes`. A relay's own
+   * request-refusal 4xx, a pacing or cooling decline, a route untried, or any other failure leaves it to the other rules.
+   */
+  unavailableAtEveryRoute(): ApiError | null {
+    const tried = this.tried;
+    const answer = tried.unavailableAnswers.at(-1) ?? null;
+    if (answer === null || !tried.unavailableAnswers.every((a) => a !== null)) return null;
+    const otherOperators = this.allowsOtherOperators();
+    if (!this.plan.eligible.every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)))) return null;
+    return answer.withRetryAfter(BigInt(MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS));
+  }
+
+  /**
+   * Whether a request pinned to the endpoint that issued the response it continues (`plan.continuationPinned`) was only
+   * declined there, in the bare 503 `relay_declined` form, before any vendor call. A decline is the relay's capacity,
+   * not a refusal of the request (`relay_declined` is never a failure), and the pin leaves no other route: the client
+   * is told 503 `gateway_capacity` (`stack_capacity`) with Retry-After, retryable, not `request_refused_by_routes`.
+   * A pinned request that a relay refused with its own request-refusal 4xx keeps the 422.
+   */
+  declinedWhilePinned(): boolean {
+    return this.plan.continuationPinned === true && this.refusedByEveryRoute() && this.tried.preDialDeclines.every(Boolean);
+  }
+
   lastError(sendableElsewhere: () => boolean = () => this.sendableElsewhere()): ApiError | null {
     if (this.last === null) return null;
     const before = this.failedBeforeBlock;
@@ -1724,12 +1887,34 @@ export class Dispatcher {
       // Every attempt was throttled or pacing-declined, but every stated wait exceeded CLIENT_RETRY_AFTER_MAX_SECONDS:
       // fall back to 502 upstream_unavailable instead of handing the client a multi-hour or multi-day Retry-After.
       told = upstreamUnavailable();
+    } else if (this.heldByEveryRoute() !== null) {
+      // Every route that could take the request was held for the model at egress: the model is out until a test of it
+      // passes, so the client gets 503 `upstream_model_unavailable`, retryable, with `Retry-After`.
+      // It goes before a pinned continuation's decline (d053e2dd, 2026-12-12): a held route is the more specific answer,
+      // and the longer Retry-After keeps clients off a held model.
+      told = this.heldByEveryRoute()!;
+    } else if (this.declinedWhilePinned()) {
+      // The route a pinned continuation must take declined it before any vendor call: the relay's capacity, which a
+      // later try can get past. The bare decline names no wait (the stack VM reads only its status and body), so the
+      // Retry-After is the fixed default of `stackPeerCapacityError` (LARGE_BODY_RETRY_AFTER_SECONDS).
+      told = stackPeerCapacityError();
+    } else if (this.unavailableAtEveryRoute() !== null) {
+      // Every route that could take the request declined it before any vendor call (or was held): no provider could
+      // serve the model then, a later try may pass, so 503 `upstream_model_unavailable` with Retry-After, retryable.
+      told = this.unavailableAtEveryRoute()!;
+    } else if (this.refusedByEveryRoute()) {
+      // Every route that could take the request refused it before any vendor call, at least one with a relay-local
+      // request-refusal 4xx in {400, 404, 413, 422} (every route only declining is `unavailableAtEveryRoute`): sending it
+      // again unchanged meets the same refusals, so the client gets `422 request_refused_by_routes` (`x-should-retry: false`).
+      told = requestRefusedByRoutes();
     } else if (error.retryAfter !== undefined && error.retryAfter > BigInt(CLIENT_RETRY_AFTER_MAX_SECONDS)) {
       told = error.status === 429 ? upstreamUnavailable() : error.withRetryAfter(BigInt(CLIENT_RETRY_AFTER_MAX_SECONDS));
     } else {
       told = error;
     }
-    if (outcome.shouldRetry === false && !sendableElsewhere()) told = told.noRetry();
+    if ((outcome.shouldRetry === false && !sendableElsewhere()) || told.retry === false) {
+      told = nonRetryable(told);
+    }
     if (outcome.class === "no_image" && outcome.retryAfterMs === undefined) told = told.withRetryAfter(retryAfterSeconds(this.plan.retry.backoffMs));
     return told;
   }
@@ -1745,4 +1930,47 @@ export class Dispatcher {
     if (held === null || this.failedBeforeBlock !== null) return null;
     return held.block !== undefined && held.followed ? null : held;
   }
+}
+
+/**
+ * Strips retry advice from an error message or remedy hint when `Dispatcher.lastError` marks the
+ * answer `x-should-retry: false`, so the body never contradicts the header by telling the caller
+ * to retry.
+ */
+function withoutRetryAdvice(text: string): string {
+  if (!/retry/i.test(text)) return text;
+  let cleaned = text
+    .replace(/; retry later, or ([^.]+)\./gi, "; $1.")
+    .replace(/; retry, or ([^.]+)\./gi, "; $1.")
+    .replace(/; retry after [^,]+, and if it keeps failing, ([^.]+)\./gi, "; $1.")
+    .replace(/; retry(?: the request)?\./gi, ".")
+    .replace(/, or retry later\./gi, ".")
+    .replace(/, then retry\./gi, " and send the request again.")
+    .replace(/\s*Retry later, or choose another model\./gi, " Choose another model.")
+    .replace(/\s*Retry after [^,]+, or ([^.]+)\./gi, (_, rest: string) => ` ${rest[0]!.toUpperCase()}${rest.slice(1)}.`)
+    .replace(/\s*Retry in \d+ seconds\./gi, " Choose another model.")
+    .replace(/\s*Retry, or change the request\./gi, " Change the request.")
+    .replace(/\s*Retry; if it keeps failing, ([^.]+)\./gi, (_, rest: string) => ` ${rest[0]!.toUpperCase()}${rest.slice(1)}.`)
+    .replace(/\s*Retry(?: the request| in a moment| in a few seconds| after [^.]*)?\./gi, "")
+    .trim();
+  if (/retry/i.test(cleaned)) {
+    cleaned = cleaned
+      .split(/(?<=[.!?])\s+/)
+      .filter((sentence) => !/retry/i.test(sentence))
+      .join(" ")
+      .trim();
+  }
+  return cleaned.length > 0 ? cleaned : "Sending it again unchanged will fail the same way.";
+}
+
+/** Marks `error` non-retryable (`x-should-retry: false`) and removes any retry advice from its message and remedy hint. */
+function nonRetryable(error: ApiError): ApiError {
+  let out = error.noRetry();
+  const base = out.ownMessage ?? catalog(out.code)[0];
+  if (/retry/i.test(base)) out = out.withMessage(withoutRetryAdvice(base));
+  const hint = out.metadata.remedy_hint;
+  if (typeof hint === "string" && /retry/i.test(hint)) {
+    out = out.withMeta("remedy_hint", withoutRetryAdvice(hint));
+  }
+  return out;
 }

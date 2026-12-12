@@ -1,5 +1,6 @@
 import type { CustomerRate, MediaRates as HoldMediaRates } from "@gray/holds";
 import { type Json, type JsonObject, type SerdeObject, type SerdeValue, toJsonString } from "@gray/json";
+import { privateOverlayPriceVersion } from "@gray/snapshot/rate-overlay";
 import {
   EVIDENCE_HOSTED_TOOLS,
   EVIDENCE_INPUT_MEDIA_KINDS,
@@ -74,6 +75,8 @@ export interface EvidenceInput {
   readonly customerToolPrices?: HostedToolPrices;
   readonly supplierInputMediaPrices?: InputMediaPrices;
   readonly customerInputMediaPrices?: InputMediaPrices;
+  /** When non-null, `price_version` is hashed supplier-blind from `(poolId, model, protocol, customerRates)`. */
+  readonly privatePoolId?: string | null;
 }
 
 /** The ledger's `MediaRates` of a rate's media prices: null where unset. */
@@ -118,6 +121,7 @@ interface Basis {
   readonly customerToolPrices?: HostedToolPrices;
   readonly supplierInputMediaPrices?: InputMediaPrices;
   readonly customerInputMediaPrices?: InputMediaPrices;
+  readonly privatePoolId?: string | null;
 }
 
 function nonEmptyToolPrices(prices: HostedToolPrices | undefined): HostedToolPrices | undefined {
@@ -172,6 +176,15 @@ function inputMediaPriceBasis(prices: InputMediaPrices): SerdeObject {
 async function priceVersion(b: Basis): Promise<string> {
   const q = b.quoteOverride ?? b.record.quote;
   const customer = customerTextRates(b.rate);
+  if (b.privatePoolId != null) {
+    return privateOverlayPriceVersion(b.privatePoolId, b.model, b.protocol, {
+      inputMicrousdPerMillion: customer.input,
+      outputMicrousdPerMillion: customer.output,
+      cacheReadMicrousdPerMillion: customer.cacheRead,
+      cacheWriteMicrousdPerMillion: customer.cacheWrite,
+      cacheWrite1hMicrousdPerMillion: customer.cacheWrite1h,
+    });
+  }
   const supplierInput = BigInt(q.input);
   const supplierCacheWrite = q.cacheWrite === null ? supplierInput : BigInt(q.cacheWrite);
   const basis: Record<string, SerdeValue> = {
@@ -303,6 +316,7 @@ export function finalizationEvidence(o: EvidenceInput): Promise<FinalizationEvid
     toolCallMaxUses: o.toolCallMaxUses,
     supplierToolPrices: o.supplierToolPrices,
     customerToolPrices: o.customerToolPrices,
+    privatePoolId: o.privatePoolId,
   });
 }
 
@@ -369,6 +383,7 @@ export interface GenerationMediaInput {
   readonly customerToolPrices?: HostedToolPrices;
   readonly supplierInputMediaPrices?: InputMediaPrices;
   readonly customerInputMediaPrices?: InputMediaPrices;
+  readonly privatePoolId?: string | null;
 }
 
 /**
@@ -395,6 +410,7 @@ export function generationMediaEvidence(o: GenerationMediaInput): Promise<Finali
     toolCallMaxUses: o.toolCallMaxUses,
     supplierToolPrices: o.supplierToolPrices,
     customerToolPrices: o.customerToolPrices,
+    privatePoolId: o.privatePoolId,
   });
 }
 

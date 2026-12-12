@@ -179,6 +179,7 @@ export class InferenceRun implements RunCore {
     resetLaneSent(this);
     this.started = Math.floor(deps.clock());
     this.requestId = newRequestId(this.started);
+    this.lane?.setRequestId?.(this.requestId);
     // The pre phase runs from the arrival: the snapshot's read is its first wait (snapshot.ts `SnapshotCache.read`).
     this.budget = new RequestBudget(deps.clock, deps.cfg.requestPreBudgetMs, deps.cfg.requestPostBudgetMs, this.started);
     // An attempt already sent is read on after the client left, while the Worker still runs: what is left of

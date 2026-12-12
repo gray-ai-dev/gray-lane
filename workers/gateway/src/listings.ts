@@ -1,10 +1,11 @@
 import type { GatewayConfig } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
 import { newRequestId } from "@gray/ledger-keys";
 import { type ClockTimers, within } from "@gray/snapshot";
 import { expiredKeyRefusal } from "./auth.ts";
-import { geminiModelValue, listedIn, openaiModelValue, reachable, suggest, type CatalogJson } from "./catalog.ts";
+import { geminiModelValue, listedIn, openaiModelValue, publishedMaxOutput, reachable, suggest, type CatalogJson } from "./catalog.ts";
 import { authenticateCustomerEdge, authenticateOptionalCustomerEdge } from "./customer-edge-auth.ts";
 import type { GatewayEnv } from "./env.ts";
 import { originsOf } from "./hosts.ts";
@@ -239,8 +240,7 @@ function emitEntryForwardInvalidAlert(
   const windowMs = Math.floor(d.cfg.alertGroupMs / 2);
   const outcome = (d.entryForwardAlerts ?? defaultEntryForwardAlerts).record(keyId, problem, nowMs, windowMs);
   if (!outcome.emit) return;
-  console.error(
-    JSON.stringify({
+  emitStructuredLog({
       level: "alert",
       event: "entry_forward_mark_invalid",
       alert_key: `entry_forward_mark_invalid:${keyId}:${problem}`,
@@ -250,8 +250,7 @@ function emitEntryForwardInvalidAlert(
       key_id: keyId,
       problem,
       count: outcome.count,
-    }),
-  );
+    }, { stream: "error" });
 }
 
 function recordKeyForwardAccept(env: GatewayEnv, request: Request, requestId: string, mark: EntryForwardMark | undefined): void {
@@ -263,8 +262,7 @@ function recordKeyForwardAccept(env: GatewayEnv, request: Request, requestId: st
   } catch {
     // Telemetry only: never fail `/v1/key` if Analytics Engine drops a point.
   }
-  console.log(
-    JSON.stringify({
+  emitStructuredLog({
       level: "info",
       event: "key_forward_accepted",
       request_id: requestId,
@@ -272,8 +270,7 @@ function recordKeyForwardAccept(env: GatewayEnv, request: Request, requestId: st
       entry_forward_version: version,
       ...(entryKeyId === null ? {} : { entry_key_id: entryKeyId }),
       isolate_counts: { ...keyForwardAccepts },
-    }),
-  );
+    }, { stream: "log" });
 }
 
 /** `GET /v1/models` and `/v1beta/models` refusal when the per-key burst/rate limit rejects (`GW-02`). */
@@ -356,7 +353,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
     try {
       allowed = (await outbound.run(() => binding.limit({ key: `models:${key.keyId}` }))).success;
     } catch (error) {
-      console.warn(JSON.stringify({ level: "warn", event: "catalog_rate_limit_failed", key: key.keyId, message: error instanceof Error ? error.message : String(error) }));
+      emitStructuredLog({ level: "warn", event: "catalog_rate_limit_failed", key: key.keyId, message: error instanceof Error ? error.message : String(error) }, { stream: "warn" });
       return catalogRateLimitUnavailable();
     }
     return allowed ? null : listingRateLimited(KEY_STATUS_RATE_PERIOD_SECONDS);
@@ -413,7 +410,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
             try {
               allowed = (await outbound.run(() => env.KEY_STATUS_LIMIT!.limit({ key: key.keyId }))).success;
             } catch (error) {
-              console.warn(JSON.stringify({ level: "warn", event: "key_status_rate_limit_failed", key: key.keyId, message: error instanceof Error ? error.message : String(error) }));
+              emitStructuredLog({ level: "warn", event: "key_status_rate_limit_failed", key: key.keyId, message: error instanceof Error ? error.message : String(error) }, { stream: "warn" });
               return statusUnavailable();
             }
             return allowed ? null : statusRateLimited(KEY_STATUS_RATE_PERIOD_SECONDS);
@@ -434,7 +431,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
         if (!answer.ok) {
           const refused = keyStatusRefusal(answer, Math.floor(Date.now() / 1000));
           if (refused !== null) throw refused;
-          console.warn(JSON.stringify({ level: "warn", event: "key_status_unavailable", key: key.keyId, reason: answer.reason }));
+          emitStructuredLog({ level: "warn", event: "key_status_unavailable", key: key.keyId, reason: answer.reason }, { stream: "warn" });
           throw statusUnavailable();
         }
         return json(answer.body, requestId, head);
@@ -448,7 +445,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
       const line = d.lane === true
         ? { level: "error", event: "catalog_route_failed", code: error instanceof Error ? error.name : "error" }
         : { level: "error", event: "catalog_route_failed", path, message: error instanceof Error ? error.message : String(error) };
-      console.error(JSON.stringify(line));
+      emitStructuredLog(line, { stream: "error" });
     }
     const rendered = refusal.render({ shape: shapeOf(path), origins: originsOf(d.cfg, url), requestId });
     const headers = new Headers(rendered.headers);
@@ -568,7 +565,13 @@ function listing(
   const models = listedIn(snapshot, policy, scope, null, nowMs, cfg.platformFeeBps);
   const facts = snapshot.facts ?? {};
   // A model id is client text (`constructor` is a valid one): only the record's own entries count.
-  const objectOf = (id: string) => openaiModelValue(id, models.get(id)!, Object.hasOwn(facts, id) ? facts[id]! : {}, reachable(policy, id, models.get(id)!.protocols));
+  // The output cap it publishes is the one a request that states none is sent with (`publishedMaxOutput`).
+  const objectOf = (id: string) => {
+    const listed = models.get(id)!;
+    const known = Object.hasOwn(facts, id) ? facts[id]! : {};
+    const info = Object.hasOwn(snapshot.models, id) ? snapshot.models[id] : undefined;
+    return openaiModelValue(id, listed, { ...known, max_output_tokens: publishedMaxOutput(known, info, listed.routeOutputCap) }, reachable(policy, id, listed.protocols));
+  };
   if (route.kind === "models") {
     const page = paginateModelIds([...models.keys()], pagination!);
     const firstId = page.ids[0] ?? null;

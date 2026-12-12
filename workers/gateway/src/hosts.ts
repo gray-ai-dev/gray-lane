@@ -4,7 +4,7 @@ import { publicOrigins, type Origins } from "@gray/errors";
 /**
  * The gateway Worker's side of the two hosts (crates/gray-gateway/src/hosts.rs, docs/configuration.md "Origins"). The
  * Worker is the model API: in production its only way in is the Workers route on the model API's host
- * (deploy/terraform-edge `workers_serve`), in staging its custom staging host (`gw-staging.gray.ai`). It answers the public API alone
+ * (deploy/terraform-edge `workers_serve`), or in non-production environments its configured custom host. It answers the public API alone
  * (@gray/errors `isPublicPath`, request_log.rs `is_public`) and never the console, whose Worker is on the console's
  * host. Its one operator path, `/livez`, is answered only to a name inside the machine or its network (`internal`), as
  * hosts.rs answers it: any other name, the model API's own and one routed to the Worker later included, gets the

@@ -70,7 +70,17 @@ export const RPC_SURFACES = {
     target: "AccountRuntimeEntrypoint",
     kind: "entrypoint",
     callers: ["gateway", "lane-bridge"],
-    calls: ["admit", "count", "settle", "release", "keyRevoked"],
+    calls: ["admit", "count", "settle", "release", "keyRevoked", "reserveDarkPoolBudget", "settleDarkPoolBudget", "releaseDarkPoolBudget"],
+  },
+  // Authoritative per-pool daily loss-budget Durable Object.
+  // Internet-facing callers never bind this DO directly (LED-34); they reach reserve/settle/release via AccountRuntimeEntrypoint.
+  darkPoolBudget: {
+    callee: "credit-api",
+    target: "DarkPoolBudgetDO",
+    kind: "object",
+    callers: ["credit-api", "jobs", "console"],
+    calls: ["reserve", "settle", "release", "syncDay", "halt", "clearHalt", "reconcileExpired", "state"],
+    hooks: ["clock"],
   },
   // The signer's objects keep the tests' seams as instance fields (credit/src/signer/base.ts), which RPC does not reach.
   signerRelayer: { callee: "credit-signer", target: "RelayerDO", kind: "object", callers: ["credit-api", "credit-signer"], calls: ["enqueue", "inspect", "handleLane", "laneStatus"], hooks: ["clock", "rpcFetch"] },
@@ -283,6 +293,18 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // Paused card-order manual ops refund routes unsubmitted mint cancellation through jobs' `mints` object
   // (`cancelPausedCardMint`, D-12): an older gray-jobs lacks the method and console fails closed with 503 credit_unavailable.
   "round.cancelPausedCardMint": "console/test/workerd/card-orders.test.ts > a gray-jobs of a release before cancelPausedCardMint: 503 credit_unavailable, nothing written",
+  // Per-pool daily budget RPCs: credit-api deploys before jobs and console; missing methods fail closed without 500 or breaking RoundDO ticks.
+  "accountRuntime.reserveDarkPoolBudget": "credit/test/root/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint dark-pool budget calls isolate a missing DarkPoolBudgetDO method without 500",
+  "accountRuntime.settleDarkPoolBudget": "credit/test/root/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint dark-pool budget calls isolate a missing DarkPoolBudgetDO method without 500",
+  "accountRuntime.releaseDarkPoolBudget": "credit/test/root/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint dark-pool budget calls isolate a missing DarkPoolBudgetDO method without 500",
+  "darkPoolBudget.reserve": "credit/test/root/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint dark-pool budget calls isolate a missing DarkPoolBudgetDO method without 500",
+  "darkPoolBudget.settle": "credit/test/root/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint dark-pool budget calls isolate a missing DarkPoolBudgetDO method without 500",
+  "darkPoolBudget.release": "credit/test/root/entrypoint-isolation.test.ts > AccountRuntimeEntrypoint dark-pool budget calls isolate a missing DarkPoolBudgetDO method without 500",
+  "darkPoolBudget.syncDay": "jobs/test/workerd/dark-pool-solvency.test.ts > a credit-api of a release before DarkPoolBudgetDO methods fails closed and isolates missing RPC methods without breaking RoundDO",
+  "darkPoolBudget.halt": "jobs/test/workerd/dark-pool-solvency.test.ts > a credit-api of a release before DarkPoolBudgetDO methods fails closed and isolates missing RPC methods without breaking RoundDO",
+  "darkPoolBudget.clearHalt": "jobs/test/workerd/dark-pool-solvency.test.ts > a credit-api of a release before DarkPoolBudgetDO methods fails closed and isolates missing RPC methods without breaking RoundDO",
+  "darkPoolBudget.reconcileExpired": "jobs/test/workerd/dark-pool-solvency.test.ts > a credit-api of a release before DarkPoolBudgetDO methods fails closed and isolates missing RPC methods without breaking RoundDO",
+  "darkPoolBudget.state": "jobs/test/workerd/dark-pool-solvency.test.ts > a credit-api of a release before DarkPoolBudgetDO methods fails closed and isolates missing RPC methods without breaking RoundDO",
 };
 
 /** Each call taken off a list since the previous release's lists, as `<surface>.<call>`: why no release that runs calls it. */

@@ -6,7 +6,9 @@
   "exports": {
     ".": "./src/index.ts",
     "./credit-usage-spec": "./src/generated/credit-usage-spec.ts",
-    "./round-states": "./src/round-states.ts"
+    "./owed-earnings": "./src/owed-earnings.ts",
+    "./round-states": "./src/round-states.ts",
+    "./top-ups": "./src/top-ups.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

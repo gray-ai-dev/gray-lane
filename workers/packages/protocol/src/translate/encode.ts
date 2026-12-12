@@ -34,17 +34,32 @@ function feature(param: string): Refusal {
   return new Refusal(code.FEATURE, param);
 }
 
+export interface EncodeOptions {
+  /**
+   * To OpenAI Chat, a tool result carrying images (`gray-lane-translation-v5`, live): its `tool` message keeps the
+   * result's text, and after the turn's `tool` messages one `user` message carries those images, in order, and
+   * nothing else. Chat's `tool` message takes text only. `false` keeps `v2` to `v4` frozen, refusing such a result.
+   */
+  readonly spillToolResultImages?: boolean;
+  /**
+   * To Gemini, a tool result carrying inline images (`gray-lane-translation-v5`, live): its `functionResponse`
+   * carries them as `parts` (`inlineData`); an image by URL is refused. `false` keeps `v2` to `v4` frozen, refusing
+   * such a result.
+   */
+  readonly geminiFunctionResponseParts?: boolean;
+}
+
 /** `request`: renders the IR as a request body of `to`, or throws a Refusal. */
-export function encodeRequest(to: Protocol, req: Request): JsonObject {
+export function encodeRequest(to: Protocol, req: Request, options?: EncodeOptions): JsonObject {
   switch (to) {
     case "open_ai_chat":
-      return chat(req);
+      return chat(req, options?.spillToolResultImages ?? true);
     case "open_ai_responses":
       return responses(req);
     case "anthropic_messages":
       return anthropic(req);
     case "gemini":
-      return gemini(req);
+      return gemini(req, options?.geminiFunctionResponseParts ?? true);
     default:
       throw feature("protocol");
   }
@@ -115,7 +130,7 @@ function texts(parts: readonly Part[]): string {
 
 // ------------------------------------------------------------------------------------- Chat ----
 
-function chat(req: Request): JsonObject {
+function chat(req: Request, spillResultImages: boolean): JsonObject {
   dropUnsigned(req, "open_ai_chat");
   droppedSampling(req, ["top_k"]);
   resultErrors(req);
@@ -128,10 +143,16 @@ function chat(req: Request): JsonObject {
         break;
       case "user": {
         const parts: JsonObject[] = [];
+        const spilled: JsonObject[] = [];
         for (const part of turn.parts) {
           switch (part.kind) {
             case "result":
-              if (resultHasImage(part.result)) throw feature("messages.tool_result.image");
+              if (resultHasImage(part.result)) {
+                if (!spillResultImages) throw feature("messages.tool_result.image");
+                for (const c of part.result.content) {
+                  if (c.kind === "image") spilled.push({ type: "image_url", image_url: { url: imageUrl(c.image) } });
+                }
+              }
               messages.push({ role: "tool", tool_call_id: part.result.id, content: resultText(part.result, "\n") });
               break;
             case "text":
@@ -145,6 +166,7 @@ function chat(req: Request): JsonObject {
               throw new Refusal(code.INVALID, "messages");
           }
         }
+        if (spilled.length > 0) messages.push({ role: "user", content: spilled });
         if (parts.length === 0) break;
         const only = parts.length === 1 ? (parts[0] as JsonObject) : undefined;
         const content: Json = only !== undefined && get(only, "type") === "text" ? (get(only, "text") ?? null) : parts;
@@ -188,7 +210,10 @@ function chat(req: Request): JsonObject {
   if (req.toolChoice !== undefined) {
     const c = req.toolChoice;
     if (req.tools.length === 0 && (c.kind === "required" || c.kind === "named")) throw new Refusal(code.INVALID, "tool_choice");
-    o.tool_choice = c.kind === "named" ? { type: "function", function: { name: c.name } } : c.kind;
+    // A web_search the translation took out (v5) leaves no tool to choose among: `auto` then says nothing, and some
+    // Chat upstreams refuse a `tool_choice` without `tools`. Only then; every other request keeps v4's bytes.
+    const moot = c.kind === "auto" && req.tools.length === 0 && req.droppedLiveWebSearch;
+    if (!moot) o.tool_choice = c.kind === "named" ? { type: "function", function: { name: c.name } } : c.kind;
   }
   if (req.tools.length > 0) put(o, "parallel_tool_calls", req.parallelToolCalls);
   const format = req.format;
@@ -561,7 +586,7 @@ function fitThinking(body: JsonObject, maxTokens: bigint): string[] {
 
 // ----------------------------------------------------------------------------------- Gemini ----
 
-function gemini(req: Request): JsonObject {
+function gemini(req: Request, resultParts: boolean): JsonObject {
   dropUnsigned(req, "gemini");
   droppedSampling(req, ["prompt_cache_key", "prompt_cache_retention"]);
   if (req.parallelToolCalls === false && req.tools.length > 0) throw feature("parallel_tool_calls");
@@ -575,7 +600,7 @@ function gemini(req: Request): JsonObject {
         for (const part of turn.parts) {
           if (part.kind !== "result") continue;
           const r = part.result;
-          if (resultHasImage(r)) throw feature("tool_result.image");
+          if (resultHasImage(r) && !resultParts) throw feature("tool_result.image");
           if (r.name === undefined) throw new Refusal(code.INVALID, "tool_result.name");
           const text = resultText(r, "\n");
           let response: Json;
@@ -590,7 +615,15 @@ function gemini(req: Request): JsonObject {
             }
             response = isObject(parsed) ? parsed : { output: text };
           }
-          parts.push({ functionResponse: { name: r.name, response } });
+          const functionResponse: JsonObject = { name: r.name, response };
+          if (resultHasImage(r)) {
+            functionResponse.parts = r.content.flatMap((c): Json[] => {
+              if (c.kind !== "image") return [];
+              if (c.image.kind === "url") throw new Refusal(code.IMAGE_URL, "tool_result.image");
+              return [{ inlineData: { mimeType: c.image.mediaType, data: c.image.data } }];
+            });
+          }
+          parts.push({ functionResponse });
         }
         for (const part of turn.parts) {
           if (part.kind === "text") parts.push({ text: part.text });

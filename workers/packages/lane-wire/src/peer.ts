@@ -4,7 +4,7 @@ import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { z } from "zod";
 import { BridgeWireError } from "./error.ts";
 import { uintSchema } from "./ints.ts";
-import { PEER_GATE_REFUSED, PEER_PLAN_CODES, PEER_REFUSAL_CODES, PEER_REFUSAL_STATUS, type PeerRefusalCode } from "./not-dialed.ts";
+import { EGRESS_CHECK_FAILED_CODE, PEER_GATE_REFUSED, PEER_OVERLOADED_CODE, PEER_PLAN_CODES, PEER_REFUSAL_CODES, PEER_REFUSAL_STATUS, type PeerRefusalCode } from "./not-dialed.ts";
 import { LANE_ROUTE_NAME_PATTERN, laneReportedUsageSchema } from "./records.ts";
 import { decodeSchedulerBody, encodeSchedulerBody } from "./scheduler.ts";
 import type { BridgeSigner } from "./signing.ts";
@@ -116,9 +116,30 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * `not_dialed` `relay_declined` `end` when egress proved every active account for the route was blocked by pacing or
  * rate-limit cooling (never a hold or auth failure), so the entry returns 429 with `Retry-After` when all routes are
  * throttled/pacing-declined and excludes the decline from `decline-rest`.
+ *
+ * `decline_status`: which of the two decline forms the relay's container answered on a `not_dialed` `relay_declined`
+ * `end` (`decline_status`: 503 for `{"error":"relay_declined"}`, 429 for `{"error":"stack_account_cooling"}`), so the
+ * entry tells its client not to repeat a request only when every route refused it with the 503 form and no pacing wait.
+ * A word of its own: `relay_status` names the container's error on a `relay_error_status` end alone, and an entry that
+ * named it refuses an `end` that carries `relay_status` on a decline. An entry that did not name it, or a stack VM before
+ * it, has no form, which the entry reads as a decline that may pass on a later try.
+ *
+ * `decline_held`: `decline_held: true` on a `not_dialed` `relay_declined` `end` with no pacing wait when egress's own
+ * table holds every active account of the route for its model (`held` from `POST /v1/stack/pacing/status`): a hold ends
+ * when a test of the model passes or its credential is replaced, never by waiting. The entry answers the request as the
+ * model held (503, retryable) instead of a refusal of the request, and counts the decline against no route. An entry
+ * that did not name it, or a stack VM before it, reads the decline as before.
+ *
+ * `check_failed`: `end.code` `EGRESS_CHECK_FAILED_CODE` on a `not_dialed` end when Gray's own S18 check failed on the
+ * relay's call (egress's feed marks the refusal `check_failed`), so the entry records the attempt under its own word. An
+ * entry that did not name it gets `egress_control` there: its strict `end` refuses a code it does not know, and it reads
+ * both the same way (the next route, counted against nothing).
  */
-export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing"] as const;
+export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held"] as const;
 export type PeerEndRead = (typeof PEER_END_READS)[number];
+
+/** The statuses of the container's two decline forms (`end.decline_status`): 503 `relay_declined`, 429 `stack_account_cooling`. */
+export const PEER_DECLINE_STATUSES = [503n, 429n] as const;
 
 /** Maximum `end.decline_retry_after_ms` (8 days in ms, aligned with `STACK_RULE_SECONDS_MAX` and egress's `stackCoolingSecondsMax`). */
 export const PEER_DECLINE_RETRY_AFTER_MAX_MS = STACK_RULE_SECONDS_MAX * 1000;
@@ -341,6 +362,10 @@ export { PEER_REFUSAL_CODES, PEER_REFUSAL_STATUS, type PeerRefusalCode };
 export const peerRefusalSchema = z.object({ code: z.enum(PEER_REFUSAL_CODES), dialed: z.literal(false) }).strict();
 export type PeerRefusalDto = z.infer<typeof peerRefusalSchema>;
 
+/** Stack VM's fail-closed 503 capacity refusal before any frame (`peerOverloaded`): `{ code: "peer_overloaded", dialed: false }`. */
+export const peerOverloadedSchema = z.object({ code: z.literal(PEER_OVERLOADED_CODE), dialed: z.literal(false) }).strict();
+export type PeerOverloadedDto = z.infer<typeof peerOverloadedSchema>;
+
 // ------------------------------------------------------------------------------------------------- frames
 
 /** The three frame events, in the order a hop answer carries them (`data` any number of times). */
@@ -432,8 +457,11 @@ export const PEER_END_OUTCOMES = ["served", "vendor_error", "relay_failed", "cut
 export type PeerEndOutcome = (typeof PEER_END_OUTCOMES)[number];
 
 export { PEER_GATE_REFUSED, PEER_PLAN_CODES };
-/** `end.code`: a plan code, the closed word of what failed (`STACK_FAULT_WHYS`, the trace's), or `PEER_GATE_REFUSED`. */
-export const PEER_END_CODES = [...PEER_PLAN_CODES, ...STACK_FAULT_WHYS, PEER_GATE_REFUSED] as const;
+/**
+ * `end.code`: a plan code, the closed word of what failed (`STACK_FAULT_WHYS`, the trace's), `PEER_GATE_REFUSED`, or
+ * `EGRESS_CHECK_FAILED_CODE` (to an entry that reads `check_failed`).
+ */
+export const PEER_END_CODES = [...PEER_PLAN_CODES, ...STACK_FAULT_WHYS, PEER_GATE_REFUSED, EGRESS_CHECK_FAILED_CODE] as const;
 
 /** An S26 receipt document, as the stack VM serves it (`@gray/attest` `receiptDocumentSchema`; the value is kept as sent). */
 const receiptValue = z.record(z.string(), z.unknown()).refine((value) => receiptDocumentSchema.safeParse(value).success, { message: "not an ACI receipt document" });
@@ -516,6 +544,18 @@ export const peerEndSchema = z
      * `decline_pacing` in `PEER_READS_HEADER`.
      */
     decline_retry_after_ms: uintSchema.min(1n).max(BigInt(PEER_DECLINE_RETRY_AFTER_MAX_MS)).optional(),
+    /**
+     * The decline form the relay's container answered (`PEER_DECLINE_STATUSES`: 503 `relay_declined`, 429
+     * `stack_account_cooling`), carried only on `outcome: "not_dialed", code: "relay_declined"` to an entry that named
+     * `decline_status` in `PEER_READS_HEADER`.
+     */
+    decline_status: uintSchema.min(100n).max(599n).optional(),
+    /**
+     * Egress holds every active account of the route for its model (`decline_held` in `PEER_END_READS`), carried only on
+     * `outcome: "not_dialed", code: "relay_declined"` without `decline_retry_after_ms`, to an entry that named
+     * `decline_held` in `PEER_READS_HEADER`.
+     */
+    decline_held: z.literal(true).optional(),
   })
   .strict()
   .superRefine((end, ctx) => {
@@ -540,6 +580,18 @@ export const peerEndSchema = z
     }
     if (end.decline_retry_after_ms !== undefined && (end.outcome !== "not_dialed" || end.code !== "relay_declined")) {
       issue("decline_retry_after_ms", "decline_retry_after_ms is carried only on a not_dialed relay_declined end");
+    }
+    if (end.decline_status !== undefined && (end.outcome !== "not_dialed" || end.code !== "relay_declined")) {
+      issue("decline_status", "decline_status is carried only on a not_dialed relay_declined end");
+    }
+    if (end.decline_status !== undefined && !(PEER_DECLINE_STATUSES as readonly bigint[]).includes(end.decline_status)) {
+      issue("decline_status", "decline_status is one of the decline forms' statuses");
+    }
+    if (end.decline_held !== undefined && (end.outcome !== "not_dialed" || end.code !== "relay_declined")) {
+      issue("decline_held", "decline_held is carried only on a not_dialed relay_declined end");
+    }
+    if (end.decline_held !== undefined && end.decline_retry_after_ms !== undefined) {
+      issue("decline_held", "a held route names no wait: decline_held and decline_retry_after_ms exclude each other");
     }
   });
 export type PeerEndDto = z.infer<typeof peerEndSchema>;
@@ -646,4 +698,16 @@ export function parsePeerRefusal(body: Uint8Array): PeerRefusalDto {
     throw new BridgeWireError("invalid_document", null, "the peer refusal is not JSON");
   }
   return checkedDocument(peerRefusalSchema, value, "peer refusal");
+}
+
+/** Read a stack VM 503 capacity refusal body (`{ code: "peer_overloaded", dialed: false }`). Throws `BridgeWireError`. */
+export function parsePeerOverloaded(body: Uint8Array): PeerOverloadedDto {
+  if (body.length > 1024) throw new BridgeWireError("body_too_large", null, "a peer refusal is over 1024 bytes");
+  let value: Json;
+  try {
+    value = parseSerde(DECODER.decode(body));
+  } catch {
+    throw new BridgeWireError("invalid_document", null, "the peer refusal is not JSON");
+  }
+  return checkedDocument(peerOverloadedSchema, value, "peer overloaded refusal");
 }

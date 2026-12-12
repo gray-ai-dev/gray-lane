@@ -3,6 +3,7 @@
  * after it, the receipt id on the response, and the key's rate count closed on the answer.
  */
 import { isLocationHint } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import { AFTER_CLIENT_LEFT_MS, platformTimers } from "../client.ts";
 import { confidentialContent } from "../content.ts";
@@ -229,7 +230,7 @@ export async function laneReceipt(run: ApiRunCore): Promise<void> {
       });
     }
   } catch (error) {
-    console.error(JSON.stringify({ level: "error", event: "lane_finish_failed", request_id: run.requestId, receipt_id: receiptId, name: error instanceof Error ? error.name : "unknown" }));
+    emitStructuredLog({ level: "error", event: "lane_finish_failed", request_id: run.requestId, receipt_id: receiptId, name: error instanceof Error ? error.name : "unknown" }, { stream: "error" });
   } finally {
     // A stored receipt is no longer pending; an id the response named with no receipt under it reads as unknown.
     if (run.laneAnnounced !== null) lane.state.receipts.withdraw(run.laneAnnounced);

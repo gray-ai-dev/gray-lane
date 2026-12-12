@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { parsePlain, toJsonString, type Json } from "@gray/json";
 import {
   checkLoginView,
@@ -229,7 +230,7 @@ export class LaneLoginSessions {
 
   constructor(options: LaneLoginOptions) {
     this.#options = options;
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
   }
 
   /** Whether any session is open (the lane reads egress's tokens more often meanwhile). */

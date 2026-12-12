@@ -1,5 +1,6 @@
 import { releaseWithRetry, settleWithRetry, type ReleaseInput, type ReleaseResult, type RetryTimers, type RetryTiming, type SettleInput, type ShardLocator } from "@gray/account";
 import { WITHHELD_BUDGET_MS } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 
 /**
  * A withheld answer's hold, resolved after its client was answered (docs/request-path-availability.md M8): a settlement the
@@ -163,8 +164,8 @@ export function withheldBilling(end: WithheldEnd): { readonly billing: "released
 export function logWithheld(end: WithheldEnd, requestId: string, shard: unknown, lane = false): void {
   const fields = end.kind === "charged" ? { amount: end.amount } : end.kind === "closed" ? { code: end.code } : end.kind === "unresolved" ? { release: end.release } : {};
   const where = lane ? shardPlace(shard) : { shard };
-  if (end.kind === "unresolved") console.error(JSON.stringify({ level: "alert", event: "settle_in_doubt", request_id: requestId, ...where, ...fields }));
-  else console.log(JSON.stringify({ level: end.kind === "charged" ? "warn" : "info", event: "withheld_hold_resolved", request_id: requestId, ...where, outcome: end.kind, ...fields }));
+  if (end.kind === "unresolved") emitStructuredLog({ level: "alert", event: "settle_in_doubt", request_id: requestId, ...where, ...fields }, { stream: "error" });
+  else emitStructuredLog({ level: end.kind === "charged" ? "warn" : "info", event: "withheld_hold_resolved", request_id: requestId, ...where, outcome: end.kind, ...fields }, { stream: "log" });
 }
 
 /**
@@ -173,7 +174,7 @@ export function logWithheld(end: WithheldEnd, requestId: string, shard: unknown,
  */
 export function logDeliveredSettleFailed(requestId: string, shard: unknown, code: string, amount: number, lane = false): void {
   const where = lane ? shardPlace(shard) : { shard };
-  console.error(JSON.stringify({ level: "alert", event: "delivered_stream_settle_failed", request_id: requestId, ...where, code, amount }));
+  emitStructuredLog({ level: "alert", event: "delivered_stream_settle_failed", request_id: requestId, ...where, code, amount }, { stream: "error" });
 }
 
 /** A shard address's region and index, without its workspace. */

@@ -59,6 +59,9 @@ export type ErrorTextFallback = (typeof ERROR_TEXT_FALLBACK_MODES)[number];
 /** ENTRY_FORWARD_KEY_REQUIRE_V2 values: whether GET/HEAD /v1/key refuses verified v1 entry forward-marks after all entries emit v2. */
 export const ENTRY_FORWARD_KEY_REQUIRE_V2_MODES = ["off", "on"] as const;
 export type EntryForwardKeyRequireV2 = (typeof ENTRY_FORWARD_KEY_REQUIRE_V2_MODES)[number];
+/** DARK_POOL_ENABLED and DARK_POOL_PRINCIPAL_SPREAD values (`off` by default everywhere). */
+export const DARK_POOL_MODES = ["off", "on"] as const;
+export type DarkPoolMode = (typeof DARK_POOL_MODES)[number];
 
 export interface SettingSpec {
   /** The Worker var. */
@@ -2668,6 +2671,21 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "The console's checks read a speech or image answer under the same bound, so that admission reads what serving reads: set it alike on both.",
   },
   {
+    name: "LANE_PRIVATE_POOLS",
+    key: "lanePrivatePools",
+    workers: ["gateway"],
+    type: "enum",
+    values: ["off", "on"],
+    default: "off",
+    source:
+      "Stage 3A (lane): off by default so a lane entry asks lane-bridge for no private pools, as every entry before it. On, " +
+      "an entry's snapshot reads add `private_pools=1`: lane-bridge answers the pools and their reserved lane relay routes to " +
+      "an entry's key alone, a pool the lane cannot settle as a paused stub, so its member is refused rather than served publicly.",
+    doc:
+      "Whether a confidential lane entry asks for private pools with its snapshot reads (`private_pools=1`). Off: none are asked, " +
+      "and every request is routed publicly as before.",
+  },
+  {
     name: "LANE_VIDEO_V25_WIRE",
     key: "laneVideoV25Wire",
     workers: ["gateway"],
@@ -3071,6 +3089,70 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "The keys the gateway verifies recipient records with, once per isolate and record. A record that does not verify, or that names a key not " +
       "here, is never sealed to: the content is failed with recipient_invalid and a security alert is logged.",
   },
+  {
+    name: "DARK_POOL_ENABLED",
+    key: "darkPoolEnabled",
+    workers: ["gateway", "jobs", "console"],
+    type: "enum",
+    values: DARK_POOL_MODES,
+    default: "off",
+    source:
+      "Dark Pool Stage 1 fail-closed rollout switch (default off in every environment): gates private rate overlay routing/pricing in gray-gateway, " +
+      "private rate overlay compilation in gray-jobs ConfigDO snapshots, and dark-pool management/eligibility endpoints in gray-console. Refuses any " +
+      "unknown value and refuses `on` in production when WELCOME_CREDIT_MICROUSD exceeds DARK_POOL_MAX_WELCOME_CREDIT_MICROUSD ($1.00 = 1,000,000 micro-USD).",
+    doc:
+      "Whether private dark pools and private rate overlays are enabled (`off` by default everywhere; `on` enables overlay routing in gray-gateway, " +
+      "snapshot compilation in gray-jobs, and dark-pool operations in gray-console, subject to the $1 production welcome-credit ceiling).",
+  },
+  {
+    name: "DARK_POOL_PRINCIPAL_SPREAD",
+    key: "darkPoolPrincipalSpread",
+    workers: ["gateway", "jobs", "console"],
+    type: "enum",
+    values: DARK_POOL_MODES,
+    default: "off",
+    source:
+      "Dark Pool Stage 1 PR B fail-closed principal-spread switch (default off in every environment): one-way money path gating uniform " +
+      "clearing-pool pricing, signed negative-margin ledger settlement, and DarkPoolBudgetDO daily loss-budget reservation across gray-gateway, " +
+      "gray-jobs, and gray-console. Kept off until deploy, rollback drill, restore drill, and canary pass. Refuses any unknown value and refuses " +
+      "`on` unless DARK_POOL_ENABLED is `on`.",
+    doc:
+      "Whether principal-spread clearing pools are enabled (`off` by default everywhere; `on` requires DARK_POOL_ENABLED=on).",
+  },
+  {
+    name: "SUPPLIER_HOLDBACK_FROM",
+    key: "supplierHoldbackFrom",
+    // gray-jobs holds from it; gray-console tells the supplier on Earnings that it applies and from when. Production's
+    // check (workers/production/src/check.ts) requires one value in both.
+    workers: ["jobs", "console"],
+    type: "text",
+    default: "off",
+    source:
+      "Supplier payout holdback (docs/design/supplier-payout-holdback.md; owner 2026-12-11 19:05:46Z, d053e2dd 19:06:33Z): prospective only, " +
+      "so its cutover is set by its own switch step once the owner fixes the effective date. Off by default in every environment, as the " +
+      "dark-pool switches are: off holds nothing and pays as before.",
+    textCheck: (value) =>
+      value === "off" || (/^(0|[1-9][0-9]{0,15})$/.test(value) && Number.isSafeInteger(Number(value)))
+        ? null
+        : 'must be "off" or a Unix time in milliseconds',
+    doc:
+      "`off`, or the Unix time in milliseconds from which payout rounds hold back 30 % of each supplier's earnings for 30 days " +
+      "(the jobs payout holdback); earnings of requests before it pay in full. The console's provider earnings say from when it applies.",
+  },
+  {
+    name: "DARK_POOL_PRIVATE_SUPPLY",
+    key: "darkPoolPrivateSupply",
+    workers: ["jobs"],
+    type: "enum",
+    values: DARK_POOL_MODES,
+    default: "off",
+    source:
+      "Dark Pool Stage 3A fail-closed private-supply switch (default off in every environment): gates whether gray-jobs ConfigDO reads " +
+      "endpoints reserved for one pool and publishes them as the snapshot's reserved routes. Public endpoints are filtered to unreserved ones " +
+      "whatever its value. Refuses any unknown value and refuses `on` unless DARK_POOL_ENABLED is `on`.",
+    doc:
+      "Whether gray-jobs publishes pool-reserved endpoints as reserved snapshot routes (`off` by default everywhere; `on` requires DARK_POOL_ENABLED=on).",
+  },
 ];
 
 export const GATEWAY_CROSS_CHECKS: readonly CrossCheck[] = [
@@ -3406,6 +3488,25 @@ export const GATEWAY_CROSS_CHECKS: readonly CrossCheck[] = [
   },
 ];
 
+export const GATEWAY_TEXT_CROSS_CHECKS: readonly TextCrossCheck[] = [
+  {
+    workers: ["gateway", "jobs", "console"],
+    names: ["DARK_POOL_PRINCIPAL_SPREAD", "DARK_POOL_ENABLED"],
+    check: (spread, enabled) => (spread === "off" || enabled === "on" ? null : "cannot be on unless DARK_POOL_ENABLED is on"),
+    source:
+      "Dark Pool Stage 1 Rev 2.1 fail-closed switch hierarchy: principal-spread clearing pools depend on the dark pool eligibility, snapshot " +
+      "overlay, and double-blind routing pipeline gated by DARK_POOL_ENABLED, so DARK_POOL_PRINCIPAL_SPREAD=on is refused unless DARK_POOL_ENABLED=on.",
+  },
+  {
+    workers: ["jobs"],
+    names: ["DARK_POOL_PRIVATE_SUPPLY", "DARK_POOL_ENABLED"],
+    check: (supply, enabled) => (supply === "off" || enabled === "on" ? null : "cannot be on unless DARK_POOL_ENABLED is on"),
+    source:
+      "Dark Pool Stage 3A fail-closed switch hierarchy: reserved routes are served only to requests resolved into a pool through the overlays " +
+      "DARK_POOL_ENABLED compiles, so DARK_POOL_PRIVATE_SUPPLY=on is refused unless DARK_POOL_ENABLED=on.",
+  },
+];
+
 export class ConfigError extends Error {
   readonly problems: readonly Problem[];
   constructor(worker: WorkerName, problems: readonly Problem[]) {
@@ -3655,6 +3756,8 @@ export interface GatewayConfig {
   readonly toolCallIdCacheBytes: number;
   readonly toolCallIdCallTimeoutMs: number;
   readonly mediaResponseBytes: number;
+  /** LANE_PRIVATE_POOLS: whether a lane entry asks lane-bridge for private pools with its snapshot reads (`private_pools=1`). */
+  readonly lanePrivatePools: "off" | "on";
   /** LANE_VIDEO_V25_WIRE: whether gateway/entry writers emit Video Protocol v2.5 fields on `video.put` / `video.update`. */
   readonly laneVideoV25Wire: "off" | "on";
   readonly videoPollIntervalMs: number;
@@ -3681,18 +3784,22 @@ export interface GatewayConfig {
   readonly contentDeflateLevel: number;
   /** CONTENT_RECIPIENT_KEYS, `kid:base64[,kid:base64]`; "" for none. */
   readonly contentRecipientKeys: string;
+  /** DARK_POOL_ENABLED: whether private dark pools and private rate overlays are enabled (`off` by default). */
+  readonly darkPoolEnabled: DarkPoolMode;
+  /** DARK_POOL_PRINCIPAL_SPREAD: whether principal-spread clearing pools are enabled (`off` by default; requires DARK_POOL_ENABLED=on). */
+  readonly darkPoolPrincipalSpread: DarkPoolMode;
 }
 
 
 export function parseGatewayConfig(env: Readonly<Record<string, unknown>>): GatewayConfig {
-  const { values, problems } = parseWorkerSettings(GATEWAY_SETTINGS, GATEWAY_CROSS_CHECKS, [], "gateway", env);
+  const { values, problems } = parseWorkerSettings(GATEWAY_SETTINGS, GATEWAY_CROSS_CHECKS, GATEWAY_TEXT_CROSS_CHECKS, "gateway", env);
   if (problems.length > 0) throw new ConfigError("gateway", problems);
   return Object.freeze(values) as unknown as GatewayConfig;
 }
 
 /** Parses gateway configuration using each setting's `laneDefault` when unset or empty (confidential lane entry). */
 export function parseLaneGatewayConfig(env: Readonly<Record<string, unknown>>): GatewayConfig {
-  const { values, problems } = parseWorkerSettings(GATEWAY_SETTINGS, GATEWAY_CROSS_CHECKS, [], "gateway", env, { lane: true });
+  const { values, problems } = parseWorkerSettings(GATEWAY_SETTINGS, GATEWAY_CROSS_CHECKS, GATEWAY_TEXT_CROSS_CHECKS, "gateway", env, { lane: true });
   const continuationCallTimeoutMs = values.continuationCallTimeoutMs as number | undefined;
   const laneBridgeAnswerMarginMs = values.laneBridgeAnswerMarginMs as number | undefined;
   const requestPreBudgetMs = values.requestPreBudgetMs as number | undefined;

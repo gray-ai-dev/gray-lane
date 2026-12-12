@@ -682,11 +682,14 @@ func (v *vm) session(ctx context.Context, e *vmEntry, token attachToken) error {
 }
 
 // serveStream pipes one stream to the lane (§3.1 layer 3). Above cfg.acceptBacklog streams still connecting, the
-// stream is refused (§3.4, fault test 15): it closes without the ready byte.
+// stream is refused (§3.4, fault test 15): it gets fullByte in place of the ready byte and closes. A stream whose lane
+// dial fails closes without either.
 func (v *vm) serveStream(stream *yamux.Stream) {
 	select {
 	case v.backlog <- struct{}{}:
 	default:
+		_ = stream.SetWriteDeadline(time.Now().Add(v.cfg.writeTimeout))
+		_, _ = stream.Write([]byte{fullByte})
 		_ = stream.Close()
 		return
 	}

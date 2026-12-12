@@ -454,9 +454,11 @@ func (e *entry) serveAttach(w http.ResponseWriter, r *http.Request) {
 	e.drop(s)
 }
 
-// pick is the session a CONNECT uses: the pinned sessions of (relay, keyset) in turn (§3.4); attest mode may also
-// take an unverified one, pinned first, then co-signed, then unsigned (§3.3).
-func (e *entry) pick(relay, keyset string, attest bool) *entrySession {
+// pick is the session a CONNECT uses, with one of its stream slots taken (maxStreamsPerSession): the pinned
+// sessions of (relay, keyset) in turn (§3.4), starting at the next one and moving on past a full one; attest mode may
+// also take an unverified one, pinned first, then co-signed, then unsigned (§3.3). The code is the refusal when none
+// is returned: peer_session_missing when (relay, keyset) has no session, peer_session_full when every one is full.
+func (e *entry) pick(relay, keyset string, attest bool) (*entrySession, string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var pinned, cosigned, unverified []*entrySession
@@ -481,11 +483,17 @@ func (e *entry) pick(relay, keyset string, attest bool) *entrySession {
 		}
 	}
 	if len(candidates) == 0 {
-		return nil
+		return nil, codeSessionMissing
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].id < candidates[j].id })
 	e.next++
-	return candidates[e.next%uint64(len(candidates))]
+	for i := range candidates {
+		s := candidates[(e.next+uint64(i))%uint64(len(candidates))]
+		if s.tryAcquireStream(int64(e.cfg.maxStreamsPerSession)) {
+			return s, ""
+		}
+	}
+	return nil, codeSessionFull
 }
 
 func (e *entry) logStreamOpen(s *entrySession, acked bool, d time.Duration, code string) {
@@ -517,8 +525,13 @@ func (e *entry) openStream(ctx context.Context, s *entrySession) (net.Conn, stri
 	var ready [1]byte
 	if _, err := io.ReadFull(stream, ready[:]); err != nil || ready[0] != readyByte {
 		_ = stream.Close()
-		e.logStreamOpen(s, false, e.now().Sub(start), codeSessionRefused)
-		return nil, codeSessionRefused
+		code := codeSessionRefused
+		if err == nil && ready[0] == fullByte {
+			// The VM's accept backlog was full (vm.serveStream): capacity, not a fault of the hop.
+			code = codeSessionFull
+		}
+		e.logStreamOpen(s, false, e.now().Sub(start), code)
+		return nil, code
 	}
 	if !stop() || ctx.Err() != nil {
 		_ = stream.Close()
@@ -541,13 +554,12 @@ func (e *entry) serveConnect(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusBadRequest, codeConnectInvalid)
 		return
 	}
-	s := e.pick(relays[0], keyset, attest)
+	s, refusal := e.pick(relays[0], keyset, attest)
 	if s == nil {
-		refuse(w, http.StatusServiceUnavailable, codeSessionMissing)
-		return
-	}
-	if !s.tryAcquireStream(int64(e.cfg.maxStreamsPerSession)) {
-		refuse(w, http.StatusServiceUnavailable, codeSessionRefused)
+		if refusal == codeSessionFull && e.logf != nil {
+			e.logf("gray-peerlink: stream_open relay=%s keyset=%s acked=false duration_ms=0 code=%s", relays[0], keyset, refusal)
+		}
+		refuse(w, http.StatusServiceUnavailable, refusal)
 		return
 	}
 	defer s.streams.Add(-1)
@@ -841,6 +853,11 @@ func (e *entry) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	defer s.streams.Add(-1)
 	stream, code := e.openStream(r.Context(), s)
 	if stream == nil {
+		// A relay's tunnel keeps the answers it was given before peer_session_full: the VM's full backlog is still a
+		// refused stream here (README "GET /v1/tunnel"); only egress's CONNECT tells capacity apart.
+		if code == codeSessionFull {
+			code = codeSessionRefused
+		}
 		refuse(w, http.StatusServiceUnavailable, code)
 		return
 	}

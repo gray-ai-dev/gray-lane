@@ -30,12 +30,15 @@ export { type JsonChange, type JsonPath, dropNullsInFrame, editJson, jsonPointer
 export { REPAIR_COMPLETE_BYTES, REPAIR_SITE_BYTES, RepairSites } from "./repair.ts";
 export {
   ProtocolStreamDecoder,
+  RESPONSES_NON_CONTENT_METADATA_EVENTS,
+  type ResponsesNonContentMetadataEvent,
   STREAM_CALL_BYTES,
   STREAM_FRAGMENT_BYTES,
   STREAM_ITEM_BYTES,
   argumentText,
   argumentValue,
   isKeepAlive,
+  isResponsesNonContentMetadataEvent,
   mergeJson,
   parseStreamEvent,
   rawUsage,
@@ -103,6 +106,7 @@ export {
   geminiKey,
   geminiObjectMut,
   geminiProtoName,
+  hasMediaInput,
   outputCandidateCount,
   parseClientBody,
   parseRequest,
@@ -140,6 +144,7 @@ export {
 export {
   type BodyLayout,
   type LayoutListener,
+  type LocateMembersOptions,
   type MemberSpan,
   OPENAI_LINKING_FIELDS,
   Overlay,
@@ -200,11 +205,13 @@ export {
   flattenNamespacedTool,
   hasGeminiModelFunctionResponse,
   hasResponsesV4Features,
+  hasTranslationV5Features,
   scrubNative,
   toolCallIdInner,
   translateRequest,
   translateRequestV2,
   translateRequestV3,
+  translateRequestV4,
   translateResponse,
 } from "./translate/index.ts";
 export { applyOutputCapV1, translateRequestV1, type TranslatedRequestV1 } from "./translate-v1/index.ts";

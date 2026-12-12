@@ -4,6 +4,8 @@ import {
   BRIDGE_ERROR_OVERLOADED_HEADER,
   BRIDGE_ERROR_RESET_HEADER,
   BRIDGE_ERROR_RETRYABLE_HEADER,
+  BRIDGE_REQUEST_ID_HEADER,
+  BRIDGE_REQUEST_ID_PATTERN,
   BRIDGE_REQUEST_MAX_BYTES,
   bridgeResponseMaxBytes,
   BridgeWireError,
@@ -12,6 +14,7 @@ import {
   parseBridgeErrorCodeHeader,
   parseBridgeErrorFlagHeader,
   parseBridgeRequest,
+  parseBridgeRequestIdHeader,
   parseBridgeResponse,
   signBridgeRequest,
   type BridgeCall,
@@ -234,6 +237,14 @@ export function parseBridgeUnrecognizedKeys(bytes: Uint8Array, expectedPath: rea
  * its snapshot path against it (bridge-3). Re-exported here for the callers that read it. */
 export { LANE_BRIDGE_CALL_MS };
 
+/** Header used to propagate lane-minted request correlation ids across `gateway/entry -> lane-bridge` hops. */
+export { BRIDGE_REQUEST_ID_HEADER, BRIDGE_REQUEST_ID_PATTERN };
+
+/** Returns a validated lane-minted `x-request-id` (compact lowercase RFC 9562 UUIDv7), or undefined when absent or malformed. */
+export function sanitizeBridgeRequestId(value: string | null | undefined): string | undefined {
+  return parseBridgeRequestIdHeader(value);
+}
+
 /** What a remote client needs to place calls: a base URL, the lane key and a transport. */
 export interface BridgeClientOptions {
   /**
@@ -253,6 +264,8 @@ export interface BridgeClientOptions {
   readonly timeoutMs?: number;
   /** Invoked with the clock reading whenever a bridge RPC completes with a valid 2xx response document. */
   readonly onOk?: (atMs: number) => void;
+  /** Optional public request id (`x-request-id`) or getter attached to outbound bridge calls for trace correlation. */
+  readonly requestId?: string | (() => string | undefined);
 }
 
 interface BridgeBase {
@@ -263,6 +276,7 @@ interface BridgeBase {
   readonly now: () => number;
   readonly timeoutMs: number;
   readonly onOk?: (atMs: number) => void;
+  readonly requestId?: string | (() => string | undefined);
 }
 
 function normalize(options: BridgeClientOptions): BridgeBase {
@@ -279,6 +293,7 @@ function normalize(options: BridgeClientOptions): BridgeBase {
     now: options.now ?? (() => Date.now()),
     timeoutMs: options.timeoutMs ?? LANE_BRIDGE_CALL_MS,
     ...(options.onOk === undefined ? {} : { onOk: options.onOk }),
+    ...(options.requestId === undefined ? {} : { requestId: options.requestId }),
   };
 }
 
@@ -316,6 +331,7 @@ export abstract class BridgeClient {
       readonly signal?: AbortSignal;
       readonly timeoutMs?: number;
       readonly headers?: Readonly<Record<string, string>>;
+      readonly requestId?: string;
       readonly readUnrecognizedKeysOn400?: boolean | readonly string[];
       readonly readStackReportDowngradesOn400?: boolean;
     } = {},
@@ -334,7 +350,24 @@ export abstract class BridgeClient {
       signingKey: this.inner.signingKey,
       ...(options.headers === undefined ? {} : { extraHeaders: options.headers }),
     });
-    const headers = options.headers === undefined ? signed : { ...options.headers, ...signed };
+    const callerRequestIdKey =
+      options.headers === undefined
+        ? undefined
+        : Object.keys(options.headers).find((k) => k.toLowerCase() === BRIDGE_REQUEST_ID_HEADER);
+    const propagatedRequestId = sanitizeBridgeRequestId(
+      options.requestId ??
+        (callerRequestIdKey === undefined ? undefined : options.headers![callerRequestIdKey]) ??
+        (typeof this.inner.requestId === "function" ? this.inner.requestId() : this.inner.requestId),
+    );
+    const callerHeaders =
+      options.headers === undefined || callerRequestIdKey === undefined
+        ? options.headers
+        : Object.fromEntries(Object.entries(options.headers).filter(([k]) => k.toLowerCase() !== BRIDGE_REQUEST_ID_HEADER));
+    const headers: Record<string, string> = {
+      ...(callerHeaders === undefined ? {} : callerHeaders),
+      ...(propagatedRequestId !== undefined ? { [BRIDGE_REQUEST_ID_HEADER]: propagatedRequestId } : {}),
+      ...signed,
+    };
     const url = `${this.inner.base}${call.path}`;
     let response: Response;
     const controller = new AbortController();

@@ -1,4 +1,4 @@
-import { ApiError } from "@gray/errors";
+import { ApiError, CLIENT_RETRY_AFTER_MAX_SECONDS } from "@gray/errors";
 import { requestLimit } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
 import type { AnswerShare } from "../retained.ts";
@@ -49,7 +49,11 @@ export const CF_COUNT_TOKENS_JSON_HELD_MAX_BYTES = 64 * MIB;
 /** Threshold above which held JSON bodies consume a bounded large-body concurrency slot (>4 MiB). */
 export const LARGE_BODY_THRESHOLD_BYTES = 4 * MIB;
 
-/** Retry-After seconds returned on 503 `gateway_capacity` when large-body concurrency is saturated. */
+/**
+ * Retry-After seconds of every `gateway_capacity` of the memory Gray holds requests in: the 503 when large-body
+ * concurrency is saturated and the 429 when the memory budget of requests in flight cannot hold one now
+ * ({@link gatewayMemoryCapacityError}). Both free as soon as a request in flight is handed on or ends.
+ */
 export const LARGE_BODY_RETRY_AFTER_SECONDS = 2;
 
 /** Maximum concurrent >4 MiB held JSON bodies per confidential entry CVM isolate. */
@@ -165,12 +169,53 @@ export function cfCountTokensBodyCap(
   return Math.min(Number(requestLimit(protocol)), bound);
 }
 
+/**
+ * 429 `gateway_capacity` (`limit_source: gateway_memory`): the memory budget of requests in flight cannot hold this one
+ * now (a body, a form, an answer, the tool-call ids it opens, egress's in-flight body budget). The one place such a
+ * refusal is built, so every one carries the same `retry-after` as the 503 below: the room comes back as soon as one
+ * request in flight is handed on or ends. Gray's limit, free, no route blamed.
+ */
+export function gatewayMemoryCapacityError(): ApiError {
+  return new ApiError(429, "gateway_capacity").withRetryAfter(BigInt(LARGE_BODY_RETRY_AFTER_SECONDS)).withMeta("limit_source", "gateway_memory");
+}
+
 /** 503 `gateway_capacity` with `Retry-After` returned when concurrent >4 MiB large-body admission is saturated. */
 export function largeBodyCapacityError(): ApiError {
   return new ApiError(503, "gateway_capacity")
     .withRetryAfter(BigInt(LARGE_BODY_RETRY_AFTER_SECONDS))
     .withMeta("limit_source", "gateway_large_body_concurrency")
     .withMessage("Gray is currently handling the maximum number of concurrent large request bodies (>4 MiB). Retry shortly.");
+}
+
+/**
+ * peerlink refused the hop's stream (deploy/tee/peerlink README "Answers"). `peer_session_full`: every session of the
+ * boot at its stream cap, or the VM's accept backlog full. `peer_session_refused` (a peerlink before it sent
+ * `peer_session_full`, or the rest): the entry's per-session stream cap was
+ * full (`-max-streams-per-session`, 512 a session, two sessions to a VM), the VM's accept backlog was full, or the VM's
+ * lane did not take the local connection within `-stream-open-timeout`. Load at the hop, or the VM refusing for its own
+ * state: the request goes to the next peer or route, and with none left the client gets the stack's capacity (503,
+ * Retry-After). It never rests the peer, since resting a healthy stack VM under load turns its load into "no route" for
+ * every request (d053e2dd, 2026-12-10). A VM whose lane never answers is not rested by it either, as `usable` already
+ * let it back on this code; its other dials (attestation, probes) still rest it.
+ */
+/** peerlink's own word for its stream caps (every session of the boot full, or the VM's accept backlog full). */
+export const PEER_SESSION_FULL_CODE = "peer_session_full";
+export const PEER_CAPACITY_CODES: ReadonlySet<string> = new Set([PEER_SESSION_FULL_CODE, "peer_session_refused"]);
+
+/**
+ * 503 `gateway_capacity` (`limit_source: stack_capacity`) with `Retry-After` returned when a stack VM refuses
+ * a request for capacity (`503 peer_overloaded`, `dialed: false`) and no other candidate route remains.
+ * Invalid or absent `retryAfterSeconds` falls back to {@link LARGE_BODY_RETRY_AFTER_SECONDS}, and excessive
+ * values are capped at `CLIENT_RETRY_AFTER_MAX_SECONDS`.
+ */
+export function stackPeerCapacityError(retryAfterSeconds?: number): ApiError {
+  const seconds =
+    retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 1
+      ? Math.min(Math.ceil(retryAfterSeconds), CLIENT_RETRY_AFTER_MAX_SECONDS)
+      : LARGE_BODY_RETRY_AFTER_SECONDS;
+  return new ApiError(503, "gateway_capacity")
+    .withRetryAfter(BigInt(seconds))
+    .withMeta("limit_source", "stack_capacity");
 }
 
 /** Builds a `BodyLimits.largeBody` gate backed by `share.acquireLargeBody(maxConcurrent)`. */
@@ -211,7 +256,7 @@ export const LANE_JSON_HELD_MAX_BYTES = 128 * 1024 * 1024;
  */
 export const STACK_JSON_HELD_MAX_BYTES = 128 * 1024 * 1024;
 
-/** Maximum fraction of the isolate's JSON request-body pool any single owner may hold concurrently (64 MiB entry, 64 MiB stack). */
+/** Maximum fraction of the entry isolate's JSON request-body pool any single workspace may hold concurrently (64 MiB of 128 MiB; stack VMs enforce only the total pool). */
 export const LANE_JSON_OWNER_SHARE = 0.5;
 
 /** Resolved global and per-owner JSON request-body pool bounds for a confidential lane isolate. */

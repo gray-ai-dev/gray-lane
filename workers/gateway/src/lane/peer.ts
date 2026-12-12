@@ -7,6 +7,7 @@ import {
   checkPeerDebugEnvelope,
   checkPeerEnvelope,
   collateralNextUpdateMs,
+  LANE_BACKGROUND_CALL_MS,
   PEER_ISSUED_SKEW_MS,
   type CollateralCa,
   type CollateralDto,
@@ -61,15 +62,19 @@ export const LISTS_REFRESH_MS = 30 * 60_000;
  */
 export const LIST_REREAD_MS = 30_000;
 
+/** What BRIDGE_READ_HOLD_MS adds to a background read's own bound before the read is let go. */
+export const BRIDGE_READ_HOLD_MARGIN_MS = 5_000;
+
 /**
  * How long a read of a list or a collateral document from the bridge is shared with later callers before one lets it
- * go and reads again: the read's own bound (`remote/background.ts` BACKGROUND_CALL_MS, 15 s) and a margin. A read and
+ * go and reads again: the read's own bound (`remote/background.ts` BACKGROUND_CALL_MS, `@gray/lane-wire`'s
+ * LANE_BACKGROUND_CALL_MS, 15 s) and a margin (BRIDGE_READ_HOLD_MARGIN_MS), 20 s. A read and
  * its timer belong to the fetch that started it, often one that does not wait for it (`list` refreshing a stale copy):
  * once that fetch's context ends, neither settles (D116 (c)), and a read shared without a bound kept every later read
  * of the isolate waiting on it (production 2026-11-06: the VM's list read again for a new entry release never settled,
  * and its entry link waited on it until the VM restarted).
  */
-export const BRIDGE_READ_HOLD_MS = 20_000;
+export const BRIDGE_READ_HOLD_MS = LANE_BACKGROUND_CALL_MS + BRIDGE_READ_HOLD_MARGIN_MS;
 
 /** The checks a release the held list does not name yet fails (`@gray/lane-verify` attestation.ts): read again first. */
 const LIST_MISSES: ReadonlySet<string> = new Set(["compose_hash_allowlist", "os_image_hash_allowlist"]);

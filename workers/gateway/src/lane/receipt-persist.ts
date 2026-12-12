@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { KeyedPublicKey, SignedReceipt } from "@gray/attest";
 import { RECEIPT_OBJECT_MAX_BYTES, RECEIPTS_GET_MAX_KEYS, RECEIPTS_PUT_MAX_OBJECTS, type ReceiptObject } from "@gray/lane-wire";
 import type { StoredPeerAttempt } from "./peer-model.ts";
@@ -208,7 +209,7 @@ export class ReceiptPersister implements PersistedReceipts {
   constructor(options: ReceiptPersisterOptions) {
     this.#options = options;
     this.#sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
   }
 
   /** Whether receipts are persisted now: the key is the app's. */

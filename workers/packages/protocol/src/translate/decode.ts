@@ -141,9 +141,27 @@ export interface DecodeOptions {
   /**
    * Accept OpenAI Responses `namespace` tool groups, `defer_loading: false`, `function_call` /
    * `tool_choice` `namespace` fields, and offline `web_search` (`external_web_access: false`,
-   * dropped as `web_search`) (`gray-lane-translation-v4`, live). `false` keeps `v2` and `v3` frozen.
+   * dropped as `web_search`) (`gray-lane-translation-v4` and later). `false` keeps `v2` and `v3` frozen.
    */
   readonly acceptResponsesCodexTools?: boolean;
+  /**
+   * Accept an OpenAI Responses `web_search` tool whose `external_web_access` is `true` or not stated, dropped as
+   * `web_search` like the offline one (`gray-lane-translation-v5`, live). The model on the other API cannot search, so
+   * the tool is taken out and named. `false` keeps `v2` to `v4` frozen, refusing it as a built-in tool.
+   */
+  readonly acceptLiveWebSearch?: boolean;
+  /**
+   * Accept an Anthropic Messages top-level `context_management` that is not null, dropped as `context_management`
+   * (`gray-lane-translation-v5`, live): no other API edits the context on the server. `false` keeps `v2` to `v4`
+   * frozen, refusing it as an unsupported field.
+   */
+  readonly acceptMessagesContextManagement?: boolean;
+  /**
+   * Accept `parts` on a Gemini `functionResponse` (`gray-lane-translation-v5`, live): inline images
+   * (`inlineData` with an `image/*` type) become images of the tool result, after its text. `false` keeps `v2` to `v4`
+   * frozen, refusing any `parts` member.
+   */
+  readonly acceptGeminiFunctionResponseParts?: boolean;
 }
 
 const RESPONSES_WEB_SEARCH_KEYS: readonly string[] = [
@@ -156,6 +174,13 @@ const RESPONSES_WEB_SEARCH_KEYS: readonly string[] = [
 
 function isOfflineResponsesWebSearch(t: JsonObject): boolean {
   return get(t, "type") === "web_search" && get(t, "external_web_access") === false;
+}
+
+/** A Responses `web_search` tool that may search the web: `external_web_access` is `true`, null or absent. */
+function isLiveResponsesWebSearch(t: JsonObject): boolean {
+  if (get(t, "type") !== "web_search") return false;
+  const access = present(get(t, "external_web_access"));
+  return access === undefined || access === true;
 }
 
 /**
@@ -225,6 +250,89 @@ export function hasGeminiModelFunctionResponse(body: Json): boolean {
   return false;
 }
 
+/**
+ * The `functionResponse` of a Gemini part (either spelling) as the decoder reads it, or undefined: a part that also
+ * carries `text` or a `functionCall` is read as that, and its `functionResponse` is not looked at.
+ */
+function geminiFunctionResponseOf(part: Json): Json | undefined {
+  if (!isObject(part)) return undefined;
+  const names = Object.keys(part).map(camel);
+  if (names.includes("text") || names.includes("functionCall")) return undefined;
+  return get(part, "functionResponse") ?? get(part, "function_response");
+}
+
+/**
+ * Whether a request needs `gray-lane-translation-v5`, the lowest translation that writes it: v2 to v4 refuse every
+ * request this answers true for (and v5 writes the same bytes as v4 for every other one). True when
+ * - `from` is OpenAI Responses and a `tools` entry is a `web_search` that may search the web (`external_web_access`
+ *   `true`, null or absent);
+ * - `from` is Anthropic Messages and top-level `context_management` is present and not null (null was always read as
+ *   absent);
+ * - `from` is Gemini and a `functionResponse` the decoder reads has a `parts` member, of any value (v2 to v4 refuse the
+ *   member itself);
+ * - `to` is OpenAI Chat or Gemini and a tool result carries an image: a Responses `function_call_output` whose
+ *   `output` lists an `input_image`, or an Anthropic `tool_result` whose `content` lists an `image` (a Chat tool message
+ *   carries text only, and a Gemini one images only through `parts`, above). v2 to v4 refuse those on the way out;
+ *   to Messages and Responses they always went, so those stay on the version that already writes them.
+ * Reads the body as the decoder does; a body the decoder refuses is never signed, whatever this answers.
+ */
+export function hasTranslationV5Features(from: Protocol, to: Protocol, body: Json): boolean {
+  if (!isObject(body)) return false;
+  switch (from) {
+    case "open_ai_responses": {
+      const tools = get(body, "tools");
+      if (isArray(tools) && tools.some((t) => isObject(t) && isLiveResponsesWebSearch(t))) return true;
+      if (to !== "open_ai_chat" && to !== "gemini") return false;
+      const input = get(body, "input");
+      return (
+        isArray(input) &&
+        input.some((item) => {
+          if (!isObject(item) || get(item, "type") !== "function_call_output") return false;
+          const output = get(item, "output");
+          return isArray(output) && output.some((c) => isObject(c) && get(c, "type") === "input_image");
+        })
+      );
+    }
+    case "anthropic_messages": {
+      if (present(get(body, "context_management")) !== undefined) return true;
+      if (to !== "open_ai_chat" && to !== "gemini") return false;
+      const messages = get(body, "messages");
+      return (
+        isArray(messages) &&
+        messages.some((m) => {
+          const content = isObject(m) ? get(m, "content") : undefined;
+          return (
+            isArray(content) &&
+            content.some((b) => {
+              if (!isObject(b) || get(b, "type") !== "tool_result") return false;
+              const c = get(b, "content");
+              return isArray(c) && c.some((x) => isObject(x) && get(x, "type") === "image");
+            })
+          );
+        })
+      );
+    }
+    case "gemini": {
+      const contents = get(body, "contents");
+      return (
+        isArray(contents) &&
+        contents.some((entry) => {
+          const parts = isObject(entry) ? get(entry, "parts") : undefined;
+          return (
+            isArray(parts) &&
+            parts.some((part) => {
+              const response = geminiFunctionResponseOf(part);
+              return isObject(response) && has(response, "parts");
+            })
+          );
+        })
+      );
+    }
+    default:
+      return false;
+  }
+}
+
 /** `request`: decodes a client request of `protocol` into the IR, or throws a Refusal. */
 export function decodeRequest(protocol: Protocol, body: Json, pathModel: string | undefined, options?: DecodeOptions): Request {
   const o = obj(body, "body");
@@ -243,13 +351,13 @@ export function decodeRequest(protocol: Protocol, body: Json, pathModel: string 
       chat(o, req);
       break;
     case "open_ai_responses":
-      responses(o, req, options?.acceptClientMetadata ?? true, options?.acceptResponsesCodexTools ?? true);
+      responses(o, req, options?.acceptClientMetadata ?? true, options?.acceptResponsesCodexTools ?? true, options?.acceptLiveWebSearch ?? true);
       break;
     case "anthropic_messages":
-      anthropic(o, req);
+      anthropic(o, req, options?.acceptMessagesContextManagement ?? true);
       break;
     case "gemini":
-      gemini(o, req, options?.acceptGeminiModelFunctionResponse ?? true);
+      gemini(o, req, options?.acceptGeminiModelFunctionResponse ?? true, options?.acceptGeminiFunctionResponseParts ?? true);
       break;
     default:
       throw feature("protocol");
@@ -631,7 +739,7 @@ function responsesFunctionTool(t: JsonObject, param: string, acceptDeferLoadingF
   return functionTool(f, param);
 }
 
-function responses(o: JsonObject, req: Request, acceptClientMetadata: boolean, acceptCodexTools: boolean): void {
+function responses(o: JsonObject, req: Request, acceptClientMetadata: boolean, acceptCodexTools: boolean, acceptLiveWebSearch: boolean): void {
   for (const [k, value] of members(o)) {
     const v = present(value);
     switch (k) {
@@ -696,11 +804,12 @@ function responses(o: JsonObject, req: Request, acceptClientMetadata: boolean, a
                 req.toolNamespaces.set(flatName, { namespace: nsName, name: fn.name });
                 req.tools.push({ ...fn, name: flatName });
               });
-            } else if (acceptCodexTools && isOfflineResponsesWebSearch(t)) {
+            } else if ((acceptCodexTools && isOfflineResponsesWebSearch(t)) || (acceptLiveWebSearch && isLiveResponsesWebSearch(t))) {
               for (const key of sortedKeys(t)) {
                 if (present(get(t, key)) === undefined) continue;
                 if (!RESPONSES_WEB_SEARCH_KEYS.includes(key)) throw feature(`${param}.${key}`);
               }
+              if (!isOfflineResponsesWebSearch(t)) req.droppedLiveWebSearch = true;
               req.dropped.add("web_search");
             } else {
               throw new Refusal(code.BUILTIN_TOOL, param);
@@ -982,7 +1091,7 @@ const ANTHROPIC_BUILTIN_BLOCKS: readonly string[] = [
   "container_upload",
 ];
 
-function anthropic(o: JsonObject, req: Request): void {
+function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean): void {
   let adaptive = false;
   let effortHint: string | undefined;
   for (const [k, value] of members(o)) {
@@ -1115,6 +1224,14 @@ function anthropic(o: JsonObject, req: Request): void {
       case "container":
       case "mcp_servers":
         if (v !== undefined) throw new Refusal(code.BUILTIN_TOOL, k);
+        break;
+      case "context_management":
+        // Server-side context editing (clearing old tool results, compaction): no other API does it, so the
+        // conversation goes as the client sent it and the field is named. Its shape is not read.
+        if (v !== undefined) {
+          if (!acceptContextManagement) throw feature(k);
+          req.dropped.add("context_management");
+        }
         break;
       default:
         if (v !== undefined) throw feature(k);
@@ -1378,7 +1495,7 @@ export function jsonSchema(schema: Json): Json {
 const I64_MIN = -9223372036854775808n;
 const I64_MAX = 9223372036854775807n;
 
-function gemini(body: JsonObject, req: Request, acceptModelFunctionResponse: boolean): void {
+function gemini(body: JsonObject, req: Request, acceptModelFunctionResponse: boolean, acceptResponseParts: boolean): void {
   const o = fields(body, "body");
   for (const [k, value] of members(o)) {
     const v = present(value);
@@ -1536,7 +1653,7 @@ function gemini(body: JsonObject, req: Request, acceptModelFunctionResponse: boo
         if (role !== "user") throw invalid(pp);
         const f = fields(obj(get(part, "functionResponse"), pp), pp);
         for (const key of sortedKeys(f)) {
-          if (!["id", "name", "response"].includes(key)) throw feature(`${pp}.functionResponse.${key}`);
+          if (!["id", "name", "response"].includes(key) && !(acceptResponseParts && key === "parts")) throw feature(`${pp}.functionResponse.${key}`);
         }
         const name = text(get(f, "name"), `${pp}.functionResponse.name`);
         const idValue = present(get(f, "id"));
@@ -1573,7 +1690,8 @@ function gemini(body: JsonObject, req: Request, acceptModelFunctionResponse: boo
         } else {
           textContent = toJsonString(response);
         }
-        parts.push({ kind: "result", result: { id, name, content: [{ kind: "text", text: textContent }], isError } });
+        const images = acceptResponseParts ? geminiResponseImages(present(get(f, "parts")), `${pp}.functionResponse.parts`) : [];
+        parts.push({ kind: "result", result: { id, name, content: [{ kind: "text", text: textContent }, ...images], isError } });
       } else if (has(part, "inlineData")) {
         const d = fields(obj(get(part, "inlineData"), pp), pp);
         const media = text(get(d, "mimeType"), pp);
@@ -1594,6 +1712,33 @@ function gemini(body: JsonObject, req: Request, acceptModelFunctionResponse: boo
       }
     });
     req.turns.push({ role, parts });
+  });
+}
+
+/**
+ * A Gemini `functionResponse.parts` list (`gray-lane-translation-v5`): each entry an inline image (`inlineData`, an
+ * `image/*` type, its `data`; a `displayName` is read and not used). A file by reference, audio or another type, and
+ * any other member (as `willContinue` or `scheduling` on the response) are refused. Null or absent: none.
+ */
+function geminiResponseImages(value: Json | undefined, p: string): ResultPart[] {
+  if (value === undefined) return [];
+  return arr(value, p).map((item, j): ResultPart => {
+    const pp = `${p}[${j}]`;
+    const part = fields(obj(item, pp), pp);
+    for (const key of sortedKeys(part)) {
+      if (key === "fileData") throw new Refusal(code.FILE, pp);
+      if (key !== "inlineData") throw feature(`${pp}.${key}`);
+    }
+    const d = fields(obj(get(part, "inlineData"), `${pp}.inlineData`), `${pp}.inlineData`);
+    for (const key of sortedKeys(d)) {
+      if (!["mimeType", "data", "displayName"].includes(key)) throw feature(`${pp}.inlineData.${key}`);
+    }
+    const name = present(get(d, "displayName"));
+    if (name !== undefined) text(name, `${pp}.inlineData.displayName`);
+    const media = text(get(d, "mimeType"), `${pp}.inlineData.mimeType`);
+    if (media.startsWith("audio/")) throw new Refusal(code.AUDIO, pp);
+    if (!media.startsWith("image/")) throw new Refusal(code.FILE, pp);
+    return { kind: "image", image: { kind: "data", mediaType: media, data: text(get(d, "data"), `${pp}.inlineData.data`) } };
   });
 }
 

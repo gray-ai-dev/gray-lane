@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { sha256BareHex } from "@gray/attest";
 import { parsePlain as parsePlainJson, toJsonString } from "@gray/json";
 import { floorMinute, PROXY_CHECK_CODES, PROXY_CHECK_RESULTS_MAX, type EntryRefusalCounters, type PendingProxyCheck, type ProxyCheckCode, type ProxyCheckResult, type StackConfigAnswer, type StackConfigDocument, type StackReportVault } from "@gray/lane-wire";
@@ -127,6 +128,11 @@ export interface StackConfigServiceOptions {
    * vault could not yet reload (for example the snapshot has not propagated yet) so the next poll retries.
    */
   readonly onRelayRestored?: (relayId: string) => boolean | void | Promise<boolean | void>;
+  /**
+   * Called with each `stack.config` answer's `relay_record` (null when it carries none): the relay's own record when it
+   * is a group's dedicated relay, which the snapshot this VM reads does not name (`MutableRelayRegistry.setStackRecord`).
+   */
+  readonly onRelayRecord?: (relayId: string, record: { readonly signing_public_key: string } | null) => void;
   /**
    * P2c-2, review 11-09: the KMS lease bound each table is pushed with (`LEASE_UNTIL_HEADER` + `LEASE_TTL_HEADER`),
    * egress's own bound on the table; a changed bound is a new push. Absent without a lease (phase 1): no header.
@@ -266,7 +272,7 @@ export class StackConfigService implements StackRelayConfigProvider {
 
   constructor(options: StackConfigServiceOptions) {
     this.#options = options;
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
     this.#maxStaleMs = options.maxStaleMs ?? STACK_CONFIG_MAX_STALE_MS;
   }
 
@@ -302,7 +308,15 @@ export class StackConfigService implements StackRelayConfigProvider {
     this.#log({ level: "error", event: "lane_stack_violation", relay_id: this.#options.relayId, kind: found.kind, code: found.code, field: found.field, request_id: requestId });
     const health = this.#options.health;
     if (health === undefined) return;
-    const held = health.hold({ id: randomHex32(), kind: found.kind, code: found.code, field: found.field, request_id: requestId, at_minute_ms: floorMinute(now) });
+    const held = health.hold({
+      id: randomHex32(),
+      kind: found.kind,
+      code: found.code,
+      field: found.field,
+      request_id: requestId,
+      at_minute_ms: floorMinute(now),
+      ...(found.toolsUrlSubfields === true ? { tools_url_subfields: true } : {}),
+    });
     if (held && ctx !== undefined) ctx.waitUntil(this.refresh());
   }
 
@@ -609,6 +623,7 @@ export class StackConfigService implements StackRelayConfigProvider {
         this.#metadata = answer.config;
         this.#have = answer.version;
       }
+      this.#options.onRelayRecord?.(relayId, answer.relay_record ?? null);
       if (this.#metadata !== null) this.#lastConfigAt = this.#options.now();
       this.#lastPollFailed = false;
       this.#absent = null;
@@ -879,6 +894,7 @@ export function laneStackService(
     readonly onSnapshot: (snapshot: Snapshot) => void;
     readonly onUnknownRelay: (relayId: string) => boolean;
     readonly onRelayRestored?: (relayId: string) => boolean | void | Promise<boolean | void>;
+    readonly onRelayRecord?: (relayId: string, record: { readonly signing_public_key: string } | null) => void;
     readonly now: () => number;
     /** P2c-2: the KMS lease's gate (`credentials` already reads through it); the report carries its state. Null without one. */
     readonly kmsLease?: KmsLeaseGate | null;
@@ -908,6 +924,7 @@ export function laneStackService(
     egress: options.egress,
     onUnknownRelay: options.onUnknownRelay,
     ...(options.onRelayRestored === undefined ? {} : { onRelayRestored: options.onRelayRestored }),
+    ...(options.onRelayRecord === undefined ? {} : { onRelayRecord: options.onRelayRecord }),
     now: options.now,
     ...(kmsLease === null ? {} : { leaseBound: () => kmsLease.egressBound() }),
     pollMs: options.pollMs,

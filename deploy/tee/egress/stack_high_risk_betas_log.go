@@ -63,6 +63,8 @@ func (t *highRiskBetaTracker) record(accountID, betaID string) (keyCount uint64,
 // in default relay_changes: "allow" mode. It records ONLY closed identifiers (event, mode, header, beta_id,
 // category), the opaque account_id, and monotonic counts — never raw user or relay header values.
 type highRiskBetaLog struct {
+	TS         string `json:"ts"`
+	Level      string `json:"level"`
 	Event      string `json:"event"`
 	Mode       string `json:"mode"`
 	AccountID  string `json:"account_id"`
@@ -75,6 +77,8 @@ type highRiskBetaLog struct {
 
 func (s *server) logHighRiskBeta(mode, accountID string, rule highRiskBetaRule, count, total uint64) {
 	payload, err := json.Marshal(highRiskBetaLog{
+		TS:         logTimestamp(s.clockNow()),
+		Level:      "warn",
 		Event:      stackHighRiskBetaObserveEvent,
 		Mode:       mode,
 		AccountID:  accountID,
@@ -188,6 +192,8 @@ func (t *excludeBetaTracker) record(accountID, header, valueID string) (keyCount
 // header, value_id, client_absent), an optional truncated hash for unknown tokens, the opaque account_id, and
 // monotonic counts — never raw user or relay header values.
 type excludeBetaLog struct {
+	TS           string `json:"ts"`
+	Level        string `json:"level"`
 	Event        string `json:"event"`
 	Mode         string `json:"mode"`
 	AccountID    string `json:"account_id"`
@@ -202,6 +208,8 @@ type excludeBetaLog struct {
 
 func (s *server) logExcludeBeta(mode, accountID, vendor, header, valueID, valueHash string, clientAbsent bool, count, total uint64) {
 	payload, err := json.Marshal(excludeBetaLog{
+		TS:           logTimestamp(s.clockNow()),
+		Level:        "warn",
 		Event:        stackExcludeBetaObserveEvent,
 		Mode:         mode,
 		AccountID:    accountID,

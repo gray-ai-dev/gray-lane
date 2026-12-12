@@ -7,6 +7,7 @@ import type { LaneStackVendor, OfficialVendor } from "@gray/lane";
 import type { PeerEndDto, PeerHeadDto } from "@gray/lane-wire";
 import { countReply, countUpstreamPath, type Protocol } from "@gray/protocol";
 import type { KeyRateCount } from "../key-rate.ts";
+import type { LaneFailureCode } from "../lane/dispatch-reasons.ts";
 import { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS } from "../lane/hooks.ts";
 import { CLIENT_NOT_ACCEPTED } from "../routes.ts";
 import type { PeerOutcome } from "./state.ts";
@@ -159,10 +160,10 @@ export function laneVendor(vendor: OfficialVendor): LaneStackVendor {
   return vendor === "chatgpt" ? "chatgpt_codex" : vendor;
 }
 
-export function laneFailureCode(error: unknown): string {
+export function laneFailureCode(error: unknown): LaneFailureCode {
   if (typeof error === "object" && error !== null) {
     const code = (error as { readonly code?: unknown }).code;
-    if (typeof code === "string" && (LANE_CONNECTOR_CODES as readonly string[]).includes(code)) return code;
+    if (typeof code === "string" && (LANE_CONNECTOR_CODES as readonly string[]).includes(code)) return code as LaneFailureCode;
   }
   return "unknown";
 }

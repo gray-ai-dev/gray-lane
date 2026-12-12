@@ -53,3 +53,20 @@ export function pacingRetryAfterMsFromFeed(attempts: readonly PacingFeedAttemptS
   }
   return minMs;
 }
+
+/**
+ * Egress's all-active-accounts verdict on a route's pool (`POST /v1/stack/pacing/status`, `evaluatePacingStatusBatch`):
+ * `wait`, every account blocked by pacing or rate-limit cooling, the earliest opens in `ms`; `held`, every account held
+ * (a hold ends when a test of the model passes or its credential is replaced, never by waiting).
+ */
+export type StackPoolVerdict = { readonly kind: "wait"; readonly ms: number } | { readonly kind: "held" };
+
+/**
+ * Feed-side guard for a `held` verdict: the relay's calls egress saw for the request, if any, were all refused before
+ * acceptance as held (`stack_account_cooling`, `coolingKind` `hold`). A relay that asked egress nothing (it read the
+ * holds from `/cooling` and declined) passes. Any dialed call, or any other refusal, does not: then the decline may
+ * have another cause than the holds, and the entry is told nothing of them.
+ */
+export function heldFeed(attempts: readonly PacingFeedAttemptShape[]): boolean {
+  return attempts.every((attempt) => attempt.accepted === null && attempt.refused !== null && attempt.refused.code === "stack_account_cooling" && attempt.refused.coolingKind === "hold");
+}

@@ -21,6 +21,7 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
     [
       "no_verified_endpoint",
       "no_available_provider",
+      "private_pool_unavailable",
       "unsupported_capability",
       "all_endpoints_in_recovery",
       "provider_capacity_or_quote_unavailable",
@@ -58,6 +59,7 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "wrong_api_for_model",
       "context_length_exceeded",
       "provider_request_rejected",
+      "request_refused_by_routes",
       "model_refused",
       "setup_code_invalid",
       "setup_code_expired",

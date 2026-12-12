@@ -48,10 +48,12 @@ export function pricingOptionsFor(
     const passes = compacts ? 2n : 1n;
     inputUpperBound = (inputBound + extra + maxPrompt + laneExtra) * passes;
   }
+  const session = run.facts.privatePricingSession;
   return {
     features,
     inputUpperBound,
     modelLongContextThreshold: snapshot.models[model]?.longContextThreshold,
+    ...(session !== null ? { customerRateOverride: session.customerRate() } : {}),
   };
 }
 
@@ -73,7 +75,7 @@ export function size(
 ): { sizing: Sizing; routes: Route[]; bound: RateBound; toolReserve: bigint } | Unserved {
   const info = snapshot.models[canonical.model] ?? {};
   const big = (v: number | undefined) => (v === undefined ? undefined : BigInt(v));
-  const limits: ModelLimits = { window: big(info.window), maxOutput: big(info.maxOutput), longestOutput: big(info.longestOutput) };
+  const stated: ModelLimits = { window: big(info.window), maxOutput: big(info.maxOutput), longestOutput: big(info.longestOutput) };
   const largest = big(snapshot.largestWindow);
   // Gemini hosted tools inject unbounded `toolUsePromptTokenCount` into billed input_tokens, so body bytes cannot bound input.
   const geminiHostedToolUnbounded = upstreamProto === "gemini" && run.settlement.pricingFeatures.hostedTools.length > 0;
@@ -90,15 +92,18 @@ export function size(
   const reserve = laneAppendReserve(run, routes);
   const passes = compacts ? 2n : 1n;
   const effectiveCandidates = BigInt(candidates) * passes;
+  const feeBps = run.facts.privatePricingSession !== null ? 0 : (run.facts.privatePoolFeeBps ?? run.deps.cfg.platformFeeBps);
   for (;;) {
     const prompt = promptOverhead(routes, RESERVED_PROMPT_OVERHEAD_TOKENS);
     const output = outputOverhead(routes);
-    const routeTools = routes.map((r) => routeToolReserveMicrousd(r, run.settlement.pricingFeatures, run.deps.cfg.platformFeeBps));
+    const routeTools = routes.map((r) => routeToolReserveMicrousd(r, run.settlement.pricingFeatures, feeBps));
     const maxRouteTool = routeTools.reduce((a, b) => (b > a ? b : a), 0n);
     const heavierPrompt = routes.some((r) => (r.record.promptOverheadTokens === null ? RESERVED_PROMPT_OVERHEAD_TOKENS : BigInt(r.record.promptOverheadTokens)) < prompt);
     const heavierOutput = routes.some((r) => BigInt(r.record.outputOverheadTokens ?? 0) < output);
     const heavierTool = routeTools.some((t) => t < maxRouteTool);
     const lighter = heavierPrompt || heavierOutput || heavierTool;
+    // The cap Gray writes goes into the body before a route is picked, so it is the smallest any candidate declares.
+    const limits: ModelLimits = { ...stated, routeOutputCap: routeOutputCap(routes) };
     const hold: Hold = {
       requestedCap: stackRequestedCap(run, routes, canonical.max_output_tokens ?? undefined, snapshot.models),
       outputCandidates: effectiveCandidates,
@@ -162,7 +167,7 @@ export function size(
     const repriced = priceRoutes(
       keptRecords,
       billed(),
-      run.deps.cfg.platformFeeBps,
+      feeBps,
       run.routing.preference.maxPrice,
       pricingOptionsFor(run, snapshot, canonical.model, keptRecords, units, run.settlement.pricingFeatures, compacts, upstreamProto),
     );
@@ -172,6 +177,19 @@ export function size(
     bound = repriced.bound;
     toolReserve = repriced.toolReserve;
   }
+}
+
+/**
+ * The smallest output cap the routes declare (`RouteRecord.maxOutputTokens`, a mapping's `max_output_tokens`), which a
+ * request that states no limit is sent with at most (@gray/holds `defaultMaxOutput`); unset when none declares one.
+ */
+export function routeOutputCap(routes: readonly Route[]): bigint | undefined {
+  let least: number | undefined;
+  for (const r of routes) {
+    const cap = r.record.maxOutputTokens;
+    if (cap !== undefined && Number.isSafeInteger(cap) && cap >= 1 && (least === undefined || cap < least)) least = cap;
+  }
+  return least === undefined ? undefined : BigInt(least);
 }
 
 /**

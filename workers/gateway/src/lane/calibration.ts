@@ -1,3 +1,4 @@
+import { serializeStructuredLog } from "@gray/config/wide-log";
 import {
   DEFAULT_POLICY_LIMITS,
   LANE_BODY_MAX_BYTES,
@@ -161,9 +162,9 @@ export function calibrateLaneStep(configured: LaneStepSettings, options: LaneCal
   return { configured, calibrated, effective: { ...speed, stepMs: capBinds ? maxStepMs : configured.stepMs }, maxStepMs, capBinds };
 }
 
-/** The boot's one log line about the calibration: numbers only, nothing of a request or a binding. */
-export function calibrationLogLine(calibration: LaneStepCalibration): string {
-  return JSON.stringify({
+/** The boot's structured calibration log record: numbers only, nothing of a request or a binding. */
+export function calibrationLogRecord(calibration: LaneStepCalibration): Record<string, unknown> {
+  return {
     level: "info",
     event: "lane_policy_step_calibrated",
     configured_fuel_per_ms: calibration.configured.fuelPerMs,
@@ -181,5 +182,10 @@ export function calibrationLogLine(calibration: LaneStepCalibration): string {
     // F2 D130: the uncapped T of the largest input, and whether it raised the configured cap.
     max_step_ms: calibration.maxStepMs,
     cap_binds: calibration.capBinds,
-  });
+  };
+}
+
+/** The boot's one log line about the calibration: numbers only, nothing of a request or a binding. */
+export function calibrationLogLine(calibration: LaneStepCalibration): string {
+  return serializeStructuredLog(calibrationLogRecord(calibration));
 }

@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { parsePlain } from "@gray/json";
 import type { StackVaultCopy, StackVaultKind, StackVaultPair, StackVaultPutResult } from "@gray/lane-wire";
 import { z } from "zod";
@@ -107,7 +108,7 @@ export class LanePairCopy {
     this.#appId = options.appId;
     this.#bridge = options.bridge;
     this.#disk = options.disk;
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
     this.#background = options.background ?? ((work) => work);
   }
 

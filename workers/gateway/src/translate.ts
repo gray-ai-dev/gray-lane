@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS, entryTranslations, entryTranslationTargets, type EntryOffer } from "@gray/snapshot";
 import type { Protocol } from "@gray/protocol";
 import { PolicyError, TranslationPolicy } from "@gray/translation";
@@ -35,7 +36,7 @@ export function translationPolicy(snapshot: GatewaySnapshot): TranslationPolicy 
       policy = TranslationPolicy.parse(snapshot.translation);
     } catch (error) {
       if (!(error instanceof PolicyError)) throw error;
-      console.error(JSON.stringify({ level: "alert", event: "translation_policy_invalid", version: snapshot.version, message: error.message }));
+      emitStructuredLog({ level: "alert", event: "translation_policy_invalid", version: snapshot.version, message: error.message }, { stream: "error" });
     }
   }
   parsed = { version: snapshot.version, text: snapshot.translation, policy };

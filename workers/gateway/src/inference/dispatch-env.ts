@@ -2,6 +2,7 @@
  * What the dispatcher is given (`InferenceRun`, inference.ts): its plan and retry settings, the account-block gates, the
  * permit of each attempt and the candidates it waited on, and its waits.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { DECLINE_REST_MAX_BACKOFF_MS } from "@gray/endpoint";
 import { type RetryConfig, clientRetrying, stopOfSkip } from "@gray/errors";
 import { ROUTING_DISPATCH_SHARD_PATTERN } from "@gray/routing";
@@ -175,6 +176,7 @@ export function dispatchPlan(run: DispatchEnvRun, o: Dispatch): DispatchPlan {
     steered: run.routing.steeredAway,
     accountPool: (route) => laneAccountPool(run, route),
     lockOperatorOnDial: o.parsed.opaqueProviderState,
+    continuationPinned: run.admitting.pinned,
   };
 }
 
@@ -325,7 +327,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       for (const a of waiting) {
         if (run.admitting.awaitedProbes.has(a.route.record.endpointId)) continue;
         run.admitting.awaitedProbes.add(a.route.record.endpointId);
-        console.log(JSON.stringify({ level: "info", event: "awaited_recovery_probe", request_id: run.requestId, endpoint: a.route.record.endpointId }));
+        emitStructuredLog({ level: "info", event: "awaited_recovery_probe", request_id: run.requestId, endpoint: a.route.record.endpointId }, { stream: "log" });
       }
       // The record names the probes the failover waited on among its candidates, as the server's re-rank does
       // (`candidate_reason`; review r17-gateway-5 finding 36).
@@ -349,8 +351,11 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     },
     acquire: async (route, ticket) => {
       pendingPermitSkip = null;
-      // Failover never moves above the admitted bound.
+      // Failover never moves above the admitted bound or outside the reserved supplier-rate envelope.
       if (!withinBound(route, o.bound)) return { ok: false, label: "price_above_bound" };
+      if (run.facts.privatePricingSession !== null && !run.facts.privatePricingSession.allowsFailoverQuote(route.record.quote)) {
+        return { ok: false, label: "price_above_bound" };
+      }
       let acquired: HeadPermit;
       if (ticket !== null) {
         acquired = await acquire(run, route, requestKey, o.bodyRead, answerDeadline - clock(), { retryTicket: ticket.ticket, shard: ticket.shard, attempt: ticket.attempt });

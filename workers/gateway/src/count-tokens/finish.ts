@@ -2,6 +2,7 @@
  * The count's end (`CountTokensRun`, count-tokens.ts): which receipt the lane signs, the lane and peer receipts, and
  * the background work that signs them, reports the relay pick and emits the record once the client has its answer.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ReceiptBuilder, checkEventLog } from "@gray/attest";
 import { notWritten } from "@gray/content";
 import { stackBodyDigest } from "@gray/lane";
@@ -50,7 +51,7 @@ export function scheduleFinish(run: CountRunCore, record: RequestRecord, finishe
         delivery,
       });
     } catch (error) {
-      console.error(JSON.stringify({ level: "error", event: "count_tokens_finish_failed", request_id: run.requestId, ...failureNames(error) }));
+      emitStructuredLog({ level: "error", event: "count_tokens_finish_failed", request_id: run.requestId, ...failureNames(error) }, { stream: "error" });
     } finally {
       run.releaseLoad();
     }
@@ -84,7 +85,7 @@ export async function signLaneReceipt(run: CountRunCore, lane: LaneDeps, receipt
     lane.state.receipts.put(signed, run.laneOwner);
     persistReceipts(lane.state.receipts, run.ctx);
   } catch (error) {
-    console.error(JSON.stringify({ level: "error", event: "lane_finish_failed", request_id: run.requestId, receipt_id: receiptId, ...failureNames(error) }));
+    emitStructuredLog({ level: "error", event: "lane_finish_failed", request_id: run.requestId, receipt_id: receiptId, ...failureNames(error) }, { stream: "error" });
   }
 }
 
@@ -148,15 +149,13 @@ export async function finishPeer(run: CountRunCore, lane: LaneDeps, receiptId: s
     persistReceipts(lane.state.receipts, run.ctx);
   } catch (error) {
     const issues = builder === null ? [] : [...new Set(checkEventLog(builder.events()).map((issue) => issue.code))];
-    console.error(
-      JSON.stringify({
+    emitStructuredLog({
         level: "error",
         event: "lane_finish_failed",
         request_id: run.requestId,
         receipt_id: receiptId,
         ...failureNames(error),
         ...(issues.length > 0 ? { issues } : {}),
-      }),
-    );
+      }, { stream: "error" });
   }
 }

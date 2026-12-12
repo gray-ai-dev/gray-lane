@@ -86,7 +86,7 @@ export const STACK_FAULT_OWNER: Readonly<Record<StackFaultWhy, StackFaultBy>> = 
  *   availability failures.
  * - `"peer_hop_infra"`: our-side entry-to-VM hop transport, TLS, timeout, pin, session, abort, or
  *   audience mismatch (`peer_connect_failed`, `peer_timeout`, `peer_tls_failed`,
- *   `peer_session_missing`, `peer_session_refused`, `peer_unpinned`, `peer_pin_mismatch`,
+ *   `peer_session_missing`, `peer_session_refused`, `peer_session_full`, `peer_unpinned`, `peer_pin_mismatch`,
  *   `peer_aborted`, `peer_audience`). Excluded from route availability failures so entry-side
  *   or ambiguous hop issues never hide a route, while keeping route activity and attempt code
  *   records intact.
@@ -123,8 +123,54 @@ export const EGRESS_PEER_UNSENT_CODES = [
   "peer_timeout",
   "peer_session_missing",
   "peer_session_refused",
+  "peer_session_full",
 ] as const;
 export type EgressPeerUnsentCode = (typeof EGRESS_PEER_UNSENT_CODES)[number];
+
+/**
+ * Go egress's refusals of a relay's own call (S16, S18, S32: `deploy/tee/egress/errors.go`), held in parity by
+ * `deploy/tee/egress/stack_health_lists_test.go`: the body or headers the relay's software sent differ from the
+ * client's request where the relay standard keeps them (`stack_rewrite_refused`, `stack_header_refused`,
+ * `stack_high_risk_beta_refused`, the retired `stack_identity_mismatch`), or the relay sent it to an account of another
+ * vendor (`stack_route_refused`). The client's request did not cause any of them: a relay that passes one on before any
+ * vendor call answers for its route, and the stack VM sends no `relay_status` for it (`lane/backend.ts`), so the entry
+ * counts it against the route and goes to the next one rather than refusing the request.
+ */
+export const EGRESS_RELAY_CHANGE_REFUSAL_CODES = [
+  "stack_rewrite_refused",
+  "stack_header_refused",
+  "stack_high_risk_beta_refused",
+  "stack_identity_mismatch",
+  "stack_route_refused",
+] as const;
+export type EgressRelayChangeRefusalCode = (typeof EGRESS_RELAY_CHANGE_REFUSAL_CODES)[number];
+const EGRESS_RELAY_CHANGE_REFUSAL_SET: ReadonlySet<string> = new Set(EGRESS_RELAY_CHANGE_REFUSAL_CODES);
+
+/**
+ * The stack VM's `end.code` when Gray's own S18 check failed on a relay's call before any vendor call: egress's feed
+ * marks that `stack_rewrite_refused` without a path `check_failed` (an input of the entry's failed the check, or the
+ * check answered other than its acceptance), and the relay's body was never judged. Not the relay's fault and not the
+ * request's: the entry tries the next route and counts the attempt against nothing (`entry_egress_refusal`), and the
+ * stack VM alerts (`lane_stack_check_failed`). Sent only to an entry that reads `check_failed`; an older one gets
+ * `egress_control`, which it reads the same way.
+ */
+export const EGRESS_CHECK_FAILED_CODE = "egress_check_failed" as const;
+
+/** Whether `code`, a `refused` record's code in egress's feed, is a refusal of what the relay changed (`EGRESS_RELAY_CHANGE_REFUSAL_CODES`). */
+export function isEgressRelayChangeRefusal(code: string | null | undefined): code is EgressRelayChangeRefusalCode {
+  return typeof code === "string" && EGRESS_RELAY_CHANGE_REFUSAL_SET.has(code);
+}
+
+/**
+ * The word a receipt's `peer.failed` records for an unsent hop code. `peer_session_full` (peerlink's capacity refusal:
+ * every session of the boot at its stream cap, or the stack VM's accept backlog full) is recorded as
+ * `peer_session_refused`, which is true of it and is the word every published verifier takes: `PEER_FAILED_CODES` (and
+ * `lane-verify`'s grammar with it) stays as it is. The routing reads the wire code. Every other code is its own word.
+ * lane/IMPLEMENTATION_NOTES.md "peer.failed for a full session".
+ */
+export function peerFailedReceiptCode<C extends string>(code: C): C | "peer_session_refused" {
+  return code === "peer_session_full" ? "peer_session_refused" : code;
+}
 
 /** Stack VM's 503 overload refusal before any frame (`workers/gateway/src/lane/backend.ts` `peerOverloaded`). */
 export const PEER_OVERLOADED_CODE = "peer_overloaded" as const;
@@ -138,12 +184,14 @@ export type PeerPlanCode = (typeof PEER_PLAN_CODES)[number];
 
 export type KnownStackNotDialedCode =
   | EgressPeerRefusalCode
+  | EgressPeerUnsentCode
   | PeerFailedCode
   | PeerRefusalCode
   | PeerPlanCode
   | StackFaultWhy
   | typeof PEER_GATE_REFUSED
-  | typeof PEER_OVERLOADED_CODE;
+  | typeof PEER_OVERLOADED_CODE
+  | typeof EGRESS_CHECK_FAILED_CODE;
 
 /**
  * Exhaustive classification table for every producer code across Go egress (`EGRESS_PEER_REFUSAL_CODES`,
@@ -161,6 +209,7 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
   peer_tls_failed: "peer_hop_infra",
   peer_session_missing: "peer_hop_infra",
   peer_session_refused: "peer_hop_infra",
+  peer_session_full: "peer_hop_infra",
   peer_unpinned: "peer_hop_infra",
   peer_pin_mismatch: "peer_hop_infra",
   peer_aborted: "peer_hop_infra",
@@ -188,6 +237,7 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
   peer_body_mismatch: "entry_egress_refusal",
   attempt_ended: "entry_egress_refusal",
   egress_control: "entry_egress_refusal",
+  egress_check_failed: "entry_egress_refusal",
   entry_closed: "entry_egress_refusal",
   entry_internal: "entry_egress_refusal",
   timeout: "entry_egress_refusal",
@@ -230,12 +280,14 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
 export const KNOWN_STACK_NOT_DIALED_CODES: readonly KnownStackNotDialedCode[] = Object.freeze([
   ...new Set<KnownStackNotDialedCode>([
     ...EGRESS_PEER_REFUSAL_CODES,
+    ...EGRESS_PEER_UNSENT_CODES,
     ...PEER_FAILED_CODES,
     ...PEER_REFUSAL_CODES,
     ...PEER_PLAN_CODES,
     ...STACK_FAULT_WHYS,
     PEER_GATE_REFUSED,
     PEER_OVERLOADED_CODE,
+    EGRESS_CHECK_FAILED_CODE,
   ]),
 ]);
 

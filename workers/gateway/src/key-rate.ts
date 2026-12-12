@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { countOnce, type CountResult, type Region, type RetryTimers, type ShardCountTable, type ShardLocator } from "@gray/account";
 import { ApiError } from "@gray/errors";
 import { freeDisconnectThrottled, keyRateLimit } from "@gray/holds";
@@ -44,7 +45,7 @@ export interface KeyRateCount {
 /** `key_rate_count_failed`: with the workspace and the key on the Cloudflare gateway, without them at the entry. */
 function countFailed(o: KeyRateCount, code: string, extra: Readonly<Record<string, unknown>> = {}): void {
   const who = o.lane === true ? {} : { workspace: o.workspace, key: o.keyId };
-  console.warn(JSON.stringify({ level: "warn", event: "key_rate_count_failed", request_id: o.requestId, ...who, code, ...extra }));
+  emitStructuredLog({ level: "warn", event: "key_rate_count_failed", request_id: o.requestId, ...who, code, ...extra }, { stream: "warn" });
 }
 
 /** The one call (`@gray/account` `countOnce`); a call that threw is a shard that did not answer. */

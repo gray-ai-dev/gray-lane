@@ -3,6 +3,7 @@
  * files, its failure and refusal, its commit, the routes passed over, and the overlay and tool-call id issuer it is
  * sent with.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { FreeDisconnectClass } from "@gray/account";
 import { type AccountBlockGates, type BlockLease, type Outcome as EndpointOutcome, FREE_DELIVERY, type OutcomeMeasure } from "@gray/endpoint";
 import { ApiError, type AttemptFailure, type ClassifyContext, ERROR_BODY_LIMIT, type Next, type RefusedWith, type RestReading, type Outcome as RetryOutcome, agentRefusal, decideRest, signatureReference } from "@gray/errors";
@@ -218,6 +219,7 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     stream: run.facts.stream === true,
     measure,
     ...(est === null ? {} : { est }),
+    ...(attempt.totalTokens !== undefined && attempt.totalTokens > 0 ? { tokens: attempt.totalTokens } : {}),
     // The shard's view of the account-block gates hears the answer too (a refusal's block comes in `facts`).
     ...(outcome.kind === "success" && !answered ? { accountBlock: { kind: "served" as const, model: record.model, pattern: run.routing.pattern } } : {}),
     ...(attempt.committed ? { served: true } : {}),
@@ -569,12 +571,25 @@ export function committedFailureEvidence(run: AttemptRun, attempt: Attempt, code
  * evidence: its answer carries the tool's results (search results, fetched pages, a generated image), which no
  * output token pays for.
  */
-export function bodyPastOutputLimit(run: AttemptRun, attempt: Attempt): "upstream_answer_exceeds_limit" | "upstream_body_limit" {
-  if (run.admitting.dispatcher?.plan.scope === "side_effect") return "upstream_body_limit";
+/**
+ * Records traffic evidence (`pastOutputLimit`) when an attempt's answer exceeded the bytes allowed by
+ * its request's output limit (`limit_source: request_output_limit`), whether buffered or streamed.
+ * Returns `false` and records nothing for requests declaring upstream-executed tools (`side_effect`),
+ * whose answers carry tool results that no output token pays for.
+ *
+ * Callers on the confidential entry must call this before `endAttempt` so `laneProviderFailure` marks
+ * `attempt.providerFailure = true` before the route attempt record is written.
+ */
+export function recordPastOutputLimit(run: AttemptRun, attempt: Attempt): boolean {
+  if (run.admitting.dispatcher?.plan.scope === "side_effect") return false;
   const evidence = attempt.evidence;
   if (evidence !== undefined && run.traffic !== null) run.traffic.pastOutputLimit(evidence, run.deps.clock());
   else if (evidence !== undefined && run.laneFailures !== null) laneProviderFailure(attempt, run.laneFailures.pastOutputLimit(evidence));
-  return "upstream_answer_exceeds_limit";
+  return true;
+}
+
+export function bodyPastOutputLimit(run: AttemptRun, attempt: Attempt): "upstream_answer_exceeds_limit" | "upstream_body_limit" {
+  return recordPastOutputLimit(run, attempt) ? "upstream_answer_exceeds_limit" : "upstream_body_limit";
 }
 
 /**
@@ -600,6 +615,10 @@ export function failAttempt(
   routeAttemptCode?: RouteAttemptCode,
   keepActivity = false,
   routeAttemptRelayStatus?: number,
+  refusedPreDial = false,
+  skipSameRoute = false,
+  heldAnswer?: ApiError,
+  declineAnswer?: ApiError,
 ): void {
   // A later attempt that reached an upstream is the request's last answer in place of a stack relay's vendor error
   // passed over (`stackVendorPassedOver`); one that reached none (a connection, a relay's decline, Gray's own wait)
@@ -616,6 +635,10 @@ export function failAttempt(
     unsent,
     declined,
     ...(pacingRetryAfterMs === undefined ? {} : { pacingRetryAfterMs }),
+    ...(refusedPreDial ? { refusedPreDial: true } : {}),
+    ...(skipSameRoute ? { skipSameRoute: true } : {}),
+    ...(heldAnswer === undefined ? {} : { heldAnswer }),
+    ...(declineAnswer === undefined ? {} : { declineAnswer }),
     attempt: attempt.index,
     permit: attempt.permit,
     retry: attempt.next === "same_operator" || attempt.next === "same_route" || attempt.next === "second_opinion",
@@ -709,7 +732,7 @@ export function commit(run: AttemptRun, d: Dispatcher, attempt: Attempt): void {
     run.receipt.laneReceiptId ??= newLaneReceiptId();
   }
   // The attempt that answered is the last: the request path lets go of the body.
-  releaseRequestBody(run);
+  releaseRequestBody(run, attempt);
 }
 
 /**
@@ -809,7 +832,7 @@ export function settleHeld(run: AttemptRun, served: boolean): void {
     // refused share count and its streak and trip do not.
     run.ctx.waitUntil(notePermit(run.io.endpoints, run.deps.region, held.permit, failure, later.repeat, measure, run.facts.stream === true));
   }
-  console.log(JSON.stringify({ level: "info", event: "refusal_served_elsewhere", request_id: run.requestId, endpoint: held.route.record.endpointId, attempt: held.attempt, same_operator: held.sameOperator }));
+  emitStructuredLog({ level: "info", event: "refusal_served_elsewhere", request_id: run.requestId, endpoint: held.route.record.endpointId, attempt: held.attempt, same_operator: held.sameOperator }, { stream: "log" });
 }
 
 /**

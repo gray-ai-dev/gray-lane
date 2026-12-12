@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { parsePlain, toJsonString, type Json } from "@gray/json";
 import { STACK_LOGIN_CODES, stackOwnCallSettings, type StackConfigDocument, type StackOwnCallSettings } from "@gray/lane-wire";
 import {
@@ -259,7 +260,7 @@ export class StackOpsService {
 
   constructor(options: StackOpsOptions) {
     this.#options = options;
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
   }
 
   /**

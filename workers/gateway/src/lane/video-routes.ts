@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf, type Origins } from "@gray/errors";
 import { VIDEO_JOB_ID_PATTERN, videoJobClosed, type LaneVideoJob } from "@gray/lane-wire";
 import { type ContentLimits, streamMedia } from "@gray/media";
@@ -93,6 +94,7 @@ class VideoRouteRun {
   constructor(o: EntryVideoRequest) {
     this.o = o;
     this.requestId = newRequestId(o.deps.clock());
+    o.deps.lane.setRequestId?.(this.requestId);
     this.origins = originsOf(o.deps.cfg, new URL(o.request.url));
   }
 
@@ -134,7 +136,7 @@ class VideoRouteRun {
         });
       }
     } catch (error) {
-      console.error(JSON.stringify({ level: "error", event: "lane_finish_failed", request_id: this.requestId, receipt_id: receiptId, name: error instanceof Error ? error.name : "unknown" }));
+      emitStructuredLog({ level: "error", event: "lane_finish_failed", request_id: this.requestId, receipt_id: receiptId, name: error instanceof Error ? error.name : "unknown" }, { stream: "error" });
     } finally {
       if (this.announced && receiptId !== null) lane.state.receipts.withdraw(receiptId);
     }
@@ -174,7 +176,7 @@ export async function serveEntryVideo(o: EntryVideoRequest): Promise<Response> {
     return await serve(o, run);
   } catch (error) {
     if (error instanceof ApiError) return run.error(error);
-    console.error(JSON.stringify({ level: "error", event: "lane_video_route_failed", request_id: run.requestId, kind: o.route.kind, name: error instanceof Error ? error.name : "unknown" }));
+    emitStructuredLog({ level: "error", event: "lane_video_route_failed", request_id: run.requestId, kind: o.route.kind, name: error instanceof Error ? error.name : "unknown" }, { stream: "error" });
     return run.error(new ApiError(500, "internal_error"));
   }
 }
@@ -344,7 +346,7 @@ async function content(o: EntryVideoRequest, io: VideoJobIo, run: VideoRouteRun,
         client.removeEventListener("abort", leave);
         // A transfer cut or left closes the provider's connection now, whatever its body's cancel does.
         if (how !== "complete") controller.abort(`video_content_${how}`);
-        console.log(JSON.stringify({ level: how === "complete" ? "info" : "warn", event: "lane_video_content", request_id: run.requestId, job: job.id, ended: how, bytes: hash.byteLength }));
+        emitStructuredLog({ level: how === "complete" ? "info" : "warn", event: "lane_video_content", request_id: run.requestId, job: job.id, ended: how, bytes: hash.byteLength }, { stream: "log" });
         finish();
       },
     });

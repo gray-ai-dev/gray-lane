@@ -1,20 +1,24 @@
 import { bytesToLowerHex, jcsBytes, peerCommitment, sha256BareHex, type PeerFailedCode } from "@gray/attest";
 import type { GatewayConfig } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { get, isObject, parseSerde, parseStrict, toJsonString, type Json } from "@gray/json";
 import type { PeerReleaseList, QuoteVerifier } from "@gray/lane-verify";
 import { verifyPeerAttestation } from "@gray/lane-verify/peer";
 import {
   EGRESS_PEER_UNSENT_CODES,
+  peerFailedReceiptCode,
   parsePeerAttemptsAnswer,
   parsePeerDebugAnswer,
   parsePeerDebugRefusal,
   parsePeerFrame,
+  parsePeerOverloaded,
   parsePeerRefusal,
   peerEnvelopeBytes,
   PEER_BUDGET_MAX_MS,
   PEER_DEBUG_PREFIX,
   PEER_END_READS,
   PEER_HEADER,
+  PEER_OVERLOADED_CODE,
   PEER_READS_HEADER,
   PEER_REQUEST_ID_HEADER,
   readPeerEnvelope,
@@ -33,8 +37,8 @@ import {
 import { SseDecoder, SseFrames } from "@gray/protocol";
 import type { StackTrace } from "@gray/request-index";
 import type { StreamTimers } from "../client.ts";
-import type { GatewaySnapshot } from "../snapshot.ts";
-import { PEER_DEFAULT_MAX_BODY_BYTES, parsePeerMaxBodyBytes } from "./body-limits.ts";
+import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS, PEER_CAPACITY_CODES, PEER_DEFAULT_MAX_BODY_BYTES, PEER_SESSION_FULL_CODE, parsePeerMaxBodyBytes } from "./body-limits.ts";
 import { peerUsageOf } from "./backend.ts";
 import { LIST_REREAD_MS, onlyListMiss, verifyWithReread } from "./peer.ts";
 import {
@@ -109,6 +113,22 @@ export const PEER_HOP_MAX_EMPTY_FRAMES = 256;
 export const PEER_HOP_MAX_EMPTY_BYTES = 64 * 1024;
 /** Strict byte cap when peeking a refusal body (`{error}` / `{code}`). */
 const PEER_REFUSAL_MAX_BYTES = 8 * 1024;
+/** Positive decimal integer header format for stack VM `Retry-After` seconds on `503 peer_overloaded`. */
+const PEER_RETRY_AFTER_INT = /^[0-9]+$/;
+
+/**
+ * Parses a positive integer `Retry-After` header (>= 1 s) from a stack VM `503 peer_overloaded` response.
+ * Returns `null` when absent, zero, or non-integer so callers fall back to `LARGE_BODY_RETRY_AFTER_SECONDS`.
+ */
+function parsePeerRetryAfterSeconds(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!PEER_RETRY_AFTER_INT.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return Number.MAX_SAFE_INTEGER;
+  if (parsed < 1) return null;
+  return parsed > Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : parsed;
+}
 
 class PeerBodyTooLargeError extends Error {
   constructor(maxBytes: number) {
@@ -716,6 +736,7 @@ export class PeerRegistry implements LanePeerRegistry {
     if (!this.#isCurrentJob(peer, jobId)) return;
     const { clock, verifier } = this.#deps;
     // A pin still current keeps serving while its renewal runs: only a peer with none is attesting.
+    const before = peer.status;
     if (peer.status !== "pinned") peer.status = "attesting";
     const nonce = (this.#deps.nonce ?? (() => bytesToLowerHex(crypto.getRandomValues(new Uint8Array(32)))))();
     let report: Json;
@@ -730,6 +751,13 @@ export class PeerRegistry implements LanePeerRegistry {
       if (peer.channel && answer.headers.get("x-gray-peer-sent") !== null) {
         const code = await refusalCode(answer);
         if (!this.#isCurrentJob(peer, jobId)) return;
+        // The boot's sessions full: nothing to judge and no reason to rest it. It goes back to the state it was in (a
+        // pinned one keeps serving, one not yet pinned is attested again at the next maintenance), never `attesting`,
+        // which the job's end reads as a failed attestation (`maintain`: `peer_attest_failed`).
+        if (code === PEER_SESSION_FULL_CODE) {
+          if (peer.status === "attesting") peer.status = before === "attesting" ? "unverified" : before;
+          return;
+        }
         if (SESSION_CODES.has(code)) {
           // The sessions went before the attestation could ride one: nothing to judge; the next attach brings it back.
           this.#down(peer, code, clock(), jobId);
@@ -977,6 +1005,10 @@ export class PeerRegistry implements LanePeerRegistry {
     const sent = answer.headers.get("x-gray-peer-sent");
     const code = sent === null ? "peer_probe_failed" : await refusalCode(answer);
     if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return;
+    // The boot's sessions full (`PEER_SESSION_FULL_CODE`): it is serving, and load is no reason to rest it. A probe
+    // refused `peer_session_refused` still counts: a VM whose lane stopped answering gives that code too, and the
+    // probes are what rest it (the request path no longer does, `PeerCall.send`).
+    if (code === PEER_SESSION_FULL_CODE) return;
     this.failed(peer, code);
   }
 
@@ -1137,7 +1169,15 @@ function attestCode(answer: Response): string {
 
 /** One attempt at a stack route over the hop (section 4.5). */
 export class PeerCall implements LanePeerCall {
-  readonly #input: PeerCallInput;
+  readonly #input: Omit<PeerCallInput, "body">;
+  readonly #bodyBytes: number;
+  /** Request payload bytes retained only while `send()` or a `peer_unknown` re-hello retry may still run. */
+  #body: Uint8Array | null;
+  readonly #capacityRefused: Peer[] = [];
+  /** The peers that refused the hop's stream at their capacity in this call (`LanePeerCall.capacityRefused`). */
+  get capacityRefused(): readonly Peer[] {
+    return this.#capacityRefused;
+  }
   /** The peer the request went to last (the next origin's after a dial that sent nothing). */
   peer: Peer;
   /** That peer's pin when the request went: the boot the envelope named, whatever the registry learns of it later. */
@@ -1181,9 +1221,12 @@ export class PeerCall implements LanePeerCall {
   #countOther = false;
 
   constructor(input: PeerCallInput) {
-    this.#input = input;
-    this.peer = input.peers[0]!;
-    this.startedAt = input.clock();
+    const { body, ...rest } = input;
+    this.#input = rest;
+    this.#body = body;
+    this.#bodyBytes = body.length;
+    this.peer = rest.peers[0]!;
+    this.startedAt = rest.clock();
     this.ended = new Promise((resolve) => (this.#resolveEnded = resolve));
   }
 
@@ -1312,7 +1355,7 @@ export class PeerCall implements LanePeerCall {
   }
 
   get bodyBytes(): number {
-    return this.#input.body.length;
+    return this.#bodyBytes;
   }
 
   /** The commitment of the receipt's peer events (`@gray/attest` `peerCommitment`), over `end`'s inner receipt when it came. */
@@ -1376,12 +1419,18 @@ export class PeerCall implements LanePeerCall {
   #took(end: PeerEndDto): void {
     this.end = end;
     if (end.receipt_refused !== undefined) {
-      console.warn(JSON.stringify({ level: "warn", event: "lane_peer_receipt_refused", relay_id: this.peer.target.relayId, rid: this.#input.rid, n: this.#input.n, problem: end.receipt_refused }));
+      emitStructuredLog({ level: "warn", event: "lane_peer_receipt_refused", relay_id: this.peer.target.relayId, rid: this.#input.rid, n: this.#input.n, problem: end.receipt_refused }, { stream: "warn" });
     }
+  }
+
+  /** Drops the request payload buffer once no further hop send or `peer_unknown` retry can run. Idempotent. */
+  releaseBody(): void {
+    this.#body = null;
   }
 
   /** Ends the hop (the request path is done with the answer, or left it). */
   close(): void {
+    this.#body = null;
     this.#reader?.cancel();
     this.#resolveEnded(this.end);
   }
@@ -1393,33 +1442,45 @@ export class PeerCall implements LanePeerCall {
   async send(): Promise<PeerSent> {
     const input = this.#input;
     let last: PeerSent = { kind: "unsent", code: "peer_unpinned" };
-    for (; this.#at < input.peers.length; this.#at += 1) {
-      const peer = input.peers[this.#at]!;
-      this.peer = peer;
-      last = await this.#sendTo(peer);
-      // An un-upgraded stack VM rejects `count_tokens: true` with `peer_malformed`; try the next peer without marking it down.
-      if (last.kind === "unsent" && input.countTokens === true && last.code === "peer_malformed") {
-        if (this.failure?.sent === true && readPeerEnvelope(this.#header) !== null) this.#countRefused += 1;
-        else this.#countOther = true;
-        continue;
+    let keepBody = false;
+    try {
+      for (; this.#at < input.peers.length; this.#at += 1) {
+        const peer = input.peers[this.#at]!;
+        this.peer = peer;
+        last = await this.#sendTo(peer);
+        // An un-upgraded stack VM rejects `count_tokens: true` with `peer_malformed`; try the next peer without marking it down.
+        if (last.kind === "unsent" && input.countTokens === true && last.code === "peer_malformed") {
+          if (this.failure?.sent === true && readPeerEnvelope(this.#header) !== null) this.#countRefused += 1;
+          else this.#countOther = true;
+          continue;
+        }
+        if (input.countTokens === true) this.#countOther = true;
+        if (last.kind !== "unsent" || !(UNSENT_CODES.has(last.code) || last.code === STALE_PIN_CODE)) break;
+        // A capacity refusal moves on without counting toward the peer's rest (`PEER_CAPACITY_CODES`); the request
+        // keeps away from that VM for the rest of its attempts (`stack-peer.ts` `peerFailed`).
+        if (PEER_CAPACITY_CODES.has(last.code)) this.#capacityRefused.push(peer);
+        else input.registry.failed(peer, last.code, this.#session);
       }
-      if (input.countTokens === true) this.#countOther = true;
-      if (last.kind !== "unsent" || !(UNSENT_CODES.has(last.code) || last.code === STALE_PIN_CODE)) break;
-      input.registry.failed(peer, last.code, this.#session);
+      // Do not resolve `this.ended` or drop `#body` on `peer_unknown`: the caller (`sendPeer`) retries `send()` after
+      // `rehello`, and resolving `ended` to `null` here would permanently drop the retry's `PeerEndDto`.
+      const retryableUnknown = last.kind === "unsent" && last.code === "peer_unknown";
+      keepBody = retryableUnknown;
+      if (last.kind !== "answered" && !retryableUnknown) this.#resolveEnded(this.end);
+      return last;
+    } finally {
+      if (!keepBody) this.#body = null;
     }
-    // Do not resolve `this.ended` on `peer_unknown`: the caller (`sendPeer`) retries `send()` after `rehello`,
-    // and resolving `ended` to `null` here would permanently drop the retry's `PeerEndDto`.
-    if (last.kind !== "answered" && !(last.kind === "unsent" && last.code === "peer_unknown")) this.#resolveEnded(this.end);
-    return last;
   }
 
   async #sendTo(peer: Peer): Promise<PeerSent> {
     const input = this.#input;
+    const requestBody = this.#body;
     const pin = peer.pin;
     this.pin = pin;
     if (pin === null) return this.#failed("peer_unpinned", false);
+    if (requestBody === null) return this.#failed("peer_invalid", false);
     const envelope = {
-      ...this.#envelope(pin.keysetDigest, input.body),
+      ...this.#envelope(pin.keysetDigest, requestBody),
       ...(input.conversation === undefined ? {} : { conversation: input.conversation }),
       ...(input.relayChanges === undefined ? {} : { relay_changes: input.relayChanges }),
       ...(input.countTokens === true ? { count_tokens: true as const } : {}),
@@ -1439,11 +1500,12 @@ export class PeerCall implements LanePeerCall {
         headers: {
           ...input.headers,
           "content-type": "application/json",
+          "content-length": String(requestBody.byteLength),
           [PEER_HEADER]: header,
           [PEER_READS_HEADER]: PEER_END_READS.join(","),
           ...(input.requestId === undefined ? {} : { [PEER_REQUEST_ID_HEADER]: input.requestId }),
         },
-        body: input.body,
+        body: requestBody,
         signal: input.signal,
       });
     } catch {
@@ -1465,14 +1527,32 @@ export class PeerCall implements LanePeerCall {
       return this.#failed("peer_invalid", false);
     }
     if (response.status !== 200 || !(response.headers.get("content-type") ?? "").startsWith("text/event-stream")) {
-      // The stack VM's lane answered before any frame: a refusal of checks 1 to 6, or any other answer of a lane that
-      // registered nothing (its 404 without backend mode, its boot's 503). No vendor was dialed (S25).
+      // The stack VM's lane answered before any frame: a refusal of checks 1 to 6, a 503 capacity refusal
+      // (`peer_overloaded`), or any other answer of a lane that registered nothing (its 404 without backend mode,
+      // its boot's 503). No vendor was dialed (S25).
       let code: PeerFailedCode = "peer_invalid";
-      try {
-        const raw = await readBoundedBytes(response, PEER_CONTROL_MAX_BYTES);
-        if (raw !== null) code = parsePeerRefusal(raw).code;
-      } catch {
-        // Not a refusal body: `peer_invalid`.
+      const raw = await readBoundedBytes(response, PEER_CONTROL_MAX_BYTES).catch(() => null);
+      if (raw !== null) {
+        if (response.status === 503) {
+          try {
+            parsePeerOverloaded(raw);
+            // Keep outer receipt `peer.failed` on frozen `PEER_FAILED_CODES` (`peer_invalid`, sent: true)
+            // while surfacing `peer_overloaded` + `Retry-After` to failover and client error classification.
+            this.failure = { code: "peer_invalid", sent: true };
+            return {
+              kind: "unsent",
+              code: PEER_OVERLOADED_CODE,
+              retryAfterSeconds: parsePeerRetryAfterSeconds(response.headers.get("retry-after")) ?? LARGE_BODY_RETRY_AFTER_SECONDS,
+            };
+          } catch {
+            // Not a structured `peer_overloaded` refusal (e.g. a booting VM's generic 503): fall through to `peer_invalid`.
+          }
+        }
+        try {
+          code = parsePeerRefusal(raw).code;
+        } catch {
+          // Not a refusal body: `peer_invalid`.
+        }
       }
       return this.#failed(code, true);
     }
@@ -1516,8 +1596,11 @@ export class PeerCall implements LanePeerCall {
   }
 
   #failed(code: PeerFailedCode | string, answered: boolean): PeerSent {
-    // A refusal the stack VM answered is the hop's answer, not its failure; egress's codes are failures.
-    this.failure = answered ? { code: code as PeerFailedCode, sent: true } : { code: code as PeerFailedCode, sent: false };
+    // A refusal the stack VM answered is the hop's answer, not its failure; egress's codes are failures. The receipt's
+    // `peer.failed` takes the word every verifier knows (`peerFailedReceiptCode`: a full session is `peer_session_refused`);
+    // the request path routes on the wire code returned here.
+    const recorded = peerFailedReceiptCode(code) as PeerFailedCode;
+    this.failure = answered ? { code: recorded, sent: true } : { code: recorded, sent: false };
     return { kind: "unsent", code };
   }
 
@@ -1789,12 +1872,24 @@ class HopReader {
 }
 
 /**
+ * The stack relays the snapshot names by reserved routes alone (`poolRoutes`): a group's dedicated relays. Their public
+ * probes (`/v1/peer/relays/<relay>/healthz`, `/boots`) answer only a caller with a tunnel ticket (peer-link.ts), so
+ * the existence and state of a group's supply is not readable from outside.
+ */
+export function reservedStackRelaysOf(snapshot: Pick<GatewaySnapshot, "routes" | "poolRoutes">): Set<string> {
+  const isStack = (route: RouteRecord) => route.auth === "lane_relay" && route.lane !== undefined && route.lane !== null && route.lane.mode === "stack";
+  const publicRelays = new Set(snapshot.routes.filter(isStack).map((route) => route.lane!.relayId));
+  return new Set((snapshot.poolRoutes ?? []).filter(isStack).map((route) => route.lane!.relayId).filter((relay) => !publicRelays.has(relay)));
+}
+
+/**
  * The snapshot's stack relays and their signing keys:
  * what a channel peer's attach and attestation are checked against (`PeerRegistry.syncRelays`).
  */
-export function stackRelayKeysOf(snapshot: Pick<GatewaySnapshot, "routes">): Map<string, string> {
+export function stackRelayKeysOf(snapshot: Pick<GatewaySnapshot, "routes" | "poolRoutes">): Map<string, string> {
   const keys = new Map<string, string>();
-  for (const route of snapshot.routes) {
+  // A group's dedicated relay stack has only reserved routes (`poolRoutes`): its VM attaches as every other's does.
+  for (const route of [...snapshot.routes, ...(snapshot.poolRoutes ?? [])]) {
     const lane = route.lane;
     if (route.auth !== "lane_relay" || lane === undefined || lane === null || lane.mode !== "stack") continue;
     keys.set(lane.relayId, lane.signingPublicKey);

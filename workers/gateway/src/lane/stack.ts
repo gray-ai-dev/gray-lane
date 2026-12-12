@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import {
   EVENT_RELAY_STACK_APPENDED,
   EVENT_RELAY_STACK_CHANGED,
@@ -49,18 +50,22 @@ import {
   STACK_PACING_STATUS_MAX_ACCOUNTS,
   STACK_PACING_STATUS_PATH,
   STACK_PACING_STATUS_TIMEOUT_MS,
+  heldFeed,
   pacingRetryAfterMsFromFeed,
   type PacingFeedAttemptShape,
   type StackCoolingKind,
+  type StackPoolVerdict,
 } from "./pacing-verdict.ts";
 export {
   STACK_COOLING_KINDS,
   STACK_PACING_STATUS_MAX_ACCOUNTS,
   STACK_PACING_STATUS_PATH,
   STACK_PACING_STATUS_TIMEOUT_MS,
+  heldFeed,
   pacingRetryAfterMsFromFeed,
   type PacingFeedAttemptShape,
   type StackCoolingKind,
+  type StackPoolVerdict,
 };
 import { get, isObject, parseStrict, parseStrictBytes, type Json, type JsonObject } from "@gray/json";
 import {
@@ -79,19 +84,21 @@ import {
 import {
   STACK_ATTEMPT_CLASSES,
   PEER_GATE_REFUSED,
+  isEgressRelayChangeRefusal,
   STACK_VENDOR_CODES,
-  STACK_VIOLATION_BODY_FIELD_PATTERN,
   STACK_VIOLATION_HEADER_FIELD_PATTERN,
+  isValidStackViolationBodyField,
   stackPassedClientHeaders,
   type StackAttemptClass,
   type StackFaultBy,
   type StackFaultWhy,
   type StackVendorCode,
+  type StackViolationToolUrlField,
 } from "@gray/lane-wire";
 import type { StackTrace, StackTraceAttempt } from "@gray/request-index";
 import { SseDecoder, SseFrames, type SseEvent } from "@gray/protocol";
 import type { StreamTimers } from "../client.ts";
-import { bytesBase64 } from "../crypto.ts";
+import { base64Bytes } from "../crypto.ts";
 import type { StackRelayAppend, StackRelayConfig, StackRelayRoute, StackVendor, StackViolationFound } from "./stack-config.ts";
 import { StackDecodeError, stackDecodedBody } from "./stack-coding.ts";
 import { STACK_FAULT_OWNER, relayFaulted, stackFaultWhy, type FaultLike } from "./stack-fault.ts";
@@ -242,6 +249,19 @@ export function peerEndVerdict(fault: FaultLike | null, end: { readonly outcome?
   if (code !== null) return { kind: "lane", code };
   if (end !== null && end.code === PEER_GATE_REFUSED && (end.outcome === undefined || end.outcome === "cut")) return { kind: "gate" };
   return { kind: "none" };
+}
+
+/**
+ * Egress refused the rid's registration for its capacity: 503 `stack_requests_full` (its count of rids, or its stack
+ * budget cannot take the rid's size) or 503 `egress_limit` (its body budget). Nothing reached a vendor.
+ */
+export function registrationCapacityRefused(status: number, code: string | null | undefined): boolean {
+  return status === 503 && (code === "stack_requests_full" || code === "egress_limit");
+}
+
+/** A refused registration's outcome: not dialed, `egress_limit` when it was egress's capacity. */
+function registrationRefused(status: number, code: string | null | undefined): StackOutcome {
+  return registrationCapacityRefused(status, code) ? { kind: "not_dialed", code: "egress_limit" } : { kind: "not_dialed" };
 }
 
 /** The ApiError of `laneFaultCode`'s answer. */
@@ -445,6 +465,12 @@ export interface StackFeedAttempt {
     readonly proxyId: string | null;
     readonly coolingKind?: StackCoolingKind;
     readonly retryAfterMs?: number;
+    /** Closed URL-bearing kept-tool class (`mcp` or `web_fetch`) emitted by egress on `/tools` refusals. */
+    readonly toolClass?: StackRefusedToolClass;
+    /** True when egress ran URL-bearing kept-tool classification on this `/tools` refusal (`tools_url_subfields`). */
+    readonly toolsUrlSubfields?: true;
+    /** True when Gray's own S18 check failed on the call (`check_failed`): the relay's body was never judged. */
+    readonly checkFailed?: true;
   } | null;
   /**
    * The `response` record. `stream` is egress's own decision whether it digests the answer event by event
@@ -476,6 +502,20 @@ export interface StackFeedAttempt {
 
 const LOWER_HEX_32 = /^[0-9a-f]{64}$/;
 
+/** Closed URL-bearing kept-tool classes egress emits on `refused` feed records for `/tools` refusals. */
+export const STACK_REFUSED_TOOL_CLASSES = ["mcp", "web_fetch"] as const;
+export type StackRefusedToolClass = (typeof STACK_REFUSED_TOOL_CLASSES)[number];
+
+const STACK_REFUSED_TOOL_CLASS_FIELD: Readonly<Record<StackRefusedToolClass, StackViolationToolUrlField>> = {
+  mcp: "/tools/mcp",
+  web_fetch: "/tools/web_fetch",
+};
+
+function refusedToolClassOf(value: Json | undefined): StackRefusedToolClass | undefined {
+  if (typeof value !== "string") return undefined;
+  return (STACK_REFUSED_TOOL_CLASSES as readonly string[]).includes(value) ? (value as StackRefusedToolClass) : undefined;
+}
+
 function coolingKindOf(value: Json | undefined): StackCoolingKind | undefined {
   if (typeof value !== "string") return undefined;
   return (STACK_COOLING_KINDS as readonly string[]).includes(value) ? (value as StackCoolingKind) : undefined;
@@ -487,17 +527,17 @@ function positiveIntOf(value: Json | undefined): number | undefined {
 }
 
 /**
- * All-active-accounts pacing/rate-limit check (`POST /v1/stack/pacing/status`):
- * asks egress (never trusting container headers) whether every active account for `(vendor, model)` is
- * currently blocked by pacing or rate-limit cooling. Bounded by `STACK_PACING_STATUS_TIMEOUT_MS` and
- * fails closed to `null` on any error or non-200.
+ * All-active-accounts check (`POST /v1/stack/pacing/status`): asks egress (never trusting container headers) whether
+ * every active account for `(vendor, model)` is currently blocked by pacing or rate-limit cooling (`wait`, the earliest
+ * opening), or held (`held`). Bounded by `STACK_PACING_STATUS_TIMEOUT_MS` and fails closed to `null` on any error,
+ * non-200, or an answer of another shape.
  */
 export async function queryStackPacingStatus(
   egress: (url: string, init: RequestInit) => Promise<Response>,
   accounts: readonly string[],
   model: string,
   timers: StreamTimers,
-): Promise<number | null> {
+): Promise<StackPoolVerdict | null> {
   if (accounts.length === 0 || accounts.length > STACK_PACING_STATUS_MAX_ACCOUNTS) return null;
   const controller = new AbortController();
   const timer = timers.setTimeout(() => controller.abort("pacing_status_timeout"), STACK_PACING_STATUS_TIMEOUT_MS);
@@ -515,11 +555,15 @@ export async function queryStackPacingStatus(
     const raw = await readAtMost(response.body, DECLINE_READ_MAX_BYTES);
     if (raw === null) return null;
     const parsed = parseStrictBytes(raw);
-    if (!isObject(parsed) || get(parsed, "blocked") !== true) return null;
+    if (!isObject(parsed)) return null;
+    const held = get(parsed, "held");
+    if (held !== undefined && typeof held !== "boolean") return null;
+    if (get(parsed, "blocked") === false) return held === true ? { kind: "held" } : null;
+    if (get(parsed, "blocked") !== true || held === true) return null;
     const kind = coolingKindOf(get(parsed, "kind"));
     const waitMs = positiveIntOf(get(parsed, "retry_after_ms"));
     if ((kind !== "pacing" && kind !== "rate_limit") || waitMs === undefined) return null;
-    return waitMs;
+    return { kind: "wait", ms: waitMs };
   } catch {
     return null;
   } finally {
@@ -558,8 +602,8 @@ async function readEgressErrorCode(response: Response): Promise<string | null> {
 }
 
 /**
- * The largest body a `forwarded` record carries by default: 4 MiB (`STACK_BODY_MAX_BYTES`).
- * Calls with larger received bodies scale up to `LANE_BODY_RAW_MAX_BYTES` (32 MiB).
+ * The largest body a `forwarded` record carries by default: 4 MiB (`STACK_BODY_MAX_BYTES`). A call asks for forwarded
+ * records only when its received body is at most that, and allows the relay's changes 64 KiB on top (`StackCall`).
  */
 export const STACK_FORWARDED_MAX_BYTES = STACK_BODY_MAX_BYTES;
 
@@ -601,8 +645,12 @@ export class StackFeed {
   incomplete: StackFeedIncompleteReason | null = null;
   /**
    * An attempt ended `egress_limit` or was refused with it: egress's stack memory budget ran out, cutting
-   * a vendor answer or refusing a call before the vendor. From then on the request ends with Gray's error,
-   * whatever a later attempt answers, and no other route is tried (S24, S25, S26).
+   * a vendor answer or refusing a call before the vendor. From then on this stack call releases no later
+   * attempt's answer: it ends with Gray's error, whatever a later attempt answers (S24, S25, S26). Whenever
+   * nothing of the answer was released, the entry then tries another route (the stack's capacity, 503 with
+   * Retry-After when none is left): a peer hop whose refusal came before any dial ends not dialed (`backend.ts`
+   * `refusedAtBudgetUndialed`), and a dialed one is the relay's stack overloaded (`stack-peer.ts` `peerFailed`).
+   * A cut after bytes were released ends the client's stream with the lane's error frame.
    */
   limited: StackFeedAttempt | null = null;
   #wake: Promise<void>;
@@ -728,6 +776,9 @@ export class StackFeed {
         const proxy = get(record, "proxy_id");
         const coolingKind = coolingKindOf(get(record, "cooling_kind"));
         const retryAfterMs = positiveIntOf(get(record, "retry_after_ms"));
+        const toolClass = refusedToolClassOf(get(record, "tool_class"));
+        const toolsUrlSubfields = get(record, "tools_url_subfields") === true;
+        const checkFailed = get(record, "check_failed") === true;
         attempt.refused = {
           code: str(get(record, "code")),
           path: path === undefined ? null : str(path),
@@ -739,6 +790,9 @@ export class StackFeed {
           proxyId: attempt.accepted?.proxyId ?? (proxy === undefined || proxy === null ? null : stackId(proxy)),
           ...(coolingKind === undefined ? {} : { coolingKind }),
           ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+          ...(toolClass === undefined ? {} : { toolClass }),
+          ...(toolsUrlSubfields ? { toolsUrlSubfields: true as const } : {}),
+          ...(checkFailed ? { checkFailed: true as const } : {}),
         };
         attempt.class = attemptClass(get(record, "class"));
         attempt.endedAt = this.#clock();
@@ -779,14 +833,14 @@ export class StackFeed {
         }
         // An empty body's base64 is "", which egress leaves out (`omitempty`).
         const b64 = get(record, "b64");
-        const bytes = b64 === undefined && size === 0 ? new Uint8Array(0) : base64Bytes(str(b64));
+        const bytes = b64 === undefined && size === 0 ? new Uint8Array(0) : decodeStackBase64(str(b64));
         if (bytes.length !== size || size > this.#maxForwardedBytes) throw new Error("forwarded");
         attempt.forwarded = { bytes, size };
         return null;
       }
       case "error_body": {
         if (attempt.response === null || attempt.errorBody !== null) throw new Error("error_body");
-        attempt.errorBody = base64Bytes(str(get(record, "b64")));
+        attempt.errorBody = decodeStackBase64(str(get(record, "b64")));
         return null;
       }
       case "end": {
@@ -981,13 +1035,6 @@ function relayStackModel(value: Json | undefined): RelayStackModel | null {
   };
 }
 
-function base64Bytes(text: string): Uint8Array {
-  const raw = atob(text);
-  const out = new Uint8Array(raw.length);
-  for (let index = 0; index < raw.length; index += 1) out[index] = raw.charCodeAt(index);
-  return out;
-}
-
 // ---------------------------------------------------------------------------------------------
 // One call.
 // ---------------------------------------------------------------------------------------------
@@ -1088,7 +1135,7 @@ export function reportViolation(call: StackCall, sink: ((found: StackViolationFo
     const found = call.violation();
     if (found !== null) sink(found);
   } catch (error) {
-    console.error(JSON.stringify({ level: "error", event: "lane_stack_violation_failed", rid, error: error instanceof Error ? error.name : "error" }));
+    emitStructuredLog({ level: "error", event: "lane_stack_violation_failed", rid, error: error instanceof Error ? error.name : "error" }, { stream: "error" });
   }
 }
 
@@ -1172,7 +1219,7 @@ export type StackOutcome =
    */
   | { readonly kind: "relay_failed"; readonly attempt: StackFeedAttempt | null }
   /** No attempt reached a vendor: another route may be tried (S25). `code` names a known refusal like `body_over_stack_limit`. */
-  | { readonly kind: "not_dialed"; readonly code?: "body_over_stack_limit" };
+  | { readonly kind: "not_dialed"; readonly code?: "body_over_stack_limit" | "egress_limit" };
 
 /** How `send` ended: a released answer, the outcome of a failure, or the attempt's own end (deadline, client). */
 export type StackSent = { readonly kind: "answered"; readonly response: Response } | { readonly kind: "failed"; readonly outcome: StackOutcome } | { readonly kind: "aborted" };
@@ -1203,6 +1250,8 @@ export class StackCall {
   fault: StackFault | null = null;
   /** The container's own error status (`relay_error_status`, not its decline), when it answered one. */
   relayStatus: number | null = null;
+  /** The status of the container's decline form (`DECLINE_CODES`: 503 `relay_declined`, 429 `stack_account_cooling`), when it answered one. */
+  declineStatus: number | null = null;
   /** How many container events were released to the client. */
   released = 0;
   /**
@@ -1219,7 +1268,19 @@ export class StackCall {
   /** The container's answer is a stream (released event by event) rather than one body. */
   streamed = false;
 
-  readonly #input: StackCallInput;
+  /** The input without its bodies, which `#bodies` holds until each is sent. */
+  readonly #input: Omit<StackCallInput, "received" | "forwarded">;
+  /**
+   * The client's bytes until egress has them, and the container's until its POST is made (`#take`): this call keeps no
+   * reference to either through the vendor's wait. Its caller may: the backend (`backend.ts` `BackendRun`) keeps the
+   * client's bytes until the attempt ends (the inner receipt's `received` hash, the debug capture), and its `#attempt`
+   * frame the container's across `send`.
+   */
+  readonly #bodies: { received: Uint8Array | null; forwarded: Uint8Array | null };
+  /** Whether egress is asked for each forwarded body (`captureForwarded`, for a body a debug record can carry). */
+  readonly #captureForwarded: boolean;
+  /** The largest `forwarded` record the feed takes. */
+  readonly #maxForwardedBytes: number;
   readonly #feedAbort = new AbortController();
   /**
    * Ends the container's call. Not the attempt's signal: when the attempt ends (the client left, its
@@ -1259,12 +1320,17 @@ export class StackCall {
 
   constructor(input: StackCallInput) {
     this.rid = input.rid;
-    const maxForwardedBytes = input.captureForwarded === true ? Math.max(STACK_FORWARDED_MAX_BYTES, input.received.length + 65_536) : STACK_FORWARDED_MAX_BYTES;
-    this.feed = new StackFeed(input.clock, maxForwardedBytes);
+    // A forwarded capture only of a body of at most STACK_BODY_MAX_BYTES, which is all a debug record carries: egress
+    // keeps no copy of a larger one and the feed carries no line of its size. Egress's own check (S18) runs on every body.
+    this.#captureForwarded = input.captureForwarded === true && input.received.length <= STACK_BODY_MAX_BYTES;
+    this.#maxForwardedBytes = this.#captureForwarded ? Math.max(STACK_FORWARDED_MAX_BYTES, input.received.length + 65_536) : STACK_FORWARDED_MAX_BYTES;
+    this.feed = new StackFeed(input.clock, this.#maxForwardedBytes);
     this.endpointId = input.endpointId;
     this.upstreamModel = input.rewrite.model.to;
     this.startedAt = input.clock();
-    this.#input = input;
+    const { received, forwarded, ...rest } = input;
+    this.#input = rest;
+    this.#bodies = { received, forwarded };
     if (input.signal.aborted) void this.close();
     else input.signal.addEventListener("abort", () => void this.close(), { once: true });
   }
@@ -1281,76 +1347,12 @@ export class StackCall {
         rewrite: input.rewrite,
         attempts_max: input.attemptsMax,
         expires_at: input.expiresAt,
-        ...(input.captureForwarded === true ? { forwarded: true } : {}),
+        ...(this.#captureForwarded ? { forwarded: true } : {}),
         ...(input.countTokens === true ? { count_tokens: true } : {}),
       };
-      const registerUrl = `${STACK_EGRESS_ORIGIN}/v1/stack/requests/${this.rid}`;
-      if (input.received.length <= STACK_BODY_MAX_BYTES) {
-        // Bodies <= 4 MiB always register via legacy JSON `received_b64` (1 PUT, zero wasted 400s or double uploads on pre-PR 1B stacks).
-        const registered = await input.egress(registerUrl, {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ...meta, received_b64: bytesBase64(input.received) }),
-          signal: input.signal,
-        });
-        if (registered.status !== 204) {
-          const errCode = await readEgressErrorCode(registered);
-          if (registered.status === 413 || errCode === "egress_body_too_large") {
-            return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
-          }
-          // A refusal (`stack_requests_full`, a malformed spec) reached no vendor: another route may go.
-          return { kind: "failed", outcome: { kind: "not_dialed" } };
-        }
-        await registered.body?.cancel().catch(() => {});
-      } else {
-        // Binary `application/octet-stream` registration is used ONLY for >4 MiB bodies on stacks advertising >4 MiB.
-        if (input.stackMaxBodyBytes !== undefined && input.received.length > input.stackMaxBodyBytes) {
-          return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
-        }
-        const registered = await input.egress(registerUrl, {
-          method: "PUT",
-          headers: { "content-type": STACK_BINARY_CONTENT_TYPE },
-          body: encodeStackBinaryRegistration(meta, input.received),
-          signal: input.signal,
-        });
-        if (registered.status !== 204) {
-          const errCode = await readEgressErrorCode(registered);
-          if (registered.status === 413 || errCode === "egress_body_too_large") {
-            input.onEgressMaxBodyBytes?.(STACK_BODY_MAX_BYTES);
-            return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
-          }
-          // Rolling-upgrade compatibility with older egress binaries (pre-PR 1B): old egress rejects
-          // `application/octet-stream` with `400 stack_control_invalid` (or a proxy with `415`).
-          if (registered.status === 415) {
-            input.onEgressMaxBodyBytes?.(STACK_BODY_MAX_BYTES);
-            return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
-          }
-          if (registered.status === 400 && errCode === "stack_control_invalid") {
-            // Modern PR 1B egress also returns `400 stack_control_invalid` for client-influenced metadata
-            // refusals (e.g. >16 KiB header set, control byte, disallowed header, or expired `expires_at`).
-            // Probe with the exact same `meta` and a 2-byte JSON body (`"{}"`, `received_b64: "e30="`):
-            // ONLY a `204` proves egress accepted the metadata in JSON mode and therefore lacks binary framing.
-            const probe = await input.egress(registerUrl, {
-              method: "PUT",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ ...meta, received_b64: "e30=" }),
-              signal: input.signal,
-            });
-            await probe.body?.cancel().catch(() => {});
-            if (probe.status === 204) {
-              // Clean up the dummy probe slot without `input.signal` so client abort cannot leak the rid.
-              const cleanup = await input.egress(registerUrl, { method: "DELETE" }).catch(() => null);
-              await cleanup?.body?.cancel().catch(() => {});
-              input.onEgressMaxBodyBytes?.(STACK_BODY_MAX_BYTES);
-              return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
-            }
-            return { kind: "failed", outcome: { kind: "not_dialed" } };
-          }
-          // A refusal (`stack_requests_full`, a malformed spec) reached no vendor: another route may go.
-          return { kind: "failed", outcome: { kind: "not_dialed" } };
-        }
-        await registered.body?.cancel().catch(() => {});
-      }
+      // The client's bytes go to egress once; this call keeps no reference to them after that.
+      const refusal = await this.#register(meta, this.#take("received"));
+      if (refusal !== null) return refusal;
       this.registered = true;
       const feed = await input.egress(`${STACK_EGRESS_ORIGIN}/v1/stack/requests/${this.rid}/events`, { method: "GET", signal: this.#feedAbort.signal });
       if (feed.status !== 200 || feed.body === null) {
@@ -1366,7 +1368,7 @@ export class StackCall {
       const path = `${basePath}${input.query === "" ? "" : `?${input.query}`}`;
       try {
         this.#relayCalled = true;
-        response = await input.relay(`${STACK_RELAY_ORIGIN}${path}`, { method: "POST", headers: input.headers, body: input.forwarded, signal: this.#relayAbort.signal, redirect: "manual" });
+        response = await input.relay(`${STACK_RELAY_ORIGIN}${path}`, { method: "POST", headers: input.headers, body: this.#take("forwarded"), signal: this.#relayAbort.signal, redirect: "manual" });
         input.onRelayMaxBodyBytes?.(response.headers.get(RELAY_MAX_BODY_BYTES_HEADER));
         if (response.status < 200 || response.status > 299) {
           // A container's own error never reaches the client (S24): the vendor's, or Gray's fixed one. Its decline
@@ -1374,7 +1376,8 @@ export class StackCall {
           const errorBody = response.body === null ? null : stackDecodedBody(response.body, response.headers.get("content-encoding"));
           const declined = DECLINE_CODES.has(response.status) && relayDeclined(response.status, await readAtMost(errorBody, DECLINE_READ_MAX_BYTES));
           await errorBody?.cancel().catch(() => {});
-          if (!declined) this.relayStatus = response.status;
+          if (declined) this.declineStatus = response.status;
+          else this.relayStatus = response.status;
           return { kind: "failed", outcome: await this.#failed(relayStatusFault(declined)) };
         }
         if (response.body === null) return { kind: "failed", outcome: await this.#failed({ by: "relay", why: "relay_no_body" }) };
@@ -1613,6 +1616,24 @@ export class StackCall {
   }
 
   /**
+   * Egress refused a call of the rid for what the relay changed or where it sent it (`EGRESS_RELAY_CHANGE_REFUSAL_CODES`)
+   * and no vendor was dialed: whatever error status the container answered after it passes on egress's refusal, not a
+   * judgement of the client's request (`backend.ts` sends no `relay_status` for it). Read after `close`.
+   */
+  get egressRefusedRelayChange(): boolean {
+    return this.feed.dialed().length === 0 && [...this.feed.attempts.values()].some((attempt) => isEgressRelayChangeRefusal(attempt.refused?.code) && attempt.refused?.checkFailed !== true);
+  }
+
+  /**
+   * Gray's own S18 check failed on a call of the rid (egress's `check_failed`), no vendor was dialed, and egress refused
+   * nothing the relay changed: whatever the container answered after it, neither the relay nor the request caused it
+   * (`backend.ts` ends the attempt with `EGRESS_CHECK_FAILED_CODE` and alerts). Read after `close`.
+   */
+  get egressCheckFailed(): boolean {
+    return this.feed.dialed().length === 0 && !this.egressRefusedRelayChange && [...this.feed.attempts.values()].some((attempt) => attempt.refused?.checkFailed === true);
+  }
+
+  /**
    * Why this call's record of vendor attempts is incomplete (S26 `relay_stack.feed_incomplete`), read
    * after `close`: the container had the rid, so egress may have accepted calls, and the feed did not
    * reach `done` (a refused record, or a feed that ended or was given up first). Null when the record is
@@ -1638,34 +1659,51 @@ export class StackCall {
    *   A lag in reading the feed therefore never counts, and a record that is not whole decides nothing.
    */
   violation(): StackViolationFound | null {
+    let toolsFallback: StackViolationFound | null = null;
     if (this.#input.rewrite.relay_changes === true) {
       for (const attempt of [...this.feed.attempts.values()].sort((left, right) => left.n - right.n)) {
         const refused = attempt.refused;
         if (refused === null) continue;
         if (refused.code === "stack_rewrite_refused" && refused.path !== null && refused.path !== "") {
-          const field = `/${refused.path.split("/")[1] ?? ""}`;
-          if (STACK_VIOLATION_BODY_FIELD_PATTERN.test(field)) return { kind: "request", code: "stack_rewrite_refused", field };
+          const topField = `/${refused.path.split("/")[1] ?? ""}`;
+          const field =
+            topField === "/tools" && refused.toolClass !== undefined
+              ? STACK_REFUSED_TOOL_CLASS_FIELD[refused.toolClass]
+              : topField;
+          if (isValidStackViolationBodyField(field)) {
+            const found: StackViolationFound = {
+              kind: "request",
+              code: "stack_rewrite_refused",
+              field,
+              ...(topField === "/tools" && refused.toolsUrlSubfields === true ? { toolsUrlSubfields: true as const } : {}),
+            };
+            if (field !== "/tools") return found;
+            if (toolsFallback === null || (toolsFallback.toolsUrlSubfields === true && found.toolsUrlSubfields !== true)) {
+              toolsFallback = found;
+            }
+          }
         }
         if (refused.code === "stack_header_refused" && refused.header !== null && STACK_VIOLATION_HEADER_FIELD_PATTERN.test(refused.header)) {
           return { kind: "request", code: "stack_header_refused", field: refused.header };
         }
       }
     }
-    if (!this.feed.done || this.feed.broken) return null;
-    const unmatched = this.#unmatched;
-    if (unmatched !== null) {
-      const vendors =
-        unmatched.released > 0
-          ? unmatched.attempt?.events[unmatched.position] === unmatched.digest
-          : [...this.feed.attempts.values()].some((attempt) => attempt.events[0] === unmatched.digest);
-      if (!vendors) return { kind: "answer", code: unmatched.why, field: null };
+    if (this.feed.done && !this.feed.broken) {
+      const unmatched = this.#unmatched;
+      if (unmatched !== null) {
+        const vendors =
+          unmatched.released > 0
+            ? unmatched.attempt?.events[unmatched.position] === unmatched.digest
+            : [...this.feed.attempts.values()].some((attempt) => attempt.events[0] === unmatched.digest);
+        if (!vendors) return { kind: "answer", code: unmatched.why, field: null };
+      }
+      const body = this.#unmatchedBody;
+      if (body !== null) {
+        const vendors = [...this.feed.attempts.values()].some((attempt) => attempt.body?.digest === body || (attempt.errorBody !== null && bodyDigestOrNull(attempt.errorBody) === body));
+        if (!vendors) return { kind: "answer", code: "body_mismatch", field: null };
+      }
     }
-    const body = this.#unmatchedBody;
-    if (body !== null) {
-      const vendors = [...this.feed.attempts.values()].some((attempt) => attempt.body?.digest === body || (attempt.errorBody !== null && bodyDigestOrNull(attempt.errorBody) === body));
-      if (!vendors) return { kind: "answer", code: "body_mismatch", field: null };
-    }
-    return null;
+    return toolsFallback;
   }
 
   /**
@@ -1708,7 +1746,7 @@ export class StackCall {
    */
   close(): Promise<void> {
     this.#closing ??= this.#close().catch((error: unknown) => {
-      (this.#input.log ?? ((line) => console.warn(JSON.stringify(line))))({ level: "warn", event: "lane_stack_close_failed", rid: this.rid, error: error instanceof Error ? error.name : typeof error });
+      (this.#input.log ?? ((line) => emitStructuredLog(line, { stream: "warn" })))({ level: "warn", event: "lane_stack_close_failed", rid: this.rid, error: error instanceof Error ? error.name : typeof error });
     });
     return this.#closing;
   }
@@ -1739,7 +1777,7 @@ export class StackCall {
    */
   #endRid(): { readonly tried: Promise<void>; readonly done: Promise<boolean> } {
     const { egress, clock, timers, expiresAt, deleteBackoffMs, deleteBackoffMaxMs } = this.#input;
-    const log = this.#input.log ?? ((line) => console.warn(JSON.stringify(line)));
+    const log = this.#input.log ?? ((line) => emitStructuredLog(line, { stream: "warn" }));
     let first!: () => void;
     const tried = new Promise<void>((resolve) => (first = resolve));
     const done = (async () => {
@@ -1764,30 +1802,101 @@ export class StackCall {
     return { tried, done };
   }
 
+  /** A body, handed out once: the call keeps no reference to it after. */
+  #take(which: "received" | "forwarded"): Uint8Array {
+    const bytes = this.#bodies[which];
+    if (bytes === null) throw new Error(`stack call: ${which} body already sent`);
+    this.#bodies[which] = null;
+    return bytes;
+  }
+
+  /**
+   * Registers the rid with egress (S15 `received`): JSON for a body of at most 4 MiB, binary framing above it on a stack
+   * that advertises more. Null once egress took it; else what `send` answers. Its own frame holds the client's bytes, so
+   * they are gone from this call once it returns.
+   */
+  async #register(meta: Record<string, unknown>, received: Uint8Array): Promise<StackSent | null> {
+    const input = this.#input;
+    const registerUrl = `${STACK_EGRESS_ORIGIN}/v1/stack/requests/${this.rid}`;
+    if (received.length <= STACK_BODY_MAX_BYTES) {
+      // Bodies <= 4 MiB always register via legacy JSON `received_b64` (1 PUT, zero wasted 400s or double uploads on pre-PR 1B stacks).
+      const registered = await input.egress(registerUrl, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...meta, received_b64: encodeStackBase64(received) }),
+        signal: input.signal,
+      });
+      if (registered.status !== 204) {
+        const errCode = await readEgressErrorCode(registered);
+        if (registered.status === 413 || errCode === "egress_body_too_large") {
+          return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+        }
+        // A refusal (`stack_requests_full`, a malformed spec) reached no vendor: another route may go. One of
+        // egress's capacity (`registrationCapacityRefused`) says so, for the entry's 503 when no route is left.
+        return { kind: "failed", outcome: registrationRefused(registered.status, errCode) };
+      }
+      await registered.body?.cancel().catch(() => {});
+    } else {
+      // Binary `application/octet-stream` registration is used ONLY for >4 MiB bodies on stacks advertising >4 MiB.
+      if (input.stackMaxBodyBytes !== undefined && received.length > input.stackMaxBodyBytes) {
+        return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+      }
+      const registered = await input.egress(registerUrl, {
+        method: "PUT",
+        headers: { "content-type": STACK_BINARY_CONTENT_TYPE },
+        body: encodeStackBinaryRegistration(meta, received),
+        signal: input.signal,
+      });
+      if (registered.status !== 204) {
+        const errCode = await readEgressErrorCode(registered);
+        if (registered.status === 413 || errCode === "egress_body_too_large") {
+          input.onEgressMaxBodyBytes?.(STACK_BODY_MAX_BYTES);
+          return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+        }
+        // Rolling-upgrade compatibility with older egress binaries (pre-PR 1B): old egress rejects
+        // `application/octet-stream` with `400 stack_control_invalid` (or a proxy with `415`).
+        if (registered.status === 415) {
+          input.onEgressMaxBodyBytes?.(STACK_BODY_MAX_BYTES);
+          return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+        }
+        if (registered.status === 400 && errCode === "stack_control_invalid") {
+          // Modern PR 1B egress also returns `400 stack_control_invalid` for client-influenced metadata
+          // refusals (e.g. >16 KiB header set, control byte, disallowed header, or expired `expires_at`).
+          // Probe with the exact same `meta` and a 2-byte JSON body (`"{}"`, `received_b64: "e30="`):
+          // ONLY a `204` proves egress accepted the metadata in JSON mode and therefore lacks binary framing.
+          const probe = await input.egress(registerUrl, {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ...meta, received_b64: "e30=" }),
+            signal: input.signal,
+          });
+          await probe.body?.cancel().catch(() => {});
+          if (probe.status === 204) {
+            // Clean up the dummy probe slot without `input.signal` so client abort cannot leak the rid.
+            const cleanup = await input.egress(registerUrl, { method: "DELETE" }).catch(() => null);
+            await cleanup?.body?.cancel().catch(() => {});
+            input.onEgressMaxBodyBytes?.(STACK_BODY_MAX_BYTES);
+            return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+          }
+          return { kind: "failed", outcome: { kind: "not_dialed" } };
+        }
+        // A refusal (`stack_requests_full`, a malformed spec) reached no vendor: another route may go. One of
+        // egress's capacity (`registrationCapacityRefused`) says so, for the entry's 503 when no route is left.
+        return { kind: "failed", outcome: registrationRefused(registered.status, errCode) };
+      }
+      await registered.body?.cancel().catch(() => {});
+    }
+    return null;
+  }
+
   async #readFeed(body: ReadableStream<Uint8Array>): Promise<void> {
     const reader = body.getReader();
     this.#feedReader = reader;
-    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
-    let pending = "";
     let broken = false;
-    const maxForwarded = this.#input.captureForwarded === true ? Math.min(LANE_BODY_RAW_MAX_BYTES, Math.max(STACK_FORWARDED_MAX_BYTES, this.#input.received.length + 65_536)) : STACK_FORWARDED_MAX_BYTES;
-    const feedLineMax = Math.max(FEED_LINE_MAX, 4 * Math.ceil(maxForwarded / 3) + 1024);
+    const feedLineMax = Math.max(FEED_LINE_MAX, 4 * Math.ceil(this.#maxForwardedBytes / 3) + 1024);
     try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        pending += decoder.decode(value, { stream: true });
-        for (let at = pending.indexOf("\n"); at >= 0; at = pending.indexOf("\n")) {
-          const line = pending.slice(0, at);
-          pending = pending.slice(at + 1);
-          if (line.length > 0) this.feed.takeLine(line);
-        }
-        if (pending.length > feedLineMax) {
-          broken = true;
-          break;
-        }
-      }
-      if (pending.length > 0) broken = true;
+      const clean = await readFeedLines(reader, feedLineMax, (line) => this.feed.takeLine(line));
+      if (!clean) broken = true;
     } catch {
       broken = !this.feed.done;
     } finally {
@@ -2137,6 +2246,197 @@ function concat(chunks: readonly Uint8Array[], length: number): Uint8Array {
   for (const chunk of chunks) {
     out.set(chunk, at);
     at += chunk.length;
+  }
+  return out;
+}
+
+const FEED_FIRST_LINE_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+const FEED_LINE_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function mergeAndDecodeFeedLine(
+  parts: Uint8Array[],
+  chunk: Uint8Array,
+  start: number,
+  end: number,
+  totalBytes: number,
+  decoder: TextDecoder,
+): string {
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    merged.set(part, offset);
+    offset += part.length;
+  }
+  parts.length = 0;
+  if (end > start) merged.set(chunk.subarray(start, end), offset);
+  return decoder.decode(merged);
+}
+
+/**
+ * Reads an NDJSON byte stream line by line, scanning only each newly arrived chunk for `0x0a` (`\n`)
+ * so multi-MiB lines (such as `forwarded` records) assemble in O(N) time and memory without repeatedly
+ * flattening growing JS cons-strings. Enforces `maxLineBytes` before merging buffered chunks, strips
+ * a leading UTF-8 BOM only at byte 0 of the stream (matching `TextDecoder("utf-8", { fatal: true,
+ * ignoreBOM: false })`), skips empty lines, and returns `true` only when the stream ended cleanly with
+ * no unterminated trailing bytes.
+ */
+export async function readFeedLines(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxLineBytes: number,
+  onLine: (line: string) => void,
+): Promise<boolean> {
+  let pendingParts: Uint8Array[] = [];
+  let pendingBytes = 0;
+  let firstLine = true;
+  try {
+    for (;;) {
+      const read = await reader.read();
+      if (read.done) break;
+      const chunk = read.value;
+      let start = 0;
+      while (start < chunk.length) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl < 0) {
+          const rem = chunk.length - start;
+          if (pendingBytes + rem > maxLineBytes) return false;
+          pendingParts.push(start === 0 ? chunk : chunk.slice(start));
+          pendingBytes += rem;
+          break;
+        }
+        const segLen = nl - start;
+        const lineLen = pendingBytes + segLen;
+        if (lineLen > maxLineBytes) return false;
+        if (lineLen === 0) {
+          firstLine = false;
+          start = nl + 1;
+          continue;
+        }
+        const decoder = firstLine ? FEED_FIRST_LINE_DECODER : FEED_LINE_DECODER;
+        firstLine = false;
+        let line: string;
+        try {
+          if (pendingParts.length === 0) {
+            line = decoder.decode(chunk.subarray(start, nl));
+          } else {
+            line = mergeAndDecodeFeedLine(pendingParts, chunk, start, nl, lineLen, decoder);
+            pendingParts = [];
+            pendingBytes = 0;
+          }
+        } catch {
+          return false;
+        }
+        if (line.length > 0) onLine(line);
+        start = nl + 1;
+      }
+    }
+    return pendingBytes === 0;
+  } finally {
+    pendingParts = [];
+  }
+}
+
+const STACK_ASCII_DECODER = new TextDecoder("ascii");
+const STACK_BASE64_ENCODE = utf8.encode("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+const STACK_BASE64_PAD = 0x3d; // '='
+const STACK_BASE64_DECODE = new Int8Array(128).fill(-1);
+for (let i = 0; i < STACK_BASE64_ENCODE.length; i += 1) STACK_BASE64_DECODE[STACK_BASE64_ENCODE[i]!] = i;
+
+/**
+ * Standard RFC 4648 base64 encoder for stack registration bodies (`received_b64`): precomputed
+ * ASCII lookup table into a single `Uint8Array` + `TextDecoder("ascii")` (no argument spreads or
+ * cons-strings).
+ */
+export function encodeStackBase64(bytes: Uint8Array): string {
+  const len = bytes.length;
+  if (len === 0) return "";
+  const full = len - (len % 3);
+  const out = new Uint8Array(Math.ceil(len / 3) * 4);
+  let i = 0;
+  let o = 0;
+  while (i < full) {
+    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out[o] = STACK_BASE64_ENCODE[(n >> 18) & 63]!;
+    out[o + 1] = STACK_BASE64_ENCODE[(n >> 12) & 63]!;
+    out[o + 2] = STACK_BASE64_ENCODE[(n >> 6) & 63]!;
+    out[o + 3] = STACK_BASE64_ENCODE[n & 63]!;
+    i += 3;
+    o += 4;
+  }
+  const rem = len - full;
+  if (rem === 1) {
+    const a = bytes[i]!;
+    out[o] = STACK_BASE64_ENCODE[a >> 2]!;
+    out[o + 1] = STACK_BASE64_ENCODE[(a & 3) << 4]!;
+    out[o + 2] = STACK_BASE64_PAD;
+    out[o + 3] = STACK_BASE64_PAD;
+  } else if (rem === 2) {
+    const a = bytes[i]!;
+    const b = bytes[i + 1]!;
+    out[o] = STACK_BASE64_ENCODE[a >> 2]!;
+    out[o + 1] = STACK_BASE64_ENCODE[((a & 3) << 4) | (b >> 4)]!;
+    out[o + 2] = STACK_BASE64_ENCODE[(b & 15) << 2]!;
+    out[o + 3] = STACK_BASE64_PAD;
+  }
+  return STACK_ASCII_DECODER.decode(out);
+}
+
+/**
+ * Base64 decoder for stack feed records (`forwarded`, `error_body`): decodes canonical RFC 4648
+ * base64 directly into bytes via lookup table without an intermediate `atob` Latin1 string, and
+ * falls back to `base64Bytes` (`atob`) for any non-canonical padding/whitespace so observable
+ * behavior stays identical to `atob` on every input.
+ */
+export function decodeStackBase64(text: string): Uint8Array {
+  const len = text.length;
+  if (len === 0) return new Uint8Array(0);
+  if ((len & 3) !== 0) return base64Bytes(text);
+  let pad = 0;
+  if (text.charCodeAt(len - 1) === STACK_BASE64_PAD) {
+    pad = text.charCodeAt(len - 2) === STACK_BASE64_PAD ? 2 : 1;
+  }
+  const out = new Uint8Array((len / 4) * 3 - pad);
+  const fullEnd = pad === 0 ? len : len - 4;
+  let i = 0;
+  let o = 0;
+  while (i < fullEnd) {
+    const c0 = text.charCodeAt(i);
+    const c1 = text.charCodeAt(i + 1);
+    const c2 = text.charCodeAt(i + 2);
+    const c3 = text.charCodeAt(i + 3);
+    if ((c0 | c1 | c2 | c3) > 127) return base64Bytes(text);
+    const v0 = STACK_BASE64_DECODE[c0]!;
+    const v1 = STACK_BASE64_DECODE[c1]!;
+    const v2 = STACK_BASE64_DECODE[c2]!;
+    const v3 = STACK_BASE64_DECODE[c3]!;
+    if ((v0 | v1 | v2 | v3) < 0) return base64Bytes(text);
+    const n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out[o] = (n >> 16) & 0xff;
+    out[o + 1] = (n >> 8) & 0xff;
+    out[o + 2] = n & 0xff;
+    i += 4;
+    o += 3;
+  }
+  if (pad === 2) {
+    const c0 = text.charCodeAt(i);
+    const c1 = text.charCodeAt(i + 1);
+    if ((c0 | c1) > 127) return base64Bytes(text);
+    const v0 = STACK_BASE64_DECODE[c0]!;
+    const v1 = STACK_BASE64_DECODE[c1]!;
+    if ((v0 | v1) < 0 || (v1 & 0x0f) !== 0) return base64Bytes(text);
+    out[o] = (v0 << 2) | (v1 >> 4);
+  } else if (pad === 1) {
+    const c0 = text.charCodeAt(i);
+    const c1 = text.charCodeAt(i + 1);
+    const c2 = text.charCodeAt(i + 2);
+    if ((c0 | c1 | c2) > 127) return base64Bytes(text);
+    const v0 = STACK_BASE64_DECODE[c0]!;
+    const v1 = STACK_BASE64_DECODE[c1]!;
+    const v2 = STACK_BASE64_DECODE[c2]!;
+    if ((v0 | v1 | v2) < 0 || (v2 & 0x03) !== 0) return base64Bytes(text);
+    const n = (v0 << 10) | (v1 << 4) | (v2 >> 2);
+    out[o] = (n >> 8) & 0xff;
+    out[o + 1] = n & 0xff;
   }
   return out;
 }

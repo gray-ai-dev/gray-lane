@@ -2,6 +2,7 @@
  * A buffered answer (`InferenceRun`, inference.ts): a native, translated or Codex answer read whole, checked, settled
  * and served.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { bindReplyReferences } from "@gray/continuation";
 import { answeredFailure } from "@gray/endpoint";
 import { ApiError, isErrorBody } from "@gray/errors";
@@ -24,7 +25,6 @@ import { AnswerIds, TOOL_ID_CODES, ToolIdFailure, releasesAny, clientBytes as to
 import { UPSTREAM_BODY_CHUNK_BYTES } from "../upstream.ts";
 import { type AnswerRun, answerFailed, defect, errorAnswer, recordCharged, streamFailure } from "./answer.ts";
 import { contentObserved, cutByDeadline, providerRef, upstreamEnded } from "./attempt-pure.ts";
-import { capacityError } from "./errors.ts";
 import { PEER_END_WAIT_MS, peerBillingMeta } from "./peer-end.ts";
 import { bufferedEnd, outputLimit, refusedOf, unreported } from "./settle-pure.ts";
 import { classifySettlementResult, deliveryStageOf, resolveRecordErrorCode, settlementDeliveryAction } from "./settlement-delivery.ts";
@@ -40,6 +40,7 @@ import { abandon, answerLimitCut, capHeaders, heldLimitAlert, modelHeader } from
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
 import { attachModelCheckAttemptHeaders, droppedHeader, droppedNull, errorResponse, inspected, record, refuse } from "./record.ts";
 import { holdToolIds } from "./tool-call-ids.ts";
+import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 
 /** What answer-buffered.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface BufferedAnswerRun extends SendRun, AnswerRun {}
@@ -82,9 +83,14 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       settle({ kind: "uncommitted", failure: defect(run, attempt, "upstream_body_incomplete", false) });
       return;
     }
-    const provider = await providerRef(route);
+    const provider = run.facts.privatePoolId === null ? await providerRef(route) : null;
     const headers = (): Headers => {
-      const h = new Headers({ "content-type": "application/json", "x-request-id": run.requestId, "x-gray-provider": provider, "x-gray-attempt": String(attempt.index + 1) });
+      const h = new Headers({
+        "content-type": "application/json",
+        "x-request-id": run.requestId,
+        ...(provider === null ? {} : { "x-gray-provider": provider }),
+        "x-gray-attempt": String(attempt.index + 1),
+      });
       if (run.protocol === "anthropic_messages") h.set("request-id", run.requestId);
       capHeaders(run, h);
       modelHeader(run, h);
@@ -193,7 +199,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         const code = read.limitSource === "request_output_limit" ? bodyPastOutputLimit(run, attempt) : read.code;
         const error =
           read.code === "gateway_capacity"
-            ? new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory")
+            ? gatewayMemoryCapacityError()
             : new ApiError(502, code).withMeta("limit_bytes", BigInt(read.limitSource === "request_output_limit" ? a.answerLimit : cfg.answerHeldMaxBytes)).withMeta("limit_source", read.limitSource!);
         failed(code, code, read.why, read.supplierFailure, {
           upstreamMayStillWork: read.upstreamMayStillWork,
@@ -257,7 +263,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
     if (refused !== undefined) {
       // A call refused on the way is one the whole answer is refused for (@gray/trust AnswerCallCheck);
       // its bytes are gone, so the refusal stands even if the verdict above disagreed.
-      console.error(JSON.stringify({ level: "alert", event: "answer_check_disagrees", request_id: run.requestId, violation: refused }));
+      emitStructuredLog({ level: "alert", event: "answer_check_disagrees", request_id: run.requestId, violation: refused }, { stream: "error" });
       inspected(run, { ok: false, violation: refused }, true);
       // Counted by what refused it, as an answer refused on the way is: the inspector's check, none when its refusal was
       // a rule of Gray's own (@gray/trust AnswerCallCheck), never the whole answer's that the verdict passed.
@@ -460,7 +466,6 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     run.answerShare.hold(0, heldLimit);
     return { kind: "uncommitted", failure };
   };
-  const capacity = (): ApiError => new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory");
   /**
    * What the answer holds now, weighed: a refusal when one answer may not hold that much, or the isolate's
    * answers together; null when it may. Gray's limit either way: the request ends with it.
@@ -474,7 +479,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
       return failed("upstream_body_limit", "upstream_body_limit", `the answer's ${what} would hold ${weight} weighed bytes, past the ${heldLimit} the gateway holds of one`, null, { error, limitSource: "gateway_memory" });
     }
     if (!run.answerShare.hold(weight, heldLimit)) {
-      return failed("gateway_capacity", "gateway_capacity", `the answers in flight in this isolate would keep more than the ${heldLimit} weighed bytes the gateway holds of them together`, null, { error: capacity() });
+      return failed("gateway_capacity", "gateway_capacity", `the answers in flight in this isolate would keep more than the ${heldLimit} weighed bytes the gateway holds of them together`, null, { error: gatewayMemoryCapacityError() });
     }
     return null;
   };
@@ -515,7 +520,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
       return failed(code, code, read.why, null, { upstreamMayStillWork: true, error, limitSource: "request_output_limit" });
     }
     // The isolate's answers hold too much together: Gray's limit, a 429 the client may retry.
-    if (read.code === "gateway_capacity") return failed(read.code, read.code, read.why, null, { upstreamMayStillWork: true, error: capacity() });
+    if (read.code === "gateway_capacity") return failed(read.code, read.code, read.why, null, { upstreamMayStillWork: true, error: gatewayMemoryCapacityError() });
     return uncommitted(defect(run, attempt, read.code, read.code === "upstream_body_incomplete"));
   }
   const upstream = a.protocol;
@@ -576,7 +581,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   }
   if (mapper !== null) {
     // What the handles hold is held in the isolate's answers too: Gray's limit when they cannot take it.
-    if (holdToolIds(run) !== null) return failed("gateway_capacity", "gateway_capacity", "the answers in flight in this isolate hold too much", null, { error: capacityError() });
+    if (holdToolIds(run) !== null) return failed("gateway_capacity", "gateway_capacity", "the answers in flight in this isolate hold too much", null, { error: gatewayMemoryCapacityError() });
     if (releasesAny(mapper, bytes)) return uncommitted(defect(run, attempt, TOOL_ID_CODES.rewriteIncomplete, false));
   }
   // The translation on top of the bytes and their parse, until the client has it.
@@ -610,7 +615,12 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     commit(run, d, attempt);
     endAttempt(run, attempt, { kind: "success" }, false, null);
   }
-  const headers = new Headers({ "content-type": "application/json", "x-request-id": run.requestId, "x-gray-provider": await providerRef(route), "x-gray-attempt": String(attempt.index + 1) });
+  const headers = new Headers({
+    "content-type": "application/json",
+    "x-request-id": run.requestId,
+    ...(run.facts.privatePoolId === null ? { "x-gray-provider": await providerRef(route) } : {}),
+    "x-gray-attempt": String(attempt.index + 1),
+  });
   if (run.protocol === "anthropic_messages") headers.set("request-id", run.requestId);
   for (const [name, value] of Object.entries(translation.headers())) headers.set(name, value);
   capHeaders(run, headers);
@@ -735,7 +745,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
       if (read.limitSource === "request_output_limit") answerLimitCut(run, route, read.code, read.limitBytes, read.received);
       return failed(read.code, read.code, read.why, null, {
         upstreamMayStillWork: true,
-        error: read.code === "gateway_capacity" ? capacityError() : new ApiError(502, read.code).withMeta("limit_bytes", BigInt(read.limitBytes)).withMeta("limit_source", read.limitSource),
+        error: read.code === "gateway_capacity" ? gatewayMemoryCapacityError() : new ApiError(502, read.code).withMeta("limit_bytes", BigInt(read.limitBytes)).withMeta("limit_source", read.limitSource),
         ...(read.code === "gateway_capacity" ? {} : { limitSource: read.limitSource }),
       });
     case "uncommitted":
@@ -755,7 +765,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
     return failed("upstream_body_limit", "upstream_body_limit", `the answer would hold ${weight} weighed bytes, past the ${heldLimit} the gateway holds of one`, null, { error, limitSource: "gateway_memory" });
   }
   if (!run.answerShare.hold(weight, heldLimit)) {
-    return failed("gateway_capacity", "gateway_capacity", `the answers in flight in this isolate would keep more than the ${heldLimit} weighed bytes the gateway holds of them together`, null, { error: capacityError() });
+    return failed("gateway_capacity", "gateway_capacity", `the answers in flight in this isolate would keep more than the ${heldLimit} weighed bytes the gateway holds of them together`, null, { error: gatewayMemoryCapacityError() });
   }
   run.retained.set("answer", weight);
   let parsedAnswer;
@@ -814,7 +824,12 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
         : {};
     await laneBindState(run, a, attempt, tap.setResponse(payload), { bounds });
   }
-  const headers = new Headers({ "content-type": "application/json", "x-request-id": run.requestId, "x-gray-provider": await providerRef(route), "x-gray-attempt": String(attempt.index + 1) });
+  const headers = new Headers({
+    "content-type": "application/json",
+    "x-request-id": run.requestId,
+    ...(run.facts.privatePoolId === null ? { "x-gray-provider": await providerRef(route) } : {}),
+    "x-gray-attempt": String(attempt.index + 1),
+  });
   if (run.protocol === "anthropic_messages") headers.set("request-id", run.requestId);
   capHeaders(run, headers);
   modelHeader(run, headers);

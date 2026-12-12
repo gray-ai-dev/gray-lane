@@ -28,6 +28,21 @@ const mirrorH1MaxIdle = 8
 // MaxResponseHeaderBytes default (10 MiB) bounded the transport before.
 const mirrorH1MaxResponseHeaderBytes = 10 << 20
 
+const (
+	// mirrorH1ReadBufSize matches net/http.Transport's default 4 KiB read buffer: response headers past 4 KiB
+	// concatenate across refills (textproto.ReadLine), and larger body reads bypass the buffer when empty.
+	mirrorH1ReadBufSize = 4 << 10
+	// mirrorH1WriteBufSize stays 16 KiB (matching one TLS record's plaintext cap): io.Copy into this writer sets
+	// the outbound uTLS Write chunk size mirrored from the relay, so shrinking it would alter wire TLS record framing.
+	mirrorH1WriteBufSize = 16 << 10
+)
+
+var mirrorH1WriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, mirrorH1WriteBufSize)
+	},
+}
+
 // mirrorH1Client is one pool entry's HTTP/1.1 transport.
 type mirrorH1Client struct {
 	cfg  config
@@ -43,18 +58,16 @@ type mirrorH1Conn struct {
 	conn      net.Conn
 	lr        *mirrorH1LimitReader
 	br        *bufio.Reader
-	bw        *bufio.Writer
-	written   *atomic.Int64
 	idleTimer *time.Timer
 	closed    bool
 }
 
 type mirrorH1CountWriter struct {
 	w io.Writer
-	n *atomic.Int64
+	n atomic.Int64
 }
 
-func (w mirrorH1CountWriter) Write(p []byte) (int, error) {
+func (w *mirrorH1CountWriter) Write(p []byte) (int, error) {
 	n, err := w.w.Write(p)
 	if n > 0 {
 		w.n.Add(int64(n))
@@ -231,13 +244,10 @@ func (t *mirrorH1Client) RoundTrip(req *http.Request) (*http.Response, error) {
 				return nil, err
 			}
 			lr := &mirrorH1LimitReader{r: raw, remain: -1}
-			written := &atomic.Int64{}
 			c = &mirrorH1Conn{
-				conn:    raw,
-				lr:      lr,
-				br:      bufio.NewReaderSize(lr, 16<<10),
-				bw:      bufio.NewWriterSize(mirrorH1CountWriter{w: raw, n: written}, 16<<10),
-				written: written,
+				conn: raw,
+				lr:   lr,
+				br:   bufio.NewReaderSize(lr, mirrorH1ReadBufSize),
 			}
 		}
 
@@ -261,12 +271,8 @@ func (t *mirrorH1Client) RoundTrip(req *http.Request) (*http.Response, error) {
 func (t *mirrorH1Client) roundTripConn(req *http.Request, c *mirrorH1Conn) (*http.Response, bool, bool, error) {
 	ctx := req.Context()
 	stopCancel := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
-	if c.written != nil {
-		c.written.Store(0)
-	}
 
-	closeAfter, err := writeOrderedH1Request(req, c.bw)
-	wroteBytes := c.written == nil || c.written.Load() > 0
+	closeAfter, wroteBytes, err := writeMirrorH1Request(req, c.conn)
 	trace := httptrace.ContextClientTrace(ctx)
 	if trace != nil && trace.WroteRequest != nil {
 		trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
@@ -358,6 +364,20 @@ func readMirrorH1Response(c *mirrorH1Conn, req *http.Request, trace *httptrace.C
 			}
 		}
 	}
+}
+
+// writeMirrorH1Request borrows a pooled 16 KiB writer for the duration of request writing and returns it cleared via
+// Reset(nil) before response reading begins, so response-streaming and idle connections hold no write buffer.
+func writeMirrorH1Request(req *http.Request, w io.Writer) (closeAfter bool, wroteBytes bool, err error) {
+	cw := &mirrorH1CountWriter{w: w}
+	bw := mirrorH1WriterPool.Get().(*bufio.Writer)
+	bw.Reset(cw)
+	defer func() {
+		bw.Reset(nil)
+		mirrorH1WriterPool.Put(bw)
+	}()
+	closeAfter, err = writeOrderedH1Request(req, bw)
+	return closeAfter, cw.n.Load() > 0, err
 }
 
 // writeOrderedH1Request writes req's head and body; closeAfter is a Connection: close in its head, after whose

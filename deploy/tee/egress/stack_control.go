@@ -330,11 +330,126 @@ type wireRegistrationMeta struct {
 	CountTokens bool `json:"count_tokens,omitempty"`
 }
 
-// wireRegistration is S15's JSON request registration; received_b64 is standard base64 with padding.
-// Kept for backward compatibility during rolling upgrades alongside binary framing.
-type wireRegistration struct {
-	wireRegistrationMeta
-	ReceivedB64 *string `json:"received_b64"`
+// zeroCopyJSON aliases the slice json.Unmarshal passes into UnmarshalJSON (a subslice of the
+// caller's body buffer). Values are valid only while that body stays live and unmodified, so any
+// field that outlives the decode (such as wireRegistrationMeta.Rewrite) must be cloned.
+type zeroCopyJSON []byte
+
+func (z *zeroCopyJSON) UnmarshalJSON(data []byte) error {
+	*z = data
+	return nil
+}
+
+// decodeWireRegistrationJSON decodes a legacy JSON PUT /v1/stack/requests/<rid> payload directly
+// from body with zero extra full-body buffers: json.Unmarshal slices body in place (avoiding
+// json.NewDecoder's growing read buffer) and unescaped received_b64 is decoded straight from its
+// subslice of body into a bodyBudget-reserved output buffer (no intermediate 5.34 MiB Go string).
+// If received_b64 contains JSON escapes, the unescaped string's upper bound is reserved in
+// decodeHold before allocating it.
+func decodeWireRegistrationJSON(body []byte, jsonMaxBodyBytes, maxBodyBytes int64, decodeHold *bodyHold) (wireRegistrationMeta, []byte, string) {
+	var meta wireRegistrationMeta
+	var fields map[string]zeroCopyJSON
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+		return meta, nil, errStackControlInvalid
+	}
+	var rawB64 zeroCopyJSON
+	var hasB64 bool
+	for key, raw := range fields {
+		switch key {
+		case "protocol":
+			if err := json.Unmarshal(raw, &meta.Protocol); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "rewrite":
+			// Clone the small rewrite JSON so req.rewrite never pins the multi-MiB body buffer.
+			meta.Rewrite = bytes.Clone(raw)
+		case "attempts_max":
+			if err := json.Unmarshal(raw, &meta.AttemptsMax); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "expires_at":
+			if err := json.Unmarshal(raw, &meta.ExpiresAt); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "query":
+			if err := json.Unmarshal(raw, &meta.Query); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "headers":
+			if err := json.Unmarshal(raw, &meta.Headers); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "vendor":
+			if err := json.Unmarshal(raw, &meta.Vendor); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "forwarded":
+			if err := json.Unmarshal(raw, &meta.Forwarded); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "count_tokens":
+			if err := json.Unmarshal(raw, &meta.CountTokens); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "received_b64":
+			rawB64 = raw
+			hasB64 = true
+		default:
+			return meta, nil, errStackControlInvalid
+		}
+	}
+	if !hasB64 || len(rawB64) < 2 || rawB64[0] != '"' || rawB64[len(rawB64)-1] != '"' {
+		return meta, nil, errStackControlInvalid
+	}
+	inner := rawB64[1 : len(rawB64)-1]
+	maxEncoded := base64.StdEncoding.EncodedLen(int(jsonMaxBodyBytes))
+	if bytes.IndexByte(inner, '\\') < 0 {
+		// Fast path: standard base64 has no JSON escapes, so decode directly from body's subslice
+		// without allocating an intermediate base64 string.
+		if len(inner) > maxEncoded {
+			return meta, nil, errBodyTooLarge
+		}
+		decodedUpper := int64(base64.StdEncoding.DecodedLen(len(inner)))
+		if !decodeHold.grow(decodedUpper) {
+			return meta, nil, errEgressLimit
+		}
+		decoded := make([]byte, decodedUpper)
+		n, err := base64.StdEncoding.Strict().Decode(decoded, inner)
+		if err != nil || int64(n) > maxBodyBytes {
+			return meta, nil, errStackControlInvalid
+		}
+		if int64(n) > jsonMaxBodyBytes {
+			return meta, nil, errBodyTooLarge
+		}
+		return meta, decoded[:n], ""
+	}
+	// Slow path: JSON-escaped received_b64 (e.g. "\/"). Reserve the unescaped string upper bound
+	// from decodeHold before allocating it so every concurrent copy stays inside -max-inflight-body-bytes.
+	unescapedUpper := int64(len(inner))
+	if !decodeHold.grow(unescapedUpper) {
+		return meta, nil, errEgressLimit
+	}
+	var unescaped string
+	if err := json.Unmarshal(rawB64, &unescaped); err != nil {
+		return meta, nil, errStackControlInvalid
+	}
+	if len(unescaped) > maxEncoded {
+		return meta, nil, errBodyTooLarge
+	}
+	decodedUpper := int64(base64.StdEncoding.DecodedLen(len(unescaped)))
+	if !decodeHold.grow(decodedUpper) {
+		return meta, nil, errEgressLimit
+	}
+	decoded, err := base64.StdEncoding.Strict().DecodeString(unescaped)
+	unescaped = ""
+	decodeHold.shrink(unescapedUpper)
+	if err != nil || int64(len(decoded)) > maxBodyBytes {
+		return meta, nil, errStackControlInvalid
+	}
+	if int64(len(decoded)) > jsonMaxBodyBytes {
+		return meta, nil, errBodyTooLarge
+	}
+	return meta, decoded, ""
 }
 
 // registrationContentType classifies PUT /v1/stack/requests/<rid>'s Content-Type:
@@ -429,47 +544,32 @@ func (s *server) putRequest(rec *responseRecorder, r *http.Request, rid string, 
 		// Legacy JSON (received_b64) framing is capped at 4 MiB decoded even when -max-body-bytes is
 		// higher: encoding/json + base64 decode of a 32 MiB JSON registration allocates ~245 MiB
 		// transiently. Callers sending > 4 MiB bodies must use binary application/octet-stream framing.
+		// Pass a nil largeGate: decoded payloads are capped at <= 4 MiB (which never consume a
+		// large-body slot per body_budget.go), so 4/3x base64 wire expansion (3.01-4.00 MiB ->
+		// 4.01-5.34 MiB) must not claim -large-body-max-concurrent slots; bodyBudget still bounds both
+		// the wire buffer and decodeHold below.
 		jsonMaxBodyBytes := min(s.cfg.maxBodyBytes, largeBodyThresholdBytes)
 		limit := int64(base64.StdEncoding.EncodedLen(int(jsonMaxBodyBytes))) + stackRegistrationSlack
-		body, readBytes, release, err := s.readRequestBody(r, limit)
+		body, readBytes, release, err := s.readRequestBodyWithGate(r, limit, nil)
 		defer release()
 		entry.RequestBytes = readBytes
 		if code := bodyReadCode(err); code != "" {
 			refuse(code)
 			return
 		}
-		var wire wireRegistration
-		if !decodeControl(body, &wire) || wire.ReceivedB64 == nil {
-			refuse(errStackControlInvalid)
-			return
-		}
-		// Guard on EncodedLen (not DecodedLen, since 4 MiB % 3 == 1 gives DecodedLen(EncodedLen(4 MiB)) == 4 MiB + 2)
-		// before reserving decodeHold or allocating the decoded slice.
-		if len(*wire.ReceivedB64) > base64.StdEncoding.EncodedLen(int(jsonMaxBodyBytes)) {
-			refuse(errBodyTooLarge)
-			return
-		}
-		// Reserve the transient base64 decode buffer from bodyBudget while body is still held so
-		// legacy JSON registration cannot double-allocate past -max-inflight-body-bytes. No largeGate
-		// is attached here because readRequestBody already holds the request's single large-body slot.
-		decodedUpper := int64(base64.StdEncoding.DecodedLen(len(*wire.ReceivedB64)))
 		decodeHold := &bodyHold{budget: &s.bodyBudget}
 		defer decodeHold.free()
-		if !decodeHold.grow(decodedUpper) {
-			refuse(errEgressLimit)
+		var decodeCode string
+		meta, received, decodeCode = decodeWireRegistrationJSON(body, jsonMaxBodyBytes, s.cfg.maxBodyBytes, decodeHold)
+		// Drop the wire JSON buffer and free its bodyBudget share immediately after decode so
+		// body (~5.34 MiB) is collectible before admitRegistration/register while decodeHold keeps
+		// the decoded payload (~4 MiB) accounted until putRequest returns.
+		body = nil
+		release()
+		if decodeCode != "" {
+			refuse(decodeCode)
 			return
 		}
-		decoded, err := base64.StdEncoding.Strict().DecodeString(*wire.ReceivedB64)
-		if err != nil || int64(len(decoded)) > s.cfg.maxBodyBytes {
-			refuse(errStackControlInvalid)
-			return
-		}
-		if int64(len(decoded)) > jsonMaxBodyBytes {
-			refuse(errBodyTooLarge)
-			return
-		}
-		meta = wire.wireRegistrationMeta
-		received = decoded
 		receivedBytes = int64(len(received))
 	}
 	if meta.Protocol == nil || meta.Rewrite == nil || meta.AttemptsMax == nil ||
@@ -512,19 +612,20 @@ func (s *server) putRequest(rec *responseRecorder, r *http.Request, rid string, 
 		return
 	}
 	code := s.stack.register(&stackRequest{
-		rid:         rid,
-		protocol:    protocol,
-		vendor:      vendor,
-		query:       *meta.Query,
-		headers:     *meta.Headers,
-		received:    received,
-		rewrite:     meta.Rewrite,
-		model:       rewriteModel(meta.Rewrite),
-		attemptsMax: *meta.AttemptsMax,
-		expiresAt:   expiresAt,
-		size:        size,
-		forwarded:   meta.Forwarded != nil && *meta.Forwarded,
-		countTokens: meta.CountTokens,
+		rid:           rid,
+		protocol:      protocol,
+		vendor:        vendor,
+		query:         *meta.Query,
+		headers:       *meta.Headers,
+		received:      received,
+		rewrite:       meta.Rewrite,
+		model:         rewriteModel(meta.Rewrite),
+		attemptsMax:   *meta.AttemptsMax,
+		expiresAt:     expiresAt,
+		size:          size,
+		receivedBytes: receivedBytes,
+		forwarded:     meta.Forwarded != nil && *meta.Forwarded,
+		countTokens:   meta.CountTokens,
 	})
 	if code != "" {
 		refuse(code)

@@ -988,9 +988,7 @@ func (s *server) serveAccountState(rec *responseRecorder, r *http.Request, entry
 // relayHandler is the relay listener's handler: under /v1/relay/ only the account state (when ops run), and every
 // other path there is unknown; everything else is a relay call (stack_relay.go).
 func (s *server) relayHandler(w http.ResponseWriter, r *http.Request) {
-	path := rawPathOf(r)
-	switch {
-	case r.Method == http.MethodConnect:
+	if r.Method == http.MethodConnect {
 		// A vendor API host is a vendor tunnel (mirror_tunnel.go): relay calls with the relay's own TLS handshake.
 		if rt, ok := vendorTunnelTarget(r); ok {
 			s.handled(w, r, func(rec *responseRecorder, r *http.Request, entry *requestLog) {
@@ -1007,18 +1005,24 @@ func (s *server) relayHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handled(w, r, s.serveSignInConnect)
-	case s.ops != nil && strings.HasPrefix(path, relayLoginPrompt):
-		s.handled(w, r, s.serveLoginPrompt)
-	case s.ops != nil && path == relayAccountStatePath:
-		s.handled(w, r, s.serveAccountState)
-	case path == relayTransportHealthPath:
-		s.handled(w, r, s.serveTransportHealth)
-	case strings.HasPrefix(path, relayOwnPrefix):
-		s.handled(w, r, func(rec *responseRecorder, _ *http.Request, entry *requestLog) {
-			entry.Route, entry.Error = relayOwnPrefix, errRelayRouteUnknown
-			writeError(rec, http.StatusNotFound, errorBody{Error: errRelayRouteUnknown})
-		})
-	default:
-		s.serveRelay(w, r)
+		return
 	}
+	withActiveConnBudget(heldConnOf(r.Context()).connBudget(), r, func() {
+		path := rawPathOf(r)
+		switch {
+		case s.ops != nil && strings.HasPrefix(path, relayLoginPrompt):
+			s.handled(w, r, s.serveLoginPrompt)
+		case s.ops != nil && path == relayAccountStatePath:
+			s.handled(w, r, s.serveAccountState)
+		case path == relayTransportHealthPath:
+			s.handled(w, r, s.serveTransportHealth)
+		case strings.HasPrefix(path, relayOwnPrefix):
+			s.handled(w, r, func(rec *responseRecorder, _ *http.Request, entry *requestLog) {
+				entry.Route, entry.Error = relayOwnPrefix, errRelayRouteUnknown
+				writeError(rec, http.StatusNotFound, errorBody{Error: errRelayRouteUnknown})
+			})
+		default:
+			s.serveRelay(w, r)
+		}
+	})
 }

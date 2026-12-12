@@ -17,6 +17,7 @@ import {
   type ServiceTierName,
   type VideoPricingVersion,
 } from "./offers.ts";
+import type { PrivatePoolOverlay } from "./rate-overlay.ts";
 import { assertSnapshotPreferencesLoaded, routeAvailabilityEnforced, snapshotRoutes, stackRouteNamesOnly, type Snapshot, type SnapshotRoute, type SnapshotRouting } from "./snapshot.ts";
 
 /** A recipient record as the gateway reads it (@gray/content `RecipientRecord`). */
@@ -230,6 +231,11 @@ export interface GatewayRouteRecord {
   readonly promptOverheadTokens: number | null;
   readonly outputOverheadTokens: number | null;
   /**
+   * The most output a request that states no limit is sent with on this route (its mapping's `max_output_tokens`).
+   * Absent: the mapping declares none.
+   */
+  readonly maxOutputTokens?: number;
+  /**
    * The endpoint bills a cache write at the lifetime asked for only: its provider declared it
    * (`cache_ttl_as_requested`) and the cache lifetime check of its current verification passed. Otherwise
    * an Anthropic request is held at the 1-hour cache-write price.
@@ -271,6 +277,8 @@ export interface GatewayRouteRecord {
   readonly availabilityDown?: true;
   /** Confirmed `@gray/client-apps` application ids admitted on this route; absent allows all clients. */
   readonly acceptedClients?: readonly string[];
+  /** `SnapshotRoute.reservedFor`: set on a route of `GatewayView.poolRoutes` alone, which `poolRoutesOf` reads. */
+  readonly reservedFor?: string;
 }
 
 /** A workspace row of the gateway's view (`GatewayView.workspaces`). */
@@ -375,6 +383,25 @@ export interface GatewayView {
    * is priced; absent otherwise, and from a writer older than the field (the setups then offer the pairs bare).
    */
   readonly laneOffers?: readonly GatewayLaneOffer[];
+  /**
+   * Normalized private rate overlays (`SnapshotContent.privatePools`). Omitted (`undefined`)
+   * when no rate overlay pools exist.
+   */
+  readonly privatePools?: readonly PrivatePoolOverlay[];
+  /**
+   * The routes of `SnapshotContent.poolRoutes` this mode serves (`routeInMode`), each with its `reservedFor`. Read only
+   * through `poolRoutesOf`; never part of `routes`, `published`, `mapped`, `laneServed` or `laneOffers`. Absent while none.
+   */
+  readonly poolRoutes?: readonly GatewayRouteRecord[];
+}
+
+/**
+ * The routes of `view` reserved for the group `poolId` (`GatewayView.poolRoutes`), in their order: what a request the
+ * gateway resolved into that group may be served by besides the public routes. Empty for an empty or unknown id.
+ */
+export function poolRoutesOf<R extends { readonly reservedFor?: string }>(view: { readonly poolRoutes?: readonly R[] }, poolId: string): R[] {
+  if (poolId === "" || view.poolRoutes === undefined) return [];
+  return view.poolRoutes.filter((r) => r.reservedFor === poolId);
 }
 
 /**
@@ -478,6 +505,7 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true): GatewayRoute
     },
     promptOverheadTokens: r.config.prompt_overhead_tokens,
     outputOverheadTokens: r.config.output_overhead_tokens,
+    ...(r.mapping.max_output_tokens === undefined ? {} : { maxOutputTokens: r.mapping.max_output_tokens }),
     // Declared, and confirmed by the cache lifetime check of the current verification (inference.rs
     // `bills_ttl_as_requested`): a route whose check failed still serves, held at the 1-hour write price.
     cacheTtlAsRequested: r.config.cache_ttl_as_requested && r.capabilities.cacheTtl,
@@ -516,6 +544,7 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true): GatewayRoute
     ...(r.tag === undefined ? {} : { tag: r.tag }),
     ...(enforceAvailability && r.availabilityDown === true ? { availabilityDown: true as const } : {}),
     ...(r.acceptedClients === undefined || r.acceptedClients.length === 0 ? {} : { acceptedClients: [...r.acceptedClients] }),
+    ...(r.reservedFor === undefined ? {} : { reservedFor: r.reservedFor }),
   };
 }
 
@@ -699,7 +728,23 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
     ...(snapshot.routing === undefined ? {} : { routing: snapshot.routing }),
     laneServed: mode === "main" ? laneServedOf(snapshot) : {},
     ...((offers) => (offers.length === 0 ? {} : { laneOffers: offers }))(mode === "main" ? laneOffersOf(snapshot) : []),
+    ...(snapshot.privatePools === undefined || snapshot.privatePools.length === 0 ? {} : { privatePools: snapshot.privatePools }),
+    ...((pool) => (pool.length === 0 ? {} : { poolRoutes: pool }))(poolRouteRecords(snapshot, mode, enforceAvailability)),
   };
+}
+
+/**
+ * The reserved routes of `snapshot` this mode serves, as records (`GatewayView.poolRoutes`). A route without
+ * `reservedFor` here is a writer fault and is dropped, as is a priced-less one (`routeRecord`).
+ */
+function poolRouteRecords(snapshot: Pick<Snapshot, "poolRoutes">, mode: GatewayMode, enforceAvailability: boolean): GatewayRouteRecord[] {
+  const out: GatewayRouteRecord[] = [];
+  for (const r of snapshot.poolRoutes ?? []) {
+    if (typeof r.reservedFor !== "string" || r.reservedFor === "" || !routeInMode(r, mode)) continue;
+    const record = routeRecord(r, enforceAvailability);
+    if (record !== null) out.push(record);
+  }
+  return out;
 }
 
 /** Whether two records of one relay id are the same lane record (D13). */

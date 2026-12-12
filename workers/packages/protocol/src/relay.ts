@@ -44,9 +44,14 @@ export class SseFrames {
     if (chunk.length === 0) return;
     if (this.end + chunk.length > this.bytes.length) {
       const length = this.end - this.start;
-      const next = new Uint8Array(Math.max(length + chunk.length, this.bytes.length * 2, 256));
-      next.set(this.bytes.subarray(this.start, this.end), 0);
-      this.bytes = next;
+      const needed = length + chunk.length;
+      if (needed <= this.bytes.length) {
+        if (length > 0) this.bytes.copyWithin(0, this.start, this.end);
+      } else {
+        const next = new Uint8Array(Math.max(needed, this.bytes.length * 2, 256));
+        if (length > 0) next.set(this.bytes.subarray(this.start, this.end), 0);
+        this.bytes = next;
+      }
       this.start = 0;
       this.end = length;
     }
@@ -73,13 +78,13 @@ export class SseFrames {
     return this.bytes.slice(this.start, this.end);
   }
 
-  /** Zero-copy prefix view of up to `maxBytes` bytes of the partial frame currently buffered. */
+  /** Zero-copy prefix view of up to `maxBytes` bytes of the partial frame currently buffered (valid until the next `push` or `nextFrame`). */
   peek(maxBytes: number): Uint8Array {
     const len = Math.min(this.end - this.start, Math.max(0, maxBytes));
     return this.bytes.subarray(this.start, this.start + len);
   }
 
-  /** Zero-copy suffix view of up to `maxBytes` bytes of the partial frame currently buffered. */
+  /** Zero-copy suffix view of up to `maxBytes` bytes of the partial frame currently buffered (valid until the next `push` or `nextFrame`). */
   peekTail(maxBytes: number): Uint8Array {
     const len = Math.min(this.end - this.start, Math.max(0, maxBytes));
     return this.bytes.subarray(this.end - len, this.end);
@@ -97,6 +102,13 @@ export class SseFrames {
       this.start = 0;
       this.end = 0;
       if (this.bytes.length > SSE_BUFFER_KEEP_BYTES) this.bytes = new Uint8Array(0);
+    } else if (this.bytes.length > SSE_BUFFER_KEEP_BYTES && this.end - this.start <= SSE_BUFFER_KEEP_BYTES / 2) {
+      const length = this.end - this.start;
+      const next = new Uint8Array(Math.max(length, 256));
+      next.set(this.bytes.subarray(this.start, this.end), 0);
+      this.bytes = next;
+      this.start = 0;
+      this.end = length;
     }
     return frame;
   }

@@ -2,6 +2,7 @@
  * A model API request's steps at one route (`ModelApiRun`, apis.ts): the routing facts for the record, an admission's
  * refusal, a permit at a route, its rests and cold repeats, and a route passed over, held off or left out.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { AdmitRefusal } from "@gray/account";
 import { ApiError, coldRepeatAllowed, decideRest, type AccountBlock, type RestReading } from "@gray/errors";
 import { accountInDebt, insufficientBalance, keySpendLimit } from "@gray/holds";
@@ -191,7 +192,7 @@ export function coldRepeat(run: ApiRunCore, d: Dispatcher, deadline: number): bo
   run.coldRepeated = true;
   run.coldRepeatAt = cold;
   d.repeatPass(cold);
-  console.log(JSON.stringify({ level: "info", event: "cold_repeat", request_id: run.requestId, endpoint: cold.route.record.endpointId, shard: cold.shard?.name ?? null, why: cold.why }));
+  emitStructuredLog({ level: "info", event: "cold_repeat", request_id: run.requestId, endpoint: cold.route.record.endpointId, shard: cold.shard?.name ?? null, why: cold.why }, { stream: "log" });
   return true;
 }
 

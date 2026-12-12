@@ -2,7 +2,8 @@
  * Admission (`InferenceRun`, inference.ts): the request key, the pricing, the trust gate's look at the request, the hold
  * with its refits, the ranking and the plan, the admit on the account shards, and then dispatch.
  */
-import { releaseWithRetry, shardName } from "@gray/account";
+import { UNROUTED, releaseWithRetry, shardName } from "@gray/account";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, scopeOf, scopeWithRoutes } from "@gray/errors";
 import { type KeySpend, MAX_REFITS, type RateBound, Room, type Sizing, requestCeiling } from "@gray/holds";
 import { fallbackRequestId, requestKey as ledgerRequestKey } from "@gray/ledger-keys";
@@ -24,7 +25,8 @@ import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
 import { geminiCapRequired, stackCapRequired } from "./errors.ts";
-import { admissionTiming, releaseDetail, timing } from "./hold.ts";
+import { admissionTiming, releaseDetail, releaseHold, releasingHold, timing } from "./hold.ts";
+import { poolUnavailable } from "./pool-unavailable.ts";
 import { inspected, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
 import { type RankInput, type RankedPlan, preferenceRefusedFactsOf, rankPlan } from "./ranking.ts";
 import { upstreamPromptUnits } from "./request-body.ts";
@@ -33,6 +35,7 @@ import { stackPlan } from "./stack-peer.ts";
 import { rankRegion, stackRoute } from "./stack-routes.ts";
 import { rankingFeedAt } from "./state.ts";
 import type { ModelResult } from "./types.ts";
+import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 
 const encoder = new TextEncoder();
 
@@ -91,9 +94,19 @@ interface SizedHold {
 }
 
 /**
+ * A clearing pool's reservation refused for its capacity while the pool lets the model go public (`admitPlanned`): what
+ * the pool attempt took is back, and the caller serves the model again as public traffic.
+ */
+interface PoolSaturated {
+  readonly kind: "pool_saturated";
+}
+
+/**
  * `admitPlanned`, after which a recovery lease the plan's head took goes back when no attempt was sent: a request
  * refused, unrouted or gone before it dispatched holds no probe another request could carry (the server's
- * `ProbeLease`, dropped unsent).
+ * `ProbeLease`, dropped unsent). `saturated`: given when the model's private pool allows public fallback (serve-model.ts
+ * `publicInstead`), the public pass a reservation the pool's capacity refused is served by instead of 503
+ * `private_pool_unavailable`, after the lease went back.
  */
 export async function admit(
   run: AdmissionRun,
@@ -106,12 +119,17 @@ export async function admit(
   eligible: Eligible,
   billed: () => ReturnType<typeof billedInputOf>,
   bodyRead: number,
+  saturated: (() => Promise<ModelResult>) | null = null,
 ): Promise<ModelResult> {
+  let result: ModelResult | PoolSaturated;
   try {
-    return await admitPlanned(run, snapshot, key, parsed, body, canonical, candidates, eligible, billed, bodyRead);
+    result = await admitPlanned(run, snapshot, key, parsed, body, canonical, candidates, eligible, billed, bodyRead, saturated !== null);
   } finally {
     await run.routing.heldProbe.giveBack();
   }
+  if (result.kind !== "pool_saturated") return result;
+  // `admitPlanned` answers it only when `saturated` is given.
+  return saturated === null ? final(refuse(run, poolUnavailable(), "reservation")) : saturated();
 }
 
 /** The request's keys, the gate's look at it, the hold (with refits) and admission; then dispatch. */
@@ -126,7 +144,8 @@ export async function admitPlanned(
   eligible: Eligible,
   billed: () => ReturnType<typeof billedInputOf>,
   bodyRead: number,
-): Promise<ModelResult> {
+  poolFallback = false,
+): Promise<ModelResult | PoolSaturated> {
   const { clock } = run.deps;
   const protocol = run.protocol;
   const keys = await requestKeys(run, key);
@@ -138,6 +157,35 @@ export async function admitPlanned(
   const held = await holdAndAdmit(run, { snapshot, key, parsed, canonical, candidates, billed, bodyRead, ...keys, ...priced });
   if ("kind" in held) return held;
   const { sized, ranked } = held;
+  const session = run.facts.privatePricingSession;
+  if (session !== null) {
+    const reserved = await session.reserveBeforeDispatch({
+      requestId: run.requestId,
+      accountKey: keys.accountKey,
+      holdExpiresAtMs: run.settlement.token?.expiresAt ?? 0,
+      runOutbound: (call, countAsWait) => run.outbound.run(call, countAsWait),
+      waitUntil: (work) => run.ctx.waitUntil(work),
+    });
+    if (!reserved.ok) {
+      run.admitting.admissions.pop();
+      const unused =
+        ranked.head === null
+          ? null
+          : ranked.head.then((h) =>
+              h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined,
+            );
+      if (unused !== null) run.ctx.waitUntil(unused);
+      // The pool's loss budget refused for its capacity and the pool allows public fallback: the pool attempt is given
+      // back whole and the caller serves the model as public traffic (`pool_capacity_saturated`). Any other refusal,
+      // or a pool without the fallback, is 503 `private_pool_unavailable` as before.
+      if (reserved.saturated && poolFallback) {
+        await returnPoolAttempt(run, unused);
+        return { kind: "pool_saturated" };
+      }
+      releaseHold(run, { reason: reserved.releaseReason, detail: reserved.releaseDetail }, "released");
+      return final(refuse(run, poolUnavailable(), "reservation"));
+    }
+  }
   // A model tried after this one is a request of its own: this one's record stays as it ends.
   run.admitting.beforeAdmission = { reserved: run.admitting.reserved, firstAdmittedAt: run.admitting.firstAdmittedAt };
   if (!run.admitting.reserved) run.admitting.baseKeyModel = run.admitting.modelIndex;
@@ -153,6 +201,30 @@ export async function admitPlanned(
   const scope = scopeWithRoutes(scopeOf(protocol, parsed.value), protocol, parsed.value, ranked.plan.some(provesImageOutput));
   const outputPasses = priced.compacts ? 2 : 1;
   return dispatchAndRelay(run, { snapshot, parsed, body, canonical, routes: ranked.routes, kept: ranked.kept, bound: sized.bound, sizing: sized.sizing, overlay: sized.overlay, candidates: candidates * outputPasses, plan: ranked.plan, head: ranked.head, bodyRead, admittedAt, scope });
+}
+
+/**
+ * What a pool attempt whose reservation was refused for the pool's capacity took, given back before the model is served
+ * again as public traffic (`admitPlanned`): the hold goes back as never the request's (@gray/account `UNROUTED`, as
+ * `unroutedResult` gives one back: the projection keeps no row of it and the request key is admitted afresh), waited
+ * for, so the public pass's admission under the same request key is no duplicate of it, and numbered past it
+ * (`baseKeyAttempt`) should the release not land; the head's permit goes back as a refit's does, waited for within the
+ * pre phase; and the run forgets the hold, so the public pass holds, settles or releases its own. The pool's
+ * reservation was refused, so its session holds nothing (`onHoldReleased` is a no-op on it), and no admission of the
+ * model is listed (the caller popped it).
+ */
+async function returnPoolAttempt(run: AdmissionRun, unusedPermit: Promise<unknown> | null): Promise<void> {
+  await releasingHold(run, { reason: UNROUTED, detail: { code: "pool_capacity_saturated" } }, "none");
+  if (unusedPermit !== null) {
+    const releaseWait = run.budget.preWait(run.deps.cfg.endpointAcquireWaitMs);
+    if (releaseWait > 0) await settledWithin(unusedPermit, releaseWait, run.deps.permitTimers);
+  }
+  run.settlement.token = null;
+  run.settlement.holdDegraded = false;
+  run.settlement.holdDecided = false;
+  run.settlement.heldMicrousd = null;
+  run.settlement.billing = "none";
+  run.settlement.releaseReason = null;
 }
 
 /** The answer of a step that ends the request: no later model is tried. */
@@ -208,6 +280,7 @@ function pricedRoutes(
   requestKey: string,
 ): ModelResult | Pick<AdmitInput, "units" | "upstreamProto" | "compacts" | "features" | "initial" | "excluded"> {
   const { cfg, clock } = run.deps;
+  const feeBps = run.facts.privatePoolFeeBps ?? cfg.platformFeeBps;
   const protocol = run.protocol;
   // Pricing: what the request can be billed at, by the body the upstream executes.
   run.admitting.admission = "pricing";
@@ -228,7 +301,7 @@ function pricedRoutes(
     const priced = priceRoutes(
       eligible.records,
       billed(),
-      cfg.platformFeeBps,
+      feeBps,
       run.routing.preference.maxPrice,
       pricingOptionsFor(run, snapshot, canonical.model, eligible.records, units, features, compacts, upstreamProto),
     );
@@ -278,7 +351,7 @@ function pricedRoutes(
     const repriced = priceRoutes(
       passingRecords,
       billed(),
-      cfg.platformFeeBps,
+      feeBps,
       run.routing.preference.maxPrice,
       pricingOptionsFor(run, snapshot, canonical.model, passingRecords, units, features, compacts, upstreamProto),
     );
@@ -304,7 +377,7 @@ function trustRequest(run: AdmissionRun, parsed: ParsedRequest, canonical: Canon
     }
   } catch (error) {
     if (!(error instanceof GateCapacity)) throw error;
-    return final(refuse(run, new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"), "trust_request"));
+    return final(refuse(run, gatewayMemoryCapacityError(), "trust_request"));
   }
   if (!inspected(run, verdict, false)) return final(refuse(run, new ApiError(400, "request_trust_policy_rejected"), "trust_request"));
   return null;
@@ -350,6 +423,7 @@ async function holdAndAdmit(run: AdmissionRun, a: AdmitInput): Promise<ModelResu
  */
 function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Refused | null): ModelResult | SizedHold {
   const { cfg } = run.deps;
+  const feeBps = run.facts.privatePoolFeeBps ?? cfg.platformFeeBps;
   const protocol = run.protocol;
   const { snapshot, parsed, canonical, candidates, units, billed, compacts, upstreamProto, features } = a;
   const { room, keySpend } = refits;
@@ -372,7 +446,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
         const repriced = priceRoutes(
           directRecords,
           billed(),
-          cfg.platformFeeBps,
+          feeBps,
           run.routing.preference.maxPrice,
           pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
         );
@@ -404,7 +478,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
     const repriced = priceRoutes(
       directRecords,
       billed(),
-      cfg.platformFeeBps,
+      feeBps,
       run.routing.preference.maxPrice,
       pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
     );
@@ -501,6 +575,27 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
     if (headPermit !== null) run.ctx.waitUntil(headPermit.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
     return final(refuse(run, new ApiError(503, "billing_admission_unavailable").withRetryAfter(1n), "reservation"));
   }
+  let privateAdmitFields: Readonly<Record<string, unknown>> = {};
+  const privateSession = run.facts.privatePricingSession;
+  if (privateSession !== null) {
+    const prepared = privateSession.prepareAdmit({
+      holdBoundMicrousd: sized.m,
+      candidateQuotes: [...sized.routes, ...ranked.kept].map((r) => r.record.quote),
+    });
+    if (!prepared.ok) {
+      if (headPermit !== null) {
+        run.ctx.waitUntil(
+          headPermit.then((h) =>
+            h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined,
+          ),
+        );
+      }
+      // The session cannot bound the hold's loss (a pricing invariant: a used session, a loss past every safe amount),
+      // which is no capacity of the pool: never a public fallback.
+      return final(refuse(run, poolUnavailable(), "reservation"));
+    }
+    privateAdmitFields = prepared.admitFields;
+  }
   const admitted = await admitOnce({
     locate: run.io.accounts,
     counts: run.deps.shardCounts,
@@ -512,7 +607,17 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
     flow: run.requestId,
     // The request counts against its key's minute once, at its first admission (`countsRate`): a model the customer
     // listed next is the same request (the server counts it in its preflight, inference.rs `key_rate`).
-    request: { requestKey: accountKey, clientKey, keyId: key.keyId, bound: amount, expectedCost: null, minVersion: 0, requestAt: run.started, countsRate: !run.caller.rateUnit.taken },
+    request: {
+      requestKey: accountKey,
+      clientKey,
+      keyId: key.keyId,
+      bound: amount,
+      expectedCost: null,
+      minVersion: 0,
+      requestAt: run.started,
+      countsRate: !run.caller.rateUnit.taken,
+      ...privateAdmitFields,
+    },
     timing: admission,
     firstAttempt: refits.nextAttempt,
     background: (work) => run.ctx.waitUntil(work),
@@ -533,7 +638,7 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
     if (resolved !== null) {
       // The alert key and the shard name carry the workspace id: the entry's log line keeps the event (laneSafeLog).
       const line = { level: "info", event: "admission_degraded_resolved", alert_key: resolved, home_shard: shardName(admitted.home), workspace: key.workspaceId };
-      console.log(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+      emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "log" });
     }
   }
   // The admission counted the request against its key's minute, refused it for the minute or a revoked key, or
@@ -578,9 +683,8 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
       // The workspace, the key id, the shards' names and the alert key (a shard name) identify the customer, and the
       // request key is the same for every request under one Idempotency-Key: the entry's line keeps the request id
       // and the attempt (laneSafeLog; deploy/tee/IMPLEMENTATION_NOTES.md §9, "public_logs").
-      const line = JSON.stringify(run.lane === null ? event : laneSafeLog(event));
-      if (said.level === "alert") console.error(line);
-      else console.warn(line);
+      const line = run.lane === null ? event : laneSafeLog(event);
+      emitStructuredLog(line, { stream: said.level === "alert" ? "error" : "warn" });
     }
     return "admitted";
   }

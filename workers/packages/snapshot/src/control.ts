@@ -1,4 +1,4 @@
-import { rustTrim, type UpstreamAuth as ControlUpstreamAuth, type LaneEndpoint } from "@gray/control";
+import { MAX_MAPPING_OUTPUT_TOKENS, rustTrim, type UpstreamAuth as ControlUpstreamAuth, type LaneEndpoint } from "@gray/control";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { isProtocol, type Protocol } from "@gray/protocol";
@@ -32,6 +32,12 @@ export interface ModelMapping {
   readonly native_path: string;
   /** The model streams on its API (`@gray/control` `ModelMapping.streaming`); read and written only when true, as serde writes it. */
   readonly streaming?: boolean;
+  /**
+   * The most output tokens a request to the route may be sent with when its client states none (`@gray/control`
+   * `ModelMapping.max_output_tokens`): 1..u32, read and written only when set, so a mapping without it keeps the bytes
+   * and the fingerprint it had.
+   */
+  readonly max_output_tokens?: number;
 }
 
 export interface EndpointConfig {
@@ -132,12 +138,18 @@ export function parseMapping(v: unknown, what = "mapping"): ModelMapping {
   // `#[serde(default)] streaming: bool`: absent is false, an explicit null a type error.
   const streaming = o.streaming === undefined ? false : o.streaming;
   if (typeof streaming !== "boolean") throw new RecordError(`${what}.streaming must be a boolean`);
+  // `Option<u32>` with no default written: absent or null is none, anything but 1..u32 a type error.
+  const cap = o.max_output_tokens;
+  if (cap !== undefined && cap !== null && !(typeof cap === "number" && Number.isSafeInteger(cap) && cap >= 1 && cap <= MAX_MAPPING_OUTPUT_TOKENS)) {
+    throw new RecordError(`${what}.max_output_tokens must be an integer from 1 to ${MAX_MAPPING_OUTPUT_TOKENS}`);
+  }
   return {
     requested_model: str(o, "requested_model", what),
     upstream_model: str(o, "upstream_model", what),
     protocol: protocol(o.protocol, `${what}.protocol`),
     native_path: str(o, "native_path", what),
     ...(streaming ? { streaming: true as const } : {}),
+    ...(typeof cap === "number" ? { max_output_tokens: cap } : {}),
   };
 }
 
@@ -228,7 +240,9 @@ const s = (v: string) => JSON.stringify(v);
 
 export function serializeMapping(m: ModelMapping): string {
   const out = `{"requested_model":${s(m.requested_model)},"upstream_model":${s(m.upstream_model)},"protocol":${s(m.protocol)},"native_path":${s(m.native_path)}`;
-  return m.streaming === true ? `${out},"streaming":true}` : `${out}}`;
+  const streaming = m.streaming === true ? `,"streaming":true` : "";
+  const cap = m.max_output_tokens === undefined ? "" : `,"max_output_tokens":${m.max_output_tokens}`;
+  return `${out}${streaming}${cap}}`;
 }
 
 /** `serde_json::to_string(&config)`. */

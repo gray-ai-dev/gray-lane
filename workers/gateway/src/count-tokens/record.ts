@@ -4,6 +4,7 @@
  * its key's minute.
  */
 import { isLocationHint, type LocationHint } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf, type ClassifyContext } from "@gray/errors";
 import { type JsonObject, toJsonString } from "@gray/json";
 import { workspaceHome } from "../account.ts";
@@ -265,15 +266,13 @@ export async function checkKeyRate(
     // The entry's container log is readable outside the VM (deploy/tee/IMPLEMENTATION_NOTES.md §9.1): there the line
     // names neither the workspace nor the key, as key-rate.ts's.
     const who = run.lane === null ? { workspace: key.workspaceId, key: key.keyId } : {};
-    console.warn(
-      JSON.stringify({
+    emitStructuredLog({
         level: "warn",
         event: "key_rate_count_failed",
         request_id: run.requestId,
         ...who,
         code: result.code,
-      }),
-    );
+      }, { stream: "warn" });
   }
   return failClosed ? { error: admissionUnavailable(), stage: "key_rate" } : null;
 }

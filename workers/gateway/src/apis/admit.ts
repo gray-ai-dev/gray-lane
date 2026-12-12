@@ -3,6 +3,7 @@
  * account shards, the head route's permit, then the dispatch and the answer.
  */
 import { releaseWithRetry, shardName } from "@gray/account";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import { includeRate, rateBound, requestCeiling, UNDECODED, type RateBound } from "@gray/holds";
 import { requestKey as ledgerRequestKey } from "@gray/ledger-keys";
@@ -143,7 +144,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   run.floorRelaxed = relaxed === null ? null : { floor: relaxed.params.minAvailability!, limit: strict.params.minAvailability! };
   if (run.floorRelaxed !== null) {
     const line = { level: "alert", event: "routing_floor_relaxed", request_id: run.requestId, model: api.model, preset: run.routingParams.preset, floor: run.floorRelaxed.floor, limit: run.floorRelaxed.limit };
-    console.error(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+    emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "error" });
   }
   let ranking = await rankUtility(snapshot, routes, utilityRoutes, run.utilityAsk, requestKey, rankedAt, rests, run.stream, true, run.rankRegionOf);
   // The preset's own floor and another constraint both leave no route: the refusal names the other one (`floorHidesRefusal`).
@@ -286,7 +287,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     const resolved = run.deps.degraded.answered(shardName(admitted.home));
     // A model API runs only at the entry, whose log keeps the event (laneSafeLog): the alert key and the shard name carry
     // the workspace id (deploy/tee/IMPLEMENTATION_NOTES.md §9, "public_logs").
-    if (resolved !== null) console.log(JSON.stringify(laneSafeLog({ level: "info", event: "admission_degraded_resolved", alert_key: resolved, home_shard: shardName(admitted.home), workspace: key.workspaceId })));
+    if (resolved !== null) emitStructuredLog(laneSafeLog({ level: "info", event: "admission_degraded_resolved", alert_key: resolved, home_shard: shardName(admitted.home), workspace: key.workspaceId }), { stream: "log" });
   }
   // The admission counted the request against its key's minute, refused it for the minute or a revoked key, or
   // no account shard answered (`unavailable`): either way its end makes no second shard count.
@@ -319,9 +320,8 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     const said = home === null ? { level: "alert" as const, alertKey: null } : run.deps.degraded.degraded(home, clock(), cfg.alertGroupMs);
     // The entry's line keeps the request id and the attempt (laneSafeLog): the workspace, the key id, the shards' names and
     // the request key identify the customer.
-    const line = JSON.stringify(laneSafeLog({ level: said.level, event: "admission_degraded", ...(said.alertKey === null ? {} : { alert_key: said.alertKey }), request_id: run.requestId, request_key: requestKey, workspace: key.workspaceId, key: key.keyId, attempt: admitted.attempt, home_shard: home, shard: shardName(admitted.shard) }));
-    if (said.level === "alert") console.error(line);
-    else console.warn(line);
+    const line = laneSafeLog({ level: said.level, event: "admission_degraded", ...(said.alertKey === null ? {} : { alert_key: said.alertKey }), request_id: run.requestId, request_key: requestKey, workspace: key.workspaceId, key: key.keyId, attempt: admitted.attempt, home_shard: home, shard: shardName(admitted.shard) });
+    emitStructuredLog(line, { stream: said.level === "alert" ? "error" : "warn" });
   }
   run.admission = "admitted";
   return dispatchAndAnswer(run, snapshot, api, candidates, ordered, headPermit, bound, deadline);

@@ -4,6 +4,7 @@
  * answer, and the count of a keyed request against its key's minute.
  */
 import { type LocationHint, isLocationHint } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { type DetailsRecord, type WriterResult, notWritten } from "@gray/content";
 import { ApiError, shapeOf } from "@gray/errors";
 import { droppedHeaders } from "@gray/translation";
@@ -233,23 +234,22 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
     code === noAttempt.code &&
     (status === 503 || (status === 200 && run.answer.headersSent && (outcome === "failed" || outcome === "interrupted")))
   ) {
-    console.warn(
-      JSON.stringify(
-        laneSafeLog({
-          level: "warn",
-          event: "dispatch_no_attempt_refusal",
-          request_id: run.requestId,
-          code: noAttempt.code,
-          ...(noAttempt.endpointId === undefined ? {} : { endpoint_id: noAttempt.endpointId }),
-          step: noAttempt.step,
-          reason: noAttempt.reason,
-          ...(noAttempt.permit_reason === undefined ? {} : { permit_reason: noAttempt.permit_reason }),
-          ...(noAttempt.borrowing === undefined ? {} : { borrowing: noAttempt.borrowing }),
-          ...(noAttempt.shard === undefined ? {} : { endpoint_shard: noAttempt.shard }),
-          retry_after_s: noAttempt.retryAfterS,
-        }),
-      ),
-    );
+    const line = laneSafeLog({
+      level: "warn",
+      event: "dispatch_no_attempt_refusal",
+      request_id: run.requestId,
+      code: noAttempt.code,
+      ...(noAttempt.endpointId === undefined ? {} : { endpoint_id: noAttempt.endpointId }),
+      step: noAttempt.step,
+      reason: noAttempt.reason,
+      ...(noAttempt.permit_reason === undefined ? {} : { permit_reason: noAttempt.permit_reason }),
+      ...(noAttempt.borrowing === undefined ? {} : { borrowing: noAttempt.borrowing }),
+      ...(noAttempt.shard === undefined ? {} : { endpoint_shard: noAttempt.shard }),
+      retry_after_s: noAttempt.retryAfterS,
+    });
+    emitStructuredLog(line, { stream: "warn" });
+    // Inside a lane VM the line stays in the VM: its closed words count toward the entry's signed refusal breakdown.
+    run.lane?.state.dispatchNoAttempt?.record(line);
   }
   if (run.lane !== null && status >= 400 && (run.admitting.admission !== "admitted" || run.log.attempts.length === 0)) {
     (run.lane.refusals ?? run.lane.state.refusals)?.record(entryRefusalReasonOf(code, { peerSkippedAll: run.routing.peerSkippedAll }), run.routing.routeClass);
@@ -343,6 +343,7 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
       run.lane !== null,
       zeroAttemptSkips({ attempts: run.log.attempts.length, status, code, skipped: run.admitting.skippedRoutes, refusals: run.routing.routeRefusals }),
       run.log.attempts.length === 0 && run.admitting.dispatchSkip !== null ? toRoutingDispatchSkip(run.admitting.dispatchSkip) : undefined,
+      run.routing.poolFallback,
     ),
     ...(run.routing.preferenceRecord === null ? {} : { preference: run.routing.preferenceRecord }),
     ...(run.routing.routingGroup === "" ? {} : { routingGroup: run.routing.routingGroup, rankingBaseAgeMs: run.routing.rankingBaseAgeMs }),
@@ -353,6 +354,8 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
     ...(run.routing.checksUnapplied === null ? {} : { checksUnapplied: { reason: run.routing.checksUnapplied, waitedMs: run.routing.rankingWaitMs } }),
     ...(run.routing.floorRelaxed === null ? {} : { floorRelaxed: { preset: run.routing.routingParams.preset, ...run.routing.floorRelaxed } }),
     ...(relayAccountId === null ? {} : { relayAccountId }),
+    ...(run.facts.privatePoolId === null ? {} : { privatePoolId: run.facts.privatePoolId }),
+    ...(run.facts.privatePricingSession === null ? {} : run.facts.privatePricingSession.indexFields()),
     retry: {
       attemptsAllowed: run.admitting.attemptsAllowedCount,
       stop: run.admitting.retryStop,
@@ -449,7 +452,15 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
     const now = run.deps.clock();
     const gauge = run.deps.accountBlocks === undefined ? accountBlockGauges.next(now, () => accountBlockIsolate.paused(now)) : null;
     const delivery = recordDelivery(run.deps.cfg, deadline + run.deps.cfg.contentTailReserveMs, run.deps.clock, run.deps.waitTimers ?? run.deps.timers ?? platformTimers);
-    await emitRecord({ record: emitted, sinks: run.io.sinks, content: result, service: run.deps.service, gauge, evidence: run.traffic?.buffer.wire() ?? null, delivery });
+    await emitRecord({
+      record: emitted,
+      sinks: run.io.sinks,
+      content: result,
+      service: run.deps.service,
+      gauge,
+      evidence: run.facts.privatePoolId !== null ? null : (run.traffic?.buffer.wire() ?? null),
+      delivery,
+    });
     // The relay's outcome report closes the request here, in the same `waitUntil` (design v2 §C.10), after the
     // receipt (F2 D31): both are metadata that may fail without changing what the client already got.
     await receipt;

@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import {
   ed25519Sign,
   lowerHexBytes,
@@ -52,7 +53,7 @@ import { keepRequestAlive } from "./background.ts";
 import { bootDiskClient, LaneBootBox } from "./boot-intake.ts";
 import { LanePairCopy, pairDiskClient } from "./pair-copy.ts";
 import { laneStackService, type LaneStackOptions, type StackConfigService } from "./stack-service.ts";
-import { BridgeLiveness, EntryRefusalTracker } from "./observability.ts";
+import { BridgeLiveness, DispatchNoAttemptTracker, EntryRefusalTracker } from "./observability.ts";
 import { PolicyStepAdmission, type PolicyAdmissionLimits } from "./policy-admission.ts";
 import {
   LANE_BODY_RAW_MAX_BYTES,
@@ -237,7 +238,7 @@ export class LaneAffinityKey {
 
   /** The boot's key: the app's when `settings` is given and its `GetKey` answers, a random one otherwise. */
   static async boot(options: { readonly settings: LaneAffinitySettings | null; readonly reason: string; readonly now: () => number; readonly log?: (line: Record<string, unknown>) => void }): Promise<LaneAffinityKey> {
-    const holder = new LaneAffinityKey(options.settings, options.now, options.log ?? ((line) => console.log(JSON.stringify(line))));
+    const holder = new LaneAffinityKey(options.settings, options.now, options.log ?? ((line) => emitStructuredLog(line, { stream: "log" })));
     if (options.settings === null) holder.#log({ level: "info", event: "lane_affinity_key", source: "boot", reason: options.reason });
     else await holder.#derive();
     return holder;
@@ -317,7 +318,7 @@ export class LaneContinuationKey {
     readonly now: () => number;
     readonly log?: (line: Record<string, unknown>) => void;
   }): Promise<LaneContinuationKey> {
-    const log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    const log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
     if (options.fixedKey !== undefined) {
       if (options.fixedKey.length !== 32) throw new Error("the continuation sealing key is 32 bytes");
       return new LaneContinuationKey(options.fixedKey.slice(), null, options.now, log, true);
@@ -387,7 +388,7 @@ export class LaneReceiptKey {
   }
 
   static async boot(options: { readonly settings: LaneAffinitySettings | null; readonly now: () => number; readonly log?: (line: Record<string, unknown>) => void }): Promise<LaneReceiptKey> {
-    const holder = new LaneReceiptKey(options.settings, options.now, options.log ?? ((line) => console.log(JSON.stringify(line))));
+    const holder = new LaneReceiptKey(options.settings, options.now, options.log ?? ((line) => emitStructuredLog(line, { stream: "log" })));
     if (options.settings !== null) await holder.#derive();
     return holder;
   }
@@ -531,6 +532,7 @@ export function createReceiptStore(
         peers: kept.size === 0 ? noPeers : kept,
         requestId: meta?.requestId ?? null,
         workspaceId: meta?.workspaceId ?? null,
+        ...(meta?.privatePoolId != null ? { privatePoolId: meta.privatePoolId } : {}),
       });
       if (meta !== undefined) byRequest.set(meta.requestId, receipt.receiptId);
       while (entries.size > maxEntries) {
@@ -661,6 +663,8 @@ export interface LaneProcessState extends LaneState {
   readonly bridgeLiveness: BridgeLiveness;
   /** Pure aggregate pre-admission and in-entry refusal counters (zero per-customer data). */
   readonly refusals: EntryRefusalTracker;
+  /** Aggregate 0-attempt dispatch refusals, closed words and counts only (signed `GET /v1/aci/entry-refusals`). */
+  readonly dispatchNoAttempt: DispatchNoAttemptTracker;
   /** Records the local partner relay's `X-Gray-Max-Body-Bytes` header (clamped to `[4 MiB, 32 MiB]`). */
   readonly observeRelayMaxBodyBytes: (headerValue: string | null) => void;
   /** Records a known egress `-max-body-bytes` cap (e.g., 4 MiB after an old-egress binary refusal). */
@@ -815,6 +819,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
   const now = options.now ?? (() => Date.now());
   const bridgeLiveness = new BridgeLiveness(now);
   const refusals = new EntryRefusalTracker();
+  const dispatchNoAttempt = new DispatchNoAttemptTracker();
   const policyAdmission = new PolicyStepAdmission(options.policyAdmissionLimits);
   const onBridgeOk = (at: number): void => bridgeLiveness.recordOk(at);
   const credentials = new RelayCredentialStore({ intakeKey, keys: relayKeys, keysetDigest: keyset.digest, ...(vaultSettings === null ? {} : { leaseGated: true }) });
@@ -884,8 +889,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
       // with its kind and the answer's status; the relay logs its side of a refusal too. Metadata
       // only: no account id, no report, no request.
       onReportFailed: (failure) =>
-        console.warn(
-          JSON.stringify({
+        emitStructuredLog({
             level: "warn",
             event: "lane_scheduler_report_failed",
             relay_id: relayId,
@@ -895,8 +899,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
             code: failure.code,
             attempt: failure.attempt,
             dropped: failure.dropped,
-          }),
-        ),
+          }, { stream: "warn" }),
     });
     schedulers.set(relayId, client);
     return client as unknown as LaneScheduler;
@@ -1015,6 +1018,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
             registry.refresh(snapshot);
           },
           onUnknownRelay: (relayId) => registry.clearRelay(relayId),
+          onRelayRecord: (relayId, record) => registry.setStackRecord(relayId, record),
           ...(laneVault === null || vaultSettings === null
             ? {}
             : {
@@ -1103,6 +1107,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     instanceRole,
     bridgeLiveness,
     refusals,
+    dispatchNoAttempt,
     observeRelayMaxBodyBytes,
     noteEgressMaxBodyBytes,
     observedRelayMaxBodyBytes: () => observedRelayMax,
@@ -1546,6 +1551,13 @@ export class MutableRelayRegistry implements LaneRelayRegistry {
   /** Once-per-onset dedupe flags for `lane_stack_relay_key_mismatch` alerts (reset when the snapshot key matches). */
   #stackRouteMismatchAlerted = false;
   #sealedRouteMismatchAlerted = false;
+  /**
+   * The stack relay's own record from the last `stack.config` answer (`relay_record`, a group's dedicated relay whose
+   * routes the snapshot this VM reads does not carry), and the last snapshot refreshed, so a record that arrives or goes
+   * is judged at once (`setStackRecord`).
+   */
+  #configRecord: { readonly relayId: string; readonly signingPublicKey: string } | null = null;
+  #lastSnapshot: Snapshot | null = null;
   /** Each relay that left the snapshot and is not cleared yet: its signing key, and when it left. */
   #held = new Map<string, { readonly signingPublicKey: string; readonly since: number }>();
   readonly #now: () => number;
@@ -1559,7 +1571,7 @@ export class MutableRelayRegistry implements LaneRelayRegistry {
     for (const relay of relays) this.#byId.set(relay.relayId, relay);
     this.#now = options.now ?? (() => Date.now());
     this.#absenceMs = options.absenceMs ?? LANE_RELAY_ABSENCE_MS;
-    this.#log = options.log ?? ((line) => (line.level === "alert" ? console.error(JSON.stringify(line)) : console.warn(JSON.stringify(line))));
+    this.#log = options.log ?? ((line) => (line.level === "alert" ? emitStructuredLog(line, { stream: "error" }) : emitStructuredLog(line, { stream: "warn" })));
   }
 
   /**
@@ -1590,6 +1602,7 @@ export class MutableRelayRegistry implements LaneRelayRegistry {
    */
   refresh(snapshot: Snapshot): { readonly removed: readonly string[]; readonly added: readonly string[]; readonly changed: readonly string[] } {
     const now = this.#now();
+    this.#lastSnapshot = snapshot;
     const next = laneRelaysOf(snapshot);
     const stackTarget = this.#stackTarget;
     const nextById = stackTarget !== null ? new Map<string, LaneRelay>() : new Map(next.relays.map((relay) => [relay.relayId, relay]));
@@ -1622,7 +1635,9 @@ export class MutableRelayRegistry implements LaneRelayRegistry {
           this.#alertKeyMismatch(stackTarget.relayId, "sealed", stackTarget.measuredKey, forgedSealed.signingPublicKey);
         }
       }
-      const nextStack = stackRelayOf(snapshot, stackTarget.relayId);
+      // The snapshot's record, else the dedicated relay's own from `stack.config`: judged against the measured key alike.
+      const configRecord = this.#configRecord?.relayId === stackTarget.relayId ? this.#configRecord : null;
+      const nextStack = stackRelayOf(snapshot, stackTarget.relayId) ?? configRecord;
       if (nextStack === null) {
         this.#stackState = "absent";
         if (forgedSealed !== undefined && forgedSealed.signingPublicKey === stackTarget.measuredKey) {
@@ -1703,6 +1718,18 @@ export class MutableRelayRegistry implements LaneRelayRegistry {
     this.#stackState = "absent";
     this.#stackRouteMismatchAlerted = false;
     this.#sealedRouteMismatchAlerted = false;
+  }
+
+  /**
+   * The stack relay's own record from a `stack.config` answer (`relay_record`), or null when the answer carried none. Only
+   * the tracked stack relay's is kept; a change is judged against the last snapshot at once (`refresh`).
+   */
+  setStackRecord(relayId: string, record: { readonly signing_public_key: string } | null): void {
+    if (this.#stackTarget === null || relayId !== this.#stackTarget.relayId) return;
+    const next = record === null ? null : { relayId, signingPublicKey: record.signing_public_key };
+    if (next?.signingPublicKey === this.#configRecord?.signingPublicKey) return;
+    this.#configRecord = next;
+    if (this.#lastSnapshot !== null) this.refresh(this.#lastSnapshot);
   }
 
   /** Whether the latest snapshot's stack route for `relayId` matched the boot-measured `LANE_STACK_RELAY_KEY`. */

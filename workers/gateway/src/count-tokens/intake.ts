@@ -2,6 +2,7 @@
  * A count request from its arrival to its answer (`CountTokensRun`, count-tokens.ts): authentication, the body, the
  * checks before routing, the forward to the entry, the eligible routes and the failover loop.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { clientAdmitted } from "@gray/client-apps";
 import { ApiError } from "@gray/errors";
 import { type JsonObject, setMember } from "@gray/json";
@@ -30,6 +31,7 @@ import {
   laneJsonPoolBounds,
   laneRawBodyCap,
   largeBodyGate,
+  gatewayMemoryCapacityError,
 } from "../lane/body-limits.ts";
 import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
@@ -150,7 +152,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   }
   if (!jsonReserve.settle(body.length)) {
     jsonReserve.release();
-    return renderError(run, new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"), "body");
+    return renderError(run, gatewayMemoryCapacityError(), "body");
   }
   const received = body.bytes;
   run.requestComplete = true;
@@ -247,7 +249,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     verdict = run.deps.gate.inspectRequest({ request: canonical, body: counted }, false);
   } catch (error) {
     if (error instanceof GateCapacity) {
-      return renderError(run, new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory"), "trust_request");
+      return renderError(run, gatewayMemoryCapacityError(), "trust_request");
     }
     throw error;
   }
@@ -379,7 +381,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     if (clientPolicyExcludedAll) {
       return renderError(run, new ApiError(400, CLIENT_NOT_ACCEPTED), "routes");
     }
-    return renderError(run, unrouted(snapshot, canonical, run.protocol, now, false, NO_TRANSLATION, preference), "routes");
+    return renderError(run, unrouted(snapshot, canonical, run.protocol, now, false, NO_TRANSLATION, preference, undefined, { scope: key.models, feeBps: cfg.platformFeeBps }), "routes");
   }
 
   // 11. Main Gateway tool-call ID resolution.
@@ -506,8 +508,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
         : skipKeys.length > 0
           ? "routes_skipped"
           : "no_route";
-    console.warn(
-      JSON.stringify(
+    emitStructuredLog(
         laneSafeLog({
           level: "warn",
           event: "count_tokens_no_attempt_refusal",
@@ -516,9 +517,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
           reason,
           candidates: routes.length,
           skipped,
-        }),
-      ),
-    );
+        }), { stream: "warn" });
   }
   return renderError(run, new ApiError(502, "count_tokens_unavailable"), "routes");
 }
@@ -612,16 +611,18 @@ export async function forwardToEntry(run: CountRunCore, entry: EntryChatForward,
     // Not followed (`redirect: "manual"`), and ended with the client's request (docs/cloudflare-native.md 5.6).
     answer = await entry.fetch(new Request(target, { method: run.request.method, headers, body: received, redirect: "manual", signal: run.request.signal }));
   } catch (error) {
-    console.error(JSON.stringify({ level: "error", event: "lane_entry_unreachable", request_id: run.requestId, ...failureNames(error) }));
+    emitStructuredLog({ level: "error", event: "lane_entry_unreachable", request_id: run.requestId, ...failureNames(error) }, { stream: "error" });
     return renderError(run, entryUnreachable(), "preference");
   }
   if (!entryAnswerUsable(answer)) {
     await answer.body?.cancel().catch(() => undefined);
-    console.error(JSON.stringify({ level: "error", event: "lane_entry_unreachable", request_id: run.requestId, status: answer.status }));
+    emitStructuredLog({ level: "error", event: "lane_entry_unreachable", request_id: run.requestId, status: answer.status }, { stream: "error" });
     return renderError(run, entryUnreachable(), "preference");
   }
   run.forwarded = true;
   run.rateOpen = false;
-  console.log(JSON.stringify({ level: "info", event: "count_tokens_forwarded_to_entry", request_id: run.requestId, status: answer.status }));
+  if (answer.status < 200 || answer.status >= 300) {
+    emitStructuredLog({ level: "warn", event: "count_tokens_forwarded_to_entry", request_id: run.requestId, status: answer.status }, { stream: "warn" });
+  }
   return forwardedAnswer(answer, () => run.releaseLoad());
 }

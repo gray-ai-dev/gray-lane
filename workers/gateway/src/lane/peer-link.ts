@@ -99,12 +99,29 @@ export interface PeerLinkDeps extends Omit<PeerSessionsDeps, "pinOf"> {
   readonly tunnelTicketMaxNoncesPerRelay?: number;
   /** Optional hook to refresh registered stack-VM bridge public keys on demand before admitting a co-signed attach. */
   readonly refreshBridgeKeys?: () => Promise<void>;
+  /**
+   * Whether `relay` is a group's dedicated relay (peer-client.ts `reservedStackRelaysOf`): its health and boots routes
+   * answer only a caller with a valid tunnel ticket, and every other caller what an unknown relay gets. Absent: none is.
+   */
+  readonly isReservedRelay?: (relay: string) => boolean;
 }
+
+/**
+ * An Ed25519 public key whose ticket no one is asked to sign (`PeerLink.#costTickets`): it only gives a refused name the
+ * same signature check a configured ticket key gives, and its verdict is never used.
+ */
+const FIXED_COST_TICKET_KEY = "0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0";
 
 /** The entry's channel: its sessions and its three routes; the registry's `PeerChannel`. */
 export class PeerLink implements PeerChannel {
   readonly #deps: PeerLinkDeps;
   readonly #tunnelTickets: TunnelTicketVerifier | null;
+  /**
+   * The verifier a ticket meets on a name this entry does not route publicly when no ticket key is configured here: a
+   * fixed key nobody signs with, the same audiences and clock, so the request pays the same signature check it would pay
+   * with a key (`#gate`). Its answer is never used.
+   */
+  readonly #costTickets: TunnelTicketVerifier;
   /** How many sessions peerlink's table listed at the last read (`sync`). */
   #listed = 0;
   readonly sessions: PeerSessions;
@@ -120,6 +137,7 @@ export class PeerLink implements PeerChannel {
       refreshBridgeKeysOnMismatch: deps.refreshBridgeKeysOnMismatch,
       log: deps.log,
     });
+    this.#costTickets = new TunnelTicketVerifier({ publicKeyHex: FIXED_COST_TICKET_KEY, audiences: deps.tunnelAudiences, clock: deps.clock });
     this.#tunnelTickets =
       deps.tunnelTicketPublicKey !== undefined && deps.tunnelTicketPublicKey !== null && deps.tunnelTicketPublicKey !== ""
         ? new TunnelTicketVerifier({
@@ -155,9 +173,31 @@ export class PeerLink implements PeerChannel {
     const slash = rest.indexOf("/");
     const relay = slash < 0 ? rest : rest.slice(0, slash);
     if (slash < 0 || !isRelayId(relay)) return this.#error(404, "not_found", "No such route.");
-    if (rest.slice(slash) === "/healthz") return this.health(relay);
-    if (rest.slice(slash) === "/boots") return this.boots(relay);
+    const probe = rest.slice(slash);
+    if (probe !== "/healthz" && probe !== "/boots") return this.#error(404, "not_found", "No such route.");
+    if (!(await this.#gate(request, relay))) return this.#error(404, "peer_relay_unknown", "No relay by that name is routed here.");
+    if (probe === "/healthz") return this.health(relay);
+    if (probe === "/boots") return this.boots(relay);
     return this.#error(404, "not_found", "No such route.");
+  }
+
+  /**
+   * Whether the caller may reach a relay's health, boots or tunnel: a relay this entry routes publicly, always; a group's
+   * dedicated relay, only with a tunnel ticket that verifies for it (no ticket key configured here: never); any other
+   * name, never. A refusal is the unknown relay's answer, word for word, and costs the same: whenever a ticket comes with
+   * a name that is not a public relay, its signature is checked once (the configured key's verifier, else
+   * `#costTickets`), so neither the answer nor its time tells a dedicated relay from no relay. A forged ticket takes no
+   * nonce: the verifier checks the signature before the nonce (tunnel-ticket.ts).
+   */
+  async #gate(request: Request, relay: string): Promise<boolean> {
+    const reserved = this.#deps.isReservedRelay?.(relay) === true;
+    if (this.#deps.isStackRelay(relay) && !reserved) return true;
+    const raw = request.headers.get(PEER_TUNNEL_TICKET_HEADER);
+    if (raw === null) return false;
+    const checked = await (this.#tunnelTickets ?? this.#costTickets).verify(raw, relay);
+    if (!reserved || this.#tunnelTickets === null) return false;
+    if (!checked.ok) this.#deps.log({ level: "warn", event: "lane_peer_probe_ticket_refused", relay, code: checked.code });
+    return checked.ok;
   }
 
   /** The relay's newest boot with a pinned session (64 hex), or null. */
@@ -219,9 +259,13 @@ export class PeerLink implements PeerChannel {
     if (!isUpgrade(request)) return this.#error(426, "peer_upgrade_required", "Open the tunnel with a WebSocket upgrade.", { upgrade: "websocket" });
     // ER9 as revised: a stopping replica opens no tunnel; the caller asks another replica.
     if (this.#deps.stopping?.() === true) return this.#error(503, "peer_link_unavailable", "The entry cannot open tunnels right now; try again shortly.");
-    if (!this.#deps.isStackRelay(relay)) return this.#error(404, "peer_relay_unknown", "No relay by that name is routed here.");
     let pool: TunnelPool = "shared";
-    if (this.#tunnelTickets !== null) {
+    if (!this.#deps.isStackRelay(relay) || this.#deps.isReservedRelay?.(relay) === true) {
+      // A name not routed publicly here: a group's dedicated relay opens only with a ticket that verifies for it (spent
+      // here, once), and it and every unknown name are refused alike, word for word and at the same cost (`#gate`).
+      if (!(await this.#gate(request, relay))) return this.#error(404, "peer_relay_unknown", "No relay by that name is routed here.");
+      pool = "authenticated";
+    } else if (this.#tunnelTickets !== null) {
       const rawTicket = request.headers.get(PEER_TUNNEL_TICKET_HEADER);
       if (rawTicket === null) {
         pool = "public";

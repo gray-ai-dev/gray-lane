@@ -6,6 +6,10 @@
   "exports": {
     ".": "./src/index.ts",
     "./email": "./src/email.ts",
+    "./cache-meters": "./src/cache-meters.ts",
+    "./session-end": "./src/session-end.ts",
+    "./invite-code": "./src/invite-code.ts",
+    "./passkey-label": "./src/passkey-label.ts",
     "./catalog": "./src/catalog.ts",
     "./model-names": "./src/model-names.ts",
     "./standing": "./src/standing.ts",

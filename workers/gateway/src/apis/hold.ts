@@ -2,6 +2,7 @@
  * The model API request's hold and its attempts' ends (`ModelApiRun`, apis.ts): the hold released, an attempt ended at
  * its endpoint, the cleanup of a request that ends early, and the refusing recovery probes' held permits.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { releaseWithRetry } from "@gray/account";
 import { FREE_DELIVERY, type Outcome as EndpointOutcome, type OutcomeMeasure } from "@gray/endpoint";
 import { signatureReference, type AttemptFailure } from "@gray/errors";
@@ -28,7 +29,7 @@ export function releaseHold(run: ApiRunCore, reason: string, detail: Record<stri
   const token = run.token;
   const released = releaseWithRetry(accounts(run), { token, reason, detail: { ...detail, ...requestColumns(run) } }, withheldTiming(timing(run)))
     .then((r) => {
-      if (!r.ok) console.warn(JSON.stringify({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }));
+      if (!r.ok) emitStructuredLog({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }, { stream: "warn" });
     })
     .catch(() => {});
   run.ctx.waitUntil(released);
@@ -51,7 +52,7 @@ export function releasingHold(run: ApiRunCore, reason: string, detail: Record<st
     withheld: true,
     background: (work) => run.ctx.waitUntil(work),
     onFinal: (r) => {
-      if (!r.ok) console.warn(JSON.stringify({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }));
+      if (!r.ok) emitStructuredLog({ level: "warn", event: "hold_release_failed", request_id: run.requestId, code: r.code }, { stream: "warn" });
     },
   });
 }
@@ -128,10 +129,12 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
   ];
   // Its record's route attempt carries the same measures (r15, docs/live-speed.md), in its rank key's mode.
   run.attempts[recordAt] = { ...run.attempts[recordAt]!, measures: attemptMeasures(released, measure, charged, run.stream) };
+  const attemptTokens = charged ? (run.usage?.input_tokens ?? 0) + (run.usage?.output_tokens ?? 0) : 0;
   const release: ReleaseFacts = {
     ...rest,
     stream: run.stream,
     measure,
+    ...(Number.isSafeInteger(attemptTokens) && attemptTokens > 0 ? { tokens: attemptTokens } : {}),
     ...(outcome.kind === "success" ? { accountBlock: { kind: "served" as const, model: record.model, pattern: run.pattern } } : {}),
     ...(attempt.committed ? { served: true } : {}),
     ...(attempt.next === "same_operator" || attempt.next === "same_route" || attempt.next === "second_opinion" ? { repeat: true } : {}),
@@ -161,7 +164,7 @@ export function cleanupInflight(run: ApiRunCore, reason: string): void {
 export function abandon(run: ApiRunCore, error: unknown, event: string): void {
   const line = { level: "error", event, request_id: run.requestId, stage: run.admission, message: error instanceof Error ? error.message : String(error) };
   // A lane's log line carries no free text, which may quote a request (lane/hooks.ts `laneSafeLog`).
-  console.error(JSON.stringify(laneSafeLog(line)));
+  emitStructuredLog(laneSafeLog(line), { stream: "error" });
   cleanupInflight(run, "internal_error");
 }
 

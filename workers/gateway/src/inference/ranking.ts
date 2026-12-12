@@ -2,6 +2,7 @@
  * A model's routes ranked for admission (`InferenceRun`, inference.ts): the session, the steering and the plan's order,
  * its probe, what the request ranked by, the routing record's facts, and the head's permit asked for beside admission.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { CanonicalRequest } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type RestView, type SessionRecord, type SessionRouteState, sessionRedraw, sessionSeed } from "@gray/routing";
 import { workspaceHome } from "../account.ts";
@@ -100,7 +101,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const record = run.routing.session === null ? null : sessions.get(key.workspaceId, run.routing.session.key, rankedAt, policy.sessionIdleMs);
   const sessionDeclined = record !== null && run.routing.session !== null && isSessionDeclined(sessions, key.workspaceId, run.routing.session.key, record);
   const strict: UtilityAsk = {
-    params: run.routing.routingParams,
+    params: rankedParams(run),
     policy,
     seed: run.routing.session === null || sessionDeclined ? requestKey : sessionSeed(run.routing.session.key),
     sessionHit: false,
@@ -142,7 +143,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // formula ranked, and keeps nothing of an earlier model's ranking (the server's `ranking_refused`; review
   // r17-gateway-5 finding 33).
   if (!ranking.ok) {
-    if (relaxed !== null) noteRelaxable(run, true);
+    if (relaxed !== null && run.facts.privatePoolId === null) noteRelaxable(run, true);
     run.routing.routingEvidence = {
       preset: run.routing.routingParams.preset,
       policyVersion: policy.version,
@@ -263,7 +264,7 @@ function checksUnapplied(run: RankingRun, snapshot: GatewaySnapshot, nowMs: numb
   const reason = feedUnavailableReason(snapshot, nowMs) ?? "base_missing";
   run.routing.checksUnapplied = reason;
   const line = { level: "warn", event: "routing_checks_unapplied", request_id: run.requestId, reason, waited_ms: run.routing.rankingWaitMs };
-  console.warn(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+  emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "warn" });
 }
 
 /**
@@ -273,7 +274,7 @@ function checksUnapplied(run: RankingRun, snapshot: GatewaySnapshot, nowMs: numb
  */
 function floorRelaxedLine(run: RankingRun, model: string, relaxed: { readonly floor: number; readonly limit: number }): void {
   const line = { level: "alert", event: "routing_floor_relaxed", request_id: run.requestId, model, preset: run.routing.routingParams.preset, floor: relaxed.floor, limit: relaxed.limit };
-  console.error(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+  emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "error" });
 }
 
 /**
@@ -291,7 +292,7 @@ export function modelRoutingFacts(
 ): RoutingFacts {
   return routingFactsOf({
     api: "generation",
-    params: run.routing.routingParams,
+    params: rankedParams(run),
     stated: run.routing.routingStated,
     modeSource: run.routing.routingModeSource,
     policy: snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY,
@@ -333,7 +334,7 @@ export function preferenceRefusedFactsOf(run: RankingRun, snapshot: GatewaySnaps
  */
 export function sessionRoute(run: RankingRun, snapshot: GatewaySnapshot, model: string, record: SessionRecord, routes: readonly Route[], u: UtilityRoutes, ask: UtilityAsk, rests: RestView, nowMs: number, failedHere = false): SessionRouteState | null {
   const id = record.endpointId;
-  if (!snapshot.routes.some((r) => r.endpointId === id && r.model === model && routeServes(r.expiresAt, nowMs) && tierAdmitted(run.routing.preference, r))) return null;
+  if (!snapshot.routes.some((r) => r.endpointId === id && r.model === model && routeServes(r.expiresAt, nowMs) && (run.facts.privatePoolId !== null || tierAdmitted(run.routing.preference, r)))) return null;
   const route = routes.find((r) => r.record.endpointId === id);
   const utility = u.routes.find((r) => r.endpointId === id);
   return {
@@ -345,4 +346,16 @@ export function sessionRoute(run: RankingRun, snapshot: GatewaySnapshot, model: 
     resting: utility !== undefined && rests(utility.key, nowMs) !== undefined,
     prices: route === undefined ? null : { input: route.rate.input, output: route.rate.output, cacheRead: route.rate.cacheRead ?? null },
   };
+}
+
+/**
+ * The parameters a model is ranked with: the request's, except that a request resolved into a group (`privatePoolId`)
+ * that states no `min_availability` of its own is ranked without its preset's floor. A group's few routes see little
+ * traffic, so one failure kept a route under the preset's floor with no decay (`floorAvail`, the dark pool red-team
+ * note on low-traffic lock-in), and the group has no public route to fall back on. A floor the request states stands.
+ */
+export function rankedParams(run: Pick<RankingRun, "facts" | "routing">): RankingRun["routing"]["routingParams"] {
+  const params = run.routing.routingParams;
+  if (run.facts.privatePoolId === null || run.routing.routingStated.minAvailability || params.minAvailability === null) return params;
+  return { ...params, minAvailability: null };
 }

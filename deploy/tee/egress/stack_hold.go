@@ -32,7 +32,7 @@ type errorHolder interface {
 
 // forwardHeld is forward's path for a held answer (resp's head is not written yet). It returns forward's codes.
 func (s *server) forwardHeld(rec *responseRecorder, resp *http.Response, obs upstreamObserver, holder errorHolder) string {
-	chunks := readChunks(resp.Body)
+	chunks := readChunks(resp.Body, eventStream(resp.Header))
 	// The reader may be blocked in Read: forward's deferred Body.Close ends that read, and stop lets it return.
 	defer chunks.stop()
 	expired := make(chan struct{})
@@ -56,6 +56,9 @@ holding:
 				complete = true
 				break holding
 			case c.err != nil:
+				if responseReadCode(c.err) == errEgressLimit {
+					return errEgressLimit
+				}
 				readErr = c.err
 				break holding
 			}
@@ -89,7 +92,7 @@ holding:
 	case complete || declaredLengthWritten(resp, written):
 		return ""
 	case readErr != nil:
-		return errResponseRead
+		return responseReadCode(readErr)
 	}
 	for {
 		c := <-chunks.out
@@ -101,7 +104,7 @@ holding:
 			return ""
 		}
 		if c.err != nil {
-			return errResponseRead
+			return responseReadCode(c.err)
 		}
 		chunks.next()
 	}
@@ -138,10 +141,11 @@ type readChunk struct {
 	err error
 }
 
-func readChunks(body io.Reader) *chunkReader {
+func readChunks(body io.Reader, sse bool) *chunkReader {
 	r := &chunkReader{out: make(chan readChunk), more: make(chan struct{}), done: make(chan struct{})}
 	go func() {
-		buffer := make([]byte, forwardBufferBytes)
+		buffer, pooled := acquireForwardBuffer(sse)
+		defer releaseForwardBuffer(pooled)
 		for {
 			n, err := body.Read(buffer)
 			select {
@@ -150,6 +154,11 @@ func readChunks(body io.Reader) *chunkReader {
 				return
 			}
 			if err != nil {
+				if pooled != nil && n > 0 {
+					// Wait for forwardHeld's deferred chunks.stop() before clearing and returning the
+					// pooled buffer so c.p stays valid while forwardHeld consumes this final chunk.
+					<-r.done
+				}
 				return
 			}
 			select {

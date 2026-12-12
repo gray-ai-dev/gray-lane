@@ -8,6 +8,7 @@ import {
   type Protocol,
   type RequestedPricingFeatures,
   type ServiceTierName,
+  hasMediaInput,
   reasoningRequested,
   structured,
 } from "@gray/protocol";
@@ -35,7 +36,8 @@ import {
   type UtilityResult,
   type UtilityRoute,
 } from "@gray/routing";
-import { imageUsageKnown as imageGate, trafficEnded } from "@gray/snapshot";
+import { emitStructuredLog } from "@gray/config/wide-log";
+import { imageUsageKnown as imageGate, poolRoutesOf, trafficEnded } from "@gray/snapshot";
 import { holdGenerationPriceOf, quoteLongContextThreshold } from "./money.ts";
 import { rankKeyLeases, type Ordered, type ProbeLeases } from "./plan-order.ts";
 import { RankingBase } from "./ranking-base.ts";
@@ -62,7 +64,7 @@ export interface Route {
 export function capable(route: Pick<RouteRecord, "capabilities">, request: CanonicalRequest, mediaUnknown: boolean): boolean {
   const caps = route.capabilities;
   const chat = chatFor(caps, request.stream);
-  const media = mediaUnknown || request.messages.some((m) => m.content.some((c) => c.type === "image_url" || c.type === "input_image" || c.type === "file"));
+  const media = mediaUnknown || hasMediaInput(request);
   return (
     (request.stream ? caps.streaming : caps.streamedOnly !== true) &&
     ((request.tools.length === 0 && !request.hasHostedTools) || chat.tools) &&
@@ -72,9 +74,42 @@ export function capable(route: Pick<RouteRecord, "capabilities">, request: Canon
   );
 }
 
-/** The live routes of `model` under `protocol` that can carry `request`. */
+/**
+ * The live public routes of `model` under `protocol` that can carry `request`. A route reserved for a group
+ * (`reservedFor`) is never one: one met here is a snapshot fault, dropped with an error line (the second line of
+ * defence behind the writer's split, @gray/snapshot `buildSnapshot`).
+ */
 export function nativeRoutes(snapshot: GatewaySnapshot, request: CanonicalRequest, protocol: Protocol, nowMs: number, mediaUnknown: boolean): RouteRecord[] {
-  return snapshot.routes.filter((r) => routeServes(r.expiresAt, nowMs) && r.model === request.model && r.protocol === protocol && capable(r, request, mediaUnknown));
+  let reserved = 0;
+  const routes = snapshot.routes.filter((r) => {
+    if (r.reservedFor !== undefined) {
+      reserved += 1;
+      return false;
+    }
+    return routeServes(r.expiresAt, nowMs) && r.model === request.model && r.protocol === protocol && capable(r, request, mediaUnknown);
+  });
+  if (reserved > 0) reservedInPublicRoutes(snapshot.version, reserved);
+  return routes;
+}
+
+/** The snapshot version `reserved_route_in_public_routes` was last said for in this isolate (once per version, not per request). */
+let reservedFaultVersion: number | null = null;
+
+/** Says once per snapshot version per isolate that its public routes carried `count` reserved routes (dropped). */
+function reservedInPublicRoutes(version: number, count: number): void {
+  if (reservedFaultVersion === version) return;
+  reservedFaultVersion = version;
+  emitStructuredLog({ level: "error", event: "reserved_route_in_public_routes", version, reserved_routes: count }, { stream: "error" });
+}
+
+/**
+ * The live routes a request resolved into the group `poolId` may be served by: the public ones (`nativeRoutes`) and
+ * the routes reserved for that group alone (`poolRoutesOf`). Only serve-model.ts' pool branch calls it (the CI ratchet
+ * `scripts/ratchet-pool-routes.mjs` holds it there); the group's overlays then narrow both to the endpoints they price.
+ */
+export function nativeRoutesForPool(snapshot: GatewaySnapshot, poolId: string, request: CanonicalRequest, protocol: Protocol, nowMs: number, mediaUnknown: boolean): RouteRecord[] {
+  const reserved = poolRoutesOf(snapshot, poolId).filter((r) => routeServes(r.expiresAt, nowMs) && r.model === request.model && r.protocol === protocol && capable(r, request, mediaUnknown));
+  return [...nativeRoutes(snapshot, request, protocol, nowMs, mediaUnknown), ...reserved];
 }
 
 /**
@@ -139,6 +174,8 @@ export interface PricingOptions {
   readonly inputUpperBound?: bigint;
   /** Vendor long-context input token threshold for this model (from reference catalog), when tiered. */
   readonly modelLongContextThreshold?: number;
+  /** Uniform customer rate override supplied by `PrivatePricingSession` (preserves per-route supplier `record.quote`). */
+  readonly customerRateOverride?: CustomerRate;
 }
 
 export type Priced =
@@ -316,6 +353,20 @@ export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput
   // hosted tool calls in their token price with no per-call reserve or surcharge; providers that want
   // per-call billing set `tool_prices`, and providers that do not want to serve hosted tools decline them
   // in their own software.
+  if (options.customerRateOverride !== undefined) {
+    const uniformRate = options.customerRateOverride;
+    const bounded = boundRoutes(
+      pool,
+      (record) => ({ protocol: record.protocol, proved: (record.proved ?? []).includes("image_output"), pricesImageTokens: record.quote.media.imageOutput !== null }),
+      () => uniformRate,
+      (record) => record.cacheTtlAsRequested,
+      maxPrice,
+      billed,
+    );
+    if (!bounded.ok) return bounded;
+    const routes = bounded.kept.map(({ route, rate }) => ({ record: route, rate }));
+    return { ok: true, routes, bound: bounded.bound, toolReserve: 0n, ...(bounded.unpriced !== undefined ? { unpriced: bounded.unpriced } : {}) };
+  }
   const modelThreshold = options.modelLongContextThreshold;
   const inputUpper = options.inputUpperBound;
   // A route whose quote carries no long_context threshold is flat-priced (legacy/subscription) and never dropped here;

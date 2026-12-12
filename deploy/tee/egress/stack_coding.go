@@ -47,10 +47,13 @@ const (
 	stackDecodeRatioMax   = 1032
 	stackDecodeSlackBytes = 1 << 20
 
-	// stackDecoderBytes is what a decoder holds besides its codings' state: the 32 KiB piece buffer it hands
-	// decoded bytes over in (forward's own read size) and an allowance for its goroutine's stack (Go starts one at
-	// 8 KiB and grows it with the decoders' call depth).
+	// stackDecoderBytes is what a non-stream decoder holds besides its codings' state: the 32 KiB piece buffer
+	// it hands decoded bytes over in (forward's own read size) and an allowance for its goroutine's stack (Go
+	// starts one at 8 KiB and grows it with the decoders' call depth).
 	stackDecoderBytes = forwardBufferBytes + 64<<10
+
+	// stackStreamDecoderBytes is stackDecoderBytes for an SSE answer whose piece buffer is forwardSSEBufferBytes (4 KiB).
+	stackStreamDecoderBytes = forwardSSEBufferBytes + 64<<10
 
 	// stackFlateBytes bounds a gzip or deflate decoder (Go 1.27.2 compress/flate inflate.go): the 32 KiB window
 	// (dictDecoder), two Huffman decoders of 512 chunks each plus their link tables (at most one 64-entry table per
@@ -148,14 +151,23 @@ type stackDecoder struct {
 	closed bool
 }
 
-// newStackDecoder starts a decoder for codings (in applied order) and runs it until it waits for its first input.
+// newStackDecoder starts a non-stream decoder for codings (in applied order) and runs it until it waits for its first input.
 func newStackDecoder(codings []string, sink stackDecodeSink) (*stackDecoder, error) {
-	if !sink.charge(stackDecoderBytes) {
+	return newStackDecoderForStream(codings, sink, false)
+}
+
+// newStackDecoderForStream starts a decoder sized for sse (4 KiB piece buffer) or non-stream answers (pooled 32 KiB piece buffer).
+func newStackDecoderForStream(codings []string, sink stackDecodeSink, sse bool) (*stackDecoder, error) {
+	chargeBytes := int64(stackDecoderBytes)
+	if sse {
+		chargeBytes = stackStreamDecoderBytes
+	}
+	if !sink.charge(chargeBytes) {
 		return nil, errDecodeStopped
 	}
 	d := &stackDecoder{sink: sink, in: make(chan []byte), out: make(chan decodeMessage), reply: make(chan bool),
 		done: make(chan struct{}), exited: make(chan struct{})}
-	go d.run(codings)
+	go d.run(codings, sse)
 	if err := d.drain(); err != nil {
 		d.close()
 		return nil, err
@@ -269,7 +281,7 @@ func (d *stackDecoder) ask(m decodeMessage) bool {
 }
 
 // run is the decoder goroutine: the codings' readers stacked over the input, read in pieces until they end.
-func (d *stackDecoder) run(codings []string) {
+func (d *stackDecoder) run(codings []string, sse bool) {
 	defer close(d.exited)
 	var closers []func()
 	defer func() {
@@ -281,7 +293,8 @@ func (d *stackDecoder) run(codings []string) {
 	for i := len(codings) - 1; i >= 0; i-- {
 		r = &decodeLayer{d: d, coding: codings[i], src: r, base: i == len(codings)-1, top: i == 0, closers: &closers}
 	}
-	piece := make([]byte, forwardBufferBytes)
+	piece, pooled := acquireForwardBuffer(sse)
+	defer releaseForwardBuffer(pooled)
 	for {
 		n, err := r.Read(piece)
 		if n > 0 && !d.ask(decodeMessage{kind: decodePiece, p: piece[:n]}) {

@@ -317,6 +317,7 @@ export class ModelApiRun implements ApiRunCore {
     this.ctx = ctx;
     this.started = Math.floor(deps.clock());
     this.requestId = newRequestId(this.started);
+    deps.lane.setRequestId?.(this.requestId);
     // As inference.ts: the pre phase runs from the arrival, the snapshot's read its first wait.
     this.budget = new RequestBudget(deps.clock, deps.cfg.requestPreBudgetMs, deps.cfg.requestPostBudgetMs, this.started);
     // As inference.ts: an answer already underway is read on for what is left of the 30 s after the client left

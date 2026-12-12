@@ -1,6 +1,7 @@
 /** The request path's own errors (`InferenceRun`, inference.ts): what a request is refused or failed with when the cause is Gray's. */
 import { ApiError } from "@gray/errors";
 import type { LimitSource } from "../relay.ts";
+import type { LaneFailureCode } from "../lane/dispatch-reasons.ts";
 import { LANE_CONNECTOR_CODES } from "../lane/hooks.ts";
 
 /**
@@ -9,10 +10,10 @@ import { LANE_CONNECTOR_CODES } from "../lane/hooks.ts";
  * else `unknown`. Never a message, URL, account id or any other string a thrower chose, so the
  * skipped-route reason the wide event keeps cannot carry content.
  */
-export function laneFailureCode(error: unknown): string {
+export function laneFailureCode(error: unknown): LaneFailureCode {
   if (typeof error === "object" && error !== null) {
     const code = (error as { readonly code?: unknown }).code;
-    if (typeof code === "string" && (LANE_CONNECTOR_CODES as readonly string[]).includes(code)) return code;
+    if (typeof code === "string" && (LANE_CONNECTOR_CODES as readonly string[]).includes(code)) return code as LaneFailureCode;
   }
   return "unknown";
 }
@@ -46,7 +47,3 @@ export function ownLimitError(code: string, source: LimitSource, limitBytes: num
   return source === "request_output_limit" ? error.withMeta("limit_bytes", BigInt(limitBytes)).withMeta("limit_source", source) : error.withMeta("limit_source", source);
 }
 
-/** Gray's own limit of what the isolate's answers hold together: a 429 the client may retry. */
-export function capacityError(): ApiError {
-  return new ApiError(429, "gateway_capacity").withMeta("limit_source", "gateway_memory");
-}

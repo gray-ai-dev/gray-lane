@@ -1203,6 +1203,8 @@ func (cc *ClientConn) roundTrip(req *ClientRequest, streamf func(*clientStream))
 	}
 
 	cancelRequest := func(cs *clientStream, err error) error {
+		cs.bufPipe.BreakWithError(err) // Gray: caller will not receive res.Body; release chunks and StreamBudget now
+		cs.refundUnreadInflow()        // Gray: return connection window even if cleanupWriteRequest already ran
 		cs.cc.mu.Lock()
 		bodyClosed := cs.reqBodyClosed
 		cs.cc.mu.Unlock()
@@ -1238,7 +1240,9 @@ func (cc *ClientConn) roundTrip(req *ClientRequest, streamf func(*clientStream))
 				// golang.org/issue/49645
 				return handleResponseHeaders()
 			default:
+				cs.bufPipe.BreakWithError(cs.abortErr) // Gray: caller will not receive res.Body
 				waitDone()
+				cs.refundUnreadInflow() // Gray: refund if cleanupWriteRequest already finished
 				return nil, cs.abortErr
 			}
 		case <-ctx.Done():
@@ -1571,6 +1575,7 @@ func (cs *clientStream) cleanupWriteRequest(err error) {
 	if cs.ID != 0 {
 		cc.forgetStreamID(cs.ID)
 	}
+	cs.refundUnreadInflow() // Gray: return connection window for bytes dropped before RoundTrip returned
 
 	cc.wmu.Lock()
 	werr := cc.werr
@@ -2370,7 +2375,7 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		return res, nil
 	}
 
-	cs.bufPipe.setBuffer(&dataBuffer{expected: res.ContentLength})
+	cs.bufPipe.setBuffer(&dataBuffer{expected: res.ContentLength, budget: cs.cc.t.grayStreamBudget()}) // Gray
 	cs.bytesRemain = res.ContentLength
 	res.Body = transportResponseBody{cs}
 
@@ -2482,28 +2487,10 @@ var errClosedResponseBody = errors.New("http2: response body closed")
 
 func (b transportResponseBody) Close() error {
 	cs := b.cs
-	cc := cs.cc
 
 	cs.bufPipe.BreakWithError(errClosedResponseBody)
 	cs.abortStream(errClosedResponseBody)
-
-	unread := cs.bufPipe.Len()
-	if unread > 0 {
-		cc.mu.Lock()
-		// Return connection-level flow control.
-		connAdd := cc.inflow.add(unread)
-		cc.mu.Unlock()
-
-		// TODO(dneil): Acquiring this mutex can block indefinitely.
-		// Move flow control return to a goroutine?
-		cc.wmu.Lock()
-		// Return connection-level flow control.
-		if connAdd > 0 {
-			cc.fr.WriteWindowUpdate(0, uint32(connAdd))
-		}
-		cc.bw.Flush()
-		cc.wmu.Unlock()
-	}
+	cs.refundUnreadInflow() // Gray: return connection-level flow control at most once
 
 	select {
 	case <-cs.donec:
@@ -2600,6 +2587,10 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 				// since data will never be read.
 				didReset = true
 				refund += len(data)
+				if errors.Is(err, ErrStreamBudgetExceeded) { // Gray: free buffered chunks & refund connection window immediately
+					cs.bufPipe.BreakWithError(ErrStreamBudgetExceeded)
+					refund += cs.bufPipe.takeUnread()
+				}
 			}
 		}
 
@@ -2623,6 +2614,14 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 		}
 
 		if err != nil {
+			if errors.Is(err, ErrStreamBudgetExceeded) { // Gray: cancel only this stream; other streams continue
+				rl.endStreamError(cs, StreamError{
+					StreamID: f.StreamID,
+					Code:     ErrCodeCancel,
+					Cause:    ErrStreamBudgetExceeded,
+				})
+				return nil
+			}
 			rl.endStreamError(cs, err)
 			return nil
 		}

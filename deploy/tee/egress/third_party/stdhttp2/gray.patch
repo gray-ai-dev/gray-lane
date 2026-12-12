@@ -87,16 +87,16 @@ diff -ruN a/http2/client_conn_pool.go b/http2/client_conn_pool.go
  		p.mu.Lock()
  		for _, cc := range p.conns[addr] {
  			if cc.ReserveNewRequest() {
-@@ -80,6 +83,9 @@
- 		}
+@@ -81,6 +84,9 @@
  		if cc.ReserveNewRequest() {
  			return cc, nil
-+		}
+ 		}
 +		if cc.grayNeverUsed() { // Gray: a new connection no request could take; one other requests took is not counted
 +			unusable++
- 		}
++		}
  	}
  }
+ 
 diff -ruN a/http2/config.go b/http2/config.go
 --- a/http2/config.go
 +++ b/http2/config.go
@@ -114,6 +114,133 @@ diff -ruN a/http2/config.go b/http2/config.go
  
  func configFromTransport(h2 *Transport) Config {
  	conf := Config{}
+diff -ruN a/http2/databuffer.go b/http2/databuffer.go
+--- a/http2/databuffer.go
++++ b/http2/databuffer.go
+@@ -67,10 +67,12 @@
+ // request body size on any single stream.
+ type dataBuffer struct {
+ 	chunks   [][]byte
+-	r        int   // next byte to read is chunks[0][r]
+-	w        int   // next byte to write is chunks[len(chunks)-1][w]
+-	size     int   // total buffered bytes
+-	expected int64 // we expect at least this many bytes in future Write calls (ignored if <= 0)
++	r        int          // next byte to read is chunks[0][r]
++	w        int          // next byte to write is chunks[len(chunks)-1][w]
++	size     int          // total buffered bytes
++	expected int64        // we expect at least this many bytes in future Write calls (ignored if <= 0)
++	budget   StreamBudget // Gray: optional dynamic byte budget for allocated chunks
++	held     int64        // Gray: total chunk capacity currently taken from budget
+ }
+ 
+ var errReadEmpty = errors.New("read from empty dataBuffer")
+@@ -89,14 +91,22 @@
+ 		ntotal += n
+ 		b.r += n
+ 		b.size -= n
+-		// If the first chunk has been consumed, advance to the next chunk.
+-		if b.r == len(b.chunks[0]) {
++		// If the first chunk has been consumed (or the buffer is now drained), advance and release it.
++		if b.r == len(b.chunks[0]) || b.size == 0 { // Gray: release immediately when drained so idle streams hold 0 bytes
++			chunkLen := int64(len(b.chunks[0])) // Gray
+ 			putDataBufferChunk(b.chunks[0])
++			if b.budget != nil { // Gray
++				b.held -= chunkLen
++				b.budget.Give(chunkLen)
++			}
+ 			end := len(b.chunks) - 1
+ 			copy(b.chunks[:end], b.chunks[1:])
+ 			b.chunks[end] = nil
+ 			b.chunks = b.chunks[:end]
+ 			b.r = 0
++			if len(b.chunks) == 0 { // Gray
++				b.w = 0
++			}
+ 		}
+ 	}
+ 	return ntotal, nil
+@@ -117,12 +127,34 @@
+ // Write appends p to the buffer.
+ func (b *dataBuffer) Write(p []byte) (int, error) {
+ 	ntotal := len(p)
++	// Gray: snapshot state so a multi-chunk Write that hits StreamBudget rolls back cleanly without partial bytes.
++	origChunksLen := len(b.chunks)
++	origW := b.w
++	origSize := b.size
++	origExpected := b.expected
++	var addedHeld int64
+ 	for len(p) > 0 {
+ 		// If the last chunk is empty, allocate a new chunk. Try to allocate
+ 		// enough to fully copy p plus any additional bytes we expect to
+ 		// receive. However, this may allocate less than len(p).
+ 		want := max(b.expected, int64(len(p)))
+-		chunk := b.lastChunkOrAlloc(want)
++		chunk, allocBytes, err := b.lastChunkOrAlloc(want) // Gray
++		if err != nil {                                    // Gray
++			for i := origChunksLen; i < len(b.chunks); i++ {
++				putDataBufferChunk(b.chunks[i])
++				b.chunks[i] = nil
++			}
++			b.chunks = b.chunks[:origChunksLen]
++			b.w = origW
++			b.size = origSize
++			b.expected = origExpected
++			if b.budget != nil && addedHeld > 0 {
++				b.held -= addedHeld
++				b.budget.Give(addedHeld)
++			}
++			return 0, err
++		}
++		addedHeld += allocBytes // Gray
+ 		n := copy(chunk[b.w:], p)
+ 		p = p[n:]
+ 		b.w += n
+@@ -132,15 +164,42 @@
+ 	return ntotal, nil
+ }
+ 
+-func (b *dataBuffer) lastChunkOrAlloc(want int64) []byte {
++func (b *dataBuffer) lastChunkOrAlloc(want int64) ([]byte, int64, error) { // Gray
+ 	if len(b.chunks) != 0 {
+ 		last := b.chunks[len(b.chunks)-1]
+ 		if b.w < len(last) {
+-			return last
++			return last, 0, nil
+ 		}
+ 	}
+ 	chunk := getDataBufferChunk(want)
++	var taken int64
++	if b.budget != nil { // Gray: charge chunk capacity before appending
++		taken = int64(len(chunk))
++		if !b.budget.Take(taken) {
++			putDataBufferChunk(chunk)
++			return nil, 0, ErrStreamBudgetExceeded
++		}
++		b.held += taken
++	}
+ 	b.chunks = append(b.chunks, chunk)
+ 	b.w = 0
+-	return chunk
++	return chunk, taken, nil
++}
++
++// release returns all allocated chunks to the pool and refunds all held budget bytes.
++// Gray: idempotent; called under pipe.mu whenever the pipe drops its buffer.
++func (b *dataBuffer) release() {
++	for i, chunk := range b.chunks {
++		putDataBufferChunk(chunk)
++		b.chunks[i] = nil
++	}
++	b.chunks = nil
++	b.r = 0
++	b.w = 0
++	b.size = 0
++	if b.budget != nil && b.held > 0 {
++		n := b.held
++		b.held = 0
++		b.budget.Give(n)
++	}
+ }
 diff -ruN a/http2/flow.go b/http2/flow.go
 --- a/http2/flow.go
 +++ b/http2/flow.go
@@ -139,18 +266,1015 @@ diff -ruN a/http2/flow.go b/http2/flow.go
  		// If there aren't at least inflowMinRefresh bytes of window to send,
  		// and this update won't at least double the window, buffer the update for later.
  		return 0
+diff -ruN a/http2/gray_budget_test.go b/http2/gray_budget_test.go
+--- a/http2/gray_budget_test.go
++++ b/http2/gray_budget_test.go
+@@ -0,0 +1,993 @@
++// Copyright 2026 The Gray Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package http2
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"crypto/tls"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"golang.org/x/net/http2/hpack"
++)
++
++type testStreamBudget struct {
++	limit   atomic.Int64
++	used    atomic.Int64
++	takes   atomic.Int64
++	gives   atomic.Int64
++	negGive atomic.Bool
++}
++
++func newTestStreamBudget(limit int64) *testStreamBudget {
++	b := &testStreamBudget{}
++	b.limit.Store(limit)
++	return b
++}
++
++func (b *testStreamBudget) Take(n int64) bool {
++	if n < 0 {
++		return false
++	}
++	if n == 0 {
++		return true
++	}
++	for {
++		cur := b.used.Load()
++		if cur+n > b.limit.Load() {
++			return false
++		}
++		if b.used.CompareAndSwap(cur, cur+n) {
++			b.takes.Add(1)
++			return true
++		}
++	}
++}
++
++func (b *testStreamBudget) Give(n int64) {
++	if n <= 0 {
++		return
++	}
++	b.gives.Add(1)
++	if b.used.Add(-n) < 0 {
++		b.negGive.Store(true)
++	}
++}
++
++func TestDataBufferStreamBudgetAccounting(t *testing.T) {
++	t.Parallel()
++
++	t.Run("take on alloc, give on read drain, atomic rollback on overflow", func(t *testing.T) {
++		budget := newTestStreamBudget(20 << 10) // 20 KiB: fits 16 KiB + 4 KiB, rejects a second 16 KiB chunk
++		buf := &dataBuffer{budget: budget}
++
++		// Write 16 KiB -> allocates one 16 KiB chunk.
++		first := bytes.Repeat([]byte("a"), 16<<10)
++		n, err := buf.Write(first)
++		if err != nil || n != len(first) {
++			t.Fatalf("first Write = (%d, %v), want (%d, nil)", n, err, len(first))
++		}
++		if got := budget.used.Load(); got != 16<<10 {
++			t.Fatalf("budget.used after 16 KiB Write = %d, want %d", got, 16<<10)
++		}
++		if buf.held != 16<<10 {
++			t.Fatalf("buf.held = %d, want %d", buf.held, 16<<10)
++		}
++
++		// Write 2 KiB -> allocates one 2 KiB chunk (total held 18 KiB).
++		second := bytes.Repeat([]byte("b"), 2<<10)
++		n, err = buf.Write(second)
++		if err != nil || n != len(second) {
++			t.Fatalf("second Write = (%d, %v), want (%d, nil)", n, err, len(second))
++		}
++		if got := budget.used.Load(); got != 18<<10 {
++			t.Fatalf("budget.used after +2 KiB Write = %d, want %d", got, 18<<10)
++		}
++
++		// Multi-chunk Write of 17 KiB fails on the second chunk allocation and rolls back cleanly.
++		// First chunk fits 0 bytes (second chunk is full); allocating 16 KiB exceeds remaining 2 KiB.
++		overflow := bytes.Repeat([]byte("x"), 17<<10)
++		n, err = buf.Write(overflow)
++		if !errors.Is(err, ErrStreamBudgetExceeded) || n != 0 {
++			t.Fatalf("overflow Write = (%d, %v), want (0, ErrStreamBudgetExceeded)", n, err)
++		}
++		if got := budget.used.Load(); got != 18<<10 {
++			t.Fatalf("budget.used after failed Write = %d, want %d (no leak)", got, 18<<10)
++		}
++		if buf.Len() != len(first)+len(second) {
++			t.Fatalf("buf.Len() after failed Write = %d, want %d", buf.Len(), len(first)+len(second))
++		}
++
++		// Partially filled chunk rollback: allocate a 2 KiB chunk with 1 KiB written, then try a 5 KiB write
++		// that partially fills the remaining 1 KiB before failing on the next chunk (4 KiB > 0 remaining).
++		third := bytes.Repeat([]byte("c"), 1<<10)
++		if _, err := buf.Write(third); err != nil {
++			t.Fatalf("third Write (1 KiB) = %v, want nil", err)
++		}
++		if got := budget.used.Load(); got != 19<<10 {
++			t.Fatalf("budget.used after +1 KiB Write = %d, want %d", got, 19<<10)
++		}
++		// 1 KiB free in budget; a 2 KiB write needs 2 KiB chunk -> fails cleanly.
++		partial := bytes.Repeat([]byte("z"), 2<<10)
++		if n, err := buf.Write(partial); !errors.Is(err, ErrStreamBudgetExceeded) || n != 0 {
++			t.Fatalf("partial overflow Write = (%d, %v), want (0, ErrStreamBudgetExceeded)", n, err)
++		}
++		if got := budget.used.Load(); got != 19<<10 {
++			t.Fatalf("budget.used after partial overflow = %d, want %d", got, 19<<10)
++		}
++
++		// Read the first 16 KiB chunk -> immediately gives 16 KiB back.
++		out := make([]byte, 16<<10)
++		rn, err := buf.Read(out)
++		if err != nil || rn != 16<<10 || !bytes.Equal(out, first) {
++			t.Fatalf("first Read = (%d, %v), match=%v", rn, err, bytes.Equal(out, first))
++		}
++		if got := budget.used.Load(); got != 3<<10 {
++			t.Fatalf("budget.used after consuming first chunk = %d, want %d", got, 3<<10)
++		}
++
++		// Read remaining 3 KiB -> buffer drains completely and budget returns to 0.
++		rest := make([]byte, 4<<10)
++		rn, err = buf.Read(rest)
++		if err != nil || rn != 3<<10 {
++			t.Fatalf("second Read = (%d, %v), want (%d, nil)", rn, err, 3<<10)
++		}
++		wantRest := append(append([]byte(nil), second...), third...)
++		if !bytes.Equal(rest[:rn], wantRest) {
++			t.Fatalf("remaining bytes corrupted after rollback")
++		}
++		if got := budget.used.Load(); got != 0 {
++			t.Fatalf("budget.used after draining = %d, want 0", got)
++		}
++		if buf.held != 0 || budget.negGive.Load() {
++			t.Fatalf("held=%d negGive=%v", buf.held, budget.negGive.Load())
++		}
++
++		// release() is idempotent even when already empty.
++		buf.release()
++		buf.release()
++		if got := budget.used.Load(); got != 0 || budget.negGive.Load() {
++			t.Fatalf("after double release: used=%d negGive=%v", got, budget.negGive.Load())
++		}
++	})
++
++	t.Run("multi-chunk rollback gives back newly allocated chunks", func(t *testing.T) {
++		budget := newTestStreamBudget(32 << 10)
++		buf := &dataBuffer{budget: budget}
++
++		// Write 1 KiB (1 KiB chunk allocated; 31 KiB left).
++		if _, err := buf.Write(bytes.Repeat([]byte("a"), 512)); err != nil {
++			t.Fatalf("initial Write = %v", err)
++		}
++		if got := budget.used.Load(); got != 1<<10 {
++			t.Fatalf("budget.used = %d, want 1024", got)
++		}
++
++		// Write 40 KiB: fills 512 B in chunk 0, allocates chunk 1 (16 KiB), then fails on chunk 2 (16 KiB).
++		// Rollback MUST release chunk 1 and restore size/w to 512.
++		if n, err := buf.Write(bytes.Repeat([]byte("b"), 40<<10)); !errors.Is(err, ErrStreamBudgetExceeded) || n != 0 {
++			t.Fatalf("40 KiB Write = (%d, %v), want (0, ErrStreamBudgetExceeded)", n, err)
++		}
++		if got := budget.used.Load(); got != 1<<10 {
++			t.Fatalf("budget.used after multi-chunk rollback = %d, want 1024", got)
++		}
++		if buf.Len() != 512 {
++			t.Fatalf("buf.Len() = %d, want 512", buf.Len())
++		}
++		buf.release()
++		if got := budget.used.Load(); got != 0 || budget.negGive.Load() {
++			t.Fatalf("after release: used=%d negGive=%v", got, budget.negGive.Load())
++		}
++	})
++}
++
++func TestPipeStreamBudgetReleaseOnCloseAndBreak(t *testing.T) {
++	t.Parallel()
++
++	t.Run("BreakWithError releases unread chunks immediately and takeUnread is once", func(t *testing.T) {
++		budget := newTestStreamBudget(64 << 10)
++		var p pipe
++		p.setBuffer(&dataBuffer{budget: budget})
++		payload := bytes.Repeat([]byte("q"), 20<<10)
++		if _, err := p.Write(payload); err != nil {
++			t.Fatalf("pipe.Write = %v", err)
++		}
++		if budget.used.Load() == 0 {
++			t.Fatal("expected non-zero budget usage after Write")
++		}
++
++		p.BreakWithError(errClosedResponseBody)
++		if got := budget.used.Load(); got != 0 {
++			t.Fatalf("budget.used after BreakWithError = %d, want 0", got)
++		}
++		if unread := p.takeUnread(); unread != len(payload) {
++			t.Fatalf("first takeUnread = %d, want %d", unread, len(payload))
++		}
++		if unread := p.takeUnread(); unread != 0 {
++			t.Fatalf("second takeUnread = %d, want 0", unread)
++		}
++		// Calling BreakWithError / CloseWithError again never double-gives.
++		p.BreakWithError(ErrStreamBudgetExceeded)
++		p.CloseWithError(io.EOF)
++		if got := budget.used.Load(); got != 0 || budget.negGive.Load() {
++			t.Fatalf("used=%d negGive=%v", got, budget.negGive.Load())
++		}
++	})
++
++	t.Run("CloseWithError drains on Read then releases with zero leak", func(t *testing.T) {
++		budget := newTestStreamBudget(64 << 10)
++		var p pipe
++		p.setBuffer(&dataBuffer{budget: budget})
++		payload := bytes.Repeat([]byte("r"), 10<<10)
++		if _, err := p.Write(payload); err != nil {
++			t.Fatalf("pipe.Write = %v", err)
++		}
++		p.CloseWithError(io.EOF)
++		if budget.used.Load() == 0 {
++			t.Fatal("unread bytes should stay budgeted until Read or BreakWithError")
++		}
++		got, err := io.ReadAll(&p)
++		if err != nil || !bytes.Equal(got, payload) {
++			t.Fatalf("ReadAll = (%d bytes, %v)", len(got), err)
++		}
++		if used := budget.used.Load(); used != 0 || budget.negGive.Load() {
++			t.Fatalf("after EOF drain: used=%d negGive=%v", used, budget.negGive.Load())
++		}
++	})
++
++	t.Run("concurrent Write Read BreakWithError race free", func(t *testing.T) {
++		budget := newTestStreamBudget(1 << 20)
++		for range 32 {
++			var p pipe
++			p.setBuffer(&dataBuffer{budget: budget})
++			var wg sync.WaitGroup
++			wg.Add(3)
++			go func() {
++				defer wg.Done()
++				chunk := bytes.Repeat([]byte("x"), 4<<10)
++				for range 16 {
++					if _, err := p.Write(chunk); err != nil {
++						return
++					}
++				}
++				p.CloseWithError(io.EOF)
++			}()
++			go func() {
++				defer wg.Done()
++				buf := make([]byte, 2<<10)
++				for {
++					if _, err := p.Read(buf); err != nil {
++						return
++					}
++				}
++			}()
++			go func() {
++				defer wg.Done()
++				p.BreakWithError(errClosedResponseBody)
++			}()
++			wg.Wait()
++		}
++		if used := budget.used.Load(); used != 0 || budget.negGive.Load() {
++			t.Fatalf("after concurrent pipe cycles: used=%d negGive=%v", used, budget.negGive.Load())
++		}
++	})
++}
++
++func TestTransportStreamBudgetResetsSlowStreamKeepsSiblingHealthy(t *testing.T) {
++	t.Parallel()
++
++	const chromeWindow = 6291456 // Chrome's 6 MiB SETTINGS_INITIAL_WINDOW_SIZE
++	const budgetLimit = 64 << 10 // 64 KiB dynamic buffer cap (100x smaller than 6 MiB wire window)
++
++	budget := newTestStreamBudget(budgetLimit)
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++
++	wireInitWindowCh := make(chan uint32, 1)
++	rstCh := make(chan struct {
++		streamID uint32
++		code     ErrCode
++	}, 4)
++	healthyPart1 := bytes.Repeat([]byte("A"), 8<<10)
++	healthyPart2 := bytes.Repeat([]byte("B"), 24<<10)
++	healthyPayload := append(append([]byte(nil), healthyPart1...), healthyPart2...)
++	slowResetCh := make(chan struct{})
++	var slowResetOnce sync.Once
++
++	// Raw HTTP/2 server over loopback TCP that inspects the exact wire SETTINGS and RST_STREAM frames.
++	serverErrCh := make(chan error, 1)
++	go func() {
++		defer close(serverErrCh)
++		serverConn, err := ln.Accept()
++		if err != nil {
++			serverErrCh <- err
++			return
++		}
++		defer func() { _ = serverConn.Close() }()
++		br := bufio.NewReader(serverConn)
++		bw := bufio.NewWriter(serverConn)
++		preface := make([]byte, len(ClientPreface))
++		if _, err := io.ReadFull(br, preface); err != nil {
++			serverErrCh <- err
++			return
++		}
++		fr := NewFramer(bw, br)
++		fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
++
++		var wmu sync.Mutex
++		var hbuf bytes.Buffer
++		henc := hpack.NewEncoder(&hbuf)
++		writeHeaders := func(streamID uint32, status string) error {
++			wmu.Lock()
++			defer wmu.Unlock()
++			hbuf.Reset()
++			_ = henc.WriteField(hpack.HeaderField{Name: ":status", Value: status})
++			if err := fr.WriteHeaders(HeadersFrameParam{
++				StreamID:      streamID,
++				BlockFragment: hbuf.Bytes(),
++				EndHeaders:    true,
++			}); err != nil {
++				return err
++			}
++			return bw.Flush()
++		}
++		writeData := func(streamID uint32, endStream bool, data []byte) error {
++			wmu.Lock()
++			defer wmu.Unlock()
++			if err := fr.WriteData(streamID, endStream, data); err != nil {
++				return err
++			}
++			return bw.Flush()
++		}
++
++		// Send server SETTINGS first.
++		wmu.Lock()
++		_ = fr.WriteSettings(Setting{ID: SettingMaxConcurrentStreams, Val: 100})
++		_ = bw.Flush()
++		wmu.Unlock()
++
++		var slowStreamID atomic.Uint32
++
++		for {
++			f, err := fr.ReadFrame()
++			if err != nil {
++				return
++			}
++			switch f := f.(type) {
++			case *SettingsFrame:
++				if !f.IsAck() {
++					var initWin uint32
++					_ = f.ForeachSetting(func(s Setting) error {
++						if s.ID == SettingInitialWindowSize {
++							initWin = s.Val
++						}
++						return nil
++					})
++					select {
++					case wireInitWindowCh <- initWin:
++					default:
++					}
++					wmu.Lock()
++					_ = fr.WriteSettingsAck()
++					_ = bw.Flush()
++					wmu.Unlock()
++				}
++			case *RSTStreamFrame:
++				rstCh <- struct {
++					streamID uint32
++					code     ErrCode
++				}{f.StreamID, f.ErrCode}
++				if f.StreamID == slowStreamID.Load() {
++					slowResetOnce.Do(func() { close(slowResetCh) })
++				}
++			case *MetaHeadersFrame:
++				path := f.PseudoValue("path")
++				sid := f.StreamID
++				switch path {
++				case "/healthy":
++					// Open concurrent sibling stream first: deliver first 8 KiB, wait for /slow to be
++					// reset on budget overflow, then finish with remaining 24 KiB on the same H2 conn.
++					if err := writeHeaders(sid, "200"); err != nil {
++						return
++					}
++					go func(id uint32) {
++						if err := writeData(id, false, healthyPart1); err != nil {
++							return
++						}
++						<-slowResetCh
++						if err := writeData(id, false, healthyPart2[:16<<10]); err != nil {
++							return
++						}
++						_ = writeData(id, true, healthyPart2[16<<10:])
++					}(sid)
++				case "/slow":
++					slowStreamID.Store(sid)
++					if err := writeHeaders(sid, "200"); err != nil {
++						return
++					}
++					go func(id uint32) {
++						// Stream 16 KiB DATA frames past the 64 KiB StreamBudget (well inside 6 MiB wire window).
++						chunk := bytes.Repeat([]byte("S"), 16<<10)
++						for range 16 {
++							select {
++							case <-slowResetCh:
++								return
++							default:
++							}
++							if err := writeData(id, false, chunk); err != nil {
++								return
++							}
++						}
++					}(sid)
++				}
++			}
++		}
++	}()
++
++	var dials atomic.Int32
++	tr := &HTTPTransport{
++		DisableCompression: true,
++		Gray: GrayConfig{
++			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
++				if dials.Add(1) > 1 {
++					return nil, errors.New("expected single shared H2 connection")
++				}
++				return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
++			},
++			Preface: &ConnPreface{
++				Frames: []PrefaceFrame{
++					{Type: FrameSettings, Settings: []Setting{
++						{ID: SettingEnablePush, Val: 0},
++						{ID: SettingInitialWindowSize, Val: chromeWindow},
++					}},
++					{Type: FrameWindowUpdate, Increment: 15663105},
++				},
++			},
++			StreamBudget: budget,
++		},
++	}
++	t.Cleanup(tr.CloseIdleConnections)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++
++	// 1. Open concurrent healthy sibling stream first and drain its initial 8 KiB so it holds 0 budget bytes
++	// while remaining open on the H2 connection.
++	healthyReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://vendor.test/healthy", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	healthyResp, err := tr.RoundTrip(healthyReq)
++	if err != nil {
++		t.Fatalf("healthy RoundTrip: %v", err)
++	}
++	gotPart1 := make([]byte, len(healthyPart1))
++	if _, err := io.ReadFull(healthyResp.Body, gotPart1); err != nil {
++		t.Fatalf("read healthy part1: %v", err)
++	}
++	if !bytes.Equal(gotPart1, healthyPart1) {
++		t.Fatal("healthy part1 mismatch")
++	}
++
++	// Verify wire SETTINGS_INITIAL_WINDOW_SIZE remained 100% unchanged (6 MiB Chrome window).
++	select {
++	case gotWin := <-wireInitWindowCh:
++		if gotWin != chromeWindow {
++			t.Fatalf("wire SETTINGS_INITIAL_WINDOW_SIZE = %d, want %d", gotWin, chromeWindow)
++		}
++	case <-ctx.Done():
++		t.Fatal("timed out waiting for client SETTINGS")
++	}
++
++	// 2. Open slow stream on the SAME H2 connection; do NOT read its body so its dataBuffer exceeds 64 KiB.
++	slowReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://vendor.test/slow", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	slowResp, err := tr.RoundTrip(slowReq)
++	if err != nil {
++		t.Fatalf("slow RoundTrip: %v", err)
++	}
++
++	// Wait for transport to send RST_STREAM(CANCEL) for the overflowing slow stream.
++	select {
++	case rst := <-rstCh:
++		if rst.code != ErrCodeCancel {
++			t.Fatalf("RST_STREAM code = %v, want CANCEL", rst.code)
++		}
++	case <-ctx.Done():
++		t.Fatal("timed out waiting for RST_STREAM(CANCEL) on overflowing stream")
++	}
++
++	// Reading the slow stream MUST return ErrStreamBudgetExceeded.
++	var tmp [1024]byte
++	if _, readErr := slowResp.Body.Read(tmp[:]); !errors.Is(readErr, ErrStreamBudgetExceeded) {
++		t.Fatalf("slowResp.Body.Read err = %v, want ErrStreamBudgetExceeded", readErr)
++	}
++	if err := slowResp.Body.Close(); err != nil {
++		t.Fatalf("slowResp.Body.Close: %v", err)
++	}
++
++	// 3. The concurrent healthy sibling stream on the EXACT SAME H2 connection finishes 200 with full body.
++	gotPart2, err := io.ReadAll(healthyResp.Body)
++	_ = healthyResp.Body.Close()
++	if err != nil {
++		t.Fatalf("healthy ReadAll part2: %v", err)
++	}
++	gotBody := append(gotPart1, gotPart2...)
++	if healthyResp.StatusCode != http.StatusOK || !bytes.Equal(gotBody, healthyPayload) {
++		t.Fatalf("healthy response: status=%d len=%d (want 200, %d)", healthyResp.StatusCode, len(gotBody), len(healthyPayload))
++	}
++	if dials.Load() != 1 {
++		t.Fatalf("dials = %d, want 1 (both streams must share the same H2 connection)", dials.Load())
++	}
++	if used := budget.used.Load(); used != 0 || budget.negGive.Load() {
++		t.Fatalf("final budget: used=%d negGive=%v", used, budget.negGive.Load())
++	}
++}
++
++func TestTransportStreamBudgetReleaseOnBodyCloseAndCancel(t *testing.T) {
++	t.Parallel()
++
++	budget := newTestStreamBudget(256 << 10)
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++
++	dataSent := make(chan struct{}, 1)
++	go func() {
++		serverConn, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer func() { _ = serverConn.Close() }()
++		br := bufio.NewReader(serverConn)
++		bw := bufio.NewWriter(serverConn)
++		preface := make([]byte, len(ClientPreface))
++		if _, err := io.ReadFull(br, preface); err != nil {
++			return
++		}
++		fr := NewFramer(bw, br)
++		fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
++
++		var wmu sync.Mutex
++		var hbuf bytes.Buffer
++		henc := hpack.NewEncoder(&hbuf)
++		wmu.Lock()
++		_ = fr.WriteSettings(Setting{ID: SettingMaxConcurrentStreams, Val: 100})
++		_ = bw.Flush()
++		wmu.Unlock()
++
++		for {
++			f, err := fr.ReadFrame()
++			if err != nil {
++				return
++			}
++			switch f := f.(type) {
++			case *SettingsFrame:
++				if !f.IsAck() {
++					wmu.Lock()
++					_ = fr.WriteSettingsAck()
++					_ = bw.Flush()
++					wmu.Unlock()
++				}
++			case *MetaHeadersFrame:
++				sid := f.StreamID
++				wmu.Lock()
++				hbuf.Reset()
++				_ = henc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
++				_ = fr.WriteHeaders(HeadersFrameParam{
++					StreamID:      sid,
++					BlockFragment: hbuf.Bytes(),
++					EndHeaders:    true,
++				})
++				// Buffer 48 KiB of unread DATA on the client before closing the body unread.
++				chunk := bytes.Repeat([]byte("u"), 16<<10)
++				for range 3 {
++					_ = fr.WriteData(sid, false, chunk)
++				}
++				_ = bw.Flush()
++				wmu.Unlock()
++				select {
++				case dataSent <- struct{}{}:
++				default:
++				}
++			}
++		}
++	}()
++
++	tr := &HTTPTransport{
++		DisableCompression: true,
++		Gray: GrayConfig{
++			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
++				return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
++			},
++			StreamBudget: budget,
++		},
++	}
++	t.Cleanup(tr.CloseIdleConnections)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://vendor.test/unread", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp, err := tr.RoundTrip(req)
++	if err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	<-dataSent
++	// Wait until the client readLoop has buffered at least 48 KiB in dataBuffer.
++	deadline := time.Now().Add(3 * time.Second)
++	for budget.used.Load() < 48<<10 {
++		if time.Now().After(deadline) {
++			t.Fatalf("expected >= 48 KiB buffered before Close, got %d", budget.used.Load())
++		}
++		time.Sleep(time.Millisecond)
++	}
++	// Closing unread body MUST release all buffered chunks and budget bytes back to 0.
++	if err := resp.Body.Close(); err != nil {
++		t.Fatalf("resp.Body.Close: %v", err)
++	}
++	if used := budget.used.Load(); used != 0 || budget.negGive.Load() {
++		t.Fatalf("after unread Body.Close: used=%d negGive=%v, want 0, false", used, budget.negGive.Load())
++	}
++}
++
++// TestTransportConnWindowRefundAcrossCloseCancelAndBudgetReset proves that discarding unread DATA across
++// Body.Close, context cancellation, and StreamBudget overflow on a single HTTP/2 connection refunds stream-0
++// connection flow control exactly once (neither shrinking the connection window until it stalls nor double-
++// refunding past the initial connection window).
++func TestTransportConnWindowRefundAcrossCloseCancelAndBudgetReset(t *testing.T) {
++	t.Parallel()
++
++	const (
++		initialStreamWin = 128 << 10
++		prefaceConnInc   = 65536
++		initialConnWin   = defaultInitialWindowSize + prefaceConnInc // 131,071 B (~128 KiB)
++		chunkSize        = 16 << 10
++		chunksPerDiscard = 3 // 48 KiB per discarded stream
++		discardBytes     = chunksPerDiscard * chunkSize
++		finalBytes       = 64 << 10
++	)
++
++	budget := newTestStreamBudget(256 << 10)
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++
++	var (
++		mu             sync.Mutex
++		connWin        = int64(defaultInitialWindowSize)
++		prefaceSeen    bool
++		connUpdatesSum int64
++		connOverflow   bool
++		rstCancels     int
++		winCond        = sync.NewCond(&mu)
++		dials          atomic.Int32
++		discardSent    = make(chan uint32, 8)
++		overflowSid    atomic.Uint32
++		overflowRST    = make(chan struct{}, 1)
++		serverStop     = make(chan struct{})
++	)
++	t.Cleanup(func() {
++		close(serverStop)
++		mu.Lock()
++		winCond.Broadcast()
++		mu.Unlock()
++	})
++
++	go func() {
++		serverConn, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer func() { _ = serverConn.Close() }()
++		br := bufio.NewReader(serverConn)
++		bw := bufio.NewWriter(serverConn)
++		preface := make([]byte, len(ClientPreface))
++		if _, err := io.ReadFull(br, preface); err != nil {
++			return
++		}
++		fr := NewFramer(bw, br)
++		fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
++
++		var wmu sync.Mutex
++		var hbuf bytes.Buffer
++		henc := hpack.NewEncoder(&hbuf)
++		wmu.Lock()
++		_ = fr.WriteSettings(Setting{ID: SettingMaxConcurrentStreams, Val: 100})
++		_ = bw.Flush()
++		wmu.Unlock()
++
++		sendChunked := func(sid uint32, payload []byte, endStream bool) {
++			for off := 0; off < len(payload); off += chunkSize {
++				n := min(chunkSize, len(payload)-off)
++				mu.Lock()
++				for connWin < int64(n) {
++					select {
++					case <-serverStop:
++						mu.Unlock()
++						return
++					default:
++					}
++					winCond.Wait()
++				}
++				connWin -= int64(n)
++				mu.Unlock()
++
++				last := endStream && off+n == len(payload)
++				wmu.Lock()
++				_ = fr.WriteData(sid, last, payload[off:off+n])
++				_ = bw.Flush()
++				wmu.Unlock()
++			}
++		}
++
++		for {
++			f, err := fr.ReadFrame()
++			if err != nil {
++				return
++			}
++			switch f := f.(type) {
++			case *SettingsFrame:
++				if !f.IsAck() {
++					wmu.Lock()
++					_ = fr.WriteSettingsAck()
++					_ = bw.Flush()
++					wmu.Unlock()
++				}
++			case *WindowUpdateFrame:
++				if f.StreamID == 0 {
++					mu.Lock()
++					if !prefaceSeen && f.Increment == prefaceConnInc {
++						prefaceSeen = true
++						connWin += int64(f.Increment)
++					} else {
++						connUpdatesSum += int64(f.Increment)
++						connWin += int64(f.Increment)
++						if connWin > int64(initialConnWin) {
++							connOverflow = true
++						}
++					}
++					winCond.Broadcast()
++					mu.Unlock()
++				}
++			case *RSTStreamFrame:
++				if f.ErrCode == ErrCodeCancel {
++					mu.Lock()
++					rstCancels++
++					mu.Unlock()
++					if overflowSid.Load() == f.StreamID {
++						select {
++						case overflowRST <- struct{}{}:
++						default:
++						}
++					}
++				}
++			case *MetaHeadersFrame:
++				sid := f.StreamID
++				var path string
++				for _, hf := range f.Fields {
++					if hf.Name == ":path" {
++						path = hf.Value
++					}
++				}
++				go func(sid uint32, path string) {
++					wmu.Lock()
++					hbuf.Reset()
++					_ = henc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
++					_ = fr.WriteHeaders(HeadersFrameParam{
++						StreamID:      sid,
++						BlockFragment: hbuf.Bytes(),
++						EndHeaders:    true,
++					})
++					_ = bw.Flush()
++					wmu.Unlock()
++
++					switch path {
++					case "/close1", "/close2", "/cancel":
++						sendChunked(sid, bytes.Repeat([]byte("d"), discardBytes), false)
++						discardSent <- sid
++					case "/overflow":
++						overflowSid.Store(sid)
++						sendChunked(sid, bytes.Repeat([]byte("d"), discardBytes), false)
++						discardSent <- sid
++					case "/final":
++						sendChunked(sid, bytes.Repeat([]byte("f"), finalBytes), true)
++					}
++				}(sid, path)
++			}
++		}
++	}()
++
++	tr := &HTTPTransport{
++		DisableCompression: true,
++		Gray: GrayConfig{
++			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
++				dials.Add(1)
++				return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
++			},
++			Preface: &ConnPreface{
++				Frames: []PrefaceFrame{
++					{Type: FrameSettings, Settings: []Setting{{ID: SettingInitialWindowSize, Val: initialStreamWin}}},
++					{Type: FrameWindowUpdate, Increment: prefaceConnInc},
++				},
++			},
++			StreamBudget: budget,
++		},
++	}
++	t.Cleanup(tr.CloseIdleConnections)
++
++	waitBudgetAtLeast := func(want int64, label string) {
++		t.Helper()
++		deadline := time.Now().Add(3 * time.Second)
++		for budget.used.Load() < want {
++			if time.Now().After(deadline) {
++				t.Fatalf("%s: budget.used = %d, want >= %d", label, budget.used.Load(), want)
++			}
++			time.Sleep(time.Millisecond)
++		}
++	}
++	waitBudgetZero := func(label string) {
++		t.Helper()
++		deadline := time.Now().Add(3 * time.Second)
++		for budget.used.Load() != 0 {
++			if time.Now().After(deadline) {
++				t.Fatalf("%s: budget.used = %d, want 0", label, budget.used.Load())
++			}
++			time.Sleep(time.Millisecond)
++		}
++	}
++	waitConnUpdates := func(want int64, label string) {
++		t.Helper()
++		deadline := time.Now().Add(3 * time.Second)
++		for {
++			mu.Lock()
++			got := connUpdatesSum
++			ov := connOverflow
++			mu.Unlock()
++			if ov {
++				t.Fatalf("%s: connection window overflowed (double refund; sum=%d)", label, got)
++			}
++			if got >= want {
++				return
++			}
++			if time.Now().After(deadline) {
++				t.Fatalf("%s: stream-0 WINDOW_UPDATE sum = %d, want >= %d", label, got, want)
++			}
++			time.Sleep(time.Millisecond)
++		}
++	}
++
++	// 1 & 2. Two Body.Close() discards with unread DATA (2 x 48 KiB = 96 KiB).
++	for _, p := range []string{"/close1", "/close2"} {
++		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://vendor.test"+p, nil)
++		if err != nil {
++			cancel()
++			t.Fatal(err)
++		}
++		resp, err := tr.RoundTrip(req)
++		if err != nil {
++			cancel()
++			t.Fatalf("%s RoundTrip: %v", p, err)
++		}
++		<-discardSent
++		waitBudgetAtLeast(discardBytes, p)
++		if err := resp.Body.Close(); err != nil {
++			cancel()
++			t.Fatalf("%s Close: %v", p, err)
++		}
++		cancel()
++		waitBudgetZero(p)
++	}
++	waitConnUpdates(2*discardBytes, "after two Close discards")
++
++	// 3. Context cancellation while unread DATA is buffered (48 KiB; total 144 KiB > 128 KiB conn window!).
++	cancelCtx, cancelStream := context.WithCancel(context.Background())
++	reqCancel, err := http.NewRequestWithContext(cancelCtx, http.MethodGet, "https://vendor.test/cancel", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	respCancel, err := tr.RoundTrip(reqCancel)
++	if err != nil {
++		t.Fatalf("/cancel RoundTrip: %v", err)
++	}
++	<-discardSent
++	waitBudgetAtLeast(discardBytes, "/cancel")
++	cancelStream()
++	_ = respCancel.Body.Close()
++	waitBudgetZero("/cancel")
++	waitConnUpdates(3*discardBytes, "after cancel discard")
++
++	// 4. StreamBudget overflow reset (32 KiB cap < 48 KiB sent -> 32 KiB buffered + 16 KiB triggering frame = 48 KiB).
++	budget.limit.Store(32 << 10)
++	overCtx, cancelOver := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancelOver()
++	reqOver, err := http.NewRequestWithContext(overCtx, http.MethodGet, "https://vendor.test/overflow", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	respOver, err := tr.RoundTrip(reqOver)
++	if err != nil {
++		t.Fatalf("/overflow RoundTrip: %v", err)
++	}
++	<-discardSent
++	select {
++	case <-overflowRST:
++	case <-time.After(3 * time.Second):
++		t.Fatalf("/overflow timed out waiting for RST_STREAM(CANCEL)")
++	}
++	var scratch [1]byte
++	if _, readErr := respOver.Body.Read(scratch[:]); !errors.Is(readErr, ErrStreamBudgetExceeded) {
++		t.Fatalf("/overflow Read err = %v, want ErrStreamBudgetExceeded", readErr)
++	}
++	_ = respOver.Body.Close()
++	waitBudgetZero("/overflow")
++	// All 4 discarded streams (192 KiB > 128 KiB initial connection window) must be refunded exactly once.
++	waitConnUpdates(4*discardBytes, "after StreamBudget overflow")
++
++	mu.Lock()
++	gotUpdates := connUpdatesSum
++	gotOverflow := connOverflow
++	gotWin := connWin
++	mu.Unlock()
++	if gotOverflow || gotUpdates != 4*discardBytes || gotWin != int64(initialConnWin) {
++		t.Fatalf("post-discard connection window: sum=%d (want %d) connWin=%d (want %d) overflow=%v",
++			gotUpdates, 4*discardBytes, gotWin, initialConnWin, gotOverflow)
++	}
++
++	// 5. Final stream (64 KiB) on the EXACT SAME connection MUST succeed without stalling.
++	budget.limit.Store(256 << 10)
++	finalCtx, cancelFinal := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancelFinal()
++	reqFinal, err := http.NewRequestWithContext(finalCtx, http.MethodGet, "https://vendor.test/final", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	respFinal, err := tr.RoundTrip(reqFinal)
++	if err != nil {
++		t.Fatalf("/final RoundTrip: %v", err)
++	}
++	gotBody, err := io.ReadAll(respFinal.Body)
++	_ = respFinal.Body.Close()
++	if err != nil {
++		t.Fatalf("/final ReadAll: %v", err)
++	}
++	if len(gotBody) != finalBytes || !bytes.Equal(gotBody, bytes.Repeat([]byte("f"), finalBytes)) {
++		t.Fatalf("/final body len = %d, want %d", len(gotBody), finalBytes)
++	}
++	if dials.Load() != 1 {
++		t.Fatalf("dials = %d, want 1 (all 5 streams must share one connection)", dials.Load())
++	}
++	waitConnUpdates(4*discardBytes+finalBytes, "after /final")
++	mu.Lock()
++	finalOverflow := connOverflow
++	finalUpdates := connUpdatesSum
++	mu.Unlock()
++	if finalOverflow || finalUpdates != 4*discardBytes+finalBytes {
++		t.Fatalf("final connection window: sum=%d (want %d) overflow=%v", finalUpdates, 4*discardBytes+finalBytes, finalOverflow)
++	}
++	if used := budget.used.Load(); used != 0 || budget.negGive.Load() {
++		t.Fatalf("final budget: used=%d negGive=%v, want 0, false", used, budget.negGive.Load())
++	}
++}
 diff -ruN a/http2/gray.go b/http2/gray.go
 --- a/http2/gray.go
 +++ b/http2/gray.go
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,384 @@
 +// Copyright 2026 The Gray Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
 +
 +// Gray: the wire layout of the client connection preface and of each request's HEADERS frame, the Transport's dial
-+// function and response field count limit. This file, gray_nethttp.go and the hunks marked "Gray:" in transport.go,
-+// api.go, config.go and ../internal/httpcommon/httpcommon.go are the whole patch on Go's net/http/internal/http2
-+// (../README.md, ../gray.patch).
++// function, response field count limit and dynamic response stream buffer budget. This file, gray_nethttp.go and
++// the hunks marked "Gray:" in transport.go, databuffer.go, pipe.go, api.go, config.go and
++// ../internal/httpcommon/httpcommon.go are the whole patch on Go's net/http/internal/http2 (../README.md, ../gray.patch).
 +
 +package http2
 +
@@ -195,6 +1319,48 @@ diff -ruN a/http2/gray.go b/http2/gray.go
 +	// net/http sets only on its server). 0 means 500, net/http's DefaultMaxHeaderValueCount; a negative value means
 +	// no limit.
 +	MaxHeaderValueCount int
++
++	// StreamBudget, when non-nil, dynamically bounds unread response DATA chunks buffered in dataBuffer without
++	// changing wire SETTINGS_INITIAL_WINDOW_SIZE or WINDOW_UPDATE behavior. When Take returns false, the overflowing
++	// stream is reset with CANCEL and fails with ErrStreamBudgetExceeded while other streams on the connection continue.
++	StreamBudget StreamBudget
++}
++
++// StreamBudget dynamically accounts for unread HTTP/2 response DATA chunk allocations in dataBuffer.
++// Take reserves n bytes before a chunk is appended; Give returns n bytes when a chunk is consumed by Read
++// or discarded on stream close, reset, cancel, or budget overflow.
++type StreamBudget interface {
++	Take(n int64) bool
++	Give(n int64)
++}
++
++// ErrStreamBudgetExceeded is returned when buffering an HTTP/2 response DATA frame would exceed GrayConfig.StreamBudget.
++var ErrStreamBudgetExceeded = errors.New("http2: stream buffer budget exceeded")
++
++func (t *Transport) grayStreamBudget() StreamBudget {
++	if t.gray == nil {
++		return nil
++	}
++	return t.gray.StreamBudget
++}
++
++// refundUnreadInflow returns connection-level flow control for any unread bytes discarded by bufPipe.BreakWithError.
++// Calling takeUnread guarantees each discarded byte is refunded to cc.inflow at most once.
++func (cs *clientStream) refundUnreadInflow() {
++	unread := cs.bufPipe.takeUnread()
++	if unread <= 0 {
++		return
++	}
++	cc := cs.cc
++	cc.mu.Lock()
++	connAdd := cc.inflow.add(unread)
++	cc.mu.Unlock()
++	if connAdd > 0 {
++		cc.wmu.Lock()
++		cc.fr.WriteWindowUpdate(0, uint32(connAdd))
++		cc.bw.Flush()
++		cc.wmu.Unlock()
++	}
 +}
 +
 +var errNoDialTLSContext = errors.New("http2: Transport has no DialTLSContext")
@@ -616,6 +1782,57 @@ diff -ruN a/http2/gray_nethttp.go b/http2/gray_nethttp.go
 +func (c httpTransportConfig) ResponseHeaderTimeout() time.Duration { return c.t.ResponseHeaderTimeout }
 +func (c httpTransportConfig) IdleConnTimeout() time.Duration       { return c.t.IdleConnTimeout }
 +func (c httpTransportConfig) HTTP2Config() Config                  { return c.t.HTTP2 }
+diff -ruN a/http2/pipe.go b/http2/pipe.go
+--- a/http2/pipe.go
++++ b/http2/pipe.go
+@@ -70,7 +70,7 @@
+ 				p.readFn()     // e.g. copy trailers
+ 				p.readFn = nil // not sticky like p.err
+ 			}
+-			p.b = nil
++			p.releaseBufferLocked() // Gray: return any remaining chunks and StreamBudget
+ 			return 0, p.err
+ 		}
+ 		p.c.Wait()
+@@ -137,13 +137,37 @@
+ 	if dst == &p.breakErr {
+ 		if p.b != nil {
+ 			p.unread += p.b.Len()
++			p.releaseBufferLocked() // Gray: return unread chunks and StreamBudget immediately
+ 		}
+-		p.b = nil
++	} else if p.b != nil && p.b.Len() == 0 {
++		p.releaseBufferLocked() // Gray: buffer already empty; return it immediately
+ 	}
+ 	*dst = err
+ 	p.closeDoneLocked()
+ }
+ 
++// releaseBufferLocked releases the underlying pipeBuffer's chunks and StreamBudget once.
++// Gray: requires p.mu be held.
++func (p *pipe) releaseBufferLocked() {
++	if p.b == nil {
++		return
++	}
++	if rel, ok := p.b.(interface{ release() }); ok {
++		rel.release()
++	}
++	p.b = nil
++}
++
++// takeUnread returns and zeroes any unread byte count recorded when BreakWithError dropped p.b.
++// Gray: guarantees connection-level flow control is refunded at most once.
++func (p *pipe) takeUnread() int {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	n := p.unread
++	p.unread = 0
++	return n
++}
++
+ // requires p.mu be held.
+ func (p *pipe) closeDoneLocked() {
+ 	if p.donec == nil {
 diff -ruN a/http2/transport.go b/http2/transport.go
 --- a/http2/transport.go
 +++ b/http2/transport.go
@@ -651,17 +1868,17 @@ diff -ruN a/http2/transport.go b/http2/transport.go
 -	tlsCn, err := t.dialTLSWithContext(ctx, network, addr, tlsCfg)
 -	if err != nil {
 -		return nil, err
-+	// Gray: only GrayConfig.DialTLSContext dials; there is no crypto/tls dial (dialTLSWithContext is removed).
-+	if t.gray == nil || t.gray.DialTLSContext == nil {
-+		return nil, errNoDialTLSContext
- 	}
+-	}
 -	state := tlsCn.ConnectionState()
 -	if p := state.NegotiatedProtocol; p != NextProtoTLS {
 -		return nil, fmt.Errorf("http2: unexpected ALPN protocol %q; want %q", p, NextProtoTLS)
 -	}
 -	if !state.NegotiatedProtocolIsMutual {
 -		return nil, errors.New("http2: could not negotiate protocol mutually")
--	}
++	// Gray: only GrayConfig.DialTLSContext dials; there is no crypto/tls dial (dialTLSWithContext is removed).
++	if t.gray == nil || t.gray.DialTLSContext == nil {
++		return nil, errNoDialTLSContext
+ 	}
 -	return tlsCn, nil
 +	return t.gray.DialTLSContext(ctx, network, addr, tlsCfg)
  }
@@ -755,7 +1972,26 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  	if !ok {
  		return
  	}
-@@ -1419,8 +1437,9 @@
+@@ -1185,6 +1203,8 @@
+ 	}
+ 
+ 	cancelRequest := func(cs *clientStream, err error) error {
++		cs.bufPipe.BreakWithError(err) // Gray: caller will not receive res.Body; release chunks and StreamBudget now
++		cs.refundUnreadInflow()        // Gray: return connection window even if cleanupWriteRequest already ran
+ 		cs.cc.mu.Lock()
+ 		bodyClosed := cs.reqBodyClosed
+ 		cs.cc.mu.Unlock()
+@@ -1220,7 +1240,9 @@
+ 				// golang.org/issue/49645
+ 				return handleResponseHeaders()
+ 			default:
++				cs.bufPipe.BreakWithError(cs.abortErr) // Gray: caller will not receive res.Body
+ 				waitDone()
++				cs.refundUnreadInflow() // Gray: refund if cleanupWriteRequest already finished
+ 				return nil, cs.abortErr
+ 			}
+ 		case <-ctx.Done():
+@@ -1419,8 +1441,9 @@
  	// sent by writeRequestBody below, along with any Trailers,
  	// again in form HEADERS{1}, CONTINUATION{0,})
  	cc.hbuf.Reset()
@@ -767,7 +2003,7 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  	})
  	if err != nil {
  		return fmt.Errorf("http2: %w", err)
-@@ -1430,12 +1449,12 @@
+@@ -1430,12 +1453,12 @@
  	// Write the request.
  	endStream := !res.HasBody && !res.HasTrailers
  	cs.sentHeaders = true
@@ -782,7 +2018,7 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  	return httpcommon.EncodeHeaders(req.Context, httpcommon.EncodeHeadersParam{
  		Request: httpcommon.Request{
  			Header:              req.Header,
-@@ -1448,6 +1467,10 @@
+@@ -1448,6 +1471,10 @@
  		AddGzipHeader:         addGzipHeader,
  		PeerMaxHeaderListSize: peerMaxHeaderListSize,
  		DefaultUserAgent:      defaultUserAgent,
@@ -793,7 +2029,15 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  	}, headerf)
  }
  
-@@ -1564,7 +1587,7 @@
+@@ -1548,6 +1575,7 @@
+ 	if cs.ID != 0 {
+ 		cc.forgetStreamID(cs.ID)
+ 	}
++	cs.refundUnreadInflow() // Gray: return connection window for bytes dropped before RoundTrip returned
+ 
+ 	cc.wmu.Lock()
+ 	werr := cc.werr
+@@ -1564,7 +1592,7 @@
  // Must hold cc.mu.
  func (cc *ClientConn) awaitOpenSlotForStreamLocked(cs *clientStream) error {
  	for {
@@ -802,7 +2046,7 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  			// This is the very first request sent to this connection.
  			// Return a fatal error which aborts the retry loop.
  			return errClientConnNotEstablished
-@@ -1589,7 +1612,7 @@
+@@ -1589,7 +1617,7 @@
  }
  
  // requires cc.wmu be held
@@ -811,7 +2055,7 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  	first := true // first frame written (HEADERS is first, then CONTINUATION)
  	for len(hdrs) > 0 && cc.werr == nil {
  		chunk := hdrs
-@@ -1599,12 +1622,16 @@
+@@ -1599,12 +1627,16 @@
  		hdrs = hdrs[len(chunk):]
  		endHeaders := len(hdrs) == 0
  		if first {
@@ -830,7 +2074,7 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  			first = false
  		} else {
  			cc.fr.WriteContinuation(streamID, endHeaders, chunk)
-@@ -1790,7 +1817,7 @@
+@@ -1790,7 +1822,7 @@
  	// Two ways to send END_STREAM: either with trailers, or
  	// with an empty DATA frame.
  	if len(trls) > 0 {
@@ -839,7 +2083,7 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  	} else {
  		err = cc.fr.WriteData(cs.ID, true, nil)
  	}
-@@ -1893,6 +1920,7 @@
+@@ -1893,6 +1925,7 @@
  func (cc *ClientConn) addStreamLocked(cs *clientStream) {
  	cs.flow.conn = &cc.flow
  	cs.inflow.init(cc.initialStreamRecvWindowSize)
@@ -847,7 +2091,72 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  	cs.ID = cc.nextStreamID
  	cc.nextStreamID += 2
  	cc.streams[cs.ID] = cs
-@@ -2706,7 +2734,7 @@
+@@ -2342,7 +2375,7 @@
+ 		return res, nil
+ 	}
+ 
+-	cs.bufPipe.setBuffer(&dataBuffer{expected: res.ContentLength})
++	cs.bufPipe.setBuffer(&dataBuffer{expected: res.ContentLength, budget: cs.cc.t.grayStreamBudget()}) // Gray
+ 	cs.bytesRemain = res.ContentLength
+ 	res.Body = transportResponseBody{cs}
+ 
+@@ -2454,28 +2487,10 @@
+ 
+ func (b transportResponseBody) Close() error {
+ 	cs := b.cs
+-	cc := cs.cc
+ 
+ 	cs.bufPipe.BreakWithError(errClosedResponseBody)
+ 	cs.abortStream(errClosedResponseBody)
+-
+-	unread := cs.bufPipe.Len()
+-	if unread > 0 {
+-		cc.mu.Lock()
+-		// Return connection-level flow control.
+-		connAdd := cc.inflow.add(unread)
+-		cc.mu.Unlock()
+-
+-		// TODO(dneil): Acquiring this mutex can block indefinitely.
+-		// Move flow control return to a goroutine?
+-		cc.wmu.Lock()
+-		// Return connection-level flow control.
+-		if connAdd > 0 {
+-			cc.fr.WriteWindowUpdate(0, uint32(connAdd))
+-		}
+-		cc.bw.Flush()
+-		cc.wmu.Unlock()
+-	}
++	cs.refundUnreadInflow() // Gray: return connection-level flow control at most once
+ 
+ 	select {
+ 	case <-cs.donec:
+@@ -2572,6 +2587,10 @@
+ 				// since data will never be read.
+ 				didReset = true
+ 				refund += len(data)
++				if errors.Is(err, ErrStreamBudgetExceeded) { // Gray: free buffered chunks & refund connection window immediately
++					cs.bufPipe.BreakWithError(ErrStreamBudgetExceeded)
++					refund += cs.bufPipe.takeUnread()
++				}
+ 			}
+ 		}
+ 
+@@ -2595,6 +2614,14 @@
+ 		}
+ 
+ 		if err != nil {
++			if errors.Is(err, ErrStreamBudgetExceeded) { // Gray: cancel only this stream; other streams continue
++				rl.endStreamError(cs, StreamError{
++					StreamID: f.StreamID,
++					Code:     ErrCodeCancel,
++					Cause:    ErrStreamBudgetExceeded,
++				})
++				return nil
++			}
+ 			rl.endStreamError(cs, err)
+ 			return nil
+ 		}
+@@ -2706,7 +2733,7 @@
  			// without doing so. Either way, leave the stream alone for now.
  			continue
  		}
@@ -856,7 +2165,7 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  			// Don't retry the first stream on a connection if we get a non-NO error.
  			// If the server is sending an error on a new connection,
  			// retrying the request on a new one probably isn't going to work.
-@@ -2760,7 +2788,7 @@
+@@ -2760,7 +2787,7 @@
  		case SettingMaxFrameSize:
  			cc.maxFrameSize = s.Val
  		case SettingMaxConcurrentStreams:
@@ -865,7 +2174,7 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  			seenMaxConcurrentStreams = true
  		case SettingMaxHeaderListSize:
  			cc.peerMaxHeaderListSize = uint64(s.Val)
-@@ -2799,7 +2827,7 @@
+@@ -2799,7 +2826,7 @@
  			// didn't contain a MAX_CONCURRENT_STREAMS field so
  			// increase the number of concurrent streams this
  			// connection can establish to our default.
@@ -874,7 +2183,7 @@ diff -ruN a/http2/transport.go b/http2/transport.go
  		}
  		close(cc.seenSettingsChan)
  		cc.seenSettings = true
-@@ -3252,16 +3280,4 @@
+@@ -3252,16 +3279,4 @@
  	return nil
  }
  
@@ -1059,6 +2368,9 @@ diff -ruN a/internal/httpcommon/httpcommon.go b/internal/httpcommon/httpcommon.g
 -		if !isNormalConnect {
 -			f(":path", path)
 -			f(":scheme", req.URL.Scheme)
+-		}
+-		if protocol != "" {
+-			f(":protocol", protocol)
 +		for _, p := range pseudoOrder { // Gray: was :authority, :method, :path, :scheme, :protocol
 +			switch p {
 +			case ":authority":
@@ -1079,9 +2391,6 @@ diff -ruN a/internal/httpcommon/httpcommon.go b/internal/httpcommon/httpcommon.g
 +				}
 +			}
  		}
--		if protocol != "" {
--			f(":protocol", protocol)
--		}
  		if trailers != "" {
  			f("trailer", trailers)
  		}

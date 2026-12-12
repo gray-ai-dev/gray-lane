@@ -173,6 +173,24 @@ export function responsesCompleteCall(payload: Json): { readonly call: bigint; r
 const RESPONSES_HEARTBEAT = "SSE-Keep-Alive";
 
 /**
+ * Non-content metadata events that ChatGPT backend / Codex relays emit on OpenAI Responses
+ * streams (`response.metadata` holding `openai_chatgpt_moderation_metadata`, and
+ * `codex.response.metadata`). OpenAI's own Codex client reads both kinds for their `metadata` and
+ * `headers` only, never as output (`openai/codex` `codex-rs/codex-api/src/sse/responses.rs` at
+ * `16e578dd`), so they carry neither executable tool calls (`@gray/trust` `inspectNativeStream`)
+ * nor user-visible content that commits a stream preamble (`@gray/errors` `responsesPreamble`).
+ */
+export const RESPONSES_NON_CONTENT_METADATA_EVENTS = ["response.metadata", "codex.response.metadata"] as const;
+export type ResponsesNonContentMetadataEvent = (typeof RESPONSES_NON_CONTENT_METADATA_EVENTS)[number];
+
+const RESPONSES_NON_CONTENT_METADATA_EVENT_SET: ReadonlySet<string> = new Set(RESPONSES_NON_CONTENT_METADATA_EVENTS);
+
+/** Whether `kind` is one of the non-content metadata event types on an OpenAI Responses stream. */
+export function isResponsesNonContentMetadataEvent(kind: string | undefined): kind is ResponsesNonContentMetadataEvent {
+  return kind !== undefined && RESPONSES_NON_CONTENT_METADATA_EVENT_SET.has(kind);
+}
+
+/**
  * `is_keep_alive`: whether a native stream event is a keep-alive: it carries nothing of the answer,
  * and any number of them may come before the stream's terminal event.
  *

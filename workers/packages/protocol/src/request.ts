@@ -107,6 +107,151 @@ export interface CanonicalRequest {
   readonly protocol: Protocol;
 }
 
+function isTextMediaType(mediaType: string | undefined): boolean {
+  return mediaType !== undefined && mediaType.toLowerCase().startsWith("text/");
+}
+
+/** Explicit MIME type from a `data:<mime>[;...],...` URL, or undefined when absent or not a data URL. */
+function dataUrlMediaType(value: string): string | undefined {
+  if (value.slice(0, 5).toLowerCase() !== "data:") return undefined;
+  const comma = value.indexOf(",");
+  if (comma < 0) return undefined;
+  const header = value.slice(5, comma);
+  const semi = header.indexOf(";");
+  const mime = (semi < 0 ? header : header.slice(0, semi)).trim();
+  return mime.length > 0 ? mime : undefined;
+}
+
+function isTextFilename(filename: string | undefined): boolean {
+  if (filename === undefined) return false;
+  const trimmed = filename.trim();
+  const dot = trimmed.lastIndexOf(".");
+  const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (dot <= slash + 1 || dot === trimmed.length - 1) return false;
+  switch (trimmed.slice(dot + 1).toLowerCase()) {
+    case "txt":
+    case "md":
+    case "markdown":
+    case "csv":
+    case "tsv":
+    case "json":
+    case "jsonl":
+    case "xml":
+    case "yaml":
+    case "yml":
+    case "toml":
+    case "log":
+    case "html":
+    case "htm":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether an Anthropic `document` block carries non-text media:
+ * - `source.type === "text"` is plain text (not media).
+ * - `source.type === "content"` is media only when `source.content[]` contains a nested media block.
+ * - `base64`, `url`, `file`, or unknown sources are media unless `source.media_type` is `text/*`.
+ */
+function isDocumentMedia(value: JsonObject, protocol: Protocol | undefined): boolean {
+  const source = get(value, "source");
+  if (!isObject(source)) return true;
+  switch (asStr(get(source, "type"))) {
+    case "text":
+      return false;
+    case "content": {
+      const nested = get(source, "content");
+      return isArray(nested) && nested.some((part) => isMediaPart(part, protocol));
+    }
+    case "base64":
+    case "url":
+    case "file":
+    default:
+      return !isTextMediaType(asStr(get(source, "media_type")));
+  }
+}
+
+/**
+ * Whether an OpenAI Responses `input_file` or Chat `file.file` payload carries non-text media:
+ * external references (`file_id`, `file_url`) fail closed as media; inline `file_data` is
+ * non-media only when it declares a `data:text/...` MIME type, or carries no explicit `data:` MIME
+ * type and is paired with a plain-text filename extension.
+ */
+function isInlineFileMedia(holder: JsonObject): boolean {
+  const fileId = get(holder, "file_id");
+  if (fileId !== undefined && fileId !== null) return true;
+  const fileUrl = get(holder, "file_url");
+  if (fileUrl !== undefined && fileUrl !== null) return true;
+  const fileData = asStr(get(holder, "file_data"));
+  if (fileData === undefined) return true;
+  const mime = dataUrlMediaType(fileData);
+  if (mime !== undefined) return !isTextMediaType(mime);
+  return !isTextFilename(asStr(get(holder, "filename")));
+}
+
+function isMediaPart(value: Json, protocol: Protocol | undefined): boolean {
+  if (!isObject(value)) return false;
+  switch (asStr(get(value, "type"))) {
+    case "image":
+    case "image_url":
+    case "input_image":
+      return true;
+    case "document":
+      return isDocumentMedia(value, protocol);
+    case "input_file":
+      return isInlineFileMedia(value);
+    case "file": {
+      const inner = get(value, "file");
+      return !isObject(inner) || isInlineFileMedia(inner);
+    }
+    default:
+      break;
+  }
+  if (protocol === "gemini") {
+    const inline = orElse(get(value, "inlineData"), () => get(value, "inline_data"));
+    if (inline !== undefined) {
+      const mime = asStr(orElse(get(inline, "mimeType"), () => get(inline, "mime_type")));
+      return mime !== undefined && !isTextMediaType(mime);
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether `request` carries image or non-text file/document input that requires a vision-capable
+ * route: top-level image/file blocks (including native-preserved non-text `document`, `input_file`,
+ * `file`, file-backed `image`/`input_image`, and non-text Gemini `inlineData`) as well as media
+ * blocks nested inside tool-result content arrays (Anthropic `tool_result.content[]`, OpenAI
+ * Responses `function_call_output.output[]`, and OpenAI Chat `role: "tool"` array `content`).
+ */
+export function hasMediaInput(request: CanonicalRequest): boolean {
+  for (const message of request.messages) {
+    for (const block of message.content) {
+      switch (block.type) {
+        case "image_url":
+        case "input_image":
+        case "file":
+          return true;
+        case "native":
+          if (isMediaPart(block.value, block.protocol)) return true;
+          break;
+        case "tool_result":
+          if (request.protocol !== "gemini" && isArray(block.content)) {
+            for (const part of block.content) {
+              if (isMediaPart(part, request.protocol)) return true;
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  return false;
+}
+
 const U32_MAX = 4294967295n;
 
 function object(v: Json | undefined, p: Protocol): JsonObject {
@@ -255,7 +400,7 @@ export function blocks(v: Json | undefined, p: Protocol): ContentBlock[] {
   for (const part of array(v, "content", p)) {
     object(part, p);
     if (p === "gemini") {
-      out.push(geminiPart(part as JsonObject, p));
+      out.push(...geminiPart(part as JsonObject, p));
       continue;
     }
     const typ = string(get(part, "type"), "content.type", p);
@@ -264,21 +409,26 @@ export function blocks(v: Json | undefined, p: Protocol): ContentBlock[] {
   return out;
 }
 
-function geminiPart(part: JsonObject, p: Protocol): ContentBlock {
+/**
+ * A Gemini part as its content blocks: one, except a `functionResponse` whose `parts` carry inline images, which is its
+ * `tool_result` followed by those images as `input_image` blocks, so that what needs a vision route and what counts
+ * image tokens sees an image a tool returned as it sees one the user sent.
+ */
+function geminiPart(part: JsonObject, p: Protocol): ContentBlock[] {
   const text = get(part, "text");
   if (text !== undefined) {
     const t = string(text, "part.text", p);
     if (asBool(get(part, "thought")) === true) {
-      return { type: "reasoning", text: t, signature: asStr(get(part, "thoughtSignature")) ?? null, opaque: null };
+      return [{ type: "reasoning", text: t, signature: asStr(get(part, "thoughtSignature")) ?? null, opaque: null }];
     }
-    return { type: "text", text: t };
+    return [{ type: "text", text: t }];
   }
   const call = get(part, "functionCall");
   if (call !== undefined) {
     const id = asStr(get(call, "id")) ?? "";
     const name = string(get(call, "name"), "functionCall.name", p);
     const args = get(call, "args");
-    return { type: "tool_use", id, name, input: args === undefined ? {} : args };
+    return [{ type: "tool_use", id, name, input: args === undefined ? {} : args }];
   }
   const response = get(part, "functionResponse");
   if (response !== undefined) {
@@ -286,22 +436,46 @@ function geminiPart(part: JsonObject, p: Protocol): ContentBlock {
     const id = asStr(get(response, "id")) ?? "";
     const content = get(response, "response");
     if (content === undefined) throw invalidRequest(p, "functionResponse.response missing");
-    return { type: "tool_result", tool_call_id: id, content };
+    return [{ type: "tool_result", tool_call_id: id, content }, ...geminiResponseImages(get(response, "parts"))];
   }
-  const inline = orElse(get(part, "inlineData"), () => get(part, "inline_data"));
-  if (inline !== undefined) {
-    const data = string(get(inline, "data"), "inlineData.data", p);
-    const media = string(orElse(get(inline, "mimeType"), () => get(inline, "mime_type")), "inlineData.mimeType", p);
-    return media.startsWith("image/") ? { type: "input_image", data, media_type: media } : native(p, part);
-  }
+  const inline = geminiInlineImage(part, p);
+  if (inline !== undefined) return [inline ?? native(p, part)];
   const file = orElse(get(part, "fileData"), () => get(part, "file_data"));
   if (file !== undefined) {
     const data = string(orElse(get(file, "fileUri"), () => get(file, "file_uri")), "fileData.fileUri", p);
     const mediaType = asStr(orElse(get(file, "mimeType"), () => get(file, "mime_type"))) ?? null;
-    return { type: "file", data, media_type: mediaType, filename: null };
+    return [{ type: "file", data, media_type: mediaType, filename: null }];
   }
   // thoughtSignature can accompany text, images and function calls; it stays on its own part.
-  return native(p, part);
+  return [native(p, part)];
+}
+
+/**
+ * A part's `inlineData` (either spelling): an `input_image` block when its type is an image, null when it carries
+ * other data, undefined when the part has none.
+ */
+function geminiInlineImage(part: Json, p: Protocol): ContentBlock | null | undefined {
+  const inline = orElse(get(part, "inlineData"), () => get(part, "inline_data"));
+  if (inline === undefined) return undefined;
+  const data = string(get(inline, "data"), "inlineData.data", p);
+  const media = string(orElse(get(inline, "mimeType"), () => get(inline, "mime_type")), "inlineData.mimeType", p);
+  return media.startsWith("image/") ? { type: "input_image", data, media_type: media } : null;
+}
+
+/**
+ * The inline images of a `functionResponse.parts` list, in order. Read leniently: the upstream judges the list, and an
+ * entry that is not a well-formed inline image (a file by reference, other data, a malformed one) adds no block.
+ */
+function geminiResponseImages(parts: Json | undefined): ContentBlock[] {
+  if (!isArray(parts)) return [];
+  const out: ContentBlock[] = [];
+  for (const entry of parts) {
+    const inline = orElse(get(entry, "inlineData"), () => get(entry, "inline_data"));
+    const data = asStr(get(inline, "data"));
+    const media = asStr(orElse(get(inline, "mimeType"), () => get(inline, "mime_type")));
+    if (data !== undefined && media !== undefined && media.startsWith("image/")) out.push({ type: "input_image", data, media_type: media });
+  }
+  return out;
 }
 
 function contentBlock(part: JsonObject, typ: string, p: Protocol): ContentBlock {

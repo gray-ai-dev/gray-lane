@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { LANE_FINAL_MARK_WAIT_MS, LANE_ROLE_TTL_MS, type StackInstanceRole } from "@gray/lane-wire";
 import { BridgeCallError } from "./remote/client.ts";
 import { SingleFlight } from "./single-flight.ts";
@@ -67,7 +68,7 @@ export class LaneInstanceRole {
 
   constructor(options: LaneInstanceRoleOptions) {
     this.#options = options;
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
   }
 
   /** The role now: the last answer while it stands, else unknown. */

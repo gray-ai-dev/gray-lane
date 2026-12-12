@@ -5,8 +5,10 @@ import type { StackViolationCode, StackViolationKind } from "@gray/lane-wire";
 export interface StackViolationFound {
   readonly kind: StackViolationKind;
   readonly code: StackViolationCode;
-  /** The kept member (`/model`) or the header a request violation names; null for an answer. */
+  /** The kept member (`/model`), closed URL-bearing tool tag (`/tools/mcp`, `/tools/web_fetch`), or the header a request violation names; null for an answer. */
   readonly field: string | null;
+  /** True when egress classified URL-bearing kept tools under `/tools` for this refusal (`feedRefused.tools_url_subfields`). */
+  readonly toolsUrlSubfields?: true;
 }
 
 /**

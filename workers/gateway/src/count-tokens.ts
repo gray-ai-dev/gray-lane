@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, type Origins } from "@gray/errors";
 import type { JsonObject } from "@gray/json";
 import { newRequestId } from "@gray/ledger-keys";
@@ -150,6 +151,7 @@ export class CountTokensRun implements CountRunCore {
     this.ctx = ctx;
     this.started = deps.clock();
     this.requestId = newRequestId(this.started);
+    this.lane?.setRequestId?.(this.requestId);
     this.budget = new RequestBudget(deps.clock, deps.cfg.requestPreBudgetMs, deps.cfg.requestPostBudgetMs, this.started);
     this.presence = new ClientPresence(request.signal, deps.clock, afterClientLeftDrainMs(deps.cfg.accountAdmitBudgetMs, deps.cfg.contentTailReserveMs));
     const url = new URL(request.url);
@@ -177,7 +179,7 @@ export class CountTokensRun implements CountRunCore {
       if (error instanceof ApiError) {
         response = await closeRate(this, renderError(this, error, this.admission));
       } else {
-        console.error(JSON.stringify({ level: "error", event: "count_tokens_failed", request_id: this.requestId, ...failureNames(error) }));
+        emitStructuredLog({ level: "error", event: "count_tokens_failed", request_id: this.requestId, ...failureNames(error) }, { stream: "error" });
         response = await closeRate(this, renderError(this, new ApiError(500, "internal_error"), this.admission));
       }
     }

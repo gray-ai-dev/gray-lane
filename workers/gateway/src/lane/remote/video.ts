@@ -15,7 +15,7 @@ import {
   type VideoPutOutcome,
   type VideoUpdateOutcome,
 } from "@gray/lane-wire";
-import { BridgeClient, type BridgeClientOptions } from "./client.ts";
+import { BridgeClient, sanitizeBridgeRequestId, type BridgeClientOptions } from "./client.ts";
 
 /**
  * The entry's video job store (the bridge ops `video.put`, `video.get`, `video.update` and `video.due`, @gray/lane-wire
@@ -55,7 +55,13 @@ export class RemoteVideoStore extends BridgeClient implements LaneVideoStore {
   }
 
   async put(job: LaneVideoJobCreate, nextPollAtMs: number, timeoutMs?: number): Promise<{ readonly outcome: VideoPutOutcome; readonly job: LaneVideoJob }> {
-    const answer = await this.call("video.put", bridgeCall("video.put", videoJobTarget(job.id)), videoPutRequestDtoOf(job, nextPollAtMs), timeoutMs === undefined ? {} : { timeoutMs });
+    const requestId =
+      sanitizeBridgeRequestId(typeof job.ledgerColumns.public_request_id === "string" ? job.ledgerColumns.public_request_id : undefined) ??
+      sanitizeBridgeRequestId(job.requestId);
+    const answer = await this.call("video.put", bridgeCall("video.put", videoJobTarget(job.id)), videoPutRequestDtoOf(job, nextPollAtMs), {
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(requestId === undefined ? {} : { requestId }),
+    });
     return { outcome: answer.outcome, job: videoJobOf(answer.job) };
   }
 

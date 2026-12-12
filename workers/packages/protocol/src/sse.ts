@@ -69,10 +69,14 @@ class ByteQueue {
     if (chunk.length === 0) return;
     if (this.end + chunk.length > this.bytes.length) {
       const length = this.length;
-      const capacity = Math.max(length + chunk.length, this.bytes.length * 2, 64);
-      const next = capacity > this.bytes.length ? new Uint8Array(capacity) : this.bytes;
-      next.set(this.bytes.subarray(this.start, this.end), 0);
-      this.bytes = next;
+      const needed = length + chunk.length;
+      if (needed <= this.bytes.length) {
+        if (length > 0) this.bytes.copyWithin(0, this.start, this.end);
+      } else {
+        const next = new Uint8Array(Math.max(needed, this.bytes.length * 2, 64));
+        if (length > 0) next.set(this.bytes.subarray(this.start, this.end), 0);
+        this.bytes = next;
+      }
       this.start = 0;
       this.end = length;
     }
@@ -105,12 +109,20 @@ class ByteQueue {
     return out;
   }
 
-  /** Empty and grown past SSE_BUFFER_KEEP_BYTES: the buffer is let go (what `take` handed out stays valid, as views of the old one). */
+  /** Grown past SSE_BUFFER_KEEP_BYTES and empty (or drained to at most half the keep bound): the oversized buffer is let go (what `take` handed out stays valid, as views of the old one). */
   shrink(): void {
-    if (this.start === this.end && this.bytes.length > SSE_BUFFER_KEEP_BYTES) {
+    if (this.bytes.length <= SSE_BUFFER_KEEP_BYTES) return;
+    const length = this.end - this.start;
+    if (length === 0) {
       this.bytes = new Uint8Array(0);
       this.start = 0;
       this.end = 0;
+    } else if (length <= SSE_BUFFER_KEEP_BYTES / 2) {
+      const next = new Uint8Array(Math.max(length, 64));
+      next.set(this.bytes.subarray(this.start, this.end), 0);
+      this.bytes = next;
+      this.start = 0;
+      this.end = length;
     }
   }
 
@@ -189,6 +201,7 @@ export class SseDecoder {
       this.buf.clear();
       this.scanned = 0;
     }
+    this.buf.shrink();
     if (this.data.length > 0) throw new ProtocolError({ kind: "incomplete_stream" });
     this.finished = true;
     return out;

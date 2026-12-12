@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { bridgeCall, entryRoleOf, entryRoleRequestDtoOf, entryRoleTarget, type EntryRole } from "@gray/lane-wire";
 import type { EntryReplica } from "@gray/request-index";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./remote/client.ts";
@@ -258,7 +259,7 @@ export class LaneEntryRole {
 
   constructor(options: LaneEntryRoleOptions) {
     this.#options = options;
-    this.#log = options.log ?? ((line) => console.log(JSON.stringify(line)));
+    this.#log = options.log ?? ((line) => emitStructuredLog(line, { stream: "log" }));
     this.#bootMs = options.now();
   }
 

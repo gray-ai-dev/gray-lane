@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { GatewayRouting } from "@gray/routing";
 import { routingPolicyOfSnapshot, type SnapshotRouting } from "@gray/snapshot";
 
@@ -13,7 +14,7 @@ import { routingPolicyOfSnapshot, type SnapshotRouting } from "@gray/snapshot";
 export function gatewayRoutingOf(routing: SnapshotRouting, snapshotVersion: number): GatewayRouting {
   const { policy, invalid } = routingPolicyOfSnapshot(routing);
   if (invalid !== null) {
-    console.error(JSON.stringify({ level: "alert", event: "routing_policy_invalid", version: snapshotVersion, policy_version: routing.version, message: invalid }));
+    emitStructuredLog({ level: "alert", event: "routing_policy_invalid", version: snapshotVersion, policy_version: routing.version, message: invalid }, { stream: "error" });
   }
   return { policy, referencePrices: new Map(routing.referencePrices.map((p) => [p.model, p])) };
 }

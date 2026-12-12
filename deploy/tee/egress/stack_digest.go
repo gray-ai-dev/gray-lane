@@ -38,9 +38,21 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/jsontext"
+	"hash"
 )
 
-var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+const (
+	// stackSSEMaxRetainedCap caps the line, event-type, and data slice capacity retained across
+	// completed lines/events so a single oversized SSE payload does not pin a multi-MiB backing
+	// array for the lifetime of a long stream.
+	stackSSEMaxRetainedCap = 64 << 10
+)
+
+var (
+	utf8BOM      = []byte{0xEF, 0xBB, 0xBF}
+	sseDigestSep = []byte{'\n'}
+)
 
 // stackSSEDigester is S19's stackEventDigester for one attempt's stream.
 type stackSSEDigester struct {
@@ -55,6 +67,9 @@ type stackSSEDigester struct {
 	// onEvent, when set, takes each dispatched event instead of its digest (an account test reads event types
 	// only, S44); the slices are valid during the call.
 	onEvent func(eventType, data []byte)
+	// hash and sumBuf are reused across dispatched events so a stream allocates sha256.New() once.
+	hash   hash.Hash
+	sumBuf [sha256.Size]byte
 }
 
 // streamFailed reports whether the stream carried an `error` or `response.failed` event (S34 stream_error).
@@ -63,7 +78,14 @@ func (d *stackSSEDigester) streamFailed() bool { return d.failed }
 var _ stackEventDigester = (*stackSSEDigester)(nil)
 
 func newStackEventDigester() stackEventDigester {
-	return &stackSSEDigester{}
+	return &stackSSEDigester{hash: sha256.New()}
+}
+
+func resetSSEBuf(buf []byte) []byte {
+	if cap(buf) > stackSSEMaxRetainedCap {
+		return nil
+	}
+	return buf[:0]
 }
 
 // Write consumes p and returns the digests of the events whose blank line p completed, in order.
@@ -99,15 +121,16 @@ func (d *stackSSEDigester) Write(p []byte) []string {
 		if digest, ok := d.endLine(); ok {
 			digests = append(digests, digest)
 		}
-		d.line = d.line[:0]
+		d.line = resetSSEBuf(d.line)
 		d.crEnded = p[end] == '\r'
 		p = p[end+1:]
 	}
 	return digests
 }
 
-// Held is the capacity of the line, event type and data buffers: the event in progress, and what a long
-// line or event before it left allocated (the buffers are reused, not shrunk).
+// Held is the capacity of the line, event type and data buffers: the event in progress, plus any
+// retained buffer capacity up to stackSSEMaxRetainedCap (buffers exceeding 64 KiB are dropped once
+// their line or event finishes).
 func (d *stackSSEDigester) Held() int {
 	return cap(d.line) + cap(d.eventType) + cap(d.data)
 }
@@ -115,7 +138,7 @@ func (d *stackSSEDigester) Held() int {
 // Close ends the stream. WHATWG discards an event whose blank line never came, so there is never a
 // final event to count; the state is cleared so a reused digester starts a new stream.
 func (d *stackSSEDigester) Close() []string {
-	*d = stackSSEDigester{onEvent: d.onEvent}
+	*d = stackSSEDigester{onEvent: d.onEvent, hash: d.hash}
 	return nil
 }
 
@@ -124,7 +147,7 @@ func (d *stackSSEDigester) endLine() (string, bool) {
 	line := d.line
 	if len(line) == 0 {
 		if !d.hasData {
-			d.eventType = d.eventType[:0]
+			d.eventType = resetSSEBuf(d.eventType)
 			return "", false
 		}
 		if string(d.eventType) == "error" || string(d.eventType) == "response.failed" {
@@ -132,11 +155,11 @@ func (d *stackSSEDigester) endLine() (string, bool) {
 		}
 		if d.onEvent != nil {
 			d.onEvent(d.eventType, d.data)
-			d.eventType, d.data, d.hasData = d.eventType[:0], d.data[:0], false
+			d.eventType, d.data, d.hasData = resetSSEBuf(d.eventType), resetSSEBuf(d.data), false
 			return "", false
 		}
-		digest := stackEventDigest(d.eventType, d.data)
-		d.eventType, d.data, d.hasData = d.eventType[:0], d.data[:0], false
+		digest := d.digestEvent(d.eventType, d.data)
+		d.eventType, d.data, d.hasData = resetSSEBuf(d.eventType), resetSSEBuf(d.data), false
 		return digest, true
 	}
 	if line[0] == ':' {
@@ -151,7 +174,7 @@ func (d *stackSSEDigester) endLine() (string, bool) {
 	}
 	switch string(field) {
 	case "event":
-		d.eventType = append(d.eventType[:0], value...)
+		d.eventType = append(resetSSEBuf(d.eventType), value...)
 	case "data":
 		if d.hasData {
 			d.data = append(d.data, '\n')
@@ -162,13 +185,33 @@ func (d *stackSSEDigester) endLine() (string, bool) {
 	return "", false
 }
 
+func (d *stackSSEDigester) digestEvent(eventType, data []byte) string {
+	if d.hash == nil {
+		d.hash = sha256.New()
+	}
+	return hashStackEvent(d.hash, &d.sumBuf, eventType, data)
+}
+
+func hashStackEvent(h hash.Hash, sumBuf *[sha256.Size]byte, eventType, data []byte) string {
+	h.Reset()
+	h.Write(eventType)
+	h.Write(sseDigestSep)
+	if checkStrictJSON(data) == nil {
+		if err := writeStackCanonical(h, jsontext.Value(trimJSONSpace(data))); err == nil {
+			return hex.EncodeToString(h.Sum(sumBuf[:0]))
+		}
+		h.Reset()
+		h.Write(eventType)
+		h.Write(sseDigestSep)
+	}
+	h.Write(data)
+	return hex.EncodeToString(h.Sum(sumBuf[:0]))
+}
+
 // stackEventDigest is S19's digest of one dispatched event, lower hex.
 func stackEventDigest(eventType, data []byte) string {
-	hash := sha256.New()
-	hash.Write(eventType)
-	hash.Write([]byte{'\n'})
-	hash.Write(stackCanonical(data))
-	return hex.EncodeToString(hash.Sum(nil))
+	var sumBuf [sha256.Size]byte
+	return hashStackEvent(sha256.New(), &sumBuf, eventType, data)
 }
 
 var _ stackBodyDigest = digestStackBody

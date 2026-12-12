@@ -240,15 +240,27 @@ interface StringBuilder {
 export const STRING_BUFFER_BYTES = 4 * 1024;
 
 /**
+ * What the string about to open is: a key (always whole), a value kept whole, a prefix-only
+ * string, a value kept whole up to that many UTF-8 bytes before spilling, or a bounded value that
+ * stays whole when its decoded text starts with a given ASCII prefix (`wholePrefix`).
+ */
+export type StringPolicy =
+  | "key"
+  | "whole"
+  | "prefix"
+  | number
+  | { readonly limit: number; readonly wholePrefix: string };
+
+/**
  * The scan's string accumulator, in place of the tokenizer's own. A string kept whole is gathered as
  * the library's buffered builder gathers it (bytes into a buffer of STRING_BUFFER_BYTES, decoded when
- * it fills and at the token); any other string is decoded piece by piece and only its first KEPT_STRING_UNITS units
- * are kept. Both decode with a fatal decoder, as the library does, so invalid UTF-8 fails the same
- * way; unlike the library's builders, the decoder keeps a U+FEFF at the start of a piece
- * (`ignoreBOM`): theirs drop one at the start of every decoded piece, so a string or key that starts
- * with U+FEFF would be read without it, and differ from what JSON.parse reads.
+ * it fills and at the token); any other string is decoded piece by piece and only its first `prefixUnits`
+ * units (default `KEPT_STRING_UNITS`) are kept. Both decode with a fatal decoder, as the library does,
+ * so invalid UTF-8 fails the same way; unlike the library's builders, the decoder keeps a U+FEFF at the
+ * start of a piece (`ignoreBOM`): theirs drop one at the start of every decoded piece, so a string or
+ * key that starts with U+FEFF would be read without it, and differ from what JSON.parse reads.
  */
-class ScanStrings implements StringBuilder {
+export class ScanStrings implements StringBuilder {
   byteLength = 0;
   /** A string is open: `reset` came and its token has not. */
   open = false;
@@ -266,21 +278,25 @@ class ScanStrings implements StringBuilder {
   private text = "";
   private readonly buffer = new Uint8Array(STRING_BUFFER_BYTES);
   private buffered = 0;
-  /** What the string about to open is: a key, a value kept whole, its prefix, or a value kept whole up to that many bytes. */
-  private readonly decide: () => "key" | "whole" | "prefix" | number;
+  /** What the string about to open is: a key, a value kept whole, its prefix, a byte bound, or a prefix-exempt byte bound. */
+  private readonly decide: () => StringPolicy;
   private readonly spill: number;
+  private readonly prefixUnits: number;
   private readonly sinkFor: (() => ScanStringSink | null) | undefined;
   private sink: ScanStringSink | null = null;
   /** The open string may spill: a value string kept whole (a key never does: the duplicate check compares keys whole). */
   private spills = false;
   /** The bytes the open string may hold whole before it spills: `spill`, or less where `decide` gave less. */
   private limit = Number.POSITIVE_INFINITY;
+  /** Optional ASCII prefix that exempts a bounded string from spilling (e.g. `"gr1."` for Responses reasoning carriers). */
+  private wholePrefix: string | null = null;
   private readonly decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
   constructor(
-    decide: () => boolean | "key" | "whole" | "prefix" | number,
+    decide: () => boolean | StringPolicy,
     spill = Number.POSITIVE_INFINITY,
     sink?: () => ScanStringSink | null,
+    prefixUnits = KEPT_STRING_UNITS,
   ) {
     this.decide = () => {
       const d = decide();
@@ -288,6 +304,7 @@ class ScanStrings implements StringBuilder {
     };
     this.spill = spill;
     this.sinkFor = sink;
+    this.prefixUnits = prefixUnits;
   }
 
   reset(): void {
@@ -300,10 +317,19 @@ class ScanStrings implements StringBuilder {
     this.frozen = false;
     this.open = true;
     const d = this.decide();
-    this.whole = d !== "prefix";
-    this.spills = d === "whole" || typeof d === "number";
-    this.limit = typeof d === "number" ? Math.min(d, this.spill) : this.spill;
-    this.sink = d === "key" ? null : (this.sinkFor?.() ?? null);
+    if (typeof d === "object") {
+      this.whole = true;
+      this.spills = true;
+      this.limit = Math.min(Math.max(d.limit, d.wholePrefix.length), this.spill);
+      this.wholePrefix = d.wholePrefix;
+      this.sink = this.sinkFor?.() ?? null;
+    } else {
+      this.whole = d !== "prefix";
+      this.spills = d === "whole" || typeof d === "number";
+      this.limit = typeof d === "number" ? Math.min(d, this.spill) : this.spill;
+      this.wholePrefix = null;
+      this.sink = d === "key" ? null : (this.sinkFor?.() ?? null);
+    }
   }
 
   close(): void {
@@ -312,31 +338,85 @@ class ScanStrings implements StringBuilder {
   }
 
   /**
-   * A value string kept whole that would pass its `limit` with the next `size` bytes becomes a prefix:
-   * what it gathered is decoded, and from then on only its first KEPT_STRING_UNITS units are kept, a
-   * surrogate pair never split; the prefix is final once full (`frozen`).
+   * A value string kept whole that would pass its `limit` with the next `size` bytes becomes a prefix
+   * (unless it starts with `wholePrefix`, in which case it stays whole up to `spill`): what it gathered
+   * is decoded, and from then on only its first `prefixUnits` units are kept, a surrogate pair never
+   * split; the prefix is final once full (`frozen`).
    */
-  private spillIfPast(size: number): void {
+  private spillIfPast(size: number, peekBuf?: Uint8Array, peekStart?: number, peekEnd?: number): void {
     if (!this.whole || !this.spills || this.byteLength + size <= this.limit) return;
     this.flush();
+    if (this.wholePrefix !== null && this.matchesWholePrefix(peekBuf, peekStart, peekEnd)) {
+      this.spills = false;
+      this.limit = this.spill;
+      if (this.byteLength + size <= this.limit) return;
+    }
     this.whole = false;
     this.spilled = true;
     this.fill("");
   }
 
-  /** A spilled string's prefix: `more` added while it is not full, cut at KEPT_STRING_UNITS units without splitting a pair, then final. */
+  /** Whether the open string (flushed `this.text` plus upcoming ASCII bytes, if needed) starts with ASCII `wholePrefix`. */
+  private matchesWholePrefix(peekBuf?: Uint8Array, peekStart?: number, peekEnd?: number): boolean {
+    const prefix = this.wholePrefix!;
+    if (this.text.length >= prefix.length) return this.text.startsWith(prefix);
+    if (peekBuf === undefined || peekStart === undefined || peekEnd === undefined) return false;
+    if (!prefix.startsWith(this.text)) return false;
+    const offset = this.text.length;
+    const need = prefix.length - offset;
+    if (peekEnd - peekStart < need) return false;
+    for (let i = 0; i < need; i += 1) {
+      if (peekBuf[peekStart + i] !== prefix.charCodeAt(offset + i)) return false;
+    }
+    return true;
+  }
+
+  /** A spilled string's prefix: `more` added while it is not full, cut at `prefixUnits` units without splitting a pair, then final. */
   private fill(more: string): void {
     if (this.frozen) return;
+    if (this.prefixUnits <= 0) {
+      this.text = "";
+      this.frozen = true;
+      return;
+    }
     const text = this.text + more;
-    if (text.length < KEPT_STRING_UNITS) {
+    if (text.length < this.prefixUnits) {
       this.text = text;
       return;
     }
-    let cut = KEPT_STRING_UNITS;
+    let cut = this.prefixUnits;
     const last = text.charCodeAt(cut - 1);
     if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
     this.text = text.slice(0, cut);
     this.frozen = true;
+  }
+
+  /**
+   * Decodes and UTF-8-validates a non-ASCII run in bounded `STRING_BUFFER_BYTES` slices so a
+   * multi-MiB CJK/emoji string never materializes a multi-MiB temporary JS string on V8 heap.
+   */
+  private decodeMultiByte(buf: Uint8Array, start: number, end: number, take?: (piece: string) => void): void {
+    if (end - start <= STRING_BUFFER_BYTES) {
+      const piece = this.decoder.decode(buf.subarray(start, end));
+      if (take !== undefined && piece.length > 0) take(piece);
+      return;
+    }
+    let at = start;
+    try {
+      while (at < end) {
+        const next = Math.min(end, at + STRING_BUFFER_BYTES);
+        const piece = this.decoder.decode(buf.subarray(at, next), { stream: next < end });
+        if (take !== undefined && piece.length > 0) take(piece);
+        at = next;
+      }
+    } catch (error) {
+      try {
+        this.decoder.decode();
+      } catch {
+        // Flush any buffered partial UTF-8 bytes inside TextDecoder before rethrowing.
+      }
+      throw error;
+    }
   }
 
   appendChar(char: number): void {
@@ -347,8 +427,8 @@ class ScanStrings implements StringBuilder {
       if (this.buffered === this.buffer.length) this.flush();
       this.buffer[this.buffered++] = char;
     } else if (this.spilled) {
-      this.fill(String.fromCharCode(char));
-    } else if (this.text.length < KEPT_STRING_UNITS) {
+      if (!this.frozen) this.fill(String.fromCharCode(char));
+    } else if (this.text.length < this.prefixUnits) {
       this.text += String.fromCharCode(char);
     }
   }
@@ -356,7 +436,8 @@ class ScanStrings implements StringBuilder {
   appendBuf(buf: Uint8Array, start = 0, end: number = buf.length): void {
     if (this.sink !== null) this.sink.writeBytes(buf, start, end);
     const size = end - start;
-    this.spillIfPast(size);
+    if (size <= 0) return;
+    this.spillIfPast(size, buf, start, end);
     this.byteLength += size;
     if (this.whole) {
       if (this.buffered + size > this.buffer.length) this.flush();
@@ -369,21 +450,34 @@ class ScanStrings implements StringBuilder {
     }
     if (this.spilled) {
       // Decoded whenever it may be kept, and past the prefix whenever it is not ASCII: the decode is the UTF-8 check.
-      if (this.frozen && buf[start]! < 0x80) return;
-      this.fill(buf[start]! < 0x80 ? this.decoder.decode(buf.subarray(start, Math.min(end, start + KEPT_STRING_UNITS))) : this.decoder.decode(buf.subarray(start, end)));
+      if (buf[start]! < 0x80) {
+        if (this.frozen) return;
+        this.fill(this.decoder.decode(buf.subarray(start, Math.min(end, start + this.prefixUnits))));
+        return;
+      }
+      this.decodeMultiByte(buf, start, end, this.frozen ? undefined : (piece) => this.fill(piece));
       return;
     }
     // A span that starts with an ASCII byte is ASCII throughout (the tokenizer appends a run of
     // printable ASCII, or one escaped character, that way; a multi-byte run starts at a byte of 0x80
     // or more): valid UTF-8, nothing to decode once the prefix is full.
-    const room = KEPT_STRING_UNITS - this.text.length;
+    const room = this.prefixUnits - this.text.length;
     if (buf[start]! < 0x80) {
       if (room > 0) this.text += this.decoder.decode(buf.subarray(start, Math.min(end, start + room)));
       return;
     }
     // Decoded even past the prefix: the decode is the UTF-8 check.
-    const piece = this.decoder.decode(buf.subarray(start, end));
-    if (room > 0) this.text += piece.slice(0, room);
+    this.decodeMultiByte(
+      buf,
+      start,
+      end,
+      room > 0
+        ? (piece) => {
+            const left = this.prefixUnits - this.text.length;
+            if (left > 0) this.text += piece.slice(0, left);
+          }
+        : undefined,
+    );
   }
 
   appendCharCode(code: number): void {
@@ -394,8 +488,8 @@ class ScanStrings implements StringBuilder {
       this.flush();
       this.text += String.fromCharCode(code);
     } else if (this.spilled) {
-      this.fill(String.fromCharCode(code));
-    } else if (this.text.length < KEPT_STRING_UNITS) {
+      if (!this.frozen) this.fill(String.fromCharCode(code));
+    } else if (this.text.length < this.prefixUnits) {
       this.text += String.fromCharCode(code);
     }
   }
@@ -415,8 +509,22 @@ class ScanStrings implements StringBuilder {
   /** The bytes the open string holds: all of it when kept whole, else at most its prefix. */
   get held(): number {
     if (!this.open) return 0;
-    return this.whole ? this.byteLength : Math.min(this.byteLength, 3 * KEPT_STRING_UNITS);
+    return this.whole ? this.byteLength : Math.min(this.byteLength, 3 * this.prefixUnits);
   }
+}
+
+/**
+ * Gives a @streamparser/json 0.0.26 tokenizer a `ScanStrings` builder with a custom per-string
+ * policy and prefix bound. For a tokenizer made with `stringBufferSize: 0`.
+ */
+export function attachScanStrings(
+  tokenizer: Tokenizer,
+  decide: () => boolean | StringPolicy,
+  prefixUnits = KEPT_STRING_UNITS,
+): ScanStrings {
+  const builder = new ScanStrings(decide, Number.POSITIVE_INFINITY, undefined, prefixUnits);
+  (tokenizer as unknown as { bufferedString: StringBuilder }).bufferedString = builder;
+  return builder;
 }
 
 /**
@@ -426,7 +534,7 @@ class ScanStrings implements StringBuilder {
  * `stringBufferSize: 0` (its own builder is replaced, so it need not allocate one).
  */
 export function exactStrings(tokenizer: Tokenizer): void {
-  (tokenizer as unknown as { bufferedString: StringBuilder }).bufferedString = new ScanStrings(() => true);
+  attachScanStrings(tokenizer, () => true);
 }
 
 /**

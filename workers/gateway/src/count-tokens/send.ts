@@ -6,8 +6,8 @@ import { ERROR_BODY_WAIT_MS, bareOutcome, classify, countStep, headerReader } fr
 import { COUNT_REPLY_LIMIT } from "@gray/protocol";
 import { egressBodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
-import { VM_BODY_LIMIT_SOURCE, cfCountTokensBodyCap, laneRawBodyCap } from "../lane/body-limits.ts";
-import { egressCapacity, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneOutcomeWord, latencyBand } from "../lane/hooks.ts";
+import { VM_BODY_LIMIT_SOURCE, cfCountTokensBodyCap, laneRawBodyCap, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
+import { egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneOutcomeWord, latencyBand } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import type { Route } from "../routes.ts";
@@ -123,7 +123,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
             pushAttempt(run, route, startedAt, status, "upstream_error", "count_tokens_unavailable");
             return { kind: "unavailable" };
           case "capacity":
-            return { kind: "stop", stage: "routes", error: egressCapacity() };
+            return { kind: "stop", stage: "routes", error: gatewayMemoryCapacityError() };
           case "body_too_large": {
             const cap =
               run.lane === null

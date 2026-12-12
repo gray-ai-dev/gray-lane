@@ -2,21 +2,22 @@ import { ApiError } from "@gray/errors";
 import type { GatewayConfig } from "@gray/config/gateway";
 import { compareUtf8 } from "@gray/json";
 import { LANE_PROTOCOLS } from "@gray/lane";
-import { type CanonicalRequest, type Protocol, endpointPath, isGeneration, reasoningRequested, structured } from "@gray/protocol";
+import { type CanonicalRequest, type Protocol, endpointPath, hasMediaInput, isGeneration, reasoningRequested, structured } from "@gray/protocol";
 import { protocolTitle } from "@gray/translation";
 import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS, laneServedKey } from "@gray/snapshot";
 import { PRESETS, type Preference } from "@gray/routing";
 import { awaitsMode, laneModel, tierAdmitted } from "./preference.ts";
 import { chatFor, type GatewaySnapshot, isVideoOfferRoutable, type ModeCapabilities, type RouteRecord, routeServes, takesTraffic } from "./snapshot.ts";
-import type { TranslationRules } from "./translate.ts";
+import { listedIn, suggest } from "./catalog.ts";
+import { NO_TRANSLATION, type TranslationRules } from "./translate.ts";
 
 /**
  * What a request for a model without a usable native route is told (crates/gray-gateway/src/
  * model_resolution.rs `unrouted`): a capability no live route of the model proved; a model served
  * through another API, and which; a model that has providers but none verified now; a model whose routes
  * here are all past their traffic limit (`noProviderUndated`); a model only Gray's
- * confidential VM serves, on this API there (`model_at_lane`); or a model Gray does not have. Not ported:
- * the "did you mean" suggestions, which need the live catalog.
+ * confidential VM serves, on this API there (`model_at_lane`); or a model Gray does not have, with the listed models
+ * most like it (`modelNotFound`).
  *
  * A live route is one that may get traffic (snapshot.ts `takesTraffic`), as routing and the model lists read it.
  */
@@ -100,7 +101,7 @@ function contentParam(protocol: Protocol): string {
  * no route here proved.
  */
 export function missingCapability(model: string, protocol: Protocol, routes: readonly Pick<RouteRecord, "capabilities">[], request: CanonicalRequest, mediaUnknown: boolean, imagesElsewhere: readonly string[]): ApiError | null {
-  const images = mediaUnknown || request.messages.some((m) => m.content.some((c) => c.type === "image_url" || c.type === "input_image" || c.type === "file"));
+  const images = mediaUnknown || hasMediaInput(request);
   // Each need's `proved` reads the route and the chat capabilities it proved in the request's mode (`chatFor`).
   type Need = { needed: boolean; name: string; param: string; proved: (r: Pick<RouteRecord, "capabilities">, chat: ModeCapabilities) => boolean };
   const needs: Need[] = [
@@ -167,18 +168,61 @@ function catalogueHasModel(snapshot: AnthropicCatalogueSnapshot, model: string):
 }
 
 /**
+ * Anthropic's own model ids write the version with hyphens and may end in a snapshot date
+ * (`claude-<family>-<major>-<minor>[-YYYYMMDD]`, as in `claude-sonnet-4-5-20250929`), where Gray's catalogue writes
+ * `anthropic/claude-<family>-<major>.<minor>`. Lower case only; a minor of at most two digits, so a date never reads as
+ * one (`claude-sonnet-5-20260601` has no minor and does not match).
+ */
+const ANTHROPIC_HYPHENATED_ID = /^claude-([a-z]+)-(\d{1,2})-(\d{1,2})(?:-\d{8})?$/;
+
+/** `anthropic/claude-<family>-<major>.<minor>` for an id of Anthropic's hyphenated form, else null. */
+export function anthropicDottedId(model: string): string | null {
+  const m = ANTHROPIC_HYPHENATED_ID.exec(model);
+  return m === null ? null : `${ANTHROPIC_VENDOR_PREFIX}claude-${m[1]}-${m[2]}.${m[3]}`;
+}
+
+/**
  * Resolves a bare model id (no `/` vendor prefix) on the Anthropic Messages API (`POST /v1/messages` and
- * `POST /v1/messages/count_tokens`) to `anthropic/<id>` when that exact id exists in Gray's catalogue.
+ * `POST /v1/messages/count_tokens`): to `anthropic/<id>` when that exact id exists in Gray's catalogue, else, for an
+ * id in Anthropic's hyphenated form (`anthropicDottedId`: `claude-opus-5-5`, `claude-sonnet-5-5-20260901`), to
+ * `anthropic/claude-<family>-<major>.<minor>` when that id exists in the catalogue. A dated id names the undated
+ * catalogue model: Gray lists no snapshot dates.
  *
- * Exact match only (no case-folding, no trimming, no fuzzy matching). An id that already contains `/`, an id
- * that already exists verbatim in the catalogue, any other protocol, or any bare id whose `anthropic/<id>` is
- * absent from the catalogue is returned unchanged so unknown bare ids still receive `404 model_not_found`.
+ * No case-folding, no trimming, no fuzzy matching. An id that already contains `/`, an id that already exists
+ * verbatim in the catalogue, any other protocol, or any bare id for which neither target exists is returned
+ * unchanged so unknown bare ids still receive `404 model_not_found`.
  */
 export function resolveAnthropicBareModel(snapshot: AnthropicCatalogueSnapshot, protocol: Protocol, model: string): string {
   if (protocol !== "anthropic_messages" || model.length === 0 || model.includes("/")) return model;
   if (catalogueHasModel(snapshot, model)) return model;
   const prefixed = `${ANTHROPIC_VENDOR_PREFIX}${model}`;
-  return catalogueHasModel(snapshot, prefixed) ? prefixed : model;
+  if (catalogueHasModel(snapshot, prefixed)) return prefixed;
+  const dotted = anthropicDottedId(model);
+  return dotted !== null && catalogueHasModel(snapshot, dotted) ? dotted : model;
+}
+
+/** What a 404 `model_not_found` draws its suggestions from: the models the key's listing names (`listedIn`). */
+export interface SuggestionScope {
+  /** The key's model scope; empty: every model. */
+  readonly scope: readonly string[];
+  readonly feeBps: number;
+}
+
+/**
+ * 404 `model_not_found` with up to three of `known` most like `model` (model_resolution.rs `not_found`). `known` is
+ * what the key's `GET /v1/models` lists, so no unlisted model is ever named.
+ */
+export function modelNotFound(model: string, known: Iterable<string>): ApiError {
+  const suggestions = suggest(model, known);
+  let message = `The model \`${model}\` does not exist on Gray.`;
+  if (suggestions.length > 0) message += ` Did you mean ${orList(suggestions.map(quoted))}?`;
+  return new ApiError(404, "model_not_found").withMessage(message).withMeta("suggestions", suggestions);
+}
+
+/** "a", "a or b", "a, b or c". */
+function orList(items: readonly string[]): string {
+  if (items.length <= 1) return items.join("");
+  return `${items.slice(0, -1).join(", ")} or ${items.at(-1)}`;
 }
 
 /**
@@ -196,6 +240,7 @@ export function unrouted(
   policy?: TranslationRules,
   preference?: Preference,
   laneVideoV25Wire: GatewayConfig["laneVideoV25Wire"] = "on",
+  suggestFrom?: SuggestionScope,
 ): ApiError {
   const model = request.model;
   // Whether Gray's confidential VM serves the model on this API there (`laneModel`): a pause here says so, and a model
@@ -266,5 +311,7 @@ export function unrouted(
   // A model only Gray's confidential VM serves, on this API there: not one it serves only on another API, which it does
   // not translate.
   if (atLane) return new ApiError(404, "model_at_lane");
-  return new ApiError(404, "model_not_found").withMessage(`The model \`${model}\` does not exist on Gray.`).withMeta("suggestions", []);
+  // The suggestions come from what the key's own listing names (every API, no translation needed to list it).
+  const known = suggestFrom === undefined ? [] : listedIn(snapshot, NO_TRANSLATION, suggestFrom.scope, null, nowMs, suggestFrom.feeBps).keys();
+  return modelNotFound(model, known);
 }

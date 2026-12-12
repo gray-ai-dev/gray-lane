@@ -153,7 +153,7 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 	go func() {
 		defer st.tunnels.Add(-1)
 		defer func() { _ = conn.Close() }()
-		defer recoverTunnel("sign-in")
+		defer recoverTunnelWith(s.logger, s.now, "sign-in")
 		s.serveTunnel(&bufferedConn{Conn: conn, reader: buffered.Reader}, host, accountID, leaf)
 	}()
 }
@@ -200,10 +200,14 @@ func (s *server) serveTunnel(conn net.Conn, host, accountID string, leaf *tls.Ce
 			s.profiles.recordH2Preface(hello, p)
 		})
 		h2Tap.signals = &s.mirrorSignals
+		h2Tap.logger = s.logger
+		h2Tap.now = s.now
 		innerConn = h2Tap
 	} else {
 		h1Tap = newH1TapConn(tlsConn)
 		h1Tap.signals = &s.mirrorSignals
+		h1Tap.logger = s.logger
+		h1Tap.now = s.now
 		innerConn = h1Tap
 	}
 	done := make(chan struct{})

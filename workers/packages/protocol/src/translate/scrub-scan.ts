@@ -94,6 +94,11 @@ export class ScrubScan {
     return protocol === "open_ai_responses" ? new ScrubScan(heldMax) : null;
   }
 
+  /** Whether the next string token is the value of an `input[]` element object's `encrypted_content` member (depth 3). */
+  expectingEncryptedContent(): boolean {
+    return this.depth === 3 && this.inObject() && !this.expectObjectKey && this.key === "encrypted_content";
+  }
+
   /** The layout scan's listener (`LayoutListener`): every token it reads, in order. */
   readonly listen: LayoutListener = (token, value, offset) => {
     switch (token) {

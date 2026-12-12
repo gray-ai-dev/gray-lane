@@ -752,6 +752,34 @@ export class Preference {
     return (price.input === null || input <= price.input) && (price.output === null || output <= price.output);
   }
 
+  /**
+   * Strips every supplier/route-identifying selector (`order`, `only`, `ignore`, `allowFallbacks`, `narrowedBy`,
+   * `requested`, `ownOnly`, resolved tag patterns/opt-ins) while keeping non-identifying constraints (`maxPrice`,
+   * `verifiable`, `affinity`, `relayChanges`, `sort`, `routingExplicit`). Used on private rate-overlay
+   * requests so an enrolled workspace cannot probe which public supplier/provider backs its private pool.
+   * `relayChanges`, when given, replaces the request's own (the confidential lane's pool branch forces `exclude`).
+   */
+  withoutSupplierSelectors(relayChanges?: RelayChangesMode): Preference {
+    return new Preference(
+      {
+        order: [],
+        only: [],
+        ignore: [],
+        allowFallbacks: true,
+        sort: this.sort,
+        maxPrice: this.maxPrice,
+        affinity: this.affinity,
+        relayChanges: relayChanges ?? this.relayChanges,
+        verifiable: this.verifiable,
+      },
+      [],
+      [],
+      0,
+      UNRESOLVED,
+      this.routingExplicit,
+    );
+  }
+
   /** Whether a route of an operator not yet tried may serve this request after an attempt failed: `allow_fallbacks` (`allows_other_operators`). */
   allowsOtherOperators(): boolean {
     return this.allowFallbacks;

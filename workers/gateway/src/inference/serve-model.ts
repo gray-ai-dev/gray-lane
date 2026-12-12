@@ -4,13 +4,15 @@
  */
 import { clientAdmitted } from "@gray/client-apps";
 import { parseContinuationEarlierBuckets } from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { continuationReferences, pinContinuation, restrictToPinned, storesContinuation } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
 import type { JsonObject } from "@gray/json";
 import { type CanonicalRequest, NO_PRICING_FEATURES, type Protocol, type RequestedPricingFeatures, extractPricingFeatures, requestCompacts } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, type RoutingPoolFallback, type RoutingPoolFallbackReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
 import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS } from "@gray/snapshot";
+import { type PrivatePoolFallbackRoutes, resolvePrivatePoolEntry } from "@gray/snapshot/rate-overlay";
 import { admissionOutputCap, selectTranslation, translationTargets } from "@gray/translation";
 import { billedInputOf, bodyWithoutPreviousResponseId, ownBodyHasMedia } from "../billed.ts";
 import { type Body, formatMiB } from "../body.ts";
@@ -22,8 +24,8 @@ import { refsOf, registeredOf, retainAdmitted, tierAdmitted, unadmitted, unverif
 import { listFilter } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
-import { CLIENT_NOT_ACCEPTED, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type Route, type UtilityAsk, capable, constraintsExcludeAll, nativeRoutes, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
-import { type GatewaySnapshot, type KeyRecord, type RouteRecord, routeServes } from "../snapshot.ts";
+import { CLIENT_NOT_ACCEPTED, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type Route, type UtilityAsk, capable, constraintsExcludeAll, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
+import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryRulesWithout, translationRules } from "../translate.ts";
 import { type AdmissionRun, admit } from "./admission.ts";
 import { preferenceRefusedFactsOf } from "./ranking.ts";
@@ -31,6 +33,7 @@ import { settleHeld } from "./attempt.ts";
 import { continuationStoreTiming } from "./hold.ts";
 import { restartLaneResponse } from "./lane-receipt.ts";
 import { noteRelaxable, refuse, unserved } from "./record.ts";
+import { poolUnavailable } from "./pool-unavailable.ts";
 import { promptUnits } from "./request-body.ts";
 import { pricingOptionsFor } from "./sizing.ts";
 import { entryPeers, laneRoutes, rankRegion, stackRoute } from "./stack-routes.ts";
@@ -58,6 +61,9 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   run.admitting.continuationSizing = null;
   run.admitting.dispatchSkip = null;
   run.admitting.noAttemptRefusal = null;
+  run.facts.privatePoolId = null;
+  run.facts.privatePoolFeeBps = null;
+  run.facts.privatePricingSession = null;
   // The first model starts from the request's own state; a model served again (the relaxed floor's pass, intake.ts)
   // starts afresh like any later one.
   if (index === 0 && !again) return;
@@ -165,8 +171,14 @@ function resolveTranslationTargets(
   return { rules, targets };
 }
 
-/** Serves the request as the model `canonical` names (`serve_model`): routing, pricing, admission, dispatch and the answer. */
-export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, key: KeyRecord, parsed: ParsedRequest, body: Body, canonical: CanonicalRequest, candidates: number, bodyRead: number): Promise<ModelResult> {
+/**
+ * Serves the request as the model `canonical` names (`serve_model`): routing, pricing, admission, dispatch and the answer.
+ * `poolFallback` is set when a private pool covered the model, could not serve it and allowed public fallback: the model
+ * is then served as plain public traffic (public routes, public price, no `privatePoolId`), and its record says so. On
+ * a lane the public routes are the lane's own; a pool that asks for confidential delivery falls back to confidential
+ * (TEE) routes alone (`verifiableRoute`), and is refused 503 `private_pool_unavailable` when none can serve.
+ */
+export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, key: KeyRecord, parsed: ParsedRequest, body: Body, canonical: CanonicalRequest, candidates: number, bodyRead: number, poolFallback: PoolFallbackPass | null = null): Promise<ModelResult> {
   const { cfg, clock } = run.deps;
   const protocol = run.protocol;
   // The native routes that can carry the request. How many tools it declares is its provider's to decide
@@ -174,6 +186,89 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // a refusal on as a direct call would get it.
   run.admitting.admission = "routes";
   const now = clock();
+  // Resolve any private pool BEFORE tier filtering, session/affinity derivation, or public preference checks.
+  // ModelTrace probes (`run.caller.modelCheck`) always verify public routes directly.
+  // Uniform-tariff pools require a non-null `deps.privatePricing` extension (failing closed before dispatch when
+  // absent), whereas Stage 1 rate-overlay pools (`kind === "overlay"`) run directly here even when `privatePricing` is null.
+  // A pool that covers the model but cannot serve it may let it go public (its RFQ's `fallback_to_public`), on the main
+  // entry and on a lane alike (design note item 8): a lane's fallback goes to the lane's own public routes.
+  const hasPrivatePools = poolFallback === null && !run.caller.modelCheck && snapshot.privatePools !== undefined && snapshot.privatePools.length > 0;
+  const resolved = hasPrivatePools
+    ? resolvePrivatePoolEntry(snapshot.privatePools!, key.workspaceId, canonical.model, protocol, { allowPublicFallback: true })
+    : { kind: "public" as const };
+  // Fallback at resolution: the pool or the model's overlays are paused.
+  const fallback: PoolFallbackPass | null =
+    resolved.kind === "public_fallback" ? { record: { pool_id: resolved.poolId, reason: resolved.reason }, routes: resolved.routes } : poolFallback;
+  run.routing.poolFallback = fallback === null ? null : fallback.record;
+  // A pool that asked for confidential delivery falls back to confidential (TEE) routes alone.
+  const confidentialOnly = fallback !== null && fallback.routes === "confidential";
+  const poolEntry = resolved.kind === "public_fallback" ? { kind: "public" as const } : resolved;
+  const isPrivatePool = poolEntry.kind !== "public";
+  // What the pool branch changes, so a fallback after it serves the model as if no pool had matched (`publicInstead`).
+  const unpooled = { deferRecord: run.log.deferRecord, preference: run.routing.preference, preferenceLevels: run.routing.preferenceLevels, skipped: run.admitting.skippedRoutes.length };
+  /**
+   * Fallback when the pool's candidate routes come out empty after filtering (`pool_no_active_supply`), or when its
+   * reservation is refused at admission for its capacity (`pool_capacity_saturated`, `admit`): when the pool allows it
+   * (`publicFallback`) and no continuation is pinned to a pool route, the model is served again as public traffic, once
+   * (the second pass resolves no pool), on the routes the pool allows. Null otherwise: the caller refuses 503
+   * `private_pool_unavailable`.
+   */
+  const publicInstead = (reason: RoutingPoolFallbackReason): Promise<ModelResult> | null => {
+    if (poolEntry.kind === "public" || poolEntry.publicFallback === undefined || run.admitting.pinned) return null;
+    const routes = poolEntry.publicFallback;
+    run.facts.privatePoolId = null;
+    run.facts.privatePoolFeeBps = null;
+    run.facts.privatePricingSession = null;
+    run.log.deferRecord = unpooled.deferRecord;
+    run.routing.preference = unpooled.preference;
+    run.routing.preferenceLevels = unpooled.preferenceLevels;
+    // The pool's routes passed over are not the public request's.
+    run.admitting.skippedRoutes.length = unpooled.skipped;
+    run.routing.routeClass = "unrouted";
+    run.routing.peerSkippedAll = false;
+    return serveModel(run, snapshot, key, parsed, body, canonical, candidates, bodyRead, { record: { pool_id: poolEntry.poolId, reason }, routes });
+  };
+  if (poolEntry.kind === "uniform_tariff") {
+    run.facts.privatePoolId = poolEntry.poolId;
+    run.facts.privatePoolFeeBps = null;
+    run.log.deferRecord = false;
+    const ext = run.deps.privatePricing ?? null;
+    if (ext === null) {
+      return { kind: "response", response: refuse(run, poolUnavailable(), "routes") };
+    }
+    const opened = ext.openUniformTariff({ entry: poolEntry, cfg, requestId: run.requestId });
+    if (!opened.ok) {
+      return { kind: "response", response: refuse(run, poolUnavailable(), "routes") };
+    }
+    run.facts.privatePricingSession = opened.session;
+    run.routing.preference = run.routing.preference.withoutSupplierSelectors(poolRelayChanges(run));
+    run.routing.preferenceLevels = run.routing.preferenceLevels
+      .filter((level) => level.maxPrice !== null)
+      .map((level) => ({ source: level.source, only: [], ignore: [], order: [], allowFallbacks: true, maxPrice: level.maxPrice }));
+  } else if (poolEntry.kind === "overlay") {
+    run.facts.privatePoolId = poolEntry.poolId;
+    // Once a private pool matches this model, the request is terminal for this model and must never fall through
+    // to any later public model listed in `models: [...]`.
+    run.log.deferRecord = false;
+    if (poolEntry.status !== "active" || poolEntry.routeOverlays.length === 0) {
+      return { kind: "response", response: refuse(run, poolUnavailable(), "routes") };
+    }
+    run.facts.privatePoolFeeBps = poolEntry.feeBps;
+    // Strip all supplier/provider-identifying selectors (`only`, `ignore`, `order`, `allow_fallbacks`, `model@ref` /
+    // tag patterns) so an enrolled customer cannot probe which public catalog supplier backs their private pool,
+    // while keeping non-identifying constraints (`verifiable`, `maxPrice`, `affinity`, `relayChanges`; the lane forces
+    // `relayChanges: exclude`, `poolRelayChanges`).
+    run.routing.preference = run.routing.preference.withoutSupplierSelectors(poolRelayChanges(run));
+    run.routing.preferenceLevels = run.routing.preferenceLevels
+      .filter((level) => level.maxPrice !== null)
+      .map((level) => ({ source: level.source, only: [], ignore: [], order: [], allowFallbacks: true, maxPrice: level.maxPrice }));
+  } else if (poolEntry.kind === "public") {
+    // Public catalog routing.
+  } else {
+    const _exhaustive: never = poolEntry;
+    void _exhaustive;
+    return { kind: "response", response: refuse(run, poolUnavailable(), "routes") };
+  }
   // The conversation's cache affinity key for this model (`affinity_key`): only a cache intent the request
   // states, and only while its preference allows affinity (no order, affinity not off). A body not read whole
   // (tier B, C) is keyed only by a key it states (`prompt_cache_key`, a Gemini `cachedContent`): Anthropic's
@@ -188,11 +283,16 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   const [kind, id]: readonly [SessionKind, string] = sessionId !== null && sessionId !== "" ? ["client", sessionId] : run.routing.affinityKey !== null ? ["cache", run.routing.affinityKey] : ["key", key.keyId];
   run.routing.session = run.routing.preference.affinityAllowed() ? { key: sessionKey(kind, key.workspaceId, canonical.model, protocol, id), kind } : null;
   // S22: a lane routes only what its VM is laid out for (`laneRoutes`), before anything weighs the routes.
-  // A route with a tier is a candidate only for a request that opts in to it (`tierAdmitted`).
+  // A route with a tier is a candidate only for a request that opts in to it (`tierAdmitted`), except when
+  // overlaid into a private pool (where the customer cannot see or target public route tiers).
   let peerSkipped = false;
   let otherLiveRouteExcluded = false;
-  let records = nativeRoutes(snapshot, canonical, protocol, now, !parsed.whole).filter((r) => {
-    if (!tierAdmitted(run.routing.preference, r)) {
+  // A request resolved into a group is served by the public routes and the routes reserved for that group alone
+  // (`nativeRoutesForPool`); the group's overlays below narrow both to the endpoints they price. Every other request
+  // reads the public routes alone, which never carry a reserved route (`nativeRoutes`).
+  const nativeCandidates = poolEntry.kind === "public" ? nativeRoutes(snapshot, canonical, protocol, now, !parsed.whole) : nativeRoutesForPool(snapshot, poolEntry.poolId, canonical, protocol, now, !parsed.whole);
+  let records = nativeCandidates.filter((r) => {
+    if (!isPrivatePool && !tierAdmitted(run.routing.preference, r)) {
       otherLiveRouteExcluded = true;
       return false;
     }
@@ -237,6 +337,35 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     return true;
   });
   const clientPolicyExcludedAll = records.length === 0 && clientExcludedCount > 0 && !otherLiveRouteExcluded;
+  // A confidential-only fallback keeps the confidential (TEE) routes alone; with none left, the pool's own answer.
+  if (confidentialOnly) {
+    records = records.filter(verifiableRoute);
+    if (records.length === 0) return { kind: "response", response: refuse(run, poolUnavailable(), "routes") };
+  }
+  const activeRouteOverlays = poolEntry.kind !== "public" ? poolEntry.routeOverlays : null;
+  if (activeRouteOverlays !== null) {
+    const overlayByEndpoint = new Map(activeRouteOverlays.map((o) => [o.endpointId, o] as const));
+    records = records.flatMap((r) => {
+      const overlay = overlayByEndpoint.get(r.endpointId);
+      if (overlay === undefined) return [];
+      const overlaidQuote: SupplierQuote = {
+        offerId: r.quote.offerId,
+        version: r.quote.version,
+        input: overlay.inputMicrousdPerMillion,
+        output: overlay.outputMicrousdPerMillion,
+        cacheRead: overlay.cacheReadMicrousdPerMillion,
+        cacheWrite: overlay.cacheWriteMicrousdPerMillion,
+        cacheWrite1h: overlay.cacheWrite1hMicrousdPerMillion,
+        media: NO_MEDIA_TERMS,
+      };
+      return [{ ...r, quote: overlaidQuote }];
+    });
+    if (records.length === 0) {
+      const instead = publicInstead("pool_no_active_supply");
+      if (instead !== null) return instead;
+      return { kind: "response", response: refuse(run, poolUnavailable(), "routes") };
+    }
+  }
   if (records.length > 0) {
     run.routing.routeClass = routeClassOfRoutes(records);
     run.routing.peerSkippedAll = false;
@@ -252,6 +381,9 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // lists on its API there (`laneServed`), but in lane mode.
   const admitted = retainAdmitted(run.routing.preference, registeredOf(snapshot), records, refsOf, verifiableRoute, unverifiable(run.lane !== null, run.admitting.laneServed));
   if (!admitted.ok) {
+    if (isPrivatePool) {
+      return { kind: "response", response: refuse(run, poolUnavailable(), "routes") };
+    }
     // The request's own lists left this model no route: its routing record says what they left out (a lane's
     // `verifiable` request none of whose routes is verifiable is refused by no list, `verifiable_routes_unavailable`).
     const listed = run.routing.preference.verifiable ? records.filter(verifiableRoute) : records;
@@ -307,7 +439,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     // The stores that did not answer, by region: a miss asks every region, so one slow region turns every unknown
     // reference into a 503 everywhere (@gray/continuation `PinResult`).
     if (pin.unanswered.length > 0) {
-      console.warn(JSON.stringify({ level: "warn", event: "continuation_lookup_unanswered", request_id: run.requestId, stores: pin.unanswered.length, regions: [...new Set(pin.unanswered.map((a) => a.region))].sort() }));
+      emitStructuredLog({ level: "warn", event: "continuation_lookup_unanswered", request_id: run.requestId, stores: pin.unanswered.length, regions: [...new Set(pin.unanswered.map((a) => a.region))].sort() }, { stream: "warn" });
     }
     return { kind: "response", response: refuse(run, pin.error, "continuation") };
   }
@@ -317,7 +449,13 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     const kept = restrictToPinned(records, (r) => r.endpointId, pin.pinned);
     // The endpoint that holds the continuation serves no route of this model: a later model the customer
     // listed may have one there (the model that served the turn before, when that turn fell back to it).
-    if (!kept.ok) return kept.error.code === "continuation_endpoint_unavailable" ? unserved(run, kept.error, "continuation") : { kind: "response", response: refuse(run, kept.error, "continuation") };
+    // On a private-pool request, fail closed instead of falling back to any public model.
+    if (!kept.ok) {
+      if (isPrivatePool) {
+        return { kind: "response", response: refuse(run, poolUnavailable(), "continuation") };
+      }
+      return kept.error.code === "continuation_endpoint_unavailable" ? unserved(run, kept.error, "continuation") : { kind: "response", response: refuse(run, kept.error, "continuation") };
+    }
     records = kept.routes;
     if (records.length > 0) run.routing.routeClass = routeClassOfRoutes(records);
     run.admitting.pinned = true;
@@ -356,11 +494,15 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   const noRouteError = (rules?: Parameters<typeof unrouted>[5]) =>
     clientPolicyExcludedAll
       ? new ApiError(400, CLIENT_NOT_ACCEPTED)
-      : unrouted(snapshot, canonical, protocol, now, !parsed.whole, rules, run.routing.preference);
+      : unrouted(snapshot, canonical, protocol, now, !parsed.whole, rules, run.routing.preference, undefined, { scope: key.models, feeBps: cfg.platformFeeBps });
   // A model check is served on its route's own protocol only: no translation is considered, and a route that cannot
   // carry it natively leaves it the answer for no route, as if no operator had opted in to any translation.
   if (records.length === 0 && run.caller.modelCheck) return unserved(run, noRouteError(), "routes");
   if (records.length === 0) {
+    // A confidential-only fallback is never translated onto another API's routes, which are not confidential.
+    if (isPrivatePool || confidentialOnly) {
+      return { kind: "response", response: refuse(run, poolUnavailable(), "routes") };
+    }
     // Native routes always win, including their failures. A translation is considered only when none can carry
     // the request, and then only into the upstream protocols an operator opted in for this exact model and client
     // protocol, or, for a Responses request of a model some endpoint maps on Responses, those of the implied rule
@@ -497,7 +639,13 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   }
   const region = snapshot.workspaces[key.workspaceId]?.region ?? "any";
   records = records.filter((r) => regionMatches(region, r.serviceRegion));
-  if (records.length === 0) return unserved(run, new ApiError(503, "region_unavailable"), "region");
+  if (records.length === 0) {
+    if (confidentialOnly) return { kind: "response", response: refuse(run, poolUnavailable(), "region") };
+    if (!isPrivatePool) return unserved(run, new ApiError(503, "region_unavailable"), "region");
+    const instead = publicInstead("pool_no_active_supply");
+    if (instead !== null) return instead;
+    return { kind: "response", response: refuse(run, poolUnavailable(), "region") };
+  }
   run.routing.routeClass = routeClassOfRoutes(records);
   if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "routes") };
   // Continuation hold sizing (Z24):
@@ -532,5 +680,33 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       }
     }
   }
-  return admit(run, snapshot, key, parsed, body, canonical, candidates, { kind: "native", records }, billed, bodyRead);
+  // A clearing pool that allows fallback: a reservation its loss budget refuses serves the model as public traffic.
+  let fellBack = false;
+  const saturated =
+    poolEntry.kind === "uniform_tariff" && poolEntry.publicFallback !== undefined && !run.admitting.pinned
+      ? () => {
+          fellBack = true;
+          return publicInstead("pool_capacity_saturated") ?? Promise.resolve({ kind: "response" as const, response: refuse(run, poolUnavailable(), "reservation") });
+        }
+      : null;
+  const result = await admit(run, snapshot, key, parsed, body, canonical, candidates, { kind: "native", records }, billed, bodyRead, saturated);
+  // The public pass a fallback served is plain public traffic: its answer is its own, as `publicInstead`'s elsewhere.
+  if (isPrivatePool && !fellBack && result.kind === "next") {
+    return { kind: "response", response: result.response };
+  }
+  return result;
+}
+
+/** A model served again as public traffic because its pool let it (`serveModel`): what the record says, and on which routes. */
+export interface PoolFallbackPass {
+  readonly record: RoutingPoolFallback;
+  readonly routes: PrivatePoolFallbackRoutes;
+}
+
+/**
+ * The `relayChanges` a request resolved into a group is routed with: on the confidential lane, `exclude` whatever it
+ * asked (a group's lane relay serves the client's bytes as sent, relay standard Tier 0 only); elsewhere its own.
+ */
+export function poolRelayChanges(run: Pick<ServeModelRun, "lane">): "exclude" | undefined {
+  return run.lane !== null ? "exclude" : undefined;
 }

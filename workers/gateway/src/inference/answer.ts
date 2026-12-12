@@ -2,6 +2,7 @@
  * An answer's delivery (`InferenceRun`, inference.ts): a stream primed to its commit and relayed to the client, an
  * upstream's error answer, and what a failed or defective answer settles.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { bindContinuation } from "@gray/continuation";
 import { type Outcome as EndpointOutcome, answeredFailure } from "@gray/endpoint";
 import { ApiError, bareOutcome, classifyEvent, completeDisconnectCode } from "@gray/errors";
@@ -23,7 +24,8 @@ import { type LimitSource, type Primed as PrimedStream, type SettleOutcome, type
 import { type RequestOutcome, ToolCallNames } from "../sinks.ts";
 import { StreamIds, TOOL_ID_CODES } from "../tool-ids.ts";
 import { contentObserved, cutByDeadline, upstreamEnded } from "./attempt-pure.ts";
-import { capacityError, ownLimitError } from "./errors.ts";
+import { ownLimitError } from "./errors.ts";
+import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 import { PEER_END_WAIT_MS, endKept } from "./peer-end.ts";
 import { answerEndFailed, answerTokens, outputLimit, outputsImages } from "./settle-pure.ts";
 import { classifySettlementResult, deliveryStageOf, resolveRecordErrorCode, settlementDeliveryAction } from "./settlement-delivery.ts";
@@ -32,7 +34,7 @@ import { type SettleRun, settle as settleAnswer, settleRefused } from "./settle.
 import type { Answering, Attempt, Dispatch, PrimeResult, Sent, Uncommitted } from "./types.ts";
 import { binding, laneBindState, settledContinuationBounds } from "./zdr.ts";
 import { type StackPeerRun, stackCut } from "./stack-peer.ts";
-import { classifyContext, committedFailureEvidence, endAttempt, lateChecks, leftDetail, noteAgentRefusal } from "./attempt.ts";
+import { classifyContext, committedFailureEvidence, endAttempt, lateChecks, leftDetail, noteAgentRefusal, recordPastOutputLimit } from "./attempt.ts";
 import { answerLimitCut, endStream, errorFrameOf, failedBeforeBytes, heldLimitAlert, told, type StreamRun } from "./stream.ts";
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
 import { droppedNull, errorResponse, inspected, record } from "./record.ts";
@@ -100,8 +102,11 @@ export async function prime(run: AnswerRun, a: Answering, attempt: Attempt, resp
     case "left":
       return { kind: "left" };
     case "gray":
-      if (primed.limitSource === "request_output_limit") answerLimitCut(run, attempt.route, primed.code, primed.limitBytes, primed.received);
-      return { kind: "final", code: primed.code, error: primed.code === "gateway_capacity" ? capacityError() : ownLimitError(primed.code, primed.limitSource, primed.limitBytes) };
+      if (primed.limitSource === "request_output_limit") {
+        recordPastOutputLimit(run, attempt);
+        answerLimitCut(run, attempt.route, primed.code, primed.limitBytes, primed.received);
+      }
+      return { kind: "final", code: primed.code, error: primed.code === "gateway_capacity" ? gatewayMemoryCapacityError() : ownLimitError(primed.code, primed.limitSource, primed.limitBytes) };
     case "uncommitted":
       // It failed before its commit, so before its finish: its checks are its priming's inspector's, the only one
       // that read it (the relay's reads a committed stream again from its start).
@@ -303,7 +308,8 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           onLeftBeforeFinal: () => {
             run.answer.leftBeforeFinal = true;
           },
-          stalledEnd: errorFrameOf(run, stage, "client_read_timeout"),
+          stalledEnd: () => errorFrameOf(run, stage, "client_read_timeout"),
+          sequence: run.answer.relayedSequence,
           onHold: (bytes) => {
             if (bytes > run.answer.heldBytes) run.answer.heldBytes = bytes;
           },
@@ -471,7 +477,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
             request_id: run.requestId,
             error: err instanceof Error ? err.message : String(err),
           };
-          console.error(JSON.stringify(run.lane === null ? line : laneSafeLog(line)));
+          emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "error" });
         } finally {
           // T6: upgrade attempt code to `client_left_partial` ONLY when actually charged (`billing === "charged"`).
           if (run.settlement.billing === "charged") {
@@ -535,6 +541,9 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
   const outcome: EndpointOutcome = answered ? { kind: "success" } : supplier === null ? { kind: "not_counted", reason: "gray_error" } : { kind: "supplier_failure", reason: supplier };
   if (end.cutByDeadline === true) cutByDeadline(attempt);
   if (outcome.kind === "supplier_failure") committedFailureEvidence(run, attempt, recordCode);
+  // Record past-output-limit traffic evidence before endAttempt so confidential-lane route attempts carry
+  // providerFailure: true (matching buffered bodyPastOutputLimit) while keeping the circuit outcome unchanged.
+  if (end.limitSource === "request_output_limit") recordPastOutputLimit(run, attempt);
   endAttempt(run, attempt, outcome, end.upstreamMayStillWork, recordCode, answered ? { answered: true } : { failure: countedFailure(null, recordCode) });
   const detail: Record<string, string | number | boolean | null> = { code: recordCode, why: end.why.slice(0, 200), endpoint: route.record.endpointId, provider: route.record.operator, attempt: attempt.index, bytes_received: end.received };
   if (end.limitSource !== undefined) detail.limit_source = end.limitSource;
@@ -543,7 +552,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
     // (a supplier behind Cloudflare is cut after 125 s without a byte) reads as a long silence, a
     // transfer that broke as a short one (staging 2026-10-18).
     detail.silence_ms = end.silenceMs;
-    console.warn(JSON.stringify(run.lane === null ? { level: "warn", event: "upstream_stream_cut", request_id: run.requestId, code: recordCode, why: end.why.slice(0, 200), silence_ms: end.silenceMs, bytes_received: end.received, endpoint: route.record.endpointId } : laneSafeLog({ level: "warn", event: "upstream_stream_cut", request_id: run.requestId, code: recordCode, silence_ms: end.silenceMs, bytes_received: end.received, endpoint: route.record.endpointId })));
+    emitStructuredLog(run.lane === null ? { level: "warn", event: "upstream_stream_cut", request_id: run.requestId, code: recordCode, why: end.why.slice(0, 200), silence_ms: end.silenceMs, bytes_received: end.received, endpoint: route.record.endpointId } : laneSafeLog({ level: "warn", event: "upstream_stream_cut", request_id: run.requestId, code: recordCode, silence_ms: end.silenceMs, bytes_received: end.received, endpoint: route.record.endpointId }), { stream: "warn" });
   }
   if (delivery.holdAction === "release") releaseHold(run, { reason: end.reason, detail });
   if (end.limitSource === "gateway_memory") heldLimitAlert(run, route);
