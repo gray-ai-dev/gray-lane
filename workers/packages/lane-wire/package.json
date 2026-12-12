@@ -5,6 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./stack-deployments": "./src/stack-deployments.ts",
+    "./stack-supply": "./src/stack-supply.ts",
     "./stack-health": "./src/stack-health.ts"
   },
   "scripts": {

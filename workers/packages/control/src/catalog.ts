@@ -16,7 +16,11 @@ export const UNAVAILABLE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 export const PRESENCE_HEARTBEAT_MS = 60_000;
 
 /** The public catalog's reason for a model with no route (catalog.rs `Reason`), in its declaration order. */
-export const CATALOG_REASONS = ["verification_expired", "verification_failed", "no_approved_price", "price_expired", "provider_paused", "provider_suspended", "provider_withdrawn", "recovering"] as const;
+/**
+ * Why a model listed lately has no route now, in the server's order. `declining`: its route's relay declined every request
+ * for it (@gray/snapshot declining.ts); the listing alone drops such a route, routing still tries it.
+ */
+export const CATALOG_REASONS = ["verification_expired", "verification_failed", "no_approved_price", "price_expired", "provider_paused", "provider_suspended", "provider_withdrawn", "recovering", "declining"] as const;
 export type CatalogReason = (typeof CATALOG_REASONS)[number];
 
 /** The prices of an approved quote the catalog reads (`OfferTerms`, micro-USD per million). */

@@ -1,3 +1,4 @@
+import type { AdmittedRoute } from "./route-admission.ts";
 import type { FreeDisconnectClass, HoldToken } from "@gray/account";
 import type { AccountBlockGates, FiledRest, Pattern } from "@gray/endpoint";
 import type { Origins, AccountBlock, Stop } from "@gray/errors";
@@ -22,7 +23,7 @@ import type { PreferenceFacts } from "./preference.ts";
 import { statedOf, type PreferenceLevelFacts, type RoutingFacts, type StatedRouting } from "./request-routing.ts";
 import { RestFilings } from "./rests.ts";
 import { type AnswerShare, Retained } from "./retained.ts";
-import type { UtilityAsk } from "./routes.ts";
+import type { Route, UtilityAsk } from "./routes.ts";
 import { clientFields, type AdmissionStage, type AttemptRecord, type BillingOutcome, type CandidateRecord, type FreeReason, type RequestOutcome, type RetryEvent } from "./sinks.ts";
 import type { GatewaySnapshot, KeyRecord } from "./snapshot.ts";
 import { AttemptEvidence, RequestEvidence } from "./traffic-evidence.ts";
@@ -214,7 +215,7 @@ export class ModelApiRun implements ApiRunCore {
   /** The routes entering the formula's constraints (`routing_eligible_routes`). */
   eligibleRoutes = 0;
   /** The endpoints of the routes the formula kept (`rankUtility`): the only ones any attempt may go to. */
-  kept: ReadonlySet<string> = new Set();
+  kept: readonly AdmittedRoute<Route>[] = [];
   /** The request's client and tool shape for account blocks (a model API request declares no tools). */
   readonly pattern: Pattern;
   /** The age of the ranking base its ranking read, null unmeasured, and its routes' shards' refusals (inference.ts). */

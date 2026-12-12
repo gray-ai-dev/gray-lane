@@ -1,8 +1,8 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS, entryTranslations, entryTranslationTargets, type EntryOffer } from "@gray/snapshot";
+import { entryTranslations, entryTranslationTargets, type EntryOffer } from "@gray/snapshot";
 import type { Protocol } from "@gray/protocol";
 import { PolicyError, TranslationPolicy } from "@gray/translation";
-import type { GatewaySnapshot } from "./snapshot.ts";
+import { type GatewaySnapshot, namesOnly } from "./snapshot.ts";
 
 /**
  * The cross-protocol hook (the server's `select_translation` and `StreamStage`,
@@ -68,7 +68,7 @@ let entry: { readonly snapshot: GatewaySnapshot; readonly rules: TranslationRule
 export function entryRules(snapshot: GatewaySnapshot): TranslationRules {
   if (entry !== null && entry.snapshot === snapshot) return entry.rules;
   const rules = entryRulesOver(
-    snapshot.routes.filter((r) => r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS).map((r) => ({ model: r.model, protocol: r.protocol, endpoint: r.auth !== "lane_relay" })),
+    snapshot.routes.filter((r) => !namesOnly(r)).map((r) => ({ model: r.model, protocol: r.protocol, endpoint: r.auth !== "lane_relay" })),
     snapshot.entryTranslation === "off",
   );
   entry = { snapshot, rules };
@@ -88,7 +88,7 @@ export function entryRules(snapshot: GatewaySnapshot): TranslationRules {
 export function entryRulesWithout(snapshot: GatewaySnapshot, model: string, client: Protocol): TranslationRules {
   const rules = entryRules(snapshot);
   if (snapshot.entryTranslation === "off") return rules;
-  const endpoint = (api: Protocol) => snapshot.routes.some((r) => r.model === model && r.protocol === api && r.auth !== "lane_relay" && r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS);
+  const endpoint = (api: Protocol) => snapshot.routes.some((r) => r.model === model && r.protocol === api && r.auth !== "lane_relay" && !namesOnly(r));
   const targets = entryTranslationTargets(client, () => false, endpoint);
   if (targets.length === 0) return rules;
   return { upstreams: (m, c) => (m === model && c === client ? targets : rules.upstreams(m, c)) };

@@ -666,8 +666,7 @@ export function passesConstraints(route: UtilityRoute, ask: UtilityAsk, routes: 
  * every route and names the ones it excludes. When none passes, every route is sized for and the formula's ranking refuses
  * the model, recording what it ranked by (finding 33; the server's `screen_constraints`).
  */
-export function screenConstraints(snapshot: GatewaySnapshot, routes: readonly Route[], ask: UtilityAsk, nowMs: number, stream: boolean, regionOf?: RankRegionOf, feedAt = nowMs): { readonly passing: Route[]; readonly excluded: Route[] } {
-  const u = utilityRoutesOf(snapshot, routes, nowMs, stream, regionOf, feedAt);
+export function screenConstraints(routes: readonly Route[], ask: UtilityAsk, u: UtilityRoutes, stream: boolean, regionOf?: RankRegionOf): { readonly passing: Route[]; readonly excluded: Route[] } {
   const passing: Route[] = [];
   const excluded: Route[] = [];
   for (const r of routes) {
@@ -802,8 +801,10 @@ export async function rankUtility(
   // A resting route is kept only if it passes the constraints and the price cap, as every other kept route (review
   // combined-r1 blocker 1): one that fails them is no candidate once its rest ends, and its rest dates no refusal.
   const keys = [...(utility?.order ?? []), ...(closed.length > 0 ? u.routes.filter((r) => r.open && rests(r.key, nowMs) === undefined && passesConstraints(r, ask, u)).map((r) => r.key) : []), ...u.routes.filter((r) => rests(r.key, nowMs) !== undefined && passesConstraints(r, ask, u)).map((r) => r.key)];
-  const kept = new Set(keys);
-  const ranked = await rankDetailed(snapshot, keys.map((key) => byKey.get(key)!), requestKey, nowMs, rests, stream, probe, regionOf, feedAt);
+  // The formula's population includes price / preference explanations. Only the caller's
+  // candidates may enter rankDetailed, which can already claim a recovery probe.
+  const kept = new Set(keys.filter((key) => byKey.has(key)));
+  const ranked = await rankDetailed(snapshot, Array.from(kept, (key) => byKey.get(key)!), requestKey, nowMs, rests, stream, probe, regionOf, feedAt);
   return { ok: true, ...ranked, utility, routes: u, kept: routes.filter((r) => kept.has(rankKeyOf(r.record, stream, regionOf?.(r.record)))) };
 }
 

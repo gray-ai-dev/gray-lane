@@ -49,7 +49,14 @@ export * from "./stack.ts";
 export * from "./stack-client-headers.ts";
 export * from "./stack-high-risk-betas.ts";
 export * from "./stack-health.ts";
-export * from "./stack-account-state.ts";
+// Database and per-model input constructors have a restricted entry in ./stack-supply.
+export {
+  accountStateFor, accountStateOf, credentialEndingMs, credentialStateOf, renewalInFlight, renewalOverdue,
+  renewedInVm, renewedInVmNow, renewedInVmVersion,
+  CREDENTIAL_EXPIRING_LEAD_MS, EXPIRING_WITHIN_MS, FAILING_MIN_ATTEMPTS, FAILING_WINDOW_MS, FAILURE_CLASSES,
+  NO_ATTEMPTS, PROXY_FAILING_MIN, PROXY_FAILING_WINDOW_MS, RENEWAL_OVERDUE_SHARE, RENEWED_IN_VM_GRACE_MS,
+  type AccountState, type AttemptCounts, type CredentialState, type StateInput,
+} from "./stack-account-state.ts";
 export * from "./stack-rules.ts";
 export * from "./stack-report.ts";
 export * from "./stack-tests.ts";

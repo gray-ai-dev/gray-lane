@@ -2,6 +2,7 @@
  * The model API dispatch (`ModelApiRun`, apis.ts; apis/mod.rs `dispatch`): the attempts in the plan's order, retries and
  * route switching by the generation APIs' rules, until an answer commits or the dispatch stops.
  */
+import { consumePermit, type AdmittedRoute } from "../route-admission.ts";
 import type { BlockLease, PermitToken } from "@gray/endpoint";
 import { attemptsAllowed, ERROR_BODY_WAIT_MS, bareOutcome, classify, clientRetrying, headerReader, upstreamUnavailable, type Next } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
@@ -36,15 +37,13 @@ import { otherOperator, sameOperator } from "./operators.ts";
  * scope (`apiScope`). A failure has released the hold and recorded the request when it returns the error
  * response.
  */
-export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: ApiRequest, candidates: readonly MediaCandidate[], plan: readonly MediaCandidate[], held: { permit: Promise<HeadPermit> | null }, bound: RateBound, deadline: number): Promise<{ readonly attempt: Attempt; readonly response: Response } | Response> {
+export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: ApiRequest, candidates: readonly MediaCandidate[], plan: readonly AdmittedRoute<Route>[], held: { permit: Promise<HeadPermit> | null }, bound: RateBound, deadline: number): Promise<{ readonly attempt: Attempt; readonly response: Response } | Response> {
   const { clock } = run.deps;
-  const routes = new Map<string, Route>(candidates.map((c) => [c.record.endpointId, { record: c.record, rate: c.priced.rate }]));
-  const byId = new Map(candidates.map((c) => [c.record.endpointId, c]));
-  const routeOf = (c: MediaCandidate): Route => routes.get(c.record.endpointId)!;
+  const byRecord = new Map(candidates.map((c) => [c.record, c]));
   const d = new Dispatcher({
-    routes: plan.map(routeOf),
+    routes: plan,
     // Only the routes the formula kept (review r17-gateway-5 blocker 26; inference.ts, the server's `Plan::eligible`).
-    eligible: candidates.filter((c) => run.kept.has(c.record.endpointId)).map(routeOf),
+    eligible: run.kept,
     retry: retryConfig(run.deps.cfg),
     // The customer's layered preference: whether another operator may serve after a failure, and the order a
     // failover follows, as admission ordered the plan.
@@ -62,7 +61,7 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
   });
   run.dispatcher = d;
   run.attemptsAllowedCount = attemptsAllowed({ operators: new Set(candidates.map((c) => c.record.operator)).size, pinned: false, otherOperators: d.plan.otherOperators, clientRetrying: d.plan.clientRetrying }, d.plan.retry);
-  const head = plan[0] === undefined ? undefined : routeOf(plan[0]);
+  const head = plan[0];
   for (;;) {
     // No route is asked for another attempt after its client left (no one would read it, and its
     // customer would pay). A request whose last failure allows no further attempt ends with that failure.
@@ -132,6 +131,12 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
       passRoute(run, d, route, "route_inactive");
       continue;
     }
+    if (!consumePermit(run, run.snapshot, route, permit, clock())) {
+      if (retest !== null) run.gates.drop(retest);
+      run.ctx.waitUntil(releasePermit(endpoints(run), run.deps.region, permit, { kind: "not_counted", reason: "not_dispatched" }, false));
+      passRoute(run, d, route, "route_inactive");
+      continue;
+    }
     const entry: Attempt["entry"] = { credential, fetch: fetchFor(route.record) };
     const failure = d.last?.outcome.class;
     if (failure !== undefined && next !== "none") run.retryEvents.push({ kind: "retry", next, cls: failure });
@@ -151,7 +156,7 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
     const evidence = new AttemptEvidence({ endpointId: r.endpointId, credentialGeneration: r.credentialGeneration, configFingerprint: r.configFingerprint, model: r.model, protocol: r.protocol }, false, null);
     // Its route's estimate as the ranking that last ranked it read it (inference.ts `acquire`, r29).
     const estimate = estimateOf(run.estimates, route.record, run.stream, run.rankRegionOf);
-    const attempt: Attempt = { candidate: byId.get(route.record.endpointId)!, route, index, permit, startedAt: clock(), controller: new AbortController(), status: null, ended: false, next, committed: false, retest, evidence, ranked, entry, ...(estimate === undefined ? {} : { estimate }) };
+    const attempt: Attempt = { candidate: byRecord.get(route.record)!, route, index, permit, startedAt: clock(), controller: new AbortController(), status: null, ended: false, next, committed: false, retest, evidence, ranked, entry, ...(estimate === undefined ? {} : { estimate }) };
     run.current = attempt;
     // The receipt id and forwarded draft this attempt may replace, kept so a failure of egress before it connected the
     // provider puts them back as they were (inference.ts, D72).

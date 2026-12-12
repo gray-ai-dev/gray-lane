@@ -1,3 +1,5 @@
+import { admitted, bindPermit, stillLive, type AdmittedRoute, type AdmissionSnapshot } from "./route-admission.ts";
+import type { EndpointLocator, EndpointShardRpc } from "./endpoint-rpc.ts";
 import {
   rootName,
   shardIndex,
@@ -5,25 +7,21 @@ import {
   type AccountBlockNote,
   shardRegion,
   type AcquireInput,
-  type AcquireResult,
   type FiledRest,
-  type NoteInput,
   type Outcome,
   type OutcomeMeasure,
   type PermitToken,
   type RefusalClass,
   type RefusalReason,
-  type ReleaseInput,
-  type ReleaseResult,
   type RetryRefusal,
   type RetryReleaseInput,
-  type RetryReserveInput,
-  type RetryReserveResult,
 } from "@gray/endpoint";
 import { durableObjectOverloaded, durableObjectReset, retryOnceIfRetryable, type LocationHint } from "@gray/config/gateway";
 import { LRUCache } from "lru-cache";
 import type { StreamTimers } from "./client.ts";
 import { gatewayNow, heldTimers } from "./clock.ts";
+
+export type { EndpointLocator, EndpointShardRpc };
 
 interface NamedObjectNamespace {
   idFromName(name: string): DurableObjectId;
@@ -40,19 +38,6 @@ interface NamedObjectNamespace {
  * first attempt makes no call beyond its acquire and its release, which credits the budget when it
  * served.
  */
-
-export interface EndpointShardRpc {
-  acquire(input: AcquireInput): Promise<AcquireResult>;
-  release(input: ReleaseInput): Promise<ReleaseResult>;
-  reserveRetry(input: RetryReserveInput): Promise<RetryReserveResult>;
-  releaseRetry(input: RetryReleaseInput): Promise<void>;
-  note(input: NoteInput): Promise<void>;
-  probeAnswered(permit: PermitToken): Promise<void>;
-  probeSent(permit: PermitToken): Promise<void>;
-}
-
-/** A stub for the shard named `name`, created in `region` so it lives there (C51). Fresh per call: a stub breaks when its object restarts. */
-export type EndpointLocator = (name: string, region: LocationHint) => EndpointShardRpc;
 
 export function endpointShards(env: { readonly ENDPOINT_SHARD: NamedObjectNamespace }): EndpointLocator {
   return (name, region) => env.ENDPOINT_SHARD.get(env.ENDPOINT_SHARD.idFromName(name), { locationHint: region }) as unknown as EndpointShardRpc;
@@ -231,7 +216,10 @@ export async function settledWithin(work: Promise<unknown>, waitMs: number, time
 export async function acquirePermit(o: {
   readonly locate: EndpointLocator;
   readonly counts: EndpointCounts;
-  readonly endpointId: string;
+  readonly owner: object;
+  readonly snapshot: AdmissionSnapshot | null;
+  readonly route: AdmittedRoute;
+  readonly clock: () => number;
   readonly region: LocationHint;
   readonly requestKey: string;
   readonly attempt: number;
@@ -253,11 +241,15 @@ export async function acquirePermit(o: {
   /** Whether the request streams (`false` -> `"buffered"`, `true` or omitted -> `"stream"`). */
   readonly stream?: boolean;
 }): Promise<Acquired> {
-  const shard = o.shard ?? (await shardFor(o.counts, o.endpointId, o.region, o.requestKey, o.attempt));
+  const endpointId = o.route.record.capacityKey;
+  const shard = o.shard ?? (await shardFor(o.counts, endpointId, o.region, o.requestKey, o.attempt));
+  if (!admitted(o.owner, o.snapshot, o.route) || !stillLive(o.route, o.clock())) {
+    return { ok: false, reason: "withdrawn", retryAfterMs: null, borrowing: false, shardChoice: shard };
+  }
   // A second object may be in another region (`otherShard`): its identity is its own region's.
   const region = shard.region ?? o.region;
   const input: AcquireInput = {
-    endpointId: o.endpointId,
+    endpointId,
     region,
     index: shard.index,
     requestKey: o.requestKey,
@@ -293,8 +285,9 @@ export async function acquirePermit(o: {
   // A reset shard restarts at once with its storage: the repeat goes back to it, once. Any other failure (an overloaded
   // object too): another shard.
   if ("failed" in result) return { ok: false, reason: "unanswered", retryAfterMs: null, borrowing: true, ...(durableObjectReset(result.failed) ? {} : { elsewhere: true as const }), shardChoice: shard };
-  o.counts.learn(o.endpointId, region, result.shardsPerRegion);
+  o.counts.learn(endpointId, region, result.shardsPerRegion);
   const held = result.heldRests === undefined ? {} : { heldRests: result.heldRests };
+  if (result.ok) bindPermit(o.route, result.permit);
   if (result.ok) return { ok: true, permit: result.permit, shard: shard.name, ...(result.rests === undefined ? {} : { rests: result.rests }), ...held };
   return { ok: false, reason: result.reason, retryAfterMs: result.retryAfterMs, ...(result.awaitedMs === undefined ? {} : { awaitedMs: result.awaitedMs }), borrowing: result.reason === "busy" && result.leasePending, shardChoice: shard, ...held };
 }

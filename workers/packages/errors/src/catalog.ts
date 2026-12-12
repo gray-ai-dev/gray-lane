@@ -138,7 +138,7 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["model_at_lane"], "This model is served at Gray's confidential VM address, not at this one. Send the request to that address; the console shows it.", "docs"],
   [["wrong_api_for_model"], "This model is not served through this API.", "models"],
   [["no_available_provider"], "No verified provider can serve this model right now. Retry later, or choose another model.", "models"],
-  [["private_pool_unavailable"], "No provider in this workspace's private pool can serve this model right now. Retry later, or contact Gray operations.", null],
+  [["private_pool_unavailable"], "The pool cannot serve this request right now. Retry after the time in Retry-After. If your pool request allows it, turn on fallback to public providers in its settings under Private pools; otherwise contact Gray operations.", null],
   [["unsupported_capability"], "No verified provider of this model supports a feature this request uses.", "models"],
   [["unsupported_service_tier"], "No verified provider of this model currently supports the requested service tier (`fast` or `priority`). Send the request again without that service tier to use standard routing, or choose another model.", "models"],
   [["unsupported_hosted_tool"], "No verified provider of this model prices a hosted tool this request uses. Remove the hosted tool or choose another model.", "models"],

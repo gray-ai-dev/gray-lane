@@ -43,6 +43,18 @@ export function modelHeader(run: StreamRun, headers: Headers): void {
   if (run.admitting.listedModels.length > 0 && run.facts.model !== null) headers.set("x-gray-model", run.facts.model);
 }
 
+/** The response header naming the private pool that served a request. */
+export const PRIVATE_POOL_HEADER = "x-gray-private-pool";
+
+/**
+ * A request a private pool of its workspace served is told which pool (`x-gray-private-pool`, the pool id the console's
+ * Activity shows and filters by), in place of the provider pseudonym it does not get. A public request, including one a
+ * pool handed to the public routes (`fallback_to_public`), gets none.
+ */
+export function poolHeader(run: StreamRun, headers: Headers): void {
+  if (run.facts.privatePoolId !== null) headers.set(PRIVATE_POOL_HEADER, run.facts.privatePoolId);
+}
+
 /**
  * The relay of a stream whose headers wait for its first bytes failed before any (`openStream`): the
  * client gets the refusal held for the attempt, as JSON with its status, and the record says so. False

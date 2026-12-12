@@ -15,6 +15,7 @@ import { EGRESS_HEADER, type EgressOwnAnswer, LANE_CODES, bodyHashOf, egressHead
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
+import { consumePermit } from "../route-admission.ts";
 import type { Route } from "../routes.ts";
 import type { Selection } from "../sinks.ts";
 import { type BodyEdits, UPSTREAM_BODY_CHUNK_BYTES, type UpstreamBody, heldBody, releasedAtEnd, sendable, storedBody, upstreamHeaders } from "../upstream.ts";
@@ -37,9 +38,16 @@ export interface SendRun extends BodyLimitsRun {}
  * Opens the attempt on what it acquired, sends it, and closes it if it failed: `continue` for the next
  * attempt, or the answer, or why the request stops.
  */
-export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prepared: Prepared, route: Route, acquired: Acquired, next: Next, selection: Selection, backoffMs: number | null, answerDeadline: number, retest: BlockLease | null): Promise<Answered | Stopped | { readonly kind: "continue" }> {
+export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prepared: Prepared, acquired: Acquired, next: Next, selection: Selection, backoffMs: number | null, answerDeadline: number, retest: BlockLease | null): Promise<Answered | Stopped | { readonly kind: "continue" }> {
   const { clock } = run.deps;
-  const { permit, group, ranked, estimate } = acquired;
+  const { route, permit, group, ranked, estimate } = acquired;
+  if (!consumePermit(run, run.routing.snapshot, route, permit, clock())) {
+    if (retest !== null) gates(run).drop(retest);
+    run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+    passRoute(run, d, route, "route_inactive");
+    if (selection === "same_route") d.stallRepeat(route, stopOfSkip("route_inactive"));
+    return { kind: "continue" };
+  }
   // Compute zero-retention continuation expansion up front so stable affinity IDs are ready
   // before scheduler picks (`laneAttempt`) and peer/stack dispatch.
   let directZdrExpansion: ExpandZeroRetentionResult | null = null;

@@ -543,6 +543,34 @@ export function checkedStackReport(report: unknown): StackReport {
   return stackReportOf(stackReportDtoOf(report as StackReport));
 }
 
+// The storage projection can outlive the entry that wrote it. Ignore additional stored metadata and accept
+// records predating optional diagnostics. The signed wire decoder above remains strict.
+const storedAccountSchema = accountSchema.strip();
+
+export function storedReportAccount(value: unknown): StackReportAccount | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  try {
+    const account = { proxy_id: null, in_flight_peak: null, reason: null, ...value };
+    const parsed = storedAccountSchema.safeParse(integersOfJson(account, ""));
+    return parsed.success ? numbersOfJson(parsed.data, "") as StackReportAccount : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The stored account as the publication decision reads it (stack-supply.ts `covered` and `standing`): any object with
+ * the members the coverage states read (`cooling`, `windows`, `served`), whatever else it holds or lacks and whichever
+ * account_id it names, as gray-jobs and the console's coverage read it before `storedReportAccount`. A row that
+ * projection rejects must not take a reported relay's route away. Answering, observations and the panel read
+ * `storedReportAccount`.
+ */
+export function coverageReportAccount(value: unknown): StackReportAccount | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { cooling, windows, served } = value as Record<string, unknown>;
+  return Array.isArray(cooling) && Array.isArray(windows) && typeof served === "string" ? (value as StackReportAccount) : null;
+}
+
 /** A minute of `ms`, floored: how the entry writes a start time (S33 rule 3). */
 export function floorMinute(ms: number): number {
   return ms - (ms % 60_000);

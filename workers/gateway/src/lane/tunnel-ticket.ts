@@ -52,6 +52,12 @@ export interface TunnelTicketVerifierOptions {
   readonly audiences?: readonly string[];
   readonly clock: () => number;
   readonly maxNoncesPerRelay?: number;
+  /**
+   * Whether a verified ticket's nonce is recorded and checked for replay (default true). False only for a verifier
+   * whose verdict is never used (peer-link.ts `#costTickets`): it then holds no nonce at all, so no ticket, however
+   * many or for whatever relay name, grows its memory.
+   */
+  readonly recordNonces?: boolean;
 }
 
 /**
@@ -66,6 +72,7 @@ export class TunnelTicketVerifier {
   readonly #audiences: ReadonlySet<string>;
   readonly #clock: () => number;
   readonly #maxNoncesPerRelay: number;
+  readonly #recordNonces: boolean;
   /** `relay -> (nonce -> expMs)` for verified tickets whose expiry has not yet passed. */
   readonly #seenByRelay = new Map<string, Map<string, number>>();
 
@@ -83,6 +90,12 @@ export class TunnelTicketVerifier {
     this.#audiences = aud;
     this.#clock = options.clock;
     this.#maxNoncesPerRelay = options.maxNoncesPerRelay ?? TUNNEL_TICKET_LIMITS.maxNoncesPerRelay;
+    this.#recordNonces = options.recordNonces ?? true;
+  }
+
+  /** Whether verified nonces are recorded (`TunnelTicketVerifierOptions.recordNonces`). */
+  get recordsNonces(): boolean {
+    return this.#recordNonces;
   }
 
   /** Total unexpired nonces held across all relays (for tests and diagnostics). */
@@ -117,6 +130,7 @@ export class TunnelTicketVerifier {
     // Verify the Ed25519 signature BEFORE consulting or mutating the replay cache.
     const verified = await ed25519Verify(this.#publicKey, tunnelTicketMessage(claims), signature);
     if (!verified) return { ok: false, status: 403, code: "peer_tunnel_ticket_invalid" };
+    if (!this.#recordNonces) return { ok: true, claims };
     this.#pruneRelay(expectedRelay, nowMs);
     let seen = this.#seenByRelay.get(expectedRelay);
     if (seen !== undefined && seen.has(claims.nonce)) {

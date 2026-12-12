@@ -2,6 +2,7 @@
  * A model API request's admission (`ModelApiRun`, apis.ts): the request key, the price bound and the hold on the
  * account shards, the head route's permit, then the dispatch and the answer.
  */
+import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
 import { releaseWithRetry, shardName } from "@gray/account";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
@@ -58,22 +59,33 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   run.admission = "pricing";
   // The hold is sized over the routes the request's constraints and price cap pass, and the formula still ranks the
   // others and names them, as on the generation APIs (inference.ts; review r17-gateway-5 finding 31).
-  const screened = screenConstraints(
-    snapshot,
-    candidates.map((c) => ({ record: c.record, rate: c.priced.rate })),
-    {
-      params: run.routingParams,
-      policy: snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY,
-      seed: requestKey,
-      sessionHit: false,
-      reference: snapshot.routing?.referencePrices.get(api.model) ?? null,
-      contextTokens: snapshot.models[api.model]?.window ?? null,
-      generative: false,
-    },
-    clock(),
-    api.stream,
-    run.rankRegionOf,
-  );
+  const routes: Route[] = candidates.map((c) => ({ record: c.record, rate: c.priced.rate }));
+  // Ranking passes over a route resting after a failure as its endpoint shard holds the rest, by the rank key of
+  // the request's mode (apis/mod.rs admits through the shared `admit`, which ranks by `rank_key` with the ranker
+  // that keeps the rests; inference.ts reads them the same way, rests.ts `shardRestView`).
+  run.stream = api.stream;
+  const rests = await shardRestView(run.deps.shardRests, routes, run.stream, clock(), cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
+  const rankedAt = clock();
+  // The formula orders them by price alone (docs/utility-routing.md "Score": α and β taken as 0 for these APIs, of the
+  // constraints only `min_availability` and `max_price_multiple` apply), drawn by the request key: no session.
+  const policy = snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY;
+  const utilityRoutes = utilityRoutesOf(snapshot, routes, rankedAt, run.stream, run.rankRegionOf);
+  const strict: UtilityAsk = {
+    params: run.routingParams,
+    policy,
+    seed: requestKey,
+    sessionHit: false,
+    reference: snapshot.routing?.referencePrices.get(api.model) ?? null,
+    contextTokens: snapshot.models[api.model]?.window ?? null,
+    generative: false,
+  };
+  // The preset's own floor alone leaves the model no route (`relaxedAsk`; a floor the request states never relaxes): these
+  // APIs serve one model and translate none, so the request would be refused, and the floor relaxes at once
+  // (docs/utility-routing.md "Constraints and the price cap").
+  const relaxed = run.routingStated.minAvailability ? null : relaxedAsk(strict, utilityRoutes, rests, rankedAt);
+  // Size the hold under the same floor and rest view as dispatch. A resting route
+  // above the preset floor must not push the only live fallback outside the hold.
+  const screened = screenConstraints(routes, relaxed ?? strict, utilityRoutes, run.stream, run.rankRegionOf);
   const sized = new Set(screened.passing.map((r) => r.record.endpointId));
   // The model APIs' bodies are not classified by what they can be billed at: every input-side rate counts (`UNDECODED`).
   let bound: RateBound = rateBound(UNDECODED);
@@ -112,44 +124,20 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   // tool-call ids, so there is no session target and no issuer: a vendor's block on a supplier's upstream account
   // steers the request away from that supplier unless the customer named an order, and the order goes first.
   run.admission = "ranking";
-  const routes: Route[] = candidates.map((c) => ({ record: c.record, rate: c.priced.rate }));
   const preference = planPreference<Route>(run.preference);
-  const steered = steering(routes, preference, blockGates(run, api.model), () => null, null, null);
-  // Ranking passes over a route resting after a failure as its endpoint shard holds the rest, by the rank key of
-  // the request's mode (apis/mod.rs admits through the shared `admit`, which ranks by `rank_key` with the ranker
-  // that keeps the rests; inference.ts reads them the same way, rests.ts `shardRestView`).
-  run.stream = api.stream;
-  const rests = await shardRestView(run.deps.shardRests, routes, run.stream, clock(), cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
-  const rankedAt = clock();
-  // The formula orders them by price alone (docs/utility-routing.md "Score": α and β taken as 0 for these APIs, of the
-  // constraints only `min_availability` and `max_price_multiple` apply), drawn by the request key: no session.
-  const policy = snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY;
-  const utilityRoutes = utilityRoutesOf(snapshot, routes, rankedAt, run.stream, run.rankRegionOf);
+  const steered = steering(screened.passing, preference, blockGates(run, api.model), () => null, null, null);
   // What this ranking reads of each route's estimate, which a buffered text attempt it chooses records (inference.ts, r29).
   noteEstimates(run.estimates, routes, utilityRoutes, run.stream, run.rankRegionOf);
-  const strict: UtilityAsk = {
-    params: run.routingParams,
-    policy,
-    seed: requestKey,
-    sessionHit: false,
-    reference: snapshot.routing?.referencePrices.get(api.model) ?? null,
-    contextTokens: snapshot.models[api.model]?.window ?? null,
-    generative: false,
-  };
-  // The preset's own floor alone leaves the model no route (`relaxedAsk`; a floor the request states never relaxes): these
-  // APIs serve one model and translate none, so the request would be refused, and the floor relaxes at once
-  // (docs/utility-routing.md "Constraints and the price cap").
-  const relaxed = run.routingStated.minAvailability ? null : relaxedAsk(strict, utilityRoutes, rests, rankedAt);
   run.utilityAsk = relaxed ?? strict;
   run.floorRelaxed = relaxed === null ? null : { floor: relaxed.params.minAvailability!, limit: strict.params.minAvailability! };
   if (run.floorRelaxed !== null) {
     const line = { level: "alert", event: "routing_floor_relaxed", request_id: run.requestId, model: api.model, preset: run.routingParams.preset, floor: run.floorRelaxed.floor, limit: run.floorRelaxed.limit };
     emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "error" });
   }
-  let ranking = await rankUtility(snapshot, routes, utilityRoutes, run.utilityAsk, requestKey, rankedAt, rests, run.stream, true, run.rankRegionOf);
+  let ranking = await rankUtility(snapshot, screened.passing, utilityRoutes, run.utilityAsk, requestKey, rankedAt, rests, run.stream, true, run.rankRegionOf);
   // The preset's own floor and another constraint both leave no route: the refusal names the other one (`floorHidesRefusal`).
   if (floorHidesRefusal(ranking, relaxed, run.routingStated.minAvailability)) {
-    const again = await rankUtility(snapshot, routes, utilityRoutes, unflooredAsk(run.utilityAsk), requestKey, rankedAt, rests, run.stream, true, run.rankRegionOf);
+    const again = await rankUtility(snapshot, screened.passing, utilityRoutes, unflooredAsk(run.utilityAsk), requestKey, rankedAt, rests, run.stream, true, run.rankRegionOf);
     if (!again.ok) ranking = again;
   }
   const endpointOf = (rankKey: string) => utilityRoutes.routes.find((r) => r.key === rankKey)?.endpointId ?? rankKey;
@@ -173,7 +161,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     run.routingFacts = routingFactsOf(run, snapshot, api.model, routes, utilityRoutes, { refused: formulaRefusal(ranking.utility) });
     return refuse(run, utilityRefusal(ranking.utility, api.model)!, "ranking");
   }
-  run.kept = new Set(ranking.kept.map((r) => r.record.endpointId));
+  run.kept = admitDispatch(run, snapshot, screened.passing, ranking.kept);
   run.rankingBaseAgeMs = rankingBaseAge(snapshot, rankedAt);
   run.rankedRead = rankedWith(snapshot, rankedAt);
   // The group the dispatches' points name (inference.ts).
@@ -183,8 +171,8 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   // session and no issuer), as on generation; the head the formula's unselected share moved first is named so (review
   // r17-gateway-5 finding 34).
   const order = { ...orderedOf(ranking.result), unselected: unselectedOf(ranking.utility, utilityRoutes) };
-  const leases = routeProbeLeases(snapshot, clock(), routes, run.stream, run.rankRegionOf);
-  const ordering = await orderPlan(order, new Map(routes.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
+  const leases = routeProbeLeases(snapshot, clock(), run.kept, run.stream, run.rankRegionOf);
+  const ordering = await orderPlan<AdmittedRoute<Route>>(order, new Map(run.kept.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
   run.planLeases = leases;
   await run.heldProbe.hold(ordering.leased, leases, requestKey);
   // Why the plan's head is first and the probe it leased, for the record (inference.ts), also for a request refused from
@@ -242,14 +230,12 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   }
   run.steeredAway = steered.blocked;
   for (const block of ordering.steers) run.retryEvents.push({ kind: "account_block_steer", block });
-  const byId = new Map(candidates.map((c) => [c.record.endpointId, c]));
-  const ordered = plan.map((r) => byId.get(r.record.endpointId)!).filter((c) => c !== undefined);
   const deadline = runDeadline(run);
-  const head = ordered[0] ?? null;
+  const head = plan[0] ?? null;
   // The workspace's home region, before any permit is asked for: a snapshot without it refuses the request.
   if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "reservation");
   const home = workspaceHome(snapshot, key.workspaceId);
-  const headPermit = head === null ? null : acquire(run, head.record, requestKey, deadline - clock(), { first: true });
+  const headPermit = head === null ? null : acquire(run, head, requestKey, deadline - clock(), { first: true });
 
   run.admission = "reservation";
   // The pre phase spent: no admit is made, the request is answered at once (inference.ts `admit`).
@@ -324,10 +310,10 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     emitStructuredLog(line, { stream: said.level === "alert" ? "error" : "warn" });
   }
   run.admission = "admitted";
-  return dispatchAndAnswer(run, snapshot, api, candidates, ordered, headPermit, bound, deadline);
+  return dispatchAndAnswer(run, snapshot, api, candidates, plan, headPermit, bound, deadline);
 }
 
-export async function dispatchAndAnswer(run: ApiRunCore, snapshot: GatewaySnapshot, api: ApiRequest, candidates: readonly MediaCandidate[], plan: readonly MediaCandidate[], head: Promise<HeadPermit> | null, bound: RateBound, deadline: number): Promise<Response> {
+export async function dispatchAndAnswer(run: ApiRunCore, snapshot: GatewaySnapshot, api: ApiRequest, candidates: readonly MediaCandidate[], plan: readonly AdmittedRoute<Route>[], head: Promise<HeadPermit> | null, bound: RateBound, deadline: number): Promise<Response> {
   const held = { permit: head };
   let sent: { readonly attempt: Attempt; readonly response: Response } | Response;
   try {

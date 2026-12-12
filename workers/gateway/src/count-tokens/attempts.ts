@@ -17,6 +17,7 @@ import { newLaneReceiptId } from "../lane/run-common.ts";
 import { applyGeminiCountModelRewrite } from "../lane/standard-api.ts";
 import type { LaneDeps, LaneEgress } from "../lane/types.ts";
 import type { Route } from "../routes.ts";
+import type { CountRoute } from "../route-admission.ts";
 import { type UpstreamBody, heldBody, upstreamHeaders } from "../upstream.ts";
 import { laneEndpointRoute, laneEndpointKey, stackRoute, runLanePolicy, laneAffinityFor, reportLaneNotSent, flushLaneReports } from "./lane.ts";
 import { attemptPeer } from "./peer.ts";
@@ -27,7 +28,7 @@ import type { CountRunCore, AttemptResult } from "./state.ts";
 import { issuerOf } from "./tool-ids.ts";
 
 export async function runRoute(run: CountRunCore, input: {
-  readonly route: Route;
+  readonly route: CountRoute<Route>;
   readonly model: string;
   readonly value: JsonObject;
   readonly received: Uint8Array;
@@ -58,7 +59,7 @@ export async function runRoute(run: CountRunCore, input: {
 }
 
 export async function attemptMain(run: CountRunCore, input: {
-  readonly route: Route;
+  readonly route: CountRoute<Route>;
   readonly model: string;
   readonly value: JsonObject;
   readonly received?: Uint8Array;
@@ -174,7 +175,7 @@ export async function attemptMain(run: CountRunCore, input: {
 }
 
 export async function attemptLaneEndpoint(run: CountRunCore, input: {
-  readonly route: Route;
+  readonly route: CountRoute<Route>;
   readonly model: string;
   readonly value: JsonObject;
   readonly received: Uint8Array;
@@ -275,7 +276,7 @@ export async function attemptLaneEndpoint(run: CountRunCore, input: {
 }
 
 export async function attemptLaneRelay(run: CountRunCore, input: {
-  readonly route: Route;
+  readonly route: CountRoute<Route>;
   readonly model: string;
   readonly value: JsonObject;
   readonly received: Uint8Array;

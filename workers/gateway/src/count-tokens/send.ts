@@ -11,6 +11,7 @@ import { egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, lan
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import type { Route } from "../routes.ts";
+import { countable, stillLive, type CountRoute } from "../route-admission.ts";
 import { UPSTREAM_BODY_CHUNK_BYTES, type UpstreamBody, sendable } from "../upstream.ts";
 import { recordLanePrevious, reportLaneNotSent, reportLanePick } from "./lane.ts";
 import { parseCountReply, readBoundedWithin, errorBody } from "./pure.ts";
@@ -18,7 +19,7 @@ import { classifyContext, pushAttempt } from "./record.ts";
 import { type CountRunCore, type AttemptResult, ZERO_LANE_USAGE } from "./state.ts";
 
 export async function executeHttpAttempt(run: CountRunCore, input: {
-  readonly route: Route;
+  readonly route: CountRoute<Route>;
   readonly model: string;
   readonly url: string;
   readonly headers: Headers;
@@ -36,6 +37,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
   const { route, model, url, headers, bodyBytes, fetcher, deadline, unvouched, restoredPairs, repeatedConnect, laneContext } = input;
   const { clock } = run.deps;
   const startedAt = clock();
+  if (!countable(run, run.snapshot, route) || !stillLive(route, startedAt)) return { kind: "pass" };
   const controller = new AbortController();
   const timers = run.deps.timers ?? platformTimers;
   let timedOut = false;

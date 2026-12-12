@@ -54,7 +54,7 @@ export interface AttemptRun extends ToolCallIdsRun, LaneAttemptRun {
  * affinity), but no answer was delivered: no account-block gate hears it (the server's `answer_delivered`), and its
  * record says Gray failed it.
  */
-export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointOutcome, upstreamMayStillWork: boolean, code: string | null, facts: ReleaseFacts & { readonly defer?: boolean; readonly errorBody?: Uint8Array; readonly rejected?: boolean; readonly answered?: boolean; readonly failure?: AttemptFailure; readonly routeAttemptCode?: RouteAttemptCode; readonly routeAttemptRelayStatus?: number } = {}): void {
+export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointOutcome, upstreamMayStillWork: boolean, code: string | null, facts: ReleaseFacts & { readonly defer?: boolean; readonly errorBody?: Uint8Array; readonly rejected?: boolean; readonly answered?: boolean; readonly failure?: AttemptFailure; readonly routeAttemptCode?: RouteAttemptCode; readonly routeAttemptRelayStatus?: number; readonly routeAttemptDeclineStatus?: number } = {}): void {
   if (attempt.ended) return;
   attempt.ended = true;
   // A stack VM's report of the stream it read for a buffered hop is the attempt's own timing from here, before its end
@@ -170,6 +170,7 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     // Closed-list stack `not_dialed` code (`@gray/lane-wire` `ROUTE_ATTEMPT_CODES`), never free text.
     ...(facts.routeAttemptCode === undefined ? {} : { routeAttemptCode: facts.routeAttemptCode }),
     ...(facts.routeAttemptRelayStatus === undefined ? {} : { routeAttemptRelayStatus: facts.routeAttemptRelayStatus }),
+    ...(facts.routeAttemptDeclineStatus === undefined ? {} : { routeAttemptDeclineStatus: facts.routeAttemptDeclineStatus }),
   });
   // F2 D9/D111: every pick the TEE made is reported. A lane attempt whose fetch took the body is
   // reported as what the vendor did with it; one that ended before the body was taken (connect,
@@ -180,7 +181,7 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   if (run.lane !== null && attempt.lane !== undefined && (attempt.sentToVendor === true || attempt.laneNotSentReport === true)) {
     laneAttemptEnded(run, attempt, outcome, code, attempt.sentToVendor === true);
   }
-  const { defer, errorBody: _errorBody, rejected: _rejected, answered: _answered, failure, routeAttemptCode: _routeAttemptCode, routeAttemptRelayStatus: _routeAttemptRelayStatus, ...rest } = facts;
+  const { defer, errorBody: _errorBody, rejected: _rejected, answered: _answered, failure, routeAttemptCode: _routeAttemptCode, routeAttemptRelayStatus: _routeAttemptRelayStatus, routeAttemptDeclineStatus: _routeAttemptDeclineStatus, ...rest } = facts;
   // An answer its client got free goes back as @gray/endpoint's FREE_DELIVERY says (the server's
   // `FreeDelivery::attempt_end`; area circuit, op `delivered_free`): its route's success, saying so, never a
   // supplier failure of its circuit.
@@ -619,6 +620,7 @@ export function failAttempt(
   skipSameRoute = false,
   heldAnswer?: ApiError,
   declineAnswer?: ApiError,
+  routeAttemptDeclineStatus?: number,
 ): void {
   // A later attempt that reached an upstream is the request's last answer in place of a stack relay's vendor error
   // passed over (`stackVendorPassedOver`); one that reached none (a connection, a relay's decline, Gray's own wait)
@@ -679,6 +681,7 @@ export function failAttempt(
     ...(end.failure === undefined ? {} : { failure: end.failure }),
     ...(routeAttemptCode === undefined ? {} : { routeAttemptCode }),
     ...(routeAttemptRelayStatus === undefined ? {} : { routeAttemptRelayStatus }),
+    ...(routeAttemptDeclineStatus === undefined ? {} : { routeAttemptDeclineStatus }),
   });
 }
 

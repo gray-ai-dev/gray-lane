@@ -34,7 +34,7 @@ import {
   type WarmResult,
 } from "@gray/endpoint";
 import type { LocationHint } from "@gray/config/gateway";
-import type { EndpointLocator, EndpointShardRpc } from "../../endpoints.ts";
+import type { EndpointLocator, EndpointShardRpc } from "../../endpoint-rpc.ts";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
 
 /**

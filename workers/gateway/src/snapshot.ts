@@ -2,12 +2,17 @@ import { retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gr
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { REFERENCE_LARGEST_WINDOW } from "@gray/holds";
 import type { Protocol } from "@gray/protocol";
-import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type PrivatePoolOverlay, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, snapshotAlertKey, within } from "@gray/snapshot";
+import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type PrivatePoolOverlay, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, stackRouteNamesOnly, snapshotAlertKey, within } from "@gray/snapshot";
 
 // The age rule lives in `@gray/snapshot` so the bridge's `snapshot.current` and the CVM's sources
 // judge an answer by the same function (bridge-3); the gateway's own importers keep the old names.
 export { confirmedAtOf, currentFor, routeServes, type AgeJudgement };
 export type { GatewayRecipient };
+
+/** A published name can support model resolution without being an offer. */
+export function namesOnly(route: Pick<RouteRecord, "trafficUntil">): boolean {
+  return stackRouteNamesOnly(route.trafficUntil === undefined ? {} : { trafficUntilMs: route.trafficUntil });
+}
 
 /**
  * Whether `route` may get traffic at `nowMs` (@gray/snapshot `routeTakesTraffic`, the one rule): it serves and its
@@ -200,6 +205,8 @@ export interface RouteRecord {
   readonly trafficUntil?: number;
   /** True when live route availability marks this route down (`GatewayRouteRecord.availabilityDown`). */
   readonly availabilityDown?: true;
+  /** Since when its relay has declined every request for the model (`GatewayRouteRecord.decliningSinceMs`): listings drop it, routing does not read it. */
+  readonly decliningSinceMs?: number;
   /** Confirmed `@gray/client-apps` application ids admitted on this route (`GatewayRouteRecord.acceptedClients`); absent allows all clients. */
   readonly acceptedClients?: readonly string[];
   /**

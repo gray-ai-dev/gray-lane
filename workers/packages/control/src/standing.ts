@@ -89,6 +89,11 @@ export interface Supply<O extends { readonly eligible_until: number } = { readon
   readonly billable: (offer: O) => boolean;
   /** Unix seconds. */
   readonly now: number;
+  /**
+   * The routes whose relay declines every request for their model, as `endpoint_id\u0000model\u0000protocol`
+   * (@gray/snapshot `declineRunKey`): such a route's reason is `declining`, whatever its standing.
+   */
+  readonly declining?: ReadonlySet<string>;
 }
 
 /** `withdrawn_by_gray`: a record of Gray's own maintenance (an interrupted re-check, a master key rotation). */
@@ -239,7 +244,8 @@ export function reasons<O extends { readonly eligible_until: number }>(model: st
   for (const state of supply.states) {
     const judge = state.lane === true ? laneStanding : standing;
     for (const [mapped, protocol] of state.mappings) {
-      if (mapped === model && protocols.includes(protocol)) out.add(catalogReason(judge(state, model, protocol, supply)));
+      if (mapped !== model || !protocols.includes(protocol)) continue;
+      out.add(supply.declining?.has(`${state.endpoint_id}\u0000${model}\u0000${protocol}`) === true ? "declining" : catalogReason(judge(state, model, protocol, supply)));
     }
   }
   if (out.size === 0) out.add("provider_withdrawn");

@@ -107,10 +107,11 @@ export interface PeerLinkDeps extends Omit<PeerSessionsDeps, "pinOf"> {
 }
 
 /**
- * An Ed25519 public key whose ticket no one is asked to sign (`PeerLink.#costTickets`): it only gives a refused name the
- * same signature check a configured ticket key gives, and its verdict is never used.
+ * An Ed25519 public key no one can sign for (`PeerLink.#costTickets`): its seed was generated once, the public half
+ * read off, and the seed discarded without being written anywhere. It only gives a refused name the same signature check
+ * a configured ticket key gives; its verdict is never used, and its verifier records no nonce.
  */
-const FIXED_COST_TICKET_KEY = "0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0";
+export const FIXED_COST_TICKET_KEY = "574041c4dd74fdd81c052e96dbe9577d5a719eaab5c5de51f4e6db0b8207e7da";
 
 /** The entry's channel: its sessions and its three routes; the registry's `PeerChannel`. */
 export class PeerLink implements PeerChannel {
@@ -118,8 +119,8 @@ export class PeerLink implements PeerChannel {
   readonly #tunnelTickets: TunnelTicketVerifier | null;
   /**
    * The verifier a ticket meets on a name this entry does not route publicly when no ticket key is configured here: a
-   * fixed key nobody signs with, the same audiences and clock, so the request pays the same signature check it would pay
-   * with a key (`#gate`). Its answer is never used.
+   * fixed key nobody can sign with, the same audiences and clock, so the request pays the same signature check it would
+   * pay with a key (`#gate`). Its answer is never used, and it records no nonce, so it holds no memory per request.
    */
   readonly #costTickets: TunnelTicketVerifier;
   /** How many sessions peerlink's table listed at the last read (`sync`). */
@@ -137,7 +138,12 @@ export class PeerLink implements PeerChannel {
       refreshBridgeKeysOnMismatch: deps.refreshBridgeKeysOnMismatch,
       log: deps.log,
     });
-    this.#costTickets = new TunnelTicketVerifier({ publicKeyHex: FIXED_COST_TICKET_KEY, audiences: deps.tunnelAudiences, clock: deps.clock });
+    this.#costTickets = new TunnelTicketVerifier({
+      publicKeyHex: FIXED_COST_TICKET_KEY,
+      audiences: deps.tunnelAudiences,
+      clock: deps.clock,
+      recordNonces: false,
+    });
     this.#tunnelTickets =
       deps.tunnelTicketPublicKey !== undefined && deps.tunnelTicketPublicKey !== null && deps.tunnelTicketPublicKey !== ""
         ? new TunnelTicketVerifier({

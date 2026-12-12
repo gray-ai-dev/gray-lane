@@ -1521,6 +1521,7 @@ export class Dispatcher {
     return (
       tried.coldPasses.find(
         (c) =>
+          this.plan.eligible.includes(c.route) &&
           tried.passed.has(c.route.record.endpointId) &&
           (tried.attempts === 0 || (this.allowsOtherOperators() && !tried.operatorTried(c.route.record.operator))),
       ) ?? null

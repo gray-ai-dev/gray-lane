@@ -26,7 +26,7 @@ import { type DispatchEnvRun, dispatchEnv, dispatchPlan, releaseUnusedHead, stre
 import { laneTap, openAttempt } from "./send.ts";
 import { peerUncommitted, relayChangeAnswer, stackPassthrough, stackVendorAnswered } from "./stack-peer.ts";
 import { entryPeers, stackRoute } from "./stack-routes.ts";
-import { abandon, capHeaders, endStream, errorFrameOf, laneRefusalFrame, modelHeader, told } from "./stream.ts";
+import { abandon, capHeaders, endStream, errorFrameOf, laneRefusalFrame, modelHeader, poolHeader, told } from "./stream.ts";
 import type { Answered, Answering, Dispatch, HeadPermit, ModelResult, Prepared, Primed, Stopped } from "./types.ts";
 import { releasingHold } from "./hold.ts";
 import { laneReceiptHeader } from "./lane-receipt.ts";
@@ -188,6 +188,7 @@ export async function openStream(run: DispatchRun, d: Dispatcher, answering: Ans
   if (translation !== null) for (const [name, value] of Object.entries(translation.headers())) headers.set(name, value);
   capHeaders(run, headers);
   modelHeader(run, headers);
+  poolHeader(run, headers);
   droppedHeader(run, headers);
   // F2 hooks-4: the id of the receipt these early headers promise goes out with them.
   laneReceiptHeader(run, headers);
@@ -375,7 +376,7 @@ export async function nextAttempt(run: DispatchRun, d: Dispatcher, o: Dispatch, 
     if (failure !== undefined && chosen.next !== "none") run.admitting.retryEvents.push({ kind: "retry", next: chosen.next, cls: failure });
     run.budget.pause();
     run.budget.resetPost();
-    const opened = await openAttempt(run, d, o, prepared, chosen.route, chosen.acquired, chosen.next, chosen.selection, chosen.backoffMs, answerDeadline, chosen.retest);
+    const opened = await openAttempt(run, d, o, prepared, chosen.acquired, chosen.next, chosen.selection, chosen.backoffMs, answerDeadline, chosen.retest);
     // The attempt after a vendor's 400 of a relay's change ended the request without an answer of a vendor's (a fault
     // of its relay's, Gray's check of its answer): that 400 is the client's, as before (`relayChangeAnswer`).
     if (opened.kind === "stopped" && opened.gray !== true && opened.passthrough === undefined && run.stackPeer.relayChangeHeld !== null) {

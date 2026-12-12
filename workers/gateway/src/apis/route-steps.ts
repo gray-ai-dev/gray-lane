@@ -14,7 +14,8 @@ import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../
 import { preferenceRefusedFacts, routingFactsOf as routingFactsOfRoutes, type RoutingFacts } from "../request-routing.ts";
 import { fileRest, rankKey, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { rankKeyOf, feedAvailable, type Route, type UtilityRoutes } from "../routes.ts";
-import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
+import type { AdmittedRoute } from "../route-admission.ts";
+import type { GatewaySnapshot } from "../snapshot.ts";
 import type { Attempt, HeadPermit, ApiRunCore } from "./state.ts";
 import { permitKey } from "./pure.ts";
 import { endpoints, endpointRoots, deadline } from "./io.ts";
@@ -88,7 +89,8 @@ export function admitRefusal(run: ApiRunCore, result: AdmitRefusal, m: bigint): 
  * A permit for `record`'s route (inference.ts `acquire`): each permit the request asks for carries its own
  * number; a repeat acquires with the number and at the shard its ticket was reserved under (`sameOperator`).
  */
-export async function acquire(run: ApiRunCore, record: RouteRecord, requestKey: string, answerBudgetMs: number, options: { readonly first?: boolean; readonly retryTicket?: number; readonly shard?: ShardChoice; readonly attempt?: number; readonly awaitLease?: true } = {}): Promise<HeadPermit> {
+export async function acquire(run: ApiRunCore, route: AdmittedRoute<Route>, requestKey: string, answerBudgetMs: number, options: { readonly first?: boolean; readonly retryTicket?: number; readonly shard?: ShardChoice; readonly attempt?: number; readonly awaitLease?: true } = {}): Promise<HeadPermit> {
+  const { record } = route;
   const index = options.attempt ?? run.permitAttempts++;
   const { cfg, clock } = run.deps;
   // A rest this request's failure filed at the route's root is there before the route is asked again (inference.ts
@@ -113,7 +115,7 @@ export async function acquire(run: ApiRunCore, record: RouteRecord, requestKey: 
   const acquired = await acquirePermit({
     locate: endpoints(run),
     counts: run.deps.endpointCounts,
-    endpointId: record.capacityKey,
+    route, owner: run, snapshot: run.snapshot, clock,
     region: run.deps.region,
     requestKey,
     attempt: index,

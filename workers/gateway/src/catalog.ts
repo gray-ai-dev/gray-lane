@@ -111,8 +111,10 @@ export function sortProtocols(protocols: Iterable<Protocol>): Protocol[] {
  */
 export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, scope: readonly string[] | null, protocol: Protocol | null, nowMs: number, feeBps: number): Map<string, Listed> {
   // Live: the routes that may get traffic (snapshot.ts `takesTraffic`, the rule routing reads). One past its traffic
-  // limit is passed over by every request (`releaseOutdated`), so it lists nothing and prices nothing.
-  const live = snapshot.routes.filter((r) => takesTraffic(r, nowMs));
+  // limit is passed over by every request (`releaseOutdated`), so it lists nothing and prices nothing. A route whose
+  // relay declines every request for its model (`decliningSinceMs`, @gray/snapshot declining.ts) is listed by none:
+  // the listing alone reads it, and routing still tries it.
+  const live = snapshot.routes.filter((r) => takesTraffic(r, nowMs) && r.decliningSinceMs === undefined);
   const routed = new Set(protocol === null ? [] : live.filter((r) => r.protocol === protocol).map((r) => r.model));
   const models = new Map<string, Listed>();
   // Each model's coding-agent passes (`servesOpencode`), read once the routes' proofs are pooled.

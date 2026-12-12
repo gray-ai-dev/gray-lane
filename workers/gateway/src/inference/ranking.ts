@@ -5,6 +5,7 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { CanonicalRequest } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type RestView, type SessionRecord, type SessionRouteState, sessionRedraw, sessionSeed } from "@gray/routing";
+import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
 import { workspaceHome } from "../account.ts";
 import { billedInputOf } from "../billed.ts";
 import type { ParsedRequest } from "../parse.ts";
@@ -44,8 +45,8 @@ export interface RankInput {
 /** One refit's plan: the routes ranked, the plan, the routes the ranking kept, the head's permit, the workspace's home. */
 export interface RankedPlan {
   readonly routes: Route[];
-  readonly plan: Route[];
-  readonly kept: readonly Route[];
+  readonly plan: AdmittedRoute<Route>[];
+  readonly kept: readonly AdmittedRoute<Route>[];
   readonly head: Promise<HeadPermit> | null;
   readonly home: ReturnType<typeof workspaceHome>;
 }
@@ -58,13 +59,13 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const { cfg, clock } = run.deps;
   const protocol = run.protocol;
   const { snapshot, key, parsed, canonical, billed, bodyRead, requestKey, excluded } = a;
-  let routes = sizedRoutes;
+  // Keep the full comparison population for utility evidence, never for a session, probe or permit.
+  const routes = excluded.length === 0 ? sizedRoutes : [...sizedRoutes, ...excluded];
   // The route order, and the head's permit asked for beside admission (2.4: steps 3 and 4 in parallel).
   // A conversation whose tool calls a route's upstream issued goes back to that issuer: only the issuer takes its
   // own ids back (tool-ids.ts).
   run.admitting.admission = "ranking";
   // The formula ranks the routes the constraints excluded with the others, and names them.
-  if (excluded.length > 0) routes = [...routes, ...excluded];
   // A vendor's block on a supplier's upstream account (D4), for this request's client and tool shape: a
   // supplier whose gate holds it off goes after every supplier that does not. Read before the targets, which
   // skip a route the block would refuse anyway. Admission only orders: a supplier whose gate is
@@ -78,7 +79,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // The steering, the session and issuer targets and the plan order are inference.rs `steer`, `order_plan` and
   // `settle_head` (plan-order.ts, area `plan-order`), under the customer's layered preference: its order goes
   // first and turns the targets and the due probe off.
-  const issued = await issuerRoutes(run, routes);
+  const issued = await issuerRoutes(run, sizedRoutes);
   run.facts.issuedRoutes = issued ?? new Set();
   const preference = planPreference<Route>(run.routing.preference);
   // Ranking passes over a route resting after a failure as its endpoint shard holds the rest (rests.ts
@@ -117,12 +118,15 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const ask = run.routing.relaxFloor && relaxed !== null ? relaxed : strict;
   run.routing.floorRelaxed = ask === relaxed && relaxed !== null ? { floor: relaxed.params.minAvailability!, limit: strict.params.minAvailability! } : null;
   if (run.routing.floorRelaxed !== null) floorRelaxedLine(run, canonical.model, run.routing.floorRelaxed);
-  const route = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt, sessionDeclined);
+  // A previous session can have been lost to a constraint, not to the client's preference.
+  // Keep the full evidence for that explanation, but only a sized route can win affinity.
+  const prior = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt, sessionDeclined);
+  const route = prior?.passes && !sizedRoutes.some((r) => r.record.endpointId === record?.endpointId) ? { ...prior, passes: false } : prior;
   const hitTarget = record !== null && route !== null && sessionRedraw(record, route, run.routing.routingParams.workload) === null ? record.endpointId : null;
   // The session's provider goes back in the session's place (cache affinity's before r17); the steering skips it when
   // a block holds its supplier off, and the session then re-draws for that.
-  const steered = steering(routes, preference, modelBlockGates(run, canonical.model), () => hitTarget, issued, run.routing.session?.kind ?? null);
-  const blocked = record !== null && routes.some((r) => r.record.endpointId === record.endpointId && steered.blocked.has(r.record.operator));
+  const steered = steering(sizedRoutes, preference, modelBlockGates(run, canonical.model), () => hitTarget, issued, run.routing.session?.kind ?? null);
+  const blocked = record !== null && sizedRoutes.some((r) => r.record.endpointId === record.endpointId && steered.blocked.has(r.record.operator));
   const session = sessionState(run.routing.preference.affinityAllowed(), run.routing.session !== null, record, route, run.routing.routingParams.workload, blocked);
   run.routing.sessionProvider = record?.endpointId ?? null;
   run.routing.sessionEstablishedAt = record?.establishedAt ?? null;
@@ -130,10 +134,10 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // Do not refresh the session TTL before an attempt actually commits or answers: a pre-dial decline or skipped route
   // must never extend a dead pin (`commit` and `endAttempt` refresh once the pinned route serves).
   run.routing.utilityAsk = { ...ask, sessionHit: run.routing.sessionHit };
-  let ranking = await rankUtility(snapshot, routes, utilityRoutes, run.routing.utilityAsk, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
+  let ranking = await rankUtility(snapshot, sizedRoutes, utilityRoutes, run.routing.utilityAsk, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
   // The preset's own floor and another constraint both leave no route: the refusal names the other one (`floorHidesRefusal`).
   if (floorHidesRefusal(ranking, relaxed, run.routing.routingStated.minAvailability)) {
-    const again = await rankUtility(snapshot, routes, utilityRoutes, unflooredAsk(run.routing.utilityAsk), requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
+    const again = await rankUtility(snapshot, sizedRoutes, utilityRoutes, unflooredAsk(run.routing.utilityAsk), requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
     if (!again.ok) ranking = again;
   }
   const endpointOf = (rankKey: string) => utilityRoutes.routes.find((r) => r.key === rankKey)?.endpointId ?? rankKey;
@@ -174,8 +178,9 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   run.routing.routingGroup = JSON.stringify([canonical.model, protocol, routingRegion, run.facts.stream === true, run.deps.region]);
   // The due probe goes first for a request that could choose it; the one permitted failover goes to an independent
   // operator, never a steered supplier's; a recovery probe goes only at the head.
-  const leases = routeProbeLeases(snapshot, clock(), routes, run.facts.stream === true, run.rankRegionOf, feedAt);
-  const ordered = await orderPlan(order, new Map(routes.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
+  const kept = admitDispatch(run, snapshot, sizedRoutes, ranking.kept);
+  const leases = routeProbeLeases(snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt);
+  const ordered = await orderPlan<AdmittedRoute<Route>>(order, new Map(kept.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
   await run.routing.heldProbe.hold(ordered.leased, leases, requestKey);
   // Why the plan's head is first and the probe it leased, for the record (docs/utility-routing.md "Evidence"), as the
   // server's admission logs them, also for a request refused from here on: a refit or a later model ranks again and
@@ -251,7 +256,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // The workspace's home region, before any permit is asked for: a snapshot without it refuses the request.
   const home = workspaceHome(snapshot, key.workspaceId);
   const headPermit = head === null || run.lane !== null ? null : acquire(run, head, requestKey, bodyRead, answerBudget, { first: true });
-  return { routes, plan, kept: ranking.kept, head: headPermit, home };
+  return { routes: sizedRoutes, plan, kept, head: headPermit, home };
 }
 
 /**

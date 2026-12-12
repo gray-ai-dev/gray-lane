@@ -215,6 +215,13 @@ export interface StateInput {
    * (`renewedInVmVersion`, kept by the console across boots); null or absent when none did (`credentialEndingMs`).
    */
   readonly renewedInVmVersion?: number | null;
+  /** Present for a database read, including an explicit null before the first report. */
+  readonly current?: {
+    readonly vmReportedMs: number | null;
+    readonly clearGeneration: number;
+    readonly credentialVersion: number;
+    readonly enforcing: boolean;
+  };
 }
 
 export interface AccountState {
@@ -230,7 +237,7 @@ export interface AccountState {
 
 const WAITING: ReadonlySet<string> = new Set(STACK_WAITING_EXCLUSIONS);
 
-const active = (e: StackReportCooling, nowMs: number): boolean => !e.observed && (e.until_minute_ms === null || e.until_minute_ms > nowMs);
+export const activeCooling = (e: StackReportCooling, nowMs: number): boolean => !e.observed && (e.until_minute_ms === null || e.until_minute_ms > nowMs);
 const byModel = (a: StackReportCooling, b: StackReportCooling): number => ((a.model ?? "") < (b.model ?? "") ? -1 : (a.model ?? "") > (b.model ?? "") ? 1 : 0);
 const sum = (counts: ReadonlyMap<string, number>, classes: Iterable<string>): number => {
   let n = 0;
@@ -260,7 +267,7 @@ export function accountStateOf(input: StateInput): AccountState {
   if (report.sealed === null) return of("waiting_credential", "not_sealed");
   if (report.served === "paused" || input.status === "paused") return of("paused", "paused");
 
-  const entries = report.cooling.filter((e) => active(e, nowMs));
+  const entries = report.cooling.filter((e) => activeCooling(e, nowMs));
   const holds = scoped(entries.filter((e) => e.kind === "hold"));
   if (holds.length > 0) return of("held", holds[0]!.class, null, holds[0]!.model);
 
@@ -304,87 +311,4 @@ export function accountStateOf(input: StateInput): AccountState {
 export function accountStateFor(input: StateInput, model: string): AccountState {
   const report = input.report === null ? null : { ...input.report, cooling: input.report.cooling.filter((e) => e.model === null || e.model === model) };
   return accountStateOf({ ...input, report });
-}
-
-// ------------------------------------------------------------------------------------------------- a stack route's accounts
-
-/**
- * The S46 states in which an account serves no call of a model until something changes that is not the clock: not
- * served by the VM (an exclusion, an account the VM's latest report does not list, a refused configuration), waiting
- * for its credential, paused, or held (an enforced hold has no end). Every other state serves, or will by itself:
- * `at_limit` and `cooling` end at their times, `proxy_failing` and `failing` pass with the failures, a credential
- * still answers while `credential_expiring`.
- */
-export const STACK_UNSERVING_STATES: ReadonlySet<StackAccountState> = new Set<StackAccountState>(["not_served", "waiting_credential", "paused", "held"]);
-
-/** The S46 states in which an account answers now. */
-export const STACK_ANSWERING_STATES: ReadonlySet<StackAccountState> = new Set<StackAccountState>(["serving", "credential_expiring"]);
-
-/** A panel account of a relay stack as its routes read it: its vendor and models, and its S46 state for one upstream model. */
-export interface StackRouteAccount {
-  readonly vendor: string;
-  /** The panel's `models` (lane_stack_accounts.models): the vendor's model names the account may serve. */
-  readonly models: readonly string[];
-  /** Its state for the calls of an upstream model (`accountStateFor`). */
-  stateFor(upstreamModel: string): StackAccountState;
-}
-
-/** A relay stack's panel accounts, and whether its VM has reported at all (a lane_stack_vm_state row). */
-export interface StackRouteAccounts {
-  readonly reported: boolean;
-  readonly accounts: readonly StackRouteAccount[];
-}
-
-/** An account of the panel as `stackRouteCovered` reads it, its state from what `accountStateOf` reads. */
-export function stackRouteAccount(vendor: string, models: readonly string[], input: StateInput): StackRouteAccount {
-  return { vendor, models, stateFor: (upstreamModel) => accountStateFor(input, upstreamModel).state };
-}
-
-/**
- * The accounts the relay standard lets serve a route (docs/relay-integration-standard.en.md, "Choosing an account"):
- * of the route's vendor, with its upstream model in `models`. Status and credential are the states' to say.
- */
-const routeAccounts = (relay: StackRouteAccounts, vendor: string, upstreamModel: string): readonly StackRouteAccount[] =>
-  relay.accounts.filter((a) => a.vendor === vendor && a.models.includes(upstreamModel));
-
-/**
- * Whether a relay stack's route of `vendor` (its endpoint's, @gray/control `stackVendorOf`) and `upstreamModel` (its
- * mapping's) has an account that can serve it: one `routeAccounts` names that is in no `STACK_UNSERVING_STATES` for
- * the model. gray-jobs publishes a stack route only while this holds (src/snapshot-reader.ts `stackCoverage`), so the
- * lane's entry, the main view's `laneServed` and `laneOffers` and the catalog never offer a model no account of the
- * relay serves.
- *
- * A relay whose VM has never reported is judged by its panel alone (an active account of the vendor with the model):
- * no report says nothing of its accounts (a VM still booting, an entry older than the report), and taking such a
- * relay's every route away would be the report pipeline's failure, not the relay's. Once it has reported, the latest
- * report decides however old it is: a hold or an exclusion does not end with time, and a VM that stopped reporting is
- * an outage the endpoint's breaker and the uptime pass see, which a route coming and going with the report's age
- * would only hide.
- */
-export function stackRouteCovered(relay: StackRouteAccounts, vendor: string, upstreamModel: string): boolean {
-  return routeAccounts(relay, vendor, upstreamModel).some((a) => {
-    const state = a.stateFor(upstreamModel);
-    // Without a report every account reads `not_served` (not reported), or `paused` when the panel paused it.
-    return relay.reported ? !STACK_UNSERVING_STATES.has(state) : state !== "paused";
-  });
-}
-
-/**
- * Whether a relay stack has at least one panel account of `vendor` whose `models` includes `upstreamModel`,
- * regardless of panel pause or runtime state (`paused`, `held`, `waiting_credential`, `not_served`, `cooling`,
- * `at_limit`). Distinguishes static absence (no panel account lists the model at all) from temporary unservability
- * (an account lists the model, including a paused owner switch, so callers see a transient 503 rather than 404).
- */
-export function stackRouteDeclared(relay: StackRouteAccounts, vendor: string, upstreamModel: string): boolean {
-  return routeAccounts(relay, vendor, upstreamModel).length > 0;
-}
-
-/**
- * Whether an account of `routeAccounts` answers the route now (`STACK_ANSWERING_STATES`), for the lane routes' uptime
- * (workers/console/src/lane-stack/uptime.ts); null for a relay whose VM has never reported, of whose accounts nothing
- * is known. A route `stackRouteCovered` leaves out is never published, so this is asked of covered routes only.
- */
-export function stackRouteAnswered(relay: StackRouteAccounts, vendor: string, upstreamModel: string): boolean | null {
-  if (!relay.reported) return null;
-  return routeAccounts(relay, vendor, upstreamModel).some((a) => STACK_ANSWERING_STATES.has(a.stateFor(upstreamModel)));
 }

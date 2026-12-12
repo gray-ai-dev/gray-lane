@@ -19,6 +19,7 @@ import {
   OUTCOMES,
   OUTPUT_CHECKS,
   REQUEST_INDEX_FORMAT,
+  ROUTE_ATTEMPT_DECLINE_STATUSES,
   RETRY_CLASSES,
   SUPPLIER_OUTCOMES,
   TEE_ENTRY_NODES,
@@ -177,6 +178,8 @@ const laneRouteAttemptSchema = z
     code: z.enum(ROUTE_ATTEMPT_CODES).optional(),
     /** Optional relay-local 4xx HTTP status (`400..499`) when `code === "relay_error_status"` (N4). */
     relayStatus: z.bigint().min(400n).max(499n).optional(),
+    /** The form of a pre-dial decline (`PEER_DECLINE_STATUSES`: 503 `relay_declined`, 429 `stack_account_cooling`) when `code === "relay_declined"`. */
+    declineStatus: z.union([z.literal(503n), z.literal(429n)]).optional(),
     /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
     clientAdmitted: z.literal(true).optional(),
     /** Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`, #1691 / Z26). */
@@ -184,7 +187,8 @@ const laneRouteAttemptSchema = z
   })
   .strict()
   .refine((a) => (a.estimatedTtftP50Ms === undefined && a.estimatedOutputTps === undefined) || (a.streamed === false && TEXT_PROTOCOLS.has(a.protocol)), "an estimate is a buffered text attempt's")
-  .refine((a) => a.relayStatus === undefined || a.code === "relay_error_status", "relayStatus requires code relay_error_status");
+  .refine((a) => a.relayStatus === undefined || a.code === "relay_error_status", "relayStatus requires code relay_error_status")
+  .refine((a) => a.declineStatus === undefined || a.code === "relay_declined", "declineStatus requires code relay_declined");
 type LaneRouteAttemptDto = z.infer<typeof laneRouteAttemptSchema>;
 
 const routeAttemptsSchema = z.array(laneRouteAttemptSchema).max(MAX_ROW_ATTEMPTS);
@@ -214,6 +218,8 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       code === "relay_error_status" && typeof a.relayStatus === "number" && Number.isInteger(a.relayStatus) && a.relayStatus >= 400 && a.relayStatus <= 499
         ? BigInt(a.relayStatus)
         : undefined;
+    // The decline's form (@gray/request-index `declineStatus`), which the declining-route rule reads: no 429 form counts.
+    const declineStatus = code === "relay_declined" && typeof a.declineStatus === "number" && ROUTE_ATTEMPT_DECLINE_STATUSES.includes(a.declineStatus) ? BigInt(a.declineStatus) : undefined;
     return {
       endpointId: a.endpointId,
       model: a.model,
@@ -229,6 +235,7 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       ...estimatesDtoOf(attemptEstimatesOf(a.protocol, typeof measures.streamed === "boolean" ? measures.streamed : undefined, a)),
       ...(code === undefined ? {} : { code }),
       ...(relayStatus === undefined ? {} : { relayStatus }),
+      ...(declineStatus === undefined ? {} : { declineStatus }),
       ...(a.clientAdmitted === true ? { clientAdmitted: true as const } : {}),
       ...(isFreeDisconnectClass(a.freeDisconnectClass) ? { freeDisconnectClass: a.freeDisconnectClass } : {}),
     };
@@ -499,6 +506,7 @@ function routeAttemptOf(dto: LaneRouteAttemptDto): RouteAttempt {
   if (dto.deliveredImages !== undefined) out.deliveredImages = asNumber(dto.deliveredImages, "deliveredImages");
   if (dto.estimatedTtftP50Ms !== undefined) out.estimatedTtftP50Ms = asNumber(dto.estimatedTtftP50Ms, "estimatedTtftP50Ms");
   if (dto.relayStatus !== undefined) out.relayStatus = asNumber(dto.relayStatus, "relayStatus");
+  if (dto.declineStatus !== undefined) out.declineStatus = asNumber(dto.declineStatus, "declineStatus");
   return out as unknown as RouteAttempt;
 }
 

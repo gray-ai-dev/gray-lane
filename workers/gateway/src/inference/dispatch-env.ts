@@ -2,6 +2,7 @@
  * What the dispatcher is given (`InferenceRun`, inference.ts): its plan and retry settings, the account-block gates, the
  * permit of each attempt and the candidates it waited on, and its waits.
  */
+import { dispatchRoute, type AdmittedRoute } from "../route-admission.ts";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { DECLINE_REST_MAX_BACKOFF_MS } from "@gray/endpoint";
 import { type RetryConfig, clientRetrying, stopOfSkip } from "@gray/errors";
@@ -47,7 +48,7 @@ export interface DispatchEnvRun extends BodyLimitsRun {
  * repeat was refused for the spent pre phase: 503 `provider_capacity_or_quote_unavailable` with no attempt, and the
  * request seconds later was served. The main lane keeps the pre phase's bound: its objects are a call away.
  */
-export async function acquire(run: DispatchEnvRun, route: Route, requestKey: string, bodyRead: number, answerBudgetMs: number, options: { readonly first?: boolean; readonly retryTicket?: number; readonly shard?: ShardChoice; readonly attempt?: number; readonly awaitLease?: true } = {}): Promise<HeadPermit> {
+export async function acquire(run: DispatchEnvRun, route: AdmittedRoute<Route>, requestKey: string, bodyRead: number, answerBudgetMs: number, options: { readonly first?: boolean; readonly retryTicket?: number; readonly shard?: ShardChoice; readonly attempt?: number; readonly awaitLease?: true } = {}): Promise<HeadPermit> {
   // A repeat acquires with the number and at the shard its ticket was reserved under (`sameOperator`).
   const index = options.attempt ?? run.admitting.permitAttempts++;
   const { cfg, clock } = run.deps;
@@ -75,9 +76,9 @@ export async function acquire(run: DispatchEnvRun, route: Route, requestKey: str
   const restKey = await rankKey(route.record, rankRegion(run, route.record), run.facts.stream === true);
   const acquireStart = clock();
   const acquired = await acquirePermit({
+    route, owner: run, snapshot: run.routing.snapshot, clock,
     locate: run.io.endpoints,
     counts: run.deps.endpointCounts,
-    endpointId: route.record.capacityKey,
     region: run.deps.region,
     requestKey,
     attempt: index,
@@ -296,20 +297,21 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       // tier ranks them again (review r17-gateway-5 blocker 25; the server's `rerank` alike).
       if (!ranking.ok) return { head: null, leftOut: remaining };
       const ranked = [...ranking.ordered];
-      const left = new Map(remaining.filter((r) => !ranked.includes(r)).map((r) => [r.record.endpointId, r]));
+      const kept = "kept" in ranking ? ranking.kept : remaining;
+      const left = new Map(kept.filter((r) => !ranked.includes(r)).map((r) => [r.record.endpointId, r]));
       // A failover carries no due probe of its own: only the one its ranking leased when nothing else was left, or the
       // one its customer order names then.
       const order = { ...orderedOf(ranking.result), unselected: "utility" in ranking ? unselectedOf(ranking.utility, ranking.routes) : null };
       // The issuer's routes left hold another route's probe back, and take the one the ranking leased when every route
       // left is open, as at admission.
-      const issuer = { routes: new Set(remaining.filter((r) => run.facts.issuedRoutes.has(r.record.endpointId)).map((r) => r.record.endpointId)), away: (r: Route) => run.routing.steeredAway.has(r.record.operator) };
-      const leases = routeProbeLeases(o.snapshot, clock(), remaining, run.facts.stream === true, run.rankRegionOf, feedAt);
+      const issuer = { routes: new Set(kept.filter((r) => run.facts.issuedRoutes.has(r.record.endpointId)).map((r) => r.record.endpointId)), away: (r: Route) => run.routing.steeredAway.has(r.record.operator) };
+      const leases = routeProbeLeases(o.snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt);
       const leased = await settleHead(leases, planPreference<Route>(run.routing.preference), order.leased, null, order.due, false, issuer, left, ranked, requestKey, clock());
       // The re-ranked head's lease is the request's until its attempt goes, as the plan's head's (review r17-gateway-2
       // finding 11): a request that ends first gives it back.
       await run.routing.heldProbe.hold(leased, leases, requestKey);
       if (ranked[0] === undefined) awaiting = [];
-      return { head: ranked[0] ?? null, leftOut: ranked[0] === undefined ? [...left.values()] : [] };
+      return { head: ranked[0] ?? null, leftOut: ranked[0] === undefined ? remaining : [] };
     },
     exhausted: async () => {
       syncAwaiting();
@@ -351,6 +353,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     },
     acquire: async (route, ticket) => {
       pendingPermitSkip = null;
+      if (!dispatchRoute(run, o.snapshot, route)) return { ok: false, label: "route_inactive" };
       // Failover never moves above the admitted bound or outside the reserved supplier-rate envelope.
       if (!withinBound(route, o.bound)) return { ok: false, label: "price_above_bound" };
       if (run.facts.privatePricingSession !== null && !run.facts.privatePricingSession.allowsFailoverQuote(route.record.quote)) {
@@ -408,6 +411,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     // is not asked: its relay policy goes before any permit (F2 hooks-5).
     circuitOf: async (route) => {
       pendingPermitSkip = null;
+      if (!dispatchRoute(run, o.snapshot, route)) return false;
       if (run.lane !== null) return false;
       const first = d.tried.attempts === 0;
       const fromHead = first && route === o.plan[0] && head.permit !== null ? head.permit : null;

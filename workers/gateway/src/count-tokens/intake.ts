@@ -2,6 +2,7 @@
  * A count request from its arrival to its answer (`CountTokensRun`, count-tokens.ts): authentication, the body, the
  * checks before routing, the forward to the entry, the eligible routes and the failover loop.
  */
+import { admitCounts, countable, stillLive } from "../route-admission.ts";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { clientAdmitted } from "@gray/client-apps";
 import { ApiError } from "@gray/errors";
@@ -43,7 +44,7 @@ import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registered
 import { noProvider, resolveAnthropicBareModel, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
 import { CLIENT_NOT_ACCEPTED, rankDetailed, regionMatches, releaseOutdated, withinMaxPrice, type Route } from "../routes.ts";
-import { routeServes, snapshotTiming, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
+import { routeServes, takesTraffic, snapshotTiming, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
 import { handlesInBody, handlesInSpan, siteMember } from "../tool-ids.ts";
 import { NO_TRANSLATION, translationRules } from "../translate.ts";
 import { runRoute } from "./attempts.ts";
@@ -297,7 +298,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   let otherLiveRouteExcluded = false;
   const liveBeforeClient = snapshot.routes.filter((r) => {
     if (!(routeServes(r.expiresAt, now) && r.model === model && r.protocol === run.protocol)) return false;
-    if (!tierAdmitted(preference, r) || releaseOutdated(r, now) || r.availabilityDown === true) {
+    if (!tierAdmitted(preference, r) || releaseOutdated(r, now) || !takesTraffic(r, now)) {
       if (laneRoutes(run, r)) otherLiveRouteExcluded = true;
       return false;
     }
@@ -370,7 +371,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
       return renderError(run, noProvider(model, laneModel(snapshot, model, run.protocol, true, now)), "region");
     }
     const routed = snapshot.routes.some(
-      (r) => routeServes(r.expiresAt, now) && !releaseOutdated(r, now) && r.availabilityDown !== true && r.model === model && r.protocol === run.protocol && laneRoutes(run, r),
+      (r) => takesTraffic(r, now) && !releaseOutdated(r, now) && r.model === model && r.protocol === run.protocol && laneRoutes(run, r),
     );
     const viaEntry = viaEntryOf(run.request.headers) !== null;
     const rules = run.lane !== null && preference.verifiable ? NO_TRANSLATION : translationRules(snapshot, run.lane !== null, viaEntry);
@@ -409,6 +410,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   const repeatedConnect = new Set<string>();
   let failedOwner: string | null = null;
   let onlyOperator: string | null = null;
+  admitCounts(run, snapshot, routes);
   let repeat: Route | null = null;
   let index = 0;
   let spent = 0;
@@ -433,6 +435,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
       if (route === null) break;
     }
     attempted.add(route.record.endpointId);
+    if (!countable(run, snapshot, route) || !stillLive(route, clock())) continue;
 
     const result = await runRoute(run, {
       route,
@@ -550,9 +553,9 @@ export async function nextRoute(
   avoidOwner: string | null,
   onlyOperator: string | null,
 ): Promise<Route | null> {
-  const remaining = routes.filter((r) => !attempted.has(r.record.endpointId) && (onlyOperator === null || r.record.operator === onlyOperator));
-  if (remaining.length === 0) return null;
   const now = run.deps.clock();
+  const remaining = routes.filter((r) => countable(run, snapshot, r) && stillLive(r, now) && !attempted.has(r.record.endpointId) && (onlyOperator === null || r.record.operator === onlyOperator));
+  if (remaining.length === 0) return null;
   const rests = await shardRestView(run.deps.shardRests, remaining, false, now, run.deps.cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
   // Prefer routes whose `stream: false` circuit is closed and not resting without leasing probes (`probe = false`).
   // Because `count_tokens` never mutates circuits or acquires endpoint permits, and mainstream `stream: true`

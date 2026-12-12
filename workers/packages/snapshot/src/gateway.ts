@@ -18,7 +18,7 @@ import {
   type VideoPricingVersion,
 } from "./offers.ts";
 import type { PrivatePoolOverlay } from "./rate-overlay.ts";
-import { assertSnapshotPreferencesLoaded, routeAvailabilityEnforced, snapshotRoutes, stackRouteNamesOnly, type Snapshot, type SnapshotRoute, type SnapshotRouting } from "./snapshot.ts";
+import { assertSnapshotPreferencesLoaded, routeAvailabilityEnforced, snapshotRoutes, stackRouteNamesOnly, stackSupplyObservationAt, type Snapshot, type SnapshotRoute, type SnapshotRouting } from "./snapshot.ts";
 
 /** A recipient record as the gateway reads it (@gray/content `RecipientRecord`). */
 export interface GatewayRecipient {
@@ -275,6 +275,13 @@ export interface GatewayRouteRecord {
   readonly tag?: RouteTag;
   /** True when live route availability marks this route down (`SnapshotRoute.availabilityDown`). */
   readonly availabilityDown?: true;
+  /** Optional diagnostic evidence. Consumers must call stackSupplyObservationAt on each read. */
+  readonly stackSupplyObservation?: SnapshotRoute["stackSupplyObservation"];
+  /**
+   * Since when its relay has declined every request for the model (`SnapshotRoute.decliningSinceMs`): the model
+   * listings leave the route out; routing does not read it.
+   */
+  readonly decliningSinceMs?: number;
   /** Confirmed `@gray/client-apps` application ids admitted on this route; absent allows all clients. */
   readonly acceptedClients?: readonly string[];
   /** `SnapshotRoute.reservedFor`: set on a route of `GatewayView.poolRoutes` alone, which `poolRoutesOf` reads. */
@@ -476,12 +483,16 @@ function gatewayInputUnitPrices(prices: OfferInputUnitPrices | null | undefined)
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function routeRecord(r: SnapshotRoute, enforceAvailability = true): GatewayRouteRecord | null {
+function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: number): GatewayRouteRecord | null {
   // A route without an approved price serves only non-production fixtures in the server
   // (inference.rs UNQUOTED_CONCURRENCY); the gateway prices every route from its quote.
   const offer = r.offer;
   if (offer === null) return null;
   const t = offer.terms;
+  const expiresAt = Math.min(r.expires, offer.eligible_until) * 1000;
+  const observation = builtAt !== undefined && r.reservedFor === undefined && r.config.lane?.mode === "stack" && r.stackSupplyObservation
+    ? stackSupplyObservationAt(r.stackSupplyObservation, builtAt, Math.min(expiresAt, r.trafficUntilMs ?? Infinity))
+    : undefined;
   return {
     endpointId: r.endpointId,
     credentialGeneration: r.credentialGeneration,
@@ -532,7 +543,7 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true): GatewayRoute
     },
     serviceRegion: t.service_region,
     // The server drops a quote past its eligibility (inference.rs `quote`: eligible_until > now).
-    expiresAt: Math.min(r.expires, offer.eligible_until) * 1000,
+    expiresAt,
     capacityKey: r.capacityKey,
     claims: [...r.config.capabilities],
     proved: capabilityWords(r.capabilities.chat),
@@ -541,8 +552,10 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true): GatewayRoute
     ...(r.behavioralScore === null ? {} : { behavioralScore: r.behavioralScore }),
     lane: laneRelayOf(r.config.lane),
     ...(r.trafficUntilMs === undefined ? {} : { trafficUntil: r.trafficUntilMs }),
+    ...(observation ? { stackSupplyObservation: observation } : {}),
     ...(r.tag === undefined ? {} : { tag: r.tag }),
     ...(enforceAvailability && r.availabilityDown === true ? { availabilityDown: true as const } : {}),
+    ...(r.decliningSinceMs === undefined ? {} : { decliningSinceMs: r.decliningSinceMs }),
     ...(r.acceptedClients === undefined || r.acceptedClients.length === 0 ? {} : { acceptedClients: [...r.acceptedClients] }),
     ...(r.reservedFor === undefined ? {} : { reservedFor: r.reservedFor }),
   };
@@ -658,7 +671,7 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
   for (const r of snapshotRoutes(snapshot)) {
     if (!routeInMode(r, mode)) continue;
     published.push((r.tag?.tier ?? null) === null ? [r.providerRef, r.supplierRef] : [r.providerRef, r.supplierRef, true]);
-    const record = routeRecord(r, enforceAvailability);
+    const record = routeRecord(r, enforceAvailability, snapshot.builtAt);
     if (record !== null) routes.push(record);
   }
   // A snapshot stored before the defaults and the references travelled with it has none.

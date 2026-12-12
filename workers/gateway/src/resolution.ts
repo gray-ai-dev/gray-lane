@@ -4,10 +4,10 @@ import { compareUtf8 } from "@gray/json";
 import { LANE_PROTOCOLS } from "@gray/lane";
 import { type CanonicalRequest, type Protocol, endpointPath, hasMediaInput, isGeneration, reasoningRequested, structured } from "@gray/protocol";
 import { protocolTitle } from "@gray/translation";
-import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS, laneServedKey } from "@gray/snapshot";
+import { laneServedKey } from "@gray/snapshot";
 import { PRESETS, type Preference } from "@gray/routing";
 import { awaitsMode, laneModel, tierAdmitted } from "./preference.ts";
-import { chatFor, type GatewaySnapshot, isVideoOfferRoutable, type ModeCapabilities, type RouteRecord, routeServes, takesTraffic } from "./snapshot.ts";
+import { namesOnly, chatFor, type GatewaySnapshot, isVideoOfferRoutable, type ModeCapabilities, type RouteRecord, routeServes, takesTraffic } from "./snapshot.ts";
 import { listedIn, suggest } from "./catalog.ts";
 import { NO_TRANSLATION, type TranslationRules } from "./translate.ts";
 
@@ -161,7 +161,7 @@ export interface AnthropicCatalogueSnapshot {
  * pair.
  */
 function catalogueHasModel(snapshot: AnthropicCatalogueSnapshot, model: string): boolean {
-  if (snapshot.routes.some((r) => r.model === model && r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS)) return true;
+  if (snapshot.routes.some((r) => r.model === model && !namesOnly(r))) return true;
   if (snapshot.mapped?.some((m) => m.model === model) === true) return true;
   const served = snapshot.laneServed;
   return served !== undefined && LANE_PROTOCOLS.some((p) => Object.hasOwn(served, laneServedKey(model, p)));
@@ -252,7 +252,7 @@ export function unrouted(
   // `serving` / `servingUnexpired` so statically uncovered models (also absent from `snapshot.mapped`) fall through to
   // 404 or 400 `wrong_api_for_model`, while temporarily unservable models (cooling accounts or decline-suppressed, kept
   // in `snapshot.mapped`) still hit the `mapped` check below and answer 503 with `Retry-After`.
-  const serving = routes.filter((r) => r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS);
+  const serving = routes.filter((r) => !namesOnly(r));
   const servingUnexpired = serving.filter((r) => routeServes(r.expiresAt, nowMs));
   // Live: the routes that may get traffic (including the Video v2.5 wire-flag eligibility guard). One past its traffic
   // limit or blocked by `LANE_VIDEO_V25_WIRE=off` proves nothing and names no path: no request reaches it.

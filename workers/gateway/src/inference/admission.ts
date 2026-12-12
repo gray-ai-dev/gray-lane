@@ -20,7 +20,8 @@ import { decisionOverlay, rewriteDecisions } from "../lane/plan.ts";
 import { withheldTiming } from "../withheld.ts";
 import { safeAmount } from "../money.ts";
 import type { ParsedRequest } from "../parse.ts";
-import { type Route, priceRoutes, pricingRefusalError, rankKeyOf, screenConstraints } from "../routes.ts";
+import { shardRestView } from "../rests.ts";
+import { type Route, type UtilityAsk, priceRoutes, pricingRefusalError, rankKeyOf, relaxedAsk, screenConstraints, utilityRoutesOf } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
@@ -28,7 +29,7 @@ import { geminiCapRequired, stackCapRequired } from "./errors.ts";
 import { admissionTiming, releaseDetail, releaseHold, releasingHold, timing } from "./hold.ts";
 import { poolUnavailable } from "./pool-unavailable.ts";
 import { inspected, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
-import { type RankInput, type RankedPlan, preferenceRefusedFactsOf, rankPlan } from "./ranking.ts";
+import { type RankInput, type RankedPlan, preferenceRefusedFactsOf, rankedParams, rankPlan } from "./ranking.ts";
 import { upstreamPromptUnits } from "./request-body.ts";
 import { type SizingRun, admitRefusal, pricingOptionsFor, size } from "./sizing.ts";
 import { stackPlan } from "./stack-peer.ts";
@@ -150,7 +151,7 @@ export async function admitPlanned(
   const protocol = run.protocol;
   const keys = await requestKeys(run, key);
   if (keys instanceof ApiError) return final(refuse(run, keys, "idempotency"));
-  const priced = pricedRoutes(run, snapshot, parsed, canonical, eligible, billed, keys.requestKey);
+  const priced = await pricedRoutes(run, snapshot, parsed, canonical, eligible, billed, keys.requestKey);
   if ("kind" in priced) return priced;
   const untrusted = trustRequest(run, parsed, canonical);
   if (untrusted !== null) return untrusted;
@@ -270,7 +271,7 @@ async function requestKeys(run: AdmissionRun, key: KeyRecord): Promise<Pick<Admi
  * The routes priced by the body the upstream executes, those the request's constraints and price cap exclude screened
  * out and priced again; the model's refusal when no route is left at a price the request can afford.
  */
-function pricedRoutes(
+async function pricedRoutes(
   run: AdmissionRun,
   snapshot: GatewaySnapshot,
   parsed: ParsedRequest,
@@ -278,7 +279,7 @@ function pricedRoutes(
   eligible: Eligible,
   billed: () => ReturnType<typeof billedInputOf>,
   requestKey: string,
-): ModelResult | Pick<AdmitInput, "units" | "upstreamProto" | "compacts" | "features" | "initial" | "excluded"> {
+): Promise<ModelResult | Pick<AdmitInput, "units" | "upstreamProto" | "compacts" | "features" | "initial" | "excluded">> {
   const { cfg, clock } = run.deps;
   const feeBps = run.facts.privatePoolFeeBps ?? cfg.platformFeeBps;
   const protocol = run.protocol;
@@ -328,23 +329,26 @@ function pricedRoutes(
   // below are sized over the others alone, as over the routes within the customer's max price, and the formula, which
   // ranks every route, still names them (review r17-gateway-5 finding 31; the server's `screen_routes`). When they pass
   // none, the formula's ranking refuses the model.
-  const screened = screenConstraints(
-    snapshot,
-    initialRoutes,
-    {
-      params: run.routing.routingParams,
-      policy: snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY,
-      seed: requestKey,
-      sessionHit: false,
-      reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
-      contextTokens: snapshot.models[canonical.model]?.window ?? null,
-      generative: true,
-    },
-    clock(),
-    run.facts.stream === true,
-    run.rankRegionOf,
-    rankingFeedAt(run),
-  );
+  const strict: UtilityAsk = {
+    params: rankedParams(run),
+    policy: snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY,
+    seed: requestKey,
+    sessionHit: false,
+    reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
+    contextTokens: snapshot.models[canonical.model]?.window ?? null,
+    generative: true,
+  };
+  // Only the second model pass may relax a preset. Include its non-resting
+  // fallback in the rate bound before any permit, even if a resting route
+  // passes the original floor. Ranking rechecks the current rests on refits.
+  const stream = run.facts.stream === true;
+  const rests = run.routing.relaxFloor && !run.routing.routingStated.minAvailability && strict.params.minAvailability !== null
+    ? await shardRestView(run.deps.shardRests, initialRoutes, stream, clock(), cfg.endpointReportMs, snapshot.version, run.rankRegionOf)
+    : null;
+  const now = clock();
+  const utility = utilityRoutesOf(snapshot, initialRoutes, now, stream, run.rankRegionOf, rankingFeedAt(run));
+  const relaxed = rests === null ? null : relaxedAsk(strict, utility, rests, now);
+  const screened = screenConstraints(initialRoutes, relaxed ?? strict, utility, stream, run.rankRegionOf);
   const excluded = screened.excluded;
   if (excluded.length > 0) {
     const passingRecords = screened.passing.map((r) => r.record);

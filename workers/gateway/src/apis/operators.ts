@@ -2,6 +2,7 @@
  * The route after a failed model API attempt (`ModelApiRun`, apis.ts): another operator's at once, or the same
  * operator's after a wait and from the workspace's retry budget.
  */
+import { dispatchRoute, type AdmittedRoute } from "../route-admission.ts";
 import { DECLINE_REST_MAX_BACKOFF_MS, type BlockLease, type PermitToken } from "@gray/endpoint";
 import { classCost, stopOfSkip, timeLeftNeededMs, waitMs, type Stop } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
@@ -40,7 +41,7 @@ export async function otherOperator(
   const awaiting: { readonly route: Route; readonly until: number }[] = [];
   // The first permit at `route` (the head's, asked beside admission, when it is the head), or what a cold pass's
   // repeat asks of the shard its pass asked.
-  const permit = async (route: Route): Promise<HeadPermit> => {
+  const permit = async (route: AdmittedRoute<Route>): Promise<HeadPermit> => {
     const fromHead = first && route === head && held.permit !== null ? held.permit : null;
     if (fromHead !== null) held.permit = null;
     const cold = run.coldRepeatAt !== null && run.coldRepeatAt.route.record.endpointId === route.record.endpointId ? run.coldRepeatAt : null;
@@ -52,7 +53,7 @@ export async function otherOperator(
         : cold.elsewhere
           ? { shard: await otherShard(run.deps.endpointCounts, route.record.capacityKey, run.deps.region, run.deps.cfg.endpointRootLocationHint, run.requestKey!, run.permitAttempts, cold.shard) }
           : { awaitLease: true as const, shard: cold.shard };
-    return fromHead !== null ? await fromHead : await acquire(run, route.record, run.requestKey!, deadline - clock(), { first, ...(cold === null ? {} : repeatAt ?? { awaitLease: true as const }) });
+    return fromHead !== null ? await fromHead : await acquire(run, route, run.requestKey!, deadline - clock(), { first, ...(cold === null ? {} : repeatAt ?? { awaitLease: true as const }) });
   };
   // A permit `route`'s breaker refused (its circuit, its probe out, a rest): when that refusal ends, the probe's hold on
   // waiting requests (`awaitedMs`, not when the shard asks its root again), or the cooldown; of a rest, the later of
@@ -71,7 +72,7 @@ export async function otherOperator(
   // Whether `route`'s circuit or a rest keeps it out, as its shard says, before it is passed over for another reason
   // (inference.ts `DispatchEnv.circuitOf`): the server's ranking leaves such a route out first, so a request whose
   // every route is refused by its breaker ends as that, not as a supplier's block. A permit it gets goes back unsent.
-  const keptOut = async (route: Route): Promise<boolean> => {
+  const keptOut = async (route: AdmittedRoute<Route>): Promise<boolean> => {
     const acquired = await permit(route);
     if (acquired.ok) {
       run.ctx.waitUntil(releasePermit(endpoints(run), run.deps.region, acquired.permit, { kind: "not_counted", reason: "not_dispatched" }, false));
@@ -108,9 +109,10 @@ export async function otherOperator(
         return "passed";
       }
       const ranked = [...ranking.ordered];
-      const left = new Map(remaining.filter((r) => !ranked.includes(r)).map((r) => [r.record.endpointId, r]));
+      const kept = "kept" in ranking ? ranking.kept : remaining;
+      const left = new Map(kept.filter((r) => !ranked.includes(r)).map((r) => [r.record.endpointId, r]));
       const order = { ...orderedOf(ranking.result), unselected: "utility" in ranking ? unselectedOf(ranking.utility, ranking.routes) : null };
-      const leases = routeProbeLeases(snapshot, clock(), remaining, run.stream, run.rankRegionOf);
+      const leases = routeProbeLeases(snapshot, clock(), kept, run.stream, run.rankRegionOf);
       const leased = await settleHead(leases, planPreference<Route>(run.preference), order.leased, null, order.due, false, NO_ISSUER, left, ranked, run.requestKey!, clock());
       // The re-ranked head's lease is the request's until its attempt goes, as the plan's head's (inference.ts).
       await run.heldProbe.hold(leased, leases, run.requestKey!);
@@ -120,6 +122,10 @@ export async function otherOperator(
         for (const r of remaining) d.tried.passed.add(r.record.endpointId);
         return "passed";
       }
+    }
+    if (!dispatchRoute(run, snapshot, route)) {
+      passRoute(run, d, route, "route_inactive");
+      continue;
     }
     // A route whose supplier's gate holds the request off goes after every other route and every repeat, and
     // as that last resort is passed over (inference.ts `otherOperator`).
@@ -187,6 +193,7 @@ export async function sameOperator(
 ): Promise<{ readonly kind: "acquired"; readonly permit: PermitToken; readonly backoffMs: number; readonly retest: BlockLease | null } | { readonly kind: "stop"; readonly stop: Stop; readonly circuit?: true }> {
   const { cfg, clock } = run.deps;
   const target = choice.target;
+  if (!dispatchRoute(run, run.snapshot, target)) return { kind: "stop", stop: stopOfSkip("route_inactive") };
   const config = d.plan.retry;
   const waited = waitMs(choice.outcome, d.waits(target.record.operator), config, Math.random());
   if (!waited.ok) return { kind: "stop", stop: waited.stop };
@@ -235,9 +242,10 @@ export async function sameOperator(
   if (run.presence.gone) return giveBack("client_left");
   if (clock() >= deadline) return giveBack("deadline");
   if (!api.stream && timeLeftNeededMs(choice.outcome, undefined, false, true) > deadline - clock()) return giveBack("time_left");
+  if (!dispatchRoute(run, run.snapshot, target)) return giveBack(stopOfSkip("route_inactive"));
   const gate = d.passGate(target);
   if (!gate.ok) return giveBack("account_block");
-  const acquired = await acquire(run, target.record, requestKey, deadline - clock(), { retryTicket: ticket, shard, attempt });
+  const acquired = await acquire(run, target, requestKey, deadline - clock(), { retryTicket: ticket, shard, attempt });
   if (!acquired.ok) {
     if (gate.lease !== null) run.gates.drop(gate.lease);
     const label = skipLabel(acquired.reason);

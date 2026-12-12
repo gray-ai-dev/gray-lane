@@ -25,6 +25,7 @@ import type { PreferenceFacts } from "../preference.ts";
 import type { PreferenceLevelFacts, RoutingFacts, StatedRouting } from "../request-routing.ts";
 import type { RestFilings } from "../rests.ts";
 import type { AnswerShare, Retained } from "../retained.ts";
+import type { AdmittedRoute } from "../route-admission.ts";
 import type { Route, UtilityAsk } from "../routes.ts";
 import type { clientFields, AdmissionStage, AttemptRecord, BillingOutcome, CandidateRecord, FreeReason, RequestOutcome, RetryEvent } from "../sinks.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
@@ -64,7 +65,7 @@ export interface MediaCandidate {
 export interface Attempt {
   readonly candidate: MediaCandidate;
   /** The candidate as the dispatcher reads it. */
-  readonly route: Route;
+  readonly route: AdmittedRoute<Route>;
   readonly index: number;
   readonly permit: PermitToken;
   readonly startedAt: number;
@@ -197,7 +198,7 @@ export interface ApiRunCore {
   ranked: boolean;
   routingEvidence: RoutingEvidence | null;
   eligibleRoutes: number;
-  kept: ReadonlySet<string>;
+  kept: readonly AdmittedRoute<Route>[];
   readonly pattern: Pattern;
   rankingBaseAgeMs: number | null;
   readonly routeRefusals: { endpointId: string; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[];

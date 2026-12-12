@@ -17,6 +17,7 @@ export * from "./availability.ts";
 export * from "./cache.ts";
 export * from "./capabilities.ts";
 export * from "./control.ts";
+export * from "./declining.ts";
 export * from "./endpoint-route.ts";
 export * from "./evidence.ts";
 export * from "./expiry.ts";

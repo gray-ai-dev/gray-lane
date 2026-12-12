@@ -370,7 +370,7 @@ export function stackRulesDigest(document: StackRulesDocument): string {
 }
 
 /** The panel's rules as the wire's numbers check them (a stored value that no longer fits throws). */
-export function checkedRulesDocument(document: StackRulesDocument): StackRulesDocument {
+export function checkedRulesDocument(document: unknown): StackRulesDocument {
   const parsed = rulesDocumentSchemaOf(numberInt).safeParse(document);
   if (!parsed.success) throw new BridgeWireError("invalid_document", parsed.error.issues[0]?.path.map(String).join(".") ?? null, "the cooling rules are not their wire shape");
   return parsed.data as StackRulesDocument;

@@ -370,6 +370,13 @@ export interface RouteAttempt {
   /** Optional relay-local 4xx HTTP status (`400..499`) when `code === "relay_error_status"` (N4). */
   readonly relayStatus?: number;
   /**
+   * The form of a pre-dial decline (`code === "relay_declined"`), as the relay's container answered it
+   * (`@gray/lane-wire` `end.decline_status`): 503 for `relay_declined`, 429 for `stack_account_cooling` (accounts
+   * cooling). Absent where the stack VM did not send it, on a decline egress held (`end.decline_held`, #2084), and from a
+   * gateway before it. The declining-route read (@gray/snapshot declining.ts) counts no 429 form.
+   */
+  readonly declineStatus?: number;
+  /**
    * True when the dispatcher checked and admitted this request against a non-empty `accepted_clients`
    * allowlist on this route (B2). Omitted on unrestricted routes and pre-filter entries.
    */
@@ -939,6 +946,14 @@ function routeAttemptRelayStatusOf(code: string | undefined, v: unknown): { read
   return { relayStatus: v };
 }
 
+/** The decline forms' statuses (`@gray/lane-wire` `PEER_DECLINE_STATUSES`), kept only on a `relay_declined` attempt. */
+export const ROUTE_ATTEMPT_DECLINE_STATUSES: readonly number[] = Object.freeze([429, 503]);
+
+function routeAttemptDeclineStatusOf(code: string | undefined, v: unknown): { readonly declineStatus?: number } {
+  if (code !== "relay_declined" || typeof v !== "number" || !ROUTE_ATTEMPT_DECLINE_STATUSES.includes(v)) return {};
+  return { declineStatus: v };
+}
+
 /** A row's `routeAttempts`, each exactly a `RouteAttempt` with its closed words; members it does not know are not kept. */
 export function parseRouteAttempts(v: unknown): RouteAttempt[] {
   if (!Array.isArray(v)) throw new InvalidRow("routeAttempts", "must be an array");
@@ -974,7 +989,7 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       // Optional closed-list attempt code (never free text; coerces free text to `"unknown"`).
       ...(() => {
         const coded = routeAttemptCodeOf(o.code);
-        return { ...coded, ...routeAttemptRelayStatusOf(coded.code, o.relayStatus) };
+        return { ...coded, ...routeAttemptRelayStatusOf(coded.code, o.relayStatus), ...routeAttemptDeclineStatusOf(coded.code, o.declineStatus) };
       })(),
       ...(o.clientAdmitted === true ? { clientAdmitted: true } : {}),
       ...(isFreeDisconnectClass(o.freeDisconnectClass) ? { freeDisconnectClass: o.freeDisconnectClass } : {}),
@@ -1013,6 +1028,7 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   estimatedOutputTps: "estimated_output_tps",
   code: "code",
   relayStatus: "relay_status",
+  declineStatus: "decline_status",
   clientAdmitted: "client_admitted",
   freeDisconnectClass: "free_disconnect_class",
 });

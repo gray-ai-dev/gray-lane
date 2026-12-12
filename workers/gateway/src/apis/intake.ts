@@ -21,7 +21,7 @@ import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registere
 import { listFilter, preferenceLevels, statedOf } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
 import { rankKeyOf, regionMatches, releaseOutdated, withinMaxPrice, comparedRates } from "../routes.ts";
-import { type GatewaySnapshot, isVideoOfferRoutable, type KeyRecord, type RouteRecord, routeServes, snapshotTiming } from "../snapshot.ts";
+import { type GatewaySnapshot, isVideoOfferRoutable, type KeyRecord, type RouteRecord, takesTraffic, snapshotTiming } from "../snapshot.ts";
 import type { MediaCandidate, ApiRunCore } from "./state.ts";
 import { encoder, hexDigest, contract, streams } from "./pure.ts";
 import { videoIo } from "./io.ts";
@@ -268,9 +268,8 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   const now = clock();
   const live = snapshot.routes.filter(
     (r) =>
-      routeServes(r.expiresAt, now) &&
+      takesTraffic(r, now) &&
       !releaseOutdated(r, now) &&
-      r.availabilityDown !== true &&
       r.model === api.model &&
       r.protocol === run.protocol &&
       tierAdmitted(run.preference, r) &&

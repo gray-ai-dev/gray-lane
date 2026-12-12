@@ -36,7 +36,7 @@ import { stackCut } from "./stack-peer.ts";
 import { laneCodexBuffered, laneCodexRoute } from "./lane-attempt.ts";
 import { bodyPastOutputLimit, commit, endAttempt, lateChecks, leftDetail } from "./attempt.ts";
 import { type SendRun, laneTap } from "./send.ts";
-import { abandon, answerLimitCut, capHeaders, heldLimitAlert, modelHeader } from "./stream.ts";
+import { abandon, answerLimitCut, capHeaders, heldLimitAlert, modelHeader, poolHeader } from "./stream.ts";
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
 import { attachModelCheckAttemptHeaders, droppedHeader, droppedNull, errorResponse, inspected, record, refuse } from "./record.ts";
 import { holdToolIds } from "./tool-call-ids.ts";
@@ -94,6 +94,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       if (run.protocol === "anthropic_messages") h.set("request-id", run.requestId);
       capHeaders(run, h);
       modelHeader(run, h);
+      poolHeader(run, h);
       droppedHeader(run, h);
       return h;
     };
@@ -625,6 +626,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   for (const [name, value] of Object.entries(translation.headers())) headers.set(name, value);
   capHeaders(run, headers);
   modelHeader(run, headers);
+  poolHeader(run, headers);
   droppedHeader(run, headers);
   headers.set("content-length", String(bytes.length));
   // The bytes and their parse are not needed past here; the translated answer goes at its client's
@@ -833,6 +835,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   if (run.protocol === "anthropic_messages") headers.set("request-id", run.requestId);
   capHeaders(run, headers);
   modelHeader(run, headers);
+  poolHeader(run, headers);
   droppedHeader(run, headers);
   headers.set("content-length", String(bytes.length));
   // The parse is not needed past here; the bytes stay held until the client took them (as `translatedAnswer`).

@@ -11,7 +11,6 @@ import type { RateBound } from "@gray/holds";
 import type { JsonObject } from "@gray/json";
 import { type CanonicalRequest, NO_PRICING_FEATURES, type Protocol, type RequestedPricingFeatures, extractPricingFeatures, requestCompacts } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type RoutingPoolFallback, type RoutingPoolFallbackReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
-import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS } from "@gray/snapshot";
 import { type PrivatePoolFallbackRoutes, resolvePrivatePoolEntry } from "@gray/snapshot/rate-overlay";
 import { admissionOutputCap, selectTranslation, translationTargets } from "@gray/translation";
 import { billedInputOf, bodyWithoutPreviousResponseId, ownBodyHasMedia } from "../billed.ts";
@@ -25,7 +24,7 @@ import { listFilter } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
 import { CLIENT_NOT_ACCEPTED, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type Route, type UtilityAsk, capable, constraintsExcludeAll, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
-import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, routeServes } from "../snapshot.ts";
+import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, namesOnly, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryRulesWithout, translationRules } from "../translate.ts";
 import { type AdmissionRun, admit } from "./admission.ts";
 import { preferenceRefusedFactsOf } from "./ranking.ts";
@@ -164,7 +163,7 @@ function resolveTranslationTargets(
   // keeps its own answer. A body not read whole, which no translation takes, and a continuation of an earlier
   // response, which no translation carries, keep the native answer too.
   if (laneMode && !run.routing.preference.verifiable && parsed.whole && rules.upstreams(canonical.model, protocol) === undefined && !continuesEarlierResponse(protocol, pinBody)) {
-    const offered = (r: RouteRecord) => routeServes(r.expiresAt, now) && r.availabilityDown !== true && r.trafficUntil !== STACK_UNCOVERED_TRAFFIC_UNTIL_MS && r.model === canonical.model && r.protocol === protocol && tierAdmitted(run.routing.preference, r);
+    const offered = (r: RouteRecord) => routeServes(r.expiresAt, now) && r.availabilityDown !== true && !namesOnly(r) && r.model === canonical.model && r.protocol === protocol && tierAdmitted(run.routing.preference, r);
     if (snapshot.routes.some(offered) && !snapshot.routes.some((r) => offered(r) && capable(r, canonical, false))) rules = entryRulesWithout(snapshot, canonical.model, protocol);
   }
   const targets = translationTargets(rules, laneMode || viaEntry ? "off" : cfg.translationFallback, canonical.model, protocol, responsesMapped, live, laneMode ? "entry" : "operator");

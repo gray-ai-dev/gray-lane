@@ -72,7 +72,7 @@ const withoutInSession = ({ inSession: _inSession, ...a }: RouteAttempt): RouteA
 const hasInSession = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.inSession !== undefined) === true;
 
 /** A route attempt without `code` / `relayStatus` (closed-list attempt code + relay 4xx status): what a bridge before Z24 knows. */
-const withoutAttemptCode = ({ code: _code, relayStatus: _relayStatus, ...a }: RouteAttempt): RouteAttempt => a;
+const withoutAttemptCode = ({ code: _code, relayStatus: _relayStatus, declineStatus: _declineStatus, ...a }: RouteAttempt): RouteAttempt => a;
 
 /** A row whose document carries `code` or `relayStatus` on any route attempt. */
 const hasAttemptCode = (row: RequestIndexMessage["rows"][number]): boolean =>
@@ -84,6 +84,12 @@ const withoutFreeDisconnectClass = ({ freeDisconnectClass: _cls, ...a }: RouteAt
 /** A row whose document carries `freeDisconnectClass` on any route attempt. */
 const hasFreeDisconnectClass = (row: RequestIndexMessage["rows"][number]): boolean =>
   row.routeAttempts?.some((a) => a.freeDisconnectClass !== undefined) === true;
+
+/** A route attempt without its decline's form (`declineStatus`, #2116 follow-up): what a bridge before it knows. */
+const withoutDeclineStatus = ({ declineStatus: _declineStatus, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `declineStatus` on any route attempt. */
+const hasDeclineStatus = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.declineStatus !== undefined) === true;
 
 /** A row whose routing record carries `pool_fallback` (design note item 8): a bridge before it refuses it. */
 const hasPoolFallback = (row: RequestIndexMessage["rows"][number]): boolean =>
@@ -104,11 +110,12 @@ function withoutDispatchSkip<R extends object>(routing: R): R {
 }
 
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
- * was taken, the newest member first: `pool_fallback` on `routing` (a bridge before the dark pool lane fallback),
+ * was taken, the newest member first: its route attempts' `declineStatus` (a bridge before 2026-12-12 refuses it),
+ * `pool_fallback` on `routing` (a bridge before the dark pool lane fallback),
  * `dispatch_skip` on `routing`, `freeDisconnectClass` (#1691 / Z26), its route
  * attempts' closed-list `code`, delivered images (r25), recorded routing estimates (r29), `inSession` (r28), then its
  * routing records' `checks`. Null when the failure is another, or no row carries a member of that kind: the failure
@@ -124,6 +131,9 @@ type Downgrade = "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(hasDeclineStatus)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutDeclineStatus) })), downgrade: "decline_status" };
+  }
   if (message.rows.some(hasPoolFallback)) {
     return { message: rows((row) => (hasPoolFallback(row) ? { ...row, routing: withoutPoolFallback(row.routing!) } : row)), downgrade: "pool_fallback" };
   }

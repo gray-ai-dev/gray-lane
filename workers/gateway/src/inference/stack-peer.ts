@@ -500,7 +500,11 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
       // `upstream_model_unavailable` with Retry-After, retryable (`Dispatcher.heldByEveryRoute`).
       const heldDecline = outcome.declineHeld === true && outcome.declineRetryAfterMs === undefined;
       const refusedPreDial = !heldDecline && outcome.declineRetryAfterMs === undefined && outcome.declineStatus === RELAY_DECLINED_STATUS;
-      failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, true, outcome.declineRetryAfterMs, true, declineCode, false, outcome.relayStatus, refusedPreDial, false, heldDecline ? modelUnavailable(model) : undefined, refusedPreDial ? modelUnavailable(model) : undefined);
+      // The decline's form on its record (`declineStatus`): the declining-route rule (@gray/snapshot declining.ts) counts
+      // no 429 `stack_account_cooling` form. A decline egress held is the model held, which the rule counts, whatever
+      // form the container answered it in: it records none.
+      const declineStatus = heldDecline || declineCode !== attemptCode ? undefined : outcome.declineStatus;
+      failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, true, outcome.declineRetryAfterMs, true, declineCode, false, outcome.relayStatus, refusedPreDial, false, heldDecline ? modelUnavailable(model) : undefined, refusedPreDial ? modelUnavailable(model) : undefined, declineStatus);
       return { kind: "continue" };
     }
     // Route availability failure (relay-side `not_dialed` answer, route misconfiguration, or unknown code fail-closed):

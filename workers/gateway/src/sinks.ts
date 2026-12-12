@@ -18,6 +18,7 @@ import {
   MAX_ROW_ATTEMPTS,
   MAX_ROW_ROUTES,
   REQUEST_INDEX_FORMAT,
+  ROUTE_ATTEMPT_DECLINE_STATUSES,
   type RetryClass,
   outboxEvents,
   outboxKey,
@@ -314,6 +315,8 @@ export interface AttemptRecord {
   readonly routeAttemptCode?: RouteAttemptCode;
   /** Container HTTP status on `relay_error_status` (in-memory only for authenticated model-check header emission, never serialized). */
   readonly routeAttemptRelayStatus?: number;
+  /** The decline's form on a `relay_declined` attempt (`end.decline_status`: 503 or 429), recorded as the route attempt's `declineStatus`. */
+  readonly routeAttemptDeclineStatus?: number;
 }
 
 /**
@@ -451,8 +454,8 @@ export function constraintSkips(utility: UtilityEvidence, endpointOf: (key: stri
 /**
  * `routing_candidates` from the formula's evidence (`utility_candidates`): the routes of the plan's `order` (rank keys),
  * at most MAX_CANDIDATES, each with its `ln U` as its score, the source of the TTFT it was scored at as its stage (at
- * `percentile`), its cumulative TTFT samples (`samplesOf`), its effective availability as its success rate, the TTFT it was
- * scored at, its `c_workload` in micro-USD (rounded half up) and its reasons: `window` or `outside`, then the plan's own
+ * `percentile`), its cumulative TTFT samples (`samplesOf`), its effective availability as its success rate, its median TTFT,
+ * its `c_workload` in micro-USD (rounded half up) and its reasons: `window` or `outside`, then the plan's own
  * (`reasonsOf`: `session`, `probe`, `unselected`, `order`, `account_block_steered`). A key the evidence does not hold (a
  * probe, a trial) is the stage `circuit`, without the formula's columns.
  */
@@ -469,7 +472,6 @@ export function utilityCandidates(
     const reasons = [...(route === undefined ? [] : [route.inWindow ? "window" : "outside"]), ...reasonsOf(key)];
     const samples = Math.min(samplesOf(key), U32_MAX);
     if (route === undefined) return { endpointId: endpointOf(key), stage: "circuit", score: null, samples, successRate: null, ttftP50Ms: null, latencyP95Ms: null, quotedMicrousd: null, reasons };
-    const ttft = route.metrics.ttftMs[percentile];
     const source: MetricSource = percentile === "p99" ? route.metrics.source.ttftP99 : route.metrics.source.ttft;
     const micro = Math.round(route.cWorkload * 1_000_000);
     return {
@@ -478,7 +480,7 @@ export function utilityCandidates(
       score: route.lnU,
       samples,
       successRate: route.metrics.availability,
-      ttftP50Ms: ttft,
+      ttftP50Ms: route.metrics.ttftMs.p50,
       latencyP95Ms: null,
       quotedMicrousd: micro >= 0 && micro <= Number.MAX_SAFE_INTEGER ? micro : null,
       reasons,
@@ -976,6 +978,7 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       a.routeAttemptRelayStatus <= 499
         ? a.routeAttemptRelayStatus
         : undefined;
+    const declineStatus = code === "relay_declined" && typeof a.routeAttemptDeclineStatus === "number" && ROUTE_ATTEMPT_DECLINE_STATUSES.includes(a.routeAttemptDeclineStatus) ? a.routeAttemptDeclineStatus : undefined;
     out.push({
       endpointId: a.endpointId,
       model,
@@ -993,6 +996,8 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       // Closed-list attempt code (`ROUTE_ATTEMPT_CODES`, N3) and optional relay 4xx status (N4), never free text.
       ...(code === undefined ? {} : { code }),
       ...(relayStatus === undefined ? {} : { relayStatus }),
+      // The decline's form (`declineStatus`): the declining-route rule counts no 429 `stack_account_cooling` form.
+      ...(declineStatus === undefined ? {} : { declineStatus }),
     });
   }
   const sliced = out.slice(-MAX_ROW_ATTEMPTS);

@@ -25,6 +25,7 @@ import {
   type StackMassUnavailableIncident,
   type StackMassUnavailableState,
 } from "./availability.ts";
+import { declineRunKey } from "./declining.ts";
 import { both, capabilityWords, CLAIM_WORDS, fromClaims, mappingCapabilities, NO_CAPABILITIES, type Capabilities } from "./capabilities.ts";
 import { endpointRow, parseVerification, providerRef, registeredRefs, supplierRef, type EndpointConfig, type ModelMapping, type ProviderEndpoint, type VerificationRecord } from "./control.ts";
 import { parseSignedProbeReport, probeEvidence, type ModeCapabilities, type ProbeEvidence } from "./evidence.ts";
@@ -197,6 +198,14 @@ export interface SnapshotRoute {
    * can still probe recovery.
    */
   readonly availabilityDown?: true;
+  /** Opt-in diagnostic only. Never a traffic deadline or an availability decision. */
+  readonly stackSupplyObservation?: StackSupplyObservation;
+  /**
+   * When its relay has declined every request for the route's model since then (src/declining.ts `decliningVerdict`):
+   * the listing (`/v1/models`, the Playground, the public catalog) leaves the route out. Routing ignores it: a decline
+   * never rests, cools or excludes a route (the owner's 12-08 rule), so the route still gets its pre-dial try.
+   */
+  readonly decliningSinceMs?: number;
   /**
    * True for a confidential stack route whose current binding holds a passing daily model check
    * (`control_verifications`), so the catalog reports `verification.status: "passed"` instead of `"not_checked"`.
@@ -635,11 +644,36 @@ export interface SnapshotWorkspace {
  */
 export type StackCoverageStanding = "serving" | "temporary" | "absent";
 
+export const STACK_REPORT_FRESH_MS = 3 * 60_000;
+
+/** A report can remain in a cached snapshot far longer than its evidence is useful. */
+export interface StackSupplyObservation {
+  readonly reason: "accounts_cooling" | "credential_expired";
+  readonly observedAtMs: number;
+  readonly evidenceExpiresAtMs: number;
+}
+
+/** Read at time of use. Rebuild the allowlisted value rather than forwarding arbitrary signed fields. */
+export function stackSupplyObservationAt(
+  value: StackSupplyObservation | undefined, nowMs: number, trafficEndMs = Infinity,
+): StackSupplyObservation | undefined {
+  if (!value || !Number.isSafeInteger(nowMs)) return;
+  const { reason, observedAtMs, evidenceExpiresAtMs } = value;
+  if (reason !== "accounts_cooling" && reason !== "credential_expired") return;
+  if (!Number.isSafeInteger(observedAtMs) || observedAtMs < 1_000_000_000_000 || observedAtMs > nowMs ||
+      !Number.isSafeInteger(evidenceExpiresAtMs) || evidenceExpiresAtMs > observedAtMs + STACK_REPORT_FRESH_MS) return;
+  const end = Math.min(evidenceExpiresAtMs, trafficEndMs);
+  if (Number.isSafeInteger(end) && nowMs < end) return { reason, observedAtMs, evidenceExpiresAtMs: end };
+}
+
 /**
  * Predicate of a stack endpoint's relay, base URL and mapping's upstream model at `nowMs`. Boolean return values map
  * `true` to `"serving"` and `false` to `"absent"`.
  */
-export type StackCoveragePredicate = (relayId: string, baseUrl: string, upstreamModel: string) => boolean | StackCoverageStanding;
+export interface StackCoveragePredicate {
+  (relayId: string, baseUrl: string, upstreamModel: string): boolean | StackCoverageStanding;
+  observation?(relayId: string, baseUrl: string, upstreamModel: string): StackSupplyObservation | undefined;
+}
 
 /** Shared stack-check readiness published by `MaintenanceDO` (`lane_stack_check_readiness`, N2). */
 export interface StackCheckReadiness {
@@ -720,8 +754,8 @@ export interface SnapshotReader {
    */
   stackCoverage?(relayIds: readonly string[], nowMs: number): Promise<StackCoveragePredicate>;
   /**
-   * What the VM deployments of the relay stacks `relayIds` serve (`StackDeploymentStanding`, gray-jobs
-   * src/stack-coverage.ts `stackDeploymentStanding` over the console's lane_stack_deployments): a relay whose deployment
+   * What the VM deployments of the relay stacks `relayIds` serve (`StackDeploymentStanding`, @gray/lane-wire
+   * `stackDeploymentStanding` over the console's lane_stack_deployments): a relay whose deployment
    * is gone — or has no deployment row at all (fail-closed) — publishes no route, one whose VM is starting or failed
    * publishes its routes to name it alone. A reader that omits `stackDeployments` (minimal unit-test mocks) treats
    * relays as serving and judges them by `stackCoverage` alone.
@@ -747,6 +781,12 @@ export interface SnapshotReader {
     nowMs: number,
     restrictedLapses?: ReadonlyMap<string, RestrictedRouteLapseState>,
   ): Promise<ReadonlyMap<string, RouteAvailabilitySummary>>;
+  /**
+   * The routes of `endpointIds` whose relay declines every request for their model (src/declining.ts), keyed by
+   * `declineRunKey(endpointId, model, protocol)`, each with the time it has done so since. A reader without it lists
+   * every route.
+   */
+  decliningRoutes?(endpointIds: readonly string[], nowMs: number): Promise<ReadonlyMap<string, number>>;
   /**
    * Up to 4 recent verification rows per binding (`RECENT_ENDPOINT_VERIFICATIONS_SQL`, newest-first) for
    * `endpointIds`, used for the 2-consecutive-failed-checks availability rule. When omitted, `buildSnapshot`
@@ -1716,6 +1756,8 @@ export async function buildSnapshot(
   const trackRestrictedLapses =
     correlationOptions.previousRestrictedLapses !== undefined || correlationOptions.onRestrictedLapsesChange !== undefined;
   const previousRestrictedLapses = correlationOptions.previousRestrictedLapses ?? new Map<string, RestrictedRouteLapseState>();
+  const decliningRoutes =
+    publishedEndpointIds.length > 0 && reader.decliningRoutes ? await reader.decliningRoutes(publishedEndpointIds, nowMs) : new Map<string, number>();
   const routeAvailability =
     publishedEndpointIds.length > 0 && reader.routeAvailability
       ? await reader.routeAvailability(publishedEndpointIds, nowMs, trackRestrictedLapses ? previousRestrictedLapses : undefined)
@@ -1809,6 +1851,11 @@ export async function buildSnapshot(
       }
       const stackVerified = stack && routePass(e, m, evidence, at) !== undefined;
       const capabilities = lane ? laneRouteCapabilities(e, m.protocol, reference?.capabilities?.(m.requested_model) ?? null) : routeCapabilities(e, m.protocol, v!, proofs.get(v!.id));
+      const expires = lane ? (quote === null ? 0 : Math.min(snapshot.expires_at, quote.eligible_until)) : found!.expires;
+      const observation = !uncovered && !reserved(e.id) && e.config.lane?.mode === "stack" && covered?.observation
+        ? stackSupplyObservationAt(covered.observation(e.config.lane.relay_id, e.config.base_url, m.upstream_model),
+            nowMs, Math.min(expires * 1000, trafficUntilMs ?? Infinity))
+        : undefined;
       routes.push({
         capacityKey: capKey,
         endpointId: e.id,
@@ -1823,7 +1870,8 @@ export async function buildSnapshot(
         // A lane relay's route stands on its approved offer's eligibility (there is no verification to
         // expire), but never outlives the signed snapshot that lists it: a rebuild that stops must age the
         // lane's routes out like a direct route's. A direct route also ends with its current pass.
-        expires: lane ? (quote === null ? 0 : Math.min(snapshot.expires_at, quote.eligible_until)) : found!.expires,
+        expires,
+        ...(observation ? { stackSupplyObservation: observation } : {}),
         offer: quote,
         maxConcurrency: quote ? quote.terms.max_concurrency : UNQUOTED_CONCURRENCY,
         capabilities,
@@ -1836,6 +1884,7 @@ export async function buildSnapshot(
         ...(uncovered ? { trafficUntilMs: STACK_UNCOVERED_TRAFFIC_UNTIL_MS } : trafficUntilMs === undefined ? {} : { trafficUntilMs }),
         ...((tag) => (tag === null ? {} : { tag }))(routeTag(handleOf.get(e.workspace_id) ?? null, lane, quote?.terms ?? null)),
         ...(availabilityDown ? { availabilityDown: true as const } : {}),
+        ...((since) => (since === undefined ? {} : { decliningSinceMs: since }))(decliningRoutes.get(declineRunKey(e.id, m.requested_model, m.protocol))),
         ...(stackVerified ? { stackVerified: true as const } : {}),
         ...(acceptedClients === undefined ? {} : { acceptedClients }),
       });
