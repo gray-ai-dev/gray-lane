@@ -173,7 +173,12 @@ export interface OpsRequestRouting {
  *   its solvency lease or UTC day not synced);
  * - `pool_budget_unavailable`: the pool's reservation could not be made for another cause (its budget service did not
  *   answer, refused the reservation as invalid, or the hold's loss could not be bounded);
- * - `pool_request_excluded`: the request's own constraints (its price cap, `verifiable`) left none of the pool's routes.
+ * - `pool_request_excluded`: the request's own constraints (its price cap, `verifiable`) left none of the pool's routes;
+ * - `fallback_price_cap`: the pool let the request go public, and every public route costs more than the pool's
+ *   fallback price cap (`fallback_max_price_multiple` of the model's reference price) where the request's own cap is
+ *   not lower;
+ * - `fallback_no_reference`: the pool let the request go public, and the model has no reference price, so the pool's
+ *   fallback price cap cannot be applied: the request is refused rather than served uncapped.
  */
 export const ROUTING_POOL_REFUSAL_REASONS = [
   "pool_paused",
@@ -184,6 +189,8 @@ export const ROUTING_POOL_REFUSAL_REASONS = [
   "pool_capacity_saturated",
   "pool_budget_unavailable",
   "pool_request_excluded",
+  "fallback_price_cap",
+  "fallback_no_reference",
 ] as const;
 export type RoutingPoolRefusalReason = (typeof ROUTING_POOL_REFUSAL_REASONS)[number];
 

@@ -298,6 +298,18 @@ func classifyStackAnswer(status int, header http.Header, body []byte, complete b
 const (
 	// stackModelGoneRule is the rule id of the entry S38's fixed rule makes.
 	stackModelGoneRule = "model_not_found"
+	// stackProxyResetRule is the rule id of the rest a proxied account gets when a call it carried ended
+	// vendor_reset with nothing answered (stackHealth.proxyReset). The fault is one account's connection through its
+	// proxy, so it rests that account and the relay's next calls go to the others; the entry's route breaker counts
+	// it only when no account is left (the hop's end, account_fault).
+	stackProxyResetRule = "proxy_reset"
+	// stackProxyResetReusedRest is the rest after a reset on a connection that had carried a call before: a
+	// connection that died while idle, which a new one replaces (2026-12-13: 127 of 133 such resets came after at
+	// least 5 minutes idle). Short, since the account itself is fine.
+	stackProxyResetReusedRest = 30 * time.Second
+	// stackProxyResetFreshRest is the rest after a reset on a connection just made: the proxy or its path is failing
+	// now, not an idle drop, so the account waits longer before its next call.
+	stackProxyResetFreshRest = 120 * time.Second
 	// stackModelGoneTextMax bounds a message read for the match: the longest shape's words and a model id.
 	stackModelGoneTextMax = stackModelMax + 256
 

@@ -3,6 +3,7 @@ export { isProtocol };
 import { parsePlain } from "@gray/json";
 import { mappingFingerprint, type ProviderEndpoint, type VerificationRecord } from "./control.ts";
 import type { ProbeCost } from "./evidence.ts";
+import { MAX_LONG_CONTEXT_THRESHOLD, MIN_LONG_CONTEXT_THRESHOLD } from "./long-context-bounds.ts";
 
 /**
  * Approved supplier offers (crates/gray-gateway/src/provider_offers.rs): the stored records, the
@@ -30,8 +31,7 @@ export type OfferInputUnitPrices = Readonly<Partial<Record<InputMediaPriceKind, 
 /** Explicit opt-in pricing rule versions on `open_ai_videos` (`"2.5"` enables strict v2.5 resolution/modality matching). */
 export const VIDEO_PRICING_VERSIONS = ["2.5"] as const;
 export type VideoPricingVersion = (typeof VIDEO_PRICING_VERSIONS)[number];
-export const MIN_LONG_CONTEXT_THRESHOLD = 1_000;
-export const MAX_LONG_CONTEXT_THRESHOLD = 100_000_000;
+export { MAX_LONG_CONTEXT_THRESHOLD, MIN_LONG_CONTEXT_THRESHOLD } from "./long-context-bounds.ts";
 /**
  * The service tiers an offer may price and the hosted tools it may price per call: the gateway's own lists
  * (@gray/protocol pricing-features.ts), which decide what an answer is billed for.

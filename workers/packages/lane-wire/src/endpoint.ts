@@ -193,6 +193,10 @@ export const acquireInputSchema = z
     rest_key: rankKeySchema.optional(),
     ended: z.array(endedRestSchema).max(ACQUIRE_ENDED_MAX).optional(),
     snapshot_version: uintSchema.optional(),
+    // A relay declined the request before any vendor call and it has no other route left: the shard asks the root
+    // through the cooldown (endpoint types.ts `AcquireInput.afterDecline`). Only `true`; absent: as before. The bridge
+    // takes it before an entry sends it (the bridge deploys with the console, the entry with its lane image).
+    after_decline: z.literal(true).optional(),
   })
   .strict();
 
@@ -259,6 +263,17 @@ export const endpointReleaseInputSchema = z
      * older bridges (which never emit `x-gray-bridge-reset`) never see it.
      */
     after_reset: z.literal(true).optional(),
+    /**
+     * `ReleaseInput.tokens` (B0): the attempt's total tokens, input and output, for the provider quota count alone
+     * (@gray/endpoint quota-saturation.ts `tpm`), apart from the measure's output tokens, which a speed sample may leave
+     * at 0. An entry sends it only for a positive safe integer; without it the release is the bytes it was before, and
+     * the shard counts the measure's output tokens, as it always has. Any whole number is taken here: the shard counts
+     * only a positive one, so a 0 is a release without it, never a refused release (its permit would wait out its
+     * deadline for a monitoring member). A bridge before B0 refuses it as unrecognized (strict); the entry then sends the
+     * release once more without it (gateway lane/remote/endpoint.ts). It tells the bridge nothing new, since
+     * `account.settle` carries the attempt's usage, and it feeds no charge, long record, buffered fit, request log or speed.
+     */
+    tokens: uintSchema.optional(),
   })
   .strict();
 
@@ -451,6 +466,7 @@ export function acquireInputOf(dto: AcquireInputDto): AcquireInput {
     ...(dto.rest_key === undefined ? {} : { restKey: dto.rest_key }),
     ...(dto.ended === undefined ? {} : { ended: dto.ended.map((e): EndedRest => ({ scopeId: e.scope_id, sentMs: asNumber(e.sent_ms, "ended.sent_ms") })) }),
     ...(dto.snapshot_version === undefined ? {} : { snapshotVersion: asNumber(dto.snapshot_version, "snapshot_version") }),
+    ...(dto.after_decline === true ? { afterDecline: true as const } : {}),
   };
 }
 
@@ -478,6 +494,7 @@ export function acquireInputDtoOf(input: AcquireInput): AcquireInputDto {
     ...(input.restKey === undefined ? {} : { rest_key: input.restKey }),
     ...(input.ended === undefined ? {} : { ended: input.ended.slice(0, ACQUIRE_ENDED_MAX).map((e) => ({ scope_id: e.scopeId, sent_ms: asBigint(e.sentMs, "ended.sentMs") })) }),
     ...(input.snapshotVersion === undefined ? {} : { snapshot_version: asBigint(input.snapshotVersion, "snapshotVersion") }),
+    ...(input.afterDecline === true ? { after_decline: true as const } : {}),
   };
 }
 
@@ -541,7 +558,17 @@ export function endpointReleaseInputOf(dto: EndpointReleaseInputDto): ReleaseInp
     ...(dto.measure === undefined ? {} : { measure: outcomeMeasureOf(dto.measure) }),
     ...(dto.est === undefined ? {} : { est: [asNumber(dto.est[0], "est.u"), asNumber(dto.est[1], "est.c")] as const }),
     ...(dto.after_reset === true ? { afterReset: true } : {}),
+    ...(dto.tokens === undefined ? {} : { tokens: asNumber(dto.tokens, "tokens") }),
   };
+}
+
+/**
+ * A release's total tokens as the wire carries them (B0): a positive safe integer, else nothing, so the release is the
+ * document of an entry before B0 and the shard counts the measure's output tokens as for one. Never a total the entry
+ * did not have, and never one made from the measure.
+ */
+function tokensMember(tokens: ReleaseInput["tokens"]): { tokens?: bigint } {
+  return typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0 ? { tokens: BigInt(tokens) } : {};
 }
 
 /**
@@ -567,6 +594,7 @@ export function endpointReleaseInputDtoOf(input: ReleaseInput): EndpointReleaseI
     ...measureMember(input.measure),
     ...estMember(input.est),
     ...(input.afterReset === true ? { after_reset: true as const } : {}),
+    ...tokensMember(input.tokens),
   };
 }
 

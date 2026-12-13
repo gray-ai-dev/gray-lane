@@ -91,6 +91,12 @@ const withoutDeclineStatus = ({ declineStatus: _declineStatus, ...a }: RouteAtte
 /** A row whose document carries `declineStatus` on any route attempt. */
 const hasDeclineStatus = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.declineStatus !== undefined) === true;
 
+/** A route attempt without its account-fault window count (`accountFaults`): what a bridge before it knows. */
+const withoutAccountFaults = ({ accountFaults: _accountFaults, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `accountFaults` on any route attempt. */
+const hasAccountFaults = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.accountFaults !== undefined) === true;
+
 /** A row whose stack trace carries `conn_reused` on an attempt: a bridge before 2026-12-13 refuses it. */
 const hasConnReused = (row: RequestIndexMessage["rows"][number]): boolean =>
   row.stackTrace?.calls.some((c) => c.attempts.some((a) => a.conn_reused !== undefined)) === true;
@@ -113,6 +119,14 @@ function withoutPoolRefusal<R extends object>(routing: R): R {
   return rest as R;
 }
 
+/** A row whose confidential routing record carries `skipped` (2026-12-13): a bridge before it refuses it. */
+const hasSkipped = (row: RequestIndexMessage["rows"][number]): boolean => row.routing !== undefined && row.routing !== null && Object.hasOwn(row.routing, "skipped");
+
+function withoutSkipped<R extends object>(routing: R): R {
+  const { skipped: _skipped, ...rest } = routing as Record<string, unknown>;
+  return rest as R;
+}
+
 /** A routing record without `dispatch_skip`: what a bridge before it knows (the member left out, not null). */
 const hasDispatchSkip = (row: RequestIndexMessage["rows"][number]): boolean =>
   row.routing !== undefined && row.routing !== null && Object.hasOwn(row.routing, "dispatch_skip");
@@ -123,11 +137,13 @@ function withoutDispatchSkip<R extends object>(routing: R): R {
 }
 
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "conn_reused" | "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "account_faults" | "skipped" | "conn_reused" | "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
- * was taken, the newest member first: `conn_reused` on its stack trace's attempts (a bridge before 2026-12-13),
+ * was taken, the newest member first: its route attempts' `accountFaults` (a bridge before the account-fault guard),
+ * `skipped` on `routing` (a bridge before 2026-12-13's confidential skips), `conn_reused` on its stack trace's attempts
+ * (a bridge before 2026-12-13),
  * `pool_refusal` on `routing` (a bridge before a pool's refusal reason),
  * its route attempts' `declineStatus` (a bridge before 2026-12-12 refuses it),
  * `pool_fallback` on `routing` (a bridge before the dark pool lane fallback),
@@ -146,6 +162,12 @@ type Downgrade = "conn_reused" | "pool_refusal" | "decline_status" | "pool_fallb
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(hasAccountFaults)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutAccountFaults) })), downgrade: "account_faults" };
+  }
+  if (message.rows.some(hasSkipped)) {
+    return { message: rows((row) => (hasSkipped(row) ? { ...row, routing: withoutSkipped(row.routing!) } : row)), downgrade: "skipped" };
+  }
   if (message.rows.some(hasConnReused)) {
     return { message: rows((row) => (hasConnReused(row) ? { ...row, stackTrace: withoutConnReused(row.stackTrace!) } : row)), downgrade: "conn_reused" };
   }

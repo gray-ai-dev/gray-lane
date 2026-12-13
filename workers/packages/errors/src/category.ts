@@ -1,22 +1,63 @@
 /**
- * The customer-safe error vocabulary (crates/gray-observability/src/error_category.rs): a gateway
- * error code names an internal cause precisely; its category says what a customer can do about it.
+ * The customer-safe error vocabulary: a gateway error code names an internal cause precisely; its category says
+ * what a customer can do about it. The HTTP statuses each category is sent with are in status-table.ts.
  */
 
 import { CLIENT_DISCONNECT_CODES, CLIENT_DISCONNECT_SPECS } from "./disconnect-codes.ts";
 
 /** Every category, in a stable order. Anything not mapped is `internal`. */
-export const ERROR_CATEGORIES = ["budget_exhausted", "key_limit", "rate_limited", "no_verified_route", "routing_excluded", "region_unavailable", "invalid_request", "upstream_error", "upstream_timeout", "cancelled", "internal"] as const;
+export const ERROR_CATEGORIES = ["authentication", "budget_exhausted", "key_limit", "rate_limited", "no_verified_route", "routing_excluded", "region_unavailable", "invalid_request", "upstream_error", "upstream_timeout", "cancelled", "internal"] as const;
 export type ErrorCategory = (typeof ERROR_CATEGORIES)[number];
 
+/**
+ * Who the caller is and what its key or token may do: a missing, unknown, revoked, expired or disabled credential,
+ * a frozen workspace's keys, a Viewer's key, a model outside the key's scope, and the provider setup API's token. Only
+ * another key, or a change on the Keys page, passes; the request's parameters are not at fault.
+ */
+const AUTHENTICATION = [
+  "missing_api_key",
+  "malformed_authorization_header",
+  "invalid_api_key",
+  "api_key_disabled",
+  "api_key_revoked",
+  "api_key_expired",
+  "card_keys_frozen",
+  "api_key_owner_viewer",
+  "model_scope_denied",
+  "provider_token_missing",
+  "provider_token_invalid",
+  "provider_token_expired",
+  "provider_token_revoked",
+  "provider_access_lost",
+  // A relay kit's signed report or message (the console's relay stack API): an unknown key, a bad signature or
+  // timestamp, a report from a host that is not the relay's.
+  "lane_stack_signature_invalid",
+  "rendezvous_report_unknown_key",
+  "rendezvous_report_timestamp_invalid",
+  "rendezvous_report_signature_invalid",
+  "rendezvous_report_host_mismatch",
+] as const;
+
 const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategory>([
-  // A workspace in debt spends nothing until it is topped up, nor a frozen one until the chain or an
-  // operator lifts the freeze.
-  ...(["insufficient_allocated_budget", "account_in_debt", "account_frozen"] as const).map((code) => [code, "budget_exhausted"] as const),
-  // A supplier's daily check budget: raised in its spec, or reset at midnight UTC.
-  ["provider_check_budget_exhausted", "budget_exhausted"],
+  ...AUTHENTICATION.map((code) => [code, "authentication"] as const),
+  // A workspace in debt spends nothing until it is topped up.
+  ...(["insufficient_allocated_budget", "account_in_debt"] as const).map((code) => [code, "budget_exhausted"] as const),
   ["key_spend_limit", "key_limit"],
-  ...(["key_rate_limit", "free_disconnect_throttled", "gateway_capacity", "upstream_rate_limited", "setup_claim_rate_limit", "provider_setup_rate_limit", "provider_setup_busy"] as const).map((code) => [code, "rate_limited"] as const),
+  // A supplier's daily check budget (raised in its spec, or reset at midnight UTC) is a rate, not the workspace's credits.
+  ...(
+    [
+      "key_rate_limit",
+      "free_disconnect_throttled",
+      "gateway_capacity",
+      "upstream_rate_limited",
+      "setup_claim_rate_limit",
+      "provider_setup_rate_limit",
+      "provider_setup_busy",
+      "provider_check_budget_exhausted",
+      "rendezvous_report_rate_limited",
+      "lane_stack_tunnel_ticket_rate_limited",
+    ] as const
+  ).map((code) => [code, "rate_limited"] as const),
   ...(
     [
       "no_verified_endpoint",
@@ -36,7 +77,6 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
   ...(
     [
       "request_body_limit",
-      "model_scope_denied",
       "query_credentials_unsupported",
       "embedding_batch_too_large",
       "request_trust_policy_rejected",
@@ -46,13 +86,6 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "request_exceeds_cost_ceiling",
       "output_limit_exceeds_reservation",
       "reservation_cannot_cover_output",
-      "missing_api_key",
-      "malformed_authorization_header",
-      "api_key_disabled",
-      "card_keys_frozen",
-      "api_key_revoked",
-      "api_key_expired",
-      "api_key_owner_viewer",
       "model_not_found",
       // A model served at another address, Gray's confidential VM's.
       "model_at_lane",
@@ -102,12 +135,7 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "video_not_found",
       "video_not_finished",
       "video_not_ready",
-      // The provider setup API's: its token, its codes and its spec.
-      "provider_token_missing",
-      "provider_token_invalid",
-      "provider_token_expired",
-      "provider_token_revoked",
-      "provider_access_lost",
+      // The provider setup API's: its codes and its spec.
       "provider_setup_code_invalid",
       "provider_setup_code_expired",
       "provider_setup_code_used",
@@ -120,12 +148,49 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "provider_traffic_attempts_retired",
       "provider_traffic_aggregate_retired",
       "lane_relay_not_probed",
+      // A model request sent to a confidential VM's address directly, not through its entry.
+      "lane_entry_required",
+      // A request the API Worker forwarded to the entry that the entry could not read as one.
+      "api_forward_invalid",
+      // What a confidential lane route cannot carry (hooks.ts `LANE_CODES`), and a relay's own policy refusing it.
+      "lane_continuation_unsupported",
+      "lane_tool_handles_unsupported",
+      "lane_duplicate_key",
+      "relay_policy_refused",
+      // The provider console's and the relay kit's API: a name taken, a relay or account it does not know, a report
+      // or message older or newer than the one it holds.
+      "handle_unavailable",
+      "provider_relay_not_found",
+      "relay_id_owned_by_another_workspace",
+      "lane_stack_relay_id_reserved",
+      "lane_stack_relay_unknown",
+      "lane_stack_account_unknown",
+      "lane_stack_test_unknown",
+      "lane_stack_messages_future",
+      "lane_stack_messages_stale",
+      "lane_stack_restart_future",
+      "lane_stack_restart_stale",
+      "lane_stack_restart_app_unknown",
+      "lane_stack_restart_request_id_taken",
+      "lane_stack_panel_view_future",
+      "lane_stack_panel_view_stale",
+      "lane_stack_agent_status_future",
+      "lane_stack_agent_status_stale",
     ] as const
   ).map((code) => [code, "invalid_request"] as const),
-  ...(["upstream_stream_interrupted", "upstream_body_incomplete"] as const).map((code) => [code, "upstream_timeout"] as const),
+  // The provider did not finish: its answer broke off (a broken connection, silence past its limit, the request's
+  // deadline) or came empty. One catalog sentence, so one category.
+  ...(["upstream_body_incomplete", "upstream_stream_incomplete", "upstream_stream_interrupted", "upstream_stream_empty"] as const).map(
+    (code) => [code, "upstream_timeout"] as const,
+  ),
   // The upstream refused this conversation on the provider's own account: the provider's, not a fault of
-  // the request. A video job its provider failed, and a token count no provider answered.
-  ...(["upstream_account_refused", "video_failed", "count_tokens_unavailable"] as const).map((code) => [code, "upstream_error"] as const),
+  // the request. A video job its provider failed, a token count no provider answered, and a provider call the
+  // provider's answer described that is not one (the catalog's malformed-answer sentence).
+  ...(["upstream_account_refused", "video_failed", "count_tokens_unavailable", "invalid_vendor_call"] as const).map((code) => [code, "upstream_error"] as const),
+  // A route Gray cannot send (its mapping names no method of the API) or whose credential Gray cannot use: Gray's
+  // configuration of the provider, never the request's (before the `invalid_*` fallback below). A video job whose
+  // charge Gray could not settle, so its content is withheld.
+  ...(["invalid_native_mapping", "invalid_provider_credential", "video_content_withheld"] as const).map((code) => [code, "internal"] as const),
   // Client disconnects (sourced from the producer table in disconnect-codes.ts) and incomplete request bodies.
   ...CLIENT_DISCONNECT_CODES.filter((code) => CLIENT_DISCONNECT_SPECS[code].category === "cancelled").map((code) => [code, "cancelled"] as const),
   ...(["request_body_timeout", "request_body_incomplete"] as const).map((code) => [code, "cancelled"] as const),
@@ -137,16 +202,13 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
  */
 const MEDIA_AND_SETUP: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategory>([
   // A supplier's daily check budget: raised in its spec, or reset at midnight UTC.
-  ["provider_check_budget_exhausted", "budget_exhausted"],
-  ...(["provider_setup_rate_limit", "provider_setup_busy"] as const).map((code) => [code, "rate_limited"] as const),
+  ...(["provider_check_budget_exhausted", "provider_setup_rate_limit", "provider_setup_busy"] as const).map((code) => [code, "rate_limited"] as const),
+  ...(["provider_token_missing", "provider_token_invalid", "provider_token_expired", "provider_token_revoked", "provider_access_lost"] as const).map(
+    (code) => [code, "authentication"] as const,
+  ),
   ...(
     [
       "model_refused",
-      "provider_token_missing",
-      "provider_token_invalid",
-      "provider_token_expired",
-      "provider_token_revoked",
-      "provider_access_lost",
       "provider_setup_code_invalid",
       "provider_setup_code_expired",
       "provider_setup_code_used",
@@ -163,9 +225,14 @@ const MEDIA_AND_SETUP: ReadonlyMap<string, ErrorCategory> = new Map<string, Erro
   ).map((code) => [code, "invalid_request"] as const),
 ]);
 
+/** The category this module names for a code, or undefined for one it leaves to the prefix rules below. */
+export function listedCategory(code: string): ErrorCategory | undefined {
+  return MEDIA_AND_SETUP.get(code) ?? BY_CODE.get(code);
+}
+
 /** The category of a gateway error code (or of a hold's review reason). */
 export function errorCategory(code: string): ErrorCategory {
-  const listed = MEDIA_AND_SETUP.get(code) ?? BY_CODE.get(code);
+  const listed = listedCategory(code);
   if (listed !== undefined) return listed;
   // The request's own provider preference, a requirement of its routing parameters or its price cap left no provider
   // (`routing_filter_excluded_all`, `routing_max_price_excluded_all`): only a wider request passes, not a retry.

@@ -3,6 +3,7 @@
  * its probe, what the request ranked by, the routing record's facts, and the head's permit asked for beside admission.
  */
 import { emitStructuredLog } from "@gray/config/wide-log";
+import type { ApiError } from "@gray/errors";
 import type { CanonicalRequest } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed } from "@gray/routing";
 import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
@@ -10,7 +11,7 @@ import { workspaceHome } from "../account.ts";
 import { billedInputOf } from "../billed.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { orderPlan, planReasons, sessionState, steering } from "../plan-order.ts";
-import { isSessionDeclined, isolateSessions, planPreference, tierAdmitted, utilityRefusal } from "../preference.ts";
+import { isSessionDeclined, isolateSessions, planPreference, tierAdmitted, utilityRefusal, warmCarryPaused } from "../preference.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { isolateDeclines } from "../declines.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, poolRefusedFacts, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
@@ -20,7 +21,8 @@ import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, routeServes } from "../snapshot.ts";
 import { agentThinking, opencodeAgent } from "../traffic-evidence.ts";
 import { type DispatchEnvRun, acquire, modelBlockGates } from "./dispatch-env.ts";
-import { noteRelaxable, unserved } from "./record.ts";
+import { poolFallbackCapRefused } from "./pool-unavailable.ts";
+import { noteRelaxable, refuse, unserved } from "./record.ts";
 import { presetFloor, rankingFeedAt } from "./state.ts";
 import { requestDeadline } from "./request-body.ts";
 import { rankRegion } from "./stack-routes.ts";
@@ -178,6 +180,10 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     run.admitting.recoveryProbeEndpoint = null;
     // The routing record's facts (request-routing.ts): what the formula refused the model for.
     run.routing.routingFacts = modelRoutingFacts(run, snapshot, canonical.model, routes, utilityRoutes, stream, { refused: formulaRefusal(ranking.utility) });
+    // The pool's fallback cap binding is the pool's answer, final as its other refusals are (serve-model.ts
+    // `refusedByPool`): no later model is tried. Otherwise the model fails as the customer's filters fail it.
+    const capped = fallbackCapRefusal(run, ranking.utility);
+    if (capped !== null) return { kind: "response", response: refuse(run, capped, "ranking") };
     return unserved(run, utilityRefusal(ranking.utility, canonical.model)!, "ranking");
   }
   run.routing.rankingBaseAgeMs = rankingBaseAge(snapshot, rankedAt, feedAt);
@@ -198,7 +204,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const keptIds = new Set(ranking.kept.map((r) => r.record.endpointId));
   const kept = admitted.filter((r) => keptIds.has(r.record.endpointId));
   const afterDecline = floorOut.map((out) => admitted.find((r) => r.record.endpointId === out.record.endpointId)).filter((r): r is AdmittedRoute<Route> => r !== undefined);
-  const leases = routeProbeLeases(snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt);
+  const leases = routeProbeLeases(snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt, { ceilingMs: cfg.endpointProbeCeilingSeconds * 1000, paused: (key, at) => warmCarryPaused(sessions, key, at) });
   const ordered = await orderPlan<AdmittedRoute<Route>>(order, new Map(kept.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
   await run.routing.heldProbe.hold(ordered.leased, leases, requestKey);
   // Why the plan's head is first and the probe it leased, for the record (docs/utility-routing.md "Evidence"), as the
@@ -397,7 +403,33 @@ export function sessionRoute(run: RankingRun, snapshot: GatewaySnapshot, model: 
  * note on low-traffic lock-in), and the group has no public route to fall back on. A floor the request states stands.
  */
 export function rankedParams(run: Pick<RankingRun, "facts" | "routing">): RankingRun["routing"]["routingParams"] {
-  const params = run.routing.routingParams;
+  const params = capped(run);
   if (run.facts.privatePoolId === null || run.routing.routingStated.minAvailability || params.minAvailability === null) return params;
   return { ...params, minAvailability: null };
+}
+
+/**
+ * The request's params with its `max_price_multiple` capped at its pool's fallback price cap when its pool let it go
+ * public (`poolFallbackCap`): the lower of the two, so the public route it is served by costs at most the cap. The one
+ * price filter (@gray/routing `max_price_multiple`) applies it; there is no second.
+ */
+function capped(run: Pick<RankingRun, "routing">): RankingRun["routing"]["routingParams"] {
+  const params = run.routing.routingParams;
+  const cap = run.routing.poolFallbackCap;
+  if (cap === null || (params.maxPriceMultiple !== null && params.maxPriceMultiple <= cap.multiple)) return params;
+  return { ...params, maxPriceMultiple: cap.multiple };
+}
+
+/**
+ * The pool's answer to a fallback its price cap left no public route for, when the cap is what bound: no lower cap of
+ * the request's own (that one answers as the customer's filter, 400). Null otherwise.
+ */
+function fallbackCapRefusal(run: RankingRun, result: Parameters<typeof utilityRefusal>[0]): ApiError | null {
+  const cap = run.routing.poolFallbackCap;
+  if (cap === null || result.ok) return null;
+  const own = run.routing.routingParams.maxPriceMultiple;
+  if (own !== null && own <= cap.multiple) return null;
+  if (result.constraint === "max_price_multiple") return poolFallbackCapRefused(run, cap.poolId, "fallback_price_cap", cap.multiple);
+  if (result.constraint === "reference_price_unavailable") return poolFallbackCapRefused(run, cap.poolId, "fallback_no_reference", cap.multiple);
+  return null;
 }

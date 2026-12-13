@@ -78,6 +78,7 @@ export {
   counterNames,
   finalUsageMissingReason,
   foldedCacheWrites,
+  unsplitCacheWrites,
   geminiOutputImageTokens,
   missingCounters,
   missingUsageReason,

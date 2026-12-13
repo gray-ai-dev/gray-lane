@@ -1,3 +1,4 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import {
   acquireInputDtoOf,
   acquireResultOf,
@@ -18,6 +19,7 @@ import {
   retryReserveResultOf,
   warmInputDtoOf,
   warmResultOf,
+  type BridgeResponseOf,
 } from "@gray/lane-wire";
 import {
   declineModeOf,
@@ -38,19 +40,27 @@ import type { EndpointLocator, EndpointShardRpc } from "../../endpoint-rpc.ts";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
 
 /**
- * True ONLY when an `endpoint.release` failure is a rolled-back or older bridge rejecting
- * `after_reset` as the sole unrecognized top-level key (`HTTP 400 bad_request` with
- * `unrecognizedKeys === ["after_reset"]`). Any other 400 or extra unrecognized key returns false.
+ * The `endpoint.release` members a bridge of an earlier release may not know, each optional at the shard, which reads a
+ * release without it as it always has: `after_reset` (only on the retry after a bridge reset) and `tokens` (the
+ * attempt's total for the provider quota count, B0).
  */
-function isUnrecognizedAfterResetError(error: unknown): error is BridgeCallError {
-  return (
-    error instanceof BridgeCallError &&
-    error.status === 400 &&
-    (error.bridgeCode === "bad_request" || error.bridgeCode === null) &&
-    error.unrecognizedKeys !== null &&
-    error.unrecognizedKeys.length === 1 &&
-    error.unrecognizedKeys[0] === "after_reset"
-  );
+const NEWER_RELEASE_MEMBERS = ["after_reset", "tokens"] as const;
+
+/**
+ * The newer members an `endpoint.release` was refused for, when that is all it was refused for: `HTTP 400 bad_request`
+ * (or a 400 without the code header, as from a bridge before it) whose one issue is unrecognized top-level keys, each a
+ * newer member this release sent (`sent`), none twice. The bridge's strict schema refuses the document before any shard
+ * sees it, so a send without them is the release's first at the shard. Any other 400, an extra or unknown key, a key
+ * this release did not send, a 5xx, a timeout or a lost connection answers null, and nothing is sent again here. So
+ * does an ambiguous refusal, whose keys the client never reads (client.ts): a body or `detail` naming one member twice,
+ * a code header present but malformed, or a 400 carrying a 5xx's flag in a header or in its body's `error`.
+ */
+function refusedNewerMembers<M extends string>(error: unknown, sent: readonly M[]): readonly M[] | null {
+  if (!(error instanceof BridgeCallError) || error.status !== 400 || (error.bridgeCode !== "bad_request" && error.bridgeCode !== null)) return null;
+  const keys = error.unrecognizedKeys;
+  if (keys === null || keys.length === 0 || new Set(keys).size !== keys.length) return null;
+  const refused = sent.filter((member) => keys.includes(member));
+  return refused.length === keys.length ? refused : null;
 }
 
 /**
@@ -75,8 +85,19 @@ function isUnrecognizedAfterResetError(error: unknown): error is BridgeCallError
  *
  * Since r17 a measure has a fifth member, whether the attempt was in its session (docs/utility-routing.md "The long
  * record"), and since r24 a buffered success's release carries its estimation point (`est`, two integers:
- * docs/utility-routing.md). Release Z18's bridge (main f95e9fa2f), the oldest an entry of this code meets or rolls back
- * to, takes both, so they are always sent, and a 400 throws as any other failure.
+ * docs/utility-routing.md). For the endpoint ops here, release Z18's bridge (main f95e9fa2f) takes both, so they are
+ * always sent, and a 400 throws as any other failure. That bridge is no rollback target for the whole entry: it refuses
+ * this entry's `records.index` rows (their attempts' `inSession` and r29 estimates, whose bridges deploy first).
+ *
+ * Since B0 a release carries the attempt's total tokens (`tokens`) for the provider quota count, apart from the
+ * measure's output tokens. Bridges before B0 refuse it, so the bridge deploys first and the entry after; should an entry
+ * meet such a bridge anyway (a bridge rolled back first), `release` sends once more without exactly the members that
+ * bridge named (`refusedNewerMembers`), and the shard counts the measure's output tokens, as before B0.
+ *
+ * Each send, the first and the resend, is bounded by the bridge call's own deadline (`LANE_BRIDGE_CALL_MS`, 20 s), not
+ * by `releasePermit`'s 10 s wait: that wait only stops the caller waiting. A release that waited for a connection or
+ * whose refusal came after it still goes out, and a refusal of newer members alone still gets its one resend, so the
+ * permit is handed back instead of held until its deadline. The shard counts each release once by its permit.
  */
 
 export class RemoteEndpointShard extends BridgeClient implements EndpointShardRpc {
@@ -91,16 +112,28 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
     return endpointTarget(this.#identity);
   }
 
+  /**
+   * The acquire goes with `after_decline` when a relay declined the request (the early probe, @gray/endpoint
+   * `AcquireInput.afterDecline`, 2026-12-13). A bridge before that member refuses it with a 400 naming it alone
+   * (`refusedNewerMembers`); the acquire then goes once more without it, as before the member, so the shard refuses the
+   * cooling key `breaker_open` and the request is answered as before. One warn line names the member, never a value.
+   */
   async acquire(input: AcquireInput): Promise<AcquireResult> {
     const mode = declineModeOf(input.stream);
-    const result = acquireResultOf(
-      await this.call("endpoint.acquire", bridgeCall("endpoint.acquire", this.#target()), acquireInputDtoOf(input), {
-        headers: {
-          [ENDPOINT_DECLINE_REST_HEADER]: "1",
-          [ENDPOINT_MODE_HEADER]: mode,
-        },
-      }),
-    );
+    const options = { headers: { [ENDPOINT_DECLINE_REST_HEADER]: "1", [ENDPOINT_MODE_HEADER]: mode } };
+    const document = acquireInputDtoOf(input);
+    const sent = document.after_decline === undefined ? [] : (["after_decline"] as const);
+    let answer: BridgeResponseOf<"endpoint.acquire">;
+    try {
+      answer = await this.call("endpoint.acquire", bridgeCall("endpoint.acquire", this.#target()), document, sent.length === 0 ? options : { ...options, readUnrecognizedKeysOn400: true });
+    } catch (error) {
+      const refused = refusedNewerMembers(error, sent);
+      if (refused === null) throw error;
+      emitStructuredLog({ level: "warn", event: "lane_endpoint_acquire_downgraded", unrecognized_keys: refused }, { stream: "warn" });
+      const { afterDecline: _afterDecline, ...before } = input;
+      answer = await this.call("endpoint.acquire", bridgeCall("endpoint.acquire", this.#target()), acquireInputDtoOf(before), options);
+    }
+    const result = acquireResultOf(answer);
     return result.ok ? { ...result, permit: { ...result.permit, mode } } : result;
   }
 
@@ -113,30 +146,28 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
       ...(pacing ? { [ENDPOINT_DECLINE_PACING_HEADER]: "1" } : {}),
     };
     const baseOptions = Object.keys(headers).length === 0 ? {} : { headers };
-    const hasAfterReset = wireInput.afterReset === true;
+    const document = endpointReleaseInputDtoOf(wireInput);
+    const sent = NEWER_RELEASE_MEMBERS.filter((member) => document[member] !== undefined);
     try {
       return endpointReleaseResultOf(
-        await this.call(
-          "endpoint.release",
-          bridgeCall("endpoint.release", this.#target()),
-          endpointReleaseInputDtoOf(wireInput),
-          hasAfterReset ? { ...baseOptions, readUnrecognizedKeysOn400: true } : baseOptions,
-        ),
+        await this.call("endpoint.release", bridgeCall("endpoint.release", this.#target()), document, sent.length === 0 ? baseOptions : { ...baseOptions, readUnrecognizedKeysOn400: true }),
       );
     } catch (error) {
-      if (!hasAfterReset || !isUnrecognizedAfterResetError(error)) throw error;
-      // Mixed-version rollback window: attempt 1 hit a newer bridge that emitted `x-gray-bridge-reset: 1`,
-      // and attempt 2 landed on an older bridge whose strict schema rejects `after_reset`. Retry once
-      // without `after_reset` so the release still reaches the shard instead of stranding the permit.
-      const { afterReset: _dropped, ...downgraded } = wireInput;
-      return endpointReleaseResultOf(
-        await this.call(
-          "endpoint.release",
-          bridgeCall("endpoint.release", this.#target()),
-          endpointReleaseInputDtoOf(downgraded),
-          baseOptions,
-        ),
-      );
+      const refused = refusedNewerMembers(error, sent);
+      if (refused === null) throw error;
+      // A mixed-version window: a bridge of an earlier release refused members it does not know. `after_reset`: attempt
+      // 1 hit a newer bridge that said `x-gray-bridge-reset: 1` and attempt 2 landed on an older one. `tokens`: a bridge
+      // before B0, whose shard then counts the measure's output tokens for the quota, as before B0. The release goes once
+      // more without exactly those members, so it reaches the shard instead of stranding the permit; the other newer
+      // member, when the bridge took it, stays. One warn line names the refused members, never a value.
+      emitStructuredLog({ level: "warn", event: "lane_endpoint_release_downgraded", unrecognized_keys: refused }, { stream: "warn" });
+      const { afterReset, tokens, ...kept } = wireInput;
+      const downgraded: ReleaseInput = {
+        ...kept,
+        ...(afterReset === undefined || refused.includes("after_reset") ? {} : { afterReset }),
+        ...(tokens === undefined || refused.includes("tokens") ? {} : { tokens }),
+      };
+      return endpointReleaseResultOf(await this.call("endpoint.release", bridgeCall("endpoint.release", this.#target()), endpointReleaseInputDtoOf(downgraded), baseOptions));
     }
   }
 

@@ -243,6 +243,35 @@ func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool
 	return full
 }
 
+// proxyReset rests a proxied account after a call it carried ended vendor_reset with no answer
+// (stackProxyResetRule): an account-scope cool of stackProxyResetReusedRest, or stackProxyResetFreshRest when the
+// connection was new. It follows the cooling mode as every entry does (made observed in observe mode, none when off),
+// and never shortens a longer entry (setEntryLocked). Reports whether it made one.
+func (h *stackHealth) proxyReset(account stackAccount, credHash string, reused *bool) bool {
+	nowMS := h.now().UnixMilli()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.mode == coolingOff {
+		return false
+	}
+	entry := &coolingEntry{kind: coolingCool, untilMS: nowMS + proxyResetRest(reused).Milliseconds(), ruleID: stackProxyResetRule,
+		class: classVendorReset, vendorCode: codeOther}
+	o := stackObservation{account: account.id, vendor: account.vendor, credentialType: account.credentialType, credHash: credHash,
+		credGen: account.credGen}
+	h.makeEntryLocked(entry, o, "account", nowMS)
+	return true
+}
+
+// proxyResetRest is the rest after a proxied reset: the short one only when the connection is known to have carried a
+// call before (an idle drop). A reset with no reuse reading (no GotConn came) cannot be put down to idling, so it rests
+// as a fresh connection's does.
+func proxyResetRest(reused *bool) time.Duration {
+	if reused != nil && *reused {
+		return stackProxyResetReusedRest
+	}
+	return stackProxyResetFreshRest
+}
+
 // makeEntryLocked fills an entry's place, generation and credential and sets it. A model-scope entry needs the
 // model; an entry a new credential would clear is not made when the account table already gives the account
 // another credential than the one this answer came with (its credential was replaced while the call ran).

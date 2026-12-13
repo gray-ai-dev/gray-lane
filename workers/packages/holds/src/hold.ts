@@ -447,7 +447,7 @@ export function sizeReservation(hold: Hold, room: Room, checkFunds: boolean, key
   // written.
   const maxOutput = defaultMaxOutput(limits);
   const chosen = defaultOutputCap(maxOutput, limits.window, outputRoom, bound.output, outputCandidates, largestWindow);
-  if (chosen === undefined) return model(new ApiError(402, "reservation_cannot_cover_output"));
+  if (chosen === undefined) return model(new ApiError(400, "reservation_cannot_cover_output"));
   let { cap, reason, write } = chosen;
   let heldBack = reason === "request_cost_ceiling";
   // The gateway must be able to hold the answer: a cap no idle gateway could hold is lowered to what

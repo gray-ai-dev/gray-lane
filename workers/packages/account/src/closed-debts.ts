@@ -2,7 +2,7 @@ import type { LiveBalance } from "./protocol.ts";
 import { rootNet } from "./net.ts";
 
 /**
- * Closed workspaces whose account root is below zero (#2048 follow-up; d053e2dd 2026-12-12 00:19:21Z): one owner
+ * Closed workspaces whose account root is below zero (#2048 follow-up, 2026-12-12): one owner
  * for the jobs' reconciliation (closed_workspace_debt) and the console's Ops read of held funds. Held debt is
  * `rootNet` below zero, the workspace closure's own function, never "balance below zero".
  */

@@ -15,6 +15,7 @@ import { settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
 import { rankKey, shardRestView } from "../rests.ts";
 import { type Route, afterDeclineAsk, estimateOf, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
+import { EARLY_PROBE_REASON, earlyProbeRoute } from "./early-probe.ts";
 import { MAX_CANDIDATES } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
 import { permitKey } from "./attempt-pure.ts";
@@ -48,7 +49,14 @@ export interface DispatchEnvRun extends BodyLimitsRun {
  * repeat was refused for the spent pre phase: 503 `provider_capacity_or_quote_unavailable` with no attempt, and the
  * request seconds later was served. The main lane keeps the pre phase's bound: its objects are a call away.
  */
-export async function acquire(run: DispatchEnvRun, route: AdmittedRoute<Route>, requestKey: string, bodyRead: number, answerBudgetMs: number, options: { readonly first?: boolean; readonly retryTicket?: number; readonly shard?: ShardChoice; readonly attempt?: number; readonly awaitLease?: true } = {}): Promise<HeadPermit> {
+export async function acquire(
+  run: DispatchEnvRun,
+  route: AdmittedRoute<Route>,
+  requestKey: string,
+  bodyRead: number,
+  answerBudgetMs: number,
+  options: { readonly first?: boolean; readonly retryTicket?: number; readonly shard?: ShardChoice; readonly attempt?: number; readonly awaitLease?: true; readonly afterDecline?: true } = {},
+): Promise<HeadPermit> {
   // A repeat acquires with the number and at the shard its ticket was reserved under (`sameOperator`).
   const index = options.attempt ?? run.admitting.permitAttempts++;
   const { cfg, clock } = run.deps;
@@ -93,6 +101,7 @@ export async function acquire(run: DispatchEnvRun, route: AdmittedRoute<Route>, 
     ...(options.retryTicket === undefined ? {} : { retryTicket: options.retryTicket }),
     ...(options.shard === undefined ? {} : { shard: options.shard }),
     ...(options.awaitLease === true ? { awaitLease: true } : {}),
+    ...(options.afterDecline === true ? { afterDecline: true as const } : {}),
     restKey,
     stream: run.facts.stream === true,
     // The request's snapshot: a shard holding no permits checks a view it would refuse on when this is newer than its last check.
@@ -314,7 +323,26 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       // The re-ranked head's lease is the request's until its attempt goes, as the plan's head's (review r17-gateway-2
       // finding 11): a request that ends first gives it back.
       await run.routing.heldProbe.hold(leased, leases, requestKey);
-      if (ranked[0] === undefined) awaiting = [];
+      if (ranked[0] === undefined) {
+        awaiting = [];
+        // A relay declined the request and every route left cools down: one of them may take its key's probe early
+        // (early-probe.ts), as the request's last try before 503. The plan's routes left all passed the request's
+        // constraints and price cap at admission; the acquire below still checks the admitted bound.
+        const early = earlyProbeRoute({
+          declined: d.tried.declinedAttempts > 0,
+          spent: run.admitting.earlyProbeSpent,
+          remaining,
+          resting: (r) => rests(rankKeyOf(r.record, stream, rankRegion(run, r.record)), rankedAt) !== undefined,
+        });
+        if (early !== null) {
+          run.admitting.earlyProbeRoute = early.record.endpointId;
+          // Its cooldown's end (the soonest of the routes the ranking left out): should the probe fail, the request's
+          // Retry-After is no later than when the scheduled probe comes (`noRouteRetryAfter`).
+          if (ranking.result.cooldownUntilMs !== undefined) run.admitting.recoveryEnds.set(early.record.endpointId, ranking.result.cooldownUntilMs);
+          candidateReason(run, [early.record.endpointId], EARLY_PROBE_REASON);
+          return { head: early, leftOut: remaining.filter((r) => r !== early) };
+        }
+      }
       return { head: ranked[0] ?? null, leftOut: ranked[0] === undefined ? remaining : [] };
     },
     exhausted: async () => {
@@ -364,6 +392,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         return { ok: false, label: "price_above_bound" };
       }
       let acquired: HeadPermit;
+      let earlyAsked = false;
       if (ticket !== null) {
         acquired = await acquire(run, route, requestKey, o.bodyRead, answerDeadline - clock(), { retryTicket: ticket.ticket, shard: ticket.shard, attempt: ticket.attempt });
       } else {
@@ -383,11 +412,24 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
             : cold.elsewhere
               ? { shard: await otherShard(run.deps.endpointCounts, route.record.capacityKey, run.deps.region, cfg.endpointRootLocationHint, requestKey, run.admitting.permitAttempts, cold.shard) }
               : { awaitLease: true as const, shard: cold.shard };
+        // The refit's early probe after a decline (early-probe.ts): its one ask, then spent whatever the root says.
+        const early = run.admitting.earlyProbeRoute === route.record.endpointId;
+        if (early) {
+          run.admitting.earlyProbeRoute = null;
+          run.admitting.earlyProbeSpent = true;
+          earlyAsked = true;
+        }
         acquired =
           fromHead !== null
             ? await fromHead
-            : await acquire(run, route, requestKey, o.bodyRead, answerDeadline - clock(), { first, ...(cold === null ? {} : repeatAt ?? { awaitLease: true as const }) });
+            : await acquire(run, route, requestKey, o.bodyRead, answerDeadline - clock(), {
+                first,
+                ...(cold === null ? {} : (repeatAt ?? { awaitLease: true as const })),
+                ...(early ? { afterDecline: true as const } : {}),
+              });
       }
+      // The root granted the early probe: should its attempt fail, the request is answered as the declines would be.
+      if (earlyAsked && acquired.ok) run.admitting.earlyProbeTried = route.record.endpointId;
       if (acquired.ok) {
         const estimate = estimateOf(run.routing.estimates, route.record, run.facts.stream === true, run.rankRegionOf);
         return { ok: true, acquired: { route, permit: acquired.permit, group: run.routing.routingGroup, ranked: run.routing.ranked, ...(estimate === undefined ? {} : { estimate }) } };

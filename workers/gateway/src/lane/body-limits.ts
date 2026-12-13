@@ -195,7 +195,7 @@ export function largeBodyCapacityError(): ApiError {
  * lane did not take the local connection within `-stream-open-timeout`. Load at the hop, or the VM refusing for its own
  * state: the request goes to the next peer or route, and with none left the client gets the stack's capacity (503,
  * Retry-After). It never rests the peer, since resting a healthy stack VM under load turns its load into "no route" for
- * every request (d053e2dd, 2026-12-10). A VM whose lane never answers is not rested by it either, as `usable` already
+ * every request (2026-12-10). A VM whose lane never answers is not rested by it either, as `usable` already
  * let it back on this code; its other dials (attestation, probes) still rest it.
  */
 /** peerlink's own word for its stream caps (every session of the boot full, or the VM's accept backlog full). */

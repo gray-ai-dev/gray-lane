@@ -65,7 +65,7 @@ export function admitRefusal(run: ApiRunCore, result: AdmitRefusal, m: bigint): 
     case "key_limit": {
       const reset = result.resetAtMs === null ? undefined : BigInt(result.resetAtMs);
       const limit = key.limitMicrousd === null ? undefined : { amount: BigInt(key.limitMicrousd), period: key.limitPeriod ?? undefined };
-      return keySpendLimit(reset, limit, { left: BigInt(result.remaining), needed: m }, BigInt(run.deps.clock()));
+      return keySpendLimit(reset, limit, { left: BigInt(result.remaining), needed: m, held: result.held === undefined ? undefined : BigInt(result.held) }, BigInt(run.deps.clock()));
     }
     case "key_rate_limit":
       return keyRateRefusal(result.limit, result.retryAfterMs, run.deps.clock());

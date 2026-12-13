@@ -67,6 +67,10 @@ export interface AccountSettings {
   readonly freeDisconnectRatioBps: number;
   /** DARK_POOL_COMMITMENT: whether the root reserves private-pool commitments (commitment-funds.ts). */
   readonly commitmentEnabled: boolean;
+  /** KEY_SOFT_CAP_TAIL_MICROUSD: the key soft cap's tail ceiling (key-cap.ts `tailCap`); 0 is the hard cap. */
+  readonly keySoftCapTailMicrousd: number;
+  /** KEY_SOFT_CAP_WORKSPACES: the workspaces the key soft cap is on for (key-cap.ts `softCapOn`). */
+  readonly keySoftCapWorkspaces: string;
 }
 
 export function accountSettings(cfg: GatewayConfig): AccountSettings {
@@ -109,5 +113,7 @@ export function accountSettings(cfg: GatewayConfig): AccountSettings {
     freeDisconnectMinCount: cfg.freeDisconnectMinCount,
     freeDisconnectRatioBps: cfg.freeDisconnectRatioBps,
     commitmentEnabled: cfg.darkPoolCommitment === "on",
+    keySoftCapTailMicrousd: cfg.keySoftCapTailMicrousd,
+    keySoftCapWorkspaces: cfg.keySoftCapWorkspaces,
   });
 }

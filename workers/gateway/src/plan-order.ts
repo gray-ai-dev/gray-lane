@@ -170,6 +170,11 @@ export interface PlanOrder<R extends PlanRoute> {
 export interface ProbeLeases {
   claimRecovery(endpoint: string, requestKey: string, nowMs: number): Promise<boolean>;
   abandonRecovery(endpoint: string, requestKey: string): Promise<void>;
+  /**
+   * Whether the endpoint's due probe has waited so long that the synthetic check sent for it cannot have taken it
+   * (routes.ts `routeProbeLeases`, `PROBE_OVERDUE_CEILINGS`). Absent: never.
+   */
+  overdue?(endpoint: string, nowMs: number): boolean;
 }
 
 /**
@@ -237,9 +242,15 @@ export async function orderPlan<R extends PlanRoute>(ordered: Ordered, byId: Map
   const keySession = steering.sessionKind === "key";
   const mayProbe = (id: string) => steering.issuerRoutes.size === 0 || steering.issuerRoutes.has(id);
   let claimed: string | null = null;
-  if (!preference.ordered && !(sessionHit && !keySession) && ordered.leased === null) {
+  // The one exception to the session's warm cache: a probe long overdue, which neither traffic nor the endpoint root's
+  // synthetic check has taken (a relay that declines Gray's check; the console down). Without it such a circuit stays
+  // open while every request keeps its session elsewhere. The route's lease keeps it to one request at a time, a decline
+  // keeps the next one off for a ceiling (`overdue`), and the session's provider goes right behind the probe.
+  const warm = sessionHit && !keySession;
+  if (!preference.ordered && ordered.leased === null) {
     for (const id of ordered.due) {
       const due = byId.get(id);
+      if (warm && leases.overdue?.(id, nowMs) !== true) continue;
       if (due === undefined || !mayProbe(id) || away(due) || !(await leases.claimRecovery(id, requestKey, nowMs))) continue;
       byId.delete(id);
       routes.unshift(due);
@@ -311,6 +322,7 @@ export function rankKeyLeases(leases: ProbeLeases, keyOf: (endpointId: string) =
   return {
     claimRecovery: (endpoint, requestKey, nowMs) => leases.claimRecovery(keyOf(endpoint), requestKey, nowMs),
     abandonRecovery: (endpoint, requestKey) => leases.abandonRecovery(keyOf(endpoint), requestKey),
+    ...(leases.overdue === undefined ? {} : { overdue: (endpoint: string, nowMs: number) => leases.overdue!(keyOf(endpoint), nowMs) }),
   };
 }
 

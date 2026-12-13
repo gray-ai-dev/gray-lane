@@ -95,7 +95,8 @@ export const RELEASE_DETAIL_FIELDS: readonly Field[] = Object.freeze([
 
 /**
  * The usage kinds a lane's request settles under: @gray/ledger-keys `USAGE_KINDS` without `vm_hosting`, the console's
- * prepaid VM charges, which no lane request is (workers/console/src/lane-stack/vm-billing.ts).
+ * prepaid VM charges (workers/console/src/lane-stack/vm-billing.ts), and `pool_commitment`, the console's private pool
+ * shortfall charges (migration 0191): no lane request is either.
  */
 const LANE_USAGE_KINDS = ["completion", "video"] as const satisfies readonly (typeof USAGE_KINDS)[number][];
 

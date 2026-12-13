@@ -50,6 +50,7 @@ import {
   heldFeed,
   newStackRid,
   pacingRetryAfterMsFromFeed,
+  queryStackFreeAccounts,
   queryStackPacingStatus,
   RELAY_DECLINED,
   reportViolation,
@@ -63,6 +64,7 @@ import {
   type StackPoolVerdict,
   type StackReturned,
 } from "./stack.ts";
+import { accountFaultEnded, healthyCandidates, proxyResetAccounts } from "./account-fault.ts";
 import { stackRouteAccountIds, type StackRelayConfig, type StackRelayRoute, type StackViolationFound } from "./stack-config.ts";
 import { DEBUG_ANSWER_CAPTURE_MAX_BYTES } from "./stack-debug.ts";
 import { keptDebugBody, sanitizeCapturedAttempt, type CapturedCallInput } from "./stack-debug-record.ts";
@@ -395,6 +397,8 @@ class BackendRun {
   readonly #readsCheckFailed: boolean;
   /** The entry named `conn_reused`: it reads the member on the attempts of `end.trace`. */
   readonly #readsConnReused: boolean;
+  /** The entry named `account_fault`: it reads `end.account_fault` on a `relay_failed` end of a proxied call reset before any answer. */
+  readonly #readsAccountFault: boolean;
   /**
    * A buffered Codex hop (D129): its vendor is asked for a stream (stack-rewrite.ts), decided before the call goes, so
    * a dialed call that failed before any read says so too (`#end`).
@@ -438,6 +442,7 @@ class BackendRun {
     this.#readsDeclineHeld = reads.has("decline_held");
     this.#readsCheckFailed = reads.has("check_failed");
     this.#readsConnReused = reads.has("conn_reused");
+    this.#readsAccountFault = reads.has("account_fault");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
     // it, not once a full queue stopped it (case B, 2026-11-26), so the signal is what tells the hop left.
     this.#presence = new ClientPresence(input.request.signal, input.clock, 0);
@@ -473,6 +478,8 @@ class BackendRun {
         (this.#readsDeclinePacing || this.#readsDeclineHeld) && ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call !== null
           ? await this.#declineVerdict(call)
           : null;
+      // After `close`, so the feed is whole: egress rested the reset call's account before it wrote that call's `end`.
+      const healthy = this.#readsAccountFault && call !== null && accountFaultEnded(ended) ? await this.#healthyAccounts(call) : null;
       const receipt = call === null ? null : await this.#receipt(call, ended);
       // The trace goes with the attempt's facts too: an entry that let go of the hop before `end` asks the follow-up for it.
       const trace = this.#trace(call);
@@ -481,7 +488,7 @@ class BackendRun {
       if (!this.#headed) await this.#head(this.#status, false);
       let frame: Uint8Array | null = null;
       try {
-        frame = peerEndFrame(this.#end(call, ended, receipt, trace, declineVerdict));
+        frame = peerEndFrame(this.#end(call, ended, receipt, trace, declineVerdict, healthy));
       } catch (error) {
         // An `end` the wire refuses (a dialed attempt whose receipt could not be signed, to an entry that does not read
         // `receipt_refused`): the hop ends without it, which the entry reads as a broken answer (after its commit,
@@ -552,8 +559,28 @@ class BackendRun {
     return null;
   }
 
+  /**
+   * `end.account_fault.healthy_accounts` for an attempt whose last vendor call went through its account's proxy and was
+   * reset before any answer (`proxyResetAccounts`): how many of the route's other accounts for its model egress says
+   * could take a call now (`queryStackFreeAccounts`, one check within `STACK_PACING_STATUS_TIMEOUT_MS`), 0 when the
+   * route has no other account. Null, and no member, for any other attempt, an egress cut at its budget, a lane without
+   * its configuration or route, and a check that failed or answered no count: the entry then counts the attempt as before.
+   */
+  async #healthyAccounts(call: StackCall): Promise<number | null> {
+    if (call.feed.limited !== null) return null;
+    const rested = proxyResetAccounts(call.feed.dialed());
+    if (rested === null) return null;
+    const config = this.#input.config;
+    const route = this.#route;
+    const egress = this.#input.transport?.egress;
+    if (config === null || route === null || egress === undefined) return null;
+    const candidates = healthyCandidates(stackRouteAccountIds(config, route.vendor, route.upstream_model), rested);
+    if (candidates.length === 0) return 0;
+    return await queryStackFreeAccounts(egress, candidates, route.upstream_model, this.#input.timers);
+  }
+
   /** The `end` frame, held to `peerEndSchema`'s rules by its outcome. */
-  #end(call: StackCall | null, ended: Ended, receipt: SignedReceipt | null, trace: StackTraceDto | null, declineVerdict: StackPoolVerdict | null): PeerEndDto {
+  #end(call: StackCall | null, ended: Ended, receipt: SignedReceipt | null, trace: StackTraceDto | null, declineVerdict: StackPoolVerdict | null, healthy: number | null = null): PeerEndDto {
     const dialed = ended.outcome !== "not_dialed";
     const attempts = call?.feed.dialed() ?? [];
     const served = ended.outcome === "served" || ended.outcome === "vendor_error" || ended.outcome === "cut" ? (call?.served?.n ?? attempts.at(-1)?.n ?? null) : null;
@@ -610,6 +637,8 @@ class BackendRun {
       ...(ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call?.declineStatus !== null && call?.declineStatus !== undefined && this.#readsDeclineStatus
         ? { decline_status: BigInt(call.declineStatus) }
         : {}),
+      // A proxied call reset before any answer, to an entry that reads it (`#healthyAccounts`; only on such an end).
+      ...(healthy !== null && this.#readsAccountFault && accountFaultEnded(ended) ? { account_fault: { scope: "account" as const, healthy_accounts: BigInt(healthy) } } : {}),
     };
   }
 

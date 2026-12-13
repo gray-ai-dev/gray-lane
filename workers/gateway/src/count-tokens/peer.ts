@@ -15,7 +15,7 @@ import { newLaneReceiptId } from "../lane/run-common.ts";
 import { newStackRid, stackPeerHeaders, stackRawQuery } from "../lane/stack.ts";
 import type { Route } from "../routes.ts";
 import { entryPeers, peerHopBody, laneConversationFor } from "./lane.ts";
-import { parseCountReply, readBoundedWithin, peerEndedOutcome, encoder } from "./pure.ts";
+import { countAgain, parseCountReply, readBoundedWithin, peerEndedOutcome, encoder } from "./pure.ts";
 import { classifyContext, overStackLimit, skipRoute, pushAttempt } from "./record.ts";
 import type { CountRunCore, AttemptResult } from "./state.ts";
 
@@ -140,12 +140,13 @@ export async function attemptPeer(run: CountRunCore, input: {
         return { kind: "uncounted" };
       }
       pushAttempt(run, route, startedAt, null, "upstream_error", sent.code);
-      return { kind: "unavailable" };
+      return { kind: "unavailable", again: countAgain({ status: null, code: sent.code }) };
     }
     if (sent.kind === "aborted" || sent.kind === "unknown") {
       call.close();
       pushAttempt(run, route, startedAt, null, "upstream_error", sent.kind === "aborted" ? "peer_aborted" : sent.code);
-      return { kind: "unavailable" };
+      // Aborted: the count's own deadline, or the client left.
+      return { kind: "unavailable", again: sent.kind === "unknown" && countAgain({ status: null, code: sent.code }) };
     }
     if (sent.kind === "ended") {
       const outcome = peerEndedOutcome(sent.end, sent.head, sent.body);
@@ -162,7 +163,7 @@ export async function attemptPeer(run: CountRunCore, input: {
           return { kind: "uncounted" };
         }
         pushAttempt(run, route, startedAt, null, "upstream_error", outcome.code);
-        return { kind: "unavailable" };
+        return { kind: "unavailable", again: countAgain({ status: outcome.relayStatus, code: outcome.code }) };
       }
       if (outcome.kind === "vendor_error") {
         const elapsed = clock() - startedAt;
@@ -183,10 +184,10 @@ export async function attemptPeer(run: CountRunCore, input: {
           run.peerGrayBody = true;
           return { kind: "rejected" };
         }
-        return { kind: "unavailable" };
+        return { kind: "unavailable", again: countAgain({ status: outcome.status }) };
       }
       pushAttempt(run, route, startedAt, null, "upstream_error", outcome.code);
-      return { kind: "unavailable" };
+      return { kind: "unavailable", again: countAgain({ status: null, code: outcome.code }) };
     }
 
     // 200 answered from Stack VM: read bounded reply, wait for end frame, validate counts & digest.
@@ -195,7 +196,7 @@ export async function attemptPeer(run: CountRunCore, input: {
       call.served = false;
       call.close();
       pushAttempt(run, route, startedAt, 200, "invalid_response", "count_tokens_unavailable");
-      return { kind: "unavailable" };
+      return { kind: "unavailable", again: false };
     }
     await call.endWithin(Math.min(deadline, clock() + run.deps.cfg.peerFollowUpMs));
     const counts = parseCountReply(run.protocol, replyBytes);
@@ -203,14 +204,14 @@ export async function attemptPeer(run: CountRunCore, input: {
       call.served = false;
       call.close();
       pushAttempt(run, route, startedAt, 200, "invalid_response", "count_tokens_unavailable");
-      return { kind: "unavailable" };
+      return { kind: "unavailable", again: false };
     }
     const rebuilt = encoder.encode(toJsonString(counts));
     if (stackBodyDigest(replyBytes) !== stackBodyDigest(rebuilt)) {
       call.served = false;
       call.close();
       pushAttempt(run, route, startedAt, 200, "invalid_response", "body_mismatch");
-      return { kind: "unavailable" };
+      return { kind: "unavailable", again: false };
     }
     call.served = true;
     run.winningReceipt = "peer";

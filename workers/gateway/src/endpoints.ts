@@ -234,6 +234,8 @@ export async function acquirePermit(o: {
   readonly shard?: ShardChoice;
   /** A cold pass's one repeat: it waits on the borrow already on its way (@gray/endpoint `AcquireInput.awaitLease`). */
   readonly awaitLease?: true;
+  /** A relay declined the request and it has no other route left: the shard may ask for the cooling key's early probe (`AcquireInput.afterDecline`). */
+  readonly afterDecline?: true;
   readonly restKey?: string;
   readonly snapshotVersion?: number;
   /** Rests an answer at this isolate ended that the shard may not have heard of yet (@gray/endpoint `AcquireInput.ended`). */
@@ -270,6 +272,7 @@ export async function acquirePermit(o: {
     ...(o.snapshotVersion === undefined ? {} : { snapshotVersion: o.snapshotVersion }),
     ...(o.ended === undefined || o.ended.length === 0 ? {} : { ended: o.ended }),
     ...(o.stream === undefined ? {} : { stream: o.stream }),
+    ...(o.afterDecline === true ? { afterDecline: true as const } : {}),
   };
   const call = o.locate(shard.name, region).acquire(input);
   const result = await within(call, o.waitMs, o.timers);

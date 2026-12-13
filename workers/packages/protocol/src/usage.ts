@@ -245,6 +245,11 @@ export interface BilledTokens<N extends bigint | number = bigint> {
   readonly cache_read: N;
   readonly cache_write: N;
   readonly cache_write_1h: N;
+  /**
+   * Of `cache_write`, the writes a vendor's TTL split left out (`unsplitCacheWrites`): billed as 5-minute writes.
+   * Present only when above 0, so every other usage reads as before.
+   */
+  readonly cache_write_unsplit?: N;
 }
 
 /**
@@ -300,15 +305,26 @@ function checkedAdd(a: bigint, b: bigint): bigint {
  * of 7,961, a total of 7,930 and 32 input tokens: 1 and 7,961); compat/protocol covers both,
  * buffered and streamed (docs/supplier-accounting.md, "Cache writes counted inside the input").
  *
- * Undefined for every other disagreement: a total above the split, which holds writes the split does
- * not say the TTL of, or a split that `input_tokens` and the total together cannot hold, whose input
- * total is then unknown.
+ * Undefined for every other disagreement: a total above the split (billed by `unsplitCacheWrites`
+ * instead), or a split that `input_tokens` and the total together cannot hold, whose input total is
+ * then unknown.
  */
 export function foldedCacheWrites(total: bigint, split: bigint, input: bigint): bigint | undefined {
   if (!(total < split)) return undefined;
   const reported = input + total;
   if (reported > U64_MAX || reported < split) return undefined;
   return reported - split;
+}
+
+/**
+ * The writes a `cache_creation_input_tokens` `total` holds beyond its TTL split `split` (the rule of
+ * 2026-12-13, docs/supplier-accounting.md "Cache writes the TTL split leaves out"): `total - split`, billed and paid as
+ * 5-minute writes, the API's default TTL, with the vendor's total as the writes. Seen on fable-5.2 answers that used web
+ * search: a total of 7,155 to 14,432 beside a 1-hour split of 212 to 2,993 and no 5-minute writes. Undefined unless the
+ * total is above the split.
+ */
+export function unsplitCacheWrites(total: bigint, split: bigint): bigint | undefined {
+  return total > split ? total - split : undefined;
 }
 
 export const MAX_USAGE_ITERATIONS = 32;
@@ -320,11 +336,16 @@ function anthropicPass(obj: JsonObject, baseInput: bigint, baseOutput: bigint): 
   let uncached = baseInput;
   let cacheWrite: bigint;
   let cacheWrite1h = 0n;
+  let unsplit = 0n;
   if (split !== undefined) {
     const write5m = optionalCounter(split, "ephemeral_5m_input_tokens") ?? 0n;
     cacheWrite1h = optionalCounter(split, "ephemeral_1h_input_tokens") ?? 0n;
     const sum = checkedAdd(write5m, cacheWrite1h);
-    if (total !== undefined && total !== sum) {
+    const beyond = total === undefined ? undefined : unsplitCacheWrites(total, sum);
+    if (beyond !== undefined) {
+      // Writes the split gives no TTL for: billed as 5-minute writes (cache_write counts them, cache_write_1h does not).
+      unsplit = beyond;
+    } else if (total !== undefined && total !== sum) {
       const folded = foldedCacheWrites(total, sum, baseInput);
       if (folded === undefined) {
         throw new RuleError(
@@ -333,7 +354,7 @@ function anthropicPass(obj: JsonObject, baseInput: bigint, baseOutput: bigint): 
       }
       uncached = folded;
     }
-    cacheWrite = sum;
+    cacheWrite = checkedAdd(sum, unsplit);
   } else {
     cacheWrite = total ?? 0n;
   }
@@ -341,7 +362,7 @@ function anthropicPass(obj: JsonObject, baseInput: bigint, baseOutput: bigint): 
   if (cacheRead + cacheWrite > U64_MAX || cacheRead + cacheWrite > input) {
     throw new RuleError(`cached input exceeds billable input: cache reads ${cacheRead} + cache writes ${cacheWrite}, input ${input}`);
   }
-  return { input, output: baseOutput, cache_read: cacheRead, cache_write: cacheWrite, cache_write_1h: cacheWrite1h };
+  return { input, output: baseOutput, cache_read: cacheRead, cache_write: cacheWrite, cache_write_1h: cacheWrite1h, ...(unsplit > 0n ? { cache_write_unsplit: unsplit } : {}) };
 }
 
 function anthropicIterationPass(entry: Json): BilledTokens {
@@ -365,8 +386,9 @@ function anthropicIterationPass(entry: Json): BilledTokens {
  *   `prompt_tokens_details.cache_write_tokens` is the part written to the cache.
  * - OpenAI Responses: `input_tokens_details.cached_tokens` and `.cache_write_tokens`.
  * - Anthropic: `cache_read_input_tokens` and `cache_creation_input_tokens` are added to
- *   `input_tokens`; a `cache_creation` object splits writes by TTL and must sum to the total, except
- *   a total below the split that `input_tokens` holds the rest of (`foldedCacheWrites`). When
+ *   `input_tokens`; a `cache_creation` object splits writes by TTL and sums to the total, except
+ *   a total below the split that `input_tokens` holds the rest of (`foldedCacheWrites`), and a total
+ *   above it whose remainder is billed as 5-minute writes (`unsplitCacheWrites`). When
  *   `iterations` carries compaction/message passes, its summed counters are billed whenever they
  *   exceed top-level counters (compact-2026-01-12 / compact-2026-09-04).
  * - Gemini: `cachedContentTokenCount` within `promptTokenCount`; `toolUsePromptTokenCount` is
@@ -387,6 +409,7 @@ export function billedTokens(protocol: Protocol, usage: Json): BilledUsage {
     let cacheRead = 0n;
     let cacheWrite = 0n;
     let cacheWrite1h = 0n;
+    let cacheWriteUnsplit = 0n;
     switch (protocol) {
       case "open_ai_chat": {
         const detail = nestedCounter(usage, "prompt_tokens_details", "cached_tokens");
@@ -439,6 +462,7 @@ export function billedTokens(protocol: Protocol, usage: Json): BilledUsage {
             let sumCacheRead = 0n;
             let sumCacheWrite = 0n;
             let sumCacheWrite1h = 0n;
+            let sumUnsplit = 0n;
             for (const entry of iterations) {
               const pass = anthropicIterationPass(entry);
               sumInput = checkedAdd(sumInput, pass.input);
@@ -446,6 +470,7 @@ export function billedTokens(protocol: Protocol, usage: Json): BilledUsage {
               sumCacheRead = checkedAdd(sumCacheRead, pass.cache_read);
               sumCacheWrite = checkedAdd(sumCacheWrite, pass.cache_write);
               sumCacheWrite1h = checkedAdd(sumCacheWrite1h, pass.cache_write_1h);
+              sumUnsplit = checkedAdd(sumUnsplit, pass.cache_write_unsplit ?? 0n);
             }
             if (sumInput > top.input) {
               chosenInput = {
@@ -454,6 +479,7 @@ export function billedTokens(protocol: Protocol, usage: Json): BilledUsage {
                 cache_read: sumCacheRead,
                 cache_write: sumCacheWrite,
                 cache_write_1h: sumCacheWrite1h,
+                ...(sumUnsplit > 0n ? { cache_write_unsplit: sumUnsplit } : {}),
               };
             }
             if (sumOutput > chosenOutput) chosenOutput = sumOutput;
@@ -464,6 +490,7 @@ export function billedTokens(protocol: Protocol, usage: Json): BilledUsage {
         cacheRead = chosenInput.cache_read;
         cacheWrite = chosenInput.cache_write;
         cacheWrite1h = chosenInput.cache_write_1h;
+        cacheWriteUnsplit = chosenInput.cache_write_unsplit ?? 0n;
         break;
       }
       case "gemini": {
@@ -489,7 +516,14 @@ export function billedTokens(protocol: Protocol, usage: Json): BilledUsage {
     }
     return {
       kind: "billed",
-      tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite, cache_write_1h: cacheWrite1h },
+      tokens: {
+        input,
+        output,
+        cache_read: cacheRead,
+        cache_write: cacheWrite,
+        cache_write_1h: cacheWrite1h,
+        ...(cacheWriteUnsplit > 0n ? { cache_write_unsplit: cacheWriteUnsplit } : {}),
+      },
     };
   } catch (error) {
     if (error instanceof RuleError) return { kind: "invalid", reason: error.message };

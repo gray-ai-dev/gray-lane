@@ -13,6 +13,7 @@ import { type BodyLayout, type ClientBody, Overlay, type ScrubSpan, attemptOverl
 import type { StreamStage } from "@gray/translation";
 import { ClientStream, keepAliveFrame } from "../client.ts";
 import { declinedEverywhereAnswer, Dispatcher, noAttemptError, noRouteRetryAfter, recoveryLeftMs } from "../dispatcher.ts";
+import { onlyEarlyProbeFailed } from "./early-probe.ts";
 import type { FragmentUse, StreamInspector } from "../gate.ts";
 import { LANE_CODES } from "../lane/hooks.ts";
 import { STACK_KEEP_ALIVE } from "../lane/stack.ts";
@@ -529,6 +530,12 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
   } else {
     // Every attempt a relay's decline before any vendor call: the relays' capacity, not a provider's error (`declinedEverywhereAnswer`).
     error = declinedEverywhereAnswer(d.lastError()!, d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock()));
+  }
+  // The early probe a relay's decline asked for failed, and every other attempt was a decline (early-probe.ts): the
+  // request is answered as the declines would have answered it, 503 with a Retry-After no later than the cooldown's
+  // scheduled end, which the failure does not move (2026-12-13). A request error (4xx) stands.
+  if (error.status >= 500 && onlyEarlyProbeFailed(run.log.attempts, run.admitting.earlyProbeTried)) {
+    error = declinedEverywhereAnswer(error, d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock()), true);
   }
   // The next model the customer listed may serve the request: the dispatcher gave up for this model alone,
   // and the client has no headers yet. Private-pool requests never fall back to a later model.

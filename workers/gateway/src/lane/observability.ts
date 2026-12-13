@@ -197,7 +197,6 @@ const AUTH_REFUSED_CODES: ReadonlySet<string> = new Set([
 const BILLING_REJECTED_CODES: ReadonlySet<string> = new Set([
   "insufficient_allocated_budget",
   "account_in_debt",
-  "account_frozen",
   "key_spend_limit",
   "reservation_cannot_cover_output",
   "request_exceeds_cost_ceiling",

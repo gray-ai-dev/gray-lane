@@ -852,6 +852,15 @@ func (o *attemptObserver) failed(code string) {
 		return
 	}
 	if code == errUpstreamFailed {
+		// Nothing answered on an open connection through the account's proxy: rest that account and drop its idle
+		// connections before the end record goes out, so the relay's next call and the lane's look at the accounts
+		// (POST /v1/stack/pacing/status) already see it.
+		if o.account.spec != nil {
+			o.stack.health.proxyReset(o.account, o.credHash, o.attempt.connReused.Load())
+			if o.stack.dropIdle != nil {
+				o.stack.dropIdle(o.account.id)
+			}
+		}
 		o.req.finish(n, nil, endVendorReset, false)
 		return
 	}

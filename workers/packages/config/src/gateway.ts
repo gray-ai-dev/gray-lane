@@ -1882,7 +1882,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     min: 1,
     max: 3600,
     source:
-      "d053e2dd's ruling of 2026-12-13 02:25Z: every scheduler deferral has a hard ceiling. On 2026-12-12 a relay's circuit stayed open about 2 h " +
+      "Rule of 2026-12-13: every scheduler deferral has a hard ceiling. On 2026-12-12 a relay's circuit stayed open about 2 h " +
       "after a 30 s cooldown because session hits and tool-call-issuer traffic never carry a probe. 60 s is two cooldowns: traffic gets the first chance.",
     doc:
       "How long a circuit's recovery probe may stay due with no request carrying it before the endpoint root asks for a synthetic one, a model " +
@@ -3135,6 +3135,43 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "Whether the account root reserves private-pool commitments (`off` by default everywhere; `off` answers reserveCommitment `unavailable`).",
   },
   {
+    name: "KEY_SOFT_CAP_TAIL_MICROUSD",
+    key: "keySoftCapTailMicrousd",
+    // The account root runs in gray-credit, which reads the gateway's settings (credit/src/api/account-root.ts); the
+    // console tells a workspace's members which cap its keys have (Keys, Docs). Production's check requires one value in both.
+    workers: ["gateway", "console"],
+    type: "int",
+    default: "0",
+    min: 0,
+    // @gray/holds MAX_ENTRY_MICROUSD: the most one text request is ever held for.
+    max: 100_000_000,
+    source:
+      "Key spend limit soft cap (feedback round 3 item 2; ruled 2026-12-13 on the owner's word). 0, the hard cap, in every " +
+      "environment until its own switch step: account shards and roots everywhere must first run code that reads `keytail/` pools (a code " +
+      "rollback below it is refused once a tail was granted; the rollback is this var back to 0). Production's value when on: 100000000 " +
+      "(MAX_ENTRY_MICROUSD), so a tail covers the largest hold (production 7 days to 2026-12-13: keyed holds p99 $14.01, max $25.70) and " +
+      "min(limit, it) keeps a small key within double its limit.",
+    doc:
+      "The key spend limit soft cap's tail ceiling, in micro-USD: when a key's limit has something left but less than a request may cost, the " +
+      "request runs, and the rest of its hold comes from a tail of at most min(limit, this) a period. A key's spend in a period never passes " +
+      "its limit plus that. 0: the hard cap (a request is refused when the limit cannot hold all it may cost).",
+  },
+  {
+    name: "KEY_SOFT_CAP_WORKSPACES",
+    key: "keySoftCapWorkspaces",
+    workers: ["gateway", "console"],
+    type: "text",
+    default: "none",
+    source:
+      "The key soft cap's canary (its m-order): one of Gray's own workspaces first, then `*` once approved. `none`: no workspace, the " +
+      "hard cap everywhere, whatever KEY_SOFT_CAP_TAIL_MICROUSD says.",
+    textCheck: (value) =>
+      value === "none" || value === "*" || value.split(",").every((w) => /^[A-Za-z0-9_.:-]{1,128}$/.test(w.trim()) && w.trim() !== "none")
+        ? null
+        : "must be `none`, `*`, or a comma-separated list of workspace ids",
+    doc: "The workspaces the key spend limit soft cap is on for: `*` for every workspace, a comma-separated list, or `none`.",
+  },
+  {
     name: "DARK_POOL_PRINCIPAL_SPREAD",
     key: "darkPoolPrincipalSpread",
     workers: ["gateway", "jobs", "console"],
@@ -3158,7 +3195,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     type: "text",
     default: "off",
     source:
-      "Supplier payout holdback (docs/design/supplier-payout-holdback.md; owner 2026-12-11 19:05:46Z, d053e2dd 19:06:33Z): prospective only, " +
+      "Supplier payout holdback (docs/design/supplier-payout-holdback.md; owner 2026-12-11): prospective only, " +
       "so its cutover is set by its own switch step once the owner fixes the effective date. Off by default in every environment, as the " +
       "dark-pool switches are: off holds nothing and pays as before.",
     textCheck: (value) =>
@@ -3177,7 +3214,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     default: "5",
     min: 1,
     max: 1000,
-    source: "Production read 2026-12-12 (request_logs.route_attempts, 7 days): the busy relay that serves had decline-only runs of at most 186 min, and the relay that stopped serving whole models had 5 to 13 declines over 52 to 58 h (Fable 5: 7 over 53.8 h). Ruled by d053e2dd 2026-12-12 (@gray/snapshot declining.ts). Low on purpose: a relay that declines a rarely asked model sees few requests.",
+    source: "Production read 2026-12-12 (request_logs.route_attempts, 7 days): the busy relay that serves had decline-only runs of at most 186 min, and the relay that stopped serving whole models had 5 to 13 declines over 52 to 58 h (Fable 5: 7 over 53.8 h). Ruled 2026-12-12 (@gray/snapshot declining.ts). Low on purpose: a relay that declines a rarely asked model sees few requests.",
     doc: "How many bare relay_declined attempts in a row, with nothing served or dialed between them, a route needs before the model listings drop it.",
   },
   {
@@ -3188,7 +3225,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     default: "21600000",
     min: 600000,
     max: 604800000,
-    source: "Production read 2026-12-12 (request_logs.route_attempts, 7 days): the busy relay that serves had decline-only runs of at most 186 min, and the relay that stopped serving whole models had 5 to 13 declines over 52 to 58 h (Fable 5: 7 over 53.8 h). Ruled by d053e2dd 2026-12-12 (@gray/snapshot declining.ts). About twice the busy relay's longest decline-only run, so a relay that serves the traffic it wants never reaches it.",
+    source: "Production read 2026-12-12 (request_logs.route_attempts, 7 days): the busy relay that serves had decline-only runs of at most 186 min, and the relay that stopped serving whole models had 5 to 13 declines over 52 to 58 h (Fable 5: 7 over 53.8 h). Ruled 2026-12-12 (@gray/snapshot declining.ts). About twice the busy relay's longest decline-only run, so a relay that serves the traffic it wants never reaches it.",
     doc: "How long before now a route's first decline of the run must lie before the model listings drop it (milliseconds, 6 h by default).",
   },
   {
@@ -3199,7 +3236,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     default: "21600000",
     min: 600000,
     max: 604800000,
-    source: "Production read 2026-12-12 (request_logs.route_attempts, 7 days): the busy relay that serves had decline-only runs of at most 186 min, and the relay that stopped serving whole models had 5 to 13 declines over 52 to 58 h (Fable 5: 7 over 53.8 h). Ruled by d053e2dd 2026-12-12 (@gray/snapshot declining.ts).",
+    source: "Production read 2026-12-12 (request_logs.route_attempts, 7 days): the busy relay that serves had decline-only runs of at most 186 min, and the relay that stopped serving whole models had 5 to 13 declines over 52 to 58 h (Fable 5: 7 over 53.8 h). Ruled 2026-12-12 (@gray/snapshot declining.ts).",
     doc: "How long after a declining route's last decline it is listed again with no new one (milliseconds, 6 h by default).",
   },
   {
@@ -3210,7 +3247,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     default: "1800000",
     min: 300000,
     max: 21600000,
-    source: "d053e2dd 2026-12-12: a declining route's own Gray check is the main way back to the listing (a served check lists it again, a declined one keeps it unlisted), so it runs well inside the 6 h lapse; one request each, on declining routes only.",
+    source: "Ruled 2026-12-12: a declining route's own Gray check is the main way back to the listing (a served check lists it again, a declined one keeps it unlisted), so it runs well inside the 6 h lapse; one request each, on declining routes only.",
     doc: "How often console maintenance sends one model check to a route whose relay declines every request for its model (milliseconds, 30 min by default).",
   },
   {
@@ -3221,7 +3258,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     default: "604800000",
     min: 3600000,
     max: 604800000,
-    source: "Production read 2026-12-12 (request_logs.route_attempts, 7 days): the busy relay that serves had decline-only runs of at most 186 min, and the relay that stopped serving whole models had 5 to 13 declines over 52 to 58 h (Fable 5: 7 over 53.8 h). Ruled by d053e2dd 2026-12-12 (@gray/snapshot declining.ts). 7 days, the uptime lookback: a 24 h window would have missed Fable 5, whose 7 declines span 53.8 h. The read takes 93 ms on production.",
+    source: "Production read 2026-12-12 (request_logs.route_attempts, 7 days): the busy relay that serves had decline-only runs of at most 186 min, and the relay that stopped serving whole models had 5 to 13 declines over 52 to 58 h (Fable 5: 7 over 53.8 h). Ruled 2026-12-12 (@gray/snapshot declining.ts). 7 days, the uptime lookback: a 24 h window would have missed Fable 5, whose 7 declines span 53.8 h. The read takes 93 ms on production.",
     doc: "How far back gray-jobs reads request_logs for routes' decline runs (milliseconds, 7 days by default).",
   },
   {
@@ -3882,6 +3919,10 @@ export interface GatewayConfig {
   readonly darkPoolPrincipalSpread: DarkPoolMode;
   /** DARK_POOL_COMMITMENT: whether the account root reserves private-pool commitments (`off` by default). */
   readonly darkPoolCommitment: DarkPoolMode;
+  /** KEY_SOFT_CAP_TAIL_MICROUSD: the key spend limit soft cap's tail ceiling; 0 is the hard cap. */
+  readonly keySoftCapTailMicrousd: number;
+  /** KEY_SOFT_CAP_WORKSPACES: the workspaces the soft cap is on for (`*`, a list, or empty). */
+  readonly keySoftCapWorkspaces: string;
 }
 
 

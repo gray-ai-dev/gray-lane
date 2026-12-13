@@ -11,7 +11,7 @@ import type { RateBound } from "@gray/holds";
 import type { JsonObject } from "@gray/json";
 import { type CanonicalRequest, NO_PRICING_FEATURES, type Protocol, type RequestedPricingFeatures, extractPricingFeatures, requestCompacts } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type RoutingPoolFallback, type RoutingPoolFallbackReason, type RoutingPoolRefusalReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
-import { type PrivatePoolFallbackRoutes, resolvePrivatePoolEntry } from "@gray/snapshot/rate-overlay";
+import { POOL_FALLBACK_PRICE_CAP_BPS, type PrivatePoolFallbackRoutes, resolvePrivatePoolEntry } from "@gray/snapshot/rate-overlay";
 import { admissionOutputCap, selectTranslation, translationTargets } from "@gray/translation";
 import { billedInputOf, bodyWithoutPreviousResponseId, ownBodyHasMedia } from "../billed.ts";
 import { type Body, formatMiB } from "../body.ts";
@@ -27,7 +27,7 @@ import { CLIENT_NOT_ACCEPTED, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAI
 import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, namesOnly, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryRulesWithout, translationRules } from "../translate.ts";
 import { type AdmissionRun, admit } from "./admission.ts";
-import { poolRefusedFactsOf, preferenceRefusedFactsOf } from "./ranking.ts";
+import { poolRefusedFactsOf, preferenceRefusedFactsOf, rankedParams } from "./ranking.ts";
 import { settleHeld } from "./attempt.ts";
 import { continuationStoreTiming } from "./hold.ts";
 import { restartLaneResponse } from "./lane-receipt.ts";
@@ -197,8 +197,10 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     : { kind: "public" as const };
   // Fallback at resolution: the pool or the model's overlays are paused.
   const fallback: PoolFallbackPass | null =
-    resolved.kind === "public_fallback" ? { record: { pool_id: resolved.poolId, reason: resolved.reason }, routes: resolved.routes } : poolFallback;
+    resolved.kind === "public_fallback" ? { record: { pool_id: resolved.poolId, reason: resolved.reason }, routes: resolved.routes, maxPriceBps: resolved.maxPriceBps } : poolFallback;
   run.routing.poolFallback = fallback === null ? null : fallback.record;
+  // A fallback is ranked under the pool's price cap as well as the request's own (`rankedParams`).
+  run.routing.poolFallbackCap = fallback === null ? null : { poolId: fallback.record.pool_id, multiple: fallback.maxPriceBps / 10_000 };
   run.routing.poolRefusal = null;
   // A pool that asked for confidential delivery falls back to confidential (TEE) routes alone.
   const confidentialOnly = fallback !== null && fallback.routes === "confidential";
@@ -226,7 +228,8 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     run.admitting.skippedRoutes.length = unpooled.skipped;
     run.routing.routeClass = "unrouted";
     run.routing.peerSkippedAll = false;
-    return serveModel(run, snapshot, key, parsed, body, canonical, candidates, bodyRead, { record: { pool_id: poolEntry.poolId, reason }, routes });
+    const maxPriceBps = poolEntry.fallbackMaxPriceBps ?? POOL_FALLBACK_PRICE_CAP_BPS.default;
+    return serveModel(run, snapshot, key, parsed, body, canonical, candidates, bodyRead, { record: { pool_id: poolEntry.poolId, reason }, routes, maxPriceBps });
   };
   /**
    * 503 `private_pool_unavailable` from the pool that covers the model (or, on a confidential-only fallback, the pool that
@@ -373,6 +376,11 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     records = records.flatMap((r) => {
       const overlay = overlayByEndpoint.get(r.endpointId);
       if (overlay === undefined) return [];
+      // The overlay's long-context tier, so a request above its threshold is held and billed at the tier's rates
+      // (money.ts `effectiveSupplierQuote`); without it the route is flat-priced (routes.ts) and a long request bills
+      // the short rates. Only a rate-overlay pool's: a clearing pool's supplier envelope (gateway-edge
+      // `prepareAdmit`) counts the short rates alone, so its suppliers stay paid at those.
+      const lc = poolEntry.kind === "overlay" ? overlay.longContext : undefined;
       const overlaidQuote: SupplierQuote = {
         offerId: r.quote.offerId,
         version: r.quote.version,
@@ -382,6 +390,18 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         cacheWrite: overlay.cacheWriteMicrousdPerMillion,
         cacheWrite1h: overlay.cacheWrite1hMicrousdPerMillion,
         media: NO_MEDIA_TERMS,
+        ...(lc == null
+          ? {}
+          : {
+              longContext: {
+                thresholdInputTokens: lc.thresholdInputTokens,
+                input: lc.inputMicrousdPerMillion,
+                output: lc.outputMicrousdPerMillion,
+                cacheRead: lc.cacheReadMicrousdPerMillion,
+                cacheWrite: lc.cacheWriteMicrousdPerMillion,
+                cacheWrite1h: lc.cacheWrite1hMicrousdPerMillion,
+              },
+            }),
       };
       return [{ ...r, quote: overlaidQuote }];
     });
@@ -629,8 +649,10 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         // A target whose every route the request's constraints and price cap exclude is tried after the later ones:
         // its ranking would refuse the model while another API's routes pass (docs/utility-routing.md "Constraints and
         // the price cap"; the server's `LiveSelection::constrained`).
+        // Ranked as the request itself is (`rankedParams`): on a pool's fallback, under the pool's price cap too, so a
+        // translated API within the cap is tried instead of refusing on one above it.
         const ask: UtilityAsk = {
-          params: run.routing.routingParams,
+          params: rankedParams(run),
           policy: snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY,
           seed: "",
           sessionHit: false,
@@ -729,6 +751,8 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
 export interface PoolFallbackPass {
   readonly record: RoutingPoolFallback;
   readonly routes: PrivatePoolFallbackRoutes;
+  /** The pool's fallback price cap, in basis points of the model's reference price. */
+  readonly maxPriceBps: number;
 }
 
 /**

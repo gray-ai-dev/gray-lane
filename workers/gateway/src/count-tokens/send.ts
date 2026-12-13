@@ -14,7 +14,7 @@ import type { Route } from "../routes.ts";
 import { countable, stillLive, type CountRoute } from "../route-admission.ts";
 import { UPSTREAM_BODY_CHUNK_BYTES, type UpstreamBody, sendable } from "../upstream.ts";
 import { recordLanePrevious, reportLaneNotSent, reportLanePick } from "./lane.ts";
-import { parseCountReply, readBoundedWithin, errorBody } from "./pure.ts";
+import { countAgain, parseCountReply, readBoundedWithin, errorBody } from "./pure.ts";
 import { classifyContext, pushAttempt } from "./record.ts";
 import { type CountRunCore, type AttemptResult, ZERO_LANE_USAGE } from "./state.ts";
 
@@ -88,7 +88,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
         }
       }
       pushAttempt(run, route, startedAt, null, timedOut ? "timeout" : "upstream_error", "count_tokens_unavailable");
-      return !taken && !timedOut && !run.presence.gone ? { kind: "connect" } : { kind: "unavailable" };
+      return !taken && !timedOut && !run.presence.gone ? { kind: "connect" } : { kind: "unavailable", again: !timedOut && !run.presence.gone };
     }
 
     const status = response.status;
@@ -110,7 +110,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
         switch (own.kind) {
           case "before_vendor":
             pushAttempt(run, route, startedAt, status, "upstream_error", "count_tokens_unavailable");
-            return countStep(bareOutcome("connect", elapsed), false, repeatedConnect) === "repeat" ? { kind: "connect" } : { kind: "unavailable" };
+            return countStep(bareOutcome("connect", elapsed), false, repeatedConnect) === "repeat" ? { kind: "connect" } : { kind: "unavailable", again: true };
           case "after_vendor":
             if (laneContext!.kind === "relay") {
               recordLanePrevious(run, laneContext!.relayId, laneContext!.accountId, "upstream_error");
@@ -123,7 +123,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
               });
             }
             pushAttempt(run, route, startedAt, status, "upstream_error", "count_tokens_unavailable");
-            return { kind: "unavailable" };
+            return { kind: "unavailable", again: true };
           case "capacity":
             return { kind: "stop", stage: "routes", error: gatewayMemoryCapacityError() };
           case "body_too_large": {
@@ -198,7 +198,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
 
       if (step === "rejected") return { kind: "rejected" };
       if (step === "repeat") return { kind: "connect" };
-      return { kind: "unavailable" };
+      return { kind: "unavailable", again: countAgain({ status }) };
     }
 
     // 2xx reply: bounded read at COUNT_REPLY_LIMIT within deadline.
@@ -217,7 +217,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
         });
       }
       pushAttempt(run, route, startedAt, status, "invalid_response", "count_tokens_unavailable");
-      return { kind: "unavailable" };
+      return { kind: "unavailable", again: false };
     }
 
     if (laneContext !== null) {

@@ -11,7 +11,18 @@ import { accrualId, evidenceHash } from "@gray/ledger-keys";
 import { type Protocol, type Settlement, HOSTED_TOOL_NAMES, UNFINISHED_EMPTY, attachHostedToolCallsToRawUsage, buildNativeUsageObject, clampTokensToBound, reasoningTokens, resolveAppliedServiceTier, tokenSides, type ResponseBillingMeta } from "@gray/protocol";
 import { logDeliveredSettleFailed, logWithheld, overloadedBackgroundTiming, resolveWithheld, waitOverloadedDelay, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
 import { evidenceFor, generationMediaEvidence, judgeEvidence } from "../evidence.ts";
-import { type FinishError, chargedUsageNote, deliveredFree, finishCode, freeDeliveryCode, freeReasonOf, imageUnsplitAlert, priced, usageCounters as countersOfUsage } from "../image-usage.ts";
+import {
+  type FinishError,
+  cacheWriteUnsplitNote,
+  chargedUsageNote,
+  deliveredFree,
+  finishCode,
+  freeDeliveryCode,
+  freeReasonOf,
+  imageUnsplitAlert,
+  priced,
+  usageCounters as countersOfUsage,
+} from "../image-usage.ts";
 import { chargeSidesMismatch, customerTextRates, effectiveSupplierQuote, generationPriceOf, pricesModalities, quoteLongContextThreshold, quoteTextRates, recordedSides, safeAmount, toolChargeOf, toolPricesOf, usageCost, usageCostParts, type TokenSides } from "../money.ts";
 import type { SettleOutcome } from "../relay.ts";
 import { ERROR_DETAIL_BYTES, FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, MODEL_CHECK, bounded, type FreeReason } from "../sinks.ts";
@@ -464,6 +475,8 @@ export async function charge(
   const route = attempt.route;
   const protocol = run.upstreamProtocol;
   answeredUsage(run, attempt, logUsage, rawUsage);
+  const unsplitNote = cacheWriteUnsplitNote(protocol, rawUsage, run.requestId, route.record.endpointId, route.record.model);
+  if (unsplitNote !== null) emitStructuredLog(run.lane === null ? unsplitNote : laneSafeLog(unsplitNote));
   // The account shard writes the charge in its next batch and answers once it is on disk; only then
   // may the terminal frame go (docs/cloudflare-native.md 5.1 rule 7).
   run.settlement.holdDecided = true;

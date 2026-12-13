@@ -845,19 +845,25 @@ function anthropicPass(raw: Json): UsageCounters {
   if (isObject(split)) {
     const write1h = optionalCount(split, "ephemeral_1h_input_tokens") ?? 0n;
     const sum = add(optionalCount(split, "ephemeral_5m_input_tokens") ?? 0n, write1h);
-    if (total !== null && total < sum) {
+    if (total !== null && total > sum) {
+      // Writes the TTL split gives no TTL for (@gray/protocol `unsplitCacheWrites`, docs/supplier-accounting.md "Cache
+      // writes the TTL split leaves out"): the remainder is 5-minute writes, so the writes are the vendor's total.
+      cacheWrite = total;
+      cacheWrite1h = write1h;
+    } else if (total !== null && total < sum) {
       // A relay that counted the split's writes, all or part of them, inside `input_tokens` and
       // reported a cache-creation total below the split (`folded_cache_writes` in
       // crates/gray-protocol/src/usage_rules.rs, @gray/protocol `foldedCacheWrites`): the writes come
-      // out of the input and the total together. Any other disagreement is refused.
+      // out of the input and the total together; a split the two cannot hold is refused.
       const reported = input + total;
       if (reported > U64_MAX || reported < sum) refuse("transition");
       uncached = reported - sum;
-    } else if (total !== null && total !== sum) {
-      refuse("transition");
+      cacheWrite = sum;
+      cacheWrite1h = write1h;
+    } else {
+      cacheWrite = sum;
+      cacheWrite1h = write1h;
     }
-    cacheWrite = sum;
-    cacheWrite1h = write1h;
   } else if (split === undefined || split === null) {
     cacheWrite = total ?? 0n;
     cacheWrite1h = 0n;

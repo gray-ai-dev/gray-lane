@@ -22,12 +22,14 @@ import { newLaneReceiptId } from "../lane/run-common.ts";
 import { stackStreamOptionsUnusable } from "../lane/stack-rewrite.ts";
 import { LANE_RELAY_FAILED, laneFaultError, newStackRid, peerEndVerdict, stackPeerHeaders, stackRawQuery } from "../lane/stack.ts";
 import { stackFaultWhy } from "../lane/stack-fault.ts";
-import type { Route } from "../routes.ts";
+import { isolateAccountFaults } from "../account-faults.ts";
+import { type Route, rankKeyOf } from "../routes.ts";
+import type { AccountFaultVerdict } from "@gray/routing";
 import type { RequestOutcome } from "../sinks.ts";
 import { laneVendor, permitKey } from "./attempt-pure.ts";
 import { PEER_END_WAIT_MS, passesToNextRoute, peerEndedOutcome, refusedTheRelaysAccount } from "./peer-end.ts";
 import { unsentOutcome } from "./settle-pure.ts";
-import { entryPeers } from "./stack-routes.ts";
+import { entryPeers, rankRegion } from "./stack-routes.ts";
 import type { Attempt, Dispatch, PeerOutcome, SendResult, Sent, StackPassthrough, StackPlan, Stopped, Uncommitted } from "./types.ts";
 import { type ZdrRun, laneZdrExpansionFor } from "./zdr.ts";
 import { laneConversationFor } from "./lane-attempt.ts";
@@ -468,7 +470,7 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
       const error = capacity ? stackPeerCapacityError() : upstreamUnavailable();
       const cut = capacity ? (run.stackPeer.stackCapacityCut ??= { peers: new Set(), failovers: 0 }) : null;
       if (cut !== null) {
-        // Never the same stack VM again in this request (d053e2dd, 2026-12-10): the VMs that refused at capacity join
+        // Never the same stack VM again in this request (2026-12-10): the VMs that refused at capacity join
         // the cut set `stackPlan` leaves out, and the route is not repeated (`skipSameRoute`).
         for (const peer of attempt.peer?.capacityRefused ?? []) cut.peers.add(peer);
         if (attempt.peer !== undefined) cut.peers.add(attempt.peer.peer);
@@ -476,7 +478,7 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
       abandonLease(run, attempt.route);
       failAttempt(run, d, attempt, bareOutcome("connect", elapsed), error, outcome.code, false, false, undefined, true, false, undefined, true, attemptCode, true, outcome.relayStatus, false, capacity);
       // Hop refusals alone are bounded by the plan's attempts, not here. Once the request had a dialed egress cut, that
-      // cut's one failover is spent: a capacity refusal then ends it with this 503 at once (d053e2dd, 21:11:22Z).
+      // cut's one failover is spent: a capacity refusal then ends it with this 503 at once.
       if (cut !== null && cut.failovers >= 1) return { kind: "stopped", stop: null, error };
       return { kind: "continue" };
     }
@@ -564,13 +566,13 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
   const faultCode = canonicalRouteAttemptCode(fault?.why ?? outcome.code);
   if ((fault?.why ?? outcome.code) === STACK_EGRESS_LIMIT_CODE) {
     // Egress's budget ended a dialed attempt before anything of it was released: the relay's stack is overloaded, the
-    // supplier's error (d053e2dd's ruling 2026-12-10 on S25, which lets a supplier's error after a dial go to the next
+    // supplier's error (the rule of 2026-12-10 on S25, which lets a supplier's error after a dial go to the next
     // route). Classed as a vendor's 503 overload (`server_error`): the dispatcher's rules for that class pick the next
     // route, and with none left the client gets this attempt's 503 `gateway_capacity` (`stack_capacity`) with
     // Retry-After. Not `throttled`: when every failure is that class the client is told 429 or 502
     // (`Dispatcher.lastError`), never the stack's 503. Nothing was released, so nothing is charged.
     // Never the same stack VM again in this request (`skipSameRoute`, and `stackPlan` leaves its other routes out);
-    // one failover to another VM; a second cut ends the request with this 503 (d053e2dd, 2026-12-10).
+    // one failover to another VM; a second cut ends the request with this 503 (2026-12-10).
     const error = stackPeerCapacityError();
     const cut = (run.stackPeer.stackCapacityCut ??= { peers: new Set(), failovers: 0 });
     if (attempt.peer !== undefined) cut.peers.add(attempt.peer.peer);
@@ -580,16 +582,32 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
     return { kind: "continue" };
   }
   const error = laneFaultError(code, fault?.why ?? stackFaultWhy(outcome.code));
-  if (outcome.followUpHung === true && fault === null) {
+  // The attempt's last vendor call went through its account's proxy and was reset before any answer, and the stack VM
+  // says another account of the route could take a call (`end.account_fault`, design-vendor-reset-blast-radius.md): the
+  // relay's failure for this request as any other (the same error, nothing charged, no other route), which the route's
+  // breaker, ranking and uptime count only when the route's latest attempts were mostly such (`accountFaultCounted`).
+  // With no other account free, or no member, it counts as before.
+  const accountFault = outcome.healthyAccounts !== undefined && outcome.healthyAccounts >= 1 ? noteAccountFault(run, attempt) : undefined;
+  if (accountFault !== undefined && !accountFault.counted) {
+    // Its recovery lease goes back, as for an attempt that tells nothing of the route, and no provider failure is noted.
+    abandonLease(run, attempt.route);
+    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, false, false, undefined, true, faultCode, false, undefined, false, false, undefined, undefined, undefined, accountFault);
+  } else if (outcome.followUpHung === true && fault === null) {
     // Follow-up hung without an answer (`answer === null`) and no VM fault was recorded: still answer 502 with no retry
     // (I3, a vendor may have been dialed), but exclude this ambiguous hop failure from route availability (`f`, breaker,
     // ranking, `provider_failure`).
     abandonLease(run, attempt.route);
     failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, true, false, undefined, true, faultCode, true);
   } else {
-    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, false, false, undefined, false, faultCode);
+    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, false, false, undefined, false, faultCode, false, undefined, false, false, undefined, undefined, undefined, accountFault);
   }
   return { kind: "stopped", stop: null, error };
+}
+
+/** An account fault at `attempt`'s route (the circuit's key), told to the isolate's guard: its window and whether it counts. */
+function noteAccountFault(run: StackPeerRun, attempt: Attempt): AccountFaultVerdict {
+  const record = attempt.route.record;
+  return (run.deps.accountFaults ?? isolateAccountFaults()).fault(rankKeyOf(record, run.facts.stream === true, rankRegion(run, record)));
 }
 
 /**
@@ -625,7 +643,13 @@ export async function peerUncommitted(run: StackPeerRun, d: Dispatcher, attempt:
   // The stack VM ended an answer it had begun to release for a fault of the relay's (its error frame before the entry's
   // commit): its verdict decides the code, as `peerFailed`'s does, and it counts against the relay's route.
   const judged = verdict === null ? null : peerEndVerdict(call.trace?.calls.at(-1)?.fault ?? null, verdict);
-  if (verdict !== null && judged?.kind === "lane") return peerFailed(run, d, attempt, model, { kind: "relay_failed", code: verdict.code ?? LANE_RELAY_FAILED });
+  if (verdict !== null && judged?.kind === "lane") {
+    return peerFailed(run, d, attempt, model, {
+      kind: "relay_failed",
+      code: verdict.code ?? LANE_RELAY_FAILED,
+      ...(verdict.account_fault === undefined ? {} : { healthyAccounts: Number(verdict.account_fault.healthy_accounts) }),
+    });
+  }
   // Its trust gate refused a later part of an answer it had begun to release (a `cut` end, GL-23): as one it refused
   // before its commit, the request's `upstream_trust_policy_rejected` (`peerFailed`).
   if (judged?.kind === "gate") return peerFailed(run, d, attempt, model, { kind: "relay_failed", code: PEER_GATE_REFUSED });

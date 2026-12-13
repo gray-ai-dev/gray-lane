@@ -307,6 +307,12 @@ export interface AcquireInput extends ShardIdentity {
   readonly ended?: readonly EndedRest[];
   /** Whether the request streams (`true` or omitted -> `"stream"`, `false` -> `"buffered"`). */
   readonly stream?: boolean;
+  /**
+   * A relay declined the request before any vendor call and it has no other route left (the gateway's refit after a
+   * decline): at a key whose circuit cools down the shard asks the root rather than refusing, and the root may lease its
+   * probe early, once per cooldown (`ProbeClaim.afterDecline`, circuit.ts `earlyProbe`). A rest still refuses first.
+   */
+  readonly afterDecline?: true;
 }
 
 /** A rest an answer ended (`AcquireInput.ended`): its scope, and when the answering attempt was sent (shard clock ms). */
@@ -776,6 +782,11 @@ export interface ProbeClaim {
   readonly key?: string;
   /** Request mode; omitted defaults to `"stream"` for older shards. */
   readonly mode?: DeclineMode;
+  /**
+   * A relay declined the request before any vendor call and it has no other route left: the key's probe may be leased
+   * before its cooldown ends, once per cooldown (circuit.ts `earlyProbe`). Absent: as before.
+   */
+  readonly afterDecline?: true;
 }
 
 /**

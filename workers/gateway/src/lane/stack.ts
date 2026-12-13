@@ -529,17 +529,15 @@ function positiveIntOf(value: Json | undefined): number | undefined {
 }
 
 /**
- * All-active-accounts check (`POST /v1/stack/pacing/status`): asks egress (never trusting container headers) whether
- * every active account for `(vendor, model)` is currently blocked by pacing or rate-limit cooling (`wait`, the earliest
- * opening), or held (`held`). Bounded by `STACK_PACING_STATUS_TIMEOUT_MS` and fails closed to `null` on any error,
- * non-200, or an answer of another shape.
+ * One `POST /v1/stack/pacing/status` for `accounts` and `model`: egress's answer object, or null on any error, non-200,
+ * an answer that is not one JSON object, or past `STACK_PACING_STATUS_TIMEOUT_MS`. Never trusts container headers.
  */
-export async function queryStackPacingStatus(
+async function postStackPacingStatus(
   egress: (url: string, init: RequestInit) => Promise<Response>,
   accounts: readonly string[],
   model: string,
   timers: StreamTimers,
-): Promise<StackPoolVerdict | null> {
+): Promise<JsonObject | null> {
   if (accounts.length === 0 || accounts.length > STACK_PACING_STATUS_MAX_ACCOUNTS) return null;
   const controller = new AbortController();
   const timer = timers.setTimeout(() => controller.abort("pacing_status_timeout"), STACK_PACING_STATUS_TIMEOUT_MS);
@@ -557,20 +555,55 @@ export async function queryStackPacingStatus(
     const raw = await readAtMost(response.body, DECLINE_READ_MAX_BYTES);
     if (raw === null) return null;
     const parsed = parseStrictBytes(raw);
-    if (!isObject(parsed)) return null;
-    const held = get(parsed, "held");
-    if (held !== undefined && typeof held !== "boolean") return null;
-    if (get(parsed, "blocked") === false) return held === true ? { kind: "held" } : null;
-    if (get(parsed, "blocked") !== true || held === true) return null;
-    const kind = coolingKindOf(get(parsed, "kind"));
-    const waitMs = positiveIntOf(get(parsed, "retry_after_ms"));
-    if ((kind !== "pacing" && kind !== "rate_limit") || waitMs === undefined) return null;
-    return { kind: "wait", ms: waitMs };
+    return isObject(parsed) ? parsed : null;
   } catch {
     return null;
   } finally {
     timers.clearTimeout(timer);
   }
+}
+
+/**
+ * All-active-accounts check (`POST /v1/stack/pacing/status`): asks egress (never trusting container headers) whether
+ * every active account for `(vendor, model)` is currently blocked by pacing or rate-limit cooling (`wait`, the earliest
+ * opening), or held (`held`). Bounded by `STACK_PACING_STATUS_TIMEOUT_MS` and fails closed to `null` on any error,
+ * non-200, or an answer of another shape.
+ */
+export async function queryStackPacingStatus(
+  egress: (url: string, init: RequestInit) => Promise<Response>,
+  accounts: readonly string[],
+  model: string,
+  timers: StreamTimers,
+): Promise<StackPoolVerdict | null> {
+  const parsed = await postStackPacingStatus(egress, accounts, model, timers);
+  if (parsed === null) return null;
+  const held = get(parsed, "held");
+  if (held !== undefined && typeof held !== "boolean") return null;
+  if (get(parsed, "blocked") === false) return held === true ? { kind: "held" } : null;
+  if (get(parsed, "blocked") !== true || held === true) return null;
+  const kind = coolingKindOf(get(parsed, "kind"));
+  const waitMs = positiveIntOf(get(parsed, "retry_after_ms"));
+  if ((kind !== "pacing" && kind !== "rate_limit") || waitMs === undefined) return null;
+  return { kind: "wait", ms: waitMs };
+}
+
+/**
+ * How many of `accounts` egress says could take a call for `model` now (`free` of `POST /v1/stack/pacing/status`: no
+ * enforced cooling entry, no pacing wait), for an attempt's `end.account_fault`. Null, and the member left out, on any
+ * failure of the check (`postStackPacingStatus`), and when the answer has no `free` (an egress before it) or one that is
+ * not a whole number of at most the accounts asked.
+ */
+export async function queryStackFreeAccounts(
+  egress: (url: string, init: RequestInit) => Promise<Response>,
+  accounts: readonly string[],
+  model: string,
+  timers: StreamTimers,
+): Promise<number | null> {
+  const parsed = await postStackPacingStatus(egress, accounts, model, timers);
+  if (parsed === null) return null;
+  const raw = get(parsed, "free");
+  const free = typeof raw === "bigint" ? Number(raw) : raw;
+  return typeof free === "number" && Number.isSafeInteger(free) && free >= 0 && free <= accounts.length ? free : null;
 }
 
 /** Exact `Content-Type` header for PR 1B binary stack registration framing (`PUT /v1/stack/requests/<rid>`). */

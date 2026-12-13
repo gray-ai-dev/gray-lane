@@ -259,7 +259,7 @@ export function admitRefusal(run: SizingRun, result: AdmitRefusal, m: bigint, ke
     case "key_limit": {
       const reset = result.resetAtMs === null ? undefined : BigInt(result.resetAtMs);
       const limit = keySpend.limitMicrousd === undefined ? undefined : { amount: keySpend.limitMicrousd, period: keySpend.limitPeriod };
-      return { error: keySpendLimit(reset, limit, { left: BigInt(result.remaining), needed: m }, BigInt(run.deps.clock())), short: { source: "key_spend_limit", room: BigInt(result.remaining) } };
+      return { error: keySpendLimit(reset, limit, { left: BigInt(result.remaining), needed: m, held: result.held === undefined ? undefined : BigInt(result.held) }, BigInt(run.deps.clock())), short: { source: "key_spend_limit", room: BigInt(result.remaining) } };
     }
     case "key_rate_limit":
       return { error: keyRateRefusal(result.limit, result.retryAfterMs, run.deps.clock()), short: null };

@@ -1,5 +1,7 @@
 import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import {
+  accountFaultsOf,
+  ATTEMPT_ACCOUNT_FAULTS_MAX,
   ATTEMPT_DELIVERED_IMAGES_MAX,
   ATTEMPT_ESTIMATE_MAX_TPS,
   ATTEMPT_MEASURE_MAX_MS,
@@ -139,7 +141,7 @@ const measureCount = (max: number) => z.bigint().min(0n).max(BigInt(max));
  * from 1 to `ATTEMPT_DELIVERED_IMAGES_MAX` (the images API's largest `n`), on that attempt alone and absent from every
  * other. No code, tool name, argument, schema, call count, raw finish reason, session id or free text: the product owner
  * let these, and nothing more, leave the TEE (2026-11-12 for the seven, 2026-11-13 for the measures, 2026-11-23 for
- * `providerFailure`, 2026-11-25 for `deliveredImages`: "允许"), as metadata of the attempt, not the customer's content;
+ * `providerFailure`, 2026-11-25 for `deliveredImages`), as metadata of the attempt, not the customer's content;
  * the lane already reports each attempt's latency, time to first token, output tokens, failure kind and whether it was
  * in session to its endpoint shard through the bridge (`ReleaseInput.measure`, its fifth member), so `inSession` adds no
  * fact that does not already leave, and a route priced per image already sends its count with the charge.
@@ -184,6 +186,8 @@ const laneRouteAttemptSchema = z
     clientAdmitted: z.literal(true).optional(),
     /** Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`, #1691 / Z26). */
     freeDisconnectClass: z.enum(FREE_DISCONNECT_CLASSES).optional(),
+    /** A stack relay's account fault: the account faults in its route's window, this one included (@gray/request-index `accountFaults`). */
+    accountFaults: z.bigint().min(1n).max(BigInt(ATTEMPT_ACCOUNT_FAULTS_MAX)).optional(),
   })
   .strict()
   .refine((a) => (a.estimatedTtftP50Ms === undefined && a.estimatedOutputTps === undefined) || (a.streamed === false && TEXT_PROTOCOLS.has(a.protocol)), "an estimate is a buffered text attempt's")
@@ -220,6 +224,7 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
         : undefined;
     // The decline's form (@gray/request-index `declineStatus`), which the declining-route rule reads: no 429 form counts.
     const declineStatus = code === "relay_declined" && typeof a.declineStatus === "number" && ROUTE_ATTEMPT_DECLINE_STATUSES.includes(a.declineStatus) ? BigInt(a.declineStatus) : undefined;
+    const accountFaults = accountFaultsOf(a.accountFaults);
     return {
       endpointId: a.endpointId,
       model: a.model,
@@ -238,6 +243,7 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       ...(declineStatus === undefined ? {} : { declineStatus }),
       ...(a.clientAdmitted === true ? { clientAdmitted: true as const } : {}),
       ...(isFreeDisconnectClass(a.freeDisconnectClass) ? { freeDisconnectClass: a.freeDisconnectClass } : {}),
+      ...(accountFaults === undefined ? {} : { accountFaults: BigInt(accountFaults) }),
     };
   });
   const parsed = routeAttemptsSchema.safeParse(projected);
@@ -292,7 +298,21 @@ export const LANE_ROUTING_POOL_REFUSAL_REASONS = [
   "pool_capacity_saturated",
   "pool_budget_unavailable",
   "pool_request_excluded",
+  "fallback_price_cap",
+  "fallback_no_reference",
 ] as const;
+
+/** Closed causes of a candidate's skip (`@gray/routing` `ROUTING_SKIP_REASONS`; gateway lane-units holds them equal). */
+export const LANE_ROUTING_SKIP_REASONS = ["capacity", "quote", "rest"] as const;
+
+/** One candidate passed over before a 0-attempt refusal (`skipped`): closed words only, never `client_not_accepted`. */
+const laneSkippedSchema = z
+  .object({
+    endpoint_id: z.string().min(1).max(256),
+    reason: z.enum(LANE_ROUTING_SKIP_REASONS),
+    detail: z.string().regex(LANE_DISPATCH_SKIP_REASON).refine((d) => d !== "client_not_accepted", "the client's acceptance is never on the wire"),
+  })
+  .strict();
 
 const lanePoolRefusalSchema = z.object({ pool_id: z.string().regex(LANE_POOL_ID), reason: z.enum(LANE_ROUTING_POOL_REFUSAL_REASONS) }).strict();
 
@@ -401,6 +421,9 @@ const laneRoutingSchema = z
     // A request a private pool covered and refused 503 `private_pool_unavailable`: the pool's opaque id and a closed
     // word. Optional: absent on every other request and from pre-upgrade entries.
     pool_refusal: lanePoolRefusalSchema.optional(),
+    // The candidates passed over before a 0-attempt refusal (@gray/routing `confidentialRouting`, `skippedOnly`): each
+    // route's endpoint id, a closed reason and a closed detail token. Optional: absent when none, and from pre-upgrade entries.
+    skipped: z.array(laneSkippedSchema).min(1).max(32).optional(),
   })
   .strict()
   // A refused request chose no route, kept no session, put no route first and drew from none.
@@ -425,6 +448,15 @@ function exclusionDtoOf(e: Record<string, unknown> | null): unknown {
 function poolFallbackDtoOf(raw: unknown): unknown {
   const f = membersOf(raw);
   return f === null ? raw : { pool_id: f.pool_id, reason: f.reason };
+}
+
+/** `skipped`'s entries with their own members alone. */
+function skippedDtoOf(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  return raw.map((e) => {
+    const m = membersOf(e);
+    return m === null ? e : { endpoint_id: m.endpoint_id, reason: m.reason, detail: m.detail };
+  });
 }
 
 /** `pool_refusal` with its own members alone, as `pool_fallback`. */
@@ -493,6 +525,7 @@ function routingDtoOf(routing: object): LaneRoutingDto | null {
     ...(r.dispatch_skip === undefined ? {} : { dispatch_skip: dispatchSkipDtoOf(r.dispatch_skip) }),
     ...(r.pool_fallback === undefined ? {} : { pool_fallback: poolFallbackDtoOf(r.pool_fallback) }),
     ...(r.pool_refusal === undefined ? {} : { pool_refusal: poolRefusalDtoOf(r.pool_refusal) }),
+    ...(r.skipped === undefined ? {} : { skipped: skippedDtoOf(r.skipped) }),
   };
   const parsed = laneRoutingSchema.safeParse(projected);
   if (parsed.success) return parsed.data;
@@ -528,6 +561,7 @@ function routeAttemptOf(dto: LaneRouteAttemptDto): RouteAttempt {
   if (dto.estimatedTtftP50Ms !== undefined) out.estimatedTtftP50Ms = asNumber(dto.estimatedTtftP50Ms, "estimatedTtftP50Ms");
   if (dto.relayStatus !== undefined) out.relayStatus = asNumber(dto.relayStatus, "relayStatus");
   if (dto.declineStatus !== undefined) out.declineStatus = asNumber(dto.declineStatus, "declineStatus");
+  if (dto.accountFaults !== undefined) out.accountFaults = asNumber(dto.accountFaults, "accountFaults");
   return out as unknown as RouteAttempt;
 }
 

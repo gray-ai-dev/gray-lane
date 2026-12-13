@@ -387,6 +387,32 @@ export interface RouteAttempt {
    * requests and non-qualifying releases.
    */
   readonly freeDisconnectClass?: FreeDisconnectClass;
+  /**
+   * A stack relay's account fault (design-vendor-reset-blast-radius.md): the attempt's last vendor call went through its
+   * account's proxy and was reset before any answer while the relay's stack VM reported another account of the route
+   * free. How many of the route's latest `ATTEMPT_ACCOUNT_FAULTS_MAX` attempts on the entry's isolate were such, this one
+   * included (1 to `ATTEMPT_ACCOUNT_FAULTS_MAX`): above @gray/routing `ACCOUNT_FAULT_GUARD_MAX` the route's breaker
+   * counted it (`supplierOutcome` present), else nothing of the route did. Absent on every other attempt and from a
+   * gateway before it.
+   */
+  readonly accountFaults?: number;
+}
+
+/**
+ * The window of `RouteAttempt.accountFaults`: @gray/routing `ACCOUNT_FAULT_GUARD_WINDOW`, the route's latest attempts the
+ * account-fault guard reads (gateway test/stack-not-dialed-peer-failed.test.ts holds the two equal).
+ */
+export const ATTEMPT_ACCOUNT_FAULTS_MAX = 10;
+
+/** An attempt's `accountFaults` as a row keeps it: a whole number from 1 to `ATTEMPT_ACCOUNT_FAULTS_MAX`, else none. */
+export function accountFaultsOf(n: unknown): number | undefined {
+  return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= ATTEMPT_ACCOUNT_FAULTS_MAX ? n : undefined;
+}
+
+/** `{ accountFaults }` when `n` is one (`accountFaultsOf`), else nothing: a count that does not hold is left out alone. */
+export function withAccountFaults(n: unknown): { readonly accountFaults?: number } {
+  const held = accountFaultsOf(n);
+  return held === undefined ? {} : { accountFaults: held };
 }
 
 /** The most images an image attempt may say it delivered: the images API's largest `n` (@gray/media images.ts `MAX_N`). */
@@ -1001,6 +1027,8 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       })(),
       ...(o.clientAdmitted === true ? { clientAdmitted: true } : {}),
       ...(isFreeDisconnectClass(o.freeDisconnectClass) ? { freeDisconnectClass: o.freeDisconnectClass } : {}),
+      // An account fault's window count, or left out alone.
+      ...withAccountFaults(o.accountFaults),
     };
   });
 }
@@ -1039,6 +1067,7 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   declineStatus: "decline_status",
   clientAdmitted: "client_admitted",
   freeDisconnectClass: "free_disconnect_class",
+  accountFaults: "account_faults",
 });
 
 /**

@@ -10,6 +10,7 @@ import {
   ROUTING_POOL_FALLBACK_REASONS,
   ROUTING_POOL_ID_PATTERN,
   ROUTING_POOL_REFUSAL_REASONS,
+  ROUTING_SKIP_REASONS,
   type OpsRequestRouting,
   type RequestRoutingRecord,
   type RoutingChecks,
@@ -19,6 +20,7 @@ import {
   type RoutingExclusion,
   type RoutingPoolFallback,
   type RoutingPoolRefusal,
+  type RoutingSkippedCandidate,
 } from "./request-routing.ts";
 
 /** `checks` when it is one of the words it may be: a fixed word, nothing of the request or a route. */
@@ -106,9 +108,32 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     refusal: record.refusal === null ? null : { exclusion: exclusionOnly(record.refusal.exclusion) },
     ...checksOnly(record.checks),
     ...dispatchSkipOnly(record.dispatch_skip, record.refusal),
+    ...skippedOnly(record.skipped),
     ...poolFallbackOnly(record.pool_fallback),
     ...poolRefusalOnly(record.pool_refusal),
   };
+}
+
+const SKIP_REASONS: ReadonlySet<string> = new Set(ROUTING_SKIP_REASONS);
+
+/**
+ * The candidates passed over before a 0-attempt refusal (`skipped`, since 2026-12-13: a read names why a
+ * route was out), each copied by name: the route's endpoint id (as `chosen` names one), its closed reason and its detail
+ * when the detail is one of the dispatch skip's closed tokens and never `client_not_accepted`, which would say what the
+ * client is. An entry that is not so is dropped; none left, no member.
+ */
+function skippedOnly(skipped: readonly RoutingSkippedCandidate[] | undefined): { readonly skipped?: readonly RoutingSkippedCandidate[] } {
+  if (!Array.isArray(skipped)) return {};
+  const kept: RoutingSkippedCandidate[] = [];
+  for (const e of skipped) {
+    if (e === null || typeof e !== "object") continue;
+    if (typeof e.endpoint_id !== "string" || e.endpoint_id.length === 0 || e.endpoint_id.length > 256) continue;
+    if (typeof e.reason !== "string" || !SKIP_REASONS.has(e.reason)) continue;
+    if (typeof e.detail !== "string" || e.detail === "client_not_accepted" || !ROUTING_DISPATCH_SKIP_REASON_PATTERN.test(e.detail)) continue;
+    kept.push({ endpoint_id: e.endpoint_id, reason: e.reason, detail: e.detail });
+    if (kept.length === 32) break;
+  }
+  return kept.length === 0 ? {} : { skipped: kept };
 }
 
 /**

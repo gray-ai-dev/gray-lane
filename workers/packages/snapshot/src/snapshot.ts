@@ -72,10 +72,9 @@ import { recoverSnapshot, type SnapshotPayload, type VerifyingKeys } from "./sig
  *   drops it at refresh.
  * - No upstream clients (the platform connects) and no 4096-entry cap on capacities (a server
  *   memory bound).
- * - A route's `behavioralScore` is ModelTrace's routing weight for its binding (`standingWeights`, the server's
- *   `BehavioralVerification::scores`): the weight its latest record sets, however old and whatever the endpoint's
- *   state, and null without a record, which ranking treats as neutral, as the server treats a missing score ("A
- *   detector outage or missing score must never remove a valid route").
+ * - A route's `behavioralScore` is null: ranking treats it as neutral, as the server treats a missing score ("A
+ *   detector outage or missing score must never remove a valid route"). Model authenticity (@gray/model-check,
+ *   milestone 1) moves no routing; the ModelTrace routing weight it replaced is no longer read.
  *
  * The concurrency a route's supplier agreed to is published to the endpoint roots per capacity key
  * (one per endpoint, model and protocol, as the server keys capacity: inference.rs CapacityState),
@@ -730,18 +729,6 @@ export interface SnapshotReader {
    */
   modelRecords?(models: readonly string[]): Promise<readonly { readonly model: string; readonly record: string; readonly source?: string }[]>;
   /**
-   * The stored ModelTrace records (`control_behavioral_evidence` rows whose profile is ModelTrace's) of `endpointIds`,
-   * their record text; a reader without it reads none, and every route is neutral.
-   */
-  modelTraceRecords?(endpointIds: readonly string[]): Promise<readonly { readonly record: string }[]>;
-  /**
-   * Whether ModelTrace checks `model` now, so a record of it routes at the weight it sets: gray-jobs supplies
-   * @gray/modeltrace `CheckedModels.checks` under its MODELTRACE_MODELS (listed by the setting and covered, decided
-   * 2026-10-30; this package reads neither the setting, the reference bank nor the baselines). A record of any other
-   * model routes at 1. A reader without it takes every model as checked.
-   */
-  modelTraceCovers?(model: string): boolean;
-  /**
    * Each relay stack's traffic limit (@gray/control release-traffic.ts `trafficUntilByRelay` over STACK_TRAFFIC_SQL), by
    * relay id; a reader without it reads none.
    */
@@ -816,42 +803,6 @@ export interface SnapshotReader {
    * (`reserved_endpoint_also_public`). Their verifications come with `registry()`'s. Absent: none (adds 0 bytes).
    */
   reservedEndpoints?(): Promise<readonly { readonly reservedFor: string; readonly endpoint: EndpointRowRaw }[]>;
-}
-
-/** modeltrace.rs `PROFILE_ID`: the profile prefix of ModelTrace's records. */
-export const MODELTRACE_PROFILE = "modeltrace-lm-detector-rust-v1";
-
-/** mixing.rs `WEIGHT_FLOOR`: the lowest routing weight; a stored one below it is none. */
-const WEIGHT_FLOOR = 0.05;
-
-/**
- * Each binding's ModelTrace routing weight (behavioral_verification.rs `scores`): the weight of its latest record (the
- * latest `checked_at_ms`), however old, whatever the endpoint's state, so neither time (decided 2026-10-29: a demotion
- * lapses only with a clear decision) nor a new credential or configuration restores it. 1 when that record sets none,
- * or one outside `WEIGHT_FLOOR..=1` (@gray/modeltrace `routingWeight`), or when ModelTrace does not check its model
- * (`covered`, the reader's `modelTraceCovers`). Keyed by `capacityKey`. A record that does not read is none: ranking is
- * neutral.
- */
-export function standingWeights(rows: readonly { readonly record: string }[], covered: (model: string) => boolean): Map<string, number> {
-  const latest = new Map<string, { readonly checkedAtMs: number; readonly weight: number }>();
-  for (const row of rows) {
-    let r: unknown;
-    try {
-      r = parsePlain(row.record);
-    } catch {
-      continue;
-    }
-    if (typeof r !== "object" || r === null) continue;
-    const { endpoint_id, model, protocol, profile_id, checked_at_ms, weight } = r as Record<string, unknown>;
-    if (typeof endpoint_id !== "string" || typeof model !== "string" || typeof protocol !== "string" || typeof profile_id !== "string" || !profile_id.startsWith(`${MODELTRACE_PROFILE}:`)) continue;
-    if (typeof checked_at_ms !== "number" || !Number.isFinite(checked_at_ms)) continue;
-    const key = capacityKey(endpoint_id, model, protocol as Protocol);
-    const held = latest.get(key);
-    if (held !== undefined && held.checkedAtMs >= checked_at_ms) continue;
-    const valid = typeof weight === "number" && Number.isFinite(weight) && weight >= WEIGHT_FLOOR && weight <= 1;
-    latest.set(key, { checkedAtMs: checked_at_ms, weight: valid && covered(model) ? weight : 1 });
-  }
-  return new Map([...latest].map(([key, { weight }]) => [key, weight]));
 }
 
 /** What the reference catalog states about a model (facts.ts), or null when it does not know it. */
@@ -1148,6 +1099,36 @@ export function latestEvidence(records: readonly VerificationRecord[], endpoints
     if (old === undefined || old.checked_at <= v.checked_at) latest.set(binding, v);
   }
   return [...latest.values()].filter((v) => endpoints.some((e) => e.id === v.endpoint_id && e.credential_generation === v.credential_generation && e.config_fingerprint === v.config_fingerprint));
+}
+
+/**
+ * The quote a route of `e` for `m` is priced by, or null: an active offer (`activeOffers`) whose binding to the endpoint
+ * still holds. The writer gives every route this quote, and a route without one is not served (the gateway's route
+ * table drops it). The one rule of a priced route: the RFQ timer evaluates it too (`pricedRoutePairs`).
+ */
+export function routeQuote(offers: ReadonlyMap<string, ActiveOffer>, e: ProviderEndpoint, m: ModelMapping): ActiveOffer | null {
+  const offer = offers.get(offerKey(e.id, m.requested_model, m.protocol));
+  return offer !== undefined && bindingHolds(e, offer.terms) ? offer : null;
+}
+
+/**
+ * The (endpoint, model, protocol) pairs (`offerKey`) of `facts`' endpoints whose route is priced at `at` by `routeQuote`,
+ * over `activeOffers(facts, at)`: what the console's RFQ timer reads (offer-facts.ts `readOfferFacts`, scoped to a
+ * pool's endpoints) before it calls a pool's supply ready.
+ */
+export function pricedRoutePairs(facts: OfferFacts, at: number): Set<string> {
+  const offers = activeOffers(facts, at);
+  const priced = new Set<string>();
+  for (const row of facts.endpoints) {
+    let e: ProviderEndpoint;
+    try {
+      e = endpointRow(row);
+    } catch {
+      continue;
+    }
+    for (const m of e.config.mappings) if (routeQuote(offers, e, m) !== null) priced.add(offerKey(e.id, m.requested_model, m.protocol));
+  }
+  return priced;
 }
 
 /**
@@ -1646,8 +1627,7 @@ export async function buildSnapshot(
   for (const e of endpoints) {
     for (const m of e.config.mappings) {
       const key = offerKey(e.id, m.requested_model, m.protocol);
-      const offer = offers.get(key);
-      const quote = offer && bindingHolds(e, offer.terms) ? offer : null;
+      const quote = routeQuote(offers, e, m);
       quoteOf.set(key, quote);
       const qKey = quote ? quotaKey(e.workspace_id, quote.terms) : null;
       const merged = qKey !== null ? quotas.get(qKey) : undefined;
@@ -1690,9 +1670,6 @@ export async function buildSnapshot(
     for (const r of rows) credentials.set(`${r.id}\u0000${r.workspace_id}\u0000${r.generation}`, r.credential);
   }
 
-  const covers = reader.modelTraceCovers?.bind(reader) ?? (() => true);
-  const directEndpointIds = published.filter(({ e }) => e.config.auth !== "lane_relay").map(({ e }) => e.id);
-  const weights = directEndpointIds.length > 0 && reader.modelTraceRecords ? standingWeights(await reader.modelTraceRecords(directEndpointIds), covers) : new Map<string, number>();
 
   // What each direct route stands on (`routeEvidence`). A pass that is not the registry's latest (a newer one is not
   // listed yet) has its report read too: the route keeps what that pass proved.
@@ -1876,7 +1853,7 @@ export async function buildSnapshot(
         maxConcurrency: quote ? quote.terms.max_concurrency : UNQUOTED_CONCURRENCY,
         capabilities,
         evidenceId: lane ? "" : v!.id,
-        behavioralScore: weights.get(capKey) ?? null,
+        behavioralScore: null,
         providerRef: providerRef(e.workspace_id, e.id),
         supplierRef: supplierRef(e.workspace_id),
         // A lane relay has no verification, so nothing it proved is being checked again.

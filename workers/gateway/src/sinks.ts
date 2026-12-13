@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import {
   attemptEstimatesOf,
   attemptMeasuresOf,
+  withAccountFaults,
   type AttemptMeasures,
   type FreeDisconnectClass,
   MAX_ROW_ATTEMPTS,
@@ -139,9 +140,10 @@ export type HeadReason = (typeof HEAD_REASONS)[number];
 /**
  * Reasons a ranked candidate carries beside the ranker's own (gray.request/1 `routing_candidates`):
  * `awaited_recovery_probe` (the request waited on the candidate's recovery probe, at admission or at a
- * failover), `recovery_trial` and `recovery_probe_in_flight` (main's ranking.rs).
+ * failover), `recovery_trial` and `recovery_probe_in_flight` (main's ranking.rs), and `early_probe_after_decline` (a relay
+ * declined the request and the refit asked this cooling route to take its probe early, inference/early-probe.ts).
  */
-export const CANDIDATE_REASONS_ADDED = ["awaited_recovery_probe", "recovery_trial", "recovery_probe_in_flight"] as const;
+export const CANDIDATE_REASONS_ADDED = ["awaited_recovery_probe", "recovery_trial", "recovery_probe_in_flight", "early_probe_after_decline"] as const;
 
 /** What one attempt did with tool-call ids (record.rs ToolCallIds, docs/design/tool-call-ids.md). The toolids line fills it. */
 export interface ToolCallIds {
@@ -317,6 +319,12 @@ export interface AttemptRecord {
   readonly routeAttemptRelayStatus?: number;
   /** The decline's form on a `relay_declined` attempt (`end.decline_status`: 503 or 429), recorded as the route attempt's `declineStatus`. */
   readonly routeAttemptDeclineStatus?: number;
+  /**
+   * A stack relay's account fault (`end.account_fault` with another account free, inference/stack-peer.ts `peerFailed`):
+   * the account faults in its route's window of the guard, this one included, recorded as the route attempt's
+   * `accountFaults`. Absent on every other attempt.
+   */
+  readonly routeAttemptAccountFaults?: number;
 }
 
 /**
@@ -998,6 +1006,8 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       ...(relayStatus === undefined ? {} : { relayStatus }),
       // The decline's form (`declineStatus`): the declining-route rule counts no 429 `stack_account_cooling` form.
       ...(declineStatus === undefined ? {} : { declineStatus }),
+      // An account fault, with how many of its route's latest attempts were (@gray/request-index `accountFaultsOf`).
+      ...withAccountFaults(a.routeAttemptAccountFaults),
     });
   }
   const sliced = out.slice(-MAX_ROW_ATTEMPTS);

@@ -824,6 +824,7 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "charged_microusd",
   "input_microusd",
   "output_microusd",
+  "cache_write_unsplit",
   "status",
   "attempt",
   "failed",

@@ -18,6 +18,7 @@
     "packages/json",
     "packages/routing",
     "packages/perf-metrics",
+    "packages/model-check",
     "packages/control",
     "packages/attest",
     "packages/verifier",

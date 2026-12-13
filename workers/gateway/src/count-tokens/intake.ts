@@ -49,8 +49,8 @@ import { handlesInBody, handlesInSpan, siteMember } from "../tool-ids.ts";
 import { NO_TRANSLATION, translationRules } from "../translate.ts";
 import { runRoute } from "./attempts.ts";
 import { laneRoutes } from "./lane.ts";
-import { countedValue, summarizeCountTokenSkips } from "./pure.ts";
-import { renderSuccess, renderError, atEntry, closeRate, checkKeyRate, skipRoute } from "./record.ts";
+import { COUNT_REPEAT_WAIT_MS, countUnavailable, countedValue, summarizeCountTokenSkips } from "./pure.ts";
+import { renderSuccess, renderError, atEntry, closeRate, checkKeyRate, skipRoute, sleepMs } from "./record.ts";
 import { type CountRunCore, COUNT_MAX_DEADLINE_MS } from "./state.ts";
 import { resolveToolIds, issuerRoutes } from "./tool-ids.ts";
 
@@ -403,7 +403,10 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   }
 
   // 12. Failover loop (count_tokens.rs:259-364). `index` numbers the attempts sent; `spent` counts those the attempt cap
-  // bounds: an API without a token count is no failed count, and each route is asked once.
+  // bounds: an API without a token count is no failed count. Each route is asked once; when none is left, one whose
+  // failure may not come twice (`countAgain`) is asked again after a short wait, the one that failed longest ago first.
+  // Often only one of a model's routes counts: on 2026-12-12 and 13 it answered a retry within a second, and the count
+  // had ended 502 with nothing else to ask.
   const deadline = clock() + Math.min(cfg.nonStreamTotalMs, COUNT_MAX_DEADLINE_MS);
   const maxAttempts = Math.max(1, cfg.retryMaxAttempts);
   const attempted = new Set<string>();
@@ -412,6 +415,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   let onlyOperator: string | null = null;
   admitCounts(run, snapshot, routes);
   let repeat: Route | null = null;
+  const again: Route[] = [];
   let index = 0;
   let spent = 0;
   let oversized: ApiError | null = null;
@@ -432,7 +436,16 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
       if (run.presence.gone) {
         return renderError(run, new ApiError(499, "client_cancelled"), "routes");
       }
-      if (route === null) break;
+      if (route === null) {
+        const failedRoute = again.shift();
+        if (failedRoute === undefined) break;
+        await sleepMs(run, Math.min(COUNT_REPEAT_WAIT_MS, Math.max(0, deadline - clock())));
+        if (run.presence.gone) {
+          return renderError(run, new ApiError(499, "client_cancelled"), "routes");
+        }
+        if (clock() >= deadline) break;
+        route = failedRoute;
+      }
     }
     attempted.add(route.record.endpointId);
     if (!countable(run, snapshot, route) || !stillLive(route, clock())) continue;
@@ -481,6 +494,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
       repeat = route;
     } else {
       failedOwner = route.record.operator;
+      if (result.kind === "connect" || result.again) again.push(route);
     }
   }
 
@@ -489,7 +503,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   }
   if (index === 0 && oversized !== null) return renderError(run, oversized, "routes");
   // Every route asked has no token count, which the provider standard leaves optional: the model cannot be counted, and
-  // asking again changes nothing. A route that counts and failed makes it the 502 that says to retry.
+  // asking again changes nothing. A route that counts and failed makes it the 503 that says when to retry.
   if (uncounted > 0 && !failed) {
     return renderError(run, new ApiError(400, "count_tokens_unsupported"), "routes");
   }
@@ -522,7 +536,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
           skipped,
         }), { stream: "warn" });
   }
-  return renderError(run, new ApiError(502, "count_tokens_unavailable"), "routes");
+  return renderError(run, countUnavailable(), "routes");
 }
 
 function closedFromRanking(ranking: Awaited<ReturnType<typeof rankDetailed>>): Route[] {

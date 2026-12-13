@@ -60,7 +60,7 @@ export const RPC_SURFACES = {
     target: "AccountDO",
     kind: "object",
     callers: ["jobs", "console", "credit-signer", "credit-api"],
-    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "writeOffQuarantinedShard", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView"],
+    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "writeOffQuarantinedShard", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView", "backfillPromoReceived", "reserveCommitment", "releaseCommitment", "settleCommitment", "commitmentCharged"],
     // The tests' seams: the relayer stub of a lane, and the clock (an instance field, which RPC does not reach).
     hooks: ["relayer", "clock"],
   },
@@ -92,7 +92,7 @@ export const RPC_SURFACES = {
     target: "ConfigDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["current", "putDebtMode", "debtMode", "catalog", "ensure", "rebuild", "status", "emergencyRevoke", "tellAgain", "syncReferenceCatalog", "routeFailureSignal"],
+    calls: ["current", "putDebtMode", "debtMode", "catalog", "catalogV2", "ensure", "rebuild", "status", "emergencyRevoke", "tellAgain", "syncReferenceCatalog", "routeFailureSignal"],
   },
   // Read-only ConfigDO entrypoint for lane-bridge (GW-33).
   configReader: {
@@ -116,7 +116,7 @@ export const RPC_SURFACES = {
     target: "RoundDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk"],
+    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk", "backfillPromoReceived"],
   },
   contentUpkeep: {
     callee: "jobs",
@@ -182,9 +182,26 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // or tombstones the grant in FunderDO via jobs' `grants` object before mutating PostgreSQL: a gray-jobs of a release
   // before `cancelGrantFunding` throws, and the console answers 503 credit_unavailable and changes nothing.
   "round.cancelGrantFunding": "console/test/workerd/ops-actions.test.ts > a gray-jobs of a release before cancelGrantFunding: 503 credit_unavailable, the grant stays funding",
+  // The one-off start of the account roots' promo counters (gray-jobs promo-backfill.ts, pool-commitment design section 4):
+  // a gray-credit-api of a release before `backfillPromoReceived` throws, the run stops as `root_outdated` before that
+  // workspace with nothing changed there, and the operator's next call goes on from it once credit-api is deployed.
+  "accountRoot.backfillPromoReceived": "jobs/test/promo-backfill.test.ts > a root of a release before backfillPromoReceived: the run stops as root_outdated, no root changes, and it goes on once the roots have it",
+  // An operator's step of that run (gray-console POST /api/v1/ops/credit/promo-backfill) is the jobs' `grants` object's:
+  // a gray-jobs of a release before `backfillPromoReceived` throws, and the console answers 503 credit_unavailable.
+  "round.backfillPromoReceived": "console/test/workerd/ops-promo-backfill.test.ts > a gray-jobs of a release before backfillPromoReceived: 503 credit_unavailable, audit records unknown",
   // An operator's read of a workspace's account root (gray-console GET /api/v1/ops/credit/roots/{workspace}): a
   // gray-credit-api of a release before `opsView` throws, and the console answers 503 credit_unavailable.
   "accountRoot.opsView": "console/test/workerd/ops-credit-roots.test.ts > a root of a release before opsView answers that it has no such method: 503 credit_unavailable",
+  // A private pool's term commitments (gray-console pools/rfq-store.ts `reserveTerm`, the RFQ timer's commitment pass,
+  // Dark Pools commercial Brief 3): the award reserves the term at the buyer's root; a gray-credit-api of a release before
+  // `reserveCommitment` throws, the award answers 503 commitment_unavailable and nothing is awarded (the reservation is
+  // left for the reconciler).
+  "accountRoot.reserveCommitment": "console/test/workerd/pool-commitments.test.ts > a root of a release before reserveCommitment: the award answers 503 commitment_unavailable and awards nothing",
+  // The timer moves the root to what the RFQ store decided, row by row: a root of a release before the call fails that
+  // row's step (counted, alerted), the row stays behind, and it is caught up once credit-api has the call.
+  "accountRoot.releaseCommitment": "console/test/workerd/pool-commitments.test.ts > a root of a release before releaseCommitment: a cancelled committed pool's term stays to release, and is released once the root has the call",
+  "accountRoot.settleCommitment": "console/test/workerd/pool-commitments.test.ts > a root of a release before settleCommitment: the ended term waits, nothing is charged, and it settles once the root has the call",
+  "accountRoot.commitmentCharged": "console/test/workerd/pool-commitments.test.ts > a root of a release before commitmentCharged: the settled term stays settling at the root until it has the call",
   // A root whose storage started over asks every shard address for its books (docs/request-path-availability.md M12): one
   // of a release before `books` stays missing, and the operator's end of the rebuild is refused until it answers.
   "accountShard.books": "packages/account/test/workerd/storage-loss.test.ts > a shard of a release before books keeps the rebuild open",
@@ -239,6 +256,12 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // A lane entry's provider endpoint key (docs/design/lane-provider-routes.md section 3.2): a gray-console of a release
   // before `LaneEndpointCredentials` throws, the bridge answers unavailable, and the entry passes the route over.
   "laneEndpointCredentials.endpointCredential": "lane-bridge/test/endpoint-credential.test.ts > a console of a release before endpointCredential answers that it has no such method: unavailable, and the entry passes the route over",
+  // The /api/v2 catalog and the model page's compact model checks (model checks, milestone 1) read the jobs'
+  // ConfigDO `catalogV2`: a gray-jobs of a release before it throws, the console says catalog_unavailable as an alert
+  // and answers the v1 catalog in the v2 shape, no route assessed. The deploy scripts put jobs first, and the jobs guard
+  // refuses a console-only deploy beside a jobs commit without it (staging/src/jobs-guard.ts); a `wrangler rollback`
+  // of jobs alone bypasses the guard.
+  "config.catalogV2": "console/test/workerd/model-check.test.ts > a gray-jobs of a release before catalogV2: /api/v2/catalog answers the v1 catalog in the v2 shape, its routes not checked",
   // An endpoint root reports a circuit-open transition or non-rate rest to ConfigDO so MaintenanceDO re-verifies
   // direct-API routes on demand: a gray-jobs of a release before `routeFailureSignal` throws, and the root logs a
   // warning while continuing normally.

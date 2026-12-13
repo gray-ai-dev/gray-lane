@@ -60,6 +60,20 @@ export interface HoldClaims {
   readonly clearingVersion?: number;
   /** Optional authenticated reserved worst-case loss (micro-USD, >= 0) bound at admit (omitted on standard public/v2 tokens). */
   readonly reservedWorstCaseLoss?: number;
+  /**
+   * The soft cap's tail (key-cap.ts): of `bound`, the part held in the key's tail pool `keytail/<keyId>/<keyPeriod>`;
+   * the rest, `bound - keyTail`, is held in the key's limit. Absent when the limit held all of `bound` (every token
+   * before the soft cap, and every token while it is off): the canonical string is then the one it always was.
+   */
+  readonly keyTail?: number;
+  /**
+   * A committed private pool's request (design section 5): of `held`, the part held in the term commitment's pool
+   * `commit/<commitmentId>` (`commitShare`); the rest of `held` is held in the spend allowance. Both or neither; absent
+   * when nothing was drawn from a commitment (every token before it, and every other request): the canonical string is
+   * then the one it always was.
+   */
+  readonly commitmentId?: string;
+  readonly commitShare?: number;
 }
 
 export interface HoldToken extends HoldClaims {
@@ -87,6 +101,12 @@ export function canonicalHold(kid: string, c: HoldClaims): string {
   if (c.reservedWorstCaseLoss !== undefined && !isAmount(c.reservedWorstCaseLoss)) {
     throw new RangeError("invalid hold reservedWorstCaseLoss claim");
   }
+  if (c.keyTail !== undefined && !validKeyTail(c.keyTail, c.keyId, c.keyPeriod, c.bound)) {
+    throw new RangeError("invalid hold keyTail claim");
+  }
+  if ((c.commitmentId !== undefined || c.commitShare !== undefined) && !validCommitClaims(c.commitmentId, c.commitShare, c.held)) {
+    throw new RangeError("invalid hold commitment claims");
+  }
   const base = [
     TOKEN_DOMAIN,
     kid,
@@ -106,12 +126,16 @@ export function canonicalHold(kid: string, c: HoldClaims): string {
     String(c.issuedAt),
     String(c.expiresAt),
   ];
-  // Byte-identical 17-line format when all optional claims are absent (public / Stage 1 overlay / lane tokens).
+  // Byte-identical 17-line format when all optional claims are absent (public / Stage 1 overlay / lane tokens), and
+  // the 21-line one when only the four overlay claims may be present: the soft cap's `keyTail` is a 22nd line, written
+  // only when present, so no token issued without a tail reads differently.
   if (
     c.settlementMode !== undefined ||
     c.privatePoolId !== undefined ||
     c.clearingVersion !== undefined ||
-    c.reservedWorstCaseLoss !== undefined
+    c.reservedWorstCaseLoss !== undefined ||
+    c.keyTail !== undefined ||
+    c.commitmentId !== undefined
   ) {
     base.push(
       c.settlementMode ?? "",
@@ -120,6 +144,9 @@ export function canonicalHold(kid: string, c: HoldClaims): string {
       c.reservedWorstCaseLoss === undefined ? "" : String(c.reservedWorstCaseLoss),
     );
   }
+  // The commitment's two lines come after the tail's, which is written empty when a commitment comes without a tail.
+  if (c.keyTail !== undefined || c.commitmentId !== undefined) base.push(c.keyTail === undefined ? "" : String(c.keyTail));
+  if (c.commitmentId !== undefined) base.push(c.commitmentId, String(c.commitShare));
   return base.join("\n");
 }
 
@@ -237,7 +264,19 @@ function claimsOf(t: HoldToken): HoldClaims {
     ...(t.privatePoolId === undefined ? {} : { privatePoolId: t.privatePoolId }),
     ...(t.clearingVersion === undefined ? {} : { clearingVersion: t.clearingVersion }),
     ...(t.reservedWorstCaseLoss === undefined ? {} : { reservedWorstCaseLoss: t.reservedWorstCaseLoss }),
+    ...(t.keyTail === undefined ? {} : { keyTail: t.keyTail }),
+    ...(t.commitmentId === undefined ? {} : { commitmentId: t.commitmentId, commitShare: t.commitShare! }),
   };
+}
+
+/** A commit share names its commitment and is part of what is held: above 0, at most `held`. */
+function validCommitClaims(commitmentId: unknown, commitShare: unknown, held: number): boolean {
+  return isTokenClaimWord(commitmentId) && isAmount(commitShare) && commitShare > 0 && commitShare <= held;
+}
+
+/** A tail is part of a limited key's bound: above 0, below the bound (the limit holds the rest, which is above 0). */
+function validKeyTail(tail: unknown, keyId: string | null, keyPeriod: number | null, bound: number): boolean {
+  return isAmount(tail) && tail > 0 && tail < bound && keyId !== null && keyPeriod !== null;
 }
 
 const isUint = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -257,5 +296,7 @@ function holdTokenShape(v: unknown): HoldToken | null {
   if (t.privatePoolId !== undefined && !isTokenClaimWord(t.privatePoolId)) return null;
   if (t.clearingVersion !== undefined && (!isUint(t.clearingVersion) || t.clearingVersion === 0)) return null;
   if (t.reservedWorstCaseLoss !== undefined && !isAmount(t.reservedWorstCaseLoss)) return null;
+  if (t.keyTail !== undefined && !validKeyTail(t.keyTail, t.keyId as string | null, t.keyPeriod as number | null, t.bound as number)) return null;
+  if ((t.commitmentId !== undefined || t.commitShare !== undefined) && !validCommitClaims(t.commitmentId, t.commitShare, t.held as number)) return null;
   return t as unknown as HoldToken;
 }

@@ -277,6 +277,13 @@ func (m *modeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	return m.direct.RoundTrip(req)
 }
 
+// attachStack makes st the server's relay stack, its idle drop the mirror pool's (a proxied reset closes that account's
+// idle vendor connections, stackHealth.proxyReset).
+func (srv *server) attachStack(st *stack) {
+	srv.stack = st
+	st.dropIdle = srv.mirror.closeIdleAccount
+}
+
 func (m *modeRoundTripper) CloseIdleConnections() {
 	m.direct.CloseIdleConnections()
 	m.proxied.CloseIdleConnections()

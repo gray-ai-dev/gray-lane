@@ -44,6 +44,8 @@ type stack struct {
 
 	// health is the accounts' live state and cooling (S37-S40).
 	health *stackHealth
+	// dropIdle closes one account's idle vendor connections (the mirror pool's); nil where nothing pools them.
+	dropIdle func(account string)
 	// pacing enforces per-account max_concurrency and sliding request windows pre-dial across the VM.
 	pacing *stackPacing
 	// highRiskBetas tracks monotonic per-(account, closed beta rule) hits for P1-280 allow-mode observe/enforce.
@@ -307,6 +309,20 @@ func (st *stack) leaseEnded() bool {
 		return true
 	}
 	return false
+}
+
+// accountIDs is the set of account ids the table holds now (none once the KMS lease's end has passed).
+func (st *stack) accountIDs() map[string]bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ids := make(map[string]bool, len(st.accounts))
+	if st.lease.ended(st.now()) {
+		return ids
+	}
+	for _, a := range st.accounts {
+		ids[a.id] = true
+	}
+	return ids
 }
 
 // account is the row a call's credential names; none once the KMS lease's end has passed (stack_lease.go), which also

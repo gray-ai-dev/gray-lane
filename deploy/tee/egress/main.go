@@ -56,7 +56,7 @@ func run(cfg config, stdout, stderr io.Writer) error {
 	// -relay-listen. The relay listener is bound before the unix socket, so the ready line below means both listen.
 	var relayListener net.Listener
 	if cfg.relayListen != "" {
-		srv.stack = newRelayStack(cfg)
+		srv.attachStack(newRelayStack(cfg))
 		if cfg.relayListen == stackRelayListen {
 			srv.relayProbe = relayListening(stackRelayContainer)
 		}

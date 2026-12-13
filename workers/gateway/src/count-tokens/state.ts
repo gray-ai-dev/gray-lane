@@ -68,7 +68,8 @@ export type AttemptResult =
   /** The route's API has no token count (@gray/errors `noCounter`): no failure, and the next route is asked. */
   | { readonly kind: "uncounted" }
   | { readonly kind: "connect" }
-  | { readonly kind: "unavailable" }
+  /** `again`: a failure the same route may not have twice (`countAgain`), so it is asked again once no other route is left. */
+  | { readonly kind: "unavailable"; readonly again: boolean }
   | { readonly kind: "pass" }
   /** The body is past what the route takes (`error`, a 413 `request_body_limit`): the client's answer if no route is asked. */
   | { readonly kind: "oversized"; readonly error: ApiError }

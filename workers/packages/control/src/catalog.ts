@@ -1,3 +1,4 @@
+import { closedHourAssessment, HOUR_MS, hourStartMs, publicAssessment, standingExpiresAt, type PublicAssessment, type StoredRoute } from "@gray/model-check";
 import { customerRate, tokenRates, type CustomerRate } from "@gray/holds";
 import { compareUtf8, type Json, type JsonObject } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
@@ -111,6 +112,63 @@ export interface CatalogModelCheck {
   /** The window's answers, oldest first, a letter each: `d` declared, `o` another bank model, `n` not a model's numbers, `u` unusable. */
   readonly recent: string;
   readonly checked_at_ms: number | null;
+}
+
+/**
+ * What the catalog keeps of a route's model check (control_model_check_routes, @gray/model-check), as the
+ * snapshot writer's catalog step read it: the stored route (its assessments slimmed to status and observation time) and
+ * the binding's epoch at the step (`epochOf` of its credential generation and configuration fingerprint).
+ */
+export interface CatalogModelCheckV2 {
+  readonly stored: StoredRoute;
+  readonly currentEpoch: string;
+}
+
+/** The key of a route's model check: endpoint, model and protocol, joined by NUL, which none of them holds. */
+export const modelCheckKey = (r: { readonly endpoint_id: string; readonly model: string; readonly protocol: string }): string => `${r.endpoint_id}\u0000${r.model}\u0000${r.protocol}`;
+
+/**
+ * The /api/v2 catalog's model checks: each route's kept model check (`byRoute`, by `modelCheckKey`) and whether Gray
+ * checks a route (`checked`: a model it checks, on an API its method probes).
+ */
+export interface CatalogModelCheckV2Input {
+  readonly byRoute: Readonly<Record<string, CatalogModelCheckV2>>;
+  readonly checked: (model: string, protocol: Protocol) => boolean;
+}
+
+/**
+ * A route's public assessment at `nowMs` by the unified closed-hour rule (@gray/model-check `closedHourAssessment`,
+ * at the start of the current UTC hour): `not_covered` for a route Gray does not check or a confidential route.
+ */
+export function routeModelCheck(input: CatalogModelCheckV2Input, route: { readonly endpoint_id: string; readonly model: string; readonly protocol: Protocol; readonly confidential?: boolean }, nowMs: number): PublicAssessment {
+  const covered = route.confidential !== true && input.checked(route.model, route.protocol);
+  const kept = input.byRoute[modelCheckKey(route)];
+  const epoch = kept?.currentEpoch ?? "";
+  return publicAssessment(closedHourAssessment(kept?.stored ?? null, epoch, covered, hourStartMs(nowMs)).assessment);
+}
+
+/** A public assessment as the catalog's JSON writes it: the hour an integer. */
+function modelCheckV2Json(a: PublicAssessment): JsonObject {
+  return { status: a.status, observed_hour_ms: a.observed_hour_ms === null ? null : BigInt(a.observed_hour_ms) };
+}
+
+/**
+ * When a v2 listing must be rendered again for its model checks: the next UTC hour's start, when a listed route (live
+ * or retained while down) was observed within the current hour, which the closed-hour rule reveals then; otherwise the
+ * first hour's start at which a listed route's positive standing has passed its twelve hours and reads Checking
+ * (@gray/model-check `standingExpiresAt`). Infinity when neither comes.
+ */
+export function modelCheckRevealAt(input: CatalogModelCheckV2Input, routes: readonly { readonly endpoint_id: string; readonly model: string; readonly protocol: string }[], nowMs: number): number {
+  const asOf = hourStartMs(nowMs);
+  let at = Number.POSITIVE_INFINITY;
+  for (const r of routes) {
+    const kept = input.byRoute[modelCheckKey(r)];
+    if (kept === undefined) continue;
+    if (kept.stored.observedAtMs >= asOf) return asOf + HOUR_MS;
+    const expires = standingExpiresAt(closedHourAssessment(kept.stored, kept.currentEpoch, true, asOf).assessment, asOf);
+    if (expires !== null && expires < at) at = expires;
+  }
+  return at;
 }
 
 /** A model listed within UNAVAILABLE_WINDOW_MS that has no route now (catalog.rs `UnavailableModel`). */
@@ -230,6 +288,11 @@ export interface CatalogInput {
   readonly nowMs: number;
   /** The published routes are past their snapshot's lifetime: the catalog lists nothing. */
   readonly expired: boolean;
+  /**
+   * The /api/v2 catalog: each route's `verification.model_check` (`routeModelCheck`, its public assessment) in place
+   * of the v1 model check and weight. Absent: the v1 document, which omits `model_check` when a route has none.
+   */
+  readonly modelCheck?: CatalogModelCheckV2Input;
 }
 
 const U64_MAX = 18_446_744_073_709_551_615n;
@@ -318,6 +381,7 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
       minCacheWrite1h = min(minCacheWrite1h, effective.cacheWrite1h);
       maxCacheWrite1h = max(maxCacheWrite1h, effective.cacheWrite1h);
       const provider = await pricedEntry(refs, route.workspace_id, route.endpoint_id, route.protocol, offer.terms, rate, input.feeBps);
+      const v2 = input.modelCheck;
       provider.verification =
         route.confidential === true
           ? route.verification_status === "passed"
@@ -328,11 +392,13 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
               status: "passed",
               compatibility: "passed",
               behavior: "advisory",
-              behavioral_score: route.behavioral_score,
+              // v2: no retired ModelTrace weight, whatever the route carries (a pre-M1 snapshot's).
+              behavioral_score: v2 !== undefined ? null : route.behavioral_score,
               expires_at_ms: BigInt(Math.min(route.expires, offer.eligible_until)) * 1000n,
-              // What ModelTrace found, on a chat API it probes.
-              ...(route.model_check == null ? {} : { model_check: modelCheckJson(route.model_check) }),
+              // v1: what ModelTrace found, on a chat API it probes, omitted when a route has none.
+              ...(v2 !== undefined || route.model_check == null ? {} : { model_check: modelCheckJson(route.model_check) }),
             };
+      if (v2 !== undefined) (provider.verification as JsonObject).model_check = modelCheckV2Json(routeModelCheck(v2, route, input.nowMs));
       // Only a confidential route says so: a main-lane provider's document is the server's.
       if (route.confidential === true) provider.confidential = true;
       provider.capabilities = [...route.capabilities];
@@ -359,6 +425,7 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
             ? { status: "not_passed", compatibility: "not_passed", behavior: "not_checked", behavioral_score: null, expires_at_ms: expires }
             : { status: "not_checked", compatibility: "not_checked", behavior: "not_checked", behavioral_score: null, expires_at_ms: expires }
           : { status: "not_passed", compatibility: "not_passed", behavior: "not_checked", behavioral_score: null, expires_at_ms: expires };
+      if (input.modelCheck !== undefined) (provider.verification as JsonObject).model_check = modelCheckV2Json(routeModelCheck(input.modelCheck, d, input.nowMs));
       if (d.confidential === true) provider.confidential = true;
       provider.capabilities = [];
       if (d.name !== undefined) provider.name = d.name;

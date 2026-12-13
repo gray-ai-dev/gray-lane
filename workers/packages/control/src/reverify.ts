@@ -29,6 +29,10 @@ export interface ReverifySignalInput {
   readonly protocol: Protocol;
   readonly kind: ReverifySignalKind;
   readonly observedMs: number;
+  /** `probe_due`: the mode whose circuit waits for a probe (each has its own). Absent: not known, read as streamed. */
+  readonly stream?: boolean;
+  /** `probe_due`: when that circuit last served anything, as its root remembers (Unix ms); null or absent: not known. */
+  readonly servedMs?: number | null;
 }
 
 /** Answer of `ConsoleBackground.requestReverify` / `MaintenanceDO.triggerReverify`. */
@@ -46,7 +50,20 @@ export interface RouteFailureSignalInput {
   readonly capacityKey: string;
   readonly kind: ReverifySignalKind;
   readonly observedMs: number;
+  /** `probe_due`: the starved circuits. ConfigDO reads each one's mode from its rank key. Absent from an older root. */
+  readonly starved?: readonly StarvedCircuit[];
 }
+
+/** A circuit whose recovery probe nothing took: its rank key, and when it last served anything (null: not remembered). */
+export interface StarvedCircuit {
+  readonly key: string;
+  readonly servedMs: number | null;
+}
+
+const msOrNull = (v: unknown): v is number | null => v === null || (typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
+
+/** The most starved circuits one `probe_due` signal names: a route has one per mode and egress region. */
+export const PROBE_DUE_KEYS_MAX = 8;
 
 /** Answer of `ConfigDO.routeFailureSignal`. */
 export interface RouteFailureSignalResult {
@@ -78,7 +95,9 @@ export function validReverifySignalInput(value: unknown): value is ReverifySigna
     isReverifySignalKind(v.kind) &&
     typeof v.observedMs === "number" &&
     Number.isSafeInteger(v.observedMs) &&
-    v.observedMs >= 0
+    v.observedMs >= 0 &&
+    (v.stream === undefined || typeof v.stream === "boolean") &&
+    (v.servedMs === undefined || msOrNull(v.servedMs))
   );
 }
 
@@ -92,6 +111,13 @@ export function validRouteFailureSignalInput(value: unknown): value is RouteFail
     isReverifySignalKind(v.kind) &&
     typeof v.observedMs === "number" &&
     Number.isSafeInteger(v.observedMs) &&
-    v.observedMs >= 0
+    v.observedMs >= 0 &&
+    (v.starved === undefined || (Array.isArray(v.starved) && v.starved.length <= PROBE_DUE_KEYS_MAX && v.starved.every(validStarved)))
   );
+}
+
+function validStarved(value: unknown): value is StarvedCircuit {
+  if (value === null || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.key === "string" && v.key.length > 0 && v.key.length <= 128 && msOrNull(v.servedMs);
 }

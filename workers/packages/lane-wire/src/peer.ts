@@ -26,9 +26,9 @@ import { stackTraceSchema } from "./stack-trace.ts";
  * - **The frames** of the answer, `text/event-stream`: `head` once (`{status, stream, headers?}`), `data` (standard
  *   base64 of the next released bytes), `end` once and last (`{outcome, dialed, served_attempt, attempts,
  *   relay_account_id, usage, code, receipt, trace?, checks?, receipt_refused?, vendor_event?, relay_status?,
- *   hosted_tool_calls?, upstream_stream_timing?}`). Between them the stack VM writes `PEER_COMMENT`, which is not a frame.
- *   `checks`, `receipt_refused`, `vendor_event`, `relay_status`, `hosted_tool_calls` (`hosted_tools`),
- *   `upstream_stream_timing` and `head.headers` (`error_headers`) go only to an entry that named them in
+ *   hosted_tool_calls?, upstream_stream_timing?, account_fault?}`). Between them the stack VM writes `PEER_COMMENT`, which
+ *   is not a frame. `checks`, `receipt_refused`, `vendor_event`, `relay_status`, `hosted_tool_calls` (`hosted_tools`),
+ *   `upstream_stream_timing`, `account_fault` and `head.headers` (`error_headers`) go only to an entry that named them in
  *   `PEER_READS_HEADER`.
  * - **A refusal** of checks 1 to 6 (`peer_*`, `route_unconfigured`, `foreign_relay`): an HTTP 4xx whose body is
  *   `{code, dialed: false}`, before any frame; the status is `PEER_REFUSAL_STATUS`'s.
@@ -138,9 +138,28 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * `conn_reused`: `conn_reused` on the attempts of `end.trace` (egress's `end` record), whether each call went out on a
  * connection that had carried one before. An entry that did not name it gets its trace without the member, which its
  * strict schema refuses.
+ *
+ * `account_fault`: `account_fault` on a `relay_failed` end (`PEER_ACCOUNT_FAULT_CODES`) whose last vendor call went
+ * through its account's proxy and ended `vendor_reset` with nothing answered: egress rested that account
+ * (`proxy_reset`), and `healthy_accounts` is how many of the route's other accounts for its model egress says could take
+ * a call now (`free` of `POST /v1/stack/pacing/status`). The entry answers the request as before and, with at least one,
+ * counts the attempt against no route breaker, ranking or uptime (design-vendor-reset-blast-radius.md). An entry that
+ * did not name it, or a stack VM before it, gets no member and counts the attempt as before.
  */
-export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused"] as const;
+export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault"] as const;
 export type PeerEndRead = (typeof PEER_END_READS)[number];
+
+/**
+ * The `end.code`s of a `relay_failed` end that may carry `account_fault`: what the stack VM's lane makes of a call whose
+ * vendor call ended `vendor_reset` before any answer, by what the relay's container did next (lane/stack.ts `send`):
+ * answered an error status (`relay_error_status`, every production case of 2026-12-13), dropped its connection
+ * (`relay_transport`), or answered 2xx with no body (`relay_no_body`) or with no vendor answer behind it
+ * (`no_vendor_answer`). Any other code is another failure, which the member never excuses.
+ */
+export const PEER_ACCOUNT_FAULT_CODES = ["relay_error_status", "relay_transport", "relay_no_body", "no_vendor_answer"] as const;
+
+/** The most `end.account_fault.healthy_accounts` says: egress's bound on the accounts one status query names (`stackPacingStatusMaxAccounts`). */
+export const PEER_ACCOUNT_FAULT_ACCOUNTS_MAX = 256;
 
 /** The statuses of the container's two decline forms (`end.decline_status`): 503 `relay_declined`, 429 `stack_account_cooling`. */
 export const PEER_DECLINE_STATUSES = [503n, 429n] as const;
@@ -560,6 +579,16 @@ export const peerEndSchema = z
      * `decline_held` in `PEER_READS_HEADER`.
      */
     decline_held: z.literal(true).optional(),
+    /**
+     * The attempt's fault was one account's (`account_fault` in `PEER_END_READS`): its last vendor call went through
+     * its account's proxy and ended `vendor_reset` with nothing answered, egress rested that account, and
+     * `healthy_accounts` of the route's other accounts for its model could take a call now. Carried only on a
+     * `relay_failed` end of `PEER_ACCOUNT_FAULT_CODES`, to an entry that named `account_fault` in `PEER_READS_HEADER`.
+     */
+    account_fault: z
+      .object({ scope: z.literal("account"), healthy_accounts: uintSchema.max(BigInt(PEER_ACCOUNT_FAULT_ACCOUNTS_MAX)) })
+      .strict()
+      .optional(),
   })
   .strict()
   .superRefine((end, ctx) => {
@@ -596,6 +625,9 @@ export const peerEndSchema = z
     }
     if (end.decline_held !== undefined && end.decline_retry_after_ms !== undefined) {
       issue("decline_held", "a held route names no wait: decline_held and decline_retry_after_ms exclude each other");
+    }
+    if (end.account_fault !== undefined && (end.outcome !== "relay_failed" || end.code === null || !(PEER_ACCOUNT_FAULT_CODES as readonly string[]).includes(end.code))) {
+      issue("account_fault", "account_fault is carried only on a relay_failed end of a call whose vendor call was reset before any answer");
     }
   });
 export type PeerEndDto = z.infer<typeof peerEndSchema>;

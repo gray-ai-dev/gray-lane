@@ -107,7 +107,9 @@ type mirrorPool struct {
 }
 
 type mirrorEntry struct {
-	h1 *mirrorH1Client
+	// account is the account whose calls the entry carries ("" for none): closeIdleAccount finds its entries by it.
+	account string
+	h1      *mirrorH1Client
 	// h2 is nil for a shape that does not offer HTTP/2.
 	h2 *mirrorH2Client
 	// protocol is what the vendor chose at the entry's last handshake.
@@ -172,7 +174,7 @@ func (p *mirrorPool) entry(hello *mirroredHello, spec *egressSpec, addr, account
 		// Calls in flight on it end on their own connections, which then close; nothing new starts on them.
 		evicted = oldest
 	}
-	e := &mirrorEntry{used: p.tick}
+	e := &mirrorEntry{used: p.tick, account: account}
 	if hello.resumes {
 		// Fallback cache for direct pool calls without a tunnel slot; tunnel calls bind through p.binder.
 		e.sessions = &oneShotSessionCache{}
@@ -295,6 +297,26 @@ func (p *mirrorPool) closeIdle() {
 	entries := make([]*mirrorEntry, 0, len(p.entries))
 	for _, e := range p.entries {
 		entries = append(entries, e)
+	}
+	p.mu.Unlock()
+	for _, e := range entries {
+		e.closeIdle()
+	}
+}
+
+// closeIdleAccount closes the idle connections of one account's entries (stackHealth.proxyReset's account): one of
+// them died while idle, and the others went idle with it on the same proxy. Other accounts keep theirs, a shared proxy
+// included: one dead connection does not prove the proxy down.
+func (p *mirrorPool) closeIdleAccount(account string) {
+	if account == "" {
+		return
+	}
+	p.mu.Lock()
+	var entries []*mirrorEntry
+	for _, e := range p.entries {
+		if e.account == account {
+			entries = append(entries, e)
+		}
 	}
 	p.mu.Unlock()
 	for _, e := range entries {

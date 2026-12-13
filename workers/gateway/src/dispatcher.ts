@@ -368,15 +368,23 @@ export function recoveryLeftMs(ends: ReadonlyMap<string, number>, nowMs: number)
  * When `noRouteRetryAfter` names no wait for shards or permits, the declines' wait is the least a pacing decline stated
  * (at most `CLIENT_RETRY_AFTER_MAX_SECONDS`), else the bare decline's default (`LARGE_BODY_RETRY_AFTER_SECONDS`, as
  * `stackPeerCapacityError`); a route its circuit or a rest kept out that may serve sooner (`recoveryMs`) shortens it,
- * never lengthens it. A more specific answer `lastError` already gave a decline (503 for a held model, a pinned
+ * never lengthens it. After a failed early probe (`earlyProbeFailed`) the wait is the cooldown's end (`recoveryMs`)
+ * instead, or a pacing decline's shorter stated wait. A more specific answer `lastError` already gave a decline (503 for a held model, a pinned
  * continuation or the model unavailable at every route; 429 with the stated pacing wait) stands. Any request with an
- * attempt that reached a vendor, or failed otherwise, keeps `told`. Declines count in no breaker; nothing is billed.
+ * attempt that reached a vendor, or failed otherwise, keeps `told`, except the early probe a decline asked for
+ * (`earlyProbeFailed`, inference/early-probe.ts `onlyEarlyProbeFailed`): it is answered as the declines it followed.
+ * Declines count in no breaker; nothing is billed.
  */
-export function declinedEverywhereAnswer(told: ApiError, d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null, recoveryMs: number | null = null): ApiError {
-  if (!d.declinedEveryAttempt() || told.status === 503 || told.status === 429) return told;
+export function declinedEverywhereAnswer(told: ApiError, d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null, recoveryMs: number | null = null, earlyProbeFailed = false): ApiError {
+  if (!(d.declinedEveryAttempt() || earlyProbeFailed) || told.status === 503 || told.status === 429) return told;
   const error = noRouteRetryAfter(new ApiError(503, "provider_capacity_or_quote_unavailable"), d, cfg, rebuildingMs);
   if (error.retryAfter !== undefined) return error;
   const pacingMs = d.tried.leastRetryAfterMs;
+  // After a failed early probe the route it tried serves no sooner than its cooldown's scheduled end, which the failure
+  // left where it was, and the request's early probe is spent: the wait is that end, not the bare decline's default.
+  // A pacing decline's stated wait, when shorter, still wins (2026-12-13).
+  // Never past the ceiling every other Retry-After keeps (CLIENT_RETRY_AFTER_MAX_SECONDS).
+  if (earlyProbeFailed && recoveryMs !== null) return error.withRetryAfter(retryAfterSeconds(Math.min(pacingMs ?? recoveryMs, recoveryMs, CLIENT_RETRY_AFTER_MAX_SECONDS * 1000)));
   const declineMs = pacingMs === undefined ? LARGE_BODY_RETRY_AFTER_SECONDS * 1000 : Math.min(pacingMs, CLIENT_RETRY_AFTER_MAX_SECONDS * 1000);
   return error.withRetryAfter(retryAfterSeconds(recoveryMs === null ? declineMs : Math.min(declineMs, recoveryMs)));
 }
@@ -475,7 +483,7 @@ interface OperatorTries {
 /**
  * `Retry-After` seconds on the answer for a model no route could serve before any vendor call: held at every route
  * (`Dispatcher.heldByEveryRoute`) or declined by every route (`Dispatcher.unavailableAtEveryRoute`). The floor the
- * answer names until the stack VM carries the next scheduled test of a held model (d053e2dd, 2026-12-12).
+ * answer names until the stack VM carries the next scheduled test of a held model (2026-12-12).
  */
 export const MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS = 60;
 
@@ -1716,6 +1724,14 @@ export class Dispatcher {
        * declined or was held so (`unavailableAtEveryRoute`). The dispatcher takes it only for such a decline.
        */
       readonly declineAnswer?: ApiError;
+      /**
+       * A stack relay's account fault the breaker does not count (`@gray/routing` `accountFaultCounted`): its last vendor
+       * call went through its account's proxy and was reset before any answer while another account of the route was
+       * free (`end.account_fault`). Still the relay's failure for this request in every other way (its class, the
+       * client's error, no other route); its permit goes back not counted (`gray_error`, as Gray's own end of an attempt
+       * that decides nothing about the route), so neither the route's breaker, its recovery nor its ranking counts it.
+       */
+      readonly accountFault?: boolean;
     },
   ): AttemptEnd {
     const cls = outcome.class;
@@ -1775,6 +1791,8 @@ export class Dispatcher {
       // ranking counts it (no sample, neither a success nor a failure), and the next route goes as after a connection failure.
       // Pacing/rate-limit declines release as `relay_pacing_declined` so they never trip `decline-rest`.
       end = { outcome: { kind: "not_counted", reason: pacing ? "relay_pacing_declined" : "relay_declined" } };
+    } else if (o.accountFault === true) {
+      end = { outcome: { kind: "not_counted", reason: "gray_error" } };
     } else if (unvouched) {
       end = { outcome: { kind: "not_counted", reason: "unvouched_tool_ids" } };
     } else if (outcome.restoredTooLarge) {
@@ -1908,7 +1926,7 @@ export class Dispatcher {
    * (the relay's capacity, never a failure of the route), or a hold (`unavailableAnswers`); every eligible route was sent
    * the request, save those of operators the request may not go to. Nothing was asked of a vendor and the same request
    * may pass later, so the client gets 503 `upstream_model_unavailable`, retryable, `Retry-After`
-   * `MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS` (d053e2dd, 2026-12-12), not `request_refused_by_routes`. A relay's own
+   * `MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS` (2026-12-12), not `request_refused_by_routes`. A relay's own
    * request-refusal 4xx, a pacing or cooling decline, a route untried, or any other failure leaves it to the other rules.
    */
   unavailableAtEveryRoute(): ApiError | null {
@@ -1956,7 +1974,7 @@ export class Dispatcher {
     } else if (this.heldByEveryRoute() !== null) {
       // Every route that could take the request was held for the model at egress: the model is out until a test of it
       // passes, so the client gets 503 `upstream_model_unavailable`, retryable, with `Retry-After`.
-      // It goes before a pinned continuation's decline (d053e2dd, 2026-12-12): a held route is the more specific answer,
+      // It goes before a pinned continuation's decline (2026-12-12): a held route is the more specific answer,
       // and the longer Retry-After keeps clients off a held model.
       told = this.heldByEveryRoute()!;
     } else if (this.declinedWhilePinned()) {

@@ -555,6 +555,8 @@ type accountStatusSnapshot struct {
 	coolingKind string
 	coolingWait int64
 	pacingWait  int64
+	// known is whether the account table holds the id (freeAccounts only; the verdict does not read it).
+	known bool
 }
 
 // evaluatePacingStatusBatch is the pure Path B all-active-accounts verdict core mirrored in
@@ -624,6 +626,22 @@ type wirePacingStatusResponse struct {
 	// Held is true only with Blocked=false, when every account is held (coolingKindHold) for the model
 	// or account-wide (evaluatePacingStatusBatch).
 	Held bool `json:"held,omitempty"`
+	// Free is how many of the asked accounts could take a call now: no enforced cooling entry, no pacing wait. The
+	// lane reads it after a proxied vendor_reset (the hop's end, account_fault.healthy_accounts). Apart from the
+	// verdict above, which PacingVerdict.lean mirrors, and always written.
+	Free int `json:"free"`
+}
+
+// freeAccounts is Free: the snapshots of accounts the table holds, with neither a cooling entry nor a pacing wait. An id
+// the table does not hold could take no call, whatever its cooling says.
+func freeAccounts(accounts []accountStatusSnapshot) int {
+	free := 0
+	for _, a := range accounts {
+		if a.known && a.coolingKind == "" && a.pacingWait <= 0 {
+			free++
+		}
+	}
+	return free
 }
 
 // servePacingStatus handles POST /v1/stack/pacing/status on the unix control socket (Path B):
@@ -688,8 +706,9 @@ func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry
 	// Step 2: check cooling rules under stackHealth.mu BEFORE pacing for every account, matching Path A
 	// (stack_relay.go checks coolingRefusal before pacing.acquire), then run the pure Path B verdict.
 	snapshots := make([]accountStatusSnapshot, 0, len(req.Accounts))
+	known := s.stack.accountIDs()
 	for _, id := range req.Accounts {
-		snap := accountStatusSnapshot{pacingWait: pacingWaits[id]}
+		snap := accountStatusSnapshot{pacingWait: pacingWaits[id], known: known[id]}
 		if entry := s.stack.coolingRefusal(id, req.Model); entry != nil {
 			snap.coolingKind = coolingRefusalKind(entry, false)
 			if snap.coolingKind == coolingKindRateLimit {
@@ -698,5 +717,7 @@ func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry
 		}
 		snapshots = append(snapshots, snap)
 	}
-	writeResp(evaluatePacingStatusBatch(snapshots))
+	out := evaluatePacingStatusBatch(snapshots)
+	out.Free = freeAccounts(snapshots)
+	writeResp(out)
 }

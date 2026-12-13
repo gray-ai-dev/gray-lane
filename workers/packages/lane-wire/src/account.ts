@@ -124,7 +124,9 @@ export type AdmitInputDto = z.infer<typeof admitInputSchema>;
 
 const admitRefusalSchema = z.union([
   z.object({ ok: z.literal(false), code: z.literal("moved"), shard_count: uintSchema }).strict(),
-  z.object({ ok: z.literal(false), code: z.literal("insufficient"), available: uintSchema }).strict(),
+  // `exposure_room`: the shard's discount allowance left (debt mode). Parsed from this release on; a bridge sends it only
+  // from debt mode's lane PR (design note 02b PR 3), after every lane parses it (admitResultDtoOf leaves it out until then).
+  z.object({ ok: z.literal(false), code: z.literal("insufficient"), available: uintSchema, exposure_room: uintSchema.optional() }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("key_limit"), remaining: uintSchema, reset_at_ms: uintSchema.nullable() }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("key_rate_limit"), limit: uintSchema, retry_after_ms: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("free_disconnect_throttled"), retry_after_ms: uintSchema }).strict(),
@@ -402,7 +404,12 @@ export function admitResultOf(dto: AdmitResultDto): AdmitResult {
     case "moved":
       return { ok: false, code: "moved", shardCount: asNumber(dto.shard_count, "shard_count") };
     case "insufficient":
-      return { ok: false, code: "insufficient", available: asNumber(dto.available, "available") };
+      return {
+        ok: false,
+        code: "insufficient",
+        available: asNumber(dto.available, "available"),
+        ...(dto.exposure_room === undefined ? {} : { exposureRoom: asNumber(dto.exposure_room, "exposure_room") }),
+      };
     case "key_limit":
       return { ok: false, code: "key_limit", remaining: asNumber(dto.remaining, "remaining"), resetAtMs: dto.reset_at_ms === null ? null : asNumber(dto.reset_at_ms, "reset_at_ms") };
     case "key_rate_limit":
@@ -438,6 +445,8 @@ export function admitResultDtoOf(result: AdmitResult): AdmitResultDto {
     case "moved":
       return { ok: false, code: "moved", shard_count: asBigint(refusal.shardCount, "shardCount") };
     case "insufficient":
+      // Not `exposureRoom` yet: a lane of a release before its parser would refuse the member (strict schema). Debt mode's
+      // lane PR sends it once every lane parses it.
       return { ok: false, code: "insufficient", available: asBigint(refusal.available, "available") };
     case "key_limit":
       return { ok: false, code: "key_limit", remaining: asBigint(refusal.remaining, "remaining"), reset_at_ms: refusal.resetAtMs === null ? null : asBigint(refusal.resetAtMs, "resetAtMs") };

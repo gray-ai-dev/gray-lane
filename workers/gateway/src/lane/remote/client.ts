@@ -1,4 +1,4 @@
-import { parsePlain } from "@gray/json";
+import { parsePlain, parseStrict } from "@gray/json";
 import {
   BRIDGE_ERROR_CODE_HEADER,
   BRIDGE_ERROR_OVERLOADED_HEADER,
@@ -111,24 +111,56 @@ const WIRE_KEY_NAME = /^[a-z0-9_]{1,64}$/;
 const LEGACY_BRIDGE_LOGIN_CODES: readonly string[] = ["vendor_rejected", "invalid_answer", "proxy_failed", "connect_failed", "timeout", "egress_error"];
 
 /**
+ * A refusal's body, or its `detail`, read as the downgrades below read it (`parsePlain`), but only when it names no
+ * member twice at any depth (`parseStrict`, keys compared after unescaping): JSON.parse keeps the last of two equal
+ * keys, so `"keys":["tokens"],"keys":["after_reset"]` would read as a refusal of `after_reset` alone and drop a member
+ * the bridge took. Such a text throws, and the caller reads no downgrade from it.
+ */
+function parseRefusal(text: string): unknown {
+  parseStrict(text);
+  return parsePlain(text);
+}
+
+/**
+ * The flags of a target object's failure (lane-bridge src/errors.ts `failureBodyValue`). The bridge writes them in the
+ * error body only beside their headers, on an `object_unavailable` 5xx; a `bad_request` envelope never has them.
+ */
+const TARGET_OBJECT_FLAGS = ["overloaded", "reset", "retryable"] as const;
+
+/**
+ * The `detail` of a refusal that is plainly `bad_request`, `{"ok":false,"error":{"code":"bad_request","detail":"..."}}`
+ * read with `parseRefusal`, else null. An `error` that names a target object's flag (`TARGET_OBJECT_FLAGS`), whatever
+ * its value, contradicts its own code, as a 400 carrying that flag's header does (`BridgeClient.call`): it is no
+ * refusal of members, and no downgrade is read from it.
+ */
+function badRequestDetail(bytes: Uint8Array): string | null {
+  const parsed: unknown = parseRefusal(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const envelope = parsed as Record<string, unknown>;
+  if (envelope.ok !== false) return null;
+  const err = envelope.error;
+  if (typeof err !== "object" || err === null || Array.isArray(err)) return null;
+  const errRec = err as Record<string, unknown>;
+  if (errRec.code !== "bad_request" || typeof errRec.detail !== "string") return null;
+  if (TARGET_OBJECT_FLAGS.some((flag) => Object.prototype.hasOwnProperty.call(errRec, flag))) return null;
+  return errRec.detail;
+}
+
+/**
  * Strictly extracts rolling-upgrade downgrade reasons from a bridge 400 `bad_request` JSON body on `stack.report`.
  * Returns non-null ONLY when EVERY Zod issue in `detail` is one of:
  * - top-level `unrecognized_keys: ["entry_refusals"]` (pre-Z23 bridge),
  * - `accounts[i].login` `unrecognized_keys: ["has_refresh_token"]` (pre-Z26 bridge), or
  * - `accounts[i].login.last.code` `invalid_value`/`invalid_enum_value` listing exactly the 6 legacy login codes.
  * Any unrelated issue, malformed-value error, or unexpected key returns `null` so real validation defects never downgrade.
+ * A body or `detail` that names one member twice, or an `error` that names a target object's flag, returns `null` too
+ * (`badRequestDetail`).
  */
 export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly StackReportDowngrade[] | null {
   try {
-    const parsed: unknown = parsePlain(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-    const envelope = parsed as Record<string, unknown>;
-    if (envelope.ok !== false) return null;
-    const err = envelope.error;
-    if (typeof err !== "object" || err === null || Array.isArray(err)) return null;
-    const errRec = err as Record<string, unknown>;
-    if (errRec.code !== "bad_request" || typeof errRec.detail !== "string") return null;
-    const issues: unknown = parsePlain(errRec.detail);
+    const detail = badRequestDetail(bytes);
+    if (detail === null) return null;
+    const issues: unknown = parseRefusal(detail);
     if (!Array.isArray(issues) || issues.length === 0 || issues.length > 2048) return null;
     let entryRefusals = false;
     let loginTelemetry = false;
@@ -199,19 +231,15 @@ export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly St
  * (`{"ok":false,"error":{"code":"bad_request","detail":"[...]"}}` where `detail` is Zod's serialized issue array)
  * at `expectedPath` (default `[]`, top-level).
  * Returns the key names ONLY when the error contains a single `unrecognized_keys` issue at `expectedPath` —
- * never when another validation issue, another path, or a field-value error is present. Never throws or retains raw body text.
+ * never when another validation issue, another path, or a field-value error is present, nor when the body or its
+ * `detail` names one member twice or its `error` names a target object's flag (`badRequestDetail`). Never throws or
+ * retains raw body text.
  */
 export function parseBridgeUnrecognizedKeys(bytes: Uint8Array, expectedPath: readonly string[] = []): readonly string[] | null {
   try {
-    const parsed: unknown = parsePlain(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-    const envelope = parsed as Record<string, unknown>;
-    if (envelope.ok !== false) return null;
-    const err = envelope.error;
-    if (typeof err !== "object" || err === null || Array.isArray(err)) return null;
-    const errRec = err as Record<string, unknown>;
-    if (errRec.code !== "bad_request" || typeof errRec.detail !== "string") return null;
-    const issues: unknown = parsePlain(errRec.detail);
+    const detail = badRequestDetail(bytes);
+    if (detail === null) return null;
+    const issues: unknown = parseRefusal(detail);
     if (!Array.isArray(issues) || issues.length !== 1) return null;
     const issue = issues[0];
     if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return null;
@@ -400,10 +428,12 @@ export abstract class BridgeClient {
       // A non-2xx body is never read (bridge-5): read the closed error-code header (if present),
       // cancel the body unread, and report status + bridgeCode so a bridge error stream is never buffered.
       // Exception: ops opting into `readUnrecognizedKeysOn400` (rolling-upgrade unknown-key detection on
-      // `stack.report` and `endpoint.release` with `after_reset`) read at most `BAD_REQUEST_DETAIL_MAX_BYTES`
-      // (4 KiB) on HTTP 400 `bad_request` and extract only validated key names.
+      // `stack.report`, `account.release`, the continuation ops and `endpoint.release` with a newer member) read at
+      // most `BAD_REQUEST_DETAIL_MAX_BYTES` (4 KiB) on an HTTP 400 that is plainly `bad_request` and extract only
+      // validated key names (`plainBadRequest`).
       if (response.status < 200 || response.status >= 300) {
-        const bridgeCode = parseBridgeErrorCodeHeader(response.headers.get(BRIDGE_ERROR_CODE_HEADER));
+        const rawCode = response.headers.get(BRIDGE_ERROR_CODE_HEADER);
+        const bridgeCode = parseBridgeErrorCodeHeader(rawCode);
         const targetObjectFailure = response.status >= 500 && (bridgeCode === "object_unavailable" || bridgeCode === null);
         const overloaded = targetObjectFailure && parseBridgeErrorFlagHeader(response.headers.get(BRIDGE_ERROR_OVERLOADED_HEADER));
         const bridgeReset = targetObjectFailure && !overloaded && parseBridgeErrorFlagHeader(response.headers.get(BRIDGE_ERROR_RESET_HEADER));
@@ -413,7 +443,17 @@ export abstract class BridgeClient {
         const readUnrecognized = options.readUnrecognizedKeysOn400;
         const unrecognizedPath = Array.isArray(readUnrecognized) ? readUnrecognized : readUnrecognized === true ? [] : null;
         const readDowngrades = options.readStackReportDowngradesOn400 === true;
-        if ((unrecognizedPath !== null || readDowngrades) && response.status === 400 && (bridgeCode === "bad_request" || bridgeCode === null)) {
+        // Plainly `bad_request`: the code header says so, or is absent (a bridge before the header). A header present but
+        // malformed (a value the pattern refuses, two values joined) is not an absent one, and a 400 that also carries a
+        // flag only a target object's 5xx carries (overloaded, reset, retryable) contradicts itself: either is ambiguous,
+        // so its body is left unread and no downgrade is read from it.
+        const plainBadRequest =
+          response.status === 400 &&
+          (rawCode === null || bridgeCode === "bad_request") &&
+          response.headers.get(BRIDGE_ERROR_OVERLOADED_HEADER) === null &&
+          response.headers.get(BRIDGE_ERROR_RESET_HEADER) === null &&
+          response.headers.get(BRIDGE_ERROR_RETRYABLE_HEADER) === null;
+        if ((unrecognizedPath !== null || readDowngrades) && plainBadRequest) {
           const maxBytes = readDowngrades ? STACK_REPORT_BAD_REQUEST_DETAIL_MAX_BYTES : BAD_REQUEST_DETAIL_MAX_BYTES;
           const statedErr = response.headers.get("content-length");
           if (statedErr === null || (/^[0-9]+$/.test(statedErr) && Number(statedErr) <= maxBytes)) {

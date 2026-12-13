@@ -221,7 +221,8 @@ export function peerEndedOutcome(end: PeerEndDto, head: PeerHeadDto, body: Uint8
     return { kind: "vendor_error", status: Number(head.status), body, headers, accountId: end.relay_account_id, changedBody: receiptChangedBody(end.receipt, end.served_attempt) };
   }
   if (end.vendor_event !== undefined) return { kind: "vendor_event", event: end.vendor_event as Json, accountId: end.relay_account_id };
-  return { kind: "relay_failed", code: end.code ?? "peer_invalid" };
+  // A proxied call reset before any answer (`end.account_fault`): how many of the route's other accounts were free.
+  return { kind: "relay_failed", code: end.code ?? "peer_invalid", ...(end.account_fault === undefined ? {} : { healthyAccounts: Number(end.account_fault.healthy_accounts) }) };
 }
 
 /**

@@ -98,8 +98,11 @@ export function newProviderAddress(workspace: string): { readonly workspace: str
   return { workspace, address: creditProviderAddress(salt, workspace), salt: hex0x(salt) };
 }
 
-/** The usage kinds an admission may have (usage.rs UsageKind, `completion`, `video` and `vm_hosting`). */
-export const USAGE_KINDS = ["completion", "video", "vm_hosting"] as const;
+/**
+ * The usage kinds an admission may have (usage.rs UsageKind, `completion`, `video` and `vm_hosting`), plus
+ * `pool_commitment`: a private pool term's unused commitment charged at the term's end (migration 0191).
+ */
+export const USAGE_KINDS = ["completion", "video", "vm_hosting", "pool_commitment"] as const;
 /** How a hold was sized (usage.rs HoldMode). */
 export const HOLD_MODES = ["worst_case", "expected"] as const;
 /** Who wrote the output limit sent upstream (usage.rs OutputCapSource). */
@@ -156,7 +159,7 @@ export interface AdmissionProblem {
  */
 export function admissionProblem(a: Admission): AdmissionProblem | null {
   const transition = (message: string): AdmissionProblem => ({ kind: "transition", message });
-  if (!(USAGE_KINDS as readonly string[]).includes(a.kind)) return transition("kind must be completion, video or vm_hosting");
+  if (!(USAGE_KINDS as readonly string[]).includes(a.kind)) return transition("kind must be completion, video, vm_hosting or pool_commitment");
   if (a.holdMode !== null && !(HOLD_MODES as readonly string[]).includes(a.holdMode)) return transition("hold_mode must be worst_case or expected");
   if (a.outputCapSource !== null && !(OUTPUT_CAP_SOURCES as readonly string[]).includes(a.outputCapSource)) return transition("output_cap_source must be client or gray");
   if (!isLabel(a.tenant)) return transition("tenant must be a label (1-256 bytes, no control characters)");

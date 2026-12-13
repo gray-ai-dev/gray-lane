@@ -565,6 +565,29 @@ export function isSessionDeclined(store: SessionStore, workspaceId: string, key:
   return marked !== undefined && marked.endpointId === record.endpointId && marked.establishedAt === record.establishedAt;
 }
 
+const PAUSED_CARRIES_MAX = 4096;
+const pausedCarries = new WeakMap<SessionStore, LRUCache<string, number>>();
+
+/**
+ * A relay declined a probe that a warm session's request carried (plan-order.ts `orderPlan`): until `untilMs` no other
+ * warm session of this isolate carries the probe of `rankKey`. The decline moves neither the circuit nor the probe's
+ * due time, so without this every later turn of every warm session would try the declining relay first.
+ */
+export function pauseWarmCarry(store: SessionStore, rankKey: string, untilMs: number): void {
+  let table = pausedCarries.get(store);
+  if (table === undefined) {
+    table = new LRUCache({ max: PAUSED_CARRIES_MAX });
+    pausedCarries.set(store, table);
+  }
+  table.set(rankKey, untilMs);
+}
+
+/** Whether a decline still keeps warm sessions from carrying the probe of `rankKey` at `nowMs` (`pauseWarmCarry`). */
+export function warmCarryPaused(store: SessionStore, rankKey: string, nowMs: number): boolean {
+  const until = pausedCarries.get(store)?.get(rankKey);
+  return until !== undefined && nowMs < until;
+}
+
 /** Clears any declined marker for `(workspaceId, key)` once a route actually serves the conversation. */
 export function clearSessionDeclined(store: SessionStore, workspaceId: string, key: string): void {
   declinedSessions.get(store)?.delete(declinedSessionKey(workspaceId, key));

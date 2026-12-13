@@ -1,6 +1,6 @@
 /**
- * A route whose relay declines every request for its model (d053e2dd, 2026-12-12, from the owner's 「本意是中转站可以排除一些
- * 不想要的流量，而不是这种直接不服务一个模型」). A relay's bare pre-dial `relay_declined` is its capacity: it may turn away
+ * A route whose relay declines every request for its model (ruled 2026-12-12: a relay may turn away traffic it does
+ * not want, which is not the same as not serving a model at all). A relay's bare pre-dial `relay_declined` is its capacity: it may turn away
  * traffic it does not want, and that never rests, cools or excludes its route (the owner's 12-08 rule). A relay that
  * declines EVERY request for a model, for hours, is not serving the model at all. The listing then stops offering it:
  * `/v1/models`, the Playground and the public catalog drop the route, and a model left with no listed route shows as
@@ -10,7 +10,7 @@
  * The one owner of the rule. Pure: the jobs rebuild reads each route's decline run from `request_logs` and asks here.
  */
 
-/** Where the rule's numbers come from (@gray/config `DECLINING_*`), with the defaults d053e2dd ruled on 2026-12-12. */
+/** Where the rule's numbers come from (@gray/config `DECLINING_*`), with the defaults ruled on 2026-12-12. */
 export interface DecliningRule {
   /** Bare declines the run must reach (`DECLINING_MIN_DECLINES`, default 5). */
   readonly minDeclines: number;
@@ -72,8 +72,8 @@ export function declineRunsByKey(runs: readonly DeclineRun[]): ReadonlyMap<strin
  *
  * A decline counts in its 503 `relay_declined` form, and when egress held every account of the route for the model
  * (#2084, `end.decline_held`). Its 429 `stack_account_cooling` form (`decline_status` 429 on the attempt) is accounts
- * cooling: a capacity state that clears by itself, answered by failover and 503 with Retry-After, never by unlisting
- * (d053e2dd, 12:35:20Z). It is no decline here, and like a pacing decline (`relay_pacing_declined`) it ends a run: the
+ * cooling: a capacity state that clears by itself, answered by failover and 503 with Retry-After, never by unlisting.
+ * It is no decline here, and like a pacing decline (`relay_pacing_declined`) it ends a run: the
  * relay has accounts for the model. An attempt of a gateway before `decline_status` has none and counts as a decline.
  */
 export const DECLINE_RUNS_SQL =
@@ -101,7 +101,7 @@ const DECLINE_RUNS_SAVEPOINT = "decline_runs";
  * transaction's own restored after it. `db` must be a transaction: the timeout is `SET LOCAL`. The read runs under its
  * own savepoint: a read that fails (past its timeout, or any other error) is rolled back to it, which restores the
  * timeout too, and the error is thrown with the caller's transaction still usable. The jobs rebuild reads in the
- * snapshot's own transaction, and a slow read must never stop a snapshot (fb4d578b, 12:35Z).
+ * snapshot's own transaction, and a slow read must never stop a snapshot.
  */
 export async function readDeclineRuns(
   db: { query(sql: string, params?: readonly unknown[]): Promise<readonly object[]> },

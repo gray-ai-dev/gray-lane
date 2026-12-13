@@ -1,10 +1,10 @@
 /** The count's pure helpers (`CountTokensRun`, count-tokens.ts): the counted request, the count URL, bounded reads of an
  * answer and the small mappings the attempts share. */
 import { countOnce, type CountResult } from "@gray/account";
-import { ERROR_BODY_LIMIT } from "@gray/errors";
+import { ApiError, ERROR_BODY_LIMIT, noCountStatus } from "@gray/errors";
 import { type Json, type JsonObject, get, parseStrictBytes } from "@gray/json";
 import type { LaneStackVendor, OfficialVendor } from "@gray/lane";
-import type { PeerEndDto, PeerHeadDto } from "@gray/lane-wire";
+import { EGRESS_CHECK_FAILED_CODE, PEER_GATE_REFUSED, PEER_PLAN_CODES, type PeerEndDto, type PeerHeadDto } from "@gray/lane-wire";
 import { countReply, countUpstreamPath, type Protocol } from "@gray/protocol";
 import type { KeyRateCount } from "../key-rate.ts";
 import type { LaneFailureCode } from "../lane/dispatch-reasons.ts";
@@ -155,6 +155,27 @@ export function peerEndedOutcome(end: PeerEndDto, head: PeerHeadDto, body: Uint8
   }
   return { kind: "relay_failed", code: end.code ?? "peer_invalid" };
 }
+
+/** The most a count waits before it asks a route again. */
+export const COUNT_REPEAT_WAIT_MS = 200;
+
+/**
+ * Whether a route's failed count may be asked of it again. A count generates nothing and bills nothing, so a second copy
+ * costs no one, whatever became of the first. Again: the vendor's or the container's 5xx (`status`), and a hop or a call
+ * that broke without an answer (a pooled connection that had died while idle, 2026-12-13). Not again: an answer that
+ * would come back the same (a 4xx, a rate limit, no count path), a relay's decline, and what the stack VM or Gray's own
+ * check refuses of the request itself.
+ */
+export function countAgain(failed: { readonly status: number | null; readonly code?: string }): boolean {
+  if (failed.status !== null) return failed.status >= 500 && !noCountStatus(failed.status);
+  return failed.code === undefined || !COUNT_FINAL_CODES.has(failed.code);
+}
+
+/** A hop's codes that a second call would meet again (`countAgain`). */
+const COUNT_FINAL_CODES: ReadonlySet<string> = new Set([...PEER_PLAN_CODES, PEER_GATE_REFUSED, EGRESS_CHECK_FAILED_CODE, "relay_declined", "peer_malformed", "peer_invalid"]);
+
+/** No route that counts answered: 503, which the client's SDK asks again after a second, never the route's own words. */
+export const countUnavailable = (): ApiError => new ApiError(503, "count_tokens_unavailable").withRetryAfter(1n);
 
 export function laneVendor(vendor: OfficialVendor): LaneStackVendor {
   return vendor === "chatgpt" ? "chatgpt_codex" : vendor;

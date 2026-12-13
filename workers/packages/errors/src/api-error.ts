@@ -17,6 +17,7 @@
 import { toJsonString, type SerdeObject, type SerdeValue } from "@gray/json";
 import { catalog, helpSentence, type Help } from "./catalog.ts";
 import { errorCategory } from "./category.ts";
+import { retryable } from "./status-table.ts";
 
 /** The error format of the API a path belongs to. */
 export type Shape = "gateway" | "anthropic" | "google";
@@ -278,25 +279,9 @@ export class ApiError {
     return text;
   }
 
-  /**
-   * Whether repeating the same request can succeed: rate limits and gateway or provider failures
-   * yes, a spend limit, a duplicate and everything the caller must change no, and no whenever the
-   * gateway said so (`noRetry`). A stored routing default the gateway cannot read is a 503, since the
-   * request is not at fault, but only an admin saving the default again lifts it: a retry cannot pass
-   * (product lead, 2026-10-23, release 4 decision 12).
-   */
+  /** Whether repeating the same request can succeed: `retryable` (status-table.ts), and no whenever the gateway said so (`noRetry`). */
   shouldRetry(): boolean {
-    if (this.retry !== undefined) return this.retry;
-    switch (this.code) {
-      case "key_spend_limit":
-      case "request_already_admitted":
-      case "account_frozen":
-      case "gateway_memory_insufficient":
-      case "routing_default_invalid":
-        return false;
-      default:
-        return this.status === 408 || this.status === 429 || (this.status >= 500 && this.status <= 599);
-    }
+    return this.retry ?? retryable(this.status, this.code);
   }
 
   /** The body in the shape of the API the client called. */

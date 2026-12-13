@@ -217,6 +217,20 @@ export function deliveredFree(error: FinishError, usageMissing: UsageMissingRule
 }
 
 /**
+ * The note that a charged answer's usage `raw` held cache writes its TTL split left out (@gray/protocol
+ * `unsplitCacheWrites`, billed and paid as 5-minute writes): one Workers Logs line per charged request, no alert, so
+ * how often a vendor answers so can be counted. The evidence keeps the vendor's counters as sent, the durable record
+ * of each such request. Null for every other usage.
+ */
+export function cacheWriteUnsplitNote(protocol: Protocol, raw: Json | null, requestId: string, endpoint: string | null, model: string): { readonly [key: string]: Json } | null {
+  if (raw === null) return null;
+  const billed = billedTokens(protocol, raw);
+  const unsplit = billed.kind === "billed" ? (billed.tokens.cache_write_unsplit ?? 0n) : 0n;
+  if (unsplit === 0n) return null;
+  return { level: "info", event: "usage_cache_write_unsplit", request_id: requestId, endpoint, model, cache_write_unsplit: unsplit.toString() };
+}
+
+/**
  * The alert that an answer's image was not counted apart by its usage `raw` (`image_unsplit_alert`, a live
  * warning on the server): naming the request, the endpoint, the model, the visible output count as reported
  * and `policy`, as a Workers Logs line the alerts router tells the team (workers/alerts `image_usage_unsplit`,

@@ -1,6 +1,7 @@
 /**
  * A relay's recent pre-dial declines lower its route's draw weight a little (docs/utility-routing.md "Draw and order",
- * the owner's rule of 2026-12-08: 「主动拒绝不需要冷却，最多是路由时候微微降权，不可能完全不给啊」). A decline is the relay's
+ * the rule of 2026-12-08: a decline needs no cooldown; at most it lowers the route's weight a little, and never stops
+ * the route from getting traffic). A decline is the relay's
  * choice not to take a request before any vendor call (`relay_declined`, `relay_pacing_declined`): it never counts as a
  * failure, never touches availability, the breaker or a rest, and never excludes the route. Here it only scales the
  * route's weight in the draw (`UtilityInput.drawFactors`): never below `DECLINE_WEIGHT_FLOOR`, and back to 1 once

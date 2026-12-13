@@ -335,6 +335,13 @@ export interface RoutingState {
  */
   poolFallback: RoutingPoolFallback | null;
 /**
+ * The fallback price cap of the pool that let the model being served go public (`poolFallback`'s pool), as a multiple
+ * of the model's reference price: ranking (`rankedParams`) caps the request's `max_price_multiple` at it, and a model it
+ * leaves no public route for is refused by the pool (`poolFallbackCapRefused`). Null for every other request; each model
+ * sets it again.
+ */
+  poolFallbackCap: { readonly poolId: string; readonly multiple: number } | null;
+/**
  * The private pool that covered the model being served and refused it 503 `private_pool_unavailable` (serve-model.ts
  * `poolRefused`, admission.ts), and why: the record's `pool_refusal`. Null for every other request; each model clears it.
  */
@@ -507,6 +514,14 @@ export interface AdmissionState {
   coldRepeated: boolean;
 /** The cold pass whose repeat is about to acquire (`otherOperator` takes it at that route's shard, once). */
   coldRepeatAt: ColdPass | null;
+/**
+ * The early probe after a relay's decline (early-probe.ts): the route the refit asked to take its key's probe before the
+ * cooldown ends, until its permit is asked for; and whether the request has asked for its one.
+ */
+  earlyProbeRoute: string | null;
+  earlyProbeSpent: boolean;
+  /** The route whose early probe the root granted (its endpoint id): its failure is answered as the declines would be. */
+  earlyProbeTried: string | null;
 }
 
 /** The hold and its settlement: what was held, charged or released, and why. */
@@ -748,7 +763,7 @@ export interface StackPeerState {
 /**
  * The stack VMs that turned this request away at their capacity: their egress budget ended a dialed answer before any of
  * it was released, or peerlink refused the hop's stream at its cap (`PEER_CAPACITY_CODES`) (`peerFailed`). No other
- * route of this request goes to such a VM (d053e2dd, 2026-12-10). `failovers` counts dialed egress cuts: one failover
+ * route of this request goes to such a VM (2026-12-10). `failovers` counts dialed egress cuts: one failover
  * to another VM is all a dialed cut gets, and once it is spent a hop capacity refusal ends the request too; hop
  * refusals alone are bounded by the plan's attempts. Null until the first.
  */
@@ -902,6 +917,7 @@ export function newRoutingState(): RoutingState {
     preferenceLevels: [],
     routingFacts: null,
     poolFallback: null,
+    poolFallbackCap: null,
     poolRefusal: null,
     heldProbe: new HeldProbe(),
     affinityKey: null,
@@ -964,6 +980,9 @@ export function newAdmissionState(): AdmissionState {
     deferred: new Map<string, { readonly upstreamMayStillWork: boolean; readonly facts: ReleaseFacts }>(),
     coldRepeated: false,
     coldRepeatAt: null,
+    earlyProbeRoute: null,
+    earlyProbeSpent: false,
+    earlyProbeTried: null,
   };
 }
 

@@ -111,11 +111,30 @@ export function freeDisconnectThrottled(retryAfter: bigint, nowSeconds: bigint):
  * a lifetime limit has no end and sends neither. `limit` is the key's amount and period as its record
  * states them; `room` what the key has left of it and what the request needs held, when known.
  * `nowMs` is the clock the `retry-after` is counted from.
+ *
+ * `room.held` (the key soft cap only, @gray/account key-cap.ts): nothing of the limit is left because this much of it
+ * is held by the key's requests that have not finished; it comes back as they finish, at a time nobody knows, so there is no
+ * `retry-after`, and the answer says what the client can do.
  */
-export function keySpendLimit(resetMs: bigint | undefined, limit: { readonly amount: bigint; readonly period: string | undefined } | undefined, room: { readonly left: bigint; readonly needed: bigint } | undefined, nowMs: bigint): ApiError {
+export function keySpendLimit(
+  resetMs: bigint | undefined,
+  limit: { readonly amount: bigint; readonly period: string | undefined } | undefined,
+  room: { readonly left: bigint; readonly needed: bigint; readonly held?: bigint | undefined } | undefined,
+  nowMs: bigint,
+): ApiError {
   const stated = limit === undefined ? "" : limit.period !== undefined && limit.period !== "never" ? ` of ${usd(limit.amount)} per ${limit.period}` : ` of ${usd(limit.amount)}`;
   const lifetime = resetMs !== undefined ? "" : "lifetime ";
   let error = new ApiError(429, "key_spend_limit").withMeta("limit_source", "key_spend_limit");
+  if (room !== undefined && room.left <= 0n && room.held !== undefined && room.held > 0n) {
+    const held = usd(room.held);
+    error = error
+      .withMeta("held_by_running_usd", Number(room.held) / 1_000_000)
+      .withMessage(`Nothing is left of this API key's ${lifetime}spend limit${stated}: ${held} of it is held by the key's requests that have not finished. Retry when they finish, or raise or remove the limit.`)
+      .withMeta("remedy_hint", "Retry when this key's running requests finish, or raise or remove the key's spend limit.");
+    if (resetMs === undefined) return error;
+    const resetsAt = rfc3339(resetMs / 1000n);
+    return error.withMeta("resets_at", resetsAt ?? null).withHeader("x-gray-key-limit-reset", (resetMs / 1000n).toString());
+  }
   let head: string;
   if (room !== undefined && room.left > 0n) {
     error = error.withMeta("remaining_usd", Number(room.left) / 1_000_000).withMeta("required_usd", Number(room.needed) / 1_000_000);

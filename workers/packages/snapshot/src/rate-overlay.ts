@@ -13,11 +13,16 @@ import { isGeneration, isProtocol, type Protocol } from "@gray/protocol";
 import {
   MAX_PRIVATE_POOL_FEE_BPS,
   MAX_PRIVATE_POOL_RATE_MICROUSD_PER_MILLION,
+  POOL_FALLBACK_PRICE_CAP_BPS,
   POOL_MEMBERSHIP_STATUSES,
   POOL_PRICING_MODES,
   PRIVATE_POOLS_SNAPSHOT_MAX_BYTES,
   PRIVATE_POOL_STATUSES,
   RATE_OVERLAY_PROTOCOLS,
+  fallbackCapBpsOf,
+  fallbackCapMultipleOf,
+  isPoolFallbackPriceCapBps,
+  LANE_ENTRY_ENFORCES_FALLBACK_CAP,
   type PoolMembershipStatus,
   type PoolPricingMode,
   type PrivatePoolStatus,
@@ -33,15 +38,22 @@ import {
   type PoolRoutingDecision,
   type PoolRoutingFacts,
 } from "./pool-routing-decision.ts";
+import { MAX_LONG_CONTEXT_THRESHOLD, MIN_LONG_CONTEXT_THRESHOLD } from "./long-context-bounds.ts";
+import { computePrivateCustomerRate } from "./private-customer-rate.ts";
 
 export {
   MAX_PRIVATE_POOL_FEE_BPS,
   MAX_PRIVATE_POOL_RATE_MICROUSD_PER_MILLION,
+  POOL_FALLBACK_PRICE_CAP_BPS,
   POOL_MEMBERSHIP_STATUSES,
   POOL_PRICING_MODES,
   PRIVATE_POOLS_SNAPSHOT_MAX_BYTES,
   PRIVATE_POOL_STATUSES,
   RATE_OVERLAY_PROTOCOLS,
+  fallbackCapBpsOf,
+  fallbackCapMultipleOf,
+  isPoolFallbackPriceCapBps,
+  LANE_ENTRY_ENFORCES_FALLBACK_CAP,
   type PoolMembershipStatus,
   type PoolPricingMode,
   type PrivatePoolStatus,
@@ -58,6 +70,9 @@ export {
   type PoolRoutingDecision,
   type PoolRoutingFacts,
 };
+
+/** The pool price formula; written in `private-customer-rate.ts` (zero dependencies), re-exported here. */
+export { computePrivateCustomerRate };
 
 const MAX_PRIVATE_POOL_RATE_BIGINT = BigInt(MAX_PRIVATE_POOL_RATE_MICROUSD_PER_MILLION);
 
@@ -74,6 +89,20 @@ export function isRateOverlayProtocol(value: unknown): value is Protocol {
   return isProtocol(value) && isGeneration(value);
 }
 
+/**
+ * A route overlay's long-context tier, supplier rates: once billed input tokens exceed `thresholdInputTokens` the whole
+ * request is billed at these rates (the public offer's `long_context`, `OfferLongContextTerms`). A blank cache rate falls
+ * back as the short rates do, over the tier's own rates.
+ */
+export interface PrivateRouteLongContext {
+  readonly thresholdInputTokens: number;
+  readonly inputMicrousdPerMillion: number;
+  readonly outputMicrousdPerMillion: number;
+  readonly cacheReadMicrousdPerMillion: number | null;
+  readonly cacheWriteMicrousdPerMillion: number | null;
+  readonly cacheWrite1hMicrousdPerMillion: number | null;
+}
+
 /** One negotiated supplier route entry inside a private rate overlay pool. */
 export interface PrivateRouteOverlay {
   readonly endpointId: string;
@@ -84,6 +113,8 @@ export interface PrivateRouteOverlay {
   readonly cacheReadMicrousdPerMillion: number | null;
   readonly cacheWriteMicrousdPerMillion: number | null;
   readonly cacheWrite1hMicrousdPerMillion: number | null;
+  /** The long-context tier; absent when the overlay has none (a long request then bills the short rates). */
+  readonly longContext?: PrivateRouteLongContext;
 }
 
 /** Workspace enrollment in a private rate overlay pool with deterministic priority (lower value wins). */
@@ -138,6 +169,12 @@ export interface PrivatePoolOverlay {
    */
   readonly fallbackConfidentialOnly?: true;
   /**
+   * Set only beside `fallbackToPublic` (`dark_pool_rfqs.fallback_max_price_bps`, the lowest of the pool's RFQs): the
+   * fallback's public routes are capped at this many basis points of the model's reference price. Absent on a pool
+   * written before it: the resolver then caps at `POOL_FALLBACK_PRICE_CAP_BPS.default`, as the column's default does.
+   */
+  readonly fallbackMaxPriceBps?: number;
+  /**
    * Set only on the paused stubs the size budget publishes (`privatePoolStubs`): their coverage is unknown, so a
    * member is refused for every model no other pool covers.
    */
@@ -179,6 +216,7 @@ export type RateOverlayValidationErrorCode =
   | "invalid_rate"
   | "rate_exceeds_max"
   | "cache_read_exceeds_input"
+  | "invalid_long_context"
   | "invalid_member_workspaces"
   | "duplicate_member_workspace"
   | "invalid_workspace_id"
@@ -186,6 +224,7 @@ export type RateOverlayValidationErrorCode =
   | "invalid_coverage"
   | "duplicate_coverage"
   | "invalid_fallback_to_public"
+  | "invalid_fallback_max_price_bps"
   | "invalid_fallback_confidential_only"
   | "invalid_stub"
   | "invalid_lane_unpriceable";
@@ -230,6 +269,8 @@ export type PrivatePoolEntryResolution =
       readonly status: PrivatePoolStatus;
       readonly routeOverlays: readonly PrivateRouteOverlay[];
       readonly publicFallback?: PrivatePoolFallbackRoutes;
+      /** Set beside `publicFallback`: the fallback's price cap, in basis points of the reference price. */
+      readonly fallbackMaxPriceBps?: number;
     }
   | {
       readonly kind: "uniform_tariff";
@@ -240,6 +281,8 @@ export type PrivatePoolEntryResolution =
       readonly tariff: UniformTariffPrice | null;
       readonly routeOverlays: readonly PrivateRouteOverlay[];
       readonly publicFallback?: PrivatePoolFallbackRoutes;
+      /** Set beside `publicFallback`: the fallback's price cap, in basis points of the reference price. */
+      readonly fallbackMaxPriceBps?: number;
     }
   | {
       /** The pool covers the pair but cannot serve it, and allows public fallback: plain public routing and price. */
@@ -248,6 +291,8 @@ export type PrivatePoolEntryResolution =
       readonly reason: PrivatePoolFallbackReason;
       /** The public routes the fallback may use. */
       readonly routes: PrivatePoolFallbackRoutes;
+      /** The fallback's price cap, in basis points of the reference price. */
+      readonly maxPriceBps: number;
     };
 
 /**
@@ -259,8 +304,8 @@ export type PrivatePoolEntryResolution =
  */
 export type PrivatePoolFallbackReason = "pool_paused" | "pool_lane_unpriceable";
 
-/** Customer rate input accepted by `privateOverlayPriceVersionInput` / `privateOverlayPriceVersion`. */
-export interface PrivateOverlayCustomerRates {
+/** Customer token rates of one tier, as `PrivateOverlayCustomerRates` takes them. */
+export interface PrivateOverlayCustomerTierRates {
   readonly inputMicrousdPerMillion: bigint | number;
   readonly outputMicrousdPerMillion: bigint | number;
   readonly cacheReadMicrousdPerMillion?: bigint | number | null;
@@ -268,13 +313,34 @@ export interface PrivateOverlayCustomerRates {
   readonly cacheWrite1hMicrousdPerMillion?: bigint | number | null;
 }
 
-/** Effective customer rates with every fallback applied (cache read/write -> input, 1h write -> write). */
-export interface PrivateOverlayEffectiveCustomerRates {
+/** Customer rate input accepted by `privateOverlayPriceVersionInput` / `privateOverlayPriceVersion`. */
+export interface PrivateOverlayCustomerRates extends PrivateOverlayCustomerTierRates {
+  /** The long-context tier's customer rates, when the overlay has one; absent leaves the payload as before it. */
+  readonly longContext?: PrivateOverlayCustomerTierRates & { readonly thresholdInputTokens: number };
+}
+
+/** Effective customer rates of one tier with every fallback applied (cache read/write -> input, 1h write -> write). */
+export interface PrivateOverlayEffectiveCustomerTierRates {
   readonly inputMicrousdPerMillion: bigint;
   readonly outputMicrousdPerMillion: bigint;
   readonly cacheReadMicrousdPerMillion: bigint;
   readonly cacheWriteMicrousdPerMillion: bigint;
   readonly cacheWrite1hMicrousdPerMillion: bigint;
+}
+
+/** Effective customer rates with every fallback applied, and the long-context tier's when the overlay has one. */
+export interface PrivateOverlayEffectiveCustomerRates extends PrivateOverlayEffectiveCustomerTierRates {
+  readonly longContext?: PrivateOverlayEffectiveCustomerTierRates & { readonly thresholdInputTokens: number };
+}
+
+/** The long-context part of a private overlay `price_version` payload: effective customer rates and the threshold. */
+export interface PrivateOverlayLongContextPayload {
+  readonly threshold_input_tokens: bigint;
+  readonly input_microusd_per_million: bigint;
+  readonly output_microusd_per_million: bigint;
+  readonly cache_read_microusd_per_million: bigint;
+  readonly cache_write_microusd_per_million: bigint;
+  readonly cache_write_1h_microusd_per_million: bigint;
 }
 
 /**
@@ -295,6 +361,8 @@ export interface PrivateOverlayPriceVersionPayload {
   readonly cache_read_microusd_per_million: bigint;
   readonly cache_write_microusd_per_million: bigint;
   readonly cache_write_1h_microusd_per_million: bigint;
+  /** Present only for an overlay with a long-context tier, so every digest of one without it is unchanged. */
+  readonly long_context?: PrivateOverlayLongContextPayload;
 }
 
 function isNonNegativeSafeInteger(value: unknown): value is number {
@@ -334,18 +402,6 @@ function toRateBigInt(value: bigint | number, field: string, maxRate: bigint = M
   return BigInt(value);
 }
 
-/**
- * Pure agency pass-through rate: `ceil(supplierRate * (10_000 + feeBps) / 10_000)`.
- * Guaranteed `>= supplierRate` for every valid `feeBps` in `0..10_000`, preserving `payable <= charge`.
- */
-export function computePrivateCustomerRate(supplierRateMicrousdPerMillion: bigint | number, feeBps: number): bigint {
-  const rate = toRateBigInt(supplierRateMicrousdPerMillion, "supplierRateMicrousdPerMillion", MAX_PRIVATE_POOL_RATE_BIGINT);
-  if (!isValidFeeBps(feeBps)) {
-    throw new RangeError(`feeBps must be an integer in 0..${MAX_PRIVATE_POOL_FEE_BPS}, got ${String(feeBps)}`);
-  }
-  const numerator = rate * BigInt(10_000 + feeBps);
-  return (numerator + 9_999n) / 10_000n;
-}
 
 /**
  * Maximum valid effective customer rate in micro-USD per million tokens:
@@ -356,32 +412,43 @@ export const MAX_PRIVATE_POOL_CUSTOMER_RATE_BIGINT = computePrivateCustomerRate(
   MAX_PRIVATE_POOL_FEE_BPS,
 );
 
-/** Computes effective customer token rates for a `PrivateRouteOverlay` at `feeBps` with cache fallbacks applied. */
-export function privateOverlayCustomerRates(
-  route: Pick<
-    PrivateRouteOverlay,
-    | "inputMicrousdPerMillion"
-    | "outputMicrousdPerMillion"
-    | "cacheReadMicrousdPerMillion"
-    | "cacheWriteMicrousdPerMillion"
-    | "cacheWrite1hMicrousdPerMillion"
-  >,
-  feeBps: number,
-): PrivateOverlayEffectiveCustomerRates {
-  const input = computePrivateCustomerRate(route.inputMicrousdPerMillion, feeBps);
-  const output = computePrivateCustomerRate(route.outputMicrousdPerMillion, feeBps);
+type TierRates = Pick<
+  PrivateRouteOverlay,
+  "inputMicrousdPerMillion" | "outputMicrousdPerMillion" | "cacheReadMicrousdPerMillion" | "cacheWriteMicrousdPerMillion" | "cacheWrite1hMicrousdPerMillion"
+>;
+
+function tierCustomerRates(tier: TierRates, feeBps: number): PrivateOverlayEffectiveCustomerTierRates {
+  const input = computePrivateCustomerRate(tier.inputMicrousdPerMillion, feeBps);
+  const output = computePrivateCustomerRate(tier.outputMicrousdPerMillion, feeBps);
   const cacheRead =
-    route.cacheReadMicrousdPerMillion === null ? input : computePrivateCustomerRate(route.cacheReadMicrousdPerMillion, feeBps);
+    tier.cacheReadMicrousdPerMillion === null ? input : computePrivateCustomerRate(tier.cacheReadMicrousdPerMillion, feeBps);
   const cacheWrite =
-    route.cacheWriteMicrousdPerMillion === null ? input : computePrivateCustomerRate(route.cacheWriteMicrousdPerMillion, feeBps);
+    tier.cacheWriteMicrousdPerMillion === null ? input : computePrivateCustomerRate(tier.cacheWriteMicrousdPerMillion, feeBps);
   const cacheWrite1h =
-    route.cacheWrite1hMicrousdPerMillion === null ? cacheWrite : computePrivateCustomerRate(route.cacheWrite1hMicrousdPerMillion, feeBps);
-  return Object.freeze({
+    tier.cacheWrite1hMicrousdPerMillion === null ? cacheWrite : computePrivateCustomerRate(tier.cacheWrite1hMicrousdPerMillion, feeBps);
+  return {
     inputMicrousdPerMillion: input,
     outputMicrousdPerMillion: output,
     cacheReadMicrousdPerMillion: cacheRead,
     cacheWriteMicrousdPerMillion: cacheWrite,
     cacheWrite1hMicrousdPerMillion: cacheWrite1h,
+  };
+}
+
+/**
+ * Computes effective customer token rates for a `PrivateRouteOverlay` at `feeBps` with cache fallbacks applied, the
+ * long-context tier's included (each rate through `computePrivateCustomerRate`) when the overlay has one.
+ */
+export function privateOverlayCustomerRates(
+  route: TierRates & { readonly longContext?: PrivateRouteLongContext },
+  feeBps: number,
+): PrivateOverlayEffectiveCustomerRates {
+  const short = tierCustomerRates(route, feeBps);
+  const lc = route.longContext;
+  if (lc === undefined || lc === null) return Object.freeze(short);
+  return Object.freeze({
+    ...short,
+    longContext: Object.freeze({ thresholdInputTokens: lc.thresholdInputTokens, ...tierCustomerRates(lc, feeBps) }),
   });
 }
 
@@ -410,37 +477,73 @@ function validateRateBounds(
   }
 }
 
+function validateTierRates(tier: TierRates, fieldPrefix: string, errors: RateOverlayValidationError[]): void {
+  validateRateBounds(tier.inputMicrousdPerMillion, false, `${fieldPrefix}.inputMicrousdPerMillion`, errors);
+  validateRateBounds(tier.outputMicrousdPerMillion, false, `${fieldPrefix}.outputMicrousdPerMillion`, errors);
+  validateRateBounds(tier.cacheReadMicrousdPerMillion, true, `${fieldPrefix}.cacheReadMicrousdPerMillion`, errors);
+  validateRateBounds(tier.cacheWriteMicrousdPerMillion, true, `${fieldPrefix}.cacheWriteMicrousdPerMillion`, errors);
+  validateRateBounds(tier.cacheWrite1hMicrousdPerMillion, true, `${fieldPrefix}.cacheWrite1hMicrousdPerMillion`, errors);
+
+  // Hold-sizing soundness (matches offers.ts / snapshot/src/offers.ts): cache reads may not exceed input rate.
+  const validInput = isValidSupplierRate(tier.inputMicrousdPerMillion) ? tier.inputMicrousdPerMillion : null;
+  if (
+    validInput !== null &&
+    tier.cacheReadMicrousdPerMillion !== null &&
+    isValidSupplierRate(tier.cacheReadMicrousdPerMillion) &&
+    tier.cacheReadMicrousdPerMillion > validInput
+  ) {
+    errors.push({
+      field: `${fieldPrefix}.cacheReadMicrousdPerMillion`,
+      code: "cache_read_exceeds_input",
+      message: `${fieldPrefix}.cacheReadMicrousdPerMillion (${tier.cacheReadMicrousdPerMillion}) cannot exceed inputMicrousdPerMillion (${validInput})`,
+    });
+  }
+}
+
 /**
  * Validates one `PrivateRouteOverlay` against rate integer bounds, `MAX_PRIVATE_POOL_RATE_MICROUSD_PER_MILLION`,
- * and `cacheRead <= input` hold-sizing soundness.
+ * and `cacheRead <= input` hold-sizing soundness; a long-context tier, when present, by the same rules over its own
+ * rates and a threshold within the offer bounds (`MIN_LONG_CONTEXT_THRESHOLD`..`MAX_LONG_CONTEXT_THRESHOLD`, offers.ts
+ * `longContextValid`). `null` reads as absent.
  */
 export function validatePrivateRouteOverlayRates(
   route: PrivateRouteOverlay,
   fieldPrefix = "routeOverlay",
 ): readonly RateOverlayValidationError[] {
   const errors: RateOverlayValidationError[] = [];
-  validateRateBounds(route.inputMicrousdPerMillion, false, `${fieldPrefix}.inputMicrousdPerMillion`, errors);
-  validateRateBounds(route.outputMicrousdPerMillion, false, `${fieldPrefix}.outputMicrousdPerMillion`, errors);
-  validateRateBounds(route.cacheReadMicrousdPerMillion, true, `${fieldPrefix}.cacheReadMicrousdPerMillion`, errors);
-  validateRateBounds(route.cacheWriteMicrousdPerMillion, true, `${fieldPrefix}.cacheWriteMicrousdPerMillion`, errors);
-  validateRateBounds(route.cacheWrite1hMicrousdPerMillion, true, `${fieldPrefix}.cacheWrite1hMicrousdPerMillion`, errors);
-
-  // Hold-sizing soundness (matches offers.ts / snapshot/src/offers.ts): cache reads may not exceed input rate.
-  const validInput = isValidSupplierRate(route.inputMicrousdPerMillion) ? route.inputMicrousdPerMillion : null;
-  if (
-    validInput !== null &&
-    route.cacheReadMicrousdPerMillion !== null &&
-    isValidSupplierRate(route.cacheReadMicrousdPerMillion) &&
-    route.cacheReadMicrousdPerMillion > validInput
-  ) {
-    errors.push({
-      field: `${fieldPrefix}.cacheReadMicrousdPerMillion`,
-      code: "cache_read_exceeds_input",
-      message: `${fieldPrefix}.cacheReadMicrousdPerMillion (${route.cacheReadMicrousdPerMillion}) cannot exceed inputMicrousdPerMillion (${validInput})`,
-    });
+  validateTierRates(route, fieldPrefix, errors);
+  const lc: unknown = route.longContext;
+  if (lc !== undefined && lc !== null) {
+    const lcPrefix = `${fieldPrefix}.longContext`;
+    if (typeof lc !== "object" || Array.isArray(lc)) {
+      errors.push({ field: lcPrefix, code: "invalid_long_context", message: `${lcPrefix} must be an object or absent` });
+    } else {
+      const tier = lc as PrivateRouteLongContext;
+      const t = tier.thresholdInputTokens;
+      if (typeof t !== "number" || !Number.isSafeInteger(t) || t < MIN_LONG_CONTEXT_THRESHOLD || t > MAX_LONG_CONTEXT_THRESHOLD) {
+        errors.push({
+          field: `${lcPrefix}.thresholdInputTokens`,
+          code: "invalid_long_context",
+          message: `${lcPrefix}.thresholdInputTokens must be an integer in ${MIN_LONG_CONTEXT_THRESHOLD}..${MAX_LONG_CONTEXT_THRESHOLD}`,
+        });
+      }
+      validateTierRates(tier, lcPrefix, errors);
+    }
   }
-
   return Object.freeze(errors);
+}
+
+/** A valid route's long-context tier as the snapshot stores it (zeros normalized), or undefined when it has none. */
+function normalizedLongContext(lc: PrivateRouteLongContext | null | undefined): PrivateRouteLongContext | undefined {
+  if (lc === undefined || lc === null) return undefined;
+  return Object.freeze({
+    thresholdInputTokens: lc.thresholdInputTokens,
+    inputMicrousdPerMillion: normalizeZero(lc.inputMicrousdPerMillion),
+    outputMicrousdPerMillion: normalizeZero(lc.outputMicrousdPerMillion),
+    cacheReadMicrousdPerMillion: normalizeNullableZero(lc.cacheReadMicrousdPerMillion),
+    cacheWriteMicrousdPerMillion: normalizeNullableZero(lc.cacheWriteMicrousdPerMillion),
+    cacheWrite1hMicrousdPerMillion: normalizeNullableZero(lc.cacheWrite1hMicrousdPerMillion),
+  });
 }
 
 function validatePositiveTariffRate(
@@ -694,7 +797,10 @@ export function validateRateOverlayPool(pool: PrivatePoolOverlay): RateOverlayVa
       }
 
       if (route !== null && typeof route === "object") {
-        errors.push(...validatePrivateRouteOverlayRates(route, prefix));
+        const routeErrors = validatePrivateRouteOverlayRates(route, prefix);
+        errors.push(...routeErrors);
+        // Only a route without errors is published (the pool fails as a whole otherwise), so the tier is valid here.
+        const longContext = routeErrors.length === 0 ? normalizedLongContext(route.longContext) : undefined;
         normalizedRoutes.push(
           Object.freeze({
             endpointId: route.endpointId,
@@ -705,6 +811,8 @@ export function validateRateOverlayPool(pool: PrivatePoolOverlay): RateOverlayVa
             cacheReadMicrousdPerMillion: normalizeNullableZero(route.cacheReadMicrousdPerMillion),
             cacheWriteMicrousdPerMillion: normalizeNullableZero(route.cacheWriteMicrousdPerMillion),
             cacheWrite1hMicrousdPerMillion: normalizeNullableZero(route.cacheWrite1hMicrousdPerMillion),
+            // Only when set, so a route without a tier keeps its bytes.
+            ...(longContext === undefined ? {} : { longContext }),
           }),
         );
       } else {
@@ -776,6 +884,13 @@ export function validateRateOverlayPool(pool: PrivatePoolOverlay): RateOverlayVa
   if (pool.fallbackConfidentialOnly !== undefined && (pool.fallbackConfidentialOnly !== true || pool.fallbackToPublic !== true)) {
     errors.push({ field: "fallbackConfidentialOnly", code: "invalid_fallback_confidential_only", message: "fallbackConfidentialOnly is true beside fallbackToPublic, or absent" });
   }
+  if (pool.fallbackMaxPriceBps !== undefined && (!isPoolFallbackPriceCapBps(pool.fallbackMaxPriceBps) || pool.fallbackToPublic !== true)) {
+    errors.push({
+      field: "fallbackMaxPriceBps",
+      code: "invalid_fallback_max_price_bps",
+      message: `fallbackMaxPriceBps is a whole number of basis points from ${POOL_FALLBACK_PRICE_CAP_BPS.min} to ${POOL_FALLBACK_PRICE_CAP_BPS.max} beside fallbackToPublic, or absent`,
+    });
+  }
   if (pool.stub !== undefined && pool.stub !== true) {
     errors.push({ field: "stub", code: "invalid_stub", message: "stub is true or absent" });
   }
@@ -807,6 +922,7 @@ export function validateRateOverlayPool(pool: PrivatePoolOverlay): RateOverlayVa
     ...(normalizedCoverage === undefined ? {} : { coverage: Object.freeze(normalizedCoverage) }),
     ...(pool.fallbackToPublic === true ? { fallbackToPublic: true as const } : {}),
     ...(pool.fallbackConfidentialOnly === true ? { fallbackConfidentialOnly: true as const } : {}),
+    ...(pool.fallbackMaxPriceBps !== undefined ? { fallbackMaxPriceBps: pool.fallbackMaxPriceBps } : {}),
     ...(pool.stub === true ? { stub: true as const } : {}),
     ...(pool.laneUnpriceable === true ? { laneUnpriceable: true as const } : {}),
   };
@@ -1010,6 +1126,7 @@ function resolveEntryAs(
         // A lane's stub of a pool it cannot price reads apart from a buyer's pause (`laneUnpriceable`).
         reason: entry.pool.laneUnpriceable === true ? "pool_lane_unpriceable" : "pool_paused",
         routes: decision === "confidential_fallback" ? "confidential" : "any",
+        maxPriceBps: fallbackCapOf(entry.pool),
       });
     }
     return servingEntryResolution(entry, caller, fallbackTaken);
@@ -1017,11 +1134,18 @@ function resolveEntryAs(
   return held === undefined ? Object.freeze({ kind: "public" }) : failClosedEntryResolution(held.pool);
 }
 
+/** A pool's fallback price cap: its own, or the default for a pool written before the field (`fallbackMaxPriceBps`). */
+function fallbackCapOf(pool: PrivatePoolOverlay): number {
+  return pool.fallbackMaxPriceBps ?? POOL_FALLBACK_PRICE_CAP_BPS.default;
+}
+
 /** The private result of a pool `decidePoolRouting` let serve the pair. */
 function servingEntryResolution(entry: MatchedPoolEntry, caller: PoolRoutingCaller, fallbackTaken: boolean): PrivatePoolEntryResolution {
   const pool = entry.pool;
-  const fallback: { readonly publicFallback?: PrivatePoolFallbackRoutes } =
-    fallbackTaken && caller !== "overlay_only" && pool.fallbackToPublic === true ? { publicFallback: pool.fallbackConfidentialOnly === true ? "confidential" : "any" } : {};
+  const fallback: { readonly publicFallback?: PrivatePoolFallbackRoutes; readonly fallbackMaxPriceBps?: number } =
+    fallbackTaken && caller !== "overlay_only" && pool.fallbackToPublic === true
+      ? { publicFallback: pool.fallbackConfidentialOnly === true ? "confidential" : "any", fallbackMaxPriceBps: fallbackCapOf(pool) }
+      : {};
   if (pool.pricingMode === "uniform_tariff") {
     const tariff = entry.matchingTariff!;
     return Object.freeze({
@@ -1094,32 +1218,52 @@ export function privateOverlayPriceVersionInput(
     throw new RangeError(`protocol must be a text-token generation Protocol, got ${JSON.stringify(protocol)}`);
   }
 
-  const input = toRateBigInt(customerRates.inputMicrousdPerMillion, "inputMicrousdPerMillion", MAX_PRIVATE_POOL_CUSTOMER_RATE_BIGINT);
-  const output = toRateBigInt(customerRates.outputMicrousdPerMillion, "outputMicrousdPerMillion", MAX_PRIVATE_POOL_CUSTOMER_RATE_BIGINT);
-  const cacheRead =
-    customerRates.cacheReadMicrousdPerMillion === undefined || customerRates.cacheReadMicrousdPerMillion === null
-      ? input
-      : toRateBigInt(customerRates.cacheReadMicrousdPerMillion, "cacheReadMicrousdPerMillion", MAX_PRIVATE_POOL_CUSTOMER_RATE_BIGINT);
-  const cacheWrite =
-    customerRates.cacheWriteMicrousdPerMillion === undefined || customerRates.cacheWriteMicrousdPerMillion === null
-      ? input
-      : toRateBigInt(customerRates.cacheWriteMicrousdPerMillion, "cacheWriteMicrousdPerMillion", MAX_PRIVATE_POOL_CUSTOMER_RATE_BIGINT);
-  const cacheWrite1h =
-    customerRates.cacheWrite1hMicrousdPerMillion === undefined || customerRates.cacheWrite1hMicrousdPerMillion === null
-      ? cacheWrite
-      : toRateBigInt(customerRates.cacheWrite1hMicrousdPerMillion, "cacheWrite1hMicrousdPerMillion", MAX_PRIVATE_POOL_CUSTOMER_RATE_BIGINT);
+  const short = tierPayloadRates(customerRates, "");
+  const lc = customerRates.longContext;
+  let longContext: PrivateOverlayLongContextPayload | undefined;
+  if (lc !== undefined && lc !== null) {
+    const t = lc.thresholdInputTokens;
+    if (typeof t !== "number" || !Number.isSafeInteger(t) || t < MIN_LONG_CONTEXT_THRESHOLD || t > MAX_LONG_CONTEXT_THRESHOLD) {
+      throw new RangeError(`longContext.thresholdInputTokens must be an integer in ${MIN_LONG_CONTEXT_THRESHOLD}..${MAX_LONG_CONTEXT_THRESHOLD}, got ${String(t)}`);
+    }
+    longContext = Object.freeze({ threshold_input_tokens: BigInt(t), ...tierPayloadRates(lc, "longContext.") });
+  }
 
   return Object.freeze({
     schema: PRIVATE_OVERLAY_PRICE_VERSION_SCHEMA,
     pool_id: poolId,
     model,
     protocol,
+    ...short,
+    // Only when the overlay has a tier, so every digest of one without it stays byte-identical.
+    ...(longContext === undefined ? {} : { long_context: longContext }),
+  });
+}
+
+/** One tier's effective customer rates as the payload writes them (cache fallbacks resolved). */
+function tierPayloadRates(rates: PrivateOverlayCustomerTierRates, fieldPrefix: string): Omit<PrivateOverlayLongContextPayload, "threshold_input_tokens"> {
+  const max = MAX_PRIVATE_POOL_CUSTOMER_RATE_BIGINT;
+  const input = toRateBigInt(rates.inputMicrousdPerMillion, `${fieldPrefix}inputMicrousdPerMillion`, max);
+  const output = toRateBigInt(rates.outputMicrousdPerMillion, `${fieldPrefix}outputMicrousdPerMillion`, max);
+  const cacheRead =
+    rates.cacheReadMicrousdPerMillion === undefined || rates.cacheReadMicrousdPerMillion === null
+      ? input
+      : toRateBigInt(rates.cacheReadMicrousdPerMillion, `${fieldPrefix}cacheReadMicrousdPerMillion`, max);
+  const cacheWrite =
+    rates.cacheWriteMicrousdPerMillion === undefined || rates.cacheWriteMicrousdPerMillion === null
+      ? input
+      : toRateBigInt(rates.cacheWriteMicrousdPerMillion, `${fieldPrefix}cacheWriteMicrousdPerMillion`, max);
+  const cacheWrite1h =
+    rates.cacheWrite1hMicrousdPerMillion === undefined || rates.cacheWrite1hMicrousdPerMillion === null
+      ? cacheWrite
+      : toRateBigInt(rates.cacheWrite1hMicrousdPerMillion, `${fieldPrefix}cacheWrite1hMicrousdPerMillion`, max);
+  return {
     input_microusd_per_million: input,
     output_microusd_per_million: output,
     cache_read_microusd_per_million: cacheRead,
     cache_write_microusd_per_million: cacheWrite,
     cache_write_1h_microusd_per_million: cacheWrite1h,
-  });
+  };
 }
 
 /**

@@ -287,7 +287,7 @@ async function content(o: EntryVideoRequest, io: VideoJobIo, run: VideoRouteRun,
   // Deliver content for settled, free (usage_missing), and released+invalid_usage (provider standard clause 13.9 / p.254);
   // refuse when the hold lapsed/ended externally or settlement was rejected.
   if (job.billing === "external" || (job.billing === "released" && job.billingReason !== "invalid_usage")) {
-    throw new ApiError(409, "billing_finalize_failed");
+    throw new ApiError(409, "video_content_withheld");
   }
   const route = videoJobRoute(snapshot, job);
   const target = route === undefined ? undefined : videoJobUrl(route, job, true);

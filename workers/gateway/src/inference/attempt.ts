@@ -9,7 +9,7 @@ import { type AccountBlockGates, type BlockLease, type Outcome as EndpointOutcom
 import { ApiError, type AttemptFailure, type ClassifyContext, ERROR_BODY_LIMIT, type Next, type RefusedWith, type RestReading, type Outcome as RetryOutcome, agentRefusal, decideRest, signatureReference } from "@gray/errors";
 import type { RouteAttemptCode } from "@gray/lane-wire";
 import { type AnswerChecks, type CanonicalRequest, Overlay, UNCOUNTED_CHECKS, attemptOverlay } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, ROUTING_DISPATCH_SKIP_REASON_PATTERN, type RoutingDispatchSkip, type RoutingDispatchSkipStep } from "@gray/routing";
+import { type AccountFaultVerdict, DEFAULT_ROUTING_POLICY, ROUTING_DISPATCH_SKIP_REASON_PATTERN, type RoutingDispatchSkip, type RoutingDispatchSkipStep } from "@gray/routing";
 import { accountBlockIsolate } from "../account-blocks.ts";
 import { type AttemptEnd, Dispatcher, type HeldRefusal, type PassFacts, attemptCode, failureEnd, servedLater } from "../dispatcher.ts";
 import { type ReleaseFacts, notePermit, probeAnswered, releasePermit } from "../endpoints.ts";
@@ -17,7 +17,8 @@ import { laneOutcomeWord, laneUpstreamOf, laneUsage, latencyBand, receiptDraft }
 import { planOverlay, planRewrites } from "../lane/plan.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
-import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined } from "../preference.ts";
+import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined, pauseWarmCarry } from "../preference.ts";
+import { isolateAccountFaults } from "../account-faults.ts";
 import { isolateDeclines } from "../declines.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { type Route, probeLeases, rankKeyOf } from "../routes.ts";
@@ -55,9 +56,34 @@ export interface AttemptRun extends ToolCallIdsRun, LaneAttemptRun {
  * affinity), but no answer was delivered: no account-block gate hears it (the server's `answer_delivered`), and its
  * record says Gray failed it.
  */
-export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointOutcome, upstreamMayStillWork: boolean, code: string | null, facts: ReleaseFacts & { readonly defer?: boolean; readonly errorBody?: Uint8Array; readonly rejected?: boolean; readonly answered?: boolean; readonly failure?: AttemptFailure; readonly routeAttemptCode?: RouteAttemptCode; readonly routeAttemptRelayStatus?: number; readonly routeAttemptDeclineStatus?: number } = {}): void {
+export function endAttempt(
+  run: AttemptRun,
+  attempt: Attempt,
+  outcome: EndpointOutcome,
+  upstreamMayStillWork: boolean,
+  code: string | null,
+  facts: ReleaseFacts & {
+    readonly defer?: boolean;
+    readonly errorBody?: Uint8Array;
+    readonly rejected?: boolean;
+    readonly answered?: boolean;
+    readonly failure?: AttemptFailure;
+    readonly routeAttemptCode?: RouteAttemptCode;
+    readonly routeAttemptRelayStatus?: number;
+    readonly routeAttemptDeclineStatus?: number;
+    /** An account fault (`peerFailed`): the account faults in its route's window, this one included (`AccountFaultVerdict.faults`). */
+    readonly routeAttemptAccountFaults?: number;
+  } = {},
+): void {
   if (attempt.ended) return;
   attempt.ended = true;
+  // Every other end of a stack route's attempt fills its route's window of the account-fault guard (`peerFailed` says
+  // an account fault itself), so the guard reads the route's latest attempts, not its latest faults alone.
+  // Nothing is read or written while the isolate holds no route with an account fault in its window.
+  if (attempt.peer !== undefined && facts.routeAttemptAccountFaults === undefined) {
+    const faults = run.deps.accountFaults ?? isolateAccountFaults();
+    if (faults.size > 0) faults.other(rankKeyOf(attempt.route.record, run.facts.stream === true, rankRegion(run, attempt.route.record)));
+  }
   // A stack VM's report of the stream it read for a buffered hop is the attempt's own timing from here, before its end
   // is taken and either record is built (peer-end.ts).
   peerStreamTiming(attempt, run.facts.stream === true);
@@ -90,6 +116,18 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     ) {
       markSessionDeclined(run.deps.sessions ?? isolateSessions(run.deps.cfg), run.caller.key.workspaceId, run.routing.session.key, record.endpointId, run.routing.sessionEstablishedAt);
     }
+  }
+  // A warm session's request carried this route's overdue probe and the relay declined it: one ceiling passes before
+  // another warm session's does (preference.ts `pauseWarmCarry`). A `key` session and a request without one go as before.
+  if (
+    outcome.kind === "not_counted" &&
+    (outcome.reason === "relay_declined" || outcome.reason === "relay_pacing_declined") &&
+    run.routing.sessionHit &&
+    run.routing.session?.kind !== "key" &&
+    run.routing.sessionProvider !== record.endpointId &&
+    run.admitting.planProbe === record.endpointId
+  ) {
+    pauseWarmCarry(run.deps.sessions ?? isolateSessions(run.deps.cfg), rankKeyOf(record, run.facts.stream === true, rankRegion(run, record)), run.deps.clock() + run.deps.cfg.endpointProbeCeilingSeconds * 1000);
   }
   // The serving supplier answered this client and tool shape: a block its gate remembered has lifted. A
   // re-test lease its answer or refusal did not settle goes back, for the next attempt of its shape to carry.
@@ -178,6 +216,7 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
     ...(facts.routeAttemptCode === undefined ? {} : { routeAttemptCode: facts.routeAttemptCode }),
     ...(facts.routeAttemptRelayStatus === undefined ? {} : { routeAttemptRelayStatus: facts.routeAttemptRelayStatus }),
     ...(facts.routeAttemptDeclineStatus === undefined ? {} : { routeAttemptDeclineStatus: facts.routeAttemptDeclineStatus }),
+    ...(facts.routeAttemptAccountFaults === undefined ? {} : { routeAttemptAccountFaults: facts.routeAttemptAccountFaults }),
   });
   // F2 D9/D111: every pick the TEE made is reported. A lane attempt whose fetch took the body is
   // reported as what the vendor did with it; one that ended before the body was taken (connect,
@@ -188,7 +227,18 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   if (run.lane !== null && attempt.lane !== undefined && (attempt.sentToVendor === true || attempt.laneNotSentReport === true)) {
     laneAttemptEnded(run, attempt, outcome, code, attempt.sentToVendor === true);
   }
-  const { defer, errorBody: _errorBody, rejected: _rejected, answered: _answered, failure, routeAttemptCode: _routeAttemptCode, routeAttemptRelayStatus: _routeAttemptRelayStatus, routeAttemptDeclineStatus: _routeAttemptDeclineStatus, ...rest } = facts;
+  const {
+    defer,
+    errorBody: _errorBody,
+    rejected: _rejected,
+    answered: _answered,
+    failure,
+    routeAttemptCode: _routeAttemptCode,
+    routeAttemptRelayStatus: _routeAttemptRelayStatus,
+    routeAttemptDeclineStatus: _routeAttemptDeclineStatus,
+    routeAttemptAccountFaults: _routeAttemptAccountFaults,
+    ...rest
+  } = facts;
   // An answer its client got free goes back as @gray/endpoint's FREE_DELIVERY says (the server's
   // `FreeDelivery::attempt_end`; area circuit, op `delivered_free`): its route's success, saying so, never a
   // supplier failure of its circuit.
@@ -628,6 +678,7 @@ export function failAttempt(
   heldAnswer?: ApiError,
   declineAnswer?: ApiError,
   routeAttemptDeclineStatus?: number,
+  accountFault?: AccountFaultVerdict,
 ): void {
   // A later attempt that reached an upstream is the request's last answer in place of a stack relay's vendor error
   // passed over (`stackVendorPassedOver`); one that reached none (a connection, a relay's decline, Gray's own wait)
@@ -648,6 +699,8 @@ export function failAttempt(
     ...(skipSameRoute ? { skipSameRoute: true } : {}),
     ...(heldAnswer === undefined ? {} : { heldAnswer }),
     ...(declineAnswer === undefined ? {} : { declineAnswer }),
+    // An account fault the guard let pass (`peerFailed`): not counted against the route.
+    ...(accountFault !== undefined && !accountFault.counted ? { accountFault: true } : {}),
     attempt: attempt.index,
     permit: attempt.permit,
     retry: attempt.next === "same_operator" || attempt.next === "same_route" || attempt.next === "second_opinion",
@@ -689,6 +742,7 @@ export function failAttempt(
     ...(routeAttemptCode === undefined ? {} : { routeAttemptCode }),
     ...(routeAttemptRelayStatus === undefined ? {} : { routeAttemptRelayStatus }),
     ...(routeAttemptDeclineStatus === undefined ? {} : { routeAttemptDeclineStatus }),
+    ...(accountFault === undefined ? {} : { routeAttemptAccountFaults: accountFault.faults }),
   });
 }
 

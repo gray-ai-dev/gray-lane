@@ -945,7 +945,8 @@ export function routingSkipReasonOf(raw: string): RoutingSkipReason | null {
 /**
  * Collects per-candidate skip reasons (`capacity`, `quote`, `rest`) for 0-attempt capacity/quote/rest
  * refusals so `request_logs.routing.skipped` attributes 0-attempt 503s directly without a DB migration.
- * Returns undefined on served or multi-attempt requests so normal records stay byte-identical.
+ * Returns undefined on served or multi-attempt requests so normal records stay byte-identical. `attempts` counts the
+ * attempts that went past a relay: a relay's decline before any vendor call is none.
  */
 export function zeroAttemptSkips(o: {
   readonly attempts: number;

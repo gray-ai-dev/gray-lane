@@ -182,7 +182,9 @@ export interface PricingOptions {
 
 export type Priced =
   | { readonly ok: true; readonly routes: Route[]; readonly bound: RateBound; readonly toolReserve: bigint; readonly unpriced?: readonly RouteRecord[] }
-  | { readonly ok: false; readonly status: 400 | 503; readonly code: PricingRefusalCode; readonly serviceTier?: ServiceTierName; readonly pricedOut?: readonly PricedOut<RouteRecord>[] };
+  // The status follows the code: only a missing supplier quote is Gray's (503); every other refusal is the request's.
+  | { readonly ok: false; readonly status: 400; readonly code: Exclude<PricingRefusalCode, "supplier_quote_unavailable">; readonly serviceTier?: ServiceTierName; readonly pricedOut?: readonly PricedOut<RouteRecord>[] }
+  | { readonly ok: false; readonly status: 503; readonly code: "supplier_quote_unavailable"; readonly serviceTier?: undefined; readonly pricedOut?: undefined };
 
 /** Turns a `priceRoutes` refusal into a public `ApiError`, naming the requested service tier when `unsupported_service_tier`. */
 export function pricingRefusalError(priced: Extract<Priced, { readonly ok: false }>): ApiError {
@@ -271,7 +273,8 @@ export function boundRoutes<T>(
   billed: BilledInput,
 ):
   | { readonly ok: true; readonly kept: { readonly route: T; readonly rate: CustomerRate }[]; readonly bound: RateBound; readonly unpriced?: readonly T[] }
-  | { readonly ok: false; readonly status: 400 | 503; readonly code: "routing_max_price_excluded_all" | "supplier_quote_unavailable"; readonly pricedOut?: readonly PricedOut<T>[] } {
+  | { readonly ok: false; readonly status: 400; readonly code: "routing_max_price_excluded_all"; readonly pricedOut: readonly PricedOut<T>[] }
+  | { readonly ok: false; readonly status: 503; readonly code: "supplier_quote_unavailable"; readonly pricedOut?: undefined } {
   const gated = routes.filter((r) => {
     const gate = gateOf(r);
     return imageGate(gate.protocol, gate.proved, gate.pricesImageTokens);
@@ -931,14 +934,38 @@ export function probeLeases(snapshot: GatewaySnapshot, nowMs: number, feedAt = n
 }
 
 /**
+ * How many probe ceilings (ENDPOINT_PROBE_CEILING_SECONDS) a due probe waits before a session's own request may carry it.
+ * The root asks for a synthetic check after one ceiling and again after the second: past three, neither took it.
+ */
+export const PROBE_OVERDUE_CEILINGS = 3;
+
+/** When a warm session's request may carry an overdue probe: the ceiling, and whether a decline paused the rank key's. */
+export interface WarmCarry {
+  readonly ceilingMs: number;
+  readonly paused: (rankKey: string, nowMs: number) => boolean;
+}
+
+/** Whether `circuit`'s probe has been due and unclaimed for `PROBE_OVERDUE_CEILINGS` ceilings at `nowMs`. */
+export function probeOverdue(circuit: { readonly open: boolean; readonly until: number | null; readonly probe: boolean } | null, nowMs: number, ceilingMs: number): boolean {
+  return circuit !== null && circuit.open && !circuit.probe && circuit.until !== null && nowMs - circuit.until >= PROBE_OVERDUE_CEILINGS * ceilingMs;
+}
+
+/**
  * The recovery leases of the snapshot's ranker for the endpoint ids of `routes` (a plan's, plan-order.ts `settleHead`):
  * each id as its route's rank key in the request's mode (`stream`), the ranker's own keys (plan-order.ts
- * `rankKeyLeases`).
+ * `rankKeyLeases`). With `carry`, the leases also say which overdue probes a warm session may carry (`probeOverdue`,
+ * and no decline of such a carry within the last ceiling).
  */
-export function routeProbeLeases(snapshot: GatewaySnapshot, nowMs: number, routes: Iterable<Route>, stream: boolean, regionOf?: RankRegionOf, feedAt = nowMs): ProbeLeases {
+export function routeProbeLeases(snapshot: GatewaySnapshot, nowMs: number, routes: Iterable<Route>, stream: boolean, regionOf?: RankRegionOf, feedAt = nowMs, carry: WarmCarry | null = null): ProbeLeases {
   const records = new Map<string, RouteRecord>();
   for (const r of routes) records.set(r.record.endpointId, r.record);
-  return rankKeyLeases(rankerFor(snapshot, nowMs, feedAt), (id) => {
+  const ranker = rankerFor(snapshot, nowMs, feedAt);
+  const leases: ProbeLeases = {
+    claimRecovery: (key, requestKey, at) => ranker.claimRecovery(key, requestKey, at),
+    abandonRecovery: (key, requestKey) => ranker.abandonRecovery(key, requestKey),
+    ...(carry === null ? {} : { overdue: (key: string, at: number) => probeOverdue(ranker.circuitOf(key, at), at, carry.ceilingMs) && !carry.paused(key, at) }),
+  };
+  return rankKeyLeases(leases, (id) => {
     const record = records.get(id);
     return record === undefined ? id : rankKeyOf(record, stream, regionOf?.(record));
   });

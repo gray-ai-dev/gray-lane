@@ -341,7 +341,9 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
       run.routing.routingEvidence,
       run.admitting.headReason,
       run.lane !== null,
-      zeroAttemptSkips({ attempts: run.log.attempts.length, status, code, skipped: run.admitting.skippedRoutes, refusals: run.routing.routeRefusals }),
+      // A relay's decline before any vendor call is no attempt here: a request every relay declined or passed over gets
+      // its skips (2026-12-13: the busy 503s each had one decline and no other attempt).
+      zeroAttemptSkips({ attempts: run.log.attempts.filter((a) => a.outcome !== "relay_declined" && a.outcome !== "relay_pacing_declined").length, status, code, skipped: run.admitting.skippedRoutes, refusals: run.routing.routeRefusals }),
       run.log.attempts.length === 0 && run.admitting.dispatchSkip !== null ? toRoutingDispatchSkip(run.admitting.dispatchSkip) : undefined,
       run.routing.poolFallback,
       run.routing.poolRefusal,
