@@ -4,7 +4,7 @@
  */
 import { UNROUTED } from "@gray/account";
 import { accountRefused, ApiError, retryAfterSeconds, upstreamUnavailable, type Outcome as RetryOutcome, type Stop } from "@gray/errors";
-import { Dispatcher, noRouteRetryAfter, type AttemptEnd } from "../dispatcher.ts";
+import { declinedEverywhereAnswer, Dispatcher, noRouteRetryAfter, type AttemptEnd } from "../dispatcher.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import type { Attempt, ApiRunCore } from "./state.ts";
 import { permitKey } from "./pure.ts";
@@ -117,7 +117,8 @@ export async function stopped(run: ApiRunCore, d: Dispatcher, stop: Stop): Promi
       error = noRouteRetryAfter(new ApiError(503, "provider_capacity_or_quote_unavailable"), d, run.deps.cfg, run.rebuildingEnds === null ? null : Math.max(0, run.rebuildingEnds - run.deps.clock()));
     }
   } else {
-    error = d.lastError()!;
+    // Every attempt a relay's decline before any vendor call: the relays' capacity, not a provider's error (`declinedEverywhereAnswer`).
+    error = declinedEverywhereAnswer(d.lastError()!, d, run.deps.cfg, run.rebuildingEnds === null ? null : Math.max(0, run.rebuildingEnds - run.deps.clock()));
   }
   return fail(run, error, error.code, null, 0);
 }

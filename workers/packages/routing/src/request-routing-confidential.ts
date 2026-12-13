@@ -9,6 +9,7 @@ import {
   ROUTING_DISPATCH_SKIP_STEPS,
   ROUTING_POOL_FALLBACK_REASONS,
   ROUTING_POOL_ID_PATTERN,
+  ROUTING_POOL_REFUSAL_REASONS,
   type OpsRequestRouting,
   type RequestRoutingRecord,
   type RoutingChecks,
@@ -17,6 +18,7 @@ import {
   type RoutingDispatchSkipStep,
   type RoutingExclusion,
   type RoutingPoolFallback,
+  type RoutingPoolRefusal,
 } from "./request-routing.ts";
 
 /** `checks` when it is one of the words it may be: a fixed word, nothing of the request or a route. */
@@ -105,6 +107,7 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     ...checksOnly(record.checks),
     ...dispatchSkipOnly(record.dispatch_skip, record.refusal),
     ...poolFallbackOnly(record.pool_fallback),
+    ...poolRefusalOnly(record.pool_refusal),
   };
 }
 
@@ -116,4 +119,13 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
 function poolFallbackOnly(fallback: RoutingPoolFallback | undefined): { readonly pool_fallback?: RoutingPoolFallback } {
   if (fallback === undefined || !ROUTING_POOL_ID_PATTERN.test(fallback.pool_id) || !(ROUTING_POOL_FALLBACK_REASONS as readonly string[]).includes(fallback.reason)) return {};
   return { pool_fallback: { pool_id: fallback.pool_id, reason: fallback.reason } };
+}
+
+/**
+ * A lane request a private pool covered and refused (`private_pool_unavailable`): the pool's opaque id, already on the
+ * row as `private_pool_id`, and a closed word. Copied by name; anything else leaves nothing.
+ */
+function poolRefusalOnly(refusal: RoutingPoolRefusal | undefined): { readonly pool_refusal?: RoutingPoolRefusal } {
+  if (refusal === undefined || !ROUTING_POOL_ID_PATTERN.test(refusal.pool_id) || !(ROUTING_POOL_REFUSAL_REASONS as readonly string[]).includes(refusal.reason)) return {};
+  return { pool_refusal: { pool_id: refusal.pool_id, reason: refusal.reason } };
 }

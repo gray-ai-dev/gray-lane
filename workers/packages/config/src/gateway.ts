@@ -3105,6 +3105,21 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "snapshot compilation in gray-jobs, and dark-pool operations in gray-console, subject to the $1 production welcome-credit ceiling).",
   },
   {
+    name: "DARK_POOL_COMMITMENT",
+    key: "darkPoolCommitment",
+    // The account root runs in gray-credit, which reads the gateway's settings (credit/src/api/account-root.ts).
+    workers: ["gateway"],
+    type: "enum",
+    values: DARK_POOL_MODES,
+    default: "off",
+    source:
+      "Committed private pools (pool-commitment design, sections 4 and 11): the account root reserves a pool term's commitment from the paid " +
+      "balance only while this is `on`. Kept off until every account shard runs code that knows commit pools, then turned on; turned off " +
+      "before any rollback, which waits until every commitment has closed and its commit pools are pruned. Refuses any unknown value.",
+    doc:
+      "Whether the account root reserves private-pool commitments (`off` by default everywhere; `off` answers reserveCommitment `unavailable`).",
+  },
+  {
     name: "DARK_POOL_PRINCIPAL_SPREAD",
     key: "darkPoolPrincipalSpread",
     workers: ["gateway", "jobs", "console"],
@@ -3843,6 +3858,8 @@ export interface GatewayConfig {
   readonly darkPoolEnabled: DarkPoolMode;
   /** DARK_POOL_PRINCIPAL_SPREAD: whether principal-spread clearing pools are enabled (`off` by default; requires DARK_POOL_ENABLED=on). */
   readonly darkPoolPrincipalSpread: DarkPoolMode;
+  /** DARK_POOL_COMMITMENT: whether the account root reserves private-pool commitments (`off` by default). */
+  readonly darkPoolCommitment: DarkPoolMode;
 }
 
 

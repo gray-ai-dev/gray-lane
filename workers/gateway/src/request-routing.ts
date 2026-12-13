@@ -22,6 +22,7 @@ import {
   type RoutingDispatchSkip,
   type RoutingEvidence,
   type RoutingPoolFallback,
+  type RoutingPoolRefusal,
   type RoutingExclusion,
   type RoutingHeadReason,
   type RoutingParams,
@@ -162,7 +163,9 @@ export interface SessionFacts {
 export type RoutingRefused =
   | { readonly kind: "preference" }
   | { readonly kind: "constraint"; readonly constraint: Constraint; readonly best: number | null; readonly percentile?: TtftPercentile }
-  | { readonly kind: "reference_price_unavailable" };
+  | { readonly kind: "reference_price_unavailable" }
+  /** A private pool refused the request before any of its routes was compared (`poolRefusedFacts`). */
+  | { readonly kind: "pool" };
 
 /** What a request's routing record is built from (`RoutingFacts`). */
 export interface RoutingFacts {
@@ -213,6 +216,8 @@ export interface RoutingFacts {
   readonly dispatchSkip?: RoutingDispatchSkip;
   /** The private pool that covered the request and let it go public (serve-model.ts), and why (operators only). */
   readonly poolFallback?: RoutingPoolFallback;
+  /** The private pool that covered the request and refused it 503 `private_pool_unavailable`, and why (operators only). */
+  readonly poolRefusal?: RoutingPoolRefusal;
 }
 
 /** The candidates a record keeps (`omitted` counts the rest). */
@@ -491,7 +496,7 @@ function candidate(facts: RoutingFacts, route: RouteFacts, evidence: UtilityCand
  * out. None for a request no route was compared for (no reference price).
  */
 function candidates(facts: RoutingFacts, band: Band): { readonly listed: RoutingCandidate[]; readonly omitted: number } {
-  if (facts.refused?.kind === "reference_price_unavailable") return { listed: [], omitted: 0 };
+  if (facts.refused?.kind === "reference_price_unavailable" || facts.refused?.kind === "pool") return { listed: [], omitted: 0 };
   const scored = (key: string) => facts.evidence?.utility?.routes.find((r) => r.key === key);
   const routeOf = (key: string) => facts.routes.find((r) => r.key === key);
   const make = (route: RouteFacts, standing: RoutingCandidate["standing"], excludedBy: RoutingExclusion | null) => candidate(facts, route, scored(route.key), standing, excludedBy, band);
@@ -561,7 +566,7 @@ const LEVEL_RANK: Readonly<Record<PreferenceLevel, number>> = { request: 0, key:
  */
 function refusal(facts: RoutingFacts): RoutingExclusion | null {
   const refused = facts.refused;
-  if (refused === null || refused.kind === "reference_price_unavailable") return null;
+  if (refused === null || refused.kind === "reference_price_unavailable" || refused.kind === "pool") return null;
   if (refused.kind === "constraint") {
     const params = facts.params;
     const { constraint, best } = refused;
@@ -656,6 +661,7 @@ export function routingRecord(facts: RoutingFacts): RequestRoutingRecord {
     ...(facts.skipped !== undefined && facts.skipped.length > 0 ? { skipped: facts.skipped } : {}),
     ...(!refused && facts.dispatchSkip !== undefined ? { dispatch_skip: facts.dispatchSkip } : {}),
     ...(facts.poolFallback === undefined ? {} : { pool_fallback: { pool_id: facts.poolFallback.pool_id, reason: facts.poolFallback.reason } }),
+    ...(facts.poolRefusal === undefined ? {} : { pool_refusal: { pool_id: facts.poolRefusal.pool_id, reason: facts.poolRefusal.reason } }),
   };
 }
 
@@ -868,6 +874,24 @@ export function preferenceRefusedFacts(o: {
 }
 
 /**
+ * The routing record's facts of a model a private pool refused before any of its routes was compared (`poolRefusedFacts`):
+ * what the request stated and resolved, the model's reference price and window, and no route, plan or session. The pool
+ * and the reason join them as `poolRefusal` when the record is written (`recordOfFacts`).
+ */
+export function poolRefusedFacts(o: {
+  readonly api: RoutingFacts["api"];
+  readonly params: RoutingParams;
+  readonly stated: StatedRouting;
+  readonly modeSource: RoutingFacts["modeSource"];
+  readonly policy: RoutingPolicy;
+  readonly reference: ReferencePrice | null;
+  readonly contextTokens: number | null;
+  readonly feedAvailable: boolean;
+}): RoutingFacts {
+  return routingFactsOf({ ...o, routes: [], regionOf: () => null, eligible: 0, refused: { kind: "pool" } });
+}
+
+/**
  * The record of a request's facts as it stands when its record is written (`Progress::routing_record_json`): with the
  * preference by level and the order its layering settled (`orderInForce`, the layered preference's), and, but for a
  * request the provider preference refused, the evidence and the head's reason as they are now (a session's provider that
@@ -972,6 +996,7 @@ export function recordOfFacts(
   skipped?: readonly RoutingSkippedCandidate[],
   dispatchSkip?: RoutingDispatchSkip | null,
   poolFallback?: RoutingPoolFallback | null,
+  poolRefusal?: RoutingPoolRefusal | null,
 ): RequestRoutingRecord | null {
   if (facts === null) return null;
   const live = facts.refused?.kind === "preference" ? {} : { evidence, headReason: headReasonOf(headReason) };
@@ -984,6 +1009,7 @@ export function recordOfFacts(
       ...(skipped !== undefined && skipped.length > 0 ? { skipped } : {}),
       ...(dispatchSkip !== undefined && dispatchSkip !== null ? { dispatchSkip } : {}),
       ...(poolFallback !== undefined && poolFallback !== null ? { poolFallback } : {}),
+      ...(poolRefusal !== undefined && poolRefusal !== null ? { poolRefusal } : {}),
     },
     confidential,
   );

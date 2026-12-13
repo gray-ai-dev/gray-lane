@@ -2,6 +2,7 @@
  * The answer of a request resolved into a private pool that the pool cannot serve now (serve-model.ts, admission.ts).
  */
 import { ApiError } from "@gray/errors";
+import type { RoutingPoolRefusal, RoutingPoolRefusalReason } from "@gray/routing";
 
 /**
  * A request resolved into a group that no route of it can serve now: 503 with Retry-After, never a public route, which
@@ -13,6 +14,15 @@ import { ApiError } from "@gray/errors";
  */
 export function poolUnavailable(): ApiError {
   return new ApiError(503, "private_pool_unavailable").withRetryAfter(POOL_UNAVAILABLE_RETRY_SECONDS);
+}
+
+/**
+ * `poolUnavailable` for a request `poolId` covers, its reason kept for the routing record's `pool_refusal` (operators
+ * only, never the customer's view or the answer).
+ */
+export function poolRefused(run: { readonly routing: { poolRefusal: RoutingPoolRefusal | null } }, poolId: string, reason: RoutingPoolRefusalReason): ApiError {
+  run.routing.poolRefusal = { pool_id: poolId, reason };
+  return poolUnavailable();
 }
 
 /** The Retry-After of `poolUnavailable`, as a model without a live provider gets (resolution.ts `noProvider`). */

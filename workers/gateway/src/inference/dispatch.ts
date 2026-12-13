@@ -12,7 +12,7 @@ import { generatedIdSeed } from "@gray/ledger-keys";
 import { type BodyLayout, type ClientBody, Overlay, type ScrubSpan, attemptOverlay, countCanonicalRequestInputTokens, locateMembers, scrubNative } from "@gray/protocol";
 import type { StreamStage } from "@gray/translation";
 import { ClientStream, keepAliveFrame } from "../client.ts";
-import { Dispatcher, noAttemptError, noRouteRetryAfter } from "../dispatcher.ts";
+import { declinedEverywhereAnswer, Dispatcher, noAttemptError, noRouteRetryAfter } from "../dispatcher.ts";
 import type { FragmentUse, StreamInspector } from "../gate.ts";
 import { LANE_CODES } from "../lane/hooks.ts";
 import { STACK_KEEP_ALIVE } from "../lane/stack.ts";
@@ -525,7 +525,8 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
     // credential failure was at another relay), the 503 stays.
     error = new ApiError(503, "provider_capacity_or_quote_unavailable");
   } else {
-    error = d.lastError()!;
+    // Every attempt a relay's decline before any vendor call: the relays' capacity, not a provider's error (`declinedEverywhereAnswer`).
+    error = declinedEverywhereAnswer(d.lastError()!, d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()));
   }
   // The next model the customer listed may serve the request: the dispatcher gave up for this model alone,
   // and the client has no headers yet. Private-pool requests never fall back to a later model.

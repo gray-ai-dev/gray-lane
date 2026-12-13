@@ -8,7 +8,7 @@ import { ApiError, scopeOf, scopeWithRoutes } from "@gray/errors";
 import { type KeySpend, MAX_REFITS, type RateBound, Room, type Sizing, requestCeiling } from "@gray/holds";
 import { fallbackRequestId, requestKey as ledgerRequestKey } from "@gray/ledger-keys";
 import { type CanonicalRequest, Overlay, type PromptUnits, type Protocol, type RequestedPricingFeatures, capOverlay, extractPricingFeatures, requestCompacts } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, type RoutingPoolRefusalReason } from "@gray/routing";
 import { admitOnce } from "../admission.ts";
 import { billedInputOf } from "../billed.ts";
 import type { Body } from "../body.ts";
@@ -27,7 +27,7 @@ import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
 import { geminiCapRequired, stackCapRequired } from "./errors.ts";
 import { admissionTiming, releaseDetail, releaseHold, releasingHold, timing } from "./hold.ts";
-import { poolUnavailable } from "./pool-unavailable.ts";
+import { poolRefused, poolUnavailable } from "./pool-unavailable.ts";
 import { inspected, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
 import { type RankInput, type RankedPlan, preferenceRefusedFactsOf, rankedParams, rankPlan } from "./ranking.ts";
 import { upstreamPromptUnits } from "./request-body.ts";
@@ -130,7 +130,16 @@ export async function admit(
   }
   if (result.kind !== "pool_saturated") return result;
   // `admitPlanned` answers it only when `saturated` is given.
-  return saturated === null ? final(refuse(run, poolUnavailable(), "reservation")) : saturated();
+  return saturated === null ? final(refuse(run, refusedByRunPool(run, "pool_capacity_saturated"), "reservation")) : saturated();
+}
+
+/**
+ * 503 `private_pool_unavailable` from the pool admission was reserving in, and why (`pool_refusal`). Refused after
+ * ranking: the record keeps the model's ranked facts and adds the reason.
+ */
+function refusedByRunPool(run: AdmissionRun, reason: RoutingPoolRefusalReason): ApiError {
+  const poolId = run.facts.privatePoolId;
+  return poolId === null ? poolUnavailable() : poolRefused(run, poolId, reason);
 }
 
 /** The request's keys, the gate's look at it, the hold (with refits) and admission; then dispatch. */
@@ -184,7 +193,7 @@ export async function admitPlanned(
         return { kind: "pool_saturated" };
       }
       releaseHold(run, { reason: reserved.releaseReason, detail: reserved.releaseDetail }, "released");
-      return final(refuse(run, poolUnavailable(), "reservation"));
+      return final(refuse(run, refusedByRunPool(run, reserved.saturated ? "pool_capacity_saturated" : "pool_budget_unavailable"), "reservation"));
     }
   }
   // A model tried after this one is a request of its own: this one's record stays as it ends.
@@ -596,7 +605,7 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
       }
       // The session cannot bound the hold's loss (a pricing invariant: a used session, a loss past every safe amount),
       // which is no capacity of the pool: never a public fallback.
-      return final(refuse(run, poolUnavailable(), "reservation"));
+      return final(refuse(run, refusedByRunPool(run, "pool_budget_unavailable"), "reservation"));
     }
     privateAdmitFields = prepared.admitFields;
   }

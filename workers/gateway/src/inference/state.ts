@@ -10,7 +10,7 @@ import type { OpencodeThinking } from "@gray/control";
 import type { BilledInput } from "@gray/holds";
 import type { Json, JsonObject } from "@gray/json";
 import { NO_PRICING_FEATURES, type PromptUnits, type RequestedPricingFeatures } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type RoutingPoolFallback, type SessionKind } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type RoutingPoolFallback, type RoutingPoolRefusal, type SessionKind } from "@gray/routing";
 import type { Translation } from "@gray/translation";
 import { RateUnit } from "../admission.ts";
 import type { RequestBudget } from "../budget.ts";
@@ -334,6 +334,11 @@ export interface RoutingState {
  * record's `pool_fallback`. Null for every other request; each model sets it again.
  */
   poolFallback: RoutingPoolFallback | null;
+/**
+ * The private pool that covered the model being served and refused it 503 `private_pool_unavailable` (serve-model.ts
+ * `poolRefused`, admission.ts), and why: the record's `pool_refusal`. Null for every other request; each model clears it.
+ */
+  poolRefusal: RoutingPoolRefusal | null;
 /** The recovery lease the plan's head took, until an attempt is sent (the server's `ProbeLease`). */
   readonly heldProbe: HeldProbe;
 /** The conversation's cache affinity key for the model being served (`affinity_key`); null without a cache intent, under an order, or with affinity off. */
@@ -887,6 +892,7 @@ export function newRoutingState(): RoutingState {
     preferenceLevels: [],
     routingFacts: null,
     poolFallback: null,
+    poolRefusal: null,
     heldProbe: new HeldProbe(),
     affinityKey: null,
     session: null,

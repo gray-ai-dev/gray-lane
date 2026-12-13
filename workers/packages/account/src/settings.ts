@@ -65,6 +65,8 @@ export interface AccountSettings {
   readonly freeDisconnectMinCount: number;
   /** Free-disconnect trigger ratio in basis points (FREE_DISCONNECT_RATIO_BPS, 10000 = 100%). */
   readonly freeDisconnectRatioBps: number;
+  /** DARK_POOL_COMMITMENT: whether the root reserves private-pool commitments (commitment-funds.ts). */
+  readonly commitmentEnabled: boolean;
 }
 
 export function accountSettings(cfg: GatewayConfig): AccountSettings {
@@ -106,5 +108,6 @@ export function accountSettings(cfg: GatewayConfig): AccountSettings {
     freeDisconnectMinVolume: cfg.freeDisconnectMinVolume,
     freeDisconnectMinCount: cfg.freeDisconnectMinCount,
     freeDisconnectRatioBps: cfg.freeDisconnectRatioBps,
+    commitmentEnabled: cfg.darkPoolCommitment === "on",
   });
 }

@@ -41,7 +41,7 @@ import { requestLimit, requestLimitSource } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
 import { bodyTooLarge } from "./body.ts";
 import type { ShardChoice } from "./endpoints.ts";
-import { stackPeerCapacityError } from "./lane/body-limits.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS, stackPeerCapacityError } from "./lane/body-limits.ts";
 import type { DispatchSkipLabel } from "./lane/dispatch-reasons.ts";
 import type { Route } from "./routes.ts";
 import type { Selection } from "./sinks.ts";
@@ -342,6 +342,26 @@ export function noRouteRetryAfter(error: ApiError, d: Dispatcher, cfg: { readonl
 }
 
 /**
+ * The answer `told` (`Dispatcher.lastError`) when every attempt of the request was a relay's decline before any vendor
+ * call (`Dispatcher.declinedEveryAttempt`): no vendor was dialed, so it is no provider error but the relays' capacity,
+ * and the client gets what a request no route could take gets, 503 `provider_capacity_or_quote_unavailable`, through
+ * `noRouteRetryAfter`. The owner's rule (2026-12-10): when Gray cannot serve, failover first, then 503 with Retry-After.
+ * When `noRouteRetryAfter` names no wait, the Retry-After is the least wait a pacing decline stated (at most
+ * `CLIENT_RETRY_AFTER_MAX_SECONDS`), else the bare decline's default (`LARGE_BODY_RETRY_AFTER_SECONDS`, as
+ * `stackPeerCapacityError`). A more specific answer `lastError` already gave a decline (503 for a held model, a pinned
+ * continuation or the model unavailable at every route; 429 with the stated pacing wait) stands. Any request with an
+ * attempt that reached a vendor, or failed otherwise, keeps `told`. Declines count in no breaker; nothing is billed.
+ */
+export function declinedEverywhereAnswer(told: ApiError, d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null): ApiError {
+  if (!d.declinedEveryAttempt() || told.status === 503 || told.status === 429) return told;
+  const error = noRouteRetryAfter(new ApiError(503, "provider_capacity_or_quote_unavailable"), d, cfg, rebuildingMs);
+  if (error.retryAfter !== undefined) return error;
+  const pacingMs = d.tried.leastRetryAfterMs;
+  const seconds = pacingMs === undefined ? BigInt(LARGE_BODY_RETRY_AFTER_SECONDS) : retryAfterSeconds(Math.min(pacingMs, CLIENT_RETRY_AFTER_MAX_SECONDS * 1000));
+  return error.withRetryAfter(seconds);
+}
+
+/**
  * 413 `request_body_limit` for a request whose only routes left would be sent the originals of the tool-call
  * ids they issued, in place of the client's shorter handles, and whose body is then larger than their API
  * takes (inference.rs `restored_body_refusal`): what a client that sent those originals itself would be refused.
@@ -500,6 +520,11 @@ export class Tried {
    * vendor call: held (`heldAnswers`) or a bare decline (`preDialDeclines`), else null.
    */
   readonly unavailableAnswers: (ApiError | null)[] = [];
+  /**
+   * For each failure in `failures`, whether it was a relay's decline before any vendor call, in any form: bare, pacing,
+   * cooling, held, or one whose form the relay did not send (`declined`). None of them reached a vendor.
+   */
+  readonly declines: boolean[] = [];
 
   /** Minimum stated `retryAfterMs` across throttled and pacing-declined attempts so far. */
   get leastRetryAfterMs(): number | undefined {
@@ -1704,6 +1729,7 @@ export class Dispatcher {
     const preDialDecline = o.refusedPreDial === true && o.declined === true && !pacing && cls !== "throttled";
     tried.preDialDeclines.push(preDialDecline);
     tried.unavailableAnswers.push(tried.heldAnswers.at(-1) ?? (preDialDecline ? (o.declineAnswer ?? null) : null));
+    tried.declines.push(o.declined === true);
     if (o.unsent !== true) tried.possibleWork ||= possibleWork(outcome);
     tried.lastSkip = null;
     tried.lastSkipPool = null;
@@ -1874,6 +1900,16 @@ export class Dispatcher {
    */
   declinedWhilePinned(): boolean {
     return this.plan.continuationPinned === true && this.refusedByEveryRoute() && this.tried.preDialDeclines.every(Boolean);
+  }
+
+  /**
+   * Whether every attempt of the request ended in a relay's decline before any vendor call, in any form (`declines`),
+   * so no vendor was dialed. The client is then told what a request no route could take is told
+   * (`declinedEverywhereAnswer`), never the 502 of a provider's error.
+   */
+  declinedEveryAttempt(): boolean {
+    const declines = this.tried.declines;
+    return this.last !== null && declines.length > 0 && declines.every(Boolean);
   }
 
   lastError(sendableElsewhere: () => boolean = () => this.sendableElsewhere()): ApiError | null {

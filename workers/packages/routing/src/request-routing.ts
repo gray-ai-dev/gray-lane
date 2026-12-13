@@ -149,19 +149,53 @@ export interface OpsRequestRouting {
    * views.
    */
   readonly pool_fallback?: RoutingPoolFallback;
+  /**
+   * A request a private pool covers that the pool refused 503 `private_pool_unavailable`: the pool and why. Written by
+   * both entries, also on a refusal made before any route was ranked (the record then has no candidates, chosen route or
+   * head); absent on every other request and in records written before it. Never in customer views.
+   */
+  readonly pool_refusal?: RoutingPoolRefusal;
 }
 
 /**
- * Why a request a private pool covers went public (`OpsRequestRouting.pool_fallback.reason`), a closed set:
+ * Why a private pool refused a request it covers (`OpsRequestRouting.pool_refusal.reason`), a closed set:
  * - `pool_paused`: the pool or every overlay for the pair is paused;
- * - `pool_no_active_supply`: the pool's candidate routes came out empty after filtering (reserved routes absent, down,
- *   outdated, not admitting the client, out of region);
- * - `pool_capacity_saturated`: a clearing pool's reservation was refused at admission for its loss budget (exhausted,
- *   halted, its solvency lease or UTC day not synced);
- * - `pool_lane_unpriceable`: on a lane, a clearing pool the lane cannot price (lane-bridge's stub of it).
+ * - `pool_unpriced`: the snapshot holds no valid price of the pool for the pair (its pricing does not parse, a uniform
+ *   tariff missing or off, a stub the snapshot's size budget made, a pool written before `coverage` with no active
+ *   overlay), so it fails closed;
+ * - `pool_lane_unpriceable`: on a lane, a clearing pool the lane cannot price (lane-bridge's stub of it);
+ * - `pool_no_verified_route_on_api`: no endpoint the pool prices has a current route on the request's API able to carry
+ *   it (its check on that API has not passed or did not prove what the request needs, or it does not map the model
+ *   there); a pool request is never translated onto another API;
+ * - `pool_no_live_route`: the pool's endpoints have routes on the API, but none can take the request now (down,
+ *   outdated, out of region, not admitting the client, or the endpoint holding its continuation left the pool);
+ * - `pool_capacity_saturated`: the pool's reservation was refused at admission for its loss budget (exhausted, halted,
+ *   its solvency lease or UTC day not synced);
+ * - `pool_budget_unavailable`: the pool's reservation could not be made for another cause (its budget service did not
+ *   answer, refused the reservation as invalid, or the hold's loss could not be bounded);
+ * - `pool_request_excluded`: the request's own constraints (its price cap, `verifiable`) left none of the pool's routes.
  */
-export const ROUTING_POOL_FALLBACK_REASONS = ["pool_paused", "pool_no_active_supply", "pool_capacity_saturated", "pool_lane_unpriceable"] as const;
-export type RoutingPoolFallbackReason = (typeof ROUTING_POOL_FALLBACK_REASONS)[number];
+export const ROUTING_POOL_REFUSAL_REASONS = [
+  "pool_paused",
+  "pool_unpriced",
+  "pool_lane_unpriceable",
+  "pool_no_verified_route_on_api",
+  "pool_no_live_route",
+  "pool_capacity_saturated",
+  "pool_budget_unavailable",
+  "pool_request_excluded",
+] as const;
+export type RoutingPoolRefusalReason = (typeof ROUTING_POOL_REFUSAL_REASONS)[number];
+
+/** `OpsRequestRouting.pool_refusal`: the pool's opaque id and the reason. */
+export interface RoutingPoolRefusal {
+  readonly pool_id: string;
+  readonly reason: RoutingPoolRefusalReason;
+}
+
+import { ROUTING_POOL_FALLBACK_REASONS, type RoutingPoolFallbackReason } from "./pool-fallback-reasons.ts";
+
+export { ROUTING_POOL_FALLBACK_REASONS, type RoutingPoolFallbackReason };
 
 /** `OpsRequestRouting.pool_fallback`: the pool's opaque id and the reason. */
 export interface RoutingPoolFallback {
@@ -483,6 +517,13 @@ const poolFallback: Read<RoutingPoolFallback> = (v) => {
   return { pool_id, reason: word(ROUTING_POOL_FALLBACK_REASONS)(at(o, "reason")) };
 };
 
+const poolRefusal: Read<RoutingPoolRefusal> = (v) => {
+  const o = object(v, ["pool_id", "reason"]);
+  const pool_id = text(at(o, "pool_id"));
+  if (!ROUTING_POOL_ID_PATTERN.test(pool_id)) fail();
+  return { pool_id, reason: word(ROUTING_POOL_REFUSAL_REASONS)(at(o, "reason")) };
+};
+
 /** The record's members (docs/utility-routing-reads.md "The record"), every one present. */
 const RECORD = [
   "v",
@@ -513,7 +554,7 @@ const RECORD = [
  * The record's members a later release added, which a record written before it lacks: `mode_source` absent reads as
  * null; `checks` absent stays absent (never null: the record has it only when the checks were not made).
  */
-const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback"];
+const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal"];
 
 /** The members after `v`, in the server's order (`OpsRequestRouting`). */
 function opsMembers(o: JsonObject): OpsRequestRouting {
@@ -548,6 +589,7 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     ...(Object.hasOwn(o, "skipped") ? { skipped: skippedCandidates(at(o, "skipped")) } : {}),
     ...(parsedDispatchSkip === undefined ? {} : { dispatch_skip: parsedDispatchSkip }),
     ...(Object.hasOwn(o, "pool_fallback") ? { pool_fallback: poolFallback(at(o, "pool_fallback")) } : {}),
+    ...(Object.hasOwn(o, "pool_refusal") ? { pool_refusal: poolRefusal(at(o, "pool_refusal")) } : {}),
   };
 }
 

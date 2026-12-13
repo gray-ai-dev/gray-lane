@@ -12,7 +12,7 @@ import type { ParsedRequest } from "../parse.ts";
 import { orderPlan, planReasons, sessionState, steering } from "../plan-order.ts";
 import { isSessionDeclined, isolateSessions, planPreference, tierAdmitted, utilityRefusal } from "../preference.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
-import { type RoutingFacts, asksFeedChecks, formulaRefusal, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
+import { type RoutingFacts, asksFeedChecks, formulaRefusal, poolRefusedFacts, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
 import { REST_EGRESS_REGION, recoveryRefusal, shardRestView } from "../rests.ts";
 import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
@@ -327,6 +327,24 @@ export function preferenceRefusedFactsOf(run: RankingRun, snapshot: GatewaySnaps
     contextTokens: snapshot.models[model]?.window ?? null,
     feedAvailable: feedAvailable(snapshot, rankingFeedAt(run)),
     filtered,
+  });
+}
+
+/**
+ * The routing record's facts of a model its private pool refused before any of its routes was compared
+ * (`poolRefusedFacts`): the record then says what the request stated and that no route was compared, and its
+ * `pool_refusal` (`run.routing.poolRefusal`) says why.
+ */
+export function poolRefusedFactsOf(run: RankingRun, snapshot: GatewaySnapshot, model: string): RoutingFacts {
+  return poolRefusedFacts({
+    api: "generation",
+    params: run.routing.routingParams,
+    stated: run.routing.routingStated,
+    modeSource: run.routing.routingModeSource,
+    policy: snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY,
+    reference: snapshot.routing?.referencePrices.get(model) ?? null,
+    contextTokens: snapshot.models[model]?.window ?? null,
+    feedAvailable: feedAvailable(snapshot, rankingFeedAt(run)),
   });
 }
 

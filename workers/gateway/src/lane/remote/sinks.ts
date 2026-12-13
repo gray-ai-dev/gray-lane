@@ -100,6 +100,15 @@ function withoutPoolFallback<R extends object>(routing: R): R {
   return rest as R;
 }
 
+/** A row whose routing record carries `pool_refusal` (a pool's 503 and why): a bridge before it refuses it. */
+const hasPoolRefusal = (row: RequestIndexMessage["rows"][number]): boolean =>
+  row.routing !== undefined && row.routing !== null && Object.hasOwn(row.routing, "pool_refusal");
+
+function withoutPoolRefusal<R extends object>(routing: R): R {
+  const { pool_refusal: _poolRefusal, ...rest } = routing as Record<string, unknown>;
+  return rest as R;
+}
+
 /** A routing record without `dispatch_skip`: what a bridge before it knows (the member left out, not null). */
 const hasDispatchSkip = (row: RequestIndexMessage["rows"][number]): boolean =>
   row.routing !== undefined && row.routing !== null && Object.hasOwn(row.routing, "dispatch_skip");
@@ -110,11 +119,12 @@ function withoutDispatchSkip<R extends object>(routing: R): R {
 }
 
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
- * was taken, the newest member first: its route attempts' `declineStatus` (a bridge before 2026-12-12 refuses it),
+ * was taken, the newest member first: `pool_refusal` on `routing` (a bridge before a pool's refusal reason),
+ * its route attempts' `declineStatus` (a bridge before 2026-12-12 refuses it),
  * `pool_fallback` on `routing` (a bridge before the dark pool lane fallback),
  * `dispatch_skip` on `routing`, `freeDisconnectClass` (#1691 / Z26), its route
  * attempts' closed-list `code`, delivered images (r25), recorded routing estimates (r29), `inSession` (r28), then its
@@ -131,6 +141,9 @@ type Downgrade = "decline_status" | "pool_fallback" | "dispatch_skip" | "free_di
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(hasPoolRefusal)) {
+    return { message: rows((row) => (hasPoolRefusal(row) ? { ...row, routing: withoutPoolRefusal(row.routing!) } : row)), downgrade: "pool_refusal" };
+  }
   if (message.rows.some(hasDeclineStatus)) {
     return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutDeclineStatus) })), downgrade: "decline_status" };
   }

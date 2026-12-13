@@ -282,6 +282,20 @@ export const LANE_POOL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const lanePoolFallbackSchema = z.object({ pool_id: z.string().regex(LANE_POOL_ID), reason: z.enum(LANE_ROUTING_POOL_FALLBACK_REASONS) }).strict();
 
+/** Closed reasons a pool's refusal is recorded with (`@gray/routing` `ROUTING_POOL_REFUSAL_REASONS`). */
+export const LANE_ROUTING_POOL_REFUSAL_REASONS = [
+  "pool_paused",
+  "pool_unpriced",
+  "pool_lane_unpriceable",
+  "pool_no_verified_route_on_api",
+  "pool_no_live_route",
+  "pool_capacity_saturated",
+  "pool_budget_unavailable",
+  "pool_request_excluded",
+] as const;
+
+const lanePoolRefusalSchema = z.object({ pool_id: z.string().regex(LANE_POOL_ID), reason: z.enum(LANE_ROUTING_POOL_REFUSAL_REASONS) }).strict();
+
 const laneDispatchSkipSchema = z
   .object({
     step: z.enum(LANE_ROUTING_DISPATCH_SKIP_STEPS),
@@ -384,6 +398,9 @@ const laneRoutingSchema = z
     // A request a private pool covered and let go to the lane's public routes (design note item 8): the pool's opaque
     // id and a closed word. Optional: absent on every other request and from pre-upgrade entries.
     pool_fallback: lanePoolFallbackSchema.optional(),
+    // A request a private pool covered and refused 503 `private_pool_unavailable`: the pool's opaque id and a closed
+    // word. Optional: absent on every other request and from pre-upgrade entries.
+    pool_refusal: lanePoolRefusalSchema.optional(),
   })
   .strict()
   // A refused request chose no route, kept no session, put no route first and drew from none.
@@ -409,6 +426,9 @@ function poolFallbackDtoOf(raw: unknown): unknown {
   const f = membersOf(raw);
   return f === null ? raw : { pool_id: f.pool_id, reason: f.reason };
 }
+
+/** `pool_refusal` with its own members alone, as `pool_fallback`. */
+const poolRefusalDtoOf = poolFallbackDtoOf;
 
 function dispatchSkipDtoOf(raw: unknown): unknown {
   const s = membersOf(raw);
@@ -472,6 +492,7 @@ function routingDtoOf(routing: object): LaneRoutingDto | null {
     ...(r.checks === undefined ? {} : { checks: r.checks }),
     ...(r.dispatch_skip === undefined ? {} : { dispatch_skip: dispatchSkipDtoOf(r.dispatch_skip) }),
     ...(r.pool_fallback === undefined ? {} : { pool_fallback: poolFallbackDtoOf(r.pool_fallback) }),
+    ...(r.pool_refusal === undefined ? {} : { pool_refusal: poolRefusalDtoOf(r.pool_refusal) }),
   };
   const parsed = laneRoutingSchema.safeParse(projected);
   if (parsed.success) return parsed.data;
