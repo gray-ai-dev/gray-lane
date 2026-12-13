@@ -134,8 +134,12 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * relay's call (egress's feed marks the refusal `check_failed`), so the entry records the attempt under its own word. An
  * entry that did not name it gets `egress_control` there: its strict `end` refuses a code it does not know, and it reads
  * both the same way (the next route, counted against nothing).
+ *
+ * `conn_reused`: `conn_reused` on the attempts of `end.trace` (egress's `end` record), whether each call went out on a
+ * connection that had carried one before. An entry that did not name it gets its trace without the member, which its
+ * strict schema refuses.
  */
-export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held"] as const;
+export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused"] as const;
 export type PeerEndRead = (typeof PEER_END_READS)[number];
 
 /** The statuses of the container's two decline forms (`end.decline_status`): 503 `relay_declined`, 429 `stack_account_cooling`. */

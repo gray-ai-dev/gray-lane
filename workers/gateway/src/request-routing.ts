@@ -43,7 +43,7 @@ import {
 } from "@gray/routing";
 import { providerRef, supplierRef } from "@gray/snapshot";
 import { patternRefs, tagsOf, type PreferenceSnapshot } from "./preference.ts";
-import type { UtilityAsk, UtilityRoutes } from "./routes.ts";
+import { type UtilityAsk, type UtilityRoutes, utilityInputOf } from "./routes.ts";
 
 /** What the request itself stated of its routing parameters, as far as the record tells it apart from its preset. */
 export interface StatedRouting {
@@ -763,7 +763,7 @@ export function formulaRefusal(result: UtilityResult): RoutingRefused | null {
  */
 export function sharesOf(ask: UtilityAsk, u: UtilityRoutes, evidence: UtilityEvidence): ReadonlyMap<string, number> {
   const scored = new Set(evidence.routes.map((e) => e.key));
-  return firstChoiceShares({ ...ask, sessionHit: false, candidates: u.routes.filter((r) => scored.has(r.key)), population: u.population, feedAvailable: u.feedAvailable });
+  return firstChoiceShares({ ...utilityInputOf(ask, u), sessionHit: false, candidates: u.routes.filter((r) => scored.has(r.key)) });
 }
 
 /** The session record a request was ranked with (`session_facts`): `provider` its endpoint's supplier, null once unknown. */

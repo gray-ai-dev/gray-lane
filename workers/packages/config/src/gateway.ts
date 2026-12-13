@@ -1874,6 +1874,21 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     doc: "How long an isolated endpoint gets no traffic before probes may test it, and the wait after a failed probe.",
   },
   {
+    name: "ENDPOINT_PROBE_CEILING_SECONDS",
+    key: "endpointProbeCeilingSeconds",
+    workers: ["gateway"],
+    type: "int",
+    default: "60",
+    min: 1,
+    max: 3600,
+    source:
+      "d053e2dd's ruling of 2026-12-13 02:25Z: every scheduler deferral has a hard ceiling. On 2026-12-12 a relay's circuit stayed open about 2 h " +
+      "after a 30 s cooldown because session hits and tool-call-issuer traffic never carry a probe. 60 s is two cooldowns: traffic gets the first chance.",
+    doc:
+      "How long a circuit's recovery probe may stay due with no request carrying it before the endpoint root asks for a synthetic one, a model " +
+      "check sent by console maintenance (`probe_due`). Recovery then takes at most the cooldown, this ceiling and the probe's own time.",
+  },
+  {
     name: "ENDPOINT_PROBE_LEASE_SECONDS",
     key: "endpointProbeLeaseSeconds",
     workers: ["gateway"],
@@ -3534,6 +3549,12 @@ export const GATEWAY_CROSS_CHECKS: readonly CrossCheck[] = [
   },
   {
     workers: ["gateway"],
+    names: ["ENDPOINT_PROBE_CEILING_SECONDS", "ENDPOINT_BREAKER_COOLDOWN_SECONDS"],
+    check: (a, b) => (a + b <= 3600 ? null : `${a} plus ENDPOINT_BREAKER_COOLDOWN_SECONDS (${b}) must be at most 3600: a tripped route is probed within the hour`),
+    source: "The probe ceiling and the cooldown together bound how long a tripped route waits for its first probe when no traffic can carry one.",
+  },
+  {
+    workers: ["gateway"],
     names: ["ENDPOINT_RECOVERY_WAIT_MS", "ENDPOINT_PROBE_LEASE_SECONDS"],
     check: (a, b) => (a <= b * 1000 ? null : `${a} must be at most ENDPOINT_PROBE_LEASE_SECONDS (${b} s)`),
     source: "A probe's lease bounds how long it is out; the server's EndpointRanker::new refuses recovery_wait_ms above recovery_lease_ms (ranking.rs).",
@@ -3769,6 +3790,7 @@ export interface GatewayConfig {
   readonly endpointBreakerStaleSeconds: number;
   readonly endpointBreakerMaxSamples: number;
   readonly endpointBreakerCooldownSeconds: number;
+  readonly endpointProbeCeilingSeconds: number;
   readonly endpointProbeLeaseSeconds: number;
   readonly endpointRecoverySuccesses: number;
   readonly endpointHealthSaveMs: number;

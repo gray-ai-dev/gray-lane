@@ -15,7 +15,7 @@ import { STACK_WIRE_ID_PATTERN } from "./stack-rules.ts";
  *     {"relay_id", "truncated": <bool>,
  *      "calls": [{"endpoint_id", "upstream_model", "at_ms", "fault": {"by", "why"}|null,
  *        "attempts": [{"n", "account_id"|null, "proxy_id"|null, "class", "code"|null, "status"|null,
- *                      "vendor_code"|null, "end"|null, "bytes"|null, "at_ms", "first_byte_ms"|null, "ms"|null}]}]}
+ *                      "vendor_code"|null, "end"|null, "bytes"|null, "at_ms", "first_byte_ms"|null, "ms"|null, "conn_reused"?: <bool>}]}]}
  *
  * The entry builds it in `record` from its calls' feed records, each stamped with its clock as it took it; `*_ms` are
  * offsets from the request's start. `fault` names whose the fault was beside what failed (`StackFault`'s `by` and
@@ -49,6 +49,7 @@ const attemptSchema = z
     at_ms: offset,
     first_byte_ms: offset.nullable(),
     ms: offset.nullable(),
+    conn_reused: z.boolean().optional(),
   })
   .strict();
 
@@ -91,6 +92,11 @@ export function fitStackTrace(trace: StackTrace): StackTrace {
     calls = last.attempts.length > 0 ? [...calls.slice(0, -1), { ...last, attempts: last.attempts.slice(0, -1) }] : calls.slice(0, -1);
   }
   return fitted();
+}
+
+/** `trace` without `conn_reused`, for a reader that does not know the member (its schema is strict). */
+export function withoutConnReused(trace: StackTrace): StackTrace {
+  return { ...trace, calls: trace.calls.map((c) => ({ ...c, attempts: c.attempts.map(({ conn_reused: _reused, ...a }) => a) })) };
 }
 
 /** The wire trace of `trace` (integers to bigints, the strict schema); a trace that is not its shape throws. */

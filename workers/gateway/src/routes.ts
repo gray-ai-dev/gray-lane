@@ -16,6 +16,8 @@ import {
   effectiveMetrics,
   excludesEveryRankedCandidate,
   failedConstraint,
+  preferredFloor,
+  routePreferenceOf,
   measurementKeySync,
   rankByUtility,
   rankedEstimate,
@@ -615,6 +617,10 @@ export interface UtilityAsk {
   readonly contextTokens: number | null;
   /** A generation API's request; else price only. */
   readonly generative: boolean;
+  /** The routes' draw factors for their relays' recent pre-dial declines, by endpoint id (@gray/routing `DeclineMemory`); none: 1. */
+  readonly drawFactors?: ReadonlyMap<string, number>;
+  /** The floor the operator's preferred routes are held to in place of the preset's own (`preferredAsk`); null or absent: the preset's. */
+  readonly preferredFloor?: number | null;
 }
 
 /** A request's routes as the formula reads them (`utilityRoutesOf`). */
@@ -641,7 +647,7 @@ export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Rout
   const ranker = rankerFor(snapshot, nowMs, feedAt);
   const of = (record: RouteRecord, price: RoutePrice): UtilityRoute => {
     const key = rankKeyOf(record, stream, regionOf?.(record));
-    return { key, endpointId: record.endpointId, operator: record.operator, protocol: record.protocol, price, summary: ranker.routeSummary(record.capacityKey), open: ranker.circuitOf(key, nowMs)?.open === true };
+    return { key, endpointId: record.endpointId, operator: record.operator, model: record.model, protocol: record.protocol, price, summary: ranker.routeSummary(record.capacityKey), open: ranker.circuitOf(key, nowMs)?.open === true };
   };
   const keyed = new Map<string, UtilityRoute>();
   for (const r of routes) {
@@ -656,7 +662,7 @@ export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Rout
 /** `route` passes the request's constraints and price cap (`failedConstraint`), as a due probe must (docs "Draw and order"). */
 export function passesConstraints(route: UtilityRoute, ask: UtilityAsk, routes: UtilityRoutes): boolean {
   const metrics = effectiveMetrics(route, routes.population, ask.policy, routes.feedAvailable);
-  return failedConstraint(route, metrics, { params: ask.params, reference: ask.reference, contextTokens: ask.contextTokens, generative: ask.generative, feedAvailable: routes.feedAvailable }) === null;
+  return failedConstraint(route, metrics, { params: ask.params, policy: ask.policy, reference: ask.reference, contextTokens: ask.contextTokens, generative: ask.generative, feedAvailable: routes.feedAvailable, preferredFloor: ask.preferredFloor ?? null }) === null;
 }
 
 /**
@@ -691,9 +697,9 @@ export function constraintsExcludeAll(snapshot: GatewaySnapshot, routes: readonl
   return excludesEveryRankedCandidate(input, resting) && !(relax && relaxedFloor(input, resting) !== null);
 }
 
-/** What the formula reads of `ask` over `u` (@gray/routing `UtilityInput`). */
-function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput {
-  return { params: ask.params, policy: ask.policy, seed: ask.seed, sessionHit: ask.sessionHit, candidates: u.routes, population: u.population, feedAvailable: u.feedAvailable, reference: ask.reference, contextTokens: ask.contextTokens, generative: ask.generative };
+/** What the formula reads of `ask` over `u` (@gray/routing `UtilityInput`): the one builder, for the order, the checks and the shares. */
+export function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput {
+  return { params: ask.params, policy: ask.policy, seed: ask.seed, sessionHit: ask.sessionHit, candidates: u.routes, population: u.population, feedAvailable: u.feedAvailable, reference: ask.reference, contextTokens: ask.contextTokens, generative: ask.generative, ...(ask.drawFactors === undefined ? {} : { drawFactors: ask.drawFactors }), preferredFloor: ask.preferredFloor ?? null };
 }
 
 /**
@@ -709,6 +715,25 @@ export function relaxedAsk(ask: UtilityAsk, u: UtilityRoutes, rests: RestView, n
 }
 
 /**
+ * `ask` with the floor its operator's preferred routes are held to while a route meets the preset's own (`floor`,
+ * inference/state.ts `presetFloor`; null when the request has none from its preset, a floor it states among them, which
+ * holds every route): @gray/routing `preferredFloor`, docs/utility-routing.md "Constraints and the price cap". `ask`
+ * itself when there is none. Carried on the ask like a relaxed floor, so the sizing, the formula, the session's route,
+ * the shares and a refit judge the same routes. Never with `relaxedAsk`: that one needs no route to meet the floor, this
+ * one a route that does.
+ */
+export function preferredAsk(ask: UtilityAsk, floor: number | null, u: UtilityRoutes, rests: RestView, nowMs: number): UtilityAsk {
+  if (floor === null) return ask;
+  const preferred = preferredFloor(utilityInputOf(ask, u), (key) => rests(key, nowMs) !== undefined);
+  return preferred === null ? ask : { ...ask, preferredFloor: preferred };
+}
+
+/** Whether the operator prefers one of `routes` (a weight above 1), which a preset's floor may then hold less (`preferredAsk`). */
+export function prefersAny(policy: RoutingPolicy, routes: readonly Route[]): boolean {
+  return routes.some((r) => routePreferenceOf(policy, r.record) > 1);
+}
+
+/**
  * Whether a refusal of `ranking` is its preset's own floor's while no route passes the other checks either (a relaxed
  * floor would serve none, `relaxedAsk` null): the request is then refused for the constraint that left nothing besides
  * the floor, the one its customer can change, and the caller ranks again without the floor (`unflooredAsk`) for that
@@ -719,13 +744,28 @@ export function floorHidesRefusal(ranking: UtilityRanking, relaxed: UtilityAsk |
 }
 
 /**
- * The ask a failover re-ranks the routes left with (`u`) once a relay declined the request (`declined`): when admission
- * relaxed the preset's own floor (`floorRelaxed`), that floor relaxed again over the routes left, so the routes only the
- * first relaxation left out (`DispatchPlan.afterDecline`) can be ranked; otherwise `ask` as it is.
+ * The ask a failover re-ranks the routes left with (`u`) once a relay declined the request (`declined`): the preset's own
+ * floor (`floor`, inference/state.ts `presetFloor`; null when the request has none from its preset) relaxed over the
+ * routes left when it alone leaves none, whether or not admission relaxed it, so the routes only that floor left out
+ * (`DispatchPlan.afterDecline`) can be ranked; otherwise `ask` as it is.
  */
-export function afterDeclineAsk(ask: UtilityAsk, floorRelaxed: { readonly floor: number; readonly limit: number } | null, declined: boolean, u: UtilityRoutes, rests: RestView, nowMs: number): UtilityAsk {
-  if (floorRelaxed === null || !declined) return ask;
-  return relaxedAsk({ ...ask, params: { ...ask.params, minAvailability: floorRelaxed.limit } }, u, rests, nowMs) ?? ask;
+export function afterDeclineAsk(ask: UtilityAsk, floor: number | null, declined: boolean, u: UtilityRoutes, rests: RestView, nowMs: number): UtilityAsk {
+  if (floor === null || !declined) return ask;
+  return relaxedAsk({ ...ask, params: { ...ask.params, minAvailability: floor } }, u, rests, nowMs) ?? ask;
+}
+
+/**
+ * Those of `routes` the ask's availability floor alone leaves out of `kept`: they pass every other constraint and the
+ * price cap (`passesConstraints` of `unflooredAsk`). It ranks nothing, so it draws nothing and leases no recovery probe.
+ */
+export function presetFloorAlone(routes: readonly Route[], kept: readonly Route[], ask: UtilityAsk, u: UtilityRoutes, stream: boolean, regionOf?: RankRegionOf): Route[] {
+  const keptIds = new Set(kept.map((r) => r.record.endpointId));
+  const unfloored = unflooredAsk(ask);
+  return routes.filter((r) => {
+    if (keptIds.has(r.record.endpointId)) return false;
+    const route = u.routes.find((x) => x.key === rankKeyOf(r.record, stream, regionOf?.(r.record)));
+    return route !== undefined && passesConstraints(route, unfloored, u);
+  });
 }
 
 /** `ask` without its `min_availability` (`floorHidesRefusal`). */
@@ -791,7 +831,7 @@ export async function rankUtility(
   const free = u.routes.filter((r) => rests(r.key, nowMs) === undefined);
   let closed = free.filter((r) => !r.open);
   const formula = closed.length > 0 ? closed : free;
-  const rank = (candidates: readonly UtilityRoute[]) => rankByUtility({ params: ask.params, policy: ask.policy, seed: ask.seed, sessionHit: ask.sessionHit, candidates, population: u.population, feedAvailable: u.feedAvailable, reference: ask.reference, contextTokens: ask.contextTokens, generative: ask.generative });
+  const rank = (candidates: readonly UtilityRoute[]) => rankByUtility({ ...utilityInputOf(ask, u), candidates });
   let utility = formula.length === 0 ? null : rank(formula);
   // The constraints and the price cap left no closed route: while an open one passes them, nothing is left out yet, and
   // the request ranks as when every candidate is open, the formula over every route that does not rest (the open ones

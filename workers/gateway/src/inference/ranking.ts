@@ -4,7 +4,7 @@
  */
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { CanonicalRequest } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, type RestView, type SessionRecord, type SessionRouteState, sessionRedraw, sessionSeed } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed } from "@gray/routing";
 import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
 import { workspaceHome } from "../account.ts";
 import { billedInputOf } from "../billed.ts";
@@ -12,15 +12,16 @@ import type { ParsedRequest } from "../parse.ts";
 import { orderPlan, planReasons, sessionState, steering } from "../plan-order.ts";
 import { isSessionDeclined, isolateSessions, planPreference, tierAdmitted, utilityRefusal } from "../preference.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
+import { isolateDeclines } from "../declines.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, poolRefusedFacts, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
 import { REST_EGRESS_REGION, recoveryRefusal, shardRestView } from "../rests.ts";
-import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf } from "../routes.ts";
+import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, preferredAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, routeServes } from "../snapshot.ts";
 import { agentThinking, opencodeAgent } from "../traffic-evidence.ts";
 import { type DispatchEnvRun, acquire, modelBlockGates } from "./dispatch-env.ts";
 import { noteRelaxable, unserved } from "./record.ts";
-import { rankingFeedAt } from "./state.ts";
+import { presetFloor, rankingFeedAt } from "./state.ts";
 import { requestDeadline } from "./request-body.ts";
 import { rankRegion } from "./stack-routes.ts";
 import { issuerRoutes } from "./tool-call-ids.ts";
@@ -47,7 +48,7 @@ export interface RankedPlan {
   readonly routes: Route[];
   readonly plan: AdmittedRoute<Route>[];
   readonly kept: readonly AdmittedRoute<Route>[];
-  /** The routes the preset's relaxed floor alone left out (`declineFailover`), in rank order: a relay's decline may go on to them. */
+  /** The routes the preset's availability floor alone left out (routes.ts `presetFloorAlone`): a relay's decline may go on to them. */
   readonly afterDecline: readonly AdmittedRoute<Route>[];
   readonly head: Promise<HeadPermit> | null;
   readonly home: ReturnType<typeof workspaceHome>;
@@ -103,6 +104,9 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const sessions = run.deps.sessions ?? isolateSessions(cfg);
   const record = run.routing.session === null ? null : sessions.get(key.workspaceId, run.routing.session.key, rankedAt, policy.sessionIdleMs);
   const sessionDeclined = record !== null && run.routing.session !== null && isSessionDeclined(sessions, key.workspaceId, run.routing.session.key, record);
+  // A relay's recent pre-dial declines draw its route a little less (the owner's 2026-12-08 rule; @gray/routing
+  // `declineDrawFactor`): read once here, for admission's draw and every refit of this request.
+  const drawFactors = (run.deps.declines ?? isolateDeclines()).factors(routes.map((r) => r.record), rankedAt);
   const strict: UtilityAsk = {
     params: rankedParams(run),
     policy,
@@ -111,13 +115,15 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
     generative: true,
+    ...(drawFactors === null ? {} : { drawFactors }),
   };
   // The preset's own floor alone leaves this model no route (`relaxedAsk`; a floor the request states never relaxes): the
   // first pass refuses the model as before and notes it, and the second pass, which runs only when the whole request
   // would otherwise be refused, ranks it with the floor relaxed (intake.ts; docs/utility-routing.md "Constraints and the
   // price cap"). Every read of the ask below, the session's route, the formula, the shares and a refit's, judges alike.
   const relaxed = run.routing.routingStated.minAvailability ? null : relaxedAsk(strict, utilityRoutes, rests, rankedAt);
-  const ask = run.routing.relaxFloor && relaxed !== null ? relaxed : strict;
+  // While a route meets that floor as it is, one the operator prefers may stand below it, within the policy's band.
+  const ask = run.routing.relaxFloor && relaxed !== null ? relaxed : preferredAsk(strict, presetFloor(run), utilityRoutes, rests, rankedAt);
   run.routing.floorRelaxed = ask === relaxed && relaxed !== null ? { floor: relaxed.params.minAvailability!, limit: strict.params.minAvailability! } : null;
   if (run.routing.floorRelaxed !== null) floorRelaxedLine(run, canonical.model, run.routing.floorRelaxed);
   // A previous session can have been lost to a constraint, not to the client's preference.
@@ -142,6 +148,10 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     const again = await rankUtility(snapshot, sizedRoutes, utilityRoutes, unflooredAsk(run.routing.utilityAsk), requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
     if (!again.ok) ranking = again;
   }
+  const weightOf = (rankKey: string) => {
+    const r = utilityRoutes.routes.find((x) => x.key === rankKey);
+    return r === undefined ? 1 : routePreferenceOf(policy, r);
+  };
   const endpointOf = (rankKey: string) => utilityRoutes.routes.find((r) => r.key === rankKey)?.endpointId ?? rankKey;
   // The formula left no route (a constraint, the price cap, no reference price): this model fails as the customer's
   // filters fail it, and a model listed next may still serve (docs "Constraints and the price cap", T21). The record
@@ -180,13 +190,14 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   run.routing.routingGroup = JSON.stringify([canonical.model, protocol, routingRegion, run.facts.stream === true, run.deps.region]);
   // The due probe goes first for a request that could choose it; the one permitted failover goes to an independent
   // operator, never a steered supplier's; a recovery probe goes only at the head.
-  // The routes the relaxed floor alone left out (screened out at pricing, `excluded`) are admitted beside the kept ones:
-  // only a relay's decline sends there, and only within the admitted bound (`admits`: `price_above_bound`).
-  const relaxedOut = run.routing.floorRelaxed === null || excluded.length === 0 ? [] : await declineFailover(snapshot, routes, utilityRoutes, run.routing.utilityAsk, ranking.kept, requestKey, rankedAt, rests, stream, run.rankRegionOf, feedAt);
-  const admitted = admitDispatch(run, snapshot, routes, [...ranking.kept, ...relaxedOut]);
+  // The routes the preset's own floor alone left out, relaxed or not (screened out at pricing, `excluded`), are admitted
+  // beside the kept ones: only a relay's decline, which says nothing of availability, sends there, and only within the
+  // admitted bound (`price_above_bound`). A floor the request states leaves its routes out for good (`presetFloor`).
+  const floorOut = presetFloor(run) === null || excluded.length === 0 ? [] : presetFloorAlone(routes, ranking.kept, run.routing.utilityAsk, utilityRoutes, stream, run.rankRegionOf);
+  const admitted = admitDispatch(run, snapshot, routes, [...ranking.kept, ...floorOut]);
   const keptIds = new Set(ranking.kept.map((r) => r.record.endpointId));
   const kept = admitted.filter((r) => keptIds.has(r.record.endpointId));
-  const afterDecline = relaxedOut.map((out) => admitted.find((r) => r.record.endpointId === out.record.endpointId)).filter((r): r is AdmittedRoute<Route> => r !== undefined);
+  const afterDecline = floorOut.map((out) => admitted.find((r) => r.record.endpointId === out.record.endpointId)).filter((r): r is AdmittedRoute<Route> => r !== undefined);
   const leases = routeProbeLeases(snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt);
   const ordered = await orderPlan<AdmittedRoute<Route>>(order, new Map(kept.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
   await run.routing.heldProbe.hold(ordered.leased, leases, requestKey);
@@ -232,7 +243,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
           endpointOf,
           (rankKey) => utilityRoutes.routes.find((r) => r.key === rankKey)?.summary?.ttftCount ?? 0,
           run.routing.routingParams.ttftPercentile,
-          (rankKey) => planReasons(rankKey, endpointOf(rankKey), { session: steered.sessionTarget, probe: ordered.leased, unselected: formula.evidence.unselected ? (formula.order[0] ?? null) : null, named: (id) => plan.some((r) => r.record.endpointId === id && preference.position(r) !== undefined), steered: ordered.steeredRoutes }),
+          (rankKey) => planReasons(rankKey, endpointOf(rankKey), { session: steered.sessionTarget, probe: ordered.leased, unselected: formula.evidence.unselected ? (formula.order[0] ?? null) : null, named: (id) => plan.some((r) => r.record.endpointId === id && preference.position(r) !== undefined), steered: ordered.steeredRoutes, weight: weightOf(rankKey), drawFactor: drawFactors?.get(endpointOf(rankKey)) ?? 1 }),
         );
   // The routing record's facts (request-routing.ts): the plan, the session record ranked with (its provider's supplier
   // by its endpoint's operator, none once the snapshot no longer names it) and each formula candidate's first-choice share.
@@ -265,34 +276,6 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const home = workspaceHome(snapshot, key.workspaceId);
   const headPermit = head === null || run.lane !== null ? null : acquire(run, head, requestKey, bodyRead, answerBudget, { first: true });
   return { routes: sizedRoutes, plan, kept, afterDecline, head: headPermit, home };
-}
-
-/**
- * The routes a relay's pre-dial decline may go on to beyond `kept` when the preset's availability floor was relaxed
- * (`floorRelaxed`): those the formula keeps without that floor and the relaxed floor alone left out, in the formula's
- * order. On 2026-12-13 both relays of a model sat under the interactive preset's floor; the relaxed floor kept the one
- * nearer it, so when that relay declined (it never failed) the request had no route left and ended 502 although the
- * other relay was free. A floor the request states never relaxes, so it never gets here; every other check holds.
- */
-async function declineFailover(
-  snapshot: GatewaySnapshot,
-  routes: Route[],
-  u: UtilityRoutes,
-  ask: UtilityAsk,
-  kept: readonly Route[],
-  requestKey: string,
-  rankedAt: number,
-  rests: RestView,
-  stream: boolean,
-  rankRegionOf: RankingRun["rankRegionOf"],
-  feedAt: number,
-): Promise<Route[]> {
-  // Only the floor is dropped: every other check of the ask (a stated TTFT, the price cap, ...) still leaves its routes out,
-  // and the formula's order holds only the routes it keeps (`rankUtility`).
-  const unfloored = await rankUtility(snapshot, routes, u, unflooredAsk(ask), requestKey, rankedAt, rests, stream, true, rankRegionOf, feedAt);
-  if (!unfloored.ok) return [];
-  const keptIds = new Set(kept.map((r) => r.record.endpointId));
-  return unfloored.ordered.filter((r) => !keptIds.has(r.record.endpointId));
 }
 
 /**

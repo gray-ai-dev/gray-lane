@@ -198,7 +198,9 @@ export function mapSnapshot(snapshot: Snapshot): ReturnType<typeof gatewaySnapsh
   // entry's own rule needs none), no content recipients (L3's lane mode). gray-jobs publishes one snapshot with every kind; the main mode here would leave the lane
   // no relay.
   const mapped = gatewaySnapshotOf(snapshot, "lane");
-  assertLaneSnapshot(mapped.version, mapped.routes, mapped.translation, Object.keys(mapped.contentRecipients).length);
+  // The reserved routes (`poolRoutes`) are held to the same rule as the public ones: a lane relay's, or an endpoint
+  // route the entry serves (a Direct API endpoint bound to a pool).
+  assertLaneSnapshot(mapped.version, [...mapped.routes, ...(mapped.poolRoutes ?? [])], mapped.translation, Object.keys(mapped.contentRecipients).length);
   return mapped;
 }
 

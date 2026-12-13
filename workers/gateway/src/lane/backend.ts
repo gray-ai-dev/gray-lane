@@ -21,6 +21,7 @@ import {
   peerErrorHeadersOf,
   peerReadsOf,
   stackTraceDtoOf,
+  withoutConnReused,
   type PeerEndDto,
   type PeerEnvelopeDto,
   type PeerErrorHeadersDto,
@@ -392,6 +393,8 @@ class BackendRun {
   readonly #readsDeclineHeld: boolean;
   /** The entry named `check_failed`: it reads `EGRESS_CHECK_FAILED_CODE` on a `not_dialed` end. */
   readonly #readsCheckFailed: boolean;
+  /** The entry named `conn_reused`: it reads the member on the attempts of `end.trace`. */
+  readonly #readsConnReused: boolean;
   /**
    * A buffered Codex hop (D129): its vendor is asked for a stream (stack-rewrite.ts), decided before the call goes, so
    * a dialed call that failed before any read says so too (`#end`).
@@ -434,6 +437,7 @@ class BackendRun {
     this.#readsDeclineStatus = reads.has("decline_status");
     this.#readsDeclineHeld = reads.has("decline_held");
     this.#readsCheckFailed = reads.has("check_failed");
+    this.#readsConnReused = reads.has("conn_reused");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
     // it, not once a full queue stopped it (case B, 2026-11-26), so the signal is what tells the hop left.
     this.#presence = new ClientPresence(input.request.signal, input.clock, 0);
@@ -656,7 +660,7 @@ class BackendRun {
     if (call === null || relayId === null) return null;
     try {
       const trace = stackTraceOf({ relayId, requestStart: call.startedAt, calls: [call] });
-      return trace === null ? null : stackTraceDtoOf(fitStackTrace(trace));
+      return trace === null ? null : stackTraceDtoOf(fitStackTrace(this.#readsConnReused ? trace : withoutConnReused(trace)));
     } catch (error) {
       emitStructuredLog({ level: "error", event: "lane_stack_trace_failed", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }, { stream: "error" });
       return null;

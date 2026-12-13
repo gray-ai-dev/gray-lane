@@ -82,7 +82,7 @@ export interface DispatchPlan {
   readonly eligible: readonly Route[];
   /**
    * The routes that may serve it besides `eligible` once a relay declined it before any vendor call (`declinedAttempts`):
-   * those only the preset's relaxed availability floor left out, in rank order (inference ranking.ts `declineFailover`).
+   * those only the preset's own availability floor left out, relaxed or not (routes.ts `presetFloorAlone`).
    * A decline is the relay's choice, never a failure, and the request goes on to the next route that may serve it.
    */
   readonly afterDecline?: readonly Route[];
@@ -335,16 +335,29 @@ export const PERMIT_SATURATION_RETRY_AFTER_S = 2n;
  *    `ENDPOINT_REPORT_MS`;
  * 2. a shard answered `busy` while its route's root storage was restarting (`rebuildingMs`, docs/request-path-availability.md M12);
  * 3. at least one candidate route was passed over for permit saturation (`Dispatcher.permitSaturated`): Gray's own
- *    offer concurrency cap was hit, so a short `PERMIT_SATURATION_RETRY_AFTER_S` (2 s) lets callers back off cleanly.
+ *    offer concurrency cap was hit, so a short `PERMIT_SATURATION_RETRY_AFTER_S` (2 s) lets callers back off cleanly;
+ * 4. an eligible route was left out because its circuit was open or it rested (`recoveryMs`, `recoveryLeftMs`): the
+ *    wait until the first such route may serve again, never longer than the cooldown actually left. With permit
+ *    saturation too, the shorter of the two.
  *
  * Non-capacity refusals (inactive routes, quotes above the admitted bound, lane policy/account/stack skips, or an empty
  * plan) keep no `Retry-After`.
  */
-export function noRouteRetryAfter(error: ApiError, d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null): ApiError {
+export function noRouteRetryAfter(error: ApiError, d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null, recoveryMs: number | null = null): ApiError {
   if (d.shardsUnanswered()) return error.withRetryAfter(retryAfterSeconds(cfg.endpointReportMs));
   if (rebuildingMs !== null) return error.withRetryAfter(retryAfterSeconds(rebuildingMs));
-  if (d.permitSaturated()) return error.withRetryAfter(PERMIT_SATURATION_RETRY_AFTER_S);
+  const recovery = recoveryMs === null ? null : retryAfterSeconds(recoveryMs);
+  if (d.permitSaturated()) return error.withRetryAfter(recovery !== null && recovery < PERMIT_SATURATION_RETRY_AFTER_S ? recovery : PERMIT_SATURATION_RETRY_AFTER_S);
+  if (recovery !== null) return error.withRetryAfter(recovery);
   return error;
+}
+
+/**
+ * The wait, in ms from `nowMs`, until the first route its circuit or a rest kept out of the request may serve again
+ * (`recoveryEnds`: endpoint id -> the moment its shard named), or null when no route was kept out with a known end.
+ */
+export function recoveryLeftMs(ends: ReadonlyMap<string, number>, nowMs: number): number | null {
+  return ends.size === 0 ? null : Math.max(0, Math.min(...ends.values()) - nowMs);
 }
 
 /**
@@ -352,19 +365,20 @@ export function noRouteRetryAfter(error: ApiError, d: Dispatcher, cfg: { readonl
  * call (`Dispatcher.declinedEveryAttempt`): no vendor was dialed, so it is no provider error but the relays' capacity,
  * and the client gets what a request no route could take gets, 503 `provider_capacity_or_quote_unavailable`, through
  * `noRouteRetryAfter`. The owner's rule (2026-12-10): when Gray cannot serve, failover first, then 503 with Retry-After.
- * When `noRouteRetryAfter` names no wait, the Retry-After is the least wait a pacing decline stated (at most
- * `CLIENT_RETRY_AFTER_MAX_SECONDS`), else the bare decline's default (`LARGE_BODY_RETRY_AFTER_SECONDS`, as
- * `stackPeerCapacityError`). A more specific answer `lastError` already gave a decline (503 for a held model, a pinned
+ * When `noRouteRetryAfter` names no wait for shards or permits, the declines' wait is the least a pacing decline stated
+ * (at most `CLIENT_RETRY_AFTER_MAX_SECONDS`), else the bare decline's default (`LARGE_BODY_RETRY_AFTER_SECONDS`, as
+ * `stackPeerCapacityError`); a route its circuit or a rest kept out that may serve sooner (`recoveryMs`) shortens it,
+ * never lengthens it. A more specific answer `lastError` already gave a decline (503 for a held model, a pinned
  * continuation or the model unavailable at every route; 429 with the stated pacing wait) stands. Any request with an
  * attempt that reached a vendor, or failed otherwise, keeps `told`. Declines count in no breaker; nothing is billed.
  */
-export function declinedEverywhereAnswer(told: ApiError, d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null): ApiError {
+export function declinedEverywhereAnswer(told: ApiError, d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null, recoveryMs: number | null = null): ApiError {
   if (!d.declinedEveryAttempt() || told.status === 503 || told.status === 429) return told;
   const error = noRouteRetryAfter(new ApiError(503, "provider_capacity_or_quote_unavailable"), d, cfg, rebuildingMs);
   if (error.retryAfter !== undefined) return error;
   const pacingMs = d.tried.leastRetryAfterMs;
-  const seconds = pacingMs === undefined ? BigInt(LARGE_BODY_RETRY_AFTER_SECONDS) : retryAfterSeconds(Math.min(pacingMs, CLIENT_RETRY_AFTER_MAX_SECONDS * 1000));
-  return error.withRetryAfter(seconds);
+  const declineMs = pacingMs === undefined ? LARGE_BODY_RETRY_AFTER_SECONDS * 1000 : Math.min(pacingMs, CLIENT_RETRY_AFTER_MAX_SECONDS * 1000);
+  return error.withRetryAfter(retryAfterSeconds(recoveryMs === null ? declineMs : Math.min(declineMs, recoveryMs)));
 }
 
 /**
@@ -959,7 +973,7 @@ export class Dispatcher {
 
   /**
    * Every route that may serve the request now: the plan's eligible routes, and once a relay declined it before any
-   * vendor call, the routes only the preset's relaxed floor left out (`DispatchPlan.afterDecline`), after them.
+   * vendor call, the routes only the preset's floor left out (`DispatchPlan.afterDecline`), after them.
    */
   eligible(): readonly Route[] {
     const more = this.plan.afterDecline;

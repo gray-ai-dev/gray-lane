@@ -113,7 +113,39 @@ export interface RoutingPolicy {
   readonly presets: Readonly<Record<Preset, PresetValues>>;
   /** Operator overrides of the reference price, by model, in micro-USD per million tokens. */
   readonly referencePrices: Readonly<Record<string, ReferencePriceValues>>;
+  /**
+   * The operator's preference weights (docs "Score", `route_preference`), by endpoint id or supplier (operator) id, each
+   * with weights per model if it states them (`routePreferenceOf` resolves a route's). `ln w` is added to the route's
+   * score. A route above 1 may also stand below its preset's own availability floor (`preferredFloor`); no other check
+   * gives way to a weight. Each weight is within `ROUTE_PREFERENCE_BOUNDS`.
+   */
+  readonly routePreference: Readonly<Record<string, RoutePreference>>;
+  /** How far a preset's own floor relaxes when it alone leaves a model no route (docs "Constraints and the price cap", `relaxedFloor`). */
+  readonly relaxedFloor: RelaxedFloorRule;
 }
+
+/**
+ * The relaxed preset floor's band (docs "Constraints and the price cap"): the floor relaxes to `band` below the highest
+ * availability among the routes that pass every other check, but never below `min`; the best of them is always kept,
+ * as before the band. The default band is 0, the floor at the best availability: a release changes no routing, an
+ * operator's policy does. A preferred route below a floor another route meets is held to the same band and minimum
+ * (`preferredFloor`).
+ */
+export interface RelaxedFloorRule {
+  /** Availability below the best route's that still keeps a route; [0, 0.5]. */
+  readonly band: number;
+  /** The lowest the band reaches; [0, 1]. A best route below it is still kept, alone with its ties. */
+  readonly min: number;
+}
+
+/** What `route_preference` states of one endpoint or supplier: its weight for every model (null: none stated), and per model. */
+export interface RoutePreference {
+  readonly weight: number | null;
+  readonly models: Readonly<Record<string, number>>;
+}
+
+/** The least and the most a route preference weight may be (`route_preference`). */
+export const ROUTE_PREFERENCE_BOUNDS: readonly [least: number, most: number] = [0.25, 4];
 
 export interface StartRules {
   readonly discount: number;
@@ -161,6 +193,8 @@ export const DEFAULT_ROUTING_POLICY: RoutingPolicy = {
   record: { halfLifeTtftMs: 3_600_000, halfLifeTpsMs: 3_600_000, halfLifeAvailMs: 86_400_000, floorTtft: 50, floorTps: 50, floorAvail: 0, maxRateTps: 5000, unmeasuredInflight: 20 },
   presets: DEFAULT_PRESETS,
   referencePrices: {},
+  routePreference: {},
+  relaxedFloor: { band: 0, min: 0.9 },
 };
 
 /** The long record of one route (one endpoint root: endpoint + model + protocol), docs "The long record". */
@@ -275,6 +309,8 @@ export interface UtilityRoute {
   readonly endpointId: string;
   /** The supplier workspace that runs it (one draw share, one start-value vote). */
   readonly operator: string;
+  /** The model it serves as customers name it: what a preference weight per model matches. */
+  readonly model: string;
   /** Its own protocol: the start values' population is the same model and protocol. */
   readonly protocol: string;
   readonly price: RoutePrice;
@@ -308,6 +344,18 @@ export interface UtilityInput {
   readonly contextTokens: number | null;
   /** A streaming generation API (else price only, docs "Score"). */
   readonly generative: boolean;
+  /**
+   * Each route's draw factor for its relay's recent pre-dial declines (`declineDrawFactor`, docs "Draw and order"), by
+   * endpoint id; a route absent, or no map, draws at 1. It scales the route's weight in W only: never its score, a
+   * check, or whether it is in W.
+   */
+  readonly drawFactors?: ReadonlyMap<string, number>;
+  /**
+   * The availability a route the operator prefers (a weight above 1) is held to in place of `params.minAvailability`,
+   * when that is the preset's own (`preferredFloor`); null or absent: every route is held to the same floor. The caller
+   * computes it once per ranking and never for a floor the request states.
+   */
+  readonly preferredFloor?: number | null;
 }
 
 /** One candidate's part of the evidence. */

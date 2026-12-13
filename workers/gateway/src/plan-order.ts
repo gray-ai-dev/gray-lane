@@ -419,12 +419,14 @@ export async function settleHead<R extends PlanRoute>(
  * The plan's reasons for the route at `rankKey` (endpoint `id`) among the record's candidates (docs/utility-routing.md
  * "Evidence"; inference.rs `plan_reasons`), in this order: `session` (the session's provider the plan went back to),
  * `probe` (the head's lease), `unselected` (the formula's unselected share moved it first), `order` (the customer's order
- * names it), `account_block_steered` (a block steered the request away from its supplier).
+ * names it), `account_block_steered` (a block steered the request away from its supplier), `preference:<w>` (the
+ * operator's weight, when it is not 1) and `decline_factor:<f>` (its draw factor for its relay's recent declines, three
+ * decimals, when below 1).
  */
 export function planReasons(
   rankKey: string,
   id: string,
-  plan: { readonly session: string | null; readonly probe: string | null; readonly unselected: string | null; readonly named: (id: string) => boolean; readonly steered: readonly string[] },
+  plan: { readonly session: string | null; readonly probe: string | null; readonly unselected: string | null; readonly named: (id: string) => boolean; readonly steered: readonly string[]; readonly weight?: number; readonly drawFactor?: number },
 ): string[] {
   const reasons: string[] = [];
   if (plan.session === id) reasons.push("session");
@@ -432,5 +434,7 @@ export function planReasons(
   if (plan.unselected === rankKey) reasons.push("unselected");
   if (plan.named(id)) reasons.push("order");
   if (plan.steered.includes(id)) reasons.push("account_block_steered");
+  if (plan.weight !== undefined && plan.weight !== 1) reasons.push(`preference:${plan.weight}`);
+  if (plan.drawFactor !== undefined && plan.drawFactor < 1) reasons.push(`decline_factor:${plan.drawFactor.toFixed(3)}`);
   return reasons;
 }

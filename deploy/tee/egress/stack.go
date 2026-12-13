@@ -221,6 +221,9 @@ type stackAttempt struct {
 	status     int
 	vendorCode string
 	class      string
+	// connReused is whether the call went out on a connection that had carried one before; nil until it got one. The
+	// transport's goroutine writes it.
+	connReused atomic.Pointer[bool]
 }
 
 // answered records the reading of an attempt's vendor answer: vendorCode and class "" for a 2xx.
@@ -238,6 +241,7 @@ func (attempt *stackAttempt) endOf(reason string, streamFailed bool) feedEnd {
 		code := attempt.vendorCode
 		end.VendorCode = &code
 	}
+	end.ConnReused = attempt.connReused.Load()
 	return end
 }
 
@@ -841,6 +845,9 @@ type feedEnd struct {
 	Bytes      int64   `json:"bytes"`
 	Class      string  `json:"class"`
 	VendorCode *string `json:"vendor_code"`
+	// ConnReused tells a vendor_reset of a connection that sat idle from one of a connection just made; absent when the
+	// call ended before it had one.
+	ConnReused *bool `json:"conn_reused,omitempty"`
 }
 
 type feedDone struct {

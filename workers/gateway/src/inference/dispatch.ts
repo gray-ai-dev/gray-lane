@@ -12,7 +12,7 @@ import { generatedIdSeed } from "@gray/ledger-keys";
 import { type BodyLayout, type ClientBody, Overlay, type ScrubSpan, attemptOverlay, countCanonicalRequestInputTokens, locateMembers, scrubNative } from "@gray/protocol";
 import type { StreamStage } from "@gray/translation";
 import { ClientStream, keepAliveFrame } from "../client.ts";
-import { declinedEverywhereAnswer, Dispatcher, noAttemptError, noRouteRetryAfter } from "../dispatcher.ts";
+import { declinedEverywhereAnswer, Dispatcher, noAttemptError, noRouteRetryAfter, recoveryLeftMs } from "../dispatcher.ts";
 import type { FragmentUse, StreamInspector } from "../gate.ts";
 import { LANE_CODES } from "../lane/hooks.ts";
 import { STACK_KEEP_ALIVE } from "../lane/stack.ts";
@@ -492,8 +492,9 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
       // the Retry-After, when a shard said it; none is invented when none did (the server's
       // `recovery_retry_after`, set only with a cooldown's or a probe's end).
       error = new ApiError(503, "all_endpoints_in_recovery");
-      if (run.admitting.recoveryEnds.size > 0) {
-        const seconds = retryAfterSeconds(Math.max(0, Math.min(...run.admitting.recoveryEnds.values()) - run.deps.clock()));
+      const recoveryMs = recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock());
+      if (recoveryMs !== null) {
+        const seconds = retryAfterSeconds(recoveryMs);
         run.admitting.recoveryRetryAfterS = Number(seconds);
         error = error.withRetryAfter(seconds);
       }
@@ -504,7 +505,8 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
         return { error, left: false, next: false, unrouted: true };
       }
     } else {
-      error = noRouteRetryAfter(new ApiError(none.status, none.code), d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()));
+      // A route its circuit or a rest kept out: the Retry-After is no later than when the first one may serve again.
+      error = noRouteRetryAfter(new ApiError(none.status, none.code), d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock()));
     }
     if (error.status === 503) noteNoAttemptRefusal(run, d, s, error);
   } else if (s.vendorAnswer === true && s.error !== undefined) {
@@ -526,7 +528,7 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
     error = new ApiError(503, "provider_capacity_or_quote_unavailable");
   } else {
     // Every attempt a relay's decline before any vendor call: the relays' capacity, not a provider's error (`declinedEverywhereAnswer`).
-    error = declinedEverywhereAnswer(d.lastError()!, d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()));
+    error = declinedEverywhereAnswer(d.lastError()!, d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock()));
   }
   // The next model the customer listed may serve the request: the dispatcher gave up for this model alone,
   // and the client has no headers yet. Private-pool requests never fall back to a later model.

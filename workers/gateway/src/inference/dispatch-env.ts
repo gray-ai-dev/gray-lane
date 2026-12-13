@@ -23,7 +23,7 @@ import { type BodyLimitsRun, overRequestLimit } from "./body-limits.ts";
 import { laneAccountPool, lanePolicyStep } from "./lane-attempt.ts";
 import { unsentOutcome } from "./settle-pure.ts";
 import { rankRegion } from "./stack-routes.ts";
-import { type RecordedDispatchSkip, rankingFeedAt } from "./state.ts";
+import { type RecordedDispatchSkip, presetFloor, rankingFeedAt } from "./state.ts";
 import type { Acquired, Dispatch, HeadPermit, Prepared, RepeatTicket } from "./types.ts";
 import { requestDeadline } from "./request-body.ts";
 
@@ -290,9 +290,9 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       const stream = run.facts.stream === true;
       const asked = run.routing.utilityAsk;
       const u = asked === null ? null : utilityRoutesOf(o.snapshot, remaining, rankedAt, stream, run.rankRegionOf, feedAt);
-      // After a relay's decline the routes only the relaxed floor left out may serve (`DispatchPlan.afterDecline`): the
-      // preset's floor relaxes again over the routes left, so the next of them in rank order takes the request.
-      const ask = asked === null || u === null ? asked : afterDeclineAsk(asked, run.routing.floorRelaxed, d.tried.declinedAttempts > 0, u, rests, rankedAt);
+      // After a relay's decline the routes only the preset's floor left out may serve (`DispatchPlan.afterDecline`): that
+      // floor relaxes over the routes left when none of them passes it, whether or not admission relaxed it.
+      const ask = asked === null || u === null ? asked : afterDeclineAsk(asked, presetFloor(run), d.tried.declinedAttempts > 0, u, rests, rankedAt);
       const ranking = u === null || ask === null ? { ok: true as const, ...(await rankDetailed(o.snapshot, remaining, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt)) } : await rankUtility(o.snapshot, remaining, u, ask, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
       run.routing.ranked = rankedWith(o.snapshot, rankedAt, feedAt);
       // The failover's own estimates of the routes it ranks, none where it read none (r29).

@@ -22,7 +22,8 @@ export function laneEndpointRoute(run: CountRunCore, route: RouteRecord): boolea
 
 export async function laneEndpointKey(run: CountRunCore, route: RouteRecord, deadline: number): Promise<string | null> {
   const keys = run.lane?.endpointCredentials;
-  if (keys === undefined) return null;
+  // A route reserved for a group is never a count's (its routes are the public ones): no key for it.
+  if (keys === undefined || route.reservedFor !== undefined) return null;
   const budgetMs = Math.max(0, Math.min(LANE_BRIDGE_CALL_MS, deadline - run.deps.clock()));
   try {
     return await keys.credential(route.endpointId, route.credentialGeneration, budgetMs);

@@ -74,6 +74,12 @@ const (
 	minIdleConnTimeout     = 10 * time.Minute // UPSTREAM_SILENCE_MS default
 	maxIdleConnTimeout     = time.Hour        // STREAM_TOTAL_SECONDS max
 
+	// The idle timeout of a vendor connection through an account's proxy, where the far end gives up first. Read in
+	// production over 7 days to 2026-12-13, on the calls that took a pooled connection: 4 of 4,757 idle under 5 minutes
+	// were dead, 152 of 281 idle longer (none of 5,687 calls on direct connections). 4 minutes leaves a minute before
+	// that, and is below minIdleConnTimeout on purpose: it bounds only the time between calls, never a quiet answer.
+	proxiedIdleConnTimeout = 4 * time.Minute
+
 	// requestReadTimeout bounds reading one request's headers and body from
 	// workerd over the local socket. It is the gateway's REQUEST_BODY_MS, so the
 	// sidecar does not give up on a body the gateway is still waiting for.
@@ -246,6 +252,8 @@ type config struct {
 	tlsHandshakeTimeout   time.Duration
 	responseHeaderTimeout time.Duration
 	idleConnTimeout       time.Duration
+	// proxiedIdleConnTimeout replaces idleConnTimeout on connections through a proxy when it is shorter (proxied).
+	proxiedIdleConnTimeout time.Duration
 	// relayListen is S14's relay listener (an IP literal and a port); empty means no relay stack,
 	// and then the unix socket has no control API either.
 	relayListen         string
@@ -324,6 +332,7 @@ func defaultConfig() config {
 		tlsHandshakeTimeout:                defaultPhaseTimeout,
 		responseHeaderTimeout:              defaultPhaseTimeout,
 		idleConnTimeout:                    defaultIdleConnTimeout,
+		proxiedIdleConnTimeout:             proxiedIdleConnTimeout,
 		stackMaxRequests:                   defaultStackMaxRequests,
 		stackMaxBytes:                      defaultStackMaxBytes,
 		stackMaxAnswerBytes:                defaultStackMaxAnswerBytes,
@@ -603,4 +612,12 @@ func validRelayListen(address string) bool {
 	}
 	number, err := strconv.Atoi(port)
 	return err == nil && number >= 1 && number <= 65535 && strconv.Itoa(number) == port
+}
+
+// proxied is c for vendor connections through an account's proxy: the shorter idle timeout.
+func (c config) proxied() config {
+	if c.proxiedIdleConnTimeout > 0 && (c.idleConnTimeout <= 0 || c.proxiedIdleConnTimeout < c.idleConnTimeout) {
+		c.idleConnTimeout = c.proxiedIdleConnTimeout
+	}
+	return c
 }

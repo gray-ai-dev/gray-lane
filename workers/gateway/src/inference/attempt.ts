@@ -18,6 +18,7 @@ import { planOverlay, planRewrites } from "../lane/plan.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
 import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined } from "../preference.ts";
+import { isolateDeclines } from "../declines.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { type Route, probeLeases, rankKeyOf } from "../routes.ts";
 import { attemptMeasures, attemptRouteCode, countedChecks, dispatchRecord, unbudgeted } from "../sinks.ts";
@@ -69,6 +70,12 @@ export function endAttempt(run: AttemptRun, attempt: Attempt, outcome: EndpointO
   if (run.admitting.current === attempt) run.admitting.current = null;
   const record = attempt.route.record;
   const answered = facts.answered === true;
+  // A relay's pre-dial decline draws its route a little less in this isolate's next rankings, for 15 minutes at most
+  // (declines.ts; the owner's 2026-12-08 rule): never a failure, a rest or an exclusion. Gray's own model check declined
+  // says no customer was: a relay that takes one client alone declines every check.
+  if (outcome.kind === "not_counted" && (outcome.reason === "relay_declined" || outcome.reason === "relay_pacing_declined") && !run.caller.modelCheck) {
+    (run.deps.declines ?? isolateDeclines()).declined(record.endpointId, record.model, run.deps.clock());
+  }
   // An attempt at the session's provider that did not succeed: the session's route failed this request
   // (docs/utility-routing.md "Sessions", `failed`). A pre-dial `relay_declined` / `relay_pacing_declined`
   // invalidates the pin on this isolate so the next turn redraws instead of staying glued to the declining route.

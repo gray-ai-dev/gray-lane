@@ -1,5 +1,5 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { asNumber, bridgeCall, laneEventsDtoOf, laneIndexMessageDtoOf, lanePointsDtoOf, laneServiceEventsDtoOf, RECORDS_TARGET } from "@gray/lane-wire";
+import { asNumber, bridgeCall, laneEventsDtoOf, laneIndexMessageDtoOf, lanePointsDtoOf, laneServiceEventsDtoOf, RECORDS_TARGET, withoutConnReused } from "@gray/lane-wire";
 import { deliveredImagesOf, type RouteAttempt } from "@gray/request-index";
 import type { RequestIndexMessage, Sinks } from "../../sinks.ts";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
@@ -91,6 +91,10 @@ const withoutDeclineStatus = ({ declineStatus: _declineStatus, ...a }: RouteAtte
 /** A row whose document carries `declineStatus` on any route attempt. */
 const hasDeclineStatus = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.declineStatus !== undefined) === true;
 
+/** A row whose stack trace carries `conn_reused` on an attempt: a bridge before 2026-12-13 refuses it. */
+const hasConnReused = (row: RequestIndexMessage["rows"][number]): boolean =>
+  row.stackTrace?.calls.some((c) => c.attempts.some((a) => a.conn_reused !== undefined)) === true;
+
 /** A row whose routing record carries `pool_fallback` (design note item 8): a bridge before it refuses it. */
 const hasPoolFallback = (row: RequestIndexMessage["rows"][number]): boolean =>
   row.routing !== undefined && row.routing !== null && Object.hasOwn(row.routing, "pool_fallback");
@@ -119,11 +123,12 @@ function withoutDispatchSkip<R extends object>(routing: R): R {
 }
 
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "conn_reused" | "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
- * was taken, the newest member first: `pool_refusal` on `routing` (a bridge before a pool's refusal reason),
+ * was taken, the newest member first: `conn_reused` on its stack trace's attempts (a bridge before 2026-12-13),
+ * `pool_refusal` on `routing` (a bridge before a pool's refusal reason),
  * its route attempts' `declineStatus` (a bridge before 2026-12-12 refuses it),
  * `pool_fallback` on `routing` (a bridge before the dark pool lane fallback),
  * `dispatch_skip` on `routing`, `freeDisconnectClass` (#1691 / Z26), its route
@@ -141,6 +146,9 @@ type Downgrade = "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(hasConnReused)) {
+    return { message: rows((row) => (hasConnReused(row) ? { ...row, stackTrace: withoutConnReused(row.stackTrace!) } : row)), downgrade: "conn_reused" };
+  }
   if (message.rows.some(hasPoolRefusal)) {
     return { message: rows((row) => (hasPoolRefusal(row) ? { ...row, routing: withoutPoolRefusal(row.routing!) } : row)), downgrade: "pool_refusal" };
   }

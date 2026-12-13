@@ -2034,7 +2034,8 @@ export {
 export * from "./utility-types.ts";
 export { BUFFERED, isBufferedPoint, type BufferedFigures, type BufferedPoint, type RecordedEstimate } from "@gray/perf-metrics";
 export { modeSourceOf, parseRoutingRequest, resolveRoutingParams, takeRouting, type ModeSource, type RoutingTaken } from "./params.ts";
-export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, drawNumber, effectiveMetrics, excludesEveryRankedCandidate, failedConstraint, lnUtility, rankByUtility, rankedEstimate, relaxedFloor, workloadCost } from "./utility.ts";
+export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, bandedFloor, drawNumber, effectiveMetrics, excludesEveryRankedCandidate, failedConstraint, lnUtility, rankByUtility, rankedEstimate, preferredFloor, relaxedFloor, routePreferenceOf, workloadCost } from "./utility.ts";
+export { DECLINE_MEMORY_PER_ROUTE, DECLINE_MEMORY_ROUTES, DECLINE_WEIGHT_FLOOR, DECLINE_WEIGHT_STEP, DECLINE_WEIGHT_WINDOW_MS, DeclineMemory, declineDrawFactor } from "./decline-weight.ts";
 export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, mergeDelta, recordFromJson, reviseEstimate, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
 export { SessionStore, sessionKey, sessionRedraw, sessionSeed, type SessionRecord, type SessionRouteState } from "./session.ts";
 export { catalogReferencePrice, recordParamsOf, recordParamsWithinBounds, referencePricesOf, routingPolicyDocument, routingPolicyOf, routingPolicyOfText, tauOf, type CatalogPricing, type PolicyRead } from "./policy.ts";

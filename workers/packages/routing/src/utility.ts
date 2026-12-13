@@ -15,6 +15,7 @@ import type {
   MetricSource,
   RecordSummary,
   ReferencePrice,
+  RelaxedFloorRule,
   RoutePrice,
   RoutingParams,
   RoutingPolicy,
@@ -322,9 +323,25 @@ function checks(params: RoutingParams, generative: boolean, feedAvailable: boole
   return out;
 }
 
+/**
+ * The operator's preference weight of `route` (docs "Score", `RoutingPolicy.routePreference`), the most specific stated:
+ * its endpoint's for its model, its endpoint's, its supplier's for its model, its supplier's, else 1.
+ */
+export function routePreferenceOf(policy: Pick<RoutingPolicy, "routePreference">, route: Pick<UtilityRoute, "endpointId" | "operator" | "model">): number {
+  for (const id of [route.endpointId, route.operator]) {
+    if (!Object.hasOwn(policy.routePreference, id)) continue;
+    const { weight, models } = policy.routePreference[id]!;
+    if (Object.hasOwn(models, route.model)) return models[route.model]!;
+    if (weight !== null) return weight;
+  }
+  return 1;
+}
+
 /** What the checks read of one route and of its request. */
 export interface Facts {
   readonly metrics: EffectiveMetrics;
+  /** The availability it is held to in place of the request's floor (`UtilityInput.preferredFloor`); null: the request's. */
+  readonly preferredFloor: number | null;
   /** `c_workload` at the customer price. */
   readonly cost: number;
   readonly unit: boolean;
@@ -336,7 +353,7 @@ export interface Facts {
 function passes(facts: Facts, check: Check): boolean {
   switch (check.kind) {
     case "min_availability":
-      return facts.metrics.availability >= check.floor;
+      return facts.metrics.availability >= (facts.preferredFloor === null ? check.floor : Math.min(check.floor, facts.preferredFloor));
     case "max_ttft_ms":
       return ttftAt(facts.metrics, check.percentile) <= check.limit;
     case "min_tps":
@@ -370,11 +387,18 @@ export function judged(facts: Facts, check: Check): number | null {
   }
 }
 
+/** The floor `input` holds `route` to in place of the request's: the preferred one, for a weight above 1 alone. */
+function preferredFloorFor(input: Pick<UtilityInput, "policy" | "preferredFloor">, route: UtilityRoute): number | null {
+  const floor = input.preferredFloor ?? null;
+  return floor !== null && routePreferenceOf(input.policy, route) > 1 ? floor : null;
+}
+
 /** The first constraint `route` fails, or null (the recovery probe's check, docs "Draw and order"). */
-export function failedConstraint(route: UtilityRoute, metrics: EffectiveMetrics, input: Pick<UtilityInput, "params" | "reference" | "contextTokens" | "generative" | "feedAvailable">): Constraint | null {
+export function failedConstraint(route: UtilityRoute, metrics: EffectiveMetrics, input: Pick<UtilityInput, "params" | "policy" | "reference" | "contextTokens" | "generative" | "feedAvailable" | "preferredFloor">): Constraint | null {
   const params = input.params;
   const facts: Facts = {
     metrics,
+    preferredFloor: preferredFloorFor(input, route),
     cost: workloadCost(route.price, params.workload),
     unit: route.price.meter === "units",
     reference: input.reference === null ? null : workloadCost(input.reference, params.workload),
@@ -388,7 +412,22 @@ export function failedConstraint(route: UtilityRoute, metrics: EffectiveMetrics,
 export interface Scored {
   readonly route: UtilityRoute;
   readonly facts: Facts;
+  /** Its score, the operator's preference weight's `ln w` included (`routePreferenceOf`). */
   readonly lnU: number;
+  /** Its draw factor for its relay's recent pre-dial declines (`UtilityInput.drawFactors`): 1 for none. */
+  readonly drawFactor: number;
+}
+
+/** `lnU` with `route`'s preference weight added: `ln U + ln w`, the score itself for a weight of 1. */
+function preferred(lnU: number, policy: RoutingPolicy, route: UtilityRoute): number {
+  const w = routePreferenceOf(policy, route);
+  return w === 1 ? lnU : lnU + Math.log(w);
+}
+
+/** A route's draw factor in `input` (`drawFactors`), held to (0, 1]: 1 for none, and for a value that is not one. */
+function drawFactorOf(input: UtilityInput, route: UtilityRoute): number {
+  const f = input.drawFactors?.get(route.endpointId);
+  return f === undefined || !(f > 0 && f <= 1) ? 1 : f;
 }
 
 /** The candidates in canonical order, each with its effective metrics, what the checks read of it and its score. */
@@ -405,8 +444,8 @@ function score(input: UtilityInput): Scored[] {
       starts.set(route.protocol, start);
     }
     const metrics = metricsOf(route, start, rules, input.feedAvailable);
-    const facts: Facts = { metrics, cost: workloadCost(route.price, params.workload), unit: route.price.meter === "units", reference, contextTokens: input.contextTokens };
-    return { route, facts, lnU: lnUtility(route.price, metrics, params, input.generative) };
+    const facts: Facts = { metrics, preferredFloor: preferredFloorFor(input, route), cost: workloadCost(route.price, params.workload), unit: route.price.meter === "units", reference, contextTokens: input.contextTokens };
+    return { route, facts, lnU: preferred(lnUtility(route.price, metrics, params, input.generative), input.policy, route), drawFactor: drawFactorOf(input, route) };
   });
 }
 
@@ -470,7 +509,8 @@ export function meterGroups(alive: readonly number[], scored: readonly Scored[])
 
 /**
  * One meter group's band (docs "Draw and order" 1 and 2): its best score, the routes within Δ of it (W) with their draw
- * weights, and the routes outside, both in canonical order.
+ * weights (each its score's weight times its draw factor, `Scored.drawFactor`), and the routes outside, both in
+ * canonical order.
  */
 export interface Band {
   readonly lnMax: number;
@@ -514,7 +554,9 @@ export function band(group: readonly number[], scored: readonly Scored[], policy
   for (const i of inside) {
     const operator = scored[i]!.route.operator;
     const [max, routes] = operators.get(operator) ?? ([0, 0] as const);
-    operators.set(operator, [Math.max(max, weightBelow(scored[i]!.lnU - lnMax, tau)), routes + 1]);
+    const weight = weightBelow(scored[i]!.lnU - lnMax, tau);
+    const factor = scored[i]!.drawFactor;
+    operators.set(operator, [Math.max(max, factor === 1 ? weight : weight * factor), routes + 1]);
   }
   const window = inside.map((i) => {
     const [max, routes] = operators.get(scored[i]!.route.operator)!;
@@ -621,8 +663,9 @@ export function excludesEveryRankedCandidate(input: UtilityInput, resting: (key:
  * The floor a preset's `min_availability` relaxes to when it alone leaves the request no route (docs/utility-routing.md
  * "Constraints and the price cap", the preset's floor): the highest effective availability among the routes its ranking
  * judges (those of `input.candidates` that do not rest, or all of them when every one rests, as
- * `excludesEveryRankedCandidate` judges them) that pass every other check. Routing with this floor in place of the
- * preset's keeps those routes, ties included, and leaves out the rest. Null when there is nothing to relax: no floor, the
+ * `excludesEveryRankedCandidate` judges them) that pass every other check, lowered by the policy's band
+ * (`bandedFloor`). Routing with this floor in place of the preset's keeps the best of those routes, ties included, and
+ * every other one within the band, and leaves out the rest. Null when there is nothing to relax: no floor, the
  * feed unavailable (no check reads the record then), a judged route that passes every check as it is, or none that passes
  * the others (that constraint refuses the model, as before). The caller decides whether the floor is the preset's own
  * and whether the request may relax it: a floor the request states is never relaxed.
@@ -640,7 +683,45 @@ export function relaxedFloor(input: UtilityInput, resting: (key: string) => bool
     if (failedConstraint(route, metrics, input) === null) return null;
     if (failedConstraint(route, metrics, others) === null) best = best === null ? metrics.availability : Math.max(best, metrics.availability);
   }
-  return best;
+  return best === null ? null : bandedFloor(best, input.policy.relaxedFloor);
+}
+
+/**
+ * The relaxed floor for `best`, the highest availability among the routes that pass every other check (`relaxedFloor`):
+ * `rule.band` below it, never below `rule.min`, and never above `best`, so the best route is always kept. On
+ * 2026-12-13 both relays of a model sat under the interactive preset's 0.995; the floor relaxed to the best one's
+ * availability and kept that relay alone (winner takes all), although the other served at a few points less.
+ */
+export function bandedFloor(best: number, rule: RelaxedFloorRule): number {
+  if (rule.band === 0) return best;
+  return Math.min(best, Math.max(best - rule.band, rule.min));
+}
+
+/**
+ * The floor the routes an operator prefers (a weight above 1, `routePreferenceOf`) are held to while some route meets
+ * the preset's `min_availability` as it is (docs/utility-routing.md "Constraints and the price cap", *A preferred route
+ * below the preset's floor*): the policy's band below the best, never below the policy's minimum. The best is the
+ * highest availability among the candidates that pass every other check and neither rest nor have an open circuit: a
+ * quarantined route cannot keep a preferred one out. Null when there is none: no floor, the feed unavailable, no
+ * preferred candidate, no such best, or no judged route meets the floor (it then relaxes for every route alike,
+ * `relaxedFloor`, so the two never apply together). The caller passes the preset's floor only: a floor the request
+ * states holds every route.
+ */
+export function preferredFloor(input: UtilityInput, resting: (key: string) => boolean): number | null {
+  const params = input.params;
+  if (params.minAvailability === null || !input.feedAvailable) return null;
+  if (params.maxPriceMultiple !== null && input.reference === null) return null;
+  if (!input.candidates.some((route) => routePreferenceOf(input.policy, route) > 1)) return null;
+  if (relaxedFloor({ ...input, preferredFloor: null }, resting) !== null) return null;
+  const others = { ...input, params: { ...params, minAvailability: null } };
+  let best: number | null = null;
+  for (const route of input.candidates) {
+    if (route.open || resting(route.key)) continue;
+    const metrics = effectiveMetrics(route, input.population, input.policy, input.feedAvailable);
+    if (failedConstraint(route, metrics, others) === null) best = best === null ? metrics.availability : Math.max(best, metrics.availability);
+  }
+  const rule = input.policy.relaxedFloor;
+  return best === null ? null : Math.max(best - rule.band, rule.min);
 }
 
 export function rankByUtility(input: UtilityInput): UtilityResult {

@@ -2,6 +2,7 @@
  * Which routes of a confidential-lane request are a stack relay's, an endpoint route's or a peer's (`InferenceRun`,
  * inference.ts), with the region a route ranks in.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { LANE_BRIDGE_CALL_MS } from "@gray/lane-wire";
 import type { LaneDeps } from "../lane/types.ts";
 import { REST_EGRESS_REGION } from "../rests.ts";
@@ -37,6 +38,13 @@ export function laneEndpointRoute(run: StackRoutesRun, route: RouteRecord): bool
 export async function laneEndpointKey(run: StackRoutesRun, route: RouteRecord, answerDeadline: number): Promise<string | null> {
   const keys = run.lane?.endpointCredentials;
   if (keys === undefined) return null;
+  // A route reserved for a group (a Direct API endpoint bound to a pool) gets its key only on a request resolved into
+  // that group. Routing gives no other request such a route (routes.ts `nativeRoutesForPool`): one met here is a fault,
+  // passed over without asking for the key.
+  if (route.reservedFor !== undefined && route.reservedFor !== run.facts.privatePoolId) {
+    emitStructuredLog({ level: "error", event: "reserved_route_key_refused" }, { stream: "error" });
+    return null;
+  }
   const budgetMs = Math.max(0, Math.min(LANE_BRIDGE_CALL_MS, answerDeadline - run.deps.clock()));
   try {
     return await keys.credential(route.endpointId, route.credentialGeneration, budgetMs);

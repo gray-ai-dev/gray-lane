@@ -4,7 +4,7 @@
  */
 import { UNROUTED } from "@gray/account";
 import { accountRefused, ApiError, retryAfterSeconds, upstreamUnavailable, type Outcome as RetryOutcome, type Stop } from "@gray/errors";
-import { declinedEverywhereAnswer, Dispatcher, noRouteRetryAfter, type AttemptEnd } from "../dispatcher.ts";
+import { Dispatcher, noRouteRetryAfter, recoveryLeftMs, type AttemptEnd } from "../dispatcher.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import type { Attempt, ApiRunCore } from "./state.ts";
 import { permitKey } from "./pure.ts";
@@ -107,18 +107,20 @@ export async function stopped(run: ApiRunCore, d: Dispatcher, stop: Stop): Promi
       // Every route was refused by its breaker or its rest: the soonest moment one may serve is the Retry-After,
       // when a shard said it; none is invented when none did.
       error = new ApiError(503, "all_endpoints_in_recovery");
-      if (run.recoveryEnds.size > 0) {
-        const seconds = retryAfterSeconds(Math.max(0, Math.min(...run.recoveryEnds.values()) - run.deps.clock()));
+      const recoveryMs = recoveryLeftMs(run.recoveryEnds, run.deps.clock());
+      if (recoveryMs !== null) {
+        const seconds = retryAfterSeconds(recoveryMs);
         run.recoveryRetryAfterS = Number(seconds);
         error = error.withRetryAfter(seconds);
       }
       if (d.tried.attempts === 0) return await unrouted(run, error);
     } else {
-      error = noRouteRetryAfter(new ApiError(503, "provider_capacity_or_quote_unavailable"), d, run.deps.cfg, run.rebuildingEnds === null ? null : Math.max(0, run.rebuildingEnds - run.deps.clock()));
+      error = noRouteRetryAfter(new ApiError(503, "provider_capacity_or_quote_unavailable"), d, run.deps.cfg, run.rebuildingEnds === null ? null : Math.max(0, run.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.recoveryEnds, run.deps.clock()));
     }
   } else {
-    // Every attempt a relay's decline before any vendor call: the relays' capacity, not a provider's error (`declinedEverywhereAnswer`).
-    error = declinedEverywhereAnswer(d.lastError()!, d, run.deps.cfg, run.rebuildingEnds === null ? null : Math.max(0, run.rebuildingEnds - run.deps.clock()));
+    // The model APIs reach no stack relay, so no attempt here is a relay's decline (`failAttempt` above never says
+    // `declined`): the inference path alone answers one (`declinedEverywhereAnswer`).
+    error = d.lastError()!;
   }
   return fail(run, error, error.code, null, 0);
 }

@@ -19,7 +19,8 @@ import type { LaneProcessState } from "./state.ts";
  * and the bytes the client was written (`stack-debug-record.ts`). All of it is what Gray's own programs saw; the
  * relay's software cannot add to it. A capture lives `DEBUG_CAPTURE_MS` (the entry keeps the receipt a grant needs that
  * long), within `DEBUG_CAPTURE_MAX_BYTES` for all of them, the oldest leaving first; nothing of it leaves the VM unless
- * a grant takes it.
+ * a grant takes it. Expired captures and records are dropped at every use of the store and at every poll of the relay's
+ * config (`report`), so a VM that gets no more calls does not keep the last ones.
  *
  * **A grant.** Only on an entry's debug hop (`POST /v1/peer/debug/<rid>`, signed by an entry this VM verified at
  * hello), which the entry sends only for a request whose customer authorized it with the key that made it. The
@@ -171,8 +172,12 @@ export class StackDebugStore {
     this.#queue(held.requestId, held.rid, held.share, held.fetchedMs);
   }
 
-  /** Send what waits for the console, at most one call at a time; a failure keeps it for the next. */
+  /**
+   * Send what waits for the console, at most one call at a time; a failure keeps it for the next. The relay's config
+   * polls call this whether or not the VM gets calls, so what expired is dropped here first, with nothing to report too.
+   */
   report(): Promise<void> {
+    this.#sweep(this.#deps.now());
     if (!this.#reporting.active && this.#outbox.size === 0) return Promise.resolve();
     return this.#reporting.run(() => {
       const batch = [...this.#outbox.entries()].slice(0, 32);

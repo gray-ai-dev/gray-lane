@@ -747,6 +747,8 @@ type attemptObserver struct {
 	full     bool
 }
 
+func (o *attemptObserver) gotConn(reused bool) { o.attempt.connReused.Store(&reused) }
+
 func (o *attemptObserver) holds(status int) bool { return status >= http.StatusBadRequest }
 
 func (o *attemptObserver) holdChunk(p []byte) bool {

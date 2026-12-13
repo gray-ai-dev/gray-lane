@@ -863,6 +863,16 @@ export function rankingFeedAt(run: { readonly routing: Pick<RoutingState, "ranki
   return run.routing.rankingFeedAt ?? run.deps.clock();
 }
 
+/**
+ * The availability floor the request has from its preset alone, or null: none when the preset has none, when the request
+ * states its own (`require.min_availability`, which nothing relaxes), and for a private pool, whose ranking drops the
+ * preset's (ranking.ts `rankedParams`). The one predicate for what a relay's decline may look past
+ * (routes.ts `presetFloorAlone`, `afterDeclineAsk`; docs/utility-routing.md "Constraints and the price cap").
+ */
+export function presetFloor(run: { readonly facts: { readonly privatePoolId: string | null }; readonly routing: Pick<RoutingState, "routingParams" | "routingStated"> }): number | null {
+  return run.routing.routingStated.minAvailability || run.facts.privatePoolId !== null ? null : run.routing.routingParams.minAvailability;
+}
+
 export function newRoutingState(): RoutingState {
   return {
     snapshot: null,

@@ -72,16 +72,25 @@ interface EndpointRow {
   readonly pathPrefix: string;
 }
 
-/** The endpoint routes of a raw snapshot the lane view admits (`routeInMode` "lane", not a lane relay), by endpoint. */
+/**
+ * The endpoint routes of a raw snapshot the lane view admits (`routeInMode` "lane", not a lane relay), by endpoint: the
+ * public ones and those reserved for a group (`poolRoutes`, a Direct API endpoint an RFQ award bound to a pool), as
+ * the view reads them (`reservedFor` set). A row only lets an attempt at that endpoint reach egress and its key be
+ * held; which requests attempt a reserved endpoint is decided by routing alone (routes.ts `nativeRoutesForPool`).
+ */
 export function endpointRowsOfSnapshot(snapshot: Snapshot): { readonly endpointId: string; readonly generation: number; readonly baseUrl: string }[] {
-  return snapshotRoutes(snapshot)
+  const reserved = (snapshot.poolRoutes ?? []).filter((r) => typeof r.reservedFor === "string" && r.reservedFor !== "");
+  return [...snapshotRoutes(snapshot), ...reserved]
     .filter((r) => r.config.auth !== "lane_relay" && routeInMode(r, "lane"))
     .map((r) => ({ endpointId: r.endpointId, generation: r.credentialGeneration, baseUrl: r.config.base_url }));
 }
 
-/** The endpoint routes of a lane view, by endpoint (the view holds only routes `routeInMode` admits). */
+/**
+ * The endpoint routes of a lane view, by endpoint (the view holds only routes `routeInMode` admits): its public routes'
+ * and its reserved ones' (`poolRoutes`), as `endpointRowsOfSnapshot`.
+ */
 export function endpointRowsOfView(view: GatewaySnapshot): { readonly endpointId: string; readonly generation: number; readonly baseUrl: string }[] {
-  return view.routes.filter((r) => r.auth !== "lane_relay").map((r) => ({ endpointId: r.endpointId, generation: r.credentialGeneration, baseUrl: r.baseUrl }));
+  return [...view.routes, ...(view.poolRoutes ?? [])].filter((r) => r.auth !== "lane_relay").map((r) => ({ endpointId: r.endpointId, generation: r.credentialGeneration, baseUrl: r.baseUrl }));
 }
 
 export interface EntryEndpointRoutesDeps {

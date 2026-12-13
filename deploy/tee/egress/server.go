@@ -162,10 +162,10 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 		logger = log.New(io.Discard, "", 0)
 	}
 	direct := newTransport(cfg, roots, dial, true)
-	proxied := newTransport(cfg, roots, dial, false)
+	proxied := newTransport(cfg.proxied(), roots, dial, false)
 	relayDirect := newTransport(cfg, roots, dial, true)
 	relayDirect.HTTP2 = relayHTTP2Config(cfg)
-	relayProxied := newTransport(cfg, roots, dial, false)
+	relayProxied := newTransport(cfg.proxied(), roots, dial, false)
 	mirror := newMirrorPool(cfg, roots, dial)
 	nowFn := time.Now
 	srv := &server{
@@ -324,12 +324,18 @@ type requestTrace struct {
 	// over and a stream may run for the lane's full stream limit. Stop is safe from the transport's
 	// goroutine and from the deferred handler cleanup.
 	phaseTimer *time.Timer
+	// gotConn, when set, learns whether the call's connection had carried a call before (the last one, should the
+	// transport take a second).
+	gotConn func(reused bool)
 }
 
 func (t *requestTrace) clientTrace() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) {
+		GotConn: func(info httptrace.GotConnInfo) {
 			t.connected.Store(true)
+			if t.gotConn != nil {
+				t.gotConn(info.Reused)
+			}
 			if t.phaseTimer != nil {
 				t.phaseTimer.Stop()
 			}
@@ -561,6 +567,9 @@ func (s *server) forward(ctx context.Context, client *http.Client, rec *response
 		return code
 	}
 	trace := &requestTrace{}
+	if told, ok := obs.(interface{ gotConn(reused bool) }); ok {
+		trace.gotConn = told.gotConn
+	}
 	if plan.spec != nil {
 		ctx = context.WithValue(ctx, proxyContextKey{}, plan.spec)
 		// D66/D75: give the proxied dial the request's cancellable context with the connect-phase

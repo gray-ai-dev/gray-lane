@@ -494,6 +494,8 @@ export interface StackFeedAttempt {
    */
   class: StackAttemptClass | null;
   vendorCode: StackVendorCode | null;
+  /** Egress's word on the connection the call went out on (`end.conn_reused`); null when it got none, or none was said. */
+  connReused: boolean | null;
   /** The entry's clock as it took the attempt's first record, its `response` and its last record (S43). */
   readonly at: number;
   responseAt: number | null;
@@ -722,7 +724,7 @@ export class StackFeed {
     if (n < 1) throw new Error("n");
     let found = this.attempts.get(n);
     if (found === undefined) {
-      found = { n, accepted: null, refused: null, response: null, events: [], body: null, errorBody: null, forwarded: null, end: null, class: null, vendorCode: null, at: this.#clock(), responseAt: null, endedAt: null };
+      found = { n, accepted: null, refused: null, response: null, events: [], body: null, errorBody: null, forwarded: null, end: null, class: null, vendorCode: null, connReused: null, at: this.#clock(), responseAt: null, endedAt: null };
       this.attempts.set(n, found);
     }
     return found;
@@ -851,6 +853,8 @@ export class StackFeed {
         attempt.end = { reason: reason as StackEndReason, bytes: num(get(record, "bytes")) };
         attempt.class = attemptClass(get(record, "class"));
         attempt.vendorCode = vendorCode(get(record, "vendor_code"));
+        const reused = get(record, "conn_reused");
+        attempt.connReused = typeof reused === "boolean" ? reused : null;
         attempt.endedAt = this.#clock();
         if (reason === "egress_limit") this.limited ??= attempt;
         return attempt;
@@ -2518,6 +2522,7 @@ function traceAttempt(attempt: StackFeedAttempt, offset: (at: number) => number)
     at_ms: offset(attempt.at),
     first_byte_ms: attempt.responseAt === null ? null : offset(attempt.responseAt),
     ms: attempt.endedAt === null ? null : Math.max(0, attempt.endedAt - attempt.at),
+    ...(attempt.connReused === null ? {} : { conn_reused: attempt.connReused }),
   };
 }
 

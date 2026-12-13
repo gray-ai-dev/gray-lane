@@ -14,9 +14,12 @@
 import { compareUtf8, isObject, parseStrict, setMember, utf8Length, type Json, type JsonObject } from "@gray/json";
 import {
   DEFAULT_ROUTING_POLICY,
+  ROUTE_PREFERENCE_BOUNDS,
   type PresetValues,
   type RecordParams,
   type ReferencePrice,
+  type RelaxedFloorRule,
+  type RoutePreference,
   type ReferencePriceValues,
   type RoutingPolicy,
   type StartRules,
@@ -31,6 +34,12 @@ const MAX_WHOLE = Number.MAX_SAFE_INTEGER;
 const MILLION = 1_000_000;
 /** The longest model id a reference price names, in UTF-8 bytes. */
 const MODEL_MAX_BYTES = 256;
+/** The longest endpoint or supplier id a route preference names, in UTF-8 bytes. */
+const ROUTE_ID_MAX_BYTES = 256;
+/** The most routes and suppliers `route_preference` names. */
+const ROUTE_PREFERENCE_MAX = 256;
+/** The relaxed floor's band: none to half the availability scale. */
+const RELAXED_BAND: Bounds = [0, 0.5];
 
 /** The least and the most a member may be, both included. */
 type Bounds = readonly [least: number, most: number];
@@ -130,6 +139,8 @@ export function routingPolicyDocument(policy: RoutingPolicy): JsonObject {
     const v = policy.referencePrices[model]!;
     setMember(prices, model, { input: BigInt(v.input), output: BigInt(v.output), cache_read: v.cacheRead === null ? null : BigInt(v.cacheRead) });
   }
+  const preference: JsonObject = {};
+  for (const id of Object.keys(policy.routePreference).sort(compareUtf8)) setMember(preference, id, preferenceDocument(policy.routePreference[id]!));
   return {
     delta: policy.delta,
     tau: policy.tau,
@@ -156,7 +167,18 @@ export function routingPolicyDocument(policy: RoutingPolicy): JsonObject {
     },
     presets: { interactive: presetDocument(p.interactive), autonomous: presetDocument(p.autonomous), standard: presetDocument(p.standard), flex: presetDocument(p.flex) },
     reference_prices: prices,
+    route_preference: preference,
+    relaxed_floor: { band: policy.relaxedFloor.band, min: policy.relaxedFloor.min },
   };
+}
+
+/** A preference as the document states it: the weight alone, or an object once it has weights by model. */
+function preferenceDocument(p: RoutePreference): Json {
+  const named = Object.keys(p.models).sort(compareUtf8);
+  if (named.length === 0 && p.weight !== null) return p.weight;
+  const models: JsonObject = {};
+  for (const model of named) setMember(models, model, p.models[model]!);
+  return { ...(p.weight === null ? {} : { weight: p.weight }), models };
 }
 
 function presetDocument(p: PresetValues): JsonObject {
@@ -324,7 +346,7 @@ class Doc {
 function read(document: Json, version: number): RoutingPolicy {
   const defaults = DEFAULT_ROUTING_POLICY;
   if (!isObject(document)) throw refused("the document must be a JSON object");
-  const root = Doc.of(document, "", ["delta", "tau", "unselected_share", "session_idle_ms", "start", "record", "presets", "reference_prices"]);
+  const root = Doc.of(document, "", ["delta", "tau", "unselected_share", "session_idle_ms", "start", "record", "presets", "reference_prices", "route_preference", "relaxed_floor"]);
   const delta = root.number("delta", defaults.delta, (x) => x >= 0 && x <= LN_10, "a number from 0 to ln 10");
   const tau = root.optionalNumber("tau", defaults.tau, (x) => x > 0 && x <= 10, "null or a number above 0 and at most 10");
   // Null is Δ / 2, which a Δ of 0 makes 0: the draw's weights divide by τ.
@@ -335,7 +357,9 @@ function read(document: Json, version: number): RoutingPolicy {
   const record = recordRules(root.member("record"), defaults.record);
   const presets = presetsOf(root.member("presets"), defaults.presets, start);
   const referencePrices = referencePricesIn(root.get("reference_prices"));
-  return { version, delta, tau, unselectedShare, sessionIdleMs, start, record, presets, referencePrices };
+  const routePreference = routePreferenceIn(root.get("route_preference"));
+  const relaxedFloor = relaxedFloorOf(root.member("relaxed_floor"), defaults.relaxedFloor);
+  return { version, delta, tau, unselectedShare, sessionIdleMs, start, record, presets, referencePrices, routePreference, relaxedFloor };
 }
 
 type Member = { readonly value: Json; readonly path: string } | null;
@@ -433,6 +457,11 @@ function isControl(code: number): boolean {
   return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
 }
 
+/** `name` is 1 to `most` UTF-8 bytes without control characters. */
+function nameWithin(name: string, most: number): boolean {
+  return name !== "" && utf8Length(name) <= most && ![...name].some((c) => isControl(c.codePointAt(0)!));
+}
+
 /** The overrides by model: each `{input, output, cache_read?}` in whole micro-USD per million tokens, `cache_read` left out or null for none. */
 function referencePricesIn(value: Json | undefined): Readonly<Record<string, ReferencePriceValues>> {
   if (value === undefined) return {};
@@ -440,7 +469,7 @@ function referencePricesIn(value: Json | undefined): Readonly<Record<string, Ref
   const out: [string, ReferencePriceValues][] = [];
   for (const model of Object.keys(value).sort(compareUtf8)) {
     const path = `reference_prices[${JSON.stringify(model)}]`;
-    if (model === "" || utf8Length(model) > MODEL_MAX_BYTES || [...model].some((c) => isControl(c.codePointAt(0)!))) {
+    if (!nameWithin(model, MODEL_MAX_BYTES)) {
       throw refused(`${path} must name a model in 1 to ${MODEL_MAX_BYTES} bytes without control characters`);
     }
     const d = Doc.of(value[model]!, path, ["input", "output", "cache_read"]);
@@ -463,4 +492,60 @@ function referencePricesIn(value: Json | undefined): Readonly<Record<string, Ref
   }
   // Object.fromEntries defines own properties: a model named `__proto__` is a model, not the prototype.
   return Object.fromEntries(out);
+}
+
+/**
+ * The operator's preference weights (`route_preference`, docs/utility-routing.md "Score"): by endpoint id or supplier
+ * id (1 to ROUTE_ID_MAX_BYTES bytes without control characters, at most ROUTE_PREFERENCE_MAX of them), each a weight
+ * for every model, or an object with a `weight`, weights by model (`models`), or both. A weight is a number within
+ * ROUTE_PREFERENCE_BOUNDS.
+ */
+function routePreferenceIn(value: Json | undefined): Readonly<Record<string, RoutePreference>> {
+  if (value === undefined) return {};
+  if (!isObject(value)) throw refused("route_preference must be an object");
+  const ids = Object.keys(value).sort(compareUtf8);
+  if (ids.length > ROUTE_PREFERENCE_MAX) throw refused(`route_preference must name at most ${ROUTE_PREFERENCE_MAX} routes or suppliers`);
+  const [least, most] = ROUTE_PREFERENCE_BOUNDS;
+  const weightOf = (v: Json, path: string): number => {
+    const w = numberValue(v);
+    if (w === null || !(w >= least && w <= most)) throw refused(`${path} must be a number from ${least} to ${most}`);
+    return w;
+  };
+  return Object.fromEntries(
+    ids.map((id): [string, RoutePreference] => {
+      const path = `route_preference[${JSON.stringify(id)}]`;
+      if (!nameWithin(id, ROUTE_ID_MAX_BYTES)) throw refused(`${path} must name an endpoint or a supplier in 1 to ${ROUTE_ID_MAX_BYTES} bytes without control characters`);
+      const stated = value[id]!;
+      if (!isObject(stated)) return [id, { weight: weightOf(stated, path), models: {} }];
+      const d = Doc.of(stated, path, ["weight", "models"]);
+      const weight = d.get("weight");
+      const models = d.get("models");
+      if (weight === undefined && models === undefined) throw refused(`${path} must state weight or models`);
+      if (models !== undefined && !isObject(models)) throw refused(`${d.at("models")} must be an object`);
+      const named = models === undefined ? [] : Object.keys(models).sort(compareUtf8);
+      if (named.length > ROUTE_PREFERENCE_MAX) throw refused(`${d.at("models")} must name at most ${ROUTE_PREFERENCE_MAX} models`);
+      return [
+        id,
+        {
+          weight: weight === undefined ? null : weightOf(weight, d.at("weight")),
+          models: Object.fromEntries(
+            named.map((model): [string, number] => {
+              const at = `${d.at("models")}[${JSON.stringify(model)}]`;
+              if (!nameWithin(model, MODEL_MAX_BYTES)) throw refused(`${at} must name a model in 1 to ${MODEL_MAX_BYTES} bytes without control characters`);
+              return [model, weightOf((models as JsonObject)[model]!, at)];
+            }),
+          ),
+        },
+      ];
+    }),
+  );
+}
+
+/** The relaxed floor's band (`relaxed_floor`, docs/utility-routing.md "Constraints and the price cap"). */
+function relaxedFloorOf(member: Member, defaults: RelaxedFloorRule): RelaxedFloorRule {
+  if (member === null) return defaults;
+  const d = Doc.of(member.value, member.path, ["band", "min"]);
+  const band = d.numberWithin("band", defaults.band, RELAXED_BAND);
+  const min = d.number("min", defaults.min, unit, UNIT);
+  return { band, min };
 }

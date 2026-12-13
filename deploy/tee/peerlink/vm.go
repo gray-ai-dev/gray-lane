@@ -444,7 +444,8 @@ func (v *vm) keep(ctx context.Context, e *vmEntry, slot int, gen uint64) {
 			return
 		}
 		e.mu.Lock()
-		if err != nil {
+		// A dropped pin keeps its reason: the other slot's session also ends then, as "expired", and that is not why.
+		if err != nil && e.pinned {
 			e.lastError = err.Error()
 		}
 		if errors.Is(err, errEntryPinMismatch) {

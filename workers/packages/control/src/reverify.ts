@@ -8,9 +8,13 @@ import { isProtocol, type Protocol } from "@gray/protocol";
  * - `circuit_open`: a sustained circuit-breaker `open` transition in `EndpointRootDO` (three consecutive
  *   first-call failures, or at least five recent first calls failing at least 60%).
  *
- * A single transient 5xx, timeout, transport error or rate limit never produces either kind.
+ * - `probe_due`: a circuit's recovery probe has been due with no request carrying it for ENDPOINT_PROBE_CEILING_SECONDS
+ *   (`EndpointRootDO`): maintenance sends one model check to the route, which the root admits as the probe. Unlike the
+ *   two above, it is sent for confidential-lane stack routes too, and it re-verifies nothing: it is the circuit's probe.
+ *
+ * A single transient 5xx, timeout, transport error or rate limit never produces any kind.
  */
-export const REVERIFY_SIGNAL_KINDS = ["permanent_refusal", "circuit_open"] as const;
+export const REVERIFY_SIGNAL_KINDS = ["permanent_refusal", "circuit_open", "probe_due"] as const;
 export type ReverifySignalKind = (typeof REVERIFY_SIGNAL_KINDS)[number];
 
 /** Maximum signals accepted in one `ConsoleBackground.requestReverify` / `MaintenanceDO.triggerReverify` call. */

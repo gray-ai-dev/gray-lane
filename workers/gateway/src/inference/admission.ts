@@ -21,7 +21,7 @@ import { withheldTiming } from "../withheld.ts";
 import { safeAmount } from "../money.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { shardRestView } from "../rests.ts";
-import { type Route, type UtilityAsk, priceRoutes, pricingRefusalError, rankKeyOf, relaxedAsk, screenConstraints, utilityRoutesOf } from "../routes.ts";
+import { type Route, type UtilityAsk, priceRoutes, pricingRefusalError, preferredAsk, prefersAny, rankKeyOf, relaxedAsk, screenConstraints, utilityRoutesOf } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
@@ -34,7 +34,7 @@ import { upstreamPromptUnits } from "./request-body.ts";
 import { type SizingRun, admitRefusal, pricingOptionsFor, size } from "./sizing.ts";
 import { stackPlan } from "./stack-peer.ts";
 import { rankRegion, stackRoute } from "./stack-routes.ts";
-import { rankingFeedAt } from "./state.ts";
+import { presetFloor, rankingFeedAt } from "./state.ts";
 import type { ModelResult } from "./types.ts";
 import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 
@@ -350,14 +350,17 @@ async function pricedRoutes(
   // Only the second model pass may relax a preset. Include its non-resting
   // fallback in the rate bound before any permit, even if a resting route
   // passes the original floor. Ranking rechecks the current rests on refits.
+  // A route the operator prefers may stand below the preset's floor in either
+  // pass (`preferredAsk`), so it is sized for too; no other request waits here.
   const stream = run.facts.stream === true;
-  const rests = run.routing.relaxFloor && !run.routing.routingStated.minAvailability && strict.params.minAvailability !== null
+  const rests = (run.routing.relaxFloor || prefersAny(strict.policy, initialRoutes)) && presetFloor(run) !== null
     ? await shardRestView(run.deps.shardRests, initialRoutes, stream, clock(), cfg.endpointReportMs, snapshot.version, run.rankRegionOf)
     : null;
   const now = clock();
   const utility = utilityRoutesOf(snapshot, initialRoutes, now, stream, run.rankRegionOf, rankingFeedAt(run));
-  const relaxed = rests === null ? null : relaxedAsk(strict, utility, rests, now);
-  const screened = screenConstraints(initialRoutes, relaxed ?? strict, utility, stream, run.rankRegionOf);
+  const relaxed = rests === null || !run.routing.relaxFloor ? null : relaxedAsk(strict, utility, rests, now);
+  const asked = relaxed ?? (rests === null ? strict : preferredAsk(strict, presetFloor(run), utility, rests, now));
+  const screened = screenConstraints(initialRoutes, asked, utility, stream, run.rankRegionOf);
   const excluded = screened.excluded;
   if (excluded.length > 0) {
     const passingRecords = screened.passing.map((r) => r.record);

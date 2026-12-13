@@ -9,7 +9,7 @@ import { ApiError } from "@gray/errors";
 import { includeRate, rateBound, requestCeiling, UNDECODED, type RateBound } from "@gray/holds";
 import { requestKey as ledgerRequestKey } from "@gray/ledger-keys";
 import { type ApiRequest, reservation } from "@gray/media";
-import { DEFAULT_ROUTING_POLICY } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, routePreferenceOf } from "@gray/routing";
 import { workspaceHome } from "../account.ts";
 import { admitOnce } from "../admission.ts";
 import { releasePermit } from "../endpoints.ts";
@@ -22,7 +22,7 @@ import { orderPlan, planReasons, steering } from "../plan-order.ts";
 import { planPreference, utilityRefusal } from "../preference.ts";
 import { formulaRefusal, sharesOf } from "../request-routing.ts";
 import { recoveryRefusal, shardRestView } from "../rests.ts";
-import { noteEstimates, orderedOf, rankedFeed, rankedWith, rankingBaseAge, rankKeyOf, rankUtility, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, screenConstraints, unselectedOf, utilityRoutesOf, type Route, type UtilityAsk } from "../routes.ts";
+import { noteEstimates, orderedOf, rankedFeed, rankedWith, rankingBaseAge, rankKeyOf, rankUtility, preferredAsk, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, screenConstraints, unselectedOf, utilityRoutesOf, type Route, type UtilityAsk } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { isVideoOfferRoutable, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
 import type { MediaCandidate, Attempt, HeadPermit, ApiRunCore } from "./state.ts";
@@ -85,7 +85,9 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   const relaxed = run.routingStated.minAvailability ? null : relaxedAsk(strict, utilityRoutes, rests, rankedAt);
   // Size the hold under the same floor and rest view as dispatch. A resting route
   // above the preset floor must not push the only live fallback outside the hold.
-  const screened = screenConstraints(routes, relaxed ?? strict, utilityRoutes, run.stream, run.rankRegionOf);
+  // Or, while a route meets that floor, it holds the operator's preferred routes less (`preferredAsk`).
+  const asked = relaxed ?? preferredAsk(strict, run.routingStated.minAvailability ? null : strict.params.minAvailability, utilityRoutes, rests, rankedAt);
+  const screened = screenConstraints(routes, asked, utilityRoutes, run.stream, run.rankRegionOf);
   const sized = new Set(screened.passing.map((r) => r.record.endpointId));
   // The model APIs' bodies are not classified by what they can be billed at: every input-side rate counts (`UNDECODED`).
   let bound: RateBound = rateBound(UNDECODED);
@@ -128,7 +130,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   const steered = steering(screened.passing, preference, blockGates(run, api.model), () => null, null, null);
   // What this ranking reads of each route's estimate, which a buffered text attempt it chooses records (inference.ts, r29).
   noteEstimates(run.estimates, routes, utilityRoutes, run.stream, run.rankRegionOf);
-  run.utilityAsk = relaxed ?? strict;
+  run.utilityAsk = asked;
   run.floorRelaxed = relaxed === null ? null : { floor: relaxed.params.minAvailability!, limit: strict.params.minAvailability! };
   if (run.floorRelaxed !== null) {
     const line = { level: "alert", event: "routing_floor_relaxed", request_id: run.requestId, model: api.model, preset: run.routingParams.preset, floor: run.floorRelaxed.floor, limit: run.floorRelaxed.limit };
@@ -205,6 +207,10 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   // The candidates the record names: the formula's, in the plan's order, each with the plan's reasons for it, as a
   // generation request's record names them (inference.ts; the server's shared `admit`; review r17-gateway-5 finding
   // 35); without the formula's evidence, the ranker's.
+  const weightOf = (rankKey: string) => {
+    const r = utilityRoutes.routes.find((x) => x.key === rankKey);
+    return r === undefined ? 1 : routePreferenceOf(policy, r);
+  };
   run.routingCandidates =
     formula === null
       ? candidatesOf(ranking.result, ordering.steeredRoutes)
@@ -214,7 +220,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
           endpointOf,
           (rankKey) => utilityRoutes.routes.find((r) => r.key === rankKey)?.summary?.ttftCount ?? 0,
           run.routingParams.ttftPercentile,
-          (rankKey) => planReasons(rankKey, endpointOf(rankKey), { session: null, probe: ordering.leased, unselected: formula.evidence.unselected ? (formula.order[0] ?? null) : null, named: (id) => plan.some((r) => r.record.endpointId === id && preference.position(r) !== undefined), steered: ordering.steeredRoutes }),
+          (rankKey) => planReasons(rankKey, endpointOf(rankKey), { session: null, probe: ordering.leased, unselected: formula.evidence.unselected ? (formula.order[0] ?? null) : null, named: (id) => plan.some((r) => r.record.endpointId === id && preference.position(r) !== undefined), steered: ordering.steeredRoutes, weight: weightOf(rankKey) }),
         );
   // The routing record's facts (request-routing.ts): the plan and each formula candidate's first-choice share; these APIs
   // keep no session.

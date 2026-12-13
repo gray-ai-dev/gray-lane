@@ -47,6 +47,8 @@ var mirrorH1WriterPool = sync.Pool{
 type mirrorH1Client struct {
 	cfg  config
 	dial func(ctx context.Context) (net.Conn, error)
+	// checkIdle looks at an idle connection before a call takes it (idleConnDead); nil on direct connections.
+	checkIdle func(net.Conn) bool
 
 	mu   sync.Mutex
 	idle []*mirrorH1Conn
@@ -102,7 +104,18 @@ func newMirrorH1Client(cfg config, dial func(ctx context.Context) (net.Conn, err
 	return &mirrorH1Client{cfg: cfg, dial: dial}
 }
 
+// takeIdle is an idle connection for the next call, or nil. A dead one (checkIdle) is closed and the next one looked at.
 func (t *mirrorH1Client) takeIdle() *mirrorH1Conn {
+	for {
+		c := t.popIdle()
+		if c == nil || t.checkIdle == nil || !t.checkIdle(c.conn) {
+			return c
+		}
+		_ = c.conn.Close()
+	}
+}
+
+func (t *mirrorH1Client) popIdle() *mirrorH1Conn {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for len(t.idle) > 0 {

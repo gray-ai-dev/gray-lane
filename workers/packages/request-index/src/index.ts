@@ -526,6 +526,12 @@ export interface StackTraceAttempt {
   readonly at_ms: number;
   readonly first_byte_ms: number | null;
   readonly ms: number | null;
+  /**
+   * Whether the call went out on a connection that had carried one before: what tells a `vendor_reset` of a connection
+   * that died idle from one of a new connection. Absent for a call that got no connection, and from a stack VM or an
+   * entry before 2026-12-13.
+   */
+  readonly conn_reused?: boolean;
 }
 
 /** One call of the entry to the relay's container (one InferenceRun attempt), with the vendor attempts it made. */
@@ -879,6 +885,7 @@ export function parseStackTrace(v: unknown): StackTrace {
         attempts: call.attempts.map((a, j) => {
           const g = `${f}.attempts[${j}]`;
           const t = object(a, g);
+          if (t.conn_reused !== undefined && typeof t.conn_reused !== "boolean") throw new InvalidRow(`${g}.conn_reused`, "must be a boolean");
           return {
             n: column("int4", `${g}.n`, t.n) as number,
             account_id: nullableText(t.account_id, `${g}.account_id`),
@@ -892,6 +899,7 @@ export function parseStackTrace(v: unknown): StackTrace {
             at_ms: column("int8", `${g}.at_ms`, t.at_ms) as number,
             first_byte_ms: nullableInt(t.first_byte_ms, `${g}.first_byte_ms`),
             ms: nullableInt(t.ms, `${g}.ms`),
+            ...(t.conn_reused === undefined ? {} : { conn_reused: t.conn_reused }),
           };
         }),
       };

@@ -58,6 +58,12 @@ export interface EndpointSettings {
   readonly startupAlarmJitterMs: number;
   /** How long a recovery probe that went out holds back requests with nowhere else to go before they go on as trials. */
   readonly recoveryWaitMs: number;
+  /**
+   * How long a circuit's recovery probe may stay due with no request carrying it before the root asks for a synthetic
+   * one (the `probe_due` signal, a model check through the console's check path). Paired with `cooldownMs`: recovery
+   * is bounded by the cooldown, this ceiling and the probe's own time, whatever the traffic.
+   */
+  readonly probeCeilingMs: number;
   /** Each workspace's retry budget at the route, and what a repeat after a server error costs (the low-budget mark). */
   readonly retryBudgetTokens: number;
   readonly retryTransientCost: number;
@@ -93,6 +99,7 @@ export function endpointSettings(cfg: GatewayConfig): EndpointSettings {
     startupAlarmMinMs: cfg.endpointRootStartupAlarmMinMs,
     startupAlarmJitterMs: cfg.endpointRootStartupAlarmJitterMs,
     recoveryWaitMs: cfg.endpointRecoveryWaitMs,
+    probeCeilingMs: cfg.endpointProbeCeilingSeconds * 1000,
     retryBudgetTokens: cfg.retryBudgetTokens,
     retryTransientCost: cfg.retryTransientCost,
     retryConcurrencyPercent: cfg.retryConcurrencyPercent,

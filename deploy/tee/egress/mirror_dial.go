@@ -206,11 +206,18 @@ func (p *mirrorPool) entry(hello *mirroredHello, spec *egressSpec, addr, account
 		}
 		return conn, nil
 	}
-	e.h1 = newMirrorH1Client(p.cfg, func(ctx context.Context) (net.Conn, error) {
+	cfg := p.cfg
+	if spec != nil {
+		cfg = cfg.proxied()
+	}
+	e.h1 = newMirrorH1Client(cfg, func(ctx context.Context) (net.Conn, error) {
 		return dial(ctx, false)
 	})
+	if spec != nil {
+		e.h1.checkIdle = idleConnDead
+	}
 	if hello.h2 {
-		e.h2 = newMirrorH2Client(p.cfg, hello, p.streamBudget, func(ctx context.Context) (net.Conn, error) {
+		e.h2 = newMirrorH2Client(cfg, hello, p.streamBudget, func(ctx context.Context) (net.Conn, error) {
 			return dial(ctx, true)
 		})
 	}
@@ -487,7 +494,7 @@ func (p *mirrorPool) tunnel(ctx context.Context, spec *egressSpec, addr string) 
 			}
 			return nil, err
 		}
-		return conn, nil
+		return &tunnelSocket{Conn: conn, socket: forward.conn}, nil
 	}
 	conn, err := p.dial(ctx, "tcp", proxyAddr)
 	if err != nil {
@@ -575,6 +582,7 @@ func (p *mirrorPool) tunnel(ctx context.Context, spec *egressSpec, addr string) 
 // mirrorForward dials the SOCKS5 proxy with egress's dial function and keeps that dial's failure.
 type mirrorForward struct {
 	dial dialFunc
+	conn net.Conn
 	err  error
 }
 
@@ -584,7 +592,7 @@ func (f *mirrorForward) Dial(network, addr string) (net.Conn, error) {
 
 func (f *mirrorForward) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	conn, err := f.dial(ctx, network, addr)
-	f.err = err
+	f.conn, f.err = conn, err
 	return conn, err
 }
 
