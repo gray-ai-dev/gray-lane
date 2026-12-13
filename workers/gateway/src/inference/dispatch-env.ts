@@ -14,7 +14,7 @@ import { type ShardChoice, acquirePermit, otherShard, releasePermit, releaseRetr
 import { settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
 import { rankKey, shardRestView } from "../rests.ts";
-import { type Route, estimateOf, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
+import { type Route, afterDeclineAsk, estimateOf, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
 import { MAX_CANDIDATES } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
 import { permitKey } from "./attempt-pure.ts";
@@ -165,6 +165,7 @@ export function dispatchPlan(run: DispatchEnvRun, o: Dispatch): DispatchPlan {
     routes: o.plan,
     // Only the routes the formula kept (review r17-gateway-5 blocker 26; the server's `Plan::eligible`).
     eligible: o.kept,
+    afterDecline: o.afterDecline,
     retry: retryConfig(run),
     otherOperators: preference.allowsOtherOperators(),
     order: preference.order,
@@ -287,8 +288,11 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       // The feed as intake judged it (ranking.ts `rankingFeedAt`): a refit reads it as the plan it refits did.
       const feedAt = rankingFeedAt(run);
       const stream = run.facts.stream === true;
-      const ask = run.routing.utilityAsk;
-      const u = ask === null ? null : utilityRoutesOf(o.snapshot, remaining, rankedAt, stream, run.rankRegionOf, feedAt);
+      const asked = run.routing.utilityAsk;
+      const u = asked === null ? null : utilityRoutesOf(o.snapshot, remaining, rankedAt, stream, run.rankRegionOf, feedAt);
+      // After a relay's decline the routes only the relaxed floor left out may serve (`DispatchPlan.afterDecline`): the
+      // preset's floor relaxes again over the routes left, so the next of them in rank order takes the request.
+      const ask = asked === null || u === null ? asked : afterDeclineAsk(asked, run.routing.floorRelaxed, d.tried.declinedAttempts > 0, u, rests, rankedAt);
       const ranking = u === null || ask === null ? { ok: true as const, ...(await rankDetailed(o.snapshot, remaining, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt)) } : await rankUtility(o.snapshot, remaining, u, ask, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
       run.routing.ranked = rankedWith(o.snapshot, rankedAt, feedAt);
       // The failover's own estimates of the routes it ranks, none where it read none (r29).

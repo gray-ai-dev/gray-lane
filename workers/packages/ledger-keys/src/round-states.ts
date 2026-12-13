@@ -18,7 +18,7 @@ export type PayoutState = (typeof PAYOUT_STATES)[number];
 export const OPERATOR_ACTION_OUTCOMES = ["requested", "done", "refused", "unknown"] as const;
 export type OperatorActionOutcome = (typeof OPERATOR_ACTION_OUTCOMES)[number];
 
-/** Every legal `credit_payouts.defer_reason` value (mirrored in migration `0147_credit_rounds_payer_confirmed.sql`). */
+/** Every legal `credit_payouts.defer_reason` value (mirrored in migration `0185_payout_defer_workspace_closed.sql`). */
 export const PAYOUT_DEFER_REASONS = [
   "not_active",
   "provider_cap",
@@ -26,6 +26,7 @@ export const PAYOUT_DEFER_REASONS = [
   "pool_insufficient",
   "rejected",
   "unknown",
+  "workspace_closed",
 ] as const;
 export type PayoutDeferReason = (typeof PAYOUT_DEFER_REASONS)[number];
 

@@ -718,6 +718,16 @@ export function floorHidesRefusal(ranking: UtilityRanking, relaxed: UtilityAsk |
   return !ranking.ok && !stated && relaxed === null && ranking.utility.ok === false && ranking.utility.constraint === "min_availability";
 }
 
+/**
+ * The ask a failover re-ranks the routes left with (`u`) once a relay declined the request (`declined`): when admission
+ * relaxed the preset's own floor (`floorRelaxed`), that floor relaxed again over the routes left, so the routes only the
+ * first relaxation left out (`DispatchPlan.afterDecline`) can be ranked; otherwise `ask` as it is.
+ */
+export function afterDeclineAsk(ask: UtilityAsk, floorRelaxed: { readonly floor: number; readonly limit: number } | null, declined: boolean, u: UtilityRoutes, rests: RestView, nowMs: number): UtilityAsk {
+  if (floorRelaxed === null || !declined) return ask;
+  return relaxedAsk({ ...ask, params: { ...ask.params, minAvailability: floorRelaxed.limit } }, u, rests, nowMs) ?? ask;
+}
+
 /** `ask` without its `min_availability` (`floorHidesRefusal`). */
 export function unflooredAsk(ask: UtilityAsk): UtilityAsk {
   return { ...ask, params: { ...ask.params, minAvailability: null } };

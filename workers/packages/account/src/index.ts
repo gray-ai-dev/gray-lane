@@ -28,6 +28,8 @@ export { FREE_DISCONNECT_CLASSES } from "./free-disconnect-guard.ts";
 export type * from "./free-disconnect-guard.ts";
 export type * from "./in-doubt.ts";
 export { rootNet } from "./net.ts";
+export { CLOSED_DEBT_MAX_ROOTS, CLOSED_DEBT_PER_CALL_MS, closedWorkspaceDebts } from "./closed-debts.ts";
+export type * from "./closed-debts.ts";
 export type * from "./periods.ts";
 export type * from "./pools.ts";
 export type * from "./projection.ts";

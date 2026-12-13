@@ -32,3 +32,6 @@ export const DEPOSIT_HOLDING_STATES = [
   "held_over_cap",
   "refund_pending",
 ] as const satisfies readonly DepositState[];
+
+/** Held for an operator, who credits it or sends it back (console routes/ops/deposits.ts `resolve`, Ops held funds). */
+export const DEPOSIT_HELD_STATES = ["held_closed_workspace", "held_over_cap"] as const satisfies readonly DepositState[];

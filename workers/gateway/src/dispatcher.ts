@@ -80,6 +80,12 @@ export interface DispatchPlan {
   readonly routes: readonly Route[];
   /** Every route that may serve the request (priced within the admitted bound when it goes). */
   readonly eligible: readonly Route[];
+  /**
+   * The routes that may serve it besides `eligible` once a relay declined it before any vendor call (`declinedAttempts`):
+   * those only the preset's relaxed availability floor left out, in rank order (inference ranking.ts `declineFailover`).
+   * A decline is the relay's choice, never a failure, and the request goes on to the next route that may serve it.
+   */
+  readonly afterDecline?: readonly Route[];
   readonly retry: RetryConfig;
   /** `allow_fallbacks`: a route of an operator not yet tried may serve. Off, the request stays at one operator. */
   readonly otherOperators: boolean;
@@ -891,7 +897,7 @@ export class Dispatcher {
   heldOffAlike(supplier: string, reading: GateReading): boolean {
     const blocks = this.plan.blocks;
     if (blocks === null) return false;
-    return this.plan.eligible.filter((r) => r.record.operator !== supplier).every((r) => blocks.holdsOff(r.record.operator, reading) !== undefined);
+    return this.eligible().filter((r) => r.record.operator !== supplier).every((r) => blocks.holdsOff(r.record.operator, reading) !== undefined);
   }
 
   /**
@@ -951,6 +957,15 @@ export class Dispatcher {
     return this.nonDeclinedAttempts() > 0;
   }
 
+  /**
+   * Every route that may serve the request now: the plan's eligible routes, and once a relay declined it before any
+   * vendor call, the routes only the preset's relaxed floor left out (`DispatchPlan.afterDecline`), after them.
+   */
+  eligible(): readonly Route[] {
+    const more = this.plan.afterDecline;
+    return more === undefined || more.length === 0 || this.tried.declinedAttempts === 0 ? this.plan.eligible : [...this.plan.eligible, ...more];
+  }
+
   /** Whether cross-operator failover is currently allowed (`plan.otherOperators` and not locked to a dialed operator). */
   private allowsOtherOperators(): boolean {
     return this.plan.otherOperators && this.dialedOperator === null;
@@ -971,7 +986,7 @@ export class Dispatcher {
   /** The tier A candidates: for the first attempt every route of the plan not passed over; after a failure, the untried routes of operators not yet tried, when the request allows other operators. */
   otherCandidates(): Route[] {
     const first = this.tried.attempts === 0;
-    return this.plan.eligible.filter(
+    return this.eligible().filter(
       (r) =>
         this.tried.untried(r) &&
         (first || (this.allowsOtherOperators() && !this.tried.operatorTried(r.record.operator))) &&
@@ -1011,7 +1026,7 @@ export class Dispatcher {
       !this.tried.followedRefusal &&
       !this.tried.followedWork &&
       otherOperator(timeout, plan.scope) === null &&
-      plan.eligible.some(
+      this.eligible().some(
         (r) =>
           r.record.operator !== route.record.operator &&
           !this.tried.operatorTried(r.record.operator) &&
@@ -1397,7 +1412,7 @@ export class Dispatcher {
       // behind the named ones), then the issuer's first, else in the plan's ranked order (the plan holds every
       // route; a route whose breaker is open refuses at its shard). The server sorts by the issuer, then
       // again, stably, by the order: the order decides, the issuer among equals.
-      const untried = plan.eligible.filter((r) => r.record.operator === operator && tried.untried(r) && this.view.quotable(r));
+      const untried = this.eligible().filter((r) => r.record.operator === operator && tried.untried(r) && this.view.quotable(r));
       if (untried.length > 0) {
         // As ranking orders them now (a route it leaves out is not among them), the issuer's first; under a
         // customer's order, by its positions (routes it did not name behind the named ones): stable sorts.
@@ -1546,7 +1561,7 @@ export class Dispatcher {
     return (
       tried.coldPasses.find(
         (c) =>
-          this.plan.eligible.includes(c.route) &&
+          this.eligible().includes(c.route) &&
           tried.passed.has(c.route.record.endpointId) &&
           (tried.attempts === 0 || (this.allowsOtherOperators() && !tried.operatorTried(c.route.record.operator))),
       ) ?? null
@@ -1811,7 +1826,7 @@ export class Dispatcher {
    * provider, and an upstream's `x-should-retry: false` is not passed on.
    */
   sendableElsewhere(own: BlockLease | null = null): boolean {
-    return this.allowsOtherOperators() && this.plan.eligible.some((r) => !this.tried.operatorTried(r.record.operator) && this.tried.untried(r) && this.view.quotable(r) && this.holdsOff(r, { own, at: null }) === undefined);
+    return this.allowsOtherOperators() && this.eligible().some((r) => !this.tried.operatorTried(r.record.operator) && this.tried.untried(r) && this.view.quotable(r) && this.holdsOff(r, { own, at: null }) === undefined);
   }
 
   /**
@@ -1854,7 +1869,7 @@ export class Dispatcher {
     const tried = this.tried;
     if (tried.preDialRefusals.length === 0 || !tried.preDialRefusals.every(Boolean)) return false;
     const otherOperators = this.allowsOtherOperators();
-    return this.plan.eligible.every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)));
+    return this.eligible().every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)));
   }
 
   /**
@@ -1869,7 +1884,7 @@ export class Dispatcher {
     const answer = tried.heldAnswers.at(-1) ?? null;
     if (answer === null || !tried.heldAnswers.every((held) => held !== null)) return null;
     const otherOperators = this.allowsOtherOperators();
-    if (!this.plan.eligible.every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)))) return null;
+    if (!this.eligible().every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)))) return null;
     return answer.withRetryAfter(BigInt(MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS));
   }
 
@@ -1887,7 +1902,7 @@ export class Dispatcher {
     const answer = tried.unavailableAnswers.at(-1) ?? null;
     if (answer === null || !tried.unavailableAnswers.every((a) => a !== null)) return null;
     const otherOperators = this.allowsOtherOperators();
-    if (!this.plan.eligible.every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)))) return null;
+    if (!this.eligible().every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)))) return null;
     return answer.withRetryAfter(BigInt(MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS));
   }
 

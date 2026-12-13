@@ -47,6 +47,8 @@ export interface RankedPlan {
   readonly routes: Route[];
   readonly plan: AdmittedRoute<Route>[];
   readonly kept: readonly AdmittedRoute<Route>[];
+  /** The routes the preset's relaxed floor alone left out (`declineFailover`), in rank order: a relay's decline may go on to them. */
+  readonly afterDecline: readonly AdmittedRoute<Route>[];
   readonly head: Promise<HeadPermit> | null;
   readonly home: ReturnType<typeof workspaceHome>;
 }
@@ -178,7 +180,13 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   run.routing.routingGroup = JSON.stringify([canonical.model, protocol, routingRegion, run.facts.stream === true, run.deps.region]);
   // The due probe goes first for a request that could choose it; the one permitted failover goes to an independent
   // operator, never a steered supplier's; a recovery probe goes only at the head.
-  const kept = admitDispatch(run, snapshot, sizedRoutes, ranking.kept);
+  // The routes the relaxed floor alone left out (screened out at pricing, `excluded`) are admitted beside the kept ones:
+  // only a relay's decline sends there, and only within the admitted bound (`admits`: `price_above_bound`).
+  const relaxedOut = run.routing.floorRelaxed === null || excluded.length === 0 ? [] : await declineFailover(snapshot, routes, utilityRoutes, run.routing.utilityAsk, ranking.kept, requestKey, rankedAt, rests, stream, run.rankRegionOf, feedAt);
+  const admitted = admitDispatch(run, snapshot, routes, [...ranking.kept, ...relaxedOut]);
+  const keptIds = new Set(ranking.kept.map((r) => r.record.endpointId));
+  const kept = admitted.filter((r) => keptIds.has(r.record.endpointId));
+  const afterDecline = relaxedOut.map((out) => admitted.find((r) => r.record.endpointId === out.record.endpointId)).filter((r): r is AdmittedRoute<Route> => r !== undefined);
   const leases = routeProbeLeases(snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt);
   const ordered = await orderPlan<AdmittedRoute<Route>>(order, new Map(kept.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
   await run.routing.heldProbe.hold(ordered.leased, leases, requestKey);
@@ -256,7 +264,35 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // The workspace's home region, before any permit is asked for: a snapshot without it refuses the request.
   const home = workspaceHome(snapshot, key.workspaceId);
   const headPermit = head === null || run.lane !== null ? null : acquire(run, head, requestKey, bodyRead, answerBudget, { first: true });
-  return { routes: sizedRoutes, plan, kept, head: headPermit, home };
+  return { routes: sizedRoutes, plan, kept, afterDecline, head: headPermit, home };
+}
+
+/**
+ * The routes a relay's pre-dial decline may go on to beyond `kept` when the preset's availability floor was relaxed
+ * (`floorRelaxed`): those the formula keeps without that floor and the relaxed floor alone left out, in the formula's
+ * order. On 2026-12-13 both relays of a model sat under the interactive preset's floor; the relaxed floor kept the one
+ * nearer it, so when that relay declined (it never failed) the request had no route left and ended 502 although the
+ * other relay was free. A floor the request states never relaxes, so it never gets here; every other check holds.
+ */
+async function declineFailover(
+  snapshot: GatewaySnapshot,
+  routes: Route[],
+  u: UtilityRoutes,
+  ask: UtilityAsk,
+  kept: readonly Route[],
+  requestKey: string,
+  rankedAt: number,
+  rests: RestView,
+  stream: boolean,
+  rankRegionOf: RankingRun["rankRegionOf"],
+  feedAt: number,
+): Promise<Route[]> {
+  // Only the floor is dropped: every other check of the ask (a stated TTFT, the price cap, ...) still leaves its routes out,
+  // and the formula's order holds only the routes it keeps (`rankUtility`).
+  const unfloored = await rankUtility(snapshot, routes, u, unflooredAsk(ask), requestKey, rankedAt, rests, stream, true, rankRegionOf, feedAt);
+  if (!unfloored.ok) return [];
+  const keptIds = new Set(kept.map((r) => r.record.endpointId));
+  return unfloored.ordered.filter((r) => !keptIds.has(r.record.endpointId));
 }
 
 /**

@@ -210,7 +210,7 @@ export async function admitPlanned(
   run.admitting.firstAdmittedAt ??= admittedAt;
   const scope = scopeWithRoutes(scopeOf(protocol, parsed.value), protocol, parsed.value, ranked.plan.some(provesImageOutput));
   const outputPasses = priced.compacts ? 2 : 1;
-  return dispatchAndRelay(run, { snapshot, parsed, body, canonical, routes: ranked.routes, kept: ranked.kept, bound: sized.bound, sizing: sized.sizing, overlay: sized.overlay, candidates: candidates * outputPasses, plan: ranked.plan, head: ranked.head, bodyRead, admittedAt, scope });
+  return dispatchAndRelay(run, { snapshot, parsed, body, canonical, routes: ranked.routes, kept: ranked.kept, afterDecline: ranked.afterDecline, bound: sized.bound, sizing: sized.sizing, overlay: sized.overlay, candidates: candidates * outputPasses, plan: ranked.plan, head: ranked.head, bodyRead, admittedAt, scope });
 }
 
 /**

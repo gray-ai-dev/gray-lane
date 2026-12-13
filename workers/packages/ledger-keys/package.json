@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./closed-holdings": "./src/closed-holdings.ts",
     "./credit-usage-spec": "./src/generated/credit-usage-spec.ts",
     "./owed-earnings": "./src/owed-earnings.ts",
     "./round-states": "./src/round-states.ts",
