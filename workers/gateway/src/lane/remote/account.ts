@@ -6,6 +6,7 @@ import {
   admitResultOf,
   bridgeCall,
   countInputDtoOf,
+  LANE_BRIDGE_READS_ADMIT_POOL_HEADER,
   countResultOf,
   keyRevokedInputDtoOf,
   keyRevokedResultOf,
@@ -36,6 +37,57 @@ function isUnrecognizedReleaseDetailKeysError(error: unknown): error is BridgeCa
 }
 
 /**
+ * Whether the bridge reads an admit's private pool (`private_pool_id`), as this process last heard it: on while the last
+ * bridge answer said so (lane-wire `LANE_BRIDGE_READS_ADMIT_POOL_HEADER`, which such a bridge sets on every answer), off
+ * before any answer, after an answer without it, and after a refusal that named the member. One per process
+ * (`LaneProcessState.bridgeReads`), fed by every answer of the request path's bridge clients (`entry.ts` `bridgeOptionsOf`:
+ * the snapshot, the endpoints, the accounts), so any earlier request's reads have set it. The bridge's documents are strict: a bridge of a build before refuses an admit
+ * that carries the member (400), so the lane sends a pool only to a bridge that just said it reads one. In the moment a
+ * rollout or rollback mixes bridges, the one refusal it may still meet is read off its unknown key and the admit is sent
+ * again without the pool (`AccountShardRpc.admit`), as before this member.
+ */
+export class BridgeAdmitReads {
+  #pool = false;
+
+  /** Whether the next admit may carry its pool. */
+  get pool(): boolean {
+    return this.#pool;
+  }
+
+  /** A bridge answer's headers: on when they carry the header, off when they do not. */
+  heard(headers: Headers): void {
+    this.#pool = headers.get(LANE_BRIDGE_READS_ADMIT_POOL_HEADER) === "1";
+  }
+
+  /** A bridge refused the member: off until an answer says otherwise. */
+  refused(): void {
+    this.#pool = false;
+  }
+}
+
+/** The admit without its pool: what a bridge that does not read `private_pool_id` takes (a pool's admit as before it). */
+function withoutPool(input: AdmitInput): AdmitInput {
+  const { privatePoolId: _pool, settlementMode: _mode, ...rest } = input;
+  return rest;
+}
+
+function pooled(input: AdmitInput): boolean {
+  return input.privatePoolId !== undefined && input.privatePoolId !== null;
+}
+
+/** A 400 from a bridge whose strict admit schema predates `private_pool_id`, naming that member and nothing else. */
+function isUnrecognizedAdmitPoolError(error: unknown): error is BridgeCallError & { readonly unrecognizedKeys: readonly string[] } {
+  return (
+    error instanceof BridgeCallError &&
+    error.status === 400 &&
+    (error.bridgeCode === "bad_request" || error.bridgeCode === null) &&
+    error.unrecognizedKeys !== null &&
+    error.unrecognizedKeys.length === 1 &&
+    error.unrecognizedKeys[0] === "private_pool_id"
+  );
+}
+
+/**
  * The account shards over the bridge (design v2 section D, M16): an implementation of the gateway's
  * own `ShardLocator`/`ShardRpc`, so `admitWithRetry`, `settleWithRetry` and the in-doubt handling
  * in `inference.ts` are the main lane's code, unchanged.
@@ -59,16 +111,45 @@ function isUnrecognizedReleaseDetailKeysError(error: unknown): error is BridgeCa
 export class AccountShardRpc extends BridgeClient implements ShardRpc {
   readonly #address: ShardAddress;
   readonly #answerMarginMs: number;
+  readonly #reads: BridgeAdmitReads;
 
-  constructor(options: BridgeClientOptions, address: ShardAddress, answerMarginMs = 0) {
-    super(options);
+  /**
+   * `reads`: the process's (`LaneProcessState.bridgeReads`), which every answer of the request path's bridge clients
+   * updates (`bridgeOptionsOf`); this client's own answers update it too, so a client made without that wiring still learns.
+   */
+  constructor(options: BridgeClientOptions, address: ShardAddress, answerMarginMs = 0, reads: BridgeAdmitReads = new BridgeAdmitReads()) {
+    super({
+      ...options,
+      onHeaders: (headers) => {
+        options.onHeaders?.(headers);
+        reads.heard(headers);
+      },
+    });
     this.#address = address;
     this.#answerMarginMs = answerMarginMs;
+    this.#reads = reads;
   }
 
+  /**
+   * A pool's admit carries its pool only while the bridge said it reads one (`BridgeAdmitReads`); otherwise it goes as
+   * before the member, and the shard draws no commitment for it. A refusal that names the member alone (a bridge of a
+   * build before, met in the moment of a rollout or rollback) is sent again without it, once, as `release` does with its
+   * newer detail keys: the bridge refused the document before it called the shard, so no hold was made.
+   */
   async admit(input: AdmitInput): Promise<AdmitResult> {
     const target = accountTarget(this.#address);
-    return admitResultOf(await this.call("account.admit", bridgeCall("account.admit", target), admitInputDtoOf({ ...input, waitMs: this.#wait(input.waitMs) })));
+    const send = pooled(input) && !this.#reads.pool ? withoutPool(input) : input;
+    const call = (document: AdmitInput, readUnrecognized: boolean) =>
+      this.call("account.admit", bridgeCall("account.admit", target), admitInputDtoOf({ ...document, waitMs: this.#wait(document.waitMs) }), readUnrecognized ? { readUnrecognizedKeysOn400: true } : {});
+    if (!pooled(send)) return admitResultOf(await call(send, false));
+    try {
+      return admitResultOf(await call(send, true));
+    } catch (error) {
+      if (!isUnrecognizedAdmitPoolError(error)) throw error;
+      this.#reads.refused();
+      emitStructuredLog({ level: "warn", event: "lane_account_admit_pool_downgraded", unrecognized_keys: error.unrecognizedKeys }, { stream: "warn" });
+      return admitResultOf(await call(withoutPool(input), false));
+    }
   }
 
   /** A keyed request no admission counted, against its key's requests per minute (key-rate.ts). */
@@ -126,8 +207,8 @@ export class AccountShardRpc extends BridgeClient implements ShardRpc {
  * A fresh `ShardRpc` per address, as `ShardLocator` promises: a stub that broke must not be reused.
  * The bridge call is stateless, so "fresh" here means a new object (and a new nonce per call).
  */
-export function remoteShardLocator(options: BridgeClientOptions, answerMarginMs = 0): ShardLocator {
-  return (address: ShardAddress) => new AccountShardRpc(options, address, answerMarginMs);
+export function remoteShardLocator(options: BridgeClientOptions, answerMarginMs = 0, reads: BridgeAdmitReads = new BridgeAdmitReads()): ShardLocator {
+  return (address: ShardAddress) => new AccountShardRpc(options, address, answerMarginMs, reads);
 }
 
 /**

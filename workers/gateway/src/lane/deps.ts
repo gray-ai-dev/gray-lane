@@ -280,7 +280,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     source,
     sinks,
     gate: trustGate(cfg),
-    accounts: remoteShardLocator(bridge, cfg.laneBridgeAnswerMarginMs),
+    accounts: remoteShardLocator(bridge, cfg.laneBridgeAnswerMarginMs, state.state.bridgeReads),
     keyRevoked: remoteKeyRevoked({ ...bridge, now: state.state.now }),
     shardCounts: learned.shardCounts,
     // The endpoint ops over the bridge, and the roots a failure's rest is filed at (r16); the rests the shards said they
@@ -315,6 +315,9 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     // TEE lanes never carry the hosted uniform-tariff extension; uniform-tariff pools fail closed here while
     // Stage 1 rate-overlay pools continue running directly inside `workers/gateway`.
     privatePricing: null,
+    // A rate-overlay pool's admit names its pool, so a committed pool's request draws its commitment: the shards behind
+    // lane-bridge run the settlement policy, and the remote client sends the pool only to a bridge that reads it.
+    overlayPoolAdmit: true,
   };
   // The seam's per-request view of the same boot state: the stores and clients the hooks call.
   const lane: LaneDeps = {

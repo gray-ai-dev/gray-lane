@@ -38,6 +38,7 @@ import {
 } from "@gray/relay-policy";
 import type { Snapshot } from "@gray/snapshot";
 import { appendReserveTokens } from "./hooks.ts";
+import { BridgeAdmitReads } from "./remote/account.ts";
 import { remoteSchedulerFetch } from "./remote/scheduler.ts";
 import { laneRelaysOf, stackRelayOf } from "./remote/snapshot.ts";
 import type { StackRelayConfigProvider } from "./stack-config.ts";
@@ -661,6 +662,11 @@ export interface LaneProcessState extends LaneState {
   readonly persistingReceipts: PersistingReceiptStore;
   /** Process-scoped tracker of the last successful `lane-bridge` RPC (for `/healthz` `bridge_last_ok_age_ms`). */
   readonly bridgeLiveness: BridgeLiveness;
+  /**
+   * Process-scoped: whether the bridge's last answer said it reads an admit's private pool (`remote/account.ts`), fed by
+   * every answer of the request path's bridge clients (`entry.ts` `bridgeOptionsOf`).
+   */
+  readonly bridgeReads: BridgeAdmitReads;
   /** Pure aggregate pre-admission and in-entry refusal counters (zero per-customer data). */
   readonly refusals: EntryRefusalTracker;
   /** Aggregate 0-attempt dispatch refusals, closed words and counts only (signed `GET /v1/aci/entry-refusals`). */
@@ -818,6 +824,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
   const vaultSettings = options.vault !== undefined && options.stack !== undefined && options.kmsLease === true ? options.vault : null;
   const now = options.now ?? (() => Date.now());
   const bridgeLiveness = new BridgeLiveness(now);
+  const bridgeReads = new BridgeAdmitReads();
   const refusals = new EntryRefusalTracker();
   const dispatchNoAttempt = new DispatchNoAttemptTracker();
   const policyAdmission = new PolicyStepAdmission(options.policyAdmissionLimits);
@@ -1106,6 +1113,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     bootBox,
     instanceRole,
     bridgeLiveness,
+    bridgeReads,
     refusals,
     dispatchNoAttempt,
     observeRelayMaxBodyBytes,

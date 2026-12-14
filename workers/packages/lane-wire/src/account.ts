@@ -88,6 +88,16 @@ export const holdTokenSchema = z
     expires_at: uintSchema,
     kid: id,
     sig: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/, "base64url"),
+    // The token's optional signed claims (@gray/account token.ts HoldClaims), present only when the shard bound them:
+    // a token loses none of what its signature covers on its way through the lane and back (a dropped claim fails
+    // the signature at settle). Absent on every token that has none, which then reads byte for byte as before.
+    settlement_mode: id.optional(),
+    private_pool_id: id.optional(),
+    clearing_version: uintSchema.optional(),
+    reserved_worst_case_loss: uintSchema.optional(),
+    key_tail: uintSchema.optional(),
+    commitment_id: id.optional(),
+    commit_share: uintSchema.optional(),
   })
   .strict()
   .refine((token) => token.held <= token.bound, { message: "held is at most bound", path: ["held"] })
@@ -116,11 +126,28 @@ export const admitInputSchema = z
      * counted): absent is true, so a bridge of the build before it reads every first admission (r31).
      */
     counts_rate: z.literal(false).optional(),
+    /**
+     * The private pool the request is served in (`AdmitInput.privatePoolId`), sent only for a request a pool serves: the
+     * shard draws that pool's held term commitment before the spend allowance (`commitmentFor`). The lane serves
+     * rate-overlay pools only (console `relayPoolPricingProblem`), so the member is the pool and nothing else: the
+     * bridge binds the pool's settlement mode before it calls the shard, and no lane document can name another kind of
+     * pool's claims. Absent: no pool, the admit as before, so a bridge of the build before reads every other admit. An
+     * entry sends it only to a bridge that said it reads it (`LANE_BRIDGE_READS_ADMIT_POOL_HEADER`).
+     */
+    private_pool_id: id.optional(),
   })
   .strict()
   .refine((value) => value.expected_cost === null || value.expected_cost <= value.bound, { message: "expected_cost is at most bound", path: ["expected_cost"] });
 
 export type AdmitInputDto = z.infer<typeof admitInputSchema>;
+
+/**
+ * The answer header a bridge that reads `account.admit`'s `private_pool_id` sets on every answer, with the value `1`.
+ * The documents are strict, so a bridge of a build before refuses an admit that carries the member (400): an entry
+ * sends it only while the last bridge answer it read said so (gateway `lane/remote/account.ts` `BridgeAdmitReads`). The
+ * header is in no document, so an entry of a build before reads nothing new.
+ */
+export const LANE_BRIDGE_READS_ADMIT_POOL_HEADER = "x-gray-bridge-reads-admit-pool";
 
 const admitRefusalSchema = z.union([
   z.object({ ok: z.literal(false), code: z.literal("moved"), shard_count: uintSchema }).strict(),
@@ -289,6 +316,13 @@ export function holdTokenOf(dto: HoldTokenDto): HoldToken {
     expiresAt: asNumber(dto.expires_at, "expires_at"),
     kid: dto.kid,
     sig: dto.sig,
+    ...(dto.settlement_mode === undefined ? {} : { settlementMode: dto.settlement_mode }),
+    ...(dto.private_pool_id === undefined ? {} : { privatePoolId: dto.private_pool_id }),
+    ...(dto.clearing_version === undefined ? {} : { clearingVersion: asNumber(dto.clearing_version, "clearing_version") }),
+    ...(dto.reserved_worst_case_loss === undefined ? {} : { reservedWorstCaseLoss: asNumber(dto.reserved_worst_case_loss, "reserved_worst_case_loss") }),
+    ...(dto.key_tail === undefined ? {} : { keyTail: asNumber(dto.key_tail, "key_tail") }),
+    ...(dto.commitment_id === undefined ? {} : { commitmentId: dto.commitment_id }),
+    ...(dto.commit_share === undefined ? {} : { commitShare: asNumber(dto.commit_share, "commit_share") }),
   };
 }
 
@@ -310,6 +344,13 @@ export function holdTokenDtoOf(token: HoldToken): HoldTokenDto {
     expires_at: asBigint(token.expiresAt, "expiresAt"),
     kid: token.kid,
     sig: token.sig,
+    ...(token.settlementMode === undefined ? {} : { settlement_mode: token.settlementMode }),
+    ...(token.privatePoolId === undefined ? {} : { private_pool_id: token.privatePoolId }),
+    ...(token.clearingVersion === undefined ? {} : { clearing_version: asBigint(token.clearingVersion, "clearingVersion") }),
+    ...(token.reservedWorstCaseLoss === undefined ? {} : { reserved_worst_case_loss: asBigint(token.reservedWorstCaseLoss, "reservedWorstCaseLoss") }),
+    ...(token.keyTail === undefined ? {} : { key_tail: asBigint(token.keyTail, "keyTail") }),
+    ...(token.commitmentId === undefined ? {} : { commitment_id: token.commitmentId }),
+    ...(token.commitShare === undefined ? {} : { commit_share: asBigint(token.commitShare, "commitShare") }),
   };
 }
 
@@ -329,10 +370,25 @@ export function admitInputOf(dto: AdmitInputDto): AdmitInput {
     minVersion: asNumber(dto.min_version, "min_version"),
     lifetimeMs: dto.lifetime_ms === null ? null : asNumber(dto.lifetime_ms, "lifetime_ms"),
     ...(dto.counts_rate === undefined ? {} : { countsRate: dto.counts_rate }),
+    // The pool alone: the bridge binds its settlement mode before the shard's settlement policy reads it.
+    ...(dto.private_pool_id === undefined ? {} : { privatePoolId: dto.private_pool_id }),
   };
 }
 
+/**
+ * The admit's pool id for the wire, or undefined when it names none. A lane admit names a pool by its id alone and
+ * carries no settlement mode or tariff claims: an input that names any, other than the public mode, is a caller's bug
+ * the wire cannot express, and throws rather than reaching the shard as some other admit.
+ */
+function admitPoolOf(input: AdmitInput): string | undefined {
+  const mode = input.settlementMode;
+  if (mode !== undefined && mode !== "public") throw new BridgeWireError("invalid_document", "settlementMode", "a lane admit names its pool by id, with no settlement mode");
+  if ((input.clearingVersion ?? null) !== null || (input.reservedWorstCaseLoss ?? null) !== null) throw new BridgeWireError("invalid_document", "clearingVersion", "a lane admit carries no tariff claims");
+  return input.privatePoolId ?? undefined;
+}
+
 export function admitInputDtoOf(input: AdmitInput): AdmitInputDto {
+  const pool = admitPoolOf(input);
   return {
     shard: shardDto(input.shard),
     request_key: input.requestKey,
@@ -349,6 +405,7 @@ export function admitInputDtoOf(input: AdmitInput): AdmitInputDto {
     lifetime_ms: input.lifetimeMs === null || input.lifetimeMs === undefined ? null : asBigint(input.lifetimeMs, "lifetimeMs"),
     // Absent is true: only a later admission of a request already counted says so.
     ...(input.countsRate === false ? { counts_rate: false as const } : {}),
+    ...(pool === undefined ? {} : { private_pool_id: pool }),
   };
 }
 

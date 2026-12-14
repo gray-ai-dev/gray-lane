@@ -2,6 +2,7 @@ import { LANE_PROTOCOLS, type LaneEndpoint, type UpstreamAuth } from "@gray/cont
 import type { Protocol } from "@gray/protocol";
 import { capabilityWords, type Capabilities } from "./capabilities.ts";
 import { ENTRY_ENDPOINT_PROTOCOLS, entryEndpointRoute } from "./endpoint-route.ts";
+import { listsRoute } from "./declining.ts";
 import { trafficEnds } from "./expiry.ts";
 import type { ModelFacts, ModelLimits } from "./facts.ts";
 import {
@@ -604,13 +605,15 @@ export function laneServedOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRo
  * The `lane_relay` routes of `snapshot` as the agent setups offer them (`GatewayView.laneOffers`), those `laneServedOf`
  * counts (priced, on an API the lane serves), in the snapshot's route order: each as the lane's own view records it
  * (`routeRecord`), its price, capabilities and output allowance alone, offered until it stops getting traffic
- * (`expiresAt`: expiry.ts `trafficEnds`).
+ * (`expiresAt`: expiry.ts `trafficEnds`). A listing, read by the setup catalog alone: a route whose relay declines every
+ * request for its model is not offered (`listsRoute`), as `/v1/models` does not list it (2026-12-14: opencode.json
+ * offered 28 models where `/v1/models` listed 20).
  */
 export function laneOffersOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRoutes" | "routeAvailabilityEnforce">): GatewayLaneOffer[] {
   const enforceAvailability = routeAvailabilityEnforced(snapshot);
   const offers: GatewayLaneOffer[] = [];
   for (const r of snapshotRoutes(snapshot)) {
-    if (r.config.auth !== "lane_relay" || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || (enforceAvailability && r.availabilityDown === true)) continue;
+    if (r.config.auth !== "lane_relay" || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || (enforceAvailability && r.availabilityDown === true) || !listsRoute(r)) continue;
     const record = routeRecord(r, enforceAvailability);
     if (record === null) continue;
     offers.push({

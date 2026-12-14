@@ -292,6 +292,8 @@ export interface BridgeClientOptions {
   readonly timeoutMs?: number;
   /** Invoked with the clock reading whenever a bridge RPC completes with a valid 2xx response document. */
   readonly onOk?: (atMs: number) => void;
+  /** Shown the headers of every answer the bridge sends (2xx or not), before its body is read (`BridgeAdmitReads`). */
+  readonly onHeaders?: (headers: Headers) => void;
   /** Optional public request id (`x-request-id`) or getter attached to outbound bridge calls for trace correlation. */
   readonly requestId?: string | (() => string | undefined);
 }
@@ -304,6 +306,7 @@ interface BridgeBase {
   readonly now: () => number;
   readonly timeoutMs: number;
   readonly onOk?: (atMs: number) => void;
+  readonly onHeaders?: (headers: Headers) => void;
   readonly requestId?: string | (() => string | undefined);
 }
 
@@ -321,6 +324,7 @@ function normalize(options: BridgeClientOptions): BridgeBase {
     now: options.now ?? (() => Date.now()),
     timeoutMs: options.timeoutMs ?? LANE_BRIDGE_CALL_MS,
     ...(options.onOk === undefined ? {} : { onOk: options.onOk }),
+    ...(options.onHeaders === undefined ? {} : { onHeaders: options.onHeaders }),
     ...(options.requestId === undefined ? {} : { requestId: options.requestId }),
   };
 }
@@ -425,6 +429,7 @@ export abstract class BridgeClient {
         }),
         deadline,
       ]);
+      this.inner.onHeaders?.(response.headers);
       // A non-2xx body is never read (bridge-5): read the closed error-code header (if present),
       // cancel the body unread, and report status + bridgeCode so a bridge error stream is never buffered.
       // Exception: ops opting into `readUnrecognizedKeysOn400` (rolling-upgrade unknown-key detection on

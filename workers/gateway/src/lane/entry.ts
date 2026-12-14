@@ -784,6 +784,8 @@ function bridgeOptionsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gate
     fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv),
     now: state.now,
     onOk: (at) => state.bridgeLiveness.recordOk(at),
+    // Every answer says whether the bridge reads an admit's private pool (remote/account.ts `BridgeAdmitReads`).
+    onHeaders: (headers) => state.bridgeReads.heard(headers),
   };
 }
 

@@ -51,6 +51,17 @@ export function decliningVerdict(run: DeclineRun | null, nowMs: number, rule: De
   return { declining: true, sinceMs: run.firstMs };
 }
 
+/**
+ * Whether the model listings offer a route: not while its relay declines every request for its model
+ * (`decliningSinceMs`, set by the jobs rebuild from `decliningVerdict`). The one reader of the flag for every listing:
+ * gateway catalog.ts `listedIn` (`/v1/models`, the Playground), gray-jobs catalog.ts `catalogRoutes` (the console's
+ * catalog) and `laneOffersOf` (what the agent setups offer at the confidential entry). Routing never reads it: a
+ * declining route still gets its pre-dial try, and `laneServedOf`, which the entry routes on, keeps it.
+ */
+export function listsRoute(route: { readonly decliningSinceMs?: number }): boolean {
+  return route.decliningSinceMs === undefined;
+}
+
 /** The key a route's run is found by: the snapshot's `offerKey` order (endpoint, model, protocol). */
 export const declineRunKey = (endpointId: string, model: string, protocol: string): string => `${endpointId}\u0000${model}\u0000${protocol}`;
 

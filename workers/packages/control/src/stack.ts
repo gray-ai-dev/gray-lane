@@ -4,7 +4,9 @@ import { DEFAULT_MAX_ITEMS, DEFAULT_MAX_TOTAL_BYTES, LANE_PROTOCOLS, LANE_STACK_
 import { EGRESS_TYPES, isValidEgressHost } from "@gray/relay-connector/egress";
 import { z } from "zod";
 import { InvalidConfig, LANE_RELAY_ID_PATTERN, validModelId, validSchedulerUrl } from "./endpoint.ts";
-import { laneVendorOf } from "./lane.ts";
+import { LANE_VENDOR_PROTOCOLS, laneVendorOf } from "./lane.ts";
+import type { OfficialVendor } from "@gray/lane";
+import type { Protocol } from "@gray/protocol";
 import { utf8Length } from "./text.ts";
 
 /**
@@ -37,6 +39,19 @@ export { OPENAI_COMPATIBLE_VENDORS } from "@gray/lane";
 export function stackVendorOf(baseUrl: string): StackVendor | null {
   const vendor = laneVendorOf(baseUrl);
   return vendor === null ? null : vendor === "chatgpt" ? "chatgpt_codex" : vendor;
+}
+
+/** The lane vendor a stack vendor's endpoint is (the inverse of `stackVendorOf`). */
+export function laneVendorOfStack(vendor: StackVendor): OfficialVendor {
+  return vendor === "chatgpt_codex" ? "chatgpt" : vendor;
+}
+
+/**
+ * The APIs a stack vendor's endpoint serves (`LANE_VENDOR_PROTOCOLS`): the ones a `relay_stack.models` row of that
+ * vendor maps, and relay-models.json's `apis` for its group.
+ */
+export function stackVendorApis(vendor: StackVendor): readonly Protocol[] {
+  return LANE_VENDOR_PROTOCOLS[laneVendorOfStack(vendor)];
 }
 
 export const STACK_ACCOUNT_STATUSES = ["active", "paused"] as const;

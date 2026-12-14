@@ -293,6 +293,28 @@ export interface CatalogInput {
    * of the v1 model check and weight. Absent: the v1 document, which omits `model_check` when a route has none.
    */
   readonly modelCheck?: CatalogModelCheckV2Input;
+  /**
+   * Gray's own popularity (Brief 10 T2.1): each listed model's completed requests over the last 7 days, from the hourly
+   * usage rollup (gray-jobs `popularityRequests`), and its release time (the reference catalog's `created`, Unix
+   * seconds, null when unknown). With it each model carries `popularity_rank` (`popularityRanks`); without it, none.
+   */
+  readonly popularity?: CatalogPopularity;
+}
+
+/** The inputs of `popularity_rank`. */
+export interface CatalogPopularity {
+  readonly requests: ReadonlyMap<string, number>;
+  readonly created: (model: string) => number | null;
+}
+
+/**
+ * Each of `models`' ordinal rank, 1 the most popular: completed requests descending; a tie, and a model with none, by
+ * `created` descending (unknown last), then id in byte order. Only the rank is published, never a count.
+ */
+export function popularityRanks(models: readonly string[], popularity: CatalogPopularity): Map<string, number> {
+  const keyed = models.map((id) => ({ id, requests: popularity.requests.get(id) ?? 0, created: popularity.created(id) ?? -1 }));
+  keyed.sort((a, b) => b.requests - a.requests || b.created - a.created || compareUtf8(a.id, b.id));
+  return new Map(keyed.map((m, i) => [m.id, i + 1]));
 }
 
 const U64_MAX = 18_446_744_073_709_551_615n;
@@ -459,6 +481,13 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
     const translated = input.translations?.get(id);
     if (translated !== undefined && translated.size > 0) model.translated = [...translated].map(([protocol, onto]) => ({ protocol, onto: [...onto] }));
     models.push(model);
+  }
+  if (input.popularity !== undefined) {
+    const ranks = popularityRanks(
+      models.map((m) => (m as JsonObject).id as string),
+      input.popularity,
+    );
+    for (const m of models) (m as JsonObject).popularity_rank = BigInt(ranks.get((m as JsonObject).id as string)!);
   }
   return { models, unavailable };
 }

@@ -17,7 +17,7 @@ export function accountInDebt(debt: bigint | undefined): ApiError {
     const cleared = ((owed + 9_999n) / 10_000n) * 10_000n;
     error = error
       .withMessage(
-        `This workspace owes ${dollars(owed)}: a request cost more than Gray held for it, and the balance could not cover the difference. Add at least ${dollars(cleared)} of credits to clear it; anything above that becomes available balance. Requests resume once the top-up is on chain, usually within a minute.`,
+        `This workspace owes ${dollars(owed)}: a request cost more than Gray held for it, and the balance could not cover the difference. Add at least ${dollars(cleared)} of credits to clear it; anything above that becomes available balance. Requests resume once the top-up is credited, usually within a minute.`,
       )
       .withMeta("debt_usd", Number(debt) / 1_000_000);
   }

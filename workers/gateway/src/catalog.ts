@@ -5,6 +5,7 @@ import { type CustomerRate, defaultMaxOutput } from "@gray/holds";
 import { billingUnit, endpointPath, geminiModelValue as geminiModel, isGeneration, modality, PROTOCOLS, type Protocol } from "@gray/protocol";
 import { pricedQuoteOf } from "./money.ts";
 import { jaroWinkler } from "./similarity.ts";
+import { listsRoute } from "@gray/snapshot";
 import { type GatewaySnapshot, type ModelInfo, takesTraffic } from "./snapshot.ts";
 import type { TranslationRules } from "./translate.ts";
 
@@ -114,7 +115,7 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
   // limit is passed over by every request (`releaseOutdated`), so it lists nothing and prices nothing. A route whose
   // relay declines every request for its model (`decliningSinceMs`, @gray/snapshot declining.ts) is listed by none:
   // the listing alone reads it, and routing still tries it.
-  const live = snapshot.routes.filter((r) => takesTraffic(r, nowMs) && r.decliningSinceMs === undefined);
+  const live = snapshot.routes.filter((r) => takesTraffic(r, nowMs) && listsRoute(r));
   const routed = new Set(protocol === null ? [] : live.filter((r) => r.protocol === protocol).map((r) => r.model));
   const models = new Map<string, Listed>();
   // Each model's coding-agent passes (`servesOpencode`), read once the routes' proofs are pooled.

@@ -102,7 +102,15 @@ services:
       # receipt key id per boot (D11). An empty binding is absent to the gateway's textBinding.
       LANE_BRIDGE_KEY_SEED: "${LANE_BRIDGE_KEY_SEED:-}"
       GATEWAY_FALLBACK_REGION: "wnam"
-      BODY_PARSE_MAX_BYTES: "4194304"
+      # The entry's body tiers (@gray/config BODY_PARSE_MAX_BYTES and BODY_RAW_MAX_BYTES): a body up to 16 MiB is parsed
+      # whole (tier A, @gray/config's maximum); up to 32 MiB it is held as raw bytes (tier B, the lane's own ceiling,
+      # workers/gateway/src/lane/body-limits.ts LANE_BODY_RAW_MAX_BYTES, and Anthropic's request limit). More than
+      # LANE_LARGE_BODY_MAX_CONCURRENT (4) bodies above 4 MiB at once are refused 503 gateway_capacity with Retry-After.
+      # Stack routes still take 4 MiB unless the peer advertises more, and the sealed-credential relay policy is skipped
+      # above 4 MiB (both in body-limits.ts). The relay-stack layout (compose.stack.yaml) keeps 4 MiB until relay-kit
+      # takes the 32 MiB profile.
+      BODY_PARSE_MAX_BYTES: "16777216"
+      BODY_RAW_MAX_BYTES: "33554432"
       LANE_POLICY_STEP_MS: "1500"
       # D128: the policy step waits ceil(fuel / LANE_POLICY_FUEL_PER_MS) + LANE_POLICY_OVERHEAD_MS for
       # a request, where fuel is the sandbox's budget for that input's size, at most LANE_POLICY_STEP_MS
@@ -159,8 +167,8 @@ services:
     restart: unless-stopped
     # The same image, without the lane entrypoint: only the egress binary. It has no port, no
     # certificate and no secret; it receives proxy credentials only in the per-request header.
-    # -max-body-bytes is at least the lane's body cap (BODY_PARSE_MAX_BYTES above; the gate holds it so): an entry
-    # forwards the client's exact bytes to a stack VM through this sidecar. `--lane-peers true` adds -peer, the peer
+    # -max-body-bytes is at least the lane's body cap (BODY_RAW_MAX_BYTES above, 32 MiB; the gate holds it so, and egress
+    # takes at most 32 MiB): an entry forwards the client's exact bytes to a vendor or a stack VM through this sidecar. `--lane-peers true` adds -peer, the peer
     # mode (pinned TLS to attested stack VMs, deploy/tee/egress README "Peer mode"), with `-peer-link
     # /run/peerlink/peerlink.sock` (a channel peer is dialed through peerlink's CONNECT, relay-outbound-only §3.2), and
     # nothing else adds either. `-routes` serves the endpoint routes on the socket (/route/<id>/<path> to the host of the
@@ -177,8 +185,11 @@ services:
     # head) and 128 MiB beside them for JSON bodies, peer hops and the tables' pushes. `-memory-limit 536870912` (512 MiB)
     # is the Go runtime's soft limit: the budget and 128 MiB for the runtime and the answers' copy buffers. Ten 24 MiB
     # forms held took egress to 515 to 545 MiB with no limit (that design's §6.1). The gate holds both to these sums.
+    # 32 MiB JSON bodies fit inside the same budget: on every path egress holds at most -large-body-max-concurrent
+    # (default 4) request bodies above 4 MiB at once (128 MiB of 32 MiB bodies) and answers 503 egress_limit with
+    # Retry-After past that.
     entrypoint: ["/usr/local/bin/gray-egress"]
-    command: ["-socket", "/run/gray/egress.sock", "-routes", "-route-deny-suffix", "usefallback.com,gray.ai", "-route-max-body-bytes", "67108864", "-max-body-bytes", "4194304", "-max-inflight-body-bytes", "402653184", "-memory-limit", "536870912"]
+    command: ["-socket", "/run/gray/egress.sock", "-routes", "-route-deny-suffix", "usefallback.com,gray.ai", "-route-max-body-bytes", "67108864", "-max-body-bytes", "33554432", "-max-inflight-body-bytes", "402653184", "-memory-limit", "536870912"]
     volumes:
       # D63: the egress socket, shared with the lane; it holds only the socket.
       - egress-socket:/run/gray

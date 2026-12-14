@@ -55,11 +55,9 @@ export function fallbackCapMultipleOf(bps: number): number {
 }
 
 /**
- * Whether every lane entry runs an image whose pool resolver applies `fallbackMaxPriceBps` (since 2026-12-13:
- * a capped pool's fallback is never served uncapped). An entry before that image drops the member and would
- * fall back uncapped, so while this is false lane-bridge sends lanes no pool fallback at all (`sanitizedPools`): a
- * member's covered request on a lane is refused 503 rather than served above its cap, and the pool page says fallback
- * for Confidential pools starts with an upcoming Gray update. Flipped to true in the R4 m-order, once every entry runs
- * that image.
+ * Whether every lane entry runs an image whose pool resolver applies `fallbackMaxPriceBps` (R4: a capped pool's
+ * fallback is never served uncapped). True since every production and staging entry runs R4 (read on 2026-12-14):
+ * lane-bridge sends lanes each pool's fallback and its cap, and the console no longer marks a Confidential pool
+ * `fallback_waits_for_entry_update`. The constant and that field are deleted once this has read clean for 24 hours.
  */
-export const LANE_ENTRY_ENFORCES_FALLBACK_CAP = false;
+export const LANE_ENTRY_ENFORCES_FALLBACK_CAP = true;

@@ -50,7 +50,7 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["gateway_capacity"], "Gray is handling too many requests at once. Retry in a moment.", null],
   [["gateway_memory_insufficient"], "The answer this request may get needs more memory than this Gray gateway gives one request. Lower `max_tokens` (the request's output limit) so its answer can be held.", null],
   [["insufficient_allocated_budget"], "Your workspace balance does not cover the most this request could cost. Add credits, or lower `max_tokens` so the request can cost less.", "credits"],
-  [["account_in_debt"], "This workspace owes a debt: a request cost more than Gray held for it, and the balance could not cover the difference. Add credits to clear it; anything above the debt becomes available balance. Requests resume once the top-up is on chain, usually within a minute.", "credits"],
+  [["account_in_debt"], "This workspace owes a debt: a request cost more than Gray held for it, and the balance could not cover the difference. Add credits to clear it; anything above the debt becomes available balance. Requests resume once the top-up is credited, usually within a minute.", "credits"],
   [["reservation_cannot_cover_output"], "The input of this request alone reaches the per-request cost limit, so no output could be paid for. Shorten the input.", null],
   [["request_exceeds_cost_ceiling"], "This request could cost more than the per-request cost limit. Lower `max_tokens` or shorten the input.", null],
   [["output_limit_exceeds_reservation"], "`max_tokens` asks for more output than one request may cost at this model's price. Lower `max_tokens`.", null],
