@@ -33,9 +33,10 @@ export function pricingOptionsFor(
   compacts: boolean,
   upstreamProto: Protocol,
 ): PricingOptions {
-  // Gemini hosted tools (google_search, code_execution) inject unbounded `toolUsePromptTokenCount` into billed input_tokens.
-  const geminiHostedToolUnbounded = upstreamProto === "gemini" && features.hostedTools.length > 0;
-  const inputBound = geminiHostedToolUnbounded ? undefined : inputTokenBound(run, units);
+  // A tool the vendor runs (search, fetch, code execution, remote MCP) adds its results to the billed input: an allowance
+  // per use it may run on top of the body (`serverToolAllowance`).
+  const bodyBound = inputTokenBound(run, units);
+  const inputBound = bodyBound === undefined ? undefined : bodyBound + serverToolAllowance(features);
   let inputUpperBound: bigint | undefined;
   if (inputBound !== undefined) {
     const extra = BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0);
@@ -55,6 +56,23 @@ export function pricingOptionsFor(
     modelLongContextThreshold: snapshot.models[model]?.longContextThreshold,
     ...(session !== null ? { customerRateOverride: session.customerRate() } : {}),
   };
+}
+
+/**
+ * Input tokens the hold allows for one use of a vendor-run tool: Anthropic's own figure for an average fetched web page
+ * (10 kB, about 2,500 tokens; platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool, "Usage and
+ * pricing"). An answer whose tools added more is charged the hold (settle.ts `clampsToHold`); a week of
+ * `usage_clamped_to_hold` lines resizes it.
+ */
+export const SERVER_TOOL_INPUT_TOKENS_PER_USE = 2_500n;
+
+/**
+ * What a request's vendor-run tools add to its input bound: `SERVER_TOOL_INPUT_TOKENS_PER_USE` for each use it allows
+ * (`RequestedPricingFeatures.serverToolUses`). The hold never prices more input than the model's window
+ * (@gray/holds `holdBounds`), so a request allowing many uses holds at most the window.
+ */
+export function serverToolAllowance(features: RequestedPricingFeatures): bigint {
+  return BigInt(features.serverToolUses) * SERVER_TOOL_INPUT_TOKENS_PER_USE;
 }
 
 /** `size_reservation`, leaving out the routes whose larger declared allowance or tool reserve is what the request cannot afford (the server's refit over `lighter` routes). */
@@ -78,9 +96,10 @@ export function size(
   const big = (v: number | undefined) => (v === undefined ? undefined : BigInt(v));
   const stated: ModelLimits = { window: big(info.window), maxOutput: big(info.maxOutput), longestOutput: big(info.longestOutput) };
   const largest = big(snapshot.largestWindow);
-  // Gemini hosted tools inject unbounded `toolUsePromptTokenCount` into billed input_tokens, so body bytes cannot bound input.
-  const geminiHostedToolUnbounded = upstreamProto === "gemini" && run.settlement.pricingFeatures.hostedTools.length > 0;
-  const inputBound = geminiHostedToolUnbounded ? undefined : inputTokenBound(run, units);
+  // A tool the vendor runs adds its results to the billed input (Gemini `toolUsePromptTokenCount`, Anthropic and OpenAI
+  // search, fetch and MCP results): the body's bound plus an allowance per use (`serverToolAllowance`), at most the window.
+  const bodyBound = inputTokenBound(run, units);
+  const inputBound = bodyBound === undefined ? undefined : bodyBound + serverToolAllowance(run.settlement.pricingFeatures);
   const inputChained = run.facts.translation === null && run.admitting.continuationSizing?.kind === "parent_bound";
   const extra = BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0);
   // The lane's append reserve (design v2 §C.4, M5; F2 D2): the relay may add up to the largest

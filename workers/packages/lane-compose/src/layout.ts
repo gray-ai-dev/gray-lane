@@ -2,9 +2,9 @@
  * The relay-stack layout's fixed values (docs/confidential-lane-supply-implementation.md §2, S2–S5, S8, S50, S54),
  * in one object: `checkSupplyAppCompose` checks a compose against exactly these. Every value here is the
  * one deploy/tee/app-compose.mjs renders and its stack gate pins (`STACK_FIXED`, `STACK_NETWORKS`,
- * `STACK_VOLUMES`, `STACK_SERVICE_KEYS`, `appComposeFor`, `phalaAppCompose`), except the `32mib` body profile, which
- * relays' kits accept before Gray's tooling renders it (`STACK_BODY_PROFILES`); the cross-check in
- * workers/packages/lane-verify/test/deploy-tee-stack-gates.test.ts keeps the two in step.
+ * `STACK_VOLUMES`, `STACK_SERVICE_KEYS`, `appComposeFor`, `phalaAppCompose`), except the `4mib` body profile, which
+ * relays' kits keep accepting for the stack releases rendered before the `32mib` one (`STACK_BODY_PROFILES`); the
+ * cross-check in workers/packages/lane-verify/test/deploy-tee-stack-gates.test.ts keeps the two in step.
  */
 
 function deepFreeze<T>(value: T): T {
@@ -104,19 +104,20 @@ function stackEgressCommand(maxBodyBytes: string, stackMaxBytes: string, memoryL
 }
 
 /**
- * The request body profiles a relay-stack compose may carry. Relays' kits accept both before Gray's release tooling
- * renders the second, so a relay that upgraded its kit can boot either kind of stack release. A profile is egress's whole command and lane's body-cap literals together; the policy accepts a
+ * The request body profiles a relay-stack compose may carry. Relays' kits from 1.12.0 accept both, so a relay that
+ * upgraded its kit boots either kind of stack release; Gray's tooling renders the second since 2026-12-14. A profile is egress's whole command and lane's body-cap literals together; the policy accepts a
  * compose whose egress command is one profile's and whose lane names exactly that profile's body literals, and refuses
  * every other combination, so a half-raised compose (egress raised and lane not, or the reverse, or one egress size
  * raised without the others) never passes.
  *
- * - `4mib`: the layout every stack release so far renders. 192 MiB stack budget, 288 MiB soft limit, so 288 - 192 - 32 =
+ * - `4mib`: the layout of the stack releases rendered before 2026-12-14. 192 MiB stack budget, 288 MiB soft limit, so 288 - 192 - 32 =
  *   64 MiB of in-flight bodies. Deployed relay kits up to 1.11.2 hold the stack's egress command to exactly this list,
  *   so their pull-token service refuses any other (app_compose_refused) until the relay upgrades its kit.
- * - `32mib`: lane parses (Tier A) up to 8 MiB and reads raw bodies (Tier B) up to 32 MiB, egress takes 32 MiB bodies
+ * - `32mib`: the layout Gray's tooling renders since 2026-12-14 (deploy/tee/compose.stack.yaml; release profile min_kit
+ *   1.12.0, the first kit that accepts it). Lane parses (Tier A) up to 8 MiB and reads raw bodies (Tier B) up to 32 MiB, egress takes 32 MiB bodies
  *   (`maxMaxBodyBytes`, the most it takes), with a 320 MiB stack budget and a 512 MiB soft limit: 320 + 32 + 128 MiB of
  *   in-flight bodies = 480 MiB (config.go's budget math). The relay container learns nothing from the compose: the lane
- *   offers entries more than 4 MiB only after the relay's own `X-Gray-Max-Body-Bytes` says it takes it.
+ *   offers entries up to this cap, and the relay's own `X-Gray-Max-Body-Bytes` can only lower it.
  */
 const STACK_BODY_PROFILES = [
   {

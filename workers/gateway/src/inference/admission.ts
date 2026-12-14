@@ -39,6 +39,7 @@ import { rankRegion, stackRoute } from "./stack-routes.ts";
 import { presetFloor, rankingFeedAt } from "./state.ts";
 import type { ModelResult } from "./types.ts";
 import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
+import { isolateUnfunded } from "../unfunded.ts";
 
 const encoder = new TextEncoder();
 
@@ -562,20 +563,28 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
 }
 
 /**
- * Debt mode's terms for this refit (@gray/holds `debtTerms`, the one place it is decided): DEBT_MODE, whether
- * DEBT_MODE_WORKSPACES lists the workspace, whether the model states its window and maximum output, and the isolate's
- * breaker reading as @gray/snapshot `debtBreakerRead` judges it now.
+ * Debt mode's terms for this refit (@gray/holds `debtTerms`, the one place it is decided): the switch (DEBT_MODE) and
+ * whether its list (DEBT_MODE_WORKSPACES) names the workspace, whether the model states its window and maximum output,
+ * and the breaker reading as @gray/snapshot `debtBreakerRead` judges it now.
+ *
+ * The switch is the reader's when the reader states one (the confidential lane: lane-bridge's, `debt.mode`, off when
+ * no answer is fresh), else this Worker's own settings. A reader that states the switch is always read, since only its
+ * answer can say the switch is on: on the lane that is one call per CONFIG_VERSION_CHECK_MS, which a bridge whose switch
+ * is off answers without asking any replica. With its own switch off the Workers gateway asks for no reading (and
+ * gatewayDeps builds no reader).
  */
 function debtTermsFor(run: AdmissionRun, snapshot: GatewaySnapshot, model: string, workspace: string): DebtTerms {
   const { cfg, clock } = run.deps;
   const now = clock();
-  // With the switch off no reading is asked for (and gatewayDeps builds no reader).
-  const view = cfg.debtMode === "auto" ? (run.deps.debtMode?.read(now, (work) => run.ctx.waitUntil(work)) ?? null) : null;
+  const reader = run.deps.debtMode;
+  const stated = reader?.switchAt !== undefined;
+  const view = stated || cfg.debtMode === "auto" ? (run.deps.debtMode?.read(now, (work) => run.ctx.waitUntil(work)) ?? null) : null;
+  const switched = reader?.switchAt?.(now) ?? { mode: cfg.debtMode, workspaces: cfg.debtModeWorkspaces };
   const read = debtBreakerRead(view, now);
   const info = snapshot.models[model];
   return debtTerms({
-    switchOn: cfg.debtMode === "auto",
-    listed: listsWorkspace(cfg.debtModeWorkspaces, workspace),
+    switchOn: switched.mode === "auto",
+    listed: listsWorkspace(switched.workspaces, workspace),
     text: info?.window !== undefined && info.maxOutput !== undefined,
     fresh: read.fresh,
     closed: read.closed,
@@ -623,6 +632,10 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
     if (headPermit !== null) run.ctx.waitUntil(headPermit.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
     return final(refuse(run, new ApiError(503, "billing_admission_unavailable").withRetryAfter(1n), "reservation"));
   }
+  // A balance refusal marks the workspace, an admission clears it (unfunded.ts): only the order of its next requests'
+  // steps changes (inference/ranking.ts), and every one of them is still admitted here.
+  const unfunded = run.deps.unfunded ?? isolateUnfunded();
+  const pooled = run.facts.privatePoolId !== null;
   let privateAdmitFields: Readonly<Record<string, unknown>> = {};
   const privateSession = run.facts.privatePricingSession;
   if (privateSession !== null) {
@@ -706,6 +719,10 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
     admitted.result.code === "unavailable"
   ) {
     run.caller.rateOpen = false;
+  }
+  if (!pooled) {
+    if (admitted.result.ok) unfunded.admitted(key.workspaceId);
+    else if (admitted.result.code === "insufficient") unfunded.refused(key.workspaceId, clock());
   }
   if (admitted.result.ok) {
     run.settlement.token = admitted.result.token;

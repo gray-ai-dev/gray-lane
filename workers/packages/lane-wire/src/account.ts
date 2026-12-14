@@ -161,8 +161,8 @@ export const LANE_ENTRY_READS_KEY_HELD_HEADER = "x-gray-entry-reads-key-held";
 
 const admitRefusalSchema = z.union([
   z.object({ ok: z.literal(false), code: z.literal("moved"), shard_count: uintSchema }).strict(),
-  // `exposure_room`: the shard's discount allowance left (debt mode). Parsed from this release on; a bridge sends it only
-  // from debt mode's lane PR (design note 02b PR 3), after every lane parses it (admitResultDtoOf leaves it out until then).
+  // `exposure_room`: the shard's discount allowance left (debt mode). Parsed since debt mode's account change (2026-12-13);
+  // a bridge sends it only in answer to an admit that carried an expected cost (`exposureRoomFor`).
   z.object({ ok: z.literal(false), code: z.literal("insufficient"), available: uintSchema, exposure_room: uintSchema.optional() }).strict(),
   // `held`: the key's limit held by its requests that have not finished (AdmitRefusal `held`). A bridge sends it only to an
   // entry whose admit said it reads it (LANE_ENTRY_READS_KEY_HELD_HEADER).
@@ -506,10 +506,27 @@ export function admitResultOf(dto: AdmitResultDto): AdmitResult {
 }
 
 /**
- * `AdmitResult` as the bridge answers it. `readsKeyHeld`: the admit carried LANE_ENTRY_READS_KEY_HELD_HEADER, so a
- * `key_limit` refusal carries its `held`; without it the refusal is the one every entry parsed before the member.
+ * Whether the answer to `input` may carry an `insufficient` refusal's `exposure_room` (parser before producer). The
+ * member is new to a strict schema: a lane whose lane-wire predates its parser (debt mode's account change, 2026-12-13)
+ * refuses the whole admit answer that carries it. Only a lane with debt mode's gateway change, which came after that
+ * parser, ever sends an `expected_cost`; before it every lane admit sent null. So an admit that carries one comes from a
+ * lane that parses the member, whatever release the lane runs, and an admit without one gets the refusal as before. The
+ * room is of no use to such a lane anyway: sizing reads it only for a hold with an expectation (gateway sizing.ts).
  */
-export function admitResultDtoOf(result: AdmitResult, options: { readonly readsKeyHeld?: boolean } = {}): AdmitResultDto {
+export function exposureRoomFor(input: Pick<AdmitInput, "expectedCost">): boolean {
+  return input.expectedCost !== null;
+}
+
+/**
+ * `AdmitResult` as the bridge answers it. `options.exposureRoom` (`exposureRoomFor` of the admit answered) lets an
+ * `insufficient` refusal carry the shard's discount room; without it the member is left out, which every lane parses.
+ * `options.readsKeyHeld`: the admit carried LANE_ENTRY_READS_KEY_HELD_HEADER, so a `key_limit` refusal carries its
+ * `held`; without it the refusal is the one every entry parsed before the member.
+ */
+export function admitResultDtoOf(
+  result: AdmitResult,
+  options: { readonly exposureRoom?: boolean; readonly readsKeyHeld?: boolean } = {},
+): AdmitResultDto {
   if (result.ok) {
     return {
       ok: true,
@@ -524,9 +541,12 @@ export function admitResultDtoOf(result: AdmitResult, options: { readonly readsK
     case "moved":
       return { ok: false, code: "moved", shard_count: asBigint(refusal.shardCount, "shardCount") };
     case "insufficient":
-      // Not `exposureRoom` yet: a lane of a release before its parser would refuse the member (strict schema). Debt mode's
-      // lane PR sends it once every lane parses it.
-      return { ok: false, code: "insufficient", available: asBigint(refusal.available, "available") };
+      return {
+        ok: false,
+        code: "insufficient",
+        available: asBigint(refusal.available, "available"),
+        ...(options.exposureRoom === true && refusal.exposureRoom !== undefined ? { exposure_room: asBigint(refusal.exposureRoom, "exposureRoom") } : {}),
+      };
     case "key_limit":
       // `held` only to an entry that said it reads it: an entry of a build before would refuse the member (strict schema).
       return {

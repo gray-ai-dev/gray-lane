@@ -11,7 +11,7 @@
  */
 import { isTime, periodFigures } from "./period.ts";
 import { decayFactor, later, scaled, successFraction } from "./statistics.ts";
-import type { Category, DecayRule, Points, Series } from "./types.ts";
+import type { BufferedTextFigures, Category, DecayRule, DurationFigure, Points, Series } from "./types.ts";
 
 /** A duration group's plain sums: the milliseconds, the units they were spent on, the observations. */
 export interface DurationSums<K extends Category> {
@@ -29,13 +29,6 @@ export interface DurationHistory<K extends Category> {
   readonly weight: number;
   readonly at: number | null;
   readonly count: number;
-}
-
-/** A duration figure: ms a unit (null without a unit), the observations it is read from, and the units. Unrounded. */
-export interface DurationFigure {
-  readonly value: number | null;
-  readonly samples: number;
-  readonly units: number;
 }
 
 /** Successes and counted failures. */
@@ -128,18 +121,6 @@ function outcomesMerged(prior: OutcomeHistory, increment: OutcomeSums, atMs: num
 type BufferedGroups<A, C> = Readonly<{ avail: A; calls: C }>;
 type BufferedSums = BufferedGroups<OutcomeSums, DurationSums<"bufferedText">>;
 type BufferedHistory = BufferedGroups<OutcomeHistory, DurationHistory<"bufferedText">>;
-
-/**
- * Buffered text's figures: its successes and counted failures (of a history: their decayed weights), the observed ms of
- * a timed call, and the share of successes among the counted outcomes, unrounded. `s + f` is the share's denominator,
- * apart from `msPerCall.samples`, the timed calls.
- */
-export interface BufferedTextFigures {
-  readonly s: number;
-  readonly f: number;
-  readonly msPerCall: DurationFigure;
-  readonly successFraction: number | null;
-}
 
 /** Buffered text's figures from its outcomes and its calls' figure. */
 function bufferedFigures(avail: OutcomeSums, msPerCall: DurationFigure): BufferedTextFigures {

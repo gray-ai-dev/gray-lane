@@ -253,6 +253,25 @@ function pacingText(map: ReadonlyMap<string, RelayVaultLogin>): string {
   return JSON.stringify([...map.values()].sort((l, r) => (l.account_id < r.account_id ? -1 : 1)), (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value));
 }
 
+/**
+ * The pacing to keep after egress reports its `logins`. Egress's entry for an account replaces the vault's. An account egress
+ * lists nothing for keeps the vault's entry while the store still serves it: a booted egress holds no pacing until a push
+ * carries it, and a push sent before the vault opened carried none (`pacingFor`), so its empty answer is not a reset
+ * (deploy/tee/egress/stack_persist.go: a restart must not reset the backoff against the vendor's sign-in). An account the store no longer
+ * serves drops its pacing.
+ */
+export function reportedPacing(
+  held: ReadonlyMap<string, RelayVaultLogin>,
+  reported: readonly RelayVaultLogin[],
+  served: ReadonlySet<string>,
+): Map<string, RelayVaultLogin> {
+  const next = new Map(reported.map((login) => [login.account_id, login]));
+  for (const [accountId, login] of held) {
+    if (!next.has(accountId) && served.has(accountId)) next.set(accountId, login);
+  }
+  return next;
+}
+
 class VaultWriteError extends Error {
   override readonly name = "VaultWriteError";
 }
@@ -1470,7 +1489,6 @@ export class LaneVault implements LoginPins {
     if (this.#phase.kind !== "open") return false;
     // P7: a draining instance records nothing; the serving one keeps the pacing.
     if (!this.#writes()) return true;
-    const next = new Map(logins.map((login) => [login.account_id, login]));
     return this.#serial(async () => {
       if (this.#phase.kind !== "open") return false;
       if (!this.#writes()) return true;
@@ -1479,6 +1497,8 @@ export class LaneVault implements LoginPins {
       const beforeWrite = this.#openPhase(epoch);
       if (beforeWrite === null) return false;
       if (!this.#writes()) return true;
+      const served = new Set((this.#options.store.vaultSnapshot(this.#options.relayId)?.accounts ?? []).map((account) => account.account_id));
+      const next = reportedPacing(beforeWrite.state.pacing, logins, served);
       if (pacingText(next) === pacingText(beforeWrite.state.pacing)) return true;
       const previous = beforeWrite.state.pacing;
       beforeWrite.state.pacing = next;

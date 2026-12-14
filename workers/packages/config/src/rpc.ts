@@ -87,6 +87,8 @@ export const RPC_SURFACES = {
   signerMinter: { callee: "credit-signer", target: "MinterDO", kind: "object", callers: ["credit-api", "jobs"], calls: ["handle", "handleLane", "laneStatus"], hooks: ["clock", "rpcFetch"] },
   signerPayer: { callee: "credit-signer", target: "PayerDO", kind: "object", callers: ["credit-api", "jobs"], calls: ["handle", "inspect", "handleLane", "laneStatus"], hooks: ["clock", "rpcFetch"] },
   signerFunder: { callee: "credit-signer", target: "FunderDO", kind: "object", callers: ["credit-api", "jobs"], calls: ["handle", "storeId", "spentOn", "handleLane", "laneStatus"], hooks: ["clock", "rpcFetch"] },
+  // `laneStatus` is a hook here: no Worker calls it (the lanes route goes through `handleLane`), only the tests.
+  signerRegistrar: { callee: "credit-signer", target: "RegistrarDO", kind: "object", callers: ["credit-api", "jobs"], calls: ["handle", "handleLane"], hooks: ["clock", "rpcFetch", "laneStatus"] },
   config: {
     callee: "jobs",
     target: "ConfigDO",
@@ -116,7 +118,7 @@ export const RPC_SURFACES = {
     target: "RoundDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk", "backfillPromoReceived"],
+    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk", "backfillPromoReceived", "burst"],
   },
   contentUpkeep: {
     callee: "jobs",
@@ -164,6 +166,15 @@ export type RpcSurfaceId = keyof typeof RPC_SURFACES;
  * from workers/) that shows its callers' answer when an older callee lacks it. test/rpc.test.ts finds the test.
  */
 export const ADDED_CALLS: Readonly<Record<string, string>> = {
+  // RegistrarDO is new in gray-credit-signer: a signer of a release before it has no such class or method. The jobs'
+  // registration pass takes the throw as the credit Worker unreachable, says so, and leaves every provider pending for
+  // its next pass; credit-api's lanes route answers 503 unavailable, never 500.
+  "signerRegistrar.handle": "jobs/test/credit-delivery.test.ts > a signer of a release before RegistrarDO: the registration pass says so and leaves the providers pending",
+  "signerRegistrar.handleLane": "credit/test/object-call-http.test.ts > a signer of a release before RegistrarDO: its lane and register calls answer 503 unavailable, never 500",
+  // A member's wake of a deposit chain (gray-console POST /api/v1/deposits/wake, Brief 17) asks the chain's watcher to
+  // burst after answering: a gray-jobs of a release before `burst` throws, the console logs deposit_wake_failed, and
+  // the member's deposit shows at the watcher's next scan as before.
+  "round.burst": "console/test/workerd/deposits.test.ts > a gray-jobs of a release before burst: 202, and the deposit shows at the next scan",
   // gray-lane-watch reads running stack relays and reports 30-minute peer disconnects through LaneStackSignals:
   // a gray-console from before these methods throws, and the watcher logs lane_watch_relays_failed /
   // lane_watch_peer_notice_failed while keeping its own health and list checks running.

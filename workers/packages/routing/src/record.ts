@@ -9,13 +9,15 @@
  * The record is kept as JSON in row 4 of its endpoint root; `recordFromJson` reads it back, and refuses another `v` or a
  * bad shape.
  */
-import { availabilityOutcome, BUFFERED, countOutcome, estimateWindow, isBufferedPoint, streamedText, textSumsEmpty, TTFT_STATES, type BufferedFigures, type BufferedPoint } from "@gray/perf-metrics";
-import type { RecordDelta, RecordEstimation, RecordParams, RecordSummary, LongRecord, SummaryEstimate } from "./utility-types.ts";
+import { availabilityOutcome, BUFFERED, countOutcome, estimateWindow, isBufferedPoint, textSumsEmpty, TTFT_STATES, type BufferedFigures, type BufferedPoint } from "@gray/perf-metrics";
+import * as streamedText from "@gray/perf-metrics/text";
+import { TPS_FLOOR_HALF_LIFE_MS, TPS_FLOOR_MIN_WEIGHT, type RecordDelta, type RecordEstimation, type RecordParams, type RecordSummary, type LongRecord, type ScoringSummary, type SummaryEstimate } from "./utility-types.ts";
 
 export { bucketValue, ttftBucket } from "@gray/perf-metrics";
+import type { AttemptTtftMs } from "@gray/perf-metrics";
 
 /** An attempt's measure as a release carries it: latency, TTFT (null: unmeasured), output tokens, failure, in a session. */
-export type AttemptMeasure = readonly [latencyMs: number, ttftMs: number | null, outputTokens: number, failure: string | null, inSession?: 0 | 1];
+export type AttemptMeasure = readonly [latencyMs: number, ttftMs: AttemptTtftMs | null, outputTokens: number, failure: string | null, inSession?: 0 | 1];
 
 /** The least and the greatest bucket a stored row can hold (32-bit whole numbers; the zero bucket is the least). */
 const ZERO_BUCKET = -2147483648;
@@ -61,7 +63,8 @@ export function addAttempt(delta: RecordDelta, success: boolean | null, measure:
  * left as it is.
  *
  * Each group the delta has something for (availability `s` or `f`, throughput `n`, TTFT a bucket) is decayed over the
- * time since its own last merge by its own half-life, never below its floor, then the delta is added and its `at`
+ * time since its own last merge by its own half-life, never below its floor in that decay (a throughput group that has
+ * counted `floorTps` samples also decays below its floor, by `TPS_FLOOR_HALF_LIFE_MS`), then the delta is added and its `at`
  * becomes the later of its own and `atMs` (a root clock that went back never moves it back, so a later merge never
  * carries an earlier `at` and the collector orders a root's summaries by it); the other groups, their `at` too, are left
  * as they are. The cumulative counts grow by the delta's samples and the record takes `params.version`. An empty delta
@@ -70,7 +73,7 @@ export function addAttempt(delta: RecordDelta, success: boolean | null, measure:
  */
 export function mergeDelta(record: LongRecord, delta: RecordDelta, atMs: number, params: RecordParams): LongRecord {
   if (deltaEmpty(delta)) return record;
-  const { avail, tps, ttft, ttftCount, tpsCount } = streamedText.mergeDecayed(record, delta, atMs, params);
+  const { avail, tps, ttft, ttftCount, tpsCount } = streamedText.mergeDecayed(record, delta, atMs, { ...params, floorHalfLifeTpsMs: TPS_FLOOR_HALF_LIFE_MS, floorMinTps: TPS_FLOOR_MIN_WEIGHT });
   return { v: 1, params: params.version, avail, tps, ttft, ttftCount, tpsCount, ...(record.est === undefined ? {} : { est: record.est }) };
 }
 
@@ -146,30 +149,99 @@ export function estimateFiguresValid(est: { readonly ttftState?: unknown; readon
   return p50 === null && p90 === null && p99 === null;
 }
 
+/** The latest of `record`'s groups' last merges, the estimate's among them; null before any. */
+function updatedAtOf(record: LongRecord): number | null {
+  const ats = [record.avail.at, record.tps.at, record.ttft.at, record.est?.at ?? null].filter((at): at is number => at !== null);
+  return ats.length === 0 ? null : Math.max(...ats);
+}
+
 /**
- * The record as the gateways read it. Each TTFT quantile p (0.5, 0.9, 0.99) from the decayed buckets: `target = p ×
- * total`, the first bucket in ascending order whose running sum is at least the target answers its value
- * (`bucketValue`); no buckets: none. `at` is the latest of the groups' last merges, the estimate's among them. These ten
- * members, and the buffered estimate the record holds once it has one (`estimateSummary`): the figures' others stay in
- * this process.
+ * How long a route that keeps answering may go without a throughput sample before its summary stops carrying the speed
+ * it holds (docs/utility-routing.md "Effective metrics"): one day. An answer that reasons before its first content gives
+ * none (docs/live-speed.md "Output speed"), and the record decays its throughput group only when a sample arrives, at the
+ * floor's weight at least, so a route whose answers all reason first would otherwise keep its last speed as its own.
+ */
+export const STALE_TPS_MS = 86_400_000;
+
+/**
+ * Whether `record`'s throughput group is stale: its last sample more than `STALE_TPS_MS` before its latest answer, the
+ * later of its availability's and its TTFT's last merges. An idle record (nothing merged since its sample) is not.
+ */
+function tpsStale(record: LongRecord): boolean {
+  const sampled = record.tps.at;
+  if (sampled === null) return false;
+  const answered = Math.max(record.avail.at ?? sampled, record.ttft.at ?? sampled);
+  return answered - sampled > STALE_TPS_MS;
+}
+
+/**
+ * The record as the root pushes it (the transport shape). Each TTFT quantile p (0.5, 0.9, 0.99) from the decayed
+ * buckets: `target = p × total`, the first bucket in ascending order whose running sum is at least the target answers
+ * its value (`bucketValue`); no buckets: none. `at` is the latest of the groups' last merges, the estimate's among them.
+ * A stale throughput group (`tpsStale`) reads 0 tokens over 0 ms, which every reader takes as no measured speed; its
+ * sample count stays. These ten members, and the buffered estimate the record holds once it has one
+ * (`estimateSummary`): the figures' others stay in this process.
  */
 export function summaryOf(record: LongRecord): RecordSummary {
   const figures = streamedText.decayedFigures(record);
-  const ats = [record.avail.at, record.tps.at, record.ttft.at, record.est?.at ?? null].filter((at): at is number => at !== null);
   const est = estimateSummary(record);
+  const stale = tpsStale(record);
   return {
     s: figures.s,
     f: figures.f,
-    tokens: figures.tokens,
-    decodeMs: figures.decodeMs,
+    tokens: stale ? 0 : figures.tokens,
+    decodeMs: stale ? 0 : figures.decodeMs,
     ttftP50: figures.ttftP50,
     ttftP90: figures.ttftP90,
     ttftP99: figures.ttftP99,
     ttftCount: figures.ttftCount,
     tpsCount: figures.tpsCount,
-    at: ats.length === 0 ? null : Math.max(...ats),
+    at: updatedAtOf(record),
     ...(est === undefined ? {} : { est }),
   };
+}
+
+/**
+ * The record as the formula reads it (`ScoringSummary`): `summaryOf`'s counts, quantiles, time and estimate from the
+ * same figures, and in place of the decode totals the measured decode speed those figures hold (@gray/perf-metrics
+ * `streamedText`), none while the throughput group is stale (`tpsStale`). A new object; nothing of `record` is shared but
+ * the estimate's numbers.
+ */
+export function scoringSummaryOf(record: LongRecord): ScoringSummary {
+  const figures = streamedText.decayedFigures(record);
+  const est = estimateSummary(record);
+  return {
+    s: figures.s,
+    f: figures.f,
+    ttftP50: figures.ttftP50,
+    ttftP90: figures.ttftP90,
+    ttftP99: figures.ttftP99,
+    ttftCount: figures.ttftCount,
+    tpsCount: figures.tpsCount,
+    at: updatedAtOf(record),
+    ...(est === undefined ? {} : { est }),
+    measuredTps: tpsStale(record) ? null : figures.decodeTokensPerSecond,
+  };
+}
+
+/**
+ * Whether `value` is a summary's buffered estimate (`SummaryEstimate`, r26): `n` and `rev` whole numbers up to 2^53 − 1
+ * and figures a summary may carry (`estimateFiguresValid`: each null or a finite number above 0, the available
+ * percentiles in order, and with a state the combinations it allows; no state on the lane wire). A reader takes a
+ * summary whose estimate is not one without it.
+ */
+export function summaryEstimateValid(value: unknown): value is SummaryEstimate {
+  if (value === null || typeof value !== "object") return false;
+  const e = value as Record<string, unknown>;
+  const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  return count(e.n) && count(e.rev) && estimateFiguresValid({ ttftState: e.ttftState, ttftP50Ms: e.ttftP50Ms, ttftP90Ms: e.ttftP90Ms, ttftP99Ms: e.ttftP99Ms, tps: e.tps });
+}
+
+/** A summary's estimate copied member by member when it is one (`summaryEstimateValid`), else nothing. */
+export function summaryEstimateOf(value: unknown): { readonly est?: SummaryEstimate } {
+  if (!summaryEstimateValid(value)) return {};
+  const { n, rev, ttftState, ttftP50Ms, ttftP90Ms, ttftP99Ms, tps } = value;
+  return { est: { n, rev, ...(ttftState === undefined ? {} : { ttftState }), ttftP50Ms, ttftP90Ms, ttftP99Ms, tps } };
 }
 
 const isObject = (v: unknown): v is Readonly<Record<string, unknown>> => typeof v === "object" && v !== null && !Array.isArray(v);

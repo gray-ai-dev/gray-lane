@@ -66,6 +66,9 @@ export function releasingHold(run: ApiRunCore, reason: string, detail: Record<st
 export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointOutcome, upstreamMayStillWork: boolean, code: string | null, facts: ReleaseFacts & { readonly defer?: boolean; readonly rejected?: boolean; readonly failure?: AttemptFailure } = {}): void {
   if (attempt.ended) return;
   attempt.ended = true;
+  // Its time: from its start to the end of reading its answer, settlement's wait left out, as a text inference
+  // attempt's (docs/live-speed.md); without a read, to now. Its record's duration and its sample's latency are one.
+  const elapsed = attempt.timing.end(() => run.deps.clock()).elapsedMs;
   if (run.current === attempt) run.current = null;
   const record = attempt.candidate.record;
   // As inference.ts `endAttempt`: the supplier answered, so a block its gate remembered has lifted; a re-test
@@ -88,7 +91,7 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
     endpointId: record.endpointId,
     operator: record.operator,
     startedAt: attempt.startedAt,
-    durationMs: run.deps.clock() - attempt.startedAt,
+    durationMs: elapsed,
     status: attempt.status,
     outcome: outcome.kind === "success" ? "success" : outcome.reason,
     code,
@@ -120,7 +123,7 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
   const released = freed?.outcome ?? outcome;
   const charged = released.kind === "success" && freed === null;
   const measure: OutcomeMeasure = [
-    Math.max(0, run.deps.clock() - attempt.startedAt),
+    elapsed,
     null,
     charged ? (run.usage?.output_tokens ?? 0) : 0,
     released.kind === "supplier_failure" ? (failure ?? "protocol") : null,

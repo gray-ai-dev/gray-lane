@@ -3,6 +3,7 @@ import type { Json } from "@gray/json";
 import {
   type AnswerChecks,
   type CanonicalEvent,
+  type ObservedContentStart,
   type GeminiRefusal,
   type OutputLimit,
   type PartialProducedUsage,
@@ -12,6 +13,7 @@ import {
   ProtocolError,
   ProtocolStreamDecoder,
   RepairSites,
+  ContentStartObserver,
   SseFrames,
   StreamObserver,
   carriesContent,
@@ -82,11 +84,27 @@ import type { AnswerSink } from "./sinks.ts";
  * How the money of a finished answer went, as the request path reports it back. `blameless`: the
  * failure is Gray's own (its handles could not be stored), not the route's.
  */
+/**
+ * Every code a failed settle ends with: what a request fails with when its answer cannot be settled, and the record's
+ * code when it was delivered all the same (the error-categories ratchet reads every one, rule 10).
+ */
+export type SettleCode =
+  | "billing_finalize_delayed"
+  | "billing_finalize_failed"
+  | "billing_usage_invalid"
+  | "early_disconnect_zero_cost"
+  | "image_usage_unsplit"
+  | "invalid_upstream_response"
+  | "tool_call_id_store_unavailable"
+  | "upstream_error"
+  | "upstream_usage_exceeds_limit"
+  | "upstream_usage_missing";
+
 export type SettleOutcome =
   | { readonly ok: true }
   | {
       readonly ok: false;
-      readonly code: string;
+      readonly code: SettleCode;
       readonly reason: string;
       readonly why: string;
       readonly blameless?: boolean;
@@ -112,6 +130,8 @@ export interface StreamIdHooks {
 /** The client side of a translated stream (@gray/translation `StreamStage`); a failure is an error with a string `code`. */
 export interface TranslationStage {
   push(events: readonly CanonicalEvent[]): Uint8Array;
+  /** The client bytes of the last `push` carry content as the client reads them (@gray/translation `StreamStage.carriedContent`). */
+  carriedContent(): boolean;
   releasable(): boolean;
   finish(): void;
   /** What the stage keeps of the stream, in heap bytes (@gray/translation `StreamStage.retainedBytes`). */
@@ -294,6 +314,12 @@ export interface StreamParts {
   readonly inspector: Retaining;
   readonly stage: Retaining | null;
   readonly repairs: Retaining | null;
+  /**
+   * A repaired stream's decode of what its client was sent, until its first content is queued: what it keeps of the
+   * stream, read again over the repaired frames to find the frame whose content the client reads first. Absent or null
+   * when the stream keeps none.
+   */
+  readonly mirror?: Retaining | null;
 }
 
 /** A part of a stream that says what it keeps, in heap bytes. */
@@ -306,8 +332,8 @@ export interface Retaining {
  * isolate's `AnswerPool` (docs/cloudflare-native/gateway.md section 9): the frames it holds and each
  * frame's own cost (`HELD_FRAME_BYTES`), the chunks a priming handed back, the frame buffer at its
  * capacity with the decode of the frame being assembled (`FRAME_DECODE_HUNDREDTHS`), and what the
- * decoder, the tool gate, the translation stage and the repair sites keep of the stream (each one's
- * `retainedBytes`: argument fragments, complete calls, the translator's state).
+ * decoder, the tool gate, the translation stage, the repair sites and a repaired stream's decode of its client's
+ * bytes keep of the stream (each one's `retainedBytes`: argument fragments, complete calls, the translator's state).
  */
 export function streamWeight(p: StreamParts): number {
   return (
@@ -320,7 +346,8 @@ export function streamWeight(p: StreamParts): number {
     p.decoder.retainedBytes() +
     p.inspector.retainedBytes() +
     (p.stage?.retainedBytes() ?? 0) +
-    (p.repairs?.retainedBytes() ?? 0)
+    (p.repairs?.retainedBytes() ?? 0) +
+    (p.mirror?.retainedBytes() ?? 0)
   );
 }
 
@@ -395,13 +422,14 @@ export interface StreamRelayInput {
    * before the inspection (`ToolGate::accept`), an open one once the inspection passed (`relay_open`), the tail once its
    * inspection passed (`finish_stream_tail`). `atMs`: when it was observed, the upstream's end when the stream had ended
    * by then (a stream primed to its end, its frames read again later, or content in its tail): never past that end.
+   * `start`: how that content started, from every frame up to it (@gray/protocol `ContentStartObserver`).
    */
-  readonly onContentObserved?: (atMs: number) => void;
+  readonly onContentObserved?: (atMs: number, start: ObservedContentStart) => void;
   /**
    * The upstream's stream ended (`atMs`: when its reader first read the end, before the tail is decoded, the answer
    * settled or a held frame went out): once, for a stream that reached its end; never for one cut, silent, past its
    * deadline or left by its client before it. The attempt's end for its measure and its record, as a buffered
-   * attempt's is when its body's read ended (inference `Attempt.readEndMs`). The reader tells it
+   * attempt's is when its body's read ended (inference `Attempt.timing`, timing.ts `readEnded`). The reader tells it
    * (`UpstreamReader.onEnd`): a stream its priming read to its end is told at once, before the relay reads a frame
    * again, so a relay that ends early after (the client gone, a frame refused) still tells it. A priming given its
    * own (`PrimeInput.onUpstreamEnd`) was told through the same reader; the same callback given to both is told once.
@@ -662,6 +690,9 @@ export class UpstreamReader {
   }
 }
 
+/** Bytes that end in a CR: an SSE client reads the line it ends only with the next byte, or the stream's end (`SseFrames`). */
+const endsInCr = (bytes: Uint8Array): boolean => bytes.length > 0 && bytes[bytes.length - 1] === 0x0d;
+
 /**
  * Relays one stream to its end. Returns how it ended; on `failed` the caller sends the error event
  * (nothing held was released), on `settled` every held frame went out (or the client left while they
@@ -709,24 +740,73 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   let holding = false;
   /** The upstream's final event is in: a client leaving no longer ends the stream (5.6 rule 2). */
   let terminal = false;
+  /** The request's first content was queued for the client (`onFirstContent`). */
   let contentReleased = false;
+  /**
+   * The client decode (`mirror`) failed on a released frame the upstream's decode took: where the client reads the first
+   * content is no longer known, so the request's first content is not stamped (its time to first token stays unmeasured).
+   */
+  let firstContentUnknown = false;
+  const firstContentQueued = (): void => {
+    if (contentReleased || firstContentUnknown) return;
+    contentReleased = true;
+    mirror = null;
+    input.onFirstContent();
+  };
   /** Bytes given to the content (`sink`) that the client's stream never took (a write the stream refused, or one after it left). */
   let unsent = 0;
-  /** A held frame carries content: the first content reaches the client when the held frames go. */
-  let contentHeld = false;
-  /** The attempt's first content was observed (`onContentObserved`). */
+  /** The attempt's first content was told (`onContentObserved`): by the priming that read it, or by the frame that first carries it. */
   let contentObserved = false;
+  /** Every frame up to the attempt's first content is watched for how it started. */
+  const contentStart = new ContentStartObserver();
   const observeContent = (events: readonly CanonicalEvent[]): void => {
-    if (contentObserved || !carriesContent(events)) return;
+    if (contentObserved) return;
+    const start = contentStart.observe(events);
+    if (start === null) return;
     contentObserved = true;
     // A stream that ended before its content was read again (a priming that read it to its end) observed it no
     // later than its end: the wait for a slow client's write since is no part of the attempt.
-    input.onContentObserved?.(upstream.endedAt ?? clock());
+    input.onContentObserved?.(upstream.endedAt ?? clock(), start);
   };
+  // A priming that read the first content observed it then, and how it started: told before any frame is read again, so
+  // the attempt keeps it when its client leaves during the replay; never past the upstream's end. Later frames observe
+  // nothing more.
+  const primedContent = input.primed?.content ?? null;
+  if (primedContent !== null) {
+    contentObserved = true;
+    input.onContentObserved?.(Math.min(primedContent.at, upstream.endedAt ?? primedContent.at), primedContent.start);
+  }
   const held: Uint8Array[] = [];
+  /**
+   * The index in `held` of the first held frame that carries content as its client reads it: the upstream frame's
+   * events untranslated, the client protocol's decode of the stage's bytes translated (`StreamStage.carriedContent`), a
+   * repairable stream's frames as its client decodes them after the repair (`mirror`). The request's first content is
+   * that frame's, when the client's stream takes it; null while no held frame carries any.
+   */
+  let firstHeldContent: number | null = null;
+  /** True when the repairable client decode (`mirror`) reads the last held frame's content only on stream end (EOF). */
+  let firstHeldContentOnEnd = false;
+  /**
+   * True when the repairable client decode (`mirror`) reads the first held frame's content in an event that frame ends
+   * with a lone CR: the client reads it with the next non-empty bytes its stream takes (a keep-alive included), not only
+   * with the next held frame.
+   */
+  let firstHeldContentPends = false;
   let heldBytes = 0;
   /** A forwarded Responses stream: the held frames a repair of a call's argument text reads and rewrites. */
   const repairs = stage === null && protocol === "open_ai_responses" && inspector.holdsToolCalls ? new RepairSites() : null;
+  /**
+   * A repairable stream's decode of the bytes its client is sent, as the client decodes them, until its first content
+   * is queued: the frames released, then, once the stream ended, the held frames as the repair left them. The repair
+   * rewrites held frames' argument text, and a client reads a rewritten frame by what it was sent before (an added call
+   * whose arguments became a complete object is the call's snapshot, no fragment); a frame that ends in a lone CR is an
+   * event the client reads with the next frame's first byte. It is weighed with the stream (`streamWeight`) after every
+   * frame it decodes, and let go once the first content is queued or the held frames were read. The upstream's decode
+   * read every frame it sees, so a frame it cannot decode is Gray's making and names no supplier failure (review of
+   * #2225): a released frame goes as it is and only the request's first content is not stamped (`firstContentUnknown`);
+   * a held frame is not sent and the stream fails before it is charged. Null once it is no longer needed.
+   */
+  let mirror: ProtocolStreamDecoder | null = repairs === null ? null : new ProtocolStreamDecoder(protocol);
   const frameLimit = Math.min(input.frameLimit ?? input.answerLimit, input.answerLimit);
   // ANSWER_HELD_MAX_BYTES; tests that read one stream alone may leave it out (only the answer limit then).
   const heldLimit = input.heldLimit ?? Number.MAX_SAFE_INTEGER;
@@ -772,10 +852,11 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   // answer limit is checked before), so the supplier did nothing wrong. The stream ends as an
   // upstream failure would for the client (upstream_stream_limit: "not charged"), free, and the
   // endpoint's breaker does not count it.
-  const heldTooMuch = (stillWorking: boolean): RelayEnd => overLimit("upstream_stream_limit", `what the stream holds passed ${heldLimit} bytes (ANSWER_HELD_MAX_BYTES), the most of one answer the gateway holds`, stillWorking, "gateway_memory");
-  /** A limit of Gray's own ended the answer (`LimitSource`): free, and not the supplier's failure. */
-  const overLimit = (code: string, why: string, stillWorking: boolean, source: LimitSource): RelayEnd => ({
-    ...(fail(code, code, why, null, stillWorking) as Extract<RelayEnd, { kind: "failed" }>),
+  const heldTooMuch = (stillWorking: boolean, stopped: Uint8Array | null = null): RelayEnd =>
+    overLimit("upstream_stream_limit", `what the stream holds passed ${heldLimit} bytes (ANSWER_HELD_MAX_BYTES), the most of one answer the gateway holds`, stillWorking, "gateway_memory", stopped);
+  /** A limit of Gray's own ended the answer (`LimitSource`): free, and not the supplier's failure. `stopped`: a frame it kept from the client. */
+  const overLimit = (code: string, why: string, stillWorking: boolean, source: LimitSource, stopped: Uint8Array | null = null): RelayEnd => ({
+    ...(fail(code, code, why, null, stillWorking, stopped) as Extract<RelayEnd, { kind: "failed" }>),
     limitSource: source,
   });
   /**
@@ -784,17 +865,17 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
    * stage's and the repair sites' state), reports it by part, and ends the stream when it no longer
    * fits: past ANSWER_HELD_MAX_BYTES the answer's own bound (upstream_stream_limit; the pool's sum has
    * the same bound, so it is the one reached first then), else past what the isolate's answers hold
-   * together (gateway_capacity).
+   * together (gateway_capacity). `stopped`: a frame about to be released that the end keeps from the client.
    */
-  const weighed = (stillWorking: boolean): RelayEnd | null => {
-    const weight = streamWeight({ heldBytes, heldFrames: held.length, frames, queuedBytes: upstream.queuedBytes, queuedChunks: upstream.queuedChunks, decoder, inspector, stage, repairs });
+  const weighed = (stillWorking: boolean, stopped: Uint8Array | null = null): RelayEnd | null => {
+    const weight = streamWeight({ heldBytes, heldFrames: held.length, frames, queuedBytes: upstream.queuedBytes, queuedChunks: upstream.queuedChunks, decoder, inspector, stage, repairs, mirror });
     const frame = frames.length + upstream.queuedBytes;
     input.retained?.set("held", heldBytes);
     input.retained?.set("frame", frame);
     input.retained?.set("stream_state", Math.max(0, weight - heldBytes - frame));
-    if (weight > heldLimit) return heldTooMuch(stillWorking);
+    if (weight > heldLimit) return heldTooMuch(stillWorking, stopped);
     if (input.isolate !== undefined && !input.isolate.hold(weight, heldLimit)) {
-      return fail("gateway_capacity", "gateway_capacity", `the answers in flight in this isolate would hold more than the ${heldLimit} bytes the gateway holds of them together`, null, stillWorking);
+      return fail("gateway_capacity", "gateway_capacity", `the answers in flight in this isolate would hold more than the ${heldLimit} bytes the gateway holds of them together`, null, stillWorking, stopped);
     }
     return null;
   };
@@ -819,27 +900,62 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     if (dropped.dropped !== null) input.onDroppedNull?.(dropped.dropped);
     return dropped.frame;
   };
-  /** Passes a frame on: to the request's content, and to the client while it is there (a client gone is written nothing). */
-  const release = async (bytes: Uint8Array, content: boolean): Promise<void> => {
-    if (bytes.length === 0) return;
+  /**
+   * Passes a frame on: to the request's content, and to the client while it is there (a client gone is written
+   * nothing). `content`: the frame carries content as its upstream events read; while the client's decode is followed
+   * (`mirror`), the frame carries the request's first content when the client decodes content in it, which may be a
+   * later frame than the upstream's (a frame that ends in a lone CR is an event the client reads with the next byte).
+   * A frame past what the stream may keep is not released: the stream fails. A frame the client decode cannot read goes
+   * all the same, unstamped (`firstContentUnknown`): the upstream's decode read it, so the failure is only Gray's stamp.
+   */
+  const release = async (bytes: Uint8Array, content: boolean): Promise<RelayEnd | null> => {
+    if (bytes.length === 0) return null;
+    let carries = content;
+    const followed = mirror !== null;
+    if (mirror !== null) {
+      let events: CanonicalEvent[] | null;
+      try {
+        events = mirror.push(bytes);
+      } catch {
+        // The upstream's decode read the frame: only the stamp fails, which is Gray's. The frame goes; no supplier failure.
+        events = null;
+        mirror = null;
+        firstContentUnknown = true;
+      }
+      if (events !== null) {
+        carries = carriesContent(events);
+        const over = weighed(true, bytes);
+        if (over !== null) return over;
+      }
+    }
     if (input.tap !== null) await input.tap.observe(bytes);
     input.sink?.push(bytes);
     released = true;
     if (presence.gone) {
       unsent += bytes.length;
-      return;
+      return null;
     }
     const before = client.written;
-    const wrote = await client.write(bytes);
+    // The request's first content counts when the client's stream takes it, not once a slow client has read it: content
+    // in bytes that end in a lone CR when the client's stream takes the next non-empty bytes (keep-alives included) or
+    // closes cleanly (`onNextBytesOrClose`).
+    const pends = !contentReleased && endsInCr(bytes) && (followed ? !carries && content : carries);
+    const stamp = !contentReleased && !firstContentUnknown
+      ? pends
+        ? () => {
+            if (!contentReleased) client.onNextBytesOrClose(firstContentQueued);
+          }
+        : carries
+          ? firstContentQueued
+          : undefined
+      : undefined;
+    await client.write(bytes, stamp);
     if (client.written === before) unsent += bytes.length;
-    if (!wrote) return;
-    if (content && !contentReleased) {
-      contentReleased = true;
-      input.onFirstContent();
-    }
+    return null;
   };
-  const hold = (bytes: Uint8Array): void => {
+  const hold = (bytes: Uint8Array, content: boolean): void => {
     if (bytes.length === 0) return;
+    if (content && firstHeldContent === null) firstHeldContent = held.length;
     held.push(bytes);
     heldBytes += bytes.length;
     input.onHold?.(heldBytes);
@@ -898,17 +1014,19 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
         return fail(code, code, "the translation stage refused the stream", "invalid_response", true);
       }
       if (bytes === undefined) return fail("upstream_stream_invalid", "upstream_stream_invalid", "a frame without its null member did not read again", "invalid_response", true);
+      // What the client reads in these bytes: a translated frame's own (an empty frame, or a preamble, is no content).
+      const content = stage !== null ? stage.carriedContent() : carriesContent(events);
       if (!holding && (terminal || !inspector.releasable() || (stage !== null && !stage.releasable()) || ids?.unstored === true)) holding = true;
       if (holding) {
         if (bytes.length > 0) repairs?.hold(events, held.length);
-        hold(bytes);
-        contentHeld ||= carriesContent(events);
+        hold(bytes, content);
         const over = weighed(true);
         if (over !== null) return over;
         continue;
       }
       if (ids?.releases(bytes) === true) return idFailure(new ToolIdFailure(TOOL_ID_CODES.rewriteIncomplete, "a frame still held a replaced tool-call id"), true);
-      await release(bytes, carriesContent(events));
+      const stopped = await release(bytes, content);
+      if (stopped !== null) return stopped;
     }
     if (frames.length > frameLimit) return overLimit("upstream_frame_limit", `a frame passed its limit of ${frameLimit} bytes`, true, frameLimitSource(frameLimit, input.answerLimit));
     return weighed(true);
@@ -1021,8 +1139,9 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     if (ids !== null && stage !== null) await ids.events(events);
     let last = clientBytes(ids !== null && stage === null ? await ids.frame(tail, events) : tail, events);
     if (last === undefined) return fail("upstream_stream_invalid", "upstream_stream_invalid", "a frame without its null member did not read again", "invalid_response", false);
+    const lastContent = stage !== null ? stage.carriedContent() : carriesContent(events);
     if (ids !== null && stage !== null) last = await ids.client(last);
-    hold(last);
+    hold(last, lastContent);
   } catch (error) {
     if (error instanceof ToolIdFailure) return idFailure(error, false);
     const code = stageCode(error);
@@ -1039,12 +1158,57 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   // text in its first delta (`ToolGate::repair_fragments`): the repaired frames replace theirs among
   // the held ones, every other frame goes as held, and what is held is weighed again.
   if (repairs !== null) {
-    const repaired = repairs.repair(held, inspector.fragmentRepairs());
+    const fixes = inspector.fragmentRepairs();
+    const repaired = repairs.repair(held, fixes);
     if (repaired === null) return fail("invalid_upstream_stream", "invalid_upstream_stream", "a repaired call's frames did not read", "invalid_response", false);
     // Copied in place, not spread into `splice`: a call written in one-character deltas holds more
     // frames than a call's arguments can take (about 125,000 in workerd).
     for (let i = 0; i < repaired.length; i++) held[i] = repaired[i]!;
     heldBytes = held.reduce((n, chunk) => n + chunk.length, 0);
+    const overCopied = weighed(false);
+    if (overCopied !== null) return overCopied;
+    // The first held frame with content is the first the client reads content in: the held frames, repaired or not,
+    // decoded after what it was sent (`mirror`), the last with the stream's end. The decode is weighed with the stream
+    // after every frame, so what it keeps of a call it reads counts against the stream's bounds. A held frame the client
+    // cannot decode is not sent: the stream fails before it is charged, with no supplier failure (the upstream's decode
+    // read the frame; the repair is Gray's).
+    if (!contentReleased && mirror !== null) {
+      firstHeldContent = null;
+      firstHeldContentOnEnd = false;
+      firstHeldContentPends = false;
+      for (let i = 0; i < held.length && firstHeldContent === null; i++) {
+        try {
+          const frame = held[i]!;
+          // After a held frame that ends in a lone CR, the next frame's first byte alone ends that frame's last line:
+          // content it reads is the earlier frame's, which the client reads with any next bytes its stream takes. One
+          // byte cannot also end an event of its own frame. The rest of the frame is decoded as every frame is.
+          const afterCr = i > 0 && frame.length > 0 && endsInCr(held[i - 1]!);
+          if (afterCr && carriesContent(mirror.push(frame.subarray(0, 1)))) {
+            firstHeldContent = i - 1;
+            firstHeldContentPends = true;
+            mirror.push(frame.subarray(1));
+          } else if (carriesContent(mirror.push(afterCr ? frame.subarray(1) : frame))) {
+            firstHeldContent = i;
+          } else if (i === held.length - 1 && carriesContent(mirror.finish())) {
+            firstHeldContent = i;
+            firstHeldContentOnEnd = true;
+          }
+        } catch (error) {
+          mirror = null;
+          repairs.clear();
+          return fail("invalid_upstream_stream", "invalid_upstream_stream", `a held frame its client is sent did not read: ${String((error as Error).message ?? error)}`, null, false);
+        }
+        const overDecoded = weighed(false);
+        if (overDecoded !== null) {
+          mirror = null;
+          repairs.clear();
+          return overDecoded;
+        }
+      }
+    }
+    // Nothing reads the sites or the client's decode again: what the stream keeps is the held frames.
+    mirror = null;
+    repairs.clear();
     const overRepaired = weighed(false);
     if (overRepaired !== null) return overRepaired;
   }
@@ -1093,7 +1257,6 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   // The upstream's work is done and paid for: its permit goes back now, not once a slow client has
   // read the held frames.
   input.upstreamDone();
-  if (!presence.gone && !contentReleased && (contentHeld || carriesContent(events))) input.onFirstContent();
   // The held frames go out at the client's pace, bounded by the request deadline (`deliverBy`), and each
   // one leaves what the stream holds and its part of the isolate's answers once written (letting go always
   // succeeds), as a non-streaming answer's delivery does (answer.ts `deliver`).
@@ -1119,9 +1282,17 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
       }
       held[index] = sentFrame;
       heldBytes -= chunk.length;
-      const weight = streamWeight({ heldBytes, heldFrames: held.length - index - 1, frames, queuedBytes: upstream.queuedBytes, queuedChunks: upstream.queuedChunks, decoder, inspector, stage, repairs });
+      const weight = streamWeight({ heldBytes, heldFrames: held.length - index - 1, frames, queuedBytes: upstream.queuedBytes, queuedChunks: upstream.queuedChunks, decoder, inspector, stage, repairs, mirror });
       input.retained?.set("held", heldBytes);
       input.isolate?.hold(weight, heldLimit);
+    },
+    // The request's first content counts as its first held frame with content is queued for the client; if that frame
+    // ends in a lone CR (or `mirror` read it only on EOF, or in the event the frame ends with a lone CR), when the
+    // client's stream takes the next non-empty bytes (keep-alives included) or closes cleanly.
+    (chunk, index) => {
+      if (chunk.length === 0 || contentReleased || index !== firstHeldContent) return;
+      if (firstHeldContentOnEnd || firstHeldContentPends || (repairs === null && endsInCr(chunk))) client.onNextBytesOrClose(firstContentQueued);
+      else firstContentQueued();
     },
   );
   if (!delivered) {
@@ -1162,13 +1333,24 @@ export type UncommittedClass = "route_fault" | "answer_defect" | "transport" | "
  * attempt serves the request (502), as the server's `Outcome::bare(class)` with
  * `ApiError(BAD_GATEWAY, code)`.
  */
+/** The codes a stream that fails before its commit ends with (the error-categories ratchet reads them, rule 10). */
+export type UncommittedCode =
+  | "invalid_upstream_stream"
+  | "upstream_error"
+  | "upstream_frame_limit"
+  | "upstream_stream_empty"
+  | "upstream_stream_incomplete"
+  | "upstream_stream_limit"
+  | "upstream_stream_type"
+  | "upstream_trust_policy_rejected";
+
 export interface Uncommitted {
   readonly kind: "uncommitted";
   readonly class: UncommittedClass | null;
   /** The upstream's error event, when that is what failed the attempt (`class` null). */
   readonly event: Json | null;
   /** The code the attempt ended with, and the client's if no attempt serves the request (502). */
-  readonly code: string;
+  readonly code: UncommittedCode;
   readonly why: string;
   /** Bytes the attempt received after its headers. */
   readonly received: number;
@@ -1192,6 +1374,13 @@ export interface Primed {
   readonly upstream: UpstreamReader;
   /** Bytes read before the commit, keep-alives held and let go included. */
   readonly received: number;
+  /**
+   * When the priming observed the attempt's first content (@gray/protocol `carriesContent` of a frame the trust gate
+   * passed), and how that content started (`ContentStartObserver`, over the frames the priming read up to it); null when
+   * the frames it read had none. The relay tells it at once (`onContentObserved`), so a client that leaves while the
+   * frames are read again, or a slow write since, does not move or lose it.
+   */
+  readonly content: { readonly at: number; readonly start: ObservedContentStart } | null;
 }
 
 /**
@@ -1242,6 +1431,13 @@ export interface PrimeInput {
   readonly inspector: StreamInspector;
   /** A refusal of a held frame, for the record (what passes is recorded by the relay). */
   readonly onRefused?: (verdict: GateVerdict) => void;
+  /**
+   * The relay that reads the committed stream is gated (its tool gate holds calls, or a translation stage makes its
+   * client's bytes; `relayStream`): a frame's first content is then observed before the gate inspects it, an open
+   * relay's once the gate passed it, the stream's last frame's once the gate passed it either way. Default: the
+   * inspector holds calls.
+   */
+  readonly gated?: boolean;
   /**
    * The upstream's stream ended (`atMs`: when the reader first read the end): told through the reader
    * (`UpstreamReader.onEnd`) as priming reads it, whatever priming does after (it commits, it fails, a limit of Gray's
@@ -1302,6 +1498,7 @@ export interface PrimeInput {
  */
 export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   const { protocol, inspector, clock } = input;
+  const gated = input.gated ?? inspector.holdsToolCalls;
   const upstream = input.response.body === null ? null : new UpstreamReader(input.response.body, input.presence, clock, input.timers);
   if (input.onUpstreamEnd !== undefined) upstream?.onEnd(input.onUpstreamEnd);
   const limit = input.answerLimit;
@@ -1327,7 +1524,7 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
     input.retained?.set("stream_state", 0);
     input.isolate?.hold(0, heldLimit);
   };
-  const failed = (cls: UncommittedClass, code: string, why: string, stillWorking: boolean, violation?: string): Uncommitted => {
+  const failed = (cls: UncommittedClass, code: UncommittedCode, why: string, stillWorking: boolean, violation?: string): Uncommitted => {
     if (stillWorking) upstream?.cancel();
     forget();
     return { kind: "uncommitted", class: cls, event: null, code, why, received, upstreamMayStillWork: stillWorking, ...(violation === undefined ? {} : { violation }) };
@@ -1347,7 +1544,7 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   let consecutiveKeepalives = 0;
   let totalKeepaliveBytes = 0;
   /** What priming holds, weighed as the relay weighs a stream (`streamWeight`), with its own decoder and inspector. */
-  const weight = (): number => streamWeight({ heldBytes: heldPings + heldAnswer, heldFrames: held.length, frames, queuedBytes: 0, queuedChunks: 0, decoder, inspector, stage: null, repairs: null });
+  const weight = (): number => streamWeight({ heldBytes: heldPings + heldAnswer, heldFrames: held.length, frames, queuedBytes: 0, queuedChunks: 0, decoder, inspector, stage: null, repairs: null, mirror: null });
   // A comment or an empty frame carries no event, and is preamble. A frame commits when one of its
   // native events is not preamble, or when it carries events without a native one (Chat's `[DONE]`).
   // The tracker sees every native event in order: blank text is preamble until the first content, and a
@@ -1388,6 +1585,13 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   };
   /** The keep-alives' room: what is held stays within the answer limit and ANSWER_HELD_MAX_BYTES. */
   const room = Math.min(limit, heldLimit);
+  /** When a frame the trust gate passed first carried content, and how it started (`Primed.content`). */
+  let content: { readonly at: number; readonly start: ObservedContentStart } | null = null;
+  /**
+   * Every frame up to the first content, as the relay's own observer would see them: the keep-alives priming lets go
+   * never carry a reasoning signal.
+   */
+  const primedStart = new ContentStartObserver();
   /** One frame's events: null to read on, or how priming ends. */
   const take = (events: readonly CanonicalEvent[], frame: Uint8Array, tail: boolean): PrimeEnd | null => {
     if (keepAlive(events) && !tail) {
@@ -1404,11 +1608,18 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
       return weighed();
     }
     consecutiveKeepalives = 0;
+    // As the relay observes it (`gated`): a gated stream's frame when it was read, before the gate's inspection takes
+    // its time; an open stream's, and the last frame, once the gate passed it.
+    const start = content === null ? primedStart.observe(events) : null;
+    const readAt = start !== null && gated && !tail ? clock() : null;
     const verdict = inspector.observe(events);
     if (!verdict.ok) {
       input.onRefused?.(verdict);
       return failed("answer_defect", "upstream_trust_policy_rejected", verdict.violation, true, verdict.violation);
     }
+    // Kept only once the gate passed the frame: a refused frame ends priming uncommitted, and nothing past the
+    // committing frame (the rest of its chunk) is decoded here.
+    if (start !== null) content = { at: readAt ?? clock(), start };
     heldAnswer += frame.length;
     if (heldAnswer > limit) return overLimit("upstream_stream_limit", limit, `the answer passed its limit of ${limit} bytes before it committed`);
     // The keep-alives held give up their room to the answer.
@@ -1432,7 +1643,7 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
     input.retained?.set("stream_state", weighs - bytes);
     upstream.requeue(handed);
     held = [];
-    return { kind: "committed", upstream, received };
+    return { kind: "committed", upstream, received, content };
   };
   for (;;) {
     for (let frame = frames.nextFrame(); frame !== undefined; frame = frames.nextFrame()) {
@@ -1527,12 +1738,15 @@ function observeRefusal(refusal: GeminiRefusal | undefined, events: readonly Can
   for (const event of events) if (event.type === "native" && event.protocol === "gemini") refusal.observe(event.payload);
 }
 
+/** The codes a whole-body read fails with. */
+export type BodyEndCode = "gateway_capacity" | "upstream_body_incomplete" | "upstream_body_limit";
+
 export type BodyEnd =
   | { readonly kind: "body"; readonly bytes: Uint8Array }
   /** `supplierFailure` null: Gray's own limit (`gateway_capacity`), the endpoint is not blamed. */
   | {
       readonly kind: "failed";
-      readonly code: string;
+      readonly code: BodyEndCode;
       readonly why: string;
       readonly supplierFailure: "timeout" | "upstream_error" | "invalid_response" | null;
       /** Gray's own request deadline ended the read (`read_whole`'s `cut_by_deadline`). */

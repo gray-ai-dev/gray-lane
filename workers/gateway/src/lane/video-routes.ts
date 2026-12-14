@@ -10,6 +10,7 @@ import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { originsOf } from "../hosts.ts";
 import type { GatewayDeps } from "../inference/types.ts";
 import { countLiveKeyRate } from "../key-rate.ts";
+import { KeyStatusBurstLimiter } from "../listings.ts";
 import { Outbound } from "../outbound.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
 import { bodyHashOf, egressOwnAnswer, egressSentNothing, laneUpstreamOf, receiptDraft, responseHash, type ResponseHash } from "./hooks.ts";
@@ -60,6 +61,76 @@ export function entryVideoRoute(method: string, path: string): EntryVideoRoute |
   const match = /^\/v1\/videos\/([^/]+)(\/content)?$/.exec(path);
   if (match === null || !VIDEO_JOB_ID_PATTERN.test(match[1]!)) return null;
   return { kind: match[2] === undefined ? "get" : "content", id: match[1]! };
+}
+
+/**
+ * Least time between two provider polls of one job for its readers on this replica. A read inside it, or any read of a
+ * job whose state and hold are closed, gets the answer the last poll gave, while the job's record is unchanged: the
+ * provider is not asked, and no receipt is made, since nothing was forwarded. Every retrieve answer says so in
+ * `openai-poll-after-ms`, which the OpenAI Python SDK's `videos.poll` waits instead of its default 1 s.
+ */
+export const VIDEO_POLL_MIN_MS = 2_000;
+/** The header the OpenAI SDKs read for how long to wait before the next poll. */
+const POLL_AFTER_HEADER = "openai-poll-after-ms";
+/** Answers kept, one per job; a full map forgets the oldest. */
+const VIDEO_ANSWERS_MAX = 1024;
+
+interface KeptAnswer {
+  readonly atMs: number;
+  /** The job record's version the answer was given at: another replica's change to the job asks the provider again. */
+  readonly version: number;
+  readonly closed: boolean;
+  readonly body: Uint8Array;
+}
+
+const keptAnswers = new Map<string, KeptAnswer>();
+
+/** The answer kept for `job` that may be given again at `nowMs`, or null. */
+function keptAnswer(job: LaneVideoJob, nowMs: number, minMs: number): Uint8Array | null {
+  const kept = keptAnswers.get(job.id);
+  if (kept === undefined || kept.version !== job.version) return null;
+  // A copy: a Response may take its body's buffer.
+  return kept.closed || nowMs - kept.atMs < minMs ? kept.body.slice() : null;
+}
+
+function keepAnswer(job: LaneVideoJob, nowMs: number, body: Uint8Array): void {
+  keptAnswers.delete(job.id);
+  if (keptAnswers.size >= VIDEO_ANSWERS_MAX) {
+    const oldest = keptAnswers.keys().next().value;
+    if (oldest !== undefined) keptAnswers.delete(oldest);
+  }
+  keptAnswers.set(job.id, { atMs: nowMs, version: job.version, closed: videoJobClosed(job), body: body.slice() });
+}
+
+/**
+ * Reads of a workspace's video jobs (retrieve and content) per replica: 240 at once, refilled four a second. Production
+ * recorded 3 reads of 22 jobs in the week to 2026-12-14 (read-only aggregate), too few to size from. Sized for the
+ * fastest normal client: the OpenAI Python SDK's `create_and_poll` polls every 1 s when an answer names no
+ * `openai-poll-after-ms`, so four jobs polled that way pass (eight at the 2 s the answers now name), and a flood is held
+ * to four reads a second. No cap bounds how many jobs a workspace runs at once (only its balance holds them), so a
+ * workspace polling more jobs than that faster than they ask is paced by `retry-after`.
+ */
+export const VIDEO_READ_BURST = 240;
+export const VIDEO_READ_REFILL_PER_SECOND = 4;
+let videoReads = new KeyStatusBurstLimiter(VIDEO_READ_BURST, VIDEO_READ_REFILL_PER_SECOND);
+
+/** Forgets every kept answer and read bucket (tests only). */
+export function resetVideoReadState(): void {
+  keptAnswers.clear();
+  videoReads = new KeyStatusBurstLimiter(VIDEO_READ_BURST, VIDEO_READ_REFILL_PER_SECOND);
+}
+
+function videoReadRefusal(retryAfter: bigint): ApiError {
+  const perMinute = VIDEO_READ_REFILL_PER_SECOND * 60;
+  return new ApiError(429, "key_rate_limit")
+    .withMessage(`This workspace reached its limit of ${perMinute} video job reads per minute. Retry in ${retryAfter} ${retryAfter === 1n ? "second" : "seconds"}.`)
+    // Not the key's catalog help: no key setting changes a workspace's limit.
+    .withHelp(null)
+    .withMeta("limit_source", "workspace_rate_limit")
+    .withMeta("remedy_hint", "Wait for retry-after, and poll each video job every few seconds.")
+    .withRetryAfter(retryAfter)
+    .withHeader("x-ratelimit-limit", String(perMinute))
+    .withHeader("x-ratelimit-remaining", "0");
 }
 
 const notFound = (): ApiError => new ApiError(404, "video_not_found");
@@ -233,6 +304,9 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
   });
   if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
   if (over !== null) throw over;
+  // The workspace's reads, after the key's live revocation, so a revoked key is told 401 rather than 429.
+  const read = videoReads.take(key.workspaceId, clock());
+  if (!read.allowed) throw videoReadRefusal(read.retryAfterSeconds);
 
   // 3. Variant validation and job lookup (nonexistent and unauthorized jobs return identical 404 video_not_found).
   let variant: string | null = null;
@@ -249,7 +323,7 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
   }
   if (request.signal.aborted) throw new ApiError(499, "client_cancelled");
   if (job === null || !videoJobVisible(job, key)) throw notFound();
-  return route.kind === "get" ? retrieve(io, run, snapshot, job, owner, request.headers) : content(o, io, run, snapshot, job, owner, variant);
+  return route.kind === "get" ? retrieve(io, run, snapshot, job, owner, request.headers, deps.lane.videos?.pollMinMs ?? VIDEO_POLL_MIN_MS) : content(o, io, run, snapshot, job, owner, variant);
 }
 
 /** One poll of the provider for a client's read: the observation applied, and the request's receipt begun when the provider answered. */
@@ -260,8 +334,10 @@ async function polled(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnaps
   return { job: await advanceVideoJob(io, job, observed, false, route, client), observed };
 }
 
-async function retrieve(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnapshot, job: LaneVideoJob, owner: string, client: Headers): Promise<Response> {
+async function retrieve(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnapshot, job: LaneVideoJob, owner: string, client: Headers, pollMinMs: number): Promise<Response> {
   if (videoJobRoute(snapshot, job) === undefined) throw sourceUnavailable();
+  const kept = keptAnswer(job, io.clock(), pollMinMs);
+  if (kept !== null) return run.whole(200, kept, new Headers({ "content-type": "application/json", [POLL_AFTER_HEADER]: String(VIDEO_POLL_MIN_MS) }));
   const after = await polled(io, run, snapshot, job, owner, client);
   const observed = after.observed;
   if (observed.kind !== "object") {
@@ -269,7 +345,8 @@ async function retrieve(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySna
     throw observed.kind === "unknown" && (observed.why === "unreadable" || observed.why === "other_job") ? new ApiError(502, "invalid_upstream_response") : sourceUnavailable();
   }
   const body = observed.object.forClient(after.job.id, after.job.state);
-  return run.whole(200, body, new Headers({ "content-type": "application/json" }));
+  keepAnswer(after.job, io.clock(), body);
+  return run.whole(200, body, new Headers({ "content-type": "application/json", [POLL_AFTER_HEADER]: String(VIDEO_POLL_MIN_MS) }));
 }
 
 async function content(o: EntryVideoRequest, io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnapshot, found: LaneVideoJob, owner: string, variant: string | null): Promise<Response> {

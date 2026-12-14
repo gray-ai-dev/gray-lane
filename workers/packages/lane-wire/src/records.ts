@@ -1,3 +1,4 @@
+import { ttftMsHolds } from "@gray/perf-metrics";
 import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import {
   accountFaultsOf,
@@ -6,7 +7,9 @@ import {
   ATTEMPT_ESTIMATE_MAX_TPS,
   ATTEMPT_MEASURE_MAX_MS,
   ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS,
+  ATTEMPT_MEASURES,
   attemptEstimatesOf,
+  attemptMeasuresHold,
   attemptMeasuresOf,
   CONTENT_STATUSES,
   COLUMNS,
@@ -132,7 +135,8 @@ const measureCount = (max: number) => z.bigint().min(0n).max(BigInt(max));
  * answer checks; null where a class or a check does not apply), and its five measures (docs/live-speed.md "The TEE
  * lane", r15), each absent where the attempt has none: how it counted for its route (`SUPPLIER_OUTCOMES`), whether it
  * streamed, and three counts within their bounds (`ATTEMPT_MEASURE_MAX_MS`, `ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS`): its
- * own time to first token, its latency and its charged output tokens. Two yes/no: `inSession`, with the measures,
+ * own time to first token, its latency and the charged output tokens its output speed counts (docs/live-speed.md
+ * "Output tokens and reasoning"). Two yes/no: `inSession`, with the measures,
  * whether its route was the session's established provider when it opened (what a rate limit counts as, @gray/perf-metrics
  * `availabilityOutcome`), absent from an entry before it; and `providerFailure`: whether the attempt failed on its
  * provider's answer, as a gateway that keeps traffic evidence would note `provider_failure` for it
@@ -211,7 +215,9 @@ const MEASURE_COUNTS = ["ttftMs", "durationMs", "outputTokens"] as const;
  */
 function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttemptDto[] | null {
   const projected = attempts.slice(-MAX_ROW_ATTEMPTS).map((a) => {
-    const measures: Record<string, unknown> = { ...attemptMeasuresOf(a) };
+    const measures: Record<string, unknown> = {
+      ...attemptMeasuresOf({ supplierOutcome: a.supplierOutcome, streamed: a.streamed, ttftMs: a.ttftMs, durationMs: a.durationMs, outputTokens: a.outputTokens, inSession: a.inSession }),
+    };
     for (const key of MEASURE_COUNTS) {
       const count = measures[key];
       if (typeof count === "number") measures[key] = BigInt(count);
@@ -550,7 +556,16 @@ function routingOf(dto: LaneRoutingDto): object {
   };
 }
 
-/** A wire route attempt as the row's: its counts back to safe numbers (within their bounds, so always safe). */
+/** What an attempt loses with its measures: the five, `inSession`, and the estimates, which are read by `streamed`. */
+const WITH_MEASURES = [...ATTEMPT_MEASURES, "inSession", "estimatedTtftP50Ms", "estimatedOutputTps"] as const;
+
+/**
+ * A wire route attempt as the row's: its counts back to safe numbers (within their bounds, so always safe). The schema
+ * bounds each measure alone; the measures together are held to the rule every reader of a row applies (@gray/request-index
+ * `attemptMeasuresHold`: a time to first token no later than the attempt's end), and an attempt whose measures do not
+ * hold keeps its place in the list without them, as gray-jobs reads the same attempt from the queue
+ * (`parseRouteAttempts`). Neither the row nor its other attempts are lost with them.
+ */
 function routeAttemptOf(dto: LaneRouteAttemptDto): RouteAttempt {
   const out: Record<string, unknown> = { ...dto };
   for (const key of MEASURE_COUNTS) {
@@ -562,6 +577,7 @@ function routeAttemptOf(dto: LaneRouteAttemptDto): RouteAttempt {
   if (dto.relayStatus !== undefined) out.relayStatus = asNumber(dto.relayStatus, "relayStatus");
   if (dto.declineStatus !== undefined) out.declineStatus = asNumber(dto.declineStatus, "declineStatus");
   if (dto.accountFaults !== undefined) out.accountFaults = asNumber(dto.accountFaults, "accountFaults");
+  if (!attemptMeasuresHold(out)) for (const key of WITH_MEASURES) delete out[key];
   return out as unknown as RouteAttempt;
 }
 
@@ -683,6 +699,9 @@ export function laneIndexRowOf(dto: LaneIndexRowDto): RequestIndexRow {
     if (LATER_ROW.has(column.key) && value === null) continue;
     out[column.key] = value === null || indexIntegerKind(column.key) === null ? value : asNumber(value as bigint, column.key);
   }
+  // A request's time to first token is 0 or more (@gray/perf-metrics `ttftMsHolds`); the wire's integer may be less. Such
+  // a row keeps everything else it says and goes without the figure, as the queue's reader keeps it (`parseRow`).
+  if (!ttftMsHolds(out.ttftMs)) out.ttftMs = null;
   if (dto.stackTrace !== undefined) out.stackTrace = stackTraceOf(dto.stackTrace as StackTraceDto);
   // The schema's members as they came, the measures' counts as numbers.
   if (dto.routeAttempts !== undefined) out.routeAttempts = (dto.routeAttempts as readonly LaneRouteAttemptDto[]).map(routeAttemptOf);

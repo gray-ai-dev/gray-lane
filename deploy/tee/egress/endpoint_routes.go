@@ -183,7 +183,8 @@ func (s *server) serveEndpointRoute(rec *responseRecorder, r *http.Request, entr
 		refuse(code)
 		return
 	}
-	body, readBytes, release, err := s.readRequestBody(r, s.cfg.routeBodyBytes())
+	// The form's own large-body gate: held forms take no slot of the vendor and peer JSON bodies (largeBodies).
+	body, readBytes, release, err := s.readRequestBodyWithGate(r, s.cfg.routeBodyBytes(), &s.largeFormBodies)
 	defer release()
 	entry.RequestBytes = readBytes
 	if code := bodyReadCode(err); code != "" {

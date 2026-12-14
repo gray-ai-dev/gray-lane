@@ -23,6 +23,7 @@ import { remoteKeyRevoked, remoteShardLocator } from "./remote/account.ts";
 import { remoteSinks } from "./remote/sinks.ts";
 import { RemoteSnapshotSource } from "./remote/snapshot.ts";
 import { remoteModelCheckTickets } from "./remote/tickets.ts";
+import { laneDebtModeReader } from "./remote/debt-mode.ts";
 import { remoteContinuation } from "./remote/continuation.ts";
 import { LaneFetchRefusal } from "./fetch-refusal.ts";
 import { gatedUpstreamAuth } from "./kms-lease.ts";
@@ -44,6 +45,7 @@ import type { LaneProcessState } from "./state.ts";
  * | `sinks` | `bindingSinks` (Queue/Pipeline/AE) | `remoteSinks` (signed `records.*`, flushed in `waitUntil`) |
  * | `continuation` | `continuationStores` | unused: the lane's record of which endpoint issued a reply is `lane.continuation` (`remoteContinuation`: signed `continuation.pin|bind`, each id hashed in the VM first), so the locator throws if anything reaches it |
  * | `toolCallIds` | `toolCallIdShards` | `undefined` (off; the lane refuses `gtc1_` handles, M25) |
+ * | `debtMode` | `debtModeReader` (ConfigReplicaDO `debtMode`), DEBT_MODE auto only; the switch is the Worker's own | `laneDebtModeReader` (signed `debt.mode`, the process's `LaneDebtMode`), always; the switch is lane-bridge's |
  * | `env.CONTENT` | R2 | a stub whose every method throws `lane_content_disabled` (content capture is off) |
  * | `keyless` | RateLimit bindings | `null` (a lane request always has a key) |
  * | `master` | `MASTER_KEY` | `async () => null`: the lane opens no Gray-sealed credential; an entry's endpoint route takes its provider's key from `lane.endpointCredentials` (`endpoint.credential`, sealed to the entry) |
@@ -295,6 +297,10 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     // The lane VMs' one record of the model-check tickets used, the only one (the main gateway keeps none): the bridge op
     // `ticket.use` (remote/tickets.ts).
     modelCheckTickets: remoteModelCheckTickets(bridge),
+    // Debt mode's switch and breaker reading over the bridge (`debt.mode`): always, since the switch is lane-bridge's and
+    // only its answer can say it is on; this VM's own DEBT_MODE and DEBT_MODE_WORKSPACES decide nothing. With the bridge's
+    // switch off that is one call per CONFIG_VERSION_CHECK_MS, which asks no replica.
+    debtMode: laneDebtModeReader(bridge, cfg, state.state.debtMode),
     clock: Date.now,
     fetch: laneFetch(egressBinding),
     // The lane opens no Gray-sealed credential: a lane route's auth headers come from the relay's store, an endpoint

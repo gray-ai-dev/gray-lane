@@ -10,6 +10,7 @@ import type { ApiRequest, Billed, Metered } from "@gray/media";
 import { judgeEvidence, mediaEvidence } from "../evidence.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { chargeSidesMismatch, evidenceSides, recordedSides } from "../money.ts";
+import type { SettleCode } from "../relay.ts";
 import { FREE_NO_USAGE } from "../sinks.ts";
 import { usageRefusalEvent, type UsageOutcome } from "../usage-refusal.ts";
 import { logDeliveredSettleFailed, logWithheld, overloadedBackgroundTiming, resolveWithheld, waitOverloadedDelay, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
@@ -34,7 +35,7 @@ export async function settle(
   | {
       readonly ok: false;
       readonly error: ApiError;
-      readonly code: string;
+      readonly code: SettleCode;
       readonly reason: string;
       readonly why: string;
       readonly blameless?: boolean;
@@ -65,7 +66,7 @@ export async function settle(
     return { ok: true };
   }
   const m: Metered = billed.metered;
-  const invalid = (reason: string, why: string) => ({ ok: false as const, error: new ApiError(502, "billing_usage_invalid"), code: "billing_usage_invalid", reason, why });
+  const invalid = (reason: string, why: string) => ({ ok: false as const, error: new ApiError(502, "billing_usage_invalid"), code: "billing_usage_invalid" as const, reason, why });
   const evidence = await mediaEvidence({
     model: api.model,
     protocol: run.protocol,

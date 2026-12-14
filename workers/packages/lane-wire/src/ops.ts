@@ -79,6 +79,10 @@ import { BridgeWireError } from "./error.ts";
  * `receipts.put` and `receipts.get` (receipts.ts; docs/design/persisted-receipts.md section 4) write and read the entry's
  * sealed receipt objects in the bridge's R2 bucket, by names the bridge cannot map back to a receipt. Only an entry's key
  * may call them, and their target is `receipts`.
+ *
+ * `debt.mode` (debt-mode.ts; docs/holds-debt-mode.md 3.4) reads debt mode's breaker from the region's ConfigReplicaDO for
+ * a lane VM that admits requests, which has no replica binding of its own. Its target is `debt-mode`. A bridge of a
+ * release before it answers an unknown path, and the lane holds every request for its worst case, as before.
  */
 export const BRIDGE_OPS = [
   "account.admit",
@@ -127,6 +131,7 @@ export const BRIDGE_OPS = [
   "continuation.bind",
   "receipts.put",
   "receipts.get",
+  "debt.mode",
 ] as const;
 
 export type BridgeOp = (typeof BRIDGE_OPS)[number];
@@ -179,6 +184,7 @@ export const BRIDGE_METHODS: Readonly<Record<BridgeOp, "GET" | "POST">> = Object
   "continuation.bind": "POST",
   "receipts.put": "POST",
   "receipts.get": "POST",
+  "debt.mode": "POST",
 });
 
 /** The base request target of each op; the snapshot read appends its two parameters (snapshot.ts). */
@@ -229,6 +235,7 @@ export const BRIDGE_PATHS: Readonly<Record<BridgeOp, string>> = Object.freeze({
   "continuation.bind": "/v1/lane-bridge/continuation/bind",
   "receipts.put": "/v1/lane-bridge/receipts/put",
   "receipts.get": "/v1/lane-bridge/receipts/get",
+  "debt.mode": "/v1/lane-bridge/debt/mode",
 });
 
 /**

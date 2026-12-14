@@ -81,6 +81,10 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
   // An upstream answer the translation could not carry to the client's API is the upstream's, not the request's
   // (Brief 11: listed before the `translation_` prefix files it as invalid_request).
   ...(["translation_invalid_upstream", "translation_invalid_upstream_arguments"] as const).map((code) => [code, "upstream_error"] as const),
+  // A translated answer that fails Gray's own check of the client's API (a stream or body that does not parse, tool calls
+  // that differ from the upstream's) is Gray's failure, sent as 502 (ruled 2026-12-14; before, the `translation_` prefix
+  // filed it as invalid_request).
+  ...(["translation_client_stream_invalid", "translation_client_response_invalid", "translation_tool_call_mismatch"] as const).map((code) => [code, "internal"] as const),
   // Public codes (Brief 11): a job or continuation the request names does not exist; Gray's own service is down for a
   // moment (the detailed store, snapshot and billing 503s fold into it).
   ["not_found", "invalid_request"],

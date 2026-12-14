@@ -27,6 +27,7 @@ import {
 import { BridgeWireError } from "./error.ts";
 import { laneAcmeFailedAnswerSchema, laneAcmeFailedSchema } from "./lane-acme.ts";
 import { RECEIPTS_PUT_MAX_BYTES, receiptsGetAnswerSchema, receiptsGetRequestSchema, receiptsPutAnswerSchema, receiptsPutRequestSchema } from "./receipts.ts";
+import { debtModeAnswerSchema, debtModeRequestSchema } from "./debt-mode.ts";
 import { BRIDGE_METHODS, type BridgeOp } from "./ops.ts";
 import { laneEventsSchema, laneIndexMessageSchema, lanePointsSchema, laneServiceEventsSchema, recordsAcceptedSchema } from "./records.ts";
 import { SCHEDULER_FORWARD_REQUEST_MAX_BYTES, schedulerForwardAnswerSchema, schedulerForwardRequestSchema, schedulerForwardRequestV1Schema } from "./scheduler.ts";
@@ -128,6 +129,16 @@ export function bridgeResponseMaxBytes(op: BridgeOp): number {
  * replicas plus ConfigDO, each `CONFIG_CALL_TIMEOUT_MS`.
  */
 export const LANE_BRIDGE_CALL_MS = 20_000;
+
+/**
+ * How long the bridge's last-resort read of the writer's KV copy has, after the replicas and ConfigDO gave no usable
+ * answer (lane-bridge index.ts `storedSnapshotSource`). It comes after up to three full `CONFIG_CALL_TIMEOUT_MS` calls,
+ * so it gets a bound of its own rather than a fourth: with the default 5 s, 3 x 5 s + 2 s = 17 s ends inside
+ * `LANE_BRIDGE_CALL_MS`, where a fourth 5 s call would end at the client's own deadline. A KV read is served from the
+ * colo's cache or one fetch from the KV store, well under 2 s. The entry waits for the same sum before it starts another
+ * check (gateway snapshot.ts `checkMaxMs`).
+ */
+export const LANE_SNAPSHOT_KV_READ_MS = 2_000;
 
 /**
  * What a bridge op made of several upstream calls (`acme.challenge`, `stack.vault.share`) leaves of LANE_BRIDGE_CALL_MS
@@ -247,6 +258,7 @@ export const BRIDGE_REQUEST_SCHEMAS = {
   "continuation.bind": continuationBindRequestSchema,
   "receipts.put": receiptsPutRequestSchema,
   "receipts.get": receiptsGetRequestSchema,
+  "debt.mode": debtModeRequestSchema,
 } as const satisfies Record<BridgeOp, z.ZodType>;
 
 export const BRIDGE_RESPONSE_SCHEMAS = {
@@ -296,6 +308,7 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
   "continuation.bind": continuationBindAnswerSchema,
   "receipts.put": receiptsPutAnswerSchema,
   "receipts.get": receiptsGetAnswerSchema,
+  "debt.mode": debtModeAnswerSchema,
 } as const satisfies Record<BridgeOp, z.ZodType>;
 
 /**

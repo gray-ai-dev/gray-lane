@@ -15,7 +15,7 @@ import { AnswerRelay } from "../answer.ts";
 import { ClientStream, afterClientLeftDrainMs, platformTimers } from "../client.ts";
 import { countedFailure } from "../dispatcher.ts";
 import { type FragmentUse, PASS_THROUGH, type StreamInspector } from "../gate.ts";
-import { geminiImages } from "../image-usage.ts";
+import { answeredNonTextMedia, geminiImages, hasExtraCandidate } from "../image-usage.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { laneFaultCode, peerEndVerdict } from "../lane/stack.ts";
@@ -23,8 +23,8 @@ import type { ParsedRequest } from "../parse.ts";
 import { type LimitSource, type Primed as PrimedStream, type SettleOutcome, type StreamEnd, type Uncommitted as StreamUncommitted, primeStream, relayStream } from "../relay.ts";
 import { type RequestOutcome, ToolCallNames } from "../sinks.ts";
 import { StreamIds, TOOL_ID_CODES } from "../tool-ids.ts";
-import { contentObserved, cutByDeadline, upstreamEnded } from "./attempt-pure.ts";
-import { ownLimitError } from "./errors.ts";
+import { cutByDeadline } from "./attempt-pure.ts";
+import { type AnswerFailureCode, ownLimitError } from "./errors.ts";
 import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 import { PEER_END_WAIT_MS, endKept } from "./peer-end.ts";
 import { answerEndFailed, answerTokens, outputLimit, outputsImages } from "./settle-pure.ts";
@@ -75,13 +75,15 @@ export async function prime(run: AnswerRun, a: Answering, attempt: Attempt, resp
     response: hop?.response ?? response,
     presence: run.presence,
     inspector,
+    // The relay is gated as `relayStream` gates it: its gate holds calls, or a translation makes the client's bytes.
+    gated: inspector.holdsToolCalls || run.facts.translation !== null,
     onRefused: (verdict) => inspected(run, verdict, true),
     // A stream's attempt ends when its upstream's stream ended, before its settlement, as a buffered one's ends when its
     // body's read ended: its measure's latency and its record's duration leave the charge's round trip out (no decode
     // time it never took), and never fall before its first content. The reader tells it once, as priming or the relay
     // that reads the committed stream on reads it: a stream primed to its end keeps that end whatever follows (a
     // failure before its commit, a slow client, a relay its client left before it read the frames again).
-    onUpstreamEnd: (at) => upstreamEnded(attempt, at),
+    onUpstreamEnd: (at) => attempt.timing.readEnded(at),
     answerLimit: a.answerLimit,
     frameLimit: cfg.answerHeldMaxBytes,
     deadline,
@@ -129,7 +131,7 @@ export function streamFailure(run: AnswerRun, a: Answering, attempt: Attempt, fa
     return { outcome: classified.outcome, error: classified.error, code: "upstream_error", upstreamMayStillWork: failure.upstreamMayStillWork };
   }
   if (failure.cutByDeadline === true) cutByDeadline(attempt);
-  return { outcome: bareOutcome(failure.class ?? "answer_defect", elapsed), error: new ApiError(502, failure.code), code: failure.code, upstreamMayStillWork: failure.upstreamMayStillWork };
+  return { outcome: bareOutcome(failure.class ?? "answer_defect", elapsed), error: new ApiError(502, failure.code satisfies AnswerFailureCode), code: failure.code, upstreamMayStillWork: failure.upstreamMayStillWork };
 }
 
 /**
@@ -224,6 +226,7 @@ export async function settleEarlyDisconnectProduced(
   const billingMeta: ResponseBillingMeta = {
     reportedTier: partialUsage.reportedTier ?? observedMeta?.reportedTier ?? null,
     toolCalls: observedMeta?.toolCalls ?? {},
+    ...(observedMeta?.vendorToolRan === true ? { vendorToolRan: true as const } : {}),
   };
   return await settleAnswer(
     run,
@@ -293,14 +296,15 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           unsent: (frames) => keepUnsent(run, attempt, frames),
           ids: streamIds,
           retained: run.retained,
-          // The request's time to first token is when its client first got content; the attempt's own (its record and
-          // its ranking sample) when its first content was observed, as the server's `observe_content` sets it.
+          // The request's time to first token is when its first content was queued for its client (relay.ts
+          // `onFirstContent`), never before its start; the attempt's own (its record and its ranking sample) when its
+          // first content was observed, as the server's `observe_content` sets it.
           onFirstContent: () => {
-            run.answer.ttftMs ??= clock() - run.started;
+            run.answer.timing.firstContentQueued(clock());
           },
           // Never past the attempt's end: content read with the upstream's end, or in its tail, is no later than it. The
           // end itself is told by the reader this relay reads through, to the priming's `onUpstreamEnd` (`prime`).
-          onContentObserved: (at) => contentObserved(attempt, at),
+          onContentObserved: (at, start) => attempt.timing.contentObserved(at, start),
           // What is left of the 30 s after the client left, less settlement retries, record reserve, skew and slack (S3).
           drainMs: afterClientLeftDrainMs(cfg.accountAdmitBudgetMs, cfg.contentTailReserveMs),
           countedInputTokens: a.countedInputTokens,
@@ -321,8 +325,12 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
             for (const event of events) {
               if (event.type === "native") answerEnd.observe(event.payload);
               if (event.type === "tool_call_complete") calls.add(event.name);
-              // A generated image in any candidate of a Gemini event, read where its usage is read.
-              else if (event.type === "native" && event.protocol === "gemini" && attempt.answeredImage !== true && geminiImages(event.payload)) attempt.answeredImage = true;
+              else if (event.type === "native") {
+                // A generated image in any candidate of a Gemini event, read where its usage is read.
+                if (event.protocol === "gemini" && attempt.answeredImage !== true && geminiImages(event.payload)) attempt.answeredImage = true;
+                if (attempt.answeredMedia !== true && answeredNonTextMedia(event.protocol, event.payload)) attempt.answeredMedia = true;
+                if (attempt.multiCandidate !== true && hasExtraCandidate(event.protocol, event.payload)) attempt.multiCandidate = true;
+              }
             }
             run.facts.toolCalls = calls.count;
             run.facts.toolNames = calls.names;
@@ -605,7 +613,7 @@ export function answerFailed(run: AnswerRun, o: {
   readonly attempt: Attempt;
   readonly relay: AnswerRelay | null;
   readonly handOver: (response: Response) => void;
-  readonly code: string;
+  readonly code: AnswerFailureCode;
   readonly reason: string;
   readonly why: string;
   readonly supplier: "timeout" | "upstream_error" | "invalid_response" | null;
@@ -635,7 +643,7 @@ export function answerFailed(run: AnswerRun, o: {
     return;
   }
   // A withheld answer is not charged in the end either (a late charge is refunded, `withhold`): the catalog's sentence holds.
-  const error = told(run, o.error ?? new ApiError(code === "billing_finalize_failed" || code === TOOL_ID_CODES.storeUnavailable ? 503 : 502, code));
+  const error = told(run, o.error ?? new ApiError(code === "billing_finalize_failed" || code === TOOL_ID_CODES.storeUnavailable ? 503 : 502, code satisfies AnswerFailureCode));
   const res = errorResponse(run, error);
   record(run, error.status, "failed", code);
   o.handOver(res);
@@ -647,8 +655,8 @@ export function answerFailed(run: AnswerRun, o: {
  * other failure an answer defect with its code (`answered`: the upstream answered as its own API allows,
  * no failure of its route).
  */
-export function defect(run: AnswerRun, attempt: Attempt, code: string, upstreamMayStillWork: boolean, answered = false): Uncommitted {
-  return { outcome: bareOutcome("answer_defect", run.deps.clock() - attempt.startedAt), error: new ApiError(502, code), code, upstreamMayStillWork, ...(answered ? { answered: true } : {}) };
+export function defect(run: AnswerRun, attempt: Attempt, code: AnswerFailureCode, upstreamMayStillWork: boolean, answered = false): Uncommitted {
+  return { outcome: bareOutcome("answer_defect", run.deps.clock() - attempt.startedAt), error: new ApiError(502, code satisfies AnswerFailureCode), code, upstreamMayStillWork, ...(answered ? { answered: true } : {}) };
 }
 
 /** A 2xx answer whose body is an error object, read as the status it maps to (`classify_event`). */

@@ -153,7 +153,7 @@ export async function attemptMain(run: CountRunCore, input: {
     skipRoute(run, route, "request_body_limit");
     return {
       kind: "oversized",
-      error: new ApiError(413, "request_body_limit").withMeta("limit_bytes", requestLimit(run.protocol)).withMeta("limit_source", "restored tool-call ids exceeded the API request limit"),
+      error: new ApiError(413, "request_body_limit").withMeta("limit_bytes", requestLimit(run.protocol)).withMeta("limit_source", "restored_tool_call_ids"),
     };
   }
 

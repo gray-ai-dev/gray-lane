@@ -28,6 +28,7 @@ import { requestDeadline } from "./request-body.ts";
 import { rankRegion } from "./stack-routes.ts";
 import { issuerRoutes } from "./tool-call-ids.ts";
 import type { HeadPermit, ModelResult } from "./types.ts";
+import { isolateUnfunded, withoutNewProbes } from "../unfunded.ts";
 
 /** What ranking.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface RankingRun extends DispatchEnvRun {}
@@ -204,7 +205,11 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const keptIds = new Set(ranking.kept.map((r) => r.record.endpointId));
   const kept = admitted.filter((r) => keptIds.has(r.record.endpointId));
   const afterDecline = floorOut.map((out) => admitted.find((r) => r.record.endpointId === out.record.endpointId)).filter((r): r is AdmittedRoute<Route> => r !== undefined);
-  const leases = routeProbeLeases(snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt, { ceilingMs: cfg.endpointProbeCeilingSeconds * 1000, paused: (key, at) => warmCarryPaused(sessions, key, at) });
+  // A workspace an account shard just refused for balance takes no recovery probe before its own admission (unfunded.ts):
+  // its likely 402 would hold the half-open route's one probe from a paying request until then.
+  const unfunded = run.facts.privatePoolId === null && (run.deps.unfunded ?? isolateUnfunded()).marked(key.workspaceId, clock());
+  const probeLeases = routeProbeLeases(snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt, { ceilingMs: cfg.endpointProbeCeilingSeconds * 1000, paused: (key, at) => warmCarryPaused(sessions, key, at) });
+  const leases = unfunded ? withoutNewProbes(probeLeases) : probeLeases;
   const ordered = await orderPlan<AdmittedRoute<Route>>(order, new Map(kept.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
   await run.routing.heldProbe.hold(ordered.leased, leases, requestKey);
   // Why the plan's head is first and the probe it leased, for the record (docs/utility-routing.md "Evidence"), as the
@@ -280,7 +285,8 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // shard lease a permit and hand it back. The main lane keeps asking beside admission.
   // The workspace's home region, before any permit is asked for: a snapshot without it refuses the request.
   const home = workspaceHome(snapshot, key.workspaceId);
-  const headPermit = head === null || run.lane !== null ? null : acquire(run, head, requestKey, bodyRead, answerBudget, { first: true });
+  // Nor does it ask the head's permit beside admission: dispatch asks one once it is admitted.
+  const headPermit = head === null || run.lane !== null || unfunded ? null : acquire(run, head, requestKey, bodyRead, answerBudget, { first: true });
   return { routes: sizedRoutes, plan, kept, afterDecline, head: headPermit, home };
 }
 

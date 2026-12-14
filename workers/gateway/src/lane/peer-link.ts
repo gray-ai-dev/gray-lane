@@ -1,6 +1,7 @@
 import { parseStrict } from "@gray/json";
 import { aciJson, LANE_ORIGIN_HEADER } from "./receipts.ts";
 import type { PeerChannel } from "./peer-client.ts";
+import { KeyedSingleFlight, SingleFlight } from "./single-flight.ts";
 import {
   PEER_TUNNEL_TICKET_HEADER,
   TunnelTicketVerifier,
@@ -104,6 +105,8 @@ export interface PeerLinkDeps extends Omit<PeerSessionsDeps, "pinOf"> {
    * answer only a caller with a valid tunnel ticket, and every other caller what an unknown relay gets. Absent: none is.
    */
   readonly isReservedRelay?: (relay: string) => boolean;
+  /** How long a health or boots answer is given again (`PEER_PROBE_CACHE_MS` when absent; tests of other behaviour set 0). */
+  readonly probeCacheMs?: number;
 }
 
 /**
@@ -112,6 +115,39 @@ export interface PeerLinkDeps extends Omit<PeerSessionsDeps, "pinOf"> {
  * a configured ticket key gives; its verdict is never used, and its verifier records no nonce.
  */
 export const FIXED_COST_TICKET_KEY = "574041c4dd74fdd81c052e96dbe9577d5a719eaab5c5de51f4e6db0b8207e7da";
+
+/** How long a boot's stack VM health answer is given again to the next health caller (`PeerLink.#vmHealth`). */
+export const PEER_PROBE_CACHE_MS = 3_000;
+/** The most of a stack VM's health answer kept: it is a few hundred bytes. */
+const PEER_PROBE_MAX_BYTES = 64 * 1024;
+
+/** A boot's stack VM health answer as egress gave it; null when egress threw or the body passed `PEER_PROBE_MAX_BYTES`. */
+type VmHealth = { readonly status: number; readonly contentType: string | null; readonly body: Uint8Array } | null;
+
+/** The answer's bytes, or null past `limit` (the body cancelled). */
+async function readProbeBody(response: Response, limit: number): Promise<Uint8Array | null> {
+  if (response.body === null) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > limit) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(length);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
 
 /** The entry's channel: its sessions and its three routes; the registry's `PeerChannel`. */
 export class PeerLink implements PeerChannel {
@@ -125,6 +161,11 @@ export class PeerLink implements PeerChannel {
   readonly #costTickets: TunnelTicketVerifier;
   /** How many sessions peerlink's table listed at the last read (`sync`). */
   #listed = 0;
+  /** Each boot's stack VM health answer last read, by relay and keyset (`#vmHealth`). */
+  readonly #vmHealthAnswers = new Map<string, { readonly atMs: number; readonly answer: VmHealth }>();
+  readonly #vmHealthFlights = new KeyedSingleFlight<string, VmHealth>();
+  /** One session table read for every health or boots caller asking at once (`#probeSync`). */
+  readonly #probeSyncFlight = new SingleFlight<boolean>();
   readonly sessions: PeerSessions;
 
   constructor(deps: PeerLinkDeps) {
@@ -185,6 +226,39 @@ export class PeerLink implements PeerChannel {
     if (probe === "/healthz") return this.health(relay);
     if (probe === "/boots") return this.boots(relay);
     return this.#error(404, "not_found", "No such route.");
+  }
+
+  /**
+   * The session table read for the keyless health and boots routes: callers asking at once share one peerlink read, so a
+   * burst of a flood costs one. Each later caller reads again, so a session gone or a new boot shows at once.
+   */
+  #probeSync(): Promise<boolean> {
+    return this.#probeSyncFlight.run(() => this.sync());
+  }
+
+  /**
+   * A boot's stack VM health answer through egress, given again for `PEER_PROBE_CACHE_MS` to every health caller of the
+   * same relay and keyset, with one call in flight (`KeyedSingleFlight`). Keyed by the boot, so a new boot, a re-pin or a
+   * rollout's second boot is asked afresh; the answer, a failure included, lasts no longer than the window. Without it
+   * each request of a keyless flood was a call through the relay's tunnel to its stack VM. Only names past `#gate` reach
+   * it, so the map holds no more than the boots of the relays this entry routes.
+   */
+  async #vmHealth(relay: string, keyset: string): Promise<VmHealth> {
+    const key = `${relay} ${keyset}`;
+    const kept = this.#vmHealthAnswers.get(key);
+    if (kept !== undefined && this.#deps.clock() - kept.atMs < (this.#deps.probeCacheMs ?? PEER_PROBE_CACHE_MS)) return kept.answer;
+    return this.#vmHealthFlights.run(key, async () => {
+      let answer: VmHealth = null;
+      try {
+        const response = await this.#deps.egress(`http://egress/peer/${keyset}/healthz`, { method: "GET" });
+        const body = await readProbeBody(response, PEER_PROBE_MAX_BYTES);
+        answer = body === null ? null : { status: response.status, contentType: response.headers.get("content-type"), body };
+      } catch {
+        answer = null;
+      }
+      this.#vmHealthAnswers.set(key, { atMs: this.#deps.clock(), answer });
+      return answer;
+    });
   }
 
   /**
@@ -303,7 +377,7 @@ export class PeerLink implements PeerChannel {
    */
   async health(relay: string): Promise<Response> {
     if (!this.#deps.isStackRelay(relay)) return this.#error(404, "peer_relay_unknown", "No relay by that name is routed here.");
-    if (!(await this.sync())) return this.#error(503, "peer_link_unavailable", "The entry cannot reach its sessions right now; try again shortly.");
+    if (!(await this.#probeSync())) return this.#error(503, "peer_link_unavailable", "The entry cannot reach its sessions right now; try again shortly.");
     // keysetsOf lists the newest boot first.
     const usable = this.sessions
       .keysetsOf(relay)
@@ -312,17 +386,13 @@ export class PeerLink implements PeerChannel {
       .filter(({ boot }) => boot?.usable === true);
     const keyset = (usable.find(({ boot }) => boot?.sealed === true) ?? usable.at(-1))?.row;
     if (keyset === undefined) return this.#error(503, "peer_session_missing", "The relay's stack VM is not connected to this entry right now.");
-    let answer: Response;
-    try {
-      answer = await this.#deps.egress(`http://egress/peer/${keyset.keyset}/healthz`, { method: "GET" });
-    } catch {
-      return this.#error(502, "peer_health_failed", "The relay's stack VM did not answer its health check.");
-    }
-    const headers = new Headers({ "content-type": answer.headers.get("content-type") ?? "application/json", "cache-control": "no-store" });
+    const answer = await this.#vmHealth(relay, keyset.keyset);
+    if (answer === null) return this.#error(502, "peer_health_failed", "The relay's stack VM did not answer its health check.");
+    const headers = new Headers({ "content-type": answer.contentType ?? "application/json", "cache-control": "no-store" });
     headers.set("x-gray-peer-keyset", keyset.keyset);
     headers.set("x-gray-peer-sessions", String(keyset.pinned));
     if (answer.status !== 200) return this.#error(502, "peer_health_failed", "The relay's stack VM did not answer its health check.", { "x-gray-peer-keyset": keyset.keyset, "x-gray-peer-sessions": String(keyset.pinned) });
-    return new Response(answer.body, { status: 200, headers });
+    return new Response(answer.body.slice(), { status: 200, headers });
   }
 
   /**
@@ -331,7 +401,7 @@ export class PeerLink implements PeerChannel {
    */
   async boots(relay: string): Promise<Response> {
     if (!this.#deps.isStackRelay(relay)) return this.#error(404, "peer_relay_unknown", "No relay by that name is routed here.");
-    if (!(await this.sync())) return this.#error(503, "peer_link_unavailable", "The entry cannot reach its sessions right now; try again shortly.");
+    if (!(await this.#probeSync())) return this.#error(503, "peer_link_unavailable", "The entry cannot reach its sessions right now; try again shortly.");
     const boots = this.sessions.keysetsOf(relay).map((row) => {
       const known = this.#deps.bootOf?.(relay, row.keyset) ?? null;
       const usable = known !== null && known.usable && row.pinned > 0;

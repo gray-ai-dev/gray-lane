@@ -10,6 +10,7 @@
 import {
   type CanonicalEvent,
   type CanonicalResponse,
+  carriesContent,
   type NamespacedToolName,
   PROJECTION_NODE_BYTES,
   type Protocol,
@@ -18,6 +19,7 @@ import {
   type ResponseContext,
   StreamTranslator,
   TRANSLATION_CODES,
+  type TranslationCode,
   parseResponse,
   stringHeapBytes,
   translateResponse,
@@ -37,11 +39,14 @@ export const CLIENT_RESPONSE_INVALID = "translation_client_response_invalid";
  * translator's own (`translation_invalid_upstream`, `translation_invalid_upstream_arguments`).
  * Rust returns it as `Err(code)`.
  */
+/** The codes a translation stage fails with: a stage failure above, or a refusal's (`TRANSLATION_CODES`). */
+export type TranslationFailureCode = typeof CLIENT_STREAM_INVALID | typeof TOOL_CALL_MISMATCH | typeof CLIENT_RESPONSE_INVALID | TranslationCode;
+
 export class TranslationFailure extends Error {
   override readonly name = "TranslationFailure";
-  readonly code: string;
+  readonly code: TranslationFailureCode;
 
-  constructor(code: string) {
+  constructor(code: TranslationFailureCode) {
     super(code);
     this.code = code;
   }
@@ -197,6 +202,8 @@ export class StreamStage {
   private readonly clientCalls: CallLedger;
   /** Sticky: a tool call was seen on either side, so nothing more may be released before the end-of-stream comparison. */
   private readonly seen = { tool: false };
+  /** The client bytes of the last `push` carry content (@gray/protocol `carriesContent` of their decoded events). */
+  private pushedContent = false;
 
   constructor(upstream: Protocol, client: Protocol, ctx: ResponseContext) {
     this.client = client;
@@ -216,6 +223,7 @@ export class StreamStage {
       if (error instanceof Refusal) throw new TranslationFailure(error.code);
       throw error;
     }
+    this.pushedContent = false;
     if (bytes.length > 0) {
       let decoded: CanonicalEvent[];
       try {
@@ -224,8 +232,18 @@ export class StreamStage {
         throw new TranslationFailure(CLIENT_STREAM_INVALID);
       }
       this.clientCalls.observe(decoded, this.seen);
+      this.pushedContent = carriesContent(decoded);
     }
     return bytes;
+  }
+
+  /**
+   * Whether the client bytes the last `push` returned carry content as the client reads them (the client protocol's
+   * decoded events): a translated frame may be empty, or only a preamble its client sees no content in, though its
+   * upstream frame carried content. The request's time to first token follows the client's bytes.
+   */
+  carriedContent(): boolean {
+    return this.pushedContent;
   }
 
   /** True until the first tool call, on either side. */

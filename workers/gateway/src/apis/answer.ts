@@ -59,6 +59,8 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
     });
     const current = reader;
     const read = await current.read();
+    // The upstream read is over, whatever its outcome: the attempt's time ends here, not after the settlement below.
+    attempt.timing.readEnded(clock());
     run.heldBytes = Math.max(run.heldBytes, current.heldMost);
     if (read.kind === "client_left") {
       attempt.controller.abort("client_left");

@@ -329,6 +329,77 @@ export function modalityUsage(protocol: Protocol, raw: Json, counters: UsageCoun
   return out;
 }
 
+/**
+ * What an answer's usage says of its image and audio output, for its throughput (docs/live-speed.md "Output speed"):
+ * `reported` with the two counts (0 where one of them is absent), `unreported` when the usage does not say, `malformed`
+ * when what it says cannot be read. Unlike `modalityUsage`, which bills from the same counts, it never throws.
+ */
+export type OutputModalities =
+  | { readonly kind: "reported"; readonly image: bigint; readonly audio: bigint }
+  | { readonly kind: "unreported" }
+  | { readonly kind: "malformed" };
+
+const UNREPORTED: OutputModalities = { kind: "unreported" };
+const MALFORMED: OutputModalities = { kind: "malformed" };
+
+/** An OpenAI output details object's `image_tokens` and `audio_tokens`: reported when either is set. */
+function openAiOutputModalities(raw: Json | null, key: string): OutputModalities {
+  const details = get(raw ?? undefined, key);
+  if (details === undefined || details === null) return UNREPORTED;
+  if (!isObject(details)) return MALFORMED;
+  const counts: (bigint | undefined)[] = [];
+  for (const name of ["image_tokens", "audio_tokens"]) {
+    const value = get(details, name);
+    if (value === undefined || value === null) counts.push(undefined);
+    else if (typeof value === "bigint" && value >= 0n && value <= U64_MAX) counts.push(value);
+    else return MALFORMED;
+  }
+  const [image, audio] = counts;
+  return image === undefined && audio === undefined ? UNREPORTED : { kind: "reported", image: image ?? 0n, audio: audio ?? 0n };
+}
+
+/** Gemini's `candidatesTokensDetails`: a list, even of TEXT alone, reports its IMAGE and AUDIO counts (0 when none). */
+function geminiOutputModalities(raw: Json | null): OutputModalities {
+  const entries = get(raw ?? undefined, "candidatesTokensDetails");
+  if (entries === undefined || entries === null) return UNREPORTED;
+  if (!isArray(entries)) return MALFORMED;
+  let image = 0n;
+  let audio = 0n;
+  for (const entry of entries) {
+    if (!isObject(entry)) return MALFORMED;
+    const count = get(entry, "tokenCount");
+    if (count !== undefined && count !== null && !(typeof count === "bigint" && count >= 0n && count <= U64_MAX)) return MALFORMED;
+    const tokens = typeof count === "bigint" ? count : 0n;
+    const modality = get(entry, "modality");
+    if (typeof modality !== "string") return MALFORMED;
+    if (modality === "IMAGE") image += tokens;
+    else if (modality === "AUDIO") audio += tokens;
+    else if (modality !== "TEXT") return MALFORMED;
+    if (image > U64_MAX || audio > U64_MAX) return MALFORMED;
+  }
+  return { kind: "reported", image, audio };
+}
+
+/**
+ * The image and audio output an answer's native usage (`raw`) reports: OpenAI Chat's `completion_tokens_details`,
+ * Responses' `output_tokens_details`, Gemini's `candidatesTokensDetails`; Anthropic Messages answers in text alone, so
+ * reports none. Another API's usage does not say.
+ */
+export function outputModalities(protocol: Protocol, raw: Json | null): OutputModalities {
+  switch (protocol) {
+    case "open_ai_chat":
+      return openAiOutputModalities(raw, "completion_tokens_details");
+    case "open_ai_responses":
+      return openAiOutputModalities(raw, "output_tokens_details");
+    case "gemini":
+      return geminiOutputModalities(raw);
+    case "anthropic_messages":
+      return { kind: "reported", image: 0n, audio: 0n };
+    default:
+      return UNREPORTED;
+  }
+}
+
 /** A Gemini answer that bills more image tokens than Google's documented rule counts for the request's images. */
 export interface ImageTokenOverrun {
   /** `gemini_3` or `gemini_2`: the rule that counted. */

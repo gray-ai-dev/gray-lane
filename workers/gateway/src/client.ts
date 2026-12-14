@@ -225,6 +225,8 @@ export class ClientStream {
   private readonly timers: StreamTimers;
   /** When a write stops waiting for the client however recently it read (epoch ms; `deliverBy`); none until then. */
   private until: number | null = null;
+  /** Runs once when the client's stream takes its next non-empty bytes (keep-alives included) or closes cleanly (`end`). */
+  private onNext: (() => void) | null = null;
 
   constructor(presence: ClientPresence, clock: () => number, stallMs: number, queued?: (bytes: number) => void, tap?: (bytes: Uint8Array) => void, timers: StreamTimers = platformTimers) {
     this.presence = presence;
@@ -272,36 +274,82 @@ export class ClientStream {
     if (this.keepAlive !== null) return;
     this.keepAlive = this.timers.setInterval(() => {
       if (this.closed || this.presence.gone) return;
-      if (this.clock() - this.lastWrite >= ms) this.enqueue(frame);
+      if (this.clock() - this.lastWrite >= ms) this.enqueue(frame, false, false);
     }, Math.max(10, Math.floor(ms / 4)));
   }
 
-  /** Queues bytes for the client; false when it is gone. */
-  private enqueue(bytes: Uint8Array): boolean {
+  /**
+   * Runs `callback` once when the client's stream takes its next non-empty bytes (a keep-alive included) or closes
+   * cleanly (`end`): a frame ending in a lone CR is decoded by its client only then. Ignored once the stream is closed
+   * or the client is gone, and cleared on abort, client cancel, or once it runs.
+   */
+  onNextBytesOrClose(callback: () => void): void {
+    if (this.closed || this.presence.gone) return;
+    this.onNext = callback;
+  }
+
+  /**
+   * Queues bytes for the client; false when it is gone. Once the queue took them, and before anything else hears of
+   * them, they count as written (`counted`: an answer's bytes, not a keep-alive), the first write settles (`first`) and
+   * `taken` hears it: a request's time to first token is when its first content was queued, not after the receipt's tap
+   * or the queue's report. Each of those hooks runs whatever another did, so bytes the client's stream took are always
+   * counted, settle the first write and reach the receipt's tap. A failure of the queue is the client's leaving; a
+   * failure of a hook after it ends the stream with an error (the client got bytes the receipt may not hold).
+   */
+  private enqueue(bytes: Uint8Array, counted: boolean, first: boolean, taken?: () => void): boolean {
     if (this.closed) return false;
     try {
       this.controller.enqueue(bytes);
-      // After the queue took them: a byte the client's stream refused is not a byte it was sent.
-      this.tap?.(bytes);
-      this.lastWrite = this.clock();
-      const size = this.controller.desiredSize;
-      if (this.queued !== undefined && size !== null) this.queued(CLIENT_QUEUE_BYTES - size);
-      return true;
     } catch {
       this.finish();
       this.presence.leave("client_left");
       return false;
     }
+    // After the queue took them: a byte the client's stream refused is not a byte it was sent.
+    this.lastWrite = this.clock();
+    if (counted) this.written += bytes.length;
+    if (first) {
+      this.wrote?.();
+      this.wrote = null;
+    }
+    let failure: { readonly error: unknown } | null = null;
+    const next = bytes.length > 0 ? this.onNext : null;
+    if (next !== null) this.onNext = null;
+    if (next !== null && !this.presence.gone) {
+      try {
+        next();
+      } catch (error) {
+        failure = { error };
+      }
+    }
+    try {
+      taken?.();
+    } catch (error) {
+      failure ??= { error };
+    }
+    try {
+      this.tap?.(bytes);
+      const size = this.controller.desiredSize;
+      if (this.queued !== undefined && size !== null) this.queued(CLIENT_QUEUE_BYTES - size);
+    } catch (error) {
+      failure ??= { error };
+    }
+    if (failure === null) return true;
+    const { error } = failure;
+    this.abort(`the client stream's hooks failed: ${error instanceof Error ? error.message : String(error)}`);
+    this.presence.leave("client_left");
+    return false;
   }
 
-  /** Writes whole frames; false when the client is gone (or went while this waited). */
-  async write(bytes: Uint8Array): Promise<boolean> {
+  /**
+   * Writes whole frames; false when the client is gone (or went while this waited). `queued` hears, at once, that the
+   * client's stream took the bytes: before the write waits for the client to read them, and never for no bytes or bytes
+   * the stream refused (a request's time to first token is when its first content was queued for the client).
+   */
+  async write(bytes: Uint8Array, queued?: () => void): Promise<boolean> {
     if (this.closed || this.presence.gone) return false;
     if (bytes.length === 0) return true;
-    if (!this.enqueue(bytes)) return false;
-    this.written += bytes.length;
-    this.wrote?.();
-    this.wrote = null;
+    if (!this.enqueue(bytes, true, true, queued)) return false;
     const size = this.controller.desiredSize;
     if (size !== null && size <= 0 && !this.closed) {
       let timer: unknown | null = null;
@@ -326,18 +374,20 @@ export class ClientStream {
 
   /**
    * Writes `chunks` in order, each waiting for the client as `write` does; false once the client is gone.
-   * `after` hears each chunk once it was written (its index in `chunks`), so the caller can let it go.
+   * `after` hears each chunk once it was written (its index in `chunks`), so the caller can let it go; `queued` hears
+   * each chunk the client's stream took, as `write`'s does, before the write waits for the client.
    */
   async writeAll(
     chunks: readonly Uint8Array[],
     before?: (chunk: Uint8Array) => Promise<void> | void,
     after?: (chunk: Uint8Array, index: number) => void,
+    queued?: (chunk: Uint8Array, index: number) => void,
   ): Promise<boolean> {
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]!;
       if (this.closed || this.presence.gone) return false;
       if (before !== undefined) await before(chunk);
-      const wrote = await this.write(chunk);
+      const wrote = await this.write(chunk, queued === undefined ? undefined : () => queued(chunk, i));
       after?.(chunk, i);
       if (!wrote) return false;
     }
@@ -361,20 +411,24 @@ export class ClientStream {
 
   /** Writes the last frame (an error event) without waiting for the client, then closes; true when the client's stream took `last`. */
   end(last?: Uint8Array): boolean {
-    const took = last !== undefined && last.length > 0 && this.enqueue(last);
-    if (took) this.written += last.length;
+    const took = last !== undefined && last.length > 0 && this.enqueue(last, true, false);
     if (this.closed) return took;
+    const next = this.presence.gone ? null : this.onNext;
     this.finish();
+    let closedCleanly = false;
     try {
       this.controller.close();
+      closedCleanly = true;
     } catch {
       // Already cancelled by the client.
     }
+    if (closedCleanly) next?.();
     return took;
   }
 
   private finish(): void {
     this.closed = true;
+    this.onNext = null;
     if (this.keepAlive !== null) this.timers.clearInterval(this.keepAlive);
     this.keepAlive = null;
     const resolve = this.pulled;

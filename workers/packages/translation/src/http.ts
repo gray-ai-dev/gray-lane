@@ -5,7 +5,7 @@
  */
 import { ApiError } from "@gray/errors";
 import type { Json } from "@gray/json";
-import { type CanonicalRequest, type Protocol, type Refusal, parseRequest } from "@gray/protocol";
+import { type CanonicalRequest, type Protocol, type Refusal, type TranslationCode, parseRequest } from "@gray/protocol";
 
 /** Wire name of a protocol, as policies, headers and evidence spell it (`protocol_name`): its serde name. */
 export function protocolName(protocol: Protocol): string {
@@ -18,7 +18,7 @@ export function protocolName(protocol: Protocol): string {
  * shape) or in the client's shape on a public route.
  */
 export function refusalError(refusal: Refusal): ApiError {
-  return new ApiError(400, refusal.code, {
+  return new ApiError(400, refusal.code satisfies TranslationCode, {
     message: `This model is served through another API here, and ${refusal.message}: \`${refusal.param}\`. Send the request without it, or choose a model served natively through this API.`,
     param: refusal.param,
   });

@@ -110,7 +110,7 @@ export function decideRest(reading: RestReading, config: RestConfig): DecidedRes
  * the supplier's whole account is out (`quota_exhausted`, `balance_exhausted`), and otherwise the endpoint's model that
  * met it.
  *
- * Vendors bill and meter by model: Tencent TokenHub refused one DeepSeek model's payment with a bare 402 while another
+ * Vendors bill and meter by model: an upstream provider refused one DeepSeek model's payment with a bare 402 while another
  * model on the same key served (production 2026-11-23). A bare 402, or a vendor's own payment or quota code or words,
  * says nothing reliable about the key's other models, so it never rests them; an account out of everything costs each
  * of them one refused attempt per rest, which fails over as any failure does. A supplier that sends the contract code

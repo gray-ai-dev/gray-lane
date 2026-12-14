@@ -78,6 +78,7 @@ export {
   counterNames,
   finalUsageMissingReason,
   foldedCacheWrites,
+  gateReasoningTokens,
   unsplitCacheWrites,
   geminiOutputImageTokens,
   missingCounters,
@@ -116,11 +117,15 @@ export {
   structured,
 } from "./request.ts";
 export {
+  type ContentStart,
+  type ObservedContentStart,
   type DisconnectSettlementAction,
   type DisconnectSettlementInput,
   type OutputLimit,
   type PartialProducedUsage,
   type Settlement,
+  ContentStartObserver,
+  isObservedContentStart,
   SseFrames,
   StreamObserver,
   bufferedSettlement,
@@ -133,6 +138,7 @@ export {
   keepAlive,
   keepAliveFrame,
   protocolDefinesCumulativeMidStreamOutput,
+  reasoningSignal,
   streamSettlement,
 } from "./relay.ts";
 export {
@@ -240,6 +246,7 @@ export {
   type CostParts,
   type CostRates,
   type ImageTokenOverrun,
+  type OutputModalities,
   type UsageCounters,
   MeteringError,
   ZERO_COUNTERS,
@@ -253,6 +260,7 @@ export {
   inLedgerRange,
   modalityUsage,
   nestedCounter,
+  outputModalities,
   textInputTokens,
   textOutputTokens,
   tokenSides,

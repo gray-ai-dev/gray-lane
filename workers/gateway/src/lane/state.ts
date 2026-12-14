@@ -37,6 +37,7 @@ import {
   type StoreRefusalCode,
 } from "@gray/relay-policy";
 import type { Snapshot } from "@gray/snapshot";
+import { LaneDebtMode } from "./remote/debt-mode.ts";
 import { appendReserveTokens } from "./hooks.ts";
 import { BridgeAdmitReads } from "./remote/account.ts";
 import { remoteSchedulerFetch } from "./remote/scheduler.ts";
@@ -58,10 +59,10 @@ import { BridgeLiveness, DispatchNoAttemptTracker, EntryRefusalTracker } from ".
 import { PolicyStepAdmission, type PolicyAdmissionLimits } from "./policy-admission.ts";
 import {
   LANE_BODY_RAW_MAX_BYTES,
-  PEER_DEFAULT_MAX_BODY_BYTES,
   parseObservedRelayMaxBodyBytes,
   type StoredPeerAttempt,
 } from "./peer-model.ts";
+import { stackAdvertisedMaxBodyBytes } from "./body-limits.ts";
 import type { LanePolicyRecord, LanePolicySource, LaneReceiptStore, LaneRelay, LaneRelayRegistry, LaneScheduler, LaneState, LaneTiming, StoredReceipt } from "./types.ts";
 
 /**
@@ -667,6 +668,11 @@ export interface LaneProcessState extends LaneState {
    * every answer of the request path's bridge clients (`entry.ts` `bridgeOptionsOf`).
    */
   readonly bridgeReads: BridgeAdmitReads;
+  /**
+   * Process-scoped: debt mode's switch and breaker reading as lane-bridge last gave them (`remote/debt-mode.ts`); the
+   * reading in the Workers gateway's own cache class.
+   */
+  readonly debtMode: LaneDebtMode;
   /** Pure aggregate pre-admission and in-entry refusal counters (zero per-customer data). */
   readonly refusals: EntryRefusalTracker;
   /** Aggregate 0-attempt dispatch refusals, closed words and counts only (signed `GET /v1/aci/entry-refusals`). */
@@ -681,7 +687,9 @@ export interface LaneProcessState extends LaneState {
   readonly egressMaxBodyBytes: () => number | null;
   /**
    * Effective `max_body_bytes` advertised on `/v1/peer/hello` and `/healthz`:
-   * on a Stack VM, `min(bodyRawMaxBytes, egressMaxBodyBytesIfKnown, observedRelayMaxBodyBytes ?? 4 MiB)`;
+   * on a Stack VM, `min(bodyRawMaxBytes, egressMaxBodyBytesIfKnown, observedRelayMaxBodyBytes if any)`: a relay that
+   * sends no `X-Gray-Max-Body-Bytes` takes the VM's own cap (the compose's body profile), and one that sends it may only
+   * lower it (ruled 2026-12-14);
    * on an Entry CVM, `min(bodyRawMaxBytes, egressMaxBodyBytesIfKnown)`.
    */
   readonly advertisedMaxBodyBytes: () => number;
@@ -825,6 +833,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
   const now = options.now ?? (() => Date.now());
   const bridgeLiveness = new BridgeLiveness(now);
   const bridgeReads = new BridgeAdmitReads();
+  const debtMode = new LaneDebtMode();
   const refusals = new EntryRefusalTracker();
   const dispatchNoAttempt = new DispatchNoAttemptTracker();
   const policyAdmission = new PolicyStepAdmission(options.policyAdmissionLimits);
@@ -1066,10 +1075,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     egressMax = egressMax === null ? bounded : Math.min(egressMax, bounded);
   };
   const advertisedMaxBodyBytes = (): number => {
-    if (stack !== null) {
-      const observed = observedRelayMax ?? PEER_DEFAULT_MAX_BODY_BYTES;
-      return egressMax === null ? Math.min(timing.bodyMaxBytes, observed) : Math.min(timing.bodyMaxBytes, egressMax, observed);
-    }
+    if (stack !== null) return stackAdvertisedMaxBodyBytes({ bodyMaxBytes: timing.bodyMaxBytes, egressMaxBodyBytes: egressMax, observedRelayMaxBodyBytes: observedRelayMax });
     return egressMax === null ? timing.bodyMaxBytes : Math.min(timing.bodyMaxBytes, egressMax);
   };
   return {
@@ -1114,6 +1120,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     instanceRole,
     bridgeLiveness,
     bridgeReads,
+    debtMode,
     refusals,
     dispatchNoAttempt,
     observeRelayMaxBodyBytes,

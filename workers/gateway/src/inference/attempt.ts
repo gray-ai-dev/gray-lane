@@ -29,7 +29,7 @@ import { AttemptEvidence, type FailedEnd, wantsJson } from "../traffic-evidence.
 import { hostOf, laneProviderFailure, laneRouteFilesNoRest, permitKey, provesImageOutput, relayOf } from "./attempt-pure.ts";
 import { type LaneAttemptRun, laneCodexRoute, laneStoreOffRoute, reportLaneNotSent, reportLanePick } from "./lane-attempt.ts";
 import { peerAttemptChecks, peerStreamTiming } from "./peer-end.ts";
-import { estimationPoint } from "./settle-pure.ts";
+import { estimationPoint, throughputTokens } from "./settle-pure.ts";
 import { rankRegion } from "./stack-routes.ts";
 import { type AdmissionState, type RecordedDispatchSkip, rankingFeedAt } from "./state.ts";
 import type { Attempt, Dispatch, Prepared, Release, Uncommitted } from "./types.ts";
@@ -92,7 +92,8 @@ export function endAttempt(
   // as its first token never waited for it. One that failed or was left before then ends now. Either end is never before
   // its first content (as `upstreamEnded`): a clock that stepped back since must not leave its time to first token past
   // its end, a stack hop's body read on the entry's clock after a first content its VM reported included.
-  const endedAt = Math.max(attempt.readEndMs ?? run.deps.clock(), attempt.startedAt + (attempt.ttftMs ?? 0));
+  const { elapsedMs } = attempt.timing.end(() => run.deps.clock());
+  const ttft = attempt.timing.ttftMs;
   if (run.admitting.current === attempt) run.admitting.current = null;
   const record = attempt.route.record;
   const answered = facts.answered === true;
@@ -179,7 +180,7 @@ export function endAttempt(
     endpointId: record.endpointId,
     operator: record.operator,
     startedAt: attempt.startedAt,
-    durationMs: endedAt - attempt.startedAt,
+    durationMs: elapsedMs,
     status: attempt.status,
     outcome: ended,
     code,
@@ -197,7 +198,7 @@ export function endAttempt(
     ...(attempt.committed && run.admitting.retryStop === "served" ? { retryStop: "served" } : {}),
     ...(attempt.errorDetail === undefined ? {} : { errorDetail: attempt.errorDetail }),
     // Each attempt's own, whatever its end (capture.rs `attempt_finished`).
-    ...(attempt.ttftMs === undefined ? {} : { ttftMs: attempt.ttftMs }),
+    ...(ttft === null ? {} : { ttftMs: ttft }),
     ...(facts.errorBody === undefined || facts.errorBody.length === 0 ? {} : { errorBody: lenient.decode(facts.errorBody), errorBodyTruncated: facts.errorBody.length >= ERROR_BODY_LIMIT }),
     ...(dropped === undefined ? {} : { droppedNulls: dropped }),
     ...(ids === null ? {} : { toolCallIds: ids }),
@@ -243,22 +244,27 @@ export function endAttempt(
   // `FreeDelivery::attempt_end`; area circuit, op `delivered_free`): its route's success, saying so, never a
   // supplier failure of its circuit.
   const freed = attempt.freeNoUsage === true ? FREE_DELIVERY : null;
-  // Its ranking sample's measures (the server's `Observation`): its latency, its own time to first token, a charged
-  // answer's output tokens (none for a free one or one Gray failed), a counted failure's kind.
+  // Its ranking sample's measures (the server's `Observation`): its latency, its own time to first token, the output
+  // tokens a charged answer's throughput counts (none for a free one, one Gray failed, or one whose output speed cannot
+  // be told from it: `throughputTokens`, docs/live-speed.md "Output speed"), a counted failure's kind.
   const released = freed?.outcome ?? outcome;
   const charged = released.kind === "success" && !answered && freed === null;
+  const tokens = charged
+    ? throughputTokens({ protocol: record.protocol, billed: attempt.outputTokens ?? 0, textOnly: attempt.textOnly === true, multiCandidate: attempt.multiCandidate === true, timed: ttft !== null, reasoning: attempt.gateReasoning, start: attempt.timing.contentStart ?? undefined })
+    : null;
   const measure: OutcomeMeasure = [
-    Math.max(0, endedAt - attempt.startedAt),
-    attempt.ttftMs ?? null,
-    charged ? (attempt.outputTokens ?? 0) : 0,
+    elapsedMs,
+    ttft,
+    tokens ?? 0,
     released.kind === "supplier_failure" ? (failure ?? "protocol") : null,
     // In session (r17, docs/utility-routing.md "The long record"): its route was the session's provider on this isolate
     // when it opened (`inSession`); a rate limit outside a session counts against no availability.
     attempt.inSession ? 1 : 0,
   ];
   // Its record's route attempt carries the same measures (r15, docs/live-speed.md), in its upstream's form,
-  // plus the closed-list attempt code for failures/rate-limits (N3 soak enforcement).
-  const measures = attemptMeasures(released, measure, charged, streamed);
+  // plus the closed-list attempt code for failures/rate-limits (N3 soak enforcement); output tokens only where its
+  // throughput counts them.
+  const measures = attemptMeasures(released, measure, tokens !== null, streamed);
   const derivedCode = attemptRouteCode({
     routeAttemptCode: facts.routeAttemptCode,
     retryClass: attempt.retry?.cls,
@@ -271,7 +277,7 @@ export function endAttempt(
     measures,
     ...(derivedCode === undefined ? {} : { routeAttemptCode: derivedCode }),
   };
-  const est = estimationPoint(attempt, charged);
+  const est = estimationPoint(attempt, charged, tokens);
   const release: ReleaseFacts = {
     ...rest,
     stream: run.facts.stream === true,

@@ -176,6 +176,22 @@ export function keepAliveFrame(protocol: Protocol): string {
 const BLANK = /^\p{White_Space}*$/u;
 
 /**
+ * One frame's content by `carriesContent`'s rule, split in two: `visible`, text (refusals included) that is not all
+ * white space or a tool call; `reasoning`, reasoning that is not all white space.
+ */
+function frameContent(events: readonly CanonicalEvent[]): { readonly visible: boolean; readonly reasoning: boolean } {
+  let visible = false;
+  let reasoning = false;
+  for (const e of events) {
+    if (e.type === "text_delta") visible ||= !BLANK.test(e.text);
+    else if (e.type === "reasoning_delta") reasoning ||= !BLANK.test(e.text);
+    else if (e.type === "tool_call_delta") visible ||= (e.name !== null && e.name.length > 0) || e.arguments.length > 0;
+    else if (e.type === "tool_call_complete") visible = true;
+  }
+  return { visible, reasoning };
+}
+
+/**
  * `carries_content` (crates/gray-gateway/src/inference.rs): the events carry content a client sees as the
  * answer, from which the time to first token counts. Text or reasoning of whitespace alone is no content: a
  * relay's blank placeholder is held as preamble (@gray/errors `Preamble`), and the time to first token follows
@@ -183,11 +199,132 @@ const BLANK = /^\p{White_Space}*$/u;
  * any arguments (not trimmed), a complete call always.
  */
 export function carriesContent(events: readonly CanonicalEvent[]): boolean {
+  const { visible, reasoning } = frameContent(events);
+  return visible || reasoning;
+}
+
+/** Responses' reasoning text deltas: reasoning only when their text is not all white space (`reasoning_delta`). */
+const REASONING_TEXT_DELTAS: ReadonlySet<string> = new Set(["response.reasoning_text.delta", "response.reasoning_summary_text.delta"]);
+
+/**
+ * Whether the events show the model reasoned, whether or not they carry its text (docs/live-speed.md "Output
+ * speed"): a reasoning signature (Anthropic's, Gemini's `thoughtSignature`), reasoning text that is not all white
+ * space, an Anthropic `thinking` or `redacted_thinking` block opening, a Responses reasoning item added or done, or
+ * any other Responses `response.reasoning*` event. Responses' two reasoning text deltas count only by their text, so a
+ * blank one is no signal.
+ */
+export function reasoningSignal(events: readonly CanonicalEvent[]): boolean {
   return events.some((e) => {
-    if (e.type === "text_delta" || e.type === "reasoning_delta") return !BLANK.test(e.text);
-    if (e.type === "tool_call_delta") return (e.name !== null && e.name.length > 0) || e.arguments.length > 0;
-    return e.type === "tool_call_complete";
+    if (e.type === "reasoning_signature") return true;
+    if (e.type === "reasoning_delta") return !BLANK.test(e.text);
+    if (e.type !== "native") return false;
+    if (e.protocol === "open_ai_chat") {
+      const choices = get(e.payload, "choices");
+      if (!isArray(choices)) return false;
+      return choices.some((choice) => {
+        const delta = get(choice, "delta");
+        if (!isObject(delta)) return false;
+        for (const key of ["reasoning_content", "reasoning"]) {
+          const text = asStr(get(delta, key));
+          if (text !== undefined && !BLANK.test(text)) return true;
+        }
+        return false;
+      });
+    }
+    if (e.protocol === "gemini") {
+      const candidates = get(e.payload, "candidates");
+      if (!isArray(candidates)) return false;
+      return candidates.some((candidate) => {
+        const parts = get(get(candidate, "content"), "parts");
+        if (!isArray(parts)) return false;
+        return parts.some((part) => {
+          if (asStr(get(part, "thoughtSignature")) !== undefined) return true;
+          if (get(part, "thought") === true) {
+            const text = asStr(get(part, "text"));
+            if (text !== undefined && !BLANK.test(text)) return true;
+          }
+          return false;
+        });
+      });
+    }
+    const type = asStr(get(e.payload, "type"));
+    if (type === undefined) return false;
+    if (e.protocol === "anthropic_messages") {
+      if (type !== "content_block_start") return false;
+      const block = asStr(get(get(e.payload, "content_block"), "type"));
+      return block === "thinking" || block === "redacted_thinking";
+    }
+    if (e.protocol === "open_ai_responses") {
+      if (type === "response.output_item.added" || type === "response.output_item.done") return asStr(get(get(e.payload, "item"), "type")) === "reasoning";
+      return type.startsWith("response.reasoning") && !REASONING_TEXT_DELTAS.has(type);
+    }
+    return false;
   });
+}
+
+/**
+ * How an answer's content started, at its first content (`carriesContent`): visible content alone, reasoning alone, or
+ * both in that frame (`mixed`); and whether any frame up to it showed the model reasoned (`reasoningSignal`).
+ */
+export interface ContentStart {
+  readonly kind: "visible" | "reasoning" | "mixed";
+  readonly reasoningSignal: boolean;
+}
+
+/**
+ * A `ContentStart` that a `ContentStartObserver` made: the only thing an attempt's first-content stamp accepts
+ * (workers/gateway/src/timing.ts). Its identity is a #private member, so an object literal or a spread copy
+ * (`{ ...start, kind: "visible" }`) is not one, and the instance is frozen, so what was observed cannot be rewritten.
+ * Exported as a type only: nothing outside this module constructs one.
+ *
+ * The type alone does not tell an instance from a copy: `structuredClone(start)` and `Object.assign({}, start)` have
+ * this type, carry no identity and are not frozen. `isObservedContentStart` tells them apart at run time, and the
+ * stamp asks it before it writes anything.
+ */
+class ObservedContentStart implements ContentStart {
+  /** The identity. Take an observation from `ContentStartObserver.observe(events)`; never build one by hand. */
+  readonly #madeByContentStartObserver = true;
+  readonly kind: ContentStart["kind"];
+  readonly reasoningSignal: boolean;
+
+  constructor(kind: ContentStart["kind"], reasoningSignal: boolean) {
+    this.kind = kind;
+    this.reasoningSignal = reasoningSignal;
+    Object.freeze(this);
+  }
+
+  /** Whether `value` holds the identity: only an object this constructor made does (a copy, a subobject or a proxy of one does not). */
+  static made(value: unknown): value is ObservedContentStart {
+    return typeof value === "object" && value !== null && #madeByContentStartObserver in value;
+  }
+}
+export type { ObservedContentStart };
+
+/**
+ * Whether `value` is an observation a `ContentStartObserver` made, by its run-time identity: the very instance
+ * `observe` returned, which is frozen. False for anything else of the same shape or type: a `structuredClone`, an
+ * `Object.assign` or spread copy, an object literal behind a cast.
+ */
+export function isObservedContentStart(value: unknown): value is ObservedContentStart {
+  return ObservedContentStart.made(value);
+}
+
+/**
+ * Watches a stream's frames, in order, up to its first content: `observe` answers null until then, the content's start
+ * for that frame, and null for every frame after it.
+ */
+export class ContentStartObserver {
+  #done = false;
+  #signal = false;
+
+  observe(events: readonly CanonicalEvent[]): ObservedContentStart | null {
+    if (this.#done) return null;
+    this.#signal ||= reasoningSignal(events);
+    const { visible, reasoning } = frameContent(events);
+    if (!visible && !reasoning) return null;
+    this.#done = true;
+    return new ObservedContentStart(visible && reasoning ? "mixed" : reasoning ? "reasoning" : "visible", this.#signal);
+  }
 }
 
 /** `terminal_event`: a finish reason or the end of the stream. */

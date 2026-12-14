@@ -92,6 +92,16 @@ export function creditProviderAddress(salt: Uint8Array, workspace: string): stri
   return hex0x(keccak(ENCODER.encode(PROVIDER_ADDRESS_DOMAIN), salt, ENCODER.encode(workspace)).subarray(12));
 }
 
+/**
+ * Whether a `credit_providers` row's address is the one its salt (0x and 64 lower-case hex digits) and workspace derive:
+ * a row Gray made, the address GrayCredit `registerDerivedProvider` registers for that pair. False for a malformed salt.
+ */
+export function providerAddressMatches(salt: string, workspace: string, address: string): boolean {
+  if (!/^0x[0-9a-f]{64}$/.test(salt)) return false;
+  const bytes = Uint8Array.from(salt.slice(2).match(/../g)!, (pair) => parseInt(pair, 16));
+  return creditProviderAddress(bytes, workspace) === address.toLowerCase();
+}
+
 /** A fresh provider address: a random 32-byte salt (WebCrypto, as `random_salt` uses the OS) and the address it gives. */
 export function newProviderAddress(workspace: string): { readonly workspace: string; readonly address: string; readonly salt: string } {
   const salt = crypto.getRandomValues(new Uint8Array(32));

@@ -183,7 +183,8 @@ export function reportLaneOutcome(run: CountRunCore, lane: LaneDeps, finishedAt:
     status: serving.status,
     clientLeft: false,
     timedOut: false,
-    rateLimited: serving.status === 429,
+    // A token count's 429 never cools a relay account (send.ts `executeHttpAttempt`).
+    rateLimited: false,
     authFailed: serving.status === 401 || serving.status === 403,
     quotaExhausted: serving.status === 402,
     overloaded: serving.status === 503 || serving.status === 529,

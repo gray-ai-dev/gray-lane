@@ -135,6 +135,9 @@ type server struct {
 	bodyBudget bodyBudget
 	// largeBodies caps concurrent in-flight HTTP request bodies larger than largeBodyThresholdBytes (4 MiB).
 	largeBodies largeBodyGate
+	// largeFormBodies does the same for the /route/ kind's bodies (the lane's media forms), apart from largeBodies:
+	// held forms never refuse a large vendor or peer call (-route-large-body-max-concurrent).
+	largeFormBodies largeBodyGate
 	// Process observability state exported on GET /v1/egress/health (egress_health.go).
 	startedMS           int64
 	now                 func() time.Time
@@ -198,6 +201,11 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 		largeCap = defaultLargeBodyMaxConcurrent
 	}
 	srv.largeBodies.max.Store(int64(largeCap))
+	formCap := cfg.routeLargeBodyMaxConcurrent
+	if formCap <= 0 {
+		formCap = defaultRouteLargeBodyMaxConcurrent
+	}
+	srv.largeFormBodies.max.Store(int64(formCap))
 	if cfg.peer {
 		srv.peers = newPeerTable(srv)
 	}

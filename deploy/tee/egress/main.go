@@ -51,6 +51,7 @@ func run(cfg config, stdout, stderr io.Writer) error {
 	srv := newServer(cfg, roots, directDial(cfg), logger)
 	defer srv.closeIdleConnections()
 	defer srv.largeBodies.close()
+	defer srv.largeFormBodies.close()
 
 	// S14: the relay listener, the /v1/stack/ control API, and GET /v1/egress/health exist only with
 	// -relay-listen. The relay listener is bound before the unix socket, so the ready line below means both listen.

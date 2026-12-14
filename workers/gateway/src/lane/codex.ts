@@ -1,9 +1,9 @@
 import { asStr, get, isObject, type Json, parseStrict } from "@gray/json";
-import { type CanonicalEvent, ProtocolError, ProtocolStreamDecoder, SseFrames, type StreamBillingObserver, carriesContent, jsonHeapBytes, jsonValueBytes, keepAlive, replaceJsonValue, sseData } from "@gray/protocol";
+import { type CanonicalEvent, ContentStartObserver, type ObservedContentStart, ProtocolError, ProtocolStreamDecoder, SseFrames, type StreamBillingObserver, jsonHeapBytes, jsonValueBytes, keepAlive, replaceJsonValue, sseData } from "@gray/protocol";
 import { wholeAnswerWeight } from "../answer.ts";
 import type { ClientPresence } from "../client.ts";
 import type { StreamInspector } from "../gate.ts";
-import { MAX_CONSECUTIVE_KEEPALIVES, MAX_KEEPALIVE_BYTES, type PrimeGray, type PrimeLeft, type Retaining, type Uncommitted, type UncommittedClass, UpstreamReader, eventStream, frameLimitSource, partialHasAnswerProgress, streamWeight } from "../relay.ts";
+import { MAX_CONSECUTIVE_KEEPALIVES, MAX_KEEPALIVE_BYTES, type PrimeGray, type PrimeLeft, type Retaining, type Uncommitted, type UncommittedClass, type UncommittedCode, UpstreamReader, eventStream, frameLimitSource, partialHasAnswerProgress, streamWeight } from "../relay.ts";
 import type { AnswerShare, Retained } from "../retained.ts";
 
 /**
@@ -96,14 +96,17 @@ export interface CompletedInput {
    * is empty (P4-2). The caller reads it with the usage (`finish`), as a stream's is read.
    */
   readonly billing?: Pick<StreamBillingObserver, "observe">;
+  /** Called with every decoded frame's events (including mid-stream items before the terminal response object). */
+  readonly onEvents?: (events: readonly CanonicalEvent[]) => void;
   /**
    * The answer's first content was read (`atMs`), once: by the relay's own rule (@gray/protocol `carriesContent`: text,
    * refusal or reasoning that is not all white space, a function call's name or argument characters, a completed tool
    * call), in a frame or in the tail decoded at the end of the stream, before the answer is held or delivered. Never
    * inferred from the terminal event's object. `atMs` is when it was read, the upstream's end for content decoded at
-   * the end of the stream (relay.ts `onContentObserved`): never past that end.
+   * the end of the stream (relay.ts `onContentObserved`): never past that end. `start`: how that content started, from
+   * every frame up to it (@gray/protocol `ContentStartObserver`).
    */
-  readonly onContentObserved?: (atMs: number) => void;
+  readonly onContentObserved?: (atMs: number, start: ObservedContentStart) => void;
   /**
    * The upstream's stream ended (`atMs`: when the reader first read the end, before the tail is decoded), once, whether
    * the read then completes or fails on its tail; never for a read cut, silent or past its deadline before it (relay.ts
@@ -195,7 +198,7 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
     input.retained?.set("stream_state", 0);
     input.isolate?.hold(0, heldLimit);
   };
-  const failed = (cls: UncommittedClass, code: string, why: string, stillWorking: boolean): Uncommitted => {
+  const failed = (cls: UncommittedClass, code: UncommittedCode, why: string, stillWorking: boolean): Uncommitted => {
     if (stillWorking) upstream?.cancel();
     forget();
     return { kind: "uncommitted", class: cls, event: null, code, why, received, upstreamMayStillWork: stillWorking };
@@ -217,7 +220,7 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
   let doneWeight = 0;
   let nextIndex = 0;
   const inspector = input.inspector;
-  let contentObserved = false;
+  const contentStart = new ContentStartObserver();
   let consecutiveKeepalives = 0;
   let totalKeepaliveBytes = 0;
   let progressAt = clock();
@@ -254,10 +257,8 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
     }
     consecutiveKeepalives = 0;
     // Observed as it is read, before anything holds or delivers the answer (relay.ts `observeContent`).
-    if (!contentObserved && carriesContent(events)) {
-      contentObserved = true;
-      input.onContentObserved?.(upstream.endedAt ?? clock());
-    }
+    const start = contentStart.observe(events);
+    if (start !== null) input.onContentObserved?.(upstream.endedAt ?? clock(), start);
     // Heard for the answer checks alone; its verdict is not this read's, and nor is a failure of its own: it is heard no
     // more, what it keeps is still weighed, and the caller is told (`inspectorFailed`).
     if (!fed.failed) {
@@ -270,6 +271,7 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
     answer += frame.length;
     if (answer > limit) return overLimit("upstream_stream_limit", limit, `the answer passed its limit of ${limit} bytes`);
     input.billing?.observe(events);
+    input.onEvents?.(events);
     for (const event of events) {
       if (event.type !== "native") continue;
       const type = asStr(get(event.payload, "type")) ?? "";

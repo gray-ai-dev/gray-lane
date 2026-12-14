@@ -5,7 +5,8 @@
  * operation, so that every decision comes out the same (docs "Numeric conventions").
  */
 import { compareUtf8, formatF64, serdeNumber } from "@gray/json";
-import { decodeTokensPerSecond, recordedEstimate, type RecordedEstimate } from "@gray/perf-metrics";
+import { recordedEstimate, type RecordedEstimate } from "@gray/perf-metrics/estimates";
+import type { DecodeTokensPerSecond } from "@gray/perf-metrics/facts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { tauOf } from "./policy.ts";
 import { CONSTRAINTS, TTFT_PERCENTILES } from "./utility-types.ts";
@@ -13,12 +14,12 @@ import type {
   Constraint,
   EffectiveMetrics,
   MetricSource,
-  RecordSummary,
   ReferencePrice,
   RelaxedFloorRule,
   RoutePrice,
   RoutingParams,
   RoutingPolicy,
+  ScoringSummary,
   StartRules,
   TtftPercentile,
   UtilityInput,
@@ -67,20 +68,23 @@ interface StartValues {
 const NO_START: StartValues = { ttft: null, ttftP99: null, tps: null };
 
 /** A record's own TTFT p50 and p90, when it has `threshold` samples. */
-function ownTtft(summary: RecordSummary, rules: StartRules): readonly [number, number] | null {
+function ownTtft(summary: ScoringSummary, rules: StartRules): readonly [number, number] | null {
   if (summary.ttftCount < rules.threshold) return null;
   return summary.ttftP50 === null || summary.ttftP90 === null ? null : [summary.ttftP50, summary.ttftP90];
 }
 
 /** A record's own TTFT p99, when it has `thresholdP99` samples. */
-function ownTtftP99(summary: RecordSummary, rules: StartRules): number | null {
+function ownTtftP99(summary: ScoringSummary, rules: StartRules): number | null {
   if (summary.ttftCount < rules.thresholdP99) return null;
   return summary.ttftP99;
 }
 
-/** A record's own throughput (tok/s), when it has `threshold` samples and decode time (`decodeTokensPerSecond`: null without). */
-function ownTps(summary: RecordSummary, rules: StartRules): number | null {
-  return summary.tpsCount >= rules.threshold ? decodeTokensPerSecond(summary.tokens, summary.decodeMs) : null;
+/**
+ * A record's own measured decode speed (tok/s), when it has `threshold` samples: the speed its summary was read with
+ * (`ScoringSummary.measuredTps`, null without decode time), never worked out here.
+ */
+function ownTps(summary: ScoringSummary, rules: StartRules): DecodeTokensPerSecond | null {
+  return summary.tpsCount >= rules.threshold ? summary.measuredTps : null;
 }
 
 /**
@@ -88,7 +92,7 @@ function ownTps(summary: RecordSummary, rules: StartRules): number | null {
  * withholds it (too few points, the phases not separable, a tail without support) or has none. The head is a pair:
  * the p50 and the p90 together or neither.
  */
-function estimated(summary: RecordSummary | null): { readonly head: readonly [number, number] | null; readonly p99: number | null; readonly tps: number | null } {
+function estimated(summary: ScoringSummary | null): { readonly head: readonly [number, number] | null; readonly p99: number | null; readonly tps: number | null } {
   const est = summary?.est;
   if (est === undefined) return { head: null, p99: null, tps: null };
   return { head: est.ttftP50Ms === null || est.ttftP90Ms === null ? null : [est.ttftP50Ms, est.ttftP90Ms], p99: est.ttftP99Ms, tps: est.tps };
@@ -158,7 +162,7 @@ function startValues(protocol: string, population: readonly UtilityRoute[], rule
 }
 
 /** `(S + prior records − prior failures) / (S + F + prior records)`, S and F from `summary` (none: 0). */
-function availability(summary: RecordSummary | null, rules: StartRules): number {
+function availability(summary: ScoringSummary | null, rules: StartRules): number {
   const s = summary === null ? 0 : summary.s;
   const f = summary === null ? 0 : summary.f;
   const prior = rules.priorRecords;
@@ -213,20 +217,15 @@ function metricsOf(route: UtilityRoute, start: StartValues, rules: StartRules, f
     ttftP99 = "start";
   }
   if (ttftP99 === "start" || ttftP99 === "fixed") p99 = Math.max(p99, p90);
-  let tps = fixed.tps;
-  let tpsSource: MetricSource = "fixed";
-  const ownThroughput = summary === null ? null : ownTps(summary, rules);
-  if (ownThroughput !== null) {
-    tps = ownThroughput;
-    tpsSource = "own";
-  } else if (est.tps !== null) {
-    tps = est.tps;
-    tpsSource = "estimated";
-  } else if (start.tps !== null) {
-    tps = start.tps * rules.discount;
-    tpsSource = "start";
-  }
-  return { ttftMs: { p50, p90, p99 }, tps, availability: availability(summary, rules), source: { ttft, ttftP99, tps: tpsSource } };
+  const ttftMs = { p50, p90, p99 };
+  const avail = availability(summary, rules);
+  // The rate and its source as one pair (`RouteSpeed`), each branch whole: only the route's own measured decode speed
+  // is labelled own, and an estimated, start or fixed rate stays a plain number.
+  const own = summary === null ? null : ownTps(summary, rules);
+  if (own !== null) return { ttftMs, tps: own, availability: avail, source: { ttft, ttftP99, tps: "own" } };
+  if (est.tps !== null) return { ttftMs, tps: est.tps, availability: avail, source: { ttft, ttftP99, tps: "estimated" } };
+  if (start.tps !== null) return { ttftMs, tps: start.tps * rules.discount, availability: avail, source: { ttft, ttftP99, tps: "start" } };
+  return { ttftMs, tps: fixed.tps, availability: avail, source: { ttft, ttftP99, tps: "fixed" } };
 }
 
 /** `route`'s metrics among `population` (the same model's routes in the snapshot), docs "Effective metrics". */

@@ -303,7 +303,7 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
     freeDisconnectClass: run.settlement.freeDisconnectClass,
     usage: run.settlement.usage,
     leftBeforeFinal: run.answer.leftBeforeFinal,
-    ttftMs: run.answer.ttftMs,
+    ttftMs: run.answer.timing.ttftMs,
     bodyTier: run.facts.bodyTier,
     requestBytes: run.facts.requestBytes,
     requestComplete: run.facts.requestComplete,
@@ -474,8 +474,12 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
     // exist from here on and never before, so the flush belongs after the record (F2 bridge-1).
     // `deps.sinks` is the request's `RemoteSinks`; `io.sinks` (Outbound) has no `flush`.
     // `deps.sinks` is a `Sinks`; only the lane's `RemoteSinks` has `flush`, which `flushSinks` reads.
-    if (run.lane !== null) await flushSinks(run.deps.sinks as unknown as { flush?: () => Promise<unknown> });
-  })().catch(() => {});
+    if (run.lane !== null) await flushSinks(run.deps.sinks as unknown as { flush?: () => Promise<unknown> }, run.requestId);
+  })().catch((error: unknown) => {
+    // The record's own sends never throw; anything else that fails here would lose the request's record without a
+    // trace. Only the error's name is logged: its message can carry a URL or request content.
+    emitStructuredLog({ level: "error", event: "record_pipeline_failed", request_id: run.requestId, code: error instanceof Error ? error.name : "unknown" }, { stream: "error" });
+  });
   run.ctx.waitUntil(run.log.emitted);
 }
 

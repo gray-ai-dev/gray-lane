@@ -37,6 +37,11 @@ function isUnrecognizedReleaseDetailKeysError(error: unknown): error is BridgeCa
   );
 }
 
+/** A 400 `bad_request` from the bridge (its code header says so, or a bridge before the header sends none): the document was refused before any shard was asked. */
+function isPlainBadRequest(error: unknown): error is BridgeCallError {
+  return error instanceof BridgeCallError && error.status === 400 && (error.bridgeCode === "bad_request" || error.bridgeCode === null);
+}
+
 /**
  * Whether the bridge reads an admit's private pool (`private_pool_id`), as this process last heard it: on while the last
  * bridge answer said so (lane-wire `LANE_BRIDGE_READS_ADMIT_POOL_HEADER`, which such a bridge sets on every answer), off
@@ -171,7 +176,19 @@ export class AccountShardRpc extends BridgeClient implements ShardRpc {
 
   async settle(input: SettleInput): Promise<SettleResult> {
     const target = accountTarget(this.#address);
-    return settleResultOf(await this.call("account.settle", bridgeCall("account.settle", target), settleInputDtoOf(input)));
+    const dto = settleInputDtoOf(input);
+    try {
+      return settleResultOf(await this.call("account.settle", bridgeCall("account.settle", target), dto));
+    } catch (error) {
+      if (!(dto.meta?.hold_mode === "expected" && isPlainBadRequest(error))) throw error;
+      // Rollback safety (debt mode's lane path, 2026-12-14): a lane-bridge of a release before it reads only `worst_case`
+      // there and refuses the settle with 400 before any shard is asked. The settlement itself does not depend on the
+      // member (the hold's token says what was held), so it is sent once more without it, and the ledger row has no hold
+      // mode rather than a wrong one. Another 400 throws as before.
+      emitStructuredLog({ level: "warn", event: "lane_account_settle_hold_mode_downgraded" }, { stream: "warn" });
+      const { hold_mode: _mode, ...meta } = dto.meta!;
+      return settleResultOf(await this.call("account.settle", bridgeCall("account.settle", target), { ...dto, meta }));
+    }
   }
 
   async release(input: ReleaseInput): Promise<ReleaseResult> {

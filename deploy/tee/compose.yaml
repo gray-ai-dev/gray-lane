@@ -57,6 +57,11 @@
 #   no credential and no customer plaintext (every stream it carries is TLS that ends elsewhere, O4), and reaches
 #   nothing but its own socket on `peerlink-socket`, a tmpfs volume mounted by the lane (the workerd `external`
 #   service `PEERLINK`, PEERLINK_SOCKET), egress (`-peer-link`) and peerlink alone.
+# - Ruling 2026-12-14: every service logs to Docker's `local` driver, capped at three 20 MiB files (Docker reads
+#   "20m" as 20 MiB), 180 MiB worst case: 3 containers x 3 files x 20 MiB. The docker root is on the persistent disk
+#   (pre-launch.sh leaves /var/lib/docker there), and Docker's default json-file driver never rotates, so an uncapped
+#   log would grow until the disk is full. The gate fixes this value on all three services (app-compose.mjs
+#   ENTRY_LOGGING).
 # - Nothing here is a request secret. The per-boot receipt key is generated in memory; the TLS key
 #   is generated per boot and lives only on the /run/lane tmpfs (D133); the bridge seed and the EAB
 #   come from the encrypted env, never from this file.
@@ -112,6 +117,12 @@ services:
       BODY_PARSE_MAX_BYTES: "16777216"
       BODY_RAW_MAX_BYTES: "33554432"
       LANE_POLICY_STEP_MS: "1500"
+      # @gray/config UPSTREAM_ATTEMPT_SECONDS: a streamed attempt that has sent no bytes after its headers within 60 s
+      # gives way to an operator not yet tried; with no such operator, and for a non-streamed request, the full
+      # UPSTREAM_HEADER_MS wait stays. Production, 7 days to 2026-12-14, successful streams (n = 17,453): time to first
+      # byte p99 30.6 s, max 43.7 s, so 60 s cuts none of them. Non-streamed successes (n = 3,617) reached 478 s, which
+      # is why the bound is streaming only.
+      UPSTREAM_ATTEMPT_SECONDS: "60"
       # D128: the policy step waits ceil(fuel / LANE_POLICY_FUEL_PER_MS) + LANE_POLICY_OVERHEAD_MS for
       # a request, where fuel is the sandbox's budget for that input's size, at most LANE_POLICY_STEP_MS
       # (@gray/config). D128' measurement, 2026-10-22 (relay-policy bench/policy-step.ts on the build
@@ -161,6 +172,11 @@ services:
       - no-new-privileges:true
     ulimits:
       core: 0
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "3"
 
   egress:
     image: gray-lane@sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -185,9 +201,11 @@ services:
     # head) and 128 MiB beside them for JSON bodies, peer hops and the tables' pushes. `-memory-limit 536870912` (512 MiB)
     # is the Go runtime's soft limit: the budget and 128 MiB for the runtime and the answers' copy buffers. Ten 24 MiB
     # forms held took egress to 515 to 545 MiB with no limit (that design's §6.1). The gate holds both to these sums.
-    # 32 MiB JSON bodies fit inside the same budget: on every path egress holds at most -large-body-max-concurrent
-    # (default 4) request bodies above 4 MiB at once (128 MiB of 32 MiB bodies) and answers 503 egress_limit with
-    # Retry-After past that.
+    # 32 MiB JSON bodies fit inside the same budget: on the vendor and peer paths egress holds at most
+    # -large-body-max-concurrent (default 4) request bodies above 4 MiB at once (128 MiB of 32 MiB bodies, the 128 MiB
+    # beside the forms); /route/ bodies above 4 MiB take a gate of their own, -route-large-body-max-concurrent (default
+    # 10), and stay inside the 256 MiB of forms the lane holds (LANE_FORM_HELD_MAX_BYTES). Past either gate egress
+    # answers 503 egress_limit with Retry-After.
     entrypoint: ["/usr/local/bin/gray-egress"]
     command: ["-socket", "/run/gray/egress.sock", "-routes", "-route-deny-suffix", "usefallback.com,gray.ai", "-route-max-body-bytes", "67108864", "-max-body-bytes", "33554432", "-max-inflight-body-bytes", "402653184", "-memory-limit", "536870912"]
     volumes:
@@ -204,6 +222,11 @@ services:
       - no-new-privileges:true
     ulimits:
       core: 0
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "3"
 
   peerlink:
     image: gray-lane@sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -225,6 +248,11 @@ services:
       - no-new-privileges:true
     ulimits:
       core: 0
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "3"
 
 volumes:
   # D133: persistent (a Docker named volume): the ACME accounts survive restarts, so a CA that

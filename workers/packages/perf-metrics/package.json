@@ -4,7 +4,17 @@
   "version": "0.0.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./buffered": "./src/buffered.ts",
+    "./decode-totals": "./src/decode-totals.ts",
+    "./display": "./src/display.ts",
+    "./estimates": "./src/estimates.ts",
+    "./facts": "./src/facts.ts",
+    "./mint": "./src/mint.ts",
+    "./period": "./src/period.ts",
+    "./text": "./src/text.ts",
+    "./text-data": "./src/text-data.ts",
+    "./types": "./src/types.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

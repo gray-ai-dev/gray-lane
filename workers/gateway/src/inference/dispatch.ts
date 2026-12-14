@@ -33,6 +33,7 @@ import { releasingHold } from "./hold.ts";
 import { laneReceiptHeader } from "./lane-receipt.ts";
 import { droppedHeader, record, unserved } from "./record.ts";
 import { requestDeadline } from "./request-body.ts";
+import { outputsNonText } from "./settle-pure.ts";
 
 const encoder = new TextEncoder();
 
@@ -281,6 +282,7 @@ export function answeringOf(run: DispatchRun, o: Dispatch, prepared: Prepared): 
     // continuations (`previous_response_id`, `conversation`, `prompt`, `item_reference`) carry no prior
     // server-side context in `o.canonical`, so hidden prior input contributes 0 tokens.
     countedInputTokens: o.canonical.stream && o.parsed.whole ? countCanonicalRequestInputTokens(o.canonical) : null,
+    nonTextOutput: outputsNonText(o.snapshot, o.canonical.model),
   };
 }
 
@@ -359,7 +361,7 @@ export async function nextAttempt(run: DispatchRun, d: Dispatcher, o: Dispatch, 
   // server finds it building the first attempt and rejects it locally (`reject_local`, 400), no
   // upstream asked and no route blamed.
   const local = attemptOverlay(prepared.protocol, o.canonical.stream, prepared.value, prepared.overlay, "");
-  if (typeof local === "string") return { kind: "stopped", stop: null, error: new ApiError(400, local) };
+  if (typeof local === "string") return { kind: "stopped", stop: null, error: new ApiError(400, local satisfies "invalid_stream_options") };
   // The tiers, the routes passed over and the repeats that could not go are the dispatcher's
   // (`Dispatcher.nextAttempt`, inference.rs `next_attempt`); this run answers it and carries out what it decided.
   const env = dispatchEnv(run, d, o, prepared, head, answerDeadline, deadline);

@@ -577,6 +577,18 @@ export function reasoningTokens(protocol: Protocol, usage: Json): bigint | undef
 }
 
 /**
+ * The reasoning tokens an answer's usage reports, for its throughput alone (docs/live-speed.md "Output speed"): as
+ * `reasoningTokens` for every API but Anthropic Messages, which reports them apart only in
+ * `output_tokens_details.thinking_tokens` (some relays and newer models). Undefined when the usage does not say or what
+ * it says is not a non-negative integer. `reasoningTokens` itself is the request's record and stays as it is.
+ */
+export function gateReasoningTokens(protocol: Protocol, usage: Json | null): bigint | undefined {
+  if (usage === null) return undefined;
+  if (protocol === "anthropic_messages") return asU64(get(get(usage, "output_tokens_details"), "thinking_tokens"));
+  return reasoningTokens(protocol, usage);
+}
+
+/**
  * `usage_rules::gemini_output_image_tokens`: the image output tokens a Gemini usage object (`usageMetadata`)
  * counts apart from text, the `tokenCount` of its `candidatesTokensDetails` entries whose `modality` is
  * `IMAGE` (saturating, as Rust's fold). Undefined when it lists no such entry with tokens, as an upstream

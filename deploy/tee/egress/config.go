@@ -62,6 +62,13 @@ const (
 	minLargeBodyMaxConcurrent     = 1
 	maxLargeBodyMaxConcurrent     = 64
 
+	// -route-large-body-max-concurrent bounds the /route/ request bodies (the lane's media forms) larger than
+	// largeBodyThresholdBytes held at once, in a gate of their own: forms never take a slot of the vendor and peer
+	// JSON bodies above, so four uploads cannot refuse a large model call (and the reverse). 10 is the entry's
+	// documented form load (deploy/tee/compose.yaml: ten 24 MiB forms held); the bytes of every path stay under
+	// -max-inflight-body-bytes, and the lane holds at most LANE_FORM_HELD_MAX_BYTES of forms at once.
+	defaultRouteLargeBodyMaxConcurrent = 10
+
 	defaultPhaseTimeout = 10 * time.Minute // UPSTREAM_HEADER_MS default
 	minPhaseTimeout     = 10 * time.Minute // never shorter than the gateway's header wait
 	maxPhaseTimeout     = time.Hour        // UPSTREAM_HEADER_MS / STREAM_TOTAL_SECONDS max
@@ -296,6 +303,9 @@ type config struct {
 	maxInflightBodyBytes int64
 	// largeBodyMaxConcurrent caps concurrently in-flight request bodies larger than 4 MiB (-large-body-max-concurrent).
 	largeBodyMaxConcurrent int
+	// routeLargeBodyMaxConcurrent caps concurrently in-flight /route/ request bodies larger than 4 MiB
+	// (-route-large-body-max-concurrent), apart from largeBodyMaxConcurrent.
+	routeLargeBodyMaxConcurrent int
 	// signInKeyDir and signInBundle (signin_ca.go, docs/design/relay-sign-in-in-vm.md D1): the egress-only memory volume
 	// the sign-in CA's key and certificate live on, and the file on the relay's read-only memory volume egress writes
 	// the trust bundle to (the system roots and the sign-in CA). Both or neither, both absolute, with -relay-listen.
@@ -328,6 +338,7 @@ func defaultConfig() config {
 		socketPath:                         defaultSocketPath,
 		maxBodyBytes:                       defaultMaxBodyBytes,
 		largeBodyMaxConcurrent:             defaultLargeBodyMaxConcurrent,
+		routeLargeBodyMaxConcurrent:        defaultRouteLargeBodyMaxConcurrent,
 		dialTimeout:                        defaultPhaseTimeout,
 		tlsHandshakeTimeout:                defaultPhaseTimeout,
 		responseHeaderTimeout:              defaultPhaseTimeout,
@@ -435,7 +446,8 @@ func parseConfig(args []string, out io.Writer) (config, error) {
 	fs.Var((*suffixList)(&cfg.routeDenySuffixes), "route-deny-suffix", "a zone no route table row's host may be or be under; repeatable or comma-separated (needs -routes)")
 	fs.Int64Var(&cfg.routeMaxBodyBytes, "route-max-body-bytes", cfg.routeMaxBodyBytes, "largest /route/ request body accepted, in bytes (0: -max-body-bytes; needs -routes)")
 	fs.Int64Var(&cfg.maxInflightBodyBytes, "max-inflight-body-bytes", cfg.maxInflightBodyBytes, "most request body bytes held across all in-flight requests at once (0: 128 MiB, bounded by -memory-limit)")
-	fs.IntVar(&cfg.largeBodyMaxConcurrent, "large-body-max-concurrent", cfg.largeBodyMaxConcurrent, "most in-flight request bodies larger than 4 MiB held concurrently")
+	fs.IntVar(&cfg.largeBodyMaxConcurrent, "large-body-max-concurrent", cfg.largeBodyMaxConcurrent, "most in-flight vendor and peer request bodies larger than 4 MiB held concurrently")
+	fs.IntVar(&cfg.routeLargeBodyMaxConcurrent, "route-large-body-max-concurrent", cfg.routeLargeBodyMaxConcurrent, "most in-flight /route/ request bodies larger than 4 MiB held concurrently, apart from -large-body-max-concurrent")
 	addExtraRootCAFlag(fs, &cfg)
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
@@ -476,6 +488,9 @@ func (c config) validate() error {
 	}
 	if c.maxBodyBytes < minMaxBodyBytes || c.maxBodyBytes > maxMaxBodyBytes {
 		return fmt.Errorf("max-body-bytes must be between %d and %d", minMaxBodyBytes, maxMaxBodyBytes)
+	}
+	if c.routeLargeBodyMaxConcurrent < minLargeBodyMaxConcurrent || c.routeLargeBodyMaxConcurrent > maxLargeBodyMaxConcurrent {
+		return fmt.Errorf("route-large-body-max-concurrent must be between %d and %d", minLargeBodyMaxConcurrent, maxLargeBodyMaxConcurrent)
 	}
 	if c.largeBodyMaxConcurrent < minLargeBodyMaxConcurrent || c.largeBodyMaxConcurrent > maxLargeBodyMaxConcurrent {
 		return fmt.Errorf("large-body-max-concurrent must be between %d and %d", minLargeBodyMaxConcurrent, maxLargeBodyMaxConcurrent)

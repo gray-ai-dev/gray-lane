@@ -3,6 +3,7 @@
  * with, and `ApiRunCore`, the run's dependencies and state. A module under src/apis/ takes the run as its first argument
  * and never imports apis.ts at run time (test/run-imports.test.ts). The fields are documented on the class.
  */
+import type { AttemptTiming } from "../timing.ts";
 import type { FreeDisconnectClass, HoldToken } from "@gray/account";
 import type { AccountBlockGates, BlockLease, FiledRest, Pattern, PermitToken } from "@gray/endpoint";
 import type { ApiError, Origins, AccountBlock, Class, Next, Stop } from "@gray/errors";
@@ -97,6 +98,13 @@ export interface Attempt {
   readonly estimate?: RecordedEstimate;
   /** When its dispatch went out (`send`), for its dispatch's point. */
   dispatchedAtMs?: number;
+  /**
+   * Its own timing (timing.ts `AttemptTiming`). Its read end is told when reading its answer ended (`answer`), whatever
+   * the read's outcome, before the request settles: its duration and its ranking sample's latency end there, as a text
+   * inference attempt's do (docs/live-speed.md). Without one (a send that failed, a read that threw, a video job's
+   * creation) the attempt ends when it does (`end`).
+   */
+  readonly timing: AttemptTiming;
   /**
    * When its provider fetch was made (`send`, the outbound queue's `started`), after Gray's own waits: a video job's
    * created time (`createEntryVideo`), from which its wait for the video is measured (r25, docs/live-speed.md).

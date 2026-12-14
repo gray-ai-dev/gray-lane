@@ -32,7 +32,7 @@ export type { ToolCallIdDeletion, DeletionRequest, DeletionStatus } from "./dele
 
 export { REGION_CODES, SHARDS, type ShardPlace, entryOf, everyShard, hintOfCode, homeOf, homeOfText, shardName, shardOf } from "./shards.ts";
 export { type CallTimers, type DeletionLocator, type DeletionResult, type LookupResult, type RowsToWrite, type ToolCallIdDeletions, type ToolCallIdLocator, type ToolCallIdRpc, type WriteResult, deleteToolCallIds, entryTimeout, lookupRows, writeRows } from "./client.ts";
-export { CODES, IdMapper, type MapperContext, type MintedEntry, type PendingWrite, ToolIdFailure, answerLimit, monthOf, visibleAnchor } from "./mapper.ts";
+export { CODES, IdMapper, type MapperContext, type MintedEntry, type PendingWrite, ToolIdFailure, type ToolIdFailureCode, answerLimit, monthOf, visibleAnchor } from "./mapper.ts";
 export { type AttemptIds, type ByteEdit, Resolution, type ResolutionCounts, type ResolvedHandle, type RowAlert, attemptIdsEmpty, emptyAttemptIds, openRow, unvouched } from "./resolution.ts";
 export { type AnswerSite, AnswerSites } from "./answer-sites.ts";
 export { HandleWatch, mayHoldHandles } from "./precheck.ts";

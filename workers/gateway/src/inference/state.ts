@@ -3,6 +3,7 @@
  * how it is routed and admitted, its settlement, its answer, its record, and the confidential lane's receipt, relays,
  * zero-retention continuations and stack relays. Each struct starts as its `new...` function makes it, once per run.
  */
+import type { RequestTiming } from "../timing.ts";
 import type { FreeDisconnectClass, HoldToken } from "@gray/account";
 import type { FiledRest, Pattern } from "@gray/endpoint";
 import type { ApiError, Origins, AccountBlock, Stop } from "@gray/errors";
@@ -567,7 +568,8 @@ export interface SettlementState {
 
 /** The answer as it goes to the client: its timing, its bytes, its headers and the trust gate's verdicts. */
 export interface StreamState {
-  ttftMs: number | null;
+  /** The request's own timing: its time to first token is read from it (timing.ts `RequestTiming`). */
+  readonly timing: RequestTiming;
   ttfbMs: number | null;
   leftBeforeFinal: boolean;
 /** The client left and an attempt in flight did not answer while the Worker could still read it (`client_left_unread`). */
@@ -1016,9 +1018,9 @@ export function newSettlementState(): SettlementState {
   };
 }
 
-export function newStreamState(): StreamState {
+export function newStreamState(timing: RequestTiming): StreamState {
   return {
-    ttftMs: null,
+    timing,
     ttfbMs: null,
     leftBeforeFinal: false,
     leftUnread: false,

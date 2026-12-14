@@ -3,6 +3,7 @@
  * route switching by the generation APIs' rules, until an answer commits or the dispatch stops.
  */
 import { consumePermit, type AdmittedRoute } from "../route-admission.ts";
+import { AttemptTiming } from "../timing.ts";
 import type { BlockLease, PermitToken } from "@gray/endpoint";
 import { attemptsAllowed, ERROR_BODY_WAIT_MS, bareOutcome, classify, clientRetrying, headerReader, upstreamUnavailable, type Next } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
@@ -156,7 +157,8 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
     const evidence = new AttemptEvidence({ endpointId: r.endpointId, credentialGeneration: r.credentialGeneration, configFingerprint: r.configFingerprint, model: r.model, protocol: r.protocol }, false, null);
     // Its route's estimate as the ranking that last ranked it read it (inference.ts `acquire`, r29).
     const estimate = estimateOf(run.estimates, route.record, run.stream, run.rankRegionOf);
-    const attempt: Attempt = { candidate: byRecord.get(route.record)!, route, index, permit, startedAt: clock(), controller: new AbortController(), status: null, ended: false, next, committed: false, retest, evidence, ranked, entry, ...(estimate === undefined ? {} : { estimate }) };
+    const startedAt = clock();
+    const attempt: Attempt = { candidate: byRecord.get(route.record)!, route, index, permit, startedAt, timing: new AttemptTiming(startedAt), controller: new AbortController(), status: null, ended: false, next, committed: false, retest, evidence, ranked, entry, ...(estimate === undefined ? {} : { estimate }) };
     run.current = attempt;
     // The receipt id and forwarded draft this attempt may replace, kept so a failure of egress before it connected the
     // provider puts them back as they were (inference.ts, D72).

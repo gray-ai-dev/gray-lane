@@ -17,7 +17,7 @@ import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, state
 import type { LaneDeps } from "../lane/types.ts";
 import { mediaRouteOf, mediaSettings } from "../media.ts";
 import { pricedQuoteOf } from "../money.ts";
-import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
+import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
 import { listFilter, preferenceLevels, statedOf } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
 import { rankKeyOf, regionMatches, releaseOutdated, withinMaxPrice, comparedRates } from "../routes.ts";
@@ -163,7 +163,7 @@ export function layer(run: ApiRunCore, snapshot: GatewaySnapshot, key: KeyRecord
   // At the entry a `verifiable` request is answered once its routes are read (`route`): no lane relay serves a model
   // API, so none is left.
   const upFront = verifiableUpFront(true, snapshot, registeredOf(snapshot), layered.preference, models, run.protocol, false, run.deps.clock());
-  if (upFront !== null) return refuse(run, new ApiError(400, upFront), "preference");
+  if (upFront !== null) return refuse(run, new ApiError(400, upFront satisfies Unadmitted), "preference");
   return null;
 }
 

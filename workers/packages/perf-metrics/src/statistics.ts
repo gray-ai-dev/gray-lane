@@ -140,6 +140,25 @@ export function decayFactor(weight: number, at: number | null, nowMs: number, ha
   return g;
 }
 
+/**
+ * The factor of a merge for a group that also decays below its floor (the throughput group once it has counted `floor`
+ * samples): as `decayFactor` while the decayed weight stays at or above the floor (the same code path, the same factor),
+ * else the larger of that decay and the floor's own weight decayed by `floorHalfLifeMs`. So the weight after a gap `e` is
+ * `max(W × 2^(−e/halfLife), min(W, floor) × 2^(−e/floorHalfLife))`: at or below the floor it decays by `floorHalfLifeMs`
+ * alone, never held there; never below `least` (or the weight, if less), so a group idle for days keeps a few samples of
+ * its old speed against the next one. 1 with no time since the last merge or no weight.
+ */
+export function decayFactorBelowFloor(weight: number, at: number | null, nowMs: number, halfLifeMs: number, floor: number, floorHalfLifeMs: number, least = 0): number {
+  const elapsed = at === null ? 0 : Math.max(0, nowMs - at);
+  if (elapsed === 0 || weight <= 0) return 1;
+  const g = 2 ** (-elapsed / halfLifeMs);
+  if (weight > floor && weight * g >= floor) return g;
+  const held = 2 ** (-elapsed / floorHalfLifeMs);
+  const factor = weight <= floor ? held : Math.max(g, (floor * held) / weight);
+  const kept = Math.min(weight, least);
+  return weight * factor < kept ? kept / weight : factor;
+}
+
 /** A component after a merge: `old × g + added`, the multiplication first. */
 export function scaled(old: number, g: number, added: number): number {
   return old * g + added;
@@ -148,11 +167,6 @@ export function scaled(old: number, g: number, added: number): number {
 /** A group's clock after a merge at `atMs`: `max(at, atMs)`, `atMs` for a group never merged. */
 export function later(at: number | null, atMs: number): number {
   return at === null ? atMs : Math.max(at, atMs);
-}
-
-/** Tokens a second over decode time: `tokens × 1000 / decodeMs` (multiplied first), null without decode time. */
-export function decodeTokensPerSecond(tokens: number, decodeMs: number): number | null {
-  return decodeMs > 0 ? (tokens * 1000) / decodeMs : null;
 }
 
 /** The share of successes among counted outcomes, `s / (s + f)`, null with none counted. */

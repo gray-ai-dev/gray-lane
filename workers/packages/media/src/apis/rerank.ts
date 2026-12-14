@@ -21,7 +21,7 @@
  */
 import { type Json, type JsonObject, get, isObject } from "@gray/json";
 import { ZERO_COUNTERS } from "@gray/protocol";
-import { type Billed, apiError, checkMetered, invalid, jsonModel, metered, missing } from "./common.ts";
+import { type Billed, type ReadRefusal, apiError, checkMetered, invalid, isReadRefusal, jsonModel, metered, missing, refusal } from "./common.ts";
 import { inputUsage } from "./embeddings.ts";
 import type { ApiRequest, Bound, Received } from "./types.ts";
 
@@ -68,7 +68,7 @@ export function rerankOf(body: Json): RerankRequest {
   if (typeof query !== "string" || query.length === 0) throw INVALID;
   const documents = get(body, "documents");
   if (!Array.isArray(documents) || documents.length === 0) throw INVALID;
-  if (documents.length > MAX_DOCUMENTS) throw "too_many_documents";
+  if (documents.length > MAX_DOCUMENTS) throw refusal("too_many_documents");
   const texts: string[] = [];
   for (const document of documents) {
     const text = documentText(document);
@@ -111,8 +111,8 @@ export function rerankBound(request: RerankRequest): Bound {
 
 /** `read`: the body readied for forwarding (unset options dropped); throws the client error code as a string. */
 function read(value: Json): [JsonObject, RerankRequest] {
-  if (!isObject(value)) throw "invalid_protocol_request";
-  if (Object.keys(value).some((k) => !FIELDS.includes(k))) throw "unsupported_request_field";
+  if (!isObject(value)) throw refusal("invalid_protocol_request");
+  if (Object.keys(value).some((k) => !FIELDS.includes(k))) throw refusal("unsupported_request_field");
   const fields: JsonObject = {};
   for (const key of Object.keys(value)) if (!(OPTIONS.includes(key) && value[key] === null)) fields[key] = value[key] as Json;
   return [fields, rerankOf(fields)];
@@ -135,13 +135,13 @@ export function decodeRerank(received: Received, entry = false): ApiRequest {
   let request: RerankRequest;
   try {
     if (entry && isObject(received.value)) {
-      if (Object.keys(received.value).some((k) => !ENTRY_FIELDS.includes(k))) throw "unsupported_request_field";
+      if (Object.keys(received.value).some((k) => !ENTRY_FIELDS.includes(k))) throw refusal("unsupported_request_field");
       const documents = get(received.value, "documents");
-      if (Array.isArray(documents) && documents.some((document) => typeof document !== "string")) throw "invalid_protocol_request";
+      if (Array.isArray(documents) && documents.some((document) => typeof document !== "string")) throw refusal("invalid_protocol_request");
     }
     [body, request] = read(received.value);
   } catch (error) {
-    if (typeof error === "string") throw invalid(error);
+    if (isReadRefusal(error)) throw invalid(error satisfies ReadRefusal);
     throw error;
   }
   const bound = rerankBound(request);

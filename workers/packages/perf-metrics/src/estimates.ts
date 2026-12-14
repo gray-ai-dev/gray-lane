@@ -5,6 +5,7 @@
  * of tok/s), their means rounded once after pooling; and the figure a page shows of a metric, measured or estimated
  * (`selectFigure`). Whole numbers only, so sums regroup exactly over routes, slots and hours, in SQL as here.
  */
+import type { DecodeTokensPerSecond } from "./facts.ts";
 import { periodFigures } from "./period.ts";
 import type { Hour, Period, Points } from "./types.ts";
 
@@ -137,13 +138,55 @@ export const bufferedEstimates = Object.freeze({
 export type FigureSource = "measured" | "estimated";
 
 /**
+ * A figure a page shows with where it came from: the measured one (of type `V`: a fact type where the metric has one),
+ * a mean of recorded estimates (a plain number), or none (with the measured samples). The value and its source are one
+ * branch, so a source never stands beside another branch's value.
+ */
+export type SelectedFigure<V extends number> =
+  | { readonly value: V; readonly samples: number; readonly source: "measured" }
+  | { readonly value: number; readonly samples: number; readonly source: "estimated" }
+  | { readonly value: null; readonly samples: number; readonly source: null };
+
+/**
+ * The one rule both selections follow: the measured figure where its own samples reach `minSamples` (and at least one),
+ * else the recorded estimate where the calls that carry it reach it, else a gap with the measured count. The value comes
+ * from the argument it was chosen from.
+ */
+function choose<V extends number>(measured: { readonly value: V | null; readonly samples: number }, estimated: EstimateFigure, minSamples: number): SelectedFigure<V> {
+  const reaches = (samples: number): boolean => samples > 0 && samples >= minSamples;
+  if (measured.value !== null && reaches(measured.samples)) return { value: measured.value, samples: measured.samples, source: "measured" };
+  if (estimated.value !== null && reaches(estimated.samples)) return { value: estimated.value, samples: estimated.samples, source: "estimated" };
+  return { value: null, samples: measured.samples, source: null };
+}
+
+/**
  * The figure a page shows of one metric (TTFT or output rate) over pooled sums: the measured one where its own samples
  * reach `minSamples`, else the recorded estimate where the buffered calls that carry it reach it, else a gap with the
- * measured count. Each metric is chosen on its own.
+ * measured count. Each metric is chosen on its own. An output rate is chosen by `selectSpeed`, which keeps its source
+ * in its type.
  */
-export function selectFigure(measured: EstimateFigure, estimated: EstimateFigure, minSamples: number): EstimateFigure & { readonly source: FigureSource | null } {
-  const reaches = (f: EstimateFigure) => f.value !== null && f.samples > 0 && f.samples >= minSamples;
-  if (reaches(measured)) return { value: measured.value, samples: measured.samples, source: "measured" };
-  if (reaches(estimated)) return { value: estimated.value, samples: estimated.samples, source: "estimated" };
-  return { value: null, samples: measured.samples, source: null };
+export function selectFigure(measured: EstimateFigure, estimated: EstimateFigure, minSamples: number): SelectedFigure<number> {
+  return choose(measured, estimated, minSamples);
+}
+
+/** A route's measured decode speed (a `streamedText` figure, at the precision shown or not) and the samples behind it. */
+export interface MeasuredSpeed {
+  readonly value: DecodeTokensPerSecond | null;
+  readonly samples: number;
+}
+
+/**
+ * An output rate as a page shows it, with where it came from: the measured decode speed, a mean of recorded estimates,
+ * or none (with the measured samples). Only the measured branch holds a `DecodeTokensPerSecond`.
+ */
+export type SelectedSpeed = SelectedFigure<DecodeTokensPerSecond>;
+
+/**
+ * `selectFigure` for the output rate, its source kept in the type: the measured speed where its own samples reach
+ * `minSamples`, else the recorded estimate where the calls that carry it reach it, else none with the measured count.
+ * The value comes from the argument it was chosen from, so a measured answer is the measured speed itself. Chosen apart
+ * from the TTFT: the TTFT's samples never make a speed shown.
+ */
+export function selectSpeed(measured: MeasuredSpeed, estimated: EstimateFigure, minSamples: number): SelectedSpeed {
+  return choose(measured, estimated, minSamples);
 }

@@ -262,7 +262,7 @@ export const SERVICE_NAMES = Object.freeze(["egress", "lane", "peerlink"]);
 export const TOP_LEVEL_KEYS = Object.freeze(["name", "services", "volumes"]);
 export const SERVICE_KEYS = Object.freeze([
   "image", "restart", "depends_on", "ports", "entrypoint", "command", "environment", "volumes",
-  "read_only", "tmpfs", "cap_drop", "security_opt", "ulimits",
+  "read_only", "tmpfs", "cap_drop", "security_opt", "ulimits", "logging",
 ]);
 /**
  * The lane runs the image's own entrypoint (bin/entrypoint.mjs), which renders the config and starts gray-acme and
@@ -329,7 +329,7 @@ export const PEER_LINK_FLAG = "-peer-link";
  * environment (its settings are peerlink's defaults), no port and no tmpfs; its one mount is checkPeerlinkSocket's.
  */
 export const ENTRY_PEERLINK_KEYS = Object.freeze([
-  "image", "restart", "entrypoint", "command", "network_mode", "volumes", "read_only", "cap_drop", "security_opt", "ulimits",
+  "image", "restart", "entrypoint", "command", "network_mode", "volumes", "read_only", "cap_drop", "security_opt", "ulimits", "logging",
 ]);
 export const ENTRY_PEERLINK_FIXED = Object.freeze({
   restart: "unless-stopped",
@@ -549,6 +549,14 @@ export const STACK_LANE_LISTEN_ADDRESS = "10.231.12.2:443";
 const GRAY_LOGGING = Object.freeze({ driver: "local", options: { "max-size": "10m", "max-file": "2" } });
 
 /**
+ * Ruling 2026-12-14: every service of the entry compose logs to Docker's `local` driver, capped at three 20 MiB files
+ * (Docker reads "20m" as 20 MiB). The entry's docker root is on its persistent disk (pre-launch.sh leaves
+ * /var/lib/docker there), so Docker's default json-file driver, which never rotates, would grow until the disk is full.
+ * Worst case 180 MiB of logs: 3 containers x 3 files x 20 MiB.
+ */
+export const ENTRY_LOGGING = Object.freeze({ driver: "local", options: Object.freeze({ "max-size": "20m", "max-file": "3" }) });
+
+/**
  * S2-S6, §9 B: the exact value of every stack-only setting, per service. The gate compares each
  * one (parsed, with keys in any order) and refuses a missing or different value; the rules shared
  * with compose.yaml (isolation, mounts, ports, identity) run as well.
@@ -568,10 +576,10 @@ export const STACK_FIXED = Object.freeze({
   egress: Object.freeze({
     restart: "unless-stopped",
     entrypoint: ["/usr/local/bin/gray-egress"],
-    // S17: the stack budget and Go's soft limit, fixed (compose.stack.yaml names the measurement). No
-    // -max-inflight-body-bytes: with -relay-listen egress defaults it to 288 - 192 - 32 = 64 MiB, and the command
-    // stays the one deployed Phase-1 relay kits (1.4.5) accept.
-    command: ["-socket", "/run/gray/egress.sock", "-max-body-bytes", "4194304", "-relay-listen", "10.231.11.2:8080", "-stack-max-bytes", "201326592", "-memory-limit", "301989888",
+    // S17 and the 32 MiB body profile (@gray/lane-compose STACK_LAYOUT.bodyProfiles; compose.stack.yaml names the
+    // budget): 32 MiB bodies, a 320 MiB stack budget, a 512 MiB soft limit. No -max-inflight-body-bytes: egress defaults
+    // it to 128 MiB (320 + 32 + 128 = 480 MiB). Kits from 1.12.0 accept this command; up to 1.11.2 they refuse it.
+    command: ["-socket", "/run/gray/egress.sock", "-max-body-bytes", "33554432", "-relay-listen", "10.231.11.2:8080", "-stack-max-bytes", "335544320", "-memory-limit", "536870912",
       "-sign-in-key-dir", SIGN_IN_KEY_MOUNT, "-sign-in-bundle", SIGN_IN_BUNDLE],
     user: "10002:10002",
     group_add: ["10100"],
@@ -735,6 +743,8 @@ const LAYOUT_SPECS = Object.freeze({
     services: SERVICE_NAMES,
     topLevelKeys: TOP_LEVEL_KEYS,
     serviceKeys: (name) => (name === PEERLINK_SERVICE ? ENTRY_PEERLINK_KEYS : name === "lane" ? LANE_SERVICE_KEYS : SERVICE_KEYS),
+    logging: () => ENTRY_LOGGING,
+    loggingRef: "ruling 2026-12-14",
     ports: SERVICE_PORTS,
     allowedEnvs: ALLOWED_ENVS,
     interpolations: DEFAULT_INTERPOLATIONS,
@@ -754,6 +764,8 @@ const LAYOUT_SPECS = Object.freeze({
     services: STACK_SERVICE_NAMES,
     topLevelKeys: STACK_TOP_LEVEL_KEYS,
     serviceKeys: (name) => (Object.hasOwn(STACK_SERVICE_KEYS, name) ? STACK_SERVICE_KEYS[name] : []),
+    logging: (name) => STACK_FIXED[name].logging,
+    loggingRef: "S5",
     // relay-outbound-only O1: no stack service publishes a port.
     ports: Object.freeze(Object.fromEntries(STACK_SERVICE_NAMES.map((name) => [name, Object.freeze([])]))),
     allowedEnvs: STACK_ALLOWED_ENVS,
@@ -1526,7 +1538,7 @@ export function stackLaneVolumes(leased) {
   return volumes;
 }
 
-/** S2-S5, §9 B: every stack-only setting is exactly the layout's value (STACK_FIXED). */
+/** S2-S5, §9 B: every stack-only setting is exactly the layout's value (STACK_FIXED); `logging` is checkLogging's. */
 function checkStackFixed(services, label, problems) {
   for (const [name, fixed] of Object.entries(STACK_FIXED)) {
     const service = services.get(name);
@@ -1534,6 +1546,9 @@ function checkStackFixed(services, label, problems) {
     // P2e: lane's mounts gain the vault's bind exactly when lane names the KMS it keeps a lease with (LANE_KMS_URL).
     const leased = name === "lane" && environmentOf(service).has(KMS_URL_ENV);
     for (const [key, fixedValue] of Object.entries(fixed)) {
+      // Egress's command is one body profile's whole, checked with lane's body literals (checkStackBodyProfile).
+      if (name === "egress" && key === "command") continue;
+      if (key === "logging") continue;
       const expected = leased && key === "volumes" ? stackLaneVolumes(true) : fixedValue;
       const actual = service.get(key);
       if (actual === undefined) {
@@ -1541,6 +1556,51 @@ function checkStackFixed(services, label, problems) {
       } else if (!sameValue(actual, expected)) {
         problems.push(`${label}: ${name}.${key} is ${canonicalJson(plainValue(actual))}; the stack layout fixes it to ${canonicalJson(expected)} (S2-S5)`);
       }
+    }
+  }
+}
+
+/**
+ * The request body profile (@gray/lane-compose STACK_LAYOUT.bodyProfiles), the rule the relays' kits hold a stack
+ * compose to: egress's command is exactly one profile's, and lane names exactly that profile's body literals, no other
+ * (STACK_LAYOUT.bodyEnvironment). A half-raised compose (egress in one profile, lane in the other, or one egress size
+ * raised alone) is refused here as the kits refuse it. compose.stack.yaml and STACK_FIXED render the 32 MiB profile;
+ * the 4 MiB one is the stack releases' rendered before it, which kits from 1.12.0 keep booting.
+ */
+function checkStackBodyProfile(services, label, problems) {
+  const egress = services.get("egress");
+  const lane = services.get("lane");
+  if (!isMap(egress) || !isMap(lane)) return;
+  const command = plainValue(egress.get("command"));
+  const profile = STACK_LAYOUT.bodyProfiles.find((candidate) => sameValue(egress.get("command"), candidate.egressCommand));
+  if (profile === undefined) {
+    problems.push(`${label}: egress.command is ${canonicalJson(command ?? null)}; the stack layout takes exactly one body profile's (${STACK_LAYOUT.bodyProfiles.map((candidate) => `${candidate.name} ${canonicalJson(candidate.egressCommand)}`).join("; ")}) (S2-S5)`);
+    return;
+  }
+  const environment = environmentOf(lane);
+  for (const name of STACK_LAYOUT.bodyEnvironment) {
+    const want = profile.laneEnvironment[name];
+    const got = environment.get(name);
+    if (want === undefined && got !== undefined) problems.push(`${label}: lane.${name} is set, but egress's command is the ${profile.name} body profile's, which has no ${name}`);
+    else if (want !== undefined && got !== want) problems.push(`${label}: lane.${name} is ${got === undefined ? "absent" : JSON.stringify(got)}; egress's command is the ${profile.name} body profile's, which needs ${JSON.stringify(want)}`);
+  }
+}
+
+/**
+ * S5, ruling 2026-12-14: every service of either layout has a logging block, exactly the layout's value for it
+ * (ENTRY_LOGGING on an entry, STACK_FIXED's on a stack VM). A service without one gets Docker's json-file driver, which
+ * never rotates its log; a different driver or cap is refused too, so the bound cannot be loosened in the measured bytes.
+ */
+function checkLogging(services, spec, problems) {
+  for (const name of spec.services) {
+    const service = services.get(name);
+    if (!isMap(service)) continue;
+    const expected = spec.logging(name);
+    const actual = service.get("logging");
+    if (actual === undefined) {
+      problems.push(`${spec.label}: ${name} has no logging block; the ${spec.name} layout fixes it to ${canonicalJson(expected)} (${spec.loggingRef}: Docker's default json-file log never rotates)`);
+    } else if (!sameValue(actual, expected)) {
+      problems.push(`${spec.label}: ${name}.logging is ${canonicalJson(plainValue(actual))}; the ${spec.name} layout fixes it to ${canonicalJson(expected)} (${spec.loggingRef})`);
     }
   }
 }
@@ -1807,6 +1867,7 @@ export function checkCompose(composeText, options = {}) {
   checkClosedKeys(parsed.data, parsed.services, spec, problems);
   checkVolumesAndPorts(parsed.services, parsed.data, spec, problems);
   checkCertificateKey(parsed.services, spec, problems);
+  checkLogging(parsed.services, spec, problems);
   if (spec.name === "stack") {
     checkStackLaneEnvironment(parsed.services, label, problems);
     checkStackPeerlink(parsed.services, label, problems);
@@ -1814,6 +1875,7 @@ export function checkCompose(composeText, options = {}) {
     checkStackImages(parsed.services, images, options, label, problems);
     checkStackEnvironmentForm(parsed.services, label, problems);
     checkStackFixed(parsed.services, label, problems);
+    checkStackBodyProfile(parsed.services, label, problems);
     checkStackLaneListen(parsed.services, label, problems);
     checkStackLaneKeyId(parsed.services, label, problems);
     checkStackUsers(parsed.services, label, problems);

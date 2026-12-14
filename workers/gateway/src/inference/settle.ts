@@ -6,9 +6,9 @@ import { settleWithRetry, type SettleInput, type HoldToken } from "@gray/account
 import type { ImageUsageUnsplit } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { type MediaRates as HoldMediaRates, tokenRates } from "@gray/holds";
-import type { Json } from "@gray/json";
+import { type Json, get, isObject } from "@gray/json";
 import { accrualId, evidenceHash } from "@gray/ledger-keys";
-import { type Protocol, type Settlement, HOSTED_TOOL_NAMES, UNFINISHED_EMPTY, attachHostedToolCallsToRawUsage, buildNativeUsageObject, clampTokensToBound, reasoningTokens, resolveAppliedServiceTier, tokenSides, type ResponseBillingMeta } from "@gray/protocol";
+import { type Protocol, type Settlement, HOSTED_TOOL_NAMES, UNFINISHED_EMPTY, attachHostedToolCallsToRawUsage, buildNativeUsageObject, clampTokensToBound, gateReasoningTokens, outputModalities, reasoningTokens, resolveAppliedServiceTier, tokenSides, type ResponseBillingMeta } from "@gray/protocol";
 import { logDeliveredSettleFailed, logWithheld, overloadedBackgroundTiming, resolveWithheld, waitOverloadedDelay, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
 import { evidenceFor, generationMediaEvidence, judgeEvidence } from "../evidence.ts";
 import {
@@ -24,7 +24,7 @@ import {
   usageCounters as countersOfUsage,
 } from "../image-usage.ts";
 import { chargeSidesMismatch, customerTextRates, effectiveSupplierQuote, generationPriceOf, pricesModalities, quoteLongContextThreshold, quoteTextRates, recordedSides, safeAmount, toolChargeOf, toolPricesOf, usageCost, usageCostParts, type TokenSides } from "../money.ts";
-import type { SettleOutcome } from "../relay.ts";
+import type { SettleCode, SettleOutcome } from "../relay.ts";
 import { ERROR_DETAIL_BYTES, FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, MODEL_CHECK, bounded, type FreeReason } from "../sinks.ts";
 import { usageRefusalEvent, type UsageOutcome } from "../usage-refusal.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
@@ -83,7 +83,7 @@ export function noteUsage(run: SettleRun, attempt: Attempt, outcome: UsageOutcom
  * `reason`), and `why` is noted (`noteUsage`, outcome `refused`). Gray's own failure to record a charge
  * refuses no usage and is not noted here.
  */
-export function usageRefused(run: SettleRun, attempt: Attempt, code: string, reason: string, why: string, rawUsage: Json | null): SettleOutcome {
+export function usageRefused(run: SettleRun, attempt: Attempt, code: SettleCode, reason: string, why: string, rawUsage: Json | null): SettleOutcome {
   noteUsage(run, attempt, "refused", code, why, rawUsage);
   return { ok: false, code, reason, why };
 }
@@ -315,29 +315,33 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
   let payable = tokenPayable + supplierToolPayable;
   // Server-side partial settlement on early disconnect is bounded safely by the authorized hold:
   // clamp produced token counters and rebuild native rawUsage so ledger evidence matches exactly.
-  if (earlyDisconnectPartial && !run.caller.modelCheck && cost > run.settlement.boundM) {
+  // A request with a tool the vendor runs is clamped the same way (`clampsToHold`): its input bound is an estimate (the
+  // body plus a per-use allowance), so a valid answer past the hold is charged the hold, never released for nothing on
+  // the supplier.
+  const clampTo = clampsToHold(run, earlyDisconnectPartial, billingMeta);
+  if (clampTo !== null && cost > run.settlement.boundM) {
+    const unclamped = cost;
+    const clampFailed = (why: string): SettleOutcome =>
+      clampTo === "early_disconnect"
+        ? { ok: false, code: "early_disconnect_zero_cost", reason: "client_left_unread", why }
+        : usageRefused(run, attempt, "billing_usage_invalid", "usage_exceeds_bound", `the usage costs ${unclamped} micro-USD, more than the ${run.settlement.boundM} micro-USD held for the request, and ${why}`, effectiveRawUsage);
     const tokenBound = run.settlement.boundM > customerToolCharge ? run.settlement.boundM - customerToolCharge : 0n;
     const clamped = clampTokensToBound(tokens, tokenRates(priced.rate), tokenBound);
-    const clampedRaw = buildNativeUsageObject(run.upstreamProtocol, clamped);
-    if (clampedRaw === null) {
-      return { ok: false, code: "early_disconnect_zero_cost", reason: "client_left_unread", why: "partial produced usage could not be clamped within hold bound" };
-    }
+    const clampedRaw = rebuiltRawUsage(run.upstreamProtocol, clamped, effectiveRawUsage);
+    if (clampedRaw === null) return clampFailed("partial produced usage could not be clamped within hold bound");
     tokens = clamped;
     effectiveRawUsage = clampedRaw;
     appliedLongContext = allowLongContext && lcThreshold !== undefined && tokens.input > BigInt(lcThreshold);
     rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext);
     effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, tokens.cache_write_1h);
     priced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps);
-    if (effQuote === undefined || priced === undefined) {
-      return { ok: false, code: "early_disconnect_zero_cost", reason: "client_left_unread", why: "effective tier price unavailable after hold clamping" };
-    }
+    if (effQuote === undefined || priced === undefined) return clampFailed("effective tier price unavailable after hold clamping");
     sides = usageCostParts(tokens, customerTextRates(priced.rate));
     tokenPayable = usageCost(tokens, quoteTextRates(effQuote));
-    if (sides === undefined || tokenPayable === undefined) {
-      return { ok: false, code: "early_disconnect_zero_cost", reason: "client_left_unread", why: "invalid amount after hold clamping" };
-    }
+    if (sides === undefined || tokenPayable === undefined) return clampFailed("invalid amount after hold clamping");
     cost = sides.input + sides.output + customerToolCharge;
     payable = tokenPayable + supplierToolPayable;
+    if (clampTo === "server_input") noteClampedToHold(run, a, attempt, unclamped, cost);
   }
   if (safeAmount(cost) === undefined || safeAmount(payable) === undefined) {
     return usageRefused(run, attempt, "billing_usage_invalid", "upstream_usage_invalid", "invalid amount or arithmetic overflow", effectiveRawUsage);
@@ -408,7 +412,7 @@ function partialUsageNote(earlyDisconnectPartial: boolean, estimatedInput: boole
  * traffic evidence of what it exercised, as `charge` notes them for a customer's.
  */
 export function checkAnswered(run: SettleRun, a: Answering, attempt: Attempt, usage: Record<string, number>, rawUsage: Json | null): SettleOutcome {
-  answeredUsage(run, attempt, usage, rawUsage);
+  answeredUsage(run, a, attempt, usage, rawUsage);
   checkDelivered(run);
   answeredBy(run, a, attempt, usage, rawUsage);
   return { ok: true };
@@ -417,10 +421,12 @@ export function checkAnswered(run: SettleRun, a: Answering, attempt: Attempt, us
 /**
  * What an answer's usage tells the record (`charge`, `checkAnswered`): the usage, the attempt's output tokens, the
  * reasoning tokens; and the estimation's two inputs (r24, `estInput`): the uncached input, the input less its cache
- * reads (its cache writes are in it, @gray/protocol counters.ts), and the cache reads. None for an answer with image or
- * audio output, which is no text decode.
+ * reads (its cache writes are in it, @gray/protocol counters.ts), and the cache reads. None for an answer that did not
+ * output text alone (`textOnly`), which is no text decode: image or audio output counted or carried, its usage's
+ * output details unreadable, or, where its usage does not say, a model whose facts list other output. And what its
+ * throughput reads (`throughputTokens`): `textOnly` and the reasoning its usage reports (`gateReasoning`).
  */
-export function answeredUsage(run: SettleRun, attempt: Attempt, usage: Record<string, number>, rawUsage: Json | null): void {
+export function answeredUsage(run: SettleRun, a: Answering, attempt: Attempt, usage: Record<string, number>, rawUsage: Json | null): void {
   run.settlement.usage = usage;
   const input = usage.input_tokens ?? 0;
   const output = usage.output_tokens ?? 0;
@@ -428,8 +434,16 @@ export function answeredUsage(run: SettleRun, attempt: Attempt, usage: Record<st
   const total = input + output;
   if (Number.isSafeInteger(total) && total > 0) attempt.totalTokens = total;
   const cacheRead = usage.cache_read_input_tokens ?? 0;
-  const media = (usage.image_output_tokens ?? 0) > 0 || (usage.audio_output_tokens ?? 0) > 0;
-  if (!media && Number.isSafeInteger(input) && Number.isSafeInteger(cacheRead) && cacheRead >= 0 && input >= cacheRead) attempt.estInput = [input - cacheRead, cacheRead];
+  const m = outputModalities(run.upstreamProtocol, rawUsage);
+  attempt.textOnly =
+    (usage.image_output_tokens ?? 0) === 0 &&
+    (usage.audio_output_tokens ?? 0) === 0 &&
+    attempt.answeredImage !== true &&
+    attempt.answeredMedia !== true &&
+    m.kind !== "malformed" &&
+    (m.kind === "reported" ? m.image === 0n && m.audio === 0n : !a.nonTextOutput);
+  attempt.gateReasoning = gateReasoningTokens(run.upstreamProtocol, rawUsage);
+  if (attempt.textOnly && attempt.multiCandidate !== true && Number.isSafeInteger(input) && Number.isSafeInteger(cacheRead) && cacheRead >= 0 && input >= cacheRead) attempt.estInput = [input - cacheRead, cacheRead];
   const reasoning = reasoningTokens(run.upstreamProtocol, rawUsage);
   if (reasoning !== undefined && reasoning <= BigInt(Number.MAX_SAFE_INTEGER)) run.facts.reasoningTokens = Number(reasoning);
 }
@@ -474,7 +488,7 @@ export async function charge(
   if (run.caller.modelCheck) throw new Error("a model check is never charged");
   const route = attempt.route;
   const protocol = run.upstreamProtocol;
-  answeredUsage(run, attempt, logUsage, rawUsage);
+  answeredUsage(run, a, attempt, logUsage, rawUsage);
   const unsplitNote = cacheWriteUnsplitNote(protocol, rawUsage, run.requestId, route.record.endpointId, route.record.model);
   if (unsplitNote !== null) emitStructuredLog(run.lane === null ? unsplitNote : laneSafeLog(unsplitNote));
   // The account shard writes the charge in its next batch and answers once it is on disk; only then
@@ -654,7 +668,15 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
   // A model check held nothing: only the ledger's own range bounds what its usage may cost.
   const maxBound = run.caller.modelCheck ? LEDGER_MAX : run.settlement.boundM;
   let amount = priced(counters, tokenRates(effPriced.rate), maxBound);
-  if (earlyDisconnectPartial && !run.caller.modelCheck && ((!amount.ok && amount.overBound) || (amount.ok && amount.amount + customerToolCharge > maxBound))) {
+  const clampTo = clampsToHold(run, earlyDisconnectPartial, billingMeta);
+  if (clampTo !== null && ((!amount.ok && amount.overBound) || (amount.ok && amount.amount + customerToolCharge > maxBound))) {
+    // What the usage would have cost, priced once within the ledger's range, for the warning's uncharged amount.
+    const whole = priced(counters, tokenRates(effPriced.rate), LEDGER_MAX);
+    const unclamped = whole.ok ? whole.amount + customerToolCharge : null;
+    const clampFailed = (why: string): SettleOutcome =>
+      clampTo === "early_disconnect"
+        ? { ok: false, code: "early_disconnect_zero_cost", reason: "client_left_unread", why }
+        : usageRefused(run, attempt, "billing_usage_invalid", "usage_exceeds_bound", `the usage costs more than the ${maxBound} micro-USD held for the request, and ${why}`, raw);
     const tokenBound = maxBound > customerToolCharge ? maxBound - customerToolCharge : 0n;
     const clamped = clampTokensToBound(
       {
@@ -667,24 +689,19 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
       tokenRates(effPriced.rate),
       tokenBound,
     );
-    const clampedRaw = buildNativeUsageObject(protocol, clamped);
-    if (clampedRaw === null) {
-      return { ok: false, code: "early_disconnect_zero_cost", reason: "client_left_unread", why: "partial produced usage could not be clamped within hold bound" };
-    }
+    const clampedRaw = rebuiltRawUsage(protocol, clamped, raw);
+    if (clampedRaw === null) return clampFailed("partial produced usage could not be clamped within hold bound");
     raw = clampedRaw;
     read = countersOfUsage(protocol, raw, route.rate.media, false, policy);
-    if (!read.ok) {
-      return { ok: false, code: "early_disconnect_zero_cost", reason: "client_left_unread", why: "clamped partial usage could not be read" };
-    }
+    if (!read.ok) return clampFailed("clamped partial usage could not be read");
     counters = read.counters;
     appliedLongContext = allowLongContext && lcThreshold !== undefined && counters.input_tokens > BigInt(lcThreshold);
     rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext);
     effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, counters.cache_write_1h_input_tokens);
     effPriced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps);
-    if (effQuote === undefined || effPriced === undefined) {
-      return { ok: false, code: "early_disconnect_zero_cost", reason: "client_left_unread", why: "effective tier price unavailable after hold clamping" };
-    }
+    if (effQuote === undefined || effPriced === undefined) return clampFailed("effective tier price unavailable after hold clamping");
     amount = priced(counters, tokenRates(effPriced.rate), maxBound);
+    if (clampTo === "server_input" && amount.ok) noteClampedToHold(run, a, attempt, unclamped, amount.amount + customerToolCharge);
   }
   if (!amount.ok) return usageRefused(run, attempt, "billing_usage_invalid", amount.overBound ? "usage_exceeds_bound" : "upstream_usage_invalid", amount.error.reason, raw);
   const cost = amount.amount + customerToolCharge;
@@ -750,6 +767,52 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
  * Records observability telemetry and response header metadata when an unbounded hosted tool
  * exceeded `DEFAULT_UNBOUNDED_TOOL_USES` and was billed at the hold ceiling (D-01).
  */
+/**
+ * A native usage object rebuilt from `tokens` (`buildNativeUsageObject`: an estimate's or a clamp's counters), keeping
+ * the hosted tool counts the vendor reported. An Anthropic answer reports them in its usage (`server_tool_use`), where
+ * the ledger reads them back (@gray/ledger-keys evidence), so a rebuilt object without them is refused.
+ */
+function rebuiltRawUsage(protocol: Protocol, tokens: Parameters<typeof buildNativeUsageObject>[1], original: Json | null | undefined): Json | null {
+  const rebuilt = buildNativeUsageObject(protocol, tokens);
+  if (rebuilt === null || protocol !== "anthropic_messages" || original == null || !isObject(original) || !isObject(rebuilt)) return rebuilt;
+  const tools = get(original, "server_tool_use");
+  return tools === undefined || tools === null ? rebuilt : { ...rebuilt, server_tool_use: tools };
+}
+
+/**
+ * Whether a usage past the hold is charged the hold instead of refused: an early disconnect's partial usage, or a
+ * request with a tool the vendor runs (`RequestedPricingFeatures.serverToolUses`) whose answer shows such a tool ran
+ * (`ResponseBillingMeta.vendorToolRan`), since its input bound (the body and a per-use allowance) is an estimate. Null for
+ * every other request, an answer whose tools did not run among them, whose usage past the hold stays
+ * `usage_exceeds_bound`, and for a model check.
+ */
+export function clampsToHold(run: SettleRun, earlyDisconnectPartial: boolean, billingMeta: ResponseBillingMeta | undefined): "early_disconnect" | "server_input" | null {
+  if (run.caller.modelCheck) return null;
+  if (earlyDisconnectPartial) return "early_disconnect";
+  return run.settlement.pricingFeatures.serverToolUses > 0 && billingMeta?.vendorToolRan === true ? "server_input" : null;
+}
+
+/**
+ * A warning that a vendor-run tool's answer cost more than its hold and was charged at most the hold (`clampsToHold`):
+ * the request id, the endpoint (opaque; it names the model's route), the model where the log is the gateway's, the
+ * micro-USD charged and the micro-USD left uncharged (the usage's full price less the charge). An entry's log keeps the
+ * opaque and numeric fields (lane/hooks.ts `LANE_LOG_ALLOWED`). A week of these lines, counted and summed per endpoint,
+ * resizes the per-use allowance and decides whether a ledger change is worth its own PR.
+ */
+function noteClampedToHold(run: SettleRun, a: Answering, attempt: Attempt, unclamped: bigint | null, charged: bigint): void {
+  const safe = (n: bigint) => (n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : Number.MAX_SAFE_INTEGER);
+  const line = {
+    level: "warn",
+    event: "usage_clamped_to_hold",
+    request_id: run.requestId,
+    endpoint: attempt.route.record.endpointId,
+    model: a.model,
+    charged_microusd: safe(charged),
+    ...(unclamped !== null && unclamped > charged ? { clamped_microusd: safe(unclamped - charged) } : {}),
+  };
+  emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "warn" });
+}
+
 function noteHostedToolsCapped(run: SettleRun, a: Answering, attempt: Attempt, capped: readonly CappedHostedTool[]): void {
   run.settlement.hostedToolBillingCap = hostedToolBillingCapHeader(capped);
   const line = {

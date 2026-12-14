@@ -2287,6 +2287,10 @@ export async function main({
     // binding is unset to `@gray/config`, which then takes LANE_SCHEDULER_PICK_MS's own default and
     // refuses a value outside its bounds at boot.
     LANE_SCHEDULER_PICK_MS: env.LANE_SCHEDULER_PICK_MS ?? "",
+    // The compose literal: the bound on a streamed attempt until its first bytes, applied only while another operator
+    // could take the request (Dispatcher.attemptBound). No default here: an empty binding is unset to `@gray/config`,
+    // which reads it as 0 (no bound) and refuses a value at or above UPSTREAM_HEADER_MS at boot.
+    UPSTREAM_ATTEMPT_SECONDS: env.UPSTREAM_ATTEMPT_SECONDS ?? "",
     // `embed` resolves relative to the config file being parsed, which is the rendered one. The paths
     // are therefore computed from here to the bundle and the certificate, wherever they are.
     WORKER_MODULE_PATH: relative(dirname(renderedPath), resolve(dirname(templatePath), "worker", "worker.mjs")),

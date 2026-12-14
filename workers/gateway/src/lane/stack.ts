@@ -103,7 +103,7 @@ import type { StackRelayAppend, StackRelayConfig, StackRelayRoute, StackVendor, 
 import { StackDecodeError, stackDecodedBody } from "./stack-coding.ts";
 import { STACK_FAULT_OWNER, relayFaulted, stackFaultWhy, type FaultLike } from "./stack-fault.ts";
 import { STACK_CONVERSATION_HEADER, STACK_ROUTE_MODEL_HEADER } from "./stack-rewrite.ts";
-import { LANE_BODY_RAW_MAX_BYTES, RELAY_MAX_BODY_BYTES_HEADER, STACK_BODY_MAX_BYTES } from "./body-limits.ts";
+import { LANE_BODY_RAW_MAX_BYTES, PEER_DEFAULT_MAX_BODY_BYTES, RELAY_MAX_BODY_BYTES_HEADER, STACK_BODY_MAX_BYTES } from "./body-limits.ts";
 
 /**
  * The entry's stack mode (docs/confidential-lane-supply-implementation.md S22–S27): one call to the
@@ -1405,7 +1405,13 @@ export class StackCall {
       const path = `${basePath}${input.query === "" ? "" : `?${input.query}`}`;
       try {
         this.#relayCalled = true;
-        response = await input.relay(`${STACK_RELAY_ORIGIN}${path}`, { method: "POST", headers: input.headers, body: this.#take("forwarded"), signal: this.#relayAbort.signal, redirect: "manual" });
+        // Only the body's size is kept: the bytes go to the relay and are held no longer than before.
+        let forwardedSize = 0;
+        const forwarded = (bytes: Uint8Array): Uint8Array => {
+          forwardedSize = bytes.length;
+          return bytes;
+        };
+        response = await input.relay(`${STACK_RELAY_ORIGIN}${path}`, { method: "POST", headers: input.headers, body: forwarded(this.#take("forwarded")), signal: this.#relayAbort.signal, redirect: "manual" });
         input.onRelayMaxBodyBytes?.(response.headers.get(RELAY_MAX_BODY_BYTES_HEADER));
         if (response.status < 200 || response.status > 299) {
           // A container's own error never reaches the client (S24): the vendor's, or Gray's fixed one. Its decline
@@ -1415,7 +1421,19 @@ export class StackCall {
           await errorBody?.cancel().catch(() => {});
           if (declined) this.declineStatus = response.status;
           else this.relayStatus = response.status;
-          return { kind: "failed", outcome: await this.#failed(relayStatusFault(declined)) };
+          // A relay that cannot take a body this large answers 413 (the relay standard; ruled 2026-12-14). Over the
+          // legacy 4 MiB that is the body's size, not a fault of the relay's: this VM takes the relay at 4 MiB from now
+          // on (until it says otherwise in X-Gray-Max-Body-Bytes), and the entry gets `body_over_stack_limit`, which
+          // lowers this VM in its registry, tries another route, and else answers the client 413 request_body_limit
+          // with no retry. Only when no vendor was dialed (`decided`): a vendor's own 413 passed on (`vendor_error`)
+          // holds nothing, and a 413 at or under 4 MiB stays the relay's error.
+          const tooLarge = !declined && response.status === 413 && forwardedSize > PEER_DEFAULT_MAX_BODY_BYTES;
+          const outcome = await this.#failed(relayStatusFault(declined));
+          if (tooLarge && outcome.kind === "not_dialed") {
+            input.onRelayMaxBodyBytes?.(String(PEER_DEFAULT_MAX_BODY_BYTES));
+            return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
+          }
+          return { kind: "failed", outcome };
         }
         if (response.body === null) return { kind: "failed", outcome: await this.#failed({ by: "relay", why: "relay_no_body" }) };
         // S21b: every header the container answered with is ignored but its content coding (S20, `stack-coding.ts`);

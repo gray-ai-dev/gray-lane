@@ -21,8 +21,9 @@ export { LANE_BODY_RAW_MAX_BYTES, PEER_DEFAULT_MAX_BODY_BYTES, parseObservedRela
 const MIB = 1024 * 1024;
 
 /**
- * Default / legacy stack peer ceiling (4 MiB, matching `@gray/relay-policy` `LANE_BODY_MAX_BYTES` and older
- * peers / partner relays that omit `max_body_bytes` / `X-Gray-Max-Body-Bytes`). Kept equal to
+ * Default / legacy stack peer ceiling (4 MiB, matching `@gray/relay-policy` `LANE_BODY_MAX_BYTES`, older peers that
+ * omit `max_body_bytes`, the least an `X-Gray-Max-Body-Bytes` counts as, and the hold on a relay that refused a larger
+ * body with 413; a relay that sends no header takes the VM's own cap, `stackAdvertisedMaxBodyBytes`). Kept equal to
  * `LANE_BODY_MAX_BYTES` (`test/lane-hooks/stack-rewrite.test.ts`).
  */
 export const STACK_BODY_MAX_BYTES = PEER_DEFAULT_MAX_BODY_BYTES;
@@ -45,6 +46,17 @@ export const CF_COUNT_TOKENS_MAX_BYTES = 32 * MIB;
 
 /** Isolate-wide held JSON body byte cap for `count_tokens` on 128 MiB CF Workers (64 MiB). */
 export const CF_COUNT_TOKENS_JSON_HELD_MAX_BYTES = 64 * MIB;
+
+/**
+ * What a stack VM advertises it takes (`max_body_bytes` on `/v1/peer/hello` and `/healthz`): its own cap, the lane's raw
+ * cap and egress's `-max-body-bytes` when known (the compose's body profile), lowered by the relay's
+ * `X-Gray-Max-Body-Bytes` when the relay sent one. A relay that sends none takes the VM's cap (ruled 2026-12-14: the
+ * header is an optional lower override; before, an absent header meant 4 MiB).
+ */
+export function stackAdvertisedMaxBodyBytes(input: { readonly bodyMaxBytes: number; readonly egressMaxBodyBytes: number | null; readonly observedRelayMaxBodyBytes: number | null }): number {
+  const own = input.egressMaxBodyBytes === null ? input.bodyMaxBytes : Math.min(input.bodyMaxBytes, input.egressMaxBodyBytes);
+  return input.observedRelayMaxBodyBytes === null ? own : Math.min(own, input.observedRelayMaxBodyBytes);
+}
 
 /** Threshold above which held JSON bodies consume a bounded large-body concurrency slot (>4 MiB). */
 export const LARGE_BODY_THRESHOLD_BYTES = 4 * MIB;

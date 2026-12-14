@@ -28,12 +28,12 @@ import {
   type QuotedPrice,
   type RankingResult,
   type RecordedEstimate,
-  type RecordSummary,
   type ReferencePrice,
   type RestView,
   type RoutePrice,
   type RoutingParams,
   type RoutingPolicy,
+  type ScoringSummary,
   type UtilityInput,
   type UtilityResult,
   type UtilityRoute,
@@ -640,9 +640,9 @@ const UNPRICED: RoutePrice = { meter: "tokens", input: 0n, output: 0n, cacheRead
 
 /**
  * `routes`, a request's of one model, and their population as the formula reads them (docs/utility-routing.md "The
- * rankers"): each route's rank key in the request's mode, operator, protocol and customer price, and its record's summary
- * at its capacity key and whether its circuit for that key is open, as the snapshot's ranker holds them (`routeSummary`,
- * `circuitOf`). Each key is in the route's egress region (`regionOf`, the gateway's own by default): an entry reads its
+ * rankers"): each route's rank key in the request's mode, operator, protocol and customer price, what the formula reads
+ * of its record at its capacity key and whether its circuit for that key is open, as the snapshot's ranker holds them
+ * (`scoringSummary`, `circuitOf`). Each key is in the route's egress region (`regionOf`, the gateway's own by default): an entry reads its
  * endpoint routes' circuits under the keys their attempts take permits under; the record is the endpoint root's, one for
  * every region.
  */
@@ -650,7 +650,7 @@ export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Rout
   const ranker = rankerFor(snapshot, nowMs, feedAt);
   const of = (record: RouteRecord, price: RoutePrice): UtilityRoute => {
     const key = rankKeyOf(record, stream, regionOf?.(record));
-    return { key, endpointId: record.endpointId, operator: record.operator, model: record.model, protocol: record.protocol, price, summary: ranker.routeSummary(record.capacityKey), open: ranker.circuitOf(key, nowMs)?.open === true };
+    return { key, endpointId: record.endpointId, operator: record.operator, model: record.model, protocol: record.protocol, price, summary: ranker.scoringSummary(record.capacityKey), open: ranker.circuitOf(key, nowMs)?.open === true };
   };
   const keyed = new Map<string, UtilityRoute>();
   for (const r of routes) {
@@ -920,12 +920,12 @@ export function rankedFeed(snapshot: GatewaySnapshot, nowMs: number): { readonly
 }
 
 /**
- * The long-record summary of the route of capacity key `capacityKey` as the ranker that ranks `snapshot`'s routes holds it
- * at `nowMs` (`Ranker.routeSummary`): what `utilityRoutesOf` gives the formula, for the reads beside it (routing-views.ts
- * `routeEstimates`). Null: none, and none while ranking reads no feed.
+ * What the formula reads of the record of the route of capacity key `capacityKey`, as the ranker that ranks
+ * `snapshot`'s routes holds it at `nowMs` (`Ranker.scoringSummary`): what `utilityRoutesOf` gives the formula, for the
+ * reads beside it (routing-views.ts `routeEstimates`). Null: none, and none while ranking reads no feed.
  */
-export function routeSummaryAt(snapshot: GatewaySnapshot, capacityKey: string, nowMs: number): RecordSummary | null {
-  return rankerFor(snapshot, nowMs).routeSummary(capacityKey);
+export function scoringSummaryAt(snapshot: GatewaySnapshot, capacityKey: string, nowMs: number): ScoringSummary | null {
+  return rankerFor(snapshot, nowMs).scoringSummary(capacityKey);
 }
 
 /** The recovery leases of the ranker that ranks `snapshot`'s routes, which settle a plan's head (plan-order.ts `settleHead`). */

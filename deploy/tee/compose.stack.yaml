@@ -137,7 +137,12 @@ services:
       # receipt key id per boot (D11). An empty binding is absent to the gateway's textBinding.
       LANE_BRIDGE_KEY_SEED: "${LANE_BRIDGE_KEY_SEED:-}"
       GATEWAY_FALLBACK_REGION: "wnam"
-      BODY_PARSE_MAX_BYTES: "4194304"
+      # The 32 MiB body profile (@gray/lane-compose STACK_LAYOUT.bodyProfiles, with egress's command below): lane
+      # parses (Tier A) up to 8 MiB and reads raw bodies (Tier B) up to 32 MiB. Relays' kits from 1.12.0 accept it
+      # (up to 1.11.2 they accept only the 4 MiB profile), so the release profile's min_kit is 1.12.0. The lane offers
+      # entries up to this cap; a relay's X-Gray-Max-Body-Bytes can only lower it.
+      BODY_PARSE_MAX_BYTES: "8388608"
+      BODY_RAW_MAX_BYTES: "33554432"
       LANE_POLICY_STEP_MS: "1500"
       # D128': the policy step's measured rate and overhead, as in compose.yaml.
       LANE_POLICY_FUEL_PER_MS: "188401"
@@ -201,22 +206,26 @@ services:
     # The same image, without the lane entrypoint: only the egress binary. S14: the unix socket
     # carries the entry's traffic and control API; the HTTP listener binds only egress's relay_out
     # address, so neither front nor relay_in reaches it.
-    # S17: -stack-max-bytes is the one budget of what egress holds on the stack path (192 MiB, egress's
-    # default, written here so the gate fixes it), and -memory-limit Go's soft limit at 1.5x it. Measured
+    # The 32 MiB body profile (@gray/lane-compose STACK_LAYOUT.bodyProfiles, with lane's body literals above):
+    # -max-body-bytes 32 MiB (egress's most), a 320 MiB stack budget and a 512 MiB soft limit: 320 MiB stack + 32 MiB
+    # headroom + 128 MiB default in-flight bodies = 480 MiB (deploy/tee/egress/config.go's budget math). Kits from
+    # 1.12.0 accept it; the release profile's min_kit is 1.12.0.
+    # The 4 MiB profile before it (releases rendered before 2026-12-14): S17: -stack-max-bytes was the one budget of what egress holds
+    # on the stack path (192 MiB, egress's default), and -memory-limit Go's soft limit at 1.5x it. Measured
     # in C3's simulator run (deploy/tee/simulator/stack-e2e.sh, 2026-10-29, gray-egress in the stack
     # layout): with the budget full of registrations egress's resident set reached 369 MiB (1.93x)
     # without a limit, 276 MiB with 288 MiB; with answers held for their digests through the whole
     # chain it reached 595 MiB without a limit (the copies made as answers complete are outside the
     # budget), at most 277 MiB with it. 240 MiB held it at 231 MiB but leaves the collector less room.
     # -max-inflight-body-bytes, the separate budget of request bodies egress holds at once, is left out on purpose.
-    # With -relay-listen and -memory-limit egress defaults it to what the limit leaves after the stack budget and the
-    # runtime's 32 MiB headroom, 288 - 192 - 32 = 64 MiB, and refuses to start if the sum passes the limit. Leaving the
-    # command as it was keeps it equal to the fixed command of @gray/lane-compose in deployed Phase-1 relay kits
-    # (1.4.5), whose pull-token service refuses any other stack egress command (app_compose_refused).
+    # With -relay-listen and -memory-limit egress defaults it to 128 MiB, capped to what the limit leaves after the stack
+    # budget and the runtime's 32 MiB headroom (288 - 192 - 32 = 64 MiB in the 4 MiB profile), and refuses to start if
+    # the sum passes the limit. Kits up to 1.11.2 hold the stack egress command to the 4 MiB profile's and refuse any other
+    # (app_compose_refused); the provisioner moves no VM of a relay whose kit is below the profile's min_kit.
     entrypoint: ["/usr/local/bin/gray-egress"]
     # D1 (docs/design/relay-sign-in-in-vm.md): egress makes this boot's sign-in CA on its own volume and writes the
     # relay's trust bundle (system roots and the CA) to the bundle volume before its relay listener serves.
-    command: ["-socket", "/run/gray/egress.sock", "-max-body-bytes", "4194304", "-relay-listen", "10.231.11.2:8080", "-stack-max-bytes", "201326592", "-memory-limit", "301989888", "-sign-in-key-dir", "/run/gray-sign-in-key", "-sign-in-bundle", "/run/gray-sign-in-ca/sign-in-ca.pem"]
+    command: ["-socket", "/run/gray/egress.sock", "-max-body-bytes", "33554432", "-relay-listen", "10.231.11.2:8080", "-stack-max-bytes", "335544320", "-memory-limit", "536870912", "-sign-in-key-dir", "/run/gray-sign-in-key", "-sign-in-bundle", "/run/gray-sign-in-ca/sign-in-ca.pem"]
     user: "10002:10002"
     group_add:
       - "10100"

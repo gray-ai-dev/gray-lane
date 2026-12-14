@@ -13,6 +13,7 @@ export const PUBLIC_ERROR_CODE_SET = [
   "api_key_revoked",
   "client_cancelled",
   "client_not_accepted",
+  "context_length_exceeded",
   "continuation_endpoint_conflict",
   "continuation_endpoint_unavailable",
   "count_tokens_unavailable",
@@ -69,21 +70,22 @@ export type PublicErrorCodeName = (typeof PUBLIC_ERROR_CODE_SET)[number];
 /** Each detailed code that is not itself public, by the public code a customer receives for it. */
 const FOLDED: Readonly<Partial<Record<PublicErrorCodeName, readonly string[]>>> = {
   api_key_forbidden: ["api_key_owner_viewer", "card_keys_frozen"],
-  internal_error: ["api_unreachable", "billing_usage_invalid", "client_read_timeout", "entry_forward_invalid", "invalid_native_mapping", "tool_call_id_rewrite_incomplete", "video_content_withheld", "video_job_unrecorded"],
+  internal_error: ["api_unreachable", "billing_review_failed", "billing_unit_price_missing", "billing_usage_invalid", "client_read_timeout", "entry_forward_invalid", "image_usage_unsplit", "invalid_native_mapping", "invalid_provider_credential", "tool_call_id_rewrite_incomplete", "translation_client_response_invalid", "translation_client_stream_invalid", "translation_tool_call_mismatch", "unit_price_missing", "video_content_withheld", "video_job_unrecorded"],
   invalid_api_key: ["api_key_disabled", "malformed_authorization_header", "missing_api_key"],
-  invalid_request_field: ["api_forward_invalid", "audio_output_limit", "count_tokens_request_rejected", "duplicate_form_field", "embedding_batch_too_large", "gateway_memory_insufficient", "input_reference_too_large", "invalid_content_encoding", "invalid_continuation_reference", "invalid_form_field", "invalid_generation_config", "invalid_idempotency_key", "invalid_input_reference", "invalid_limit", "invalid_models", "invalid_multipart", "invalid_protocol_request", "invalid_seconds", "invalid_size", "invalid_stream_options", "invalid_variant", "lane_duplicate_key", "multipart_form_required", "prompt_required", "prompt_too_long", "query_credentials_unsupported", "too_many_form_fields", "translation_invalid_request"],
+  invalid_request_field: ["api_forward_invalid", "audio_output_limit", "count_tokens_request_rejected", "duplicate_form_field", "embedding_batch_too_large", "gateway_memory_insufficient", "input_reference_too_large", "invalid_content_encoding", "invalid_continuation_reference", "invalid_form_field", "invalid_generation_config", "invalid_idempotency_key", "invalid_input_reference", "invalid_limit", "invalid_models", "invalid_multipart", "invalid_order", "invalid_protocol_request", "invalid_seconds", "invalid_size", "invalid_stream_options", "invalid_variant", "lane_duplicate_key", "multipart_form_required", "noncanonical_size", "prompt_required", "prompt_too_long", "query_credentials_unsupported", "seconds_required", "too_many_documents", "too_many_form_fields", "too_many_inputs", "translation_invalid_request", "unsupported_encoding_format", "unsupported_request_value", "unsupported_variant"],
   key_rate_limit: ["free_disconnect_throttled"],
   model_not_found: ["model_at_lane"],
   no_available_provider: ["all_endpoints_in_recovery"],
   not_found: ["continuation_not_found", "video_not_found"],
   provider_at_capacity: ["provider_capacity_or_quote_unavailable"],
-  request_exceeds_cost_ceiling: ["output_limit_exceeds_reservation", "reservation_cannot_cover_output"],
+  request_exceeds_cost_ceiling: ["output_limit_exceeds_reservation", "request_exceeds_reservation", "reservation_cannot_cover_output"],
   request_refused_by_routes: ["provider_request_rejected"],
   routing_invalid: ["routing_ambiguous", "routing_unknown_provider"],
-  service_unavailable: ["auth_snapshot_expired", "billing_admission_unavailable", "billing_finalize_failed", "continuation_lookup_unavailable", "request_body_store_unavailable", "routing_default_invalid", "tool_call_id_lookup_unavailable", "video_source_unavailable", "video_store_unavailable"],
+  service_unavailable: ["auth_snapshot_expired", "billing_admission_unavailable", "billing_finalize_failed", "continuation_lookup_unavailable", "provider_recovery_cooldown", "request_body_store_unavailable", "routing_default_invalid", "tool_call_id_lookup_unavailable", "tool_call_id_store_unavailable", "video_source_unavailable", "video_store_unavailable"],
   unsupported_parameter: ["count_tokens_translation_unsupported", "count_tokens_unsupported", "lane_continuation_unsupported", "lane_tool_handles_unsupported", "request_trust_policy_rejected", "streaming_unsupported", "translation_unsupported_audio", "translation_unsupported_builtin_tool", "translation_unsupported_candidates", "translation_unsupported_continuation", "translation_unsupported_feature", "translation_unsupported_file", "translation_unsupported_image_url", "translation_unsupported_logprobs", "translation_unsupported_value", "unsupported_hosted_tool", "unsupported_input_reference", "unsupported_long_context", "unsupported_request_field", "unsupported_response_format", "unsupported_service_tier"],
   upstream_body_incomplete: ["upstream_stream_empty", "upstream_stream_incomplete", "upstream_stream_interrupted"],
-  upstream_error: ["invalid_upstream_json", "invalid_upstream_protocol", "invalid_upstream_response", "invalid_upstream_stream", "translation_invalid_upstream", "translation_invalid_upstream_arguments", "upstream_account_refused", "upstream_answer_exceeds_limit", "upstream_answer_refused", "upstream_auth_failed", "upstream_body_limit", "upstream_content_forbidden", "upstream_content_redirects", "upstream_content_too_large", "upstream_content_unavailable", "upstream_frame_limit", "upstream_media_unavailable", "upstream_no_image", "upstream_rejected", "upstream_stream_invalid", "upstream_stream_limit", "upstream_stream_type", "upstream_trust_policy_rejected", "upstream_usage_exceeds_limit", "upstream_usage_missing"],
+  upstream_error: ["invalid_upstream_json", "invalid_upstream_protocol", "invalid_upstream_response", "invalid_upstream_stream", "invalid_vendor_call", "translation_invalid_upstream", "translation_invalid_upstream_arguments", "upstream_account_refused", "upstream_answer_exceeds_limit", "upstream_answer_refused", "upstream_auth_failed", "upstream_body_limit", "upstream_content_forbidden", "upstream_content_redirects", "upstream_content_too_large", "upstream_content_unavailable", "upstream_frame_limit", "upstream_media_too_large", "upstream_media_unavailable", "upstream_no_image", "upstream_rejected", "upstream_stream_invalid", "upstream_stream_limit", "upstream_stream_type", "upstream_tool_call_ids_too_large", "upstream_trust_policy_rejected", "upstream_usage_exceeds_limit", "upstream_usage_missing"],
+  video_not_ready: ["video_not_finished"],
 };
 
 const PUBLIC = new Set<string>(PUBLIC_ERROR_CODE_SET);
@@ -95,7 +97,8 @@ export const PUBLIC_CODE_OF: ReadonlyMap<string, PublicErrorCodeName> = new Map(
 
 /**
  * The code a customer receives for the detailed code `code`: itself when it is public, else the code it folds into. A code
- * in neither is returned as it is; the ratchet keeps every customer-reachable code mapped, so that is only an internal one.
+ * in neither is returned as it is: the ratchet reads every code a gateway or entry error can carry (rule 10) and holds it
+ * to this map, so such a code is internal, a record code, or the console's own.
  */
 export function publicCode(code: string): string {
   return PUBLIC.has(code) ? code : (PUBLIC_CODE_OF.get(code) ?? code);
@@ -115,6 +118,20 @@ export function isFoldedCode(code: string): boolean {
 }
 
 /**
+ * Codes that are neither public nor folded, passed on as they are, each with its reason: the code of a request record a
+ * customer reads in Activity, where it says what was charged (ruled 2026-12-14). An error body carries one only as the 499
+ * written for a client that has already left, which nobody reads. The error-categories ratchet holds every other code a
+ * gateway or entry error can carry to the public set (rule 10).
+ */
+export const RECORD_CODES: Readonly<Record<string, string>> = {
+  billing_finalize_delayed: "the answer was delivered; its charge is settled later",
+  client_left_complete: "the client left after the whole answer was sent, and was charged for it",
+  client_left_partial: "the client left during the answer, and was charged for what was sent",
+  client_left_unread: "the client left before reading the answer",
+  early_disconnect_zero_cost: "the client left before any cost, and was charged nothing",
+};
+
+/**
  * Every `metadata.limit_source` a gateway or entry error may carry: which limit refused the request (ruled
  * 2026-12-14). Not an error code, so it is not folded; a closed list all the same, which docs/api-errors.md names and
  * the error-categories ratchet holds to the sites (rule 9).
@@ -132,8 +149,9 @@ export const LIMIT_SOURCES: readonly string[] = [
   "provider_availability",
   "provider_rate_limit",
   "request_output_limit",
-  "restored tool-call ids exceeded the API request limit",
+  "restored_tool_call_ids",
   "stack_capacity",
   "workspace_balance",
   "workspace_debt",
+  "workspace_rate_limit",
 ];

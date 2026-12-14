@@ -15,6 +15,7 @@
  */
 
 import type { TrafficEvidenceWire } from "@gray/control";
+import { attemptTtftHolds, ttftMsHolds, type AttemptTtftMs, type RequestTtftMs } from "@gray/perf-metrics";
 import { type OutputCheck, type ToolCallCheck, isOutputCheck, isToolCallCheck } from "@gray/protocol";
 
 /** The answer checks' words with the row that carries them, for the packages that read a row (@gray/lane-wire). */
@@ -63,7 +64,7 @@ export interface RequestIndexRow {
   readonly finishedMs: number;
   readonly durationMs: number;
   readonly ttfbMs: number | null;
-  readonly ttftMs: number | null;
+  readonly ttftMs: RequestTtftMs | null;
   readonly origin: Origin;
   readonly method: string;
   readonly path: string;
@@ -321,13 +322,18 @@ export interface RouteAttempt {
    * them are alike: how it counted for its route (`SUPPLIER_OUTCOMES`; absent: not counted), whether it was a streaming
    * attempt (its upstream's form, not its rank key's: a buffered request whose upstream streamed is one), its own time
    * to first token (a stream's first content since the attempt started), how long it took from its start to its end (a
-   * stream's: the answer's end), and the output tokens it
-   * was charged, reasoning included (absent when it was not charged). Within `ATTEMPT_MEASURE_MAX_MS` and `ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS`,
-   * the time to first token no later than the end (`attemptMeasuresHold`), or none of the five.
+   * stream's: the answer's end), and the output tokens its output speed counts: those it was charged, reasoning
+   * included, on a text answer whose tokens all came after its first content or that had none (absent when it was not
+   * charged, or its speed cannot be told from it: image or audio output, reasoning before its first content;
+   * docs/live-speed.md "Output tokens and reasoning"). A model API's attempt (embeddings, rerank, image, audio, video;
+   * apis/hold.ts) may carry the output tokens it was charged, but it has no time to first token and its category
+   * (`performanceCategory`) reads no tokens: it adds no tokens and no decode time to any rollup. Within
+   * `ATTEMPT_MEASURE_MAX_MS` and `ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS`, the time to first token no later than the end
+   * (`attemptMeasuresHold`), or none of the five.
    */
   readonly supplierOutcome?: SupplierOutcome;
   readonly streamed?: boolean;
-  readonly ttftMs?: number;
+  readonly ttftMs?: AttemptTtftMs;
   readonly durationMs?: number;
   readonly outputTokens?: number;
   /**
@@ -485,14 +491,50 @@ export function attemptMeasuresHold(m: { readonly [K in keyof AttemptMeasures]?:
   if (m.supplierOutcome !== undefined && !isSupplierOutcome(m.supplierOutcome)) return false;
   if (m.streamed !== undefined && typeof m.streamed !== "boolean") return false;
   if (!count(m.ttftMs, ATTEMPT_MEASURE_MAX_MS) || !count(m.durationMs, ATTEMPT_MEASURE_MAX_MS) || !count(m.outputTokens, ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS)) return false;
-  return m.ttftMs === undefined || m.durationMs === undefined || (m.ttftMs as number) <= (m.durationMs as number);
+  // The one rule of an attempt's time to first token (@gray/perf-metrics `attemptTtftHolds`), where the attempt says its duration.
+  return m.ttftMs === undefined || m.durationMs === undefined || attemptTtftHolds(m.ttftMs, m.durationMs as number);
 }
 
 /**
- * The measures of `o` that are there (a member null or absent is not), all of them when they hold, else none; with them
- * `inSession` when it is a boolean (anything else leaves it out, never the measures).
+ * What a writer hands `attemptMeasuresOf`: the five measures and `inSession`, each by name. Every member is required
+ * (say `undefined` or `null` for one that is not there), so a dictionary, a value read from JSON, and an object whose
+ * type leaves a member out are no argument: the time to first token comes in only as the `AttemptTtftMs` it was measured
+ * as, through this one member. A reader of a row or a wire document reads unknown keys itself and checks them
+ * (`parseRouteAttempts` here, @gray/lane-wire `routeAttemptOf`).
  */
-export function attemptMeasuresOf(o: { readonly [K in keyof AttemptMeasures]?: unknown }): AttemptMeasures {
+export interface AttemptMeasuresGiven {
+  readonly supplierOutcome: SupplierOutcome | null | undefined;
+  readonly streamed: boolean | null | undefined;
+  readonly ttftMs: AttemptTtftMs | null | undefined;
+  readonly durationMs: number | null | undefined;
+  readonly outputTokens: number | null | undefined;
+  readonly inSession: boolean | null | undefined;
+}
+
+/**
+ * The measures a writer gives that are there (a member null or undefined is not), all of them when they hold, else none;
+ * with them `inSession` when it is a boolean (anything else leaves it out, never the measures). It reads the six named
+ * members and nothing else of its argument.
+ */
+export function attemptMeasuresOf(given: AttemptMeasuresGiven): AttemptMeasures {
+  const { supplierOutcome, streamed, ttftMs, durationMs, outputTokens, inSession } = given;
+  const present: AttemptMeasures = {
+    ...(supplierOutcome === undefined || supplierOutcome === null ? {} : { supplierOutcome }),
+    ...(streamed === undefined || streamed === null ? {} : { streamed }),
+    ...(ttftMs === undefined || ttftMs === null ? {} : { ttftMs }),
+    ...(durationMs === undefined || durationMs === null ? {} : { durationMs }),
+    ...(outputTokens === undefined || outputTokens === null ? {} : { outputTokens }),
+  };
+  if (!attemptMeasuresHold(present)) return {};
+  return typeof inSession === "boolean" ? { ...present, inSession } : present;
+}
+
+/**
+ * The measures an attempt read from a queue row says, as `attemptMeasuresOf` keeps a writer's: all of them when they
+ * hold (`attemptMeasuresHold`), else none. The only reader of measures by unknown key in this package, and not exported:
+ * what it returns was checked member by member, so its time to first token is one again.
+ */
+function measuresFrom(o: Record<string, unknown>): AttemptMeasures {
   const present = Object.fromEntries(ATTEMPT_MEASURES.flatMap((k) => (o[k] === undefined || o[k] === null ? [] : [[k, o[k]]])));
   if (!attemptMeasuresHold(present)) return {};
   return typeof o.inSession === "boolean" ? { ...(present as AttemptMeasures), inSession: o.inSession } : (present as AttemptMeasures);
@@ -774,6 +816,14 @@ export function parseRow(v: unknown, onEntryDropped?: () => void, options?: Pars
       continue;
     }
     const value = o[c.key];
+    if (c.key === "ttftMs") {
+      // A request's time to first token is a whole number of milliseconds, 0 or more (@gray/perf-metrics `ttftMsHolds`).
+      // A value that is none (-1, 1.5, NaN, a string) is not the row's fault: the row keeps everything else it says, its
+      // charge too, and goes without the figure. Read before the column's own check, which would refuse the row for it,
+      // and gray-jobs then the whole message with the rows beside it.
+      out.ttftMs = ttftMsHolds(value) ? value : null;
+      continue;
+    }
     if (value === null || value === undefined) {
       if (!c.nullable) throw new InvalidRow(c.key, "is required");
       out[c.key] = null;
@@ -1002,7 +1052,7 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
     const outputCheck = o.outputCheck ?? null;
     if (outputCheck !== null && !isOutputCheck(outputCheck)) throw new InvalidRow(`routeAttempts[${i}].outputCheck`, "must be an output check");
     const protocol = column("text", `routeAttempts[${i}].protocol`, o.protocol) as string;
-    const measures = attemptMeasuresOf(o);
+    const measures = measuresFrom(o);
     return {
       endpointId: column("text", `routeAttempts[${i}].endpointId`, o.endpointId) as string,
       model: column("text", `routeAttempts[${i}].model`, o.model) as string,

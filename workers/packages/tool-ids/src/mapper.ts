@@ -40,10 +40,13 @@ export const CODES = {
   unvouched: "upstream_failed_with_unvouched_tool_ids",
 } as const;
 
+/** The codes a failure of the answer's ids ends with (`gateway_capacity` when the isolate holds too much). */
+export type ToolIdFailureCode = typeof CODES.rewriteIncomplete | typeof CODES.tooLarge | "gateway_capacity";
+
 /** A failure of the answer's ids: the answer fails with `code`, not charged. */
 export class ToolIdFailure extends Error {
-  readonly code: string;
-  constructor(code: string, message: string = code) {
+  readonly code: ToolIdFailureCode;
+  constructor(code: ToolIdFailureCode, message: string = code) {
     super(message);
     this.name = "ToolIdFailure";
     this.code = code;

@@ -184,8 +184,12 @@ export function record(run: ApiRunCore, status: number, outcome: RequestOutcome,
     await emitRecord({ record: ended, sinks, content: confidentialContent(), service: run.deps.service, evidence: run.traffic.buffer.wire(), delivery });
     await receipt;
     // The lane's sinks buffer: the request's point and service events exist from here on (lane/remote/sinks.ts).
-    await flushSinks(run.deps.sinks as unknown as { flush?: () => Promise<unknown> });
-  })().catch(() => {});
+    await flushSinks(run.deps.sinks as unknown as { flush?: () => Promise<unknown> }, run.requestId);
+  })().catch((error: unknown) => {
+    // The record's own sends never throw; anything else that fails here would lose the request's record without a
+    // trace. Only the error's name is logged: its message can carry a URL or request content.
+    emitStructuredLog({ level: "error", event: "record_pipeline_failed", request_id: run.requestId, code: error instanceof Error ? error.name : "unknown" }, { stream: "error" });
+  });
   run.ctx.waitUntil(emitted);
 }
 

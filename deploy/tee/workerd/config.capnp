@@ -110,6 +110,7 @@ __EXTRA_TLS_BINDINGS__          ( name = "GUEST_AGENT_URL", text = "__GUEST_AGEN
           ( name = "BODY_PARSE_MAX_BYTES", text = "__BODY_PARSE_MAX_BYTES__" ),
           ( name = "BODY_RAW_MAX_BYTES", text = "__BODY_RAW_MAX_BYTES__" ),
           ( name = "LANE_POLICY_STEP_MS", text = "__LANE_POLICY_STEP_MS__" ),
+          ( name = "UPSTREAM_ATTEMPT_SECONDS", text = "__UPSTREAM_ATTEMPT_SECONDS__" ),
           ( name = "LANE_POLICY_FUEL_PER_MS", text = "__LANE_POLICY_FUEL_PER_MS__" ),
           ( name = "LANE_POLICY_OVERHEAD_MS", text = "__LANE_POLICY_OVERHEAD_MS__" ),
           ( name = "LANE_SCHEDULER_PICK_MS", text = "__LANE_SCHEDULER_PICK_MS__" ),__PEER_BINDINGS__

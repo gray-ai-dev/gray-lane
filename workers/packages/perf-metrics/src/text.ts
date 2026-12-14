@@ -2,72 +2,16 @@
  * Streamed text (docs/utility-routing.md "The long record"): availability, the TTFT histogram and decode throughput of
  * a route's text answers. The plain sums (`TextSums`) and the decayed history (`TextHistory`) keep the long record's
  * member names, so @gray/routing's `RecordDelta` and `LongRecord` are these shapes and reach them without a copy.
+ *
+ * `@gray/perf-metrics/text`: the aggregation. Its figures hold the measured decode speed (`DecodeTokensPerSecond`,
+ * tokens over decode time, made by mint.ts), so only the readers scripts/import-boundaries.config.mjs lists import it;
+ * the shapes are text-data.ts, the page's precision display.ts.
  */
+import { countOutcome, textSumsEmpty, type TextDecay, type TextFigures, type TextHistory, type TextSums } from "./text-data.ts";
+import { decodeTokensPerSecond } from "./mint.ts";
 import { periodFigures } from "./period.ts";
-import { bucketQuantile, bucketWeight, decayFactor, decodeTokensPerSecond, later, mergedBuckets, scaled, successFraction, ttftBucket, withBucket, type Buckets } from "./statistics.ts";
-import type { CountedOutcome, Points, Series } from "./types.ts";
-
-/** What attempts add up to: successes, counted failures, the throughput samples' tokens, decode ms and count, TTFT counts. */
-export interface TextSums {
-  readonly s: number;
-  readonly f: number;
-  readonly tokens: number;
-  readonly decodeMs: number;
-  readonly n: number;
-  readonly ttft: Buckets;
-}
-
-/** The decayed sums, each group with its own clock (null before its first merge), and the samples ever merged. */
-export interface TextHistory {
-  readonly avail: Readonly<{ s: number; f: number; at: number | null }>;
-  readonly tps: Readonly<{ tokens: number; decodeMs: number; n: number; at: number | null }>;
-  readonly ttft: Readonly<{ buckets: Buckets; at: number | null }>;
-  readonly ttftCount: number;
-  readonly tpsCount: number;
-}
-
-/** Each group's half-life and floor. */
-export interface TextDecay {
-  readonly halfLifeAvailMs: number;
-  readonly floorAvail: number;
-  readonly halfLifeTpsMs: number;
-  readonly floorTps: number;
-  readonly halfLifeTtftMs: number;
-  readonly floorTtft: number;
-}
-
-/**
- * The figures: the sums, the TTFT p50, p90 and p99 (weighted nearest rank, null without a TTFT), the samples (of a
- * history: every one ever merged), tokens a second over decode time, and the share of successes. Unrounded.
- */
-export interface TextFigures {
-  readonly s: number;
-  readonly f: number;
-  readonly tokens: number;
-  readonly decodeMs: number;
-  readonly ttftP50: number | null;
-  readonly ttftP90: number | null;
-  readonly ttftP99: number | null;
-  readonly ttftCount: number;
-  readonly tpsCount: number;
-  readonly decodeTokensPerSecond: number | null;
-  readonly successFraction: number | null;
-}
-
-/**
- * `sums` with one more `outcome`: a success in `s`, a failure in `f`, an ignored one not at all (`sums` itself). The
- * other members, and their order, are those of `sums`.
- */
-export function countOutcome(sums: TextSums, outcome: CountedOutcome): TextSums {
-  if (outcome === "success") return { ...sums, s: sums.s + 1 };
-  if (outcome === "failure") return { ...sums, f: sums.f + 1 };
-  return sums;
-}
-
-/** Whether `sums` adds nothing: no outcome, no throughput sample, no TTFT (tokens and decode ms alone are no sample). */
-export function textSumsEmpty(sums: TextSums): boolean {
-  return sums.s === 0 && sums.f === 0 && sums.n === 0 && sums.ttft.length === 0;
-}
+import { bucketQuantile, bucketWeight, decayFactor, decayFactorBelowFloor, later, mergedBuckets, scaled, successFraction, ttftBucket, withBucket } from "./statistics.ts";
+import type { Points, Series } from "./types.ts";
 
 /**
  * `sums` with one observation. A success counts once in `s`; with a TTFT, one in its bucket (`ttftBucket`, which throws
@@ -123,8 +67,9 @@ function textFigures(sums: TextSums): TextFigures {
 /**
  * `increment` merged into `prior` at `atMs`. Each group the increment has something for (availability `s` or `f`,
  * throughput `n`, TTFT a bucket) is decayed over the time since its own last merge by its own half-life, never below its
- * floor (`decayFactor`), then the increment is added and its clock becomes the later of its own and `atMs`; every other
- * group is left as the very object it was, its clock too. The cumulative counts grow by the increment's samples, each
+ * floor (`decayFactor`); with `floorHalfLifeTpsMs`, a throughput group that has counted `floorTps` samples in all also
+ * decays below its floor, by that half-life (`decayFactorBelowFloor`). Then the increment is added and its clock becomes
+ * the later of its own and `atMs`; every other group is left as the very object it was, its clock too. The cumulative counts grow by the increment's samples, each
  * TTFT bucket's count in ascending order. An empty increment gives back `prior` itself. A new history otherwise; `prior`
  * is left as it is.
  */
@@ -136,7 +81,11 @@ function mergeText(prior: TextHistory, increment: TextSums, atMs: number, rules:
     avail = { s: scaled(avail.s, g, increment.s), f: scaled(avail.f, g, increment.f), at: later(avail.at, atMs) };
   }
   if (increment.n > 0) {
-    const g = decayFactor(tps.n, tps.at, atMs, rules.halfLifeTpsMs, rules.floorTps);
+    const below = rules.floorHalfLifeTpsMs;
+    const g =
+      below !== undefined && tpsCount >= rules.floorTps
+        ? decayFactorBelowFloor(tps.n, tps.at, atMs, rules.halfLifeTpsMs, rules.floorTps, below, rules.floorMinTps)
+        : decayFactor(tps.n, tps.at, atMs, rules.halfLifeTpsMs, rules.floorTps);
     tps = { tokens: scaled(tps.tokens, g, increment.tokens), decodeMs: scaled(tps.decodeMs, g, increment.decodeMs), n: scaled(tps.n, g, increment.n), at: later(tps.at, atMs) };
     tpsCount += increment.n;
   }
@@ -167,7 +116,7 @@ function decayedTextFigures(state: TextHistory): TextFigures {
 }
 
 /** The streamed-text series. Each `empty` and `emptyDecayed` is a new object, its arrays too. */
-export const streamedText: Series<"streamedText", TextSums, TextHistory, TextDecay, TextFigures> = {
+const streamedText: Series<"streamedText", TextSums, TextHistory, TextDecay, TextFigures> = {
   kind: "streamedText",
   empty: (): TextSums => ({ s: 0, f: 0, tokens: 0, decodeMs: 0, n: 0, ttft: [] }),
   add: addText,
@@ -179,3 +128,11 @@ export const streamedText: Series<"streamedText", TextSums, TextHistory, TextDec
   decayedFigures: decayedTextFigures,
 };
 Object.freeze(streamedText);
+
+/**
+ * The series' operations, each by name, for the readers that aggregate (scripts/import-boundaries.config.mjs names them:
+ * routing's long record, the request index's rollup and the Console's performance store). The series object itself
+ * stays here, so no reader can hand the whole of it on: `import * as streamedText from "@gray/perf-metrics/text"` and
+ * call `streamedText.add(...)`.
+ */
+export const { empty, add, plus, figures, period, emptyDecayed, mergeDecayed, decayedFigures } = streamedText;

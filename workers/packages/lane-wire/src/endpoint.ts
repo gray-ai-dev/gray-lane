@@ -431,9 +431,21 @@ export function filedRestDtoOf(rest: FiledRest): FiledRestDto {
   };
 }
 
-export function outcomeMeasureOf(dto: OutcomeMeasureDto): OutcomeMeasure {
+/**
+ * A wire measure as the shard takes it, or nothing when it is no measure (@gray/endpoint `validMeasure`, the rule the
+ * shard applies too). The schema bounds each member alone, so a time to first token past the attempt's latency passes it
+ * and stops here: the release or note it rode on is kept and counts unmeasured, as one sent without a measure does.
+ */
+export function outcomeMeasureOf(dto: OutcomeMeasureDto): OutcomeMeasure | undefined {
   const four = [asNumber(dto[0], "measure.latency"), dto[1] === null ? null : asNumber(dto[1], "measure.ttft"), asNumber(dto[2], "measure.output_tokens"), dto[3]] as const;
-  return dto.length === 5 ? [...four, dto[4] === 1n ? 1 : 0] : four;
+  const measure: readonly unknown[] = dto.length === 5 ? [...four, dto[4] === 1n ? 1 : 0] : four;
+  return validMeasure(measure) ? measure : undefined;
+}
+
+/** A release's or a note's `measure` member from the wire's: there when the wire's is a measure (`outcomeMeasureOf`). */
+function measureOfDto(dto: OutcomeMeasureDto | undefined): { readonly measure?: OutcomeMeasure } {
+  const measure = dto === undefined ? undefined : outcomeMeasureOf(dto);
+  return measure === undefined ? {} : { measure };
 }
 
 /**
@@ -555,7 +567,7 @@ export function endpointReleaseInputOf(dto: EndpointReleaseInputDto): ReleaseInp
     ...(dto.repeat === null ? {} : { repeat: dto.repeat }),
     ...(dto.refusal === null ? {} : { refusal: dto.refusal }),
     ...(dto.free_no_usage === null ? {} : { freeNoUsage: dto.free_no_usage }),
-    ...(dto.measure === undefined ? {} : { measure: outcomeMeasureOf(dto.measure) }),
+    ...measureOfDto(dto.measure),
     ...(dto.est === undefined ? {} : { est: [asNumber(dto.est[0], "est.u"), asNumber(dto.est[1], "est.c")] as const }),
     ...(dto.after_reset === true ? { afterReset: true } : {}),
     ...(dto.tokens === undefined ? {} : { tokens: asNumber(dto.tokens, "tokens") }),
@@ -607,7 +619,7 @@ export function endpointReleaseResultDtoOf(result: ReleaseResult): EndpointRelea
 }
 
 export function noteInputOf(dto: NoteInputDto): NoteInput {
-  return { permit: permitTokenOf(dto.permit), outcome: outcomeOf(dto.outcome), repeat: dto.repeat, ...(dto.measure === undefined ? {} : { measure: outcomeMeasureOf(dto.measure) }) };
+  return { permit: permitTokenOf(dto.permit), outcome: outcomeOf(dto.outcome), repeat: dto.repeat, ...measureOfDto(dto.measure) };
 }
 
 export function noteInputDtoOf(input: NoteInput): NoteInputDto {

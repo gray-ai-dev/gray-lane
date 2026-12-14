@@ -189,6 +189,16 @@ export interface AnswerIdHooks {
 }
 
 /** How reading the answer ended. */
+/** The codes a buffered answer's read fails with (the error-categories ratchet reads them, rule 10). */
+export type AnswerReadCode =
+  | "gateway_capacity"
+  | "invalid_upstream_json"
+  | "tool_call_id_rewrite_incomplete"
+  | "upstream_body_incomplete"
+  | "upstream_body_limit"
+  | "upstream_tool_call_ids_too_large"
+  | "upstream_trust_policy_rejected";
+
 export type AnswerRead =
   /**
    * The upstream ended with one strict JSON document; `projection` is what the end checks read, and `textCut` whether
@@ -197,7 +207,7 @@ export type AnswerRead =
   | { readonly kind: "complete"; readonly projection: Json; readonly textCut: boolean; readonly received: number }
   | {
       readonly kind: "failed";
-      readonly code: string;
+      readonly code: AnswerReadCode;
       readonly why: string;
       /** The tool gate's refusal, when it refused a call on the way (`upstream_trust_policy_rejected`). */
       readonly violation?: string;
@@ -586,7 +596,7 @@ export class AnswerRelay {
   }
 
   private failed(
-    code: string,
+    code: AnswerReadCode,
     why: string,
     supplierFailure: Extract<AnswerRead, { kind: "failed" }>["supplierFailure"],
     stillWorking: boolean,

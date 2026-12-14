@@ -1,3 +1,4 @@
+import { LANE_SNAPSHOT_KV_READ_MS } from "@gray/lane-wire";
 import { retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { REFERENCE_LARGEST_WINDOW } from "@gray/holds";
@@ -990,15 +991,15 @@ export function snapshotTiming(cfg: GatewayConfig, options?: { readonly lane?: b
   let ranking = rankingConfigs.get(cfg);
   if (ranking === undefined) rankingConfigs.set(cfg, (ranking = rankingConfigOf(endpointSettings(cfg))));
   // On the main gateway, `ReplicaSource` hedges across SNAPSHOT_SOURCES replicas/ConfigDO spaced by `configHedgeMs`
-  // (2 * 1 s + 5 s = 7 s). On the confidential lane, `lane-bridge` queries the same 3 sources sequentially (up to
-  // 3 * 5 s = 15 s inside `LANE_BRIDGE_CALL_MS = 20 s`), so abandoning at 7 s causes duplicate concurrent bridge calls
-  // during slow spells (Z21b staging 19:02Z: `snapshot_check_abandoned after 7211 ms`).
+  // (2 * 1 s + 5 s = 7 s). On the confidential lane, `lane-bridge` queries the same 3 sources sequentially, then its KV
+  // copy (up to 3 * 5 s + 2 s = 17 s inside `LANE_BRIDGE_CALL_MS = 20 s`, `LANE_SNAPSHOT_KV_READ_MS`), so abandoning at 7 s
+  // causes duplicate concurrent bridge calls during slow spells (a staging slow spell: `snapshot_check_abandoned after 7211 ms`).
   // Parity assumption: this formula assumes the bridge's `CONFIG_CALL_TIMEOUT_MS` equals the entry's (both default to
   // 5,000 ms in @gray/config); if the bridge is raised above the entry's value, raise the entry's to match so
   // `checkMaxMs` does not abandon an in-flight bridge check early.
   const checkMaxMs =
     options?.lane === true
-      ? SNAPSHOT_SOURCES * cfg.configCallTimeoutMs + 1_000
+      ? SNAPSHOT_SOURCES * cfg.configCallTimeoutMs + LANE_SNAPSHOT_KV_READ_MS + 1_000
       : (SNAPSHOT_SOURCES - 1) * cfg.configHedgeMs + cfg.configCallTimeoutMs;
   return {
     checkMs: cfg.configVersionCheckMs,

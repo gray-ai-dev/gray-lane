@@ -51,7 +51,8 @@ import { runRoute } from "./attempts.ts";
 import { laneRoutes } from "./lane.ts";
 import { COUNT_REPEAT_WAIT_MS, countUnavailable, countedValue, summarizeCountTokenSkips } from "./pure.ts";
 import { renderSuccess, renderError, atEntry, closeRate, checkKeyRate, skipRoute, sleepMs } from "./record.ts";
-import { type CountRunCore, COUNT_MAX_DEADLINE_MS } from "./state.ts";
+import { type CountRunCore, COUNT_MAX_ATTEMPTS, COUNT_MAX_DEADLINE_MS } from "./state.ts";
+import { takeWorkspaceCount } from "./workspace-limit.ts";
 import { resolveToolIds, issuerRoutes } from "./tool-ids.ts";
 
 export async function serveRequest(run: CountRunCore): Promise<Response> {
@@ -284,7 +285,14 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     return forwardToEntry(run, entry, received);
   }
 
-  // 9. Key rate limit + shard revocation check before routing/policy/upstream (fail-closed).
+  // 9. The workspace's token-count limit (workspace-limit.ts), then the key rate limit + shard revocation check before
+  // routing/policy/upstream (fail-closed). A refused count reaches neither the account shard nor a provider.
+  const workspaceRefused = takeWorkspaceCount(key.workspaceId, clock());
+  if (workspaceRefused !== null) {
+    // Not counted against the key's minute at its end either: a flood refused here makes no account shard call.
+    run.rateOpen = false;
+    return renderError(run, workspaceRefused, "key_rate");
+  }
   run.rateOpen = false;
   const rateRefused = await checkKeyRate(run, snapshot, key, true);
   if (rateRefused !== null) {
@@ -408,7 +416,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   // Often only one of a model's routes counts: on 2026-12-12 and 13 it answered a retry within a second, and the count
   // had ended 502 with nothing else to ask.
   const deadline = clock() + Math.min(cfg.nonStreamTotalMs, COUNT_MAX_DEADLINE_MS);
-  const maxAttempts = Math.max(1, cfg.retryMaxAttempts);
+  const maxAttempts = Math.min(COUNT_MAX_ATTEMPTS, Math.max(1, cfg.retryMaxAttempts));
   const attempted = new Set<string>();
   const repeatedConnect = new Set<string>();
   let failedOwner: string | null = null;

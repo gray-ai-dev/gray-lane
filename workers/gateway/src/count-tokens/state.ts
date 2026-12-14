@@ -27,6 +27,12 @@ import type { RequestToolIds } from "../tool-ids.ts";
 /** Maximum total duration of a token-counting request: min(NON_STREAM_TOTAL_MS, 120s), matching count_tokens.rs. */
 export const COUNT_MAX_DEADLINE_MS = 120_000;
 
+/**
+ * Most routes one token count is sent to: the first and one fallback. A count costs Gray and the customer nothing, so
+ * each extra attempt is load on another provider account for free; generation keeps `RETRY_MAX_ATTEMPTS`.
+ */
+export const COUNT_MAX_ATTEMPTS = 2;
+
 /** Zero-usage counters reported to a lane relay scheduler after a token-counting attempt. */
 export const ZERO_LANE_USAGE = Object.freeze({
   input_tokens: 0n,

@@ -119,7 +119,7 @@ export function classifySettlementResult(input: SettleOutcomeClassificationInput
  * the matrix so callers cannot drift onto the wrong code (for example recording
  * `billing_finalize_failed` on a delivered background-settled answer).
  */
-export function resolveRecordErrorCode(decision: Pick<SettlementDeliveryDecision, "recordErrorCode">, callerCode: string | null): string | null {
+export function resolveRecordErrorCode<C extends string>(decision: Pick<SettlementDeliveryDecision, "recordErrorCode">, callerCode: C | null): C | "billing_finalize_delayed" | "billing_finalize_failed" | null {
   switch (decision.recordErrorCode) {
     case "none":
       return null;

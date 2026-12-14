@@ -15,16 +15,17 @@ import { AnswerRelay, keepsAnswerText, wholeAnswerWeight } from "../answer.ts";
 import { afterClientLeftDrainMs, ClientStream } from "../client.ts";
 import { Dispatcher, countedFailure } from "../dispatcher.ts";
 import { PASS_THROUGH, type StreamInspector, refusedAnswerChecks } from "../gate.ts";
-import { geminiImages } from "../image-usage.ts";
+import { answeredNonTextMedia, geminiImages, hasExtraCandidate } from "../image-usage.ts";
 import { completedResponse, keptWeight } from "../lane/codex.ts";
 import { ResponsesStateTap } from "../lane/responses-continuation.ts";
 import { peerEndVerdict } from "../lane/stack.ts";
-import { type LimitSource, readAnswer } from "../relay.ts";
+import { type LimitSource, type SettleCode, readAnswer } from "../relay.ts";
 import { ToolCallNames } from "../sinks.ts";
 import { AnswerIds, TOOL_ID_CODES, ToolIdFailure, releasesAny, clientBytes as toolIdClientBytes, upstreamValue } from "../tool-ids.ts";
 import { UPSTREAM_BODY_CHUNK_BYTES } from "../upstream.ts";
 import { type AnswerRun, answerFailed, defect, errorAnswer, recordCharged, streamFailure } from "./answer.ts";
-import { contentObserved, cutByDeadline, providerRef, upstreamEnded } from "./attempt-pure.ts";
+import type { AnswerFailureCode } from "./errors.ts";
+import { cutByDeadline, providerRef } from "./attempt-pure.ts";
 import { PEER_END_WAIT_MS, peerBillingMeta } from "./peer-end.ts";
 import { bufferedEnd, outputLimit, refusedOf, unreported } from "./settle-pure.ts";
 import { classifySettlementResult, deliveryStageOf, resolveRecordErrorCode, settlementDeliveryAction } from "./settlement-delivery.ts";
@@ -153,10 +154,10 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
     };
     const read = await current.read();
     // The body's read ended: the attempt's end, whatever its settlement adds after (r24).
-    attempt.readEndMs = clock();
+    attempt.timing.readEnded(clock());
     run.answer.heldBytes = Math.max(run.answer.heldBytes, current.heldMost);
     const failed = (
-      code: string,
+      code: AnswerFailureCode,
       reason: string,
       why: string,
       supplier: "timeout" | "upstream_error" | "invalid_response" | null,
@@ -203,7 +204,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         const error =
           read.code === "gateway_capacity"
             ? gatewayMemoryCapacityError()
-            : new ApiError(502, code).withMeta("limit_bytes", BigInt(read.limitSource === "request_output_limit" ? a.answerLimit : cfg.answerHeldMaxBytes)).withMeta("limit_source", source);
+            : new ApiError(502, code satisfies AnswerFailureCode).withMeta("limit_bytes", BigInt(read.limitSource === "request_output_limit" ? a.answerLimit : cfg.answerHeldMaxBytes)).withMeta("limit_source", source);
         failed(code, code, read.why, read.supplierFailure, {
           upstreamMayStillWork: read.upstreamMayStillWork,
           error,
@@ -289,6 +290,8 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
     // `Settlement::ModelRefused` is: a failure of its own (its handles not stored) is Gray's.
     const refusedFor = refusedOf(upstream, payload);
     if (upstream === "gemini") attempt.answeredImage = geminiImages(payload);
+    if (answeredNonTextMedia(upstream, payload)) attempt.answeredMedia = true;
+    if (hasExtraCandidate(upstream, payload)) attempt.multiCandidate = true;
     // A served answer's checks are read once it went out (its attempt closes before).
     let later: (() => AnswerChecks) | undefined;
     let delayedErrorCode: string | null = null;
@@ -325,7 +328,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
           delivery.retryOtherRoute &&
           delivery.holdAction === "keep_for_retry" &&
           delivery.bodyAction === "uncommitted_retry" &&
-          uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code), reason: settled.reason })
+          uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code satisfies SettleCode), reason: settled.reason })
         ) {
           return;
         }
@@ -452,7 +455,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   let handed: Response | null = null;
   const handOver = (r: Response) => (handed = r);
   const failed = (
-    code: string,
+    code: AnswerFailureCode,
     reason: string,
     why: string,
     supplier: "timeout" | "upstream_error" | "invalid_response" | null,
@@ -490,7 +493,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   const memoryLimit = cfg.bodyParseMaxBytes < a.answerLimit;
   const read = await readAnswer(response.body, Math.min(a.answerLimit, cfg.bodyParseMaxBytes), deadline, cfg.upstreamSilenceMs, run.presence, clock, run.retained, { share: run.answerShare, limit: heldLimit });
   // The body's read ended: the attempt's end, whatever its settlement adds after (r24).
-  attempt.readEndMs = clock();
+  attempt.timing.readEnded(clock());
   if (read.kind === "client_left") {
     // The client left and the answer did not end while the Worker could still read it (relay.ts `UpstreamReader`).
     attempt.controller.abort("client_left_unread");
@@ -559,6 +562,8 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   // The model's refusal (a Gemini upstream's) is delivered translated and uncharged, so it needs no usage.
   const refusedFor = refusedOf(upstream, payload);
   if (upstream === "gemini") attempt.answeredImage = geminiImages(payload);
+  if (answeredNonTextMedia(upstream, payload)) attempt.answeredMedia = true;
+  if (hasExtraCandidate(upstream, payload)) attempt.multiCandidate = true;
   const rawUsage = bufferedUsage(upstream, payload) ?? null;
   const reported = isObject(rawUsage) && parsedAnswer.usage !== null;
   // A translated answer is made into the client's before it is billed: a failure there is free (`translate_body`).
@@ -609,7 +614,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     const delivery = settlementDeliveryAction("buffered_json", deliveryStageOf(false, 0), classifySettlementResult(settled));
     if (!settled.ok) {
       if (delivery.retryOtherRoute && delivery.holdAction === "keep_for_retry" && delivery.bodyAction === "uncommitted_retry") {
-        return uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code), reason: settled.reason });
+        return uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code satisfies SettleCode), reason: settled.reason });
       }
       const recordCode = resolveRecordErrorCode(delivery, settled.code) ?? settled.code;
       commit(run, d, attempt);
@@ -695,7 +700,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   const upstream = a.protocol;
   let handed: Response | null = null;
   const handOver = (r: Response) => (handed = r);
-  const failed = (code: string, reason: string, why: string, supplier: "timeout" | "upstream_error" | "invalid_response" | null, extra: { upstreamMayStillWork?: boolean; error?: ApiError; limitSource?: LimitSource; releaseHold?: boolean } = {}): BufferedResult => {
+  const failed = (code: AnswerFailureCode, reason: string, why: string, supplier: "timeout" | "upstream_error" | "invalid_response" | null, extra: { upstreamMayStillWork?: boolean; error?: ApiError; limitSource?: LimitSource; releaseHold?: boolean } = {}): BufferedResult => {
     answerFailed(run, { attempt, relay: null, handOver, code, reason, why, supplier, ...extra });
     return { kind: "response", response: handed! };
   };
@@ -731,8 +736,15 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
     heldLimit,
     inspector,
     billing,
-    onContentObserved: (at) => contentObserved(attempt, at),
-    onUpstreamEnd: (at) => upstreamEnded(attempt, at),
+    onEvents: (events) => {
+      for (const event of events) {
+        if (event.type !== "native") continue;
+        if (attempt.answeredMedia !== true && answeredNonTextMedia(event.protocol, event.payload)) attempt.answeredMedia = true;
+        if (attempt.multiCandidate !== true && hasExtraCandidate(event.protocol, event.payload)) attempt.multiCandidate = true;
+      }
+    },
+    onContentObserved: (at, start) => attempt.timing.contentObserved(at, start),
+    onUpstreamEnd: (at) => attempt.timing.readEnded(at),
   });
   switch (read.kind) {
     case "left": {
@@ -751,7 +763,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
       const source: LimitSource = read.limitSource;
       return failed(read.code, read.code, read.why, null, {
         upstreamMayStillWork: true,
-        error: read.code === "gateway_capacity" ? gatewayMemoryCapacityError() : new ApiError(502, read.code).withMeta("limit_bytes", BigInt(read.limitBytes)).withMeta("limit_source", source),
+        error: read.code === "gateway_capacity" ? gatewayMemoryCapacityError() : new ApiError(502, read.code satisfies AnswerFailureCode).withMeta("limit_bytes", BigInt(read.limitBytes)).withMeta("limit_source", source),
         ...(read.code === "gateway_capacity" ? {} : { limitSource: read.limitSource }),
       });
     }
@@ -792,6 +804,8 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   attempt.checks = run.deps.gate.responseChecks(a.contract, { protocol: upstream, body: payload });
   const verdict = run.deps.gate.inspectResponse(a.contract, { protocol: upstream, body: payload }, a.answerLimit);
   if (!inspected(run, verdict, true)) return uncommitted(defect(run, attempt, "upstream_trust_policy_rejected", false));
+  if (answeredNonTextMedia(upstream, payload)) attempt.answeredMedia = true;
+  if (hasExtraCandidate(upstream, payload)) attempt.multiCandidate = true;
   const rawUsage = bufferedUsage(upstream, payload) ?? null;
   const reported = isObject(rawUsage) && parsedAnswer.usage !== null;
   const settled = await settleAnswer(
@@ -807,7 +821,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   const delivery = settlementDeliveryAction("buffered_json", deliveryStageOf(false, 0), classifySettlementResult(settled));
   if (!settled.ok) {
     if (delivery.retryOtherRoute && delivery.holdAction === "keep_for_retry" && delivery.bodyAction === "uncommitted_retry") {
-      return uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code), reason: settled.reason });
+      return uncommitted({ ...defect(run, attempt, settled.code, false), error: new ApiError(502, settled.code satisfies SettleCode), reason: settled.reason });
     }
     const recordCode = resolveRecordErrorCode(delivery, settled.code) ?? settled.code;
     commit(run, d, attempt);

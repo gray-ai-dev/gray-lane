@@ -2,6 +2,7 @@
  * Opening and sending an attempt (`InferenceRun`, inference.ts): its permit, plan and body checks, the lane relay's or
  * the stack's part, the upstream body it is sent and the request to the upstream, egress or the peer.
  */
+import { AttemptTiming } from "../timing.ts";
 import type { BlockLease } from "@gray/endpoint";
 import { ApiError, ERROR_BODY_WAIT_MS, type Next, bareOutcome, classify, headerReader, stopOfSkip, upstreamUnavailable } from "@gray/errors";
 import { Overlay, geminiOperationUrl } from "@gray/protocol";
@@ -22,7 +23,7 @@ import { type BodyEdits, UPSTREAM_BODY_CHUNK_BYTES, type UpstreamBody, heldBody,
 import { abandonLease, attemptBound, classifyContext, endAttempt, failAttempt, gates, inSessionNow, issuerOf, laneCompositionRefused, noteAgentRefusal, noteFollowed, overlayFor, passRoute, startEvidence } from "./attempt.ts";
 import { type BodyLimitsRun, bodyEdits, laneForwardedFor, overVmLimit } from "./body-limits.ts";
 import { laneAttempt, laneCodexBuffered, laneOutcomeFor, lanePolicyStep, reportLaneNotSent } from "./lane-attempt.ts";
-import { peerReportsStream } from "./peer-end.ts";
+import { peerReportsStream } from "../lane/peer-model.ts";
 import { errorBody, unsentOutcome } from "./settle-pure.ts";
 import { peerCall, peerFailed, sendPeer, stackAttemptPlan, stackPlan, stackTap } from "./stack-peer.ts";
 import { laneEndpointKey, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
@@ -173,11 +174,13 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   d.sent(route, next);
   if (next !== "none") noteFollowed(run, next, backoffMs);
   const attemptZdrExpansion = stackPlan !== null && stackPlan.ok ? (stackPlan.expansion ?? undefined) : (directZdrExpansion ?? undefined);
+  const startedAt = clock();
   const attempt: Attempt = {
     route,
     index,
     permit,
-    startedAt: clock(),
+    startedAt,
+    timing: new AttemptTiming(startedAt),
     controller: new AbortController(),
     credential,
     issuer: null,

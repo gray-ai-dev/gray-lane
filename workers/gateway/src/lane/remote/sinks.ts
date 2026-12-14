@@ -399,13 +399,34 @@ export function remoteSinks(options: LaneSinksOptions): RemoteSinks {
 
 /**
  * Flush a request's sink buffer inside `waitUntil` (design v2 section C.10), never throwing: the
- * request has already answered, and a lost record must not turn into an unhandled rejection.
+ * request has already answered, and a lost record must not turn into an unhandled rejection. A flush
+ * that reports a failed send, or a foreign sink's flush that throws, is logged (`lane_sink_flush_failed`)
+ * under the request's id when the caller has one: the points and service events it held are lost.
  */
-export async function flushSinks(sinks: { readonly flush?: () => Promise<unknown> } | null): Promise<void> {
+export async function flushSinks(sinks: { readonly flush?: () => Promise<unknown> } | null, requestId: string | null = null): Promise<void> {
   if (sinks === null || sinks.flush === undefined) return;
+  const id = requestId === null ? {} : { request_id: requestId };
+  let report: unknown;
   try {
-    await sinks.flush();
-  } catch {
-    // `flush` already swallows its failures; this only guards a foreign sink implementation.
+    report = await sinks.flush();
+  } catch (error) {
+    // `RemoteSinks.flush` never throws; this guards a foreign sink implementation. Its name only, never its message.
+    emitStructuredLog({ level: "error", event: "lane_sink_flush_failed", ...id, failed: error instanceof Error ? error.name : "unknown" }, { stream: "error" });
+    return;
   }
+  if (typeof report !== "object" || report === null) return;
+  const r = report as Partial<Record<keyof LaneSinkFlush, unknown>>;
+  if (typeof r.failed !== "string") return;
+  // `failed` is a closed send name (`records_points`, `records_service_events`) or an error's name (`#sendPoints`).
+  emitStructuredLog(
+    {
+      level: "error",
+      event: "lane_sink_flush_failed",
+      ...id,
+      failed: r.failed,
+      ...(typeof r.points === "number" ? { points: r.points } : {}),
+      ...(typeof r.serviceEvents === "number" ? { service_events: r.serviceEvents } : {}),
+    },
+    { stream: "error" },
+  );
 }

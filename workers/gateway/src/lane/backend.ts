@@ -19,6 +19,8 @@ import {
   PEER_HOSTED_TOOL_WORDS,
   PEER_REFUSAL_STATUS,
   peerErrorHeadersOf,
+  PEER_READS_HEADER,
+  PEER_READS_MAX_LENGTH,
   peerReadsOf,
   stackTraceDtoOf,
   withoutConnReused,
@@ -428,6 +430,12 @@ class BackendRun {
     this.#key = key;
     this.#hop = hop;
     const reads = peerReadsOf(input.request.headers);
+    // A reads header longer than a stack VM reads is dropped whole (lane-wire `peerReadsOf`): every word then reads as
+    // absent, so say it rather than drop it silently (ruled 2026-12-14). The length and the limit, never the words.
+    const readsHeader = input.request.headers.get(PEER_READS_HEADER);
+    if (readsHeader !== null && readsHeader.length > PEER_READS_MAX_LENGTH) {
+      emitStructuredLog({ level: "warn", event: "lane_peer_reads_dropped", rid: input.envelope.rid, length: readsHeader.length, limit: PEER_READS_MAX_LENGTH }, { stream: "error" });
+    }
     this.#readsChecks = reads.has("checks");
     this.#readsReceiptRefused = reads.has("receipt_refused");
     this.#readsVendorEvent = reads.has("vendor_event");
@@ -720,7 +728,11 @@ class BackendRun {
         readonly isCount: boolean;
         readonly protocol: LaneProtocol;
         readonly route: StackRelayRoute;
-        readonly gateRequest: GateRequest | null;
+        /**
+         * The gate's contract of the request (`ToolGate.contract`: the request without its conversation), made here so
+         * the parsed body (`parsed.value`, up to the raw cap) is not rooted in the attempt's frame while it streams.
+         */
+        readonly contract: GateRequest | null;
       } {
     const input = this.#input;
     const { cfg, envelope, clock } = input;
@@ -823,7 +835,8 @@ class BackendRun {
       onRelayMaxBodyBytes: (headerValue) => input.state.observeRelayMaxBodyBytes?.(headerValue),
       onEgressMaxBodyBytes: (limitBytes) => input.state.noteEgressMaxBodyBytes?.(limitBytes),
     });
-    return { call, controller, timer, deadline, stream, isCount, protocol, route, gateRequest: parsed === null ? null : { request: parsed.canonical, body: parsed.value } };
+    const contract = parsed === null ? null : input.gate.contract({ request: parsed.canonical, body: parsed.value });
+    return { call, controller, timer, deadline, stream, isCount, protocol, route, contract };
   }
 
   async #attempt(): Promise<Ended> {
@@ -832,7 +845,7 @@ class BackendRun {
     // wait below holds neither (StackCall hands them to egress and the relay POST and keeps no reference).
     const prepared = this.#prepare();
     if ("outcome" in prepared) return prepared;
-    const { call, controller, timer, deadline, stream, isCount, protocol, route, gateRequest } = prepared;
+    const { call, controller, timer, deadline, stream, isCount, protocol, route, contract } = prepared;
     this.#call = call;
     // S25 across the hop: the follow-up says `dialed` once the feed shows a vendor attempt.
     void (async () => {
@@ -843,14 +856,19 @@ class BackendRun {
       const sent = await call.send();
       if (sent.kind === "aborted") return this.#failed(call, await call.decided(), controller.signal.reason === "attempt_deadline");
       if (sent.kind === "failed") return this.#failed(call, sent.outcome, false);
-      // Upstream accepted the request and began answering: release the large-body admission slot before
-      // potentially multi-minute SSE streaming so concurrent >4 MiB slots are not held by open streams.
+      // Upstream accepted the request and began answering: release the large-body admission slot and the request's
+      // JSON bytes (STACK_JSON_HELD_MAX_BYTES) before potentially multi-minute SSE streaming, so open streams hold
+      // neither and concurrent large requests are not refused (as inference/request-body.ts and apis/send.ts do).
       this.#input.share.releaseLargeBody();
+      this.#input.share.releaseJsonBody();
       if (isCount) return await this.#countTokens(call, sent.response, deadline);
-      if (stream) return await this.#relayStream(call, sent.response, deadline, gateRequest!);
-      if (protocol === "open_ai_responses" && route.vendor === "chatgpt_codex") return await this.#codex(call, sent.response, deadline, gateRequest!);
-      return await this.#buffered(call, sent.response, deadline, gateRequest!);
+      if (stream) return await this.#relayStream(call, sent.response, deadline, contract!);
+      if (protocol === "open_ai_responses" && route.vendor === "chatgpt_codex") return await this.#codex(call, sent.response, deadline, contract!);
+      return await this.#buffered(call, sent.response, deadline, contract!);
     } finally {
+      // Every other end (a refusal, an abort, an error) releases them too; both are idempotent.
+      this.#input.share.releaseLargeBody();
+      this.#input.share.releaseJsonBody();
       input.timers.clearTimeout(timer);
     }
   }
@@ -973,12 +991,12 @@ class BackendRun {
   }
 
   /** A stream (S24 released events), primed to its commit and relayed as `InferenceRun.relay` relays one. */
-  async #relayStream(call: StackCall, response: Response, deadline: number, gateRequest: GateRequest): Promise<Ended> {
+  async #relayStream(call: StackCall, response: Response, deadline: number, contract: GateRequest): Promise<Ended> {
     const { cfg, clock, protocol } = this.#input;
     const fragments: FragmentUse = protocol === "open_ai_responses" ? "repaired" : "forwarded";
-    // The lane's trust gate over the request as it keeps it after admission, as `InferenceRun.prime` and `openStream` build
-    // it: one inspector for the priming, a fresh one for the relay, which inspects the same frames again from the start.
-    const contract = this.#input.gate.contract(gateRequest);
+    // The lane's trust gate over `contract` (made in #prepare, the request as the gate keeps it after admission), as
+    // `InferenceRun.prime` and `openStream` build it: one inspector for the priming, a fresh one for the relay, which
+    // inspects the same frames again from the start.
     const inspector = (): StreamInspector => {
       try {
         return this.#input.gate.stream(contract, Number.MAX_SAFE_INTEGER, false, fragments);
@@ -1076,11 +1094,10 @@ class BackendRun {
   }
 
   /** A buffered answer, passed through `AnswerRelay` as `InferenceRun.nativeAnswer` passes one. */
-  async #buffered(call: StackCall, response: Response, deadline: number, gateRequest: GateRequest): Promise<Ended> {
+  async #buffered(call: StackCall, response: Response, deadline: number, contract: GateRequest): Promise<Ended> {
     const { cfg, clock, protocol } = this.#input;
     if (response.body === null) return this.#uncommitted(call);
     let pumped: Promise<void> = Promise.resolve();
-    const contract = this.#input.gate.contract(gateRequest);
     const answerInspector = this.#input.gate.answer(contract, protocol, Number.MAX_SAFE_INTEGER);
     const relay = new AnswerRelay({
       protocol,
@@ -1167,9 +1184,8 @@ class BackendRun {
   }
 
   /** A buffered Codex request (D129): the terminal event's `response`, as `InferenceRun.codexAnswer` answers it. */
-  async #codex(call: StackCall, response: Response, deadline: number, gateRequest: GateRequest): Promise<Ended> {
+  async #codex(call: StackCall, response: Response, deadline: number, contract: GateRequest): Promise<Ended> {
     const { cfg, clock, protocol } = this.#input;
-    const contract = this.#input.gate.contract(gateRequest);
     // The stream's inspector, for the checks of a stream that ends before its terminal event, gated as
     // `InferenceRun.codexAnswer` makes it (the whole stream is held for the client's one answer).
     let inspector: StreamInspector;

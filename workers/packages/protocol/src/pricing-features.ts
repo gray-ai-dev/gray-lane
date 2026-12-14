@@ -35,12 +35,75 @@ export interface RequestedPricingFeatures {
   readonly serviceTier: ServiceTierName | null;
   /** Distinct billable hosted tools declared by the request, in canonical `HOSTED_TOOL_NAMES` order. */
   readonly hostedTools: readonly RequestedHostedTool[];
+  /**
+   * How many times tools the vendor runs itself (search, fetch, code execution, file search, remote MCP servers, and any
+   * typed tool not known to run on the client) may run in the request, each adding its results to the billed input
+   * (`serverToolUsesOf`); 0 when it declares none. The hold adds an allowance per use to the body's bound.
+   */
+  readonly serverToolUses: number;
 }
 
 export const NO_PRICING_FEATURES: RequestedPricingFeatures = {
   serviceTier: null,
   hostedTools: [],
+  serverToolUses: 0,
 };
+
+/**
+ * Typed Anthropic tools that run on the client (computer use, bash, text editor, memory): their results come back in
+ * the next request's body, so the body still bounds the input. Every other typed tool is counted as run by the vendor.
+ */
+const ANTHROPIC_CLIENT_TOOL_PREFIXES = ["bash_", "text_editor_", "computer_", "memory_"] as const;
+
+/** OpenAI tool types that run on the client: a function, a custom tool, computer use, a local shell, apply_patch. */
+const OPENAI_CLIENT_TOOL_TYPES = new Set(["function", "custom", "computer_use_preview", "computer_use", "local_shell", "shell", "apply_patch"]);
+
+/** Most uses counted for one request: as `positiveCap` bounds a declared `max_uses`. */
+const SERVER_TOOL_USES_MAX = 10_000;
+
+/**
+ * How many times the request lets the vendor run tools that add input of their own
+ * (`RequestedPricingFeatures.serverToolUses`): each vendor-run tool counts its `max_uses` when it states one (Anthropic),
+ * else `DEFAULT_UNBOUNDED_TOOL_USES`, Gray's own bound for a tool with none (Anthropic documents no default limit for
+ * web fetch: platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool, "Max uses"); each remote MCP server
+ * (Anthropic `mcp_servers`, an OpenAI `mcp` tool) counts the same default; Chat `web_search_options` counts one search,
+ * as `extractPricingFeatures` holds it. An OpenAI Responses `max_tool_calls` caps the total. Conservative: a typed tool
+ * Gray does not know is counted as the vendor's. 0 when the request has none.
+ */
+export function serverToolUsesOf(protocol: Protocol, body: Json): number {
+  if (!isObject(body)) return 0;
+  const list = asArray(get(body, "tools")) ?? [];
+  const unbounded = Number(DEFAULT_UNBOUNDED_TOOL_USES);
+  let uses = 0;
+  if (protocol === "anthropic_messages") {
+    const servers = get(body, "mcp_servers");
+    if (Array.isArray(servers)) uses += servers.length * unbounded;
+    else if (servers !== undefined && servers !== null) uses += unbounded;
+    for (const entry of list) {
+      if (!isObject(entry)) continue;
+      const typ = asStr(get(entry, "type"))?.toLowerCase();
+      if (typ === undefined || typ === "custom" || ANTHROPIC_CLIENT_TOOL_PREFIXES.some((prefix) => typ.startsWith(prefix))) continue;
+      uses += positiveCap(get(entry, "max_uses")) ?? unbounded;
+    }
+  } else if (protocol === "open_ai_responses" || protocol === "open_ai_chat") {
+    if (protocol === "open_ai_chat") {
+      const wsOpt = get(body, "web_search_options");
+      if (wsOpt !== undefined && wsOpt !== null) uses += 1;
+    }
+    for (const entry of list) {
+      if (!isObject(entry)) continue;
+      const typ = asStr(get(entry, "type"))?.toLowerCase();
+      if (typ !== undefined && !OPENAI_CLIENT_TOOL_TYPES.has(typ)) uses += unbounded;
+    }
+    const cap = protocol === "open_ai_responses" ? positiveCap(get(body, "max_tool_calls")) : null;
+    if (cap !== null && uses > cap) uses = cap;
+  } else if (protocol === "gemini") {
+    for (const entry of list) {
+      if (isObject(entry) && Object.keys(entry).some((k) => k !== "functionDeclarations" && k !== "function_declarations")) uses += unbounded;
+    }
+  }
+  return Math.min(uses, SERVER_TOOL_USES_MAX);
+}
 
 /** Actual per-call billable hosted tool counts observed in an upstream answer. */
 export type HostedToolCalls = Readonly<Partial<Record<HostedToolName, bigint>>>;
@@ -54,6 +117,34 @@ export interface ResponseBillingMeta {
   readonly reportedTier: string | null;
   /** Actual hosted tool call counts observed in the answer (positive counts only). */
   readonly toolCalls: HostedToolCalls;
+  /**
+   * The answer shows a tool the vendor ran, priced per call or not (`StreamBillingObserver.finish`): a counted hosted
+   * tool call; an Anthropic server tool block or `server_tool_use` count; a Responses `*_call` item of a vendor-run tool;
+   * Chat web search annotations; Gemini grounding, executed code or `toolUsePromptTokenCount`. Present only when true.
+   */
+  readonly vendorToolRan?: true;
+}
+
+/** Responses `*_call` item types the client runs, not the vendor. */
+const RESPONSES_CLIENT_CALL_TYPES = new Set(["function_call", "custom_tool_call", "computer_call", "local_shell_call", "shell_call", "apply_patch_call"]);
+
+/** Whether a Responses output item is a call of a tool the vendor ran. */
+function responsesVendorCall(item: Json | undefined): boolean {
+  const typ = asStr(get(item, "type"));
+  return typ !== undefined && typ.endsWith("_call") && !RESPONSES_CLIENT_CALL_TYPES.has(typ);
+}
+
+/** Whether an Anthropic content block is a server tool's use or result (web search, fetch, code execution, MCP). */
+function anthropicServerBlock(block: Json | undefined): boolean {
+  const typ = asStr(get(block, "type"));
+  return typ !== undefined && (typ === "server_tool_use" || typ === "mcp_tool_use" || typ.endsWith("_tool_result"));
+}
+
+/** Whether an Anthropic usage reports any server tool request (`server_tool_use`, every counter). */
+function anthropicServerToolUsed(rawUsage: Json | null): boolean {
+  const stu = get(rawUsage, "server_tool_use");
+  if (!isObject(stu)) return false;
+  return Object.values(stu).some((v) => (asU64(v) ?? 0n) > 0n);
 }
 
 /** Default conservative invocation bound reserved in holds when a requested hosted tool specifies no `max_uses`. */
@@ -155,7 +246,7 @@ export function extractPricingFeatures(protocol: Protocol, body: Json): Requeste
   for (const name of HOSTED_TOOL_NAMES) {
     if (tools.has(name)) hostedTools.push({ tool: name, maxUses: tools.get(name) ?? null });
   }
-  return { serviceTier, hostedTools };
+  return { serviceTier, hostedTools, serverToolUses: serverToolUsesOf(protocol, body) };
 }
 
 /**
@@ -267,6 +358,8 @@ export class StreamBillingObserver {
   private chatSawCitation = false;
   private readonly geminiSearchCandidates = new Set<bigint>();
   private geminiCodeExecCount = 0n;
+  /** A vendor-run tool's block, item or grounding seen in the answer (`ResponseBillingMeta.vendorToolRan`). */
+  private vendorToolSeen = false;
 
   constructor(protocol: Protocol, requested: RequestedPricingFeatures = NO_PRICING_FEATURES) {
     this.protocol = protocol;
@@ -291,6 +384,7 @@ export class StreamBillingObserver {
     if (!isObject(body)) return;
     if (this.protocol === "anthropic_messages") {
       this.anthropicTier(body);
+      if (asArray(get(body, "content"))?.some(anthropicServerBlock)) this.vendorToolSeen = true;
     } else if (this.protocol === "open_ai_responses") {
       this.responsesFinal(body);
     } else {
@@ -309,7 +403,10 @@ export class StreamBillingObserver {
   private responsesFinal(resp: Json | undefined): void {
     const tier = asStr(get(resp, "service_tier"));
     if (tier) this.reportedTier = tier;
-    asArray(get(resp, "output"))?.forEach((item, i) => recordResponsesItem(this.responsesItems, item, String(i)));
+    asArray(get(resp, "output"))?.forEach((item, i) => {
+      recordResponsesItem(this.responsesItems, item, String(i));
+      if (responsesVendorCall(item)) this.vendorToolSeen = true;
+    });
   }
 
   observePayload(payload: Json): void {
@@ -318,6 +415,7 @@ export class StreamBillingObserver {
       const typ = asStr(get(payload, "type"));
       if (typ === "message_start") this.anthropicTier(get(payload, "message"));
       else if (typ === "message_delta") this.anthropicTier(payload);
+      else if (typ === "content_block_start" && anthropicServerBlock(get(payload, "content_block"))) this.vendorToolSeen = true;
     } else if (this.protocol === "open_ai_responses") {
       const typ = asStr(get(payload, "type"));
       if (typ === "response.completed" || typ === "response.incomplete") {
@@ -325,7 +423,10 @@ export class StreamBillingObserver {
       } else if (typ === "response.created") {
         const tier = asStr(get(get(payload, "response"), "service_tier"));
         if (tier) this.reportedTier = tier;
+      } else if (typ === "response.output_item.added" && responsesVendorCall(get(payload, "item"))) {
+        this.vendorToolSeen = true;
       } else if (typ === "response.output_item.done") {
+        if (responsesVendorCall(get(payload, "item"))) this.vendorToolSeen = true;
         const index = asU64(get(payload, "output_index"));
         recordResponsesItem(this.responsesItems, get(payload, "item"), index !== undefined ? String(index) : `done-${this.responsesUnindexedDone++}`);
       }
@@ -383,7 +484,12 @@ export class StreamBillingObserver {
       if (this.geminiSearchCandidates.size > 0) addCount(counts, "google_search", BigInt(this.geminiSearchCandidates.size));
       if (this.geminiCodeExecCount > 0n) addCount(counts, "code_execution", this.geminiCodeExecCount);
     }
-    return { reportedTier: this.reportedTier, toolCalls: mapToHostedToolCalls(counts) };
+    const ran =
+      this.vendorToolSeen ||
+      counts.size > 0 ||
+      (this.protocol === "anthropic_messages" && anthropicServerToolUsed(rawUsage)) ||
+      (this.protocol === "gemini" && (asU64(get(rawUsage, "toolUsePromptTokenCount")) ?? 0n) > 0n);
+    return { reportedTier: this.reportedTier, toolCalls: mapToHostedToolCalls(counts), ...(ran ? { vendorToolRan: true as const } : {}) };
   }
 }
 

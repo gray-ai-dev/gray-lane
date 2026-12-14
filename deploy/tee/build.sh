@@ -74,6 +74,23 @@ case "$platform" in
   *) echo "build.sh: unsupported TEE_PLATFORM '$platform' (linux/amd64 or linux/arm64)" >&2; exit 2 ;;
 esac
 
+# One build at a time on a machine: two builds at once share the docker daemon and its builder, and on 2026-12-12 two
+# concurrent builds broke each other. Every build takes TEE_BUILD_LOCK (default /tmp/gray-lane-build.lock) and holds
+# it to its end, waiting up to TEE_BUILD_LOCK_WAIT_S seconds (default 7200: a build is two clean builds) for one
+# already running. Without flock (macOS) the build runs unlocked and says so.
+build_lock="${TEE_BUILD_LOCK:-/tmp/gray-lane-build.lock}"
+build_lock_wait="${TEE_BUILD_LOCK_WAIT_S:-7200}"
+[[ "$build_lock_wait" =~ ^[0-9]+$ ]] || { echo "build.sh: TEE_BUILD_LOCK_WAIT_S is a number of seconds, not '$build_lock_wait'" >&2; exit 2; }
+if command -v flock >/dev/null 2>&1; then
+  exec 4>>"$build_lock"
+  if ! flock -n 4; then
+    echo "build.sh: another lane image build holds $build_lock; waiting up to ${build_lock_wait} s" >&2
+    flock -w "$build_lock_wait" 4 || { echo "build.sh: $build_lock still held after ${build_lock_wait} s; not building" >&2; exit 75; }
+  fi
+else
+  echo "build.sh: warning: no flock here; building without the one-build-at-a-time lock ($build_lock)" >&2
+fi
+
 for tool in node docker curl tar git; do
   command -v "$tool" >/dev/null 2>&1 || { echo "build.sh: $tool is required" >&2; exit 2; }
 done

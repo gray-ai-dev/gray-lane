@@ -12,13 +12,22 @@
  * The buffered estimate (`estimateWindow`) fits a route's TTFT percentiles and decode rate to its latest buffered points
  * by quantile regression and says which figures the data support (r26, docs/utility-routing.md "The buffered estimate").
  * A buffered call records that estimate as routing had it (`recordedEstimate`), and its hours add it up in whole numbers
- * (`bufferedEstimates`); a page shows a metric measured or estimated by one rule (`selectFigure`, r29).
+ * (`bufferedEstimates`); a page shows a metric measured or estimated by one rule (`selectFigure`, r29), and an output
+ * rate by the same rule with its source (`selectSpeed`).
+ *
+ * Subpaths: `./estimates`, `./facts`, `./buffered`, `./period`, `./types`, `./text-data` and `./display` are pure
+ * (routing's scoring and the Console's performance figures read them). `./text` is the streamed-text aggregation, whose
+ * figures hold the measured decode speed: only the aggregating readers import it, by name, and this root does not pass
+ * it on. `./mint` and `./decode-totals` make fact values, for the producers scripts/import-boundaries.config.mjs names.
  */
-export type { Category, CountedOutcome, DecayRule, Hour, PerformancePoint, Period, Points, Series } from "./types.ts";
-export { bucketValue, decodeTokensPerSecond, ttftBucket, type Buckets } from "./statistics.ts";
+export type { BufferedTextFigures, Category, CountedOutcome, DecayRule, DurationFigure, Hour, PerformancePoint, Period, Points, Series } from "./types.ts";
+export { bucketValue, ttftBucket, type Buckets } from "./statistics.ts";
 export { hourStartMs } from "./period.ts";
-export { countOutcome, streamedText, textSumsEmpty, type TextDecay, type TextFigures, type TextHistory, type TextSums } from "./text.ts";
-export { audio, bufferedText, embeddings, image, rerank, video, type BufferedTextFigures, type DurationFigure, type DurationHistory, type DurationSums, type OutcomeHistory, type OutcomeSums } from "./latency.ts";
+export { countOutcome, textSumsEmpty, type TextDecay, type TextFigures, type TextHistory, type TextSums } from "./text-data.ts";
+export { shownDecodeRate } from "./display.ts";
+export { audio, bufferedText, embeddings, image, rerank, video, type DurationHistory, type DurationSums, type OutcomeHistory, type OutcomeSums } from "./latency.ts";
 export { availabilityOutcome, outcomes, type OutcomeCategory, type OutcomeCounts, type OutcomeCountHistory, type OutcomeFigures, type OutcomeSeries } from "./outcomes.ts";
-export { bufferedEstimates, recordedEstimate, selectFigure, type EstimateFigure, type EstimateFigures, type EstimateSums, type FigureSource, type RecordedEstimate } from "./estimates.ts";
+export { bufferedEstimates, recordedEstimate, selectFigure, selectSpeed, type EstimateFigure, type EstimateFigures, type EstimateSums, type FigureSource, type MeasuredSpeed, type RecordedEstimate, type SelectedFigure, type SelectedSpeed } from "./estimates.ts";
 export { BUFFERED, TTFT_STATES, estimateWindow, isBufferedPoint, type BufferedFigures, type BufferedParams, type BufferedPoint } from "./buffered.ts";
+export type { AttemptTtftMs, DecodeTokensPerSecond, RequestTtftMs } from "./facts.ts";
+export { attemptTtftHolds, ttftMsHolds } from "./fact-rules.ts";

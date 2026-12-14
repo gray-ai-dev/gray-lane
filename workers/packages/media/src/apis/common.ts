@@ -8,6 +8,24 @@ import { type Protocol, type UsageCounters, ZERO_COUNTERS, billingUnit, countsTo
 import { type Json, type JsonObject, get, isObject } from "@gray/json";
 import { type Bound, type FormPart, type MediaRoute, type Metered, partText } from "./types.ts";
 
+/**
+ * The codes a JSON body the embeddings and rerank APIs cannot read is refused with. Their readers throw the code as a
+ * string (the conformance fixtures read it so), through `refusal`, so TypeScript holds each one to this list and the
+ * error-categories ratchet reads it (rule 10).
+ */
+export const READ_REFUSALS = ["invalid_protocol_request", "too_many_documents", "too_many_inputs", "unsupported_encoding_format", "unsupported_request_field"] as const;
+export type ReadRefusal = (typeof READ_REFUSALS)[number];
+
+/** What a reader throws for a body it cannot read: the code itself. */
+export function refusal(code: ReadRefusal): ReadRefusal {
+  return code;
+}
+
+/** Whether a reader threw one of `READ_REFUSALS`. */
+export function isReadRefusal(error: unknown): error is ReadRefusal {
+  return (READ_REFUSALS as readonly unknown[]).includes(error);
+}
+
 /** A 400 with this code. */
 export function invalid(code: string): ApiError {
   return new ApiError(400, code);
@@ -216,15 +234,18 @@ export interface Outgoing {
  * request: the request's own refusal (400) first, since the client can change it, else a route's
  * configuration problem.
  */
-export function retainServing(routes: readonly MediaRoute[], serves: (route: MediaRoute) => readonly [number, string] | undefined): MediaRoute[] {
-  let refused: readonly [number, string] | undefined;
+/** The codes a route's reason may refuse a request with (`retainServing`). */
+export type ServeRefusal = "unsupported_response_format";
+
+export function retainServing(routes: readonly MediaRoute[], serves: (route: MediaRoute) => readonly [number, ServeRefusal] | undefined): MediaRoute[] {
+  let refused: readonly [number, ServeRefusal] | undefined;
   const kept = routes.filter((route) => {
     const reason = serves(route);
     if (reason === undefined) return true;
     if (refused === undefined || refused[0] !== 400) refused = reason;
     return false;
   });
-  if (kept.length === 0 && refused !== undefined) throw apiError(refused[0], refused[1]);
+  if (kept.length === 0 && refused !== undefined) throw apiError(refused[0], refused[1] satisfies ServeRefusal);
   return kept;
 }
 

@@ -1,6 +1,6 @@
 import type { ImageUsageUnsplit, UsageMissingRule } from "@gray/config/gateway";
 import type { MediaRates } from "@gray/holds";
-import { asArray, asU64, get, type Json } from "@gray/json";
+import { asArray, asStr, asU64, get, isObject, type Json } from "@gray/json";
 import { isInlineImage } from "@gray/media";
 import {
   billableUsage,
@@ -44,6 +44,72 @@ export function geminiImages(value: Json): boolean {
     return typeof data === "string" && isInlineImage(data);
   };
   return (asArray(get(value, "candidates")) ?? []).some((candidate) => (asArray(get(get(candidate, "content"), "parts")) ?? []).some(image));
+}
+
+function isMediaMime(mime: string | undefined): boolean {
+  if (mime === undefined) return false;
+  const lower = mime.toLowerCase();
+  return lower.startsWith("audio/") || lower.startsWith("image/") || lower.startsWith("video/");
+}
+
+/**
+ * Whether an answer or stream event carries non-text media (audio, image or video) in its body, for text-throughput
+ * exclusion alone (does not affect `IMAGE_USAGE_UNSPLIT` billing, which reads `geminiImages`).
+ */
+export function answeredNonTextMedia(protocol: Protocol, value: Json): boolean {
+  if (protocol === "gemini") {
+    const partHasMedia = (part: Json): boolean => {
+      const inline = get(part, "inlineData");
+      const rawInline = inline === undefined ? get(part, "inline_data") : inline;
+      if (isObject(rawInline)) {
+        const mime = asStr(get(rawInline, "mimeType")) ?? asStr(get(rawInline, "mime_type"));
+        if (isMediaMime(mime)) return true;
+        const data = get(rawInline, "data");
+        if (typeof data === "string" && data.length > 0 && (mime === undefined || !mime.toLowerCase().startsWith("text/"))) return true;
+      }
+      const file = get(part, "fileData");
+      const rawFile = file === undefined ? get(part, "file_data") : file;
+      if (isObject(rawFile)) {
+        const mime = asStr(get(rawFile, "mimeType")) ?? asStr(get(rawFile, "mime_type"));
+        if (isMediaMime(mime)) return true;
+      }
+      return false;
+    };
+    return (asArray(get(value, "candidates")) ?? []).some((candidate) => (asArray(get(get(candidate, "content"), "parts")) ?? []).some(partHasMedia));
+  }
+  if (protocol === "open_ai_chat") {
+    return (asArray(get(value, "choices")) ?? []).some((choice) => isObject(get(get(choice, "message"), "audio")) || isObject(get(get(choice, "delta"), "audio")));
+  }
+  if (protocol === "open_ai_responses") {
+    const eventType = asStr(get(value, "type"));
+    if (eventType !== undefined && (eventType.startsWith("response.image_generation_call.") || eventType.startsWith("response.output_audio.") || eventType.startsWith("response.audio."))) return true;
+    const item = get(value, "item");
+    const output = asArray(get(value, "output")) ?? [];
+    const nestedOutput = asArray(get(get(value, "response"), "output")) ?? [];
+    const part = get(value, "part");
+    const items = [...(isObject(item) ? [item] : []), ...output, ...nestedOutput];
+    const parts = [...(isObject(part) ? [part] : []), ...items.flatMap((it) => asArray(get(it, "content")) ?? [])];
+    return (
+      items.some((it) => asStr(get(it, "type")) === "image_generation_call") ||
+      parts.some((p) => {
+        const type = asStr(get(p, "type"));
+        return type === "output_audio" || type === "audio" || type === "output_image";
+      })
+    );
+  }
+  return false;
+}
+
+/**
+ * Whether an answer or stream event carries any choice/candidate beyond index 0 (`n > 1` or `candidateCount > 1`):
+ * usage sums all candidates while TTFT times candidate 0 alone, so text throughput cannot align them.
+ */
+export function hasExtraCandidate(protocol: Protocol, value: Json): boolean {
+  const list = protocol === "open_ai_chat" ? asArray(get(value, "choices")) : protocol === "gemini" ? asArray(get(value, "candidates")) : undefined;
+  if (list === undefined || list.length === 0) return false;
+  if (list.length > 1) return true;
+  const idx = get(list[0], "index");
+  return idx !== undefined && idx !== null && idx !== 0n && idx !== 0;
 }
 
 /** What `billUnsplitImage` made of the counters: billed at the image price, delivered free, refused as invalid usage, or missing the count it bills by. */
@@ -97,7 +163,7 @@ export function finishStatus(_error: FinishError): 502 {
 }
 
 /** `FinishError::code`: the code of the request's failure and of its usage refusal event. */
-export function finishCode(error: FinishError): string {
+export function finishCode(error: FinishError): "upstream_usage_missing" | "billing_usage_invalid" | "upstream_usage_exceeds_limit" | "image_usage_unsplit" {
   switch (error.kind) {
     case "usage_missing":
       return "upstream_usage_missing";

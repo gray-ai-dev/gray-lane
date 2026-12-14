@@ -5,6 +5,7 @@
  * `ApiError.shouldRetry()` sends as `x-should-retry`).
  */
 import type { ErrorCategory } from "./category.ts";
+import { detailedCodesOf, publicCode } from "./public-map.ts";
 
 /** A response header an error of a row may carry besides `x-request-id` and `x-should-retry`, which every error carries. */
 export type StatusHeader = "retry-after" | "x-gray-key-limit-reset";
@@ -93,13 +94,33 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
 };
 
 /** The table as docs/api-errors.md carries it (scripts/ratchet-error-categories.mjs --write). */
+/**
+ * A row as a customer reads it: its example codes under their public names (public-map.ts), once each. `noRetry` names
+ * the public codes whose every detailed code says `x-should-retry: false`; `someNoRetry` those where only some do, so the
+ * header, not the code, says whether a repeat can pass.
+ */
+export function publicRow(row: StatusRow): { codes: string[]; noRetry: string[]; someNoRetry: string[] } {
+  const codes = [...new Set(row.codes.map(publicCode))];
+  const named = [...new Set((row.noRetry ?? []).map(publicCode))];
+  const all = (code: string) => detailedCodesOf(code).every((member) => (row.noRetry ?? []).includes(member));
+  return { codes, noRetry: named.filter(all), someNoRetry: named.filter((code) => !all(code)) };
+}
+
+/** The retry cell of a row in docs/api-errors.md. */
+function retryCell(row: StatusRow): string {
+  if (!row.retry) return "no";
+  const { noRetry, someNoRetry } = publicRow(row);
+  const list = (codes: string[]) => codes.map((c) => `\`${c}\``).join(", ");
+  const parts = [noRetry.length ? `not ${list(noRetry)}` : "", someNoRetry.length ? `some ${list(someNoRetry)} say \`x-should-retry: false\`` : ""];
+  return parts.some(Boolean) ? `yes, but ${parts.filter(Boolean).join("; ")}` : "yes";
+}
+
 export function renderStatusTable(): string {
   const rows = ["| Category | Status | Retry | Headers | Codes, for example |", "| --- | --- | --- | --- | --- |"];
   for (const [category, entries] of Object.entries(ERROR_STATUS_TABLE)) {
     for (const row of entries) {
-      const retry = row.retry ? (row.noRetry?.length ? `yes, but not ${row.noRetry.map((c) => `\`${c}\``).join(", ")}` : "yes") : "no";
       const headers = (row.headers ?? []).map((h) => `\`${h}\``).join(", ") || "none";
-      rows.push(`| \`${category}\` | ${row.status} | ${retry} | ${headers} | ${row.codes.map((c) => `\`${c}\``).join(", ")} |`);
+      rows.push(`| \`${category}\` | ${row.status} | ${retryCell(row)} | ${headers} | ${publicRow(row).codes.map((c) => `\`${c}\``).join(", ")} |`);
     }
   }
   return rows.join("\n");

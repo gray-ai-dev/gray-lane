@@ -391,3 +391,11 @@ export interface LanePeerCall {
   /** Whether the request path's reading of the answer's usage is `end.usage`. */
   usageAgrees(rawUsage: Json | null): boolean;
 }
+
+/**
+ * Whether `peer`'s `end` reports a stream its stack VM asked of its vendor for a buffered hop: the `end` carries
+ * `upstream_stream_timing`, the client did not ask for a stream, and the hop's `head` was not one.
+ */
+export function peerReportsStream(peer: Pick<LanePeerCall, "end" | "head">, clientStream: boolean): boolean {
+  return peer.end?.upstream_stream_timing !== undefined && !clientStream && peer.head?.stream === false;
+}

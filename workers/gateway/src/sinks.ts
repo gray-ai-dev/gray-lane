@@ -1,3 +1,4 @@
+import type { AttemptTtftMs, RequestTtftMs } from "@gray/perf-metrics";
 import { identify, withDeclared } from "@gray/client-apps";
 import { RELAY_ERROR_STATUS_CODE, VIA_ENTRY_HEADER, canonicalRouteAttemptCode, type RouteAttemptCode } from "@gray/lane-wire";
 import { IMAGE_USAGE_UNSPLIT_POLICIES } from "@gray/config/gateway";
@@ -199,8 +200,8 @@ export interface AttemptRecord {
   /** The route's upstream model and its host (the operator view of the request log). */
   readonly upstreamModel?: string;
   readonly upstreamHost?: string | null;
-  /** When the attempt's first content arrived, since the request started. */
-  readonly ttftMs?: number | null;
+  /** When the attempt's first content arrived, since the attempt started (its own time to first token). */
+  readonly ttftMs?: AttemptTtftMs | null;
   readonly selection?: Selection | null;
   /**
    * The retries, as the server's request log keeps them on the attempt that failed (record.rs
@@ -593,7 +594,7 @@ export interface RequestRecord {
   readonly usage: Readonly<Record<string, number>> | null;
   /** The client left before the stream's final event (counted per key, docs/cloudflare-native.md 5.6). */
   readonly leftBeforeFinal: boolean;
-  readonly ttftMs: number | null;
+  readonly ttftMs: RequestTtftMs | null;
   readonly bodyTier: string | null;
   readonly requestBytes: number;
   /** The body was read to its end. */

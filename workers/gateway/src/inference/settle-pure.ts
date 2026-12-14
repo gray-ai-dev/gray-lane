@@ -4,7 +4,7 @@ import { ERROR_BODY_LIMIT } from "@gray/errors";
 import type { Sizing } from "@gray/holds";
 import { type Json, isObject } from "@gray/json";
 import { eqIgnoreAsciiCase } from "@gray/limits";
-import { type FinishReason, type HostedToolCalls, type HostedToolName, type OutputLimit, type Protocol, type RequestedHostedTool, type Settlement, type AnswerEndFailure, AnswerEnd, DEFAULT_UNBOUNDED_TOOL_USES, GeminiRefusal, HOSTED_TOOL_NAMES, missingUsageReason, unfinished } from "@gray/protocol";
+import { type ContentStart, type FinishReason, type HostedToolCalls, type HostedToolName, type OutputLimit, type Protocol, type RequestedHostedTool, type Settlement, type AnswerEndFailure, AnswerEnd, DEFAULT_UNBOUNDED_TOOL_USES, GeminiRefusal, HOSTED_TOOL_NAMES, missingUsageReason, unfinished } from "@gray/protocol";
 import type { FinishError } from "../image-usage.ts";
 import type { SettleOutcome } from "../relay.ts";
 import { outputOverhead, type Route } from "../routes.ts";
@@ -24,6 +24,44 @@ export function outputLimit(a: Answering, route: Route): OutputLimit {
  */
 export function outputsImages(snapshot: GatewaySnapshot, model: string): boolean {
   return snapshot.facts?.[model]?.output_modalities.some((m) => eqIgnoreAsciiCase(m, "image")) === true;
+}
+
+/**
+ * Whether the model's facts list output other than text (image, audio): an answer of it whose usage does not say what
+ * it output may hold no text decode, so its throughput leaves it out (`answeredUsage`).
+ */
+export function outputsNonText(snapshot: GatewaySnapshot, model: string): boolean {
+  return snapshot.facts?.[model]?.output_modalities.some((m) => !eqIgnoreAsciiCase(m, "text")) === true;
+}
+
+/**
+ * The output tokens an attempt's throughput counts (docs/live-speed.md "Output speed"), or null when its output speed
+ * cannot be told from it: the decode time runs from its first content, so it counts only the tokens generated after
+ * that. The first rule that applies decides:
+ *
+ * 1. Not text alone (`textOnly`) or multiple candidates (`multiCandidate`): null; an image/audio output is no text
+ *    decode, and multi-candidate usage sums all candidates while TTFT times candidate 0 alone.
+ * 2. No time to first token (`timed`): the billed output; a buffered answer's throughput is not read from it.
+ * 3. Reasoning reported above the billed output: null; the usage contradicts itself.
+ * 4. Reasoning reported as 0: the billed output.
+ * 5. No content start observed: null.
+ * 6. Chat whose content started with reasoning: the billed output. Assumption: Chat streams its reasoning text
+ *    (`reasoning_content`), so the first content is the reasoning's first token and nothing was generated before it.
+ * 7. Reasoning reported above 0, the content not started by it: null; that reasoning ran before the first content.
+ * 8. Visible content first and no sign the model reasoned: the billed output. Assumption: a model that reasoned without
+ *    reporting it leaves a sign in its stream (a signature, a thinking block, a reasoning item).
+ * 9. Otherwise: null.
+ */
+export function throughputTokens(t: { readonly protocol: Protocol; readonly billed: number; readonly textOnly: boolean; readonly multiCandidate?: boolean; readonly timed: boolean; readonly reasoning: bigint | undefined; readonly start: ContentStart | undefined }): number | null {
+  if (!t.textOnly || t.multiCandidate === true) return null;
+  if (!t.timed) return t.billed;
+  if (t.reasoning !== undefined && t.reasoning > BigInt(t.billed)) return null;
+  if (t.reasoning === 0n) return t.billed;
+  if (t.start === undefined) return null;
+  if (t.start.kind === "reasoning" && t.protocol === "open_ai_chat") return t.billed;
+  if (t.reasoning !== undefined && t.reasoning > 0n) return null;
+  if (t.start.kind === "visible" && !t.start.reasoningSignal) return t.billed;
+  return null;
 }
 
 /** The output tokens an answer may take: what the hold covers (at most the largest window when nothing bounds it), plus the endpoints' allowance, per candidate. */
@@ -57,11 +95,12 @@ export function answerEndFailed(attempt: Attempt, failure: AnswerEndFailure): Se
  * cache-read input (`estInput`), for a charged success or a model check's (`charged`: no free delivery, no answer Gray
  * failed), read from an upstream known to have answered buffered (`upstreamTransfer` `buffered`: never a stream, a
  * Codex upstream's behind a buffered client among them, nor a Codex stack route's whose stack VM did not report it), with no
- * time to first token and at least one output token. The endpoint shard adds the measure's output tokens and latency
- * beside it. Null for any other attempt.
+ * time to first token and at least one output token its throughput counts (`tokens`, `throughputTokens`: none for an
+ * answer with image or audio output). The endpoint shard adds the measure's output tokens and latency beside it. Null
+ * for any other attempt.
  */
-export function estimationPoint(attempt: Pick<Attempt, "upstreamTransfer" | "ttftMs" | "outputTokens" | "estInput">, charged: boolean): readonly [u: number, c: number] | null {
-  if (!charged || attempt.upstreamTransfer !== "buffered" || attempt.ttftMs !== undefined || (attempt.outputTokens ?? 0) < 1) return null;
+export function estimationPoint(attempt: Pick<Attempt, "upstreamTransfer" | "timing" | "estInput">, charged: boolean, tokens: number | null): readonly [u: number, c: number] | null {
+  if (!charged || attempt.upstreamTransfer !== "buffered" || attempt.timing.ttftMs !== null || tokens === null || tokens < 1) return null;
   return attempt.estInput ?? null;
 }
 

@@ -1,3 +1,4 @@
+import { RequestTiming } from "./timing.ts";
 import { ApiError, type Origins } from "@gray/errors";
 import { newRequestId } from "@gray/ledger-keys";
 import type { Protocol } from "@gray/protocol";
@@ -106,7 +107,7 @@ export class InferenceRun implements RunCore {
   readonly routing: RoutingState = newRoutingState();
   readonly admitting: AdmissionState = newAdmissionState();
   readonly settlement: SettlementState = newSettlementState();
-  readonly answer: StreamState = newStreamState();
+  readonly answer: StreamState;
   readonly log: RecordState = newRecordState();
   readonly receipt: LaneReceiptState = newLaneReceiptState();
   readonly laneRelays: LanePolicyState = newLanePolicyState();
@@ -178,6 +179,9 @@ export class InferenceRun implements RunCore {
     // forwarded, and the dispatch's own end settles the race instead). Reset on pre-connect egress 502 rollback.
     resetLaneSent(this);
     this.started = Math.floor(deps.clock());
+    // The answer's state takes the request's timing from the same start: the field is declared above and set here,
+    // because a field initializer runs before this line and would read no start.
+    this.answer = newStreamState(new RequestTiming(this.started));
     this.requestId = newRequestId(this.started);
     this.lane?.setRequestId?.(this.requestId);
     // The pre phase runs from the arrival: the snapshot's read is its first wait (snapshot.ts `SnapshotCache.read`).

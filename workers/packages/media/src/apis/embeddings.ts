@@ -14,7 +14,7 @@
 import { ApiError } from "@gray/errors";
 import { OPENAI_LINKING_FIELDS, ZERO_COUNTERS } from "@gray/protocol";
 import { type Json, type JsonObject, get, isObject } from "@gray/json";
-import { type Billed, UsageError, apiError, checkMetered, invalid, jsonModel, metered, missing, optionalCounter, capabilityUnproved, preferProvingAll } from "./common.ts";
+import { type Billed, type ReadRefusal, UsageError, apiError, checkMetered, invalid, isReadRefusal, jsonModel, refusal, metered, missing, optionalCounter, capabilityUnproved, preferProvingAll } from "./common.ts";
 import type { ApiRequest, MediaRoute, Received } from "./types.ts";
 
 /** Most inputs one request may embed (OpenAI's limit). */
@@ -52,7 +52,7 @@ export function decodeEmbeddings(received: Received, responseBytes: number): Api
   try {
     [body, expected] = read(received.value);
   } catch (error) {
-    if (typeof error === "string") throw invalid(error);
+    if (isReadRefusal(error)) throw invalid(error satisfies ReadRefusal);
     throw error;
   }
   // Pre-routing sizing uses the client-requested `dimensions` or the static `ASSUMED_DIMENSIONS`
@@ -71,12 +71,12 @@ export function decodeEmbeddings(received: Received, responseBytes: number): Api
 
 /** `read`: the body readied for forwarding (the linking fields and unset options dropped). Throws the client error code as a string. */
 function read(value: Json): [JsonObject, Expected] {
-  if (!isObject(value)) throw "invalid_protocol_request";
+  if (!isObject(value)) throw refusal("invalid_protocol_request");
   const fields: JsonObject = {};
   for (const key of Object.keys(value)) if (!OPENAI_LINKING_FIELDS.includes(key)) fields[key] = value[key] as Json;
-  if (Object.keys(fields).some((k) => !FIELDS.includes(k))) throw "unsupported_request_field";
+  if (Object.keys(fields).some((k) => !FIELDS.includes(k))) throw refusal("unsupported_request_field");
   const user = value.user;
-  if (user !== undefined && typeof user !== "string" && user !== null) throw "invalid_protocol_request";
+  if (user !== undefined && typeof user !== "string" && user !== null) throw refusal("invalid_protocol_request");
   for (const key of ["encoding_format", "dimensions"]) if (Object.hasOwn(fields, key) && fields[key] === null) delete fields[key];
   return [fields, expectedOf(fields)];
 }
@@ -88,7 +88,7 @@ export function expectedOf(body: Json): Expected {
   let base64: boolean;
   if (format === undefined || format === "float") base64 = false;
   else if (format === "base64") base64 = true;
-  else throw "unsupported_encoding_format";
+  else throw refusal("unsupported_encoding_format");
   const d = get(body, "dimensions");
   let dimensions: bigint | undefined;
   if (d !== undefined) {
@@ -117,7 +117,7 @@ function inputsOf(input: Json): [number, bigint] {
   if (typeof input === "string") return [1, text(input)];
   if (!Array.isArray(input) || input.length === 0) throw INVALID;
   if (input.every((i) => typeof i === "bigint" || typeof i === "number")) return [1, tokenArray(input)];
-  if (input.length > MAX_INPUTS) throw "too_many_inputs";
+  if (input.length > MAX_INPUTS) throw refusal("too_many_inputs");
   const strings = typeof input[0] === "string";
   let tokens = 0n;
   for (const item of input) {

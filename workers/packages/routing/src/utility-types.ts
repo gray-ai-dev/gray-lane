@@ -5,7 +5,8 @@
  *
  * Mirrored by crates/gray-gateway/src/utility_types.rs; the server is the reference.
  */
-import type { BufferedFigures, BufferedPoint } from "@gray/perf-metrics";
+import type { BufferedFigures, BufferedPoint } from "@gray/perf-metrics/buffered";
+import type { DecodeTokensPerSecond } from "@gray/perf-metrics/facts";
 
 /** The four presets of the routing parameter design (appendix A). */
 export type Preset = "interactive" | "autonomous" | "standard" | "flex";
@@ -98,6 +99,24 @@ export const DEFAULT_RECORD_PARAMS: RecordParams = {
   unmeasuredInflight: 20,
   threshold: 50,
 };
+
+/**
+ * The half-life of a throughput group's weight below its floor (`floorTps`), once the group has counted `floorTps`
+ * samples in all: 12 h, beside `halfLifeTpsMs` (1 h). Above the floor the group decays by the 1 h half-life and never
+ * below the floor in one merge; below it, it decays by this one, so an old speed is no longer held at the floor's weight
+ * for as long as samples keep coming: a route whose samples come hours apart reads its recent ones within days, while
+ * a merge whose decayed weight stays at or above the floor (dense traffic) is the 1 h decay alone, as before. A constant,
+ * not a record parameter: the configure wire and the stored record do not carry it.
+ */
+export const TPS_FLOOR_HALF_LIFE_MS = 43_200_000;
+
+/**
+ * The least weight that decay below the floor leaves a throughput group: 3 samples (or the group's weight, if less).
+ * Without it a group idle for a week decays to almost nothing, and the next sample alone, however short, becomes the
+ * route's speed (5 tokens in 2 ms would read 2,500 tok/s); with it that sample counts against 3 samples of the old speed
+ * until normal samples come. Dense traffic never reaches it (it acts below the floor only).
+ */
+export const TPS_FLOOR_MIN_WEIGHT = 3;
 
 /** The operator's routing policy as the snapshot carries it (docs "Configuration"); version 0: no row, the defaults. */
 export interface RoutingPolicy {
@@ -241,7 +260,11 @@ export interface RecordDelta {
   readonly ttft: readonly (readonly [bucket: number, count: number])[];
 }
 
-/** A record as the gateways read it (the root's push, the feed). */
+/**
+ * A record as the root pushes it and the feed carries it (the transport shape): the decode totals stay in it, so the
+ * readers that merge or compare records (the collector, the replicas, the conformance replays) have them. The formula
+ * reads a `ScoringSummary` instead.
+ */
 export interface RecordSummary {
   readonly s: number;
   readonly f: number;
@@ -256,6 +279,16 @@ export interface RecordSummary {
   /** The buffered estimate (r24): absent before the route's first buffered point and from a root of an earlier release. */
   readonly est?: SummaryEstimate;
 }
+
+/**
+ * What the utility formula reads of a route's record (docs "Effective metrics"): the summary's counts, TTFT
+ * percentiles, merge time and buffered estimate, and its measured decode speed made once where the record was read
+ * (`Ranker.scoringSummary`: a `streamedText` figure of its own record, or the feed adapter's of a fed one). No decode
+ * totals: nothing that scores a route can make a speed of its own from them.
+ */
+export type ScoringSummary = Pick<RecordSummary, "s" | "f" | "ttftP50" | "ttftP90" | "ttftP99" | "ttftCount" | "tpsCount" | "at" | "est"> & {
+  readonly measuredTps: DecodeTokensPerSecond | null;
+};
 
 /**
  * A route's buffered estimate as the gateways read it (r26): the points ever accepted, the revision, and the figures, each
@@ -289,13 +322,27 @@ export interface FeedRecord {
 /** Where a route's metric came from: its own measured figures, its buffered estimate (r24), start values, the fixed ones. */
 export type MetricSource = "own" | "estimated" | "start" | "fixed";
 
-/** A route's metrics as the formula and the constraints read them (docs "Effective metrics"). */
-export interface EffectiveMetrics {
-  readonly ttftMs: { readonly p50: number; readonly p90: number; readonly p99: number };
-  readonly tps: number;
-  readonly availability: number;
-  readonly source: { readonly ttft: MetricSource; readonly ttftP99: MetricSource; readonly tps: MetricSource };
+/** Where a route's TTFT head (p50 and p90 together) and tail came from. */
+export interface TimeSources {
+  readonly ttft: MetricSource;
+  readonly ttftP99: MetricSource;
 }
+
+/**
+ * A route's rate with its source, chosen together (docs "Effective metrics"): its own measured decode speed, which only
+ * a `DecodeTokensPerSecond` fills, or a plain number of any other source (the buffered estimate, start values, the
+ * fixed value). An estimate or a whole-request speed cannot be labelled `own`, and an own rate cannot be a number
+ * worked out in place.
+ */
+export type RouteSpeed =
+  | { readonly tps: DecodeTokensPerSecond; readonly source: TimeSources & { readonly tps: "own" } }
+  | { readonly tps: number; readonly source: TimeSources & { readonly tps: Exclude<MetricSource, "own"> } };
+
+/** A route's metrics as the formula and the constraints read them (docs "Effective metrics"); its JSON: `ttftMs`, `tps`, `availability`, `source`. */
+export type EffectiveMetrics = RouteSpeed & {
+  readonly ttftMs: { readonly p50: number; readonly p90: number; readonly p99: number };
+  readonly availability: number;
+};
 
 /** A route's customer price for the formula: per token (micro-USD per million tokens) or per unit (micro-USD per unit). */
 export type RoutePrice =
@@ -314,8 +361,8 @@ export interface UtilityRoute {
   /** Its own protocol: the start values' population is the same model and protocol. */
   readonly protocol: string;
   readonly price: RoutePrice;
-  /** Its root's record, or null for none (a new route, or the feed unavailable). */
-  readonly summary: RecordSummary | null;
+  /** What the formula reads of its root's record (`Ranker.scoringSummary`), or null for none (a new route, or the feed unavailable). */
+  readonly summary: ScoringSummary | null;
   /** Its circuit for the request's mode is open (cooling, probing, or due). */
   readonly open: boolean;
 }

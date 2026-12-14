@@ -167,12 +167,15 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
           status,
           clientLeft: false,
           timedOut: false,
-          rateLimited: status === 429,
+          // A provider's token-count endpoint has a rate limit of its own, apart from generation's: its 429 says
+          // nothing of whether the account can serve a paying request, so it never reaches the relay as
+          // `rate_limited`, which starts a cool-down (relay-kit scheduler/policy.ts). It goes as `upstream_error`.
+          rateLimited: false,
           authFailed: status === 401 || status === 403,
           quotaExhausted: status === 402,
           overloaded: status === 503 || status === 529,
           // Only a refusal every provider would give is the customer's (`countStep`): anything else that goes to the
-          // next route is the account's or its route's, and still cools it (AF-19).
+          // next route is the account's or its route's, and still cools it (AF-19), except a 429 (above).
           supplierFailure: step !== "rejected",
         });
         recordLanePrevious(run, laneContext.relayId, laneContext.accountId, word);

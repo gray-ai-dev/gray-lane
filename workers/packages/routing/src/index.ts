@@ -23,10 +23,12 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { compareUtf8, isObject, asArray, asBool, asF64, asStr, asU64, get, item, toJsonString, type Json } from "@gray/json";
 import { PROTOCOLS, type Protocol } from "@gray/protocol";
+import { attemptTtftHolds, type AttemptTtftMs } from "@gray/perf-metrics";
 import { recordParamsWithinBounds } from "./policy.ts";
-import { addAttempt, emptyDelta, deltaEmpty, emptyRecord, estimateFiguresValid, mergeDelta, recordFromJson, summaryOf, type AttemptMeasure } from "./record.ts";
+import { fedRecord, fedSummary, type FedRecord } from "./feed-summary.ts";
+import { addAttempt, emptyDelta, deltaEmpty, emptyRecord, mergeDelta, recordFromJson, scoringSummaryOf, summaryOf, type AttemptMeasure } from "./record.ts";
 import { feedColumnSample, feedColumnsCount, SampleColumns, type FeedColumns } from "./samples.ts";
-import { DEFAULT_RECORD_PARAMS, type FeedCircuit, type FeedRecord, type LongRecord, type RecordParams, type RecordSummary, type SummaryEstimate } from "./utility-types.ts";
+import { DEFAULT_RECORD_PARAMS, type FeedCircuit, type FeedRecord, type LongRecord, type RecordParams, type RecordSummary, type ScoringSummary } from "./utility-types.ts";
 
 export { feedColumnSample, feedColumnsCount, SampleColumns, type ColumnSample, type FeedColumns } from "./samples.ts";
 
@@ -896,7 +898,7 @@ function recordsFromCheckpoint(value: Json | undefined): Map<string, LongRecord>
  * whether it succeeded, whether it was a repeat, its latency, time to first token (null: unmeasured) and output tokens.
  * The feed's answers carry them in columns (`FeedColumns`).
  */
-export type FeedSample = readonly [n: number, atMs: number, success: 0 | 1, retry: 0 | 1, latencyMs: number, ttftMs: number | null, outputTokens: number];
+export type FeedSample = readonly [n: number, atMs: number, success: 0 | 1, retry: 0 | 1, latencyMs: number, ttftMs: AttemptTtftMs | null, outputTokens: number];
 
 /**
  * A feed answer's data bytes (the soak's bytes per check, endpoint.md section 12): each key's columns (their typed arrays'
@@ -933,7 +935,8 @@ export function feedColumns(samples: readonly FeedSample[]): FeedColumns {
 
 /** A feed answer's columns as samples (`FeedSample`), oldest first: for tests and operators. */
 export function feedSamples(columns: FeedColumns): FeedSample[] {
-  return Array.from({ length: feedColumnsCount(columns) }, (_, i) => feedColumnSample(columns, i));
+  // Columns hold plain numbers: each sample read back is a sample again only once it passes the check a push passes.
+  return Array.from({ length: feedColumnsCount(columns) }, (_, i): unknown => feedColumnSample(columns, i)).filter(feedSampleValid);
 }
 
 /** The feed answer's shape (`FeedAnswer.v`): 2, samples in columns (review r31 finding 6); before it, samples as tuples and no `v`. */
@@ -998,12 +1001,19 @@ export interface FeedAnswer {
 
 const FEED_FAILURES: readonly string[] = ATTEMPT_FAILURES;
 
+/** Whether `observation` is one a sample can hold (`Ranker.observe`): the counts of `feedSampleValid`, the TTFT its rule. */
+function observationHolds(observation: Observation): boolean {
+  const count = (v: number) => Number.isSafeInteger(v) && v >= 0;
+  const { atMs, latencyMs, ttftMs, outputTokens } = observation;
+  return count(atMs) && count(latencyMs) && count(outputTokens) && (ttftMs === undefined || attemptTtftHolds(ttftMs, latencyMs));
+}
+
 /** Whether `value` is a feed sample (`FeedSample`): what the collector takes from a root's push. */
 export function feedSampleValid(value: unknown): value is FeedSample {
   if (!Array.isArray(value) || value.length !== 7) return false;
   const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
   const [n, at, success, retry, latency, ttft, tokens] = value as unknown[];
-  return count(n) && count(at) && (success === 0 || success === 1) && (retry === 0 || retry === 1) && count(latency) && (ttft === null || (count(ttft) && (ttft as number) <= (latency as number))) && count(tokens);
+  return count(n) && count(at) && (success === 0 || success === 1) && (retry === 0 || retry === 1) && count(latency) && (ttft === null || attemptTtftHolds(ttft, latency as number)) && count(tokens);
 }
 
 /**
@@ -1080,26 +1090,6 @@ export function feedKeyValid(value: unknown, config: RankingConfig = DEFAULT_RAN
   return true;
 }
 
-/**
- * Whether `value` is a summary's buffered estimate (`SummaryEstimate`, r26): `n` and `rev` whole numbers up to 2^53 − 1
- * and figures a summary may carry (record.ts `estimateFiguresValid`: each null or a finite number above 0, the available
- * percentiles in order, and with a state the combinations it allows; no state on the lane wire). A reader takes a
- * summary whose estimate is not one without it.
- */
-export function summaryEstimateValid(value: unknown): value is SummaryEstimate {
-  if (value === null || typeof value !== "object") return false;
-  const e = value as Record<string, unknown>;
-  const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-  return count(e.n) && count(e.rev) && estimateFiguresValid({ ttftState: e.ttftState, ttftP50Ms: e.ttftP50Ms, ttftP90Ms: e.ttftP90Ms, ttftP99Ms: e.ttftP99Ms, tps: e.tps });
-}
-
-/** A summary's estimate copied member by member when it is one (`summaryEstimateValid`), else nothing. */
-export function summaryEstimateOf(value: unknown): { readonly est?: SummaryEstimate } {
-  if (!summaryEstimateValid(value)) return {};
-  const { n, rev, ttftState, ttftP50Ms, ttftP90Ms, ttftP99Ms, tps } = value;
-  return { est: { n, rev, ...(ttftState === undefined ? {} : { ttftState }), ttftP50Ms, ttftP90Ms, ttftP99Ms, tps } };
-}
-
 /** Whether `value` is a record summary (`RecordSummary`): every count and sum a finite number of at least 0. */
 export function recordSummaryValid(value: unknown): value is RecordSummary {
   if (value === null || typeof value !== "object") return false;
@@ -1145,8 +1135,11 @@ export class Ranker {
   private records = new Map<string, LongRecord>();
   /** The record parameters merges use: the highest version given (`setRecordParams`), the code's defaults before any. */
   private recordParams: RecordParams = DEFAULT_RECORD_PARAMS;
-  /** The roots' record summaries the feed brought, by root name (a capacity key), at most `RECORDS_BOUND` (r17). */
-  private readonly feedRecords = new Map<string, RecordSummary>();
+  /**
+   * The roots' records the feed brought, by root name (a capacity key), at most `RECORDS_BOUND` (r17): each as the feed
+   * adapter keeps it (`fedRecord`), what the formula reads made once when it was taken, its decode totals beside it.
+   */
+  private readonly feedRecords = new Map<string, FedRecord>();
   /** Each rank key's circuit as the feed brought it, for the keys this ranker holds (r17, `FeedKey.circuit`). */
   private readonly feedCircuits = new Map<string, FeedCircuit>();
 
@@ -1344,10 +1337,14 @@ export class Ranker {
   /**
    * An observation of `endpointId` (`record`): the circuit breaker and the samples, and the
    * rests an answer ends. `request` is the recovery key of the attempt, when it may be the probe.
+   * Refused (false, nothing changes) when it is no sample a checkpoint or the feed could carry: a time, latency or
+   * token count that is not a whole number from 0 to 2^53 − 1, or a time to first token that is not one of the attempt
+   * (@gray/perf-metrics `attemptTtftHolds`: a whole number of ms, no longer than its latency), the feed's own rule
+   * (`feedSampleValid`). So a bad figure never enters the samples to fail the checkpoint's write later.
    */
   private record(endpointId: string, request: string | undefined, observation: Observation, failure: AttemptFailure | undefined): boolean {
     const { config } = this;
-    if (endpointId.length === 0 || utf8.encode(endpointId).length > 512 || (observation.ttftMs !== undefined && observation.ttftMs > observation.latencyMs)) return false;
+    if (endpointId.length === 0 || utf8.encode(endpointId).length > 512 || !observationHolds(observation)) return false;
     if (!this.states.has(endpointId)) {
       const revived = this.tripped.get(endpointId);
       this.tripped.delete(endpointId);
@@ -1636,21 +1633,35 @@ export class Ranker {
     for (const root of answer.removedRecords ?? []) this.feedRecords.delete(root);
     for (const r of answer.records ?? []) {
       if (!feedRecordValid(r) || (!this.feedRecords.has(r.root) && this.feedRecords.size >= RECORDS_BOUND)) continue;
-      const s = r.summary;
-      // The buffered estimate too (r24), when it is one: a feed of an earlier release carries none.
-      this.feedRecords.set(r.root, { s: s.s, f: s.f, tokens: s.tokens, decodeMs: s.decodeMs, ttftP50: s.ttftP50, ttftP90: s.ttftP90, ttftP99: s.ttftP99, ttftCount: s.ttftCount, tpsCount: s.tpsCount, at: s.at, ...summaryEstimateOf(s.est) });
+      // Read member by member once, here: the buffered estimate too (r24) when it is one (a feed of an earlier release
+      // carries none), and the measured speed from its totals, so scoring never sees them.
+      this.feedRecords.set(r.root, fedRecord(r.summary));
     }
     this.feedHave = { epoch: answer.epoch, seq: answer.seq };
   }
 
   /**
    * The long-record summary of the route of capacity key `capacityKey` as this ranker holds it (r17, docs/utility-routing.md
-   * "The feed"): of its own record (`recordAttempt`, the conformance replays'), else of the feed's (on Workers). Null: none.
+   * "The feed"), in the transport shape: of its own record (`recordAttempt`, the conformance replays'), else of the
+   * feed's (on Workers), its decode totals as they came. For the transport and parity reads; the formula reads
+   * `scoringSummary`. A new object each call. Null: none.
    */
   routeSummary(capacityKey: string): RecordSummary | null {
     const own = this.records.get(capacityKey);
     if (own !== undefined) return summaryOf(own);
-    return this.feedRecords.get(capacityKey) ?? null;
+    const fed = this.feedRecords.get(capacityKey);
+    return fed === undefined ? null : fedSummary(fed);
+  }
+
+  /**
+   * What the formula reads of the route of capacity key `capacityKey` (`ScoringSummary`, docs "Effective metrics"): of
+   * its own record, made from that record's figures (`scoringSummaryOf`), else the fed record's, made once when the feed
+   * brought it (frozen, so the hot path takes it without a copy). Null: none.
+   */
+  scoringSummary(capacityKey: string): ScoringSummary | null {
+    const own = this.records.get(capacityKey);
+    if (own !== undefined) return scoringSummaryOf(own);
+    return this.feedRecords.get(capacityKey)?.scoring ?? null;
   }
 
   /**
@@ -2037,7 +2048,7 @@ export { modeSourceOf, parseRoutingRequest, resolveRoutingParams, takeRouting, t
 export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, bandedFloor, drawNumber, effectiveMetrics, excludesEveryRankedCandidate, failedConstraint, lnUtility, rankByUtility, rankedEstimate, preferredFloor, relaxedFloor, routePreferenceOf, workloadCost } from "./utility.ts";
 export { ACCOUNT_FAULT_GUARD_MAX, ACCOUNT_FAULT_GUARD_WINDOW, ACCOUNT_FAULT_MEMORY_ROUTES, AccountFaultMemory, accountFaultCounted, type AccountFaultVerdict } from "./account-fault-guard.ts";
 export { DECLINE_MEMORY_PER_ROUTE, DECLINE_MEMORY_ROUTES, DECLINE_WEIGHT_FLOOR, DECLINE_WEIGHT_STEP, DECLINE_WEIGHT_WINDOW_MS, DeclineMemory, declineDrawFactor } from "./decline-weight.ts";
-export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, mergeDelta, recordFromJson, reviseEstimate, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
+export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, mergeDelta, recordFromJson, reviseEstimate, STALE_TPS_MS, summaryEstimateOf, summaryEstimateValid, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
 export { SessionStore, sessionKey, sessionRedraw, sessionSeed, type SessionRecord, type SessionRouteState } from "./session.ts";
 export { catalogReferencePrice, recordParamsOf, recordParamsWithinBounds, referencePricesOf, routingPolicyDocument, routingPolicyOf, routingPolicyOfText, tauOf, type CatalogPricing, type PolicyRead } from "./policy.ts";
 export * from "./request-routing.ts";

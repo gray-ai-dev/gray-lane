@@ -1,6 +1,10 @@
 /** The request path's own errors (`InferenceRun`, inference.ts): what a request is refused or failed with when the cause is Gray's. */
 import { ApiError } from "@gray/errors";
-import type { LimitSource } from "../relay.ts";
+import type { ToolIdFailureCode } from "@gray/tool-ids";
+import type { TranslationFailureCode } from "@gray/translation";
+import type { AnswerReadCode } from "../answer.ts";
+import type { LANE_RELAY_FAILED, UPSTREAM_ANSWER_REFUSED } from "../lane/stack.ts";
+import type { BodyEndCode, LimitSource, SettleCode, UncommittedCode } from "../relay.ts";
 import type { LaneFailureCode } from "../lane/dispatch-reasons.ts";
 import { LANE_CONNECTOR_CODES } from "../lane/hooks.ts";
 
@@ -39,11 +43,27 @@ export function geminiCapRequired(): ApiError {
 }
 
 /**
+ * Every code an answer's failure before its commit, or its failed settle, ends with: what the client is told when no
+ * attempt gets past it (the error-categories ratchet reads every one, rule 10).
+ */
+export type AnswerFailureCode =
+  | AnswerReadCode
+  | BodyEndCode
+  | UncommittedCode
+  | SettleCode
+  | ToolIdFailureCode
+  | TranslationFailureCode
+  | typeof LANE_RELAY_FAILED
+  | typeof UPSTREAM_ANSWER_REFUSED
+  | "invalid_upstream_protocol"
+  | "upstream_answer_exceeds_limit";
+
+/**
  * The client's error for an answer one of Gray's own limits ended (relay.ts `LimitSource`): 502 with its code, free.
  * The memory's, as it was (`limit_source: gateway_memory`); the request's output limit's with the bound it passed.
  */
-export function ownLimitError(code: string, source: LimitSource, limitBytes: number): ApiError {
-  const error = new ApiError(502, code);
+export function ownLimitError(code: AnswerFailureCode, source: LimitSource, limitBytes: number): ApiError {
+  const error = new ApiError(502, code satisfies AnswerFailureCode);
   return source === "request_output_limit" ? error.withMeta("limit_bytes", BigInt(limitBytes)).withMeta("limit_source", source) : error.withMeta("limit_source", source);
 }
 

@@ -59,7 +59,7 @@ export type ErrorTextFallback = (typeof ERROR_TEXT_FALLBACK_MODES)[number];
 /** ENTRY_FORWARD_KEY_REQUIRE_V2 values: whether GET/HEAD /v1/key refuses verified v1 entry forward-marks after all entries emit v2. */
 export const ENTRY_FORWARD_KEY_REQUIRE_V2_MODES = ["off", "on"] as const;
 export type EntryForwardKeyRequireV2 = (typeof ENTRY_FORWARD_KEY_REQUIRE_V2_MODES)[number];
-/** DARK_POOL_ENABLED and DARK_POOL_PRINCIPAL_SPREAD values (`off` by default everywhere). */
+/** DARK_POOL_COMMITMENT's values (`off` by default everywhere). */
 export const DARK_POOL_MODES = ["off", "on"] as const;
 /** DEBT_MODE's values: `auto` turns debt mode on for the workspaces DEBT_MODE_WORKSPACES lists. */
 export const DEBT_MODES = ["off", "auto"] as const;
@@ -1197,7 +1197,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     max: 30000,
     source:
       "D109': the confidential lane's pick budget, initially @gray/relay-connector's DEFAULT_SCHEDULER_TIMINGS.pickTimeoutMs = 1500 " +
-      "(D123: staging 2026-10-22, 48 picks, max 987 ms), raised to 2500 ms after 7-day unsampled staging lane-bridge measurements " +
+      "(staging 2026-10-22, 48 picks, max 987 ms), raised to 2500 ms after 7-day unsampled staging lane-bridge measurements " +
       "(2026-11-23..30, 116 scheduler.forward calls: p50 77 ms, p90 317 ms, p99 918 ms, max 1,136 ms, 1 canceled): >= 2x p99 plus " +
       "round-trip margin. Minimum matches ACCOUNT_ADMIT_ATTEMPT_MS (100 ms); maximum is STREAM_HEADERS_MS's default (30000 ms).",
     doc:
@@ -1234,7 +1234,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     max: 6000,
     source:
       "docs/request-path-availability.md M14, raised from 250 ms to 500 ms after 7-day unsampled lane-bridge measurements (2026-11-23..30; " +
-      "account.admit p99 543 ms prod / 910 ms staging, Z21b 19:02Z slow spell 2-3x medians): gives the bridge response and return trip twice " +
+      "account.admit p99 543 ms prod / 910 ms staging, one staging slow spell at 2-3x the medians): gives the bridge response and return trip twice " +
       "the earlier margin so shard `unavailable` answers reach the entry before its attempt timer. Maximum: ACCOUNT_ADMIT_ATTEMPT_MS's " +
       "maximum; it must also stay below ACCOUNT_ADMIT_ATTEMPT_MS (a check).",
     doc:
@@ -2863,7 +2863,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     values: LOCATION_HINTS,
     default: "wnam",
     source:
-      "The database is TencentDB in Silicon Valley, 3 ms from AWS us-west-1 (docs/infrastructure-plan.md:58); wnam is the location hint " +
+      "The primary database is in western North America, 3 ms from AWS us-west-1 (measured); wnam is the location hint " +
       "for western North America (C51). Placement does not apply to Durable Objects, which run where they were created (C9). Measured " +
       "2026-10-22: a new wnam object is in SJC, 2-3 ms from a Worker there; staging's ConfigDO, created without a hint in Singapore, is 167 ms " +
       "from SJC and took 3.3 s per rebuild (gateway.md section 14).",
@@ -3123,21 +3123,6 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "here, is never sealed to: the content is failed with recipient_invalid and a security alert is logged.",
   },
   {
-    name: "DARK_POOL_ENABLED",
-    key: "darkPoolEnabled",
-    workers: ["gateway", "jobs", "console"],
-    type: "enum",
-    values: DARK_POOL_MODES,
-    default: "off",
-    source:
-      "Dark Pool Stage 1 fail-closed rollout switch (default off in every environment): gates private rate overlay routing/pricing in gray-gateway, " +
-      "private rate overlay compilation in gray-jobs ConfigDO snapshots, and dark-pool management/eligibility endpoints in gray-console. Refuses any " +
-      "unknown value and refuses `on` in production when WELCOME_CREDIT_MICROUSD exceeds DARK_POOL_MAX_WELCOME_CREDIT_MICROUSD ($1.00 = 1,000,000 micro-USD).",
-    doc:
-      "Whether private dark pools and private rate overlays are enabled (`off` by default everywhere; `on` enables overlay routing in gray-gateway, " +
-      "snapshot compilation in gray-jobs, and dark-pool operations in gray-console, subject to the $1 production welcome-credit ceiling).",
-  },
-  {
     name: "DARK_POOL_COMMITMENT",
     key: "darkPoolCommitment",
     // The account root runs in gray-credit, which reads the gateway's settings (credit/src/api/account-root.ts).
@@ -3196,7 +3181,8 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     source:
       "GRAY_DEBT_MODE of the server, off or auto (crates/gray-gateway/src/config/mod.rs:84-86, debt_mode.rs:60). No default (ruled " +
       "2026-12-13): every environment states it, and production's check holds the gateway's and the " +
-      "console's equal. The confidential lane entry holds every request for the most it can cost until its own debt-mode change, so its default is off.",
+      "console's equal. The confidential lane's switch is gray-lane-bridge's own DEBT_MODE (read through this row, `debt.mode`, since " +
+      "2026-12-14), which production's check holds equal to the gateway's; a lane entry's own value stays off and decides nothing.",
     shown: "off",
     doc:
       "Debt mode (docs/holds-debt-mode.md), which the operators' ledger overview reports: off holds every request for the most it can cost; auto " +
@@ -3211,25 +3197,10 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     laneDefault: "none",
     source:
       "Debt mode's canary: one of Gray's own funded workspaces first, then `*` once approved. No default: every " +
-      "environment states it. A malformed value lists no workspace at run time (`listsWorkspace`, fail closed) instead of failing every " +
+      "environment states it, gray-lane-bridge's too (the confidential lane's list, held equal to the gateway's). A malformed value lists no workspace at run time (`listsWorkspace`, fail closed) instead of failing every " +
       "request, and the deploy checks refuse it (`workspaceListProblem`).",
     textCheck: () => null,
     doc: "The workspaces debt mode is on for while DEBT_MODE is auto: `*` for every workspace, a comma-separated list, or `none`.",
-  },
-  {
-    name: "DARK_POOL_PRINCIPAL_SPREAD",
-    key: "darkPoolPrincipalSpread",
-    workers: ["gateway", "jobs", "console"],
-    type: "enum",
-    values: DARK_POOL_MODES,
-    default: "off",
-    source:
-      "Dark Pool Stage 1 PR B fail-closed principal-spread switch (default off in every environment): one-way money path gating uniform " +
-      "clearing-pool pricing, signed negative-margin ledger settlement, and DarkPoolBudgetDO daily loss-budget reservation across gray-gateway, " +
-      "gray-jobs, and gray-console. Kept off until deploy, rollback drill, restore drill, and canary pass. Refuses any unknown value and refuses " +
-      "`on` unless DARK_POOL_ENABLED is `on`.",
-    doc:
-      "Whether principal-spread clearing pools are enabled (`off` by default everywhere; `on` requires DARK_POOL_ENABLED=on).",
   },
   {
     name: "SUPPLIER_HOLDBACK_FROM",
@@ -3305,20 +3276,6 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     max: 604800000,
     source: "Production read 2026-12-12 (request_logs.route_attempts, 7 days): the busy relay that serves had decline-only runs of at most 186 min, and the relay that stopped serving whole models had 5 to 13 declines over 52 to 58 h (Fable 5: 7 over 53.8 h). Ruled 2026-12-12 (@gray/snapshot declining.ts). 7 days, the uptime lookback: a 24 h window would have missed Fable 5, whose 7 declines span 53.8 h. The read takes 93 ms on production.",
     doc: "How far back gray-jobs reads request_logs for routes' decline runs (milliseconds, 7 days by default).",
-  },
-  {
-    name: "DARK_POOL_PRIVATE_SUPPLY",
-    key: "darkPoolPrivateSupply",
-    workers: ["jobs"],
-    type: "enum",
-    values: DARK_POOL_MODES,
-    default: "off",
-    source:
-      "Dark Pool Stage 3A fail-closed private-supply switch (default off in every environment): gates whether gray-jobs ConfigDO reads " +
-      "endpoints reserved for one pool and publishes them as the snapshot's reserved routes. Public endpoints are filtered to unreserved ones " +
-      "whatever its value. Refuses any unknown value and refuses `on` unless DARK_POOL_ENABLED is `on`.",
-    doc:
-      "Whether gray-jobs publishes pool-reserved endpoints as reserved snapshot routes (`off` by default everywhere; `on` requires DARK_POOL_ENABLED=on).",
   },
 ];
 
@@ -3662,22 +3619,6 @@ export const GATEWAY_CROSS_CHECKS: readonly CrossCheck[] = [
 ];
 
 export const GATEWAY_TEXT_CROSS_CHECKS: readonly TextCrossCheck[] = [
-  {
-    workers: ["gateway", "jobs", "console"],
-    names: ["DARK_POOL_PRINCIPAL_SPREAD", "DARK_POOL_ENABLED"],
-    check: (spread, enabled) => (spread === "off" || enabled === "on" ? null : "cannot be on unless DARK_POOL_ENABLED is on"),
-    source:
-      "Dark Pool Stage 1 Rev 2.1 fail-closed switch hierarchy: principal-spread clearing pools depend on the dark pool eligibility, snapshot " +
-      "overlay, and double-blind routing pipeline gated by DARK_POOL_ENABLED, so DARK_POOL_PRINCIPAL_SPREAD=on is refused unless DARK_POOL_ENABLED=on.",
-  },
-  {
-    workers: ["jobs"],
-    names: ["DARK_POOL_PRIVATE_SUPPLY", "DARK_POOL_ENABLED"],
-    check: (supply, enabled) => (supply === "off" || enabled === "on" ? null : "cannot be on unless DARK_POOL_ENABLED is on"),
-    source:
-      "Dark Pool Stage 3A fail-closed switch hierarchy: reserved routes are served only to requests resolved into a pool through the overlays " +
-      "DARK_POOL_ENABLED compiles, so DARK_POOL_PRIVATE_SUPPLY=on is refused unless DARK_POOL_ENABLED=on.",
-  },
 ];
 
 export class ConfigError extends Error {
@@ -3958,10 +3899,6 @@ export interface GatewayConfig {
   readonly contentDeflateLevel: number;
   /** CONTENT_RECIPIENT_KEYS, `kid:base64[,kid:base64]`; "" for none. */
   readonly contentRecipientKeys: string;
-  /** DARK_POOL_ENABLED: whether private dark pools and private rate overlays are enabled (`off` by default). */
-  readonly darkPoolEnabled: DarkPoolMode;
-  /** DARK_POOL_PRINCIPAL_SPREAD: whether principal-spread clearing pools are enabled (`off` by default; requires DARK_POOL_ENABLED=on). */
-  readonly darkPoolPrincipalSpread: DarkPoolMode;
   /** DARK_POOL_COMMITMENT: whether the account root reserves private-pool commitments (`off` by default). */
   readonly darkPoolCommitment: DarkPoolMode;
   /** KEY_SOFT_CAP_TAIL_MICROUSD: the key spend limit soft cap's tail ceiling; 0 is the hard cap. */

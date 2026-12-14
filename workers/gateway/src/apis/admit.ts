@@ -32,6 +32,7 @@ import { routingFactsOf, admitRefusal, acquire, blockGates } from "./route-steps
 import { dispatch } from "./dispatch.ts";
 import { answer } from "./answer.ts";
 import { createEntryVideo } from "./video.ts";
+import { isolateUnfunded, withoutNewProbes } from "../unfunded.ts";
 
 /**
  * `admitPlanned`, after which a recovery lease the plan's head took goes back when no attempt was sent (inference.ts
@@ -173,7 +174,12 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   // session and no issuer), as on generation; the head the formula's unselected share moved first is named so (review
   // r17-gateway-5 finding 34).
   const order = { ...orderedOf(ranking.result), unselected: unselectedOf(ranking.utility, utilityRoutes) };
-  const leases = routeProbeLeases(snapshot, clock(), run.kept, run.stream, run.rankRegionOf);
+  // A workspace an account shard just refused for balance takes no recovery probe and asks no permit before its own
+  // admission (unfunded.ts), as on generation (inference/ranking.ts).
+  const unfunded = run.deps.unfunded ?? isolateUnfunded();
+  const marked = unfunded.marked(key.workspaceId, clock());
+  const probeLeases = routeProbeLeases(snapshot, clock(), run.kept, run.stream, run.rankRegionOf);
+  const leases = marked ? withoutNewProbes(probeLeases) : probeLeases;
   const ordering = await orderPlan<AdmittedRoute<Route>>(order, new Map(run.kept.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
   run.planLeases = leases;
   await run.heldProbe.hold(ordering.leased, leases, requestKey);
@@ -241,7 +247,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   // The workspace's home region, before any permit is asked for: a snapshot without it refuses the request.
   if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "reservation");
   const home = workspaceHome(snapshot, key.workspaceId);
-  const headPermit = head === null ? null : acquire(run, head, requestKey, deadline - clock(), { first: true });
+  const headPermit = head === null || marked ? null : acquire(run, head, requestKey, deadline - clock(), { first: true });
 
   run.admission = "reservation";
   // The pre phase spent: no admit is made, the request is answered at once (inference.ts `admit`).
@@ -275,6 +281,8 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
       releaseWithRetry(accounts(run), { token, reason: "superseded_by_attempt", detail: { ...detail, ...requestColumns(run) }, ...(countedElsewhere ? { countedElsewhere } : {}) }, withheldTiming(timing(run))),
   });
   run.rateAdmission = admitted.mayHaveCounted;
+  if (admitted.result.ok) unfunded.admitted(key.workspaceId);
+  else if (admitted.result.code === "insufficient") unfunded.refused(key.workspaceId, clock());
   if (admitted.home !== null && !admitted.degraded && (admitted.result.ok || admitted.result.code !== "unavailable")) {
     const resolved = run.deps.degraded.answered(shardName(admitted.home));
     // A model API runs only at the entry, whose log keeps the event (laneSafeLog): the alert key and the shard name carry

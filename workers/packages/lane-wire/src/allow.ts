@@ -56,7 +56,7 @@ type FieldKind =
   | "true"
   | "usage_kind"
   | "video"
-  | "worst_case"
+  | "hold_mode"
   | "cap_source"
   | "free_disconnect_class";
 
@@ -102,6 +102,9 @@ export const RELEASE_DETAIL_FIELDS: readonly Field[] = Object.freeze([
  */
 const LANE_USAGE_KINDS = ["completion", "video"] as const satisfies readonly (typeof USAGE_KINDS)[number][];
 
+/** The ledger's hold modes (credit_usage.hold_mode) a lane's settlement names. */
+export const LANE_HOLD_MODES = ["worst_case", "expected"] as const;
+
 /** Every field of the settlement's meta, in a fixed order. */
 export const SETTLE_META_FIELDS: readonly Field[] = Object.freeze([
   { name: "request_id", kind: "id" },
@@ -113,7 +116,11 @@ export const SETTLE_META_FIELDS: readonly Field[] = Object.freeze([
   { name: "public_request_id", kind: "id" },
   { name: "model", kind: "text" },
   { name: "protocol", kind: "code" },
-  { name: "hold_mode", kind: "worst_case" },
+  // `worst_case`, or `expected` for a hold debt mode sized at H below the bound (gateway settle.ts `holdMode`). Parsed and
+  // sent from debt mode's lane path (2026-12-14): an entry holds at H only with a breaker reading that only a bridge of
+  // that release answers (`debt.mode`), and a settle refused for the value by an older bridge is sent again without it
+  // (gateway lane/remote/account.ts).
+  { name: "hold_mode", kind: "hold_mode" },
   { name: "endpoint", kind: "id" },
   { name: "attempt", kind: "uint" },
   { name: "offer_id", kind: "id" },
@@ -162,8 +169,8 @@ function base(kind: FieldKind): z.ZodType {
       return z.enum(LANE_USAGE_KINDS);
     case "video":
       return z.literal("video");
-    case "worst_case":
-      return z.literal("worst_case");
+    case "hold_mode":
+      return z.enum(LANE_HOLD_MODES);
     case "cap_source":
       return z.enum(["client", "gray"]);
     case "free_disconnect_class":
@@ -225,8 +232,8 @@ function wireValue(field: Field, value: unknown): unknown {
       return typeof value === "string" && (LANE_USAGE_KINDS as readonly string[]).includes(value) ? value : undefined;
     case "video":
       return value === "video" ? "video" : undefined;
-    case "worst_case":
-      return value === "worst_case" ? "worst_case" : undefined;
+    case "hold_mode":
+      return typeof value === "string" && (LANE_HOLD_MODES as readonly string[]).includes(value) ? value : undefined;
     case "cap_source":
       return value === "client" || value === "gray" ? value : undefined;
     case "free_disconnect_class":
