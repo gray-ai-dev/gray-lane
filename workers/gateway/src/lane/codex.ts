@@ -1,5 +1,5 @@
-import { asStr, get, type Json } from "@gray/json";
-import { type CanonicalEvent, ProtocolError, ProtocolStreamDecoder, SseFrames, type StreamBillingObserver, carriesContent, jsonHeapBytes, jsonValueBytes, keepAlive, sseData } from "@gray/protocol";
+import { asStr, get, isObject, type Json, parseStrict } from "@gray/json";
+import { type CanonicalEvent, ProtocolError, ProtocolStreamDecoder, SseFrames, type StreamBillingObserver, carriesContent, jsonHeapBytes, jsonValueBytes, keepAlive, replaceJsonValue, sseData } from "@gray/protocol";
 import { wholeAnswerWeight } from "../answer.ts";
 import type { ClientPresence } from "../client.ts";
 import type { StreamInspector } from "../gate.ts";
@@ -21,8 +21,15 @@ import type { AnswerShare, Retained } from "../retained.ts";
  * by the deadline and UPSTREAM_SILENCE_MS; the answer's frames bounded by its answer limit, a frame
  * being assembled by `frameLimit`, and what the read holds weighed against ANSWER_HELD_MAX_BYTES and
  * the isolate's answers (`streamWeight`); each a limit of Gray's own (`PrimeGray`), never the
- * supplier's failure. Only the terminal event is kept: its data's `response`
- * bytes, exactly as the vendor wrote them, and their parse (weighed by `keptWeight`). After it the
+ * supplier's failure. The terminal event is kept: its data's `response`
+ * bytes, exactly as the vendor wrote them, and their parse (weighed by `keptWeight`). So is each
+ * `response.output_item.done` item, by its `output_index`: the Codex backend can end a stream whose
+ * items it streamed with a terminal `response` whose `output` is empty (recorded 2026-12-14: a
+ * `web_search_call` and a `message`, then `response.completed` with `output: []`). Such an answer gets
+ * those items, in `output_index` order, written in place of the empty `output`, each as the vendor wrote
+ * it, every other byte of the terminal `response` as it stood (`backfilled`). A terminal `output` that
+ * is not empty is answered as it came, and so is an empty one with no done item before it. A streamed
+ * request never comes here: its events go to the client as they came. After it the
  * stream is read to its end, as the decoder requires (a keep-alive may follow; any other event fails
  * the stream), and a client that leaves then no longer ends the read: the upstream's final event is
  * in, so the answer is charged by its usage (docs/cloudflare-native.md 5.6 rule 2), as a stream's is.
@@ -119,6 +126,52 @@ export function keptWeight(response: Json, bytes: number): number {
   return Math.max(wholeAnswerWeight(bytes), bytes + jsonHeapBytes(response));
 }
 
+/** A `response.output_item.done` item the read kept: its parse and its bytes as they stood in the event's data. */
+interface DoneItem {
+  readonly item: Json;
+  readonly bytes: Uint8Array;
+}
+
+const utf8Text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** `output_index` as a non-negative safe integer, or undefined (ResponsesStateTap's rule). */
+function outputIndex(raw: Json | undefined): number | undefined {
+  if (typeof raw === "bigint") return raw >= 0n && raw <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(raw) : undefined;
+  if (typeof raw === "number") return Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
+  return undefined;
+}
+
+/**
+ * The terminal `response` whose `output` is an empty array given the done items, in `output_index` order, each written
+ * as its bytes stood in the event's data; every other byte as the vendor wrote it. Undefined (the terminal answered as
+ * it came) when `output` holds anything, when no item was kept, or when the edit does not read back as the same items.
+ * A response with no `output` member at all is left as it is: it is no Responses object the client could be given, and
+ * stays refused uncharged (P4-2, lane-codex-hosted-tools.test.ts), not made into one here.
+ */
+export function backfilled(response: Json, bytes: Uint8Array, done: ReadonlyMap<number, DoneItem>): { readonly response: Json; readonly bytes: Uint8Array } | undefined {
+  if (done.size === 0 || !isObject(response)) return undefined;
+  const output = get(response, "output");
+  if (!Array.isArray(output) || output.length !== 0) return undefined;
+  const items = [...done.entries()].sort(([a], [b]) => a - b).map(([, kept]) => kept);
+  let list: string;
+  try {
+    list = `[${items.map((kept) => utf8Text.decode(kept.bytes)).join(",")}]`;
+  } catch {
+    return undefined;
+  }
+  const edited = replaceJsonValue(bytes, ["output"], list);
+  if (edited === undefined) return undefined;
+  let parsed: Json;
+  try {
+    parsed = parseStrict(utf8Text.decode(edited));
+  } catch {
+    return undefined;
+  }
+  const written = get(parsed, "output");
+  if (!Array.isArray(written) || written.length !== items.length) return undefined;
+  return { response: parsed, bytes: edited };
+}
+
 /** No stream inspector given: nothing kept beside the read's own. */
 const NOTHING: Retaining = { retainedBytes: () => 0 };
 
@@ -159,6 +212,10 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
   const frames = new SseFrames();
   const decoder = new ProtocolStreamDecoder("open_ai_responses");
   let terminal: { readonly response: Json; readonly bytes: Uint8Array; readonly weight: number } | null = null;
+  // The done items, by output_index, for a terminal `output` that comes empty (`backfilled`), and what they weigh.
+  const done = new Map<number, DoneItem>();
+  let doneWeight = 0;
+  let nextIndex = 0;
   const inspector = input.inspector;
   let contentObserved = false;
   let consecutiveKeepalives = 0;
@@ -168,7 +225,7 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
   let partialBefore = 0;
   /** What the read holds, weighed as a stream is (`streamWeight`), with the terminal event's bytes and parse. */
   const weighed = (): PrimeGray | null => {
-    const kept = terminal?.weight ?? 0;
+    const kept = (terminal?.weight ?? 0) + doneWeight;
     const bytes = streamWeight({ heldBytes: kept, heldFrames: 0, frames, queuedBytes: 0, queuedChunks: 0, decoder, inspector: inspector ?? NOTHING, stage: null, repairs: null });
     input.retained?.set("frame", frames.length);
     input.retained?.set("stream_state", Math.max(0, bytes - frames.length));
@@ -214,12 +271,35 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
     if (answer > limit) return overLimit("upstream_stream_limit", limit, `the answer passed its limit of ${limit} bytes`);
     input.billing?.observe(events);
     for (const event of events) {
-      if (event.type !== "native" || !TERMINAL.has(asStr(get(event.payload, "type")) ?? "")) continue;
+      if (event.type !== "native") continue;
+      const type = asStr(get(event.payload, "type")) ?? "";
+      if (type === "response.output_item.done") {
+        const item = get(event.payload, "item");
+        const data = sseData(frame);
+        const bytes = data === undefined ? undefined : jsonValueBytes(data, ["item"]);
+        // An item not read byte for byte is not kept; the terminal's own output is then answered as it came.
+        if (!isObject(item) || bytes === undefined) continue;
+        const index = outputIndex(get(event.payload, "output_index")) ?? nextIndex;
+        nextIndex = Math.max(nextIndex, index + 1);
+        const before = done.get(index);
+        if (before !== undefined) doneWeight -= keptWeight(before.item, before.bytes.length);
+        done.set(index, { item, bytes });
+        doneWeight += keptWeight(item, bytes.length);
+        const over = weighed();
+        if (over !== null) return over;
+        continue;
+      }
+      if (!TERMINAL.has(type)) continue;
       const response = get(event.payload, "response");
       const data = sseData(frame);
       const bytes = data === undefined ? undefined : jsonValueBytes(data, ["response"]);
       if (response === undefined || bytes === undefined) return failed("answer_defect", "invalid_upstream_stream", "the terminal event carries no response object", false);
-      terminal = { response, bytes, weight: keptWeight(response, bytes.length) };
+      const filled = backfilled(response, bytes, done);
+      const kept = filled ?? { response, bytes };
+      terminal = { response: kept.response, bytes: kept.bytes, weight: keptWeight(kept.response, kept.bytes.length) };
+      // The items are in the terminal's bytes now, or not wanted: weighed once, there.
+      done.clear();
+      doneWeight = 0;
       return weighed();
     }
     return null;

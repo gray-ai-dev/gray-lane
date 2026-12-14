@@ -26,7 +26,7 @@ export {
   protocolDebugName,
 } from "./types.ts";
 export { SSE_BUFFER_KEEP_BYTES, type SseEvent, SseDecoder, decodeUtf8, parseSseFrame } from "./sse.ts";
-export { type JsonChange, type JsonPath, dropNullsInFrame, editJson, jsonPointer, jsonValueBytes, nullUsageIterations, rewriteSseFrame, sseData } from "./sse-edit.ts";
+export { type JsonChange, type JsonPath, dropNullsInFrame, editJson, jsonPointer, jsonValueBytes, nullUsageIterations, replaceJsonValue, rewriteSseFrame, sseData } from "./sse-edit.ts";
 export { REPAIR_COMPLETE_BYTES, REPAIR_SITE_BYTES, RepairSites } from "./repair.ts";
 export {
   ProtocolStreamDecoder,

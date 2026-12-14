@@ -106,6 +106,8 @@ type stackOps struct {
 	// bounds how long a token answer waits for its family to be persisted (-login-persist-wait).
 	familyChanged chan struct{}
 	persistWait   time.Duration
+	// retests is each account's last retest (stack_retest.go): one per token family, one per stackRetestFloor.
+	retests map[string]retestMark
 }
 
 type opsAccount struct {

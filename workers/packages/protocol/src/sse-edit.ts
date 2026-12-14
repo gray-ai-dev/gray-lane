@@ -70,6 +70,23 @@ export function editJson(raw: Uint8Array, changes: readonly (readonly [JsonPath,
  * weighs many times its text (the terminal event's data may be as large as a frame, ANSWER_HELD_MAX_BYTES).
  */
 export function jsonValueBytes(raw: Uint8Array, path: JsonPath): Uint8Array | undefined {
+  const found = valueSpan(raw, path);
+  return found === undefined ? undefined : utf8.encode(found.text.slice(found.start, found.end));
+}
+
+/**
+ * The JSON document `raw` with the value at `path` replaced by `replacement` (JSON text, written as given), every other
+ * byte as it stood; undefined when the document does not read or the path names nothing. The value is found as
+ * `jsonValueBytes` finds it. A Codex buffered answer whose terminal `output` came empty gets the stream's done items
+ * written there, each as the vendor wrote it (lane/codex.ts).
+ */
+export function replaceJsonValue(raw: Uint8Array, path: JsonPath, replacement: string): Uint8Array | undefined {
+  const found = valueSpan(raw, path);
+  return found === undefined ? undefined : utf8.encode(found.text.slice(0, found.start) + replacement + found.text.slice(found.end));
+}
+
+/** Where the value at `path` stands in the decoded document `raw` (UTF-16 offsets into `text`), as `jsonValueBytes` reads it. */
+function valueSpan(raw: Uint8Array, path: JsonPath): { readonly text: string; readonly start: number; readonly end: number } | undefined {
   if (path.length === 0) return undefined;
   let text: string;
   try {
@@ -128,7 +145,7 @@ export function jsonValueBytes(raw: Uint8Array, path: JsonPath): Uint8Array | un
     { disallowComments: true, allowTrailingComma: false },
   );
   if (failed || start < 0 || end < 0) return undefined;
-  return utf8.encode(text.slice(start, end));
+  return { text, start, end };
 }
 
 /** One line of an SSE frame and the line ending it had (empty for a last line without one). */

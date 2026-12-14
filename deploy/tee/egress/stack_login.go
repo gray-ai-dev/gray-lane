@@ -1568,6 +1568,11 @@ func (o *stackOps) recordLogin(accountID, username, basis string, token *loginTo
 		}
 		if rejected && currentRefresh(account) == basis {
 			account.rejected = true
+			// A refused refresh means a revoked access token cannot recover by itself: the account is held, now or
+			// at its next token_revoked (stack_cooling.go refreshRefused). The health lock is a leaf, taken here under o.mu.
+			if o.srv != nil && o.srv.stack != nil && o.srv.stack.health != nil {
+				o.srv.stack.health.refreshRefused(accountID, now.UnixMilli())
+			}
 		}
 		return 0
 	}
@@ -1626,6 +1631,12 @@ func (o *stackOps) installLoginFamilyLocked(account *opsAccount, family *opsToke
 		l.lastOK = now
 	}
 	o.scheduleLocked(account, now)
+	// A renewed token: a refused refresh is forgotten, and a held account retests itself with the new token, off every
+	// request path (stack_retest.go). The health lock is a leaf, taken here under o.mu.
+	if o.srv != nil && o.srv.stack != nil && o.srv.stack.health != nil {
+		o.srv.stack.health.tokenRenewed(account.id)
+	}
+	o.retestLocked(account, family)
 }
 
 // ------------------------------------------------------------------------------------------- the views

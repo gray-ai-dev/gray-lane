@@ -298,6 +298,10 @@ func classifyStackAnswer(status int, header http.Header, body []byte, complete b
 const (
 	// stackModelGoneRule is the rule id of the entry S38's fixed rule makes.
 	stackModelGoneRule = "model_not_found"
+	// stackOAuthAuthRule and stackRestrictedRule are the rule ids of the entries the token_revoked fixed rule makes
+	// (stack_cooling.go oauthRevokedLocked): Gray's defaults' ids for the same cool and hold.
+	stackOAuthAuthRule  = "oauth_auth"
+	stackRestrictedRule = "restricted"
 	// stackProxyResetRule is the rule id of the rest a proxied account gets when a call it carried ended
 	// vendor_reset with nothing answered (stackHealth.proxyReset). The fault is one account's connection through its
 	// proxy, so it rests that account and the relay's next calls go to the others; the entry's route breaker counts

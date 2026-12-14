@@ -64,6 +64,9 @@ type stackHealth struct {
 	windowRules []coolingWindowRule
 	gens        map[string]uint64
 	entries     map[coolingKey]*coolingEntry
+	// refreshRefused names the accounts whose current credential's refresh the vendor refused (stack_cooling.go
+	// refreshRefused); a renewed token or a new credential, generation or hash forgets it.
+	refusedRefresh map[string]bool
 	// modelEntries counts model-scope entries, modelPerAccount them by account (S38's bounds).
 	modelEntries    int
 	modelPerAccount map[string]int

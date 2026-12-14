@@ -196,9 +196,14 @@ func (r coolingRule) coolEnd(o stackObservation, nowMS int64) int64 {
 // its entry, then every window rule whose window this answer reports at or past its percent. It reports whether
 // an entry did not fit (stack_cooling_full).
 //
-// One rule is fixed and comes before the document's: an answer that says the call's upstream model does not exist
-// (stackModelGone) holds the account for that model until a test of it passes or its credential is replaced.
-// The document cannot say it, since its rules match a status and a vendor code and read no model.
+// Two rules are fixed and come before the document's:
+//   - an answer that says the call's upstream model does not exist (stackModelGone) holds the account for that model
+//     until a test of it passes or its credential is replaced. The document cannot say it, since its rules match a
+//     status and a vendor code and read no model.
+//   - a 401 token_revoked on an OAuth access token (oauthRevokedLocked) cools the account rather than holding it: the
+//     vendor revoked that access token, and the account's refresh token usually still works. It is the `restricted`
+//     hold when the account cannot recover by itself (refreshRefused, revokedHold). The document cannot say it,
+//     since a rule reads neither the token proxy's refusals nor a retest's.
 func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool) {
 	if h.mode == coolingOff {
 		return false
@@ -209,6 +214,8 @@ func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool
 		entry := &coolingEntry{kind: coolingHold, ruleID: stackModelGoneRule, class: o.answer.class, vendorCode: o.answer.vendorCode,
 			clears: coolingClears{credential: true, test: true}}
 		full = h.makeEntryLocked(entry, o, "model", nowMS) || full
+	case o.status == http.StatusUnauthorized && o.answer.vendorCode == codeTokenRevoked && o.credentialType == "oauth_access_token":
+		full = h.oauthRevokedLocked(o, nowMS) || full
 	default:
 		for _, rule := range h.rules {
 			if !rule.matches(o) {
@@ -241,6 +248,70 @@ func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool
 		}
 	}
 	return full
+}
+
+// oauthRevokedRest is how long a revoked OAuth access token cools its account: the oauth_auth default's 600 s, long
+// enough for the relay's program to renew the token, which then retests the account (stack_retest.go).
+const oauthRevokedRest = 600 * time.Second
+
+// oauthRevokedLocked is the fixed rule for a 401 token_revoked on an OAuth access token: it cools the account (rule
+// oauth_auth, oauthRevokedRest; a passing test or a new credential clears it) rather than holding it. The vendor
+// revoked that access token, and the account's refresh token usually still works. It holds the account as the
+// `restricted` rule would at once when the token proxy already saw the vendor refuse this credential's refresh
+// (refreshRefused), and later when the account cannot recover by itself (promoteRevokedLocked).
+func (h *stackHealth) oauthRevokedLocked(o stackObservation, nowMS int64) (full bool) {
+	clears := coolingClears{credential: true, test: true}
+	if h.refusedRefresh[o.account] {
+		entry := &coolingEntry{kind: coolingHold, ruleID: stackRestrictedRule, class: o.answer.class, vendorCode: o.answer.vendorCode, clears: clears}
+		return h.makeEntryLocked(entry, o, "account", nowMS)
+	}
+	entry := &coolingEntry{kind: coolingCool, ruleID: stackOAuthAuthRule, class: o.answer.class, vendorCode: o.answer.vendorCode,
+		clears: clears, untilMS: nowMS + oauthRevokedRest.Milliseconds()}
+	return h.makeEntryLocked(entry, o, "account", nowMS)
+}
+
+// refreshRefused is the token proxy's word that the vendor refused the account's refresh token (stack_login.go
+// recordLogin). The account is remembered as such until its token is renewed (tokenRenewed) or its credential,
+// generation or hash changes (tableChangedLocked), so a revoked access token answered before or after the refusal
+// holds it either way; a cool on a revoked token it already has becomes the hold now. Reports whether it held one.
+func (h *stackHealth) refreshRefused(account string, nowMS int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.refusedRefresh == nil {
+		h.refusedRefresh = map[string]bool{}
+	}
+	h.refusedRefresh[account] = true
+	return h.promoteRevokedLocked(account, nowMS)
+}
+
+// tokenRenewed forgets a refused refresh once a token call installed a new token family for the account.
+func (h *stackHealth) tokenRenewed(account string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.refusedRefresh, account)
+}
+
+// revokedHold makes the account's cool on a revoked access token the `restricted` hold when a retest with a renewed
+// token was answered token_revoked too (stack_retest.go). Reports whether it held the account.
+func (h *stackHealth) revokedHold(account string, nowMS int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.promoteRevokedLocked(account, nowMS)
+}
+
+// promoteRevokedLocked turns the account's live cool on a revoked access token (oauthRevokedLocked) into the
+// `restricted` hold, cleared by a new credential or a passing test. Any other entry, and an account without one, is
+// left alone.
+func (h *stackHealth) promoteRevokedLocked(account string, nowMS int64) bool {
+	key := coolingKey{account, ""}
+	old := h.entries[key]
+	if old == nil || old.ruleID != stackOAuthAuthRule || old.vendorCode != codeTokenRevoked || old.ended(nowMS) {
+		return false
+	}
+	hold := *old
+	hold.kind, hold.untilMS, hold.ruleID, hold.setMS = coolingHold, 0, stackRestrictedRule, nowMS
+	h.entries[key] = &hold
+	return true
 }
 
 // proxyReset rests a proxied account after a call it carried ended vendor_reset with no answer
@@ -538,6 +609,12 @@ func (h *stackHealth) tableChangedLocked(hashes map[string][]string, credGens ma
 				h.deleteEntryLocked(key)
 				break
 			}
+		}
+	}
+	// A refused refresh is the credential's: a new credential, generation or hash, or the account leaving, forgets it.
+	for account := range h.refusedRefresh {
+		if !slices.Equal(h.tableHashes[account], hashes[account]) || !slices.Equal(h.tableCredGens[account], credGens[account]) {
+			delete(h.refusedRefresh, account)
 		}
 	}
 	h.tableHashes = hashes
