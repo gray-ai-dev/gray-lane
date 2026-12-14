@@ -61,6 +61,24 @@ export const ENTRY_FORWARD_KEY_REQUIRE_V2_MODES = ["off", "on"] as const;
 export type EntryForwardKeyRequireV2 = (typeof ENTRY_FORWARD_KEY_REQUIRE_V2_MODES)[number];
 /** DARK_POOL_ENABLED and DARK_POOL_PRINCIPAL_SPREAD values (`off` by default everywhere). */
 export const DARK_POOL_MODES = ["off", "on"] as const;
+/** DEBT_MODE's values: `auto` turns debt mode on for the workspaces DEBT_MODE_WORKSPACES lists. */
+export const DEBT_MODES = ["off", "auto"] as const;
+export type DebtMode = (typeof DEBT_MODES)[number];
+
+/** Why a workspace list (`none`, `*`, or comma-separated workspace ids) is malformed; null when it is well formed. */
+export function workspaceListProblem(value: string): string | null {
+  return value === "none" || value === "*" || value.split(",").every((w) => /^[A-Za-z0-9_.:-]{1,128}$/.test(w.trim()) && w.trim() !== "none")
+    ? null
+    : "must be `none`, `*`, or a comma-separated list of workspace ids";
+}
+
+/** Whether a workspace list names `workspace`: every workspace for `*`, none for `none`, and none for a malformed list. */
+export function listsWorkspace(value: string, workspace: string): boolean {
+  if (workspaceListProblem(value) !== null) return false;
+  if (value === "*") return true;
+  if (value === "none") return false;
+  return value.split(",").some((w) => w.trim() === workspace);
+}
 export type DarkPoolMode = (typeof DARK_POOL_MODES)[number];
 
 export interface SettingSpec {
@@ -3165,11 +3183,38 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     source:
       "The key soft cap's canary (its m-order): one of Gray's own workspaces first, then `*` once approved. `none`: no workspace, the " +
       "hard cap everywhere, whatever KEY_SOFT_CAP_TAIL_MICROUSD says.",
-    textCheck: (value) =>
-      value === "none" || value === "*" || value.split(",").every((w) => /^[A-Za-z0-9_.:-]{1,128}$/.test(w.trim()) && w.trim() !== "none")
-        ? null
-        : "must be `none`, `*`, or a comma-separated list of workspace ids",
+    textCheck: workspaceListProblem,
     doc: "The workspaces the key spend limit soft cap is on for: `*` for every workspace, a comma-separated list, or `none`.",
+  },
+  {
+    name: "DEBT_MODE",
+    key: "debtMode",
+    workers: ["gateway", "console"],
+    type: "enum",
+    values: DEBT_MODES,
+    laneDefault: "off",
+    source:
+      "GRAY_DEBT_MODE of the server, off or auto (crates/gray-gateway/src/config/mod.rs:84-86, debt_mode.rs:60). No default (ruled " +
+      "2026-12-13): every environment states it, and production's check holds the gateway's and the " +
+      "console's equal. The confidential lane entry holds every request for the most it can cost until its own debt-mode change, so its default is off.",
+    shown: "off",
+    doc:
+      "Debt mode (docs/holds-debt-mode.md), which the operators' ledger overview reports: off holds every request for the most it can cost; auto " +
+      "lets a gateway whose release has debt mode hold a workspace that paid for credit for what a text request is expected to cost and let it owe " +
+      "what its balance cannot cover, and is turned on only once every gateway runs such a release",
+  },
+  {
+    name: "DEBT_MODE_WORKSPACES",
+    key: "debtModeWorkspaces",
+    workers: ["gateway"],
+    type: "text",
+    laneDefault: "none",
+    source:
+      "Debt mode's canary: one of Gray's own funded workspaces first, then `*` once approved. No default: every " +
+      "environment states it. A malformed value lists no workspace at run time (`listsWorkspace`, fail closed) instead of failing every " +
+      "request, and the deploy checks refuse it (`workspaceListProblem`).",
+    textCheck: () => null,
+    doc: "The workspaces debt mode is on for while DEBT_MODE is auto: `*` for every workspace, a comma-separated list, or `none`.",
   },
   {
     name: "DARK_POOL_PRINCIPAL_SPREAD",
@@ -3923,6 +3968,10 @@ export interface GatewayConfig {
   readonly keySoftCapTailMicrousd: number;
   /** KEY_SOFT_CAP_WORKSPACES: the workspaces the soft cap is on for (`*`, a list, or empty). */
   readonly keySoftCapWorkspaces: string;
+  /** DEBT_MODE: debt mode's switch. */
+  readonly debtMode: DebtMode;
+  /** DEBT_MODE_WORKSPACES: the workspaces debt mode is on for (`listsWorkspace`). */
+  readonly debtModeWorkspaces: string;
 }
 
 

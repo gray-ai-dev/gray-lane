@@ -728,6 +728,7 @@ export async function takeModelCheck(run: IntakeRun, snapshot: GatewaySnapshot, 
   // service binding, the one binding of its default entrypoint, and the console signs a new ticket for every request.
   if (run.lane === null) {
     run.caller.modelCheck = true;
+    run.caller.modelCheckPin = own.only[0]!;
     return null;
   }
   const store = run.io.modelCheckTickets;
@@ -746,6 +747,7 @@ export async function takeModelCheck(run: IntakeRun, snapshot: GatewaySnapshot, 
     return null;
   }
   run.caller.modelCheck = true;
+  run.caller.modelCheckPin = own.only[0]!;
   return null;
 }
 

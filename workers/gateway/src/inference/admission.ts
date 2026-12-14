@@ -3,11 +3,13 @@
  * with its refits, the ranking and the plan, the admit on the account shards, and then dispatch.
  */
 import { UNROUTED, releaseWithRetry, shardName } from "@gray/account";
+import { listsWorkspace } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, scopeOf, scopeWithRoutes } from "@gray/errors";
-import { type KeySpend, MAX_REFITS, type RateBound, Room, type Sizing, requestCeiling } from "@gray/holds";
+import { type DebtTerms, type KeySpend, MAX_REFITS, type RateBound, Room, type Sizing, requestCeiling, debtTerms } from "@gray/holds";
 import { fallbackRequestId, requestKey as ledgerRequestKey } from "@gray/ledger-keys";
 import { type CanonicalRequest, Overlay, type PromptUnits, type Protocol, type RequestedPricingFeatures, capOverlay, extractPricingFeatures, requestCompacts } from "@gray/protocol";
+import { debtBreakerRead } from "@gray/snapshot";
 import { DEFAULT_ROUTING_POLICY, type RoutingPoolRefusalReason } from "@gray/routing";
 import { admitOnce } from "../admission.ts";
 import { billedInputOf } from "../billed.ts";
@@ -92,6 +94,8 @@ interface SizedHold {
   readonly overlay: Overlay;
   readonly m: bigint;
   readonly amount: number;
+  /** Debt mode: H, what the request is expected to cost, sent as the admit's expectedCost; unset holds M. */
+  readonly expected: bigint | undefined;
 }
 
 /**
@@ -444,6 +448,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
   const { snapshot, parsed, canonical, candidates, units, billed, compacts, upstreamProto, features } = a;
   const { room, keySpend } = refits;
   const translation = run.facts.translation;
+  const terms = debtTermsFor(run, snapshot, canonical.model, a.key.workspaceId);
   // Sized again from every route the request had: a refit may serve a route an earlier sizing left out.
   let routes = a.initial.routes;
   let bound = a.initial.bound;
@@ -451,7 +456,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
   let sizing: Sizing;
   let overlay: Overlay;
   run.admitting.admission = "cost_ceiling";
-  let sized = size(run, snapshot, canonical, candidates, routes, bound, toolReserve, room, keySpend, units, billed, compacts, upstreamProto);
+  let sized = size(run, snapshot, canonical, candidates, routes, bound, toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms);
   // A refusal on what the model costs (its ceiling, the output at its price) is the model's: a cheaper
   // model the customer listed may serve the request. One on memory, balance or the key's limit is final.
   if ("error" in sized) {
@@ -467,7 +472,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
           pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
         );
         if (!repriced.ok) return unserved(run, pricingRefusalError(repriced), "pricing");
-        sized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto);
+        sized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms);
       }
     }
     if ("error" in sized) return sized.nextModel ? unserved(run, sized.error, "cost_ceiling") : final(refuse(run, sized.error, "cost_ceiling"));
@@ -499,7 +504,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
       pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
     );
     if (!repriced.ok) return unserved(run, pricingRefusalError(repriced), "pricing");
-    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto);
+    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms);
     if ("error" in resized) return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
     ({ sizing, routes, bound, toolReserve } = resized);
     m = sizing.priced.bound(sizing.heldOutput);
@@ -550,7 +555,34 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
   run.facts.outputCap = sizing.defaultCap ? (written ? sizing.outputCap : null) : sizing.outputCap;
   run.facts.outputCapSource = sizing.defaultCap ? (written ? "default" : null) : "client";
   run.facts.outputCapReason = sizing.outputLimitReason ?? null;
-  return { sizing, routes, bound, overlay, m, amount };
+  // H at the cap the record names; unset outside debt mode (`Priced.expected`). A model check never reaches an admit
+  // (`admitHold` answers it first), so it never sends this.
+  const expected = sizing.priced.expected(sizing.heldOutput);
+  return { sizing, routes, bound, overlay, m, amount, expected };
+}
+
+/**
+ * Debt mode's terms for this refit (@gray/holds `debtTerms`, the one place it is decided): DEBT_MODE, whether
+ * DEBT_MODE_WORKSPACES lists the workspace, whether the model states its window and maximum output, and the isolate's
+ * breaker reading as @gray/snapshot `debtBreakerRead` judges it now.
+ */
+function debtTermsFor(run: AdmissionRun, snapshot: GatewaySnapshot, model: string, workspace: string): DebtTerms {
+  const { cfg, clock } = run.deps;
+  const now = clock();
+  // With the switch off no reading is asked for (and gatewayDeps builds no reader).
+  const view = cfg.debtMode === "auto" ? (run.deps.debtMode?.read(now, (work) => run.ctx.waitUntil(work)) ?? null) : null;
+  const read = debtBreakerRead(view, now);
+  const info = snapshot.models[model];
+  return debtTerms({
+    switchOn: cfg.debtMode === "auto",
+    listed: listsWorkspace(cfg.debtModeWorkspaces, workspace),
+    text: info?.window !== undefined && info.maxOutput !== undefined,
+    fresh: read.fresh,
+    closed: read.closed,
+    client: run.client.client,
+    model,
+    learned: view?.statistics?.learned ?? null,
+  });
 }
 
 /**
@@ -628,7 +660,8 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
       clientKey,
       keyId: key.keyId,
       bound: amount,
-      expectedCost: null,
+      // H in debt mode (`debtTermsFor`), at most the bound; null holds the bound, as outside debt mode.
+      expectedCost: sized.expected === undefined ? null : (safeAmount(sized.expected) ?? null),
       minVersion: 0,
       requestAt: run.started,
       countsRate: !run.caller.rateUnit.taken,
@@ -708,7 +741,7 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   // permit may wait (ENDPOINT_ACQUIRE_WAIT_MS) within the pre phase; a release still on its way then goes
   // on in the background (a refit's permit carries a new attempt number anyway, see `acquire`).
   const unused = headPermit === null ? Promise.resolve() : headPermit.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined));
-  const refusal = admitRefusal(run, admitted.result, m, keySpend);
+  const refusal = admitRefusal(run, admitted.result, m, keySpend, sized.expected);
   if (refusal.short === null || refit >= MAX_REFITS) {
     run.ctx.waitUntil(unused);
     // The key's minute refuses where the server's preflight does (`Stage::KeyRate`); anything else at the hold.
@@ -725,7 +758,7 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   if (releaseWait > 0) await settledWithin(unused, releaseWait, run.deps.permitTimers);
   // The refit ranks again: a probe its head took goes back first, so that its ranking may take it again.
   await run.routing.heldProbe.giveBack();
-  room.learn(refusal.short.source, refusal.short.room);
+  room.learn(refusal.short.source, refusal.short.room, refusal.short.exposure);
   return { held: m, refusal: refusal.error };
 }
 

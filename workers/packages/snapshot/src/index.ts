@@ -39,6 +39,8 @@ export * from "./stored.ts";
 // load it. Its types stay here.
 export type * from "./credential.ts";
 export type * from "./debt.ts";
+// The gateway reads the breaker beside the snapshot (debt.ts has no imports, so the lane bundle loads nothing more).
+export { DEBT_MODE_STALE_MS, debtBreakerRead, parseDebtModeView } from "./debt.ts";
 export type * from "./model-check-keys.ts";
 export type * from "./publish.ts";
 export type * from "./reference-catalog.ts";

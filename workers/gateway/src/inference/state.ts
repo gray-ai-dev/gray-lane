@@ -123,6 +123,11 @@ export interface CallerState {
  * `afterBody`, before anything reads it.
  */
   modelCheck: boolean;
+  /**
+   * The one provider reference a model check pins (`modelCheckPinned`), set with `modelCheck`; null otherwise. What lets
+   * the check reach a route reserved for a pool (serve-model.ts `reservedPoolOfCheck`, Brief 9 P0-A).
+   */
+  modelCheckPin: string | null;
 /**
  * A known key that may not send requests (revoked, expired, disabled, a viewer's): its requests are
  * still its workspace's (docs/design/request-logs.md, Caller), recorded with it, not authenticated, and
@@ -822,6 +827,7 @@ export function newCallerState(): CallerState {
     authScheme: null,
     key: null,
     modelCheck: false,
+    modelCheckPin: null,
     refusedKey: null,
     baseRequestKey: null,
     baseKeyAttempt: 0,

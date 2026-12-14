@@ -318,7 +318,17 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // A request resolved into a group is served by the public routes and the routes reserved for that group alone
   // (`nativeRoutesForPool`); the group's overlays below narrow both to the endpoints they price. Every other request
   // reads the public routes alone, which never carry a reserved route (`nativeRoutes`).
-  const nativeCandidates = poolEntry.kind === "public" ? nativeRoutes(snapshot, canonical, protocol, now, !parsed.whole) : nativeRoutesForPool(snapshot, poolEntry.poolId, canonical, protocol, now, !parsed.whole);
+  // A model check pinned to a route reserved for a group (a relay stack or Direct API endpoint an RFQ award dedicated to a
+  // pool) reads that group's routes too: its verification is this check, and without it the route never leaves
+  // `verifying` (Brief 9 P0-A, 2026-12-14). Only the check's own pin is added to what its preference may name, so
+  // retainAdmitted leaves it that one route; every other caller reads the public routes alone, as before.
+  const checkPool = poolEntry.kind === "public" ? reservedPoolOfCheck(snapshot, run.caller.modelCheck ? run.caller.modelCheckPin : null) : null;
+  const nativeCandidates =
+    poolEntry.kind !== "public"
+      ? nativeRoutesForPool(snapshot, poolEntry.poolId, canonical, protocol, now, !parsed.whole)
+      : checkPool !== null
+        ? nativeRoutesForPool(snapshot, checkPool, canonical, protocol, now, !parsed.whole)
+        : nativeRoutes(snapshot, canonical, protocol, now, !parsed.whole);
   let records = nativeCandidates.filter((r) => {
     if (!isPrivatePool && !tierAdmitted(run.routing.preference, r)) {
       otherLiveRouteExcluded = true;
@@ -428,7 +438,8 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // a reference naming nothing registered is the request's, whatever the model. Verifiable routes are the lane's:
   // a `verifiable` request this gateway leaves nothing is told where they are served when one serves a model it
   // lists on its API there (`laneServed`), but in lane mode.
-  const admitted = retainAdmitted(run.routing.preference, registeredOf(snapshot), records, refsOf, verifiableRoute, unverifiable(run.lane !== null, run.admitting.laneServed));
+  const registered = checkPool === null || run.caller.modelCheckPin === null ? registeredOf(snapshot) : new Set([...registeredOf(snapshot), run.caller.modelCheckPin]);
+  const admitted = retainAdmitted(run.routing.preference, registered, records, refsOf, verifiableRoute, unverifiable(run.lane !== null, run.admitting.laneServed));
   if (!admitted.ok) {
     if (isPrivatePool) {
       return refusedByPool("pool_request_excluded", "routes");
@@ -761,4 +772,15 @@ export interface PoolFallbackPass {
  */
 export function poolRelayChanges(run: Pick<ServeModelRun, "lane">): "exclude" | undefined {
   return run.lane !== null ? "exclude" : undefined;
+}
+
+/**
+ * The group a model check's pin (`ServeModelRun.caller.modelCheckPin`) is reserved for: the pool of the reserved route
+ * (`poolRoutes`) the pin names as its provider reference (`refsOf`), or null when the request is no model check or the pin
+ * names no reserved route. A supplier reference never matches: a model check pins one route (`modelCheckPinned`).
+ */
+export function reservedPoolOfCheck(snapshot: Pick<GatewaySnapshot, "poolRoutes">, pin: string | null): string | null {
+  if (pin === null) return null;
+  const route = (snapshot.poolRoutes ?? []).find((r) => refsOf(r)[0] === pin);
+  return route?.reservedFor ?? null;
 }

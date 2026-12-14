@@ -505,7 +505,9 @@ export async function charge(
       // lane settlement carries neither (design v2 §D, M13): the shard's projection is Gray's, and
       // the lane's promise is that no client identity reaches it.
       ...(run.lane === null ? { client: run.client.client, client_version: run.client.clientVersion } : {}),
-      hold_mode: "worst_case",
+      // Held below its bound only in debt mode (the admit's expectedCost, admission.ts): the jobs count such a hold's
+      // discount in flight and the requests a rollback waits for by it (jobs/src/ledger/debt.ts INFLIGHT_DISCOUNT).
+      hold_mode: holdMode(run.settlement.heldMicrousd, run.settlement.boundMicrousd),
       endpoint: route.record.endpointId,
       attempt: attempt.index,
       offer_id: route.record.quote.offerId,
@@ -908,4 +910,9 @@ export async function settleRefused(run: SettleRun, attempt: Attempt, reason: st
   // its provider reported no usage for, `usage_missing`); the model refused the request.
   releaseHold(run, { reason: MODEL_REFUSED, detail: { refusal: reason, endpoint: attempt.route.record.endpointId, provider: attempt.route.record.operator, attempt: attempt.index } });
   return { ok: true };
+}
+
+/** The ledger's hold_mode of a text request: `expected` when the account held less than the bound, else `worst_case`. */
+export function holdMode(heldMicrousd: number | null, boundMicrousd: number | null): "expected" | "worst_case" {
+  return heldMicrousd !== null && boundMicrousd !== null && heldMicrousd < boundMicrousd ? "expected" : "worst_case";
 }

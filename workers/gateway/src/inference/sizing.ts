@@ -5,7 +5,7 @@
  */
 import type { AdmitRefusal } from "@gray/account";
 import { ApiError } from "@gray/errors";
-import { type Hold, type KeySpend, type ModelLimits, type RateBound, Room, type Sizing, type Unserved, accountInDebt, insufficientBalance, keySpendLimit, sizeReservation } from "@gray/holds";
+import { type DebtTerms, type Hold, type KeySpend, type ModelLimits, type RateBound, Room, type Sizing, type Unserved, accountInDebt, insufficientBalance, keySpendLimit, sizeReservation } from "@gray/holds";
 import { DEFAULT_MAX_TOTAL_BYTES, type LaneProtocol } from "@gray/lane";
 import { type CanonicalRequest, PromptUnits, type Protocol, RESERVED_PROMPT_OVERHEAD_TOKENS, type RequestedPricingFeatures } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
@@ -72,6 +72,7 @@ export function size(
   billed: () => ReturnType<typeof billedInputOf>,
   compacts: boolean,
   upstreamProto: Protocol,
+  terms: DebtTerms,
 ): { sizing: Sizing; routes: Route[]; bound: RateBound; toolReserve: bigint } | Unserved {
   const info = snapshot.models[canonical.model] ?? {};
   const big = (v: number | undefined) => (v === undefined ? undefined : BigInt(v));
@@ -118,7 +119,8 @@ export function size(
       inputTokens: inputBound === undefined ? undefined : inputBound + extra + reserve,
       inputChained,
       passes,
-      expected: undefined,
+      // Debt mode (debtTerms, @gray/holds): H's output at q, its input as the bound holds it (P = 0, no warm prefix).
+      expected: terms.mode === "expected" ? { warmTokens: 0n, readRate: bound.cacheRead, outputQuantile: terms.outputQuantile } : undefined,
       toolCost: toolReserve,
     };
     const sized = sizeReservation(hold, room, lighter, keySpend, largest, BigInt(run.deps.clock()));
@@ -251,11 +253,28 @@ export function stackRequestedCap(run: SizingRun, routes: readonly Route[], stat
   return stated === undefined ? relay : Math.max(stated, relay);
 }
 
-/** The client's answer to an admission refusal, and what a refit may learn from it. */
-export function admitRefusal(run: SizingRun, result: AdmitRefusal, m: bigint, keySpend: KeySpend): { error: ApiError; short: { source: "balance" | "key_spend_limit"; room: bigint } | null } {
+/**
+ * The client's answer to an admission refusal, and what a refit may learn from it. `expected`: H when the admit sent one.
+ * A short balance then held max(H, M - the discount the shard had left), which its refusal names (`exposureRoom`): the
+ * answer states that amount, and the refit learns the discount room so it sizes at H, not M (docs/holds-debt-mode.md 3.5).
+ */
+export function admitRefusal(
+  run: SizingRun,
+  result: AdmitRefusal,
+  m: bigint,
+  keySpend: KeySpend,
+  expected: bigint | undefined,
+): { error: ApiError; short: { source: "balance" | "key_spend_limit"; room: bigint; exposure?: bigint } | null } {
   switch (result.code) {
-    case "insufficient":
-      return { error: insufficientBalance(m, BigInt(result.available), undefined, false), short: { source: "balance", room: BigInt(result.available) } };
+    case "insufficient": {
+      const available = BigInt(result.available);
+      const exposure = expected === undefined || result.exposureRoom === undefined ? undefined : BigInt(result.exposureRoom);
+      if (exposure === undefined) return { error: insufficientBalance(m, available, undefined, false), short: { source: "balance", room: available } };
+      const room = new Room();
+      room.learn("balance", available, exposure);
+      const held = room.held(m, expected);
+      return { error: insufficientBalance(held, available, undefined, held < m), short: { source: "balance", room: available, exposure } };
+    }
     case "key_limit": {
       const reset = result.resetAtMs === null ? undefined : BigInt(result.resetAtMs);
       const limit = keySpend.limitMicrousd === undefined ? undefined : { amount: keySpend.limitMicrousd, period: keySpend.limitPeriod };
