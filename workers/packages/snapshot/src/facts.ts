@@ -21,6 +21,11 @@ export interface ModelFacts {
   readonly input_modalities: readonly string[];
   readonly output_modalities: readonly string[];
   /**
+   * The sampling controls the model takes (`samplingOf` over the reference catalog's `supported_parameters`); absent
+   * when the catalog lists none. The listings advertise only these (`GET /v1/models` `supported_parameters`).
+   */
+  readonly sampling?: readonly string[];
+  /**
    * The reference catalog's listed maximum output where `max_output_tokens` sets it aside as the source's placeholder
    * (`@gray/snapshot/publisher` `referenceMaxOutput`); absent otherwise. Only `modelLimits`' `longestOutput` reads it,
    * so the hold's upper bound and a stack route's cap stay as listed; `modelFacts` never publishes it.
@@ -108,6 +113,8 @@ export function modelFacts(reference: ModelFacts | null, record: StoredModelReco
   return {
     name: approved.name,
     created: base.created,
+    // An operator record states no parameters: the reference catalog's stand.
+    ...(base.sampling === undefined ? {} : { sampling: base.sampling }),
     context_length: approved.context_length ?? base.context_length,
     max_output_tokens: approved.max_output_tokens ?? base.max_output_tokens,
     input_modalities: approved.input_modalities,

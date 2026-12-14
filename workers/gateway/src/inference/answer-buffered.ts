@@ -198,10 +198,12 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       if (read.code === "gateway_capacity" || read.limitSource !== undefined) {
         // Past the bytes its output cap allows: a route that did not honour the cap, said in a code of its own.
         const code = read.limitSource === "request_output_limit" ? bodyPastOutputLimit(run, attempt) : read.code;
+        // Typed, so the error-categories check reads its values (LIMIT_SOURCES, rule 9).
+        const source: LimitSource = read.limitSource!;
         const error =
           read.code === "gateway_capacity"
             ? gatewayMemoryCapacityError()
-            : new ApiError(502, code).withMeta("limit_bytes", BigInt(read.limitSource === "request_output_limit" ? a.answerLimit : cfg.answerHeldMaxBytes)).withMeta("limit_source", read.limitSource!);
+            : new ApiError(502, code).withMeta("limit_bytes", BigInt(read.limitSource === "request_output_limit" ? a.answerLimit : cfg.answerHeldMaxBytes)).withMeta("limit_source", source);
         failed(code, code, read.why, read.supplierFailure, {
           upstreamMayStillWork: read.upstreamMayStillWork,
           error,
@@ -742,14 +744,17 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
       record(run, 499, "cancelled", "client_left_unread");
       return { kind: "response", response: res };
     }
-    case "gray":
+    case "gray": {
       // Gray's own limit, which no other attempt lifts: the request ends with it, free.
       if (read.limitSource === "request_output_limit") answerLimitCut(run, route, read.code, read.limitBytes, read.received);
+      // Typed, so the error-categories check reads its values (LIMIT_SOURCES, rule 9).
+      const source: LimitSource = read.limitSource;
       return failed(read.code, read.code, read.why, null, {
         upstreamMayStillWork: true,
-        error: read.code === "gateway_capacity" ? gatewayMemoryCapacityError() : new ApiError(502, read.code).withMeta("limit_bytes", BigInt(read.limitBytes)).withMeta("limit_source", read.limitSource),
+        error: read.code === "gateway_capacity" ? gatewayMemoryCapacityError() : new ApiError(502, read.code).withMeta("limit_bytes", BigInt(read.limitBytes)).withMeta("limit_source", source),
         ...(read.code === "gateway_capacity" ? {} : { limitSource: read.limitSource }),
       });
+    }
     case "uncommitted":
       // It ended before its terminal event: its checks are its stream's inspector's, not finished; none when the
       // inspector failed while it was fed (Gray's own).

@@ -205,7 +205,11 @@ export interface RouteRecord {
   readonly trafficUntil?: number;
   /** True when live route availability marks this route down (`GatewayRouteRecord.availabilityDown`). */
   readonly availabilityDown?: true;
-  /** Since when its relay has declined every request for the model (`GatewayRouteRecord.decliningSinceMs`): listings drop it, routing does not read it. */
+  /**
+   * Since when its relay has declined every request for the model (`GatewayRouteRecord.decliningSinceMs`): listings drop
+   * it, routing still tries it, and a model whose every eligible route carries it is told it is unavailable without a
+   * Retry-After (dispatcher.ts `unavailableAnswer`, Brief 10 S2-d).
+   */
   readonly decliningSinceMs?: number;
   /** Confirmed `@gray/client-apps` application ids admitted on this route (`GatewayRouteRecord.acceptedClients`); absent allows all clients. */
   readonly acceptedClients?: readonly string[];

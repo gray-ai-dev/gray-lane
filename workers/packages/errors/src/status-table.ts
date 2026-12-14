@@ -58,7 +58,7 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
   no_verified_route: [
     { status: 400, codes: ["unsupported_capability"], retry: false },
     { status: 409, codes: ["continuation_endpoint_unavailable"], retry: false },
-    { status: 503, codes: ["no_available_provider", "all_endpoints_in_recovery", "private_pool_unavailable"], retry: true, headers: ["retry-after"] },
+    { status: 503, codes: ["no_available_provider", "provider_at_capacity", "supplier_quote_unavailable", "all_endpoints_in_recovery", "private_pool_unavailable"], retry: true, headers: ["retry-after"] },
   ],
   routing_excluded: [{ status: 400, codes: ["routing_filter_excluded_all", "routing_max_price_excluded_all", "client_not_accepted"], retry: false }],
   region_unavailable: [{ status: 503, codes: ["region_unavailable"], retry: true }],
@@ -75,8 +75,8 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
   ],
   upstream_error: [
     { status: 409, codes: ["video_failed"], retry: false },
-    { status: 502, codes: ["upstream_error", "upstream_unavailable", "invalid_upstream_response"], retry: true, headers: ["retry-after"] },
-    { status: 503, codes: ["upstream_model_unavailable", "count_tokens_unavailable"], retry: true },
+    { status: 502, codes: ["upstream_error", "upstream_unavailable", "invalid_upstream_response", "lane_relay_failed"], retry: true, headers: ["retry-after"] },
+    { status: 503, codes: ["upstream_model_unavailable", "count_tokens_unavailable"], retry: true, headers: ["retry-after"] },
   ],
   upstream_timeout: [{ status: 502, codes: ["upstream_body_incomplete"], retry: true }],
   cancelled: [
@@ -87,7 +87,7 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
   internal: [
     { status: 409, codes: ["video_content_withheld"], retry: false },
     { status: 500, codes: ["internal_error"], retry: true },
-    { status: 502, codes: ["invalid_native_mapping", "billing_usage_invalid"], retry: true },
+    { status: 502, codes: ["invalid_native_mapping", "billing_usage_invalid", "entry_forward_invalid"], retry: true, headers: ["retry-after"] },
     { status: 503, codes: ["billing_finalize_failed", "billing_admission_unavailable"], retry: true, noRetry: ["routing_default_invalid"], headers: ["retry-after"] },
   ],
 };

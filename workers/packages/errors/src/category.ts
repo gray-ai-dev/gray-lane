@@ -23,6 +23,8 @@ const AUTHENTICATION = [
   "api_key_expired",
   "card_keys_frozen",
   "api_key_owner_viewer",
+  // Public code (Brief 11) for a key that may not make this call: the viewer's key and a frozen card's keys fold into it.
+  "api_key_forbidden",
   "model_scope_denied",
   "provider_token_missing",
   "provider_token_invalid",
@@ -65,6 +67,10 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "private_pool_unavailable",
       "unsupported_capability",
       "all_endpoints_in_recovery",
+      // Every route was full, declining or out of accounts: capacity, with a Retry-After when Gray knows one. A quote
+      // missing, changed or withdrawn is `supplier_quote_unavailable` (Brief 10, 2026-12-14). The older code
+      // that named both is sent no more; it stays here for the records that carry it.
+      "provider_at_capacity",
       "provider_capacity_or_quote_unavailable",
       "supplier_quote_unavailable",
       // Only the provider that holds a continued response's state can continue it, and it is not available now.
@@ -72,6 +78,13 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
     ] as const
   ).map((code) => [code, "no_verified_route"] as const),
   ["region_unavailable", "region_unavailable"],
+  // An upstream answer the translation could not carry to the client's API is the upstream's, not the request's
+  // (Brief 11: listed before the `translation_` prefix files it as invalid_request).
+  ...(["translation_invalid_upstream", "translation_invalid_upstream_arguments"] as const).map((code) => [code, "upstream_error"] as const),
+  // Public codes (Brief 11): a job or continuation the request names does not exist; Gray's own service is down for a
+  // moment (the detailed store, snapshot and billing 503s fold into it).
+  ["not_found", "invalid_request"],
+  ["service_unavailable", "internal"],
   // Route-level `accepted_clients` allowlists excluded the caller's client (`client_not_accepted`, redacted to `route_ineligible` on lane records).
   ...(["client_not_accepted", "route_ineligible"] as const).map((code) => [code, "routing_excluded"] as const),
   ...(
@@ -186,7 +199,9 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
   // The upstream refused this conversation on the provider's own account: the provider's, not a fault of
   // the request. A video job its provider failed, a token count no provider answered, and a provider call the
   // provider's answer described that is not one (the catalog's malformed-answer sentence).
-  ...(["upstream_account_refused", "video_failed", "count_tokens_unavailable", "invalid_vendor_call"] as const).map((code) => [code, "upstream_error"] as const),
+  // A relay's software that broke off its provider's answer, which Gray then does not pass on (lane-stack/stack.ts
+  // `laneRelayFailed`): an upstream's failure, retryable, never Gray's own (Brief 10 T1.1).
+  ...(["upstream_account_refused", "video_failed", "count_tokens_unavailable", "invalid_vendor_call", "lane_relay_failed"] as const).map((code) => [code, "upstream_error"] as const),
   // A route Gray cannot send (its mapping names no method of the API) or whose credential Gray cannot use: Gray's
   // configuration of the provider, never the request's (before the `invalid_*` fallback below). A video job whose
   // charge Gray could not settle, so its content is withheld.

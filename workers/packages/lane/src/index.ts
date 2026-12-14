@@ -151,6 +151,8 @@ export { StackEventDigester, stackBodyDigest, stackCanonical, stackEventDigest, 
 export {
   GRAY_LANE_RESPONSE_REWRITES_V1,
   GRAY_LANE_RESPONSE_REWRITES_V1_ID,
+  GRAY_LANE_RESPONSE_REWRITES_V2_ID,
+  FILL_OUTPUT_PATH,
   stackBodyRewrite,
   stackEventRewrite,
   stackVendorBodyDigest,
@@ -160,6 +162,7 @@ export {
   type LaneResponseRewriteRule,
   type StackRewritten,
 } from "./response-rewrites.ts";
+export { GRAY_CLIENT_HEADER, RESPONSE_REWRITES_V2_LANE_VERIFY, grayClientMarker, markerKnowsResponseRewritesV2, markerLaneVerifyVersion } from "./client-marker.ts";
 export {
   MAX_VIDEO_PROVIDER_ID_LENGTH,
   VIDEO_OBJECT_MAX_DEPTH,

@@ -149,12 +149,24 @@ export type AdmitInputDto = z.infer<typeof admitInputSchema>;
  */
 export const LANE_BRIDGE_READS_ADMIT_POOL_HEADER = "x-gray-bridge-reads-admit-pool";
 
+/**
+ * The request header an entry sets on every `account.admit` it sends, with the value `1`: it reads a `key_limit` refusal's
+ * `held`. A bridge puts `held` on such a refusal only for an admit that carries the header (`admitResultDtoOf`), so an
+ * entry of a build before, whose strict schema would refuse the member, gets the refusal it always got. The entry sets the
+ * header itself on the bridge request it builds; nothing of the client's request is copied into a bridge call. Unsigned
+ * (not in `LANE_BRIDGE_SIGNED_EXTRA_HEADERS`, which a bridge of a build before would verify without it): it says only
+ * which document the entry parses, and grants nothing.
+ */
+export const LANE_ENTRY_READS_KEY_HELD_HEADER = "x-gray-entry-reads-key-held";
+
 const admitRefusalSchema = z.union([
   z.object({ ok: z.literal(false), code: z.literal("moved"), shard_count: uintSchema }).strict(),
   // `exposure_room`: the shard's discount allowance left (debt mode). Parsed from this release on; a bridge sends it only
   // from debt mode's lane PR (design note 02b PR 3), after every lane parses it (admitResultDtoOf leaves it out until then).
   z.object({ ok: z.literal(false), code: z.literal("insufficient"), available: uintSchema, exposure_room: uintSchema.optional() }).strict(),
-  z.object({ ok: z.literal(false), code: z.literal("key_limit"), remaining: uintSchema, reset_at_ms: uintSchema.nullable() }).strict(),
+  // `held`: the key's limit held by its requests that have not finished (AdmitRefusal `held`). A bridge sends it only to an
+  // entry whose admit said it reads it (LANE_ENTRY_READS_KEY_HELD_HEADER).
+  z.object({ ok: z.literal(false), code: z.literal("key_limit"), remaining: uintSchema, reset_at_ms: uintSchema.nullable(), held: uintSchema.optional() }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("key_rate_limit"), limit: uintSchema, retry_after_ms: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("free_disconnect_throttled"), retry_after_ms: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["revoked", "unknown_key"]) }).strict(),
@@ -468,7 +480,13 @@ export function admitResultOf(dto: AdmitResultDto): AdmitResult {
         ...(dto.exposure_room === undefined ? {} : { exposureRoom: asNumber(dto.exposure_room, "exposure_room") }),
       };
     case "key_limit":
-      return { ok: false, code: "key_limit", remaining: asNumber(dto.remaining, "remaining"), resetAtMs: dto.reset_at_ms === null ? null : asNumber(dto.reset_at_ms, "reset_at_ms") };
+      return {
+        ok: false,
+        code: "key_limit",
+        remaining: asNumber(dto.remaining, "remaining"),
+        resetAtMs: dto.reset_at_ms === null ? null : asNumber(dto.reset_at_ms, "reset_at_ms"),
+        ...(dto.held === undefined ? {} : { held: asNumber(dto.held, "held") }),
+      };
     case "key_rate_limit":
       return { ok: false, code: "key_rate_limit", limit: asNumber(dto.limit, "limit"), retryAfterMs: asNumber(dto.retry_after_ms, "retry_after_ms") };
     case "free_disconnect_throttled":
@@ -487,7 +505,11 @@ export function admitResultOf(dto: AdmitResultDto): AdmitResult {
   }
 }
 
-export function admitResultDtoOf(result: AdmitResult): AdmitResultDto {
+/**
+ * `AdmitResult` as the bridge answers it. `readsKeyHeld`: the admit carried LANE_ENTRY_READS_KEY_HELD_HEADER, so a
+ * `key_limit` refusal carries its `held`; without it the refusal is the one every entry parsed before the member.
+ */
+export function admitResultDtoOf(result: AdmitResult, options: { readonly readsKeyHeld?: boolean } = {}): AdmitResultDto {
   if (result.ok) {
     return {
       ok: true,
@@ -506,7 +528,14 @@ export function admitResultDtoOf(result: AdmitResult): AdmitResultDto {
       // lane PR sends it once every lane parses it.
       return { ok: false, code: "insufficient", available: asBigint(refusal.available, "available") };
     case "key_limit":
-      return { ok: false, code: "key_limit", remaining: asBigint(refusal.remaining, "remaining"), reset_at_ms: refusal.resetAtMs === null ? null : asBigint(refusal.resetAtMs, "resetAtMs") };
+      // `held` only to an entry that said it reads it: an entry of a build before would refuse the member (strict schema).
+      return {
+        ok: false,
+        code: "key_limit",
+        remaining: asBigint(refusal.remaining, "remaining"),
+        reset_at_ms: refusal.resetAtMs === null ? null : asBigint(refusal.resetAtMs, "resetAtMs"),
+        ...(options.readsKeyHeld === true && refusal.held !== undefined ? { held: asBigint(refusal.held, "held") } : {}),
+      };
     case "key_rate_limit":
       return { ok: false, code: "key_rate_limit", limit: asBigint(refusal.limit, "limit"), retry_after_ms: asBigint(refusal.retryAfterMs, "retryAfterMs") };
     case "free_disconnect_throttled":

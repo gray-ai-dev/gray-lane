@@ -5,7 +5,9 @@
  * declines EVERY request for a model, for hours, is not serving the model at all. The listing then stops offering it:
  * `/v1/models`, the Playground and the public catalog drop the route, and a model left with no listed route shows as
  * unavailable with reason `declining`. Routing is unchanged: the dispatcher still sends the route its fast pre-dial
- * try, and a served attempt, a passing Gray check, or a lapse with no new decline lists it again.
+ * try, and only a served attempt or a passing Gray check lists it again. A quiet spell never does (Brief 10 S2-b,
+ * 2026-12-14: a 6 h lapse listed broken models again after hours nobody asked them). Console maintenance checks every
+ * declining route within DECLINING_RECOVERY_CEILING_MS, so a route that serves again is listed again within it.
  *
  * The one owner of the rule. Pure: the jobs rebuild reads each route's decline run from `request_logs` and asks here.
  */
@@ -16,11 +18,9 @@ export interface DecliningRule {
   readonly minDeclines: number;
   /** How long before now the run's first decline must lie (`DECLINING_MIN_AGE_MS`, default 6 h). */
   readonly minAgeMs: number;
-  /** How long after the run's last decline the route lists again with no new one (`DECLINING_LAPSE_MS`, default 6 h). */
-  readonly lapseMs: number;
 }
 
-export const DECLINING_RULE_DEFAULTS: DecliningRule = { minDeclines: 5, minAgeMs: 6 * 3_600_000, lapseMs: 6 * 3_600_000 };
+export const DECLINING_RULE_DEFAULTS: DecliningRule = { minDeclines: 5, minAgeMs: 6 * 3_600_000 };
 
 /**
  * One route's run of bare `relay_declined` attempts since the route's last attempt that was anything else (served, or
@@ -41,13 +41,13 @@ export interface DeclineRun {
 export type DecliningVerdict = { readonly declining: false } | { readonly declining: true; readonly sinceMs: number };
 
 /**
- * Whether the route is declining at `nowMs`: its run reached `minDeclines`, its first decline is at least `minAgeMs`
- * old, and its last one is less than `lapseMs` old. No run (`null`), a short or young run, or a lapsed one: listed.
+ * Whether the route is declining at `nowMs`: its run reached `minDeclines` and its first decline is at least `minAgeMs`
+ * old. No run (`null`: its last attempt was served or dialed), or a short or young run: listed. How long ago the run's
+ * last decline came does not matter: only an attempt that is not a decline ends a run (`DECLINE_RUNS_SQL`).
  */
 export function decliningVerdict(run: DeclineRun | null, nowMs: number, rule: DecliningRule = DECLINING_RULE_DEFAULTS): DecliningVerdict {
   if (run === null || run.declines < rule.minDeclines) return { declining: false };
   if (nowMs - run.firstMs < rule.minAgeMs) return { declining: false };
-  if (nowMs - run.lastMs >= rule.lapseMs) return { declining: false };
   return { declining: true, sinceMs: run.firstMs };
 }
 

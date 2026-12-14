@@ -23,6 +23,7 @@ import {
   type KeyForwardVersion,
 } from "./entry-forward.ts";
 import { translationRules, type TranslationRules } from "./translate.ts";
+import { withDetailedCode } from "./detailed-code.ts";
 
 /**
  * The model API's read-only routes beside the generation APIs (crates/gray-gateway/src/inference.rs
@@ -452,7 +453,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
     if ((route.kind === "models" || route.kind === "model") && !headers.has("request-id")) {
       headers.set("request-id", requestId);
     }
-    return new Response(head ? null : rendered.body, { status: rendered.status, headers });
+    return withDetailedCode(new Response(head ? null : rendered.body, { status: rendered.status, headers }), refusal.code);
   }
 }
 

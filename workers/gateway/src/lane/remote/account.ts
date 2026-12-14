@@ -7,6 +7,7 @@ import {
   bridgeCall,
   countInputDtoOf,
   LANE_BRIDGE_READS_ADMIT_POOL_HEADER,
+  LANE_ENTRY_READS_KEY_HELD_HEADER,
   countResultOf,
   keyRevokedInputDtoOf,
   keyRevokedResultOf,
@@ -135,12 +136,17 @@ export class AccountShardRpc extends BridgeClient implements ShardRpc {
    * before the member, and the shard draws no commitment for it. A refusal that names the member alone (a bridge of a
    * build before, met in the moment of a rollout or rollback) is sent again without it, once, as `release` does with its
    * newer detail keys: the bridge refused the document before it called the shard, so no hold was made.
+   *
+   * Every admit says this entry reads a `key_limit` refusal's `held` (lane-wire `LANE_ENTRY_READS_KEY_HELD_HEADER`), the
+   * entry's own value on the request it builds: a bridge of this build then says when the key's limit is held by its
+   * running requests rather than spent, and one of a build before ignores the header.
    */
   async admit(input: AdmitInput): Promise<AdmitResult> {
     const target = accountTarget(this.#address);
     const send = pooled(input) && !this.#reads.pool ? withoutPool(input) : input;
+    const headers = { [LANE_ENTRY_READS_KEY_HELD_HEADER]: "1" };
     const call = (document: AdmitInput, readUnrecognized: boolean) =>
-      this.call("account.admit", bridgeCall("account.admit", target), admitInputDtoOf({ ...document, waitMs: this.#wait(document.waitMs) }), readUnrecognized ? { readUnrecognizedKeysOn400: true } : {});
+      this.call("account.admit", bridgeCall("account.admit", target), admitInputDtoOf({ ...document, waitMs: this.#wait(document.waitMs) }), readUnrecognized ? { headers, readUnrecognizedKeysOn400: true } : { headers });
     if (!pooled(send)) return admitResultOf(await call(send, false));
     try {
       return admitResultOf(await call(send, true));

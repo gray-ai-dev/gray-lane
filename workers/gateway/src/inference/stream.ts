@@ -4,7 +4,7 @@
  * stream, and Gray's own failure, which abandons the attempt and releases the hold.
  */
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { ApiError, shapeOf } from "@gray/errors";
+import { ApiError, publicCode, shapeOf } from "@gray/errors";
 import type { ClientStream } from "../client.ts";
 import { lanePolicyRefused, laneSafeLog } from "../lane/hooks.ts";
 import { failureNames } from "../lane/run-common.ts";
@@ -12,6 +12,7 @@ import type { Route } from "../routes.ts";
 import { endAttempt } from "./attempt.ts";
 import { type HoldRun, releaseHold } from "./hold.ts";
 import { type RecordRun, errorResponse, record } from "./record.ts";
+import { modelCheckFrameMetadata } from "./model-check-detail.ts";
 
 const encoder = new TextEncoder();
 
@@ -23,7 +24,10 @@ export interface StreamRun extends HoldRun, RecordRun {}
  * after the events its relay decoded (`RelayedSequence`), 0 before any.
  */
 export function errorFrameOf(run: StreamRun, stage: { errorFrame(code: string): Uint8Array } | null, code: string): Uint8Array {
-  return stage !== null ? stage.errorFrame(code) : run.answer.relayedSequence.errorFrame(run.protocol, code);
+  // A translated stream's stage writes the code it is given: give it the public one (`errorFrame` maps the other path). A
+  // model check is served on its route's own protocol, never translated, so its event, with the detailed code, is
+  // always the relayed one's.
+  return stage !== null ? stage.errorFrame(publicCode(code)) : run.answer.relayedSequence.errorFrame(run.protocol, code, modelCheckFrameMetadata(run, code));
 }
 
 /**

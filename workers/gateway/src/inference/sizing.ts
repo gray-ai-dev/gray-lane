@@ -278,7 +278,11 @@ export function admitRefusal(
     case "key_limit": {
       const reset = result.resetAtMs === null ? undefined : BigInt(result.resetAtMs);
       const limit = keySpend.limitMicrousd === undefined ? undefined : { amount: keySpend.limitMicrousd, period: keySpend.limitPeriod };
-      return { error: keySpendLimit(reset, limit, { left: BigInt(result.remaining), needed: m, held: result.held === undefined ? undefined : BigInt(result.held) }, BigInt(run.deps.clock())), short: { source: "key_spend_limit", room: BigInt(result.remaining) } };
+      const error = keySpendLimit(reset, limit, { left: BigInt(result.remaining), needed: m, held: result.held === undefined ? undefined : BigInt(result.held) }, BigInt(run.deps.clock()));
+      // Nothing left because the key's running requests hold the rest: no smaller hold fits, and a refit would answer
+      // from its own sizing, which knows nothing of what is held (the limit read as reached, retry-after the period's end).
+      if (result.remaining <= 0 && result.held !== undefined && result.held > 0) return { error, short: null };
+      return { error, short: { source: "key_spend_limit", room: BigInt(result.remaining) } };
     }
     case "key_rate_limit":
       return { error: keyRateRefusal(result.limit, result.retryAfterMs, run.deps.clock()), short: null };

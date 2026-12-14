@@ -1,4 +1,5 @@
 import { thinkingSent } from "@gray/control/opencode-thinking";
+import { SAMPLING_PARAMETERS, takesSampling } from "@gray/snapshot";
 import { rustTrim } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
 import { type CustomerRate, defaultMaxOutput } from "@gray/holds";
@@ -29,6 +30,8 @@ export interface Facts {
   readonly max_output_tokens?: number | null;
   readonly input_modalities?: readonly string[];
   readonly output_modalities?: readonly string[];
+  /** The sampling controls the model takes (@gray/snapshot `samplingOf`); absent: not known, every one is listed. */
+  readonly sampling?: readonly string[];
 }
 
 /** What the live routes of one listed model offer (model_catalog.rs `Listed`). */
@@ -56,6 +59,12 @@ export interface Listed {
    * read only what was proved.
    */
   readonly recovering: Set<string>;
+  /**
+   * Brief 10 T2.3: the clients its restricted routes serve (their relays' `acceptedClients`), and whether a route serves
+   * every client. A model none of whose routes is unrestricted is client-only in /v1/models. Absent: unrestricted.
+   */
+  clients?: Set<string>;
+  unrestricted?: boolean;
   /**
    * A route of the listing's protocol (of any, for a listing of every protocol) that proved streaming and tools
    * served a request shaped like OpenCode's own agent turn, by its latest result of the coding-agent check or of
@@ -131,9 +140,11 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
     if (!native && !translated) continue;
     let entry = models.get(model);
     if (entry === undefined) {
-      entry = { native: false, protocols: new Set(), rates: [], outputOverhead: 0, capabilities: new Set(), streams: false, agentTier: 0, recovering: new Set(), codingAgent: false };
+      entry = { native: false, protocols: new Set(), rates: [], outputOverhead: 0, capabilities: new Set(), streams: false, agentTier: 0, recovering: new Set(), codingAgent: false, clients: new Set(), unrestricted: false };
       models.set(model, entry);
     }
+    if (r.acceptedClients !== undefined && r.acceptedClients.length > 0) for (const c of r.acceptedClients) entry.clients!.add(c);
+    else entry.unrestricted = true;
     entry.native ||= native;
     entry.streams ||= r.capabilities.streaming;
     entry.agentTier = Math.max(entry.agentTier, agentTier(r.capabilities.streaming, r.capabilities.tools, r.capabilities.reasoning));
@@ -260,13 +271,14 @@ export function outputModalities(facts: Facts, listed: Pick<Listed, "capabilitie
 }
 
 /**
- * `supported_parameters`: the OpenRouter parameter names its routes proved: the sampling and length
- * controls every generation route takes, and tools, structured output and reasoning where a probe report
- * verified them; none for a model with no generation API.
+ * `supported_parameters`: the OpenRouter parameter names its routes proved: the length control every generation
+ * route takes, the sampling controls the model takes (`facts.sampling`, the reference catalog's, which follows each
+ * vendor's deprecation: Claude 5.5 takes no temperature), and tools, structured output and reasoning where a probe
+ * report verified them; none for a model with no generation API.
  */
-export function supportedParameters(listed: Pick<Listed, "capabilities" | "protocols">): string[] {
+export function supportedParameters(listed: Pick<Listed, "capabilities" | "protocols">, facts: Pick<Facts, "sampling"> = {}): string[] {
   if (![...listed.protocols].some(isGeneration)) return [];
-  const out = ["max_tokens", "temperature", "top_p", "stop"];
+  const out = ["max_tokens", ...SAMPLING_PARAMETERS.filter((p) => takesSampling(facts.sampling, p))];
   const named: readonly (readonly [string, readonly string[]])[] = [
     ["tools", ["tools", "tool_choice"]],
     ["structured_output", ["response_format", "structured_outputs"]],
@@ -330,7 +342,11 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     pricing: sorted(pricing),
     pricing_per_million: sorted(pricingPerMillion),
     top_provider: sorted({ context_length: contextLength, max_completion_tokens: facts.max_output_tokens ?? null }),
-    supported_parameters: supportedParameters(listed),
+    supported_parameters: supportedParameters(listed, facts),
+    // Brief 10 T2.3: served to named clients only (every route's relay restricts it): which clients, never why.
+    ...(listed.unrestricted === false && listed.clients !== undefined && listed.clients.size > 0
+      ? { client_only: true, supported_clients: [...listed.clients].sort(compareUtf8) }
+      : {}),
     endpoints: apis.map((p) =>
       listed.protocols.has(p)
         ? sorted({ protocol: p, path: endpointPath(p, id, false) })

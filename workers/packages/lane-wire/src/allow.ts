@@ -35,6 +35,8 @@ import { asBigint } from "./ints.ts";
  *   never copied from client-supplied request headers so zero untrusted customer bytes cross the CVM
  *   boundary. It is unsigned (not in `LANE_BRIDGE_SIGNED_EXTRA_HEADERS`): a correlation label for
  *   logs and response echoes, not signed evidence.
+ * - `x-gray-entry-reads-key-held` (`LANE_ENTRY_READS_KEY_HELD_HEADER`, `account.ts`): the fixed value `1` the
+ *   entry sets on its own `account.admit` calls; never copied from the client's request. Unsigned too.
  */
 
 /** A string that is one fixed code: lower-case, no space, at most 64 characters. Never free text. */

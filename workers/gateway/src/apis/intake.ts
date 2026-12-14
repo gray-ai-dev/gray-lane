@@ -334,7 +334,9 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
       );
       return refuse(run, detail === undefined ? err : err.withParam(detail.param), "routes");
     }
-    return refuse(run, new ApiError(503, unpriced.length > 0 ? "supplier_quote_unavailable" : "provider_capacity_or_quote_unavailable"), "routes");
+    // No route here prices the request (its quote changed or has no price for it), or none of the routes in the region is
+    // one this Worker serves (Brief 10 S1: a price change and an unservable model are told apart, neither is capacity).
+    return refuse(run, new ApiError(503, unpriced.length > 0 ? "supplier_quote_unavailable" : "no_available_provider"), "routes");
   }
   let kept: MediaRoute[];
   try {

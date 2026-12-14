@@ -112,10 +112,19 @@ export function freeDisconnectThrottled(retryAfter: bigint, nowSeconds: bigint):
  * states them; `room` what the key has left of it and what the request needs held, when known.
  * `nowMs` is the clock the `retry-after` is counted from.
  *
- * `room.held` (the key soft cap only, @gray/account key-cap.ts): nothing of the limit is left because this much of it
- * is held by the key's requests that have not finished; it comes back as they finish, at a time nobody knows, so there is no
- * `retry-after`, and the answer says what the client can do.
+ * `room.held` (the account shard's `held`, over every shard by the account root's word): nothing of the limit is left
+ * because this much of it is held by the key's requests that have not finished; it comes back as they finish, at a time
+ * nobody knows, so `retry-after` is short (`KEY_LIMIT_HELD_RETRY_AFTER_SECONDS`, never past the period's end), not the
+ * period's end, which only a limit the key's spend reached names.
  */
+/**
+ * The `retry-after` of a key spend limit refusal whose limit is held by the key's running requests, in seconds. A shard
+ * that refused asks the account root again only after ACCOUNT_VERSION_CHECK_MS (2 s by default, @gray/config; the
+ * shard's `short` mark), so a retry sooner reads the same answer; past that, the next retry sees what the requests that
+ * finished gave back. Short next to a request's run, which may hold the limit for minutes.
+ */
+export const KEY_LIMIT_HELD_RETRY_AFTER_SECONDS = 5n;
+
 export function keySpendLimit(
   resetMs: bigint | undefined,
   limit: { readonly amount: bigint; readonly period: string | undefined } | undefined,
@@ -131,9 +140,11 @@ export function keySpendLimit(
       .withMeta("held_by_running_usd", Number(room.held) / 1_000_000)
       .withMessage(`Nothing is left of this API key's ${lifetime}spend limit${stated}: ${held} of it is held by the key's requests that have not finished. Retry when they finish, or raise or remove the limit.`)
       .withMeta("remedy_hint", "Retry when this key's running requests finish, or raise or remove the key's spend limit.");
-    if (resetMs === undefined) return error;
+    if (resetMs === undefined) return error.withRetryAfter(KEY_LIMIT_HELD_RETRY_AFTER_SECONDS);
+    const untilReset = (resetMs - nowMs + 999n) / 1000n;
+    const retryAfter = untilReset < 1n ? 1n : untilReset < KEY_LIMIT_HELD_RETRY_AFTER_SECONDS ? untilReset : KEY_LIMIT_HELD_RETRY_AFTER_SECONDS;
     const resetsAt = rfc3339(resetMs / 1000n);
-    return error.withMeta("resets_at", resetsAt ?? null).withHeader("x-gray-key-limit-reset", (resetMs / 1000n).toString());
+    return error.withMeta("resets_at", resetsAt ?? null).withRetryAfter(retryAfter).withHeader("x-gray-key-limit-reset", (resetMs / 1000n).toString());
   }
   let head: string;
   if (room !== undefined && room.left > 0n) {

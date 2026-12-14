@@ -22,6 +22,7 @@ export * from "./endpoint-route.ts";
 export * from "./evidence.ts";
 export * from "./expiry.ts";
 export * from "./facts.ts";
+export * from "./sampling.ts";
 export * from "./gateway.ts";
 export * from "./image-gate.ts";
 export * from "./keys.ts";

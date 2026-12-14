@@ -958,6 +958,7 @@ export function zeroAttemptSkips(o: {
   if (o.attempts !== 0) return undefined;
   const relevant =
     o.status === 503 ||
+    o.code === "provider_at_capacity" ||
     o.code === "provider_capacity_or_quote_unavailable" ||
     o.code === "all_endpoints_in_recovery" ||
     o.code === "supplier_quote_unavailable";

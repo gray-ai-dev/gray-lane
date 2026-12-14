@@ -1,5 +1,6 @@
 import { closedHourAssessment, HOUR_MS, hourStartMs, publicAssessment, standingExpiresAt, type PublicAssessment, type StoredRoute } from "@gray/model-check";
 import { customerRate, tokenRates, type CustomerRate } from "@gray/holds";
+import { label as clientLabel } from "@gray/client-apps";
 import { compareUtf8, type Json, type JsonObject } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
 
@@ -78,6 +79,11 @@ export interface CatalogRoute {
    * `Snapshot.names`, owner 2026-11-18). Absent: an anonymous supplier, listed by its pseudonyms only.
    */
   readonly name?: string;
+  /**
+   * The relay's allowlist of the clients the route serves (`lane_stack_routes.accepted_clients`, confirmed
+   * @gray/client-apps ids; Gray writes none). Absent: every client (Brief 10 T2.3).
+   */
+  readonly accepted_clients?: readonly string[];
 }
 
 /**
@@ -366,6 +372,11 @@ async function pricedEntry(
   return provider;
 }
 
+/** Client ids as the catalog names them: `{ id, name }` by id in byte order (@gray/client-apps `label`). */
+function clientsJson(ids: readonly string[]): Json[] {
+  return [...ids].sort(compareUtf8).map((id) => ({ id, name: clientLabel(id) }));
+}
+
 /**
  * `public_catalog`: the catalog document, as JSON whose integers are bigint (serde's `Value`; write it with
  * @gray/json's `toJsonString`, which orders keys as the server does).
@@ -426,6 +437,8 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
       provider.capabilities = [...route.capabilities];
       // The supplier's public handle, when it chose to be named on the Models page.
       if (route.name !== undefined) provider.name = route.name;
+      // The clients a restricted route serves, by id and name (Brief 10 T2.3): which ones, never why.
+      if (route.accepted_clients !== undefined && route.accepted_clients.length > 0) provider.accepted_clients = clientsJson(route.accepted_clients);
       providers.push(provider);
     }
     // The model's routes listed while down (docs/provider-uptime.md "Rows kept while down"): at their offer's price
@@ -474,6 +487,12 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
       },
       providers,
     };
+    // Three states (Brief 10 T2.3): a model every route of which serves named clients only is client-only, with the
+    // clients it serves; one unrestricted route makes it generally available. Unavailable models are `unavailable[]`.
+    if (routes.every(({ route }) => (route.accepted_clients?.length ?? 0) > 0)) {
+      model.client_only = true;
+      model.supported_clients = clientsJson([...new Set(routes.flatMap(({ route }) => route.accepted_clients ?? []))]);
+    }
     const metadata = input.metadata.get(id);
     if (metadata !== undefined) model.metadata = metadata;
     // The APIs the confidential entry offers the model on only by translating onto its providers' APIs. Absent without

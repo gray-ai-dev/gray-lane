@@ -635,12 +635,25 @@ export type StackDroppedKind = (typeof STACK_DROPPED_KINDS)[number];
 
 /**
  * Gray's own changes to a served answer (`response.returned.rewrites`): the ops a response policy may declare, and the
- * published response policies (@gray/lane `GRAY_LANE_RESPONSE_REWRITES_V1`, the answer's counterpart of
- * `gray-lane-rewrites-v1` on `request.modified`).
+ * published response policies (@gray/lane `GRAY_LANE_RESPONSE_REWRITES_V1` and `_V2`, the answer's counterpart of
+ * `gray-lane-rewrites-v1` on `request.modified`). Each op belongs to one policy (`STACK_RESPONSE_REWRITE_POLICY_OF`):
+ * v1's `remove_member` (a null `usage.iterations` left out), v2's `fill_output` (a Codex stream's terminal
+ * `response.output`, sent empty, given the items its `response.output_item.done` events named).
  */
-export const STACK_RESPONSE_REWRITE_OPS = Object.freeze(["remove_member"] as const);
+export const STACK_RESPONSE_REWRITE_OPS = Object.freeze(["remove_member", "fill_output"] as const);
 export type StackResponseRewriteOp = (typeof STACK_RESPONSE_REWRITE_OPS)[number];
-export const STACK_RESPONSE_REWRITE_POLICIES = Object.freeze(["gray-lane-response-rewrites-v1"] as const);
+export const STACK_RESPONSE_REWRITE_POLICIES = Object.freeze(["gray-lane-response-rewrites-v1", "gray-lane-response-rewrites-v2"] as const);
+/** The policy that declares each op, and the one path a `fill_output` names. */
+export const STACK_RESPONSE_REWRITE_POLICY_OF: Readonly<Record<StackResponseRewriteOp, (typeof STACK_RESPONSE_REWRITE_POLICIES)[number]>> = Object.freeze({
+  remove_member: "gray-lane-response-rewrites-v1",
+  fill_output: "gray-lane-response-rewrites-v2",
+});
+export const STACK_FILL_OUTPUT_PATH = "/response/output";
+/**
+ * The form of every response rewrite policy id, published or to come. Only an id of this form names one: a release's
+ * other `receipt_events` markers (`relay_stack_v2`) never do, so listing them cannot make a rewrite policy published.
+ */
+export const STACK_RESPONSE_REWRITE_POLICY_ID_FORM = /^gray-lane-response-rewrites-v[1-9][0-9]{0,5}$/;
 /** The most rewrites one `response.returned` declares (a rule rewrites at most a couple of events of an answer). */
 export const STACK_RESPONSE_REWRITES_MAX = 64;
 
@@ -1264,6 +1277,13 @@ export const stackResponseReturnedSchema = z
       const stream = event.events_sha256 !== undefined;
       event.rewrites.forEach((entry, index) => {
         if ((entry.seq !== undefined) !== stream) ctx.addIssue({ code: "custom", path: ["rewrites", index, "seq"], message: "a stream's rewrite names its event's seq, a body's none" });
+        if (entry.declared_in !== STACK_RESPONSE_REWRITE_POLICY_OF[entry.op]) {
+          ctx.addIssue({ code: "custom", path: ["rewrites", index, "declared_in"], message: `${entry.op} is declared in ${STACK_RESPONSE_REWRITE_POLICY_OF[entry.op]}` });
+        }
+        // fill_output is a stream's terminal event: a body is never filled under it, and its path is the terminal response's output.
+        if (entry.op === "fill_output" && (!stream || entry.path !== STACK_FILL_OUTPUT_PATH)) {
+          ctx.addIssue({ code: "custom", path: ["rewrites", index, "path"], message: `fill_output names a stream event's ${STACK_FILL_OUTPUT_PATH}` });
+        }
         const previous = event.rewrites![index - 1];
         if (stream && previous !== undefined && entry.seq !== undefined && previous.seq !== undefined && entry.seq <= previous.seq) {
           ctx.addIssue({ code: "custom", path: ["rewrites", index, "seq"], message: "rewrites are listed in ascending seq, one an event" });

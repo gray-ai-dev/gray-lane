@@ -12,7 +12,7 @@ import { generatedIdSeed } from "@gray/ledger-keys";
 import { type BodyLayout, type ClientBody, Overlay, type ScrubSpan, attemptOverlay, countCanonicalRequestInputTokens, locateMembers, scrubNative } from "@gray/protocol";
 import type { StreamStage } from "@gray/translation";
 import { ClientStream, keepAliveFrame } from "../client.ts";
-import { declinedEverywhereAnswer, Dispatcher, noAttemptError, noRouteRetryAfter, recoveryLeftMs } from "../dispatcher.ts";
+import { declinedEverywhereAnswer, Dispatcher, noAttemptError, noRouteError, PROVIDER_AT_CAPACITY, recoveryLeftMs } from "../dispatcher.ts";
 import { onlyEarlyProbeFailed } from "./early-probe.ts";
 import type { FragmentUse, StreamInspector } from "../gate.ts";
 import { LANE_CODES } from "../lane/hooks.ts";
@@ -507,7 +507,7 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
       }
     } else {
       // A route its circuit or a rest kept out: the Retry-After is no later than when the first one may serve again.
-      error = noRouteRetryAfter(new ApiError(none.status, none.code), d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock()));
+      error = noRouteError(d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock()));
     }
     if (error.status === 503) noteNoAttemptRefusal(run, d, s, error);
   } else if (s.vendorAnswer === true && s.error !== undefined) {
@@ -526,7 +526,7 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
     // receipt (D110), as it did before the repeat. When the request ends on a pass at a relay or pool
     // no credential failure touched, or on no account after a 5xx or 429 (GW-02, also when an earlier
     // credential failure was at another relay), the 503 stays.
-    error = new ApiError(503, "provider_capacity_or_quote_unavailable");
+    error = new ApiError(503, PROVIDER_AT_CAPACITY);
   } else {
     // Every attempt a relay's decline before any vendor call: the relays' capacity, not a provider's error (`declinedEverywhereAnswer`).
     error = declinedEverywhereAnswer(d.lastError()!, d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock()));

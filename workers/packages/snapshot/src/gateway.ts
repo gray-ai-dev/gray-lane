@@ -431,6 +431,8 @@ export interface GatewayLaneOffer {
   /** The claim words of its capabilities (`GatewayRouteRecord.proved` of the lane's route). */
   readonly capabilities: readonly string[];
   readonly outputOverheadTokens: number | null;
+  /** The clients the relay's route serves (`GatewayRouteRecord.acceptedClients`, Brief 10 T2.3); absent: every client. */
+  readonly acceptedClients?: readonly string[];
 }
 
 function gatewayLongContext(lc: OfferLongContextTerms | null | undefined): GatewayLongContextQuote | undefined {
@@ -626,6 +628,7 @@ export function laneOffersOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRo
       reasoning: record.capabilities.reasoning,
       capabilities: record.proved,
       outputOverheadTokens: record.outputOverheadTokens,
+      ...(record.acceptedClients === undefined ? {} : { acceptedClients: [...record.acceptedClients] }),
     });
   }
   return offers;

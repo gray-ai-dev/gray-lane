@@ -222,6 +222,8 @@ const PEER_UNAVAILABLE_CODES: ReadonlySet<string> = new Set([
 
 const ROUTE_AVAILABILITY_CODES: ReadonlySet<string> = new Set([
   "no_available_provider",
+  "provider_at_capacity",
+  // Retired by Brief 10 S1 (2026-12-14); kept so records written before it still classify.
   "provider_capacity_or_quote_unavailable",
   "verifiable_routes_unavailable",
   "count_tokens_unsupported",
@@ -233,6 +235,7 @@ const NO_ROUTE_CODES: ReadonlySet<string> = new Set([
   "wrong_api_for_model",
   "no_available_provider",
   "verifiable_routes_unavailable",
+  "provider_at_capacity",
   "provider_capacity_or_quote_unavailable",
   "unsupported_capability",
   "unsupported_service_tier",

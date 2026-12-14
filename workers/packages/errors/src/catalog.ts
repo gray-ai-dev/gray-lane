@@ -146,7 +146,10 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["supplier_quote_unavailable"], "No provider of this model has a current approved price. Retry later, or choose another model.", "models"],
   [["region_unavailable"], "No provider of this model serves your workspace's region. Change the region preference in Settings, or choose another model.", "models"],
   [["all_endpoints_in_recovery"], "Every provider of this model failed just now and is cooling down before Gray tries it again. Retry after the time in `retry-after`.", null],
+  [["provider_at_capacity"], "Every provider of this model is at capacity right now. Retry in a moment.", null],
+  // Sent no more (Brief 10): capacity is `provider_at_capacity`, a changed price `supplier_quote_unavailable`.
   [["provider_capacity_or_quote_unavailable"], "Every provider of this model is at capacity or has changed its price. Retry in a moment.", null],
+  [["lane_relay_failed"], "The relay's software stopped before it passed on all of its provider's answer, so Gray did not pass on the rest. You are not charged for it; retry the request.", null],
   [["provider_recovery_cooldown"], "Gray restarted and is waiting before sending new requests to providers. Retry after the time in `retry-after`.", null],
   [["context_length_exceeded"], "The request is longer than this model's context window (context_length_exceeded). Shorten or compact the conversation, then retry.", null],
   [["provider_request_rejected"], "The provider refused this request as invalid. Change the request as the message describes.", null],

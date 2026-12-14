@@ -38,6 +38,7 @@ import { releaseHold } from "./hold.ts";
 import { openLaneSent, stackErrorWritten } from "./lane-receipt.ts";
 import { type RecordRun, attachModelCheckAttemptHeaders, droppedHeader, record } from "./record.ts";
 import { requestDeadline } from "./request-body.ts";
+import { attachModelCheckErrorCode } from "./model-check-detail.ts";
 
 /** What stack-peer.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface StackPeerRun extends RecordRun, ZdrRun {}
@@ -809,6 +810,7 @@ export function stackPassthrough(run: StackPeerRun, passthrough: StackPassthroug
   run.answer.responseBytes = passthrough.body.length;
   droppedHeader(run, headers);
   attachModelCheckAttemptHeaders(run, headers);
+  attachModelCheckErrorCode(run, headers, error.code);
   const outcome: RequestOutcome = passthrough.status >= 500 ? "failed" : "rejected";
   record(run, passthrough.status, outcome, error.code);
   return { kind: "failed", response: new Response(passthrough.body, { status: passthrough.status, headers }), code: error.code, outcome };

@@ -23,3 +23,4 @@ export * from "./money.ts";
 export * from "./upstream.ts";
 export * from "./rests.ts";
 export * from "./status-table.ts";
+export * from "./public-map.ts";

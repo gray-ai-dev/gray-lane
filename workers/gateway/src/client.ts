@@ -8,6 +8,7 @@ import {
   afterClientLeftFinalizeReserveMs,
   effectiveRecordReserveMs,
 } from "@gray/config/gateway";
+import { publicCode } from "@gray/errors";
 import { toJsonString } from "@gray/json";
 import { bytesPerToken } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
@@ -110,18 +111,22 @@ export function keepAliveFrame(protocol: Protocol): Uint8Array {
 
 /**
  * The client protocol's error event for a stream that fails after its headers were sent
- * (crates/gray-protocol/src/translate/stream.rs `error_frame`), written as serde_json writes it.
+ * (crates/gray-protocol/src/translate/stream.rs `error_frame`), written as serde_json writes it. `detailed` is the code Gray
+ * records; the event names the public code it folds into (@gray/errors `publicCode`, Brief 11), as code and message both.
  */
-export function errorFrame(protocol: Protocol, code: string, sequenceNumber: bigint): Uint8Array {
+export function errorFrame(protocol: Protocol, detailed: string, sequenceNumber: bigint, metadata?: Readonly<Record<string, string>>): Uint8Array {
+  const code = publicCode(detailed);
+  // A model check's event also carries `metadata` (inference/model-check-detail.ts); no other request's does.
+  const extra = metadata === undefined ? {} : { metadata: { ...metadata } };
   switch (protocol) {
     case "open_ai_chat":
-      return encoder.encode(`data: ${toJsonString({ error: { message: code, type: "upstream_error", code } })}\n\n`);
+      return encoder.encode(`data: ${toJsonString({ error: { message: code, type: "upstream_error", code, ...extra } })}\n\n`);
     case "open_ai_responses":
-      return encoder.encode(`event: error\ndata: ${toJsonString({ type: "error", code, message: code, param: null, sequence_number: sequenceNumber })}\n\n`);
+      return encoder.encode(`event: error\ndata: ${toJsonString({ type: "error", code, message: code, param: null, sequence_number: sequenceNumber, ...extra })}\n\n`);
     case "anthropic_messages":
-      return encoder.encode(`event: error\ndata: ${toJsonString({ type: "error", error: { type: "api_error", message: code } })}\n\n`);
+      return encoder.encode(`event: error\ndata: ${toJsonString({ type: "error", error: { type: "api_error", message: code, ...extra } })}\n\n`);
     default:
-      return encoder.encode(`data: ${toJsonString({ error: { code: 502n, message: code, status: "UNAVAILABLE" } })}\n\n`);
+      return encoder.encode(`data: ${toJsonString({ error: { code: 502n, message: code, status: "UNAVAILABLE", ...extra } })}\n\n`);
   }
 }
 
@@ -140,8 +145,8 @@ export class RelayedSequence {
   }
 
   /** The client protocol's error event (`errorFrame`), numbered after the events relayed. */
-  errorFrame(protocol: Protocol, code: string): Uint8Array {
-    return errorFrame(protocol, code, this.#decoder?.nextSequenceNumber() ?? 0n);
+  errorFrame(protocol: Protocol, code: string, metadata?: Readonly<Record<string, string>>): Uint8Array {
+    return errorFrame(protocol, code, this.#decoder?.nextSequenceNumber() ?? 0n, metadata);
   }
 }
 

@@ -28,6 +28,7 @@ import { settledBy } from "../withheld.ts";
 import { type AttemptRun, settleHeld, toRoutingDispatchSkip } from "./attempt.ts";
 import { type LaneReceiptRun, finishLane, laneReceipt, restartLaneResponse, stackErrorWritten, withPeerTrace } from "./lane-receipt.ts";
 import type { Attempt, ModelResult } from "./types.ts";
+import { attachModelCheckErrorCode } from "./model-check-detail.ts";
 
 const encoder = new TextEncoder();
 
@@ -76,6 +77,7 @@ export function errorResponse(run: RecordRun, error: ApiError, handedOn = false)
   // when no model follows. Nothing is dropped before the request is prepared (`prepare`).
   if (!handedOn) droppedHeader(run, response.headers);
   attachModelCheckAttemptHeaders(run, response.headers);
+  attachModelCheckErrorCode(run, response.headers, error.code);
   return response;
 }
 

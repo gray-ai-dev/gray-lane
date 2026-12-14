@@ -192,7 +192,8 @@ const hostedToolCount = uintSchema.min(1n);
 const streamAge = uintSchema.max(BigInt(ATTEMPT_MEASURE_MAX_MS)).nullable();
 
 /** The longest PEER_READS_HEADER value read: every word of a few generations, with room. */
-const PEER_READS_MAX_LENGTH = 256;
+/** The longest `x-gray-peer-reads` a stack VM reads; a longer one it drops whole, every word in it. */
+export const PEER_READS_MAX_LENGTH = 256;
 
 /** The words of PEER_END_READS that `headers` name in PEER_READS_HEADER; none without it, past its bound, or for an unknown word. */
 export function peerReadsOf(headers: Headers): ReadonlySet<PeerEndRead> {

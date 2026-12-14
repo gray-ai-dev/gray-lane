@@ -17,6 +17,7 @@
 import { toJsonString, type SerdeObject, type SerdeValue } from "@gray/json";
 import { catalog, helpSentence, type Help } from "./catalog.ts";
 import { errorCategory } from "./category.ts";
+import { publicCode } from "./public-map.ts";
 import { retryable } from "./status-table.ts";
 
 /** The error format of the API a path belongs to. */
@@ -288,6 +289,8 @@ export class ApiError {
   body(shape: Shape, origins: Origins, requestId?: string): SerdeObject {
     const message = this.text(origins);
     const category = errorCategory(this.code);
+    // What the customer is told the code is: the public code the detailed one folds into (public-map.ts, Brief 11).
+    const code = publicCode(this.code);
     const extend = (error: Record<string, SerdeValue>) => {
       if (requestId !== undefined) error.request_id = requestId;
       if (this.param !== undefined) error.param = this.param;
@@ -296,11 +299,11 @@ export class ApiError {
     };
     switch (shape) {
       case "gateway":
-        return { error: extend({ type: "gateway_error", code: this.code, message, category }) };
+        return { error: extend({ type: "gateway_error", code, message, category }) };
       case "anthropic": {
         const body: Record<string, SerdeValue> = {
           type: "error",
-          error: extend({ type: anthropicType(this.status), message, code: this.code, category }),
+          error: extend({ type: anthropicType(this.status), message, code, category }),
         };
         if (requestId !== undefined) body.request_id = requestId;
         return body;
@@ -314,7 +317,7 @@ export class ApiError {
             code: BigInt(this.status),
             message,
             status: googleStatus(this.status),
-            details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: this.code, domain, metadata: info }],
+            details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: code, domain, metadata: info }],
           }),
         };
       }

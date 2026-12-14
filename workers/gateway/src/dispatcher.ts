@@ -318,7 +318,27 @@ export function noAttemptError(stop: Stop, heldOffBy: AccountBlock | null, model
   if (stop === "deadline") return { kind: "told", error: upstreamUnavailable() };
   if (stop === "request_body_limit") return { kind: "told", error: restoredBodyRefusal(protocol) };
   if (stop === "account_block" && heldOffBy !== null) return { kind: "told", error: accountRefused(model, heldOffBy) };
-  return { kind: "local", status: 503, code: "provider_capacity_or_quote_unavailable" };
+  return { kind: "local", status: 503, code: PROVIDER_AT_CAPACITY };
+}
+
+/**
+ * 503 a request no route could take is told when the routes' capacity is why (Brief 10 S1, 2026-12-14): every
+ * provider of the model is full, resting or declined. It replaces `provider_capacity_or_quote_unavailable`, which said
+ * capacity and a price change in one sentence; a price change is `supplier_quote_unavailable` (`noRouteError`).
+ */
+export const PROVIDER_AT_CAPACITY = "provider_at_capacity";
+
+/** The skip labels that say a route's quote changed or went away (withdrawn, or priced above the request's admitted bound). */
+export const QUOTE_SKIPS: ReadonlySet<string> = new Set(["route_inactive", "price_above_bound"]);
+
+/**
+ * The 503 of a request no route could take (`noRouteError`): `supplier_quote_unavailable`, with no `Retry-After`, when
+ * every route passed over was passed for its quote (`Dispatcher.quoteChangedOnly`); otherwise `provider_at_capacity`
+ * with the wait `noRouteRetryAfter` names.
+ */
+export function noRouteError(d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null, recoveryMs: number | null = null): ApiError {
+  if (d.quoteChangedOnly()) return new ApiError(503, "supplier_quote_unavailable");
+  return noRouteRetryAfter(new ApiError(503, PROVIDER_AT_CAPACITY), d, cfg, rebuildingMs, recoveryMs);
 }
 
 /**
@@ -363,7 +383,7 @@ export function recoveryLeftMs(ends: ReadonlyMap<string, number>, nowMs: number)
 /**
  * The answer `told` (`Dispatcher.lastError`) when every attempt of the request was a relay's decline before any vendor
  * call (`Dispatcher.declinedEveryAttempt`): no vendor was dialed, so it is no provider error but the relays' capacity,
- * and the client gets what a request no route could take gets, 503 `provider_capacity_or_quote_unavailable`, through
+ * and the client gets what a request no route could take for capacity gets, 503 `provider_at_capacity`, through
  * `noRouteRetryAfter`. The owner's rule (2026-12-10): when Gray cannot serve, failover first, then 503 with Retry-After.
  * When `noRouteRetryAfter` names no wait for shards or permits, the declines' wait is the least a pacing decline stated
  * (at most `CLIENT_RETRY_AFTER_MAX_SECONDS`), else the bare decline's default (`LARGE_BODY_RETRY_AFTER_SECONDS`, as
@@ -377,7 +397,7 @@ export function recoveryLeftMs(ends: ReadonlyMap<string, number>, nowMs: number)
  */
 export function declinedEverywhereAnswer(told: ApiError, d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null, recoveryMs: number | null = null, earlyProbeFailed = false): ApiError {
   if (!(d.declinedEveryAttempt() || earlyProbeFailed) || told.status === 503 || told.status === 429) return told;
-  const error = noRouteRetryAfter(new ApiError(503, "provider_capacity_or_quote_unavailable"), d, cfg, rebuildingMs);
+  const error = noRouteRetryAfter(new ApiError(503, PROVIDER_AT_CAPACITY), d, cfg, rebuildingMs);
   if (error.retryAfter !== undefined) return error;
   const pacingMs = d.tried.leastRetryAfterMs;
   // After a failed early probe the route it tried serves no sooner than its cooldown's scheduled end, which the failure
@@ -487,6 +507,14 @@ interface OperatorTries {
  */
 export const MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS = 60;
 
+/**
+ * What a model no route could serve is told when every eligible route is declining (`decliningSinceMs`, @gray/snapshot
+ * declining.ts: its relay has declined every request for the model for hours): unavailable, not busy, so no Retry-After
+ * and `x-should-retry: false` (Brief 10 S2-d, 2026-12-14: a client told Retry-After 60 retried every minute for over
+ * 20 h). It lists again, and is served, once a route serves the model.
+ */
+export const PROLONGED_UNAVAILABLE_MESSAGE = "This model is currently unavailable across providers. Choose another model.";
+
 /** What a request's attempts have been so far (`Tried`). */
 export class Tried {
   readonly sent: Sent[] = [];
@@ -494,6 +522,10 @@ export class Tried {
   readonly passed = new Set<string>();
   /** Routes passed over for permit saturation (`label === "capacity"`) since the last failure. */
   readonly capacityPassed = new Set<string>();
+  /** A route was passed over for its quote (`QUOTE_SKIPS`) since the last failure (`Dispatcher.quoteChangedOnly`). */
+  quotePassed = false;
+  /** A route was passed over for any other reason since the last failure, a size or account block aside (`Dispatcher.quoteChangedOnly`). */
+  otherPassed = false;
   /** Why the routes passed over since the last failure were not sent the request (`Tried::skipped`). */
   lastSkip: string | null = null;
   /** The account pool of the route `lastSkip` names, if it has one (F2 D124', read only by the lane's terminal rule). */
@@ -583,6 +615,8 @@ export class Tried {
    * change goes before a block it cannot. The pool of the reason kept goes with it (F2 D124').
    */
   skipped(label: string, pool: string | null): void {
+    if (QUOTE_SKIPS.has(label)) this.quotePassed = true;
+    else if (label !== "account_block" && label !== "request_body_limit") this.otherPassed = true;
     const weight = (l: string) => (l === "account_block" ? 0 : l === "request_body_limit" ? 1 : 2);
     if (this.lastSkip === null || weight(label) >= weight(this.lastSkip)) {
       this.lastSkip = label;
@@ -1577,6 +1611,16 @@ export class Dispatcher {
     return this.tried.attempts === 0 && this.tried.capacityPassed.size > 0;
   }
 
+  /**
+   * Whether, before any attempt was sent, every route passed over was passed for its quote (`QUOTE_SKIPS`): withdrawn,
+   * or priced above the request's admitted bound, with no route full, resting, left out for its circuit, or at a shard
+   * that did not answer. The request is then told the price changed (`noRouteError`), not that providers are full.
+   */
+  quoteChangedOnly(): boolean {
+    const t = this.tried;
+    return t.attempts === 0 && t.quotePassed && !t.otherPassed && t.capacityPassed.size === 0 && !t.circuitPassed && !this.shardsUnanswered();
+  }
+
   coldPass(): ColdPass | null {
     const tried = this.tried;
     if (this.hasNonDeclinedAttempt() || tried.attempts >= this.plan.retry.maxAttempts) return null;
@@ -1780,6 +1824,8 @@ export class Dispatcher {
     tried.lastSkipPool = null;
     tried.circuitPassed = false;
     tried.capacityPassed.clear();
+    tried.quotePassed = false;
+    tried.otherPassed = false;
     this.stalled.clear();
     this.stall = null;
     let end: AttemptEnd;
@@ -1917,6 +1963,17 @@ export class Dispatcher {
     if (answer === null || !tried.heldAnswers.every((held) => held !== null)) return null;
     const otherOperators = this.allowsOtherOperators();
     if (!this.eligible().every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)))) return null;
+    return this.unavailableAnswer(answer);
+  }
+
+  /**
+   * `answer` as a model no route could serve now is told: retryable after MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS, or,
+   * when every eligible route is declining, the prolonged answer (`PROLONGED_UNAVAILABLE_MESSAGE`): no Retry-After and
+   * `x-should-retry: false`.
+   */
+  private unavailableAnswer(answer: ApiError): ApiError {
+    const eligible = this.eligible();
+    if (eligible.length > 0 && eligible.every((r) => r.record.decliningSinceMs !== undefined)) return answer.withMessage(PROLONGED_UNAVAILABLE_MESSAGE).withHelp(null).noRetry();
     return answer.withRetryAfter(BigInt(MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS));
   }
 
@@ -1935,7 +1992,7 @@ export class Dispatcher {
     if (answer === null || !tried.unavailableAnswers.every((a) => a !== null)) return null;
     const otherOperators = this.allowsOtherOperators();
     if (!this.eligible().every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)))) return null;
-    return answer.withRetryAfter(BigInt(MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS));
+    return this.unavailableAnswer(answer);
   }
 
   /**

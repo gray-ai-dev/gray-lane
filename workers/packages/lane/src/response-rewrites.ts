@@ -16,6 +16,15 @@
  *
  * Both directions work on the comparison tree of the data (`stackJsonTree`) and name the path with the same rule
  * function the gate runs (`nullUsageIterations`), so the producer and the verifier read the rule one way.
+ *
+ * `gray-lane-response-rewrites-v2` has one rule, `fill_output`: ChatGPT's Codex backend can end a
+ * Responses stream whose items it streamed in `response.output_item.done` events with a terminal `response.completed`
+ * (or `response.incomplete`) whose `response.output` is empty (recorded 2026-12-14). Gray writes those items into that
+ * array, in `output_index` order. It is undone only from the stream itself: at the declared event, each element of
+ * `response.output` must be, in the comparison form, the `item` of an earlier done event, one per `output_index` in
+ * ascending order, every done item before it used once; the array is then put back empty and the vendor's digest
+ * recomputed. Anything else (an element no done item names, one changed, reordered, repeated, left out, or a byte
+ * changed outside the array) does not undo, and the answer is not the vendor's.
  */
 import { StackEventsChain } from "@gray/attest";
 import { parseStrict, type Json } from "@gray/json";
@@ -26,6 +35,12 @@ import { StackEventDigester, stackJsonTree, stackTreeText, type StackJsonTree } 
 
 /** The published id of the response rules, named by each declared rewrite (`declared_in`). */
 export const GRAY_LANE_RESPONSE_REWRITES_V1_ID = "gray-lane-response-rewrites-v1";
+/** v2: `fill_output`, a Codex stream's empty terminal output given the items its done events named. */
+export const GRAY_LANE_RESPONSE_REWRITES_V2_ID = "gray-lane-response-rewrites-v2";
+/** The one path `fill_output` names, and the terminal event types it applies to. */
+export const FILL_OUTPUT_PATH = "/response/output";
+const TERMINAL_TYPES: ReadonlySet<string> = new Set(['"response.completed"', '"response.incomplete"']);
+const DONE_TYPE = '"response.output_item.done"';
 
 /** One rule: the member it leaves out, when its value is null, in the answers or events of these types. */
 export interface LaneResponseRewriteRule {
@@ -52,7 +67,7 @@ export const GRAY_LANE_RESPONSE_REWRITES_V1: Readonly<{ readonly id: string; rea
 /** A declared rewrite as the receipt lists it: the event's 0-based position (absent for a body), the op and path, the policy. */
 export interface LaneResponseRewrite {
   readonly seq?: number;
-  readonly op: "remove_member";
+  readonly op: "remove_member" | "fill_output";
   readonly path: string;
   readonly declaredIn: string;
 }
@@ -130,6 +145,7 @@ export function stackBodyRewrite(protocol: LaneProtocol, body: Uint8Array): Stac
  * the member already there, or a payload the rule does not read at that path).
  */
 function undoneTree(protocol: LaneProtocol, rewrite: LaneResponseRewrite, data: Uint8Array): StackJsonTree | null {
+  // fill_output is undone only from the stream it is in (`stackVendorEventsSha256`): one event alone cannot show it.
   if (rewrite.declaredIn !== GRAY_LANE_RESPONSE_REWRITES_V1_ID || rewrite.op !== "remove_member") return null;
   if (!GRAY_LANE_RESPONSE_REWRITES_V1.protocols[protocol].some((rule) => rule.op === rewrite.op && rule.path === rewrite.path)) return null;
   const tree = stackJsonTree(data);
@@ -174,10 +190,18 @@ export function stackVendorEventsSha256(
   const chain = new StackEventsChain();
   let seq = 0;
   const state: { failed: { readonly seq: number; readonly why: string } | null } = { failed: null };
+  // The done items seen so far, by output_index, in the comparison form: what a fill_output may write (v2).
+  const done = new Map<number, string>();
+  const filling = protocol === "open_ai_responses" && [...bySeq.values()].some((rewrite) => rewrite.op === "fill_output");
   const digester = new StackEventDigester((type, data, digest) => {
     const rewrite = bySeq.get(seq);
+    if (filling) noteDone(data, done);
     if (rewrite === undefined) chain.push(digest);
-    else {
+    else if (rewrite.op === "fill_output") {
+      const vendor = filledVendorEventDigest(protocol, rewrite, type, data, done);
+      if (typeof vendor !== "string") state.failed ??= { seq, why: `event ${seq}: ${vendor.why}` };
+      else chain.push(vendor);
+    } else {
       const vendor = stackVendorEventDigest(protocol, rewrite, type, data);
       if (vendor === null) state.failed ??= { seq, why: `event ${seq} is not what ${rewrite.op} ${rewrite.path} makes of an event` };
       else chain.push(vendor);
@@ -190,4 +214,48 @@ export function stackVendorEventsSha256(
   const beyond = [...bySeq.keys()].find((at) => at >= seq);
   if (beyond !== undefined) return { ok: false, seq: beyond, why: `a rewrite names event ${beyond}, past the ${seq} received` };
   return { ok: true, sha256: chain.hex(), events: seq };
+}
+
+/** `members.get(key)`'s text when it is a leaf, else undefined. */
+function leafText(tree: StackJsonTree, key: string): string | undefined {
+  if (tree.kind !== "object") return undefined;
+  const value = tree.members.get(key);
+  return value !== undefined && value.kind === "text" ? value.text : undefined;
+}
+
+/** A `response.output_item.done` event's item, kept by its output_index in the comparison form (v2's source). */
+function noteDone(data: Uint8Array, done: Map<number, string>): void {
+  const tree = stackJsonTree(data);
+  if (tree === null || leafText(tree, "type") !== DONE_TYPE || tree.kind !== "object") return;
+  const index = leafText(tree, "output_index");
+  const item = tree.members.get("item");
+  if (index === undefined || !/^(0|[1-9][0-9]{0,15})$/.test(index) || item === undefined || item.kind !== "object") return;
+  const at = Number(index);
+  if (!Number.isSafeInteger(at)) return;
+  done.set(at, stackTreeText(item));
+}
+
+/**
+ * The S19 digest of the vendor's terminal event behind a filled one (v2 `fill_output`): its `response.output` must hold
+ * exactly the done items seen before it, each in the comparison form, in ascending output_index order; the array is put
+ * back empty. Otherwise why it cannot be the vendor's.
+ */
+function filledVendorEventDigest(protocol: LaneProtocol, rewrite: LaneResponseRewrite, type: Uint8Array, data: Uint8Array, done: ReadonlyMap<number, string>): string | { readonly why: string } {
+  if (rewrite.declaredIn !== GRAY_LANE_RESPONSE_REWRITES_V2_ID || rewrite.path !== FILL_OUTPUT_PATH) return { why: `fill_output is ${GRAY_LANE_RESPONSE_REWRITES_V2_ID}'s, at ${FILL_OUTPUT_PATH}` };
+  if (protocol !== "open_ai_responses") return { why: "fill_output is a Responses stream's" };
+  const tree = stackJsonTree(data);
+  if (tree === null || tree.kind !== "object") return { why: "the event's data is not a JSON object" };
+  const kind = leafText(tree, "type");
+  if (kind === undefined || !TERMINAL_TYPES.has(kind)) return { why: "fill_output names a terminal response.completed or response.incomplete event" };
+  const response = tree.members.get("response");
+  if (response === undefined || response.kind !== "object") return { why: "the terminal event has no response object" };
+  const output = response.members.get("output");
+  if (output === undefined || output.kind !== "array" || output.items.length === 0) return { why: "the filled response.output is not a non-empty array" };
+  const expected = [...done.entries()].sort(([a], [b]) => a - b).map(([, text]) => text);
+  if (output.items.length !== expected.length) return { why: `response.output holds ${output.items.length} items, the stream's done events named ${expected.length}` };
+  for (let at = 0; at < expected.length; at += 1) {
+    if (stackTreeText(output.items[at]!) !== expected[at]) return { why: `response.output item ${at} is not the item of the done event with the stream's ${at + 1}. output_index` };
+  }
+  response.members.set("output", { kind: "array", items: [] });
+  return eventDigestOf(type, tree);
 }
