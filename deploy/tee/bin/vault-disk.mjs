@@ -642,6 +642,23 @@ export function vaultDiskHandler({ dir = VAULT_DIR, log = console.log, error = c
           answer(response, 409, { error: "boot_vault_not_staged", highest_seen: highest, seq: held.seen.seq });
           return;
         }
+        // The staged record must still be above the vault: reconcileStagedVault promotes only a record above
+        // vault.v1 and removes any other. Staging checked this, but a vault write between staging and this box (a
+        // retried or stale box after workerd restarted) can take the version; committing the box then would remove
+        // the staged record and leave boot.v1 naming the new image beside a vault sealed for the old one.
+        let current;
+        try {
+          current = readVaultRecord(dir).version;
+        } catch (thrown) {
+          error(`lane: boot box disk vault read failed before a write: ${thrown?.code ?? "error"}`);
+          answer(response, 500, { error: thrown?.code ?? "vault_read_failed" });
+          return;
+        }
+        if (vaultVersion <= current) {
+          log(`lane: boot box disk refused version ${version}: its vault version ${vaultVersion} is not above the vault's ${current}`);
+          answer(response, 409, { error: "boot_vault_version_not_above", highest_seen: highest, seq: held.seen.seq });
+          return;
+        }
       }
       try {
         writeAtomic(dir, BOOT_FILE, text, seams);
@@ -846,6 +863,8 @@ export async function startVaultDisk({ dir = VAULT_DIR, socketPath, log = consol
   // settle staged records (a record staged for a box that never reached boot.v1 goes, one whose box did becomes
   // the vault; a failure here is answered by the first request's own settling).
   const initialProblem = vaultDirProblem(dir, uid ?? process.getuid?.() ?? null);
+  // Only a directory that passes vaultDirProblem (owner, mode, not a symlink) is listed or changed here; a failing one
+  // is left as found, and every request answers its problem (ready).
   if (initialProblem === null) {
     try {
       const removed = cleanStaleTempFiles(dir, seams);
@@ -853,12 +872,12 @@ export async function startVaultDisk({ dir = VAULT_DIR, socketPath, log = consol
     } catch (thrown) {
       error(`lane: vault disk could not clean stale temp files at start: ${thrown?.code ?? "error"}`);
     }
-  }
-  try {
-    const promoted = reconcileStagedVault(dir, seams, { removeOthers: true });
-    if (promoted !== null) log(`lane: vault disk finished a boot box commit: vault version ${promoted}`);
-  } catch (thrown) {
-    error(`lane: vault disk could not settle a staged record at start: ${thrown?.code ?? "error"}`);
+    try {
+      const promoted = reconcileStagedVault(dir, seams, { removeOthers: true });
+      if (promoted !== null) log(`lane: vault disk finished a boot box commit: vault version ${promoted}`);
+    } catch (thrown) {
+      error(`lane: vault disk could not settle a staged record at start: ${thrown?.code ?? "error"}`);
+    }
   }
   const handler = vaultDiskHandler({ dir, log, error, ...(uid === undefined ? {} : { uid }), ...(seams === undefined ? {} : { seams }) });
   const server = createServer((request, response) => {

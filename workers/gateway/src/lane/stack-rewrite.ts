@@ -61,7 +61,7 @@ export function stackRequiredOps(input: {
   readonly value: Json;
   /** The received body carried `models` (which `parseHeld`'s `takeModels` already deleted from `value`). */
   readonly stripModels?: boolean;
-  /** The received body carried `provider` (which `Preference.take` already deleted from `value`). */
+  /** The received body carried `provider` (which @gray/routing `takeRequestRouting` already deleted from `value`). */
   readonly stripProvider?: boolean;
 }): GrayRewriteOp[] {
   const { protocol, value } = input;
@@ -128,7 +128,7 @@ export function stackRequestBody(input: {
   readonly value: Json;
   /** The received body carried `models` (which `parseHeld`'s `takeModels` already deleted from `value`). */
   readonly stripModels?: boolean;
-  /** The received body carried `provider` (which `Preference.take` already deleted from `value`). */
+  /** The received body carried `provider` (which @gray/routing `takeRequestRouting` already deleted from `value`). */
   readonly stripProvider?: boolean;
   /** Effective max body bytes on this stack VM (defaults to `STACK_BODY_MAX_BYTES`, 4 MiB). */
   readonly maxBodyBytes?: number;

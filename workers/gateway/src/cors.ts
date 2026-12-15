@@ -12,8 +12,10 @@ import { consoleOriginList } from "@gray/config/gateway";
 /** The methods the Media Playground calls with: a request, then the polls of a video job. */
 const METHODS = "GET, POST";
 /**
- * The headers browsers and SDKs send beyond the CORS-safelisted ones, and the routing parameters, which the
- * confidential entry takes from this header alone (docs/utility-routing.md "Request parameters").
+ * The headers browsers and SDKs send beyond the CORS-safelisted ones, and the request's routing (`x-gray-routing`: its
+ * preference and its routing parameters, which the confidential entry takes from this header alone; docs/utility-routing.md
+ * "Request parameters"). `x-gray-routing-params` is the deprecated alias of its routing parameters, allowed for as long
+ * as @gray/routing reads it (preferences.ts `ROUTING_PARAMS_HEADER` says when it goes).
  */
 const HEADERS =
   "authorization, content-type, idempotency-key, x-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, openai-beta, x-stainless-arch, x-stainless-lang, x-stainless-os, x-stainless-package-version, x-stainless-retry-count, x-stainless-runtime, x-stainless-runtime-version, x-stainless-timeout, x-goog-api-key, x-gray-routing, x-gray-routing-params";

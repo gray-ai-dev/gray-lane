@@ -89,7 +89,7 @@ export interface TicketRequest {
   readonly keys: Readonly<Record<string, string>> | undefined;
   /** The key's workspace. */
   readonly workspace: string;
-  /** The request's own preference, before the stored defaults (`Preference.take`). */
+  /** The request's own preference, before the stored defaults (@gray/routing `takeRequestRouting`). */
   readonly own: Preference;
   readonly body: Body;
   readonly now: number;

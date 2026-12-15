@@ -71,6 +71,10 @@ export interface AccountSettings {
   readonly keySoftCapTailMicrousd: number;
   /** KEY_SOFT_CAP_WORKSPACES: the workspaces the key soft cap is on for (key-cap.ts `softCapOn`). */
   readonly keySoftCapWorkspaces: string;
+  /** ACCOUNT_DISCOUNT_BALANCE_PERCENT: debt mode's discount room as a percent of what is left of the balance (discount-room.ts). */
+  readonly discountBalancePercent: number;
+  /** ACCOUNT_DISCOUNT_CAP_MICROUSD: the most discount one workspace may have out (discount-room.ts). */
+  readonly discountCapMicroUsd: number;
 }
 
 export function accountSettings(cfg: GatewayConfig): AccountSettings {
@@ -115,5 +119,7 @@ export function accountSettings(cfg: GatewayConfig): AccountSettings {
     commitmentEnabled: cfg.darkPoolCommitment === "on",
     keySoftCapTailMicrousd: cfg.keySoftCapTailMicrousd,
     keySoftCapWorkspaces: cfg.keySoftCapWorkspaces,
+    discountBalancePercent: cfg.accountDiscountBalancePercent,
+    discountCapMicroUsd: cfg.accountDiscountCapMicroUsd,
   });
 }

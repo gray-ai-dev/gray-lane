@@ -7,7 +7,7 @@ import {
   ROUTING_DISPATCH_PERMIT_REASONS,
   ROUTING_DISPATCH_SHARD_PATTERN,
   ROUTING_DISPATCH_SKIP_STEPS,
-  ROUTING_PARAMS_HEADER,
+  ROUTING_HEADER,
   type RequestRoutingRecord,
 } from "@gray/routing";
 import {
@@ -203,12 +203,12 @@ export function laneRoutingInBody(): ApiError {
 /**
  * 400 for routing parameters in the body in lane mode (r17, docs/utility-routing.md "Request parameters"), on every API:
  * none of the lane's declared rewrites takes a `routing` member out (it removes `provider` only, `remove_member
- * /provider`), so the upstream would get it. The `x-gray-routing-params` header carries the same parameters and is never
+ * /provider`), so the upstream would get it. The `x-gray-routing` header carries the same parameters and is never
  * forwarded.
  */
 export function laneRoutingParamsInBody(): ApiError {
   return new ApiError(400, "routing_invalid").withMessage(
-    `The confidential lane sends the request body as received and cannot take \`routing\` out of it: send the routing parameters in the \`${ROUTING_PARAMS_HEADER}\` header instead.`,
+    `The confidential lane sends the request body as received and cannot take \`routing\` out of it: send the routing parameters in the \`${ROUTING_HEADER}\` header instead.`,
   );
 }
 

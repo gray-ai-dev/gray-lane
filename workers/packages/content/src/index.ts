@@ -5,6 +5,7 @@
  */
 export { type Attempt, type ToolCallIds as AttemptToolCallIds, type WideInt, attemptRecord } from "./attempt.ts";
 export { recordJson } from "./record-json.ts";
+export { type R2ContentBucket, r2ContentStore } from "./r2-store.ts";
 export * from "./format.ts";
 export * from "./keys.ts";
 export * from "./recipients.ts";

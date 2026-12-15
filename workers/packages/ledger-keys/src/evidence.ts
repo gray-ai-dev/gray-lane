@@ -196,6 +196,8 @@ export interface FinalizationEvidence {
 
 /** Input passed to an injected `EvidenceSettlementPolicy.validateRow` hook. */
 export interface EvidenceSettlementPolicyInput {
+  /** The evidence's `protocol`: a policy may give a synthetic protocol its own rule (a pool term's shortfall chunk). */
+  readonly protocol: string;
   readonly settlementMode: string | undefined;
   readonly privatePoolId: string | null;
   readonly clearingVersion: bigint | null;
@@ -212,7 +214,8 @@ export interface EvidenceSettlementPolicyInput {
  */
 export interface EvidenceSettlementPolicy {
   readonly isKnownMode: (mode: string) => boolean;
-  readonly skipsQuoteFeeCheck: (mode: string | undefined) => boolean;
+  /** Whether the quote-plus-fee rate check is the policy's own (`protocol`: the evidence's). */
+  readonly skipsQuoteFeeCheck: (mode: string | undefined, protocol: string) => boolean;
   readonly validateRow: (
     input: EvidenceSettlementPolicyInput,
   ) => { readonly ok: true } | { readonly ok: false; readonly code: "amount" | "conflict" };
@@ -1113,7 +1116,7 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint, options?: Evid
   } else if (e.settlement_mode !== undefined && !policy.isKnownMode(e.settlement_mode)) {
     refuse("conflict");
   }
-  const skipQuoteFeeCheck = policy !== undefined && policy.skipsQuoteFeeCheck(e.settlement_mode);
+  const skipQuoteFeeCheck = policy !== undefined && policy.skipsQuoteFeeCheck(e.settlement_mode, e.protocol);
   if (e.platform_fee_bps !== null && !skipQuoteFeeCheck) {
     if (e.quote === null) refuse("conflict");
     const q = quoteRates(e.quote!);
@@ -1153,6 +1156,7 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint, options?: Evid
   }
   if (policy !== undefined) {
     const modeCheck = policy.validateRow({
+      protocol: e.protocol,
       settlementMode: e.settlement_mode,
       privatePoolId: e.private_pool_id ?? null,
       clearingVersion: e.clearing_version ?? null,

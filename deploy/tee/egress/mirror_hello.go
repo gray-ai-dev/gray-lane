@@ -589,7 +589,15 @@ func helloSpec(raw []byte) (*utls.ClientHelloSpec, string, string, string, strin
 			// Zeros, to the hello's own length (FromRaw sets the length).
 			lines = append(lines, "padding\n")
 		case *utls.GREASEEncryptedClientHelloExtension:
-			// uTLS makes the payload anew, of the read length.
+			// uTLS makes the payload anew, of the read length. It reads that length as the payload's size less the
+			// AEAD tag (16 bytes) in a uint16, so a payload shorter than the tag wraps to 65520 or more, and every
+			// dial would then send a 64 KiB extension whose 16-bit length fields wrap too (uTLS v1.8.2 u_ech.go
+			// Write). A payload cannot be longer than the record that carried it.
+			for _, n := range e.CandidatePayloadLens {
+				if int(n) > helloMaxBytes {
+					reason = "an ECH payload shorter than its tag"
+				}
+			}
 			lines = append(lines, "ech\n")
 		case *utls.SupportedCurvesExtension:
 			if len(e.Curves) > helloMaxGroups {

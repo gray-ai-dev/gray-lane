@@ -169,6 +169,20 @@ type stackObservation struct {
 	// modelGone is the vendor saying that model does not exist (stackModelGone).
 	modelGone bool
 	windows   []stackWindow
+	// countTokens is an answer to an Anthropic /v1/messages/count_tokens call (2026-12-14, the egress side of the
+	// entry's rule that a count's 429 never cools a relay account). Anthropic rate-limits token counting apart
+	// from generation, so a count's 429 and the window headers on a count's answer describe the count limit, not
+	// whether the account can serve a paying generation request on the same credential. Such an answer:
+	//   - replaces none of the account's windows (stackHealth.observe): generation answers keep them current;
+	//   - runs no window rule;
+	//   - makes no cool when its status is 429 and the first matching rule is a cool (rate_limit,
+	//     window_exhausted, model_window_exhausted, a relay's 429 preset). The first match still decides, so a 429
+	//     hold (billing: the credit is gone for generation too) still holds, and no later rule wins in its place.
+	// Every other answer is read as any call's: the model-gone hold, the revoked OAuth token's cool, and the auth,
+	// restricted, forbidden, challenge and overloaded rules speak of the account or the vendor, not the count
+	// limit. Rejected: dropping the count's whole observation (a revoked or dead credential would stay unseen
+	// until a paying request found it), and skipping every 429 rule (it would drop the billing hold).
+	countTokens bool
 }
 
 // newObservation reads one answer: its windows always, its classification and stated end when it is not 2xx.
@@ -221,6 +235,10 @@ func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool
 			if !rule.matches(o) {
 				continue
 			}
+			if o.countTokens && o.status == http.StatusTooManyRequests && rule.action == coolingCool {
+				// A count's 429 is the count limit's (stackObservation.countTokens): the first match decides, and makes nothing.
+				break
+			}
 			entry := &coolingEntry{kind: rule.action, ruleID: rule.id, class: o.answer.class, vendorCode: o.answer.vendorCode,
 				clears: rule.clears}
 			if rule.action == coolingCool {
@@ -229,6 +247,10 @@ func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool
 			full = h.makeEntryLocked(entry, o, rule.scope, nowMS) || full
 			break
 		}
+	}
+	if o.countTokens {
+		// A count's windows are the count limit's (stackObservation.countTokens).
+		return full
 	}
 	for _, rule := range h.windowRules {
 		var resetS uint64

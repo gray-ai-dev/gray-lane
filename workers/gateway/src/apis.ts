@@ -44,9 +44,9 @@ export type { EntryDeps, MediaCandidate } from "./apis/state.ts";
  *  1. the key, from the snapshot;
  *  2. the body, held in memory within the lane's bounds and never spooled (lane/standard-api.ts `readEntryBody`);
  *  3. the customer's routing preference, taken out of a JSON body or read from the `x-gray-routing` header (a
- *     multipart form's only place for it), and layered over the key's and the workspace's defaults, as the generation
- *     APIs take it (preference.ts); it narrows the routes (5), bounds their price (6) and orders them and the
- *     failover (7);
+ *     multipart form's only place for it, and the routing parameters' only place here), and layered over the key's and
+ *     the workspace's defaults, as the generation APIs take it (preference.ts); it narrows the routes (5), bounds their
+ *     price (6) and orders them and the failover (7);
  *  4. what the entry refuses of a body it serves, and its API's decoding (@gray/media `decodeApi`);
  *  5. the routes: live ones of the model and API, in the workspace's region, each the entry's (`entryRoute`) and
  *     priced for the request's selectors, kept when the API's `serviceable` keeps them;
@@ -241,7 +241,7 @@ export class ModelApiRun implements ApiRunCore {
   preference: Preference = Preference.DEFAULT;
   /**
    * The parameters the request routes by (`resolveRoutingParams`, as a generation request's, inference.ts): the body's
-   * `routing` or the `x-gray-routing-params` header over its preset and the snapshot's policy.
+   * `routing` or the `x-gray-routing` header's routing members over its preset and the snapshot's policy.
    */
   routingParams: RoutingParams = resolveRoutingParams(null, DEFAULT_ROUTING_POLICY);
   /** What the request stated itself of them, as its routing record tells it apart from its preset (`statedOf`). */

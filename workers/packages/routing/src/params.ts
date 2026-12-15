@@ -1,28 +1,25 @@
 /**
  * A request's routing parameters (docs/utility-routing.md "Request parameters"): reading appendix A's object from the
- * body's `routing` member or the `x-gray-routing-params` header, and resolving it over a preset and the policy's
- * defaults. The server's crates/gray-gateway/src/routing_params.rs is the reference (area `routing-preferences`).
+ * body's `routing` member or the routing members of the `x-gray-routing` header (preferences.ts `takeRequestRouting`
+ * takes both), and resolving it over a preset and the policy's defaults. The server's
+ * crates/gray-gateway/src/routing_params.rs is the reference (area `routing-preferences`).
  *
  * Every refusal is `routing_invalid` with a message naming the member. An object's members are checked in the byte
  * order of their keys and the first wrong one is named, as the server names it whatever order a body states them in.
  * JSON values are @gray/json's: an integer is a `bigint`, any other number a float.
  */
-import { asF64, compareUtf8, isObject, parseStrict, type Json } from "@gray/json";
-import { ROUTING_PARAMS_HEADER, ROUTING_PARAMS_HEADER_MAX_BYTES, type Preset, type RoutingParams, type RoutingPolicy, type RoutingRequest, type TtftPercentile } from "./utility-types.ts";
+import { asF64, compareUtf8, isObject, type Json } from "@gray/json";
+import type { Preset, RoutingParams, RoutingPolicy, RoutingRequest, TtftPercentile } from "./utility-types.ts";
 
 /** The body member that carries the routing parameters (routing_params.rs `ROUTING_MEMBER`). */
 const ROUTING_MEMBER = "routing";
+const NO_MEMBERS: ReadonlySet<string> = new Set();
 
 /**
  * The most tokens a whole-number member may state (`min_context_tokens`, the workload's averages; `MAX_TOKENS`): far
  * past any model's context window, and well inside the integers a double holds exactly.
  */
 const MAX_TOKENS = 1_000_000_000;
-
-/** What `takeRouting` found: the stated parameters (null: none) and where, or the 400 to answer. */
-export type RoutingTaken =
-  | { readonly ok: true; readonly request: RoutingRequest | null; readonly source: "body" | "header" | null }
-  | { readonly ok: false; readonly code: "routing_invalid" | "routing_ambiguous"; readonly message: string };
 
 /** A refusal's message, thrown inside the reader and caught at its edge. */
 class Refusal extends Error {}
@@ -81,7 +78,7 @@ function preset(value: Json): Preset {
 
 /**
  * The refusal of a request that states its mode under both names, `mode` and its earlier name `preset` (r20,
- * routing_params.rs `MODE_TWICE`): `routing_ambiguous` (`takeRouting`), not `routing_invalid`.
+ * routing_params.rs `MODE_TWICE`): `routing_ambiguous` (preferences.ts `takeRequestRouting`), not `routing_invalid`.
  */
 export const MODE_TWICE = "The routing parameters state both `mode` and `preset`, its earlier name. Send `mode` alone.";
 
@@ -162,10 +159,13 @@ function workload(value: Json): NonNullable<RoutingRequest["workload"]> {
   return out;
 }
 
-/** The mode is `mode`, or `preset`, its earlier name, read alike; a refusal of either names `mode`; both: MODE_TWICE. */
-function request(value: Json): RoutingRequest {
+/**
+ * The mode is `mode`, or `preset`, its earlier name, read alike; a refusal of either names `mode`; both: MODE_TWICE. The
+ * members `skip` names are another reader's: the preference's, in the header.
+ */
+function request(value: Json, skip: ReadonlySet<string>): RoutingRequest {
   const out: Mutable<RoutingRequest> = {};
-  const stated = members(value, ROUTING_MEMBER);
+  const stated = members(value, ROUTING_MEMBER).filter(([key]) => !skip.has(key));
   if (stated.some(([key]) => key === "mode") && stated.some(([key]) => key === "preset")) refuse(MODE_TWICE);
   for (const [key, member] of stated) {
     if (key === "mode" || key === "preset") out.preset = preset(member);
@@ -186,63 +186,18 @@ function request(value: Json): RoutingRequest {
  * optional; `null` is a value only for `throughput.max_useful_tps` (no cap).
  */
 export function parseRoutingRequest(value: unknown): { readonly ok: true; readonly value: RoutingRequest } | { readonly ok: false; readonly message: string } {
+  return readRoutingMembers(value as Json, NO_MEMBERS);
+}
+
+/**
+ * `parseRoutingRequest` of the members of `value` that `skip` does not name, which are another reader's: the
+ * preference's, in the `x-gray-routing` header (preferences.ts `takeRequestRouting`).
+ */
+export function readRoutingMembers(value: Json, skip: ReadonlySet<string>): ReturnType<typeof parseRoutingRequest> {
   try {
-    return { ok: true, value: request(value as Json) };
+    return { ok: true, value: request(value, skip) };
   } catch (error) {
     if (error instanceof Refusal) return { ok: false, message: error.message };
-    throw error;
-  }
-}
-
-/** `HeaderValue::to_str`: visible ASCII and the tab only. */
-function visibleAscii(text: string): boolean {
-  return /^[\t\x20-\x7e]*$/.test(text);
-}
-
-/**
- * The header's text read as the routing parameters (`header_request`): visible ASCII, at most 4,096 bytes (a visible
- * ASCII text is a byte a character), one JSON document with no key stated twice at any depth (as `x-gray-routing` is
- * read), then the object `parseRoutingRequest` reads.
- */
-function headerRequest(text: string): RoutingRequest {
-  if (!visibleAscii(text)) refuse(`The \`${ROUTING_PARAMS_HEADER}\` header must be visible ASCII text.`);
-  if (text.length > ROUTING_PARAMS_HEADER_MAX_BYTES) refuse(`The \`${ROUTING_PARAMS_HEADER}\` header is longer than ${ROUTING_PARAMS_HEADER_MAX_BYTES} bytes.`);
-  let value: Json;
-  try {
-    value = parseStrict(text);
-  } catch {
-    refuse(`The \`${ROUTING_PARAMS_HEADER}\` header must hold one JSON object, with no key stated twice.`);
-  }
-  return request(value);
-}
-
-/**
- * Takes the request's routing parameters: the body's `routing` member (deleted from an object `body`) or `header` (the
- * `x-gray-routing-params` value as `Headers.get` gives it: several values joined by `, `); both: `routing_ambiguous`.
- * Deleting the member from the parsed body does not take it out of the bytes the gateway forwards: the caller must
- * still remove `/routing` in its rewrite plan, as it removes `/provider` (gateway lane/plan.ts `rewriteDecisions`). The
- * body's member is a value the body's parse already read, where a key stated twice keeps its last value as every body
- * field does; the header refuses one.
- */
-export function takeRouting(body: unknown, header: string | null): RoutingTaken {
-  let inBody: Json | undefined;
-  if (isObject(body as Json) && Object.hasOwn(body as object, ROUTING_MEMBER)) {
-    const object = body as Record<string, Json>;
-    inBody = object[ROUTING_MEMBER];
-    delete object[ROUTING_MEMBER];
-  }
-  if (inBody !== undefined && header !== null) {
-    return {
-      ok: false,
-      code: "routing_ambiguous",
-      message: `The routing parameters were sent both as the \`${ROUTING_MEMBER}\` body field and in the \`${ROUTING_PARAMS_HEADER}\` header. Send them once.`,
-    };
-  }
-  if (inBody === undefined && header === null) return { ok: true, request: null, source: null };
-  try {
-    return inBody !== undefined ? { ok: true, request: request(inBody), source: "body" } : { ok: true, request: headerRequest(header!), source: "header" };
-  } catch (error) {
-    if (error instanceof Refusal) return { ok: false, code: error.message === MODE_TWICE ? "routing_ambiguous" : "routing_invalid", message: error.message };
     throw error;
   }
 }

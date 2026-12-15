@@ -833,6 +833,7 @@ func (h *heldDecode) decoded(p []byte) bool {
 func (o *attemptObserver) observe(status int, header http.Header, body []byte, complete bool) {
 	o.observed = true
 	observation := newObservation(o.account, o.credHash, o.req.model, o.route.name, status, header, body, complete, o.stack.now())
+	observation.countTokens = o.req.countTokens
 	o.full = o.stack.health.observe(observation)
 	o.req.answered(o.attempt, status, observation.answer.vendorCode, observation.answer.class)
 }

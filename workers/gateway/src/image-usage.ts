@@ -17,7 +17,7 @@ import {
   type UsageCounters,
   usageCost,
 } from "@gray/protocol";
-import { FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, type FreeReason } from "./sinks.ts";
+import { FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, type FreeReason } from "./free-reasons.ts";
 
 /**
  * A Gemini answer's generated image and a usage that does not count it apart (release 4: inference.rs

@@ -1,7 +1,7 @@
 import type { LiveBalance } from "./protocol.ts";
 
 /** What the funds rule reads from a root's live balance (AccountRoot `liveBalance`). */
-export type FundsRead = Pick<LiveBalance, "balance" | "debt" | "chargebackDebt"> & { readonly live: Pick<LiveBalance["live"], "settled" | "inFlight"> };
+export type FundsRead = Pick<LiveBalance, "balance" | "debt" | "chargebackDebt" | "commitmentOpenUnused"> & { readonly live: Pick<LiveBalance["live"], "settled" | "inFlight"> };
 
 /** A root's funds as the customer sees them; every reader of a root's balance takes them from `rootFunds`. */
 export interface RootFunds {
@@ -13,7 +13,12 @@ export interface RootFunds {
   readonly queued: number;
   /** balance - queued - debt; negative is what the workspace owes. Spend in flight still counts as the customer's. */
   readonly net: number;
-  /** What the customer can still spend: net less the holds in flight, and 0 when that is negative. */
+  /**
+   * What the open private-pool commitments have left to draw (`commitmentOpenUnused`): the buyer's money, inside `net`,
+   * set aside for the pools' terms, so not `available` to other spend.
+   */
+  readonly committed: number;
+  /** What the customer can still spend: net less the holds in flight and the open commitments, and 0 when that is negative. */
   readonly available: number;
   /** Admission is closed while any debt is unpaid. */
   readonly frozen: boolean;
@@ -34,8 +39,14 @@ export function rootFunds(root: FundsRead): RootFunds {
   const overdraftDebt = debt - chargebackDebt;
   const queued = Math.max(0, root.live.settled - overdraftDebt);
   const net = root.balance - queued - debt;
-  const available = Math.max(0, net - root.live.inFlight);
-  return { overdraftDebt, chargebackDebt, queued, net, available, frozen: debt > 0 };
+  // An open commitment's unused part is reserved for its pool (commitment-funds.ts): its pool's requests draw it
+  // (`commit/<id>`, never counted in `live.inFlight`, which is the spend pool's), other spend may not. `net` keeps it:
+  // it is still the customer's money, owed back at the term's end less any shortfall. A draw the shard settled but has
+  // not yet reported to the root is in `live.settled` and still in the unused part for that moment: `available` reads
+  // low by it until the report, never high.
+  const committed = Math.max(0, root.commitmentOpenUnused ?? 0);
+  const available = Math.max(0, net - root.live.inFlight - committed);
+  return { overdraftDebt, chargebackDebt, queued, net, committed, available, frozen: debt > 0 };
 }
 
 /**

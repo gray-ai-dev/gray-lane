@@ -44,6 +44,7 @@ func getDataBufferChunk(size int64) []byte {
 }
 
 func putDataBufferChunk(p []byte) {
+	clear(p) // Gray: a chunk held response plaintext (completions, sign-in cookies, tokens); the pool keeps none
 	switch len(p) {
 	case 1 << 10:
 		dataChunkPools[0].Put((*[1 << 10]byte)(p))

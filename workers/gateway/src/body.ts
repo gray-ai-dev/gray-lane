@@ -78,6 +78,12 @@ export interface BodyLimits {
     readonly acquire: () => boolean;
     readonly release?: () => void;
     readonly error: () => ApiError;
+    /**
+     * The progress a read that holds a slot must make (lane/body-limits.ts LARGE_BODY_PROGRESS): from `graceMs` after it
+     * took the slot, every `everyMs` it must have brought in at least `minBytesPerSecond` for the time since `graceMs`,
+     * or it ends with 408 `request_body_timeout` and the slot goes back. Absent: the slot is held while the read runs.
+     */
+    readonly progress?: { readonly graceMs: number; readonly everyMs: number; readonly minBytesPerSecond: number };
   };
 }
 
@@ -344,7 +350,42 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   }
   // Enforce large-body concurrency gate before allocating any buffer when Content-Length declares a >threshold held body.
   let largeAcquired = false;
+  const timers = limits.timers;
+  // While the read holds a slot, it runs against the slot's progress floor too (`largeBody.progress`): a checkpoint
+  // timer that resolves `slotExpired` when the bytes brought in since the slot was taken fall behind the floor.
+  const progress = limits.largeBody?.progress;
+  let slotTimer: unknown = null;
+  let slotExpired: Promise<"timeout"> | null = null;
+  let slotBytes = 0;
+  const stopSlotClock = (): void => {
+    if (slotTimer !== null) {
+      if (timers === undefined) clearTimeout(slotTimer as ReturnType<typeof setTimeout>);
+      else timers.clearTimeout(slotTimer);
+    }
+    slotTimer = null;
+    slotExpired = null;
+  };
+  const takeSlot = (): void => {
+    largeAcquired = true;
+    if (progress === undefined) return;
+    slotBytes = 0;
+    let checkpoints = 0;
+    slotExpired = new Promise<"timeout">((resolve) => {
+      const check = (): void => {
+        checkpoints++;
+        if (slotBytes < (progress.minBytesPerSecond * progress.everyMs * checkpoints) / 1000) {
+          slotTimer = null;
+          resolve("timeout");
+          return;
+        }
+        slotTimer = timers === undefined ? setTimeout(check, progress.everyMs) : timers.setTimeout(check, progress.everyMs);
+      };
+      const first = progress.graceMs + progress.everyMs;
+      slotTimer = timers === undefined ? setTimeout(check, first) : timers.setTimeout(check, first);
+    });
+  };
   const releaseLarge = (): void => {
+    stopSlotClock();
     if (!largeAcquired) return;
     largeAcquired = false;
     limits.largeBody?.release?.();
@@ -354,7 +395,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
       await request.body.cancel().catch(() => {});
       return { ok: false, error: limits.largeBody.error() };
     }
-    largeAcquired = true;
+    takeSlot();
   }
   const wireLimit = activeSpool === undefined ? Math.min(limits.limit, limits.rawMax + 1024) : limits.limit;
   const wireLimitReported = activeSpool === undefined && limits.rawMax < limits.limit ? limits.rawMax : limits.limit;
@@ -402,7 +443,6 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   const report = () => held?.((buffer?.length ?? 0) + chunked + (spooled?.bufferBytes ?? 0));
   report();
   let timer: unknown = null;
-  const timers = limits.timers;
   const timeout = new Promise<"timeout">((resolve) => {
     const fire = () => resolve("timeout");
     timer = timers === undefined ? setTimeout(fire, limits.waitMs) : timers.setTimeout(fire, limits.waitMs);
@@ -449,9 +489,9 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
             const fire = () => resolve("timeout");
             idleTimer = timers === undefined ? setTimeout(fire, limits.idleMs!) : timers.setTimeout(fire, limits.idleMs!);
           });
-          next = await Promise.race([reader.read(), timeout, idle]);
+          next = await Promise.race(slotExpired === null ? [reader.read(), timeout, idle] : [reader.read(), timeout, idle, slotExpired]);
         } else {
-          next = await Promise.race([reader.read(), timeout]);
+          next = await Promise.race(slotExpired === null ? [reader.read(), timeout] : [reader.read(), timeout, slotExpired]);
         }
       } catch (err) {
         if (wireTooLarge || err instanceof WireLimitExceeded) next = "wire_limit";
@@ -471,6 +511,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
       if (next.done) break;
       const chunk = next.value;
       length += chunk.length;
+      if (largeAcquired) slotBytes += chunk.length;
       if (length > limits.limit) return await fail(bodyTooLarge(limits.protocol, limits.limit, limits.limitSource, length));
       watch?.(chunk);
       if (spooled !== null) {
@@ -480,7 +521,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
       }
       if (limits.largeBody !== undefined && !largeAcquired && length > limits.largeBody.thresholdBytes && length <= limits.rawMax) {
         if (!limits.largeBody.acquire()) return await fail(limits.largeBody.error());
-        largeAcquired = true;
+        takeSlot();
       }
       if (buffer !== null) {
         // More than the client stated: the body is not what its header says.
@@ -531,6 +572,8 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
       if (timers === undefined) clearTimeout(timer as ReturnType<typeof setTimeout>);
       else timers.clearTimeout(timer);
     }
+    // The body is in (or the read failed): the slot, if still held, is held for what comes after, not for an upload.
+    stopSlotClock();
   }
   let bytes: Uint8Array;
   if (buffer !== null) {

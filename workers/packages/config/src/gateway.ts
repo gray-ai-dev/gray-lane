@@ -3172,6 +3172,41 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     doc: "The workspaces the key spend limit soft cap is on for: `*` for every workspace, a comma-separated list, or `none`.",
   },
   {
+    name: "ACCOUNT_DISCOUNT_BALANCE_PERCENT",
+    key: "accountDiscountBalancePercent",
+    // The account root runs in gray-credit, which reads the gateway's settings (credit/src/api/account-root.ts); gray-credit's
+    // own row of the same name has no default, so every environment that runs account roots states it.
+    workers: ["gateway"],
+    type: "int",
+    // 0: no discount room at all, the closed side, for a Worker that runs no account root.
+    default: "0",
+    min: 0,
+    max: 10_000,
+    source:
+      "Brief 25 item 6 (2026-12-14): the debt allowance (`exposure`) counts every paid top-up and never shrinks as the money is spent, so " +
+      "a workspace with $1 left of $1,000 paid could hold $999 of discount and run that far past its balance in one burst. The root now " +
+      "grants discount only within min(exposure, left of the balance x this / 100, ACCOUNT_DISCOUNT_CAP_MICROUSD) " +
+      "(@gray/account discount-room.ts). 200 (the brief's factor 2) wherever account roots run.",
+    doc:
+      "Debt mode's discount room as a percent of what is left of the workspace's balance: the discount all its shards hold together never " +
+      "passes this share of the balance left (and never the paid top-ups or ACCOUNT_DISCOUNT_CAP_MICROUSD). 0: no discount.",
+  },
+  {
+    name: "ACCOUNT_DISCOUNT_CAP_MICROUSD",
+    key: "accountDiscountCapMicroUsd",
+    workers: ["gateway"],
+    type: "int",
+    // 0: no discount room at all, as ACCOUNT_DISCOUNT_BALANCE_PERCENT's default.
+    default: "0",
+    min: 0,
+    max: 1_000_000_000,
+    source:
+      "Brief 25 item 6 (2026-12-14): the hard cap on debt mode's discount for any one workspace, whatever its balance and paid top-ups. " +
+      "100000000 ($100, @gray/holds MAX_ENTRY_MICROUSD, the most one text request is ever held for) wherever account roots run, so one " +
+      "workspace never runs more than that past its balance.",
+    doc: "The most debt mode's discount one workspace may have out at its shards, in micro-USD. 0: no discount.",
+  },
+  {
     name: "DEBT_MODE",
     key: "debtMode",
     workers: ["gateway", "console"],
@@ -3905,6 +3940,10 @@ export interface GatewayConfig {
   readonly keySoftCapTailMicrousd: number;
   /** KEY_SOFT_CAP_WORKSPACES: the workspaces the soft cap is on for (`*`, a list, or empty). */
   readonly keySoftCapWorkspaces: string;
+  /** ACCOUNT_DISCOUNT_BALANCE_PERCENT: debt mode's discount room as a percent of what is left of the balance; 0 is none. */
+  readonly accountDiscountBalancePercent: number;
+  /** ACCOUNT_DISCOUNT_CAP_MICROUSD: the most debt mode's discount one workspace may have out; 0 is none. */
+  readonly accountDiscountCapMicroUsd: number;
   /** DEBT_MODE: debt mode's switch. */
   readonly debtMode: DebtMode;
   /** DEBT_MODE_WORKSPACES: the workspaces debt mode is on for (`listsWorkspace`). */

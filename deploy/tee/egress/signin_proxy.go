@@ -293,8 +293,11 @@ func (s *server) tunnelCall(rec *responseRecorder, r *http.Request, entry *reque
 		refuse(errLoginHostRefused)
 		return
 	}
+	// The query is held to what an HTTP/1.1 request-target can carry, as on the relay path (stack_control.go
+	// validQueryText): Go's HTTP/2 server takes a :path with spaces in it, and a call sent on over HTTP/1.1
+	// (mirror_h1.go) would write them into its request line.
 	rawPath := rawPathOf(r)
-	if !validRawPath(rawPath) {
+	if !validRawPath(rawPath) || !validQueryText(r.URL.RawQuery) {
 		refuse(errLoginPathRefused)
 		return
 	}

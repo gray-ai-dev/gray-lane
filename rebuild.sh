@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rebuilds the gray-lane image of 2026.12.14-1c66d38f9b2c from this tree with the release build script, deploy/tee/build.sh, unchanged,
+# Rebuilds the gray-lane image of 2026.12.15-a4b87df8d57e from this tree with the release build script, deploy/tee/build.sh, unchanged,
 # and prints the OCI manifest digest: the digest the release list names (`stack.gray_image`) and the measured compose
 # runs. A different digest means the tree is not what the image was built from, or your build environment differs
 # (README.md, "Rebuild").
@@ -18,12 +18,16 @@
 # included, to your git.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-commit=1c66d38f9b2cff880f1f37763b651e588a5771f3
-epoch=1797276426
+commit=a4b87df8d57ec556bc76ae3ccc5848abfe64a692
+epoch=1797321511
 for tool in node npm docker curl tar git; do
   command -v "$tool" >/dev/null 2>&1 || { echo "rebuild.sh: $tool is required" >&2; exit 2; }
 done
 real_git=$(command -v git)
+# One shell word for /bin/sh, whatever the path holds (a space, $, a quote): POSIX single quotes, each ' as '\''.
+sh_quote() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }
+q_here=$(sh_quote "$here")
+q_git=$(sh_quote "$real_git")
 shim=$(mktemp -d "${TMPDIR:-/tmp}/gray-rebuild-git.XXXXXX")
 trap 'rm -rf "$shim"' EXIT
 cat > "$shim/git" <<EOF
@@ -31,8 +35,8 @@ cat > "$shim/git" <<EOF
 case "\$*" in
   *" rev-parse HEAD") echo $commit ;;
   *" log -1 --format=%ct") echo $epoch ;;
-  *" status --porcelain") if [ -d "$here/.git" ]; then exec "$real_git" -C "$here" status --porcelain; fi ;;
-  *) exec "$real_git" "\$@" ;;
+  *" status --porcelain") if [ -d $q_here/.git ]; then exec $q_git -C $q_here status --porcelain; fi ;;
+  *) exec $q_git "\$@" ;;
 esac
 EOF
 chmod 0755 "$shim/git"
@@ -40,7 +44,7 @@ chmod 0755 "$shim/git"
 echo "rebuild.sh: npm ci in workers/ (workers/package-lock.json)"
 (cd "$here/workers" && npm ci --no-audit --no-fund >/dev/null)
 echo "rebuild.sh: deploy/tee/build.sh (two clean builds; it fails unless both have one digest)"
-PATH="$shim:$PATH" SOURCE_DATE_EPOCH=$epoch TEE_TAG=${GRAY_REBUILD_TAG:-gray-lane:rebuild} "$here/deploy/tee/build.sh" | tee "$shim/build.log"
+PATH="$shim:$PATH" SOURCE_DATE_EPOCH=$epoch TEE_TAG="${GRAY_REBUILD_TAG:-gray-lane:rebuild}" "$here/deploy/tee/build.sh" | tee "$shim/build.log"
 digest=$(grep -oE 'manifest +sha256:[0-9a-f]{64}' "$shim/build.log" | grep -oE 'sha256:[0-9a-f]{64}')
 echo "rebuild.sh: commit $commit"
 echo "rebuild.sh: oci $here/deploy/tee/build/second.tar"

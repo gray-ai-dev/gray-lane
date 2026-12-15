@@ -6,7 +6,7 @@ import { ApiError } from "@gray/errors";
 import { UNDECODED } from "@gray/holds";
 import { type Json, isObject } from "@gray/json";
 import { type ApiRequest, type MediaRoute, decodeApi, matchVideoUnitPrice, serviceableApi, takesForm } from "@gray/media";
-import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, modeSourceOf, resolveRoutingParams, takeRouting as takeRoutingParams } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, modeSourceOf, resolveRoutingParams, takeRequestRouting } from "@gray/routing";
 import { modelScopeRefusal } from "../auth.ts";
 import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
@@ -127,19 +127,20 @@ export async function serveRequest(run: ApiRunCore): Promise<Response> {
 }
 
 /**
- * Reads the request's routing parameters (`takeRouting`, inference.ts): the body's `routing` member, taken out of
- * `body` (a JSON body, else null), or the `x-gray-routing-params` header, resolved over the snapshot's policy; a
- * refusal is 400 naming the member (`routingRefused`). The preference `stated` is the request's, marked with
- * whether they are explicit before it is layered (`withRoutingExplicit`). Null once read.
+ * Reads the request's routing (@gray/routing `takeRequestRouting`, as inference.ts reads it): a JSON `body`'s `provider`
+ * and `routing`, taken out of it (null: a multipart form, which has no place for them), and the `x-gray-routing` header;
+ * its routing parameters resolved over the snapshot's policy; a refusal is 400 (`routingRefused`). The request's own
+ * preference is marked with whether its parameters are explicit before it is layered (`withRoutingExplicit`). Null
+ * once read.
  */
-export function takeRouting(run: ApiRunCore, snapshot: GatewaySnapshot, body: Json | null, stated: Preference): Response | null {
-  const routed = takeRoutingParams(body, run.request.headers.get(ROUTING_PARAMS_HEADER));
+export function takeRouting(run: ApiRunCore, snapshot: GatewaySnapshot, body: Json | null): Response | null {
+  const routed = takeRequestRouting(body, run.request.headers);
   if (!routed.ok) return refuse(run, routingRefused(routed.code, routed.message), "preference");
   // The request's own parameters alone: an API key's stored default names no mode (r21), whatever r20 stored in it.
   run.routingParams = resolveRoutingParams(routed.request, snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY);
   run.routingStated = statedOf(routed.request);
   run.routingModeSource = modeSourceOf(routed.request);
-  run.preference = stated.withRoutingExplicit(run.routingParams.explicit);
+  run.preference = routed.preference.withRoutingExplicit(run.routingParams.explicit);
   return null;
 }
 
@@ -215,22 +216,13 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
   run.bodyReadMs = clock() - run.started;
 
   run.admission = "preference";
-  let preference: Preference;
-  if (body.kind === "json") {
-    const taken = Preference.take(body.value, run.request.headers);
-    if (!taken.ok) return refuse(run, unreadablePreference(taken.code), "preference");
-    preference = taken.preference;
-  } else {
-    const read = Preference.fromHeader(run.request.headers);
-    if (typeof read === "string") return refuse(run, unreadablePreference(read), "preference");
-    preference = read;
-  }
-  // The routing parameters (r17) are the `x-gray-routing-params` header's alone here: the entry declares no op that takes
-  // a body's `routing` member out (`entryOps`), so a JSON body stating one, or a form with a part of that name, is 400
+  // The routing parameters (r17) are the `x-gray-routing` header's alone here: the entry declares no op that takes a
+  // body's `routing` member out (`entryOps`), so a JSON body stating one, or a form with a part of that name, is 400
   // naming the header, as on the entry's generation APIs (inference.ts; docs/utility-routing.md "Request parameters").
+  // The preference is a JSON body's `provider` or the header's; a multipart form's only place for it is the header.
   const routingInBody = body.kind === "json" ? isObject(body.value) && Object.hasOwn(body.value, "routing") : body.parts.some((part) => part.name === "routing");
   if (routingInBody) return refuse(run, laneRoutingParamsInBody(), "preference");
-  const routed = takeRouting(run, snapshot, null, preference);
+  const routed = takeRouting(run, snapshot, body.kind === "json" ? body.value : null);
   if (routed !== null) return routed;
 
   run.admission = "parse";

@@ -11,8 +11,9 @@
  * (`order`, `only`, `ignore`, `allow_fallbacks`, `sort`), so a client that speaks either of those needs no
  * new vocabulary.
  *
- * Here: how a request states one (`Preference.take`, `fromHeader`) and a key or workspace stores one
- * (`parseDefault`; a key's by `parseKeyDefault`, without the mode r20 let it state), read exactly as routing.rs reads
+ * Here: how a request states one (`Preference.read`: its body's `provider`, or the preference members of the
+ * `x-gray-routing` header; `takeRequestRouting` takes both, with the request's routing parameters) and a key or
+ * workspace stores one (`parseDefault`; a key's by `parseKeyDefault`, without the mode r20 let it state), read exactly as routing.rs reads
  * `Preference` (see `statedOf`); how the
  * levels layer (`layered`) and what the layered preference decides (`admits`, `position`, `selected`,
  * `affinityAllowed`, `optsIn`, `allowsOtherOperators`, `withinMaxPrice`); and the cache key a session of
@@ -27,6 +28,8 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { type Json, type JsonObject, get, isArray, isObject, parseStrict, toJsonString } from "@gray/json";
 import { type CanonicalRequest, anthropicCache, promptBlocks } from "@gray/protocol";
+import { MODE_TWICE, readRoutingMembers } from "./params.ts";
+import type { RoutingRequest } from "./utility-types.ts";
 
 /**
  * What the customer asked the eligible candidates to be ordered by (`RequestedSort`). Since r17
@@ -59,8 +62,30 @@ export interface MaxPrice {
   readonly output: bigint | null;
 }
 
-/** The request header that carries a preference beside the body (`x-gray-routing`). */
+/**
+ * The request header that carries a request's routing beside the body (`x-gray-routing`): one JSON object whose members
+ * are its preference's (PREFERENCE_FIELDS) and its routing parameters (params.ts; both read by `takeRequestRouting`).
+ */
 export const ROUTING_HEADER = "x-gray-routing";
+/** The most bytes `ROUTING_HEADER` may hold (8 KiB); a visible ASCII text is a byte a character. */
+export const ROUTING_HEADER_MAX_BYTES = 8192;
+
+/**
+ * The earlier header of the routing parameters alone, read as a deprecated alias of ROUTING_HEADER's routing members
+ * (`takeRequestRouting`) so Gray Client installs that predate the one header keep their mode, `require` and
+ * `max_price_multiple` while they update. It is read under its own rules as before the one header: visible ASCII, at
+ * most ROUTING_PARAMS_HEADER_MAX_BYTES, one strict JSON object, every member a routing parameter (a preference member
+ * in it is refused). Its presence states routing parameters, as a body's `routing` does.
+ *
+ * Remove it, its CORS entry (gateway cors.ts) and its tests once Gray Client installs have moved to ROUTING_HEADER,
+ * counted from request records: no request on either entry has stated its routing parameters in this header for 14 days
+ * in a row. No record names the header yet (the lane writes no `request_headers` details, and the routing record says
+ * where a mode came from, not which header carried it), so the count starts with a routing record member for it. Not
+ * before 2027-02-01: the Gray Client build that sends ROUTING_HEADER ships only after this reader is live on every
+ * entry, and installs update by hand, so they need several weeks, the year-end holidays among them.
+ */
+const ROUTING_PARAMS_HEADER = "x-gray-routing-params";
+const ROUTING_PARAMS_HEADER_MAX_BYTES = 4096;
 
 /** What a preference is read from: a request's headers, by name (`Headers.get`). */
 export interface HeaderSource {
@@ -167,8 +192,8 @@ interface Resolution {
 }
 const UNRESOLVED: Resolution = { known: [], opted: [], resolved: false };
 
-/** The fields of `Preference` serde reads. */
-const FIELDS = ["order", "only", "ignore", "allow_fallbacks", "sort", "max_price", "affinity", "relay_changes", "verifiable"] as const;
+/** The fields of `Preference` serde reads: the preference's members of `ROUTING_HEADER`, none a routing parameter's name. */
+export const PREFERENCE_FIELDS = ["order", "only", "ignore", "allow_fallbacks", "sort", "max_price", "affinity", "relay_changes", "verifiable"] as const;
 
 /** A preference as one level stated it, before `validated`. */
 interface Stated {
@@ -288,7 +313,7 @@ function statedOf(value: Json): Stated {
   let affinity: AffinityMode = "auto";
   let relayChanges: RelayChangesMode = "allow";
   let verifiable = false;
-  const read = (field: (typeof FIELDS)[number], member: Json) => {
+  const read = (field: (typeof PREFERENCE_FIELDS)[number], member: Json) => {
     switch (field) {
       case "order":
         order = strings(member);
@@ -323,7 +348,7 @@ function statedOf(value: Json): Stated {
   };
   if (!isObject(value)) refuse();
   for (const key of Object.keys(value)) {
-    const field = FIELDS.find((f) => f === key) ?? refuse();
+    const field = PREFERENCE_FIELDS.find((f) => f === key) ?? refuse();
     read(field, get(value, key)!);
   }
   return { order, only, ignore, allowFallbacks, sort, maxPrice, affinity, relayChanges, verifiable };
@@ -343,19 +368,11 @@ function validated(stated: Stated): Stated {
   return stated;
 }
 
-/** `HeaderValue::to_str`: visible ASCII and the tab only. */
-function visibleAscii(text: string): boolean {
-  return /^[\t\x20-\x7e]*$/.test(text);
-}
-
 /** The tighter of two optional ceilings; a level that states none does not loosen one that does (`narrowest`). */
 function narrowest(a: bigint | null, b: bigint | null): bigint | null {
   if (a !== null && b !== null) return a < b ? a : b;
   return a ?? b;
 }
-
-/** What `Preference.take` read: the preference, or why the request is refused (400). */
-export type Taken = { readonly ok: true; readonly preference: Preference } | { readonly ok: false; readonly code: "routing_invalid" | "routing_ambiguous" };
 
 /**
  * One request's routing preference (routing.rs `Preference`), as one level stated it or as `layered`
@@ -448,8 +465,11 @@ export class Preference {
   /** No preference (`Preference::default`). */
   static readonly DEFAULT = new Preference({ order: [], only: [], ignore: [], allowFallbacks: true, sort: null, maxPrice: null, affinity: "auto", relayChanges: "allow", verifiable: false }, [], null);
 
-  /** The preference serde reads from `value`, validated; null where the server refuses it. */
-  private static read(value: Json): Preference | null {
+  /**
+   * The preference serde reads from `value`, validated; null where the server refuses it (`routing_invalid`). A request
+   * states it as its body's `provider` or as the preference members of `ROUTING_HEADER` (`takeRequestRouting`).
+   */
+  static read(value: Json): Preference | null {
     try {
       return new Preference(validated(statedOf(value)), [], null);
     } catch (error) {
@@ -499,40 +519,6 @@ export class Preference {
       value = rest;
     }
     return Preference.read(value) ?? "routing_default_invalid";
-  }
-
-  /** The header form alone, for a request whose body has no place for a routing object, a multipart form (`Preference::from_header`). */
-  static fromHeader(headers: HeaderSource): Preference | "routing_invalid" {
-    const header = headers.get(ROUTING_HEADER);
-    if (header === null) return Preference.DEFAULT;
-    if (!visibleAscii(header)) return "routing_invalid";
-    return Preference.readText(header) ?? "routing_invalid";
-  }
-
-  /**
-   * Reads the preference and removes it from `body` (`Preference::take`), so the upstream never receives a
-   * field it did not define: first-party APIs reject unknown body fields, which would turn every preference
-   * into a 400 from the provider. The `provider` member of a body that is an object, or the header; both at
-   * once is ambiguous. The header is read as `fromHeader` reads it, as the preference itself, so a key stated
-   * twice is refused by both readers (product lead, 2026-10-23, release 4 decision 9). The body's member is a
-   * value the body's parse already read, where a key stated twice keeps its last value as every body field
-   * does.
-   */
-  static take(body: Json, headers: HeaderSource): Taken {
-    let inBody: Json | undefined;
-    if (isObject(body) && Object.hasOwn(body, "provider")) {
-      inBody = get(body, "provider")!;
-      delete (body as JsonObject).provider;
-    }
-    const inHeader = headers.get(ROUTING_HEADER);
-    if (inBody !== undefined && inHeader !== null) return { ok: false, code: "routing_ambiguous" };
-    if (inBody === undefined && inHeader === null) return { ok: true, preference: Preference.DEFAULT };
-    if (inBody === undefined) {
-      const read = Preference.fromHeader(headers);
-      return typeof read === "string" ? { ok: false, code: read } : { ok: true, preference: read };
-    }
-    const preference = Preference.read(inBody);
-    return preference === null ? { ok: false, code: "routing_invalid" } : { ok: true, preference };
   }
 
   /** Whether a list states a tag pattern (`states_pattern`), which `resolved` turns into references before the levels are layered. */
@@ -783,6 +769,143 @@ export class Preference {
   /** Whether a route of an operator not yet tried may serve this request after an attempt failed: `allow_fallbacks` (`allows_other_operators`). */
   allowsOtherOperators(): boolean {
     return this.allowFallbacks;
+  }
+}
+
+// ---------------------------------------------------------------- a request's routing, from its body and its header
+
+/** The body members that carry a request's preference and its routing parameters (params.ts `ROUTING_MEMBER`). */
+const PROVIDER_MEMBER = "provider";
+const ROUTING_MEMBER = "routing";
+/** The members of `ROUTING_HEADER` that are the preference's; every other one is a routing parameter or refused. */
+const PREFERENCE_MEMBERS: ReadonlySet<string> = new Set(PREFERENCE_FIELDS);
+const NO_MEMBERS: ReadonlySet<string> = new Set();
+
+/**
+ * What `takeRequestRouting` found: the request's own preference (`Preference.DEFAULT`: none), its routing parameters
+ * (null: none) and where they were stated; or the 400 to answer, with the message naming the member, or null where the
+ * catalog's sentence answers it (a preference's refusal names none).
+ */
+export type RequestRoutingTaken =
+  | { readonly ok: true; readonly preference: Preference; readonly request: RoutingRequest | null; readonly source: "body" | "header" | null }
+  | { readonly ok: false; readonly code: "routing_invalid" | "routing_ambiguous"; readonly message: string | null };
+
+/** A refusal of a request's routing, thrown inside `takeRequestRouting` and caught at its edge: what it says (null: the catalog's sentence). */
+class RoutingRefused extends Error {
+  readonly said: string | null;
+  constructor(said: string | null) {
+    super(said ?? "routing_invalid");
+    this.said = said;
+  }
+}
+
+function refuseRouting(said: string | null): never {
+  throw new RoutingRefused(said);
+}
+
+/** The routing parameters among the members of `value` that `skip` does not name (params.ts `readRoutingMembers`). */
+function routingRequest(value: Json, skip: ReadonlySet<string>): RoutingRequest {
+  const read = readRoutingMembers(value, skip);
+  if (!read.ok) refuseRouting(read.message);
+  return read.value;
+}
+
+/** `HeaderValue::to_str`: visible ASCII and the tab only. */
+function visibleAscii(text: string): boolean {
+  return /^[\t\x20-\x7e]*$/.test(text);
+}
+
+/** What `headerRouting` read of each kind of member: null where the header states none of that kind. */
+interface HeaderRouting {
+  readonly preference: Preference | null;
+  readonly request: RoutingRequest | null;
+}
+const NO_HEADER: HeaderRouting = { preference: null, request: null };
+
+/**
+ * The `x-gray-routing` header's text read (`header_routing`): visible ASCII, at most ROUTING_HEADER_MAX_BYTES bytes, one
+ * JSON object with no key stated twice at any depth. Its members are of two kinds that share no name, each read as the
+ * body's member of that kind is: the preference's (PREFERENCE_FIELDS, as a body's `provider`: a refusal names no member)
+ * and the routing parameters (appendix A, as a body's `routing`, naming the member it refuses). A member of neither is
+ * refused as no routing parameter, before the preference's are read.
+ */
+function headerRouting(text: string): HeaderRouting {
+  if (!visibleAscii(text)) refuseRouting(`The \`${ROUTING_HEADER}\` header must be visible ASCII text.`);
+  if (text.length > ROUTING_HEADER_MAX_BYTES) refuseRouting(`The \`${ROUTING_HEADER}\` header is longer than ${ROUTING_HEADER_MAX_BYTES} bytes.`);
+  let value: Json = null;
+  try {
+    value = parseStrict(text);
+  } catch {
+    // Refused below with what no object is.
+  }
+  if (!isObject(value)) refuseRouting(`The \`${ROUTING_HEADER}\` header must hold one JSON object, with no key stated twice.`);
+  const params = routingRequest(value, PREFERENCE_MEMBERS);
+  const own: JsonObject = {};
+  for (const field of PREFERENCE_FIELDS) if (Object.hasOwn(value, field)) own[field] = value[field]!;
+  const keys = Object.keys(value);
+  return {
+    preference: Object.keys(own).length === 0 ? null : (Preference.read(own) ?? refuseRouting(null)),
+    request: keys.some((key) => !PREFERENCE_MEMBERS.has(key)) ? params : null,
+  };
+}
+
+/** The deprecated `x-gray-routing-params` header's text read as the routing parameters (ROUTING_PARAMS_HEADER). */
+function paramsHeaderRequest(text: string): RoutingRequest {
+  if (!visibleAscii(text)) refuseRouting(`The \`${ROUTING_PARAMS_HEADER}\` header must be visible ASCII text.`);
+  if (text.length > ROUTING_PARAMS_HEADER_MAX_BYTES) refuseRouting(`The \`${ROUTING_PARAMS_HEADER}\` header is longer than ${ROUTING_PARAMS_HEADER_MAX_BYTES} bytes.`);
+  let value: Json;
+  try {
+    value = parseStrict(text);
+  } catch {
+    refuseRouting(`The \`${ROUTING_PARAMS_HEADER}\` header must hold one JSON object, with no key stated twice.`);
+  }
+  return routingRequest(value, NO_MEMBERS);
+}
+
+/** `member` of an object `body`, taken out of it (undefined: none). */
+function takeMember(body: Json | null, member: string): Json | undefined {
+  if (!isObject(body) || !Object.hasOwn(body, member)) return undefined;
+  const value = body[member]!;
+  delete body[member];
+  return value;
+}
+
+/**
+ * Takes a request's routing (`take_request_routing`), as every entry reads it: from a JSON `body` (null: a body with no
+ * place for it, a multipart form) its `provider` (the preference) and its `routing` (the routing parameters), both
+ * deleted from an object body so no upstream receives a member it did not define; and from `headers` the
+ * `x-gray-routing` header (as `Headers.get` gives it: several values joined by `, `), which states either kind or both.
+ * A header that does not read is refused first, whatever the body holds. A kind stated in the header and the body at
+ * once is `routing_ambiguous`; a kind in one place and the other kind in the other is read from each. A header of
+ * preference members alone, or `{}`, states no routing parameters (`request` null: the request is not explicit,
+ * params.ts `resolveRoutingParams`). Deleting a member from the parsed body does not take it out of the bytes the
+ * gateway forwards: the caller must still remove `/provider` and `/routing` in its rewrite plan (gateway lane/plan.ts
+ * `rewriteDecisions`). A body's member is a value the body's parse already read, where a key stated twice keeps its
+ * last value as every body field does; the header refuses one.
+ *
+ * The deprecated `x-gray-routing-params` header (ROUTING_PARAMS_HEADER) is a third place for the routing parameters,
+ * read as before the one header: beside a body's `routing` or beside routing parameters in `x-gray-routing` it is
+ * `routing_ambiguous` whatever the two say, before its text is read; beside a preference alone it is read.
+ */
+export function takeRequestRouting(body: Json | null, headers: HeaderSource): RequestRoutingTaken {
+  const provider = takeMember(body, PROVIDER_MEMBER);
+  const routing = takeMember(body, ROUTING_MEMBER);
+  const text = headers.get(ROUTING_HEADER);
+  const paramsText = headers.get(ROUTING_PARAMS_HEADER);
+  const twice = (places: string, send = "Send them once.") => ({ ok: false, code: "routing_ambiguous", message: `The routing parameters were sent both ${places}. ${send}` }) as const;
+  try {
+    const header = text === null ? NO_HEADER : headerRouting(text);
+    if (header.preference !== null && provider !== undefined) return { ok: false, code: "routing_ambiguous", message: null };
+    if (header.request !== null && routing !== undefined) return twice(`as the \`${ROUTING_MEMBER}\` body field and in the \`${ROUTING_HEADER}\` header`);
+    if (paramsText !== null && routing !== undefined) return twice(`as the \`${ROUTING_MEMBER}\` body field and in the \`${ROUTING_PARAMS_HEADER}\` header`);
+    if (paramsText !== null && header.request !== null) return twice(`in the \`${ROUTING_HEADER}\` header and in the \`${ROUTING_PARAMS_HEADER}\` header, its deprecated earlier name`, `Send them once, in \`${ROUTING_HEADER}\`.`);
+    const preference = header.preference ?? (provider === undefined ? Preference.DEFAULT : (Preference.read(provider) ?? refuseRouting(null)));
+    if (header.request !== null) return { ok: true, preference, request: header.request, source: "header" };
+    if (paramsText !== null) return { ok: true, preference, request: paramsHeaderRequest(paramsText), source: "header" };
+    return routing === undefined ? { ok: true, preference, request: null, source: null } : { ok: true, preference, request: routingRequest(routing, NO_MEMBERS), source: "body" };
+  } catch (error) {
+    if (error instanceof RoutingRefused) return { ok: false, code: error.said === MODE_TWICE ? "routing_ambiguous" : "routing_invalid", message: error.said };
+    throw error;
   }
 }
 

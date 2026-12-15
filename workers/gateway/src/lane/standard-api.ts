@@ -9,7 +9,7 @@ import { type FormPart, formBoundary, isVideoReferenceMediaFormField, partText }
 import { OPENAI_LINKING_FIELDS, withDefaultAccept, type Protocol } from "@gray/protocol";
 import { ENTRY_MEDIA_PROTOCOLS } from "@gray/snapshot";
 import { type BodyLimits, parseInboundCodings, readBody } from "../body.ts";
-import { ENTRY_FORM_OWNER_SHARE, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
+import { ENTRY_FORM_OWNER_SHARE, bodyIdleMs, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
 import { readForm } from "../form.ts";
 import type { AnswerShare } from "../retained.ts";
 import { EGRESS_HEADER, addReceiptEvents, laneDuplicateKey } from "./hooks.ts";
@@ -60,8 +60,6 @@ export type EntryBody =
 
 /** Initial reservation quantum for chunked/compressed multipart forms before bytes arrive (GW-12). */
 export const ENTRY_FORM_INITIAL_RESERVE_BYTES = 64 * 1024;
-/** Inter-chunk upload idle timeout for multipart forms (15 s), preventing slow-drip pool pinning. */
-export const ENTRY_FORM_IDLE_MS = 15_000;
 export { ENTRY_FORM_OWNER_SHARE, entryFormOwnerMaxBytes };
 
 export interface EntryBodyLimits {
@@ -73,7 +71,7 @@ export interface EntryBodyLimits {
   readonly waitMs: number;
   /** LANE_FORM_HELD_MAX_BYTES: what the process holds of forms in flight together. */
   readonly pooledBytes: number;
-  /** Inter-chunk idle timeout for multipart form uploads; defaults to ENTRY_FORM_IDLE_MS (15 s). */
+  /** Inter-chunk idle timeout of a body read (JSON or form); `bodyIdleMs(waitMs)` (BODY_IDLE_MS, 15 s) when absent. */
   readonly idleMs?: number;
   /** Tenant owner key (workspaceId) for per-workspace concurrent form memory cap. */
   readonly owner?: string;
@@ -113,6 +111,7 @@ export const ENTRY_FORM_CHUNK_BYTES = 64 * 1024;
  * after. `held` hears the bytes the read holds as it goes. A refusal as an ApiError; nothing is held after one.
  */
 export async function readEntryBody(request: Request, protocol: Protocol, form: boolean, limits: EntryBodyLimits, share: AnswerShare, held: (bytes: number) => void): Promise<EntryBody | ApiError> {
+  const idleMs = Math.min(limits.idleMs ?? bodyIdleMs(limits.waitMs), limits.waitMs);
   if (!form) {
     const jsonBounds = laneJsonPoolBounds(false, limits.jsonPooledBytes);
     const jsonReserve = laneJsonBodyReservation(share, jsonBounds, limits.owner);
@@ -125,6 +124,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
         parseMax: limits.jsonBytes,
         rawMax: limits.jsonBytes,
         waitMs: limits.waitMs,
+        idleMs,
         limitSource: VM_BODY_LIMIT_SOURCE,
         reserve: jsonReserve.reserve,
         ...(limits.timers === undefined ? {} : { timers: limits.timers }),
@@ -223,7 +223,6 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
     reserved = target;
     return true;
   };
-  const idleMs = Math.min(limits.idleMs ?? ENTRY_FORM_IDLE_MS, limits.waitMs);
   // `whole`: uncompressed declared forms pre-allocated one buffer of `declared`; chunked/compressed forms grow incrementally.
   const read = await readBody(
     request,

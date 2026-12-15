@@ -135,6 +135,12 @@ export function keySpendLimit(
   const lifetime = resetMs !== undefined ? "" : "lifetime ";
   let error = new ApiError(429, "key_spend_limit").withMeta("limit_source", "key_spend_limit");
   if (room !== undefined && room.left <= 0n && room.held !== undefined && room.held > 0n) {
+    // Intentional (owner's decision, 2026-12-15): this refusal still says `x-should-retry: false` (key_spend_limit is in
+    // status-table.ts NOT_RETRYABLE) while it sends `retry-after`. The Anthropic and OpenAI SDKs retry any response
+    // marked retryable on their own, within seconds and a few times; a held limit comes back only when the key's
+    // running requests finish, which can take minutes, so those retries would mostly be refused again and delay the
+    // answer the caller needs to see. `retry-after` is the hint for a client that reads `held_by_running_usd` and
+    // chooses to wait. Do not mark this refusal retryable.
     const held = usd(room.held);
     error = error
       .withMeta("held_by_running_usd", Number(room.held) / 1_000_000)

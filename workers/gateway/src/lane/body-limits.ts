@@ -44,8 +44,27 @@ export const CONFIG_BODY_RAW_MAX_BYTES = 64 * MIB;
 /** Maximum `count_tokens` request body on CF Workers (`gw.gray.ai`, bounded by the 64 MiB isolate JSON pool). */
 export const CF_COUNT_TOKENS_MAX_BYTES = 32 * MIB;
 
-/** Isolate-wide held JSON body byte cap for `count_tokens` on 128 MiB CF Workers (64 MiB). */
-export const CF_COUNT_TOKENS_JSON_HELD_MAX_BYTES = 64 * MIB;
+/**
+ * Isolate-wide held JSON request-body cap on a 128 MiB CF Worker isolate (64 MiB), one pool for every body the Worker
+ * reads (model requests and `count_tokens`). m0/memory.md measured an isolate reset after 33-36 parsed 4 MB bodies; 64 MiB
+ * of held bodies is at most 16 of them, and a body of unknown length up to the default BODY_RAW_MAX_BYTES (24 MiB) still
+ * fits its join (twice its length, body.ts) when it is alone.
+ */
+export const CF_JSON_HELD_MAX_BYTES = 64 * MIB;
+
+/**
+ * How long a client's body may go without a byte before its read ends with 408 `request_body_timeout` (15 s), on every
+ * path that reads one. REQUEST_BODY_MS (up to 10 min) bounds the whole upload and this bounds each stall in it: it cuts a
+ * connection that stopped, not a slow one, since every byte starts it again. An agent client sends a body it already
+ * holds; a 15 s pause in one is a stalled connection. A slow drip that keeps a large-body slot is bounded by
+ * LARGE_BODY_PROGRESS instead.
+ */
+export const BODY_IDLE_MS = 15_000;
+
+/** The stall bound of a body read whose whole budget is `waitMs`: BODY_IDLE_MS, never longer than the whole. */
+export function bodyIdleMs(waitMs: number): number {
+  return Math.min(BODY_IDLE_MS, waitMs);
+}
 
 /**
  * What a stack VM advertises it takes (`max_body_bytes` on `/v1/peer/hello` and `/healthz`): its own cap, the lane's raw
@@ -60,6 +79,22 @@ export function stackAdvertisedMaxBodyBytes(input: { readonly bodyMaxBytes: numb
 
 /** Threshold above which held JSON bodies consume a bounded large-body concurrency slot (>4 MiB). */
 export const LARGE_BODY_THRESHOLD_BYTES = 4 * MIB;
+
+/**
+ * The progress a read must make while it holds a large-body slot (body.ts `readBody`). The slots are few and shared by
+ * the whole isolate (LANE_LARGE_BODY_MAX_CONCURRENT, CF_LARGE_BODY_MAX_CONCURRENT), so a read keeps one only while its
+ * bytes come in at MIN_BYTES_PER_SECOND or faster: from `graceMs` after it took the slot, a check every `everyMs` needs at
+ * least that rate over the time since `graceMs`, or the read ends with 408 `request_body_timeout` (whose message asks a
+ * slow connection to send a smaller body) and the slot goes back. A body that keeps the floor is in by `graceMs` plus its
+ * length at the floor (one check later at most), and REQUEST_BODY_MS still caps it.
+ *
+ * 32 KiB/s is about 256 kbit/s: at it a 5 MiB body is in within 30 + 160 s, and a 32 MiB one would take 1,024 s, so on
+ * a link that slow REQUEST_BODY_MS (600 s) is the bound a 32 MiB body meets first, as before. A 1 Mbit/s uplink (about
+ * 122 KiB/s) sends 32 MiB in about 270 s, far ahead of the floor. A client that drips is cut at the first check, 45 s
+ * after it took the slot, whatever length it declared. Keeping all 4 of an entry's slots takes 4 x 32 KiB/s = 128 KiB/s
+ * for as long as it lasts, where a byte every 14 s did before.
+ */
+export const LARGE_BODY_PROGRESS = { graceMs: 30_000, everyMs: 15_000, minBytesPerSecond: 32 * 1024 } as const;
 
 /**
  * Retry-After seconds of every `gateway_capacity` of the memory Gray holds requests in: the 503 when large-body
@@ -235,9 +270,16 @@ export function largeBodyGate(
   share: Pick<AnswerShare, "acquireLargeBody" | "releaseLargeBody">,
   maxConcurrent: number,
   onReject?: () => void,
-): { readonly thresholdBytes: number; readonly acquire: () => boolean; readonly release: () => void; readonly error: () => ApiError } {
+): {
+  readonly thresholdBytes: number;
+  readonly acquire: () => boolean;
+  readonly release: () => void;
+  readonly error: () => ApiError;
+  readonly progress: typeof LARGE_BODY_PROGRESS;
+} {
   return {
     thresholdBytes: LARGE_BODY_THRESHOLD_BYTES,
+    progress: LARGE_BODY_PROGRESS,
     acquire: () => {
       const ok = share.acquireLargeBody(maxConcurrent);
       if (!ok) onReject?.();
@@ -323,4 +365,48 @@ export function laneJsonBodyReservation(
       share.releaseJsonBody();
     },
   };
+}
+
+/** Where an intake reads a model request's body: a confidential lane isolate, a stack VM when it serves a relay (`LaneDeps`). */
+export interface IntakeLane {
+  readonly stackConfig?: { readonly relayId: string | null };
+  readonly timing: { readonly jsonBodyHeldMaxBytes?: number; readonly largeBodyMaxConcurrent?: number };
+}
+
+/** One body read's budget: its JSON reservation (settle or release it after the read) and its part of `readBody`'s limits. */
+export interface IntakeBodyBudget {
+  readonly json: LaneJsonReservation;
+  readonly limits: {
+    readonly reserve: (needed: number) => boolean;
+    readonly largeBody: ReturnType<typeof largeBodyGate>;
+    readonly idleMs: number;
+  };
+}
+
+/**
+ * The budget a model request's body is read under (the generation APIs and `count_tokens`), the same rules wherever it
+ * is read: its bytes held against the isolate's JSON pool as they arrive, a bounded number of bodies above 4 MiB at once,
+ * and BODY_IDLE_MS between bytes. On a lane isolate (`lane`) the pool is the lane's, with the per-workspace share at an
+ * entry; on the CF Worker (`null`) it is CF_JSON_HELD_MAX_BYTES, which one body alone always fits.
+ */
+export function intakeBodyBudget(
+  share: Pick<AnswerShare, "holdJsonBody" | "releaseJsonBody" | "acquireLargeBody" | "releaseLargeBody">,
+  input: {
+    readonly lane: IntakeLane | null;
+    readonly owner: string;
+    readonly waitMs: number;
+    /** The CF Worker's large-body slots (`GatewayDeps.largeBodyMaxConcurrent`); CF_LARGE_BODY_MAX_CONCURRENT when absent. */
+    readonly workerLargeBodyMaxConcurrent?: number;
+    readonly onLargeBodyRejected?: () => void;
+  },
+): IntakeBodyBudget {
+  const lane = input.lane;
+  const stack = (lane?.stackConfig?.relayId ?? null) !== null;
+  const bounds = lane === null ? { pooledBytes: CF_JSON_HELD_MAX_BYTES, ownerMaxBytes: CF_JSON_HELD_MAX_BYTES } : laneJsonPoolBounds(stack, lane.timing.jsonBodyHeldMaxBytes);
+  const maxLarge =
+    lane === null
+      ? (input.workerLargeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)
+      : (lane.timing.largeBodyMaxConcurrent ?? (stack ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT));
+  const json = laneJsonBodyReservation(share, bounds, input.owner);
+  return { json, limits: { reserve: json.reserve, largeBody: largeBodyGate(share, maxLarge, input.onLargeBodyRejected), idleMs: bodyIdleMs(input.waitMs) } };
 }

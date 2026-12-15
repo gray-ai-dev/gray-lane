@@ -46,6 +46,7 @@ import {
   type EntryRefusalReason,
   type EntryRouteClass,
 } from "./entry-refusals.ts";
+export { VIDEO_READ_WORKSPACES_MAX, type VideoReadRefusalCounters } from "./entry-refusals.ts";
 export {
   DISPATCH_NO_ATTEMPT_BUCKETS_MAX,
   DISPATCH_NO_ATTEMPT_SHARD_PATTERN,

@@ -179,11 +179,19 @@ export const RELAY_DECLINED = "relay_declined";
  */
 export const RELAY_CHANGE_REFUSED = "relay_change_refused";
 
-/** 502 `lane_relay_failed`: the container's answer broke off (its connection, its status, egress's budget), as an upstream's may. */
+/**
+ * 502 `lane_relay_failed`: the container's answer broke off (its connection, its status, egress's budget), as an upstream's may.
+ * The sentence is the catalog's (the errors package test pins them equal) and makes two promises, both checked on
+ * 2026-12-15. "Not charged": this 502 goes out only while nothing of the answer was released, and its hold is released
+ * free; once part of a stream went out, the stream ends with an error event that carries the code and not this sentence,
+ * and that hold is released free too (settlement-delivery.ts: a failed stream is charged only when the shard was
+ * unavailable for a settle, which never carries this code). "Safe to retry": the client received no part of the answer, so
+ * it ran no tool call from it, and Gray runs none itself; a retry repeats only what the provider ran for the request,
+ * its hosted search, file search or sandboxed code, while remote MCP and web_fetch tools are refused on this route
+ * (`STACK_REFUSED_TOOL_CLASSES`).
+ */
 export function laneRelayFailed(): ApiError {
-  return new ApiError(502, LANE_RELAY_FAILED).withMessage(
-    "The relay's software stopped before it passed on all of its provider's answer, so Gray did not pass on the rest. You are not charged for it; retry the request.",
-  );
+  return new ApiError(502, LANE_RELAY_FAILED).withMessage("The response was interrupted before it finished. You were not charged, and it is safe to retry.");
 }
 
 /**

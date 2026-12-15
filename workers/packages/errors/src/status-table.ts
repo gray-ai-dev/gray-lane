@@ -64,7 +64,7 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
   routing_excluded: [{ status: 400, codes: ["routing_filter_excluded_all", "routing_max_price_excluded_all", "client_not_accepted"], retry: false }],
   region_unavailable: [{ status: 503, codes: ["region_unavailable"], retry: true }],
   invalid_request: [
-    { status: 400, codes: ["invalid_request_field", "invalid_json", "request_exceeds_cost_ceiling"], retry: false },
+    { status: 400, codes: ["invalid_request_field", "invalid_json", "request_exceeds_cost_ceiling", "context_length_exceeded"], retry: false },
     { status: 403, codes: ["lane_entry_required", "relay_policy_refused"], retry: false },
     { status: 404, codes: ["model_not_found", "video_not_found"], retry: false },
     { status: 405, codes: ["unsupported_protocol"], retry: false },
@@ -72,7 +72,7 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
     { status: 410, codes: ["served_at_lane"], retry: false },
     { status: 413, codes: ["request_body_limit"], retry: false },
     { status: 415, codes: ["unsupported_content_encoding"], retry: false },
-    { status: 422, codes: ["request_refused_by_routes"], retry: false },
+    { status: 422, codes: ["request_refused_by_routes", "context_length_exceeded"], retry: false },
   ],
   upstream_error: [
     { status: 409, codes: ["video_failed"], retry: false },

@@ -37,6 +37,9 @@ const (
 	mirrorH1WriteBufSize = 16 << 10
 )
 
+// errMirrorH1Target is a request target an HTTP/1.1 request line cannot carry.
+var errMirrorH1Target = errors.New("mirror h1: request target has a space or control byte")
+
 var mirrorH1WriterPool = sync.Pool{
 	New: func() any {
 		return bufio.NewWriterSize(nil, mirrorH1WriteBufSize)
@@ -379,18 +382,26 @@ func readMirrorH1Response(c *mirrorH1Conn, req *http.Request, trace *httptrace.C
 	}
 }
 
-// writeMirrorH1Request borrows a pooled 16 KiB writer for the duration of request writing and returns it cleared via
-// Reset(nil) before response reading begins, so response-streaming and idle connections hold no write buffer.
+// writeMirrorH1Request borrows a pooled 16 KiB writer for the duration of request writing and gives it back before
+// response reading begins, so response-streaming and idle connections hold no write buffer.
 func writeMirrorH1Request(req *http.Request, w io.Writer) (closeAfter bool, wroteBytes bool, err error) {
 	cw := &mirrorH1CountWriter{w: w}
 	bw := mirrorH1WriterPool.Get().(*bufio.Writer)
 	bw.Reset(cw)
-	defer func() {
-		bw.Reset(nil)
-		mirrorH1WriterPool.Put(bw)
-	}()
+	defer releaseMirrorH1Writer(bw)
 	closeAfter, err = writeOrderedH1Request(req, bw)
 	return closeAfter, cw.n.Load() > 0, err
+}
+
+// releaseMirrorH1Writer zeroes bw's whole buffer and puts it back in mirrorH1WriterPool. The buffer held the request
+// head (the vendor credential, sign-in passwords and cookies) and the body's first bytes; Reset only moves bufio's
+// write index, so without the clear those bytes stayed in the pool for the next borrower, past the request and the
+// KMS lease (as forwardBufferPool's buffers are cleared, server.go releaseForwardBufferTo). After Reset the whole
+// buffer is available, and AvailableBuffer's capacity reaches every byte of it.
+func releaseMirrorH1Writer(bw *bufio.Writer) {
+	bw.Reset(nil)
+	clear(bw.AvailableBuffer()[:bw.Available()])
+	mirrorH1WriterPool.Put(bw)
 }
 
 // writeOrderedH1Request writes req's head and body; closeAfter is a Connection: close in its head, after whose
@@ -399,6 +410,14 @@ func writeOrderedH1Request(req *http.Request, bw *bufio.Writer) (closeAfter bool
 	uri := req.URL.RequestURI()
 	if uri == "" {
 		uri = "/"
+	}
+	// The request line is three fields split by single spaces (RFC 9112 3): a target with a space or a control byte
+	// in it would be read as other fields. Callers check their targets; this stops one that did not, before a byte
+	// is written.
+	for i := 0; i < len(uri); i++ {
+		if uri[i] <= 0x20 || uri[i] == 0x7f {
+			return false, errMirrorH1Target
+		}
 	}
 	if _, err := fmt.Fprintf(bw, "%s %s HTTP/1.1\r\n", req.Method, uri); err != nil {
 		return false, err

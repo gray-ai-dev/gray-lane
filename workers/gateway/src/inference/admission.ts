@@ -659,9 +659,10 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   } else if (run.facts.privatePoolId !== null && run.deps.overlayPoolAdmit === true) {
     // A rate-overlay pool's request names its pool to the shard, so a committed pool's request draws the term's
     // commitment before the spend allowance (@gray/account `commitmentFor`). Only where the account path says it carries
-    // one (the lane's, `lane/deps.ts`), whose bridge binds the pool's settlement mode; the lane's remote client sends it
-    // only to a bridge that reads it (`lane/remote/account.ts`).
-    privateAdmitFields = { privatePoolId: run.facts.privatePoolId };
+    // one: the lane's (`lane/deps.ts`), whose bridge binds the pool's settlement mode (its remote client sends the pool only
+    // to a bridge that reads it, `lane/remote/account.ts`), and the hosted Workers gateway's (gateway-edge), whose
+    // `overlayPoolAdmitFields` names the mode itself.
+    privateAdmitFields = run.deps.overlayPoolAdmitFields?.(run.facts.privatePoolId) ?? { privatePoolId: run.facts.privatePoolId };
   }
   const admitted = await admitOnce({
     locate: run.io.accounts,

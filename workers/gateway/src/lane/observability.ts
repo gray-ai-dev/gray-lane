@@ -9,6 +9,8 @@ import {
   type EntryRefusalCounters,
   type EntryRefusalReason,
   type EntryRouteClass,
+  VIDEO_READ_WORKSPACES_MAX,
+  type VideoReadRefusalCounters,
 } from "@gray/lane-wire";
 import { ROUTING_DISPATCH_PERMIT_REASONS, ROUTING_DISPATCH_SKIP_STEPS } from "@gray/routing";
 import { dispatchNoAttemptReason } from "./dispatch-reasons.ts";
@@ -123,6 +125,40 @@ export class EntryRefusalTracker implements EntryRefusalRecorder {
       .sort((a, b) => (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : a.routeClass < b.routeClass ? -1 : a.routeClass > b.routeClass ? 1 : 0))
       .map((entry) => ({ reason: entry.reason, route_class: entry.routeClass, count: entry.count }));
     return { total: this.#total, by };
+  }
+}
+
+/** Records one video-read refusal (`video-routes.ts`) for the workspace refused; implemented by `VideoReadRefusals`. */
+export interface VideoReadRefusalRecorder {
+  record(workspaceId: string): void;
+}
+
+/**
+ * Video-read refusals since boot (lane-wire `VideoReadRefusalCounters`): per workspace in this process's memory, at most
+ * `VIDEO_READ_WORKSPACES_MAX` of them, and only aggregates in `snapshot()`. Workspace ids never leave this object.
+ */
+export class VideoReadRefusals implements VideoReadRefusalRecorder {
+  readonly #byWorkspace = new Map<string, number>();
+  #refused = 0;
+  #overflow = 0;
+
+  record(workspaceId: string): void {
+    this.#refused += 1;
+    const seen = this.#byWorkspace.get(workspaceId);
+    if (seen !== undefined) this.#byWorkspace.set(workspaceId, seen + 1);
+    else if (this.#byWorkspace.size < VIDEO_READ_WORKSPACES_MAX) this.#byWorkspace.set(workspaceId, 1);
+    else this.#overflow += 1;
+  }
+
+  snapshot(): VideoReadRefusalCounters {
+    const by = { one: 0, to_10: 0, to_100: 0, over_100: 0 };
+    for (const n of this.#byWorkspace.values()) {
+      if (n === 1) by.one += 1;
+      else if (n <= 10) by.to_10 += 1;
+      else if (n <= 100) by.to_100 += 1;
+      else by.over_100 += 1;
+    }
+    return { refused: this.#refused, workspaces: this.#byWorkspace.size, overflow: this.#overflow, saturated: this.#overflow > 0, by_refusals: by };
   }
 }
 

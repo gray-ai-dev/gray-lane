@@ -64,7 +64,7 @@ const quoted = (word: string) => `\`${word}\``;
 export function modeRequired(model: string): ApiError {
   return new ApiError(400, "routing_mode_required")
     .withMessage(
-      `The model \`${model}\` is served only by routes that a request uses when it names a routing mode, and this request names none. Send a mode (${PRESETS.slice(0, -1).map(quoted).join(", ")} or ${quoted(PRESETS.at(-1)!)}) in the \`x-gray-routing-params\` header, for example \`{"mode":"standard"}\`.`,
+      `The model \`${model}\` is served only by routes that a request uses when it names a routing mode, and this request names none. Send a mode (${PRESETS.slice(0, -1).map(quoted).join(", ")} or ${quoted(PRESETS.at(-1)!)}) in the \`x-gray-routing\` header, for example \`{"mode":"standard"}\`.`,
     )
     .withMeta("modes", [...PRESETS]);
 }

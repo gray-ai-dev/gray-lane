@@ -60,7 +60,7 @@ export const RPC_SURFACES = {
     target: "AccountDO",
     kind: "object",
     callers: ["jobs", "console", "credit-signer", "credit-api"],
-    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "writeOffQuarantinedShard", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView", "backfillPromoReceived", "reserveCommitment", "releaseCommitment", "settleCommitment", "commitmentCharged"],
+    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "heldChargebackDebits", "writeOffQuarantinedShard", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView", "backfillPromoReceived", "reserveCommitment", "releaseCommitment", "settleCommitment", "commitmentCharged"],
     // The tests' seams: the relayer stub of a lane, and the clock (an instance field, which RPC does not reach).
     hooks: ["relayer", "clock"],
   },
@@ -118,7 +118,7 @@ export const RPC_SURFACES = {
     target: "RoundDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk", "backfillPromoReceived", "burst"],
+    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "registrarAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk", "backfillPromoReceived", "burst"],
   },
   contentUpkeep: {
     callee: "jobs",
@@ -185,6 +185,10 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // through the jobs' `chain` object first: a gray-jobs of a release before `mintCaps` throws, and the console answers
   // 503 mint_caps_unavailable and changes nothing.
   "round.mintCaps": "console/test/workerd/ops-deposits.test.ts > a gray-jobs of a release before mintCaps: 503 mint_caps_unavailable",
+  // The Ops ledger overview reads whether the jobs register provider addresses (`registrar_enabled`) from the `chain`
+  // object: a gray-jobs of a release before `registrarAvailable` throws, the console answers null (cannot tell), and
+  // the page makes no claim either way.
+  "round.registrarAvailable": "console/test/workerd/ledger.test.ts > a gray-jobs of a release before registrarAvailable: the overview answers registrar_enabled null",
   // An operator's retry of a rejected grant (gray-console POST /api/v1/ops/ledger/grants/{id}/attach-funding with its
   // funding recorded) is done whole by the jobs' `grants` object: a gray-jobs of a release before `retryGrantMint`
   // throws, and the console answers 503 credit_unavailable and changes nothing.
@@ -193,6 +197,10 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // or tombstones the grant in FunderDO via jobs' `grants` object before mutating PostgreSQL: a gray-jobs of a release
   // before `cancelGrantFunding` throws, and the console answers 503 credit_unavailable and changes nothing.
   "round.cancelGrantFunding": "console/test/workerd/ops-actions.test.ts > a gray-jobs of a release before cancelGrantFunding: 503 credit_unavailable, the grant stays funding",
+  // The hourly reconciliation compares card chargeback debits with the root (gray-jobs reconcile.ts): a gray-credit-api
+  // of a release before `heldChargebackDebits` throws, the step logs reconcile_chargebacks_skipped once and compares no
+  // debit, so no workspace pages; the reversal credits are still compared. Deploy credit-api before jobs.
+  "accountRoot.heldChargebackDebits": "jobs/test/chargebacks-due.test.ts > a gray-credit-api of a release before heldChargebackDebits: one warning a step, no debit page, reversals still compared",
   // The one-off start of the account roots' promo counters (gray-jobs promo-backfill.ts, pool-commitment design section 4):
   // a gray-credit-api of a release before `backfillPromoReceived` throws, the run stops as `root_outdated` before that
   // workspace with nothing changed there, and the operator's next call goes on from it once credit-api is deployed.

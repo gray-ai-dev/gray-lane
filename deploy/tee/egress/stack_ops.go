@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -89,6 +90,9 @@ type stackOps struct {
 	// serving instance during a rollout, so egress runs no refresh and no sign-in and keeps the tokens it holds.
 	hold bool
 	wg   sync.WaitGroup
+	// stopping is set once loop's context ends, before it waits on wg: a retest still waiting for a test slot gives
+	// up at its next look (stack_retest.go takeTestSlot) rather than holding shutdown for up to stackRetestSlotWait.
+	stopping atomic.Bool
 	// loginSlots bounds the sign-in calls in flight (stack_login.go).
 	loginSlots loginSlots
 	// loginRate bounds one account's sign-in calls in a minute (stack_login.go, -login-calls-per-minute).
@@ -191,6 +195,7 @@ func (o *stackOps) loop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			o.stopping.Store(true)
 			o.wg.Wait()
 			return
 		case <-ticker.C:

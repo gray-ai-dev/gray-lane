@@ -211,6 +211,7 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
       rawUsage,
       boundM: run.settlement.boundM,
       earlyDisconnectPartial,
+      vendorToolClamp: clampsToHold(run, earlyDisconnectPartial, billingMeta) === "server_input",
       estimatedInput,
       requestId: run.requestId,
     });
@@ -231,6 +232,7 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
     const estimatedNote = partialUsageNote(earlyDisconnectPartial, estimatedInput, estimatedOutput);
     if (run.caller.modelCheck) return checkAnswered(run, a, attempt, logUsage, built.rawUsage);
     if (estimatedNote !== null && attempt.usageNote == null) attempt.usageNote = estimatedNote;
+    if (built.unclampedCost !== undefined) noteClampedToHold(run, a, attempt, built.unclampedCost, built.cost);
     return charge(
       run,
       a,

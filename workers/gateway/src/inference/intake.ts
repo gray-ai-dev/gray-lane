@@ -10,7 +10,7 @@ import { type Json, type JsonObject, isObject } from "@gray/json";
 import { API_FORWARD_HEADER, type TicketUseOutcome } from "@gray/lane-wire";
 import { requestLimit } from "@gray/limits";
 import { type CanonicalRequest, TooManyMembers, outputCandidateCount, unsupportedServiceTier } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, modeSourceOf, resolveRoutingParams, takeRouting } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, type Preference, modeSourceOf, resolveRoutingParams, takeRequestRouting } from "@gray/routing";
 import { HandleWatch } from "@gray/tool-ids";
 import { modelScopeRefusal } from "../auth.ts";
 import { type Body, readBody } from "../body.ts";
@@ -22,18 +22,7 @@ import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain, entryUnreachable, forwardedAnswer, forwardedRequestHeaders } from "../entry-forward.ts";
 import { admissionUnavailable } from "../key-rate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
-import {
-  CF_LARGE_BODY_MAX_CONCURRENT,
-  LANE_LARGE_BODY_MAX_CONCURRENT,
-  LARGE_BODY_RETRY_AFTER_SECONDS,
-  STACK_LARGE_BODY_MAX_CONCURRENT,
-  VM_BODY_LIMIT_SOURCE,
-  laneJsonBodyReservation,
-  laneJsonPoolBounds,
-  laneRawBodyCap,
-  largeBodyGate,
-  gatewayMemoryCapacityError,
-} from "../lane/body-limits.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
@@ -197,20 +186,17 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
   // the existing 413 `request_body_limit` above it once `spool` is undefined. The bytes are kept
   // whole for the lane's own ops and hashes (`laneReceived`); tier A/B already hold them.
   const lane = run.lane;
-  const isStack = (lane?.stackConfig?.relayId ?? null) !== null;
   const laneCap = lane === null ? null : laneRawBodyCap(run.protocol, lane.timing.bodyMaxBytes);
   const parseMax = laneCap === null ? cfg.bodyParseMaxBytes : Math.min(cfg.bodyParseMaxBytes, laneCap);
-  const maxLargeConcurrent =
-    lane === null
-      ? (run.deps.largeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)
-      : (lane.timing.largeBodyMaxConcurrent ?? (isStack ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT));
-  const jsonReserve =
-    lane === null
-      ? null
-      : laneJsonBodyReservation(run.answerShare, laneJsonPoolBounds(isStack, lane.timing.jsonBodyHeldMaxBytes), key.workspaceId);
-  const largeBody = largeBodyGate(run.answerShare, maxLargeConcurrent, () => {
-    warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId);
+  // The same budget on the lane and on the Worker (lane/body-limits.ts `intakeBodyBudget`).
+  const budget = intakeBodyBudget(run.answerShare, {
+    lane,
+    owner: key.workspaceId,
+    waitMs: cfg.requestBodyMs,
+    ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
+    onLargeBodyRejected: () => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId),
   });
+  const jsonReserve = budget.json;
   // The client's upload and its spool are REQUEST_BODY_MS's, not the pre phase's.
   run.facts.bodyDeadline = clock() + cfg.requestBodyMs;
   run.budget.pause();
@@ -222,9 +208,8 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
       parseMax,
       rawMax: laneCap ?? cfg.bodyRawMaxBytes,
       waitMs: cfg.requestBodyMs,
-      largeBody,
+      ...budget.limits,
       ...(lane === null ? {} : { limitSource: VM_BODY_LIMIT_SOURCE }),
-      ...(jsonReserve === null ? {} : { reserve: jsonReserve.reserve }),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     },
     lane === null ? run.io.content : undefined,
@@ -233,19 +218,17 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
   );
   run.budget.resume();
   if (!read.ok) {
-    jsonReserve?.release();
+    jsonReserve.release();
     run.retained.set("request_body", 0);
     return refuse(run, read.error, "body");
   }
   const body = read.body;
-  if (jsonReserve !== null) {
-    if (body.tier === "C") {
-      jsonReserve.release();
-    } else if (!jsonReserve.settle(body.length)) {
-      jsonReserve.release();
-      run.retained.set("request_body", 0);
-      return refuse(run, gatewayMemoryCapacityError(), "body");
-    }
+  if (body.tier === "C") {
+    jsonReserve.release();
+  } else if (!jsonReserve.settle(body.length)) {
+    jsonReserve.release();
+    run.retained.set("request_body", 0);
+    return refuse(run, gatewayMemoryCapacityError(), "body");
   }
   const bodyRead = clock();
   run.facts.requestComplete = true;
@@ -336,15 +319,15 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   const { cfg } = run.deps;
   const protocol = run.protocol;
   run.admitting.admission = "parse";
-  // The customer's routing preference is read and removed from the body before the body is parsed or
-  // forwarded (`Preference::take`): first-party APIs reject unknown body fields, so a preference left in
-  // place would become a provider-side 400. The body's `provider` member, or the `x-gray-routing` header. At the lane
-  // the body's member goes out of the forwarded bytes as a declared rewrite (`remove_member /provider`,
-  // gray-lane-rewrites-v1; docs/design/one-address.md), which the receipt names; a Gemini body has no declared op, so
-  // there the preference is the header's alone. The routing parameters (r17) are the body's `routing` member or the
-  // `x-gray-routing-params` header (`takeRouting`), read after the preference, and are left out of every upstream body
-  // as `provider` is. The lane has no declared op for `routing`: a body's member there is its 400 on every protocol, and
-  // the header carries the parameters (docs/utility-routing.md "Request parameters").
+  // The customer's routing is read and removed from the body before the body is parsed or forwarded
+  // (@gray/routing `takeRequestRouting`): first-party APIs reject unknown body fields, so a member left in place would
+  // become a provider-side 400. The preference is the body's `provider` member or the preference members of the
+  // `x-gray-routing` header; the routing parameters (r17) are the body's `routing` member or the header's routing
+  // members, and are left out of every upstream body as `provider` is. At the lane the body's `provider` goes out of the
+  // forwarded bytes as a declared rewrite (`remove_member /provider`, gray-lane-rewrites-v1; docs/design/one-address.md),
+  // which the receipt names; a Gemini body has no declared op, so there the preference is the header's alone. The lane
+  // has no declared op for `routing`: a body's member there is its 400 on every protocol, and the header carries the
+  // parameters (docs/utility-routing.md "Request parameters").
   let preferenceRefused = false;
   const take = (value: Json): ApiError | null => {
     const stated = isObject(value) && Object.hasOwn(value, "provider");
@@ -353,14 +336,9 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
       preferenceRefused = true;
       return stated && protocol === "gemini" ? laneRoutingInBody() : laneRoutingParamsInBody();
     }
-    const taken = Preference.take(value, run.request.headers);
-    if (!taken.ok) {
-      preferenceRefused = true;
-      return unreadablePreference(taken.code);
-    }
     // Out of the parsed value, which the translation decodes strictly, and marked for the overlay of a body read in
     // part (tier B, C), whose members the upstream body is spliced from.
-    const routed = takeRouting(value, run.request.headers.get(ROUTING_PARAMS_HEADER));
+    const routed = takeRequestRouting(value, run.request.headers);
     if (!routed.ok) {
       preferenceRefused = true;
       return routingRefused(routed.code, routed.message);
@@ -370,7 +348,7 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
     run.routing.routingStated = statedOf(routed.request);
     run.routing.routingModeSource = modeSourceOf(routed.request);
     // Explicit parameters opt every tiered route in (`tierAdmitted`), marked before the preference is layered.
-    run.routing.preference = taken.preference.withRoutingExplicit(run.routing.routingParams.explicit);
+    run.routing.preference = routed.preference.withRoutingExplicit(run.routing.routingParams.explicit);
     run.routing.stripProvider = stated;
     run.routing.stripRouting = routed.source === "body";
     return null;

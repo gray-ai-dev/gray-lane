@@ -35,6 +35,11 @@ export interface LearnedLength {
   readonly p999: number | null;
 }
 
+function inflightSource(v: unknown): "ledger" | "account_roots" {
+  if (v !== "ledger" && v !== "account_roots") throw new TypeError("statistics.inflightDiscountSource is neither ledger nor account_roots");
+  return v;
+}
+
 /** Debt mode's slower numbers (debt_mode.rs `refresh_statistics`). */
 export interface DebtStatisticsView {
   readonly readAtMs: number;
@@ -44,6 +49,14 @@ export interface DebtStatisticsView {
   readonly unsettledRequests: number;
   /** The discount in flight (microusd). */
   readonly inflightDiscountMicrousd: number;
+  /**
+   * Where the discount in flight comes from: the ledger's sum (`ledger`, also when a reading leaves it out), or the account
+   * roots' discount allowance out (`account_roots`, CREDIT_ACCOUNT_MODE root), at least the discount in flight, with
+   * `inflightDiscountUnreadRoots` roots missing from it. With account roots `unsettledRequests` counts only charges the
+   * projection wrote and the account has not taken: a request still held is in its shard, not the ledger.
+   */
+  readonly inflightDiscountSource?: "ledger" | "account_roots";
+  readonly inflightDiscountUnreadRoots?: number;
   readonly learned: readonly LearnedLength[];
 }
 
@@ -106,6 +119,13 @@ export function parseDebtModeView(raw: unknown): DebtModeView {
       waitingMicrousd: count(s.waitingMicrousd, "statistics.waitingMicrousd"),
       unsettledRequests: count(s.unsettledRequests, "statistics.unsettledRequests"),
       inflightDiscountMicrousd: count(s.inflightDiscountMicrousd, "statistics.inflightDiscountMicrousd"),
+      // Both optional: a reading of a version before them carries neither, and means the ledger's sum.
+      ...(s.inflightDiscountSource === undefined
+        ? {}
+        : {
+            inflightDiscountSource: inflightSource(s.inflightDiscountSource),
+            inflightDiscountUnreadRoots: s.inflightDiscountUnreadRoots === undefined ? 0 : count(s.inflightDiscountUnreadRoots, "statistics.inflightDiscountUnreadRoots"),
+          }),
       learned: s.learned.map((l: unknown, i: number) => {
         if (!isRecord(l) || typeof l.client !== "string" || typeof l.model !== "string") throw new TypeError(`statistics.learned[${i}] is not an answer length`);
         return { client: l.client, model: l.model, others: count(l.others, `statistics.learned[${i}].others`), p999: l.p999 === null ? null : count(l.p999, `statistics.learned[${i}].p999`) };

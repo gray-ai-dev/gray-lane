@@ -9,7 +9,7 @@ import { ApiError } from "@gray/errors";
 import { type JsonObject, setMember } from "@gray/json";
 import { API_FORWARD_HEADER } from "@gray/lane-wire";
 import { ProtocolError, countTarget, inspectedCountRequest, type CanonicalRequest } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, Preference, ROUTING_PARAMS_HEADER, resolveRoutingParams, takeRouting } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, type Preference, resolveRoutingParams, takeRequestRouting } from "@gray/routing";
 import { providerRef, supplierRef } from "@gray/snapshot";
 import { HandleWatch } from "@gray/tool-ids";
 import { modelScopeRefusal } from "../auth.ts";
@@ -21,17 +21,11 @@ import { entryAnswerUsable, entryServesNative, entryUnreachable, forwardedAnswer
 import { GateCapacity, type GateVerdict } from "../gate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
 import {
-  CF_COUNT_TOKENS_JSON_HELD_MAX_BYTES,
-  CF_LARGE_BODY_MAX_CONCURRENT,
-  LANE_LARGE_BODY_MAX_CONCURRENT,
   LARGE_BODY_RETRY_AFTER_SECONDS,
-  STACK_LARGE_BODY_MAX_CONCURRENT,
   VM_BODY_LIMIT_SOURCE,
   cfCountTokensBodyCap,
-  laneJsonBodyReservation,
-  laneJsonPoolBounds,
+  intakeBodyBudget,
   laneRawBodyCap,
-  largeBodyGate,
   gatewayMemoryCapacityError,
 } from "../lane/body-limits.ts";
 import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
@@ -106,23 +100,20 @@ export async function serveRequest(run: CountRunCore): Promise<Response> {
 export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key: KeyRecord): Promise<Response> {
   const { cfg, clock } = run.deps;
   run.admission = "body";
-  const isStack = (run.lane?.stackConfig?.relayId ?? null) !== null;
   const cap =
     run.lane === null
       ? cfCountTokensBodyCap(run.protocol, cfg.bodyParseMaxBytes, run.deps.cfCountTokensMaxBytes)
       : laneRawBodyCap(run.protocol, run.lane.timing.bodyMaxBytes);
   const parseMax = Math.min(cfg.bodyParseMaxBytes, cap);
-  const maxLargeConcurrent =
-    run.lane === null
-      ? (run.deps.largeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)
-      : (run.lane.timing.largeBodyMaxConcurrent ?? (isStack ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT));
-  const jsonReserve =
-    run.lane === null
-      ? laneJsonBodyReservation(run.answerShare, { pooledBytes: CF_COUNT_TOKENS_JSON_HELD_MAX_BYTES, ownerMaxBytes: CF_COUNT_TOKENS_JSON_HELD_MAX_BYTES })
-      : laneJsonBodyReservation(run.answerShare, laneJsonPoolBounds(isStack, run.lane.timing.jsonBodyHeldMaxBytes), key.workspaceId);
-  const largeBody = largeBodyGate(run.answerShare, maxLargeConcurrent, () => {
-    warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId);
+  // The same budget as the generation APIs' (lane/body-limits.ts `intakeBodyBudget`).
+  const budget = intakeBodyBudget(run.answerShare, {
+    lane: run.lane,
+    owner: key.workspaceId,
+    waitMs: cfg.requestBodyMs,
+    ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
+    onLargeBodyRejected: () => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId),
   });
+  const jsonReserve = budget.json;
   const handles = new HandleWatch();
   run.budget.pause();
   const read = await readBody(
@@ -133,9 +124,8 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
       parseMax,
       rawMax: cap,
       waitMs: cfg.requestBodyMs,
-      largeBody,
+      ...budget.limits,
       ...(run.lane === null ? {} : { limitSource: VM_BODY_LIMIT_SOURCE }),
-      reserve: jsonReserve.reserve,
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     },
     undefined,
@@ -181,17 +171,13 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   if (run.lane !== null && ((statedProvider && run.protocol === "gemini") || statedRouting)) {
     return renderError(run, statedProvider && run.protocol === "gemini" ? laneRoutingInBody() : laneRoutingParamsInBody(), "preference");
   }
-  const takenPref = Preference.take(value, run.request.headers);
-  if (!takenPref.ok) {
-    return renderError(run, unreadablePreference(takenPref.code), "preference");
-  }
-  const routed = takeRouting(value, run.request.headers.get(ROUTING_PARAMS_HEADER));
+  const routed = takeRequestRouting(value, run.request.headers);
   if (!routed.ok) {
     return renderError(run, routingRefused(routed.code, routed.message), "preference");
   }
   // The request's own parameters alone: an API key's stored default names no mode (r21), whatever r20 stored in it.
   const routingParams = resolveRoutingParams(routed.request, snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY);
-  const basePreference = takenPref.preference.withRoutingExplicit(routingParams.explicit);
+  const basePreference = routed.preference.withRoutingExplicit(routingParams.explicit);
 
   run.admission = "parse";
   const geminiPath = run.protocol === "gemini" && run.pathModel !== null ? `/v1beta/models/${run.pathModel}:countTokens` : "";

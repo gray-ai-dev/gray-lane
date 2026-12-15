@@ -102,8 +102,13 @@ export class Translation {
   readonly client: Protocol;
   /** The protocol every route of the plan speaks. */
   readonly upstream: Protocol;
-  /** The upstream body. `writeOutputCap` changes it in place; send `upstreamBytes()`. */
-  readonly body: JsonObject;
+  /** The upstream body. `writeOutputCap` changes it in place; send `upstreamBytes()`. Empty after `releaseRequest()`. */
+  get body(): JsonObject {
+    return this.#body;
+  }
+  #body: JsonObject;
+  /** `releaseRequest()` ran: the request side is gone, only the answer side's methods may be called. */
+  #released = false;
   /**
    * The serialized size of `body` before any cap was written: checked against the upstream API's
    * body limit (the hold counts the body's prompt units instead).
@@ -126,7 +131,7 @@ export class Translation {
   constructor(client: Protocol, upstream: Protocol, translated: TranslatedRequest, bodyBytes: bigint, contract: CanonicalRequest) {
     this.client = client;
     this.upstream = upstream;
-    this.body = translated.body;
+    this.#body = translated.body;
     this.bodyBytes = bodyBytes;
     this.contract = contract;
     this.dropped = [...translated.dropped];
@@ -141,6 +146,7 @@ export class Translation {
    * again, and each field it drops is named once.
    */
   writeOutputCap(cap: number): void {
+    this.#requestSide("writeOutputCap");
     for (const field of applyOutputCap(this.upstream, this.body, cap)) {
       if (!this.dropped.includes(field)) this.dropped.push(field);
     }
@@ -153,6 +159,7 @@ export class Translation {
    * `translation_invalid_request` when the upstream's own parser refuses the body, else null.
    */
   refreshContract(model: string, stream: boolean, outputCap: number | null): ApiError | null {
+    this.#requestSide("refreshContract");
     let contract: CanonicalRequest;
     try {
       contract = upstreamContract(this.upstream, model, this.body, stream);
@@ -175,7 +182,30 @@ export class Translation {
 
   /** The upstream request body as serde_json writes it. */
   upstreamBytes(): Uint8Array {
+    this.#requestSide("upstreamBytes");
     return utf8.encode(toJsonString(this.body));
+  }
+
+  /**
+   * Lets go of the request side once an upstream answered and no attempt follows (the gateway's `releaseRequestBody`):
+   * the upstream body and the contract's messages are the prompt, as large as the conversation, and a translated
+   * stream would otherwise keep them for its whole length. What the answer side reads stays: `client`, `upstream`,
+   * `dropped`, `streamUsage`, `toolNamespaces` and the rest of the contract (bounded fields, no prompt text).
+   * The contract gets a new object, so a reference taken before the release keeps its own messages; nothing on the
+   * request path holds one past the commit (2026-12-15).
+   */
+  releaseRequest(): void {
+    this.#released = true;
+    this.#body = {};
+    this.contract = { ...this.contract, messages: [] };
+  }
+
+  /**
+   * A request-side method after `releaseRequest()` would send or judge an empty body: a programming error, thrown
+   * rather than answered with a body that silently lost its prompt (2026-12-15).
+   */
+  #requestSide(method: string): void {
+    if (this.#released) throw new Error(`Translation.${method} after releaseRequest`);
   }
 
   /** The headers that mark the response as translated (`mark_response`). */

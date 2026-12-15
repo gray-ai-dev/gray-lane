@@ -152,7 +152,8 @@ func (h *stackHealth) observe(o stackObservation) (full bool) {
 	nowMS := h.now().UnixMilli()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(o.windows) > 0 {
+	// A count_tokens answer's windows are the count limit's and replace none of generation's (stackObservation.countTokens).
+	if len(o.windows) > 0 && !o.countTokens {
 		a := h.accountLocked(o.account)
 		for _, w := range o.windows {
 			a.windows[w.Key] = w

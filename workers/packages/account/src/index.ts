@@ -41,3 +41,4 @@ export type * from "./segments.ts";
 export type * from "./shard.ts";
 export type * from "./timeout.ts";
 export type * from "./tuning.ts";
+export { discountRoom, type DiscountRoomInput } from "./discount-room.ts";

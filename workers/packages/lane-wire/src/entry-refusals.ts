@@ -82,3 +82,25 @@ export interface DispatchNoAttemptCounters {
   readonly overflow: number;
   readonly by: readonly DispatchNoAttemptBucket[];
 }
+
+/** Workspaces a video-read refusal counter keeps apart (`VideoReadRefusalCounters`); later ones go to `overflow`. */
+export const VIDEO_READ_WORKSPACES_MAX = 4096;
+
+/**
+ * An entry's video-read refusals since boot (the per-workspace limit on `GET /v1/videos/{id}[/content]`, `limit_source`
+ * `workspace_rate_limit`): counts only. The entry tells workspaces apart in its own memory and never names one; what
+ * leaves it is how many were refused and how many times each was, as a histogram.
+ */
+export interface VideoReadRefusalCounters {
+  /** Every video-read refusal since boot, the overflow included. */
+  readonly refused: number;
+  /** Distinct workspaces refused at least once, among those kept apart. */
+  readonly workspaces: number;
+  /** Refusals of workspaces past `VIDEO_READ_WORKSPACES_MAX`, counted here only. */
+  readonly overflow: number;
+  /** A workspace past the cap was refused (`overflow` > 0): `workspaces` is then a lower bound, not the distinct count. */
+  readonly saturated: boolean;
+  /** Kept workspaces by how many refusals each had: 1, 2 to 10, 11 to 100, above 100. */
+  readonly by_refusals: { readonly one: number; readonly to_10: number; readonly to_100: number; readonly over_100: number };
+}
+

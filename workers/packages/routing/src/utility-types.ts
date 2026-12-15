@@ -16,11 +16,6 @@ export const PRESETS: readonly Preset[] = ["interactive", "autonomous", "standar
 export type TtftPercentile = "p50" | "p90" | "p99";
 export const TTFT_PERCENTILES: readonly TtftPercentile[] = ["p50", "p90", "p99"];
 
-/** The request header that carries the routing parameters on both entries (the body member is `routing`). */
-export const ROUTING_PARAMS_HEADER = "x-gray-routing-params";
-/** The most bytes `ROUTING_PARAMS_HEADER` may hold. */
-export const ROUTING_PARAMS_HEADER_MAX_BYTES = 4096;
-
 /** A request's routing parameters as it states them (appendix A), every member optional; `parseRoutingRequest` reads it. */
 export interface RoutingRequest {
   readonly preset?: Preset;

@@ -309,6 +309,7 @@ func (w *bufferedWriter) Flush() error {
 	}
 	w.werr = bw.Flush()
 	bw.Reset(nil)
+	clear(bw.AvailableBuffer()[:bw.Available()]) // Gray: the buffer held frames (headers with credentials, bodies)
 	bufWriterPool.Put(bw)
 	w.bw = nil
 	return w.werr

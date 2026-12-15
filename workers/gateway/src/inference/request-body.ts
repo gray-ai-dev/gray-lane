@@ -30,6 +30,9 @@ export interface RequestBodyRun extends RunCore {}
  */
 export function releaseRequestBody(run: RequestBodyRun, committedAttempt?: Attempt): void {
   run.facts.content?.releaseRequest();
+  // A translated request's upstream body and contract messages are the prompt too; the answer side keeps only what
+  // translating the answer needs (`Translation.releaseRequest`).
+  run.facts.translation?.releaseRequest();
   run.facts.requestBody = null;
   if (run.laneRelays.laneReceived !== null) {
     run.laneRelays.laneReceivedHash ??= bodyHashOf(run.laneRelays.laneReceived);

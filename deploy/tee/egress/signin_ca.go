@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -39,8 +40,14 @@ const (
 	signInCALeafLife  = 24 * time.Hour
 	signInCALeafRenew = time.Hour
 	signInCABackdate  = 5 * time.Minute
-	signInCAPEMMax    = 16 << 10
-	signInCALife      = 397 * 24 * time.Hour
+	// signInCAPEMMax bounds sign-in-ca.pem as read back: one P-256 certificate and its key are about 1.5 KiB. A
+	// larger file is not a CA egress made, and is replaced like any other unreadable one.
+	signInCAPEMMax = 16 << 10
+	// signInCALife outlasts the VM: a VM runs only until its keyset's KEYSET_NOT_AFTER, at most 400 days after the
+	// compose was made (app-compose.mjs KEYSET_WINDOW_SECONDS, D58), and the CA is made once per boot and never
+	// renewed while egress runs. At 397 days (the public leaf limit, which does not apply to a root only this VM's
+	// relay trusts) a VM booted early in its window would refuse every sign-in CONNECT for its last days.
+	signInCALife = 401 * 24 * time.Hour
 	// signInCAFile holds the CA's certificate and key, one file on egress's own volume.
 	signInCAFile       = "sign-in-ca.pem"
 	errLoginProxyReady = "login_proxy_unready"
@@ -168,14 +175,24 @@ func (ca *signInCA) leaf(host string, now time.Time) (*tls.Certificate, error) {
 	return leaf, nil
 }
 
+// readFileAtMost reads at most max+1 bytes of name, so a caller can tell a file past max from one at it.
+func readFileAtMost(name string, max int64) ([]byte, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, max+1))
+}
+
 // loadOrMakeSignInCA reuses the boot's CA from dir, or makes one there. Key and certificate are one file, written by
 // one rename, so a crash never leaves half a CA. A file that is not a CA egress would make now (unreadable, other hosts,
 // or not valid on a clock that moved back) is replaced by a new CA rather than stopping egress at every start; the
 // relay's bundle is rewritten from it.
 func loadOrMakeSignInCA(dir string, domains []string, now time.Time) (*signInCA, error) {
 	file := filepath.Join(dir, signInCAFile)
-	if data, err := os.ReadFile(file); err == nil {
-		if certPEM, keyPEM, ok := splitCAFile(data); ok {
+	if data, err := readFileAtMost(file, signInCAPEMMax); err == nil {
+		if certPEM, keyPEM, ok := splitCAFile(data); ok && len(data) <= signInCAPEMMax {
 			if ca, err := parseSignInCA(certPEM, keyPEM, domains, now); err == nil {
 				return ca, nil
 			}

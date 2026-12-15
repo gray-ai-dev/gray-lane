@@ -179,7 +179,9 @@ func (s *server) retestHeld(accountID, vendor, credentialType, protocol string, 
 		return
 	}
 	account.credentialType = credentialType
-	if !s.takeTestSlot() {
+	// The wait ends early when the lease ends or egress stops: the goroutine holds the account's plaintext token
+	// (credential), which must not outlive the lease, and shutdown waits for it (stackOps.loop).
+	if !s.takeTestSlot(func() bool { return s.ops.stopping.Load() || st.leaseEnded() }) {
 		s.logRequest(requestLog{Event: stackRetestEvent, Route: stackAccountTestsPath, Error: errStackTestsBusy})
 		return
 	}
@@ -204,8 +206,8 @@ func (s *server) retestHeld(accountID, vendor, credentialType, protocol string, 
 }
 
 // takeTestSlot takes one of the stackTestsMax test slots, waiting up to stackRetestSlotWait for one; the caller gives
-// it back.
-func (s *server) takeTestSlot() bool {
+// it back. It gives up as soon as stop says so, looked at before each wait.
+func (s *server) takeTestSlot(stop func() bool) bool {
 	st := s.stack
 	// Wall time: the wait is real whatever clock the stack reads.
 	deadline := time.Now().Add(stackRetestSlotWait)
@@ -214,7 +216,7 @@ func (s *server) takeTestSlot() bool {
 			return true
 		}
 		st.testsRunning.Add(-1)
-		if !time.Now().Before(deadline) {
+		if stop() || !time.Now().Before(deadline) {
 			return false
 		}
 		time.Sleep(time.Second)

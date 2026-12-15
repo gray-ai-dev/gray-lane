@@ -55,7 +55,7 @@ import { keepRequestAlive } from "./background.ts";
 import { bootDiskClient, LaneBootBox } from "./boot-intake.ts";
 import { LanePairCopy, pairDiskClient } from "./pair-copy.ts";
 import { laneStackService, type LaneStackOptions, type StackConfigService } from "./stack-service.ts";
-import { BridgeLiveness, DispatchNoAttemptTracker, EntryRefusalTracker } from "./observability.ts";
+import { BridgeLiveness, DispatchNoAttemptTracker, EntryRefusalTracker, VideoReadRefusals } from "./observability.ts";
 import { PolicyStepAdmission, type PolicyAdmissionLimits } from "./policy-admission.ts";
 import {
   LANE_BODY_RAW_MAX_BYTES,
@@ -677,6 +677,8 @@ export interface LaneProcessState extends LaneState {
   readonly refusals: EntryRefusalTracker;
   /** Aggregate 0-attempt dispatch refusals, closed words and counts only (signed `GET /v1/aci/entry-refusals`). */
   readonly dispatchNoAttempt: DispatchNoAttemptTracker;
+  /** Video-read refusals since this boot, exported as counts only (signed `GET /v1/aci/entry-refusals` `video_reads`). */
+  readonly videoReadRefusals: VideoReadRefusals;
   /** Records the local partner relay's `X-Gray-Max-Body-Bytes` header (clamped to `[4 MiB, 32 MiB]`). */
   readonly observeRelayMaxBodyBytes: (headerValue: string | null) => void;
   /** Records a known egress `-max-body-bytes` cap (e.g., 4 MiB after an old-egress binary refusal). */
@@ -836,6 +838,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
   const debtMode = new LaneDebtMode();
   const refusals = new EntryRefusalTracker();
   const dispatchNoAttempt = new DispatchNoAttemptTracker();
+  const videoReadRefusals = new VideoReadRefusals();
   const policyAdmission = new PolicyStepAdmission(options.policyAdmissionLimits);
   const onBridgeOk = (at: number): void => bridgeLiveness.recordOk(at);
   const credentials = new RelayCredentialStore({ intakeKey, keys: relayKeys, keysetDigest: keyset.digest, ...(vaultSettings === null ? {} : { leaseGated: true }) });
@@ -1123,6 +1126,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     debtMode,
     refusals,
     dispatchNoAttempt,
+    videoReadRefusals,
     observeRelayMaxBodyBytes,
     noteEgressMaxBodyBytes,
     observedRelayMaxBodyBytes: () => observedRelayMax,

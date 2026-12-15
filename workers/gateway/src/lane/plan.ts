@@ -63,9 +63,9 @@ export interface DecisionInput {
   /** The body named `models`: the field is left out of every upstream body (`parsed.strip`). */
   readonly stripModels: boolean;
   /**
-   * The body named `provider`, the customer's routing preference, which `Preference.take` took out of the
-   * parse: the field is left out of every upstream body too. Never in the lane, which refuses such a body
-   * (`laneRoutingInBody`): its rewrite policy has no op that removes it.
+   * The body named `provider`, the customer's routing preference, which @gray/routing `takeRequestRouting` took out of the
+   * parse: the field is left out of every upstream body too. The lane removes it by a declared op (`remove_member
+   * /provider`), except from a Gemini body, which it sends as received and so refuses (`laneRoutingInBody`).
    */
   readonly stripProvider?: boolean;
   /**

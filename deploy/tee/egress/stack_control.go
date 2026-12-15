@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,10 +39,10 @@ const (
 	stackBinaryContentType = "application/octet-stream"
 	// stackBinaryMetaMax bounds the JSON metadata prefix of a binary registration.
 	stackBinaryMetaMax = 256 << 10
-	// stackBinaryZeroCopyMaxSlack bounds the non-payload bytes (header + metadata + any chunked
-	// over-allocation) a binary registration may retain in body's backing array without trim-cloning.
-	// Normal Content-Length registrations (~300 B..2 KiB metadata) stay zero-copy; larger metadata
-	// blocks or chunked capacity doubling are trim-cloned so they cannot pin oversized arrays.
+	// stackBinaryZeroCopyMaxSlack bounds the non-payload bytes (header + metadata + the doubling's spare
+	// capacity) a chunked binary registration may retain in its frame's backing array without trim-cloning
+	// (readChunkedBinaryRegistration). A Content-Length registration never has any: its payload is read into
+	// a buffer of its own (readBinaryRegistration).
 	stackBinaryZeroCopyMaxSlack = 8 << 10
 	// maxStackIDBytes bounds an account or proxy id; both are the control plane's opaque ids (§9 E), and both
 	// go into every attempt record.
@@ -483,6 +484,104 @@ func registrationContentType(h http.Header) (binaryMode bool, ok bool) {
 	}
 }
 
+// readBinaryRegistration reads a binary registration ([4-byte big-endian metaLen][metadata][received]) under the
+// in-flight body budget. It returns the metadata, the received bytes, what the stack budget charges for received's
+// backing array, the bytes read, a release that gives the body budget back (never nil, defer it at once) and a
+// refusal code ("" when the frame is whole).
+//
+// With a Content-Length (the entry always sends one, stack.ts encodeStackBinaryRegistration) the prefix and metadata
+// are read first and received straight into a buffer of its exact size: the payload is in memory once, and the body
+// budget holds every byte read. The whole frame used to be read into one buffer and received cloned out of it when
+// more than stackBinaryZeroCopyMaxSlack of other bytes sat in it (metadata past ~8 KiB, as many passthrough headers
+// make): a second copy of up to -max-body-bytes, outside every budget and live beside the frame until register, so
+// four of them could pass -memory-limit. A chunked frame cannot be split by size before it is read; see
+// readChunkedBinaryRegistration.
+func (s *server) readBinaryRegistration(r *http.Request) (meta, received []byte, receivedBytes, readBytes int64, release func(), code string) {
+	limit := int64(4) + stackBinaryMetaMax + s.cfg.maxBodyBytes
+	if r.ContentLength < 0 {
+		return s.readChunkedBinaryRegistration(r, limit)
+	}
+	if r.ContentLength > limit {
+		return nil, nil, 0, 0, noopRelease, errBodyTooLarge
+	}
+	if r.Body == nil || r.ContentLength < 4 {
+		return nil, nil, 0, 0, noopRelease, errStackControlInvalid
+	}
+	hold := &bodyHold{budget: &s.bodyBudget, largeGate: &s.largeBodies}
+	if r.ContentLength > largeBodyThresholdBytes && !hold.acquireLargeSlot() {
+		return nil, nil, 0, 0, noopRelease, errEgressLimit
+	}
+	if !hold.grow(r.ContentLength) {
+		hold.free()
+		return nil, nil, 0, 0, noopRelease, errEgressLimit
+	}
+	release = sync.OnceFunc(hold.free)
+	readPart := func(n int64) ([]byte, string) {
+		part := make([]byte, n)
+		got, err := io.ReadFull(r.Body, part)
+		readBytes += int64(got)
+		return part, bodyReadCode(err)
+	}
+	prefix, code := readPart(4)
+	if code != "" {
+		return nil, nil, 0, readBytes, release, code
+	}
+	metaLen := int64(binary.BigEndian.Uint32(prefix))
+	if metaLen == 0 || metaLen > stackBinaryMetaMax || r.ContentLength-4 < metaLen {
+		return nil, nil, 0, readBytes, release, errStackControlInvalid
+	}
+	payloadLen := r.ContentLength - 4 - metaLen
+	if payloadLen > s.cfg.maxBodyBytes {
+		return nil, nil, 0, readBytes, release, errBodyTooLarge
+	}
+	if meta, code = readPart(metaLen); code != "" {
+		return nil, nil, 0, readBytes, release, code
+	}
+	if received, code = readPart(payloadLen); code != "" {
+		return nil, nil, 0, readBytes, release, code
+	}
+	return meta, received, payloadLen, readBytes, release, ""
+}
+
+// readChunkedBinaryRegistration is readBinaryRegistration for a body without a Content-Length: the frame is read
+// whole (its buffer grows by doubling), then split. Received stays in the frame's buffer when at most
+// stackBinaryZeroCopyMaxSlack of it is other bytes (empty received drops every pointer into it). Otherwise the
+// metadata and received are trimmed out by a clone the body budget is charged for before it is made (503 egress_limit
+// when it does not fit, never an allocation outside the budget), and the frame's share goes back as soon as the clone
+// holds the bytes.
+func (s *server) readChunkedBinaryRegistration(r *http.Request, limit int64) (meta, received []byte, receivedBytes, readBytes int64, release func(), code string) {
+	body, readBytes, bodyRelease, err := s.readRequestBody(r, limit)
+	if code := bodyReadCode(err); code != "" {
+		bodyRelease()
+		return nil, nil, 0, readBytes, noopRelease, code
+	}
+	if len(body) < 4 {
+		return nil, nil, 0, readBytes, bodyRelease, errStackControlInvalid
+	}
+	metaLen := int64(binary.BigEndian.Uint32(body[:4]))
+	if metaLen == 0 || metaLen > stackBinaryMetaMax || int64(len(body)-4) < metaLen {
+		return nil, nil, 0, readBytes, bodyRelease, errStackControlInvalid
+	}
+	meta, received = body[4:4+metaLen], body[4+metaLen:]
+	if int64(len(received)) > s.cfg.maxBodyBytes {
+		return nil, nil, 0, readBytes, bodyRelease, errBodyTooLarge
+	}
+	switch {
+	case len(received) == 0:
+		return meta, []byte{}, 0, readBytes, bodyRelease, ""
+	case cap(body)-len(received) <= stackBinaryZeroCopyMaxSlack:
+		return meta, received[:len(received):len(received)], int64(cap(body)), readBytes, bodyRelease, ""
+	}
+	cloneHold := &bodyHold{budget: &s.bodyBudget}
+	if !cloneHold.grow(metaLen + int64(len(received))) {
+		bodyRelease()
+		return nil, nil, 0, readBytes, noopRelease, errEgressLimit
+	}
+	meta, received = bytes.Clone(meta), bytes.Clone(received)
+	bodyRelease()
+	return meta, received, int64(cap(received)), readBytes, sync.OnceFunc(cloneHold.free), ""
+}
+
 func (s *server) putRequest(rec *responseRecorder, r *http.Request, rid string, entry *requestLog) {
 	refuse := func(code string) {
 		entry.Error = code
@@ -499,47 +598,18 @@ func (s *server) putRequest(rec *responseRecorder, r *http.Request, rid string, 
 		receivedBytes int64
 	)
 	if binaryMode {
-		limit := int64(4) + stackBinaryMetaMax + s.cfg.maxBodyBytes
-		body, readBytes, release, err := s.readRequestBody(r, limit)
+		metaBytes, payload, payloadBytes, readBytes, release, code := s.readBinaryRegistration(r)
 		defer release()
 		entry.RequestBytes = readBytes
-		if code := bodyReadCode(err); code != "" {
+		if code != "" {
 			refuse(code)
-			return
-		}
-		if len(body) < 4 {
-			refuse(errStackControlInvalid)
-			return
-		}
-		metaLen := binary.BigEndian.Uint32(body[:4])
-		if metaLen == 0 || int64(metaLen) > stackBinaryMetaMax || int64(len(body)-4) < int64(metaLen) {
-			refuse(errStackControlInvalid)
-			return
-		}
-		metaBytes := body[4 : 4+metaLen]
-		rawReceived := body[4+metaLen:]
-		if int64(len(rawReceived)) > s.cfg.maxBodyBytes {
-			refuse(errBodyTooLarge)
 			return
 		}
 		if checkStrictJSON(metaBytes) != nil || !decodeControl(metaBytes, &meta) {
 			refuse(errStackControlInvalid)
 			return
 		}
-		// Keep rawReceived zero-copy only when non-payload backing-array slack is <= 8 KiB.
-		// Empty payloads drop any interior pointer into body; larger metadata blocks or chunked
-		// over-allocations are trim-cloned. stackBudget is charged the true retained backing bytes.
-		switch {
-		case len(rawReceived) == 0:
-			received = []byte{}
-			receivedBytes = 0
-		case cap(body)-len(rawReceived) > stackBinaryZeroCopyMaxSlack:
-			received = bytes.Clone(rawReceived)
-			receivedBytes = int64(cap(received))
-		default:
-			received = rawReceived[:len(rawReceived):len(rawReceived)]
-			receivedBytes = int64(cap(body))
-		}
+		received, receivedBytes = payload, payloadBytes
 	} else {
 		// Legacy JSON (received_b64) framing is capped at 4 MiB decoded even when -max-body-bytes is
 		// higher: encoding/json + base64 decode of a 32 MiB JSON registration allocates ~245 MiB

@@ -307,7 +307,7 @@ export interface RoutingState {
   routingGroup: string;
 /**
  * The customer's routing preference (routing.rs `Preference`): as the request stated it (body or header,
- * `Preference.take`) until `afterBody` layers it over its key's and its workspace's defaults (`Call.preference`).
+ * @gray/routing `takeRequestRouting`) until `afterBody` layers it over its key's and its workspace's defaults (`Call.preference`).
  * It narrows and orders the routes of every model the request lists.
  */
   preference: Preference;
@@ -319,7 +319,7 @@ export interface RoutingState {
   stripRouting: boolean;
 /**
  * The parameters the request routes by (docs/utility-routing.md "Request parameters", `resolveRoutingParams`): what
- * it states in the body's `routing` or the `x-gray-routing-params` header, over its preset and the snapshot's policy;
+ * it states in the body's `routing` or the `x-gray-routing` header's routing members, over its preset and the snapshot's policy;
  * the policy's standard preset until the body is read.
  */
   routingParams: RoutingParams;

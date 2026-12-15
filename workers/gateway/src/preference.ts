@@ -336,17 +336,19 @@ export function modelCheckUnpinned(): ApiError {
   return new ApiError(400, "model_check_unpinned");
 }
 
-/** The answer to a request whose own preference (`Preference.take`, `fromHeader`) is refused with `code`: `routing_invalid` or `routing_ambiguous`, 400 (`unreadable_preference`). */
+/** The answer to a request whose own preference (a model string's tag, `takeTags`) is refused with `code`: `routing_invalid` or `routing_ambiguous`, 400 (`unreadable_preference`). */
 export function unreadablePreference(code: "routing_invalid" | "routing_ambiguous"): ApiError {
   return new ApiError(400, code);
 }
 
 /**
- * 400 for a request whose routing parameters `takeRouting` refused: `routing_invalid` or `routing_ambiguous`, with its
- * message naming the member (public_errors.rs `routing_refused`, docs/utility-routing.md "Request parameters").
+ * 400 for a request whose routing @gray/routing `takeRequestRouting` refused: `routing_invalid` or `routing_ambiguous`,
+ * with its message naming the member (public_errors.rs `routing_refused`, docs/utility-routing.md "Request parameters"),
+ * or the catalog's sentence where it names none (null: a preference's refusal, `unreadable_preference`).
  */
-export function routingRefused(code: "routing_invalid" | "routing_ambiguous", message: string): ApiError {
-  return new ApiError(400, code).withMessage(message);
+export function routingRefused(code: "routing_invalid" | "routing_ambiguous", message: string | null): ApiError {
+  const error = new ApiError(400, code);
+  return message === null ? error : error.withMessage(message);
 }
 
 /** From this value on a best value is written with its power of ten (public_errors.rs `SCIENTIFIC_FROM`). */

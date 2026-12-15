@@ -1903,7 +1903,7 @@ async function entryRefusalsRoute(request: Request, env: LaneGatewayEnv, url: UR
   }
   return aciJson(
     200,
-    { boot_ms: state.bridgeLiveness.bootedAtMs, refusals: state.refusals.snapshot(), dispatch_no_attempt: state.dispatchNoAttempt.snapshot() },
+    { boot_ms: state.bridgeLiveness.bootedAtMs, refusals: state.refusals.snapshot(), dispatch_no_attempt: state.dispatchNoAttempt.snapshot(), video_reads: state.videoReadRefusals.snapshot() },
     state.keysetDigest,
     { "cache-control": "no-store" },
   );

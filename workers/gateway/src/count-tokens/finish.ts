@@ -11,6 +11,7 @@ import { confidentialContent } from "../content.ts";
 import { addReceiptEvents, bodyHashOf, laneSafeRecord } from "../lane/hooks.ts";
 import { bindLateInners } from "../lane/peer-inner.ts";
 import { peerRelayKeysOf, persistReceipts, retentionOf } from "../lane/receipts.ts";
+import { flushSinks } from "../lane/remote/sinks.ts";
 import { failureNames } from "../lane/run-common.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import { emitRecord, recordDelivery, type RequestRecord } from "../sinks.ts";
@@ -50,6 +51,10 @@ export function scheduleFinish(run: CountRunCore, record: RequestRecord, finishe
         service: run.deps.service,
         delivery,
       });
+      // The lane's sinks buffer (lane/remote/sinks.ts): the count's point exists only from the record on, so the
+      // flush goes after it, as in inference/record.ts and apis/record.ts. `deps.sinks` is the request's
+      // `RemoteSinks`; `io.sinks` (Outbound) has no `flush`. Without this every count's point was lost (2026-12-15).
+      if (lane !== null) await flushSinks(run.deps.sinks as unknown as { flush?: () => Promise<unknown> }, run.requestId);
     } catch (error) {
       emitStructuredLog({ level: "error", event: "count_tokens_finish_failed", request_id: run.requestId, ...failureNames(error) }, { stream: "error" });
     } finally {

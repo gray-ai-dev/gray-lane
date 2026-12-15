@@ -1687,6 +1687,13 @@ func (cs *clientStream) frameScratchBufferLen(maxFrameSize int) int {
 // frameScratchBufferLen(maxFrameSize), thus the "infinity pool" should never be used.
 // It exists mainly as a safety measure, for potential future increases in max buffer size.
 var bufPools [7]sync.Pool // of *[]byte
+
+// putClearedBuf zeroes a request body scratch buffer before it goes back to its pool. Gray: the buffer held the
+// request body (customer prompts); the pool keeps none of it for the next borrower.
+func putClearedBuf(index int, bp *[]byte) {
+	clear(*bp)
+	bufPools[index].Put(bp)
+}
 func bufPoolIndex(size int) int {
 	if size <= 16384 {
 		return 0
@@ -1718,11 +1725,11 @@ func (cs *clientStream) writeRequestBody(req *ClientRequest) (err error) {
 	var buf []byte
 	index := bufPoolIndex(scratchLen)
 	if bp, ok := bufPools[index].Get().(*[]byte); ok && len(*bp) >= scratchLen {
-		defer bufPools[index].Put(bp)
+		defer putClearedBuf(index, bp) // Gray
 		buf = *bp
 	} else {
 		buf = make([]byte, scratchLen)
-		defer bufPools[index].Put(&buf)
+		defer putClearedBuf(index, &buf) // Gray
 	}
 
 	var sawEOF bool

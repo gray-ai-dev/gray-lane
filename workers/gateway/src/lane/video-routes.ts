@@ -306,7 +306,12 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
   if (over !== null) throw over;
   // The workspace's reads, after the key's live revocation, so a revoked key is told 401 rather than 429.
   const read = videoReads.take(key.workspaceId, clock());
-  if (!read.allowed) throw videoReadRefusal(read.retryAfterSeconds);
+  if (!read.allowed) {
+    // Counted on the boot's state, beside the boot_ms the entry's signed refusal read carries (entry.ts
+    // `/v1/aci/entry-refusals` `video_reads`), so a new boot starts the count again.
+    deps.lane.state.videoReadRefusals?.record(key.workspaceId);
+    throw videoReadRefusal(read.retryAfterSeconds);
+  }
 
   // 3. Variant validation and job lookup (nonexistent and unauthorized jobs return identical 404 video_not_found).
   let variant: string | null = null;
