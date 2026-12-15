@@ -1,4 +1,5 @@
 import { LANE_PROTOCOLS, type LaneEndpoint, type UpstreamAuth } from "@gray/control";
+import { modelPublisher, officialFor, trustedHostOf } from "@gray/lane/trusted-hosts";
 import type { Protocol } from "@gray/protocol";
 import { capabilityWords, type Capabilities } from "./capabilities.ts";
 import { ENTRY_ENDPOINT_PROTOCOLS, entryEndpointRoute } from "./endpoint-route.ts";
@@ -221,6 +222,17 @@ export interface GatewayRouteRecord {
   readonly protocol: Protocol;
   readonly url: string;
   /**
+   * The trusted-host registry's id of the host `url` reaches (@gray/lane `trustedHostOf`: `official` for an official
+   * vendor host, else a specialist host's id), or null for a host on no row or a URL rule A would not compare. Derived
+   * from `url` alone when the view is made, never from a name or string a provider states; nothing stores it.
+   */
+  readonly trustedHostId: string | null;
+  /**
+   * Whether `url` reaches an official host of the publisher of `model` (@gray/lane `officialFor`, the publisher the
+   * model ID's prefix): an official OpenAI host routed for an Anthropic model has `trustedHostId` `official` and this false.
+   */
+  readonly officialHost: boolean;
+  /**
    * `protocol_native`, `bearer`, or the confidential lane's `lane_relay`. A lane route's stored
    * credential is the sentinel `lane:<relay_id>` sealed under the master key (ciphertext); the lane
    * reads its relay from `lane`, never from the credential (D107).
@@ -274,8 +286,17 @@ export interface GatewayRouteRecord {
   readonly trafficUntil?: number;
   /** The tag of a route whose supplier workspace has a public handle (`SnapshotRoute.tag`). Absent: an anonymous supplier's route. */
   readonly tag?: RouteTag;
-  /** True when live route availability marks this route down (`SnapshotRoute.availabilityDown`). */
+  /**
+   * True when live route availability marks this route down (`SnapshotRoute.availabilityDown`, while
+   * ROUTE_AVAILABILITY_ENFORCE is on) or its model check holds it (`SnapshotRoute.modelCheckHeld`, always): either way
+   * customer traffic skips it and pinned model checks still reach it.
+   */
   readonly availabilityDown?: true;
+  /**
+   * True when the route's model check holds it (`SnapshotRoute.modelCheckHeld`), which also sets `availabilityDown`:
+   * it names why a request skipped the route (`model_check_held` rather than `route_availability_down`).
+   */
+  readonly modelCheckHeld?: true;
   /** Optional diagnostic evidence. Consumers must call stackSupplyObservationAt on each read. */
   readonly stackSupplyObservation?: SnapshotRoute["stackSupplyObservation"];
   /**
@@ -507,6 +528,8 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: num
     upstreamModel: r.mapping.upstream_model,
     protocol: r.mapping.protocol,
     url: r.url,
+    trustedHostId: trustedHostOf(r.url)?.hostId ?? null,
+    officialHost: officialFor(modelPublisher(r.mapping.requested_model) ?? "", r.url),
     auth: r.config.auth,
     credential: r.credential,
     capabilities: {
@@ -557,7 +580,12 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: num
     ...(r.trafficUntilMs === undefined ? {} : { trafficUntil: r.trafficUntilMs }),
     ...(observation ? { stackSupplyObservation: observation } : {}),
     ...(r.tag === undefined ? {} : { tag: r.tag }),
-    ...(enforceAvailability && r.availabilityDown === true ? { availabilityDown: true as const } : {}),
+    // A model check's hold rides the availability flag so every customer path that skips a down route (native,
+    // translated, listings) skips a held one too, with no second filter to keep in step. It does not wait for
+    // ROUTE_AVAILABILITY_ENFORCE: that switch gates live-traffic availability, a heuristic still in rollout, while an
+    // adverse model check is a confirmed finding (2026-12-15).
+    ...((enforceAvailability && r.availabilityDown === true) || r.modelCheckHeld === true ? { availabilityDown: true as const } : {}),
+    ...(r.modelCheckHeld === true ? { modelCheckHeld: true as const } : {}),
     ...(r.decliningSinceMs === undefined ? {} : { decliningSinceMs: r.decliningSinceMs }),
     ...(r.acceptedClients === undefined || r.acceptedClients.length === 0 ? {} : { acceptedClients: [...r.acceptedClients] }),
     ...(r.reservedFor === undefined ? {} : { reservedFor: r.reservedFor }),

@@ -10,6 +10,7 @@ import {
   laneJsonPoolBounds,
   laneRawBodyCap,
   largeBodyGate,
+  bodyIdleMs,
 } from "./body-limits.ts";
 import { warnLargeBodyConcurrencyRejected } from "./bridge-budgets.ts";
 import { platformTimers, type StreamTimers } from "../client.ts";
@@ -151,7 +152,7 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   // after `reserve` admits it, avoiding doubling reallocations and copies on 4–32 MiB peer hops.
   const read = await readBody(
     request,
-    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, reserve: jsonReserve.reserve, largeBody, whole: true },
+    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, idleMs: bodyIdleMs(cfg.requestBodyMs), reserve: jsonReserve.reserve, largeBody, whole: true },
     undefined,
   );
   if (!read.ok) {
@@ -209,7 +210,8 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
 /** `POST /v1/peer/hello`: `{nonce, report}`, read within PEER_HELLO_MAX_BYTES by the strict reader. */
 async function hello(request: Request, cfg: GatewayConfig, state: LaneProcessState, peer: PeerState): Promise<Response> {
   const refused = (code: keyof typeof PEER_HELLO_REFUSAL_STATUS): Response => aciJson(PEER_HELLO_REFUSAL_STATUS[code], { code }, state.keysetDigest);
-  const read = await readBody(request, { protocol: "anthropic_messages", limit: PEER_HELLO_MAX_BYTES, parseMax: PEER_HELLO_MAX_BYTES, rawMax: PEER_HELLO_MAX_BYTES, waitMs: cfg.requestBodyMs }, undefined);
+  // Read before any peer check: a sender that stops is cut at BODY_IDLE_MS, as every other body the lane reads.
+  const read = await readBody(request, { protocol: "anthropic_messages", limit: PEER_HELLO_MAX_BYTES, parseMax: PEER_HELLO_MAX_BYTES, rawMax: PEER_HELLO_MAX_BYTES, waitMs: cfg.requestBodyMs, idleMs: bodyIdleMs(cfg.requestBodyMs) }, undefined);
   if (!read.ok || read.body.tier === "C") return refused("peer_malformed");
   let value: Json;
   try {

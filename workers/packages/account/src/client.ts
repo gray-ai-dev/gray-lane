@@ -1,3 +1,4 @@
+import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { RPC_SURFACES, durableObjectOverloaded, durableObjectReset, type CallsOnly } from "@gray/config/gateway";
 import { sameShard, shardIndex, type Region, type ShardAddress } from "./address.ts";
 import type { AdmitInput, AdmitResult, CountInput, CountResult, ReleaseInput, ReleaseResult, SettleInput, SettleResult } from "./protocol.ts";
@@ -201,6 +202,9 @@ export async function admitWithRetry(o: {
       lastAttemptQuarantined = false;
       ended = { shard, how: "answered" };
       if (result.ok) o.counts.learn(o.workspace, shard.region, result.shardCount);
+      // The lane bridge's maintenance refusal (GRAY_MAINTENANCE): every shard answers the same while it is on, so the
+      // answer stands at once; only this exact refusal, every other `unavailable` tries the next shard as below.
+      if (isMaintenanceRefusal(result)) return { result, attempt, shard, degraded, home };
       // `unavailable`: this shard could not reach the root when it had to; another shard may not need to.
       if (!result.ok && result.code === "unavailable") {
         attempt++;

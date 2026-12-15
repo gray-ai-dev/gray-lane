@@ -53,6 +53,13 @@ export interface Listed {
   /** The best `agentTier` a single one of its routes reaches. */
   agentTier: number;
   /**
+   * The best `agentTier` a single route of each protocol reaches, by the route's own protocol: what `/v1/models` says of
+   * each native generation API (`endpoints[].agent_tier`). Gray admits a request only on one route that proved all it
+   * uses (resolution.ts, the combination check), so a client that streams with tools and asks for reasoning reads 3
+   * here; `capabilities` and `supported_parameters` pool every route and cannot say it.
+   */
+  readonly protocolTiers: Map<Protocol, number>;
+  /**
    * What a route's current report withdrew after confirming a failed check, which its next check, minutes later,
    * may give back (catalog.rs `recovering_capabilities`), as the snapshot's rebuild found it in force. Pooled like
    * `capabilities`; only configs a client keeps read it (the console's setup): listing, the model list and admission
@@ -140,14 +147,16 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
     if (!native && !translated) continue;
     let entry = models.get(model);
     if (entry === undefined) {
-      entry = { native: false, protocols: new Set(), rates: [], outputOverhead: 0, capabilities: new Set(), streams: false, agentTier: 0, recovering: new Set(), codingAgent: false, clients: new Set(), unrestricted: false };
+      entry = { native: false, protocols: new Set(), rates: [], outputOverhead: 0, capabilities: new Set(), streams: false, agentTier: 0, protocolTiers: new Map(), recovering: new Set(), codingAgent: false, clients: new Set(), unrestricted: false };
       models.set(model, entry);
     }
     if (r.acceptedClients !== undefined && r.acceptedClients.length > 0) for (const c of r.acceptedClients) entry.clients!.add(c);
     else entry.unrestricted = true;
     entry.native ||= native;
     entry.streams ||= r.capabilities.streaming;
-    entry.agentTier = Math.max(entry.agentTier, agentTier(r.capabilities.streaming, r.capabilities.tools, r.capabilities.reasoning));
+    const tier = agentTier(r.capabilities.streaming, r.capabilities.tools, r.capabilities.reasoning);
+    entry.agentTier = Math.max(entry.agentTier, tier);
+    entry.protocolTiers.set(r.protocol, Math.max(entry.protocolTiers.get(r.protocol) ?? 0, tier));
     entry.protocols.add(r.protocol);
     entry.rates.push(priced.rate);
     entry.outputOverhead = Math.max(entry.outputOverhead, r.outputOverheadTokens ?? 0);
@@ -347,9 +356,11 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     ...(listed.unrestricted === false && listed.clients !== undefined && listed.clients.size > 0
       ? { client_only: true, supported_clients: [...listed.clients].sort(compareUtf8) }
       : {}),
+    // A native generation API also says the best one route of it proved (`agent_tier`, `Listed.protocolTiers`). A translated
+    // one says nothing: its requests are admitted on another protocol's routes.
     endpoints: apis.map((p) =>
       listed.protocols.has(p)
-        ? sorted({ protocol: p, path: endpointPath(p, id, false) })
+        ? sorted({ protocol: p, path: endpointPath(p, id, false), ...(GENERATION.includes(p) ? { agent_tier: listed.protocolTiers.get(p) ?? 0 } : {}) })
         : sorted({ protocol: p, path: endpointPath(p, id, false), translated: true }),
     ),
   });

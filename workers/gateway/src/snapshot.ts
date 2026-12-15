@@ -204,8 +204,10 @@ export interface RouteRecord {
    * `releaseOutdated` alone.
    */
   readonly trafficUntil?: number;
-  /** True when live route availability marks this route down (`GatewayRouteRecord.availabilityDown`). */
+  /** True when live route availability marks this route down, or its model check holds it (`GatewayRouteRecord.availabilityDown`). */
   readonly availabilityDown?: true;
+  /** True when the route's model check holds it (`GatewayRouteRecord.modelCheckHeld`); `availabilityDown` is then set too. */
+  readonly modelCheckHeld?: true;
   /**
    * Since when its relay has declined every request for the model (`GatewayRouteRecord.decliningSinceMs`): listings drop
    * it, routing still tries it, and a model whose every eligible route carries it is told it is unavailable without a

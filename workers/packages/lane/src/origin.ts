@@ -67,13 +67,35 @@ export type OriginRefusalCode =
   | "unknown_host"
   | "path";
 
-/** The origins of the lane, by host. The only hosts a lane request may reach. */
-const VENDORS: Readonly<Record<string, { readonly vendor: OfficialVendor; readonly pathPrefix: string }>> = Object.freeze({
-  "api.anthropic.com": { vendor: "anthropic", pathPrefix: "/v1/" },
-  "api.openai.com": { vendor: "openai", pathPrefix: "/v1/" },
-  "chatgpt.com": { vendor: "chatgpt", pathPrefix: "/backend-api/codex/" },
-  ...Object.fromEntries(OPENAI_COMPATIBLE_VENDORS.map((v) => [v.host, { vendor: v.id, pathPrefix: v.pathPrefix }])),
-});
+/** Why a URL names no host that can be compared: every refusal of rule A but the host and path ones. */
+export type UpstreamUrlRefusalCode = Exclude<OriginRefusalCode, "unknown_host" | "path">;
+
+/** A URL whose host can be compared as written: the parsed URL, its host lower case, no trailing dot. */
+export interface UpstreamUrl {
+  readonly ok: true;
+  readonly parsed: URL;
+}
+
+/** One official origin of the lane: its host, its vendor, and the path prefix every URL on it is under. */
+export interface OfficialOriginRow {
+  readonly host: string;
+  readonly vendor: OfficialVendor;
+  readonly pathPrefix: string;
+}
+
+/**
+ * The origins of the lane, in order: the first three, then the OpenAI-compatible table's. The only hosts a lane
+ * request may reach; the trusted-host registry's `official` rows are these hosts (trusted-hosts.ts).
+ */
+export const OFFICIAL_ORIGINS: readonly OfficialOriginRow[] = Object.freeze([
+  { host: "api.anthropic.com", vendor: "anthropic", pathPrefix: "/v1/" },
+  { host: "api.openai.com", vendor: "openai", pathPrefix: "/v1/" },
+  { host: "chatgpt.com", vendor: "chatgpt", pathPrefix: "/backend-api/codex/" },
+  ...OPENAI_COMPATIBLE_VENDORS.map((v) => ({ host: v.host, vendor: v.id, pathPrefix: v.pathPrefix })),
+] satisfies OfficialOriginRow[]);
+
+/** The origins by host. */
+const VENDORS: Readonly<Record<string, OfficialOriginRow>> = Object.freeze(Object.fromEntries(OFFICIAL_ORIGINS.map((o) => [o.host, o])));
 
 /** Space, the C0 controls and DEL: characters the URL parser strips or encodes rather than keeps. */
 const CONTROL_OR_SPACE = /[\u0000-\u0020\u007f]/;
@@ -82,10 +104,12 @@ const CONTROL_OR_SPACE = /[\u0000-\u0020\u007f]/;
 const NON_ASCII = /[^\u0021-\u007e]/;
 
 /**
- * Check that `url` names an official vendor origin, as rule A requires. Total: any string answers
- * with the origin or with a refusal, and nothing is thrown.
+ * The URL checks of rule A that come before the host is looked up (the list at the top of this file): `url` parses,
+ * is `https`, and its authority is plain ASCII with no escape, userinfo, port other than 443 or trailing dot, and the
+ * string holds no fragment, backslash, space or control character. Total: any string answers, nothing is thrown.
+ * `checkOfficialUpstream` and the trusted-host registry (`trustedHostOf`) read a URL's host only through this.
  */
-export function checkOfficialUpstream(url: string): OfficialOrigin | Refusal<OriginRefusalCode> {
+export function checkUpstreamUrl(url: string): UpstreamUrl | Refusal<UpstreamUrlRefusalCode> {
   if (typeof url !== "string" || url.length === 0) return refusal("not_a_url", "the upstream URL is not a non-empty string");
   if (CONTROL_OR_SPACE.test(url)) {
     return refusal("control_character", "the upstream URL holds a space, a control character or a tab; the parser would strip or re-encode it");
@@ -116,6 +140,17 @@ export function checkOfficialUpstream(url: string): OfficialOrigin | Refusal<Ori
   if (parsed.protocol !== "https:") return refusal("scheme", "the upstream URL is not https");
   if (parsed.port !== "") return refusal("port", "the upstream URL names a port other than 443");
   if (parsed.hostname.endsWith(".")) return refusal("trailing_dot", "the host ends with a dot");
+  return { ok: true, parsed };
+}
+
+/**
+ * Check that `url` names an official vendor origin, as rule A requires. Total: any string answers
+ * with the origin or with a refusal, and nothing is thrown.
+ */
+export function checkOfficialUpstream(url: string): OfficialOrigin | Refusal<OriginRefusalCode> {
+  const checked = checkUpstreamUrl(url);
+  if (!checked.ok) return checked;
+  const parsed = checked.parsed;
   const vendor = Object.hasOwn(VENDORS, parsed.hostname) ? VENDORS[parsed.hostname] : undefined;
   if (vendor === undefined) return refusal("unknown_host", "the host is not one of the lane's official vendor hosts");
   if (!parsed.pathname.startsWith(vendor.pathPrefix)) {

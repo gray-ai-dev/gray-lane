@@ -111,7 +111,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     owner: key.workspaceId,
     waitMs: cfg.requestBodyMs,
     ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
-    onLargeBodyRejected: () => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId),
+    onLargeBodyRejected: (reason) => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
   });
   const jsonReserve = budget.json;
   const handles = new HandleWatch();

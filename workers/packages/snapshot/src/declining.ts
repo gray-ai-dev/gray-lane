@@ -7,7 +7,8 @@
  * unavailable with reason `declining`. Routing is unchanged: the dispatcher still sends the route its fast pre-dial
  * try, and only a served attempt or a passing Gray check lists it again. A quiet spell never does (Brief 10 S2-b,
  * 2026-12-14: a 6 h lapse listed broken models again after hours nobody asked them). Console maintenance checks every
- * declining route within DECLINING_RECOVERY_CEILING_MS, so a route that serves again is listed again within it.
+ * declining route within DECLINING_RECOVERY_CEILING_MS, so a route that serves again is listed again within it. A
+ * client-restricted route has no check, so its own rule is `DecliningRestriction`.
  *
  * The one owner of the rule. Pure: the jobs rebuild reads each route's decline run from `request_logs` and asks here.
  */
@@ -35,20 +36,50 @@ export interface DeclineRun {
   readonly declines: number;
   readonly firstMs: number;
   readonly lastMs: number;
+  /**
+   * The run's declines of requests that were not Gray's own model checks (the check workspace, `DECLINE_RUNS_SQL` $3):
+   * their count and first and last time, or null when every decline of the run was a check. Absent (a reader without
+   * the split): every decline counts as a customer's. Only a client-restricted route is judged by it (`decliningVerdict`).
+   */
+  readonly customers?: { readonly declines: number; readonly firstMs: number; readonly lastMs: number } | null;
 }
 
 /** The rule's answer for a route: listed, or declining since the run's first decline. */
 export type DecliningVerdict = { readonly declining: false } | { readonly declining: true; readonly sinceMs: number };
 
 /**
+ * How a client-restricted route is judged (one whose relay serves named clients only: `accepted_clients`, declared on the
+ * route or in the relay's own settings, accepted-clients.ts). Gray sends it only the clients it accepts and never checks
+ * it (console maintenance skips restricted routes: its checks are not a client they accept). So:
+ * - Gray's own checks never count toward its run: a check the relay declined is a client it does not accept, not a sign
+ *   that it serves nobody (production 2026-12-14: 20 checks declined in a row held a Claude Code only relay's route);
+ * - nothing can check it back, so its verdict lapses `lapseMs` after the run's last counted decline (DECLINING_RECOVERY_
+ *   CEILING_MS, the bound an unrestricted declining route waits for its check). Routing never read the verdict; the
+ *   lapse lists the route again, and a decline from a client it accepts holds it again. The 30-minute availability lapse
+ *   of restricted routes (availability.ts B3) is the same answer to the same gap.
+ */
+export interface DecliningRestriction {
+  readonly lapseMs: number;
+}
+
+/**
  * Whether the route is declining at `nowMs`: its run reached `minDeclines` and its first decline is at least `minAgeMs`
  * old. No run (`null`: its last attempt was served or dialed), or a short or young run: listed. How long ago the run's
- * last decline came does not matter: only an attempt that is not a decline ends a run (`DECLINE_RUNS_SQL`).
+ * last decline came does not matter: only an attempt that is not a decline ends a run (`DECLINE_RUNS_SQL`). A
+ * client-restricted route (`restricted`) is judged by the run's customer declines alone, and lapses (`DecliningRestriction`).
  */
-export function decliningVerdict(run: DeclineRun | null, nowMs: number, rule: DecliningRule = DECLINING_RULE_DEFAULTS): DecliningVerdict {
-  if (run === null || run.declines < rule.minDeclines) return { declining: false };
-  if (nowMs - run.firstMs < rule.minAgeMs) return { declining: false };
-  return { declining: true, sinceMs: run.firstMs };
+export function decliningVerdict(
+  run: DeclineRun | null,
+  nowMs: number,
+  rule: DecliningRule = DECLINING_RULE_DEFAULTS,
+  restricted?: DecliningRestriction,
+): DecliningVerdict {
+  if (run === null) return { declining: false };
+  const counted = restricted === undefined || run.customers === undefined ? run : run.customers;
+  if (counted === null || counted.declines < rule.minDeclines) return { declining: false };
+  if (nowMs - counted.firstMs < rule.minAgeMs) return { declining: false };
+  if (restricted !== undefined && nowMs - counted.lastMs >= restricted.lapseMs) return { declining: false };
+  return { declining: true, sinceMs: counted.firstMs };
 }
 
 /**
@@ -86,14 +117,20 @@ export function declineRunsByKey(runs: readonly DeclineRun[]): ReadonlyMap<strin
  * cooling: a capacity state that clears by itself, answered by failover and 503 with Retry-After, never by unlisting.
  * It is no decline here, and like a pacing decline (`relay_pacing_declined`) it ends a run: the
  * relay has accounts for the model. An attempt of a gateway before `decline_status` has none and counts as a decline.
+ *
+ * Each run also gives its declines outside the workspace $3 names (Gray's model checks, @gray/model-check
+ * `MODEL_CHECK_WORKSPACE_ID`): `customer_declines` and their first and last time (null with none). A check's decline is
+ * still a decline for the run's bounds, and a check that is anything else still ends a run.
  */
 export const DECLINE_RUNS_SQL =
   "WITH a AS (SELECT r.created_ms AS t,x->>'endpoint_id' AS endpoint_id,x->>'model' AS model,x->>'protocol' AS protocol," +
-  "(x->>'code'='relay_declined' AND (x->>'decline_status') IS DISTINCT FROM '429') IS TRUE AS dec " +
+  "(x->>'code'='relay_declined' AND (x->>'decline_status') IS DISTINCT FROM '429') IS TRUE AS dec,r.workspace_id IS DISTINCT FROM $3::TEXT AS cust " +
   "FROM request_logs r CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.route_attempts)='array' THEN r.route_attempts ELSE '[]'::jsonb END) x " +
   "WHERE r.created_ms>=$1 AND ($2::TEXT[] IS NULL OR x->>'endpoint_id'=ANY($2::TEXT[]))), " +
   "o AS (SELECT endpoint_id,model,protocol,max(t) FILTER (WHERE NOT dec) AS last_other FROM a GROUP BY 1,2,3) " +
-  "SELECT a.endpoint_id,a.model,a.protocol,count(*)::BIGINT AS declines,min(a.t) AS first_ms,max(a.t) AS last_ms FROM a JOIN o USING (endpoint_id,model,protocol) " +
+  "SELECT a.endpoint_id,a.model,a.protocol,count(*)::BIGINT AS declines,min(a.t) AS first_ms,max(a.t) AS last_ms," +
+  "count(*) FILTER (WHERE a.cust)::BIGINT AS customer_declines,min(a.t) FILTER (WHERE a.cust) AS customer_first_ms,max(a.t) FILTER (WHERE a.cust) AS customer_last_ms " +
+  "FROM a JOIN o USING (endpoint_id,model,protocol) " +
   "WHERE a.dec AND a.endpoint_id IS NOT NULL AND a.model IS NOT NULL AND a.protocol IS NOT NULL AND a.t>COALESCE(o.last_other,-1) " +
   "GROUP BY 1,2,3 ORDER BY 1,2,3";
 
@@ -112,19 +149,21 @@ const DECLINE_RUNS_SAVEPOINT = "decline_runs";
  * transaction's own restored after it. `db` must be a transaction: the timeout is `SET LOCAL`. The read runs under its
  * own savepoint: a read that fails (past its timeout, or any other error) is rolled back to it, which restores the
  * timeout too, and the error is thrown with the caller's transaction still usable. The jobs rebuild reads in the
- * snapshot's own transaction, and a slow read must never stop a snapshot.
+ * snapshot's own transaction, and a slow read must never stop a snapshot. `checkWorkspaceId` is Gray's model-check
+ * workspace (@gray/model-check `MODEL_CHECK_WORKSPACE_ID`, passed by the callers, which depend on that package).
  */
 export async function readDeclineRuns(
   db: { query(sql: string, params?: readonly unknown[]): Promise<readonly object[]> },
   sinceMs: number,
-  endpointIds: readonly string[] | null = null,
+  endpointIds: readonly string[] | null,
+  checkWorkspaceId: string,
 ): Promise<DeclineRun[]> {
   await db.query(`SAVEPOINT ${DECLINE_RUNS_SAVEPOINT}`);
   let read: readonly object[];
   try {
     const [held] = (await db.query("SELECT current_setting('statement_timeout') AS t")) as readonly { readonly t: string }[];
     await db.query("SELECT set_config('statement_timeout', $1, true)", [String(DECLINE_RUNS_TIMEOUT_MS)]);
-    read = await db.query(DECLINE_RUNS_SQL, [sinceMs, endpointIds === null ? null : [...endpointIds]]);
+    read = await db.query(DECLINE_RUNS_SQL, [sinceMs, endpointIds === null ? null : [...endpointIds], checkWorkspaceId]);
     await db.query("SELECT set_config('statement_timeout', $1, true)", [held?.t ?? "0"]);
     await db.query(`RELEASE SAVEPOINT ${DECLINE_RUNS_SAVEPOINT}`);
   } catch (error) {
@@ -139,6 +178,9 @@ export async function readDeclineRuns(
     readonly declines: string | number;
     readonly first_ms: string | number;
     readonly last_ms: string | number;
+    readonly customer_declines: string | number;
+    readonly customer_first_ms: string | number | null;
+    readonly customer_last_ms: string | number | null;
   }[];
   return rows.map((r) => ({
     endpointId: r.endpoint_id,
@@ -147,5 +189,9 @@ export async function readDeclineRuns(
     declines: Number(r.declines),
     firstMs: Number(r.first_ms),
     lastMs: Number(r.last_ms),
+    customers:
+      Number(r.customer_declines) > 0 && r.customer_first_ms !== null && r.customer_last_ms !== null
+        ? { declines: Number(r.customer_declines), firstMs: Number(r.customer_first_ms), lastMs: Number(r.customer_last_ms) }
+        : null,
   }));
 }

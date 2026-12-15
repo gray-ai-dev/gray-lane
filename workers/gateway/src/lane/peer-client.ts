@@ -288,6 +288,16 @@ export interface PeerChannel {
 /** The codes of a channel peer that rests until its next signed attach (section 3.6, 3.7). */
 const SESSION_CODES = new Set(["peer_session_missing", "peer_session_refused"]);
 
+/**
+ * The reads an entry names on a hop: every word of PEER_END_READS this entry parses, except `fill_output`, which is the
+ * request's own (`PeerCallInput.fillOutput`, lane/fill-output-gate.ts) and never named on the follow-up.
+ */
+const READS_WITHOUT_FILL = PEER_END_READS.filter((word) => word !== "fill_output").join(",");
+const READS_WITH_FILL = PEER_END_READS.join(",");
+function requestReads(fillOutput: boolean): string {
+  return fillOutput ? READS_WITH_FILL : READS_WITHOUT_FILL;
+}
+
 /** The registry of one entry boot (section 4.3). */
 export class PeerRegistry implements LanePeerRegistry {
   readonly #deps: PeerRegistryDeps;
@@ -1502,7 +1512,7 @@ export class PeerCall implements LanePeerCall {
           "content-type": "application/json",
           "content-length": String(requestBody.byteLength),
           [PEER_HEADER]: header,
-          [PEER_READS_HEADER]: PEER_END_READS.join(","),
+          [PEER_READS_HEADER]: requestReads(input.fillOutput === true),
           ...(input.requestId === undefined ? {} : { [PEER_REQUEST_ID_HEADER]: input.requestId }),
         },
         body: requestBody,
@@ -1745,7 +1755,7 @@ async function peerFollowUp(target: FollowUpTarget, deps: FollowUpDeps, untilMs:
   try {
     const header = await signPeerEnvelope("attempts", envelope, deps.signer);
     // `attempts_trace` among the reads: a stack VM that serves it adds the attempt's trace once it is done.
-    const headers = { [PEER_HEADER]: header, [PEER_READS_HEADER]: PEER_END_READS.join(",") };
+    const headers = { [PEER_HEADER]: header, [PEER_READS_HEADER]: requestReads(false) };
     const response = await deps.egress(`${PEER_EGRESS_ORIGIN}/peer/${target.pin.digest}/v1/peer/attempts/${target.rid}`, { method: "GET", headers, signal: controller.signal });
     if (response.status !== 200 || response.headers.has("x-gray-peer-sent")) {
       await response.body?.cancel().catch(() => {});

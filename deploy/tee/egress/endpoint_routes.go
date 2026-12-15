@@ -124,9 +124,11 @@ type endpointRoutePlan struct {
 //  3. a method outside the vendor routes' set: egress_method_refused;
 //  4. a raw path validRawPath refuses, a remainder that starts with "//" (url.URL.RequestURI would make it an
 //     absolute-form target naming a host), or a remainder with a dot segment in any spelling (hasDotSegment; a server
-//     that resolves it would leave the row's path prefix): egress_path_refused; then the row, where it is first needed:
-//     none live is route_unknown (502); a remainder that does not start with the row's path prefix is
-//     egress_path_refused;
+//     that resolves it would leave the row's path prefix), or a remainder with an encoded separator (%2F, %5C) that
+//     is not a Bedrock converse path naming a profile ARN (bedrockARNSegment): egress_path_refused; then the row,
+//     where it is first needed: none live is route_unknown (502); a remainder that does not start with the row's path
+//     prefix, or an encoded separator on a row that is not a Bedrock runtime host with prefix "/" or whose region the
+//     ARN does not name (bedrockEncodedARNPath), is egress_path_refused;
 //  5. any x-gray-egress header: egress_spec_refused (the route kind has no proxy).
 //
 // The body's limits come after it, in serveEndpointRoute.
@@ -149,14 +151,22 @@ func (t *endpointRouteTable) plan(r *http.Request) (endpointRoutePlan, string) {
 		return plan, errMethodRefused
 	}
 	remainder := "/" + tail
-	if !validRawPath(path) || strings.HasPrefix(remainder, "//") || hasDotSegment(remainder) || hasEncodedSeparator(remainder) {
+	// An encoded separator is refused here, before the row, unless the remainder is a Bedrock converse path naming a
+	// profile ARN (bedrockARNSegment); that one is held to the row's host below.
+	encoded := hasEncodedSeparator(remainder)
+	if !validRawPath(path) || strings.HasPrefix(remainder, "//") || hasDotSegment(remainder) {
 		return plan, errPathRefused
+	}
+	if encoded {
+		if arn, _ := bedrockARNSegment(remainder); arn == "" {
+			return plan, errPathRefused
+		}
 	}
 	row := t.lookup(id)
 	if row == nil {
 		return plan, errRouteUnknown
 	}
-	if !strings.HasPrefix(remainder, row.pathPrefix) {
+	if !strings.HasPrefix(remainder, row.pathPrefix) || (encoded && !bedrockEncodedARNPath(row.host, row.pathPrefix, remainder)) {
 		return plan, errPathRefused
 	}
 	if len(r.Header.Values(egressHeader)) != 0 {

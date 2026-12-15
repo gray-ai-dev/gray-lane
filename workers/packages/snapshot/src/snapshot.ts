@@ -73,8 +73,9 @@ import { recoverSnapshot, type SnapshotPayload, type VerifyingKeys } from "./sig
  * - No upstream clients (the platform connects) and no 4096-entry cap on capacities (a server
  *   memory bound).
  * - A route's `behavioralScore` is null: ranking treats it as neutral, as the server treats a missing score ("A
- *   detector outage or missing score must never remove a valid route"). Model authenticity (@gray/model-check,
- *   milestone 1) moves no routing; the ModelTrace routing weight it replaced is no longer read.
+ *   detector outage or missing score must never remove a valid route"). Model authenticity (@gray/model-check) sets
+ *   no weight; the ModelTrace routing weight it replaced is no longer read. Since 2026-12-15 an adverse standing holds
+ *   the route back from customers instead (`modelCheckHeld`, `withModelCheckHolds`).
  *
  * The concurrency a route's supplier agreed to is published to the endpoint roots per capacity key
  * (one per endpoint, model and protocol, as the server keys capacity: inference.rs CapacityState),
@@ -197,6 +198,13 @@ export interface SnapshotRoute {
    * can still probe recovery.
    */
   readonly availabilityDown?: true;
+  /**
+   * True when the route's model check stands adverse (`not_model` or `mixed`, @gray/model-check `heldFromCustomers`)
+   * by the closed-hour rule the public catalog reads (`withModelCheckHolds`). The gateway sends it no customer request,
+   * whatever ROUTE_AVAILABILITY_ENFORCE says (gateway.ts `routeRecord`), while pinned model checks still reach it, so a
+   * later round can clear it. Absent: no adverse standing, or a route model checks do not cover.
+   */
+  readonly modelCheckHeld?: true;
   /** Opt-in diagnostic only. Never a traffic deadline or an availability decision. */
   readonly stackSupplyObservation?: StackSupplyObservation;
   /**
@@ -771,9 +779,10 @@ export interface SnapshotReader {
   /**
    * The routes of `endpointIds` whose relay declines every request for their model (src/declining.ts), keyed by
    * `declineRunKey(endpointId, model, protocol)`, each with the time it has done so since. A reader without it lists
-   * every route.
+   * every route. `restricted` holds the keys of the client-restricted routes (`acceptedClients`, the same key), judged
+   * by declining.ts `DecliningRestriction`.
    */
-  decliningRoutes?(endpointIds: readonly string[], nowMs: number): Promise<ReadonlyMap<string, number>>;
+  decliningRoutes?(endpointIds: readonly string[], nowMs: number, restricted: ReadonlySet<string>): Promise<ReadonlyMap<string, number>>;
   /**
    * Up to 4 recent verification rows per binding (`RECENT_ENDPOINT_VERIFICATIONS_SQL`, newest-first) for
    * `endpointIds`, used for the 2-consecutive-failed-checks availability rule. When omitted, `buildSnapshot`
@@ -1734,7 +1743,9 @@ export async function buildSnapshot(
     correlationOptions.previousRestrictedLapses !== undefined || correlationOptions.onRestrictedLapsesChange !== undefined;
   const previousRestrictedLapses = correlationOptions.previousRestrictedLapses ?? new Map<string, RestrictedRouteLapseState>();
   const decliningRoutes =
-    publishedEndpointIds.length > 0 && reader.decliningRoutes ? await reader.decliningRoutes(publishedEndpointIds, nowMs) : new Map<string, number>();
+    publishedEndpointIds.length > 0 && reader.decliningRoutes
+      ? await reader.decliningRoutes(publishedEndpointIds, nowMs, new Set(resolvedAcceptedClients.keys()))
+      : new Map<string, number>();
   const routeAvailability =
     publishedEndpointIds.length > 0 && reader.routeAvailability
       ? await reader.routeAvailability(publishedEndpointIds, nowMs, trackRestrictedLapses ? previousRestrictedLapses : undefined)
@@ -2099,6 +2110,54 @@ export function stackRouteNamesOnly(r: Pick<SnapshotRoute, "trafficUntilMs">): b
 /** Every route of `content`, those that serve streamed requests only (`streamedOnlyRoutes`) after the rest. */
 export function snapshotRoutes(content: Pick<SnapshotContent, "routes" | "streamedOnlyRoutes">): SnapshotRoute[] {
   return [...content.routes, ...(content.streamedOnlyRoutes ?? [])];
+}
+
+/**
+ * The rebuild's read of the routes held by their model check (`modelCheckHeldKeys`, gray-jobs src/model-check-holds.ts),
+ * done by `read` after the snapshot's own reads and apart from them, as the coding-agent results are: any failure of
+ * it is null, said as the warning `model_check_holds_unavailable`, and the rebuild keeps the previous snapshot's holds
+ * (`withModelCheckHolds`).
+ */
+export async function readModelCheckHolds(read: () => Promise<ReadonlySet<string>>, log: (line: Record<string, unknown>) => void): Promise<ReadonlySet<string> | null> {
+  try {
+    return await read();
+  } catch (error) {
+    log({ event: "model_check_holds_unavailable", level: "warn", detail: error instanceof Error ? error.message : String(error) });
+    return null;
+  }
+}
+
+/**
+ * Every route of `content` a model-check hold can apply to: `routes`, `streamedOnlyRoutes` and the routes reserved for a
+ * private pool (`poolRoutes`), which `snapshotRoutes` leaves out. The holds read and `withModelCheckHolds` take their
+ * routes from here, so a pool's reserved route is read and held like a public one.
+ */
+export type ModelCheckHoldContent = Pick<SnapshotContent, "routes" | "streamedOnlyRoutes" | "poolRoutes">;
+
+export function modelCheckHoldRoutes(content: ModelCheckHoldContent): SnapshotRoute[] {
+  return [...content.routes, ...(content.streamedOnlyRoutes ?? []), ...(content.poolRoutes ?? [])];
+}
+
+/**
+ * `content` with `modelCheckHeld` set on each route whose `offerKey` is in `held` and cleared on every other, in
+ * `routes`, `streamedOnlyRoutes` and `poolRoutes` alike. When the read failed (`held` null), each route keeps the hold
+ * a route of the same key had in `previous` (the last snapshot, every list, pool routes included; null: none): a failed
+ * read neither releases a held route to customers nor holds a new one. Each list keeps its routes and their order.
+ */
+export function withModelCheckHolds(content: SnapshotContent, held: ReadonlySet<string> | null, previous: ModelCheckHoldContent | null): SnapshotContent {
+  const keyOf = (r: SnapshotRoute) => offerKey(r.endpointId, r.mapping.requested_model, r.mapping.protocol);
+  const holds = held ?? new Set((previous === null ? [] : modelCheckHoldRoutes(previous)).filter((r) => r.modelCheckHeld === true).map(keyOf));
+  const mark = (routes: readonly SnapshotRoute[]): SnapshotRoute[] =>
+    routes.map((r) => {
+      const { modelCheckHeld: _was, ...rest } = r;
+      return holds.has(keyOf(r)) ? { ...rest, modelCheckHeld: true as const } : rest;
+    });
+  return {
+    ...content,
+    routes: mark(content.routes),
+    ...(content.streamedOnlyRoutes === undefined ? {} : { streamedOnlyRoutes: mark(content.streamedOnlyRoutes) }),
+    ...(content.poolRoutes === undefined ? {} : { poolRoutes: mark(content.poolRoutes) }),
+  };
 }
 
 /** The endpoints of `routes` whose kept coding-agent results a rebuild reads (gray-control `coding_agent_results`' argument): each once, in byte order. */

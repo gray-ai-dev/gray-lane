@@ -22,6 +22,7 @@ import {
   type BridgeRequestOf,
   type BridgeResponseOf,
   type BridgeSigner,
+  STACK_OBSERVE_COUNTERS,
 } from "@gray/lane-wire";
 import { laneNonceSpread } from "./nonces.ts";
 
@@ -46,7 +47,7 @@ import { laneNonceSpread } from "./nonces.ts";
  */
 
 /** Narrow rolling-upgrade downgrade reasons parsed from a 400 `bad_request` `stack.report` rejection. */
-export type StackReportDowngrade = "entry_refusals" | "login_telemetry";
+export type StackReportDowngrade = "entry_refusals" | "login_telemetry" | "observe_counters";
 
 /** Why a call could not be read as a result: transport or timeout, never a schema problem. */
 export class BridgeCallError extends Error {
@@ -151,7 +152,8 @@ function badRequestDetail(bytes: Uint8Array): string | null {
  * Returns non-null ONLY when EVERY Zod issue in `detail` is one of:
  * - top-level `unrecognized_keys: ["entry_refusals"]` (pre-Z23 bridge),
  * - `accounts[i].login` `unrecognized_keys: ["has_refresh_token"]` (pre-Z26 bridge), or
- * - `accounts[i].login.last.code` `invalid_value`/`invalid_enum_value` listing exactly the 6 legacy login codes.
+ * - `accounts[i].login.last.code` `invalid_value`/`invalid_enum_value` listing exactly the 6 legacy login codes, or
+ * - `counters` `unrecognized_keys` naming only observe counters (`STACK_OBSERVE_COUNTERS`, pre-R12 bridge).
  * Any unrelated issue, malformed-value error, or unexpected key returns `null` so real validation defects never downgrade.
  * A body or `detail` that names one member twice, or an `error` that names a target object's flag, returns `null` too
  * (`badRequestDetail`).
@@ -164,6 +166,7 @@ export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly St
     if (!Array.isArray(issues) || issues.length === 0 || issues.length > 2048) return null;
     let entryRefusals = false;
     let loginTelemetry = false;
+    let observeCounters = false;
     for (const issue of issues) {
       if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return null;
       const rec = issue as Record<string, unknown>;
@@ -195,6 +198,19 @@ export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly St
         continue;
       }
       if (
+        rec.code === "unrecognized_keys" &&
+        path.length === 1 &&
+        path[0] === "counters" &&
+        Array.isArray(rec.keys) &&
+        rec.keys.length > 0 &&
+        rec.keys.length <= STACK_OBSERVE_COUNTERS.length &&
+        new Set(rec.keys).size === rec.keys.length &&
+        rec.keys.every((key) => (STACK_OBSERVE_COUNTERS as readonly unknown[]).includes(key))
+      ) {
+        observeCounters = true;
+        continue;
+      }
+      if (
         (rec.code === "invalid_value" || rec.code === "invalid_enum_value") &&
         path.length === 5 &&
         path[0] === "accounts" &&
@@ -220,6 +236,7 @@ export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly St
     const out: StackReportDowngrade[] = [];
     if (entryRefusals) out.push("entry_refusals");
     if (loginTelemetry) out.push("login_telemetry");
+    if (observeCounters) out.push("observe_counters");
     return out.length > 0 ? out : null;
   } catch {
     return null;

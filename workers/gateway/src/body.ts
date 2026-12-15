@@ -77,6 +77,8 @@ export interface BodyLimits {
     readonly thresholdBytes: number;
     readonly acquire: () => boolean;
     readonly release?: () => void;
+    /** The body is in (or its read ended): the slot, kept for what comes after, no longer counts as reading. */
+    readonly read?: () => void;
     readonly error: () => ApiError;
     /**
      * The progress a read that holds a slot must make (lane/body-limits.ts LARGE_BODY_PROGRESS): from `graceMs` after it
@@ -574,6 +576,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     }
     // The body is in (or the read failed): the slot, if still held, is held for what comes after, not for an upload.
     stopSlotClock();
+    if (largeAcquired) limits.largeBody?.read?.();
   }
   let bytes: Uint8Array;
   if (buffer !== null) {

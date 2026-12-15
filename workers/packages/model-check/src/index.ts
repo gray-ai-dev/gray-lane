@@ -1,7 +1,8 @@
 /**
  * @gray/model-check: whether a route serves the model it declares, from what its detection methods found. A leaf
  * package (@gray/json only): stored text and caller-supplied times in, assessments out; no I/O, no clock, no randomness.
- * The caller owns probing, storage, scheduling and what routing does with an assessment (nothing, in M1).
+ * The caller owns probing, storage and scheduling; what routing does with a standing is this package's table
+ * (`modelCheckAdmission`: an adverse one holds the route back from customers, since 2026-12-15).
  *
  * A detection method keeps the contract `CheckMethod`: it folds its rounds into a state of its own and assesses it.
  * ModelTrace (@gray/modeltrace `modelTraceMethod`) is the first. A route's standing is its methods' fused (`fuse`): the
@@ -68,4 +69,5 @@ export {
   trafficDue,
   type LatestRound,
 } from "./schedule.ts";
+export { heldFromCustomers, MODEL_CHECK_ADMISSIONS, MODEL_CHECK_CALLERS, modelCheckAdmission, type ModelCheckAdmission, type ModelCheckCaller } from "./routing.ts";
 export { MODEL_CHECK_API_KEY_KID, MODEL_CHECK_USER_ID, MODEL_CHECK_USER_WALLET, MODEL_CHECK_WORKSPACE_ID, MODEL_CHECK_WORKSPACE_NAME, modelCheckKeyId } from "./identity.ts";

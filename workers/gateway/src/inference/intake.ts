@@ -194,7 +194,7 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     owner: key.workspaceId,
     waitMs: cfg.requestBodyMs,
     ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
-    onLargeBodyRejected: () => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId),
+    onLargeBodyRejected: (reason) => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
   });
   const jsonReserve = budget.json;
   // The client's upload and its spool are REQUEST_BODY_MS's, not the pre phase's.
@@ -588,7 +588,7 @@ export function atEntry(run: IntakeRun, error: ApiError): ApiError {
   const entry = run.deps.entryChat;
   if (entry === undefined || error.code !== "verifiable_routes_at_lane") return error;
   return error.withMessage(
-    `The routing preference \`verifiable: true\` asks for verifiable routes, which are served only at Gray's confidential VM address, ${entry.origin}, not at this one. Send the request there.`,
+    `The routing preference \`trusted_hosts: true\` keeps the request to trusted hosts, which are reached only through Gray's confidential VM address, ${entry.origin}, not this one. Send the request there.`,
   );
 }
 

@@ -3,6 +3,7 @@
  * attempt and a passed-over route as the record keeps them, the record itself, and the count of the request against
  * its key's minute.
  */
+import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { isLocationHint, type LocationHint } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf, type ClassifyContext } from "@gray/errors";
@@ -11,6 +12,7 @@ import { workspaceHome } from "../account.ts";
 import { bodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
 import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal, type KeyRateCount } from "../key-rate.ts";
+import { maintenanceError } from "../maintenance-mode.ts";
 import { STACK_BODY_MAX_BYTES, STACK_OVER_LIMIT_SKIP, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { responseHash } from "../lane/hooks.ts";
 import type { Route } from "../routes.ts";
@@ -66,7 +68,7 @@ export function atEntry(run: CountRunCore, error: ApiError): ApiError {
   const entry = run.deps.entryChat;
   if (entry === undefined || error.code !== "verifiable_routes_at_lane") return error;
   return error.withMessage(
-    `The routing preference \`verifiable: true\` asks for verifiable routes, which are served only at Gray's confidential VM address, ${entry.origin}, not at this one. Send the request there.`,
+    `The routing preference \`trusted_hosts: true\` keeps the request to trusted hosts, which are reached only through Gray's confidential VM address, ${entry.origin}, not this one. Send the request there.`,
   );
 }
 
@@ -262,6 +264,9 @@ export async function checkKeyRate(
   if (result.code === "revoked") {
     return { error: new ApiError(401, "api_key_revoked"), stage: "auth" };
   }
+  // The lane bridge's maintenance refusal (GRAY_MAINTENANCE): no count failure; where the count gates the answer, the
+  // maintenance answer, as key-rate.ts's; where it does not, the local answer stands as for any count not made.
+  if (isMaintenanceRefusal(result)) return failClosed ? { error: maintenanceError(), stage: "key_rate" } : null;
   if (failClosed || result.code === "unavailable" || result.code === "bad_request" || result.code === "moved") {
     // The entry's container log is readable outside the VM (deploy/tee/IMPLEMENTATION_NOTES.md §9.1): there the line
     // names neither the workspace nor the key, as key-rate.ts's.

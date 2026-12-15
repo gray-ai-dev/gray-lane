@@ -21,6 +21,7 @@ import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDe
 import { isolateAccountFaults } from "../account-faults.ts";
 import { isolateDeclines } from "../declines.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
+import { BEDROCK_ACCOUNT_REST_SAID, bedrockAccount, bedrockAccountPeers, isolateAccountRefusals, keyDigest } from "../lane/bedrock/route.ts";
 import { type Route, probeLeases, rankKeyOf } from "../routes.ts";
 import { attemptMeasures, attemptRouteCode, countedChecks, dispatchRecord, unbudgeted } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
@@ -29,7 +30,7 @@ import { AttemptEvidence, type FailedEnd, wantsJson } from "../traffic-evidence.
 import { hostOf, laneProviderFailure, laneRouteFilesNoRest, permitKey, provesImageOutput, relayOf } from "./attempt-pure.ts";
 import { type LaneAttemptRun, laneCodexRoute, laneStoreOffRoute, reportLaneNotSent, reportLanePick } from "./lane-attempt.ts";
 import { peerAttemptChecks, peerStreamTiming } from "./peer-end.ts";
-import { estimationPoint, throughputTokens } from "./settle-pure.ts";
+import { estimationPoint, speedSampled, throughputTokens } from "./settle-pure.ts";
 import { rankRegion } from "./stack-routes.ts";
 import { type AdmissionState, type RecordedDispatchSkip, rankingFeedAt } from "./state.ts";
 import type { Attempt, Dispatch, Prepared, Release, Uncommitted } from "./types.ts";
@@ -249,12 +250,18 @@ export function endAttempt(
   // be told from it: `throughputTokens`, docs/live-speed.md "Output speed"), a counted failure's kind.
   const released = freed?.outcome ?? outcome;
   const charged = released.kind === "success" && !answered && freed === null;
-  const tokens = charged
-    ? throughputTokens({ protocol: record.protocol, billed: attempt.outputTokens ?? 0, textOnly: attempt.textOnly === true, multiCandidate: attempt.multiCandidate === true, timed: ttft !== null, reasoning: attempt.gateReasoning, start: attempt.timing.contentStart ?? undefined })
-    : null;
+  // A model check, or a request that chose its routes, is no speed sample (`speedSampled`): its measure keeps latency,
+  // failure and session for availability and the circuit, with no time to first token and no throughput, so its
+  // record's route attempt shows no speed either ("what the page shows and what routing samples are one measurement").
+  // The attempt's own `ttftMs` in the record stays as measured.
+  const sampled = speedSampled(run.caller, run.routing.preference);
+  const tokens =
+    charged && sampled
+      ? throughputTokens({ protocol: record.protocol, billed: attempt.outputTokens ?? 0, textOnly: attempt.textOnly === true, multiCandidate: attempt.multiCandidate === true, timed: ttft !== null, reasoning: attempt.gateReasoning, start: attempt.timing.contentStart ?? undefined, observedBytes: attempt.observedOutputBytes })
+      : null;
   const measure: OutcomeMeasure = [
     elapsedMs,
-    ttft,
+    sampled ? ttft : null,
     tokens ?? 0,
     released.kind === "supplier_failure" ? (failure ?? "protocol") : null,
     // In session (r17, docs/utility-routing.md "The long record"): its route was the session's provider on this isolate
@@ -450,10 +457,42 @@ export function restRoute(run: AttemptRun, attempt: Attempt, reading: RestReadin
   if (inForce !== undefined) attempt.rest = inForce;
   const roots = run.io.endpointRoots;
   if (roots === null || untilMs <= sinceMs) return;
-  const routes = (run.routing.snapshot?.routes ?? []).filter((route) => route.endpointId === r.endpointId);
-  const filing = fileRest(roots, routes, r, known.key, decided, { sinceMs, untilMs, status: status ?? null, said: reading.said ?? null }, region, run.deps.cfg.endpointRootFileRestTimeoutMs);
+  const all = run.routing.snapshot?.routes ?? [];
+  const routes = all.filter((route) => route.endpointId === r.endpointId);
+  const window = { sinceMs, untilMs, status: status ?? null, said: reading.said ?? null };
+  const filing = fileRest(roots, routes, r, known.key, decided, window, region, run.deps.cfg.endpointRootFileRestTimeoutMs);
   run.admitting.restFilings.add(restRoots(routes, r, decided.scope), filing);
   run.ctx.waitUntil(filing);
+  // One AWS account is one failure domain (the Bedrock design adjustments, section 2 item 6; review F20, ruled
+  // 2026-12-15): an account-level rest of the whole endpoint at a Bedrock route rests every other endpoint whose profile
+  // ARN names the same account, whichever supplier workspace registered it. Each is filed under that endpoint's own
+  // scope, so its own answer ends it; the request's next acquire waits for these filings too, so its failover does not go
+  // to the same account. A route-wide or model-wide rest (a rate limit, one model's quota) says nothing about the account.
+  // A refused key (`auth`) spreads only once a second, different key of the account is refused while the first still
+  // rests (option (c) of the F20a review, ruled 2026-12-15): one dead key is that key's, and spreading it kept every peer
+  // rested for as long as the dead key stayed in Gray, re-filed at each of its refusals. Bedrock answers produce no
+  // account-wide `restricted`, `credit` or `quota` rest today; those spread at once when they appear.
+  if (decided.scope !== "endpoint") return;
+  const account = bedrockAccount(r);
+  if (account === null) return;
+  if (decided.cause === "auth") {
+    const refusals = run.deps.bedrockRefusals ?? isolateAccountRefusals;
+    if (!refusals.noteRefusedKey(account, keyDigest(attempt.credential), sinceMs, untilMs)) return;
+  }
+  const peers = bedrockAccountPeers(all, r);
+  if (peers.size === 0) return;
+  // Counts only: the account number names the supplier's AWS account and stays out of logs.
+  emitStructuredLog({ level: "warn", event: "bedrock_account_rest", endpoint_id: r.endpointId, cause: decided.cause, peer_endpoints: peers.size });
+  // A peer's rest says it rests with its account, not that its own key was refused (`said`; N1 of the F20a review).
+  const peerWindow = { ...window, said: BEDROCK_ACCOUNT_REST_SAID };
+  for (const peerRoutes of peers.values()) {
+    // The rest covers the peer's routes under its first route's credential generation and configuration (rests.ts
+    // `covers`); a snapshot holds one generation per endpoint, so that is every route of the peer.
+    const peer = peerRoutes[0]!;
+    const peerFiling = fileRest(roots, peerRoutes, peer, known.key, decided, peerWindow, rankRegion(run, peer), run.deps.cfg.endpointRootFileRestTimeoutMs);
+    run.admitting.restFilings.add(restRoots(peerRoutes, peer, decided.scope), peerFiling);
+    run.ctx.waitUntil(peerFiling);
+  }
 }
 
 /** Whether `route` is its request's session's established provider on this isolate now (`SessionStore.get`). */

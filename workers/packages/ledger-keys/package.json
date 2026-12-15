@@ -9,7 +9,8 @@
     "./credit-usage-spec": "./src/generated/credit-usage-spec.ts",
     "./owed-earnings": "./src/owed-earnings.ts",
     "./round-states": "./src/round-states.ts",
-    "./top-ups": "./src/top-ups.ts"
+    "./top-ups": "./src/top-ups.ts",
+    "./wallet-balance": "./src/wallet-balance.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

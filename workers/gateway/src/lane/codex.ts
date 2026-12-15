@@ -1,9 +1,10 @@
-import { asStr, get, isObject, type Json, parseStrict } from "@gray/json";
-import { type CanonicalEvent, ContentStartObserver, type ObservedContentStart, ProtocolError, ProtocolStreamDecoder, SseFrames, type StreamBillingObserver, jsonHeapBytes, jsonValueBytes, keepAlive, replaceJsonValue, sseData } from "@gray/protocol";
+import { asStr, get, isObject, type Json } from "@gray/json";
+import { type CanonicalEvent, ContentStartObserver, type ObservedContentStart, ProtocolError, ProtocolStreamDecoder, SseFrames, type StreamBillingObserver, jsonHeapBytes, jsonValueBytes, keepAlive, sseData } from "@gray/protocol";
 import { wholeAnswerWeight } from "../answer.ts";
 import type { ClientPresence } from "../client.ts";
 import type { StreamInspector } from "../gate.ts";
 import { MAX_CONSECUTIVE_KEEPALIVES, MAX_KEEPALIVE_BYTES, type PrimeGray, type PrimeLeft, type Retaining, type Uncommitted, type UncommittedClass, type UncommittedCode, UpstreamReader, eventStream, frameLimitSource, partialHasAnswerProgress, streamWeight } from "../relay.ts";
+import { filledOutput } from "../output-fill.ts";
 import type { AnswerShare, Retained } from "../retained.ts";
 
 /**
@@ -135,8 +136,6 @@ interface DoneItem {
   readonly bytes: Uint8Array;
 }
 
-const utf8Text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
 /** `output_index` as a non-negative safe integer, or undefined (ResponsesStateTap's rule). */
 function outputIndex(raw: Json | undefined): number | undefined {
   if (typeof raw === "bigint") return raw >= 0n && raw <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(raw) : undefined;
@@ -155,24 +154,9 @@ export function backfilled(response: Json, bytes: Uint8Array, done: ReadonlyMap<
   if (done.size === 0 || !isObject(response)) return undefined;
   const output = get(response, "output");
   if (!Array.isArray(output) || output.length !== 0) return undefined;
-  const items = [...done.entries()].sort(([a], [b]) => a - b).map(([, kept]) => kept);
-  let list: string;
-  try {
-    list = `[${items.map((kept) => utf8Text.decode(kept.bytes)).join(",")}]`;
-  } catch {
-    return undefined;
-  }
-  const edited = replaceJsonValue(bytes, ["output"], list);
-  if (edited === undefined) return undefined;
-  let parsed: Json;
-  try {
-    parsed = parseStrict(utf8Text.decode(edited));
-  } catch {
-    return undefined;
-  }
-  const written = get(parsed, "output");
-  if (!Array.isArray(written) || written.length !== items.length) return undefined;
-  return { response: parsed, bytes: edited };
+  const items = [...done.entries()].sort(([a], [b]) => a - b).map(([, kept]) => kept.bytes);
+  const filled = filledOutput(bytes, ["output"], items);
+  return filled === undefined ? undefined : { response: filled.value, bytes: filled.bytes };
 }
 
 /** No stream inspector given: nothing kept beside the read's own. */

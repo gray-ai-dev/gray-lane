@@ -193,7 +193,29 @@ interface Resolution {
 const UNRESOLVED: Resolution = { known: [], opted: [], resolved: false };
 
 /** The fields of `Preference` serde reads: the preference's members of `ROUTING_HEADER`, none a routing parameter's name. */
-export const PREFERENCE_FIELDS = ["order", "only", "ignore", "allow_fallbacks", "sort", "max_price", "affinity", "relay_changes", "verifiable"] as const;
+export const PREFERENCE_FIELDS = ["order", "only", "ignore", "allow_fallbacks", "sort", "max_price", "affinity", "relay_changes", "trusted_hosts", "verifiable"] as const;
+
+/**
+ * The member that keeps a request to trusted hosts, and its earlier name (phase 1 of the rename, 2026-12-15). Both read
+ * as one boolean (`Preference.verifiable`, the internal name, which every reader and the conformance snapshots keep in
+ * phase 1). A preference may state either; stating both, whatever they say, is refused (`TRUST_TWICE`) the way `mode`
+ * beside `preset` is (params.ts `MODE_TWICE`): the two could disagree, and no order between them is documented. The
+ * earlier name stays readable until every shipped Gray Client and every stored default has moved to the new one.
+ */
+export const TRUSTED_HOSTS = "trusted_hosts";
+export const TRUSTED_HOSTS_EARLIER = "verifiable";
+
+/**
+ * The refusal of a request whose preference states `trusted_hosts` and `verifiable`, its earlier name, together:
+ * `routing_ambiguous` (`takeRequestRouting`), not `routing_invalid`. A stored default stating both is unreadable
+ * (`routing_default_invalid`), as any default this version cannot read is.
+ */
+export const TRUST_TWICE = "The routing preference states both `trusted_hosts` and `verifiable`, its earlier name. Send `trusted_hosts` alone.";
+
+/** Whether `value` states the member under both of its names (`TRUST_TWICE`). */
+function statesTrustTwice(value: Json): boolean {
+  return isObject(value) && Object.hasOwn(value, TRUSTED_HOSTS) && Object.hasOwn(value, TRUSTED_HOSTS_EARLIER);
+}
 
 /** A preference as one level stated it, before `validated`. */
 interface Stated {
@@ -340,6 +362,7 @@ function statedOf(value: Json): Stated {
       case "relay_changes":
         relayChanges = unitVariant(member, RELAY_CHANGES_MODES);
         break;
+      case "trusted_hosts":
       case "verifiable":
         if (typeof member !== "boolean") refuse();
         verifiable = member;
@@ -347,6 +370,8 @@ function statedOf(value: Json): Stated {
     }
   };
   if (!isObject(value)) refuse();
+  // Checked before any member is read, so the refusal does not depend on the members' order or values.
+  if (statesTrustTwice(value)) refuse();
   for (const key of Object.keys(value)) {
     const field = PREFERENCE_FIELDS.find((f) => f === key) ?? refuse();
     read(field, get(value, key)!);
@@ -403,9 +428,10 @@ export class Preference {
    */
   readonly relayChanges: RelayChangesMode;
   /**
-   * `true` keeps only verifiable routes: those whose record's `auth` is `lane_relay`, served at Gray's confidential VM
-   * address, which reach an official vendor from inside the VM (workers/gateway `retainAdmitted`). `false` (the
-   * default) changes nothing. True at any level holds.
+   * `true` keeps the request to trusted hosts (`trusted_hosts`, or `verifiable`, its earlier name): routes whose record's
+   * `auth` is `lane_relay`, served at Gray's confidential VM address, which reach an official vendor from inside the VM
+   * (workers/gateway `retainAdmitted`). `false` (the default) changes nothing. True at any level holds, whichever name
+   * each level used.
    */
   readonly verifiable: boolean;
   /**
@@ -844,9 +870,19 @@ function headerRouting(text: string): HeaderRouting {
   for (const field of PREFERENCE_FIELDS) if (Object.hasOwn(value, field)) own[field] = value[field]!;
   const keys = Object.keys(value);
   return {
-    preference: Object.keys(own).length === 0 ? null : (Preference.read(own) ?? refuseRouting(null)),
+    preference: Object.keys(own).length === 0 ? null : requestPreference(own),
     request: keys.some((key) => !PREFERENCE_MEMBERS.has(key)) ? params : null,
   };
+}
+
+/**
+ * A request's own preference (a body's `provider`, or the preference members of `ROUTING_HEADER`) read: one that states
+ * `trusted_hosts` and `verifiable` together is `routing_ambiguous` with `TRUST_TWICE`, any other refusal
+ * `routing_invalid` with the catalog's sentence.
+ */
+function requestPreference(value: Json): Preference {
+  if (statesTrustTwice(value)) refuseRouting(TRUST_TWICE);
+  return Preference.read(value) ?? refuseRouting(null);
 }
 
 /** The deprecated `x-gray-routing-params` header's text read as the routing parameters (ROUTING_PARAMS_HEADER). */
@@ -899,12 +935,12 @@ export function takeRequestRouting(body: Json | null, headers: HeaderSource): Re
     if (header.request !== null && routing !== undefined) return twice(`as the \`${ROUTING_MEMBER}\` body field and in the \`${ROUTING_HEADER}\` header`);
     if (paramsText !== null && routing !== undefined) return twice(`as the \`${ROUTING_MEMBER}\` body field and in the \`${ROUTING_PARAMS_HEADER}\` header`);
     if (paramsText !== null && header.request !== null) return twice(`in the \`${ROUTING_HEADER}\` header and in the \`${ROUTING_PARAMS_HEADER}\` header, its deprecated earlier name`, `Send them once, in \`${ROUTING_HEADER}\`.`);
-    const preference = header.preference ?? (provider === undefined ? Preference.DEFAULT : (Preference.read(provider) ?? refuseRouting(null)));
+    const preference = header.preference ?? (provider === undefined ? Preference.DEFAULT : requestPreference(provider));
     if (header.request !== null) return { ok: true, preference, request: header.request, source: "header" };
     if (paramsText !== null) return { ok: true, preference, request: paramsHeaderRequest(paramsText), source: "header" };
     return routing === undefined ? { ok: true, preference, request: null, source: null } : { ok: true, preference, request: routingRequest(routing, NO_MEMBERS), source: "body" };
   } catch (error) {
-    if (error instanceof RoutingRefused) return { ok: false, code: error.said === MODE_TWICE ? "routing_ambiguous" : "routing_invalid", message: error.said };
+    if (error instanceof RoutingRefused) return { ok: false, code: error.said === MODE_TWICE || error.said === TRUST_TWICE ? "routing_ambiguous" : "routing_invalid", message: error.said };
     throw error;
   }
 }

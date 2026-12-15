@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./receipt": "./src/receipt.ts"
+    "./receipt": "./src/receipt.ts",
+    "./trusted-hosts": "./src/trusted-hosts.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

@@ -1,5 +1,5 @@
 import { bridgeCall, endpointCredentialOf, endpointCredentialRequestDtoOf, endpointCredentialTarget } from "@gray/lane-wire";
-import { endpointCredentialRequest, openEndpointCredential } from "@gray/relay-connector/endpoint-credential";
+import { endpointCredentialRequest, openCommitmentSalt, openEndpointCredential } from "@gray/relay-connector/endpoint-credential";
 import { BridgeClient, type BridgeClientOptions } from "./client.ts";
 
 /**
@@ -41,13 +41,25 @@ export class EndpointCredentialClient extends BridgeClient {
    * the client's per-call deadline for this call (an attempt's own budget, or the entry's background bound).
    */
   async credential(endpointId: string, generation: number, timeoutMs?: number): Promise<Uint8Array> {
+    return (await this.credentialAndSalt(endpointId, generation, timeoutMs)).key;
+  }
+
+  /**
+   * `credential`, with a Bedrock endpoint's receipt-commitment salt when the console sent one (sealed to the same reply
+   * key under its own binding); null for every other endpoint, and for a console or bridge from before the salt. A salt
+   * that does not open is `endpoint_credential_unopenable`, as a key that does not open is.
+   */
+  async credentialAndSalt(endpointId: string, generation: number, timeoutMs?: number): Promise<{ readonly key: Uint8Array; readonly commitmentSalt: Uint8Array | null }> {
     const request = await endpointCredentialRequest();
     const dto = endpointCredentialRequestDtoOf({ endpointId, generation, replyKey: request.publicKey });
     const sealed = endpointCredentialOf(await this.call("endpoint.credential", bridgeCall("endpoint.credential", endpointCredentialTarget(endpointId)), dto, timeoutMs === undefined ? {} : { timeoutMs }));
     if (sealed.endpointId !== endpointId || sealed.generation !== generation) throw new EndpointCredentialError("endpoint_credential_mismatch");
     const key = await openEndpointCredential(request.privateKey, sealed, endpointId, generation);
     if (key === null) throw new EndpointCredentialError("endpoint_credential_unopenable");
-    return key;
+    if (sealed.commitmentSalt === undefined) return { key, commitmentSalt: null };
+    const commitmentSalt = await openCommitmentSalt(request.privateKey, sealed.commitmentSalt, endpointId, generation);
+    if (commitmentSalt === null) throw new EndpointCredentialError("endpoint_credential_unopenable");
+    return { key, commitmentSalt };
   }
 }
 

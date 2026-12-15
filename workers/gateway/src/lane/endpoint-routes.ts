@@ -96,8 +96,11 @@ export function endpointRowsOfView(view: GatewaySnapshot): { readonly endpointId
 export interface EntryEndpointRoutesDeps {
   /** The EGRESS binding: the table push and every `/route/` request. */
   readonly egress: (input: string, init: RequestInit) => Promise<Response>;
-  /** `endpoint.credential` over the bridge (`remoteEndpointCredentials`), within `timeoutMs`. */
-  readonly credential: (endpointId: string, generation: number, timeoutMs: number) => Promise<Uint8Array>;
+  /**
+   * `endpoint.credential` over the bridge (`remoteEndpointCredentials`), within `timeoutMs`: the key's bytes, or the key
+   * with a Bedrock endpoint's receipt-commitment salt (null when the console sent none).
+   */
+  readonly credential: (endpointId: string, generation: number, timeoutMs: number) => Promise<Uint8Array | { readonly key: Uint8Array; readonly commitmentSalt: Uint8Array | null }>;
   readonly clock: () => number;
   readonly log: (line: Record<string, unknown>) => void;
   /** The background call bound (ROUTES_CALL_MS by default; a test's own). */
@@ -110,10 +113,11 @@ interface Running<T> {
   until: number;
 }
 
-/** A key in memory: its generation and the key as the console stores it (UTF-8 text). */
+/** A key in memory: its generation, the key as the console stores it (UTF-8 text), and a Bedrock endpoint's salt. */
 interface HeldKey {
   readonly generation: number;
   readonly key: string;
+  readonly commitmentSalt: Uint8Array | null;
 }
 
 export class EntryEndpointRoutes {
@@ -233,6 +237,15 @@ export class EntryEndpointRoutes {
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
+  }
+
+  /**
+   * A Bedrock endpoint's receipt-commitment salt at `generation`, from the key in memory (`credential` fetched it with
+   * the key); null when the key is not in memory at that generation or the console sent no salt.
+   */
+  commitmentSalt(endpointId: string, generation: number): Uint8Array | null {
+    const held = this.#keys.get(endpointId);
+    return held !== undefined && held.generation === generation ? held.commitmentSalt : null;
   }
 
   /**
@@ -405,11 +418,13 @@ export class EntryEndpointRoutes {
     this.#fetching.set(fetchKey, fetching);
     fetching.done = (async () => {
       try {
-        const bytes = await this.#deps.credential(row.endpointId, row.generation, timeoutMs);
+        const answer = await this.#deps.credential(row.endpointId, row.generation, timeoutMs);
+        const bytes = answer instanceof Uint8Array ? answer : answer.key;
+        const commitmentSalt = answer instanceof Uint8Array ? null : answer.commitmentSalt;
         // The key's exact bytes, a leading BOM included: the provider compares them as the console stored them.
         const key = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
         // Kept only while the table still names the endpoint at this generation.
-        if (this.#rows.get(row.endpointId)?.generation === row.generation) this.#keys.set(row.endpointId, { generation: row.generation, key });
+        if (this.#rows.get(row.endpointId)?.generation === row.generation) this.#keys.set(row.endpointId, { generation: row.generation, key, commitmentSalt });
         this.#keyBackoff.delete(fetchKey);
         return key;
       } catch (thrown) {

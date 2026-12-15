@@ -51,8 +51,29 @@ export function outputsNonText(snapshot: GatewaySnapshot, model: string): boolea
  * 8. Visible content first and no sign the model reasoned: the billed output. Assumption: a model that reasoned without
  *    reporting it leaves a sign in its stream (a signature, a thinking block, a reasoning item).
  * 9. Otherwise: null.
+ *
+ * Where Gray read the streamed answer itself (`observedBytes`, the UTF-8 bytes of its text, reasoning and tool calls),
+ * a count it returns is at most those bytes plus `OBSERVED_TOKEN_SLACK`: the usage is the supplier's word, and a relay
+ * that answered one byte while reporting 4096 output tokens drew a throughput sample at the rate cap
+ * (2026-12-15 audit, ranking gaming). Every token a byte-level BPE tokenizer decodes is at least one byte, so text,
+ * reasoning and tool arguments a stream carried cannot hold more tokens than bytes; the slack covers what a model
+ * generates without sending it as text (an end-of-turn token, a tool call's framing). Rules 3 and 7 already leave out
+ * reasoning that was never streamed, the one large output a stream does not carry.
  */
-export function throughputTokens(t: { readonly protocol: Protocol; readonly billed: number; readonly textOnly: boolean; readonly multiCandidate?: boolean; readonly timed: boolean; readonly reasoning: bigint | undefined; readonly start: ContentStart | undefined }): number | null {
+export function throughputTokens(t: { readonly protocol: Protocol; readonly billed: number; readonly textOnly: boolean; readonly multiCandidate?: boolean; readonly timed: boolean; readonly reasoning: bigint | undefined; readonly start: ContentStart | undefined; readonly observedBytes?: number | undefined }): number | null {
+  const counted = throughputTokensOfUsage(t);
+  if (counted === null || t.observedBytes === undefined) return counted;
+  return Math.min(counted, t.observedBytes + OBSERVED_TOKEN_SLACK);
+}
+
+/**
+ * The tokens a streamed answer may hold beyond its bytes (`throughputTokens`): its end-of-turn token and the framing
+ * of its tool calls, which a model generates and bills without streaming them as text. 64 holds the end and a few
+ * calls' framing; a shorter honest answer is counted a little short, never long.
+ */
+export const OBSERVED_TOKEN_SLACK = 64;
+
+function throughputTokensOfUsage(t: { readonly protocol: Protocol; readonly billed: number; readonly textOnly: boolean; readonly multiCandidate?: boolean; readonly timed: boolean; readonly reasoning: bigint | undefined; readonly start: ContentStart | undefined }): number | null {
   if (!t.textOnly || t.multiCandidate === true) return null;
   if (!t.timed) return t.billed;
   if (t.reasoning !== undefined && t.reasoning > BigInt(t.billed)) return null;
@@ -62,6 +83,21 @@ export function throughputTokens(t: { readonly protocol: Protocol; readonly bill
   if (t.reasoning !== undefined && t.reasoning > 0n) return null;
   if (t.start.kind === "visible" && !t.start.reasoningSignal) return t.billed;
   return null;
+}
+
+/**
+ * Whether an attempt is a sample of its route's speed for ranking (its time to first token, its throughput, its
+ * buffered estimation point), or counts for availability alone. Not a sample: a model check (`modelCheck`), whose
+ * answers a relay can recognise and serve from a cache, and an attempt of a request whose preference chose the routes
+ * by name or price (`only`, `order`, `ignore`, a model tag or a level's allow list, `max_price`). Ranking reads speed to
+ * choose among routes; a request that chose its own route is no sample of that choice, and a supplier could otherwise
+ * send itself fast answers through a key of its own (2026-12-15 audit, ranking gaming). Every caller can open another
+ * account, so the rule does not ask who owns the key: any request that named its routes is left out. Availability and
+ * the circuit still count both kinds (routing/record.ts `addAttempt`): a recovery probe must still close its breaker.
+ */
+export function speedSampled(caller: { readonly modelCheck: boolean }, preference: { readonly only: readonly unknown[]; readonly order: readonly unknown[]; readonly ignore: readonly unknown[]; readonly narrowedBy: readonly unknown[]; readonly maxPrice: unknown }): boolean {
+  if (caller.modelCheck) return false;
+  return preference.only.length === 0 && preference.order.length === 0 && preference.ignore.length === 0 && preference.narrowedBy.length === 0 && preference.maxPrice === null;
 }
 
 /** The output tokens an answer may take: what the hold covers (at most the largest window when nothing bounds it), plus the endpoints' allowance, per candidate. */

@@ -145,8 +145,16 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * a call now (`free` of `POST /v1/stack/pacing/status`). The entry answers the request as before and, with at least one,
  * counts the attempt against no route breaker, ranking or uptime (design-vendor-reset-blast-radius.md). An entry that
  * did not name it, or a stack VM before it, gets no member and counts the attempt as before.
+ *
+ * `fill_output`: a streamed Responses answer on a Codex route whose terminal `response.output` comes empty after its
+ * done items is sent with those items written in, and the inner receipt declares it (`response.returned.rewrites`,
+ * gray-lane-response-rewrites-v2 `fill_output`). Unlike the other words it is named per request, not by every entry of
+ * a version: the entry names it only when the client's verifier undoes v2 (its `x-gray-client` marker names
+ * gray-lane-verify 1.13.0 or later) or the rollout for unmarked clients has started, and never for a client that sent
+ * `x-gray-receipt-rewrites: v1` (gateway lane/fill-output-gate.ts). Without it, or from a stack VM before it, the
+ * stream goes as the vendor sent it and its receipt declares no such rewrite.
  */
-export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault"] as const;
+export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault", "fill_output"] as const;
 export type PeerEndRead = (typeof PEER_END_READS)[number];
 
 /**

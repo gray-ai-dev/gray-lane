@@ -47,8 +47,15 @@ const ciphertext = z
 export const endpointCredentialRequestSchema = z.object({ endpoint_id: id, credential_generation: generation, reply_key: key32 }).strict();
 export type EndpointCredentialRequestDto = z.infer<typeof endpointCredentialRequestSchema>;
 
+/**
+ * A Bedrock endpoint's receipt-commitment salt, sealed to the same reply key under its own binding
+ * (`@gray/relay-connector/endpoint-credential` `sealCommitmentSalt`): 32 bytes and the tag. The console sends it only for
+ * an endpoint on a Bedrock runtime host, so an entry from before it, whose answer schema is strict, never meets the member
+ * on any endpoint it serves.
+ */
+const commitmentSalt = z.object({ enc: key32, ciphertext: z.string().regex(/^[0-9a-f]{96}$/, "48 bytes as lower hex") }).strict();
 export const endpointCredentialAnswerSchema = z
-  .object({ endpoint_id: id, credential_generation: generation, algo: z.literal(ENDPOINT_CREDENTIAL_ALGO), enc: key32, ciphertext })
+  .object({ endpoint_id: id, credential_generation: generation, algo: z.literal(ENDPOINT_CREDENTIAL_ALGO), enc: key32, ciphertext, commitment_salt: commitmentSalt.optional() })
   .strict();
 export type EndpointCredentialAnswerDto = z.infer<typeof endpointCredentialAnswerSchema>;
 
@@ -58,6 +65,8 @@ export interface EndpointCredentialSealed {
   readonly generation: number;
   readonly enc: string;
   readonly ciphertext: string;
+  /** A Bedrock endpoint's sealed commitment salt; absent for every other endpoint. */
+  readonly commitmentSalt?: { readonly enc: string; readonly ciphertext: string };
 }
 
 function checked<T>(schema: z.ZodType<T>, value: unknown): T {
@@ -90,10 +99,17 @@ export function endpointCredentialAnswerDtoOf(sealed: EndpointCredentialSealed):
     algo: ENDPOINT_CREDENTIAL_ALGO,
     enc: sealed.enc,
     ciphertext: sealed.ciphertext,
+    ...(sealed.commitmentSalt === undefined ? {} : { commitment_salt: { enc: sealed.commitmentSalt.enc, ciphertext: sealed.commitmentSalt.ciphertext } }),
   });
 }
 
 /** The wire answer as the entry reads it. */
 export function endpointCredentialOf(dto: EndpointCredentialAnswerDto): EndpointCredentialSealed {
-  return { endpointId: dto.endpoint_id, generation: Number(dto.credential_generation), enc: dto.enc, ciphertext: dto.ciphertext };
+  return {
+    endpointId: dto.endpoint_id,
+    generation: Number(dto.credential_generation),
+    enc: dto.enc,
+    ciphertext: dto.ciphertext,
+    ...(dto.commitment_salt === undefined ? {} : { commitmentSalt: { enc: dto.commitment_salt.enc, ciphertext: dto.commitment_salt.ciphertext } }),
+  };
 }

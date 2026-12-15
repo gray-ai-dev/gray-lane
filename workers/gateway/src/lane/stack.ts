@@ -69,7 +69,9 @@ export {
 };
 import { get, isObject, parseStrict, parseStrictBytes, type Json, type JsonObject } from "@gray/json";
 import {
+  FILL_OUTPUT_PATH,
   GRAY_LANE_RESPONSE_REWRITES_V1_ID,
+  GRAY_LANE_RESPONSE_REWRITES_V2_ID,
   GRAY_LANE_REWRITES_V1,
   isPositionForProtocol,
   stackBodyDigest,
@@ -98,6 +100,7 @@ import {
 import type { StackTrace, StackTraceAttempt } from "@gray/request-index";
 import { SseDecoder, SseFrames, type SseEvent } from "@gray/protocol";
 import type { StreamTimers } from "../client.ts";
+import { OutputFill } from "../output-fill.ts";
 import { base64Bytes } from "../crypto.ts";
 import type { StackRelayAppend, StackRelayConfig, StackRelayRoute, StackVendor, StackViolationFound } from "./stack-config.ts";
 import { StackDecodeError, stackDecodedBody } from "./stack-coding.ts";
@@ -1112,6 +1115,12 @@ export interface StackCallInput {
   readonly captureForwarded?: boolean;
   /** True for Anthropic `/v1/messages/count_tokens`: registers `count_tokens: true` and POSTs to `/v1/messages/count_tokens`. */
   readonly countTokens?: boolean;
+  /**
+   * A streamed Responses answer whose terminal output comes empty after its done items is sent filled with them
+   * (output-fill.ts, the stream relay's `fillOutput`): the call predicts that event's digest and the receipt declares
+   * gray-lane-response-rewrites-v2 `fill_output` (`responseRewrites`). Absent: no event is filled.
+   */
+  readonly fillOutput?: boolean;
   readonly attemptsMax: number;
   /** The request's deadline, Unix seconds rounded up (S15: TTL = request deadline). */
   readonly expiresAt: number;
@@ -1356,12 +1365,20 @@ export class StackCall {
   /** The S19 digest of a non-stream body that was not the record's (`body_mismatch`), for `violation`. */
   #unmatchedBody: string | null = null;
   /**
-   * Gray's rule (gray-lane-response-rewrites-v1) on the served attempt's released events, by position, and on its body:
-   * the member the gate leaves out for the client and the digest without it. The receipt declares them when the client's
-   * chain or body is the vendor's with exactly those (`responseRewrites`).
+   * Gray's rules on the served attempt's released events, by position, and on its body: the member the gate leaves out
+   * for the client (gray-lane-response-rewrites-v1), or the terminal output the stream relay fills (v2 `fill_output`),
+   * and the digest after it. The receipt declares them when the client's chain or body is the vendor's with exactly
+   * those (`responseRewrites`).
    */
-  readonly #rewritable = new Map<number, StackRewritten>();
+  readonly #rewritable = new Map<number, StackRewritten & { readonly op?: "fill_output" }>();
   #bodyRewrite: StackRewritten | null = null;
+  /** Whether the stream relay fills this call's empty terminal output (`StackCallInput.fillOutput`). */
+  readonly fillsOutput: boolean;
+  /**
+   * The done items of the released events, for the filled terminal event's digest. Fed only what is released, so a
+   * later attempt (which starts only while nothing was released, S24) finds it empty.
+   */
+  readonly #fill: OutputFill | null;
 
   constructor(input: StackCallInput) {
     this.rid = input.rid;
@@ -1370,6 +1387,8 @@ export class StackCall {
     this.#captureForwarded = input.captureForwarded === true && input.received.length <= STACK_BODY_MAX_BYTES;
     this.#maxForwardedBytes = this.#captureForwarded ? Math.max(STACK_FORWARDED_MAX_BYTES, input.received.length + 65_536) : STACK_FORWARDED_MAX_BYTES;
     this.feed = new StackFeed(input.clock, this.#maxForwardedBytes);
+    this.fillsOutput = input.fillOutput === true && input.protocol === "open_ai_responses";
+    this.#fill = this.fillsOutput ? new OutputFill() : null;
     this.endpointId = input.endpointId;
     this.upstreamModel = input.rewrite.model.to;
     this.startedAt = input.clock();
@@ -1778,11 +1797,11 @@ export class StackCall {
   responseRewrites(returned: { readonly eventsSha256: string | null; readonly bodySha256: string | null }): StackResponseRewrite[] | null {
     const served = this.served;
     if (served === null) return null;
-    const declared = (rewritten: StackRewritten, seq?: number): StackResponseRewrite => ({
+    const declared = (rewritten: StackRewritten & { readonly op?: "fill_output" }, seq?: number): StackResponseRewrite => ({
       ...(seq === undefined ? {} : { seq: BigInt(seq) }),
-      op: "remove_member",
+      op: rewritten.op ?? "remove_member",
       path: rewritten.path,
-      declaredIn: GRAY_LANE_RESPONSE_REWRITES_V1_ID,
+      declaredIn: rewritten.op === "fill_output" ? GRAY_LANE_RESPONSE_REWRITES_V2_ID : GRAY_LANE_RESPONSE_REWRITES_V1_ID,
     });
     if (returned.eventsSha256 !== null) {
       if (stackEventsSha256(served.events) === returned.eventsSha256) return [];
@@ -2131,6 +2150,11 @@ export class StackCall {
           if (event.data.includes('"iterations"')) {
             const rewritten = stackEventRewrite(protocol, utf8.encode(event.event ?? ""), utf8.encode(event.data));
             if (rewritten !== null) this.#rewritable.set(this.#position, rewritten);
+          }
+          // The stream relay fills the terminal event from the same released events (`fillOutput`): its digest as sent.
+          if (this.#fill !== null && (event.data.includes('"response.output_item.done"') || event.data.includes('"response.completed"') || event.data.includes('"response.incomplete"'))) {
+            const filled = this.#fill.take(utf8.encode(event.data));
+            if (filled !== undefined) this.#rewritable.set(this.#position, { op: "fill_output", path: FILL_OUTPUT_PATH, digest: stackEventDigest(utf8.encode(event.event ?? ""), filled) });
           }
           this.#position += 1;
           this.released += 1;

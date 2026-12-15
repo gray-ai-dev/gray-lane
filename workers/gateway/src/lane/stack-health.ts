@@ -13,6 +13,7 @@ import {
   STACK_LOGIN_BY,
   STACK_LOGIN_CODES,
   STACK_LOGIN_STATES,
+  STACK_OBSERVE_COUNTERS,
   STACK_REPORT_APPENDS_MAX,
   STACK_REPORT_COOLING_MAX,
   STACK_REPORT_MAX_BYTES,
@@ -41,6 +42,7 @@ import {
   type StackReportVault,
   type StackReportLogin,
   type StackRelayChangeCounters,
+  type StackObserveCounters,
   type StackReportWindow,
   type StackRestoreEntry,
   type StackRulesAnswer,
@@ -245,6 +247,7 @@ const egressHealthSchema = z
         high_risk_beta_refused: uintSchema.optional(),
         exclude_beta_observed: uintSchema.optional(),
         exclude_beta_refused: uintSchema.optional(),
+        login_placeholder_observed: uintSchema.optional(),
       })
       .strict(),
     accounts: z.array(
@@ -278,7 +281,8 @@ interface EgressWindow {
 interface EgressHealth {
   readonly started_ms: number;
   readonly rules: { readonly push: bigint; readonly digest: string | null; readonly mode: (typeof STACK_COOLING_MODES)[number] };
-  readonly counters: { readonly request_unknown: number; readonly attempts_exceeded: number; readonly pacing_refused?: number } & StackRelayChangeCounters;
+  readonly counters: { readonly request_unknown: number; readonly attempts_exceeded: number; readonly pacing_refused?: number } & StackRelayChangeCounters &
+    Partial<StackObserveCounters>;
   readonly accounts: readonly {
     readonly account_id: string;
     readonly in_flight: number;
@@ -447,6 +451,8 @@ function egressDocument<T>(text: string, schema: z.ZodType): T | null {
 export const ENTRY_REFUSALS_REPROBE_MS = 3_600_000;
 /** How long a process suppresses `has_refresh_token` and non-legacy login codes after an older bridge rejects them. */
 export const LOGIN_TELEMETRY_REPROBE_MS = 3_600_000;
+/** How long a process leaves the observe counters out of `counters` after an older bridge rejects them as unrecognized keys. */
+export const OBSERVE_COUNTERS_REPROBE_MS = 3_600_000;
 const LEGACY_STACK_LOGIN_CODES: ReadonlySet<string> = new Set(["vendor_rejected", "invalid_answer", "proxy_failed", "connect_failed", "timeout", "egress_error"]);
 
 /**
@@ -465,7 +471,7 @@ function isUnrecognizedEntryRefusalsError(error: unknown): error is BridgeCallEr
   );
 }
 
-function hasStackReportDowngrade(error: unknown, kind: "entry_refusals" | "login_telemetry"): error is BridgeCallError {
+function hasStackReportDowngrade(error: unknown, kind: "entry_refusals" | "login_telemetry" | "observe_counters"): error is BridgeCallError {
   return (
     error instanceof BridgeCallError &&
     error.status === 400 &&
@@ -473,6 +479,27 @@ function hasStackReportDowngrade(error: unknown, kind: "entry_refusals" | "login
     error.stackReportDowngrades !== null &&
     error.stackReportDowngrades.includes(kind)
   );
+}
+
+function reportHasObserveCounters(report: StackReport): boolean {
+  return report.counters !== null && STACK_OBSERVE_COUNTERS.some((name) => report.counters?.[name] !== undefined);
+}
+
+/** `counters` without the observe counters (absent: not counted), for a bridge older than them. */
+function withoutObserveCounters(counters: StackReport["counters"]): StackReport["counters"] {
+  if (counters === null) return null;
+  const { high_risk_beta_observed: _h, exclude_beta_observed: _e, login_placeholder_observed: _l, ...rest } = counters;
+  return rest;
+}
+
+/** The observe counters egress reported, each only when present. */
+function observeCountersOf(counters: Partial<StackObserveCounters>): Partial<StackObserveCounters> {
+  const out: { -readonly [K in keyof StackObserveCounters]?: number } = {};
+  for (const name of STACK_OBSERVE_COUNTERS) {
+    const value = counters[name];
+    if (value !== undefined) out[name] = value;
+  }
+  return out;
 }
 
 function loginHasNewTelemetry(login: StackReportLogin | null | undefined): boolean {
@@ -536,6 +563,8 @@ export class StackHealthService {
   #downgradedEntryRefusalsAt: number | null = null;
   /** When an older bridge last rejected `has_refresh_token` or non-legacy login codes; downgraded until `LOGIN_TELEMETRY_REPROBE_MS` passes. */
   #downgradedLoginTelemetryAt: number | null = null;
+  /** When an older bridge last rejected the observe counters in `counters`; left out until `OBSERVE_COUNTERS_REPROBE_MS` passes. */
+  #downgradedObserveCountersAt: number | null = null;
   /** Tests (S44): when the bridge was last asked, whether a round runs, and the results not yet reported. */
   #testsPolledAt: number | null = null;
   #testing = false;
@@ -776,6 +805,7 @@ export class StackHealthService {
         recorded = await options.source.report({ ...report, seq: this.#seq });
         if (report.entry_refusals !== undefined) this.#downgradedEntryRefusalsAt = null;
         if (reportHasNewLoginTelemetry(report)) this.#downgradedLoginTelemetryAt = null;
+        if (reportHasObserveCounters(report)) this.#downgradedObserveCountersAt = null;
       } catch (error) {
         // Rolling-upgrade fallback: an older lane-bridge rejects unknown `entry_refusals` and/or new login telemetry
         // (`has_refresh_token`, non-legacy `STACK_LOGIN_CODES`) with HTTP 400 `bad_request`. Cache each downgrade per
@@ -783,7 +813,8 @@ export class StackHealthService {
         // request every minute, and NEVER downgrade unrelated 400s or malformed-value 400s.
         const dropEntryRefusals = report.entry_refusals !== undefined && (isUnrecognizedEntryRefusalsError(error) || hasStackReportDowngrade(error, "entry_refusals"));
         const dropLoginTelemetry = reportHasNewLoginTelemetry(report) && hasStackReportDowngrade(error, "login_telemetry");
-        if (dropEntryRefusals || dropLoginTelemetry) {
+        const dropObserveCounters = reportHasObserveCounters(report) && hasStackReportDowngrade(error, "observe_counters");
+        if (dropEntryRefusals || dropLoginTelemetry || dropObserveCounters) {
           let downgradedReport: StackReport = report;
           const dropped: string[] = [];
           if (dropEntryRefusals) {
@@ -797,6 +828,11 @@ export class StackHealthService {
             downgradedReport = downgradeReportLoginTelemetry(downgradedReport);
             dropped.push("login_telemetry");
           }
+          if (dropObserveCounters) {
+            this.#downgradedObserveCountersAt = now;
+            downgradedReport = { ...downgradedReport, counters: withoutObserveCounters(downgradedReport.counters) };
+            dropped.push("observe_counters");
+          }
           const downgraded = this.#fitted(downgradedReport);
           recorded = await options.source.report({ ...downgraded.report, seq: this.#seq });
           reportedText = downgraded.text;
@@ -806,7 +842,7 @@ export class StackHealthService {
             relay_id: options.relayId,
             dropped: dropped.length === 1 ? dropped[0] : dropped.join(","),
             bridge_code: (error as BridgeCallError).bridgeCode ?? "bad_request",
-            reprobe_after_ms: dropLoginTelemetry ? LOGIN_TELEMETRY_REPROBE_MS : ENTRY_REFUSALS_REPROBE_MS,
+            reprobe_after_ms: dropLoginTelemetry ? LOGIN_TELEMETRY_REPROBE_MS : dropObserveCounters ? OBSERVE_COUNTERS_REPROBE_MS : ENTRY_REFUSALS_REPROBE_MS,
           });
         } else {
           throw error;
@@ -901,6 +937,10 @@ export class StackHealthService {
               headers_changed: health.counters.headers_changed,
               body_added_bytes: health.counters.body_added_bytes,
               body_removed_bytes: health.counters.body_removed_bytes,
+              // Egress leaves a counter at zero out (omitempty): absent here means not counted, as from an R9 egress.
+              ...(this.#downgradedObserveCountersAt !== null && now - this.#downgradedObserveCountersAt < OBSERVE_COUNTERS_REPROBE_MS
+                ? {}
+                : observeCountersOf(health.counters)),
             },
       accounts,
       sealed_unnamed: sealed.filter((account) => !named.has(account.account_id)).length,

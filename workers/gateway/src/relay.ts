@@ -1,5 +1,5 @@
 import { Preamble } from "@gray/errors";
-import type { Json } from "@gray/json";
+import { get, type Json } from "@gray/json";
 import {
   type AnswerChecks,
   type CanonicalEvent,
@@ -22,11 +22,14 @@ import {
   dropNullsInFrame,
   isTerminalEvent,
   keepAlive,
+  rewriteSseFrame,
+  sseData,
   streamSettlement,
 } from "@gray/protocol";
 import { CODES as TOOL_ID_CODES, ToolIdFailure } from "@gray/tool-ids";
 import { type ClientPresence, type ClientStream, type RelayedSequence, type StreamTimers, platformTimers } from "./client.ts";
 import type { GateVerdict, StreamInspector } from "./gate.ts";
+import { OutputFill } from "./output-fill.ts";
 import { classifySettlementResult, deliveryStageOf, settlementDeliveryAction } from "./inference/settlement-delivery.ts";
 import type { AnswerShare, Retained } from "./retained.ts";
 import type { AnswerSink } from "./sinks.ts";
@@ -320,6 +323,8 @@ export interface StreamParts {
    * when the stream keeps none.
    */
   readonly mirror?: Retaining | null;
+  /** The done items a Responses stream keeps for its terminal output (`fillOutput`). Absent or null when none are kept. */
+  readonly fill?: Retaining | null;
 }
 
 /** A part of a stream that says what it keeps, in heap bytes. */
@@ -347,7 +352,8 @@ export function streamWeight(p: StreamParts): number {
     p.inspector.retainedBytes() +
     (p.stage?.retainedBytes() ?? 0) +
     (p.repairs?.retainedBytes() ?? 0) +
-    (p.mirror?.retainedBytes() ?? 0)
+    (p.mirror?.retainedBytes() ?? 0) +
+    (p.fill?.retainedBytes() ?? 0)
   );
 }
 
@@ -426,6 +432,12 @@ export interface StreamRelayInput {
    */
   readonly onContentObserved?: (atMs: number, start: ObservedContentStart) => void;
   /**
+   * The UTF-8 bytes of the output the stream carried (@gray/protocol `StreamObserver.outputBytes`), told once, right
+   * before a stream that reached its end is settled: what Gray itself saw, which bounds the output tokens the
+   * attempt's ranking sample counts (inference settle-pure.ts `throughputTokens`).
+   */
+  readonly onOutputBytes?: (bytes: number) => void;
+  /**
    * The upstream's stream ended (`atMs`: when its reader first read the end, before the tail is decoded, the answer
    * settled or a held frame went out): once, for a stream that reached its end; never for one cut, silent, past its
    * deadline or left by its client before it. The attempt's end for its measure and its record, as a buffered
@@ -441,6 +453,13 @@ export interface StreamRelayInput {
   readonly onVerdict?: (verdict: GateVerdict) => void;
   /** A null member left out of a frame, as a JSON pointer (the record's `dropped_nulls`). */
   readonly onDroppedNull?: (member: string) => void;
+  /**
+   * Fill a forwarded Responses stream's empty terminal `response.output` with the items its done events carried
+   * (`OutputFill`, gray-lane-response-rewrites-v2 `fill_output`). The caller decides: an entry's own Codex lane
+   * route, whose receipt hashes the bytes sent; a stack VM's Codex route only for an entry that named `fill_output`,
+   * whose inner receipt declares it (lane/stack.ts). Ignored for a translated stream and for other protocols.
+   */
+  readonly fillOutput?: boolean;
   /** The bytes held back now, each time a frame is held (the record keeps the most). */
   readonly onHold?: (bytes: number) => void;
   /** The answer's tool-call id handles; none while TOOL_CALL_ID_MINTING is off. */
@@ -810,6 +829,8 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   const frameLimit = Math.min(input.frameLimit ?? input.answerLimit, input.answerLimit);
   // ANSWER_HELD_MAX_BYTES; tests that read one stream alone may leave it out (only the answer limit then).
   const heldLimit = input.heldLimit ?? Number.MAX_SAFE_INTEGER;
+  // The done items kept for an empty terminal output (`fillOutput`); each frame goes on as it came until then.
+  const fill = input.fillOutput === true && protocol === "open_ai_responses" ? new OutputFill() : null;
 
   const fail = (
     code: string,
@@ -868,7 +889,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
    * together (gateway_capacity). `stopped`: a frame about to be released that the end keeps from the client.
    */
   const weighed = (stillWorking: boolean, stopped: Uint8Array | null = null): RelayEnd | null => {
-    const weight = streamWeight({ heldBytes, heldFrames: held.length, frames, queuedBytes: upstream.queuedBytes, queuedChunks: upstream.queuedChunks, decoder, inspector, stage, repairs, mirror });
+    const weight = streamWeight({ heldBytes, heldFrames: held.length, frames, queuedBytes: upstream.queuedBytes, queuedChunks: upstream.queuedChunks, decoder, inspector, stage, repairs, mirror, fill });
     const frame = frames.length + upstream.queuedBytes;
     input.retained?.set("held", heldBytes);
     input.retained?.set("frame", frame);
@@ -888,13 +909,21 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   };
   const refusal = (verdict: GateVerdict): string => (verdict.ok ? "" : verdict.violation);
   /**
-   * The client bytes of a frame: the frame itself without a null member its client is not sent, or
-   * what the translation stage made of its events. Undefined when the member is there and the frame
-   * does not read again.
+   * The client bytes of a frame: the frame itself without a null member its client is not sent, a terminal frame with
+   * its empty output filled (`fill`), or what the translation stage made of its events. Undefined when the member is
+   * there and the frame does not read again.
    */
-  const clientBytes = (frame: Uint8Array, events: readonly CanonicalEvent[]): Uint8Array | undefined => {
+  const clientBytes = (upstreamFrame: Uint8Array, events: readonly CanonicalEvent[]): Uint8Array | undefined => {
     if (stage !== null) return stage.push(events);
     const native = events.find((event) => event.type === "native");
+    let frame = upstreamFrame;
+    if (fill !== null && native?.type === "native") {
+      const data = sseData(frame);
+      const type = get(native.payload, "type");
+      const filled = data === undefined ? undefined : fill.take(data, typeof type === "string" ? type : "");
+      // A frame with data lines always takes new data; should it not, the frame goes as it came.
+      if (filled !== undefined) frame = rewriteSseFrame(frame, () => filled) ?? frame;
+    }
     const dropped = dropNullsInFrame(protocol, frame, native?.type === "native" ? native.payload : undefined);
     if (dropped === undefined) return undefined;
     if (dropped.dropped !== null) input.onDroppedNull?.(dropped.dropped);
@@ -1239,6 +1268,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
     // (`finalUsageMissingReason`, `missingUsageReason`): delivered free, or refused under GRAY_USAGE_MISSING
     // refuse, by the settlement (inference.ts `settle`).
     const settlement: Settlement = streamSettlement(protocol, observer, decoder.usage(), rawUsage, input.outputLimit);
+    input.onOutputBytes?.(Number(observer.outputBytes));
     settled = await input.settle(settlement, decoder.usage(), rawUsage, deliveryStage === "bytes_released");
   }
   if (!settled.ok) {

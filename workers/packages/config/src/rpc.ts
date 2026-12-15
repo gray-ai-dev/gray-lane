@@ -94,7 +94,7 @@ export const RPC_SURFACES = {
     target: "ConfigDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["current", "putDebtMode", "debtMode", "catalog", "catalogV2", "ensure", "rebuild", "status", "emergencyRevoke", "tellAgain", "syncReferenceCatalog", "routeFailureSignal"],
+    calls: ["current", "putDebtMode", "debtMode", "catalog", "catalogV2", "ensure", "rebuild", "status", "emergencyRevoke", "tellAgain", "syncReferenceCatalog", "routeFailureSignal", "ledgerScopes"],
   },
   // Read-only ConfigDO entrypoint for lane-bridge (GW-33).
   configReader: {
@@ -118,7 +118,7 @@ export const RPC_SURFACES = {
     target: "RoundDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "registrarAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk", "backfillPromoReceived", "burst"],
+    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "registrarAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk", "backfillPromoReceived", "burst", "ledgerScope", "walletBalances"],
   },
   contentUpkeep: {
     callee: "jobs",
@@ -166,6 +166,14 @@ export type RpcSurfaceId = keyof typeof RPC_SURFACES;
  * from workers/) that shows its callers' answer when an older callee lacks it. test/rpc.test.ts finds the test.
  */
 export const ADDED_CALLS: Readonly<Record<string, string>> = {
+  // The cutover's reading of the jobs objects' ledger scope (console GET /api/v1/ops/ledger/scope): a gray-jobs of a
+  // release before it throws, and the route answers 503 ledger_scope_unavailable, so the switch has no reading and the
+  // database reset refuses (workers/production/src/jobs-scope.ts).
+  "config.ledgerScopes": "console/test/workerd/ledger-scope.test.ts > a gray-jobs of a release before ledgerScopes: 503 ledger_scope_unavailable",
+  // The jobs' objects ask the `chain` RoundDO for its ledger scope record during a ledger reset (jobs/src/ledger-scope.ts):
+  // a gray-jobs object of a release before it throws, the asker reads the writer as unread, and resets only on an empty
+  // chain cursor (otherwise it refuses, ledger_unread, and reads again on its next call).
+  "round.ledgerScope": "jobs/test/ledger-scope.test.ts > a chain RoundDO of a release before ledgerScope: a follower reads it as unread and resets only on an empty cursor",
   // RegistrarDO is new in gray-credit-signer: a signer of a release before it has no such class or method. The jobs'
   // registration pass takes the throw as the credit Worker unreachable, says so, and leaves every provider pending for
   // its next pass; credit-api's lanes route answers 503 unavailable, never 500.
@@ -185,6 +193,9 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // through the jobs' `chain` object first: a gray-jobs of a release before `mintCaps` throws, and the console answers
   // 503 mint_caps_unavailable and changes nothing.
   "round.mintCaps": "console/test/workerd/ops-deposits.test.ts > a gray-jobs of a release before mintCaps: 503 mint_caps_unavailable",
+  // gray-console's /ops wallet table (2026-12-15) reads the `wallet_balances` object; a gray-jobs of a release before the
+  // call throws, and the console answers 503 wallet_balances_unavailable, which the page shows.
+  "round.walletBalances": "console/test/workerd/ops-wallet-balances.test.ts > a gray-jobs of a release before walletBalances: 503 wallet_balances_unavailable",
   // The Ops ledger overview reads whether the jobs register provider addresses (`registrar_enabled`) from the `chain`
   // object: a gray-jobs of a release before `registrarAvailable` throws, the console answers null (cannot tell), and
   // the page makes no claim either way.

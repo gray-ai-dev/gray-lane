@@ -1,8 +1,22 @@
 /**
  * The base URL rules of an endpoint route (endpoint-route.ts): the host and path-prefix rules of gray-egress's route
  * rows and the row target of a base URL. This file imports nothing, so the console pages check a base URL by these same
- * rules while it is typed (frontend/src/runtime/endpoint-base-url.ts); endpoint-route.ts re-exports all of it.
+ * rules while it is typed (frontend/src/runtime/endpoint-base-url.ts); endpoint-route.ts re-exports all of it. Its one
+ * import, bedrock-host.ts, imports nothing either.
  */
+
+export {
+  BEDROCK_REGIONS,
+  bedrockEncodedArnPath,
+  bedrockHost,
+  bedrockModelKind,
+  bedrockModelSegment,
+  bedrockRuntimeRegion,
+  upstreamDialect,
+  type BedrockHost,
+  type BedrockModelKind,
+  type UpstreamDialect,
+} from "./bedrock-host.ts";
 
 /**
  * The deployment's own zones, which no row's host may be or be under: the entry's egress runs with
@@ -40,7 +54,8 @@ export function validRouteHost(host: string, deny: readonly string[]): boolean {
 
 /**
  * Percent-encoded path separators (`%2f` and `%5c`, any hex case). Upstream proxies that percent-decode before
- * routing treat them as separators, letting payloads like `..%2f..%2fadmin` escape a row's path prefix.
+ * routing treat them as separators, letting payloads like `..%2f..%2fadmin` escape a row's path prefix. A row's path
+ * prefix never holds one; a route's path holds one only as the profile ARN's `%2F` of bedrockEncodedArnPath.
  */
 export const ENCODED_SEPARATOR = /%(?:2f|5c)/i;
 

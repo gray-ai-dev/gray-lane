@@ -208,6 +208,9 @@ type stackHealthCounter struct {
 	HighRiskBetaRefused  uint64 `json:"high_risk_beta_refused,omitempty"`
 	ExcludeBetaObserved  uint64 `json:"exclude_beta_observed,omitempty"`
 	ExcludeBetaRefused   uint64 `json:"exclude_beta_refused,omitempty"`
+	// LoginPlaceholderObserved counts every login_placeholder_not_whole_value_observed event since egress started
+	// (stack_login.go recordNonWholeValuePlaceholder), in observe and enforce mode alike.
+	LoginPlaceholderObserved uint64 `json:"login_placeholder_observed,omitempty"`
 }
 
 // relayChanges counts one accepted call and the relay's changes to it.
@@ -375,6 +378,9 @@ func (s *server) serveHealth(rec *responseRecorder, r *http.Request, entry *requ
 		}
 	}
 	doc := s.stack.health.snapshot(ids)
+	if s.ops != nil {
+		doc.Counters.LoginPlaceholderObserved = s.ops.placeholderObserver.total()
+	}
 	for i := range doc.Accounts {
 		doc.Accounts[i].Login = login[doc.Accounts[i].AccountID]
 	}

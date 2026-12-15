@@ -132,6 +132,84 @@ export interface RequestTranslatedEvent {
   readonly declared_in: TranslationPolicyId;
 }
 
+/**
+ * Gray's dialect extension event (the Bedrock design adjustments, section 3 item 8, ruled 2026-12-15): the entry sent an
+ * endpoint route's request in its provider's own dialect, encoded from the Responses body with the frozen encoder the
+ * event names (`declared_in`, @gray/lane `DIALECT_ENCODERS`), and turned the provider's answer back into a Responses
+ * answer. The route is the model's native Responses route, so this is no translation between the text APIs: a receipt
+ * carries this event or `request.translated`, never both. At most one, in a single-forward receipt only, after
+ * `request.received` and every `request.modified` (Gray's ops are on the Responses body, before the encoding) and before
+ * `request.forwarded`, whose body hash is the hash of the encoded bytes.
+ */
+export const EVENT_REQUEST_DIALECT = "request.dialect";
+
+/** The dialects a `request.dialect` names: the one `upstreamDialect(baseUrl)` derives for an Amazon Bedrock runtime host. */
+export const UPSTREAM_DIALECTS = Object.freeze(["bedrock_converse"] as const);
+export type UpstreamDialect = (typeof UPSTREAM_DIALECTS)[number];
+
+/**
+ * The frozen encoders a `request.dialect` may name (`declared_in`), each with an entry in @gray/lane `DIALECT_ENCODERS`.
+ * An id never changes its output; a verifier replays a receipt with the encoder it names and fails one that names an id
+ * it does not carry. deploy/tee/release/translation-verifier-order.mjs holds an entry release that can name an id until a
+ * published gray-lane-verify accepts it.
+ */
+export const DIALECT_POLICIES = Object.freeze(["gray-bedrock-converse-v1"] as const);
+export type DialectPolicyId = (typeof DIALECT_POLICIES)[number];
+
+/** A `request.dialect`: the dialect, the encoder, the client fields the encoded body leaves out, the upstream model's commitment. */
+export interface RequestDialectEvent {
+  readonly type: typeof EVENT_REQUEST_DIALECT;
+  readonly dialect: UpstreamDialect;
+  /** The client fields the encoded request does not carry, by name, sorted and each once. */
+  readonly dropped: readonly string[];
+  /**
+   * The route's upstream model as a salted commitment (64 lower-case hex, @gray/lane `bedrockModelCommitment`: HMAC-SHA256
+   * under the endpoint's salt). A profile ARN names the supplier's AWS account and profile, so the receipt commits to it
+   * instead of carrying it (option (a) of the design adjustments, section 7, the owner's ruling of 2026-12-15). A verifier
+   * checks its shape only; the supplier, who can derive the salt, reveals the ARN to whoever needs to match it.
+   */
+  readonly upstream_model_commitment: string;
+  readonly declared_in: DialectPolicyId;
+}
+
+/** `request.dialect` ([`RequestDialectEvent`]): a known dialect and encoder, the dropped names sorted and each once. */
+export const requestDialectSchema = z
+  .object({
+    type: z.literal(EVENT_REQUEST_DIALECT),
+    dialect: z.enum(UPSTREAM_DIALECTS),
+    dropped: z.array(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/, "a lower-case field name")).max(TRANSLATED_DROPPED_MAX),
+    upstream_model_commitment: z.string().regex(/^[0-9a-f]{64}$/, "64 lower-case hex digits"),
+    declared_in: z.enum(DIALECT_POLICIES),
+  })
+  .strict()
+  .superRefine((event, ctx) => {
+    for (let i = 1; i < event.dropped.length; i += 1) {
+      if (!(event.dropped[i - 1]! < event.dropped[i]!)) {
+        ctx.addIssue({ code: "custom", path: ["dropped"], message: "the dropped names are sorted and each once" });
+        break;
+      }
+    }
+  });
+
+/** `request.dialect`: the shape `requestDialectSchema` holds every receipt to. Throws on one no receipt may carry. */
+export function requestDialectEvent(input: {
+  readonly dialect: UpstreamDialect;
+  readonly dropped: readonly string[];
+  readonly upstreamModelCommitment: string;
+  readonly declaredIn: DialectPolicyId;
+}): JsonObject {
+  const event: JsonObject = {
+    type: EVENT_REQUEST_DIALECT,
+    dialect: input.dialect,
+    dropped: [...new Set(input.dropped)].sort(),
+    upstream_model_commitment: input.upstreamModelCommitment,
+    declared_in: input.declaredIn,
+  };
+  const checked = requestDialectSchema.safeParse(event);
+  if (!checked.success) throw new Error(`not a request.dialect event: ${checked.error.issues.map((issue) => issue.message).join("; ")}`);
+  return event;
+}
+
 /** The ops on a JSON body: a member named by an RFC 6901 pointer (`/model`, `/stream_options/include_usage`). */
 export const REQUEST_MODIFIED_MEMBER_OPS = Object.freeze(["set_member", "insert_member", "remove_member"] as const);
 
@@ -1784,6 +1862,10 @@ export type EventLogProblem =
   | "modified_position"
   // A translated request (`request.translated`, docs/design/lane-provider-routes.md section 10):
   | "translated_repeated"
+  | "dialect_repeated"
+  | "dialect_position"
+  | "dialect_with_translation"
+  | "dialect_with_relay_policy"
   | "translated_position"
   | "translated_with_relay_policy"
   // Zero-retention continuation expansion (`request.continuation_expanded`):
@@ -1966,6 +2048,23 @@ export function checkEventLog(events: readonly Json[]): readonly EventLogIssue[]
   if (translatedIndexes.length > 0 && policyIndexes.length > 0) {
     issues.push({ code: "translated_with_relay_policy", message: "a translated request has no relay_policy.* event: Gray translates for endpoint routes alone" });
   }
+  // A dialect (the Bedrock design adjustments, section 3 item 8): once, after request.received, every request.modified
+  // and request.continuation_expanded, before request.forwarded; never with a translation or a relay policy, since a
+  // dialect is an endpoint route's own and its ops are on the Responses body the encoder reads.
+  const dialectIndexes = types.flatMap((type, index) => (type === EVENT_REQUEST_DIALECT ? [index] : []));
+  if (dialectIndexes.length > 1) issues.push({ code: "dialect_repeated", message: "request.dialect appears more than once" });
+  for (const index of dialectIndexes) {
+    if (forwarded < 0 || index > forwarded) issues.push({ code: "dialect_position", message: "request.dialect does not precede request.forwarded" });
+    if (received < 0 || index < received) issues.push({ code: "dialect_position", message: "request.dialect does not follow request.received" });
+    if (modifiedIndexes.some((m) => m > index)) issues.push({ code: "dialect_position", message: "request.dialect must follow every request.modified" });
+    if (expandedIndexes.some((e) => e > index)) issues.push({ code: "dialect_position", message: "request.continuation_expanded must precede request.dialect" });
+  }
+  if (dialectIndexes.length > 0 && translatedIndexes.length > 0) {
+    issues.push({ code: "dialect_with_translation", message: "a receipt names request.dialect or request.translated, never both: a dialect route is the model's native route" });
+  }
+  if (dialectIndexes.length > 0 && policyIndexes.length > 0) {
+    issues.push({ code: "dialect_with_relay_policy", message: "a dialect request has no relay_policy.* event: a dialect is an endpoint route's own" });
+  }
   // Form ops (docs/design/standard-media-at-entry.md section 2.4). A body is JSON or a form, so a log's ops are of one
   // kind. A form goes to a provider's own API as the client sent it: no relay policy runs on it and it is not translated.
   const formIndexes = modifiedIndexes.filter((index) => isFormOp(get(events[index] as Json, "op")));
@@ -1975,6 +2074,7 @@ export function checkEventLog(events: readonly Json[]): readonly EventLogIssue[]
     }
     if (policyIndexes.length > 0) issues.push({ code: "form_op_position", message: "a form op with a relay_policy.* event: a relay's request is JSON" });
     if (translatedIndexes.length > 0) issues.push({ code: "form_op_position", message: "a form op with request.translated: Gray translates between the text APIs' JSON" });
+    if (dialectIndexes.length > 0) issues.push({ code: "form_op_position", message: "a form op with request.dialect: a dialect encodes a Responses JSON body" });
     if (expandedIndexes.length > 0) issues.push({ code: "form_op_position", message: "a form op with request.continuation_expanded: continuation expansion applies to JSON bodies" });
   }
   for (const index of policyIndexes) {
@@ -2410,6 +2510,9 @@ function checkStackOrder(events: readonly Json[], types: readonly (string | unde
       case EVENT_REQUEST_TRANSLATED:
         push("stack_v1_event", `event ${index} (request.translated) names a translation, which a relay-stack receipt never carries`);
         break;
+      case EVENT_REQUEST_DIALECT:
+        push("stack_v1_event", `event ${index} (request.dialect) names a dialect, which a relay-stack receipt never carries`);
+        break;
       case EVENT_REQUEST_CONTINUATION_EXPANDED:
         if (expandedSeen) push("continuation_expanded_repeated", "request.continuation_expanded appears more than once");
         else if (open !== null || next > 1n || appendedTextsAt !== null || feedIncompleteAt !== null) push("continuation_expanded_position", "request.continuation_expanded must precede every attempt");
@@ -2550,6 +2653,7 @@ export const KNOWN_EVENT_TYPES = Object.freeze([
   EVENT_RELAY_POLICY_REFUSED,
   EVENT_REQUEST_MODIFIED,
   EVENT_REQUEST_TRANSLATED,
+  EVENT_REQUEST_DIALECT,
   EVENT_REQUEST_CONTINUATION_EXPANDED,
   EVENT_ATTEMPT_STARTED,
   EVENT_RELAY_STACK_APPENDED,
@@ -2611,6 +2715,8 @@ function checkEvent(event: Json, type: string): string | null {
     schemas = [requestModifiedSchema];
   } else if (type === EVENT_REQUEST_TRANSLATED) {
     schemas = [requestTranslatedSchema];
+  } else if (type === EVENT_REQUEST_DIALECT) {
+    schemas = [requestDialectSchema];
   } else if (type === EVENT_REQUEST_CONTINUATION_EXPANDED) {
     schemas = [requestContinuationExpandedSchema];
   } else {

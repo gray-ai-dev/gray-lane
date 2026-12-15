@@ -26,6 +26,7 @@ import {
   type FormPart,
   type MediaRoute,
   type Received,
+  type UnmeasuredInputClip,
   type VideoInputMediaBounds,
   type VideoInputModality,
   type VideoPricingContext,
@@ -37,7 +38,7 @@ import {
 } from "./types.ts";
 import {
   measureAudioDurationSeconds,
-  measureVideoDurationSeconds,
+  measureInputVideoDurationSeconds,
   sniffAudio,
   sniffImage,
   sniffVideo,
@@ -519,8 +520,9 @@ function jsonFields(body: Json, entry: boolean): VideoFields {
 
   // Validate single and multi-reference image, video, and audio fields (all inline base64 / data: URIs).
   const images = validateJsonImages(topScope);
-  const inputVideos = validateJsonVideos(topScope);
-  const inputAudio = validateJsonAudio(topScope);
+  const unmeasured: UnmeasuredInputClip[] = [];
+  const inputVideos = validateJsonVideos(topScope, unmeasured);
+  const inputAudio = validateJsonAudio(topScope, unmeasured);
 
   // Validate metadata (optional JSON object) and inspect both top-level and metadata for conflicts, billing aliases, pricing, and URLs.
   const metaEntry = topScope.get("metadata");
@@ -550,6 +552,7 @@ function jsonFields(body: Json, entry: boolean): VideoFields {
     inputAudio: inputAudio.count,
     inputVideoSeconds: inputVideos.seconds,
     inputAudioSeconds: inputAudio.seconds,
+    ...(unmeasured.length > 0 ? { unmeasured } : {}),
   };
   const modality = videoInputModality({ ...inputMedia, hasReferenceImagesField: images.hasReferenceImagesField });
   return { ...fields(model, text("prompt"), seconds, text("size"), undefined), pricing, inputMedia, modality };
@@ -582,6 +585,8 @@ function formFields(parts: readonly FormPart[], entry: boolean): VideoFields {
   let audioCount = 0;
   let videoSeconds = 0;
   let audioSeconds = 0;
+  const unmeasured: UnmeasuredInputClip[] = [];
+  const formArrayCounts = new Map<string, number>();
   let hasReferenceImagesField = false;
   let hasLastFrame = false;
   let hasEndReference = false;
@@ -629,24 +634,24 @@ function formFields(parts: readonly FormPart[], entry: boolean): VideoFields {
     if (FORM_SINGULAR_VIDEO_KEYS.has(norm)) {
       if (seenSingular.has(norm)) throw invalid("duplicate_form_field").withParam(rawName);
       seenSingular.add(norm);
-      videoSeconds += validateFormVideoPart(part, rawName);
+      videoSeconds += validateFormVideoPart(part, rawName, unmeasured, rawName);
       videoCount += 1;
       continue;
     }
     if (FORM_ARRAY_VIDEO_KEYS.has(norm)) {
-      videoSeconds += validateFormVideoPart(part, rawName);
+      videoSeconds += validateFormVideoPart(part, rawName, unmeasured, formClipParam(rawName, formArrayCounts, norm));
       videoCount += 1;
       continue;
     }
     if (FORM_SINGULAR_AUDIO_KEYS.has(norm)) {
       if (seenSingular.has(norm)) throw invalid("duplicate_form_field").withParam(rawName);
       seenSingular.add(norm);
-      audioSeconds += validateFormAudioPart(part, rawName);
+      audioSeconds += validateFormAudioPart(part, rawName, unmeasured, rawName);
       audioCount += 1;
       continue;
     }
     if (FORM_ARRAY_AUDIO_KEYS.has(norm)) {
-      audioSeconds += validateFormAudioPart(part, rawName);
+      audioSeconds += validateFormAudioPart(part, rawName, unmeasured, formClipParam(rawName, formArrayCounts, norm));
       audioCount += 1;
       continue;
     }
@@ -718,6 +723,7 @@ function formFields(parts: readonly FormPart[], entry: boolean): VideoFields {
     inputAudio: audioCount,
     inputVideoSeconds: videoSeconds,
     inputAudioSeconds: audioSeconds,
+    ...(unmeasured.length > 0 ? { unmeasured } : {}),
   };
   const modality = videoInputModality({ ...inputMedia, hasReferenceImagesField });
   return { ...fields(model, exactTop("prompt"), seconds, exactTop("size"), undefined), pricing, inputMedia, modality };
@@ -776,25 +782,26 @@ function ceilMeasuredSeconds(seconds: number | null): number {
   return seconds !== null && Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : 0;
 }
 
-function validateJsonVideos(topScope: NormalizedVideoScope<Json>): { readonly count: number; readonly seconds: number } {
+function validateJsonVideos(topScope: NormalizedVideoScope<Json>, unmeasured: UnmeasuredInputClip[]): { readonly count: number; readonly seconds: number } {
   let count = 0;
   let seconds = 0;
   const single = topScope.get("inputvideo");
   if (single !== undefined && single.value !== null) {
     if (typeof single.value !== "string") throw invalid("invalid_input_reference").withParam(single.rawKey);
-    seconds += referenceVideoFromText(single.value, single.rawKey);
+    seconds += referenceVideoFromText(single.value, single.rawKey, unmeasured);
     count += 1;
   }
   const multi = topScope.get("referencevideos");
   if (multi !== undefined && multi.value !== null) {
     if (!Array.isArray(multi.value)) throw invalid("invalid_input_reference").withParam(multi.rawKey);
-    for (const item of multi.value) {
+    // The clip's index is its place in this array; `count` also counts the single field beside it.
+    for (const [index, item] of multi.value.entries()) {
       if (typeof item !== "string") throw invalid("invalid_input_reference").withParam(multi.rawKey);
       count += 1;
       if (count > MAX_VIDEO_INPUT_VIDEOS) {
         throw invalid("invalid_input_reference").withParam(multi.rawKey).withMessage(`At most ${MAX_VIDEO_INPUT_VIDEOS} reference videos may be sent per video request.`);
       }
-      seconds += referenceVideoFromText(item, multi.rawKey);
+      seconds += referenceVideoFromText(item, multi.rawKey, unmeasured, `${multi.rawKey}[${index}]`);
     }
   }
   if (count > MAX_VIDEO_INPUT_VIDEOS) {
@@ -803,25 +810,26 @@ function validateJsonVideos(topScope: NormalizedVideoScope<Json>): { readonly co
   return { count, seconds };
 }
 
-function validateJsonAudio(topScope: NormalizedVideoScope<Json>): { readonly count: number; readonly seconds: number } {
+function validateJsonAudio(topScope: NormalizedVideoScope<Json>, unmeasured: UnmeasuredInputClip[]): { readonly count: number; readonly seconds: number } {
   let count = 0;
   let seconds = 0;
   const single = topScope.get("inputaudio");
   if (single !== undefined && single.value !== null) {
     if (typeof single.value !== "string") throw invalid("invalid_input_reference").withParam(single.rawKey);
-    seconds += referenceAudioFromText(single.value, single.rawKey);
+    seconds += referenceAudioFromText(single.value, single.rawKey, unmeasured);
     count += 1;
   }
   const multi = topScope.get("referenceaudio");
   if (multi !== undefined && multi.value !== null) {
     if (!Array.isArray(multi.value)) throw invalid("invalid_input_reference").withParam(multi.rawKey);
-    for (const item of multi.value) {
+    // The clip's index is its place in this array; `count` also counts the single field beside it.
+    for (const [index, item] of multi.value.entries()) {
       if (typeof item !== "string") throw invalid("invalid_input_reference").withParam(multi.rawKey);
       count += 1;
       if (count > MAX_VIDEO_INPUT_AUDIO) {
         throw invalid("invalid_input_reference").withParam(multi.rawKey).withMessage(`At most ${MAX_VIDEO_INPUT_AUDIO} reference audio clips may be sent per video request.`);
       }
-      seconds += referenceAudioFromText(item, multi.rawKey);
+      seconds += referenceAudioFromText(item, multi.rawKey, unmeasured, `${multi.rawKey}[${index}]`);
     }
   }
   if (count > MAX_VIDEO_INPUT_AUDIO) {
@@ -836,16 +844,33 @@ function validateFormImagePart(part: FormPart): void {
   else referenceFromText(text);
 }
 
-function validateFormVideoPart(part: FormPart, param: string): number {
+function validateFormVideoPart(part: FormPart, param: string, unmeasured: UnmeasuredInputClip[], clip: string): number {
   const text = part.fileName !== undefined ? undefined : partText(part);
-  if (text === undefined) return referenceVideoHead(part, param);
-  return referenceVideoFromText(text, param);
+  if (text === undefined) return referenceVideoHead(part, param, unmeasured, clip);
+  return referenceVideoFromText(text, param, unmeasured, clip);
 }
 
-function validateFormAudioPart(part: FormPart, param: string): number {
+function validateFormAudioPart(part: FormPart, param: string, unmeasured: UnmeasuredInputClip[], clip: string): number {
   const text = part.fileName !== undefined ? undefined : partText(part);
-  if (text === undefined) return referenceAudioHead(part, param);
-  return referenceAudioFromText(text, param);
+  if (text === undefined) return referenceAudioHead(part, param, unmeasured, clip);
+  return referenceAudioFromText(text, param, unmeasured, clip);
+}
+
+/** A form array field's clip, by its index among the parts of that field: `reference_videos[]` -> `reference_videos[1]`. */
+function formClipParam(rawName: string, counts: Map<string, number>, norm: string): string {
+  const index = counts.get(norm) ?? 0;
+  counts.set(norm, index + 1);
+  return `${rawName.replace(/\[\]$/, "")}[${index}]`;
+}
+
+/**
+ * A clip's held seconds: its measured duration rounded up, or 0 when it cannot be measured, which is noted in
+ * `unmeasured` with the clip's field and container so a route pricing that kind can refuse it.
+ */
+function heldClipSeconds(seconds: number | null, kind: UnmeasuredInputClip["kind"], container: string, clip: string, unmeasured: UnmeasuredInputClip[]): number {
+  const held = ceilMeasuredSeconds(seconds);
+  if (held === 0) unmeasured.push({ kind, param: clip, container });
+  return held;
 }
 
 function fields(model: string, prompt: string | undefined, seconds: bigint | undefined, size: string | undefined, inputReference: string | undefined): VideoFields {
@@ -934,38 +959,42 @@ function decodeReferenceBase64(text: string, maxBytes: number, param: string): U
   return bytes;
 }
 
-function referenceVideoFromText(text: string, param: string): number {
+function referenceVideoFromText(text: string, param: string, unmeasured: UnmeasuredInputClip[], clip = param): number {
   const bytes = decodeReferenceBase64(text, MAX_REFERENCE_VIDEO_BYTES, param);
-  if (sniffVideo(bytes) === undefined) {
+  const sniffed = sniffVideo(bytes);
+  if (sniffed === undefined) {
     throw invalid("unsupported_input_reference").withParam(param).withMessage("Reference video must be an MP4, QuickTime MOV, or WebM file.");
   }
-  return ceilMeasuredSeconds(measureVideoDurationSeconds(bytes));
+  return heldClipSeconds(measureInputVideoDurationSeconds(bytes), "video", sniffed[1], clip, unmeasured);
 }
 
-function referenceVideoHead(part: FormPart, param: string): number {
+function referenceVideoHead(part: FormPart, param: string, unmeasured: UnmeasuredInputClip[], clip: string): number {
   if (partSize(part) > MAX_REFERENCE_VIDEO_BYTES) throw invalid("input_reference_too_large").withParam(param);
   const bytes = part.fullData ?? part.data;
-  if (sniffVideo(bytes) === undefined) {
+  const sniffed = sniffVideo(bytes);
+  if (sniffed === undefined) {
     throw invalid("unsupported_input_reference").withParam(param).withMessage("Reference video must be an MP4, QuickTime MOV, or WebM file.");
   }
-  return ceilMeasuredSeconds(measureVideoDurationSeconds(bytes));
+  return heldClipSeconds(measureInputVideoDurationSeconds(bytes), "video", sniffed[1], clip, unmeasured);
 }
 
-function referenceAudioFromText(text: string, param: string): number {
+function referenceAudioFromText(text: string, param: string, unmeasured: UnmeasuredInputClip[], clip = param): number {
   const bytes = decodeReferenceBase64(text, MAX_REFERENCE_AUDIO_BYTES, param);
-  if (sniffAudio(bytes) === undefined) {
+  const sniffed = sniffAudio(bytes);
+  if (sniffed === undefined) {
     throw invalid("unsupported_input_reference").withParam(param).withMessage("Reference audio must be an MP3, WAV, M4A, OGG, or FLAC file.");
   }
-  return ceilMeasuredSeconds(measureAudioDurationSeconds(bytes));
+  return heldClipSeconds(measureAudioDurationSeconds(bytes), "audio", sniffed[1], clip, unmeasured);
 }
 
-function referenceAudioHead(part: FormPart, param: string): number {
+function referenceAudioHead(part: FormPart, param: string, unmeasured: UnmeasuredInputClip[], clip: string): number {
   if (partSize(part) > MAX_REFERENCE_AUDIO_BYTES) throw invalid("input_reference_too_large").withParam(param);
   const bytes = part.fullData ?? part.data;
-  if (sniffAudio(bytes) === undefined) {
+  const sniffed = sniffAudio(bytes);
+  if (sniffed === undefined) {
     throw invalid("unsupported_input_reference").withParam(param).withMessage("Reference audio must be an MP3, WAV, M4A, OGG, or FLAC file.");
   }
-  return ceilMeasuredSeconds(measureAudioDurationSeconds(bytes));
+  return heldClipSeconds(measureAudioDurationSeconds(bytes), "audio", sniffed[1], clip, unmeasured);
 }
 
 /**

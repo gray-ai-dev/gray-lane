@@ -29,7 +29,7 @@ const (
 	routeSignInProxyCall = "/v1/relay/sign-in-proxy"
 	// signInTunnelsMax bounds the open tunnels (each holds a TLS connection, its HTTP/1.1 buffers, about 100 KiB, and
 	// an HTTP/2 connection's, vendorTunnelHTTP2Bytes, about 92 KiB); calls in them are bounded again by
-	// loginInFlightMax.
+	// loginInFlightMax. Each open tunnel also holds vendorTunnelFixedBytes of the stack budget (serveSignInConnect).
 	signInTunnelsMax = 32
 	// signInTunnelStreams is an HTTP/2 sign-in tunnel's SETTINGS_MAX_CONCURRENT_STREAMS. A tunnel is one account's and
 	// an account signs in one call at a time (stack_login.go), so four leaves room for a client that overlaps a
@@ -136,9 +136,23 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 		refuse(errLoginBusy)
 		return
 	}
+	// The tunnel's fixed share of the stack budget (S17), as a vendor tunnel holds it (mirror_tunnel.go): its TLS
+	// record buffers, the kept ClientHello, an HTTP/2 connection's buffers and the tap's pending records. A tunnel the
+	// budget cannot hold is 503 egress_limit with Retry-After, like every other budget refusal. The share goes back
+	// exactly once (release), on every path that ends the tunnel, a panic in it included.
+	if !s.stack.budget.take(vendorTunnelFixedBytes) {
+		st.tunnels.Add(-1)
+		recordConnectFailure(gate, host, errEgressLimit)
+		refuse(errEgressLimit)
+		return
+	}
+	release := sync.OnceFunc(func() {
+		s.stack.budget.give(vendorTunnelFixedBytes)
+		st.tunnels.Add(-1)
+	})
 	conn, buffered, err := http.NewResponseController(rec).Hijack()
 	if err != nil {
-		st.tunnels.Add(-1)
+		release()
 		recordConnectFailure(gate, host, errInternal)
 		refuse(errInternal)
 		return
@@ -146,13 +160,14 @@ func (s *server) serveSignInConnect(rec *responseRecorder, r *http.Request, entr
 	rec.status = http.StatusOK
 	_ = conn.SetDeadline(time.Time{})
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
-		st.tunnels.Add(-1)
+		release()
 		_ = conn.Close()
 		return
 	}
 	go func() {
-		defer st.tunnels.Add(-1)
+		// The share goes back before the connection closes, so a peer that sees the tunnel end finds it free.
 		defer func() { _ = conn.Close() }()
+		defer release()
 		defer recoverTunnelWith(s.logger, s.now, "sign-in")
 		s.serveTunnel(&bufferedConn{Conn: conn, reader: buffered.Reader}, host, accountID, leaf)
 	}()

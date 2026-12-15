@@ -47,6 +47,7 @@ export const PUBLIC_ERROR_CODE_SET = [
   "routing_mode_required",
   "routing_reference_price_unavailable",
   "served_at_lane",
+  "service_maintenance",
   "service_unavailable",
   "supplier_quote_unavailable",
   "unsupported_capability",

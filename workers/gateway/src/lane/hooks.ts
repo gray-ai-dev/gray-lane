@@ -23,6 +23,7 @@ import {
 } from "@gray/lane";
 import {
   EVENT_REQUEST_MODIFIED,
+  EVENT_REQUEST_DIALECT,
   EVENT_REQUEST_TRANSLATED,
   bytesToLowerHex,
   requestModifiedEvent,
@@ -499,7 +500,9 @@ export function addReceiptEvents(builder: ReceiptBuilder, input: { readonly rece
     // `request.translated` stands among them, between the ops on the client's body and those on the translated one
     // (docs/design/lane-provider-routes.md section 10).
     for (const event of input.draft.modifiedEvents) {
-      builder.addExtensionEvent(event.type === EVENT_REQUEST_TRANSLATED ? EVENT_REQUEST_TRANSLATED : EVENT_REQUEST_MODIFIED, modifiedFields(event));
+      // A Bedrock attempt's `request.dialect` comes last of them, after Gray's ops on the Responses body it encodes.
+      const type = event.type === EVENT_REQUEST_TRANSLATED || event.type === EVENT_REQUEST_DIALECT ? event.type : EVENT_REQUEST_MODIFIED;
+      builder.addExtensionEvent(type, modifiedFields(event));
     }
     if (policy !== null) addPolicyEvent(builder, policy);
     builder.addRequestForwardedHash(forwarded);
@@ -833,6 +836,11 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "regions",
   "candidates",
   "skipped",
+  // An input clip Gray could not measure (`video_input_unmeasured`): its kind, its sniffed container and the request
+  // field it came in, each checked against a closed set or a field-name pattern below, so no request content leaves.
+  "media_kind",
+  "container",
+  "clip",
 ] as const);
 
 /**
@@ -859,6 +867,10 @@ export const LANE_LOG_DROPPED = Object.freeze([
 ] as const);
 
 const LANE_LOG_ALLOWED_SET: ReadonlySet<string> = new Set(LANE_LOG_ALLOWED);
+/** The containers @gray/media sniffs a reference clip as (`sniffVideo`, `sniffAudio`). */
+const LANE_LOG_CONTAINERS: ReadonlySet<string> = new Set(["mp4", "mov", "webm", "mp3", "wav", "m4a", "ogg", "flac"]);
+/** A reference clip's request field: a field name, and an array index for an array field (`reference_videos[1]`). */
+const LANE_LOG_CLIP_PATTERN = /^[A-Za-z0-9_.-]{1,40}(\[[0-9]{1,3}\])?$/;
 const LANE_LOG_DROPPED_SET: ReadonlySet<string> = new Set(LANE_LOG_DROPPED);
 const LANE_LOG_DISPATCH_STEPS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_SKIP_STEPS);
 const LANE_LOG_DISPATCH_PERMIT_REASONS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_PERMIT_REASONS);
@@ -891,6 +903,12 @@ export function laneSafeLog<T extends object>(event: T): T {
       if (typeof value !== "boolean") continue;
     } else if (name === "endpoint_shard") {
       if (typeof value !== "string" || !ROUTING_DISPATCH_SHARD_PATTERN.test(value)) continue;
+    } else if (name === "media_kind") {
+      if (value !== "video" && value !== "audio") continue;
+    } else if (name === "container") {
+      if (typeof value !== "string" || !LANE_LOG_CONTAINERS.has(value)) continue;
+    } else if (name === "clip") {
+      if (typeof value !== "string" || !LANE_LOG_CLIP_PATTERN.test(value)) continue;
     } else if (name === "retry_after_s") {
       if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) continue;
     }

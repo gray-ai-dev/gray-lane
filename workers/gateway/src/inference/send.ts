@@ -27,6 +27,9 @@ import { peerReportsStream } from "../lane/peer-model.ts";
 import { errorBody, unsentOutcome } from "./settle-pure.ts";
 import { peerCall, peerFailed, sendPeer, stackAttemptPlan, stackPlan, stackTap } from "./stack-peer.ts";
 import { laneEndpointKey, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
+import { BEDROCK_COMMITMENT_UNAVAILABLE, BEDROCK_LANE_ONLY, BEDROCK_RECEIPT_NAMES_MODEL, BEDROCK_REQUEST_UNSUPPORTED, bedrockAnswer, bedrockError, bedrockForwarded, bedrockHeaders, bedrockRoute, bedrockUrl, receiptNames } from "../lane/bedrock/route.ts";
+import { answerLimit } from "./answer.ts";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import type { Acquired, Answered, Attempt, Dispatch, Prepared, SendResult, Stopped } from "./types.ts";
 import { activateZdrFallback, laneVmBodyLimit, laneZdrExpansionFor } from "./zdr.ts";
 import { openLaneSent, resetLaneSent } from "./lane-receipt.ts";
@@ -128,6 +131,17 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   // memory, or one `endpoint.credential` call within the attempt's budget; none in time passes the route over below.
   // A lane without the entry's table (a relay stack VM) opens no key: its `master` is null, so the route is passed over.
   const laneEndpoint = laneEndpointRoute(run, route.record) ? run.lane!.endpointFetch : undefined;
+  // An Amazon Bedrock route is the entry's alone (the Bedrock design adjustments, section 3 item 9; F21): only the entry
+  // runs its Converse adapter, and on main the API Worker serves no client's model request (410 `served_at_lane`).
+  // Met anywhere else (the API Worker's own run of the console's model check, a relay stack VM), it is passed over here,
+  // before its key is opened, so the key is never opened outside the entry for a request.
+  if (bedrockRoute(route.record) && (laneEndpoint === undefined || lanePicked !== null || stackPlan !== null)) {
+    if (retest !== null) gates(run).drop(retest);
+    run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+    if (run.presence.gone) return { kind: "stopped", stop: "client_left" };
+    passRoute(run, d, route, BEDROCK_LANE_ONLY);
+    return { kind: "continue" };
+  }
   // The lane's attempt carries no supplier credential at all (`upstreamHeaders` refuses a lane route
   // rather than send one); the empty string keeps the attempt's shape and is never read for it.
   let credential: string | null;
@@ -308,6 +322,14 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       // over without an attempt, and the request ends with Gray's own refusal when none is left.
       endAttempt(run, attempt, unsentOutcome(attempt.permit), false, "lane_upstream_not_official", { rejected: true });
       passRoute(run, d, route, "lane_upstream_not_official");
+      return { kind: "continue" };
+    case "dialect_refused":
+      // A Bedrock route that cannot take the request (a field its Converse encoder refuses, or a lane that is not the
+      // entry's): nothing was sent and the supplier did nothing wrong. The route is passed over, as one that cannot carry
+      // the request, so a model with other routes is still served; the refused field is named in the log, not the value.
+      emitStructuredLog({ level: "info", event: "bedrock_route_passed", reason: result.reason, param: result.param.slice(0, 128), endpoint_id: route.record.endpointId });
+      endAttempt(run, attempt, unsentOutcome(attempt.permit), false, result.reason, { rejected: true });
+      passRoute(run, d, route, result.reason);
       return { kind: "continue" };
     case "lane_refused": {
       // The lane's body could not be composed: `send` carries the composed refusal itself (F2
@@ -496,8 +518,14 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
   const overlay = overlayFor(run, o, prepared, route);
   // The client's tool-call handles as this route is sent them: the originals only where it issued them.
   const change = bodyEdits(prepared.removals, run.facts.toolIds?.forAttempt(attempt.issuer, protocol));
-  // A Gemini route names the model and the method in its URL (`gemini_operation_url`).
-  const url = protocol === "gemini" ? geminiOperationUrl(route.url, o.canonical.stream) : route.url;
+  // An Amazon Bedrock route (`upstreamDialect(baseUrl)`, read from its base URL each time): its attempt is the entry's
+  // endpoint attempt of a Responses route, sent as Converse (lane/bedrock/route.ts).
+  const bedrock = bedrockRoute(route);
+  if (bedrock && (attempt.endpoint === undefined || attempt.peer !== undefined || attempt.lane !== undefined)) return { kind: "dialect_refused", reason: BEDROCK_LANE_ONLY, param: "" };
+  if (bedrock && protocol !== "open_ai_responses") return { kind: "mapping" };
+  // A Gemini route names the model and the method in its URL (`gemini_operation_url`); a Bedrock route the upstream
+  // model and the Converse operation (`bedrockUrl`).
+  const url = bedrock ? bedrockUrl(route, o.canonical.stream) ?? undefined : protocol === "gemini" ? geminiOperationUrl(route.url, o.canonical.stream) : route.url;
   if (url === undefined) return { kind: "mapping" };
   // A confidential-lane request may only reach an official vendor origin, and the check runs before
   // every send (design v2 §B, m8): the route's URL is used exactly as the control plane built it,
@@ -520,7 +548,13 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
   // A translated request forwards none of the client's protocol headers. A lane route's headers are
   // the account's merged with the client's, built once in `openAttempt` (§C.6, M1), and never
   // `upstreamHeaders`' (a lane relay has no credential of that kind).
-  const headers = lane !== undefined ? new Headers(lane.headers) : upstreamHeaders(protocol, route, attempt.credential, run.facts.translation === null ? run.request.headers : new Headers());
+  // A Bedrock attempt sends none of the client's headers, which are OpenAI's: its key, JSON and the answer's type only.
+  const headers =
+    lane !== undefined
+      ? new Headers(lane.headers)
+      : bedrock
+        ? bedrockHeaders(attempt.credential, o.canonical.stream)
+        : upstreamHeaders(protocol, route, attempt.credential, run.facts.translation === null ? run.request.headers : new Headers());
   // E1/E2: the attempt's egress proxy travels in the one sidecar header, never in the vendor's
   // header set. Delete first, so no account or client header can ever supply this control value;
   // a direct account sends nothing and the sidecar dials directly. An endpoint route has no proxy.
@@ -576,13 +610,43 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
         return { kind: "lane_refused", error: composed === null ? laneDuplicateKey() : composed.error };
       }
       forwarded = composed.bytes;
+      // A Bedrock attempt sends the Converse encoding of the Responses body every other route would be sent: the
+      // receipt hashes the bytes that went (`E(F)`), names the encoder after Gray's ops (`request.dialect`), and names
+      // Gray's model id, the upstream model by its commitment only (option (a) of the design adjustments, section 7).
+      let dialect: Readonly<Record<string, unknown>> | null = null;
+      let events = composed.events;
+      if (bedrock) {
+        // Gray's ops that write the route's upstream model into the Responses body (`set_member` or `insert_member`
+        // `/model`) would name the profile ARN in the receipt. The encoder never sends `model` (the path carries it), so
+        // they change no forwarded byte: they are left out of the receipt, whose replay without them encodes to the same
+        // bytes. Should any other event still carry the upstream model, nothing is sent (`bedrock_receipt_names_model`).
+        events = composed.events.filter((event) => !((event.op === "set_member" || event.op === "insert_member") && event.path === "/model"));
+        if (receiptNames(events, route.upstreamModel)) {
+          abandonLease(run, attempt.route);
+          return { kind: "dialect_refused", reason: BEDROCK_RECEIPT_NAMES_MODEL, param: "" };
+        }
+        // The endpoint's commitment salt came with its key (`endpoint.credential`); without it (a console or bridge from
+        // before it) the receipt could not commit to the model as the owner ruled, so the route is passed over.
+        const salt = run.lane?.endpointCredentials?.commitmentSalt?.(route.endpointId, route.credentialGeneration) ?? null;
+        if (salt === null) {
+          abandonLease(run, attempt.route);
+          return { kind: "dialect_refused", reason: BEDROCK_COMMITMENT_UNAVAILABLE, param: "" };
+        }
+        const encoded = bedrockForwarded(composed.bytes, route, salt);
+        if (!encoded.ok) {
+          abandonLease(run, attempt.route);
+          return { kind: "dialect_refused", reason: BEDROCK_REQUEST_UNSUPPORTED, param: encoded.param };
+        }
+        forwarded = encoded.bytes;
+        dialect = encoded.event;
+      }
       attempt.laneDraft = receiptDraft({
         continuationExpanded: composed.continuationExpanded,
-        modifiedEvents: composed.events,
+        modifiedEvents: dialect === null ? events : [...events, dialect],
         policy: lane === undefined ? null : (laneOutcomeFor(run, lane.relayId, protocol, o, composed.continuationExpanded?.expandedBodySha256 ?? "") ?? null),
-        forwardedHash: bodyHashOf(composed.bytes),
+        forwardedHash: bodyHashOf(forwarded),
         accountId: lane?.accountId ?? null,
-        upstreamModel: route.upstreamModel,
+        upstreamModel: bedrock ? route.model : route.upstreamModel,
         // The host the bytes went to (`upstream_name`): the vendor's for a relay, the provider's for an endpoint route.
         upstream: laneUpstreamOf(route),
       });
@@ -614,9 +678,24 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     });
     // An endpoint attempt's own fetch, through the request's outbound gate as every upstream fetch.
     const upstream = endpoint === undefined ? run.io.fetch : run.outbound.fetch(endpoint.fetch);
-    const response = await upstream(url, { method: "POST", headers, body, signal: attempt.controller.signal, redirect: "manual" }, () => {
+    const sent = await upstream(url, { method: "POST", headers, body, signal: attempt.controller.signal, redirect: "manual" }, () => {
       started = true;
     });
+    // A Bedrock answer is read as a Responses answer from here on: the trust gate, the relay and the settlement see the
+    // adapter's bytes. The adapter is a transform of the answer's body and takes no signal: the attempt's controller,
+    // which the relay drives, stays the only cancel (F3).
+    const response = !bedrock
+      ? sent
+      : sent.status >= 200 && sent.status <= 299
+        ? bedrockAnswer(sent, o.canonical.stream, {
+            model: o.canonical.model,
+            responseId: `resp_${crypto.randomUUID().replaceAll("-", "")}`,
+            createdAt: Math.floor(clock() / 1000),
+            maxBytes: answerLimit(run, o),
+            onNote: (note) => emitStructuredLog({ level: "warn", ...note, endpoint_id: route.endpointId }),
+            onRefused: (code) => emitStructuredLog({ level: "warn", event: "bedrock_answer_refused", code, endpoint_id: route.endpointId }),
+          })
+        : bedrockError(sent);
     if (response.status >= 200 && response.status <= 299) return { kind: "answered", response };
     // Not answered: a tier C body's R2 connection goes back now, before the next attempt asks for one.
     made.done();

@@ -38,7 +38,7 @@ export type {
   ModeFailing,
   ProbeLease,
 } from "./circuit.ts";
-export type { FeedMutation, PersistedFeedKey, PersistedFeedMeta, PersistedFeedRecord, RankingFeed, RankingFeedLimits, RankingPush, RankingPushAck } from "./ranking-feed.ts";
+export type { FeedMutation, KeysFull, PersistedFeedKey, PersistedFeedMeta, PersistedFeedRecord, RankingFeed, RankingFeedLimits, RankingPush, RankingPushAck } from "./ranking-feed.ts";
 export type { RankingCollectorCore, RankingCollectorSettings, RankingCollectorSnapshot, RankingCollectorStore, RankingCollectorWrite } from "./ranking-collector.ts";
 export type { EndpointRootCore, EndpointShardOpsPool, EndpointShardOpsState, Behind, CircuitTrip, LeaseRow, Orphaned, ProbeClaimKey, RootDurable, RootHealth, RootState, RootStore, StartedOver } from "./root.ts";
 export type { DeclineRestHealth, DeclineSlotHealth } from "./decline-rest.ts";

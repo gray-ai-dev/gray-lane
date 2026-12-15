@@ -402,6 +402,11 @@ class BackendRun {
   /** The entry named `account_fault`: it reads `end.account_fault` on a `relay_failed` end of a proxied call reset before any answer. */
   readonly #readsAccountFault: boolean;
   /**
+   * The entry named `fill_output` for this request: a streamed Codex answer's empty terminal output goes out filled with
+   * its done items, and the inner receipt declares it (gray-lane-response-rewrites-v2, lane/fill-output-gate.ts).
+   */
+  readonly #readsFillOutput: boolean;
+  /**
    * A buffered Codex hop (D129): its vendor is asked for a stream (stack-rewrite.ts), decided before the call goes, so
    * a dialed call that failed before any read says so too (`#end`).
    */
@@ -451,6 +456,7 @@ class BackendRun {
     this.#readsCheckFailed = reads.has("check_failed");
     this.#readsConnReused = reads.has("conn_reused");
     this.#readsAccountFault = reads.has("account_fault");
+    this.#readsFillOutput = reads.has("fill_output");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
     // it, not once a full queue stopped it (case B, 2026-11-26), so the signal is what tells the hop left.
     this.#presence = new ClientPresence(input.request.signal, input.clock, 0);
@@ -804,6 +810,8 @@ class BackendRun {
       // The client's own headers, as the entry passed them over the hop, under the same rule again.
       clientHeaders: stackClientHeaders(input.request.headers, protocol),
       vendor: route.vendor,
+      // A streamed Codex answer's empty terminal output, filled for an entry that asked (`#relayStream`).
+      ...(this.#readsFillOutput && stream && protocol === "open_ai_responses" && route.vendor === "chatgpt_codex" ? { fillOutput: true } : {}),
       // The customer's opt-out comes over the hop in the envelope (docs/relay-request-changes.md).
       rewrite: stackRewriteSpec({
         protocol,
@@ -1063,6 +1071,8 @@ class BackendRun {
       upstreamDone: () => {},
       sink: null,
       retained: this.#retained,
+      // The call records what the fill makes of the terminal event, so the receipt declares it (`StackCall.fillsOutput`).
+      fillOutput: call.fillsOutput,
       onFirstContent: () => {},
       drainMs: 0,
       stalledEnd: () => this.#sequence.errorFrame(protocol, "client_read_timeout"),

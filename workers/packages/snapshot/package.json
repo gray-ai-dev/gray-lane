@@ -18,6 +18,7 @@
     "@gray/client-apps": "0.0.0",
     "@gray/control": "0.0.0",
     "@gray/json": "0.0.0",
+    "@gray/lane": "0.0.0",
     "@gray/protocol": "0.0.0",
     "@gray/routing": "0.0.0",
     "@noble/hashes": "2.4.0",

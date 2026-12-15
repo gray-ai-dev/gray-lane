@@ -64,7 +64,7 @@ import { setLaneNonceReplica } from "./remote/nonces.ts";
 import { platformTimers } from "../client.ts";
 import { EntryRoleClient, entryReadiness, LaneEntryRole, laneReplicaIndex } from "./entry-role.ts";
 import { EntryStackKeysCache, EntryStackKeysClient } from "./entry-stack-keys.ts";
-import { CONFIG_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MIN_BYTES, RELAY_MAX_BODY_BYTES_HEADER, resolveLaneBodyRawMaxBytes } from "./body-limits.ts";
+import { CONFIG_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MIN_BYTES, RELAY_MAX_BODY_BYTES_HEADER, bodyIdleMs, resolveLaneBodyRawMaxBytes } from "./body-limits.ts";
 import type { EntryReplica } from "@gray/request-index";
 import { API_FORWARD_HEADER, ENTRY_REFUSALS_PATH, isUnclassifiedKmsLeaseDenial, VIDEO_LEASE_MS } from "@gray/lane-wire";
 import { apiForwardOf, forwardedPath, forwardToApi, SERVED_BY_HEADER, type ApiForward } from "./api-forward.ts";
@@ -1003,7 +1003,7 @@ function endpointRoutesOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gat
   const keys = remoteEndpointCredentials(bridgeOptionsOf(state, env, cfg));
   const routes = new EntryEndpointRoutes({
     egress: (input, init) => egress.fetch(input, init),
-    credential: (endpointId, generation, timeoutMs) => keys.credential(endpointId, generation, timeoutMs),
+    credential: (endpointId, generation, timeoutMs) => keys.credentialAndSalt(endpointId, generation, timeoutMs),
     clock: state.now,
     log: (line) => emitStructuredLog(line, { stream: "log" }),
   });
@@ -2447,8 +2447,9 @@ async function readIntakeBody(request: Request, cfg: GatewayConfig, state: LaneP
   const read = await readBody(
     request,
     // The protocol names the refusal text `readBody` would render; this route renders its own closed
-    // body instead, so any protocol would do — this is the one the lane's other limit is stated for.
-    { protocol: "anthropic_messages", limit: INTAKE_MAX_BYTES, parseMax: INTAKE_MAX_BYTES, rawMax: INTAKE_MAX_BYTES, waitMs: cfg.requestBodyMs },
+    // body instead, so any protocol would do — this is the one the lane's other limit is stated for. A sender that stops
+    // for BODY_IDLE_MS between bytes is cut there, as on every other body the entry reads, not at REQUEST_BODY_MS.
+    { protocol: "anthropic_messages", limit: INTAKE_MAX_BYTES, parseMax: INTAKE_MAX_BYTES, rawMax: INTAKE_MAX_BYTES, waitMs: cfg.requestBodyMs, idleMs: bodyIdleMs(cfg.requestBodyMs) },
     undefined,
   );
   if (!read.ok) {

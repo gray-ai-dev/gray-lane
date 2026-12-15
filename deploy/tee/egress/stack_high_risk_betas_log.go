@@ -18,7 +18,7 @@ import (
 //     before flipping); AND
 //  2. >= 500 evaluated production stack requests (attempts_accepted >= 500) during that 72 h window; AND
 //  3. gray-lane-verify 1.10.0 (or later, recognizing stack_high_risk_beta_refused in attemptRefusedSchema.code)
-//     published to npm.
+//     published at releases.gray.ai (lane-verify/<version>/) and as the ghcr.io/gray-ai-dev/gray-lane-verify image.
 const (
 	highRiskBetaMaxTrackedKeys   = 65536
 	stackExcludeBetaObserveEvent = "relay_exclude_beta_observed"

@@ -502,6 +502,13 @@ func readHeldBody(r *http.Request, max int64, hold *stackHold, global *bodyHold)
 	}
 }
 
+// growHeldBoth is growBudgeted for a stack relay body, taking the added capacity from both the egress-wide body
+// budget (global) and the stack budget (hold): errBodyBudgetExceeded or errStackBudget names the one that refused.
+//
+// The same bound as growBudgeted's (ruled 2026-12-15): while make and copy run the old backing array is live and not
+// charged, at most 16 MiB per chunked read with doubling under the 32 MiB cap; it becomes unreachable once copy
+// returns and the GC reclaims it under SetMemoryLimit. Charging old+new was rejected because it would refuse bodies
+// that fit. TestChunkedGrowthUnchargedOldArrayBound pins the bound.
 func growHeldBoth(held []byte, n int, limit int64, hold *stackHold, global *bodyHold) ([]byte, error) {
 	need := int64(len(held) + n)
 	if need <= int64(cap(held)) {

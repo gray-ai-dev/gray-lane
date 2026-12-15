@@ -89,7 +89,7 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
     { status: 409, codes: ["video_content_withheld"], retry: false },
     { status: 500, codes: ["internal_error"], retry: true },
     { status: 502, codes: ["invalid_native_mapping", "billing_usage_invalid", "entry_forward_invalid"], retry: true, headers: ["retry-after"] },
-    { status: 503, codes: ["billing_finalize_failed", "billing_admission_unavailable"], retry: true, noRetry: ["routing_default_invalid"], headers: ["retry-after"] },
+    { status: 503, codes: ["billing_finalize_failed", "billing_admission_unavailable", "service_maintenance"], retry: true, noRetry: ["routing_default_invalid"], headers: ["retry-after"] },
   ],
 };
 

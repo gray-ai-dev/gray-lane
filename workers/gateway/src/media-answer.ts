@@ -48,8 +48,9 @@ import { gatewayMemoryCapacityError } from "./lane/body-limits.ts";
  *
  * Nothing is rebuilt: no image is fetched from a link, no transcript converted, no ranking cut. A client that leaves
  * does not end an answer already underway: output buffering stops, and the upstream is read on within `drainMs`
- * (AFTER_CLIENT_LEFT_MS less the settlement's budget) and charged when it finishes validly; an upstream still open
- * then is cut and free (docs/cloudflare-native.md 5.6).
+ * (AFTER_CLIENT_LEFT_MS less the settlement's budget) and charged when it finishes validly; an upstream still producing
+ * then is cut and charged for what it produced (`MediaAnswer.produced`), and one that stalled, or produced nothing
+ * countable, is cut and free (docs/cloudflare-native.md 5.6).
  */
 export interface MediaAnswerInput {
   readonly protocol: Protocol;
@@ -121,6 +122,13 @@ export interface MediaAnswer {
   readonly written: number;
   /** The most bytes held back at once. */
   readonly heldMost: number;
+  /**
+   * What the output the upstream produced so far is billed at, after the client left and the drain ran out while the
+   * upstream was still producing (`client_left_unread` with `upstreamAlive`): owner's ruling 2026-12-07, output the
+   * upstream produced is billed even when the client disconnected and never received it. Null when nothing countable
+   * was produced (no audio yet, no completed image, no transcript `done`): that disconnect stays free.
+   */
+  produced(): Billed | null;
 }
 
 function billsUnits(o: MediaAnswerInput): boolean {
@@ -534,6 +542,11 @@ abstract class Relay implements MediaAnswer {
   abstract read(): Promise<MediaRead>;
   abstract deliver(): Promise<MediaDelivery>;
 
+  /** A buffered JSON answer has no usage until its end: nothing countable when the client left before it. */
+  produced(): Billed | null {
+    return null;
+  }
+
   abort(reason: string): void {
     this.forget();
     this.client?.abort(reason);
@@ -750,6 +763,16 @@ export class AudioPassAnswer extends Relay {
     return { kind: "complete", billed: metered(m) };
   }
 
+  /**
+   * Speech is priced by the request's characters, which the upstream consumed whole once it sent audio: any audio
+   * byte read means the full charge, as a complete answer is billed.
+   */
+  override produced(): Billed | null {
+    const characters = speechCharacters(this.o.api);
+    if (this.received === 0 || characters === undefined || characters > (this.o.api.bound.units ?? characters)) return null;
+    return metered({ counters: { ...ZERO_COUNTERS, units: characters }, raw: { characters }, unit: "characters" });
+  }
+
   deliver(): Promise<MediaDelivery> {
     return this.finish(new Headers({ "content-type": this.contentType ?? "application/octet-stream" }));
   }
@@ -945,6 +968,20 @@ export class SsePassAnswer extends Relay {
     this.event = event;
     this.billed = billed;
     this.count = count;
+  }
+
+  /**
+   * The events completed so far, billed as `billed` bills a stream that ended there: completed images (by count or
+   * their usage), speech's characters once an audio delta came, a transcript only once its `done` came. Anything that
+   * is not a metered charge (no completed event, usage missing, a bound check that fails) is null: free, as before.
+   */
+  override produced(): Billed | null {
+    try {
+      const billed = this.billed();
+      return billed.kind === "metered" ? billed : null;
+    } catch {
+      return null;
+    }
   }
 
   private weight(): number {

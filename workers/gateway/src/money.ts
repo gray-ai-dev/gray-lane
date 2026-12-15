@@ -14,6 +14,7 @@ import {
   matchVideoUnitPrice,
   reservation,
   type Bound,
+  type UnmeasuredInputClip,
   type VideoInputMediaBounds,
   type VideoPricingContext,
 } from "@gray/media";
@@ -351,6 +352,23 @@ export function inputMediaPricesOf(
     customer[kind] = cp;
   }
   return Object.keys(supplier).length > 0 ? { supplier, customer } : null;
+}
+
+/**
+ * The first clip of `unmeasured` whose kind's input seconds the offer prices (`input_video_seconds` for a video clip,
+ * `input_audio_seconds` for audio), or null. An offer that prices them cannot take a clip Gray could not measure: its
+ * input seconds would hold and settle at 0 while the provider is paid for them (owner ruling 2026-12-15, replacing
+ * the bill-0 rule of 2026-12-08 on routes that price input seconds). A price declared but invalid still counts as
+ * declared, so the refusal does not depend on whether the offer's prices parse.
+ */
+export function unmeasuredPricedClip(quote: SupplierQuote, unmeasured: readonly UnmeasuredInputClip[] | undefined): UnmeasuredInputClip | null {
+  if (unmeasured === undefined || unmeasured.length === 0) return null;
+  const declared = quote.media.inputUnitPrices;
+  if (declared === undefined) return null;
+  for (const clip of unmeasured) {
+    if (declared[clip.kind === "video" ? "input_video_seconds" : "input_audio_seconds"] !== undefined) return clip;
+  }
+  return null;
 }
 
 /** Measured upper-bound input-media counts to reserve on a video hold for the priced kinds on `prices` (0 for unmeasurable clips). */

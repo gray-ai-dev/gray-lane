@@ -63,7 +63,9 @@ export type { EntryDeps, MediaCandidate } from "./apis/state.ts";
  *
  * A client that leaves does not end an answer already underway: the upstream is read on within what is left of the
  * Worker's post-disconnect window (AFTER_CLIENT_LEFT_MS less the settlement's budget) and charged when it finishes
- * validly; an upstream still open then is cut and free (docs/cloudflare-native.md 5.6). An answer that reports no
+ * validly; an upstream still producing then is cut and charged for what it produced (speech's characters, completed
+ * images, a finished transcript), while one that stalled or produced nothing countable is cut and free
+ * (docs/cloudflare-native.md 5.6). An answer that reports no
  * usage is delivered free (USAGE_MISSING `free`, the owner's
  * rule of 2026-10-16) or refused (`refuse`). The model's refusal of the request is delivered as it came, charged
  * nothing and neither for nor against the route. The request's record carries no client fingerprint, and a receipt

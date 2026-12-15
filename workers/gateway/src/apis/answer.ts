@@ -2,7 +2,7 @@
  * The answer of a model API other than video creation (`ModelApiRun`, apis.ts): read, checked and metered, charged or
  * released, and handed to the client.
  */
-import { ApiError, completeDisconnectCode } from "@gray/errors";
+import { ApiError, CLIENT_LEFT_PARTIAL_CODE, completeDisconnectCode } from "@gray/errors";
 import type { ApiRequest } from "@gray/media";
 import { afterClientLeftDrainMs } from "../client.ts";
 import { countedFailure } from "../dispatcher.ts";
@@ -66,20 +66,44 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       attempt.controller.abort("client_left");
       run.leftBeforeFinal = true;
       endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, read.why);
+      // The drain ran out with the upstream still producing: what it produced is billed (owner's ruling 2026-12-07,
+      // output the upstream produced is billed after a disconnect), here speech's characters or the completed images
+      // and transcript. A stalled upstream (`upstreamAlive` false) is an upstream failure and stays free, as does an
+      // answer with nothing countable yet. Settled as streamed, so a shard that does not answer is retried in the
+      // background rather than released for $0.
+      const produced = read.why === "client_left_unread" && read.upstreamAlive === true ? current.produced() : null;
+      let charged = false;
+      if (produced !== null && run.token !== null && !run.holdDecided) {
+        const settled = await settle(run, api, attempt, produced, true);
+        charged = settled.ok || settled.billingUnavailable === true;
+        if (!settled.ok && !charged) {
+          // A settlement Gray refused (above the bound, evidence the ledger would not take) is Gray's refusal, not a
+          // free ride: released with its own reason and no `free_disconnect_class`, so the free-disconnect throttle
+          // does not count it.
+          releaseHold(run, settled.reason, { code: settled.code, why: settled.why.slice(0, 200), endpoint: attempt.candidate.record.endpointId, provider: attempt.candidate.record.operator, attempt: attempt.index });
+        }
+      }
       const freeClass =
-        read.why === "client_left_unread" && current.started && read.upstreamAlive === true
+        !charged && read.why === "client_left_unread" && current.started && read.upstreamAlive === true
           ? ("model_api_stream" as const)
           : undefined;
       if (run.token !== null && !run.holdDecided) run.freeDisconnectClass = freeClass ?? null;
-      releaseHold(run, read.why, leftDetail(run, attempt, read.received, current.written, freeClass));
+      if (!charged) releaseHold(run, read.why, leftDetail(run, attempt, read.received, current.written, freeClass));
+      // As on the text path: `client_left_partial` only once the shard charged; a charge still retrying in the
+      // background keeps `client_left_unread`, so no request-log row says partial without a charge.
+      const leftCode = run.billing === "charged" ? CLIENT_LEFT_PARTIAL_CODE : read.why;
+      if (leftCode === CLIENT_LEFT_PARTIAL_CODE) {
+        const at = run.attemptAt.get(permitKey(attempt.permit));
+        if (at !== undefined && run.attempts[at]!.code === read.why) run.attempts[at] = { ...run.attempts[at]!, code: leftCode };
+      }
       if (current.started) {
         current.abort(read.why);
         run.responseBytes = current.written;
-        record(run, 200, "cancelled", read.why);
+        record(run, 200, "cancelled", leftCode);
         return;
       }
       handOver(errorResponse(run, new ApiError(499, "client_cancelled")));
-      record(run, 499, "cancelled", "client_left");
+      record(run, 499, "cancelled", leftCode === CLIENT_LEFT_PARTIAL_CODE ? leftCode : "client_left");
       return;
     }
     if (read.kind === "refused") {

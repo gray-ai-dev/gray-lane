@@ -2,21 +2,22 @@
  * A model API request from its arrival to its admission (`ModelApiRun`, apis.ts): the snapshot and the key, the body at
  * the entry, the routing preference, and the routes.
  */
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import { UNDECODED } from "@gray/holds";
 import { type Json, isObject } from "@gray/json";
-import { type ApiRequest, type MediaRoute, decodeApi, matchVideoUnitPrice, serviceableApi, takesForm } from "@gray/media";
+import { type ApiRequest, type MediaRoute, type UnmeasuredInputClip, decodeApi, matchVideoUnitPrice, serviceableApi, takesForm } from "@gray/media";
 import { DEFAULT_ROUTING_POLICY, modeSourceOf, resolveRoutingParams, takeRequestRouting } from "@gray/routing";
 import { modelScopeRefusal } from "../auth.ts";
 import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
-import { laneRoutingParamsInBody } from "../lane/hooks.ts";
+import { laneRoutingParamsInBody, laneSafeLog } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, statedModel } from "../lane/standard-api.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import { mediaRouteOf, mediaSettings } from "../media.ts";
-import { pricedQuoteOf } from "../money.ts";
+import { pricedQuoteOf, unmeasuredPricedClip } from "../money.ts";
 import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
 import { listFilter, preferenceLevels, statedOf } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
@@ -31,6 +32,22 @@ import { preferenceRefusedFactsOf } from "./route-steps.ts";
 import { entryRoute } from "./send.ts";
 import { replayEntryVideo } from "./video.ts";
 import { admit } from "./admit.ts";
+
+const CONTAINER_NAMES: Readonly<Record<string, string>> = { mp4: "MP4", mov: "MOV", webm: "WebM", mp3: "MP3", wav: "WAV", m4a: "M4A", ogg: "Ogg", flac: "FLAC" };
+
+/**
+ * The refusal of a reference clip whose duration Gray cannot read, on a request every route of which prices that
+ * clip's input seconds: 400 `unsupported_input_reference` (public `unsupported_parameter`) on the clip's field. This is
+ * the one place the customer-facing sentence lives.
+ */
+export function unmeasuredClipError(clip: UnmeasuredInputClip): ApiError {
+  const container = CONTAINER_NAMES[clip.container] ?? clip.container;
+  return new ApiError(400, "unsupported_input_reference")
+    .withParam(clip.param)
+    .withMessage(
+      `The reference ${clip.kind} in \`${clip.param}\` is not supported: Gray cannot read the duration of this ${container} file, and this model charges by input ${clip.kind} seconds. Re-encode the file with a readable duration, or choose a model that does not charge for input ${clip.kind}.`,
+    );
+}
 
 export async function served(run: ApiRunCore): Promise<Response> {
   try {
@@ -296,6 +313,7 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   const unpriced: RouteRecord[] = [];
   let hasUnitPricedEntryRoute = false;
   let videoPricingRefusal: { readonly param: string; readonly summary: string } | undefined;
+  let unmeasuredRefusal: UnmeasuredInputClip | undefined;
   for (const record of inRegion) {
     if (!entryRoute(run, record) || !isVideoOfferRoutable(record, cfg)) continue;
     const hasUnitPrices = Object.keys(record.quote.media.unitPrices).length > 0;
@@ -316,9 +334,25 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
       unpriced.push(record);
       continue;
     }
+    // A route whose offer prices the input seconds of a clip Gray could not measure cannot take the request: it would
+    // hold and settle 0 of those seconds while its provider is paid for them (owner ruling 2026-12-15). The check is per
+    // route, not per request: a route that does not price that kind still serves the clip, as before.
+    const unmeasured = api.videoPricing === undefined ? null : unmeasuredPricedClip(record.quote, api.videoPricing.inputMedia.unmeasured);
+    if (unmeasured !== null) {
+      unmeasuredRefusal ??= unmeasured;
+      continue;
+    }
     candidates.push({ record, media: mediaRouteOf(record, priced.rate.media.unit !== undefined), priced });
   }
   if (candidates.length === 0) {
+    // Every route that could otherwise serve prices a clip it cannot measure: the client's to fix, so a 400 naming the
+    // clip, not a 503. It takes precedence over a pricing-option refusal, since it names what to change.
+    if (unmeasuredRefusal !== undefined) {
+      const line = { level: "warn", event: "video_input_unmeasured", request_id: run.requestId, media_kind: unmeasuredRefusal.kind, container: unmeasuredRefusal.container, clip: unmeasuredRefusal.param };
+      // Content-free (laneSafeLog checks each value), so a container Gray should learn to measure shows up in the logs.
+      emitStructuredLog(laneSafeLog(line), { stream: "warn" });
+      return refuse(run, unmeasuredClipError(unmeasuredRefusal), "routes");
+    }
     if (hasUnitPricedEntryRoute && (strictSelectors || videoPricingRefusal !== undefined)) {
       const detail = api.strictSelectorDetail ?? videoPricingRefusal;
       const err = new ApiError(400, "unsupported_parameter").withMessage(

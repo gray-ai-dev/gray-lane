@@ -41,7 +41,9 @@ export function deltaEmpty(delta: RecordDelta): boolean {
  * One attempt's increments added to `delta`: `success` as the circuit reads the outcome (null: not counted), the
  * measure if any, the root's `maxRateTps`. A new delta; `delta` is left as it is.
  *
- * Every attempt counts the same whatever sent it: a retry, a recovery probe or trial, a ModelTrace request. Availability
+ * Every attempt counts the same whatever sent it: a retry, a recovery probe or trial, a ModelTrace request. (The gateway
+ * gives a model check's attempt, and one of a request that chose its own routes, a measure without a time to first token
+ * or output tokens, so it reaches only availability here: gateway settle-pure.ts `speedSampled`.) Availability
  * is @gray/perf-metrics `availabilityOutcome`, the rule the performance rollup reads too: not counted adds nothing, a
  * success adds to `s`, a failure to `f`, but a `rate_limited` one only when its measure says it was in session (`inSession`
  * 1). The failure's kind is its measure's; without a measure (a gateway before ranking samples) it is `reason`, the

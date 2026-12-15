@@ -414,6 +414,9 @@ export const stackReportSchema = z
         headers_changed: uintSchema.optional(),
         body_added_bytes: uintSchema.optional(),
         body_removed_bytes: uintSchema.optional(),
+        high_risk_beta_observed: uintSchema.optional(),
+        exclude_beta_observed: uintSchema.optional(),
+        login_placeholder_observed: uintSchema.optional(),
       })
       .strict()
       .nullable(),
@@ -504,13 +507,27 @@ export interface StackRelayChangeCounters {
   readonly body_removed_bytes: number;
 }
 
+/**
+ * Egress's observe-mode counters since it started (docs/relay-request-changes.md): relay-added `anthropic-beta` values
+ * on the closed high-risk list under `relay_changes: "allow"`, relay-added or client-absent beta headers under
+ * `"exclude"`, and login placeholders not placed as a whole value. Each is absent from an egress that does not count
+ * it and from an entry older than it: absent means not counted, never zero.
+ */
+export interface StackObserveCounters {
+  readonly high_risk_beta_observed: number;
+  readonly exclude_beta_observed: number;
+  readonly login_placeholder_observed: number;
+}
+/** The observe counters' names, the ones `stack.report` may drop for an older bridge (`counters` keys). */
+export const STACK_OBSERVE_COUNTERS = ["high_risk_beta_observed", "exclude_beta_observed", "login_placeholder_observed"] as const satisfies readonly (keyof StackObserveCounters)[];
+
 export interface StackReport {
   readonly relay_id: string;
   readonly seq: number;
   readonly boot: { readonly started_minute_ms: number; readonly egress_started_minute_ms: number | null; readonly lease_expires_at_s: number | null };
   readonly config: { readonly console_version: number | null; readonly fetched_current: boolean; readonly fetched_minute_ms: number | null; readonly absent: (typeof STACK_CONFIG_ABSENT)[number] | null };
   readonly cooling: { readonly mode: StackCoolingMode | null; readonly digest: string | null };
-  readonly counters: ({ readonly request_unknown: number; readonly attempts_exceeded: number } & Partial<StackRelayChangeCounters>) | null;
+  readonly counters: ({ readonly request_unknown: number; readonly attempts_exceeded: number } & Partial<StackRelayChangeCounters> & Partial<StackObserveCounters>) | null;
   readonly accounts: readonly StackReportAccount[];
   readonly sealed_unnamed: number;
   readonly routes_excluded: readonly { readonly protocol: string; readonly requested_model: string; readonly reason: "route_unserved" | "route_conflict" }[];

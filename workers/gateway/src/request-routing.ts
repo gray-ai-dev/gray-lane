@@ -930,6 +930,7 @@ const REST_SKIP_LABELS: ReadonlySet<string> = new Set([
   "circuit",
   "rest",
   "route_availability_down",
+  "model_check_held",
   "release_outdated",
   "cooldown",
 ]);

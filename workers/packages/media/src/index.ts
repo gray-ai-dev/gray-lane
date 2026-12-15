@@ -19,6 +19,7 @@ export {
   type MediaRoute,
   type Metered,
   type Received,
+  type UnmeasuredInputClip,
   type VideoInputMediaBounds,
   type VideoInputModality,
   type VideoPricingContext,
@@ -54,10 +55,12 @@ export { delivered, entryImagesBilled, entryImagesStreamBilled, isImageLink } fr
 export { type EgressPolicy, type Fetcher, InlineImageScan, isImage, isInlineImage, vetUrl } from "./apis/egress.ts";
 export { MAX_PARTS, MAX_PART_LABEL, formBoundary, receiveForm } from "./apis/form.ts";
 export {
-  MAX_MP4_MOOV_CHILD_BOXES,
+  HEADER_TOLERANCE_SECONDS,
   MAX_MP4_TAIL_SCAN_BYTES,
-  MAX_MP4_TOP_LEVEL_BOXES,
+  MAX_MP4_TRACKS,
+  MAX_START_TRIM_SECONDS,
   measureAudioDurationSeconds,
+  measureInputVideoDurationSeconds,
   measureVideoDurationSeconds,
   parseFlacDuration,
   parseMp3Duration,

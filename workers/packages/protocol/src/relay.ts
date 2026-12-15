@@ -172,8 +172,14 @@ export function keepAliveFrame(protocol: Protocol): string {
   }
 }
 
-/** Text of Unicode White_Space alone (`char::is_whitespace`), the empty string included. */
-const BLANK = /^\p{White_Space}*$/u;
+/**
+ * Text no reader sees, the empty string included: Unicode White_Space (`char::is_whitespace`), control characters
+ * (Cc), format characters (Cf: U+200B, U+200D, U+2060, U+FEFF, ...) and the other default-ignorable code points
+ * (U+3164, U+FFA0, variation selectors, ...). Such text is no content: a stream that opened with a zero-width space
+ * stamped its time to first token before the model produced anything (2026-12-15 audit, TTFT spoofing). Visible text
+ * that contains these characters (an emoji joined by U+200D) still counts by its other characters.
+ */
+const BLANK = /^[\p{White_Space}\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]*$/u;
 
 /**
  * One frame's content by `carriesContent`'s rule, split in two: `visible`, text (refusals included) that is not all
@@ -185,7 +191,9 @@ function frameContent(events: readonly CanonicalEvent[]): { readonly visible: bo
   for (const e of events) {
     if (e.type === "text_delta") visible ||= !BLANK.test(e.text);
     else if (e.type === "reasoning_delta") reasoning ||= !BLANK.test(e.text);
-    else if (e.type === "tool_call_delta") visible ||= (e.name !== null && e.name.length > 0) || e.arguments.length > 0;
+    // A tool call's delta counts by a name or arguments that are not blank: arguments of white space alone (`" "`) are
+    // valid JSON padding a relay can send before the model answered, so they start nothing.
+    else if (e.type === "tool_call_delta") visible ||= (e.name !== null && !BLANK.test(e.name)) || !BLANK.test(e.arguments);
     else if (e.type === "tool_call_complete") visible = true;
   }
   return { visible, reasoning };
@@ -196,7 +204,7 @@ function frameContent(events: readonly CanonicalEvent[]): { readonly visible: bo
  * answer, from which the time to first token counts. Text or reasoning of whitespace alone is no content: a
  * relay's blank placeholder is held as preamble (@gray/errors `Preamble`), and the time to first token follows
  * the first real content, as the commit does (`Admission::observe`). A tool call delta counts with a name or
- * any arguments (not trimmed), a complete call always.
+ * arguments that are not blank (`BLANK`), a complete call always.
  */
 export function carriesContent(events: readonly CanonicalEvent[]): boolean {
   const { visible, reasoning } = frameContent(events);
@@ -513,6 +521,15 @@ export class StreamObserver {
   private upstreamOutput: bigint | null = null;
   private outputUtf8Bytes = 0n;
   private nonWhitespaceOutputUtf8Bytes = 0n;
+
+  /**
+   * The UTF-8 bytes of the output deltas received so far (text, reasoning, tool names and arguments, each call's once):
+   * what Gray itself saw of the answer, which bounds the output tokens a ranking sample may count (gateway
+   * settle-pure.ts `throughputTokens`).
+   */
+  get outputBytes(): bigint {
+    return this.outputUtf8Bytes;
+  }
   private encryptedReasoningLivenessBytes = 0n;
   private readonly seenEncryptedReasoningLengths = new Map<string, number>();
   private readonly streamedToolNames = new Set<bigint>();

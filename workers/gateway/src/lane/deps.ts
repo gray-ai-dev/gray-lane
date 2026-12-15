@@ -355,7 +355,10 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
 export function endpointRouteDeps(routes: EntryEndpointRoutes | undefined): Pick<LaneDeps, "endpointCredentials" | "endpointFetch"> {
   if (routes === undefined) return {};
   return {
-    endpointCredentials: { credential: (endpointId, generation, budgetMs) => routes.credential(endpointId, generation, budgetMs) },
+    endpointCredentials: {
+      credential: (endpointId, generation, budgetMs) => routes.credential(endpointId, generation, budgetMs),
+      commitmentSalt: (endpointId, generation) => routes.commitmentSalt(endpointId, generation),
+    },
     endpointFetch: (route) => routes.fetchFor(route),
   };
 }

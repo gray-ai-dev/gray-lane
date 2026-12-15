@@ -3,10 +3,23 @@ import { get, isObject, parseStrict, type Json } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
+import { bedrockEncodedArnPath } from "./bedrock-host.ts";
 import { ENCODED_SEPARATOR, ENTRY_ROUTE_DENY_SUFFIXES, endpointRouteTarget, validRouteHost, validRoutePathPrefix, type EndpointRouteTarget } from "./endpoint-route-target.ts";
 
-// The base URL rules, from a file that imports nothing (the console pages read them too).
+// The base URL rules, from a file that imports nothing but bedrock-host.ts (the console pages read them too).
 export { ENTRY_ROUTE_DENY_SUFFIXES, endpointRouteTarget, validRouteHost, validRoutePathPrefix, type EndpointRouteTarget };
+export {
+  BEDROCK_REGIONS,
+  bedrockEncodedArnPath,
+  bedrockHost,
+  bedrockModelKind,
+  bedrockModelSegment,
+  bedrockRuntimeRegion,
+  upstreamDialect,
+  type BedrockHost,
+  type BedrockModelKind,
+  type UpstreamDialect,
+} from "./bedrock-host.ts";
 
 /**
  * The endpoint routes the confidential lane's entry serves (docs/design/lane-provider-routes.md sections 2, 4.2, 5):
@@ -151,7 +164,8 @@ const VERBATIM_QUERY = /^(?:[A-Za-z0-9!$&()*+,\-./:;=?@[\]^_|~]|%[0-9A-Fa-f]{2})
  * The path and query `url` sends to under `target`, or null when egress's `/route/` checks would refuse it:
  * `https://<host>`, then a path under the prefix with no dot segment in any spelling and no byte the URL parser would
  * escape again, then an optional query of the same kind (a Gemini stream's `alt=sse`; egress passes the query on as it
- * is), and no fragment. The parity cases egress's tests read (deploy/tee/egress/test/egress-path-parity.json
+ * is), and no fragment. No encoded separator (`%2F`, `%5C`) either, but for the one Bedrock's profile ARNs need
+ * (`bedrockEncodedArnPath`: a Bedrock runtime host, prefix `/`, `/model/<ARN encoded once>/converse[-stream]`). The parity cases egress's tests read (deploy/tee/egress/test/egress-path-parity.json
  * `route_cases`) map byte for byte. `routeUrl` and `geminiOperationUrl` write a route's URL through WHATWG, so it is already in the
  * form egress compares.
  */
@@ -162,7 +176,8 @@ export function endpointRoutePath(url: string, target: EndpointRouteTarget): str
   const mark = rest.indexOf("?");
   const path = mark < 0 ? rest : rest.slice(0, mark);
   const query = mark < 0 ? null : rest.slice(mark + 1);
-  if (!path.startsWith(target.pathPrefix) || path.startsWith("//") || !VERBATIM_PATH.test(path) || ENCODED_SEPARATOR.test(path)) return null;
+  if (!path.startsWith(target.pathPrefix) || path.startsWith("//") || !VERBATIM_PATH.test(path)) return null;
+  if (ENCODED_SEPARATOR.test(path) && !bedrockEncodedArnPath(target.host, target.pathPrefix, path)) return null;
   // An empty query (`?` alone) is kept: egress passes it on as the client wrote it (ForceQuery).
   if (query !== null && !VERBATIM_QUERY.test(query)) return null;
   if (path.split("/").some((segment) => [".", "%2e", "..", ".%2e", "%2e.", "%2e%2e"].includes(segment.toLowerCase()))) return null;

@@ -265,27 +265,50 @@ export function stackPeerCapacityError(retryAfterSeconds?: number): ApiError {
     .withMeta("limit_source", "stack_capacity");
 }
 
-/** Builds a `BodyLimits.largeBody` gate backed by `share.acquireLargeBody(maxConcurrent)`. */
+/** Which limit refused a large-body slot: the isolate's slots all held, or the workspace's slots still reading. */
+export type LargeBodyRefusal = "isolate_full" | "workspace_reading";
+
+/**
+ * How many of an isolate's `maxConcurrent` large-body slots one workspace may hold with bodies still being read: half,
+ * at least one (2 of an entry's 4, 1 of a Worker isolate's 2). A slot whose body is in no longer counts, so a workspace
+ * whose uploads finish can have as many large requests waiting on upstreams as the isolate has slots. The progress floor
+ * (LARGE_BODY_PROGRESS) cuts a drip at 45 s, but a client that re-opens each cut connection at once kept every slot of an
+ * entry from one workspace (R10 staging, 2026-12-15); with this cap that workspace holds at most half, and the rest stay
+ * open to every other workspace.
+ */
+export function largeBodyOwnerReadingMax(maxConcurrent: number): number {
+  return Math.max(1, Math.floor(maxConcurrent / 2));
+}
+
+/**
+ * Builds a `BodyLimits.largeBody` gate backed by `share.acquireLargeBody(maxConcurrent)`. With `owner`, a slot also
+ * counts against that owner's slots still reading (`largeBodyOwnerReadingMax`) until its body is in (`read`).
+ */
 export function largeBodyGate(
-  share: Pick<AnswerShare, "acquireLargeBody" | "releaseLargeBody">,
+  share: Pick<AnswerShare, "acquireLargeBody" | "releaseLargeBody" | "largeBodyRead" | "largeBodyRefusal">,
   maxConcurrent: number,
-  onReject?: () => void,
+  /** Hears each refusal with the limit that refused it, for the refusal's log line (`warnLargeBodyConcurrencyRejected`). */
+  onReject?: (reason: LargeBodyRefusal) => void,
+  owner?: string,
 ): {
   readonly thresholdBytes: number;
   readonly acquire: () => boolean;
   readonly release: () => void;
+  readonly read: () => void;
   readonly error: () => ApiError;
   readonly progress: typeof LARGE_BODY_PROGRESS;
 } {
+  const reading = owner === undefined ? undefined : { owner, max: largeBodyOwnerReadingMax(maxConcurrent) };
   return {
     thresholdBytes: LARGE_BODY_THRESHOLD_BYTES,
     progress: LARGE_BODY_PROGRESS,
     acquire: () => {
-      const ok = share.acquireLargeBody(maxConcurrent);
-      if (!ok) onReject?.();
+      const ok = share.acquireLargeBody(maxConcurrent, reading);
+      if (!ok) onReject?.(share.largeBodyRefusal(maxConcurrent, reading) ?? "isolate_full");
       return ok;
     },
     release: () => share.releaseLargeBody(),
+    read: () => share.largeBodyRead(),
     error: largeBodyCapacityError,
   };
 }
@@ -385,19 +408,20 @@ export interface IntakeBodyBudget {
 
 /**
  * The budget a model request's body is read under (the generation APIs and `count_tokens`), the same rules wherever it
- * is read: its bytes held against the isolate's JSON pool as they arrive, a bounded number of bodies above 4 MiB at once,
+ * is read: its bytes held against the isolate's JSON pool as they arrive, a bounded number of bodies above 4 MiB at once
+ * (at most half of them still reading for one workspace, `largeBodyOwnerReadingMax`),
  * and BODY_IDLE_MS between bytes. On a lane isolate (`lane`) the pool is the lane's, with the per-workspace share at an
  * entry; on the CF Worker (`null`) it is CF_JSON_HELD_MAX_BYTES, which one body alone always fits.
  */
 export function intakeBodyBudget(
-  share: Pick<AnswerShare, "holdJsonBody" | "releaseJsonBody" | "acquireLargeBody" | "releaseLargeBody">,
+  share: Pick<AnswerShare, "holdJsonBody" | "releaseJsonBody" | "acquireLargeBody" | "releaseLargeBody" | "largeBodyRead" | "largeBodyRefusal">,
   input: {
     readonly lane: IntakeLane | null;
     readonly owner: string;
     readonly waitMs: number;
     /** The CF Worker's large-body slots (`GatewayDeps.largeBodyMaxConcurrent`); CF_LARGE_BODY_MAX_CONCURRENT when absent. */
     readonly workerLargeBodyMaxConcurrent?: number;
-    readonly onLargeBodyRejected?: () => void;
+    readonly onLargeBodyRejected?: (reason: LargeBodyRefusal) => void;
   },
 ): IntakeBodyBudget {
   const lane = input.lane;
@@ -408,5 +432,5 @@ export function intakeBodyBudget(
       ? (input.workerLargeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)
       : (lane.timing.largeBodyMaxConcurrent ?? (stack ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT));
   const json = laneJsonBodyReservation(share, bounds, input.owner);
-  return { json, limits: { reserve: json.reserve, largeBody: largeBodyGate(share, maxLarge, input.onLargeBodyRejected), idleMs: bodyIdleMs(input.waitMs) } };
+  return { json, limits: { reserve: json.reserve, largeBody: largeBodyGate(share, maxLarge, input.onLargeBodyRejected, input.owner), idleMs: bodyIdleMs(input.waitMs) } };
 }

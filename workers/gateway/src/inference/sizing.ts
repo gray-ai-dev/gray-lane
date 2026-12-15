@@ -4,6 +4,7 @@
  * admission's refusal.
  */
 import type { AdmitRefusal } from "@gray/account";
+import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { ApiError } from "@gray/errors";
 import { type DebtTerms, type Hold, type KeySpend, type ModelLimits, type RateBound, Room, type Sizing, type Unserved, accountInDebt, insufficientBalance, keySpendLimit, sizeReservation } from "@gray/holds";
 import { DEFAULT_MAX_TOTAL_BYTES, type LaneProtocol } from "@gray/lane";
@@ -11,6 +12,7 @@ import { type CanonicalRequest, PromptUnits, type Protocol, RESERVED_PROMPT_OVER
 import { billedInputOf } from "../billed.ts";
 import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../key-rate.ts";
 import { appendReserveTokens } from "../lane/hooks.ts";
+import { maintenanceError } from "../maintenance-mode.ts";
 import { stackCapOf } from "../lane/stack-document.ts";
 import { type PricingOptions, type Route, outputOverhead, priceRoutes, pricingRefusalError, promptOverhead, routeToolReserveMicrousd } from "../routes.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
@@ -315,6 +317,8 @@ export function admitRefusal(
     case "conflict":
       return { error: new ApiError(409, "request_already_admitted"), short: null };
     case "unavailable":
+      // The lane bridge's maintenance refusal (GRAY_MAINTENANCE): the maintenance answer, not a billing outage.
+      if (isMaintenanceRefusal(result)) return { error: maintenanceError(), short: null };
       return { error: admissionUnavailable(result.quarantined === true), short: null };
     default:
       // `unknown_key` (the root has not got the key yet), `bad_request`, `moved` past its limit.

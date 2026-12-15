@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./alert-resay": "./src/alert-resay.ts",
     "./gateway": "./src/gateway.ts",
+    "./maintenance": "./src/maintenance-mode.ts",
     "./pg-retry": "./src/pg-retry.ts",
     "./wide-log": "./src/wide-log.ts"
   },

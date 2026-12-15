@@ -1,7 +1,9 @@
+import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { countOnce, type CountResult, type Region, type RetryTimers, type ShardCountTable, type ShardLocator } from "@gray/account";
 import { ApiError } from "@gray/errors";
 import { freeDisconnectThrottled, keyRateLimit } from "@gray/holds";
+import { maintenanceError } from "./maintenance-mode.ts";
 
 /**
  * A key's requests per minute as the server counts them (crates/gray-gateway/src/inference.rs `preflight_with`,
@@ -83,6 +85,8 @@ export async function countModelCheck(o: KeyRateCount): Promise<ApiError | null>
   if (result.ok) return null;
   if (result.code === "key_rate_limit") return keyRateRefusal(result.limit, result.retryAfterMs, o.clock());
   if (result.code === "revoked") return new ApiError(401, "api_key_revoked");
+  // The lane bridge's maintenance refusal (GRAY_MAINTENANCE): the maintenance answer, and no count failure logged.
+  if (isMaintenanceRefusal(result)) return maintenanceError();
   countFailed(o, result.code, { model_check: true });
   return admissionUnavailable(result.code === "unavailable" && result.quarantined === true);
 }
@@ -97,6 +101,7 @@ export async function countLiveKeyRate(o: KeyRateCount): Promise<ApiError | null
   if (result.ok) return null;
   if (result.code === "key_rate_limit") return keyRateRefusal(result.limit, result.retryAfterMs, o.clock());
   if (result.code === "revoked") return new ApiError(401, "api_key_revoked");
+  if (isMaintenanceRefusal(result)) return maintenanceError();
   countFailed(o, result.code);
   return admissionUnavailable(result.code === "unavailable" && result.quarantined === true);
 }

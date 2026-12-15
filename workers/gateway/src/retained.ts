@@ -91,6 +91,7 @@ export class AnswerPool {
   private jsonBodies = 0;
   private readonly jsonBodyByOwner = new Map<string, number>();
   private largeBodies = 0;
+  private readonly largeReadingByOwner = new Map<string, number>();
   /** The most held at once (tests). */
   peak = 0;
   /** The most the held bodies took at once (tests). */
@@ -128,6 +129,11 @@ export class AnswerPool {
   /** How many large (>4 MiB) held JSON request bodies are active in flight right now. */
   get largeBodyActive(): number {
     return this.largeBodies;
+  }
+
+  /** How many of `owner`'s large-body slots are held by bodies still being read. */
+  ownerLargeBodyReading(owner: string): number {
+    return this.largeReadingByOwner.get(owner) ?? 0;
   }
 
   /** A request's part of the pool; `release` it when the request ends. */
@@ -168,6 +174,13 @@ export class AnswerPool {
     this.largeBodies = Math.max(0, this.largeBodies + delta);
     if (this.largeBodies > this.largeBodyPeak) this.largeBodyPeak = this.largeBodies;
   }
+
+  /** Moves `delta` of `owner`'s large-body slots still reading into (+1) or out of (-1) its count. */
+  moveLargeReading(owner: string, delta: number): void {
+    const next = (this.largeReadingByOwner.get(owner) ?? 0) + delta;
+    if (next <= 0) this.largeReadingByOwner.delete(owner);
+    else this.largeReadingByOwner.set(owner, next);
+  }
 }
 
 /**
@@ -186,6 +199,8 @@ export class AnswerShare {
   private jsonBody = 0;
   private jsonBodyOwner: string | undefined = undefined;
   private largeBody = false;
+  /** The owner whose reading count this request's slot is in, while its body is still read. */
+  private largeReadingOwner: string | undefined = undefined;
   private released = false;
 
   constructor(pool: AnswerPool) {
@@ -303,18 +318,42 @@ export class AnswerShare {
   /**
    * Acquires one concurrent large-body (>4 MiB) admission slot against `maxConcurrent`: idempotent if
    * already held by this request, returns false without mutating the pool when saturated or released.
+   * With `reading` given, the slot also counts as `reading.owner`'s while its body is read, and it is refused when
+   * that owner already has `reading.max` slots reading; `largeBodyRead` takes it out of that count.
    */
-  acquireLargeBody(maxConcurrent: number): boolean {
+  acquireLargeBody(maxConcurrent: number, reading?: { readonly owner: string; readonly max: number }): boolean {
     if (this.released) return false;
     if (this.largeBody) return true;
-    if (!Number.isFinite(maxConcurrent) || maxConcurrent < 1 || this.pool.largeBodyActive >= Math.floor(maxConcurrent)) return false;
+    if (this.largeBodyRefusal(maxConcurrent, reading) !== null) return false;
     this.largeBody = true;
     this.pool.moveLargeBody(1);
+    if (reading !== undefined) {
+      this.largeReadingOwner = reading.owner;
+      this.pool.moveLargeReading(reading.owner, 1);
+    }
     return true;
+  }
+
+  /**
+   * Which limit would refuse this request a large-body slot now: `isolate_full` (every slot of the isolate held, or no
+   * slots at all), `workspace_reading` (`reading.owner` already has `reading.max` slots reading), or null when one is free.
+   */
+  largeBodyRefusal(maxConcurrent: number, reading?: { readonly owner: string; readonly max: number }): "isolate_full" | "workspace_reading" | null {
+    if (!Number.isFinite(maxConcurrent) || maxConcurrent < 1 || this.pool.largeBodyActive >= Math.floor(maxConcurrent)) return "isolate_full";
+    if (reading !== undefined && this.pool.ownerLargeBodyReading(reading.owner) >= Math.floor(reading.max)) return "workspace_reading";
+    return null;
+  }
+
+  /** This request's body is read (or its read ended): its slot, if held, no longer counts as its owner's reading. Idempotent. */
+  largeBodyRead(): void {
+    if (this.largeReadingOwner === undefined) return;
+    this.pool.moveLargeReading(this.largeReadingOwner, -1);
+    this.largeReadingOwner = undefined;
   }
 
   /** Releases this request's large-body admission slot if held. Idempotent. */
   releaseLargeBody(): void {
+    this.largeBodyRead();
     if (!this.largeBody) return;
     this.largeBody = false;
     this.pool.moveLargeBody(-1);
@@ -337,6 +376,7 @@ export class AnswerShare {
     this.pool.move(-(this.mine + this.ids));
     this.pool.moveBody(-this.body, this.bodyOwner);
     this.pool.moveJsonBody(-this.jsonBody, this.jsonBodyOwner);
+    this.largeBodyRead();
     if (this.largeBody) this.pool.moveLargeBody(-1);
     this.mine = 0;
     this.ids = 0;

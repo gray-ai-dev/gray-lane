@@ -89,6 +89,9 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
   // moment (the detailed store, snapshot and billing 503s fold into it).
   ["not_found", "invalid_request"],
   ["service_unavailable", "internal"],
+  // Gray is down on purpose, for a cutover's freeze (GRAY_MAINTENANCE on the gateway and console): Gray's side, as
+  // service_unavailable, and a code of its own so that a client can tell a planned window from a failure.
+  ["service_maintenance", "internal"],
   // Route-level `accepted_clients` allowlists excluded the caller's client (`client_not_accepted`, redacted to `route_ineligible` on lane records).
   ...(["client_not_accepted", "route_ineligible"] as const).map((code) => [code, "routing_excluded"] as const),
   ...(

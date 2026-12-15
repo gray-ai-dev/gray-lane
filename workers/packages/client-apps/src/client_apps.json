@@ -445,6 +445,16 @@
       ]
     },
     {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "kind": "app",
+      "sources": [
+        "gray-client/src/desktop/antigravity-desktop.ts:38 (gray-client launches Antigravity's desktop app with the base URL /v1/client/antigravity-desktop; declared_aliases)",
+        "gray-client/src/pipeline/desktop/antigravity-models.ts:53 (Antigravity's desktop app sends a User-Agent opening antigravity/hub/)",
+        "gray-client/src/pipeline/routing/session.ts CALLERS (Magpie's caller agent agy is Antigravity)"
+      ]
+    },
+    {
       "id": "openai-python",
       "name": "OpenAI Python SDK",
       "kind": "library",
@@ -757,6 +767,10 @@
     {
       "regex": "^(Cursor)(?:-CLI)?/(\\d+)\\.(\\d+)(?:\\.(\\d+))?",
       "family_replacement": "cursor"
+    },
+    {
+      "regex": "^([Aa]ntigravity)/hub/(?:v?(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?)?(?:\\S*)(?:\\s|$)",
+      "family_replacement": "antigravity"
     },
     {
       "regex": "^CLI/\\S+ (CodeBuddy)/(\\d+)\\.(\\d+)\\.(\\d+)",
@@ -1341,6 +1355,23 @@
         "https://mimo.xiaomi.com/coder/"
       ],
       "app": "mimo-code"
+    }
+  ],
+  "declared_aliases": [
+    {
+      "declared": "antigravity-desktop",
+      "app": "antigravity",
+      "source": "gray-client/src/desktop/antigravity-desktop.ts:38 (the base URL gray-client gives Antigravity's desktop app)"
+    },
+    {
+      "declared": "codex-desktop",
+      "app": "codex",
+      "source": "gray-client/src/desktop/codex-desktop.ts:130 (the base URL gray-client gives Codex's desktop app)"
+    },
+    {
+      "declared": "cursor-local",
+      "app": "cursor",
+      "source": "gray-client/src/desktop/cursor-local.ts:18 (the base URL gray-client gives Cursor's local agent)"
     }
   ]
 }

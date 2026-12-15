@@ -4,7 +4,7 @@
  */
 import { isLocationHint } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { ApiError } from "@gray/errors";
+import { ApiError, CLIENT_LEFT_PARTIAL_CODE, CLIENT_LEFT_UNREAD_CODE } from "@gray/errors";
 import { AFTER_CLIENT_LEFT_MS, platformTimers } from "../client.ts";
 import { confidentialContent } from "../content.ts";
 import { countKeyRate } from "../key-rate.ts";
@@ -178,6 +178,7 @@ export function record(run: ApiRunCore, status: number, outcome: RequestOutcome,
               chargedInputMicrousd: run.chargedSides?.input ?? null,
               chargedOutputMicrousd: run.chargedSides?.output ?? null,
               chargeSeq: run.chargeSeq,
+              ...partialDisconnect(safe),
             }
           : { ...safe, billing: run.billing, releaseReason: run.releaseReason }
         : safe;
@@ -191,6 +192,20 @@ export function record(run: ApiRunCore, status: number, outcome: RequestOutcome,
     emitStructuredLog({ level: "error", event: "record_pipeline_failed", request_id: run.requestId, code: error instanceof Error ? error.name : "unknown" }, { stream: "error" });
   });
   run.ctx.waitUntil(emitted);
+}
+
+/**
+ * A disconnect charged for the output produced past the drain, whose charge landed through the background settle
+ * (answer.ts settles it as streamed, so an overloaded shard is retried, never released): the row was written as
+ * `client_left_unread` and now says `client_left_partial`, on the row and its serving attempt, as the text path's
+ * record does (inference/record.ts, T6). Only when charged: a release or a charge still unresolved keeps
+ * `client_left_unread`, whose catalog sentence says the client is not charged.
+ */
+function partialDisconnect(row: RequestRecord): Partial<RequestRecord> {
+  if (row.errorCode !== CLIENT_LEFT_UNREAD_CODE) return {};
+  const last = row.attempts.length - 1;
+  const attempts = row.attempts.map((a, i) => (i === last && a.code === CLIENT_LEFT_UNREAD_CODE ? { ...a, code: CLIENT_LEFT_PARTIAL_CODE } : a));
+  return { errorCode: CLIENT_LEFT_PARTIAL_CODE, freeDisconnectClass: null, attempts };
 }
 
 /**

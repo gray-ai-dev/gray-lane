@@ -64,7 +64,7 @@ export async function apiArrival(request: Request, keyValue: unknown, url: URL, 
  */
 export function verifiableViaApi(entryOrigin: string): ApiError {
   return new ApiError(400, "verifiable_routes_at_lane").withMessage(
-    `The routing preference \`verifiable: true\` needs a connection that ends in Gray's confidential VM, and this request reached the VM through Gray's API. Send it to ${entryOrigin} directly.`,
+    `The routing preference \`trusted_hosts: true\` needs a connection that ends in Gray's confidential VM, and this request reached the VM through Gray's API. Send it to ${entryOrigin} directly.`,
   );
 }
 

@@ -15,6 +15,7 @@ import { platformTimers } from "../client.ts";
 import { Dispatcher } from "../dispatcher.ts";
 import { PEER_CAPACITY_CODES, PEER_DEFAULT_MAX_BODY_BYTES, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, overStackBody, gatewayMemoryCapacityError, stackPeerCapacityError } from "../lane/body-limits.ts";
 import { type PeerHopBody, peerHopBody as composePeerHop } from "../lane/claude-code-user-id.ts";
+import { stackFillOutputWanted } from "../lane/fill-output-gate.ts";
 import { bodyHashOf, egressRefused, laneSafeLog } from "../lane/hooks.ts";
 import type { LanePeerCall, Peer } from "../lane/peer-model.ts";
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
@@ -207,6 +208,10 @@ export function peerCall(run: StackPeerRun, plan: Extract<StackPlan, { ok: true 
     ...(conversation === undefined ? {} : { conversation }),
     // The customer's opt-out from relays' own changes, which the stack VM registers (docs/relay-request-changes.md).
     ...(run.routing.preference.relayChanges === "exclude" ? { relayChanges: "exclude" as const } : {}),
+    // A streamed Codex answer's empty terminal output, filled by the stack VM (only there: backend.ts reads the word for
+    // a streamed Responses request at a Codex route) for a client that can verify the declared rewrite
+    // (lane/fill-output-gate.ts).
+    ...(stackFillOutputWanted(run.request.headers) ? { fillOutput: true } : {}),
     // Named by a violation the stack VM reports (docs/design/relay-ejection.md section 3).
     requestId: run.requestId,
     egress: run.outbound.fetch(peers.egress),

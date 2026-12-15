@@ -23,7 +23,7 @@ import { refsOf, registeredOf, retainAdmitted, tierAdmitted, unadmitted, unverif
 import { listFilter } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
-import { CLIENT_NOT_ACCEPTED, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type Route, type UtilityAsk, capable, constraintsExcludeAll, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
+import { CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type Route, type UtilityAsk, capable, constraintsExcludeAll, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
 import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, namesOnly, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryRulesWithout, translationRules } from "../translate.ts";
 import { type AdmissionRun, admit } from "./admission.ts";
@@ -346,6 +346,9 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // The release traffic window and live route availability: a relay stack still on an older release past its window is
   // left out for every request (`release_outdated`); a route currently down by live availability (`availabilityDown`) is
   // skipped for customer traffic (`route_availability_down`), while pinned model checks still reach it to probe recovery.
+  // A route its model check holds (`modelCheckHeld`, @gray/model-check `modelCheckAdmission`) carries `availabilityDown`
+  // too and is skipped the same way (`model_check_held`): the model check is exempt because only its next round can
+  // clear the hold.
   records = records.filter((r) => {
     if (releaseOutdated(r, now)) {
       run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELEASE_OUTDATED });
@@ -353,7 +356,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       return false;
     }
     if (r.availabilityDown === true && !run.caller.modelCheck) {
-      run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: ROUTE_AVAILABILITY_DOWN });
+      run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: r.modelCheckHeld === true ? MODEL_CHECK_HELD : ROUTE_AVAILABILITY_DOWN });
       otherLiveRouteExcluded = true;
       return false;
     }

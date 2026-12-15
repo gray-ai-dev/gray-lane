@@ -106,6 +106,18 @@ export type VideoInputModality = "t2v" | "i2v" | "ref2v" | "v2v";
 export type VideoResolutionTier = "480p" | "540p" | "720p" | "768p" | "1080p" | "2k" | "4k";
 
 /** Decoded reference media counts and measured durations (ceiling seconds) used to compute composite input-media holds and billing. */
+/**
+ * A reference clip whose playable duration could not be measured: its kind, the field it came in (an array field with
+ * its index, e.g. `reference_videos[1]`), and its container as sniffed (`mp4`, `mov`, `webm`, `mp3`, `wav`, `m4a`,
+ * `ogg`, `flac`). A route that prices that kind's input seconds refuses the request (gateway apis/intake.ts); one that
+ * does not serves it.
+ */
+export interface UnmeasuredInputClip {
+  readonly kind: "video" | "audio";
+  readonly param: string;
+  readonly container: string;
+}
+
 export interface VideoInputMediaBounds {
   readonly inputImages: number;
   readonly inputVideos: number;
@@ -114,6 +126,8 @@ export interface VideoInputMediaBounds {
   readonly inputVideoSeconds: number;
   /** Sum of `ceil(measuredSeconds)` across attached reference audio clips (0 for unmeasurable clips). */
   readonly inputAudioSeconds: number;
+  /** The clips counted above as 0 s because they could not be measured, in request order; absent when there are none. */
+  readonly unmeasured?: readonly UnmeasuredInputClip[];
 }
 
 /** Structured pricing and hold metadata derived from a decoded `open_ai_videos` entry request. */

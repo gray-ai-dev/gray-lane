@@ -134,6 +134,12 @@ export const RELAY_VM_UNAVAILABLE = "relay_vm_unavailable";
 export const ROUTE_AVAILABILITY_DOWN = "route_availability_down";
 
 /**
+ * The `routing_skipped` reason of a route its model check holds (`modelCheckHeld`: it stands `not_model` or `mixed`):
+ * customer traffic skips it until a later round clears it, while pinned model checks still reach it.
+ */
+export const MODEL_CHECK_HELD = "model_check_held";
+
+/**
  * The `routing_skipped` reason (main gateway only) and 400 error code when a route's declared
  * `accepted_clients` allowlist does not admit this request's identified client (`@gray/client-apps`
  * `clientAdmitted`). M13 (B4): lane records omit client-policy skips from `routing_skipped` entirely

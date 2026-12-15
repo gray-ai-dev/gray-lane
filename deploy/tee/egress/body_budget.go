@@ -302,6 +302,16 @@ func (s *server) readRequestBodyWithGate(r *http.Request, maxBytes int64, gate *
 	}
 }
 
+// growBudgeted makes room for n more bytes in held, taking the added capacity from hold: double the capacity (at most
+// limit, and at most largeBodyThresholdBytes while the body fits under it), or only what is needed when the doubled
+// size does not fit the budget.
+//
+// The bound on what the budget does not see (ruled 2026-12-15): only the added capacity is charged, so while make and
+// copy run the old backing array is live and not charged. With doubling under the 32 MiB body cap (maxMaxBodyBytes)
+// it is at most 16 MiB per chunked read, the array before the last doubling; it becomes unreachable once copy
+// returns and the GC reclaims it under the process's SetMemoryLimit. Charging old+new instead was rejected: it would
+// refuse bodies that fit. Growing in smaller steps past 4 MiB was rejected too: the last old array would be larger
+// (28 MiB with 4 MiB steps). TestChunkedGrowthUnchargedOldArrayBound pins the bound.
 func growBudgeted(held []byte, n int, limit int64, hold *bodyHold) ([]byte, bool) {
 	need := int64(len(held) + n)
 	if need <= int64(cap(held)) {

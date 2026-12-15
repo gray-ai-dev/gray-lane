@@ -3,5 +3,7 @@
   "compilerOptions": {
     "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types"]
   },
-  "include": ["src", "test"]
+  "include": ["src", "test"],
+  // Node-only test (node:fs reads the encoder fixtures): vitest runs it in Node; this program has the Workers types only.
+  "exclude": ["test/input-duration-real.test.ts"]
 }

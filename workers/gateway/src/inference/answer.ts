@@ -33,6 +33,7 @@ import { classifySettlementResult, deliveryStageOf, resolveRecordErrorCode, sett
 import { type SettleRun, settle as settleAnswer, settleRefused } from "./settle.ts";
 import type { Answering, Attempt, Dispatch, PrimeResult, Sent, Uncommitted } from "./types.ts";
 import { binding, laneBindState, settledContinuationBounds } from "./zdr.ts";
+import { laneCodexRoute } from "./lane-attempt.ts";
 import { type StackPeerRun, stackCut } from "./stack-peer.ts";
 import { classifyContext, committedFailureEvidence, endAttempt, lateChecks, leftDetail, noteAgentRefusal, recordPastOutputLimit } from "./attempt.ts";
 import { answerLimitCut, endStream, errorFrameOf, failedBeforeBytes, heldLimitAlert, told, type StreamRun } from "./stream.ts";
@@ -166,7 +167,7 @@ export function fail(run: AnswerRun, error: ApiError, reason: string, attempt: A
  * The most bytes the answer may take (`answer_limit`): from the output the hold covers, the serving endpoints' allowance
  * and the candidates, under the upstream's protocol, with generated images when the answer may carry them (`images`).
  */
-export function answerLimit(run: AnswerRun, o: Dispatch): number {
+export function answerLimit(run: Pick<AnswerRun, "facts" | "protocol">, o: Dispatch): number {
   const limit = answerSizes(run, o.parsed, outputsImages(o.snapshot, o.canonical.model)).upstream.limit(answerTokens(o.sizing, o.routes, o.snapshot, o.canonical.model, o.candidates));
   return limit > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(limit);
 }
@@ -176,7 +177,7 @@ export function answerLimit(run: AnswerRun, o: Dispatch): number {
  * translated). `modelImages`: the model outputs images; the answer may carry them then, or when the upstream's request
  * asks for them itself (inference.rs `images`, read from the upstream's request).
  */
-export function answerSizes(run: AnswerRun, parsed: ParsedRequest, modelImages: boolean): { upstream: AnswerBytes; client: AnswerBytes } {
+export function answerSizes(run: Pick<AnswerRun, "facts" | "protocol">, parsed: ParsedRequest, modelImages: boolean): { upstream: AnswerBytes; client: AnswerBytes } {
   const t = run.facts.translation;
   const images = modelImages || (t === null ? requestsImages(run.protocol, parsed.value) : requestsImages(t.upstream, t.body));
   const client = AnswerBytes.of(run.protocol, parsed.value, images);
@@ -305,6 +306,9 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           // Never past the attempt's end: content read with the upstream's end, or in its tail, is no later than it. The
           // end itself is told by the reader this relay reads through, to the priming's `onUpstreamEnd` (`prime`).
           onContentObserved: (at, start) => attempt.timing.contentObserved(at, start),
+          onOutputBytes: (bytes) => {
+            attempt.observedOutputBytes = bytes;
+          },
           // What is left of the 30 s after the client left, less settlement retries, record reserve, skew and slack (S3).
           drainMs: afterClientLeftDrainMs(cfg.accountAdmitBudgetMs, cfg.contentTailReserveMs),
           countedInputTokens: a.countedInputTokens,
@@ -319,6 +323,10 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           },
           onVerdict: (verdict) => inspected(run, verdict, true),
           onDroppedNull: (member) => droppedNull(run, attempt, member),
+          // A Codex lane route's empty terminal output gets the items its stream carried (output-fill.ts): the entry's
+          // receipt hashes the bytes sent, so it needs no declaration. A peer attempt's is the stack VM's to fill, behind
+          // the entry's `fill_output` read (stack-peer.ts), or its inner receipt would not tie.
+          fillOutput: attempt.peer === undefined && laneCodexRoute(run, route.record),
           onEvents: (events) => {
             billingObserver.observe(events);
             if (run.traffic !== null) attempt.evidence?.observeEvents(events);

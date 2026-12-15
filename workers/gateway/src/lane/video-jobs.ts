@@ -192,9 +192,14 @@ type ReadWholeResult =
   | { readonly ok: true; readonly bytes: Uint8Array }
   | { readonly ok: false; readonly why: "oversize" | "timeout" | "transport" };
 
-async function readWholeClassified(response: Response, limit: number, deadlineMs: number, clock: () => number): Promise<ReadWholeResult> {
+/**
+ * Reads `response` whole within `limit` bytes before `deadlineMs`. With `prefix`, a longer body is no failure: its first
+ * `limit` bytes are kept and the rest is cancelled unread (a `/content` that ignored `Range` and answered 200 with the
+ * whole file, whose head is what the duration probe parses).
+ */
+async function readWholeClassified(response: Response, limit: number, deadlineMs: number, clock: () => number, prefix = false): Promise<ReadWholeResult> {
   const declared = response.headers.get("content-length");
-  if (declared !== null && /^[0-9]+$/.test(declared) && Number(declared) > limit) {
+  if (!prefix && declared !== null && /^[0-9]+$/.test(declared) && Number(declared) > limit) {
     await response.body?.cancel().catch(() => {});
     return { ok: false, why: "oversize" };
   }
@@ -212,6 +217,11 @@ async function readWholeClassified(response: Response, limit: number, deadlineMs
       if (timer !== null) clearTimeout(timer);
       if (next === "late") return { ok: false, why: "timeout" };
       if (next.done) break;
+      if (prefix && total + next.value.length >= limit) {
+        chunks.push(next.value.subarray(0, limit - total));
+        total = limit;
+        break;
+      }
       total += next.value.length;
       if (total > limit) return { ok: false, why: "oversize" };
       chunks.push(next.value);
@@ -332,21 +342,22 @@ export function videoProbeBudgetMs(roundDeadlineMs: number | undefined, nowMs: n
 }
 
 /**
- * Bounded HTTP `Range` duration probe of `<create path>/<provider id>/content`, invoked ONLY from the
- * background maintenance loop (`maintainVideoJobs`) when a completed video job omits `seconds` (Video
- * Protocol v2.5 lower-bound rule; never invoked on customer-facing `GET /v1/videos/:id` or `POST /v1/videos`).
+ * Bounded HTTP `Range` duration probe of `<create path>/<provider id>/content`, invoked from the background
+ * maintenance loop (`maintainVideoJobs`) and from a client's `/content` read when a completed video job omits
+ * `seconds` (Video Protocol v2.5 lower-bound rule; never invoked on `GET /v1/videos/:id` or `POST /v1/videos`).
  *
  * 1. Computes remaining round probe budget (`videoProbeBudgetMs`); if below `VIDEO_PROBE_MIN_REMAINING_MS`,
  *    returns `{ kind: "transient_error", why: "budget_exhausted" }` so the probe defers to the next round
  *    without overrunning `VIDEO_LEASE_MS`.
- * 2. Requests `Range: bytes=0-262143` (256 KiB cap on 206; 1 MiB cap if upstream ignores `Range` and answers 200)
+ * 2. Requests `Range: bytes=0-262143` (256 KiB cap on 206; the first 1 MiB if upstream ignores `Range` and answers 200)
  *    with `redirect: "manual"` and parses MP4/MOV `moov`/`mvhd` (Pass 1) or WebM EBML `Segment`/`Info`.
  * 3. If the response is `206` with `Content-Range` total length > 256 KiB and `moov` was not in the head, issues
  *    ONE bounded tail `Range` read of the last 1 MiB (`bytes=<total-1048576>-<total-1>`) and parses `moov`/`mvhd`
  *    via `parseVideoDurationFromTailSlice` (Pass 2 bounded strictly to the tail slice).
  * 4. Returns a discriminated `VideoContentProbeResult` separating `measured`, `transient_error` (timeout,
  *    network error, 408/429/5xx, credential/route unavailable, egress error, or round budget exhausted),
- *    and `unmeasurable_content` (3xx redirect, permanent 4xx, >1 MiB non-Range response, empty/unparseable container).
+ *    and `unmeasurable_content` (3xx redirect, permanent 4xx, empty/unparseable container, or a non-Range 200 whose
+ *    first MiB holds no duration).
  */
 export async function measureCompletedVideoDuration(
   io: VideoJobIo,
@@ -409,8 +420,13 @@ export async function measureCompletedVideoDuration(
         await response.body?.cancel().catch(() => {});
         return { ok: false, result: { kind: "unmeasurable_content", why: "status_permanent" } };
       }
-      const cap = response.status === 206 ? limit206 : VIDEO_CONTENT_TAIL_PROBE_BYTES;
-      const body = await readWholeClassified(response, cap, deadline, io.clock);
+      // A 200 is the whole file from byte 0 (the provider ignored `Range`): its first MiB is the head to parse, so a long
+      // body is read as a prefix, not refused as oversize. Refusing it made a faststart video unmeasurable and, under
+      // usageMissing, free while /content still delivered it whole (audit 2026-12-15).
+      const body =
+        response.status === 206
+          ? await readWholeClassified(response, limit206, deadline, io.clock)
+          : await readWholeClassified(response, VIDEO_CONTENT_TAIL_PROBE_BYTES, deadline, io.clock, true);
       if (!body.ok) {
         if (body.why === "oversize") return { ok: false, result: { kind: "unmeasurable_content", why: "oversize" } };
         if (body.why === "timeout" || timedOut) return { ok: false, result: { kind: "transient_error", why: "timeout" } };
@@ -870,16 +886,17 @@ export async function advanceVideoJob(
   background: boolean,
   route?: RouteRecord,
   _client?: Headers,
-  opts?: { readonly roundDeadlineMs?: number },
+  opts?: { readonly roundDeadlineMs?: number; readonly probe?: boolean },
 ): Promise<LaneVideoJob> {
   if (videoJobClosed(job)) return job;
   if (job.billing === "settling") return finishSettling(io, job, false, background);
   const nowMs = io.clock();
   let probe: VideoContentProbeResult | undefined;
-  // Run the `/content` duration probe ONLY from the background settle loop (`background === true`),
-  // never on customer-facing `GET /v1/videos/:id` or `POST /v1/videos`.
+  // The `/content` duration probe runs from the background settle loop (`background === true`) and from a client's
+  // `/content` read (`opts.probe`), which is about to fetch those bytes anyway and would otherwise answer 503 until a
+  // background round settled the job. `GET /v1/videos/:id` and `POST /v1/videos` never probe, so they stay fast.
   if (
-    background &&
+    (background || opts?.probe === true) &&
     job.billing === "pending" &&
     job.state !== "failed" &&
     observed.kind === "object" &&

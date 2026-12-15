@@ -48,6 +48,8 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["free_disconnect_throttled"], "This API key is temporarily throttled after repeated unbilled disconnects. Retry after the time in `retry-after`.", null],
   [["key_spend_limit"], "This API key reached its spend limit, or has less of it left than the request can cost. Lower `max_tokens`, raise or remove the limit, or wait until it resets.", "keys"],
   [["gateway_capacity"], "Gray is handling too many requests at once. Retry in a moment.", null],
+  // Workers only: the gateway's answer while GRAY_MAINTENANCE is on (gateway/src/maintenance-mode.ts), with `retry-after`.
+  [["service_maintenance"], "Gray is being upgraded. Try again in a few minutes.", null],
   [["gateway_memory_insufficient"], "The answer this request may get needs more memory than this Gray gateway gives one request. Lower `max_tokens` (the request's output limit) so its answer can be held.", null],
   [["insufficient_allocated_budget"], "Your workspace balance does not cover the most this request could cost. Add credits, or lower `max_tokens` so the request can cost less.", "credits"],
   [["account_in_debt"], "This workspace owes a debt: a request cost more than Gray held for it, and the balance could not cover the difference. Add credits to clear it; anything above the debt becomes available balance. Requests resume once the top-up is credited, usually within a minute.", "credits"],
@@ -87,8 +89,8 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["routing_max_price_excluded_all"], "No provider of this model is priced within `max_price`. Raise the limit or choose another model.", "models"],
   [["routing_mode_required"], "This model is served only by routes that a request uses when it names a routing mode. Send a mode (`interactive`, `autonomous`, `standard` or `flex`) in the `x-gray-routing` header.", "docs"],
   [["routing_reference_price_unavailable"], "This model has no reference price yet, so `max_price_multiple` cannot be applied to it. Remove `max_price_multiple`, or choose another model.", "docs"],
-  [["verifiable_routes_at_lane"], "The routing preference `verifiable: true` asks for verifiable routes, which are served only at Gray's confidential VM address, not at this one. Send the request to that address; the console shows it.", "docs"],
-  [["verifiable_routes_unavailable"], "No verifiable route serves this model on this API. Verifiable routes serve the Messages, Chat Completions and Responses APIs, at Gray's confidential VM address.", "docs"],
+  [["verifiable_routes_at_lane"], "The routing preference `trusted_hosts: true` keeps the request to trusted hosts, which are reached only through Gray's confidential VM address, not this one. Send the request to that address; the console shows it.", "docs"],
+  [["verifiable_routes_unavailable"], "No route to a trusted host serves this model on this API. Routes to trusted hosts serve the Messages, Chat Completions and Responses APIs, at Gray's confidential VM address.", "docs"],
   // Workers only: a request is a ModelTrace probe of one route, a model check, only when the ticket the console signed for
   // it passes every check (docs/model-authenticity-workflow.md, "Probes are not billed", decided 2026-11-04); one that
   // does not pin that route this way is refused before its ticket is used. The server has no model checks.

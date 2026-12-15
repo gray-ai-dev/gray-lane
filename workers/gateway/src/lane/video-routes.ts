@@ -332,11 +332,11 @@ async function serve(o: EntryVideoRequest, run: VideoRouteRun): Promise<Response
 }
 
 /** One poll of the provider for a client's read: the observation applied, and the request's receipt begun when the provider answered. */
-async function polled(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnapshot, job: LaneVideoJob, owner: string, client: Headers): Promise<{ readonly job: LaneVideoJob; readonly observed: Awaited<ReturnType<typeof pollVideoJob>> }> {
+async function polled(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnapshot, job: LaneVideoJob, owner: string, client: Headers, probe = false): Promise<{ readonly job: LaneVideoJob; readonly observed: Awaited<ReturnType<typeof pollVideoJob>> }> {
   const route = videoJobRoute(snapshot, job);
   const observed = await pollVideoJob(io, route, job, undefined, client);
   if (route !== undefined && (observed.kind !== "unknown" || observed.why === "status" || observed.why === "unreadable" || observed.why === "other_job")) run.forwarded(route, job, owner);
-  return { job: await advanceVideoJob(io, job, observed, false, route, client), observed };
+  return { job: await advanceVideoJob(io, job, observed, false, route, client, { probe }), observed };
 }
 
 async function retrieve(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnapshot, job: LaneVideoJob, owner: string, client: Headers, pollMinMs: number): Promise<Response> {
@@ -356,9 +356,11 @@ async function retrieve(io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySna
 
 async function content(o: EntryVideoRequest, io: VideoJobIo, run: VideoRouteRun, snapshot: GatewaySnapshot, found: LaneVideoJob, owner: string, variant: string | null): Promise<Response> {
   let job = found;
-  // A job whose state or hold is still open is polled once: a finished job is settled by it.
+  // A job whose state or hold is still open is polled once: a finished job is settled by it. A finished object without
+  // `seconds` is measured here too (bounded `/content` Range probe), so the first content read settles and streams
+  // instead of answering 503 until a background round settles it.
   if (!videoJobClosed(job) && !(job.state === "failed" && job.billing === "pending")) {
-    job = (await polled(io, run, snapshot, job, owner, o.request.headers)).job;
+    job = (await polled(io, run, snapshot, job, owner, o.request.headers, true)).job;
   } else if (!videoJobClosed(job)) {
     job = await advanceVideoJob(io, job, { kind: "unknown", why: "route" }, false, videoJobRoute(snapshot, job), o.request.headers);
   }

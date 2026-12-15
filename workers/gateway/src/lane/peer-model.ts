@@ -298,6 +298,11 @@ export interface PeerCallInput {
   /** True for an Anthropic token-counting request (`POST /v1/messages/count_tokens`); absent on generation calls. */
   readonly countTokens?: boolean;
   /**
+   * Name `fill_output` in the hop's reads (lane/fill-output-gate.ts): the stack VM fills a streamed Codex answer's empty
+   * terminal output and declares it in the inner receipt. Absent: the stream goes as the vendor sent it.
+   */
+  readonly fillOutput?: boolean;
+  /**
    * Gray's public request id, sent beside the envelope (`PEER_REQUEST_ID_HEADER`) so a violation the stack VM reports
    * names the request (docs/design/relay-ejection.md section 3). Absent, none is sent.
    */

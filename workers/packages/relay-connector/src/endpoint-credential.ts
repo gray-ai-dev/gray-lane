@@ -95,3 +95,48 @@ export async function openEndpointCredential(privateKey: CryptoKey, sealed: Seal
   const key = await hpkeOpen(privateKey, enc, ciphertext, binding, binding);
   return key !== null && key.length > 0 && key.length <= ENDPOINT_CREDENTIAL_MAX_BYTES ? key : null;
 }
+
+/**
+ * A Bedrock endpoint's receipt-commitment salt (the Bedrock design adjustments, section 7; owner ruling 2026-12-15): 32
+ * bytes the console derives per endpoint from Gray's master key, sealed to the same one-time reply key as the endpoint's
+ * key, under a binding of its own, so a sealed key never opens as a salt or the other way round:
+ *
+ *   gray.lane.endpoint-commitment-salt/1|<endpoint id>|<credential generation, decimal>
+ *
+ * The entry keys the HMAC commitment of the endpoint's upstream model in a receipt with it; the supplier is given it to
+ * match a receipt to its ARN. It is not the supplier's key, so it stays the same when the key is rotated.
+ */
+export const COMMITMENT_SALT_DOMAIN = "gray.lane.endpoint-commitment-salt/1";
+export const COMMITMENT_SALT_BYTES = 32;
+
+function commitmentSaltBinding(endpointId: string, generation: number): Uint8Array {
+  // The same checks as the key's binding, then the salt's own domain.
+  endpointCredentialBinding(endpointId, generation);
+  return utf8Bytes(`${COMMITMENT_SALT_DOMAIN}|${endpointId}|${generation}`);
+}
+
+/** The console's side: the 32-byte salt sealed to `replyKey` for the endpoint and generation. */
+export async function sealCommitmentSalt(replyKey: string, salt: Uint8Array, endpointId: string, generation: number): Promise<SealedEndpointCredential> {
+  if (salt.length !== COMMITMENT_SALT_BYTES) throw new Error(`a commitment salt is ${COMMITMENT_SALT_BYTES} bytes`);
+  const recipient = hexBytes(replyKey, 32);
+  if (recipient === null) throw new Error("an X25519 public key is 64 lowercase hex");
+  const binding = commitmentSaltBinding(endpointId, generation);
+  const sealed = await hpkeSeal(recipient, salt, binding, binding);
+  return { enc: bytesToHex(sealed.enc), ciphertext: bytesToHex(sealed.ciphertext) };
+}
+
+/** The entry's side: the salt's 32 bytes, or null when `sealed` does not open for this request as a salt. */
+export async function openCommitmentSalt(privateKey: CryptoKey, sealed: SealedEndpointCredential, endpointId: string, generation: number): Promise<Uint8Array | null> {
+  if (!isLowerHex(sealed.enc, 32) || !isLowerHex(sealed.ciphertext, COMMITMENT_SALT_BYTES + 16)) return null;
+  const enc = hexBytes(sealed.enc, 32);
+  const ciphertext = hexBytes(sealed.ciphertext, COMMITMENT_SALT_BYTES + 16);
+  if (enc === null || ciphertext === null) return null;
+  let binding: Uint8Array;
+  try {
+    binding = commitmentSaltBinding(endpointId, generation);
+  } catch {
+    return null;
+  }
+  const salt = await hpkeOpen(privateKey, enc, ciphertext, binding, binding);
+  return salt !== null && salt.length === COMMITMENT_SALT_BYTES ? salt : null;
+}

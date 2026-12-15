@@ -1,5 +1,6 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { StreamTimers } from "../client.ts";
+import type { LargeBodyRefusal } from "./body-limits.ts";
 import { laneSafeLog } from "./hooks.ts";
 
 /** Warn threshold for bridge pre-work time before first upstream dial on a confidential lane request. */
@@ -35,12 +36,17 @@ export function emitLaneSafeWarn(event: Record<string, unknown>): void {
   emitStructuredLog(laneSafeLog(event), { stream: "warn" });
 }
 
-/** Emits one structured `large_body_concurrency_rejected` warning with zero raw body or secret fields. */
-export function warnLargeBodyConcurrencyRejected(retryAfterS: number, requestId?: string): void {
+/**
+ * Emits one structured `large_body_concurrency_rejected` warning with zero raw body or secret fields. `reason` names the
+ * limit that refused (`isolate_full`, `workspace_reading`; body-limits.ts `largeBodyGate`), so a read can tell a full
+ * isolate from one workspace at its cap; both answer the client the same 503.
+ */
+export function warnLargeBodyConcurrencyRejected(retryAfterS: number, requestId?: string, reason?: LargeBodyRefusal): void {
   emitLaneSafeWarn({
     level: "warn",
     event: "large_body_concurrency_rejected",
     ...(requestId === undefined ? {} : { request_id: requestId }),
+    ...(reason === undefined ? {} : { reason }),
     stage: "body",
     code: "gateway_capacity",
     status: 503,

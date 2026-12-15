@@ -14,6 +14,9 @@ import catalogDocument from "./client_apps.json" with { type: "json" };
  * implementation of the format the server's `ua-parser` crate reads; headers are compared for
  * equality. A product the catalog does not know is kept as `ua:<product>`. A client that names
  * itself nowhere is named by the base URL it is given, `/v1/client/<client>/v1/...` (`declaredPath`).
+ * A declared id may be another name of a catalog app (`declared_aliases`): gray-client gives each desktop app it
+ * launches a base URL of its own (`codex-desktop`, `cursor-local`, `antigravity-desktop`), and such a request is
+ * the app's, so Codex launched from the desktop counts as Codex and a route's accepted_clients names one id for it.
  *
  * A client can send anything, so this is attribution, never an access decision. Only the id and the
  * version are kept, never the User-Agent itself (the record keeps that separately).
@@ -62,14 +65,42 @@ interface HeaderRule {
   readonly app: string;
 }
 
+/** Another id a client may declare for a catalog app: the base URL a launcher gives it (`declared`) names `app`. */
+export interface DeclaredAlias {
+  readonly declared: string;
+  readonly app: string;
+  readonly source: string;
+}
+
 interface CatalogDocument {
   readonly apps: readonly App[];
   readonly user_agent_parsers: readonly UserAgentParser[];
   readonly headers: readonly HeaderRule[];
+  readonly declared_aliases?: readonly DeclaredAlias[];
 }
 
 /** No parser matched (uap-ref-impl's default family); no catalog parser names it (checked below). */
 const NO_MATCH = "Other";
+
+/**
+ * The catalog's declared aliases by the name declared, checked as the catalog is, at load: an alias is only ever
+ * another name, never an app id itself (that would change what the id means), always of an app a route may accept
+ * (never a library or OTHER_AGENT), listed once, with its source, and a name a base URL can declare.
+ */
+export function declaredAliases(apps: ReadonlyMap<string, { readonly kind: string; readonly confirm?: { readonly otherwise: string } }>, list: readonly DeclaredAlias[]): ReadonlyMap<string, string> {
+  // The stand-ins for unconfirmed clients (claude-code-compatible): apps, but none a route may list (policy.ts).
+  const standIns = new Set([...apps.values()].flatMap((a) => (a.confirm === undefined ? [] : [a.confirm.otherwise])));
+  const aliases = new Map<string, string>();
+  for (const alias of list) {
+    if (apps.has(alias.declared)) throw new Error(`client_apps.json: declared alias ${alias.declared} is an app id`);
+    if (apps.get(alias.app)?.kind !== "app" || alias.app === OTHER_AGENT || standIns.has(alias.app)) throw new Error(`client_apps.json: declared alias ${alias.declared} names ${alias.app}, which is no app a route may accept`);
+    if (aliases.has(alias.declared)) throw new Error(`client_apps.json: declared alias ${alias.declared} is listed twice`);
+    if (alias.source.length === 0) throw new Error(`client_apps.json: declared alias ${alias.declared} lists no source`);
+    if (!/^[a-z0-9-]+$/.test(alias.declared) || alias.declared.length > MAX_DECLARED) throw new Error(`client_apps.json: declared alias ${alias.declared} is not a name a base URL can declare`);
+    aliases.set(alias.declared, alias.app);
+  }
+  return aliases;
+}
 
 /** The catalog, checked as client_apps.rs `catalog` checks it: a broken file fails at load, never per request. */
 function load(doc: CatalogDocument) {
@@ -86,7 +117,8 @@ function load(doc: CatalogDocument) {
     if (!apps.has(rule.app)) throw new Error(`client_apps.json: header rule names unknown app ${rule.app}`);
     if ((rule.present === true) === ((rule.equals ?? []).length > 0)) throw new Error(`client_apps.json: ${rule.header} rule needs either equals or present`);
   }
-  return { apps, headers: doc.headers, agents: makeParser({ user_agent_parsers: doc.user_agent_parsers, os_parsers: [], device_parsers: [] }) };
+  const aliases = declaredAliases(apps, doc.declared_aliases ?? []);
+  return { apps, aliases, headers: doc.headers, agents: makeParser({ user_agent_parsers: doc.user_agent_parsers, os_parsers: [], device_parsers: [] }) };
 }
 
 const CATALOG = load(catalogDocument as unknown as CatalogDocument);
@@ -142,14 +174,15 @@ function byHeader(headers: HeaderSource): string | null {
 }
 
 /**
- * The app a request declares (DECLARED_HEADER): a catalog app, confirmed as its User-Agent would be
- * (a declared `claude-code` without Claude Code's session header is `claude-code-compatible`), or
- * OTHER_AGENT for any other value.
+ * The app a request declares (DECLARED_HEADER): a catalog app, or the app a declared alias names, confirmed as its
+ * User-Agent would be (a declared `claude-code` without Claude Code's session header is `claude-code-compatible`),
+ * or OTHER_AGENT for any other value.
  */
 function declared(headers: HeaderSource): string | null {
   const value = text(headers, DECLARED_HEADER);
   if (value === null || value.length === 0) return null;
-  const id = asciiLower(value);
+  const lower = asciiLower(value);
+  const id = CATALOG.aliases.get(lower) ?? lower;
   return isApp(id) ? confirmed(id, headers) : OTHER_AGENT;
 }
 

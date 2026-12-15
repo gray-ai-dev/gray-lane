@@ -2,6 +2,7 @@
  * A model API request's steps at one route (`ModelApiRun`, apis.ts): the routing facts for the record, an admission's
  * refusal, a permit at a route, its rests and cold repeats, and a route passed over, held off or left out.
  */
+import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { AdmitRefusal } from "@gray/account";
 import { ApiError, coldRepeatAllowed, decideRest, type AccountBlock, type RestReading } from "@gray/errors";
@@ -11,6 +12,7 @@ import { blockGates as accountBlockGates } from "../account-blocks.ts";
 import { Dispatcher, type BlockGates, type PassFacts } from "../dispatcher.ts";
 import { acquirePermit, settledWithin, type ShardChoice } from "../endpoints.ts";
 import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../key-rate.ts";
+import { maintenanceError } from "../maintenance-mode.ts";
 import { preferenceRefusedFacts, routingFactsOf as routingFactsOfRoutes, type RoutingFacts } from "../request-routing.ts";
 import { fileRest, rankKey, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { rankKeyOf, feedAvailable, type Route, type UtilityRoutes } from "../routes.ts";
@@ -79,6 +81,8 @@ export function admitRefusal(run: ApiRunCore, result: AdmitRefusal, m: bigint): 
     case "conflict":
       return new ApiError(409, "request_already_admitted");
     case "unavailable":
+      // The lane bridge's maintenance refusal (GRAY_MAINTENANCE): the maintenance answer, as inference/sizing.ts's.
+      if (isMaintenanceRefusal(result)) return maintenanceError();
       return admissionUnavailable(result.quarantined === true);
     default:
       return admissionUnavailable();
