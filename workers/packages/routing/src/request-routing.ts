@@ -9,6 +9,9 @@ import type { Constraint, MetricSource, Preset, SessionRedraw, TtftPercentile } 
 /** The record's format; a reader that meets another answers `routing: null`. */
 export const REQUEST_ROUTING_VERSION = 1;
 
+/** Minimum served/initial route cost ratio recorded as a notable price failover (`failover_price_multiple`, OD-270). */
+export const FAILOVER_PRICE_MULTIPLE_THRESHOLD = 1.1;
+
 /** A requirement of the routing parameters: the constraints, in the order they filter. */
 export type RoutingRequirementName = Constraint;
 /** Why the plan put its head first (`routing_head_reason`). */
@@ -155,6 +158,11 @@ export interface OpsRequestRouting {
    * head); absent on every other request and in records written before it. Never in customer views.
    */
   readonly pool_refusal?: RoutingPoolRefusal;
+  /**
+   * Present when failover succeeded on a route priced more than 1.1× higher than the first attempted route (OD-270,
+   * 2026-12-16): ratio of served route workload cost to first attempted route workload cost, rounded to 2 decimal places.
+   */
+  readonly failover_price_multiple?: number;
 }
 
 /**
@@ -281,6 +289,7 @@ export interface RequestRouting {
   readonly session: RoutingSession | null;
   readonly chosen: { readonly supplier: string } | null;
   readonly refusal: { readonly exclusion: RoutingExclusion } | null;
+  readonly failover_price_multiple?: number;
 }
 
 // ---------------------------------------------------------------- reading a stored record back
@@ -319,6 +328,10 @@ const number: Read<number> = (v) => asF64(v) ?? fail();
 const atLeastZero: Read<number> = (v) => {
   const x = number(v);
   return x >= 0 ? x : fail();
+};
+const aboveFailoverThreshold: Read<number> = (v) => {
+  const x = number(v);
+  return x > FAILOVER_PRICE_MULTIPLE_THRESHOLD ? x : fail();
 };
 /** A share: from 0 to 1. */
 const fraction: Read<number> = (v) => {
@@ -561,7 +574,7 @@ const RECORD = [
  * The record's members a later release added, which a record written before it lacks: `mode_source` absent reads as
  * null; `checks` absent stays absent (never null: the record has it only when the checks were not made).
  */
-const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal"];
+const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple"];
 
 /** The members after `v`, in the server's order (`OpsRequestRouting`). */
 function opsMembers(o: JsonObject): OpsRequestRouting {
@@ -597,6 +610,7 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     ...(parsedDispatchSkip === undefined ? {} : { dispatch_skip: parsedDispatchSkip }),
     ...(Object.hasOwn(o, "pool_fallback") ? { pool_fallback: poolFallback(at(o, "pool_fallback")) } : {}),
     ...(Object.hasOwn(o, "pool_refusal") ? { pool_refusal: poolRefusal(at(o, "pool_refusal")) } : {}),
+    ...(Object.hasOwn(o, "failover_price_multiple") ? { failover_price_multiple: aboveFailoverThreshold(at(o, "failover_price_multiple")) } : {}),
   };
 }
 
@@ -637,6 +651,7 @@ export function customerRouting(record: RequestRoutingRecord): RequestRouting {
     session: record.session,
     chosen: record.chosen === null ? null : { supplier: record.chosen.supplier },
     refusal: record.refusal,
+    ...(record.failover_price_multiple === undefined ? {} : { failover_price_multiple: record.failover_price_multiple }),
   };
 }
 

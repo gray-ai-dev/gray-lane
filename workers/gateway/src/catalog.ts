@@ -32,6 +32,11 @@ export interface Facts {
   readonly output_modalities?: readonly string[];
   /** The sampling controls the model takes (@gray/snapshot `samplingOf`); absent: not known, every one is listed. */
   readonly sampling?: readonly string[];
+  /**
+   * The reasoning effort levels the model supports (@gray/snapshot `reasoningLevelsOf`), in ascending order;
+   * absent when the model does not support effort-based reasoning.
+   */
+  readonly reasoning_levels?: readonly string[];
 }
 
 /** What the live routes of one listed model offer (model_catalog.rs `Listed`). */
@@ -285,13 +290,13 @@ export function outputModalities(facts: Facts, listed: Pick<Listed, "capabilitie
  * vendor's deprecation: Claude 5.5 takes no temperature), and tools, structured output and reasoning where a probe
  * report verified them; none for a model with no generation API.
  */
-export function supportedParameters(listed: Pick<Listed, "capabilities" | "protocols">, facts: Pick<Facts, "sampling"> = {}): string[] {
+export function supportedParameters(listed: Pick<Listed, "capabilities" | "protocols">, facts: Pick<Facts, "sampling" | "reasoning_levels"> = {}): string[] {
   if (![...listed.protocols].some(isGeneration)) return [];
   const out = ["max_tokens", ...SAMPLING_PARAMETERS.filter((p) => takesSampling(facts.sampling, p))];
   const named: readonly (readonly [string, readonly string[]])[] = [
     ["tools", ["tools", "tool_choice"]],
     ["structured_output", ["response_format", "structured_outputs"]],
-    ["reasoning", ["reasoning", "include_reasoning"]],
+    ["reasoning", (facts.reasoning_levels?.length ?? 0) > 0 ? ["reasoning", "include_reasoning", "reasoning_effort"] : ["reasoning", "include_reasoning"]],
   ];
   for (const [capability, names] of named) if (listed.capabilities.has(capability)) out.push(...names);
   return out.sort(compareUtf8);
@@ -352,6 +357,9 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     pricing_per_million: sorted(pricingPerMillion),
     top_provider: sorted({ context_length: contextLength, max_completion_tokens: facts.max_output_tokens ?? null }),
     supported_parameters: supportedParameters(listed, facts),
+    ...([...listed.protocols].some(isGeneration) && listed.capabilities.has("reasoning") && (facts.reasoning_levels?.length ?? 0) > 0
+      ? { supported_reasoning_levels: [...facts.reasoning_levels!] }
+      : {}),
     // Brief 10 T2.3: served to named clients only (every route's relay restricts it): which clients, never why.
     ...(listed.unrestricted === false && listed.clients !== undefined && listed.clients.size > 0
       ? { client_only: true, supported_clients: [...listed.clients].sort(compareUtf8) }

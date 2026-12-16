@@ -381,6 +381,10 @@ export interface RoutingState {
   routeClass: EntryRouteClass;
 /** True when the active model's native candidate routes were all dropped due to `RELAY_VM_UNAVAILABLE`. */
   peerSkippedAll: boolean;
+/** Number of higher-priced live routes excluded by the default 1.5x price overflow guard for the active model. */
+  priceOverflowExcluded: number;
+/** True when the active model ran under the default 1.5x price overflow guard (used to fence session-pin preservation). */
+  priceOverflowGuarded: boolean;
 }
 
 /**
@@ -946,6 +950,8 @@ export function newRoutingState(): RoutingState {
     heldEvidence: new Map<string, AttemptEvidence>(),
     routeClass: "unrouted",
     peerSkippedAll: false,
+    priceOverflowExcluded: 0,
+    priceOverflowGuarded: false,
   };
 }
 

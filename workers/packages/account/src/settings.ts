@@ -1,4 +1,11 @@
-import type { GatewayConfig } from "@gray/config/gateway";
+import {
+  parseWorkspaceLimitOverridesCsv,
+  WORKSPACE_MAX_CONCURRENT_MAX,
+  WORKSPACE_MAX_CONCURRENT_MIN,
+  WORKSPACE_MAX_RPM_MAX,
+  WORKSPACE_MAX_RPM_MIN,
+  type GatewayConfig,
+} from "@gray/config/gateway";
 
 /**
  * The tunables the root and the shards run with. Every value comes from @gray/config, where each
@@ -75,6 +82,20 @@ export interface AccountSettings {
   readonly discountBalancePercent: number;
   /** ACCOUNT_DISCOUNT_CAP_MICROUSD: the most discount one workspace may have out (discount-room.ts). */
   readonly discountCapMicroUsd: number;
+  /** ACCOUNT_WORKSPACE_MAX_CONCURRENT: per-workspace concurrent open holds cap (0 = disabled). */
+  readonly workspaceMaxConcurrent: number;
+  /** ACCOUNT_WORKSPACE_CONCURRENCY_OVERRIDES: parsed per-workspace concurrency overrides map. */
+  readonly workspaceConcurrencyOverrides: Readonly<Record<string, number>>;
+  /** ACCOUNT_WORKSPACE_MAX_RPM: per-workspace admitted RPM cap across all keys (0 = disabled). */
+  readonly workspaceMaxRpm: number;
+  /** ACCOUNT_WORKSPACE_RPM_OVERRIDES: parsed per-workspace RPM overrides map. */
+  readonly workspaceRpmOverrides: Readonly<Record<string, number>>;
+}
+
+function parseOverridesOrEmpty(raw: string, min: number, max: number): Readonly<Record<string, number>> {
+  const parsed = parseWorkspaceLimitOverridesCsv(raw, min, max);
+  if (!parsed.ok) throw new Error(`invalid workspace limit overrides: ${parsed.error}`);
+  return parsed.value;
 }
 
 export function accountSettings(cfg: GatewayConfig): AccountSettings {
@@ -121,5 +142,13 @@ export function accountSettings(cfg: GatewayConfig): AccountSettings {
     keySoftCapWorkspaces: cfg.keySoftCapWorkspaces,
     discountBalancePercent: cfg.accountDiscountBalancePercent,
     discountCapMicroUsd: cfg.accountDiscountCapMicroUsd,
+    workspaceMaxConcurrent: cfg.accountWorkspaceMaxConcurrent,
+    workspaceConcurrencyOverrides: parseOverridesOrEmpty(
+      cfg.accountWorkspaceConcurrencyOverrides,
+      WORKSPACE_MAX_CONCURRENT_MIN,
+      WORKSPACE_MAX_CONCURRENT_MAX,
+    ),
+    workspaceMaxRpm: cfg.accountWorkspaceMaxRpm,
+    workspaceRpmOverrides: parseOverridesOrEmpty(cfg.accountWorkspaceRpmOverrides, WORKSPACE_MAX_RPM_MIN, WORKSPACE_MAX_RPM_MAX),
   });
 }

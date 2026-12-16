@@ -102,8 +102,10 @@ export type TranslatedApi = (typeof TRANSLATED_APIS)[number];
  * `translationPolicyForRequest` (`v2` by default, `v3` for Responses requests with top-level `client_metadata`, `v4`
  * for Gemini requests carrying `role: "model"` `functionResponse`-only turns and Responses Codex tool shapes, `v5`
  * for requests only v5 translates: a Responses live `web_search` tool, a Messages `context_management`, a Gemini
- * `functionResponse.parts`, or a tool result carrying images sent to a Chat or Gemini upstream), and a verifier
- * replays a receipt with the one it names and fails one that names an id it does not carry.
+ * `functionResponse.parts`, or a tool result carrying images sent to a Chat or Gemini upstream, `v6` for standalone
+ * Anthropic `output_config.effort` without `thinking` and disabled reasoning on verified GPT-5.4+/5.5/5.6/6.x models
+ * that accept `"none"`), and a verifier replays a receipt with the one it names and fails one that names an id it does
+ * not carry.
  */
 export const TRANSLATION_POLICIES = Object.freeze([
   "gray-lane-translation-v1",
@@ -111,6 +113,7 @@ export const TRANSLATION_POLICIES = Object.freeze([
   "gray-lane-translation-v3",
   "gray-lane-translation-v4",
   "gray-lane-translation-v5",
+  "gray-lane-translation-v6",
 ] as const);
 
 export type TranslationPolicyId = (typeof TRANSLATION_POLICIES)[number];
@@ -153,7 +156,7 @@ export type UpstreamDialect = (typeof UPSTREAM_DIALECTS)[number];
  * it does not carry. deploy/tee/release/translation-verifier-order.mjs holds an entry release that can name an id until a
  * published gray-lane-verify accepts it.
  */
-export const DIALECT_POLICIES = Object.freeze(["gray-bedrock-converse-v1"] as const);
+export const DIALECT_POLICIES = Object.freeze(["gray-bedrock-converse-v1", "gray-bedrock-converse-v2"] as const);
 export type DialectPolicyId = (typeof DIALECT_POLICIES)[number];
 
 /** A `request.dialect`: the dialect, the encoder, the client fields the encoded body leaves out, the upstream model's commitment. */

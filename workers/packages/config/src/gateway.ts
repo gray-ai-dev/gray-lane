@@ -10,6 +10,12 @@
  */
 
 import { LOCATION_HINTS, type LocationHint } from "./region.ts";
+import {
+  WORKSPACE_MAX_CONCURRENT_MAX,
+  WORKSPACE_MAX_RPM_MAX,
+  workspaceConcurrencyOverridesProblem,
+  workspaceRpmOverridesProblem,
+} from "./workspace-limits.ts";
 
 export type WorkerName = "gateway" | "jobs" | "console" | "identity" | "alerts" | "content";
 export const DEPLOY_ENVS = ["local", "testnet", "production"] as const;
@@ -17,6 +23,34 @@ export type DeployEnv = (typeof DEPLOY_ENVS)[number];
 /** The region rule and location hints (`region.ts`): shared by the gateway, account, and lane bridge. */
 export { durableObjectCodeUpdatedReset, durableObjectOverloaded, durableObjectReset, durableObjectRetryable, retryOnceIfRetryable } from "./platform.ts";
 export { DEFAULT_HOME_REGION, isLocationHint, LOCATION_HINTS, requestRegion, type LocationHint, type RequestPlace } from "./region.ts";
+export {
+  WORKSPACE_CONCURRENCY_RETRY_AFTER_MS,
+  WORKSPACE_LIMITS_CACHE_TTL_MS,
+  WORKSPACE_LIMITS_ERROR_CACHE_TTL_MS,
+  WORKSPACE_LIMITS_KV_KEY,
+  WORKSPACE_LIMITS_KV_READ_MS,
+  WORKSPACE_LIMITS_MAX_OVERRIDES,
+  WORKSPACE_MAX_CONCURRENT_MAX,
+  WORKSPACE_MAX_CONCURRENT_MIN,
+  WORKSPACE_MAX_RPM_MAX,
+  WORKSPACE_MAX_RPM_MIN,
+  WorkspaceLimitsCache,
+  parseAdmitWorkspaceLimits,
+  parseWorkspaceLimitOverridesCsv,
+  parseWorkspaceLimitsOverride,
+  resolveAdmitWorkspaceLimits,
+  resolveEffectiveWorkspaceLimits,
+  workspaceConcurrencyOverridesProblem,
+  workspaceRpmOverridesProblem,
+  type AdmitWorkspaceLimits,
+  type EffectiveWorkspaceLimits,
+  type EnvWorkspaceLimits,
+  type ParseResult as WorkspaceLimitsParseResult,
+  type WorkspaceLimitSource,
+  type WorkspaceLimitsCacheOptions,
+  type WorkspaceLimitsKvReader,
+  type WorkspaceLimitsOverride,
+} from "./workspace-limits.ts";
 /** The RPC surfaces between Workers and between two versions of one, and the rules a release keeps them by (`rpc.ts`). */
 export {
   ADDED_CALLS,
@@ -3255,6 +3289,58 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     doc: "The most debt mode's discount one workspace may have out at its shards, in micro-USD. 0: no discount.",
   },
   {
+    name: "ACCOUNT_WORKSPACE_MAX_CONCURRENT",
+    key: "accountWorkspaceMaxConcurrent",
+    workers: ["gateway", "console"],
+    type: "int",
+    default: "0",
+    min: 0,
+    max: WORKSPACE_MAX_CONCURRENT_MAX,
+    source:
+      "Per-workspace concurrent in-flight hold cap (2026-12-16): caps live non-expired open holds per workspace on AccountShardDO " +
+      "across both confidential-lane and gateway traffic so a single workspace cannot starve shared supplier capacity. " +
+      "0 disables enforcement in local/test defaults; production sets 6 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
+    doc: "Maximum concurrent in-flight holds per workspace enforced by AccountShardDO (0 disables enforcement).",
+  },
+  {
+    name: "ACCOUNT_WORKSPACE_CONCURRENCY_OVERRIDES",
+    key: "accountWorkspaceConcurrencyOverrides",
+    workers: ["gateway", "console"],
+    type: "text",
+    default: "",
+    textCheck: workspaceConcurrencyOverridesProblem,
+    source:
+      "Per-workspace concurrency override list (2026-12-16): comma-separated workspaceId:limit pairs (1..1000) for VIP or internal workspaces " +
+      "above ACCOUNT_WORKSPACE_MAX_CONCURRENT. Live SNAPSHOT_KV overrides take precedence over env overrides.",
+    doc: "Optional comma-separated workspaceId:limit overrides for ACCOUNT_WORKSPACE_MAX_CONCURRENT (empty for none).",
+  },
+  {
+    name: "ACCOUNT_WORKSPACE_MAX_RPM",
+    key: "accountWorkspaceMaxRpm",
+    workers: ["gateway", "console"],
+    type: "int",
+    default: "0",
+    min: 0,
+    max: WORKSPACE_MAX_RPM_MAX,
+    source:
+      "Per-workspace admitted requests-per-minute cap (2026-12-16): bounds aggregate keyed admissions across all API keys of a workspace " +
+      "per UTC minute on AccountShardDO so creating multiple API keys cannot multiply workspace throughput past launch capacity. " +
+      "0 disables enforcement in local/test defaults; production sets 60 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
+    doc: "Maximum admitted keyed requests per UTC minute across all keys of one workspace on AccountShardDO (0 disables enforcement).",
+  },
+  {
+    name: "ACCOUNT_WORKSPACE_RPM_OVERRIDES",
+    key: "accountWorkspaceRpmOverrides",
+    workers: ["gateway", "console"],
+    type: "text",
+    default: "",
+    textCheck: workspaceRpmOverridesProblem,
+    source:
+      "Per-workspace RPM override list (2026-12-16): comma-separated workspaceId:limit pairs (1..10000) for VIP or internal workspaces " +
+      "above ACCOUNT_WORKSPACE_MAX_RPM. Live SNAPSHOT_KV overrides take precedence over env overrides.",
+    doc: "Optional comma-separated workspaceId:limit overrides for ACCOUNT_WORKSPACE_MAX_RPM (empty for none).",
+  },
+  {
     name: "DEBT_MODE",
     key: "debtMode",
     workers: ["gateway", "console"],
@@ -4033,6 +4119,14 @@ export interface GatewayConfig {
   readonly accountDiscountBalancePercent: number;
   /** ACCOUNT_DISCOUNT_CAP_MICROUSD: the most debt mode's discount one workspace may have out; 0 is none. */
   readonly accountDiscountCapMicroUsd: number;
+  /** ACCOUNT_WORKSPACE_MAX_CONCURRENT: default per-workspace concurrent in-flight hold cap (0 = disabled). */
+  readonly accountWorkspaceMaxConcurrent: number;
+  /** ACCOUNT_WORKSPACE_CONCURRENCY_OVERRIDES: optional CSV `workspaceId:limit` overrides. */
+  readonly accountWorkspaceConcurrencyOverrides: string;
+  /** ACCOUNT_WORKSPACE_MAX_RPM: default per-workspace admitted RPM cap across all keys (0 = disabled). */
+  readonly accountWorkspaceMaxRpm: number;
+  /** ACCOUNT_WORKSPACE_RPM_OVERRIDES: optional CSV `workspaceId:limit` overrides. */
+  readonly accountWorkspaceRpmOverrides: string;
   /** DEBT_MODE: debt mode's switch. */
   readonly debtMode: DebtMode;
   /** DEBT_MODE_WORKSPACES: the workspaces debt mode is on for (`listsWorkspace`). */

@@ -28,6 +28,17 @@
  *   names the field as a JSON pointer and never echoes the client's text.
  * - Drops the advisory fields that change nothing the model produces (`DROPPED_FIELDS`), and the reasoning items of
  *   earlier turns, which a Converse body has no faithful place for; the receipt lists what it dropped by name.
+ *
+ * `gray-bedrock-converse-v2` (extends v1; v1 stays frozen and byte-identical):
+ *
+ * - Accepts `reasoning` with allowlisted `effort` (`BEDROCK_REASONING_EFFORTS`) and `summary`
+ *   (`BEDROCK_REASONING_SUMMARIES`) and maps them to `additionalModelRequestFields.reasoning` (the Responses-backed
+ *   Converse schema documented on AWS Bedrock's OpenAI GPT-5.4 and GPT-6 model cards). Any other key inside `reasoning`,
+ *   any value outside the allowlists, or any client-supplied `additionalModelRequestFields` is still refused, and the
+ *   encoder asserts that `additionalModelRequestFields` never holds any key other than `reasoning`.
+ * - Accepts `include` containing only `"reasoning.encrypted_content"` and drops it with receipt disclosure `"include"`
+ *   (Bedrock Converse returns `reasoningContent` natively and has no encrypted-content round-trip). Any other `include`
+ *   item is still refused.
  */
 import { refusal, type Refusal } from "./refusal.ts";
 import { parsePlain } from "@gray/json";
@@ -38,14 +49,18 @@ import { decodeUtf8, encodeUtf8 } from "./utf8.ts";
 
 /** The frozen encoders a `request.dialect` may name (`declared_in`); @gray/attest `DIALECT_POLICIES` holds the same ids. */
 export const GRAY_BEDROCK_CONVERSE_V1 = "gray-bedrock-converse-v1";
+export const GRAY_BEDROCK_CONVERSE_V2 = "gray-bedrock-converse-v2";
 
 /** The dialect a `request.dialect` names: the one `upstreamDialect(baseUrl)` derives for a Bedrock runtime host. */
 export const BEDROCK_CONVERSE_DIALECT = "bedrock_converse";
 
-/** The Converse request members an encoder may write, in the order it writes them. */
+/** The Converse request members `gray-bedrock-converse-v1` may write, in the order it writes them. */
 export const CONVERSE_REQUEST_MEMBERS = Object.freeze(["messages", "system", "inferenceConfig", "toolConfig"] as const);
 
-/** The Converse request members no encoder writes (the design adjustments, section 3 item 4). */
+/** The Converse request members `gray-bedrock-converse-v2` may write, in the order it writes them. */
+export const CONVERSE_V2_REQUEST_MEMBERS = Object.freeze([...CONVERSE_REQUEST_MEMBERS, "additionalModelRequestFields"] as const);
+
+/** The Converse request members no v1 encoder writes and no client body may ever supply directly. */
 export const CONVERSE_FORBIDDEN_MEMBERS = Object.freeze([
   "serviceTier",
   "performanceConfig",
@@ -56,6 +71,18 @@ export const CONVERSE_FORBIDDEN_MEMBERS = Object.freeze([
   "additionalModelResponseFieldPaths",
   "additionalModelRequestFields",
 ] as const);
+
+/** Closed allowlist of `reasoning.effort` values `gray-bedrock-converse-v2` forwards to Bedrock Converse. */
+export const BEDROCK_REASONING_EFFORTS = Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const);
+export type BedrockReasoningEffort = (typeof BEDROCK_REASONING_EFFORTS)[number];
+
+/** Closed allowlist of `reasoning.summary` values `gray-bedrock-converse-v2` forwards to Bedrock Converse. */
+export const BEDROCK_REASONING_SUMMARIES = Object.freeze(["auto", "concise", "detailed"] as const);
+export type BedrockReasoningSummary = (typeof BEDROCK_REASONING_SUMMARIES)[number];
+
+const BEDROCK_REASONING_EFFORT_SET: ReadonlySet<string> = new Set(BEDROCK_REASONING_EFFORTS);
+const BEDROCK_REASONING_SUMMARY_SET: ReadonlySet<string> = new Set(BEDROCK_REASONING_SUMMARIES);
+const BEDROCK_V2_DROPPABLE_INCLUDE = "reasoning.encrypted_content";
 
 /** Why a Responses body has no `gray-bedrock-converse-v1` encoding. */
 export type ConverseRefusalCode = "invalid_utf8" | "invalid_json" | "unsupported_field" | "unsupported_value";
@@ -333,10 +360,74 @@ function checkText(value: unknown): void {
   if (!isObj(format) || format.type !== "text" || Object.keys(format).length !== 1) throw unsupported("/text/format", "Amazon Bedrock routes answer in plain text only");
 }
 
-function encode(body: Obj): { readonly value: Obj; readonly stream: boolean; readonly dropped: string[] } {
+function acceptsIncludeV2(value: unknown): boolean {
+  if (value === null) return true;
+  if (!Array.isArray(value)) return false;
+  return value.every((item) => item === BEDROCK_V2_DROPPABLE_INCLUDE);
+}
+
+/**
+ * `gray-bedrock-converse-v2` reasoning mapping: allows only `reasoning.effort` (closed allowlist) and
+ * `reasoning.summary` (closed allowlist), producing `additionalModelRequestFields: { reasoning: { ... } }`
+ * in fixed key order (`effort`, then `summary`). Never emits any other `additionalModelRequestFields` key.
+ */
+function reasoningFieldsV2(value: unknown): Obj | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isObj(value)) throw badValue("/reasoning", "reasoning is an object");
+  for (const key of Object.keys(value)) {
+    if (key !== "effort" && key !== "summary") {
+      throw unsupported(`/reasoning/${key}`, "Amazon Bedrock routes take reasoning.effort and reasoning.summary only");
+    }
+  }
+  const reasoning: Obj = {};
+  if (value.effort !== undefined && value.effort !== null) {
+    if (typeof value.effort !== "string") throw badValue("/reasoning/effort", "reasoning.effort is a string");
+    if (!BEDROCK_REASONING_EFFORT_SET.has(value.effort)) throw unsupported("/reasoning/effort", "Amazon Bedrock routes do not take this reasoning effort");
+    reasoning.effort = value.effort;
+  }
+  if (value.summary !== undefined && value.summary !== null) {
+    if (typeof value.summary !== "string") throw badValue("/reasoning/summary", "reasoning.summary is a string");
+    if (!BEDROCK_REASONING_SUMMARY_SET.has(value.summary)) throw unsupported("/reasoning/summary", "Amazon Bedrock routes do not take this reasoning summary");
+    reasoning.summary = value.summary;
+  }
+  return Object.keys(reasoning).length === 0 ? undefined : { reasoning };
+}
+
+function assertV2AdditionalFields(additional: unknown): void {
+  if (!isObj(additional)) throw new Error("encodeConverseV2 wrote non-object additionalModelRequestFields");
+  const outerKeys = Object.keys(additional);
+  if (outerKeys.length !== 1 || outerKeys[0] !== "reasoning") {
+    throw new Error(`encodeConverseV2 wrote disallowed additionalModelRequestFields keys: ${outerKeys.join(",")}`);
+  }
+  const reasoning = additional.reasoning;
+  if (!isObj(reasoning)) throw new Error("encodeConverseV2 wrote non-object additionalModelRequestFields.reasoning");
+  const innerKeys = Object.keys(reasoning);
+  if (innerKeys.length === 0) throw new Error("encodeConverseV2 wrote empty additionalModelRequestFields.reasoning");
+  for (const key of innerKeys) {
+    if (key === "effort") {
+      if (typeof reasoning.effort !== "string" || !BEDROCK_REASONING_EFFORT_SET.has(reasoning.effort)) {
+        throw new Error("encodeConverseV2 wrote disallowed reasoning.effort");
+      }
+    } else if (key === "summary") {
+      if (typeof reasoning.summary !== "string" || !BEDROCK_REASONING_SUMMARY_SET.has(reasoning.summary)) {
+        throw new Error("encodeConverseV2 wrote disallowed reasoning.summary");
+      }
+    } else {
+      throw new Error(`encodeConverseV2 wrote disallowed reasoning key ${key}`);
+    }
+  }
+}
+
+function encode(body: Obj, version: 1 | 2): { readonly value: Obj; readonly stream: boolean; readonly dropped: string[] } {
   const dropped: string[] = [];
   for (const [key, value] of Object.entries(body)) {
     if (MAPPED_FIELDS.has(key)) continue;
+    if (version === 2 && key === "reasoning") continue;
+    if (version === 2 && key === "include") {
+      if (!acceptsIncludeV2(value)) throw badValue("/include", "Amazon Bedrock routes do not take this value of the field");
+      dropped.push("include");
+      continue;
+    }
     const accepts = DROPPED_FIELDS[key];
     if (accepts === undefined || !Object.hasOwn(DROPPED_FIELDS, key)) throw unsupported(`/${key}`, "Amazon Bedrock routes do not take this field");
     if (!accepts(value)) throw badValue(`/${key}`, "Amazon Bedrock routes do not take this value of the field");
@@ -359,14 +450,14 @@ function encode(body: Obj): { readonly value: Obj; readonly stream: boolean; rea
   if (config !== undefined) value.inferenceConfig = config;
   const tools = toolConfig(body, usesTools);
   if (tools !== undefined) value.toolConfig = tools;
+  if (version === 2) {
+    const additional = reasoningFieldsV2(body.reasoning);
+    if (additional !== undefined) value.additionalModelRequestFields = additional;
+  }
   return { value, stream: body.stream === true, dropped: [...new Set(dropped)].sort() };
 }
 
-/**
- * `gray-bedrock-converse-v1`: the Converse body for the Responses body `forwarded` (`F`), or a refusal naming the field
- * it cannot carry. Never throws for anything a body can contain.
- */
-export function encodeConverseV1(forwarded: Uint8Array): ConverseEncoding | ConverseRefusal {
+function runEncodeConverse(forwarded: Uint8Array, version: 1 | 2): ConverseEncoding | ConverseRefusal {
   const decoded = decodeUtf8(forwarded);
   if (!decoded.ok) return { ...refusal("invalid_utf8", "the body is not UTF-8 JSON"), param: "" };
   let body: unknown;
@@ -378,18 +469,59 @@ export function encodeConverseV1(forwarded: Uint8Array): ConverseEncoding | Conv
   if (!isObj(body)) return { ...refusal("invalid_json", "the body is not a JSON object"), param: "" };
   let encoded: ReturnType<typeof encode>;
   try {
-    encoded = encode(body);
+    encoded = encode(body, version);
   } catch (error) {
     if (error instanceof Refused) return { ...refusal(error.code, error.detail), param: error.param };
     // A body nested past what the engine's JSON.stringify walks: no encoding, never a throw.
     return { ...refusal("invalid_json", "the body cannot be encoded"), param: "" };
   }
+  const allowedMembers: readonly string[] = version === 1 ? CONVERSE_REQUEST_MEMBERS : CONVERSE_V2_REQUEST_MEMBERS;
   for (const key of Object.keys(encoded.value)) {
-    if (!(CONVERSE_REQUEST_MEMBERS as readonly string[]).includes(key)) throw new Error(`encodeConverseV1 wrote ${key}`);
+    if (!allowedMembers.includes(key)) throw new Error(`encodeConverseV${version} wrote ${key}`);
+  }
+  if (version === 2 && encoded.value.additionalModelRequestFields !== undefined) {
+    assertV2AdditionalFields(encoded.value.additionalModelRequestFields);
   }
   const bytes = encodeUtf8(JSON.stringify(encoded.value));
   if (!bytes.ok) return { ...refusal("invalid_utf8", "the body holds text with no UTF-8 bytes"), param: "" };
   return { ok: true, bytes: bytes.bytes, stream: encoded.stream, dropped: encoded.dropped };
+}
+
+/**
+ * `gray-bedrock-converse-v1`: the Converse body for the Responses body `forwarded` (`F`), or a refusal naming the field
+ * it cannot carry. Frozen; never throws for anything a body can contain.
+ */
+export function encodeConverseV1(forwarded: Uint8Array): ConverseEncoding | ConverseRefusal {
+  return runEncodeConverse(forwarded, 1);
+}
+
+/**
+ * `gray-bedrock-converse-v2`: extends v1 with allowlisted `reasoning.effort` / `reasoning.summary` ->
+ * `additionalModelRequestFields.reasoning` and receipt-disclosed drop of `include: ["reasoning.encrypted_content"]`.
+ * Never throws for anything a body can contain.
+ */
+export function encodeConverseV2(forwarded: Uint8Array): ConverseEncoding | ConverseRefusal {
+  return runEncodeConverse(forwarded, 2);
+}
+
+/**
+ * Selects the lowest Bedrock Converse dialect encoder that handles `forwarded`: `gray-bedrock-converse-v1` when the
+ * body carries neither `reasoning` nor a non-empty `include` (keeping non-reasoning receipts replayable by older
+ * `gray-lane-verify` releases), and `gray-bedrock-converse-v2` otherwise.
+ */
+export function bedrockDialectPolicyForRequest(forwarded: Uint8Array): typeof GRAY_BEDROCK_CONVERSE_V1 | typeof GRAY_BEDROCK_CONVERSE_V2 {
+  const decoded = decodeUtf8(forwarded);
+  if (!decoded.ok) return GRAY_BEDROCK_CONVERSE_V1;
+  let body: unknown;
+  try {
+    body = parsePlain(decoded.text);
+  } catch {
+    return GRAY_BEDROCK_CONVERSE_V1;
+  }
+  if (!isObj(body)) return GRAY_BEDROCK_CONVERSE_V1;
+  if (Object.hasOwn(body, "reasoning")) return GRAY_BEDROCK_CONVERSE_V2;
+  if (Array.isArray(body.include) && body.include.length > 0) return GRAY_BEDROCK_CONVERSE_V2;
+  return GRAY_BEDROCK_CONVERSE_V1;
 }
 
 /** One frozen encoder: the Converse body for a Responses body, or the refusal. */
@@ -401,6 +533,7 @@ export type DialectEncoder = (forwarded: Uint8Array) => ConverseEncoding | Conve
  */
 export const DIALECT_ENCODERS: Readonly<Record<string, DialectEncoder>> = Object.freeze({
   "gray-bedrock-converse-v1": encodeConverseV1,
+  "gray-bedrock-converse-v2": encodeConverseV2,
 });
 
 /** The encoder `id` names, or null for an id this code does not carry. */

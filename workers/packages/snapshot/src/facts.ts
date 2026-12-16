@@ -1,4 +1,5 @@
 import { parsePlain } from "@gray/json";
+import type { ReasoningEffortLevel } from "./sampling.ts";
 
 /**
  * What Gray knows about a model besides its routes (crates/gray-gateway/src/model_metadata.rs
@@ -25,6 +26,13 @@ export interface ModelFacts {
    * when the catalog lists none. The listings advertise only these (`GET /v1/models` `supported_parameters`).
    */
   readonly sampling?: readonly string[];
+  /**
+   * The reasoning effort levels the model supports (`reasoningLevelsOf` over the reference catalog's
+   * `reasoning.supported_efforts`), in ascending order; absent when the model does not support effort-based reasoning.
+   * Published on `GET /v1/models` as `supported_reasoning_levels` (alongside `"reasoning_effort"` in
+   * `supported_parameters`) only when a live route proved `reasoning`.
+   */
+  readonly reasoning_levels?: readonly ReasoningEffortLevel[];
   /**
    * The reference catalog's listed maximum output where `max_output_tokens` sets it aside as the source's placeholder
    * (`@gray/snapshot/publisher` `referenceMaxOutput`); absent otherwise. Only `modelLimits`' `longestOutput` reads it,
@@ -115,6 +123,7 @@ export function modelFacts(reference: ModelFacts | null, record: StoredModelReco
     created: base.created,
     // An operator record states no parameters: the reference catalog's stand.
     ...(base.sampling === undefined ? {} : { sampling: base.sampling }),
+    ...(base.reasoning_levels === undefined ? {} : { reasoning_levels: base.reasoning_levels }),
     context_length: approved.context_length ?? base.context_length,
     max_output_tokens: approved.max_output_tokens ?? base.max_output_tokens,
     input_modalities: approved.input_modalities,

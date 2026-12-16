@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./feed-summary": "./src/feed-summary.ts"
+    "./feed-summary": "./src/feed-summary.ts",
+    "./price-band": "./src/price-band.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

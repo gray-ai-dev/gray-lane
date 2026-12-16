@@ -29,6 +29,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { type Json, type JsonObject, get, isArray, isObject, parseStrict, toJsonString } from "@gray/json";
 import { type CanonicalRequest, anthropicCache, promptBlocks } from "@gray/protocol";
 import { MODE_TWICE, readRoutingMembers } from "./params.ts";
+import { DEFAULT_PRICE_OVERFLOW_MULTIPLE } from "./price-band.ts";
 import type { RoutingRequest } from "./utility-types.ts";
 
 /**
@@ -52,6 +53,17 @@ const AFFINITY_MODES: readonly AffinityMode[] = ["auto", "off"];
  */
 export type RelayChangesMode = "allow" | "exclude";
 const RELAY_CHANGES_MODES: readonly RelayChangesMode[] = ["allow", "exclude"];
+
+/**
+ * Whether routing may fail over across a wide price spread (`PriceOverflowMode`, OD-270, 2026-12-16):
+ * - `capped` (the default when omitted and no explicit price cap or provider selection is stated): keeps
+ *   candidate routes within `DEFAULT_PRICE_OVERFLOW_MULTIPLE` (1.5×) of the cheapest eligible route's workload cost.
+ * - `allow`: opts into higher-priced backup routes (for example official direct endpoints when a low-price relay is busy),
+ *   billed at the served route's rate.
+ */
+export type PriceOverflowMode = "capped" | "allow";
+const PRICE_OVERFLOW_MODES: readonly PriceOverflowMode[] = ["capped", "allow"];
+export { DEFAULT_PRICE_OVERFLOW_MULTIPLE };
 
 /**
  * Per-million-token ceilings in micro-USD (`MaxPrice`), compared against the customer rate a route would
@@ -193,7 +205,7 @@ interface Resolution {
 const UNRESOLVED: Resolution = { known: [], opted: [], resolved: false };
 
 /** The fields of `Preference` serde reads: the preference's members of `ROUTING_HEADER`, none a routing parameter's name. */
-export const PREFERENCE_FIELDS = ["order", "only", "ignore", "allow_fallbacks", "sort", "max_price", "affinity", "relay_changes", "trusted_hosts", "verifiable"] as const;
+export const PREFERENCE_FIELDS = ["order", "only", "ignore", "allow_fallbacks", "sort", "max_price", "affinity", "relay_changes", "trusted_hosts", "verifiable", "price_overflow"] as const;
 
 /**
  * The member that keeps a request to trusted hosts, and its earlier name (phase 1 of the rename, 2026-12-15). Both read
@@ -228,6 +240,7 @@ interface Stated {
   readonly affinity: AffinityMode;
   readonly relayChanges: RelayChangesMode;
   readonly verifiable: boolean;
+  readonly priceOverflow: PriceOverflowMode | null;
 }
 
 /** serde refused the value: the reader's only error, since every refusal answers alike. */
@@ -335,6 +348,7 @@ function statedOf(value: Json): Stated {
   let affinity: AffinityMode = "auto";
   let relayChanges: RelayChangesMode = "allow";
   let verifiable = false;
+  let priceOverflow: PriceOverflowMode | null = null;
   const read = (field: (typeof PREFERENCE_FIELDS)[number], member: Json) => {
     switch (field) {
       case "order":
@@ -367,6 +381,9 @@ function statedOf(value: Json): Stated {
         if (typeof member !== "boolean") refuse();
         verifiable = member;
         break;
+      case "price_overflow":
+        priceOverflow = unitVariant(member, PRICE_OVERFLOW_MODES);
+        break;
     }
   };
   if (!isObject(value)) refuse();
@@ -376,7 +393,7 @@ function statedOf(value: Json): Stated {
     const field = PREFERENCE_FIELDS.find((f) => f === key) ?? refuse();
     read(field, get(value, key)!);
   }
-  return { order, only, ignore, allowFallbacks, sort, maxPrice, affinity, relayChanges, verifiable };
+  return { order, only, ignore, allowFallbacks, sort, maxPrice, affinity, relayChanges, verifiable, priceOverflow };
 }
 
 /**
@@ -435,6 +452,12 @@ export class Preference {
    */
   readonly verifiable: boolean;
   /**
+   * Explicit price-overflow stance stated at any level (`price_overflow`): `"capped"` enforces the 1.5× cheapest-route
+   * guard even if a narrower level omits it or requests `"allow"`; `"allow"` opts into higher-priced backup routes;
+   * `null` means omitted at every level (effective default is capped unless an explicit price cap or provider selection is stated).
+   */
+  readonly priceOverflow: PriceOverflowMode | null;
+  /**
    * Every allow list the levels stated, kept apart rather than merged (`narrowed_by`). A reference is an
    * opaque digest, so no string comparison can tell that an endpoint belongs to a supplier; a candidate knows
    * both of its names, so each list is applied to the candidate instead: it must be named by every one.
@@ -481,6 +504,7 @@ export class Preference {
     this.affinity = stated.affinity;
     this.relayChanges = stated.relayChanges;
     this.verifiable = stated.verifiable;
+    this.priceOverflow = stated.priceOverflow;
     this.narrowedBy = narrowedBy;
     this.requested = requested;
     this.ownOnly = ownOnly;
@@ -489,7 +513,7 @@ export class Preference {
   }
 
   /** No preference (`Preference::default`). */
-  static readonly DEFAULT = new Preference({ order: [], only: [], ignore: [], allowFallbacks: true, sort: null, maxPrice: null, affinity: "auto", relayChanges: "allow", verifiable: false }, [], null);
+  static readonly DEFAULT = new Preference({ order: [], only: [], ignore: [], allowFallbacks: true, sort: null, maxPrice: null, affinity: "auto", relayChanges: "allow", verifiable: false, priceOverflow: null }, [], null);
 
   /**
    * The preference serde reads from `value`, validated; null where the server refuses it (`routing_invalid`). A request
@@ -569,7 +593,7 @@ export class Preference {
     const only = list(this.only, true);
     const ignore = list(this.ignore, false);
     const narrowedBy = modelTag === null ? this.narrowedBy : [...this.narrowedBy, list([modelTag], true)];
-    const stated: Stated = { order, only, ignore, allowFallbacks: this.allowFallbacks, sort: this.sort, maxPrice: this.maxPrice, affinity: this.affinity, relayChanges: this.relayChanges, verifiable: this.verifiable };
+    const stated: Stated = { order, only, ignore, allowFallbacks: this.allowFallbacks, sort: this.sort, maxPrice: this.maxPrice, affinity: this.affinity, relayChanges: this.relayChanges, verifiable: this.verifiable, priceOverflow: this.priceOverflow };
     return new Preference(stated, narrowedBy, this.requested, this.only.length, { known, opted, resolved: true }, this.routingExplicit);
   }
 
@@ -591,6 +615,7 @@ export class Preference {
       affinity: this.affinity,
       relayChanges: this.relayChanges,
       verifiable: this.verifiable,
+      priceOverflow: this.priceOverflow,
     };
     return new Preference(stated, this.narrowedBy, this.requested, this.ownOnly, this.resolution, explicit);
   }
@@ -627,7 +652,8 @@ export class Preference {
       this.maxPrice === null &&
       this.affinity === "auto" &&
       this.relayChanges === "allow" &&
-      !this.verifiable
+      !this.verifiable &&
+      this.priceOverflow === null
     );
   }
 
@@ -677,6 +703,7 @@ export class Preference {
       affinity: stated.some((p) => p.affinity === "off") ? "off" : "auto",
       relayChanges: stated.some((p) => p.relayChanges === "exclude") ? "exclude" : "allow",
       verifiable: stated.some((p) => p.verifiable),
+      priceOverflow: stated.some((p) => p.priceOverflow === "capped") ? "capped" : stated.some((p) => p.priceOverflow === "allow") ? "allow" : null,
     };
     const ownOnly = this.ownOnlyLen();
     const resolution: Resolution = {
@@ -783,6 +810,7 @@ export class Preference {
         affinity: this.affinity,
         relayChanges: relayChanges ?? this.relayChanges,
         verifiable: this.verifiable,
+        priceOverflow: this.priceOverflow,
       },
       [],
       [],
@@ -795,6 +823,19 @@ export class Preference {
   /** Whether a route of an operator not yet tried may serve this request after an attempt failed: `allow_fallbacks` (`allows_other_operators`). */
   allowsOtherOperators(): boolean {
     return this.allowFallbacks;
+  }
+
+  /**
+   * Whether the default 1.5× cheapest-route price guard applies to this request (OD-270, 2026-12-16).
+   * - Explicit `"allow"` turns the guard off.
+   * - Explicit `"capped"` keeps it on (including when a workspace or key explicitly locks `"capped"`).
+   * - Omitted (`null`) turns the guard on unless the caller already stated an explicit price ceiling
+   *   (`max_price` or `max_price_multiple`) or an explicit provider selection (`order`, `only`, or `model@tag`).
+   */
+  priceOverflowGuardActive(hasExplicitMaxPriceMultiple = false): boolean {
+    if (this.priceOverflow === "allow") return false;
+    if (this.priceOverflow === "capped") return true;
+    return this.maxPrice === null && !hasExplicitMaxPriceMultiple && this.order.length === 0 && this.only.length === 0 && this.narrowedBy.length === 0;
   }
 }
 

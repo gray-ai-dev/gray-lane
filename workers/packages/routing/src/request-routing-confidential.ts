@@ -3,6 +3,7 @@
 // this shape; the server's request_log/routing_build.rs is the same, for the `request-routing` vectors.
 
 import {
+  FAILOVER_PRICE_MULTIPLE_THRESHOLD,
   ROUTING_DISPATCH_PERMIT_REASONS,
   ROUTING_DISPATCH_SHARD_PATTERN,
   ROUTING_DISPATCH_SKIP_REASON_PATTERN,
@@ -111,7 +112,13 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     ...skippedOnly(record.skipped),
     ...poolFallbackOnly(record.pool_fallback),
     ...poolRefusalOnly(record.pool_refusal),
+    ...failoverPriceMultipleOnly(record.failover_price_multiple),
   };
+}
+
+/** Failover price ratio (> 1.1): dimensionless ratio of served vs initial attempted route cost; nothing of request content. */
+function failoverPriceMultipleOnly(multiple: number | undefined): { readonly failover_price_multiple?: number } {
+  return typeof multiple === "number" && Number.isFinite(multiple) && multiple > FAILOVER_PRICE_MULTIPLE_THRESHOLD ? { failover_price_multiple: multiple } : {};
 }
 
 const SKIP_REASONS: ReadonlySet<string> = new Set(ROUTING_SKIP_REASONS);

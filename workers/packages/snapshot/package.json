@@ -9,7 +9,8 @@
     "./publisher": "./src/publisher.ts",
     "./rate-overlay": "./src/rate-overlay.ts",
     "./rate-overlay-constants": "./src/rate-overlay-constants.ts",
-    "./reference-max-output": "./src/reference-max-output.ts"
+    "./reference-max-output": "./src/reference-max-output.ts",
+    "./reference-time-of-day": "./src/reference-time-of-day.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

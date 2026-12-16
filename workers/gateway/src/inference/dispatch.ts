@@ -13,6 +13,7 @@ import { type BodyLayout, type CanonicalRequest, type ClientBody, Overlay, type 
 import type { StreamStage } from "@gray/translation";
 import { ClientStream, keepAliveFrame } from "../client.ts";
 import { declinedEverywhereAnswer, Dispatcher, noAttemptError, noRouteError, PROVIDER_AT_CAPACITY, recoveryLeftMs } from "../dispatcher.ts";
+import { withPriceOverflowGuidance } from "../routes.ts";
 import { onlyEarlyProbeFailed } from "./early-probe.ts";
 import type { FragmentUse, StreamInspector } from "../gate.ts";
 import { LANE_CODES } from "../lane/hooks.ts";
@@ -527,6 +528,7 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
       // This model sent no attempt and the client has no headers: the server's admission refused it (`unrouted`).
       // A lane request is the lane's own (Workers alone).
       if (d.tried.attempts === 0 && run.lane === null && !run.answer.headersSent) {
+        error = withPriceOverflowGuidance(error, run.routing.priceOverflowExcluded);
         noteNoAttemptRefusal(run, d, s, error);
         return { error, left: false, next: false, unrouted: true };
       }
@@ -564,6 +566,7 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
   }
   // The next model the customer listed may serve the request: the dispatcher gave up for this model alone,
   // and the client has no headers yet. Private-pool requests never fall back to a later model.
+  error = withPriceOverflowGuidance(error, run.routing.priceOverflowExcluded);
   return { error: told(run, error), left: false, next: run.facts.privatePoolId === null && d.leavesToNextModel() && !run.answer.headersSent };
 }
 

@@ -26,6 +26,7 @@ import {
   normalizedEffort,
 } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES as code } from "./refusal.ts";
+import { supportsOpenAiReasoningNoneV6Only } from "./encode.ts";
 
 function invalid(param: string): Refusal {
   return new Refusal(code.INVALID, param);
@@ -162,6 +163,12 @@ export interface DecodeOptions {
    * frozen, refusing any `parts` member.
    */
   readonly acceptGeminiFunctionResponseParts?: boolean;
+  /**
+   * Honor Anthropic Messages `output_config.effort` when `thinking` is omitted (`gray-lane-translation-v6`, live),
+   * while preserving explicit `thinking: { type: "disabled" }` / `thinking: { type: "enabled" }` precedence.
+   * `false` keeps `v2` to `v5` frozen, dropping `effort` whenever `thinking.type !== "adaptive"`.
+   */
+  readonly acceptStandaloneAnthropicEffort?: boolean;
 }
 
 const RESPONSES_WEB_SEARCH_KEYS: readonly string[] = [
@@ -333,6 +340,66 @@ export function hasTranslationV5Features(from: Protocol, to: Protocol, body: Jso
   }
 }
 
+function requestsDisabledReasoning(from: Protocol, body: JsonObject): boolean {
+  switch (from) {
+    case "open_ai_chat":
+      return get(body, "reasoning_effort") === "none";
+    case "open_ai_responses": {
+      const r = present(get(body, "reasoning"));
+      return isObject(r) && get(r, "effort") === "none";
+    }
+    case "anthropic_messages": {
+      const t = present(get(body, "thinking"));
+      if (!isObject(t)) return false;
+      const typ = get(t, "type");
+      if (typ === "disabled") return true;
+      if (typ === "adaptive") {
+        const oc = present(get(body, "output_config"));
+        return isObject(oc) && get(oc, "effort") === "none";
+      }
+      return false;
+    }
+    case "gemini": {
+      const gen = present(get(body, "generationConfig") ?? get(body, "generation_config"));
+      if (!isObject(gen)) return false;
+      const tc = present(get(gen, "thinkingConfig") ?? get(gen, "thinking_config"));
+      if (!isObject(tc)) return false;
+      const level = present(get(tc, "thinkingLevel") ?? get(tc, "thinking_level"));
+      if (typeof level === "string") return level.toLowerCase() === "none";
+      const budget = present(get(tc, "thinkingBudget") ?? get(tc, "thinking_budget"));
+      return budget === 0 || budget === 0n;
+    }
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether a request needs `gray-lane-translation-v6`, the lowest translation that writes it: v2 to v5 either drop or
+ * write different bytes for every request this answers true for, and v6 writes the same bytes as v5 for every other one.
+ * True when:
+ * - `from` is Anthropic Messages, `thinking` is omitted (or null), and `output_config.effort` is present and non-null
+ *   (v2..v5 dropped `effort`; v6 decodes it into `req.reasoning`);
+ * - `to` is OpenAI Chat or Responses, the model is a verified non-mandatory GPT-5.4+/5.5/5.6/6.x model that accepts
+ *   `effort: "none"` (`supportsOpenAiReasoningNoneV6Only`), and the request asks for disabled reasoning (v2..v5 dropped
+ *   `reasoning`; v6 emits `"none"`).
+ */
+export function hasTranslationV6Features(from: Protocol, to: Protocol, body: Json, pathModel?: string): boolean {
+  if (!isObject(body)) return false;
+  if (from === "anthropic_messages" && present(get(body, "thinking")) === undefined) {
+    const oc = present(get(body, "output_config"));
+    if (isObject(oc) && present(get(oc, "effort")) !== undefined) return true;
+  }
+  if (to === "open_ai_chat" || to === "open_ai_responses") {
+    const rawModel = present(get(body, "model"));
+    const model = typeof rawModel === "string" ? rawModel : pathModel;
+    if (model !== undefined && supportsOpenAiReasoningNoneV6Only(model) && requestsDisabledReasoning(from, body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** `request`: decodes a client request of `protocol` into the IR, or throws a Refusal. */
 export function decodeRequest(protocol: Protocol, body: Json, pathModel: string | undefined, options?: DecodeOptions): Request {
   const o = obj(body, "body");
@@ -354,7 +421,7 @@ export function decodeRequest(protocol: Protocol, body: Json, pathModel: string 
       responses(o, req, options?.acceptClientMetadata ?? true, options?.acceptResponsesCodexTools ?? true, options?.acceptLiveWebSearch ?? true);
       break;
     case "anthropic_messages":
-      anthropic(o, req, options?.acceptMessagesContextManagement ?? true);
+      anthropic(o, req, options?.acceptMessagesContextManagement ?? true, options?.acceptStandaloneAnthropicEffort ?? true);
       break;
     case "gemini":
       gemini(o, req, options?.acceptGeminiModelFunctionResponse ?? true, options?.acceptGeminiFunctionResponseParts ?? true);
@@ -1091,7 +1158,7 @@ const ANTHROPIC_BUILTIN_BLOCKS: readonly string[] = [
   "container_upload",
 ];
 
-function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean): void {
+function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean, acceptStandaloneEffort: boolean): void {
   let adaptive = false;
   let effortHint: string | undefined;
   for (const [k, value] of members(o)) {
@@ -1240,7 +1307,11 @@ function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean
   if (adaptive) {
     req.reasoning = effortHint !== undefined ? effortValue(effortHint, "output_config.effort") : { kind: "effort", effort: "high" };
   } else if (effortHint !== undefined) {
-    req.dropped.add("effort");
+    if (acceptStandaloneEffort && req.reasoning === undefined) {
+      req.reasoning = effortValue(effortHint, "output_config.effort");
+    } else {
+      req.dropped.add("effort");
+    }
   }
   const system = present(get(o, "system"));
   if (system === undefined) {

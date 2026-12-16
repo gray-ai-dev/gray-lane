@@ -7,6 +7,7 @@
  */
 import type { BufferedFigures, BufferedPoint } from "@gray/perf-metrics/buffered";
 import type { DecodeTokensPerSecond } from "@gray/perf-metrics/facts";
+import { STANDARD_WORKLOAD } from "./price-band.ts";
 
 /** The four presets of the routing parameter design (appendix A). */
 export type Preset = "interactive" | "autonomous" | "standard" | "flex";
@@ -193,8 +194,8 @@ export interface GatewayRouting {
 export const DEFAULT_PRESETS: Readonly<Record<Preset, PresetValues>> = {
   interactive: { payFor2x: 1.5, maxUsefulTps: 30, payForHalf: 2, ttftPercentile: "p90", minAvailability: 0.995, workload: { avgInputTokens: 10_000, avgOutputTokens: 300, cacheHitRatio: 0.4 }, failureCostUsd: 0 },
   autonomous: { payFor2x: 3, maxUsefulTps: null, payForHalf: 1.5, ttftPercentile: "p50", minAvailability: null, workload: { avgInputTokens: 70_000, avgOutputTokens: 400, cacheHitRatio: 0.9 }, failureCostUsd: 0 },
-  standard: { payFor2x: 1.2, maxUsefulTps: null, payForHalf: 1.2, ttftPercentile: "p50", minAvailability: null, workload: { avgInputTokens: 6_000, avgOutputTokens: 400, cacheHitRatio: 0.5 }, failureCostUsd: 0 },
-  flex: { payFor2x: 1, maxUsefulTps: null, payForHalf: 1, ttftPercentile: "p50", minAvailability: null, workload: { avgInputTokens: 6_000, avgOutputTokens: 400, cacheHitRatio: 0.5 }, failureCostUsd: 0 },
+  standard: { payFor2x: 1.2, maxUsefulTps: null, payForHalf: 1.2, ttftPercentile: "p50", minAvailability: null, workload: STANDARD_WORKLOAD, failureCostUsd: 0 },
+  flex: { payFor2x: 1, maxUsefulTps: null, payForHalf: 1, ttftPercentile: "p50", minAvailability: null, workload: STANDARD_WORKLOAD, failureCostUsd: 0 },
 };
 
 export const DEFAULT_ROUTING_POLICY: RoutingPolicy = {

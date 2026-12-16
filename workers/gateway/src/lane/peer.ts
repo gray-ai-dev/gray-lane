@@ -39,9 +39,10 @@ import {
  *   late-facts follow-up takes checks 1 to 3 under its own domain line.
  *
  * The release lists and the collateral the hello needs come from the bridge's background reads and are kept here: a
- * list for LISTS_REFRESH_MS (a stale one serves while its refresh runs; read again at once, at most every LIST_REREAD_MS,
- * for a hello whose release it does not name), collateral until its own `nextUpdate`. Only
- * the first hello of a boot waits for them; no inference request does (L5).
+ * list for LISTS_REFRESH_MS (then the hello that finds it stale waits for the read, at most BRIDGE_READ_HOLD_MS, and the
+ * stale copy answers past that; read again at once, at most every LIST_REREAD_MS, for a hello whose release it does not
+ * name or whose OS image measurements alone fail), collateral until its own `nextUpdate`. Only a hello waits for them;
+ * no inference request does (L5).
  */
 
 /** How long an issued challenge nonce may be answered (section 4.3). */
@@ -86,12 +87,33 @@ const LIST_MISSES: ReadonlySet<string> = new Set(["compose_hash_allowlist", "os_
  */
 const LIST_MISS_FOLLOWERS: Readonly<Record<string, string>> = { compose_hash_allowlist: "layout", os_image_hash_allowlist: "os_image_measurements" };
 
+/** The timers a refresh's bound runs on (`BridgePeerVerifier`); a test drives its own. */
+export interface ListTimers {
+  setTimeout(handler: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const PLATFORM_LIST_TIMERS: ListTimers = {
+  setTimeout: (handler, ms) => setTimeout(handler, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 /** A verification's checks, as `@gray/lane-verify` reports them. */
 type Checks = readonly { readonly id: string; readonly status: string }[];
 
 /** Whether a failed verification failed a list miss: the list may name the release once it is read again. */
 function missesList(checks: Checks): boolean {
   return checks.some((check) => check.status === "fail" && LIST_MISSES.has(check.id));
+}
+
+/**
+ * Whether a failed verification failed the OS image's measurements and nothing else: the held copy names the image, but
+ * a re-sign may have changed its MRTD/RTMR0-2 since (one shape per image: an entry resized from tdx.medium to tdx.large,
+ * production 2026-12-16). Read again first, as for a list miss; a refusal after a current list stays a refusal.
+ */
+function failsMeasurementsAlone(checks: Checks): boolean {
+  const failed = checks.filter((check) => check.status === "fail");
+  return failed.length === 1 && failed[0]!.id === "os_image_measurements";
 }
 
 /**
@@ -115,7 +137,7 @@ export function onlyListMiss(checks: Checks): boolean {
  */
 export async function verifyWithReread<R extends { readonly ok: boolean; readonly checks: Checks }>(list: PeerReleaseList, reread: ((verified: PeerReleaseList) => Promise<PeerReleaseList | null>) | undefined, verify: (list: PeerReleaseList) => Promise<R>): Promise<R | null> {
   const verified = await verify(list);
-  if (verified.ok || reread === undefined || !missesList(verified.checks)) return verified;
+  if (verified.ok || reread === undefined || !(missesList(verified.checks) || failsMeasurementsAlone(verified.checks))) return verified;
   let fresh: PeerReleaseList | null;
   try {
     fresh = await reread(list);
@@ -620,17 +642,25 @@ export class BridgePeerVerifier implements PeerVerifier {
   readonly #keys: { readonly release: Uint8Array; readonly freshness: Uint8Array };
   readonly #now: () => number;
   readonly #which: "default" | "stack";
+  readonly #timers: ListTimers;
   #list: { readonly list: PeerReleaseList; readonly at: number } | null = null;
   /** The read out now and the clock until which later callers share it (BRIDGE_READ_HOLD_MS). */
   #listRead: { read: Promise<PeerReleaseList>; readonly until: number } | null = null;
   readonly #collateral = new Map<string, { readonly collateral: Collateral; readonly until: number }>();
   readonly #collateralRead = new Map<string, { read: Promise<Collateral>; readonly until: number }>();
 
-  constructor(background: PeerBackground, keys: { readonly release: Uint8Array; readonly freshness: Uint8Array }, now: () => number, which: "default" | "stack" = "default") {
+  constructor(
+    background: PeerBackground,
+    keys: { readonly release: Uint8Array; readonly freshness: Uint8Array },
+    now: () => number,
+    which: "default" | "stack" = "default",
+    timers: ListTimers = PLATFORM_LIST_TIMERS,
+  ) {
     this.#background = background;
     this.#keys = keys;
     this.#now = now;
     this.#which = which;
+    this.#timers = timers;
   }
 
   /** The list this verifier reads (`which`): kept, refreshed and answered as `defaultList` says. */
@@ -638,15 +668,36 @@ export class BridgePeerVerifier implements PeerVerifier {
     return this.list();
   }
 
+  /**
+   * The held list, or, once it is LISTS_REFRESH_MS old, the list read again. A refresh that is due is awaited here, in
+   * the caller's context, for at most BRIDGE_READ_HOLD_MS; past that, or on a failed read, the held copy answers. A
+   * read left running in the background is dropped when the fetch that started it ends (D116 (c)), and a stack VM whose
+   * entry link runs in short fetches then never refreshed its copy (production 2026-12-16: a relay's VM held its boot's
+   * entry list for five hours, refused a resized entry, and re-read only on a list miss).
+   */
   async list(): Promise<PeerReleaseList> {
     const held = this.#list;
     if (held !== null && this.#now() - held.at < LISTS_REFRESH_MS) return held.list;
     const read = this.#readList();
-    if (held !== null) {
-      read.catch(() => {});
-      return held.list;
-    }
-    return read;
+    if (held === null) return read;
+    return this.#within(read, held.list);
+  }
+
+  /** `read`'s list, or `held` when it fails or does not settle within BRIDGE_READ_HOLD_MS. */
+  #within(read: Promise<PeerReleaseList>, held: PeerReleaseList): Promise<PeerReleaseList> {
+    return new Promise((resolve) => {
+      const timer = this.#timers.setTimeout(() => resolve(held), BRIDGE_READ_HOLD_MS);
+      read.then(
+        (list) => {
+          this.#timers.clearTimeout(timer);
+          resolve(list);
+        },
+        () => {
+          this.#timers.clearTimeout(timer);
+          resolve(held);
+        },
+      );
+    });
   }
 
   /**

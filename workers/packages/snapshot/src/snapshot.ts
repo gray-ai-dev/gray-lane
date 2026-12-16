@@ -862,6 +862,14 @@ export interface ModelReference {
   readonly capabilities?: (model: string) => ReadonlySet<string> | null;
   /** Input token threshold above which the vendor applies long-context tiered pricing; null when flat. */
   readonly longContextThreshold?: (model: string) => number | null;
+  /**
+   * Whether the vendor has retired `model` (or its `upstreamModel` on `baseUrl`) at `nowMs`
+   * (`frontend/src/runtime/vendor-model-name.ts` `VENDOR_RETIRED`). A `lane_relay` mapping for a retired model is
+   * excluded from `mapped`, has `capacities[].enabled = false`, and is published in `routes` with
+   * `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` so relay discovery never loses its relay while `/v1/models`, `laneOffers`,
+   * `/api/v1/catalog`, and customer routing drop it at once. Absent: no model is retired.
+   */
+  readonly retired?: (model: string, nowMs: number, upstreamModel?: string, baseUrl?: string) => boolean;
 }
 
 /** The stored routing policy's row as the snapshot's reader reads it (`routing_policy`, id 1). */
@@ -1777,6 +1785,8 @@ export async function buildSnapshot(
     const deployment = deploymentOf(e.config.lane.relay_id);
     return deployment === "serving" && coverageOf(e.config.lane.relay_id, e.config.base_url, m.upstream_model) === "serving";
   };
+  const laneRetired = (e: ProviderEndpoint, m: ModelMapping): boolean =>
+    e.config.auth === "lane_relay" && reference?.retired?.(m.requested_model, nowMs, m.upstream_model, e.config.base_url) === true;
 
   const mapped = new Map<string, SnapshotMapped>();
   for (const e of endpoints) {
@@ -1789,6 +1799,7 @@ export async function buildSnapshot(
     const deployment = stackRelay === null ? "serving" : deploymentOf(stackRelay);
     if (deployment === "gone") continue;
     for (const m of e.config.mappings) {
+      if (laneRetired(e, m)) continue;
       if (stackRelay !== null && coverageOf(stackRelay, e.config.base_url, m.upstream_model) === "absent") continue;
       const pair = (model: string, protocol: Protocol): SnapshotMapped => (lane ? { model, protocol, lane: true } : { model, protocol });
       mapped.set(`${m.requested_model}\u0000${m.protocol}\u0000${lane ? 1 : 0}`, pair(m.requested_model, m.protocol));
@@ -1840,8 +1851,8 @@ export async function buildSnapshot(
         protocol: m.protocol,
         maxConcurrency: quote ? quote.terms.max_concurrency : UNQUOTED_CONCURRENCY,
         // A lane relay is enabled by its approved offer (and for a stack relay, a live deployment and covering
-        // account); a direct endpoint by a current pass (inference.rs refresh: CapacityState).
-        enabled: e.config.auth === "lane_relay" ? quote !== null && stackLive(e, m) : routePass(e, m, evidence, at) !== undefined,
+        // account) while its model is not vendor-retired; a direct endpoint by a current pass (inference.rs refresh: CapacityState).
+        enabled: e.config.auth === "lane_relay" ? !laneRetired(e, m) && quote !== null && stackLive(e, m) : routePass(e, m, evidence, at) !== undefined,
         restChecks: routeRestChecks(restChecks, e.id, m.requested_model, m.protocol),
         ...(rpm === null && tpm === null ? {} : { limits: { requestsPerMinute: rpm, tokensPerMinute: tpm } }),
       });
@@ -1995,15 +2006,17 @@ export async function buildSnapshot(
       const quote = quoteOf.get(key) ?? null;
       // A lane relay earns its route by an approved offer alone; a direct route also by its current pass.
       if (lane && quote === null) continue;
-      // A relay stack's route takes traffic by an account that can serve it too; without one it only names its relay.
+      // A relay stack's route takes traffic by an account that can serve it too (and only while its model is not
+      // vendor-retired); otherwise it only names its relay so peer discovery never drops the relay.
       const acceptedEntry = acceptedClientsEntryOf(e, m);
       const acceptedClients = acceptedEntry?.acceptedClients;
-      const uncovered = !stackLive(e, m);
+      const retired = laneRetired(e, m);
+      const uncovered = retired || !stackLive(e, m);
       const bKey = `${e.id}\u0000${m.requested_model}\u0000${m.protocol}\u0000${e.credential_generation}\u0000${e.config_fingerprint}`;
       const latestV = latestBindingEvidence.get(bKey);
       const recentV = recentBindingEvidence.get(bKey);
       const decision =
-        stack && stackChecksUnavailable
+        retired || (stack && stackChecksUnavailable)
           ? { down: false as const, firstProblemMs: null, trippedAtMs: null, reason: null }
           : routeAvailabilityDownDetails({
               summary: routeAvailability.get(key),
@@ -2015,7 +2028,7 @@ export async function buildSnapshot(
               ...(correlationOptions.isAttemptCode === undefined ? {} : { isAttemptCode: correlationOptions.isAttemptCode }),
             });
       const availabilityDown = decision.down;
-      if (trackRestrictedLapses && acceptedClients !== undefined) {
+      if (trackRestrictedLapses && !retired && acceptedClients !== undefined) {
         restrictedEvaluated.push({ key, summary: routeAvailability.get(key), decision });
       }
       const capKey = capacityKey(e.id, m.requested_model, m.protocol);

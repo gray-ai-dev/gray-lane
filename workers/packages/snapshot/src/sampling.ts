@@ -20,3 +20,28 @@ export function samplingOf(supportedParameters: readonly string[] | null | undef
 export function takesSampling(sampling: readonly string[] | null | undefined, parameter: SamplingParameter): boolean {
   return sampling == null || sampling.includes(parameter);
 }
+
+/**
+ * The reasoning effort levels Gray's model listings and Playground publish (`GET /v1/models`
+ * `supported_reasoning_levels`), in ascending intensity order. Zero-dependency so the gateway,
+ * gray-jobs, gray-console and frontend share one canonical order and closed vocabulary.
+ */
+export const REASONING_EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningEffortLevel = (typeof REASONING_EFFORT_LEVELS)[number];
+
+/**
+ * The reasoning effort levels a model supports, from the reference catalog's `reasoning.supported_efforts`,
+ * deduplicated and ordered by {@link REASONING_EFFORT_LEVELS}. Null when the model states no effort levels.
+ */
+export function reasoningLevelsOf(
+  reasoning: { readonly supported_efforts?: readonly unknown[] | null } | null | undefined,
+): readonly ReasoningEffortLevel[] | null {
+  const raw = reasoning?.supported_efforts;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const present = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === "string") present.add(item.trim().toLowerCase());
+  }
+  const ordered = REASONING_EFFORT_LEVELS.filter((level) => present.has(level));
+  return ordered.length === 0 ? null : ordered;
+}

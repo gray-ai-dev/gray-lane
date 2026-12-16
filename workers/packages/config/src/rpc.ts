@@ -157,7 +157,7 @@ export const RPC_SURFACES = {
   laneEndpointCredentials: { callee: "console", target: "LaneEndpointCredentials", kind: "entrypoint", callers: ["lane-bridge"], calls: ["endpointCredential"] },
   identity: { callee: "identity", target: "IdentityService", kind: "entrypoint", callers: ["console"], calls: ["challenge", "verify"] },
   content: { callee: "content", target: "ContentService", kind: "entrypoint", callers: ["console"], calls: ["open", "ensureWorkspace"] },
-  alertsOps: { callee: "alerts", target: "AlertsOps", kind: "entrypoint", callers: ["console"], calls: ["snapshot"] },
+  alertsOps: { callee: "alerts", target: "AlertsOps", kind: "entrypoint", callers: ["console"], calls: ["snapshot", "ack", "mute"] },
 } as const satisfies Readonly<Record<string, RpcSurface>>;
 
 export type RpcSurfaceId = keyof typeof RPC_SURFACES;
@@ -171,9 +171,12 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // release before it throws, and the route answers 503 ledger_scope_unavailable, so the switch has no reading and the
   // database reset refuses (workers/production/src/jobs-scope.ts).
   "config.ledgerScopes": "console/test/workerd/ledger-scope.test.ts > a gray-jobs of a release before ledgerScopes: 503 ledger_scope_unavailable",
-  // Read-only alert router snapshot for `/api/v1/ops/alerts` and the Ops muted-paging banner: an older gray-alerts
-  // release without `AlertsOps.snapshot` throws, and the console answers cleanly with `available: false` (`alerts_worker_unreachable`), never 500.
+  // Alert router ops surface for `/api/v1/ops/alerts`, `POST /api/v1/ops/alerts/:key/ack`, and
+  // `POST /api/v1/ops/alerts/:key/mute`: an older gray-alerts release lacking any of these methods throws, and the
+  // console answers cleanly (`available: false` on snapshot, `503 alerts_worker_unreachable` on ack/mute), never 500.
   "alertsOps.snapshot": "console/test/workerd/ops-alerts.test.ts > an older alerts Worker without AlertsOps.snapshot returns unavailable cleanly",
+  "alertsOps.ack": "console/test/workerd/ops-alerts.test.ts > an older alerts Worker without AlertsOps.ack returns 503 cleanly",
+  "alertsOps.mute": "console/test/workerd/ops-alerts.test.ts > an older alerts Worker without AlertsOps.mute returns 503 cleanly",
   // The jobs' objects ask the `chain` RoundDO for its ledger scope record during a ledger reset (jobs/src/ledger-scope.ts):
   // a gray-jobs object of a release before it throws, the asker reads the writer as unread, and resets only on an empty
   // chain cursor (otherwise it refuses, ledger_unread, and reads again on its next call).

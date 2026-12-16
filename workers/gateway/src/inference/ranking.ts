@@ -5,18 +5,18 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { ApiError } from "@gray/errors";
 import type { CanonicalRequest } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed, workloadCost } from "@gray/routing";
 import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
 import { workspaceHome } from "../account.ts";
 import { billedInputOf } from "../billed.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { orderPlan, planReasons, sessionState, steering } from "../plan-order.ts";
-import { isSessionDeclined, isolateSessions, planPreference, tierAdmitted, utilityRefusal, warmCarryPaused } from "../preference.ts";
+import { isSessionDeclined, isSessionUnguarded, isolateSessions, planPreference, tierAdmitted, utilityRefusal, warmCarryPaused } from "../preference.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { isolateDeclines } from "../declines.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, poolRefusedFacts, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
 import { REST_EGRESS_REGION, recoveryRefusal, shardRestView } from "../rests.ts";
-import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, preferredAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf } from "../routes.ts";
+import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, preferredAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, routePrice, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, routeServes } from "../snapshot.ts";
 import { agentThinking, opencodeAgent } from "../traffic-evidence.ts";
@@ -274,7 +274,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
       if (excludedKeys.has(key)) continue;
       run.admitting.skippedRoutes.push({ endpointId: r.record.endpointId, reason: rests(key, rankedAt) !== undefined ? "resting" : "circuit" });
     }
-    return unserved(run, recoveryRefusal(ranking.result.cooldownUntilMs, ranking.result.awaitedProbeUntilMs, clock()), "ranking");
+    return unserved(run, withPriceOverflowGuidance(recoveryRefusal(ranking.result.cooldownUntilMs, ranking.result.awaitedProbeUntilMs, clock()), run.routing.priceOverflowExcluded), "ranking");
   }
   run.routing.steeredAway = steered.blocked;
   run.routing.steeredKinds = ordered.steers;
@@ -377,6 +377,45 @@ export function poolRefusedFactsOf(run: RankingRun, snapshot: GatewaySnapshot, m
     contextTokens: snapshot.models[model]?.window ?? null,
     feedAvailable: feedAvailable(snapshot, rankingFeedAt(run)),
   });
+}
+
+/**
+ * Returns the live session-pinned endpoint id that the default 1.5× failover price guard should preserve so an active
+ * conversation keeps its serving route and prompt cache when another route cuts its price mid-session
+ * (docs/utility-routing.md "Sessions"; OD-270).
+ *
+ * Returns null when:
+ * - there is no explicit conversation/cache session (`kind === "key"` has no prompt cache or session pin),
+ * - there is no live session record, it declined (`isSessionDeclined`), or it was established while the price guard
+ *   was off (`isSessionUnguarded`, preventing an overflow failover from bypassing subsequent guarded or `capped` turns),
+ * - the pinned route is not among live admitted `routes` or its circuit is currently open,
+ * - or the pinned route's own workload cost rose above its established session prices (which redraws the session anyway).
+ */
+export function pinnedSessionEndpointForPriceGuard(
+  run: Pick<RankingRun, "deps" | "facts" | "routing" | "rankRegionOf">,
+  snapshot: GatewaySnapshot,
+  workspaceId: string,
+  routes: readonly Route[],
+): string | null {
+  const session = run.routing.session;
+  if (session === null || session.kind === "key") return null;
+  const sessions = run.deps.sessions ?? isolateSessions(run.deps.cfg);
+  const now = run.deps.clock();
+  const idle = (snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY).sessionIdleMs;
+  const record = sessions.get(workspaceId, session.key, now, idle);
+  if (record === null) return null;
+  if (isSessionDeclined(sessions, workspaceId, session.key, record)) return null;
+  if (isSessionUnguarded(sessions, workspaceId, session.key, record)) return null;
+  const pinned = routes.find((r) => r.record.endpointId === record.endpointId);
+  if (pinned === undefined) return null;
+  const currentPrice = routePrice(pinned.rate);
+  if (currentPrice.meter !== "tokens") return null;
+  const workload = run.routing.routingParams.workload;
+  const currentCost = workloadCost(currentPrice, workload);
+  const establishedCost = workloadCost({ meter: "tokens", ...record.prices }, workload);
+  if (!Number.isFinite(currentCost) || !Number.isFinite(establishedCost) || currentCost > establishedCost) return null;
+  if (utilityRoutesOf(snapshot, [pinned], now, run.facts.stream === true, run.rankRegionOf, rankingFeedAt(run)).routes[0]?.open === true) return null;
+  return record.endpointId;
 }
 
 /**

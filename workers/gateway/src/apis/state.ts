@@ -227,6 +227,8 @@ export interface ApiRunCore {
   floorRelaxed: { readonly floor: number; readonly limit: number } | null;
   /** Route class of the active candidate pool for aggregate entry refusal counters. */
   routeClass: EntryRouteClass;
+  /** Number of higher-priced live routes excluded by the default 1.5x price overflow guard. */
+  priceOverflowExcluded: number;
   modelTag: string | null;
   preferenceRecord: PreferenceFacts | null;
   steeredAway: ReadonlyMap<string, AccountBlock>;

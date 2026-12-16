@@ -21,8 +21,8 @@ import { pricedQuoteOf, unmeasuredPricedClip } from "../money.ts";
 import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUpFront, trustedRoute } from "../preference.ts";
 import { listFilter, preferenceLevels, statedOf } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
-import { rankKeyOf, regionMatches, releaseOutdated, withinMaxPrice, comparedRates } from "../routes.ts";
-import { type GatewaySnapshot, isVideoOfferRoutable, type KeyRecord, type RouteRecord, takesTraffic, snapshotTiming } from "../snapshot.ts";
+import { PRICE_OVERFLOW_SKIP, filterByPriceOverflow, priceOverflowUnavailableError, rankKeyOf, regionMatches, releaseOutdated, withinMaxPrice, comparedRates } from "../routes.ts";
+import { type GatewaySnapshot, isVideoOfferRoutable, type KeyRecord, type RouteRecord, routeServes, takesTraffic, snapshotTiming } from "../snapshot.ts";
 import type { MediaCandidate, ApiRunCore } from "./state.ts";
 import { encoder, hexDigest, contract, streams } from "./pure.ts";
 import { videoIo } from "./io.ts";
@@ -393,5 +393,39 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
     return refuse(run, new ApiError(400, "routing_max_price_excluded_all"), "pricing");
   }
   if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "pricing");
-  return admit(run, snapshot, key, api, affordable);
+  let keptAffordable = affordable;
+  if (run.preference.priceOverflowGuardActive(run.routingParams.maxPriceMultiple !== null)) {
+    const downAnchorRates: { readonly rate: MediaCandidate["priced"]["rate"] }[] = [];
+    for (const r of snapshot.routes) {
+      if (
+        !routeServes(r.expiresAt, now) ||
+        releaseOutdated(r, now) ||
+        r.availabilityDown !== true ||
+        r.modelCheckHeld === true ||
+        r.model !== api.model ||
+        r.protocol !== run.protocol ||
+        !tierAdmitted(run.preference, r) ||
+        !isVideoOfferRoutable(r, cfg) ||
+        (api.stream && !streams(r)) ||
+        (run.preference.verifiable && !trusted(r)) ||
+        (!run.preference.isDefault() && !run.preference.admits(...refsOf(r))) ||
+        !regionMatches(region, r.serviceRegion) ||
+        !entryRoute(run, r)
+      ) {
+        continue;
+      }
+      const p = pricedQuoteOf(r.quote, cfg.platformFeeBps, api.selectors, strictSelectors, api.videoPricing);
+      if (p === undefined || !withinMaxPrice(maxPrice, p.rate, UNDECODED)) continue;
+      downAnchorRates.push({ rate: p.rate });
+    }
+    const items = affordable.map((candidate) => ({ candidate, rate: candidate.priced.rate }));
+    const overflow = filterByPriceOverflow(items, [...items, ...downAnchorRates], run.routingParams.workload);
+    if (overflow.excluded.length > 0) {
+      run.priceOverflowExcluded = overflow.excluded.length;
+      for (const ex of overflow.excluded) run.skippedRoutes.push({ endpointId: ex.candidate.record.endpointId, reason: PRICE_OVERFLOW_SKIP });
+      if (overflow.kept.length === 0) return refuse(run, priceOverflowUnavailableError(), "pricing");
+      keptAffordable = overflow.kept.map((item) => item.candidate);
+    }
+  }
+  return admit(run, snapshot, key, api, keptAffordable);
 }

@@ -621,3 +621,30 @@ export function warmCarryPaused(store: SessionStore, rankKey: string, nowMs: num
 export function clearSessionDeclined(store: SessionStore, workspaceId: string, key: string): void {
   declinedSessions.get(store)?.delete(declinedSessionKey(workspaceId, key));
 }
+
+/**
+ * Bounded per-`SessionStore` markers for session pins established while the default 1.5× failover price guard was off
+ * (e.g. `price_overflow: "allow"`, explicit `max_price`, or private pool). Keyed by `(workspaceId, sessionSeed, endpointId,
+ * establishedAt)` so an overflow failover cannot keep bypassing subsequent guarded requests or workspace `capped` locks.
+ */
+const UNGUARDED_SESSIONS_MAX = 4096;
+const unguardedSessions = new WeakMap<SessionStore, LRUCache<string, true>>();
+
+function unguardedSessionKey(workspaceId: string, key: string, endpointId: string, establishedAt: number): string {
+  return `${workspaceId}\u0000${sessionSeed(key)}\u0000${endpointId}\u0000${establishedAt}`;
+}
+
+/** Marks the session pin `(endpointId, establishedAt)` as established with the default price-overflow guard off. */
+export function markSessionUnguarded(store: SessionStore, workspaceId: string, key: string, endpointId: string, establishedAt: number): void {
+  let table = unguardedSessions.get(store);
+  if (table === undefined) {
+    table = new LRUCache({ max: UNGUARDED_SESSIONS_MAX });
+    unguardedSessions.set(store, table);
+  }
+  table.set(unguardedSessionKey(workspaceId, key, endpointId, establishedAt), true);
+}
+
+/** True when `record` was established by a request whose default price-overflow guard was off. */
+export function isSessionUnguarded(store: SessionStore, workspaceId: string, key: string, record: Pick<SessionRecord, "endpointId" | "establishedAt">): boolean {
+  return unguardedSessions.get(store)?.get(unguardedSessionKey(workspaceId, key, record.endpointId, record.establishedAt)) === true;
+}

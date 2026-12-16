@@ -21,7 +21,7 @@ import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { withoutTicket } from "../model-check.ts";
 import { redactedHeaders, redactedQuery } from "../redact.ts";
-import { recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
+import { failoverPriceMultipleOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
 import { type AdmissionStage, type RequestOutcome, type RequestRecord, attemptRouteCode, contentAttempts, emitRecord, recordDelivery, usageCounters } from "../sinks.ts";
 import type { KeyRecord } from "../snapshot.ts";
 import { settledBy } from "../withheld.ts";
@@ -349,6 +349,7 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
       run.log.attempts.length === 0 && run.admitting.dispatchSkip !== null ? toRoutingDispatchSkip(run.admitting.dispatchSkip) : undefined,
       run.routing.poolFallback,
       run.routing.poolRefusal,
+      run.facts.privatePoolId === null ? failoverPriceMultipleOf(run.routing.routingFacts, run.log.attempts, outcome, run.facts.model) : undefined,
     ),
     ...(run.routing.preferenceRecord === null ? {} : { preference: run.routing.preferenceRecord }),
     ...(run.routing.routingGroup === "" ? {} : { routingGroup: run.routing.routingGroup, rankingBaseAgeMs: run.routing.rankingBaseAgeMs }),

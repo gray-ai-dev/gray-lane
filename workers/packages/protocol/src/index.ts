@@ -220,12 +220,14 @@ export {
   hasGeminiModelFunctionResponse,
   hasResponsesV4Features,
   hasTranslationV5Features,
+  hasTranslationV6Features,
   scrubNative,
   toolCallIdInner,
   translateRequest,
   translateRequestV2,
   translateRequestV3,
   translateRequestV4,
+  translateRequestV5,
   translateResponse,
 } from "./translate/index.ts";
 export { applyOutputCapV1, translateRequestV1, type TranslatedRequestV1 } from "./translate-v1/index.ts";

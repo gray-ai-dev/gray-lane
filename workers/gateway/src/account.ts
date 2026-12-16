@@ -1,18 +1,40 @@
 import type { Region, ShardAddress, ShardLocator, ShardRpc } from "@gray/account";
-import { isLocationHint } from "@gray/config/gateway";
+import {
+  isLocationHint,
+  resolveAdmitWorkspaceLimits,
+  WorkspaceLimitsCache,
+} from "@gray/config/gateway";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
+import { parsePlain } from "@gray/json";
 import type { GatewayEnv } from "./env.ts";
 import type { KeyRevocationCheck } from "./key-lookup.ts";
+
+const workspaceLimitsCache = new WorkspaceLimitsCache({
+  parseJson: parsePlain,
+  onError: (reason, message) => {
+    emitStructuredLog({ level: "warn", event: "workspace_limits_kv_read_failed", worker: "gateway", reason, message }, { stream: "warn" });
+  },
+});
+
+/** Resets the isolate's 15-second workspace-limits KV cache (tests only). */
+export function resetGatewayWorkspaceLimitsCache(): void {
+  workspaceLimitsCache.reset();
+}
 
 /**
  * The gateway's way to its account shards: routes through `gray-credit-api`'s narrow
  * `AccountRuntimeEntrypoint` (`ACCOUNT_RUNTIME`, LED-34), which creates each shard stub with
- * `{ locationHint: address.region }` (C51). For `admitWithRetry`, `settleWithRetry` and
- * `releaseWithRetry` of @gray/account.
+ * `{ locationHint: address.region }` (C51). Reads optional `SNAPSHOT_KV` `workspace-limits:v1`
+ * (15 s isolate TTL, fail-open) so live emergency dial-downs apply without redeploying.
  */
-export function accountShards(env: Pick<GatewayEnv, "ACCOUNT_RUNTIME">): ShardLocator {
+export function accountShards(env: Pick<GatewayEnv, "ACCOUNT_RUNTIME" | "SNAPSHOT_KV">): ShardLocator {
   return (address: ShardAddress): ShardRpc => ({
-    admit: async (input) => await env.ACCOUNT_RUNTIME.admit(address, input),
+    admit: async (input) => {
+      const doc = await workspaceLimitsCache.read(env.SNAPSHOT_KV);
+      const workspaceLimits = resolveAdmitWorkspaceLimits(doc, address.workspace);
+      return await env.ACCOUNT_RUNTIME.admit(address, workspaceLimits === undefined ? input : { ...input, workspaceLimits });
+    },
     count: async (input) => await env.ACCOUNT_RUNTIME.count(address, input),
     settle: async (input) => await env.ACCOUNT_RUNTIME.settle(address, input),
     release: async (input) => await env.ACCOUNT_RUNTIME.release(address, input),

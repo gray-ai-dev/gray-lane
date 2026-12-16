@@ -8,6 +8,7 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import {
   confidentialRouting,
+  FAILOVER_PRICE_MULTIPLE_THRESHOLD,
   firstChoiceShares,
   isRoutingRef,
   Preference,
@@ -218,6 +219,8 @@ export interface RoutingFacts {
   readonly poolFallback?: RoutingPoolFallback;
   /** The private pool that covered the request and refused it 503 `private_pool_unavailable`, and why (operators only). */
   readonly poolRefusal?: RoutingPoolRefusal;
+  /** Ratio of served route workload cost to first attempted route workload cost when failover crossed > 1.1x (OD-270). */
+  readonly failoverPriceMultiple?: number;
 }
 
 /** The candidates a record keeps (`omitted` counts the rest). */
@@ -662,6 +665,7 @@ export function routingRecord(facts: RoutingFacts): RequestRoutingRecord {
     ...(!refused && facts.dispatchSkip !== undefined ? { dispatch_skip: facts.dispatchSkip } : {}),
     ...(facts.poolFallback === undefined ? {} : { pool_fallback: { pool_id: facts.poolFallback.pool_id, reason: facts.poolFallback.reason } }),
     ...(facts.poolRefusal === undefined ? {} : { pool_refusal: { pool_id: facts.poolRefusal.pool_id, reason: facts.poolRefusal.reason } }),
+    ...(facts.failoverPriceMultiple === undefined ? {} : { failover_price_multiple: facts.failoverPriceMultiple }),
   };
 }
 
@@ -916,6 +920,7 @@ const CAPACITY_SKIP_LABELS: ReadonlySet<string> = new Set([
 
 const QUOTE_SKIP_LABELS: ReadonlySet<string> = new Set([
   "price_above_bound",
+  "price_overflow",
   "quote",
   "unpriced",
   "supplier_quote_unavailable",
@@ -989,6 +994,44 @@ export function zeroAttemptSkips(o: {
   return out.length > 0 ? out : undefined;
 }
 
+export { FAILOVER_PRICE_MULTIPLE_THRESHOLD };
+
+/**
+ * When failover succeeded on a route priced > 1.1x higher than the first attempted route for the serving model,
+ * returns the rounded cost ratio (`served / initial`, 2 decimal places). Undefined otherwise.
+ */
+export function failoverPriceMultipleOf(
+  facts: RoutingFacts | null,
+  attempts: readonly { readonly endpointId: string; readonly outcome: string; readonly status: number | null; readonly model?: string | null; readonly retryStop?: string | null }[],
+  requestOutcome: string,
+  servingModel: string | null = null,
+): number | undefined {
+  if (facts === null || requestOutcome !== "completed" || attempts.length < 2) return undefined;
+  const costByEndpoint = new Map<string, number>();
+  for (const r of facts.routes) {
+    if (r.cost !== null && Number.isFinite(r.cost) && r.cost > 0 && !costByEndpoint.has(r.endpointId)) {
+      costByEndpoint.set(r.endpointId, r.cost);
+    }
+  }
+  if (costByEndpoint.size < 2) return undefined;
+  let initial: { readonly endpointId: string; readonly cost: number } | undefined;
+  let served: { readonly endpointId: string; readonly cost: number } | undefined;
+  for (const a of attempts) {
+    if (servingModel !== null && a.model !== undefined && a.model !== null && a.model !== servingModel) continue;
+    const cost = costByEndpoint.get(a.endpointId);
+    if (cost === undefined) continue;
+    initial ??= { endpointId: a.endpointId, cost };
+    if (a.outcome === "success" || a.retryStop === "served" || (a.status !== null && a.status >= 200 && a.status < 300)) {
+      served = { endpointId: a.endpointId, cost };
+    }
+  }
+  if (initial === undefined || served === undefined || served.endpointId === initial.endpointId) return undefined;
+  const ratio = served.cost / initial.cost;
+  if (!Number.isFinite(ratio) || ratio <= FAILOVER_PRICE_MULTIPLE_THRESHOLD) return undefined;
+  const rounded = Math.round(ratio * 100) / 100;
+  return rounded > FAILOVER_PRICE_MULTIPLE_THRESHOLD ? rounded : undefined;
+}
+
 export function recordOfFacts(
   facts: RoutingFacts | null,
   levels: readonly PreferenceLevelFacts[],
@@ -1000,6 +1043,7 @@ export function recordOfFacts(
   dispatchSkip?: RoutingDispatchSkip | null,
   poolFallback?: RoutingPoolFallback | null,
   poolRefusal?: RoutingPoolRefusal | null,
+  failoverPriceMultiple?: number,
 ): RequestRoutingRecord | null {
   if (facts === null) return null;
   const live = facts.refused?.kind === "preference" ? {} : { evidence, headReason: headReasonOf(headReason) };
@@ -1013,6 +1057,7 @@ export function recordOfFacts(
       ...(dispatchSkip !== undefined && dispatchSkip !== null ? { dispatchSkip } : {}),
       ...(poolFallback !== undefined && poolFallback !== null ? { poolFallback } : {}),
       ...(poolRefusal !== undefined && poolRefusal !== null ? { poolRefusal } : {}),
+      ...(failoverPriceMultiple === undefined ? {} : { failoverPriceMultiple }),
     },
     confidential,
   );

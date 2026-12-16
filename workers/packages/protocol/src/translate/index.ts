@@ -12,7 +12,7 @@
  */
 import { type Json, type JsonObject, isArray, isObject } from "@gray/json";
 import { type Protocol, isGeneration } from "../types.ts";
-import { type DecodeOptions, decodeRequest, hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features } from "./decode.ts";
+import { type DecodeOptions, decodeRequest, hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features, hasTranslationV6Features } from "./decode.ts";
 import { type EncodeOptions, encodeRequest } from "./encode.ts";
 import { type NamespacedToolName, flattenNamespacedTool } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES } from "./refusal.ts";
@@ -21,7 +21,7 @@ import { Carrier, splitId } from "./carrier.ts";
 
 export { applyOutputCap } from "./encode.ts";
 export { flattenNamespacedTool, type NamespacedToolName };
-export { hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features };
+export { hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features, hasTranslationV6Features };
 export { Refusal, TRANSLATION_CODES, type TranslationCode } from "./refusal.ts";
 export type { ResponseContext } from "./response.ts";
 export { StreamTranslator, TRANSLATOR_CALL_BYTES, TRANSLATOR_OP_BYTES, errorFrame } from "./stream.ts";
@@ -127,6 +127,16 @@ const WITHOUT_V5: DecodeOptions & EncodeOptions = Object.freeze({
 });
 
 /**
+ * What `gray-lane-translation-v6` added, off: a frozen translation passes these so that live defaults never reach it
+ * (standalone Anthropic `output_config.effort` without `thinking`, and `effort: "none"` on verified GPT-5.4+/5.5/5.6/6.x
+ * models).
+ */
+const WITHOUT_V6: DecodeOptions & EncodeOptions = Object.freeze({
+  acceptStandaloneAnthropicEffort: false,
+  acceptGpt6ReasoningNone: false,
+});
+
+/**
  * `gray-lane-translation-v2`'s `translateRequest`, frozen before Responses top-level
  * `client_metadata` was accepted in `gray-lane-translation-v3`.
  */
@@ -136,6 +146,7 @@ export function translateRequestV2(from: Protocol, to: Protocol, body: Json, pat
     acceptGeminiModelFunctionResponse: false,
     acceptResponsesCodexTools: false,
     ...WITHOUT_V5,
+    ...WITHOUT_V6,
   });
 }
 
@@ -150,6 +161,7 @@ export function translateRequestV3(from: Protocol, to: Protocol, body: Json, pat
     acceptGeminiModelFunctionResponse: false,
     acceptResponsesCodexTools: false,
     ...WITHOUT_V5,
+    ...WITHOUT_V6,
   });
 }
 
@@ -164,6 +176,20 @@ export function translateRequestV4(from: Protocol, to: Protocol, body: Json, pat
     acceptGeminiModelFunctionResponse: true,
     acceptResponsesCodexTools: true,
     ...WITHOUT_V5,
+    ...WITHOUT_V6,
+  });
+}
+
+/**
+ * `gray-lane-translation-v5`'s `translateRequest`, frozen before `gray-lane-translation-v6` additions (standalone
+ * Anthropic `output_config.effort` without `thinking`, and `effort: "none"` on verified GPT-5.4+/5.5/5.6/6.x models).
+ */
+export function translateRequestV5(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
+  return runTranslateRequest(from, to, body, pathModel, stream, {
+    acceptClientMetadata: true,
+    acceptGeminiModelFunctionResponse: true,
+    acceptResponsesCodexTools: true,
+    ...WITHOUT_V6,
   });
 }
 

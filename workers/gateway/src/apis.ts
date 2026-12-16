@@ -207,6 +207,8 @@ export class ModelApiRun implements ApiRunCore {
   headReason: string | null = null;
   /** Route class of the active candidate pool for aggregate entry refusal counters. */
   routeClass: EntryRouteClass = "unrouted";
+  /** Number of higher-priced live routes excluded by the default 1.5x price overflow guard. */
+  priceOverflowExcluded = 0;
   /** The probe the admission plan leased for its head (null: none), and whether every candidate was open with none. */
   planProbe: string | null = null;
   planAllOpen = false;

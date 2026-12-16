@@ -18,7 +18,7 @@ import { laneOutcomeWord, laneUpstreamOf, laneUsage, latencyBand, receiptDraft }
 import { planOverlay, planRewrites } from "../lane/plan.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
-import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined, pauseWarmCarry } from "../preference.ts";
+import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined, markSessionUnguarded, pauseWarmCarry } from "../preference.ts";
 import { isolateAccountFaults } from "../account-faults.ts";
 import { isolateDeclines } from "../declines.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
@@ -152,7 +152,12 @@ export function endAttempt(
     if (run.routing.sessionHit && run.routing.sessionRouteFailed && establish && run.routing.routingEvidence !== null) run.routing.routingEvidence = { ...run.routing.routingEvidence, session: { kind: "redraw", reason: "failed" } };
     const sessions = run.deps.sessions ?? isolateSessions(run.deps.cfg);
     clearSessionDeclined(sessions, run.caller.key.workspaceId, run.routing.session.key);
-    sessions.answered(run.caller.key.workspaceId, run.routing.session.key, record.endpointId, prices, attempt.startedAt, run.deps.clock(), idle, establish);
+    const answeredAt = run.deps.clock();
+    const hadPin = !establish && run.routing.sessionEstablishedAt !== null && sessions.get(run.caller.key.workspaceId, run.routing.session.key, answeredAt, idle)?.endpointId === record.endpointId;
+    sessions.answered(run.caller.key.workspaceId, run.routing.session.key, record.endpointId, prices, attempt.startedAt, answeredAt, idle, establish);
+    if (!run.routing.priceOverflowGuarded && !hadPin) {
+      markSessionUnguarded(sessions, run.caller.key.workspaceId, run.routing.session.key, record.endpointId, answeredAt);
+    }
   }
   if (attempt.retest !== undefined && attempt.retest !== null) {
     gates(run).drop(attempt.retest);

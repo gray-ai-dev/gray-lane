@@ -5,6 +5,7 @@
 import { UNROUTED } from "@gray/account";
 import { accountRefused, ApiError, retryAfterSeconds, upstreamUnavailable, type Outcome as RetryOutcome, type Stop } from "@gray/errors";
 import { Dispatcher, noRouteError, recoveryLeftMs, type AttemptEnd } from "../dispatcher.ts";
+import { withPriceOverflowGuidance } from "../routes.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import type { Attempt, ApiRunCore } from "./state.ts";
 import { permitKey } from "./pure.ts";
@@ -113,7 +114,7 @@ export async function stopped(run: ApiRunCore, d: Dispatcher, stop: Stop): Promi
         run.recoveryRetryAfterS = Number(seconds);
         error = error.withRetryAfter(seconds);
       }
-      if (d.tried.attempts === 0) return await unrouted(run, error);
+      if (d.tried.attempts === 0) return await unrouted(run, withPriceOverflowGuidance(error, run.priceOverflowExcluded));
     } else {
       error = noRouteError(d, run.deps.cfg, run.rebuildingEnds === null ? null : Math.max(0, run.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.recoveryEnds, run.deps.clock()));
     }
@@ -122,7 +123,7 @@ export async function stopped(run: ApiRunCore, d: Dispatcher, stop: Stop): Promi
     // `declined`): the inference path alone answers one (`declinedEverywhereAnswer`).
     error = d.lastError()!;
   }
-  return fail(run, error, error.code, null, 0);
+  return fail(run, withPriceOverflowGuidance(error, run.priceOverflowExcluded), error.code, null, 0);
 }
 
 /**

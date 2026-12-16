@@ -2027,6 +2027,7 @@ export {
   AFFINITY_PER_WORKSPACE,
   AFFINITY_WORKSPACES,
   type AffinityMode,
+  type PriceOverflowMode,
   type RelayChangesMode,
   type HeaderSource,
   type MaxPrice,
@@ -2043,6 +2044,13 @@ export {
   takeRequestRouting,
   affinityKey,
 } from "./preferences.ts";
+export {
+  DEFAULT_PRICE_OVERFLOW_MULTIPLE,
+  PRICE_OVERFLOW_BOUNDARY_SLACK,
+  STANDARD_WORKLOAD,
+  standardWorkloadCost,
+  type StandardWorkload,
+} from "./price-band.ts";
 
 export * from "./utility-types.ts";
 export { BUFFERED, isBufferedPoint, type BufferedFigures, type BufferedPoint, type RecordedEstimate } from "@gray/perf-metrics";

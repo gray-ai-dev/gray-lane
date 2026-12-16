@@ -1,4 +1,4 @@
-import { ApiError } from "@gray/errors";
+import { ApiError, catalog } from "@gray/errors";
 import { billsUnits, customerRate, includeRate, rateBound, reserveOutput, tokenRates, within, type BilledInput, type CustomerRate, type RateBound } from "@gray/holds";
 import { parseStrict } from "@gray/json";
 import {
@@ -13,6 +13,8 @@ import {
   structured,
 } from "@gray/protocol";
 import {
+  DEFAULT_PRICE_OVERFLOW_MULTIPLE,
+  PRICE_OVERFLOW_BOUNDARY_SLACK,
   effectiveMetrics,
   excludesEveryRankedCandidate,
   failedConstraint,
@@ -23,8 +25,10 @@ import {
   rankedEstimate,
   relaxedFloor,
   Ranker,
+  workloadCost,
   type Candidate,
   type MaxPrice,
+  type PriceMeter,
   type QuotedPrice,
   type RankingResult,
   type RecordedEstimate,
@@ -37,6 +41,7 @@ import {
   type UtilityInput,
   type UtilityResult,
   type UtilityRoute,
+  type Workload,
 } from "@gray/routing";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { imageUsageKnown as imageGate, poolRoutesOf, trafficEnded } from "@gray/snapshot";
@@ -132,6 +137,72 @@ export const RELAY_VM_UNAVAILABLE = "relay_vm_unavailable";
  * or a failed stack daily check): customer traffic skips it until the next success, while pinned model checks still reach it.
  */
 export const ROUTE_AVAILABILITY_DOWN = "route_availability_down";
+
+/**
+ * The `routing_skipped` reason of a route excluded by the default failover price guard (OD-270, 2026-12-16):
+ * its workload cost exceeds `DEFAULT_PRICE_OVERFLOW_MULTIPLE` (1.5×) of the cheapest eligible route.
+ */
+export const PRICE_OVERFLOW_SKIP = "price_overflow";
+
+const PRICE_OVERFLOW_GUIDANCE =
+  'Higher-priced backup routes (> 1.5x cheapest) were excluded by the default price guard. Retry shortly, enable high-availability overflow on your API key, or send `provider: { "price_overflow": "allow" }`.';
+
+/**
+ * Keeps only routes whose workload cost is at most `multiple` times the cheapest strictly positive route in `anchorRoutes`
+ * of the same price meter (`tokens` or `units`). `anchorRoutes` includes live routes plus transiently unavailable eligible
+ * routes so an outage on the sole low-price provider cannot silently escalate traffic into a higher-priced backup.
+ */
+export function filterByPriceOverflow<T extends { readonly rate: CustomerRate }>(
+  routes: readonly T[],
+  anchorRoutes: readonly { readonly rate: CustomerRate }[],
+  workload: Workload,
+  multiple = DEFAULT_PRICE_OVERFLOW_MULTIPLE,
+  exempt?: (route: T) => boolean,
+): { readonly kept: T[]; readonly excluded: T[] } {
+  const minByMeter = new Map<PriceMeter, number>();
+  for (const anchor of anchorRoutes) {
+    const rp = routePrice(anchor.rate);
+    const cost = workloadCost(rp, workload);
+    if (!Number.isFinite(cost) || cost <= 0) continue;
+    const prev = minByMeter.get(rp.meter);
+    if (prev === undefined || cost < prev) minByMeter.set(rp.meter, cost);
+  }
+  const kept: T[] = [];
+  const excluded: T[] = [];
+  for (const route of routes) {
+    if (exempt?.(route) === true) {
+      kept.push(route);
+      continue;
+    }
+    const rp = routePrice(route.rate);
+    const minCost = minByMeter.get(rp.meter);
+    if (minCost === undefined) {
+      kept.push(route);
+      continue;
+    }
+    const cost = workloadCost(rp, workload);
+    // Tiny relative slack avoids IEEE-754 false rejection at an exact 1.5x boundary.
+    const cap = minCost * multiple * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK);
+    if (Number.isFinite(cost) && cost > cap) excluded.push(route);
+    else kept.push(route);
+  }
+  return { kept, excluded };
+}
+
+/** Retryable 503 returned when every live route exceeds the default 1.5x cheapest-route price guard. */
+export function priceOverflowUnavailableError(): ApiError {
+  return new ApiError(503, "provider_at_capacity")
+    .withRetryAfter(5n)
+    .withMessage(`Low-price providers for this model are temporarily unavailable. ${PRICE_OVERFLOW_GUIDANCE}`);
+}
+
+/** Appends price-guard guidance to retryable capacity/upstream failures when expensive backup routes were held back. */
+export function withPriceOverflowGuidance(error: ApiError, excluded: number): ApiError {
+  if (excluded <= 0 || (error.status !== 429 && error.status !== 502 && error.status !== 503 && error.status !== 504)) return error;
+  const base = error.ownMessage ?? catalog(error.code)[0];
+  if (base.includes("price_overflow")) return error;
+  return error.withMessage(`${base} ${PRICE_OVERFLOW_GUIDANCE}`);
+}
 
 /**
  * The `routing_skipped` reason of a route its model check holds (`modelCheckHeld`: it stands `not_model` or `mixed`):

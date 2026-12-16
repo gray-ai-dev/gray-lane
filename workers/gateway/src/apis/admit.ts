@@ -22,7 +22,7 @@ import { orderPlan, planReasons, steering } from "../plan-order.ts";
 import { planPreference, utilityRefusal } from "../preference.ts";
 import { formulaRefusal, sharesOf } from "../request-routing.ts";
 import { recoveryRefusal, shardRestView } from "../rests.ts";
-import { noteEstimates, orderedOf, rankedFeed, rankedWith, rankingBaseAge, rankKeyOf, rankUtility, preferredAsk, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, screenConstraints, unselectedOf, utilityRoutesOf, type Route, type UtilityAsk } from "../routes.ts";
+import { noteEstimates, orderedOf, rankedFeed, rankedWith, rankingBaseAge, rankKeyOf, rankUtility, preferredAsk, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, screenConstraints, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance, type Route, type UtilityAsk } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { isVideoOfferRoutable, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
 import type { MediaCandidate, Attempt, HeadPermit, ApiRunCore } from "./state.ts";
@@ -238,7 +238,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   // Every route rests or cools down (ranking left them all out for it): the client is told the soonest one may serve,
   // before any hold or permit, as the server's admission tells it when ranking leaves no route (`recovery_refusal`).
   if (plan.length === 0 && (ranking.result.cooldownUntilMs !== undefined || ranking.result.awaitedProbeUntilMs !== undefined)) {
-    return refuse(run, recoveryRefusal(ranking.result.cooldownUntilMs, ranking.result.awaitedProbeUntilMs, clock()), "ranking");
+    return refuse(run, withPriceOverflowGuidance(recoveryRefusal(ranking.result.cooldownUntilMs, ranking.result.awaitedProbeUntilMs, clock()), run.priceOverflowExcluded), "ranking");
   }
   run.steeredAway = steered.blocked;
   for (const block of ordering.steers) run.retryEvents.push({ kind: "account_block_steer", block });

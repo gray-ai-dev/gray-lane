@@ -79,8 +79,10 @@ export interface ReasoningConfig {
 
 /** `ReasoningConfig::requested`: whether the request asks the model to reason. */
 export function reasoningRequested(config: ReasoningConfig): boolean {
-  if (config.effort === "disabled" || config.effort === "none") return false;
-  if (config.effort !== null) return true;
+  if (config.effort !== null) {
+    const effort = config.effort.toLowerCase();
+    return effort !== "disabled" && effort !== "none";
+  }
   return config.budget_tokens !== 0;
 }
 
@@ -805,6 +807,11 @@ export function parseRequest(protocol: Protocol, modelPath: string | null, body:
       if (t !== undefined) {
         object(t, p);
         reasoning = { effort: asStr(get(t, "type")) ?? null, budget_tokens: limit(get(t, "budget_tokens"), "thinking.budget_tokens", p) };
+      } else {
+        const outputEffort = asStr(pointer(body, "/output_config/effort"));
+        if (outputEffort !== undefined) {
+          reasoning = { effort: outputEffort, budget_tokens: null };
+        }
       }
       if (anthropicCacheControls(body).length > 0) cacheHints = { read: true, write: true, key: null };
       break;

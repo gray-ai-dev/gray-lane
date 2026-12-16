@@ -47,15 +47,21 @@ export interface EncodeOptions {
    * such a result.
    */
   readonly geminiFunctionResponseParts?: boolean;
+  /**
+   * To OpenAI Chat or Responses, emit `reasoning_effort: "none"` / `reasoning: { effort: "none" }` when reasoning is
+   * disabled on verified non-mandatory GPT-5.4+/5.5/5.6/6.x models (`gray-lane-translation-v6`, live). `false` keeps
+   * `v2` to `v5` frozen (where only `gpt-5.1`, `gpt-5.2` and `gpt-5.4` emitted `"none"`).
+   */
+  readonly acceptGpt6ReasoningNone?: boolean;
 }
 
 /** `request`: renders the IR as a request body of `to`, or throws a Refusal. */
 export function encodeRequest(to: Protocol, req: Request, options?: EncodeOptions): JsonObject {
   switch (to) {
     case "open_ai_chat":
-      return chat(req, options?.spillToolResultImages ?? true);
+      return chat(req, options?.spillToolResultImages ?? true, options?.acceptGpt6ReasoningNone ?? true);
     case "open_ai_responses":
-      return responses(req);
+      return responses(req, options?.acceptGpt6ReasoningNone ?? true);
     case "anthropic_messages":
       return anthropic(req);
     case "gemini":
@@ -130,7 +136,7 @@ function texts(parts: readonly Part[]): string {
 
 // ------------------------------------------------------------------------------------- Chat ----
 
-function chat(req: Request, spillResultImages: boolean): JsonObject {
+function chat(req: Request, spillResultImages: boolean, acceptGpt6ReasoningNone: boolean): JsonObject {
   dropUnsigned(req, "open_ai_chat");
   droppedSampling(req, ["top_k"]);
   resultErrors(req);
@@ -229,7 +235,7 @@ function chat(req: Request, spillResultImages: boolean): JsonObject {
   }
   if (req.reasoning !== undefined) {
     if (req.reasoning.kind === "disabled") {
-      if (supportsOpenAiReasoningNone(req.model)) o.reasoning_effort = "none";
+      if (supportsOpenAiReasoningNone(req.model, acceptGpt6ReasoningNone)) o.reasoning_effort = "none";
       else req.dropped.add("reasoning");
     } else {
       o.reasoning_effort = reasoningEffort(req.reasoning) ?? null;
@@ -277,9 +283,25 @@ function validateToolNames(req: Request, pattern: RegExp): void {
   }
 }
 
-/** OpenAI models verified to accept `reasoning_effort: "none"` / `reasoning.effort: "none"` (CI-21). */
-function supportsOpenAiReasoningNone(model: string): boolean {
-  return /^(?:openai\/)?gpt-5\.(?:1|2|4)(?:-\d{4}-\d{2}-\d{2})?$/i.test(model);
+/** OpenAI models verified to accept `reasoning_effort: "none"` / `reasoning.effort: "none"` in v2..v5 (CI-21). */
+const OPENAI_REASONING_NONE_V5 = /^(?:openai\/)?gpt-5\.(?:1|2|4)(?:-\d{4}-\d{2}-\d{2})?$/i;
+
+/**
+ * Additional non-mandatory OpenAI GPT-5.4+/5.5/5.6/6.x models verified to accept `effort: "none"` (`gray-lane-translation-v6`).
+ * Mandatory-reasoning variants (such as `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra`,
+ * `gpt-5.4-pro`, `gpt-5.5-pro`) reject `"none"` and are excluded.
+ */
+const OPENAI_REASONING_NONE_V6_ONLY =
+  /^(?:openai\/)?(?:gpt-5\.4-(?:mini|nano)|gpt-5\.5|gpt-5\.6-(?:luna|terra|sol|cyber)(?:-pro)?|gpt-6-(?:luna|sol)(?:-pro)?|gpt-6\.1-terra)(?:-\d{4}-\d{2}-\d{2})?$/i;
+
+/** Whether `model` gains `effort: "none"` support in `gray-lane-translation-v6` (and did not have it in v2..v5). */
+export function supportsOpenAiReasoningNoneV6Only(model: string): boolean {
+  return OPENAI_REASONING_NONE_V6_ONLY.test(model);
+}
+
+/** OpenAI models verified to accept `reasoning_effort: "none"` / `reasoning.effort: "none"`. */
+function supportsOpenAiReasoningNone(model: string, acceptV6: boolean): boolean {
+  return OPENAI_REASONING_NONE_V5.test(model) || (acceptV6 && OPENAI_REASONING_NONE_V6_ONLY.test(model));
 }
 
 function putNumber(o: JsonObject, key: string, v: JsonNumber | undefined): void {
@@ -297,7 +319,7 @@ function responsesParts(parts: readonly Part[]): JsonObject[] {
   return out;
 }
 
-function responses(req: Request): JsonObject {
+function responses(req: Request, acceptGpt6ReasoningNone: boolean): JsonObject {
   dropUnsigned(req, "open_ai_responses");
   droppedSampling(req, ["seed", "presence_penalty", "frequency_penalty", "top_k"]);
   resultErrors(req);
@@ -389,7 +411,7 @@ function responses(req: Request): JsonObject {
   }
   if (req.reasoning !== undefined) {
     if (req.reasoning.kind === "disabled") {
-      if (supportsOpenAiReasoningNone(req.model)) o.reasoning = { effort: "none" };
+      if (supportsOpenAiReasoningNone(req.model, acceptGpt6ReasoningNone)) o.reasoning = { effort: "none" };
       else req.dropped.add("reasoning");
     } else {
       o.reasoning = { effort: reasoningEffort(req.reasoning) ?? null, summary: "auto" };

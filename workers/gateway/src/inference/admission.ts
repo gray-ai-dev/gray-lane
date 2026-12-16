@@ -23,7 +23,7 @@ import { withheldTiming } from "../withheld.ts";
 import { safeAmount } from "../money.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { shardRestView } from "../rests.ts";
-import { type Route, type UtilityAsk, priceRoutes, pricingRefusalError, preferredAsk, prefersAny, rankKeyOf, relaxedAsk, screenConstraints, utilityRoutesOf } from "../routes.ts";
+import { PRICE_OVERFLOW_SKIP, type Route, type UtilityAsk, filterByPriceOverflow, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, preferredAsk, prefersAny, rankKeyOf, relaxedAsk, screenConstraints, utilityRoutesOf } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
@@ -31,7 +31,7 @@ import { geminiCapRequired, stackCapRequired } from "./errors.ts";
 import { admissionTiming, releaseDetail, releaseHold, releasingHold, timing } from "./hold.ts";
 import { poolRefused, poolUnavailable } from "./pool-unavailable.ts";
 import { inspected, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
-import { type RankInput, type RankedPlan, preferenceRefusedFactsOf, rankedParams, rankPlan } from "./ranking.ts";
+import { type RankInput, type RankedPlan, pinnedSessionEndpointForPriceGuard, preferenceRefusedFactsOf, rankedParams, rankPlan } from "./ranking.ts";
 import { upstreamPromptUnits } from "./request-body.ts";
 import { type SizingRun, admitRefusal, pricingOptionsFor, size } from "./sizing.ts";
 import { stackPlan } from "./stack-peer.ts";
@@ -48,7 +48,7 @@ export interface AdmissionRun extends DispatchRun, SizingRun {}
 
 /** The routes a model is admitted from: its native routes, or a translation's, priced with its target. */
 type Eligible =
-  | { readonly kind: "native"; readonly records: readonly RouteRecord[] }
+  | { readonly kind: "native"; readonly records: readonly RouteRecord[]; readonly priceFloorAnchors?: readonly RouteRecord[] }
   | { readonly kind: "priced"; readonly routes: Route[]; readonly bound: RateBound; readonly toolReserve: bigint; readonly features: RequestedPricingFeatures };
 
 /** Routes as priced: the routes, the rates the hold is bounded at, and their tool reserve. */
@@ -165,7 +165,7 @@ export async function admitPlanned(
   const protocol = run.protocol;
   const keys = await requestKeys(run, key);
   if (keys instanceof ApiError) return final(refuse(run, keys, "idempotency"));
-  const priced = await pricedRoutes(run, snapshot, parsed, canonical, eligible, billed, keys.requestKey);
+  const priced = await pricedRoutes(run, snapshot, key.workspaceId, parsed, canonical, eligible, billed, keys.requestKey);
   if ("kind" in priced) return priced;
   const untrusted = trustRequest(run, parsed, canonical);
   if (untrusted !== null) return untrusted;
@@ -288,6 +288,7 @@ async function requestKeys(run: AdmissionRun, key: KeyRecord): Promise<Pick<Admi
 async function pricedRoutes(
   run: AdmissionRun,
   snapshot: GatewaySnapshot,
+  workspaceId: string,
   parsed: ParsedRequest,
   canonical: CanonicalRequest,
   eligible: Eligible,
@@ -334,6 +335,57 @@ async function pricedRoutes(
     initialRoutes = priced.routes;
     initialBound = priced.bound;
     initialToolReserve = priced.toolReserve;
+    // Default failover price guard (OD-270, 2026-12-16): bound public routing to <= 1.5x the cheapest eligible
+    // route's workload cost unless the caller opted into `price_overflow: "allow"` or stated an explicit price
+    // cap or provider selection. Re-pricing the kept routes also shrinks the pre-hold `bound` accordingly.
+    if (
+      run.facts.privatePoolId === null &&
+      !run.caller.modelCheck &&
+      !run.admitting.pinned &&
+      run.routing.poolFallbackCap === null &&
+      run.routing.preference.priceOverflowGuardActive(run.routing.routingParams.maxPriceMultiple !== null)
+    ) {
+      run.routing.priceOverflowGuarded = true;
+      const anchorRecords = eligible.priceFloorAnchors ?? [];
+      const anchorRoutes =
+        anchorRecords.length === 0
+          ? []
+          : (() => {
+              const ap = priceRoutes(
+                anchorRecords,
+                billed(),
+                feeBps,
+                run.routing.preference.maxPrice,
+                pricingOptionsFor(run, snapshot, canonical.model, anchorRecords, units, features, compacts, upstreamProto),
+              );
+              return ap.ok ? ap.routes : [];
+            })();
+      const pinnedEndpoint = pinnedSessionEndpointForPriceGuard(run, snapshot, workspaceId, initialRoutes);
+      const overflow = filterByPriceOverflow(
+        initialRoutes,
+        [...initialRoutes, ...anchorRoutes],
+        run.routing.routingParams.workload,
+        undefined,
+        pinnedEndpoint === null ? undefined : (r) => r.record.endpointId === pinnedEndpoint,
+      );
+      if (overflow.excluded.length > 0) {
+        run.routing.priceOverflowExcluded = overflow.excluded.length;
+        for (const r of overflow.excluded) run.admitting.skippedRoutes.push({ endpointId: r.record.endpointId, reason: PRICE_OVERFLOW_SKIP });
+        if (overflow.kept.length === 0) return unserved(run, priceOverflowUnavailableError(), "pricing");
+        const keptRecords = overflow.kept.map((r) => r.record);
+        const repriced = priceRoutes(
+          keptRecords,
+          billed(),
+          feeBps,
+          run.routing.preference.maxPrice,
+          pricingOptionsFor(run, snapshot, canonical.model, keptRecords, units, features, compacts, upstreamProto),
+        );
+        if (!repriced.ok) return unserved(run, pricingRefusalError(repriced), "pricing");
+        initialRoutes = repriced.routes;
+        initialBound = repriced.bound;
+        initialToolReserve = repriced.toolReserve;
+      }
+    }
   } else {
     initialRoutes = eligible.routes;
     initialBound = eligible.bound;

@@ -20,7 +20,7 @@
 import { requestDialectEvent } from "@gray/attest";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { GRAY_BEDROCK_CONVERSE_V1, bedrockModelCommitment, encodeConverseV1 } from "@gray/lane";
+import { GRAY_BEDROCK_CONVERSE_V2, bedrockDialectPolicyForRequest, bedrockModelCommitment, encodeConverseV1, encodeConverseV2 } from "@gray/lane";
 import { bedrockHost, bedrockModelKind, bedrockModelSegment, upstreamDialect } from "@gray/snapshot";
 import { EGRESS_HEADER, EGRESS_OWN_HEADER } from "../hooks.ts";
 import { type AnswerContext, type BedrockAnswerCode, bedrockErrorResponse, converseJsonAnswer, converseStreamAnswer } from "./answer.ts";
@@ -77,13 +77,14 @@ export type BedrockForwarded =
  * named by its salted commitment only (option (a) of the design adjustments, section 7, ruled 2026-12-15).
  */
 export function bedrockForwarded(responses: Uint8Array, route: { readonly upstreamModel: string }, salt: Uint8Array): BedrockForwarded {
-  const encoded = encodeConverseV1(responses);
+  const declaredIn = bedrockDialectPolicyForRequest(responses);
+  const encoded = declaredIn === GRAY_BEDROCK_CONVERSE_V2 ? encodeConverseV2(responses) : encodeConverseV1(responses);
   if (!encoded.ok) return { ok: false, code: encoded.code, param: encoded.param };
   // Keyed by the endpoint's commitment salt, which the console derives from Gray's master key and seals to the entry
   // beside the key, so the commitment cannot be searched from the account number and survives key rotation (the owner's
   // ruling of 2026-12-15).
   const commitment = bedrockModelCommitment(route.upstreamModel, salt);
-  const event = requestDialectEvent({ dialect: "bedrock_converse", dropped: encoded.dropped, upstreamModelCommitment: commitment, declaredIn: GRAY_BEDROCK_CONVERSE_V1 });
+  const event = requestDialectEvent({ dialect: "bedrock_converse", dropped: encoded.dropped, upstreamModelCommitment: commitment, declaredIn });
   return { ok: true, bytes: encoded.bytes, event };
 }
 
