@@ -246,13 +246,17 @@ export function laneAppendReserve(run: SizingRun, routes: readonly Route[]): big
 
 /**
  * The output cap the hold covers (`Hold.requestedCap`) for a stack relay's routes. Gray writes nothing
- * into a stack relay's body (S23), and the relay may write its route's cap member anywhere up to the cap
- * its config states, or keep the client's (S18: egress allows 1..max). The route cap is the model's own
- * longest output, so the vendor cannot answer past it: the hold assumes at most the route cap, the
- * larger of it and the request's own, and the route cap alone for a request that states none. A route
- * with no cap and a request with none leave the hold at the model's whole output, which `admit` refuses
- * when the hold cannot cover it; `usage_exceeds_bound` stays the backstop at settlement. Other routes:
- * the request's own.
+ * into a stack relay's body (S23). When the client states its own cap, egress S32
+ * (`deploy/tee/egress/stack_check.go`) forbids raising the forwarded cap past the client's value (the
+ * relay may keep it unchanged, even above the route's cap, or lower it to `1..min(cap.max, stated)`),
+ * and settlement bounds billing at the client's cap (`OUTPUT_OVERRUN=charge_limit`, refusing reports
+ * past the cap plus the route's output allowance uncharged). The hold therefore uses the client's
+ * stated cap as-is (clamped to the context window by `holdBounds`, matching direct routes).
+ *
+ * When the request states no cap, the relay may insert its route's cap member up to `cap.max` (S18),
+ * so the hold takes the largest candidate route cap. A route with no cap and a request with none leave
+ * the hold at the model's whole output, which `admit` refuses when the hold cannot cover it;
+ * `usage_exceeds_bound` stays the backstop at settlement. Other routes: the request's own.
  *
  * An entry reads no relay config (`stackPlan`), so it computes the cap the route's stack VM gives it the way the VM
  * does (`stack-document.ts` `stackCapOf`): the requested model's `longestOutput` in the snapshot, which the VM's
@@ -260,7 +264,7 @@ export function laneAppendReserve(run: SizingRun, routes: readonly Route[]): big
  * request is held and refused as above.
  */
 export function stackRequestedCap(run: SizingRun, routes: readonly Route[], stated: number | undefined, models: GatewaySnapshot["models"]): number | undefined {
-  if (run.lane === null) return stated;
+  if (run.lane === null || stated !== undefined) return stated;
   let relay: number | undefined;
   for (const route of routes) {
     if (!stackRoute(run, route.record)) continue;
@@ -270,8 +274,7 @@ export function stackRequestedCap(run: SizingRun, routes: readonly Route[], stat
     const cap = stackCapOf(route.record.protocol as LaneProtocol, models[route.record.model]?.longestOutput);
     if (cap !== null && (relay === undefined || cap.max > relay)) relay = cap.max;
   }
-  if (relay === undefined) return stated;
-  return stated === undefined ? relay : Math.max(stated, relay);
+  return relay;
 }
 
 /**

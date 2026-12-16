@@ -185,6 +185,7 @@ export {
   type StackRewritten,
 } from "./response-rewrites.ts";
 export { GRAY_CLIENT_HEADER, RESPONSE_REWRITES_V2_LANE_VERIFY, grayClientMarker, markerKnowsResponseRewritesV2, markerLaneVerifyVersion } from "./client-marker.ts";
+export { BEDROCK_REGIONS, isBedrockRuntimeHost } from "./bedrock-regions.ts";
 export {
   MAX_VIDEO_PROVIDER_ID_LENGTH,
   VIDEO_OBJECT_MAX_DEPTH,

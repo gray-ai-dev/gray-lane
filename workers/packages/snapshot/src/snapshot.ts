@@ -543,6 +543,8 @@ export interface AuthRow {
   readonly expires_at: number | null;
   /** True when `workspace_card_controls.keys_frozen_at IS NOT NULL` for `workspace_id` (P1-091 single owner). */
   readonly workspace_keys_frozen?: boolean;
+  /** `control_keys.owner_kind` ('user' or 'workspace', migration 0200); omitted or any other value reads as 'user'. */
+  readonly owner_kind?: string;
 }
 
 export interface EndpointRowRaw {
@@ -732,8 +734,14 @@ export interface SnapshotReader {
   signedSnapshots(workspaces: readonly string[]): Promise<readonly { readonly workspace_id: string; readonly signed: string; readonly sequence: number }[]>;
   /** The stored credentials of (workspace, endpoint, generation), only where the endpoint is enabled and not paused, quarantined or revoked; base64. */
   credentials(bindings: readonly { readonly workspace: string; readonly endpoint: string; readonly generation: number }[]): Promise<readonly { readonly id: string; readonly workspace_id: string; readonly generation: number; readonly credential: string }[]>;
-  /** For each holder, in order: its workspace's preferences, or null when the holder has no active membership (`preferences_for`'s Forbidden). */
-  preferences(holders: readonly { readonly user_id: string; readonly workspace_id: string }[]): Promise<readonly ({ readonly region: string; readonly low_balance_microusd: number | null } | null)[]>;
+  /**
+   * For each holder, in order: its workspace's preferences, or null when the holder is not authorized to read them
+   * (`preferences_for`'s Forbidden). A workspace-owned key (`workspace_owned: true`) authorizes against the workspace's
+   * active state without requiring its creator to remain in `control_members`.
+   */
+  preferences(
+    holders: readonly { readonly user_id: string; readonly workspace_id: string; readonly workspace_owned?: boolean }[],
+  ): Promise<readonly ({ readonly region: string; readonly low_balance_microusd: number | null } | null)[]>;
   routingDefaults(): Promise<readonly { readonly workspace_id: string; readonly routing: string }[]>;
   /** The stored translation policy's document (`translation_policy`, id 1), or null when none is stored. */
   translationPolicy(): Promise<string | null>;
@@ -1567,21 +1575,29 @@ export async function buildSnapshotAuth(
   const nowMs = typeof now === "function" ? now() : now;
   const at = Math.floor(nowMs / 1000);
   const keys: SnapshotKey[] = [];
+  const workspaceOwnedKeys = new WeakSet<SnapshotKey>();
   for (const row of auth.rows) {
     const read = authRecord(row);
     if ("skipped" in read) onSkip(read.skipped);
-    else keys.push(read.key);
+    else {
+      keys.push(read.key);
+      if (row.owner_kind === "workspace") workspaceOwnedKeys.add(read.key);
+    }
   }
   keys.sort((a, b) => byText(a.tokenHash, b.tokenHash));
   // The workspace row of every key's workspace: its home region, which every caller of its account root names.
   const keyWorkspaces = [...new Set(keys.map((k) => k.workspaceId))].sort(byText);
   // Each customer workspace's preferences, read as the first usable key's holder may read them.
-  const holders: { user_id: string; workspace_id: string }[] = [];
+  const holders: { user_id: string; workspace_id: string; workspace_owned?: boolean }[] = [];
   const seen = new Set<string>();
   for (const k of keys) {
     if (keyRefusal(k, at) !== null || seen.has(k.workspaceId)) continue;
     seen.add(k.workspaceId);
-    holders.push({ user_id: k.userId, workspace_id: k.workspaceId });
+    holders.push(
+      workspaceOwnedKeys.has(k)
+        ? { user_id: k.userId, workspace_id: k.workspaceId, workspace_owned: true }
+        : { user_id: k.userId, workspace_id: k.workspaceId },
+    );
   }
   // The content recipients of every workspace with a usable key, and of the anonymous scope (content.md 2.6).
   const usable = [...new Set(keys.filter((k) => keyRefusal(k, at) === null).map((k) => `workspace:${k.workspaceId}`))].sort(byText);

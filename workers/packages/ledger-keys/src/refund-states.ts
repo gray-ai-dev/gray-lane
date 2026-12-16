@@ -101,6 +101,7 @@ export type CreditRefundMismatchOutcome = (typeof CREDIT_REFUND_MISMATCH_OUTCOME
 export const CREDIT_REFUND_ABSORBED_REASONS = [
   "duplicate_client_key",
   "answer_withheld",
+  "vm_platform_failure",
 ] as const;
 export type CreditRefundAbsorbedReason = (typeof CREDIT_REFUND_ABSORBED_REASONS)[number];
 

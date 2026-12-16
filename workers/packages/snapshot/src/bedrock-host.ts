@@ -1,42 +1,22 @@
 /**
  * Amazon Bedrock's runtime API as a Direct API upstream (docs/design/lane-provider-routes.md section 4.1):
  * which base URLs name it, which `upstream_model` values a mapping on it may hold, and the one path with an encoded
- * slash the entry and gray-egress let through for it. This file imports nothing, so the console, the entry, the
- * frontend and egress's parity test read one copy (endpoint-route-target.ts and endpoint-route.ts re-export it).
+ * slash the entry and gray-egress let through for it. Its one import is @gray/lane's region list, by a relative path to
+ * a file that imports nothing, so the console, the entry, the frontend and egress's parity test read one copy
+ * (endpoint-route-target.ts and endpoint-route.ts re-export it).
  *
  * v1 knows `bedrock-runtime.<region>.amazonaws.com` in the commercial partition only. `bedrock-mantle` (outside model
  * invocation logging), `.amazonaws.com.cn` and the `-gov` regions (other ARN partitions and account systems) are left
  * out. The dialect is derived from the base URL when it is read: no client or provider names it, and nothing stores it.
  */
 
+import { BEDROCK_REGIONS } from "../../lane/src/bedrock-regions.ts";
+
 /**
- * The commercial (`aws` partition) regions a Bedrock base URL may name. A list of data, kept by hand: a region missing
- * here only keeps a provider from registering until it is added, and every name on it is under amazonaws.com. Egress
- * holds the same list (deploy/tee/egress/bedrock_routes.go `bedrockRegions`), and its test reads this one.
+ * The commercial (`aws` partition) regions a Bedrock base URL may name: @gray/lane bedrock-regions.ts, the one list
+ * (gray-lane-verify checks a Bedrock attempt's host against it; egress's `bedrockRegions` is held to it by its test).
  */
-export const BEDROCK_REGIONS: readonly string[] = Object.freeze([
-  "us-east-1",
-  "us-east-2",
-  "us-west-1",
-  "us-west-2",
-  "ca-central-1",
-  "sa-east-1",
-  "eu-central-1",
-  "eu-central-2",
-  "eu-north-1",
-  "eu-south-1",
-  "eu-south-2",
-  "eu-west-1",
-  "eu-west-2",
-  "eu-west-3",
-  "ap-northeast-1",
-  "ap-northeast-2",
-  "ap-northeast-3",
-  "ap-south-1",
-  "ap-south-2",
-  "ap-southeast-1",
-  "ap-southeast-2",
-]);
+export { BEDROCK_REGIONS };
 
 /** The only upstream dialect v1 knows: Responses requests carried to Bedrock's Converse API. */
 export type UpstreamDialect = "bedrock_converse";

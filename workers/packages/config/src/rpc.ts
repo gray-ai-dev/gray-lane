@@ -118,7 +118,7 @@ export const RPC_SURFACES = {
     target: "RoundDO",
     kind: "object",
     callers: ["console", "jobs"],
-    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "registrarAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk", "backfillPromoReceived", "burst", "ledgerScope", "walletBalances"],
+    calls: ["ensure", "wake", "status", "putStatistics", "debtMode", "view", "providerBalance", "grantsAvailable", "registrarAvailable", "fundStatus", "cancelGrantFunding", "handGrantToMinter", "retryGrantMint", "runDue", "mintCaps", "verifyCardMintRevertFinalized", "verifyMintAbsentFinalized", "reopenRejectedDepositMint", "cancelPausedCardMint", "roundPreflight", "resumeHaltedRound", "clearLedgerChainHalt", "confirmIncompletePayoutChunk", "rotatePendingProviderSalt", "backfillPromoReceived", "burst", "ledgerScope", "walletBalances"],
   },
   contentUpkeep: {
     callee: "jobs",
@@ -347,6 +347,9 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   "round.resumeHaltedRound": "console/test/workerd/ops-ledger-unhalt.test.ts > a gray-jobs of a release before resumeHaltedRound: 503 credit_unavailable, audit records refused",
   "round.clearLedgerChainHalt": "console/test/workerd/ops-ledger-unhalt.test.ts > a gray-jobs of a release before clearLedgerChainHalt: 503 credit_unavailable, audit records refused",
   "round.confirmIncompletePayoutChunk": "console/test/workerd/ops-ledger-unhalt.test.ts > a gray-jobs of a release before confirmIncompletePayoutChunk: 503 credit_unavailable, audit records refused",
+  // Audited pending-provider salt rotation (audit 4 A-06): an older gray-jobs lacks it and the console answers 503
+  // credit_unavailable with nothing changed.
+  "round.rotatePendingProviderSalt": "console/test/workerd/ops-provider-salt-rotation.test.ts > a gray-jobs of a release before rotatePendingProviderSalt: 503 credit_unavailable, audit records refused",
   // Paused card-order manual ops refund routes unsubmitted mint cancellation through jobs' `mints` object
   // (`cancelPausedCardMint`, D-12): an older gray-jobs lacks the method and console fails closed with 503 credit_unavailable.
   "round.cancelPausedCardMint": "console/test/workerd/card-orders.test.ts > a gray-jobs of a release before cancelPausedCardMint: 503 credit_unavailable, nothing written",

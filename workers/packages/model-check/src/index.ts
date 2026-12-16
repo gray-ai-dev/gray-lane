@@ -6,7 +6,9 @@
  *
  * A detection method keeps the contract `CheckMethod`: it folds its rounds into a state of its own and assesses it.
  * ModelTrace (@gray/modeltrace `modelTraceMethod`) is the first. A route's standing is its methods' fused (`fuse`): the
- * worst finding of its verdict methods. Public and provider APIs serialize only `publicAssessment`. A route's history is
+ * worst finding of its verdict methods, which every reader but an operator sees through the publish gate (`review.ts`:
+ * an adverse finding only once an operator confirmed it, ruled 2026-12-15). Public and provider APIs serialize only
+ * `publicAssessment`. A route's history is
  * kept by UTC hour (`addCheck`) and read as a strip (`hourSummaries`). Also here: the pacing of active-probe rounds
  * (`recheckAt`, `nextRoundDue`, ...), the binomial arithmetic count-based methods share, and the built-in model-check
  * identity (also the subpath `@gray/model-check/identity`).
@@ -53,6 +55,21 @@ export {
 } from "./assessment.ts";
 export { addCheck, decodeRounds, emptyHour, HOUR_MS, hourStartMs, hourSummaries, type HourCheck } from "./hours.ts";
 export { fuse, type MethodEntry } from "./fuse.ts";
+export {
+  awaitingReview,
+  isAdverse,
+  publishedAssessment,
+  publishedVerdict,
+  REVIEW_ACTIONS,
+  REVIEW_DISMISS_MS,
+  REVIEW_STATES,
+  reviewAfterRound,
+  reviewRefusal,
+  type AdverseStatus,
+  type ReviewAction,
+  type ReviewState,
+  type RouteReview,
+} from "./review.ts";
 export {
   DAY_MS,
   DEFAULT_INTERVAL_MS,

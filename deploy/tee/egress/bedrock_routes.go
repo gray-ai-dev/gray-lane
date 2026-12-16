@@ -13,8 +13,9 @@ import (
 // egress_path_refused (hasEncodedSeparator). This is the twin of @gray/snapshot bedrock-host.ts
 // (`bedrockEncodedArnPath`); both read the shared cases in test/egress-path-parity.json.
 
-// bedrockRegions is @gray/snapshot's BEDROCK_REGIONS (workers/packages/snapshot/src/bedrock-host.ts): the commercial
-// regions a Bedrock runtime host may name. TestBedrockRegionsMatchSnapshot holds the two lists equal.
+// bedrockRegions is @gray/lane's BEDROCK_REGIONS (workers/packages/lane/src/bedrock-regions.ts, re-exported by
+// @gray/snapshot bedrock-host.ts): the commercial regions a Bedrock runtime host may name. gray-lane-verify reads the
+// same list. TestBedrockRegionsMatchSnapshot holds the two lists equal.
 var bedrockRegions = []string{
 	"us-east-1",
 	"us-east-2",

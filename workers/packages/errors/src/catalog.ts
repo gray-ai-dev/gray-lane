@@ -211,7 +211,7 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   // A confidential-lane relay is checked by the lane, never probed (@gray/control LANE_PROBE_RULE).
   [["lane_relay_not_probed"], "A confidential-lane endpoint is verified by attestation and signatures in the lane, not by a console probe or benchmark: it accepts no probe and no benchmark.", null],
   [["provider_probe_price_required"], "This probe needs the provider's price first: its check buys a generation or is billed per unit, and Gray counts every check against the workspace's daily check budget. Send `prices`.", null],
-  [["provider_check_budget_exhausted"], "The workspace's daily check budget cannot cover this probe, so nothing was sent. If a lower voluntary cap is set below the automatic cap ($2/day minimum, or 1% of the workspace's last 24 hours of billed earnings), raise it up to the automatic cap; otherwise wait until 00:00 UTC or until 24-hour billed earnings grow, or contact Gray operations for a higher floor. `GET /v1/provider-setup/status` shows what is left.", "provider_setup"],
+  [["provider_check_budget_exhausted"], "The workspace's daily check budget cannot cover this probe, so nothing was sent. If a lower voluntary cap is set below the automatic cap ($10/day minimum, or 1% of the workspace's last 24 hours of billed earnings), raise it up to the automatic cap; otherwise wait until 00:00 UTC or until 24-hour billed earnings grow, or contact Gray operations for a higher floor. `GET /v1/provider-setup/status` shows what is left.", "provider_setup"],
 ];
 
 const TABLE: ReadonlyMap<string, readonly [string, Help | null]> = new Map(ENTRIES.flatMap(([codes, text, help]) => codes.map((code) => [code, [text, help]] as const)));

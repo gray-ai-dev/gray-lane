@@ -34,6 +34,8 @@ export const USAGE_DOMAIN = "gray.usage.v1";
 export const EVIDENCE_DOMAIN = "gray.evidence.v1";
 /** Domain of a provider's credit address (PROVIDER_ADDRESS_DOMAIN). */
 export const PROVIDER_ADDRESS_DOMAIN = "gray.credit.provider.v1";
+/** Domain of Gray-absorbed charge refund ids (withheld answers and Gray-side VM deploy failures). */
+export const WITHHELD_REFUND_DOMAIN = "gray.refund.withheld.v1";
 /** The largest micro-USD amount the ledger takes, 2^53 - 1 (credit.rs MAX_AMOUNT_MICROUSD). */
 export const MAX_AMOUNT_MICROUSD = Number.MAX_SAFE_INTEGER;
 
@@ -84,6 +86,18 @@ export function evidenceHash(evidence: string | null): string {
 /** The id of a request's provider accrual (supply.rs `accrual_id`): `accrual:` and the request key. */
 export function accrualId(requestKey: string): string {
   return `accrual:${requestKey}`;
+}
+
+/**
+ * Deterministic refund id for a Gray-absorbed single-charge refund (withheld answers, migration 0038,
+ * and Gray-side prepaid VM deploy failures): keccak256("gray.refund.withheld.v1" || requestKey || 0x00 || requestAt).
+ * Shared by gray-console and gray-jobs so whichever side registers the refund first produces the same id.
+ */
+export function withheldRefundId(requestKey: string, requestAt: number): string {
+  if (!HASH32.test(requestKey) || !Number.isSafeInteger(requestAt) || requestAt < 0) {
+    throw new RangeError("withheldRefundId requires a canonical 32-byte requestKey and non-negative integer requestAt");
+  }
+  return hex0x(keccak(ENCODER.encode(WITHHELD_REFUND_DOMAIN), ENCODER.encode(requestKey), new Uint8Array([0]), ENCODER.encode(String(requestAt))));
 }
 
 /** `credit_provider_address` (credit.rs): the last 20 bytes of keccak256(domain || salt || workspace). */
