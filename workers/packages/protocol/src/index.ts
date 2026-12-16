@@ -122,6 +122,7 @@ export {
   type DisconnectSettlementAction,
   type DisconnectSettlementInput,
   type OutputLimit,
+  type OutputOverrun,
   type PartialProducedUsage,
   type Settlement,
   ContentStartObserver,
@@ -131,7 +132,10 @@ export {
   bufferedSettlement,
   carriesContent,
   carriesFinalUsage,
+  chargedAtLimit,
+  checkOutputHardLimit,
   checkOutputLimit,
+  outputHardBound,
   disconnectSettlementDecision,
   extractAnthropicMessageStartInputUsage,
   isTerminalEvent,
@@ -141,11 +145,14 @@ export {
   reasoningSignal,
   streamSettlement,
 } from "./relay.ts";
+export { CONVERSATION_TEXT_KEYS, ConversationTextScan, MAX_COUNTED_KEYS } from "./conversation-text.ts";
 export {
   UTF8_BYTES_PER_TOKEN,
   buildNativeUsageObject,
   clampTokensToBound,
   countCanonicalRequestInputTokens,
+  responsesCarriedInputTokens,
+  responsesOutputTextBytes,
   tokensFromUtf8Bytes,
 } from "./token-count.ts";
 export {

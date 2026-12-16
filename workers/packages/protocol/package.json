@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@gray/json": "0.0.0",
-    "@noble/hashes": "2.4.0",
+    "@noble/hashes": "2.5.0",
     "@scure/base": "2.4.0",
     "@streamparser/json": "0.0.26",
     "image-size": "2.3.0",

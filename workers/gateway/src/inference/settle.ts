@@ -252,6 +252,9 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
   const appliedTier = resolveAppliedServiceTier(run.settlement.pricingFeatures.serviceTier, billingMeta?.reportedTier ?? null);
   let tokens = settlement.tokens;
   let effectiveRawUsage = rawUsage;
+  // Charged at the client's cap (OUTPUT_OVERRUN charge_limit): the evidence keeps the usage the upstream reported and
+  // states the cap it was billed at (`output_cap`), which the ledger accepts only for exactly that difference.
+  const outputCap = "cappedFrom" in settlement ? tokens.output : undefined;
   const lcThreshold = quoteLongContextThreshold(route.record.quote, appliedTier);
   // B3: an estimated/counted input token count must NEVER trigger the long-context pricing tier.
   const allowLongContext = !estimatedInput;
@@ -275,6 +278,11 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
     }
   }
   // A route that prices image or audio tokens apart bills each modality at its own rate (`prices_modalities`).
+  // Its counters are read from the raw usage there, so an answer that passed the request's cap (OUTPUT_OVERRUN
+  // charge_limit) is not billed at the cap on it: it is refused, as under refuse, and never billed past the cap.
+  if (pricesModalities(priced.supplierMedia) && "cappedFrom" in settlement) {
+    return finishFailed(run, attempt, { kind: "output_over_limit", reason: `${settlement.cappedFrom} output tokens reported, above the ${tokens.output} the request allowed, on a route that prices image or audio output apart` }, rawUsage);
+  }
   if (pricesModalities(priced.supplierMedia)) return settleModalities(run, a, attempt, effectiveRawUsage ?? null, priced.supplierMedia, billingMeta, streamReleased, earlyDisconnectPartial, estimatedInput, estimatedOutput);
   // Money arithmetic is exact on safe integers only (docs/cloudflare-native.md 6.2); the ledger's own
   // range is i64 (inference.rs `checked`: "a usage counter is above the ledger's range").
@@ -387,6 +395,7 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
       ...(appliedLongContext ? { longContext: true } : {}),
       ...(activeTools.length > 0 ? { toolCalls, supplierToolPrices, customerToolPrices } : {}),
       ...(capped.length > 0 ? { toolCallMaxUses: toolMaxUses } : {}),
+      ...(outputCap === undefined ? {} : { outputCap }),
     },
     cost,
   );

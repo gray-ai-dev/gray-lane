@@ -34,7 +34,7 @@ import { routeClassOfRoutes } from "../lane/observability.ts";
 import { failureNames } from "../lane/run-common.ts";
 import { generationPriceOf } from "../money.ts";
 import { parseCountBodyHeld } from "../parse.ts";
-import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
+import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUpFront, trustedRoute } from "../preference.ts";
 import { noProvider, resolveAnthropicBareModel, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
 import { CLIENT_NOT_ACCEPTED, rankDetailed, regionMatches, releaseOutdated, withinMaxPrice, type Route } from "../routes.ts";
@@ -330,7 +330,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     registeredOf(snapshot),
     live,
     refsOf,
-    verifiableRoute,
+    trustedRoute({ atLane: run.lane !== null, nowMs: now }),
     unverifiable(run.lane !== null, laneServes(snapshot, [model], run.protocol, now)),
   );
   if (!admitted.ok) {

@@ -43,6 +43,7 @@ export interface StructuredLogInput {
   readonly level?: unknown;
   readonly event?: unknown;
   readonly ts?: unknown;
+  readonly service?: unknown;
 }
 
 export interface SerializeStructuredLogOptions {
@@ -57,6 +58,16 @@ export interface SerializeStructuredLogOptions {
 export interface EmitStructuredLogOptions extends SerializeStructuredLogOptions {
   /** Explicit console stream (`"log" | "warn" | "error"`). Defaults to error for error/alert, warn for warn, log for info. */
   readonly stream?: StructuredLogStream;
+}
+
+/** Bound service logger returned by `createServiceLogger(service, defaults)`. */
+export interface ServiceLogger {
+  readonly service: string;
+  emit<T extends object & StructuredLogInput>(record: T, options?: EmitStructuredLogOptions): void;
+  info(event: string, fields?: Readonly<Record<string, unknown>>, options?: EmitStructuredLogOptions): void;
+  warn(event: string, fields?: Readonly<Record<string, unknown>>, options?: EmitStructuredLogOptions): void;
+  error(event: string, fields?: Readonly<Record<string, unknown>>, options?: EmitStructuredLogOptions): void;
+  alert(event: string, fields?: Readonly<Record<string, unknown>>, options?: EmitStructuredLogOptions): void;
 }
 
 export interface WideEventBase {
@@ -106,6 +117,7 @@ const ROUTE_PARAM_BRACE = /^\{[A-Za-z][A-Za-z0-9_]{0,31}\}$/;
 const ROUTE_STATIC_SEGMENT = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SAFE_ERROR_CODE = /^[a-z][a-z0-9_.:-]{0,63}$/;
 const SAFE_EVENT_NAME = /^[a-z][a-z0-9_.-]{0,63}$/;
+const SAFE_SERVICE_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 const SAFE_FIELD_KEY = /^[a-z][a-z0-9_]{0,47}$/;
 const SAFE_NESTED_KEY = /^[A-Za-z0-9_.:-]{1,64}$/;
 const SAFE_OPAQUE_ID = /^[A-Za-z0-9._-]{1,64}$/;
@@ -171,10 +183,10 @@ export const STRUCTURED_LOG_OPAQUE_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 const OPAQUE_ID_FORBIDDEN =
-  /(?:@|gray_(?:key|rst|pst|session)_|(?:gsc|gpc|gray)-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|\b(?:sk|rk|pk|re|whsec|ghp|gho|glpat)_[a-z0-9_-]{8,}|\bsk-|eyJ[A-Za-z0-9_-]{8,}|__Host-|cf_authorization\b|bearer\b|authorization\b|0x[0-9a-f]{16,}|(?:\d{1,3}\.){3}\d{1,3})/i;
+  /(?:@|gray_(?:key|rst|pst|session)_|(?:gsc|gpc|gray)-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|\b(?:sk|rk|pk|re|whsec|ghp|gho|glpat)_[a-z0-9_-]{8,}|\bsk-|\bbot[0-9]+:[A-Za-z0-9_-]{8,}\b|eyJ[A-Za-z0-9_-]{8,}|__Host-|cf_authorization\b|bearer\b|authorization\b|0x[0-9a-f]{16,}|(?:\d{1,3}\.){3}\d{1,3})/i;
 
 const SENSITIVE_FIELD_VALUE =
-  /(?:@|gray_(?:key|rst|pst|session)_|(?:gsc|gpc|gray)-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|\b(?:sk|rk|pk|re|whsec|ghp|gho|glpat)_[a-z0-9_-]{8,}|\bsk-|eyJ[A-Za-z0-9_-]{8,}|__Host-|cf_authorization\b|bearer\b|authorization\b|0x[0-9a-f]{16,}|[0-9a-f]{32,}|(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}|::[0-9a-f]{1,4}|[?#\x00-\x1f\x7f\s])/i;
+  /(?:@|gray_(?:key|rst|pst|session)_|(?:gsc|gpc|gray)-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|\b(?:sk|rk|pk|re|whsec|ghp|gho|glpat)_[a-z0-9_-]{8,}|\bsk-|\bbot[0-9]+:[A-Za-z0-9_-]{8,}\b|eyJ[A-Za-z0-9_-]{8,}|__Host-|cf_authorization\b|bearer\b|authorization\b|0x[0-9a-f]{16,}|[0-9a-f]{32,}|(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}|::[0-9a-f]{1,4}|[?#\x00-\x1f\x7f\s])/i;
 
 /**
  * Field names that must NEVER be emitted in wide-event JSON envelopes even if attached to an
@@ -279,6 +291,14 @@ export function sanitizeEventName(event: string | null | undefined): string {
   if (typeof event !== "string") return "invalid_event";
   const trimmed = event.trim();
   if (!SAFE_EVENT_NAME.test(trimmed) || SENSITIVE_FIELD_VALUE.test(trimmed)) return "invalid_event";
+  return trimmed;
+}
+
+/** Sanitizes a canonical service identifier (e.g. `"gray-jobs"`) against the closed lowercase grammar. */
+export function sanitizeServiceName(service: string | null | undefined): string {
+  if (typeof service !== "string") return "unknown_service";
+  const trimmed = service.trim();
+  if (!SAFE_SERVICE_NAME.test(trimmed) || SENSITIVE_FIELD_VALUE.test(trimmed)) return "unknown_service";
   return trimmed;
 }
 
@@ -410,9 +430,10 @@ export function redactSensitiveText(raw: string, maxLen = 200): string {
     // Gray keys, relay/setup/session tokens, and setup/invite codes (GSC-/GPC-/GRAY-XXXX-XXXX-XXXX).
     .replace(/gray_(?:key|rst|pst|session)_[A-Za-z0-9_-]+/gi, "<redacted_token>")
     .replace(/\b(?:GSC|GPC|GRAY)-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}\b/gi, "<redacted_code>")
-    // Common third-party API / webhook keys.
+    // Common third-party API / webhook / Telegram bot keys.
     .replace(/\b(?:sk|rk|pk|re|whsec|ghp|gho|glpat)_[A-Za-z0-9_-]{8,}\b/g, "<redacted_key>")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "<redacted_key>")
+    .replace(/\bbot[0-9]+:[A-Za-z0-9_-]{8,}\b/g, "bot<redacted>")
     // JWTs (header.payload[.signature]).
     .replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b/g, "<jwt>")
     // Bearer / Basic auth headers.
@@ -694,6 +715,12 @@ export function sanitizeStructuredLog<T extends object & StructuredLogInput>(
       out.event = sanitizeEventName(typeof rawValue === "string" ? rawValue : undefined);
       continue;
     }
+    if (key === "service") {
+      if (rawValue !== undefined) {
+        out.service = sanitizeServiceName(typeof rawValue === "string" ? rawValue : undefined);
+      }
+      continue;
+    }
     if (key === "ts") {
       if (rawValue !== undefined) {
         out.ts =
@@ -745,8 +772,9 @@ export function serializeStructuredLog<T extends object & StructuredLogInput>(
 
 /**
  * Canonical single-owner emitter for structured operational and catalog-alert logs across Workers.
- * Redacts all free-text values, drops forbidden PII/secret keys, preserves `level: "alert"` for
- * `gray-alerts`, routes to the chosen console stream, and never throws back into request handling.
+ * Auto-injects a UTC ISO-8601 `ts` (via `wideLogClock.now()`) when absent, redacts all free-text
+ * values, drops forbidden PII/secret keys, preserves `level: "alert"` for `gray-alerts`, routes
+ * to the chosen console stream, and never throws back into request handling.
  */
 export function emitStructuredLog<T extends object & StructuredLogInput>(
   record: T,
@@ -754,10 +782,74 @@ export function emitStructuredLog<T extends object & StructuredLogInput>(
 ): void {
   try {
     const sanitized = sanitizeStructuredLog(record, options);
+    if (!Object.prototype.hasOwnProperty.call(sanitized, "ts")) {
+      sanitized.ts = wideEventTimestamp(wideLogClock.now());
+    }
     const stream = options.stream ?? defaultStreamForLevel(sanitized.level);
     const line = stringifyStructuredJson(sanitized);
     (stream === "error" ? console.error : stream === "warn" ? console.warn : console.log)(line);
   } catch {
     // Telemetry failure must never fail a Worker request or background job.
   }
+}
+
+function mergeOpaqueKeys(
+  base: Pick<ReadonlySet<string>, "has"> | undefined,
+  extra: Pick<ReadonlySet<string>, "has"> | undefined,
+): Pick<ReadonlySet<string>, "has"> | undefined {
+  if (base === undefined) return extra;
+  if (extra === undefined) return base;
+  return { has: (key: string) => base.has(key) || extra.has(key) };
+}
+
+/**
+ * Creates a Worker-scoped structured logger that binds canonical `service` onto every emitted log
+ * line and forwards default `EmitStructuredLogOptions` (`opaqueKeys`, `maxStringLen`, `stream`,
+ * `allowedKeys`) to `emitStructuredLog`.
+ */
+export function createServiceLogger(
+  service: string,
+  defaults: EmitStructuredLogOptions = {},
+): ServiceLogger {
+  const canonicalService = sanitizeServiceName(service);
+
+  const emit = <T extends object & StructuredLogInput>(
+    record: T,
+    options?: EmitStructuredLogOptions,
+  ): void => {
+    const mergedOptions: EmitStructuredLogOptions =
+      options === undefined
+        ? defaults
+        : {
+            ...defaults,
+            ...options,
+            opaqueKeys: mergeOpaqueKeys(defaults.opaqueKeys, options.opaqueKeys),
+          };
+    const allowedKeys =
+      mergedOptions.allowedKeys !== undefined && !mergedOptions.allowedKeys.includes("service")
+        ? [...mergedOptions.allowedKeys, "service"]
+        : mergedOptions.allowedKeys;
+    const withService = { ...record, service: canonicalService };
+    emitStructuredLog(withService, allowedKeys === mergedOptions.allowedKeys ? mergedOptions : { ...mergedOptions, allowedKeys });
+  };
+
+  const emitLevel = (
+    level: StructuredLogLevel,
+    event: string,
+    fields?: Readonly<Record<string, unknown>>,
+    options?: EmitStructuredLogOptions,
+  ): void => {
+    emit({ ...(fields ?? {}), level, event }, options);
+  };
+
+  const logger: ServiceLogger = {
+    service: canonicalService,
+    emit,
+    info: (event, fields, options) => emitLevel("info", event, fields, options),
+    warn: (event, fields, options) => emitLevel("warn", event, fields, options),
+    error: (event, fields, options) => emitLevel("error", event, fields, options),
+    alert: (event, fields, options) => emitLevel("alert", event, fields, options),
+  };
+
+  return Object.freeze(logger);
 }

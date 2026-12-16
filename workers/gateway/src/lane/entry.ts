@@ -2,7 +2,7 @@ import { bytesToLowerHex, dstackGuestAgentQuoter, ed25519Sign, isReceiptRelayIma
 import { declaredPath } from "@gray/client-apps";
 import { LANE_RELAY_ID_PATTERN } from "@gray/control";
 import { laneGatewayConfig, type GatewayConfig } from "@gray/config/gateway";
-import { emitStructuredLog } from "@gray/config/wide-log";
+import { emitStructuredLog, normalizeRequestId, wideEventDurationMs, wideEventTimestamp, wideLogClock } from "@gray/config/wide-log";
 import { allowOf, ApiError, isPublicPath, noApi, shapeOf, wrongMethod } from "@gray/errors";
 import { ACME_NAMES_MAX } from "@gray/lane-wire";
 import { newRequestId } from "@gray/ledger-keys";
@@ -17,7 +17,7 @@ import { CountTokensRun } from "../count-tokens.ts";
 import { entryStandardApi } from "./standard-api.ts";
 import { InferenceRun } from "../inference.ts";
 import "./policy-interpreter.ts";
-import { AttestationGuard, attestationFor } from "./attestation.ts";
+import { AttestationFailureError, AttestationGuard, attestationFor } from "./attestation.ts";
 import { calibrateLaneStep, calibrationLogRecord, LaneCalibrationError } from "./calibration.ts";
 import { bridgeFetch, egressBindingOf, endpointRouteDeps, laneBridgeKeySeed, laneGatewayDeps, laneIsolate, laneRegion, missingLaneBindings, type LaneEnv, type LaneIsolate } from "./deps.ts";
 import { applyCredentialMessage, type CredentialIntake, intakePolicyBundle, policyRegistryDocument, readSignedLoginStart, readJsonBody, refusalBody, INTAKE_MAX_BYTES, RELAY_CREDENTIALS_PATH, RELAY_POLICY_BUNDLE_PATH, RELAY_POLICY_PREFIX } from "./intake.ts";
@@ -64,7 +64,25 @@ import { setLaneNonceReplica } from "./remote/nonces.ts";
 import { platformTimers } from "../client.ts";
 import { EntryRoleClient, entryReadiness, LaneEntryRole, laneReplicaIndex } from "./entry-role.ts";
 import { EntryStackKeysCache, EntryStackKeysClient } from "./entry-stack-keys.ts";
-import { CONFIG_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MIN_BYTES, RELAY_MAX_BODY_BYTES_HEADER, bodyIdleMs, resolveLaneBodyRawMaxBytes } from "./body-limits.ts";
+import {
+  CONFIG_BODY_RAW_MAX_BYTES,
+  LANE_BODY_RAW_MAX_BYTES,
+  LANE_BODY_RAW_MIN_BYTES,
+  LANE_LARGE_BODY_MAX_CONCURRENT,
+  RELAY_MAX_BODY_BYTES_HEADER,
+  bodyIdleMs,
+  resolveLaneBodyRawMaxBytes,
+  STACK_LARGE_BODY_MAX_CONCURRENT,
+} from "./body-limits.ts";
+import {
+  EGRESS_DOWN_AFTER_FAILURES,
+  EGRESS_PROBE_EVERY_MS,
+  EGRESS_PROBE_TIMEOUT_MS,
+  EgressWatch,
+  RecentGrowth,
+  SATURATED_REFUSAL_WINDOW_MS,
+  slotsSaturated,
+} from "./egress-watch.ts";
 import type { EntryReplica } from "@gray/request-index";
 import { API_FORWARD_HEADER, ENTRY_REFUSALS_PATH, isUnclassifiedKmsLeaseDenial, VIDEO_LEASE_MS } from "@gray/lane-wire";
 import { apiForwardOf, forwardedPath, forwardToApi, SERVED_BY_HEADER, type ApiForward } from "./api-forward.ts";
@@ -1410,8 +1428,8 @@ function endpointRoutesField(routes: EntryEndpointRoutes | null): { readonly end
   return routes === null ? {} : { endpointRoutes: routes };
 }
 
-/** The isolate's tables, load and content state, made at the first request. */
-function laneIsolateOnce(): LaneIsolate {
+/** The isolate's tables, load and content state, made at the first request (exported for the `/readyz` tests, which fill its large-body slots). */
+export function laneIsolateOnce(): LaneIsolate {
   isolate ??= laneIsolate();
   return isolate;
 }
@@ -1724,7 +1742,7 @@ async function route(
   const path = declared?.path ?? url.pathname;
   if (!isPublicPath(path) && path !== HEALTH_PATH && path !== READY_PATH) return unmatched(request, cfg, url, path);
   if (path === HEALTH_PATH) return health(request, url, identity, state, warmerOf(state, env, cfg), peers, replica, warmBridge);
-  if (path === READY_PATH) return readiness(request, cfg, state, warmerOf(state, env, cfg), peers, replica);
+  if (path === READY_PATH) return readiness(request, env, cfg, state, warmerOf(state, env, cfg), peers, replica);
   if (path === ENTRY_REFUSALS_PATH) return entryRefusalsRoute(request, env, url, state);
   if (path === ATTESTATION_PATH) return attestation(request, env, url, state, identity);
   if (path.startsWith(RECEIPTS_PATH)) {
@@ -1979,17 +1997,68 @@ async function health(
 /** When each boot state was first served (the fetch that made or found it): the readiness bound runs from it. */
 const bootTimes = new WeakMap<LaneProcessState, number>();
 
+/** Each boot's watch of its egress sidecar (`GET /readyz`, egress-watch.ts); null without an EGRESS binding. */
+const egressWatches = new WeakMap<LaneProcessState, EgressWatch | null>();
+/** Each boot's view of the lane's large-body refusals (`AnswerPool.largeBodyRefusals`), sampled by `GET /readyz`. */
+const largeBodyRefusalWatches = new WeakMap<LaneProcessState, RecentGrowth>();
+
+function egressWatchOf(state: LaneProcessState, env: LaneGatewayEnv): EgressWatch | null {
+  let watch = egressWatches.get(state);
+  if (watch === undefined) {
+    const egress = env.EGRESS;
+    watch =
+      egress === undefined || typeof egress.fetch !== "function"
+        ? null
+        : new EgressWatch({
+            fetch: (url, init) => egress.fetch(url, init),
+            clock: state.now,
+            everyMs: EGRESS_PROBE_EVERY_MS,
+            timeoutMs: EGRESS_PROBE_TIMEOUT_MS,
+            downAfter: EGRESS_DOWN_AFTER_FAILURES,
+          });
+    egressWatches.set(state, watch);
+  }
+  return watch;
+}
+
+function largeBodyRefusalsOf(state: LaneProcessState): RecentGrowth {
+  let watch = largeBodyRefusalWatches.get(state);
+  if (watch === undefined) {
+    watch = new RecentGrowth();
+    largeBodyRefusalWatches.set(state, watch);
+  }
+  return watch;
+}
+
 /**
  * `GET /readyz` (docs/design/entry-replicas.md §13): 200 when the entry may take new connections from the load balancer,
  * 503 otherwise. Local facts only (`entryReadiness`): not told to stop, its routes warmed (`routes_warm` of `routes`, as
  * the release tool's gate reads them from `/healthz`), every stack relay its routes name holding a pinned session, and
  * the request path's ranking base able to serve (`ranking_fed`: the boot's first whole feed with the roots' records
- * landed, `SnapshotCache.fed`); or, unless told to stop, a boot older than LANE_ENTRY_READY_BOUND_MS. `/healthz` keeps its meaning (liveness, read by
+ * landed, `SnapshotCache.fed`); or, unless told to stop, a boot older than LANE_ENTRY_READY_BOUND_MS. Never ready, at any
+ * age: egress not answering, or the lane's or egress's large-body slots full and turning bodies away (`entryReadiness`;
+ * egress-watch.ts says how egress is asked). `/healthz` keeps its meaning (liveness, read by
  * the release tool and dstack's probe). Counts only, as `/healthz`: the route is public and names no relay. The stopped
  * responder (deploy/tee/bin/entrypoint.mjs `stoppedAnswer`) answers this path 503 `entry_stopped`.
  */
-function readiness(request: Request, cfg: GatewayConfig, state: LaneProcessState, warmer: LaneRouteWarmer, peers: EntryPeers | null, replica: LaneEntryRole | null): Response {
+async function readiness(
+  request: Request,
+  env: LaneGatewayEnv,
+  cfg: GatewayConfig,
+  state: LaneProcessState,
+  warmer: LaneRouteWarmer,
+  peers: EntryPeers | null,
+  replica: LaneEntryRole | null,
+): Promise<Response> {
   if (request.method !== "GET") return methodNotAllowed(state.keysetDigest, "GET");
+  // At most one ask of egress per EGRESS_PROBE_EVERY_MS, bounded by EGRESS_PROBE_TIMEOUT_MS (egress-watch.ts).
+  const egress = egressWatchOf(state, env);
+  if (egress !== null) await egress.check();
+  // The lane's large-body slots: the same pool and limit its body reads take them under (body-limits.ts intakeBodyBudget).
+  const pool = laneIsolateOnce().load.answers;
+  const largeBodyMax = state.timing.largeBodyMaxConcurrent ?? (state.stack !== null ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT);
+  const largeBodyRefusals = largeBodyRefusalsOf(state);
+  largeBodyRefusals.observe(pool.largeBodyRefusals, state.now());
   const warm = warmer.status();
   const relays = peers === null ? [] : [...peers.registry.stackRelays()];
   // With the outbound-only channel a relay counts once peerlink holds a pinned session for it (the gate's check);
@@ -2009,7 +2078,11 @@ function readiness(request: Request, cfg: GatewayConfig, state: LaneProcessState
     stackRelays: relays.length,
     stackRelaysPinned: pinned,
     rankingFed,
+    egressDown: egress?.down ?? false,
+    largeBodiesFull: slotsSaturated(pool.largeBodyActive, largeBodyMax, largeBodyRefusals.within(now, SATURATED_REFUSAL_WINDOW_MS)),
+    egressLargeBodiesFull: egress?.largeBodiesFull(SATURATED_REFUSAL_WINDOW_MS) ?? false,
   });
+  const egressSlots = egress?.slots ?? null;
   return aciJson(
     verdict.ready ? 200 : 503,
     {
@@ -2022,6 +2095,11 @@ function readiness(request: Request, cfg: GatewayConfig, state: LaneProcessState
       stack_relays: relays.length,
       stack_relays_pinned: pinned,
       ranking_fed: rankingFed,
+      large_bodies: pool.largeBodyActive,
+      large_bodies_max: largeBodyMax,
+      egress_up: egress === null ? null : !egress.down,
+      egress_large_bodies: egressSlots?.active ?? null,
+      egress_large_bodies_max: egressSlots?.max ?? null,
     },
     state.keysetDigest,
   );
@@ -2053,14 +2131,33 @@ async function attestation(request: Request, env: LaneGatewayEnv, url: URL, stat
       { "retry-after": String(slot.retryAfterSeconds) },
     );
   }
+  const startedAt = wideLogClock.now();
+  const requestId = normalizeRequestId(request.headers.get("x-request-id"));
   let answer;
   try {
     answer = await attestationFor(state.keyset, { teeType: identity.teeType, provenance: identity.provenance }, nonce, quoter(env, identity));
   } catch (thrown) {
     // The agent's answer is quoted in the error, which is not a client body but is not ours either:
     // it is bounded and logged, and the client only learns that no quote was available (M0's rule).
+    const endedAt = wideLogClock.now();
     const message = thrown instanceof Error ? thrown.message : String(thrown);
-    emitStructuredLog({ level: "error", event: "lane_quote_failed", message: `lane quote failed: ${message.slice(0, 300)}` }, { stream: "error" });
+    const reason = thrown instanceof AttestationFailureError ? thrown.reason : "quoter_error";
+    const problemCodes = thrown instanceof AttestationFailureError && thrown.problemCodes.length > 0 ? thrown.problemCodes.join(",") : null;
+    emitStructuredLog(
+      {
+        ts: wideEventTimestamp(endedAt),
+        level: "error",
+        event: "lane_quote_failed",
+        request_id: requestId,
+        reason,
+        problem_codes: problemCodes,
+        tee_type: identity.teeType,
+        duration_ms: wideEventDurationMs(startedAt, endedAt),
+        outcome: "failed",
+        message: `lane quote failed: ${message.slice(0, 300)}`,
+      },
+      { stream: "error" },
+    );
     return aciJson(502, { error: "QUOTE_UNAVAILABLE" }, state.keysetDigest);
   } finally {
     slot.release();

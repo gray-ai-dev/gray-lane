@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -249,30 +248,6 @@ type wireRoute struct {
 	NotAfter   *uint64 `json:"not_after"`
 }
 
-// routeRowMembers are a row's members, all required and nothing else.
-var routeRowMembers = []string{"route", "host", "path_prefix", "not_after"}
-
-// exactRouteMembers holds every row to routeRowMembers by their exact names: encoding/json matches a struct's field
-// names without regard to case, so `{"Route": ...}` would otherwise pass as route. checkStrictJSON has already refused
-// a repeated member, so the map loses nothing.
-func exactRouteMembers(body []byte) bool {
-	var rows []map[string]json.RawMessage
-	if err := json.Unmarshal(body, &rows); err != nil {
-		return false
-	}
-	for _, row := range rows {
-		if len(row) != len(routeRowMembers) {
-			return false
-		}
-		for _, name := range routeRowMembers {
-			if _, ok := row[name]; !ok {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // putRoutes replaces the table. A row whose not_after has passed is accepted and never dialed: the table is the
 // entry's, and expiry is judged at each use.
 func (s *server) putRoutes(rec *responseRecorder, r *http.Request, entry *requestLog) {
@@ -291,7 +266,7 @@ func (s *server) putRoutes(rec *responseRecorder, r *http.Request, entry *reques
 	version, versionOK := stackU64Header(r.Header, routeVersionHeader)
 	push, pushOK := stackU64Header(r.Header, routePushHeader)
 	var rows []wireRoute
-	if !versionOK || !pushOK || checkStrictJSON(body) != nil || !exactRouteMembers(body) || !decodeControl(body, &rows) || rows == nil ||
+	if !versionOK || !pushOK || checkStrictJSON(body) != nil || !decodeControl(body, &rows) || rows == nil ||
 		len(rows) > routeMaxRows {
 		refuse(errRouteControlInvalid)
 		return

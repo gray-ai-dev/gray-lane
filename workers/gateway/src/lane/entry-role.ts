@@ -603,11 +603,20 @@ export interface EntryReadinessFacts {
   readonly stackRelaysPinned: number;
   /** The request path's ranking base can serve (`SnapshotCache.fed`): the boot's first whole feed with the roots' records landed. */
   readonly rankingFed: boolean;
+  /** The egress sidecar answered none of the last asks (`EgressWatch.down`, egress-watch.ts). */
+  readonly egressDown: boolean;
+  /** Every large-body slot of the lane is held and one was refused within SATURATED_REFUSAL_WINDOW_MS. */
+  readonly largeBodiesFull: boolean;
+  /** The same of egress's own large-body slots, from its last health answer (`EgressWatch.largeBodiesFull`). */
+  readonly egressLargeBodiesFull: boolean;
 }
 
 export interface EntryReadiness {
   readonly ready: boolean;
-  /** Why not ready, or what the bound let through: `stopping`, `routes_unknown`, `routes_cold`, `sessions_missing`, `ranking_unfed`. */
+  /**
+   * Why not ready, or what the bound let through: `stopping`, `routes_unknown`, `routes_cold`, `sessions_missing`,
+   * `ranking_unfed`; and, never let through by the bound, `egress_down`, `large_bodies_full`, `egress_large_bodies_full`.
+   */
   readonly reasons: readonly string[];
   /** Ready only because the bound passed (the reasons say what was still missing). */
   readonly failOpen: boolean;
@@ -619,6 +628,14 @@ export interface EntryReadiness {
  * base that can serve (a boot that took traffic before its first whole feed served it without the checks that read the
  * feed); or, unless told to stop, a boot older than the bound, so a VM that is down, a console that cannot be read or a
  * ranking plane that does not answer never keeps every replica out at once. `draining` is ready: the release tool disables the endpoint itself for a drain.
+ *
+ * Three facts of this VM alone are not ready at any age (audit row A-29, 2026-12-15): its egress sidecar not answering
+ * (every vendor, peer and endpoint-route call leaves through it, so such a replica serves nothing), and the lane's or
+ * egress's large-body slots full and turning bodies away (each such body gets a 503 with Retry-After 2 s; a client on a
+ * new connection is better sent to a replica with a free slot). The bound exists for facts that depend on things outside
+ * the VM, which can be wrong on every replica at once; these depend on the VM itself and pass when it recovers or its
+ * slots free, which is why the bound does not let them through. If every replica is out at once, the load balancer's
+ * fallback pool still takes connections, as for the other reasons.
  */
 export function entryReadiness(facts: EntryReadinessFacts): EntryReadiness {
   if (facts.stopping) return { ready: false, reasons: ["stopping"], failOpen: false };
@@ -627,6 +644,11 @@ export function entryReadiness(facts: EntryReadinessFacts): EntryReadiness {
   else if (facts.routesWarm < facts.routes) reasons.push("routes_cold");
   if (facts.stackRelaysPinned < facts.stackRelays) reasons.push("sessions_missing");
   if (!facts.rankingFed) reasons.push("ranking_unfed");
+  const local: string[] = [];
+  if (facts.egressDown) local.push("egress_down");
+  if (facts.largeBodiesFull) local.push("large_bodies_full");
+  if (facts.egressLargeBodiesFull) local.push("egress_large_bodies_full");
+  if (local.length > 0) return { ready: false, reasons: [...reasons, ...local], failOpen: false };
   if (reasons.length === 0) return { ready: true, reasons, failOpen: false };
   if (facts.ageMs >= facts.boundMs) return { ready: true, reasons, failOpen: true };
   return { ready: false, reasons, failOpen: false };

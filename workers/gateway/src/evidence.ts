@@ -74,6 +74,8 @@ export interface EvidenceInput {
   readonly supplierToolPrices?: HostedToolPrices;
   readonly customerToolPrices?: HostedToolPrices;
   readonly supplierInputMediaPrices?: InputMediaPrices;
+  /** The output cap the answer was billed at (`FinalizationEvidence.output_cap`); absent when it was billed as reported. */
+  readonly outputCap?: bigint;
   readonly customerInputMediaPrices?: InputMediaPrices;
   /** When non-null, `price_version` is hashed supplier-blind from `(poolId, model, protocol, customerRates)`. */
   readonly privatePoolId?: string | null;
@@ -120,6 +122,8 @@ interface Basis {
   readonly supplierToolPrices?: HostedToolPrices;
   readonly customerToolPrices?: HostedToolPrices;
   readonly supplierInputMediaPrices?: InputMediaPrices;
+  /** The output cap the answer was billed at (`FinalizationEvidence.output_cap`); absent when it was billed as reported. */
+  readonly outputCap?: bigint;
   readonly customerInputMediaPrices?: InputMediaPrices;
   readonly privatePoolId?: string | null;
 }
@@ -278,6 +282,7 @@ async function evidenceOf(b: Basis): Promise<FinalizationEvidence> {
     ...(ctp === undefined ? {} : { customer_tool_prices: ctp }),
     ...(tmu === undefined ? {} : { tool_call_max_uses: tmu }),
     ...(cimp === undefined ? {} : { customer_input_media_prices: cimp }),
+    ...(b.outputCap === undefined ? {} : { output_cap: b.outputCap }),
   };
 }
 
@@ -316,6 +321,7 @@ export function finalizationEvidence(o: EvidenceInput): Promise<FinalizationEvid
     toolCallMaxUses: o.toolCallMaxUses,
     supplierToolPrices: o.supplierToolPrices,
     customerToolPrices: o.customerToolPrices,
+    ...(o.outputCap === undefined ? {} : { outputCap: o.outputCap }),
     privatePoolId: o.privatePoolId,
   });
 }
@@ -382,6 +388,8 @@ export interface GenerationMediaInput {
   readonly supplierToolPrices?: HostedToolPrices;
   readonly customerToolPrices?: HostedToolPrices;
   readonly supplierInputMediaPrices?: InputMediaPrices;
+  /** The output cap the answer was billed at (`FinalizationEvidence.output_cap`); absent when it was billed as reported. */
+  readonly outputCap?: bigint;
   readonly customerInputMediaPrices?: InputMediaPrices;
   readonly privatePoolId?: string | null;
 }

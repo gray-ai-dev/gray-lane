@@ -97,11 +97,9 @@ func (o *stackOps) retestLocked(account *opsAccount, family *opsToken) {
 	models := append([]string(nil), account.models...)
 	sort.Strings(models)
 	id, vendor, credentialType, seq := account.id, account.vendor, account.credentialType, family.seq
-	o.wg.Add(1)
-	go func() {
-		defer o.wg.Done()
+	o.wg.Go(func() {
 		o.srv.retestHeld(id, vendor, credentialType, protocol, models, credential, seq)
-	}()
+	})
 }
 
 // takeRetest records that a retest of the account's token family seq starts now: false when one ran for this family

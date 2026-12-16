@@ -1413,15 +1413,40 @@ export function acmeReport({ appId, domain, composeHash, attemptMs, exitCode, si
   for (const raw of lines) {
     let text = raw;
     for (const secret of hidden) text = text.split(secret).join("[redacted]");
-    const match = /^gray-acme: ca=(\S+) (failed|detail): (.*)$/.exec(text);
-    const ca = match === null || !REPORT_CA_HOST.test(match[1]) ? null : match[1];
-    if (ca !== null && match[2] === "failed") {
-      if (cas.length < REPORT_MAX_CAS) cas.push({ ca, reason: reportLine(match[3], REPORT_MAX_REASON) || "(no reason)", details: [] });
+    let parsedKind = null;
+    let parsedCa = null;
+    let parsedBody = null;
+    if (text.startsWith("{")) {
+      try {
+        const obj = JSON.parse(text);
+        if (obj && typeof obj === "object" && obj.service === "gray-acme" && typeof obj.ca === "string" && REPORT_CA_HOST.test(obj.ca)) {
+          if (obj.event === "acme_ca_failed" && typeof obj.error === "string") {
+            parsedKind = "failed";
+            parsedCa = obj.ca;
+            parsedBody = obj.error;
+          } else if (obj.event === "acme_ca_detail" && typeof obj.detail === "string") {
+            parsedKind = "detail";
+            parsedCa = obj.ca;
+            parsedBody = obj.detail;
+          }
+        }
+      } catch {}
+    }
+    if (parsedKind === null) {
+      const match = /^gray-acme: ca=(\S+) (failed|detail): (.*)$/.exec(text);
+      if (match !== null && REPORT_CA_HOST.test(match[1])) {
+        parsedKind = match[2];
+        parsedCa = match[1];
+        parsedBody = match[3];
+      }
+    }
+    if (parsedCa !== null && parsedKind === "failed") {
+      if (cas.length < REPORT_MAX_CAS) cas.push({ ca: parsedCa, reason: reportLine(parsedBody, REPORT_MAX_REASON) || "(no reason)", details: [] });
       continue;
     }
-    const entry = ca === null ? undefined : cas.findLast((each) => each.ca === ca);
+    const entry = parsedCa === null ? undefined : cas.findLast((each) => each.ca === parsedCa);
     if (entry !== undefined) {
-      const line = reportLine(match[3], REPORT_MAX_LINE);
+      const line = reportLine(parsedBody, REPORT_MAX_LINE);
       if (line !== "" && entry.details.length < REPORT_MAX_LINES) entry.details.push(line);
       continue;
     }

@@ -1062,7 +1062,7 @@ class BackendRun {
       deadline,
       silenceMs: cfg.upstreamSilenceMs,
       clock,
-      outputLimit: { maxOutputTokens: undefined, allowance: 0n, candidateCount: 1 },
+      outputLimit: { maxOutputTokens: undefined, candidateCount: 1, overrun: "refuse" },
       // The usage is the entry's to charge (`end.usage`): recorded here, never charged.
       settle: async (_settlement, _usage, rawUsage) => {
         this.#rawUsage = rawUsage;

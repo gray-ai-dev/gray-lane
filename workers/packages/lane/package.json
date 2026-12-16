@@ -5,6 +5,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./bedrock-answer": "./src/bedrock-answer.ts",
+    "./bedrock-converse": "./src/bedrock-converse.ts",
+    "./bedrock-frames": "./src/bedrock-frames.ts",
     "./receipt": "./src/receipt.ts",
     "./trusted-hosts": "./src/trusted-hosts.ts"
   },
@@ -17,7 +20,8 @@
     "@gray/attest": "0.0.0",
     "@gray/json": "0.0.0",
     "@gray/protocol": "0.0.0",
-    "@noble/hashes": "2.4.0",
+    "@noble/hashes": "2.5.0",
+    "@smithy/eventstream-codec": "4.5.2",
     "jsonc-parser": "3.3.1"
   },
   "devDependencies": {

@@ -101,6 +101,7 @@ export function bedrockModelKind(model: string, region: string): BedrockModelKin
   if (model.length === 0 || model.length > UPSTREAM_MODEL_MAX) return null;
   const arn = PROFILE_ARN.exec(model);
   if (arn !== null) return arn[1] === region ? "profile_arn" : null;
+  if (model.startsWith("arn:")) return null;
   return MODEL_ID.test(model) ? "model_id" : null;
 }
 

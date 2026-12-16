@@ -26,9 +26,11 @@ import {
   type StackMassUnavailableState,
 } from "./availability.ts";
 import { declineRunKey } from "./declining.ts";
+import { bedrockHost } from "./bedrock-host.ts";
+import type { HostEligibility } from "./verified-host.ts";
 import { both, capabilityWords, CLAIM_WORDS, fromClaims, mappingCapabilities, NO_CAPABILITIES, type Capabilities } from "./capabilities.ts";
 import { endpointRow, parseVerification, providerRef, registeredRefs, supplierRef, type EndpointConfig, type ModelMapping, type ProviderEndpoint, type VerificationRecord } from "./control.ts";
-import { parseSignedProbeReport, probeEvidence, type ModeCapabilities, type ProbeEvidence } from "./evidence.ts";
+import { parseSignedProbeReport, probeEvidence, type ChatCapField, type ModeCapabilities, type ProbeEvidence } from "./evidence.ts";
 import { routeExpires } from "./expiry.ts";
 import { modelFacts, modelLimits, noLimits, parseModelRecord, type ModelFacts, type SnapshotModelFacts, type SnapshotModelLimits, type StoredModelRecord } from "./facts.ts";
 import { effectiveKeyState, isRole, keyExpiry, keyRefusal, type SnapshotKey } from "./keys.ts";
@@ -101,6 +103,8 @@ export interface RouteCapabilities {
   readonly chat: Capabilities;
   readonly modes?: ModeCapabilities;
   readonly cacheTtl: boolean;
+  /** Single Chat Completions output-cap field proved when the route honors only one of the two (Clause 2.4). Absent when both proved or non-Chat. */
+  readonly chatCapField?: ChatCapField;
 }
 
 /** One (model, protocol) pair an enabled endpoint maps, and whether it is a confidential-lane endpoint's. */
@@ -223,6 +227,13 @@ export interface SnapshotRoute {
    * Absent means all clients are admitted.
    */
   readonly acceptedClients?: readonly string[];
+  /**
+   * The verified host eligibility of the route's endpoint (verified-host.ts), on a route whose base URL is an AWS
+   * Bedrock host alone (`bedrockHost`): the checker's stored state, its last pass among it. Whether it is eligible is
+   * the reader's to work out with its own clock (`eligibleAt`); nothing here says so. Absent: no state is stored, and
+   * the route serves no request kept to trusted hosts.
+   */
+  readonly hostEligibility?: HostEligibility;
   /**
    * The id of the one membership group this route is reserved for (`SnapshotContent.poolRoutes`). Set on every route
    * of `poolRoutes` and on no route of `routes` or `streamedOnlyRoutes`: a gateway serves a reserved route only to a
@@ -784,6 +795,11 @@ export interface SnapshotReader {
    */
   decliningRoutes?(endpointIds: readonly string[], nowMs: number, restricted: ReadonlySet<string>): Promise<ReadonlyMap<string, number>>;
   /**
+   * The stored verified host eligibility (verified-host.ts) of those of `endpointIds` that have one, by endpoint id. A
+   * reader without it reads none, so no Bedrock route serves a request kept to trusted hosts.
+   */
+  hostEligibility?(endpointIds: readonly string[]): Promise<ReadonlyMap<string, HostEligibility>>;
+  /**
    * Up to 4 recent verification rows per binding (`RECENT_ENDPOINT_VERIFICATIONS_SQL`, newest-first) for
    * `endpointIds`, used for the 2-consecutive-failed-checks availability rule. When omitted, `buildSnapshot`
    * falls back to the single latest row per binding from `registry()`.
@@ -1297,6 +1313,7 @@ export function routeCapabilities(e: ProviderEndpoint, protocol: Protocol, recor
     streaming: evidence.streaming,
     streamedOnly: evidence.streaming && !evidence.buffered,
     cacheTtl: evidence.cache_ttl,
+    ...(evidence.chat_cap_field === undefined ? {} : { chatCapField: evidence.chat_cap_field }),
     chat: proved(evidence.verified),
     modes: { buffered: proved(evidence.modes.buffered), streamed: proved(evidence.modes.streamed) },
   };
@@ -1462,22 +1479,85 @@ export function recipientDays(nowMs: number): number[] {
   return days;
 }
 
+/** The auth/key-only subset of `SnapshotReader` required by `buildSnapshotAuth`. */
+export type SnapshotAuthReader = Pick<SnapshotReader, "auth" | "homes" | "preferences" | "routingDefaults" | "contentRecipients">;
+
 /**
- * Builds the snapshot content as the server's refresh does at `nowMs`. Throws (SnapshotError, a
- * record that does not parse, a failed read) where the server's refresh would fail; the caller
- * keeps the last snapshot. A route or a key a row stored for which does not parse is left out instead,
- * and told to `onSkip` (`authRecord`, `registryOf`, `activeOffers`): the rest of the snapshot is built
- * as before. The coding-agent passes are not read here: the caller reads them after (`readCodingAgentResults`)
- * and adds them (`withCodingAgentResults`), as the server's `refresh_catalog` reads them after the routes.
+ * The auth/key-only slice of `SnapshotContent` produced by `buildSnapshotAuth` and overlaid onto an
+ * existing snapshot by `ConfigDO.rebuild({ scope: "keys" })`.
  */
-export async function buildSnapshot(
-  reader: SnapshotReader,
+export interface SnapshotAuthSlice {
+  readonly authRevision: number;
+  readonly keys: readonly SnapshotKey[];
+  readonly frozenWorkspaces?: readonly string[];
+  readonly workspaces: readonly SnapshotWorkspace[];
+  readonly preferences: readonly { readonly workspaceId: string; readonly region: string; readonly lowBalanceMicrousd: number | null }[];
+  readonly preferencesLoaded: true;
+  readonly routingDefaults: readonly { readonly workspaceId: string; readonly routing: string }[];
+  readonly contentRecipients: readonly SnapshotRecipient[];
+}
+
+/** Strips versioning fields (`version`, `digest`, `builtAt`) from a `Snapshot`, leaving its `SnapshotContent`. */
+export function snapshotContentOf(snapshot: Snapshot): SnapshotContent {
+  const { version: _v, digest: _d, builtAt: _b, ...content } = snapshot;
+  return content;
+}
+
+/** Extracts the auth/key slice from an existing `SnapshotContent`. */
+export function authSliceOf(content: SnapshotContent): SnapshotAuthSlice {
+  return {
+    authRevision: content.authRevision,
+    keys: content.keys,
+    ...(content.frozenWorkspaces === undefined ? {} : { frozenWorkspaces: content.frozenWorkspaces }),
+    workspaces: content.workspaces,
+    preferences: content.preferences,
+    preferencesLoaded: true,
+    routingDefaults: content.routingDefaults,
+    contentRecipients: content.contentRecipients,
+  };
+}
+
+/**
+ * Replaces the auth/key slice of `base` with `auth`, preserving every route, capacity, pool, and
+ * metadata field (and keeping the existing own-property order for deterministic `contentDigest`).
+ */
+export function mergeSnapshotAuth(base: SnapshotContent, auth: SnapshotAuthSlice): SnapshotContent {
+  if (auth.frozenWorkspaces === undefined && base.frozenWorkspaces === undefined) {
+    return {
+      ...base,
+      authRevision: auth.authRevision,
+      keys: auth.keys,
+      preferences: auth.preferences,
+      preferencesLoaded: true,
+      workspaces: auth.workspaces,
+      routingDefaults: auth.routingDefaults,
+      contentRecipients: auth.contentRecipients,
+    };
+  }
+  const { frozenWorkspaces: _prevFrozen, ...rest } = base;
+  return {
+    ...rest,
+    authRevision: auth.authRevision,
+    keys: auth.keys,
+    ...(auth.frozenWorkspaces === undefined ? {} : { frozenWorkspaces: auth.frozenWorkspaces }),
+    preferences: auth.preferences,
+    preferencesLoaded: true,
+    workspaces: auth.workspaces,
+    routingDefaults: auth.routingDefaults,
+    contentRecipients: auth.contentRecipients,
+  };
+}
+
+/**
+ * Builds only the auth/key slice of the snapshot (`control_keys`, homes, workspace preferences,
+ * workspace routing defaults, and content recipients) using one pipelined wave after `reader.auth()`.
+ * Shared by `buildSnapshot` and `ConfigDO`'s fast `scope: "keys"` refresh.
+ */
+export async function buildSnapshotAuth(
+  reader: SnapshotAuthReader,
   now: number | (() => number),
-  trusted: VerifyingKeys,
-  reference?: ModelReference,
   onSkip: (skip: RebuildSkip) => void = () => {},
-  stackCorrelation?: StackCorrelationOptions | ((incident: StackMassUnavailableIncident) => void),
-): Promise<SnapshotContent> {
+): Promise<SnapshotAuthSlice & { readonly nowMs: number }> {
   const auth = await reader.auth();
   // The build's time, read once its first read has answered when `now` is a clock (the server's refresh reads its own
   // after the registry, inference.rs `judged_at`): the reads are one transaction's, whose view is taken at that first
@@ -1495,7 +1575,31 @@ export async function buildSnapshot(
   keys.sort((a, b) => byText(a.tokenHash, b.tokenHash));
   // The workspace row of every key's workspace: its home region, which every caller of its account root names.
   const keyWorkspaces = [...new Set(keys.map((k) => k.workspaceId))].sort(byText);
-  const homes = new Map((keyWorkspaces.length === 0 ? [] : await reader.homes(keyWorkspaces)).map((r) => [r.workspace_id, r.home_region]));
+  // Each customer workspace's preferences, read as the first usable key's holder may read them.
+  const holders: { user_id: string; workspace_id: string }[] = [];
+  const seen = new Set<string>();
+  for (const k of keys) {
+    if (keyRefusal(k, at) !== null || seen.has(k.workspaceId)) continue;
+    seen.add(k.workspaceId);
+    holders.push({ user_id: k.userId, workspace_id: k.workspaceId });
+  }
+  // The content recipients of every workspace with a usable key, and of the anonymous scope (content.md 2.6).
+  const usable = [...new Set(keys.filter((k) => keyRefusal(k, at) === null).map((k) => `workspace:${k.workspaceId}`))].sort(byText);
+
+  const [homeRows, rawPreferences, rawRoutingDefaults, rawRecipients] = await Promise.all([
+    keyWorkspaces.length === 0 ? Promise.resolve([] as readonly { readonly workspace_id: string; readonly home_region: string }[]) : reader.homes(keyWorkspaces),
+    holders.length === 0
+      ? Promise.resolve([] as readonly ({ readonly region: string; readonly low_balance_microusd: number | null } | null)[])
+      : Promise.resolve().then(() => reader.preferences(holders)).catch((err) => {
+          throw new SnapshotPreferencesError("preferences", `failed to load workspace preferences: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+        }),
+    Promise.resolve().then(() => reader.routingDefaults()).catch((err) => {
+      throw new SnapshotPreferencesError("routing_defaults", `failed to load workspace routing defaults: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+    }),
+    reader.contentRecipients(["anonymous", ...usable], recipientDays(nowMs)),
+  ]);
+
+  const homes = new Map(homeRows.map((r) => [r.workspace_id, r.home_region]));
   const workspaceRows: SnapshotWorkspace[] = keyWorkspaces.map((workspaceId) => {
     const home = homes.get(workspaceId);
     // The reader answers every workspace it is asked about (gray-jobs: the documented default for a workspace
@@ -1504,10 +1608,79 @@ export async function buildSnapshot(
     return { workspaceId, home };
   });
 
-  const read = await reader.registry();
-  // The reserved endpoints (`poolRoutes`): built as every other route is, then kept out of every public field. An id the
-  // public registry returns too is a reader fault: it is reserved, never public (fail closed).
-  const reservedRows = reader.reservedEndpoints === undefined ? [] : await reader.reservedEndpoints();
+  const preferences: { workspaceId: string; region: string; lowBalanceMicrousd: number | null }[] = [];
+  if (holders.length > 0) {
+    if (!Array.isArray(rawPreferences) || rawPreferences.length !== holders.length) {
+      throw new SnapshotPreferencesError("preferences", `preferences query returned ${Array.isArray(rawPreferences) ? rawPreferences.length : typeof rawPreferences} rows for ${holders.length} workspace(s)`);
+    }
+    holders.forEach((h, i) => {
+      const p = rawPreferences[i];
+      // `preferences_for` answers Forbidden for a holder without an active membership, and the
+      // server's refresh fails on it (`read?`).
+      if (p === null || p === undefined || typeof p.region !== "string") {
+        throw new SnapshotPreferencesError("preferences", `no active membership behind a usable key of workspace ${h.workspace_id}`);
+      }
+      preferences.push({ workspaceId: h.workspace_id, region: p.region, lowBalanceMicrousd: p.low_balance_microusd });
+    });
+  }
+  preferences.sort((a, b) => byText(a.workspaceId, b.workspaceId));
+
+  if (!Array.isArray(rawRoutingDefaults)) {
+    throw new SnapshotPreferencesError("routing_defaults", "routing defaults query did not return an array");
+  }
+  const routingDefaults = rawRoutingDefaults
+    .map((r) => {
+      if (r === null || typeof r !== "object" || typeof r.workspace_id !== "string" || typeof r.routing !== "string") {
+        throw new SnapshotPreferencesError("routing_defaults", "routing defaults query returned a malformed row");
+      }
+      return { workspaceId: r.workspace_id, routing: r.routing };
+    })
+    .sort((a, b) => byText(a.workspaceId, b.workspaceId));
+
+  const contentRecipients = [...rawRecipients].sort((a, b) => byText(a.scope, b.scope) || a.day - b.day || a.generation - b.generation);
+
+  return {
+    authRevision: auth.revision,
+    keys,
+    workspaces: workspaceRows,
+    preferences,
+    preferencesLoaded: true,
+    routingDefaults,
+    contentRecipients,
+    nowMs,
+  };
+}
+
+/**
+ * Builds the snapshot content as the server's refresh does at `nowMs`. Throws (SnapshotError, a
+ * record that does not parse, a failed read) where the server's refresh would fail; the caller
+ * keeps the last snapshot. A route or a key a row stored for which does not parse is left out instead,
+ * and told to `onSkip` (`authRecord`, `registryOf`, `activeOffers`): the rest of the snapshot is built
+ * as before. The coding-agent passes are not read here: the caller reads them after (`readCodingAgentResults`)
+ * and adds them (`withCodingAgentResults`), as the server's `refresh_catalog` reads them after the routes.
+ */
+export async function buildSnapshot(
+  reader: SnapshotReader,
+  now: number | (() => number),
+  trusted: VerifyingKeys,
+  reference?: ModelReference,
+  onSkip: (skip: RebuildSkip) => void = () => {},
+  stackCorrelation?: StackCorrelationOptions | ((incident: StackMassUnavailableIncident) => void),
+): Promise<SnapshotContent> {
+  const { authRevision, keys, workspaces: workspaceRows, preferences, routingDefaults, contentRecipients: recipients, nowMs } = await buildSnapshotAuth(reader, now, onSkip);
+  const at = Math.floor(nowMs / 1000);
+
+  const [read, reservedRows, rawRegistered, rawOffers, rawHandles, translation, replayKey] = await Promise.all([
+    reader.registry(),
+    // The reserved endpoints (`poolRoutes`): built as every other route is, then kept out of every public field. An id the
+    // public registry returns too is a reader fault: it is reserved, never public (fail closed).
+    reader.reservedEndpoints === undefined ? Promise.resolve([]) : reader.reservedEndpoints(),
+    reader.registeredEndpoints(),
+    reader.offers(),
+    reader.handles === undefined ? Promise.resolve([]) : reader.handles(),
+    reader.translationPolicy(),
+    reader.replayKey === undefined ? Promise.resolve(null) : reader.replayKey(),
+  ]);
   const reservedFor = new Map<string, string>();
   for (const row of reservedRows) {
     if (typeof row.reservedFor !== "string" || row.reservedFor === "") throw new SnapshotError(`reserved endpoint ${row.endpoint.id} names no group`);
@@ -1534,12 +1707,18 @@ export async function buildSnapshot(
   //   or VM is "named" with declared accounts): kept in `mapped` (so callers see 503 with Retry-After, never 404),
   //   `capacities[].enabled = false`, and published in `routes` with `STACK_UNCOVERED_TRAFFIC_UNTIL_MS` so relay discovery never loses the relay.
   const stackRelays = [...new Set(endpoints.flatMap((e) => (e.config.lane?.mode === "stack" ? [e.config.lane.relay_id] : [])))].sort(byText);
-  const deployments = stackRelays.length > 0 && reader.stackDeployments ? await reader.stackDeployments(stackRelays) : null;
-  const deploymentOf = (relayId: string): StackDeploymentStanding => (deployments === null ? "serving" : (deployments.get(relayId) ?? "gone"));
-  const routeAcceptedClients =
+  const provenIds = evidence.filter((v) => v.outcome === "pass" && v.expires_at > at).map((v) => v.id);
+  const workspaces = [...new Set(endpoints.map((e) => e.workspace_id))].sort(byText);
+  const [deployments, routeAcceptedClients, covered, provenReportRows, signedSnapshotRows] = await Promise.all([
+    stackRelays.length > 0 && reader.stackDeployments ? reader.stackDeployments(stackRelays) : Promise.resolve(null),
     stackRelays.length > 0 && reader.stackRouteAcceptedClients
-      ? await reader.stackRouteAcceptedClients(stackRelays)
-      : new Map<string, StackRouteAcceptedClientsEntry | readonly string[]>();
+      ? reader.stackRouteAcceptedClients(stackRelays)
+      : Promise.resolve(new Map<string, StackRouteAcceptedClientsEntry | readonly string[]>()),
+    stackRelays.length > 0 && reader.stackCoverage ? reader.stackCoverage(stackRelays, nowMs) : Promise.resolve(null),
+    provenIds.length > 0 ? reader.probeReports(provenIds) : Promise.resolve([]),
+    workspaces.length > 0 ? reader.signedSnapshots(workspaces) : Promise.resolve([]),
+  ]);
+  const deploymentOf = (relayId: string): StackDeploymentStanding => (deployments === null ? "serving" : (deployments.get(relayId) ?? "gone"));
   const resolvedAcceptedClients = new Map<string, { readonly acceptedClients?: readonly string[]; readonly effectiveAtMs: number | null }>();
   for (const e of endpoints) {
     if (e.config.lane?.mode !== "stack") continue;
@@ -1572,7 +1751,6 @@ export async function buildSnapshot(
     if (e.config.lane?.mode !== "stack") return undefined;
     return resolvedAcceptedClients.get(offerKey(e.id, m.requested_model, m.protocol));
   };
-  const covered = stackRelays.length > 0 && reader.stackCoverage ? await reader.stackCoverage(stackRelays, nowMs) : null;
   const coverageOf = (relayId: string, baseUrl: string, upstreamModel: string): StackCoverageStanding => {
     if (covered === null) return "serving";
     const value = covered(relayId, baseUrl, upstreamModel);
@@ -1602,17 +1780,14 @@ export async function buildSnapshot(
   }
 
   // What the signed probe report behind each current pass proved.
-  const provenIds = evidence.filter((v) => v.outcome === "pass" && v.expires_at > at).map((v) => v.id);
   const proofs = new Map<string, ProbeEvidence>();
-  if (provenIds.length > 0) {
-    for (const row of await reader.probeReports(provenIds)) {
-      const p = probeEvidence(row);
-      if (p) proofs.set(row.verification_id, p);
-    }
+  for (const row of provenReportRows) {
+    const p = probeEvidence(row);
+    if (p) proofs.set(row.verification_id, p);
   }
-  const registered = [...registeredRefs((await reader.registeredEndpoints()).filter(([, endpointId]) => !reserved(endpointId)))].sort(byText);
+  const registered = [...registeredRefs(rawRegistered.filter(([, endpointId]) => !reserved(endpointId)))].sort(byText);
 
-  const offers = activeOffers(await reader.offers(), at, onSkip);
+  const offers = activeOffers(rawOffers, at, onSkip);
   const quotas = new Map<string, DispatchLimits>();
   // The quota groups of public offers, the ones `quotaLimits` publishes (a key names its endpoint and model).
   const publicQuotaKeys = new Set<string>();
@@ -1658,13 +1833,10 @@ export async function buildSnapshot(
   }
 
   // Every provider workspace's signed snapshot; an endpoint serves only when it is in a valid one.
-  const workspaces = [...new Set(endpoints.map((e) => e.workspace_id))].sort(byText);
   const signed = new Map<string, SnapshotPayload>();
-  if (workspaces.length > 0) {
-    for (const row of await reader.signedSnapshots(workspaces)) {
-      const payload = await recoverSnapshot(row.workspace_id, row.signed, row.sequence, trusted, at);
-      if (payload) signed.set(row.workspace_id, payload);
-    }
+  for (const row of signedSnapshotRows) {
+    const payload = await recoverSnapshot(row.workspace_id, row.signed, row.sequence, trusted, at);
+    if (payload) signed.set(row.workspace_id, payload);
   }
   const published = endpoints.flatMap((e) => {
     const snapshot = signed.get(e.workspace_id);
@@ -1673,12 +1845,6 @@ export async function buildSnapshot(
     );
     return snapshot && listed ? [{ e, snapshot }] : [];
   });
-  const credentials = new Map<string, string>();
-  if (published.length > 0) {
-    const rows = await reader.credentials(published.map(({ e }) => ({ workspace: e.workspace_id, endpoint: e.id, generation: e.credential_generation })));
-    for (const r of rows) credentials.set(`${r.id}\u0000${r.workspace_id}\u0000${r.generation}`, r.credential);
-  }
-
 
   // What each direct route stands on (`routeEvidence`). A pass that is not the registry's latest (a newer one is not
   // listed yet) has its report read too: the route keeps what that pass proved.
@@ -1691,18 +1857,11 @@ export async function buildSnapshot(
     }
   }
   const earlier = [...new Set([...standing.values()].map((found) => found.pass.id))].filter((id) => !provenIds.includes(id));
-  if (earlier.length > 0) {
-    for (const row of await reader.probeReports(earlier)) {
-      const p = probeEvidence(row);
-      if (p) proofs.set(row.verification_id, p);
-    }
-  }
 
   // The public handles: a route of a workspace that holds one is tagged, and the snapshot carries them all.
-  const handleRows = reader.handles === undefined ? [] : [...(await reader.handles())].sort((a, b) => byText(a.handle, b.handle));
+  const handleRows = [...rawHandles].sort((a, b) => byText(a.handle, b.handle));
   const handleOf = new Map(handleRows.map((r) => [r.workspace_id, r.handle]));
   const hasPublishedStack = published.some(({ e }) => e.config.lane?.mode === "stack");
-  const traffic = hasPublishedStack && reader.stackTraffic ? await reader.stackTraffic() : new Map<string, { readonly untilMs: number }>();
   const correlationOptions: StackCorrelationOptions =
     typeof stackCorrelation === "function"
       ? {
@@ -1711,14 +1870,49 @@ export async function buildSnapshot(
           },
         }
       : (stackCorrelation ?? {});
+  const hasReadinessReader = hasPublishedStack && reader.stackCheckReadiness !== undefined;
+  const publishedEndpointIds = published.map(({ e }) => e.id);
+  const trackRestrictedLapses =
+    correlationOptions.previousRestrictedLapses !== undefined || correlationOptions.onRestrictedLapsesChange !== undefined;
+  const previousRestrictedLapses = correlationOptions.previousRestrictedLapses ?? new Map<string, RestrictedRouteLapseState>();
+
+  // Pipeline the independent pure-SELECT queries; `decliningRoutes` runs alone afterward because `readDeclineRuns`
+  // uses SAVEPOINT / SET LOCAL on the same transaction connection.
+  const [credentialRows, earlierReportRows, traffic, stackReadiness, routeAvailability, rawRecent, hostEligibility] = await Promise.all([
+    published.length > 0
+      ? reader.credentials(published.map(({ e }) => ({ workspace: e.workspace_id, endpoint: e.id, generation: e.credential_generation })))
+      : Promise.resolve([]),
+    earlier.length > 0 ? reader.probeReports(earlier) : Promise.resolve([]),
+    hasPublishedStack && reader.stackTraffic ? reader.stackTraffic() : Promise.resolve(new Map<string, { readonly untilMs: number }>()),
+    hasReadinessReader ? reader.stackCheckReadiness!() : Promise.resolve(null),
+    publishedEndpointIds.length > 0 && reader.routeAvailability
+      ? reader.routeAvailability(publishedEndpointIds, nowMs, trackRestrictedLapses ? previousRestrictedLapses : undefined)
+      : Promise.resolve(new Map<string, RouteAvailabilitySummary>()),
+    publishedEndpointIds.length > 0 && reader.recentVerifications
+      ? reader.recentVerifications(publishedEndpointIds)
+      : Promise.resolve([] as readonly { readonly endpoint_id: string; readonly record: string }[]),
+    publishedEndpointIds.length > 0 && reader.hostEligibility
+      ? reader.hostEligibility(publishedEndpointIds)
+      : Promise.resolve(new Map<string, HostEligibility>()),
+  ]);
+
+  const credentials = new Map<string, string>();
+  for (const r of credentialRows) credentials.set(`${r.id}\u0000${r.workspace_id}\u0000${r.generation}`, r.credential);
+  for (const row of earlierReportRows) {
+    const p = probeEvidence(row);
+    if (p) proofs.set(row.verification_id, p);
+  }
+  const decliningRoutes =
+    publishedEndpointIds.length > 0 && reader.decliningRoutes
+      ? await reader.decliningRoutes(publishedEndpointIds, nowMs, new Set(resolvedAcceptedClients.keys()))
+      : new Map<string, number>();
+
   // N2 + R1: when `MaintenanceDO` reports `ready = false`, OR the readiness row is missing (`null`) or older
   // than 5 minutes (`nowMs - updatedAtMs > STACK_CHECK_READINESS_MAX_AGE_MS`, whether `ready = true` or `false`),
   // never hide ANY stack route (traffic-down ones included). An existing row going stale pages immediately once
   // per state change; a missing row waits `STACK_CHECK_READINESS_MISSING_GRACE_MS` (10 min) before paging so a
   // deploy where `jobs` starts before `console` writes its first heartbeat does not false-page. Readers that omit
   // `stackCheckReadiness` entirely (minimal unit-test mocks) stay ready.
-  const hasReadinessReader = hasPublishedStack && reader.stackCheckReadiness !== undefined;
-  const stackReadiness = hasReadinessReader ? await reader.stackCheckReadiness!() : null;
   const stackReadinessStale =
     hasReadinessReader &&
     (stackReadiness === null ||
@@ -1738,18 +1932,6 @@ export async function buildSnapshot(
     correlationOptions.onReadinessStaleTransition?.({ nextState: null, alert: null });
   }
   const stackChecksUnavailable = hasReadinessReader && (stackReadinessStale || stackReadiness!.ready === false);
-  const publishedEndpointIds = published.map(({ e }) => e.id);
-  const trackRestrictedLapses =
-    correlationOptions.previousRestrictedLapses !== undefined || correlationOptions.onRestrictedLapsesChange !== undefined;
-  const previousRestrictedLapses = correlationOptions.previousRestrictedLapses ?? new Map<string, RestrictedRouteLapseState>();
-  const decliningRoutes =
-    publishedEndpointIds.length > 0 && reader.decliningRoutes
-      ? await reader.decliningRoutes(publishedEndpointIds, nowMs, new Set(resolvedAcceptedClients.keys()))
-      : new Map<string, number>();
-  const routeAvailability =
-    publishedEndpointIds.length > 0 && reader.routeAvailability
-      ? await reader.routeAvailability(publishedEndpointIds, nowMs, trackRestrictedLapses ? previousRestrictedLapses : undefined)
-      : new Map<string, RouteAvailabilitySummary>();
   const restrictedEvaluated: {
     readonly key: string;
     readonly summary: RouteAvailabilitySummary | undefined;
@@ -1758,20 +1940,17 @@ export async function buildSnapshot(
   const latestBindingEvidence = new Map<string, VerificationRecord>();
   for (const v of evidence) latestBindingEvidence.set(`${v.endpoint_id}\u0000${v.model}\u0000${v.protocol}\u0000${v.credential_generation}\u0000${v.config_fingerprint}`, v);
   const recentBindingEvidence = new Map<string, VerificationRecord[]>();
-  if (publishedEndpointIds.length > 0 && reader.recentVerifications) {
-    const rawRecent = await reader.recentVerifications(publishedEndpointIds);
-    for (const row of rawRecent) {
-      let parsed: VerificationRecord;
-      try {
-        parsed = parseVerification(parsePlain(row.record));
-      } catch {
-        continue;
-      }
-      const bKey = `${parsed.endpoint_id}\u0000${parsed.model}\u0000${parsed.protocol}\u0000${parsed.credential_generation}\u0000${parsed.config_fingerprint}`;
-      const list = recentBindingEvidence.get(bKey);
-      if (list === undefined) recentBindingEvidence.set(bKey, [parsed]);
-      else list.push(parsed);
+  for (const row of rawRecent) {
+    let parsed: VerificationRecord;
+    try {
+      parsed = parseVerification(parsePlain(row.record));
+    } catch {
+      continue;
     }
+    const bKey = `${parsed.endpoint_id}\u0000${parsed.model}\u0000${parsed.protocol}\u0000${parsed.credential_generation}\u0000${parsed.config_fingerprint}`;
+    const list = recentBindingEvidence.get(bKey);
+    if (list === undefined) recentBindingEvidence.set(bKey, [parsed]);
+    else list.push(parsed);
   }
   const routes: SnapshotRoute[] = [];
   const activeStackRelays = new Set<string>();
@@ -1875,6 +2054,7 @@ export async function buildSnapshot(
         ...((since) => (since === undefined ? {} : { decliningSinceMs: since }))(decliningRoutes.get(declineRunKey(e.id, m.requested_model, m.protocol))),
         ...(stackVerified ? { stackVerified: true as const } : {}),
         ...(acceptedClients === undefined ? {} : { acceptedClients }),
+        ...((eligibility) => (eligibility === undefined ? {} : { hostEligibility: eligibility }))(routeHostEligibility(hostEligibility, e.id, e.config.base_url)),
       });
     }
   }
@@ -1914,85 +2094,35 @@ export async function buildSnapshot(
   }
 
 
-  // Each customer workspace's preferences, read as the first usable key's holder may read them.
-  const holders: { user_id: string; workspace_id: string }[] = [];
-  const seen = new Set<string>();
-  for (const k of keys) {
-    if (keyRefusal(k, at) !== null || seen.has(k.workspaceId)) continue;
-    seen.add(k.workspaceId);
-    holders.push({ user_id: k.userId, workspace_id: k.workspaceId });
-  }
-  const preferences: { workspaceId: string; region: string; lowBalanceMicrousd: number | null }[] = [];
-  if (holders.length > 0) {
-    let read: readonly ({ readonly region: string; readonly low_balance_microusd: number | null } | null)[];
-    try {
-      read = await reader.preferences(holders);
-    } catch (err) {
-      throw new SnapshotPreferencesError("preferences", `failed to load workspace preferences: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
-    }
-    if (!Array.isArray(read) || read.length !== holders.length) {
-      throw new SnapshotPreferencesError("preferences", `preferences query returned ${Array.isArray(read) ? read.length : typeof read} rows for ${holders.length} workspace(s)`);
-    }
-    holders.forEach((h, i) => {
-      const p = read[i];
-      // `preferences_for` answers Forbidden for a holder without an active membership, and the
-      // server's refresh fails on it (`read?`).
-      if (p === null || p === undefined || typeof p.region !== "string") {
-        throw new SnapshotPreferencesError("preferences", `no active membership behind a usable key of workspace ${h.workspace_id}`);
-      }
-      preferences.push({ workspaceId: h.workspace_id, region: p.region, lowBalanceMicrousd: p.low_balance_microusd });
-    });
-  }
-  let rawRoutingDefaults: readonly { readonly workspace_id: string; readonly routing: string }[];
-  try {
-    rawRoutingDefaults = await reader.routingDefaults();
-  } catch (err) {
-    throw new SnapshotPreferencesError("routing_defaults", `failed to load workspace routing defaults: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
-  }
-  if (!Array.isArray(rawRoutingDefaults)) {
-    throw new SnapshotPreferencesError("routing_defaults", "routing defaults query did not return an array");
-  }
-  const routingDefaults = rawRoutingDefaults
-    .map((r) => {
-      if (r === null || typeof r !== "object" || typeof r.workspace_id !== "string" || typeof r.routing !== "string") {
-        throw new SnapshotPreferencesError("routing_defaults", "routing defaults query returned a malformed row");
-      }
-      return { workspaceId: r.workspace_id, routing: r.routing };
-    })
-    .sort((a, b) => byText(a.workspaceId, b.workspaceId));
-
-  // The content recipients of every workspace with a usable key, and of the anonymous scope (content.md 2.6).
-  const usable = [...new Set(keys.filter((k) => keyRefusal(k, at) === null).map((k) => `workspace:${k.workspaceId}`))].sort(byText);
-  const recipients = [...(await reader.contentRecipients(["anonymous", ...usable], recipientDays(nowMs)))].sort((a, b) => byText(a.scope, b.scope) || a.day - b.day || a.generation - b.generation);
-
   // Reserved routes name no model to the public: neither facts, limits nor a reference price come from them.
   const liveRoutes = routes.filter((r) => !stackRouteNamesOnly(r) && !reserved(r.endpointId));
-  const models = await routedModels(reader, liveRoutes, reference);
+  const [models, rawRoutingPolicy, rawPools] = await Promise.all([
+    routedModels(reader, liveRoutes, reference),
+    reader.routingPolicy === undefined ? Promise.resolve(undefined) : reader.routingPolicy(),
+    reader.privatePools === undefined ? Promise.resolve(undefined) : reader.privatePools(nowMs),
+  ]);
   // The routing policy as stored, and each routed model's reference price (live lane routes' models among them).
-  const routing = reader.routingPolicy === undefined ? undefined : snapshotRouting(await reader.routingPolicy(), liveRoutes.map((r) => r.mapping.requested_model), reference?.prices);
+  const routing = rawRoutingPolicy === undefined ? undefined : snapshotRouting(rawRoutingPolicy, liveRoutes.map((r) => r.mapping.requested_model), reference?.prices);
   let privatePools: PrivatePoolOverlay[] | undefined;
-  if (reader.privatePools !== undefined) {
-    const rawPools = await reader.privatePools(nowMs);
-    if (rawPools.length > 0) {
-      const normalized: PrivatePoolOverlay[] = [];
-      const seenPoolIds = new Set<string>();
-      for (const rawPool of rawPools) {
-        const checked = validateRateOverlayPool(rawPool);
-        if (!checked.ok) {
-          const first = checked.errors[0];
-          throw new Error(
-            `invalid rate overlay pool ${String(rawPool?.id ?? "(unknown)")}: ${first?.field ?? "pool"} (${first?.code ?? "invalid"}): ${first?.message ?? "validation failed"}`,
-          );
-        }
-        if (seenPoolIds.has(checked.value.id)) {
-          throw new Error(`duplicate rate overlay pool id in snapshot reader output: ${checked.value.id}`);
-        }
-        seenPoolIds.add(checked.value.id);
-        normalized.push(checked.value);
+  if (rawPools !== undefined && rawPools.length > 0) {
+    const normalized: PrivatePoolOverlay[] = [];
+    const seenPoolIds = new Set<string>();
+    for (const rawPool of rawPools) {
+      const checked = validateRateOverlayPool(rawPool);
+      if (!checked.ok) {
+        const first = checked.errors[0];
+        throw new Error(
+          `invalid rate overlay pool ${String(rawPool?.id ?? "(unknown)")}: ${first?.field ?? "pool"} (${first?.code ?? "invalid"}): ${first?.message ?? "validation failed"}`,
+        );
       }
-      normalized.sort((a, b) => byText(a.id, b.id));
-      privatePools = normalized;
+      if (seenPoolIds.has(checked.value.id)) {
+        throw new Error(`duplicate rate overlay pool id in snapshot reader output: ${checked.value.id}`);
+      }
+      seenPoolIds.add(checked.value.id);
+      normalized.push(checked.value);
     }
+    normalized.sort((a, b) => byText(a.id, b.id));
+    privatePools = normalized;
   }
   const sorted = routes.sort((a, b) => byText(a.capacityKey, b.capacityKey));
   const reservedSplit = splitReserved(sorted, capacities, reservedFor, privatePools, onSkip);
@@ -2001,20 +2131,20 @@ export async function buildSnapshot(
 
   return {
     format: SNAPSHOT_FORMAT,
-    authRevision: auth.revision,
+    authRevision,
     keys,
     routes: publicRoutes.filter((r) => r.capabilities.streamedOnly !== true),
     ...(streamedOnly.length === 0 ? {} : { streamedOnlyRoutes: streamedOnly }),
     capacities: reservedSplit.capacities.sort((a, b) => byText(a.capacityKey, b.capacityKey)),
     quotaLimits: [...quotas].filter(([key]) => publicQuotaKeys.has(key)).map(([key, limits]) => ({ key, limits })).sort((a, b) => byText(a.key, b.key)),
-    preferences: preferences.sort((a, b) => byText(a.workspaceId, b.workspaceId)),
+    preferences,
     preferencesLoaded: true,
     workspaces: workspaceRows,
     routingDefaults,
     registered,
     mapped: [...mapped.values()].sort((a, b) => byText(`${a.model}\u0000${a.protocol}\u0000${a.lane === true ? 1 : 0}`, `${b.model}\u0000${b.protocol}\u0000${b.lane === true ? 1 : 0}`)),
-    translation: await reader.translationPolicy(),
-    replayKey: reader.replayKey === undefined ? null : await reader.replayKey(),
+    translation,
+    replayKey,
     contentRecipients: recipients,
     ...(models === undefined ? {} : { modelFacts: models.facts, modelLimits: models.limits }),
     ...(reference === undefined || reference.largestWindow === null ? {} : { largestWindow: reference.largestWindow }),
@@ -2271,4 +2401,14 @@ async function routedModels(
     }
   }
   return { facts, limits };
+}
+
+/**
+ * The stored eligibility of endpoint `endpointId` for a route whose base URL is `baseUrl`: only on an AWS Bedrock host
+ * (`bedrockHost`), the one kind of Direct API route that may serve a request kept to trusted hosts, and only while
+ * checked (verified-host.ts). Any other route carries none.
+ */
+export function routeHostEligibility(stored: ReadonlyMap<string, HostEligibility>, endpointId: string, baseUrl: string): HostEligibility | undefined {
+  if (bedrockHost(baseUrl) === null) return undefined;
+  return stored.get(endpointId);
 }

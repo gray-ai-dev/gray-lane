@@ -4,7 +4,7 @@ import { ERROR_BODY_LIMIT } from "@gray/errors";
 import type { Sizing } from "@gray/holds";
 import { type Json, isObject } from "@gray/json";
 import { eqIgnoreAsciiCase } from "@gray/limits";
-import { type ContentStart, type FinishReason, type HostedToolCalls, type HostedToolName, type OutputLimit, type Protocol, type RequestedHostedTool, type Settlement, type AnswerEndFailure, AnswerEnd, DEFAULT_UNBOUNDED_TOOL_USES, GeminiRefusal, HOSTED_TOOL_NAMES, missingUsageReason, unfinished } from "@gray/protocol";
+import { type ContentStart, type FinishReason, type HostedToolCalls, type HostedToolName, type OutputLimit, type OutputOverrun, type Protocol, type RequestedHostedTool, type Settlement, type AnswerEndFailure, AnswerEnd, DEFAULT_UNBOUNDED_TOOL_USES, GeminiRefusal, HOSTED_TOOL_NAMES, missingUsageReason, unfinished } from "@gray/protocol";
 import type { FinishError } from "../image-usage.ts";
 import type { SettleOutcome } from "../relay.ts";
 import { outputOverhead, type Route } from "../routes.ts";
@@ -12,9 +12,15 @@ import { ERROR_DETAIL_BYTES, bounded } from "../sinks.ts";
 import type { GatewaySnapshot, SupplierQuote } from "../snapshot.ts";
 import type { Attempt, Answering, SettleEnd } from "./types.ts";
 
-/** The output a request may be billed for at its serving route (`OutputLimit`). */
-export function outputLimit(a: Answering, route: Route): OutputLimit {
-  return { maxOutputTokens: a.outputCap, allowance: BigInt(route.record.outputOverheadTokens ?? 0), candidateCount: a.candidates };
+/**
+ * The output a request may be billed for (`OutputLimit`): the client's own cap, whatever its serving route. The route's
+ * declared output allowance widens the hold, the answer limit (`answerTokens`), and the hard refusal guard
+ * (`(max_tokens + output_overhead_tokens) x candidates`), never the billing bound: an answer between the client's cap
+ * and the hard guard is charged at the cap (default `charge_limit`) or refused (`refuse`), and an answer past the hard
+ * guard is always refused uncharged.
+ */
+export function outputLimit(a: Answering, route: Route, overrun: OutputOverrun): OutputLimit {
+  return { maxOutputTokens: a.outputCap, candidateCount: a.candidates, outputAllowance: route.record.outputOverheadTokens ?? 0, overrun };
 }
 
 /**

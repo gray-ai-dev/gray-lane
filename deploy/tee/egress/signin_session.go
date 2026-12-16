@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -1224,7 +1225,7 @@ func (st *signInState) saveRecordsLocked() {
 		return
 	}
 	if err := writeFileAtomic(st.recordsFile, data, 0o600); err != nil && st.logger != nil {
-		st.logger.Printf("egress: sign-in records write failed: %v", err)
+		emitEgressLog(st.logger, time.Now, slog.LevelError, egressSignInRecordsWriteFailEvent, slog.String("error", sanitizeLogError(err.Error())))
 	}
 }
 

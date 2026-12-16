@@ -533,8 +533,8 @@ export function attachScanStrings(
  * decode, so a key `"\uFEFFmodel"` would read as `"model"`. For a tokenizer made with
  * `stringBufferSize: 0` (its own builder is replaced, so it need not allocate one).
  */
-export function exactStrings(tokenizer: Tokenizer): void {
-  attachScanStrings(tokenizer, () => true);
+export function exactStrings(tokenizer: Tokenizer): ScanStrings {
+  return attachScanStrings(tokenizer, () => true);
 }
 
 /**

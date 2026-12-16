@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"mime"
@@ -184,8 +185,8 @@ func (s *server) putAccounts(rec *responseRecorder, r *http.Request, entry *requ
 		refuse()
 		return
 	}
-	// A JSON null decodes to a nil slice; only an array (possibly empty) is a table. checkStrictJSON refuses a
-	// repeated member, which encoding/json would read as its last value.
+	// A JSON null decodes to a nil slice; only an array (possibly empty) is a table. checkStrictJSON bounds depth
+	// and number magnitude; decodeControl uses encoding/json/v2 for exact member names and duplicate rejection.
 	var rows []wireAccount
 	if checkStrictJSON(body) != nil || !decodeControl(body, &rows) || rows == nil {
 		refuse()
@@ -753,13 +754,7 @@ func validQueryText(query string) bool {
 // decodeControl decodes one JSON value with no unknown member and nothing after it. The entry is Gray's own
 // code; this strictness turns a drifted field name into a refusal instead of a silently absent value.
 func decodeControl(body []byte, into any) bool {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(into); err != nil {
-		return false
-	}
-	var trailing json.RawMessage
-	return errors.Is(dec.Decode(&trailing), io.EOF)
+	return jsonv2.Unmarshal(body, into, jsonv2.RejectUnknownMembers(true)) == nil
 }
 
 // streamFeed is GET …/events: the rid's records as NDJSON, each batch flushed as it is taken, until `done`.

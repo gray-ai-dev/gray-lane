@@ -31,7 +31,7 @@
  */
 
 /** The Workers (layout ids, workers/production/src/layout.ts) that own or call a surface. */
-export type RpcWorker = "credit-api" | "credit-signer" | "jobs" | "gateway" | "console" | "lane-bridge" | "lane-watch" | "identity" | "content";
+export type RpcWorker = "alerts" | "credit-api" | "credit-signer" | "jobs" | "gateway" | "console" | "lane-bridge" | "lane-watch" | "identity" | "content";
 
 export interface RpcSurface {
   /** The Worker whose code the surface is. */
@@ -157,6 +157,7 @@ export const RPC_SURFACES = {
   laneEndpointCredentials: { callee: "console", target: "LaneEndpointCredentials", kind: "entrypoint", callers: ["lane-bridge"], calls: ["endpointCredential"] },
   identity: { callee: "identity", target: "IdentityService", kind: "entrypoint", callers: ["console"], calls: ["challenge", "verify"] },
   content: { callee: "content", target: "ContentService", kind: "entrypoint", callers: ["console"], calls: ["open", "ensureWorkspace"] },
+  alertsOps: { callee: "alerts", target: "AlertsOps", kind: "entrypoint", callers: ["console"], calls: ["snapshot"] },
 } as const satisfies Readonly<Record<string, RpcSurface>>;
 
 export type RpcSurfaceId = keyof typeof RPC_SURFACES;
@@ -170,6 +171,9 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // release before it throws, and the route answers 503 ledger_scope_unavailable, so the switch has no reading and the
   // database reset refuses (workers/production/src/jobs-scope.ts).
   "config.ledgerScopes": "console/test/workerd/ledger-scope.test.ts > a gray-jobs of a release before ledgerScopes: 503 ledger_scope_unavailable",
+  // Read-only alert router snapshot for `/api/v1/ops/alerts` and the Ops muted-paging banner: an older gray-alerts
+  // release without `AlertsOps.snapshot` throws, and the console answers cleanly with `available: false` (`alerts_worker_unreachable`), never 500.
+  "alertsOps.snapshot": "console/test/workerd/ops-alerts.test.ts > an older alerts Worker without AlertsOps.snapshot returns unavailable cleanly",
   // The jobs' objects ask the `chain` RoundDO for its ledger scope record during a ledger reset (jobs/src/ledger-scope.ts):
   // a gray-jobs object of a release before it throws, the asker reads the writer as unread, and resets only on an empty
   // chain cursor (otherwise it refuses, ledger_unread, and reads again on its next call).

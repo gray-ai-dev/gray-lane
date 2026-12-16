@@ -22,7 +22,7 @@ import { Tokenizer, TokenType } from "@streamparser/json";
 import { type Json, type JsonObject, JsonError, SERDE_MAX_DEPTH, cloneJson, get, isObject, setMember, toJsonString } from "@gray/json";
 import type { Protocol } from "./types.ts";
 import { type ClientBody, geminiKey, geminiObjectMut } from "./request.ts";
-import { KEPT_STRING_UNITS, type StringPolicy, attachScanStrings, exactStrings, refuseByteOrderMark } from "./answer-scan.ts";
+import { KEPT_STRING_UNITS, type ScanStrings, type StringPolicy, attachScanStrings, exactStrings, refuseByteOrderMark } from "./answer-scan.ts";
 
 /** One top-level member of an object body, by byte offsets into the body. */
 export interface MemberSpan {
@@ -74,8 +74,12 @@ export class TooManyMembers extends Error {
   }
 }
 
-/** Hears every token a layout scan reads, in order, before the scan acts on it (`locateMembers`'s `listen`). */
-export type LayoutListener = (token: TokenType, value: unknown, offset: number) => void;
+/**
+ * Hears every token a layout scan reads, in order, before the scan acts on it (`locateMembers`'s `listen`). For a
+ * string token, `bytes` is the UTF-8 length of the whole decoded string (escapes resolved), also when `value` holds
+ * only its prefix.
+ */
+export type LayoutListener = (token: TokenType, value: unknown, offset: number, bytes?: number) => void;
 
 /**
  * Controls how `locateMembers` decodes non-top-level strings when a `listen` callback is supplied.
@@ -145,6 +149,7 @@ export function locateMembers(
   // `prefixUnits` UTF-16 units) so multi-MiB payloads never materialize on the V8 heap. A byte order mark
   // outside strings is refused wherever it appears (`refuseByteOrderMark`).
   const tokenizer = new Tokenizer({ stringBufferSize: 0 });
+  let strings: ScanStrings | null = null;
   if (listen === undefined) {
     attachScanStrings(tokenizer, () => (depth === 1 && key === undefined ? "key" : "prefix"), 0);
   } else if (options?.valueLimit !== undefined) {
@@ -153,7 +158,7 @@ export function locateMembers(
     const keepWhole = options.keepWhole;
     let cachedPrefix: string | null = null;
     let cachedPrefixPolicy: StringPolicy | null = null;
-    attachScanStrings(
+    strings = attachScanStrings(
       tokenizer,
       () => {
         if (depth === 1 && key === undefined) return "key";
@@ -171,11 +176,11 @@ export function locateMembers(
       prefixUnits,
     );
   } else {
-    exactStrings(tokenizer);
+    strings = exactStrings(tokenizer);
   }
   refuseByteOrderMark(tokenizer);
   tokenizer.onToken = ({ token, value, offset }) => {
-    listen?.(token, value, offset);
+    listen?.(token, value, offset, token === TokenType.STRING && strings !== null ? strings.byteLength : undefined);
     switch (token) {
       case TokenType.LEFT_BRACE:
       case TokenType.LEFT_BRACKET:

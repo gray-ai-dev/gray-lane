@@ -116,6 +116,7 @@ type server struct {
 	// mirrorSignals counts what the tunnels' taps did not record (mirror_signals.go).
 	mirrorSignals mirrorSignals
 	logger        *log.Logger
+	httpErrorLog  *log.Logger
 	// afterFunc arms the connect-phase timer (D66). It is time.AfterFunc in production; a test
 	// replaces it to fire the phase deterministically instead of waiting on the wall clock.
 	afterFunc func(time.Duration, func()) *time.Timer
@@ -415,13 +416,12 @@ func planTarget(r *http.Request, checkHost bool) (requestPlan, string) {
 // ServeHTTP is the unix socket's handler: the entry's direct vendor traffic, with a relay stack
 // (-relay-listen) the control API under /v1/stack/ (S14, S15) and GET /v1/egress/health, with -peer
 // the peer mode under /v1/peer/ and /peer/ (peer.go), and with -routes the endpoint routes, /v1/routes
-// and /route/ (endpoint_routes.go). Entry mode (without -relay-listen) refuses /v1/egress/health with
-// egress_route_refused; the relay listener has its own handler (serveRelay), which serves none of these
-// control endpoints.
+// and /route/ (endpoint_routes.go). GET /v1/egress/health is served in both modes (egress_health.go); the
+// relay listener has its own handler (serveRelay), which serves none of these control endpoints.
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := rawPathOf(r)
 	switch {
-	case s.stack != nil && path == egressHealthPath:
+	case path == egressHealthPath:
 		s.handled(w, r, s.serveEgressHealth)
 	case s.ops != nil && strings.HasPrefix(path, stackOpsControlPrefix):
 		s.handled(w, r, s.serveOpsControl)
@@ -907,6 +907,17 @@ type requestLog struct {
 	Error         string `json:"error"`
 	// Peer is a peer request's timing (peer.go), absent from every other line.
 	Peer *peerTiming `json:"peer,omitempty"`
+}
+
+func (s *server) serverErrorLog() *log.Logger {
+	if s != nil && s.httpErrorLog != nil {
+		return s.httpErrorLog
+	}
+	var clock func() time.Time
+	if s != nil {
+		clock = s.clockNow
+	}
+	return newHTTPServerErrorLog(io.Discard, clock)
 }
 
 func (s *server) logRequest(entry requestLog) {

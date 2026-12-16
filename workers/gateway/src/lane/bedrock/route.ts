@@ -23,7 +23,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { GRAY_BEDROCK_CONVERSE_V1, bedrockModelCommitment, encodeConverseV1 } from "@gray/lane";
 import { bedrockHost, bedrockModelKind, bedrockModelSegment, upstreamDialect } from "@gray/snapshot";
 import { EGRESS_HEADER, EGRESS_OWN_HEADER } from "../hooks.ts";
-import { type AnswerContext, type BedrockAnswerCode, converseJsonAnswer, converseStreamAnswer } from "./answer.ts";
+import { type AnswerContext, type BedrockAnswerCode, bedrockErrorResponse, converseJsonAnswer, converseStreamAnswer } from "./answer.ts";
 
 /** Why a Bedrock route was passed over without an attempt: met outside the entry's endpoint attempts. */
 export const BEDROCK_LANE_ONLY = "bedrock_lane_only";
@@ -103,37 +103,6 @@ export function bedrockAnswer(
   return new Response(body, { status: response.status, headers });
 }
 
-/** The error types Bedrock names in `x-amzn-ErrorType`, and the answer the classifier reads. The body is not read. */
-const ERRORS: Readonly<Record<string, { readonly status: number; readonly type: string; readonly code: string }>> = {
-  // 429: the (endpoint, model) cools down, as every route's 429 does; nothing else of the account is touched.
-  ThrottlingException: { status: 429, type: "rate_limit_error", code: "rate_limit_exceeded" },
-  ServiceQuotaExceededException: { status: 429, type: "rate_limit_error", code: "rate_limit_exceeded" },
-  // Bedrock answers 429 for a model still loading. It is no rate limit: as a 503 it is the upstream's failure, which
-  // the attempt's failover retries within the request's attempt cap, and it does not lower the route's rank (F17).
-  ModelNotReadyException: { status: 503, type: "server_error", code: "model_not_ready" },
-  // 424 and 408: the model failed or timed out. An upstream failure, not charged, never the client's error (F17).
-  ModelErrorException: { status: 502, type: "server_error", code: "upstream_model_error" },
-  ModelStreamErrorException: { status: 502, type: "server_error", code: "upstream_model_error" },
-  ModelTimeoutException: { status: 504, type: "server_error", code: "upstream_timeout" },
-  // 401 and 403: the key. They carry the supplier error contract's `credential_refused` (docs/supplier-error-codes.md),
-  // which rests the whole endpoint (@gray/errors `contractCause`, cause `auth`) and alerts, as F17 asks. Without it a
-  // 403 rests nothing: the message is Gray's own fixed text, which carries none of the refusal words `readRest` reads.
-  AccessDeniedException: { status: 403, type: "permission_error", code: "credential_refused" },
-  UnrecognizedClientException: { status: 401, type: "authentication_error", code: "credential_refused" },
-  ExpiredTokenException: { status: 401, type: "authentication_error", code: "credential_refused" },
-  ValidationException: { status: 400, type: "invalid_request_error", code: "invalid_request" },
-  ResourceNotFoundException: { status: 404, type: "not_found_error", code: "model_not_found" },
-  InternalServerException: { status: 500, type: "server_error", code: "server_error" },
-  ServiceUnavailableException: { status: 503, type: "server_error", code: "server_error" },
-};
-
-/** The error type an `x-amzn-ErrorType` value names: the part before its first `:` (Bedrock appends a namespace URL). */
-function errorType(value: string | null): string | null {
-  if (value === null) return null;
-  const name = value.split(":")[0]!.trim();
-  return /^[A-Za-z]{1,64}$/.test(name) ? name : null;
-}
-
 /**
  * A non-2xx Bedrock answer as a Responses error answer, by its error type (F17). The provider's message is not passed on:
  * an AWS message can name the supplier's account or profile, which a receipt and a client never see. An answer egress
@@ -141,18 +110,7 @@ function errorType(value: string | null): string | null {
  */
 export function bedrockError(response: Response): Response {
   if (response.headers.has(EGRESS_OWN_HEADER)) return response;
-  const type = errorType(response.headers.get("x-amzn-errortype"));
-  void response.body?.cancel().catch(() => {});
-  const known = type === null ? undefined : Object.hasOwn(ERRORS, type) ? ERRORS[type] : undefined;
-  const status = known?.status ?? (response.status >= 400 && response.status <= 599 ? response.status : 502);
-  const body = {
-    error: {
-      message: `Amazon Bedrock returned ${type ?? "an error"} (HTTP ${response.status}).`,
-      type: known?.type ?? (status >= 500 ? "server_error" : "invalid_request_error"),
-      code: known?.code ?? null,
-    },
-  };
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  return bedrockErrorResponse(response);
 }
 
 const PROFILE_ACCOUNT = /^arn:aws:bedrock:[a-z0-9-]+:([0-9]{12}):application-inference-profile\//;

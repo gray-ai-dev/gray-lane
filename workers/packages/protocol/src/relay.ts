@@ -752,8 +752,8 @@ export class StreamObserver {
    *
    * - Protocol-defined upfront/cumulative input/cache counters (`anthropic_messages` `message_start`,
    *   `gemini` `usageMetadata`) are used when observed; otherwise `fallbackInputTokens` (counted from
-   *   visible `CanonicalRequest` bytes, or 0 for `>4 MiB` Tier B/C bodies and hidden
-   *   `previous_response_id` prior context) is placed in `cache_read` so unreported input bills at
+   *   visible `CanonicalRequest` bytes, for `>4 MiB` Tier B/C bodies from the conversation text their layout
+   *   scan counted, and 0 for hidden `previous_response_id` prior context) is placed in `cache_read` so unreported input bills at
    *   `min(input, cacheRead)`.
    * - Mid-stream upstream output counters are trusted ONLY on protocols that define cumulative
    *   mid-stream usage (`gemini`), capped at `min(upstreamOutput, outputUtf8Bytes)`; all other
@@ -818,40 +818,56 @@ export class StreamObserver {
 const U64_MAX = 18446744073709551615n;
 
 /**
- * The output a request may be billed for: `(max_output_tokens + allowance) × candidates`, the
- * bound `Admission::finish` checks the native output counter against before it charges.
+ * What an answer whose reported output passes the request's bound gets (gateway OUTPUT_OVERRUN): `refuse` fails it
+ * uncharged (`upstream_usage_exceeds_limit`); `charge_limit` charges its output at the bound, the supplier carrying the
+ * rest. Either way nothing is billed past the client's own cap.
+ */
+export type OutputOverrun = "refuse" | "charge_limit";
+
+/**
+ * The output a request may be billed for: `max_output_tokens × candidates`, the client's own cap. An endpoint's
+ * declared output allowance (`output_overhead_tokens`) widens what is held and served for an answer, never this
+ * bound: a supplier's declaration cannot let its own usage report bill past what the client allowed.
  */
 export interface OutputLimit {
   /** The request's per-candidate output cap (`CanonicalRequest.max_output_tokens`), if it sets one. */
   readonly maxOutputTokens: number | undefined;
-  /** The output allowance the serving endpoint declared: tokens past the cap it may report. */
-  readonly allowance: bigint;
   /** `outputCandidateCount(protocol, body)`: Chat `n`, Gemini `candidateCount`, else 1. */
   readonly candidateCount: number;
+  /**
+   * The serving route's declared per-candidate output allowance (`output_overhead_tokens`, default 0).
+   * Widens only the hard refusal guard `(maxOutputTokens + outputAllowance) × candidateCount` — never the
+   * billing bound (`outputBound`). Any report past the hard guard is refused even under `charge_limit`.
+   */
+  readonly outputAllowance?: number | undefined;
+  /** What an answer between the billing bound and the hard guard gets. */
+  readonly overrun: OutputOverrun;
 }
 
 /**
  * How a finished answer settles: billed, or nothing billed with the reason kept. `missing` and
  * `invalid` are `billedTokens`'s; `output_over_limit` is the gateway's `OutputOverLimit` (an
- * upstream reporting more output than the request allowed: the request fails with
- * `upstream_usage_exceeds_limit` and is not charged).
+ * upstream reporting more output than the request allowed, under OUTPUT_OVERRUN refuse: the request
+ * fails with `upstream_usage_exceeds_limit` and is not charged).
  */
-export type Settlement = BilledUsage | { readonly kind: "output_over_limit"; readonly reason: string };
+export type Settlement =
+  | BilledUsage
+  /** Billed at the bound (`charge_limit`): `tokens.output` is the bound, `cappedFrom` the output the upstream reported. */
+  | { readonly kind: "billed"; readonly tokens: BilledTokens; readonly cappedFrom: bigint }
+  | { readonly kind: "output_over_limit"; readonly reason: string };
 
-function outputBound(limit: OutputLimit): bigint | undefined {
-  const { maxOutputTokens, allowance, candidateCount } = limit;
+/** The bound: `max_output_tokens × candidates`, saturating at u64; none when the request sets no cap. */
+export function outputBound(limit: OutputLimit): bigint | undefined {
+  const { maxOutputTokens, candidateCount } = limit;
   if (maxOutputTokens !== undefined && !(Number.isSafeInteger(maxOutputTokens) && maxOutputTokens >= 0)) {
     throw new RangeError("maxOutputTokens must be a non-negative integer");
   }
-  if (allowance < 0n) throw new RangeError("allowance must not be negative");
   if (!(Number.isSafeInteger(candidateCount) && candidateCount >= 1)) {
     throw new RangeError("candidateCount must be a positive integer");
   }
   if (maxOutputTokens === undefined) return undefined;
-  // `u64::from(cap).saturating_add(allowance) * u64::from(candidate_count)`; the product is exact
-  // here (Rust's u64 product cannot overflow for a cap and allowance a request can carry).
-  const perCandidate = BigInt(maxOutputTokens) + allowance;
-  return (perCandidate > U64_MAX ? U64_MAX : perCandidate) * BigInt(candidateCount);
+  const bound = BigInt(maxOutputTokens) * BigInt(candidateCount);
+  return bound > U64_MAX ? U64_MAX : bound;
 }
 
 /**
@@ -859,10 +875,9 @@ function outputBound(limit: OutputLimit): bigint | undefined {
  * final usage is not charged, whatever earlier frames reported (an Anthropic `message_start` counts
  * output 1), and its reason names the event and the counters it lacked (`finalUsageMissingReason`);
  * native output (`usage.output_tokens`, the decoder's or the parsed response's) above `limit`'s
- * bound is `output_over_limit`, with the counts it was judged by; otherwise the raw usage by
- * `billedTokens`. Nothing here bills an estimate. A route that prices image or audio tokens apart
- * from text then reads their subsets with `modalityUsage` (src/counters.ts), as Rust's
- * `modality_usage` does after `billable_usage`; the charge itself is `charge` / `usageCost` there.
+ * bound is `output_over_limit` under `refuse`, with the counts it was judged by, or billed at the
+ * bound under `charge_limit`; otherwise the raw usage by `billedTokens`. Nothing here bills an
+ * estimate, and nothing bills past the bound.
  */
 function outputOverBound(protocol: Protocol, usage: Usage, rawUsage: Json, bound: bigint): bigint | undefined {
   if (usage.output_tokens > bound) return usage.output_tokens;
@@ -879,29 +894,75 @@ function outputOverBound(protocol: Protocol, usage: Usage, rawUsage: Json, bound
   return undefined;
 }
 
+/** The hard refusal guard: `(max_output_tokens + outputAllowance) × candidates`, saturating at u64; none when no cap is set. */
+export function outputHardBound(limit: OutputLimit): bigint | undefined {
+  const { maxOutputTokens, candidateCount, outputAllowance = 0 } = limit;
+  if (maxOutputTokens !== undefined && !(Number.isSafeInteger(maxOutputTokens) && maxOutputTokens >= 0)) {
+    throw new RangeError("maxOutputTokens must be a non-negative integer");
+  }
+  if (!(Number.isSafeInteger(candidateCount) && candidateCount >= 1)) {
+    throw new RangeError("candidateCount must be a positive integer");
+  }
+  if (!(Number.isSafeInteger(outputAllowance) && outputAllowance >= 0)) {
+    throw new RangeError("outputAllowance must be a non-negative integer");
+  }
+  if (maxOutputTokens === undefined) return undefined;
+  const hard = (BigInt(maxOutputTokens) + BigInt(outputAllowance)) * BigInt(candidateCount);
+  return hard > U64_MAX ? U64_MAX : hard;
+}
+
 /**
- * Checks `outputTokens` against the request's `(max_output_tokens + allowance) * candidates` cap
- * (shared by `streamSettlement`, `bufferedSettlement`, and early-disconnect partial settlement).
+ * Checks `outputTokens` against the hard refusal guard `(max_output_tokens + outputAllowance) × candidates`.
+ * Reports past this ceiling are refused unconditionally under both `refuse` and `charge_limit`.
+ */
+export function checkOutputHardLimit(outputTokens: bigint, limit: OutputLimit): { readonly kind: "output_over_limit"; readonly reason: string } | null {
+  const hard = outputHardBound(limit);
+  if (hard === undefined || outputTokens <= hard) return null;
+  const allowance = limit.outputAllowance ?? 0;
+  return {
+    kind: "output_over_limit",
+    reason:
+      allowance > 0
+        ? `${outputTokens} output tokens reported, above the ${hard} hard limit (${limit.maxOutputTokens} + ${allowance} allowance per answer, for ${limit.candidateCount} answer(s))`
+        : `${outputTokens} output tokens reported, above the ${hard} the request allowed: ${limit.maxOutputTokens} per answer, for ${limit.candidateCount} answer(s)`,
+  };
+}
+
+/**
+ * Checks `outputTokens` against the request's `max_output_tokens × candidates` bound (shared by
+ * `streamSettlement`, `bufferedSettlement`, and early-disconnect partial settlement). Null when within it.
  */
 export function checkOutputLimit(outputTokens: bigint, limit: OutputLimit): { readonly kind: "output_over_limit"; readonly reason: string } | null {
   const bound = outputBound(limit);
   if (bound === undefined || outputTokens <= bound) return null;
   return {
     kind: "output_over_limit",
-    reason: `${outputTokens} output tokens reported, above the ${bound} the request allowed: ${limit.maxOutputTokens} per answer plus the route's output allowance of ${limit.allowance}, for ${limit.candidateCount} answer(s)`,
+    reason: `${outputTokens} output tokens reported, above the ${bound} the request allowed: ${limit.maxOutputTokens} per answer, for ${limit.candidateCount} answer(s)`,
   };
+}
+
+/** `tokens` with its output at most the bound (`charge_limit`): what is charged, and what the supplier is paid for. */
+export function chargedAtLimit(tokens: BilledTokens, limit: OutputLimit): BilledTokens {
+  const bound = outputBound(limit);
+  return bound === undefined || tokens.output <= bound ? tokens : { ...tokens, output: bound };
 }
 
 function finish(protocol: Protocol, stream: StreamObserver | undefined, usage: Usage, rawUsage: Json, limit: OutputLimit): Settlement {
   if (stream !== undefined && !stream.finalUsageSeen) return { kind: "missing", reason: finalUsageMissingReason(protocol, rawUsage) };
+  const hard = outputHardBound(limit);
+  const overHard = hard === undefined ? undefined : outputOverBound(protocol, usage, rawUsage, hard);
+  if (overHard !== undefined) return checkOutputHardLimit(overHard, limit)!;
   const bound = outputBound(limit);
   const over = bound === undefined ? undefined : outputOverBound(protocol, usage, rawUsage, bound);
-  if (over !== undefined && bound !== undefined) {
-    return checkOutputLimit(over, limit)!;
-  }
+  if (over !== undefined && limit.overrun === "refuse") return checkOutputLimit(over, limit)!;
   const billed = billedTokens(protocol, rawUsage);
   // A usage without a counter it is billed on says which (inference.rs `FinishError::of_counters`).
-  return billed.kind === "missing" ? { kind: "missing", reason: missingUsageReason(protocol, rawUsage) } : billed;
+  if (billed.kind === "missing") return { kind: "missing", reason: missingUsageReason(protocol, rawUsage) };
+  if (billed.kind !== "billed" || over === undefined) return billed;
+  // Marked capped only when the cap lowered the billed output: an overrun read in a native counter alone (one compaction
+  // iteration) with the billed total within the cap is billed as reported, and its evidence states no cap.
+  const capped = chargedAtLimit(billed.tokens, limit);
+  return capped.output < billed.tokens.output ? { kind: "billed", tokens: capped, cappedFrom: billed.tokens.output } : billed;
 }
 
 /** `finish` for a relayed stream: `usage` and `rawUsage` from its decoder after `finish()`. */

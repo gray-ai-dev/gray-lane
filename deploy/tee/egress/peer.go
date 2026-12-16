@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -729,29 +728,6 @@ type wirePin struct {
 	NotAfter   *uint64 `json:"not_after"`
 }
 
-// pinRowMembers are a pin row's members, all required and nothing else.
-var pinRowMembers = []string{"peer", "relay", "spki_sha256", "not_after"}
-
-// exactPinMembers holds every row to pinRowMembers by their exact names: encoding/json matches a struct's field names
-// case-insensitively, so `{"Peer": ...}` would otherwise pass. checkStrictJSON has already refused repeated members.
-func exactPinMembers(body []byte) bool {
-	var rows []map[string]json.RawMessage
-	if err := json.Unmarshal(body, &rows); err != nil {
-		return false
-	}
-	for _, row := range rows {
-		if len(row) != len(pinRowMembers) {
-			return false
-		}
-		for _, name := range pinRowMembers {
-			if _, ok := row[name]; !ok {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // putPins replaces the pin table. A pin whose not_after has passed is accepted and never dialed: the table is the
 // entry's, and expiry is judged at each use.
 func (s *server) putPins(rec *responseRecorder, r *http.Request, entry *requestLog) {
@@ -770,7 +746,7 @@ func (s *server) putPins(rec *responseRecorder, r *http.Request, entry *requestL
 	version, versionOK := stackU64Header(r.Header, peerVersionHeader)
 	push, pushOK := stackU64Header(r.Header, peerPushHeader)
 	var rows []wirePin
-	if !versionOK || !pushOK || checkStrictJSON(body) != nil || !exactPinMembers(body) || !decodeControl(body, &rows) || rows == nil || len(rows) > peerMaxPins {
+	if !versionOK || !pushOK || checkStrictJSON(body) != nil || !decodeControl(body, &rows) || rows == nil || len(rows) > peerMaxPins {
 		refuse(errPeerControlInvalid)
 		return
 	}

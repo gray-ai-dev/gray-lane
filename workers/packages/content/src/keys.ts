@@ -59,26 +59,32 @@ export function segment(workspace: string): string {
 
 const pad = (n: number, width: number) => String(n).padStart(width, "0");
 
+const utcZdt = (ms: number) => Temporal.Instant.fromEpochMilliseconds(Math.trunc(ms)).toZonedDateTimeISO("UTC");
+
+const plainDateOf = (day: number) =>
+  Temporal.PlainDate.from({ year: Math.floor(day / 10000), month: Math.floor(day / 100) % 100, day: day % 100 }, { overflow: "reject" });
+
 /** yyyymmdd of `ms`, UTC. */
 export function utcDay(ms: number): number {
-  const d = new Date(ms);
-  return d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
+  const z = utcZdt(ms);
+  return z.year * 10000 + z.month * 100 + z.day;
 }
 
 /** yyyymm of `ms`, UTC. */
 export function utcMonth(ms: number): number {
-  const d = new Date(ms);
-  return d.getUTCFullYear() * 100 + d.getUTCMonth() + 1;
+  const z = utcZdt(ms);
+  return z.year * 100 + z.month;
 }
 
 /** The first ms of a yyyymmdd day, UTC. */
 export function dayStartMs(day: number): number {
-  return Date.UTC(Math.floor(day / 10000), (Math.floor(day / 100) % 100) - 1, day % 100);
+  return plainDateOf(day).toZonedDateTime("UTC").epochMilliseconds;
 }
 
 /** The yyyymmdd `n` days after `day` (before, for a negative `n`). */
 export function addDays(day: number, n: number): number {
-  return utcDay(dayStartMs(day) + n * 86_400_000);
+  const next = plainDateOf(day).add({ days: n });
+  return next.year * 10000 + next.month * 100 + next.day;
 }
 
 /** `yyyy/mm/dd` of a day. */
@@ -91,9 +97,9 @@ const REQUEST_ID = /^[0-9a-f]{32}$/;
 /** The base key `B` of a request (see above). The request id must be the gateway's: 32 lowercase hex digits. */
 export function objectKey(placement: Placement, startedMs: number, requestId: string): string {
   if (!REQUEST_ID.test(requestId)) throw new RangeError("a content key needs a request id of 32 lowercase hex digits");
-  const d = new Date(startedMs);
-  const time = `${pad(d.getUTCHours(), 2)}${pad(d.getUTCMinutes(), 2)}${pad(d.getUTCSeconds(), 2)}${pad(d.getUTCMilliseconds(), 3)}`;
-  return `${dayPrefix(placement, utcDay(startedMs))}${time}-${requestId}`;
+  const z = utcZdt(startedMs);
+  const time = `${pad(z.hour, 2)}${pad(z.minute, 2)}${pad(z.second, 2)}${pad(z.millisecond, 3)}`;
+  return `${dayPrefix(placement, z.year * 10000 + z.month * 100 + z.day)}${time}-${requestId}`;
 }
 
 /** The prefix of a placement's objects of one day. */
@@ -144,9 +150,17 @@ export function parseObjectKey(key: string): { readonly prefix: "content/v3/" | 
   const seg = m[2] ?? null;
   if ((prefix === "anon/v3/a/") !== (seg === null)) return null;
   const [y, mo, d, h, mi, s, ms] = [m[3], m[4], m[5], m[6], m[7], m[8], m[9]].map(Number) as [number, number, number, number, number, number, number];
-  const startedMs = Date.UTC(y, mo - 1, d, h, mi, s, ms);
+  if (y < 100) return null;
+  let startedMs: number;
+  try {
+    startedMs = Temporal.PlainDateTime.from({ year: y, month: mo, day: d, hour: h, minute: mi, second: s, millisecond: ms }, { overflow: "reject" })
+      .toZonedDateTime("UTC")
+      .epochMilliseconds;
+  } catch (err) {
+    if (err instanceof RangeError) return null;
+    throw err;
+  }
   const day = y * 10000 + mo * 100 + d;
-  if (utcDay(startedMs) !== day || new Date(startedMs).getUTCHours() !== h || new Date(startedMs).getUTCMinutes() !== mi || new Date(startedMs).getUTCSeconds() !== s) return null;
   return { prefix, segment: seg, day, startedMs, requestId: m[10]! };
 }
 

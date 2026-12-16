@@ -100,6 +100,11 @@ export class AnswerPool {
   jsonBodyPeak = 0;
   /** The most concurrent large (>4 MiB) held JSON request bodies in flight at once (tests). */
   largeBodyPeak = 0;
+  /**
+   * Large-body slots refused because every slot was held, since the isolate started (never reset). An entry's `GET /readyz`
+   * reads it to tell slots that are full and turning bodies away from slots that are merely all in use.
+   */
+  largeBodyRefusals = 0;
 
   /** What the answers in flight hold now. */
   get bytes(): number {
@@ -324,7 +329,13 @@ export class AnswerShare {
   acquireLargeBody(maxConcurrent: number, reading?: { readonly owner: string; readonly max: number }): boolean {
     if (this.released) return false;
     if (this.largeBody) return true;
-    if (this.largeBodyRefusal(maxConcurrent, reading) !== null) return false;
+    const refusal = this.largeBodyRefusal(maxConcurrent, reading);
+    if (refusal !== null) {
+      if (refusal === "isolate_full" && Number.isFinite(maxConcurrent) && maxConcurrent >= 1) {
+        this.pool.largeBodyRefusals += 1;
+      }
+      return false;
+    }
     this.largeBody = true;
     this.pool.moveLargeBody(1);
     if (reading !== undefined) {

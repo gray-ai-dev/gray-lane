@@ -25,10 +25,12 @@
  *   input only when no cheaper cache-read rate exists). Estimated input never triggers the
  *   long-context pricing tier.
  * - Requests referencing hidden server-side state (`previous_response_id`, `conversation`, `prompt`,
- *   `item_reference`, or `cachedContent`) carry no prior conversation bytes in `CanonicalRequest` and
- *   bill 0 unreported tokens for that hidden context (only visible request bytes + produced output).
- * - Request bodies larger than 4 MiB (Tier B/C, `parsed.whole === false`) bill 0 unreported input
- *   tokens (billing only produced output or upstream-reported counters).
+ *   `item_reference`, or `cachedContent`) carry no prior conversation bytes in `CanonicalRequest`.
+ *   A `previous_response_id` continuation adds the floor its parent's binding stored (A-28,
+ *   `responsesCarriedInputTokens` + `responsesOutputTextBytes`); the others bill 0 for hidden context.
+ * - Request bodies larger than 4 MiB (Tier B/C, `parsed.whole === false`) count the conversation text their
+ *   layout scan read (`ConversationTextScan`, A-28) by the same `floor(utf8Bytes / 7)`, plus what their parsed
+ *   members (tools, response format) count here; their inline images count 0.
  *
  * Empirical bound (`scripts/measure-partial-token-divisor.mjs`, `docs/research/partial-token-divisor.md`,
  * frozen corpus `docs/research/partial-token-corpus.json` `sha256=531b4bc89fcc`, `gpt-tokenizer@4.1.2`):
@@ -124,8 +126,9 @@ function countJsonSemanticBytes(value: Json): bigint {
  *
  * Hidden server-side context referenced by `previous_response_id`, `conversation`, `prompt`,
  * `item_reference`, or `cachedContent` is not present in `CanonicalRequest` and contributes 0 tokens;
- * Tier B/C bodies (`>4 MiB`, `parsed.whole === false`) skip this function and contribute 0 unreported
- * input tokens.
+ * For Tier B/C bodies (`>4 MiB`, `parsed.whole === false`) the conversation reads as empty here: this counts
+ * their parsed members, and the gateway adds the conversation text the layout scan counted
+ * (`ConversationTextScan`, gateway `countedInputTokens`).
  */
 export function countCanonicalRequestInputTokens(canonical: CanonicalRequest): bigint {
   const family = imageFamily(canonical.protocol, canonical.model);
@@ -188,6 +191,46 @@ export function countCanonicalRequestInputTokens(canonical: CanonicalRequest): b
 
   const total = tokensFromUtf8Bytes(textBytes) + extraTokens;
   return total > U64_MAX ? U64_MAX : total;
+}
+
+/**
+ * Lower bound (A-28) of the input a stored Responses reply's own request carries into a `previous_response_id`
+ * continuation: the visible text of its input items, by `countCanonicalRequestInputTokens`'s rule. Left out: its
+ * `instructions` (the first message when `hasInstructions`; a continuation does not carry them), its tools and
+ * response format (each request sends its own), its images (`familyTokens` is an upper bound), its reasoning items
+ * (a provider may drop earlier reasoning from the context) and file names.
+ */
+export function responsesCarriedInputTokens(canonical: CanonicalRequest, hasInstructions: boolean): bigint {
+  const own = hasInstructions ? canonical.messages.slice(1) : canonical.messages;
+  const messages = own.map((m) => ({
+    ...m,
+    content: m.content.filter((b) => b.type !== "image_url" && b.type !== "input_image" && b.type !== "reasoning" && b.type !== "file"),
+  }));
+  return countCanonicalRequestInputTokens({ ...canonical, messages, tools: [], response_format: null });
+}
+
+/**
+ * UTF-8 bytes of the text a Responses reply's `output` carries into a continuation (A-28): `message` items'
+ * `output_text` text and `refusal`, and `function_call` arguments. Reasoning, media and unknown items count 0.
+ */
+export function responsesOutputTextBytes(output: readonly Json[] | undefined): bigint {
+  if (output === undefined) return 0n;
+  let bytes = 0n;
+  for (const item of output) {
+    if (!isObject(item)) continue;
+    const typ = item.type;
+    if (typ === "function_call") {
+      if (typeof item.arguments === "string") bytes += BigInt(utf8Length(item.arguments));
+      continue;
+    }
+    if (typ !== "message" || !isArray(item.content)) continue;
+    for (const part of item.content) {
+      if (!isObject(part)) continue;
+      if (part.type === "output_text" && typeof part.text === "string") bytes += BigInt(utf8Length(part.text));
+      else if (part.type === "refusal" && typeof part.refusal === "string") bytes += BigInt(utf8Length(part.refusal));
+    }
+  }
+  return bytes;
 }
 
 /**

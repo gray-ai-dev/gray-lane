@@ -9,7 +9,7 @@ import { ApiError, bareOutcome, classifyEvent, completeDisconnectCode } from "@g
 import type { Json } from "@gray/json";
 import { PEER_GATE_REFUSED } from "@gray/lane-wire";
 import { AnswerBytes, requestsImages } from "@gray/limits";
-import { AnswerEnd, GeminiRefusal, type PartialProducedUsage, type ResponseBillingMeta, type Settlement, StreamBillingObserver, checkOutputLimit } from "@gray/protocol";
+import { AnswerEnd, GeminiRefusal, type PartialProducedUsage, type ResponseBillingMeta, type Settlement, StreamBillingObserver, chargedAtLimit, checkOutputHardLimit, checkOutputLimit } from "@gray/protocol";
 import type { StreamStage } from "@gray/translation";
 import { AnswerRelay } from "../answer.ts";
 import { ClientStream, afterClientLeftDrainMs, platformTimers } from "../client.ts";
@@ -213,13 +213,26 @@ export async function settleEarlyDisconnectProduced(
   billingObserver?: StreamBillingObserver,
 ): Promise<SettleOutcome | null> {
   if (run.caller.modelCheck || run.settlement.token === null || run.settlement.holdDecided) return null;
-  // S1: apply streamSettlement's `output_over_limit` check to both the billed output and any uncapped
-  // mid-stream upstream counter so an upstream reporting above the request cap is refused uncharged.
-  const limit = outputLimit(a, attempt.route);
+  // S1: apply streamSettlement's two-tier output check to both the billed output and any uncapped
+  // mid-stream upstream counter: reports past the hard guard ((max_tokens + allowance) x candidates) are always
+  // refused uncharged; overruns between max_tokens x candidates and the hard guard are refused (refuse) or charged
+  // at max_tokens x candidates (charge_limit, default), never past the client cap.
+  const limit = outputLimit(a, attempt.route, run.deps.cfg.outputOverrun);
+  const overHard =
+    checkOutputHardLimit(partialUsage.tokens.output, limit) ??
+    (partialUsage.rawUpstreamOutputTokens !== null ? checkOutputHardLimit(partialUsage.rawUpstreamOutputTokens, limit) : null);
   const over =
     checkOutputLimit(partialUsage.tokens.output, limit) ??
     (partialUsage.rawUpstreamOutputTokens !== null ? checkOutputLimit(partialUsage.rawUpstreamOutputTokens, limit) : null);
-  const settlement: Settlement = over ?? { kind: "billed", tokens: partialUsage.tokens };
+  const charged = chargedAtLimit(partialUsage.tokens, limit);
+  const settlement: Settlement =
+    overHard !== null
+      ? overHard
+      : over !== null && limit.overrun === "refuse"
+        ? over
+        : charged.output < partialUsage.tokens.output
+          ? { kind: "billed", tokens: charged, cappedFrom: partialUsage.tokens.output }
+          : { kind: "billed", tokens: partialUsage.tokens };
   // N2: preserve hosted tool calls observed mid-stream (Responses `output_item.done`, Gemini grounding /
   // code execution, Chat web-search annotations). Anthropic `server_tool_use` arrives only in final
   // `message_delta`, so unannounced Anthropic server tool calls remain unbilled on partial disconnect.
@@ -280,7 +293,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           silenceMs: cfg.upstreamSilenceMs,
           clock,
           ...(run.deps.timers === undefined ? {} : { timers: run.deps.timers }),
-          outputLimit: outputLimit(a, route),
+          outputLimit: outputLimit(a, attempt.route, run.deps.cfg.outputOverrun),
           settle: (settlement, _usage, rawUsage, streamReleased) => {
             settledRawUsage = rawUsage;
             return settleAnswer(run, a, attempt, settlement, rawUsage, { failure: answerEnd.failure(), unfinished: false, ...(streamReleased ? { streamReleased: true } : {}) }, billingObserver.finish(rawUsage));
@@ -311,7 +324,8 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           },
           // What is left of the 30 s after the client left, less settlement retries, record reserve, skew and slack (S3).
           drainMs: afterClientLeftDrainMs(cfg.accountAdmitBudgetMs, cfg.contentTailReserveMs),
-          countedInputTokens: a.countedInputTokens,
+          // A-28: a continuation's hidden context is input the upstream bills; its floor adds to the counted input.
+          countedInputTokens: a.countedInputTokens === null ? null : a.countedInputTokens + a.continuationFloor,
           stackPeer: attempt.peer !== undefined,
           onLeftBeforeFinal: () => {
             run.answer.leftBeforeFinal = true;
@@ -382,6 +396,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
               settledUsage: run.settlement.usage,
               rawUsage: settledRawUsage,
               inputHasMedia: run.admitting.continuationInputHasMedia,
+            carriedInputTokens: a.carriedInputTokens,
               output: captured.output,
               overflow: captured.overflow,
               outputObserved: captured.outputObserved,
@@ -390,7 +405,7 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
       if (run.lane !== null) {
         run.ctx.waitUntil(laneBindState(run, a, attempt, captured, { background: true, bounds }));
       } else {
-        const hasBounds = bounds.parentTokens !== undefined || bounds.hasMedia !== undefined;
+        const hasBounds = bounds.parentTokens !== undefined || bounds.hasMedia !== undefined || bounds.contextFloor !== undefined;
         const bindId = captured.id !== null && (streamBinding?.hasBound("response", captured.id) !== true || hasBounds) ? captured.id : null;
         const missingConversation = captured.conversation !== null && streamBinding?.hasBound("conversation", captured.conversation) !== true ? captured.conversation : null;
         const missingOutputIds = captured.outputIds.filter((id) => streamBinding?.hasBound("item", id) !== true);

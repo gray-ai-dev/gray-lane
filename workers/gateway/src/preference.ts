@@ -2,7 +2,8 @@ import { ApiError } from "@gray/errors";
 import { LANE_PROTOCOLS } from "@gray/lane";
 import type { Protocol } from "@gray/protocol";
 import { Preference, SessionStore, isRoutingRef, parseTagPattern, sessionSeed, type Constraint, type RequestedSort, type RouteTag, type SessionRecord, type Tags, type TtftPercentile, type UtilityResult } from "@gray/routing";
-import { laneServedKey, providerRef, routeServes, supplierRef } from "@gray/snapshot";
+import { VERIFIED_HOST_WINDOW_MS } from "@gray/config/gateway";
+import { bedrockHost, eligibleAt, laneServedKey, providerRef, routeServes, supplierRef } from "@gray/snapshot";
 import { LRUCache } from "lru-cache";
 import type { PlanPreference } from "./plan-order.ts";
 import type { GatewaySnapshot, RouteRecord } from "./snapshot.ts";
@@ -279,6 +280,32 @@ export function laneModel(snapshot: Pick<GatewaySnapshot, "laneServed">, model: 
  */
 export function verifiableRoute(route: { readonly auth: RouteRecord["auth"] }): boolean {
   return route.auth === "lane_relay";
+}
+
+/** Where and when a request's routes are chosen, for `trustedRoute`. */
+export interface TrustedRouteAt {
+  /** The request arrived at the confidential entry (the lane), not the `api` address. */
+  readonly atLane: boolean;
+  /** This gateway's own clock, Unix ms. */
+  readonly nowMs: number;
+}
+
+/**
+ * Whether a route may serve a request kept to trusted hosts (`trusted_hosts: true`, or `verifiable: true`, its earlier
+ * name): a lane relay's route (`verifiableRoute`), or an AWS Bedrock Direct API route (`bedrockHost` of its base URL)
+ * whose endpoint is eligible now (verified-host.ts `eligibleAt`: checked with model invocation logging off and its
+ * inference profiles serving their models, the last pass at most VERIFIED_HOST_WINDOW_MS old by `at.nowMs`).
+ *
+ * The owner put AWS Bedrock in the same trust tier as the vendors' official APIs on that strict condition
+ * (2026-12-16: 「不行 直接把aws和原厂视为一个等级」, then 「要这个啊」 for the checked version over trusting the host
+ * and TLS alone). A missing, stale, stripped or unreadable state is not eligible, so the route keeps serving
+ * unrestricted requests and serves no trusted one. Only at the confidential entry (review F21): at the `api` address a
+ * prompt would reach AWS through Cloudflare, outside any TEE. Every other Direct API route, an official vendor host
+ * among them, stays out. Private pools keep `verifiableRoute`; this ruling is not theirs.
+ */
+export function trustedRoute(at: TrustedRouteAt): (route: { readonly auth: RouteRecord["auth"]; readonly baseUrl: string; readonly hostEligibility?: RouteRecord["hostEligibility"] }) => boolean {
+  return (route) =>
+    route.auth === "lane_relay" || (at.atLane && bedrockHost(route.baseUrl) !== null && eligibleAt(route.hostEligibility, at.nowMs, VERIFIED_HOST_WINDOW_MS));
 }
 
 /**

@@ -22,11 +22,11 @@ func main() {
 		if errors.Is(err, flag.ErrHelp) {
 			return
 		}
-		fmt.Fprintf(os.Stderr, "gray-egress: %v\n", err)
+		emitEgressError(os.Stderr, time.Now, egressConfigErrorEvent, err)
 		os.Exit(2)
 	}
 	if err := run(cfg, os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintf(os.Stderr, "gray-egress: %v\n", err)
+		emitEgressError(os.Stderr, time.Now, egressFatalEvent, err)
 		os.Exit(1)
 	}
 }
@@ -37,6 +37,7 @@ func run(cfg config, stdout, stderr io.Writer) error {
 	}
 	applyMemoryLimit(cfg.memoryLimit)
 	logger := log.New(stderr, "", 0)
+	slogger := newEgressSlog(stderr, time.Now)
 	roots, rootCount, err := rootPool(cfg)
 	if err != nil {
 		return err
@@ -44,17 +45,18 @@ func run(cfg config, stdout, stderr io.Writer) error {
 	// The production loader never returns a nil pool and fails closed on an empty bundle (D55).
 	// The e2e build without -extra-root-ca returns nil, meaning the system pool, and logs nothing.
 	if roots != nil {
-		logger.Printf("gray-egress: loaded %d root certificates", rootCount)
+		slogger.Info(egressRootsLoadedEvent, "root_count", rootCount)
 	}
 	// nil in production; the e2e-tagged build may return a dial hook that maps a route host to the
 	// harness's listener (`roots_e2e.go`). The hook cannot be reached from the production build.
 	srv := newServer(cfg, roots, directDial(cfg), logger)
+	srv.httpErrorLog = newHTTPServerErrorLog(stderr, time.Now)
 	defer srv.closeIdleConnections()
 	defer srv.largeBodies.close()
 	defer srv.largeFormBodies.close()
 
-	// S14: the relay listener, the /v1/stack/ control API, and GET /v1/egress/health exist only with
-	// -relay-listen. The relay listener is bound before the unix socket, so the ready line below means both listen.
+	// S14: the relay listener and the /v1/stack/ control API exist only with -relay-listen (GET /v1/egress/health is
+	// served in both modes, egress_health.go). The relay listener is bound before the unix socket, so the ready line below means both listen.
 	var relayListener net.Listener
 	if cfg.relayListen != "" {
 		srv.attachStack(newRelayStack(cfg))
@@ -101,7 +103,7 @@ func run(cfg config, stdout, stderr io.Writer) error {
 	// request log (README "Logs").
 	writeReadyLine(stdout, cfg.socketPath)
 
-	servers := []*http.Server{newHTTPServer(srv)}
+	servers := []*http.Server{newHTTPServer(srv, srv.serverErrorLog())}
 	listeners := []net.Listener{listener}
 	if relayListener != nil {
 		servers = append(servers, newRelayHTTPServer(srv))
@@ -144,7 +146,10 @@ func run(cfg config, stdout, stderr io.Writer) error {
 	return first
 }
 
-func newHTTPServer(handler http.Handler) *http.Server {
+func newHTTPServer(handler http.Handler, errorLog *log.Logger) *http.Server {
+	if errorLog == nil {
+		errorLog = newHTTPServerErrorLog(io.Discard, time.Now)
+	}
 	return &http.Server{
 		Handler: handler,
 		// Reading one request from workerd (or the relay) is bounded by the gateway's own
@@ -152,17 +157,21 @@ func newHTTPServer(handler http.Handler) *http.Server {
 		// because an SSE answer, or a feed, may legitimately run for an hour.
 		ReadHeaderTimeout: requestReadTimeout,
 		ReadTimeout:       requestReadTimeout,
-		// net/http's own diagnostics are not request records and would break the
-		// one-JSON-line-per-request contract; every handled request logs its own
-		// line, and a malformed request is rejected before it becomes a request.
-		ErrorLog: log.New(io.Discard, "", 0),
+		// net/http's own diagnostics emit rate-limited, sanitized structured JSON lines so
+		// server-level errors (panics, malformed transport failures) are observable without
+		// breaking the JSON stderr contract or leaking headers.
+		ErrorLog: errorLog,
 	}
 }
 
 // newRelayHTTPServer is the relay listener's server (S14): the same timeouts, and a header block no larger than
 // a vendor accepts (relayMaxHeaderBytes), so a relay connection's buffers stay within relayConnBytes.
 func newRelayHTTPServer(srv *server) *http.Server {
-	relayServer := newHTTPServer(http.HandlerFunc(srv.relayHandler))
+	var errLog *log.Logger
+	if srv != nil {
+		errLog = srv.serverErrorLog()
+	}
+	relayServer := newHTTPServer(http.HandlerFunc(srv.relayHandler), errLog)
 	relayServer.MaxHeaderBytes = relayMaxHeaderBytes
 	if srv != nil && srv.stack != nil {
 		srv.stack.pressure.setLogger(srv.logger)

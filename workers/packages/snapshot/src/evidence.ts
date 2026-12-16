@@ -11,6 +11,9 @@ import { NO_CAPABILITIES, parseCapabilities, type Capabilities } from "./capabil
  * `serde_json::from_str(...).ok()?` does.
  */
 
+/** Single Chat Completions output-cap field proved when a route honors only one of the two (Clause 2.4). */
+export type ChatCapField = "max_tokens" | "max_completion_tokens";
+
 export interface ProbeEvidence {
   /** The endpoint the report was stored for. */
   readonly endpoint_id: string;
@@ -38,6 +41,11 @@ export interface ProbeEvidence {
    */
   readonly modes: ModeCapabilities;
   readonly cache_ttl: boolean;
+  /**
+   * Single Chat Completions output-cap field proved when the report honored only one of `max_tokens` or
+   * `max_completion_tokens` (Clause 2.4); absent when both proved or for non-Chat protocols.
+   */
+  readonly chat_cap_field?: ChatCapField;
   /**
    * What the report withdrew of what the evidence serving before it proved, after confirming it
    * (gray_verifier::ProbeReport::withdrew, release 4), as claim words (`Claim::word`); empty for a report
@@ -183,11 +191,25 @@ function union(a: Capabilities, b: Capabilities): Capabilities {
  * (`proven_modes`) with the verified ones, which admission holds proven in every mode served, so a report
  * verified before the modes existed keeps serving what it verified.
  */
-function servedModes(report: ProbeReport): { buffered: boolean; streaming: boolean; modes: ModeCapabilities } {
+function servedModes(report: ProbeReport): { buffered: boolean; streaming: boolean; modes: ModeCapabilities; chatCapField?: ChatCapField } {
   if (report.status !== "pass") return { buffered: false, streaming: false, modes: { buffered: NO_CAPABILITIES, streamed: NO_CAPABILITIES } };
   const usage = report.requireUsage;
   const provedKind = (kind: string) => report.checks.some((c) => c.kind === kind && proved(c, usage));
-  const capsProved = (caps: ReadonlySet<string>) => report.checks.every((c) => !caps.has(c.kind) || proved(c, usage));
+  const hasMt = report.checks.some((c) => c.kind === "max_tokens_cap" || c.kind === "streaming_max_tokens_cap");
+  const hasMct = report.checks.some((c) => c.kind === "max_completion_tokens_cap" || c.kind === "streaming_max_completion_tokens_cap");
+  const dualChat = hasMt && hasMct;
+  let chatCapOk = false;
+  let chatCapField: ChatCapField | undefined;
+  if (dualChat) {
+    const mt = report.checks.filter((c) => c.kind === "max_tokens_cap" || c.kind === "streaming_max_tokens_cap");
+    const mct = report.checks.filter((c) => c.kind === "max_completion_tokens_cap" || c.kind === "streaming_max_completion_tokens_cap");
+    const mtOk = mt.length > 0 && mt.every((c) => proved(c, usage));
+    const mctOk = mct.length > 0 && mct.every((c) => proved(c, usage));
+    chatCapOk = mtOk || mctOk;
+    if (mtOk && !mctOk) chatCapField = "max_tokens";
+    else if (mctOk && !mtOk) chatCapField = "max_completion_tokens";
+  }
+  const capsProved = (caps: ReadonlySet<string>) => (dualChat ? chatCapOk : report.checks.every((c) => !caps.has(c.kind) || proved(c, usage)));
   const buffered = report.checks.some((c) => ANSWERS_BUFFERED.has(c.kind) && proved(c, usage)) && capsProved(BUFFERED_CAPS);
   // The route streams: its streamed basic check proved, or, on a media API whose mapping declared streaming, the streamed
   // form of its contract check (`provenApiStreaming`), a capability that never decides the report's status.
@@ -220,6 +242,7 @@ function servedModes(report: ProbeReport): { buffered: boolean; streaming: boole
     buffered,
     streaming,
     modes: { buffered: buffered ? union(bufferedCaps, report.verified) : bufferedCaps, streamed: streams ? union(streamedCaps, report.verified) : streamedCaps },
+    ...(chatCapField === undefined ? {} : { chatCapField }),
   };
 }
 
@@ -252,6 +275,7 @@ export function probeEvidence(row: { readonly endpoint_id: string; readonly gene
     // and, where the run required it, its usage), the rule a confirmation reads too (gray-control lib.rs
     // `probe_evidence`, 224d07cf4). It decides whether a route bills the cache lifetime a request asks for.
     cache_ttl: passed && report.checks.some((c) => c.kind === "cache_ttl" && proved(c, report.requireUsage)),
+    ...(served.chatCapField === undefined ? {} : { chat_cap_field: served.chatCapField }),
     withdrew: report.withdrew,
     expires_at_ms: report.expiresAtMs,
     started_at_ms: report.startedAtMs,

@@ -1,3 +1,4 @@
+import { emitStructuredLog, wideEventDurationMs, wideEventTimestamp, wideLogClock } from "@gray/config/wide-log";
 import {
   bindingForKeysetValue,
   buildAttestationReport,
@@ -9,7 +10,69 @@ import {
   type ServiceCapabilities,
 } from "@gray/attest";
 import type { JsonObject } from "@gray/json";
-import { DSTACK_V1_ATTESTATION_FORMAT, decodeDstackV1Attestation } from "./v1-attestation.ts";
+import { DSTACK_V1_ATTESTATION_FORMAT, decodeDstackV1Attestation, type DstackV1ProblemCode } from "./v1-attestation.ts";
+
+/** Closed-set reason codes for lane attestation assembly failures (decode, binding mismatch, or tee_type mismatch). */
+export type AttestationFailureReason =
+  | "decode_failed"
+  | "report_data_echo_mismatch"
+  | "quote_too_short"
+  | "quote_report_data_mismatch"
+  | "tee_type_mismatch";
+
+/** Typed error preserving the exact diagnostic message while exposing closed-set structured audit fields. */
+export class AttestationFailureError extends Error {
+  readonly reason: AttestationFailureReason;
+  readonly problemCodes: readonly DstackV1ProblemCode[];
+  readonly teeType: string;
+  readonly platformKind: string | null;
+
+  constructor(
+    reason: AttestationFailureReason,
+    message: string,
+    detail: {
+      readonly problemCodes?: readonly DstackV1ProblemCode[];
+      readonly teeType: string;
+      readonly platformKind?: string | null;
+    },
+  ) {
+    super(message);
+    this.name = "AttestationFailureError";
+    this.reason = reason;
+    this.problemCodes = detail.problemCodes ?? [];
+    this.teeType = detail.teeType;
+    this.platformKind = detail.platformKind ?? null;
+  }
+}
+
+function failAttestation(
+  startedAt: number,
+  reason: AttestationFailureReason,
+  message: string,
+  detail: {
+    readonly problemCodes?: readonly DstackV1ProblemCode[];
+    readonly teeType: string;
+    readonly platformKind?: string | null;
+  },
+): never {
+  const endedAt = wideLogClock.now();
+  const problemCodes = detail.problemCodes ?? [];
+  emitStructuredLog(
+    {
+      ts: wideEventTimestamp(endedAt),
+      level: "error",
+      event: "lane_attestation_failed",
+      reason,
+      problem_codes: problemCodes.length > 0 ? problemCodes.join(",") : null,
+      tee_type: detail.teeType,
+      platform_kind: detail.platformKind ?? null,
+      duration_ms: wideEventDurationMs(startedAt, endedAt),
+      outcome: "failed",
+    },
+    { stream: "error" },
+  );
+  throw new AttestationFailureError(reason, message, detail);
+}
 
 /**
  * `GET /v1/aci/attestation` (design v2 section C.1), moved from `workers/lane-m0/src/attestation.ts`
@@ -108,28 +171,47 @@ function quoteReportData(quote: Uint8Array): Uint8Array | null {
  * the customer's job (`@gray/lane-verify`).
  */
 export async function attestationFor(keyset: SealedKeyset, options: LaneAttestationOptions, nonce: string, quoter: Quoter): Promise<AttestationAnswer> {
+  const startedAt = wideLogClock.now();
   const binding = bindingForKeysetValue(keyset.value, nonce);
   const attestation = await quoter.quote(binding.reportData);
   const decoded = decodeDstackV1Attestation(attestation);
   if (!decoded.ok) {
     const problems = decoded.problems.map((problem) => `${problem.code}: ${problem.message}`).join("; ");
-    throw new Error(`the dstack guest agent returned no usable v1 attestation (${problems})`);
+    failAttestation(
+      startedAt,
+      "decode_failed",
+      `the dstack guest agent returned no usable v1 attestation (${problems})`,
+      { problemCodes: decoded.problems.map((problem) => problem.code), teeType: options.teeType },
+    );
   }
   const slotHex = bytesToLowerHex(binding.slot);
   if (bytesToLowerHex(decoded.attestation.report_data) !== slotHex) {
-    throw new Error(`the dstack attestation echoes ${bytesToLowerHex(decoded.attestation.report_data)}, not the 64-byte report_data slot this report asked for (${slotHex})`);
+    failAttestation(
+      startedAt,
+      "report_data_echo_mismatch",
+      `the dstack attestation echoes ${bytesToLowerHex(decoded.attestation.report_data)}, not the 64-byte report_data slot this report asked for (${slotHex})`,
+      { teeType: options.teeType, platformKind: decoded.attestation.platform_kind },
+    );
   }
   const inQuote = quoteReportData(decoded.attestation.quote);
   if (inQuote === null || bytesToLowerHex(inQuote) !== slotHex) {
-    throw new Error(
+    failAttestation(
+      startedAt,
+      inQuote === null ? "quote_too_short" : "quote_report_data_mismatch",
       `the TDX quote's own report-data field ${inQuote === null ? "is not present (the quote is shorter than 632 bytes)" : `is ${bytesToLowerHex(inQuote)}`}, not the 64-byte slot this report asked for (${slotHex}): the blob's echo was rewritten over a quote for another binding`,
+      { teeType: options.teeType, platformKind: decoded.attestation.platform_kind },
     );
   }
   if (options.teeType !== decoded.attestation.platform_kind) {
     // The reader only accepts `tdx`, so the configured value is checked at boot too — but the report's
     // `tee_type` is what a verifier selects its quote format from, and it must never contradict the
     // evidence (VG-06).
-    throw new Error(`the configured tee_type ${options.teeType} contradicts the platform.kind ${decoded.attestation.platform_kind} the attestation decoded to`);
+    failAttestation(
+      startedAt,
+      "tee_type_mismatch",
+      `the configured tee_type ${options.teeType} contradicts the platform.kind ${decoded.attestation.platform_kind} the attestation decoded to`,
+      { teeType: options.teeType, platformKind: decoded.attestation.platform_kind },
+    );
   }
   const { report } = buildAttestationReport({
     keyset: keyset.keyset,

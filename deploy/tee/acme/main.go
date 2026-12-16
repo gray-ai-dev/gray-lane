@@ -28,17 +28,18 @@ package main
 
 import (
 	"crypto"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/url"
 	"os"
@@ -182,9 +183,11 @@ func usagef(format string, args ...any) error {
 }
 
 func main() {
-	log.SetFlags(0)
-	log.SetPrefix("")
-	code := runMainArgs(os.Args[1:], os.Getenv, deps{newClient: newLegoClient, logf: log.Printf, onMemoryFilesystem: onMemoryFilesystem})
+	code := runMainArgs(os.Args[1:], os.Getenv, deps{
+		newClient:          newLegoClient,
+		logf:               newAcmeJSONLogf(os.Stderr, time.Now),
+		onMemoryFilesystem: onMemoryFilesystem,
+	})
 	os.Exit(code)
 }
 
@@ -667,10 +670,15 @@ func prepareKeyDir(dir string, onMemoryFilesystem func(string) (bool, error)) er
 	if err != nil {
 		return fmt.Errorf("read %s: %w", dir, err)
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", dir, err)
+	}
+	defer root.Close()
 	for _, entry := range entries {
 		name := entry.Name()
 		if name == privateKeyFile || name == certificateFile || strings.HasPrefix(name, tempPrefix) {
-			if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			if err := root.RemoveAll(name); err != nil {
 				return fmt.Errorf("remove %s: %w", filepath.Join(dir, name), err)
 			}
 		}
@@ -687,6 +695,11 @@ func removeLegacyCertificate(dir string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", dir, err)
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", dir, err)
+	}
+	defer root.Close()
 	var removed []string
 	for _, entry := range entries {
 		name := entry.Name()
@@ -696,7 +709,7 @@ func removeLegacyCertificate(dir string) ([]string, error) {
 		default:
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+		if err := root.RemoveAll(name); err != nil {
 			return removed, fmt.Errorf("remove %s: %w", filepath.Join(dir, name), err)
 		}
 		removed = append(removed, name)
@@ -719,20 +732,30 @@ func readAccount(dir string) (crypto.Signer, string, error) {
 	if err := secureDir(dir); err != nil {
 		return nil, "", err
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, "", fmt.Errorf("open %s: %w", dir, err)
+	}
+	defer root.Close()
+
 	keyPath := filepath.Join(dir, accountKeyFile)
-	keyExists, err := exists(keyPath)
+	keyExists, err := existsRegularInRoot(root, dir, accountKeyFile)
 	if err != nil {
 		return nil, "", err
 	}
 	var key crypto.Signer
 	if keyExists {
-		key, err = readSigner(keyPath)
+		keyPEM, err := readRegularFromRoot(root, dir, accountKeyFile)
+		if err != nil {
+			return nil, "", err
+		}
+		key, err = parseSignerPEM(keyPath, keyPEM)
 		if err != nil {
 			return nil, "", err
 		}
 	}
 	recordPath := filepath.Join(dir, accountFile)
-	recordExists, err := exists(recordPath)
+	recordExists, err := existsRegularInRoot(root, dir, accountFile)
 	if err != nil {
 		return nil, "", err
 	}
@@ -742,12 +765,12 @@ func readAccount(dir string) (crypto.Signer, string, error) {
 	if key == nil {
 		return nil, "", fmt.Errorf("%s exists but %s does not", recordPath, keyPath)
 	}
-	data, err := os.ReadFile(recordPath)
+	data, err := readRegularFromRoot(root, dir, accountFile)
 	if err != nil {
-		return nil, "", fmt.Errorf("read %s: %w", recordPath, err)
+		return nil, "", err
 	}
 	var record accountRecord
-	if err := json.Unmarshal(data, &record); err != nil {
+	if err := jsonv2.Unmarshal(data, &record, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return nil, "", fmt.Errorf("parse %s: %w", recordPath, err)
 	}
 	if record.URI == "" {
@@ -774,9 +797,9 @@ func generateKey() (crypto.Signer, error) {
 }
 
 func readCertificate(path string) (*x509.Certificate, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileNoSymlink(path)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, err
 	}
 	leaf, err := parseLeaf(data)
 	if err != nil {
@@ -786,10 +809,14 @@ func readCertificate(path string) (*x509.Certificate, error) {
 }
 
 func readSigner(path string) (crypto.Signer, error) {
-	keyPEM, err := os.ReadFile(path)
+	keyPEM, err := readFileNoSymlink(path)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, err
 	}
+	return parseSignerPEM(path, keyPEM)
+}
+
+func parseSignerPEM(path string, keyPEM []byte) (crypto.Signer, error) {
 	// lego v5 parses the SEC1 `EC PRIVATE KEY` blocks lego v4 wrote as well as the PKCS#8
 	// `PRIVATE KEY` blocks it writes itself, so an account stored before the upgrade is still read.
 	signer, err := certcrypto.ParsePEMPrivateKey(keyPEM)
@@ -797,6 +824,63 @@ func readSigner(path string) (crypto.Signer, error) {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	return signer, nil
+}
+
+func validateBaseName(path string) (string, string, error) {
+	base := filepath.Base(path)
+	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, os.PathSeparator) {
+		return "", "", fmt.Errorf("invalid target filename %q", path)
+	}
+	return filepath.Dir(path), base, nil
+}
+
+func existsRegularInRoot(root *os.Root, dir, name string) (bool, error) {
+	fi, err := root.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat %s: %w", filepath.Join(dir, name), err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing symlink %s", filepath.Join(dir, name))
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("refusing non-regular file %s", filepath.Join(dir, name))
+	}
+	return true, nil
+}
+
+func readRegularFromRoot(root *os.Root, dir, name string) ([]byte, error) {
+	full := filepath.Join(dir, name)
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", full, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("read %s: refusing symlink", full)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("read %s: refusing non-regular file", full)
+	}
+	data, err := root.ReadFile(name)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", full, err)
+	}
+	return data, nil
+}
+
+func readFileNoSymlink(path string) ([]byte, error) {
+	dir, base, err := validateBaseName(path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	defer root.Close()
+	return readRegularFromRoot(root, dir, base)
 }
 
 func syncDir(path string) error {
@@ -821,19 +905,35 @@ func secureDir(dir string) error {
 	return nil
 }
 
-// writeFile0600 writes through a temporary file and a rename, so a reader never sees a partly
-// written file. On the state volume the fsync makes the account survive a crash; on the key tmpfs it
-// is a no-op and the rename alone is what matters.
+// writeFile0600 writes through a temporary file and a rename inside a kernel-confined os.Root, so a
+// reader never sees a partly written file and a symlink at path cannot redirect or escape writes.
+// On the state volume the fsync makes the account survive a crash; on the key tmpfs it is a no-op
+// and the rename alone is what matters.
 func writeFile0600(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create %s: %w", filepath.Dir(path), err)
+	dir, base, err := validateBaseName(path)
+	if err != nil {
+		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), tempPrefix+"*")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", dir, err)
+	}
+	defer root.Close()
+
+	var suffix [12]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Errorf("create a temporary file for %s: %w", path, err)
+	}
+	tmpName := tempPrefix + hex.EncodeToString(suffix[:])
+	file, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("create a temporary file for %s: %w", path, err)
 	}
-	temporary := file.Name()
-	defer os.Remove(temporary)
+	temporary := filepath.Join(dir, tmpName)
+	defer root.Remove(tmpName)
 	if err := file.Chmod(0o600); err != nil {
 		file.Close()
 		return fmt.Errorf("chmod %s: %w", temporary, err)
@@ -849,13 +949,20 @@ func writeFile0600(path string, data []byte) error {
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", temporary, err)
 	}
-	if err := os.Rename(temporary, path); err != nil {
+	if fi, err := root.Lstat(base); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to replace symlink %s", path)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("refusing to replace non-regular file %s", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", path, err)
+	}
+	if err := root.Rename(tmpName, base); err != nil {
 		return fmt.Errorf("rename %s to %s: %w", temporary, path, err)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return fmt.Errorf("chmod %s: %w", path, err)
-	}
-	return syncDir(filepath.Dir(path))
+	return syncDir(dir)
 }
 
 func parseLeaf(certPEM []byte) (*x509.Certificate, error) {
@@ -880,15 +987,4 @@ func publicKeysEqual(left, right crypto.PublicKey) bool {
 		return false
 	}
 	return string(leftDER) == string(rightDER)
-}
-
-func exists(path string) (bool, error) {
-	_, err := os.Stat(path)
-	if err == nil {
-		return true, nil
-	}
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	return false, fmt.Errorf("stat %s: %w", path, err)
 }

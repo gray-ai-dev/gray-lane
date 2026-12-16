@@ -135,6 +135,15 @@ export const DECLINE_RUNS_SQL =
   "GROUP BY 1,2,3 ORDER BY 1,2,3";
 
 /**
+ * How often a reader that keeps the decline runs across its rounds reads them again: gray-jobs' snapshot rebuilds (ConfigDO)
+ * and console maintenance's scans (MaintenanceDO). The query scans `DECLINING_WINDOW_MS` of request_logs (93 ms on
+ * production for 7 days, 2026-12-12; 110-133 ms plus 26 ms planning on 2026-12-15), so its cost grows with traffic; both
+ * readers judge the kept runs at their own round's time. Both read at this one interval, so maintenance checks the routes
+ * the listing calls declining.
+ */
+export const DECLINE_RUNS_REFRESH_MS = 5 * 60_000;
+
+/**
  * The most a `DECLINE_RUNS_SQL` read may take (`statement_timeout`, set for it alone): 93 ms over 7 days on production
  * (2026-12-12); a read past this fails, and the caller keeps what it had (the rebuild its cached runs, the provider page
  * no notice).

@@ -317,7 +317,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         run,
         a,
         attempt,
-        reported ? bufferedSettlement(upstream, parsedAnswer.usage!, rawUsage, outputLimit(a, route)) : unreported(upstream, rawUsage),
+        reported ? bufferedSettlement(upstream, parsedAnswer.usage!, rawUsage, outputLimit(a, attempt.route, run.deps.cfg.outputOverrun)) : unreported(upstream, rawUsage),
         rawUsage,
         { ...bufferedEnd(upstream, payload, parsedAnswer.finish_reason), ...(deliveryStage === "bytes_released" ? { streamReleased: true } : {}) },
         peerBillingMeta(attempt, upstream, extractBufferedBillingMeta(upstream, payload, rawUsage, run.settlement.pricingFeatures)),
@@ -363,6 +363,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
             settledUsage: run.settlement.usage,
             rawUsage,
             inputHasMedia: run.admitting.continuationInputHasMedia,
+            carriedInputTokens: a.carriedInputTokens,
             output: Array.isArray(rawOutput) ? rawOutput : undefined,
             overflow: false,
           })
@@ -606,7 +607,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
       run,
       a,
       attempt,
-      reported ? bufferedSettlement(upstream, parsedAnswer.usage!, rawUsage, outputLimit(a, route)) : unreported(upstream, rawUsage),
+      reported ? bufferedSettlement(upstream, parsedAnswer.usage!, rawUsage, outputLimit(a, attempt.route, run.deps.cfg.outputOverrun)) : unreported(upstream, rawUsage),
       rawUsage,
       bufferedEnd(upstream, payload, parsedAnswer.finish_reason),
       peerBillingMeta(attempt, upstream, extractBufferedBillingMeta(upstream, payload, rawUsage, run.settlement.pricingFeatures)),
@@ -812,7 +813,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
     run,
     a,
     attempt,
-    reported ? bufferedSettlement(upstream, parsedAnswer.usage!, rawUsage, outputLimit(a, route)) : unreported(upstream, rawUsage),
+    reported ? bufferedSettlement(upstream, parsedAnswer.usage!, rawUsage, outputLimit(a, attempt.route, run.deps.cfg.outputOverrun)) : unreported(upstream, rawUsage),
     rawUsage,
     bufferedEnd(upstream, payload, parsedAnswer.finish_reason),
     // The stream's events, its terminal event's `response` (this answer) the last of them: read as a stream's are.
@@ -839,6 +840,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
             settledUsage: run.settlement.usage,
             rawUsage,
             inputHasMedia: run.admitting.continuationInputHasMedia,
+            carriedInputTokens: a.carriedInputTokens,
             output: Array.isArray(rawOutput) ? rawOutput : undefined,
             overflow: false,
           })

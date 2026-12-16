@@ -14,9 +14,9 @@
   },
   "dependencies": {
     "@gray/json": "0.0.0",
-    "viem": "2.58.10"
+    "viem": "2.58.13"
   },
   "devDependencies": {
-    "@noble/hashes": "2.4.0"
+    "@noble/hashes": "2.5.0"
   }
 }

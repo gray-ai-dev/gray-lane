@@ -1,3 +1,4 @@
+import type { HostEligibility } from "./verified-host.ts";
 import { LANE_PROTOCOLS, type LaneEndpoint, type UpstreamAuth } from "@gray/control";
 import { modelPublisher, officialFor, trustedHostOf } from "@gray/lane/trusted-hosts";
 import type { Protocol } from "@gray/protocol";
@@ -254,6 +255,8 @@ export interface GatewayRouteRecord {
    * an Anthropic request is held at the 1-hour cache-write price.
    */
   readonly cacheTtlAsRequested: boolean;
+  /** Single Chat Completions output-cap field proved when the route honors only one of the two (Clause 2.4). Absent when both proved or non-Chat. */
+  readonly chatCapField?: "max_tokens" | "max_completion_tokens";
   readonly quote: GatewayQuote;
   readonly serviceRegion: string | null;
   /** Unix ms: the earliest of the signed snapshot's, the verification's and the offer's end. */
@@ -306,6 +309,11 @@ export interface GatewayRouteRecord {
   readonly decliningSinceMs?: number;
   /** Confirmed `@gray/client-apps` application ids admitted on this route; absent allows all clients. */
   readonly acceptedClients?: readonly string[];
+  /**
+   * `SnapshotRoute.hostEligibility`, on a Bedrock route: the state the gateway's `trustedRoute` reads with its own clock
+   * (verified-host.ts `eligibleAt`). Absent: the route serves no request kept to trusted hosts.
+   */
+  readonly hostEligibility?: HostEligibility;
   /** `SnapshotRoute.reservedFor`: set on a route of `GatewayView.poolRoutes` alone, which `poolRoutesOf` reads. */
   readonly reservedFor?: string;
 }
@@ -546,6 +554,7 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: num
     // Declared, and confirmed by the cache lifetime check of the current verification (inference.rs
     // `bills_ttl_as_requested`): a route whose check failed still serves, held at the 1-hour write price.
     cacheTtlAsRequested: r.config.cache_ttl_as_requested && r.capabilities.cacheTtl,
+    ...(r.capabilities.chatCapField === undefined ? {} : { chatCapField: r.capabilities.chatCapField }),
     quote: {
       offerId: offer.offer_id,
       version: offer.version,
@@ -588,6 +597,7 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: num
     ...(r.modelCheckHeld === true ? { modelCheckHeld: true as const } : {}),
     ...(r.decliningSinceMs === undefined ? {} : { decliningSinceMs: r.decliningSinceMs }),
     ...(r.acceptedClients === undefined || r.acceptedClients.length === 0 ? {} : { acceptedClients: [...r.acceptedClients] }),
+    ...(r.hostEligibility === undefined ? {} : { hostEligibility: r.hostEligibility }),
     ...(r.reservedFor === undefined ? {} : { reservedFor: r.reservedFor }),
   };
 }

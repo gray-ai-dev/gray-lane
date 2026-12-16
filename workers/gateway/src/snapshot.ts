@@ -3,7 +3,7 @@ import { retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gr
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { REFERENCE_LARGEST_WINDOW } from "@gray/holds";
 import type { Protocol } from "@gray/protocol";
-import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type PrivatePoolOverlay, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, stackRouteNamesOnly, snapshotAlertKey, within } from "@gray/snapshot";
+import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type PrivatePoolOverlay, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, stackRouteNamesOnly, snapshotAlertKey, within, type HostEligibility } from "@gray/snapshot";
 
 // The age rule lives in `@gray/snapshot` so the bridge's `snapshot.current` and the CVM's sources
 // judge an answer by the same function (bridge-3); the gateway's own importers keep the old names.
@@ -192,6 +192,12 @@ export interface RouteRecord {
    */
   readonly auth: "protocol_native" | "bearer" | "lane_relay";
   /**
+   * The verified host eligibility of the route's endpoint (@gray/snapshot `GatewayRouteRecord.hostEligibility`), on an
+   * AWS Bedrock route alone: `trustedRoute` lets the route serve a request kept to trusted hosts only while `eligibleAt`
+   * says so by this gateway's clock. Absent: it serves none.
+   */
+  readonly hostEligibility?: HostEligibility;
+  /**
    * The relay a lane route belongs to: the snapshot's copy of the endpoint's `lane` record, which is
    * where the lane reads its relay id (`relayOf`, D107). Null or absent on a direct route, and on a
    * lane route whose snapshot carries no lane record, which the lane passes over.
@@ -235,6 +241,8 @@ export interface RouteRecord {
   readonly maxOutputTokens?: number;
   /** The endpoint bills a cache write for the lifetime asked for only (`cache_ttl_as_requested`). */
   readonly cacheTtlAsRequested: boolean;
+  /** Single Chat Completions output-cap field proved when the route honors only one of the two (Clause 2.4). Absent when both proved or non-Chat. */
+  readonly chatCapField?: "max_tokens" | "max_completion_tokens";
   readonly quote: SupplierQuote;
   /** The offer's service region (`provider_offers::region_matches`); null: any. */
   readonly serviceRegion: string | null;

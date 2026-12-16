@@ -2,6 +2,7 @@ import { MAX_ITEM_REFERENCES, MAX_REFERENCE_BYTES } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
 import { isObject, type Json, type JsonObject, JsonError, SERDE_MAX_DEPTH, readSerdeBytes } from "@gray/json";
 import {
+  ConversationTextScan,
   type BodyLayout,
   type CanonicalRequest,
   type ClientBody,
@@ -56,6 +57,12 @@ export interface ParsedRequest {
   readonly collapsed: ReadonlyMap<string, Json>;
   /** The conversation was read (tier A): its media and its input bound are known. */
   readonly whole: boolean;
+  /**
+   * Tier B and C: the UTF-8 bytes of the conversation's text, counted while the layout scan read it
+   * (`ConversationTextScan`, A-28), from which an early disconnect bills its input floor. Absent on tier A, whose
+   * conversation is parsed (`countCanonicalRequestInputTokens` counts it), and where nothing counted it.
+   */
+  readonly conversationTextBytes?: bigint;
   /**
    * Tier B and C: the conversation members cut down to the elements that may state a cache breakpoint
    * (`BreakpointScan`), by key: an array of those elements in their order, or the member's whole value when it
@@ -280,7 +287,9 @@ export function parseHeld(
   const itemRefs = ItemReferenceScan.of(protocol);
   const opaque = OpaqueStateScan.of(protocol);
   const dupScan = options?.detectDuplicates === true ? new DuplicateKeyScan(heldMax) : null;
-  const needsShortValues = scan !== null || scrub !== null || itemRefs !== null || opaque !== null;
+  const text = ConversationTextScan.of(protocol);
+  // `text` reads only a string's decoded length and its first units (a `data:` URL), so every protocol's strings are bounded.
+  const needsShortValues = true;
   const keepWhole =
     dupScan !== null || scrub !== null
       ? (): boolean | string => {
@@ -296,7 +305,7 @@ export function parseHeld(
     rawLayout = locateMembers(
       bytes,
       heldMax,
-      listeners(scan?.listen, scrub?.listen, itemRefs?.listen, opaque?.listen, dupScan?.listen),
+      listeners(scan?.listen, scrub?.listen, itemRefs?.listen, opaque?.listen, dupScan?.listen, text.listen),
       {
         valueLimit: needsShortValues ? TIER_B_VALUE_STRING_LIMIT_BYTES : 0,
         prefixUnits: needsShortValues ? TIER_B_STRING_PREFIX_UNITS : 0,
@@ -312,7 +321,7 @@ export function parseHeld(
   }
   if (dupScan?.limitExceeded) return membersTooMany(heldMax);
   const breakpoints = scan === null ? {} : scan.read(layout, (span) => bytes.subarray(span.start, span.end));
-  return fromMembers(
+  return withText(fromMembers(
     protocol,
     tier,
     layout,
@@ -325,15 +334,20 @@ export function parseHeld(
     itemRefs === null ? [] : itemRefs.result(),
     opaque?.found ?? false,
     dupScan === null ? undefined : dupScan.found || rawLayout.members.length !== layout.members.length,
-  );
+  ), text);
+}
+
+/** A tier B or C parse with the conversation text its layout scan counted (`ParsedRequest.conversationTextBytes`). */
+function withText(parsed: ParsedRequest | ApiError, text: ConversationTextScan): ParsedRequest | ApiError {
+  return parsed instanceof ApiError ? parsed : { ...parsed, conversationTextBytes: text.textBytes };
 }
 
 /** One listener that hands each token to every one given, in order. */
 function listeners(...each: (LayoutListener | undefined)[]): LayoutListener | undefined {
   const given = each.filter((l): l is LayoutListener => l !== undefined);
   if (given.length <= 1) return given[0];
-  return (token, value, offset) => {
-    for (const listen of given) listen(token, value, offset);
+  return (token, value, offset, bytes) => {
+    for (const listen of given) listen(token, value, offset, bytes);
   };
 }
 
@@ -1531,6 +1545,7 @@ export async function parseStored(
   const scrub = ScrubScan.of(protocol, smallMax);
   const itemRefs = ItemReferenceScan.of(protocol);
   const opaque = OpaqueStateScan.of(protocol);
+  const text = ConversationTextScan.of(protocol);
   let scrubbed: ScrubSpan[];
   try {
     const plain = await open();
@@ -1538,7 +1553,7 @@ export async function parseStored(
     // Its members held as records within what a document parsed whole may take (`smallMax`), the conversation's
     // elements that may state a cache breakpoint within as much again (`BreakpointScan`), and the places of the
     // reasoning items only a translation reads within as much again (`ScrubScan`).
-    layout = lastOfEach(await locateMembersStream(plain, tokenMax, smallMax, listeners(scan?.listen, scrub?.listen, itemRefs?.listen, opaque?.listen)));
+    layout = lastOfEach(await locateMembersStream(plain, tokenMax, smallMax, listeners(scan?.listen, scrub?.listen, itemRefs?.listen, opaque?.listen, text.listen)));
     scrubbed = scrub?.spans(layout) ?? [];
   } catch (error) {
     if (error instanceof TokenTooLong) return valueTooLong(error.limit);
@@ -1600,17 +1615,20 @@ export async function parseStored(
   const members = layout.members.map((m) => trimmedOf.get(m.key) ?? m);
   const exact: BodyLayout = { open: layout.open, close: layout.close, members };
   const breakpoints = scan === null ? {} : scan.read(layout, (span) => spanBytes.get(span) ?? new Uint8Array(0));
-  return fromMembers(
-    protocol,
-    "C",
-    exact,
-    (m) => read.get(m.key) ?? new Uint8Array(0),
-    modelPath,
-    null,
-    take,
-    breakpoints,
-    scrubbed,
-    itemRefs === null ? [] : itemRefs.result(),
-    opaque?.found ?? false,
+  return withText(
+    fromMembers(
+      protocol,
+      "C",
+      exact,
+      (m) => read.get(m.key) ?? new Uint8Array(0),
+      modelPath,
+      null,
+      take,
+      breakpoints,
+      scrubbed,
+      itemRefs === null ? [] : itemRefs.result(),
+      opaque?.found ?? false,
+    ),
+    text,
   );
 }

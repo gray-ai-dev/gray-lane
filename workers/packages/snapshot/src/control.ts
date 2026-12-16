@@ -64,7 +64,8 @@ export interface ProviderEndpoint {
   readonly enabled: boolean;
 }
 
-export type VerificationOutcome = "pass" | "fail" | "inconclusive";
+export const VERIFICATION_OUTCOMES = Object.freeze(["pass", "fail", "inconclusive"] as const);
+export type VerificationOutcome = (typeof VERIFICATION_OUTCOMES)[number];
 
 /** gray_control::VerificationRecord. */
 export interface VerificationRecord {

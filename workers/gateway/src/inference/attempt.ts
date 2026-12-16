@@ -7,6 +7,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import type { FreeDisconnectClass } from "@gray/account";
 import { type AccountBlockGates, type BlockLease, type Outcome as EndpointOutcome, FREE_DELIVERY, type OutcomeMeasure } from "@gray/endpoint";
 import { ApiError, type AttemptFailure, type ClassifyContext, ERROR_BODY_LIMIT, type Next, type RefusedWith, type RestReading, type Outcome as RetryOutcome, agentRefusal, decideRest, signatureReference } from "@gray/errors";
+import type { Json } from "@gray/json";
 import type { RouteAttemptCode } from "@gray/lane-wire";
 import { type AnswerChecks, type CanonicalRequest, Overlay, UNCOUNTED_CHECKS, attemptOverlay } from "@gray/protocol";
 import { type AccountFaultVerdict, DEFAULT_ROUTING_POLICY, ROUTING_DISPATCH_SKIP_REASON_PATTERN, type RoutingDispatchSkip, type RoutingDispatchSkipStep } from "@gray/routing";
@@ -945,6 +946,25 @@ export function settleHeld(run: AttemptRun, served: boolean): void {
 }
 
 /**
+ * Rewrites a direct Chat Completions request's output-cap member into `target` (`max_tokens` or
+ * `max_completion_tokens`) when a route proved only that cap field (Clause 2.4). Handles clients sending
+ * either field, both fields (`max_completion_tokens` takes precedence per OpenAI spec), explicit `null`,
+ * or a Gray-injected default cap. Never called for confidential/TEE lane routes (`run.lane !== null`).
+ */
+export function adaptChatCapOverlay(overlay: Overlay, body: Json, target: "max_tokens" | "max_completion_tokens"): void {
+  const other = target === "max_tokens" ? "max_completion_tokens" : "max_tokens";
+  const targetVal = overlay.field(body, target);
+  const otherVal = overlay.field(body, other);
+  if (otherVal === undefined) return;
+  const chosen =
+    target === "max_tokens"
+      ? otherVal !== null ? otherVal : targetVal
+      : targetVal !== undefined && targetVal !== null ? targetVal : otherVal;
+  if (chosen !== undefined && chosen !== null) overlay.set(target, chosen);
+  overlay.remove(other);
+}
+
+/**
  * The overlay of one attempt at `route` (`request_overlaid`): its model, the end-user ids left out.
  *
  * It is derived from the request's `RewriteDecisions` (design v2 §C.7, M2) when the request is a
@@ -955,18 +975,25 @@ export function settleHeld(run: AttemptRun, served: boolean): void {
 export function overlayFor(run: AttemptRun, o: Dispatch, prepared: Prepared, route: RouteRecord): Overlay {
   const decisions = run.laneRelays.laneDecisions;
   if (decisions !== null && run.facts.translation === null && prepared.protocol !== "gemini") {
-    return planOverlay(
+    const overlay = planOverlay(
       planRewrites(decisions, route.upstreamModel, laneCodexRoute(run, route), laneStoreOffRoute(run, route)),
       prepared.protocol,
       o.canonical.stream,
       prepared.value,
       prepared.overlay,
     );
+    if (run.lane === null && prepared.protocol === "open_ai_chat" && route.chatCapField !== undefined) {
+      adaptChatCapOverlay(overlay, prepared.value, route.chatCapField);
+    }
+    return overlay;
   }
   const overlay = attemptOverlay(prepared.protocol, o.canonical.stream, prepared.value, prepared.overlay, route.upstreamModel);
   // Checked once before the first attempt (`nextAttempt`); the route's model does not change it.
   if (typeof overlay === "string") throw new Error(overlay);
   overlay.withoutEndUserIds(prepared.protocol, prepared.value);
+  if (run.lane === null && prepared.protocol === "open_ai_chat" && route.chatCapField !== undefined) {
+    adaptChatCapOverlay(overlay, prepared.value, route.chatCapField);
+  }
   return overlay;
 }
 

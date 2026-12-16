@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"time"
 )
@@ -45,7 +46,7 @@ func (s *server) admitRegistration(ctx context.Context) string {
 	// The learned shapes not written: learning stays open and the registration is refused like one before the
 	// container listens (503, the entry does not call the container), rather than a restart learning again later.
 	if err := s.profiles.freeze(); err != nil {
-		s.logger.Printf("egress: the learned handshakes could not be written; the registration is refused: %v", err)
+		emitEgressLog(s.logger, s.clockNow, slog.LevelError, egressProfilesWriteFailedEvent, slog.String("error", sanitizeLogError(err.Error())))
 		return errStackRelayNotReady
 	}
 	return ""

@@ -8,7 +8,7 @@ import { CONTINUATION_ERRORS, CONTINUATION_STATE_TTL_MS, MAX_REPLY_ITEM_REFERENC
 import { ApiError } from "@gray/errors";
 import type { BilledInput } from "@gray/holds";
 import { type Json, type JsonObject, asStr, get, isObject, toJsonString } from "@gray/json";
-import { type CanonicalRequest, PromptUnits, type Protocol, billedTokens, parseRequest } from "@gray/protocol";
+import { type CanonicalRequest, PromptUnits, type Protocol, billedTokens, parseRequest, responsesOutputTextBytes, tokensFromUtf8Bytes } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
 import { continuationBody, type ParsedRequest } from "../parse.ts";
 import type { ChunkTap } from "../relay.ts";
@@ -52,6 +52,7 @@ async function bindContinuationWithRetry(
     readonly stateTtlMs?: number;
     readonly parentTokens?: number;
     readonly hasMedia?: boolean;
+    readonly contextFloor?: number;
   },
   options?: { readonly background?: boolean },
 ): Promise<void> {
@@ -421,7 +422,7 @@ export async function laneBindState(
   a: Answering,
   attempt: Attempt,
   captured: CapturedResponsesReply,
-  options?: { readonly background?: boolean; readonly bounds?: { readonly parentTokens?: number; readonly hasMedia?: boolean } },
+  options?: { readonly background?: boolean; readonly bounds?: { readonly parentTokens?: number; readonly hasMedia?: boolean; readonly contextFloor?: number } },
 ): Promise<void> {
   const lane = run.lane;
   const continuation = lane?.continuation;
@@ -435,6 +436,7 @@ export async function laneBindState(
       ? {
           ...(options.bounds.parentTokens === undefined ? {} : { parentTokens: options.bounds.parentTokens }),
           ...(options.bounds.hasMedia === undefined ? {} : { hasMedia: options.bounds.hasMedia }),
+          ...(options.bounds.contextFloor === undefined ? {} : { contextFloor: options.bounds.contextFloor }),
         }
       : {};
 
@@ -584,26 +586,33 @@ function usageHasMedia(settledUsage: Record<string, number> | null, rawUsage: Js
  * Computes optional `parentTokens` (`input_tokens + output_tokens` via `@gray/protocol` `billedTokens`,
  * inclusive of cached input and reasoning output tokens) and `hasMedia` (`false` only when the parent
  * input chain, usage details, and reply output are all proven text-only) for a settled Responses reply.
- * Returns `{}` when usage is missing, incomplete, invalid, or exceeds `Number.MAX_SAFE_INTEGER`.
+ * Both are omitted when usage is missing, incomplete, invalid, or exceeds `Number.MAX_SAFE_INTEGER`.
+ *
+ * `contextFloor` (A-28) does not depend on usage: the request's carried input (`Answering.carriedInputTokens`) plus
+ * `floor(bytes / 7)` of the reply's output text (`responsesOutputTextBytes`), each a lower bound by the same rule, so
+ * their sum is one. Omitted when 0 or past `Number.MAX_SAFE_INTEGER`.
  */
 export function settledContinuationBounds(input: {
   readonly settledUsage: Record<string, number> | null;
   readonly rawUsage: Json | null;
   readonly inputHasMedia: boolean;
+  readonly carriedInputTokens: bigint;
   readonly output: readonly Json[] | undefined;
   readonly overflow: boolean;
   readonly outputObserved?: boolean;
-}): { readonly parentTokens?: number; readonly hasMedia?: boolean } {
-  if (input.settledUsage === null || input.rawUsage === null) return {};
+}): { readonly parentTokens?: number; readonly hasMedia?: boolean; readonly contextFloor?: number } {
+  const floor = input.carriedInputTokens + tokensFromUtf8Bytes(responsesOutputTextBytes(input.output));
+  const contextFloor = floor > 0n && floor <= BigInt(Number.MAX_SAFE_INTEGER) ? { contextFloor: Number(floor) } : {};
+  if (input.settledUsage === null || input.rawUsage === null) return contextFloor;
   const billed = billedTokens("open_ai_responses", input.rawUsage);
-  if (billed.kind !== "billed") return {};
+  if (billed.kind !== "billed") return contextFloor;
   const total = billed.tokens.input + billed.tokens.output;
-  if (total <= 0n || total > BigInt(Number.MAX_SAFE_INTEGER)) return {};
+  if (total <= 0n || total > BigInt(Number.MAX_SAFE_INTEGER)) return contextFloor;
   const hasMedia =
     input.inputHasMedia ||
     usageHasMedia(input.settledUsage, input.rawUsage) ||
     responsesOutputHasMedia(input.output, input.overflow || input.outputObserved === false);
-  return { parentTokens: Number(total), hasMedia };
+  return { parentTokens: Number(total), hasMedia, ...contextFloor };
 }
 
 /** The continuation binding of the reply (an untranslated Responses reply to a request that stores), or null. */

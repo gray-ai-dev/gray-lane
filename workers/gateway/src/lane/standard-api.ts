@@ -217,9 +217,14 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
     return error;
   };
   let reserved = initialReserve;
-  const reserve = (needed: number): boolean => {
+  // The join of a chunked or compressed form (body.ts) holds the chunks and their copy at once, 2x the form, for an
+  // instant: that copy may pass the owner's cap (64 MiB by default, one whole form), so a 33-64 MiB form read in chunks
+  // is not refused on an idle entry, but never the pool's total (LANE_FORM_HELD_MAX_BYTES). The read returns the copy
+  // alone and the hold drops to its length below, under the owner's cap again. Peak: the owner's cap plus one form.
+  const reserve = (needed: number, transient = 0): boolean => {
     const target = Math.max(reserved, needed);
-    if (!share.holdBody(target, limits.pooledBytes, owner, ownerLimit)) return false;
+    const cap = ownerLimit === undefined ? undefined : ownerLimit + Math.max(0, transient);
+    if (!share.holdBody(target, limits.pooledBytes, owner, cap)) return false;
     reserved = target;
     return true;
   };

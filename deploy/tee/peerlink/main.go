@@ -4,8 +4,7 @@ package main
 
 import (
 	"errors"
-	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -15,13 +14,14 @@ import (
 )
 
 func main() {
+	logger := newPeerlinkSlog(os.Stderr, time.Now)
 	cfg, err := loadConfig()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "gray-peerlink:", err)
+		logger.Error(peerlinkConfigErrorEvent, slog.String("error", sanitizePeerlinkError(err.Error())))
 		os.Exit(2)
 	}
-	if err := run(cfg); err != nil {
-		fmt.Fprintln(os.Stderr, "gray-peerlink:", err)
+	if err := run(cfg, logger); err != nil {
+		logger.Error(peerlinkFatalEvent, slog.String("error", sanitizePeerlinkError(err.Error())))
 		os.Exit(1)
 	}
 }
@@ -43,27 +43,39 @@ func listen(path string) (net.Listener, error) {
 	return l, nil
 }
 
-func run(cfg config) error {
+func run(cfg config, logger *slog.Logger) error {
+	if logger == nil {
+		logger = newPeerlinkSlog(os.Stderr, time.Now)
+	}
 	var handler http.Handler
 	switch cfg.role {
 	case "entry":
-		handler = newEntry(cfg).handler()
+		e := newEntry(cfg)
+		e.logger = logger
+		handler = e.handler()
 	case "vm":
-		handler = newVM(cfg).handler()
+		v := newVM(cfg)
+		v.logger = logger
+		handler = v.handler()
 	}
 	l, err := listen(cfg.socket)
 	if err != nil {
 		return err
 	}
 	// No write timeout: CONNECT and the WebSocket routes hijack their connection and live as long as it does.
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 64 << 10}
+	server := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		ErrorLog:          newPeerlinkHTTPServerErrorLog(os.Stderr, time.Now),
+	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		<-stop
 		_ = server.Close()
 	}()
-	log.Printf("gray-peerlink: role %s on %s", cfg.role, cfg.socket)
+	logger.Info(peerlinkListeningEvent, slog.String("role", cfg.role), slog.String("socket", cfg.socket))
 	if err := server.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

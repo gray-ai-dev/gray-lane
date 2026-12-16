@@ -173,7 +173,7 @@ export function validDay(day: number): boolean {
   const m = Math.floor(day / 100) % 100;
   const d = day % 100;
   if (m < 1 || m > 12 || d < 1) return false;
-  return d <= new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return d <= Temporal.PlainYearMonth.from({ year: y, month: m }).daysInMonth;
 }
 
 function setU64(view: DataView, at: number, value: number): void {

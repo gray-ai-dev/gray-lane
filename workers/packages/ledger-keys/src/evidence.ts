@@ -110,6 +110,16 @@ function sameCounters(a: UsageCounters, b: UsageCounters): boolean {
   return COUNTERS.every((k) => a[k] === b[k]);
 }
 
+/**
+ * An answer billed at the request's output cap (R2-P0-01, OUTPUT_OVERRUN charge_limit), as the hosted-tool cap is
+ * stated: the upstream reported more output than the cap, the billed output is exactly the cap, and every other
+ * counter is the reported one. Nothing else lets the billed usage differ from the reported.
+ */
+function cappedAtOutput(native: UsageCounters, billed: UsageCounters, cap: bigint | undefined): boolean {
+  if (cap === undefined || native.output_tokens <= cap || billed.output_tokens !== cap) return false;
+  return COUNTERS.every((k) => k === "output_tokens" || native[k] === billed[k]);
+}
+
 /** `counts_tokens`: any token counter is set (units are not tokens). */
 export function countsTokens(u: UsageCounters): boolean {
   return COUNTERS.some((k) => k !== "units" && u[k] !== 0n);
@@ -186,6 +196,12 @@ export interface FinalizationEvidence {
   readonly tool_call_max_uses?: HostedToolMaxUses;
   /** Per-unit customer prices for video input media (micro-USD per image or input second); absent when unset. */
   readonly customer_input_media_prices?: InputMediaPrices;
+  /**
+   * The request's output cap (`max_tokens × candidates`) when the answer was billed at it (gateway OUTPUT_OVERRUN
+   * charge_limit, R2-P0-01): `raw_usage` keeps what the upstream reported, and `usage.output_tokens` is this cap.
+   * Absent otherwise.
+   */
+  readonly output_cap?: bigint;
   /** Settlement mode; absent on legacy/public evidence (defaults to `"public"`). Non-public modes require an explicit `EvidenceSettlementPolicy`. */
   readonly settlement_mode?: string;
   /** Companion pool identifier; must be absent or null for public evidence. */
@@ -386,6 +402,7 @@ export function parseEvidence(text: string, options?: EvidenceCheckOptions): Fin
     const customerToolPrices = readToolMap(o, "customer_tool_prices");
     const toolCallMaxUses = readToolMaxUses(o, "tool_call_max_uses");
     const customerInputMediaPrices = readInputMediaMap(o, "customer_input_media_prices");
+    const outputCap = option(o, "output_cap", u64) ?? undefined;
     const settlementMode = readSettlementMode(o, "settlement_mode", options?.settlementPolicy);
     const privatePoolId = option(o, "private_pool_id", str);
     const clearingVersion = option(o, "clearing_version", u64);
@@ -415,6 +432,7 @@ export function parseEvidence(text: string, options?: EvidenceCheckOptions): Fin
       ...(customerToolPrices === undefined ? {} : { customer_tool_prices: customerToolPrices }),
       ...(toolCallMaxUses === undefined ? {} : { tool_call_max_uses: toolCallMaxUses }),
       ...(customerInputMediaPrices === undefined ? {} : { customer_input_media_prices: customerInputMediaPrices }),
+      ...(outputCap === undefined ? {} : { output_cap: outputCap }),
       ...(settlementMode === null ? {} : { settlement_mode: settlementMode }),
       ...(privatePoolId === null ? {} : { private_pool_id: privatePoolId }),
       ...(clearingVersion === null ? {} : { clearing_version: clearingVersion }),
@@ -535,6 +553,7 @@ export function storedEvidence(e: FinalizationEvidence): string {
     ["customer_tool_prices", toolMapJson(e.customer_tool_prices, false)],
     ["tool_call_max_uses", toolMaxUsesJson(e.tool_call_max_uses)],
     ["customer_input_media_prices", inputMediaMapJson(e.customer_input_media_prices, false)],
+    ["output_cap", e.output_cap === undefined ? undefined : toJsonString(e.output_cap)],
     ["settlement_mode", emitSettlementMode ? toJsonString(e.settlement_mode!) : undefined],
     ["private_pool_id", e.private_pool_id == null ? undefined : toJsonString(e.private_pool_id)],
     ["clearing_version", e.clearing_version == null ? undefined : toJsonString(e.clearing_version)],
@@ -1046,10 +1065,12 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint, options?: Evid
     refuse("transition");
   }
   if ((e.customer_media.unit_microusd_per_million !== null && e.unit === null) || (e.unit !== null && countsTokens(e.usage))) refuse("transition");
+  // A stated output cap bounds the billed output, whatever was reported.
+  if (e.output_cap !== undefined && e.usage.output_tokens > e.output_cap) refuse("transition");
   if (e.unit === null) {
     const native = generationTokenCounters(e.protocol, raw);
     if (native instanceof Refusal) throw native;
-    if (native !== undefined && !sameCounters(native, withoutMedia(e.usage))) refuse("transition");
+    if (native !== undefined && !sameCounters(native, withoutMedia(e.usage)) && !cappedAtOutput(native, withoutMedia(e.usage), e.output_cap)) refuse("transition");
   }
   if (e.tool_call_max_uses !== undefined) {
     for (const k of EVIDENCE_HOSTED_TOOLS) {

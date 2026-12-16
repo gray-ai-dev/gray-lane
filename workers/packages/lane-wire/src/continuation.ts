@@ -91,6 +91,8 @@ export const continuationPinRequestSchema = z
     include_parent_bounds: z.literal(true).optional(),
     /** Opt-in flag sent by Z24+ entries so the bridge includes `parent_model` without breaking older strict readers (Z23 / PR #1474). */
     include_parent_model: z.literal(true).optional(),
+    /** Opt-in flag (A-28) so the bridge includes `context_floor` without breaking older strict readers. */
+    include_context_floor: z.literal(true).optional(),
     /** Opt-in bridge budget in ms sent by Z24+ entries (outer wait minus answer margin); absent on older Z23 entries. */
     timeout_ms: pinTimeoutMsSchema.optional(),
   })
@@ -106,6 +108,7 @@ export const continuationPinAnswerSchema = z.union([
       parent_tokens: uintSchema.optional(),
       has_media: z.boolean().optional(),
       parent_model: model.optional(),
+      context_floor: uintSchema.optional(),
     })
     .strict(),
   z.object({ outcome: z.enum(["missing", "conflict", "unavailable", "too_large"]) }).strict(),
@@ -121,6 +124,8 @@ export const continuationBindRequestSchema = z
     state_ttl_ms: stateTtlMsSchema.optional(),
     parent_tokens: uintSchema.optional(),
     has_media: z.boolean().optional(),
+    /** Hidden-context lower bound (A-28); an older bridge refuses it and the entry binds again without it. */
+    context_floor: uintSchema.optional(),
   })
   .strict();
 export type ContinuationBindRequestDto = z.infer<typeof continuationBindRequestSchema>;
@@ -159,6 +164,7 @@ export type ContinuationPin =
       readonly parentModel?: string;
       readonly parentTokens?: number;
       readonly hasMedia?: boolean;
+      readonly contextFloor?: number;
     }
   | { readonly outcome: "missing" | "conflict" | "unavailable" | "too_large" };
 
@@ -180,6 +186,7 @@ export function continuationPinRequestDtoOf(input: {
   readonly includeStateExpiry?: boolean;
   readonly includeParentBounds?: boolean;
   readonly includeParentModel?: boolean;
+  readonly includeContextFloor?: boolean;
   readonly timeoutMs?: number;
 }): ContinuationPinRequestDto {
   return checked(continuationPinRequestSchema, {
@@ -188,6 +195,7 @@ export function continuationPinRequestDtoOf(input: {
     ...(input.includeStateExpiry === true ? { include_state_expiry: true as const } : {}),
     ...(input.includeParentBounds === true ? { include_parent_bounds: true as const } : {}),
     ...(input.includeParentModel === true ? { include_parent_model: true as const } : {}),
+    ...(input.includeContextFloor === true ? { include_context_floor: true as const } : {}),
     ...(input.timeoutMs === undefined ? {} : { timeout_ms: asBigint(input.timeoutMs, "timeout_ms") }),
   });
 }
@@ -210,6 +218,7 @@ export function continuationPinAnswerDtoOf(pin: ContinuationPin): ContinuationPi
     ...(pin.parentTokens === undefined ? {} : { parent_tokens: asBigint(pin.parentTokens, "parent_tokens") }),
     ...(pin.hasMedia === undefined ? {} : { has_media: pin.hasMedia }),
     ...(pin.parentModel === undefined ? {} : { parent_model: pin.parentModel }),
+    ...(pin.contextFloor === undefined ? {} : { context_floor: asBigint(pin.contextFloor, "context_floor") }),
   });
 }
 
@@ -231,6 +240,7 @@ export function continuationPinOf(dto: ContinuationPinAnswerDto): ContinuationPi
     ...(dto.parent_model === undefined ? {} : { parentModel: dto.parent_model }),
     ...(dto.parent_tokens === undefined ? {} : { parentTokens: asNumber(dto.parent_tokens, "parent_tokens") }),
     ...(dto.has_media === undefined ? {} : { hasMedia: dto.has_media }),
+    ...(dto.context_floor === undefined ? {} : { contextFloor: asNumber(dto.context_floor, "context_floor") }),
   };
 }
 
@@ -242,6 +252,7 @@ export function continuationBindRequestDtoOf(input: {
   readonly stateTtlMs?: number;
   readonly parentTokens?: number;
   readonly hasMedia?: boolean;
+  readonly contextFloor?: number;
 }): ContinuationBindRequestDto {
   return checked(continuationBindRequestSchema, {
     workspace_id: input.workspaceId,
@@ -255,6 +266,7 @@ export function continuationBindRequestDtoOf(input: {
     ...(input.stateTtlMs === undefined ? {} : { state_ttl_ms: asBigint(input.stateTtlMs, "state_ttl_ms") }),
     ...(input.parentTokens === undefined ? {} : { parent_tokens: asBigint(input.parentTokens, "parent_tokens") }),
     ...(input.hasMedia === undefined ? {} : { has_media: input.hasMedia }),
+    ...(input.contextFloor === undefined ? {} : { context_floor: asBigint(input.contextFloor, "context_floor") }),
   });
 }
 

@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./bedrock-host": "./src/bedrock-host.ts",
     "./publisher": "./src/publisher.ts",
     "./rate-overlay": "./src/rate-overlay.ts",
     "./rate-overlay-constants": "./src/rate-overlay-constants.ts"
@@ -21,7 +22,7 @@
     "@gray/lane": "0.0.0",
     "@gray/protocol": "0.0.0",
     "@gray/routing": "0.0.0",
-    "@noble/hashes": "2.4.0",
+    "@noble/hashes": "2.5.0",
     "jsonc-parser": "3.3.1"
   },
   "devDependencies": {

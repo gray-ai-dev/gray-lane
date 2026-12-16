@@ -78,7 +78,7 @@ __REPLICA_SERVICES__    # Nothing is reachable through this service: `allow` def
           __WASM_MODULES__
         ],
         # The workspace's compatibility date (workers/README.md, tooling/vitest.ts).
-        compatibilityDate = "2026-12-07",
+        compatibilityDate = "2026-12-08",
         compatibilityFlags = [ "enable_request_signal", "global_fetch_strictly_public" ],
         globalOutbound = "no-network",
         bindings = [

@@ -16,9 +16,12 @@ import (
 )
 
 const (
-	// egressHealthPath is the read-only process and budget health endpoint served on the unix socket
-	// only in relay stack mode (-relay-listen configured; refused with egress_route_refused in entry
-	// mode and on the relay TCP listener).
+	// egressHealthPath is the read-only process and budget health endpoint served on the unix socket in
+	// entry mode and in relay stack mode (refused with egress_route_refused on the relay TCP listener).
+	// Entry mode serves it since 2026-12-15: the entry's GET /readyz asks it whether egress is up and
+	// whether its large-body slots are full (workers/gateway/src/lane/egress-watch.ts). The socket is the
+	// lane's alone (0600, compose D63), and the document holds counters only, so this adds no data and no
+	// reachable surface; its stack fields stay 0 without -relay-listen.
 	egressHealthPath = "/v1/egress/health"
 
 	// controlPollSlowMS is the duration threshold above which even a 2xx internal control poll is logged.

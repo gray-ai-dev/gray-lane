@@ -470,6 +470,12 @@ export interface AdmissionState {
  */
   continuationSizing: ContinuationSizing | null;
 /**
+ * Lower bound (A-28) of the hidden context a `previous_response_id` continuation is billed for and does not send: the
+ * parent binding's `contextFloor`; 0 for a request that continues no response, sets `truncation: "auto"` (the provider
+ * may drop that context), runs as an expanded zero-retention body (its context is sent), or whose parent stored none.
+ */
+  continuationFloor: bigint;
+/**
  * The routes of this model passed over so far, whether every one was refused by its breaker, and when each
  * route's latest such refusal ends (by endpoint; none when its shard said no time): the soonest of these is
  * the Retry-After, as the server takes it from the latest ranking (`cooldown_until_ms`).
@@ -962,6 +968,7 @@ export function newAdmissionState(): AdmissionState {
     pinned: false,
     continuationInputHasMedia: true,
     continuationSizing: null,
+    continuationFloor: 0n,
     modelPasses: 0,
     recoveryOnly: true,
     recoveryEnds: new Map<string, number>(),

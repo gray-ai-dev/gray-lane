@@ -9,7 +9,7 @@ import { storesContinuation } from "@gray/continuation";
 import { ApiError, attemptsAllowed, coldRepeatAllowed, retryAfterSeconds } from "@gray/errors";
 import { type Json, type JsonObject, isObject, toJsonString } from "@gray/json";
 import { generatedIdSeed } from "@gray/ledger-keys";
-import { type BodyLayout, type ClientBody, Overlay, type ScrubSpan, attemptOverlay, countCanonicalRequestInputTokens, locateMembers, scrubNative } from "@gray/protocol";
+import { type BodyLayout, type CanonicalRequest, type ClientBody, Overlay, type ScrubSpan, attemptOverlay, countCanonicalRequestInputTokens, locateMembers, responsesCarriedInputTokens, scrubNative, tokensFromUtf8Bytes } from "@gray/protocol";
 import type { StreamStage } from "@gray/translation";
 import { ClientStream, keepAliveFrame } from "../client.ts";
 import { declinedEverywhereAnswer, Dispatcher, noAttemptError, noRouteError, PROVIDER_AT_CAPACITY, recoveryLeftMs } from "../dispatcher.ts";
@@ -267,10 +267,32 @@ export function scrubbed(run: DispatchRun, parsed: ParsedRequest): { readonly va
   return { value, body: { bytes, value, duplicateKeys: false }, layout, removals: [] };
 }
 
+/**
+ * The lower-bound input count of a streaming request (`Answering.countedInputTokens`): its visible canonical content, and
+ * for a tier B or C body also the conversation text its layout scan counted. Each part is floored apart, so the sum is at
+ * most the floor of the bytes together.
+ */
+export function countedInputTokens(parsed: Pick<ParsedRequest, "whole" | "conversationTextBytes">, canonical: CanonicalRequest): bigint {
+  const visible = countCanonicalRequestInputTokens(canonical);
+  if (parsed.whole) return visible;
+  return visible + tokensFromUtf8Bytes(parsed.conversationTextBytes ?? 0n);
+}
+
+/** Whether a Responses body states `instructions` (`parseRequest` puts them first among the messages). */
+function hasInstructions(body: Json): boolean {
+  return isObject(body) && body.instructions !== undefined && body.instructions !== null;
+}
+
 /** What the answer needs of the admitted request: nothing of its body or of its parse, so neither outlives the attempts. */
 export function answeringOf(run: DispatchRun, o: Dispatch, prepared: Prepared): Answering {
+  const continuationFloor = run.admitting.continuationFloor;
   return {
     model: o.canonical.model,
+    continuationFloor,
+    carriedInputTokens:
+      o.canonical.protocol === "open_ai_responses"
+        ? continuationFloor + (o.parsed.whole ? responsesCarriedInputTokens(o.canonical, hasInstructions(o.parsed.value)) : 0n)
+        : 0n,
     protocol: prepared.protocol,
     contract: prepared.contract,
     stores: prepared.stores,
@@ -278,10 +300,11 @@ export function answeringOf(run: DispatchRun, o: Dispatch, prepared: Prepared): 
     candidates: o.candidates,
     answerLimit: answerLimit(run, o),
     // B3: conservative lower-bound input count from visible bytes in `CanonicalRequest` (`floor(utf8Bytes / 7)`).
-    // Tier B/C bodies (`>4 MiB`, `o.parsed.whole === false`) yield `null` (0 unreported input billed);
-    // continuations (`previous_response_id`, `conversation`, `prompt`, `item_reference`) carry no prior
-    // server-side context in `o.canonical`, so hidden prior input contributes 0 tokens.
-    countedInputTokens: o.canonical.stream && o.parsed.whole ? countCanonicalRequestInputTokens(o.canonical) : null,
+    // A-28: Tier B/C bodies (`>4 MiB`, `o.parsed.whole === false`) add the conversation text their layout scan counted
+    // (`ConversationTextScan`) to what their parsed members (tools, response format) count; their images count 0.
+    // Continuations (`previous_response_id`, `conversation`, `prompt`, `item_reference`) carry no prior
+    // server-side context in `o.canonical`; a `previous_response_id` one adds `continuationFloor` (A-28) at the relay.
+    countedInputTokens: o.canonical.stream ? countedInputTokens(o.parsed, o.canonical) : null,
     nonTextOutput: outputsNonText(o.snapshot, o.canonical.model),
   };
 }

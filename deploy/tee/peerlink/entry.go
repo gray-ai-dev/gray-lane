@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -123,9 +124,9 @@ func (s *entrySession) tryAcquireStream(limit int64) bool {
 }
 
 type entry struct {
-	cfg  config
-	now  func() time.Time
-	logf func(format string, args ...any)
+	cfg    config
+	now    func() time.Time
+	logger *slog.Logger
 
 	mu                 sync.Mutex
 	sessions           map[string]*entrySession // by id
@@ -144,7 +145,7 @@ func newEntry(cfg config) *entry {
 	return &entry{
 		cfg:           cfg,
 		now:           time.Now,
-		logf:          log.Printf,
+		logger:        newPeerlinkSlog(os.Stderr, time.Now),
 		sessions:      map[string]*entrySession{},
 		tunnels:       map[string]int{},
 		authTunnels:   map[string]int{},
@@ -497,17 +498,32 @@ func (e *entry) pick(relay, keyset string, attest bool) (*entrySession, string) 
 }
 
 func (e *entry) logStreamOpen(s *entrySession, acked bool, d time.Duration, code string) {
-	if e.logf == nil {
+	if e.logger == nil {
 		return
 	}
 	if d < 0 {
 		d = 0
 	}
 	if acked {
-		e.logf("gray-peerlink: stream_open session=%s relay=%s keyset=%s acked=true duration_ms=%d", s.id, s.relay, s.keyset, d.Milliseconds())
+		e.logger.Info(
+			peerlinkStreamOpenEvent,
+			slog.String("relay_id", s.relay),
+			slog.String("session", s.id),
+			slog.String("keyset", s.keyset),
+			slog.Bool("acked", true),
+			slog.Int64("duration_ms", d.Milliseconds()),
+		)
 		return
 	}
-	e.logf("gray-peerlink: stream_open session=%s relay=%s keyset=%s acked=false duration_ms=%d code=%s", s.id, s.relay, s.keyset, d.Milliseconds(), code)
+	e.logger.Warn(
+		peerlinkStreamOpenEvent,
+		slog.String("relay_id", s.relay),
+		slog.String("session", s.id),
+		slog.String("keyset", s.keyset),
+		slog.Bool("acked", false),
+		slog.Int64("duration_ms", d.Milliseconds()),
+		slog.String("code", code),
+	)
 }
 
 // openStream opens a stream on s and waits for the VM's ready byte (README "Interface"),
@@ -556,8 +572,15 @@ func (e *entry) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	s, refusal := e.pick(relays[0], keyset, attest)
 	if s == nil {
-		if refusal == codeSessionFull && e.logf != nil {
-			e.logf("gray-peerlink: stream_open relay=%s keyset=%s acked=false duration_ms=0 code=%s", relays[0], keyset, refusal)
+		if refusal == codeSessionFull && e.logger != nil {
+			e.logger.Warn(
+				peerlinkStreamOpenEvent,
+				slog.String("relay_id", relays[0]),
+				slog.String("keyset", keyset),
+				slog.Bool("acked", false),
+				slog.Int64("duration_ms", 0),
+				slog.String("code", refusal),
+			)
 		}
 		refuse(w, http.StatusServiceUnavailable, refusal)
 		return

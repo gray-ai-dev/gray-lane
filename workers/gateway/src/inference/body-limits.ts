@@ -225,6 +225,14 @@ export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Ui
     return { ok: false, error: new ApiError(400, "invalid_json") };
   }
   const before: GrayRewriteOp[] = [];
+  // A body that lists `models` and names no `model` was translated as a request for the model it is served as
+  // (`takeModels` gives it the first listed one, `forModel` a later one). The replay starts from the client's bytes, so
+  // Gray declares that model first, as the untranslated lane path does (plan.ts `planOps`); without it the replay's
+  // decoder refuses a models-only body or uses a client-tagged model name that can change model-dependent encoding.
+  if (t.client !== "gemini" && isObject(client)) {
+    if (!Object.hasOwn(client, "model")) before.push({ op: "insert_member", path: "/model", value: o.canonical.model });
+    else if (client.model !== o.canonical.model) before.push({ op: "set_member", path: "/model", value: o.canonical.model });
+  }
   if (o.parsed.strip && isObject(client) && Object.hasOwn(client, "models")) before.push({ op: "remove_member", path: "/models" });
   if (run.routing.stripProvider && isObject(client) && Object.hasOwn(client, "provider")) before.push({ op: "remove_member", path: "/provider" });
   const after: GrayRewriteOp[] = t.upstream === "gemini" ? [] : [{ op: Object.hasOwn(t.body, "model") ? "set_member" : "insert_member", path: "/model", value: model }];

@@ -16,7 +16,7 @@
     "@gray/json": "0.0.0",
     "@gray/ledger-keys": "0.0.0",
     "@gray/protocol": "0.0.0",
-    "@noble/hashes": "2.4.0",
+    "@noble/hashes": "2.5.0",
     "@scure/base": "2.4.0",
     "content-type": "3.1.1"
   },

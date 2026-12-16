@@ -55,8 +55,13 @@ export interface BodyLimits {
   readonly waitMs: number;
   /** Optional inter-chunk upload idle timeout in ms: aborts stalled uploads before `waitMs` expires. */
   readonly idleMs?: number;
-  /** Optional incremental pool reservation check as held bytes grow; returning false cancels the read with 429 gateway_capacity. */
-  readonly reserve?: (bytes: number) => boolean;
+  /**
+   * Optional incremental pool reservation check as held bytes grow; returning false cancels the read with 429
+   * gateway_capacity. `transient` is the part of `bytes` held only for an instant: the joined copy of a body read in
+   * chunks, while the chunks are still held, given back as the read returns. A caller may let that part past a
+   * per-owner cap, never past its pool's total.
+   */
+  readonly reserve?: (bytes: number, transient?: number) => boolean;
   /** The timers REQUEST_BODY_MS runs on: the platform's when absent (production); a fault test's held clock (`GatewayDeps.waitTimers`). */
   readonly timers?: { setTimeout(handler: () => void, ms: number): unknown; clearTimeout(handle: unknown): void };
   /**
@@ -466,8 +471,8 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     if (spooled !== null) await store(() => spooled!.abort());
     return { ok: false, error };
   };
-  const reserveOrFail = async (bytes: number): Promise<BodyRead | null> => {
-    if (limits.reserve !== undefined && !limits.reserve(bytes)) {
+  const reserveOrFail = async (bytes: number, transient?: number): Promise<BodyRead | null> => {
+    if (limits.reserve !== undefined && !limits.reserve(bytes, transient)) {
       return await fail(gatewayMemoryCapacityError());
     }
     return null;
@@ -584,8 +589,8 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   } else if (chunks.length === 1) {
     bytes = chunks[0]!;
   } else {
-    // Unknown length: the chunks and their join are both held until the join is done.
-    const capped = await reserveOrFail(chunked + length);
+    // Unknown length: the chunks and their join are both held until the join is done; the join is the transient part.
+    const capped = await reserveOrFail(chunked + length, length);
     if (capped !== null) return capped;
     held?.(chunked + length);
     bytes = joinChunks(chunks, length);

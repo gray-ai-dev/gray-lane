@@ -19,12 +19,15 @@
     "@gray/attest": "0.0.0",
     "@gray/control": "0.0.0",
     "@gray/json": "0.0.0",
+    "@gray/lane": "0.0.0",
     "@gray/media": "0.0.0",
     "@gray/protocol": "0.0.0",
+    "@gray/snapshot": "0.0.0",
     "json-schema-library": "11.6.16",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@gray/conformance": "0.0.0"
+    "@gray/conformance": "0.0.0",
+    "@smithy/eventstream-codec": "4.5.2"
   }
 }

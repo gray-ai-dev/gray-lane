@@ -36,6 +36,9 @@ export {
 /** USAGE_MISSING values: what an answer without usage gets (release 2's GRAY_USAGE_MISSING without `estimate`). */
 export const USAGE_MISSING_RULES = ["free", "refuse"] as const;
 export type UsageMissingRule = (typeof USAGE_MISSING_RULES)[number];
+/** OUTPUT_OVERRUN values: what an answer reporting more output than the client's cap gets (@gray/protocol `OutputOverrun`). */
+export const OUTPUT_OVERRUN_RULES = ["refuse", "charge_limit"] as const;
+export type OutputOverrunRule = (typeof OUTPUT_OVERRUN_RULES)[number];
 /** IMAGE_USAGE_UNSPLIT values: what a Gemini image answer whose usage does not count the image apart is billed at (release 4's GRAY_IMAGE_USAGE_UNSPLIT). */
 export const IMAGE_USAGE_UNSPLIT_POLICIES = ["image_price", "free"] as const;
 export type ImageUsageUnsplit = (typeof IMAGE_USAGE_UNSPLIT_POLICIES)[number];
@@ -393,6 +396,34 @@ export const LANE_VIDEO_DUE_CALL_MS = 5_000;
  * DO fails cleanly with 502 `object_unavailable` before the entry aborts the bridge call.
  */
 export const LANE_VIDEO_OP_CALL_MS = LANE_VIDEO_DUE_CALL_MS - LANE_BRIDGE_ANSWER_MARGIN_DEFAULT_MS;
+
+/**
+ * Verified host eligibility timing (@gray/snapshot verified-host.ts), the check and its reader side by side:
+ *
+ * - `VERIFIED_HOST_CHECK_INTERVAL_MS` (5 min): how often the console checks each Bedrock endpoint (its model
+ *   invocation logging and the inference profiles its mappings name).
+ * - `VERIFIED_HOST_CHECK_DEADLINE_MS` (30 s): the most one such check may take, every call of it included; one that
+ *   runs out is inconclusive (no pass, no failure).
+ * - `VERIFIED_HOST_WINDOW_MS` (15 min): how old the last pass may be, by the reader's (the entry's) own clock, for a
+ *   verified route to match its host id in a trusted-hosts list. Three intervals: two checks in a row may be lost (a
+ *   network error, a missed maintenance tick, a deploy) without an honest provider dropping out, and a checker that
+ *   stops for any reason takes every route out within 15 minutes (review F7's bound). It does not bound how long logging
+ *   can be on between two checks; that is the check interval, and what the provider terms say of it is review F8.
+ *
+ * `verifiedHostTimingProblems` holds the window longer than an interval and a check's deadline together, so one check
+ * that runs to its deadline after a lost one still lands inside the window.
+ */
+export const VERIFIED_HOST_CHECK_INTERVAL_MS = 300_000;
+export const VERIFIED_HOST_CHECK_DEADLINE_MS = 30_000;
+export const VERIFIED_HOST_WINDOW_MS = 900_000;
+
+/** What is wrong with a set of verified host timings: the window must outlast two intervals and a check's deadline. */
+export function verifiedHostTimingProblems(t: { readonly intervalMs: number; readonly deadlineMs: number; readonly windowMs: number }): string[] {
+  const problems: string[] = [];
+  if (!(t.deadlineMs > 0 && t.deadlineMs < t.intervalMs)) problems.push("the check deadline must be positive and shorter than the check interval");
+  if (!(t.windowMs > 2 * t.intervalMs + t.deadlineMs)) problems.push("the window must be longer than two check intervals and a check deadline");
+  return problems;
+}
 
 export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
   {
@@ -1080,6 +1111,23 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "What becomes of an answer whose provider did not report its usage (no usage object, or one without a counter Gray bills on): free delivers " +
       "it as it came, charges nothing, repeats nothing and pays its supplier nothing (the owner's decision of 2026-10-16); refuse fails the attempt " +
       "with upstream_usage_missing, uncharged (docs/api-errors.md)",
+  },
+  {
+    name: "OUTPUT_OVERRUN",
+    key: "outputOverrun",
+    workers: ["gateway"],
+    type: "enum",
+    values: OUTPUT_OVERRUN_RULES,
+    default: "charge_limit",
+    source:
+      "R2-P0-01 (2026-12-11) & OD-199 (2026-12-15): an endpoint's declared output allowance let its own usage report bill past the client's max_tokens, " +
+      "up to max_tokens + 65,536 (one charged answer: 65,000 output tokens for max_tokens 64). The billing bound is now the client's cap alone; " +
+      "reports above (max_tokens + output_overhead_tokens) x candidates are always refused, while overruns within the route's declared allowance default to charge_limit.",
+    doc:
+      "What becomes of an answer whose provider reports more output than the request's max_tokens (times its candidates) while staying within the route's " +
+      "declared output allowance hard guard ((max_tokens + output_overhead_tokens) x candidates): charge_limit (default) delivers it and charges its output at the cap " +
+      "(recording cappedFrom in settlement evidence, with the supplier paid for the same); refuse fails the attempt with upstream_usage_exceeds_limit, uncharged. " +
+      "Reports above the hard guard are always refused with upstream_usage_exceeds_limit, uncharged.",
   },
   {
     name: "TRANSLATION_FALLBACK",
@@ -3258,6 +3306,46 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "(the jobs payout holdback); earnings of requests before it pay in full. The console's provider earnings say from when it applies.",
   },
   {
+    name: "SUPPLIER_PROBATION_DAILY_PAYOUT_CAP_MICROUSD",
+    key: "supplierProbationDailyPayoutCapMicrousd",
+    // gray-jobs caps probation payouts with it; gray-console reports the effective daily cap on Earnings.
+    // Production's check (workers/production/src/check.ts) requires one non-unset value in both.
+    workers: ["jobs", "console"],
+    type: "text",
+    // `unset` is no cap value: a payout round refuses to run without one (fail closed; the chain driver pages), and the
+    // rest of gray-jobs runs on. A required row would refuse every gray-jobs config, deposits and ledger included.
+    default: "unset",
+    source:
+      "Owner 2026-12-15 11:40Z: USD 50,000 a UTC day for every supplier in probation (Bedrock design adjustments section 2 item 6, review F20). " +
+      "No number in code: each environment states it in its wrangler vars, and a round refuses to pay without it.",
+    textCheck: (value) =>
+      value === "unset" || (/^[1-9][0-9]{0,15}$/.test(value) && Number(value) <= 1_000_000_000_000_000) ? null : 'must be "unset" or a whole number of micro-USD from 1 to 1000000000000000',
+    doc:
+      "The most a payout round pays a supplier in probation (not yet established, or with a fraud or SLA ruling) in one UTC day, in micro-USD; " +
+      "what does not fit waits for a later round. An operator's per-supplier cap replaces it. `unset`: payout rounds do not run.",
+  },
+  {
+    name: "LEDGER_SINCE",
+    key: "ledgerSince",
+    // gray-console only: GET /config `credit.ledger_since_ms`. Production's check (workers/production/src/check.ts)
+    // requires a time once credit runs on mainnet 4326, the chain its testnet ledger was archived for.
+    workers: ["console"],
+    type: "text",
+    default: "off",
+    source:
+      "Chain cutover (docs/cloudflare-native/cutover.md 11.6): `database ledger-archive-reset` archives and empties the ledger " +
+      "tables and keeps request_logs and route_activity, whose rows carry no chain. Off by default: a ledger never reset has " +
+      "no earlier rows.",
+    textCheck: (value) =>
+      value === "off" || (/^(0|[1-9][0-9]{0,15})$/.test(value) && Number.isSafeInteger(Number(value)))
+        ? null
+        : 'must be "off" or a Unix time in milliseconds',
+    doc:
+      "`off`, or the Unix time in milliseconds at which the current credit ledger began (the cutover's ledger archive-reset). " +
+      "The pages show a request logged before it, and a route's last paid request before it, as charged on the archived " +
+      "ledger instead of waiting for a charge record that no longer exists.",
+  },
+  {
     name: "DECLINING_MIN_DECLINES",
     key: "decliningMinDeclines",
     workers: ["jobs", "console"],
@@ -3777,6 +3865,7 @@ export interface GatewayConfig {
   readonly answerHeldMaxBytes: number;
   readonly answerPrimeBytes: number;
   readonly usageMissing: UsageMissingRule;
+  readonly outputOverrun: OutputOverrunRule;
   readonly imageUsageUnsplit: ImageUsageUnsplit;
   readonly translationFallback: TranslationFallback;
   readonly requestBodyMs: number;

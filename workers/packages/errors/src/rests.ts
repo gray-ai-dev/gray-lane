@@ -619,12 +619,16 @@ function rfc3339(text: string): number | undefined {
  */
 function wallClock(year: number, month: number, day: number, hour: number, minute: number, second: number, leap: boolean): number | undefined {
   if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > (leap ? 60 : 59)) return undefined;
-  const at = Date.UTC(year, month - 1, day, hour, minute, Math.min(second, 59));
-  const date = new Date(at);
-  // Date.UTC treats years 0 to 99 as 1900 to 1999.
-  if (year < 100) date.setUTCFullYear(year);
-  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return undefined;
-  return date.getTime() + (second === 60 ? 1000 : 0);
+  try {
+    const dt = Temporal.PlainDateTime.from(
+      { year, month, day, hour, minute, second: Math.min(second, 59) },
+      { overflow: "reject" },
+    );
+    return dt.toZonedDateTime("UTC").epochMilliseconds + (second === 60 ? 1000 : 0);
+  } catch (err) {
+    if (err instanceof RangeError) return undefined;
+    throw err;
+  }
 }
 
 /** A reset at Unix `seconds` (`unix_seconds`): a time from 2001 (1e9) to 5138 (1e11); outside them, such as milliseconds, none. */

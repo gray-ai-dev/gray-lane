@@ -12,11 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -96,6 +97,7 @@ type vm struct {
 	cfg       config
 	now       func() time.Time
 	afterFunc func(time.Duration, func()) *time.Timer
+	logger    *slog.Logger
 	// dialContext reaches an entry's address; a test replaces it.
 	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// dialLane reaches the lane for one stream; a test replaces it.
@@ -122,7 +124,7 @@ func newVM(cfg config) *vm {
 	d := &net.Dialer{}
 	lane := &net.Dialer{Timeout: cfg.streamOpenTimeout}
 	return &vm{
-		cfg: cfg, now: time.Now, afterFunc: time.AfterFunc, dialContext: d.DialContext,
+		cfg: cfg, now: time.Now, afterFunc: time.AfterFunc, logger: newPeerlinkSlog(os.Stderr, time.Now), dialContext: d.DialContext,
 		dialLane: func() (net.Conn, error) { return lane.Dial("tcp", cfg.lane) },
 		entries:  map[string]*vmEntry{}, backlog: make(chan struct{}, cfg.acceptBacklog),
 		benched: map[string]benchedAddr{},
@@ -263,11 +265,26 @@ func (v *vm) isBenched(name, direct string) bool {
 	return ok && b.addr == direct && v.now().Before(b.until)
 }
 
-func (v *vm) bench(name, direct string, err error) {
+func (v *vm) bench(relay, name, direct string, err error) {
 	v.benchMu.Lock()
 	v.benched[name] = benchedAddr{addr: direct, until: v.now().Add(directBench)}
 	v.benchMu.Unlock()
-	log.Printf("gray-peerlink: entry %s: direct address %s failed (%v); new dials use %s:443 for %s", name, direct, err, name, directBench)
+	if v.logger == nil {
+		return
+	}
+	attrs := []any{
+		slog.String("entry", name),
+		slog.String("direct_addr", direct),
+		slog.String("fallback", net.JoinHostPort(name, "443")),
+		slog.Int64("bench_for_ms", directBench.Milliseconds()),
+	}
+	if relay != "" {
+		attrs = append(attrs, slog.String("relay_id", relay))
+	}
+	if err != nil {
+		attrs = append(attrs, slog.String("error", sanitizePeerlinkError(err.Error())))
+	}
+	v.logger.Warn(peerlinkDirectDialBenchedEvent, attrs...)
 }
 
 func (v *vm) servePut(w http.ResponseWriter, r *http.Request) {
@@ -528,7 +545,7 @@ func entryTLS(name string, pin *[sha256.Size]byte, observed *[sha256.Size]byte) 
 // address is benched for directBench. If the direct address presents another key than the pin and <name>:443 does not
 // present the pinned one: errEntryPinMismatch, nothing benched. SNI, the name check and the pin are the same on both paths. dialed receives
 // the address that answered.
-func (v *vm) dialEntry(ctx context.Context, network, name, direct string, pin, observed *[sha256.Size]byte, dialed *string) (net.Conn, error) {
+func (v *vm) dialEntry(ctx context.Context, network, relay, name, direct string, pin, observed *[sha256.Size]byte, dialed *string) (net.Conn, error) {
 	one := func(ctx context.Context, addr string) (net.Conn, error) {
 		raw, err := v.dialContext(ctx, network, addr)
 		if err != nil {
@@ -566,16 +583,16 @@ func (v *vm) dialEntry(ctx context.Context, network, name, direct string, pin, o
 		}
 		return nil, fmt.Errorf("direct %s: %v; %s: %w", direct, directErr, fallback, err)
 	}
-	v.bench(name, direct, directErr)
+	v.bench(relay, name, direct, directErr)
 	return conn, nil
 }
 
 // entryClient is an HTTP/1.1 client whose every connection goes through dialEntry.
-func (v *vm) entryClient(name, direct string, pin *[sha256.Size]byte, observed *[sha256.Size]byte, dialed *string) *http.Client {
+func (v *vm) entryClient(relay, name, direct string, pin *[sha256.Size]byte, observed *[sha256.Size]byte, dialed *string) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
 			DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				return v.dialEntry(ctx, network, name, direct, pin, observed, dialed)
+				return v.dialEntry(ctx, network, relay, name, direct, pin, observed, dialed)
 			},
 			DisableKeepAlives: true,
 			ForceAttemptHTTP2: false,
@@ -613,7 +630,7 @@ func (v *vm) session(ctx context.Context, e *vmEntry, token attachToken) error {
 	e.mu.Unlock()
 	var dialed string
 	ws, _, err := websocket.Dial(dialCtx, "wss://"+e.name+"/v1/peer/attach", &websocket.DialOptions{
-		HTTPClient: v.entryClient(e.name, direct, &spki, nil, &dialed),
+		HTTPClient: v.entryClient(e.relay, e.name, direct, &spki, nil, &dialed),
 		HTTPHeader: header,
 	})
 	if err != nil {
@@ -763,7 +780,7 @@ func (v *vm) serveAttest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var dialed string
-	resp, err := v.entryClient(name, v.directAddr(name, given), nil, &observed, &dialed).Do(req)
+	resp, err := v.entryClient("", name, v.directAddr(name, given), nil, &observed, &dialed).Do(req)
 	if err != nil {
 		refuse(w, http.StatusBadGateway, codeEntryUnreachable)
 		return

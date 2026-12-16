@@ -116,7 +116,11 @@ type opTemplate struct {
 	source       string
 }
 
-type opEvery struct{ Default, Min, Max int64 }
+type opEvery struct {
+	Default int64 `json:"default"`
+	Min     int64 `json:"min"`
+	Max     int64 `json:"max"`
+}
 
 // opResultSpec names the members of the vendor's answer an operation reads, as JSON pointers.
 type opResultSpec struct {

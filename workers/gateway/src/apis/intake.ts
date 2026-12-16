@@ -18,7 +18,7 @@ import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, state
 import type { LaneDeps } from "../lane/types.ts";
 import { mediaRouteOf, mediaSettings } from "../media.ts";
 import { pricedQuoteOf, unmeasuredPricedClip } from "../money.ts";
-import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableRoute, verifiableUpFront } from "../preference.ts";
+import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUpFront, trustedRoute } from "../preference.ts";
 import { listFilter, preferenceLevels, statedOf } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
 import { rankKeyOf, regionMatches, releaseOutdated, withinMaxPrice, comparedRates } from "../routes.ts";
@@ -290,13 +290,17 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   if (records.length === 0) return refuse(run, unrouted(snapshot, { ...contract(api.model, run.protocol), stream: api.stream }, run.protocol, now, false, undefined, run.preference, cfg.laneVideoV25Wire, { scope: key.models, feeBps: cfg.platformFeeBps }), "routes");
   run.routeClass = routeClassOfRoutes(records);
   // The customer's own filter, applied as the generation path applies it (`retain_admitted`): a reference
-  // naming nothing registered, or a filter that leaves no route, refuses the request (400). No lane relay serves a
-  // model API, so no verifiable route does: a `verifiable` request is told none serves it.
-  const admitted = retainAdmitted(run.preference, registeredOf(snapshot), records, refsOf, verifiableRoute, unverifiable(true, false));
+  // naming nothing registered, or a filter that leaves no route, refuses the request (400). A request kept to trusted
+  // hosts keeps the routes `trustedRoute` admits: no lane relay serves a model API, and an eligible AWS Bedrock route
+  // only where its endpoint maps one (the console maps Bedrock to Responses alone); with none, it is told none serves it.
+  const trusted = trustedRoute({ atLane: run.lane !== null, nowMs: now });
+  const admitted = retainAdmitted(run.preference, registeredOf(snapshot), records, refsOf, trusted, unverifiable(true, false));
   if (!admitted.ok) {
-    // The request's own lists left this model no route: its routing record says what they left out.
+    // The request's own lists left this model no route: its routing record says what they left out, of the routes the
+    // request could use (a trusted request's trusted routes alone, as serve-model.ts records them), never others.
     if (admitted.code === "routing_filter_excluded_all") {
-      const filtered = records.map((record) => ({ key: rankKeyOf(record, api.stream, run.rankRegion), record, by: listFilter(run.preference, ...refsOf(record)) }));
+      const listed = run.preference.verifiable ? records.filter(trusted) : records;
+      const filtered = listed.map((record) => ({ key: rankKeyOf(record, api.stream, run.rankRegion), record, by: listFilter(run.preference, ...refsOf(record)) }));
       run.routingFacts = preferenceRefusedFactsOf(run, snapshot, api.model, filtered);
     }
     return refuse(run, new ApiError(400, admitted.code), "routes");

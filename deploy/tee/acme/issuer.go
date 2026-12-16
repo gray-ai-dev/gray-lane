@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,11 +48,10 @@ const (
 
 // keptLines keeps lego's operational lines off the service log while a CA attempt runs: D45 wants the
 // account URI and the certificate SHA-256, not order URLs and challenge progress. lego logs through
-// log/slog (lego v5 log.SetDefault); slog's TextHandler writes each record to this writer as one line,
-// which goes to the attempt's details, and the log prints those only when that CA fails
-// (`ca=<host> detail:`). The handler keeps lego's default level (Info) and drops the time, which the
-// service log does not carry either. lego v5's log.Fatal (Error, then exit 1) is called only by the
-// lego command, none of the library packages linked here.
+// log/slog (lego v5 log.SetDefault); slog's JSONHandler writes each record to this writer as one JSON
+// line preserving UTC timestamps and lowercase levels, which goes to the attempt's details and is
+// emitted only when that CA fails (`acme_ca_detail`). lego v5's log.Fatal (Error, then exit 1) is
+// called only by the lego command, none of the library packages linked here.
 type keptLines struct{ details *attemptDetails }
 
 func (w keptLines) Write(p []byte) (int, error) {
@@ -60,12 +60,26 @@ func (w keptLines) Write(p []byte) (int, error) {
 }
 
 func keptLogger(details *attemptDetails) *slog.Logger {
-	return slog.New(slog.NewTextHandler(keptLines{details: details}, &slog.HandlerOptions{
+	return slog.New(slog.NewJSONHandler(keptLines{details: details}, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
 		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
-			if len(groups) == 0 && attr.Key == slog.TimeKey {
-				return slog.Attr{}
+			if len(groups) > 0 {
+				return attr
 			}
-			return attr
+			switch attr.Key {
+			case slog.TimeKey:
+				if t, ok := attr.Value.Any().(time.Time); ok {
+					return slog.String("ts", acmeLogTimestamp(t))
+				}
+				return slog.String("ts", acmeLogTimestamp(time.Now()))
+			case slog.LevelKey:
+				if lvl, ok := attr.Value.Any().(slog.Level); ok {
+					return slog.String("level", strings.ToLower(lvl.String()))
+				}
+				return slog.String("level", strings.ToLower(attr.Value.String()))
+			default:
+				return attr
+			}
 		},
 	}))
 }

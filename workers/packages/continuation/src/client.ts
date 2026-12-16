@@ -177,6 +177,7 @@ type Resolution =
       readonly stateExpiresAt?: number;
       readonly parentTokens?: number;
       readonly hasMedia?: boolean;
+      readonly contextFloor?: number;
     }
   | { readonly kind: "missing" }
   /** `unanswered`: the stores with no answer within the deadline. */
@@ -241,6 +242,7 @@ async function ask(
         ...(answer.sealed !== undefined && answer.stateExpiresAt !== undefined ? { stateExpiresAt: answer.stateExpiresAt } : {}),
         ...(answer.parentTokens === undefined ? {} : { parentTokens: answer.parentTokens }),
         ...(answer.hasMedia === undefined ? {} : { hasMedia: answer.hasMedia }),
+        ...(answer.contextFloor === undefined ? {} : { contextFloor: answer.contextFloor }),
       };
     } catch (error) {
       if (durableObjectOverloaded(error)) return { kind: "unavailable", unanswered: [address] };
@@ -333,6 +335,7 @@ function copyHere(o: PinOptions, here: ContinuationAddress, ref: Reference, foun
     ...(sealedFields ?? {}),
     ...(found.parentTokens === undefined ? {} : { parentTokens: found.parentTokens }),
     ...(found.hasMedia === undefined ? {} : { hasMedia: found.hasMedia }),
+    ...(found.contextFloor === undefined ? {} : { contextFloor: found.contextFloor }),
   };
   o.background(
     retryOnceIfRetryable(
@@ -407,6 +410,11 @@ export type PinResult =
       readonly parentModel?: string;
       readonly parentTokens?: number;
       readonly hasMedia?: boolean;
+      /**
+       * Lower bound (A-28) of the hidden context the `response` reference (`previous_response_id`) carries, as its
+       * binding stored it; omitted when that reference has none or the request continues no response.
+       */
+      readonly contextFloor?: number;
     }
   | { readonly ok: false; readonly error: ApiError; readonly unanswered: readonly ContinuationAddress[] };
 
@@ -508,6 +516,7 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
   let totalParentTokens = 0n;
   let anyMediaTrue = false;
   let allMediaFalse = true;
+  let contextFloor: number | undefined;
   for (let i = 0; i < answers.length; i++) {
     const entry = answers[i];
     if (entry === undefined || entry.kind === "skipped") {
@@ -533,6 +542,8 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
       totalParentTokens += BigInt(answer.parentTokens);
       if (totalParentTokens > BigInt(Number.MAX_SAFE_INTEGER)) allHaveParentTokens = false;
     }
+    // Only a response carries its whole context into the request; a conversation or one item does not by this bound.
+    if (ref.kind === "response" && answer.contextFloor !== undefined) contextFloor = answer.contextFloor;
     if (answer.hasMedia === true) {
       anyMediaTrue = true;
       allMediaFalse = false;
@@ -564,6 +575,7 @@ export async function pinReferences(o: PinOptions, refs: readonly Reference[]): 
     ...(parentModel === undefined ? {} : { parentModel }),
     ...(parentTokens === undefined ? {} : { parentTokens }),
     ...(hasMedia === undefined ? {} : { hasMedia }),
+    ...(contextFloor === undefined ? {} : { contextFloor }),
   };
 }
 
@@ -598,6 +610,8 @@ export interface BindOptions {
    * in this batch unless overridden per reference.
    */
   readonly hasMedia?: boolean;
+  /** Optional hidden-context lower bound (A-28) applied to `response` references in this batch unless overridden per reference. */
+  readonly contextFloor?: number;
 }
 
 /** One reference to bind, optionally carrying encrypted zero-retention continuation state or parent usage bounds. */
@@ -606,6 +620,7 @@ export interface BindReference extends Reference {
   readonly stateTtlMs?: number;
   readonly parentTokens?: number | null;
   readonly hasMedia?: boolean | null;
+  readonly contextFloor?: number | null;
 }
 
 /**
@@ -633,6 +648,7 @@ export async function bindReferences(o: BindOptions, refs: readonly BindReferenc
       const stateTtlMs = ref.stateTtlMs ?? o.stateTtlMs;
       const parentTokens = ref.parentTokens !== undefined ? ref.parentTokens : ref.kind === "response" ? o.parentTokens : undefined;
       const hasMedia = ref.hasMedia !== undefined ? ref.hasMedia : ref.kind === "response" ? o.hasMedia : undefined;
+      const contextFloor = ref.contextFloor !== undefined ? ref.contextFloor : ref.kind === "response" ? o.contextFloor : undefined;
       const payload: BindInput = {
         kind: ref.kind,
         reference: ref.reference,
@@ -642,6 +658,7 @@ export async function bindReferences(o: BindOptions, refs: readonly BindReferenc
         ...(stateTtlMs === undefined ? {} : { stateTtlMs }),
         ...(parentTokens === undefined || parentTokens === null ? {} : { parentTokens }),
         ...(hasMedia === undefined || hasMedia === null ? {} : { hasMedia }),
+        ...(contextFloor === undefined || contextFloor === null ? {} : { contextFloor }),
       };
       const address: ContinuationAddress = { workspace: o.workspace, region: o.region, bucket };
       const answer = await retryOnceIfRetryable(

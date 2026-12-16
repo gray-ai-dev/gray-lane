@@ -1,9 +1,9 @@
 package main
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
-	"io"
 	"net"
 	"net/url"
 	"strconv"
@@ -43,16 +43,48 @@ type egressSpec struct {
 	password *string
 }
 
-// wireSpec is the JSON shape used only to decode the header. Pointers tell an
-// absent member from an empty one; unknown members are rejected by the decoder
-// and an explicit null is rejected by checkSpecMembers before this decode (a
-// pointer alone cannot tell null from absent).
+// optString and optInt reject explicit JSON null in a single pass while telling an absent member from a present one
+// (D59: relay-connector's schema refuses explicit null, so the egress header refuses it too).
+type optString struct {
+	present bool
+	value   string
+}
+
+func (o *optString) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if dec.PeekKind() == 'n' {
+		return specErr("null member")
+	}
+	if err := jsonv2.UnmarshalDecode(dec, &o.value); err != nil {
+		return err
+	}
+	o.present = true
+	return nil
+}
+
+type optInt struct {
+	present bool
+	value   int
+}
+
+func (o *optInt) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if dec.PeekKind() == 'n' {
+		return specErr("null member")
+	}
+	if err := jsonv2.UnmarshalDecode(dec, &o.value); err != nil {
+		return err
+	}
+	o.present = true
+	return nil
+}
+
+// wireSpec is the JSON shape used only to decode the header in one strict json/v2 pass: exact case-sensitive member
+// names, no duplicate members, no unknown members, no explicit nulls, and no trailing tokens.
 type wireSpec struct {
-	Type     *string `json:"type"`
-	Host     *string `json:"host"`
-	Port     *int    `json:"port"`
-	Username *string `json:"username"`
-	Password *string `json:"password"`
+	Type     optString `json:"type"`
+	Host     optString `json:"host"`
+	Port     optInt    `json:"port"`
+	Username optString `json:"username"`
+	Password optString `json:"password"`
 }
 
 // parseEgressSpec turns the x-gray-egress header into a spec. Absent means
@@ -73,108 +105,54 @@ func parseEgressSpec(values []string) (*egressSpec, error) {
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return nil, specErr("not a JSON object")
 	}
-	if err := checkSpecMembers(trimmed); err != nil {
-		return nil, err
-	}
 
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.DisallowUnknownFields()
 	var wire wireSpec
-	if err := dec.Decode(&wire); err != nil {
+	if err := jsonv2.Unmarshal([]byte(trimmed), &wire, jsonv2.RejectUnknownMembers(true)); err != nil {
+		var se *specError
+		if errors.As(err, &se) {
+			return nil, se
+		}
 		return nil, specErr("not a JSON object")
 	}
-	var trailing json.RawMessage
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, specErr("trailing data")
-	}
 
-	if wire.Type == nil {
+	if !wire.Type.present {
 		return nil, specErr("type is missing")
 	}
-	switch *wire.Type {
+	switch wire.Type.value {
 	case "http", "https", "socks5", "socks5h":
 	default:
 		return nil, specErr("type")
 	}
-	if wire.Host == nil || *wire.Host == "" {
+	if !wire.Host.present || wire.Host.value == "" {
 		return nil, specErr("host is missing")
 	}
-	if err := checkEgressHost(*wire.Host); err != nil {
+	if err := checkEgressHost(wire.Host.value); err != nil {
 		return nil, err
 	}
-	if wire.Port == nil || *wire.Port < 1 || *wire.Port > 65535 {
+	if !wire.Port.present || wire.Port.value < 1 || wire.Port.value > 65535 {
 		return nil, specErr("port")
 	}
-	if (wire.Username == nil) != (wire.Password == nil) {
+	if wire.Username.present != wire.Password.present {
 		return nil, specErr("username and password must be both present or both absent")
 	}
-	if wire.Username != nil {
-		if !validCredential(*wire.Username) {
+	var username, password *string
+	if wire.Username.present {
+		if !validCredential(wire.Username.value) {
 			return nil, specErr("username")
 		}
-		if !validCredential(*wire.Password) {
+		if !validCredential(wire.Password.value) {
 			return nil, specErr("password")
 		}
+		u, p := wire.Username.value, wire.Password.value
+		username, password = &u, &p
 	}
 	return &egressSpec{
-		kind:     *wire.Type,
-		host:     *wire.Host,
-		port:     *wire.Port,
-		username: wire.Username,
-		password: wire.Password,
+		kind:     wire.Type.value,
+		host:     wire.Host.value,
+		port:     wire.Port.value,
+		username: username,
+		password: password,
 	}, nil
-}
-
-// checkSpecMembers performs the two checks a struct decoder alone does not do
-// exactly: it rejects duplicate members and members that differ from the
-// lower-case wire names only by case (encoding/json matches struct fields
-// case-insensitively). It uses the standard json.Decoder, not a tokenizer of
-// our own.
-func checkSpecMembers(raw string) error {
-	dec := json.NewDecoder(strings.NewReader(raw))
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
-		return specErr("not a JSON object")
-	}
-	seen := make(map[string]bool, 5)
-	for dec.More() {
-		keyToken, err := dec.Token()
-		if err != nil {
-			return specErr("not a JSON object")
-		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return specErr("not a JSON object")
-		}
-		switch key {
-		case "type", "host", "port", "username", "password":
-		default:
-			return specErr("unknown member")
-		}
-		if seen[key] {
-			return specErr("duplicate member")
-		}
-		seen[key] = true
-		var discard json.RawMessage
-		if err := dec.Decode(&discard); err != nil {
-			return specErr("not a JSON object")
-		}
-		// An explicit null is not an absent member (D59: relay-connector's schema refuses it,
-		// so the header must refuse it too). The check runs on every member; the fields that
-		// were already refused for other reasons keep their own value-free error.
-		if string(discard) == "null" {
-			return specErr("null member")
-		}
-	}
-	end, err := dec.Token()
-	if err != nil || end != json.Delim('}') {
-		return specErr("not a JSON object")
-	}
-	var extra json.RawMessage
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return specErr("trailing data")
-	}
-	return nil
 }
 
 // checkEgressHost applies the E2 host rules: printable ASCII, no userinfo, no

@@ -8,7 +8,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { continuationReferences, pinContinuation, restrictToPinned, storesContinuation } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
-import type { JsonObject } from "@gray/json";
+import { get, type Json, type JsonObject, isObject } from "@gray/json";
 import { type CanonicalRequest, NO_PRICING_FEATURES, type Protocol, type RequestedPricingFeatures, extractPricingFeatures, requestCompacts } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type RoutingPoolFallback, type RoutingPoolFallbackReason, type RoutingPoolRefusalReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
 import { POOL_FALLBACK_PRICE_CAP_BPS, type PrivatePoolFallbackRoutes, resolvePrivatePoolEntry } from "@gray/snapshot/rate-overlay";
@@ -19,7 +19,7 @@ import { viaEntryOf } from "../entry-forward.ts";
 import { continuesEarlierResponse, laneContinuationTranslated } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { type ParsedRequest, continuationBody } from "../parse.ts";
-import { refsOf, registeredOf, retainAdmitted, tierAdmitted, unadmitted, unverifiable, verifiableRoute } from "../preference.ts";
+import { refsOf, registeredOf, retainAdmitted, tierAdmitted, trustedRoute, unadmitted, unverifiable, verifiableRoute } from "../preference.ts";
 import { listFilter } from "../request-routing.ts";
 import { unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
@@ -50,6 +50,17 @@ export interface ServeModelRun extends AdmissionRun {}
  * attempts, its admission's first moment). While a later model may follow, a failure's record waits
  * (`record`), since the request goes on.
  */
+/**
+ * The hidden-context floor (A-28) a pinned Responses request is billed for on an early disconnect: the parent binding's
+ * `contextFloor`, or 0 when it stored none or the request sets `truncation: "auto"` (the provider may then drop
+ * earlier context, so no part of it is a floor).
+ */
+export function continuationFloorOf(contextFloor: number | undefined, body: Json): bigint {
+  if (contextFloor === undefined || !Number.isSafeInteger(contextFloor) || contextFloor <= 0) return 0n;
+  if (isObject(body) && body.truncation === "auto") return 0n;
+  return BigInt(contextFloor);
+}
+
 export function beginModel(run: ServeModelRun, index: number, model: string, last: boolean, again = false): void {
   run.admitting.modelIndex = index;
   run.facts.model = model;
@@ -58,6 +69,7 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   run.admitting.pinned = false;
   run.admitting.continuationInputHasMedia = true;
   run.admitting.continuationSizing = null;
+  run.admitting.continuationFloor = 0n;
   run.admitting.dispatchSkip = null;
   run.admitting.noAttemptRefusal = null;
   run.facts.privatePoolId = null;
@@ -143,7 +155,8 @@ function resolveTranslationTargets(
         r.model === canonical.model &&
         r.protocol === upstream &&
         tierAdmitted(run.routing.preference, r) &&
-        clientAdmitted(run.client.client, r.acceptedClients),
+        clientAdmitted(run.client.client, r.acceptedClients) &&
+        (!laneMode || !(upstream === "open_ai_chat" && r.chatCapField !== undefined)),
     );
   // A snapshot without the mapped pairs says it by its routes, as `unrouted` reads it.
   const responsesMapped =
@@ -334,7 +347,20 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       otherLiveRouteExcluded = true;
       return false;
     }
-    if (laneRoutes(run, r)) return true;
+    if (laneRoutes(run, r)) {
+      // Confidential-lane requests use declared ops (`gray-lane-rewrites-v1`) and cannot rename cap fields;
+      // keep a single-cap-field Chat route eligible there only when the body already uses that field without rename.
+      if (run.lane !== null && protocol === "open_ai_chat" && r.chatCapField !== undefined) {
+        const hasMt = get(parsed.value, "max_tokens") !== undefined;
+        const hasMct = get(parsed.value, "max_completion_tokens") !== undefined;
+        const compatible = r.chatCapField === "max_tokens" ? !hasMct : !hasMt && hasMct;
+        if (!compatible) {
+          otherLiveRouteExcluded = true;
+          return false;
+        }
+      }
+      return true;
+    }
     // An entry's stack route whose relay's VM has no usable peer now: left out, and the record names it.
     if (entryPeers(run) !== null && stackRoute(run, r)) {
       run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELAY_VM_UNAVAILABLE });
@@ -442,14 +468,18 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // a `verifiable` request this gateway leaves nothing is told where they are served when one serves a model it
   // lists on its API there (`laneServed`), but in lane mode.
   const registered = checkPool === null || run.caller.modelCheckPin === null ? registeredOf(snapshot) : new Set([...registeredOf(snapshot), run.caller.modelCheckPin]);
-  const admitted = retainAdmitted(run.routing.preference, registered, records, refsOf, verifiableRoute, unverifiable(run.lane !== null, run.admitting.laneServed));
+  // The routes a request kept to trusted hosts may use: a lane relay's, or an eligible AWS Bedrock route at the entry
+  // (`trustedRoute`, OD-208, 2026-12-16). A private pool's request keeps to lane relays alone (`verifiableRoute`): the
+  // ruling put Bedrock in the public trusted tier, and a pool's own delivery rules are its operator's, not changed here.
+  const trusted = isPrivatePool ? verifiableRoute : trustedRoute({ atLane: run.lane !== null, nowMs: now });
+  const admitted = retainAdmitted(run.routing.preference, registered, records, refsOf, trusted, unverifiable(run.lane !== null, run.admitting.laneServed));
   if (!admitted.ok) {
     if (isPrivatePool) {
       return refusedByPool("pool_request_excluded", "routes");
     }
     // The request's own lists left this model no route: its routing record says what they left out (a lane's
     // `verifiable` request none of whose routes is verifiable is refused by no list, `verifiable_routes_unavailable`).
-    const listed = run.routing.preference.verifiable ? records.filter(verifiableRoute) : records;
+    const listed = run.routing.preference.verifiable ? records.filter(trusted) : records;
     if (admitted.code === "routing_filter_excluded_all" && listed.length > 0) {
       const filtered = listed.map((record) => ({ key: rankKeyOf(record, canonical.stream === true, rankRegion(run, record)), record, by: listFilter(run.routing.preference, ...refsOf(record)) }));
       run.routing.routingFacts = preferenceRefusedFactsOf(run, snapshot, canonical.model, filtered);
@@ -622,7 +652,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
             r.protocol === upstream &&
             tierAdmitted(run.routing.preference, r) &&
             clientAdmitted(run.client.client, r.acceptedClients) &&
-            (!laneMode || (r.auth !== "lane_relay" && laneRoutes(run, r))),
+            (!laneMode || (r.auth !== "lane_relay" && laneRoutes(run, r) && !(upstream === "open_ai_chat" && r.chatCapField !== undefined))),
         ),
       judge: async (t, candidates) => {
         const able = candidates.filter((r) => capable(r, t.contract, false));
@@ -633,7 +663,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         const preference = run.routing.preference;
         // Verifiable routes are the lane's, which never translates: a `verifiable` request they leave nothing is told
         // where they are served when one serves a model it lists on the API the client sent it to (`retainAdmitted`).
-        const verifiable = preference.verifiable ? able.filter(verifiableRoute) : able;
+        const verifiable = preference.verifiable ? able.filter(trustedRoute({ atLane: run.lane !== null, nowMs: now })) : able;
         if (verifiable.length === 0) {
           const code = unverifiable(run.lane !== null, run.admitting.laneServed);
           if (unadmitted(code, run.lane !== null).next) return { kind: "excluded" };
@@ -719,6 +749,8 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   //     (including an older bridge omitting `parentModel`) falls back to the full window bound.
   if (protocol === "open_ai_responses" && parsed.whole && pin.pinned !== null) {
     const zdrSizing = laneMode ? laneZdrSizingFor(run, parsed, canonical, records) : null;
+    // A-28: the hidden context's floor, for an early disconnect's input; an expanded zero-retention body sends it.
+    if (zdrSizing === null) run.admitting.continuationFloor = continuationFloorOf(pin.contextFloor, parsed.value);
     if (zdrSizing !== null) {
       run.admitting.continuationSizing = { kind: "zdr_expanded", ...zdrSizing };
       run.admitting.continuationInputHasMedia = zdrSizing.billed.media || pin.hasMedia === true;

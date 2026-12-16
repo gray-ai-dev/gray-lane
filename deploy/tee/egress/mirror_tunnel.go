@@ -324,7 +324,7 @@ func (s *server) serveVendorTunnel(conn net.Conn, rt route, leaf *tls.Certificat
 				s.vendorTunnelCall(rec, r, entry, rt, hello, reason)
 			})
 		})
-	}))
+	}), s.serverErrorLog())
 	inner.MaxHeaderBytes = relayMaxHeaderBytes
 	inner.IdleTimeout = vendorTunnelIdle
 	// HTTP/2 when the handshake chose it (net/http serves it on a connection whose TLS state negotiated h2), within

@@ -2,7 +2,7 @@ import { RPM_WINDOW_MS, rpmWindowStart } from "./rpm-window.ts";
 import { InvalidInput, isId, object, uint } from "./validate.ts";
 
 /**
- * Pure, bounded, per-key ratio-based guard against abuse of disconnects that still end free ($0 release
+ * Pure, bounded, ratio-based guard against abuse of disconnects that still end free ($0 release
  * with delivered bytes above a floor) when Gray could not bill (`FREE_DISCONNECT_CLASSES`: `stack_peer`,
  * `model_api_stream`, `buffered_delivering`). Under Z26, active stack-peer disconnects settle produced
  * output (`client_left_partial`), while any stack-peer `$0` release after content (including pre-leave
@@ -14,13 +14,20 @@ import { InvalidInput, isId, object, uint } from "./validate.ts";
  * failures (`usage_evidence_invalid`, shard refusal, clamp failure) carry no `free_disconnect_class`
  * and are NEVER counted against the customer's key.
  *
- * Scoped strictly per API key (`keyId`) — never workspace-wide — and triggered only when ALL three
- * thresholds hold in the rolling window (`windowMs`):
- *   1. `admitted >= minVolume` (total admitted requests for this key),
+ * Two scopes, one rule. A key is throttled when the same three thresholds hold in the rolling window
+ * (`windowMs`) either for the key alone or for its whole workspace (A-28):
+ *   1. `admitted >= minVolume` (admitted keyed requests),
  *   2. `freeDisconnects >= minCount` (qualifying `$0` `client_left_unread` releases carrying a valid
  *      `free_disconnect_class` and `bytes_delivered >= minBytes`; billed `client_left_partial` and
  *      `client_left_complete` requests call `settle`, never `release`, so they never count), AND
  *   3. `freeDisconnects / admitted >= ratioBps / 10_000`.
+ *
+ * The workspace scope closes key rotation: with the key scope alone, a workspace that spreads its
+ * free disconnects over many keys keeps each key under `minCount` and is never throttled. When the
+ * workspace totals trip, only the keys with at least one qualifying free disconnect in the window
+ * are throttled; a sibling key with none keeps working (the reason the workspace-wide GW-18 throttle
+ * was removed in #1680). Workspace admitted volume counts every keyed request on the shard, so honest
+ * traffic on other keys dilutes the workspace ratio exactly as it would if it ran on one key.
  *
  * Rolling 1-minute window counts live in `AccountShard` / `AccountRoot` DO memory (resetting on DO
  * eviction/restart). Durable storage (`RootMeta.keyDisconnectThrottled`) persists only active
@@ -117,6 +124,30 @@ export function parseKeyDisconnectThrottled(v: unknown, field: string): Readonly
   return out;
 }
 
+/** Validates one list of minute buckets at `field`, dropping empty buckets. */
+function parseBuckets(rawList: unknown, field: string): KeyDisconnectBucket[] {
+  if (!Array.isArray(rawList) || rawList.length > MAX_BUCKETS_PER_KEY) {
+    throw new InvalidInput(field, `must be a list of at most ${MAX_BUCKETS_PER_KEY} buckets`);
+  }
+  const buckets: KeyDisconnectBucket[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const b = object(rawList[i], `${field}[${i}]`);
+    const minute = uint(b.minute, `${field}[${i}].minute`);
+    const admitted = uint(b.admitted, `${field}[${i}].admitted`, MAX_BUCKET_COUNT);
+    const freeDisconnects = uint(b.freeDisconnects, `${field}[${i}].freeDisconnects`, MAX_BUCKET_COUNT);
+    if (admitted === 0 && freeDisconnects === 0) continue;
+    buckets.push({ minute, admitted, freeDisconnects });
+  }
+  return buckets;
+}
+
+/** Validates `ExchangeRequest.workspaceDisconnects` (A-28); returns `undefined` when absent or empty. */
+export function parseWorkspaceDisconnects(v: unknown, field: string): KeyDisconnectBucket[] | undefined {
+  if (v === undefined || v === null) return undefined;
+  const buckets = parseBuckets(v, field);
+  return buckets.length > 0 ? buckets : undefined;
+}
+
 /** Validates `ExchangeRequest.keyDisconnects`; returns `undefined` when absent or empty. */
 export function parseKeyDisconnects(v: unknown, field: string): KeyDisconnectReport | undefined {
   if (v === undefined || v === null) return undefined;
@@ -127,19 +158,7 @@ export function parseKeyDisconnects(v: unknown, field: string): KeyDisconnectRep
   const out: Record<string, KeyDisconnectBucket[]> = {};
   for (const keyId of keys) {
     if (!isId(keyId)) throw new InvalidInput(`${field}.${keyId}`, "is not a key id");
-    const rawList = o[keyId];
-    if (!Array.isArray(rawList) || rawList.length > MAX_BUCKETS_PER_KEY) {
-      throw new InvalidInput(`${field}.${keyId}`, `must be a list of at most ${MAX_BUCKETS_PER_KEY} buckets`);
-    }
-    const buckets: KeyDisconnectBucket[] = [];
-    for (let i = 0; i < rawList.length; i++) {
-      const b = object(rawList[i], `${field}.${keyId}[${i}]`);
-      const minute = uint(b.minute, `${field}.${keyId}[${i}].minute`);
-      const admitted = uint(b.admitted, `${field}.${keyId}[${i}].admitted`, MAX_BUCKET_COUNT);
-      const freeDisconnects = uint(b.freeDisconnects, `${field}.${keyId}[${i}].freeDisconnects`, MAX_BUCKET_COUNT);
-      if (admitted === 0 && freeDisconnects === 0) continue;
-      buckets.push({ minute, admitted, freeDisconnects });
-    }
+    const buckets = parseBuckets(o[keyId], `${field}.${keyId}`);
     if (buckets.length > 0) out[keyId] = buckets;
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -187,6 +206,8 @@ function sumBuckets(buckets: readonly { readonly minute: number; readonly admitt
 export class ShardDisconnectTracker {
   private readonly windows = new Map<string, KeyWindow>();
   private readonly localThrottled = new Map<string, number>();
+  /** Every keyed request on this shard (all keys of its workspace): never evicted, so its admitted volume is complete. */
+  private readonly workspace: KeyWindow = { buckets: [], lastSeenAt: 0 };
 
   private getOrCreate(keyId: string, now: number, windowMs: number): KeyWindow {
     let w = this.windows.get(keyId);
@@ -241,11 +262,12 @@ export class ShardDisconnectTracker {
     return created;
   }
 
-  /** Records one admitted keyed request on this shard. */
+  /** Records one admitted keyed request on this shard, for its key and for the workspace. */
   recordAdmit(keyId: string, now: number, windowMs: number): void {
-    const w = this.getOrCreate(keyId, now, windowMs);
-    const b = this.bucketFor(w, now, windowMs);
-    if (b.admitted < MAX_BUCKET_COUNT) b.admitted += 1;
+    for (const w of [this.getOrCreate(keyId, now, windowMs), this.workspace]) {
+      const b = this.bucketFor(w, now, windowMs);
+      if (b.admitted < MAX_BUCKET_COUNT) b.admitted += 1;
+    }
   }
 
   /**
@@ -254,16 +276,10 @@ export class ShardDisconnectTracker {
    */
   unrecordAdmit(keyId: string, admittedAt: number, now: number, windowMs: number): void {
     if (!Number.isFinite(admittedAt) || admittedAt < 0) return;
+    uncount(this.workspace, admittedAt, now, windowMs);
     const w = this.windows.get(keyId);
     if (!w) return;
-    const minMinute = cutoffMinute(now, windowMs);
-    pruneBuckets(w.buckets, minMinute);
-    const minute = rpmWindowStart(admittedAt);
-    const b = w.buckets.find((entry) => entry.minute === minute);
-    if (b && b.admitted > b.freeDisconnects) {
-      b.admitted -= 1;
-      if (b.admitted === 0 && b.freeDisconnects === 0) pruneBuckets(w.buckets, minMinute);
-    }
+    uncount(w, admittedAt, now, windowMs);
     if (w.buckets.length === 0) this.windows.delete(keyId);
   }
 
@@ -300,27 +316,38 @@ export class ShardDisconnectTracker {
     const admitMinute = admittedAt !== null && Number.isFinite(admittedAt) && admittedAt >= 0 ? rpmWindowStart(admittedAt) : null;
     const sameEpochInWindow = admitMinute !== null && admitMinute >= minMinute;
     const targetMinute = sameEpochInWindow ? admitMinute : nowMinute;
-    const b = this.bucketFor(w, now, cfg.windowMs, targetMinute);
-    if (b.freeDisconnects < MAX_BUCKET_COUNT) b.freeDisconnects += 1;
-    if (sameEpochInWindow) {
-      // `recordAdmit` already counted this hold in `admitMinute`; guard only if `w` was evicted under MAX_TRACKED_KEYS.
-      if (b.admitted < b.freeDisconnects) b.admitted = b.freeDisconnects;
-    } else if (b.admitted < MAX_BUCKET_COUNT) {
-      // Prior-epoch (`inDoubt`) release or stream admitted before `minMinute`: original admit is absent from `w.buckets`.
-      b.admitted += 1;
+    for (const scope of [w, this.workspace]) {
+      const b = this.bucketFor(scope, now, cfg.windowMs, targetMinute);
+      if (b.freeDisconnects < MAX_BUCKET_COUNT) b.freeDisconnects += 1;
+      if (sameEpochInWindow) {
+        // `recordAdmit` already counted this hold in `admitMinute`; guard only if `w` was evicted under MAX_TRACKED_KEYS.
+        if (b.admitted < b.freeDisconnects) b.admitted = b.freeDisconnects;
+      } else if (b.admitted < MAX_BUCKET_COUNT) {
+        // Prior-epoch (`inDoubt`) release or stream admitted before `minMinute`: original admit is absent from the buckets.
+        b.admitted += 1;
+      }
     }
     let tripped = false;
     if (singleShard) {
-      const { admitted, freeDisconnects } = sumBuckets(w.buckets, minMinute);
-      if (shouldThrottleFreeDisconnects(admitted, freeDisconnects, cfg)) {
-        const until = now + cfg.cooldownMs;
-        if ((this.localThrottled.get(keyId) ?? 0) < until) {
-          this.localThrottled.set(keyId, until);
-          tripped = true;
+      const until = now + cfg.cooldownMs;
+      const own = sumBuckets(w.buckets, minMinute);
+      if (shouldThrottleFreeDisconnects(own.admitted, own.freeDisconnects, cfg) && this.throttleLocally(keyId, until)) tripped = true;
+      const all = sumBuckets(this.workspace.buckets, minMinute);
+      if (shouldThrottleFreeDisconnects(all.admitted, all.freeDisconnects, cfg)) {
+        // A-28: the workspace tripped; every key with a free disconnect in the window is throttled, siblings without one are not.
+        for (const [k, kw] of this.windows) {
+          if (sumBuckets(kw.buckets, minMinute).freeDisconnects > 0 && this.throttleLocally(k, until)) tripped = true;
         }
       }
     }
     return { counted: true, tripped };
+  }
+
+  /** Sets or extends `keyId`'s local cooldown to `until`; true when it changed. */
+  private throttleLocally(keyId: string, until: number): boolean {
+    if ((this.localThrottled.get(keyId) ?? 0) >= until) return false;
+    this.localThrottled.set(keyId, until);
+    return true;
   }
 
   /** Active local cooldown expiry (epoch ms) for `keyId`, or null when not throttled locally. */
@@ -364,6 +391,31 @@ export class ShardDisconnectTracker {
     for (const [keyId, buckets] of entries.slice(0, MAX_REPORT_KEYS)) out[keyId] = buckets;
     return out;
   }
+
+  /**
+   * The workspace's rolling buckets on this shard for `ExchangeRequest.workspaceDisconnects`, sent whenever the
+   * per-key report would be (`includeAllAdmitted`, or a qualifying free disconnect in the window); else `undefined`.
+   * Complete where the per-key report is not: it is never evicted or cut at MAX_REPORT_KEYS.
+   */
+  exportWorkspace(now: number, windowMs: number, includeAllAdmitted: boolean): KeyDisconnectBucket[] | undefined {
+    pruneBuckets(this.workspace.buckets, cutoffMinute(now, windowMs));
+    const buckets = this.workspace.buckets;
+    if (buckets.length === 0) return undefined;
+    if (!includeAllAdmitted && !buckets.some((b) => b.freeDisconnects > 0)) return undefined;
+    return buckets.map((b) => ({ minute: b.minute, admitted: b.admitted, freeDisconnects: b.freeDisconnects }));
+  }
+}
+
+/** Undoes one admit count in `w`'s bucket of `admittedAt`'s minute, never below its free disconnects. */
+function uncount(w: KeyWindow, admittedAt: number, now: number, windowMs: number): void {
+  const minMinute = cutoffMinute(now, windowMs);
+  pruneBuckets(w.buckets, minMinute);
+  const minute = rpmWindowStart(admittedAt);
+  const b = w.buckets.find((entry) => entry.minute === minute);
+  if (b && b.admitted > b.freeDisconnects) {
+    b.admitted -= 1;
+    if (b.admitted === 0 && b.freeDisconnects === 0) pruneBuckets(w.buckets, minMinute);
+  }
 }
 
 /**
@@ -373,11 +425,18 @@ export class ShardDisconnectTracker {
  */
 export class RootDisconnectAggregator {
   private readonly byShard = new Map<string, KeyDisconnectReport>();
+  /** Each shard's workspace buckets (`ExchangeRequest.workspaceDisconnects`); a shard of older code sends none. */
+  private readonly workspaceByShard = new Map<string, readonly KeyDisconnectBucket[]>();
 
   /**
-   * Replaces `shardName`'s reported window buckets and evaluates every reported key across all shards.
-   * Mutates `throttled` (persisted map of `keyId -> untilMs`) with any newly triggered or extended cooldown,
-   * pruning expired entries. Returns true iff `throttled` changed (version bump + broadcast needed).
+   * Replaces `shardName`'s reported window buckets and evaluates every reported key across all shards, then the
+   * workspace across all shards (A-28). Mutates `throttled` (persisted map of `keyId -> untilMs`) with any newly
+   * triggered or extended cooldown, pruning expired entries. Returns true iff `throttled` changed (version bump +
+   * broadcast needed).
+   *
+   * The workspace rule runs only when every shard with a per-key report also sent its workspace buckets: during a
+   * rolling deploy a shard of older code sends none, its admitted volume would be missing from the sum, and the
+   * ratio would read high. Skipping it then throttles less, never more.
    */
   merge(
     shardName: string,
@@ -385,6 +444,7 @@ export class RootDisconnectAggregator {
     throttled: Record<string, number>,
     now: number,
     cfg: FreeDisconnectConfig,
+    workspace?: readonly KeyDisconnectBucket[],
   ): boolean {
     const minMinute = cutoffMinute(now, cfg.windowMs);
     let changed = false;
@@ -395,6 +455,10 @@ export class RootDisconnectAggregator {
         changed = true;
       }
     }
+
+    const activeWorkspace = workspace?.filter((b) => b.minute >= minMinute && (b.admitted > 0 || b.freeDisconnects > 0)) ?? [];
+    if (activeWorkspace.length > 0) this.workspaceByShard.set(shardName, activeWorkspace);
+    else this.workspaceByShard.delete(shardName);
 
     if (report === undefined) {
       this.byShard.delete(shardName);
@@ -431,7 +495,36 @@ export class RootDisconnectAggregator {
         }
       }
     }
+    if (touchedKeys.length > 0 && this.workspaceTripped(minMinute, cfg)) {
+      // A-28: throttle every key with a free disconnect in the window on any shard; siblings without one keep working.
+      const nextUntil = now + cfg.cooldownMs;
+      for (const shardReport of this.byShard.values()) {
+        for (const [keyId, buckets] of Object.entries(shardReport)) {
+          if (sumBuckets(buckets, minMinute).freeDisconnects === 0) continue;
+          if ((throttled[keyId] ?? 0) >= nextUntil) continue;
+          // `Snapshot.keyDisconnectThrottled` holds at most MAX_THROTTLED_SNAPSHOT_KEYS keys (`parseKeyDisconnectThrottled`).
+          if (throttled[keyId] === undefined && Object.keys(throttled).length >= MAX_THROTTLED_SNAPSHOT_KEYS) continue;
+          throttled[keyId] = nextUntil;
+          changed = true;
+        }
+      }
+    }
     return changed;
+  }
+
+  /** Whether the workspace's totals across all shards meet the thresholds; false when any reporting shard sent no workspace buckets. */
+  private workspaceTripped(minMinute: number, cfg: FreeDisconnectConfig): boolean {
+    for (const shard of this.byShard.keys()) {
+      if (!this.workspaceByShard.has(shard)) return false;
+    }
+    let admitted = 0;
+    let freeDisconnects = 0;
+    for (const buckets of this.workspaceByShard.values()) {
+      const s = sumBuckets(buckets, minMinute);
+      admitted += s.admitted;
+      freeDisconnects += s.freeDisconnects;
+    }
+    return shouldThrottleFreeDisconnects(admitted, freeDisconnects, cfg);
   }
 
   /** Returns active cooldowns (`until > now`) for `Snapshot.keyDisconnectThrottled`, or `undefined` if empty. */
