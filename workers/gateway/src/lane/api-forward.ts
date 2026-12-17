@@ -192,7 +192,7 @@ export async function forwardToApi(request: Request, url: URL, forward: ApiForwa
 /** The 502 a forward that got no answer is told, in the path's error shape. */
 function unreachable(context: ForwardContext): Response {
   const rendered = new ApiError(502, "api_unreachable")
-    .withMessage("Gray's confidential VM could not reach Gray's API, which serves this path. Retry in a moment.")
+    .withMessage("Gray could not reach Gray's API for this path right now. Retry in a moment.")
     .withHelp(null)
     .render({ shape: shapeOf(context.path), origins: originsOf(context.cfg, context.url), requestId: newRequestId(Date.now()) });
   return new Response(rendered.body, { status: rendered.status, headers: rendered.headers });

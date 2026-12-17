@@ -140,8 +140,27 @@ export function patternRefs(tags: Tags, pattern: string): readonly string[] {
   return typeof level === "string" ? [] : level.resolved(null, tags).only;
 }
 
+/** Which preference level(s) set each customer-facing restriction (`layeredOver`). */
+export interface PreferenceSettingSources {
+  readonly trustedHosts: readonly PreferenceSource[];
+  readonly maxPrice: readonly PreferenceSource[];
+  readonly filters: readonly PreferenceSource[];
+}
+
+export const EMPTY_PREFERENCE_SETTING_SOURCES: PreferenceSettingSources = Object.freeze({
+  trustedHosts: Object.freeze([]),
+  maxPrice: Object.freeze([]),
+  filters: Object.freeze([]),
+});
+
 /** A request's layered preference and the levels that stated one, or the refusal of a default it cannot read. */
-export type Layered = { readonly ok: true; readonly preference: Preference; readonly sources: readonly PreferenceSource[] } | { readonly ok: false; readonly code: "routing_default_invalid" };
+export type Layered =
+  | { readonly ok: true; readonly preference: Preference; readonly sources: readonly PreferenceSource[]; readonly settingSources: PreferenceSettingSources }
+  | { readonly ok: false; readonly code: "routing_default_invalid" };
+
+function hasProviderFilter(level: Preference): boolean {
+  return level.only.length > 0 || level.ignore.length > 0 || (!level.allowFallbacks && level.order.length > 0);
+}
 
 /**
  * Layers a request's routing preference over the defaults its API key and its workspace set
@@ -172,16 +191,18 @@ export function layeredOver(snapshot: PreferenceSnapshot, keyDefault: string | n
   // to order; most requests state none.
   const statesOrder = [preference, key, workspace].some((level) => level !== null && level.order.length > 0);
   const published = statesOrder ? publishedOf(snapshot) : [];
-  const sources = (
-    [
-      ["request", preference],
-      ["key", key],
-      ["workspace", workspace],
-    ] as const
-  )
-    .filter(([, level]) => level !== null && !level.isDefault())
-    .map(([source]) => source);
-  return { ok: true, preference: preference.layered(key, workspace, published, registeredOf(snapshot)), sources };
+  const levels = [
+    ["request", preference],
+    ["key", key],
+    ["workspace", workspace],
+  ] as const;
+  const sources = levels.filter(([, level]) => level !== null && !level.isDefault()).map(([source]) => source);
+  const settingSources: PreferenceSettingSources = {
+    trustedHosts: levels.filter(([, level]) => level !== null && level.verifiable).map(([source]) => source),
+    maxPrice: levels.filter(([, level]) => level !== null && level.maxPrice !== null).map(([source]) => source),
+    filters: levels.filter(([source, level]) => level !== null && (hasProviderFilter(level) || (source === "request" && tag !== null))).map(([source]) => source),
+  };
+  return { ok: true, preference: preference.layered(key, workspace, published, registeredOf(snapshot)), sources, settingSources };
 }
 
 /** How a request a `verifiable` preference leaves no route is refused (`unverifiable`). */
@@ -424,11 +445,13 @@ export function constraintsExcludedAll(constraint: Constraint, best: number | nu
   const value = (places: 0 | 1 | 4, up: boolean) => (best === null ? null : shown(best, places, up));
   if (constraint === "max_price_multiple") {
     const multiple = value(4, true);
-    return new ApiError(400, "routing_max_price_excluded_all").withMessage(
-      multiple === null
-        ? "No provider of this model is priced within `max_price_multiple` of the model's reference price."
-        : `No provider of this model is priced within \`max_price_multiple\` of the model's reference price: the lowest multiple among them is ${multiple}.`,
-    );
+    return new ApiError(400, "routing_max_price_excluded_all")
+      .withMessage(
+        multiple === null
+          ? "No provider of this model is priced within `max_price_multiple` of the model's reference price. Raise or remove `max_price_multiple` in your routing parameters, or choose another model."
+          : `No provider of this model is priced within \`max_price_multiple\` of the model's reference price: the lowest multiple among them is ${multiple}. Raise or remove \`max_price_multiple\` in your routing parameters, or choose another model.`,
+      )
+      .withHelp("models");
   }
   let said: string | null = null;
   let name: string = constraint;
@@ -455,9 +478,13 @@ export function constraintsExcludedAll(constraint: Constraint, best: number | nu
       break;
     }
   }
-  return new ApiError(400, "routing_filter_excluded_all").withMessage(
-    said === null ? `No provider of this model meets the routing constraint \`${name}\`.` : `No provider of this model meets the routing constraint \`${name}\`: ${said}.`,
-  );
+  return new ApiError(400, "routing_filter_excluded_all")
+    .withMessage(
+      said === null
+        ? `No provider of this model meets your routing constraint \`${name}\`. Relax \`${name}\` in your routing parameters, or choose another model.`
+        : `No provider of this model meets your routing constraint \`${name}\`: ${said}. Relax \`${name}\` in your routing parameters, or choose another model.`,
+    )
+    .withHelp("models");
 }
 
 /**
@@ -499,6 +526,219 @@ export function unreadableDefault(code: "routing_default_invalid"): ApiError {
 export function unadmitted(code: Unadmitted, atLane = false): { readonly next: boolean; readonly error: ApiError } {
   const next = code === "routing_filter_excluded_all" || (atLane && code === "verifiable_routes_unavailable");
   return { next, error: new ApiError(400, code) };
+}
+
+function sourceKeyOf(sources: readonly PreferenceSource[] | undefined): string {
+  if (sources === undefined || sources.length === 0) return "";
+  const seen = new Set(sources);
+  return (["request", "key", "workspace"] as const).filter((s) => seen.has(s)).join("+");
+}
+
+function trustedHostsSubject(key: string): string {
+  switch (key) {
+    case "key":
+      return 'Your API key is set to "Trusted hosts only"';
+    case "request":
+      return 'This request sets `trusted_hosts: true` ("Trusted hosts only")';
+    case "workspace":
+      return 'Your workspace routing default is set to "Trusted hosts only"';
+    case "request+key":
+      return 'Both this request and your API key require "Trusted hosts only"';
+    case "key+workspace":
+      return 'Both your API key and workspace routing default require "Trusted hosts only"';
+    case "request+workspace":
+      return 'Both this request and your workspace routing default require "Trusted hosts only"';
+    case "request+key+workspace":
+      return 'Your request, API key, and workspace routing default require "Trusted hosts only"';
+    default:
+      return 'Your request, API key, or workspace routing setting requires "Trusted hosts only"';
+  }
+}
+
+/**
+ * Actionable 400 `verifiable_routes_unavailable`: tells the caller which setting (`request`, `key`, `workspace`)
+ * required "Trusted hosts only", whether standard routes serve the model on this API, and the direct Console URLs.
+ */
+export function verifiableUnavailableError(options: {
+  readonly model?: string | null;
+  readonly sources?: readonly PreferenceSource[];
+  readonly standardAvailable?: boolean;
+}): ApiError {
+  const key = sourceKeyOf(options.sources);
+  const subject = trustedHostsSubject(key);
+  const model = options.model ?? null;
+  const availability =
+    options.standardAvailable === true && model !== null
+      ? `\`${model}\` currently has no trusted-host route on this API (standard routes are available)`
+      : model !== null
+        ? `no trusted host serves \`${model}\` on this API (trusted hosts serve the Messages, Chat Completions, and Responses APIs)`
+        : "no trusted host serves this model on this API (trusted hosts serve the Messages, Chat Completions, and Responses APIs)";
+  let action: string;
+  switch (key) {
+    case "key":
+      action = 'Turn off "Trusted hosts only" on this API key (under Edit > More options) to allow standard routes, or choose a model served by trusted hosts.';
+      break;
+    case "request":
+      action = "Remove `trusted_hosts: true` from your request to allow standard routes, or choose a model served by trusted hosts.";
+      break;
+    case "workspace":
+      action = "Update your workspace routing default to allow standard routes, or choose a model served by trusted hosts.";
+      break;
+    case "request+key":
+      action = 'Remove `trusted_hosts: true` from your request and turn off "Trusted hosts only" on this API key (under Edit > More options) to allow standard routes, or choose a model served by trusted hosts.';
+      break;
+    case "key+workspace":
+      action = 'Turn off "Trusted hosts only" on this API key (under Edit > More options) and update your workspace routing default to allow standard routes, or choose a model served by trusted hosts.';
+      break;
+    case "request+workspace":
+      action = "Remove `trusted_hosts: true` from your request and update your workspace routing default to allow standard routes, or choose a model served by trusted hosts.";
+      break;
+    case "request+key+workspace":
+      action = 'Remove `trusted_hosts: true` from your request, turn off "Trusted hosts only" on this API key (under Edit > More options), and update your workspace routing default to allow standard routes, or choose a model served by trusted hosts.';
+      break;
+    default:
+      action = 'Turn off "Trusted hosts only" on your API key (or remove `trusted_hosts: true` from your request or workspace routing default) to use standard routes, or choose a model served by trusted hosts.';
+      break;
+  }
+  return new ApiError(400, "verifiable_routes_unavailable")
+    .withMessage(`${subject}, and ${availability}. ${action}`)
+    .withHelp(key === "request" ? "models" : "keys_and_models");
+}
+
+/**
+ * Actionable 400 `verifiable_routes_at_lane`: tells the caller which setting required "Trusted hosts only" and names
+ * the direct API address (`entryOrigin`) to call instead.
+ */
+export function verifiableAtLaneError(entryOrigin: string, sources?: readonly PreferenceSource[], viaLegacyApi = false): ApiError {
+  const key = sourceKeyOf(sources);
+  const subject = trustedHostsSubject(key);
+  let turnOff: string;
+  switch (key) {
+    case "request":
+      turnOff = "remove `trusted_hosts: true` from your request";
+      break;
+    case "key":
+      turnOff = 'turn off "Trusted hosts only" on your API key (under Edit > More options)';
+      break;
+    case "workspace":
+      turnOff = "update your workspace routing default";
+      break;
+    case "request+key":
+      turnOff = 'remove `trusted_hosts: true` from your request and turn off "Trusted hosts only" on your API key (under Edit > More options)';
+      break;
+    case "key+workspace":
+      turnOff = 'turn off "Trusted hosts only" on your API key (under Edit > More options) and update your workspace routing default';
+      break;
+    case "request+workspace":
+      turnOff = "remove `trusted_hosts: true` from your request and update your workspace routing default";
+      break;
+    case "request+key+workspace":
+      turnOff = 'remove `trusted_hosts: true` from your request, turn off "Trusted hosts only" on your API key (under Edit > More options), and update your workspace routing default';
+      break;
+    default:
+      turnOff = 'turn off "Trusted hosts only" on your API key (or remove `trusted_hosts: true` from your request or workspace routing default)';
+      break;
+  }
+  const where = viaLegacyApi
+    ? `which requires calling ${entryOrigin} directly instead of routing through an older API address. Update your base URL to ${entryOrigin}, or ${turnOff}.`
+    : `which is only available when calling ${entryOrigin} directly, not this address. Send this request to ${entryOrigin}, or ${turnOff}.`;
+  return new ApiError(400, "verifiable_routes_at_lane")
+    .withMessage(`${subject}, ${where}`)
+    .withHelp("keys");
+}
+
+/**
+ * Actionable 400 `routing_filter_excluded_all`: names which setting level(s) (`request`, `key`, `workspace`) hold the
+ * provider filter (`only`, `ignore`, or `allow_fallbacks: false`) that excluded every route of `model`.
+ */
+export function routingFilterExcludedError(model: string, sources?: readonly PreferenceSource[]): ApiError {
+  const key = sourceKeyOf(sources);
+  let where: string;
+  let action: string;
+  switch (key) {
+    case "request":
+      where = "This request's provider filter (`only`, `ignore`, or `allow_fallbacks: false`)";
+      action = "Relax the provider filter in your request, or choose another model.";
+      break;
+    case "key":
+      where = "Your API key's routing filter (`only`, `ignore`, or `allow_fallbacks: false`)";
+      action = "Update this API key's routing settings, or choose another model.";
+      break;
+    case "workspace":
+      where = "Your workspace's routing filter (`only`, `ignore`, or `allow_fallbacks: false`)";
+      action = "Update your workspace routing default, or choose another model.";
+      break;
+    case "request+key":
+      where = "The provider filter on this request and your API key (`only`, `ignore`, or `allow_fallbacks: false`)";
+      action = "Relax the filter in your request and API key settings, or choose another model.";
+      break;
+    case "key+workspace":
+      where = "The provider filter on your API key and workspace routing default (`only`, `ignore`, or `allow_fallbacks: false`)";
+      action = "Update your API key and workspace routing settings, or choose another model.";
+      break;
+    case "request+workspace":
+      where = "The provider filter on this request and your workspace routing default (`only`, `ignore`, or `allow_fallbacks: false`)";
+      action = "Relax the filter in your request and workspace routing default, or choose another model.";
+      break;
+    case "request+key+workspace":
+      where = "The provider filter on your request, API key, and workspace routing default (`only`, `ignore`, or `allow_fallbacks: false`)";
+      action = "Relax your provider filter settings, or choose another model.";
+      break;
+    default:
+      where = "Your routing provider filter (`only`, `ignore`, or `allow_fallbacks: false` in your request, API key, or workspace settings)";
+      action = "Relax the provider filter, or choose another model.";
+      break;
+  }
+  return new ApiError(400, "routing_filter_excluded_all")
+    .withMessage(`${where} excludes every provider currently serving \`${model}\`. ${action}`)
+    .withHelp(key === "request" ? "models" : "keys_and_models");
+}
+
+/**
+ * Actionable 400 `routing_max_price_excluded_all`: names which setting level(s) (`request`, `key`, `workspace`) set
+ * the `max_price` limit that excluded every route of `model`.
+ */
+export function routingMaxPriceExcludedError(model: string, sources?: readonly PreferenceSource[]): ApiError {
+  const key = sourceKeyOf(sources);
+  let limitDesc: string;
+  let action: string;
+  switch (key) {
+    case "request":
+      limitDesc = "this request's `max_price` limit";
+      action = "Raise or remove `max_price` in your request, or choose another model.";
+      break;
+    case "key":
+      limitDesc = "your API key's max price limit";
+      action = "Raise or clear Max price on this API key (under Edit > More options > Advanced), or choose another model.";
+      break;
+    case "workspace":
+      limitDesc = "your workspace routing default's `max_price` limit";
+      action = "Raise or clear `max_price` in your workspace routing default, or choose another model.";
+      break;
+    case "request+key":
+      limitDesc = "the `max_price` limit on this request and your API key";
+      action = "Raise or clear `max_price` in your request and API key settings (under Edit > More options > Advanced), or choose another model.";
+      break;
+    case "key+workspace":
+      limitDesc = "the `max_price` limit on your API key and workspace routing default";
+      action = "Raise or clear Max price on your API key and workspace routing default, or choose another model.";
+      break;
+    case "request+workspace":
+      limitDesc = "the `max_price` limit on this request and your workspace routing default";
+      action = "Raise or clear `max_price` in your request and workspace routing default, or choose another model.";
+      break;
+    case "request+key+workspace":
+      limitDesc = "the `max_price` limit on your request, API key, and workspace routing default";
+      action = "Raise or clear your max price limits, or choose another model.";
+      break;
+    default:
+      limitDesc = "your `max_price` limit (set on your request, API key, or workspace routing default)";
+      action = "Raise or clear the max price limit, or choose another model.";
+      break;
+  }
+  return new ApiError(400, "routing_max_price_excluded_all")
+    .withMessage(`No provider of \`${model}\` is priced within ${limitDesc}. ${action}`)
+    .withHelp(key === "request" ? "models" : "keys_and_models");
 }
 
 /**

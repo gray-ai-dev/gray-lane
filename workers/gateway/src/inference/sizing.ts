@@ -195,7 +195,7 @@ export function size(
       pricingOptionsFor(run, snapshot, canonical.model, keptRecords, units, run.settlement.pricingFeatures, compacts, upstreamProto),
     );
     // No route of the model is left at a price the request can afford: the model's refusal.
-    if (!repriced.ok) return { error: pricingRefusalError(repriced), nextModel: true };
+    if (!repriced.ok) return { error: pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), nextModel: true };
     routes = repriced.routes;
     bound = repriced.bound;
     toolReserve = repriced.toolReserve;

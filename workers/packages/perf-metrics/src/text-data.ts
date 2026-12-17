@@ -35,13 +35,20 @@ export interface TextDecay {
   readonly floorTps: number;
   /**
    * The throughput group's half-life below its floor, once it has counted `floorTps` samples in all
-   * (`decayFactorBelowFloor`); absent: no decay at or below the floor, the decay of every other group.
+   * (`decayFactorBelowFloor`); absent: no decay at or below the floor.
    */
   readonly floorHalfLifeTpsMs?: number;
   /** With `floorHalfLifeTpsMs`, the least weight decay below the floor leaves the group (its weight, if less). */
   readonly floorMinTps?: number;
   readonly halfLifeTtftMs: number;
   readonly floorTtft: number;
+  /**
+   * The TTFT group's half-life below its floor, once it has counted `floorTtft` samples in all
+   * (`decayFactorBelowFloor`); absent: no decay at or below the floor.
+   */
+  readonly floorHalfLifeTtftMs?: number;
+  /** With `floorHalfLifeTtftMs`, the least weight decay below the floor leaves the group (its weight, if less). */
+  readonly floorMinTtft?: number;
 }
 
 /**

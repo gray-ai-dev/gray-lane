@@ -15,6 +15,7 @@ import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal, type KeyRa
 import { maintenanceError } from "../maintenance-mode.ts";
 import { STACK_BODY_MAX_BYTES, STACK_OVER_LIMIT_SKIP, VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { responseHash } from "../lane/hooks.ts";
+import { verifiableAtLaneError, type PreferenceSource } from "../preference.ts";
 import type { Route } from "../routes.ts";
 import type { AdmissionStage, RequestRecord } from "../sinks.ts";
 import type { GatewaySnapshot, KeyRecord } from "../snapshot.ts";
@@ -64,12 +65,10 @@ export function renderError(run: CountRunCore, error: ApiError, stage: Admission
   return new Response(bytes, { status: rendered.status, headers: rendered.headers });
 }
 
-export function atEntry(run: CountRunCore, error: ApiError): ApiError {
+export function atEntry(run: CountRunCore, error: ApiError, sources?: readonly PreferenceSource[]): ApiError {
   const entry = run.deps.entryChat;
   if (entry === undefined || error.code !== "verifiable_routes_at_lane") return error;
-  return error.withMessage(
-    `The routing preference \`trusted_hosts: true\` keeps the request to trusted hosts, which are reached only through Gray's confidential VM address, ${entry.origin}, not this one. Send the request there.`,
-  );
+  return verifiableAtLaneError(entry.origin, sources);
 }
 
 export function classifyContext(run: CountRunCore, model: string, route: Route, restored: readonly (readonly [string, string])[]): ClassifyContext {

@@ -107,6 +107,6 @@ export function keyRefusal(key: KeyRecord, nowSeconds: number, workspaceKeysFroz
 export function modelScopeRefusal(key: KeyRecord, model: string): ApiError | null {
   if (key.models.length === 0 || key.models.includes(model)) return null;
   return new ApiError(403, "model_scope_denied").withMessage(
-    `This API key may not call \`${model}\`; its model scope allows only: ${key.models.join(", ")}. Use a key whose scope includes the model, or change this key's scope.`,
+    `This API key's model scope does not allow \`${model}\` (allowed models: ${key.models.join(", ")}). Edit this key's model access (under Edit > More options > Model access), or use another key.`,
   );
 }

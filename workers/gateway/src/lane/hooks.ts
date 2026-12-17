@@ -159,14 +159,14 @@ export const LANE_CODES = {
  */
 export function laneContinuationSealed(): ApiError {
   return new ApiError(400, LANE_CODES.continuation).withMessage(
-    "This model is served here only on relay routes where Gray calls the vendor itself with `store: false`, so nothing holds the response `previous_response_id` or `conversation` names. Send the whole conversation instead.",
+    "This model is served on zero-retention routes (`store: false`), so earlier responses are not stored server-side for `previous_response_id` or `conversation`. Send the full conversation in your request instead.",
   );
 }
 
 /** As {@link laneContinuationSealed}, for a request Gray would translate to another API: the provider's other API has no earlier response to continue. */
 export function laneContinuationTranslated(): ApiError {
   return new ApiError(400, LANE_CODES.continuation).withMessage(
-    "This model is served here through a translation to another API, which cannot continue an earlier response: `previous_response_id` and `conversation` are refused. Send the whole conversation instead.",
+    "This model is served via cross-protocol translation, which does not support continuing an earlier response with `previous_response_id` or `conversation`. Send the full conversation in your request instead.",
   );
 }
 
@@ -178,14 +178,14 @@ export function laneContinuationTranslated(): ApiError {
  */
 export function laneContinuationConversation(): ApiError {
   return new ApiError(400, LANE_CODES.continuation).withMessage(
-    "A relay route here does not take `conversation`: nothing may be kept at the vendor under a relay's account. Continue with `previous_response_id`, or send the whole conversation.",
+    "The routes serving this model do not support `conversation` state. Continue with `previous_response_id`, or send the full conversation in your request.",
   );
 }
 
 /** As {@link laneContinuationSealed}, for a lane with no record of which route issued a response (no `LaneDeps.continuation`): it cannot route a continuation. */
 export function laneContinuationUnrecorded(): ApiError {
   return new ApiError(400, LANE_CODES.continuation).withMessage(
-    "This address keeps no record of which route issued a response, so it cannot continue one: `previous_response_id` and `conversation` are refused. Send the whole conversation instead.",
+    "This endpoint does not store response routing state, so `previous_response_id` and `conversation` cannot be continued here. Send the full conversation in your request instead.",
   );
 }
 
@@ -197,7 +197,7 @@ export function laneContinuationUnrecorded(): ApiError {
  */
 export function laneRoutingInBody(): ApiError {
   return new ApiError(400, "routing_invalid").withMessage(
-    "The confidential lane sends a Gemini request body as received and cannot take `provider` out of it: send the routing preference in the `x-gray-routing` header instead.",
+    "Gemini requests cannot include `provider` in the JSON body because the body is forwarded unchanged. Send routing preferences in the `x-gray-routing` header instead.",
   );
 }
 
@@ -209,28 +209,28 @@ export function laneRoutingInBody(): ApiError {
  */
 export function laneRoutingParamsInBody(): ApiError {
   return new ApiError(400, "routing_invalid").withMessage(
-    `The confidential lane sends the request body as received and cannot take \`routing\` out of it: send the routing parameters in the \`${ROUTING_HEADER}\` header instead.`,
+    `Requests to this API cannot include \`routing\` in the request body because the body is forwarded unchanged. Send routing parameters in the \`${ROUTING_HEADER}\` header instead.`,
   );
 }
 
 /** 400 for a body carrying a Gray tool-call id handle (design v2 §A, M25): the lane resolves none, so the vendor would see an opaque id. */
 export function laneToolHandlesUnsupported(): ApiError {
   return new ApiError(400, LANE_CODES.toolHandles).withMessage(
-    "The confidential lane does not restore Gray tool-call id handles: start the conversation on the lane, or send the original ids instead of their handles.",
+    "This API endpoint does not restore legacy Gray tool-call ID handles. Start a new conversation on this endpoint, or send the original tool-call IDs.",
   );
 }
 
 /** 400 for a body with a member name twice anywhere the lane reads it (design v2 §A, M3; a documented difference from the main lane). */
 export function laneDuplicateKey(): ApiError {
   return new ApiError(400, LANE_CODES.duplicateKey).withMessage(
-    "The confidential lane refuses a request body that names a member twice, because the vendor's parser and Gray's could read it differently. Send each member once.",
+    "The request body contains a duplicate JSON key, which is refused to prevent parser ambiguity. Send each JSON key only once.",
   );
 }
 
 /** 403 for a relay policy that blocked the request or could not run (design v2 §C.5, B7): one fixed code, no module text. */
 export function lanePolicyRefused(): ApiError {
   return new ApiError(403, LANE_CODES.policyRefused).withMessage(
-    "The relay's policy refused this request. The relay's module can only allow or block a request; Gray cannot tell you why, and nothing was forwarded.",
+    "A provider's request policy blocked this request before it was sent upstream. You were not charged; try another model or adjust the request.",
   );
 }
 
@@ -425,7 +425,7 @@ export function forwardedBody(
   layout?: BodyLayout | null,
 ): Forwarded {
   if (protocol !== "anthropic_messages" && protocol !== "open_ai_chat" && protocol !== "open_ai_responses") {
-    return { ok: false, error: new ApiError(400, "invalid_protocol_request").withMessage("The confidential lane serves the Anthropic Chat Completions and Responses APIs.") };
+    return { ok: false, error: new ApiError(400, "invalid_protocol_request").withMessage("This endpoint serves the Anthropic Messages, Chat Completions, and Responses APIs.") };
   }
   // The ops are decided against the body as received, never the gateway's parse of it: the parse has
   // already deleted the customer's `models` list, so a removal judged by it would never be emitted
@@ -449,7 +449,7 @@ export function forwardedBody(
       // The relay's own bundle was accepted with these appends, so this is Gray's bug: a fixed 403.
       return { ok: false, error: lanePolicyRefused() };
     }
-    return { ok: false, error: new ApiError(400, "invalid_json").withMessage("The confidential lane could not apply its declared rewrites to this body.") };
+    return { ok: false, error: new ApiError(400, "invalid_json").withMessage("The request body could not be prepared for forwarding. Check that the body is valid JSON.") };
   }
   return { ok: true, bytes: applied.forwarded, events: applied.events.map((event) => event as unknown as Readonly<Record<string, unknown>>), applied: applied.applied };
 }

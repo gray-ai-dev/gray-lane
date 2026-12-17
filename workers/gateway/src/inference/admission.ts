@@ -327,7 +327,7 @@ async function pricedRoutes(
         const filtered = priced.pricedOut.map(({ route, input, output }) => ({ key: rankKeyOf(route, canonical.stream === true, rankRegion(run, route)), record: route, by: { by: "max_price" as const, input: Number(input), output: Number(output) } }));
         run.routing.routingFacts = preferenceRefusedFactsOf(run, snapshot, canonical.model, filtered);
       }
-      return unserved(run, pricingRefusalError(priced), "pricing");
+      return unserved(run, pricingRefusalError(priced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
     }
     if (priced.unpriced !== undefined) {
       for (const r of priced.unpriced) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: "unpriced" });
@@ -380,7 +380,7 @@ async function pricedRoutes(
           run.routing.preference.maxPrice,
           pricingOptionsFor(run, snapshot, canonical.model, keptRecords, units, features, compacts, upstreamProto),
         );
-        if (!repriced.ok) return unserved(run, pricingRefusalError(repriced), "pricing");
+        if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
         initialRoutes = repriced.routes;
         initialBound = repriced.bound;
         initialToolReserve = repriced.toolReserve;
@@ -428,7 +428,7 @@ async function pricedRoutes(
       run.routing.preference.maxPrice,
       pricingOptionsFor(run, snapshot, canonical.model, passingRecords, units, features, compacts, upstreamProto),
     );
-    if (!repriced.ok) return unserved(run, pricingRefusalError(repriced), "pricing");
+    if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
     initialRoutes = repriced.routes;
     initialBound = repriced.bound;
     initialToolReserve = repriced.toolReserve;
@@ -524,7 +524,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
           run.routing.preference.maxPrice,
           pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
         );
-        if (!repriced.ok) return unserved(run, pricingRefusalError(repriced), "pricing");
+        if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
         sized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms);
       }
     }
@@ -556,7 +556,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
       run.routing.preference.maxPrice,
       pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
     );
-    if (!repriced.ok) return unserved(run, pricingRefusalError(repriced), "pricing");
+    if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
     const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms);
     if ("error" in resized) return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
     ({ sizing, routes, bound, toolReserve } = resized);

@@ -23,6 +23,7 @@ const (
 	classForbidden         = "forbidden"
 	classBilling           = "billing"
 	classRestricted        = "restricted"
+	classAccountBlock      = "account_block"
 	classWindowExhausted   = "window_exhausted"
 	classRateLimit         = "rate_limit"
 	classOverloaded        = "overloaded"
@@ -40,7 +41,7 @@ const (
 
 var stackAttemptClasses = []string{
 	classOK, classStreamError, classVendorReset, classRelayClosed, classGrayEnded, classEgressLimit, classClientError,
-	classAuth, classForbidden, classBilling, classRestricted, classWindowExhausted, classRateLimit, classOverloaded,
+	classAuth, classForbidden, classBilling, classRestricted, classAccountBlock, classWindowExhausted, classRateLimit, classOverloaded,
 	classUnavailable, classVendor5xx, classChallenge, classConnect, classProxy, classRelayRefused, classCooling,
 	classCredentialUnknown, classContainerFault, classRelayDeclined,
 }
@@ -67,6 +68,7 @@ const (
 	codeAccountState                 = "account_state"
 	codeOrganizationDisabled         = "organization_disabled"
 	codeIdentityVerificationRequired = "identity_verification_required"
+	codeAccountBlock                 = "account_block"
 	codeDetailUnauthorized           = "detail_unauthorized"
 	codeInvalidAPIKey                = "invalid_api_key"
 	codeRateLimitExceeded            = "rate_limit_exceeded"
@@ -83,7 +85,7 @@ var stackVendorCodes = []string{
 	codeOverloadedError,
 	codeBillingError, codeInsufficientQuota, codeBillingNotActive, codeInsufficientBalance, codeCreditBalanceTooLow,
 	codeTokenRevoked, codeTokenInvalidated, codeDeactivatedWorkspace, codeUsageNotIncluded, codeAccountState,
-	codeOrganizationDisabled, codeIdentityVerificationRequired,
+	codeOrganizationDisabled, codeIdentityVerificationRequired, codeAccountBlock,
 	codeDetailUnauthorized,
 	codeInvalidAPIKey, codeRateLimitExceeded,
 	codeUsageLimitReached,

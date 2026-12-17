@@ -19,7 +19,7 @@ import type { LaneDeps, LaneReceiptDraft } from "./lane/types.ts";
 import type { RecordedSides } from "./money.ts";
 import { MAX_WAITING_CONNECTIONS, Outbound } from "./outbound.ts";
 import { HeldProbe, type ProbeLeases } from "./plan-order.ts";
-import type { PreferenceFacts } from "./preference.ts";
+import { EMPTY_PREFERENCE_SETTING_SOURCES, type PreferenceFacts, type PreferenceSettingSources } from "./preference.ts";
 import { statedOf, type PreferenceLevelFacts, type RoutingFacts, type StatedRouting } from "./request-routing.ts";
 import { RestFilings } from "./rests.ts";
 import { type AnswerShare, Retained } from "./retained.ts";
@@ -264,6 +264,8 @@ export class ModelApiRun implements ApiRunCore {
   modelTag: string | null = null;
   /** What the request log records of the layered preference (`preference_facts`); null until it was layered. */
   preferenceRecord: PreferenceFacts | null = null;
+  /** Which setting level(s) (`request`, `key`, `workspace`) enabled each customer-facing restriction. */
+  preferenceSettingSources: PreferenceSettingSources = EMPTY_PREFERENCE_SETTING_SOURCES;
   /** The suppliers admission steered the request away from (`Plan::steered`). */
   steeredAway: ReadonlyMap<string, AccountBlock> = new Map();
   /** The probe the plan leased for its head, else the first attempt's when the shard granted it a probe permit. */

@@ -116,7 +116,7 @@ export const CF_LARGE_BODY_MAX_CONCURRENT = 2;
 export const RELAY_MAX_BODY_BYTES_HEADER = "x-gray-max-body-bytes";
 
 /** The `limit_source` of a 413 for a body past what the lane holds: the VM's, not the provider API's. */
-export const VM_BODY_LIMIT_SOURCE = "the most Gray's confidential VM holds of one request";
+export const VM_BODY_LIMIT_SOURCE = "the maximum request body size accepted by this API endpoint";
 
 /**
  * The label a route too small for the body is passed over with: the stop of a 413 `request_body_limit`, which

@@ -2,6 +2,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf, type Origins } from "@gray/errors";
 import { newRequestId } from "@gray/ledger-keys";
 import { API_FORWARD_HEADER, checkForwardMark, forwardMarkKeys, LANE_WATCH_HEADER, type ForwardMarkProblem } from "@gray/lane-wire";
+import { verifiableAtLaneError, type PreferenceSource } from "../preference.ts";
 
 /**
  * A chat request the API Worker forwarded to the entry (docs/design/one-address.md, "API to entry"). The API Worker
@@ -62,10 +63,8 @@ export async function apiArrival(request: Request, keyValue: unknown, url: URL, 
  * itself answers such a request with, since from the client's side the request was sent to the API's address. The
  * sentence names this entry's own origin, where the client's connection ends in the VM.
  */
-export function verifiableViaApi(entryOrigin: string): ApiError {
-  return new ApiError(400, "verifiable_routes_at_lane").withMessage(
-    `The routing preference \`trusted_hosts: true\` needs a connection that ends in Gray's confidential VM, and this request reached the VM through Gray's API. Send it to ${entryOrigin} directly.`,
-  );
+export function verifiableViaApi(entryOrigin: string, sources?: readonly PreferenceSource[]): ApiError {
+  return verifiableAtLaneError(entryOrigin, sources, true);
 }
 
 export type LaneWatchCheck =

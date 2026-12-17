@@ -47,6 +47,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { imageUsageKnown as imageGate, poolRoutesOf, trafficEnded } from "@gray/snapshot";
 import { holdGenerationPriceOf, quoteLongContextThreshold } from "./money.ts";
 import { rankKeyLeases, type Ordered, type ProbeLeases } from "./plan-order.ts";
+import { routingMaxPriceExcludedError, type PreferenceSource } from "./preference.ts";
 import { RankingBase } from "./ranking-base.ts";
 import { REST_EGRESS_REGION } from "@gray/endpoint";
 import { chatFor, type GatewaySnapshot, type RouteRecord, routeServes } from "./snapshot.ts";
@@ -145,7 +146,7 @@ export const ROUTE_AVAILABILITY_DOWN = "route_availability_down";
 export const PRICE_OVERFLOW_SKIP = "price_overflow";
 
 const PRICE_OVERFLOW_GUIDANCE =
-  'Higher-priced backup routes (> 1.5x cheapest) were excluded by the default price guard. Retry shortly, enable high-availability overflow on your API key, or send `provider: { "price_overflow": "allow" }`.';
+  'Higher-priced backup routes (> 1.5x cheapest) were held back by the default price guard. Retry shortly, enable "High-availability overflow" on your API key, or pass `"price_overflow": "allow"` in your routing settings.';
 
 /**
  * Keeps only routes whose workload cost is at most `multiple` times the cheapest strictly positive route in `anchorRoutes`
@@ -193,7 +194,8 @@ export function filterByPriceOverflow<T extends { readonly rate: CustomerRate }>
 export function priceOverflowUnavailableError(): ApiError {
   return new ApiError(503, "provider_at_capacity")
     .withRetryAfter(5n)
-    .withMessage(`Low-price providers for this model are temporarily unavailable. ${PRICE_OVERFLOW_GUIDANCE}`);
+    .withMessage(`Low-price providers for this model are temporarily unavailable. ${PRICE_OVERFLOW_GUIDANCE}`)
+    .withHelp("keys");
 }
 
 /** Appends price-guard guidance to retryable capacity/upstream failures when expensive backup routes were held back. */
@@ -201,7 +203,8 @@ export function withPriceOverflowGuidance(error: ApiError, excluded: number): Ap
   if (excluded <= 0 || (error.status !== 429 && error.status !== 502 && error.status !== 503 && error.status !== 504)) return error;
   const base = error.ownMessage ?? catalog(error.code)[0];
   if (base.includes("price_overflow")) return error;
-  return error.withMessage(`${base} ${PRICE_OVERFLOW_GUIDANCE}`);
+  const withMsg = error.withMessage(`${base} ${PRICE_OVERFLOW_GUIDANCE}`);
+  return withMsg.help === undefined && catalog(error.code)[1] === null ? withMsg.withHelp("keys") : withMsg;
 }
 
 /**
@@ -220,6 +223,13 @@ export const CLIENT_NOT_ACCEPTED = "client_not_accepted";
 
 /** Generic non-identifying replacement for `CLIENT_NOT_ACCEPTED` on records and logs leaving the confidential entry CVM (M13). */
 export const ROUTE_INELIGIBLE = "route_ineligible";
+
+/**
+ * The `routing_skipped` reason when a single-cap-field Chat Completions route (`chatCapField`) cannot carry a
+ * confidential-entry request whose body uses the opposite output-cap field (or omits `max_completion_tokens` on a
+ * `max_completion_tokens`-only route) without renaming under `gray-lane-rewrites-v1`.
+ */
+export const CHAT_CAP_FIELD_MISMATCH = "chat_cap_field_mismatch";
 
 /**
  * Whether `route` is out of traffic at `nowMs` because its traffic limit has passed (@gray/snapshot `trafficEnded`, the
@@ -263,8 +273,14 @@ export type Priced =
   | { readonly ok: false; readonly status: 400; readonly code: Exclude<PricingRefusalCode, "supplier_quote_unavailable">; readonly serviceTier?: ServiceTierName; readonly pricedOut?: readonly PricedOut<RouteRecord>[] }
   | { readonly ok: false; readonly status: 503; readonly code: "supplier_quote_unavailable"; readonly serviceTier?: undefined; readonly pricedOut?: undefined };
 
-/** Turns a `priceRoutes` refusal into a public `ApiError`, naming the requested service tier when `unsupported_service_tier`. */
-export function pricingRefusalError(priced: Extract<Priced, { readonly ok: false }>): ApiError {
+/** Turns a `priceRoutes` refusal into a public `ApiError`, naming the requested service tier or `max_price` source when known. */
+export function pricingRefusalError(
+  priced: Extract<Priced, { readonly ok: false }>,
+  context?: { readonly model?: string | null; readonly maxPriceSources?: readonly PreferenceSource[] },
+): ApiError {
+  if (priced.code === "routing_max_price_excluded_all" && context?.model != null) {
+    return routingMaxPriceExcludedError(context.model, context.maxPriceSources);
+  }
   const err = new ApiError(priced.status, priced.code);
   if (priced.code === "unsupported_service_tier") {
     if (priced.serviceTier === "fast") {

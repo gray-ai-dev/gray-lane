@@ -22,7 +22,7 @@ import type { LaneDeps, LaneReceiptDraft } from "../lane/types.ts";
 import type { PricedQuote, RecordedSides } from "../money.ts";
 import type { Outbound } from "../outbound.ts";
 import type { HeldProbe, ProbeLeases } from "../plan-order.ts";
-import type { PreferenceFacts } from "../preference.ts";
+import type { PreferenceFacts, PreferenceSettingSources } from "../preference.ts";
 import type { PreferenceLevelFacts, RoutingFacts, StatedRouting } from "../request-routing.ts";
 import type { RestFilings } from "../rests.ts";
 import type { AnswerShare, Retained } from "../retained.ts";
@@ -231,6 +231,7 @@ export interface ApiRunCore {
   priceOverflowExcluded: number;
   modelTag: string | null;
   preferenceRecord: PreferenceFacts | null;
+  preferenceSettingSources: PreferenceSettingSources;
   steeredAway: ReadonlyMap<string, AccountBlock>;
   recoveryProbeEndpoint: string | null;
   readonly traffic: RequestEvidence;

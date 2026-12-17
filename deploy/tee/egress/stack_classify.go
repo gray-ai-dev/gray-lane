@@ -99,13 +99,14 @@ func readStackErrorBody(body []byte, status int) stackErrorFields {
 }
 
 // stackBodyCodes are the vendor codes a body's own code string may name (S35's table rows read from a body);
-// account_state and detail_unauthorized are derived (bodyCode), the window codes come from headers, and
-// html_challenge and other from neither.
+// account_state and detail_unauthorized are derived (bodyCode), the window codes come from headers, account_block
+// only from a message opening (the vendor sends it under a plain invalid_request_error), and html_challenge and other
+// from neither.
 var stackBodyCodes = func() map[string]bool {
 	codes := map[string]bool{}
 	for _, code := range stackVendorCodes {
 		switch code {
-		case codeAccountState, codeDetailUnauthorized, codeWindowExhausted, codeModelWindowExhausted, codeHTMLChallenge, codeOther:
+		case codeAccountState, codeDetailUnauthorized, codeAccountBlock, codeWindowExhausted, codeModelWindowExhausted, codeHTMLChallenge, codeOther:
 		default:
 			codes[code] = true
 		}

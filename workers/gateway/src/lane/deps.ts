@@ -310,7 +310,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     // The replica serving the request (0110), from the boot and never from the request: not its cf blob, which a front
     // end may forward and which names the client's region above, nor GATEWAY_FALLBACK_REGION.
     entry: teeEntry(state.entryReplica, ENTRY_INVENTORIES[cfg.deployEnv].tee),
-    service: { env: cfg.deployEnv, ...isolate.identity },
+    service: { env: cfg.deployEnv, ...isolate.identity, version: laneServiceVersion(env) },
     load: isolate.load,
     degraded: learned.degraded,
     content: isolate.content(cfg.contentIsolateMaxBytes),
@@ -496,6 +496,29 @@ export interface LaneEnv extends GatewayEnv {
    * own tmpfs (deploy/tee/bin/vault-disk.mjs). Rendered only for a relay stack VM with a KMS lease; absent otherwise.
    */
   readonly LANE_VAULT_DISK?: Fetcher;
+  /** TEE image git commit written by `deploy/tee/build.sh` into `/etc/lane/build.env` and rendered by `entrypoint.mjs`. */
+  readonly SOURCE_REPO_COMMIT?: unknown;
+  /** TEE container image digest rendered by `entrypoint.mjs` from `/etc/lane/build.env`. */
+  readonly SOURCE_IMAGE_DIGEST?: unknown;
+}
+
+/**
+ * Resolves the TEE lane's `service_version` for wide events and failover logs: prefers CF version metadata when bound,
+ * then the measured TEE image commit (`SOURCE_REPO_COMMIT`) or digest (`SOURCE_IMAGE_DIGEST`), and falls back to `"tee"`
+ * so confidential-lane telemetry never reports the Cloudflare-edge sentinel `"cf"`.
+ */
+export function laneServiceVersion(env: Pick<LaneEnv, "CF_VERSION_METADATA" | "SOURCE_REPO_COMMIT" | "SOURCE_IMAGE_DIGEST">): string {
+  const cfId = env.CF_VERSION_METADATA?.id?.trim();
+  if (cfId !== undefined && cfId !== "") return cfId.slice(0, 128);
+  if (typeof env.SOURCE_REPO_COMMIT === "string") {
+    const commit = env.SOURCE_REPO_COMMIT.trim();
+    if (commit !== "") return commit.slice(0, 64);
+  }
+  if (typeof env.SOURCE_IMAGE_DIGEST === "string") {
+    const digest = env.SOURCE_IMAGE_DIGEST.trim();
+    if (digest !== "") return digest.slice(0, 128);
+  }
+  return "tee";
 }
 
 /** The egress binding the lane needs, or a boot error naming the missing one. */

@@ -1295,7 +1295,7 @@ export async function emitRecord(o: {
   readonly record: RequestRecord;
   readonly sinks: Sinks;
   readonly content: WriterResult;
-  readonly service: { readonly env: string; readonly instance: string; readonly startedAt: number };
+  readonly service: { readonly env: string; readonly instance: string; readonly startedAt: number; readonly version?: string };
   /** The isolate's account-block gauge point, when one is due (`AccountBlockGaugeWriter`). */
   readonly gauge?: AnalyticsEngineDataPoint | null;
   /**
@@ -1305,6 +1305,13 @@ export async function emitRecord(o: {
   readonly evidence?: TrafficEvidenceWire | null;
   /** How long each send waits, how a failed index send is tried again; absent: one try each, waited for until it answers. */
   readonly delivery?: RecordDelivery;
+  /**
+   * The filter every log line this writes goes through: `laneSafeLog` (lane/hooks.ts) at a confidential lane entry,
+   * whose output leaves the CVM (it keeps content-free fields only and drops the customer's identifiers: workspace id,
+   * model, provider ref, free text); null in the Workers gateway. Required, so each caller decides. Passed in rather
+   * than imported here: lane/hooks.ts reaches this module through routes.ts, plan-order.ts and account-blocks.ts.
+   */
+  readonly laneLog: (<T extends object>(line: T) => T) | null;
 }): Promise<void> {
   const { record, content } = o;
   const rowless = content.reason === "keyless_rate";
@@ -1334,6 +1341,9 @@ export async function emitRecord(o: {
   } catch (error) {
     log("metric_write_failed", record.requestId, error);
   }
+  for (const failedAttempt of upstreamAttemptFailedLogs(record, o.service)) {
+    emitStructuredLog(o.laneLog === null ? failedAttempt : o.laneLog(failedAttempt), { stream: "warn", opaqueKeys: UPSTREAM_ATTEMPT_LOG_OPAQUE_KEYS });
+  }
   await settled;
 }
 
@@ -1349,6 +1359,118 @@ function attemptStatus(outcome: string): "success" | "error" | "cancelled" {
 /** The supplier failure an attempt's breaker counted (record.rs Attempt `failure`), or null. */
 function attemptFailure(outcome: string): string | null {
   return outcome === "timeout" || outcome === "rate_limited" || outcome === "upstream_error" || outcome === "invalid_response" ? outcome : null;
+}
+
+/** Canonical failure kind for an attempt record (`a.failure` when set, else breaker failure derived from `a.outcome`). */
+function attemptFailureKind(a: Pick<AttemptRecord, "failure" | "outcome">): string | null {
+  return a.failure ?? attemptFailure(a.outcome);
+}
+
+/** Per-request cap on individual `upstream_attempt_failed` warn lines to stay well below Cloudflare's 128-log/invocation truncation ceiling. */
+export const MAX_UPSTREAM_ATTEMPT_FAILED_LOGS = 5;
+
+/** Compact zero-PII failed-attempt warn event emitted on multi-attempt failover requests. */
+export interface UpstreamAttemptFailedLog {
+  readonly level: "warn";
+  readonly event: "upstream_attempt_failed";
+  readonly request_id: string;
+  readonly workspace_id: string | null;
+  readonly service_version: string;
+  readonly model: string | null;
+  readonly endpoint_id: string;
+  readonly provider_ref: string;
+  readonly upstream_status: number | null;
+  readonly error_kind: string;
+  readonly attempt_index: number;
+  readonly duration_ms: number;
+  readonly recovered: boolean;
+  readonly summary: string;
+}
+
+/** Overflow summary warn event emitted when a single request exceeds `MAX_UPSTREAM_ATTEMPT_FAILED_LOGS` failed attempts. */
+export interface UpstreamAttemptFailedOverflowLog {
+  readonly level: "warn";
+  readonly event: "upstream_attempt_failed_overflow";
+  readonly request_id: string;
+  readonly workspace_id: string | null;
+  readonly service_version: string;
+  readonly model: string | null;
+  readonly total_failed_attempts: number;
+  readonly logged_attempts: number;
+  readonly suppressed_attempts: number;
+  readonly recovered: boolean;
+  readonly summary: string;
+}
+
+export type UpstreamAttemptFailedLogEntry = UpstreamAttemptFailedLog | UpstreamAttemptFailedOverflowLog;
+
+const UPSTREAM_ATTEMPT_LOG_OPAQUE_KEYS: ReadonlySet<string> = new Set(["provider_ref", "request_id", "workspace_id", "service_version"]);
+
+function resolvedServiceVersion(service?: { readonly version?: string }): string {
+  const version = service?.version?.trim();
+  return version !== undefined && version !== "" ? version : "cf";
+}
+
+/**
+ * Builds compact zero-PII `upstream_attempt_failed` warn logs whenever failover ran (`attempts.length > 1`),
+ * making failed-but-failover-recovered upstream degradation observable per endpoint without waiting for
+ * customer-visible 5xx responses. Caps per-request attempt lines at `MAX_UPSTREAM_ATTEMPT_FAILED_LOGS`
+ * (emitting one `upstream_attempt_failed_overflow` summary line when truncated) so retry storms never
+ * exhaust Cloudflare's 128-log/invocation limit. Returns an empty list for single-attempt or unattempted requests.
+ */
+export function upstreamAttemptFailedLogs(
+  r: Pick<RequestRecord, "attempts" | "model" | "status" | "requestId" | "workspaceId">,
+  service?: { readonly version?: string },
+): UpstreamAttemptFailedLogEntry[] {
+  if (r.attempts.length <= 1) return [];
+  const recovered = r.status >= 200 && r.status < 400;
+  const serviceVersion = resolvedServiceVersion(service);
+  const out: UpstreamAttemptFailedLogEntry[] = [];
+  let totalFailed = 0;
+  for (let i = 0; i < r.attempts.length; i++) {
+    const a = r.attempts[i]!;
+    if (a.outcome === "success" || a.rejected === true || a.outcome === "not_dispatched") continue;
+    totalFailed += 1;
+    if (out.length >= MAX_UPSTREAM_ATTEMPT_FAILED_LOGS) continue;
+    const errorKind = attemptFailureKind(a) ?? a.code ?? (a.outcome !== "" ? a.outcome : "upstream_error");
+    const durationMs = Number.isFinite(a.durationMs) && a.durationMs >= 0 ? Math.round(a.durationMs) : 0;
+    const statusText = a.status !== null ? `HTTP ${a.status}` : "no HTTP status";
+    const outcomeText = recovered ? "failover recovered" : "failover failed";
+    out.push({
+      level: "warn",
+      event: "upstream_attempt_failed",
+      request_id: r.requestId,
+      workspace_id: r.workspaceId,
+      service_version: serviceVersion,
+      model: a.model ?? r.model,
+      endpoint_id: a.endpointId,
+      provider_ref: providerRefOf(a.operator, a.endpointId),
+      upstream_status: a.status,
+      error_kind: errorKind,
+      attempt_index: i,
+      duration_ms: durationMs,
+      recovered,
+      summary: `Attempt ${i} on ${a.endpointId} returned ${statusText} (${errorKind}) in ${durationMs}ms; ${outcomeText}`.slice(0, 180),
+    });
+  }
+  const suppressed = totalFailed - out.length;
+  if (suppressed > 0) {
+    const outcomeText = recovered ? "failover recovered" : "failover failed";
+    out.push({
+      level: "warn",
+      event: "upstream_attempt_failed_overflow",
+      request_id: r.requestId,
+      workspace_id: r.workspaceId,
+      service_version: serviceVersion,
+      model: r.model,
+      total_failed_attempts: totalFailed,
+      logged_attempts: out.length,
+      suppressed_attempts: suppressed,
+      recovered,
+      summary: `Suppressed ${suppressed} additional failed upstream attempts (${totalFailed} total); ${outcomeText}`.slice(0, 180),
+    });
+  }
+  return out;
 }
 
 /** The ledger's usage counters as serde writes them (gray-ledger UsageCounters): the two required ones, the rest only when not zero. */
@@ -1864,16 +1986,22 @@ export function admissionColumns(r: Pick<RequestRecord, "admission" | "outcome" 
  * server writes them. The event's id is the public request id and its schema `gray.request/1`, as the
  * server's: readers de-duplicate on the id, and adding columns does not rename the schema.
  */
-export function wideEvent(r: RequestRecord, result: WriterResult, service: { readonly env: string; readonly instance: string; readonly startedAt: number }): Record<string, unknown> {
+export function wideEvent(
+  r: RequestRecord,
+  result: WriterResult,
+  service: { readonly env: string; readonly instance: string; readonly startedAt: number; readonly version?: string },
+): Record<string, unknown> {
   const final = r.attempts.at(-1);
   const content = result.content;
+  const serviceVersion = service.version?.trim();
+  const firstFailureKind = r.attempts.map(attemptFailureKind).find((kind): kind is string => kind !== null) ?? undefined;
   const event: Record<string, unknown> = {
     event_id: r.requestId,
     schema: "gray.request/1",
     started_at: iso(r.startedAt),
     finished_at: iso(r.finishedAt),
     service_name: "gray-gateway",
-    service_version: "cf",
+    service_version: serviceVersion !== undefined && serviceVersion !== "" ? serviceVersion : "cf",
     service_instance: service.instance,
     service_env: service.env,
     service_started_at: iso(service.startedAt),
@@ -1926,7 +2054,10 @@ export function wideEvent(r: RequestRecord, result: WriterResult, service: { rea
     output_cap_source: r.outputCapSource,
     output_cap_reason: r.outputCapReason,
     final_endpoint_id: final?.endpointId,
+    final_provider_ref: final === undefined ? undefined : providerRefOf(final.operator, final.endpointId),
+    final_upstream_model: final?.upstreamModel !== undefined && final.upstreamModel !== "" ? final.upstreamModel : undefined,
     final_upstream_status: final?.status,
+    first_failure_kind: firstFailureKind,
     charged_microusd: r.chargedMicrousd,
     billing_review_reason: r.releaseReason,
     error_code: r.errorCode,

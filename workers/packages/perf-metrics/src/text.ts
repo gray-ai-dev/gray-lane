@@ -67,11 +67,11 @@ function textFigures(sums: TextSums): TextFigures {
 /**
  * `increment` merged into `prior` at `atMs`. Each group the increment has something for (availability `s` or `f`,
  * throughput `n`, TTFT a bucket) is decayed over the time since its own last merge by its own half-life, never below its
- * floor (`decayFactor`); with `floorHalfLifeTpsMs`, a throughput group that has counted `floorTps` samples in all also
- * decays below its floor, by that half-life (`decayFactorBelowFloor`). Then the increment is added and its clock becomes
- * the later of its own and `atMs`; every other group is left as the very object it was, its clock too. The cumulative counts grow by the increment's samples, each
- * TTFT bucket's count in ascending order. An empty increment gives back `prior` itself. A new history otherwise; `prior`
- * is left as it is.
+ * floor (`decayFactor`); with `floorHalfLifeTpsMs` or `floorHalfLifeTtftMs`, a group that has counted its floor of
+ * samples in all also decays below its floor, by that half-life (`decayFactorBelowFloor`). Then the increment is added
+ * and its clock becomes the later of its own and `atMs`; every other group is left as the very object it was, its clock
+ * too. The cumulative counts grow by the increment's samples, each TTFT bucket's count in ascending order. An empty
+ * increment gives back `prior` itself. A new history otherwise; `prior` is left as it is.
  */
 function mergeText(prior: TextHistory, increment: TextSums, atMs: number, rules: TextDecay): TextHistory {
   if (textSumsEmpty(increment)) return prior;
@@ -90,7 +90,12 @@ function mergeText(prior: TextHistory, increment: TextSums, atMs: number, rules:
     tpsCount += increment.n;
   }
   if (increment.ttft.length > 0) {
-    const g = decayFactor(bucketWeight(ttft.buckets), ttft.at, atMs, rules.halfLifeTtftMs, rules.floorTtft);
+    const below = rules.floorHalfLifeTtftMs;
+    const weight = bucketWeight(ttft.buckets);
+    const g =
+      below !== undefined && ttftCount >= rules.floorTtft
+        ? decayFactorBelowFloor(weight, ttft.at, atMs, rules.halfLifeTtftMs, rules.floorTtft, below, rules.floorMinTtft)
+        : decayFactor(weight, ttft.at, atMs, rules.halfLifeTtftMs, rules.floorTtft);
     ttft = { buckets: mergedBuckets(ttft.buckets, g, increment.ttft), at: later(ttft.at, atMs) };
     for (const [, count] of increment.ttft) ttftCount += count;
   }

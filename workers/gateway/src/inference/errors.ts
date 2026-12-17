@@ -28,7 +28,7 @@ export function laneFailureCode(error: unknown): LaneFailureCode {
  */
 export function stackCapRequired(): ApiError {
   return new ApiError(400, "request_exceeds_cost_ceiling").withMessage(
-    "This relay's route has no output limit of its own, and this request's could cost more than can be held for it. Send `max_tokens` (`max_output_tokens` on the Responses API) within what you can spend on one request.",
+    "This request's maximum output could cost more than the per-request hold limit. Set `max_tokens` (`max_output_tokens` on the Responses API) to a lower value.",
   );
 }
 
@@ -38,7 +38,7 @@ export function stackCapRequired(): ApiError {
  */
 export function geminiCapRequired(): ApiError {
   return new ApiError(400, "request_exceeds_cost_ceiling").withMessage(
-    "This request's output could cost more than can be held for it, and the confidential lane forwards a Gemini body as it was sent. Send `generationConfig.maxOutputTokens` within what you can spend on one request.",
+    "This request's maximum output could cost more than the per-request hold limit. Set `generationConfig.maxOutputTokens` to a lower value.",
   );
 }
 

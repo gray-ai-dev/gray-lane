@@ -19,7 +19,7 @@ import { type ClientPresence, RelayedSequence } from "../client.ts";
 import type { RequestContent } from "../content.ts";
 import type { Dispatcher, ColdPass } from "../dispatcher.ts";
 import { HeldProbe } from "../plan-order.ts";
-import type { PreferenceFacts } from "../preference.ts";
+import { EMPTY_PREFERENCE_SETTING_SOURCES, type PreferenceFacts, type PreferenceSettingSources } from "../preference.ts";
 import type { PrivatePricingSession } from "../private-pricing.ts";
 import type { ReleaseFacts } from "../endpoints.ts";
 import { RestFilings } from "../rests.ts";
@@ -313,6 +313,8 @@ export interface RoutingState {
   preference: Preference;
 /** What the request log records of the layered preference (`preference_facts`); null until it was layered. */
   preferenceRecord: PreferenceFacts | null;
+/** Which setting level(s) (`request`, `key`, `workspace`) enabled each customer-facing restriction. */
+  preferenceSettingSources: PreferenceSettingSources;
 /** The body named `provider`: the member is left out of every upstream body, as `Preference::take` removes it. */
   stripProvider: boolean;
 /** The body named `routing`, the routing parameters (r17): the member is left out of every upstream body too. */
@@ -927,6 +929,7 @@ export function newRoutingState(): RoutingState {
     routingGroup: "",
     preference: Preference.DEFAULT,
     preferenceRecord: null,
+    preferenceSettingSources: EMPTY_PREFERENCE_SETTING_SOURCES,
     stripProvider: false,
     stripRouting: false,
     routingParams: resolveRoutingParams(null, DEFAULT_ROUTING_POLICY),

@@ -48,7 +48,7 @@ export function poolFallbackCapRefused(
   const cap = fallbackCapText(multiple);
   return poolRefused(run, poolId, reason).withMessage(
     reason === "fallback_price_cap"
-      ? `Public providers of this model cost more than this private pool's fallback cap (${cap} the model's reference price). Raise the cap in the pool's settings under Private pools, or retry after the time in Retry-After.`
-      : `This model has no reference price yet, so this private pool's fallback cap (${cap}) cannot be applied to public providers. Retry after the time in Retry-After, or contact Gray operations.`,
+      ? `Public providers of this model cost more than this private pool's fallback cap (${cap} the model's reference price). Raise the cap in Private pools settings, or retry after the time in \`retry-after\`.`
+      : `This model has no reference price yet, so this private pool's fallback cap (${cap}) cannot be applied to public providers. Retry after the time in \`retry-after\`, or contact Gray support.`,
   );
 }

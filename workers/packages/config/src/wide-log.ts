@@ -60,6 +60,20 @@ export interface EmitStructuredLogOptions extends SerializeStructuredLogOptions 
   readonly stream?: StructuredLogStream;
 }
 
+export interface DescribedLogError {
+  readonly error_kind: string;
+  readonly error_message: string;
+  readonly http_status?: number;
+  readonly retryable?: boolean;
+}
+
+export interface DescribeErrorForLogOptions {
+  /** Maximum length of `error_message` after redaction (default 240). */
+  readonly maxMessageLen?: number;
+  /** Optional extra secret literals (e.g. appSecret, access tokens) scrubbed before redaction. */
+  readonly extraSecrets?: readonly (string | undefined)[];
+}
+
 /** Bound service logger returned by `createServiceLogger(service, defaults)`. */
 export interface ServiceLogger {
   readonly service: string;
@@ -110,6 +124,7 @@ const WIDE_EVENT_OUTCOME_SET: ReadonlySet<string> = new Set(WIDE_EVENT_OUTCOMES)
 const ALLOWED_HTTP_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 
 const OPAQUE_REQUEST_ID = /^[0-9a-f]{32}$/;
+const OPAQUE_HEX64 = /^0x[0-9a-fA-F]{64}$/;
 const ISO_TIMESTAMP_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const SAFE_ROUTE_TEMPLATE = /^\/[A-Za-z0-9/_:{}.-]{0,127}$/;
 const ROUTE_PARAM_COLON = /^:[A-Za-z][A-Za-z0-9_]{0,31}$/;
@@ -132,10 +147,36 @@ const MAX_STRUCTURED_DEPTH = 4;
 const MAX_STRUCTURED_ITEMS = 64;
 
 /**
+ * Closed-set hash field names permitted to carry a verbatim 64-hex `0x` value (32-byte on-chain
+ * transaction, block, or content digest hash). Because a 32-byte `0x`-prefixed hex string shares the
+ * exact shape of an EVM private key, `OPAQUE_HEX64` is gated strictly to this allowlist in both
+ * wide events and structured logs — non-hash opaque keys (`key`, `session`, `workspace_id`,
+ * `request_id`, `origin`, `provider`, or caller-supplied `opaqueKeys` outside this set) always
+ * redact `0x<64-hex>` values to `<hex_address>`.
+ */
+export const STRUCTURED_LOG_HEX64_KEYS: ReadonlySet<string> = new Set([
+  "tx_hash",
+  "tx_hashes",
+  "block_hash",
+  "batch_hash",
+  "mint_tx_hash",
+  "refund_tx_hash",
+  "hash_now",
+  "hash",
+  "hashes",
+  "ledger_pending_hash",
+  "compose_hash",
+  "digest",
+  "keyset_digest",
+  "root",
+]);
+
+/**
  * Default opaque identifier keys for operational/alert structured logs (`sanitizeStructuredLog`):
- * preserved verbatim when they are safe non-secret identifiers (including 32/40/64-hex hashes,
- * `alert_key` strings, `root` names, and `shard` paths), while still rejecting emails, tokens,
- * JWTs, cookies, wallets, IPs, query strings, and control characters.
+ * preserved verbatim when they are safe non-secret identifiers (such as `alert_key` strings,
+ * `root` names, and `shard` paths), while still rejecting emails, tokens, JWTs, cookies, wallets,
+ * IPs, query strings, and control characters. Verbatim 64-hex `0x` values are permitted only for
+ * keys in `STRUCTURED_LOG_HEX64_KEYS`.
  */
 export const STRUCTURED_LOG_OPAQUE_KEYS: ReadonlySet<string> = new Set([
   "request_id",
@@ -180,6 +221,14 @@ export const STRUCTURED_LOG_OPAQUE_KEYS: ReadonlySet<string> = new Set([
   "cvm_id",
   "boot_id",
   "order_id",
+  // Public 32-byte on-chain transaction, block, and batch hashes (64-hex `0x` hashes are never PII or secrets;
+  // 40-hex EVM wallet addresses remain redacted even under opaque keys).
+  "tx_hash",
+  "tx_hashes",
+  "block_hash",
+  "batch_hash",
+  "mint_tx_hash",
+  "refund_tx_hash",
 ]);
 
 const OPAQUE_ID_FORBIDDEN =
@@ -515,7 +564,11 @@ function sanitizeFieldValue(
   if (typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "string") {
-    if (opaqueKeys?.has(key) && SAFE_OPAQUE_ID.test(value) && !OPAQUE_ID_FORBIDDEN.test(value)) {
+    if (
+      opaqueKeys?.has(key) &&
+      ((STRUCTURED_LOG_HEX64_KEYS.has(key) && OPAQUE_HEX64.test(value)) ||
+        (SAFE_OPAQUE_ID.test(value) && !OPAQUE_ID_FORBIDDEN.test(value)))
+    ) {
       return value;
     }
     return redactSensitiveText(value, maxStringLen);
@@ -596,7 +649,8 @@ function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown
   return proto === Object.prototype || proto === null;
 }
 
-function isSafeStructuredOpaqueId(value: string): boolean {
+function isSafeStructuredOpaqueId(key: string, value: string): boolean {
+  if (STRUCTURED_LOG_HEX64_KEYS.has(key) && OPAQUE_HEX64.test(value)) return true;
   if (!SAFE_STRUCTURED_OPAQUE_ID.test(value)) return false;
   if (value.includes("://")) return false;
   if (OPAQUE_SECRET_PREFIX.test(value)) return false;
@@ -617,7 +671,9 @@ function sanitizeStructuredValue(
   if (value === null || typeof value === "boolean" || typeof value === "bigint") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "string") {
-    if ((STRUCTURED_LOG_OPAQUE_KEYS.has(key) || extraOpaqueKeys?.has(key) === true) && isSafeStructuredOpaqueId(value)) {
+    const allowedOpaqueKey =
+      STRUCTURED_LOG_OPAQUE_KEYS.has(key) || STRUCTURED_LOG_HEX64_KEYS.has(key) || extraOpaqueKeys?.has(key) === true;
+    if (allowedOpaqueKey && isSafeStructuredOpaqueId(key, value)) {
       return value;
     }
     return redactSensitiveText(value, maxStringLen);
@@ -852,4 +908,306 @@ export function createServiceLogger(
   };
 
   return Object.freeze(logger);
+}
+
+const GENERIC_ERROR_NAMES: ReadonlySet<string> = new Set([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
+  "DOMException",
+  "Object",
+]);
+
+const BUILTIN_ERROR_KINDS: Readonly<Record<string, string>> = {
+  TypeError: "type_error",
+  RangeError: "range_error",
+  ReferenceError: "reference_error",
+  SyntaxError: "syntax_error",
+  URIError: "uri_error",
+  EvalError: "eval_error",
+  AggregateError: "aggregate_error",
+  DOMException: "dom_exception",
+};
+
+const PG_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
+const SYS_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,47}$/;
+const CLEAN_ERROR_IDENT = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const HTTP_STATUS_IN_TEXT = /\b(?:http(?:\/[0-9.]+)?\s+|status(?:\s+code)?[:=\s]+)([1-5]\d{2})\b/i;
+
+function scrubExtraSecrets(text: string, extraSecrets: readonly (string | undefined)[] | undefined): string {
+  if (extraSecrets === undefined || extraSecrets.length === 0) return text;
+  let out = text;
+  for (const secret of extraSecrets) {
+    if (typeof secret === "string" && secret.length > 0) {
+      out = out.replaceAll(secret, "<redacted>");
+    }
+  }
+  return out;
+}
+
+function toSafeErrorKind(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!CLEAN_ERROR_IDENT.test(trimmed)) return null;
+  const snake = trimmed
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase();
+  if (!SAFE_ERROR_CODE.test(snake) || SENSITIVE_FIELD_VALUE.test(snake) || OPAQUE_ID_FORBIDDEN.test(snake)) {
+    return null;
+  }
+  return snake;
+}
+
+function errorChain(err: unknown): readonly unknown[] {
+  const items: unknown[] = [];
+  let current: unknown = err;
+  for (let depth = 0; depth < 3 && current !== undefined && current !== null; depth += 1) {
+    items.push(current);
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as { readonly cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return items;
+}
+
+function extractHttpStatus(chain: readonly unknown[], rawMessage: string): number | undefined {
+  for (const item of chain) {
+    if (item === null || typeof item !== "object") continue;
+    const obj = item as { readonly status?: unknown; readonly statusCode?: unknown; readonly httpStatus?: unknown };
+    for (const candidate of [obj.status, obj.statusCode, obj.httpStatus]) {
+      if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 100 && candidate <= 599) {
+        return candidate;
+      }
+    }
+  }
+  const match = HTTP_STATUS_IN_TEXT.exec(rawMessage.slice(0, 512));
+  if (match !== null) {
+    const parsed = Number(match[1]);
+    if (Number.isInteger(parsed) && parsed >= 100 && parsed <= 599) return parsed;
+  }
+  return undefined;
+}
+
+function extractSqlstate(chain: readonly unknown[]): string | undefined {
+  for (const item of chain) {
+    if (item === null || typeof item !== "object") continue;
+    const code = (item as { readonly code?: unknown }).code;
+    if (typeof code === "string" && PG_SQLSTATE_PATTERN.test(code)) return code;
+  }
+  return undefined;
+}
+
+function extractSystemCode(chain: readonly unknown[]): string | undefined {
+  for (const item of chain) {
+    if (item === null || typeof item !== "object") continue;
+    const code = (item as { readonly code?: unknown }).code;
+    if (typeof code === "string" && !PG_SQLSTATE_PATTERN.test(code) && SYS_ERROR_CODE_PATTERN.test(code)) {
+      return code;
+    }
+  }
+  return undefined;
+}
+
+function extractExplicitRetryable(chain: readonly unknown[]): boolean | undefined {
+  for (const item of chain) {
+    if (item === null || typeof item !== "object") continue;
+    const obj = item as { readonly retryable?: unknown; readonly transient?: unknown };
+    if (typeof obj.retryable === "boolean") return obj.retryable;
+    if (obj.transient === true) return true;
+  }
+  return undefined;
+}
+
+function extractRawErrorMessage(err: unknown, chain: readonly unknown[]): string {
+  if (typeof err === "string") return err.trim();
+  if (err === null || err === undefined) return "";
+  if (typeof err === "object") {
+    const parts: string[] = [];
+    for (const item of chain) {
+      let piece = "";
+      if (item instanceof Error) {
+        piece = typeof item.message === "string" ? item.message.trim() : "";
+      } else if (typeof item === "string") {
+        piece = item.trim();
+      } else if (item !== null && typeof item === "object") {
+        const obj = item as { readonly message?: unknown; readonly error?: unknown };
+        if (typeof obj.message === "string") piece = obj.message.trim();
+        else if (typeof obj.error === "string") piece = obj.error.trim();
+      }
+      if (piece !== "" && !parts.some((existing) => existing.includes(piece))) {
+        parts.push(piece);
+      }
+    }
+    if (parts.length > 0) return parts.join(": ");
+    if (err instanceof Error) return "";
+  }
+  try {
+    return String(err).trim();
+  } catch {
+    return "";
+  }
+}
+
+function classifySqlstateRetryable(sqlstate: string): boolean | undefined {
+  if (
+    sqlstate.startsWith("08") ||
+    sqlstate.startsWith("53") ||
+    sqlstate === "40001" ||
+    sqlstate === "40P01" ||
+    sqlstate === "57P01" ||
+    sqlstate === "57P02" ||
+    sqlstate === "57P03" ||
+    sqlstate === "57014"
+  ) {
+    return true;
+  }
+  if (sqlstate.startsWith("22") || sqlstate.startsWith("23") || sqlstate === "42501" || sqlstate === "42P01" || sqlstate === "42601") {
+    return false;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts a human-readable, redacted structured error description for operational and alert logs.
+ *
+ * Never collapses an error with a real message into bare `"Error"`: always returns a low-cardinality
+ * `snake_case` `error_kind` plus a bounded, `redactSensitiveText`-sanitized `error_message` (stripping
+ * URL paths/userinfo/query strings, API keys, tokens, emails, IPs, and wallets), along with optional
+ * `http_status` and `retryable` metadata when determinable.
+ */
+export function describeErrorForLog(err: unknown, options: DescribeErrorForLogOptions = {}): DescribedLogError {
+  const maxMessageLen =
+    typeof options.maxMessageLen === "number" && Number.isFinite(options.maxMessageLen) && options.maxMessageLen >= 16
+      ? Math.min(Math.floor(options.maxMessageLen), 4_096)
+      : 240;
+  const chain = errorChain(err);
+  const rawMessage = extractRawErrorMessage(err, chain);
+  const httpStatus = extractHttpStatus(chain, rawMessage);
+  const sqlstate = extractSqlstate(chain);
+  const sysCode = extractSystemCode(chain);
+  const explicitRetryable = extractExplicitRetryable(chain);
+
+  const errName = err instanceof Error && typeof err.name === "string" ? err.name.trim() : "";
+  const ctorName =
+    err !== null && typeof err === "object" && typeof (err as { readonly constructor?: { readonly name?: unknown } }).constructor?.name === "string"
+      ? (err as { readonly constructor: { readonly name: string } }).constructor.name.trim()
+      : "";
+  const kindProp =
+    err !== null && typeof err === "object" && typeof (err as { readonly kind?: unknown }).kind === "string"
+      ? (err as { readonly kind: string }).kind.trim()
+      : "";
+
+  const isTimeout =
+    errName === "TimeoutError" ||
+    errName === "AbortError" ||
+    errName === "WithinTimeout" ||
+    sysCode === "ETIMEDOUT" ||
+    sysCode === "UND_ERR_CONNECT_TIMEOUT" ||
+    sysCode === "UND_ERR_HEADERS_TIMEOUT" ||
+    sysCode === "UND_ERR_BODY_TIMEOUT" ||
+    /\b(?:timed?\s*out|timeout|took longer than)\b/i.test(rawMessage);
+
+  const isRateLimited =
+    httpStatus === 429 ||
+    kindProp === "rate_limited" ||
+    /\b(?:rate[_\s-]*limit(?:ed)?|too many requests)\b/i.test(rawMessage);
+
+  let errorKind: string;
+  let retryable: boolean | undefined = explicitRetryable;
+
+  if (isTimeout) {
+    errorKind = "timeout";
+    retryable = retryable ?? true;
+  } else if (isRateLimited) {
+    errorKind = "rate_limited";
+    retryable = retryable ?? true;
+  } else if (httpStatus !== undefined) {
+    errorKind = `http_${httpStatus}`;
+    if (retryable === undefined) {
+      if (httpStatus === 408 || httpStatus >= 500) retryable = true;
+      else if (httpStatus >= 400) retryable = false;
+    }
+  } else if (sqlstate !== undefined) {
+    errorKind = `pg_${sqlstate.toLowerCase()}`;
+    retryable = retryable ?? classifySqlstateRetryable(sqlstate);
+  } else if (
+    sysCode?.includes("TLS") === true ||
+    sysCode?.includes("CERT") === true ||
+    /\b(?:tls|ssl|cert(?:ificate)?|x509)\b/i.test(rawMessage)
+  ) {
+    errorKind = "tls_error";
+    retryable = retryable ?? false;
+  } else if (
+    sysCode === "ENOTFOUND" ||
+    sysCode === "EAI_AGAIN" ||
+    /\b(?:dns|enotfound|eai_again|getaddrinfo|could not resolve)\b/i.test(rawMessage)
+  ) {
+    errorKind = "dns_error";
+    retryable = retryable ?? true;
+  } else if (
+    sysCode === "ECONNRESET" ||
+    sysCode === "ECONNREFUSED" ||
+    sysCode === "EPIPE" ||
+    sysCode === "EHOSTUNREACH" ||
+    sysCode === "ENETUNREACH" ||
+    sysCode === "UND_ERR_SOCKET" ||
+    /\b(?:socket hang up|econnreset|econnrefused|network connection lost|fetch failed|connection closed|connection reset|connection refused|unreachable|broken pipe|network error)\b/i.test(
+      rawMessage,
+    )
+  ) {
+    errorKind = "network_error";
+    retryable = retryable ?? true;
+  } else {
+    const customCandidate =
+      !GENERIC_ERROR_NAMES.has(errName) && errName !== ""
+        ? toSafeErrorKind(errName)
+        : !GENERIC_ERROR_NAMES.has(ctorName) && ctorName !== ""
+          ? toSafeErrorKind(ctorName)
+          : null;
+    const safeKindProp = kindProp !== "" ? toSafeErrorKind(kindProp) : null;
+    if (customCandidate !== null) {
+      if (safeKindProp !== null) {
+        const stem = customCandidate.endsWith("_error") ? customCandidate.slice(0, -"_error".length) : customCandidate;
+        const combined = `${stem}_${safeKindProp}`;
+        errorKind = SAFE_ERROR_CODE.test(combined) ? combined : customCandidate;
+      } else {
+        errorKind = customCandidate;
+      }
+    } else if (BUILTIN_ERROR_KINDS[errName] !== undefined) {
+      errorKind = BUILTIN_ERROR_KINDS[errName]!;
+    } else if (BUILTIN_ERROR_KINDS[ctorName] !== undefined) {
+      errorKind = BUILTIN_ERROR_KINDS[ctorName]!;
+    } else if (err instanceof Error) {
+      errorKind = "unexpected_error";
+    } else if (typeof err === "string") {
+      errorKind = "thrown_string";
+    } else {
+      errorKind = "unknown_error";
+    }
+  }
+
+  let errorMessage = "";
+  if (rawMessage !== "") {
+    const scrubbed = scrubExtraSecrets(rawMessage, options.extraSecrets);
+    errorMessage = redactSensitiveText(scrubbed, maxMessageLen);
+  }
+  if (errorMessage === "" || errorMessage === "Error") {
+    if (httpStatus !== undefined) errorMessage = `HTTP ${httpStatus} error`;
+    else if (sqlstate !== undefined) errorMessage = `PostgreSQL error ${sqlstate}`;
+    else errorMessage = errorKind.replaceAll("_", " ");
+  }
+
+  return {
+    error_kind: errorKind,
+    error_message: errorMessage,
+    ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
+    ...(retryable !== undefined ? { retryable } : {}),
+  };
 }

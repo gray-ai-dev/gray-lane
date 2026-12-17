@@ -1,10 +1,10 @@
 import { ApiError } from "@gray/errors";
 import type { GatewayConfig } from "@gray/config/gateway";
-import { compareUtf8 } from "@gray/json";
+import { compareUtf8, get, type Json } from "@gray/json";
 import { LANE_PROTOCOLS } from "@gray/lane";
 import { type CanonicalRequest, type Protocol, endpointPath, hasMediaInput, isGeneration, reasoningRequested, structured } from "@gray/protocol";
 import { protocolTitle } from "@gray/translation";
-import { laneServedKey } from "@gray/snapshot";
+import { type ChatCapField, laneServedKey, routeTakesTraffic } from "@gray/snapshot";
 import { PRESETS, type Preference } from "@gray/routing";
 import { awaitsMode, laneModel, tierAdmitted } from "./preference.ts";
 import { namesOnly, chatFor, type GatewaySnapshot, isVideoOfferRoutable, type ModeCapabilities, type RouteRecord, routeServes, takesTraffic } from "./snapshot.ts";
@@ -33,7 +33,7 @@ const GENERATION: readonly Protocol[] = ["open_ai_chat", "open_ai_responses", "a
  * same, `retry-after` and all: this address may serve it again soon.
  */
 export function noProvider(model: string, atLane: boolean): ApiError {
-  const lane = atLane ? " This model is also served at Gray's confidential VM address; the console shows it." : "";
+  const lane = atLane ? " This model is also served at Gray's main API address (check your API keys page for the base URL)." : "";
   return new ApiError(503, "no_available_provider")
     .withMessage(`No verified provider can serve \`${model}\` right now. Gray re-checks providers continuously; retry in a minute, or choose another model.${lane}`)
     .withMeta("limit_source", "provider_availability")
@@ -48,10 +48,21 @@ export function noProvider(model: string, atLane: boolean): ApiError {
  * model out meanwhile (catalog.ts `listedIn`). Nothing of the provider or of what keeps it out is said.
  */
 export function noProviderUndated(model: string, atLane: boolean): ApiError {
-  const lane = atLane ? " This model is also served at Gray's confidential VM address; the console shows it." : "";
+  const lane = atLane ? " This model is also served at Gray's main API address (check your API keys page for the base URL)." : "";
   return new ApiError(503, "no_available_provider")
     .withMessage(`No verified provider can serve \`${model}\` right now, and Gray cannot say when one will. Choose another model, or retry later.${lane}`)
     .withMeta("limit_source", "provider_availability");
+}
+
+/**
+ * 503 `region_unavailable` naming the workspace's active region restriction and requested model, linked to Workspace
+ * settings (`/app/settings/workspace`).
+ */
+export function regionUnavailableError(model: string, region: string): ApiError {
+  const scoped = region !== "" && region !== "any" ? ` (\`${region}\`)` : "";
+  return new ApiError(503, "region_unavailable").withMessage(
+    `Your workspace's region restriction${scoped} excludes all providers currently serving \`${model}\`. Change your workspace region setting to allow other regions, or choose another model.`,
+  );
 }
 
 const quoted = (word: string) => `\`${word}\``;
@@ -64,7 +75,7 @@ const quoted = (word: string) => `\`${word}\``;
 export function modeRequired(model: string): ApiError {
   return new ApiError(400, "routing_mode_required")
     .withMessage(
-      `The model \`${model}\` is served only by routes that a request uses when it names a routing mode, and this request names none. Send a mode (${PRESETS.slice(0, -1).map(quoted).join(", ")} or ${quoted(PRESETS.at(-1)!)}) in the \`x-gray-routing\` header, for example \`{"mode":"standard"}\`.`,
+      `The model \`${model}\` is only served when a routing mode is specified, and this request specifies none. Send a mode (${PRESETS.slice(0, -1).map(quoted).join(", ")}, or ${quoted(PRESETS.at(-1)!)}) in the \`x-gray-routing\` header, for example \`{"mode":"standard"}\`.`,
     )
     .withMeta("modes", [...PRESETS]);
 }
@@ -144,6 +155,78 @@ export function missingCapability(model: string, protocol: Protocol, routes: rea
     .withMeta("capabilities", names)
     .withMeta("combination", true)
     .withHelp("models");
+}
+
+/** Presence of the two Chat Completions output-cap fields on a client body (`max_tokens`, `max_completion_tokens`). */
+export interface ChatCapPresence {
+  readonly hasMaxTokens: boolean;
+  readonly hasMaxCompletionTokens: boolean;
+}
+
+/** Reads whether a parsed request body declares `max_tokens` and/or `max_completion_tokens`. */
+export function chatCapPresenceOf(body: Json): ChatCapPresence {
+  return {
+    hasMaxTokens: get(body, "max_tokens") !== undefined,
+    hasMaxCompletionTokens: get(body, "max_completion_tokens") !== undefined,
+  };
+}
+
+/**
+ * Whether a Chat Completions route whose verification proved only one output-cap field (`chatCapField`) can carry a
+ * confidential-entry body without renaming under `gray-lane-rewrites-v1`.
+ */
+export function chatCapFieldMatches(capField: ChatCapField | undefined, presence: ChatCapPresence): boolean {
+  if (capField === undefined) return true;
+  return capField === "max_tokens" ? !presence.hasMaxCompletionTokens : !presence.hasMaxTokens && presence.hasMaxCompletionTokens;
+}
+
+/**
+ * `missingCapability`-style 400 `unsupported_parameter` when every live Chat Completions route for `model` on the
+ * confidential entry rejects the caller's output-cap field without renaming (`chatCapField`). Returns `null` for
+ * non-Chat requests, empty route sets, or when at least one route accepts `presence`.
+ */
+export function incompatibleChatCapField(
+  model: string,
+  protocol: Protocol,
+  routes: readonly Pick<RouteRecord, "chatCapField">[],
+  presence: ChatCapPresence,
+): ApiError | null {
+  if (protocol !== "open_ai_chat" || routes.length === 0) return null;
+  if (routes.some((r) => chatCapFieldMatches(r.chatCapField, presence))) return null;
+  const fields = new Set<ChatCapField>();
+  for (const r of routes) {
+    if (r.chatCapField !== undefined) fields.add(r.chatCapField);
+  }
+  if (fields.size === 1 && fields.has("max_tokens")) {
+    return new ApiError(400, "unsupported_parameter")
+      .withMessage(
+        `The provider for \`${model}\` takes \`max_tokens\`; send \`max_tokens\` instead of \`max_completion_tokens\`, or choose another model.`,
+      )
+      .withParam("max_completion_tokens")
+      .withHelp("docs");
+  }
+  if (fields.size === 1 && fields.has("max_completion_tokens")) {
+    if (presence.hasMaxTokens) {
+      return new ApiError(400, "unsupported_parameter")
+        .withMessage(
+          `The provider for \`${model}\` takes \`max_completion_tokens\`; send \`max_completion_tokens\` instead of \`max_tokens\`, or choose another model.`,
+        )
+        .withParam("max_tokens")
+        .withHelp("docs");
+    }
+    return new ApiError(400, "unsupported_parameter")
+      .withMessage(
+        `The provider for \`${model}\` requires \`max_completion_tokens\`; include \`max_completion_tokens\`, or choose another model.`,
+      )
+      .withParam("max_completion_tokens")
+      .withHelp("docs");
+  }
+  return new ApiError(400, "unsupported_parameter")
+    .withMessage(
+      `No provider for \`${model}\` accepts both \`max_tokens\` and \`max_completion_tokens\` together; send only one of them, or choose another model.`,
+    )
+    .withParam("max_completion_tokens")
+    .withHelp("docs");
 }
 
 const ANTHROPIC_VENDOR_PREFIX = "anthropic/";
@@ -241,6 +324,7 @@ export function unrouted(
   preference?: Preference,
   laneVideoV25Wire: GatewayConfig["laneVideoV25Wire"] = "on",
   suggestFrom?: SuggestionScope,
+  laneChatCap?: ChatCapPresence,
 ): ApiError {
   const model = request.model;
   // Whether Gray's confidential VM serves the model on this API there (`laneModel`): a pause here says so, and a model
@@ -276,6 +360,20 @@ export function unrouted(
     ].sort(compareUtf8);
     const missing = missingCapability(model, protocol, here, request, mediaUnknown, elsewhere);
     if (missing !== null) return missing;
+    if (laneChatCap !== undefined) {
+      const hasDownCompatible = servingUnexpired.some(
+        (r) =>
+          r.availabilityDown === true &&
+          routeTakesTraffic(r.expiresAt, r.trafficUntil, nowMs) &&
+          isVideoOfferRoutable(r, { laneVideoV25Wire }) &&
+          reaches(r) &&
+          chatCapFieldMatches(r.chatCapField, laneChatCap),
+      );
+      if (!hasDownCompatible) {
+        const capError = incompatibleChatCapField(model, protocol, here, laneChatCap);
+        if (capError !== null) return capError;
+      }
+    }
     // A mode would let a live route here serve, and no unexpired route here serves without one: a route the request may
     // use that is resting or out of traffic for now keeps the answer a pause.
     if (preference !== undefined && here.some((r) => awaitsMode(preference, r)) && !unexpired.some((r) => reaches(r) && isVideoOfferRoutable(r, { laneVideoV25Wire }) && tierAdmitted(preference, r))) return modeRequired(model);

@@ -180,6 +180,7 @@ export const FAILURE_CLASSES: ReadonlySet<StackAttemptClass> = new Set<StackAtte
   "forbidden",
   "billing",
   "restricted",
+  "account_block",
   "window_exhausted",
   "rate_limit",
   "overloaded",

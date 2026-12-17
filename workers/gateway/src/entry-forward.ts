@@ -136,7 +136,7 @@ export async function takeEntryMark(request: Request, cfg: Pick<GatewayConfig, "
  */
 export function entryForwardInvalid(): ApiError {
   return new ApiError(502, "entry_forward_invalid")
-    .withMessage("Gray could not verify the internal forward from its confidential entry. Retry in a moment.")
+    .withMessage("Gray could not verify an internal request forward. Retry in a moment.")
     .withHelp(null)
     .withRetryAfter(5n);
 }
@@ -334,7 +334,7 @@ export function entryAnswerUsable(answer: Response): boolean {
 
 /** What the client is told when the forward to the entry failed or got no answer to pass on: nothing was charged. */
 export function entryUnreachable(): ApiError {
-  return new ApiError(502, "upstream_unavailable").withMessage("Gray could not reach its confidential entry for this request. You are not charged for it; retry.");
+  return new ApiError(502, "upstream_unavailable").withMessage("Gray could not reach its API backend for this request. You are not charged for it; retry.");
 }
 
 /**

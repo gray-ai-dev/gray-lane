@@ -466,6 +466,7 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
       gauge,
       evidence: run.facts.privatePoolId !== null ? null : (run.traffic?.buffer.wire() ?? null),
       delivery,
+      laneLog: run.lane === null ? null : laneSafeLog,
     });
     // The relay's outcome report closes the request here, in the same `waitUntil` (design v2 §C.10), after the
     // receipt (F2 D31): both are metadata that may fail without changing what the client already got.

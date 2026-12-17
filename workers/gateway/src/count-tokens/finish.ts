@@ -8,7 +8,7 @@ import { notWritten } from "@gray/content";
 import { stackBodyDigest } from "@gray/lane";
 import { platformTimers } from "../client.ts";
 import { confidentialContent } from "../content.ts";
-import { addReceiptEvents, bodyHashOf, laneSafeRecord } from "../lane/hooks.ts";
+import { addReceiptEvents, bodyHashOf, laneSafeLog, laneSafeRecord } from "../lane/hooks.ts";
 import { bindLateInners } from "../lane/peer-inner.ts";
 import { peerRelayKeysOf, persistReceipts, retentionOf } from "../lane/receipts.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
@@ -50,6 +50,7 @@ export function scheduleFinish(run: CountRunCore, record: RequestRecord, finishe
         content: lane === null ? notWritten("withheld", null) : confidentialContent(),
         service: run.deps.service,
         delivery,
+        laneLog: lane === null ? null : laneSafeLog,
       });
       // The lane's sinks buffer (lane/remote/sinks.ts): the count's point exists only from the record on, so the
       // flush goes after it, as in inference/record.ts and apis/record.ts. `deps.sinks` is the request's

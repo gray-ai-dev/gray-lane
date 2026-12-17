@@ -8,7 +8,7 @@ import { ApiError, CLIENT_LEFT_PARTIAL_CODE, CLIENT_LEFT_UNREAD_CODE } from "@gr
 import { AFTER_CLIENT_LEFT_MS, platformTimers } from "../client.ts";
 import { confidentialContent } from "../content.ts";
 import { countKeyRate } from "../key-rate.ts";
-import { bodyHashOf, laneSafeRecord } from "../lane/hooks.ts";
+import { bodyHashOf, laneSafeLog, laneSafeRecord } from "../lane/hooks.ts";
 import { entryRefusalReasonOf } from "../lane/observability.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
@@ -186,7 +186,8 @@ export function record(run: ApiRunCore, status: number, outcome: RequestOutcome,
             }
           : { ...safe, billing: run.billing, releaseReason: run.releaseReason }
         : safe;
-    await emitRecord({ record: ended, sinks, content: confidentialContent(), service: run.deps.service, evidence: run.traffic.buffer.wire(), delivery });
+    // A model API runs only at the entry (ApiRunCore.lane is never null): its record's lines are the entry's.
+    await emitRecord({ record: ended, sinks, content: confidentialContent(), service: run.deps.service, evidence: run.traffic.buffer.wire(), delivery, laneLog: laneSafeLog });
     await receipt;
     // The lane's sinks buffer: the request's point and service events exist from here on (lane/remote/sinks.ts).
     await flushSinks(run.deps.sinks as unknown as { flush?: () => Promise<unknown> }, run.requestId);

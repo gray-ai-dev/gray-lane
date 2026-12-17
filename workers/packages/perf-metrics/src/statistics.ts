@@ -141,12 +141,13 @@ export function decayFactor(weight: number, at: number | null, nowMs: number, ha
 }
 
 /**
- * The factor of a merge for a group that also decays below its floor (the throughput group once it has counted `floor`
- * samples): as `decayFactor` while the decayed weight stays at or above the floor (the same code path, the same factor),
- * else the larger of that decay and the floor's own weight decayed by `floorHalfLifeMs`. So the weight after a gap `e` is
- * `max(W × 2^(−e/halfLife), min(W, floor) × 2^(−e/floorHalfLife))`: at or below the floor it decays by `floorHalfLifeMs`
- * alone, never held there; never below `least` (or the weight, if less), so a group idle for days keeps a few samples of
- * its old speed against the next one. 1 with no time since the last merge or no weight.
+ * The factor of a merge for a group that also decays below its floor (the throughput and TTFT groups once each has
+ * counted `floor` samples): as `decayFactor` while the decayed weight stays at or above the floor (the same code path,
+ * the same factor), else the larger of that decay and the floor's own weight decayed by `floorHalfLifeMs`. So the
+ * weight after a gap `e` is `max(W × 2^(−e/halfLife), min(W, floor) × 2^(−e/floorHalfLife))`: at or below the floor it
+ * decays by `floorHalfLifeMs` alone, never held there; never below `least` (or the weight, if less), so a group idle
+ * for days keeps a few samples of its old distribution against the next one. 1 with no time since the last merge or no
+ * weight.
  */
 export function decayFactorBelowFloor(weight: number, at: number | null, nowMs: number, halfLifeMs: number, floor: number, floorHalfLifeMs: number, least = 0): number {
   const elapsed = at === null ? 0 : Math.max(0, nowMs - at);

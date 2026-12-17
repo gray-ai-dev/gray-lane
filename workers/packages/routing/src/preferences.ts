@@ -206,6 +206,49 @@ const UNRESOLVED: Resolution = { known: [], opted: [], resolved: false };
 
 /** The fields of `Preference` serde reads: the preference's members of `ROUTING_HEADER`, none a routing parameter's name. */
 export const PREFERENCE_FIELDS = ["order", "only", "ignore", "allow_fallbacks", "sort", "max_price", "affinity", "relay_changes", "trusted_hosts", "verifiable", "price_overflow"] as const;
+export type PreferenceField = (typeof PREFERENCE_FIELDS)[number];
+
+/**
+ * Rollout state of each `PREFERENCE_FIELDS` member for persisted routing defaults (`control_routing_defaults`,
+ * stored by `gray-console` and read fail-closed by every deployed Workers gateway and TEE lane entry):
+ *
+ * - `"live"`: every deployed production and staging TEE lane entry already ships the parser for this field,
+ *   so `gray-console` may persist it in `control_routing_defaults` (`PUT /api/v1/keys/{id}/routing`,
+ *   `PUT /api/v1/preferences/routing`).
+ * - `"entry_pending"`: `@gray/routing` parses this field (for per-request headers/bodies and for building
+ *   and testing the next lane entry image), but at least one deployed TEE lane entry predates it. `gray-console`
+ *   refuses persisting it in `control_routing_defaults` (400 `routing_invalid`) until the lane entry release
+ *   carrying the parser has rolled out to staging and production, after which a follow-up PR flips it to `"live"`.
+ *
+ * The mapped type makes adding a member to `PREFERENCE_FIELDS` without classifying its lane-entry rollout state
+ * a compile-time error. Entries-before-console ordering rule (2026-12-16, after R14 entries returned 503
+ * `routing_default_invalid` on `price_overflow` stored before R15 rolled out):
+ *   1. PR 1 (entries first): add the field to `PREFERENCE_FIELDS` with `"entry_pending"` here; entries and the
+ *      Workers gateway parse it, while `gray-console` refuses storing it in `control_routing_defaults`.
+ *   2. Roll out the TEE lane entry release carrying PR 1 to staging and production.
+ *   3. PR 2 (console writer): flip the field to `"live"` here, update the deployed-entry release pin in
+ *      `workers/packages/routing/test/routing-default-lane-contract.test.ts`, and enable any console UI controls.
+ */
+export type StoredDefaultFieldRollout = "live" | "entry_pending";
+
+export const STORED_DEFAULT_FIELD_ROLLOUT: { readonly [K in PreferenceField]: StoredDefaultFieldRollout } = Object.freeze({
+  order: "live",
+  only: "live",
+  ignore: "live",
+  allow_fallbacks: "live",
+  sort: "live",
+  max_price: "live",
+  affinity: "live",
+  relay_changes: "live",
+  trusted_hosts: "live",
+  verifiable: "live",
+  price_overflow: "live",
+});
+
+/** Subset of `PREFERENCE_FIELDS` already live on every deployed TEE lane entry and storable by `gray-console`. */
+export const LANE_LIVE_ROUTING_DEFAULT_FIELDS: readonly PreferenceField[] = Object.freeze(
+  PREFERENCE_FIELDS.filter((field) => STORED_DEFAULT_FIELD_ROLLOUT[field] === "live"),
+);
 
 /**
  * The member that keeps a request to trusted hosts, and its earlier name (phase 1 of the rename, 2026-12-15). Both read
@@ -546,6 +589,32 @@ export class Preference {
    */
   static parseDefault(stored: string): Preference | "routing_default_invalid" {
     return Preference.readText(stored) ?? "routing_default_invalid";
+  }
+
+  /**
+   * Parses a routing default that `gray-console` is about to persist in `control_routing_defaults`.
+   * Applies the same strict parser as `Preference.parseDefault`, plus the lane-entry rollout allowlist
+   * (`STORED_DEFAULT_FIELD_ROLLOUT`): any field marked `"entry_pending"` is refused until every deployed
+   * TEE lane entry understands it, preventing 503 `routing_default_invalid` on older entries while keeping
+   * entry-side `parseDefault` / `parseKeyDefault` fail-closed on unknown fields.
+   */
+  static parseStorableDefault(
+    stored: string,
+    rollout: Readonly<Record<PreferenceField, StoredDefaultFieldRollout>> = STORED_DEFAULT_FIELD_ROLLOUT,
+  ): Preference | "routing_default_invalid" {
+    let value: Json;
+    try {
+      value = parseStrict(stored);
+    } catch {
+      return "routing_default_invalid";
+    }
+    if (!isObject(value)) return "routing_default_invalid";
+    for (const key of Object.keys(value)) {
+      if (!Object.hasOwn(rollout, key) || rollout[key as PreferenceField] !== "live") {
+        return "routing_default_invalid";
+      }
+    }
+    return Preference.read(value) ?? "routing_default_invalid";
   }
 
   /**

@@ -2,11 +2,11 @@
   "schema": "gray-public-source/1",
   "image": "gray-lane",
   "image_repository": "ghcr.io/gray-ai-dev/gray-lane",
-  "image_ref": "ghcr.io/gray-ai-dev/gray-lane@sha256:f849dece2f1e6f0dc177ce6bb79ad0889af7f907cc4d9e0632a8dc1c1122a3ca",
-  "tag": "2026.12.16-b2631ac6270f",
-  "version": "2026.12.16",
-  "commit": "b2631ac6270fd277c9130befa05b7ec3223bfb2a",
-  "commit_time": 1797438059,
+  "image_ref": "ghcr.io/gray-ai-dev/gray-lane@sha256:efcd7ecbf66ef9a132b753cc4db2bc65ece4e46758446c1b7a728ca7d97dfa27",
+  "tag": "2026.12.17-cd96b899753d",
+  "version": "2026.12.17",
+  "commit": "cd96b899753d9e3fd5f850ff038a1122f23a030c",
+  "commit_time": 1797499637,
   "files": 849,
   "npm_packages_bundled": 52
 }

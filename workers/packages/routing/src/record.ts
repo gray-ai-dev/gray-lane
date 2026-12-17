@@ -11,7 +11,7 @@
  */
 import { availabilityOutcome, BUFFERED, countOutcome, estimateWindow, isBufferedPoint, textSumsEmpty, TTFT_STATES, type BufferedFigures, type BufferedPoint } from "@gray/perf-metrics";
 import * as streamedText from "@gray/perf-metrics/text";
-import { TPS_FLOOR_HALF_LIFE_MS, TPS_FLOOR_MIN_WEIGHT, type RecordDelta, type RecordEstimation, type RecordParams, type RecordSummary, type LongRecord, type ScoringSummary, type SummaryEstimate } from "./utility-types.ts";
+import { TPS_FLOOR_HALF_LIFE_MS, TPS_FLOOR_MIN_WEIGHT, TTFT_FLOOR_HALF_LIFE_MS, TTFT_FLOOR_MIN_WEIGHT, type RecordDelta, type RecordEstimation, type RecordParams, type RecordSummary, type LongRecord, type ScoringSummary, type SummaryEstimate } from "./utility-types.ts";
 
 export { bucketValue, ttftBucket } from "@gray/perf-metrics";
 import type { AttemptTtftMs } from "@gray/perf-metrics";
@@ -65,8 +65,9 @@ export function addAttempt(delta: RecordDelta, success: boolean | null, measure:
  * left as it is.
  *
  * Each group the delta has something for (availability `s` or `f`, throughput `n`, TTFT a bucket) is decayed over the
- * time since its own last merge by its own half-life, never below its floor in that decay (a throughput group that has
- * counted `floorTps` samples also decays below its floor, by `TPS_FLOOR_HALF_LIFE_MS`), then the delta is added and its `at`
+ * time since its own last merge by its own half-life, never below its floor in that decay (throughput and TTFT groups
+ * that have counted their floor of samples also decay below their floor, by `TPS_FLOOR_HALF_LIFE_MS` and
+ * `TTFT_FLOOR_HALF_LIFE_MS`), then the delta is added and its `at`
  * becomes the later of its own and `atMs` (a root clock that went back never moves it back, so a later merge never
  * carries an earlier `at` and the collector orders a root's summaries by it); the other groups, their `at` too, are left
  * as they are. The cumulative counts grow by the delta's samples and the record takes `params.version`. An empty delta
@@ -75,7 +76,13 @@ export function addAttempt(delta: RecordDelta, success: boolean | null, measure:
  */
 export function mergeDelta(record: LongRecord, delta: RecordDelta, atMs: number, params: RecordParams): LongRecord {
   if (deltaEmpty(delta)) return record;
-  const { avail, tps, ttft, ttftCount, tpsCount } = streamedText.mergeDecayed(record, delta, atMs, { ...params, floorHalfLifeTpsMs: TPS_FLOOR_HALF_LIFE_MS, floorMinTps: TPS_FLOOR_MIN_WEIGHT });
+  const { avail, tps, ttft, ttftCount, tpsCount } = streamedText.mergeDecayed(record, delta, atMs, {
+    ...params,
+    floorHalfLifeTpsMs: TPS_FLOOR_HALF_LIFE_MS,
+    floorMinTps: TPS_FLOOR_MIN_WEIGHT,
+    floorHalfLifeTtftMs: TTFT_FLOOR_HALF_LIFE_MS,
+    floorMinTtft: TTFT_FLOOR_MIN_WEIGHT,
+  });
   return { v: 1, params: params.version, avail, tps, ttft, ttftCount, tpsCount, ...(record.est === undefined ? {} : { est: record.est }) };
 }
 

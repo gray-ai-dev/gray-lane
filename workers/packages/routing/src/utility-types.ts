@@ -114,6 +114,24 @@ export const TPS_FLOOR_HALF_LIFE_MS = 43_200_000;
  */
 export const TPS_FLOOR_MIN_WEIGHT = 3;
 
+/**
+ * The half-life of a TTFT group's weight below its floor (`floorTtft`), once the group has counted `floorTtft` samples
+ * in all: 12 h, beside `halfLifeTtftMs` (1 h), symmetric with `TPS_FLOOR_HALF_LIFE_MS`. Above the floor the group decays
+ * by the 1 h half-life and never below the floor in one merge; below it, it decays by this one, so a stale TTFT
+ * histogram on a sparse or paused route fades instead of remaining pinned at weight 50 while dense traffic stays on the
+ * 1 h decay alone, bit for bit. A constant, not a record parameter: the configure wire and the stored record do not
+ * carry it.
+ */
+export const TTFT_FLOOR_HALF_LIFE_MS = 43_200_000;
+
+/**
+ * The least weight that decay below the floor leaves a TTFT group: 3 samples (or the group's weight, if less), symmetric
+ * with `TPS_FLOOR_MIN_WEIGHT`. Without it a route idle for days decays to almost nothing and one outlier sample alone
+ * becomes its p50 and p90; with it that sample weighs against 3 samples of the prior histogram until normal samples
+ * arrive. Dense traffic never reaches it (it acts below the floor only).
+ */
+export const TTFT_FLOOR_MIN_WEIGHT = 3;
+
 /** The operator's routing policy as the snapshot carries it (docs "Configuration"); version 0: no row, the defaults. */
 export interface RoutingPolicy {
   readonly version: number;

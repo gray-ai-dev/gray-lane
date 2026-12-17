@@ -8,8 +8,21 @@
 import type { Origins } from "./api-error.ts";
 import { CLIENT_DISCONNECT_CODES, CLIENT_DISCONNECT_SPECS } from "./disconnect-codes.ts";
 
+/** Every Help target `helpSentence` accepts, exported so frontend route parity tests verify every Console URL. */
+export const HELP_TARGETS = [
+  "keys",
+  "credits",
+  "models",
+  "docs",
+  "provider_setup",
+  "workspace_settings",
+  "pools",
+  "team",
+  "keys_and_models",
+] as const;
+
 /** Where a caller can fix what an error describes, rendered as a sentence with its URL (`Help`). */
-export type Help = "keys" | "credits" | "models" | "docs" | "provider_setup";
+export type Help = (typeof HELP_TARGETS)[number];
 
 /**
  * The sentence a help link is rendered as (`Help::sentence`): the console's pages on the console's origin,
@@ -28,6 +41,14 @@ export function helpSentence(help: Help, origins: Origins): string {
       return `API reference: ${console}/app/docs.`;
     case "provider_setup":
       return `Provider setup: ${console}/provider/onboarding.`;
+    case "workspace_settings":
+      return `Manage workspace settings at ${console}/app/settings/workspace.`;
+    case "pools":
+      return `Manage private pools at ${console}/app/pools.`;
+    case "team":
+      return `Manage team roles at ${console}/app/team.`;
+    case "keys_and_models":
+      return `Manage API key settings at ${console}/app/keys, or browse models at ${console}/app/models.`;
   }
 }
 
@@ -40,8 +61,8 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["card_keys_frozen"], "API keys for this workspace are frozen because of an unresolved card payment dispute. Check the Keys or Credits page in the console, or contact support to restore access.", "keys"],
   [["api_key_revoked"], "This API key was revoked and cannot be used again. Create a new key.", "keys"],
   [["api_key_expired"], "This API key has expired. Create a new key.", "keys"],
-  [["api_key_owner_viewer"], "The owner of this API key has the Viewer role in its workspace, and Viewers cannot use API keys. A workspace Owner or Admin can change the role.", null],
-  [["model_scope_denied"], "This API key is not allowed to call this model. Use a key whose model scope includes it, or change the key's scope.", "keys"],
+  [["api_key_owner_viewer"], "The owner of this API key has the Viewer role in this workspace, and Viewers cannot use API keys. A workspace Owner or Admin can update their role on the Team page, or use a key owned by a Member, Admin, or Owner.", "team"],
+  [["model_scope_denied"], "This API key's model scope does not include this model. Edit this key to allow the model (under Edit > More options > Model access), or use another key.", "keys"],
   [["query_credentials_unsupported"], "API keys in the URL (`?key=`) are refused because URLs are logged. Send the key in a header: `x-goog-api-key: <key>` or `Authorization: Bearer <key>`.", null],
   [["auth_snapshot_expired"], "Gray cannot check API keys at the moment because its configuration is being refreshed. Retry in a few seconds.", null],
   [["key_rate_limit"], "This API key reached its requests-per-minute limit. Retry after the time in `retry-after`, or raise the key's limit.", "keys"],
@@ -77,20 +98,20 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["continuation_lookup_unavailable"], "Gray could not look up the response this request continues. Retry in a moment.", null],
   [["tool_call_id_lookup_unavailable"], "Gray could not look up the tool calls this request sends back, so no provider was asked. Retry in a moment.", null],
   [["count_tokens_request_rejected"], "The provider refused to count tokens for this request. Check the request body.", "docs"],
-  [["count_tokens_translation_unsupported"], "Token counting is not available for this model through this API. Count tokens through an API that serves the model natively.", null],
+  [["count_tokens_translation_unsupported"], "Token counting is not available for this model through this API. Count tokens through an API that serves the model natively.", "models"],
   [["count_tokens_unsupported"], "Token counting is not available for this model: none of its providers counts tokens.", null],
   [["count_tokens_unavailable"], "The provider could not count tokens for this request. Retry in a moment.", null],
   [["routing_invalid"], "The routing preference or the routing parameters (`provider` or `routing` in the body, or the `x-gray-routing` header) are not valid. Check their fields.", "docs"],
   [["routing_ambiguous"], "The routing preference or the routing parameters were sent twice: `provider` in the body and preference fields in the `x-gray-routing` header, or `routing` in the body and routing parameters in that header. Send each once.", "docs"],
-  [["routing_default_invalid"], "A stored routing default of this key or workspace can no longer be read. Save it again in the console.", null],
-  [["routing_unknown_provider"], "The routing preference names a provider that does not exist. Check the provider ids.", "models"],
-  [["routing_filter_excluded_all"], "The routing preference (`only` or `ignore`) excludes every provider that can serve this request.", "models"],
-  [["client_not_accepted"], "No available provider for this model accepts requests from this client application.", "models"],
-  [["routing_max_price_excluded_all"], "No provider of this model is priced within `max_price`. Raise the limit or choose another model.", "models"],
-  [["routing_mode_required"], "This model is served only by routes that a request uses when it names a routing mode. Send a mode (`interactive`, `autonomous`, `standard` or `flex`) in the `x-gray-routing` header.", "docs"],
-  [["routing_reference_price_unavailable"], "This model has no reference price yet, so `max_price_multiple` cannot be applied to it. Remove `max_price_multiple`, or choose another model.", "docs"],
-  [["verifiable_routes_at_lane"], "The routing preference `trusted_hosts: true` keeps the request to trusted hosts, which are reached only through Gray's confidential VM address, not this one. Send the request to that address; the console shows it.", "docs"],
-  [["verifiable_routes_unavailable"], "No route to a trusted host serves this model on this API. Routes to trusted hosts serve the Messages, Chat Completions and Responses APIs, at Gray's confidential VM address.", "docs"],
+  [["routing_default_invalid"], "A saved routing setting on this API key or workspace can no longer be read. Re-save or clear your API key's routing settings (or workspace routing default) to restore requests.", "keys"],
+  [["routing_unknown_provider"], "Your routing preference (`only`, `ignore`, or `order` in your request, API key, or workspace settings) names a provider ID or handle that does not exist. Check the provider IDs on the Models page or update your key's routing settings.", "keys_and_models"],
+  [["routing_filter_excluded_all"], "Your routing provider filter (`only`, `ignore`, or `allow_fallbacks: false` in your request, API key, or workspace settings) excludes every provider currently serving this model. Relax the provider filter or choose another model.", "keys_and_models"],
+  [["client_not_accepted"], "No available provider for this model accepts requests from this client application. Choose another model, or send the request from a supported client.", "models"],
+  [["routing_max_price_excluded_all"], "No provider of this model is priced within your `max_price` limit (set on your request, API key, or workspace routing default). Raise or clear the max price limit, or choose another model.", "keys_and_models"],
+  [["routing_mode_required"], "This model is only served when a routing mode is specified. Send a mode (`interactive`, `autonomous`, `standard`, or `flex`) in the `x-gray-routing` header (for example `{\"mode\":\"standard\"}`).", "docs"],
+  [["routing_reference_price_unavailable"], "This model has no reference price yet, so `max_price_multiple` cannot be applied to it. Remove `max_price_multiple`, or choose another model.", "models"],
+  [["verifiable_routes_at_lane"], "Your request, API key, or workspace routing setting requires \"Trusted hosts only\", which is only available at Gray's main API address (shown on your API keys page), not this address. Send this request to that address, or turn off \"Trusted hosts only\" on your API key.", "keys"],
+  [["verifiable_routes_unavailable"], "Your request, API key, or workspace routing setting requires \"Trusted hosts only\", and no trusted host serves this model on this API. Turn off \"Trusted hosts only\" on your API key (or remove `trusted_hosts: true` from your request or workspace routing default) to use standard routes, or choose a model served by trusted hosts.", "keys_and_models"],
   // Workers only: a request is a ModelTrace probe of one route, a model check, only when the ticket the console signed for
   // it passes every check (docs/model-authenticity-workflow.md, "Probes are not billed", decided 2026-11-04); one that
   // does not pin that route this way is refused before its ticket is used. The server has no model checks.
@@ -98,7 +119,7 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   // Workers only: the API Worker's address, closed to clients' model requests once CLIENT_CONTENT_ORIGIN names the
   // confidential entry (docs/design/one-address.md, the owner's decision of 2026-11-21). The gateway's own sentence names
   // the entry's origin; the server has no entry and serves model requests itself.
-  [["served_at_lane"], "This address no longer serves model requests. Send the request, with the same path, key and body, to Gray's confidential entry, the API address the console gives.", "docs"],
+  [["served_at_lane"], "This address no longer serves model requests. Update your base URL to Gray's current API address (shown on your API keys page) and send the same path, key, and body there.", "keys"],
   [["translation_invalid_request"], "This request could not be expressed in the API of the provider serving this model.", "docs"],
   [["streaming_unsupported"], "This API does not support `stream: true`.", "docs"],
   [["unsupported_request_field"], "The request contains a field this API does not accept.", "docs"],
@@ -137,16 +158,16 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["video_store_unavailable", "video_source_unavailable"], "Gray could not read the video job right now. Retry in a moment.", null],
   [["video_job_unrecorded"], "The provider accepted the video job but Gray could not record it. It is under review and you are not charged for it until it is settled.", null],
   [["model_not_found"], "This model does not exist on Gray. Use an exact model id.", "models"],
-  [["model_at_lane"], "This model is served at Gray's confidential VM address, not at this one. Send the request to that address; the console shows it.", "docs"],
+  [["model_at_lane"], "This model is served at Gray's main API address, not at this address. Update your base URL to the API address shown on your API keys page, or browse available models.", "keys_and_models"],
   [["wrong_api_for_model"], "This model is not served through this API.", "models"],
   [["no_available_provider"], "No verified provider can serve this model right now. Retry later, or choose another model.", "models"],
-  [["private_pool_unavailable"], "The pool cannot serve this request right now. Retry after the time in Retry-After. If your pool request allows it, turn on fallback to public providers in its settings under Private pools; otherwise contact Gray operations.", null],
+  [["private_pool_unavailable"], "Your private pool cannot serve this request right now. Retry after the time in `retry-after`. If your pool allows it, enable fallback to public providers in Private pools settings, or contact Gray support.", "pools"],
   [["unsupported_capability"], "No verified provider of this model supports a feature this request uses.", "models"],
   [["unsupported_service_tier"], "No verified provider of this model currently supports the requested service tier (`fast` or `priority`). Send the request again without that service tier to use standard routing, or choose another model.", "models"],
   [["unsupported_hosted_tool"], "No verified provider of this model prices a hosted tool this request uses. Remove the hosted tool or choose another model.", "models"],
   [["unsupported_long_context"], "No verified provider of this model prices long-context requests above this threshold yet. Shorten the prompt or choose another model.", "models"],
   [["supplier_quote_unavailable"], "No provider of this model has a current approved price. Retry later, or choose another model.", "models"],
-  [["region_unavailable"], "No provider of this model serves your workspace's region. Change the region preference in Settings, or choose another model.", "models"],
+  [["region_unavailable"], "Your workspace's region restriction excludes all providers currently serving this model. Change your workspace region setting to allow other regions, or choose another model.", "workspace_settings"],
   [["all_endpoints_in_recovery"], "Every provider of this model failed just now and is cooling down before Gray tries it again. Retry after the time in `retry-after`.", null],
   [["provider_at_capacity"], "Every provider of this model is at capacity right now. Retry in a moment.", null],
   // Sent no more (Brief 10): capacity is `provider_at_capacity`, a changed price `supplier_quote_unavailable`.

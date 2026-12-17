@@ -18,9 +18,9 @@ import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, state
 import type { LaneDeps } from "../lane/types.ts";
 import { mediaRouteOf, mediaSettings } from "../media.ts";
 import { pricedQuoteOf, unmeasuredPricedClip } from "../money.ts";
-import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUpFront, trustedRoute } from "../preference.ts";
+import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, routingMaxPriceExcludedError, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUnavailableError, verifiableUpFront, trustedRoute } from "../preference.ts";
 import { listFilter, preferenceLevels, statedOf } from "../request-routing.ts";
-import { unrouted } from "../resolution.ts";
+import { regionUnavailableError, unrouted } from "../resolution.ts";
 import { PRICE_OVERFLOW_SKIP, filterByPriceOverflow, priceOverflowUnavailableError, rankKeyOf, regionMatches, releaseOutdated, withinMaxPrice, comparedRates } from "../routes.ts";
 import { type GatewaySnapshot, isVideoOfferRoutable, type KeyRecord, type RouteRecord, routeServes, takesTraffic, snapshotTiming } from "../snapshot.ts";
 import type { MediaCandidate, ApiRunCore } from "./state.ts";
@@ -173,15 +173,22 @@ export function layer(run: ApiRunCore, snapshot: GatewaySnapshot, key: KeyRecord
   if (!layered.ok) return refuse(run, unreadableDefault(layered.code), "preference");
   run.preference = layered.preference;
   run.preferenceRecord = preferenceFacts(layered.preference, layered.sources);
+  run.preferenceSettingSources = layered.settingSources;
   if (run.model !== null) run.preferenceLevels = preferenceLevels(snapshot, key.routing ?? null, key.workspaceId, own, run.model, run.protocol, run.modelTag);
   const models = run.model === null ? [] : [run.model];
   // A request that reached the confidential VM through Gray's API had its TLS ended at Cloudflare: nothing here
   // verifies it end to end (inference.ts, docs/design/one-address.md).
-  if (run.lane.arrival === "gray_api" && layered.preference.verifiable) return refuse(run, verifiableViaApi(new URL(run.request.url).origin), "preference");
+  if (run.lane.arrival === "gray_api" && layered.preference.verifiable) return refuse(run, verifiableViaApi(new URL(run.request.url).origin, layered.settingSources.trustedHosts), "preference");
   // At the entry a `verifiable` request is answered once its routes are read (`route`): no lane relay serves a model
   // API, so none is left.
   const upFront = verifiableUpFront(true, snapshot, registeredOf(snapshot), layered.preference, models, run.protocol, false, run.deps.clock());
-  if (upFront !== null) return refuse(run, new ApiError(400, upFront satisfies Unadmitted), "preference");
+  if (upFront !== null) {
+    const upFrontError =
+      upFront === "verifiable_routes_unavailable"
+        ? verifiableUnavailableError({ model: run.model, sources: layered.settingSources.trustedHosts, standardAvailable: false })
+        : new ApiError(400, upFront satisfies Unadmitted);
+    return refuse(run, upFrontError, "preference");
+  }
   return null;
 }
 
@@ -302,13 +309,21 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
       const listed = run.preference.verifiable ? records.filter(trusted) : records;
       const filtered = listed.map((record) => ({ key: rankKeyOf(record, api.stream, run.rankRegion), record, by: listFilter(run.preference, ...refsOf(record)) }));
       run.routingFacts = preferenceRefusedFactsOf(run, snapshot, api.model, filtered);
+      return refuse(run, routingFilterExcludedError(api.model, run.preferenceSettingSources.filters), "routes");
+    }
+    if (admitted.code === "verifiable_routes_unavailable") {
+      return refuse(
+        run,
+        verifiableUnavailableError({ model: api.model, sources: run.preferenceSettingSources.trustedHosts, standardAvailable: records.length > 0 }),
+        "routes",
+      );
     }
     return refuse(run, new ApiError(400, admitted.code), "routes");
   }
   if (admitted.routes.length > 0) run.routeClass = routeClassOfRoutes(admitted.routes);
   const region = snapshot.workspaces[key.workspaceId]?.region ?? "any";
   const inRegion = admitted.routes.filter((r) => regionMatches(region, r.serviceRegion));
-  if (inRegion.length === 0) return refuse(run, new ApiError(503, "region_unavailable"), "region");
+  if (inRegion.length === 0) return refuse(run, regionUnavailableError(api.model, region), "region");
   run.routeClass = routeClassOfRoutes(inRegion);
   // The entry opens no Gray-sealed credential: an attempt takes its provider's key from the entry's own table
   // (`entryKey`), and a lane without that table (a relay stack VM) serves none of these routes.
@@ -390,7 +405,7 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
       return { key: rankKeyOf(c.record, api.stream, run.rankRegion), record: c.record, by: { by: "max_price" as const, input: Number(input), output: Number(output) } };
     });
     run.routingFacts = preferenceRefusedFactsOf(run, snapshot, api.model, filtered);
-    return refuse(run, new ApiError(400, "routing_max_price_excluded_all"), "pricing");
+    return refuse(run, routingMaxPriceExcludedError(api.model, run.preferenceSettingSources.maxPrice), "pricing");
   }
   if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "pricing");
   let keptAffordable = affordable;

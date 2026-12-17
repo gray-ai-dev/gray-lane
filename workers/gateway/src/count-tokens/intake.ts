@@ -34,7 +34,7 @@ import { routeClassOfRoutes } from "../lane/observability.ts";
 import { failureNames } from "../lane/run-common.ts";
 import { generationPriceOf } from "../money.ts";
 import { parseCountBodyHeld } from "../parse.ts";
-import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUpFront, trustedRoute } from "../preference.ts";
+import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, routingMaxPriceExcludedError, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUnavailableError, verifiableUpFront, trustedRoute } from "../preference.ts";
 import { noProvider, resolveAnthropicBareModel, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
 import { CLIENT_NOT_ACCEPTED, rankDetailed, regionMatches, releaseOutdated, withinMaxPrice, type Route } from "../routes.ts";
@@ -258,11 +258,15 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   run.preferenceFacts = preferenceFacts(preference, layered.sources);
 
   if (run.lane?.arrival === "gray_api" && preference.verifiable) {
-    return renderError(run, verifiableViaApi(new URL(run.request.url).origin), "preference");
+    return renderError(run, verifiableViaApi(new URL(run.request.url).origin, layered.settingSources.trustedHosts), "preference");
   }
   const upFront = verifiableUpFront(run.lane !== null, snapshot, registeredOf(snapshot), preference, [model], run.protocol, true, clock());
   if (upFront !== null) {
-    return renderError(run, atEntry(run, unadmitted(upFront).error), "preference");
+    const upFrontError =
+      upFront === "verifiable_routes_unavailable"
+        ? verifiableUnavailableError({ model, sources: layered.settingSources.trustedHosts, standardAvailable: false })
+        : atEntry(run, unadmitted(upFront).error, layered.settingSources.trustedHosts);
+    return renderError(run, upFrontError, "preference");
   }
 
   // 8. Main Gateway -> Entry native forwarding (count_tokens is never translated).
@@ -334,7 +338,13 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     unverifiable(run.lane !== null, laneServes(snapshot, [model], run.protocol, now)),
   );
   if (!admitted.ok) {
-    return renderError(run, atEntry(run, unadmitted(admitted.code, run.lane !== null).error), "preference");
+    const admittedError =
+      admitted.code === "verifiable_routes_unavailable"
+        ? verifiableUnavailableError({ model, sources: layered.settingSources.trustedHosts, standardAvailable: live.length > 0 })
+        : admitted.code === "routing_filter_excluded_all"
+          ? routingFilterExcludedError(model, layered.settingSources.filters)
+          : atEntry(run, unadmitted(admitted.code, run.lane !== null).error, layered.settingSources.trustedHosts);
+    return renderError(run, admittedError, "preference");
   }
   if (admitted.routes.length > 0) run.routeClass = routeClassOfRoutes(admitted.routes);
 
@@ -356,7 +366,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
 
   if (routes.length === 0) {
     if (pricedOut) {
-      return renderError(run, new ApiError(400, "routing_max_price_excluded_all"), "pricing");
+      return renderError(run, routingMaxPriceExcludedError(model, layered.settingSources.maxPrice), "pricing");
     }
     if (inRegion.length > 0) {
       return renderError(run, new ApiError(503, "supplier_quote_unavailable"), "pricing");

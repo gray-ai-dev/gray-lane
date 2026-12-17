@@ -27,7 +27,7 @@ import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
 import { type ParsedRequest, hasDuplicateKeysBytes, parseHeld, parseStored } from "../parse.ts";
-import { laneServes, layeredOver, modelCheckPinned, modelCheckUnpinned, preferenceFacts, registeredOf, routingRefused, takeTags, unadmitted, unreadableDefault, unreadablePreference, verifiableUpFront } from "../preference.ts";
+import { laneServes, layeredOver, modelCheckPinned, modelCheckUnpinned, preferenceFacts, registeredOf, routingRefused, takeTags, unadmitted, unreadableDefault, unreadablePreference, verifiableAtLaneError, verifiableUnavailableError, verifiableUpFront } from "../preference.ts";
 import { preferenceLevels, statedOf } from "../request-routing.ts";
 import { resolveAnthropicBareModel } from "../resolution.ts";
 import { turnStart } from "../sinks.ts";
@@ -420,25 +420,34 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   if (!layered.ok) return refuse(run, unreadableDefault(layered.code), "preference");
   run.routing.preference = layered.preference;
   run.routing.preferenceRecord = preferenceFacts(layered.preference, layered.sources);
+  run.routing.preferenceSettingSources = layered.settingSources;
   // The routing record's preference by level, of each model the request lists: its routes, its tag.
   const levelsOf = (index: number) => preferenceLevels(snapshot, key.routing ?? null, key.workspaceId, own, chain[index]!, protocol, tagged.tags[index] ?? null);
   // docs/design/one-address.md: a request that reached the VM through Gray's API had its TLS ended at Cloudflare, so
   // nothing here verifies it end to end; a verifiable preference is refused before anything is admitted or sent.
-  if (run.lane?.arrival === "gray_api" && layered.preference.verifiable) return refuse(run, verifiableViaApi(new URL(run.request.url).origin), "preference");
+  if (run.lane?.arrival === "gray_api" && layered.preference.verifiable) return refuse(run, verifiableViaApi(new URL(run.request.url).origin, layered.settingSources.trustedHosts), "preference");
   // Patterns are resolved against one model's routes: a request that states any is layered again for each
   // later model it lists.
   const preferences = [layered.preference];
+  const settingSourcesList = [layered.settingSources];
   if (tagged.tags.length > 0 || layered.preference.resolvedForModel()) {
     for (let index = 1; index < chain.length; index++) {
       const later = layer(index);
       if (!later.ok) return refuse(run, unreadableDefault(later.code), "preference");
       preferences.push(later.preference);
+      settingSourcesList.push(later.settingSources);
     }
   }
   // No route of this gateway is verifiable but in lane mode: a `verifiable` request is answered here, before any
   // route is looked at, translated or admitted (`verifiableUpFront`), and tries no next model.
   const upFront = verifiableUpFront(run.lane !== null, snapshot, registeredOf(snapshot), layered.preference, chain, protocol, true, run.deps.clock());
-  if (upFront !== null) return refuse(run, atEntry(run, unadmitted(upFront).error), "preference");
+  if (upFront !== null) {
+    const upFrontError =
+      upFront === "verifiable_routes_unavailable"
+        ? verifiableUnavailableError({ model: chain[0] ?? null, sources: layered.settingSources.trustedHosts, standardAvailable: false })
+        : atEntry(run, unadmitted(upFront).error);
+    return refuse(run, upFrontError, "preference");
+  }
   // An older client's chat at this address, with no verifiable preference (refused just above, never forwarded), for a
   // model the confidential entry serves on this API (`entryServes`): the entry serves it, so it reaches every route
   // (docs/design/one-address.md). Not a model check, which the console sends for this gateway's own route, not a body
@@ -484,6 +493,7 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
     beginModel(run, index, model, last && run.routing.relaxable.length === 0);
     run.routing.lastOfPass = last;
     run.routing.preference = preferences[index] ?? run.routing.preference;
+    run.routing.preferenceSettingSources = settingSourcesList[index] ?? run.routing.preferenceSettingSources;
     run.routing.preferenceLevels = levelsOf(index);
     if (index > 0) {
       const again = await forModel(run, body, model);
@@ -587,9 +597,7 @@ async function refreshedRanking(run: IntakeRun): Promise<void> {
 export function atEntry(run: IntakeRun, error: ApiError): ApiError {
   const entry = run.deps.entryChat;
   if (entry === undefined || error.code !== "verifiable_routes_at_lane") return error;
-  return error.withMessage(
-    `The routing preference \`trusted_hosts: true\` keeps the request to trusted hosts, which are reached only through Gray's confidential VM address, ${entry.origin}, not this one. Send the request there.`,
-  );
+  return verifiableAtLaneError(entry.origin, run.routing.preferenceSettingSources.trustedHosts);
 }
 
 /**

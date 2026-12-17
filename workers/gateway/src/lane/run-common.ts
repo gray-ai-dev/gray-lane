@@ -7,9 +7,9 @@ import { ApiError } from "@gray/errors";
 
 /** 403 for a customer key sent to a relay's VM, which serves only Gray's entries (section 4.6). */
 export function laneEntryRequired(): ApiError {
-  return new ApiError(403, "lane_entry_required").withMessage(
-    "This relay is served through Gray's confidential lane, not at its own address. Send your requests to the confidential lane address in your Gray console; it routes them to this relay.",
-  );
+  return new ApiError(403, "lane_entry_required")
+    .withMessage("This endpoint cannot be called directly with an API key. Send your requests to Gray's main API address shown on your API keys page.")
+    .withHelp("keys");
 }
 
 /** A lane receipt id: `rcpt_` and 32 lowercase hex digits, the shape the entry's route and the tests pin. */

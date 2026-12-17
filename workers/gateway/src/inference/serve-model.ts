@@ -8,7 +8,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { continuationReferences, pinContinuation, restrictToPinned, storesContinuation } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
-import { get, type Json, type JsonObject, isObject } from "@gray/json";
+import { type Json, type JsonObject, isObject } from "@gray/json";
 import { type CanonicalRequest, NO_PRICING_FEATURES, type Protocol, type RequestedPricingFeatures, extractPricingFeatures, requestCompacts } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type RoutingPoolFallback, type RoutingPoolFallbackReason, type RoutingPoolRefusalReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
 import { POOL_FALLBACK_PRICE_CAP_BPS, type PrivatePoolFallbackRoutes, resolvePrivatePoolEntry } from "@gray/snapshot/rate-overlay";
@@ -19,11 +19,11 @@ import { viaEntryOf } from "../entry-forward.ts";
 import { continuesEarlierResponse, laneContinuationTranslated } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { type ParsedRequest, continuationBody } from "../parse.ts";
-import { refsOf, registeredOf, retainAdmitted, tierAdmitted, trustedRoute, unadmitted, unverifiable, verifiableRoute } from "../preference.ts";
+import { refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, tierAdmitted, trustedRoute, unadmitted, unverifiable, verifiableRoute, verifiableUnavailableError } from "../preference.ts";
 import { listFilter } from "../request-routing.ts";
-import { unrouted } from "../resolution.ts";
+import { chatCapFieldMatches, chatCapPresenceOf, incompatibleChatCapField, regionUnavailableError, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
-import { CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, PRICE_OVERFLOW_SKIP, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type Route, type UtilityAsk, capable, constraintsExcludeAll, filterByPriceOverflow, nativeRoutes, nativeRoutesForPool, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
+import { CHAT_CAP_FIELD_MISMATCH, CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, PRICE_OVERFLOW_SKIP, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type Route, type UtilityAsk, capable, constraintsExcludeAll, filterByPriceOverflow, nativeRoutes, nativeRoutesForPool, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
 import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, namesOnly, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryRulesWithout, translationRules } from "../translate.ts";
 import { type AdmissionRun, admit } from "./admission.ts";
@@ -332,6 +332,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // overlaid into a private pool (where the customer cannot see or target public route tiers).
   let peerSkipped = false;
   let otherLiveRouteExcluded = false;
+  const excludedBeforeChatCap: RouteRecord[] = [];
   // Eligible routes currently down or lacking a relay peer are kept as price-floor anchors for the default
   // 1.5x price guard (OD-270) so a transient outage on a low-price provider never escalates silently to a
   // higher-priced backup. Routes held by model-check integrity failures (`modelCheckHeld`) are never anchors.
@@ -352,22 +353,14 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         : nativeRoutes(snapshot, canonical, protocol, now, !parsed.whole);
   // Confidential-lane requests use declared ops (`gray-lane-rewrites-v1`) and cannot rename cap fields;
   // keep a single-cap-field Chat route eligible there only when the body already uses that field without rename.
-  const chatCapCompatible = (r: RouteRecord): boolean => {
-    if (run.lane === null || protocol !== "open_ai_chat" || r.chatCapField === undefined) return true;
-    const hasMt = get(parsed.value, "max_tokens") !== undefined;
-    const hasMct = get(parsed.value, "max_completion_tokens") !== undefined;
-    return r.chatCapField === "max_tokens" ? !hasMct : !hasMt && hasMct;
-  };
+  const laneChatCap = run.lane !== null && protocol === "open_ai_chat" ? chatCapPresenceOf(parsed.value) : undefined;
+  const chatCapCompatible = (r: RouteRecord): boolean => laneChatCap === undefined || chatCapFieldMatches(r.chatCapField, laneChatCap);
   let records = nativeCandidates.filter((r) => {
     if (!isPrivatePool && !tierAdmitted(run.routing.preference, r)) {
       otherLiveRouteExcluded = true;
       return false;
     }
     if (laneRoutes(run, r)) {
-      if (!chatCapCompatible(r)) {
-        otherLiveRouteExcluded = true;
-        return false;
-      }
       return true;
     }
     // An entry's stack route whose relay's VM has no usable peer now: left out, and the record names it.
@@ -376,6 +369,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       if (!isPrivatePool && !run.caller.modelCheck && !releaseOutdated(r, now) && r.modelCheckHeld !== true && chatCapCompatible(r)) transientlyDown.push(r);
       peerSkipped = true;
       otherLiveRouteExcluded = true;
+      excludedBeforeChatCap.push(r);
     }
     return false;
   });
@@ -389,12 +383,14 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     if (releaseOutdated(r, now)) {
       run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELEASE_OUTDATED });
       otherLiveRouteExcluded = true;
+      excludedBeforeChatCap.push(r);
       return false;
     }
     if (r.availabilityDown === true && !run.caller.modelCheck) {
       run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: r.modelCheckHeld === true ? MODEL_CHECK_HELD : ROUTE_AVAILABILITY_DOWN });
-      if (!isPrivatePool && r.modelCheckHeld !== true) transientlyDown.push(r);
+      if (!isPrivatePool && r.modelCheckHeld !== true && chatCapCompatible(r)) transientlyDown.push(r);
       otherLiveRouteExcluded = true;
+      excludedBeforeChatCap.push(r);
       return false;
     }
     return true;
@@ -496,9 +492,44 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       run.routing.routingFacts = preferenceRefusedFactsOf(run, snapshot, canonical.model, filtered);
     }
     const refused = unadmitted(admitted.code, run.lane !== null);
-    return refused.next ? unserved(run, refused.error, "routes") : { kind: "response", response: refuse(run, refused.error, "routes") };
+    const error =
+      admitted.code === "verifiable_routes_unavailable"
+        ? verifiableUnavailableError({
+            model: canonical.model,
+            sources: run.routing.preferenceSettingSources.trustedHosts,
+            standardAvailable: records.length > 0,
+          })
+        : admitted.code === "routing_filter_excluded_all"
+          ? routingFilterExcludedError(canonical.model, run.routing.preferenceSettingSources.filters)
+          : refused.error;
+    return refused.next ? unserved(run, error, "routes") : { kind: "response", response: refuse(run, error, "routes") };
   }
   records = [...admitted.routes];
+  // Confidential-lane single-cap-field Chat filtering runs after `retainAdmitted` so `trusted_hosts` / preference
+  // refusals (`verifiable_routes_unavailable`, `routing_filter_excluded_all`) take precedence when no admissible
+  // route exists, and routes dropped here are attributed in `skippedRoutes` (`routing_skipped`) and surfaced as
+  // 400 `unsupported_parameter` rather than 503 `no_available_provider`.
+  const chatCapExcludedRoutes: RouteRecord[] = [];
+  if (laneChatCap !== undefined && records.length > 0) {
+    const kept: RouteRecord[] = [];
+    for (const r of records) {
+      if (chatCapFieldMatches(r.chatCapField, laneChatCap)) {
+        kept.push(r);
+      } else {
+        run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: CHAT_CAP_FIELD_MISMATCH });
+        chatCapExcludedRoutes.push(r);
+      }
+    }
+    records = kept;
+  }
+  const hasAdmissibleCompatibleExcluded =
+    laneChatCap !== undefined &&
+    excludedBeforeChatCap.some(
+      (r) =>
+        chatCapFieldMatches(r.chatCapField, laneChatCap) &&
+        retainAdmitted(run.routing.preference, registered, [r], refsOf, trusted, unverifiable(run.lane !== null, run.admitting.laneServed)).ok,
+    );
+  const chatCapExcludedOnly = records.length === 0 && chatCapExcludedRoutes.length > 0 && !hasAdmissibleCompatibleExcluded;
   if (records.length > 0) run.routing.routeClass = routeClassOfRoutes(records);
 
   // A Responses request continuing an earlier reply is served only by the endpoint that made it. The
@@ -595,14 +626,24 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   };
   // N1: when every live route for the model is excluded solely by per-route `accepted_clients` (and no
   // translation target serves), return 400 `client_not_accepted` with no `Retry-After` rather than 503.
-  const noRouteError = (rules?: Parameters<typeof unrouted>[5]) =>
-    clientPolicyExcludedAll
-      ? new ApiError(400, CLIENT_NOT_ACCEPTED)
-      : unrouted(snapshot, canonical, protocol, now, !parsed.whole, rules, run.routing.preference, undefined, { scope: key.models, feeBps: cfg.platformFeeBps });
+  // When every admissible confidential-entry Chat route is excluded solely by single-field output-cap mismatch,
+  // return 400 `unsupported_parameter` naming the required cap field rather than 503 `no_available_provider`.
+  const noRouteError = (rules?: Parameters<typeof unrouted>[5]) => {
+    if (clientPolicyExcludedAll) return new ApiError(400, CLIENT_NOT_ACCEPTED);
+    if (chatCapExcludedOnly && laneChatCap !== undefined) {
+      const capError = incompatibleChatCapField(canonical.model, protocol, chatCapExcludedRoutes, laneChatCap);
+      if (capError !== null) return capError;
+    }
+    return unrouted(snapshot, canonical, protocol, now, !parsed.whole, rules, run.routing.preference, undefined, { scope: key.models, feeBps: cfg.platformFeeBps }, hasAdmissibleCompatibleExcluded ? undefined : laneChatCap);
+  };
   // A model check is served on its route's own protocol only: no translation is considered, and a route that cannot
   // carry it natively leaves it the answer for no route, as if no operator had opted in to any translation.
   if (records.length === 0 && run.caller.modelCheck) return unserved(run, noRouteError(), "routes");
   if (records.length === 0) {
+    if (chatCapExcludedOnly && laneChatCap !== undefined) {
+      const capError = incompatibleChatCapField(canonical.model, protocol, chatCapExcludedRoutes, laneChatCap);
+      if (capError !== null) return unserved(run, capError, "routes");
+    }
     // A confidential-only fallback is never translated onto another API's routes, which are not confidential.
     if (isPrivatePool || confidentialOnly) return refusedByPool("pool_no_live_route", "routes");
     // Native routes always win, including their failures. A translation is considered only when none can carry
@@ -678,7 +719,17 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         if (verifiable.length === 0) {
           const code = unverifiable(run.lane !== null, run.admitting.laneServed);
           if (unadmitted(code, run.lane !== null).next) return { kind: "excluded" };
-          return { kind: "failed", error: new ApiError(400, code) };
+          return {
+            kind: "failed",
+            error:
+              code === "verifiable_routes_unavailable"
+                ? verifiableUnavailableError({
+                    model: canonical.model,
+                    sources: run.routing.preferenceSettingSources.trustedHosts,
+                    standardAvailable: able.length > 0,
+                  })
+                : new ApiError(400, code),
+          };
         }
         const admitted = preference.isDefault()
           ? verifiable
@@ -688,7 +739,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
             });
         if (admitted.length === 0) return { kind: "excluded" };
         const inRegion = admitted.filter((r) => regionMatches(region, r.serviceRegion));
-        if (inRegion.length === 0) return { kind: "failed", error: new ApiError(503, "region_unavailable") };
+        if (inRegion.length === 0) return { kind: "failed", error: regionUnavailableError(canonical.model, region) };
         const tFeatures = extractPricingFeatures(t.contract.protocol, t.body);
         const tUnits = promptUnits(t.upstream, t.body, canonical.model);
         const tCompacts = tUnits?.compacts() ?? requestCompacts(t.upstream, t.body);
@@ -699,7 +750,8 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
           preference.maxPrice,
           pricingOptionsFor(run, snapshot, canonical.model, inRegion, tUnits, tFeatures, tCompacts, t.upstream),
         );
-        if (!priced.ok) return { kind: "failed", error: pricingRefusalError(priced) };
+        const maxPriceContext = { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice };
+        if (!priced.ok) return { kind: "failed", error: pricingRefusalError(priced, maxPriceContext) };
         let tRoutes = priced.routes;
         let tBound = priced.bound;
         let tToolReserve = priced.toolReserve;
@@ -748,7 +800,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
             }
             const keptRecords = overflow.kept.map((r) => r.record);
             const repriced = priceRoutes(keptRecords, billedInputOf(t.contract, t.body), cfg.platformFeeBps, preference.maxPrice, pricingOptionsFor(run, snapshot, canonical.model, keptRecords, tUnits, tFeatures, tCompacts, t.upstream));
-            if (!repriced.ok) return { kind: "failed", error: pricingRefusalError(repriced) };
+            if (!repriced.ok) return { kind: "failed", error: pricingRefusalError(repriced, maxPriceContext) };
             tRoutes = repriced.routes;
             tBound = repriced.bound;
             tToolReserve = repriced.toolReserve;
@@ -802,7 +854,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   records = records.filter((r) => regionMatches(region, r.serviceRegion));
   if (records.length === 0) {
     if (confidentialOnly) return refusedByPool("pool_no_live_route", "region");
-    if (!isPrivatePool) return unserved(run, new ApiError(503, "region_unavailable"), "region");
+    if (!isPrivatePool) return unserved(run, regionUnavailableError(canonical.model, region), "region");
     const instead = publicInstead("pool_no_active_supply");
     if (instead !== null) return instead;
     return refusedByPool("pool_no_live_route", "region");

@@ -268,7 +268,7 @@ export function formTooLarge(limit: number, protocol?: Protocol): ApiError {
   const detail =
     protocol === "open_ai_videos"
       ? `The multipart video form is larger than ${limit} bytes, the maximum Gray accepts for one request. Per-file limits are 20 MiB per reference image (up to 9), 50 MiB per reference video (up to 3), and 20 MiB per reference audio clip (up to 3) within the ${limit}-byte multipart total. Compress or trim reference media and retry with multipart/form-data.`
-      : `The multipart form is larger than ${limit} bytes, the most Gray's confidential VM holds of one form. Send a smaller file.`;
+      : `The multipart form is larger than ${limit} bytes, the maximum form size accepted by this API endpoint. Send a smaller file.`;
   return new ApiError(413, "request_body_limit")
     .withMessage(detail)
     .withMeta("limit_bytes", BigInt(limit));
@@ -459,9 +459,9 @@ export async function entryForwarded(protocol: Protocol, body: EntryBody, upstre
     case "duplicate_field":
     case "file_field":
     case "value":
-      return { ok: false, error: invalidMultipart("Gray's confidential VM could not set the form's `model` field on the bytes as sent: the form is not one every parser reads alike. Send a plain multipart/form-data form, each field once.") };
+      return { ok: false, error: invalidMultipart("The multipart form's `model` field could not be updated safely because the form format is ambiguous. Send a standard multipart/form-data form with each field included once.") };
     default:
-      return { ok: false, error: new ApiError(400, body.kind === "json" ? "invalid_json" : "invalid_multipart").withMessage("Gray's confidential VM could not apply its declared changes to this body.") };
+      return { ok: false, error: new ApiError(400, body.kind === "json" ? "invalid_json" : "invalid_multipart").withMessage("The request body could not be prepared for forwarding. Check that the body is well-formed.") };
   }
 }
 
