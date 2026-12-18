@@ -321,6 +321,15 @@ const laneSkippedSchema = z
   })
   .strict();
 
+/**
+ * `explore`: the endpoint as `chosen.endpoint_id`, and the two amounts as unsigned integers, both or neither (the
+ * confidential projection sends neither); no other member.
+ */
+const laneExploreSchema = z
+  .object({ pick_endpoint_id: z.string().regex(LANE_ROUTE_NAME_PATTERN), pick_cost_microusd: uintSchema.optional(), cap_microusd: uintSchema.optional() })
+  .strict()
+  .refine((e) => (e.pick_cost_microusd === undefined) === (e.cap_microusd === undefined), "pick_cost_microusd and cap_microusd come together");
+
 const lanePoolRefusalSchema = z.object({ pool_id: z.string().regex(LANE_POOL_ID), reason: z.enum(LANE_ROUTING_POOL_REFUSAL_REASONS) }).strict();
 
 const laneDispatchSkipSchema = z
@@ -431,12 +440,19 @@ const laneRoutingSchema = z
     // The candidates passed over before a 0-attempt refusal (@gray/routing `confidentialRouting`, `skippedOnly`): each
     // route's endpoint id, a closed reason and a closed detail token. Optional: absent when none, and from pre-upgrade entries.
     skipped: z.array(laneSkippedSchema).min(1).max(32).optional(),
+    // Guarded exploration's evidence on an explored head (@gray/routing `RoutingExplore`, 2026-12-18): the in-window
+    // pick's endpoint id (as `chosen` names one). The confidential projection sends the id alone (ruled 2026-12-18); the
+    // amounts are optional here, never sent by it. Optional: absent on every other request, and from entries before it
+    // (the bridge takes the member first, ruled 2026-12-18).
+    explore: laneExploreSchema.optional(),
   })
   .strict()
   // A refused request chose no route, kept no session, put no route first and drew from none.
   .refine((r) => r.refusal === null || (r.chosen === null && r.session === null && r.head_reason === null && r.in_draw === 0n && r.dispatch_skip === undefined), {
     message: "a refused request chose no route, kept no session, put no route first and drew from none",
-  });
+  })
+  // Exploration's evidence belongs to an explored head alone.
+  .refine((r) => r.explore === undefined || r.head_reason === "unselected", { message: "explore requires head_reason === unselected" });
 type LaneRoutingDto = z.infer<typeof laneRoutingSchema>;
 
 /** `v` when it is an object (not an array), else null. */
@@ -464,6 +480,17 @@ function skippedDtoOf(raw: unknown): unknown {
     const m = membersOf(e);
     return m === null ? e : { endpoint_id: m.endpoint_id, reason: m.reason, detail: m.detail };
   });
+}
+
+/** `explore` with its own members alone, its amounts (when present) as bigints. */
+function exploreDtoOf(raw: unknown): unknown {
+  const e = membersOf(raw);
+  if (e === null) return raw;
+  return {
+    pick_endpoint_id: e.pick_endpoint_id,
+    ...(e.pick_cost_microusd === undefined ? {} : { pick_cost_microusd: wireInt(e.pick_cost_microusd) }),
+    ...(e.cap_microusd === undefined ? {} : { cap_microusd: wireInt(e.cap_microusd) }),
+  };
 }
 
 /** `pool_refusal` with its own members alone, as `pool_fallback`. */
@@ -533,6 +560,7 @@ function routingDtoOf(routing: object): LaneRoutingDto | null {
     ...(r.pool_fallback === undefined ? {} : { pool_fallback: poolFallbackDtoOf(r.pool_fallback) }),
     ...(r.pool_refusal === undefined ? {} : { pool_refusal: poolRefusalDtoOf(r.pool_refusal) }),
     ...(r.skipped === undefined ? {} : { skipped: skippedDtoOf(r.skipped) }),
+    ...(r.explore === undefined ? {} : { explore: exploreDtoOf(r.explore) }),
   };
   const parsed = laneRoutingSchema.safeParse(projected);
   if (parsed.success) return parsed.data;
@@ -554,6 +582,15 @@ function routingOf(dto: LaneRoutingDto): object {
     in_draw: n(dto.in_draw),
     omitted: n(dto.omitted),
     refusal: exclusion === undefined ? null : { exclusion: exclusion.name === "max_price" ? { ...exclusion, value: n(exclusion.value), limit: n(exclusion.limit) } : exclusion },
+    ...(dto.explore === undefined
+      ? {}
+      : {
+          explore: {
+            pick_endpoint_id: dto.explore.pick_endpoint_id,
+            ...(dto.explore.pick_cost_microusd === undefined ? {} : { pick_cost_microusd: n(dto.explore.pick_cost_microusd) }),
+            ...(dto.explore.cap_microusd === undefined ? {} : { cap_microusd: n(dto.explore.cap_microusd) }),
+          },
+        }),
   };
 }
 

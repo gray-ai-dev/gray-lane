@@ -236,7 +236,13 @@ export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Ui
   if (o.parsed.strip && isObject(client) && Object.hasOwn(client, "models")) before.push({ op: "remove_member", path: "/models" });
   if (run.routing.stripProvider && isObject(client) && Object.hasOwn(client, "provider")) before.push({ op: "remove_member", path: "/provider" });
   const after: GrayRewriteOp[] = t.upstream === "gemini" ? [] : [{ op: Object.hasOwn(t.body, "model") ? "set_member" : "insert_member", path: "/model", value: model }];
-  const { id: translationId, policy: translationPolicy } = translationPolicyForRequest(t.client as TranslatedApi, t.upstream as TranslatedApi, client, o.canonical.model);
+  const { id: translationId, policy: translationPolicy } = translationPolicyForRequest(
+    t.client as TranslatedApi,
+    t.upstream as TranslatedApi,
+    client,
+    o.canonical.model,
+    run.facts.translationCap ?? undefined,
+  );
   const spec = { endpoint: run.path, from: t.client as TranslatedApi, to: t.upstream as TranslatedApi, declaredIn: translationId, ...(run.facts.translationCap === null ? {} : { outputCap: run.facts.translationCap }) };
   const replayed = translatedForwarded(received, spec, before, after, t.dropped);
   const own = after.length === 0 ? { ok: true as const, forwarded: t.upstreamBytes() } : applyDeclaredChanges(t.upstreamBytes(), t.upstream as LaneProtocol, { grayOps: after, appends: [], policy: translationPolicy });

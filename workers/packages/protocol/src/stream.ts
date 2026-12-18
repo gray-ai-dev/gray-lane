@@ -399,12 +399,19 @@ function parseResponses(v: Json, out: CanonicalEvent[]): void {
       const item = get(v, "item");
       if (item === undefined) throw invalid(p, "item is required");
       object(item, p, "item");
-      if (asStr(get(item, "type")) === "function_call") {
+      const itemType = asStr(get(item, "type"));
+      if (itemType === "function_call") {
         const i = index(v, "output_index", p);
         const id = optionalString(item, "call_id", p);
         const name = optionalString(item, "name", p);
         const args = optionalString(item, "arguments", p) ?? "";
         out.push({ type: "tool_call_delta", index: i, id, name, arguments: args });
+      } else if (itemType === "custom_tool_call") {
+        const i = index(v, "output_index", p);
+        const id = optionalString(item, "call_id", p);
+        const name = optionalString(item, "name", p);
+        const input = optionalString(item, "input", p) ?? "";
+        out.push({ type: "tool_call_delta", index: i, id, name, arguments: input });
       }
       break;
     }
@@ -424,16 +431,39 @@ function parseResponses(v: Json, out: CanonicalEvent[]): void {
       out.push({ type: "tool_call_complete", index: i, id, name, arguments: args });
       break;
     }
+    case "response.custom_tool_call_input.delta": {
+      const i = index(v, "output_index", p);
+      const id = optionalString(v, "call_id", p);
+      const name = optionalString(v, "name", p);
+      const input = responsesDelta(v);
+      out.push({ type: "tool_call_delta", index: i, id, name, arguments: input });
+      break;
+    }
+    case "response.custom_tool_call_input.done": {
+      const i = index(v, "output_index", p);
+      const id = optionalString(v, "call_id", p);
+      const name = optionalString(v, "name", p);
+      const input = string(v, "input", p);
+      out.push({ type: "tool_call_complete", index: i, id, name, arguments: input });
+      break;
+    }
     case "response.output_item.done": {
       const item = get(v, "item");
       if (item === undefined) throw invalid(p, "item is required");
       object(item, p, "item");
-      if (asStr(get(item, "type")) === "function_call") {
+      const itemType = asStr(get(item, "type"));
+      if (itemType === "function_call") {
         const i = index(v, "output_index", p);
         const id = optionalString(item, "call_id", p);
         const name = optionalString(item, "name", p);
         const args = argumentsOf(item, "arguments", p);
         out.push({ type: "tool_call_complete", index: i, id, name, arguments: args });
+      } else if (itemType === "custom_tool_call") {
+        const i = index(v, "output_index", p);
+        const id = optionalString(item, "call_id", p);
+        const name = optionalString(item, "name", p);
+        const input = string(item, "input", p);
+        out.push({ type: "tool_call_complete", index: i, id, name, arguments: input });
       }
       break;
     }
@@ -1042,7 +1072,7 @@ export class ProtocolStreamDecoder {
         // gives it one (`responseItem`); not one still open, and not a done function call's,
         // whose index keys its arguments.
         const previous = this.items.get(i);
-        if (previous !== undefined && (!previous.closed || previous.kind === "function_call")) {
+        if (previous !== undefined && (!previous.closed || previous.kind === "function_call" || previous.kind === "custom_tool_call")) {
           throw this.stateError("reused output_index");
         }
         const item = at(v, "item");
@@ -1084,6 +1114,9 @@ export class ProtocolStreamDecoder {
           if (item.closed) throw this.stateError("output event after output_item.done");
           if (typ.startsWith("response.function_call_arguments.") && item.kind !== "function_call") {
             throw this.stateError("function arguments for a non-function output item");
+          }
+          if (typ.startsWith("response.custom_tool_call_input.") && item.kind !== "custom_tool_call") {
+            throw this.stateError("custom tool input for a non-custom-tool output item");
           }
         }
     }
@@ -1171,7 +1204,10 @@ export class ProtocolStreamDecoder {
     } else {
       throw this.stateError("output event before output_item.added");
     }
-    const call = (index: bigint): boolean => this.items.get(index)?.kind === "function_call";
+    const call = (index: bigint): boolean => {
+      const kind = this.items.get(index)?.kind;
+      return kind === "function_call" || kind === "custom_tool_call";
+    };
     if (named !== i && (call(i) || call(named))) throw this.stateError("item_id does not match output_index");
     if (named !== i) {
       for (let k = 0; k < events.length; k += 1) {

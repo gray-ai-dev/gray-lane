@@ -27,6 +27,7 @@ import {
   reasoningItemId,
   responsesReasoningItem,
   responsesThought,
+  unwrapCustomToolInput,
 } from "./response.ts";
 import {
   anthropicFinish,
@@ -110,12 +111,13 @@ interface ClientTool {
   callId: string;
   name: string;
   namespace: string | undefined;
+  custom: boolean;
   arguments: string;
   streamed: boolean;
 }
 
 function clientTool(fields: Partial<ClientTool>): ClientTool {
-  return { index: 0n, itemId: "", callId: "", name: "", namespace: undefined, arguments: "", streamed: false, ...fields };
+  return { index: 0n, itemId: "", callId: "", name: "", namespace: undefined, custom: false, arguments: "", streamed: false, ...fields };
 }
 
 type Open = "text" | "thinking" | "tool";
@@ -817,6 +819,11 @@ export class StreamTranslator {
         const index = this.nextIndex;
         this.nextIndex += 1n;
         const callId = clientCallId({ id: op.id, signature: op.signature }, undefined);
+        if (this.ctx.customTools?.has(op.name)) {
+          const itemId = `ctc_${idSeed(this.ctx)}_${index}`;
+          this.setClientTool(op.key, clientTool({ index, itemId, callId, name: op.name, custom: true }));
+          break;
+        }
         const itemId = `fc_${idSeed(this.ctx)}_${index}`;
         const resolved = this.ctx.toolNamespaces?.get(op.name);
         const clientName = resolved === undefined ? op.name : resolved.name;
@@ -842,11 +849,48 @@ export class StreamTranslator {
         tool.streamed = true;
         tool.arguments += op.delta;
         this.kept += StreamTranslator.joined(op.delta);
-        this.event(out, "response.function_call_arguments.delta", { item_id: tool.itemId, output_index: tool.index, delta: op.delta });
+        if (!tool.custom) {
+          this.event(out, "response.function_call_arguments.delta", { item_id: tool.itemId, output_index: tool.index, delta: op.delta });
+        }
         break;
       }
       case "tool_end": {
         const tool = this.tool(op.key);
+        if (tool.custom) {
+          const rawInput = unwrapCustomToolInput(tool.streamed ? tool.arguments : op.arguments);
+          const addedItem: JsonObject = {
+            type: "custom_tool_call",
+            id: tool.itemId,
+            call_id: tool.callId,
+            name: tool.name,
+            input: "",
+            status: "in_progress",
+          };
+          this.event(out, "response.output_item.added", { output_index: tool.index, item: addedItem });
+          if (rawInput !== "") {
+            this.event(out, "response.custom_tool_call_input.delta", {
+              item_id: tool.itemId,
+              output_index: tool.index,
+              delta: rawInput,
+            });
+          }
+          this.event(out, "response.custom_tool_call_input.done", {
+            item_id: tool.itemId,
+            output_index: tool.index,
+            input: rawInput,
+          });
+          const doneItem: JsonObject = {
+            type: "custom_tool_call",
+            id: tool.itemId,
+            call_id: tool.callId,
+            name: tool.name,
+            input: rawInput,
+            status: "completed",
+          };
+          this.event(out, "response.output_item.done", { output_index: tool.index, item: doneItem });
+          this.pushItem(doneItem);
+          break;
+        }
         if (!tool.streamed) {
           tool.arguments = argumentText(op.arguments);
           this.kept += stringHeap(tool.arguments);

@@ -24,9 +24,10 @@ import {
   emptyRequest,
   flattenNamespacedTool,
   normalizedEffort,
+  reasoningBudget,
 } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES as code } from "./refusal.ts";
-import { supportsOpenAiReasoningNoneV6Only } from "./encode.ts";
+import { DEFAULT_MAX_TOKENS, MIN_THINKING_BUDGET, supportsOpenAiReasoningNoneV6Only, usesAnthropicAdaptiveThinking } from "./encode.ts";
 
 function invalid(param: string): Refusal {
   return new Refusal(code.INVALID, param);
@@ -169,6 +170,13 @@ export interface DecodeOptions {
    * `false` keeps `v2` to `v5` frozen, dropping `effort` whenever `thinking.type !== "adaptive"`.
    */
   readonly acceptStandaloneAnthropicEffort?: boolean;
+  /**
+   * Accept OpenAI Responses freeform `custom` tools (`tools[].type === "custom"`,
+   * `tool_choice: { type: "custom", name }`, and `input[]` `custom_tool_call` / `custom_tool_call_output`),
+   * lowering them to `{ input: string }` function tools (`gray-lane-translation-v7`, live).
+   * `false` keeps `v2` to `v6` frozen, refusing them as built-in tools.
+   */
+  readonly acceptResponsesCustomTools?: boolean;
 }
 
 const RESPONSES_WEB_SEARCH_KEYS: readonly string[] = [
@@ -400,6 +408,310 @@ export function hasTranslationV6Features(from: Protocol, to: Protocol, body: Jso
   return false;
 }
 
+function hasResponsesCustomToolFeatures(body: JsonObject): boolean {
+  const tools = get(body, "tools");
+  if (isArray(tools) && tools.some((t) => isObject(t) && get(t, "type") === "custom")) return true;
+  const choice = get(body, "tool_choice");
+  if (isObject(choice) && get(choice, "type") === "custom") return true;
+  const input = get(body, "input");
+  if (
+    isArray(input) &&
+    input.some((item) => {
+      if (!isObject(item)) return false;
+      const typ = get(item, "type");
+      return typ === "custom_tool_call" || typ === "custom_tool_call_output";
+    })
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function decodedReasoningForV7(from: Protocol, body: JsonObject): Reasoning | undefined {
+  switch (from) {
+    case "open_ai_chat": {
+      const r = present(get(body, "reasoning_effort"));
+      if (typeof r !== "string") return undefined;
+      if (r === "none") return { kind: "disabled" };
+      const e = normalizedEffort(r);
+      return e === undefined ? undefined : { kind: "effort", effort: e };
+    }
+    case "open_ai_responses": {
+      const r = present(get(body, "reasoning"));
+      if (!isObject(r)) return undefined;
+      const e = present(get(r, "effort"));
+      if (typeof e !== "string") return undefined;
+      if (e === "none") return { kind: "disabled" };
+      const norm = normalizedEffort(e);
+      return norm === undefined ? undefined : { kind: "effort", effort: norm };
+    }
+    case "gemini": {
+      const gen = present(get(body, "generationConfig") ?? get(body, "generation_config"));
+      if (!isObject(gen)) return undefined;
+      const tc = present(get(gen, "thinkingConfig") ?? get(gen, "thinking_config"));
+      if (!isObject(tc)) return undefined;
+      // Sorted key order in `geminiGeneration` processes `thinkingBudget` before `thinkingLevel`, so `thinkingLevel` wins.
+      const level = present(get(tc, "thinkingLevel") ?? get(tc, "thinking_level"));
+      if (typeof level === "string") {
+        const lower = level.toLowerCase();
+        if (lower === "none") return { kind: "disabled" };
+        const norm = normalizedEffort(lower);
+        return norm === undefined ? undefined : { kind: "effort", effort: norm };
+      }
+      const budget = present(get(tc, "thinkingBudget") ?? get(tc, "thinking_budget"));
+      const n = typeof budget === "bigint" ? budget : typeof budget === "number" && Number.isInteger(budget) ? BigInt(budget) : undefined;
+      if (n === undefined) return undefined;
+      if (n === 0n) return { kind: "disabled" };
+      if (n === -1n) return { kind: "effort", effort: "medium" };
+      return n > 0n ? { kind: "budget", budget: n } : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function clientOmittedOutputCap(from: Protocol, body: JsonObject): boolean {
+  switch (from) {
+    case "open_ai_chat":
+      return present(get(body, "max_tokens")) === undefined && present(get(body, "max_completion_tokens")) === undefined;
+    case "open_ai_responses":
+      return present(get(body, "max_output_tokens")) === undefined;
+    case "gemini": {
+      const gen = present(get(body, "generationConfig") ?? get(body, "generation_config"));
+      if (!isObject(gen)) return true;
+      return present(get(gen, "maxOutputTokens") ?? get(gen, "max_output_tokens")) === undefined;
+    }
+    default:
+      return false;
+  }
+}
+
+function hasMidTurnSystem(from: Protocol, body: JsonObject): boolean {
+  if (from === "open_ai_responses") {
+    const input = present(get(body, "input"));
+    if (!isArray(input)) return false;
+    let leading = true;
+    for (const value of input) {
+      if (!isObject(value)) continue;
+      const typ = typeof get(value, "type") === "string" ? (get(value, "type") as string) : "message";
+      if (typ === "message") {
+        const r = get(value, "role");
+        if (r === "system" || r === "developer") {
+          if (!leading) return true;
+          continue;
+        }
+      }
+      leading = false;
+    }
+    return false;
+  }
+  if (from === "open_ai_chat") {
+    const messages = present(get(body, "messages"));
+    if (!isArray(messages)) return false;
+    let leading = true;
+    for (const value of messages) {
+      if (!isObject(value)) continue;
+      const r = get(value, "role");
+      if (r === "system" || r === "developer") {
+        if (!leading) return true;
+        continue;
+      }
+      leading = false;
+    }
+    return false;
+  }
+  return false;
+}
+
+function needsChatSystemOrUserMerge(from: Protocol, body: JsonObject): boolean {
+  switch (from) {
+    case "open_ai_responses": {
+      let leadingSystemCount = present(get(body, "instructions")) !== undefined ? 1 : 0;
+      const input = present(get(body, "input"));
+      if (!isArray(input)) return leadingSystemCount > 1;
+      let leading = true;
+      let prevChatRole: "user" | "assistant" | "tool" | undefined;
+      for (const value of input) {
+        if (!isObject(value)) continue;
+        const typ = typeof get(value, "type") === "string" ? (get(value, "type") as string) : "message";
+        if (typ === "message") {
+          const r = get(value, "role");
+          if (r === "system" || r === "developer") {
+            if (!leading) return true;
+            const c = present(get(value, "content"));
+            leadingSystemCount += typeof c === "string" ? 1 : isArray(c) ? c.length : 0;
+            if (leadingSystemCount > 1) return true;
+            continue;
+          }
+          leading = false;
+          if (r === "user") {
+            const c = present(get(value, "content"));
+            const nonEmpty = typeof c === "string" || (isArray(c) && c.length > 0);
+            if (nonEmpty) {
+              if (prevChatRole === "user") return true;
+              prevChatRole = "user";
+            }
+          } else if (r === "assistant") {
+            prevChatRole = "assistant";
+          }
+        } else if (typ === "function_call" || typ === "custom_tool_call" || typ === "reasoning") {
+          leading = false;
+          prevChatRole = "assistant";
+        } else if (typ === "function_call_output" || typ === "custom_tool_call_output") {
+          leading = false;
+          prevChatRole = "tool";
+          const output = get(value, "output");
+          if (isArray(output) && output.some((c) => isObject(c) && get(c, "type") === "input_image")) {
+            prevChatRole = "user";
+          }
+        } else {
+          leading = false;
+        }
+      }
+      return leadingSystemCount > 1;
+    }
+    case "anthropic_messages": {
+      const sys = present(get(body, "system"));
+      if (isArray(sys) && sys.length > 1) return true;
+      const messages = present(get(body, "messages"));
+      if (!isArray(messages)) return false;
+      let prevChatRole: "user" | "assistant" | "tool" | undefined;
+      for (const m of messages) {
+        if (!isObject(m)) continue;
+        const r = get(m, "role");
+        if (r === "assistant") {
+          prevChatRole = "assistant";
+        } else if (r === "user") {
+          const content = get(m, "content");
+          if (typeof content === "string") {
+            if (prevChatRole === "user") return true;
+            prevChatRole = "user";
+          } else if (isArray(content)) {
+            let hasResult = false;
+            let hasSpilledImage = false;
+            let hasDirectPart = false;
+            for (const b of content) {
+              if (!isObject(b)) continue;
+              const bt = get(b, "type");
+              if (bt === "tool_result") {
+                hasResult = true;
+                const c = get(b, "content");
+                if (isArray(c) && c.some((x) => isObject(x) && get(x, "type") === "image")) hasSpilledImage = true;
+              } else if (bt === "text" || bt === "image") {
+                hasDirectPart = true;
+              }
+            }
+            if (hasResult) prevChatRole = "tool";
+            if (hasSpilledImage) {
+              if (prevChatRole === "user") return true;
+              prevChatRole = "user";
+            }
+            if (hasDirectPart) {
+              if (prevChatRole === "user") return true;
+              prevChatRole = "user";
+            }
+          }
+        }
+      }
+      return false;
+    }
+    case "gemini": {
+      const sys = present(get(body, "systemInstruction") ?? get(body, "system_instruction"));
+      if (isObject(sys)) {
+        const parts = present(get(sys, "parts"));
+        if (isArray(parts) && parts.length > 1) return true;
+      }
+      const contents = present(get(body, "contents"));
+      if (!isArray(contents)) return false;
+      let prevChatRole: "user" | "assistant" | "tool" | undefined;
+      for (const entry of contents) {
+        if (!isObject(entry)) continue;
+        const r = typeof get(entry, "role") === "string" ? (get(entry, "role") as string) : "user";
+        const rawParts = get(entry, "parts");
+        const isAssistant = r === "model" && !(isArray(rawParts) && isGeminiFunctionResponseOnlyParts(rawParts));
+        if (isAssistant) {
+          prevChatRole = "assistant";
+        } else if (isArray(rawParts)) {
+          let hasResult = false;
+          let hasSpilledImage = false;
+          let hasDirectPart = false;
+          for (const part of rawParts) {
+            if (!isObject(part)) continue;
+            const fr = geminiFunctionResponseOf(part);
+            if (fr !== undefined) {
+              hasResult = true;
+              if (isObject(fr)) {
+                const frParts = present(get(fr, "parts"));
+                if (isArray(frParts) && frParts.length > 0) hasSpilledImage = true;
+              }
+            } else if (has(part, "text") || has(part, "inlineData") || has(part, "inline_data")) {
+              hasDirectPart = true;
+            }
+          }
+          if (hasResult) prevChatRole = "tool";
+          if (hasSpilledImage) {
+            if (prevChatRole === "user") return true;
+            prevChatRole = "user";
+          }
+          if (hasDirectPart) {
+            if (prevChatRole === "user") return true;
+            prevChatRole = "user";
+          }
+        }
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether a request needs `gray-lane-translation-v7`, the lowest translation that writes it: v2 to v6 either refuse
+ * or write different bytes for every request this answers true for, and v7 writes the same bytes as v6 for every
+ * other one. True when:
+ * 1. `from === "open_ai_responses"` with a `custom` tool in `tools[]`, `tool_choice: { type: "custom", ... }`, or
+ *    `custom_tool_call` / `custom_tool_call_output` in `input[]`;
+ * 2. `to === "anthropic_messages"`, the model uses adaptive thinking (`usesAnthropicAdaptiveThinking`), and
+ *    non-disabled reasoning is requested;
+ * 3. `to === "anthropic_messages"`, the model uses legacy `budget_tokens`, the client omitted an output cap,
+ *    `outputCap` (if written) is above `DEFAULT_MAX_TOKENS` (4096), and the decoded reasoning budget is `>= 4096`;
+ * 4. `to === "open_ai_chat"` with more than one leading system segment, any mid-turn system/developer turn, or
+ *    consecutive user messages (including a spilled tool-result image beside user content);
+ * 5. `(to === "anthropic_messages" || to === "gemini")` with any mid-turn system/developer turn.
+ */
+export function hasTranslationV7Features(
+  from: Protocol,
+  to: Protocol,
+  body: Json,
+  pathModel?: string,
+  outputCap?: bigint,
+): boolean {
+  if (!isObject(body)) return false;
+  if (from === "open_ai_responses" && hasResponsesCustomToolFeatures(body)) return true;
+  if (to === "anthropic_messages") {
+    const rawModel = present(get(body, "model"));
+    const effectiveModel = typeof rawModel === "string" ? rawModel : pathModel;
+    const reasoning = decodedReasoningForV7(from, body);
+    if (reasoning !== undefined && reasoning.kind !== "disabled") {
+      if (effectiveModel !== undefined && usesAnthropicAdaptiveThinking(effectiveModel)) return true;
+      if (
+        clientOmittedOutputCap(from, body) &&
+        (outputCap === undefined || outputCap > DEFAULT_MAX_TOKENS) &&
+        (reasoningBudget(reasoning) ?? MIN_THINKING_BUDGET) >= DEFAULT_MAX_TOKENS
+      ) {
+        return true;
+      }
+    }
+    if (hasMidTurnSystem(from, body)) return true;
+  } else if (to === "open_ai_chat") {
+    if (needsChatSystemOrUserMerge(from, body)) return true;
+  } else if (to === "gemini") {
+    if (hasMidTurnSystem(from, body)) return true;
+  }
+  return false;
+}
+
 /** `request`: decodes a client request of `protocol` into the IR, or throws a Refusal. */
 export function decodeRequest(protocol: Protocol, body: Json, pathModel: string | undefined, options?: DecodeOptions): Request {
   const o = obj(body, "body");
@@ -418,7 +730,14 @@ export function decodeRequest(protocol: Protocol, body: Json, pathModel: string 
       chat(o, req);
       break;
     case "open_ai_responses":
-      responses(o, req, options?.acceptClientMetadata ?? true, options?.acceptResponsesCodexTools ?? true, options?.acceptLiveWebSearch ?? true);
+      responses(
+        o,
+        req,
+        options?.acceptClientMetadata ?? true,
+        options?.acceptResponsesCodexTools ?? true,
+        options?.acceptLiveWebSearch ?? true,
+        options?.acceptResponsesCustomTools ?? true,
+      );
       break;
     case "anthropic_messages":
       anthropic(o, req, options?.acceptMessagesContextManagement ?? true, options?.acceptStandaloneAnthropicEffort ?? true);
@@ -806,7 +1125,75 @@ function responsesFunctionTool(t: JsonObject, param: string, acceptDeferLoadingF
   return functionTool(f, param);
 }
 
-function responses(o: JsonObject, req: Request, acceptClientMetadata: boolean, acceptCodexTools: boolean, acceptLiveWebSearch: boolean): void {
+const RESPONSES_CUSTOM_TOOL_KEYS: readonly string[] = ["type", "name", "description", "format", "defer_loading"];
+
+const RESPONSES_CUSTOM_TOOL_PARAMETERS: JsonObject = {
+  type: "object",
+  properties: {
+    input: { type: "string", description: "Raw tool input text." },
+  },
+  required: ["input"],
+  additionalProperties: false,
+};
+
+function responsesCustomTool(t: JsonObject, param: string, req: Request): Tool {
+  for (const key of sortedKeys(t)) {
+    if (present(get(t, key)) === undefined) continue;
+    if (!RESPONSES_CUSTOM_TOOL_KEYS.includes(key)) throw feature(`${param}.${key}`);
+  }
+  const defer = present(get(t, "defer_loading"));
+  if (defer !== undefined && defer !== false) throw feature(`${param}.defer_loading`);
+  const name = text(get(t, "name"), `${param}.name`);
+  if (name.length === 0) throw invalid(`${param}.name`);
+  const rawDesc = present(get(t, "description"));
+  const baseDesc = rawDesc === undefined ? undefined : text(rawDesc, `${param}.description`);
+  let grammarNote: string | undefined;
+  const rawFormat = present(get(t, "format"));
+  if (rawFormat !== undefined) {
+    const fmt = obj(rawFormat, `${param}.format`);
+    const fmtType = get(fmt, "type");
+    if (fmtType === "text") {
+      for (const key of sortedKeys(fmt)) {
+        if (present(get(fmt, key)) === undefined) continue;
+        if (key !== "type") throw feature(`${param}.format.${key}`);
+      }
+    } else if (fmtType === "grammar") {
+      for (const key of sortedKeys(fmt)) {
+        if (present(get(fmt, key)) === undefined) continue;
+        if (!["type", "syntax", "definition"].includes(key)) throw feature(`${param}.format.${key}`);
+      }
+      const syntax = text(get(fmt, "syntax"), `${param}.format.syntax`);
+      if (syntax !== "lark" && syntax !== "regex") throw new Refusal(code.VALUE, `${param}.format.syntax`);
+      const definition = text(get(fmt, "definition"), `${param}.format.definition`);
+      if (definition.length === 0) throw invalid(`${param}.format.definition`);
+      req.dropped.add("custom_tool_format");
+      grammarNote = `Input must conform to this ${syntax} grammar:\n${definition}`;
+    } else if (typeof fmtType !== "string") {
+      throw invalid(`${param}.format.type`);
+    } else {
+      throw new Refusal(code.VALUE, `${param}.format.type`);
+    }
+  }
+  const descParts: string[] = [];
+  if (baseDesc !== undefined && baseDesc !== "") descParts.push(baseDesc);
+  descParts.push("Pass the raw tool input as the `input` string argument.");
+  if (grammarNote !== undefined) descParts.push(grammarNote);
+  return {
+    name,
+    description: descParts.join("\n"),
+    parameters: RESPONSES_CUSTOM_TOOL_PARAMETERS,
+    strict: undefined,
+  };
+}
+
+function responses(
+  o: JsonObject,
+  req: Request,
+  acceptClientMetadata: boolean,
+  acceptCodexTools: boolean,
+  acceptLiveWebSearch: boolean,
+  acceptCustomTools: boolean,
+): void {
   for (const [k, value] of members(o)) {
     const v = present(value);
     switch (k) {
@@ -847,9 +1234,15 @@ function responses(o: JsonObject, req: Request, acceptClientMetadata: boolean, a
             const typ = get(t, "type");
             if (typ === "function") {
               const fn = responsesFunctionTool(t, param, acceptCodexTools);
-              if (req.toolNamespaces.has(fn.name)) throw new Refusal(code.VALUE, `${param}.name`);
+              if (req.toolNamespaces.has(fn.name) || req.customTools.has(fn.name)) throw new Refusal(code.VALUE, `${param}.name`);
               seenToolNames.add(fn.name);
               req.tools.push(fn);
+            } else if (acceptCustomTools && typ === "custom") {
+              const customTool = responsesCustomTool(t, param, req);
+              if (seenToolNames.has(customTool.name)) throw new Refusal(code.VALUE, `${param}.name`);
+              seenToolNames.add(customTool.name);
+              req.customTools.add(customTool.name);
+              req.tools.push(customTool);
             } else if (acceptCodexTools && typ === "namespace") {
               for (const key of sortedKeys(t)) {
                 if (present(get(t, key)) === undefined) continue;
@@ -907,6 +1300,14 @@ function responses(o: JsonObject, req: Request, acceptClientMetadata: boolean, a
               if (ns.length === 0) throw invalid(`${k}.namespace`);
               name = flattenNamespacedTool(ns, rawName);
             }
+            req.toolChoice = { kind: "named", name };
+          } else if (acceptCustomTools && typ === "custom") {
+            for (const key of sortedKeys(v)) {
+              if (present(get(v, key)) === undefined) continue;
+              if (key !== "type" && key !== "name") throw feature(`${k}.${key}`);
+            }
+            const name = text(get(v, "name"), `${k}.name`);
+            if (name.length === 0) throw invalid(`${k}.name`);
             req.toolChoice = { kind: "named", name };
           } else if (typ === "allowed_tools") {
             throw feature(k);
@@ -1052,6 +1453,36 @@ function responses(o: JsonObject, req: Request, acceptClientMetadata: boolean, a
           break;
         }
         case "function_call_output": {
+          const id = splitId(text(get(item, "call_id"), `${p}.call_id`)).id;
+          const output = present(get(item, "output"));
+          let content: ResultPart[];
+          if (typeof output === "string") {
+            content = [{ kind: "text", text: output }];
+          } else if (isArray(output)) {
+            content = responsesContent(output, `${p}.output`, req).map((c): ResultPart => {
+              if (c.kind === "text") return { kind: "text", text: c.text };
+              if (c.kind === "image") return { kind: "image", image: c.image };
+              throw feature(`${p}.output`);
+            });
+          } else {
+            throw invalid(`${p}.output`);
+          }
+          role = "user";
+          part = { kind: "result", result: { id, name: undefined, content, isError: false } };
+          break;
+        }
+        case "custom_tool_call": {
+          if (!acceptCustomTools) throw new Refusal(code.BUILTIN_TOOL, p);
+          const split = splitId(text(get(item, "call_id"), `${p}.call_id`));
+          const name = text(get(item, "name"), `${p}.name`);
+          if (name.length === 0) throw invalid(`${p}.name`);
+          const rawInput = text(get(item, "input"), `${p}.input`);
+          role = "assistant";
+          part = { kind: "call", call: { id: split.id, name, arguments: toJsonString({ input: rawInput }), signature: split.signature } };
+          break;
+        }
+        case "custom_tool_call_output": {
+          if (!acceptCustomTools) throw new Refusal(code.BUILTIN_TOOL, p);
           const id = splitId(text(get(item, "call_id"), `${p}.call_id`)).id;
           const output = present(get(item, "output"));
           let content: ResultPart[];

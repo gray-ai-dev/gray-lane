@@ -665,13 +665,30 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
   // here, exactly as before the plan existed.
   overlay = decisionOverlay(decisions);
   run.laneRelays.laneDecisions = decisions;
+  let translationCapWritten = written;
+  let effectiveOutputCap = sizing.outputCap;
   if (translation !== null) {
     // The cap Gray chose goes into the upstream body, with the upstream's field.
+    // When `written` is false (e.g. a model with no listed `maxOutput` in `snapshot.models`), a translated
+    // Anthropic legacy-thinking body may carry a pre-admission placeholder `max_tokens` above `sizing.heldOutput`:
+    // clamp it to `sizing.heldOutput` so an upstream never receives a larger cap than the hold covers.
+    const heldCap = Number(sizing.heldOutput > 4_294_967_295n ? 4_294_967_295n : sizing.heldOutput);
+    const placeholderExceedsHold =
+      sizing.defaultCap &&
+      !written &&
+      translation.upstream === "anthropic_messages" &&
+      typeof translation.body.max_tokens === "bigint" &&
+      translation.body.max_tokens > BigInt(heldCap);
     if (written) {
       translation.writeOutputCap(sizing.outputCap);
       run.facts.translationCap = BigInt(sizing.outputCap);
+    } else if (placeholderExceedsHold) {
+      translation.writeOutputCap(heldCap);
+      run.facts.translationCap = BigInt(heldCap);
+      translationCapWritten = true;
+      effectiveOutputCap = heldCap;
     }
-    const stated = !sizing.defaultCap || written ? sizing.outputCap : null;
+    const stated = !sizing.defaultCap || translationCapWritten ? effectiveOutputCap : null;
     const refreshed = translation.refreshContract(canonical.model, canonical.stream, stated);
     if (refreshed !== null) return final(refuse(run, refreshed, "output_cap"));
   } else if (written && capOverlay(protocol, parsed.value, sizing.outputCap, overlay) !== undefined) {
@@ -685,8 +702,8 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
     run.settlement.boundM = m;
     run.settlement.boundMicrousd = amount;
   }
-  run.facts.outputCap = sizing.defaultCap ? (written ? sizing.outputCap : null) : sizing.outputCap;
-  run.facts.outputCapSource = sizing.defaultCap ? (written ? "default" : null) : "client";
+  run.facts.outputCap = sizing.defaultCap ? (translationCapWritten ? effectiveOutputCap : null) : sizing.outputCap;
+  run.facts.outputCapSource = sizing.defaultCap ? (translationCapWritten ? "default" : null) : "client";
   run.facts.outputCapReason = sizing.outputLimitReason ?? null;
   // H at the cap the record names; unset outside debt mode (`Priced.expected`). A model check never reaches an admit
   // (`admitHold` answers it first), so it never sends this.

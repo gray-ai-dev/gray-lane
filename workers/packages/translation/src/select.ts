@@ -127,6 +127,8 @@ export class Translation {
   readonly streamUsage: boolean;
   /** Flattened upstream tool name -> Responses `{ namespace, name }` map, when any `namespace` tools were declared. */
   readonly toolNamespaces: ReadonlyMap<string, NamespacedToolName> | undefined;
+  /** OpenAI Responses freeform `custom` tool names lowered to `{ input: string }` function tools, when any were declared. */
+  readonly customTools: ReadonlySet<string> | undefined;
 
   constructor(client: Protocol, upstream: Protocol, translated: TranslatedRequest, bodyBytes: bigint, contract: CanonicalRequest) {
     this.client = client;
@@ -138,6 +140,7 @@ export class Translation {
     this.outputCap = translated.outputCap;
     this.streamUsage = translated.streamUsage;
     this.toolNamespaces = translated.toolNamespaces;
+    this.customTools = translated.customTools;
   }
 
   /**
@@ -190,7 +193,7 @@ export class Translation {
    * Lets go of the request side once an upstream answered and no attempt follows (the gateway's `releaseRequestBody`):
    * the upstream body and the contract's messages are the prompt, as large as the conversation, and a translated
    * stream would otherwise keep them for its whole length. What the answer side reads stays: `client`, `upstream`,
-   * `dropped`, `streamUsage`, `toolNamespaces` and the rest of the contract (bounded fields, no prompt text).
+   * `dropped`, `streamUsage`, `toolNamespaces`, `customTools` and the rest of the contract (bounded fields, no prompt text).
    * The contract gets a new object, so a reference taken before the release keeps its own messages; nothing on the
    * request path holds one past the commit (2026-12-15).
    */
@@ -221,6 +224,7 @@ export class Translation {
       model,
       streamUsage: this.streamUsage,
       ...(this.toolNamespaces === undefined ? {} : { toolNamespaces: this.toolNamespaces }),
+      ...(this.customTools === undefined ? {} : { customTools: this.customTools }),
     };
   }
 

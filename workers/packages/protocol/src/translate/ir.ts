@@ -31,6 +31,8 @@ export interface Request {
   tools: Tool[];
   /** Maps flattened upstream tool names back to their Responses `{ namespace, name }` pair. */
   toolNamespaces: Map<string, NamespacedToolName>;
+  /** OpenAI Responses freeform `custom` tool names lowered to `{ input: string }` function tools. */
+  customTools: Set<string>;
   toolChoice: Choice | undefined;
   parallelToolCalls: boolean | undefined;
   format: Format | undefined;
@@ -65,6 +67,7 @@ export function emptyRequest(model: string): Request {
     turns: [],
     tools: [],
     toolNamespaces: new Map(),
+    customTools: new Set(),
     toolChoice: undefined,
     parallelToolCalls: undefined,
     format: undefined,

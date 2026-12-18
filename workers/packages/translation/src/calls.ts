@@ -44,9 +44,13 @@ export class CallSet {
   }
 
   push(name: string, args: Json): void {
-    const text = canonicalArguments(args);
-    this.calls.push([name, text]);
-    this.heap += PROJECTION_NODE_BYTES.item + PROJECTION_NODE_BYTES.array + 2 * PROJECTION_NODE_BYTES.item + PROJECTION_NODE_BYTES.string + stringHeapBytes(text);
+    this.pushKey(name, canonicalArguments(args));
+  }
+
+  /** Records a call whose comparison key is already canonicalized (e.g. `r:${raw}` for custom tools). */
+  pushKey(name: string, key: string): void {
+    this.calls.push([name, key]);
+    this.heap += PROJECTION_NODE_BYTES.item + PROJECTION_NODE_BYTES.array + 2 * PROJECTION_NODE_BYTES.item + PROJECTION_NODE_BYTES.string + stringHeapBytes(key);
   }
 
   /**

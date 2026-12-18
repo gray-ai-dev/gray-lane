@@ -37,6 +37,11 @@ export interface ResponseContext {
    * `namespace` on `function_call` items.
    */
   readonly toolNamespaces?: ReadonlyMap<string, NamespacedToolName>;
+  /**
+   * OpenAI Responses freeform `custom` tool names lowered to `{ input: string }` function tools so
+   * non-stream and streaming Responses answers render `custom_tool_call` items and unwrap `{"input": "..."}`.
+   */
+  readonly customTools?: ReadonlySet<string>;
 }
 
 function upstream(param: string): Refusal {
@@ -360,6 +365,20 @@ export function argumentsObject(args: Json): JsonObject {
   throw new Refusal(code.UPSTREAM_ARGUMENTS, "arguments");
 }
 
+/**
+ * Unwraps a lowered Responses `custom` tool's upstream JSON arguments (`{"input": "..."}`) back into its raw
+ * freeform text. Rejects missing/non-string `input`, extra keys, empty/non-object JSON, or malformed JSON with
+ * `translation_invalid_upstream_arguments`.
+ */
+export function unwrapCustomToolInput(args: Json): string {
+  const object = argumentsObject(args);
+  const keys = Object.keys(object);
+  if (keys.length !== 1 || keys[0] !== "input" || typeof object.input !== "string") {
+    throw new Refusal(code.UPSTREAM_ARGUMENTS, "arguments");
+  }
+  return object.input;
+}
+
 /** `render`: the IR as a client response of `client`. */
 export function renderResponse(client: Protocol, upstreamProtocol: Protocol, r: Response, ctx: ResponseContext): JsonObject {
   const model = r.model === "" ? ctx.model : r.model;
@@ -407,6 +426,15 @@ export function renderResponse(client: Protocol, upstreamProtocol: Protocol, r: 
           const part = { type: "output_text", text: o.text, annotations: [] };
           if (last !== undefined && last.type === "message") (last.content as Json[]).push(part);
           else items.push({ type: "message", id: `msg_${seed}_${n}`, status: "completed", role: "assistant", content: [part] });
+        } else if (ctx.customTools?.has(o.call.name)) {
+          items.push({
+            type: "custom_tool_call",
+            id: `ctc_${seed}_${n}`,
+            call_id: clientCallId(o.call, undefined),
+            name: o.call.name,
+            input: unwrapCustomToolInput(o.call.arguments),
+            status: "completed",
+          });
         } else {
           const resolved = ctx.toolNamespaces?.get(o.call.name);
           const callItem: JsonObject = {

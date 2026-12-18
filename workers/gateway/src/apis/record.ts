@@ -13,6 +13,7 @@ import { entryRefusalReasonOf } from "../lane/observability.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { signEntryReceipt } from "../lane/standard-api.ts";
+import { type RefusalDetail, refusalDetailLogLine, refusalDetailOf } from "../refusal-log.ts";
 import { failoverPriceMultipleOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
 import { emitRecord, recordDelivery, type AdmissionStage, type RequestOutcome, type RequestRecord } from "../sinks.ts";
 import { settledBy } from "../withheld.ts";
@@ -34,21 +35,39 @@ export function refuse(run: ApiRunCore, error: ApiError, stage: AdmissionStage |
     }
   }
   const response = errorResponse(run, error);
-  record(run, error.status, error.status >= 500 ? "failed" : error.status === 499 ? "cancelled" : "rejected", error.code);
+  record(run, error.status, error.status >= 500 ? "failed" : error.status === 499 ? "cancelled" : "rejected", error.code, refusalDetailOf(error));
   return response;
 }
 
-export function record(run: ApiRunCore, status: number, outcome: RequestOutcome, code: string | null): void {
+export function record(
+  run: ApiRunCore,
+  status: number,
+  outcome: RequestOutcome,
+  code: string | null,
+  refusalDetail: RefusalDetail | null = null,
+): void {
   if (run.recorded) return;
   // The request's count may still answer the key's 429 in this refusal's place: its record waits (`closeRate`).
   if (run.rateOpen) {
-    run.pendingRecord = { status, outcome, code };
+    run.pendingRecord = { status, outcome, code, ...(refusalDetail === null ? {} : { refusalDetail }) };
     return;
   }
   // The request ends: a refusal still held for a failover counts against its route if the answer reached
   // the client, and is dropped otherwise (`close_request`).
   settleHeld(run, outcome === "completed");
   run.recorded = true;
+  if (refusalDetail !== null) {
+    const line = refusalDetailLogLine({
+      requestId: run.requestId,
+      protocol: run.protocol,
+      model: run.model,
+      status,
+      code,
+      stage: run.admission,
+      detail: refusalDetail,
+    });
+    emitStructuredLog(laneSafeLog(line), { stream: "warn" });
+  }
   if (status >= 400 && (run.admission !== "admitted" || run.attempts.length === 0)) {
     (run.lane.refusals ?? run.lane.state.refusals)?.record(entryRefusalReasonOf(code), run.routeClass);
   }
@@ -294,7 +313,7 @@ export async function closeRate(run: ApiRunCore, response: Response): Promise<Re
   const pending = run.pendingRecord;
   run.pendingRecord = null;
   if (over === null || pending === null) {
-    if (pending !== null) record(run, pending.status, pending.outcome, pending.code);
+    if (pending !== null) record(run, pending.status, pending.outcome, pending.code, pending.refusalDetail ?? null);
     return response;
   }
   // The key's minute or live revocation answers instead of the refusal that waited.

@@ -28,6 +28,7 @@ import type { RecordedSides } from "../money.ts";
 import type { Outbound } from "../outbound.ts";
 import type { AnswerShare, Retained } from "../retained.ts";
 import type { UtilityAsk } from "../routes.ts";
+import type { RefusalDetail } from "../refusal-log.ts";
 import { statedOf, type PreferenceLevelFacts, type RoutingFacts, type StatedRouting } from "../request-routing.ts";
 import type { AdmissionStage, clientFields, AttemptRecord, BillingOutcome, CandidateRecord, FreeReason, RequestOutcome, RetryEvent } from "../sinks.ts";
 import type { GatewaySnapshot, KeyRecord } from "../snapshot.ts";
@@ -634,7 +635,7 @@ export interface RecordState {
   emitted: Promise<void>;
 /** A later model the customer listed may still serve the request: a failure's record waits (`record`). */
   deferRecord: boolean;
-  pendingRecord: { readonly status: number; readonly outcome: RequestOutcome; readonly code: string | null } | null;
+  pendingRecord: { readonly status: number; readonly outcome: RequestOutcome; readonly code: string | null; readonly refusalDetail?: RefusalDetail | null } | null;
 /** The status the request's record gives the client: a stack receipt's `response.returned.status`. */
   recordedStatus: number | null;
 }

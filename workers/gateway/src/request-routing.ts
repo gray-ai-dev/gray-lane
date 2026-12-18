@@ -25,6 +25,7 @@ import {
   type RoutingPoolFallback,
   type RoutingPoolRefusal,
   type RoutingExclusion,
+  type RoutingExplore,
   type RoutingHeadReason,
   type RoutingParams,
   type RoutingPolicy,
@@ -618,6 +619,22 @@ function refusal(facts: RoutingFacts): RoutingExclusion | null {
 }
 
 /**
+ * What guarded exploration compared against when it put the plan's head first (`explore`, 2026-12-18): the in-window
+ * pick's endpoint, its cost and the cap the formula applied, both from the formula's evidence and rounded by `microusd`
+ * as a candidate's cost. Only for a head the record says `unselected`; nothing when the evidence holds none, the pick is
+ * not among the routes read, or a figure is not a safe whole micro-USD.
+ */
+function exploreOf(facts: RoutingFacts): { readonly explore?: RoutingExplore } {
+  const evidence = facts.evidence?.utility?.explore;
+  if (facts.refused !== null || facts.headReason !== "unselected" || evidence === undefined) return {};
+  const pick = facts.routes.find((r) => r.key === evidence.pickKey);
+  const pickCost = microusd(evidence.pickCost);
+  const cap = microusd(evidence.cap);
+  if (pick === undefined || pickCost === null || cap === null) return {};
+  return { explore: { pick_endpoint_id: pick.endpointId, pick_cost_microusd: pickCost, cap_microusd: cap } };
+}
+
+/**
  * The record a request's facts make (`routing_record`; `v` 1, the main entry): every member as docs/utility-routing-reads.md
  * "The record" has it. A refused request has no head, session or chosen route and none in the draw; one the preference
  * refused entered no constraint.
@@ -666,6 +683,7 @@ export function routingRecord(facts: RoutingFacts): RequestRoutingRecord {
     ...(facts.poolFallback === undefined ? {} : { pool_fallback: { pool_id: facts.poolFallback.pool_id, reason: facts.poolFallback.reason } }),
     ...(facts.poolRefusal === undefined ? {} : { pool_refusal: { pool_id: facts.poolRefusal.pool_id, reason: facts.poolRefusal.reason } }),
     ...(facts.failoverPriceMultiple === undefined ? {} : { failover_price_multiple: facts.failoverPriceMultiple }),
+    ...exploreOf(facts),
   };
 }
 

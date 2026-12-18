@@ -159,6 +159,15 @@ export function parseResponse(protocol: Protocol, body: Json): CanonicalResponse
           const name = asResponseError(p, () => requireString(get(entry, "name"), "function_call.name", p));
           const input = asResponseError(p, () => requestArgumentValue(get(entry, "arguments"), p));
           content.push({ type: "tool_use", id, name, input });
+        } else if (typ === "custom_tool_call") {
+          const id = asStr(get(entry, "call_id"));
+          const name = asStr(get(entry, "name"));
+          const input = asStr(get(entry, "input"));
+          if (id !== undefined && name !== undefined && input !== undefined) {
+            content.push({ type: "tool_use", id, name, input });
+          } else {
+            content.push({ type: "native", protocol: p, value: entry });
+          }
         } else if (typ === "reasoning") {
           content.push(...asResponseError(p, () => blocks([entry], p)));
         } else if (typ !== undefined) {

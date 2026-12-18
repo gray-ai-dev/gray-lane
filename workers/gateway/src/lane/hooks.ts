@@ -30,8 +30,9 @@ import {
   type ReceiptBuilder,
 } from "@gray/attest";
 import { passedClientHeaders } from "@gray/lane-wire";
-import { openAiFamily, withDefaultAccept, type BodyLayout, type Protocol } from "@gray/protocol";
+import { openAiFamily, PROTOCOLS, withDefaultAccept, type BodyLayout, type Protocol } from "@gray/protocol";
 import { readTopLevelRewriteView } from "../parse.ts";
+import { isAllowedRefusalParam } from "../refusal-log.ts";
 import { CLIENT_NOT_ACCEPTED, ROUTE_INELIGIBLE } from "../routes.ts";
 import type { RequestRecord } from "../sinks.ts";
 import type { LaneContinuationExpanded, LaneEgress, LanePolicyOutcome, LaneReceiptDraft, LaneTiming, RewritePlan } from "./types.ts";
@@ -841,6 +842,12 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "media_kind",
   "container",
   "clip",
+  // Client 400 refusal details (`request_refusal_detail`): protocol, parameter name, missing capability labels, and
+  // combination flag, each strictly validated against closed sets or a field-name regex below so no content leaves.
+  "protocol",
+  "refusal_param",
+  "missing_capabilities",
+  "combination",
 ] as const);
 
 /**
@@ -871,6 +878,21 @@ const LANE_LOG_ALLOWED_SET: ReadonlySet<string> = new Set(LANE_LOG_ALLOWED);
 const LANE_LOG_CONTAINERS: ReadonlySet<string> = new Set(["mp4", "mov", "webm", "mp3", "wav", "m4a", "ogg", "flac"]);
 /** A reference clip's request field: a field name, and an array index for an array field (`reference_videos[1]`). */
 const LANE_LOG_CLIP_PATTERN = /^[A-Za-z0-9_.-]{1,40}(\[[0-9]{1,3}\])?$/;
+const LANE_LOG_PROTOCOLS: ReadonlySet<string> = new Set(PROTOCOLS);
+/** Exact closed set of capability labels emitted by `resolution.ts` and `@gray/media` in 400 `unsupported_capability`. */
+export const LANE_LOG_MISSING_CAPABILITIES = Object.freeze([
+  "streaming",
+  "non-streamed answers",
+  "tool calling",
+  "structured output (JSON schema)",
+  "reasoning",
+  "image or file input",
+  "base64 embeddings",
+  "a chosen number of dimensions",
+  "timed segments (`verbose_json`, `srt` or `vtt`)",
+] as const);
+const LANE_LOG_MISSING_CAPABILITIES_SET: ReadonlySet<string> = new Set(LANE_LOG_MISSING_CAPABILITIES);
+const LANE_LOG_MISSING_CAPABILITIES_MAX = 10;
 const LANE_LOG_DROPPED_SET: ReadonlySet<string> = new Set(LANE_LOG_DROPPED);
 const LANE_LOG_DISPATCH_STEPS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_SKIP_STEPS);
 const LANE_LOG_DISPATCH_PERMIT_REASONS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_PERMIT_REASONS);
@@ -909,6 +931,18 @@ export function laneSafeLog<T extends object>(event: T): T {
       if (typeof value !== "string" || !LANE_LOG_CONTAINERS.has(value)) continue;
     } else if (name === "clip") {
       if (typeof value !== "string" || !LANE_LOG_CLIP_PATTERN.test(value)) continue;
+    } else if (name === "protocol") {
+      if (typeof value !== "string" || !LANE_LOG_PROTOCOLS.has(value)) continue;
+    } else if (name === "refusal_param") {
+      if (!isAllowedRefusalParam(value)) continue;
+    } else if (name === "missing_capabilities") {
+      if (!Array.isArray(value) || value.length === 0 || value.length > LANE_LOG_MISSING_CAPABILITIES_MAX) continue;
+      const kept = value.filter((item): item is string => typeof item === "string" && LANE_LOG_MISSING_CAPABILITIES_SET.has(item));
+      if (kept.length === 0) continue;
+      out[name] = kept;
+      continue;
+    } else if (name === "combination") {
+      if (typeof value !== "boolean") continue;
     } else if (name === "retry_after_s") {
       if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) continue;
     }

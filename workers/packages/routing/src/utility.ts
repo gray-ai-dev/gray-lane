@@ -23,6 +23,7 @@ import type {
   ScoringSummary,
   StartRules,
   TtftPercentile,
+  UtilityExploreEvidence,
   UtilityInput,
   UtilityResult,
   UtilityRoute,
@@ -583,6 +584,7 @@ interface Evidence {
   lnUMax: number | null;
   priceMultiple: number | null;
   unselected: boolean;
+  explore?: UtilityExploreEvidence;
   routes: { key: string; lnU: number; cWorkload: number; metrics: EffectiveMetrics; inWindow: boolean; excludedBy: Constraint | null }[];
 }
 
@@ -622,6 +624,17 @@ interface GroupOrder {
   readonly lnMax: number;
   /** The unselected share moved a route to its head. */
   readonly unselected: boolean;
+  /** When `unselected`: the in-window pick the draw had put first, and the price cap exploration applied against it. */
+  readonly explore: UtilityExploreEvidence | null;
+}
+
+/**
+ * The most an outside-window route may cost to be explored against an in-window pick costing `anchorCost` (USD,
+ * customer workload cost): `max(anchorCost, COST_FLOOR_USD) * EXPLORE_MAX_PRICE_MULTIPLE * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK)`.
+ * The one place the cap is computed; `exploreCandidates` filters by it and the evidence records it.
+ */
+export function explorePriceCap(anchorCost: number): number {
+  return Math.max(anchorCost, COST_FLOOR_USD) * EXPLORE_MAX_PRICE_MULTIPLE * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK);
 }
 
 /**
@@ -638,7 +651,7 @@ export function exploreCandidates(
   scored: readonly Scored[],
   feedAvailable: boolean,
 ): readonly (readonly [index: number, weight: number])[] {
-  const priceCap = Math.max(anchorCost, COST_FLOOR_USD) * EXPLORE_MAX_PRICE_MULTIPLE * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK);
+  const priceCap = explorePriceCap(anchorCost);
   const eligible: number[] = [];
   for (const i of outside) {
     const s = scored[i]!;
@@ -669,8 +682,10 @@ function orderGroup(group: readonly number[], scored: readonly Scored[], input: 
   order.push(...byScore);
 
   let unselected = false;
+  let explore: UtilityExploreEvidence | null = null;
   if (unselectedChance(input.policy, input.sessionHit, groupBand.outside.length) > 0 && order.length > 0) {
-    const pool = exploreCandidates(groupBand.outside, scored[order[0]!]!.facts.cost, scored, input.feedAvailable);
+    const anchor = scored[order[0]!]!;
+    const pool = exploreCandidates(groupBand.outside, anchor.facts.cost, scored, input.feedAvailable);
     const chance = unselectedChance(input.policy, input.sessionHit, pool.length);
     const exploreSeed = input.exploreSeed ?? input.seed;
     if (chance > 0 && drawNumber(exploreSeed, "unselected") < chance) {
@@ -689,9 +704,10 @@ function orderGroup(group: readonly number[], scored: readonly Scored[], input: 
       order.splice(order.indexOf(pick), 1);
       order.unshift(pick);
       unselected = true;
+      explore = { pickKey: anchor.route.key, pickCost: anchor.facts.cost, cap: explorePriceCap(anchor.facts.cost) };
     }
   }
-  return { order, window: groupBand.window.length, lnMax: groupBand.lnMax, unselected };
+  return { order, window: groupBand.window.length, lnMax: groupBand.lnMax, unselected, explore };
 }
 
 /** The request's order, or the constraint that left nothing (docs "Constraints and the price cap", "Draw and order"). */
@@ -809,6 +825,7 @@ export function rankByUtility(input: UtilityInput): UtilityResult {
       evidence.window = ranked.window;
       evidence.lnUMax = ranked.lnMax;
       evidence.unselected = ranked.unselected;
+      if (ranked.explore !== null) evidence.explore = ranked.explore;
     }
     order.push(...ranked.order);
   }

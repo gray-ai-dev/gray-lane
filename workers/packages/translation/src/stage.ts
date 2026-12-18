@@ -21,11 +21,12 @@ import {
   TRANSLATION_CODES,
   type TranslationCode,
   parseResponse,
+  rustTrim,
   stringHeapBytes,
   translateResponse,
   translationErrorFrame,
 } from "@gray/protocol";
-import { type Json, asStr, get, isArray, isObject, toJsonString } from "@gray/json";
+import { type Json, asStr, get, isArray, isObject, parseStrict, toJsonString } from "@gray/json";
 import { CallSet, canonicalArguments } from "./calls.ts";
 
 /** Failure codes of the translation stages (HTTP 502 before the first release). */
@@ -85,31 +86,74 @@ function upstreamCallIdentity(name: string, toolNamespaces: ReadonlyMap<string, 
   return mapped === undefined ? name : callIdentity(mapped.name, mapped.namespace);
 }
 
+/**
+ * Unwraps a lowered Responses `custom` tool's upstream JSON arguments (`{"input": "..."}`) into its raw
+ * comparison key `r:${input}` so it matches the client's `custom_tool_call` raw input without colliding with
+ * JSON-parsed `function_call` arguments (`j:...`). Returns `undefined` when malformed (letting the translator
+ * fail with `UPSTREAM_ARGUMENTS` or the body check fail with `TOOL_CALL_MISMATCH`).
+ */
+function unwrapCustomToolKey(args: Json): string | undefined {
+  let obj: Json | undefined;
+  if (isObject(args)) {
+    obj = args;
+  } else if (typeof args === "string") {
+    if (rustTrim(args) === "") return undefined;
+    try {
+      const parsed = parseStrict(args);
+      if (isObject(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!isObject(obj)) return undefined;
+  const keys = Object.keys(obj);
+  if (keys.length !== 1 || keys[0] !== "input") return undefined;
+  const input = get(obj, "input");
+  return typeof input === "string" ? `r:${input}` : undefined;
+}
+
 class CallLedger {
   private readonly calls = new CallSet();
   private readonly byIndex = new Map<bigint, readonly [string, string]>();
   private readonly rawByIndex = new Map<bigint, string>();
   private readonly addedNamespaceByIndex = new Map<bigint, string | null>();
+  private readonly addedCustomByIndex = new Map<bigint, boolean>();
   private readonly toolNamespaces: ReadonlyMap<string, NamespacedToolName> | undefined;
-  private readonly trackResponsesNamespace: boolean;
+  private readonly customTools: ReadonlySet<string> | undefined;
+  private readonly trackResponsesClient: boolean;
   private conflict = false;
   private extraHeap = 0;
 
-  constructor(toolNamespaces?: ReadonlyMap<string, NamespacedToolName>, trackResponsesNamespace = false) {
+  constructor(
+    toolNamespaces?: ReadonlyMap<string, NamespacedToolName>,
+    trackResponsesClient = false,
+    customTools?: ReadonlySet<string>,
+  ) {
     this.toolNamespaces = toolNamespaces;
-    this.trackResponsesNamespace = trackResponsesNamespace;
+    this.trackResponsesClient = trackResponsesClient;
+    this.customTools = customTools;
   }
 
   observe(events: readonly CanonicalEvent[], seen: { tool: boolean }): void {
-    if (this.trackResponsesNamespace) {
+    if (this.trackResponsesClient) {
       for (const event of events) {
         if (event.type !== "native" || event.protocol !== "open_ai_responses" || !isObject(event.payload)) continue;
         if (asStr(get(event.payload, "type")) !== "response.output_item.added") continue;
         const item = get(event.payload, "item");
-        if (!isObject(item) || asStr(get(item, "type")) !== "function_call") continue;
+        if (!isObject(item)) continue;
+        const itemType = asStr(get(item, "type"));
+        if (itemType !== "function_call" && itemType !== "custom_tool_call") continue;
         const index = get(event.payload, "output_index");
         if (typeof index !== "bigint") continue;
-        const ns = asStr(get(item, "namespace")) ?? null;
+        const isCustom = itemType === "custom_tool_call";
+        const prevCustom = this.addedCustomByIndex.get(index);
+        if (prevCustom === undefined) {
+          this.addedCustomByIndex.set(index, isCustom);
+          this.extraHeap += PROJECTION_NODE_BYTES.item;
+        } else if (prevCustom !== isCustom) {
+          this.conflict = true;
+        }
+        const ns = isCustom ? null : (asStr(get(item, "namespace")) ?? null);
         const prev = this.addedNamespaceByIndex.get(index);
         if (prev === undefined) {
           this.addedNamespaceByIndex.set(index, ns);
@@ -123,15 +167,30 @@ class CallLedger {
       if (event.type === "tool_call_complete") {
         seen.tool = true;
         const rawName = event.name ?? "";
-        const name = this.trackResponsesNamespace
-          ? callIdentity(rawName, this.addedNamespaceByIndex.get(event.index) ?? undefined)
+        const isClientCustom = this.trackResponsesClient && this.addedCustomByIndex.get(event.index) === true;
+        const name = this.trackResponsesClient
+          ? isClientCustom
+            ? rawName
+            : callIdentity(rawName, this.addedNamespaceByIndex.get(event.index) ?? undefined)
           : upstreamCallIdentity(rawName, this.toolNamespaces);
-        const key = canonicalArguments(event.arguments);
+        let key: string;
+        if (isClientCustom) {
+          if (typeof event.arguments === "string") {
+            key = `r:${event.arguments}`;
+          } else {
+            this.conflict = true;
+            key = canonicalArguments(event.arguments);
+          }
+        } else if (!this.trackResponsesClient && this.customTools?.has(rawName)) {
+          key = unwrapCustomToolKey(event.arguments) ?? canonicalArguments(event.arguments);
+        } else {
+          key = canonicalArguments(event.arguments);
+        }
         const existing = this.byIndex.get(event.index);
         if (existing === undefined) {
           this.byIndex.set(event.index, [name, key]);
           this.extraHeap += PROJECTION_NODE_BYTES.item + PROJECTION_NODE_BYTES.array + 2 * PROJECTION_NODE_BYTES.item;
-          this.calls.push(name, event.arguments);
+          this.calls.pushKey(name, key);
         } else if (existing[0] !== name || existing[1] !== key) {
           this.conflict = true;
         }
@@ -146,9 +205,15 @@ class CallLedger {
         const index = get(event.payload, "output_index");
         const raw = get(event.payload, "arguments");
         if (typeof index === "bigint" && typeof raw === "string") this.recordRaw(index, canonicalArguments(raw));
+      } else if (kind === "response.custom_tool_call_input.done") {
+        const index = get(event.payload, "output_index");
+        const raw = get(event.payload, "input");
+        if (typeof index === "bigint" && typeof raw === "string") this.recordRaw(index, `r:${raw}`);
       } else if (kind === "response.output_item.done") {
         const item = get(event.payload, "item");
-        if (!isObject(item) || asStr(get(item, "type")) !== "function_call") continue;
+        if (!isObject(item)) continue;
+        const itemType = asStr(get(item, "type"));
+        if (itemType !== "function_call" && itemType !== "custom_tool_call") continue;
         seen.tool = true;
         const index = get(event.payload, "output_index");
         if (typeof index !== "bigint") continue;
@@ -157,20 +222,32 @@ class CallLedger {
           this.conflict = true;
           continue;
         }
+        const isCustom = itemType === "custom_tool_call";
+        if (this.trackResponsesClient) {
+          const addedCustom = this.addedCustomByIndex.get(index);
+          if (addedCustom !== undefined && addedCustom !== isCustom) this.conflict = true;
+        }
         const itemName = asStr(get(item, "name"));
-        const doneNs = this.trackResponsesNamespace ? (asStr(get(item, "namespace")) ?? null) : null;
-        if (this.trackResponsesNamespace) {
+        const doneNs = this.trackResponsesClient && !isCustom ? (asStr(get(item, "namespace")) ?? null) : null;
+        if (this.trackResponsesClient && !isCustom) {
           const addedNs = this.addedNamespaceByIndex.get(index);
           if (addedNs !== undefined && addedNs !== doneNs) this.conflict = true;
         }
         if (itemName !== undefined) {
-          const expected = this.trackResponsesNamespace
-            ? callIdentity(itemName, doneNs ?? undefined)
+          const expected = this.trackResponsesClient
+            ? isCustom
+              ? itemName
+              : callIdentity(itemName, doneNs ?? undefined)
             : upstreamCallIdentity(itemName, this.toolNamespaces);
           if (recorded[0] !== expected) this.conflict = true;
         }
-        const raw = get(item, "arguments");
-        if (typeof raw === "string") this.recordRaw(index, canonicalArguments(raw));
+        if (isCustom) {
+          const raw = get(item, "input");
+          if (typeof raw === "string") this.recordRaw(index, `r:${raw}`);
+        } else {
+          const raw = get(item, "arguments");
+          if (typeof raw === "string") this.recordRaw(index, canonicalArguments(raw));
+        }
       }
     }
   }
@@ -209,7 +286,11 @@ export class StreamStage {
     this.client = client;
     this.translator = new StreamTranslator(upstream, client, ctx);
     this.clientDecoder = new ProtocolStreamDecoder(client);
-    this.upstreamCalls = new CallLedger(client === "open_ai_responses" ? ctx.toolNamespaces : undefined, false);
+    this.upstreamCalls = new CallLedger(
+      client === "open_ai_responses" ? ctx.toolNamespaces : undefined,
+      false,
+      client === "open_ai_responses" ? ctx.customTools : undefined,
+    );
     this.clientCalls = new CallLedger(undefined, client === "open_ai_responses");
   }
 
@@ -316,20 +397,42 @@ export function translateBody(upstream: Protocol, client: Protocol, payload: Jso
   }
   const inspected = new CallSet();
   const mapNamespaces = client === "open_ai_responses" ? ctx.toolNamespaces : undefined;
-  for (const call of parsed.tool_calls) inspected.push(upstreamCallIdentity(call.name, mapNamespaces), call.arguments);
+  const customTools = client === "open_ai_responses" ? ctx.customTools : undefined;
+  for (const call of parsed.tool_calls) {
+    const identity = upstreamCallIdentity(call.name, mapNamespaces);
+    if (customTools?.has(call.name)) {
+      const rawKey = unwrapCustomToolKey(call.arguments);
+      if (rawKey === undefined) throw new TranslationFailure(TOOL_CALL_MISMATCH);
+      inspected.pushKey(identity, rawKey);
+    } else {
+      inspected.push(identity, call.arguments);
+    }
+  }
   const delivered = new CallSet();
   if (client === "open_ai_responses") {
     const output = get(body, "output");
-    const namespaces: Array<string | undefined> = [];
+    const metas: Array<{ readonly custom: boolean; readonly namespace: string | undefined }> = [];
     if (isArray(output)) {
       for (const entry of output) {
-        if (isObject(entry) && asStr(get(entry, "type")) === "function_call") {
-          namespaces.push(asStr(get(entry, "namespace")));
+        if (!isObject(entry)) continue;
+        const typ = asStr(get(entry, "type"));
+        if (typ === "function_call") {
+          metas.push({ custom: false, namespace: asStr(get(entry, "namespace")) });
+        } else if (typ === "custom_tool_call") {
+          metas.push({ custom: true, namespace: undefined });
         }
       }
     }
-    if (namespaces.length !== reparsed.tool_calls.length) throw new TranslationFailure(TOOL_CALL_MISMATCH);
-    reparsed.tool_calls.forEach((call, idx) => delivered.push(callIdentity(call.name, namespaces[idx]), call.arguments));
+    if (metas.length !== reparsed.tool_calls.length) throw new TranslationFailure(TOOL_CALL_MISMATCH);
+    reparsed.tool_calls.forEach((call, idx) => {
+      const meta = metas[idx]!;
+      if (meta.custom) {
+        if (typeof call.arguments !== "string") throw new TranslationFailure(TOOL_CALL_MISMATCH);
+        delivered.pushKey(call.name, `r:${call.arguments}`);
+      } else {
+        delivered.push(callIdentity(call.name, meta.namespace), call.arguments);
+      }
+    });
   } else {
     for (const call of reparsed.tool_calls) delivered.push(call.name, call.arguments);
   }

@@ -12,16 +12,24 @@
  */
 import { type Json, type JsonObject, isArray, isObject } from "@gray/json";
 import { type Protocol, isGeneration } from "../types.ts";
-import { type DecodeOptions, decodeRequest, hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features, hasTranslationV6Features } from "./decode.ts";
+import {
+  type DecodeOptions,
+  decodeRequest,
+  hasGeminiModelFunctionResponse,
+  hasResponsesV4Features,
+  hasTranslationV5Features,
+  hasTranslationV6Features,
+  hasTranslationV7Features,
+} from "./decode.ts";
 import { type EncodeOptions, encodeRequest } from "./encode.ts";
 import { type NamespacedToolName, flattenNamespacedTool } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES } from "./refusal.ts";
 import { type ResponseContext, decodeResponse, mintedReasoningId, renderResponse } from "./response.ts";
 import { Carrier, splitId } from "./carrier.ts";
 
-export { applyOutputCap } from "./encode.ts";
+export { applyOutputCap, usesAnthropicAdaptiveThinking } from "./encode.ts";
 export { flattenNamespacedTool, type NamespacedToolName };
-export { hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features, hasTranslationV6Features };
+export { hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features, hasTranslationV6Features, hasTranslationV7Features };
 export { Refusal, TRANSLATION_CODES, type TranslationCode } from "./refusal.ts";
 export type { ResponseContext } from "./response.ts";
 export { StreamTranslator, TRANSLATOR_CALL_BYTES, TRANSLATOR_OP_BYTES, errorFrame } from "./stream.ts";
@@ -81,6 +89,8 @@ export interface TranslatedRequest {
   readonly streamUsage: boolean;
   /** Flattened upstream tool name -> client Responses `{ namespace, name }` map, when any `namespace` tools were declared. */
   readonly toolNamespaces?: ReadonlyMap<string, NamespacedToolName>;
+  /** OpenAI Responses freeform `custom` tool names lowered to `{ input: string }` function tools, when any were declared. */
+  readonly customTools?: ReadonlySet<string>;
 }
 
 function runTranslateRequest(
@@ -101,6 +111,7 @@ function runTranslateRequest(
     outputCap: request.maxTokens,
     streamUsage: request.streamUsage,
     ...(request.toolNamespaces.size === 0 ? {} : { toolNamespaces: request.toolNamespaces }),
+    ...(request.customTools.size === 0 ? {} : { customTools: request.customTools }),
   };
 }
 
@@ -137,6 +148,20 @@ const WITHOUT_V6: DecodeOptions & EncodeOptions = Object.freeze({
 });
 
 /**
+ * What `gray-lane-translation-v7` added, off: a frozen translation passes these so that live defaults never reach it
+ * (Responses freeform `custom` tools, Anthropic adaptive thinking on Claude 4.7+/5.x/Fable/Mythos models, legacy
+ * Anthropic placeholder `max_tokens` preservation, Chat leading-system / consecutive-user merging, and folding
+ * mid-turn system/developer messages into user turns).
+ */
+const WITHOUT_V7: DecodeOptions & EncodeOptions = Object.freeze({
+  acceptResponsesCustomTools: false,
+  anthropicAdaptiveThinking: false,
+  anthropicLegacyThinkingPlaceholderCap: false,
+  mergeChatSystemAndUser: false,
+  foldMidTurnSystemToUser: false,
+});
+
+/**
  * `gray-lane-translation-v2`'s `translateRequest`, frozen before Responses top-level
  * `client_metadata` was accepted in `gray-lane-translation-v3`.
  */
@@ -147,6 +172,7 @@ export function translateRequestV2(from: Protocol, to: Protocol, body: Json, pat
     acceptResponsesCodexTools: false,
     ...WITHOUT_V5,
     ...WITHOUT_V6,
+    ...WITHOUT_V7,
   });
 }
 
@@ -162,6 +188,7 @@ export function translateRequestV3(from: Protocol, to: Protocol, body: Json, pat
     acceptResponsesCodexTools: false,
     ...WITHOUT_V5,
     ...WITHOUT_V6,
+    ...WITHOUT_V7,
   });
 }
 
@@ -177,6 +204,7 @@ export function translateRequestV4(from: Protocol, to: Protocol, body: Json, pat
     acceptResponsesCodexTools: true,
     ...WITHOUT_V5,
     ...WITHOUT_V6,
+    ...WITHOUT_V7,
   });
 }
 
@@ -190,6 +218,21 @@ export function translateRequestV5(from: Protocol, to: Protocol, body: Json, pat
     acceptGeminiModelFunctionResponse: true,
     acceptResponsesCodexTools: true,
     ...WITHOUT_V6,
+    ...WITHOUT_V7,
+  });
+}
+
+/**
+ * `gray-lane-translation-v6`'s `translateRequest`, frozen before `gray-lane-translation-v7` additions (Responses
+ * freeform `custom` tools, Anthropic adaptive thinking, legacy Anthropic placeholder cap, Chat system/user merging,
+ * and mid-turn system folding).
+ */
+export function translateRequestV6(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
+  return runTranslateRequest(from, to, body, pathModel, stream, {
+    acceptClientMetadata: true,
+    acceptGeminiModelFunctionResponse: true,
+    acceptResponsesCodexTools: true,
+    ...WITHOUT_V7,
   });
 }
 

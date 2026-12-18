@@ -163,6 +163,27 @@ export interface OpsRequestRouting {
    * 2026-12-16): ratio of served route workload cost to first attempted route workload cost, rounded to 2 decimal places.
    */
   readonly failover_price_multiple?: number;
+  /**
+   * Present only when `head_reason` is `unselected` (guarded exploration, docs/utility-routing.md "Draw and order" 5,
+   * 2026-12-18): the in-window route the draw had put first, before exploration moved an outside-window route ahead of
+   * it, and the price cap the explored route was held to. Absent on every other request and in records written before
+   * it. Operators only: never in customer views. The confidential entry's record carries the pick's endpoint id alone
+   * (ruled 2026-12-18): both amounts or neither.
+   */
+  readonly explore?: RoutingExplore;
+}
+
+/**
+ * `OpsRequestRouting.explore`: the in-window pick exploration compared against, and the cap it applied. The main entry
+ * writes all three members; the confidential entry the endpoint id alone (`confidentialRouting`).
+ */
+export interface RoutingExplore {
+  /** The in-window pick's endpoint, as `chosen.endpoint_id` names one. */
+  readonly pick_endpoint_id: string;
+  /** The in-window pick's `c_workload` at its customer price, fee included, whole micro-USD (as a candidate's `cost_microusd`). */
+  readonly pick_cost_microusd?: number;
+  /** `max(pick c_workload, COST_FLOOR_USD) × 1.05 × (1 + 1e-12)`, whole micro-USD, rounded the same way. */
+  readonly cap_microusd?: number;
 }
 
 /**
@@ -544,6 +565,16 @@ const poolRefusal: Read<RoutingPoolRefusal> = (v) => {
   return { pool_id, reason: word(ROUTING_POOL_REFUSAL_REASONS)(at(o, "reason")) };
 };
 
+/** `explore`: the endpoint id, with both amounts (the main entry's) or neither (the confidential entry's); one alone is malformed. */
+const explore: Read<RoutingExplore> = (v) => {
+  const o = object(v, ["pick_endpoint_id"], ["pick_cost_microusd", "cap_microusd"]);
+  const pick_endpoint_id = text(at(o, "pick_endpoint_id"));
+  if (pick_endpoint_id.length === 0) fail();
+  const priced = Object.hasOwn(o, "pick_cost_microusd");
+  if (priced !== Object.hasOwn(o, "cap_microusd")) fail();
+  return priced ? { pick_endpoint_id, pick_cost_microusd: count(at(o, "pick_cost_microusd")), cap_microusd: count(at(o, "cap_microusd")) } : { pick_endpoint_id };
+};
+
 /** The record's members (docs/utility-routing-reads.md "The record"), every one present. */
 const RECORD = [
   "v",
@@ -574,7 +605,7 @@ const RECORD = [
  * The record's members a later release added, which a record written before it lacks: `mode_source` absent reads as
  * null; `checks` absent stays absent (never null: the record has it only when the checks were not made).
  */
-const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple"];
+const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple", "explore"];
 
 /** The members after `v`, in the server's order (`OpsRequestRouting`). */
 function opsMembers(o: JsonObject): OpsRequestRouting {
@@ -582,6 +613,10 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
   const refusal = nullable((r) => ({ exclusion: exclusion(at(object(r, ["exclusion"]), "exclusion")) }))(at(o, "refusal"));
   const parsedDispatchSkip = Object.hasOwn(o, "dispatch_skip") ? dispatchSkip(at(o, "dispatch_skip")) : undefined;
   if (refusal !== null && parsedDispatchSkip !== undefined) fail();
+  const headReason = nullable(word(HEAD_REASONS))(at(o, "head_reason"));
+  // Exploration's evidence belongs to an explored head alone.
+  const parsedExplore = Object.hasOwn(o, "explore") ? explore(at(o, "explore")) : undefined;
+  if (parsedExplore !== undefined && headReason !== "unselected") fail();
   return {
     entry: word(ENTRIES)(at(o, "entry")),
     policy_version: count(at(o, "policy_version")),
@@ -597,7 +632,7 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     preference: nullable(preference)(at(o, "preference")),
     workload: nullable(workload)(at(o, "workload")),
     reference: nullable(referenceCost)(at(o, "reference")),
-    head_reason: nullable(word(HEAD_REASONS))(at(o, "head_reason")),
+    head_reason: headReason,
     session: nullable(session)(at(o, "session")),
     eligible: count(at(o, "eligible")),
     in_draw: count(at(o, "in_draw")),
@@ -611,6 +646,7 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     ...(Object.hasOwn(o, "pool_fallback") ? { pool_fallback: poolFallback(at(o, "pool_fallback")) } : {}),
     ...(Object.hasOwn(o, "pool_refusal") ? { pool_refusal: poolRefusal(at(o, "pool_refusal")) } : {}),
     ...(Object.hasOwn(o, "failover_price_multiple") ? { failover_price_multiple: aboveFailoverThreshold(at(o, "failover_price_multiple")) } : {}),
+    ...(parsedExplore === undefined ? {} : { explore: parsedExplore }),
   };
 }
 

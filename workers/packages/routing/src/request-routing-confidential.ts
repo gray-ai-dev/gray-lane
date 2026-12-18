@@ -19,6 +19,7 @@ import {
   type RoutingDispatchSkip,
   type RoutingDispatchSkipStep,
   type RoutingExclusion,
+  type RoutingExplore,
   type RoutingPoolFallback,
   type RoutingPoolRefusal,
   type RoutingSkippedCandidate,
@@ -113,12 +114,24 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     ...poolFallbackOnly(record.pool_fallback),
     ...poolRefusalOnly(record.pool_refusal),
     ...failoverPriceMultipleOnly(record.failover_price_multiple),
+    ...exploreOnly(record.explore, record.head_reason),
   };
 }
 
 /** Failover price ratio (> 1.1): dimensionless ratio of served vs initial attempted route cost; nothing of request content. */
 function failoverPriceMultipleOnly(multiple: number | undefined): { readonly failover_price_multiple?: number } {
   return typeof multiple === "number" && Number.isFinite(multiple) && multiple > FAILOVER_PRICE_MULTIPLE_THRESHOLD ? { failover_price_multiple: multiple } : {};
+}
+
+/**
+ * An explored head's in-window pick, by its endpoint id alone (ruled 2026-12-18): a workload cost is a price times this
+ * request's token estimate, so an amount would leak the request's size and even a ratio its input/output mix; the
+ * endpoint id is of the kind `chosen.endpoint_id` already carries. Never `pick_cost_microusd` or `cap_microusd`.
+ */
+function exploreOnly(explore: RoutingExplore | undefined, head: OpsRequestRouting["head_reason"]): { readonly explore?: RoutingExplore } {
+  if (explore === undefined || explore === null || typeof explore !== "object" || head !== "unselected") return {};
+  const id = explore.pick_endpoint_id;
+  return typeof id === "string" && id.length > 0 && id.length <= 256 ? { explore: { pick_endpoint_id: id } } : {};
 }
 
 const SKIP_REASONS: ReadonlySet<string> = new Set(ROUTING_SKIP_REASONS);

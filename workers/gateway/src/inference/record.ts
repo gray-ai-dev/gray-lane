@@ -21,6 +21,7 @@ import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { withoutTicket } from "../model-check.ts";
 import { redactedHeaders, redactedQuery } from "../redact.ts";
+import { type RefusalDetail, refusalDetailLogLine, refusalDetailOf } from "../refusal-log.ts";
 import { failoverPriceMultipleOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
 import { type AdmissionStage, type RequestOutcome, type RequestRecord, attemptRouteCode, contentAttempts, emitRecord, recordDelivery, usageCounters } from "../sinks.ts";
 import type { KeyRecord } from "../snapshot.ts";
@@ -112,7 +113,7 @@ export function refuse(run: RecordRun, error: ApiError, stage: AdmissionStage | 
     }
   }
   const response = errorResponse(run, error);
-  record(run, error.status, error.status >= 500 ? "failed" : error.status === 499 ? "cancelled" : "rejected", error.code);
+  record(run, error.status, error.status >= 500 ? "failed" : error.status === 499 ? "cancelled" : "rejected", error.code, refusalDetailOf(error));
   return response;
 }
 
@@ -216,11 +217,17 @@ export function holding(run: RecordRun): boolean {
   return run.log.deferRecord || run.caller.rateOpen;
 }
 
-export function record(run: RecordRun, status: number, outcome: RequestOutcome, code: string | null): void {
+export function record(
+  run: RecordRun,
+  status: number,
+  outcome: RequestOutcome,
+  code: string | null,
+  refusalDetail: RefusalDetail | null = null,
+): void {
   if (run.log.recorded) return;
   // A later model the customer listed may still serve the request, or its count answer 429: its record waits.
   if (holding(run)) {
-    run.log.pendingRecord = { status, outcome, code };
+    run.log.pendingRecord = { status, outcome, code, ...(refusalDetail === null ? {} : { refusalDetail }) };
     return;
   }
   // The request ends: a refusal still held for a failover counts against its route if the answer reached
@@ -252,6 +259,18 @@ export function record(run: RecordRun, status: number, outcome: RequestOutcome, 
     emitStructuredLog(line, { stream: "warn" });
     // Inside a lane VM the line stays in the VM: its closed words count toward the entry's signed refusal breakdown.
     run.lane?.state.dispatchNoAttempt?.record(line);
+  }
+  if (refusalDetail !== null) {
+    const line = refusalDetailLogLine({
+      requestId: run.requestId,
+      protocol: run.protocol,
+      model: run.facts.model,
+      status,
+      code,
+      stage: run.admitting.admission,
+      detail: refusalDetail,
+    });
+    emitStructuredLog(run.lane !== null ? laneSafeLog(line) : line, { stream: "warn" });
   }
   if (run.lane !== null && status >= 400 && (run.admitting.admission !== "admitted" || run.log.attempts.length === 0)) {
     (run.lane.refusals ?? run.lane.state.refusals)?.record(entryRefusalReasonOf(code, { peerSkippedAll: run.routing.peerSkippedAll }), run.routing.routeClass);
@@ -521,7 +540,7 @@ export function flushRecord(run: RecordRun): void {
   const body = run.answer.pendingErrorBody;
   run.answer.pendingErrorBody = null;
   if (body !== null) run.facts.content?.push(body);
-  if (pending !== null) record(run, pending.status, pending.outcome, pending.code);
+  if (pending !== null) record(run, pending.status, pending.outcome, pending.code, pending.refusalDetail ?? null);
 }
 
 /**

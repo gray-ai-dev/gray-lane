@@ -5,7 +5,7 @@
  *
  * Integers in the bodies are `bigint`, so `toJsonString` writes them as serde_json does.
  */
-import { type Json, type JsonObject, asU64, get, isObject, parseStrict, pointer, setMember } from "@gray/json";
+import { type Json, type JsonObject, asU64, get, isArray, isObject, parseStrict, pointer, setMember } from "@gray/json";
 import { rustTrim } from "../text.ts";
 import type { Protocol } from "../types.ts";
 import {
@@ -13,20 +13,27 @@ import {
   type Image,
   type JsonNumber,
   type Part,
+  type Reasoning,
   type Request,
+  type ToolResult,
   type Thought,
+  type Turn,
   imageUrl,
   reasoningBudget,
   reasoningEffort,
   resultHasImage,
   resultText,
+  saturatingAdd,
 } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES as code } from "./refusal.ts";
 
 /** Default output cap when the client gave none and the target requires one (encode.rs `DEFAULT_MAX_TOKENS`). */
-const DEFAULT_MAX_TOKENS = 4096n;
+export const DEFAULT_MAX_TOKENS = 4096n;
 /** Anthropic's smallest thinking budget (encode.rs `MIN_THINKING_BUDGET`). */
-const MIN_THINKING_BUDGET = 1024n;
+export const MIN_THINKING_BUDGET = 1024n;
+/** Maximum u32 value, used to bound pre-admission placeholders so `upstreamContract` never overflows. */
+const U32_MAX = 4294967295;
+const U32_MAX_BIGINT = 4294967295n;
 /** Gemini's skip value for a function call that has no thought signature. */
 export const SKIP_SIGNATURE = "skip_thought_signature_validator";
 
@@ -53,19 +60,55 @@ export interface EncodeOptions {
    * `v2` to `v5` frozen (where only `gpt-5.1`, `gpt-5.2` and `gpt-5.4` emitted `"none"`).
    */
   readonly acceptGpt6ReasoningNone?: boolean;
+  /**
+   * To Anthropic Messages, emit `thinking: { type: "adaptive" }` + `output_config.effort` on Claude models that use
+   * adaptive thinking (`usesAnthropicAdaptiveThinking`) instead of `budget_tokens` (`gray-lane-translation-v7`, live).
+   * `false` keeps `v2` to `v6` frozen.
+   */
+  readonly anthropicAdaptiveThinking?: boolean;
+  /**
+   * To Anthropic Messages on legacy (`budget_tokens`) models when the client omitted an output cap and the decoded
+   * reasoning budget is `>= DEFAULT_MAX_TOKENS` (4096), set the pre-admission placeholder `max_tokens` to
+   * `budget + DEFAULT_MAX_TOKENS` so `fitThinking` preserves the budget until admission writes the model cap
+   * (`gray-lane-translation-v7`, live). `false` keeps `v2` to `v6` frozen.
+   */
+  readonly anthropicLegacyThinkingPlaceholderCap?: boolean;
+  /**
+   * To OpenAI Chat, merge leading `req.system` segments into one leading `system` message and merge consecutive `user`
+   * messages while keeping `tool` messages strictly adjacent to `assistant` `tool_calls` (`gray-lane-translation-v7`,
+   * live). `false` keeps `v2` to `v6` frozen.
+   */
+  readonly mergeChatSystemAndUser?: boolean;
+  /**
+   * Fold mid-turn `system`/`developer` turns into `user` turns instead of emitting mid-conversation `system` messages
+   * (Chat) or refusing `messages.system` (Anthropic, Gemini) (`gray-lane-translation-v7`, live). `false` keeps `v2`
+   * to `v6` frozen.
+   */
+  readonly foldMidTurnSystemToUser?: boolean;
 }
 
 /** `request`: renders the IR as a request body of `to`, or throws a Refusal. */
 export function encodeRequest(to: Protocol, req: Request, options?: EncodeOptions): JsonObject {
   switch (to) {
     case "open_ai_chat":
-      return chat(req, options?.spillToolResultImages ?? true, options?.acceptGpt6ReasoningNone ?? true);
+      return chat(
+        req,
+        options?.spillToolResultImages ?? true,
+        options?.acceptGpt6ReasoningNone ?? true,
+        options?.mergeChatSystemAndUser ?? true,
+        options?.foldMidTurnSystemToUser ?? true,
+      );
     case "open_ai_responses":
       return responses(req, options?.acceptGpt6ReasoningNone ?? true);
     case "anthropic_messages":
-      return anthropic(req);
+      return anthropic(
+        req,
+        options?.anthropicAdaptiveThinking ?? true,
+        options?.anthropicLegacyThinkingPlaceholderCap ?? true,
+        options?.foldMidTurnSystemToUser ?? true,
+      );
     case "gemini":
-      return gemini(req, options?.geminiFunctionResponseParts ?? true);
+      return gemini(req, options?.geminiFunctionResponseParts ?? true, options?.foldMidTurnSystemToUser ?? true);
     default:
       throw feature("protocol");
   }
@@ -134,19 +177,126 @@ function texts(parts: readonly Part[]): string {
     .join("\n\n");
 }
 
+/** End index (exclusive) of the maximal contiguous non-assistant run starting at `start`. */
+function nonAssistantRunEnd(turns: readonly Turn[], start: number): number {
+  let end = start;
+  while (end < turns.length && turns[end]!.role !== "assistant") end += 1;
+  return end;
+}
+
+/** Whether a contiguous non-assistant run contains both a mid-turn `system` turn and at least one tool `result`. */
+function runHasSystemAndResult(turns: readonly Turn[], start: number, end: number): boolean {
+  let hasSystem = false;
+  let hasResult = false;
+  for (let i = start; i < end; i++) {
+    const turn = turns[i]!;
+    if (turn.role === "system") hasSystem = true;
+    else if (turn.parts.some((p) => p.kind === "result")) hasResult = true;
+    if (hasSystem && hasResult) return true;
+  }
+  return false;
+}
+
 // ------------------------------------------------------------------------------------- Chat ----
 
-function chat(req: Request, spillResultImages: boolean, acceptGpt6ReasoningNone: boolean): JsonObject {
+/**
+ * Appends a Chat `user` message, merging with a preceding `user` message when `merge` is enabled
+ * (`gray-lane-translation-v7`). Two plain-text messages join with `"\n\n"`; whenever either side is a multipart
+ * array (e.g. images or spilled tool-result images), parts are concatenated in order so non-text content is never
+ * string-joined.
+ */
+function pushChatUser(messages: Json[], content: Json, merge: boolean): void {
+  if (merge) {
+    const last = messages[messages.length - 1];
+    if (last !== undefined && isObject(last) && get(last, "role") === "user") {
+      const prev = get(last, "content");
+      if (typeof prev === "string" && typeof content === "string") {
+        last.content = `${prev}\n\n${content}`;
+        return;
+      }
+      const prevParts: Json[] = isArray(prev) ? prev : typeof prev === "string" ? [{ type: "text", text: prev }] : [];
+      const nextParts: Json[] = isArray(content) ? content : typeof content === "string" ? [{ type: "text", text: content }] : [];
+      last.content = [...prevParts, ...nextParts];
+      return;
+    }
+  }
+  messages.push({ role: "user", content });
+}
+
+function chat(
+  req: Request,
+  spillResultImages: boolean,
+  acceptGpt6ReasoningNone: boolean,
+  mergeSystemAndUser: boolean,
+  foldMidTurnSystem: boolean,
+): JsonObject {
   dropUnsigned(req, "open_ai_chat");
   droppedSampling(req, ["top_k"]);
   resultErrors(req);
   const messages: Json[] = [];
-  for (const s of req.system) messages.push({ role: "system", content: s });
-  for (const turn of req.turns) {
+  if (mergeSystemAndUser) {
+    if (req.system.length > 0) messages.push({ role: "system", content: req.system.join("\n\n") });
+  } else {
+    for (const s of req.system) messages.push({ role: "system", content: s });
+  }
+  for (let i = 0; i < req.turns.length; i++) {
+    const turn = req.turns[i]!;
+    if (foldMidTurnSystem && turn.role !== "assistant") {
+      const end = nonAssistantRunEnd(req.turns, i);
+      if (runHasSystemAndResult(req.turns, i, end)) {
+        // Emit every tool result from the contiguous non-assistant run first so `role: "tool"` stays strictly
+        // adjacent to the preceding `assistant` `tool_calls`, followed by spilled images and folded system / user
+        // parts in their original relative order.
+        const spilled: JsonObject[] = [];
+        for (let k = i; k < end; k++) {
+          const t = req.turns[k]!;
+          if (t.role !== "user") continue;
+          for (const part of t.parts) {
+            if (part.kind === "result") {
+              if (resultHasImage(part.result)) {
+                if (!spillResultImages) throw feature("messages.tool_result.image");
+                for (const c of part.result.content) {
+                  if (c.kind === "image") spilled.push({ type: "image_url", image_url: { url: imageUrl(c.image) } });
+                }
+              }
+              messages.push({ role: "tool", tool_call_id: part.result.id, content: resultText(part.result, "\n") });
+            } else if (part.kind === "call" || part.kind === "reasoning") {
+              throw new Refusal(code.INVALID, "messages");
+            }
+          }
+        }
+        if (spilled.length > 0) pushChatUser(messages, spilled, mergeSystemAndUser);
+        for (let k = i; k < end; k++) {
+          const t = req.turns[k]!;
+          if (t.role === "system") {
+            const text = texts(t.parts);
+            if (text !== "") pushChatUser(messages, text, mergeSystemAndUser);
+            continue;
+          }
+          const parts: JsonObject[] = [];
+          for (const part of t.parts) {
+            if (part.kind === "text") parts.push({ type: "text", text: part.text });
+            else if (part.kind === "image") parts.push({ type: "image_url", image_url: { url: imageUrl(part.image) } });
+          }
+          if (parts.length === 0) continue;
+          const only = parts.length === 1 ? (parts[0] as JsonObject) : undefined;
+          const content: Json = only !== undefined && get(only, "type") === "text" ? (get(only, "text") ?? null) : parts;
+          pushChatUser(messages, content, mergeSystemAndUser);
+        }
+        i = end - 1;
+        continue;
+      }
+    }
     switch (turn.role) {
-      case "system":
-        messages.push({ role: "system", content: texts(turn.parts) });
+      case "system": {
+        const text = texts(turn.parts);
+        if (foldMidTurnSystem) {
+          if (text !== "") pushChatUser(messages, text, mergeSystemAndUser);
+        } else {
+          messages.push({ role: "system", content: text });
+        }
         break;
+      }
       case "user": {
         const parts: JsonObject[] = [];
         const spilled: JsonObject[] = [];
@@ -172,11 +322,11 @@ function chat(req: Request, spillResultImages: boolean, acceptGpt6ReasoningNone:
               throw new Refusal(code.INVALID, "messages");
           }
         }
-        if (spilled.length > 0) messages.push({ role: "user", content: spilled });
+        if (spilled.length > 0) pushChatUser(messages, spilled, mergeSystemAndUser);
         if (parts.length === 0) break;
         const only = parts.length === 1 ? (parts[0] as JsonObject) : undefined;
         const content: Json = only !== undefined && get(only, "type") === "text" ? (get(only, "text") ?? null) : parts;
-        messages.push({ role: "user", content });
+        pushChatUser(messages, content, mergeSystemAndUser);
         break;
       }
       case "assistant": {
@@ -464,15 +614,103 @@ function asF64(n: JsonNumber): number {
   return typeof n === "bigint" ? Number(n) : n;
 }
 
-function anthropic(req: Request): JsonObject {
+/**
+ * Pattern for family-first versioned Claude model ids (canonical slugs like `anthropic/claude-opus-5.5`, bare vendor
+ * ids like `claude-opus-5-5-20260901`, Bedrock ids like `us.anthropic.claude-opus-5-5-v1:0`, and `:batch` / `@tag`).
+ */
+const CLAUDE_FAMILY_VERSION_MODEL = /(?:^|[./])claude-(?<family>[a-z]+)-(?<major>[0-9]+)(?:[.-](?<minor>[0-9]{1,2}))?(?:$|[-:@])/i;
+
+/**
+ * Pattern for version-first Claude model ids / canonical slugs (e.g. `anthropic/claude-4.7-opus-20260416`,
+ * `anthropic/claude-4.8-opus-20260528`, `anthropic/claude-5-fable-20260609`).
+ */
+const CLAUDE_VERSION_FAMILY_MODEL = /(?:^|[./])claude-(?<major>[0-9]+)(?:[.-](?<minor>[0-9]{1,2}))?-(?<family>[a-z]+)(?:$|[-:@])/i;
+
+/** Pattern for unversioned `claude-<family>-latest` aliases (e.g. `~anthropic/claude-opus-latest`). */
+const CLAUDE_LATEST_ALIAS = /(?:^|[./])claude-(?:fable|mythos|opus|sonnet|haiku)-latest(?:$|[:@])/i;
+
+/**
+ * Whether an Anthropic Messages target `model` uses adaptive thinking (`thinking: { type: "adaptive" }` +
+ * `output_config.effort`) rather than legacy `thinking: { type: "enabled", budget_tokens }`
+ * (`gray-lane-translation-v7`).
+ *
+ * Kept purely name-based (no live catalog lookup) because `gray-lane-verify` replays `translateRequest` offline
+ * from the receipt and client request bytes alone.
+ *
+ * Matches `claude-fable-*` / `claude-mythos-*` (any version), any Claude `major >= 5` (`opus-5`, `sonnet-5`,
+ * `opus-5.5`, `sonnet-5.5`, `haiku-5.5`, `6.x+`), `claude-opus-4.7` / `4.8` (`opus` with `major === 4 && minor >= 7`),
+ * both family-first (`claude-opus-4.7`) and version-first (`claude-4.7-opus-20260416`, `claude-5-fable-20260609`)
+ * spellings, plus unversioned `claude-{fable,mythos,opus,sonnet,haiku}-latest` aliases. Older models (`4.6` and below)
+ * keep `budget_tokens`.
+ */
+export function usesAnthropicAdaptiveThinking(model: string): boolean {
+  if (CLAUDE_LATEST_ALIAS.test(model)) return true;
+  const match = CLAUDE_FAMILY_VERSION_MODEL.exec(model) ?? CLAUDE_VERSION_FAMILY_MODEL.exec(model);
+  if (match?.groups === undefined) return false;
+  const family = match.groups.family!.toLowerCase();
+  if (family === "fable" || family === "mythos") return true;
+  const major = Number(match.groups.major);
+  const minor = match.groups.minor === undefined ? 0 : Number(match.groups.minor);
+  if (major >= 5) return true;
+  return family === "opus" && major === 4 && minor >= 7;
+}
+
+function anthropicAdaptiveEffort(reasoning: Reasoning): string {
+  const effort = reasoningEffort(reasoning) ?? "high";
+  return effort === "minimal" ? "low" : effort;
+}
+
+function anthropic(
+  req: Request,
+  adaptiveThinking: boolean,
+  legacyPlaceholderCap: boolean,
+  foldMidTurnSystem: boolean,
+): JsonObject {
   dropUnsigned(req, "anthropic_messages");
   droppedSampling(req, ["seed", "presence_penalty", "frequency_penalty", "prompt_cache_key", "prompt_cache_retention"]);
   const messages: Array<[string, Json[]]> = [];
-  for (const turn of req.turns) {
+  for (let i = 0; i < req.turns.length; i++) {
+    const turn = req.turns[i]!;
+    if (foldMidTurnSystem && turn.role !== "assistant") {
+      const end = nonAssistantRunEnd(req.turns, i);
+      if (runHasSystemAndResult(req.turns, i, end)) {
+        // Place every `tool_result` block in the merged `user` message before folded mid-turn `system` text and
+        // user text/image blocks (Anthropic requires `tool_result` blocks first after `assistant` `tool_use`).
+        const blocks: Json[] = [];
+        for (let k = i; k < end; k++) {
+          const t = req.turns[k]!;
+          if (t.role !== "user") continue;
+          for (const part of t.parts) {
+            if (part.kind !== "result") continue;
+            const r = part.result;
+            const b: JsonObject = { type: "tool_result", tool_use_id: r.id };
+            b.content = resultHasImage(r)
+              ? r.content.map((c): Json => (c.kind === "text" ? { type: "text", text: c.text } : anthropicImage(c.image)))
+              : resultText(r, "\n");
+            if (r.isError) b.is_error = true;
+            blocks.push(b);
+          }
+        }
+        for (let k = i; k < end; k++) {
+          const t = req.turns[k]!;
+          for (const part of t.parts) {
+            if (part.kind === "text" && part.text !== "") blocks.push({ type: "text", text: part.text });
+            else if (t.role === "user" && part.kind === "image") blocks.push(anthropicImage(part.image));
+          }
+        }
+        messages.push(["user", blocks]);
+        i = end - 1;
+        continue;
+      }
+    }
     const blocks: Json[] = [];
     switch (turn.role) {
       case "system":
-        throw feature("messages.system");
+        if (!foldMidTurnSystem) throw feature("messages.system");
+        for (const part of turn.parts) {
+          if (part.kind === "text" && part.text !== "") blocks.push({ type: "text", text: part.text });
+        }
+        break;
       case "user":
         for (const part of turn.parts) {
           if (part.kind !== "result") continue;
@@ -517,8 +755,7 @@ function anthropic(req: Request): JsonObject {
   const merged = mergeRoles(messages);
   if (merged.length === 0 || merged[0]![0] !== "user") throw new Refusal(code.INVALID, "messages");
   o.messages = merged.map(([role, content]) => ({ role, content }));
-  const maxTokens = req.maxTokens ?? DEFAULT_MAX_TOKENS;
-  o.max_tokens = maxTokens;
+  let maxTokens = req.maxTokens ?? DEFAULT_MAX_TOKENS;
   validateToolNames(req, ANTHROPIC_TOOL_NAME);
   if (req.tools.length > 0) {
     if (req.tools.some((t) => t.strict === true)) req.dropped.add("tool_strict");
@@ -542,18 +779,36 @@ function anthropic(req: Request): JsonObject {
   } else if (req.toolChoice?.kind === "required" || req.toolChoice?.kind === "named") {
     throw new Refusal(code.INVALID, "tool_choice");
   }
+  const useAdaptive = adaptiveThinking && usesAnthropicAdaptiveThinking(req.model);
+  let adaptiveEffort: string | undefined;
   if (req.reasoning !== undefined) {
-    if (req.reasoning.kind === "disabled") o.thinking = { type: "disabled" };
-    else o.thinking = { type: "enabled", budget_tokens: reasoningBudget(req.reasoning) ?? MIN_THINKING_BUDGET };
+    if (req.reasoning.kind === "disabled") {
+      o.thinking = { type: "disabled" };
+    } else if (useAdaptive) {
+      o.thinking = { type: "adaptive" };
+      adaptiveEffort = anthropicAdaptiveEffort(req.reasoning);
+    } else {
+      const budget = reasoningBudget(req.reasoning) ?? MIN_THINKING_BUDGET;
+      if (legacyPlaceholderCap && req.maxTokens === undefined && budget >= DEFAULT_MAX_TOKENS) {
+        const bumped = saturatingAdd(budget, DEFAULT_MAX_TOKENS);
+        maxTokens = bumped > U32_MAX_BIGINT ? U32_MAX_BIGINT : bumped;
+      }
+      o.thinking = { type: "enabled", budget_tokens: budget };
+    }
   }
+  o.max_tokens = maxTokens;
   for (const d of fitThinking(o, maxTokens)) req.dropped.add(d);
   // Decided here, not after the gateway's output cap: that cap only lowers the budget or removes
   // thinking, never enables it, and a refusal here lets the gateway try the rule's next upstream
   // protocol.
-  if (pointer(o, "/thinking/type") === "enabled") thinkingConflicts(req);
+  const thinkingType = pointer(o, "/thinking/type");
+  if (thinkingType === "enabled" || thinkingType === "adaptive") thinkingConflicts(req);
   const format = req.format;
   if (format?.kind === "json_object") throw feature("response_format");
-  if (format?.kind === "json_schema") o.output_config = { format: { type: "json_schema", schema: format.schema } };
+  const outputConfig: JsonObject = {};
+  if (format?.kind === "json_schema") outputConfig.format = { type: "json_schema", schema: format.schema };
+  if (adaptiveEffort !== undefined) outputConfig.effort = adaptiveEffort;
+  if (Object.keys(outputConfig).length > 0) o.output_config = outputConfig;
   if (req.temperature !== undefined && asF64(req.temperature) > 1) throw new Refusal(code.VALUE, "temperature");
   // Anthropic's current models reject a request that sets both temperature and top_p, which the
   // other protocols allow. A value of 1 asks for no change, so that one is left out and reported:
@@ -608,44 +863,81 @@ function fitThinking(body: JsonObject, maxTokens: bigint): string[] {
 
 // ----------------------------------------------------------------------------------- Gemini ----
 
-function gemini(req: Request, resultParts: boolean): JsonObject {
+function geminiFunctionResponsePart(r: ToolResult, resultParts: boolean): JsonObject {
+  if (resultHasImage(r) && !resultParts) throw feature("tool_result.image");
+  if (r.name === undefined) throw new Refusal(code.INVALID, "tool_result.name");
+  const text = resultText(r, "\n");
+  let response: Json;
+  if (r.isError) {
+    response = { error: text };
+  } else {
+    let parsed: Json | undefined;
+    try {
+      parsed = parseStrict(text);
+    } catch {
+      parsed = undefined;
+    }
+    response = isObject(parsed) ? parsed : { output: text };
+  }
+  const functionResponse: JsonObject = { name: r.name, response };
+  if (resultHasImage(r)) {
+    functionResponse.parts = r.content.flatMap((c): Json[] => {
+      if (c.kind !== "image") return [];
+      if (c.image.kind === "url") throw new Refusal(code.IMAGE_URL, "tool_result.image");
+      return [{ inlineData: { mimeType: c.image.mediaType, data: c.image.data } }];
+    });
+  }
+  return { functionResponse };
+}
+
+function gemini(req: Request, resultParts: boolean, foldMidTurnSystem: boolean): JsonObject {
   dropUnsigned(req, "gemini");
   droppedSampling(req, ["prompt_cache_key", "prompt_cache_retention"]);
   if (req.parallelToolCalls === false && req.tools.length > 0) throw feature("parallel_tool_calls");
   const contents: Array<[string, Json[]]> = [];
-  for (const turn of req.turns) {
+  for (let i = 0; i < req.turns.length; i++) {
+    const turn = req.turns[i]!;
+    if (foldMidTurnSystem && turn.role !== "assistant") {
+      const end = nonAssistantRunEnd(req.turns, i);
+      if (runHasSystemAndResult(req.turns, i, end)) {
+        // Place every `functionResponse` part in the merged `user` turn before folded mid-turn `system` text and
+        // user text/image parts so tool responses stay adjacent to the preceding model `functionCall`.
+        const parts: Json[] = [];
+        for (let k = i; k < end; k++) {
+          const t = req.turns[k]!;
+          if (t.role !== "user") continue;
+          for (const part of t.parts) {
+            if (part.kind !== "result") continue;
+            parts.push(geminiFunctionResponsePart(part.result, resultParts));
+          }
+        }
+        for (let k = i; k < end; k++) {
+          const t = req.turns[k]!;
+          for (const part of t.parts) {
+            if (part.kind === "text" && (t.role === "user" || part.text !== "")) parts.push({ text: part.text });
+            else if (t.role === "user" && part.kind === "image") {
+              if (part.image.kind === "url") throw new Refusal(code.IMAGE_URL, "image_url");
+              parts.push({ inlineData: { mimeType: part.image.mediaType, data: part.image.data } });
+            }
+          }
+        }
+        contents.push(["user", parts]);
+        i = end - 1;
+        continue;
+      }
+    }
     const parts: Json[] = [];
     switch (turn.role) {
       case "system":
-        throw feature("messages.system");
+        if (!foldMidTurnSystem) throw feature("messages.system");
+        for (const part of turn.parts) {
+          if (part.kind === "text" && part.text !== "") parts.push({ text: part.text });
+        }
+        break;
       case "user":
         for (const part of turn.parts) {
           if (part.kind !== "result") continue;
-          const r = part.result;
-          if (resultHasImage(r) && !resultParts) throw feature("tool_result.image");
-          if (r.name === undefined) throw new Refusal(code.INVALID, "tool_result.name");
-          const text = resultText(r, "\n");
-          let response: Json;
-          if (r.isError) {
-            response = { error: text };
-          } else {
-            let parsed: Json | undefined;
-            try {
-              parsed = parseStrict(text);
-            } catch {
-              parsed = undefined;
-            }
-            response = isObject(parsed) ? parsed : { output: text };
-          }
-          const functionResponse: JsonObject = { name: r.name, response };
-          if (resultHasImage(r)) {
-            functionResponse.parts = r.content.flatMap((c): Json[] => {
-              if (c.kind !== "image") return [];
-              if (c.image.kind === "url") throw new Refusal(code.IMAGE_URL, "tool_result.image");
-              return [{ inlineData: { mimeType: c.image.mediaType, data: c.image.data } }];
-            });
-          }
-          parts.push({ functionResponse });
+          parts.push(geminiFunctionResponsePart(part.result, resultParts));
         }
         for (const part of turn.parts) {
           if (part.kind === "text") parts.push({ text: part.text });
@@ -738,8 +1030,6 @@ function gemini(req: Request, resultParts: boolean): JsonObject {
 }
 
 // ------------------------------------------------------------------------------- Output cap ----
-
-const U32_MAX = 4294967295;
 
 /**
  * `apply_output_cap`: sets the output cap of an upstream body with the protocol's own field, and

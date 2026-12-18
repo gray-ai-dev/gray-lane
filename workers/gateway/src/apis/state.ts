@@ -23,6 +23,7 @@ import type { PricedQuote, RecordedSides } from "../money.ts";
 import type { Outbound } from "../outbound.ts";
 import type { HeldProbe, ProbeLeases } from "../plan-order.ts";
 import type { PreferenceFacts, PreferenceSettingSources } from "../preference.ts";
+import type { RefusalDetail } from "../refusal-log.ts";
 import type { PreferenceLevelFacts, RoutingFacts, StatedRouting } from "../request-routing.ts";
 import type { RestFilings } from "../rests.ts";
 import type { AnswerShare, Retained } from "../retained.ts";
@@ -185,7 +186,7 @@ export interface ApiRunCore {
   recorded: boolean;
   rateOpen: boolean;
   rateAdmission: (() => boolean) | null;
-  pendingRecord: { readonly status: number; readonly outcome: RequestOutcome; readonly code: string | null } | null;
+  pendingRecord: { readonly status: number; readonly outcome: RequestOutcome; readonly code: string | null; readonly refusalDetail?: RefusalDetail | null } | null;
   current: Attempt | null;
   permitAttempts: number;
   stream: boolean;

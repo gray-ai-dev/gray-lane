@@ -20,6 +20,7 @@ import type { RecordedSides } from "./money.ts";
 import { MAX_WAITING_CONNECTIONS, Outbound } from "./outbound.ts";
 import { HeldProbe, type ProbeLeases } from "./plan-order.ts";
 import { EMPTY_PREFERENCE_SETTING_SOURCES, type PreferenceFacts, type PreferenceSettingSources } from "./preference.ts";
+import type { RefusalDetail } from "./refusal-log.ts";
 import { statedOf, type PreferenceLevelFacts, type RoutingFacts, type StatedRouting } from "./request-routing.ts";
 import { RestFilings } from "./rests.ts";
 import { type AnswerShare, Retained } from "./retained.ts";
@@ -173,7 +174,7 @@ export class ModelApiRun implements ApiRunCore {
    */
   rateAdmission: (() => boolean) | null = null;
   /** The record of a refusal while the request's count may still answer the key's 429 in its place (`closeRate`). */
-  pendingRecord: { readonly status: number; readonly outcome: RequestOutcome; readonly code: string | null } | null = null;
+  pendingRecord: { readonly status: number; readonly outcome: RequestOutcome; readonly code: string | null; readonly refusalDetail?: RefusalDetail | null } | null = null;
   current: Attempt | null = null;
   permitAttempts = 0;
   /**

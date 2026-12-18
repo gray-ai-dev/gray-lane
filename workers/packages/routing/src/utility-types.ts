@@ -473,7 +473,19 @@ export interface UtilityEvidence {
   readonly priceMultiple: number | null;
   /** The unselected share moved a route to the head. */
   readonly unselected: boolean;
+  /** Present only when `unselected`: the in-window pick the draw had put first and the price cap exploration applied. */
+  readonly explore?: UtilityExploreEvidence;
   readonly routes: readonly UtilityCandidateEvidence[];
+}
+
+/** What guarded exploration compared against when it moved an outside-window route to the head (docs "Draw and order" 5). */
+export interface UtilityExploreEvidence {
+  /** The in-window pick's route key (`UtilityRoute.key`). */
+  readonly pickKey: string;
+  /** The in-window pick's `c_workload` in USD at the customer price. */
+  readonly pickCost: number;
+  /** The cap the explored route's `c_workload` was held to, in USD (`explorePriceCap(pickCost)`). */
+  readonly cap: number;
 }
 
 export type UtilityResult =

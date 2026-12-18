@@ -221,6 +221,7 @@ export {
   hasResponsesV4Features,
   hasTranslationV5Features,
   hasTranslationV6Features,
+  hasTranslationV7Features,
   scrubNative,
   toolCallIdInner,
   translateRequest,
@@ -228,7 +229,9 @@ export {
   translateRequestV3,
   translateRequestV4,
   translateRequestV5,
+  translateRequestV6,
   translateResponse,
+  usesAnthropicAdaptiveThinking,
 } from "./translate/index.ts";
 export { applyOutputCapV1, translateRequestV1, type TranslatedRequestV1 } from "./translate-v1/index.ts";
 export { jsonSchema as normalizeGeminiSchema } from "./translate/decode.ts";
