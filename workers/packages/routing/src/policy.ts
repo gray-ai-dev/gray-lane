@@ -14,6 +14,7 @@
 import { compareUtf8, isObject, parseStrict, setMember, utf8Length, type Json, type JsonObject } from "@gray/json";
 import {
   DEFAULT_ROUTING_POLICY,
+  MAX_ROUTE_PREFERENCE_TTL_MS,
   ROUTE_PREFERENCE_BOUNDS,
   type PresetValues,
   type RecordParams,
@@ -172,13 +173,113 @@ export function routingPolicyDocument(policy: RoutingPolicy): JsonObject {
   };
 }
 
-/** A preference as the document states it: the weight alone, or an object once it has weights by model. */
+/** A preference as the document states it: the weight alone, or an object with weight, models, and/or expires_at. */
 function preferenceDocument(p: RoutePreference): Json {
   const named = Object.keys(p.models).sort(compareUtf8);
-  if (named.length === 0 && p.weight !== null) return p.weight;
+  const expires = p.expiresAtMs ?? null;
+  if (expires === null && named.length === 0 && p.weight !== null) return p.weight;
   const models: JsonObject = {};
   for (const model of named) setMember(models, model, p.models[model]!);
-  return { ...(p.weight === null ? {} : { weight: p.weight }), models };
+  return {
+    ...(expires === null ? {} : { expires_at: new Date(expires).toISOString() }),
+    ...(named.length === 0 && p.weight !== null ? {} : { models }),
+    ...(p.weight === null ? {} : { weight: p.weight }),
+  };
+}
+
+/** Options for publish-time validation of `route_preference` entries (`validateRoutePreferencePublish`). */
+export interface RoutePreferencePublishOptions {
+  /** Currently stored `route_preference` entries; unchanged legacy entries without `expires_at` remain allowed. */
+  readonly existing?: Readonly<Record<string, RoutePreference>>;
+  /**
+   * Whether `expires_at` writes are enabled (`ROUTING_POLICY_WRITE_EXPIRES_AT=on`, post-R17).
+   * Defaults to `false` (fail-closed while R16 entries are live).
+   */
+  readonly writeExpiresAt?: boolean;
+}
+
+function sameModelWeights(a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function sameLegacyPreference(next: RoutePreference, prev: RoutePreference | undefined): boolean {
+  if (prev === undefined) return false;
+  if ((next.expiresAtMs ?? null) !== null || (prev.expiresAtMs ?? null) !== null) return false;
+  return next.weight === prev.weight && sameModelWeights(next.models, prev.models);
+}
+
+/** R16 parser's closed top-level member list and `route_preference[*]` member list (`Doc.of` pre-R17). */
+const R16_ROOT_MEMBERS = new Set(["delta", "tau", "unselected_share", "session_idle_ms", "start", "record", "presets", "reference_prices", "route_preference", "relaxed_floor"]);
+const R16_ROUTE_PREFERENCE_MEMBERS = new Set(["weight", "models"]);
+
+/**
+ * Verifies that a raw JSON routing policy document uses only members understood by the R16 entry parser
+ * (in particular, zero `capacity_aimd` and zero `route_preference[*].expires_at`, even `null`). Used when
+ * `ROUTING_POLICY_WRITE_EXPIRES_AT` is `off` so a console PUT can never publish a document that R16 entries
+ * reject and fall back to defaults on.
+ */
+export function validateR16RoutingPolicyDocument(document: Json): string | null {
+  if (!isObject(document)) return "routing policy: the document must be a JSON object";
+  for (const key of Object.keys(document).sort(compareUtf8)) {
+    if (!R16_ROOT_MEMBERS.has(key)) {
+      return `routing policy: ${key} cannot be published while ROUTING_POLICY_WRITE_EXPIRES_AT is off`;
+    }
+  }
+  const rp = document.route_preference;
+  if (rp !== undefined && isObject(rp)) {
+    for (const id of Object.keys(rp).sort(compareUtf8)) {
+      const stated = rp[id];
+      if (stated !== undefined && isObject(stated)) {
+        for (const member of Object.keys(stated).sort(compareUtf8)) {
+          if (!R16_ROUTE_PREFERENCE_MEMBERS.has(member)) {
+            return `routing policy: route_preference[${JSON.stringify(id)}].${member} cannot be published while ROUTING_POLICY_WRITE_EXPIRES_AT is off`;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Publish-time validation for manual `route_preference` entries on `PUT /api/v1/ops/routing-policy` (2026-12-17):
+ * - Unchanged legacy entries without `expires_at` (matching `options.existing[id]` byte-for-byte) stay allowed so
+ *   operators can edit unrelated policy fields while R16 entries are still live.
+ * - Any new or modified entry requires `expires_at` strictly in the future (`> nowMs`) and at most
+ *   `MAX_ROUTE_PREFERENCE_TTL_MS` (14 days) from `nowMs`, so manual overrides cannot stay stuck indefinitely.
+ * - While `options.writeExpiresAt` is false (default, `ROUTING_POLICY_WRITE_EXPIRES_AT=off`), any entry carrying
+ *   `expires_at` is refused so R16 entries never encounter an unknown member.
+ * Returns null when valid, else a refusal message matching `routingPolicyOf`'s wording.
+ */
+export function validateRoutePreferencePublish(
+  policy: Pick<RoutingPolicy, "routePreference">,
+  nowMs: number,
+  options: RoutePreferencePublishOptions = {},
+): string | null {
+  const existing = options.existing ?? {};
+  const writeExpiresAt = options.writeExpiresAt ?? false;
+  const maxExpiresAtMs = nowMs + MAX_ROUTE_PREFERENCE_TTL_MS;
+  for (const id of Object.keys(policy.routePreference).sort(compareUtf8)) {
+    const entry = policy.routePreference[id]!;
+    const path = `route_preference[${JSON.stringify(id)}].expires_at`;
+    const exp = entry.expiresAtMs ?? null;
+    if (exp === null) {
+      if (sameLegacyPreference(entry, existing[id])) continue;
+      return `routing policy: ${path} is required when publishing route_preference`;
+    }
+    if (!writeExpiresAt) {
+      return `routing policy: ${path} cannot be published while ROUTING_POLICY_WRITE_EXPIRES_AT is off`;
+    }
+    if (exp <= nowMs) return `routing policy: ${path} must be in the future`;
+    if (exp > maxExpiresAtMs) return `routing policy: ${path} must be at most 14 days from now`;
+  }
+  return null;
 }
 
 function presetDocument(p: PresetValues): JsonObject {
@@ -346,7 +447,7 @@ class Doc {
 function read(document: Json, version: number): RoutingPolicy {
   const defaults = DEFAULT_ROUTING_POLICY;
   if (!isObject(document)) throw refused("the document must be a JSON object");
-  const root = Doc.of(document, "", ["delta", "tau", "unselected_share", "session_idle_ms", "start", "record", "presets", "reference_prices", "route_preference", "relaxed_floor"]);
+  const root = Doc.of(document, "", ["delta", "tau", "unselected_share", "session_idle_ms", "start", "record", "presets", "reference_prices", "route_preference", "relaxed_floor", "capacity_aimd"]);
   const delta = root.number("delta", defaults.delta, (x) => x >= 0 && x <= LN_10, "a number from 0 to ln 10");
   const tau = root.optionalNumber("tau", defaults.tau, (x) => x > 0 && x <= 10, "null or a number above 0 and at most 10");
   // Null is Δ / 2, which a Δ of 0 makes 0: the draw's weights divide by τ.
@@ -359,6 +460,13 @@ function read(document: Json, version: number): RoutingPolicy {
   const referencePrices = referencePricesIn(root.get("reference_prices"));
   const routePreference = routePreferenceIn(root.get("route_preference"));
   const relaxedFloor = relaxedFloorOf(root.member("relaxed_floor"), defaults.relaxedFloor);
+  // Forward-compatible R17 parser slot (2026-12-17): accept-and-ignore optional `capacity_aimd`
+  // (`null` or object) so Stage 2 AIMD activation needs no extra entry release; routing behavior
+  // is unchanged here and `R16_ROOT_MEMBERS` still excludes it while R16 entries serve.
+  const capacityAimd = root.get("capacity_aimd");
+  if (capacityAimd !== undefined && capacityAimd !== null && !isObject(capacityAimd)) {
+    throw refused("capacity_aimd must be null or an object");
+  }
   return { version, delta, tau, unselectedShare, sessionIdleMs, start, record, presets, referencePrices, routePreference, relaxedFloor };
 }
 
@@ -494,11 +602,45 @@ function referencePricesIn(value: Json | undefined): Readonly<Record<string, Ref
   return Object.fromEntries(out);
 }
 
+/** Strict RFC 3339 timestamp with UTC `Z` or explicit offset, validated against calendar bounds. */
+const RFC3339_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+function parseExpiresAtMs(value: Json, path: string): number | null {
+  if (value === null) return null;
+  if (typeof value === "string") {
+    const m = RFC3339_RE.exec(value);
+    if (m === null) throw refused(`${path} must be an RFC 3339 timestamp or epoch milliseconds`);
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+      throw refused(`${path} must be an RFC 3339 timestamp or epoch milliseconds`);
+    }
+    const cal = new Date(Date.UTC(year, month - 1, day));
+    if (cal.getUTCFullYear() !== year || cal.getUTCMonth() !== month - 1 || cal.getUTCDate() !== day) {
+      throw refused(`${path} must be an RFC 3339 timestamp or epoch milliseconds`);
+    }
+    if (m[7] !== undefined && (Number(m[8]) > 23 || Number(m[9]) > 59)) {
+      throw refused(`${path} must be an RFC 3339 timestamp or epoch milliseconds`);
+    }
+    const ms = Date.parse(value);
+    if (!Number.isSafeInteger(ms) || ms < 1) throw refused(`${path} must be an RFC 3339 timestamp or epoch milliseconds`);
+    return ms;
+  }
+  const whole = wholeValue(value, 1, MAX_WHOLE);
+  if (whole === null) throw refused(`${path} must be an RFC 3339 timestamp or epoch milliseconds`);
+  return whole;
+}
+
 /**
  * The operator's preference weights (`route_preference`, docs/utility-routing.md "Score"): by endpoint id or supplier
  * id (1 to ROUTE_ID_MAX_BYTES bytes without control characters, at most ROUTE_PREFERENCE_MAX of them), each a weight
- * for every model, or an object with a `weight`, weights by model (`models`), or both. A weight is a number within
- * ROUTE_PREFERENCE_BOUNDS.
+ * for every model, or an object with a `weight`, weights by model (`models`), or both, plus an optional `expires_at`
+ * (RFC 3339 timestamp or positive epoch ms; mandatory at publish time via `validateRoutePreferencePublish`). A weight is
+ * a number within ROUTE_PREFERENCE_BOUNDS.
  */
 function routePreferenceIn(value: Json | undefined): Readonly<Record<string, RoutePreference>> {
   if (value === undefined) return {};
@@ -516,14 +658,16 @@ function routePreferenceIn(value: Json | undefined): Readonly<Record<string, Rou
       const path = `route_preference[${JSON.stringify(id)}]`;
       if (!nameWithin(id, ROUTE_ID_MAX_BYTES)) throw refused(`${path} must name an endpoint or a supplier in 1 to ${ROUTE_ID_MAX_BYTES} bytes without control characters`);
       const stated = value[id]!;
-      if (!isObject(stated)) return [id, { weight: weightOf(stated, path), models: {} }];
-      const d = Doc.of(stated, path, ["weight", "models"]);
+      if (!isObject(stated)) return [id, { weight: weightOf(stated, path), models: {}, expiresAtMs: null }];
+      const d = Doc.of(stated, path, ["weight", "models", "expires_at"]);
       const weight = d.get("weight");
       const models = d.get("models");
+      const expiresRaw = d.get("expires_at");
       if (weight === undefined && models === undefined) throw refused(`${path} must state weight or models`);
       if (models !== undefined && !isObject(models)) throw refused(`${d.at("models")} must be an object`);
       const named = models === undefined ? [] : Object.keys(models).sort(compareUtf8);
       if (named.length > ROUTE_PREFERENCE_MAX) throw refused(`${d.at("models")} must name at most ${ROUTE_PREFERENCE_MAX} models`);
+      const expiresAtMs = expiresRaw === undefined ? null : parseExpiresAtMs(expiresRaw, d.at("expires_at"));
       return [
         id,
         {
@@ -535,6 +679,7 @@ function routePreferenceIn(value: Json | undefined): Readonly<Record<string, Rou
               return [model, weightOf((models as JsonObject)[model]!, at)];
             }),
           ),
+          expiresAtMs,
         },
       ];
     }),

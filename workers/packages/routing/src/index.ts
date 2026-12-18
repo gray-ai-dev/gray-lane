@@ -2034,6 +2034,8 @@ export {
   type RelayChangesMode,
   STORED_DEFAULT_FIELD_ROLLOUT,
   type StoredDefaultFieldRollout,
+  STORED_DEFAULT_SHAPE_ROLLOUT,
+  type StoredDefaultShape,
   type HeaderSource,
   type MaxPrice,
   Preference,
@@ -2056,16 +2058,26 @@ export {
   standardWorkloadCost,
   type StandardWorkload,
 } from "./price-band.ts";
+export {
+  TRUSTED_HOST_IDS,
+  TRUSTED_HOSTS_ARRAY_STORED_DEFAULT_PENDING,
+  intersectTrustedHosts,
+  isTrustedHostId,
+  parseTrustedHostsArray,
+  type TrustedHostId,
+  type TrustedHostsArrayParse,
+  type TrustedHostsPreference,
+} from "./trusted-hosts.ts";
 
 export * from "./utility-types.ts";
 export { BUFFERED, isBufferedPoint, type BufferedFigures, type BufferedPoint, type RecordedEstimate } from "@gray/perf-metrics";
 export { modeSourceOf, parseRoutingRequest, resolveRoutingParams, type ModeSource } from "./params.ts";
-export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, bandedFloor, drawNumber, effectiveMetrics, excludesEveryRankedCandidate, failedConstraint, lnUtility, rankByUtility, rankedEstimate, preferredFloor, relaxedFloor, routePreferenceOf, workloadCost } from "./utility.ts";
+export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, bandedFloor, drawNumber, effectiveMetrics, excludesEveryRankedCandidate, exploreCandidates, failedConstraint, lnUtility, presetBandFloor, rankByUtility, rankedEstimate, relaxedFloor, routePreferenceOf, workloadCost } from "./utility.ts";
 export { ACCOUNT_FAULT_GUARD_MAX, ACCOUNT_FAULT_GUARD_WINDOW, ACCOUNT_FAULT_MEMORY_ROUTES, AccountFaultMemory, accountFaultCounted, type AccountFaultVerdict } from "./account-fault-guard.ts";
 export { DECLINE_MEMORY_PER_ROUTE, DECLINE_MEMORY_ROUTES, DECLINE_WEIGHT_FLOOR, DECLINE_WEIGHT_STEP, DECLINE_WEIGHT_WINDOW_MS, DeclineMemory, declineDrawFactor } from "./decline-weight.ts";
 export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, mergeDelta, recordFromJson, reviseEstimate, STALE_TPS_MS, summaryEstimateOf, summaryEstimateValid, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
 export { SessionStore, sessionKey, sessionRedraw, sessionSeed, type SessionRecord, type SessionRouteState } from "./session.ts";
-export { catalogReferencePrice, recordParamsOf, recordParamsWithinBounds, referencePricesOf, routingPolicyDocument, routingPolicyOf, routingPolicyOfText, tauOf, type CatalogPricing, type PolicyRead } from "./policy.ts";
+export { catalogReferencePrice, recordParamsOf, recordParamsWithinBounds, referencePricesOf, routingPolicyDocument, routingPolicyOf, routingPolicyOfText, tauOf, validateR16RoutingPolicyDocument, validateRoutePreferencePublish, type CatalogPricing, type PolicyRead, type RoutePreferencePublishOptions } from "./policy.ts";
 export * from "./request-routing.ts";
 export { confidentialRouting } from "./request-routing-confidential.ts";
 export * from "./standing.ts";

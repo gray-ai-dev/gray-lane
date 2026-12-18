@@ -149,20 +149,18 @@ export interface RoutingPolicy {
   /**
    * The operator's preference weights (docs "Score", `route_preference`), by endpoint id or supplier (operator) id, each
    * with weights per model if it states them (`routePreferenceOf` resolves a route's). `ln w` is added to the route's
-   * score. A route above 1 may also stand below its preset's own availability floor (`preferredFloor`); no other check
-   * gives way to a weight. Each weight is within `ROUTE_PREFERENCE_BOUNDS`.
+   * score while the entry has not expired (`expiresAtMs`). Each weight is within `ROUTE_PREFERENCE_BOUNDS`.
    */
   readonly routePreference: Readonly<Record<string, RoutePreference>>;
-  /** How far a preset's own floor relaxes when it alone leaves a model no route (docs "Constraints and the price cap", `relaxedFloor`). */
+  /** How far a preset's own availability floor widens within the band (`relaxedFloor` and `presetBandFloor`). */
   readonly relaxedFloor: RelaxedFloorRule;
 }
 
 /**
- * The relaxed preset floor's band (docs "Constraints and the price cap"): the floor relaxes to `band` below the highest
- * availability among the routes that pass every other check, but never below `min`; the best of them is always kept,
- * as before the band. The default band is 0, the floor at the best availability: a release changes no routing, an
- * operator's policy does. A preferred route below a floor another route meets is held to the same band and minimum
- * (`preferredFloor`).
+ * The preset availability floor band (docs "Constraints and the price cap"): when `band > 0`, routes within `band`
+ * below the highest availability among candidates passing every other check (never below `min`) are admitted under the
+ * preset's own floor without requiring a manual `route_preference`; when no route meets the preset floor at all, the
+ * floor relaxes by the same band while keeping the best route. A floor stated explicitly by the request is never widened.
  */
 export interface RelaxedFloorRule {
   /** Availability below the best route's that still keeps a route; [0, 0.5]. */
@@ -171,14 +169,35 @@ export interface RelaxedFloorRule {
   readonly min: number;
 }
 
-/** What `route_preference` states of one endpoint or supplier: its weight for every model (null: none stated), and per model. */
+/**
+ * What `route_preference` states of one endpoint or supplier: its weight for every model (null: none stated), per-model
+ * weights, and when it expires (`expiresAtMs`, UTC epoch ms; null when no expiry was stated in a legacy document).
+ */
 export interface RoutePreference {
   readonly weight: number | null;
   readonly models: Readonly<Record<string, number>>;
+  readonly expiresAtMs?: number | null;
 }
 
 /** The least and the most a route preference weight may be (`route_preference`). */
 export const ROUTE_PREFERENCE_BOUNDS: readonly [least: number, most: number] = [0.25, 4];
+
+/** Maximum TTL allowed when publishing a manual `route_preference` entry (14 days). */
+export const MAX_ROUTE_PREFERENCE_TTL_MS = 14 * 86_400_000;
+
+/**
+ * Maximum customer workload cost ratio of an explored outside-W route relative to the drawn in-W route's cost
+ * (2026-12-17, 1.05x). Keeps guarded exploration within the 5% utility band on per-route customer billing; completely
+ * separate from OD-270's 1.5x failover price guard (`DEFAULT_PRICE_OVERFLOW_MULTIPLE`).
+ */
+export const EXPLORE_MAX_PRICE_MULTIPLE = 1.05;
+
+/**
+ * Minimum effective availability required for an outside-W route to receive live customer exploration traffic when the
+ * ranking feed is available (2026-12-17). Severely degraded routes below this floor stay at 0% exploration and recover
+ * through health checks or circuit probes.
+ */
+export const EXPLORE_MIN_AVAILABILITY = 0.8;
 
 export interface StartRules {
   readonly discount: number;
@@ -391,6 +410,17 @@ export interface UtilityInput {
   readonly policy: RoutingPolicy;
   /** The session key, else the request key. */
   readonly seed: string;
+  /**
+   * Independent seed for bounded exploration draws (`"unselected"`, `"unselected:pick"`). Defaults to `seed` when
+   * absent; callers pass `requestKey` for non-explicit sessions (`key` / `cache`) so exploration is independent across
+   * requests and conversations.
+   */
+  readonly exploreSeed?: string;
+  /**
+   * Evaluation timestamp (UTC epoch ms) for expiring `route_preference` entries (`expiresAtMs`). An entry with
+   * `expiresAtMs !== null` applies only while `nowMs !== undefined && nowMs < expiresAtMs`.
+   */
+  readonly nowMs?: number;
   /** The request has a session hit: the unselected share does not fire. */
   readonly sessionHit: boolean;
   /** The candidates after the customer's filters and the circuit, rest and block filters, in any order. */
@@ -407,16 +437,16 @@ export interface UtilityInput {
   readonly generative: boolean;
   /**
    * Each route's draw factor for its relay's recent pre-dial declines (`declineDrawFactor`, docs "Draw and order"), by
-   * endpoint id; a route absent, or no map, draws at 1. It scales the route's weight in W only: never its score, a
-   * check, or whether it is in W.
+   * endpoint id; a route absent, or no map, draws at 1. It scales the route's weight in W and in guarded exploration
+   * only: never its score, a check, or whether it is in W.
    */
   readonly drawFactors?: ReadonlyMap<string, number>;
   /**
-   * The availability a route the operator prefers (a weight above 1) is held to in place of `params.minAvailability`,
-   * when that is the preset's own (`preferredFloor`); null or absent: every route is held to the same floor. The caller
-   * computes it once per ranking and never for a floor the request states.
+   * The widened preset availability floor applied to all candidates in place of `params.minAvailability` when that
+   * floor is the preset's own (`presetBandFloor`); null or absent: every route is held to `params.minAvailability`.
+   * The caller computes it once per ranking and never for a floor the request states explicitly.
    */
-  readonly preferredFloor?: number | null;
+  readonly presetBandFloor?: number | null;
 }
 
 /** One candidate's part of the evidence. */

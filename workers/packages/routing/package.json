@@ -6,7 +6,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./feed-summary": "./src/feed-summary.ts",
-    "./price-band": "./src/price-band.ts"
+    "./price-band": "./src/price-band.ts",
+    "./trusted-hosts": "./src/trusted-hosts.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

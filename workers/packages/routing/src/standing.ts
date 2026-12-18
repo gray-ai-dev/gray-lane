@@ -4,7 +4,7 @@
 // area's vectors. Wire shapes in snake_case: the console passes them on as the API carries them.
 
 import { tauOf } from "./policy.ts";
-import { band, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, judged, meterGroups, prepare, unselectedChance, weightBelow } from "./utility.ts";
+import { band, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, exploreCandidates, judged, meterGroups, prepare, unselectedChance, weightBelow } from "./utility.ts";
 import type { Band, Check, Facts, Scored } from "./utility.ts";
 import type { EstimateState, MetricSource, Preset, RoutingPolicy, SummaryEstimate, TtftPercentile, UtilityInput, UtilityRoute } from "./utility-types.ts";
 import type { RoutingRequirementName } from "./request-routing.ts";
@@ -78,12 +78,36 @@ export interface PresetStanding extends Omit<StandingResult, "state"> {
 export const STANDING_PRESETS: readonly Preset[] = ["standard", "interactive", "autonomous", "flex"];
 
 /**
+ * Exact closed-form first-choice probabilities within one meter group's band, matching `orderGroup`:
+ * for each in-W route `wIdx` drawn with probability `wWeight / bandTotal`, if guarded exploration has eligible
+ * outside-W routes relative to `scored[wIdx].facts.cost`, `wIdx` retains `(1 - chance)` of its probability and
+ * `chance` is split across the operator-weighted exploration pool; otherwise `wIdx` retains its full probability.
+ */
+function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], policy: RoutingPolicy, feedAvailable: boolean): Map<number, number> {
+  const shares = new Map<number, number>();
+  const totalW = bandTotal(groupBand);
+  const share = policy.unselectedShare;
+  for (const [wIdx, wWeight] of groupBand.window) {
+    const pInW = wWeight / totalW;
+    const pool = share > 0 && groupBand.outside.length > 0 ? exploreCandidates(groupBand.outside, scored[wIdx]!.facts.cost, scored, feedAvailable) : [];
+    const chance = unselectedChance(policy, false, pool.length);
+    if (chance > 0) {
+      shares.set(wIdx, (shares.get(wIdx) ?? 0) + pInW * (1 - chance));
+      let poolTotal = 0;
+      for (const [, weight] of pool) poolTotal += weight;
+      for (const [oIdx, oWeight] of pool) {
+        shares.set(oIdx, (shares.get(oIdx) ?? 0) + pInW * chance * (oWeight / poolTotal));
+      }
+    } else {
+      shares.set(wIdx, (shares.get(wIdx) ?? 0) + pInW);
+    }
+  }
+  return shares;
+}
+
+/**
  * Each candidate's probability of being the first route of a request without a session hit (docs "Standing", `share`),
- * keyed by the rank key, over the same scores, checks, band and weights as `rankByUtility`'s draw: in the band of the
- * meter group that leads the order `(1 − p_u) × w / Σw` (`w` its operator's highest weight there over its count of
- * routes there, `p_u` the unselected share while some route lies outside the band); outside it `p_u / |outside|`; 0 for
- * a route a constraint leaves out, a unit-priced route while a token-priced one passes, and every route of a request
- * the constraints refuse.
+ * keyed by the rank key, over the same scores, checks, band, weights, and guarded exploration rules as `rankByUtility`.
  */
 export function firstChoiceShares(input: UtilityInput): ReadonlyMap<string, number> {
   const { scored, outcome } = prepare(input);
@@ -92,20 +116,9 @@ export function firstChoiceShares(input: UtilityInput): ReadonlyMap<string, numb
   const group = meterGroups(outcome.alive, scored).find((routes) => routes.length > 0);
   if (group === undefined) return shares;
   const groupBand = band(group, scored, input.policy);
-  const chance = unselectedChance(input.policy, false, groupBand.outside.length);
-  for (const [i, weight] of groupBand.window) shares.set(scored[i]!.route.key, inBand(groupBand, weight, chance));
-  for (const i of groupBand.outside) shares.set(scored[i]!.route.key, outsideBand(groupBand, chance));
+  const computed = groupFirstChoiceShares(groupBand, scored, input.policy, input.feedAvailable);
+  for (const [i, share] of computed) shares.set(scored[i]!.route.key, share);
   return shares;
-}
-
-/** A route's chance of heading the order from the band: its weight's part of the band's, of what the unselected share leaves. */
-function inBand(groupBand: Band, weight: number, chance: number): number {
-  return (1 - chance) * (weight / bandTotal(groupBand));
-}
-
-/** A route's chance of heading the order from outside the band: its part of the unselected share. */
-function outsideBand(groupBand: Band, chance: number): number {
-  return chance / groupBand.outside.length;
 }
 
 /**
@@ -132,11 +145,17 @@ export function presetStanding(input: UtilityInput, subject: string): StandingRe
   if (own.facts.unit && tokens.length > 0) return unscored;
   const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy);
   const base: StandingResult = { ...unscored, behind: Math.exp(groupBand.lnMax - own.lnU) - 1 };
-  const chance = unselectedChance(modeled.policy, false, groupBand.outside.length);
+  const shares = groupFirstChoiceShares(groupBand, scored, modeled.policy, modeled.feedAvailable);
+  const ownShare = shares.get(s) ?? 0;
   const drawn = groupBand.window.find(([i]) => i === s);
-  if (drawn !== undefined) return { ...base, state: "draw", share: inBand(groupBand, drawn[1], chance) };
+  if (drawn !== undefined) return { ...base, state: "draw", share: ownShare };
   const cut = priceCut(own, groupBand.lnMax, modeled);
-  return { ...base, share: outsideBand(groupBand, chance), price_cut_to_enter: cut, share_on_entry: cut === null ? null : entryShare(groupBand, own.route.operator, modeled.policy) };
+  return {
+    ...base,
+    share: ownShare,
+    price_cut_to_enter: cut,
+    share_on_entry: cut === null ? null : entryShare(groupBand, s, own, own.facts.cost * (1 - cut), scored, modeled.policy, modeled.feedAvailable),
+  };
 }
 
 /** `routes` with the subject's circuit taken as closed. */
@@ -176,16 +195,27 @@ function priceCut(subject: Scored, lnMax: number, input: UtilityInput): number |
 }
 
 /**
- * A subject's share once its ln U is exactly `lnMax − Δ`, the others unchanged (docs "Standing", `share_on_entry`), in
- * closed form: its weight `exp(−Δ/τ)`, its operator's highest weight in the band with one route more there, and the
- * unselected share only while some route stays outside.
+ * A subject's share once its ln U is exactly `lnMax − Δ` at workload cost `entryCost`, the others unchanged (docs
+ * "Standing", `share_on_entry`), in closed form: its weight `exp(−Δ/τ)`, its operator's highest weight in the band
+ * with one route more there, minus guarded exploration only when some remaining outside route is eligible relative to
+ * `entryCost`.
  */
-function entryShare(groupBand: Band, operator: string, policy: RoutingPolicy): number {
+function entryShare(
+  groupBand: Band,
+  subjectIndex: number,
+  subject: Scored,
+  entryCost: number,
+  scored: readonly Scored[],
+  policy: RoutingPolicy,
+  feedAvailable: boolean,
+): number {
   const edge = weightBelow(-policy.delta, tauOf(policy));
-  const [best, routes] = groupBand.operators.get(operator) ?? [0, 0];
+  const [best, routes] = groupBand.operators.get(subject.route.operator) ?? [0, 0];
   const entered = Math.max(best, edge);
   const total = bandTotal(groupBand) + (entered - best);
-  const chance = unselectedChance(policy, false, groupBand.outside.length - 1);
+  const remainingOutside = groupBand.outside.filter((i) => i !== subjectIndex);
+  const remainingPool = policy.unselectedShare > 0 && remainingOutside.length > 0 ? exploreCandidates(remainingOutside, entryCost, scored, feedAvailable) : [];
+  const chance = unselectedChance(policy, false, remainingPool.length);
   return (1 - chance) * (entered / (routes + 1) / total);
 }
 

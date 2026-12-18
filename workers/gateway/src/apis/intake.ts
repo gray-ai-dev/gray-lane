@@ -300,7 +300,7 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   // naming nothing registered, or a filter that leaves no route, refuses the request (400). A request kept to trusted
   // hosts keeps the routes `trustedRoute` admits: no lane relay serves a model API, and an eligible AWS Bedrock route
   // only where its endpoint maps one (the console maps Bedrock to Responses alone); with none, it is told none serves it.
-  const trusted = trustedRoute({ atLane: run.lane !== null, nowMs: now });
+  const trusted = trustedRoute({ atLane: run.lane !== null, nowMs: now }, run.preference.trustedHosts);
   const admitted = retainAdmitted(run.preference, registeredOf(snapshot), records, refsOf, trusted, unverifiable(true, false));
   if (!admitted.ok) {
     // The request's own lists left this model no route: its routing record says what they left out, of the routes the

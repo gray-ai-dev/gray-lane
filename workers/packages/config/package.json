@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./alert-resay": "./src/alert-resay.ts",
+    "./deposit-safe": "./src/deposit-safe.ts",
     "./flagship-models": "./src/flagship-models.ts",
     "./gateway": "./src/gateway.ts",
     "./maintenance": "./src/maintenance-mode.ts",

@@ -16,7 +16,7 @@ import { laneSafeLog } from "../lane/hooks.ts";
 import { isolateDeclines } from "../declines.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, poolRefusedFacts, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
 import { REST_EGRESS_REGION, recoveryRefusal, shardRestView } from "../rests.ts";
-import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, preferredAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, routePrice, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance } from "../routes.ts";
+import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, presetBandAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, routePrice, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, routeServes } from "../snapshot.ts";
 import { agentThinking, opencodeAgent } from "../traffic-evidence.ts";
@@ -114,6 +114,8 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     params: rankedParams(run),
     policy,
     seed: run.routing.session === null || sessionDeclined ? requestKey : sessionSeed(run.routing.session.key),
+    exploreSeed: run.routing.session?.kind === "client" && !sessionDeclined ? sessionSeed(run.routing.session.key) : requestKey,
+    nowMs: rankedAt,
     sessionHit: false,
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
@@ -125,8 +127,8 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // would otherwise be refused, ranks it with the floor relaxed (intake.ts; docs/utility-routing.md "Constraints and the
   // price cap"). Every read of the ask below, the session's route, the formula, the shares and a refit's, judges alike.
   const relaxed = run.routing.routingStated.minAvailability ? null : relaxedAsk(strict, utilityRoutes, rests, rankedAt);
-  // While a route meets that floor as it is, one the operator prefers may stand below it, within the policy's band.
-  const ask = run.routing.relaxFloor && relaxed !== null ? relaxed : preferredAsk(strict, presetFloor(run), utilityRoutes, rests, rankedAt);
+  // While a route meets the preset's floor as it is, apply the policy's availability band to all routes (`presetBandAsk`).
+  const ask = run.routing.relaxFloor && relaxed !== null ? relaxed : presetBandAsk(strict, presetFloor(run), utilityRoutes, rests, rankedAt);
   run.routing.floorRelaxed = ask === relaxed && relaxed !== null ? { floor: relaxed.params.minAvailability!, limit: strict.params.minAvailability! } : null;
   if (run.routing.floorRelaxed !== null) floorRelaxedLine(run, canonical.model, run.routing.floorRelaxed);
   // A previous session can have been lost to a constraint, not to the client's preference.
@@ -153,7 +155,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   }
   const weightOf = (rankKey: string) => {
     const r = utilityRoutes.routes.find((x) => x.key === rankKey);
-    return r === undefined ? 1 : routePreferenceOf(policy, r);
+    return r === undefined ? 1 : routePreferenceOf(policy, r, rankedAt);
   };
   const endpointOf = (rankKey: string) => utilityRoutes.routes.find((r) => r.key === rankKey)?.endpointId ?? rankKey;
   // The formula left no route (a constraint, the price cap, no reference price): this model fails as the customer's

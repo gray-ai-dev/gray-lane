@@ -1,7 +1,7 @@
 import { ApiError } from "@gray/errors";
 import { LANE_PROTOCOLS } from "@gray/lane";
 import type { Protocol } from "@gray/protocol";
-import { Preference, SessionStore, isRoutingRef, parseTagPattern, sessionSeed, type Constraint, type RequestedSort, type RouteTag, type SessionRecord, type Tags, type TtftPercentile, type UtilityResult } from "@gray/routing";
+import { Preference, SessionStore, isRoutingRef, parseTagPattern, sessionSeed, type Constraint, type RequestedSort, type RouteTag, type SessionRecord, type Tags, type TrustedHostId, type TtftPercentile, type UtilityResult } from "@gray/routing";
 import { VERIFIED_HOST_WINDOW_MS } from "@gray/config/gateway";
 import { bedrockHost, eligibleAt, laneServedKey, providerRef, routeServes, supplierRef } from "@gray/snapshot";
 import { LRUCache } from "lru-cache";
@@ -251,7 +251,12 @@ export function unknownReference(preference: Preference, registered: ReadonlySet
 
 /** What `knownModel` and `verifiableUpFront` read of a snapshot: its routes' models, its mapped pairs, its lane pairs. */
 export interface KnownModels {
-  readonly routes: readonly { readonly model: string }[];
+  readonly routes: readonly {
+    readonly model: string;
+    readonly protocol?: Protocol;
+    readonly baseUrl?: string;
+    readonly hostEligibility?: RouteRecord["hostEligibility"];
+  }[];
   readonly mapped?: readonly { readonly model: string }[];
   readonly laneServed?: Readonly<Record<string, number>>;
 }
@@ -281,7 +286,18 @@ export function verifiableUpFront(laneMode: boolean, snapshot: KnownModels, regi
   if (laneMode || !preference.verifiable) return null;
   if (unknownReference(preference, registered)) return "routing_unknown_provider";
   if (!models.some((model) => knownModel(snapshot, model))) return null;
-  return unverifiable(false, laneApi && laneServes(snapshot, models, protocol, now));
+  const officialAtLane = preference.admitsTrustedHost("official") && laneServes(snapshot, models, protocol, now);
+  const bedrockAtLane =
+    preference.admitsTrustedHost("aws-bedrock") &&
+    snapshot.routes.some(
+      (r) =>
+        models.includes(r.model) &&
+        r.protocol === protocol &&
+        r.baseUrl !== undefined &&
+        bedrockHost(r.baseUrl) !== null &&
+        eligibleAt(r.hostEligibility, now, VERIFIED_HOST_WINDOW_MS),
+    );
+  return unverifiable(false, laneApi && (officialAtLane || bedrockAtLane));
 }
 
 /**
@@ -312,10 +328,31 @@ export interface TrustedRouteAt {
 }
 
 /**
- * Whether a route may serve a request kept to trusted hosts (`trusted_hosts: true`, or `verifiable: true`, its earlier
- * name): a lane relay's route (`verifiableRoute`), or an AWS Bedrock Direct API route (`bedrockHost` of its base URL)
- * whose endpoint is eligible now (verified-host.ts `eligibleAt`: checked with model invocation logging off and its
- * inference profiles serving their models, the last pass at most VERIFIED_HOST_WINDOW_MS old by `at.nowMs`).
+ * Which canonical trusted host ID (`official` or `aws-bedrock`) `route` satisfies at `at`, or `null` when it is not
+ * eligible as a trusted host.
+ *
+ * - `"official"`: a lane relay's route (`route.auth === "lane_relay"`), reaching an official vendor API from inside
+ *   Gray's confidential VM.
+ * - `"aws-bedrock"`: an AWS Bedrock Direct API route (`bedrockHost` of its base URL) at the confidential entry
+ *   (`at.atLane`) whose endpoint is currently eligible (`eligibleAt`: checked with model invocation logging off and its
+ *   inference profiles serving their models, the last pass at most VERIFIED_HOST_WINDOW_MS old by `at.nowMs`).
+ */
+export function trustedHostIdOfRoute(
+  route: { readonly auth: RouteRecord["auth"]; readonly baseUrl: string; readonly hostEligibility?: RouteRecord["hostEligibility"] },
+  at: TrustedRouteAt,
+): TrustedHostId | null {
+  if (route.auth === "lane_relay") return "official";
+  if (at.atLane && bedrockHost(route.baseUrl) !== null && eligibleAt(route.hostEligibility, at.nowMs, VERIFIED_HOST_WINDOW_MS)) {
+    return "aws-bedrock";
+  }
+  return null;
+}
+
+/**
+ * Whether a route may serve a request kept to trusted hosts (`trusted_hosts: true`, `trusted_hosts: [...]`, or
+ * `verifiable: true`, its earlier name): matches `trustedHostIdOfRoute(route, at)` against `allowed` (when `allowed`
+ * is `null`, any verified trusted host is admitted; when `allowed` is an array of canonical host IDs, only matching
+ * host IDs are admitted; an empty array admits nothing).
  *
  * The owner put AWS Bedrock in the same trust tier as the vendors' official APIs on that strict condition
  * (2026-12-16: 「不行 直接把aws和原厂视为一个等级」, then 「要这个啊」 for the checked version over trusting the host
@@ -324,9 +361,15 @@ export interface TrustedRouteAt {
  * prompt would reach AWS through Cloudflare, outside any TEE. Every other Direct API route, an official vendor host
  * among them, stays out. Private pools keep `verifiableRoute`; this ruling is not theirs.
  */
-export function trustedRoute(at: TrustedRouteAt): (route: { readonly auth: RouteRecord["auth"]; readonly baseUrl: string; readonly hostEligibility?: RouteRecord["hostEligibility"] }) => boolean {
-  return (route) =>
-    route.auth === "lane_relay" || (at.atLane && bedrockHost(route.baseUrl) !== null && eligibleAt(route.hostEligibility, at.nowMs, VERIFIED_HOST_WINDOW_MS));
+export function trustedRoute(
+  at: TrustedRouteAt,
+  allowed: readonly TrustedHostId[] | null = null,
+): (route: { readonly auth: RouteRecord["auth"]; readonly baseUrl: string; readonly hostEligibility?: RouteRecord["hostEligibility"] }) => boolean {
+  return (route) => {
+    const hostId = trustedHostIdOfRoute(route, at);
+    if (hostId === null) return false;
+    return allowed === null || allowed.includes(hostId);
+  };
 }
 
 /**

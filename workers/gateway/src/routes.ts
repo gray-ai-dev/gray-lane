@@ -18,8 +18,7 @@ import {
   effectiveMetrics,
   excludesEveryRankedCandidate,
   failedConstraint,
-  preferredFloor,
-  routePreferenceOf,
+  presetBandFloor,
   measurementKeySync,
   rankByUtility,
   rankedEstimate,
@@ -708,6 +707,10 @@ export interface UtilityAsk {
   readonly policy: RoutingPolicy;
   /** The draw's seed: the session's (`sessionSeed`), else the request key. */
   readonly seed: string;
+  /** Independent seed for bounded exploration draws; defaults to `seed` when absent. */
+  readonly exploreSeed?: string;
+  /** Evaluation timestamp (ms) for expiring `route_preference` entries. */
+  readonly nowMs?: number;
   readonly sessionHit: boolean;
   readonly reference: ReferencePrice | null;
   readonly contextTokens: number | null;
@@ -715,8 +718,8 @@ export interface UtilityAsk {
   readonly generative: boolean;
   /** The routes' draw factors for their relays' recent pre-dial declines, by endpoint id (@gray/routing `DeclineMemory`); none: 1. */
   readonly drawFactors?: ReadonlyMap<string, number>;
-  /** The floor the operator's preferred routes are held to in place of the preset's own (`preferredAsk`); null or absent: the preset's. */
-  readonly preferredFloor?: number | null;
+  /** The widened preset availability floor applied to all candidates (`presetBandAsk`); null or absent: the preset's. */
+  readonly presetBandFloor?: number | null;
 }
 
 /** A request's routes as the formula reads them (`utilityRoutesOf`). */
@@ -758,7 +761,7 @@ export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Rout
 /** `route` passes the request's constraints and price cap (`failedConstraint`), as a due probe must (docs "Draw and order"). */
 export function passesConstraints(route: UtilityRoute, ask: UtilityAsk, routes: UtilityRoutes): boolean {
   const metrics = effectiveMetrics(route, routes.population, ask.policy, routes.feedAvailable);
-  return failedConstraint(route, metrics, { params: ask.params, policy: ask.policy, reference: ask.reference, contextTokens: ask.contextTokens, generative: ask.generative, feedAvailable: routes.feedAvailable, preferredFloor: ask.preferredFloor ?? null }) === null;
+  return failedConstraint(route, metrics, { params: ask.params, policy: ask.policy, reference: ask.reference, contextTokens: ask.contextTokens, generative: ask.generative, feedAvailable: routes.feedAvailable, presetBandFloor: ask.presetBandFloor ?? null }) === null;
 }
 
 /**
@@ -795,7 +798,22 @@ export function constraintsExcludeAll(snapshot: GatewaySnapshot, routes: readonl
 
 /** What the formula reads of `ask` over `u` (@gray/routing `UtilityInput`): the one builder, for the order, the checks and the shares. */
 export function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput {
-  return { params: ask.params, policy: ask.policy, seed: ask.seed, sessionHit: ask.sessionHit, candidates: u.routes, population: u.population, feedAvailable: u.feedAvailable, reference: ask.reference, contextTokens: ask.contextTokens, generative: ask.generative, ...(ask.drawFactors === undefined ? {} : { drawFactors: ask.drawFactors }), preferredFloor: ask.preferredFloor ?? null };
+  return {
+    params: ask.params,
+    policy: ask.policy,
+    seed: ask.seed,
+    ...(ask.exploreSeed === undefined ? {} : { exploreSeed: ask.exploreSeed }),
+    ...(ask.nowMs === undefined ? {} : { nowMs: ask.nowMs }),
+    sessionHit: ask.sessionHit,
+    candidates: u.routes,
+    population: u.population,
+    feedAvailable: u.feedAvailable,
+    reference: ask.reference,
+    contextTokens: ask.contextTokens,
+    generative: ask.generative,
+    ...(ask.drawFactors === undefined ? {} : { drawFactors: ask.drawFactors }),
+    presetBandFloor: ask.presetBandFloor ?? null,
+  };
 }
 
 /**
@@ -806,27 +824,20 @@ export function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput 
  * relaxes. The caller passes the preset's floor only: a floor the request states is never relaxed.
  */
 export function relaxedAsk(ask: UtilityAsk, u: UtilityRoutes, rests: RestView, nowMs: number): UtilityAsk | null {
-  const floor = relaxedFloor(utilityInputOf(ask, u), (key) => rests(key, nowMs) !== undefined);
-  return floor === null ? null : { ...ask, params: { ...ask.params, minAvailability: floor } };
+  const floor = relaxedFloor(utilityInputOf({ ...ask, presetBandFloor: null }, u), (key) => rests(key, nowMs) !== undefined);
+  return floor === null ? null : { ...ask, presetBandFloor: null, params: { ...ask.params, minAvailability: floor } };
 }
 
 /**
- * `ask` with the floor its operator's preferred routes are held to while a route meets the preset's own (`floor`,
- * inference/state.ts `presetFloor`; null when the request has none from its preset, a floor it states among them, which
- * holds every route): @gray/routing `preferredFloor`, docs/utility-routing.md "Constraints and the price cap". `ask`
- * itself when there is none. Carried on the ask like a relaxed floor, so the sizing, the formula, the session's route,
- * the shares and a refit judge the same routes. Never with `relaxedAsk`: that one needs no route to meet the floor, this
- * one a route that does.
+ * `ask` with the widened preset availability band applied to all candidates while at least one judged route meets the
+ * preset's own floor (`floor`, inference/state.ts `presetFloor`; null when the request has none from its preset or
+ * stated its own floor explicitly): @gray/routing `presetBandFloor`, decoupled from `route_preference > 1`
+ * (2026-12-17). Returns `ask` unchanged when `floor === null`, `band === 0`, or no band applies.
  */
-export function preferredAsk(ask: UtilityAsk, floor: number | null, u: UtilityRoutes, rests: RestView, nowMs: number): UtilityAsk {
+export function presetBandAsk(ask: UtilityAsk, floor: number | null, u: UtilityRoutes, rests: RestView, nowMs: number): UtilityAsk {
   if (floor === null) return ask;
-  const preferred = preferredFloor(utilityInputOf(ask, u), (key) => rests(key, nowMs) !== undefined);
-  return preferred === null ? ask : { ...ask, preferredFloor: preferred };
-}
-
-/** Whether the operator prefers one of `routes` (a weight above 1), which a preset's floor may then hold less (`preferredAsk`). */
-export function prefersAny(policy: RoutingPolicy, routes: readonly Route[]): boolean {
-  return routes.some((r) => routePreferenceOf(policy, r.record) > 1);
+  const bandFloor = presetBandFloor(utilityInputOf(ask, u), (key) => rests(key, nowMs) !== undefined);
+  return bandFloor === null ? ask : { ...ask, presetBandFloor: bandFloor };
 }
 
 /**
@@ -847,7 +858,7 @@ export function floorHidesRefusal(ranking: UtilityRanking, relaxed: UtilityAsk |
  */
 export function afterDeclineAsk(ask: UtilityAsk, floor: number | null, declined: boolean, u: UtilityRoutes, rests: RestView, nowMs: number): UtilityAsk {
   if (floor === null || !declined) return ask;
-  return relaxedAsk({ ...ask, params: { ...ask.params, minAvailability: floor } }, u, rests, nowMs) ?? ask;
+  return relaxedAsk({ ...ask, nowMs, presetBandFloor: null, params: { ...ask.params, minAvailability: floor } }, u, rests, nowMs) ?? ask;
 }
 
 /**

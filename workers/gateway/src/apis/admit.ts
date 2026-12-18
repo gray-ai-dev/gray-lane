@@ -22,7 +22,7 @@ import { orderPlan, planReasons, steering } from "../plan-order.ts";
 import { planPreference, utilityRefusal } from "../preference.ts";
 import { formulaRefusal, sharesOf } from "../request-routing.ts";
 import { recoveryRefusal, shardRestView } from "../rests.ts";
-import { noteEstimates, orderedOf, rankedFeed, rankedWith, rankingBaseAge, rankKeyOf, rankUtility, preferredAsk, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, screenConstraints, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance, type Route, type UtilityAsk } from "../routes.ts";
+import { noteEstimates, orderedOf, rankedFeed, rankedWith, rankingBaseAge, rankKeyOf, rankUtility, presetBandAsk, relaxedAsk, floorHidesRefusal, unflooredAsk, routeProbeLeases, screenConstraints, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance, type Route, type UtilityAsk } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { isVideoOfferRoutable, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
 import type { MediaCandidate, Attempt, HeadPermit, ApiRunCore } from "./state.ts";
@@ -75,6 +75,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     params: run.routingParams,
     policy,
     seed: requestKey,
+    nowMs: rankedAt,
     sessionHit: false,
     reference: snapshot.routing?.referencePrices.get(api.model) ?? null,
     contextTokens: snapshot.models[api.model]?.window ?? null,
@@ -86,8 +87,8 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   const relaxed = run.routingStated.minAvailability ? null : relaxedAsk(strict, utilityRoutes, rests, rankedAt);
   // Size the hold under the same floor and rest view as dispatch. A resting route
   // above the preset floor must not push the only live fallback outside the hold.
-  // Or, while a route meets that floor, it holds the operator's preferred routes less (`preferredAsk`).
-  const asked = relaxed ?? preferredAsk(strict, run.routingStated.minAvailability ? null : strict.params.minAvailability, utilityRoutes, rests, rankedAt);
+  // While a route meets the preset's floor, apply the policy's availability band (`presetBandAsk`).
+  const asked = relaxed ?? presetBandAsk(strict, run.routingStated.minAvailability ? null : strict.params.minAvailability, utilityRoutes, rests, rankedAt);
   const screened = screenConstraints(routes, asked, utilityRoutes, run.stream, run.rankRegionOf);
   const sized = new Set(screened.passing.map((r) => r.record.endpointId));
   // The model APIs' bodies are not classified by what they can be billed at: every input-side rate counts (`UNDECODED`).
@@ -215,7 +216,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
   // 35); without the formula's evidence, the ranker's.
   const weightOf = (rankKey: string) => {
     const r = utilityRoutes.routes.find((x) => x.key === rankKey);
-    return r === undefined ? 1 : routePreferenceOf(policy, r);
+    return r === undefined ? 1 : routePreferenceOf(policy, r, rankedAt);
   };
   run.routingCandidates =
     formula === null

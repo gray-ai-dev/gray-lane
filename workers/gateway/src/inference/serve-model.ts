@@ -475,10 +475,13 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // a `verifiable` request this gateway leaves nothing is told where they are served when one serves a model it
   // lists on its API there (`laneServed`), but in lane mode.
   const registered = checkPool === null || run.caller.modelCheckPin === null ? registeredOf(snapshot) : new Set([...registeredOf(snapshot), run.caller.modelCheckPin]);
-  // The routes a request kept to trusted hosts may use: a lane relay's, or an eligible AWS Bedrock route at the entry
-  // (`trustedRoute`, OD-208, 2026-12-16). A private pool's request keeps to lane relays alone (`verifiableRoute`): the
-  // ruling put Bedrock in the public trusted tier, and a pool's own delivery rules are its operator's, not changed here.
-  const trusted = isPrivatePool ? verifiableRoute : trustedRoute({ atLane: run.lane !== null, nowMs: now });
+  // The routes a request kept to trusted hosts may use: a lane relay's (`official`), or an eligible AWS Bedrock route
+  // at the entry (`aws-bedrock`), narrowed to `run.routing.preference.trustedHosts` when specified (`trustedRoute`,
+  // OD-208 / OD-299). A private pool's request keeps to lane relays alone (`verifiableRoute`) and still honors an
+  // explicit host allowlist that excludes `official`.
+  const trusted = isPrivatePool
+    ? (r: RouteRecord) => verifiableRoute(r) && run.routing.preference.admitsTrustedHost("official")
+    : trustedRoute({ atLane: run.lane !== null, nowMs: now }, run.routing.preference.trustedHosts);
   const admitted = retainAdmitted(run.routing.preference, registered, records, refsOf, trusted, unverifiable(run.lane !== null, run.admitting.laneServed));
   if (!admitted.ok) {
     if (isPrivatePool) {
@@ -715,7 +718,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         const preference = run.routing.preference;
         // Verifiable routes are the lane's, which never translates: a `verifiable` request they leave nothing is told
         // where they are served when one serves a model it lists on the API the client sent it to (`retainAdmitted`).
-        const verifiable = preference.verifiable ? able.filter(trustedRoute({ atLane: run.lane !== null, nowMs: now })) : able;
+        const verifiable = preference.verifiable ? able.filter(trustedRoute({ atLane: run.lane !== null, nowMs: now }, preference.trustedHosts)) : able;
         if (verifiable.length === 0) {
           const code = unverifiable(run.lane !== null, run.admitting.laneServed);
           if (unadmitted(code, run.lane !== null).next) return { kind: "excluded" };
@@ -759,7 +762,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         let priceOverflowGuarded = false;
         if (run.routing.poolFallbackCap === null && preference.priceOverflowGuardActive(run.routing.routingParams.maxPriceMultiple !== null)) {
           priceOverflowGuarded = true;
-          const tTrusted = trustedRoute({ atLane: run.lane !== null, nowMs: now });
+          const tTrusted = trustedRoute({ atLane: run.lane !== null, nowMs: now }, preference.trustedHosts);
           const downRecords = snapshot.routes.filter(
             (r) =>
               r.reservedFor === undefined &&
@@ -812,17 +815,18 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         // the price cap"; the server's `LiveSelection::constrained`).
         // Ranked as the request itself is (`rankedParams`): on a pool's fallback, under the pool's price cap too, so a
         // translated API within the cap is tried instead of refusing on one above it.
+        // The routes admission ranks: those whose endpoint shard holds no rest (`rankUtility`).
+        const at = run.deps.clock();
         const ask: UtilityAsk = {
           params: rankedParams(run),
           policy: snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY,
           seed: "",
+          nowMs: at,
           sessionHit: false,
           reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
           contextTokens: snapshot.models[canonical.model]?.window ?? null,
           generative: true,
         };
-        // The routes admission ranks: those whose endpoint shard holds no rest (`rankUtility`).
-        const at = run.deps.clock();
         const rests = await shardRestView(run.deps.shardRests, tRoutes, canonical.stream === true, at, cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
         // The relaxed floor's pass (intake.ts): a target its preset's own floor alone excludes is served relaxed.
         const own = !run.routing.routingStated.minAvailability;

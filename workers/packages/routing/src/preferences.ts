@@ -30,6 +30,13 @@ import { type Json, type JsonObject, get, isArray, isObject, parseStrict, toJson
 import { type CanonicalRequest, anthropicCache, promptBlocks } from "@gray/protocol";
 import { MODE_TWICE, readRoutingMembers } from "./params.ts";
 import { DEFAULT_PRICE_OVERFLOW_MULTIPLE } from "./price-band.ts";
+import {
+  TRUSTED_HOST_IDS,
+  TRUSTED_HOSTS_ARRAY_STORED_DEFAULT_PENDING,
+  intersectTrustedHosts,
+  parseTrustedHostsArray,
+  type TrustedHostId,
+} from "./trusted-hosts.ts";
 import type { RoutingRequest } from "./utility-types.ts";
 
 /**
@@ -251,6 +258,23 @@ export const LANE_LIVE_ROUTING_DEFAULT_FIELDS: readonly PreferenceField[] = Obje
 );
 
 /**
+ * Rollout state of persisted routing-default value shapes whose field name is already `"live"` on deployed
+ * TEE lane entries, but whose new value shape requires a newer entry release before `gray-console` may persist it
+ * in `control_routing_defaults`:
+ *
+ * - `trusted_hosts_array`: `trusted_hosts: ["official" | "aws-bedrock", ...]` (OD-299, 2026-12-17). Older entries
+ *   (R15/R16) only accept boolean `trusted_hosts` and fail closed with 503 `routing_default_invalid` on an array.
+ *   Workers gateway and R17+ lane entries parse arrays immediately (including per-request headers/bodies), while
+ *   `gray-console` refuses storing an array in `control_routing_defaults` until `TRUSTED_HOSTS_ARRAY_STORED_DEFAULT=on`
+ *   is enabled (and/or this pin flips to `"live"` after R17 rolls out to staging and production).
+ */
+export type StoredDefaultShape = "trusted_hosts_array";
+
+export const STORED_DEFAULT_SHAPE_ROLLOUT: { readonly [K in StoredDefaultShape]: StoredDefaultFieldRollout } = Object.freeze({
+  trusted_hosts_array: "entry_pending",
+});
+
+/**
  * The member that keeps a request to trusted hosts, and its earlier name (phase 1 of the rename, 2026-12-15). Both read
  * as one boolean (`Preference.verifiable`, the internal name, which every reader and the conformance snapshots keep in
  * phase 1). A preference may state either; stating both, whatever they say, is refused (`TRUST_TWICE`) the way `mode`
@@ -283,19 +307,22 @@ interface Stated {
   readonly affinity: AffinityMode;
   readonly relayChanges: RelayChangesMode;
   readonly verifiable: boolean;
+  readonly trustedHosts: readonly TrustedHostId[] | null;
   readonly priceOverflow: PriceOverflowMode | null;
 }
 
-/** serde refused the value: the reader's only error, since every refusal answers alike. */
+/** serde refused the value: carries an optional human-readable reason (null uses the catalog's sentence). */
 class Refused extends Error {
-  constructor() {
-    super("refused");
+  readonly reason: string | null;
+  constructor(reason: string | null = null) {
+    super(reason ?? "refused");
     this.name = "Refused";
+    this.reason = reason;
   }
 }
 
-function refuse(): never {
-  throw new Refused();
+function refuse(reason: string | null = null): never {
+  throw new Refused(reason);
 }
 
 /** `Vec<String>`: a sequence of strings. */
@@ -391,6 +418,7 @@ function statedOf(value: Json): Stated {
   let affinity: AffinityMode = "auto";
   let relayChanges: RelayChangesMode = "allow";
   let verifiable = false;
+  let trustedHosts: readonly TrustedHostId[] | null = null;
   let priceOverflow: PriceOverflowMode | null = null;
   const read = (field: (typeof PREFERENCE_FIELDS)[number], member: Json) => {
     switch (field) {
@@ -420,9 +448,22 @@ function statedOf(value: Json): Stated {
         relayChanges = unitVariant(member, RELAY_CHANGES_MODES);
         break;
       case "trusted_hosts":
+        if (typeof member === "boolean") {
+          verifiable = member;
+          trustedHosts = member ? TRUSTED_HOST_IDS : null;
+        } else if (isArray(member)) {
+          const parsed = parseTrustedHostsArray(member);
+          if (!parsed.ok) refuse(parsed.message);
+          verifiable = true;
+          trustedHosts = parsed.hosts;
+        } else {
+          refuse();
+        }
+        break;
       case "verifiable":
         if (typeof member !== "boolean") refuse();
         verifiable = member;
+        trustedHosts = member ? TRUSTED_HOST_IDS : null;
         break;
       case "price_overflow":
         priceOverflow = unitVariant(member, PRICE_OVERFLOW_MODES);
@@ -436,7 +477,7 @@ function statedOf(value: Json): Stated {
     const field = PREFERENCE_FIELDS.find((f) => f === key) ?? refuse();
     read(field, get(value, key)!);
   }
-  return { order, only, ignore, allowFallbacks, sort, maxPrice, affinity, relayChanges, verifiable, priceOverflow };
+  return { order, only, ignore, allowFallbacks, sort, maxPrice, affinity, relayChanges, verifiable, trustedHosts, priceOverflow };
 }
 
 /**
@@ -488,12 +529,18 @@ export class Preference {
    */
   readonly relayChanges: RelayChangesMode;
   /**
-   * `true` keeps the request to trusted hosts (`trusted_hosts`, or `verifiable`, its earlier name): routes whose record's
-   * `auth` is `lane_relay`, served at Gray's confidential VM address, which reach an official vendor from inside the VM
-   * (workers/gateway `retainAdmitted`). `false` (the default) changes nothing. True at any level holds, whichever name
-   * each level used.
+   * `true` keeps the request to trusted hosts (`trusted_hosts: true`, `trusted_hosts: [...]`, or `verifiable: true`,
+   * its earlier name): routes served at Gray's confidential VM address matching `trustedHosts` (`workers/gateway`
+   * `trustedRoute` / `retainAdmitted`). `false` (the default) changes nothing. Any trusted-host restriction at any
+   * level holds; host lists intersect across levels so restrictions only ever narrow.
    */
   readonly verifiable: boolean;
+  /**
+   * Canonical allowed trusted host IDs when `verifiable` is true (`TRUSTED_HOST_IDS` for `trusted_hosts: true`, a
+   * non-empty canonical subset for an array allowlist, or `[]` when layered levels state disjoint sets), or `null`
+   * when no trusted-host restriction applies (`verifiable` is false).
+   */
+  readonly trustedHosts: readonly TrustedHostId[] | null;
   /**
    * Explicit price-overflow stance stated at any level (`price_overflow`): `"capped"` enforces the 1.5× cheapest-route
    * guard even if a narrower level omits it or requests `"allow"`; `"allow"` opts into higher-priced backup routes;
@@ -547,6 +594,7 @@ export class Preference {
     this.affinity = stated.affinity;
     this.relayChanges = stated.relayChanges;
     this.verifiable = stated.verifiable;
+    this.trustedHosts = stated.trustedHosts;
     this.priceOverflow = stated.priceOverflow;
     this.narrowedBy = narrowedBy;
     this.requested = requested;
@@ -556,19 +604,25 @@ export class Preference {
   }
 
   /** No preference (`Preference::default`). */
-  static readonly DEFAULT = new Preference({ order: [], only: [], ignore: [], allowFallbacks: true, sort: null, maxPrice: null, affinity: "auto", relayChanges: "allow", verifiable: false, priceOverflow: null }, [], null);
+  static readonly DEFAULT = new Preference({ order: [], only: [], ignore: [], allowFallbacks: true, sort: null, maxPrice: null, affinity: "auto", relayChanges: "allow", verifiable: false, trustedHosts: null, priceOverflow: null }, [], null);
+
+  /** Internal parser preserving specific refusal reasons (e.g. invalid `trusted_hosts` array entries). */
+  static readWithReason(value: Json): { readonly ok: true; readonly preference: Preference } | { readonly ok: false; readonly reason: string | null } {
+    try {
+      return { ok: true, preference: new Preference(validated(statedOf(value)), [], null) };
+    } catch (error) {
+      if (error instanceof Refused) return { ok: false, reason: error.reason };
+      throw error;
+    }
+  }
 
   /**
    * The preference serde reads from `value`, validated; null where the server refuses it (`routing_invalid`). A request
    * states it as its body's `provider` or as the preference members of `ROUTING_HEADER` (`takeRequestRouting`).
    */
   static read(value: Json): Preference | null {
-    try {
-      return new Preference(validated(statedOf(value)), [], null);
-    } catch (error) {
-      if (error instanceof Refused) return null;
-      throw error;
-    }
+    const read = Preference.readWithReason(value);
+    return read.ok ? read.preference : null;
   }
 
   /** `text` read strictly as a preference (routing.rs `strictly`), validated: a key stated twice at any depth is refused, inside a `sort` (which holds any value) too. */
@@ -592,29 +646,51 @@ export class Preference {
   }
 
   /**
-   * Parses a routing default that `gray-console` is about to persist in `control_routing_defaults`.
-   * Applies the same strict parser as `Preference.parseDefault`, plus the lane-entry rollout allowlist
-   * (`STORED_DEFAULT_FIELD_ROLLOUT`): any field marked `"entry_pending"` is refused until every deployed
-   * TEE lane entry understands it, preventing 503 `routing_default_invalid` on older entries while keeping
-   * entry-side `parseDefault` / `parseKeyDefault` fail-closed on unknown fields.
+   * Parses and validates a routing default that `gray-console` is about to persist in `control_routing_defaults`,
+   * returning an optional human-readable refusal reason (null falls back to the generic refusal message).
+   * Applies the strict parser plus `STORED_DEFAULT_FIELD_ROLLOUT` and `STORED_DEFAULT_SHAPE_ROLLOUT`.
    */
-  static parseStorableDefault(
+  static checkStorableDefault(
     stored: string,
     rollout: Readonly<Record<PreferenceField, StoredDefaultFieldRollout>> = STORED_DEFAULT_FIELD_ROLLOUT,
-  ): Preference | "routing_default_invalid" {
+    shapeRollout: Readonly<Record<StoredDefaultShape, StoredDefaultFieldRollout>> = STORED_DEFAULT_SHAPE_ROLLOUT,
+  ): { readonly ok: true; readonly preference: Preference } | { readonly ok: false; readonly reason: string | null } {
     let value: Json;
     try {
       value = parseStrict(stored);
     } catch {
-      return "routing_default_invalid";
+      return { ok: false, reason: null };
     }
-    if (!isObject(value)) return "routing_default_invalid";
+    if (!isObject(value)) return { ok: false, reason: null };
+    if (statesTrustTwice(value)) return { ok: false, reason: null };
     for (const key of Object.keys(value)) {
       if (!Object.hasOwn(rollout, key) || rollout[key as PreferenceField] !== "live") {
-        return "routing_default_invalid";
+        return { ok: false, reason: null };
       }
     }
-    return Preference.read(value) ?? "routing_default_invalid";
+    const read = Preference.readWithReason(value);
+    if (!read.ok) return read;
+    if (Object.hasOwn(value, TRUSTED_HOSTS) && isArray(value[TRUSTED_HOSTS]) && shapeRollout.trusted_hosts_array !== "live") {
+      return { ok: false, reason: TRUSTED_HOSTS_ARRAY_STORED_DEFAULT_PENDING };
+    }
+    return read;
+  }
+
+  /**
+   * Parses a routing default that `gray-console` is about to persist in `control_routing_defaults`.
+   * Applies the same strict parser as `Preference.parseDefault`, plus the lane-entry rollout allowlists
+   * (`STORED_DEFAULT_FIELD_ROLLOUT` and `STORED_DEFAULT_SHAPE_ROLLOUT`): any field or value shape marked
+   * `"entry_pending"` is refused until every deployed TEE lane entry understands it, preventing 503
+   * `routing_default_invalid` on older entries while keeping entry-side `parseDefault` / `parseKeyDefault`
+   * fail-closed on unknown fields.
+   */
+  static parseStorableDefault(
+    stored: string,
+    rollout: Readonly<Record<PreferenceField, StoredDefaultFieldRollout>> = STORED_DEFAULT_FIELD_ROLLOUT,
+    shapeRollout: Readonly<Record<StoredDefaultShape, StoredDefaultFieldRollout>> = STORED_DEFAULT_SHAPE_ROLLOUT,
+  ): Preference | "routing_default_invalid" {
+    const checked = Preference.checkStorableDefault(stored, rollout, shapeRollout);
+    return checked.ok ? checked.preference : "routing_default_invalid";
   }
 
   /**
@@ -662,7 +738,7 @@ export class Preference {
     const only = list(this.only, true);
     const ignore = list(this.ignore, false);
     const narrowedBy = modelTag === null ? this.narrowedBy : [...this.narrowedBy, list([modelTag], true)];
-    const stated: Stated = { order, only, ignore, allowFallbacks: this.allowFallbacks, sort: this.sort, maxPrice: this.maxPrice, affinity: this.affinity, relayChanges: this.relayChanges, verifiable: this.verifiable, priceOverflow: this.priceOverflow };
+    const stated: Stated = { order, only, ignore, allowFallbacks: this.allowFallbacks, sort: this.sort, maxPrice: this.maxPrice, affinity: this.affinity, relayChanges: this.relayChanges, verifiable: this.verifiable, trustedHosts: this.trustedHosts, priceOverflow: this.priceOverflow };
     return new Preference(stated, narrowedBy, this.requested, this.only.length, { known, opted, resolved: true }, this.routingExplicit);
   }
 
@@ -684,6 +760,7 @@ export class Preference {
       affinity: this.affinity,
       relayChanges: this.relayChanges,
       verifiable: this.verifiable,
+      trustedHosts: this.trustedHosts,
       priceOverflow: this.priceOverflow,
     };
     return new Preference(stated, this.narrowedBy, this.requested, this.ownOnly, this.resolution, explicit);
@@ -722,6 +799,7 @@ export class Preference {
       this.affinity === "auto" &&
       this.relayChanges === "allow" &&
       !this.verifiable &&
+      this.trustedHosts === null &&
       this.priceOverflow === null
     );
   }
@@ -762,6 +840,7 @@ export class Preference {
     // The order is settled below; left empty until then so the filters it is settled against are the
     // levels' lists alone. The levels' own `only` lists are applied through `narrowedBy`, so `only` stays
     // empty: a merged list could not express them.
+    const trustedHosts = intersectTrustedHosts(stated.map((p) => p.trustedHosts));
     const base: Stated = {
       order: [],
       only: [],
@@ -771,7 +850,8 @@ export class Preference {
       maxPrice,
       affinity: stated.some((p) => p.affinity === "off") ? "off" : "auto",
       relayChanges: stated.some((p) => p.relayChanges === "exclude") ? "exclude" : "allow",
-      verifiable: stated.some((p) => p.verifiable),
+      verifiable: trustedHosts !== null,
+      trustedHosts,
       priceOverflow: stated.some((p) => p.priceOverflow === "capped") ? "capped" : stated.some((p) => p.priceOverflow === "allow") ? "allow" : null,
     };
     const ownOnly = this.ownOnlyLen();
@@ -860,10 +940,15 @@ export class Preference {
     return (price.input === null || input <= price.input) && (price.output === null || output <= price.output);
   }
 
+  /** Whether a candidate whose verified trusted host is `hostId` is admitted by this preference's trusted-host policy. */
+  admitsTrustedHost(hostId: TrustedHostId): boolean {
+    return this.trustedHosts === null || this.trustedHosts.includes(hostId);
+  }
+
   /**
    * Strips every supplier/route-identifying selector (`order`, `only`, `ignore`, `allowFallbacks`, `narrowedBy`,
    * `requested`, `ownOnly`, resolved tag patterns/opt-ins) while keeping non-identifying constraints (`maxPrice`,
-   * `verifiable`, `affinity`, `relayChanges`, `sort`, `routingExplicit`). Used on private rate-overlay
+   * `verifiable`, `trustedHosts`, `affinity`, `relayChanges`, `sort`, `routingExplicit`). Used on private rate-overlay
    * requests so an enrolled workspace cannot probe which public supplier/provider backs its private pool.
    * `relayChanges`, when given, replaces the request's own (the confidential lane's pool branch forces `exclude`).
    */
@@ -879,6 +964,7 @@ export class Preference {
         affinity: this.affinity,
         relayChanges: relayChanges ?? this.relayChanges,
         verifiable: this.verifiable,
+        trustedHosts: this.trustedHosts,
         priceOverflow: this.priceOverflow,
       },
       [],
@@ -992,7 +1078,9 @@ function headerRouting(text: string): HeaderRouting {
  */
 function requestPreference(value: Json): Preference {
   if (statesTrustTwice(value)) refuseRouting(TRUST_TWICE);
-  return Preference.read(value) ?? refuseRouting(null);
+  const read = Preference.readWithReason(value);
+  if (!read.ok) refuseRouting(read.reason);
+  return read.preference;
 }
 
 /** The deprecated `x-gray-routing-params` header's text read as the routing parameters (ROUTING_PARAMS_HEADER). */

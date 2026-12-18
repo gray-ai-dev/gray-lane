@@ -9,7 +9,8 @@ import { recordedEstimate, type RecordedEstimate } from "@gray/perf-metrics/esti
 import type { DecodeTokensPerSecond } from "@gray/perf-metrics/facts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { tauOf } from "./policy.ts";
-import { CONSTRAINTS, TTFT_PERCENTILES } from "./utility-types.ts";
+import { PRICE_OVERFLOW_BOUNDARY_SLACK } from "./price-band.ts";
+import { CONSTRAINTS, EXPLORE_MAX_PRICE_MULTIPLE, EXPLORE_MIN_AVAILABILITY, TTFT_PERCENTILES } from "./utility-types.ts";
 import type {
   Constraint,
   EffectiveMetrics,
@@ -323,13 +324,20 @@ function checks(params: RoutingParams, generative: boolean, feedAvailable: boole
 }
 
 /**
- * The operator's preference weight of `route` (docs "Score", `RoutingPolicy.routePreference`), the most specific stated:
- * its endpoint's for its model, its endpoint's, its supplier's for its model, its supplier's, else 1.
+ * The operator's preference weight of `route` (docs "Score", `RoutingPolicy.routePreference`), the most specific active
+ * entry stated: its endpoint's for its model, its endpoint's, its supplier's for its model, its supplier's, else 1.
+ * An entry carrying a non-null `expiresAtMs` is ignored once `nowMs >= expiresAtMs` (or when `nowMs` is omitted,
+ * failing closed), falling through to a less-specific active entry or `1`.
  */
-export function routePreferenceOf(policy: Pick<RoutingPolicy, "routePreference">, route: Pick<UtilityRoute, "endpointId" | "operator" | "model">): number {
+export function routePreferenceOf(
+  policy: Pick<RoutingPolicy, "routePreference">,
+  route: Pick<UtilityRoute, "endpointId" | "operator" | "model">,
+  nowMs?: number,
+): number {
   for (const id of [route.endpointId, route.operator]) {
     if (!Object.hasOwn(policy.routePreference, id)) continue;
-    const { weight, models } = policy.routePreference[id]!;
+    const { weight, models, expiresAtMs } = policy.routePreference[id]!;
+    if (expiresAtMs !== null && expiresAtMs !== undefined && (nowMs === undefined || nowMs >= expiresAtMs)) continue;
     if (Object.hasOwn(models, route.model)) return models[route.model]!;
     if (weight !== null) return weight;
   }
@@ -339,8 +347,8 @@ export function routePreferenceOf(policy: Pick<RoutingPolicy, "routePreference">
 /** What the checks read of one route and of its request. */
 export interface Facts {
   readonly metrics: EffectiveMetrics;
-  /** The availability it is held to in place of the request's floor (`UtilityInput.preferredFloor`); null: the request's. */
-  readonly preferredFloor: number | null;
+  /** The widened preset availability floor applied to all candidates (`UtilityInput.presetBandFloor`); null: the request's. */
+  readonly presetBandFloor: number | null;
   /** `c_workload` at the customer price. */
   readonly cost: number;
   readonly unit: boolean;
@@ -352,7 +360,7 @@ export interface Facts {
 function passes(facts: Facts, check: Check): boolean {
   switch (check.kind) {
     case "min_availability":
-      return facts.metrics.availability >= (facts.preferredFloor === null ? check.floor : Math.min(check.floor, facts.preferredFloor));
+      return facts.metrics.availability >= (facts.presetBandFloor === null ? check.floor : Math.min(check.floor, facts.presetBandFloor));
     case "max_ttft_ms":
       return ttftAt(facts.metrics, check.percentile) <= check.limit;
     case "min_tps":
@@ -386,18 +394,12 @@ export function judged(facts: Facts, check: Check): number | null {
   }
 }
 
-/** The floor `input` holds `route` to in place of the request's: the preferred one, for a weight above 1 alone. */
-function preferredFloorFor(input: Pick<UtilityInput, "policy" | "preferredFloor">, route: UtilityRoute): number | null {
-  const floor = input.preferredFloor ?? null;
-  return floor !== null && routePreferenceOf(input.policy, route) > 1 ? floor : null;
-}
-
 /** The first constraint `route` fails, or null (the recovery probe's check, docs "Draw and order"). */
-export function failedConstraint(route: UtilityRoute, metrics: EffectiveMetrics, input: Pick<UtilityInput, "params" | "policy" | "reference" | "contextTokens" | "generative" | "feedAvailable" | "preferredFloor">): Constraint | null {
+export function failedConstraint(route: UtilityRoute, metrics: EffectiveMetrics, input: Pick<UtilityInput, "params" | "policy" | "reference" | "contextTokens" | "generative" | "feedAvailable" | "presetBandFloor">): Constraint | null {
   const params = input.params;
   const facts: Facts = {
     metrics,
-    preferredFloor: preferredFloorFor(input, route),
+    presetBandFloor: input.presetBandFloor ?? null,
     cost: workloadCost(route.price, params.workload),
     unit: route.price.meter === "units",
     reference: input.reference === null ? null : workloadCost(input.reference, params.workload),
@@ -417,9 +419,9 @@ export interface Scored {
   readonly drawFactor: number;
 }
 
-/** `lnU` with `route`'s preference weight added: `ln U + ln w`, the score itself for a weight of 1. */
-function preferred(lnU: number, policy: RoutingPolicy, route: UtilityRoute): number {
-  const w = routePreferenceOf(policy, route);
+/** `lnU` with `route`'s active preference weight added: `ln U + ln w`, the score itself for a weight of 1. */
+function preferred(lnU: number, policy: RoutingPolicy, route: UtilityRoute, nowMs?: number): number {
+  const w = routePreferenceOf(policy, route, nowMs);
   return w === 1 ? lnU : lnU + Math.log(w);
 }
 
@@ -443,8 +445,8 @@ function score(input: UtilityInput): Scored[] {
       starts.set(route.protocol, start);
     }
     const metrics = metricsOf(route, start, rules, input.feedAvailable);
-    const facts: Facts = { metrics, preferredFloor: preferredFloorFor(input, route), cost: workloadCost(route.price, params.workload), unit: route.price.meter === "units", reference, contextTokens: input.contextTokens };
-    return { route, facts, lnU: preferred(lnUtility(route.price, metrics, params, input.generative), input.policy, route), drawFactor: drawFactorOf(input, route) };
+    const facts: Facts = { metrics, presetBandFloor: input.presetBandFloor ?? null, cost: workloadCost(route.price, params.workload), unit: route.price.meter === "units", reference, contextTokens: input.contextTokens };
+    return { route, facts, lnU: preferred(lnUtility(route.price, metrics, params, input.generative), input.policy, route, input.nowMs), drawFactor: drawFactorOf(input, route) };
   });
 }
 
@@ -622,7 +624,42 @@ interface GroupOrder {
   readonly unselected: boolean;
 }
 
-/** One meter group's order (its routes in canonical order): W drawn by weight, the routes outside by score, then the unselected share. */
+/**
+ * Outside-window routes eligible for guarded exploration relative to the drawn in-W route's workload cost `anchorCost`
+ * (2026-12-17):
+ * - Customer workload cost `<= max(anchorCost, COST_FLOOR_USD) * EXPLORE_MAX_PRICE_MULTIPLE * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK)` (1.05x).
+ * - When `feedAvailable` is true, effective availability `>= EXPLORE_MIN_AVAILABILITY` (0.80).
+ * Weighted by one share per operator (the operator's highest `drawFactor` among its eligible outside routes, split
+ * equally across them) so multi-endpoint operators cannot capture extra exploration traffic.
+ */
+export function exploreCandidates(
+  outside: readonly number[],
+  anchorCost: number,
+  scored: readonly Scored[],
+  feedAvailable: boolean,
+): readonly (readonly [index: number, weight: number])[] {
+  const priceCap = Math.max(anchorCost, COST_FLOOR_USD) * EXPLORE_MAX_PRICE_MULTIPLE * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK);
+  const eligible: number[] = [];
+  for (const i of outside) {
+    const s = scored[i]!;
+    if (!Number.isFinite(s.facts.cost) || s.facts.cost > priceCap) continue;
+    if (feedAvailable && s.facts.metrics.availability < EXPLORE_MIN_AVAILABILITY) continue;
+    eligible.push(i);
+  }
+  if (eligible.length === 0) return [];
+  const operators = new Map<string, readonly [max: number, routes: number]>();
+  for (const i of eligible) {
+    const operator = scored[i]!.route.operator;
+    const [max, routes] = operators.get(operator) ?? ([0, 0] as const);
+    operators.set(operator, [Math.max(max, scored[i]!.drawFactor), routes + 1]);
+  }
+  return eligible.map((i) => {
+    const [max, routes] = operators.get(scored[i]!.route.operator)!;
+    return [i, max / routes] as const;
+  });
+}
+
+/** One meter group's order (its routes in canonical order): W drawn by weight, the routes outside by score, then guarded exploration. */
 function orderGroup(group: readonly number[], scored: readonly Scored[], input: UtilityInput, routes: Evidence["routes"]): GroupOrder {
   const groupBand = band(group, scored, input.policy);
   for (const [i] of groupBand.window) routes[i]!.inWindow = true;
@@ -632,14 +669,27 @@ function orderGroup(group: readonly number[], scored: readonly Scored[], input: 
   order.push(...byScore);
 
   let unselected = false;
-  const outside = groupBand.outside;
-  const chance = unselectedChance(input.policy, input.sessionHit, outside.length);
-  if (chance > 0 && drawNumber(input.seed, "unselected") < chance) {
-    const at = Math.floor(drawNumber(input.seed, "unselected:pick") * outside.length);
-    const pick = outside[Math.min(at, outside.length - 1)]!;
-    order.splice(order.indexOf(pick), 1);
-    order.unshift(pick);
-    unselected = true;
+  if (unselectedChance(input.policy, input.sessionHit, groupBand.outside.length) > 0 && order.length > 0) {
+    const pool = exploreCandidates(groupBand.outside, scored[order[0]!]!.facts.cost, scored, input.feedAvailable);
+    const chance = unselectedChance(input.policy, input.sessionHit, pool.length);
+    const exploreSeed = input.exploreSeed ?? input.seed;
+    if (chance > 0 && drawNumber(exploreSeed, "unselected") < chance) {
+      let total = 0;
+      for (const [, weight] of pool) total += weight;
+      const target = drawNumber(exploreSeed, "unselected:pick") * total;
+      let pick = pool[pool.length - 1]![0];
+      let running = 0;
+      for (const [index, weight] of pool) {
+        running += weight;
+        if (running > target) {
+          pick = index;
+          break;
+        }
+      }
+      order.splice(order.indexOf(pick), 1);
+      order.unshift(pick);
+      unselected = true;
+    }
   }
   return { order, window: groupBand.window.length, lnMax: groupBand.lnMax, unselected };
 }
@@ -697,22 +747,21 @@ export function bandedFloor(best: number, rule: RelaxedFloorRule): number {
 }
 
 /**
- * The floor the routes an operator prefers (a weight above 1, `routePreferenceOf`) are held to while some route meets
- * the preset's `min_availability` as it is (docs/utility-routing.md "Constraints and the price cap", *A preferred route
- * below the preset's floor*): the policy's band below the best, never below the policy's minimum. The best is the
- * highest availability among the candidates that pass every other check and neither rest nor have an open circuit: a
- * quarantined route cannot keep a preferred one out. Null when there is none: no floor, the feed unavailable, no
- * preferred candidate, no such best, or no judged route meets the floor (it then relaxes for every route alike,
- * `relaxedFloor`, so the two never apply together). The caller passes the preset's floor only: a floor the request
- * states holds every route.
+ * The widened availability floor applied to all candidates while at least one judged route meets the preset's own
+ * `min_availability` and `policy.relaxedFloor.band > 0` (2026-12-17, decoupled from `route_preference > 1`):
+ * `max(best - rule.band, rule.min)`, where `best` is the highest availability among candidates that pass every other
+ * check and neither rest nor have an open circuit. Returns null when `minAvailability === null`, `!feedAvailable`,
+ * `rule.band === 0`, missing reference price under `max_price_multiple`, no non-resting closed candidate passes other
+ * checks, or no judged route meets the preset floor (`relaxedFloor` handles that case instead so the two never apply
+ * together). The caller passes the preset's own floor only: a floor explicitly stated by the request is never widened.
  */
-export function preferredFloor(input: UtilityInput, resting: (key: string) => boolean): number | null {
+export function presetBandFloor(input: UtilityInput, resting: (key: string) => boolean): number | null {
   const params = input.params;
   if (params.minAvailability === null || !input.feedAvailable) return null;
+  if (input.policy.relaxedFloor.band === 0) return null;
   if (params.maxPriceMultiple !== null && input.reference === null) return null;
-  if (!input.candidates.some((route) => routePreferenceOf(input.policy, route) > 1)) return null;
-  if (relaxedFloor({ ...input, preferredFloor: null }, resting) !== null) return null;
-  const others = { ...input, params: { ...params, minAvailability: null } };
+  if (relaxedFloor({ ...input, presetBandFloor: null }, resting) !== null) return null;
+  const others = { ...input, params: { ...params, minAvailability: null }, presetBandFloor: null };
   let best: number | null = null;
   for (const route of input.candidates) {
     if (route.open || resting(route.key)) continue;

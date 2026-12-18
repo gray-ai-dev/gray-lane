@@ -23,7 +23,7 @@ import { withheldTiming } from "../withheld.ts";
 import { safeAmount } from "../money.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { shardRestView } from "../rests.ts";
-import { PRICE_OVERFLOW_SKIP, type Route, type UtilityAsk, filterByPriceOverflow, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, preferredAsk, prefersAny, rankKeyOf, relaxedAsk, screenConstraints, utilityRoutesOf } from "../routes.ts";
+import { PRICE_OVERFLOW_SKIP, type Route, type UtilityAsk, filterByPriceOverflow, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, presetBandAsk, rankKeyOf, relaxedAsk, screenConstraints, utilityRoutesOf } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
@@ -395,28 +395,30 @@ async function pricedRoutes(
   // below are sized over the others alone, as over the routes within the customer's max price, and the formula, which
   // ranks every route, still names them (review r17-gateway-5 finding 31; the server's `screen_routes`). When they pass
   // none, the formula's ranking refuses the model.
+  const policy = snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY;
+  // Only the second model pass may relax a preset. Include its non-resting
+  // fallback in the rate bound before any permit, even if a resting route
+  // passes the original floor. Ranking rechecks the current rests on refits.
+  // When the policy sets a preset availability band (`relaxedFloor.band > 0`),
+  // routes within the band are sized for too (`presetBandAsk`); no other request waits here.
+  const stream = run.facts.stream === true;
+  const rests = (run.routing.relaxFloor || policy.relaxedFloor.band > 0) && presetFloor(run) !== null
+    ? await shardRestView(run.deps.shardRests, initialRoutes, stream, clock(), cfg.endpointReportMs, snapshot.version, run.rankRegionOf)
+    : null;
+  const now = clock();
   const strict: UtilityAsk = {
     params: rankedParams(run),
-    policy: snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY,
+    policy,
     seed: requestKey,
+    nowMs: now,
     sessionHit: false,
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
     generative: true,
   };
-  // Only the second model pass may relax a preset. Include its non-resting
-  // fallback in the rate bound before any permit, even if a resting route
-  // passes the original floor. Ranking rechecks the current rests on refits.
-  // A route the operator prefers may stand below the preset's floor in either
-  // pass (`preferredAsk`), so it is sized for too; no other request waits here.
-  const stream = run.facts.stream === true;
-  const rests = (run.routing.relaxFloor || prefersAny(strict.policy, initialRoutes)) && presetFloor(run) !== null
-    ? await shardRestView(run.deps.shardRests, initialRoutes, stream, clock(), cfg.endpointReportMs, snapshot.version, run.rankRegionOf)
-    : null;
-  const now = clock();
   const utility = utilityRoutesOf(snapshot, initialRoutes, now, stream, run.rankRegionOf, rankingFeedAt(run));
   const relaxed = rests === null || !run.routing.relaxFloor ? null : relaxedAsk(strict, utility, rests, now);
-  const asked = relaxed ?? (rests === null ? strict : preferredAsk(strict, presetFloor(run), utility, rests, now));
+  const asked = relaxed ?? (rests === null ? strict : presetBandAsk(strict, presetFloor(run), utility, rests, now));
   const screened = screenConstraints(initialRoutes, asked, utility, stream, run.rankRegionOf);
   const excluded = screened.excluded;
   if (excluded.length > 0) {

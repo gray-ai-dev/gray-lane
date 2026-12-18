@@ -334,7 +334,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     registeredOf(snapshot),
     live,
     refsOf,
-    trustedRoute({ atLane: run.lane !== null, nowMs: now }),
+    trustedRoute({ atLane: run.lane !== null, nowMs: now }, preference.trustedHosts),
     unverifiable(run.lane !== null, laneServes(snapshot, [model], run.protocol, now)),
   );
   if (!admitted.ok) {
