@@ -6,7 +6,7 @@ import { UNROUTED, releaseWithRetry, shardName } from "@gray/account";
 import { listsWorkspace } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, scopeOf, scopeWithRoutes } from "@gray/errors";
-import { type DebtTerms, type KeySpend, MAX_REFITS, type RateBound, Room, type Sizing, requestCeiling, debtTerms } from "@gray/holds";
+import { type BilledInput, type DebtTerms, type KeySpend, MAX_REFITS, type RateBound, Room, type Sizing, requestCeiling, debtTerms } from "@gray/holds";
 import { fallbackRequestId, requestKey as ledgerRequestKey } from "@gray/ledger-keys";
 import { type CanonicalRequest, Overlay, type PromptUnits, type Protocol, type RequestedPricingFeatures, capOverlay, extractPricingFeatures, requestCompacts } from "@gray/protocol";
 import { debtBreakerRead } from "@gray/snapshot";
@@ -23,7 +23,7 @@ import { withheldTiming } from "../withheld.ts";
 import { safeAmount } from "../money.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { shardRestView } from "../rests.ts";
-import { PRICE_OVERFLOW_SKIP, type Route, type UtilityAsk, filterByPriceOverflow, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, presetBandAsk, rankKeyOf, relaxedAsk, screenConstraints, utilityRoutesOf } from "../routes.ts";
+import { PRICE_OVERFLOW_SKIP, type Route, type UtilityAsk, cheaperLiveApisForPriceOverflow, filterByPriceOverflow, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, presetBandAsk, rankKeyOf, relaxedAsk, screenConstraints, utilityRoutesOf } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
@@ -35,7 +35,7 @@ import { type RankInput, type RankedPlan, pinnedSessionEndpointForPriceGuard, pr
 import { upstreamPromptUnits } from "./request-body.ts";
 import { type SizingRun, admitRefusal, pricingOptionsFor, size } from "./sizing.ts";
 import { stackPlan } from "./stack-peer.ts";
-import { rankRegion, stackRoute } from "./stack-routes.ts";
+import { laneRoutes, rankRegion, stackRoute } from "./stack-routes.ts";
 import { presetFloor, rankingFeedAt } from "./state.ts";
 import type { ModelResult } from "./types.ts";
 import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
@@ -281,6 +281,96 @@ async function requestKeys(run: AdmissionRun, key: KeyRecord): Promise<Pick<Admi
   return { requestKey, accountKey, clientKey };
 }
 
+/** Outcome of applying the default 1.5x cheapest-route price guard (`applyPriceOverflowGuard`). */
+export type PriceOverflowGuardResult =
+  | { readonly ok: true; readonly changed: false }
+  | {
+      readonly ok: true;
+      readonly changed: true;
+      readonly routes: Route[];
+      readonly bound: RateBound;
+      readonly toolReserve: bigint;
+      readonly excluded: readonly RouteRecord[];
+    }
+  | { readonly ok: false; readonly error: ApiError; readonly excluded: readonly RouteRecord[] };
+
+/**
+ * Applies the default 1.5x cheapest-route price guard (`filterByPriceOverflow`) against `routes` and the model's
+ * cross-protocol / transiently unavailable `anchorRecords`. Reprices surviving routes when any are excluded so the
+ * hold bound shrinks, or returns 503 `provider_at_capacity` naming cheaper live APIs (checking `availabilityDown`,
+ * `laneRoutes`, and `shardRestView` so resting routes are never recommended) when every live route is excluded.
+ */
+export async function applyPriceOverflowGuard(
+  run: AdmissionRun,
+  snapshot: GatewaySnapshot,
+  workspaceId: string,
+  model: string,
+  stream: boolean,
+  routes: readonly Route[],
+  anchorRecords: readonly RouteRecord[],
+  billed: BilledInput,
+  feeBps: number,
+  units: PromptUnits | null,
+  features: RequestedPricingFeatures,
+  compacts: boolean,
+  upstreamProto: Protocol,
+): Promise<PriceOverflowGuardResult> {
+  const maxPrice = run.routing.preference.maxPrice;
+  const anchorRoutes =
+    anchorRecords.length === 0
+      ? []
+      : (() => {
+          const ap = priceRoutes(
+            anchorRecords,
+            billed,
+            feeBps,
+            maxPrice,
+            pricingOptionsFor(run, snapshot, model, anchorRecords, units, features, compacts, upstreamProto),
+          );
+          return ap.ok ? ap.routes : [];
+        })();
+  const allAnchors = [...routes, ...anchorRoutes];
+  const pinnedEndpoint = pinnedSessionEndpointForPriceGuard(run, snapshot, workspaceId, routes);
+  const workload = run.routing.routingParams.workload;
+  const overflow = filterByPriceOverflow(
+    routes,
+    allAnchors,
+    workload,
+    undefined,
+    pinnedEndpoint === null ? undefined : (r) => r.record.endpointId === pinnedEndpoint,
+  );
+  if (overflow.excluded.length === 0) return { ok: true, changed: false };
+  const excluded = overflow.excluded.map((r) => r.record);
+  if (overflow.kept.length === 0) {
+    const at = run.deps.clock();
+    const rests = await shardRestView(run.deps.shardRests, allAnchors, stream, at, run.deps.cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
+    const cheaperApis = cheaperLiveApisForPriceOverflow(
+      overflow.excluded,
+      allAnchors,
+      run.protocol,
+      workload,
+      (r) =>
+        (run.lane !== null || r.auth !== "lane_relay") &&
+        r.availabilityDown !== true &&
+        laneRoutes(run, r) &&
+        rests(rankKeyOf(r, stream, run.rankRegionOf(r)), at) === undefined,
+    );
+    return { ok: false, error: priceOverflowUnavailableError(cheaperApis), excluded };
+  }
+  const keptRecords = overflow.kept.map((r) => r.record);
+  const repriced = priceRoutes(
+    keptRecords,
+    billed,
+    feeBps,
+    maxPrice,
+    pricingOptionsFor(run, snapshot, model, keptRecords, units, features, compacts, upstreamProto),
+  );
+  if (!repriced.ok) {
+    return { ok: false, error: pricingRefusalError(repriced, { model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), excluded };
+  }
+  return { ok: true, changed: true, routes: repriced.routes, bound: repriced.bound, toolReserve: repriced.toolReserve, excluded };
+}
+
 /**
  * The routes priced by the body the upstream executes, those the request's constraints and price cap exclude screened
  * out and priced again; the model's refusal when no route is left at a price the request can afford.
@@ -346,44 +436,32 @@ async function pricedRoutes(
       run.routing.preference.priceOverflowGuardActive(run.routing.routingParams.maxPriceMultiple !== null)
     ) {
       run.routing.priceOverflowGuarded = true;
-      const anchorRecords = eligible.priceFloorAnchors ?? [];
-      const anchorRoutes =
-        anchorRecords.length === 0
-          ? []
-          : (() => {
-              const ap = priceRoutes(
-                anchorRecords,
-                billed(),
-                feeBps,
-                run.routing.preference.maxPrice,
-                pricingOptionsFor(run, snapshot, canonical.model, anchorRecords, units, features, compacts, upstreamProto),
-              );
-              return ap.ok ? ap.routes : [];
-            })();
-      const pinnedEndpoint = pinnedSessionEndpointForPriceGuard(run, snapshot, workspaceId, initialRoutes);
-      const overflow = filterByPriceOverflow(
+      const guarded = await applyPriceOverflowGuard(
+        run,
+        snapshot,
+        workspaceId,
+        canonical.model,
+        canonical.stream === true,
         initialRoutes,
-        [...initialRoutes, ...anchorRoutes],
-        run.routing.routingParams.workload,
-        undefined,
-        pinnedEndpoint === null ? undefined : (r) => r.record.endpointId === pinnedEndpoint,
+        eligible.priceFloorAnchors ?? [],
+        billed(),
+        feeBps,
+        units,
+        features,
+        compacts,
+        upstreamProto,
       );
-      if (overflow.excluded.length > 0) {
-        run.routing.priceOverflowExcluded = overflow.excluded.length;
-        for (const r of overflow.excluded) run.admitting.skippedRoutes.push({ endpointId: r.record.endpointId, reason: PRICE_OVERFLOW_SKIP });
-        if (overflow.kept.length === 0) return unserved(run, priceOverflowUnavailableError(), "pricing");
-        const keptRecords = overflow.kept.map((r) => r.record);
-        const repriced = priceRoutes(
-          keptRecords,
-          billed(),
-          feeBps,
-          run.routing.preference.maxPrice,
-          pricingOptionsFor(run, snapshot, canonical.model, keptRecords, units, features, compacts, upstreamProto),
-        );
-        if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-        initialRoutes = repriced.routes;
-        initialBound = repriced.bound;
-        initialToolReserve = repriced.toolReserve;
+      if (!guarded.ok) {
+        run.routing.priceOverflowExcluded = guarded.excluded.length;
+        for (const r of guarded.excluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
+        return unserved(run, guarded.error, "pricing");
+      }
+      if (guarded.changed) {
+        run.routing.priceOverflowExcluded = guarded.excluded.length;
+        for (const r of guarded.excluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
+        initialRoutes = guarded.routes;
+        initialBound = guarded.bound;
+        initialToolReserve = guarded.toolReserve;
       }
     }
   } else {

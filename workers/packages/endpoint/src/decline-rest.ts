@@ -107,33 +107,6 @@ export function declineModeOf(stream: boolean | undefined): DeclineMode {
   return stream === false ? "buffered" : "stream";
 }
 
-export function oppositeDeclineMode(mode: DeclineMode): DeclineMode {
-  return mode === "stream" ? "buffered" : "stream";
-}
-
-/**
- * Duration (ms) of the backoff applied when a mode is at `step` prior to escalation:
- * step 0 -> 5m (300_000), step 1 -> 15m (900_000), step >= 2 -> 60m (3_600_000).
- */
-export function declineBackoffMs(step: number): number {
-  const index = Math.max(0, Math.min(Math.trunc(step), DECLINE_REST_BACKOFF_MS.length - 1));
-  return DECLINE_REST_BACKOFF_MS[index]!;
-}
-
-/** Next `backoffStep` recorded after applying `declineBackoffMs(step)`, capped at `DECLINE_REST_BACKOFF_MS.length` (3). */
-export function nextDeclineBackoffStep(step: number): number {
-  return Math.min(Math.max(0, Math.trunc(step)) + 1, DECLINE_REST_BACKOFF_MS.length);
-}
-
-/**
- * Probe id for a per-mode decline-rest probe:
- * - `stream`: `<version>.d<n>` (preserves existing stream probe id format)
- * - `buffered`: `<version>.db<n>`
- */
-export function makeDeclineProbeId(version: number, nextProbe: number, mode: DeclineMode): string {
-  return mode === "buffered" ? `${version}.db${nextProbe}` : `${version}.d${nextProbe}`;
-}
-
 /** Extracts the decline-rest mode encoded in a decline-rest probe id, or null for circuit-breaker probes/trials. */
 export function parseDeclineProbeMode(probeId: string): DeclineMode | null {
   if (/^\d+\.db\d+$/.test(probeId)) return "buffered";
@@ -206,12 +179,7 @@ export interface DeclineRestHealth {
   readonly buffered: DeclineSlotHealth;
 }
 
-/** Builds a compact per-mode decline-rest health summary: always idle under universal exemption. */
-export function declineSlotHealthOf(_slot: DeclineSlotDurable | undefined): DeclineSlotHealth {
-  return { untilMs: null, step: 0, streak: 0 };
-}
-
-/** Builds route-level decline-rest health for `RootHealth` and `ops/route-health` (universally exempt). */
+/** Builds route-level decline-rest health for `RootHealth` (universally exempt). */
 export function declineRestHealthOf(_slots: DeclineSlotsDurable): DeclineRestHealth {
   return {
     exempt: true,

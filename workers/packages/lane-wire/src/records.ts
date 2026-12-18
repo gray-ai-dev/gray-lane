@@ -1,3 +1,4 @@
+import { TRANSLATED_DROPPED_MAX } from "@gray/attest";
 import { ttftMsHolds } from "@gray/perf-metrics";
 import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import {
@@ -721,16 +722,21 @@ export function laneIndexMessageOf(dto: LaneIndexMessageDto): RequestIndexMessag
 // The wide event.
 // ---------------------------------------------------------------------------------------------
 
-type EventKind = "string" | "int" | "bool" | "skipped" | "candidates" | "forbidden" | "schema";
+type EventKind = "string" | "int" | "bool" | "string_list" | "skipped" | "candidates" | "forbidden" | "schema";
 
 interface EventColumn {
   readonly key: string;
   readonly kind: EventKind;
   readonly required?: boolean;
   readonly values?: readonly string[];
-  /** A string column's fixed form: the TEE sends only identifiers, counts and booleans. */
+  /** A string or string-list element's fixed form: the TEE sends only identifiers, counts and booleans. */
   readonly pattern?: RegExp;
+  /** Maximum number of items allowed in a list column. */
+  readonly maxItems?: number;
 }
+
+/** Dropped client field names (`routing_translation_dropped`): lower-case identifiers, matching `@gray/attest`'s vocabulary. */
+const DROPPED_FIELD_NAME = /^[a-z][a-z0-9_]{0,63}$/;
 
 /**
  * `routing_policy` as the contract writes it (docs/utility-routing.md "Evidence"; sinks.ts `routingPolicyText`,
@@ -828,6 +834,8 @@ const EVENT_COLUMNS: readonly EventColumn[] = [
   { key: "trust_outcome", kind: "forbidden" },
   { key: "routing_translation", kind: "bool" },
   { key: "routing_upstream_protocol", kind: "string" },
+  { key: "routing_native_routes", kind: "int" },
+  { key: "routing_translation_dropped", kind: "string_list", pattern: DROPPED_FIELD_NAME, maxItems: TRANSLATED_DROPPED_MAX },
   // The routing evidence (r17, docs/utility-routing.md "Evidence"): the policy text (identifiers and counts), the routes
   // entering the constraints, and the session's key, provider and hit; no content.
   { key: "routing_policy", kind: "string", pattern: ROUTING_POLICY },
@@ -873,6 +881,11 @@ function eventColumnSchema(column: EventColumn): z.ZodType {
     case "bool":
       base = z.boolean();
       break;
+    case "string_list": {
+      const item = column.pattern !== undefined ? z.string().max(8192).regex(column.pattern) : z.string().max(8192);
+      base = z.array(item).max(column.maxItems ?? 64);
+      break;
+    }
     case "skipped":
       base = z.array(skippedSchema).max(256);
       break;
@@ -909,6 +922,7 @@ export function laneEventDtoOf(event: Readonly<Record<string, unknown>>): LaneEv
     const value = event[column.key];
     if (value === undefined || value === null) continue;
     if (column.kind === "int") out[column.key] = asBigint(value as number, column.key);
+    else if (column.kind === "string_list") out[column.key] = [...(value as readonly string[])];
     else if (column.kind === "candidates") {
       out[column.key] = (value as readonly Record<string, unknown>[]).map((candidate) => {
         const copy: Record<string, unknown> = { ...candidate };
@@ -927,6 +941,7 @@ export function laneEventOf(dto: LaneEventDto): Record<string, unknown> {
     if (value === undefined || value === null) continue;
     const kind = EVENT_KIND.get(key);
     if (kind === "int") out[key] = asNumber(value as bigint, key);
+    else if (kind === "string_list") out[key] = [...(value as readonly string[])];
     else if (kind === "candidates") {
       out[key] = (value as readonly Record<string, unknown>[]).map((candidate) => {
         const copy: Record<string, unknown> = { ...candidate };

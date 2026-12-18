@@ -16,12 +16,8 @@ export {
   PACING_SATURATION_BUCKETS,
   PACING_SATURATION_MIN_SAMPLES,
   PACING_SATURATION_MIN_SPAN_MS,
-  declineBackoffMs,
   declineModeOf,
   declineRestUntilFor,
-  makeDeclineProbeId,
-  nextDeclineBackoffStep,
-  oppositeDeclineMode,
   parseDeclineProbeMode,
   type DeclineAsymmetricAlert,
   type DeclineMode,
@@ -858,11 +854,6 @@ export interface ConfigureInput {
    * version it has seen. Absent: a publisher of an earlier release; the root keeps what it has (the code's defaults).
    */
   readonly recordParams?: RecordParams;
-  /**
-   * Deprecated rolling-deploy compatibility field: `relay_declined` is now universally exempt from decline-rest
-   * on all routes, so roots accept and ignore this field from older publishers.
-   */
-  readonly declineRestExempt?: boolean;
   /** Requested model identifier served by this capacity key (opaque slug for saturation telemetry). */
   readonly model?: string;
   /** Configured provider RPM/TPM limits for this route's offer, if any. */

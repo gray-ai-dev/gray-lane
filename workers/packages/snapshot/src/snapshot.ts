@@ -261,8 +261,6 @@ export interface SnapshotCapacity {
    * endpoint root holds that began no later. Absent in a snapshot older than the field: none known.
    */
   readonly restChecks?: RouteRestChecks;
-  /** Deprecated rolling-deploy compatibility field; no longer emitted under universal `relay_declined` exemption. */
-  readonly declineRestExempt?: true;
   /** Provider offer RPM/TPM limits for saturation monitoring; omitted when neither RPM nor TPM is configured. */
   readonly limits?: CapacityQuotaLimits;
 }

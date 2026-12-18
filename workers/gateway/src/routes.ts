@@ -9,6 +9,7 @@ import {
   type RequestedPricingFeatures,
   type ServiceTierName,
   hasMediaInput,
+  isGeneration,
   reasoningRequested,
   structured,
 } from "@gray/protocol";
@@ -49,7 +50,7 @@ import { rankKeyLeases, type Ordered, type ProbeLeases } from "./plan-order.ts";
 import { routingMaxPriceExcludedError, type PreferenceSource } from "./preference.ts";
 import { RankingBase } from "./ranking-base.ts";
 import { REST_EGRESS_REGION } from "@gray/endpoint";
-import { chatFor, type GatewaySnapshot, type RouteRecord, routeServes } from "./snapshot.ts";
+import { chatFor, type GatewaySnapshot, namesOnly, type RouteRecord, routeServes } from "./snapshot.ts";
 
 /**
  * Which routes may serve a request, at what price, and in what order (the server's route filter,
@@ -147,10 +148,123 @@ export const PRICE_OVERFLOW_SKIP = "price_overflow";
 const PRICE_OVERFLOW_GUIDANCE =
   'Higher-priced backup routes (> 1.5x cheapest) were held back by the default price guard. Retry shortly, enable "High-availability overflow" on your API key, or pass `"price_overflow": "allow"` in your routing settings.';
 
+const PROTOCOL_API_PATH: Partial<Record<Protocol, string>> = {
+  anthropic_messages: "/v1/messages",
+  open_ai_responses: "/v1/responses",
+  open_ai_chat: "/v1/chat/completions",
+  gemini: "/v1beta/models",
+};
+
+const PROTOCOL_API_ORDER: readonly Protocol[] = ["anthropic_messages", "open_ai_responses", "open_ai_chat", "gemini"];
+
+/**
+ * Eligible public routes of `request.model` (including confidential `lane_relay` routes and transiently unavailable
+ * routes) that can serve this caller and satisfy the request's proven capabilities, tier, client policy, trust filter,
+ * preference filters, and region. Text-generation requests anchor across all text-generation protocols; non-generation
+ * requests (embeddings, images, audio, video) anchor on `request.protocol` alone.
+ *
+ * Used as the price-floor anchor pool for the 1.5x default failover price guard (OD-270 / 2026-12-18) on both
+ * native and cross-protocol translation paths so neither skipping `lane_relay` during translation nor holding a
+ * sole expensive route on another protocol can silently escalate callers into > 1.5x routes.
+ */
+export function modelPriceFloorAnchors(
+  snapshot: GatewaySnapshot,
+  request: CanonicalRequest,
+  nowMs: number,
+  mediaUnknown: boolean,
+  admit: {
+    readonly tier: (route: RouteRecord) => boolean;
+    readonly client: (route: RouteRecord) => boolean;
+    readonly trusted: (route: RouteRecord) => boolean;
+    readonly preference: (route: RouteRecord) => boolean;
+    readonly region: (route: RouteRecord) => boolean;
+    readonly chatCap: (route: RouteRecord) => boolean;
+  },
+): RouteRecord[] {
+  const generation = isGeneration(request.protocol);
+  return snapshot.routes.filter(
+    (r) =>
+      r.reservedFor === undefined &&
+      !namesOnly(r) &&
+      routeServes(r.expiresAt, nowMs) &&
+      !releaseOutdated(r, nowMs) &&
+      r.modelCheckHeld !== true &&
+      r.model === request.model &&
+      (generation ? isGeneration(r.protocol) : r.protocol === request.protocol) &&
+      capable(r, request, mediaUnknown) &&
+      admit.tier(r) &&
+      admit.client(r) &&
+      admit.trusted(r) &&
+      admit.preference(r) &&
+      admit.region(r) &&
+      admit.chatCap(r),
+  );
+}
+
+/**
+ * When every route on `clientProtocol` was held back by `filterByPriceOverflow`, returns the public API paths of
+ * other protocols that currently have live, reachable supply within the price guard (`<= multiple` of the cheapest
+ * anchor of the same price meter), or `[]` when an anchor on `clientProtocol` itself sits within the price guard
+ * (temporarily down/resting) or no cross-protocol anchor within the price guard is currently live.
+ */
+export function cheaperLiveApisForPriceOverflow(
+  excluded: readonly Route[],
+  anchors: readonly Route[],
+  clientProtocol: Protocol,
+  workload: Workload,
+  isLive: (route: RouteRecord) => boolean,
+  multiple = DEFAULT_PRICE_OVERFLOW_MULTIPLE,
+): readonly string[] {
+  const excludedMinByMeter = new Map<PriceMeter, number>();
+  for (const r of excluded) {
+    const rp = routePrice(r.rate);
+    const cost = workloadCost(rp, workload);
+    if (!Number.isFinite(cost) || cost <= 0) continue;
+    const prev = excludedMinByMeter.get(rp.meter);
+    if (prev === undefined || cost < prev) excludedMinByMeter.set(rp.meter, cost);
+  }
+  if (excludedMinByMeter.size === 0) return [];
+  const minByMeter = new Map<PriceMeter, number>();
+  for (const anchor of anchors) {
+    const rp = routePrice(anchor.rate);
+    if (!excludedMinByMeter.has(rp.meter)) continue;
+    const cost = workloadCost(rp, workload);
+    if (!Number.isFinite(cost) || cost <= 0) continue;
+    const prev = minByMeter.get(rp.meter);
+    if (prev === undefined || cost < prev) minByMeter.set(rp.meter, cost);
+  }
+  const floorCapByMeter = new Map<PriceMeter, number>();
+  for (const [meter, minCost] of minByMeter) {
+    const excludedMin = excludedMinByMeter.get(meter)!;
+    const cap = minCost * multiple * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK);
+    if (excludedMin > cap) floorCapByMeter.set(meter, cap);
+  }
+  if (floorCapByMeter.size === 0) return [];
+  const cheaperOtherProtocols = new Set<Protocol>();
+  for (const anchor of anchors) {
+    const rp = routePrice(anchor.rate);
+    const cap = floorCapByMeter.get(rp.meter);
+    if (cap === undefined) continue;
+    const cost = workloadCost(rp, workload);
+    if (!Number.isFinite(cost) || cost <= 0 || cost > cap) continue;
+    if (anchor.record.protocol === clientProtocol) return [];
+    if (isLive(anchor.record)) cheaperOtherProtocols.add(anchor.record.protocol);
+  }
+  const paths: string[] = [];
+  for (const proto of PROTOCOL_API_ORDER) {
+    if (cheaperOtherProtocols.has(proto)) {
+      const path = PROTOCOL_API_PATH[proto];
+      if (path !== undefined) paths.push(path);
+    }
+  }
+  return paths;
+}
+
 /**
  * Keeps only routes whose workload cost is at most `multiple` times the cheapest strictly positive route in `anchorRoutes`
- * of the same price meter (`tokens` or `units`). `anchorRoutes` includes live routes plus transiently unavailable eligible
- * routes so an outage on the sole low-price provider cannot silently escalate traffic into a higher-priced backup.
+ * of the same price meter (`tokens` or `units`). `anchorRoutes` includes live routes plus transiently unavailable and
+ * cross-protocol eligible public routes so neither an outage on the sole low-price provider nor a protocol/translation
+ * split can silently escalate traffic into a higher-priced route.
  */
 export function filterByPriceOverflow<T extends { readonly rate: CustomerRate }>(
   routes: readonly T[],
@@ -189,8 +303,22 @@ export function filterByPriceOverflow<T extends { readonly rate: CustomerRate }>
   return { kept, excluded };
 }
 
+function formatOrList(items: readonly string[]): string {
+  if (items.length <= 2) return items.join(" or ");
+  return `${items.slice(0, -1).join(", ")}, or ${items.at(-1)}`;
+}
+
 /** Retryable 503 returned when every live route exceeds the default 1.5x cheapest-route price guard. */
-export function priceOverflowUnavailableError(): ApiError {
+export function priceOverflowUnavailableError(cheaperLiveApis: readonly string[] = []): ApiError {
+  if (cheaperLiveApis.length > 0) {
+    const apis = formatOrList(cheaperLiveApis);
+    return new ApiError(503, "provider_at_capacity")
+      .withRetryAfter(5n)
+      .withMessage(
+        `Lower-priced providers for this model serve on ${apis}. Higher-priced routes on this endpoint (> 1.5x cheapest) were held back by the default price guard. Switch to ${apis}, enable "High-availability overflow" on your API key, or pass \`"price_overflow": "allow"\` in your routing settings.`,
+      )
+      .withHelp("keys");
+  }
   return new ApiError(503, "provider_at_capacity")
     .withRetryAfter(5n)
     .withMessage(`Low-price providers for this model are temporarily unavailable. ${PRICE_OVERFLOW_GUIDANCE}`)
