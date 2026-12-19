@@ -3,7 +3,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { partitionAcceptedClients } from "@gray/client-apps";
 import type { Protocol } from "@gray/protocol";
 import { parsePlain, utf8Length } from "@gray/json";
-import { DEFAULT_ROUTING_POLICY, referencePricesOf, routingPolicyOfText, type ReferencePrice, type ReferencePriceValues, type RoutingPolicy } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, officialReferencePricesOf, referencePricesOf, routingPolicyOfText, type OfficialReferencePrice, type OfficialReferencePriceValues, type ReferencePrice, type ReferencePriceValues, type RoutingPolicy } from "@gray/routing";
 // The subpath, not the package: the gateway bundles this package, and @gray/control's other modules bring zod.
 import { binds, kept, recordFromRow, type CodingAgentRecord, type CodingAgentRow, type OpencodeThinking } from "@gray/control/coding-agent";
 import { streamsMedia } from "@gray/control";
@@ -511,6 +511,12 @@ export interface SnapshotRouting {
    * is absent. Conditional catalog prices are not read.
    */
   readonly referencePrices: readonly ReferencePrice[];
+  /**
+   * Each routed model's strictly first-party official API price, micro-USD per million tokens without the platform fee,
+   * by model in byte order (OD-270 Option C): audited Tier 0 policy override (`source: "override"`), else first-party
+   * catalog entry (`openrouter_1p_top` or `openrouter_1p_endpoint`); NEVER market `pricing_raw`. Omitted when empty.
+   */
+  readonly officialPrices?: readonly OfficialReferencePrice[];
 }
 
 /** A published snapshot: the content, its version and when the rebuild that first produced it ran. */
@@ -854,6 +860,12 @@ export interface ModelReference {
    */
   readonly prices?: (model: string) => ReferencePriceValues | null;
   /**
+   * Strictly first-party official API price (`official_pricing` + `official_pricing_source` + `official_pricing_as_of`),
+   * micro-USD per million tokens without Gray's platform fee, null for none (NEVER market `pricing_raw`).
+   * Absent: no catalog official prices (only audited Tier 0 overrides may populate `SnapshotRouting.officialPrices`).
+   */
+  readonly officialPrices?: (model: string) => OfficialReferencePriceValues | null;
+  /**
    * The capability words (`capabilityWords`) the catalog states of a model by its Gray id, null when it does not list
    * it: a relay stack's routes serve these (`laneRouteCapabilities`). Absent: none stated of any model.
    */
@@ -875,6 +887,18 @@ export interface RoutingPolicyRow {
   readonly document: string;
   /** Milliseconds: the policy's version. */
   readonly updated_at: number;
+  /** Operator identity (`routing_policy.updated_by`), when loaded by the snapshot reader. */
+  readonly updated_by?: string;
+  /**
+   * True only when `routing_policy` matches a completed `credit_operator_actions` audit row (`who`, `when`, `value`,
+   * `reason`). Tier 0 `reference_prices` overrides overlay `SnapshotRouting.officialPrices` only when true.
+   */
+  readonly audited?: boolean;
+  /**
+   * Per-model verified check/set timestamp (Unix ms) derived from each override's own `credit_operator_actions` row.
+   * Unrelated policy republishes preserve an unchanged override's original timestamp instead of bumping to `updated_at`.
+   */
+  readonly overrideAsOfMs?: Readonly<Record<string, number>>;
 }
 
 /**
@@ -884,11 +908,26 @@ export interface RoutingPolicyRow {
  * read takes no override; it travels as stored, and the gateways and the roots run the defaults at the row's version
  * (`routingPolicyOfSnapshot`; the gateways say `routing_policy_invalid`).
  */
-export function snapshotRouting(row: RoutingPolicyRow | null, models: Iterable<string>, prices: ((model: string) => ReferencePriceValues | null) | undefined): SnapshotRouting {
+export function snapshotRouting(
+  row: RoutingPolicyRow | null,
+  models: Iterable<string>,
+  prices: ((model: string) => ReferencePriceValues | null) | undefined,
+  officialPrices?: ((model: string) => OfficialReferencePriceValues | null) | undefined,
+): SnapshotRouting {
   const version = row?.updated_at ?? 0;
   const document = row?.document ?? null;
   const { policy } = routingPolicyOfSnapshot({ version, document, referencePrices: [] });
-  return { version, document, referencePrices: referencePricesOf(policy, models, prices ?? (() => null)) };
+  const uniqueModels = [...new Set(models)];
+  const official = officialReferencePricesOf(policy, uniqueModels, officialPrices ?? (() => null), {
+    audited: row?.audited === true,
+    ...(row?.overrideAsOfMs === undefined ? {} : { asOfMsByModel: row.overrideAsOfMs }),
+  });
+  return {
+    version,
+    document,
+    referencePrices: referencePricesOf(policy, uniqueModels, prices ?? (() => null)),
+    ...(official.length === 0 ? {} : { officialPrices: official }),
+  };
 }
 
 /**
@@ -2128,8 +2167,8 @@ export async function buildSnapshot(
     reader.routingPolicy === undefined ? Promise.resolve(undefined) : reader.routingPolicy(),
     reader.privatePools === undefined ? Promise.resolve(undefined) : reader.privatePools(nowMs),
   ]);
-  // The routing policy as stored, and each routed model's reference price (live lane routes' models among them).
-  const routing = rawRoutingPolicy === undefined ? undefined : snapshotRouting(rawRoutingPolicy, liveRoutes.map((r) => r.mapping.requested_model), reference?.prices);
+  // The routing policy as stored, and each routed model's reference and first-party official prices (live lane routes' models among them).
+  const routing = rawRoutingPolicy === undefined ? undefined : snapshotRouting(rawRoutingPolicy, liveRoutes.map((r) => r.mapping.requested_model), reference?.prices, reference?.officialPrices);
   let privatePools: PrivatePoolOverlay[] | undefined;
   if (rawPools !== undefined && rawPools.length > 0) {
     const normalized: PrivatePoolOverlay[] = [];

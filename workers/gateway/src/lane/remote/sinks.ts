@@ -97,6 +97,12 @@ const withoutAccountFaults = ({ accountFaults: _accountFaults, ...a }: RouteAtte
 /** A row whose document carries `accountFaults` on any route attempt. */
 const hasAccountFaults = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.accountFaults !== undefined) === true;
 
+/** A route attempt without its closed-list usage note (`usageNote`): what a bridge before it knows. */
+const withoutUsageNote = ({ usageNote: _usageNote, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `usageNote` on any route attempt. */
+const hasUsageNote = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.usageNote !== undefined) === true;
+
 /** A row whose stack trace carries `conn_reused` on an attempt: a bridge before 2026-12-13 refuses it. */
 const hasConnReused = (row: RequestIndexMessage["rows"][number]): boolean =>
   row.stackTrace?.calls.some((c) => c.attempts.some((a) => a.conn_reused !== undefined)) === true;
@@ -137,7 +143,7 @@ function withoutDispatchSkip<R extends object>(routing: R): R {
 }
 
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "account_faults" | "skipped" | "conn_reused" | "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "usage_note" | "account_faults" | "skipped" | "conn_reused" | "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
@@ -162,6 +168,9 @@ type Downgrade = "account_faults" | "skipped" | "conn_reused" | "pool_refusal" |
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(hasUsageNote)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutUsageNote) })), downgrade: "usage_note" };
+  }
   if (message.rows.some(hasAccountFaults)) {
     return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutAccountFaults) })), downgrade: "account_faults" };
   }

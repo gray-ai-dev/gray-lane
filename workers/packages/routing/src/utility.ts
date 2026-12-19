@@ -10,12 +10,24 @@ import type { DecodeTokensPerSecond } from "@gray/perf-metrics/facts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { tauOf } from "./policy.ts";
 import { PRICE_OVERFLOW_BOUNDARY_SLACK } from "./price-band.ts";
+import {
+  CONGESTION_MAX_PENALTY,
+  DECLINE_SPILLOVER_REASON,
+  SOFT_CAPACITY_ZERO_EPSILON,
+  congestionPriceCapFor,
+  congestionSpilloverAllowed,
+  isCongestionModeActive,
+  operatorTrickleFloorBps,
+  withinCongestionPriceCap,
+  type CongestionMode,
+} from "./soft-capacity.ts";
 import { CONSTRAINTS, EXPLORE_MAX_PRICE_MULTIPLE, EXPLORE_MIN_AVAILABILITY, TTFT_PERCENTILES } from "./utility-types.ts";
 import type {
   Constraint,
   EffectiveMetrics,
   MetricSource,
   ReferencePrice,
+  ReferencePriceValues,
   RelaxedFloorRule,
   RoutePrice,
   RoutingParams,
@@ -27,6 +39,7 @@ import type {
   UtilityInput,
   UtilityResult,
   UtilityRoute,
+  UtilitySpilloverEvidence,
   Workload,
 } from "./utility-types.ts";
 
@@ -249,7 +262,7 @@ function tokenCost(input: number, output: number, cacheRead: number | null, work
 }
 
 /** `c_workload` in USD of a token-priced `price` (micro-USD per million tokens) for `workload`; a unit price: the price of one unit. */
-export function workloadCost(price: RoutePrice | ReferencePrice, workload: Workload): number {
+export function workloadCost(price: RoutePrice | ReferencePrice | ReferencePriceValues, workload: Workload): number {
   if (!("meter" in price)) return tokenCost(price.input, price.output, price.cacheRead, workload);
   if (price.meter === "units") return Number(price.unit) / 1e6;
   return tokenCost(Number(price.input), Number(price.output), price.cacheRead === null ? null : Number(price.cacheRead), workload);
@@ -418,6 +431,8 @@ export interface Scored {
   readonly lnU: number;
   /** Its draw factor for its relay's recent pre-dial declines (`UtilityInput.drawFactors`): 1 for none. */
   readonly drawFactor: number;
+  /** Its posterior pre-dial decline rate in `[0, 1]` (`UtilityInput.declineRates`): 0 for none. */
+  readonly declineRate: number;
 }
 
 /** `lnU` with `route`'s active preference weight added: `ln U + ln w`, the score itself for a weight of 1. */
@@ -426,10 +441,28 @@ function preferred(lnU: number, policy: RoutingPolicy, route: UtilityRoute, nowM
   return w === 1 ? lnU : lnU + Math.log(w);
 }
 
-/** A route's draw factor in `input` (`drawFactors`), held to (0, 1]: 1 for none, and for a value that is not one. */
+/**
+ * A route's draw factor in `input` (`drawFactors`), held to (0, 1]: 1 for none, for invalid values, and whenever
+ * congestion-priced utility is active for this draw (`isCongestionModeActive`). Each draw reads exactly one decline
+ * signal: `"off"` (always) and `"redraw_only"` fresh draws (`sessionDeclined !== true`) apply `DeclineMemory`'s
+ * `drawFactors` byte-identically to main, while `"all"` and `"redraw_only"` declined-session redraws use
+ * `SoftCapacity` exclusively across base band, congested band, redraw, and guarded exploration so declines are never
+ * double-counted or discontinuous at `p = 0+`.
+ */
 function drawFactorOf(input: UtilityInput, route: UtilityRoute): number {
+  if (isCongestionModeActive(input.congestionMode ?? "off", input.sessionDeclined === true)) return 1;
   const f = input.drawFactors?.get(route.endpointId);
   return f === undefined || !(f > 0 && f <= 1) ? 1 : f;
+}
+
+/**
+ * A route's posterior decline rate in `input` (`declineRates`), held to `[0, 1]`: exact 0 for none, invalid values,
+ * or values below `SOFT_CAPACITY_ZERO_EPSILON` (`1e-9`) so healed routes cleanly fall through to the base band.
+ */
+function declineRateOf(input: UtilityInput, route: UtilityRoute): number {
+  const p = input.declineRates?.get(route.endpointId);
+  if (p === undefined || !Number.isFinite(p) || p < SOFT_CAPACITY_ZERO_EPSILON) return 0;
+  return p >= 1 ? 1 : p;
 }
 
 /** The candidates in canonical order, each with its effective metrics, what the checks read of it and its score. */
@@ -447,7 +480,13 @@ function score(input: UtilityInput): Scored[] {
     }
     const metrics = metricsOf(route, start, rules, input.feedAvailable);
     const facts: Facts = { metrics, presetBandFloor: input.presetBandFloor ?? null, cost: workloadCost(route.price, params.workload), unit: route.price.meter === "units", reference, contextTokens: input.contextTokens };
-    return { route, facts, lnU: preferred(lnUtility(route.price, metrics, params, input.generative), input.policy, route, input.nowMs), drawFactor: drawFactorOf(input, route) };
+    return {
+      route,
+      facts,
+      lnU: preferred(lnUtility(route.price, metrics, params, input.generative), input.policy, route, input.nowMs),
+      drawFactor: drawFactorOf(input, route),
+      declineRate: declineRateOf(input, route),
+    };
   });
 }
 
@@ -511,8 +550,8 @@ export function meterGroups(alive: readonly number[], scored: readonly Scored[])
 
 /**
  * One meter group's band (docs "Draw and order" 1 and 2): its best score, the routes within Δ of it (W) with their draw
- * weights (each its score's weight times its draw factor, `Scored.drawFactor`), and the routes outside, both in
- * canonical order.
+ * weights (each its score's weight times its draw factor, `Scored.drawFactor`, or congestion-priced weights when
+ * congestion mode is active), and the routes outside, both in canonical order.
  */
 export interface Band {
   readonly lnMax: number;
@@ -521,6 +560,33 @@ export interface Band {
   readonly outside: readonly number[];
   /** Each operator with routes in W: its highest weight there and how many of its routes are there. */
   readonly operators: ReadonlyMap<string, readonly [max: number, routes: number]>;
+  /** Indices admitted from outside `W_base` via congestion spillover (canonical order); absent when none. */
+  readonly spillover?: readonly number[];
+  /** Cheapest `c_workload` (USD) in `W_base` anchoring the spillover cap; present iff `spillover` is. */
+  readonly spilloverAnchorCost?: number;
+}
+
+/** Explicit congestion inputs passed from `UtilityInput` into `band()`. */
+export interface BandCongestionOptions {
+  readonly mode: CongestionMode;
+  readonly sessionDeclined: boolean;
+  readonly feedAvailable: boolean;
+}
+
+/** Builds `BandCongestionOptions` from `UtilityInput`, or `undefined` when congestion mode is inactive. */
+export function bandCongestionOf(input: Pick<UtilityInput, "congestionMode" | "sessionDeclined" | "feedAvailable">): BandCongestionOptions | undefined {
+  const mode: CongestionMode = input.congestionMode ?? "off";
+  const sessionDeclined = input.sessionDeclined === true;
+  if (!isCongestionModeActive(mode, sessionDeclined)) return undefined;
+  return { mode, sessionDeclined, feedAvailable: input.feedAvailable };
+}
+
+/**
+ * The most an outside-`W_base` route may cost to enter the congestion spillover pool against a base-window anchor
+ * costing `anchorCost` (USD, customer workload cost): `max(anchorCost, COST_FLOOR_USD) * CONGESTION_MAX_PRICE_MULTIPLE * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK)`.
+ */
+export function congestionPriceCap(anchorCost: number): number {
+  return congestionPriceCapFor(anchorCost, COST_FLOOR_USD, PRICE_OVERFLOW_BOUNDARY_SLACK);
 }
 
 /** The weights of W summed in canonical order, as its first draw sums them. */
@@ -536,7 +602,7 @@ export function weightBelow(below: number, tau: number): number {
 }
 
 /** The band of `group` (indices into `scored`, in canonical order). */
-export function band(group: readonly number[], scored: readonly Scored[], policy: RoutingPolicy): Band {
+export function band(group: readonly number[], scored: readonly Scored[], policy: RoutingPolicy, congestion?: BandCongestionOptions): Band {
   let lnMax = -Infinity;
   for (const i of group) lnMax = Math.max(lnMax, scored[i]!.lnU);
   const boundary = lnMax - policy.delta;
@@ -548,6 +614,13 @@ export function band(group: readonly number[], scored: readonly Scored[], policy
     } else {
       outside.push(i);
     }
+  }
+
+  // Congestion-priced utility (soft-capacity.ts): only activates when explicitly enabled and at least one route in the
+  // group has `declineRate > 0`. Healthy traffic (`p_decline = 0` for all routes) and mode `"off"` fall straight through
+  // to the unchanged base path below, preserving bit-for-bit identity with main.
+  if (congestion !== undefined && inside.length > 0 && group.some((i) => scored[i]!.declineRate > 0)) {
+    return congestedBand(group, inside, lnMax, scored, policy, congestion);
   }
 
   // One share per operator: the highest weight of its routes in W, split between them.
@@ -568,6 +641,177 @@ export function band(group: readonly number[], scored: readonly Scored[], policy
 }
 
 /**
+ * Congestion-priced band for `group`: applies `-CONGESTION_MAX_PENALTY * p_decline` to each eligible route's `lnU`
+ * before windowing, enforces the 1.25x spillover price cap and `EXPLORE_MIN_AVAILABILITY` floor for outside-`W_base`
+ * routes, preserves Sybil 1-share-per-operator weighting, and reserves a per-operator water-filling trickle floor
+ * (`operatorTrickleFloor`) for every operator in `W_base` so no base route ever starves.
+ */
+function congestedBand(
+  group: readonly number[],
+  baseInside: readonly number[],
+  lnMaxBase: number,
+  scored: readonly Scored[],
+  policy: RoutingPolicy,
+  congestion: BandCongestionOptions,
+): Band {
+  const baseSet = new Set(baseInside);
+  let baseAnchorCost = Infinity;
+  for (const i of baseInside) {
+    const c = scored[i]!.facts.cost;
+    if (Number.isFinite(c) && c < baseAnchorCost) baseAnchorCost = c;
+  }
+  if (!Number.isFinite(baseAnchorCost)) baseAnchorCost = 0;
+
+  // Only routes in W_base or passing the spillover price and availability guards may enter W_eff or set lnMaxEff.
+  // Admission's 1.5x price-overflow filter (`applyPriceOverflowGuard`) and preference `max_price` / `only` / `order`
+  // filters run before `rankByUtility` (and `max_price_multiple` runs in `prepare()` before `band()`).
+  const eligibleForEff: number[] = [];
+  for (const i of group) {
+    if (baseSet.has(i)) {
+      eligibleForEff.push(i);
+      continue;
+    }
+    const s = scored[i]!;
+    const allowed = congestionSpilloverAllowed({
+      mode: congestion.mode,
+      sessionDeclined: congestion.sessionDeclined,
+      inBaseWindow: false,
+      withinCongestionPriceCap: withinCongestionPriceCap(s.facts.cost, baseAnchorCost, COST_FLOOR_USD, PRICE_OVERFLOW_BOUNDARY_SLACK),
+      meetsAvailabilityFloor: !congestion.feedAvailable || s.facts.metrics.availability >= EXPLORE_MIN_AVAILABILITY,
+    });
+    if (allowed) eligibleForEff.push(i);
+  }
+
+  const lnEff = new Map<number, number>();
+  let lnMaxEff = -Infinity;
+  for (const i of eligibleForEff) {
+    const s = scored[i]!;
+    const eff = s.declineRate === 0 ? s.lnU : s.lnU - CONGESTION_MAX_PENALTY * s.declineRate;
+    lnEff.set(i, eff);
+    if (eff > lnMaxEff) lnMaxEff = eff;
+  }
+  const effBoundary = lnMaxEff - policy.delta;
+
+  const activeSet = new Set<number>();
+  const spillover: number[] = [];
+  for (const i of eligibleForEff) {
+    if (lnEff.get(i)! >= effBoundary) {
+      activeSet.add(i);
+      if (!baseSet.has(i)) spillover.push(i);
+    }
+  }
+
+  // Keep W_base routes in the draw pool (preserving canonical order) so a penalized base route always keeps trickle
+  // traffic to detect recovery and never shifts into `outside` for guarded exploration.
+  const finalInside: number[] = [];
+  const finalOutside: number[] = [];
+  for (const i of group) {
+    if (baseSet.has(i) || activeSet.has(i)) finalInside.push(i);
+    else finalOutside.push(i);
+  }
+
+  const tau = tauOf(policy);
+  const baseRawByOp = new Map<string, number>();
+  for (const i of baseInside) {
+    const op = scored[i]!.route.operator;
+    const w = weightBelow(scored[i]!.lnU - lnMaxBase, tau);
+    if (w > (baseRawByOp.get(op) ?? 0)) baseRawByOp.set(op, w);
+  }
+  let baseRawTotal = 0;
+  for (const w of baseRawByOp.values()) baseRawTotal += w;
+
+  // One share per operator: highest effective weight among the operator's active routes in the draw pool.
+  const rawByOp = new Map<string, number>();
+  const routesByOp = new Map<string, number>();
+  for (const i of finalInside) {
+    const op = scored[i]!.route.operator;
+    routesByOp.set(op, (routesByOp.get(op) ?? 0) + 1);
+    const prev = rawByOp.get(op) ?? 0;
+    if (activeSet.has(i)) {
+      const w = weightBelow(lnEff.get(i)! - lnMaxEff, tau);
+      if (w > prev) rawByOp.set(op, w);
+    } else if (!rawByOp.has(op)) {
+      rawByOp.set(op, 0);
+    }
+  }
+
+  // Cap each base operator's trickle floor by its healthy share `baseShare(op)` so a route near the
+  // bottom of a large base window never jumps upward when declines begin (monotone everywhere).
+  // Uses `operatorTrickleFloorBps(n) / 10_000` directly so runtime matches the proved Lean integer function.
+  const maxFloor = operatorTrickleFloorBps(baseRawByOp.size) / 10_000;
+  const floorByOp = new Map<string, number>();
+  for (const [op, baseW] of baseRawByOp) {
+    const baseShare = baseRawTotal > 0 ? baseW / baseRawTotal : 0;
+    floorByOp.set(op, Math.min(maxFloor, baseShare));
+  }
+
+  let rawTotal = 0;
+  for (const w of rawByOp.values()) rawTotal += w;
+
+  let needsFloor = false;
+  if (maxFloor > 0 && rawTotal > 0) {
+    for (const [op, opFloor] of floorByOp) {
+      if ((rawByOp.get(op) ?? 0) / rawTotal < opFloor) {
+        needsFloor = true;
+        break;
+      }
+    }
+  }
+
+  let opWeights: Map<string, number>;
+  if (!needsFloor) {
+    opWeights = rawByOp;
+  } else {
+    // Water-filling simplex projection: lift any base operator whose raw share falls below `floorByOp`
+    // to its floor, and scale remaining unclamped operators proportionally across `1 - sum(clamped floors)`.
+    // Strictly monotone in `declineRate`, feasible (`sum floorByOp <= 0.5`), and preserves 1-share/operator.
+    const clamped = new Set<string>();
+    for (;;) {
+      let clampedProb = 0;
+      for (const op of clamped) clampedProb += floorByOp.get(op) ?? 0;
+      const remProb = 1 - clampedProb;
+      let remWeight = 0;
+      for (const [op, w] of rawByOp) {
+        if (!clamped.has(op)) remWeight += w;
+      }
+      let added = false;
+      for (const [op, opFloor] of floorByOp) {
+        if (clamped.has(op)) continue;
+        const share = remWeight > 0 ? (remProb * (rawByOp.get(op) ?? 0)) / remWeight : 0;
+        if (share < opFloor) {
+          clamped.add(op);
+          added = true;
+        }
+      }
+      if (!added) {
+        opWeights = new Map<string, number>();
+        for (const [op, w] of rawByOp) {
+          opWeights.set(op, clamped.has(op) ? (floorByOp.get(op) ?? 0) : (remProb * w) / remWeight);
+        }
+        break;
+      }
+    }
+  }
+
+  const operators = new Map<string, readonly [max: number, routes: number]>();
+  for (const [op, routes] of routesByOp) {
+    operators.set(op, [opWeights.get(op) ?? 0, routes]);
+  }
+  const window = finalInside.map((i) => {
+    const [opWeight, routes] = operators.get(scored[i]!.route.operator)!;
+    return [i, opWeight / routes] as const;
+  });
+
+  return {
+    lnMax: lnMaxBase,
+    window,
+    outside: finalOutside,
+    operators,
+    ...(spillover.length === 0 ? {} : { spillover, spilloverAnchorCost: baseAnchorCost }),
+  };
+}
+
+/**
  * The unselected share's chance of moving a route from outside W to the head (docs "Draw and order" 5): the policy's
  * share while it is above 0, for a request without a session hit, with `outside` routes outside W; else 0.
  */
@@ -585,6 +829,7 @@ interface Evidence {
   priceMultiple: number | null;
   unselected: boolean;
   explore?: UtilityExploreEvidence;
+  spillover?: UtilitySpilloverEvidence;
   routes: { key: string; lnU: number; cWorkload: number; metrics: EffectiveMetrics; inWindow: boolean; excludedBy: Constraint | null }[];
 }
 
@@ -626,6 +871,8 @@ interface GroupOrder {
   readonly unselected: boolean;
   /** When `unselected`: the in-window pick the draw had put first, and the price cap exploration applied against it. */
   readonly explore: UtilityExploreEvidence | null;
+  /** When congestion spillover admitted outside-`W_base` routes: explicit spillover attribution. */
+  readonly spillover: UtilitySpilloverEvidence | null;
 }
 
 /**
@@ -674,7 +921,7 @@ export function exploreCandidates(
 
 /** One meter group's order (its routes in canonical order): W drawn by weight, the routes outside by score, then guarded exploration. */
 function orderGroup(group: readonly number[], scored: readonly Scored[], input: UtilityInput, routes: Evidence["routes"]): GroupOrder {
-  const groupBand = band(group, scored, input.policy);
+  const groupBand = band(group, scored, input.policy, bandCongestionOf(input));
   for (const [i] of groupBand.window) routes[i]!.inWindow = true;
   const order = draw(groupBand.window, input.seed);
 
@@ -707,7 +954,17 @@ function orderGroup(group: readonly number[], scored: readonly Scored[], input: 
       explore = { pickKey: anchor.route.key, pickCost: anchor.facts.cost, cap: explorePriceCap(anchor.facts.cost) };
     }
   }
-  return { order, window: groupBand.window.length, lnMax: groupBand.lnMax, unselected, explore };
+  const spillover: UtilitySpilloverEvidence | null =
+    groupBand.spillover === undefined || groupBand.spillover.length === 0
+      ? null
+      : {
+          reason: DECLINE_SPILLOVER_REASON,
+          keys: groupBand.spillover.map((i) => scored[i]!.route.key),
+          head: !unselected && order.length > 0 && groupBand.spillover.includes(order[0]!),
+          anchorCost: groupBand.spilloverAnchorCost!,
+          cap: congestionPriceCap(groupBand.spilloverAnchorCost!),
+        };
+  return { order, window: groupBand.window.length, lnMax: groupBand.lnMax, unselected, explore, spillover };
 }
 
 /** The request's order, or the constraint that left nothing (docs "Constraints and the price cap", "Draw and order"). */
@@ -826,6 +1083,7 @@ export function rankByUtility(input: UtilityInput): UtilityResult {
       evidence.lnUMax = ranked.lnMax;
       evidence.unselected = ranked.unselected;
       if (ranked.explore !== null) evidence.explore = ranked.explore;
+      if (ranked.spillover !== null) evidence.spillover = ranked.spillover;
     }
     order.push(...ranked.order);
   }

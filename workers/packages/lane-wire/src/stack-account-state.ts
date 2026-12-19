@@ -238,6 +238,15 @@ export interface AccountState {
 
 const WAITING: ReadonlySet<string> = new Set(STACK_WAITING_EXCLUSIONS);
 
+/**
+ * The S46 states in which an account serves no call of a model until something changes that is not the clock: not
+ * served by the VM (an exclusion, an account the VM's latest report does not list, a refused configuration), waiting
+ * for its credential, paused, or held (an enforced hold has no end). Every other state serves, or will by itself:
+ * `at_limit` and `cooling` end at their times, `proxy_failing` and `failing` pass with the failures. An expired
+ * credential alone never withdraws the mapping.
+ */
+export const STACK_UNSERVING_STATES: ReadonlySet<StackAccountState> = new Set<StackAccountState>(["not_served", "waiting_credential", "paused", "held"]);
+
 export const activeCooling = (e: StackReportCooling, nowMs: number): boolean => !e.observed && (e.until_minute_ms === null || e.until_minute_ms > nowMs);
 const byModel = (a: StackReportCooling, b: StackReportCooling): number => ((a.model ?? "") < (b.model ?? "") ? -1 : (a.model ?? "") > (b.model ?? "") ? 1 : 0);
 const sum = (counts: ReadonlyMap<string, number>, classes: Iterable<string>): number => {

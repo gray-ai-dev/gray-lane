@@ -43,6 +43,30 @@ export const STACK_RULE_VENDORS = LANE_STACK_VENDORS;
 
 /** A rule's id (S38): unique among a relay's rules and window rules. */
 export const STACK_RULE_ID_PATTERN = /^[a-z0-9_-]{1,64}$/;
+/**
+ * Fixed OAuth 401 auth state machine rule IDs emitted by egress (`deploy/tee/egress/stack_auth_state.go`):
+ * - `oauth_auth_confirm`: 30 s single-flight probe guard (non-alerting, steers failover, never unserving).
+ * - `oauth_auth_grace`: 120 s refresh grace after a confirmed 401 (non-alerting while refresh runs).
+ * - `oauth_auth_hold`: indefinite hold after confirmed unrecoverable auth loss (alerts once via `account_health`).
+ */
+export const STACK_OAUTH_CONFIRM_RULE_ID = "oauth_auth_confirm";
+export const STACK_OAUTH_GRACE_RULE_ID = "oauth_auth_grace";
+export const STACK_OAUTH_HOLD_RULE_ID = "oauth_auth_hold";
+/** Transient OAuth 401 cooling rules that do not open `account_health` before escalation to `held`. */
+export const STACK_TRANSIENT_AUTH_COOL_RULES = [STACK_OAUTH_CONFIRM_RULE_ID, STACK_OAUTH_GRACE_RULE_ID] as const;
+
+/**
+ * True when every enforced cooling entry matching `reason` is one of egress's transient OAuth 401
+ * confirmation or refresh-grace cools (`oauth_auth_confirm` 30 s, `oauth_auth_grace` 120 s).
+ */
+export function isTransientAuthCooling(
+  reason: string | null | undefined,
+  cooling: readonly { readonly observed?: boolean; readonly kind?: string; readonly class?: string; readonly rule_id?: string }[] | null | undefined,
+): boolean {
+  if (!reason || !cooling || cooling.length === 0) return false;
+  const entries = cooling.filter((c) => !c.observed && c.kind !== "hold" && c.class === reason);
+  return entries.length > 0 && entries.every((c) => c.rule_id !== undefined && (STACK_TRANSIENT_AUTH_COOL_RULES as readonly string[]).includes(c.rule_id));
+}
 /** S38's bounds: at most 32 rules, 4 window rules; 1..8 statuses, 0..16 codes; 5 s to 8 days (sub2api's 429 fallback, its reset sanity bound). */
 export const STACK_RULES_MAX = 32;
 export const STACK_WINDOW_RULES_MAX = 4;

@@ -1636,7 +1636,9 @@ func (o *stackOps) installLoginFamilyLocked(account *opsAccount, family *opsToke
 	if o.srv != nil && o.srv.stack != nil && o.srv.stack.health != nil {
 		o.srv.stack.health.tokenRenewed(account.id)
 	}
-	o.retestLocked(account, family)
+	if !o.retestLocked(account, family) && family.login && o.srv != nil && o.srv.stack != nil && o.srv.stack.health != nil {
+		o.srv.stack.health.authResign(account.id)
+	}
 }
 
 // ------------------------------------------------------------------------------------------- the views

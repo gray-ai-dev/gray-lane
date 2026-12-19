@@ -6,15 +6,16 @@ import { dispatchRoute, type AdmittedRoute } from "../route-admission.ts";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { DECLINE_REST_MAX_BACKOFF_MS } from "@gray/endpoint";
 import { type RetryConfig, clientRetrying, stopOfSkip } from "@gray/errors";
-import { ROUTING_DISPATCH_SHARD_PATTERN } from "@gray/routing";
+import { DECLINE_SPILLOVER_REASON, isCongestionModeActive, ROUTING_DISPATCH_SHARD_PATTERN } from "@gray/routing";
 import { accountBlockIsolate, blockGates } from "../account-blocks.ts";
 import { type StreamTimers, platformTimers } from "../client.ts";
+import { isolateSoftCapacity, resolveCongestionMode } from "../declines.ts";
 import { type BlockGates, type DispatchEnv, type DispatchPlan, Dispatcher, skipLabel } from "../dispatcher.ts";
 import { type ShardChoice, acquirePermit, otherShard, releasePermit, releaseRetry, reserveRetry, settledWithin, shardFor } from "../endpoints.ts";
 import { settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
 import { rankKey, shardRestView } from "../rests.ts";
-import { type Route, afterDeclineAsk, estimateOf, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
+import { type Route, type UtilityAsk, afterDeclineAsk, estimateOf, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
 import { EARLY_PROBE_REASON, earlyProbeRoute } from "./early-probe.ts";
 import { MAX_CANDIDATES } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
@@ -306,10 +307,26 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       const feedAt = rankingFeedAt(run);
       const stream = run.facts.stream === true;
       const asked = run.routing.utilityAsk;
-      const u = asked === null ? null : utilityRoutesOf(o.snapshot, remaining, rankedAt, stream, run.rankRegionOf, feedAt);
+      const congestionMode = resolveCongestionMode(cfg.routingCongestionMode);
+      const rerankSessionDeclined = asked?.sessionDeclined === true || d.tried.declinedAttempts > 0;
+      const rerankCongestionActive = isCongestionModeActive(congestionMode, rerankSessionDeclined);
+      const rerankAsked: UtilityAsk | null =
+        asked === null || !rerankCongestionActive
+          ? asked
+          : {
+              ...asked,
+              drawFactors: undefined,
+              congestionMode,
+              sessionDeclined: rerankSessionDeclined,
+              declineRates: (run.deps.softCapacity ?? isolateSoftCapacity()).declineRates(
+                remaining.map((r) => r.record),
+                rankedAt,
+              ),
+            };
+      const u = rerankAsked === null ? null : utilityRoutesOf(o.snapshot, remaining, rankedAt, stream, run.rankRegionOf, feedAt);
       // After a relay's decline the routes only the preset's floor left out may serve (`DispatchPlan.afterDecline`): that
       // floor relaxes over the routes left when none of them passes it, whether or not admission relaxed it.
-      const ask = asked === null || u === null ? asked : afterDeclineAsk(asked, presetFloor(run), d.tried.declinedAttempts > 0, u, rests, rankedAt);
+      const ask = rerankAsked === null || u === null ? rerankAsked : afterDeclineAsk(rerankAsked, presetFloor(run), d.tried.declinedAttempts > 0, u, rests, rankedAt);
       const ranking = u === null || ask === null ? { ok: true as const, ...(await rankDetailed(o.snapshot, remaining, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt)) } : await rankUtility(o.snapshot, remaining, u, ask, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
       run.routing.ranked = rankedWith(o.snapshot, rankedAt, feedAt);
       // The failover's own estimates of the routes it ranks, none where it read none (r29).
@@ -317,6 +334,12 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       // The formula excluded every route left: nothing more to try, and none of them is a candidate any more, so that no
       // tier ranks them again (review r17-gateway-5 blocker 25; the server's `rerank` alike).
       if (!ranking.ok) return { head: null, leftOut: remaining };
+      if ("utility" in ranking && ranking.utility?.ok === true && ranking.utility.evidence.spillover !== undefined) {
+        const spilloverEndpoints = ranking.utility.evidence.spillover.keys.map(
+          (k) => ranking.routes.routes.find((r) => r.key === k)?.endpointId ?? k,
+        );
+        if (spilloverEndpoints.length > 0) candidateReason(run, spilloverEndpoints, DECLINE_SPILLOVER_REASON);
+      }
       const ranked = [...ranking.ordered];
       const kept = "kept" in ranking ? ranking.kept : remaining;
       const left = new Map(kept.filter((r) => !ranked.includes(r)).map((r) => [r.record.endpointId, r]));
@@ -338,12 +361,12 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         // constraints and price cap at admission; the acquire below still checks the admitted bound.
         const early = earlyProbeRoute({
           declined: d.tried.declinedAttempts > 0,
-          spent: run.admitting.earlyProbeSpent,
+          spent: d.earlyProbeUsed,
           remaining,
           resting: (r) => rests(rankKeyOf(r.record, stream, rankRegion(run, r.record)), rankedAt) !== undefined,
         });
-        if (early !== null) {
-          run.admitting.earlyProbeRoute = early.record.endpointId;
+        if (early !== null && d.armEarlyProbe(early.record.endpointId, false)) {
+          run.admitting.earlyProbeSpent = true;
           // Its cooldown's end (the soonest of the routes the ranking left out): should the probe fail, the request's
           // Retry-After is no later than when the scheduled probe comes (`noRouteRetryAfter`).
           if (ranking.result.cooldownUntilMs !== undefined) run.admitting.recoveryEnds.set(early.record.endpointId, ranking.result.cooldownUntilMs);
@@ -400,12 +423,12 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
             const rests = await shardRestView(run.deps.shardRests, eligible, stream, nowMs, cfg.endpointReportMs, o.snapshot.version, run.rankRegionOf);
             const early = earlyProbeRoute({
               declined: true,
-              spent: run.admitting.earlyProbeSpent,
+              spent: d.earlyProbeUsed,
               remaining: eligible,
               resting: (r) => rests(rankKeyOf(r.record, stream, rankRegion(run, r.record)), nowMs) !== undefined,
             });
-            if (early !== null) {
-              run.admitting.earlyProbeRoute = early.record.endpointId;
+            if (early !== null && d.armEarlyProbe(early.record.endpointId, false)) {
+              run.admitting.earlyProbeSpent = true;
               candidateReason(run, [early.record.endpointId], EARLY_PROBE_REASON);
               d.tried.passed.delete(early.record.endpointId);
               // Drop the tentative pre-early-probe skip; if the early probe is also refused, `leftOut` records it once.
@@ -477,13 +500,9 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
             : cold.elsewhere
               ? { shard: await otherShard(run.deps.endpointCounts, route.record.capacityKey, run.deps.region, cfg.endpointRootLocationHint, requestKey, run.admitting.permitAttempts, cold.shard) }
               : { awaitLease: true as const, shard: cold.shard };
-        // The refit's early probe after a decline (early-probe.ts): its one ask, then spent whatever the root says.
-        const early = run.admitting.earlyProbeRoute === route.record.endpointId;
-        if (early) {
-          run.admitting.earlyProbeRoute = null;
-          run.admitting.earlyProbeSpent = true;
-          earlyAsked = true;
-        }
+        // The refit's early probe after a decline (early-probe.ts): its one ask, owned by `Dispatcher`'s failover machine.
+        const early = d.earlyProbeEndpoint === route.record.endpointId;
+        if (early) earlyAsked = true;
         acquired =
           fromHead !== null
             ? await fromHead
@@ -492,9 +511,8 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
                 ...(cold === null ? {} : (repeatAt ?? { awaitLease: true as const })),
                 ...(early ? { afterDecline: true as const } : {}),
               });
+        if (earlyAsked) d.consumeEarlyProbe(route.record.endpointId, acquired.ok);
       }
-      // The root granted the early probe: should its attempt fail, the request is answered as the declines would be.
-      if (earlyAsked && acquired.ok) run.admitting.earlyProbeTried = route.record.endpointId;
       if (acquired.ok) {
         const estimate = estimateOf(run.routing.estimates, route.record, run.facts.stream === true, run.rankRegionOf);
         return { ok: true, acquired: { route, permit: acquired.permit, group: run.routing.routingGroup, ranked: run.routing.ranked, ...(estimate === undefined ? {} : { estimate }) } };

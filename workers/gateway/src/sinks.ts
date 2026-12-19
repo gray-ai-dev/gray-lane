@@ -31,6 +31,7 @@ import {
   type ServingEntry,
   type StackTrace,
   withDeliveredImages,
+  withUsageNote,
 } from "@gray/request-index";
 import { providerRefOf } from "./content.ts";
 import { FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, MODEL_CHECK, type FreeReason } from "./free-reasons.ts";
@@ -126,7 +127,7 @@ export type HeadReason = (typeof HEAD_REASONS)[number];
  * failover), `recovery_trial` and `recovery_probe_in_flight` (main's ranking.rs), and `early_probe_after_decline` (a relay
  * declined the request and the refit asked this cooling route to take its probe early, inference/early-probe.ts).
  */
-export const CANDIDATE_REASONS_ADDED = ["awaited_recovery_probe", "recovery_trial", "recovery_probe_in_flight", "early_probe_after_decline"] as const;
+export const CANDIDATE_REASONS_ADDED = ["awaited_recovery_probe", "recovery_trial", "recovery_probe_in_flight", "early_probe_after_decline", "decline_spillover"] as const;
 
 /** What one attempt did with tool-call ids (record.rs ToolCallIds, docs/design/tool-call-ids.md). The toolids line fills it. */
 export interface ToolCallIds {
@@ -994,6 +995,8 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       ...(declineStatus === undefined ? {} : { declineStatus }),
       // An account fault, with how many of its route's latest attempts were (@gray/request-index `accountFaultsOf`).
       ...withAccountFaults(a.routeAttemptAccountFaults),
+      // Closed-list usage note (`ATTEMPT_USAGE_NOTES`), e.g. `partial_estimated_input` on early disconnect.
+      ...withUsageNote(a.usageNote),
     });
   }
   const sliced = out.slice(-MAX_ROW_ATTEMPTS);

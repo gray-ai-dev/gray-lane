@@ -23,10 +23,10 @@ import { refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, tierA
 import { listFilter } from "../request-routing.ts";
 import { chatCapFieldMatches, chatCapPresenceOf, incompatibleChatCapField, regionUnavailableError, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
-import { CHAT_CAP_FIELD_MISMATCH, CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, PRICE_OVERFLOW_SKIP, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type Route, type UtilityAsk, capable, constraintsExcludeAll, modelPriceFloorAnchors, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
+import { CHAT_CAP_FIELD_MISMATCH, CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, PRICE_OVERFLOW_SKIP, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type PriceGuardContext, type Route, type UtilityAsk, capable, constraintsExcludeAll, modelPriceFloorAnchors, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
 import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, namesOnly, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryRulesWithout, translationRules } from "../translate.ts";
-import { type AdmissionRun, admit, applyPriceOverflowGuard } from "./admission.ts";
+import { type AdmissionRun, admit, applyPriceOverflowGuard, priceOverflowAllowedContext } from "./admission.ts";
 import { poolRefusedFactsOf, preferenceRefusedFactsOf, rankedParams } from "./ranking.ts";
 import { settleHeld } from "./attempt.ts";
 import { continuationStoreTiming } from "./hold.ts";
@@ -77,6 +77,7 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   run.facts.privatePricingSession = null;
   run.routing.priceOverflowExcluded = 0;
   run.routing.priceOverflowGuarded = false;
+  run.routing.priceGuard = null;
   // The first model starts from the request's own state; a model served again (the relaxed floor's pass, intake.ts)
   // starts afresh like any later one.
   if (index === 0 && !again) return;
@@ -259,6 +260,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     run.routing.peerSkippedAll = false;
     run.routing.priceOverflowExcluded = 0;
     run.routing.priceOverflowGuarded = false;
+    run.routing.priceGuard = null;
     const maxPriceBps = poolEntry.fallbackMaxPriceBps ?? POOL_FALLBACK_PRICE_CAP_BPS.default;
     return serveModel(run, snapshot, key, parsed, body, canonical, candidates, bodyRead, { record: { pool_id: poolEntry.poolId, reason }, routes, maxPriceBps });
   };
@@ -712,7 +714,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       };
     }
     run.admitting.admission = "translation";
-    const selected = await selectTranslation<RouteRecord, { routes: Route[]; bound: RateBound; toolReserve: bigint; features: RequestedPricingFeatures; overflowExcluded: readonly RouteRecord[]; priceOverflowGuarded: boolean }>({
+    const selected = await selectTranslation<RouteRecord, { routes: Route[]; bound: RateBound; toolReserve: bigint; features: RequestedPricingFeatures; overflowExcluded: readonly RouteRecord[]; priceOverflowGuarded: boolean; priceGuard: PriceGuardContext | null }>({
       client: protocol,
       // The translation reads what the client's composed ids carry: they are put back into a copy.
       body: run.facts.toolIds?.forTranslation(protocol, parsed.value) ?? parsed.value,
@@ -786,42 +788,64 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         let tToolReserve = priced.toolReserve;
         let overflowExcluded: readonly RouteRecord[] = [];
         let priceOverflowGuarded = false;
-        if (run.routing.poolFallbackCap === null && preference.priceOverflowGuardActive(run.routing.routingParams.maxPriceMultiple !== null)) {
-          priceOverflowGuarded = true;
-          const anchorRecords = floorAnchorsFor(
-            t.contract,
-            false,
-            (r) =>
-              (r.protocol !== protocol || chatCapCompatible(r)) &&
-              (r.protocol !== t.upstream || !(laneMode && t.upstream === "open_ai_chat" && r.chatCapField !== undefined)),
-          );
-          const guarded = await applyPriceOverflowGuard(
-            run,
-            snapshot,
-            key.workspaceId,
-            canonical.model,
-            canonical.stream === true,
-            tRoutes,
-            anchorRecords,
-            billedInputOf(t.contract, t.body),
-            cfg.platformFeeBps,
-            tUnits,
-            tFeatures,
-            tCompacts,
-            t.upstream,
-          );
-          if (!guarded.ok) {
-            for (const r of guarded.excluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
-            return { kind: "failed", error: guarded.error };
-          }
-          if (guarded.changed) {
-            overflowExcluded = guarded.excluded;
-            tRoutes = guarded.routes;
-            tBound = guarded.bound;
-            tToolReserve = guarded.toolReserve;
+        let priceGuard: PriceGuardContext | null = null;
+        if (run.routing.poolFallbackCap === null && run.facts.privatePoolId === null && !run.caller.modelCheck && !run.admitting.pinned) {
+          const guardActive = preference.priceOverflowGuardActive(run.routing.routingParams.maxPriceMultiple !== null);
+          const overflowAllowed = !guardActive && preference.priceOverflow === "allow";
+          if (guardActive || overflowAllowed) {
+            const anchorRecords = floorAnchorsFor(
+              t.contract,
+              false,
+              (r) =>
+                (r.protocol !== protocol || chatCapCompatible(r)) &&
+                (r.protocol !== t.upstream || !(laneMode && t.upstream === "open_ai_chat" && r.chatCapField !== undefined)),
+            );
+            if (guardActive) {
+              priceOverflowGuarded = true;
+              const guarded = await applyPriceOverflowGuard(
+                run,
+                snapshot,
+                key.workspaceId,
+                canonical.model,
+                canonical.stream === true,
+                tRoutes,
+                anchorRecords,
+                billedInputOf(t.contract, t.body),
+                cfg.platformFeeBps,
+                tUnits,
+                tFeatures,
+                tCompacts,
+                t.upstream,
+              );
+              if (!guarded.ok) {
+                for (const r of guarded.excluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
+                return { kind: "failed", error: guarded.error };
+              }
+              if (guarded.changed) {
+                overflowExcluded = guarded.excluded;
+                tRoutes = guarded.routes;
+                tBound = guarded.bound;
+                tToolReserve = guarded.toolReserve;
+                priceGuard = guarded.priceGuard ?? null;
+              }
+            } else {
+              priceGuard = priceOverflowAllowedContext(
+                run,
+                snapshot,
+                canonical.model,
+                tRoutes,
+                anchorRecords,
+                billedInputOf(t.contract, t.body),
+                cfg.platformFeeBps,
+                tUnits,
+                tFeatures,
+                tCompacts,
+                t.upstream,
+              );
+            }
           }
         }
-        const value = { routes: tRoutes, bound: tBound, toolReserve: tToolReserve, features: tFeatures, overflowExcluded, priceOverflowGuarded };
+        const value = { routes: tRoutes, bound: tBound, toolReserve: tToolReserve, features: tFeatures, overflowExcluded, priceOverflowGuarded, priceGuard };
         // A target whose every route the request's constraints and price cap exclude is tried after the later ones:
         // its ranking would refuse the model while another API's routes pass (docs/utility-routing.md "Constraints and
         // the price cap"; the server's `LiveSelection::constrained`).
@@ -861,6 +885,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     run.routing.peerSkippedAll = false;
     run.routing.priceOverflowExcluded = selected.value.overflowExcluded.length;
     run.routing.priceOverflowGuarded = selected.value.priceOverflowGuarded;
+    run.routing.priceGuard = selected.value.priceGuard;
     for (const r of selected.value.overflowExcluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
     if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "translation") };
     // A translation was priced with its target (`select_translation`), before the request key.

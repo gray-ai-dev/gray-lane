@@ -1,3 +1,4 @@
+import { RECEIPT_PRICE_GUARD_MIN_MULTIPLE_BPS } from "@gray/attest/price-guard";
 import { ApiError, catalog } from "@gray/errors";
 import { billsUnits, customerRate, includeRate, rateBound, reserveOutput, tokenRates, within, type BilledInput, type CustomerRate, type RateBound } from "@gray/holds";
 import { parseStrict } from "@gray/json";
@@ -15,20 +16,31 @@ import {
 } from "@gray/protocol";
 import {
   DEFAULT_PRICE_OVERFLOW_MULTIPLE,
-  PRICE_OVERFLOW_BOUNDARY_SLACK,
   effectiveMetrics,
+  evaluateOfficialReferenceAnchor,
+  exceedsDefaultPriceOverflowGuard,
   excludesEveryRankedCandidate,
   failedConstraint,
+  isCongestionModeActive,
+  officialReferenceWorkloadCost,
   presetBandFloor,
   measurementKeySync,
   rankByUtility,
   rankedEstimate,
+  rateWithinOfficialComponents,
   relaxedFloor,
+  routeRatesWithinOfficialReference,
   Ranker,
   workloadCost,
   type Candidate,
+  type CongestionMode,
   type MaxPrice,
+  type OfficialCheckedLongContext,
+  type OfficialCheckedRouteRates,
+  type OfficialComponentTarget,
+  type OfficialReferencePrice,
   type PriceMeter,
+  type PriceOverflowDisclosureReason,
   type QuotedPrice,
   type RankingResult,
   type RecordedEstimate,
@@ -45,7 +57,7 @@ import {
 } from "@gray/routing";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { imageUsageKnown as imageGate, poolRoutesOf, trafficEnded } from "@gray/snapshot";
-import { holdGenerationPriceOf, quoteLongContextThreshold } from "./money.ts";
+import { effectiveSupplierQuote, generationPriceOf, holdGenerationPriceOf, quoteLongContextThreshold } from "./money.ts";
 import { rankKeyLeases, type Ordered, type ProbeLeases } from "./plan-order.ts";
 import { routingMaxPriceExcludedError, type PreferenceSource } from "./preference.ts";
 import { RankingBase } from "./ranking-base.ts";
@@ -233,20 +245,21 @@ export function cheaperLiveApisForPriceOverflow(
     const prev = minByMeter.get(rp.meter);
     if (prev === undefined || cost < prev) minByMeter.set(rp.meter, cost);
   }
-  const floorCapByMeter = new Map<PriceMeter, number>();
+  const floorAnchorByMeter = new Map<PriceMeter, number>();
   for (const [meter, minCost] of minByMeter) {
     const excludedMin = excludedMinByMeter.get(meter)!;
-    const cap = minCost * multiple * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK);
-    if (excludedMin > cap) floorCapByMeter.set(meter, cap);
+    if (exceedsDefaultPriceOverflowGuard(excludedMin, minCost, { multiple })) {
+      floorAnchorByMeter.set(meter, minCost);
+    }
   }
-  if (floorCapByMeter.size === 0) return [];
+  if (floorAnchorByMeter.size === 0) return [];
   const cheaperOtherProtocols = new Set<Protocol>();
   for (const anchor of anchors) {
     const rp = routePrice(anchor.rate);
-    const cap = floorCapByMeter.get(rp.meter);
-    if (cap === undefined) continue;
+    const minCost = floorAnchorByMeter.get(rp.meter);
+    if (minCost === undefined) continue;
     const cost = workloadCost(rp, workload);
-    if (!Number.isFinite(cost) || cost <= 0 || cost > cap) continue;
+    if (!Number.isFinite(cost) || cost <= 0 || exceedsDefaultPriceOverflowGuard(cost, minCost, { multiple })) continue;
     if (anchor.record.protocol === clientProtocol) return [];
     if (isLive(anchor.record)) cheaperOtherProtocols.add(anchor.record.protocol);
   }
@@ -258,6 +271,186 @@ export function cheaperLiveApisForPriceOverflow(
     }
   }
   return paths;
+}
+
+/**
+ * Cheapest strictly positive finite workload cost per price meter (`tokens` / `units`) across `anchors`.
+ */
+export function minAnchorWorkloadCostByMeter(
+  anchors: readonly { readonly rate: CustomerRate }[],
+  workload: Workload,
+): Map<PriceMeter, number> {
+  const minByMeter = new Map<PriceMeter, number>();
+  for (const anchor of anchors) {
+    const rp = routePrice(anchor.rate);
+    const cost = workloadCost(rp, workload);
+    if (!Number.isFinite(cost) || cost <= 0) continue;
+    const prev = minByMeter.get(rp.meter);
+    if (prev === undefined || cost < prev) minByMeter.set(rp.meter, cost);
+  }
+  return minByMeter;
+}
+
+/** Per-endpoint workload cost (USD) and meter for priced candidate routes. */
+export function routeCostsByEndpoint(
+  routes: readonly Route[],
+  workload: Workload,
+): Map<string, { readonly meter: PriceMeter; readonly cost: number }> {
+  const out = new Map<string, { readonly meter: PriceMeter; readonly cost: number }>();
+  for (const r of routes) {
+    if (out.has(r.record.endpointId)) continue;
+    const rp = routePrice(r.rate);
+    const cost = workloadCost(rp, workload);
+    if (Number.isFinite(cost) && cost > 0) out.set(r.record.endpointId, { meter: rp.meter, cost });
+  }
+  return out;
+}
+
+export { officialReferenceWorkloadCost, rateWithinOfficialComponents, type OfficialComponentTarget };
+
+function resolveGatewayOfficialRouteRates(
+  route: { readonly rate: CustomerRate; readonly record: Pick<RouteRecord, "quote"> },
+  options?: {
+    readonly feeBps?: number;
+    readonly serviceTier?: ServiceTierName | null;
+    readonly pricedAtMs?: number;
+  },
+): OfficialCheckedRouteRates | null {
+  if (billsUnits(route.rate)) return null;
+  const feeBps = options?.feeBps ?? route.rate.feeBps ?? 0;
+  const serviceTier = options?.serviceTier ?? null;
+  const pricedAtMs = options?.pricedAtMs ?? 0;
+  const quote = route.record.quote;
+  const lcThreshold = quoteLongContextThreshold(quote, serviceTier, pricedAtMs);
+  const stdLcThreshold = serviceTier !== null ? quoteLongContextThreshold(quote, null, pricedAtMs) : undefined;
+
+  const baseRates: CustomerRate[] = [];
+  if (lcThreshold !== undefined || stdLcThreshold !== undefined) {
+    const baseQuote = effectiveSupplierQuote(quote, serviceTier, false, pricedAtMs);
+    if (baseQuote === undefined) return null;
+    const basePriced = generationPriceOf(baseQuote, feeBps, pricedAtMs);
+    if (basePriced === undefined) return null;
+    baseRates.push(basePriced.rate);
+    if (serviceTier !== null) {
+      const stdQuote = effectiveSupplierQuote(quote, null, false, pricedAtMs);
+      if (stdQuote !== undefined) {
+        const stdPriced = generationPriceOf(stdQuote, feeBps, pricedAtMs);
+        if (stdPriced === undefined) return null;
+        baseRates.push(stdPriced.rate);
+      }
+    }
+  } else {
+    baseRates.push(route.rate);
+  }
+
+  const longContextTiers: OfficialCheckedLongContext[] = [];
+  const addLongContext = (tier: ServiceTierName | null, threshold: number): boolean => {
+    const lcQuote = effectiveSupplierQuote(quote, tier, true, pricedAtMs);
+    if (lcQuote === undefined) return false;
+    const lcPriced = generationPriceOf(lcQuote, feeBps, pricedAtMs);
+    if (lcPriced === undefined) return false;
+    longContextTiers.push({ thresholdInputTokens: threshold, rate: lcPriced.rate });
+    return true;
+  };
+
+  if (lcThreshold !== undefined && !addLongContext(serviceTier, lcThreshold)) return null;
+  if (stdLcThreshold !== undefined && !addLongContext(null, stdLcThreshold)) return null;
+  return { baseRates, ...(longContextTiers.length > 0 ? { longContextTiers } : {}) };
+}
+
+/**
+ * Checks whether a token-billed route sits at or below `official` on every billed component across both its base
+ * rate and (when configured on the route) its long-context tier, delegating to `@gray/routing`'s canonical
+ * `routeRatesWithinOfficialReference` shared with `@gray/control/catalog`.
+ */
+export function routeWithinOfficialReference(
+  route: { readonly rate: CustomerRate; readonly record: Pick<RouteRecord, "quote"> },
+  official: OfficialReferencePrice,
+  options?: {
+    readonly feeBps?: number;
+    readonly serviceTier?: ServiceTierName | null;
+    readonly pricedAtMs?: number;
+  },
+): boolean {
+  const resolved = resolveGatewayOfficialRouteRates(route, options);
+  return resolved !== null && routeRatesWithinOfficialReference(resolved, official);
+}
+
+/**
+ * OD-270 Option C official-reference anchor filter (2026-12-19), delegating to `@gray/routing`'s canonical
+ * `evaluateOfficialReferenceAnchor` shared with `@gray/control/catalog`.
+ * Returns null to fail closed to 503 whenever any precondition fails or zero routes qualify.
+ */
+export function filterByOfficialReferenceAnchor<T extends { readonly rate: CustomerRate; readonly record: Pick<RouteRecord, "protocol" | "quote"> }>(input: {
+  readonly routes: readonly T[];
+  readonly allAnchors: readonly T[];
+  readonly clientProtocol: Protocol;
+  readonly upstreamProtocol: Protocol;
+  readonly cheaperApis: readonly string[];
+  readonly official: OfficialReferencePrice | undefined;
+  readonly workload: Workload;
+  readonly nowMs: number;
+  readonly explicitlyCapped?: boolean;
+  readonly feeBps?: number;
+  readonly serviceTier?: ServiceTierName | null;
+  readonly pricedAtMs?: number;
+  readonly multiple?: number;
+  readonly exempt?: (route: T) => boolean;
+  readonly sameProtocolAnchor?: (record: T["record"]) => boolean;
+}): { readonly kept: T[]; readonly excluded: T[] } | null {
+  const isSameApi =
+    input.sameProtocolAnchor ??
+    ((record: T["record"]) => record.protocol === input.clientProtocol || record.protocol === input.upstreamProtocol);
+  const costOf = (route: T) => {
+    const rp = routePrice(route.rate);
+    return { meter: rp.meter, cost: workloadCost(rp, input.workload) };
+  };
+  const checkOpts = {
+    feeBps: input.feeBps,
+    serviceTier: input.serviceTier ?? null,
+    pricedAtMs: input.pricedAtMs ?? input.nowMs,
+  };
+  return evaluateOfficialReferenceAnchor({
+    routes: input.routes,
+    allAnchors: input.allAnchors,
+    hasCheaperLiveOtherApi: input.cheaperApis.length > 0,
+    official: input.official,
+    workload: input.workload,
+    nowMs: input.nowMs,
+    explicitlyCapped: input.explicitlyCapped,
+    multiple: input.multiple,
+    routeCost: costOf,
+    anchorCost: costOf,
+    isSameApiAnchor: (anchor) => isSameApi(anchor.record),
+    routeRates: (route) => resolveGatewayOfficialRouteRates(route, checkOpts),
+    exempt: input.exempt,
+  });
+}
+
+/** Context captured during admission/translation to compute exact served-vs-floor price-guard disclosure. */
+export interface PriceGuardContext {
+  readonly reason: PriceOverflowDisclosureReason;
+  readonly floorCostByMeter: ReadonlyMap<PriceMeter, number>;
+  readonly routeCostByEndpoint: ReadonlyMap<string, { readonly meter: PriceMeter; readonly cost: number }>;
+}
+
+/**
+ * Computes the rounded disclosure multiple (2 decimals) and exact basis-points integer (`bigint`) when `routeCost`
+ * exceeds `DEFAULT_PRICE_OVERFLOW_MULTIPLE` (1.5x) of `floorCost`, or null otherwise.
+ */
+export function priceGuardMultipleOf(
+  routeCost: number,
+  floorCost: number,
+  multiple = DEFAULT_PRICE_OVERFLOW_MULTIPLE,
+): { readonly multiple: number; readonly multipleBps: bigint } | null {
+  if (!Number.isFinite(routeCost) || !Number.isFinite(floorCost) || floorCost <= 0) return null;
+  if (!exceedsDefaultPriceOverflowGuard(routeCost, floorCost, { multiple })) return null;
+  const ratio = routeCost / floorCost;
+  if (!Number.isFinite(ratio) || ratio <= 1 || ratio > 1e9) return null;
+  const rounded = Math.round(ratio * 100) / 100;
+  const multipleBps = BigInt(Math.round(ratio * 10_000));
+  if (rounded <= 1 || multipleBps < RECEIPT_PRICE_GUARD_MIN_MULTIPLE_BPS) return null;
+  return { multiple: rounded, multipleBps };
 }
 
 /**
@@ -273,14 +466,7 @@ export function filterByPriceOverflow<T extends { readonly rate: CustomerRate }>
   multiple = DEFAULT_PRICE_OVERFLOW_MULTIPLE,
   exempt?: (route: T) => boolean,
 ): { readonly kept: T[]; readonly excluded: T[] } {
-  const minByMeter = new Map<PriceMeter, number>();
-  for (const anchor of anchorRoutes) {
-    const rp = routePrice(anchor.rate);
-    const cost = workloadCost(rp, workload);
-    if (!Number.isFinite(cost) || cost <= 0) continue;
-    const prev = minByMeter.get(rp.meter);
-    if (prev === undefined || cost < prev) minByMeter.set(rp.meter, cost);
-  }
+  const minByMeter = minAnchorWorkloadCostByMeter(anchorRoutes, workload);
   const kept: T[] = [];
   const excluded: T[] = [];
   for (const route of routes) {
@@ -295,9 +481,7 @@ export function filterByPriceOverflow<T extends { readonly rate: CustomerRate }>
       continue;
     }
     const cost = workloadCost(rp, workload);
-    // Tiny relative slack avoids IEEE-754 false rejection at an exact 1.5x boundary.
-    const cap = minCost * multiple * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK);
-    if (Number.isFinite(cost) && cost > cap) excluded.push(route);
+    if (exceedsDefaultPriceOverflowGuard(cost, minCost, { multiple })) excluded.push(route);
     else kept.push(route);
   }
   return { kept, excluded };
@@ -852,6 +1036,12 @@ export interface UtilityAsk {
   readonly drawFactors?: ReadonlyMap<string, number>;
   /** The widened preset availability floor applied to all candidates (`presetBandAsk`); null or absent: the preset's. */
   readonly presetBandFloor?: number | null;
+  /** Congestion-priced utility switch (`ROUTING_CONGESTION_MODE`): omitted or `"off"` keeps legacy `DeclineMemory` behavior. */
+  readonly congestionMode?: CongestionMode;
+  /** Whether this ranking is redrawing a session whose pinned route declined before dialing a vendor. */
+  readonly sessionDeclined?: boolean;
+  /** Posterior pre-dial pacing decline rates (`SoftCapacityMemory.declineRates`), by endpoint id; null/absent: 0. */
+  readonly declineRates?: ReadonlyMap<string, number> | null;
 }
 
 /** A request's routes as the formula reads them (`utilityRoutesOf`). */
@@ -930,6 +1120,12 @@ export function constraintsExcludeAll(snapshot: GatewaySnapshot, routes: readonl
 
 /** What the formula reads of `ask` over `u` (@gray/routing `UtilityInput`): the one builder, for the order, the checks and the shares. */
 export function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput {
+  // Single decline signal per draw (2026-12-19):
+  // - `"off"` or `"redraw_only"` on a fresh non-declined draw: legacy `DeclineMemory` `drawFactors` only.
+  // - `"redraw_only"` on a declined-session redraw or `"all"`: `SoftCapacity` `declineRates` only (`drawFactors` stripped).
+  const congestionMode = ask.congestionMode ?? "off";
+  const sessionDeclined = ask.sessionDeclined === true;
+  const congestionActive = isCongestionModeActive(congestionMode, sessionDeclined);
   return {
     params: ask.params,
     policy: ask.policy,
@@ -943,7 +1139,21 @@ export function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput 
     reference: ask.reference,
     contextTokens: ask.contextTokens,
     generative: ask.generative,
-    ...(ask.drawFactors === undefined ? {} : { drawFactors: ask.drawFactors }),
+    ...(congestionMode === "off"
+      ? ask.drawFactors === undefined
+        ? {}
+        : { drawFactors: ask.drawFactors }
+      : congestionActive
+        ? {
+            congestionMode,
+            sessionDeclined,
+            ...(ask.declineRates === undefined ? {} : { declineRates: ask.declineRates }),
+          }
+        : {
+            congestionMode,
+            sessionDeclined: false,
+            ...(ask.drawFactors === undefined ? {} : { drawFactors: ask.drawFactors }),
+          }),
     presetBandFloor: ask.presetBandFloor ?? null,
   };
 }

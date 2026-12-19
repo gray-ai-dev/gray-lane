@@ -16,6 +16,9 @@ import {
   DEFAULT_ROUTING_POLICY,
   MAX_ROUTE_PREFERENCE_TTL_MS,
   ROUTE_PREFERENCE_BOUNDS,
+  type OfficialReferencePrice,
+  type OfficialReferencePriceLongContext,
+  type OfficialReferencePriceValues,
   type PresetValues,
   type RecordParams,
   type ReferencePrice,
@@ -324,6 +327,20 @@ export function catalogReferencePrice(pricing: CatalogPricing | null | undefined
   return cacheRead === null ? null : { input, output, cacheRead };
 }
 
+/** A catalog entry's `official_pricing`, including cache-write and length-tier overrides. */
+export interface CatalogOfficialPricing extends CatalogPricing {
+  readonly input_cache_write?: unknown;
+  readonly input_cache_write_1h?: unknown;
+  readonly overrides?: readonly {
+    readonly min_prompt_tokens?: unknown;
+    readonly prompt?: unknown;
+    readonly completion?: unknown;
+    readonly input_cache_read?: unknown;
+    readonly input_cache_write?: unknown;
+    readonly input_cache_write_1h?: unknown;
+  }[] | null;
+}
+
 /** USD per token as the catalog writes it, in micro-USD per million tokens (10^12 of them a dollar per token). */
 function catalogRate(text: string): number | null {
   const point = text.indexOf(".");
@@ -338,6 +355,92 @@ function catalogRate(text: string): number | null {
 }
 
 /**
+ * Conservative floor conversion of a decimal USD/token string into whole micro-USD per million tokens.
+ * Exact when `<= 12` fractional digits (identical to `catalogRate`); floors recurring decimals (such as
+ * Gemini's `0.0000000416666666666667`) so official caps never overstate the true 1P rate.
+ */
+function catalogRateFloor(text: string): number | null {
+  const point = text.indexOf(".");
+  const whole = point < 0 ? text : text.slice(0, point);
+  const fraction = point < 0 ? "" : text.slice(point + 1);
+  const digits = (s: string) => /^[0-9]+$/.test(s);
+  if (!digits(whole) || (point >= 0 && !digits(fraction))) return null;
+  const frac12 = fraction.slice(0, 12).padEnd(12, "0");
+  const units = BigInt(whole) * 1_000_000_000_000n + BigInt(frac12);
+  return units <= BigInt(MAX_WHOLE) ? Number(units) : null;
+}
+
+function optionalCatalogRateFloor(value: unknown): { readonly ok: true; readonly rate: number | null } | { readonly ok: false } {
+  if (value === undefined || value === null) return { ok: true, rate: null };
+  if (typeof value !== "string") return { ok: false };
+  const rate = catalogRateFloor(value);
+  return rate === null ? { ok: false } : { ok: true, rate };
+}
+
+/**
+ * Parses a first-party `official_pricing` object into all token components (`input`, `output`, `cacheRead`,
+ * `cacheWrite`, `cacheWrite1h`, and optional `longContext` tier from `min_prompt_tokens` overrides) in micro-USD
+ * per million tokens without Gray's platform fee. Fails closed (`null`) if base `prompt`/`completion` are missing
+ * or invalid, or if any stated optional cache/long-context component does not convert.
+ */
+export function catalogOfficialPrice(
+  pricing: CatalogOfficialPricing | null | undefined,
+): Omit<OfficialReferencePriceValues, "source" | "asOfMs"> | null {
+  if (pricing === null || pricing === undefined) return null;
+  const base = catalogReferencePrice(pricing);
+  if (base === null) return null;
+  const cw = optionalCatalogRateFloor(pricing.input_cache_write);
+  if (!cw.ok) return null;
+  const cw1h = optionalCatalogRateFloor(pricing.input_cache_write_1h);
+  if (!cw1h.ok) return null;
+
+  let longContext: OfficialReferencePriceLongContext | null = null;
+  if (Array.isArray(pricing.overrides)) {
+    const lengthOverrides = pricing.overrides.filter(
+      (o) =>
+        o !== null &&
+        typeof o === "object" &&
+        typeof o.min_prompt_tokens === "number" &&
+        Number.isSafeInteger(o.min_prompt_tokens) &&
+        o.min_prompt_tokens > 0,
+    );
+    if (lengthOverrides.length > 0) {
+      let chosen = lengthOverrides[0]!;
+      for (const candidate of lengthOverrides) {
+        if ((candidate.min_prompt_tokens as number) < (chosen.min_prompt_tokens as number)) chosen = candidate;
+      }
+      if (typeof chosen.prompt !== "string" || typeof chosen.completion !== "string") return null;
+      const lcInput = catalogRateFloor(chosen.prompt);
+      const lcOutput = catalogRateFloor(chosen.completion);
+      if (lcInput === null || lcOutput === null || (lcInput === 0 && lcOutput === 0)) return null;
+      const lcCr = optionalCatalogRateFloor(chosen.input_cache_read);
+      if (!lcCr.ok) return null;
+      const lcCw = optionalCatalogRateFloor(chosen.input_cache_write);
+      if (!lcCw.ok) return null;
+      const lcCw1h = optionalCatalogRateFloor(chosen.input_cache_write_1h);
+      if (!lcCw1h.ok) return null;
+      longContext = {
+        thresholdInputTokens: chosen.min_prompt_tokens as number,
+        input: lcInput,
+        output: lcOutput,
+        cacheRead: lcCr.rate,
+        cacheWrite: lcCw.rate,
+        ...(lcCw1h.rate === null ? {} : { cacheWrite1h: lcCw1h.rate }),
+      };
+    }
+  }
+
+  return {
+    input: base.input,
+    output: base.output,
+    cacheRead: base.cacheRead,
+    ...(cw.rate === null ? {} : { cacheWrite: cw.rate }),
+    ...(cw1h.rate === null ? {} : { cacheWrite1h: cw1h.rate }),
+    ...(longContext === null ? {} : { longContext }),
+  };
+}
+
+/**
  * The reference prices of `models` (each once, in UTF-8 byte order): the policy's override (`source: override`), else
  * what `catalog` states (`source: catalog`); a model with neither has none (`reference_prices`).
  */
@@ -348,6 +451,75 @@ export function referencePricesOf(policy: RoutingPolicy, models: Iterable<string
     const values = override ?? catalog(model);
     if (values === null) continue;
     out.push({ model, input: values.input, output: values.output, cacheRead: values.cacheRead, source: override === null ? "catalog" : "override" });
+  }
+  return out;
+}
+
+/** Audit proof required before Tier 0 `routing_policy.reference_prices` overrides may overlay `officialPrices`. */
+export interface OfficialPriceOverrideAudit {
+  /** True only when `routing_policy` matches a completed `credit_operator_actions` audit row (`who`, `when`, `value`, `reason`). */
+  readonly audited: boolean;
+  /**
+   * Per-model verified check/set timestamp (Unix ms) derived from each override's own `credit_operator_actions` row.
+   * Unrelated policy republishes preserve an unchanged override's original timestamp (never bumped to policy `updated_at`).
+   * Any override absent from `asOfMsByModel` (or with a non-positive timestamp) fails closed and does not overlay `officialPrices`.
+   */
+  readonly asOfMsByModel?: Readonly<Record<string, number>>;
+}
+
+/**
+ * First-party official reference prices of `models` (each once, in UTF-8 byte order) for OD-270 Option C:
+ * - Tier 0 `policy.referencePrices[model]` (`source: "override"`, `asOfMs: overrideAudit.asOfMsByModel[model]`) ONLY
+ *   when backed by an audited operator write (`overrideAudit.audited === true`) with a positive per-model `asOfMs`
+ *   and positive rates;
+ * - Otherwise the strictly 1P catalog entry returned by `catalogOfficial(model)` (`openrouter_1p_top` or
+ *   `openrouter_1p_endpoint`) with valid positive `asOfMs` and positive rates — NEVER market `pricing_raw`;
+ * - Models with neither are omitted (fail closed).
+ */
+export function officialReferencePricesOf(
+  policy: RoutingPolicy,
+  models: Iterable<string>,
+  catalogOfficial: (model: string) => OfficialReferencePriceValues | null,
+  overrideAudit: OfficialPriceOverrideAudit = { audited: false },
+): OfficialReferencePrice[] {
+  const canOverlay = overrideAudit.audited === true && overrideAudit.asOfMsByModel !== undefined;
+  const out: OfficialReferencePrice[] = [];
+  for (const model of [...new Set(models)].sort(compareUtf8)) {
+    const override = canOverlay && Object.hasOwn(policy.referencePrices, model) ? policy.referencePrices[model]! : null;
+    const overrideAsOfMs =
+      override !== null && Object.hasOwn(overrideAudit.asOfMsByModel!, model) ? overrideAudit.asOfMsByModel![model] : undefined;
+    if (
+      override !== null &&
+      typeof overrideAsOfMs === "number" &&
+      Number.isSafeInteger(overrideAsOfMs) &&
+      overrideAsOfMs > 0 &&
+      (override.input > 0 || override.output > 0)
+    ) {
+      out.push({
+        model,
+        input: override.input,
+        output: override.output,
+        cacheRead: override.cacheRead,
+        source: "override",
+        asOfMs: overrideAsOfMs,
+      });
+      continue;
+    }
+    const values = catalogOfficial(model);
+    if (values === null) continue;
+    if (!Number.isSafeInteger(values.asOfMs) || values.asOfMs <= 0) continue;
+    if (values.input <= 0 && values.output <= 0) continue;
+    out.push({
+      model,
+      input: values.input,
+      output: values.output,
+      cacheRead: values.cacheRead,
+      ...(values.cacheWrite === undefined ? {} : { cacheWrite: values.cacheWrite }),
+      ...(values.cacheWrite1h === undefined ? {} : { cacheWrite1h: values.cacheWrite1h }),
+      ...(values.longContext === undefined ? {} : { longContext: values.longContext }),
+      source: values.source,
+      asOfMs: values.asOfMs,
+    });
   }
   return out;
 }

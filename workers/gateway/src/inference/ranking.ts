@@ -5,7 +5,7 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { ApiError } from "@gray/errors";
 import type { CanonicalRequest } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed, workloadCost } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, isCongestionModeActive, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed, workloadCost } from "@gray/routing";
 import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
 import { workspaceHome } from "../account.ts";
 import { billedInputOf } from "../billed.ts";
@@ -13,7 +13,7 @@ import type { ParsedRequest } from "../parse.ts";
 import { orderPlan, planReasons, sessionState, steering } from "../plan-order.ts";
 import { isSessionDeclined, isSessionUnguarded, isolateSessions, planPreference, tierAdmitted, utilityRefusal, warmCarryPaused } from "../preference.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
-import { isolateDeclines } from "../declines.ts";
+import { isolateDeclines, isolateSoftCapacity, resolveCongestionMode } from "../declines.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, poolRefusedFacts, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
 import { REST_EGRESS_REGION, recoveryRefusal, shardRestView } from "../rests.ts";
 import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, presetBandAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, routePrice, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance } from "../routes.ts";
@@ -107,9 +107,14 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const sessions = run.deps.sessions ?? isolateSessions(cfg);
   const record = run.routing.session === null ? null : sessions.get(key.workspaceId, run.routing.session.key, rankedAt, policy.sessionIdleMs);
   const sessionDeclined = record !== null && run.routing.session !== null && isSessionDeclined(sessions, key.workspaceId, run.routing.session.key, record);
-  // A relay's recent pre-dial declines draw its route a little less (the owner's 2026-12-08 rule; @gray/routing
-  // `declineDrawFactor`): read once here, for admission's draw and every refit of this request.
-  const drawFactors = (run.deps.declines ?? isolateDeclines()).factors(routes.map((r) => r.record), rankedAt);
+  // Single decline signal per draw (2026-12-19):
+  // - `"off"` (default): legacy `DeclineMemory` `drawFactors` on every draw (byte-identical to `main`).
+  // - `"redraw_only"`: fresh draws keep `DeclineMemory` `drawFactors`; declined-session redraws use `SoftCapacity` only.
+  // - `"all"`: `SoftCapacity` `declineRates` only on every draw (`DeclineMemory` never read).
+  const congestionMode = resolveCongestionMode(cfg.routingCongestionMode);
+  const congestionActive = isCongestionModeActive(congestionMode, sessionDeclined);
+  const drawFactors = congestionActive ? null : (run.deps.declines ?? isolateDeclines()).factors(routes.map((r) => r.record), rankedAt);
+  const declineRates = congestionActive ? (run.deps.softCapacity ?? isolateSoftCapacity()).declineRates(routes.map((r) => r.record), rankedAt) : null;
   const strict: UtilityAsk = {
     params: rankedParams(run),
     policy,
@@ -120,7 +125,21 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
     generative: true,
-    ...(drawFactors === null ? {} : { drawFactors }),
+    ...(congestionMode === "off"
+      ? drawFactors === null
+        ? {}
+        : { drawFactors }
+      : congestionActive
+        ? {
+            congestionMode,
+            sessionDeclined,
+            ...(declineRates === null ? {} : { declineRates }),
+          }
+        : {
+            congestionMode,
+            sessionDeclined: false,
+            ...(drawFactors === null ? {} : { drawFactors }),
+          }),
   };
   // The preset's own floor alone leaves this model no route (`relaxedAsk`; a floor the request states never relaxes): the
   // first pass refuses the model as before and notes it, and the second pass, which runs only when the whole request
@@ -247,6 +266,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // The candidates the record names (docs/utility-routing.md "Evidence"): the formula's, in the plan's order, each
   // with the plan's reasons for it, as the server's admission names them; without the formula's evidence, the
   // ranker's.
+  const spilloverKeys = new Set(formula?.evidence.spillover?.keys ?? []);
   run.admitting.routingCandidates =
     formula === null
       ? candidatesOf(ranking.result, ordered.steeredRoutes)
@@ -256,7 +276,18 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
           endpointOf,
           (rankKey) => utilityRoutes.routes.find((r) => r.key === rankKey)?.summary?.ttftCount ?? 0,
           run.routing.routingParams.ttftPercentile,
-          (rankKey) => planReasons(rankKey, endpointOf(rankKey), { session: steered.sessionTarget, probe: ordered.leased, unselected: formula.evidence.unselected ? (formula.order[0] ?? null) : null, named: (id) => plan.some((r) => r.record.endpointId === id && preference.position(r) !== undefined), steered: ordered.steeredRoutes, weight: weightOf(rankKey), drawFactor: drawFactors?.get(endpointOf(rankKey)) ?? 1 }),
+          (rankKey) =>
+            planReasons(rankKey, endpointOf(rankKey), {
+              session: steered.sessionTarget,
+              probe: ordered.leased,
+              unselected: formula.evidence.unselected ? (formula.order[0] ?? null) : null,
+              named: (id) => plan.some((r) => r.record.endpointId === id && preference.position(r) !== undefined),
+              steered: ordered.steeredRoutes,
+              weight: weightOf(rankKey),
+              drawFactor: drawFactors?.get(endpointOf(rankKey)) ?? 1,
+              spillover: spilloverKeys.has(rankKey),
+              declineRate: declineRates?.get(endpointOf(rankKey)) ?? 0,
+            }),
         );
   // The routing record's facts (request-routing.ts): the plan, the session record ranked with (its provider's supplier
   // by its endpoint's operator, none once the snapshot no longer names it) and each formula candidate's first-choice share.

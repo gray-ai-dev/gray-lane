@@ -54,6 +54,12 @@ import {
 import { ACI_API_VERSION, ALGO_ED25519, type KeyedPublicKey, type SealedKeyset } from "./identity.ts";
 import { isU64, u64Schema } from "./integers.ts";
 import type { ReceiptKeyProvider } from "./keys.ts";
+import {
+  PRICE_OVERFLOW_DISCLOSURE_REASONS,
+  RECEIPT_PRICE_GUARD_MIN_MULTIPLE_BPS,
+  isReceiptPriceGuard,
+  type ReceiptPriceGuard,
+} from "./price-guard.ts";
 import { readJsonText } from "./wire.ts";
 
 /**
@@ -152,6 +158,14 @@ export interface ReceiptDocument {
    * still verifies the document.
    */
   readonly peer_relay_keys?: Readonly<Record<string, string>>;
+  /**
+   * Optional signed price-guard disclosure (OD-270 Option C, 2026-12-19): present when an entry served a route
+   * priced above the default 1.5x cross-protocol price floor via `official_reference_anchor` or caller-opted
+   * `price_overflow_allowed`, carrying the integer cost ratio in basis points (`multiple_bps`, u64 > 10000).
+   * Absent on normal requests and stays absent on parsed documents. Covered by the receipt's Ed25519 signature;
+   * verified compatible with `gray-lane-verify 1.19.0`.
+   */
+  readonly price_guard?: ReceiptPriceGuard;
 }
 
 /** The largest `retention_seconds` a receipt carries: 2^32 - 1 seconds, about 136 years. */
@@ -199,6 +213,8 @@ export interface ReceiptMetadata {
   readonly retentionSeconds?: bigint;
   /** Entry-attested Ed25519 relay signing public keys per peer attempt (`peer_relay_keys`); absent on non-peer receipts. */
   readonly peerRelayKeys?: Readonly<Record<string, string>>;
+  /** Optional signed price-guard disclosure (`price_guard`); absent when served within the default 1.5x floor. */
+  readonly priceGuard?: ReceiptPriceGuard;
 }
 
 /** A finalized receipt: the served document bytes and the ids a store needs without parsing it. */
@@ -269,6 +285,16 @@ export const receiptDocumentSchema = z.object({
   peer_relay_keys: z
     .record(z.string(), z.string())
     .refine(isPeerRelayKeys, "peer_relay_keys maps canonical attempt numbers to 64-char lowercase hex Ed25519 public keys and is non-empty")
+    .optional(),
+  price_guard: z
+    .object({
+      reason: z.enum(PRICE_OVERFLOW_DISCLOSURE_REASONS),
+      multiple_bps: u64Schema.refine(
+        (value) => value >= RECEIPT_PRICE_GUARD_MIN_MULTIPLE_BPS,
+        "price_guard.multiple_bps is a u64 strictly above 10000",
+      ),
+    })
+    .strict()
     .optional(),
 });
 
@@ -608,6 +634,9 @@ export class ReceiptBuilder {
     if (metadata.peerRelayKeys !== undefined && !isPeerRelayKeys(metadata.peerRelayKeys)) {
       throw new ReceiptError("invalid_metadata", "peer_relay_keys maps canonical attempt numbers to 64-char lowercase hex Ed25519 public keys and is non-empty");
     }
+    if (metadata.priceGuard !== undefined && !isReceiptPriceGuard(metadata.priceGuard)) {
+      throw new ReceiptError("invalid_metadata", "price_guard carries a closed reason and u64 multiple_bps > 10000");
+    }
     if (this.#events.length === 0) throw new ReceiptError("empty_receipt", "cannot finalize a receipt with no events");
     const first = this.#events[0];
     if (first === undefined || eventType(first) !== EVENT_REQUEST_RECEIVED) {
@@ -642,6 +671,9 @@ export class ReceiptBuilder {
       ...(metadata.arrival === undefined ? {} : { arrival: metadata.arrival }),
       ...(metadata.retentionSeconds === undefined ? {} : { retention_seconds: metadata.retentionSeconds }),
       ...(peerRelayKeysPayload === undefined ? {} : { peer_relay_keys: peerRelayKeysPayload }),
+      ...(metadata.priceGuard === undefined
+        ? {}
+        : { price_guard: { reason: metadata.priceGuard.reason, multiple_bps: metadata.priceGuard.multiple_bps } }),
     };
     const signature = await keys.signReceipt(key.key_id, jcsBytes(payload));
     const signatureHex = bytesToLowerHex(signature);

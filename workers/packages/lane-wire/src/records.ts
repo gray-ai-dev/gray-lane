@@ -1,4 +1,4 @@
-import { TRANSLATED_DROPPED_MAX } from "@gray/attest";
+import { PRICE_OVERFLOW_DISCLOSURE_REASONS, TRANSLATED_DROPPED_MAX } from "@gray/attest";
 import { STOPS } from "@gray/errors/stops";
 import { ttftMsHolds } from "@gray/perf-metrics";
 import { PROTOCOLS, type Protocol } from "@gray/protocol";
@@ -10,6 +10,7 @@ import {
   ATTEMPT_MEASURE_MAX_MS,
   ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS,
   ATTEMPT_MEASURES,
+  ATTEMPT_USAGE_NOTES,
   attestedAttemptOf,
   attemptEstimatesOf,
   attemptMeasuresHold,
@@ -19,6 +20,7 @@ import {
   deliveredImagesOf,
   ENTRY_REGIONS,
   FREE_DISCONNECT_CLASSES,
+  isAttemptUsageNote,
   isEntryRegion,
   isFreeDisconnectClass,
   isTeeEntryNode,
@@ -33,6 +35,7 @@ import {
   TEE_ENTRY_NODES,
   TEXT_PROTOCOLS,
   TOOL_CALL_CHECKS,
+  type AttemptUsageNote,
   type EntryNode,
   type EntryRegion,
   type RequestIndexMessage,
@@ -200,6 +203,8 @@ export const laneRouteAttemptSchema = z
     upstreamVerified: z.boolean().optional(),
     /** Content-addressed SHA-256 session ID (64 lowercase hex digits) for a verified attested upstream attempt. */
     attestedSessionId: z.string().regex(SESSION_ID_PATTERN).optional(),
+    /** Closed-list usage note (`ATTEMPT_USAGE_NOTES`) when Gray counted or billed usage beyond raw upstream counters. */
+    usageNote: z.enum(ATTEMPT_USAGE_NOTES).optional(),
   })
   .strict()
   .refine((a) => (a.estimatedTtftP50Ms === undefined && a.estimatedOutputTps === undefined) || (a.streamed === false && TEXT_PROTOCOLS.has(a.protocol)), "an estimate is a buffered text attempt's")
@@ -207,6 +212,7 @@ export const laneRouteAttemptSchema = z
   .refine((a) => a.declineStatus === undefined || a.code === "relay_declined", "declineStatus requires code relay_declined")
   .refine((a) => a.attestedSessionId === undefined || a.upstreamVerified === true, "attestedSessionId requires upstreamVerified === true");
 export type LaneRouteAttemptDto = z.infer<typeof laneRouteAttemptSchema>;
+export { ATTEMPT_USAGE_NOTES, isAttemptUsageNote, type AttemptUsageNote };
 
 const routeAttemptsSchema = z.array(laneRouteAttemptSchema).max(MAX_ROW_ATTEMPTS);
 
@@ -260,6 +266,7 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       ...(isFreeDisconnectClass(a.freeDisconnectClass) ? { freeDisconnectClass: a.freeDisconnectClass } : {}),
       ...(accountFaults === undefined ? {} : { accountFaults: BigInt(accountFaults) }),
       ...attestedAttemptOf(a),
+      ...(isAttemptUsageNote(a.usageNote) ? { usageNote: a.usageNote } : {}),
     };
   });
   const parsed = routeAttemptsSchema.safeParse(projected);
@@ -297,6 +304,10 @@ export const LANE_ROUTING_AFFINITY_MODES = ["auto", "off"] as const;
 export const LANE_PREFERENCE_LEN_MAX = 4_096;
 /** Canonical closed retry-stop vocabulary (re-exported directly from `@gray/errors/stops`). */
 export const LANE_ROUTING_RETRY_STOPS = STOPS;
+/** Canonical closed price-overflow disclosure vocabulary (re-exported directly from `@gray/attest`). */
+export const LANE_ROUTING_PRICE_GUARD_REASONS = PRICE_OVERFLOW_DISCLOSURE_REASONS;
+/** Minimum served/initial route cost ratio for `failover_price_multiple` (`@gray/routing` `FAILOVER_PRICE_MULTIPLE_THRESHOLD`; parity-tested in gateway lane-units). */
+export const LANE_FAILOVER_PRICE_MULTIPLE_THRESHOLD = 1.1;
 const SUPPLIER_REF = /^[0-9a-f]{64}$/;
 /** Closed post-choice dispatch skip steps (`@gray/routing` `ROUTING_DISPATCH_SKIP_STEPS`). */
 export const LANE_ROUTING_DISPATCH_SKIP_STEPS = ["permit", "policy", "stack_plan", "lane_pick", "bound", "body_limit", "other"] as const;
@@ -482,6 +493,14 @@ const laneRoutingSchema = z
     // The candidates passed over before a 0-attempt refusal (@gray/routing `confidentialRouting`, `skippedOnly`): each
     // route's endpoint id, a closed reason and a closed detail token. Optional: absent when none, and from pre-upgrade entries.
     skipped: z.array(laneSkippedSchema).min(1).max(32).optional(),
+    // Ratio (> 1.1) of served route workload cost to first attempted route workload cost after failover (OD-270).
+    // Optional: absent on non-escalating or single-attempt requests and from pre-upgrade entries (bridge-first rollout).
+    failover_price_multiple: z.number().finite().gt(LANE_FAILOVER_PRICE_MULTIPLE_THRESHOLD).optional(),
+    // Closed price-overflow disclosure reason (`PRICE_OVERFLOW_DISCLOSURE_REASONS`) paired with the served-vs-floor
+    // ratio (> 1) when Option C or `price_overflow: "allow"` served above 1.5x cheapest cross-protocol anchor (OD-270).
+    // Optional: absent on normal requests and from pre-upgrade entries (bridge-first rollout).
+    price_guard_reason: z.enum(PRICE_OVERFLOW_DISCLOSURE_REASONS).optional(),
+    price_guard_multiple: z.number().finite().gt(1).optional(),
     // Guarded exploration's evidence on an explored head (@gray/routing `RoutingExplore`, 2026-12-18): the in-window
     // pick's endpoint id (as `chosen` names one). The confidential projection sends the id alone (ruled 2026-12-18); the
     // amounts are optional here, never sent by it. Optional: absent on every other request, and from entries before it
@@ -503,7 +522,9 @@ const laneRoutingSchema = z
     message: "a refused request chose no route, kept no session, put no route first and drew from none",
   })
   // Exploration's evidence belongs to an explored head alone.
-  .refine((r) => r.explore === undefined || r.head_reason === "unselected", { message: "explore requires head_reason === unselected" });
+  .refine((r) => r.explore === undefined || r.head_reason === "unselected", { message: "explore requires head_reason === unselected" })
+  // Price-guard reason and multiple are always recorded together or omitted together.
+  .refine((r) => (r.price_guard_reason === undefined) === (r.price_guard_multiple === undefined), { message: "price_guard_reason and price_guard_multiple come together" });
 type LaneRoutingDto = z.infer<typeof laneRoutingSchema>;
 
 /** `v` when it is an object (not an array), else null. */
@@ -627,6 +648,9 @@ function routingDtoOf(routing: object): LaneRoutingDto | null {
     ...(r.pool_fallback === undefined ? {} : { pool_fallback: poolFallbackDtoOf(r.pool_fallback) }),
     ...(r.pool_refusal === undefined ? {} : { pool_refusal: poolRefusalDtoOf(r.pool_refusal) }),
     ...(r.skipped === undefined ? {} : { skipped: skippedDtoOf(r.skipped) }),
+    ...(r.failover_price_multiple === undefined ? {} : { failover_price_multiple: r.failover_price_multiple }),
+    ...(r.price_guard_reason === undefined ? {} : { price_guard_reason: r.price_guard_reason }),
+    ...(r.price_guard_multiple === undefined ? {} : { price_guard_multiple: r.price_guard_multiple }),
     ...(r.explore === undefined ? {} : { explore: exploreDtoOf(r.explore) }),
     ...(r.preference_summary === undefined ? {} : { preference_summary: preferenceSummaryDtoOf(r.preference_summary) }),
     ...(r.client_retrying === undefined ? {} : { client_retrying: r.client_retrying }),

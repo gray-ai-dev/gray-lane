@@ -38,6 +38,7 @@ export * from "./events.ts";
 export * from "./identity.ts";
 export * from "./integers.ts";
 export * from "./keys.ts";
+export * from "./price-guard.ts";
 export * from "./quote.ts";
 export * from "./receipt.ts";
 export * from "./report.ts";

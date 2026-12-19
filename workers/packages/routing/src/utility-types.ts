@@ -234,11 +234,45 @@ export interface ReferencePrice extends ReferencePriceValues {
   readonly source: "catalog" | "override";
 }
 
+/** Provenance of a strictly first-party official reference price (never market `pricing_raw`). */
+export const OFFICIAL_REFERENCE_PRICE_SOURCES = ["override", "openrouter_1p_top", "openrouter_1p_endpoint"] as const;
+export type OfficialReferencePriceSource = (typeof OFFICIAL_REFERENCE_PRICE_SOURCES)[number];
+
+/** Long-context tier rates for a model's first-party official API price (micro-USD per million tokens, without Gray's platform fee). */
+export interface OfficialReferencePriceLongContext {
+  readonly thresholdInputTokens: number;
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number | null;
+  readonly cacheWrite: number | null;
+  readonly cacheWrite1h?: number | null;
+}
+
+/** First-party official API price values (micro-USD per million tokens, without Gray's platform fee) with freshness timestamp. */
+export interface OfficialReferencePriceValues extends ReferencePriceValues {
+  readonly cacheWrite?: number | null;
+  readonly cacheWrite1h?: number | null;
+  readonly longContext?: OfficialReferencePriceLongContext | null;
+  readonly source: OfficialReferencePriceSource;
+  /** Unix epoch milliseconds when this official price was recorded or verified. */
+  readonly asOfMs: number;
+}
+
+/** A model's first-party official API price as the snapshot carries it (OD-270 Option C, 2026-12-19). */
+export interface OfficialReferencePrice extends OfficialReferencePriceValues {
+  readonly model: string;
+}
+
 /** What a gateway snapshot holds for routing (`GatewaySnapshot.routing`). */
 export interface GatewayRouting {
   readonly policy: RoutingPolicy;
   /** The routed models' reference prices, by model; a model absent has none (no catalog price, a dynamic one, no override). */
   readonly referencePrices: ReadonlyMap<string, ReferencePrice>;
+  /**
+   * First-party official API prices for Option C cross-protocol anchoring, by model.
+   * Absent on pre-upgrade snapshots or when no routed model has a verified 1P official price (fail closed).
+   */
+  readonly officialPrices?: ReadonlyMap<string, OfficialReferencePrice>;
 }
 
 export const DEFAULT_PRESETS: Readonly<Record<Preset, PresetValues>> = {
@@ -413,6 +447,8 @@ export interface UtilityRoute {
   readonly open: boolean;
 }
 
+import type { CongestionMode } from "./soft-capacity.ts";
+
 /** The constraints, in the order they filter. */
 export type Constraint = "min_availability" | "max_ttft_ms" | "min_tps" | "min_context_tokens" | "max_price_multiple";
 export const CONSTRAINTS: readonly Constraint[] = ["min_availability", "max_ttft_ms", "min_tps", "min_context_tokens", "max_price_multiple"];
@@ -460,6 +496,21 @@ export interface UtilityInput {
    * The caller computes it once per ranking and never for a floor the request states explicitly.
    */
   readonly presetBandFloor?: number | null;
+  /**
+   * Congestion-priced utility switch (2026-12-19, `soft-capacity.ts`). Defaults to `"off"` so existing callers and
+   * conformance fixtures stay bit-for-bit identical until explicitly enabled.
+   */
+  readonly congestionMode?: CongestionMode;
+  /**
+   * Whether this ranking is redrawing a session whose pinned route just declined before dialing a vendor.
+   * Read only when `congestionMode === "redraw_only"`.
+   */
+  readonly sessionDeclined?: boolean;
+  /**
+   * Explicit per-endpoint posterior decline rate `p_decline` in `[0, 1]` from `SoftCapacity` (`softCapacityDeclineRate`),
+   * keyed by `endpointId`. Absent endpoints (or null / omitted map) have `p_decline = 0`.
+   */
+  readonly declineRates?: ReadonlyMap<string, number> | null;
 }
 
 /** One candidate's part of the evidence. */
@@ -488,7 +539,26 @@ export interface UtilityEvidence {
   readonly unselected: boolean;
   /** Present only when `unselected`: the in-window pick the draw had put first and the price cap exploration applied. */
   readonly explore?: UtilityExploreEvidence;
+  /**
+   * Present only when congestion-priced utility admitted at least one route from outside the base window `W_base`
+   * into the draw (`congestionMode !== "off"`). Uses reason `"decline_spillover"` (never `"unselected"`) so
+   * guarded exploration telemetry remains unpolluted.
+   */
+  readonly spillover?: UtilitySpilloverEvidence;
   readonly routes: readonly UtilityCandidateEvidence[];
+}
+
+/** What congestion-priced utility admitted from outside the base window `W_base` (`soft-capacity.ts`). */
+export interface UtilitySpilloverEvidence {
+  readonly reason: "decline_spillover";
+  /** Route keys (`UtilityRoute.key`) admitted from outside `W_base` into the congestion draw, in canonical order. */
+  readonly keys: readonly string[];
+  /** True when the group's final head (`order[0]`) is one of `keys` (never true alongside `unselected: true`). */
+  readonly head: boolean;
+  /** The cheapest workload cost (`c_workload`, USD) in `W_base` that anchored the 1.25x spillover price cap. */
+  readonly anchorCost: number;
+  /** The spillover cost cap applied (`congestionPriceCap(anchorCost)`, USD). */
+  readonly cap: number;
 }
 
 /** What guarded exploration compared against when it moved an outside-window route to the head (docs "Draw and order" 5). */

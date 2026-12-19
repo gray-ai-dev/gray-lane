@@ -138,6 +138,7 @@ type accountTest struct {
 	protocol   string
 	model      string
 	credential http.Header
+	source     obsSource
 }
 
 // parseAccountTest checks a request (false: stack_control_invalid). An answer without a vendor call comes back
@@ -186,7 +187,7 @@ func parseAccountTest(w wireAccountTest) (accountTest, *accountTestAnswer, bool)
 	if _, routed := stackProtocolRoutes[protocol][vendor]; !routed || stackOpsTable.op(vendor, *w.CredentialType, opTestPrefix+protocol) == nil {
 		return t, failedTest(testRouteRefused), true
 	}
-	t.protocol, t.model = protocol, *w.Model
+	t.protocol, t.model, t.source = protocol, *w.Model, obsSourceManualTest
 	return t, nil, true
 }
 
@@ -303,6 +304,7 @@ func (o *testObserver) observe(status int, header http.Header, body []byte, comp
 		o.firstByteMS = o.sinceStart()
 	}
 	o.observation = newObservation(o.test.account, o.credHash, o.test.model, o.routeName, status, header, body, complete, o.stack.now())
+	o.observation.source = o.test.source
 	o.stack.health.observe(o.observation)
 }
 

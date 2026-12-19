@@ -55,6 +55,7 @@ export {
   renewedInVm, renewedInVmNow, renewedInVmVersion,
   CREDENTIAL_EXPIRING_LEAD_MS, EXPIRING_WITHIN_MS, FAILING_MIN_ATTEMPTS, FAILING_WINDOW_MS, FAILURE_CLASSES,
   NO_ATTEMPTS, PROXY_FAILING_MIN, PROXY_FAILING_WINDOW_MS, RENEWAL_OVERDUE_SHARE, RENEWED_IN_VM_GRACE_MS,
+  STACK_UNSERVING_STATES,
   type AccountState, type AttemptCounts, type CredentialState, type StateInput,
 } from "./stack-account-state.ts";
 export * from "./stack-rules.ts";

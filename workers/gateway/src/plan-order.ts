@@ -1,5 +1,5 @@
 import { ACCOUNT_BLOCKS, type AccountBlock } from "@gray/errors";
-import { sessionRedraw, type SessionKind, type SessionRecord, type SessionRouteState, type SessionState, type Workload } from "@gray/routing";
+import { DECLINE_SPILLOVER_REASON, sessionRedraw, type SessionKind, type SessionRecord, type SessionRouteState, type SessionState, type Workload } from "@gray/routing";
 import { blockedSuppliers, independentSecond, type PlanRoute, steer } from "./account-blocks.ts";
 import type { BlockGates } from "./dispatcher.ts";
 
@@ -438,7 +438,17 @@ export async function settleHead<R extends PlanRoute>(
 export function planReasons(
   rankKey: string,
   id: string,
-  plan: { readonly session: string | null; readonly probe: string | null; readonly unselected: string | null; readonly named: (id: string) => boolean; readonly steered: readonly string[]; readonly weight?: number; readonly drawFactor?: number },
+  plan: {
+    readonly session: string | null;
+    readonly probe: string | null;
+    readonly unselected: string | null;
+    readonly named: (id: string) => boolean;
+    readonly steered: readonly string[];
+    readonly weight?: number;
+    readonly drawFactor?: number;
+    readonly spillover?: boolean;
+    readonly declineRate?: number;
+  },
 ): string[] {
   const reasons: string[] = [];
   if (plan.session === id) reasons.push("session");
@@ -447,6 +457,8 @@ export function planReasons(
   if (plan.named(id)) reasons.push("order");
   if (plan.steered.includes(id)) reasons.push("account_block_steered");
   if (plan.weight !== undefined && plan.weight !== 1) reasons.push(`preference:${plan.weight}`);
+  if (plan.spillover === true) reasons.push(DECLINE_SPILLOVER_REASON);
   if (plan.drawFactor !== undefined && plan.drawFactor < 1) reasons.push(`decline_factor:${plan.drawFactor.toFixed(3)}`);
+  if (plan.declineRate !== undefined && plan.declineRate > 0) reasons.push(`decline_rate:${plan.declineRate.toFixed(3)}`);
   return reasons;
 }

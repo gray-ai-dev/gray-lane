@@ -2,6 +2,7 @@
 // entry's record"): only what may leave the CVM, the rest null. lane-wire's index message holds a record of exactly
 // this shape; the server's request_log/routing_build.rs is the same, for the `request-routing` vectors.
 
+import { isPriceOverflowDisclosureReason } from "@gray/attest/price-guard";
 import { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type RequestedSort } from "./utility-types.ts";
 import {
   FAILOVER_PRICE_MULTIPLE_THRESHOLD,
@@ -18,6 +19,7 @@ import {
   ROUTING_SKIP_REASONS,
   type OpsRequestRouting,
   type PreferenceLevel,
+  type PriceOverflowDisclosureReason,
   type RequestRoutingRecord,
   type RoutingChecks,
   type RoutingDispatchPermitReason,
@@ -121,6 +123,7 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     ...poolFallbackOnly(record.pool_fallback),
     ...poolRefusalOnly(record.pool_refusal),
     ...failoverPriceMultipleOnly(record.failover_price_multiple),
+    ...priceGuardOnly(record.price_guard_reason, record.price_guard_multiple),
     ...exploreOnly(record.explore, record.head_reason),
     ...preferenceSummaryOnly(record.preference_summary),
     ...clientRetryingOnly(record.client_retrying),
@@ -131,6 +134,19 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
 /** Failover price ratio (> 1.1): dimensionless ratio of served vs initial attempted route cost; nothing of request content. */
 function failoverPriceMultipleOnly(multiple: number | undefined): { readonly failover_price_multiple?: number } {
   return typeof multiple === "number" && Number.isFinite(multiple) && multiple > FAILOVER_PRICE_MULTIPLE_THRESHOLD ? { failover_price_multiple: multiple } : {};
+}
+
+/**
+ * Closed-vocabulary price-guard disclosure (`official_reference_anchor` | `price_overflow_allowed`) paired with the
+ * dimensionless served-vs-floor ratio (> 1): zero request content, zero raw prices, zero endpoint IDs.
+ */
+function priceGuardOnly(
+  reason: PriceOverflowDisclosureReason | undefined,
+  multiple: number | undefined,
+): { readonly price_guard_reason?: PriceOverflowDisclosureReason; readonly price_guard_multiple?: number } {
+  if (!isPriceOverflowDisclosureReason(reason)) return {};
+  if (typeof multiple !== "number" || !Number.isFinite(multiple) || multiple <= 1) return {};
+  return { price_guard_reason: reason, price_guard_multiple: multiple };
 }
 
 /**

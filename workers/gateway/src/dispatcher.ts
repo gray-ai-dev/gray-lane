@@ -36,14 +36,25 @@ import {
   upstreamUnavailable,
   waitMs,
 } from "@gray/errors";
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { answeredFailure, type BlockLease, type BlockPass, type Outcome as EndpointOutcome, type PermitToken, type RefusalClass, type RefusalReason, type RetryRefusal } from "@gray/endpoint";
 import { requestLimit, requestLimitSource } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
 import { bodyTooLarge } from "./body.ts";
 import type { ShardChoice } from "./endpoints.ts";
+import {
+  canChooseAttempt,
+  createFailoverState,
+  isTerminalFailoverState,
+  reduceFailover,
+  type FailoverEvent,
+  type FailoverMachineState,
+  type FailoverState,
+} from "./failover-machine.ts";
 import { LARGE_BODY_RETRY_AFTER_SECONDS, stackPeerCapacityError } from "./lane/body-limits.ts";
 import { BEDROCK_REQUEST_UNSUPPORTED } from "./lane/bedrock/route.ts";
 import type { DispatchSkipLabel } from "./lane/dispatch-reasons.ts";
+import { laneSafeLog } from "./lane/hooks.ts";
 import type { Route } from "./routes.ts";
 import type { Selection } from "./sinks.ts";
 
@@ -552,6 +563,7 @@ export const PROLONGED_UNAVAILABLE_MESSAGE = "This model is currently unavailabl
 
 /** What a request's attempts have been so far (`Tried`). */
 export class Tried {
+  private readonly failover: () => FailoverMachineState;
   readonly sent: Sent[] = [];
   /** Routes passed over without an attempt: not asked again within the request. */
   readonly passed = new Set<string>();
@@ -580,18 +592,34 @@ export class Tried {
   /** The cold passes made before any attempt was sent, in order (read only by `Dispatcher.coldPass`). */
   readonly coldPasses: ColdPass[] = [];
   readonly operators = new Map<string, OperatorTries>();
-  /** Upstream attempts sent. */
-  attempts = 0;
-  /** Pre-dial `relay_declined` / `relay_pacing_declined` attempts (zero vendor contact). */
-  declinedAttempts = 0;
   /** Second opinions sent through their gate. */
   secondOpinions = 0;
-  /** The latest attempt followed a refusal of the request: after it at most one more attempt goes. */
-  followedRefusal = false;
-  /** The latest attempt of a `no_work_proven` request followed a failure that may have done work. */
-  followedWork = false;
   /** A failure so far may have done work upstream. */
   possibleWork = false;
+
+  constructor(failover: () => FailoverMachineState) {
+    this.failover = failover;
+  }
+
+  /** Upstream attempts sent (projected directly from the canonical failover state machine). */
+  get attempts(): number {
+    return this.failover().attempts;
+  }
+
+  /** Pre-dial `relay_declined` / `relay_pacing_declined` attempts (zero vendor contact). */
+  get declinedAttempts(): number {
+    return this.failover().declinedAttempts;
+  }
+
+  /** The latest attempt followed a refusal of the request: after it at most one more attempt goes. */
+  get followedRefusal(): boolean {
+    return this.failover().followedRefusal;
+  }
+
+  /** The latest attempt of a `no_work_proven` request followed a failure that may have done work. */
+  get followedWork(): boolean {
+    return this.failover().followedWork;
+  }
   /** The class of every failure so far and its exhausted-route verdict entry. */
   readonly classes: Class[] = [];
   readonly failures: ExhaustedAttemptFailure[] = [];
@@ -886,9 +914,37 @@ export interface PassFacts {
   readonly param?: string;
 }
 
+/** Closed, content-free structured log shape emitted when a failover reducer rejects an illegal transition in production. */
+export interface FailoverInvariantLogEntry {
+  readonly level: "warn";
+  readonly event: "failover_invariant_violation";
+  readonly stage: FailoverState;
+  readonly code: FailoverEvent["kind"];
+  readonly reason: string;
+  readonly attempt: number;
+}
+
+/** Optional `Dispatcher` runtime controls (early-probe carry-over and invariant-violation handling). */
+export interface DispatcherOptions {
+  readonly earlyProbeUsed?: boolean;
+  /** `"throw"` fails loud (default under Vitest); `"log"` emits one closed lane-safe warn line and preserves bookkeeping (production default). */
+  readonly invariantMode?: "throw" | "log";
+  /** Optional sink receiving the `laneSafeLog`-filtered invariant entry in `"log"` mode instead of writing to stderr. */
+  readonly onInvariantLog?: (entry: FailoverInvariantLogEntry) => void;
+}
+
+function isVitestRuntime(): boolean {
+  const proc = (globalThis as { readonly process?: { readonly env?: Record<string, string | undefined> } }).process;
+  return proc?.env?.VITEST === "true" || proc?.env?.VITEST === "1";
+}
+
 export class Dispatcher {
   readonly plan: DispatchPlan;
-  readonly tried = new Tried();
+  /** Single canonical owner of this dispatch's failover lifecycle state (`failover-machine.ts`). */
+  private failover: FailoverMachineState;
+  private readonly invariantMode: "throw" | "log";
+  private readonly onInvariantLog: ((entry: FailoverInvariantLogEntry) => void) | undefined;
+  readonly tried: Tried;
   /** The last failure, and what the client is told if nothing gets past it. */
   last: { readonly outcome: Outcome; readonly error: ApiError } | null = null;
   /**
@@ -905,33 +961,16 @@ export class Dispatcher {
   readonly dryPools = new Set<string>();
   /** The last failure was a refusal of the request, not after tool-call ids its route cannot be expected to know. */
   refused = false;
-  /** How the attempt in flight was chosen after a failure. */
-  current: Next = "none";
-  /** Why no further attempt went, once the dispatcher gave up. */
-  stopped: Stop | null = null;
   /** A refusal held while another attempt may still take the request. */
   held: HeldRefusal | null = null;
+  /** Prior `tried.sent` entry displaced by `sent()` for the same endpoint, restored by `unsend()`. */
+  private replacedSent: { readonly endpointId: string; readonly index: number; readonly entry: Sent } | null = null;
   /**
    * The next attempt goes to another operator (tier A, or its steered last resort) or none does: no repeat at an
    * operator already tried, not even a second opinion. Set by the lane entry for the one attempt after a vendor's 400
    * of a body a relay's software changed (`InferenceRun.relayChangeRefused`).
    */
   otherOperatorsOnly = false;
-  /** The attempt in flight is a second opinion through its refusal's gate. */
-  private gated = false;
-  /** State captured right before `going`/`sent`, restored by `unsend` if the attempt is refused locally before dialing. */
-  private beforeGoing: {
-    readonly followedRefusal: boolean;
-    readonly followedWork: boolean;
-    readonly current: Next;
-    readonly gated: boolean;
-    readonly heldFollowed: boolean;
-    readonly heldSameOperator: boolean;
-  } | null = null;
-  /** True between a direct `going(next)` call and its paired `sent(route, next)` call so `sent` keeps `going`'s snapshot. */
-  private goingCaptured = false;
-  /** Prior `tried.sent` entry displaced by `sent` for the same endpoint, restored by `unsend`. */
-  private replacedSent: { readonly endpointId: string; readonly index: number; readonly entry: Sent } | null = null;
   /**
    * When `plan.lockOperatorOnDial` is true (the request carries opaque provider-bound state), the
    * operator of the first attempt that actually dialed an upstream vendor (not `unsent`, `declined`,
@@ -974,10 +1013,96 @@ export class Dispatcher {
   /** What the decisions read of the routes beyond the plan (`planView` unless a replay states it). */
   readonly view: DispatchView;
 
-  constructor(plan: DispatchPlan, view: DispatchView = planView(plan)) {
+  constructor(
+    plan: DispatchPlan,
+    view: DispatchView = planView(plan),
+    options: DispatcherOptions = {},
+  ) {
     this.plan = plan;
     this.view = view;
+    this.invariantMode = options.invariantMode ?? (isVitestRuntime() ? "throw" : "log");
+    this.onInvariantLog = options.onInvariantLog;
+    this.failover = createFailoverState(plan.retry.maxAttempts, options);
+    this.tried = new Tried(() => this.failover);
     this.steeredAway = new Map(plan.steered);
+  }
+
+  /**
+   * Surfaces a rejected reducer transition without silently dropping bookkeeping: throws in `"throw"` mode
+   * (default under Vitest) and emits one closed `laneSafeLog`-filtered warning line in `"log"` mode (production).
+   */
+  private reportInvariantViolation(event: FailoverEvent["kind"], reason: string): void {
+    const phase = this.failover.phase;
+    if (this.invariantMode === "throw") {
+      throw new Error(`failover_invariant_violation: event=${event} phase=${phase} reason=${reason}`);
+    }
+    const entry: FailoverInvariantLogEntry = {
+      level: "warn",
+      event: "failover_invariant_violation",
+      stage: phase,
+      code: event,
+      reason,
+      attempt: this.failover.attempts,
+    };
+    if (this.onInvariantLog !== undefined) {
+      this.onInvariantLog(laneSafeLog(entry));
+    } else {
+      emitStructuredLog(laneSafeLog(entry), { stream: "warn" });
+    }
+  }
+
+  /** Immutable snapshot of the canonical failover lifecycle state machine. */
+  get failoverState(): FailoverMachineState {
+    return this.failover;
+  }
+
+  /** How the attempt in flight was chosen after a failure. */
+  get current(): Next {
+    return this.failover.current;
+  }
+
+  /** Why no further attempt went, once the dispatcher gave up. */
+  get stopped(): Stop | null {
+    return this.failover.stop;
+  }
+
+  /** Endpoint id currently armed for the single `early_probe_after_decline`, or null. */
+  get earlyProbeEndpoint(): string | null {
+    return this.failover.earlyProbeEndpoint;
+  }
+
+  /** Whether this request has already consumed its single `early_probe_after_decline`. */
+  get earlyProbeUsed(): boolean {
+    return this.failover.earlyProbeUsed;
+  }
+
+  /** Endpoint id whose `early_probe_after_decline` permit was granted by the root, or null. */
+  get earlyProbeTried(): string | null {
+    return this.failover.earlyProbeTried;
+  }
+
+  /** Arms the request's single `early_probe_after_decline` for `endpointId` via `reduceFailover`; false if refused. */
+  armEarlyProbe(endpointId: string, resting: boolean): boolean {
+    const res = reduceFailover(this.failover, { kind: "arm_early_probe", endpointId, resting });
+    if (!res.accepted) return false;
+    this.failover = res.state;
+    return true;
+  }
+
+  /** Records the root's grant/refusal for the currently armed `early_probe_after_decline` route. */
+  consumeEarlyProbe(endpointId: string, granted: boolean): boolean {
+    const res = reduceFailover(this.failover, { kind: "consume_early_probe", endpointId, granted });
+    if (!res.accepted) return false;
+    this.failover = res.state;
+    return true;
+  }
+
+  /** Abandons an armed/granted-but-unsent early probe, returning to `declined` while keeping `earlyProbeUsed` true. */
+  abandonEarlyProbe(): boolean {
+    const res = reduceFailover(this.failover, { kind: "abandon_early_probe" });
+    if (!res.accepted) return false;
+    this.failover = res.state;
+    return true;
   }
 
   /** Whether `route` is a supplier's whose account-block gate holds the request off: it goes after every other route and every repeat (`steered`). */
@@ -1038,6 +1163,7 @@ export class Dispatcher {
    * is what the client is told when no attempt went at all.
    */
   holdOff(route: Route, block: AccountBlock, lastResort: boolean): void {
+    if (this.failover.phase === "probing" && !this.failover.inFlight) this.abandonEarlyProbe();
     this.steeredAway.set(route.record.operator, block);
     if (lastResort) this.heldOffBy = block;
   }
@@ -1435,10 +1561,13 @@ export class Dispatcher {
 
   /** The tier of the next attempt, or why none may go (`choose`). */
   choose(): Chosen {
+    if (isTerminalFailoverState(this.failover.phase)) {
+      return { kind: "stop", stop: this.failover.stop ?? "invariant" };
+    }
     const plan = this.plan;
     const tried = this.tried;
     const first = tried.attempts === 0;
-    if (tried.attempts >= plan.retry.maxAttempts) return { kind: "stop", stop: "attempts" };
+    if (!canChooseAttempt(this.failover)) return { kind: "stop", stop: "attempts" };
     const last = this.last?.outcome;
     if (!first && tried.followedRefusal) return { kind: "stop", stop: "held_refusal" };
     if (!first && tried.followedWork) return { kind: "stop", stop: "possible_work" };
@@ -1608,6 +1737,21 @@ export class Dispatcher {
     return skip === null ? "no_route" : stopOfSkip(skip);
   }
 
+  /** Settles an idle early probe or an in-flight/prepared attempt being passed over without `unsend`. */
+  private settlePassedIfInFlight(): void {
+    if (this.failover.phase === "probing" && !this.failover.inFlight) {
+      this.abandonEarlyProbe();
+    } else if (this.failover.inFlight || this.failover.beforeGoing !== null) {
+      const settled = reduceFailover(this.failover, { kind: "settle_passed" });
+      if (settled.accepted) {
+        this.failover = settled.state;
+      } else {
+        this.reportInvariantViolation("settle_passed", settled.reason ?? "rejected");
+        this.failover = { ...this.failover, inFlight: false, gated: false, earlyProbeEndpoint: null, beforeGoing: null };
+      }
+    }
+  }
+
   /**
    * `route` is passed over without an attempt, for `label` (`pass`): why no attempt follows from here, rather than a
    * repeat that could not go before it. `facts` says whether its permit was
@@ -1616,6 +1760,7 @@ export class Dispatcher {
    * (retry.rs `Dispatcher::pass`), and a plan passed without facts is the server's.
    */
   pass(route: Route, label: string, facts: PassFacts = { borrowing: false, shard: null }): void {
+    this.settlePassedIfInFlight();
     this.tried.passed.add(route.record.endpointId);
     if (label === "capacity") this.tried.capacityPassed.add(route.record.endpointId);
     if (label === BEDROCK_REQUEST_UNSUPPORTED) {
@@ -1628,8 +1773,6 @@ export class Dispatcher {
     this.tried.skipped(label, pool);
     if (!this.hasNonDeclinedAttempt() && isColdPass(label, facts.borrowing)) this.tried.coldPasses.push({ route, shard: facts.shard, why: facts.why ?? label, elsewhere: facts.elsewhere === true });
     this.stall = null;
-    this.beforeGoing = null;
-    this.goingCaptured = false;
     this.replacedSent = null;
   }
 
@@ -1642,10 +1785,9 @@ export class Dispatcher {
    * before it stays why nothing more goes (`stall`): the server's ranking never chose it, so no `pass` came after.
    */
   leaveOut(route: Route): void {
+    this.settlePassedIfInFlight();
     this.tried.passed.add(route.record.endpointId);
     this.tried.circuitPassed = true;
-    this.beforeGoing = null;
-    this.goingCaptured = false;
     this.replacedSent = null;
   }
 
@@ -1759,40 +1901,38 @@ export class Dispatcher {
     this.tried.tries(operator).waits += 1;
   }
 
-  private captureBeforeGoing(): void {
-    const tried = this.tried;
-    this.beforeGoing = {
-      followedRefusal: tried.followedRefusal,
-      followedWork: tried.followedWork,
-      current: this.current,
-      gated: this.gated,
-      heldFollowed: this.held?.followed ?? false,
-      heldSameOperator: this.held?.sameOperator ?? false,
-    };
-  }
-
-  private applyGoing(next: Next): void {
-    const tried = this.tried;
-    tried.followedRefusal = this.refused;
-    tried.followedWork = this.plan.scope === "no_work_proven" && this.last !== null && possibleWork(this.last.outcome);
-    this.current = next;
-    this.gated = next === "second_opinion";
-    if (this.held !== null) {
-      this.held.followed = true;
-      this.held.sameOperator = next !== "other_operator";
-    }
-  }
-
   /**
    * The attempt chosen as `next` is about to go (`going`): whether it follows a refusal, or for a request that
    * must prove no work was done a failure that may have done work, as the next choice reads it (and its bound,
-   * `followsTimeout`); a refusal held for it is followed. Always captures a fresh pre-attempt snapshot so a prior
-   * attempt that ended in `pass` (e.g. `not_official`) can never leak stale state into a later `unsend`.
+   * `followsTimeout`); a refusal held for it is followed. Again by `sent`, which preserves the pre-going snapshot.
    */
   going(next: Next): void {
-    this.captureBeforeGoing();
-    this.goingCaptured = true;
-    this.applyGoing(next);
+    const afterRefusal = this.refused;
+    const afterPossibleWork = this.plan.scope === "no_work_proven" && this.last !== null && possibleWork(this.last.outcome);
+    const res = reduceFailover(this.failover, {
+      kind: "prepare_dial",
+      next,
+      afterRefusal,
+      afterPossibleWork,
+    });
+    if (res.accepted) {
+      this.failover = res.state;
+    } else {
+      this.reportInvariantViolation("prepare_dial", res.reason ?? "rejected");
+      this.failover = {
+        ...this.failover,
+        followedRefusal: afterRefusal,
+        followedWork: afterPossibleWork,
+        current: next,
+        gated: next === "second_opinion",
+        heldFollowed: this.failover.heldRefusalActive ? true : this.failover.heldFollowed,
+        heldSameOperator: this.failover.heldRefusalActive ? next !== "other_operator" : this.failover.heldSameOperator,
+      };
+    }
+    if (this.held !== null) {
+      this.held.followed = this.failover.heldFollowed;
+      this.held.sameOperator = this.failover.heldSameOperator;
+    }
   }
 
   /**
@@ -1800,10 +1940,35 @@ export class Dispatcher {
    * must prove no work was done a failure that may have done work, when the last failure was one.
    */
   sent(route: Route, next: Next): void {
+    const afterRefusal = this.refused;
+    const afterPossibleWork = this.plan.scope === "no_work_proven" && this.last !== null && possibleWork(this.last.outcome);
+    const res = reduceFailover(this.failover, {
+      kind: "dispatch_attempt",
+      next,
+      afterRefusal,
+      afterPossibleWork,
+    });
+    if (res.accepted) {
+      this.failover = res.state;
+    } else {
+      this.reportInvariantViolation("dispatch_attempt", res.reason ?? "rejected");
+      this.failover = {
+        ...this.failover,
+        inFlight: true,
+        attempts: this.failover.attempts + 1,
+        followedRefusal: afterRefusal,
+        followedWork: afterPossibleWork,
+        current: next,
+        gated: next === "second_opinion",
+        heldFollowed: this.failover.heldRefusalActive ? true : this.failover.heldFollowed,
+        heldSameOperator: this.failover.heldRefusalActive ? next !== "other_operator" : this.failover.heldSameOperator,
+      };
+    }
+    if (this.held !== null) {
+      this.held.followed = this.failover.heldFollowed;
+      this.held.sameOperator = this.failover.heldSameOperator;
+    }
     const tried = this.tried;
-    if (!this.goingCaptured) this.captureBeforeGoing();
-    this.goingCaptured = false;
-    this.applyGoing(next);
     const operator = route.record.operator;
     const at = tried.sent.findIndex((s) => s.route.record.endpointId === route.record.endpointId);
     if (at !== -1) {
@@ -1813,7 +1978,6 @@ export class Dispatcher {
       this.replacedSent = null;
     }
     tried.sent.push({ route, operator, outcome: null, unvouched: false, declined: false, skipSameRoute: false });
-    tried.attempts += 1;
     const tries = tried.tries(operator);
     if (next === "same_operator" || next === "same_route") tries.repeats += 1;
     else if (next === "second_opinion") {
@@ -1823,19 +1987,45 @@ export class Dispatcher {
   }
 
   /**
-   * Undoes `going(next)` + `sent(route, next)` when the attempt was refused locally before any bytes left the
-   * gateway (e.g. a Bedrock Converse dialect refusal), so zero-attempt predicates, repeat caps, and sibling-route
-   * selection treat the route as passed over rather than dialed.
+   * Undoes the in-flight `going` + `sent` for `route` when local pre-send validation refuses the dialect without
+   * dialing upstream (e.g. Bedrock `dialect_refused`, PR #3115): restores the pre-going failover snapshot cleanly
+   * so a held refusal's follow-up retry budget is never spent on an unsent route.
    */
   unsend(route: Route, next: Next): void {
+    const res = reduceFailover(this.failover, { kind: "unsend_attempt" });
     const tried = this.tried;
     const at = tried.sent.findIndex((s) => s.route.record.endpointId === route.record.endpointId && s.outcome === null);
+    if (res.accepted) {
+      this.failover = res.state;
+    } else {
+      this.reportInvariantViolation("unsend_attempt", res.reason ?? "rejected");
+      const snap = this.failover.beforeGoing;
+      this.failover = {
+        ...this.failover,
+        attempts: at !== -1 ? Math.max(0, this.failover.attempts - 1) : this.failover.attempts,
+        inFlight: false,
+        ...(snap === null
+          ? {}
+          : {
+              followedRefusal: snap.followedRefusal,
+              followedWork: snap.followedWork,
+              current: snap.current,
+              gated: snap.gated,
+              heldFollowed: snap.heldFollowed,
+              heldSameOperator: snap.heldSameOperator,
+            }),
+        beforeGoing: null,
+      };
+    }
+    if (this.held !== null) {
+      this.held.followed = this.failover.heldFollowed;
+      this.held.sameOperator = this.failover.heldSameOperator;
+    }
     if (at !== -1) {
       tried.sent.splice(at, 1);
       if (this.replacedSent !== null && this.replacedSent.endpointId === route.record.endpointId) {
         tried.sent.splice(Math.min(this.replacedSent.index, tried.sent.length), 0, this.replacedSent.entry);
       }
-      tried.attempts = Math.max(0, tried.attempts - 1);
       const tries = tried.operators.get(route.record.operator);
       if (tries !== undefined) {
         if (next === "same_operator" || next === "same_route") tries.repeats = Math.max(0, tries.repeats - 1);
@@ -1845,18 +2035,6 @@ export class Dispatcher {
         }
       }
     }
-    if (this.beforeGoing !== null) {
-      tried.followedRefusal = this.beforeGoing.followedRefusal;
-      tried.followedWork = this.beforeGoing.followedWork;
-      this.current = this.beforeGoing.current;
-      this.gated = this.beforeGoing.gated;
-      if (this.held !== null) {
-        this.held.followed = this.beforeGoing.heldFollowed;
-        this.held.sameOperator = this.beforeGoing.heldSameOperator;
-      }
-    }
-    this.beforeGoing = null;
-    this.goingCaptured = false;
     this.replacedSent = null;
   }
 
@@ -1952,8 +2130,8 @@ export class Dispatcher {
     this.lastPassable =
       !unvouched && !outcome.restoredTooLarge && (cls === "timeout" || cls === "server_error" || cls === "transport" || cls === "throttled" || cls === "connect" || cls === "answer_defect" || cls === "no_image");
     // A second opinion refused again pauses its gate (an account block included); one that failed on the provider's account changes nothing there.
-    const refusedAgain = this.gated && this.refused;
-    this.gated = false;
+    const refusedAgain = this.failover.gated && this.refused;
+    this.replacedSent = null;
     tried.classes.push(cls);
     const attemptFailure: ExhaustedAttemptFailure =
       cls === "throttled"
@@ -1979,12 +2157,11 @@ export class Dispatcher {
     tried.bedrockUnsupportedParam = null;
     tried.quotePassed = false;
     tried.otherPassed = false;
-    this.beforeGoing = null;
-    this.goingCaptured = false;
     this.replacedSent = null;
     this.stalled.clear();
     this.stall = null;
     let end: AttemptEnd;
+    let heldCreated = false;
     if (o.unsent === true) {
       // Gray's own wait, not the route's: neither its breaker nor its capacity counts it, and a probe's lease goes back as never sent.
       end = { outcome: { kind: "not_counted", reason: o.permit.probeId !== null ? "not_dispatched" : "gray_error" } };
@@ -2009,6 +2186,7 @@ export class Dispatcher {
       // before it is dropped: refused twice, the request was at fault, and neither route is held to it.
       const probe = o.permit.probeId !== null && o.permit.trial !== true;
       this.held = { operator: route.record.operator, route, attempt: o.attempt, permit: o.permit, retry: o.retry, refusal: error, sameOperator: false, block: outcome.accountBlock, followed: false, probe };
+      heldCreated = true;
       end = { outcome: { kind: "not_counted", reason: "request_refused" }, refusal: refusalClass(cls), ...(refusedAgain ? { refusedAgain: true } : {}), ...(probe ? { deferred: true } : {}) };
     } else {
       const answered = o.answered === true || answeredFailure(o.code);
@@ -2021,7 +2199,25 @@ export class Dispatcher {
       sent.declined = o.declined === true;
       sent.skipSameRoute = o.skipSameRoute === true || o.refusedPreDial === true;
     }
-    if (o.declined === true) tried.declinedAttempts += 1;
+    const failEvent: FailoverEvent = o.declined === true ? { kind: "record_decline" } : { kind: "record_vendor_failure", heldRefusal: heldCreated };
+    const reduced = reduceFailover(this.failover, failEvent);
+    if (reduced.accepted) {
+      this.failover = reduced.state;
+    } else {
+      this.reportInvariantViolation(failEvent.kind, reduced.reason ?? "rejected");
+      this.failover = {
+        ...this.failover,
+        declinedAttempts: o.declined === true ? this.failover.declinedAttempts + 1 : this.failover.declinedAttempts,
+        vendorAttempts: o.declined === true ? this.failover.vendorAttempts : this.failover.vendorAttempts + 1,
+        inFlight: false,
+        gated: false,
+        heldRefusalActive: heldCreated ? true : this.failover.heldRefusalActive,
+        heldFollowed: heldCreated ? false : this.failover.heldFollowed,
+        heldSameOperator: heldCreated ? false : this.failover.heldSameOperator,
+        earlyProbeEndpoint: null,
+        beforeGoing: null,
+      };
+    }
     this.last = { outcome, error };
     const dialed = o.unsent !== true && o.declined !== true && cls !== "connect";
     if (this.plan.lockOperatorOnDial === true && dialed && this.dialedOperator === null) {
@@ -2044,15 +2240,26 @@ export class Dispatcher {
 
   /** The answer of the attempt in flight committed: it is served, and no other attempt follows (`commit`). */
   commit(): void {
-    this.gated = false;
-    this.beforeGoing = null;
-    this.goingCaptured = false;
     this.replacedSent = null;
+    const res = reduceFailover(this.failover, { kind: "commit_served" });
+    if (res.accepted) {
+      this.failover = res.state;
+    } else {
+      this.reportInvariantViolation("commit_served", res.reason ?? "rejected");
+      this.failover = { ...this.failover, inFlight: false, gated: false, earlyProbeEndpoint: null, beforeGoing: null };
+    }
   }
 
   /** No further attempt goes, for `stop` (`stop`): the dispatcher gives up. */
   stop(stop: Stop): void {
-    this.stopped = stop;
+    this.replacedSent = null;
+    const res = reduceFailover(this.failover, { kind: "stop_refused", stop });
+    if (res.accepted) {
+      this.failover = res.state;
+    } else {
+      this.reportInvariantViolation("stop_refused", res.reason ?? "rejected");
+      this.failover = { ...this.failover, stop, inFlight: false, gated: false, earlyProbeEndpoint: null, beforeGoing: null };
+    }
   }
 
   /**

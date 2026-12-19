@@ -101,6 +101,9 @@ export const DARK_POOL_MODES = ["off", "on"] as const;
 /** DEBT_MODE's values: `auto` turns debt mode on for the workspaces DEBT_MODE_WORKSPACES lists. */
 export const DEBT_MODES = ["off", "auto"] as const;
 export type DebtMode = (typeof DEBT_MODES)[number];
+/** ROUTING_CONGESTION_MODE's values: isolate-local SoftCapacity congestion pricing switch (`off` by default everywhere). */
+export const ROUTING_CONGESTION_MODES = ["off", "redraw_only", "all"] as const;
+export type RoutingCongestionMode = (typeof ROUTING_CONGESTION_MODES)[number];
 
 /** Why a workspace list (`none`, `*`, or comma-separated workspace ids) is malformed; null when it is well formed. */
 export function workspaceListProblem(value: string): string | null {
@@ -2831,6 +2834,21 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "every entry replica run v2.5.",
   },
   {
+    name: "ROUTING_CONGESTION_MODE",
+    key: "routingCongestionMode",
+    workers: ["gateway"],
+    type: "enum",
+    values: ROUTING_CONGESTION_MODES,
+    default: "off",
+    source:
+      "Congestion-priced utility routing rollout switch (2026-12-19, PR #3122): off by default everywhere so " +
+      "gateway routing stays byte-identical to legacy DeclineMemory until explicitly enabled (`redraw_only` for " +
+      "session redraws after pre-dial declines, or `all` once the 7-day replay decision bar passes).",
+    doc:
+      "Whether isolate-local SoftCapacity congestion pricing runs in utility ranking: `off` (default, legacy " +
+      "DeclineMemory only), `redraw_only` (only on session redraws after a pre-dial decline), or `all` (every ranking).",
+  },
+  {
     name: "VIDEO_POLL_INTERVAL_MS",
     key: "videoPollIntervalMs",
     workers: ["gateway"],
@@ -4098,6 +4116,8 @@ export interface GatewayConfig {
   readonly lanePrivatePools: "off" | "on";
   /** LANE_VIDEO_V25_WIRE: whether gateway/entry writers emit Video Protocol v2.5 fields on `video.put` / `video.update`. */
   readonly laneVideoV25Wire: "off" | "on";
+  /** ROUTING_CONGESTION_MODE: isolate-local SoftCapacity congestion pricing switch (`off` by default everywhere). */
+  readonly routingCongestionMode: RoutingCongestionMode;
   readonly videoPollIntervalMs: number;
   readonly videoPollMinMs: number;
   readonly videoJobTtlSeconds: number;

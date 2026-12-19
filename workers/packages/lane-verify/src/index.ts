@@ -141,6 +141,11 @@ export {
   type TemplateText,
   type VerifyResponseReceiptOptions,
 } from "./receipt.ts";
+export {
+  PRICE_OVERFLOW_DISCLOSURE_REASONS,
+  type PriceOverflowDisclosureReason,
+  type ReceiptPriceGuard,
+} from "@gray/attest";
 export { isWholeJsonBody, readStreamEnd, type StreamEnd } from "./response-end.ts";
 export { LANE_ORIGIN_HEADER, readLaneOrigin, type LaneOriginRead } from "./lane-origin.ts";
 export {

@@ -183,6 +183,10 @@ type stackObservation struct {
 	// limit. Rejected: dropping the count's whole observation (a revoked or dead credential would stay unseen
 	// until a paying request found it), and skipping every 429 rule (it would drop the billing hold).
 	countTokens bool
+	// source separates relay traffic from S44 account tests, retests, and confirm probes (stack_auth_state.go).
+	source obsSource
+	// dispatchedAt is when the upstream request left egress (used to collapse concurrent 401 bursts into one event).
+	dispatchedAt time.Time
 }
 
 // newObservation reads one answer: its windows always, its classification and stated end when it is not 2xx.
@@ -208,49 +212,52 @@ func (r coolingRule) coolEnd(o stackObservation, nowMS int64) int64 {
 
 // runRulesLocked applies the rules to one answer (S38): the first status rule that matches a vendor error makes
 // its entry, then every window rule whose window this answer reports at or past its percent. It reports whether
-// an entry did not fit (stack_cooling_full).
+// an entry did not fit (stack_cooling_full) and any post-unlock auth side effect.
 //
 // Two rules are fixed and come before the document's:
 //   - an answer that says the call's upstream model does not exist (stackModelGone) holds the account for that model
 //     until a test of it passes or its credential is replaced. The document cannot say it, since its rules match a
 //     status and a vendor code and read no model.
-//   - a 401 token_revoked on an OAuth access token (oauthRevokedLocked) cools the account rather than holding it: the
-//     vendor revoked that access token, and the account's refresh token usually still works. It is the `restricted`
-//     hold when the account cannot recover by itself (refreshRefused, revokedHold). The document cannot say it,
-//     since a rule reads neither the token proxy's refusals nor a retest's.
-func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool) {
+//   - an OAuth access token's 401 (auth class or token_revoked) and 2xx answers pass through the canonical auth state
+//     machine (stack_auth_state.go stepAuthState), which confirms isolated 401s off-path, nudges a bounded refresh,
+//     and escalates unrecoverable logins to held_auth.
+func (h *stackHealth) runRulesLocked(o stackObservation, caps authAccountCaps, now time.Time) (full bool, eff authEffect) {
 	if h.mode == coolingOff {
-		return false
+		return false, authEffect{}
 	}
-	switch {
-	case o.status < 400:
-	case o.modelGone:
-		entry := &coolingEntry{kind: coolingHold, ruleID: stackModelGoneRule, class: o.answer.class, vendorCode: o.answer.vendorCode,
-			clears: coolingClears{credential: true, test: true}}
-		full = h.makeEntryLocked(entry, o, "model", nowMS) || full
-	case o.status == http.StatusUnauthorized && o.answer.vendorCode == codeTokenRevoked && o.credentialType == "oauth_access_token":
-		full = h.oauthRevokedLocked(o, nowMS) || full
-	default:
-		for _, rule := range h.rules {
-			if !rule.matches(o) {
-				continue
-			}
-			if o.countTokens && o.status == http.StatusTooManyRequests && rule.action == coolingCool {
-				// A count's 429 is the count limit's (stackObservation.countTokens): the first match decides, and makes nothing.
+	nowMS := now.UnixMilli()
+	handled, authFull, authEff := h.observeOAuthAuthLocked(o, caps, now)
+	full = full || authFull
+	eff = authEff
+	if !handled {
+		switch {
+		case o.status < 400:
+		case o.modelGone:
+			entry := &coolingEntry{kind: coolingHold, ruleID: stackModelGoneRule, class: o.answer.class, vendorCode: o.answer.vendorCode,
+				clears: coolingClears{credential: true, test: true}}
+			full = h.makeEntryLocked(entry, o, "model", nowMS) || full
+		default:
+			for _, rule := range h.rules {
+				if !rule.matches(o) {
+					continue
+				}
+				if o.countTokens && o.status == http.StatusTooManyRequests && rule.action == coolingCool {
+					// A count's 429 is the count limit's (stackObservation.countTokens): the first match decides, and makes nothing.
+					break
+				}
+				entry := &coolingEntry{kind: rule.action, ruleID: rule.id, class: o.answer.class, vendorCode: o.answer.vendorCode,
+					clears: rule.clears}
+				if rule.action == coolingCool {
+					entry.untilMS = rule.coolEnd(o, nowMS)
+				}
+				full = h.makeEntryLocked(entry, o, rule.scope, nowMS) || full
 				break
 			}
-			entry := &coolingEntry{kind: rule.action, ruleID: rule.id, class: o.answer.class, vendorCode: o.answer.vendorCode,
-				clears: rule.clears}
-			if rule.action == coolingCool {
-				entry.untilMS = rule.coolEnd(o, nowMS)
-			}
-			full = h.makeEntryLocked(entry, o, rule.scope, nowMS) || full
-			break
 		}
 	}
 	if o.countTokens {
 		// A count's windows are the count limit's (stackObservation.countTokens).
-		return full
+		return full, eff
 	}
 	for _, rule := range h.windowRules {
 		var resetS uint64
@@ -269,71 +276,71 @@ func (h *stackHealth) runRulesLocked(o stackObservation, nowMS int64) (full bool
 			full = h.makeEntryLocked(entry, o, scope, nowMS) || full
 		}
 	}
-	return full
+	return full, eff
 }
 
-// oauthRevokedRest is how long a revoked OAuth access token cools its account: the oauth_auth default's 600 s, long
-// enough for the relay's program to renew the token, which then retests the account (stack_retest.go).
-const oauthRevokedRest = 600 * time.Second
-
-// oauthRevokedLocked is the fixed rule for a 401 token_revoked on an OAuth access token: it cools the account (rule
-// oauth_auth, oauthRevokedRest; a passing test or a new credential clears it) rather than holding it. The vendor
-// revoked that access token, and the account's refresh token usually still works. It holds the account as the
-// `restricted` rule would at once when the token proxy already saw the vendor refuse this credential's refresh
-// (refreshRefused), and later when the account cannot recover by itself (promoteRevokedLocked).
-func (h *stackHealth) oauthRevokedLocked(o stackObservation, nowMS int64) (full bool) {
-	clears := coolingClears{credential: true, test: true}
-	if h.refusedRefresh[o.account] {
-		entry := &coolingEntry{kind: coolingHold, ruleID: stackRestrictedRule, class: o.answer.class, vendorCode: o.answer.vendorCode, clears: clears}
-		return h.makeEntryLocked(entry, o, "account", nowMS)
-	}
-	entry := &coolingEntry{kind: coolingCool, ruleID: stackOAuthAuthRule, class: o.answer.class, vendorCode: o.answer.vendorCode,
-		clears: clears, untilMS: nowMS + oauthRevokedRest.Milliseconds()}
-	return h.makeEntryLocked(entry, o, "account", nowMS)
-}
-
-// refreshRefused is the token proxy's word that the vendor refused the account's refresh token (stack_login.go
-// recordLogin). The account is remembered as such until its token is renewed (tokenRenewed) or its credential,
-// generation or hash changes (tableChangedLocked), so a revoked access token answered before or after the refusal
-// holds it either way; a cool on a revoked token it already has becomes the hold now. Reports whether it held one.
+// refreshRefused routes a vendor refresh-token refusal through the canonical auth state machine (stack_auth_state.go).
+// Called from stackOps.recordLogin under o.mu (h.mu is a leaf lock). Reports whether the account is now held.
 func (h *stackHealth) refreshRefused(account string, nowMS int64) bool {
+	now := time.UnixMilli(nowMS)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.refusedRefresh == nil {
-		h.refusedRefresh = map[string]bool{}
-	}
-	h.refusedRefresh[account] = true
-	return h.promoteRevokedLocked(account, nowMS)
+	st := h.authStateLocked(account)
+	prev := st.state
+	act := stepAuthState(st.state, authEventRefreshRefused, authInput{refreshRefused: true, postRefresh: st.postRefresh, unconfirmedStreak: st.unconfirmedStreak, graceCycles: st.graceCycles})
+	h.applyAuthActionLocked(account, st, act, stackObservation{account: account}, now)
+	return act.next == authStateHeldAuth && prev != authStateHeldAuth
 }
 
-// tokenRenewed forgets a refused refresh once a token call installed a new token family for the account.
+// tokenRenewed routes a newly installed token family through the canonical auth state machine (stack_auth_state.go).
+// Called from stackOps.installLoginFamilyLocked under o.mu (h.mu is a leaf lock).
 func (h *stackHealth) tokenRenewed(account string) {
+	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.refusedRefresh, account)
+	st := h.authStateLocked(account)
+	act := stepAuthState(st.state, authEventRefreshOK, authInput{postRefresh: st.postRefresh, unconfirmedStreak: st.unconfirmedStreak, graceCycles: st.graceCycles})
+	h.applyAuthActionLocked(account, st, act, stackObservation{account: account}, now)
 }
 
-// revokedHold makes the account's cool on a revoked access token the `restricted` hold when a retest with a renewed
-// token was answered token_revoked too (stack_retest.go). Reports whether it held the account.
+// authResign clears an account's auth hold/cool on explicit re-sign when no retest can run.
+// Called under o.mu (h.mu is a leaf lock).
+func (h *stackHealth) authResign(account string) {
+	now := h.now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.authResignLocked(account, now)
+}
+
+// revokedHold promotes an active auth_grace or post-refresh serving account to held_auth when a
+// post-refresh probe fails with 401. Reports whether it transitioned the account to held_auth.
 func (h *stackHealth) revokedHold(account string, nowMS int64) bool {
+	now := time.UnixMilli(nowMS)
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.promoteRevokedLocked(account, nowMS)
-}
-
-// promoteRevokedLocked turns the account's live cool on a revoked access token (oauthRevokedLocked) into the
-// `restricted` hold, cleared by a new credential or a passing test. Any other entry, and an account without one, is
-// left alone.
-func (h *stackHealth) promoteRevokedLocked(account string, nowMS int64) bool {
-	key := coolingKey{account, ""}
-	old := h.entries[key]
-	if old == nil || old.ruleID != stackOAuthAuthRule || old.vendorCode != codeTokenRevoked || old.ended(nowMS) {
+	st := h.auth[account]
+	if st == nil {
+		h.mu.Unlock()
 		return false
 	}
-	hold := *old
-	hold.kind, hold.untilMS, hold.ruleID, hold.setMS = coolingHold, 0, stackRestrictedRule, nowMS
-	h.entries[key] = &hold
-	return true
+	switch {
+	case st.state == authStateAuthGrace:
+		key := coolingKey{account, ""}
+		if old := h.entries[key]; old == nil || old.ended(nowMS) {
+			h.mu.Unlock()
+			return false
+		}
+	case st.state == authStateServing && st.postRefresh:
+	default:
+		h.mu.Unlock()
+		return false
+	}
+	act := stepAuthState(st.state, authEventProbe401, authInput{postRefresh: true, unconfirmedStreak: st.unconfirmedStreak})
+	_, eff := h.applyAuthActionLocked(account, st, act, stackObservation{account: account}, now)
+	h.mu.Unlock()
+	if eff.any() {
+		h.dispatchAuthEffects([]authEffect{eff})
+	}
+	return act.next == authStateHeldAuth
 }
 
 // proxyReset rests a proxied account after a call it carried ended vendor_reset with no answer
@@ -419,7 +426,12 @@ func (h *stackHealth) setEntryLocked(e *coolingEntry, nowMS int64) (full bool) {
 	}
 	if e.model != "" {
 		if h.modelEntries >= stackCoolingModelMax || h.modelPerAccount[e.account] >= stackCoolingAccountMax-1 {
-			h.sweepLocked(nowMS)
+			// Model-scope eviction only sweeps ended model cools; auth_grace escalation happens on snapshot/refusal.
+			for k, existing := range h.entries {
+				if k.model != "" && existing.ended(nowMS) {
+					h.deleteEntryLocked(k)
+				}
+			}
 		}
 		if h.modelPerAccount[e.account] >= stackCoolingAccountMax-1 {
 			if !h.evictCoolModelLocked(e.account, e) {
@@ -482,29 +494,49 @@ func (h *stackHealth) deleteEntryLocked(key coolingKey) {
 	}
 }
 
-// sweepLocked drops the cools that ended.
-func (h *stackHealth) sweepLocked(nowMS int64) {
+// sweepLocked drops the cools that ended, stepping expired probe_guard / auth_grace entries through
+// stepAuthState so accountAuthState returns to serving with unconfirmedStreak=1 kept.
+func (h *stackHealth) sweepLocked(now time.Time) []authEffect {
+	nowMS := now.UnixMilli()
+	var effects []authEffect
 	for key, entry := range h.entries {
-		if entry.ended(nowMS) {
-			h.deleteEntryLocked(key)
+		if !entry.ended(nowMS) {
+			continue
 		}
+		if handled, eff := h.expireAuthEntryLocked(key, entry, now); handled {
+			if eff.any() {
+				effects = append(effects, eff)
+			}
+			continue
+		}
+		h.deleteEntryLocked(key)
 	}
+	return effects
 }
 
 // enforcedLocked is the entry at key that refuses a call now: mode enforce, not made in observe mode, not
-// ended. An ended entry found here is dropped.
-func (h *stackHealth) enforcedLocked(key coolingKey, nowMS int64) *coolingEntry {
+// ended. An expired probe_guard or auth_grace entry steps through stepAuthState back to serving; any other
+// ended entry is dropped.
+func (h *stackHealth) enforcedLocked(key coolingKey, nowMS int64) (*coolingEntry, authEffect) {
 	entry := h.entries[key]
-	switch {
-	case entry == nil:
-		return nil
-	case entry.ended(nowMS):
-		h.deleteEntryLocked(key)
-		return nil
-	case h.mode != coolingEnforce || entry.observed:
-		return nil
+	if entry == nil {
+		return nil, authEffect{}
 	}
-	return entry
+	if entry.ended(nowMS) {
+		if handled, eff := h.expireAuthEntryLocked(key, entry, time.UnixMilli(nowMS)); handled {
+			entry = h.entries[key]
+			if entry == nil || h.mode != coolingEnforce || entry.observed {
+				return nil, eff
+			}
+			return entry, eff
+		}
+		h.deleteEntryLocked(key)
+		return nil, authEffect{}
+	}
+	if h.mode != coolingEnforce || entry.observed {
+		return nil, authEffect{}
+	}
+	return entry, authEffect{}
 }
 
 // coolingRefusal is S40's check of a relay call: the enforced entry of the account or of the account × the rid's
@@ -513,25 +545,29 @@ func (st *stack) coolingRefusal(account, model string) *coolingEntry {
 	h := st.health
 	nowMS := st.now().UnixMilli()
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	found := h.enforcedLocked(coolingKey{account, ""}, nowMS)
+	found, eff := h.enforcedLocked(coolingKey{account, ""}, nowMS)
 	if model != "" {
-		if byModel := h.enforcedLocked(coolingKey{account, model}, nowMS); byModel != nil && (found == nil || byModel.laterThan(found)) {
+		if byModel, _ := h.enforcedLocked(coolingKey{account, model}, nowMS); byModel != nil && (found == nil || byModel.laterThan(found)) {
 			found = byModel
 		}
 	}
-	if found == nil {
-		return nil
+	var copied *coolingEntry
+	if found != nil {
+		c := *found
+		copied = &c
 	}
-	copied := *found
-	return &copied
+	h.mu.Unlock()
+	if eff.any() {
+		h.dispatchAuthEffects([]authEffect{eff})
+	}
+	return copied
 }
 
 // testPassed is S44's clear: a passing test drops the account's and the tested model's entries whose clears
-// include test, and reports how many it dropped.
+// include test, resets the account's auth state via stepAuthState, and reports how many it dropped.
 func (h *stackHealth) testPassed(account, model string, nowMS int64) int {
+	now := time.UnixMilli(nowMS)
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	cleared := 0
 	for _, key := range []coolingKey{{account, ""}, {account, model}} {
 		if entry := h.entries[key]; entry != nil && entry.clears.test {
@@ -540,6 +576,11 @@ func (h *stackHealth) testPassed(account, model string, nowMS int64) int {
 			}
 			h.deleteEntryLocked(key)
 		}
+	}
+	eff := h.authProbeOKLocked(account, now)
+	h.mu.Unlock()
+	if eff.any() {
+		h.dispatchAuthEffects([]authEffect{eff})
 	}
 	return cleared
 }
@@ -558,15 +599,33 @@ type coolingDocument struct {
 // rules and mode; drops the entries of accounts not listed and those whose generation is below their account's;
 // adds the restore entries whose generation equals their account's, that are not present and have not ended.
 func (h *stackHealth) putCooling(doc coolingDocument, push uint64, nowMS int64) (accepted, full bool) {
+	now := time.UnixMilli(nowMS)
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.pushed && push < h.push {
+		h.mu.Unlock()
 		return false, false
 	}
 	h.push, h.pushed = push, true
 	h.digest, h.mode, h.rules, h.windowRules, h.gens = doc.digest, doc.mode, doc.rules, doc.windowRules, doc.accounts
+	var effects []authEffect
 	for key, entry := range h.entries {
-		if gen, listed := h.gens[key.account]; !listed || entry.gen < gen || entry.ended(nowMS) {
+		gen, listed := h.gens[key.account]
+		if !listed || entry.gen < gen {
+			h.deleteEntryLocked(key)
+			if key.model == "" && isAuthRuleID(entry.ruleID) {
+				if eff := h.authResignLocked(key.account, now); eff.any() {
+					effects = append(effects, eff)
+				}
+			}
+			continue
+		}
+		if entry.ended(nowMS) {
+			if handled, eff := h.expireAuthEntryLocked(key, entry, now); handled {
+				if eff.any() {
+					effects = append(effects, eff)
+				}
+				continue
+			}
 			h.deleteEntryLocked(key)
 		}
 	}
@@ -590,8 +649,13 @@ func (h *stackHealth) putCooling(doc coolingDocument, push uint64, nowMS int64) 
 			entry.credHash = hashes[0]
 		}
 		full = h.setEntryLocked(entry, nowMS) || full
+		if eff := h.restoreAuthEntryLocked(entry); eff.any() {
+			effects = append(effects, eff)
+		}
 	}
 	h.pruneLocked()
+	h.mu.Unlock()
+	h.dispatchAuthEffects(effects)
 	return true, full
 }
 
@@ -599,7 +663,8 @@ func (h *stackHealth) putCooling(doc coolingDocument, push uint64, nowMS int64) 
 // whose clears include credential is dropped when the table gives its account another credential generation or another
 // credential_sha256 than the one the entry was set with. A legacy entry set without a known credential takes the
 // account's, when it has exactly one.
-func (h *stackHealth) tableChangedLocked(hashes map[string][]string, credGens map[string][]uint64) {
+func (h *stackHealth) tableChangedLocked(hashes map[string][]string, credGens map[string][]uint64, now time.Time) []authEffect {
+	var effects []authEffect
 	for key, entry := range h.entries {
 		listed, ok := hashes[key.account]
 		if !entry.clears.credential || !ok {
@@ -633,15 +698,27 @@ func (h *stackHealth) tableChangedLocked(hashes map[string][]string, credGens ma
 			}
 		}
 	}
-	// A refused refresh is the credential's: a new credential, generation or hash, or the account leaving, forgets it.
+	// A credential change or account removal resets the account's auth state and refused-refresh memory via stepAuthState.
+	changed := map[string]bool{}
 	for account := range h.refusedRefresh {
 		if !slices.Equal(h.tableHashes[account], hashes[account]) || !slices.Equal(h.tableCredGens[account], credGens[account]) {
-			delete(h.refusedRefresh, account)
+			changed[account] = true
+		}
+	}
+	for account := range h.auth {
+		if !slices.Equal(h.tableHashes[account], hashes[account]) || !slices.Equal(h.tableCredGens[account], credGens[account]) {
+			changed[account] = true
+		}
+	}
+	for account := range changed {
+		if eff := h.authResignLocked(account, now); eff.any() {
+			effects = append(effects, eff)
 		}
 	}
 	h.tableHashes = hashes
 	h.tableCredGens = credGens
 	h.pruneLocked()
+	return effects
 }
 
 // parseCoolingDocument checks a `PUT /v1/stack/cooling` body against S38 and S40; false for anything outside
@@ -908,14 +985,20 @@ type stackCoolingViewEntry struct {
 
 func (h *stackHealth) coolingView(nowMS int64) stackCoolingView {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	view := stackCoolingView{AsOfMS: nowMS, Accounts: []stackCoolingViewEntry{}}
+	var effects []authEffect
 	keys := h.sortedKeysLocked()
 	for _, key := range keys {
-		if entry := h.enforcedLocked(key, nowMS); entry != nil {
+		entry, eff := h.enforcedLocked(key, nowMS)
+		if eff.any() {
+			effects = append(effects, eff)
+		}
+		if entry != nil {
 			view.Accounts = append(view.Accounts, stackCoolingViewEntry{ID: entry.account, Model: modelOf(entry.model), UntilMS: entry.until()})
 		}
 	}
+	h.mu.Unlock()
+	h.dispatchAuthEffects(effects)
 	return view
 }
 

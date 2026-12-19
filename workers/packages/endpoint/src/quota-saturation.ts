@@ -1,7 +1,7 @@
 /**
  * Pure functional rolling-window detector for sustained provider quota-cap saturation on a route.
  *
- * Tracks four independent saturation signals on a single route (`EndpointRootCore`) over a 5-minute
+ * Tracks five independent saturation signals on a single route (`EndpointRootCore`) over a 5-minute
  * rolling window of 1-minute buckets (`QUOTA_SATURATION_BUCKETS = 5`, zero I/O, explicit clock):
  * - `concurrent`: genuine `max_concurrency` permit exhaustion (denials while the route's full
  *   concurrency cap is granted and no idle permits can be recalled), requiring at least 5 denials,
@@ -12,6 +12,8 @@
  *   configured `tokens_per_minute` in at least 2 distinct 1-minute buckets within the 5-minute window.
  * - `upstream_429`: upstream rate-limit (`rate_limited` / HTTP 429) outcomes reaching at least 5
  *   occurrences, >= 10% share of dialed attempts, and >= 2 minutes elapsed span across the window.
+ * - `pacing_declined`: egress-proven relay pacing declines (`relay_pacing_declined`) reaching at least
+ *   5 occurrences, >= 10% share of relay attempts, and >= 2 minutes elapsed span across the window.
  *
  * Persistence invariant: `EndpointRootCore` persists `snapshot(now)` on `RootDurable.quotaBuckets`
  * only on pressure-state transitions (entering/leaving pressure, or first >= 85% cap-hit escalation
@@ -19,7 +21,7 @@
  * writes and bounding active-pressure persistence to at most once per minute during steady reporting.
  */
 
-export const PROVIDER_QUOTA_LIMIT_KINDS = ["concurrent", "rpm", "tpm", "upstream_429"] as const;
+export const PROVIDER_QUOTA_LIMIT_KINDS = ["concurrent", "rpm", "tpm", "upstream_429", "pacing_declined"] as const;
 export type ProviderQuotaLimitKind = (typeof PROVIDER_QUOTA_LIMIT_KINDS)[number];
 
 /** Provider offer RPM/TPM limits propagated from snapshot configuration to `EndpointRootDO`. */
@@ -40,7 +42,9 @@ export const QUOTA_SATURATION_MIN_SPAN_MS = 2 * QUOTA_SATURATION_BUCKET_MS;
 export const QUOTA_SATURATION_MIN_RATE_LIMITED = 5;
 /** Minimum genuinely concurrency-exhausted permit denials in the 5-minute window before alerting. */
 export const QUOTA_SATURATION_MIN_CONCURRENT_DENIED = 5;
-/** Exact integer share threshold (1 / 10 = 10%) for `concurrent` and `upstream_429` saturation. */
+/** Minimum egress-proven relay pacing declines in the 5-minute window before alerting. */
+export const QUOTA_SATURATION_MIN_PACING_DECLINED = 5;
+/** Exact integer share threshold (1 / 10 = 10%) for `concurrent`, `upstream_429`, and `pacing_declined` saturation. */
 export const QUOTA_SATURATION_SHARE_NUM = 1;
 export const QUOTA_SATURATION_SHARE_DEN = 10;
 /** Exact integer utilization threshold (17 / 20 = 85%) for per-minute `rpm` and `tpm` cap saturation. */
@@ -55,11 +59,11 @@ export const QUOTA_SATURATION_CAP_MIN_MINUTES = 2;
 /** Structured saturation alert produced by `QuotaSaturationWindow.record` and emitted by `EndpointRootDO`. */
 export interface QuotaSaturationAlert {
   readonly limitKind: ProviderQuotaLimitKind;
-  /** Observed count in the alert dimension: window denials (`concurrent`), peak saturated minute rate (`rpm`/`tpm`), or window 429 count (`upstream_429`). */
+  /** Observed count in the alert dimension: window denials (`concurrent`), peak saturated minute rate (`rpm`/`tpm`), window 429 count (`upstream_429`), or window pacing declines (`pacing_declined`). */
   readonly observed: number;
-  /** Configured limit for this dimension (`maxConcurrency`, `requestsPerMinute`, `tokensPerMinute`), or `null` for `upstream_429`. */
+  /** Configured limit for this dimension (`maxConcurrency`, `requestsPerMinute`, `tokensPerMinute`), or `null` for `upstream_429` and `pacing_declined`. */
   readonly limit: number | null;
-  /** Window denominator or aggregate total (permit demand, window dialed attempts, or window tokens). */
+  /** Window denominator or aggregate total (permit demand, window dialed attempts, window tokens, or window relay attempts). */
   readonly totalSamples: number;
   /** Distinct 1-minute buckets in the window showing saturation for this dimension. */
   readonly saturatedMinutes: number;
@@ -81,6 +85,10 @@ export interface QuotaBucketDurable {
   readonly permitDemand: number;
   readonly firstConcurrentAtMs?: number;
   readonly lastConcurrentAtMs?: number;
+  readonly pacingDeclined?: number;
+  readonly pacingAttempts?: number;
+  readonly firstPacingAtMs?: number;
+  readonly lastPacingAtMs?: number;
 }
 
 /** One additive sample fed into `QuotaSaturationWindow.record` from a shard report or probe result. */
@@ -95,6 +103,10 @@ export interface QuotaSaturationSample {
   readonly concurrentDenied: number;
   /** Total permit demand (`issued + concurrentDenied`, feeds `concurrent` denominator). */
   readonly permitDemand: number;
+  /** Egress-proven relay pacing declines (`relay_pacing_declined`, feeds `pacing_declined` numerator). */
+  readonly pacingDeclined?: number;
+  /** Total relay attempts (`dialed + declined + pacing`, feeds `pacing_declined` denominator). */
+  readonly pacingAttempts?: number;
   /** Configured `max_concurrency` of the route. */
   readonly maxConcurrency: number;
   /** Configured provider offer RPM/TPM limits, if any. */
@@ -112,6 +124,10 @@ interface QuotaBucket {
   permitDemand: number;
   firstConcurrentAtMs: number;
   lastConcurrentAtMs: number;
+  pacingDeclined: number;
+  pacingAttempts: number;
+  firstPacingAtMs: number;
+  lastPacingAtMs: number;
 }
 
 /** Pure integer predicate for sustained `concurrent` permit exhaustion (zero floating-point drift). */
@@ -137,6 +153,19 @@ export function evaluateUpstream429Saturation(rateLimited: number, totalDialed: 
     totalDialed >= rateLimited &&
     spanMs >= QUOTA_SATURATION_MIN_SPAN_MS &&
     rateLimited * QUOTA_SATURATION_SHARE_DEN >= totalDialed * QUOTA_SATURATION_SHARE_NUM
+  );
+}
+
+/** Pure integer predicate for sustained relay `pacing_declined` saturation. */
+export function evaluatePacingDeclinedSaturation(pacingDeclined: number, totalAttempts: number, spanMs: number): boolean {
+  return (
+    Number.isFinite(pacingDeclined) &&
+    Number.isFinite(totalAttempts) &&
+    Number.isFinite(spanMs) &&
+    pacingDeclined >= QUOTA_SATURATION_MIN_PACING_DECLINED &&
+    totalAttempts >= pacingDeclined &&
+    spanMs >= QUOTA_SATURATION_MIN_SPAN_MS &&
+    pacingDeclined * QUOTA_SATURATION_SHARE_DEN >= totalAttempts * QUOTA_SATURATION_SHARE_NUM
   );
 }
 
@@ -188,6 +217,10 @@ function emptyBucket(): QuotaBucket {
     permitDemand: 0,
     firstConcurrentAtMs: Number.POSITIVE_INFINITY,
     lastConcurrentAtMs: Number.NEGATIVE_INFINITY,
+    pacingDeclined: 0,
+    pacingAttempts: 0,
+    firstPacingAtMs: Number.POSITIVE_INFINITY,
+    lastPacingAtMs: Number.NEGATIVE_INFINITY,
   };
 }
 
@@ -202,7 +235,7 @@ function safeAdd(a: number, b: number): number {
 
 /**
  * Fixed-size 5-slot 1-minute ring buffer tracking sustained provider quota-cap saturation across all
- * four dimensions (`concurrent`, `rpm`, `tpm`, `upstream_429`).
+ * five dimensions (`concurrent`, `rpm`, `tpm`, `upstream_429`, `pacing_declined`).
  */
 export class QuotaSaturationWindow {
   private readonly buckets: QuotaBucket[];
@@ -243,10 +276,22 @@ export class QuotaSaturationWindow {
       ) {
         continue;
       }
+      // Backwards-compatible with pre-deploy persisted `RootDurable.quotaBuckets` where pacing fields are absent.
+      const pacingDeclined = raw.pacingDeclined === undefined ? 0 : raw.pacingDeclined;
+      const pacingAttempts = raw.pacingAttempts === undefined ? 0 : raw.pacingAttempts;
+      if (
+        !Number.isSafeInteger(pacingDeclined) ||
+        !Number.isSafeInteger(pacingAttempts) ||
+        pacingDeclined < 0 ||
+        pacingAttempts < pacingDeclined
+      ) {
+        continue;
+      }
       const slotIdx = ((raw.minute % QUOTA_SATURATION_BUCKETS) + QUOTA_SATURATION_BUCKETS) % QUOTA_SATURATION_BUCKETS;
       const slot = this.buckets[slotIdx]!;
       const hasRateTs = raw.rateLimited > 0 && Number.isFinite(raw.firstRateLimitedAtMs) && Number.isFinite(raw.lastRateLimitedAtMs);
       const hasConcTs = raw.concurrentDenied > 0 && Number.isFinite(raw.firstConcurrentAtMs) && Number.isFinite(raw.lastConcurrentAtMs);
+      const hasPacingTs = pacingDeclined > 0 && Number.isFinite(raw.firstPacingAtMs) && Number.isFinite(raw.lastPacingAtMs);
       slot.minute = raw.minute;
       slot.dialed = raw.dialed;
       slot.tokens = raw.tokens;
@@ -257,6 +302,10 @@ export class QuotaSaturationWindow {
       slot.permitDemand = raw.permitDemand;
       slot.firstConcurrentAtMs = hasConcTs ? raw.firstConcurrentAtMs! : Number.POSITIVE_INFINITY;
       slot.lastConcurrentAtMs = hasConcTs ? raw.lastConcurrentAtMs! : Number.NEGATIVE_INFINITY;
+      slot.pacingDeclined = pacingDeclined;
+      slot.pacingAttempts = pacingAttempts;
+      slot.firstPacingAtMs = hasPacingTs ? raw.firstPacingAtMs! : Number.POSITIVE_INFINITY;
+      slot.lastPacingAtMs = hasPacingTs ? raw.lastPacingAtMs! : Number.NEGATIVE_INFINITY;
     }
   }
 
@@ -268,9 +317,20 @@ export class QuotaSaturationWindow {
     for (let i = 0; i < QUOTA_SATURATION_BUCKETS; i += 1) {
       const b = this.buckets[i]!;
       if (b.minute <= minMinute || b.minute > minute) continue;
-      if (b.dialed === 0 && b.tokens === 0 && b.rateLimited === 0 && b.concurrentDenied === 0 && b.permitDemand === 0) continue;
+      if (
+        b.dialed === 0 &&
+        b.tokens === 0 &&
+        b.rateLimited === 0 &&
+        b.concurrentDenied === 0 &&
+        b.permitDemand === 0 &&
+        b.pacingDeclined === 0 &&
+        b.pacingAttempts === 0
+      ) {
+        continue;
+      }
       const hasRateTs = b.rateLimited > 0 && Number.isFinite(b.firstRateLimitedAtMs) && Number.isFinite(b.lastRateLimitedAtMs);
       const hasConcTs = b.concurrentDenied > 0 && Number.isFinite(b.firstConcurrentAtMs) && Number.isFinite(b.lastConcurrentAtMs);
+      const hasPacingTs = b.pacingDeclined > 0 && Number.isFinite(b.firstPacingAtMs) && Number.isFinite(b.lastPacingAtMs);
       out.push({
         minute: b.minute,
         dialed: b.dialed,
@@ -280,6 +340,8 @@ export class QuotaSaturationWindow {
         concurrentDenied: b.concurrentDenied,
         permitDemand: b.permitDemand,
         ...(hasConcTs ? { firstConcurrentAtMs: b.firstConcurrentAtMs, lastConcurrentAtMs: b.lastConcurrentAtMs } : {}),
+        ...(b.pacingDeclined > 0 || b.pacingAttempts > 0 ? { pacingDeclined: b.pacingDeclined, pacingAttempts: b.pacingAttempts } : {}),
+        ...(hasPacingTs ? { firstPacingAtMs: b.firstPacingAtMs, lastPacingAtMs: b.lastPacingAtMs } : {}),
       });
     }
     out.sort((a, b) => a.minute - b.minute);
@@ -294,7 +356,7 @@ export class QuotaSaturationWindow {
     for (let i = 0; i < QUOTA_SATURATION_BUCKETS; i += 1) {
       const b = this.buckets[i]!;
       if (b.minute <= minMinute || b.minute > minute) continue;
-      if (b.rateLimited > 0 || b.concurrentDenied > 0) return true;
+      if (b.rateLimited > 0 || b.concurrentDenied > 0 || b.pacingDeclined > 0) return true;
       if (limits !== null && (reachesPersistPressure(b.dialed, limits.requestsPerMinute) || reachesPersistPressure(b.tokens, limits.tokensPerMinute))) {
         return true;
       }
@@ -323,7 +385,19 @@ export class QuotaSaturationWindow {
     const tokens = nonNegInt(sample.tokens);
     const concurrentDenied = nonNegInt(sample.concurrentDenied);
     const permitDemand = Math.max(nonNegInt(sample.permitDemand), concurrentDenied);
-    if (dialed === 0 && tokens === 0 && rateLimited === 0 && concurrentDenied === 0 && permitDemand === 0) return [];
+    const pacingDeclined = nonNegInt(sample.pacingDeclined ?? 0);
+    const pacingAttempts = Math.max(nonNegInt(sample.pacingAttempts ?? 0), pacingDeclined);
+    if (
+      dialed === 0 &&
+      tokens === 0 &&
+      rateLimited === 0 &&
+      concurrentDenied === 0 &&
+      permitDemand === 0 &&
+      pacingDeclined === 0 &&
+      pacingAttempts === 0
+    ) {
+      return [];
+    }
 
     const minute = Math.floor(now / QUOTA_SATURATION_BUCKET_MS);
     const slotIdx = ((minute % QUOTA_SATURATION_BUCKETS) + QUOTA_SATURATION_BUCKETS) % QUOTA_SATURATION_BUCKETS;
@@ -339,6 +413,10 @@ export class QuotaSaturationWindow {
       slot.permitDemand = permitDemand;
       slot.firstConcurrentAtMs = concurrentDenied > 0 ? now : Number.POSITIVE_INFINITY;
       slot.lastConcurrentAtMs = concurrentDenied > 0 ? now : Number.NEGATIVE_INFINITY;
+      slot.pacingDeclined = pacingDeclined;
+      slot.pacingAttempts = pacingAttempts;
+      slot.firstPacingAtMs = pacingDeclined > 0 ? now : Number.POSITIVE_INFINITY;
+      slot.lastPacingAtMs = pacingDeclined > 0 ? now : Number.NEGATIVE_INFINITY;
     } else {
       slot.dialed = safeAdd(slot.dialed, dialed);
       slot.tokens = safeAdd(slot.tokens, tokens);
@@ -353,6 +431,12 @@ export class QuotaSaturationWindow {
         if (now < slot.firstConcurrentAtMs) slot.firstConcurrentAtMs = now;
         if (now > slot.lastConcurrentAtMs) slot.lastConcurrentAtMs = now;
       }
+      slot.pacingDeclined = safeAdd(slot.pacingDeclined, pacingDeclined);
+      slot.pacingAttempts = safeAdd(slot.pacingAttempts, pacingAttempts);
+      if (pacingDeclined > 0) {
+        if (now < slot.firstPacingAtMs) slot.firstPacingAtMs = now;
+        if (now > slot.lastPacingAtMs) slot.lastPacingAtMs = now;
+      }
     }
 
     const rpmLimit = sample.limits?.requestsPerMinute ?? null;
@@ -361,7 +445,8 @@ export class QuotaSaturationWindow {
     const check429 = rateLimited > 0;
     const checkRpm = dialed > 0 && rpmLimit !== null && rpmLimit > 0;
     const checkTpm = tokens > 0 && tpmLimit !== null && tpmLimit > 0;
-    if (!checkConcurrent && !check429 && !checkRpm && !checkTpm) return [];
+    const checkPacing = pacingDeclined > 0;
+    if (!checkConcurrent && !check429 && !checkRpm && !checkTpm && !checkPacing) return [];
 
     const minMinute = minute - QUOTA_SATURATION_BUCKETS;
     let sumDialed = 0;
@@ -386,6 +471,12 @@ export class QuotaSaturationWindow {
     let tpmPeak = 0;
     let earliestTpmMin = Number.POSITIVE_INFINITY;
     let latestTpmMin = Number.NEGATIVE_INFINITY;
+
+    let sumPacingDeclined = 0;
+    let sumPacingAttempts = 0;
+    let pacingMinutes = 0;
+    let earliestPacing = Number.POSITIVE_INFINITY;
+    let latestPacing = Number.NEGATIVE_INFINITY;
 
     for (let i = 0; i < QUOTA_SATURATION_BUCKETS; i += 1) {
       const b = this.buckets[i]!;
@@ -416,6 +507,13 @@ export class QuotaSaturationWindow {
         if (b.tokens > tpmPeak) tpmPeak = b.tokens;
         if (b.minute < earliestTpmMin) earliestTpmMin = b.minute;
         if (b.minute > latestTpmMin) latestTpmMin = b.minute;
+      }
+      sumPacingDeclined = safeAdd(sumPacingDeclined, b.pacingDeclined);
+      sumPacingAttempts = safeAdd(sumPacingAttempts, b.pacingAttempts);
+      if (b.pacingDeclined > 0) {
+        pacingMinutes += 1;
+        if (b.firstPacingAtMs < earliestPacing) earliestPacing = b.firstPacingAtMs;
+        if (b.lastPacingAtMs > latestPacing) latestPacing = b.lastPacingAtMs;
       }
     }
 
@@ -465,6 +563,20 @@ export class QuotaSaturationWindow {
           limit: null,
           totalSamples: sumDialed,
           saturatedMinutes: rateMinutes,
+          windowSpanMs: spanMs,
+          windowMs: QUOTA_SATURATION_WINDOW_MS,
+        });
+      }
+    }
+    if (checkPacing) {
+      const spanMs = earliestPacing <= latestPacing ? latestPacing - earliestPacing : 0;
+      if (evaluatePacingDeclinedSaturation(sumPacingDeclined, sumPacingAttempts, spanMs)) {
+        alerts.push({
+          limitKind: "pacing_declined",
+          observed: sumPacingDeclined,
+          limit: null,
+          totalSamples: sumPacingAttempts,
+          saturatedMinutes: pacingMinutes,
           windowSpanMs: spanMs,
           windowMs: QUOTA_SATURATION_WINDOW_MS,
         });

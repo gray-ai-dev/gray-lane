@@ -510,7 +510,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	stop := context.AfterFunc(req.ctx, cancel)
 	defer stop()
 	observer := &attemptObserver{stack: s.stack, req: req, attempt: attempt, account: account, credHash: credential, route: plan.route,
-		relay: r.Context(), committed: attemptCommitted, hold: stackHold{budget: &s.stack.budget}}
+		relay: r.Context(), committed: attemptCommitted, dispatchedAt: s.stack.now(), hold: stackHold{budget: &s.stack.budget}}
 	defer func() {
 		if observer.decoder != nil {
 			observer.decoder.close()
@@ -718,6 +718,8 @@ type attemptObserver struct {
 	relay context.Context
 	// committed is this attempt's verified S18 result, handed to req.releaseReceived on a 2xx response head.
 	committed *stackCommittedCheck
+	// dispatchedAt is when egress began dispatching this upstream attempt (collapses concurrent 401 bursts).
+	dispatchedAt time.Time
 
 	status int
 	// digester is set for an SSE answer, whole for any other answer: egress digests what the vendor's bytes say,
@@ -835,6 +837,7 @@ func (o *attemptObserver) observe(status int, header http.Header, body []byte, c
 	o.observed = true
 	observation := newObservation(o.account, o.credHash, o.req.model, o.route.name, status, header, body, complete, o.stack.now())
 	observation.countTokens = o.req.countTokens
+	observation.dispatchedAt = o.dispatchedAt
 	o.full = o.stack.health.observe(observation)
 	o.req.answered(o.attempt, status, observation.answer.vendorCode, observation.answer.class)
 }

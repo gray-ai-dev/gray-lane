@@ -1,13 +1,30 @@
 import { closedHourAssessment, HOUR_MS, hourStartMs, publicAssessment, standingExpiresAt, type PublicAssessment, type StoredRoute } from "@gray/model-check";
-import { customerRate, tokenRates, type CustomerRate } from "@gray/holds";
+import { billsUnits, customerRate, tokenRates, type CustomerRate } from "@gray/holds";
 import { label as clientLabel } from "@gray/client-apps";
 import { compareUtf8, type Json, type JsonObject } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
 import {
+  OFFICIAL_PRICE_MAX_AGE_MS,
+  OFFICIAL_PRICE_MAX_FUTURE_SKEW_MS,
+  STANDARD_WORKLOAD,
+  evaluateOfficialReferenceAnchor,
+  exceedsDefaultPriceOverflowGuard,
+  isGenerationPriceAnchorProtocol,
+  tokenWorkloadCostUsd,
+  type OfficialCheckedRouteRates,
+  type OfficialReferenceAnchorCost,
+  type OfficialReferenceTarget,
+  type PriceAnchorMeter,
+} from "@gray/routing/price-band";
+import {
+  allOfferTokenRateSets,
   hasTimeWindowsOfferTerms,
+  MAX_LONG_CONTEXT_THRESHOLD,
+  MIN_LONG_CONTEXT_THRESHOLD,
   nextTimeWindowTransitionMs,
-  resolveOfferTermsAt,
+  resolvedTokenRatesAt,
   type OfferTimeWindow,
+  type ResolvedLongContextRates,
   type TimeWindowLongContextRates,
 } from "./time-windows.ts";
 
@@ -93,6 +110,11 @@ export interface CatalogRoute {
    * @gray/client-apps ids; Gray writes none). Absent: every client (Brief 10 T2.3).
    */
   readonly accepted_clients?: readonly string[];
+  /**
+   * True when the route is held from customer routing by its model check (`SnapshotRoute.modelCheckHeld`).
+   * Excluded from price-overflow anchors and Option C candidate evaluation to match gateway `modelPriceFloorAnchors`.
+   */
+  readonly model_check_held?: boolean;
 }
 
 /**
@@ -210,11 +232,11 @@ interface CustomerTokenRates {
 
 function customerTokenRatesOf(
   t: {
-    readonly input_microusd_per_million: number;
-    readonly output_microusd_per_million: number;
-    readonly cache_read_microusd_per_million: number | null;
-    readonly cache_write_microusd_per_million: number | null;
-    readonly cache_write_1h_microusd_per_million: number | null;
+    readonly input: number;
+    readonly output: number;
+    readonly cacheRead: number | null;
+    readonly cacheWrite: number | null;
+    readonly cacheWrite1h: number | null;
   },
   feeBps: number,
 ): CustomerTokenRates | null {
@@ -227,11 +249,11 @@ function customerTokenRatesOf(
     const v = rate(price);
     return v === undefined ? { ok: false } : { ok: true, value: v };
   };
-  const input = rate(t.input_microusd_per_million);
-  const output = rate(t.output_microusd_per_million);
-  const cacheRead = optional(t.cache_read_microusd_per_million);
-  const cacheWrite = optional(t.cache_write_microusd_per_million);
-  const cacheWrite1h = optional(t.cache_write_1h_microusd_per_million);
+  const input = rate(t.input);
+  const output = rate(t.output);
+  const cacheRead = optional(t.cacheRead);
+  const cacheWrite = optional(t.cacheWrite);
+  const cacheWrite1h = optional(t.cacheWrite1h);
   if (input === undefined || output === undefined || !cacheRead.ok || !cacheWrite.ok || !cacheWrite1h.ok) return null;
   return { input, output, cacheRead: cacheRead.value, cacheWrite: cacheWrite.value, cacheWrite1h: cacheWrite1h.value };
 }
@@ -244,6 +266,20 @@ function pricingJsonOf(rates: CustomerTokenRates, feeBps: number): JsonObject {
     cache_read_microusd_per_million: effective.cacheRead,
     cache_write_microusd_per_million: effective.cacheWrite,
     cache_write_1h_microusd_per_million: effective.cacheWrite1h,
+  };
+}
+
+function longContextJsonOf(lc: ResolvedLongContextRates | null, feeBps: number): JsonObject | null {
+  if (lc === null) return null;
+  const threshold = lc.thresholdInputTokens;
+  if (!Number.isSafeInteger(threshold) || threshold < MIN_LONG_CONTEXT_THRESHOLD || threshold > MAX_LONG_CONTEXT_THRESHOLD) {
+    return null;
+  }
+  const lcRates = customerTokenRatesOf(lc, feeBps);
+  if (lcRates === null) return null;
+  return {
+    threshold_input_tokens: BigInt(threshold),
+    ...pricingJsonOf(lcRates, feeBps),
   };
 }
 
@@ -263,16 +299,18 @@ export function customerRateOf(terms: CatalogTerms, feeBps: number, atMs?: numbe
   if (supplier.some((p) => p !== null && u64(p) === undefined)) return null;
   const media = supplier.map((p) => optional(p));
   if (media.some((m) => !m.ok)) return null;
-  // Validate base and every time window so a malformed schedule never emits partially in the catalog.
-  const baseTokens = customerTokenRatesOf(terms, feeBps);
-  if (baseTokens === null) return null;
-  if (hasTimeWindowsOfferTerms(terms)) {
-    for (const w of terms.time_windows!) {
-      if (customerTokenRatesOf(w, feeBps) === null) return null;
-      if (w.long_context != null && customerTokenRatesOf(w.long_context, feeBps) === null) return null;
-    }
+  // Validate base and every time window (including long_context thresholds and rates) so a malformed schedule or long-context tier fails closed.
+  const rateSets = allOfferTokenRateSets(terms);
+  let baseTokens: CustomerTokenRates | null = null;
+  for (let i = 0; i < rateSets.length; i++) {
+    const rs = rateSets[i]!;
+    const tokens = customerTokenRatesOf(rs, feeBps);
+    if (tokens === null) return null;
+    if (rs.longContext !== null && longContextJsonOf(rs.longContext, feeBps) === null) return null;
+    if (i === 0) baseTokens = tokens;
   }
-  const activeTokens = atMs === undefined || !hasTimeWindowsOfferTerms(terms) ? baseTokens : customerTokenRatesOf(resolveOfferTermsAt(terms, atMs), feeBps);
+  if (baseTokens === null) return null;
+  const activeTokens = atMs === undefined || !hasTimeWindowsOfferTerms(terms) ? baseTokens : customerTokenRatesOf(resolvedTokenRatesAt(terms, atMs), feeBps);
   if (activeTokens === null) return null;
   const v = (m: { ok: true; value: bigint | undefined } | { ok: false }) => (m.ok ? m.value : undefined);
   return {
@@ -367,6 +405,205 @@ export interface CatalogInput {
    * seconds, null when unknown). With it each model carries `popularity_rank` (`popularityRanks`); without it, none.
    */
   readonly popularity?: CatalogPopularity;
+  /**
+   * First-party official API prices by model id (`snapshot.routing?.officialPrices`, OD-270 Option C).
+   * Absent when publication is off or on older callers: fails closed and omits `official_price_anchored_protocols`.
+   */
+  readonly officialPrices?: ReadonlyMap<string, OfficialReferenceTarget>;
+  /**
+   * Transiently unavailable snapshot routes (`availabilityDown` or `declining`, excluding `modelCheckHeld` and
+   * `stackRouteNamesOnly`) that still anchor the gateway's 1.5x default failover price guard (`modelPriceFloorAnchors`).
+   * Never listed as serving supply; consulted only by `officialPriceAnchoredProtocols` so same-API outages fail closed.
+   */
+  readonly outageAnchors?: readonly CatalogRoute[];
+}
+
+interface CatalogAnchorRoute extends ListedRoute {
+  readonly live: boolean;
+}
+
+function catalogRouteCost(rate: CustomerRate): OfficialReferenceAnchorCost {
+  if (billsUnits(rate)) {
+    return { meter: "units", cost: Number(rate.media.unit ?? 0n) / 1e6 };
+  }
+  return {
+    meter: "tokens",
+    cost: tokenWorkloadCostUsd(
+      Number(rate.input),
+      Number(rate.output),
+      rate.cacheRead === undefined ? null : Number(rate.cacheRead),
+      STANDARD_WORKLOAD,
+    ),
+  };
+}
+
+function resolveCatalogOfficialRouteRates(
+  listed: ListedRoute,
+  feeBps: number,
+  nowMs: number,
+): OfficialCheckedRouteRates | null {
+  if (billsUnits(listed.rate)) return null;
+  const activeLc = resolvedTokenRatesAt(listed.offer.terms, nowMs).longContext;
+  if (activeLc === null) {
+    return { baseRates: [listed.rate] };
+  }
+  const lcTokens = customerTokenRatesOf(activeLc, feeBps);
+  if (lcTokens === null) return null;
+  return {
+    baseRates: [listed.rate],
+    longContextTiers: [
+      {
+        thresholdInputTokens: activeLc.thresholdInputTokens,
+        rate: { ...lcTokens, media: {} },
+      },
+    ],
+  };
+}
+
+/**
+ * Computes the sorted list of generation APIs (native or translated) for one model where an omitted-default request
+ * exceeds the 1.5x cross-protocol failover price guard yet is admitted under official-reference anchoring
+ * (`@gray/routing/price-band` `evaluateOfficialReferenceAnchor` / `routeRatesWithinOfficialReference`).
+ * Fails closed (`[]`) when `official` is absent, stale (`> 30 days`), a same-API outage route sits within 1.5x,
+ * or no live route qualifies across every billed component and long-context tier.
+ */
+export function officialPriceAnchoredProtocols(input: {
+  readonly liveRoutes: readonly ListedRoute[];
+  readonly outageRoutes?: readonly ListedRoute[];
+  readonly translated?: ReadonlyMap<Protocol, readonly Protocol[]>;
+  readonly official: OfficialReferenceTarget | undefined;
+  readonly feeBps: number;
+  readonly nowMs: number;
+}): Protocol[] {
+  const { official, feeBps, nowMs } = input;
+  const liveRoutes = input.liveRoutes.filter((r) => r.route.model_check_held !== true);
+  if (official === undefined || liveRoutes.length === 0) return [];
+
+  const liveKeys = new Set(liveRoutes.map((r) => `${r.route.endpoint_id}\u0000${r.route.protocol}`));
+  const genAnchors: CatalogAnchorRoute[] = [];
+  for (const r of liveRoutes) {
+    if (isGenerationPriceAnchorProtocol(r.route.protocol)) {
+      genAnchors.push({ ...r, live: true });
+    }
+  }
+  for (const r of input.outageRoutes ?? []) {
+    if (
+      r.route.model_check_held !== true &&
+      isGenerationPriceAnchorProtocol(r.route.protocol) &&
+      !liveKeys.has(`${r.route.endpoint_id}\u0000${r.route.protocol}`)
+    ) {
+      genAnchors.push({ ...r, live: false });
+    }
+  }
+  if (genAnchors.length === 0) return [];
+
+  const globalMinByMeter = new Map<PriceAnchorMeter, number>();
+  for (const a of genAnchors) {
+    const { meter, cost } = catalogRouteCost(a.rate);
+    if (!Number.isFinite(cost) || cost <= 0) continue;
+    const prev = globalMinByMeter.get(meter);
+    if (prev === undefined || cost < prev) globalMinByMeter.set(meter, cost);
+  }
+  if (globalMinByMeter.size === 0) return [];
+
+  const allExcludedByGlobalGuard = (candidates: readonly ListedRoute[]): boolean => {
+    if (candidates.length === 0) return false;
+    for (const c of candidates) {
+      const { meter, cost } = catalogRouteCost(c.rate);
+      const minCost = globalMinByMeter.get(meter);
+      if (minCost === undefined || !exceedsDefaultPriceOverflowGuard(cost, minCost)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const hasCheaperLiveOtherApi = (candidates: readonly ListedRoute[], clientProtocol: Protocol): boolean => {
+    const excludedMinByMeter = new Map<PriceAnchorMeter, number>();
+    for (const c of candidates) {
+      const { meter, cost } = catalogRouteCost(c.rate);
+      if (!Number.isFinite(cost) || cost <= 0) continue;
+      const prev = excludedMinByMeter.get(meter);
+      if (prev === undefined || cost < prev) excludedMinByMeter.set(meter, cost);
+    }
+    if (excludedMinByMeter.size === 0) return false;
+    const floorAnchorByMeter = new Map<PriceAnchorMeter, number>();
+    for (const [meter, minCost] of globalMinByMeter) {
+      const excludedMin = excludedMinByMeter.get(meter);
+      if (excludedMin !== undefined && exceedsDefaultPriceOverflowGuard(excludedMin, minCost)) {
+        floorAnchorByMeter.set(meter, minCost);
+      }
+    }
+    if (floorAnchorByMeter.size === 0) return false;
+    let foundOtherLive = false;
+    for (const anchor of genAnchors) {
+      const { meter, cost } = catalogRouteCost(anchor.rate);
+      const minCost = floorAnchorByMeter.get(meter);
+      if (minCost === undefined) continue;
+      if (!Number.isFinite(cost) || cost <= 0 || exceedsDefaultPriceOverflowGuard(cost, minCost)) continue;
+      if (anchor.route.protocol === clientProtocol) return false;
+      if (anchor.live) foundOtherLive = true;
+    }
+    return foundOtherLive;
+  };
+
+  const passesOptionC = (
+    clientProtocol: Protocol,
+    candidates: readonly ListedRoute[],
+    isSameApiAnchor: (anchor: CatalogAnchorRoute) => boolean,
+  ): boolean => {
+    if (!allExcludedByGlobalGuard(candidates)) return false;
+    const res = evaluateOfficialReferenceAnchor({
+      routes: candidates,
+      allAnchors: genAnchors,
+      hasCheaperLiveOtherApi: hasCheaperLiveOtherApi(candidates, clientProtocol),
+      official,
+      workload: STANDARD_WORKLOAD,
+      nowMs,
+      routeCost: (r) => catalogRouteCost(r.rate),
+      anchorCost: (a) => catalogRouteCost(a.rate),
+      isSameApiAnchor,
+      routeRates: (r) => resolveCatalogOfficialRouteRates(r, feeBps, nowMs),
+    });
+    return res !== null;
+  };
+
+  const nativeByProtocol = new Map<Protocol, ListedRoute[]>();
+  for (const r of liveRoutes) {
+    const list = nativeByProtocol.get(r.route.protocol);
+    if (list) list.push(r);
+    else nativeByProtocol.set(r.route.protocol, [r]);
+  }
+
+  const anchored = new Set<Protocol>();
+  for (const [protocol, candidates] of nativeByProtocol) {
+    if (!isGenerationPriceAnchorProtocol(protocol)) continue;
+    if (passesOptionC(protocol, candidates, (a) => a.route.protocol === protocol)) {
+      anchored.add(protocol);
+    }
+  }
+  if (input.translated !== undefined) {
+    for (const [clientProtocol, onto] of input.translated) {
+      if (nativeByProtocol.has(clientProtocol) || !isGenerationPriceAnchorProtocol(clientProtocol)) continue;
+      const allTargets = liveRoutes.filter((r) => r.route.confidential !== true && onto.includes(r.route.protocol));
+      if (!allExcludedByGlobalGuard(allTargets)) continue;
+      for (const upstream of onto) {
+        const upstreamCandidates = liveRoutes.filter((r) => r.route.confidential !== true && r.route.protocol === upstream);
+        if (upstreamCandidates.length === 0) continue;
+        if (
+          passesOptionC(
+            clientProtocol,
+            upstreamCandidates,
+            (a) => a.route.protocol === clientProtocol || (a.route.protocol === upstream && a.route.confidential !== true),
+          )
+        ) {
+          anchored.add(clientProtocol);
+          break;
+        }
+      }
+    }
+  }
+  return [...anchored].sort(compareUtf8);
 }
 
 /** The inputs of `popularity_rank`. */
@@ -406,19 +643,23 @@ async function pricedEntry(
   terms: CatalogTerms,
   rate: CustomerRate,
   feeBps: number,
+  nowMs: number,
 ): Promise<JsonObject> {
   const effective = tokenRates(rate);
+  const pricing: JsonObject = {
+    input_microusd_per_million: rate.input,
+    output_microusd_per_million: rate.output,
+    cache_read_microusd_per_million: effective.cacheRead,
+    cache_write_microusd_per_million: effective.cacheWrite,
+    cache_write_1h_microusd_per_million: effective.cacheWrite1h,
+  };
+  const activeLc = longContextJsonOf(resolvedTokenRatesAt(terms, nowMs).longContext, feeBps);
+  if (activeLc !== null) pricing.long_context = activeLc;
   const provider: JsonObject = {
     id: await refs.providerRef(workspaceId, endpointId),
     supplier: await refs.supplierRef(workspaceId),
     protocol,
-    pricing: {
-      input_microusd_per_million: rate.input,
-      output_microusd_per_million: rate.output,
-      cache_read_microusd_per_million: effective.cacheRead,
-      cache_write_microusd_per_million: effective.cacheWrite,
-      cache_write_1h_microusd_per_million: effective.cacheWrite1h,
-    },
+    pricing,
   };
   const media = mediaJson(rate);
   if (Object.keys(media).length > 0) provider.media = media;
@@ -432,13 +673,21 @@ async function pricedEntry(
   if (Object.keys(unitPrices).length > 0) provider.unit_prices = unitPrices;
   if (hasTimeWindowsOfferTerms(terms)) {
     // Emit strictly all-in buyer rates (no fee line, percentage, or provider/fee split).
-    const baseRates = customerTokenRatesOf(terms, feeBps);
+    const rateSets = allOfferTokenRateSets(terms);
+    const baseSet = rateSets[0]!;
+    const baseRates = customerTokenRatesOf(baseSet, feeBps);
     if (baseRates !== null) {
-      provider.base_pricing = pricingJsonOf(baseRates, feeBps);
+      const basePricing: JsonObject = pricingJsonOf(baseRates, feeBps);
+      const baseLc = longContextJsonOf(baseSet.longContext, feeBps);
+      if (baseLc !== null) basePricing.long_context = baseLc;
+      provider.base_pricing = basePricing;
     }
     const windowsJson: Json[] = [];
-    for (const w of terms.time_windows!) {
-      const wRates = customerTokenRatesOf(w, feeBps);
+    const windows = terms.time_windows!;
+    for (let i = 0; i < windows.length; i++) {
+      const w = windows[i]!;
+      const wSet = rateSets[i + 1]!;
+      const wRates = customerTokenRatesOf(wSet, feeBps);
       if (wRates === null) continue;
       const entry: JsonObject = {
         utc_days: w.utc_days.map((d) => BigInt(d)),
@@ -446,15 +695,8 @@ async function pricedEntry(
         utc_end_minute: BigInt(w.utc_end_minute),
         ...pricingJsonOf(wRates, feeBps),
       };
-      if (w.long_context != null) {
-        const lcRates = customerTokenRatesOf(w.long_context, feeBps);
-        if (lcRates !== null) {
-          entry.long_context = {
-            threshold_input_tokens: BigInt(w.long_context.threshold_input_tokens),
-            ...pricingJsonOf(lcRates, feeBps),
-          };
-        }
-      }
+      const wLc = longContextJsonOf(wSet.longContext, feeBps);
+      if (wLc !== null) entry.long_context = wLc;
       windowsJson.push(entry);
     }
     if (windowsJson.length > 0) provider.time_windows = windowsJson;
@@ -476,6 +718,10 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
   if (input.expired) return { models: [], unavailable: [] };
   const nowSec = Math.floor(input.nowMs / 1000);
   const listed = listedSupply(input.routes, input.feeBps, nowSec, input.nowMs);
+  const outageByModel =
+    input.outageAnchors !== undefined && input.outageAnchors.length > 0
+      ? listedSupply(input.outageAnchors, input.feeBps, nowSec, input.nowMs)
+      : undefined;
   const since = Math.max(0, input.nowMs - UNAVAILABLE_WINDOW_MS);
   const unavailable: Json[] = input.unavailable
     .filter((u) => !listed.has(u.id) && u.since_ms >= since)
@@ -504,7 +750,7 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
       maxCacheWrite = max(maxCacheWrite, effective.cacheWrite);
       minCacheWrite1h = min(minCacheWrite1h, effective.cacheWrite1h);
       maxCacheWrite1h = max(maxCacheWrite1h, effective.cacheWrite1h);
-      const provider = await pricedEntry(refs, route.workspace_id, route.endpoint_id, route.protocol, offer.terms, rate, input.feeBps);
+      const provider = await pricedEntry(refs, route.workspace_id, route.endpoint_id, route.protocol, offer.terms, rate, input.feeBps, input.nowMs);
       const v2 = input.modelCheck;
       provider.verification =
         route.confidential === true
@@ -542,7 +788,7 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
       if (d.model !== id || serving.has(`${d.endpoint_id}\u0000${d.protocol}`) || d.offer.eligible_until <= nowSec) continue;
       const rate = customerRateOf(d.offer.terms, input.feeBps, input.nowMs);
       if (rate === null) continue;
-      const provider = await pricedEntry(refs, d.workspace_id, d.endpoint_id, d.protocol, d.offer.terms, rate, input.feeBps);
+      const provider = await pricedEntry(refs, d.workspace_id, d.endpoint_id, d.protocol, d.offer.terms, rate, input.feeBps, input.nowMs);
       provider.available = false;
       const expires = BigInt(d.offer.eligible_until) * 1000n;
       provider.verification =
@@ -590,6 +836,15 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
     // one, so a document with none is the server's, which has no confidential entry.
     const translated = input.translations?.get(id);
     if (translated !== undefined && translated.size > 0) model.translated = [...translated].map(([protocol, onto]) => ({ protocol, onto: [...onto] }));
+    const anchored = officialPriceAnchoredProtocols({
+      liveRoutes: routes,
+      outageRoutes: outageByModel?.get(id),
+      translated,
+      official: input.officialPrices?.get(id),
+      feeBps: input.feeBps,
+      nowMs: input.nowMs,
+    });
+    if (anchored.length > 0) model.official_price_anchored_protocols = anchored;
     models.push(model);
   }
   if (input.popularity !== undefined) {
@@ -602,17 +857,29 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
   return { models, unavailable };
 }
 
+export interface CatalogChangesAtOptions {
+  readonly outageAnchors?: readonly CatalogRoute[];
+  readonly officialPrices?: ReadonlyMap<string, OfficialReferenceTarget>;
+}
+
 /**
  * The first time (Unix milliseconds) after `nowMs` at which {@link publicCatalog} of `routes`, `unavailable` and `down`
  * can list differently, all else held: a route leaves the listing once `floor(now / 1000)` reaches the earlier of
  * its expiry and its quote's eligibility (`listedSupply`), so at that second's first millisecond, and a route listed
  * while down once it reaches its offer's `eligible_until`; an unavailable
  * model leaves it once `now - UNAVAILABLE_WINDOW_MS` passes its `since_ms`, so one millisecond after
- * `since_ms + UNAVAILABLE_WINDOW_MS`. Nothing else in the listing moves with the clock (whether it is `expired`
+ * `since_ms + UNAVAILABLE_WINDOW_MS`; an official reference price crosses its 30-day freshness window one millisecond
+ * after `asOfMs + OFFICIAL_PRICE_MAX_AGE_MS`. Nothing else in the listing moves with the clock (whether it is `expired`
  * is the caller's). Infinity when nothing listed can leave. Whoever holds a rendered catalog may answer it until
  * then (gray-jobs ConfigDO `catalog`).
  */
-export function catalogChangesAt(routes: readonly CatalogRoute[], unavailable: readonly UnavailableModel[], nowMs: number, down: readonly CatalogDownRoute[] = []): number {
+export function catalogChangesAt(
+  routes: readonly CatalogRoute[],
+  unavailable: readonly UnavailableModel[],
+  nowMs: number,
+  down: readonly CatalogDownRoute[] = [],
+  options?: CatalogChangesAtOptions,
+): number {
   let at = Number.POSITIVE_INFINITY;
   for (const route of routes) {
     if (route.offer === null) continue;
@@ -633,6 +900,24 @@ export function catalogChangesAt(routes: readonly CatalogRoute[], unavailable: r
       at = Math.min(at, end);
       const transition = nextTimeWindowTransitionMs(d.offer.terms.time_windows, nowMs);
       if (transition < end) at = Math.min(at, transition);
+    }
+  }
+  for (const route of options?.outageAnchors ?? []) {
+    if (route.offer === null) continue;
+    const end = Math.min(route.expires, route.offer.eligible_until) * 1000;
+    if (end > nowMs) {
+      at = Math.min(at, end);
+      const transition = nextTimeWindowTransitionMs(route.offer.terms.time_windows, nowMs);
+      if (transition < end) at = Math.min(at, transition);
+    }
+  }
+  if (options?.officialPrices !== undefined) {
+    for (const official of options.officialPrices.values()) {
+      if (!Number.isFinite(official.asOfMs) || official.asOfMs <= 0) continue;
+      const expiresAt = official.asOfMs + OFFICIAL_PRICE_MAX_AGE_MS + 1;
+      if (expiresAt > nowMs) at = Math.min(at, expiresAt);
+      const becomesFreshAt = official.asOfMs - OFFICIAL_PRICE_MAX_FUTURE_SKEW_MS;
+      if (becomesFreshAt > nowMs) at = Math.min(at, becomesFreshAt);
     }
   }
   return at;

@@ -17,6 +17,7 @@ import {
   type Constraint,
   type EffectiveMetrics,
   type PreferenceLevel,
+  type PriceOverflowDisclosureReason,
   type ReferencePrice,
   type RequestRoutingRecord,
   type RoutingCandidate,
@@ -47,7 +48,7 @@ import {
 } from "@gray/routing";
 import { providerRef, supplierRef } from "@gray/snapshot";
 import { patternRefs, tagsOf, type PreferenceFacts, type PreferenceSnapshot } from "./preference.ts";
-import { type UtilityAsk, type UtilityRoutes, utilityInputOf } from "./routes.ts";
+import { priceGuardMultipleOf, type PriceGuardContext, type UtilityAsk, type UtilityRoutes, utilityInputOf } from "./routes.ts";
 
 /** What the request itself stated of its routing parameters, as far as the record tells it apart from its preset. */
 export interface StatedRouting {
@@ -224,6 +225,10 @@ export interface RoutingFacts {
   readonly poolRefusal?: RoutingPoolRefusal;
   /** Ratio of served route workload cost to first attempted route workload cost when failover crossed > 1.1x (OD-270). */
   readonly failoverPriceMultiple?: number;
+  /** Closed price-overflow disclosure reason when Option C or `price_overflow: "allow"` served > 1.5x cheapest floor. */
+  readonly priceGuardReason?: PriceOverflowDisclosureReason;
+  /** Served-vs-floor workload cost multiple (> 1, rounded to 2 decimal places), paired with `priceGuardReason`. */
+  readonly priceGuardMultiple?: number;
   /** Closed-value summary of the layered preference (2026-12-19), carried on main and confidential entries. */
   readonly preferenceSummary?: RoutingPreferenceSummary;
   /** Whether the request was marked as a client retry (`x-stainless-retry-count >= 1`, 2026-12-19). */
@@ -705,6 +710,9 @@ export function routingRecord(facts: RoutingFacts): RequestRoutingRecord {
     ...(facts.poolFallback === undefined ? {} : { pool_fallback: { pool_id: facts.poolFallback.pool_id, reason: facts.poolFallback.reason } }),
     ...(facts.poolRefusal === undefined ? {} : { pool_refusal: { pool_id: facts.poolRefusal.pool_id, reason: facts.poolRefusal.reason } }),
     ...(facts.failoverPriceMultiple === undefined ? {} : { failover_price_multiple: facts.failoverPriceMultiple }),
+    ...(facts.priceGuardReason === undefined || facts.priceGuardMultiple === undefined
+      ? {}
+      : { price_guard_reason: facts.priceGuardReason, price_guard_multiple: facts.priceGuardMultiple }),
     ...exploreOf(facts),
     ...(facts.preferenceSummary === undefined ? {} : { preference_summary: facts.preferenceSummary }),
     ...(facts.clientRetrying === undefined ? {} : { client_retrying: facts.clientRetrying }),
@@ -1076,10 +1084,47 @@ export function failoverPriceMultipleOf(
   return rounded > FAILOVER_PRICE_MULTIPLE_THRESHOLD ? rounded : undefined;
 }
 
+/**
+ * Computes the closed price-guard disclosure (`reason`, rounded `multiple`, and integer `multipleBps`) for the route
+ * that served (or forwarded bytes on a signed receipt) when it exceeded 1.5x the cheapest cross-protocol anchor.
+ * Returns undefined when no disclosure context applies, no qualifying attempt ran, or the route stayed within 1.5x.
+ */
+export function priceGuardDisclosureOf(
+  context: PriceGuardContext | null,
+  attempts: readonly { readonly endpointId: string; readonly outcome: string; readonly status: number | null; readonly model?: string | null; readonly retryStop?: string | null }[],
+  servingModel: string | null = null,
+  options: { readonly allowUnservedForwarded?: boolean } = {},
+): { readonly reason: PriceOverflowDisclosureReason; readonly multiple: number; readonly multipleBps: bigint } | undefined {
+  if (context === null || attempts.length === 0) return undefined;
+  let servedEndpoint: string | undefined;
+  let lastForwardedEndpoint: string | undefined;
+  for (const a of attempts) {
+    if (servingModel !== null && a.model !== undefined && a.model !== null && a.model !== servingModel) continue;
+    if (!context.routeCostByEndpoint.has(a.endpointId)) continue;
+    if (a.outcome !== "relay_declined" && a.outcome !== "relay_pacing_declined") {
+      lastForwardedEndpoint = a.endpointId;
+    }
+    if (a.outcome === "success" || a.retryStop === "served" || (a.status !== null && a.status >= 200 && a.status < 300)) {
+      servedEndpoint = a.endpointId;
+    }
+  }
+  const endpointId = servedEndpoint ?? (options.allowUnservedForwarded === true ? lastForwardedEndpoint : undefined);
+  if (endpointId === undefined) return undefined;
+  const route = context.routeCostByEndpoint.get(endpointId);
+  if (route === undefined) return undefined;
+  const floorCost = context.floorCostByMeter.get(route.meter);
+  if (floorCost === undefined) return undefined;
+  const ratio = priceGuardMultipleOf(route.cost, floorCost);
+  if (ratio === null) return undefined;
+  return { reason: context.reason, multiple: ratio.multiple, multipleBps: ratio.multipleBps };
+}
+
 export interface RecordOfFactsExtras {
   readonly preferenceSummary?: RoutingPreferenceSummary | null;
   readonly clientRetrying?: boolean | null;
   readonly retryStop?: RoutingRetryStop | null;
+  readonly priceGuardReason?: PriceOverflowDisclosureReason | null;
+  readonly priceGuardMultiple?: number | null;
 }
 
 export function recordOfFacts(
@@ -1098,6 +1143,11 @@ export function recordOfFacts(
 ): RequestRoutingRecord | null {
   if (facts === null) return null;
   const live = facts.refused?.kind === "preference" ? {} : { evidence, headReason: headReasonOf(headReason) };
+  const hasPriceGuard =
+    extras?.priceGuardReason !== undefined &&
+    extras.priceGuardReason !== null &&
+    extras?.priceGuardMultiple !== undefined &&
+    extras.priceGuardMultiple !== null;
   return routingRecordOrNull(
     {
       ...facts,
@@ -1109,6 +1159,7 @@ export function recordOfFacts(
       ...(poolFallback !== undefined && poolFallback !== null ? { poolFallback } : {}),
       ...(poolRefusal !== undefined && poolRefusal !== null ? { poolRefusal } : {}),
       ...(failoverPriceMultiple === undefined ? {} : { failoverPriceMultiple }),
+      ...(hasPriceGuard ? { priceGuardReason: extras.priceGuardReason!, priceGuardMultiple: extras.priceGuardMultiple! } : {}),
       ...(extras?.preferenceSummary === undefined || extras.preferenceSummary === null ? {} : { preferenceSummary: extras.preferenceSummary }),
       ...(typeof extras?.clientRetrying === "boolean" ? { clientRetrying: extras.clientRetrying } : {}),
       ...(extras?.retryStop === undefined || extras.retryStop === null ? {} : { retryStop: extras.retryStop }),

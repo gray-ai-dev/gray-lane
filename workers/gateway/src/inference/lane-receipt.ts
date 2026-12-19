@@ -5,7 +5,7 @@
  * outcome report.
  */
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { ReceiptBuilder, StackEventsChain, checkEventLog } from "@gray/attest";
+import { ReceiptBuilder, StackEventsChain, checkEventLog, type ReceiptPriceGuard } from "@gray/attest";
 import { ERROR_BODY_WAIT_MS, isLaneClientLeftCode } from "@gray/errors";
 import { StackEventDigester, stackBodyDigest } from "@gray/lane";
 import { platformTimers } from "../client.ts";
@@ -16,6 +16,7 @@ import type { LanePeerCall } from "../lane/peer-model.ts";
 import { failureNames } from "../lane/run-common.ts";
 import { addStackReceipt, peerTraceOf } from "../lane/stack.ts";
 import type { LaneDeps, LaneReceiptDraft } from "../lane/types.ts";
+import { priceGuardDisclosureOf } from "../request-routing.ts";
 import type { RequestRecord } from "../sinks.ts";
 import { type LaneAttemptRun, reportLanePick } from "./lane-attempt.ts";
 import { peerAttemptChecks } from "./peer-end.ts";
@@ -23,6 +24,13 @@ import { peerAttemptChecks } from "./peer-end.ts";
 /** docs/design/one-address.md: a receipt of a request that reached the VM through Gray's API says so (`aci/1+gray-api`). */
 function laneArrival(lane: LaneDeps): { readonly arrival?: "gray_api" } {
   return lane.arrival === "gray_api" ? { arrival: "gray_api" } : {};
+}
+
+/** Signed top-level `price_guard` member for an entry receipt when served above the default 1.5x cross-protocol floor. */
+function lanePriceGuard(run: LaneReceiptRun): { readonly priceGuard?: ReceiptPriceGuard } {
+  if (run.facts.privatePoolId !== null) return {};
+  const disclosure = priceGuardDisclosureOf(run.routing.priceGuard, run.log.attempts, run.facts.model, { allowUnservedForwarded: true });
+  return disclosure === undefined ? {} : { priceGuard: { reason: disclosure.reason, multiple_bps: disclosure.multipleBps } };
 }
 
 /** What lane-receipt.ts needs of the run beyond its state: the steps of other sections it calls. */
@@ -168,6 +176,7 @@ export async function signLaneReceipt(run: LaneReceiptRun, lane: LaneDeps, recei
           method: run.request.method,
           servedAt: BigInt(Math.floor(run.deps.clock() / 1000)),
           ...laneArrival(lane),
+          ...lanePriceGuard(run),
         });
         addReceiptEvents(builder, { receivedHash, draft, responseHash: run.receipt.laneResponse?.bodyHash() ?? bodyHashOf(new Uint8Array(0)) });
         const signed = await builder.finalize(lane.state.receiptKey, lane.state.receiptKeyId);
@@ -215,6 +224,7 @@ export async function finishPeer(run: LaneReceiptRun, lane: LaneDeps, receiptId:
       method: run.request.method,
       servedAt: BigInt(Math.floor(run.deps.clock() / 1000)),
       ...laneArrival(lane),
+      ...lanePriceGuard(run),
     });
     builder.addRequestReceivedHash(receivedHash);
     let servedPeerCall: LanePeerCall | null = null;

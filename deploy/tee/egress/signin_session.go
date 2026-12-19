@@ -759,6 +759,17 @@ func (o *stackOps) signInViewLocked(account *opsAccount, view *opsLoginView, now
 		if account.token != nil {
 			token.Seq = account.token.seq
 		}
+		// Confirmed 401 refresh nudge (stack_auth_state.go): clamp expires_at_ms to now once per
+		// account per stackRetestFloor so existing unmodified relay containers call maybeRefresh
+		// on their next 5 s poll without requiring a relay-kit upgrade.
+		if !account.rejected && token.RefreshToken != nil {
+			if mark, ok := o.forcedRefresh[account.id]; ok && mark.seq == currentTokenSeq(account) {
+				nowMS := now.UnixMilli()
+				if token.ExpiresAtMS == nil || nowMS < *token.ExpiresAtMS {
+					token.ExpiresAtMS = &nowMS
+				}
+			}
+		}
 		view.Token = token
 	}
 	st := o.srv.signIn

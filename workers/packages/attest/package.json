@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./price-guard": "./src/price-guard.ts",
     "./stream-hash": "./src/stream-hash.ts"
   },
   "scripts": {

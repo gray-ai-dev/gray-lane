@@ -50,7 +50,7 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch): Promise<M
   run.facts.toolIds?.prepare({ protocol: prepared.protocol, body: prepared.body, layout: prepared.layout, translated: run.facts.translation !== null });
   const answering = answeringOf(run, o, prepared);
   const plan = dispatchPlan(run, o);
-  const d = new Dispatcher(plan);
+  const d = new Dispatcher(plan, undefined, { earlyProbeUsed: run.admitting.earlyProbeSpent });
   run.admitting.dispatcher = d;
   run.admitting.modelPasses = 0;
   run.admitting.dispatchSkip = null;
@@ -562,7 +562,7 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
   // The early probe a relay's decline asked for failed, and every other attempt was a decline (early-probe.ts): the
   // request is answered as the declines would have answered it, 503 with a Retry-After no later than the cooldown's
   // scheduled end, which the failure does not move (2026-12-13). A request error (4xx) stands.
-  if (error.status >= 500 && onlyEarlyProbeFailed(run.log.attempts, run.admitting.earlyProbeTried)) {
+  if (error.status >= 500 && onlyEarlyProbeFailed(run.log.attempts, d.earlyProbeTried)) {
     error = declinedEverywhereAnswer(error, d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock()), true);
   }
   // The next model the customer listed may serve the request: the dispatcher gave up for this model alone,

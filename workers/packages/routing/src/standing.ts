@@ -4,7 +4,7 @@
 // area's vectors. Wire shapes in snake_case: the console passes them on as the API carries them.
 
 import { tauOf } from "./policy.ts";
-import { band, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, exploreCandidates, judged, meterGroups, prepare, unselectedChance, weightBelow } from "./utility.ts";
+import { band, bandCongestionOf, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, exploreCandidates, judged, meterGroups, prepare, unselectedChance, weightBelow } from "./utility.ts";
 import type { Band, Check, Facts, Scored } from "./utility.ts";
 import type { Constraint as RoutingRequirementName, EstimateState, MetricSource, Preset, RoutingPolicy, SummaryEstimate, TtftPercentile, UtilityInput, UtilityRoute } from "./utility-types.ts";
 
@@ -114,7 +114,7 @@ export function firstChoiceShares(input: UtilityInput): ReadonlyMap<string, numb
   if (outcome.kind !== "passed") return shares;
   const group = meterGroups(outcome.alive, scored).find((routes) => routes.length > 0);
   if (group === undefined) return shares;
-  const groupBand = band(group, scored, input.policy);
+  const groupBand = band(group, scored, input.policy, bandCongestionOf(input));
   const computed = groupFirstChoiceShares(groupBand, scored, input.policy, input.feedAvailable);
   for (const [i, share] of computed) shares.set(scored[i]!.route.key, share);
   return shares;
@@ -142,7 +142,7 @@ export function presetStanding(input: UtilityInput, subject: string): StandingRe
   const unscored: StandingResult = { state: "behind", share: 0, behind: null, price_cut_to_enter: null, share_on_entry: null, excluded_by: null };
   // Never first while a token-priced route passes, whatever its price, and not compared with that group.
   if (own.facts.unit && tokens.length > 0) return unscored;
-  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy);
+  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled));
   const base: StandingResult = { ...unscored, behind: Math.exp(groupBand.lnMax - own.lnU) - 1 };
   const shares = groupFirstChoiceShares(groupBand, scored, modeled.policy, modeled.feedAvailable);
   const ownShare = shares.get(s) ?? 0;

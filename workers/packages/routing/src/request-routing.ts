@@ -2,10 +2,16 @@
 // the record both entries write into `request_logs.routing` and the two views the reads answer. Wire shapes in
 // snake_case, as the column and the API carry them; the server's request_log/routing.rs is the same.
 
+import {
+  PRICE_OVERFLOW_DISCLOSURE_REASONS,
+  type PriceOverflowDisclosureReason,
+} from "@gray/attest/price-guard";
 import { STOPS, type Stop } from "@gray/errors/stops";
 import { asBool, asF64, asStr, asU64, get, isArray, isObject, type Json, type JsonObject } from "@gray/json";
 import type { ModeSource } from "./params.ts";
 import { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type Constraint, type MetricSource, type Preset, type RequestedSort, type SessionRedraw, type TtftPercentile } from "./utility-types.ts";
+
+export { PRICE_OVERFLOW_DISCLOSURE_REASONS, type PriceOverflowDisclosureReason };
 
 /** The record's format; a reader that meets another answers `routing: null`. */
 export const REQUEST_ROUTING_VERSION = 1;
@@ -192,6 +198,17 @@ export interface OpsRequestRouting {
    */
   readonly failover_price_multiple?: number;
   /**
+   * Present when the served route exceeded the default 1.5x cross-protocol price-overflow floor (OD-270 Option C,
+   * 2026-12-19): closed reason (`official_reference_anchor` or `price_overflow_allowed`), paired with
+   * `price_guard_multiple`. Carried on both main and confidential entries and visible in customer and operator views.
+   */
+  readonly price_guard_reason?: PriceOverflowDisclosureReason;
+  /**
+   * Ratio of the served route's all-in workload cost to the cheapest eligible cross-protocol anchor workload cost
+   * (> 1, rounded to 2 decimal places), paired with `price_guard_reason`.
+   */
+  readonly price_guard_multiple?: number;
+  /**
    * Present only when `head_reason` is `unselected` (guarded exploration, docs/utility-routing.md "Draw and order" 5,
    * 2026-12-18): the in-window route the draw had put first, before exploration moved an outside-window route ahead of
    * it, and the price cap the explored route was held to. Absent on every other request and in records written before
@@ -357,6 +374,8 @@ export interface RequestRouting {
   readonly chosen: { readonly supplier: string } | null;
   readonly refusal: { readonly exclusion: RoutingExclusion } | null;
   readonly failover_price_multiple?: number;
+  readonly price_guard_reason?: PriceOverflowDisclosureReason;
+  readonly price_guard_multiple?: number;
 }
 
 // ---------------------------------------------------------------- reading a stored record back
@@ -399,6 +418,10 @@ const atLeastZero: Read<number> = (v) => {
 const aboveFailoverThreshold: Read<number> = (v) => {
   const x = number(v);
   return x > FAILOVER_PRICE_MULTIPLE_THRESHOLD ? x : fail();
+};
+const aboveOne: Read<number> = (v) => {
+  const x = number(v);
+  return x > 1 ? x : fail();
 };
 /** A share: from 0 to 1. */
 const fraction: Read<number> = (v) => {
@@ -672,7 +695,7 @@ const RECORD = [
  * The record's members a later release added, which a record written before it lacks: `mode_source` absent reads as
  * null; `checks` absent stays absent (never null: the record has it only when the checks were not made).
  */
-const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple", "explore", "preference_summary", "client_retrying", "retry_stop"];
+const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple", "price_guard_reason", "price_guard_multiple", "explore", "preference_summary", "client_retrying", "retry_stop"];
 
 /** The members after `v`, in the server's order (`OpsRequestRouting`). */
 function opsMembers(o: JsonObject): OpsRequestRouting {
@@ -684,6 +707,9 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
   // Exploration's evidence belongs to an explored head alone.
   const parsedExplore = Object.hasOwn(o, "explore") ? explore(at(o, "explore")) : undefined;
   if (parsedExplore !== undefined && headReason !== "unselected") fail();
+  const parsedPriceGuardReason = Object.hasOwn(o, "price_guard_reason") ? word(PRICE_OVERFLOW_DISCLOSURE_REASONS)(at(o, "price_guard_reason")) : undefined;
+  const parsedPriceGuardMultiple = Object.hasOwn(o, "price_guard_multiple") ? aboveOne(at(o, "price_guard_multiple")) : undefined;
+  if ((parsedPriceGuardReason === undefined) !== (parsedPriceGuardMultiple === undefined)) fail();
   return {
     entry: word(ENTRIES)(at(o, "entry")),
     policy_version: count(at(o, "policy_version")),
@@ -713,6 +739,7 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     ...(Object.hasOwn(o, "pool_fallback") ? { pool_fallback: poolFallback(at(o, "pool_fallback")) } : {}),
     ...(Object.hasOwn(o, "pool_refusal") ? { pool_refusal: poolRefusal(at(o, "pool_refusal")) } : {}),
     ...(Object.hasOwn(o, "failover_price_multiple") ? { failover_price_multiple: aboveFailoverThreshold(at(o, "failover_price_multiple")) } : {}),
+    ...(parsedPriceGuardReason === undefined || parsedPriceGuardMultiple === undefined ? {} : { price_guard_reason: parsedPriceGuardReason, price_guard_multiple: parsedPriceGuardMultiple }),
     ...(parsedExplore === undefined ? {} : { explore: parsedExplore }),
     ...(Object.hasOwn(o, "preference_summary") ? { preference_summary: preferenceSummary(at(o, "preference_summary")) } : {}),
     ...(Object.hasOwn(o, "client_retrying") ? { client_retrying: flag(at(o, "client_retrying")) } : {}),
@@ -758,6 +785,9 @@ export function customerRouting(record: RequestRoutingRecord): RequestRouting {
     chosen: record.chosen === null ? null : { supplier: record.chosen.supplier },
     refusal: record.refusal,
     ...(record.failover_price_multiple === undefined ? {} : { failover_price_multiple: record.failover_price_multiple }),
+    ...(record.price_guard_reason === undefined || record.price_guard_multiple === undefined
+      ? {}
+      : { price_guard_reason: record.price_guard_reason, price_guard_multiple: record.price_guard_multiple }),
   };
 }
 

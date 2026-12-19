@@ -277,8 +277,8 @@ type feedItem struct {
 // effective lease is already ended at now, the table is left empty immediately.
 func (st *stack) setAccounts(version, push uint64, accounts map[string]stackAccount, until time.Time, hasUntil bool) bool {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if st.accountsSet && (version < st.accountsVersion || (version == st.accountsVersion && push < st.accountsPush)) {
+		st.mu.Unlock()
 		return false
 	}
 	if hasUntil {
@@ -293,8 +293,10 @@ func (st *stack) setAccounts(version, push uint64, accounts map[string]stackAcco
 	st.accountsSet = true
 	// S40: a new credential clears the entries that say so, in the same step as the table, so no answer of the old
 	// credential can set an entry between the two. Pacing updates configured limits while preserving active counters.
-	st.health.tableChanged(accountHashes(accounts), accountCredGens(accounts))
+	effects := st.health.tableChanged(accountHashes(accounts), accountCredGens(accounts))
 	st.pacing.tableChanged(accounts)
+	st.mu.Unlock()
+	st.health.dispatchAuthEffects(effects)
 	return true
 }
 

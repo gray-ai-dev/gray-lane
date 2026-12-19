@@ -112,6 +112,8 @@ type stackOps struct {
 	persistWait   time.Duration
 	// retests is each account's last retest (stack_retest.go): one per token family, one per stackRetestFloor.
 	retests map[string]retestMark
+	// forcedRefresh records the last confirmed-401 refresh nudge per account (stack_auth_state.go): at most once per stackRetestFloor.
+	forcedRefresh map[string]forcedRefreshMark
 }
 
 type opsAccount struct {
@@ -171,9 +173,14 @@ type opsTestResult struct {
 }
 
 func newStackOps(srv *server, table opTable, now func() time.Time) *stackOps {
-	return &stackOps{srv: srv, table: table, now: now, jitter: randomJitter, accounts: map[string]*opsAccount{},
+	o := &stackOps{srv: srv, table: table, now: now, jitter: randomJitter, accounts: map[string]*opsAccount{},
 		familyChanged: make(chan struct{}), persistWait: defaultLoginPersistWait,
 		loginRate: loginRate{perMinute: defaultLoginCallsPerMinute}}
+	if srv != nil && srv.stack != nil && srv.stack.health != nil {
+		srv.stack.health.authCaps = o.accountAuthCaps
+		srv.stack.health.onAuth = srv.applyAuthEffects
+	}
+	return o
 }
 
 // randomJitter is a uniform duration in [0, max) from crypto/rand: the container cannot predict or move it.

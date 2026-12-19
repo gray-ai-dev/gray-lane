@@ -982,6 +982,16 @@ export class Preference {
     if (this.priceOverflow === "capped") return true;
     return this.maxPrice === null && !hasExplicitMaxPriceMultiple && this.order.length === 0 && this.only.length === 0 && this.narrowedBy.length === 0;
   }
+
+  /**
+   * Whether the OD-270 Option C official-reference cross-protocol anchor may run when the default 1.5× guard
+   * excludes every reachable route on the requested API: ONLY when `price_overflow` was omitted at every level
+   * (request, key, and workspace). Explicit `"capped"` at any level stays strictly within 1.5× of the cheapest
+   * eligible route and never falls through to Option C.
+   */
+  priceOverflowAllowsOfficialAnchor(): boolean {
+    return this.priceOverflow === null;
+  }
 }
 
 // ---------------------------------------------------------------- a request's routing, from its body and its header

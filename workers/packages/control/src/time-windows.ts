@@ -25,8 +25,8 @@ export const MAX_OFFER_TIME_WINDOWS = 16;
 const EPOCH_UTC_DAY_OFFSET = 4 * MINUTES_PER_DAY;
 
 const DEFAULT_MAX_PRICE_MICROUSD_PER_MILLION = 1_000_000_000_000;
-const DEFAULT_MIN_LONG_CONTEXT_THRESHOLD = 1_000;
-const DEFAULT_MAX_LONG_CONTEXT_THRESHOLD = 100_000_000;
+export const MIN_LONG_CONTEXT_THRESHOLD = 1_000;
+export const MAX_LONG_CONTEXT_THRESHOLD = 100_000_000;
 
 /** Schedule fields of an `OfferTimeWindow` (snake_case offer JSON shape). */
 export interface TimeWindowSchedule {
@@ -353,8 +353,8 @@ export function validateOfferTimeWindows(
   }
 
   const maxPrice = options.maxPriceMicrousdPerMillion ?? DEFAULT_MAX_PRICE_MICROUSD_PER_MILLION;
-  const minLc = options.minLongContextThreshold ?? DEFAULT_MIN_LONG_CONTEXT_THRESHOLD;
-  const maxLc = options.maxLongContextThreshold ?? DEFAULT_MAX_LONG_CONTEXT_THRESHOLD;
+  const minLc = options.minLongContextThreshold ?? MIN_LONG_CONTEXT_THRESHOLD;
+  const maxLc = options.maxLongContextThreshold ?? MAX_LONG_CONTEXT_THRESHOLD;
   const validPrice = (r: unknown): r is number => typeof r === "number" && Number.isSafeInteger(r) && r >= 0 && r <= maxPrice;
 
   // Occupancy bitmap over every UTC minute of the week (0..10079); 0 = free, 1 = occupied.

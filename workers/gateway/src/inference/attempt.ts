@@ -20,7 +20,7 @@ import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
 import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined, markSessionUnguarded, pauseWarmCarry } from "../preference.ts";
 import { isolateAccountFaults } from "../account-faults.ts";
-import { isolateDeclines } from "../declines.ts";
+import { isolateDeclines, isolateSoftCapacity, resolveCongestionMode, softCapacityOutcomeOf } from "../declines.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { BEDROCK_ACCOUNT_REST_SAID, bedrockAccount, bedrockAccountPeers, isolateAccountRefusals, keyDigest } from "../lane/bedrock/route.ts";
 import { type Route, probeLeases, rankKeyOf } from "../routes.ts";
@@ -99,11 +99,22 @@ export function endAttempt(
   if (run.admitting.current === attempt) run.admitting.current = null;
   const record = attempt.route.record;
   const answered = facts.answered === true;
-  // A relay's pre-dial decline draws its route a little less in this isolate's next rankings, for 15 minutes at most
-  // (declines.ts; the owner's 2026-12-08 rule): never a failure, a rest or an exclusion. Gray's own model check declined
-  // says no customer was: a relay that takes one client alone declines every check.
-  if (outcome.kind === "not_counted" && (outcome.reason === "relay_declined" || outcome.reason === "relay_pacing_declined") && !run.caller.modelCheck) {
+  // Single decline signal per draw (2026-12-19):
+  // - `"off"`: legacy `DeclineMemory` only; never touches `SoftCapacityMemory`.
+  // - `"redraw_only"`: updates `DeclineMemory` (for fresh draws) AND `SoftCapacityMemory` (for declined redraws).
+  // - `"all"`: updates `SoftCapacityMemory` only (`DeclineMemory` unused).
+  const congestionMode = resolveCongestionMode(run.deps.cfg.routingCongestionMode);
+  if (congestionMode !== "all" && outcome.kind === "not_counted" && (outcome.reason === "relay_declined" || outcome.reason === "relay_pacing_declined") && !run.caller.modelCheck) {
     (run.deps.declines ?? isolateDeclines()).declined(record.endpointId, record.model, run.deps.clock());
+  }
+  if (congestionMode !== "off") {
+    const softOutcome = softCapacityOutcomeOf({
+      modelCheck: run.caller.modelCheck,
+      rejected: facts.rejected === true,
+      outcome,
+      ...(facts.routeAttemptCode === undefined ? {} : { routeAttemptCode: facts.routeAttemptCode }),
+    });
+    (run.deps.softCapacity ?? isolateSoftCapacity()).recordOutcome(record.endpointId, record.model, softOutcome, run.deps.clock());
   }
   // An attempt at the session's provider that did not succeed: the session's route failed this request
   // (docs/utility-routing.md "Sessions", `failed`). A pre-dial `relay_declined` / `relay_pacing_declined`

@@ -16,5 +16,9 @@ export function gatewayRoutingOf(routing: SnapshotRouting, snapshotVersion: numb
   if (invalid !== null) {
     emitStructuredLog({ level: "alert", event: "routing_policy_invalid", version: snapshotVersion, policy_version: routing.version, message: invalid }, { stream: "error" });
   }
-  return { policy, referencePrices: new Map(routing.referencePrices.map((p) => [p.model, p])) };
+  return {
+    policy,
+    referencePrices: new Map(routing.referencePrices.map((p) => [p.model, p])),
+    ...(routing.officialPrices === undefined ? {} : { officialPrices: new Map(routing.officialPrices.map((p) => [p.model, p])) }),
+  };
 }

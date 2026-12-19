@@ -64,9 +64,15 @@ type stackHealth struct {
 	windowRules []coolingWindowRule
 	gens        map[string]uint64
 	entries     map[coolingKey]*coolingEntry
-	// refreshRefused names the accounts whose current credential's refresh the vendor refused (stack_cooling.go
-	// refreshRefused); a renewed token or a new credential, generation or hash forgets it.
+	// refusedRefresh names the accounts whose current credential's refresh the vendor refused (stack_auth_state.go);
+	// a renewed token or a new credential, generation or hash forgets it.
 	refusedRefresh map[string]bool
+	// auth holds each OAuth account's auth state machine and single-flight floor timestamps (stack_auth_state.go).
+	auth map[string]*accountAuthState
+	// authCaps reads an account's refresh/probe capabilities from stackOps before acquiring h.mu.
+	authCaps func(account string) authAccountCaps
+	// onAuth dispatches post-unlock auth side effects (confirm probe, forced refresh, login rejection).
+	onAuth func([]authEffect)
 	// modelEntries counts model-scope entries, modelPerAccount them by account (S38's bounds).
 	modelEntries    int
 	modelPerAccount map[string]int
@@ -77,7 +83,7 @@ type stackHealth struct {
 
 func newStackHealth(now func() time.Time) *stackHealth {
 	return &stackHealth{now: now, startedMS: now().UnixMilli(), mode: coolingOff, accounts: map[string]*accountHealth{},
-		entries: map[coolingKey]*coolingEntry{}, modelPerAccount: map[string]int{},
+		entries: map[coolingKey]*coolingEntry{}, auth: map[string]*accountAuthState{}, modelPerAccount: map[string]int{},
 		tableHashes: map[string][]string{}, tableCredGens: map[string][]uint64{}}
 }
 
@@ -149,9 +155,12 @@ func (h *stackHealth) attemptEnded(account string) {
 // observe takes one vendor answer of an account (a relay call or a test): its windows replace the account's of
 // the same key, and the rules run on it (S36, S38). full reports an entry the bounds left out.
 func (h *stackHealth) observe(o stackObservation) (full bool) {
-	nowMS := h.now().UnixMilli()
+	now := h.now()
+	var caps authAccountCaps
+	if o.credentialType == "oauth_access_token" {
+		caps = h.capsFor(o.account)
+	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	// A count_tokens answer's windows are the count limit's and replace none of generation's (stackObservation.countTokens).
 	if len(o.windows) > 0 && !o.countTokens {
 		a := h.accountLocked(o.account)
@@ -159,7 +168,13 @@ func (h *stackHealth) observe(o stackObservation) (full bool) {
 			a.windows[w.Key] = w
 		}
 	}
-	return h.runRulesLocked(o, nowMS)
+	var eff authEffect
+	full, eff = h.runRulesLocked(o, caps, now)
+	h.mu.Unlock()
+	if eff.any() {
+		h.dispatchAuthEffects([]authEffect{eff})
+	}
+	return full
 }
 
 // pruneLocked forgets the accounts nothing names any more: not in the account table, not listed by the cooling
@@ -170,6 +185,13 @@ func (h *stackHealth) pruneLocked() {
 		_, tabled := h.tableHashes[id]
 		if account.inFlight == 0 && !listed && !tabled && !h.hasEntriesLocked(id) {
 			delete(h.accounts, id)
+		}
+	}
+	for id, st := range h.auth {
+		_, listed := h.gens[id]
+		_, tabled := h.tableHashes[id]
+		if !listed && !tabled && !h.hasEntriesLocked(id) && !st.probeInFlight && st.state == authStateServing {
+			delete(h.auth, id)
 		}
 	}
 }
@@ -262,10 +284,10 @@ type stackHealthCooling struct {
 // attempt in flight, by id; each one's entries by model (the account's own first), its windows in
 // STACK_WINDOW_KEYS order. A cool that ended is dropped, not listed.
 func (h *stackHealth) snapshot(tableIDs []string) stackHealthDocument {
-	nowMS := h.now().UnixMilli()
+	now := h.now()
+	nowMS := now.UnixMilli()
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.sweepLocked(nowMS)
+	effects := h.sweepLocked(now)
 	doc := stackHealthDocument{StartedMS: h.startedMS, Accounts: []stackHealthEntry{},
 		Rules: stackHealthRules{Push: strconv.FormatUint(h.push, 10), Mode: h.mode},
 		Counters: stackHealthCounter{RequestUnknown: h.requestUnknown.Load(), AttemptsExceeded: h.attemptsExceeded.Load(),
@@ -320,6 +342,8 @@ func (h *stackHealth) snapshot(tableIDs []string) stackHealthDocument {
 		}
 		doc.Accounts = append(doc.Accounts, entry)
 	}
+	h.mu.Unlock()
+	h.dispatchAuthEffects(effects)
 	return doc
 }
 
@@ -434,11 +458,12 @@ func (s *server) serveCooling(rec *responseRecorder, r *http.Request, entry *req
 	rec.WriteHeader(http.StatusNoContent)
 }
 
-// tableChanged takes a new account table (S40's credential-change clear); the stack's lock is held.
-func (h *stackHealth) tableChanged(hashes map[string][]string, credGens map[string][]uint64) {
+// tableChanged takes a new account table (S40's credential-change clear); returns any post-unlock auth effects.
+func (h *stackHealth) tableChanged(hashes map[string][]string, credGens map[string][]uint64) []authEffect {
+	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.tableChangedLocked(hashes, credGens)
+	return h.tableChangedLocked(hashes, credGens, now)
 }
 
 // accountHashes groups an account table's credentials by account, each account's sorted.

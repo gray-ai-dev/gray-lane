@@ -22,7 +22,7 @@ import { flushSinks } from "../lane/remote/sinks.ts";
 import { withoutTicket } from "../model-check.ts";
 import { redactedHeaders, redactedQuery } from "../redact.ts";
 import { type RefusalDetail, refusalDetailLogLine, refusalDetailOf } from "../refusal-log.ts";
-import { failoverPriceMultipleOf, preferenceSummaryOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
+import { failoverPriceMultipleOf, preferenceSummaryOf, priceGuardDisclosureOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
 import { type AdmissionStage, type RequestOutcome, type RequestRecord, attemptRouteCode, contentAttempts, emitRecord, recordDelivery, usageCounters } from "../sinks.ts";
 import type { KeyRecord } from "../snapshot.ts";
 import { settledBy } from "../withheld.ts";
@@ -288,6 +288,10 @@ export function record(
   // A relay's decline before any vendor call is no attempt here: a request every relay declined or passed over gets
   // its skips and terminal dispatch_skip (2026-12-13 busy 503s; 2026-12-19 pacing-decline 429s).
   const nonDeclinedAttempts = run.log.attempts.filter((a) => a.outcome !== "relay_declined" && a.outcome !== "relay_pacing_declined").length;
+  const priceGuard =
+    run.facts.privatePoolId === null
+      ? priceGuardDisclosureOf(run.routing.priceGuard, run.log.attempts, run.facts.model, { allowUnservedForwarded: status === 200 })
+      : undefined;
   const record: RequestRecord = {
     requestId: run.requestId,
     requestKey: run.caller.requestKey,
@@ -376,6 +380,7 @@ export function record(
         preferenceSummary: run.routing.preferenceRecord === null ? null : preferenceSummaryOf(run.routing.preferenceRecord),
         clientRetrying: run.admitting.clientRetrying,
         retryStop: run.admitting.retryStop,
+        ...(priceGuard === undefined ? {} : { priceGuardReason: priceGuard.reason, priceGuardMultiple: priceGuard.multiple }),
       },
     ),
     ...(run.routing.preferenceRecord === null ? {} : { preference: run.routing.preferenceRecord }),

@@ -300,6 +300,28 @@ const FREE_DISCONNECT_CLASS_SET: ReadonlySet<unknown> = new Set(FREE_DISCONNECT_
 export const isFreeDisconnectClass = (v: unknown): v is FreeDisconnectClass => FREE_DISCONNECT_CLASS_SET.has(v);
 
 /**
+ * Closed set of attempt usage notes persisted in `request_logs.route_attempts` as `usage_note`:
+ * why Gray counted or billed an attempt's usage beyond the upstream's raw counters (for example
+ * `partial_estimated_input` when a client left a streamed request before usage arrived and Gray
+ * counted the input itself, or `image_usage_unsplit` when a Gemini image answer omitted an IMAGE split).
+ */
+export const ATTEMPT_USAGE_NOTES = Object.freeze([
+  "image_usage_unsplit",
+  "partial_estimated_input",
+  "partial_estimated_output",
+  "partial_estimated_input_output",
+] as const);
+export type AttemptUsageNote = (typeof ATTEMPT_USAGE_NOTES)[number];
+
+const ATTEMPT_USAGE_NOTE_SET: ReadonlySet<unknown> = new Set(ATTEMPT_USAGE_NOTES);
+export const isAttemptUsageNote = (v: unknown): v is AttemptUsageNote => ATTEMPT_USAGE_NOTE_SET.has(v);
+
+/** `{ usageNote }` when `v` is in `ATTEMPT_USAGE_NOTES`, else nothing: unknown values are left out alone. */
+export function withUsageNote(v: unknown): { readonly usageNote?: AttemptUsageNote } {
+  return isAttemptUsageNote(v) ? { usageNote: v } : {};
+}
+
+/**
  * The class of an attempt's failure (record.rs Attempt `retry_class`, main's retry::Class; docs/api-errors.md,
  * Retries): the gateway's AttemptRecord `retryClass` and a row's `routeAttempts` share these words.
  */
@@ -417,6 +439,12 @@ export interface RouteAttempt {
    * document for this attempt. Present only when `upstreamVerified === true`.
    */
   readonly attestedSessionId?: string;
+  /**
+   * Closed-list usage note (`ATTEMPT_USAGE_NOTES`), persisted in `request_logs.route_attempts` as
+   * `usage_note`, when Gray counted or billed usage beyond raw upstream counters. Absent otherwise
+   * and from a gateway before it.
+   */
+  readonly usageNote?: AttemptUsageNote;
 }
 
 /**
@@ -1118,6 +1146,7 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       // An account fault's window count, or left out alone.
       ...withAccountFaults(o.accountFaults),
       ...attestedAttemptOf(o),
+      ...withUsageNote(o.usageNote),
     };
   });
 }
@@ -1159,6 +1188,7 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   accountFaults: "account_faults",
   upstreamVerified: "upstream_verified",
   attestedSessionId: "attested_session_id",
+  usageNote: "usage_note",
 });
 
 /**

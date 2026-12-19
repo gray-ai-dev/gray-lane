@@ -27,7 +27,7 @@ import type { AttemptEvidence, ProviderFailures, RequestEvidence } from "../traf
 import type { RecordedSides } from "../money.ts";
 import type { Outbound } from "../outbound.ts";
 import type { AnswerShare, Retained } from "../retained.ts";
-import type { UtilityAsk } from "../routes.ts";
+import type { PriceGuardContext, UtilityAsk } from "../routes.ts";
 import type { RefusalDetail } from "../refusal-log.ts";
 import { statedOf, type PreferenceLevelFacts, type RoutingFacts, type StatedRouting } from "../request-routing.ts";
 import type { AdmissionStage, clientFields, AttemptRecord, BillingOutcome, CandidateRecord, FreeReason, RequestOutcome, RetryEvent } from "../sinks.ts";
@@ -407,6 +407,8 @@ export interface RoutingState {
   priceOverflowExcluded: number;
 /** True when the active model ran under the default 1.5x price overflow guard (used to fence session-pin preservation). */
   priceOverflowGuarded: boolean;
+/** Disclosure context when Option C official-reference anchoring or caller-opted `price_overflow: "allow"` applies. */
+  priceGuard: PriceGuardContext | null;
 }
 
 /**
@@ -554,13 +556,10 @@ export interface AdmissionState {
 /** The cold pass whose repeat is about to acquire (`otherOperator` takes it at that route's shard, once). */
   coldRepeatAt: ColdPass | null;
 /**
- * The early probe after a relay's decline (early-probe.ts): the route the refit asked to take its key's probe before the
- * cooldown ends, until its permit is asked for; and whether the request has asked for its one.
+ * Whether this request has already consumed its single `early_probe_after_decline` across model fallbacks
+ * (`Dispatcher` owns the per-model armed/tried early probe state via `failover-machine.ts`).
  */
-  earlyProbeRoute: string | null;
   earlyProbeSpent: boolean;
-  /** The route whose early probe the root granted (its endpoint id): its failure is answered as the declines would be. */
-  earlyProbeTried: string | null;
 }
 
 /** The hold and its settlement: what was held, charged or released, and why. */
@@ -977,6 +976,7 @@ export function newRoutingState(): RoutingState {
     peerSkippedAll: false,
     priceOverflowExcluded: 0,
     priceOverflowGuarded: false,
+    priceGuard: null,
   };
 }
 
@@ -1027,9 +1027,7 @@ export function newAdmissionState(): AdmissionState {
     deferred: new Map<string, { readonly upstreamMayStillWork: boolean; readonly facts: ReleaseFacts }>(),
     coldRepeated: false,
     coldRepeatAt: null,
-    earlyProbeRoute: null,
     earlyProbeSpent: false,
-    earlyProbeTried: null,
   };
 }
 

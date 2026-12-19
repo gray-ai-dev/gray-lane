@@ -81,18 +81,18 @@ func retestCredential(account *opsAccount, family *opsToken) (http.Header, bool)
 
 // retestLocked starts the retest of an account whose new token family was just installed (o.mu held). It only
 // gathers what the test needs; whether the account is held, the floor and the test itself run on a goroutine, without
-// o.mu.
-func (o *stackOps) retestLocked(account *opsAccount, family *opsToken) {
+// o.mu. Reports whether a retest goroutine was launched.
+func (o *stackOps) retestLocked(account *opsAccount, family *opsToken) bool {
 	if o.srv == nil || o.srv.stack == nil || o.srv.stack.health == nil || family == nil {
-		return
+		return false
 	}
 	protocol := retestProtocol(account.vendor, account.credentialType)
 	if protocol == "" {
-		return
+		return false
 	}
 	credential, ok := retestCredential(account, family)
 	if !ok {
-		return
+		return false
 	}
 	models := append([]string(nil), account.models...)
 	sort.Strings(models)
@@ -100,6 +100,7 @@ func (o *stackOps) retestLocked(account *opsAccount, family *opsToken) {
 	o.wg.Go(func() {
 		o.srv.retestHeld(id, vendor, credentialType, protocol, models, credential, seq)
 	})
+	return true
 }
 
 // takeRetest records that a retest of the account's token family seq starts now: false when one ran for this family
@@ -129,6 +130,12 @@ func (h *stackHealth) retestModel(account string, models []string, nowMS int64) 
 		}
 	}
 	if len(keys) == 0 {
+		if st := h.auth[account]; st != nil && st.postRefresh {
+			if len(models) > 0 {
+				return models[0], true
+			}
+			return "", true
+		}
 		return "", false
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].model < keys[j].model })
@@ -187,11 +194,7 @@ func (s *server) retestHeld(accountID, vendor, credentialType, protocol string, 
 	if st.leaseEnded() {
 		return
 	}
-	answer := s.runAccountTest(context.Background(), accountTest{account: account, protocol: protocol, model: model, credential: credential})
-	// The renewed token was revoked too: the account cannot recover by itself (stack_cooling.go revokedHold).
-	if answer.Status != nil && *answer.Status == http.StatusUnauthorized && answer.VendorCode != nil && *answer.VendorCode == codeTokenRevoked {
-		st.health.revokedHold(accountID, st.now().UnixMilli())
-	}
+	answer := s.runAccountTest(context.Background(), accountTest{account: account, protocol: protocol, model: model, credential: credential, source: obsSourceRetest})
 	s.ops.recordTest(accountID, model, answer)
 	entry := requestLog{Event: stackRetestEvent, Route: stackAccountTestsPath, DurationMS: answer.TotalMS}
 	if answer.Status != nil {
