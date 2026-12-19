@@ -2026,7 +2026,6 @@ export function candidatesFromJson(value: Json | undefined): Candidate[] {
 export {
   AFFINITY_PER_WORKSPACE,
   AFFINITY_WORKSPACES,
-  type AffinityMode,
   LANE_LIVE_ROUTING_DEFAULT_FIELDS,
   PREFERENCE_FIELDS,
   type PreferenceField,
@@ -2042,7 +2041,6 @@ export {
   ROUTING_HEADER,
   ROUTING_HEADER_MAX_BYTES,
   type RequestRoutingTaken,
-  type RequestedSort,
   type RouteTag,
   type Tags,
   isRoutingRef,

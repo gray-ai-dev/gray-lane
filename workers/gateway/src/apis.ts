@@ -200,6 +200,7 @@ export class ModelApiRun implements ApiRunCore {
   // retries stopped, the routes passed over, why the head went first, a recovery probe's endpoint and the
   // Retry-After of an all_endpoints_in_recovery, and each retry event (the Analytics Engine retry points).
   attemptsAllowedCount: number | null = null;
+  clientRetrying: boolean | null = null;
   retryStop: Stop | null = null;
   readonly skippedRoutes: { endpointId: string; reason: string }[] = [];
   /** The candidates the record names (inference.ts `routingCandidates`): the formula's, in the plan's order. */

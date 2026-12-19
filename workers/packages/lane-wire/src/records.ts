@@ -1,4 +1,5 @@
 import { TRANSLATED_DROPPED_MAX } from "@gray/attest";
+import { STOPS } from "@gray/errors/stops";
 import { ttftMsHolds } from "@gray/perf-metrics";
 import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import {
@@ -9,6 +10,7 @@ import {
   ATTEMPT_MEASURE_MAX_MS,
   ATTEMPT_MEASURE_MAX_OUTPUT_TOKENS,
   ATTEMPT_MEASURES,
+  attestedAttemptOf,
   attemptEstimatesOf,
   attemptMeasuresHold,
   attemptMeasuresOf,
@@ -39,6 +41,7 @@ import {
 } from "@gray/request-index";
 import { SERVICE_REGIONS } from "@gray/snapshot";
 import { z } from "zod";
+import { SESSION_ID_PATTERN } from "./attested-sessions.ts";
 import { BridgeWireError } from "./error.ts";
 import { ENDPOINT_REFUSAL_REASONS } from "./endpoint.ts";
 import { MAX_SAFE_INTEGER, asBigint, asNumber, intSchema, uintSchema } from "./ints.ts";
@@ -103,7 +106,7 @@ export const LANE_FORBIDDEN_EVENT_COLUMNS = Object.freeze(["client_app", "client
  * (and an entry is rolled back before its bridge). A buffered text attempt's recorded estimates (r29) are the same: a
  * bridge before them refuses a document that carries one, nothing strips them, and that bridge goes out first.
  */
-export const LANE_LATER_ROW_FIELDS = Object.freeze(["relayAccountId", "stackTrace", "chargedInputMicrousd", "chargedOutputMicrousd", "upstreamProtocol", "routeAttempts", "routing", "entryNode", "entryRegion", "privatePoolId", "settlementMode", "clearingVersion"] as const);
+export const LANE_LATER_ROW_FIELDS = Object.freeze(["relayAccountId", "stackTrace", "chargedInputMicrousd", "chargedOutputMicrousd", "upstreamProtocol", "routeAttempts", "routing", "entryNode", "entryRegion", "privatePoolId", "settlementMode", "clearingVersion", "pricedAtMs"] as const);
 
 /**
  * A lane row's serving entry (docs/design/request-logs.md "The serving entry", 0110): one of the TEE's seventeen node
@@ -156,7 +159,7 @@ const measureCount = (max: number) => z.bigint().min(0n).max(BigInt(max));
  * whole ms from 1 (an integer, a bigint here), the output rate in tok/s to one decimal from 0.1 (a float). Two route
  * numbers the entry already holds from the main gateway's feed, nothing of the request.
  */
-const laneRouteAttemptSchema = z
+export const laneRouteAttemptSchema = z
   .object({
     endpointId: z.string().regex(LANE_ROUTE_NAME_PATTERN),
     model: z.string().regex(LANE_ROUTE_NAME_PATTERN),
@@ -193,12 +196,17 @@ const laneRouteAttemptSchema = z
     freeDisconnectClass: z.enum(FREE_DISCONNECT_CLASSES).optional(),
     /** A stack relay's account fault: the account faults in its route's window, this one included (@gray/request-index `accountFaults`). */
     accountFaults: z.bigint().min(1n).max(BigInt(ATTEMPT_ACCOUNT_FAULTS_MAX)).optional(),
+    /** Whether the attempt went to a verified attested upstream with a matching pinned leaf. */
+    upstreamVerified: z.boolean().optional(),
+    /** Content-addressed SHA-256 session ID (64 lowercase hex digits) for a verified attested upstream attempt. */
+    attestedSessionId: z.string().regex(SESSION_ID_PATTERN).optional(),
   })
   .strict()
   .refine((a) => (a.estimatedTtftP50Ms === undefined && a.estimatedOutputTps === undefined) || (a.streamed === false && TEXT_PROTOCOLS.has(a.protocol)), "an estimate is a buffered text attempt's")
   .refine((a) => a.relayStatus === undefined || a.code === "relay_error_status", "relayStatus requires code relay_error_status")
-  .refine((a) => a.declineStatus === undefined || a.code === "relay_declined", "declineStatus requires code relay_declined");
-type LaneRouteAttemptDto = z.infer<typeof laneRouteAttemptSchema>;
+  .refine((a) => a.declineStatus === undefined || a.code === "relay_declined", "declineStatus requires code relay_declined")
+  .refine((a) => a.attestedSessionId === undefined || a.upstreamVerified === true, "attestedSessionId requires upstreamVerified === true");
+export type LaneRouteAttemptDto = z.infer<typeof laneRouteAttemptSchema>;
 
 const routeAttemptsSchema = z.array(laneRouteAttemptSchema).max(MAX_ROW_ATTEMPTS);
 
@@ -251,6 +259,7 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       ...(a.clientAdmitted === true ? { clientAdmitted: true as const } : {}),
       ...(isFreeDisconnectClass(a.freeDisconnectClass) ? { freeDisconnectClass: a.freeDisconnectClass } : {}),
       ...(accountFaults === undefined ? {} : { accountFaults: BigInt(accountFaults) }),
+      ...attestedAttemptOf(a),
     };
   });
   const parsed = routeAttemptsSchema.safeParse(projected);
@@ -278,6 +287,16 @@ const ROUTING_HEAD_REASONS = ["ranking", "session", "order", "tool_call_issuer",
 const ROUTING_SESSION_STATES = ["new", "kept", "changed", "off"] as const;
 const ROUTING_REDRAWS = ["failed", "circuit", "rest", "blocked", "price", "preference", "constraint", "gone"] as const;
 const ROUTING_LEVELS = ["request", "key", "workspace"] as const;
+/** Closed preference-source levels (`@gray/routing` `ROUTING_PREFERENCE_LEVELS`; parity-tested in gateway lane-units). */
+export const LANE_ROUTING_PREFERENCE_SOURCES = ROUTING_LEVELS;
+/** Closed requested sort values (`@gray/routing` `REQUESTED_SORTS`; parity-tested in gateway lane-units). */
+export const LANE_ROUTING_SORTS = ["balanced", "latency", "throughput", "price"] as const;
+/** Closed affinity mode values (`@gray/routing` `AFFINITY_MODES`; parity-tested in gateway lane-units). */
+export const LANE_ROUTING_AFFINITY_MODES = ["auto", "off"] as const;
+/** Upper bound on preference list lengths (`@gray/routing` `ROUTING_PREFERENCE_LEN_MAX`; parity-tested in gateway lane-units). */
+export const LANE_PREFERENCE_LEN_MAX = 4_096;
+/** Canonical closed retry-stop vocabulary (re-exported directly from `@gray/errors/stops`). */
+export const LANE_ROUTING_RETRY_STOPS = STOPS;
 const SUPPLIER_REF = /^[0-9a-f]{64}$/;
 /** Closed post-choice dispatch skip steps (`@gray/routing` `ROUTING_DISPATCH_SKIP_STEPS`). */
 export const LANE_ROUTING_DISPATCH_SKIP_STEPS = ["permit", "policy", "stack_plan", "lane_pick", "bound", "body_limit", "other"] as const;
@@ -329,6 +348,29 @@ const laneExploreSchema = z
   .object({ pick_endpoint_id: z.string().regex(LANE_ROUTE_NAME_PATTERN), pick_cost_microusd: uintSchema.optional(), cap_microusd: uintSchema.optional() })
   .strict()
   .refine((e) => (e.pick_cost_microusd === undefined) === (e.cap_microusd === undefined), "pick_cost_microusd and cap_microusd come together");
+
+const lanePreferenceLenSchema = z.bigint().min(0n).max(BigInt(LANE_PREFERENCE_LEN_MAX));
+const lanePreferenceSourcesSchema = z
+  .array(z.enum(LANE_ROUTING_PREFERENCE_SOURCES))
+  .max(LANE_ROUTING_PREFERENCE_SOURCES.length)
+  .refine((items) => new Set(items).size === items.length, "preference sources must be distinct");
+
+/**
+ * Closed-value preference summary (`@gray/routing` `RoutingPreferenceSummary`, 2026-12-19): fixed source words,
+ * bounded list lengths, closed sort enum or null, booleans, and closed affinity mode. Never provider refs or free text.
+ */
+const lanePreferenceSummarySchema = z
+  .object({
+    sources: lanePreferenceSourcesSchema,
+    order_len: lanePreferenceLenSchema,
+    only_len: lanePreferenceLenSchema,
+    ignore_len: lanePreferenceLenSchema,
+    sort: z.enum(LANE_ROUTING_SORTS).nullable(),
+    max_price_set: z.boolean(),
+    allow_fallbacks: z.boolean(),
+    affinity_mode: z.enum(LANE_ROUTING_AFFINITY_MODES),
+  })
+  .strict();
 
 const lanePoolRefusalSchema = z.object({ pool_id: z.string().regex(LANE_POOL_ID), reason: z.enum(LANE_ROUTING_POOL_REFUSAL_REASONS) }).strict();
 
@@ -445,6 +487,15 @@ const laneRoutingSchema = z
     // amounts are optional here, never sent by it. Optional: absent on every other request, and from entries before it
     // (the bridge takes the member first, ruled 2026-12-18).
     explore: laneExploreSchema.optional(),
+    // Closed-value preference summary (2026-12-19): fixed source words, bounded list lengths, sort enum, booleans, and
+    // affinity mode; zero provider refs or user text. Optional: absent from pre-upgrade entries (bridge-first rollout).
+    preference_summary: lanePreferenceSummarySchema.optional(),
+    // Closed boolean whether the request arrived marked as a client retry (`x-stainless-retry-count >= 1`, 2026-12-19).
+    // Optional: absent on pre-dispatch refusals and pre-upgrade entries (bridge-first rollout).
+    client_retrying: z.boolean().optional(),
+    // Closed retry-stop reason (`@gray/errors/stops` `STOPS`, 2026-12-19). Optional:
+    // absent on clean first-attempt replies and pre-upgrade entries (bridge-first rollout).
+    retry_stop: z.enum(STOPS).optional(),
   })
   .strict()
   // A refused request chose no route, kept no session, put no route first and drew from none.
@@ -490,6 +541,22 @@ function exploreDtoOf(raw: unknown): unknown {
     pick_endpoint_id: e.pick_endpoint_id,
     ...(e.pick_cost_microusd === undefined ? {} : { pick_cost_microusd: wireInt(e.pick_cost_microusd) }),
     ...(e.cap_microusd === undefined ? {} : { cap_microusd: wireInt(e.cap_microusd) }),
+  };
+}
+
+/** `preference_summary` with its own eight closed-value members alone, its lengths as bigints. */
+function preferenceSummaryDtoOf(raw: unknown): unknown {
+  const p = membersOf(raw);
+  if (p === null) return raw;
+  return {
+    sources: Array.isArray(p.sources) ? [...p.sources] : p.sources,
+    order_len: wireInt(p.order_len),
+    only_len: wireInt(p.only_len),
+    ignore_len: wireInt(p.ignore_len),
+    sort: p.sort,
+    max_price_set: p.max_price_set,
+    allow_fallbacks: p.allow_fallbacks,
+    affinity_mode: p.affinity_mode,
   };
 }
 
@@ -561,6 +628,9 @@ function routingDtoOf(routing: object): LaneRoutingDto | null {
     ...(r.pool_refusal === undefined ? {} : { pool_refusal: poolRefusalDtoOf(r.pool_refusal) }),
     ...(r.skipped === undefined ? {} : { skipped: skippedDtoOf(r.skipped) }),
     ...(r.explore === undefined ? {} : { explore: exploreDtoOf(r.explore) }),
+    ...(r.preference_summary === undefined ? {} : { preference_summary: preferenceSummaryDtoOf(r.preference_summary) }),
+    ...(r.client_retrying === undefined ? {} : { client_retrying: r.client_retrying }),
+    ...(r.retry_stop === undefined ? {} : { retry_stop: r.retry_stop }),
   };
   const parsed = laneRoutingSchema.safeParse(projected);
   if (parsed.success) return parsed.data;
@@ -589,6 +659,20 @@ function routingOf(dto: LaneRoutingDto): object {
             pick_endpoint_id: dto.explore.pick_endpoint_id,
             ...(dto.explore.pick_cost_microusd === undefined ? {} : { pick_cost_microusd: n(dto.explore.pick_cost_microusd) }),
             ...(dto.explore.cap_microusd === undefined ? {} : { cap_microusd: n(dto.explore.cap_microusd) }),
+          },
+        }),
+    ...(dto.preference_summary === undefined
+      ? {}
+      : {
+          preference_summary: {
+            sources: [...dto.preference_summary.sources],
+            order_len: n(dto.preference_summary.order_len),
+            only_len: n(dto.preference_summary.only_len),
+            ignore_len: n(dto.preference_summary.ignore_len),
+            sort: dto.preference_summary.sort,
+            max_price_set: dto.preference_summary.max_price_set,
+            allow_fallbacks: dto.preference_summary.allow_fallbacks,
+            affinity_mode: dto.preference_summary.affinity_mode,
           },
         }),
   };
@@ -665,6 +749,7 @@ const LANE_ROW_SHAPE: Record<string, z.ZodType> = {
   privatePoolId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).optional(),
   settlementMode: z.literal("public").optional(),
   clearingVersion: z.never().optional(),
+  pricedAtMs: uintSchema.optional(),
 };
 export const laneIndexRowSchema = z
   .object(LANE_ROW_SHAPE)
@@ -770,6 +855,10 @@ interface EventColumn {
   readonly pattern?: RegExp;
   /** Maximum number of items allowed in a list column. */
   readonly maxItems?: number;
+  /** Whether a string-list column rejects duplicate elements. */
+  readonly unique?: boolean;
+  /** Optional upper bound on a non-negative integer column (`kind: "int"`). */
+  readonly max?: bigint;
 }
 
 /** Dropped client field names (`routing_translation_dropped`): lower-case identifiers, matching `@gray/attest`'s vocabulary. */
@@ -886,6 +975,17 @@ const EVENT_COLUMNS: readonly EventColumn[] = [
   { key: "routing_affinity_honoured", kind: "bool" },
   { key: "recovery_retry_after_s", kind: "int" },
   { key: "routing_candidates", kind: "candidates" },
+  // The layered routing preference summary (2026-12-19, `wideEvent` / `gray_request_v2.json`): closed words, bounded
+  // list lengths, and booleans only — never provider refs, supplier ids, or free text. Optional on the wire
+  // (bridge-first rollout: deploy lane-bridge before entries emit them).
+  { key: "routing_preference_sources", kind: "string_list", values: LANE_ROUTING_PREFERENCE_SOURCES, maxItems: LANE_ROUTING_PREFERENCE_SOURCES.length, unique: true },
+  { key: "routing_order_len", kind: "int", max: BigInt(LANE_PREFERENCE_LEN_MAX) },
+  { key: "routing_only_len", kind: "int", max: BigInt(LANE_PREFERENCE_LEN_MAX) },
+  { key: "routing_ignore_len", kind: "int", max: BigInt(LANE_PREFERENCE_LEN_MAX) },
+  { key: "routing_sort", kind: "string", values: LANE_ROUTING_SORTS },
+  { key: "routing_max_price_set", kind: "bool" },
+  { key: "routing_allow_fallbacks", kind: "bool" },
+  { key: "routing_affinity_mode", kind: "string", values: LANE_ROUTING_AFFINITY_MODES },
 ];
 
 const EVENT_KIND = new Map(EVENT_COLUMNS.map((column) => [column.key, column.kind]));
@@ -913,14 +1013,20 @@ function eventColumnSchema(column: EventColumn): z.ZodType {
       base = column.values !== undefined ? z.enum(column.values as [string, ...string[]]) : column.pattern !== undefined ? z.string().max(8192).regex(column.pattern) : z.string().max(8192);
       break;
     case "int":
-      base = uintSchema;
+      base = column.max !== undefined ? z.bigint().min(0n).max(column.max) : uintSchema;
       break;
     case "bool":
       base = z.boolean();
       break;
     case "string_list": {
-      const item = column.pattern !== undefined ? z.string().max(8192).regex(column.pattern) : z.string().max(8192);
-      base = z.array(item).max(column.maxItems ?? 64);
+      const item =
+        column.values !== undefined
+          ? z.enum(column.values as [string, ...string[]])
+          : column.pattern !== undefined
+            ? z.string().max(8192).regex(column.pattern)
+            : z.string().max(8192);
+      const list = z.array(item).max(column.maxItems ?? 64);
+      base = column.unique === true ? list.refine((items) => new Set(items).size === items.length, "list elements must be distinct") : list;
       break;
     }
     case "skipped":

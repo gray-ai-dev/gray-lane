@@ -370,7 +370,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
         });
         if (auth.kind === "refused") throw auth.error;
         const models = auth.kind === "authorized" ? auth.key.models : null;
-        return listing(route, auth.snapshot, models, d.cfg, requestId, head, rulesFor(d, request), url);
+        return listing(route, auth.snapshot, models, d.cfg, requestId, head, rulesFor(d, request), url, clock());
       }
       case "gemini_models":
       case "gemini_model": {
@@ -381,7 +381,7 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
         });
         if (auth.kind === "refused") throw auth.error;
         const models = auth.kind === "authorized" ? auth.key.models : null;
-        return geminiListing(route, auth.snapshot, models, d.cfg, requestId, head, rulesFor(d, request));
+        return geminiListing(route, auth.snapshot, models, d.cfg, requestId, head, rulesFor(d, request), clock());
       }
       case "key": {
         // The lane serves no key status (its entry routes only the listings here).
@@ -555,9 +555,9 @@ function listing(
   head: boolean,
   rules: (snapshot: GatewaySnapshot) => TranslationRules,
   url: URL,
+  nowMs: number,
 ): Response {
   const pagination = route.kind === "models" ? parseModelPagination(url) : null;
-  const nowMs = Date.now();
   if (snapshot === null) {
     if (route.kind === "models") return value({ data: [], first_id: null, has_more: false, last_id: null, object: "list" }, requestId, head, true);
     throw notListed(route.id, []);
@@ -591,8 +591,8 @@ function notListed(id: string, suggestions: readonly string[]): ApiError {
 }
 
 /** `gemini_list` and `gemini_model`: the models a Gemini client can call (`listed(rt, auth, Some(Gemini))`). */
-function geminiListing(route: Extract<CatalogRoute, { kind: "gemini_models" | "gemini_model" }>, snapshot: GatewaySnapshot | null, scope: readonly string[] | null, cfg: GatewayConfig, requestId: string, head: boolean, rules: (snapshot: GatewaySnapshot) => TranslationRules): Response {
-  const models = snapshot === null ? new Map() : listedIn(snapshot, rules(snapshot), scope, "gemini", Date.now(), cfg.platformFeeBps);
+function geminiListing(route: Extract<CatalogRoute, { kind: "gemini_models" | "gemini_model" }>, snapshot: GatewaySnapshot | null, scope: readonly string[] | null, cfg: GatewayConfig, requestId: string, head: boolean, rules: (snapshot: GatewaySnapshot) => TranslationRules, nowMs: number): Response {
+  const models = snapshot === null ? new Map() : listedIn(snapshot, rules(snapshot), scope, "gemini", nowMs, cfg.platformFeeBps);
   if (route.kind === "gemini_models") return value({ models: [...models].map(([id, listed]) => geminiModelValue(id, listed.native)) }, requestId, head);
   const found = models.get(route.id);
   if (found !== undefined) return value(geminiModelValue(route.id, found.native), requestId, head);

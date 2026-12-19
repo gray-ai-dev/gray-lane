@@ -17,6 +17,19 @@ export const PRESETS: readonly Preset[] = ["interactive", "autonomous", "standar
 export type TtftPercentile = "p50" | "p90" | "p99";
 export const TTFT_PERCENTILES: readonly TtftPercentile[] = ["p50", "p90", "p99"];
 
+/**
+ * What the customer asked the eligible candidates to be ordered by (`RequestedSort`). Since r17
+ * (docs/utility-routing.md) every request is ordered by the utility formula, and a `sort` still sent is accepted
+ * whatever it holds and ignored (`ignoredSort`): the request log records one of these when it names one, nothing
+ * orders or admits by it.
+ */
+export type RequestedSort = "balanced" | "latency" | "throughput" | "price";
+export const REQUESTED_SORTS = ["balanced", "latency", "throughput", "price"] as const satisfies readonly RequestedSort[];
+
+/** Whether a request may return to the endpoint that last served the same cache prefix (`AffinityMode`). */
+export type AffinityMode = "auto" | "off";
+export const AFFINITY_MODES = ["auto", "off"] as const satisfies readonly AffinityMode[];
+
 /** A request's routing parameters as it states them (appendix A), every member optional; `parseRoutingRequest` reads it. */
 export interface RoutingRequest {
   readonly preset?: Preset;

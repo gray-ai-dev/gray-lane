@@ -37,6 +37,8 @@ import { handlesInBody, handlesInSpan, siteMember } from "../tool-ids.ts";
 import { closeRate, flushRecord, refuse } from "./record.ts";
 import { requestDeadline, spoolOpener, spoolRead } from "./request-body.ts";
 import { type ServeModelRun, beginModel, endModel, serveModel } from "./serve-model.ts";
+import { pricedAtMsOf } from "./state.ts";
+export { pricedAtMsOf };
 
 /** A Gemini request streams by its path's method, whatever its body says (forward_traced). */
 function geminiStream(path: string): boolean {
@@ -471,6 +473,10 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   // The ranking base every model's ranking reads, refreshed first when the isolate has none it can use.
   await refreshedRanking(run);
   if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "ranking");
+
+  // Capture the request's single pricing instant once at admission start, before the model chain loop
+  // and relaxed-floor pass, and carry it unchanged through every attempt, fallback, retry, and settlement.
+  run.facts.pricedAtMs = run.deps.clock();
 
   // Each model is tried only after the one before it had no eligible provider or failed every attempt it
   // was allowed, in the customer's order and never another (forward_traced). The last model's refusal is

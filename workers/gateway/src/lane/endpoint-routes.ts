@@ -63,6 +63,15 @@ const FAILED_BACKOFF_MS = 5_000;
 /** Strict cap on reading egress JSON refusal bodies so an upstream 502 error cannot exhaust isolate memory. */
 export const ROUTE_REFUSAL_MAX_BYTES = 8 * 1024;
 
+const EMPTY_EXCLUDED_HOSTS: ReadonlySet<string> = new Set();
+
+function normalizeExcludedHosts(hosts: ReadonlySet<string> | undefined): ReadonlySet<string> {
+  if (hosts === undefined || hosts.size === 0) return EMPTY_EXCLUDED_HOSTS;
+  const out = new Set<string>();
+  for (const host of hosts) out.add(host.toLowerCase());
+  return out;
+}
+
 /** One endpoint the view admits, as the table and the key cache need it. */
 interface EndpointRow {
   readonly endpointId: string;
@@ -70,6 +79,15 @@ interface EndpointRow {
   readonly key: string;
   readonly host: string;
   readonly pathPrefix: string;
+  readonly attestedMarked: boolean;
+}
+
+/** One endpoint row synced from a snapshot or gateway view into `EntryEndpointRoutes`. */
+export interface EndpointRouteSyncRow {
+  readonly endpointId: string;
+  readonly generation: number;
+  readonly baseUrl: string;
+  readonly attestedUpstream?: true;
 }
 
 /**
@@ -78,19 +96,31 @@ interface EndpointRow {
  * the view reads them (`reservedFor` set). A row only lets an attempt at that endpoint reach egress and its key be
  * held; which requests attempt a reserved endpoint is decided by routing alone (routes.ts `nativeRoutesForPool`).
  */
-export function endpointRowsOfSnapshot(snapshot: Snapshot): { readonly endpointId: string; readonly generation: number; readonly baseUrl: string }[] {
+export function endpointRowsOfSnapshot(snapshot: Snapshot): EndpointRouteSyncRow[] {
   const reserved = (snapshot.poolRoutes ?? []).filter((r) => typeof r.reservedFor === "string" && r.reservedFor !== "");
   return [...snapshotRoutes(snapshot), ...reserved]
     .filter((r) => r.config.auth !== "lane_relay" && routeInMode(r, "lane"))
-    .map((r) => ({ endpointId: r.endpointId, generation: r.credentialGeneration, baseUrl: r.config.base_url }));
+    .map((r) => ({
+      endpointId: r.endpointId,
+      generation: r.credentialGeneration,
+      baseUrl: r.config.base_url,
+      ...(r.config.attested_upstream === true ? { attestedUpstream: true as const } : {}),
+    }));
 }
 
 /**
  * The endpoint routes of a lane view, by endpoint (the view holds only routes `routeInMode` admits): its public routes'
  * and its reserved ones' (`poolRoutes`), as `endpointRowsOfSnapshot`.
  */
-export function endpointRowsOfView(view: GatewaySnapshot): { readonly endpointId: string; readonly generation: number; readonly baseUrl: string }[] {
-  return [...view.routes, ...(view.poolRoutes ?? [])].filter((r) => r.auth !== "lane_relay").map((r) => ({ endpointId: r.endpointId, generation: r.credentialGeneration, baseUrl: r.baseUrl }));
+export function endpointRowsOfView(view: GatewaySnapshot): EndpointRouteSyncRow[] {
+  return [...view.routes, ...(view.poolRoutes ?? [])]
+    .filter((r) => r.auth !== "lane_relay")
+    .map((r) => ({
+      endpointId: r.endpointId,
+      generation: r.credentialGeneration,
+      baseUrl: r.baseUrl,
+      ...(r.attestedUpstream === true ? { attestedUpstream: true as const } : {}),
+    }));
 }
 
 export interface EntryEndpointRoutesDeps {
@@ -105,6 +135,8 @@ export interface EntryEndpointRoutesDeps {
   readonly log: (line: Record<string, unknown>) => void;
   /** The background call bound (ROUTES_CALL_MS by default; a test's own). */
   readonly callMs?: number;
+  /** Lowercase DNS hostnames excluded from unpinned `/route/` forwarding (e.g. attested upstreams). */
+  readonly excludedHosts?: ReadonlySet<string>;
 }
 
 /** A background call out now, and the clock by which it has ended or is let go. */
@@ -129,6 +161,8 @@ export class EntryEndpointRoutes {
   /** The snapshot version the rows are of; -1 before the first. */
   #version = -1;
   #rows = new Map<string, EndpointRow>();
+  /** Lowercase DNS hostnames excluded from unpinned `/route/` forwarding (their keys stay in `#rows`). */
+  #excludedHosts: ReadonlySet<string>;
   /** Changes of the table (`sync`), and how many of them the last table egress took (204) covered. */
   #changes = 0;
   #pushedChanges = 0;
@@ -146,6 +180,28 @@ export class EntryEndpointRoutes {
     this.#deps = deps;
     this.#callMs = deps.callMs ?? ROUTES_CALL_MS;
     this.#epoch = deps.clock();
+    this.#excludedHosts = normalizeExcludedHosts(deps.excludedHosts);
+  }
+
+  /**
+   * Replaces the lowercase DNS hostnames excluded from unpinned `/route/` forwarding.
+   * Excluded endpoints remain tracked in `#rows` so `credential()` continues to prefetch and serve
+   * their provider API keys; if any currently tracked row's exclusion state changes, `#changes` is
+   * incremented so the next push strips excluded rows from egress's `/v1/routes` table.
+   */
+  setExcludedHosts(hosts: ReadonlySet<string>): void {
+    const next = normalizeExcludedHosts(hosts);
+    let affected = false;
+    for (const row of this.#rows.values()) {
+      const wasExcluded = this.#isAttestedExcluded(row);
+      const nowExcluded = row.attestedMarked || next.has(row.host);
+      if (wasExcluded !== nowExcluded) {
+        affected = true;
+        break;
+      }
+    }
+    this.#excludedHosts = next;
+    if (affected) this.#changes += 1;
   }
 
   /** How many endpoints the table holds and how many of their keys are in memory (`/healthz`: counts only). */
@@ -160,16 +216,32 @@ export class EntryEndpointRoutes {
    * due a push, and a key whose endpoint left or whose generation changed is dropped. No call is made here: `maintain`
    * and the attempts make them. An older version than the rows' changes nothing.
    */
-  sync(version: number, routes: readonly { readonly endpointId: string; readonly generation: number; readonly baseUrl: string }[]): void {
+  sync(
+    version: number,
+    routes: readonly { readonly endpointId: string; readonly generation: number; readonly baseUrl: string; readonly attestedUpstream?: boolean }[],
+  ): void {
     if (version <= this.#version) return;
     this.#version = version;
     const rows = new Map<string, EndpointRow>();
     for (const route of routes) {
-      if (rows.has(route.endpointId)) continue;
+      const existing = rows.get(route.endpointId);
+      if (existing !== undefined) {
+        if (route.attestedUpstream === true && !existing.attestedMarked) {
+          rows.set(route.endpointId, { ...existing, attestedMarked: true });
+        }
+        continue;
+      }
       const target = endpointRouteTarget(route.baseUrl, ENTRY_ROUTE_DENY_SUFFIXES);
       // The view admitted it by this same rule; a route that does not pass is a view of another build, left out.
       if (target === null) continue;
-      rows.set(route.endpointId, { endpointId: route.endpointId, generation: route.generation, key: endpointRouteKey(route.endpointId), host: target.host, pathPrefix: target.pathPrefix });
+      rows.set(route.endpointId, {
+        endpointId: route.endpointId,
+        generation: route.generation,
+        key: endpointRouteKey(route.endpointId),
+        host: target.host,
+        pathPrefix: target.pathPrefix,
+        attestedMarked: route.attestedUpstream === true,
+      });
     }
     if (rows.size > ROUTE_TABLE_MAX_ROWS) {
       // egress refuses a larger table whole; the endpoints past the bound (by route key) are left out of it, and their
@@ -179,10 +251,14 @@ export class EntryEndpointRoutes {
       rows.clear();
       for (const row of kept) rows.set(row.endpointId, row);
     }
-    const changed = rows.size !== this.#rows.size || [...rows.values()].some((row) => {
-      const was = this.#rows.get(row.endpointId);
-      return was === undefined || was.host !== row.host || was.pathPrefix !== row.pathPrefix;
-    });
+    const prevUnexcluded = [...this.#rows.values()].filter((row) => !this.#isAttestedExcluded(row));
+    const nextUnexcluded = [...rows.values()].filter((row) => !this.#isAttestedExcluded(row));
+    const changed =
+      prevUnexcluded.length !== nextUnexcluded.length ||
+      nextUnexcluded.some((row) => {
+        const was = this.#rows.get(row.endpointId);
+        return was === undefined || this.#isAttestedExcluded(was) || was.host !== row.host || was.pathPrefix !== row.pathPrefix;
+      });
     this.#rows = rows;
     if (changed) this.#changes += 1;
     for (const [endpointId, held] of this.#keys) {
@@ -253,10 +329,13 @@ export class EntryEndpointRoutes {
    * under the endpoint's row, a `LaneFetchRefusal` when the table holds no row for the endpoint or the URL is not under
    * it. The row comes from the table, never from the request, and the URL is checked against it as egress checks it.
    */
-  fetchFor(route: Pick<RouteRecord, "endpointId" | "baseUrl">): (input: string, init: RequestInit) => Promise<Response> {
+  fetchFor(route: Pick<RouteRecord, "endpointId" | "baseUrl" | "attestedUpstream">): (input: string, init: RequestInit) => Promise<Response> {
     return async (input, init) => {
+      if (route.attestedUpstream === true) throw new LaneFetchRefusal("route_anchors_unverified");
       const row = this.#rows.get(route.endpointId);
       if (row === undefined) throw new LaneFetchRefusal("route_unknown");
+      if (row.attestedMarked) throw new LaneFetchRefusal("route_anchors_unverified");
+      if (this.#excludedHosts.has(row.host)) throw new LaneFetchRefusal("route_unknown");
       const target = endpointRouteTarget(route.baseUrl, ENTRY_ROUTE_DENY_SUFFIXES);
       if (target === null || target.host !== row.host || target.pathPrefix !== row.pathPrefix) throw new LaneFetchRefusal("route_mismatch");
       const path = endpointRoutePath(input, row);
@@ -300,13 +379,26 @@ export class EntryEndpointRoutes {
     if (!this.#tableHeld(this.#deps.clock()) && this.#pushing === null) await this.#pushBackground();
   }
 
+  /** Whether `row` is excluded from unpinned `/route/` forwarding (explicitly marked or anchor-excluded). */
+  #isAttestedExcluded(row: EndpointRow): boolean {
+    return row.attestedMarked || this.#excludedHosts.has(row.host);
+  }
+
   /** The table's rows as egress takes them, each valid an hour from `nowMs` at most. */
   rows(nowMs: number): EndpointRouteRow[] {
     const nowSeconds = Math.floor(nowMs / 1000);
     const notAfter = nowSeconds + ROUTE_ROW_MAX_TTL_SECONDS;
     return [...this.#rows.values()]
+      .filter((row) => !this.#isAttestedExcluded(row))
       .map((row) => ({ route: row.key, host: row.host, path_prefix: row.pathPrefix, not_after: notAfter }))
       .filter((row) => validRouteRow(row, nowSeconds, ENTRY_ROUTE_DENY_SUFFIXES));
+  }
+
+  #hasUnexcludedRows(): boolean {
+    for (const row of this.#rows.values()) {
+      if (!this.#isAttestedExcluded(row)) return true;
+    }
+    return false;
   }
 
   /**
@@ -318,7 +410,7 @@ export class EntryEndpointRoutes {
     if (now < this.#refusedUntil) return false;
     if (this.#pushing !== null && now < this.#pushing.until) return false;
     if (this.#pushedChanges < this.#changes) return true;
-    if (this.#rows.size === 0) return false;
+    if (!this.#hasUnexcludedRows()) return false;
     return now >= this.#pushedUntil - ROW_TTL_MS / 2;
   }
 

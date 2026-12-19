@@ -2,9 +2,10 @@
 // the record both entries write into `request_logs.routing` and the two views the reads answer. Wire shapes in
 // snake_case, as the column and the API carry them; the server's request_log/routing.rs is the same.
 
+import { STOPS, type Stop } from "@gray/errors/stops";
 import { asBool, asF64, asStr, asU64, get, isArray, isObject, type Json, type JsonObject } from "@gray/json";
 import type { ModeSource } from "./params.ts";
-import type { Constraint, MetricSource, Preset, SessionRedraw, TtftPercentile } from "./utility-types.ts";
+import { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type Constraint, type MetricSource, type Preset, type RequestedSort, type SessionRedraw, type TtftPercentile } from "./utility-types.ts";
 
 /** The record's format; a reader that meets another answers `routing: null`. */
 export const REQUEST_ROUTING_VERSION = 1;
@@ -18,6 +19,33 @@ export type RoutingRequirementName = Constraint;
 export type RoutingHeadReason = "ranking" | "session" | "order" | "tool_call_issuer" | "account_block" | "unselected" | "recovery_probe" | "recovery_trial";
 /** The level a provider preference member came from. */
 export type PreferenceLevel = "request" | "key" | "workspace";
+/** Closed list of preference levels (`request`, `key`, `workspace`). */
+export const ROUTING_PREFERENCE_LEVELS = ["request", "key", "workspace"] as const satisfies readonly PreferenceLevel[];
+/** Upper bound on recorded preference list lengths (`order_len`, `only_len`, `ignore_len`). */
+export const ROUTING_PREFERENCE_LEN_MAX = 4_096;
+
+/**
+ * Closed-value summary of the request's layered routing preference (`OpsRequestRouting.preference_summary`,
+ * 2026-12-19): levels that stated a preference, bounded list lengths, requested sort, price-ceiling presence,
+ * `allow_fallbacks`, and affinity mode. Never carries provider IDs, supplier refs, tag patterns, prices, or free text.
+ */
+export interface RoutingPreferenceSummary {
+  readonly sources: readonly PreferenceLevel[];
+  readonly order_len: number;
+  readonly only_len: number;
+  readonly ignore_len: number;
+  readonly sort: RequestedSort | null;
+  readonly max_price_set: boolean;
+  readonly allow_fallbacks: boolean;
+  readonly affinity_mode: AffinityMode;
+}
+
+/**
+ * Canonical closed retry-stop vocabulary (re-exported directly from `@gray/errors/stops`):
+ * why no further upstream attempt was made after a failure, or `served` when a retry succeeded.
+ */
+export const ROUTING_RETRY_STOPS = STOPS;
+export type RoutingRetryStop = Stop;
 
 /** A requirement in force, in the filter order; `percentile` for `max_ttft_ms` only, one entry per percentile. */
 export interface RoutingRequirement {
@@ -171,6 +199,24 @@ export interface OpsRequestRouting {
    * (ruled 2026-12-18): both amounts or neither.
    */
   readonly explore?: RoutingExplore;
+  /**
+   * Closed-value summary of the layered routing preference (2026-12-19): levels, bounded list lengths, sort enum,
+   * price-ceiling flag, `allow_fallbacks`, and affinity mode. Carried by both main and confidential entries; absent in
+   * pre-upgrade records and pre-preference refusals. Operators only: never in customer views.
+   */
+  readonly preference_summary?: RoutingPreferenceSummary;
+  /**
+   * Whether the request was marked as a client retry (`x-stainless-retry-count >= 1`, 2026-12-19). Carried by both
+   * main and confidential entries when dispatch ran; absent in pre-upgrade records and pre-dispatch refusals.
+   * Operators only: never in customer views.
+   */
+  readonly client_retrying?: boolean;
+  /**
+   * Closed reason retries stopped (`ROUTING_RETRY_STOPS`, matching `@gray/errors` `STOPS`, 2026-12-19). Carried by
+   * both main and confidential entries when a retry occurred or stopped; absent on clean first-attempt replies and in
+   * pre-upgrade records. Operators only: never in customer views.
+   */
+  readonly retry_stop?: RoutingRetryStop;
 }
 
 /**
@@ -575,6 +621,27 @@ const explore: Read<RoutingExplore> = (v) => {
   return priced ? { pick_endpoint_id, pick_cost_microusd: count(at(o, "pick_cost_microusd")), cap_microusd: count(at(o, "cap_microusd")) } : { pick_endpoint_id };
 };
 
+const preferenceLen: Read<number> = (v) => {
+  const n = count(v);
+  return n <= ROUTING_PREFERENCE_LEN_MAX ? n : fail();
+};
+
+const preferenceSummary: Read<RoutingPreferenceSummary> = (v) => {
+  const o = object(v, ["sources", "order_len", "only_len", "ignore_len", "sort", "max_price_set", "allow_fallbacks", "affinity_mode"]);
+  const sources = list(word(LEVELS))(at(o, "sources"));
+  if (sources.length > LEVELS.length || new Set(sources).size !== sources.length) fail();
+  return {
+    sources,
+    order_len: preferenceLen(at(o, "order_len")),
+    only_len: preferenceLen(at(o, "only_len")),
+    ignore_len: preferenceLen(at(o, "ignore_len")),
+    sort: nullable(word(REQUESTED_SORTS))(at(o, "sort")),
+    max_price_set: flag(at(o, "max_price_set")),
+    allow_fallbacks: flag(at(o, "allow_fallbacks")),
+    affinity_mode: word(AFFINITY_MODES)(at(o, "affinity_mode")),
+  };
+};
+
 /** The record's members (docs/utility-routing-reads.md "The record"), every one present. */
 const RECORD = [
   "v",
@@ -605,7 +672,7 @@ const RECORD = [
  * The record's members a later release added, which a record written before it lacks: `mode_source` absent reads as
  * null; `checks` absent stays absent (never null: the record has it only when the checks were not made).
  */
-const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple", "explore"];
+const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple", "explore", "preference_summary", "client_retrying", "retry_stop"];
 
 /** The members after `v`, in the server's order (`OpsRequestRouting`). */
 function opsMembers(o: JsonObject): OpsRequestRouting {
@@ -647,6 +714,9 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     ...(Object.hasOwn(o, "pool_refusal") ? { pool_refusal: poolRefusal(at(o, "pool_refusal")) } : {}),
     ...(Object.hasOwn(o, "failover_price_multiple") ? { failover_price_multiple: aboveFailoverThreshold(at(o, "failover_price_multiple")) } : {}),
     ...(parsedExplore === undefined ? {} : { explore: parsedExplore }),
+    ...(Object.hasOwn(o, "preference_summary") ? { preference_summary: preferenceSummary(at(o, "preference_summary")) } : {}),
+    ...(Object.hasOwn(o, "client_retrying") ? { client_retrying: flag(at(o, "client_retrying")) } : {}),
+    ...(Object.hasOwn(o, "retry_stop") ? { retry_stop: word(ROUTING_RETRY_STOPS)(at(o, "retry_stop")) } : {}),
   };
 }
 

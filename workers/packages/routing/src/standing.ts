@@ -6,8 +6,7 @@
 import { tauOf } from "./policy.ts";
 import { band, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, exploreCandidates, judged, meterGroups, prepare, unselectedChance, weightBelow } from "./utility.ts";
 import type { Band, Check, Facts, Scored } from "./utility.ts";
-import type { EstimateState, MetricSource, Preset, RoutingPolicy, SummaryEstimate, TtftPercentile, UtilityInput, UtilityRoute } from "./utility-types.ts";
-import type { RoutingRequirementName } from "./request-routing.ts";
+import type { Constraint as RoutingRequirementName, EstimateState, MetricSource, Preset, RoutingPolicy, SummaryEstimate, TtftPercentile, UtilityInput, UtilityRoute } from "./utility-types.ts";
 
 /** What routing reads of one route, the same for its provider and an operator. */
 export interface RoutingRecordView {

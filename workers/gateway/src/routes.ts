@@ -315,7 +315,7 @@ export function priceOverflowUnavailableError(cheaperLiveApis: readonly string[]
     return new ApiError(503, "provider_at_capacity")
       .withRetryAfter(5n)
       .withMessage(
-        `Lower-priced providers for this model serve on ${apis}. Higher-priced routes on this endpoint (> 1.5x cheapest) were held back by the default price guard. Switch to ${apis}, enable "High-availability overflow" on your API key, or pass \`"price_overflow": "allow"\` in your routing settings.`,
+        `Lower-priced providers for this model serve on ${apis}. Higher-priced routes on this endpoint (> 1.5x cheapest) were held back by the default price guard. To use this endpoint directly, enable "High-availability overflow" on your API key or pass \`"price_overflow": "allow"\` in your routing settings; otherwise switch to ${apis}.`,
       )
       .withHelp("keys");
   }
@@ -385,6 +385,8 @@ export type PricingRefusalCode =
   | "unsupported_long_context";
 
 export interface PricingOptions {
+  /** Single UTC pricing instant (Unix ms) captured once at admission start. */
+  readonly pricedAtMs: number;
   readonly features?: RequestedPricingFeatures;
   /** Conservative upper bound on input tokens (`bodyBound + promptOverhead`), or undefined when unbounded. */
   readonly inputUpperBound?: bigint;
@@ -567,11 +569,13 @@ export function routeToolReserveMicrousd(route: Route, features: RequestedPricin
  * audio token prices included, plus optional service-tier, long-context and hosted-tool filtering and
  * hold bounding), through `boundRoutes`.
  */
-export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput, feeBps: number, maxPrice: MaxPrice | null, options: PricingOptions = {}): Priced {
+export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput, feeBps: number, maxPrice: MaxPrice | null, options: PricingOptions): Priced {
+  const { pricedAtMs } = options;
   const features = options.features ?? NO_PRICING_FEATURES;
   let pool = records;
   if (features.serviceTier !== null && pool.length > 0) {
-    pool = pool.filter((r) => r.quote.serviceTiers?.[features.serviceTier!] !== undefined);
+    // Option A: time-windowed offers are mutually exclusive with accelerated service tiers.
+    pool = pool.filter((r) => (r.quote.timeWindows === undefined || r.quote.timeWindows.length === 0) && r.quote.serviceTiers?.[features.serviceTier!] !== undefined);
     if (pool.length === 0) return { ok: false, status: 400, code: "unsupported_service_tier", serviceTier: features.serviceTier };
   }
   // Offers without `tool_prices` (or without a price for a given hosted tool) remain eligible and include
@@ -599,10 +603,10 @@ export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput
   // long_context threshold above the catalog threshold are excluded once input may cross the catalog threshold.
   if (modelThreshold !== undefined && (inputUpper === undefined || inputUpper > BigInt(modelThreshold)) && pool.length > 0) {
     pool = pool.filter((r) => {
-      const th = quoteLongContextThreshold(r.quote, features.serviceTier);
+      const th = quoteLongContextThreshold(r.quote, features.serviceTier, pricedAtMs);
       if (th !== undefined && th > modelThreshold) return false;
       if (features.serviceTier !== null) {
-        const baseTh = quoteLongContextThreshold(r.quote, null);
+        const baseTh = quoteLongContextThreshold(r.quote, null, pricedAtMs);
         if (baseTh !== undefined && baseTh > modelThreshold) return false;
       }
       return true;
@@ -613,11 +617,11 @@ export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput
     pool,
     (record) => ({ protocol: record.protocol, proved: (record.proved ?? []).includes("image_output"), pricesImageTokens: record.quote.media.imageOutput !== null }),
     (record) => {
-      const th = quoteLongContextThreshold(record.quote, features.serviceTier);
+      const th = quoteLongContextThreshold(record.quote, features.serviceTier, pricedAtMs);
       const mayHitLongContext = th !== undefined && (inputUpper === undefined || inputUpper > BigInt(th));
-      const baseTh = features.serviceTier !== null ? quoteLongContextThreshold(record.quote, null) : undefined;
+      const baseTh = features.serviceTier !== null ? quoteLongContextThreshold(record.quote, null, pricedAtMs) : undefined;
       const baseMayHitLongContext = baseTh !== undefined && (inputUpper === undefined || inputUpper > BigInt(baseTh));
-      return holdGenerationPriceOf(record.quote, feeBps, features.serviceTier, mayHitLongContext, baseMayHitLongContext)?.rate;
+      return holdGenerationPriceOf(record.quote, feeBps, features.serviceTier, mayHitLongContext, pricedAtMs, baseMayHitLongContext)?.rate;
     },
     (record) => record.cacheTtlAsRequested,
     maxPrice,

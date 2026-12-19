@@ -20,6 +20,7 @@ import { relayOf } from "./attempt-pure.ts";
 import { inputTokenBound } from "./request-body.ts";
 import { type StackPeerRun, stackPlan } from "./stack-peer.ts";
 import { stackRoute } from "./stack-routes.ts";
+import { pricedAtMsOf } from "./state.ts";
 
 /** What sizing.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface SizingRun extends StackPeerRun {}
@@ -53,6 +54,7 @@ export function pricingOptionsFor(
   }
   const session = run.facts.privatePricingSession;
   return {
+    pricedAtMs: pricedAtMsOf(run),
     features,
     inputUpperBound,
     modelLongContextThreshold: snapshot.models[model]?.longContextThreshold,

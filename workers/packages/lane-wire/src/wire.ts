@@ -1,6 +1,21 @@
 import { parseSerde, toJsonString, type Json } from "@gray/json";
 import { z } from "zod";
 import { acmeChallengeAnswerSchema, acmeChallengeSchema } from "./acme-challenge.ts";
+import {
+  ATTESTED_FLOOR_ADVANCE_MAX_BYTES,
+  attestedFloorAdvanceAnswerSchema,
+  attestedFloorAdvanceRequestSchema,
+  attestedFloorLiftQuarantineAnswerSchema,
+  attestedFloorLiftQuarantineRequestSchema,
+  attestedFloorReadAnswerSchema,
+  attestedFloorReadRequestSchema,
+} from "./attested-floor.ts";
+import {
+  sessionsGetAnswerSchema,
+  sessionsGetRequestSchema,
+  sessionsPutAnswerSchema,
+  sessionsPutRequestSchema,
+} from "./attested-sessions.ts";
 import { CONTINUATION_BIND_MAX_BYTES, continuationBindAnswerSchema, continuationBindRequestSchema, continuationPinAnswerSchema, continuationPinRequestSchema } from "./continuation.ts";
 import { entryRoleAnswerSchema, entryRoleRequestSchema } from "./entry-role.ts";
 import { entryStackKeysAnswerSchema, entryStackKeysRequestSchema } from "./entry-stack-keys.ts";
@@ -96,8 +111,9 @@ export const BRIDGE_SMALL_REQUEST_MAX_BYTES = 64 * 1024;
  * (`STACK_VAULT_SHARE_MAX_BYTES`); `endpoint.file_rest` a rest over as many keys and roots as a root's rests cover
  * (`ENDPOINT_FILE_REST_MAX_BYTES`); `video.put` a job's record, its hold token, evidence and projection columns
  * (`VIDEO_PUT_MAX_BYTES`); `continuation.bind` references with optional sealed zero-retention state
- * (`CONTINUATION_BIND_MAX_BYTES`); `receipts.put` up to 64 sealed objects (`RECEIPTS_PUT_MAX_BYTES`); every other op's
- * document is a few KB.
+ * (`CONTINUATION_BIND_MAX_BYTES`); `receipts.put` up to 64 sealed objects (`RECEIPTS_PUT_MAX_BYTES`);
+ * `attested.floor_advance` a hardware-signed `ca_evidence` and `genesis_entry` checkpoint
+ * (`ATTESTED_FLOOR_ADVANCE_MAX_BYTES`); every other op's document is a few KB.
  */
 export function bridgeRequestMaxBytes(op: BridgeOp): number {
   if (op === "scheduler.forward") return SCHEDULER_FORWARD_REQUEST_MAX_BYTES;
@@ -108,6 +124,7 @@ export function bridgeRequestMaxBytes(op: BridgeOp): number {
   if (op === "video.put") return VIDEO_PUT_MAX_BYTES;
   if (op === "continuation.bind") return CONTINUATION_BIND_MAX_BYTES;
   if (op === "receipts.put") return RECEIPTS_PUT_MAX_BYTES;
+  if (op === "attested.floor_advance") return ATTESTED_FLOOR_ADVANCE_MAX_BYTES;
   return op.startsWith("records.") ? BRIDGE_REQUEST_MAX_BYTES : BRIDGE_SMALL_REQUEST_MAX_BYTES;
 }
 
@@ -259,6 +276,11 @@ export const BRIDGE_REQUEST_SCHEMAS = {
   "receipts.put": receiptsPutRequestSchema,
   "receipts.get": receiptsGetRequestSchema,
   "debt.mode": debtModeRequestSchema,
+  "sessions.put": sessionsPutRequestSchema,
+  "sessions.get": sessionsGetRequestSchema,
+  "attested.floor_advance": attestedFloorAdvanceRequestSchema,
+  "attested.floor_read": attestedFloorReadRequestSchema,
+  "attested.floor_lift_quarantine": attestedFloorLiftQuarantineRequestSchema,
 } as const satisfies Record<BridgeOp, z.ZodType>;
 
 export const BRIDGE_RESPONSE_SCHEMAS = {
@@ -309,6 +331,11 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
   "receipts.put": receiptsPutAnswerSchema,
   "receipts.get": receiptsGetAnswerSchema,
   "debt.mode": debtModeAnswerSchema,
+  "sessions.put": sessionsPutAnswerSchema,
+  "sessions.get": sessionsGetAnswerSchema,
+  "attested.floor_advance": attestedFloorAdvanceAnswerSchema,
+  "attested.floor_read": attestedFloorReadAnswerSchema,
+  "attested.floor_lift_quarantine": attestedFloorLiftQuarantineAnswerSchema,
 } as const satisfies Record<BridgeOp, z.ZodType>;
 
 /**

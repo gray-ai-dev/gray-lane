@@ -348,7 +348,7 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
         continue;
       }
     }
-    const priced = pricedQuoteOf(record.quote, cfg.platformFeeBps, api.selectors, strictSelectors, api.videoPricing);
+    const priced = pricedQuoteOf(record.quote, cfg.platformFeeBps, api.selectors, now, strictSelectors, api.videoPricing);
     if (priced === undefined || ((strictSelectors || isV25Offer) && priced.rate.media.unit === undefined)) {
       unpriced.push(record);
       continue;
@@ -429,7 +429,7 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
       ) {
         continue;
       }
-      const p = pricedQuoteOf(r.quote, cfg.platformFeeBps, api.selectors, strictSelectors, api.videoPricing);
+      const p = pricedQuoteOf(r.quote, cfg.platformFeeBps, api.selectors, now, strictSelectors, api.videoPricing);
       if (p === undefined || !withinMaxPrice(maxPrice, p.rate, UNDECODED)) continue;
       downAnchorRates.push({ rate: p.rate });
     }

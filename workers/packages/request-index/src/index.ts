@@ -200,6 +200,11 @@ export interface RequestIndexRow {
    * null/absent when not applicable.
    */
   readonly clearingVersion?: number | null;
+  /**
+   * Single pricing instant captured once at admission start (`request_logs.priced_at_ms`, Unix ms);
+   * null/absent on pre-admission refusals and rows written by gateways before time-of-day pricing.
+   */
+  readonly pricedAtMs?: number | null;
 }
 
 export type RequestIndexSettlementNormalization =
@@ -402,6 +407,16 @@ export interface RouteAttempt {
    * gateway before it.
    */
   readonly accountFaults?: number;
+  /**
+   * Whether the attempt went to a verified attested upstream with a matching pinned leaf.
+   * Absent on non-attested routes and pre-upgrade entries.
+   */
+  readonly upstreamVerified?: boolean;
+  /**
+   * Content-addressed SHA-256 session ID (64 lowercase hex digits) of the verified `c8s-session/1`
+   * document for this attempt. Present only when `upstreamVerified === true`.
+   */
+  readonly attestedSessionId?: string;
 }
 
 /**
@@ -771,6 +786,8 @@ export const COLUMNS: readonly { readonly key: keyof RequestIndexRow; readonly c
   { key: "privatePoolId", column: "private_pool_id", kind: "text", nullable: true },
   { key: "settlementMode", column: "settlement_mode", kind: "text", nullable: false, values: ["public"] },
   { key: "clearingVersion", column: "clearing_version", kind: "int8", nullable: true },
+  // 1797619000: single pricing instant captured once at admission start for UTC time-of-day pricing.
+  { key: "pricedAtMs", column: "priced_at_ms", kind: "int8", nullable: true },
 ];
 
 function column(kind: Kind, field: string, v: unknown): unknown {
@@ -840,6 +857,10 @@ export function parseRow(v: unknown, onEntryDropped?: () => void, options?: Pars
   const clearingVersion = out.clearingVersion as number | null;
   if (clearingVersion !== null && clearingVersion <= 0) {
     throw new InvalidRow("clearingVersion", "must be a positive integer");
+  }
+  const pricedAtMs = out.pricedAtMs as number | null;
+  if (pricedAtMs !== null && pricedAtMs < 0) {
+    throw new InvalidRow("pricedAtMs", "must be a non-negative integer");
   }
   if (options?.settlementPolicy !== undefined) {
     const normalized = options.settlementPolicy.normalizeRow({
@@ -1038,6 +1059,23 @@ function routeAttemptDeclineStatusOf(code: string | undefined, v: unknown): { re
   return { declineStatus: v };
 }
 
+const ATTESTED_SESSION_ID_PATTERN = /^[0-9a-f]{64}$/;
+
+/**
+ * Normalizes optional `upstreamVerified` and `attestedSessionId`: keeps boolean `upstreamVerified`,
+ * and keeps a 64-lowercase-hex `attestedSessionId` only when `upstreamVerified === true`.
+ */
+export function attestedAttemptOf(o: {
+  readonly upstreamVerified?: unknown;
+  readonly attestedSessionId?: unknown;
+}): { readonly upstreamVerified?: boolean; readonly attestedSessionId?: string } {
+  if (typeof o.upstreamVerified !== "boolean") return {};
+  if (o.upstreamVerified === true && typeof o.attestedSessionId === "string" && ATTESTED_SESSION_ID_PATTERN.test(o.attestedSessionId)) {
+    return { upstreamVerified: true, attestedSessionId: o.attestedSessionId };
+  }
+  return { upstreamVerified: o.upstreamVerified };
+}
+
 /** A row's `routeAttempts`, each exactly a `RouteAttempt` with its closed words; members it does not know are not kept. */
 export function parseRouteAttempts(v: unknown): RouteAttempt[] {
   if (!Array.isArray(v)) throw new InvalidRow("routeAttempts", "must be an array");
@@ -1079,6 +1117,7 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       ...(isFreeDisconnectClass(o.freeDisconnectClass) ? { freeDisconnectClass: o.freeDisconnectClass } : {}),
       // An account fault's window count, or left out alone.
       ...withAccountFaults(o.accountFaults),
+      ...attestedAttemptOf(o),
     };
   });
 }
@@ -1118,6 +1157,8 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   clientAdmitted: "client_admitted",
   freeDisconnectClass: "free_disconnect_class",
   accountFaults: "account_faults",
+  upstreamVerified: "upstream_verified",
+  attestedSessionId: "attested_session_id",
 });
 
 /**
@@ -1141,6 +1182,8 @@ export function rowColumns(row: RequestIndexRow): Record<string, unknown> {
       out[c.column] = row.settlementMode ?? "public";
     } else if (c.key === "clearingVersion") {
       out[c.column] = row.clearingVersion ?? null;
+    } else if (c.key === "pricedAtMs") {
+      out[c.column] = row.pricedAtMs ?? null;
     } else {
       out[c.column] = row[c.key];
     }

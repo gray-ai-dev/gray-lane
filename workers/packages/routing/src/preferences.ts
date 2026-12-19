@@ -37,20 +37,10 @@ import {
   parseTrustedHostsArray,
   type TrustedHostId,
 } from "./trusted-hosts.ts";
-import type { RoutingRequest } from "./utility-types.ts";
+import { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type RequestedSort, type RoutingRequest } from "./utility-types.ts";
 
-/**
- * What the customer asked the eligible candidates to be ordered by (`RequestedSort`). Since r17
- * (docs/utility-routing.md) every request is ordered by the utility formula, and a `sort` still sent is accepted
- * whatever it holds and ignored (`ignoredSort`): the request log records one of these when it names one, nothing
- * orders or admits by it.
- */
-export type RequestedSort = "balanced" | "latency" | "throughput" | "price";
-const SORTS: readonly RequestedSort[] = ["balanced", "latency", "throughput", "price"];
-
-/** Whether a request may return to the endpoint that last served the same cache prefix (`AffinityMode`). */
-export type AffinityMode = "auto" | "off";
-const AFFINITY_MODES: readonly AffinityMode[] = ["auto", "off"];
+export { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type RequestedSort };
+const SORTS: readonly RequestedSort[] = REQUESTED_SORTS;
 
 /**
  * Whether a relay serving the request on the confidential lane may change it (`RelayChangesMode`,

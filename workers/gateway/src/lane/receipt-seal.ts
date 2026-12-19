@@ -1,4 +1,5 @@
 import { bytesToLowerHex, jcsBytes, sha256BareHex, type KeyedPublicKey } from "@gray/attest";
+import { RECEIPT_PERSISTED_RETENTION_SECONDS } from "@gray/config/gateway";
 import { get, isArray, isObject, parsePlain, parseSerde, type Json, type JsonObject } from "@gray/json";
 
 /**
@@ -12,7 +13,7 @@ import { get, isArray, isObject, parsePlain, parseSerde, type Json, type JsonObj
 /** The guest agent's `GetKey` path of the receipts key (as `gray-lane/v1/responses-continuation`). */
 export const RECEIPTS_KEY_PATH = "gray-lane/v1/receipts";
 /** How long a persisted copy is readable: 30 days, signed into the outer receipt as `retention_seconds`. */
-export const RECEIPT_RETENTION_SECONDS = 2_592_000;
+export const RECEIPT_RETENTION_SECONDS = RECEIPT_PERSISTED_RETENTION_SECONDS;
 /** The version byte every sealed object starts with. */
 export const RECEIPT_OBJECT_VERSION = 1;
 

@@ -24,6 +24,8 @@ import {
   type RoutingEvidence,
   type RoutingPoolFallback,
   type RoutingPoolRefusal,
+  type RoutingPreferenceSummary,
+  type RoutingRetryStop,
   type RoutingExclusion,
   type RoutingExplore,
   type RoutingHeadReason,
@@ -44,7 +46,7 @@ import {
   type UtilityRoute,
 } from "@gray/routing";
 import { providerRef, supplierRef } from "@gray/snapshot";
-import { patternRefs, tagsOf, type PreferenceSnapshot } from "./preference.ts";
+import { patternRefs, tagsOf, type PreferenceFacts, type PreferenceSnapshot } from "./preference.ts";
 import { type UtilityAsk, type UtilityRoutes, utilityInputOf } from "./routes.ts";
 
 /** What the request itself stated of its routing parameters, as far as the record tells it apart from its preset. */
@@ -222,6 +224,26 @@ export interface RoutingFacts {
   readonly poolRefusal?: RoutingPoolRefusal;
   /** Ratio of served route workload cost to first attempted route workload cost when failover crossed > 1.1x (OD-270). */
   readonly failoverPriceMultiple?: number;
+  /** Closed-value summary of the layered preference (2026-12-19), carried on main and confidential entries. */
+  readonly preferenceSummary?: RoutingPreferenceSummary;
+  /** Whether the request was marked as a client retry (`x-stainless-retry-count >= 1`, 2026-12-19). */
+  readonly clientRetrying?: boolean;
+  /** Closed retry-stop reason (`ROUTING_RETRY_STOPS`, matching `@gray/errors` `STOPS`, 2026-12-19). */
+  readonly retryStop?: RoutingRetryStop;
+}
+
+/** Projects `PreferenceFacts` into the strictly closed `RoutingPreferenceSummary` shape. */
+export function preferenceSummaryOf(facts: PreferenceFacts): RoutingPreferenceSummary {
+  return {
+    sources: [...facts.sources],
+    order_len: facts.order,
+    only_len: facts.only,
+    ignore_len: facts.ignore,
+    sort: facts.sort,
+    max_price_set: facts.maxPrice,
+    allow_fallbacks: facts.allowFallbacks,
+    affinity_mode: facts.affinity,
+  };
 }
 
 /** The candidates a record keeps (`omitted` counts the rest). */
@@ -684,6 +706,9 @@ export function routingRecord(facts: RoutingFacts): RequestRoutingRecord {
     ...(facts.poolRefusal === undefined ? {} : { pool_refusal: { pool_id: facts.poolRefusal.pool_id, reason: facts.poolRefusal.reason } }),
     ...(facts.failoverPriceMultiple === undefined ? {} : { failover_price_multiple: facts.failoverPriceMultiple }),
     ...exploreOf(facts),
+    ...(facts.preferenceSummary === undefined ? {} : { preference_summary: facts.preferenceSummary }),
+    ...(facts.clientRetrying === undefined ? {} : { client_retrying: facts.clientRetrying }),
+    ...(facts.retryStop === undefined ? {} : { retry_stop: facts.retryStop }),
   };
 }
 
@@ -985,7 +1010,8 @@ export function zeroAttemptSkips(o: {
     o.code === "provider_at_capacity" ||
     o.code === "provider_capacity_or_quote_unavailable" ||
     o.code === "all_endpoints_in_recovery" ||
-    o.code === "supplier_quote_unavailable";
+    o.code === "supplier_quote_unavailable" ||
+    o.code === "upstream_rate_limited";
   if (!relevant) return undefined;
   const out: RoutingSkippedCandidate[] = [];
   const seenExact = new Set<string>();
@@ -1050,6 +1076,12 @@ export function failoverPriceMultipleOf(
   return rounded > FAILOVER_PRICE_MULTIPLE_THRESHOLD ? rounded : undefined;
 }
 
+export interface RecordOfFactsExtras {
+  readonly preferenceSummary?: RoutingPreferenceSummary | null;
+  readonly clientRetrying?: boolean | null;
+  readonly retryStop?: RoutingRetryStop | null;
+}
+
 export function recordOfFacts(
   facts: RoutingFacts | null,
   levels: readonly PreferenceLevelFacts[],
@@ -1062,6 +1094,7 @@ export function recordOfFacts(
   poolFallback?: RoutingPoolFallback | null,
   poolRefusal?: RoutingPoolRefusal | null,
   failoverPriceMultiple?: number,
+  extras?: RecordOfFactsExtras,
 ): RequestRoutingRecord | null {
   if (facts === null) return null;
   const live = facts.refused?.kind === "preference" ? {} : { evidence, headReason: headReasonOf(headReason) };
@@ -1076,6 +1109,9 @@ export function recordOfFacts(
       ...(poolFallback !== undefined && poolFallback !== null ? { poolFallback } : {}),
       ...(poolRefusal !== undefined && poolRefusal !== null ? { poolRefusal } : {}),
       ...(failoverPriceMultiple === undefined ? {} : { failoverPriceMultiple }),
+      ...(extras?.preferenceSummary === undefined || extras.preferenceSummary === null ? {} : { preferenceSummary: extras.preferenceSummary }),
+      ...(typeof extras?.clientRetrying === "boolean" ? { clientRetrying: extras.clientRetrying } : {}),
+      ...(extras?.retryStop === undefined || extras.retryStop === null ? {} : { retryStop: extras.retryStop }),
     },
     confidential,
   );

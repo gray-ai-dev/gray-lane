@@ -28,7 +28,7 @@ import { remoteContinuation } from "./remote/continuation.ts";
 import { LaneFetchRefusal } from "./fetch-refusal.ts";
 import { gatedUpstreamAuth } from "./kms-lease.ts";
 import { endpointRowsOfSnapshot, type EntryEndpointRoutes } from "./endpoint-routes.ts";
-import type { LaneDeps, LaneGatewayDeps, LanePeers, LaneVideos, StackTransport } from "./types.ts";
+import type { LaneAttestedUpstreams, LaneDeps, LaneGatewayDeps, LanePeers, LaneVideos, StackTransport } from "./types.ts";
 import type { EntryRefusalRecorder } from "./observability.ts";
 import type { LaneProcessState } from "./state.ts";
 
@@ -174,6 +174,8 @@ export interface LaneRequestState {
    * layout's; absent on a relay stack VM, whose egress has no `/route/` kind, and then an endpoint route is passed over.
    */
   readonly endpointRoutes?: EntryEndpointRoutes;
+  /** Attested upstream coordinator (`c8s/attest-lb/v1`); absent on stack VMs or without release keys. */
+  readonly attestedUpstreams?: LaneAttestedUpstreams;
   /**
    * An entry's video jobs (`video-jobs.ts`, docs/design/standard-media-at-entry.md section 2.7): the job store behind
    * the bridge and this replica's lease index. Beside `endpointRoutes`; absent on a relay stack VM.
@@ -269,7 +271,9 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     onSnapshot: (snapshot) => {
       state.state.registry.refresh(snapshot);
       // The endpoint routes of the version the request reads: its attempts find their rows.
-      state.endpointRoutes?.sync(snapshot.version, endpointRowsOfSnapshot(snapshot));
+      const endpointRows = endpointRowsOfSnapshot(snapshot);
+      state.endpointRoutes?.sync(snapshot.version, endpointRows);
+      state.attestedUpstreams?.sync?.(snapshot.version, endpointRows);
     },
   });
   const sinks = remoteSinks(bridge);
@@ -340,6 +344,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     ...stackTransportOf(env.RELAY, egressBinding),
     ...(state.peers === undefined ? {} : { peers: state.peers }),
     ...endpointRouteDeps(state.endpointRoutes),
+    ...(state.attestedUpstreams === undefined ? {} : { attestedUpstreams: state.attestedUpstreams }),
     ...(state.videos === undefined ? {} : { videos: state.videos }),
     ...(state.arrival === undefined ? {} : { arrival: state.arrival }),
     ...(state.refusals === undefined ? {} : { refusals: state.refusals }),

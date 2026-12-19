@@ -291,6 +291,10 @@ type config struct {
 	// §4): /route/<id>/<path> to the host of the table's row for <id>, and PUT /v1/routes. Off, their paths are refused
 	// as unknown routes. An entry's alone, as -peer: validate refuses it beside -relay-listen.
 	routes bool
+	// attestedUpstreams turns on attested external upstreams on the unix socket (attested_upstream.go):
+	// PUT /v1/attested/pins, GET /attested/attest/<host>/<path>, and /attested/<id>/<path> over WebPKI + leaf-pinned
+	// TLS 1.3. Off, those paths are refused as unknown routes. Entry-only: validate refuses it beside -relay-listen.
+	attestedUpstreams bool
 	// routeDenySuffixes are the deployment's own zones (-route-deny-suffix): no row's host may be one of them or under
 	// one, so no row points back at Gray. They need -routes.
 	routeDenySuffixes []string
@@ -443,7 +447,8 @@ func parseConfig(args []string, out io.Writer) (config, error) {
 	fs.IntVar(&cfg.loginCallsPerMinute, "login-calls-per-minute", cfg.loginCallsPerMinute, "one account's sign-in calls in a minute before 429 login_rate_limited")
 	fs.BoolVar(&cfg.loginEnforceWholeValuePlaceholders, "login-enforce-whole-value-placeholders", cfg.loginEnforceWholeValuePlaceholders, "refuse non-whole-value login placeholders with 422 login_placeholder_not_whole_value (false: observe mode with alert logs; ceiling 2026-12-18)")
 	fs.BoolVar(&cfg.routes, "routes", cfg.routes, "serve the endpoint routes on the unix socket: /route/<id>/<path> to the host the pushed table names (an entry only; not with -relay-listen)")
-	fs.Var((*suffixList)(&cfg.routeDenySuffixes), "route-deny-suffix", "a zone no route table row's host may be or be under; repeatable or comma-separated (needs -routes)")
+	fs.BoolVar(&cfg.attestedUpstreams, "attested-upstreams", cfg.attestedUpstreams, "serve attested external upstreams on the unix socket: /v1/attested/pins, /attested/attest/, and leaf-pinned /attested/<id>/<path> (an entry only; not with -relay-listen)")
+	fs.Var((*suffixList)(&cfg.routeDenySuffixes), "route-deny-suffix", "a zone no route or attested-upstream row's host may be or be under; repeatable or comma-separated (needs -routes or -attested-upstreams)")
 	fs.Int64Var(&cfg.routeMaxBodyBytes, "route-max-body-bytes", cfg.routeMaxBodyBytes, "largest /route/ request body accepted, in bytes (0: -max-body-bytes; needs -routes)")
 	fs.Int64Var(&cfg.maxInflightBodyBytes, "max-inflight-body-bytes", cfg.maxInflightBodyBytes, "most request body bytes held across all in-flight requests at once (0: 128 MiB, bounded by -memory-limit)")
 	fs.IntVar(&cfg.largeBodyMaxConcurrent, "large-body-max-concurrent", cfg.largeBodyMaxConcurrent, "most in-flight vendor and peer request bodies larger than 4 MiB held concurrently")
@@ -564,8 +569,11 @@ func (c config) validate() error {
 	if c.routes && c.relayListen != "" {
 		return errors.New("routes and relay-listen exclude each other: the endpoint routes are an entry's")
 	}
-	if len(c.routeDenySuffixes) != 0 && !c.routes {
-		return errors.New("route-deny-suffix needs -routes")
+	if c.attestedUpstreams && c.relayListen != "" {
+		return errors.New("attested-upstreams and relay-listen exclude each other: attested upstreams are an entry's")
+	}
+	if len(c.routeDenySuffixes) != 0 && !c.routes && !c.attestedUpstreams {
+		return errors.New("route-deny-suffix needs -routes or -attested-upstreams")
 	}
 	if c.routeMaxBodyBytes != 0 {
 		if !c.routes {

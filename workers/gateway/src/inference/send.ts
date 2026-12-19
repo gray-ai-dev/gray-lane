@@ -12,7 +12,14 @@ import { Dispatcher } from "../dispatcher.ts";
 import { probeSent, releasePermit } from "../endpoints.ts";
 import { STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
-import { EGRESS_HEADER, type EgressOwnAnswer, LANE_CODES, bodyHashOf, egressHeader, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneDuplicateKey, laneUpstreamOf, officialUpstream, receiptDraft } from "../lane/hooks.ts";
+import {
+  decideAttestedUpstream,
+  type AttestedPinState,
+  type AttestedProtocolMode,
+  type AttestedUpstreamState,
+  type AttestedVerificationMode,
+} from "@gray/lane-wire";
+import { ATTESTED_LEAF_HEADER, EGRESS_HEADER, type EgressOwnAnswer, LANE_CODES, bodyHashOf, egressHeader, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, isAttestedRequiredRoute, laneDuplicateKey, laneSafeLog, laneUpstreamOf, officialUpstream, receiptDraft, stripAttestedResponseHeaders } from "../lane/hooks.ts";
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
@@ -30,7 +37,7 @@ import { laneEndpointKey, laneEndpointRoute, stackRoute } from "./stack-routes.t
 import { BEDROCK_COMMITMENT_UNAVAILABLE, BEDROCK_LANE_ONLY, BEDROCK_RECEIPT_NAMES_MODEL, BEDROCK_REQUEST_UNSUPPORTED, bedrockAnswer, bedrockError, bedrockForwarded, bedrockHeaders, bedrockRoute, bedrockUrl, receiptNames } from "../lane/bedrock/route.ts";
 import { answerLimit } from "./answer.ts";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import type { Acquired, Answered, Attempt, Dispatch, Prepared, SendResult, Stopped } from "./types.ts";
+import type { Acquired, Answered, Attempt, AttemptAttested, Dispatch, Prepared, SendResult, Stopped } from "./types.ts";
 import { activateZdrFallback, laneVmBodyLimit, laneZdrExpansionFor } from "./zdr.ts";
 import { openLaneSent, resetLaneSent } from "./lane-receipt.ts";
 import { spoolOpener } from "./request-body.ts";
@@ -127,6 +134,101 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
     return { kind: "stopped", stop: "client_left" };
   }
+  const attestedUpstreams = run.lane?.attestedUpstreams;
+  if (run.lane === null && route.record.attestedUpstream === true) {
+    if (retest !== null) gates(run).drop(retest);
+    run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+    passRoute(run, d, route, "route_anchors_unverified");
+    if (selection === "same_route") d.stallRepeat(route, stopOfSkip("route_anchors_unverified"));
+    return { kind: "continue" };
+  }
+  if (
+    run.lane !== null &&
+    lanePicked === null &&
+    stackPlan === null &&
+    !(route.record.attestedUpstream === true && run.facts.translation !== null) &&
+    attestedUpstreams?.ensureAnchorsLoaded !== undefined &&
+    !attestedUpstreams.anchorsLoaded?.()
+  ) {
+    await attestedUpstreams.ensureAnchorsLoaded(Math.min(5_000, Math.max(0, answerDeadline - clock())));
+    if (run.presence.gone) {
+      if (retest !== null) gates(run).drop(retest);
+      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+      return { kind: "stopped", stop: "client_left" };
+    }
+  }
+  const isAttestedRoute =
+    run.lane !== null &&
+    lanePicked === null &&
+    stackPlan === null &&
+    isAttestedRequiredRoute(route.record, attestedUpstreams);
+  let attestedAttempt: AttemptAttested | undefined;
+  let attestedFetch: ((input: string, init: RequestInit) => Promise<Response>) | undefined;
+  if (isAttestedRoute) {
+    const attestedMode: AttestedVerificationMode = run.routing.preference.verifiable ? "required" : "optional";
+    const protocolMode: AttestedProtocolMode = run.facts.translation !== null ? "translated" : "native";
+    if (protocolMode === "translated") {
+      const translatedDecision = decideAttestedUpstream(attestedMode, "attested", "translated", "verified_fresh", "matched");
+      if (translatedDecision.outcome !== "allow_verified_receipt") {
+        if (retest !== null) gates(run).drop(retest);
+        run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+        return {
+          kind: "stopped",
+          stop: null,
+          error: new ApiError(400, "wrong_api_for_model").withMessage(
+            "Attested upstream routes require the model's native API and cannot be reached through protocol translation.",
+          ),
+        };
+      }
+    }
+    if (attestedUpstreams === undefined || !attestedUpstreams.isAttestedRoute(route.record)) {
+      if (retest !== null) gates(run).drop(retest);
+      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+      passRoute(run, d, route, "route_anchors_unverified");
+      if (selection === "same_route") d.stallRepeat(route, stopOfSkip("route_anchors_unverified"));
+      return { kind: "continue" };
+    }
+    if (run.presence.gone) {
+      if (retest !== null) gates(run).drop(retest);
+      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+      return { kind: "stopped", stop: "client_left" };
+    }
+    const prepareStart = clock();
+    const preparedAttested = await attestedUpstreams.prepareAttempt(
+      route.record,
+      route.record.upstreamModel,
+      Math.max(0, answerDeadline - clock()),
+    );
+    if (run.log.attempts.length === 0) run.admitting.bridgePreExtraMs += Math.max(0, clock() - prepareStart);
+    if (run.presence.gone) {
+      if (retest !== null) gates(run).drop(retest);
+      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+      return { kind: "stopped", stop: "client_left" };
+    }
+    const preDecision = decideAttestedUpstream(
+      attestedMode,
+      "attested",
+      protocolMode,
+      preparedAttested.state,
+      preparedAttested.pinState,
+    );
+    if (preDecision.outcome !== "allow_verified_receipt" || preparedAttested.pinState !== "matched") {
+      if (retest !== null) gates(run).drop(retest);
+      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
+      const label = `attested_${preDecision.outcome}`;
+      passRoute(run, d, route, label);
+      if (selection === "same_route") d.stallRepeat(route, stopOfSkip(label));
+      return { kind: "continue" };
+    }
+    attestedFetch = preparedAttested.fetch;
+    attestedAttempt = {
+      mode: attestedMode,
+      pinnedLeaf: preparedAttested.pinnedLeaf,
+      sessionId: preparedAttested.sessionId,
+      validFromMs: preparedAttested.validFromMs,
+      validUntilMs: preparedAttested.validUntilMs,
+    };
+  }
   // An entry's endpoint route (docs/design/lane-provider-routes.md section 5): the provider's key from the entry's
   // memory, or one `endpoint.credential` call within the attempt's budget; none in time passes the route over below.
   // A lane without the entry's table (a relay stack VM) opens no key: its `master` is null, so the route is passed over.
@@ -147,7 +249,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   let credential: string | null;
   if (lanePicked !== null || stackPlan !== null) {
     credential = "";
-  } else if (laneEndpoint !== undefined) {
+  } else if (attestedFetch !== undefined || laneEndpoint !== undefined) {
     if (run.presence.gone) {
       if (retest !== null) gates(run).drop(retest);
       run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
@@ -211,7 +313,12 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     group,
     ranked,
     ...(estimate === undefined ? {} : { estimate }),
-    ...(laneEndpoint === undefined ? {} : { endpoint: { fetch: laneEndpoint(route.record) } }),
+    ...(attestedFetch !== undefined
+      ? { endpoint: { fetch: attestedFetch } }
+      : laneEndpoint === undefined
+        ? {}
+        : { endpoint: { fetch: laneEndpoint(route.record) } }),
+    ...(attestedAttempt === undefined ? {} : { attested: attestedAttempt }),
     ...(attemptZdrExpansion === undefined ? {} : { zdrExpansion: attemptZdrExpansion }),
   };
   // F2 D72: the receipt id, forwarded draft, receipt kind and `laneSent` state this attempt may replace, kept
@@ -325,11 +432,20 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       return { kind: "continue" };
     case "dialect_refused":
       // A Bedrock route that cannot take the request (a field its Converse encoder refuses, or a lane that is not the
-      // entry's): nothing was sent and the supplier did nothing wrong. The route is passed over, as one that cannot carry
-      // the request, so a model with other routes is still served; the refused field is named in the log, not the value.
+      // entry's): nothing was sent and the supplier did nothing wrong. Undo `sent` so another route (even on the same
+      // operator or under maxAttempts=1) can still serve and zero-attempt predicates remain accurate; when every route
+      // was refused by the Bedrock encoder (`bedrock_request_unsupported`), `noRouteError` returns 400
+      // `unsupported_parameter` naming the field instead of a retryable 503.
       emitStructuredLog({ level: "info", event: "bedrock_route_passed", reason: result.reason, param: result.param.slice(0, 128), endpoint_id: route.record.endpointId });
       endAttempt(run, attempt, unsentOutcome(attempt.permit), false, result.reason, { rejected: true });
-      passRoute(run, d, route, result.reason);
+      d.unsend(route, next);
+      passRoute(
+        run,
+        d,
+        route,
+        result.reason,
+        result.reason === BEDROCK_REQUEST_UNSUPPORTED ? { borrowing: false, shard: null, param: result.param } : undefined,
+      );
       return { kind: "continue" };
     case "lane_refused": {
       // The lane's body could not be composed: `send` carries the composed refusal itself (F2
@@ -345,6 +461,9 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     }
     case "peer":
       return peerFailed(run, d, attempt, o.canonical.model, result.outcome);
+    case "attested_refused":
+      failAttempt(run, d, attempt, bareOutcome("transport", clock() - attempt.startedAt), upstreamUnavailable(), `attested_${result.outcome}`, true);
+      return { kind: "continue" };
   }
 }
 
@@ -648,7 +767,16 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
         accountId: lane?.accountId ?? null,
         upstreamModel: bedrock ? route.model : route.upstreamModel,
         // The host the bytes went to (`upstream_name`): the vendor's for a relay, the provider's for an endpoint route.
-        upstream: laneUpstreamOf(route),
+        // An attested upstream attempt starts unverified and is upgraded only after the response's leaf header verifies.
+        upstream:
+          attempt.attested !== undefined
+            ? {
+                kind: "failed",
+                required: attempt.attested.mode === "required",
+                name: laneUpstreamOf(route)?.name ?? "",
+                reason: "attested_leaf_unverified",
+              }
+            : laneUpstreamOf(route),
       });
     }
     made = await attemptBody(run, o, prepared, overlay, attempt.controller.signal, change, forwarded);
@@ -684,7 +812,7 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     // A Bedrock answer is read as a Responses answer from here on: the trust gate, the relay and the settlement see the
     // adapter's bytes. The adapter is a transform of the answer's body and takes no signal: the attempt's controller,
     // which the relay drives, stays the only cancel (F3).
-    const response = !bedrock
+    let response = !bedrock
       ? sent
       : sent.status >= 200 && sent.status <= 299
         ? bedrockAnswer(sent, o.canonical.stream, {
@@ -696,7 +824,60 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
             onRefused: (code) => emitStructuredLog({ level: "warn", event: "bedrock_answer_refused", code, endpoint_id: route.endpointId }),
           })
         : bedrockError(sent);
+    if (attempt.attested !== undefined && sent.status >= 200 && sent.status <= 299) {
+      const observedLeaf = sent.headers.get(ATTESTED_LEAF_HEADER)?.trim().toLowerCase() ?? null;
+      const nowMs = clock();
+      const quarantined = run.lane?.attestedUpstreams?.isQuarantined(route.endpointId) === true;
+      // [validFromMs, validUntilMs] is verified when upstream response headers arrive (before
+      // admitting the response and committing `upstream.verified`), not at stream end.
+      const upstreamState: AttestedUpstreamState = quarantined
+        ? "equivocated_quarantined"
+        : nowMs >= attempt.attested.validFromMs && nowMs < attempt.attested.validUntilMs
+          ? "verified_fresh"
+          : "stale";
+      const pinState: AttestedPinState =
+        observedLeaf !== null && observedLeaf === attempt.attested.pinnedLeaf ? "matched" : "mismatched";
+      const protocolMode: AttestedProtocolMode = run.facts.translation !== null ? "translated" : "native";
+      const postDecision = decideAttestedUpstream(
+        attempt.attested.mode,
+        "attested",
+        protocolMode,
+        upstreamState,
+        pinState,
+      );
+      if (postDecision.outcome !== "allow_verified_receipt") {
+        sent.body?.cancel().catch(() => {});
+        made.done();
+        if (pinState === "mismatched") run.lane?.attestedUpstreams?.onLeafMismatch(route.endpointId);
+        emitStructuredLog(
+          laneSafeLog({
+            level: "warn",
+            event: "attested_response_refused",
+            reason: postDecision.outcome,
+            endpoint_id: route.endpointId,
+            code: quarantined ? "equivocated_quarantined" : pinState,
+          }),
+          { stream: "warn" },
+        );
+        return { kind: "attested_refused", outcome: postDecision.outcome };
+      }
+      const verifiedDraft: LaneReceiptDraft = {
+        ...attempt.laneDraft!,
+        upstream: {
+          kind: "verified",
+          required: attempt.attested.mode === "required",
+          sessionId: attempt.attested.sessionId,
+        },
+      };
+      attempt.laneDraft = verifiedDraft;
+      run.receipt.laneForwardedDraft = verifiedDraft;
+      run.receipt.attemptLaneDrafts.set(attempt.index, verifiedDraft);
+      response = stripAttestedResponseHeaders(response);
+    }
     if (response.status >= 200 && response.status <= 299) return { kind: "answered", response };
+    if (attempt.attested !== undefined) {
+      response = stripAttestedResponseHeaders(response);
+    }
     // Not answered: a tier C body's R2 connection goes back now, before the next attempt asks for one.
     made.done();
     return { kind: "status", response };

@@ -35,7 +35,8 @@ import { readTopLevelRewriteView } from "../parse.ts";
 import { isAllowedRefusalParam } from "../refusal-log.ts";
 import { CLIENT_NOT_ACCEPTED, ROUTE_INELIGIBLE } from "../routes.ts";
 import type { RequestRecord } from "../sinks.ts";
-import type { LaneContinuationExpanded, LaneEgress, LanePolicyOutcome, LaneReceiptDraft, LaneTiming, RewritePlan } from "./types.ts";
+import type { RouteRecord } from "../snapshot.ts";
+import type { LaneAttestedUpstreams, LaneContinuationExpanded, LaneEgress, LanePolicyOutcome, LaneReceiptDraft, LaneReceiptUpstream, LaneTiming, RewritePlan } from "./types.ts";
 import { planOps, rewritePolicyOf } from "./plan.ts";
 import { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS } from "./lane-codes.ts";
 
@@ -65,12 +66,83 @@ export const EGRESS_HEADER = "x-gray-egress";
 export const EGRESS_OWN_HEADER = "x-gray-peer-sent";
 
 /**
+ * Header set by egress on attested upstream responses carrying the lowercase SHA-256 hex digest of
+ * the peer TLS leaf certificate actually negotiated for the connection. Stripped before returning
+ * any response to clients.
+ */
+export const ATTESTED_LEAF_HEADER = "x-gray-attested-leaf";
+
+/**
+ * Returns `response` with egress and C8s internal attestation headers removed (any header whose
+ * lowercased name with `_` normalized to `-` equals `x-gray-attested-leaf`, starts with
+ * `x-gray-attested-`, or starts with `x-c8s-`). Preserves `x-gray-peer-sent` (`EGRESS_OWN_HEADER`)
+ * so `egressOwnAnswer` classification remains intact on non-2xx responses.
+ */
+export function stripAttestedResponseHeaders(response: Response): Response {
+  const toDelete: string[] = [];
+  for (const [name] of response.headers) {
+    const normalized = name.toLowerCase().replaceAll("_", "-");
+    if (
+      normalized === ATTESTED_LEAF_HEADER ||
+      normalized.startsWith("x-gray-attested-") ||
+      normalized.startsWith("x-c8s-")
+    ) {
+      toDelete.push(name);
+    }
+  }
+  if (toDelete.length === 0) return response;
+  const cleanHeaders = new Headers(response.headers);
+  for (const name of toDelete) {
+    cleanHeaders.delete(name);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: cleanHeaders,
+  });
+}
+
+/**
+ * Whether `route` must be served exclusively through the attested-upstream path (never unpinned
+ * `/route/`, never cross-protocol translated, never direct-dialed): true when the endpoint is
+ * explicitly marked `attestedUpstream: true` OR its host is covered by a verified signed release
+ * list's `attested_upstreams` trust anchor. Lane relay routes are never attested external upstreams.
+ */
+export function isAttestedRequiredRoute(
+  route: Pick<RouteRecord, "auth" | "baseUrl" | "attestedUpstream">,
+  attestedUpstreams?: Pick<LaneAttestedUpstreams, "isAttestedRoute">,
+): boolean {
+  if (route.auth === "lane_relay") return false;
+  if (route.attestedUpstream === true) return true;
+  return attestedUpstreams?.isAttestedRoute(route) === true;
+}
+
+/**
  * The connection failures egress answers 502 with before it reached the vendor or provider (D72): the direct dial (the
  * dial rule's refusal of a private address among them), any stage of a proxy (the proxy stands before the vendor), the
- * TLS handshake, and an endpoint route's id with no live row (docs/design/lane-provider-routes.md 4.1), refused before
- * any dial.
+ * TLS handshake, an endpoint route's id with no live row (docs/design/lane-provider-routes.md 4.1), and attested
+ * upstream failures before any request byte is sent (unpinned, connect, TLS, or leaf pin mismatch).
  */
-const EGRESS_BEFORE_VENDOR = ["egress_connect_failed", "egress_proxy_failed", "egress_tls_failed", "route_unknown"] as const;
+const EGRESS_BEFORE_VENDOR = [
+  "egress_connect_failed",
+  "egress_proxy_failed",
+  "egress_tls_failed",
+  "route_unknown",
+  "attested_unpinned",
+  "attested_connect_failed",
+  "attested_tls_failed",
+  "attested_pin_mismatch",
+] as const;
+
+/**
+ * Egress failures after a request may have reached the upstream (`x-gray-peer-sent: 1`): general upstream failure,
+ * attested upstream failure after send, and refused redirects on attested upstreams.
+ */
+const EGRESS_AFTER_VENDOR = [
+  "egress_upstream_failed",
+  "attested_failed_after_send",
+  "attested_redirect_refused",
+] as const;
 
 /**
  * An answer egress gave itself on an attempt's call, as the attempt reads it:
@@ -113,7 +185,7 @@ export function egressOwnAnswer(headers: Headers, body: Uint8Array): EgressOwnAn
   if (!sent && code === "egress_limit") return { kind: "capacity" };
   if (!sent && code === "egress_body_too_large") return { kind: "body_too_large" };
   if (!sent && code !== null && (EGRESS_BEFORE_VENDOR as readonly string[]).includes(code)) return { kind: "before_vendor", code };
-  if (code === "egress_upstream_failed") return { kind: "after_vendor" };
+  if (code !== null && (EGRESS_AFTER_VENDOR as readonly string[]).includes(code)) return { kind: "after_vendor" };
   return { kind: "refused", sent };
 }
 
@@ -507,7 +579,15 @@ export function addReceiptEvents(builder: ReceiptBuilder, input: { readonly rece
     }
     if (policy !== null) addPolicyEvent(builder, policy);
     builder.addRequestForwardedHash(forwarded);
-    builder.addUpstreamVerificationFailed(upstreamFailure(input.draft));
+    if (input.draft.upstream?.kind === "verified") {
+      builder.addUpstreamVerified({
+        modelId: input.draft.upstreamModel,
+        required: input.draft.upstream.required,
+        sessionId: input.draft.upstream.sessionId,
+      });
+    } else {
+      builder.addUpstreamVerificationFailed(upstreamFailure(input.draft));
+    }
   } else if (policy !== null && policy.type === "relay_policy.refused") {
     addPolicyEvent(builder, policy);
     builder.addUpstreamVerificationFailed(upstreamFailure(input.draft));
@@ -516,9 +596,17 @@ export function addReceiptEvents(builder: ReceiptBuilder, input: { readonly rece
 }
 
 /** The draft's `upstream.verified` failure: its reason and the host it names, the vendor-API reason without one. */
-function upstreamFailure(draft: LaneReceiptDraft): { readonly modelId: string; readonly required: false; readonly reason: string; readonly upstreamName?: string } {
+function upstreamFailure(draft: LaneReceiptDraft): { readonly modelId: string; readonly required: boolean; readonly reason: string; readonly upstreamName?: string } {
   const upstream = draft.upstream;
-  return upstream === undefined ? { modelId: draft.upstreamModel, required: false, reason: UPSTREAM_NOT_TEE } : { modelId: draft.upstreamModel, required: false, reason: upstream.reason, upstreamName: upstream.name };
+  if (upstream === undefined || upstream.kind === "verified") {
+    return { modelId: draft.upstreamModel, required: false, reason: UPSTREAM_NOT_TEE };
+  }
+  return {
+    modelId: draft.upstreamModel,
+    required: upstream.kind === "failed" && upstream.required === true ? true : false,
+    reason: upstream.reason,
+    upstreamName: upstream.name,
+  };
 }
 
 /** A `request.modified` event's fields, without its `type` (the builder writes that from the type it is given). */
@@ -739,6 +827,7 @@ export const LANE_RECORD_POLICY = Object.freeze({
   privatePoolId: "keep",
   settlementMode: "keep",
   clearingVersion: "keep",
+  pricedAtMs: "keep",
 } as const satisfies Record<keyof RequestRecord, LaneRecordFieldPolicy>);
 
 /** Fields of `RequestRecord` nulled before leaving the lane, derived from `LANE_RECORD_POLICY`. */
@@ -969,8 +1058,8 @@ export function receiptDraft(input: {
   readonly forwardedHash: string | null;
   readonly accountId: string | null;
   readonly upstreamModel: string;
-  /** The host the attempt went to and why its verification failed (`LaneReceiptDraft.upstream`). */
-  readonly upstream?: { readonly name: string; readonly reason: string } | null;
+  /** Upstream verification outcome (`LaneReceiptDraft.upstream`). */
+  readonly upstream?: LaneReceiptUpstream | null;
 }): LaneReceiptDraft {
   return {
     ...(input.forwardedHash !== null && input.continuationExpanded !== undefined && input.continuationExpanded !== null

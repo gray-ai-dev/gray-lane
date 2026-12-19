@@ -24,7 +24,10 @@
 import { asArray, asStr, asU64, get, isObject, type Json } from "@gray/json";
 import { type Protocol, isKeepAlive, isResponsesNonContentMetadataEvent } from "@gray/protocol";
 import { type Class, type Outcome, possibleWork } from "./classify.ts";
+import { STOPS, type Stop } from "./stops.ts";
 import { rustTrim } from "./upstream.ts";
+
+export { STOPS, type Stop } from "./stops.ts";
 
 /**
  * The share of a backoff that jitter may take off: the SDKs' `_calculate_retry_timeout` multiplies by
@@ -175,38 +178,7 @@ export function scopeWithRoutes(scope: Scope, protocol: Protocol, body: Json, im
   return scope === "generation" && imageRoutes && !wordsOnly ? "no_work_proven" : scope;
 }
 
-/** Why no further attempt was made (the request log's `retry_stop`), in the server's order (`Stop::ALL`). */
-export const STOPS = [
-  "served",
-  "class",
-  "attempts",
-  "operator_cap",
-  "deadline",
-  "time_left",
-  "client_left",
-  "client_retrying",
-  "budget",
-  "retry_concurrency",
-  "circuit",
-  "capacity",
-  "quota",
-  "price",
-  "should_retry_false",
-  "retry_after_too_long",
-  "possible_work",
-  "side_effect",
-  "gate",
-  "held_refusal",
-  "unvouched_tool_ids",
-  "request_body_limit",
-  // The only routes left were of suppliers whose upstream account a vendor's block holds the request's client
-  // and tool shape off: their gate paused, or its one re-test lease out on another attempt.
-  "account_block",
-  "no_route",
-  "committed",
-  "invariant",
-] as const;
-export type Stop = (typeof STOPS)[number];
+// `STOPS` and `Stop` live in ./stops.ts (zero-dependency leaf subpath `@gray/errors/stops`) and are re-exported above.
 
 /**
  * The stop a route skipped at dispatch gives (`Stop::of_skip`): its acquisition label, or the stop whose

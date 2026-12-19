@@ -16,6 +16,7 @@ import {
   type OfferInputUnitPrices,
   type OfferLongContextTerms,
   type OfferServiceTierTerms,
+  type OfferTimeWindow,
   type RouteTag,
   type ServiceTierName,
   type VideoPricingVersion,
@@ -119,6 +120,18 @@ export interface GatewayServiceTierQuote {
   readonly longContext?: GatewayLongContextQuote;
 }
 
+export interface GatewayTimeWindow {
+  readonly utcDays: readonly number[];
+  readonly utcStartMinute: number;
+  readonly utcEndMinute: number;
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number | null;
+  readonly cacheWrite: number | null;
+  readonly cacheWrite1h: number | null;
+  readonly longContext?: GatewayLongContextQuote;
+}
+
 export interface GatewayQuote {
   readonly offerId: string;
   readonly version: number;
@@ -135,6 +148,8 @@ export interface GatewayQuote {
   readonly serviceTiers?: Readonly<Partial<Record<ServiceTierName, GatewayServiceTierQuote>>>;
   /** Optional per-call hosted tool prices (micro-USD per call); omitted when not configured. */
   readonly toolPrices?: Readonly<Partial<Record<HostedToolName, number>>>;
+  /** Optional UTC weekly time-of-day token rate windows; omitted when not configured. */
+  readonly timeWindows?: readonly GatewayTimeWindow[];
 }
 
 /**
@@ -316,6 +331,8 @@ export interface GatewayRouteRecord {
   readonly hostEligibility?: HostEligibility;
   /** `SnapshotRoute.reservedFor`: set on a route of `GatewayView.poolRoutes` alone, which `poolRoutesOf` reads. */
   readonly reservedFor?: string;
+  /** Gray ops-only marker for an attested upstream; omitted when unset. */
+  readonly attestedUpstream?: true;
 }
 
 /** A workspace row of the gateway's view (`GatewayView.workspaces`). */
@@ -505,6 +522,24 @@ function gatewayToolPrices(prices: Readonly<Partial<Record<HostedToolName, numbe
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function gatewayTimeWindows(windows: readonly OfferTimeWindow[] | null | undefined): readonly GatewayTimeWindow[] | undefined {
+  if (windows == null || windows.length === 0) return undefined;
+  return windows.map((w) => {
+    const lc = gatewayLongContext(w.long_context);
+    return {
+      utcDays: [...w.utc_days],
+      utcStartMinute: w.utc_start_minute,
+      utcEndMinute: w.utc_end_minute,
+      input: w.input_microusd_per_million,
+      output: w.output_microusd_per_million,
+      cacheRead: w.cache_read_microusd_per_million,
+      cacheWrite: w.cache_write_microusd_per_million,
+      cacheWrite1h: w.cache_write_1h_microusd_per_million,
+      ...(lc === undefined ? {} : { longContext: lc }),
+    };
+  });
+}
+
 function gatewayInputUnitPrices(prices: OfferInputUnitPrices | null | undefined): OfferInputUnitPrices | undefined {
   if (prices == null) return undefined;
   const out: Partial<Record<InputMediaPriceKind, number>> = {};
@@ -575,6 +610,7 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: num
       ...((lc) => (lc === undefined ? {} : { longContext: lc }))(gatewayLongContext(t.long_context)),
       ...((st) => (st === undefined ? {} : { serviceTiers: st }))(gatewayServiceTiers(t.service_tiers)),
       ...((tp) => (tp === undefined ? {} : { toolPrices: tp }))(gatewayToolPrices(t.tool_prices)),
+      ...((tw) => (tw === undefined ? {} : { timeWindows: tw }))(gatewayTimeWindows(t.time_windows)),
     },
     serviceRegion: t.service_region,
     // The server drops a quote past its eligibility (inference.rs `quote`: eligible_until > now).
@@ -599,6 +635,7 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: num
     ...(r.acceptedClients === undefined || r.acceptedClients.length === 0 ? {} : { acceptedClients: [...r.acceptedClients] }),
     ...(r.hostEligibility === undefined ? {} : { hostEligibility: r.hostEligibility }),
     ...(r.reservedFor === undefined ? {} : { reservedFor: r.reservedFor }),
+    ...(r.config.attested_upstream === true ? { attestedUpstream: true as const } : {}),
   };
 }
 
@@ -614,6 +651,9 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: num
  */
 export function routeInMode(r: SnapshotRoute, mode: GatewayMode): boolean {
   if (r.config.auth === "lane_relay") return mode === "lane";
+  if (r.config.attested_upstream === true) {
+    return mode === "lane" && entryEndpointRoute({ auth: r.config.auth, protocol: r.mapping.protocol, baseUrl: r.config.base_url, url: r.url });
+  }
   return mode === "main" || entryEndpointRoute({ auth: r.config.auth, protocol: r.mapping.protocol, baseUrl: r.config.base_url, url: r.url });
 }
 

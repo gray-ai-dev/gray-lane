@@ -198,6 +198,7 @@ export interface ApiRunCore {
   freeDisconnectClass: FreeDisconnectClass | null;
   dispatcher: Dispatcher | null;
   attemptsAllowedCount: number | null;
+  clientRetrying: boolean | null;
   retryStop: Stop | null;
   readonly skippedRoutes: { endpointId: string; reason: string }[];
   routingCandidates: CandidateRecord[];

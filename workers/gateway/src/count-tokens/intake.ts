@@ -355,7 +355,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   let pricedOut = false;
   const routes: Route[] = [];
   for (const record of inRegion) {
-    const priced = generationPriceOf(record.quote, cfg.platformFeeBps);
+    const priced = generationPriceOf(record.quote, cfg.platformFeeBps, now);
     if (priced === undefined) continue;
     if (!withinMaxPrice(preference.maxPrice, priced.rate, billed)) {
       pricedOut = true;

@@ -8,7 +8,7 @@
  * - the headers: the provider's key as a Bearer token, JSON, and the event-stream Accept for a stream; none of the
  *   client's headers, which are OpenAI's and mean nothing to Bedrock (`bedrockHeaders`);
  * - the body: the Converse encoding of the Responses body Gray would forward anywhere else (@gray/lane
- *   `encodeConverseV1`), with its `request.dialect` receipt event (`bedrockForwarded`);
+ *   `bedrockDialectPolicyForRequest` / `dialectEncoder`), with its `request.dialect` receipt event (`bedrockForwarded`);
  * - the answer: Converse back into Responses bytes before the trust gate, the relay and the settlement read it
  *   (`bedrockAnswer`), and an error answer as a Responses error the classifier reads (`bedrockError`).
  *
@@ -20,7 +20,7 @@
 import { requestDialectEvent } from "@gray/attest";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { GRAY_BEDROCK_CONVERSE_V2, bedrockDialectPolicyForRequest, bedrockModelCommitment, encodeConverseV1, encodeConverseV2 } from "@gray/lane";
+import { bedrockDialectPolicyForRequest, bedrockModelCommitment, dialectEncoder } from "@gray/lane";
 import { bedrockHost, bedrockModelKind, bedrockModelSegment, upstreamDialect } from "@gray/snapshot";
 import { EGRESS_HEADER, EGRESS_OWN_HEADER } from "../hooks.ts";
 import { type AnswerContext, type BedrockAnswerCode, bedrockErrorResponse, converseJsonAnswer, converseStreamAnswer } from "./answer.ts";
@@ -78,7 +78,9 @@ export type BedrockForwarded =
  */
 export function bedrockForwarded(responses: Uint8Array, route: { readonly upstreamModel: string }, salt: Uint8Array): BedrockForwarded {
   const declaredIn = bedrockDialectPolicyForRequest(responses);
-  const encoded = declaredIn === GRAY_BEDROCK_CONVERSE_V2 ? encodeConverseV2(responses) : encodeConverseV1(responses);
+  const encoder = dialectEncoder(declaredIn);
+  if (encoder === null) throw new Error(`missing Bedrock dialect encoder for ${declaredIn}`);
+  const encoded = encoder(responses);
   if (!encoded.ok) return { ok: false, code: encoded.code, param: encoded.param };
   // Keyed by the endpoint's commitment salt, which the console derives from Gray's master key and seals to the entry
   // beside the key, so the commitment cannot be searched from the account number and survives key rotation (the owner's

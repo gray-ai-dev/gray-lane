@@ -1,9 +1,31 @@
-import { HOSTED_TOOL_NAMES, SERVICE_TIER_NAMES, isProtocol, type HostedToolName, type Protocol, type ServiceTierName } from "@gray/protocol";
+import { HOSTED_TOOL_NAMES, SERVICE_TIER_NAMES, isGeneration, isProtocol, type HostedToolName, type Protocol, type ServiceTierName } from "@gray/protocol";
 export { isProtocol };
 import { parsePlain } from "@gray/json";
 import { mappingFingerprint, type ProviderEndpoint, type VerificationRecord } from "./control.ts";
 import type { ProbeCost } from "./evidence.ts";
 import { MAX_LONG_CONTEXT_THRESHOLD, MIN_LONG_CONTEXT_THRESHOLD } from "./long-context-bounds.ts";
+import {
+  activeTimeWindowIndex,
+  allOfferRateSets,
+  hasTimeWindowsOfferTerms,
+  nextTimeWindowTransitionMs,
+  resolveOfferTermsAt,
+  validateOfferTimeWindows,
+  type OfferRateSet,
+  type OfferTimeWindow,
+  type ResolvedOfferTerms,
+} from "./time-windows.ts";
+export {
+  activeTimeWindowIndex,
+  allOfferRateSets,
+  hasTimeWindowsOfferTerms,
+  nextTimeWindowTransitionMs,
+  resolveOfferTermsAt,
+  validateOfferTimeWindows,
+  type OfferRateSet,
+  type OfferTimeWindow,
+  type ResolvedOfferTerms,
+};
 
 /**
  * Approved supplier offers (crates/gray-gateway/src/provider_offers.rs): the stored records, the
@@ -183,6 +205,8 @@ export interface OfferTerms {
   readonly service_tiers?: OfferServiceTiers | null;
   /** Optional per-call hosted tool prices (micro-USD per call); absent when not set. */
   readonly tool_prices?: OfferToolPrices | null;
+  /** Optional UTC weekly time-of-day token rate windows (generation protocols only, mutually exclusive with `service_tiers`); absent when not set. */
+  readonly time_windows?: readonly OfferTimeWindow[] | null;
   readonly currency: string;
   readonly valid_until: number | null;
 }
@@ -319,6 +343,18 @@ const SERVICE_TIER_FIELDS = [
   "long_context",
 ];
 
+const TIME_WINDOW_FIELDS = [
+  "utc_days",
+  "utc_start_minute",
+  "utc_end_minute",
+  "input_microusd_per_million",
+  "output_microusd_per_million",
+  "cache_read_microusd_per_million",
+  "cache_write_microusd_per_million",
+  "cache_write_1h_microusd_per_million",
+  "long_context",
+];
+
 function parseLongContext(v: unknown, what: string): OfferLongContextTerms | null {
   if (v === undefined || v === null) return null;
   const o = strict(v, what, LONG_CONTEXT_FIELDS);
@@ -365,6 +401,32 @@ function parseToolPrices(v: unknown): OfferToolPrices | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function parseTimeWindows(v: unknown): readonly OfferTimeWindow[] | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v)) throw new OfferError("terms.time_windows must be an array");
+  if (v.length === 0) return undefined;
+  const out: OfferTimeWindow[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const what = `terms.time_windows[${i}]`;
+    const w = strict(v[i], what, TIME_WINDOW_FIELDS);
+    if (!Array.isArray(w.utc_days)) throw new OfferError(`${what}.utc_days must be an array`);
+    const utcDays = w.utc_days.map((d, j) => int(d, `${what}.utc_days[${j}]`, I64_MIN, I64_MAX));
+    const lc = parseLongContext(w.long_context, `${what}.long_context`);
+    out.push({
+      utc_days: utcDays,
+      utc_start_minute: int(w.utc_start_minute, `${what}.utc_start_minute`, I64_MIN, I64_MAX),
+      utc_end_minute: int(w.utc_end_minute, `${what}.utc_end_minute`, I64_MIN, I64_MAX),
+      input_microusd_per_million: int(w.input_microusd_per_million, `${what}.input`, I64_MIN, I64_MAX),
+      output_microusd_per_million: int(w.output_microusd_per_million, `${what}.output`, I64_MIN, I64_MAX),
+      cache_read_microusd_per_million: optInt(w.cache_read_microusd_per_million, `${what}.cache_read`, I64_MIN, I64_MAX),
+      cache_write_microusd_per_million: optInt(w.cache_write_microusd_per_million, `${what}.cache_write`, I64_MIN, I64_MAX),
+      cache_write_1h_microusd_per_million: optInt(w.cache_write_1h_microusd_per_million, `${what}.cache_write_1h`, I64_MIN, I64_MAX),
+      ...(lc === null ? {} : { long_context: lc }),
+    });
+  }
+  return out;
+}
+
 const TERMS_FIELDS = [
   "endpoint_id",
   "credential_generation",
@@ -386,6 +448,7 @@ const TERMS_FIELDS = [
   "long_context",
   "service_tiers",
   "tool_prices",
+  "time_windows",
   "currency",
   "valid_until",
 ];
@@ -396,6 +459,7 @@ export function parseTerms(v: unknown): OfferTerms {
   const longContext = parseLongContext(o.long_context, "terms.long_context");
   const serviceTiers = parseServiceTiers(o.service_tiers);
   const toolPrices = parseToolPrices(o.tool_prices);
+  const timeWindows = parseTimeWindows(o.time_windows);
   return {
     endpoint_id: str(o.endpoint_id, "terms.endpoint_id"),
     credential_generation: int(o.credential_generation, "terms.credential_generation", 0, I64_MAX),
@@ -417,6 +481,7 @@ export function parseTerms(v: unknown): OfferTerms {
     ...(longContext === null ? {} : { long_context: longContext }),
     ...(serviceTiers === undefined ? {} : { service_tiers: serviceTiers }),
     ...(toolPrices === undefined ? {} : { tool_prices: toolPrices }),
+    ...(timeWindows === undefined ? {} : { time_windows: timeWindows }),
     currency: str(o.currency, "terms.currency"),
     valid_until: optInt(o.valid_until, "terms.valid_until", I64_MIN, I64_MAX),
   };
@@ -565,6 +630,30 @@ export function toolPricesValid(prices: OfferToolPrices | null | undefined): boo
   return true;
 }
 
+function hasNonTokenMediaPricing(m: OfferMediaTerms): boolean {
+  return (
+    m.image_input_microusd_per_million !== null ||
+    m.audio_input_microusd_per_million !== null ||
+    m.image_output_microusd_per_million !== null ||
+    m.audio_output_microusd_per_million !== null ||
+    Object.keys(m.unit_prices).length > 0 ||
+    (m.input_unit_prices != null && Object.values(m.input_unit_prices).some((v) => v != null)) ||
+    m.pricing_version != null
+  );
+}
+
+function hasServiceTiers(tiers: OfferServiceTiers | null | undefined): boolean {
+  return tiers != null && Object.values(tiers).some((v) => v != null);
+}
+
+export function timeWindowsValid(t: Pick<OfferTerms, "protocol" | "media" | "long_context" | "service_tiers" | "time_windows">): boolean {
+  if (!hasTimeWindowsOfferTerms(t)) return true;
+  if (!isGeneration(t.protocol)) return false;
+  if (hasServiceTiers(t.service_tiers)) return false;
+  if (hasNonTokenMediaPricing(t.media)) return false;
+  return validateOfferTimeWindows(t.time_windows, { hasBaseLongContext: t.long_context != null }).ok;
+}
+
 /** `validate_terms`: whether an offer's terms are in range at `at` (Unix seconds). */
 export function validTerms(t: OfferTerms, at: number): boolean {
   const price = (r: number) => r >= 0 && r <= MAX_PRICE_MICROUSD_PER_MILLION;
@@ -591,6 +680,7 @@ export function validTerms(t: OfferTerms, at: number): boolean {
     !longContextValid(t.long_context) ||
     !serviceTiersValid(t.service_tiers) ||
     !toolPricesValid(t.tool_prices) ||
+    !timeWindowsValid(t) ||
     (t.valid_until !== null && (t.valid_until <= at || t.valid_until > LATEST_END_DATE))
   );
 }

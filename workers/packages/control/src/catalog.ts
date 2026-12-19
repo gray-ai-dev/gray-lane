@@ -3,6 +3,13 @@ import { customerRate, tokenRates, type CustomerRate } from "@gray/holds";
 import { label as clientLabel } from "@gray/client-apps";
 import { compareUtf8, type Json, type JsonObject } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
+import {
+  hasTimeWindowsOfferTerms,
+  nextTimeWindowTransitionMs,
+  resolveOfferTermsAt,
+  type OfferTimeWindow,
+  type TimeWindowLongContextRates,
+} from "./time-windows.ts";
 
 /**
  * The public catalog (crates/gray-gateway/src/inference.rs `public_catalog`, `listed_supply`; catalog.rs):
@@ -40,6 +47,8 @@ export interface CatalogTerms {
     readonly unit_prices: Readonly<Record<string, number>>;
   };
   readonly service_region: string | null;
+  readonly long_context?: TimeWindowLongContextRates | null;
+  readonly time_windows?: readonly OfferTimeWindow[] | null;
 }
 
 /** One published route (inference.rs `Route`), as the catalog sees it. */
@@ -191,8 +200,55 @@ export type CatalogMetadata = Json;
 
 const u64 = (n: number): bigint | undefined => (Number.isSafeInteger(n) && n >= 0 ? BigInt(n) : undefined);
 
-/** `CustomerRate::from_quote` with no selectors: every price plus the fee, or none when one does not convert. */
-export function customerRateOf(terms: CatalogTerms, feeBps: number): CustomerRate | null {
+interface CustomerTokenRates {
+  readonly input: bigint;
+  readonly output: bigint;
+  readonly cacheRead: bigint | undefined;
+  readonly cacheWrite: bigint | undefined;
+  readonly cacheWrite1h: bigint | undefined;
+}
+
+function customerTokenRatesOf(
+  t: {
+    readonly input_microusd_per_million: number;
+    readonly output_microusd_per_million: number;
+    readonly cache_read_microusd_per_million: number | null;
+    readonly cache_write_microusd_per_million: number | null;
+    readonly cache_write_1h_microusd_per_million: number | null;
+  },
+  feeBps: number,
+): CustomerTokenRates | null {
+  const rate = (price: number): bigint | undefined => {
+    const p = u64(price);
+    return p === undefined ? undefined : customerRate(p, feeBps);
+  };
+  const optional = (price: number | null): { ok: true; value: bigint | undefined } | { ok: false } => {
+    if (price === null) return { ok: true, value: undefined };
+    const v = rate(price);
+    return v === undefined ? { ok: false } : { ok: true, value: v };
+  };
+  const input = rate(t.input_microusd_per_million);
+  const output = rate(t.output_microusd_per_million);
+  const cacheRead = optional(t.cache_read_microusd_per_million);
+  const cacheWrite = optional(t.cache_write_microusd_per_million);
+  const cacheWrite1h = optional(t.cache_write_1h_microusd_per_million);
+  if (input === undefined || output === undefined || !cacheRead.ok || !cacheWrite.ok || !cacheWrite1h.ok) return null;
+  return { input, output, cacheRead: cacheRead.value, cacheWrite: cacheWrite.value, cacheWrite1h: cacheWrite1h.value };
+}
+
+function pricingJsonOf(rates: CustomerTokenRates, feeBps: number): JsonObject {
+  const effective = tokenRates({ ...rates, feeBps, media: {} });
+  return {
+    input_microusd_per_million: rates.input,
+    output_microusd_per_million: rates.output,
+    cache_read_microusd_per_million: effective.cacheRead,
+    cache_write_microusd_per_million: effective.cacheWrite,
+    cache_write_1h_microusd_per_million: effective.cacheWrite1h,
+  };
+}
+
+/** `CustomerRate::from_quote` with no selectors: every price plus the fee, resolved at `atMs` when provided, or none when one does not convert. */
+export function customerRateOf(terms: CatalogTerms, feeBps: number, atMs?: number): CustomerRate | null {
   const rate = (price: number): bigint | undefined => {
     const p = u64(price);
     return p === undefined ? undefined : customerRate(p, feeBps);
@@ -205,20 +261,26 @@ export function customerRateOf(terms: CatalogTerms, feeBps: number): CustomerRat
   // `supplier_media`: each set media price as a u64, the unit price of no selector the `*` one.
   const supplier = [terms.media.image_input_microusd_per_million, terms.media.audio_input_microusd_per_million, terms.media.image_output_microusd_per_million, terms.media.audio_output_microusd_per_million, terms.media.unit_prices["*"] ?? null];
   if (supplier.some((p) => p !== null && u64(p) === undefined)) return null;
-  const input = rate(terms.input_microusd_per_million);
-  const output = rate(terms.output_microusd_per_million);
-  const cacheRead = optional(terms.cache_read_microusd_per_million);
-  const cacheWrite = optional(terms.cache_write_microusd_per_million);
-  const cacheWrite1h = optional(terms.cache_write_1h_microusd_per_million);
   const media = supplier.map((p) => optional(p));
-  if (input === undefined || output === undefined || !cacheRead.ok || !cacheWrite.ok || !cacheWrite1h.ok || media.some((m) => !m.ok)) return null;
+  if (media.some((m) => !m.ok)) return null;
+  // Validate base and every time window so a malformed schedule never emits partially in the catalog.
+  const baseTokens = customerTokenRatesOf(terms, feeBps);
+  if (baseTokens === null) return null;
+  if (hasTimeWindowsOfferTerms(terms)) {
+    for (const w of terms.time_windows!) {
+      if (customerTokenRatesOf(w, feeBps) === null) return null;
+      if (w.long_context != null && customerTokenRatesOf(w.long_context, feeBps) === null) return null;
+    }
+  }
+  const activeTokens = atMs === undefined || !hasTimeWindowsOfferTerms(terms) ? baseTokens : customerTokenRatesOf(resolveOfferTermsAt(terms, atMs), feeBps);
+  if (activeTokens === null) return null;
   const v = (m: { ok: true; value: bigint | undefined } | { ok: false }) => (m.ok ? m.value : undefined);
   return {
-    input,
-    output,
-    cacheRead: v(cacheRead),
-    cacheWrite: v(cacheWrite),
-    cacheWrite1h: v(cacheWrite1h),
+    input: activeTokens.input,
+    output: activeTokens.output,
+    cacheRead: activeTokens.cacheRead,
+    cacheWrite: activeTokens.cacheWrite,
+    cacheWrite1h: activeTokens.cacheWrite1h,
     feeBps,
     media: { imageInput: v(media[0]!), audioInput: v(media[1]!), imageOutput: v(media[2]!), audioOutput: v(media[3]!), unit: v(media[4]!) },
   };
@@ -245,11 +307,11 @@ export interface ListedRoute {
  * `listed_supply`: the routes with an unexpired billable quote, by model id in byte order. A route past its
  * expiry is not listed, nor one past its quote's eligibility (`Route::quote` answers none then).
  */
-export function listedSupply(routes: readonly CatalogRoute[], feeBps: number, nowSec: number): Map<string, ListedRoute[]> {
+export function listedSupply(routes: readonly CatalogRoute[], feeBps: number, nowSec: number, nowMs: number = nowSec * 1000): Map<string, ListedRoute[]> {
   const models = new Map<string, ListedRoute[]>();
   for (const route of routes) {
     if (route.offer === null || route.offer.eligible_until <= nowSec || route.expires <= nowSec) continue;
-    const rate = customerRateOf(route.offer.terms, feeBps);
+    const rate = customerRateOf(route.offer.terms, feeBps, nowMs);
     if (rate === null) continue;
     const list = models.get(route.model) ?? [];
     list.push({ route, offer: route.offer, rate });
@@ -368,6 +430,35 @@ async function pricedEntry(
     if (c !== undefined) unitPrices[selector] = c;
   }
   if (Object.keys(unitPrices).length > 0) provider.unit_prices = unitPrices;
+  if (hasTimeWindowsOfferTerms(terms)) {
+    // Emit strictly all-in buyer rates (no fee line, percentage, or provider/fee split).
+    const baseRates = customerTokenRatesOf(terms, feeBps);
+    if (baseRates !== null) {
+      provider.base_pricing = pricingJsonOf(baseRates, feeBps);
+    }
+    const windowsJson: Json[] = [];
+    for (const w of terms.time_windows!) {
+      const wRates = customerTokenRatesOf(w, feeBps);
+      if (wRates === null) continue;
+      const entry: JsonObject = {
+        utc_days: w.utc_days.map((d) => BigInt(d)),
+        utc_start_minute: BigInt(w.utc_start_minute),
+        utc_end_minute: BigInt(w.utc_end_minute),
+        ...pricingJsonOf(wRates, feeBps),
+      };
+      if (w.long_context != null) {
+        const lcRates = customerTokenRatesOf(w.long_context, feeBps);
+        if (lcRates !== null) {
+          entry.long_context = {
+            threshold_input_tokens: BigInt(w.long_context.threshold_input_tokens),
+            ...pricingJsonOf(lcRates, feeBps),
+          };
+        }
+      }
+      windowsJson.push(entry);
+    }
+    if (windowsJson.length > 0) provider.time_windows = windowsJson;
+  }
   if (terms.service_region !== null) provider.service_region = terms.service_region;
   return provider;
 }
@@ -384,7 +475,7 @@ function clientsJson(ids: readonly string[]): Json[] {
 export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBLIC_REFS): Promise<Json> {
   if (input.expired) return { models: [], unavailable: [] };
   const nowSec = Math.floor(input.nowMs / 1000);
-  const listed = listedSupply(input.routes, input.feeBps, nowSec);
+  const listed = listedSupply(input.routes, input.feeBps, nowSec, input.nowMs);
   const since = Math.max(0, input.nowMs - UNAVAILABLE_WINDOW_MS);
   const unavailable: Json[] = input.unavailable
     .filter((u) => !listed.has(u.id) && u.since_ms >= since)
@@ -449,7 +540,7 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
     const down: [string, string, JsonObject][] = [];
     for (const d of input.down ?? []) {
       if (d.model !== id || serving.has(`${d.endpoint_id}\u0000${d.protocol}`) || d.offer.eligible_until <= nowSec) continue;
-      const rate = customerRateOf(d.offer.terms, input.feeBps);
+      const rate = customerRateOf(d.offer.terms, input.feeBps, input.nowMs);
       if (rate === null) continue;
       const provider = await pricedEntry(refs, d.workspace_id, d.endpoint_id, d.protocol, d.offer.terms, rate, input.feeBps);
       provider.available = false;
@@ -526,7 +617,11 @@ export function catalogChangesAt(routes: readonly CatalogRoute[], unavailable: r
   for (const route of routes) {
     if (route.offer === null) continue;
     const end = Math.min(route.expires, route.offer.eligible_until) * 1000;
-    if (end > nowMs) at = Math.min(at, end);
+    if (end > nowMs) {
+      at = Math.min(at, end);
+      const transition = nextTimeWindowTransitionMs(route.offer.terms.time_windows, nowMs);
+      if (transition < end) at = Math.min(at, transition);
+    }
   }
   for (const u of unavailable) {
     const end = u.since_ms + UNAVAILABLE_WINDOW_MS + 1;
@@ -534,7 +629,11 @@ export function catalogChangesAt(routes: readonly CatalogRoute[], unavailable: r
   }
   for (const d of down) {
     const end = d.offer.eligible_until * 1000;
-    if (end > nowMs) at = Math.min(at, end);
+    if (end > nowMs) {
+      at = Math.min(at, end);
+      const transition = nextTimeWindowTransitionMs(d.offer.terms.time_windows, nowMs);
+      if (transition < end) at = Math.min(at, transition);
+    }
   }
   return at;
 }

@@ -62,6 +62,7 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
   });
   run.dispatcher = d;
   run.attemptsAllowedCount = attemptsAllowed({ operators: new Set(candidates.map((c) => c.record.operator)).size, pinned: false, otherOperators: d.plan.otherOperators, clientRetrying: d.plan.clientRetrying }, d.plan.retry);
+  run.clientRetrying = d.plan.clientRetrying;
   const head = plan[0];
   for (;;) {
     // No route is asked for another attempt after its client left (no one would read it, and its

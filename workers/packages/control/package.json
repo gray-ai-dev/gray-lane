@@ -23,7 +23,8 @@
     "./stack-pairing": "./src/stack-pairing.ts",
     "./stack-provision": "./src/stack-provision.ts",
     "./tunnel": "./src/tunnel.ts",
-    "./tunnel-ticket": "./src/tunnel-ticket.ts"
+    "./tunnel-ticket": "./src/tunnel-ticket.ts",
+    "./time-windows": "./src/time-windows.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

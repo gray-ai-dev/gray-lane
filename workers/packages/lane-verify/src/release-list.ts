@@ -74,6 +74,14 @@ import { get, isObject, parseSerde, parseStrict, type Json } from "@gray/json";
 import { MAX_CREDENTIAL_LEASE_SECONDS } from "@gray/relay-connector/lease";
 import type { QuoteMeasurements } from "./attestation.ts";
 import {
+  C8S_ATTEST_LB_VERSION,
+  C8S_LIMITS,
+  attestedUpstreamToCheckpointAnchor,
+  attestedUpstreamToTrustAnchor,
+  type C8sCheckpointAnchor,
+  type C8sTrustAnchorSet,
+} from "./c8s/index.ts";
+import {
   RELEASE_FRESHNESS_DEFAULT_VALIDITY_SECONDS,
   checkReleaseFreshness,
   readReleaseFreshnessText,
@@ -98,6 +106,68 @@ const KIT_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A
 export const RECEIPT_EVENT_MARKER = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 /** Explicit release-list feature marker guaranteeing stack receipt transparency events. */
 export const RECEIPT_EVENT_RELAY_STACK_V2 = "relay_stack_v2";
+
+const ATTESTED_UPSTREAM_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const RFC1123_LABEL = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+const IPV4_LITERAL = /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/;
+const PEM_BASE64_STD = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
+const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
+const ATTESTED_UPSTREAM_MAX_COUNT = 64;
+const ATTESTED_UPSTREAM_MAX_HOSTS = 16;
+const ATTESTED_UPSTREAM_MAX_TA_IMAGES = 16;
+const ATTESTED_UPSTREAM_MAX_LAUNCH_FILE_BYTES = 256 * 1024;
+const ATTESTED_UPSTREAM_KEYS: ReadonlySet<string> = new Set([
+  "protocol",
+  "id",
+  "cluster",
+  "genesis",
+  "trusted_hosts",
+  "operator_keys_pem",
+  "ta_images",
+  "expected_front_door_workload",
+  "retire_after",
+]);
+const ATTESTED_UPSTREAM_TA_IMAGE_KEYS: ReadonlySet<string> = new Set([
+  "name",
+  "mrtd",
+  "rtmr1",
+  "rtmr2",
+  "launch_file",
+  "launch_file_digest",
+]);
+
+/** One pinned Trust Authority Intel TDX image inside `attested_upstreams[].ta_images`. */
+export interface AttestedUpstreamTaImage {
+  readonly name: string;
+  readonly mrtd: string;
+  readonly rtmr1: string;
+  readonly rtmr2: string;
+  readonly launch_file?: string;
+  readonly launch_file_digest?: string;
+}
+
+/** One signed attested-upstream trust anchor carried under top-level `attested_upstreams`. */
+export interface AttestedUpstreamAnchor {
+  readonly protocol: typeof C8S_ATTEST_LB_VERSION;
+  readonly id: string;
+  readonly cluster: string;
+  readonly genesis: string;
+  readonly trusted_hosts: readonly string[];
+  readonly operator_keys_pem: string;
+  readonly ta_images: readonly AttestedUpstreamTaImage[];
+  readonly expected_front_door_workload?: string | null;
+  readonly retire_after?: bigint | null;
+}
+
+/** Converts a signed release-list `attested_upstreams` entry to a full C8s trust-anchor set. */
+export function attestedUpstreamTrustAnchor(anchor: AttestedUpstreamAnchor): C8sTrustAnchorSet {
+  return attestedUpstreamToTrustAnchor(anchor);
+}
+
+/** Converts a signed release-list `attested_upstreams` entry to a C8s checkpoint anchor. */
+export function attestedUpstreamCheckpointAnchor(anchor: AttestedUpstreamAnchor): C8sCheckpointAnchor {
+  return attestedUpstreamToCheckpointAnchor(anchor);
+}
 
 /** S11a/S55: the public parts of a relay-stack compose, which every relay's token service checks against. */
 export interface ReleaseStack {
@@ -159,6 +229,8 @@ export interface ReleaseList {
   readonly composeHashes: readonly string[];
   readonly osImageHashes: readonly string[];
   readonly osImageMeasurements: Readonly<Record<string, QuoteMeasurements>>;
+  /** Signed attested-upstream anchors (`attested_upstreams`; always empty when absent from the list). */
+  readonly attestedUpstreams: readonly AttestedUpstreamAnchor[];
 }
 
 export interface ReleaseListProblem {
@@ -186,6 +258,7 @@ export function parseReleaseList(value: Json): ParseReleaseListResult {
   const seenImages = new Set<string>();
   const osImages = parseOsImages(get(value, "os_images"), problems, seenImages);
   const retiredOsImages = parseRetiredOsImages(get(value, "retired_os_images"), problems, seenImages);
+  const attestedUpstreams = parseAttestedUpstreams(get(value, "attested_upstreams"), problems);
   if (releases.length === 0) problems.push({ path: "releases", message: "the release list has no compose hashes" });
   if (problems.length > 0) return { ok: false, problems };
 
@@ -203,6 +276,7 @@ export function parseReleaseList(value: Json): ParseReleaseListResult {
       composeHashes: releases.map((entry) => entry.compose_hash),
       osImageHashes: osImages.map((entry) => entry.os_image_hash),
       osImageMeasurements,
+      attestedUpstreams,
     },
   };
 }
@@ -521,6 +595,239 @@ function optionalString(entry: Json, member: string, path: string, problems: Rel
     return null;
   }
   return value;
+}
+
+function isValidTrustedHost(host: string): boolean {
+  if (host.length === 0 || host.length > 253) return false;
+  if (host.startsWith(".") || host.endsWith(".")) return false;
+  if (IPV4_LITERAL.test(host)) return false;
+  const labels = host.split(".");
+  if (labels.length < 2) return false;
+  if (!labels.every((label) => RFC1123_LABEL.test(label))) return false;
+  // Reject all-numeric final labels (RFC 3696 / dotted numeric IPv4 forms).
+  if (/^[0-9]+$/.test(labels[labels.length - 1]!)) return false;
+  return true;
+}
+
+function isValidOperatorKeysPem(pem: string): boolean {
+  if (pem.length === 0 || pem.length > C8S_LIMITS.MAX_OPERATOR_KEYS_BYTES) return false;
+  if (utf8Bytes(pem).length > C8S_LIMITS.MAX_OPERATOR_KEYS_BYTES) return false;
+  const re = /-----BEGIN PUBLIC KEY-----([\s\S]*?)-----END PUBLIC KEY-----/g;
+  let blocks = 0;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(pem)) !== null) {
+    if (pem.slice(lastIndex, match.index).trim().length !== 0) return false;
+    const body = match[1]!.replace(/\s+/g, "");
+    if (!PEM_BASE64_STD.test(body)) return false;
+    blocks += 1;
+    lastIndex = re.lastIndex;
+  }
+  if (blocks === 0) return false;
+  if (pem.slice(lastIndex).trim().length !== 0) return false;
+  return true;
+}
+
+function parseAttestedUpstreams(value: Json | undefined, problems: ReleaseListProblem[]): AttestedUpstreamAnchor[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    problems.push({ path: "attested_upstreams", message: "attested_upstreams is not an array" });
+    return [];
+  }
+  if (value.length > ATTESTED_UPSTREAM_MAX_COUNT) {
+    problems.push({ path: "attested_upstreams", message: `attested_upstreams exceeds maximum of ${ATTESTED_UPSTREAM_MAX_COUNT} entries` });
+    return [];
+  }
+  const seenIds = new Set<string>();
+  const seenGenesises = new Set<string>();
+  const out: AttestedUpstreamAnchor[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const path = `attested_upstreams[${index}]`;
+    const item = value[index];
+    if (!isObject(item)) {
+      problems.push({ path, message: "not an object" });
+      continue;
+    }
+    const before = problems.length;
+    for (const key of Object.keys(item)) {
+      if (!ATTESTED_UPSTREAM_KEYS.has(key)) {
+        problems.push({ path: `${path}.${key}`, message: `unexpected member "${key}"` });
+      }
+    }
+    const protocol = get(item, "protocol");
+    if (protocol !== C8S_ATTEST_LB_VERSION) {
+      problems.push({ path: `${path}.protocol`, message: `expected ${C8S_ATTEST_LB_VERSION}` });
+    }
+    const id = get(item, "id");
+    if (typeof id !== "string" || !ATTESTED_UPSTREAM_ID.test(id)) {
+      problems.push({ path: `${path}.id`, message: "not a valid attested upstream id (1 to 64 lower-case ASCII chars)" });
+    } else if (seenIds.has(id)) {
+      problems.push({ path: `${path}.id`, message: `duplicate attested upstream id "${id}"` });
+    } else {
+      seenIds.add(id);
+    }
+    const cluster = get(item, "cluster");
+    if (typeof cluster !== "string" || !RFC1123_LABEL.test(cluster)) {
+      problems.push({ path: `${path}.cluster`, message: "not a valid RFC1123 cluster label" });
+    }
+    const genesis = get(item, "genesis");
+    if (typeof genesis !== "string" || !HASH_HEX.test(genesis)) {
+      problems.push({ path: `${path}.genesis`, message: "not 32 bytes as 64 lower-case hex characters" });
+    } else if (seenGenesises.has(genesis)) {
+      problems.push({ path: `${path}.genesis`, message: `duplicate attested upstream genesis "${genesis}"` });
+    } else {
+      seenGenesises.add(genesis);
+    }
+
+    const trustedHostsVal = get(item, "trusted_hosts");
+    const trustedHosts: string[] = [];
+    if (!Array.isArray(trustedHostsVal) || trustedHostsVal.length === 0 || trustedHostsVal.length > ATTESTED_UPSTREAM_MAX_HOSTS) {
+      problems.push({ path: `${path}.trusted_hosts`, message: `expected 1 to ${ATTESTED_UPSTREAM_MAX_HOSTS} trusted hostnames` });
+    } else {
+      const seenHosts = new Set<string>();
+      for (let h = 0; h < trustedHostsVal.length; h += 1) {
+        const host = trustedHostsVal[h];
+        if (typeof host !== "string" || !isValidTrustedHost(host)) {
+          problems.push({ path: `${path}.trusted_hosts[${h}]`, message: "not a valid lower-case DNS hostname (no wildcards, ports, or IPv4 literals)" });
+          continue;
+        }
+        if (seenHosts.has(host)) {
+          problems.push({ path: `${path}.trusted_hosts[${h}]`, message: `duplicate trusted host "${host}"` });
+          continue;
+        }
+        seenHosts.add(host);
+        trustedHosts.push(host);
+      }
+    }
+
+    const operatorKeysPem = get(item, "operator_keys_pem");
+    if (typeof operatorKeysPem !== "string" || !isValidOperatorKeysPem(operatorKeysPem)) {
+      problems.push({
+        path: `${path}.operator_keys_pem`,
+        message: `must be a valid PEM PUBLIC KEY bundle of at most ${C8S_LIMITS.MAX_OPERATOR_KEYS_BYTES} bytes with no extra text`,
+      });
+    }
+
+    const taImagesVal = get(item, "ta_images");
+    const taImages: AttestedUpstreamTaImage[] = [];
+    if (!Array.isArray(taImagesVal) || taImagesVal.length === 0 || taImagesVal.length > ATTESTED_UPSTREAM_MAX_TA_IMAGES) {
+      problems.push({ path: `${path}.ta_images`, message: `expected 1 to ${ATTESTED_UPSTREAM_MAX_TA_IMAGES} TA image pins` });
+    } else {
+      const seenImageNames = new Set<string>();
+      for (let j = 0; j < taImagesVal.length; j += 1) {
+        const imgPath = `${path}.ta_images[${j}]`;
+        const imgVal = taImagesVal[j];
+        if (!isObject(imgVal)) {
+          problems.push({ path: imgPath, message: "not an object" });
+          continue;
+        }
+        const imgBefore = problems.length;
+        for (const key of Object.keys(imgVal)) {
+          if (!ATTESTED_UPSTREAM_TA_IMAGE_KEYS.has(key)) {
+            problems.push({ path: `${imgPath}.${key}`, message: `unexpected member "${key}"` });
+          }
+        }
+        const name = get(imgVal, "name");
+        if (typeof name !== "string" || name.length === 0 || name.length > 128 || name.trim() !== name) {
+          problems.push({ path: `${imgPath}.name`, message: "must be a non-empty trimmed string of at most 128 characters" });
+        } else if (seenImageNames.has(name)) {
+          problems.push({ path: `${imgPath}.name`, message: `duplicate TA image name "${name}"` });
+        } else {
+          seenImageNames.add(name);
+        }
+        const mrtd = get(imgVal, "mrtd");
+        if (typeof mrtd !== "string" || !MEASUREMENT_HEX.test(mrtd)) {
+          problems.push({ path: `${imgPath}.mrtd`, message: "not 48 bytes as 96 lower-case hex characters" });
+        }
+        const rtmr1 = get(imgVal, "rtmr1");
+        if (typeof rtmr1 !== "string" || !MEASUREMENT_HEX.test(rtmr1)) {
+          problems.push({ path: `${imgPath}.rtmr1`, message: "not 48 bytes as 96 lower-case hex characters" });
+        }
+        const rtmr2 = get(imgVal, "rtmr2");
+        if (typeof rtmr2 !== "string" || !MEASUREMENT_HEX.test(rtmr2)) {
+          problems.push({ path: `${imgPath}.rtmr2`, message: "not 48 bytes as 96 lower-case hex characters" });
+        }
+        const launchFile = get(imgVal, "launch_file");
+        const launchFileDigest = get(imgVal, "launch_file_digest");
+        if (launchFile !== undefined && launchFileDigest !== undefined) {
+          problems.push({ path: imgPath, message: "launch_file and launch_file_digest are mutually exclusive" });
+        } else {
+          if (launchFile !== undefined) {
+            if (
+              typeof launchFile !== "string" ||
+              launchFile.length === 0 ||
+              launchFile.length > ATTESTED_UPSTREAM_MAX_LAUNCH_FILE_BYTES ||
+              utf8Bytes(launchFile).length > ATTESTED_UPSTREAM_MAX_LAUNCH_FILE_BYTES
+            ) {
+              problems.push({
+                path: `${imgPath}.launch_file`,
+                message: `must be a non-empty string of at most ${ATTESTED_UPSTREAM_MAX_LAUNCH_FILE_BYTES} bytes`,
+              });
+            }
+          }
+          if (launchFileDigest !== undefined) {
+            if (typeof launchFileDigest !== "string" || !MEASUREMENT_HEX.test(launchFileDigest)) {
+              problems.push({ path: `${imgPath}.launch_file_digest`, message: "not 48 bytes as 96 lower-case hex characters" });
+            }
+          }
+        }
+        if (problems.length === imgBefore) {
+          taImages.push({
+            name: name as string,
+            mrtd: mrtd as string,
+            rtmr1: rtmr1 as string,
+            rtmr2: rtmr2 as string,
+            ...(launchFile !== undefined ? { launch_file: launchFile as string } : {}),
+            ...(launchFileDigest !== undefined ? { launch_file_digest: launchFileDigest as string } : {}),
+          });
+        }
+      }
+    }
+
+    const rawWorkload = get(item, "expected_front_door_workload");
+    let expectedWorkload: string | null | undefined;
+    if (rawWorkload === undefined) {
+      expectedWorkload = undefined;
+    } else if (rawWorkload === null) {
+      expectedWorkload = null;
+    } else if (typeof rawWorkload === "string" && rawWorkload.length >= 1 && rawWorkload.length <= 128 && !CONTROL_CHAR.test(rawWorkload)) {
+      expectedWorkload = rawWorkload;
+    } else {
+      problems.push({
+        path: `${path}.expected_front_door_workload`,
+        message: "must be null or a non-empty string of at most 128 characters without control characters",
+      });
+    }
+
+    const rawRetire = get(item, "retire_after");
+    let retireAfter: bigint | null | undefined;
+    if (rawRetire === undefined) {
+      retireAfter = undefined;
+    } else if (rawRetire === null) {
+      retireAfter = null;
+    } else if (typeof rawRetire === "bigint" && rawRetire >= 0n) {
+      retireAfter = rawRetire;
+    } else if (typeof rawRetire === "number" && Number.isSafeInteger(rawRetire) && rawRetire >= 0) {
+      retireAfter = BigInt(rawRetire);
+    } else {
+      problems.push({ path: `${path}.retire_after`, message: "not Unix seconds (a non-negative integer) or null" });
+    }
+
+    if (problems.length === before) {
+      out.push({
+        protocol: C8S_ATTEST_LB_VERSION,
+        id: id as string,
+        cluster: cluster as string,
+        genesis: genesis as string,
+        trusted_hosts: trustedHosts,
+        operator_keys_pem: operatorKeysPem as string,
+        ta_images: taImages,
+        ...(expectedWorkload !== undefined ? { expected_front_door_workload: expectedWorkload } : {}),
+        ...(retireAfter !== undefined ? { retire_after: retireAfter } : {}),
+      });
+    }
+  }
+  return out;
 }
 
 /**

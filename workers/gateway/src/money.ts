@@ -19,6 +19,7 @@ import {
   type VideoPricingContext,
 } from "@gray/media";
 import { tokenSides, usageCostParts as counterCostParts, type BilledTokens, type HostedToolName, type ServiceTierName } from "@gray/protocol";
+import { activeGatewayTimeWindowIndex } from "@gray/snapshot";
 import { hasVideoV25MediaTerms, isVideoOfferRoutable, type SupplierQuote } from "./snapshot.ts";
 export { hasVideoV25MediaTerms, isVideoOfferRoutable };
 
@@ -142,21 +143,87 @@ export interface PricedQuote {
   readonly supplierMedia: MediaRates;
 }
 
+/** One UTC time-of-day pricing window on a quote, converted to all-in buyer `CustomerRate` (no fee split). */
+export interface WindowCustomerRate {
+  readonly utcDays: readonly number[];
+  readonly utcStartMinute: number;
+  readonly utcEndMinute: number;
+  readonly rate: CustomerRate;
+}
+
 /**
- * `CustomerRate::from_quote(quote, fee, selectors)` for the model APIs: the text rates as
- * `customerRateOf`, and each image, audio and unit price the quote sets for these selectors plus the
- * fee (`MediaRates::customer`). The rate bills units when the quote has a unit price for the request
- * (`bills_units`). Undefined when a price is not a non-negative integer or leaves u64.
+ * Customer-priced (all-in) rates for every UTC time window declared on `quote`.
+ * Canonical gateway helper so callers (such as `/v1/models` listings) never read raw supplier
+ * window token fields or construct ad-hoc `SupplierQuote` copies outside `money.ts`.
+ */
+export function windowCustomerRatesOf(quote: SupplierQuote, feeBps: number): readonly WindowCustomerRate[] {
+  const windows = quote.timeWindows;
+  if (windows === undefined || windows.length === 0) return [];
+  const out: WindowCustomerRate[] = [];
+  for (const w of windows) {
+    const rate = customerRateOf(
+      {
+        ...quote,
+        input: w.input,
+        output: w.output,
+        cacheRead: w.cacheRead,
+        cacheWrite: w.cacheWrite,
+        cacheWrite1h: w.cacheWrite1h,
+        timeWindows: undefined,
+      },
+      feeBps,
+    );
+    if (rate === undefined) continue;
+    out.push({ utcDays: w.utcDays, utcStartMinute: w.utcStartMinute, utcEndMinute: w.utcEndMinute, rate });
+  }
+  return out;
+}
+
+/**
+ * Resolves `quote` at the single UTC pricing instant `pricedAtMs` (`timeWindow(pricedAtMs)` outermost):
+ * when an entry in `quote.timeWindows` is active at `pricedAtMs`, returns a resolved `SupplierQuote`
+ * carrying that window's token rates and `longContext` (with `timeWindows` stripped); otherwise returns
+ * the base rates (with `timeWindows` stripped if present, or `quote` directly when unwindowed).
+ */
+export function resolveSupplierQuoteAt(quote: SupplierQuote, pricedAtMs: number): SupplierQuote {
+  const windows = quote.timeWindows;
+  if (windows === undefined || windows.length === 0) return quote;
+  const idx = activeGatewayTimeWindowIndex(windows, pricedAtMs);
+  if (idx < 0) {
+    const { timeWindows: _tw, ...rest } = quote;
+    return rest;
+  }
+  const w = windows[idx]!;
+  const { timeWindows: _tw, longContext: _lc, ...rest } = quote;
+  return {
+    ...rest,
+    input: w.input,
+    output: w.output,
+    cacheRead: w.cacheRead,
+    cacheWrite: w.cacheWrite,
+    cacheWrite1h: w.cacheWrite1h,
+    ...(w.longContext === undefined ? {} : { longContext: w.longContext }),
+  };
+}
+
+/**
+ * `CustomerRate::from_quote(quote, fee, selectors)` for the model APIs: resolves `quote` at
+ * `pricedAtMs`, then prices text rates via `customerRateOf` and each image, audio and unit price
+ * the quote sets for these selectors plus the fee (`MediaRates::customer`). The rate bills units
+ * when the quote has a unit price for the request (`bills_units`). Undefined when a price is not a
+ * non-negative integer or leaves u64.
  */
 export function pricedQuoteOf(
   quote: SupplierQuote,
   feeBps: number,
   selectors: readonly string[],
+  pricedAtMs: number,
   strictSelectors = false,
   videoPricing?: VideoPricingContext,
 ): PricedQuote | undefined {
-  const text = customerRateOf(quote, feeBps);
-  const supplier = supplierMediaOf(quote, selectors, strictSelectors, videoPricing);
+  const resolved = resolveSupplierQuoteAt(quote, pricedAtMs);
+  const text = customerRateOf(resolved, feeBps);
+  const supplier = supplierMediaOf(resolved, selectors, strictSelectors, videoPricing);
   if (text === undefined || supplier === undefined) return undefined;
   const customer = (v: bigint | undefined): { ok: true; value: bigint | undefined } | { ok: false } => {
     if (v === undefined) return { ok: true, value: undefined };
@@ -173,14 +240,14 @@ export function pricedQuoteOf(
 }
 
 /**
- * A generation route's price (`CustomerRate::from_quote` with its media, inference.rs `supplier_media`): its
- * text rates and its image and audio token prices with the platform fee, which the hold sizes the request
- * by (@gray/holds: output at the dearest of text, image and audio) and the settlement bills each modality at
- * (`prices_modalities`, `modality_usage`). A unit price is no generation API's measure and is left out.
- * Undefined when a price is not a non-negative safe integer.
+ * A generation route's price (`CustomerRate::from_quote` with its media, inference.rs `supplier_media`)
+ * evaluated at `pricedAtMs`: its text rates and its image and audio token prices with the platform fee,
+ * which the hold sizes the request by (@gray/holds: output at the dearest of text, image and audio) and
+ * the settlement bills each modality at (`prices_modalities`, `modality_usage`). A unit price is no
+ * generation API's measure and is left out. Undefined when a price is not a non-negative safe integer.
  */
-export function generationPriceOf(quote: SupplierQuote, feeBps: number): PricedQuote | undefined {
-  const priced = pricedQuoteOf(quote, feeBps, []);
+export function generationPriceOf(quote: SupplierQuote, feeBps: number, pricedAtMs: number): PricedQuote | undefined {
+  const priced = pricedQuoteOf(quote, feeBps, [], pricedAtMs);
   if (priced === undefined) return undefined;
   const { unit: _unit, ...media } = priced.rate.media;
   const { unit: _supplierUnit, ...supplierMedia } = priced.supplierMedia;
@@ -193,16 +260,28 @@ export function pricesModalities(media: MediaRates): boolean {
 }
 
 /**
- * Resolves the effective supplier token quote for `(serviceTier, longContext)`.
- * Returns `undefined` when the requested service tier or long-context tier is not configured on the offer.
+ * Resolves the effective supplier token quote in canonical order:
+ * `timeWindow(pricedAtMs) -> serviceTier -> longContext`.
+ * Under Option A (2026-12-18), `timeWindows` and `serviceTier !== null` are mutually exclusive
+ * (returns `undefined` as defense-in-depth alongside offer validation).
+ * Returns `undefined` when the requested service tier or long-context tier is not configured.
  */
-export function effectiveSupplierQuote(quote: SupplierQuote, serviceTier: ServiceTierName | null, longContext: boolean): SupplierQuote | undefined {
+export function effectiveSupplierQuote(
+  quote: SupplierQuote,
+  serviceTier: ServiceTierName | null,
+  longContext: boolean,
+  pricedAtMs: number,
+): SupplierQuote | undefined {
+  if (serviceTier !== null && quote.timeWindows !== undefined && quote.timeWindows.length > 0) {
+    return undefined;
+  }
+  const resolved = resolveSupplierQuoteAt(quote, pricedAtMs);
   if (serviceTier === null) {
-    if (!longContext) return quote;
-    const lc = quote.longContext;
+    if (!longContext) return resolved;
+    const lc = resolved.longContext;
     if (lc === undefined) return undefined;
     return {
-      ...quote,
+      ...resolved,
       input: lc.input,
       output: lc.output,
       cacheRead: lc.cacheRead,
@@ -210,11 +289,11 @@ export function effectiveSupplierQuote(quote: SupplierQuote, serviceTier: Servic
       cacheWrite1h: lc.cacheWrite1h,
     };
   }
-  const tier = quote.serviceTiers?.[serviceTier];
+  const tier = resolved.serviceTiers?.[serviceTier];
   if (tier === undefined) return undefined;
   if (!longContext) {
     return {
-      ...quote,
+      ...resolved,
       input: tier.input,
       output: tier.output,
       cacheRead: tier.cacheRead,
@@ -225,7 +304,7 @@ export function effectiveSupplierQuote(quote: SupplierQuote, serviceTier: Servic
   const lc = tier.longContext;
   if (lc === undefined) return undefined;
   return {
-    ...quote,
+    ...resolved,
     input: lc.input,
     output: lc.output,
     cacheRead: lc.cacheRead,
@@ -235,51 +314,63 @@ export function effectiveSupplierQuote(quote: SupplierQuote, serviceTier: Servic
 }
 
 /**
- * The long-context threshold configured on `quote` for `serviceTier` (or base when null), or `undefined` if none.
+ * The long-context threshold configured on `quote` for `(serviceTier, pricedAtMs)`, or `undefined` if none.
  */
-export function quoteLongContextThreshold(quote: SupplierQuote, serviceTier: ServiceTierName | null): number | undefined {
-  if (serviceTier === null) return quote.longContext?.thresholdInputTokens;
-  return quote.serviceTiers?.[serviceTier]?.longContext?.thresholdInputTokens;
+export function quoteLongContextThreshold(
+  quote: SupplierQuote,
+  serviceTier: ServiceTierName | null,
+  pricedAtMs: number,
+): number | undefined {
+  if (serviceTier !== null && quote.timeWindows !== undefined && quote.timeWindows.length > 0) {
+    return undefined;
+  }
+  const resolved = resolveSupplierQuoteAt(quote, pricedAtMs);
+  if (serviceTier === null) return resolved.longContext?.thresholdInputTokens;
+  return resolved.serviceTiers?.[serviceTier]?.longContext?.thresholdInputTokens;
 }
 
 /**
- * Resolves the hold-sizing generation price of `quote` for `(serviceTier, mayHitLongContext)`:
- * when the request may cross the long-context threshold, returns the component-wise maximum of base
- * and long-context rates so the hold covers either outcome while settlement still bills actual tier.
- * When `serviceTier !== null`, also merges the standard (base) tier envelope (and base long-context
- * when `baseMayHitLongContext`) so a silent upstream downgrade to standard/default can never exceed
- * the admitted hold even if a standard component rate exceeds the accelerated tier's rate.
+ * Resolves the hold-sizing generation price of `quote` strictly at the single pricing instant `pricedAtMs`
+ * for `(serviceTier, mayHitLongContext)`:
+ * - Never spans multiple time windows (no cross-window max hold), because admission and settlement
+ *   both evaluate at the same frozen `pricedAtMs`.
+ * - When the request may cross the long-context threshold, returns the component-wise maximum of base
+ *   and long-context rates at `pricedAtMs` so the hold covers either outcome while settlement bills actual tier.
+ * - When `serviceTier !== null`, also merges the standard (base) tier envelope (and base long-context
+ *   when `baseMayHitLongContext`) so a silent upstream downgrade to standard/default can never exceed
+ *   the admitted hold even if a standard component rate exceeds the accelerated tier's rate.
  */
 export function holdGenerationPriceOf(
   quote: SupplierQuote,
   feeBps: number,
   serviceTier: ServiceTierName | null,
   mayHitLongContext: boolean,
+  pricedAtMs: number,
   baseMayHitLongContext: boolean = mayHitLongContext,
 ): PricedQuote | undefined {
-  const baseQuote = effectiveSupplierQuote(quote, serviceTier, false);
+  const baseQuote = effectiveSupplierQuote(quote, serviceTier, false, pricedAtMs);
   if (baseQuote === undefined) return undefined;
-  const basePriced = generationPriceOf(baseQuote, feeBps);
+  const basePriced = generationPriceOf(baseQuote, feeBps, pricedAtMs);
   if (basePriced === undefined) return undefined;
   let rate = basePriced.rate;
   if (mayHitLongContext) {
-    const lcQuote = effectiveSupplierQuote(quote, serviceTier, true);
+    const lcQuote = effectiveSupplierQuote(quote, serviceTier, true, pricedAtMs);
     if (lcQuote === undefined) return undefined;
-    const lcPriced = generationPriceOf(lcQuote, feeBps);
+    const lcPriced = generationPriceOf(lcQuote, feeBps, pricedAtMs);
     if (lcPriced === undefined) return undefined;
     rate = maxCustomerRate(rate, lcPriced.rate);
   }
   if (serviceTier !== null) {
-    const stdQuote = effectiveSupplierQuote(quote, null, false);
+    const stdQuote = effectiveSupplierQuote(quote, null, false, pricedAtMs);
     if (stdQuote !== undefined) {
-      const stdPriced = generationPriceOf(stdQuote, feeBps);
+      const stdPriced = generationPriceOf(stdQuote, feeBps, pricedAtMs);
       if (stdPriced === undefined) return undefined;
       rate = maxCustomerRate(rate, stdPriced.rate);
     }
     if (baseMayHitLongContext) {
-      const stdLcQuote = effectiveSupplierQuote(quote, null, true);
+      const stdLcQuote = effectiveSupplierQuote(quote, null, true, pricedAtMs);
       if (stdLcQuote !== undefined) {
-        const stdLcPriced = generationPriceOf(stdLcQuote, feeBps);
+        const stdLcPriced = generationPriceOf(stdLcQuote, feeBps, pricedAtMs);
         if (stdLcPriced === undefined) return undefined;
         rate = maxCustomerRate(rate, stdLcPriced.rate);
       }

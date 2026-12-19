@@ -60,10 +60,11 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// A write deadline an earlier call on this keep-alive connection set must not cut this one's answer.
 	controller := http.NewResponseController(rec)
 	_ = controller.SetWriteDeadline(time.Time{})
-	// Design §4.4: the peer mode is the entry's alone, and so are the endpoint routes (lane-provider-routes.md §4.3).
-	// Their paths are refused here by name, before every other rule and whether or not -routes is set, so no change to
-	// the vendor routes can open them to the relay (the isolation check asks for both).
-	if path := rawPathOf(r); isPeerPath(path) || isRoutePath(path) {
+	// Design §4.4: the peer mode is the entry's alone, and so are the endpoint routes (lane-provider-routes.md §4.3)
+	// and attested external upstreams (attested_upstream.go). Their paths are refused here by name, before every
+	// other rule and whether or not the corresponding flag is set, so no change to the vendor routes can open them
+	// to the relay.
+	if path := rawPathOf(r); isPeerPath(path) || isRoutePath(path) || isAttestedPath(path) {
 		entry.Error = errRouteRefused
 		writeRefusal(rec, errRouteRefused)
 		return

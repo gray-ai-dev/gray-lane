@@ -3,12 +3,12 @@ import { retryOnceIfRetryable, type GatewayConfig, type LocationHint } from "@gr
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { REFERENCE_LARGEST_WINDOW } from "@gray/holds";
 import type { Protocol } from "@gray/protocol";
-import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type PrivatePoolOverlay, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, stackRouteNamesOnly, snapshotAlertKey, within, type HostEligibility } from "@gray/snapshot";
+import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type GatewayTimeWindow, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type PrivatePoolOverlay, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, stackRouteNamesOnly, snapshotAlertKey, within, type HostEligibility } from "@gray/snapshot";
 
 // The age rule lives in `@gray/snapshot` so the bridge's `snapshot.current` and the CVM's sources
 // judge an answer by the same function (bridge-3); the gateway's own importers keep the old names.
 export { confirmedAtOf, currentFor, routeServes, type AgeJudgement };
-export type { GatewayRecipient };
+export type { GatewayRecipient, GatewayTimeWindow };
 
 /** A published name can support model resolution without being an offer. */
 export function namesOnly(route: Pick<RouteRecord, "trafficUntil">): boolean {
@@ -128,6 +128,8 @@ export interface SupplierQuote {
   readonly serviceTiers?: Readonly<Partial<Record<ServiceTierName, GatewayServiceTierQuote>>>;
   /** Optional per-call hosted tool prices (micro-USD per call); absent when unset on the offer. */
   readonly toolPrices?: Readonly<Partial<Record<HostedToolName, number>>>;
+  /** Optional UTC weekly time-of-day token rate windows; absent when unset on the offer. */
+  readonly timeWindows?: readonly GatewayTimeWindow[];
 }
 
 /** The chat capabilities a route proved in one mode (inference.rs `RouteCapabilities::chat_for`). */
@@ -283,6 +285,13 @@ export interface RouteRecord {
    * `GatewaySnapshot.poolRoutes` alone. A public read that meets one drops it (routes.ts `nativeRoutes`).
    */
   readonly reservedFor?: string;
+  /**
+   * True when the endpoint is explicitly marked as an attested upstream (`EndpointConfig.attested_upstream === true`,
+   * `@gray/snapshot` `GatewayRouteRecord.attestedUpstream`). Such routes fail closed on unpinned `/route/` forwarding,
+   * cross-protocol translation, and direct dispatch even when the attested registry is disabled or release anchors are
+   * unavailable.
+   */
+  readonly attestedUpstream?: true;
 }
 
 /**

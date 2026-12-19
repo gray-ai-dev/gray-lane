@@ -34,6 +34,7 @@ export * from "./signed.ts";
 export * from "./snapshot.ts";
 export * from "./storage.ts";
 export * from "./stored.ts";
+export * from "./time-windows.ts";
 export * from "./verified-host.ts";
 
 // What gray-jobs and gray-console use around the snapshot they write: its values come from

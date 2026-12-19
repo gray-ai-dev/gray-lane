@@ -130,6 +130,8 @@ type server struct {
 	peers *peerTable
 	// routes is the endpoint routes (endpoint_routes.go): nil unless -routes is set.
 	routes *endpointRouteTable
+	// attested is the attested external upstreams table (attested_upstream.go): nil unless -attested-upstreams is set.
+	attested *attestedTable
 	// signIn is the sign-in proxy's and sessions' state (signin_session.go); used only with ops.
 	signIn *signInState
 	// bodyBudget caps total request body bytes held in memory across all concurrent requests.
@@ -213,6 +215,9 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 	if cfg.routes {
 		srv.routes = newEndpointRouteTable(srv)
 	}
+	if cfg.attestedUpstreams {
+		srv.attested = newAttestedTable(srv)
+	}
 	return srv
 }
 
@@ -236,6 +241,9 @@ func (s *server) closeIdleConnections() {
 	}
 	if s.routes != nil {
 		s.routes.closeIdleConnections()
+	}
+	if s.attested != nil {
+		s.attested.closeIdleConnections()
 	}
 }
 
@@ -436,6 +444,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case s.routes != nil && strings.HasPrefix(path, endpointRoutePrefix):
 		// Not a routeTable row: the host is the pushed table's, and the request's Host is not checked.
 		s.handled(w, r, s.serveEndpointRoute)
+	case s.attested != nil && strings.HasPrefix(path, attestedControlPrefix):
+		s.handled(w, r, s.serveAttestedControl)
+	case s.attested != nil && strings.HasPrefix(path, attestedPrefix):
+		s.handled(w, r, s.serveAttested)
 	default:
 		s.handled(w, r, s.serveDirect)
 	}

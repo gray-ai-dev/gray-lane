@@ -234,13 +234,16 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
   // Structured permit refusal captured in `acquire` / `circuitOf` and consumed by the immediately following
   // `skipped` / `leftOut` callback so `dispatchSkip` preserves exact permit metadata (`permit_reason`, `borrowing`, `shard`).
   let pendingPermitSkip: RecordedDispatchSkip | null = null;
-  // The routes passed over since the last non-declined attempt whose shard holds requests for a recovery probe.
+  // The routes passed over since the last non-declined attempt whose shard holds requests for a recovery probe,
+  // and in-plan routes whose shard refused `breaker_open` (not `resting`) before any early probe was tried.
   let awaiting: { readonly route: Route; readonly until: number }[] = [];
+  let breakerOpenRoutes: Route[] = [];
   let awaitingAt = 0;
   const syncAwaiting = (): void => {
     const dialed = d.nonDeclinedAttempts();
     if (dialed !== awaitingAt) {
       awaiting = [];
+      breakerOpenRoutes = [];
       awaitingAt = dialed;
     }
   };
@@ -278,12 +281,17 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       recordPass(run, route, label, permit);
       abandonLease(run, route);
     },
-    // Left out for its circuit, as the server's ranking leaves it out: no skip on the record, one route more refused
-    // by its breaker (`stopError`'s `all_endpoints_in_recovery`); a lease taken for it goes back as for a skip.
+    // Left out for its circuit, as the server's ranking leaves it out: one route more refused by its breaker
+    // (`stopError`'s `all_endpoints_in_recovery`); a lease taken for it goes back as for a skip. After a pre-dial
+    // relay decline, record the exact skip reason on `skippedRoutes` so Basin `routing_skipped` is never null on
+    // exhausted 429/503 decline replies (2026-12-19).
     leftOut: (route) => {
       const permit = pendingPermitSkip !== null && pendingPermitSkip.endpointId === route.record.endpointId ? pendingPermitSkip : null;
       pendingPermitSkip = null;
       run.admitting.modelPasses += 1;
+      if (d.tried.declinedAttempts > 0) {
+        run.admitting.skippedRoutes.push({ endpointId: route.record.endpointId, reason: permit?.permit_reason ?? "circuit" });
+      }
       noteDispatchSkip(run, permit ?? { endpointId: route.record.endpointId, step: "permit", reason: "circuit", priority: 0 });
       abandonLease(run, route);
     },
@@ -342,6 +350,20 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
           candidateReason(run, [early.record.endpointId], EARLY_PROBE_REASON);
           return { head: early, leftOut: remaining.filter((r) => r !== early) };
         }
+        if (d.tried.declinedAttempts > 0) {
+          for (const r of remaining) {
+            const resting = rests(rankKeyOf(r.record, stream, rankRegion(run, r.record)), rankedAt) !== undefined;
+            const reason = resting ? "resting" : "circuit";
+            run.admitting.skippedRoutes.push({ endpointId: r.record.endpointId, reason });
+            noteDispatchSkip(run, {
+              endpointId: r.record.endpointId,
+              step: "permit",
+              reason: "circuit",
+              ...(resting ? { permit_reason: "resting" as const } : {}),
+              priority: 0,
+            });
+          }
+        }
       }
       return { head: ranked[0] ?? null, leftOut: ranked[0] === undefined ? remaining : [] };
     },
@@ -354,7 +376,50 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
           (d.tried.attempts === 0 || (d.plan.otherOperators && d.lockedOperator === null && !d.tried.operatorTried(a.route.record.operator))),
       );
       awaiting = [];
-      if (waiting.length === 0) return null;
+      if (waiting.length === 0) {
+        // An in-plan route whose shard refused `breaker_open` (never `resting`) after a pre-dial relay decline bypassed
+        // `rerank()`, so give it the request's one `early_probe_after_decline` once no other untried candidate remains
+        // (2026-12-19, matching `rerank`'s `earlyProbeRoute` contract).
+        if (
+          d.tried.declinedAttempts > 0 &&
+          !d.hasNonDeclinedAttempt() &&
+          d.otherCandidates().length === 0 &&
+          breakerOpenRoutes.length > 0 &&
+          clock() < answerDeadline
+        ) {
+          const eligible = breakerOpenRoutes.filter(
+            (r) =>
+              d.tried.passed.has(r.record.endpointId) &&
+              !d.tried.wasSent(r) &&
+              (d.tried.attempts === 0 || (d.plan.otherOperators && d.lockedOperator === null && !d.tried.operatorTried(r.record.operator))),
+          );
+          breakerOpenRoutes = [];
+          if (eligible.length > 0) {
+            const stream = run.facts.stream === true;
+            const nowMs = clock();
+            const rests = await shardRestView(run.deps.shardRests, eligible, stream, nowMs, cfg.endpointReportMs, o.snapshot.version, run.rankRegionOf);
+            const early = earlyProbeRoute({
+              declined: true,
+              spent: run.admitting.earlyProbeSpent,
+              remaining: eligible,
+              resting: (r) => rests(rankKeyOf(r.record, stream, rankRegion(run, r.record)), nowMs) !== undefined,
+            });
+            if (early !== null) {
+              run.admitting.earlyProbeRoute = early.record.endpointId;
+              candidateReason(run, [early.record.endpointId], EARLY_PROBE_REASON);
+              d.tried.passed.delete(early.record.endpointId);
+              // Drop the tentative pre-early-probe skip; if the early probe is also refused, `leftOut` records it once.
+              for (let i = run.admitting.skippedRoutes.length - 1; i >= 0; i--) {
+                if (run.admitting.skippedRoutes[i]!.endpointId === early.record.endpointId && run.admitting.skippedRoutes[i]!.reason === "breaker_open") {
+                  run.admitting.skippedRoutes.splice(i, 1);
+                  break;
+                }
+              }
+            }
+          }
+        }
+        return null;
+      }
       // Ask again when the soonest hold ends, no sooner than the shard asks its root again.
       const until = Math.max(Math.min(...waiting.map((a) => a.until)), clock() + cfg.endpointReportMs);
       if (until >= answerDeadline) return null;
@@ -434,7 +499,15 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         const estimate = estimateOf(run.routing.estimates, route.record, run.facts.stream === true, run.rankRegionOf);
         return { ok: true, acquired: { route, permit: acquired.permit, group: run.routing.routingGroup, ranked: run.routing.ranked, ...(estimate === undefined ? {} : { estimate }) } };
       }
-      if (ticket === null) breakerRefused(route, acquired);
+      if (ticket === null) {
+        breakerRefused(route, acquired);
+        if (acquired.reason === "breaker_open" && !earlyAsked) {
+          syncAwaiting();
+          if (!breakerOpenRoutes.some((r) => r.record.endpointId === route.record.endpointId)) {
+            breakerOpenRoutes.push(route);
+          }
+        }
+      }
       // What the acquire said goes with the pass: a permit still being borrowed is a cold pass (`Dispatcher.pass`);
       // a refusal by the route's circuit is the server ranking's to make (`DispatchEnv.acquire`'s `circuit`).
       const label = skipLabel(acquired.reason);

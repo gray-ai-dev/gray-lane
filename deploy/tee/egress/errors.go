@@ -90,6 +90,19 @@ const (
 	errRouteControlInvalid = "route_control_invalid"
 	errRoutesStale         = "routes_stale"
 
+	// Attested external upstream codes (attested_upstream.go). Every own answer on /attested/ carries
+	// x-gray-peer-sent: 1 for attested_failed_after_send and attested_redirect_refused, 0 for every refusal
+	// before a request byte can leave egress. Control-path codes carry no mark.
+	errAttestedUnpinned        = "attested_unpinned"
+	errAttestedConnectFailed   = "attested_connect_failed"
+	errAttestedTLSFailed       = "attested_tls_failed"
+	errAttestedPinMismatch     = "attested_pin_mismatch"
+	errAttestedRedirectRefused = "attested_redirect_refused"
+	errAttestedFailedAfterSend = "attested_failed_after_send"
+	errAttestedAttestRefused   = "attested_attest_refused"
+	errAttestedControlInvalid  = "attested_control_invalid"
+	errAttestedPinsStale       = "attested_pins_stale"
+
 	// errLoginPlaceholderNotWholeValue is the sign-in proxy's 422 refusal when a login placeholder does not
 	// occupy an entire JSON string value, form value, or decoded query parameter value (for example, in a key,
 	// host, path, or concatenated with a prefix or suffix). Distinct from errLoginPlaceholderRefused (unknown
@@ -164,13 +177,15 @@ func refusalStatus(code string) int {
 	case errStackRewriteRefused, errStackRouteRefused, errStackHeaderRefused, errStackHighRiskBetaRefused, errStackIdentityMismatch, errStackHelloRefused:
 		return http.StatusUnprocessableEntity
 	case errStackRequestExists, errStackRequestCommitted, errStackFeedBusy, errStackAccountsStale, errStackCoolingStale, errPeerPinsStale, errStackOpsAckStale,
-		errRoutesStale:
+		errRoutesStale, errAttestedPinsStale:
 		return http.StatusConflict
 	case errStackRequestsFull, errEgressLimit, errStackTestsBusy, errStackTunnelReady, errStackRelayNotReady, errPeerSessionFull:
 		return http.StatusServiceUnavailable
 	// The hop's own failures are 502 like a vendor connection's: the peer was not reached, or failed.
 	case errPeerUnpinned, errPeerConnectFailed, errPeerTLSFailed, errPeerPinMismatch, errPeerFailedAfterSend, errPeerTimeout,
-		errPeerSessionMissing, errPeerSessionRefused, errRouteUnknown:
+		errPeerSessionMissing, errPeerSessionRefused, errRouteUnknown,
+		errAttestedUnpinned, errAttestedConnectFailed, errAttestedTLSFailed, errAttestedPinMismatch,
+		errAttestedRedirectRefused, errAttestedFailedAfterSend:
 		return http.StatusBadGateway
 	default:
 		return http.StatusBadRequest

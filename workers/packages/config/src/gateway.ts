@@ -432,6 +432,19 @@ export const LANE_VIDEO_DUE_CALL_MS = 5_000;
 export const LANE_VIDEO_OP_CALL_MS = LANE_VIDEO_DUE_CALL_MS - LANE_BRIDGE_ANSWER_MARGIN_DEFAULT_MS;
 
 /**
+ * Canonical persisted receipt and R2 lifecycle retention windows (single source of truth).
+ * Each R2 margin keeps objects readable past the signed receipt retention window to absorb flush delay and clock skew.
+ */
+export const RECEIPT_PERSISTED_RETENTION_DAYS = 30;
+export const RECEIPT_PERSISTED_RETENTION_SECONDS = RECEIPT_PERSISTED_RETENTION_DAYS * 86_400;
+export const LANE_RECEIPTS_R2_MARGIN_DAYS = 1;
+export const LANE_ATTESTATIONS_R2_MARGIN_DAYS = 2;
+export const LANE_SESSIONS_R2_MARGIN_DAYS = 2;
+export const LANE_RECEIPTS_R2_RETENTION_SECONDS = (RECEIPT_PERSISTED_RETENTION_DAYS + LANE_RECEIPTS_R2_MARGIN_DAYS) * 86_400;
+export const LANE_ATTESTATIONS_R2_RETENTION_SECONDS = (RECEIPT_PERSISTED_RETENTION_DAYS + LANE_ATTESTATIONS_R2_MARGIN_DAYS) * 86_400;
+export const LANE_SESSIONS_R2_RETENTION_SECONDS = (RECEIPT_PERSISTED_RETENTION_DAYS + LANE_SESSIONS_R2_MARGIN_DAYS) * 86_400;
+
+/**
  * Verified host eligibility timing (@gray/snapshot verified-host.ts), the check and its reader side by side:
  *
  * - `VERIFIED_HOST_CHECK_INTERVAL_MS` (5 min): how often the console checks each Bedrock endpoint (its model

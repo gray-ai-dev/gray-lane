@@ -51,6 +51,8 @@ export interface EndpointConfig {
   readonly cache_ttl_as_requested: boolean;
   /** The confidential lane's record; present exactly when `auth` is `lane_relay` (`@gray/control` `LaneEndpoint`). */
   readonly lane: LaneEndpoint | null;
+  /** Gray ops-only marker; never writable via provider APIs; omitted from serialized output when unset. */
+  readonly attested_upstream?: true;
 }
 
 /** gray_control::ProviderEndpoint: a row of control_endpoints with its fingerprint. */
@@ -200,6 +202,7 @@ export function parseEndpointConfig(v: unknown): EndpointConfig {
   if (auth !== "protocol_native" && auth !== "bearer" && auth !== "lane_relay") throw new RecordError("config.auth must be protocol_native, bearer or lane_relay");
   const cache = o.cache_ttl_as_requested === undefined ? false : o.cache_ttl_as_requested;
   if (typeof cache !== "boolean") throw new RecordError("config.cache_ttl_as_requested must be a boolean");
+  if (o.attested_upstream !== undefined && typeof o.attested_upstream !== "boolean") throw new RecordError("config.attested_upstream must be a boolean");
   return {
     name: str(o, "name", "config"),
     base_url: str(o, "base_url", "config"),
@@ -210,6 +213,7 @@ export function parseEndpointConfig(v: unknown): EndpointConfig {
     prompt_overhead_tokens: optU64(o.prompt_overhead_tokens, "config.prompt_overhead_tokens"),
     output_overhead_tokens: optU64(o.output_overhead_tokens, "config.output_overhead_tokens"),
     cache_ttl_as_requested: cache,
+    ...(o.attested_upstream === true ? { attested_upstream: true as const } : {}),
   };
 }
 
@@ -257,6 +261,7 @@ export function serializeEndpointConfig(c: EndpointConfig): string {
   // `cache_ttl_as_requested` (@gray/control `endpointConfigValue`), so the fingerprint covers it as
   // the control side writes it.
   if (c.lane != null) out += `,"lane":${serializeLaneEndpoint(c.lane)}`;
+  if (c.attested_upstream === true) out += ',"attested_upstream":true';
   return `${out}}`;
 }
 
@@ -315,6 +320,7 @@ export function registeredRefs(endpoints: Iterable<readonly [workspaceId: string
 export function validEndpointShape(c: EndpointConfig): boolean {
   if (rustTrim(c.name) === "" || utf8Bytes(c.base_url) > 2048 || !(c.base_url.startsWith("https://") || c.base_url.startsWith("http://"))) return false;
   if (/[@?#]/.test(c.base_url) || c.mappings.length === 0) return false;
+  if (c.attested_upstream === true && (c.auth === "lane_relay" || !c.base_url.trim().toLowerCase().startsWith("https://"))) return false;
   const seen = new Set<string>();
   for (const m of c.mappings) {
     if (rustTrim(m.requested_model) === "" || m.requested_model === "*" || rustTrim(m.upstream_model) === "") return false;

@@ -33,6 +33,7 @@ import { type CappedHostedTool, REFUSED_AS, answerEndFailed, boundedHostedToolCa
 import { chargeUnavailableMode } from "./settlement-delivery.ts";
 import { type AttemptRun, dropHeld, endAttempt } from "./attempt.ts";
 import { type HoldRun, clientKeyRecord, listedRecord, releaseDetail, releaseHold, settleTiming, timing } from "./hold.ts";
+import { pricedAtMsOf } from "./state.ts";
 import { storeToolIds } from "./tool-call-ids.ts";
 
 /** Why a request ended without a charge when its model refused it in an answer of its own (inference.rs `MODEL_REFUSED`). */
@@ -255,14 +256,15 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
   // Charged at the client's cap (OUTPUT_OVERRUN charge_limit): the evidence keeps the usage the upstream reported and
   // states the cap it was billed at (`output_cap`), which the ledger accepts only for exactly that difference.
   const outputCap = "cappedFrom" in settlement ? tokens.output : undefined;
-  const lcThreshold = quoteLongContextThreshold(route.record.quote, appliedTier);
+  const pricedAtMs = pricedAtMsOf(run);
+  const lcThreshold = quoteLongContextThreshold(route.record.quote, appliedTier, pricedAtMs);
   // B3: an estimated/counted input token count must NEVER trigger the long-context pricing tier.
   const allowLongContext = !estimatedInput;
   const feeBps = run.facts.privatePoolFeeBps ?? run.deps.cfg.platformFeeBps;
   let appliedLongContext = allowLongContext && lcThreshold !== undefined && tokens.input > BigInt(lcThreshold);
-  let rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext);
+  let rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext, pricedAtMs);
   let effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, tokens.cache_write_1h);
-  let priced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps);
+  let priced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps, pricedAtMs);
   if (effQuote === undefined || priced === undefined) {
     return usageRefused(run, attempt, "billing_usage_invalid", "upstream_usage_invalid", "effective tier price unavailable for route quote", rawUsage);
   }
@@ -342,9 +344,9 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
     tokens = clamped;
     effectiveRawUsage = clampedRaw;
     appliedLongContext = allowLongContext && lcThreshold !== undefined && tokens.input > BigInt(lcThreshold);
-    rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext);
+    rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext, pricedAtMs);
     effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, tokens.cache_write_1h);
-    priced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps);
+    priced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps, pricedAtMs);
     if (effQuote === undefined || priced === undefined) return clampFailed("effective tier price unavailable after hold clamping");
     sides = usageCostParts(tokens, customerTextRates(priced.rate));
     tokenPayable = usageCost(tokens, quoteTextRates(effQuote));
@@ -642,14 +644,15 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
   if (!read.ok) return finishFailed(run, attempt, read.error, rawUsage);
   let counters = read.counters;
   const appliedTier = resolveAppliedServiceTier(run.settlement.pricingFeatures.serviceTier, billingMeta?.reportedTier ?? null);
-  const lcThreshold = quoteLongContextThreshold(route.record.quote, appliedTier);
+  const pricedAtMs = pricedAtMsOf(run);
+  const lcThreshold = quoteLongContextThreshold(route.record.quote, appliedTier, pricedAtMs);
   // B3: an estimated/counted input token count must NEVER trigger the long-context pricing tier.
   const allowLongContext = !estimatedInput;
   const feeBps = run.facts.privatePoolFeeBps ?? run.deps.cfg.platformFeeBps;
   let appliedLongContext = allowLongContext && lcThreshold !== undefined && counters.input_tokens > BigInt(lcThreshold);
-  let rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext);
+  let rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext, pricedAtMs);
   let effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, counters.cache_write_1h_input_tokens);
-  let effPriced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps);
+  let effPriced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps, pricedAtMs);
   if (effQuote === undefined || effPriced === undefined) {
     return usageRefused(run, attempt, "billing_usage_invalid", "upstream_usage_invalid", "effective tier price unavailable for route quote", rawUsage);
   }
@@ -707,9 +710,9 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
     if (!read.ok) return clampFailed("clamped partial usage could not be read");
     counters = read.counters;
     appliedLongContext = allowLongContext && lcThreshold !== undefined && counters.input_tokens > BigInt(lcThreshold);
-    rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext);
+    rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext, pricedAtMs);
     effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, counters.cache_write_1h_input_tokens);
-    effPriced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps);
+    effPriced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps, pricedAtMs);
     if (effQuote === undefined || effPriced === undefined) return clampFailed("effective tier price unavailable after hold clamping");
     amount = priced(counters, tokenRates(effPriced.rate), maxBound);
     if (clampTo === "server_input" && amount.ok) noteClampedToHold(run, a, attempt, unclamped, amount.amount + customerToolCharge);

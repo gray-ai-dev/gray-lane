@@ -2,7 +2,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { entryTranslations, entryTranslationTargets, type EntryOffer } from "@gray/snapshot";
 import type { Protocol } from "@gray/protocol";
 import { PolicyError, TranslationPolicy } from "@gray/translation";
-import { type GatewaySnapshot, namesOnly } from "./snapshot.ts";
+import { type GatewaySnapshot, type RouteRecord, namesOnly } from "./snapshot.ts";
 
 /**
  * The cross-protocol hook (the server's `select_translation` and `StreamStage`,
@@ -65,14 +65,28 @@ let entry: { readonly snapshot: GatewaySnapshot; readonly rules: TranslationRule
  * stack route never blocks cross-protocol translation onto healthy endpoint routes), off while the snapshot says
  * ConfigDO's ENTRY_TRANSLATION is (`entryTranslation`). Built once per snapshot.
  */
-export function entryRules(snapshot: GatewaySnapshot): TranslationRules {
-  if (entry !== null && entry.snapshot === snapshot) return entry.rules;
-  const rules = entryRulesOver(
-    snapshot.routes.filter((r) => !namesOnly(r)).map((r) => ({ model: r.model, protocol: r.protocol, endpoint: r.auth !== "lane_relay" })),
+export function entryRules(snapshot: GatewaySnapshot, excludeEndpoint?: (route: RouteRecord) => boolean): TranslationRules {
+  if (excludeEndpoint === undefined) {
+    if (entry !== null && entry.snapshot === snapshot) return entry.rules;
+    const rules = entryRulesOver(
+      snapshot.routes
+        .filter((r) => !namesOnly(r))
+        .map((r) => ({ model: r.model, protocol: r.protocol, endpoint: r.auth !== "lane_relay" && r.attestedUpstream !== true })),
+      snapshot.entryTranslation === "off",
+    );
+    entry = { snapshot, rules };
+    return rules;
+  }
+  return entryRulesOver(
+    snapshot.routes
+      .filter((r) => !namesOnly(r))
+      .map((r) => ({
+        model: r.model,
+        protocol: r.protocol,
+        endpoint: r.auth !== "lane_relay" && r.attestedUpstream !== true && !excludeEndpoint(r),
+      })),
     snapshot.entryTranslation === "off",
   );
-  entry = { snapshot, rules };
-  return rules;
 }
 
 /**
@@ -85,10 +99,19 @@ export function entryRules(snapshot: GatewaySnapshot): TranslationRules {
  * endpoint route at the entry, never a lane relay's route. Every other pair reads `entryRules`. None while the snapshot's
  * switch is off. The caller decides that the capability filter, and nothing else, left the request no native route.
  */
-export function entryRulesWithout(snapshot: GatewaySnapshot, model: string, client: Protocol): TranslationRules {
-  const rules = entryRules(snapshot);
+export function entryRulesWithout(snapshot: GatewaySnapshot, model: string, client: Protocol, excludeEndpoint?: (route: RouteRecord) => boolean): TranslationRules {
+  const rules = entryRules(snapshot, excludeEndpoint);
   if (snapshot.entryTranslation === "off") return rules;
-  const endpoint = (api: Protocol) => snapshot.routes.some((r) => r.model === model && r.protocol === api && r.auth !== "lane_relay" && !namesOnly(r));
+  const endpoint = (api: Protocol) =>
+    snapshot.routes.some(
+      (r) =>
+        r.model === model &&
+        r.protocol === api &&
+        r.auth !== "lane_relay" &&
+        r.attestedUpstream !== true &&
+        !namesOnly(r) &&
+        (excludeEndpoint === undefined || !excludeEndpoint(r)),
+    );
   const targets = entryTranslationTargets(client, () => false, endpoint);
   if (targets.length === 0) return rules;
   return { upstreams: (m, c) => (m === model && c === client ? targets : rules.upstreams(m, c)) };
@@ -100,7 +123,7 @@ export function entryRulesWithout(snapshot: GatewaySnapshot, model: string, clie
  * never comes through Cloudflare to be translated here, and the entry's copy of this gateway's model list names only
  * the APIs it serves natively); else the operator's policy.
  */
-export function translationRules(snapshot: GatewaySnapshot, lane: boolean, viaEntry: boolean): TranslationRules {
-  if (lane) return entryRules(snapshot);
+export function translationRules(snapshot: GatewaySnapshot, lane: boolean, viaEntry: boolean, excludeEndpoint?: (route: RouteRecord) => boolean): TranslationRules {
+  if (lane) return entryRules(snapshot, excludeEndpoint);
   return viaEntry ? NO_TRANSLATION : translationPolicy(snapshot);
 }

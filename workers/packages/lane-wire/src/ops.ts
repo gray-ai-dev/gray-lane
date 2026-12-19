@@ -132,6 +132,11 @@ export const BRIDGE_OPS = [
   "receipts.put",
   "receipts.get",
   "debt.mode",
+  "sessions.put",
+  "sessions.get",
+  "attested.floor_advance",
+  "attested.floor_read",
+  "attested.floor_lift_quarantine",
 ] as const;
 
 export type BridgeOp = (typeof BRIDGE_OPS)[number];
@@ -185,6 +190,11 @@ export const BRIDGE_METHODS: Readonly<Record<BridgeOp, "GET" | "POST">> = Object
   "receipts.put": "POST",
   "receipts.get": "POST",
   "debt.mode": "POST",
+  "sessions.put": "POST",
+  "sessions.get": "POST",
+  "attested.floor_advance": "POST",
+  "attested.floor_read": "POST",
+  "attested.floor_lift_quarantine": "POST",
 });
 
 /** The base request target of each op; the snapshot read appends its two parameters (snapshot.ts). */
@@ -236,6 +246,11 @@ export const BRIDGE_PATHS: Readonly<Record<BridgeOp, string>> = Object.freeze({
   "receipts.put": "/v1/lane-bridge/receipts/put",
   "receipts.get": "/v1/lane-bridge/receipts/get",
   "debt.mode": "/v1/lane-bridge/debt/mode",
+  "sessions.put": "/v1/lane-bridge/sessions/put",
+  "sessions.get": "/v1/lane-bridge/sessions/get",
+  "attested.floor_advance": "/v1/lane-bridge/attested/floor-advance",
+  "attested.floor_read": "/v1/lane-bridge/attested/floor-read",
+  "attested.floor_lift_quarantine": "/v1/lane-bridge/attested/floor-lift-quarantine",
 });
 
 /**

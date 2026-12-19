@@ -237,6 +237,25 @@ export interface RequestFacts {
   privatePoolFeeBps: number | null;
 /** Active hosted uniform-tariff session for the current model (`null` for public, Stage 1 overlay, and TEE lane traffic). */
   privatePricingSession: PrivatePricingSession | null;
+/**
+ * Single pricing instant (Unix ms) captured once at admission start (intake.ts, after ranking refresh,
+ * before the model loop and relaxed-floor pass). Held constant across model fallbacks, retries, hold
+ * sizing, and settlement so hold and settle always evaluate UTC time windows at the exact same instant.
+ * Null for pre-admission refusals (auth, body, parse).
+ */
+  pricedAtMs: number | null;
+}
+
+/**
+ * Returns the request's frozen pricing instant captured at admission start; fails closed (throws)
+ * if called before capture rather than silently re-reading `clock()`.
+ */
+export function pricedAtMsOf(run: { readonly facts: { readonly pricedAtMs: number | null } }): number {
+  const at = run.facts.pricedAtMs;
+  if (at === null) {
+    throw new Error("request pricing instant (pricedAtMs) not captured before pricing or settlement");
+  }
+  return at;
 }
 
 /** How the request is routed: its preference and parameters, its session, the snapshot and the ranking it read. */
@@ -501,6 +520,7 @@ export interface AdmissionState {
 /** The rests this request filed, which its next acquire at a route they cover waits for (`restRoute`, rests.ts `RestFilings`). */
   readonly restFilings: RestFilings;
   attemptsAllowedCount: number | null;
+  clientRetrying: boolean | null;
   retryStop: Stop | null;
   readonly skippedRoutes: { endpointId: string; reason: string }[];
   /** Terminal post-choice dispatch skip for the active model (`noteDispatchSkip`), cleared per model. */
@@ -888,6 +908,7 @@ export function newRequestFacts(): RequestFacts {
     privatePoolId: null,
     privatePoolFeeBps: null,
     privatePricingSession: null,
+    pricedAtMs: null,
   };
 }
 
@@ -986,6 +1007,7 @@ export function newAdmissionState(): AdmissionState {
     permitRests: new Map<string, { readonly key: string; readonly rests: readonly FiledRest[] }>(),
     restFilings: new RestFilings(),
     attemptsAllowedCount: null,
+    clientRetrying: null,
     retryStop: null,
     skippedRoutes: [],
     dispatchSkip: null,

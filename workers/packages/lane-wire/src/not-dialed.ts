@@ -319,15 +319,34 @@ const UPSTREAM_ATTEMPT_CODE_SET: ReadonlySet<string> = new Set(UPSTREAM_ATTEMPT_
 /** Closed fallback code written to `route_attempts.code` when an unrecognized `not_dialed` code arrives. */
 export const ROUTE_ATTEMPT_UNKNOWN_CODE = "unknown" as const;
 
+/**
+ * Closed-list unsent refusal codes for attested-upstream attempts. Kept separate from
+ * `EGRESS_PEER_UNSENT_CODES` and `STACK_NOT_DIALED_CLASS` (which track Go `/peer/` parity) and
+ * merged only into `ROUTE_ATTEMPT_CODES`.
+ */
+export const EGRESS_ATTESTED_UNSENT_CODES = [
+  "attested_unpinned",
+  "attested_pin_mismatch",
+  "attested_redirect_refused",
+  "attested_tls_failed",
+  "attested_attest_refused",
+  "attested_translation_unsupported",
+  "attested_equivocated_quarantined",
+] as const;
+export type EgressAttestedUnsentCode = (typeof EGRESS_ATTESTED_UNSENT_CODES)[number];
+const EGRESS_ATTESTED_UNSENT_CODE_SET: ReadonlySet<string> = new Set(EGRESS_ATTESTED_UNSENT_CODES);
+
 /** Canonical closed allowlist for `request_logs.route_attempts[].code`: never free text. */
 export type RouteAttemptCode =
   | KnownStackNotDialedCode
   | UpstreamAttemptCode
+  | EgressAttestedUnsentCode
   | typeof RELAY_PACING_DECLINED_CODE
   | typeof ROUTE_ATTEMPT_UNKNOWN_CODE;
 export const ROUTE_ATTEMPT_CODES: readonly [RouteAttemptCode, ...RouteAttemptCode[]] = Object.freeze([
   ...KNOWN_STACK_NOT_DIALED_CODES,
   ...UPSTREAM_ATTEMPT_CODES,
+  ...EGRESS_ATTESTED_UNSENT_CODES,
   RELAY_PACING_DECLINED_CODE,
   ROUTE_ATTEMPT_UNKNOWN_CODE,
 ] as unknown as [RouteAttemptCode, ...RouteAttemptCode[]]);
@@ -338,6 +357,7 @@ export function isRouteAttemptCode(v: unknown): v is RouteAttemptCode {
     typeof v === "string" &&
     (Object.hasOwn(STACK_NOT_DIALED_CLASS, v) ||
       UPSTREAM_ATTEMPT_CODE_SET.has(v) ||
+      EGRESS_ATTESTED_UNSENT_CODE_SET.has(v) ||
       v === RELAY_PACING_DECLINED_CODE ||
       v === ROUTE_ATTEMPT_UNKNOWN_CODE)
   );

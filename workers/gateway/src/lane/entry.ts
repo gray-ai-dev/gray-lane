@@ -32,6 +32,9 @@ import { RemoteEndpointShard } from "./remote/endpoint.ts";
 import { snapshots, snapshotTiming } from "../snapshot.ts";
 import { LaneRouteWarmer, laneRoutesOf } from "./warm.ts";
 import { EntryEndpointRoutes, endpointRowsOfSnapshot, endpointRowsOfView } from "./endpoint-routes.ts";
+import { laneSafeLog } from "./hooks.ts";
+import { AttestedUpstreamRegistry } from "./attested-upstream.ts";
+import { remoteAttestedBridge } from "./remote/attested.ts";
 import { remoteEndpointCredentials } from "./remote/endpoint-credential.ts";
 import { remoteShardLocator } from "./remote/account.ts";
 import { remoteVideoStore } from "./remote/video.ts";
@@ -45,6 +48,7 @@ import { VideoJobPolls, videoJobIo } from "./video-jobs.ts";
 import { entryVideoRoute, serveEntryVideo } from "./video-routes.ts";
 import { backendOf, isPeerRequest, peerRoute } from "./peer-routes.ts";
 import { serveReceipt } from "./receipt-route.ts";
+import { AttestedSessionRouteGuard, SESSIONS_PATH, serveAttestedSession } from "./session-route.ts";
 import { DEBUG_REQUESTS_PREFIX, debugCorsOrigin, debugGrantsOf, debugRequestIdOf, serveDebugGrant } from "./debug-route.ts";
 import { answerRelayDebug, stackDebugOf } from "./stack-debug.ts";
 import { apiArrival, verifyLaneWatchRequest } from "./api-arrival.ts";
@@ -822,7 +826,9 @@ async function primeRegistry(state: LaneProcessState, env: LaneGatewayEnv, cfg: 
     // snapshot no longer names is cleared from every store here, before the route looks it up.
     onSnapshot: (snapshot) => {
       state.registry.refresh(snapshot);
-      endpointRouteTables.get(state)?.sync(snapshot.version, endpointRowsOfSnapshot(snapshot));
+      const endpointRows = endpointRowsOfSnapshot(snapshot);
+      endpointRouteTables.get(state)?.sync(snapshot.version, endpointRows);
+      attestedUpstreamRegistries.get(state)?.sync(snapshot.version, endpointRows);
     },
   });
   try {
@@ -1027,6 +1033,64 @@ function endpointRoutesOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gat
   });
   endpointRouteTables.set(state, routes);
   return routes;
+}
+
+const attestedUpstreamRegistries = new WeakMap<LaneProcessState, AttestedUpstreamRegistry | null>();
+const attestedSessionGuards = new WeakMap<LaneProcessState, AttestedSessionRouteGuard>();
+let attestedUpstreamsProblemLogged = false;
+
+function attestedSessionGuardOf(state: LaneProcessState): AttestedSessionRouteGuard {
+  let guard = attestedSessionGuards.get(state);
+  if (guard === undefined) {
+    guard = new AttestedSessionRouteGuard();
+    attestedSessionGuards.set(state, guard);
+  }
+  return guard;
+}
+
+/**
+ * Entry-side attested upstream coordinator (`c8s/attest-lb/v1`), one per boot state: active on
+ * default-layout entries with an `EGRESS` binding and valid release-list verification keys
+ * (independent of `LANE_PEERS`). Off on relay stack VMs or when release keys are unconfigured.
+ */
+function attestedUpstreamsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig): AttestedUpstreamRegistry | null {
+  const known = attestedUpstreamRegistries.get(state);
+  if (known !== undefined) return known;
+  const egress = env.EGRESS;
+  if (state.stack !== null || egress === undefined || typeof egress.fetch !== "function") {
+    attestedUpstreamRegistries.set(state, null);
+    return null;
+  }
+  const keys = peerListKeys(env);
+  if (keys === null) {
+    attestedUpstreamRegistries.set(state, null);
+    return null;
+  }
+  if (typeof keys === "string") {
+    if (!attestedUpstreamsProblemLogged) {
+      emitStructuredLog(
+        laneSafeLog({ level: "error", event: "attested_upstreams_refused", reason: "invalid_release_keys" }),
+        { stream: "error" },
+      );
+    }
+    attestedUpstreamsProblemLogged = true;
+    attestedUpstreamRegistries.set(state, null);
+    return null;
+  }
+  const bridgeOpts = bridgeOptionsOf(state, env, cfg);
+  const verifier = new BridgePeerVerifier(new BackgroundClient(bridgeOpts), keys, state.now, "default");
+  const bridge = remoteAttestedBridge(bridgeOpts);
+  const registry = new AttestedUpstreamRegistry({
+    egress: (input, init) => egress.fetch(input, init),
+    verifier,
+    bridge,
+    clock: state.now,
+    log: (line) => emitStructuredLog(laneSafeLog(line), { stream: "log" }),
+    onAnchorsVerified: (hosts) => endpointRoutesOf(state, env, cfg)?.setExcludedHosts(hosts),
+    onExcludedHostsChange: (hosts) => endpointRoutesOf(state, env, cfg)?.setExcludedHosts(hosts),
+  });
+  attestedUpstreamRegistries.set(state, registry);
+  return registry;
 }
 
 /**
@@ -1341,6 +1405,7 @@ const HEALTH_BRIDGE_WAIT_MS = 1_500;
 function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig, ctx: ExecutionContext, readyRelay?: string, peers: EntryPeers | null = null, videos: EntryVideos | null = null): Promise<void> {
   const warmer = warmerOf(state, env, cfg);
   const endpointRoutes = endpointRoutesOf(state, env, cfg);
+  const attestedUpstreams = attestedUpstreamsOf(state, env, cfg);
   const bridge = bridgeOptionsOf(state, env, cfg);
   let signalBridgeProbe!: (probe: Promise<unknown> | null) => void;
   const bridgeProbeReady = new Promise<unknown>((resolve) => {
@@ -1361,7 +1426,9 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
         privatePools: cfg.lanePrivatePools === "on",
         onSnapshot: (snapshot) => {
           state.registry.refresh(snapshot);
-          endpointRoutes?.sync(snapshot.version, endpointRowsOfSnapshot(snapshot));
+          const endpointRows = endpointRowsOfSnapshot(snapshot);
+          endpointRoutes?.sync(snapshot.version, endpointRows);
+          attestedUpstreams?.sync(snapshot.version, endpointRows);
         },
       });
       const timing = snapshotTiming(cfg, { lane: true });
@@ -1388,8 +1455,16 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
       }
       // The entry's endpoint routes (lane-provider-routes.md section 5): the table of this copy (a boot that found the copy
       // in the cache has seen no snapshot arrive), egress's table pushed and the keys prefetched when due.
-      endpointRoutes?.sync(snapshot.version, endpointRowsOfView(snapshot));
+      const viewRows = endpointRowsOfView(snapshot);
+      endpointRoutes?.sync(snapshot.version, viewRows);
+      attestedUpstreams?.sync(snapshot.version, viewRows);
+      // Cold-boot isolation ordering: synchronize signed `"default"` attested_upstreams anchors BEFORE
+      // starting `endpointRoutes.maintain()`, so any attested host is excluded from unpinned `PUT /v1/routes`.
+      if (attestedUpstreams !== null) {
+        await attestedUpstreams.syncAnchors();
+      }
       const endpointWork = endpointRoutes === null ? Promise.resolve() : endpointRoutes.maintain();
+      const attestedWork = attestedUpstreams === null ? Promise.resolve() : attestedUpstreams.maintain({ skipAnchorSync: true });
       // An entry (LANE_PEERS) routes every stack route too: their shards are warmed, and their stack VMs attested, pinned
       // and helloed, at the boot and as the snapshot changes (docs/confidential-lane-stack-routing.md section 5, row 1).
       const peerWork = peers === null ? Promise.resolve() : peerWarm(state, peers, snapshot, cfg, readyRelay === undefined);
@@ -1410,7 +1485,7 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
       // the jobs whose poll is due are leased and polled behind this fetch, whatever it is (a readiness probe included).
       const videoIo = videos === null || endpointRoutes === null ? null : videoJobIo({ cfg, clock: state.now, accounts: remoteShardLocator({ ...bridge, now: state.now }, cfg.laneBridgeAnswerMarginMs) }, { videos: videos.videos, ...endpointRouteDeps(endpointRoutes) });
       const videoWork = videos === null || videoIo === null ? Promise.resolve(null) : videos.polls.run(videoIo, snapshot, VIDEO_LEASE_MS);
-      await Promise.all([warmer.run(routes, force), peerWork, endpointWork, videoWork]);
+      await Promise.all([warmer.run(routes, force), peerWork, endpointWork, attestedWork, videoWork]);
     } finally {
       finishProbeSignal(null);
     }
@@ -1750,6 +1825,20 @@ async function route(
     const knownKey = receiptKeyCheck(request, env, cfg, state, ctx, peers, entryReplica);
     return serveReceipt(request, { receipts: state.receipts, keysetDigest: state.keysetDigest, followUpMs: cfg.peerFollowUpMs, clock: state.now, persisted, knownKey, ctx }, path.slice(RECEIPTS_PATH.length));
   }
+  if (path.startsWith(SESSIONS_PATH)) {
+    if (state.stack !== null) return unmatched(request, cfg, url, path);
+    return serveAttestedSession(
+      request,
+      {
+        keysetDigest: state.keysetDigest,
+        laneOrigin: state.laneOrigin,
+        clock: state.now,
+        fetchSession: (id) => remoteAttestedBridge(bridgeOptionsOf(state, env, cfg)).sessionsGet(id),
+        guard: attestedSessionGuardOf(state),
+      },
+      path.slice(SESSIONS_PATH.length),
+    );
+  }
   if (path.startsWith(DEBUG_REQUESTS_PREFIX)) {
     const requestId = debugRequestIdOf(path.slice(DEBUG_REQUESTS_PREFIX.length));
     if (requestId === null) return unmatched(request, cfg, url, path);
@@ -1789,6 +1878,7 @@ async function route(
   // docs/design/standard-media-at-entry.md section 2.2: an entry with its endpoint routes (the default layout) serves the
   // standard APIs itself, on a provider's own API. A relay stack VM has no such route and serves none.
   const endpointRoutes = endpointRoutesOf(state, env, cfg);
+  const attestedUpstreams = attestedUpstreamsOf(state, env, cfg);
   const modelPath = served === null && counted === null && listing === null && endpointRoutes !== null ? modelApi(request.method, path) : null;
   // A video create needs the entry's job store; so do a job's retrieve and content (section 2.7), which the entry
   // answers for the jobs that store holds.
@@ -1817,6 +1907,7 @@ async function route(
     bridge: bridgeOptionsOf(state, env, cfg),
     ...(peers === null ? {} : { peers }),
     ...endpointRoutesField(endpointRoutes),
+    ...(attestedUpstreams === null ? {} : { attestedUpstreams }),
     ...(videos === null ? {} : { videos: videos.videos }),
     ...(arrival?.kind === "gray_api" ? { arrival: "gray_api" as const } : {}),
     entryReplica,

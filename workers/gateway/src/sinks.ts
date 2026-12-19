@@ -719,6 +719,8 @@ export interface RequestRecord {
   /** Optional neutral settlement mode and tariff version metadata supplied by a hosted `PrivatePricingSession`. */
   readonly settlementMode?: string;
   readonly clearingVersion?: number | null;
+  /** Single pricing instant (Unix ms) captured once at admission start for UTC time-of-day pricing. */
+  readonly pricedAtMs?: number | null;
 }
 
 /** What became of a request's content (crates/gray-gateway/src/request_log/store.rs `ContentStatus`). */
@@ -818,6 +820,7 @@ export function indexRow(r: RequestRecord, result: WriterResult): RequestIndexRo
     ...(r.privatePoolId === undefined || r.privatePoolId === null ? {} : { privatePoolId: r.privatePoolId }),
     ...(r.settlementMode === undefined ? {} : { settlementMode: r.settlementMode }),
     ...(r.clearingVersion === undefined || r.clearingVersion === null ? {} : { clearingVersion: r.clearingVersion }),
+    ...(r.pricedAtMs === undefined || r.pricedAtMs === null ? {} : { pricedAtMs: r.pricedAtMs }),
     // 0076 (docs/effective-prices.md): what a route's effective prices are summed from. Like the relay account, set
     // only on the rows that have them, so every other row is the one a gateway before them sent (and a lane's row one a
     // bridge before them takes, `LANE_LATER_ROW_FIELDS`).

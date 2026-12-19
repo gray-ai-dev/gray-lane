@@ -42,6 +42,7 @@ import type { Protocol } from "@gray/protocol";
 import { bodyTooLarge } from "./body.ts";
 import type { ShardChoice } from "./endpoints.ts";
 import { LARGE_BODY_RETRY_AFTER_SECONDS, stackPeerCapacityError } from "./lane/body-limits.ts";
+import { BEDROCK_REQUEST_UNSUPPORTED } from "./lane/bedrock/route.ts";
 import type { DispatchSkipLabel } from "./lane/dispatch-reasons.ts";
 import type { Route } from "./routes.ts";
 import type { Selection } from "./sinks.ts";
@@ -332,11 +333,45 @@ export const PROVIDER_AT_CAPACITY = "provider_at_capacity";
 export const QUOTE_SKIPS: ReadonlySet<string> = new Set(["route_inactive", "price_above_bound"]);
 
 /**
- * The 503 of a request no route could take (`noRouteError`): `supplier_quote_unavailable`, with no `Retry-After`, when
- * every route passed over was passed for its quote (`Dispatcher.quoteChangedOnly`); otherwise `provider_at_capacity`
- * with the wait `noRouteRetryAfter` names.
+ * Formats a Bedrock Converse encoder refusal JSON pointer (e.g. `"/text/format/type"`, `"/tools/0/type"`) into
+ * a dotted parameter path (`"text.format.type"`, `"tools[0].type"`), or `null` when empty.
+ */
+export function bedrockParamPath(pointer: string): string | null {
+  const trimmed = pointer.trim();
+  if (trimmed === "" || trimmed === "/") return null;
+  const parts = (trimmed.startsWith("/") ? trimmed.slice(1) : trimmed).split("/");
+  let out = "";
+  for (const raw of parts) {
+    const seg = raw.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (seg === "") continue;
+    if (/^[0-9]+$/.test(seg) && out.length > 0) out += `[${seg}]`;
+    else out += out.length === 0 ? seg : `.${seg}`;
+  }
+  if (out.length === 0) return null;
+  return out.length > 128 ? out.slice(0, 128) : out;
+}
+
+/**
+ * 400 `unsupported_parameter` when every candidate route for the request was passed over because its Amazon Bedrock
+ * Converse encoder refused the request body (`bedrock_request_unsupported`), with no upstream attempts sent and no
+ * route skipped for capacity, quote, circuit, or other availability reasons.
+ */
+export function bedrockUnsupportedError(paramPointer: string): ApiError {
+  const param = bedrockParamPath(paramPointer);
+  const error = new ApiError(400, "unsupported_parameter").withHelp("docs");
+  if (param === null) return error.withMessage("This model's provider does not support a parameter in this request.");
+  return error.withParam(param).withMessage(`This model's provider does not support the '${param}' parameter or value.`);
+}
+
+/**
+ * What a request no route could take is told (`noRouteError`): 400 `unsupported_parameter` when every candidate
+ * route was refused by the Amazon Bedrock Converse encoder (`Dispatcher.bedrockUnsupportedParam`); 503
+ * `supplier_quote_unavailable` with no `Retry-After` when every route passed over was passed for its quote
+ * (`Dispatcher.quoteChangedOnly`); otherwise 503 `provider_at_capacity` with the wait `noRouteRetryAfter` names.
  */
 export function noRouteError(d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null, recoveryMs: number | null = null): ApiError {
+  const unsupportedParam = d.bedrockUnsupportedParam();
+  if (unsupportedParam !== null) return bedrockUnsupportedError(unsupportedParam);
   if (d.quoteChangedOnly()) return new ApiError(503, "supplier_quote_unavailable");
   return noRouteRetryAfter(new ApiError(503, PROVIDER_AT_CAPACITY), d, cfg, rebuildingMs, recoveryMs);
 }
@@ -522,6 +557,10 @@ export class Tried {
   readonly passed = new Set<string>();
   /** Routes passed over for permit saturation (`label === "capacity"`) since the last failure. */
   readonly capacityPassed = new Set<string>();
+  /** Routes passed over because their Bedrock Converse encoder refused the request body (`bedrock_request_unsupported`) since the last failure. */
+  readonly bedrockUnsupportedPassed = new Set<string>();
+  /** First JSON pointer refused by the Bedrock Converse encoder since the last failure, or null. */
+  bedrockUnsupportedParam: string | null = null;
   /** A route was passed over for its quote (`QUOTE_SKIPS`) since the last failure (`Dispatcher.quoteChangedOnly`). */
   quotePassed = false;
   /** A route was passed over for any other reason since the last failure, a size or account block aside (`Dispatcher.quoteChangedOnly`). */
@@ -616,7 +655,7 @@ export class Tried {
    */
   skipped(label: string, pool: string | null): void {
     if (QUOTE_SKIPS.has(label)) this.quotePassed = true;
-    else if (label !== "account_block" && label !== "request_body_limit") this.otherPassed = true;
+    else if (label !== BEDROCK_REQUEST_UNSUPPORTED && label !== "account_block" && label !== "request_body_limit") this.otherPassed = true;
     const weight = (l: string) => (l === "account_block" ? 0 : l === "request_body_limit" ? 1 : 2);
     if (this.lastSkip === null || weight(label) >= weight(this.lastSkip)) {
       this.lastSkip = label;
@@ -843,6 +882,8 @@ export interface PassFacts {
   readonly why?: string;
   /** The repeat goes to another shard (endpoints.ts `Acquired.elsewhere`, docs/request-path-availability.md M4). */
   readonly elsewhere?: boolean;
+  /** Refused request parameter JSON pointer when `label === BEDROCK_REQUEST_UNSUPPORTED`. */
+  readonly param?: string;
 }
 
 export class Dispatcher {
@@ -878,6 +919,19 @@ export class Dispatcher {
   otherOperatorsOnly = false;
   /** The attempt in flight is a second opinion through its refusal's gate. */
   private gated = false;
+  /** State captured right before `going`/`sent`, restored by `unsend` if the attempt is refused locally before dialing. */
+  private beforeGoing: {
+    readonly followedRefusal: boolean;
+    readonly followedWork: boolean;
+    readonly current: Next;
+    readonly gated: boolean;
+    readonly heldFollowed: boolean;
+    readonly heldSameOperator: boolean;
+  } | null = null;
+  /** True between a direct `going(next)` call and its paired `sent(route, next)` call so `sent` keeps `going`'s snapshot. */
+  private goingCaptured = false;
+  /** Prior `tried.sent` entry displaced by `sent` for the same endpoint, restored by `unsend`. */
+  private replacedSent: { readonly endpointId: string; readonly index: number; readonly entry: Sent } | null = null;
   /**
    * When `plan.lockOperatorOnDial` is true (the request carries opaque provider-bound state), the
    * operator of the first attempt that actually dialed an upstream vendor (not `unsent`, `declined`,
@@ -1564,12 +1618,19 @@ export class Dispatcher {
   pass(route: Route, label: string, facts: PassFacts = { borrowing: false, shard: null }): void {
     this.tried.passed.add(route.record.endpointId);
     if (label === "capacity") this.tried.capacityPassed.add(route.record.endpointId);
+    if (label === BEDROCK_REQUEST_UNSUPPORTED) {
+      this.tried.bedrockUnsupportedPassed.add(route.record.endpointId);
+      if (this.tried.bedrockUnsupportedParam === null && facts.param !== undefined) this.tried.bedrockUnsupportedParam = facts.param;
+    }
     const pool = this.plan.accountPool(route);
     // D30's label family: the pool's scheduler had no account to give (D111(d) appends the cause).
     if (pool !== null && label.startsWith("lane_account_unavailable")) this.dryPools.add(pool);
     this.tried.skipped(label, pool);
     if (!this.hasNonDeclinedAttempt() && isColdPass(label, facts.borrowing)) this.tried.coldPasses.push({ route, shard: facts.shard, why: facts.why ?? label, elsewhere: facts.elsewhere === true });
     this.stall = null;
+    this.beforeGoing = null;
+    this.goingCaptured = false;
+    this.replacedSent = null;
   }
 
   /**
@@ -1583,6 +1644,9 @@ export class Dispatcher {
   leaveOut(route: Route): void {
     this.tried.passed.add(route.record.endpointId);
     this.tried.circuitPassed = true;
+    this.beforeGoing = null;
+    this.goingCaptured = false;
+    this.replacedSent = null;
   }
 
   /**
@@ -1618,7 +1682,30 @@ export class Dispatcher {
    */
   quoteChangedOnly(): boolean {
     const t = this.tried;
-    return t.attempts === 0 && t.quotePassed && !t.otherPassed && t.capacityPassed.size === 0 && !t.circuitPassed && !this.shardsUnanswered();
+    return t.attempts === 0 && t.quotePassed && !t.otherPassed && t.capacityPassed.size === 0 && t.bedrockUnsupportedPassed.size === 0 && !t.circuitPassed && !this.shardsUnanswered();
+  }
+
+  /**
+   * The refused parameter JSON pointer when, before any attempt was sent, every route passed over was refused by the
+   * Amazon Bedrock Converse encoder (`bedrock_request_unsupported`), with no route passed for capacity, quote, circuit,
+   * account block, body limit, lane policy, or other availability reasons (`noRouteError`). `null` otherwise.
+   */
+  bedrockUnsupportedParam(): string | null {
+    const t = this.tried;
+    if (
+      t.attempts !== 0 ||
+      t.sent.length !== 0 ||
+      t.bedrockUnsupportedPassed.size === 0 ||
+      t.bedrockUnsupportedPassed.size !== t.passed.size ||
+      t.quotePassed ||
+      t.otherPassed ||
+      t.capacityPassed.size > 0 ||
+      t.circuitPassed ||
+      this.shardsUnanswered()
+    ) {
+      return null;
+    }
+    return t.bedrockUnsupportedParam ?? "";
   }
 
   coldPass(): ColdPass | null {
@@ -1672,12 +1759,19 @@ export class Dispatcher {
     this.tried.tries(operator).waits += 1;
   }
 
-  /**
-   * The attempt chosen as `next` is about to go (`going`): whether it follows a refusal, or for a request that
-   * must prove no work was done a failure that may have done work, as the next choice reads it (and its bound,
-   * `followsTimeout`); a refusal held for it is followed. Again by `sent`, which changes nothing then.
-   */
-  going(next: Next): void {
+  private captureBeforeGoing(): void {
+    const tried = this.tried;
+    this.beforeGoing = {
+      followedRefusal: tried.followedRefusal,
+      followedWork: tried.followedWork,
+      current: this.current,
+      gated: this.gated,
+      heldFollowed: this.held?.followed ?? false,
+      heldSameOperator: this.held?.sameOperator ?? false,
+    };
+  }
+
+  private applyGoing(next: Next): void {
     const tried = this.tried;
     tried.followedRefusal = this.refused;
     tried.followedWork = this.plan.scope === "no_work_proven" && this.last !== null && possibleWork(this.last.outcome);
@@ -1690,15 +1784,34 @@ export class Dispatcher {
   }
 
   /**
+   * The attempt chosen as `next` is about to go (`going`): whether it follows a refusal, or for a request that
+   * must prove no work was done a failure that may have done work, as the next choice reads it (and its bound,
+   * `followsTimeout`); a refusal held for it is followed. Always captures a fresh pre-attempt snapshot so a prior
+   * attempt that ended in `pass` (e.g. `not_official`) can never leak stale state into a later `unsend`.
+   */
+  going(next: Next): void {
+    this.captureBeforeGoing();
+    this.goingCaptured = true;
+    this.applyGoing(next);
+  }
+
+  /**
    * An attempt goes to `route`, chosen as `next` (`sent`): it follows a refusal, or for a request that
    * must prove no work was done a failure that may have done work, when the last failure was one.
    */
   sent(route: Route, next: Next): void {
     const tried = this.tried;
-    this.going(next);
+    if (!this.goingCaptured) this.captureBeforeGoing();
+    this.goingCaptured = false;
+    this.applyGoing(next);
     const operator = route.record.operator;
     const at = tried.sent.findIndex((s) => s.route.record.endpointId === route.record.endpointId);
-    if (at !== -1) tried.sent.splice(at, 1);
+    if (at !== -1) {
+      this.replacedSent = { endpointId: route.record.endpointId, index: at, entry: tried.sent[at]! };
+      tried.sent.splice(at, 1);
+    } else {
+      this.replacedSent = null;
+    }
     tried.sent.push({ route, operator, outcome: null, unvouched: false, declined: false, skipSameRoute: false });
     tried.attempts += 1;
     const tries = tried.tries(operator);
@@ -1707,6 +1820,44 @@ export class Dispatcher {
       tries.repeats += 1;
       tried.secondOpinions += 1;
     }
+  }
+
+  /**
+   * Undoes `going(next)` + `sent(route, next)` when the attempt was refused locally before any bytes left the
+   * gateway (e.g. a Bedrock Converse dialect refusal), so zero-attempt predicates, repeat caps, and sibling-route
+   * selection treat the route as passed over rather than dialed.
+   */
+  unsend(route: Route, next: Next): void {
+    const tried = this.tried;
+    const at = tried.sent.findIndex((s) => s.route.record.endpointId === route.record.endpointId && s.outcome === null);
+    if (at !== -1) {
+      tried.sent.splice(at, 1);
+      if (this.replacedSent !== null && this.replacedSent.endpointId === route.record.endpointId) {
+        tried.sent.splice(Math.min(this.replacedSent.index, tried.sent.length), 0, this.replacedSent.entry);
+      }
+      tried.attempts = Math.max(0, tried.attempts - 1);
+      const tries = tried.operators.get(route.record.operator);
+      if (tries !== undefined) {
+        if (next === "same_operator" || next === "same_route") tries.repeats = Math.max(0, tries.repeats - 1);
+        else if (next === "second_opinion") {
+          tries.repeats = Math.max(0, tries.repeats - 1);
+          tried.secondOpinions = Math.max(0, tried.secondOpinions - 1);
+        }
+      }
+    }
+    if (this.beforeGoing !== null) {
+      tried.followedRefusal = this.beforeGoing.followedRefusal;
+      tried.followedWork = this.beforeGoing.followedWork;
+      this.current = this.beforeGoing.current;
+      this.gated = this.beforeGoing.gated;
+      if (this.held !== null) {
+        this.held.followed = this.beforeGoing.heldFollowed;
+        this.held.sameOperator = this.beforeGoing.heldSameOperator;
+      }
+    }
+    this.beforeGoing = null;
+    this.goingCaptured = false;
+    this.replacedSent = null;
   }
 
   /**
@@ -1824,8 +1975,13 @@ export class Dispatcher {
     tried.lastSkipPool = null;
     tried.circuitPassed = false;
     tried.capacityPassed.clear();
+    tried.bedrockUnsupportedPassed.clear();
+    tried.bedrockUnsupportedParam = null;
     tried.quotePassed = false;
     tried.otherPassed = false;
+    this.beforeGoing = null;
+    this.goingCaptured = false;
+    this.replacedSent = null;
     this.stalled.clear();
     this.stall = null;
     let end: AttemptEnd;
@@ -1889,6 +2045,9 @@ export class Dispatcher {
   /** The answer of the attempt in flight committed: it is served, and no other attempt follows (`commit`). */
   commit(): void {
     this.gated = false;
+    this.beforeGoing = null;
+    this.goingCaptured = false;
+    this.replacedSent = null;
   }
 
   /** No further attempt goes, for `stop` (`stop`): the dispatcher gives up. */

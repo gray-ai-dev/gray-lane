@@ -14,7 +14,7 @@ import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { signEntryReceipt } from "../lane/standard-api.ts";
 import { type RefusalDetail, refusalDetailLogLine, refusalDetailOf } from "../refusal-log.ts";
-import { failoverPriceMultipleOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
+import { failoverPriceMultipleOf, preferenceSummaryOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
 import { emitRecord, recordDelivery, type AdmissionStage, type RequestOutcome, type RequestRecord } from "../sinks.ts";
 import { settledBy } from "../withheld.ts";
 import type { ApiRunCore } from "./state.ts";
@@ -157,6 +157,11 @@ export function record(
       undefined,
       undefined,
       failoverPriceMultipleOf(run.routingFacts, run.attempts, outcome, run.model),
+      {
+        preferenceSummary: run.preferenceRecord === null ? null : preferenceSummaryOf(run.preferenceRecord),
+        clientRetrying: run.clientRetrying,
+        retryStop: run.retryStop,
+      },
     ),
     ...(run.isolateGapMs === undefined ? {} : { isolateGapMs: run.isolateGapMs }),
     routeRefusals: [...run.routeRefusals],

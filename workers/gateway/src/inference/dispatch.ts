@@ -59,6 +59,7 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch): Promise<M
   run.admitting.recoveryEnds.clear();
   run.admitting.rebuildingEnds = null;
   run.admitting.attemptsAllowedCount = attemptsAllowed({ operators: new Set(o.routes.map((r) => r.record.operator)).size, pinned: run.admitting.pinned, otherOperators: plan.otherOperators, clientRetrying: plan.clientRetrying }, plan.retry);
+  run.admitting.clientRetrying = plan.clientRetrying;
   const head = { permit: o.head };
   if (!run.facts.stream) return bufferedLoop(run, d, o, prepared, answering, deadline, answerDeadline, head);
   const translation = run.facts.translation;

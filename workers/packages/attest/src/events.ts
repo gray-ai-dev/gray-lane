@@ -159,7 +159,7 @@ export type UpstreamDialect = (typeof UPSTREAM_DIALECTS)[number];
  * it does not carry. deploy/tee/release/translation-verifier-order.mjs holds an entry release that can name an id until a
  * published gray-lane-verify accepts it.
  */
-export const DIALECT_POLICIES = Object.freeze(["gray-bedrock-converse-v1", "gray-bedrock-converse-v2"] as const);
+export const DIALECT_POLICIES = Object.freeze(["gray-bedrock-converse-v1", "gray-bedrock-converse-v2", "gray-bedrock-converse-v3"] as const);
 export type DialectPolicyId = (typeof DIALECT_POLICIES)[number];
 
 /** A `request.dialect`: the dialect, the encoder, the client fields the encoded body leaves out, the upstream model's commitment. */

@@ -4,7 +4,7 @@ import { rustTrim } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
 import { type CustomerRate, defaultMaxOutput } from "@gray/holds";
 import { billingUnit, endpointPath, geminiModelValue as geminiModel, isGeneration, modality, PROTOCOLS, type Protocol } from "@gray/protocol";
-import { pricedQuoteOf } from "./money.ts";
+import { pricedQuoteOf, windowCustomerRatesOf } from "./money.ts";
 import { jaroWinkler } from "./similarity.ts";
 import { listsRoute } from "@gray/snapshot";
 import { type GatewaySnapshot, type ModelInfo, takesTraffic } from "./snapshot.ts";
@@ -39,6 +39,14 @@ export interface Facts {
   readonly reasoning_levels?: readonly string[];
 }
 
+/** One aggregated UTC time-of-day window schedule across a model's live routes (all-in buyer rates). */
+export interface ListedTimeWindow {
+  readonly utcDays: readonly number[];
+  readonly utcStartMinute: number;
+  readonly utcEndMinute: number;
+  readonly rates: CustomerRate[];
+}
+
 /** What the live routes of one listed model offer (model_catalog.rs `Listed`). */
 export interface Listed {
   /** A route of the listing's protocol serves it natively (only meaningful for a protocol's listing). */
@@ -47,6 +55,8 @@ export interface Listed {
   readonly protocols: Set<Protocol>;
   /** Each route's customer rate. */
   readonly rates: CustomerRate[];
+  /** Optional UTC time-of-day schedules collected from routes declaring `timeWindows` (all-in buyer rates). */
+  timeWindows?: Map<string, ListedTimeWindow>;
   /** The largest output allowance one of its routes declared (`inference::output_overhead`). */
   outputOverhead: number;
   /** The smallest output cap one of its routes declared (`RouteRecord.maxOutputTokens`); unset when none did. */
@@ -143,8 +153,8 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
   const passes = new Map<string, [Protocol, string][]>();
   for (const r of live) {
     const model = r.model;
-    // `customer_rate`: the route's approved quote with the platform fee, its unit price the `*` one.
-    const priced = pricedQuoteOf(r.quote, feeBps, []);
+    // `customer_rate`: the route's approved quote with the platform fee, resolved at `nowMs`, its unit price the `*` one.
+    const priced = pricedQuoteOf(r.quote, feeBps, [], nowMs);
     if (priced === undefined) continue;
     if (scope !== null && scope.length > 0 && !scope.includes(model)) continue;
     const native = protocol === null || r.protocol === protocol;
@@ -164,6 +174,19 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
     entry.protocolTiers.set(r.protocol, Math.max(entry.protocolTiers.get(r.protocol) ?? 0, tier));
     entry.protocols.add(r.protocol);
     entry.rates.push(priced.rate);
+    const windowRates = windowCustomerRatesOf(r.quote, feeBps);
+    if (windowRates.length > 0) {
+      entry.timeWindows ??= new Map();
+      for (const w of windowRates) {
+        const key = `${w.utcDays.join(",")}:${w.utcStartMinute}:${w.utcEndMinute}`;
+        let group = entry.timeWindows.get(key);
+        if (group === undefined) {
+          group = { utcDays: [...w.utcDays], utcStartMinute: w.utcStartMinute, utcEndMinute: w.utcEndMinute, rates: [] };
+          entry.timeWindows.set(key, group);
+        }
+        group.rates.push(w.rate);
+      }
+    }
     entry.outputOverhead = Math.max(entry.outputOverhead, r.outputOverheadTokens ?? 0);
     if (r.maxOutputTokens !== undefined && (entry.routeOutputCap === undefined || r.maxOutputTokens < entry.routeOutputCap)) entry.routeOutputCap = r.maxOutputTokens;
     for (const word of r.proved ?? []) entry.capabilities.add(word);
@@ -335,6 +358,36 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     pricing.per_unit = perToken(prices.unit);
     pricing.unit = unit.replace(/s+$/, "");
   }
+  let timeWindowsJson: CatalogJson[] | undefined;
+  if (listed.timeWindows !== undefined && listed.timeWindows.size > 0) {
+    const ordered = [...listed.timeWindows.values()].sort(
+      (a, b) => a.utcStartMinute - b.utcStartMinute || a.utcEndMinute - b.utcEndMinute || compareUtf8(a.utcDays.join(","), b.utcDays.join(",")),
+    );
+    timeWindowsJson = ordered.map((w) => {
+      const wp = pricesOf(w.rates);
+      const wPricing: Record<string, CatalogJson> = {};
+      const wPricingPerMillion: Record<string, CatalogJson> = {};
+      const wComponents: readonly (readonly [string, bigint | undefined])[] = [
+        ["prompt", wp.input],
+        ["completion", wp.output],
+        ["input_cache_read", wp.cacheRead],
+        ["input_cache_write", wp.cacheWrite],
+      ];
+      for (const [key, rate] of wComponents) {
+        if (rate !== undefined) {
+          wPricing[key] = perToken(rate);
+          wPricingPerMillion[key] = perMillion(rate);
+        }
+      }
+      return sorted({
+        utc_days: [...w.utcDays],
+        utc_start_minute: w.utcStartMinute,
+        utc_end_minute: w.utcEndMinute,
+        pricing: sorted(wPricing),
+        pricing_per_million: sorted(wPricingPerMillion),
+      });
+    });
+  }
   const name = facts.name ?? id;
   const slash = id.indexOf("/");
   const contextLength = facts.context_length ?? null;
@@ -355,6 +408,7 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     architecture: sorted({ input_modalities: inputModalities(facts, listed), output_modalities: outputModalities(facts, listed) }),
     pricing: sorted(pricing),
     pricing_per_million: sorted(pricingPerMillion),
+    ...(timeWindowsJson === undefined ? {} : { time_windows: timeWindowsJson }),
     top_provider: sorted({ context_length: contextLength, max_completion_tokens: facts.max_output_tokens ?? null }),
     supported_parameters: supportedParameters(listed, facts),
     ...([...listed.protocols].some(isGeneration) && listed.capabilities.has("reasoning") && (facts.reasoning_levels?.length ?? 0) > 0

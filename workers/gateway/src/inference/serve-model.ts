@@ -16,7 +16,7 @@ import { admissionOutputCap, selectTranslation, translationTargets } from "@gray
 import { billedInputOf, bodyWithoutPreviousResponseId, ownBodyHasMedia } from "../billed.ts";
 import { type Body, formatMiB } from "../body.ts";
 import { viaEntryOf } from "../entry-forward.ts";
-import { continuesEarlierResponse, laneContinuationTranslated } from "../lane/hooks.ts";
+import { continuesEarlierResponse, isAttestedRequiredRoute, laneContinuationTranslated } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { type ParsedRequest, continuationBody } from "../parse.ts";
 import { refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, tierAdmitted, trustedRoute, unadmitted, unverifiable, verifiableRoute, verifiableUnavailableError } from "../preference.ts";
@@ -149,6 +149,8 @@ function resolveTranslationTargets(
   laneMode: boolean,
 ) {
   const { cfg } = run.deps;
+  const isAttested = (r: Pick<RouteRecord, "auth" | "baseUrl" | "attestedUpstream">) =>
+    isAttestedRequiredRoute(r, run.lane?.attestedUpstreams);
   const live = (upstream: Protocol) =>
     snapshot.routes.some(
       (r) =>
@@ -169,7 +171,13 @@ function resolveTranslationTargets(
   // fallback there, and never for a verifiable preference: an endpoint route is not one. A request the entry
   // forwarded to this gateway is not translated here either (`translationRules`): the entry translates for itself.
   const viaEntry = !laneMode && viaEntryOf(run.request.headers) !== null;
-  let rules = laneMode && run.routing.preference.verifiable ? NO_TRANSLATION : translationRules(snapshot, laneMode, viaEntry);
+  const excludeAttested =
+    laneMode &&
+    run.lane?.attestedUpstreams !== undefined &&
+    run.lane.attestedUpstreams.hasAttestedAnchors?.() !== false
+      ? isAttested
+      : undefined;
+  let rules = laneMode && run.routing.preference.verifiable ? NO_TRANSLATION : translationRules(snapshot, laneMode, viaEntry, excludeAttested);
   // At the entry, a model with routes of its own on this API gets no targets from `entryRules`. When the capability
   // filter alone left the request none (each of its unexpired routes here lacks what the request needs in its mode,
   // as a Chat route proved for buffered answers only lacks a stream), its native set is empty after filtering and it
@@ -179,7 +187,7 @@ function resolveTranslationTargets(
   // response, which no translation carries, keep the native answer too.
   if (laneMode && !run.routing.preference.verifiable && parsed.whole && rules.upstreams(canonical.model, protocol) === undefined && !continuesEarlierResponse(protocol, pinBody)) {
     const offered = (r: RouteRecord) => routeServes(r.expiresAt, now) && r.availabilityDown !== true && !namesOnly(r) && r.model === canonical.model && r.protocol === protocol && tierAdmitted(run.routing.preference, r);
-    if (snapshot.routes.some(offered) && !snapshot.routes.some((r) => offered(r) && capable(r, canonical, false))) rules = entryRulesWithout(snapshot, canonical.model, protocol);
+    if (snapshot.routes.some(offered) && !snapshot.routes.some((r) => offered(r) && capable(r, canonical, false))) rules = entryRulesWithout(snapshot, canonical.model, protocol, excludeAttested);
   }
   const targets = translationTargets(rules, laneMode || viaEntry ? "off" : cfg.translationFallback, canonical.model, protocol, responsesMapped, live, laneMode ? "entry" : "operator");
   return { rules, targets };
@@ -200,6 +208,12 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // a refusal on as a direct call would get it.
   run.admitting.admission = "routes";
   const now = clock();
+  // Cold-boot isolation: load signed `"default"` release-list `attested_upstreams` anchors before
+  // selecting translation targets or routing so the first request after boot never treats an attested
+  // upstream as an unpinned endpoint route.
+  if (run.lane?.attestedUpstreams?.ensureAnchorsLoaded !== undefined && !run.lane.attestedUpstreams.anchorsLoaded?.()) {
+    await run.lane.attestedUpstreams.ensureAnchorsLoaded(Math.min(5_000, Math.max(0, cfg.requestPreBudgetMs)));
+  }
   // Resolve any private pool BEFORE tier filtering, session/affinity derivation, or public preference checks.
   // ModelTrace probes (`run.caller.modelCheck`) always verify public routes directly.
   // Uniform-tariff pools require a non-null `deps.privatePricing` extension (failing closed before dispatch when
@@ -416,6 +430,8 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     records = records.flatMap((r) => {
       const overlay = overlayByEndpoint.get(r.endpointId);
       if (overlay === undefined) return [];
+      // Defense-in-depth (Condition 4): dark-pool routes must never carry time-of-day windows; fail closed.
+      if (r.quote.timeWindows !== undefined && r.quote.timeWindows.length > 0) return [];
       // The overlay's long-context tier, so a request above its threshold is held and billed at the tier's rates
       // (money.ts `effectiveSupplierQuote`); without it the route is flat-priced (routes.ts) and a long request bills
       // the short rates. Only a rate-overlay pool's: a clearing pool's supplier envelope (gateway-edge
@@ -717,7 +733,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
             r.protocol === upstream &&
             tierAdmitted(run.routing.preference, r) &&
             clientAdmitted(run.client.client, r.acceptedClients) &&
-            (!laneMode || (r.auth !== "lane_relay" && laneRoutes(run, r) && !(upstream === "open_ai_chat" && r.chatCapField !== undefined))),
+            (!laneMode || (r.auth !== "lane_relay" && !isAttestedRequiredRoute(r, run.lane?.attestedUpstreams) && laneRoutes(run, r) && !(upstream === "open_ai_chat" && r.chatCapField !== undefined))),
         ),
       judge: async (t, candidates) => {
         const able = candidates.filter((r) => capable(r, t.contract, false));

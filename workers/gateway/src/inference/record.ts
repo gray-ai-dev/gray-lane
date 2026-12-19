@@ -22,7 +22,7 @@ import { flushSinks } from "../lane/remote/sinks.ts";
 import { withoutTicket } from "../model-check.ts";
 import { redactedHeaders, redactedQuery } from "../redact.ts";
 import { type RefusalDetail, refusalDetailLogLine, refusalDetailOf } from "../refusal-log.ts";
-import { failoverPriceMultipleOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
+import { failoverPriceMultipleOf, preferenceSummaryOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
 import { type AdmissionStage, type RequestOutcome, type RequestRecord, attemptRouteCode, contentAttempts, emitRecord, recordDelivery, usageCounters } from "../sinks.ts";
 import type { KeyRecord } from "../snapshot.ts";
 import { settledBy } from "../withheld.ts";
@@ -285,6 +285,9 @@ export function record(
   // carries no tokens). None when no account's vendor answer ended it (egress_limit, refusals, relay faults,
   // nothing dialed, a container that never finished).
   const relayAccountId = run.stackPeer.stackAnsweredAccount;
+  // A relay's decline before any vendor call is no attempt here: a request every relay declined or passed over gets
+  // its skips and terminal dispatch_skip (2026-12-13 busy 503s; 2026-12-19 pacing-decline 429s).
+  const nonDeclinedAttempts = run.log.attempts.filter((a) => a.outcome !== "relay_declined" && a.outcome !== "relay_pacing_declined").length;
   const record: RequestRecord = {
     requestId: run.requestId,
     requestKey: run.caller.requestKey,
@@ -363,12 +366,17 @@ export function record(
       run.admitting.headReason,
       run.lane !== null,
       // A relay's decline before any vendor call is no attempt here: a request every relay declined or passed over gets
-      // its skips (2026-12-13: the busy 503s each had one decline and no other attempt).
-      zeroAttemptSkips({ attempts: run.log.attempts.filter((a) => a.outcome !== "relay_declined" && a.outcome !== "relay_pacing_declined").length, status, code, skipped: run.admitting.skippedRoutes, refusals: run.routing.routeRefusals }),
-      run.log.attempts.length === 0 && run.admitting.dispatchSkip !== null ? toRoutingDispatchSkip(run.admitting.dispatchSkip) : undefined,
+      // its skips and terminal dispatch_skip (2026-12-13 busy 503s; 2026-12-19 pacing-decline 429s).
+      zeroAttemptSkips({ attempts: nonDeclinedAttempts, status, code, skipped: run.admitting.skippedRoutes, refusals: run.routing.routeRefusals }),
+      nonDeclinedAttempts === 0 && run.admitting.dispatchSkip !== null ? toRoutingDispatchSkip(run.admitting.dispatchSkip) : undefined,
       run.routing.poolFallback,
       run.routing.poolRefusal,
       run.facts.privatePoolId === null ? failoverPriceMultipleOf(run.routing.routingFacts, run.log.attempts, outcome, run.facts.model) : undefined,
+      {
+        preferenceSummary: run.routing.preferenceRecord === null ? null : preferenceSummaryOf(run.routing.preferenceRecord),
+        clientRetrying: run.admitting.clientRetrying,
+        retryStop: run.admitting.retryStop,
+      },
     ),
     ...(run.routing.preferenceRecord === null ? {} : { preference: run.routing.preferenceRecord }),
     ...(run.routing.routingGroup === "" ? {} : { routingGroup: run.routing.routingGroup, rankingBaseAgeMs: run.routing.rankingBaseAgeMs }),
@@ -381,6 +389,7 @@ export function record(
     ...(relayAccountId === null ? {} : { relayAccountId }),
     ...(run.facts.privatePoolId === null ? {} : { privatePoolId: run.facts.privatePoolId }),
     ...(run.facts.privatePricingSession === null ? {} : run.facts.privatePricingSession.indexFields()),
+    ...(run.facts.pricedAtMs === null ? {} : { pricedAtMs: run.facts.pricedAtMs }),
     retry: {
       attemptsAllowed: run.admitting.attemptsAllowedCount,
       stop: run.admitting.retryStop,

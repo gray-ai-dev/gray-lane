@@ -164,6 +164,8 @@ export interface EndpointConfig {
   readonly cache_ttl_as_requested: boolean;
   /** The confidential lane's record; present exactly when `auth` is `lane_relay` (design v2 section B). */
   readonly lane: LaneEndpoint | null;
+  /** Gray ops-only marker; never writable via provider APIs; omitted from serialized output when unset. */
+  readonly attested_upstream?: true;
 }
 
 /** `gray_protocol::RESERVED_PROMPT_OVERHEAD_TOKENS`, `MAX_PROMPT_OVERHEAD_TOKENS`, `MAX_OUTPUT_OVERHEAD_TOKENS` (reservation.rs:27-41). */
@@ -209,35 +211,47 @@ export const modelMappingSchema = z.object({
   max_output_tokens: u64.optional(),
 });
 
+const laneEndpointFields = {
+  relay_id: z.string().regex(LANE_RELAY_ID_PATTERN),
+  signing_public_key: z.string().regex(LANE_PUBLIC_KEY_PATTERN),
+  scheduler_url: z.string().nullish(),
+  scheduler_public_key: z.string().regex(LANE_PUBLIC_KEY_PATTERN).nullish(),
+  mode: z.enum(LANE_MODES).nullish(),
+};
+
+function buildLaneEndpointSchema<C extends z.core.$ZodObjectConfig>(objectSchema: z.ZodObject<typeof laneEndpointFields, C>) {
+  return objectSchema
+    .superRefine((lane, ctx) => {
+      if ((lane.mode === null || lane.mode === undefined) && (lane.scheduler_url == null || lane.scheduler_public_key == null)) {
+        ctx.addIssue({ code: "custom", path: ["scheduler_url"], message: "a confidential-lane record names its scheduler unless its mode is stack" });
+      }
+    })
+    .transform(({ relay_id, signing_public_key, scheduler_url, scheduler_public_key, mode }): LaneEndpoint => {
+      if (mode === null || mode === undefined) return { relay_id, signing_public_key, scheduler_url: scheduler_url!, scheduler_public_key: scheduler_public_key! };
+      return {
+        relay_id,
+        signing_public_key,
+        ...(scheduler_url == null ? {} : { scheduler_url }),
+        ...(scheduler_public_key == null ? {} : { scheduler_public_key }),
+        mode,
+      };
+    });
+}
+
 /**
  * serde's reading of a `LaneEndpoint` (gray-control's `RawLaneEndpoint`): `mode` and the two scheduler fields are
  * `Option`s (null or absent is None, a mode the lane does not know is refused), the scheduler fields required unless
  * the mode is `stack`; unknown fields ignored (serde's default), so a record or snapshot written while relay stacks
  * still carried `origins` and `direct` reads without them.
  */
-export const laneEndpointSchema = z
-  .object({
-    relay_id: z.string().regex(LANE_RELAY_ID_PATTERN),
-    signing_public_key: z.string().regex(LANE_PUBLIC_KEY_PATTERN),
-    scheduler_url: z.string().nullish(),
-    scheduler_public_key: z.string().regex(LANE_PUBLIC_KEY_PATTERN).nullish(),
-    mode: z.enum(LANE_MODES).nullish(),
-  })
-  .superRefine((lane, ctx) => {
-    if ((lane.mode === null || lane.mode === undefined) && (lane.scheduler_url == null || lane.scheduler_public_key == null)) {
-      ctx.addIssue({ code: "custom", path: ["scheduler_url"], message: "a confidential-lane record names its scheduler unless its mode is stack" });
-    }
-  })
-  .transform(({ relay_id, signing_public_key, scheduler_url, scheduler_public_key, mode }): LaneEndpoint => {
-    if (mode === null || mode === undefined) return { relay_id, signing_public_key, scheduler_url: scheduler_url!, scheduler_public_key: scheduler_public_key! };
-    return {
-      relay_id,
-      signing_public_key,
-      ...(scheduler_url == null ? {} : { scheduler_url }),
-      ...(scheduler_public_key == null ? {} : { scheduler_public_key }),
-      mode,
-    };
-  });
+export const laneEndpointSchema = buildLaneEndpointSchema(z.object(laneEndpointFields));
+
+/**
+ * Strict submission reading of a `LaneEndpoint`: same field checks, scheduler rule, and normalized `LaneEndpoint`
+ * output as `laneEndpointSchema`, while rejecting any unknown field on HTTP submissions. Stored-record decoders keep
+ * `laneEndpointSchema` so historical rows remain readable.
+ */
+export const strictLaneEndpointSchema = buildLaneEndpointSchema(z.object(laneEndpointFields).strict());
 
 /** serde's reading of an `EndpointConfig`. `lane` is absent for a direct endpoint. */
 export const endpointConfigSchema = z.object({
@@ -254,9 +268,20 @@ export const endpointConfigSchema = z.object({
     .transform((v) => v ?? null),
 });
 
+/**
+ * Stored-record reading of an `EndpointConfig`: accepts the Gray ops-only `attested_upstream` marker
+ * that provider submission schemas (`endpointConfigSchema`) never admit. Omitted from the decoded
+ * object unless explicitly `true`.
+ */
+export const storedEndpointConfigSchema = endpointConfigSchema
+  .extend({
+    attested_upstream: z.boolean().optional(),
+  })
+  .transform(({ attested_upstream, ...rest }): EndpointConfig => (attested_upstream === true ? { ...rest, attested_upstream: true } : rest));
+
 /** Reads a configuration as `serde_json::from_value::<EndpointConfig>` does; throws on a shape serde refuses. */
 export function decodeEndpointConfig(value: unknown): EndpointConfig {
-  return endpointConfigSchema.parse(value);
+  return storedEndpointConfigSchema.parse(value);
 }
 
 /** The serde form of a mapping, field by field in declaration order, skipped fields left out. */
@@ -293,6 +318,7 @@ export function endpointConfigValue(c: EndpointConfig): Record<string, unknown> 
   if (c.output_overhead_tokens !== null) out.output_overhead_tokens = c.output_overhead_tokens;
   if (c.cache_ttl_as_requested) out.cache_ttl_as_requested = true;
   if (c.lane !== null) out.lane = laneEndpointValue(c.lane);
+  if (c.attested_upstream === true) out.attested_upstream = true;
   return out;
 }
 
@@ -329,6 +355,14 @@ export function validateEndpointShape(c: EndpointConfig): void {
     c.mappings.length === 0
   ) {
     throw new InvalidConfig("endpoint configuration");
+  }
+  if (c.attested_upstream === true) {
+    if (isLaneRelayAuth(c.auth)) {
+      throw new InvalidConfig('an attested upstream endpoint uses "protocol_native" or "bearer" auth, never "lane_relay"');
+    }
+    if (!c.base_url.trim().toLowerCase().startsWith("https://")) {
+      throw new InvalidConfig("an attested upstream endpoint requires an https:// base_url");
+    }
   }
   const seen = new Set<string>();
   for (const m of c.mappings) {

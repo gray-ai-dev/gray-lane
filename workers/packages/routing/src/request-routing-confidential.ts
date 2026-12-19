@@ -2,6 +2,7 @@
 // entry's record"): only what may leave the CVM, the rest null. lane-wire's index message holds a record of exactly
 // this shape; the server's request_log/routing_build.rs is the same, for the `request-routing` vectors.
 
+import { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type RequestedSort } from "./utility-types.ts";
 import {
   FAILOVER_PRICE_MULTIPLE_THRESHOLD,
   ROUTING_DISPATCH_PERMIT_REASONS,
@@ -11,8 +12,12 @@ import {
   ROUTING_POOL_FALLBACK_REASONS,
   ROUTING_POOL_ID_PATTERN,
   ROUTING_POOL_REFUSAL_REASONS,
+  ROUTING_PREFERENCE_LEN_MAX,
+  ROUTING_PREFERENCE_LEVELS,
+  ROUTING_RETRY_STOPS,
   ROUTING_SKIP_REASONS,
   type OpsRequestRouting,
+  type PreferenceLevel,
   type RequestRoutingRecord,
   type RoutingChecks,
   type RoutingDispatchPermitReason,
@@ -22,6 +27,8 @@ import {
   type RoutingExplore,
   type RoutingPoolFallback,
   type RoutingPoolRefusal,
+  type RoutingPreferenceSummary,
+  type RoutingRetryStop,
   type RoutingSkippedCandidate,
 } from "./request-routing.ts";
 
@@ -115,6 +122,9 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     ...poolRefusalOnly(record.pool_refusal),
     ...failoverPriceMultipleOnly(record.failover_price_multiple),
     ...exploreOnly(record.explore, record.head_reason),
+    ...preferenceSummaryOnly(record.preference_summary),
+    ...clientRetryingOnly(record.client_retrying),
+    ...retryStopOnly(record.retry_stop),
   };
 }
 
@@ -173,4 +183,56 @@ function poolFallbackOnly(fallback: RoutingPoolFallback | undefined): { readonly
 function poolRefusalOnly(refusal: RoutingPoolRefusal | undefined): { readonly pool_refusal?: RoutingPoolRefusal } {
   if (refusal === undefined || !ROUTING_POOL_ID_PATTERN.test(refusal.pool_id) || !(ROUTING_POOL_REFUSAL_REASONS as readonly string[]).includes(refusal.reason)) return {};
   return { pool_refusal: { pool_id: refusal.pool_id, reason: refusal.reason } };
+}
+
+const PREFERENCE_LEVELS: ReadonlySet<string> = new Set(ROUTING_PREFERENCE_LEVELS);
+const SORTS: ReadonlySet<string> = new Set(REQUESTED_SORTS);
+const AFFINITIES: ReadonlySet<string> = new Set(AFFINITY_MODES);
+const RETRY_STOPS: ReadonlySet<string> = new Set(ROUTING_RETRY_STOPS);
+
+function isBoundedPreferenceLen(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= ROUTING_PREFERENCE_LEN_MAX;
+}
+
+/**
+ * Closed-value preference summary copied member-by-member (2026-12-19): distinct closed levels, bounded non-negative
+ * list lengths, closed sort enum or null, booleans, and closed affinity mode. Any invalid member drops the summary
+ * fail-closed; extra properties are never copied.
+ */
+function preferenceSummaryOnly(summary: RoutingPreferenceSummary | undefined): { readonly preference_summary?: RoutingPreferenceSummary } {
+  if (summary === undefined || summary === null || typeof summary !== "object" || Array.isArray(summary)) return {};
+  if (!Array.isArray(summary.sources) || summary.sources.length > ROUTING_PREFERENCE_LEVELS.length) return {};
+  const sources: PreferenceLevel[] = [];
+  const seen = new Set<string>();
+  for (const s of summary.sources) {
+    if (typeof s !== "string" || !PREFERENCE_LEVELS.has(s) || seen.has(s)) return {};
+    seen.add(s);
+    sources.push(s as PreferenceLevel);
+  }
+  if (!isBoundedPreferenceLen(summary.order_len) || !isBoundedPreferenceLen(summary.only_len) || !isBoundedPreferenceLen(summary.ignore_len)) return {};
+  if (summary.sort !== null && (typeof summary.sort !== "string" || !SORTS.has(summary.sort))) return {};
+  if (typeof summary.max_price_set !== "boolean" || typeof summary.allow_fallbacks !== "boolean") return {};
+  if (typeof summary.affinity_mode !== "string" || !AFFINITIES.has(summary.affinity_mode)) return {};
+  return {
+    preference_summary: {
+      sources,
+      order_len: summary.order_len,
+      only_len: summary.only_len,
+      ignore_len: summary.ignore_len,
+      sort: summary.sort as RequestedSort | null,
+      max_price_set: summary.max_price_set,
+      allow_fallbacks: summary.allow_fallbacks,
+      affinity_mode: summary.affinity_mode as AffinityMode,
+    },
+  };
+}
+
+/** Closed boolean recording whether the request arrived marked as a client retry (`x-stainless-retry-count >= 1`). */
+function clientRetryingOnly(retrying: boolean | undefined): { readonly client_retrying?: boolean } {
+  return typeof retrying === "boolean" ? { client_retrying: retrying } : {};
+}
+
+/** Closed retry-stop reason (`ROUTING_RETRY_STOPS`), dropped fail-closed on any unknown value. */
+function retryStopOnly(stop: RoutingRetryStop | undefined): { readonly retry_stop?: RoutingRetryStop } {
+  return typeof stop === "string" && RETRY_STOPS.has(stop) ? { retry_stop: stop as RoutingRetryStop } : {};
 }
