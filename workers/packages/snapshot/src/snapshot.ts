@@ -28,7 +28,7 @@ import {
 import { declineRunKey } from "./declining.ts";
 import { bedrockHost } from "./bedrock-host.ts";
 import type { HostEligibility } from "./verified-host.ts";
-import { both, capabilityWords, CLAIM_WORDS, fromClaims, mappingCapabilities, NO_CAPABILITIES, type Capabilities } from "./capabilities.ts";
+import { both, capabilityWords, CLAIM_WORDS, effectiveMappingCapabilities, fromClaims, mappingCapabilities, NO_CAPABILITIES, type Capabilities } from "./capabilities.ts";
 import { endpointRow, parseVerification, providerRef, registeredRefs, supplierRef, type EndpointConfig, type ModelMapping, type ProviderEndpoint, type VerificationRecord } from "./control.ts";
 import { parseSignedProbeReport, probeEvidence, type ChatCapField, type ModeCapabilities, type ProbeEvidence } from "./evidence.ts";
 import { routeExpires } from "./expiry.ts";
@@ -558,6 +558,7 @@ export interface EndpointRowRaw {
   readonly config: string;
   readonly generation: number;
   readonly enabled: number;
+  readonly capabilities_updated_at_ms?: number | null;
 }
 
 /** A `control_verifications` row as the registry reads it (`StoredVerification`): the endpoint it is stored under, and the record's JSON text. */
@@ -1361,7 +1362,7 @@ export function routeCapabilities(e: ProviderEndpoint, protocol: Protocol, recor
     record.protocol === protocol;
   if (!matches) return none;
   const claimed = fromClaims(e.config.capabilities);
-  const proved = (proof: Capabilities) => (claimed === null ? NO_CAPABILITIES : both(mappingCapabilities(protocol, claimed), proof));
+  const proved = (proof: Capabilities) => (claimed === null ? NO_CAPABILITIES : both(effectiveMappingCapabilities(e.config.base_url, protocol, claimed, e.capabilities_updated_at_ms), proof));
   return {
     streaming: evidence.streaming,
     streamedOnly: evidence.streaming && !evidence.buffered,
@@ -1422,7 +1423,7 @@ export function recoveringCapabilities(e: ProviderEndpoint, protocol: Protocol, 
   if (!matches) return null;
   const claims = fromClaims(e.config.capabilities);
   if (claims === null) return null;
-  const claimed = capabilityWords(mappingCapabilities(protocol, claims));
+  const claimed = capabilityWords(effectiveMappingCapabilities(e.config.base_url, protocol, claims, e.capabilities_updated_at_ms));
   // Buffered answers, streaming and the cache lifetime no provider claims: they are always among them.
   const words = evidence.withdrew.filter((claim) => claim === "buffered" || claim === "streaming" || claim === "cache_ttl" || claimed.includes(claim));
   return words.length === 0 ? null : { words, untilMs: evidence.expires_at_ms };

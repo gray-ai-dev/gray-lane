@@ -1,4 +1,5 @@
 import { isGeneration, type Protocol } from "@gray/protocol";
+import { upstreamDialect } from "./bedrock-host.ts";
 
 /**
  * What a route may be asked for beyond plain generation: gray_router::Capabilities, the claims an
@@ -51,6 +52,60 @@ export function mappingCapabilities(protocol: Protocol, c: Capabilities): Capabi
   if (protocol === "open_ai_embeddings") return { ...NO_CAPABILITIES, embedding_base64: c.embedding_base64, embedding_dimensions: c.embedding_dimensions };
   if (protocol === "open_ai_transcriptions" || protocol === "open_ai_translations") return { ...NO_CAPABILITIES, timed_transcripts: c.timed_transcripts };
   return NO_CAPABILITIES;
+}
+
+/**
+ * UTC instant when Amazon Bedrock onboarding began offering `structured_output` declarably
+ * (post-R20 Bedrock Converse v3 rollout, 2026-12-20T00:00:00Z).
+ *
+ * Pre-cutoff Bedrock `open_ai_responses` endpoints (`capabilitiesUpdatedAtMs === null` or strictly
+ * before this cutoff) get a one-time grandfathering of `structured_output` so they pick it up on
+ * their next verification refresh without forcing a config edit. Once an endpoint is created or its
+ * capabilities are updated at or after this cutoff (`capabilitiesUpdatedAtMs >= BEDROCK_STRUCTURED_OUTPUT_DECLARABLE_AT_MS`),
+ * `config.capabilities` strictly governs and clearing `structured_output` stops checks and serving.
+ *
+ * `reasoning` is never grandfathered: it has been declarable since R15 and always follows `config.capabilities`.
+ * Omitted (`undefined`) `capabilitiesUpdatedAtMs` fails closed (not grandfathered).
+ */
+export const BEDROCK_STRUCTURED_OUTPUT_DECLARABLE_AT_MS = Date.UTC(2026, 11, 20, 0, 0, 0);
+
+/**
+ * Whether a mapping qualifies for one-time pre-cutoff Amazon Bedrock `structured_output` grandfathering:
+ * `open_ai_responses` on a `bedrock_converse` runtime URL whose endpoint capabilities were last set before
+ * `BEDROCK_STRUCTURED_OUTPUT_DECLARABLE_AT_MS` (including `null` for rows created before the column existed).
+ * Returns `false` when `capabilitiesUpdatedAtMs` is `undefined` (fail closed).
+ */
+export function isGrandfatheredBedrockStructuredOutput(
+  baseUrl: string,
+  protocol: Protocol,
+  capabilitiesUpdatedAtMs?: number | null,
+): boolean {
+  if (protocol !== "open_ai_responses" || upstreamDialect(baseUrl) !== "bedrock_converse") return false;
+  if (capabilitiesUpdatedAtMs === undefined) return false;
+  return capabilitiesUpdatedAtMs === null || (Number.isFinite(capabilitiesUpdatedAtMs) && capabilitiesUpdatedAtMs < BEDROCK_STRUCTURED_OUTPUT_DECLARABLE_AT_MS);
+}
+
+/**
+ * The capabilities Gray probes and (once proved by a signed probe report) serves for a mapping of
+ * `protocol` on `baseUrl`:
+ * - Strictly `mappingCapabilities(protocol, c)` everywhere except pre-cutoff Amazon Bedrock Converse
+ *   `open_ai_responses` endpoints (`isGrandfatheredBedrockStructuredOutput`), which additionally
+ *   include `structured_output` until the provider updates capabilities at or after the cutoff.
+ * - `reasoning` is never auto-added; it strictly follows `config.capabilities`.
+ * - Strict onboarding/verify capability gating (`capability-gate.ts`) enforces only explicitly declared
+ *   `config.capabilities`.
+ */
+export function effectiveMappingCapabilities(
+  baseUrl: string,
+  protocol: Protocol,
+  c: Capabilities,
+  capabilitiesUpdatedAtMs?: number | null,
+): Capabilities {
+  const base = mappingCapabilities(protocol, c);
+  if (isGrandfatheredBedrockStructuredOutput(baseUrl, protocol, capabilitiesUpdatedAtMs)) {
+    return { ...base, structured_output: true };
+  }
+  return base;
 }
 
 /** catalog::both. */

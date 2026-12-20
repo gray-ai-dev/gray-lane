@@ -64,6 +64,8 @@ export interface ProviderEndpoint {
   readonly credential_generation: number;
   readonly config_fingerprint: string;
   readonly enabled: boolean;
+  /** Unix ms when endpoint capabilities were last set or edited (`control_endpoints.capabilities_updated_at_ms`), or `null` for pre-migration rows. */
+  readonly capabilities_updated_at_ms?: number | null;
 }
 
 export const VERIFICATION_OUTCOMES = Object.freeze(["pass", "fail", "inconclusive"] as const);
@@ -283,7 +285,15 @@ export function mappingFingerprint(endpointId: string, m: ModelMapping): string 
 }
 
 /** ControlStore::endpoint_row: a control_endpoints row (config as stored JSON text) as a ProviderEndpoint. */
-export function endpointRow(row: { id: string; workspace_id: string; owner_user_id: string; config: string; generation: number; enabled: number }): ProviderEndpoint {
+export function endpointRow(row: {
+  id: string;
+  workspace_id: string;
+  owner_user_id: string;
+  config: string;
+  generation: number;
+  enabled: number;
+  capabilities_updated_at_ms?: number | null;
+}): ProviderEndpoint {
   const config = parseEndpointConfig(parsePlain(row.config));
   return {
     id: row.id,
@@ -293,6 +303,7 @@ export function endpointRow(row: { id: string; workspace_id: string; owner_user_
     credential_generation: row.generation,
     config_fingerprint: configFingerprint(config, row.generation),
     enabled: row.enabled !== 0,
+    ...(row.capabilities_updated_at_ms !== undefined ? { capabilities_updated_at_ms: row.capabilities_updated_at_ms } : {}),
   };
 }
 
