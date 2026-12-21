@@ -21,7 +21,7 @@ export type WorkerName = "gateway" | "jobs" | "console" | "identity" | "alerts" 
 export const DEPLOY_ENVS = ["local", "testnet", "production"] as const;
 export type DeployEnv = (typeof DEPLOY_ENVS)[number];
 /** The region rule and location hints (`region.ts`): shared by the gateway, account, and lane bridge. */
-export { durableObjectCodeUpdatedReset, durableObjectOverloaded, durableObjectReset, durableObjectRetryable, retryOnceIfRetryable } from "./platform.ts";
+export { durableObjectCodeUpdatedReset, durableObjectOverloaded, durableObjectReset, durableObjectRetryable, retryOnceIfRetryable, rpcMethodMissing } from "./platform.ts";
 export { DEFAULT_HOME_REGION, isLocationHint, LOCATION_HINTS, requestRegion, type LocationHint, type RequestPlace } from "./region.ts";
 export {
   WORKSPACE_CONCURRENCY_RETRY_AFTER_MS,

@@ -85,6 +85,12 @@ export interface EncodeOptions {
    * to `v6` frozen.
    */
   readonly foldMidTurnSystemToUser?: boolean;
+  /**
+   * Disclose `"system_folded"` in `dropped` whenever a mid-conversation `system` turn is folded into a `user` turn
+   * (Chat, Anthropic and Gemini targets). `translateRequest` sets it for the requests `gray-lane-translation-v8`
+   * translates (`hasTranslationV8Features`); every other request keeps v7's undeclared fold.
+   */
+  readonly reportSystemFolded?: boolean;
 }
 
 /** `request`: renders the IR as a request body of `to`, or throws a Refusal. */
@@ -97,6 +103,7 @@ export function encodeRequest(to: Protocol, req: Request, options?: EncodeOption
         options?.acceptGpt6ReasoningNone ?? true,
         options?.mergeChatSystemAndUser ?? true,
         options?.foldMidTurnSystemToUser ?? true,
+        options?.reportSystemFolded ?? false,
       );
     case "open_ai_responses":
       return responses(req, options?.acceptGpt6ReasoningNone ?? true);
@@ -106,9 +113,15 @@ export function encodeRequest(to: Protocol, req: Request, options?: EncodeOption
         options?.anthropicAdaptiveThinking ?? true,
         options?.anthropicLegacyThinkingPlaceholderCap ?? true,
         options?.foldMidTurnSystemToUser ?? true,
+        options?.reportSystemFolded ?? false,
       );
     case "gemini":
-      return gemini(req, options?.geminiFunctionResponseParts ?? true, options?.foldMidTurnSystemToUser ?? true);
+      return gemini(
+        req,
+        options?.geminiFunctionResponseParts ?? true,
+        options?.foldMidTurnSystemToUser ?? true,
+        options?.reportSystemFolded ?? false,
+      );
     default:
       throw feature("protocol");
   }
@@ -229,6 +242,7 @@ function chat(
   acceptGpt6ReasoningNone: boolean,
   mergeSystemAndUser: boolean,
   foldMidTurnSystem: boolean,
+  reportSystemFolded: boolean,
 ): JsonObject {
   dropUnsigned(req, "open_ai_chat");
   droppedSampling(req, ["top_k"]);
@@ -269,6 +283,7 @@ function chat(
         for (let k = i; k < end; k++) {
           const t = req.turns[k]!;
           if (t.role === "system") {
+            if (reportSystemFolded) req.dropped.add("system_folded");
             const text = texts(t.parts);
             if (text !== "") pushChatUser(messages, text, mergeSystemAndUser);
             continue;
@@ -291,6 +306,7 @@ function chat(
       case "system": {
         const text = texts(turn.parts);
         if (foldMidTurnSystem) {
+          if (reportSystemFolded) req.dropped.add("system_folded");
           if (text !== "") pushChatUser(messages, text, mergeSystemAndUser);
         } else {
           messages.push({ role: "system", content: text });
@@ -368,7 +384,7 @@ function chat(
     if (req.tools.length === 0 && (c.kind === "required" || c.kind === "named")) throw new Refusal(code.INVALID, "tool_choice");
     // A web_search the translation took out (v5) leaves no tool to choose among: `auto` then says nothing, and some
     // Chat upstreams refuse a `tool_choice` without `tools`. Only then; every other request keeps v4's bytes.
-    const moot = c.kind === "auto" && req.tools.length === 0 && req.droppedLiveWebSearch;
+    const moot = c.kind === "auto" && req.tools.length === 0 && (req.droppedLiveWebSearch || req.withheldDeferredTools);
     if (!moot) o.tool_choice = c.kind === "named" ? { type: "function", function: { name: c.name } } : c.kind;
   }
   if (req.tools.length > 0) put(o, "parallel_tool_calls", req.parallelToolCalls);
@@ -545,7 +561,8 @@ function responses(req: Request, acceptGpt6ReasoningNone: boolean): JsonObject {
   if (req.toolChoice !== undefined) {
     const c = req.toolChoice;
     if (req.tools.length === 0 && (c.kind === "required" || c.kind === "named")) throw new Refusal(code.INVALID, "tool_choice");
-    o.tool_choice = c.kind === "named" ? { type: "function", name: c.name } : c.kind;
+    const moot = c.kind === "auto" && req.tools.length === 0 && req.withheldDeferredTools;
+    if (!moot) o.tool_choice = c.kind === "named" ? { type: "function", name: c.name } : c.kind;
   }
   if (req.tools.length > 0) put(o, "parallel_tool_calls", req.parallelToolCalls);
   const format = req.format;
@@ -665,6 +682,7 @@ function anthropic(
   adaptiveThinking: boolean,
   legacyPlaceholderCap: boolean,
   foldMidTurnSystem: boolean,
+  reportSystemFolded: boolean,
 ): JsonObject {
   dropUnsigned(req, "anthropic_messages");
   droppedSampling(req, ["seed", "presence_penalty", "frequency_penalty", "prompt_cache_key", "prompt_cache_retention"]);
@@ -693,6 +711,7 @@ function anthropic(
         }
         for (let k = i; k < end; k++) {
           const t = req.turns[k]!;
+          if (t.role === "system" && reportSystemFolded) req.dropped.add("system_folded");
           for (const part of t.parts) {
             if (part.kind === "text" && part.text !== "") blocks.push({ type: "text", text: part.text });
             else if (t.role === "user" && part.kind === "image") blocks.push(anthropicImage(part.image));
@@ -707,6 +726,7 @@ function anthropic(
     switch (turn.role) {
       case "system":
         if (!foldMidTurnSystem) throw feature("messages.system");
+        if (reportSystemFolded) req.dropped.add("system_folded");
         for (const part of turn.parts) {
           if (part.kind === "text" && part.text !== "") blocks.push({ type: "text", text: part.text });
         }
@@ -890,7 +910,7 @@ function geminiFunctionResponsePart(r: ToolResult, resultParts: boolean): JsonOb
   return { functionResponse };
 }
 
-function gemini(req: Request, resultParts: boolean, foldMidTurnSystem: boolean): JsonObject {
+function gemini(req: Request, resultParts: boolean, foldMidTurnSystem: boolean, reportSystemFolded: boolean): JsonObject {
   dropUnsigned(req, "gemini");
   droppedSampling(req, ["prompt_cache_key", "prompt_cache_retention"]);
   if (req.parallelToolCalls === false && req.tools.length > 0) throw feature("parallel_tool_calls");
@@ -913,6 +933,7 @@ function gemini(req: Request, resultParts: boolean, foldMidTurnSystem: boolean):
         }
         for (let k = i; k < end; k++) {
           const t = req.turns[k]!;
+          if (t.role === "system" && reportSystemFolded) req.dropped.add("system_folded");
           for (const part of t.parts) {
             if (part.kind === "text" && (t.role === "user" || part.text !== "")) parts.push({ text: part.text });
             else if (t.role === "user" && part.kind === "image") {
@@ -930,6 +951,7 @@ function gemini(req: Request, resultParts: boolean, foldMidTurnSystem: boolean):
     switch (turn.role) {
       case "system":
         if (!foldMidTurnSystem) throw feature("messages.system");
+        if (reportSystemFolded) req.dropped.add("system_folded");
         for (const part of turn.parts) {
           if (part.kind === "text" && part.text !== "") parts.push({ text: part.text });
         }

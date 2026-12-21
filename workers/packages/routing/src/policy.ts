@@ -194,11 +194,6 @@ function preferenceDocument(p: RoutePreference): Json {
 export interface RoutePreferencePublishOptions {
   /** Currently stored `route_preference` entries; unchanged legacy entries without `expires_at` remain allowed. */
   readonly existing?: Readonly<Record<string, RoutePreference>>;
-  /**
-   * Whether `expires_at` writes are enabled (`ROUTING_POLICY_WRITE_EXPIRES_AT=on`, post-R17).
-   * Defaults to `false` (fail-closed while R16 entries are live).
-   */
-  readonly writeExpiresAt?: boolean;
 }
 
 function sameModelWeights(a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): boolean {
@@ -217,47 +212,12 @@ function sameLegacyPreference(next: RoutePreference, prev: RoutePreference | und
   return next.weight === prev.weight && sameModelWeights(next.models, prev.models);
 }
 
-/** R16 parser's closed top-level member list and `route_preference[*]` member list (`Doc.of` pre-R17). */
-const R16_ROOT_MEMBERS = new Set(["delta", "tau", "unselected_share", "session_idle_ms", "start", "record", "presets", "reference_prices", "route_preference", "relaxed_floor"]);
-const R16_ROUTE_PREFERENCE_MEMBERS = new Set(["weight", "models"]);
-
-/**
- * Verifies that a raw JSON routing policy document uses only members understood by the R16 entry parser
- * (in particular, zero `capacity_aimd` and zero `route_preference[*].expires_at`, even `null`). Used when
- * `ROUTING_POLICY_WRITE_EXPIRES_AT` is `off` so a console PUT can never publish a document that R16 entries
- * reject and fall back to defaults on.
- */
-export function validateR16RoutingPolicyDocument(document: Json): string | null {
-  if (!isObject(document)) return "routing policy: the document must be a JSON object";
-  for (const key of Object.keys(document).sort(compareUtf8)) {
-    if (!R16_ROOT_MEMBERS.has(key)) {
-      return `routing policy: ${key} cannot be published while ROUTING_POLICY_WRITE_EXPIRES_AT is off`;
-    }
-  }
-  const rp = document.route_preference;
-  if (rp !== undefined && isObject(rp)) {
-    for (const id of Object.keys(rp).sort(compareUtf8)) {
-      const stated = rp[id];
-      if (stated !== undefined && isObject(stated)) {
-        for (const member of Object.keys(stated).sort(compareUtf8)) {
-          if (!R16_ROUTE_PREFERENCE_MEMBERS.has(member)) {
-            return `routing policy: route_preference[${JSON.stringify(id)}].${member} cannot be published while ROUTING_POLICY_WRITE_EXPIRES_AT is off`;
-          }
-        }
-      }
-    }
-  }
-  return null;
-}
-
 /**
  * Publish-time validation for manual `route_preference` entries on `PUT /api/v1/ops/routing-policy` (2026-12-17):
  * - Unchanged legacy entries without `expires_at` (matching `options.existing[id]` byte-for-byte) stay allowed so
- *   operators can edit unrelated policy fields while R16 entries are still live.
+ *   operators can edit unrelated policy fields.
  * - Any new or modified entry requires `expires_at` strictly in the future (`> nowMs`) and at most
  *   `MAX_ROUTE_PREFERENCE_TTL_MS` (14 days) from `nowMs`, so manual overrides cannot stay stuck indefinitely.
- * - While `options.writeExpiresAt` is false (default, `ROUTING_POLICY_WRITE_EXPIRES_AT=off`), any entry carrying
- *   `expires_at` is refused so R16 entries never encounter an unknown member.
  * Returns null when valid, else a refusal message matching `routingPolicyOf`'s wording.
  */
 export function validateRoutePreferencePublish(
@@ -266,7 +226,6 @@ export function validateRoutePreferencePublish(
   options: RoutePreferencePublishOptions = {},
 ): string | null {
   const existing = options.existing ?? {};
-  const writeExpiresAt = options.writeExpiresAt ?? false;
   const maxExpiresAtMs = nowMs + MAX_ROUTE_PREFERENCE_TTL_MS;
   for (const id of Object.keys(policy.routePreference).sort(compareUtf8)) {
     const entry = policy.routePreference[id]!;
@@ -275,9 +234,6 @@ export function validateRoutePreferencePublish(
     if (exp === null) {
       if (sameLegacyPreference(entry, existing[id])) continue;
       return `routing policy: ${path} is required when publishing route_preference`;
-    }
-    if (!writeExpiresAt) {
-      return `routing policy: ${path} cannot be published while ROUTING_POLICY_WRITE_EXPIRES_AT is off`;
     }
     if (exp <= nowMs) return `routing policy: ${path} must be in the future`;
     if (exp > maxExpiresAtMs) return `routing policy: ${path} must be at most 14 days from now`;
@@ -331,14 +287,20 @@ export function catalogReferencePrice(pricing: CatalogPricing | null | undefined
 export interface CatalogOfficialPricing extends CatalogPricing {
   readonly input_cache_write?: unknown;
   readonly input_cache_write_1h?: unknown;
-  readonly overrides?: readonly {
-    readonly min_prompt_tokens?: unknown;
-    readonly prompt?: unknown;
-    readonly completion?: unknown;
-    readonly input_cache_read?: unknown;
-    readonly input_cache_write?: unknown;
-    readonly input_cache_write_1h?: unknown;
-  }[] | null;
+  readonly overrides?: readonly CatalogOfficialPricingOverride[] | null;
+}
+
+/** One entry in first-party `official_pricing.overrides` (long-context length tier or UTC time-of-day window). */
+export interface CatalogOfficialPricingOverride {
+  readonly min_prompt_tokens?: unknown;
+  readonly utc_days?: unknown;
+  readonly utc_start?: unknown;
+  readonly utc_end?: unknown;
+  readonly prompt?: unknown;
+  readonly completion?: unknown;
+  readonly input_cache_read?: unknown;
+  readonly input_cache_write?: unknown;
+  readonly input_cache_write_1h?: unknown;
 }
 
 /** USD per token as the catalog writes it, in micro-USD per million tokens (10^12 of them a dollar per token). */
@@ -377,29 +339,299 @@ function optionalCatalogRateFloor(value: unknown): { readonly ok: true; readonly
   return rate === null ? { ok: false } : { ok: true, rate };
 }
 
-/**
- * Parses a first-party `official_pricing` object into all token components (`input`, `output`, `cacheRead`,
- * `cacheWrite`, `cacheWrite1h`, and optional `longContext` tier from `min_prompt_tokens` overrides) in micro-USD
- * per million tokens without Gray's platform fee. Fails closed (`null`) if base `prompt`/`completion` are missing
- * or invalid, or if any stated optional cache/long-context component does not convert.
- */
-export function catalogOfficialPrice(
+const UTC_MINUTES_PER_DAY = 1440;
+const UTC_DAYS_PER_WEEK = 7;
+const UTC_MINUTES_PER_WEEK = UTC_MINUTES_PER_DAY * UTC_DAYS_PER_WEEK; // 10_080
+const UTC_MS_PER_MINUTE = 60_000;
+/** Unix epoch (1970-01-01T00:00:00Z) was Thursday (UTC day 4). */
+const UTC_EPOCH_DAY_OFFSET = 4 * UTC_MINUTES_PER_DAY;
+const ALL_UTC_DAYS: readonly number[] = [0, 1, 2, 3, 4, 5, 6];
+const UTC_WEEKDAY_INDEX: Readonly<Record<string, number>> = {
+  sunday: 0,
+  monday: 1,
+  tuesday: 2,
+  wednesday: 3,
+  thursday: 4,
+  friday: 5,
+  saturday: 6,
+};
+
+interface OfficialRateTuple {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number | null;
+  readonly cacheWrite: number | null;
+  readonly cacheWrite1h: number | null;
+}
+
+interface ParsedOfficialTimeOfDayOverride extends OfficialRateTuple {
+  readonly days: readonly number[];
+  readonly startMinute: number;
+  readonly endMinute: number;
+}
+
+function parseUtcHhmm(raw: unknown, allow2400: boolean): number | null {
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw)) return null;
+  if (raw === 2400) return allow2400 ? UTC_MINUTES_PER_DAY : null;
+  if (raw < 0 || raw > 2359) return null;
+  const hour = Math.floor(raw / 100);
+  const minute = raw % 100;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return hour * 60 + minute;
+}
+
+function parseUtcDays(raw: unknown): readonly number[] | null {
+  if (raw === undefined || raw === null) return ALL_UTC_DAYS;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const seen = new Set<number>();
+  for (const item of raw) {
+    if (typeof item !== "string" || !Object.hasOwn(UTC_WEEKDAY_INDEX, item)) return null;
+    seen.add(UTC_WEEKDAY_INDEX[item]!);
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
+function hasScheduleField(o: CatalogOfficialPricingOverride): boolean {
+  return (
+    (o.utc_days !== undefined && o.utc_days !== null) ||
+    (o.utc_start !== undefined && o.utc_start !== null) ||
+    (o.utc_end !== undefined && o.utc_end !== null)
+  );
+}
+
+function utcWeekMinuteOfMs(atMs: number): number {
+  const epochMinute = Math.floor(atMs / UTC_MS_PER_MINUTE);
+  return (((epochMinute + UTC_EPOCH_DAY_OFFSET) % UTC_MINUTES_PER_WEEK) + UTC_MINUTES_PER_WEEK) % UTC_MINUTES_PER_WEEK;
+}
+
+function matchesOfficialTimeWindow(w: ParsedOfficialTimeOfDayOverride, weekMinute: number): boolean {
+  const day = Math.floor(weekMinute / UTC_MINUTES_PER_DAY);
+  const minuteOfDay = weekMinute % UTC_MINUTES_PER_DAY;
+  if (w.startMinute < w.endMinute) {
+    return minuteOfDay >= w.startMinute && minuteOfDay < w.endMinute && w.days.includes(day);
+  }
+  // Midnight wrap (`startMinute > endMinute`, `endMinute` in 1..1439): [startMinute, 1440) on d and [0, endMinute) on (d + 1) % 7.
+  return (
+    (minuteOfDay >= w.startMinute && w.days.includes(day)) ||
+    (minuteOfDay < w.endMinute && w.days.includes((day + 6) % UTC_DAYS_PER_WEEK))
+  );
+}
+
+function officialRatesEqual(a: OfficialRateTuple, b: OfficialRateTuple): boolean {
+  return (
+    a.input === b.input &&
+    a.output === b.output &&
+    a.cacheRead === b.cacheRead &&
+    a.cacheWrite === b.cacheWrite &&
+    a.cacheWrite1h === b.cacheWrite1h
+  );
+}
+
+function parseOfficialTimeOfDayOverrides(
+  overrides: readonly CatalogOfficialPricingOverride[] | null | undefined,
+  base: OfficialRateTuple,
+):
+  | { readonly ok: true; readonly windows: readonly ParsedOfficialTimeOfDayOverride[] }
+  | { readonly ok: false; readonly reason: string } {
+  if (overrides === undefined || overrides === null) return { ok: true, windows: [] };
+  if (!Array.isArray(overrides)) return { ok: false, reason: "invalid_overrides_container" };
+  if (overrides.length === 0) return { ok: true, windows: [] };
+  const windows: ParsedOfficialTimeOfDayOverride[] = [];
+  for (const o of overrides) {
+    if (o === null || typeof o !== "object") continue;
+    const hasMinPrompt = o.min_prompt_tokens !== undefined && o.min_prompt_tokens !== null;
+    const hasSchedule = hasScheduleField(o);
+    if (hasMinPrompt && hasSchedule) return { ok: false, reason: "mixed_length_and_schedule_override" };
+    if (!hasSchedule) continue;
+
+    const days = parseUtcDays(o.utc_days);
+    if (days === null) return { ok: false, reason: "invalid_utc_days" };
+    const hasStart = o.utc_start !== undefined && o.utc_start !== null;
+    const hasEnd = o.utc_end !== undefined && o.utc_end !== null;
+    if (hasStart !== hasEnd) return { ok: false, reason: "incomplete_utc_window" };
+
+    let startMinute = 0;
+    let endMinute = UTC_MINUTES_PER_DAY;
+    if (hasStart && hasEnd) {
+      const parsedStart = parseUtcHhmm(o.utc_start, false);
+      const parsedEnd = parseUtcHhmm(o.utc_end, true);
+      if (parsedStart === null || parsedEnd === null) return { ok: false, reason: "invalid_utc_hhmm" };
+      startMinute = parsedStart;
+      // Provider schedules write `utc_end: 0` with `utc_start > 0` for midnight end-of-day (24:00 UTC).
+      endMinute = parsedEnd === 0 && startMinute > 0 ? UTC_MINUTES_PER_DAY : parsedEnd;
+      if (startMinute === endMinute) return { ok: false, reason: "empty_utc_window" };
+    }
+
+    if (typeof o.prompt !== "string" || typeof o.completion !== "string") return { ok: false, reason: "invalid_override_rates" };
+    const input = catalogRateFloor(o.prompt);
+    const output = catalogRateFloor(o.completion);
+    if (input === null || output === null || (input === 0 && output === 0)) return { ok: false, reason: "invalid_override_rates" };
+
+    let cacheRead = base.cacheRead;
+    if (o.input_cache_read !== undefined) {
+      const cr = optionalCatalogRateFloor(o.input_cache_read);
+      if (!cr.ok) return { ok: false, reason: "invalid_override_cache_rate" };
+      cacheRead = cr.rate;
+    }
+    let cacheWrite = base.cacheWrite;
+    if (o.input_cache_write !== undefined) {
+      const cw = optionalCatalogRateFloor(o.input_cache_write);
+      if (!cw.ok) return { ok: false, reason: "invalid_override_cache_rate" };
+      cacheWrite = cw.rate;
+    }
+    let cacheWrite1h = base.cacheWrite1h;
+    if (o.input_cache_write_1h !== undefined) {
+      const cw1h = optionalCatalogRateFloor(o.input_cache_write_1h);
+      if (!cw1h.ok) return { ok: false, reason: "invalid_override_cache_rate" };
+      cacheWrite1h = cw1h.rate;
+    }
+
+    windows.push({ days, startMinute, endMinute, input, output, cacheRead, cacheWrite, cacheWrite1h });
+  }
+  return { ok: true, windows };
+}
+
+function parseOfficialBaseAndWindows(
   pricing: CatalogOfficialPricing | null | undefined,
-): Omit<OfficialReferencePriceValues, "source" | "asOfMs"> | null {
+): {
+  readonly base: OfficialRateTuple;
+  readonly windows: readonly ParsedOfficialTimeOfDayOverride[];
+  readonly invalidScheduleReason: string | null;
+} | null {
   if (pricing === null || pricing === undefined) return null;
-  const base = catalogReferencePrice(pricing);
-  if (base === null) return null;
+  const baseRef = catalogReferencePrice(pricing);
+  if (baseRef === null) return null;
   const cw = optionalCatalogRateFloor(pricing.input_cache_write);
   if (!cw.ok) return null;
   const cw1h = optionalCatalogRateFloor(pricing.input_cache_write_1h);
   if (!cw1h.ok) return null;
+  const base: OfficialRateTuple = {
+    input: baseRef.input,
+    output: baseRef.output,
+    cacheRead: baseRef.cacheRead,
+    cacheWrite: cw.rate,
+    cacheWrite1h: cw1h.rate,
+  };
+  const parsed = parseOfficialTimeOfDayOverrides(pricing.overrides, base);
+  if (!parsed.ok) return { base, windows: [], invalidScheduleReason: parsed.reason };
+  return { base, windows: parsed.windows, invalidScheduleReason: null };
+}
+
+/**
+ * Whether `pricing` declares at least one valid UTC time-of-day override (`utc_days`, `utc_start`, or `utc_end`
+ * without `min_prompt_tokens`). Single canonical check shared with `workers/jobs` model-reference caching.
+ */
+export function hasOfficialPriceTimeOfDayOverrides(pricing: CatalogOfficialPricing | null | undefined): boolean {
+  if (pricing === null || pricing === undefined || !Array.isArray(pricing.overrides)) return false;
+  return pricing.overrides.some(
+    (o) =>
+      o !== null &&
+      typeof o === "object" &&
+      (o.min_prompt_tokens === undefined || o.min_prompt_tokens === null) &&
+      hasScheduleField(o),
+  );
+}
+
+/**
+ * Exact next UTC millisecond strictly after `nowMs` (on a whole UTC minute boundary) when the active official-price
+ * tuple resolved by `catalogOfficialPrice(pricing, t)` changes, or `Infinity` when `pricing` has no time-of-day
+ * schedule, `nowMs` is non-finite, or no future boundary alters the effective rate tuple.
+ *
+ * Provider UTC schedules currently carried in `frontend/src/catalog/openrouter-models.json` (`official_pricing.overrides`):
+ * - `minimax/minimax-m3.1-flash` (UTC, every day):
+ *   peak `01:00–15:00 UTC` `$0.15/$0.60/$0.015` per 1M tokens; off-peak `15:00–01:00 UTC` (midnight wrap) `$0.075/$0.30/$0.0075`.
+ * - `deepseek/deepseek-v4.1-flash-1214` (UTC):
+ *   peak Mon–Fri `01:00–04:00 UTC` and `06:00–10:00 UTC` `$0.30/$1.20/$0.006`;
+ *   off-peak Mon–Fri `00:00–01:00`, `04:00–06:00`, `10:00–24:00 UTC` and Sat–Sun all day `$0.15/$0.60/$0.003`.
+ * - `deepseek/deepseek-v4-pro-0813` (UTC):
+ *   peak Mon–Fri `01:00–04:00 UTC` and `06:00–10:00 UTC` `$1.32/$3.96/$0.044`;
+ *   off-peak Mon–Fri `00:00–01:00`, `04:00–06:00`, `10:00–24:00 UTC` and Sat–Sun all day `$0.66/$1.98/$0.022`.
+ */
+export function nextOfficialPriceWindowTransitionMs(
+  pricing: CatalogOfficialPricing | null | undefined,
+  nowMs: number,
+): number {
+  if (!Number.isFinite(nowMs)) return Number.POSITIVE_INFINITY;
+  const parsed = parseOfficialBaseAndWindows(pricing);
+  if (parsed === null || parsed.windows.length === 0) return Number.POSITIVE_INFINITY;
+  const { base, windows } = parsed;
+  const rateAt = (weekMinute: number): OfficialRateTuple => {
+    for (const w of windows) {
+      if (matchesOfficialTimeWindow(w, weekMinute)) return w;
+    }
+    return base;
+  };
+  const currentEpochMinute = Math.floor(nowMs / UTC_MS_PER_MINUTE);
+  const currentWeekMinute =
+    (((currentEpochMinute + UTC_EPOCH_DAY_OFFSET) % UTC_MINUTES_PER_WEEK) + UTC_MINUTES_PER_WEEK) % UTC_MINUTES_PER_WEEK;
+  const currentRates = rateAt(currentWeekMinute);
+
+  let bestDelta = Number.POSITIVE_INFINITY;
+  for (const w of windows) {
+    for (const d of w.days) {
+      const startWm = (d * UTC_MINUTES_PER_DAY + w.startMinute) % UTC_MINUTES_PER_WEEK;
+      const endWm =
+        w.startMinute < w.endMinute
+          ? (d * UTC_MINUTES_PER_DAY + w.endMinute) % UTC_MINUTES_PER_WEEK
+          : (((d + 1) % UTC_DAYS_PER_WEEK) * UTC_MINUTES_PER_DAY + w.endMinute) % UTC_MINUTES_PER_WEEK;
+      for (const boundary of [startWm, endWm]) {
+        const delta = (((boundary - currentWeekMinute) % UTC_MINUTES_PER_WEEK) + UTC_MINUTES_PER_WEEK) % UTC_MINUTES_PER_WEEK;
+        if (delta === 0 || delta >= bestDelta) continue;
+        if (!officialRatesEqual(rateAt(boundary), currentRates)) {
+          bestDelta = delta;
+        }
+      }
+    }
+  }
+  return Number.isFinite(bestDelta) ? (currentEpochMinute + bestDelta) * UTC_MS_PER_MINUTE : Number.POSITIVE_INFINITY;
+}
+
+export interface CatalogOfficialPriceOptions {
+  /** Invoked when a stated UTC time-of-day override fails schedule validation and falls back to the base price. */
+  readonly onInvalidSchedule?: (reason: string) => void;
+}
+
+/**
+ * Single canonical parser for first-party `official_pricing` into all token components (`input`, `output`, `cacheRead`,
+ * `cacheWrite`, `cacheWrite1h`, and optional `longContext` tier from `min_prompt_tokens` overrides) in micro-USD
+ * per million tokens without Gray's platform fee.
+ *
+ * When `nowMs` is provided, resolves active UTC time-of-day overrides (`utc_days`, `utc_start`, `utc_end`, without
+ * `min_prompt_tokens`) at `nowMs` while preserving the canonicalized off-peak base when `nowMs` is omitted or no
+ * window matches. If a stated time-of-day schedule fails validation, notifies `options.onInvalidSchedule` and falls
+ * back to the valid base price so a malformed schedule never silently drops the model's Option C anchor. Fails
+ * closed (`null`) if `nowMs` is non-finite, if base `prompt`/`completion` are missing or invalid, or if any stated
+ * optional cache or long-context override is malformed.
+ */
+export function catalogOfficialPrice(
+  pricing: CatalogOfficialPricing | null | undefined,
+  nowMs?: number,
+  options?: CatalogOfficialPriceOptions,
+): Omit<OfficialReferencePriceValues, "source" | "asOfMs"> | null {
+  if (nowMs !== undefined && !Number.isFinite(nowMs)) return null;
+  const parsed = parseOfficialBaseAndWindows(pricing);
+  if (parsed === null) return null;
+
+  let active: OfficialRateTuple = parsed.base;
+  if (parsed.invalidScheduleReason !== null) {
+    options?.onInvalidSchedule?.(parsed.invalidScheduleReason);
+  } else if (nowMs !== undefined && parsed.windows.length > 0) {
+    const weekMinute = utcWeekMinuteOfMs(nowMs);
+    for (const w of parsed.windows) {
+      if (matchesOfficialTimeWindow(w, weekMinute)) {
+        active = w;
+        break;
+      }
+    }
+  }
 
   let longContext: OfficialReferencePriceLongContext | null = null;
-  if (Array.isArray(pricing.overrides)) {
+  if (Array.isArray(pricing?.overrides)) {
     const lengthOverrides = pricing.overrides.filter(
       (o) =>
         o !== null &&
         typeof o === "object" &&
+        !hasScheduleField(o) &&
         typeof o.min_prompt_tokens === "number" &&
         Number.isSafeInteger(o.min_prompt_tokens) &&
         o.min_prompt_tokens > 0,
@@ -431,11 +663,11 @@ export function catalogOfficialPrice(
   }
 
   return {
-    input: base.input,
-    output: base.output,
-    cacheRead: base.cacheRead,
-    ...(cw.rate === null ? {} : { cacheWrite: cw.rate }),
-    ...(cw1h.rate === null ? {} : { cacheWrite1h: cw1h.rate }),
+    input: active.input,
+    output: active.output,
+    cacheRead: active.cacheRead,
+    ...(active.cacheWrite === null ? {} : { cacheWrite: active.cacheWrite }),
+    ...(active.cacheWrite1h === null ? {} : { cacheWrite1h: active.cacheWrite1h }),
     ...(longContext === null ? {} : { longContext }),
   };
 }
@@ -634,7 +866,7 @@ function read(document: Json, version: number): RoutingPolicy {
   const relaxedFloor = relaxedFloorOf(root.member("relaxed_floor"), defaults.relaxedFloor);
   // Forward-compatible R17 parser slot (2026-12-17): accept-and-ignore optional `capacity_aimd`
   // (`null` or object) so Stage 2 AIMD activation needs no extra entry release; routing behavior
-  // is unchanged here and `R16_ROOT_MEMBERS` still excludes it while R16 entries serve.
+  // is unchanged here.
   const capacityAimd = root.get("capacity_aimd");
   if (capacityAimd !== undefined && capacityAimd !== null && !isObject(capacityAimd)) {
     throw refused("capacity_aimd must be null or an object");

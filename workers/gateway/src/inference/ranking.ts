@@ -115,6 +115,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   const congestionActive = isCongestionModeActive(congestionMode, sessionDeclined);
   const drawFactors = congestionActive ? null : (run.deps.declines ?? isolateDeclines()).factors(routes.map((r) => r.record), rankedAt);
   const declineRates = congestionActive ? (run.deps.softCapacity ?? isolateSoftCapacity()).declineRates(routes.map((r) => r.record), rankedAt) : null;
+  const hasCrossProtocol = run.facts.mixedPool !== null && routes.some((r) => r.record.protocol !== protocol);
   const strict: UtilityAsk = {
     params: rankedParams(run),
     policy,
@@ -125,6 +126,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
     generative: true,
+    ...(hasCrossProtocol ? { clientProtocol: protocol } : {}),
     ...(congestionMode === "off"
       ? drawFactors === null
         ? {}
@@ -166,10 +168,13 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // Do not refresh the session TTL before an attempt actually commits or answers: a pre-dial decline or skipped route
   // must never extend a dead pin (`commit` and `endAttempt` refresh once the pinned route serves).
   run.routing.utilityAsk = { ...ask, sessionHit: run.routing.sessionHit };
-  let ranking = await rankUtility(snapshot, sizedRoutes, utilityRoutes, run.routing.utilityAsk, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
+  // A ModelTrace fingerprint probe is no recovery probe (its shard leases it none, @gray/endpoint `acquireExempt`): it
+  // takes no lease of this isolate either, which would keep the route's probe from the request it is for.
+  const probe = !run.caller.fingerprintCheck;
+  let ranking = await rankUtility(snapshot, sizedRoutes, utilityRoutes, run.routing.utilityAsk, requestKey, rankedAt, rests, stream, probe, run.rankRegionOf, feedAt);
   // The preset's own floor and another constraint both leave no route: the refusal names the other one (`floorHidesRefusal`).
   if (floorHidesRefusal(ranking, relaxed, run.routing.routingStated.minAvailability)) {
-    const again = await rankUtility(snapshot, sizedRoutes, utilityRoutes, unflooredAsk(run.routing.utilityAsk), requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
+    const again = await rankUtility(snapshot, sizedRoutes, utilityRoutes, unflooredAsk(run.routing.utilityAsk), requestKey, rankedAt, rests, stream, probe, run.rankRegionOf, feedAt);
     if (!again.ok) ranking = again;
   }
   const weightOf = (rankKey: string) => {
@@ -230,7 +235,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // its likely 402 would hold the half-open route's one probe from a paying request until then.
   const unfunded = run.facts.privatePoolId === null && (run.deps.unfunded ?? isolateUnfunded()).marked(key.workspaceId, clock());
   const probeLeases = routeProbeLeases(snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt, { ceilingMs: cfg.endpointProbeCeilingSeconds * 1000, paused: (key, at) => warmCarryPaused(sessions, key, at) });
-  const leases = unfunded ? withoutNewProbes(probeLeases) : probeLeases;
+  const leases = unfunded || !probe ? withoutNewProbes(probeLeases) : probeLeases;
   const ordered = await orderPlan<AdmittedRoute<Route>>(order, new Map(kept.map((r) => [r.record.endpointId, r])), steered, preference, leases, clock(), requestKey);
   await run.routing.heldProbe.hold(ordered.leased, leases, requestKey);
   // Why the plan's head is first and the probe it leased, for the record (docs/utility-routing.md "Evidence"), as the
@@ -267,9 +272,11 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // with the plan's reasons for it, as the server's admission names them; without the formula's evidence, the
   // ranker's.
   const spilloverKeys = new Set(formula?.evidence.spillover?.keys ?? []);
+  const routeProtocolOf = (rankKey: string) => utilityRoutes.routes.find((r) => r.key === rankKey)?.protocol ?? protocol;
+  const translatedEndpoints = new Set(routes.filter((r) => r.record.protocol !== protocol).map((r) => r.record.endpointId));
   run.admitting.routingCandidates =
     formula === null
-      ? candidatesOf(ranking.result, ordered.steeredRoutes)
+      ? candidatesOf(ranking.result, ordered.steeredRoutes, translatedEndpoints)
       : utilityCandidates(
           formula.evidence,
           plan.map((r) => rankKeyOf(r.record, stream, rankRegion(run, r.record))),
@@ -287,6 +294,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
               drawFactor: drawFactors?.get(endpointOf(rankKey)) ?? 1,
               spillover: spilloverKeys.has(rankKey),
               declineRate: declineRates?.get(endpointOf(rankKey)) ?? 0,
+              translated: routeProtocolOf(rankKey) !== protocol,
             }),
         );
   // The routing record's facts (request-routing.ts): the plan, the session record ranked with (its provider's supplier
@@ -299,8 +307,9 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     relaxed: run.routing.floorRelaxed !== null,
   });
   // Every route rests or cools down (ranking left them all out for it): the client is told the soonest one may
-  // serve, as the server's admission tells it when ranking leaves no route (`recovery_refusal`).
-  if (plan.length === 0 && (ranking.result.cooldownUntilMs !== undefined || ranking.result.awaitedProbeUntilMs !== undefined)) {
+  // serve, as the server's admission tells it when ranking leaves no route (`recovery_refusal`). A request that takes no
+  // probe is refused so where one is due too; nothing says when that probe will have closed the circuit.
+  if (plan.length === 0 && (ranking.result.cooldownUntilMs !== undefined || ranking.result.awaitedProbeUntilMs !== undefined || (!probe && order.due.length > 0))) {
     const excludedKeys = new Set((formula?.evidence.routes ?? []).filter((e) => e.excludedBy !== null).map((e) => e.key));
     for (const r of routes) {
       const key = rankKeyOf(r.record, stream, rankRegion(run, r.record));
@@ -318,8 +327,10 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // shard lease a permit and hand it back. The main lane keeps asking beside admission.
   // The workspace's home region, before any permit is asked for: a snapshot without it refuses the request.
   const home = workspaceHome(snapshot, key.workspaceId);
-  // Nor does it ask the head's permit beside admission: dispatch asks one once it is admitted.
-  const headPermit = head === null || run.lane !== null || unfunded ? null : acquire(run, head, requestKey, bodyRead, answerBudget, { first: true });
+  // Nor does it ask the head's permit beside admission: dispatch asks one once it is admitted. Nor does a ModelTrace
+  // fingerprint probe: refused at once by admission, it would be answered while the place it asked for is still to come,
+  // and its permit is the root's word that the route's circuit is closed now (2026-12-19).
+  const headPermit = head === null || run.lane !== null || unfunded || !probe ? null : acquire(run, head, requestKey, bodyRead, answerBudget, { first: true });
   return { routes: sizedRoutes, plan, kept, afterDecline, head: headPermit, home };
 }
 
@@ -371,6 +382,7 @@ export function modelRoutingFacts(
     regionOf: (key) => routes.find((r) => rankKeyOf(r.record, stream, rankRegion(run, r.record)) === key)?.record.serviceRegion ?? null,
     eligible: routes.length,
     feedAvailable: u.feedAvailable,
+    ...(run.facts.mixedPool !== null && routes.some((r) => r.record.protocol !== run.protocol) ? { clientProtocol: run.protocol } : {}),
     ...outcome,
   });
 }

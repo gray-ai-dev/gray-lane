@@ -212,6 +212,27 @@ export const EXPLORE_MAX_PRICE_MULTIPLE = 1.05;
  */
 export const EXPLORE_MIN_AVAILABILITY = 0.8;
 
+/**
+ * Minimum utility-equivalent savings required for a cross-protocol translated route to outrank a native route
+ * (2026-12-21, 3%): when a native route's utility is within 3% of (or better than) the best translated route,
+ * native leads 100% of the draw window so requests skip translation CPU and heap overhead on near-ties.
+ */
+export const TRANSLATION_NATIVE_SAVINGS_THRESHOLD = 0.03;
+
+/**
+ * Natural-log utility penalty subtracted from cross-protocol translated routes whenever both native and translated
+ * candidates compete in the same pool (`-ln(1 - 0.03)`). At equal speed and availability, a translated route priced
+ * at `0.97 * c_native` ties native (native wins); anything strictly cheaper (`< 0.97 * c_native`) beats native.
+ */
+export const TRANSLATION_PENALTY_LN_U = -Math.log(1 - TRANSLATION_NATIVE_SAVINGS_THRESHOLD);
+
+/**
+ * Candidate reason recorded on `routing_candidates[].reasons` (`gray.requests_v2.routing_candidates`) whenever a
+ * ranked candidate route serves on an upstream protocol different from the client request protocol (PR #3242,
+ * 2026-12-21).
+ */
+export const TRANSLATED_CANDIDATE_REASON = "translated" as const;
+
 export interface StartRules {
   readonly discount: number;
   readonly quantile: number;
@@ -511,6 +532,12 @@ export interface UtilityInput {
    * keyed by `endpointId`. Absent endpoints (or null / omitted map) have `p_decline = 0`.
    */
   readonly declineRates?: ReadonlyMap<string, number> | null;
+  /**
+   * Client API protocol when ranking a mixed-protocol pool containing both native (`route.protocol === clientProtocol`)
+   * and cross-protocol translated routes (`route.protocol !== clientProtocol`). Omitted (or when all candidates share
+   * one protocol): no translation penalty applies and ranking stays bit-for-bit identical to single-protocol mode.
+   */
+  readonly clientProtocol?: string;
 }
 
 /** One candidate's part of the evidence. */

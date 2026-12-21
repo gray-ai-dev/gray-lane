@@ -5,7 +5,7 @@
 import { dispatchRoute, type AdmittedRoute } from "../route-admission.ts";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { DECLINE_REST_MAX_BACKOFF_MS } from "@gray/endpoint";
-import { type RetryConfig, clientRetrying, stopOfSkip } from "@gray/errors";
+import { ApiError, type RetryConfig, clientRetrying, stopOfSkip } from "@gray/errors";
 import { DECLINE_SPILLOVER_REASON, isCongestionModeActive, ROUTING_DISPATCH_SHARD_PATTERN } from "@gray/routing";
 import { accountBlockIsolate, blockGates } from "../account-blocks.ts";
 import { type StreamTimers, platformTimers } from "../client.ts";
@@ -16,6 +16,7 @@ import { settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
 import { rankKey, shardRestView } from "../rests.ts";
 import { type Route, type UtilityAsk, afterDeclineAsk, estimateOf, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
+import { withoutNewProbes } from "../unfunded.ts";
 import { EARLY_PROBE_REASON, earlyProbeRoute } from "./early-probe.ts";
 import { MAX_CANDIDATES } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
@@ -49,6 +50,10 @@ export interface DispatchEnvRun extends BodyLimitsRun {
  * bridge, 0.18 s warm) then waited what was left, tens of milliseconds, was passed over as `capacity`, and D131's one
  * repeat was refused for the spent pre phase: 503 `provider_capacity_or_quote_unavailable` with no attempt, and the
  * request seconds later was served. The main lane keeps the pre phase's bound: its objects are a call away.
+ *
+ * A ModelTrace fingerprint probe waits for its shard's answer for as long as it has for its own (2026-12-19): a place it
+ * stopped waiting for may come once it was answered. With none by then, or a call that failed, whether it has a place is
+ * not known: it asks for no other, and ends as an error of Gray's own, which the console takes for no end of it.
  */
 export async function acquire(
   run: DispatchEnvRun,
@@ -78,7 +83,8 @@ export async function acquire(
   // shard did not answer (not a cold pass: no repeat). In the lane the wait is its own bound, ENDPOINT_ACQUIRE_WAIT_MS
   // within the time for an answer, never what the pre phase left (see above).
   const capMs = Math.max(1, Math.min(cfg.endpointAcquireWaitMs, budgetMs));
-  const waitMs = run.lane !== null ? capMs : run.budget.preWait(capMs);
+  const onePlace = run.caller.fingerprintCheck;
+  const waitMs = onePlace ? Math.max(1, budgetMs) : run.lane !== null ? capMs : run.budget.preWait(capMs);
   if (waitMs === 0) return { ok: false, reason: "unanswered", retryAfterMs: null, borrowing: false, shardChoice: options.shard ?? (await shardFor(run.deps.endpointCounts, route.record.capacityKey, run.deps.region, requestKey, index)) };
   // The attempt's rank key (`rank_key`, of the request's stream): a failure rest covering it refuses a first call
   // to it at the shard, an answer at it ends the rests on it, and a failure of it rests it (`restRoute`).
@@ -103,6 +109,9 @@ export async function acquire(
     ...(options.shard === undefined ? {} : { shard: options.shard }),
     ...(options.awaitLease === true ? { awaitLease: true } : {}),
     ...(options.afterDecline === true ? { afterDecline: true as const } : {}),
+    // A ModelTrace fingerprint probe tells its route's health nothing, is no recovery probe, and goes out only where the
+    // route's circuit is closed at its root.
+    ...(run.caller.fingerprintCheck ? { healthExempt: true as const } : {}),
     restKey,
     stream: run.facts.stream === true,
     // The request's snapshot: a shard holding no permits checks a view it would refuse on when this is newer than its last check.
@@ -114,6 +123,7 @@ export async function acquire(
   if (run.lane !== null && run.log.attempts.length === 0) {
     run.admitting.bridgeAcquireMs += Math.max(0, clock() - acquireStart);
   }
+  if (onePlace && !acquired.ok && acquired.reason === "unanswered" && acquired.methodMissing !== true) throw new ApiError(500, "internal_error");
   if (acquired.ok) run.admitting.permitRests.set(permitKey(acquired.permit), { key: restKey, rests: acquired.rests ?? [] });
   // What the shard's view holds at the route, which ranking reads (`shardRestView`), under the request's snapshot; a
   // shard that did not answer said nothing.
@@ -229,7 +239,7 @@ export function shardLabelOf(shard: ShardChoice | null | undefined, fallbackRegi
   return ROUTING_DISPATCH_SHARD_PATTERN.test(label) ? label : undefined;
 }
 
-export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, prepared: Prepared, head: { permit: Promise<HeadPermit> | null }, answerDeadline: number, deadline: number): DispatchEnv<Acquired, RepeatTicket> {
+export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, prepared: Prepared, head: { permit: Promise<HeadPermit> | null }, answerDeadline: number, deadline: number, buildNative?: () => Prepared): DispatchEnv<Acquired, RepeatTicket> {
   const { cfg, clock } = run.deps;
   const requestKey = run.caller.requestKey!;
   // Structured permit refusal captured in `acquire` / `circuitOf` and consumed by the immediately following
@@ -327,7 +337,9 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       // After a relay's decline the routes only the preset's floor left out may serve (`DispatchPlan.afterDecline`): that
       // floor relaxes over the routes left when none of them passes it, whether or not admission relaxed it.
       const ask = rerankAsked === null || u === null ? rerankAsked : afterDeclineAsk(rerankAsked, presetFloor(run), d.tried.declinedAttempts > 0, u, rests, rankedAt);
-      const ranking = u === null || ask === null ? { ok: true as const, ...(await rankDetailed(o.snapshot, remaining, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt)) } : await rankUtility(o.snapshot, remaining, u, ask, requestKey, rankedAt, rests, stream, true, run.rankRegionOf, feedAt);
+      // A ModelTrace fingerprint probe takes no recovery probe here either, as at admission (ranking.ts).
+      const probe = !run.caller.fingerprintCheck;
+      const ranking = u === null || ask === null ? { ok: true as const, ...(await rankDetailed(o.snapshot, remaining, requestKey, rankedAt, rests, stream, probe, run.rankRegionOf, feedAt)) } : await rankUtility(o.snapshot, remaining, u, ask, requestKey, rankedAt, rests, stream, probe, run.rankRegionOf, feedAt);
       run.routing.ranked = rankedWith(o.snapshot, rankedAt, feedAt);
       // The failover's own estimates of the routes it ranks, none where it read none (r29).
       noteEstimates(run.routing.estimates, remaining, u, stream, run.rankRegionOf);
@@ -349,7 +361,8 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       // The issuer's routes left hold another route's probe back, and take the one the ranking leased when every route
       // left is open, as at admission.
       const issuer = { routes: new Set(kept.filter((r) => run.facts.issuedRoutes.has(r.record.endpointId)).map((r) => r.record.endpointId)), away: (r: Route) => run.routing.steeredAway.has(r.record.operator) };
-      const leases = routeProbeLeases(o.snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt);
+      const probeLeases = routeProbeLeases(o.snapshot, clock(), kept, run.facts.stream === true, run.rankRegionOf, feedAt);
+      const leases = probe ? probeLeases : withoutNewProbes(probeLeases);
       const leased = await settleHead(leases, planPreference<Route>(run.routing.preference), order.leased, null, order.due, false, issuer, left, ranked, requestKey, clock());
       // The re-ranked head's lease is the request's until its attempt goes, as the plan's head's (review r17-gateway-2
       // finding 11): a request that ends first gives it back.
@@ -361,7 +374,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         // constraints and price cap at admission; the acquire below still checks the admitted bound.
         const early = earlyProbeRoute({
           declined: d.tried.declinedAttempts > 0,
-          spent: d.earlyProbeUsed,
+          spent: d.earlyProbeUsed || !probe,
           remaining,
           resting: (r) => rests(rankKeyOf(r.record, stream, rankRegion(run, r.record)), rankedAt) !== undefined,
         });
@@ -404,6 +417,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         // `rerank()`, so give it the request's one `early_probe_after_decline` once no other untried candidate remains
         // (2026-12-19, matching `rerank`'s `earlyProbeRoute` contract).
         if (
+          !run.caller.fingerprintCheck &&
           d.tried.declinedAttempts > 0 &&
           !d.hasNonDeclinedAttempt() &&
           d.otherCandidates().length === 0 &&
@@ -459,14 +473,34 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       return null;
     },
     // A route sent the originals of the client's tool-call handles gets a body longer than the client sent: one
-    // past its API's request limit is passed over without an attempt (`Attempts::admits`).
-    admits: async (route) => ((await overRequestLimit(run, o, prepared, route)) ? "request_body_limit" : null),
+    // past its API's request limit is passed over without an attempt (`Attempts::admits`). On a mixed-protocol plan,
+    // lazily materializes the route's protocol (evicting any prior translation) and checks capability & hold bounds
+    // before acquiring an endpoint permit.
+    admits: async (route) => {
+      const pool = run.facts.mixedPool;
+      if (pool !== null && buildNative !== undefined) {
+        const built = pool.prepareForRoute(run, o, route, buildNative);
+        if (!built.ok) return built.skipLabel;
+        const prevT = run.facts.translation;
+        const prevCap = run.facts.translationCap;
+        pool.activateForAttempt(run, built.state);
+        const over = await overRequestLimit(run, o, built.state.prepared, route);
+        if (over) {
+          run.facts.translation = prevT;
+          run.facts.translationCap = prevCap;
+          return "request_body_limit";
+        }
+        return null;
+      }
+      return (await overRequestLimit(run, o, prepared, route)) ? "request_body_limit" : null;
+    },
     // The confidential lane's relay policy runs after the route is chosen and before its permit (design v2 §C.5,
     // B7). A relay without an accepted policy is passed over, exactly like one whose scheduler has no account (F2
     // D7); a non-allow outcome is the lane's one 403 and stops the request: no other relay, no other model.
     policy: async (route) => {
       if (run.lane === null) return { kind: "go" };
-      const step = await lanePolicyStep(run, o, prepared, route, answerDeadline);
+      const attemptPrepared = run.facts.mixedPool?.stateFor(route.record.protocol)?.prepared ?? prepared;
+      const step = await lanePolicyStep(run, o, attemptPrepared, route, answerDeadline);
       if (step.kind === "pass") return { kind: "pass", label: step.label ?? "lane_policy_unavailable" };
       if (step.kind === "stop") return { kind: "stop", stop: step.stop, ...(step.error === undefined ? {} : { error: step.error }) };
       return { kind: "go" };
@@ -475,7 +509,8 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       pendingPermitSkip = null;
       if (!dispatchRoute(run, o.snapshot, route)) return { ok: false, label: "route_inactive" };
       // Failover never moves above the admitted bound or outside the reserved supplier-rate envelope.
-      if (!withinBound(route, o.bound)) return { ok: false, label: "price_above_bound" };
+      const fitsBound = run.facts.mixedPool !== null ? run.facts.mixedPool.withinAdmittedBound(route, o.bound) : withinBound(route, o.bound);
+      if (!fitsBound) return { ok: false, label: "price_above_bound" };
       if (run.facts.privatePricingSession !== null && !run.facts.privatePricingSession.allowsFailoverQuote(route.record.quote)) {
         return { ok: false, label: "price_above_bound" };
       }
@@ -583,6 +618,12 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     // The second opinion's gate is the endpoint shard's, checked when the repeat reserves its place.
     secondOpinion: () => true,
     retryTicket: async (target, choice, waitMs, cost) => {
+      // A fingerprint probe's repeat asks for its place once the last one is back (one-place.ts): waited for while its
+      // client is there and the repeat may still be sent, and past that nothing is asked for.
+      if (run.io.lastBack !== undefined) {
+        if (!(await wait(run, answerDeadline - waitMs - clock(), run.io.lastBack()))) return { ok: false, stop: "client_left" };
+        if (clock() + waitMs >= answerDeadline) return { ok: false, stop: "deadline" };
+      }
       // A repeat's place is asked for within the pre phase on the main gateway; on the confidential lane it gets its
       // own ENDPOINT_ACQUIRE_WAIT_MS bound within the answer deadline, matching `acquire` above.
       const reserveCap = Math.max(1, Math.min(cfg.endpointAcquireWaitMs, answerDeadline - clock()));
@@ -605,6 +646,8 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         holdMs: waitMs + cfg.endpointAcquireWaitMs,
         gate: choice.repeat.kind === "second_opinion" && signature !== undefined ? { signature, status: choice.outcome.status ?? 0, code: choice.outcome.code ?? null } : null,
         waitMs: reserveWait,
+        // A place that came after it stopped waiting is another request's at once, not once its hold ends.
+        ...(run.caller.fingerprintCheck ? { late: (p: Promise<unknown>) => run.ctx.waitUntil(p) } : {}),
         timers: run.deps.permitTimers,
         // The repeat's circuit is its rank key's, as its permit's is (`acquire`): a key in recovery takes no repeat.
         restKey: await rankKey(target.record, rankRegion(run, target.record), run.facts.stream === true),
@@ -628,8 +671,8 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
   };
 }
 
-/** Waits `ms`; false when the client left meanwhile. */
-export async function wait(run: DispatchEnvRun, ms: number): Promise<boolean> {
+/** Waits `ms`, or until `sooner` settles; false when the client left meanwhile. */
+export async function wait(run: DispatchEnvRun, ms: number, sooner?: Promise<unknown>): Promise<boolean> {
   const timers = streamTimers(run);
   let timer: unknown = null;
   let unsubscribe: () => void = () => {};
@@ -638,6 +681,7 @@ export async function wait(run: DispatchEnvRun, ms: number): Promise<boolean> {
   if (running) run.budget.pause();
   const done = await Promise.race([
     new Promise<true>((resolve) => (timer = timers.setTimeout(() => resolve(true), Math.max(0, ms)))),
+    ...(sooner === undefined ? [] : [sooner.then(() => true as const)]),
     new Promise<false>((resolve) => (unsubscribe = run.presence.onLeave(() => resolve(false)))),
   ]);
   if (running) run.budget.resume();

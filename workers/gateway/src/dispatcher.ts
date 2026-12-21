@@ -340,8 +340,30 @@ export function noAttemptError(stop: Stop, heldOffBy: AccountBlock | null, model
  */
 export const PROVIDER_AT_CAPACITY = "provider_at_capacity";
 
+/**
+ * 503 a request no route could take is told when every candidate route passed over was refused because its
+ * attested external upstream failed verification, pin matching, anchor availability, or quarantine checks.
+ */
+export const ATTESTED_UPSTREAM_UNAVAILABLE = "attested_upstream_unavailable";
+
+/**
+ * Retry delay for `503 attested_upstream_unavailable`: the entry re-checks an attested upstream roughly
+ * every 10 s, so 30 s lets callers back off cleanly while verification or pin refreshes recover
+ * (`docs/api-errors.md`).
+ */
+export const ATTESTED_UPSTREAM_RETRY_AFTER_S = 30n;
+
 /** The skip labels that say a route's quote changed or went away (withdrawn, or priced above the request's admitted bound). */
 export const QUOTE_SKIPS: ReadonlySet<string> = new Set(["route_inactive", "price_above_bound"]);
+
+/** The skip labels that say an attested external upstream route was refused before any dial. */
+export const ATTESTED_REFUSAL_SKIPS: ReadonlySet<string> = new Set([
+  "route_anchors_unverified",
+  "attested_refuse_unverified",
+  "attested_refuse_pin_mismatch",
+  "attested_refuse_equivocated_quarantined",
+  "attested_refuse_translation_unsupported",
+]);
 
 /**
  * Formats a Bedrock Converse encoder refusal JSON pointer (e.g. `"/text/format/type"`, `"/tools/0/type"`) into
@@ -377,12 +399,15 @@ export function bedrockUnsupportedError(paramPointer: string): ApiError {
 /**
  * What a request no route could take is told (`noRouteError`): 400 `unsupported_parameter` when every candidate
  * route was refused by the Amazon Bedrock Converse encoder (`Dispatcher.bedrockUnsupportedParam`); 503
+ * `attested_upstream_unavailable` with `Retry-After: 30` (`ATTESTED_UPSTREAM_RETRY_AFTER_S`) when every route
+ * passed over was an attested external upstream refused before dialing (`Dispatcher.attestedRefusedOnly`); 503
  * `supplier_quote_unavailable` with no `Retry-After` when every route passed over was passed for its quote
  * (`Dispatcher.quoteChangedOnly`); otherwise 503 `provider_at_capacity` with the wait `noRouteRetryAfter` names.
  */
 export function noRouteError(d: Dispatcher, cfg: { readonly endpointReportMs: number }, rebuildingMs: number | null = null, recoveryMs: number | null = null): ApiError {
   const unsupportedParam = d.bedrockUnsupportedParam();
   if (unsupportedParam !== null) return bedrockUnsupportedError(unsupportedParam);
+  if (d.attestedRefusedOnly()) return new ApiError(503, ATTESTED_UPSTREAM_UNAVAILABLE).withRetryAfter(ATTESTED_UPSTREAM_RETRY_AFTER_S);
   if (d.quoteChangedOnly()) return new ApiError(503, "supplier_quote_unavailable");
   return noRouteRetryAfter(new ApiError(503, PROVIDER_AT_CAPACITY), d, cfg, rebuildingMs, recoveryMs);
 }
@@ -575,7 +600,9 @@ export class Tried {
   bedrockUnsupportedParam: string | null = null;
   /** A route was passed over for its quote (`QUOTE_SKIPS`) since the last failure (`Dispatcher.quoteChangedOnly`). */
   quotePassed = false;
-  /** A route was passed over for any other reason since the last failure, a size or account block aside (`Dispatcher.quoteChangedOnly`). */
+  /** A route was passed over because its attested upstream failed verification or pinning (`ATTESTED_REFUSAL_SKIPS`) since the last failure (`Dispatcher.attestedRefusedOnly`). */
+  attestedRefusedPassed = false;
+  /** A route was passed over for any other reason since the last failure, a size or account block aside (`Dispatcher.quoteChangedOnly`, `Dispatcher.attestedRefusedOnly`). */
   otherPassed = false;
   /** Why the routes passed over since the last failure were not sent the request (`Tried::skipped`). */
   lastSkip: string | null = null;
@@ -683,7 +710,8 @@ export class Tried {
    */
   skipped(label: string, pool: string | null): void {
     if (QUOTE_SKIPS.has(label)) this.quotePassed = true;
-    else if (label !== BEDROCK_REQUEST_UNSUPPORTED && label !== "account_block" && label !== "request_body_limit") this.otherPassed = true;
+    else if (ATTESTED_REFUSAL_SKIPS.has(label)) this.attestedRefusedPassed = true;
+    else if (label !== "capacity" && label !== BEDROCK_REQUEST_UNSUPPORTED && label !== "account_block" && label !== "request_body_limit") this.otherPassed = true;
     const weight = (l: string) => (l === "account_block" ? 0 : l === "request_body_limit" ? 1 : 2);
     if (this.lastSkip === null || weight(label) >= weight(this.lastSkip)) {
       this.lastSkip = label;
@@ -1819,12 +1847,24 @@ export class Dispatcher {
 
   /**
    * Whether, before any attempt was sent, every route passed over was passed for its quote (`QUOTE_SKIPS`): withdrawn,
-   * or priced above the request's admitted bound, with no route full, resting, left out for its circuit, or at a shard
-   * that did not answer. The request is then told the price changed (`noRouteError`), not that providers are full.
+   * or priced above the request's admitted bound, with no route full, resting, left out for its circuit, refused for
+   * attestation, or at a shard that did not answer. The request is then told the price changed (`noRouteError`), not
+   * that providers are full.
    */
   quoteChangedOnly(): boolean {
     const t = this.tried;
-    return t.attempts === 0 && t.quotePassed && !t.otherPassed && t.capacityPassed.size === 0 && t.bedrockUnsupportedPassed.size === 0 && !t.circuitPassed && !this.shardsUnanswered();
+    return t.attempts === 0 && t.quotePassed && !t.attestedRefusedPassed && !t.otherPassed && t.capacityPassed.size === 0 && t.bedrockUnsupportedPassed.size === 0 && !t.circuitPassed && !this.shardsUnanswered();
+  }
+
+  /**
+   * Whether, before any attempt was sent, every route passed over was an attested external upstream refused before
+   * dialing (`ATTESTED_REFUSAL_SKIPS`), with no route full, resting, left out for its circuit, passed for its quote,
+   * or at a shard that did not answer. The request is then told `503 attested_upstream_unavailable` (`noRouteError`),
+   * not `provider_at_capacity`.
+   */
+  attestedRefusedOnly(): boolean {
+    const t = this.tried;
+    return t.attempts === 0 && t.attestedRefusedPassed && !t.quotePassed && !t.otherPassed && t.capacityPassed.size === 0 && t.bedrockUnsupportedPassed.size === 0 && !t.circuitPassed && !this.shardsUnanswered();
   }
 
   /**
@@ -1840,6 +1880,7 @@ export class Dispatcher {
       t.bedrockUnsupportedPassed.size === 0 ||
       t.bedrockUnsupportedPassed.size !== t.passed.size ||
       t.quotePassed ||
+      t.attestedRefusedPassed ||
       t.otherPassed ||
       t.capacityPassed.size > 0 ||
       t.circuitPassed ||
@@ -2156,6 +2197,7 @@ export class Dispatcher {
     tried.bedrockUnsupportedPassed.clear();
     tried.bedrockUnsupportedParam = null;
     tried.quotePassed = false;
+    tried.attestedRefusedPassed = false;
     tried.otherPassed = false;
     this.replacedSent = null;
     this.stalled.clear();

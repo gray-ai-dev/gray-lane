@@ -497,7 +497,8 @@ export function record(
       content: result,
       service: run.deps.service,
       gauge,
-      evidence: run.facts.privatePoolId !== null ? null : (run.traffic?.buffer.wire() ?? null),
+      // A ModelTrace fingerprint probe says nothing of its route's health, here as at its shard.
+      evidence: run.facts.privatePoolId !== null || run.caller.fingerprintCheck ? null : (run.traffic?.buffer.wire() ?? null),
       delivery,
       laneLog: run.lane === null ? null : laneSafeLog,
     });

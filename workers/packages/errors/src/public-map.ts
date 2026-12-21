@@ -11,6 +11,7 @@ export const PUBLIC_ERROR_CODE_SET = [
   "api_key_expired",
   "api_key_forbidden",
   "api_key_revoked",
+  "attested_upstream_unavailable",
   "client_cancelled",
   "client_not_accepted",
   "context_length_exceeded",

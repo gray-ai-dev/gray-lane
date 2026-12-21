@@ -1,5 +1,5 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { asNumber, bridgeCall, laneEventsDtoOf, laneIndexMessageDtoOf, lanePointsDtoOf, laneServiceEventsDtoOf, RECORDS_TARGET, withoutConnReused } from "@gray/lane-wire";
+import { asNumber, bridgeCall, laneEventsDtoOf, laneIndexMessageDtoOf, lanePointsDtoOf, laneServiceEventsDtoOf, RECORDS_TARGET, rowHealthExempt, withoutConnReused } from "@gray/lane-wire";
 import { deliveredImagesOf, type RouteAttempt } from "@gray/request-index";
 import type { RequestIndexMessage, Sinks } from "../../sinks.ts";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
@@ -264,8 +264,11 @@ export class RemoteSinks extends BridgeClient implements Sinks {
    * speed (docs/live-speed.md); then without `checks`, so they are indexed with the record as an entry before the word
    * wrote it. Each is tried once, since rows sent again carry nothing left of it to take out: a document refused for
    * another reason throws. Each downgrade is counted (`downgrades`) and said in one line naming the member, never a value.
+   *
+   * A ModelTrace fingerprint probe's row goes by `#sendWhole` instead.
    */
   async sendIndex(message: RequestIndexMessage): Promise<void> {
+    if (message.rows.some(rowHealthExempt)) return this.#sendWhole(message);
     try {
       await this.#sendIndex(message);
     } catch (error) {
@@ -274,6 +277,32 @@ export class RemoteSinks extends BridgeClient implements Sinks {
       this.#downgrades += 1;
       this.#log({ level: "warn", event: "lane_index_downgraded", reason: without.downgrade });
       await this.sendIndex(without.message);
+    }
+  }
+
+  /**
+   * A ModelTrace fingerprint probe's row (`rowHealthExempt`) loses nothing to a 400, whatever the bridge refused it for: an
+   * older one that does not read the mark, or one of this version whose read of the body broke off. Without its mark
+   * gray-jobs would count its attempts for their route, and without its attempts their detail would be gone for good,
+   * since the first row of a request is the one that stays.
+   *
+   * So the same message goes again at once, as often as any other row like it goes again without a member: `ordinary` is
+   * that row, kept to count by and never sent. How often follows from the members the row has (`withoutRefused`), not from
+   * how the request ended. The repeats are on the connection this send holds, and each is a bridge call like any other,
+   * with a call's whole time (LANE_BRIDGE_CALL_MS). So a send whose every call is slow may take longer than one call, and
+   * longer than the request is counted after its answer (REQUEST_TAIL_MAX_MS, ../entry-role.ts `hold`), as an ordinary
+   * row's may. A row refused each time fails as at any other refusal, and the request's record sends it again after a wait
+   * while its window has room (../../sinks.ts `deliverIndex`).
+   */
+  async #sendWhole(message: RequestIndexMessage): Promise<void> {
+    for (let ordinary = message; ; ) {
+      try {
+        return await this.#sendIndex(message);
+      } catch (error) {
+        const without = withoutRefused(error, ordinary);
+        if (without === null) throw error;
+        ordinary = without.message;
+      }
     }
   }
 

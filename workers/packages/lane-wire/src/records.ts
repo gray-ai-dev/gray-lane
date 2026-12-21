@@ -66,7 +66,8 @@ import { fitStackTrace, stackTraceDtoOf, stackTraceOf, stackTraceSchema, type St
  *   `RouteAttempt` of route keys and closed words (`laneRouteAttemptSchema`, r14), its five
  *   measures, a word, a boolean and bounded counts (r15), and whether it failed on its
  *   provider's answer, one boolean (2026-11-23); a buffered text attempt also its route's estimate
- *   as its ranking read it, two route numbers (r29);
+ *   as its ranking read it, two route numbers (r29); and the row of one of Gray's own ModelTrace
+ *   fingerprint probes says so, one member of the row (2026-12-19, `LANE_ROW_SHAPE`);
  * - the wide event carries no `client_app`, `client_app_version` (the parsed User-Agent), no
  *   `request_tools`, no `response_tool_calls`, no `trust_request_violations`/
  *   `trust_response_violations` and no `trust_outcome` (`LANE_FORBIDDEN_EVENT_COLUMNS`; hooks-8),
@@ -762,6 +763,15 @@ function rowColumnSchema(column: (typeof COLUMNS)[number]): z.ZodType {
  * trace (S43, stack-trace.ts), which the strict trace schema holds to its closed words and bounds; and
  * the route attempts (r14), each held to `laneRouteAttemptSchema`; the serving entry (0110), a TEE's node and a region
  * word, both or neither.
+ *
+ * `healthExempt` (docs/confidential-lane-stack-routing.md section 4.10): the request was one of Gray's own ModelTrace
+ * fingerprint probes, which the entry knows by its verified ticket, so none of its route attempts tells its route's
+ * health anything (@gray/request-index `RouteAttempt.healthExempt`). Only `true`, on such a row with route attempts
+ * alone; a customer's row, the console's other checks' and the recovery check's never have the member. It leaves the TEE
+ * here because nothing else on the row says it and the queue's readers have no other way to know: the row and the permit
+ * are told apart by no id they share. Said once of the row, not of each attempt; the bridge writes it on each attempt of
+ * the queue's message, as the API Worker does, so the queue has one form. A bridge before it refuses the row, and the
+ * request sends the same row again (gateway lane/remote/sinks.ts); nobody takes the member out.
  */
 const LANE_ROW_SHAPE: Record<string, z.ZodType> = {
   ...Object.fromEntries(COLUMNS.map((column) => [column.key, rowColumnSchema(column)])),
@@ -774,7 +784,14 @@ const LANE_ROW_SHAPE: Record<string, z.ZodType> = {
   settlementMode: z.literal("public").optional(),
   clearingVersion: z.never().optional(),
   pricedAtMs: uintSchema.optional(),
+  healthExempt: z.literal(true).optional(),
 };
+
+/** Whether a row is a ModelTrace fingerprint probe's: each of its route attempts says so, as the gateway marks a request's. */
+export function rowHealthExempt(row: Pick<RequestIndexRow, "routeAttempts">): boolean {
+  const attempts = row.routeAttempts ?? [];
+  return attempts.length > 0 && attempts.every((a) => a.healthExempt === true);
+}
 export const laneIndexRowSchema = z
   .object(LANE_ROW_SHAPE)
   .strict()
@@ -827,7 +844,10 @@ export function laneIndexRowDtoOf(row: RequestIndexRow): LaneIndexRowDto {
   }
   if (row.routeAttempts !== undefined) {
     const attempts = routeAttemptsDtoOf(row.routeAttempts);
-    if (attempts !== null) out.routeAttempts = attempts;
+    if (attempts !== null) {
+      out.routeAttempts = attempts;
+      if (rowHealthExempt(row)) out.healthExempt = true;
+    }
   }
   // A row's routing, when it has one: an explicit null is none, and never reaches the projection.
   if (row.routing !== undefined && row.routing !== null) {
@@ -851,7 +871,10 @@ export function laneIndexRowOf(dto: LaneIndexRowDto): RequestIndexRow {
   if (!ttftMsHolds(out.ttftMs)) out.ttftMs = null;
   if (dto.stackTrace !== undefined) out.stackTrace = stackTraceOf(dto.stackTrace as StackTraceDto);
   // The schema's members as they came, the measures' counts as numbers.
-  if (dto.routeAttempts !== undefined) out.routeAttempts = (dto.routeAttempts as readonly LaneRouteAttemptDto[]).map(routeAttemptOf);
+  if (dto.routeAttempts !== undefined) {
+    const attempts = (dto.routeAttempts as readonly LaneRouteAttemptDto[]).map(routeAttemptOf);
+    out.routeAttempts = dto.healthExempt === true ? attempts.map((a) => ({ ...a, healthExempt: true as const })) : attempts;
+  }
   if (dto.routing !== undefined) out.routing = routingOf(dto.routing as LaneRoutingDto);
   return out as unknown as RequestIndexRow;
 }

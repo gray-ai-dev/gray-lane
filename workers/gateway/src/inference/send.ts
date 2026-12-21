@@ -59,6 +59,14 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     if (selection === "same_route") d.stallRepeat(route, stopOfSkip("route_inactive"));
     return { kind: "continue" };
   }
+  let activePrepared = prepared;
+  if (run.facts.mixedPool !== null) {
+    const state = run.facts.mixedPool.stateFor(route.record.protocol);
+    if (state !== null) {
+      run.facts.mixedPool.activateForAttempt(run, state);
+      activePrepared = state.prepared;
+    }
+  }
   // Compute zero-retention continuation expansion up front so stable affinity IDs are ready
   // before scheduler picks (`laneAttempt`) and peer/stack dispatch.
   let directZdrExpansion: ExpandZeroRetentionResult | null = null;
@@ -69,7 +77,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       if (error instanceof ExpandedBodyTooLargeError) {
         if (retest !== null) gates(run).drop(retest);
         run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
-        const label = overVmLimit(run, prepared.protocol, error.limitBytes);
+        const label = overVmLimit(run, activePrepared.protocol, error.limitBytes);
         passRoute(run, d, route, label);
         if (selection === "same_route") d.stallRepeat(route, stopOfSkip(label));
         return { kind: "continue" };
@@ -88,7 +96,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     // that cannot be made now: its pass weighs as any other route's too small for the body (`Tried.skipped`).
     const label =
       stackPlan.code === "body_over_stack_limit"
-        ? overVmLimit(run, prepared.protocol, stackPlan.limitBytes ?? STACK_BODY_MAX_BYTES, stackPlan.actualBytes)
+        ? overVmLimit(run, activePrepared.protocol, stackPlan.limitBytes ?? STACK_BODY_MAX_BYTES, stackPlan.actualBytes)
         : `lane_stack_unavailable:${stackPlan.code}`;
     passRoute(run, d, route, label);
     // The repeat of a route that failed, which cannot be made now (an entry's peer left usable only by a re-pin in
@@ -109,7 +117,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     return { kind: "stopped", stop: "client_left" };
   }
   const pickStart = needsLanePick ? clock() : 0;
-  const lanePick = needsLanePick ? await laneAttempt(run, route, o, prepared, d.tried.attempts) : null;
+  const lanePick = needsLanePick ? await laneAttempt(run, route, o, activePrepared, d.tried.attempts) : null;
   if (lanePick !== null && run.log.attempts.length === 0) {
     const pickMs = Math.max(0, clock() - pickStart);
     run.admitting.bridgePickMs += pickMs;
@@ -337,7 +345,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     run.admitting.bridgePreWarned = true;
   }
   const attemptUntil = bound ?? answerDeadline;
-  let result = await send(run, o, prepared, attempt, attemptUntil);
+  let result = await send(run, o, activePrepared, attempt, attemptUntil);
   let prefetchedStatusBody: Uint8Array | null = null;
   if (!run.zdr.zdrFallbackUsed && !run.answer.headersSent && !run.presence.gone && attempt.zdrExpansion !== undefined) {
     let fallbackStatus: number | null = null;
@@ -361,7 +369,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       clock() < attemptUntil &&
       activateZdrFallback(run, attempt, fallbackStatus, fallbackBody)
     ) {
-      const retried = await retryZdrFallback(run, attempt, route, o, prepared, attemptUntil, laneBefore);
+      const retried = await retryZdrFallback(run, attempt, route, o, activePrepared, attemptUntil, laneBefore);
       if (retried !== null) {
         result = retried;
         prefetchedStatusBody = null;
@@ -375,7 +383,13 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   }
   switch (result.kind) {
     case "answered":
-      return { kind: "answered", attempt, response: result.response, firstBytesBy: bound };
+      return {
+        kind: "answered",
+        attempt,
+        response: result.response,
+        firstBytesBy: bound,
+        ...(run.facts.mixedPool === null ? {} : { prepared: activePrepared }),
+      };
     case "status": {
       const status = result.response.status;
       // Bounded by the deadline and a small byte budget; its end also ends the attempt's transport.

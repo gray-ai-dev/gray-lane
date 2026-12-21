@@ -59,7 +59,7 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
   no_verified_route: [
     { status: 400, codes: ["unsupported_capability"], retry: false },
     { status: 409, codes: ["continuation_endpoint_unavailable"], retry: false },
-    { status: 503, codes: ["no_available_provider", "provider_at_capacity", "supplier_quote_unavailable", "all_endpoints_in_recovery", "private_pool_unavailable"], retry: true, headers: ["retry-after"] },
+    { status: 503, codes: ["no_available_provider", "provider_at_capacity", "supplier_quote_unavailable", "attested_upstream_unavailable", "all_endpoints_in_recovery", "private_pool_unavailable"], retry: true, headers: ["retry-after"] },
   ],
   routing_excluded: [{ status: 400, codes: ["routing_filter_excluded_all", "routing_max_price_excluded_all", "client_not_accepted"], retry: false }],
   region_unavailable: [{ status: 503, codes: ["region_unavailable"], retry: true }],

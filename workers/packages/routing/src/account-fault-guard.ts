@@ -33,14 +33,26 @@ export interface AccountFaultVerdict {
   readonly counted: boolean;
 }
 
+/** A route's `window` once one more attempt, an account fault or not, has ended: the latest `ACCOUNT_FAULT_GUARD_WINDOW`. */
+function windowWith(window: readonly boolean[] | undefined, fault: boolean): readonly boolean[] {
+  return [...(window ?? []), fault].slice(-ACCOUNT_FAULT_GUARD_WINDOW);
+}
+
+/** The guard's verdict of the account fault a window ends with. */
+function verdictOf(window: readonly boolean[]): AccountFaultVerdict {
+  const faults = window.filter(Boolean).length;
+  return { faults, counted: accountFaultCounted(faults) };
+}
+
 /**
  * An isolate's latest attempts per route key (the circuit's: endpoint, model, protocol, region, stream mode), each an
  * account fault or not, at most `ACCOUNT_FAULT_GUARD_WINDOW` per route and `ACCOUNT_FAULT_MEMORY_ROUTES` routes, the
  * route written longest ago leaving first. Every ended attempt of a stack route is said once: an account fault through
- * `fault`, which answers the guard's verdict, any other end through `other`.
+ * `fault`, which answers the guard's verdict, any other end through `other`. One that tells its route's health nothing
+ * (a ModelTrace fingerprint probe's) is never said: `judged` answers the verdict alone.
  */
 export class AccountFaultMemory {
-  private readonly held = new Map<string, boolean[]>();
+  private readonly held = new Map<string, readonly boolean[]>();
   private readonly maxRoutes: number;
 
   constructor(maxRoutes = ACCOUNT_FAULT_MEMORY_ROUTES) {
@@ -49,8 +61,12 @@ export class AccountFaultMemory {
 
   /** An account fault at the route of `key`: its window with it, and whether it counts toward the breaker. */
   fault(key: string): AccountFaultVerdict {
-    const faults = this.push(key, true).filter(Boolean).length;
-    return { faults, counted: accountFaultCounted(faults) };
+    return verdictOf(this.push(key, true));
+  }
+
+  /** What `fault` would answer for an account fault at the route of `key`, with nothing kept of it. */
+  judged(key: string): AccountFaultVerdict {
+    return verdictOf(windowWith(this.held.get(key), true));
   }
 
   /**
@@ -73,8 +89,7 @@ export class AccountFaultMemory {
   }
 
   private push(key: string, fault: boolean): readonly boolean[] {
-    const window = [...(this.held.get(key) ?? []), fault];
-    if (window.length > ACCOUNT_FAULT_GUARD_WINDOW) window.splice(0, window.length - ACCOUNT_FAULT_GUARD_WINDOW);
+    const window = windowWith(this.held.get(key), fault);
     // Written again: it moves to the end of the map's order, the newest.
     this.held.delete(key);
     this.held.set(key, window);

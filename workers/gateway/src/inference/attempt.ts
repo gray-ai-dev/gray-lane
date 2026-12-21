@@ -79,10 +79,12 @@ export function endAttempt(
 ): void {
   if (attempt.ended) return;
   attempt.ended = true;
+  // What becomes of a ModelTrace fingerprint probe says nothing of its route's health (`CallerState.fingerprintCheck`).
+  const healthExempt = run.caller.fingerprintCheck;
   // Every other end of a stack route's attempt fills its route's window of the account-fault guard (`peerFailed` says
   // an account fault itself), so the guard reads the route's latest attempts, not its latest faults alone.
   // Nothing is read or written while the isolate holds no route with an account fault in its window.
-  if (attempt.peer !== undefined && facts.routeAttemptAccountFaults === undefined) {
+  if (attempt.peer !== undefined && facts.routeAttemptAccountFaults === undefined && !healthExempt) {
     const faults = run.deps.accountFaults ?? isolateAccountFaults();
     if (faults.size > 0) faults.other(rankKeyOf(attempt.route.record, run.facts.stream === true, rankRegion(run, attempt.route.record)));
   }
@@ -149,7 +151,7 @@ export function endAttempt(
   // An answer at the attempt's rank key ends the rests on it that began no later than it was sent (the server's
   // `served_rest`, as its ranker records the answer): this isolate's ranking stops reading them at once, as the
   // shard tells the roots (rests.ts `ShardRests.answered`).
-  if (outcome.kind === "success") restsAnswered(run, attempt);
+  if (outcome.kind === "success" && !healthExempt) restsAnswered(run, attempt);
   // A delivered answer establishes the request's session at its route, or refreshes the session it hit there
   // (docs/utility-routing.md "Sessions", `SessionStore.answered`): at the route's customer prices, judged against the
   // records as they were when the attempt started, so a late answer never replaces a newer provider.
@@ -229,6 +231,7 @@ export function endAttempt(
     // The lane's every attempt says whether it failed on its provider's answer (`laneFailures`): false where nothing
     // said so, which tells gray-jobs this entry sends it (2026-11-23).
     ...(run.lane === null ? {} : { providerFailure: attempt.providerFailure === true }),
+    ...(healthExempt ? { healthExempt: true as const } : {}),
     // Its route's estimate as its ranking read it (r29), apart from the measures a held refusal replaces.
     ...(attempt.estimate === undefined ? {} : { rankedEstimate: attempt.estimate }),
     // Closed-list stack `not_dialed` code (`@gray/lane-wire` `ROUTE_ATTEMPT_CODES`), never free text.

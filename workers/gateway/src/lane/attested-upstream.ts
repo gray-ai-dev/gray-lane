@@ -69,6 +69,7 @@ export const ATTESTED_SESSION_CACHE_MAX = 512;
 
 export const ATTESTED_VERSION_HEADER = "x-gray-attested-version";
 export const ATTESTED_PUSH_HEADER = "x-gray-attested-push";
+export const ATTEST_EGRESS_REFUSED_CODE = "attest_egress_refused";
 
 const B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -807,12 +808,29 @@ export class AttestedUpstreamRegistry {
     const nonceB64Url = encodeNonceBase64Url(nonceBytes);
 
     // Step 3: Fetch C8s attestation bundle strictly via egress `/attested/attest/<host>/...`.
+    const failFetch = (
+      stage: "attest_lb" | "ca_evidence" | "allowlist" | "log",
+      res:
+        | { readonly ok: true; readonly status: number }
+        | { readonly ok: false; readonly code: string; readonly status?: number; readonly reason?: string },
+    ): void => {
+      if (!res.ok) {
+        failRefresh(res.code, {
+          stage,
+          ...(res.status !== undefined ? { status: res.status } : {}),
+          ...(res.reason !== undefined ? { reason: res.reason } : {}),
+        });
+        return;
+      }
+      failRefresh(`${stage}_status_${res.status}`);
+    };
+
     const attestLbRes = await this.#fetchAttestBytes(
       `${ATTESTED_ORIGIN}/attested/attest/${host}/.well-known/c8s/attest-lb?nonce=${nonceB64Url}`,
       Math.min(C8S_LIMITS.MAX_ATTEST_LB_BYTES, ATTESTED_ATTEST_MAX_BYTES),
     );
     if (!attestLbRes.ok || attestLbRes.status !== 200) {
-      failRefresh(attestLbRes.ok ? `attest_lb_status_${attestLbRes.status}` : attestLbRes.code);
+      failFetch("attest_lb", attestLbRes);
       return;
     }
     const rawLeaf = attestLbRes.headers.get(ATTESTED_LEAF_HEADER);
@@ -823,7 +841,7 @@ export class AttestedUpstreamRegistry {
       Math.min(C8S_LIMITS.MAX_CA_EVIDENCE_BYTES, ATTESTED_ATTEST_MAX_BYTES),
     );
     if (!caEvidenceRes.ok || caEvidenceRes.status !== 200) {
-      failRefresh(caEvidenceRes.ok ? `ca_evidence_status_${caEvidenceRes.status}` : caEvidenceRes.code);
+      failFetch("ca_evidence", caEvidenceRes);
       return;
     }
     let caEvidenceText: string;
@@ -840,15 +858,15 @@ export class AttestedUpstreamRegistry {
     );
     let allowlistBytes: Uint8Array | undefined;
     if (!allowlistRes.ok) {
-      failRefresh(allowlistRes.code);
+      failFetch("allowlist", allowlistRes);
       return;
     }
     if (allowlistRes.status === 200) {
       allowlistBytes = allowlistRes.bytes;
-    } else if (allowlistRes.status === 404 && !allowlistRes.egressOwn) {
+    } else if (allowlistRes.status === 404) {
       allowlistBytes = undefined;
     } else {
-      failRefresh(`allowlist_status_${allowlistRes.status}`);
+      failFetch("allowlist", allowlistRes);
       return;
     }
 
@@ -868,7 +886,7 @@ export class AttestedUpstreamRegistry {
           : `${ATTESTED_ORIGIN}/attested/attest/${host}/.well-known/c8s/log?after=${cursor}`;
       const pageRes = await this.#fetchAttestBytes(logUrl, pageCap);
       if (!pageRes.ok || pageRes.status !== 200) {
-        failRefresh(pageRes.ok ? `log_status_${pageRes.status}` : pageRes.code);
+        failFetch("log", pageRes);
         return;
       }
       totalLogBytes += pageRes.bytes.byteLength;
@@ -1369,17 +1387,25 @@ export class AttestedUpstreamRegistry {
     url: string,
     maxBytes: number,
   ): Promise<
-    | { readonly ok: true; readonly status: number; readonly headers: Headers; readonly bytes: Uint8Array; readonly egressOwn: boolean }
-    | { readonly ok: false; readonly code: string }
+    | { readonly ok: true; readonly status: number; readonly headers: Headers; readonly bytes: Uint8Array }
+    | { readonly ok: false; readonly code: string; readonly status?: number; readonly reason?: string }
   > {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort("attested_attest_timeout"), this.#callMs);
     try {
       const response = await this.#deps.egress(url, { method: "GET", signal: controller.signal });
-      const egressOwn = response.headers.has(EGRESS_OWN_HEADER);
+      if (response.headers.has(EGRESS_OWN_HEADER)) {
+        const body = (await readTextBounded(response, ROUTE_REFUSAL_MAX_BYTES)) ?? "";
+        return {
+          ok: false,
+          code: ATTEST_EGRESS_REFUSED_CODE,
+          status: response.status,
+          reason: refusalCode(body, response.status),
+        };
+      }
       const bytes = await readBytesBounded(response, maxBytes);
       if (bytes === null) return { ok: false, code: "attest_response_too_large" };
-      return { ok: true, status: response.status, headers: response.headers, bytes, egressOwn };
+      return { ok: true, status: response.status, headers: response.headers, bytes };
     } catch {
       return { ok: false, code: "attest_fetch_failed" };
     } finally {

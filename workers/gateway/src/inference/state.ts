@@ -43,6 +43,7 @@ import type { StackEventDigester } from "@gray/lane";
 import type { PeerHopBody } from "../lane/claude-code-user-id.ts";
 import type { LanePeerCall, Peer } from "../lane/peer-model.ts";
 import type { LanePolicyAnswer, GenerationProtocol, GatewayDeps, Attempt, StackPassthrough, Io } from "./types.ts";
+import type { MixedTranslationPool } from "./mixed-translation.ts";
 
 /** What the run is given or builds once in its constructor, and never replaces. */
 export interface RunDeps {
@@ -130,6 +131,18 @@ export interface CallerState {
    * the check reach a route reserved for a pool (serve-model.ts `reservedPoolOfCheck`, Brief 9 P0-A).
    */
   modelCheckPin: string | null;
+  /**
+   * The model check is ModelTrace's fingerprint probe, as the bytes its verified ticket's signature covers say
+   * (@gray/verifier `ModelCheckTicket.fingerprint`); set with `modelCheck`, for every attempt of the request. False for
+   * the console's other checks (a stack's daily check, the recovery probe), for every check of a console released before
+   * its tickets said so, and for every request that is no model check, whatever it says of itself. What becomes of such a
+   * request tells its route's health nothing: its permits are health-exempt (@gray/endpoint EndpointShardCore
+   * `acquireExempt`), it takes no recovery probe, and its record's route attempts say so (`RouteAttempt.healthExempt`).
+   * From the confidential entry that one yes goes to Gray's own bridge on its permits and its index row, as the product
+   * owner allowed on 2026-12-19 (docs/confidential-lane-stack-routing.md section 4.10). Never forwarded to a provider,
+   * answered or logged.
+   */
+  fingerprintCheck: boolean;
 /**
  * A known key that may not send requests (revoked, expired, disabled, a viewer's): its requests are
  * still its workspace's (docs/design/request-logs.md, Caller), recorded with it, not authenticated, and
@@ -186,8 +199,13 @@ export interface RequestFacts {
   toolCalls: number | null;
   toolNames: string[] | null;
   reasoningTokens: number | null;
-/** The translation the request is served through, when it has no native route. */
+/** The translation the request is served through, when it has no native route or wins a mixed-protocol pool. */
   translation: Translation | null;
+/**
+ * Single-owner lazy cross-protocol translation pool for mixed-protocol ranking (2026-12-21).
+ * Null on single-protocol models and non-mixed requests (zero hot-path overhead).
+ */
+  mixedPool: MixedTranslationPool | null;
 /**
  * The output cap Gray wrote into the translated body (`Translation.writeOutputCap`), the last one a refit wrote: the
  * entry's receipt names it (`request.translated.output_cap`), and a verifier writes it the same way. Null: none written.
@@ -862,6 +880,7 @@ export function newCallerState(): CallerState {
     key: null,
     modelCheck: false,
     modelCheckPin: null,
+    fingerprintCheck: false,
     refusedKey: null,
     baseRequestKey: null,
     baseKeyAttempt: 0,
@@ -890,6 +909,7 @@ export function newRequestFacts(): RequestFacts {
     toolNames: null,
     reasoningTokens: null,
     translation: null,
+    mixedPool: null,
     translationCap: null,
     nativeRouteCount: null,
     nativeDropped: [],

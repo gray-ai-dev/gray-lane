@@ -45,9 +45,18 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch): Promise<M
   const { cfg, clock } = run.deps;
   const deadline = requestDeadline(run, o.bodyRead);
   const answerDeadline = run.facts.stream ? Math.min(deadline, o.admittedAt + cfg.upstreamHeaderMs) : deadline;
-  const prepared = prepare(run, o);
-  // The upstream ids' handles in the body every attempt is made from: each attempt sets them for its route.
-  run.facts.toolIds?.prepare({ protocol: prepared.protocol, body: prepared.body, layout: prepared.layout, translated: run.facts.translation !== null });
+  const pool = run.facts.mixedPool;
+  const buildNative = pool === null ? undefined : () => prepareNative(run, o);
+  let prepared: Prepared;
+  if (pool !== null && o.plan.length > 0) {
+    const initial = pool.prepareForRoute(run, o, o.plan[0]!, buildNative!);
+    prepared = initial.ok ? initial.state.prepared : prepare(run, o);
+    if (initial.ok) pool.activateForAttempt(run, initial.state);
+  } else {
+    prepared = prepare(run, o);
+    // The upstream ids' handles in the body every attempt is made from: each attempt sets them for its route.
+    run.facts.toolIds?.prepare({ protocol: prepared.protocol, body: prepared.body, layout: prepared.layout, translated: run.facts.translation !== null });
+  }
   const answering = answeringOf(run, o, prepared);
   const plan = dispatchPlan(run, o);
   const d = new Dispatcher(plan, undefined, { earlyProbeUsed: run.admitting.earlyProbeSpent });
@@ -61,9 +70,9 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch): Promise<M
   run.admitting.attemptsAllowedCount = attemptsAllowed({ operators: new Set(o.routes.map((r) => r.record.operator)).size, pinned: run.admitting.pinned, otherOperators: plan.otherOperators, clientRetrying: plan.clientRetrying }, plan.retry);
   run.admitting.clientRetrying = plan.clientRetrying;
   const head = { permit: o.head };
-  if (!run.facts.stream) return bufferedLoop(run, d, o, prepared, answering, deadline, answerDeadline, head);
+  if (!run.facts.stream) return bufferedLoop(run, d, o, prepared, answering, deadline, answerDeadline, head, buildNative);
   const translation = run.facts.translation;
-  const stage = translation === null ? null : translation.stage(translation.context(generatedIdSeed(run.requestId), BigInt(Math.floor(clock() / 1000)), answering.model));
+  const stage = pool !== null ? null : translation === null ? null : translation.stage(translation.context(generatedIdSeed(run.requestId), BigInt(Math.floor(clock() / 1000)), answering.model));
   // A forwarded Responses stream gives the client each call's complete arguments where its argument
   // deltas differ from them (the relay's repair); a translation of one gives the client each call
   // from its complete arguments alone, so its fragments are nothing a client reads (`relay_gated`).
@@ -72,7 +81,7 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch): Promise<M
   // preamble), or STREAM_HEADERS_MS after the request's first admission if none has; then keep-alives
   // while nothing else is written (`sse_reply`). Until the headers go, a model whose every attempt failed
   // leaves the request to the next model the customer listed.
-  const dispatching = primedLoop(run, d, o, prepared, answering, deadline, answerDeadline, head, fragments);
+  const dispatching = primedLoop(run, d, o, prepared, answering, deadline, answerDeadline, head, fragments, buildNative);
   const headersAt = (run.admitting.firstAdmittedAt ?? o.admittedAt) + cfg.streamHeadersMs;
   const timers = streamTimers(run);
   let timer: unknown = null;
@@ -116,23 +125,34 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch): Promise<M
 export async function openStream(run: DispatchRun, d: Dispatcher, answering: Answering, early: Primed | "headers", dispatching: Promise<Primed | Stopped>, headersAt: number, deadline: number, stage: StreamStage | null, fragments: FragmentUse, hasStackPeerCandidate: boolean): Promise<Response> {
   const { cfg, clock } = run.deps;
   const client = new ClientStream(run.presence, clock, cfg.streamClientStallMs, run.deps.meter?.clientQueued, laneTap(run), run.deps.timers);
-  const translation = run.facts.translation;
-  const answerLimit = answering.answerLimit;
+  const mixed = run.facts.mixedPool !== null;
+  const resolvedAnswering = early !== "headers" && early.answering !== undefined ? early.answering : answering;
+  const resolvedTranslation = early !== "headers" && early.translation !== undefined ? early.translation : mixed && early === "headers" ? null : run.facts.translation;
+  const resolvedStage = early !== "headers" && early.stage !== undefined ? early.stage : stage;
+  const resolvedFragments = early !== "headers" && early.fragments !== undefined ? early.fragments : fragments;
+  const answerLimit = resolvedAnswering.answerLimit;
   // The stream's inspector, from the request as the gate keeps it after admission; a translated
   // stream is always gated (`relay`: `translation.is_some() || requires_buffered_stream`). A gate
   // that fails here is Gray's own failure after the headers: the stream ends with its error event.
+  // On a mixed-protocol plan with early headers (`early === "headers"`), defer inspector construction
+  // until the winning attempt commits so the inspector matches the committed protocol and contract.
   let inspector: StreamInspector | null = null;
   let gateFailure: { readonly error: unknown } | null = null;
-  try {
-    inspector = run.deps.gate.stream(answering.contract, answerLimit, translation !== null, fragments);
-  } catch (error) {
-    gateFailure = { error };
+  if (!(mixed && early === "headers")) {
+    try {
+      inspector = run.deps.gate.stream(resolvedAnswering.contract, answerLimit, resolvedTranslation !== null, resolvedFragments);
+    } catch (error) {
+      gateFailure = { error };
+    }
+    run.answer.gated = (inspector?.holdsToolCalls ?? false) || resolvedTranslation !== null;
+  } else {
+    run.answer.gated = true;
   }
-  run.answer.gated = (inspector?.holdsToolCalls ?? false) || translation !== null;
   const waitForBytes = early !== "headers" && d.held !== null;
   let told: (response: Response) => void = () => {};
   const refusedFirst = new Promise<Response>((resolve) => (told = resolve));
   if (waitForBytes) run.answer.preHeaders = { told };
+  let activeStage: StreamStage | null = resolvedStage;
   // The relay keeps `answering`, not the request's parse or body (`releaseRequestBody`).
   const relayed = (async () => {
     const sent = early === "headers" ? await dispatching : early;
@@ -142,23 +162,36 @@ export async function openStream(run: DispatchRun, d: Dispatcher, answering: Ans
       // body went) still ends it with exactly the fixed 403 body, never a generic upstream error
       // (F2 hooks-4, the residual path); its receipt is finalised under the id the headers named.
       const failed = await stoppedResult(run, d, sent);
-      const frame = run.lane !== null && failed.code === LANE_CODES.policyRefused ? laneRefusalFrame(run) : errorFrameOf(run, stage, failed.code);
+      const frame = run.lane !== null && failed.code === LANE_CODES.policyRefused ? laneRefusalFrame(run) : errorFrameOf(run, activeStage, failed.code);
       endStream(run, client, frame);
       // A client gone before its error event is a client that left (capture.rs: `Ending::ClientGone`), as below.
       record(run, 200, run.presence.gone ? "cancelled" : failed.outcome, failed.code);
       return;
     }
+    const winAnswering = sent.answering ?? resolvedAnswering;
+    const winTranslation = sent.translation !== undefined ? sent.translation : resolvedTranslation;
+    const winStage = sent.stage !== undefined ? sent.stage : resolvedStage;
+    const winFragments = sent.fragments ?? resolvedFragments;
+    activeStage = winStage;
+    let winInspector = inspector;
+    if (winInspector === null && gateFailure === null) {
+      try {
+        winInspector = run.deps.gate.stream(winAnswering.contract, winAnswering.answerLimit, winTranslation !== null, winFragments);
+      } catch (error) {
+        gateFailure = { error };
+      }
+    }
     if (gateFailure !== null) {
       sent.stream.upstream.cancel();
       throw gateFailure.error;
     }
-    await relay(run, answering, sent.attempt, sent.response, sent.stream, client, deadline, inspector!, stage, answerLimit);
+    await relay(run, winAnswering, sent.attempt, sent.response, sent.stream, client, deadline, winInspector!, winStage, winAnswering.answerLimit);
   })();
   // A failure of Gray's own while relaying (a bug) still ends the request: free, the upstream and
   // the permit let go, the client told, the record written.
   run.answer.relayed = relayed.catch((error: unknown) => {
     abandon(run, error, "relay_failed");
-    endStream(run, client, errorFrameOf(run, stage, "internal_error"));
+    endStream(run, client, errorFrameOf(run, activeStage, "internal_error"));
     record(run, 200, "failed", "internal_error");
   });
   run.ctx.waitUntil(run.answer.relayed);
@@ -189,15 +222,32 @@ export async function openStream(run: DispatchRun, d: Dispatcher, answering: Ans
     headers.set("x-gray-attempt", String(early.attempt.index + 1));
   }
   if (run.answer.gated) headers.set("x-gray-stream-gated", "tool-calls");
-  if (translation !== null) for (const [name, value] of Object.entries(translation.headers())) headers.set(name, value);
+  if (resolvedTranslation !== null) for (const [name, value] of Object.entries(resolvedTranslation.headers())) headers.set(name, value);
   capHeaders(run, headers);
   modelHeader(run, headers);
   poolHeader(run, headers);
-  droppedHeader(run, headers);
+  if (!(mixed && early === "headers")) droppedHeader(run, headers);
   // F2 hooks-4: the id of the receipt these early headers promise goes out with them.
   laneReceiptHeader(run, headers);
   run.answer.ttfbMs = clock() - run.started;
   return new Response(client.readable, { status: 200, headers });
+}
+
+/** Native request preparation without translation (shared by `prepare` and mixed-protocol lazy native preparation). */
+export function prepareNative(run: DispatchRun, o: Dispatch): Prepared {
+  const scrub = scrubbed(run, o.parsed);
+  return {
+    protocol: run.protocol,
+    value: scrub?.value ?? o.parsed.value,
+    body: scrub?.body ?? o.parsed.body,
+    layout: scrub === null ? o.parsed.layout : scrub.layout,
+    overlay: o.overlay,
+    contract: run.deps.gate.contract({ request: o.canonical, body: o.parsed.value }),
+    // Read from the client's body: a lane reply is bound only on a route whose own software may hold the
+    // conversation (`laneBinds`), and a stack route's container is sent `store: false` whatever the client wrote.
+    stores: storesContinuation(run.protocol, o.parsed.value),
+    removals: scrub?.removals ?? [],
+  };
 }
 
 /**
@@ -206,21 +256,7 @@ export async function openStream(run: DispatchRun, d: Dispatcher, answering: Ans
  */
 export function prepare(run: DispatchRun, o: Dispatch): Prepared {
   const t = run.facts.translation;
-  if (t === null) {
-    const scrub = scrubbed(run, o.parsed);
-    return {
-      protocol: run.protocol,
-      value: scrub?.value ?? o.parsed.value,
-      body: scrub?.body ?? o.parsed.body,
-      layout: scrub === null ? o.parsed.layout : scrub.layout,
-      overlay: o.overlay,
-      contract: run.deps.gate.contract({ request: o.canonical, body: o.parsed.value }),
-      // Read from the client's body: a lane reply is bound only on a route whose own software may hold the
-      // conversation (`laneBinds`), and a stack route's container is sent `store: false` whatever the client wrote.
-      stores: storesContinuation(run.protocol, o.parsed.value),
-      removals: scrub?.removals ?? [],
-    };
-  }
+  if (t === null) return prepareNative(run, o);
   const bytes = t.upstreamBytes();
   const body: ClientBody = { bytes, value: t.body, duplicateKeys: false };
   let layout: BodyLayout | null = null;
@@ -312,12 +348,13 @@ export function answeringOf(run: DispatchRun, o: Dispatch, prepared: Prepared): 
 }
 
 /** A non-streaming request's attempts: each answer is read up to its commit; one that fails before closes alone, and the next goes. */
-export async function bufferedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, prepared: Prepared, answering: Answering, deadline: number, answerDeadline: number, head: { permit: Promise<HeadPermit> | null }): Promise<ModelResult> {
+export async function bufferedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, prepared: Prepared, answering: Answering, deadline: number, answerDeadline: number, head: { permit: Promise<HeadPermit> | null }, buildNative?: () => Prepared): Promise<ModelResult> {
   try {
     for (;;) {
-      const sent = await nextAttempt(run, d, o, prepared, deadline, answerDeadline, head);
+      const sent = await nextAttempt(run, d, o, prepared, deadline, answerDeadline, head, buildNative);
       if (sent.kind === "stopped") return await stoppedResult(run, d, sent);
-      const read = await buffered(run, answering, sent.attempt, sent.response, deadline, d);
+      const attemptAnswering = sent.prepared !== undefined ? answeringOf(run, o, sent.prepared) : answering;
+      const read = await buffered(run, attemptAnswering, sent.attempt, sent.response, deadline, d);
       if (read.kind === "uncommitted") {
         // S25: a stack attempt whose vendor was dialed ends the request; only a call no vendor saw may be followed.
         if (sent.attempt.peer !== undefined) {
@@ -336,14 +373,31 @@ export async function bufferedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch,
 }
 
 /** A stream's attempts: each answer is read up to its first frame outside the preamble (`prime`); one that fails before closes alone, and the next goes. */
-export async function primedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, prepared: Prepared, answering: Answering, deadline: number, answerDeadline: number, head: { permit: Promise<HeadPermit> | null }, fragments: FragmentUse): Promise<Primed | Stopped> {
+export async function primedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, prepared: Prepared, answering: Answering, deadline: number, answerDeadline: number, head: { permit: Promise<HeadPermit> | null }, fragments: FragmentUse, buildNative?: () => Prepared): Promise<Primed | Stopped> {
   try {
     for (;;) {
-      const sent = await nextAttempt(run, d, o, prepared, deadline, answerDeadline, head);
+      const sent = await nextAttempt(run, d, o, prepared, deadline, answerDeadline, head, buildNative);
       if (sent.kind === "stopped") return sent;
+      const mixed = run.facts.mixedPool !== null;
+      const attemptAnswering = sent.prepared !== undefined ? answeringOf(run, o, sent.prepared) : answering;
+      const attemptTranslation = mixed ? run.facts.translation : undefined;
+      const attemptStage = mixed
+        ? attemptTranslation === null
+          ? null
+          : attemptTranslation!.stage(attemptTranslation!.context(generatedIdSeed(run.requestId), BigInt(Math.floor(run.deps.clock() / 1000)), attemptAnswering.model))
+        : undefined;
+      const attemptFragments: FragmentUse = mixed
+        ? attemptStage !== null && attemptStage !== undefined
+          ? attemptStage.streamsCallArguments()
+            ? "forwarded"
+            : "unused"
+          : attemptAnswering.protocol === "open_ai_responses"
+            ? "repaired"
+            : "forwarded"
+        : fragments;
       // What priming held leaves the isolate's answer pool when the attempt ends; the frames a committed
       // stream hands back stay counted until the relay's first count replaces them (relay.ts `primeStream`).
-      const primed = await prime(run, answering, sent.attempt, sent.response, deadline, sent.firstBytesBy, fragments);
+      const primed = await prime(run, attemptAnswering, sent.attempt, sent.response, deadline, sent.firstBytesBy, attemptFragments);
       if (primed.kind === "left") {
         // The client left and the stream did not commit while the Worker could still read it (zero committing
         // answer content produced -> upstreamAlive = false -> release hold for $0).
@@ -370,7 +424,18 @@ export async function primedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, p
         continue;
       }
       commit(run, d, sent.attempt);
-      return { kind: "committed", attempt: sent.attempt, response: sent.response, stream: primed.stream };
+      return mixed
+        ? {
+            kind: "committed",
+            attempt: sent.attempt,
+            response: sent.response,
+            stream: primed.stream,
+            answering: attemptAnswering,
+            translation: attemptTranslation,
+            stage: attemptStage,
+            fragments: attemptFragments,
+          }
+        : { kind: "committed", attempt: sent.attempt, response: sent.response, stream: primed.stream };
     }
   } finally {
     releaseUnusedHead(run, head);
@@ -381,15 +446,17 @@ export async function primedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, p
  * Sends the next attempt, and the ones after it while they fail, until one answers 2xx (`next`). Returns
  * that answer, uncommitted, or why no further attempt goes (`Stopped`).
  */
-export async function nextAttempt(run: DispatchRun, d: Dispatcher, o: Dispatch, prepared: Prepared, deadline: number, answerDeadline: number, head: { permit: Promise<HeadPermit> | null }): Promise<Answered | Stopped> {
+export async function nextAttempt(run: DispatchRun, d: Dispatcher, o: Dispatch, prepared: Prepared, deadline: number, answerDeadline: number, head: { permit: Promise<HeadPermit> | null }, buildNative?: () => Prepared): Promise<Answered | Stopped> {
   // `stream_options` that is not an object is the request's error, the same at every route; the
   // server finds it building the first attempt and rejects it locally (`reject_local`, 400), no
   // upstream asked and no route blamed.
-  const local = attemptOverlay(prepared.protocol, o.canonical.stream, prepared.value, prepared.overlay, "");
-  if (typeof local === "string") return { kind: "stopped", stop: null, error: new ApiError(400, local satisfies "invalid_stream_options") };
+  if (run.facts.mixedPool === null || prepared.protocol === run.protocol) {
+    const local = attemptOverlay(prepared.protocol, o.canonical.stream, prepared.value, prepared.overlay, "");
+    if (typeof local === "string") return { kind: "stopped", stop: null, error: new ApiError(400, local satisfies "invalid_stream_options") };
+  }
   // The tiers, the routes passed over and the repeats that could not go are the dispatcher's
   // (`Dispatcher.nextAttempt`, inference.rs `next_attempt`); this run answers it and carries out what it decided.
-  const env = dispatchEnv(run, d, o, prepared, head, answerDeadline, deadline);
+  const env = dispatchEnv(run, d, o, prepared, head, answerDeadline, deadline, buildNative);
   for (;;) {
     // What the dispatcher asks (permits, repeats' places) is Gray's; an attempt's own wait is its upstream's.
     run.budget.resume();

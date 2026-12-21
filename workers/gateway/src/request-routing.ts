@@ -6,8 +6,10 @@
 // formula's evidence, the routes it read, the plan, the session, the first-choice shares, or the refusal).
 
 import { emitStructuredLog } from "@gray/config/wide-log";
+import type { Protocol } from "@gray/protocol";
 import {
   confidentialRouting,
+  effectiveWorkloadForRoute,
   FAILOVER_PRICE_MULTIPLE_THRESHOLD,
   firstChoiceShares,
   isRoutingRef,
@@ -850,6 +852,8 @@ export function routingFactsOf(o: {
   readonly shares?: ReadonlyMap<string, number>;
   readonly refused?: RoutingRefused | null;
   readonly relaxed?: boolean;
+  /** Client API protocol when ranking a mixed-protocol pool (`effectiveWorkloadForRoute`). */
+  readonly clientProtocol?: Protocol;
 }): RoutingFacts {
   return {
     api: o.api,
@@ -871,7 +875,7 @@ export function routingFactsOf(o: {
       unit: u.price.meter === "units",
       samples: u.summary?.ttftCount ?? 0,
       records: u.summary === null ? 0 : u.summary.s + u.summary.f,
-      cost: workloadCost(u.price, o.params.workload),
+      cost: workloadCost(u.price, effectiveWorkloadForRoute(o.params.workload, u.protocol, o.clientProtocol)),
     })),
     plan: o.plan ?? [],
     headReason: null,

@@ -253,15 +253,14 @@ export const LANE_LIVE_ROUTING_DEFAULT_FIELDS: readonly PreferenceField[] = Obje
  * in `control_routing_defaults`:
  *
  * - `trusted_hosts_array`: `trusted_hosts: ["official" | "aws-bedrock", ...]` (OD-299, 2026-12-17). Older entries
- *   (R15/R16) only accept boolean `trusted_hosts` and fail closed with 503 `routing_default_invalid` on an array.
- *   Workers gateway and R17+ lane entries parse arrays immediately (including per-request headers/bodies), while
- *   `gray-console` refuses storing an array in `control_routing_defaults` until `TRUSTED_HOSTS_ARRAY_STORED_DEFAULT=on`
- *   is enabled (and/or this pin flips to `"live"` after R17 rolls out to staging and production).
+ *   (R15/R16) only accepted boolean `trusted_hosts` and failed closed with 503 `routing_default_invalid` on an array.
+ *   Every published entry release now parses arrays (R17+; the console switch that gated the write ran 24 h clean and
+ *   was removed, ruled 2026-12-20), so the shape is `"live"` and `gray-console` stores arrays.
  */
 export type StoredDefaultShape = "trusted_hosts_array";
 
 export const STORED_DEFAULT_SHAPE_ROLLOUT: { readonly [K in StoredDefaultShape]: StoredDefaultFieldRollout } = Object.freeze({
-  trusted_hosts_array: "entry_pending",
+  trusted_hosts_array: "live",
 });
 
 /**

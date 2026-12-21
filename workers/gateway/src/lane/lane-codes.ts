@@ -65,6 +65,11 @@ export const LANE_SAFE_SKIP_REASONS: ReadonlySet<string> = new Set([
   "lane_stack_unavailable:peer_unpinned",
   "lane_stack_unavailable:stack_rewrite_refused",
   "lane_stack_unavailable:peer_capacity",
+  "route_anchors_unverified",
+  "attested_refuse_unverified",
+  "attested_refuse_pin_mismatch",
+  "attested_refuse_equivocated_quarantined",
+  "attested_refuse_translation_unsupported",
   "deadline_exceeded",
   "other",
 ]);

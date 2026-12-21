@@ -73,6 +73,8 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "provider_at_capacity",
       "provider_capacity_or_quote_unavailable",
       "supplier_quote_unavailable",
+      // Every candidate route was an attested external upstream whose attestation or pin check did not pass.
+      "attested_upstream_unavailable",
       // Only the provider that holds a continued response's state can continue it, and it is not available now.
       "continuation_endpoint_unavailable",
     ] as const

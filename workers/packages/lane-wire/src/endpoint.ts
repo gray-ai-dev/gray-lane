@@ -173,6 +173,12 @@ export const permitTokenSchema = z
     trial: z.boolean().nullable(),
     /** The rank key whose circuit judges the attempt (r16); absent: the route's circuit. */
     key: rankKeySchema.optional(),
+    /**
+     * The shard issued the permit to a health-exempt acquire (endpoint types.ts `PermitToken.healthExempt`): only on the
+     * answer to one, and on the release that hands the token back. A shard keeps its permits in memory, so after a restart
+     * this is all that says what the permit was for. An entry sends no note for such a permit.
+     */
+    health_exempt: z.literal(true).optional(),
   })
   .strict();
 
@@ -197,6 +203,11 @@ export const acquireInputSchema = z
     // through the cooldown (endpoint types.ts `AcquireInput.afterDecline`). Only `true`; absent: as before. The bridge
     // takes it before an entry sends it (the bridge deploys with the console, the entry with its lane image).
     after_decline: z.literal(true).optional(),
+    // The acquire is a health-exempt one (endpoint shard.ts `acquireExempt`): one of Gray's own ModelTrace fingerprint
+    // probes, which the entry knows by its verified ticket. Only `true`, and on no other request's acquire. It leaves the
+    // TEE because the shard decides by it before anything is leased, and nothing the acquire already says names its
+    // purpose. A bridge before it refuses the acquire; the entry never asks without it, so nothing is leased or sent.
+    health_exempt: z.literal(true).optional(),
   })
   .strict();
 
@@ -380,7 +391,7 @@ export function permitTokenOf(dto: PermitTokenDto): PermitToken {
     deadline: asNumber(dto.deadline, "deadline"),
     probeId: dto.probe_id,
   };
-  return { ...permit, ...(dto.trial === null ? {} : { trial: dto.trial }), ...(dto.key === undefined ? {} : { key: dto.key }) };
+  return { ...permit, ...(dto.trial === null ? {} : { trial: dto.trial }), ...(dto.key === undefined ? {} : { key: dto.key }), ...(dto.health_exempt === true ? { healthExempt: true as const } : {}) };
 }
 
 export function permitTokenDtoOf(permit: PermitToken): PermitTokenDto {
@@ -392,6 +403,7 @@ export function permitTokenDtoOf(permit: PermitToken): PermitTokenDto {
     probe_id: permit.probeId,
     trial: permit.trial === undefined ? null : permit.trial,
     ...(permit.key === undefined ? {} : { key: permit.key }),
+    ...(permit.healthExempt === true ? { health_exempt: true as const } : {}),
   };
 }
 
@@ -492,7 +504,7 @@ export function acquireInputOf(dto: AcquireInputDto): AcquireInput {
  * The rank key, the rests the isolate ended (the first ACQUIRE_ENDED_MAX) and the snapshot's version (r16) go when the
  * input has them.
  */
-export function acquireInputDtoOf(input: AcquireInput): AcquireInputDto {
+export function acquireInputDtoOf(input: AcquireInput, healthExempt = false): AcquireInputDto {
   return {
     endpoint_id: input.endpointId,
     region: input.region,
@@ -507,6 +519,7 @@ export function acquireInputDtoOf(input: AcquireInput): AcquireInputDto {
     ...(input.ended === undefined ? {} : { ended: input.ended.slice(0, ACQUIRE_ENDED_MAX).map((e) => ({ scope_id: e.scopeId, sent_ms: asBigint(e.sentMs, "ended.sentMs") })) }),
     ...(input.snapshotVersion === undefined ? {} : { snapshot_version: asBigint(input.snapshotVersion, "snapshotVersion") }),
     ...(input.afterDecline === true ? { after_decline: true as const } : {}),
+    ...(healthExempt ? { health_exempt: true as const } : {}),
   };
 }
 

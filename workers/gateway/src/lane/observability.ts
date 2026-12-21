@@ -278,6 +278,7 @@ const NO_ROUTE_CODES: ReadonlySet<string> = new Set([
   "unsupported_hosted_tool",
   "unsupported_long_context",
   "supplier_quote_unavailable",
+  "attested_upstream_unavailable",
   "region_unavailable",
   "routing_unknown_provider",
   "routing_filter_excluded_all",

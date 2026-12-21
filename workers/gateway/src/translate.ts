@@ -1,5 +1,5 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { entryTranslations, entryTranslationTargets, type EntryOffer } from "@gray/snapshot";
+import { ENTRY_TRANSLATED_APIS, entryTranslations, entryTranslationTargets, type EntryOffer } from "@gray/snapshot";
 import type { Protocol } from "@gray/protocol";
 import { PolicyError, TranslationPolicy } from "@gray/translation";
 import { type GatewaySnapshot, type RouteRecord, namesOnly } from "./snapshot.ts";
@@ -115,6 +115,75 @@ export function entryRulesWithout(snapshot: GatewaySnapshot, model: string, clie
   const targets = entryTranslationTargets(client, () => false, endpoint);
   if (targets.length === 0) return rules;
   return { upstreams: (m, c) => (m === model && c === client ? targets : rules.upstreams(m, c)) };
+}
+
+interface MixedSnapshotIndex {
+  readonly entryTargets: Map<string, Map<Protocol, readonly Protocol[]>>;
+  readonly routesByModel: Map<string, readonly RouteRecord[]>;
+}
+
+const mixedSnapshotIndex = new WeakMap<GatewaySnapshot, MixedSnapshotIndex>();
+
+function indexForMixed(snapshot: GatewaySnapshot): MixedSnapshotIndex {
+  let indexed = mixedSnapshotIndex.get(snapshot);
+  if (indexed !== undefined) return indexed;
+  const byModel = new Map<string, Set<Protocol>>();
+  const routesByModel = new Map<string, RouteRecord[]>();
+  for (const r of snapshot.routes) {
+    if (r.reservedFor !== undefined || namesOnly(r) || !ENTRY_TRANSLATED_APIS.includes(r.protocol)) continue;
+    let modelRoutes = routesByModel.get(r.model);
+    if (modelRoutes === undefined) {
+      modelRoutes = [];
+      routesByModel.set(r.model, modelRoutes);
+    }
+    modelRoutes.push(r);
+    if (r.auth === "lane_relay" || r.attestedUpstream === true) continue;
+    let protos = byModel.get(r.model);
+    if (protos === undefined) {
+      protos = new Set();
+      byModel.set(r.model, protos);
+    }
+    protos.add(r.protocol);
+  }
+  const entryTargets = new Map<string, Map<Protocol, readonly Protocol[]>>();
+  for (const [m, protos] of byModel) {
+    const ordered = ENTRY_TRANSLATED_APIS.filter((api) => protos.has(api));
+    const byClient = new Map<Protocol, readonly Protocol[]>();
+    for (const api of ENTRY_TRANSLATED_APIS) {
+      const targets = ordered.length === 1 && ordered[0] === api ? [] : ordered.filter((p) => p !== api);
+      if (targets.length > 0) byClient.set(api, targets);
+    }
+    if (byClient.size > 0) entryTargets.set(m, byClient);
+  }
+  indexed = { entryTargets, routesByModel };
+  mixedSnapshotIndex.set(snapshot, indexed);
+  return indexed;
+}
+
+/**
+ * Other text APIs (`ENTRY_TRANSLATED_APIS`, excluding `client`) on which `model` has at least one non-`namesOnly`,
+ * non-`lane_relay`, non-attested endpoint route in `snapshot` for unified mixed-protocol ranking.
+ *
+ * Unlike `entryRules` (which hides targets whenever a native route exists so `/v1/models` `translated: true` badges
+ * keep naming translation-only offers), this returns cross-protocol endpoint targets even when native routes exist.
+ * Cached once per `GatewaySnapshot` so single-protocol models return `undefined` in one O(1) Map lookup with zero
+ * per-request allocations. Callers still apply dynamic attested-host and liveness filters per candidate route.
+ */
+export function entryMixedTranslationTargets(
+  snapshot: GatewaySnapshot,
+  model: string,
+  client: Protocol,
+): readonly Protocol[] | undefined {
+  if (snapshot.entryTranslation === "off" || !ENTRY_TRANSLATED_APIS.includes(client)) return undefined;
+  return indexForMixed(snapshot).entryTargets.get(model)?.get(client);
+}
+
+/**
+ * Non-`namesOnly`, non-reserved text-API routes of `model` in `snapshot`, indexed once per snapshot so mixed-protocol
+ * candidate collection touches only `model`'s routes rather than scanning every route in the snapshot.
+ */
+export function mixedModelCandidateRoutes(snapshot: GatewaySnapshot, model: string): readonly RouteRecord[] {
+  return indexForMixed(snapshot).routesByModel.get(model) ?? [];
 }
 
 /**

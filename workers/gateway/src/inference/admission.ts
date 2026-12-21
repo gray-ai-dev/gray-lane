@@ -18,12 +18,13 @@ import { releasePermit, settledWithin } from "../endpoints.ts";
 import { GateCapacity, type GateVerdict } from "../gate.ts";
 import { admissionUnavailable, countModelCheck } from "../key-rate.ts";
 import { isAttestedRequiredRoute, laneSafeLog } from "../lane/hooks.ts";
+import { routeClassOfRoutes } from "../lane/observability.ts";
 import { decisionOverlay, rewriteDecisions } from "../lane/plan.ts";
 import { withheldTiming } from "../withheld.ts";
 import { safeAmount } from "../money.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { shardRestView } from "../rests.ts";
-import { PRICE_OVERFLOW_SKIP, type PriceGuardContext, type Route, type UtilityAsk, cheaperLiveApisForPriceOverflow, filterByOfficialReferenceAnchor, filterByPriceOverflow, minAnchorWorkloadCostByMeter, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, presetBandAsk, rankKeyOf, relaxedAsk, routeCostsByEndpoint, screenConstraints, utilityRoutesOf } from "../routes.ts";
+import { PRICE_OVERFLOW_SKIP, type Priced, type PriceGuardContext, type Route, type UtilityAsk, capable, cheaperLiveProtocolsForPriceOverflow, filterByOfficialReferenceAnchor, filterByPriceOverflow, minAnchorWorkloadCostByMeter, priceOverflowApiPaths, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, presetBandAsk, rankKeyOf, relaxedAsk, routeCostsByEndpoint, screenConstraints, utilityRoutesOf } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
@@ -32,8 +33,9 @@ import { admissionTiming, releaseDetail, releaseHold, releasingHold, timing } fr
 import { poolRefused, poolUnavailable } from "./pool-unavailable.ts";
 import { inspected, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
 import { type RankInput, type RankedPlan, pinnedSessionEndpointForPriceGuard, preferenceRefusedFactsOf, rankedParams, rankPlan } from "./ranking.ts";
-import { upstreamPromptUnits } from "./request-body.ts";
-import { type SizingRun, admitRefusal, pricingOptionsFor, size } from "./sizing.ts";
+import { inputTokenBound, upstreamPromptUnits } from "./request-body.ts";
+import { type SizingRun, admitRefusal, laneAppendReserve, mixedProtocolInputSlack, pricingOptionsFor, size } from "./sizing.ts";
+import { type MixedPriceResult, MixedTranslationPool, priceMixedRoutes } from "./mixed-translation.ts";
 import { stackPlan } from "./stack-peer.ts";
 import { laneRoutes, rankRegion, stackRoute } from "./stack-routes.ts";
 import { presetFloor, pricedAtMsOf, rankingFeedAt } from "./state.ts";
@@ -46,10 +48,26 @@ const encoder = new TextEncoder();
 /** What admission.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface AdmissionRun extends DispatchRun, SizingRun {}
 
-/** The routes a model is admitted from: its native routes, or a translation's, priced with its target. */
+/** The routes a model is admitted from: its native routes, a translation's, or a unified mixed-protocol pool. */
 type Eligible =
   | { readonly kind: "native"; readonly records: readonly RouteRecord[]; readonly priceFloorAnchors?: readonly RouteRecord[] }
+  | {
+      readonly kind: "mixed";
+      readonly nativeRecords: readonly RouteRecord[];
+      readonly crossRecords: readonly RouteRecord[];
+      readonly targetOrder: readonly Protocol[];
+      readonly priceFloorAnchors?: readonly RouteRecord[];
+    }
   | { readonly kind: "priced"; readonly routes: Route[]; readonly bound: RateBound; readonly toolReserve: bigint; readonly features: RequestedPricingFeatures };
+
+/**
+ * Every candidate in a mixed-protocol admission was excluded by the 1.5x price guard or refused translation:
+ * `serveModel` cleanly runs the native-only path (preserving Option C / exact native 503) or `serveTranslation`.
+ */
+export interface MixedExhausted {
+  readonly kind: "mixed_exhausted";
+  readonly untranslatable: boolean;
+}
 
 /** Routes as priced: the routes, the rates the hold is bounded at, and their tool reserve. */
 interface PricedRoutes {
@@ -108,12 +126,68 @@ interface PoolSaturated {
 }
 
 /**
+ * Every live native route was excluded by the 1.5x default price-overflow guard while cheaper live supply exists on
+ * another protocol (`admitPlanned`): `serveModel` attempts cross-protocol translation onto those cheaper protocols
+ * before failing closed to `error`.
+ */
+export interface PriceOverflowFallback {
+  readonly kind: "price_overflow_fallback";
+  readonly error: ApiError;
+  readonly excluded: readonly RouteRecord[];
+  readonly cheaperProtocols: readonly Protocol[];
+}
+
+/**
  * `admitPlanned`, after which a recovery lease the plan's head took goes back when no attempt was sent: a request
  * refused, unrouted or gone before it dispatched holds no probe another request could carry (the server's
  * `ProbeLease`, dropped unsent). `saturated`: given when the model's private pool allows public fallback (serve-model.ts
  * `publicInstead`), the public pass a reservation the pool's capacity refused is served by instead of 503
- * `private_pool_unavailable`, after the lease went back.
+ * `private_pool_unavailable`, after the lease went back. `allowPriceOverflowFallback`: when `true`, returns
+ * `PriceOverflowFallback` instead of recording 503 when every live native route is excluded by the 1.5x cross-protocol
+ * price guard while cheaper live protocols exist, so `serveModel` can attempt translation before failing closed.
  */
+export async function admit(
+  run: AdmissionRun,
+  snapshot: GatewaySnapshot,
+  key: KeyRecord,
+  parsed: ParsedRequest,
+  body: Body,
+  canonical: CanonicalRequest,
+  candidates: number,
+  eligible: Exclude<Eligible, { readonly kind: "mixed" }>,
+  billed: () => ReturnType<typeof billedInputOf>,
+  bodyRead: number,
+  saturated?: (() => Promise<ModelResult>) | null,
+  allowPriceOverflowFallback?: false,
+): Promise<ModelResult>;
+export async function admit(
+  run: AdmissionRun,
+  snapshot: GatewaySnapshot,
+  key: KeyRecord,
+  parsed: ParsedRequest,
+  body: Body,
+  canonical: CanonicalRequest,
+  candidates: number,
+  eligible: Exclude<Eligible, { readonly kind: "mixed" }>,
+  billed: () => ReturnType<typeof billedInputOf>,
+  bodyRead: number,
+  saturated: (() => Promise<ModelResult>) | null,
+  allowPriceOverflowFallback: boolean,
+): Promise<ModelResult | PriceOverflowFallback>;
+export async function admit(
+  run: AdmissionRun,
+  snapshot: GatewaySnapshot,
+  key: KeyRecord,
+  parsed: ParsedRequest,
+  body: Body,
+  canonical: CanonicalRequest,
+  candidates: number,
+  eligible: Eligible,
+  billed: () => ReturnType<typeof billedInputOf>,
+  bodyRead: number,
+  saturated: (() => Promise<ModelResult>) | null,
+  allowPriceOverflowFallback: boolean,
+): Promise<ModelResult | PriceOverflowFallback | MixedExhausted>;
 export async function admit(
   run: AdmissionRun,
   snapshot: GatewaySnapshot,
@@ -126,16 +200,32 @@ export async function admit(
   billed: () => ReturnType<typeof billedInputOf>,
   bodyRead: number,
   saturated: (() => Promise<ModelResult>) | null = null,
-): Promise<ModelResult> {
-  let result: ModelResult | PoolSaturated;
+  allowPriceOverflowFallback = false,
+): Promise<ModelResult | PriceOverflowFallback | MixedExhausted> {
+  let result: ModelResult | PoolSaturated | PriceOverflowFallback | MixedExhausted;
   try {
-    result = await admitPlanned(run, snapshot, key, parsed, body, canonical, candidates, eligible, billed, bodyRead, saturated !== null);
+    result = await admitPlanned(
+      run,
+      snapshot,
+      key,
+      parsed,
+      body,
+      canonical,
+      candidates,
+      eligible,
+      billed,
+      bodyRead,
+      saturated !== null,
+      allowPriceOverflowFallback,
+    );
   } finally {
     await run.routing.heldProbe.giveBack();
   }
-  if (result.kind !== "pool_saturated") return result;
-  // `admitPlanned` answers it only when `saturated` is given.
-  return saturated === null ? final(refuse(run, refusedByRunPool(run, "pool_capacity_saturated"), "reservation")) : saturated();
+  if (result.kind === "pool_saturated") {
+    // `admitPlanned` answers it only when `saturated` is given.
+    return saturated === null ? final(refuse(run, refusedByRunPool(run, "pool_capacity_saturated"), "reservation")) : saturated();
+  }
+  return result;
 }
 
 /**
@@ -160,18 +250,19 @@ export async function admitPlanned(
   billed: () => ReturnType<typeof billedInputOf>,
   bodyRead: number,
   poolFallback = false,
-): Promise<ModelResult | PoolSaturated> {
+  allowPriceOverflowFallback = false,
+): Promise<ModelResult | PoolSaturated | PriceOverflowFallback | MixedExhausted> {
   const { clock } = run.deps;
   const protocol = run.protocol;
   const keys = await requestKeys(run, key);
   if (keys instanceof ApiError) return final(refuse(run, keys, "idempotency"));
-  const priced = await pricedRoutes(run, snapshot, key.workspaceId, parsed, canonical, eligible, billed, keys.requestKey);
+  const priced = await pricedRoutes(run, snapshot, key.workspaceId, parsed, canonical, eligible, billed, keys.requestKey, allowPriceOverflowFallback);
   if ("kind" in priced) return priced;
   const untrusted = trustRequest(run, parsed, canonical);
   if (untrusted !== null) return untrusted;
   const held = await holdAndAdmit(run, { snapshot, key, parsed, canonical, candidates, billed, bodyRead, ...keys, ...priced });
   if ("kind" in held) return held;
-  const { sized, ranked } = held;
+  const { sized, ranked, canonical: admittedCanonical } = held;
   const session = run.facts.privatePricingSession;
   if (session !== null) {
     const reserved = await session.reserveBeforeDispatch({
@@ -215,7 +306,7 @@ export async function admitPlanned(
   run.admitting.firstAdmittedAt ??= admittedAt;
   const scope = scopeWithRoutes(scopeOf(protocol, parsed.value), protocol, parsed.value, ranked.plan.some(provesImageOutput));
   const outputPasses = priced.compacts ? 2 : 1;
-  return dispatchAndRelay(run, { snapshot, parsed, body, canonical, routes: ranked.routes, kept: ranked.kept, afterDecline: ranked.afterDecline, bound: sized.bound, sizing: sized.sizing, overlay: sized.overlay, candidates: candidates * outputPasses, plan: ranked.plan, head: ranked.head, bodyRead, admittedAt, scope });
+  return dispatchAndRelay(run, { snapshot, parsed, body, canonical: admittedCanonical, routes: ranked.routes, kept: ranked.kept, afterDecline: ranked.afterDecline, bound: sized.bound, sizing: sized.sizing, overlay: sized.overlay, candidates: candidates * outputPasses, plan: ranked.plan, head: ranked.head, bodyRead, admittedAt, scope });
 }
 
 /**
@@ -293,7 +384,19 @@ export type PriceOverflowGuardResult =
       readonly excluded: readonly RouteRecord[];
       readonly priceGuard?: PriceGuardContext;
     }
-  | { readonly ok: false; readonly error: ApiError; readonly excluded: readonly RouteRecord[] };
+  | {
+      readonly ok: false;
+      readonly reason: "price_overflow";
+      readonly error: ApiError;
+      readonly excluded: readonly RouteRecord[];
+      readonly cheaperProtocols: readonly Protocol[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "pricing";
+      readonly error: ApiError;
+      readonly excluded: readonly RouteRecord[];
+    };
 
 /** Builds a `price_overflow_allowed` disclosure context when the caller explicitly opted into `price_overflow: "allow"`. */
 export function priceOverflowAllowedContext(
@@ -351,6 +454,11 @@ export async function applyPriceOverflowGuard(
   features: RequestedPricingFeatures,
   compacts: boolean,
   upstreamProto: Protocol,
+  options?: {
+    readonly allowOfficialAnchor?: boolean;
+    readonly repriceKept?: (records: readonly RouteRecord[]) => Priced;
+    readonly mixedClientProtocol?: Protocol;
+  },
 ): Promise<PriceOverflowGuardResult> {
   const maxPrice = run.routing.preference.maxPrice;
   const anchorRoutes =
@@ -370,13 +478,14 @@ export async function applyPriceOverflowGuard(
   const pinnedEndpoint = pinnedSessionEndpointForPriceGuard(run, snapshot, workspaceId, routes);
   const workload = run.routing.routingParams.workload;
   const pinnedExempt = pinnedEndpoint === null ? undefined : (r: Route) => r.record.endpointId === pinnedEndpoint;
-  const overflow = filterByPriceOverflow(routes, allAnchors, workload, undefined, pinnedExempt);
+  const mixedProto = options?.mixedClientProtocol;
+  const overflow = filterByPriceOverflow(routes, allAnchors, workload, undefined, pinnedExempt, mixedProto);
   if (overflow.excluded.length === 0) return { ok: true, changed: false };
   const excluded = overflow.excluded.map((r) => r.record);
   if (overflow.kept.length === 0) {
     const at = run.deps.clock();
     const rests = await shardRestView(run.deps.shardRests, allAnchors, stream, at, run.deps.cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
-    const cheaperApis = cheaperLiveApisForPriceOverflow(
+    const cheaperProtocols = cheaperLiveProtocolsForPriceOverflow(
       overflow.excluded,
       allAnchors,
       run.protocol,
@@ -387,32 +496,36 @@ export async function applyPriceOverflowGuard(
         laneRoutes(run, r) &&
         rests(rankKeyOf(r, stream, run.rankRegionOf(r)), at) === undefined,
     );
+    const cheaperApis = priceOverflowApiPaths(cheaperProtocols);
     // OD-270 Option C (2026-12-19): when `price_overflow` was omitted at every level (never explicit `"capped"`)
     // and a true cross-protocol price split excludes every route on the requested API, allow serving routes on the
     // requested API whose every billed buyer component sits <= fresh (<= 30d) first-party official API price while
     // keeping the within-API 1.5x guard active. Explicit `"capped"`, missing, stale, or over-official routes fail closed to 503.
-    const officialAnchor = filterByOfficialReferenceAnchor({
-      routes,
-      allAnchors,
-      clientProtocol: run.protocol,
-      upstreamProtocol: upstreamProto,
-      cheaperApis,
-      official: snapshot.routing?.officialPrices?.get(model),
-      workload,
-      nowMs: at,
-      explicitlyCapped: !run.routing.preference.priceOverflowAllowsOfficialAnchor(),
-      feeBps,
-      serviceTier: features.serviceTier,
-      pricedAtMs: pricedAtMsOf(run),
-      exempt: pinnedExempt,
-      sameProtocolAnchor: (record) => {
-        if (record.protocol === run.protocol) return true;
-        if (record.protocol !== upstreamProto) return false;
-        return run.lane === null || (record.auth !== "lane_relay" && !isAttestedRequiredRoute(record, run.lane.attestedUpstreams));
-      },
-    });
+    const officialAnchor =
+      options?.allowOfficialAnchor === false
+        ? null
+        : filterByOfficialReferenceAnchor({
+            routes,
+            allAnchors,
+            clientProtocol: run.protocol,
+            upstreamProtocol: upstreamProto,
+            cheaperApis,
+            official: snapshot.routing?.officialPrices?.get(model),
+            workload,
+            nowMs: at,
+            explicitlyCapped: !run.routing.preference.priceOverflowAllowsOfficialAnchor(),
+            feeBps,
+            serviceTier: features.serviceTier,
+            pricedAtMs: pricedAtMsOf(run),
+            exempt: pinnedExempt,
+            sameProtocolAnchor: (record) => {
+              if (record.protocol === run.protocol) return true;
+              if (record.protocol !== upstreamProto) return false;
+              return run.lane === null || (record.auth !== "lane_relay" && !isAttestedRequiredRoute(record, run.lane.attestedUpstreams));
+            },
+          });
     if (officialAnchor === null) {
-      return { ok: false, error: priceOverflowUnavailableError(cheaperApis), excluded };
+      return { ok: false, reason: "price_overflow", error: priceOverflowUnavailableError(cheaperApis), excluded, cheaperProtocols };
     }
     const anchorKeptRecords = officialAnchor.kept.map((r) => r.record);
     const anchorRepriced = priceRoutes(
@@ -425,6 +538,7 @@ export async function applyPriceOverflowGuard(
     if (!anchorRepriced.ok) {
       return {
         ok: false,
+        reason: "pricing",
         error: pricingRefusalError(anchorRepriced, { model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }),
         excluded: officialAnchor.excluded.map((r) => r.record),
       };
@@ -444,15 +558,18 @@ export async function applyPriceOverflowGuard(
     };
   }
   const keptRecords = overflow.kept.map((r) => r.record);
-  const repriced = priceRoutes(
-    keptRecords,
-    billed,
-    feeBps,
-    maxPrice,
-    pricingOptionsFor(run, snapshot, model, keptRecords, units, features, compacts, upstreamProto),
-  );
+  const repriced =
+    options?.repriceKept !== undefined
+      ? options.repriceKept(keptRecords)
+      : priceRoutes(
+          keptRecords,
+          billed,
+          feeBps,
+          maxPrice,
+          pricingOptionsFor(run, snapshot, model, keptRecords, units, features, compacts, upstreamProto),
+        );
   if (!repriced.ok) {
-    return { ok: false, error: pricingRefusalError(repriced, { model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), excluded };
+    return { ok: false, reason: "pricing", error: pricingRefusalError(repriced, { model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), excluded };
   }
   return { ok: true, changed: true, routes: repriced.routes, bound: repriced.bound, toolReserve: repriced.toolReserve, excluded };
 }
@@ -470,7 +587,8 @@ async function pricedRoutes(
   eligible: Eligible,
   billed: () => ReturnType<typeof billedInputOf>,
   requestKey: string,
-): Promise<ModelResult | Pick<AdmitInput, "units" | "upstreamProto" | "compacts" | "features" | "initial" | "excluded">> {
+  allowPriceOverflowFallback = false,
+): Promise<ModelResult | PriceOverflowFallback | MixedExhausted | Pick<AdmitInput, "units" | "upstreamProto" | "compacts" | "features" | "initial" | "excluded">> {
   const { cfg, clock } = run.deps;
   const feeBps = run.facts.privatePoolFeeBps ?? cfg.platformFeeBps;
   const protocol = run.protocol;
@@ -489,7 +607,140 @@ async function pricedRoutes(
   let initialRoutes: Route[];
   let initialBound: RateBound;
   let initialToolReserve: bigint;
-  if (eligible.kind === "native") {
+  let mixedBilledByProto: Map<Protocol, BilledInput> | null = null;
+  let mixedTargetOrder: readonly Protocol[] | null = null;
+  let mixedShadowed: readonly Route[] = [];
+  const repriceRecords = (records: readonly RouteRecord[]): Priced => {
+    if (mixedTargetOrder === null) {
+      return priceRoutes(
+        records,
+        billed(),
+        feeBps,
+        run.routing.preference.maxPrice,
+        pricingOptionsFor(run, snapshot, canonical.model, records, units, features, compacts, upstreamProto),
+      );
+    }
+    return priceMixedRoutes({
+      run,
+      snapshot,
+      canonical,
+      parsedValue: parsed.value,
+      records,
+      clientProtocol: protocol,
+      nativeBilled: billed(),
+      feeBps,
+      maxPrice: run.routing.preference.maxPrice,
+      nativeUnits: units,
+      nativeFeatures: features,
+      nativeCompacts: compacts,
+      workload: run.routing.routingParams.workload,
+      targetOrder: mixedTargetOrder,
+      ...(mixedBilledByProto === null ? {} : { billedByProto: mixedBilledByProto }),
+    });
+  };
+  if (eligible.kind === "mixed") {
+    mixedTargetOrder = eligible.targetOrder;
+    const allRecords = [...eligible.nativeRecords, ...eligible.crossRecords];
+    const priced = priceMixedRoutes({
+      run,
+      snapshot,
+      canonical,
+      parsedValue: parsed.value,
+      records: allRecords,
+      clientProtocol: protocol,
+      nativeBilled: billed(),
+      feeBps,
+      maxPrice: run.routing.preference.maxPrice,
+      nativeUnits: units,
+      nativeFeatures: features,
+      nativeCompacts: compacts,
+      workload: run.routing.routingParams.workload,
+      targetOrder: eligible.targetOrder,
+    });
+    if (!priced.ok) {
+      if (priced.code === "routing_max_price_excluded_all" && priced.pricedOut !== undefined && priced.pricedOut.length > 0) {
+        const filtered = priced.pricedOut.map(({ route, input, output }) => ({ key: rankKeyOf(route, canonical.stream === true, rankRegion(run, route)), record: route, by: { by: "max_price" as const, input: Number(input), output: Number(output) } }));
+        run.routing.routingFacts = preferenceRefusedFactsOf(run, snapshot, canonical.model, filtered);
+      }
+      return unserved(run, pricingRefusalError(priced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
+    }
+    if (priced.unpriced.length > 0) {
+      for (const r of priced.unpriced) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: "unpriced" });
+    }
+    mixedBilledByProto = priced.billedByProto;
+    mixedShadowed = priced.shadowed;
+    initialRoutes = priced.routes;
+    initialBound = priced.bound;
+    initialToolReserve = priced.toolReserve;
+    if (
+      run.facts.privatePoolId === null &&
+      !run.caller.modelCheck &&
+      !run.admitting.pinned &&
+      run.routing.poolFallbackCap === null
+    ) {
+      if (run.routing.preference.priceOverflowGuardActive(run.routing.routingParams.maxPriceMultiple !== null)) {
+        run.routing.priceOverflowGuarded = true;
+        const guarded = await applyPriceOverflowGuard(
+          run,
+          snapshot,
+          workspaceId,
+          canonical.model,
+          canonical.stream === true,
+          initialRoutes,
+          eligible.priceFloorAnchors ?? [],
+          billed(),
+          feeBps,
+          units,
+          features,
+          compacts,
+          upstreamProto,
+          { allowOfficialAnchor: false, repriceKept: repriceRecords, mixedClientProtocol: protocol },
+        );
+        if (!guarded.ok) {
+          if (eligible.nativeRecords.length > 0 && guarded.reason === "price_overflow") {
+            // Neither native nor translated routes survived the 1.5x guard: delegate cleanly to native-only
+            // admission so Option C (for <= official native routes) or exact native 503 skip parity runs.
+            return { kind: "mixed_exhausted", untranslatable: false };
+          }
+          run.routing.priceOverflowExcluded = guarded.excluded.length;
+          for (const r of guarded.excluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
+          return unserved(run, guarded.error, "pricing");
+        }
+        if (guarded.changed) {
+          run.routing.priceOverflowExcluded = guarded.excluded.length;
+          for (const r of guarded.excluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
+          initialRoutes = guarded.routes;
+          initialBound = guarded.bound;
+          initialToolReserve = guarded.toolReserve;
+          if (guarded.priceGuard !== undefined) run.routing.priceGuard = guarded.priceGuard;
+        }
+        if (mixedShadowed.length > 0) {
+          mixedShadowed = filterByPriceOverflow(
+            mixedShadowed,
+            [...initialRoutes, ...mixedShadowed],
+            run.routing.routingParams.workload,
+            undefined,
+            undefined,
+            protocol,
+          ).kept;
+        }
+      } else if (run.routing.preference.priceOverflow === "allow") {
+        run.routing.priceGuard = priceOverflowAllowedContext(
+          run,
+          snapshot,
+          canonical.model,
+          initialRoutes,
+          eligible.priceFloorAnchors ?? [],
+          billed(),
+          feeBps,
+          units,
+          features,
+          compacts,
+          upstreamProto,
+        );
+      }
+    }
+  } else if (eligible.kind === "native") {
     const priced = priceRoutes(
       eligible.records,
       billed(),
@@ -538,6 +789,14 @@ async function pricedRoutes(
           upstreamProto,
         );
         if (!guarded.ok) {
+          if (allowPriceOverflowFallback && guarded.reason === "price_overflow" && guarded.cheaperProtocols.length > 0) {
+            return {
+              kind: "price_overflow_fallback",
+              error: guarded.error,
+              excluded: guarded.excluded,
+              cheaperProtocols: guarded.cheaperProtocols,
+            };
+          }
           run.routing.priceOverflowExcluded = guarded.excluded.length;
           for (const r of guarded.excluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
           return unserved(run, guarded.error, "pricing");
@@ -549,6 +808,16 @@ async function pricedRoutes(
           initialBound = guarded.bound;
           initialToolReserve = guarded.toolReserve;
           if (guarded.priceGuard !== undefined) run.routing.priceGuard = guarded.priceGuard;
+        }
+        if (mixedShadowed.length > 0) {
+          mixedShadowed = filterByPriceOverflow(
+            mixedShadowed,
+            [...initialRoutes, ...mixedShadowed],
+            run.routing.routingParams.workload,
+            undefined,
+            undefined,
+            protocol,
+          ).kept;
         }
       } else if (run.routing.preference.priceOverflow === "allow") {
         run.routing.priceGuard = priceOverflowAllowedContext(
@@ -595,6 +864,7 @@ async function pricedRoutes(
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
     generative: true,
+    ...(eligible.kind === "mixed" && initialRoutes.some((r) => r.record.protocol !== protocol) ? { clientProtocol: protocol } : {}),
   };
   const utility = utilityRoutesOf(snapshot, initialRoutes, now, stream, run.rankRegionOf, rankingFeedAt(run));
   const relaxed = rests === null || !run.routing.relaxFloor ? null : relaxedAsk(strict, utility, rests, now);
@@ -603,17 +873,28 @@ async function pricedRoutes(
   const excluded = screened.excluded;
   if (excluded.length > 0) {
     const passingRecords = screened.passing.map((r) => r.record);
-    const repriced = priceRoutes(
-      passingRecords,
-      billed(),
-      feeBps,
-      run.routing.preference.maxPrice,
-      pricingOptionsFor(run, snapshot, canonical.model, passingRecords, units, features, compacts, upstreamProto),
-    );
+    const repriced = repriceRecords(passingRecords);
     if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
     initialRoutes = repriced.routes;
     initialBound = repriced.bound;
     initialToolReserve = repriced.toolReserve;
+  }
+  if (eligible.kind === "mixed" && mixedBilledByProto !== null && mixedTargetOrder !== null && initialRoutes.some((r) => r.record.protocol !== protocol)) {
+    run.facts.mixedPool = new MixedTranslationPool({
+      client: protocol,
+      model: canonical.model,
+      stream: canonical.stream,
+      pathModel: run.facts.pathModel ?? undefined,
+      parsed,
+      canonical,
+      maxBodyBytes: BigInt(cfg.bodyParseMaxBytes),
+      nativeBilled: billed(),
+      billedByProto: mixedBilledByProto,
+      targetOrder: mixedTargetOrder,
+      requireLossless: eligible.nativeRecords.length > 0,
+      shadowedRoutes: mixedShadowed,
+    });
+    run.routing.routeClass = routeClassOfRoutes(initialRoutes.map((r) => r.record));
   }
   return { units, upstreamProto, compacts, features, initial: { routes: initialRoutes, bound: initialBound, toolReserve: initialToolReserve }, excluded };
 }
@@ -638,8 +919,44 @@ function trustRequest(run: AdmissionRun, parsed: ParsedRequest, canonical: Canon
   return null;
 }
 
+/** Reprices a subset of routes using `priceMixedRoutes` when a mixed-protocol pool is active, else `priceRoutes`. */
+function repriceForPool(
+  run: AdmissionRun,
+  a: AdmitInput,
+  records: readonly RouteRecord[],
+  feeBps: number,
+): Priced | MixedPriceResult {
+  const pool = run.facts.mixedPool;
+  if (pool === null) {
+    return priceRoutes(
+      records,
+      a.billed(),
+      feeBps,
+      run.routing.preference.maxPrice,
+      pricingOptionsFor(run, a.snapshot, a.canonical.model, records, a.units, a.features, a.compacts, a.upstreamProto),
+    );
+  }
+  return priceMixedRoutes({
+    run,
+    snapshot: a.snapshot,
+    canonical: a.canonical,
+    parsedValue: a.parsed.value,
+    records,
+    clientProtocol: run.protocol,
+    nativeBilled: pool.nativeBilled,
+    feeBps,
+    maxPrice: run.routing.preference.maxPrice,
+    nativeUnits: a.units,
+    nativeFeatures: a.features,
+    nativeCompacts: a.compacts,
+    workload: run.routing.routingParams.workload,
+    targetOrder: pool.targetOrder,
+    billedByProto: pool.billedByProto,
+  });
+}
+
 /** The hold sized, the plan ranked and the hold admitted, refitted while the account says how much is left. */
-async function holdAndAdmit(run: AdmissionRun, a: AdmitInput): Promise<ModelResult | { readonly sized: SizedHold; readonly ranked: RankedPlan }> {
+async function holdAndAdmit(run: AdmissionRun, a: AdmitInput): Promise<ModelResult | MixedExhausted | { readonly sized: SizedHold; readonly ranked: RankedPlan; readonly canonical: CanonicalRequest }> {
   // Size the hold, admit it; refit a smaller one when the account says how much is left.
   // No part of the answer is sized here: a non-streaming answer passes as it arrives, what it keeps
   // weighed against ANSWER_HELD_MAX_BYTES as it goes (answer.ts), and a held stream is bounded as it
@@ -654,18 +971,176 @@ async function holdAndAdmit(run: AdmissionRun, a: AdmitInput): Promise<ModelResu
   const baseKey = !run.admitting.reserved;
   const refits: Refits = { room, keySpend, baseKey, nextAttempt: baseKey ? run.caller.baseKeyAttempt : 0 };
   let previous: Refused | null = null;
+  let currentA: AdmitInput = a;
+  let mixedStrips = 0;
   for (let refit = 0; ; refit++) {
     if (run.presence.gone) return final(refuse(run, new ApiError(499, "client_cancelled"), "reservation"));
-    const sized = sizeHold(run, a, refits, previous);
+    let sized = sizeHold(run, currentA, refits, previous);
     if ("kind" in sized) return sized;
-    const ranked = await rankPlan(run, a, sized.routes);
+    const pool = run.facts.mixedPool;
+    if (pool !== null) {
+      const baseInputBound = inputTokenBound(run, currentA.units);
+      pool.noteAdmittedSizing({
+        defaultCap: sized.sizing.defaultCap,
+        writeCap: sized.sizing.writeCap,
+        outputCap: sized.sizing.outputCap,
+        heldOutput: sized.sizing.heldOutput,
+        inputBound: baseInputBound === undefined ? undefined : baseInputBound + mixedProtocolInputSlack(run, sized.routes, baseInputBound),
+        inputCost: sized.sizing.inputCost,
+        inputKind: sized.sizing.inputKind,
+        appendReserve: laneAppendReserve(run, sized.routes),
+      });
+    }
+    const ranked = await rankPlan(run, currentA, sized.routes);
     if ("kind" in ranked) return ranked;
     if (run.presence.gone) {
       if (ranked.head !== null) run.ctx.waitUntil(ranked.head.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
       return final(refuse(run, new ApiError(499, "client_cancelled"), "reservation"));
     }
-    const admitted = await admitHold(run, a, refits, sized, ranked, refit);
-    if (admitted === "admitted") return { sized, ranked };
+    // Lazy head materialization on a mixed-protocol pool: zero translations run when plan[0] is native (<= 3%
+    // tie-breaker or cheaper native). When plan[0] is translated, materialize ONLY that one protocol before
+    // admitting the hold so capability, trust, output cap, and prompt-unit bounds are verified upfront.
+    if (pool !== null) {
+      const headRoute = ranked.plan[0];
+      if (headRoute === undefined || headRoute.record.protocol === run.protocol) {
+        run.facts.translation = null;
+        run.facts.translationCap = null;
+      } else {
+        const targetProto = headRoute.record.protocol;
+        const releaseHead = async (): Promise<void> => {
+          if (ranked.head !== null) {
+            run.ctx.waitUntil(ranked.head.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
+          }
+          await run.routing.heldProbe.giveBack();
+        };
+        const stripAndRetry = async (dropAllTranslated: boolean, dropEndpointId?: string): Promise<ModelResult | MixedExhausted | "retry"> => {
+          await releaseHead();
+          run.facts.translation = null;
+          run.facts.translationCap = null;
+          const keepRoute = (r: Route) =>
+            dropAllTranslated
+              ? r.record.protocol === run.protocol
+              : dropEndpointId !== undefined
+                ? !(r.record.endpointId === dropEndpointId && r.record.protocol === targetProto)
+                : r.record.protocol !== targetProto;
+          const remaining = currentA.initial.routes.filter(keepRoute);
+          const remainingExcluded = currentA.excluded.filter(keepRoute);
+          const survivingEndpoints = new Set<string>();
+          for (const r of remaining) survivingEndpoints.add(r.record.endpointId);
+          for (const r of remainingExcluded) survivingEndpoints.add(r.record.endpointId);
+          // Restore any native or alternate-protocol route for a dual-protocol endpoint whose winning translated copy
+          // was just stripped (e.g., rejected as lossy), so dedup never drops the endpoint's native route.
+          const restoredRecords: RouteRecord[] = [];
+          for (const s of pool.shadowedRoutes) {
+            if (!keepRoute(s)) continue;
+            if (survivingEndpoints.has(s.record.endpointId)) continue;
+            if (pool.isRejected(s.record.protocol)) continue;
+            restoredRecords.push(s.record);
+          }
+          const nextRecords = [...remaining.map((r) => r.record), ...restoredRecords];
+          if (nextRecords.length === 0 || mixedStrips >= 8) {
+            const untranslatable = pool.requestUntranslatable;
+            pool.releaseAll();
+            run.facts.mixedPool = null;
+            return { kind: "mixed_exhausted", untranslatable };
+          }
+          mixedStrips += 1;
+          const feeBps = run.facts.privatePoolFeeBps ?? run.deps.cfg.platformFeeBps;
+          const repriced = repriceForPool(run, currentA, nextRecords, feeBps);
+          if (!repriced.ok) {
+            const untranslatable = pool.requestUntranslatable;
+            pool.releaseAll();
+            run.facts.mixedPool = null;
+            return { kind: "mixed_exhausted", untranslatable };
+          }
+          pool.shadowedRoutes = "shadowed" in repriced ? repriced.shadowed : [];
+          currentA = {
+            ...currentA,
+            initial: { routes: repriced.routes, bound: repriced.bound, toolReserve: repriced.toolReserve },
+            excluded: remainingExcluded,
+          };
+          if (!repriced.routes.some((r) => r.record.protocol !== run.protocol)) {
+            pool.releaseAll();
+            run.facts.mixedPool = null;
+          }
+          run.routing.routeClass = routeClassOfRoutes(repriced.routes.map((r) => r.record));
+          previous = null;
+          return "retry";
+        };
+
+        const mat = pool.materialize(run, targetProto);
+        if (!mat.ok) {
+          if (mat.memoryCapacity === true) {
+            await releaseHead();
+            return final(refuse(run, gatewayMemoryCapacityError(), "trust_request"));
+          }
+          const next = await stripAndRetry(mat.allTranslated);
+          if (next === "retry") {
+            refit -= 1;
+            continue;
+          }
+          return next;
+        }
+        if (mat.verdict !== null) inspected(run, mat.verdict, false);
+        if (!capable(headRoute.record, mat.translation.contract, false)) {
+          const next = await stripAndRetry(false, headRoute.record.endpointId);
+          if (next === "retry") {
+            refit -= 1;
+            continue;
+          }
+          return next;
+        }
+        const applied = pool.applySizingCap(sized.sizing);
+        if (!applied.ok) {
+          pool.rejectProtocol(targetProto);
+          const next = await stripAndRetry(false);
+          if (next === "retry") {
+            refit -= 1;
+            continue;
+          }
+          return next;
+        }
+        run.facts.translation = mat.translation;
+        run.facts.translationCap = applied.translationCap;
+        run.facts.opencodeTurn = false;
+        run.facts.turnThinking = null;
+        if (sized.sizing.defaultCap) {
+          run.facts.outputCap = applied.written ? applied.effectiveOutputCap : null;
+          run.facts.outputCapSource = applied.written ? "default" : null;
+        }
+        const prevBound = inputTokenBound(run, currentA.units);
+        const tBound = mat.units?.bodyBound();
+        const capChanged = mat.cap !== currentA.canonical.max_output_tokens;
+        const needsLargerInput = prevBound !== undefined && (tBound === undefined || tBound > prevBound);
+        if (capChanged || needsLargerInput) {
+          const updatedA: AdmitInput = {
+            ...currentA,
+            canonical: capChanged ? { ...currentA.canonical, max_output_tokens: mat.cap } : currentA.canonical,
+            units: needsLargerInput ? mat.units : currentA.units,
+          };
+          const resized = sizeHold(run, updatedA, refits, previous);
+          if ("kind" in resized) {
+            await releaseHead();
+            return resized;
+          }
+          sized = resized;
+          currentA = updatedA;
+          const resizedInputBound = inputTokenBound(run, currentA.units);
+          pool.noteAdmittedSizing({
+            defaultCap: sized.sizing.defaultCap,
+            writeCap: sized.sizing.writeCap,
+            outputCap: sized.sizing.outputCap,
+            heldOutput: sized.sizing.heldOutput,
+            inputBound: resizedInputBound === undefined ? undefined : resizedInputBound + mixedProtocolInputSlack(run, sized.routes, resizedInputBound),
+            inputCost: sized.sizing.inputCost,
+            inputKind: sized.sizing.inputKind,
+            appendReserve: laneAppendReserve(run, sized.routes),
+          });
+        }
+      }
+    }
+    const admitted = await admitHold(run, currentA, refits, sized, ranked, refit);
+    if (admitted === "admitted") return { sized, ranked, canonical: currentA.canonical };
     if ("kind" in admitted) return admitted;
     previous = admitted;
   }
@@ -690,8 +1165,10 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
   let toolReserve = a.initial.toolReserve;
   let sizing: Sizing;
   let overlay: Overlay;
+  const pool = run.facts.mixedPool;
+  const repriceSubset = pool === null ? undefined : (records: readonly RouteRecord[]) => repriceForPool(run, a, records, feeBps);
   run.admitting.admission = "cost_ceiling";
-  let sized = size(run, snapshot, canonical, candidates, routes, bound, toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms);
+  let sized = size(run, snapshot, canonical, candidates, routes, bound, toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset);
   // A refusal on what the model costs (its ceiling, the output at its price) is the model's: a cheaper
   // model the customer listed may serve the request. One on memory, balance or the key's limit is final.
   if ("error" in sized) {
@@ -699,15 +1176,18 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
       const direct = routes.filter((r) => !(stackRoute(run, r.record) && stackPlan(run, r).ok));
       if (direct.length > 0) {
         const directRecords = direct.map((r) => r.record);
-        const repriced = priceRoutes(
-          directRecords,
-          billed(),
-          feeBps,
-          run.routing.preference.maxPrice,
-          pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
-        );
+        const repriced =
+          repriceSubset !== undefined
+            ? repriceSubset(directRecords)
+            : priceRoutes(
+                directRecords,
+                billed(),
+                feeBps,
+                run.routing.preference.maxPrice,
+                pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
+              );
         if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-        sized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms);
+        sized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset);
       }
     }
     if ("error" in sized) return sized.nextModel ? unserved(run, sized.error, "cost_ceiling") : final(refuse(run, sized.error, "cost_ceiling"));
@@ -731,15 +1211,18 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
       return previous !== null && m >= previous.held ? final(refuse(run, previous.refusal, "reservation")) : final(refuse(run, stackCapRequired(), "cost_ceiling"));
     }
     const directRecords = direct.map((r) => r.record);
-    const repriced = priceRoutes(
-      directRecords,
-      billed(),
-      feeBps,
-      run.routing.preference.maxPrice,
-      pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
-    );
+    const repriced =
+      repriceSubset !== undefined
+        ? repriceSubset(directRecords)
+        : priceRoutes(
+            directRecords,
+            billed(),
+            feeBps,
+            run.routing.preference.maxPrice,
+            pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
+          );
     if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms);
+    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset);
     if ("error" in resized) return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
     ({ sizing, routes, bound, toolReserve } = resized);
     m = sizing.priced.bound(sizing.heldOutput);
@@ -750,7 +1233,17 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
   // policy (`gray-lane-rewrites-v1`) declares no op on Gemini's `generationConfig`, and a receipt names only declared
   // changes, so a request whose hold needs a cap Gray would write is refused the same way. A translated body is
   // another matter: the cap goes into it with the translation, which its receipt names (`request.translated.output_cap`).
-  if (written && run.lane !== null && protocol === "gemini" && translation === null) return final(refuse(run, geminiCapRequired(), "cost_ceiling"));
+  if (written && run.lane !== null && protocol === "gemini" && translation === null) {
+    const nonGemini = pool === null ? [] : routes.filter((r) => r.record.protocol !== "gemini");
+    if (nonGemini.length === 0) return final(refuse(run, geminiCapRequired(), "cost_ceiling"));
+    const repriced = repriceForPool(run, a, nonGemini.map((r) => r.record), feeBps);
+    if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
+    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset);
+    if ("error" in resized) return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
+    ({ sizing, routes, bound, toolReserve } = resized);
+    m = sizing.priced.bound(sizing.heldOutput);
+    written = sizing.defaultCap && sizing.writeCap;
+  }
   const decisions = rewriteDecisions({
     protocol,
     stream: canonical.stream,
@@ -770,29 +1263,37 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
   let translationCapWritten = written;
   let effectiveOutputCap = sizing.outputCap;
   if (translation !== null) {
-    // The cap Gray chose goes into the upstream body, with the upstream's field.
-    // When `written` is false (e.g. a model with no listed `maxOutput` in `snapshot.models`), a translated
-    // Anthropic legacy-thinking body may carry a pre-admission placeholder `max_tokens` above `sizing.heldOutput`:
-    // clamp it to `sizing.heldOutput` so an upstream never receives a larger cap than the hold covers.
-    const heldCap = Number(sizing.heldOutput > 4_294_967_295n ? 4_294_967_295n : sizing.heldOutput);
-    const placeholderExceedsHold =
-      sizing.defaultCap &&
-      !written &&
-      translation.upstream === "anthropic_messages" &&
-      typeof translation.body.max_tokens === "bigint" &&
-      translation.body.max_tokens > BigInt(heldCap);
-    if (written) {
-      translation.writeOutputCap(sizing.outputCap);
-      run.facts.translationCap = BigInt(sizing.outputCap);
-    } else if (placeholderExceedsHold) {
-      translation.writeOutputCap(heldCap);
-      run.facts.translationCap = BigInt(heldCap);
-      translationCapWritten = true;
-      effectiveOutputCap = heldCap;
+    if (pool !== null) {
+      const applied = pool.applySizingCap(sizing);
+      if (!applied.ok) return final(refuse(run, applied.error, "output_cap"));
+      run.facts.translationCap = applied.translationCap;
+      translationCapWritten = applied.written;
+      effectiveOutputCap = applied.effectiveOutputCap;
+    } else {
+      // The cap Gray chose goes into the upstream body, with the upstream's field.
+      // When `written` is false (e.g. a model with no listed `maxOutput` in `snapshot.models`), a translated
+      // Anthropic legacy-thinking body may carry a pre-admission placeholder `max_tokens` above `sizing.heldOutput`:
+      // clamp it to `sizing.heldOutput` so an upstream never receives a larger cap than the hold covers.
+      const heldCap = Number(sizing.heldOutput > 4_294_967_295n ? 4_294_967_295n : sizing.heldOutput);
+      const placeholderExceedsHold =
+        sizing.defaultCap &&
+        !written &&
+        translation.upstream === "anthropic_messages" &&
+        typeof translation.body.max_tokens === "bigint" &&
+        translation.body.max_tokens > BigInt(heldCap);
+      if (written) {
+        translation.writeOutputCap(sizing.outputCap);
+        run.facts.translationCap = BigInt(sizing.outputCap);
+      } else if (placeholderExceedsHold) {
+        translation.writeOutputCap(heldCap);
+        run.facts.translationCap = BigInt(heldCap);
+        translationCapWritten = true;
+        effectiveOutputCap = heldCap;
+      }
+      const stated = !sizing.defaultCap || translationCapWritten ? effectiveOutputCap : null;
+      const refreshed = translation.refreshContract(canonical.model, canonical.stream, stated);
+      if (refreshed !== null) return final(refuse(run, refreshed, "output_cap"));
     }
-    const stated = !sizing.defaultCap || translationCapWritten ? effectiveOutputCap : null;
-    const refreshed = translation.refreshContract(canonical.model, canonical.stream, stated);
-    if (refreshed !== null) return final(refuse(run, refreshed, "output_cap"));
   } else if (written && capOverlay(protocol, parsed.value, sizing.outputCap, overlay) !== undefined) {
     return final(refuse(run, new ApiError(400, "invalid_generation_config"), "output_cap"));
   }

@@ -82,13 +82,14 @@ export const STANDING_PRESETS: readonly Preset[] = ["standard", "interactive", "
  * outside-W routes relative to `scored[wIdx].facts.cost`, `wIdx` retains `(1 - chance)` of its probability and
  * `chance` is split across the operator-weighted exploration pool; otherwise `wIdx` retains its full probability.
  */
-function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], policy: RoutingPolicy, feedAvailable: boolean): Map<number, number> {
+function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], policy: RoutingPolicy, feedAvailable: boolean, clientProtocol?: string): Map<number, number> {
   const shares = new Map<number, number>();
   const totalW = bandTotal(groupBand);
   const share = policy.unselectedShare;
+  const exploreOutside = groupBand.nativeLed === true && clientProtocol !== undefined ? groupBand.outside.filter((i) => scored[i]!.route.protocol === clientProtocol) : groupBand.outside;
   for (const [wIdx, wWeight] of groupBand.window) {
     const pInW = wWeight / totalW;
-    const pool = share > 0 && groupBand.outside.length > 0 ? exploreCandidates(groupBand.outside, scored[wIdx]!.facts.cost, scored, feedAvailable) : [];
+    const pool = share > 0 && exploreOutside.length > 0 ? exploreCandidates(exploreOutside, scored[wIdx]!.facts.cost, scored, feedAvailable) : [];
     const chance = unselectedChance(policy, false, pool.length);
     if (chance > 0) {
       shares.set(wIdx, (shares.get(wIdx) ?? 0) + pInW * (1 - chance));
@@ -114,8 +115,8 @@ export function firstChoiceShares(input: UtilityInput): ReadonlyMap<string, numb
   if (outcome.kind !== "passed") return shares;
   const group = meterGroups(outcome.alive, scored).find((routes) => routes.length > 0);
   if (group === undefined) return shares;
-  const groupBand = band(group, scored, input.policy, bandCongestionOf(input));
-  const computed = groupFirstChoiceShares(groupBand, scored, input.policy, input.feedAvailable);
+  const groupBand = band(group, scored, input.policy, bandCongestionOf(input), input.clientProtocol);
+  const computed = groupFirstChoiceShares(groupBand, scored, input.policy, input.feedAvailable, input.clientProtocol);
   for (const [i, share] of computed) shares.set(scored[i]!.route.key, share);
   return shares;
 }
@@ -142,9 +143,9 @@ export function presetStanding(input: UtilityInput, subject: string): StandingRe
   const unscored: StandingResult = { state: "behind", share: 0, behind: null, price_cut_to_enter: null, share_on_entry: null, excluded_by: null };
   // Never first while a token-priced route passes, whatever its price, and not compared with that group.
   if (own.facts.unit && tokens.length > 0) return unscored;
-  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled));
+  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled), modeled.clientProtocol);
   const base: StandingResult = { ...unscored, behind: Math.exp(groupBand.lnMax - own.lnU) - 1 };
-  const shares = groupFirstChoiceShares(groupBand, scored, modeled.policy, modeled.feedAvailable);
+  const shares = groupFirstChoiceShares(groupBand, scored, modeled.policy, modeled.feedAvailable, modeled.clientProtocol);
   const ownShare = shares.get(s) ?? 0;
   const drawn = groupBand.window.find(([i]) => i === s);
   if (drawn !== undefined) return { ...base, state: "draw", share: ownShare };

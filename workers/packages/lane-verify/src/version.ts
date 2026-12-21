@@ -5,4 +5,4 @@
  */
 declare const __GRAY_LANE_VERIFY_VERSION__: string | undefined;
 
-export const PACKAGE_VERSION: string = typeof __GRAY_LANE_VERIFY_VERSION__ === "string" ? __GRAY_LANE_VERIFY_VERSION__ : "1.19.0";
+export const PACKAGE_VERSION: string = typeof __GRAY_LANE_VERIFY_VERSION__ === "string" ? __GRAY_LANE_VERIFY_VERSION__ : "1.20.0";

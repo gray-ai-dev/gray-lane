@@ -23,6 +23,7 @@ import {
 } from "@gray/lane-wire";
 import {
   declineModeOf,
+  healthNeutral,
   type AcquireInput,
   type AcquireResult,
   type NoteInput,
@@ -46,10 +47,24 @@ import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./clien
  */
 const NEWER_RELEASE_MEMBERS = ["after_reset", "tokens"] as const;
 
+/** A health-exempt permit's mark in its release, as a bridge before it names it in a refusal (`releaseExempt`). */
+const EXEMPT_MARK = "permit.health_exempt";
+
+/** The release without the newer members a bridge refused; the others, which it took, stay. */
+function withoutNewerMembers(input: ReleaseInput, refused: readonly string[]): ReleaseInput {
+  const { afterReset, tokens, ...kept } = input;
+  return {
+    ...kept,
+    ...(afterReset === undefined || refused.includes("after_reset") ? {} : { afterReset }),
+    ...(tokens === undefined || refused.includes("tokens") ? {} : { tokens }),
+  };
+}
+
 /**
  * The newer members an `endpoint.release` was refused for, when that is all it was refused for: `HTTP 400 bad_request`
- * (or a 400 without the code header, as from a bridge before it) whose one issue is unrecognized top-level keys, each a
- * newer member this release sent (`sent`), none twice. The bridge's strict schema refuses the document before any shard
+ * (or a 400 without the code header, as from a bridge before it) whose one issue is unrecognized top-level keys
+ * (a health-exempt permit's: whose every issue is unrecognized keys, read with their paths), each a newer member this
+ * release sent (`sent`), none twice. The bridge's strict schema refuses the document before any shard
  * sees it, so a send without them is the release's first at the shard. Any other 400, an extra or unknown key, a key
  * this release did not send, a 5xx, a timeout or a lost connection answers null, and nothing is sent again here. So
  * does an ambiguous refusal, whose keys the client never reads (client.ts): a body or `detail` naming one member twice,
@@ -100,7 +115,7 @@ function refusedNewerMembers<M extends string>(error: unknown, sent: readonly M[
  * permit is handed back instead of held until its deadline. The shard counts each release once by its permit.
  */
 
-export class RemoteEndpointShard extends BridgeClient implements EndpointShardRpc {
+export class RemoteEndpointShard extends BridgeClient implements Required<EndpointShardRpc> {
   readonly #identity: { readonly endpointId: string; readonly region: string; readonly index: number };
 
   constructor(options: BridgeClientOptions, endpointId: string, region: string, index: number) {
@@ -119,9 +134,23 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
    * cooling key `breaker_open` and the request is answered as before. One warn line names the member, never a value.
    */
   async acquire(input: AcquireInput): Promise<AcquireResult> {
+    return this.#acquire(input, false);
+  }
+
+  /**
+   * A ModelTrace fingerprint probe's permit (EndpointShardCore `acquireExempt`): the acquire with `health_exempt`. A
+   * bridge before that member refuses the document, and one whose shard lacks the call answers `object_unavailable`:
+   * either throws, with nothing leased, and the route is passed over. It never goes again without the member, which would
+   * make it an ordinary request at the shard.
+   */
+  async acquireExempt(input: AcquireInput): Promise<AcquireResult> {
+    return this.#acquire(input, true);
+  }
+
+  async #acquire(input: AcquireInput, exempt: boolean): Promise<AcquireResult> {
     const mode = declineModeOf(input.stream);
     const options = { headers: { [ENDPOINT_DECLINE_REST_HEADER]: "1", [ENDPOINT_MODE_HEADER]: mode } };
-    const document = acquireInputDtoOf(input);
+    const document = acquireInputDtoOf(input, exempt);
     const sent = document.after_decline === undefined ? [] : (["after_decline"] as const);
     let answer: BridgeResponseOf<"endpoint.acquire">;
     try {
@@ -131,7 +160,7 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
       if (refused === null) throw error;
       emitStructuredLog({ level: "warn", event: "lane_endpoint_acquire_downgraded", unrecognized_keys: refused }, { stream: "warn" });
       const { afterDecline: _afterDecline, ...before } = input;
-      answer = await this.call("endpoint.acquire", bridgeCall("endpoint.acquire", this.#target()), acquireInputDtoOf(before), options);
+      answer = await this.call("endpoint.acquire", bridgeCall("endpoint.acquire", this.#target()), acquireInputDtoOf(before, exempt), options);
     }
     const result = acquireResultOf(answer);
     return result.ok ? { ...result, permit: { ...result.permit, mode } } : result;
@@ -148,10 +177,9 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
     const baseOptions = Object.keys(headers).length === 0 ? {} : { headers };
     const document = endpointReleaseInputDtoOf(wireInput);
     const sent = NEWER_RELEASE_MEMBERS.filter((member) => document[member] !== undefined);
+    const reads = input.permit.healthExempt === true ? { readUnrecognizedMembersOn400: true } : sent.length === 0 ? {} : { readUnrecognizedKeysOn400: true };
     try {
-      return endpointReleaseResultOf(
-        await this.call("endpoint.release", bridgeCall("endpoint.release", this.#target()), document, sent.length === 0 ? baseOptions : { ...baseOptions, readUnrecognizedKeysOn400: true }),
-      );
+      return endpointReleaseResultOf(await this.call("endpoint.release", bridgeCall("endpoint.release", this.#target()), document, { ...baseOptions, ...reads }));
     } catch (error) {
       const refused = refusedNewerMembers(error, sent);
       if (refused === null) throw error;
@@ -161,13 +189,38 @@ export class RemoteEndpointShard extends BridgeClient implements EndpointShardRp
       // more without exactly those members, so it reaches the shard instead of stranding the permit; the other newer
       // member, when the bridge took it, stays. One warn line names the refused members, never a value.
       emitStructuredLog({ level: "warn", event: "lane_endpoint_release_downgraded", unrecognized_keys: refused }, { stream: "warn" });
-      const { afterReset, tokens, ...kept } = wireInput;
-      const downgraded: ReleaseInput = {
-        ...kept,
-        ...(afterReset === undefined || refused.includes("after_reset") ? {} : { afterReset }),
-        ...(tokens === undefined || refused.includes("tokens") ? {} : { tokens }),
-      };
-      return endpointReleaseResultOf(await this.call("endpoint.release", bridgeCall("endpoint.release", this.#target()), endpointReleaseInputDtoOf(downgraded), baseOptions));
+      return endpointReleaseResultOf(await this.call("endpoint.release", bridgeCall("endpoint.release", this.#target()), endpointReleaseInputDtoOf(withoutNewerMembers(wireInput, refused)), baseOptions));
+    }
+  }
+
+  /**
+   * A health-exempt permit's release: `release`, whose token carries `health_exempt`, from which the bridge calls the
+   * shard's `releaseExempt`. A bridge rolled back under the permit to one before that member refuses the document and
+   * names it (`EXEMPT_MARK`), alone or with the newer members it does not know either. Only that refusal says the bridge is
+   * older: any other 400 (this version's, when its read of the body broke off) is thrown, and `releasePermit` sends the
+   * same release again.
+   *
+   * To the older bridge the release goes without the mark, first as a repeat: the shard that issued the permit still knows
+   * what it was for and takes the outcome whole, and one that has restarted since ignores a repeat, so it never counts
+   * the outcome for the route. What was not taken goes as a release that says nothing of the route's health, and what the
+   * provider's quota watch reads of the outcome is lost there (`healthNeutral`). No line of the VM's says it, which would
+   * be of these permits alone.
+   */
+  async releaseExempt(input: ReleaseInput): Promise<ReleaseResult> {
+    try {
+      return await this.release(input);
+    } catch (error) {
+      const refused = refusedNewerMembers(error, [
+        EXEMPT_MARK,
+        ...(input.afterReset === undefined ? [] : ["after_reset"]),
+        ...(input.tokens === undefined ? [] : ["tokens"]),
+      ]);
+      if (refused === null || !refused.includes(EXEMPT_MARK)) throw error;
+      const older = withoutNewerMembers(input, refused);
+      const { healthExempt: _healthExempt, ...permit } = older.permit;
+      const { afterReset: _afterReset, ...rest } = older;
+      const known = await this.release({ ...rest, permit, retry: true });
+      return known.released ? known : this.release(healthNeutral(older));
     }
   }
 

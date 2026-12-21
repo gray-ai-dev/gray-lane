@@ -345,6 +345,8 @@ export interface GatewaySnapshot {
   readonly translation?: string;
   /** `off` when the confidential entry does not translate (@gray/snapshot `Snapshot.entryTranslation`, ConfigDO's ENTRY_TRANSLATION); absent while it does. */
   readonly entryTranslation?: "off";
+  /** `off` when unified mixed-protocol utility ranking is rolled back (@gray/snapshot `Snapshot.entryMixedRanking`, ConfigDO's ENTRY_MIXED_RANKING); absent while on. */
+  readonly entryMixedRanking?: "off";
   /**
    * The operator's routing policy and the routed models' reference prices (r17, docs/utility-routing.md
    * "Configuration"), parsed once per snapshot version; unset: the code's defaults (@gray/routing
@@ -610,6 +612,7 @@ export function gatewaySnapshotOf(snapshot: Snapshot, mode: GatewayMode = "main"
     contentRecipients: view.contentRecipients,
     ...(view.translation === undefined ? {} : { translation: view.translation }),
     ...(view.entryTranslation === undefined ? {} : { entryTranslation: view.entryTranslation }),
+    ...(view.entryMixedRanking === undefined ? {} : { entryMixedRanking: view.entryMixedRanking }),
     ...(view.replayKey === undefined ? {} : { replayKey: view.replayKey }),
     mapped: view.mapped,
     facts: view.facts,

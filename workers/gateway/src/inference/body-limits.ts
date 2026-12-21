@@ -215,7 +215,7 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
 export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Uint8Array, o: Dispatch): Forwarded {
   const t = run.facts.translation!;
   const model = route.record.upstreamModel;
-  const key = `\u0002translated\u0000${model}`;
+  const key = `\u0002translated\u0000${t.upstream}\u0000${run.facts.translationCap ?? ""}\u0000${model}`;
   const cached = run.laneRelays.laneForwarded.get(key);
   if (cached !== undefined) return cached;
   let client: Json;

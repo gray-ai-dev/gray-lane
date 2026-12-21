@@ -1,6 +1,7 @@
 import { admitted, bindPermit, stillLive, type AdmittedRoute, type AdmissionSnapshot } from "./route-admission.ts";
-import type { EndpointLocator, EndpointShardRpc } from "./endpoint-rpc.ts";
+import { lacksCall, type EndpointLocator, type EndpointShardRpc } from "./endpoint-rpc.ts";
 import {
+  healthNeutral,
   rootName,
   shardIndex,
   shardName,
@@ -13,10 +14,11 @@ import {
   type PermitToken,
   type RefusalClass,
   type RefusalReason,
+  type ReleaseInput,
   type RetryRefusal,
   type RetryReleaseInput,
 } from "@gray/endpoint";
-import { durableObjectOverloaded, durableObjectReset, retryOnceIfRetryable, type LocationHint } from "@gray/config/gateway";
+import { durableObjectOverloaded, durableObjectReset, retryOnceIfRetryable, rpcMethodMissing, type LocationHint } from "@gray/config/gateway";
 import { LRUCache } from "lru-cache";
 import type { StreamTimers } from "./client.ts";
 import { gatewayNow, heldTimers } from "./clock.ts";
@@ -138,6 +140,11 @@ export type Acquired =
        * (docs/request-path-availability.md M4, `otherShard`), not back to a shard that may still be stalled.
        */
       readonly elsewhere?: true;
+      /**
+       * The shard of a release before `acquireExempt` lacked the RPC method (`rpcMethodMissing`): no permit was granted,
+       * unlike a lost answer where a permit may still be out.
+       */
+      readonly methodMissing?: true;
       /** The shard asked: a cold pass's repeat goes back to it (unless `elsewhere`), where the borrow is on its way. */
       readonly shardChoice: ShardChoice;
       /** As a permit's: the rests the shard's view held in force at the route when it refused. */
@@ -211,7 +218,9 @@ export async function settledWithin(work: Promise<unknown>, waitMs: number, time
  * a first call to a key a failure rest covers is refused `resting`, and the permit says which rests a
  * repeat's key is in. `snapshotVersion`, the request's snapshot: a shard holding no permits checks a view it would
  * refuse on with its root when the request's snapshot is newer than its last check (@gray/endpoint
- * `AcquireInput.snapshotVersion`).
+ * `AcquireInput.snapshotVersion`). `healthExempt`: the attempt tells its route's health nothing, and the shard is asked by
+ * the call that says so (`acquireExempt`), never by `acquire` instead: a shard of a Worker version before that call fails
+ * it with nothing taken, and the route is passed over as one that did not answer.
  */
 export async function acquirePermit(o: {
   readonly locate: EndpointLocator;
@@ -236,6 +245,7 @@ export async function acquirePermit(o: {
   readonly awaitLease?: true;
   /** A relay declined the request and it has no other route left: the shard may ask for the cooling key's early probe (`AcquireInput.afterDecline`). */
   readonly afterDecline?: true;
+  readonly healthExempt?: true;
   readonly restKey?: string;
   readonly snapshotVersion?: number;
   /** Rests an answer at this isolate ended that the shard may not have heard of yet (@gray/endpoint `AcquireInput.ended`). */
@@ -274,7 +284,8 @@ export async function acquirePermit(o: {
     ...(o.stream === undefined ? {} : { stream: o.stream }),
     ...(o.afterDecline === true ? { afterDecline: true as const } : {}),
   };
-  const call = o.locate(shard.name, region).acquire(input);
+  const at = o.locate(shard.name, region);
+  const call = o.healthExempt === true ? (at.acquireExempt?.(input) ?? lacksCall("acquireExempt")) : at.acquire(input);
   const result = await within(call, o.waitMs, o.timers);
   if (result === "timeout") {
     o.late(
@@ -287,7 +298,18 @@ export async function acquirePermit(o: {
   }
   // A reset shard restarts at once with its storage: the repeat goes back to it, once. Any other failure (an overloaded
   // object too): another shard.
-  if ("failed" in result) return { ok: false, reason: "unanswered", retryAfterMs: null, borrowing: true, ...(durableObjectReset(result.failed) ? {} : { elsewhere: true as const }), shardChoice: shard };
+  if ("failed" in result) {
+    const methodMissing = o.healthExempt === true && rpcMethodMissing(result.failed, "acquireExempt");
+    return {
+      ok: false,
+      reason: "unanswered",
+      retryAfterMs: null,
+      borrowing: true,
+      ...(durableObjectReset(result.failed) ? {} : { elsewhere: true as const }),
+      ...(methodMissing ? { methodMissing: true as const } : {}),
+      shardChoice: shard,
+    };
+  }
   o.counts.learn(endpointId, region, result.shardsPerRegion);
   const held = result.heldRests === undefined ? {} : { heldRests: result.heldRests };
   if (result.ok) bindPermit(o.route, result.permit);
@@ -302,7 +324,7 @@ export type Reserved = { readonly ok: true; readonly ticket: number } | { readon
  * (where its permit will be asked for): the circuit of its rank key (`restKey`) must be closed, the workspace's budget there must
  * hold `cost`, and a second opinion must pass its refusal's gate (@gray/endpoint `reserveRetry`). A call
  * that does not answer within `waitMs` is a refusal: the repeat is passed over (its ticket, if one was
- * given, expires with its hold).
+ * given, expires with its hold, or goes back through `late` as it arrives).
  */
 export async function reserveRetry(o: {
   readonly locate: EndpointLocator;
@@ -317,6 +339,8 @@ export async function reserveRetry(o: {
   readonly holdMs: number;
   readonly gate: { readonly signature: string; readonly status: number; readonly code: string | null } | null;
   readonly waitMs: number;
+  /** Gives a ticket that arrives after `waitMs` back, in the background (as `acquirePermit`'s); absent: it is left to its hold. */
+  readonly late?: (p: Promise<unknown>) => void;
   /** The request path's timers seam for the wait (D67); none in production. */
   readonly timers?: StreamTimers;
   /** The repeat's rank key (rests.ts `rankKey`), whose circuit judges it; absent: the route's mode-less circuit (`ROUTE_CIRCUIT`). */
@@ -339,7 +363,16 @@ export async function reserveRetry(o: {
     ...(o.stream === undefined ? {} : { stream: o.stream }),
   });
   const result = await within(call, o.waitMs, o.timers);
-  if (result === "timeout" || "failed" in result) return { ok: false, reason: "unanswered" };
+  if (result === "timeout") {
+    o.late?.(
+      call.then(
+        (r) => (r.ok ? releaseRetry(o.locate, region, o.endpointId, o.shard, o.requestKey, o.attempt, r.ticket) : undefined),
+        () => undefined,
+      ),
+    );
+    return { ok: false, reason: "unanswered" };
+  }
+  if ("failed" in result) return { ok: false, reason: "unanswered" };
   o.counts.learn(o.endpointId, region, result.shardsPerRegion);
   return result.ok ? { ok: true, ticket: result.ticket } : { ok: false, reason: result.reason };
 }
@@ -421,7 +454,10 @@ export interface ReleaseFacts {
  * Hands a permit back with how its attempt ended (@gray/endpoint `release`). A failed call is sent
  * once more with `retry` within the same 10 s deadline unless the shard reported `.overloaded === true`
  * (P7: never retry an overloaded Durable Object), which a restarted shard ignores for a permit of its
- * previous epoch unless `afterReset` is set: the first call may have reached the old instance.
+ * previous epoch unless `afterReset` is set: the first call may have reached the old instance. A health-exempt permit goes
+ * back by `releaseExempt`; to a shard of a Worker version before that call, which would count its outcome for the route, by
+ * a `release` that says nothing of it (`healthNeutral`). When no shard can have seen its first call (`refusedBeforeShard`),
+ * the second goes as the first, so a shard restarted in between takes its outcome too, a 429 among them.
  */
 export async function releasePermit(locate: EndpointLocator, region: LocationHint, permit: PermitToken, outcome: Outcome, upstreamMayStillWork: boolean, facts: ReleaseFacts = {}): Promise<void> {
   const input = { permit, outcome, upstreamMayStillWork, ...facts };
@@ -429,20 +465,29 @@ export async function releasePermit(locate: EndpointLocator, region: LocationHin
   const isPacingDecline = outcome.kind === "not_counted" && outcome.reason === "relay_pacing_declined";
   const isInvalidOutcome = (error: unknown): boolean => error instanceof Error && error.message.includes("invalid outcome");
   const deadline = gatewayNow() + BACKGROUND_SHARD_CALL_MS;
+  const giveBack = (release: ReleaseInput) => {
+    const at = locate(permit.shard, targetRegion);
+    return permit.healthExempt === true ? (at.releaseExempt?.(release) ?? lacksCall("releaseExempt")) : at.release(release);
+  };
   try {
-    await bounded(locate(permit.shard, targetRegion).release({ ...input, retry: false }), BACKGROUND_SHARD_CALL_MS);
+    await bounded(giveBack({ ...input, retry: false }), BACKGROUND_SHARD_CALL_MS);
   } catch (error) {
     // Never retry an overloaded Durable Object (P7) or a timed-out call: the permit's deadline and in-doubt pool bound leaked permits.
     if (durableObjectOverloaded(error) || error instanceof BackgroundTimeoutError) return;
     const remainingMs = deadline - gatewayNow();
     if (remainingMs <= 0) return;
     try {
+      // The call it lacks did nothing there: this release is the permit's first.
+      if (rpcMethodMissing(error, "releaseExempt")) {
+        await bounded(locate(permit.shard, targetRegion).release(healthNeutral({ ...input, retry: false })), remainingMs);
+        return;
+      }
       // Rolling-deploy / partial-rollback safety (matching lane-bridge): an older EndpointShardDO rejects
       // `relay_pacing_declined` with `RangeError: invalid outcome ...`. Fall back once to `relay_declined`
       // with `retry: false` (the first call threw before mutating shard state) so permits never leak until deadline.
       if (isPacingDecline && isInvalidOutcome(error)) {
         await bounded(
-          locate(permit.shard, targetRegion).release({
+          giveBack({
             ...input,
             outcome: { kind: "not_counted", reason: "relay_declined" },
             retry: false,
@@ -452,11 +497,22 @@ export async function releasePermit(locate: EndpointLocator, region: LocationHin
         return;
       }
       // A first try lost in a reset of the shard is counted by the restarted shard (@gray/endpoint `ReleaseInput.afterReset`).
-      await bounded(locate(permit.shard, targetRegion).release({ ...input, retry: true, ...(objectReset(error) ? { afterReset: true } : {}) }), remainingMs);
+      const first = permit.healthExempt === true && refusedBeforeShard(error);
+      await bounded(giveBack({ ...input, retry: !first, ...(objectReset(error) ? { afterReset: true } : {}) }), remainingMs);
     } catch {
       // The permit's deadline and the shard's in-doubt pool bound what it holds (endpoint.md 2.3).
     }
   }
+}
+
+/**
+ * Whether a lane's release failed at the bridge before any shard saw it: its 400 `bad_request`, of a document the bridge
+ * could not read or does not know (lane-bridge `readBody`, `documentOf`). A target object's failure is a 5xx, and a 400
+ * without the bridge's code may be another hop's: neither says the shard was not asked.
+ */
+function refusedBeforeShard(error: unknown): boolean {
+  const refusal = error as { readonly status?: unknown; readonly bridgeCode?: unknown } | null;
+  return error instanceof Error && refusal?.status === 400 && refusal.bridgeCode === "bad_request";
 }
 
 /**
@@ -473,9 +529,11 @@ export function objectReset(error: unknown): boolean {
 /**
  * Tells the shard of a permit already back how its attempt counts after all: a refusal that another
  * operator served is one failure of its route (the server's `refusal_served_later`). Best effort, in the
- * background: a lost note leaves the refusal uncounted, as before the failover served.
+ * background: a lost note leaves the refusal uncounted, as before the failover served. A health-exempt permit has none: a
+ * note is of the route's health alone.
  */
 export async function notePermit(locate: EndpointLocator, region: LocationHint, permit: PermitToken, outcome: Outcome, repeat: boolean, measure?: OutcomeMeasure, stream?: boolean): Promise<void> {
+  if (permit.healthExempt === true) return;
   try {
     await bounded(locate(permit.shard, permitRegion(permit, region)).note({ permit, outcome, repeat, ...(measure === undefined ? {} : { measure }), ...(stream === undefined ? {} : { stream }) }));
   } catch {

@@ -58,6 +58,11 @@ export interface Request {
    * tool, the Chat encoder writes no `tool_choice: "auto"` of its own for it.
    */
   droppedLiveWebSearch: boolean;
+  /**
+   * One or more unloaded Anthropic `defer_loading: true` tools were withheld (`gray-lane-translation-v8`). When that
+   * leaves no tool, Chat and Responses encoders omit a moot `tool_choice: "auto"`.
+   */
+  withheldDeferredTools: boolean;
 }
 
 export function emptyRequest(model: string): Request {
@@ -86,6 +91,7 @@ export function emptyRequest(model: string): Request {
     promptCacheRetention: undefined,
     dropped: new Set(),
     droppedLiveWebSearch: false,
+    withheldDeferredTools: false,
   };
 }
 

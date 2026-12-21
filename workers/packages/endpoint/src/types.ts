@@ -360,6 +360,35 @@ export type RetryReserveResult =
   | { readonly ok: true; readonly ticket: number; readonly viewVersion: number; readonly shardsPerRegion: number }
   | { readonly ok: false; readonly reason: RetryRefusal; readonly viewVersion: number; readonly shardsPerRegion: number };
 
+/**
+ * The permits of the model-check workspace's requests at a shard: what tells the console that a question's place on the
+ * route came back before it asks the next (2026-12-19). The shard keeps each by name through its restarts, so customers'
+ * permits are in neither figure; but one out is counted while a shard holds permits of a Worker version that kept no names.
+ */
+export interface ModelCheckPermits {
+  /**
+   * Those the shard holds, each for exactly as long as its place in `inUse` or `inDoubt`: one released with its upstream's
+   * work unseen, or past its deadline unreleased, until its hold ends, and one a restart left in doubt until it comes back
+   * or its epoch's pool ends.
+   */
+  readonly out: number;
+  /**
+   * How many ended without their end being seen, their hold or their epoch's pool over, since the storage was made. It only
+   * grows, and is on disk before it is told: two readings of one storage that are alike have no such end between them,
+   * whatever the clocks say and however long an answer took.
+   */
+  readonly unseen: number;
+  /** The shard's storage, whose count it is (`ShardReport.incarnation`). */
+  readonly storage: string;
+}
+
+/** What the shard `shard` last counted of the model check's permits whose end it did not see (`ModelCheckPermits.unseen`). */
+export interface UnseenEnds {
+  readonly shard: string;
+  readonly unseen: number;
+  readonly storage: string;
+}
+
 /** What the gateway holds for an attempt and hands back to `release`. */
 export interface PermitToken {
   readonly shard: string;
@@ -382,6 +411,12 @@ export interface PermitToken {
   readonly key?: string;
   /** Request delivery mode (`stream` or `buffered`) carried on the permit token. */
   readonly mode?: DeclineMode;
+  /**
+   * Issued to a health-exempt request (EndpointShardCore `acquireExempt`): its release (`releaseExempt`) and its notes tell
+   * the route's health nothing. The shard's own record of the permit says the same and decides while it has one; the token
+   * says it to a shard that has restarted since, whose memory of it is gone.
+   */
+  readonly healthExempt?: true;
 }
 
 export type RefusalReason =
@@ -516,6 +551,19 @@ export interface ReleaseInput {
   readonly stream?: boolean;
   /** Total tokens (`input_tokens + output_tokens`) consumed by the attempt, for provider TPM saturation monitoring. */
   readonly tokens?: number;
+}
+
+/**
+ * The release of a health-exempt permit as a shard of a Worker version before `releaseExempt` is told it, one a rollback
+ * put back under a permit a newer one issued: it would take the mark for nothing and count the attempt for its route. The
+ * permit, its hold, the repeat's budget and gate, the tokens and the account block go back as they are; the outcome is one
+ * that counts nowhere, and what a shard reads of the route from a release stays out. What the provider's quota watch reads
+ * of the outcome itself (a 429, that it was dialed) is lost there.
+ */
+export function healthNeutral(input: ReleaseInput): ReleaseInput {
+  const { measure: _measure, est: _est, refusal: _refusal, freeNoUsage: _freeNoUsage, permit, ...rest } = input;
+  const { healthExempt: _healthExempt, ...token } = permit;
+  return { ...rest, permit: token, outcome: { kind: "not_counted", reason: "gray_error" } };
 }
 
 /**
@@ -660,6 +708,8 @@ export interface ShardReport extends ShardIdentity {
   readonly inUse: number;
   /** Permits of earlier epochs that may still be in use (lost in a restart). */
   readonly inDoubt: number;
+  /** The model check's permits whose end the shard did not see (`ModelCheckPermits.unseen`); absent: none. */
+  readonly checksUnseen?: number;
   /** Permits issued and acquires refused for want of a permit, since the last report. */
   readonly issued: number;
   readonly denied: number;

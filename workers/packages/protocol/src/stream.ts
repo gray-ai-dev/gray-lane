@@ -338,6 +338,46 @@ export function parseStreamEvent(protocol: Protocol, payload: string): Canonical
   return events;
 }
 
+function reasoningDetailKey(entry: Json): string {
+  const id = asStr(get(entry, "id"));
+  if (id !== undefined && id !== "") return `id:${id}`;
+  const idx = asU64(get(entry, "index"));
+  if (idx !== undefined) return `idx:${idx}`;
+  return "";
+}
+
+/**
+ * Extracts visible reasoning text segments from an OpenAI-compatible `reasoning_details` array
+ * (used only when `reasoning_content` and `reasoning` are both absent or empty). Applies one rule
+ * per reasoning item (keyed by `id`, else `index`, else a shared unkeyed group): when an item has
+ * any non-empty `reasoning.text` entry, its `reasoning.summary` entries are suppressed so summary
+ * text is neither emitted to clients nor double-counted in `StreamObserver.outputBytes`. Encrypted
+ * or unknown entries are skipped without error.
+ */
+export function chatReasoningDetails(value: Json | undefined): string[] {
+  if (!isArray(value)) return [];
+  let hasText: Set<string> | undefined;
+  for (const entry of value) {
+    if (!isObject(entry) || asStr(get(entry, "type")) !== "reasoning.text") continue;
+    const t = asStr(get(entry, "text"));
+    if (t !== undefined && t !== "") (hasText ??= new Set()).add(reasoningDetailKey(entry));
+  }
+  const parts: string[] = [];
+  for (const entry of value) {
+    if (!isObject(entry)) continue;
+    const typ = asStr(get(entry, "type"));
+    if (typ === "reasoning.text") {
+      const t = asStr(get(entry, "text"));
+      if (t !== undefined && t !== "") parts.push(t);
+    } else if (typ === "reasoning.summary") {
+      if (hasText?.has(reasoningDetailKey(entry)) === true) continue;
+      const summary = asStr(get(entry, "summary"));
+      if (summary !== undefined && summary !== "") parts.push(summary);
+    }
+  }
+  return parts;
+}
+
 function parseChat(v: Json, out: CanonicalEvent[]): void {
   const p: Protocol = "open_ai_chat";
   const choices = get(v, "choices");
@@ -350,9 +390,18 @@ function parseChat(v: Json, out: CanonicalEvent[]): void {
       object(delta, p, "delta");
       const text = optionalString(delta, "content", p);
       if (text !== null) out.push({ type: "text_delta", text });
-      for (const key of ["reasoning_content", "reasoning"]) {
-        const reasoning = optionalString(delta, key, p);
-        if (reasoning !== null) out.push({ type: "reasoning_delta", text: reasoning });
+      const refusal = optionalString(delta, "refusal", p);
+      if (refusal !== null && refusal !== "") out.push({ type: "text_delta", text: refusal });
+      const reasoningContent = optionalString(delta, "reasoning_content", p);
+      const reasoning = optionalString(delta, "reasoning", p);
+      if (reasoningContent !== null) out.push({ type: "reasoning_delta", text: reasoningContent });
+      if (reasoning !== null && (reasoningContent === null || reasoning !== reasoningContent)) {
+        out.push({ type: "reasoning_delta", text: reasoning });
+      }
+      if ((reasoningContent === null || reasoningContent === "") && (reasoning === null || reasoning === "")) {
+        for (const piece of chatReasoningDetails(get(delta, "reasoning_details"))) {
+          out.push({ type: "reasoning_delta", text: piece });
+        }
       }
       const tools = get(delta, "tool_calls");
       if (tools !== undefined && tools !== null) {
@@ -596,7 +645,7 @@ function parseGemini(v: Json, out: CanonicalEvent[]): void {
           if (call !== undefined) {
             object(call, p, "functionCall");
             const given = get(call, "args");
-            const args = given === undefined ? {} : given;
+            const args = given === undefined || given === null ? {} : given;
             object(args, p, "functionCall.args");
             const id = optionalString(call, "id", p);
             const name = string(call, "name", p);

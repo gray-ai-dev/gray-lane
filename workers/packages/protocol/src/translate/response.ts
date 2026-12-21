@@ -3,6 +3,7 @@
  * (crates/gray-protocol/src/translate/response.rs).
  */
 import { type Json, type JsonObject, asStr, get, isArray, isObject, parseStrict, pointer, toJsonString } from "@gray/json";
+import { chatReasoningDetails } from "../stream.ts";
 import { rustTrim } from "../text.ts";
 import type { Protocol } from "../types.ts";
 import { Carrier, carrierId, signedId } from "./carrier.ts";
@@ -156,18 +157,40 @@ function decodeChat(body: Json, r: Response): void {
   if (!isArray(choices) || choices.length !== 1) throw upstream("choices");
   const choice = choices[0] as Json;
   const m = get(choice, "message");
-  if (m === undefined) throw upstream("message");
+  if (!isObject(m)) throw upstream("message");
+  let reasoningContent: string | undefined;
+  let sawReasoning = false;
   for (const key of ["reasoning_content", "reasoning"]) {
     const raw = get(m, key);
     if (raw === undefined || raw === null) continue;
     if (typeof raw !== "string") throw upstream(`message.${key}`);
-    if (raw !== "") r.output.push({ kind: "reasoning", thought: { text: raw, carrier: Carrier.empty("open_ai_chat") } });
+    if (key === "reasoning_content") {
+      reasoningContent = raw;
+      if (raw !== "") {
+        sawReasoning = true;
+        r.output.push({ kind: "reasoning", thought: { text: raw, carrier: Carrier.empty("open_ai_chat") } });
+      }
+    } else if (raw !== "" && raw !== reasoningContent) {
+      sawReasoning = true;
+      r.output.push({ kind: "reasoning", thought: { text: raw, carrier: Carrier.empty("open_ai_chat") } });
+    }
+  }
+  if (!sawReasoning) {
+    const details = chatReasoningDetails(get(m, "reasoning_details"));
+    if (details.length > 0) {
+      r.output.push({ kind: "reasoning", thought: { text: details.join("\n\n"), carrier: Carrier.empty("open_ai_chat") } });
+    }
   }
   const content = get(m, "content");
   if (typeof content === "string") {
     if (content !== "") r.output.push({ kind: "text", text: content });
   } else if (isArray(content)) {
     for (const part of content) {
+      if (s(part, "type") === "thinking") {
+        const th = s(part, "thinking");
+        if (th !== undefined && th !== "") r.output.push({ kind: "reasoning", thought: { text: th, carrier: Carrier.empty("open_ai_chat") } });
+        continue;
+      }
       const t = s(part, "text") ?? s(part, "refusal");
       if (t !== undefined) r.output.push({ kind: "text", text: t });
     }
@@ -232,7 +255,7 @@ export function responsesThought(item: Json): Thought {
   const parts: string[] = [];
   for (const p of isArray(summary) ? summary : []) {
     const t = s(p, "text");
-    if (t !== undefined) parts.push(t);
+    if (t !== undefined && t !== "") parts.push(t);
   }
   if (parts.length === 0) {
     const content = get(item, "content");
@@ -240,7 +263,7 @@ export function responsesThought(item: Json): Thought {
       const typ = s(p, "type");
       if (typ !== undefined && typ !== "reasoning_text") continue;
       const t = s(p, "text");
-      if (t !== undefined) parts.push(t);
+      if (t !== undefined && t !== "") parts.push(t);
     }
   }
   const text = parts.join("\n\n");
@@ -308,7 +331,7 @@ function decodeGemini(body: Json, r: Response, ctx: ResponseContext): void {
     const f = get(part, "functionCall");
     if (f !== undefined) {
       const stated = get(f, "args");
-      const args = stated === undefined ? {} : stated;
+      const args = stated === undefined || stated === null ? {} : stated;
       const given = s(f, "id");
       const id = given !== undefined && given !== "" ? given : geminiCallId(ctx, calls);
       const name = s(f, "name");
@@ -379,6 +402,11 @@ export function unwrapCustomToolInput(args: Json): string {
   return object.input;
 }
 
+/** Normalizes blank/whitespace-only tool call arguments to `"{}"` for Chat/Responses clients unless cut at output limit. */
+export function normalizedCallArguments(args: string, truncated: boolean): string {
+  return !truncated && rustTrim(args) === "" ? "{}" : args;
+}
+
 /** `render`: the IR as a client response of `client`. */
 export function renderResponse(client: Protocol, upstreamProtocol: Protocol, r: Response, ctx: ResponseContext): JsonObject {
   const model = r.model === "" ? ctx.model : r.model;
@@ -400,7 +428,11 @@ export function renderResponse(client: Protocol, upstreamProtocol: Protocol, r: 
       const calls: Json[] = [];
       for (const o of r.output) {
         if (o.kind !== "call") continue;
-        calls.push({ id: clientCallId(o.call, carrier), type: "function", function: { name: o.call.name, arguments: o.call.arguments } });
+        calls.push({
+          id: clientCallId(o.call, carrier),
+          type: "function",
+          function: { name: o.call.name, arguments: normalizedCallArguments(o.call.arguments, r.finish === "length") },
+        });
         carrier = undefined;
       }
       const message: JsonObject = { role: "assistant", content: text === "" && calls.length > 0 ? null : text };
@@ -442,7 +474,7 @@ export function renderResponse(client: Protocol, upstreamProtocol: Protocol, r: 
             id: `fc_${seed}_${n}`,
             call_id: clientCallId(o.call, undefined),
             name: resolved === undefined ? o.call.name : resolved.name,
-            arguments: o.call.arguments,
+            arguments: normalizedCallArguments(o.call.arguments, r.finish === "length"),
             status: "completed",
           };
           if (resolved !== undefined) callItem.namespace = resolved.namespace;

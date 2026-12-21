@@ -445,6 +445,13 @@ export interface RouteAttempt {
    * and from a gateway before it.
    */
   readonly usageNote?: AttemptUsageNote;
+  /**
+   * The attempt tells its route's health nothing: one of ModelTrace's fingerprint probes (docs/model-authenticity-workflow.md
+   * "Which check it is"). What became of it is recorded as any attempt's is; no reader of a route's health counts it: the
+   * hourly rollup (`attemptObservations`), gray-jobs' defects and permanent refusals (its traffic-evidence.ts) and the
+   * declining-route read (@gray/snapshot declining.ts). Absent from every other attempt and from a gateway before it.
+   */
+  readonly healthExempt?: true;
 }
 
 /**
@@ -1147,6 +1154,7 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       ...withAccountFaults(o.accountFaults),
       ...attestedAttemptOf(o),
       ...withUsageNote(o.usageNote),
+      ...(o.healthExempt === true ? { healthExempt: true as const } : {}),
     };
   });
 }
@@ -1189,6 +1197,7 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   upstreamVerified: "upstream_verified",
   attestedSessionId: "attested_session_id",
   usageNote: "usage_note",
+  healthExempt: "health_exempt",
 });
 
 /**

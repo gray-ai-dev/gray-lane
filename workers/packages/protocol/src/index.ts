@@ -222,6 +222,7 @@ export {
   hasTranslationV5Features,
   hasTranslationV6Features,
   hasTranslationV7Features,
+  hasTranslationV8Features,
   scrubNative,
   toolCallIdInner,
   translateRequest,
@@ -230,6 +231,7 @@ export {
   translateRequestV4,
   translateRequestV5,
   translateRequestV6,
+  translateRequestV7,
   translateResponse,
   usesAnthropicAdaptiveThinking,
 } from "./translate/index.ts";

@@ -74,14 +74,12 @@ export function bodyWithoutPreviousResponseId(protocol: Protocol, body: Json): J
 }
 
 /**
- * Whether this request's own body carries media (or references external content such as a stored
- * `prompt` or `item_reference`), ignoring top-level `previous_response_id` / `conversation`.
- * Returns `false` only when every block in the request is proven text-only (or Anthropic, whose
- * usage reports no modality split).
+ * Whether a parsed request carries any non-text media block regardless of client protocol (including Anthropic image
+ * or document blocks, which `ownBodyHasMedia` skips for native Anthropic billing because Anthropic has no modality
+ * split). Used for zero-allocation pre-pricing of cross-protocol translation targets before a translated body is built.
  */
-export function ownBodyHasMedia(request: CanonicalRequest, body: Json): boolean {
+export function canonicalHasMedia(request: CanonicalRequest, body: Json): boolean {
   const protocol = request.protocol;
-  if (protocol === "anthropic_messages") return false;
   const stated = (key: string) => {
     const value = get(body, key);
     return value !== undefined && value !== null;
@@ -106,7 +104,6 @@ export function ownBodyHasMedia(request: CanonicalRequest, body: Json): boolean 
           case "reasoning":
           case "tool_use":
             return false;
-          // A Gemini `response` is JSON data, never media.
           case "tool_result":
             return protocol !== "gemini" && !textOutput(block.content);
           default:
@@ -115,6 +112,32 @@ export function ownBodyHasMedia(request: CanonicalRequest, body: Json): boolean 
       }),
     )
   );
+}
+
+/**
+ * Exact `BilledInput` for a cross-protocol translation target (`target !== request.protocol`) without constructing
+ * or cloning the translated JSON body: `@gray/protocol` `encodeRequest` emits no `cache_control`, `ttl: "1h"`, or
+ * `prompt_cache_options.mode: "explicit"`, so OpenAI Chat/Responses always get implicit `cacheWrite`, Anthropic gets
+ * `unaskedWrite` (no modality split), and non-Anthropic targets inherit `canonicalHasMedia`.
+ */
+export function billedInputForTarget(target: Protocol, request: CanonicalRequest, body: Json): BilledInput {
+  return {
+    cacheWrite: target === "open_ai_chat" || target === "open_ai_responses",
+    cacheWrite1h: false,
+    media: target !== "anthropic_messages" && canonicalHasMedia(request, body),
+    unaskedWrite: target === "anthropic_messages",
+  };
+}
+
+/**
+ * Whether this request's own body carries media (or references external content such as a stored
+ * `prompt` or `item_reference`), ignoring top-level `previous_response_id` / `conversation`.
+ * Returns `false` only when every block in the request is proven text-only (or Anthropic, whose
+ * usage reports no modality split).
+ */
+export function ownBodyHasMedia(request: CanonicalRequest, body: Json): boolean {
+  if (request.protocol === "anthropic_messages") return false;
+  return canonicalHasMedia(request, body);
 }
 
 function notNull(v: Json | undefined): boolean {

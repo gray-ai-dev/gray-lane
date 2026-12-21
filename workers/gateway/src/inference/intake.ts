@@ -34,6 +34,7 @@ import { turnStart } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, RANKING_WAIT_MS, rankingMarginMs, snapshotTiming } from "../snapshot.ts";
 import { spoolPlaintext } from "../spool.ts";
 import { handlesInBody, handlesInSpan, siteMember } from "../tool-ids.ts";
+import { onePlace } from "./one-place.ts";
 import { closeRate, flushRecord, refuse } from "./record.ts";
 import { requestDeadline, spoolOpener, spoolRead } from "./request-body.ts";
 import { type ServeModelRun, beginModel, endModel, serveModel } from "./serve-model.ts";
@@ -694,7 +695,8 @@ export function forwarded(run: IntakeRun): boolean {
  * model-check.ts says why). On the lane entry its id is used in the bridge's record within what the pre phase leaves:
  * not fresh, an ordinary request (`reused`, or the record's own refusal); the record not answering (a throw, no answer
  * in that time, no record at all) or full, 503 `billing_admission_unavailable` with `retry-after: 1`, never free (the
- * console sends the probe again with a new ticket). Null: go on, a model check or not; else the request's answer.
+ * console sends the probe again with a new ticket). Null: go on, a model check or not; else the request's answer. A
+ * fingerprint probe's shards are from here on asked for one place at a time (one-place.ts).
  */
 export async function takeModelCheck(run: IntakeRun, snapshot: GatewaySnapshot, key: KeyRecord, own: Preference, models: readonly string[], body: Body): Promise<Response | null> {
   const ticket = ticketHeader(run.request.headers);
@@ -721,6 +723,8 @@ export async function takeModelCheck(run: IntakeRun, snapshot: GatewaySnapshot, 
   if (run.lane === null) {
     run.caller.modelCheck = true;
     run.caller.modelCheckPin = own.only[0]!;
+    run.caller.fingerprintCheck = checked.fingerprint;
+    if (checked.fingerprint) Object.assign(run.io, onePlace(run.io.endpoints));
     return null;
   }
   const store = run.io.modelCheckTickets;
@@ -740,6 +744,8 @@ export async function takeModelCheck(run: IntakeRun, snapshot: GatewaySnapshot, 
   }
   run.caller.modelCheck = true;
   run.caller.modelCheckPin = own.only[0]!;
+  run.caller.fingerprintCheck = checked.fingerprint;
+  if (checked.fingerprint) Object.assign(run.io, onePlace(run.io.endpoints));
   return null;
 }
 

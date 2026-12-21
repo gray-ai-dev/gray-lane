@@ -103,8 +103,8 @@ export interface TicketRequest {
   readonly serviceBinding: boolean | null;
 }
 
-/** The checks' answer: the one-time id to use and its expiry, or why the request is an ordinary one. */
-export type TicketCheck = { readonly ok: true; readonly id: string; readonly expiresAtMs: number } | { readonly ok: false; readonly reason: TicketRefusal };
+/** The checks' answer: the one-time id to use, its expiry and whether the ticket is a ModelTrace fingerprint probe's, or why the request is an ordinary one. */
+export type TicketCheck = { readonly ok: true; readonly id: string; readonly expiresAtMs: number; readonly fingerprint: boolean } | { readonly ok: false; readonly reason: TicketRefusal };
 
 /** The checks before the one-time id, in the decided order (the file comment). Never throws. */
 export async function checkTicket(r: TicketRequest): Promise<TicketCheck> {
@@ -122,7 +122,7 @@ export async function checkTicket(r: TicketRequest): Promise<TicketCheck> {
   if (claims.exp <= r.now) return refused("expired");
   if (claims.exp > r.now + MODEL_CHECK_TICKET_AHEAD_MS) return refused("ahead");
   if (r.serviceBinding === false) return refused("not_service_binding");
-  return { ok: true, id: claims.id, expiresAtMs: claims.exp };
+  return { ok: true, id: claims.id, expiresAtMs: claims.exp, fingerprint: ticket.fingerprint };
 }
 
 /** The request's ticket header, or null without one: a request without it is served as before. */

@@ -16,6 +16,9 @@ import { isObject, parseStrictBytes, type Json } from "@gray/json";
  * MASTER_KEY's 32 bytes), as the console derives its other seeds from the master key (`behavioralSeed`); the kid is the
  * label's version, so a rotation publishes v1 and v2 together, switches the console, then drops v1.
  *
+ * Which check a ticket is for is in the bytes its signature covers (`payloadOf`): a ModelTrace fingerprint probe's claims
+ * are written with `id` first, every other check's with `ws` first.
+ *
  * The header's name holds `token`, a credential word of the gateway's redaction (redact.ts), so even a gateway that
  * predates tickets keeps only a redaction of its value in a request's content details.
  *
@@ -76,6 +79,8 @@ export interface ModelCheckTicket {
   /** The payload's bytes as sent: what the signature covers. */
   readonly payload: Uint8Array;
   readonly signature: Uint8Array;
+  /** Whether it is a ModelTrace fingerprint probe's (`payloadOf`). As the claims, it holds only once the signature verifies. */
+  readonly fingerprint: boolean;
 }
 
 function lowerHex(bytes: Uint8Array): string {
@@ -186,11 +191,26 @@ export function ticketSigningMessage(kid: string, payload: Uint8Array): Uint8Arr
   return concat(encoder.encode(`${SIGNING_TAG}${kid}\u0000`), payload);
 }
 
-/** The header value of a ticket of `claims` signed with `seed` under `kid`. Throws RangeError on claims no gateway would read. */
-export async function signModelCheckTicket(seed: Uint8Array, kid: string, claims: ModelCheckTicketClaims): Promise<string> {
+/**
+ * The payload of a ticket of these claims: a ModelTrace fingerprint probe's has `id` first, any other check's `ws` first.
+ * The two writings share no payload, whatever the claims are, and every console released before this wrote `ws` first for
+ * every check, so no ticket of theirs is a fingerprint probe's. The purpose is in the writing, not in a claim of its own,
+ * because a gateway takes a ticket of exactly the five claims, in any order: one released before this refuses a sixth,
+ * where it serves this as any check. It is in the ticket, not in a header beside it, because one signature then covers
+ * both, and such a gateway would keep the other header's name in the request's content details.
+ */
+function payloadOf({ ws, pin, body, exp, id }: ModelCheckTicketClaims, fingerprint: boolean): Uint8Array {
+  return encoder.encode(JSON.stringify(fingerprint ? { id, ws, pin, body, exp } : { ws, pin, body, exp, id }));
+}
+
+/**
+ * The header value of a ticket of `claims` signed with `seed` under `kid`; `fingerprint` for a ModelTrace fingerprint
+ * probe's, and for no other check's. Throws RangeError on claims no gateway would read.
+ */
+export async function signModelCheckTicket(seed: Uint8Array, kid: string, claims: ModelCheckTicketClaims, fingerprint = false): Promise<string> {
   const problem = kidProblem(kid) ?? claimsProblem(claims);
   if (problem !== null) throw new RangeError(problem);
-  const payload = encoder.encode(JSON.stringify({ ws: claims.ws, pin: claims.pin, body: claims.body, exp: claims.exp, id: claims.id }));
+  const payload = payloadOf(claims, fingerprint);
   const signature = await ed25519Sign(seed, ticketSigningMessage(kid, payload));
   return `${kid}.${base64url(payload)}.${base64url(signature)}`;
 }
@@ -198,7 +218,8 @@ export async function signModelCheckTicket(seed: Uint8Array, kid: string, claims
 /**
  * The ticket a header value carries, not yet verified, or null when it does not read: three dot-separated parts, a kid
  * of the form v<n>, an unpadded base64url payload that is strict JSON (no member twice) of exactly the five claims in
- * their forms, and a 64-byte signature. Never throws.
+ * their forms, and a 64-byte signature. It is a fingerprint probe's only when the payload is, byte for byte, what the
+ * console writes for one; in any other writing it is a ticket all the same. Never throws.
  */
 export function readModelCheckTicket(value: string): ModelCheckTicket | null {
   if (value.length > MODEL_CHECK_TICKET_MAX_LENGTH) return null;
@@ -216,7 +237,9 @@ export function readModelCheckTicket(value: string): ModelCheckTicket | null {
     return null;
   }
   const claims = claimsOf(document);
-  return claims === null ? null : { kid, claims, payload, signature };
+  if (claims === null) return null;
+  const probe = payloadOf(claims, true);
+  return { kid, claims, payload, signature, fingerprint: payload.length === probe.length && payload.every((b, i) => b === probe[i]) };
 }
 
 /** Whether `ticket`'s signature is its kid's under `publicKeyHex` (64 lower hex digits); false for a key of another form. */

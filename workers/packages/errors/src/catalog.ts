@@ -167,6 +167,7 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["unsupported_hosted_tool"], "No verified provider of this model prices a hosted tool this request uses. Remove the hosted tool or choose another model.", "models"],
   [["unsupported_long_context"], "No verified provider of this model prices long-context requests above this threshold yet. Shorten the prompt or choose another model.", "models"],
   [["supplier_quote_unavailable"], "No provider of this model has a current approved price. Retry later, or choose another model.", "models"],
+  [["attested_upstream_unavailable"], "No attested provider of this model could be verified right now. Retry later, or choose another model.", "models"],
   [["region_unavailable"], "Your workspace's region restriction excludes all providers currently serving this model. Change your workspace region setting to allow other regions, or choose another model.", "workspace_settings"],
   [["all_endpoints_in_recovery"], "Every provider of this model failed just now and is cooling down before Gray tries it again. Retry after the time in `retry-after`.", null],
   [["provider_at_capacity"], "Every provider of this model is at capacity right now. Retry in a moment.", null],

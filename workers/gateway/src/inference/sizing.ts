@@ -14,7 +14,7 @@ import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../
 import { appendReserveTokens } from "../lane/hooks.ts";
 import { maintenanceError } from "../maintenance-mode.ts";
 import { stackCapOf } from "../lane/stack-document.ts";
-import { type PricingOptions, type Route, outputOverhead, priceRoutes, pricingRefusalError, promptOverhead, routeToolReserveMicrousd } from "../routes.ts";
+import { type Priced, type PricingOptions, type Route, outputOverhead, priceRoutes, pricingRefusalError, promptOverhead, routeToolReserveMicrousd } from "../routes.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
 import { relayOf } from "./attempt-pure.ts";
 import { inputTokenBound } from "./request-body.ts";
@@ -79,6 +79,28 @@ export function serverToolAllowance(features: RequestedPricingFeatures): bigint 
   return BigInt(features.serverToolUses) * SERVER_TOOL_INPUT_TOKENS_PER_USE;
 }
 
+/**
+ * Framing-size cushion (in body-bound tokens = UTF-8 bytes) added to the temporary hold ONLY when a mixed-protocol
+ * pool retains routes across >= 2 protocols, so pre-commit failover from a native or translated head to another
+ * protocol with slightly larger JSON framing (e.g. `open_ai_chat` -> `open_ai_responses`) fits inside the admitted
+ * hold without under-holding. Returns 0n for all single-protocol pools.
+ */
+export function mixedProtocolInputSlack(run: SizingRun, routes: readonly Route[], bodyBound: bigint | undefined): bigint {
+  if (run.facts.mixedPool === null || bodyBound === undefined) return 0n;
+  const first = routes[0]?.record.protocol;
+  if (first === undefined) return 0n;
+  let multi = false;
+  for (let i = 1; i < routes.length; i += 1) {
+    if (routes[i]!.record.protocol !== first) {
+      multi = true;
+      break;
+    }
+  }
+  if (!multi) return 0n;
+  const pct = bodyBound / 8n;
+  return pct > 256n ? pct : 256n;
+}
+
 /** `size_reservation`, leaving out the routes whose larger declared allowance or tool reserve is what the request cannot afford (the server's refit over `lighter` routes). */
 export function size(
   run: SizingRun,
@@ -95,6 +117,7 @@ export function size(
   compacts: boolean,
   upstreamProto: Protocol,
   terms: DebtTerms,
+  reprice?: (records: readonly RouteRecord[]) => Priced,
 ): { sizing: Sizing; routes: Route[]; bound: RateBound; toolReserve: bigint } | Unserved {
   const info = snapshot.models[canonical.model] ?? {};
   const big = (v: number | undefined) => (v === undefined ? undefined : BigInt(v));
@@ -139,7 +162,7 @@ export function size(
       // The originals an attempt puts back for the request's handles lengthen the body the issuer
       // is sent, a token per byte as the bound counts the body (inference.rs `extra_bytes`), and a
       // lane relay's appends lengthen it again (`reserve`).
-      inputTokens: inputBound === undefined ? undefined : inputBound + extra + reserve,
+      inputTokens: inputBound === undefined ? undefined : inputBound + extra + reserve + mixedProtocolInputSlack(run, routes, bodyBound),
       inputChained,
       passes,
       // Debt mode (debtTerms, @gray/holds): H's output at q, its input as the bound holds it (P = 0, no warm prefix).
@@ -189,13 +212,16 @@ export function size(
     }
     routes = nextRoutes;
     const keptRecords = routes.map((r) => r.record);
-    const repriced = priceRoutes(
-      keptRecords,
-      billed(),
-      feeBps,
-      run.routing.preference.maxPrice,
-      pricingOptionsFor(run, snapshot, canonical.model, keptRecords, units, run.settlement.pricingFeatures, compacts, upstreamProto),
-    );
+    const repriced =
+      reprice !== undefined
+        ? reprice(keptRecords)
+        : priceRoutes(
+            keptRecords,
+            billed(),
+            feeBps,
+            run.routing.preference.maxPrice,
+            pricingOptionsFor(run, snapshot, canonical.model, keptRecords, units, run.settlement.pricingFeatures, compacts, upstreamProto),
+          );
     // No route of the model is left at a price the request can afford: the model's refusal.
     if (!repriced.ok) return { error: pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), nextModel: true };
     routes = repriced.routes;

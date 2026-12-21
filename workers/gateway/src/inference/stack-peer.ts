@@ -610,10 +610,15 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
   return { kind: "stopped", stop: null, error };
 }
 
-/** An account fault at `attempt`'s route (the circuit's key), told to the isolate's guard: its window and whether it counts. */
+/**
+ * An account fault at `attempt`'s route (the circuit's key), told to the isolate's guard: its window and whether it
+ * counts. A ModelTrace fingerprint probe's is judged by the window and leaves it as it is (`CallerState.fingerprintCheck`).
+ */
 function noteAccountFault(run: StackPeerRun, attempt: Attempt): AccountFaultVerdict {
   const record = attempt.route.record;
-  return (run.deps.accountFaults ?? isolateAccountFaults()).fault(rankKeyOf(record, run.facts.stream === true, rankRegion(run, record)));
+  const faults = run.deps.accountFaults ?? isolateAccountFaults();
+  const key = rankKeyOf(record, run.facts.stream === true, rankRegion(run, record));
+  return run.caller.fingerprintCheck ? faults.judged(key) : faults.fault(key);
 }
 
 /**

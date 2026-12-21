@@ -367,6 +367,11 @@ export interface SnapshotContent {
    */
   readonly entryTranslation?: "off";
   /**
+   * `off` when ConfigDO's ENTRY_MIXED_RANKING is off: gateways skip unified cross-protocol utility ranking and stay on
+   * the native-only path (keeping outage and price-overflow translation fallbacks). Absent while on (the default).
+   */
+  readonly entryMixedRanking?: "off";
+  /**
    * `on` when ConfigDO's ROUTE_AVAILABILITY_ENFORCE is `on`: `availabilityDown` hides routes and sole-provider models
    * from `/v1/models`, `GET /api/v1/catalog` `models[]` and customer routing. Absent while `off` (default in every
    * environment): availability is still computed, recorded and shown on uptime, but nothing is hidden from serving.
@@ -481,6 +486,7 @@ export const LANE_SNAPSHOT_FIELD_RULES: { readonly [K in keyof Required<Snapshot
   mapped: "keep",
   translation: "empty",
   entryTranslation: "keep",
+  entryMixedRanking: "keep",
   routeAvailabilityEnforce: "keep",
   replayKey: "keep",
   contentRecipients: "empty",
@@ -862,10 +868,11 @@ export interface ModelReference {
   readonly prices?: (model: string) => ReferencePriceValues | null;
   /**
    * Strictly first-party official API price (`official_pricing` + `official_pricing_source` + `official_pricing_as_of`),
-   * micro-USD per million tokens without Gray's platform fee, null for none (NEVER market `pricing_raw`).
+   * evaluated at `nowMs` when the catalog entry declares UTC time-of-day overrides, micro-USD per million tokens without
+   * Gray's platform fee, null for none (NEVER market `pricing_raw`).
    * Absent: no catalog official prices (only audited Tier 0 overrides may populate `SnapshotRouting.officialPrices`).
    */
-  readonly officialPrices?: (model: string) => OfficialReferencePriceValues | null;
+  readonly officialPrices?: (model: string, nowMs?: number) => OfficialReferencePriceValues | null;
   /**
    * The capability words (`capabilityWords`) the catalog states of a model by its Gray id, null when it does not list
    * it: a relay stack's routes serve these (`laneRouteCapabilities`). Absent: none stated of any model.
@@ -913,13 +920,20 @@ export function snapshotRouting(
   row: RoutingPolicyRow | null,
   models: Iterable<string>,
   prices: ((model: string) => ReferencePriceValues | null) | undefined,
-  officialPrices?: ((model: string) => OfficialReferencePriceValues | null) | undefined,
+  officialPrices?: ((model: string, nowMs?: number) => OfficialReferencePriceValues | null) | undefined,
+  nowMs?: number,
 ): SnapshotRouting {
   const version = row?.updated_at ?? 0;
   const document = row?.document ?? null;
   const { policy } = routingPolicyOfSnapshot({ version, document, referencePrices: [] });
   const uniqueModels = [...new Set(models)];
-  const official = officialReferencePricesOf(policy, uniqueModels, officialPrices ?? (() => null), {
+  const officialLookup =
+    officialPrices === undefined
+      ? () => null
+      : nowMs === undefined
+        ? officialPrices
+        : (model: string) => officialPrices(model, nowMs);
+  const official = officialReferencePricesOf(policy, uniqueModels, officialLookup, {
     audited: row?.audited === true,
     ...(row?.overrideAsOfMs === undefined ? {} : { asOfMsByModel: row.overrideAsOfMs }),
   });
@@ -2168,8 +2182,8 @@ export async function buildSnapshot(
     reader.routingPolicy === undefined ? Promise.resolve(undefined) : reader.routingPolicy(),
     reader.privatePools === undefined ? Promise.resolve(undefined) : reader.privatePools(nowMs),
   ]);
-  // The routing policy as stored, and each routed model's reference and first-party official prices (live lane routes' models among them).
-  const routing = rawRoutingPolicy === undefined ? undefined : snapshotRouting(rawRoutingPolicy, liveRoutes.map((r) => r.mapping.requested_model), reference?.prices, reference?.officialPrices);
+  // The routing policy as stored, and each routed model's reference and active-window first-party official prices (live lane routes' models among them).
+  const routing = rawRoutingPolicy === undefined ? undefined : snapshotRouting(rawRoutingPolicy, liveRoutes.map((r) => r.mapping.requested_model), reference?.prices, reference?.officialPrices, nowMs);
   let privatePools: PrivatePoolOverlay[] | undefined;
   if (rawPools !== undefined && rawPools.length > 0) {
     const normalized: PrivatePoolOverlay[] = [];

@@ -21,7 +21,7 @@ import {
   withinCongestionPriceCap,
   type CongestionMode,
 } from "./soft-capacity.ts";
-import { CONSTRAINTS, EXPLORE_MAX_PRICE_MULTIPLE, EXPLORE_MIN_AVAILABILITY, TTFT_PERCENTILES } from "./utility-types.ts";
+import { CONSTRAINTS, EXPLORE_MAX_PRICE_MULTIPLE, EXPLORE_MIN_AVAILABILITY, TRANSLATION_PENALTY_LN_U, TTFT_PERCENTILES } from "./utility-types.ts";
 import type {
   Constraint,
   EffectiveMetrics,
@@ -272,9 +272,29 @@ function ttftAt(metrics: EffectiveMetrics, percentile: TtftPercentile): number {
   return metrics.ttftMs[percentile];
 }
 
+/**
+ * Whether translating a request onto `routeProtocol` from a different `clientProtocol` forfeits automatic prompt
+ * caching: `anthropic_messages` requires explicit `cache_control` breakpoints that cross-protocol translation does
+ * not emit, whereas OpenAI Chat/Responses and Gemini cache automatically.
+ */
+export function translatedForfeitsCache(routeProtocol: string, clientProtocol: string | undefined): boolean {
+  return clientProtocol !== undefined && routeProtocol !== clientProtocol && routeProtocol === "anthropic_messages";
+}
+
+/**
+ * Effective workload for scoring and cost checks of a candidate route: translated `anthropic_messages` candidates
+ * use `cacheHitRatio = 0` because the translated body carries no `cache_control` directive; native routes and targets
+ * that cache automatically keep `workload` unchanged.
+ */
+export function effectiveWorkloadForRoute(workload: Workload, routeProtocol: string, clientProtocol: string | undefined): Workload {
+  return translatedForfeitsCache(routeProtocol, clientProtocol) && workload.cacheHitRatio !== 0
+    ? { ...workload, cacheHitRatio: 0 }
+    : workload;
+}
+
 /** `ln U` of a route (docs "Score"); a non-generative API or a unit price: price only. */
-export function lnUtility(price: RoutePrice, metrics: EffectiveMetrics, params: RoutingParams, generative: boolean): number {
-  const cost = workloadCost(price, params.workload);
+export function lnUtility(price: RoutePrice, metrics: EffectiveMetrics, params: RoutingParams, generative: boolean, workload: Workload = params.workload): number {
+  const cost = workloadCost(price, workload);
   if (price.meter === "units") return -Math.log(Math.max(cost, COST_FLOOR_USD));
   const cEff = Math.max(cost + (1 - metrics.availability) * params.failureCostUsd, COST_FLOOR_USD);
   let lnU = -Math.log(cEff);
@@ -409,12 +429,13 @@ export function judged(facts: Facts, check: Check): number | null {
 }
 
 /** The first constraint `route` fails, or null (the recovery probe's check, docs "Draw and order"). */
-export function failedConstraint(route: UtilityRoute, metrics: EffectiveMetrics, input: Pick<UtilityInput, "params" | "policy" | "reference" | "contextTokens" | "generative" | "feedAvailable" | "presetBandFloor">): Constraint | null {
+export function failedConstraint(route: UtilityRoute, metrics: EffectiveMetrics, input: Pick<UtilityInput, "params" | "policy" | "reference" | "contextTokens" | "generative" | "feedAvailable" | "presetBandFloor" | "clientProtocol">): Constraint | null {
   const params = input.params;
+  const routeWorkload = effectiveWorkloadForRoute(params.workload, route.protocol, input.clientProtocol);
   const facts: Facts = {
     metrics,
     presetBandFloor: input.presetBandFloor ?? null,
-    cost: workloadCost(route.price, params.workload),
+    cost: workloadCost(route.price, routeWorkload),
     unit: route.price.meter === "units",
     reference: input.reference === null ? null : workloadCost(input.reference, params.workload),
     contextTokens: input.contextTokens,
@@ -465,6 +486,22 @@ function declineRateOf(input: UtilityInput, route: UtilityRoute): number {
   return p >= 1 ? 1 : p;
 }
 
+/** Floating-point tolerance when comparing native vs translated `lnU` at the exact 3% tie-breaker boundary. */
+const NATIVE_TIE_EPSILON = 1e-12;
+
+/** Whether `candidates` mixes native (`route.protocol === clientProtocol`) and translated routes. */
+function hasMixedProtocols(candidates: readonly UtilityRoute[], clientProtocol: string | undefined): boolean {
+  if (clientProtocol === undefined) return false;
+  let hasNative = false;
+  let hasTranslated = false;
+  for (let i = 0; i < candidates.length; i += 1) {
+    if (candidates[i]!.protocol === clientProtocol) hasNative = true;
+    else hasTranslated = true;
+    if (hasNative && hasTranslated) return true;
+  }
+  return false;
+}
+
 /** The candidates in canonical order, each with its effective metrics, what the checks read of it and its score. */
 function score(input: UtilityInput): Scored[] {
   const params = input.params;
@@ -472,6 +509,8 @@ function score(input: UtilityInput): Scored[] {
   const candidates = [...input.candidates].sort((a, b) => compareUtf8(a.key, b.key));
   const reference = input.reference === null ? null : workloadCost(input.reference, params.workload);
   const starts = new Map<string, StartValues>();
+  const clientProtocol = input.clientProtocol;
+  const penalizeTranslated = hasMixedProtocols(candidates, clientProtocol);
   return candidates.map((route) => {
     let start = NO_START;
     if (input.feedAvailable) {
@@ -479,11 +518,13 @@ function score(input: UtilityInput): Scored[] {
       starts.set(route.protocol, start);
     }
     const metrics = metricsOf(route, start, rules, input.feedAvailable);
-    const facts: Facts = { metrics, presetBandFloor: input.presetBandFloor ?? null, cost: workloadCost(route.price, params.workload), unit: route.price.meter === "units", reference, contextTokens: input.contextTokens };
+    const routeWorkload = effectiveWorkloadForRoute(params.workload, route.protocol, clientProtocol);
+    const facts: Facts = { metrics, presetBandFloor: input.presetBandFloor ?? null, cost: workloadCost(route.price, routeWorkload), unit: route.price.meter === "units", reference, contextTokens: input.contextTokens };
+    const baseLnU = preferred(lnUtility(route.price, metrics, params, input.generative, routeWorkload), input.policy, route, input.nowMs);
     return {
       route,
       facts,
-      lnU: preferred(lnUtility(route.price, metrics, params, input.generative), input.policy, route, input.nowMs),
+      lnU: penalizeTranslated && route.protocol !== clientProtocol ? baseLnU - TRANSLATION_PENALTY_LN_U : baseLnU,
       drawFactor: drawFactorOf(input, route),
       declineRate: declineRateOf(input, route),
     };
@@ -564,6 +605,8 @@ export interface Band {
   readonly spillover?: readonly number[];
   /** Cheapest `c_workload` (USD) in `W_base` anchoring the spillover cap; present iff `spillover` is. */
   readonly spilloverAnchorCost?: number;
+  /** True when a native route led or tied a mixed-protocol group, keeping translated routes out of W and exploration. */
+  readonly nativeLed?: true;
 }
 
 /** Explicit congestion inputs passed from `UtilityInput` into `band()`. */
@@ -602,14 +645,29 @@ export function weightBelow(below: number, tau: number): number {
 }
 
 /** The band of `group` (indices into `scored`, in canonical order). */
-export function band(group: readonly number[], scored: readonly Scored[], policy: RoutingPolicy, congestion?: BandCongestionOptions): Band {
+export function band(group: readonly number[], scored: readonly Scored[], policy: RoutingPolicy, congestion?: BandCongestionOptions, clientProtocol?: string): Band {
   let lnMax = -Infinity;
-  for (const i of group) lnMax = Math.max(lnMax, scored[i]!.lnU);
+  let nativeBestLnU = -Infinity;
+  let hasTranslated = false;
+  if (clientProtocol === undefined) {
+    for (const i of group) lnMax = Math.max(lnMax, scored[i]!.lnU);
+  } else {
+    for (const i of group) {
+      const s = scored[i]!;
+      if (s.lnU > lnMax) lnMax = s.lnU;
+      if (s.route.protocol === clientProtocol) {
+        if (s.lnU > nativeBestLnU) nativeBestLnU = s.lnU;
+      } else {
+        hasTranslated = true;
+      }
+    }
+  }
+  const nativeLed = clientProtocol !== undefined && hasTranslated && nativeBestLnU !== -Infinity && nativeBestLnU >= lnMax - NATIVE_TIE_EPSILON;
   const boundary = lnMax - policy.delta;
   const inside: number[] = [];
   const outside: number[] = [];
   for (const i of group) {
-    if (scored[i]!.lnU >= boundary) {
+    if (scored[i]!.lnU >= boundary && (!nativeLed || scored[i]!.route.protocol === clientProtocol)) {
       inside.push(i);
     } else {
       outside.push(i);
@@ -620,7 +678,8 @@ export function band(group: readonly number[], scored: readonly Scored[], policy
   // group has `declineRate > 0`. Healthy traffic (`p_decline = 0` for all routes) and mode `"off"` fall straight through
   // to the unchanged base path below, preserving bit-for-bit identity with main.
   if (congestion !== undefined && inside.length > 0 && group.some((i) => scored[i]!.declineRate > 0)) {
-    return congestedBand(group, inside, lnMax, scored, policy, congestion);
+    const congested = congestedBand(group, inside, lnMax, scored, policy, congestion);
+    return nativeLed ? { ...congested, nativeLed: true } : congested;
   }
 
   // One share per operator: the highest weight of its routes in W, split between them.
@@ -637,7 +696,7 @@ export function band(group: readonly number[], scored: readonly Scored[], policy
     const [max, routes] = operators.get(scored[i]!.route.operator)!;
     return [i, max / routes] as const;
   });
-  return { lnMax, window, outside, operators };
+  return nativeLed ? { lnMax, window, outside, operators, nativeLed: true } : { lnMax, window, outside, operators };
 }
 
 /**
@@ -921,7 +980,7 @@ export function exploreCandidates(
 
 /** One meter group's order (its routes in canonical order): W drawn by weight, the routes outside by score, then guarded exploration. */
 function orderGroup(group: readonly number[], scored: readonly Scored[], input: UtilityInput, routes: Evidence["routes"]): GroupOrder {
-  const groupBand = band(group, scored, input.policy, bandCongestionOf(input));
+  const groupBand = band(group, scored, input.policy, bandCongestionOf(input), input.clientProtocol);
   for (const [i] of groupBand.window) routes[i]!.inWindow = true;
   const order = draw(groupBand.window, input.seed);
 
@@ -932,7 +991,8 @@ function orderGroup(group: readonly number[], scored: readonly Scored[], input: 
   let explore: UtilityExploreEvidence | null = null;
   if (unselectedChance(input.policy, input.sessionHit, groupBand.outside.length) > 0 && order.length > 0) {
     const anchor = scored[order[0]!]!;
-    const pool = exploreCandidates(groupBand.outside, anchor.facts.cost, scored, input.feedAvailable);
+    const exploreOutside = groupBand.nativeLed === true ? groupBand.outside.filter((i) => scored[i]!.route.protocol === input.clientProtocol) : groupBand.outside;
+    const pool = exploreCandidates(exploreOutside, anchor.facts.cost, scored, input.feedAvailable);
     const chance = unselectedChance(input.policy, input.sessionHit, pool.length);
     const exploreSeed = input.exploreSeed ?? input.seed;
     if (chance > 0 && drawNumber(exploreSeed, "unselected") < chance) {

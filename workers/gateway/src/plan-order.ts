@@ -1,5 +1,5 @@
 import { ACCOUNT_BLOCKS, type AccountBlock } from "@gray/errors";
-import { DECLINE_SPILLOVER_REASON, sessionRedraw, type SessionKind, type SessionRecord, type SessionRouteState, type SessionState, type Workload } from "@gray/routing";
+import { DECLINE_SPILLOVER_REASON, TRANSLATED_CANDIDATE_REASON, sessionRedraw, type SessionKind, type SessionRecord, type SessionRouteState, type SessionState, type Workload } from "@gray/routing";
 import { blockedSuppliers, independentSecond, type PlanRoute, steer } from "./account-blocks.ts";
 import type { BlockGates } from "./dispatcher.ts";
 
@@ -448,6 +448,7 @@ export function planReasons(
     readonly drawFactor?: number;
     readonly spillover?: boolean;
     readonly declineRate?: number;
+    readonly translated?: boolean;
   },
 ): string[] {
   const reasons: string[] = [];
@@ -460,5 +461,6 @@ export function planReasons(
   if (plan.spillover === true) reasons.push(DECLINE_SPILLOVER_REASON);
   if (plan.drawFactor !== undefined && plan.drawFactor < 1) reasons.push(`decline_factor:${plan.drawFactor.toFixed(3)}`);
   if (plan.declineRate !== undefined && plan.declineRate > 0) reasons.push(`decline_rate:${plan.declineRate.toFixed(3)}`);
+  if (plan.translated === true) reasons.push(TRANSLATED_CANDIDATE_REASON);
   return reasons;
 }

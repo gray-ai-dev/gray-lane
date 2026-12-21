@@ -11,6 +11,7 @@ import { type Json, type JsonObject, asStr, asU64, get, isArray, isObject, point
 import { PROJECTION_NODE_BYTES } from "../answer-projection.ts";
 import { jsonHeapBytes, stringHeapBytes } from "../heap.ts";
 import { STREAM_FRAGMENT_BYTES, argumentText, mergeJson, rawUsage } from "../stream.ts";
+import { rustTrim } from "../text.ts";
 import type { CanonicalEvent, Protocol } from "../types.ts";
 import { Carrier } from "./carrier.ts";
 import { type Finish, type Thought, finishFromCanonical, finishWithCalls } from "./ir.ts";
@@ -24,6 +25,7 @@ import {
   geminiCallId,
   idSeed,
   nativeId,
+  normalizedCallArguments,
   reasoningItemId,
   responsesReasoningItem,
   responsesThought,
@@ -114,10 +116,12 @@ interface ClientTool {
   custom: boolean;
   arguments: string;
   streamed: boolean;
+  /** Whether any streamed argument delta carried a non-whitespace character (avoids retaining full args on Chat). */
+  nonWhitespace: boolean;
 }
 
 function clientTool(fields: Partial<ClientTool>): ClientTool {
-  return { index: 0n, itemId: "", callId: "", name: "", namespace: undefined, custom: false, arguments: "", streamed: false, ...fields };
+  return { index: 0n, itemId: "", callId: "", name: "", namespace: undefined, custom: false, arguments: "", streamed: false, nonWhitespace: false, ...fields };
 }
 
 type Open = "text" | "thinking" | "tool";
@@ -138,8 +142,12 @@ export class StreamTranslator {
   private readonly tools = new Map<bigint, SeenTool>();
   private readonly thinking = new Map<bigint, [string, string]>();
   private readonly reasoningText = new Map<bigint, boolean>();
+  /** Lazily allocated for Responses upstreams so other protocols incur zero extra Map/Set heap. */
+  private reasoningTextById: Set<string> | undefined;
   /** The ids of the Responses reasoning items already ended: a relay may send an item's done event again. */
   private readonly reasoningEnded = new Set<string>();
+  private messagePartStreamed: Set<string> | undefined;
+  private messageEnded: Set<string> | undefined;
   private geminiParts = 0n;
   private geminiCalls = 0;
   // Operation ordering.
@@ -150,6 +158,8 @@ export class StreamTranslator {
   private done = false;
   // Client state.
   private started = false;
+  private lockedId: string | undefined;
+  private lockedModel: string | undefined;
   private sequence = 0n;
   private readonly clientTools = new Map<bigint, ClientTool>();
   private readonly carriers: Carrier[] = [];
@@ -204,6 +214,24 @@ export class StreamTranslator {
   private setClientTool(key: bigint, tool: ClientTool): void {
     this.clientTools.set(key, tool);
     this.kept += stringHeap(tool.itemId) + stringHeap(tool.callId) + stringHeap(tool.name);
+  }
+
+  /** Weighs a string key retained in a Responses tracking set, matching `reasoningEnded`'s accounting. */
+  private addTrackedKey(set: Set<string>, key: string): void {
+    if (set.has(key)) return;
+    set.add(key);
+    this.kept += TRANSLATOR_OP_BYTES + stringHeap(key);
+  }
+
+  private deleteTrackedKey(set: Set<string> | undefined, key: string): void {
+    if (set === undefined || !set.delete(key)) return;
+    this.kept -= TRANSLATOR_OP_BYTES + stringHeap(key);
+  }
+
+  private clearTrackedKeys(set: Set<string> | undefined): void {
+    if (set === undefined || set.size === 0) return;
+    for (const key of set) this.kept -= TRANSLATOR_OP_BYTES + stringHeap(key);
+    set.clear();
   }
 
   /** The next Responses `sequence_number`, for an error frame. */
@@ -368,13 +396,16 @@ export class StreamTranslator {
     seen.pending += text;
   }
 
-  private static geminiPrimaryCandidate(v: Json): Json | undefined {
-    const candidates = get(v, "candidates");
-    if (!isArray(candidates)) return undefined;
-    return candidates.find((c, position) => {
-      const i = asU64(get(c, "index"));
+  private static primaryAlternative(values: Json | undefined): Json | undefined {
+    if (!isArray(values)) return undefined;
+    return values.find((entry, position) => {
+      const i = asU64(get(entry, "index"));
       return i === undefined ? position === 0 : i === 0n;
     });
+  }
+
+  private static geminiPrimaryCandidate(v: Json): Json | undefined {
+    return StreamTranslator.primaryAlternative(get(v, "candidates"));
   }
 
   private static geminiPartsOf(v: Json): Json[] | undefined {
@@ -398,51 +429,132 @@ export class StreamTranslator {
     const typ = asStr(get(v, "type")) ?? "";
     switch (this.upstream) {
       case "open_ai_chat": {
-        const reason = asStr(pointer(v, "/choices/0/finish_reason"));
+        const primary = StreamTranslator.primaryAlternative(get(v, "choices"));
+        const reason = primary === undefined ? undefined : asStr(get(primary, "finish_reason"));
         if (reason !== undefined) this.finish = chatFinish(reason);
         break;
       }
       case "open_ai_responses": {
         const outputIndex = () => asU64(get(v, "output_index")) ?? 0n;
+        const partKey = (i: bigint, itemId: string | undefined, ci: bigint) => `${itemId ?? String(i)}:${ci}`;
         switch (typ) {
           case "response.output_item.added": {
             const itemType = asStr(pointer(v, "/item/type"));
-            if (itemType === "reasoning") this.reasoningText.set(outputIndex(), false);
-            else if (itemType !== "message" && itemType !== "function_call") throw upstream("output_item.type");
+            if (itemType === "reasoning") {
+              this.reasoningText.set(outputIndex(), false);
+              const itemId = asStr(pointer(v, "/item/id"));
+              if (itemId !== undefined) this.deleteTrackedKey(this.reasoningTextById, itemId);
+            } else if (itemType !== "message" && itemType !== "function_call") {
+              throw upstream("output_item.type");
+            }
             break;
           }
           case "response.reasoning_summary_text.delta":
           case "response.reasoning_text.delta": {
             const delta = asStr(get(v, "delta"));
-            if (delta !== undefined && delta !== "") this.reasoningText.set(outputIndex(), true);
+            if (delta !== undefined && delta !== "") {
+              this.reasoningText.set(outputIndex(), true);
+              const itemId = asStr(get(v, "item_id"));
+              if (itemId !== undefined) this.addTrackedKey((this.reasoningTextById ??= new Set()), itemId);
+            }
             break;
           }
           case "response.reasoning_summary_part.added": {
             const i = outputIndex();
-            if ((asU64(get(v, "summary_index")) ?? 0n) > 0n && this.reasoningText.get(i) === true) ops.push({ kind: "reasoning", text: "\n\n" });
+            const itemId = asStr(get(v, "item_id"));
+            const streamed = this.reasoningText.get(i) === true || (itemId !== undefined && this.reasoningTextById?.has(itemId) === true);
+            if ((asU64(get(v, "summary_index")) ?? 0n) > 0n && streamed) ops.push({ kind: "reasoning", text: "\n\n" });
             break;
           }
-          // The decoder reads a duplicate reasoning `output_item.done` event (same id and type)
-          // emitted by a relay as a no-op repeat: the item ends once, so a client does not get
-          // its reasoning twice nor send it back twice.
+          case "response.output_text.delta":
+          case "response.refusal.delta": {
+            const delta = asStr(get(v, "delta"));
+            if (delta !== undefined && delta !== "") {
+              const i = outputIndex();
+              const itemId = asStr(get(v, "item_id"));
+              const ci = asU64(get(v, "content_index")) ?? 0n;
+              const parts = (this.messagePartStreamed ??= new Set());
+              this.addTrackedKey(parts, partKey(i, itemId, ci));
+              if (itemId !== undefined) this.addTrackedKey(parts, partKey(i, undefined, ci));
+            }
+            break;
+          }
+          case "response.output_text.done":
+          case "response.refusal.done": {
+            const i = outputIndex();
+            const itemId = asStr(get(v, "item_id"));
+            const ci = asU64(get(v, "content_index")) ?? 0n;
+            const partSeen =
+              this.messagePartStreamed?.has(partKey(i, itemId, ci)) === true ||
+              this.messagePartStreamed?.has(partKey(i, undefined, ci)) === true;
+            const text = typ === "response.refusal.done" ? asStr(get(v, "refusal")) : asStr(get(v, "text"));
+            if (!partSeen && text !== undefined && text !== "") {
+              const parts = (this.messagePartStreamed ??= new Set());
+              this.addTrackedKey(parts, partKey(i, itemId, ci));
+              if (itemId !== undefined) this.addTrackedKey(parts, partKey(i, undefined, ci));
+              ops.push({ kind: "text", text });
+            }
+            break;
+          }
+          // The decoder reads a duplicate reasoning or message `output_item.done` event (same id and
+          // type) emitted by a relay as a no-op repeat: each item ends once, so a client does not get
+          // its reasoning or text twice.
           case "response.output_item.done": {
             const item = get(v, "item") ?? null;
-            if (asStr(get(item, "type")) !== "reasoning") break;
-            const id = asStr(get(item, "id"));
-            if (id !== undefined) {
-              if (this.reasoningEnded.has(id)) break;
-              this.reasoningEnded.add(id);
-              this.kept += TRANSLATOR_OP_BYTES + stringHeap(id);
+            const itemType = asStr(get(item, "type"));
+            if (itemType === "reasoning") {
+              const id = asStr(get(item, "id"));
+              if (id !== undefined) {
+                if (this.reasoningEnded.has(id)) break;
+                this.addTrackedKey(this.reasoningEnded, id);
+              }
+              const i = outputIndex();
+              const streamed = this.reasoningText.get(i) === true || (id !== undefined && this.reasoningTextById?.has(id) === true);
+              this.reasoningText.delete(i);
+              if (id !== undefined) this.deleteTrackedKey(this.reasoningTextById, id);
+              const thought = responsesThought(item);
+              if (!streamed && thought.text !== undefined) {
+                ops.push({ kind: "reasoning", text: thought.text });
+              }
+              ops.push({ kind: "reasoning_end", carrier: thought.carrier });
+            } else if (itemType === "message") {
+              const id = asStr(get(item, "id"));
+              if (id !== undefined) {
+                if (this.messageEnded?.has(id) === true) break;
+                this.addTrackedKey((this.messageEnded ??= new Set()), id);
+              }
+              const i = outputIndex();
+              const content = get(item, "content");
+              const parts = isArray(content) ? content : [];
+              for (let idx = 0; idx < parts.length; idx++) {
+                const ci = BigInt(idx);
+                const partSeen =
+                  this.messagePartStreamed?.has(partKey(i, id, ci)) === true ||
+                  this.messagePartStreamed?.has(partKey(i, undefined, ci)) === true;
+                if (partSeen) continue;
+                const part = parts[idx] as Json;
+                const pt = asStr(get(part, "type"));
+                const text = pt === "output_text" ? asStr(get(part, "text")) : pt === "refusal" ? asStr(get(part, "refusal")) : undefined;
+                if (text !== undefined && text !== "") ops.push({ kind: "text", text });
+              }
+              if (this.messagePartStreamed !== undefined) {
+                const indexPrefix = `${String(i)}:`;
+                const idPrefix = id === undefined ? undefined : `${id}:`;
+                for (const k of this.messagePartStreamed) {
+                  if (k.startsWith(indexPrefix) || (idPrefix !== undefined && k.startsWith(idPrefix))) {
+                    this.deleteTrackedKey(this.messagePartStreamed, k);
+                  }
+                }
+              }
             }
-            const thought = responsesThought(item);
-            if (this.reasoningText.get(outputIndex()) !== true && thought.text !== undefined) {
-              ops.push({ kind: "reasoning", text: thought.text });
-            }
-            ops.push({ kind: "reasoning_end", carrier: thought.carrier });
             break;
           }
           case "response.completed":
           case "response.incomplete":
+            this.clearTrackedKeys(this.reasoningTextById);
+            this.clearTrackedKeys(this.messagePartStreamed);
+            this.clearTrackedKeys(this.reasoningEnded);
+            this.clearTrackedKeys(this.messageEnded);
             this.finish = responsesFinish(
               asStr(pointer(v, "/response/status")) ?? typ.replace(/^(?:response\.)+/, ""),
               asStr(pointer(v, "/response/incomplete_details/reason")),
@@ -589,11 +701,11 @@ export class StreamTranslator {
   }
 
   private modelLabel(): string {
-    return this.model === "" ? this.ctx.model : this.model;
+    return this.lockedModel ?? (this.model === "" ? this.ctx.model : this.model);
   }
 
   private rawId(): string {
-    return this.id === "" ? idSeed(this.ctx) : this.id;
+    return this.lockedId ?? (this.id === "" ? idSeed(this.ctx) : this.id);
   }
 
   private finalFinish(): Finish {
@@ -607,6 +719,8 @@ export class StreamTranslator {
   }
 
   private start(out: string[]): void {
+    this.lockedId = this.id === "" ? idSeed(this.ctx) : this.id;
+    this.lockedModel = this.model === "" ? this.ctx.model : this.model;
     switch (this.client) {
       case "open_ai_chat":
         data(out, this.chatChunk({ role: "assistant", content: "" }, null));
@@ -671,14 +785,18 @@ export class StreamTranslator {
       case "tool_args": {
         const tool = this.tool(op.key);
         tool.streamed = true;
+        if (!tool.nonWhitespace && rustTrim(op.delta) !== "") tool.nonWhitespace = true;
         data(out, this.chatChunk({ tool_calls: [{ index: tool.index, function: { arguments: op.delta } }] }, null));
         break;
       }
       case "tool_end": {
         const tool = this.tool(op.key);
+        const truncated = this.finish === "length";
         if (!tool.streamed) {
-          const text = argumentText(op.arguments);
+          const text = normalizedCallArguments(argumentText(op.arguments), truncated);
           if (text !== "") data(out, this.chatChunk({ tool_calls: [{ index: tool.index, function: { arguments: text } }] }, null));
+        } else if (!truncated && !tool.nonWhitespace) {
+          data(out, this.chatChunk({ tool_calls: [{ index: tool.index, function: { arguments: "{}" } }] }, null));
         }
         break;
       }
@@ -891,12 +1009,17 @@ export class StreamTranslator {
           this.pushItem(doneItem);
           break;
         }
+        const truncated = this.finish === "length";
         if (!tool.streamed) {
-          tool.arguments = argumentText(op.arguments);
+          tool.arguments = normalizedCallArguments(argumentText(op.arguments), truncated);
           this.kept += stringHeap(tool.arguments);
           if (tool.arguments !== "") {
             this.event(out, "response.function_call_arguments.delta", { item_id: tool.itemId, output_index: tool.index, delta: tool.arguments });
           }
+        } else if (!truncated && rustTrim(tool.arguments) === "") {
+          tool.arguments = "{}";
+          this.kept += stringHeap("{}");
+          this.event(out, "response.function_call_arguments.delta", { item_id: tool.itemId, output_index: tool.index, delta: "{}" });
         }
         const item: JsonObject = {
           type: "function_call",
@@ -1001,8 +1124,25 @@ export class StreamTranslator {
       }
       case "tool_end": {
         const tool = this.tool(op.key);
+        const truncated = this.finish === "length";
         if (tool.streamed) {
-          argumentsObject(tool.arguments);
+          if (!truncated) {
+            argumentsObject(tool.arguments);
+            if (rustTrim(tool.arguments) === "") {
+              this.event(out, "content_block_delta", {
+                index: tool.index,
+                delta: { type: "input_json_delta", partial_json: "{}" },
+              });
+            }
+          }
+        } else if (truncated) {
+          const raw = argumentText(op.arguments);
+          if (raw !== "" && raw !== "{}") {
+            this.event(out, "content_block_delta", {
+              index: tool.index,
+              delta: { type: "input_json_delta", partial_json: raw },
+            });
+          }
         } else {
           const object = argumentsObject(op.arguments);
           if (Object.keys(object).length > 0) {

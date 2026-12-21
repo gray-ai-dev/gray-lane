@@ -177,6 +177,33 @@ export interface DecodeOptions {
    * `false` keeps `v2` to `v6` frozen, refusing them as built-in tools.
    */
   readonly acceptResponsesCustomTools?: boolean;
+  /**
+   * Accept Anthropic Messages `thinking.display` (`"summarized"` / `"omitted"` / null), dropping non-null values as
+   * `thinking_display` (`gray-lane-translation-v8`, live). `false` keeps `v2` to `v7` frozen.
+   */
+  readonly acceptAnthropicThinkingDisplay?: boolean;
+  /**
+   * Accept Anthropic Messages function-tool hints `defer_loading` and `eager_input_streaming` (`boolean | null`),
+   * withholding unloaded `defer_loading: true` tools not referenced in history (`tool_reference` / `tool_use` / named
+   * `tool_choice`) and dropping `defer_loading` / `eager_input_streaming` (`gray-lane-translation-v8`, live).
+   * `false` keeps `v2` to `v7` frozen.
+   */
+  readonly acceptAnthropicToolHints?: boolean;
+  /**
+   * Accept Anthropic Messages `messages[].role === "system"` (leading or mid-conversation, string or text-block array)
+   * (`gray-lane-translation-v8`, live). `false` keeps `v2` to `v7` frozen.
+   */
+  readonly acceptAnthropicSystemMessages?: boolean;
+  /**
+   * Accept Anthropic Messages `tool_use.caller` (`null` or `{ type: "direct" }`) echoed from earlier Anthropic turns
+   * (`gray-lane-translation-v8`, live). `false` keeps `v2` to `v7` frozen.
+   */
+  readonly acceptAnthropicToolUseCaller?: boolean;
+  /**
+   * Accept Anthropic Messages `tool_reference` blocks inside `tool_result.content[]`, lowering them to text and
+   * dropping `tool_reference` (`gray-lane-translation-v8`, live). `false` keeps `v2` to `v7` frozen.
+   */
+  readonly acceptAnthropicToolReference?: boolean;
 }
 
 const RESPONSES_WEB_SEARCH_KEYS: readonly string[] = [
@@ -712,6 +739,51 @@ export function hasTranslationV7Features(
   return false;
 }
 
+/**
+ * Whether a request needs `gray-lane-translation-v8`, the lowest translation that writes it: v2 to v7 refuse every
+ * request this answers true for, and v8 writes the same bytes as v7 for every other one. True when `from` is
+ * `anthropic_messages` and the body uses any Claude Code 2.1.x Messages extension:
+ * 1. `thinking.display` (any value, including null: v2..v7 refuse any key on `thinking` beyond `type`/`budget_tokens`);
+ * 2. `tools[].defer_loading` or `tools[].eager_input_streaming` on a function/custom tool (v2..v7 refuse both keys);
+ * 3. `messages[].role === "system"` (leading or mid-conversation: v2..v7 refuse `role: "system"`);
+ * 4. `messages[].content[].caller` on an assistant `tool_use` block (v2..v7 refuse `caller`);
+ * 5. `tool_reference` blocks inside a user `tool_result.content[]` array (v2..v7 refuse `tool_reference`).
+ */
+export function hasTranslationV8Features(from: Protocol, body: Json): boolean {
+  if (from !== "anthropic_messages" || !isObject(body)) return false;
+  const thinking = present(get(body, "thinking"));
+  if (isObject(thinking) && has(thinking, "display")) return true;
+  const tools = present(get(body, "tools"));
+  if (isArray(tools)) {
+    for (const item of tools) {
+      if (!isObject(item)) continue;
+      const typ = get(item, "type");
+      if ((typeof typ === "string" && typ !== "custom") || (typ !== undefined && !has(item, "input_schema"))) continue;
+      if (has(item, "defer_loading") || has(item, "eager_input_streaming")) return true;
+    }
+  }
+  const messages = present(get(body, "messages"));
+  if (isArray(messages)) {
+    for (const m of messages) {
+      if (!isObject(m)) continue;
+      const role = get(m, "role");
+      if (role === "system") return true;
+      const content = get(m, "content");
+      if (!isArray(content)) continue;
+      for (const block of content) {
+        if (!isObject(block)) continue;
+        const bType = get(block, "type");
+        if (role === "assistant" && bType === "tool_use" && has(block, "caller")) return true;
+        if (role === "user" && bType === "tool_result") {
+          const rc = get(block, "content");
+          if (isArray(rc) && rc.some((sub) => isObject(sub) && get(sub, "type") === "tool_reference")) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /** `request`: decodes a client request of `protocol` into the IR, or throws a Refusal. */
 export function decodeRequest(protocol: Protocol, body: Json, pathModel: string | undefined, options?: DecodeOptions): Request {
   const o = obj(body, "body");
@@ -740,7 +812,13 @@ export function decodeRequest(protocol: Protocol, body: Json, pathModel: string 
       );
       break;
     case "anthropic_messages":
-      anthropic(o, req, options?.acceptMessagesContextManagement ?? true, options?.acceptStandaloneAnthropicEffort ?? true);
+      anthropic(o, req, options?.acceptMessagesContextManagement ?? true, options?.acceptStandaloneAnthropicEffort ?? true, {
+        thinkingDisplay: options?.acceptAnthropicThinkingDisplay ?? true,
+        toolHints: options?.acceptAnthropicToolHints ?? true,
+        systemMessages: options?.acceptAnthropicSystemMessages ?? true,
+        toolUseCaller: options?.acceptAnthropicToolUseCaller ?? true,
+        toolReference: options?.acceptAnthropicToolReference ?? true,
+      });
       break;
     case "gemini":
       gemini(o, req, options?.acceptGeminiModelFunctionResponse ?? true, options?.acceptGeminiFunctionResponseParts ?? true);
@@ -1589,9 +1667,25 @@ const ANTHROPIC_BUILTIN_BLOCKS: readonly string[] = [
   "container_upload",
 ];
 
-function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean, acceptStandaloneEffort: boolean): void {
+interface AnthropicV8Options {
+  readonly thinkingDisplay: boolean;
+  readonly toolHints: boolean;
+  readonly systemMessages: boolean;
+  readonly toolUseCaller: boolean;
+  readonly toolReference: boolean;
+}
+
+function anthropic(
+  o: JsonObject,
+  req: Request,
+  acceptContextManagement: boolean,
+  acceptStandaloneEffort: boolean,
+  v8: AnthropicV8Options,
+): void {
   let adaptive = false;
   let effortHint: string | undefined;
+  const deferredTools: boolean[] = [];
+  const loadedToolNames = new Set<string>();
   for (const [k, value] of members(o)) {
     const v = present(value);
     switch (k) {
@@ -1628,6 +1722,7 @@ function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean
               throw new Refusal(code.BUILTIN_TOOL, param);
             }
             const f: JsonObject = {};
+            let isDeferred = false;
             for (const [tk, tv] of members(t)) {
               switch (tk) {
                 case "type":
@@ -1643,12 +1738,21 @@ function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean
                 case "strict":
                   setMember(f, tk, tv);
                   break;
+                case "defer_loading":
+                  if (!v8.toolHints) throw feature(`${param}.${tk}`);
+                  if (boolean(tv, `${param}.${tk}`) === true) isDeferred = true;
+                  break;
+                case "eager_input_streaming":
+                  if (!v8.toolHints) throw feature(`${param}.${tk}`);
+                  if (boolean(tv, `${param}.${tk}`) === true) req.dropped.add(tk);
+                  break;
                 default:
                   throw feature(`${param}.${tk}`);
               }
             }
             if (!has(f, "parameters")) throw invalid(`${param}.input_schema`);
             req.tools.push(functionTool(f, param));
+            deferredTools.push(isDeferred);
           });
         }
         break;
@@ -1686,7 +1790,23 @@ function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean
           } else {
             throw new Refusal(code.VALUE, k);
           }
-          if (Object.keys(t).some((key) => key !== "type" && key !== "budget_tokens")) throw feature(k);
+          if (v8.thinkingDisplay) {
+            for (const key of sortedKeys(t)) {
+              if (key === "type" || key === "budget_tokens") continue;
+              if (key === "display") {
+                const disp = present(get(t, "display"));
+                if (disp !== undefined) {
+                  const d = text(disp, "thinking.display");
+                  if (d !== "summarized" && d !== "omitted") throw new Refusal(code.VALUE, "thinking.display");
+                  req.dropped.add("thinking_display");
+                }
+                continue;
+              }
+              throw feature(k);
+            }
+          } else if (Object.keys(t).some((key) => key !== "type" && key !== "budget_tokens")) {
+            throw feature(k);
+          }
         }
         break;
       case "output_config":
@@ -1762,10 +1882,32 @@ function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean
   }
   const messagesValue = get(o, "messages");
   if (messagesValue === undefined) throw invalid("messages");
+  let leading = true;
   arr(messagesValue, "messages").forEach((value, i) => {
     const p = `messages[${i}]`;
     const m = obj(value, p);
     const r = text(get(m, "role"), `${p}.role`);
+    if (r === "system" && v8.systemMessages) {
+      const content = get(m, "content");
+      let texts: string[];
+      if (typeof content === "string") {
+        texts = [content];
+      } else if (isArray(content)) {
+        texts = content.map((block, j) => {
+          const pp = `${p}.content[${j}]`;
+          const b = obj(block, pp);
+          if (get(b, "type") !== "text") throw feature(pp);
+          anthropicBlockExtras(b, pp, req, ["type", "text"]);
+          return text(get(b, "text"), pp);
+        });
+      } else {
+        throw invalid(`${p}.content`);
+      }
+      if (leading) req.system.push(...texts);
+      else req.turns.push({ role: "system", parts: texts.map((t): Part => ({ kind: "text", text: t })) });
+      return;
+    }
+    leading = false;
     let role: "user" | "assistant";
     if (r === "user") role = "user";
     else if (r === "assistant") role = "assistant";
@@ -1777,13 +1919,28 @@ function anthropic(o: JsonObject, req: Request, acceptContextManagement: boolean
     } else if (isArray(content)) {
       content.forEach((block, j) => {
         const pp = `${p}.content[${j}]`;
-        parts.push(anthropicBlock(obj(block, pp), role, pp, req));
+        parts.push(anthropicBlock(obj(block, pp), role, pp, req, v8, loadedToolNames));
       });
     } else {
       throw invalid(`${p}.content`);
     }
     req.turns.push({ role, parts });
   });
+  if (v8.toolHints && deferredTools.some(Boolean)) {
+    if (req.toolChoice?.kind === "named") loadedToolNames.add(req.toolChoice.name);
+    const kept: Tool[] = [];
+    let withheldAny = false;
+    req.tools.forEach((tool, idx) => {
+      if (deferredTools[idx] && !loadedToolNames.has(tool.name)) {
+        withheldAny = true;
+        return;
+      }
+      kept.push(tool);
+    });
+    req.tools = kept;
+    if (withheldAny) req.withheldDeferredTools = true;
+    req.dropped.add("defer_loading");
+  }
 }
 
 function anthropicBlockExtras(b: JsonObject, p: string, req: Request, known: readonly string[]): void {
@@ -1808,7 +1965,14 @@ function anthropicImage(b: JsonObject, p: string): Image {
   throw invalid(p);
 }
 
-function anthropicBlock(b: JsonObject, role: "user" | "assistant", p: string, req: Request): Part {
+function anthropicBlock(
+  b: JsonObject,
+  role: "user" | "assistant",
+  p: string,
+  req: Request,
+  v8: AnthropicV8Options,
+  loadedToolNames: Set<string>,
+): Part {
   const typ = text(get(b, "type"), `${p}.type`);
   const only = (r: "user" | "assistant") => {
     if (role !== r) throw invalid(p);
@@ -1825,11 +1989,28 @@ function anthropicBlock(b: JsonObject, role: "user" | "assistant", p: string, re
       throw new Refusal(code.FILE, p);
     case "tool_use": {
       only("assistant");
-      anthropicBlockExtras(b, p, req, ["type", "id", "name", "input"]);
+      anthropicBlockExtras(b, p, req, v8.toolUseCaller ? ["type", "id", "name", "input", "caller"] : ["type", "id", "name", "input"]);
+      if (v8.toolUseCaller) {
+        const rawCaller = present(get(b, "caller"));
+        if (rawCaller !== undefined) {
+          const co = obj(rawCaller, `${p}.caller`);
+          const ctype = text(get(co, "type"), `${p}.caller.type`);
+          if (ctype === "direct") {
+            for (const ck of sortedKeys(co)) {
+              if (present(get(co, ck)) !== undefined && ck !== "type") throw feature(`${p}.caller.${ck}`);
+            }
+          } else if (ctype.startsWith("code_execution")) {
+            throw new Refusal(code.BUILTIN_TOOL, `${p}.caller`);
+          } else {
+            throw feature(`${p}.caller`);
+          }
+        }
+      }
       const split = splitId(text(get(b, "id"), p));
       const input = get(b, "input");
       if (!isObject(input)) throw invalid(p);
       const name = text(get(b, "name"), p);
+      loadedToolNames.add(name);
       return { kind: "call", call: { id: split.id, name, arguments: toJsonString(input), signature: split.signature } };
     }
     case "tool_result": {
@@ -1853,6 +2034,14 @@ function anthropicBlock(b: JsonObject, role: "user" | "assistant", p: string, re
           if (t === "image") {
             anthropicBlockExtras(block, pp, req, ["type", "source"]);
             return { kind: "image", image: anthropicImage(block, pp) };
+          }
+          if (t === "tool_reference" && v8.toolReference) {
+            anthropicBlockExtras(block, pp, req, ["type", "tool_name"]);
+            const toolName = text(get(block, "tool_name"), `${pp}.tool_name`);
+            if (toolName.length === 0) throw invalid(`${pp}.tool_name`);
+            loadedToolNames.add(toolName);
+            req.dropped.add("tool_reference");
+            return { kind: "text", text: `Tool loaded: ${toolName}` };
           }
           if (t === "document") throw new Refusal(code.FILE, pp);
           throw feature(pp);

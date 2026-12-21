@@ -61,8 +61,9 @@ export const RPC_SURFACES = {
     kind: "object",
     callers: ["jobs", "console", "credit-signer", "credit-api"],
     calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "heldChargebackDebits", "writeOffQuarantinedShard", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView", "backfillPromoReceived", "reserveCommitment", "releaseCommitment", "settleCommitment", "commitmentCharged"],
-    // The tests' seams: the relayer stub of a lane, and the clock (an instance field, which RPC does not reach).
-    hooks: ["relayer", "clock"],
+    // The tests' seams: the relayer stub of a lane, the clock and the storage commit (instance fields, which RPC does
+    // not reach).
+    hooks: ["relayer", "clock", "syncStorage"],
   },
   // Capability-scoped runtime entrypoint for internet-facing gateway and lane-bridge callers (LED-34).
   accountRuntime: {
@@ -128,6 +129,13 @@ export const RPC_SURFACES = {
     calls: ["ensure", "orphanSweepStatus", "resumeOrphanSweep"],
     hooks: ["run", "state"],
   },
+  claimer: {
+    callee: "jobs",
+    target: "ClaimerDO",
+    kind: "object",
+    callers: ["jobs", "console"],
+    calls: ["ensure", "triggerClaim", "status", "claimableOf"],
+  },
   endpointRoot: {
     callee: "gateway",
     target: "EndpointRootDO",
@@ -141,7 +149,7 @@ export const RPC_SURFACES = {
     target: "EndpointShardDO",
     kind: "object",
     callers: ["lane-bridge", "gateway"],
-    calls: ["acquire", "release", "reserveRetry", "releaseRetry", "note", "probeAnswered", "probeSent", "apply", "state", "warm"],
+    calls: ["acquire", "release", "reserveRetry", "releaseRetry", "note", "probeAnswered", "probeSent", "apply", "state", "warm", "acquireExempt", "releaseExempt"],
   },
   endpointRanking: { callee: "gateway", target: "EndpointRankingDO", kind: "object", callers: ["jobs", "gateway"], calls: ["push", "since"] },
   continuation: { callee: "gateway", target: "ContinuationDO", kind: "object", callers: ["gateway"], calls: ["lookup", "bind", "stats"] },
@@ -265,6 +273,11 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   // The lane bridge asks a lane route's shard to hold its standing permit before the route's first request (M13): a shard
   // of a release before `warm` throws, the bridge answers unavailable, and the lane serves as before (its first request borrows).
   "endpointShard.warm": "lane-bridge/test/workerd/bridge.test.ts > a shard of a release before warm answers that it has no such method: unavailable, and the lane serves as before",
+  // A ModelTrace fingerprint probe's permit (docs/model-authenticity-workflow.md "Which check it is"): a shard of a release
+  // before `acquireExempt` throws, so nothing is leased or sent and the probe's route is passed over; one a rollback put
+  // under a permit out throws on `releaseExempt`, and the permit goes back by `release`, saying nothing of the route's health.
+  "endpointShard.acquireExempt": "gateway/test/workerd/version-skew.test.ts > a shard of a release before acquireExempt: a fingerprint probe is refused, nothing is leased and nothing is sent",
+  "endpointShard.releaseExempt": "gateway/test/workerd/version-skew.test.ts > a shard of a release before releaseExempt: a fingerprint probe's permit goes back and counts nowhere",
   // The console's route reads ask the gateway how routing sees a workspace's routes (docs/utility-routing-reads.md "The
   // route reads"): a gray-gateway of a release before `routingViews` throws, the provider read answers 503
   // routing_unavailable, and the operator's route health answers without the routing members.
@@ -368,6 +381,12 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   "darkPoolBudget.clearHalt": "jobs/test/workerd/dark-pool-solvency.test.ts > a credit-api of a release before DarkPoolBudgetDO methods fails closed and isolates missing RPC methods without breaking RoundDO",
   "darkPoolBudget.reconcileExpired": "jobs/test/workerd/dark-pool-solvency.test.ts > a credit-api of a release before DarkPoolBudgetDO methods fails closed and isolates missing RPC methods without breaking RoundDO",
   "darkPoolBudget.state": "jobs/test/workerd/dark-pool-solvency.test.ts > a credit-api of a release before DarkPoolBudgetDO methods fails closed and isolates missing RPC methods without breaking RoundDO",
+  // GrayClaim ClaimerDO (docs/design/supplier-cashout.md Sections 3.4 & 4): dark-launched behind CASHOUT_MODE=off;
+  // an older gray-jobs lacking ClaimerDO methods isolates the scheduled kick failure without affecting other jobs.
+  "claimer.ensure": "jobs/test/cashout-claimer.test.ts > ClaimerDO version skew isolates missing ensure/triggerClaim/status methods",
+  "claimer.triggerClaim": "jobs/test/cashout-claimer.test.ts > ClaimerDO version skew isolates missing ensure/triggerClaim/status methods",
+  "claimer.status": "jobs/test/cashout-claimer.test.ts > ClaimerDO version skew isolates missing ensure/triggerClaim/status methods",
+  "claimer.claimableOf": "console/test/workerd/cashout.test.ts > a gray-jobs of a release before claimableOf leaves provider claimable_microusd null cleanly",
 };
 
 /** Each call taken off a list since the previous release's lists, as `<surface>.<call>`: why no release that runs calls it. */

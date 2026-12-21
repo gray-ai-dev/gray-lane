@@ -59,7 +59,8 @@ export class BridgeCallError extends Error {
   readonly bridgeCode: string | null;
   /**
    * Top-level unrecognized key names extracted from a bounded 400 `bad_request` schema-mismatch body when the caller
-   * opted in (`readUnrecognizedKeysOn400`), or null otherwise. Never carries raw body text.
+   * opted in (`readUnrecognizedKeysOn400`; `readUnrecognizedMembersOn400`: names at any depth, each with its path), or
+   * null otherwise. Never carries raw body text.
    */
   readonly unrecognizedKeys: readonly string[] | null;
   /**
@@ -104,7 +105,7 @@ export class BridgeCallError extends Error {
   }
 }
 
-/** Upper bound on a 400 `bad_request` body read when an op opts into `readUnrecognizedKeysOn400`. */
+/** Upper bound on a 400 `bad_request` body read when an op opts into `readUnrecognizedKeysOn400` or `readUnrecognizedMembersOn400`. */
 const BAD_REQUEST_DETAIL_MAX_BYTES = 4096;
 /** Upper bound when reading multi-account `stack.report` 400 Zod issue lists (up to `STACK_ACCOUNTS_MAX` accounts) for rolling-upgrade downgrade detection. */
 const STACK_REPORT_BAD_REQUEST_DETAIL_MAX_BYTES = 1_048_576;
@@ -243,6 +244,15 @@ export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly St
   }
 }
 
+/** The names and the path of one Zod issue that is plainly `unrecognized_keys`, or null. */
+function unrecognizedKeysIssue(issue: unknown): { readonly path: readonly unknown[]; readonly keys: readonly string[] } | null {
+  if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return null;
+  const { code, path, keys } = issue as Record<string, unknown>;
+  if (code !== "unrecognized_keys" || !Array.isArray(path)) return null;
+  if (!Array.isArray(keys) || keys.length === 0 || keys.length > 16) return null;
+  return keys.every((key): key is string => typeof key === "string" && WIRE_KEY_NAME.test(key)) ? { path, keys } : null;
+}
+
 /**
  * Strictly extracts `unrecognized_keys` names from a bridge 400 `bad_request` JSON body
  * (`{"ok":false,"error":{"code":"bad_request","detail":"[...]"}}` where `detail` is Zod's serialized issue array)
@@ -258,21 +268,32 @@ export function parseBridgeUnrecognizedKeys(bytes: Uint8Array, expectedPath: rea
     if (detail === null) return null;
     const issues: unknown = parseRefusal(detail);
     if (!Array.isArray(issues) || issues.length !== 1) return null;
-    const issue = issues[0];
-    if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return null;
-    const rec = issue as Record<string, unknown>;
-    if (rec.code !== "unrecognized_keys") return null;
-    if (!Array.isArray(rec.path) || rec.path.length !== expectedPath.length) return null;
-    for (let i = 0; i < expectedPath.length; i += 1) {
-      if (rec.path[i] !== expectedPath[i]) return null;
+    const issue = unrecognizedKeysIssue(issues[0]);
+    if (issue === null || issue.path.length !== expectedPath.length || expectedPath.some((at, i) => issue.path[i] !== at)) return null;
+    return issue.keys;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `parseBridgeUnrecognizedKeys` for a document whose newer members are at more than one depth: Zod reports one
+ * `unrecognized_keys` issue per object, so a bridge two releases behind names them in two. Returns every name with its
+ * object's path before it (`permit.health_exempt`, `tokens`), and only when every issue is one of those.
+ */
+export function parseBridgeUnrecognizedMembers(bytes: Uint8Array): readonly string[] | null {
+  try {
+    const detail = badRequestDetail(bytes);
+    if (detail === null) return null;
+    const issues: unknown = parseRefusal(detail);
+    if (!Array.isArray(issues) || issues.length === 0 || issues.length > 16) return null;
+    const members: string[] = [];
+    for (const each of issues) {
+      const issue = unrecognizedKeysIssue(each);
+      if (issue === null || !issue.path.every((at) => typeof at === "string" && WIRE_KEY_NAME.test(at))) return null;
+      members.push(...issue.keys.map((key) => [...issue.path, key].join(".")));
     }
-    if (!Array.isArray(rec.keys) || rec.keys.length === 0 || rec.keys.length > 16) return null;
-    const keys: string[] = [];
-    for (const key of rec.keys) {
-      if (typeof key !== "string" || !WIRE_KEY_NAME.test(key)) return null;
-      keys.push(key);
-    }
-    return keys;
+    return members;
   } catch {
     return null;
   }
@@ -382,6 +403,7 @@ export abstract class BridgeClient {
       readonly headers?: Readonly<Record<string, string>>;
       readonly requestId?: string;
       readonly readUnrecognizedKeysOn400?: boolean | readonly string[];
+      readonly readUnrecognizedMembersOn400?: boolean;
       readonly readStackReportDowngradesOn400?: boolean;
     } = {},
   ): Promise<BridgeResponseOf<O>> {
@@ -450,7 +472,8 @@ export abstract class BridgeClient {
       // A non-2xx body is never read (bridge-5): read the closed error-code header (if present),
       // cancel the body unread, and report status + bridgeCode so a bridge error stream is never buffered.
       // Exception: ops opting into `readUnrecognizedKeysOn400` (rolling-upgrade unknown-key detection on
-      // `stack.report`, `account.release`, the continuation ops and `endpoint.release` with a newer member) read at
+      // `stack.report`, `account.release`, the continuation ops and `endpoint.release` with a newer member) or
+      // `readUnrecognizedMembersOn400` (the same for a health-exempt permit's `endpoint.release`) read at
       // most `BAD_REQUEST_DETAIL_MAX_BYTES` (4 KiB) on an HTTP 400 that is plainly `bad_request` and extract only
       // validated key names (`plainBadRequest`).
       if (response.status < 200 || response.status >= 300) {
@@ -464,6 +487,7 @@ export abstract class BridgeClient {
         let stackReportDowngrades: readonly StackReportDowngrade[] | null = null;
         const readUnrecognized = options.readUnrecognizedKeysOn400;
         const unrecognizedPath = Array.isArray(readUnrecognized) ? readUnrecognized : readUnrecognized === true ? [] : null;
+        const readMembers = options.readUnrecognizedMembersOn400 === true;
         const readDowngrades = options.readStackReportDowngradesOn400 === true;
         // Plainly `bad_request`: the code header says so, or is absent (a bridge before the header). A header present but
         // malformed (a value the pattern refuses, two values joined) is not an absent one, and a 400 that also carries a
@@ -475,7 +499,7 @@ export abstract class BridgeClient {
           response.headers.get(BRIDGE_ERROR_OVERLOADED_HEADER) === null &&
           response.headers.get(BRIDGE_ERROR_RESET_HEADER) === null &&
           response.headers.get(BRIDGE_ERROR_RETRYABLE_HEADER) === null;
-        if ((unrecognizedPath !== null || readDowngrades) && plainBadRequest) {
+        if ((unrecognizedPath !== null || readMembers || readDowngrades) && plainBadRequest) {
           const maxBytes = readDowngrades ? STACK_REPORT_BAD_REQUEST_DETAIL_MAX_BYTES : BAD_REQUEST_DETAIL_MAX_BYTES;
           const statedErr = response.headers.get("content-length");
           if (statedErr === null || (/^[0-9]+$/.test(statedErr) && Number(statedErr) <= maxBytes)) {
@@ -483,7 +507,8 @@ export abstract class BridgeClient {
             errReading.catch(() => undefined);
             const errBytes = await Promise.race([errReading, deadline]).catch(() => null);
             if (errBytes !== null) {
-              if (unrecognizedPath !== null) unrecognizedKeys = parseBridgeUnrecognizedKeys(errBytes, unrecognizedPath);
+              if (readMembers) unrecognizedKeys = parseBridgeUnrecognizedMembers(errBytes);
+              else if (unrecognizedPath !== null) unrecognizedKeys = parseBridgeUnrecognizedKeys(errBytes, unrecognizedPath);
               if (readDowngrades) stackReportDowngrades = parseBridgeStackReportDowngrades(errBytes);
             }
           } else {

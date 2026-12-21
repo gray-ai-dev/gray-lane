@@ -55,6 +55,15 @@ export function durableObjectOverloaded(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { overloaded?: unknown }).overloaded === true;
 }
 
+/**
+ * The callee is of a Worker version before the method: workerd refuses the call ("The RPC receiver does not implement the
+ * method "x".") before any of the object's code runs, so the call did nothing (rpc.ts, `ADDED_CALLS`).
+ */
+export function rpcMethodMissing(error: unknown, method: string): boolean {
+  const text = errorText(error).replace(/^TypeError: /, "");
+  return text.startsWith(`The RPC receiver does not implement the method "${method}"`) || text.startsWith(`The RPC receiver does not implement "${method}"`);
+}
+
 function hasRetryableTrue(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { retryable?: unknown }).retryable === true;
 }

@@ -1,7 +1,7 @@
 import type { ShardLocator } from "@gray/account";
 import type { ContinuationLocator } from "@gray/continuation";
 import type { ToolCallIdLocator } from "@gray/tool-ids";
-import type { EndpointLocator } from "./endpoints.ts";
+import { lacksCall, type EndpointLocator, type EndpointShardRpc } from "./endpoint-rpc.ts";
 import type { ModelCheckTicketStore } from "./model-check.ts";
 import type { EndpointRootLocator } from "./rests.ts";
 import type { Sinks } from "./sinks.ts";
@@ -179,12 +179,14 @@ export class Outbound {
     };
   }
 
-  endpoints(inner: EndpointLocator): EndpointLocator {
+  endpoints(inner: EndpointLocator): (...at: Parameters<EndpointLocator>) => Required<EndpointShardRpc> {
     return (name, region) => {
       const shard = () => inner(name, region);
       return {
         acquire: (input) => this.run(() => shard().acquire(input)),
         release: (input) => this.run(() => shard().release(input), false),
+        acquireExempt: (input) => this.run(() => shard().acquireExempt?.(input) ?? lacksCall("acquireExempt")),
+        releaseExempt: (input) => this.run(() => shard().releaseExempt?.(input) ?? lacksCall("releaseExempt"), false),
         // A repeat waits for its place in the route's retry concurrency, as it waits for a permit.
         reserveRetry: (input) => this.run(() => shard().reserveRetry(input)),
         releaseRetry: (input) => this.run(() => shard().releaseRetry(input), false),

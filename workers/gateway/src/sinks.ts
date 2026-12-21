@@ -5,7 +5,7 @@ import { IMAGE_USAGE_UNSPLIT_POLICIES } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { attemptRecord, type AttemptRecord as ContentAttempt, type AttemptToolCallIds, type ContentReason, r2ContentStore, type WriterResult } from "@gray/content";
 import { ACCOUNT_BLOCKS, errorCategory } from "@gray/errors";
-import type { Constraint, MetricSource, RankingResult, RecordedEstimate, RequestRoutingRecord, RoutingEvidence, SessionState, TtftPercentile, UtilityEvidence } from "@gray/routing";
+import { TRANSLATED_CANDIDATE_REASON, type Constraint, type MetricSource, type RankingResult, type RecordedEstimate, type RequestRoutingRecord, type RoutingEvidence, type SessionState, type TtftPercentile, type UtilityEvidence } from "@gray/routing";
 import { type AnswerChecks, type CanonicalRequest, type OutputCheck, TRANSLATION_CODES, type ToolCallCheck, UNCOUNTED_CHECKS } from "@gray/protocol";
 import type { TrafficEvidenceWire } from "@gray/control";
 import { NOT_COUNTED, type Outcome as EndpointOutcome, type OutcomeMeasure } from "@gray/endpoint";
@@ -124,10 +124,11 @@ export type HeadReason = (typeof HEAD_REASONS)[number];
 /**
  * Reasons a ranked candidate carries beside the ranker's own (gray.request/1 `routing_candidates`):
  * `awaited_recovery_probe` (the request waited on the candidate's recovery probe, at admission or at a
- * failover), `recovery_trial` and `recovery_probe_in_flight` (main's ranking.rs), and `early_probe_after_decline` (a relay
- * declined the request and the refit asked this cooling route to take its probe early, inference/early-probe.ts).
+ * failover), `recovery_trial` and `recovery_probe_in_flight` (main's ranking.rs), `early_probe_after_decline` (a relay
+ * declined the request and the refit asked this cooling route to take its probe early, inference/early-probe.ts),
+ * `decline_spillover`, and `translated` (candidate serves on a different protocol than the client request, PR #3242).
  */
-export const CANDIDATE_REASONS_ADDED = ["awaited_recovery_probe", "recovery_trial", "recovery_probe_in_flight", "early_probe_after_decline", "decline_spillover"] as const;
+export const CANDIDATE_REASONS_ADDED = ["awaited_recovery_probe", "recovery_trial", "recovery_probe_in_flight", "early_probe_after_decline", "decline_spillover", TRANSLATED_CANDIDATE_REASON] as const;
 
 /** What one attempt did with tool-call ids (record.rs ToolCallIds, docs/design/tool-call-ids.md). The toolids line fills it. */
 export interface ToolCallIds {
@@ -286,6 +287,11 @@ export interface AttemptRecord {
    */
   readonly providerFailure?: boolean;
   /**
+   * A ModelTrace fingerprint probe's attempt, which tells its route's health nothing (@gray/request-index
+   * `RouteAttempt.healthExempt`). The index row's alone (`routeAttempts`); absent on every other attempt.
+   */
+  readonly healthExempt?: true;
+  /**
    * r25 (docs/live-speed.md): the images the served attempt of an image API delivered, as its answer's checks counted
    * them (media-answer.ts `MediaRead.deliveredImages`), set once its client has the answer (apis/answer.ts `answer`),
    * never through its release. The index row's alone (`routeAttempts`); absent on every other attempt.
@@ -388,20 +394,25 @@ const I32_MAX = 2_147_483_647;
  * the routes of a steered supplier (`steered`, plan-order.ts `PlanOrder.steeredRoutes`). The quote is the reference
  * basket's, as ranking compared it.
  */
-export function candidatesOf(result: Pick<RankingResult, "orderedIds" | "evidence">, steered: readonly string[] = []): CandidateRecord[] {
+export function candidatesOf(result: Pick<RankingResult, "orderedIds" | "evidence">, steered: readonly string[] = [], translated?: ReadonlySet<string>): CandidateRecord[] {
   const ordered = result.orderedIds.map((id) => result.evidence.find((e) => e.endpointId === id)).filter((e) => e !== undefined);
   const rest = result.evidence.filter((e) => !result.orderedIds.includes(e.endpointId));
-  return [...ordered, ...rest].slice(0, MAX_CANDIDATES).map((e) => ({
-    endpointId: e.endpointId,
-    stage: e.stage,
-    score: e.score ?? null,
-    samples: e.samples,
-    successRate: e.successRate ?? null,
-    ttftP50Ms: e.ttftP50Ms ?? null,
-    latencyP95Ms: e.latencyP95Ms ?? null,
-    quotedMicrousd: e.quotedPrice === undefined ? null : Number(e.quotedPrice),
-    reasons: steered.includes(e.endpointId) ? [...e.reasons, "account_block_steered"] : [...e.reasons],
-  }));
+  return [...ordered, ...rest].slice(0, MAX_CANDIDATES).map((e) => {
+    const reasons = [...e.reasons];
+    if (steered.includes(e.endpointId)) reasons.push("account_block_steered");
+    if (translated?.has(e.endpointId) === true) reasons.push(TRANSLATED_CANDIDATE_REASON);
+    return {
+      endpointId: e.endpointId,
+      stage: e.stage,
+      score: e.score ?? null,
+      samples: e.samples,
+      successRate: e.successRate ?? null,
+      ttftP50Ms: e.ttftP50Ms ?? null,
+      latencyP95Ms: e.latencyP95Ms ?? null,
+      quotedMicrousd: e.quotedPrice === undefined ? null : Number(e.quotedPrice),
+      reasons,
+    };
+  });
 }
 
 /**
@@ -984,6 +995,7 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       outputCheck: a.outputCheck ?? null,
       ...a.measures,
       ...(a.providerFailure === undefined ? {} : { providerFailure: a.providerFailure }),
+      ...(a.healthExempt === true ? { healthExempt: true as const } : {}),
       // r25: the images it delivered, where the count holds (@gray/request-index `deliveredImagesOf`).
       ...withDeliveredImages({ protocol, served: a.outcome === "success", deliveredImages: a.deliveredImages }),
       // r29: a buffered text attempt's route estimate as its ranking read it; nothing else of the ranking.

@@ -392,6 +392,8 @@ export interface GatewayView {
   readonly translation?: string;
   /** `off` when the confidential entry does not translate (`Snapshot.entryTranslation`); absent while it does. */
   readonly entryTranslation?: "off";
+  /** `off` when unified mixed-protocol utility ranking is rolled back (`Snapshot.entryMixedRanking`); absent while on. */
+  readonly entryMixedRanking?: "off";
   /** The replay key, sealed (`Snapshot.replayKey`); unset while none is stored. */
   readonly replayKey?: string;
   /** The (model, API) pairs the enabled endpoints map, verified or not (`Snapshot.mapped`). */
@@ -812,6 +814,7 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
     builtAt: snapshot.builtAt,
     ...(translation === null ? {} : { translation }),
     ...(snapshot.entryTranslation === "off" ? { entryTranslation: "off" as const } : {}),
+    ...(snapshot.entryMixedRanking === "off" ? { entryMixedRanking: "off" as const } : {}),
     ...(replayKey === null ? {} : { replayKey }),
     mapped,
     facts,

@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_PRICE_OVERFLOW_MULTIPLE,
   effectiveMetrics,
+  effectiveWorkloadForRoute,
   evaluateOfficialReferenceAnchor,
   exceedsDefaultPriceOverflowGuard,
   excludesEveryRankedCandidate,
@@ -214,19 +215,19 @@ export function modelPriceFloorAnchors(
 }
 
 /**
- * When every route on `clientProtocol` was held back by `filterByPriceOverflow`, returns the public API paths of
- * other protocols that currently have live, reachable supply within the price guard (`<= multiple` of the cheapest
- * anchor of the same price meter), or `[]` when an anchor on `clientProtocol` itself sits within the price guard
- * (temporarily down/resting) or no cross-protocol anchor within the price guard is currently live.
+ * When every route on `clientProtocol` was held back by `filterByPriceOverflow`, returns the other protocols
+ * (in `PROTOCOL_API_ORDER`) that currently have live, reachable supply within the price guard (`<= multiple` of
+ * the cheapest anchor of the same price meter), or `[]` when an anchor on `clientProtocol` itself sits within
+ * the price guard (temporarily down/resting) or no cross-protocol anchor within the price guard is currently live.
  */
-export function cheaperLiveApisForPriceOverflow(
+export function cheaperLiveProtocolsForPriceOverflow(
   excluded: readonly Route[],
   anchors: readonly Route[],
   clientProtocol: Protocol,
   workload: Workload,
   isLive: (route: RouteRecord) => boolean,
   multiple = DEFAULT_PRICE_OVERFLOW_MULTIPLE,
-): readonly string[] {
+): readonly Protocol[] {
   const excludedMinByMeter = new Map<PriceMeter, number>();
   for (const r of excluded) {
     const rp = routePrice(r.rate);
@@ -263,27 +264,56 @@ export function cheaperLiveApisForPriceOverflow(
     if (anchor.record.protocol === clientProtocol) return [];
     if (isLive(anchor.record)) cheaperOtherProtocols.add(anchor.record.protocol);
   }
+  return PROTOCOL_API_ORDER.filter((proto) => cheaperOtherProtocols.has(proto));
+}
+
+/** Public API paths for protocols returned by `cheaperLiveProtocolsForPriceOverflow`. */
+export function priceOverflowApiPaths(protocols: readonly Protocol[]): readonly string[] {
   const paths: string[] = [];
-  for (const proto of PROTOCOL_API_ORDER) {
-    if (cheaperOtherProtocols.has(proto)) {
-      const path = PROTOCOL_API_PATH[proto];
-      if (path !== undefined) paths.push(path);
-    }
+  for (const proto of protocols) {
+    const path = PROTOCOL_API_PATH[proto];
+    if (path !== undefined) paths.push(path);
   }
   return paths;
 }
 
 /**
+ * When every route on `clientProtocol` was held back by `filterByPriceOverflow`, returns the public API paths of
+ * other protocols that currently have live, reachable supply within the price guard (`<= multiple` of the cheapest
+ * anchor of the same price meter), or `[]` when an anchor on `clientProtocol` itself sits within the price guard
+ * (temporarily down/resting) or no cross-protocol anchor within the price guard is currently live.
+ */
+export function cheaperLiveApisForPriceOverflow(
+  excluded: readonly Route[],
+  anchors: readonly Route[],
+  clientProtocol: Protocol,
+  workload: Workload,
+  isLive: (route: RouteRecord) => boolean,
+  multiple = DEFAULT_PRICE_OVERFLOW_MULTIPLE,
+): readonly string[] {
+  return priceOverflowApiPaths(
+    cheaperLiveProtocolsForPriceOverflow(excluded, anchors, clientProtocol, workload, isLive, multiple),
+  );
+}
+
+/**
  * Cheapest strictly positive finite workload cost per price meter (`tokens` / `units`) across `anchors`.
+ * When `clientProtocol` is provided (unified mixed-protocol pools), translated targets that forfeit automatic
+ * prompt caching (`anthropic_messages`) are priced at their effective `cacheHitRatio = 0`.
  */
 export function minAnchorWorkloadCostByMeter(
-  anchors: readonly { readonly rate: CustomerRate }[],
+  anchors: readonly { readonly rate: CustomerRate; readonly record?: Pick<RouteRecord, "protocol"> }[],
   workload: Workload,
+  clientProtocol?: Protocol,
 ): Map<PriceMeter, number> {
   const minByMeter = new Map<PriceMeter, number>();
   for (const anchor of anchors) {
     const rp = routePrice(anchor.rate);
-    const cost = workloadCost(rp, workload);
+    const effective =
+      clientProtocol !== undefined && anchor.record !== undefined
+        ? effectiveWorkloadForRoute(workload, anchor.record.protocol, clientProtocol)
+        : workload;
+    const cost = workloadCost(rp, effective);
     if (!Number.isFinite(cost) || cost <= 0) continue;
     const prev = minByMeter.get(rp.meter);
     if (prev === undefined || cost < prev) minByMeter.set(rp.meter, cost);
@@ -295,12 +325,17 @@ export function minAnchorWorkloadCostByMeter(
 export function routeCostsByEndpoint(
   routes: readonly Route[],
   workload: Workload,
+  clientProtocol?: Protocol,
 ): Map<string, { readonly meter: PriceMeter; readonly cost: number }> {
   const out = new Map<string, { readonly meter: PriceMeter; readonly cost: number }>();
   for (const r of routes) {
     if (out.has(r.record.endpointId)) continue;
     const rp = routePrice(r.rate);
-    const cost = workloadCost(rp, workload);
+    const effective =
+      clientProtocol !== undefined
+        ? effectiveWorkloadForRoute(workload, r.record.protocol, clientProtocol)
+        : workload;
+    const cost = workloadCost(rp, effective);
     if (Number.isFinite(cost) && cost > 0) out.set(r.record.endpointId, { meter: rp.meter, cost });
   }
   return out;
@@ -459,14 +494,15 @@ export function priceGuardMultipleOf(
  * cross-protocol eligible public routes so neither an outage on the sole low-price provider nor a protocol/translation
  * split can silently escalate traffic into a higher-priced route.
  */
-export function filterByPriceOverflow<T extends { readonly rate: CustomerRate }>(
+export function filterByPriceOverflow<T extends { readonly rate: CustomerRate; readonly record?: Pick<RouteRecord, "protocol"> }>(
   routes: readonly T[],
-  anchorRoutes: readonly { readonly rate: CustomerRate }[],
+  anchorRoutes: readonly { readonly rate: CustomerRate; readonly record?: Pick<RouteRecord, "protocol"> }[],
   workload: Workload,
   multiple = DEFAULT_PRICE_OVERFLOW_MULTIPLE,
   exempt?: (route: T) => boolean,
+  clientProtocol?: Protocol,
 ): { readonly kept: T[]; readonly excluded: T[] } {
-  const minByMeter = minAnchorWorkloadCostByMeter(anchorRoutes, workload);
+  const minByMeter = minAnchorWorkloadCostByMeter(anchorRoutes, workload, clientProtocol);
   const kept: T[] = [];
   const excluded: T[] = [];
   for (const route of routes) {
@@ -480,7 +516,11 @@ export function filterByPriceOverflow<T extends { readonly rate: CustomerRate }>
       kept.push(route);
       continue;
     }
-    const cost = workloadCost(rp, workload);
+    const effective =
+      clientProtocol !== undefined && route.record !== undefined
+        ? effectiveWorkloadForRoute(workload, route.record.protocol, clientProtocol)
+        : workload;
+    const cost = workloadCost(rp, effective);
     if (exceedsDefaultPriceOverflowGuard(cost, minCost, { multiple })) excluded.push(route);
     else kept.push(route);
   }
@@ -1042,6 +1082,8 @@ export interface UtilityAsk {
   readonly sessionDeclined?: boolean;
   /** Posterior pre-dial pacing decline rates (`SoftCapacityMemory.declineRates`), by endpoint id; null/absent: 0. */
   readonly declineRates?: ReadonlyMap<string, number> | null;
+  /** Client API protocol when ranking a mixed-protocol pool (`@gray/routing` 3% native tie-breaker). */
+  readonly clientProtocol?: Protocol;
 }
 
 /** A request's routes as the formula reads them (`utilityRoutesOf`). */
@@ -1083,7 +1125,18 @@ export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Rout
 /** `route` passes the request's constraints and price cap (`failedConstraint`), as a due probe must (docs "Draw and order"). */
 export function passesConstraints(route: UtilityRoute, ask: UtilityAsk, routes: UtilityRoutes): boolean {
   const metrics = effectiveMetrics(route, routes.population, ask.policy, routes.feedAvailable);
-  return failedConstraint(route, metrics, { params: ask.params, policy: ask.policy, reference: ask.reference, contextTokens: ask.contextTokens, generative: ask.generative, feedAvailable: routes.feedAvailable, presetBandFloor: ask.presetBandFloor ?? null }) === null;
+  return (
+    failedConstraint(route, metrics, {
+      params: ask.params,
+      policy: ask.policy,
+      reference: ask.reference,
+      contextTokens: ask.contextTokens,
+      generative: ask.generative,
+      feedAvailable: routes.feedAvailable,
+      presetBandFloor: ask.presetBandFloor ?? null,
+      ...(ask.clientProtocol === undefined ? {} : { clientProtocol: ask.clientProtocol }),
+    }) === null
+  );
 }
 
 /**
@@ -1155,6 +1208,7 @@ export function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput 
             ...(ask.drawFactors === undefined ? {} : { drawFactors: ask.drawFactors }),
           }),
     presetBandFloor: ask.presetBandFloor ?? null,
+    ...(ask.clientProtocol === undefined ? {} : { clientProtocol: ask.clientProtocol }),
   };
 }
 

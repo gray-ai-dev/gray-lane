@@ -362,6 +362,7 @@ export const RELEASE_KEY_ENVS = Object.freeze(["LANE_RELEASE_PUBLIC_KEY", "LANE_
  * ENTRY_ROUTE_DENY_SUFFIXES, which the lane's view applies before it pushes a row). Each spelled so, once.
  */
 export const ROUTES_FLAG = "-routes";
+export const ATTESTED_UPSTREAMS_FLAG = "-attested-upstreams";
 export const ROUTE_DENY_SUFFIX_FLAG = "-route-deny-suffix";
 export const ROUTE_DENY_SUFFIX = "usefallback.com,gray.ai";
 /**
@@ -2275,6 +2276,10 @@ function checkEntryRoutes(services, label, problems) {
   const routes = command.filter((arg) => goFlag("routes").test(arg));
   if (routes.length !== 1 || routes[0] !== ROUTES_FLAG) {
     problems.push(`${label}: egress.command must have ${ROUTES_FLAG} once, spelled so (it has ${routes.length === 0 ? "none" : routes.join(", ")}): the lane's endpoint routes leave through egress's /route/ kind (docs/design/lane-provider-routes.md §4)`);
+  }
+  const attested = command.filter((arg) => goFlag("attested-upstreams").test(arg));
+  if (attested.length !== 1 || attested[0] !== ATTESTED_UPSTREAMS_FLAG) {
+    problems.push(`${label}: egress.command must have ${ATTESTED_UPSTREAMS_FLAG} once, spelled so (it has ${attested.length === 0 ? "none" : attested.join(", ")}): the entry's attested external upstreams leave through egress's /attested/ kind (docs/design/attested-upstream-rollout.md)`);
   }
   const deny = command.flatMap((arg, index) => (goFlag("route-deny-suffix").test(arg) ? [index] : []));
   if (deny.length !== 1 || command[deny[0]] !== ROUTE_DENY_SUFFIX_FLAG || command[deny[0] + 1] !== ROUTE_DENY_SUFFIX) {

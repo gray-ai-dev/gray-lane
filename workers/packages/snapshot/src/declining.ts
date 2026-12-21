@@ -120,13 +120,14 @@ export function declineRunsByKey(runs: readonly DeclineRun[]): ReadonlyMap<strin
  *
  * Each run also gives its declines outside the workspace $3 names (Gray's model checks, @gray/model-check
  * `MODEL_CHECK_WORKSPACE_ID`): `customer_declines` and their first and last time (null with none). A check's decline is
- * still a decline for the run's bounds, and a check that is anything else still ends a run.
+ * still a decline for the run's bounds, and a check that is anything else still ends a run. Not so an attempt exempt from
+ * its route's health (@gray/request-index `healthExempt`, a ModelTrace fingerprint probe's): it neither adds nor ends.
  */
 export const DECLINE_RUNS_SQL =
   "WITH a AS (SELECT r.created_ms AS t,x->>'endpoint_id' AS endpoint_id,x->>'model' AS model,x->>'protocol' AS protocol," +
   "(x->>'code'='relay_declined' AND (x->>'decline_status') IS DISTINCT FROM '429') IS TRUE AS dec,r.workspace_id IS DISTINCT FROM $3::TEXT AS cust " +
   "FROM request_logs r CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.route_attempts)='array' THEN r.route_attempts ELSE '[]'::jsonb END) x " +
-  "WHERE r.created_ms>=$1 AND ($2::TEXT[] IS NULL OR x->>'endpoint_id'=ANY($2::TEXT[]))), " +
+  "WHERE r.created_ms>=$1 AND ($2::TEXT[] IS NULL OR x->>'endpoint_id'=ANY($2::TEXT[])) AND (x->>'health_exempt') IS DISTINCT FROM 'true'), " +
   "o AS (SELECT endpoint_id,model,protocol,max(t) FILTER (WHERE NOT dec) AS last_other FROM a GROUP BY 1,2,3) " +
   "SELECT a.endpoint_id,a.model,a.protocol,count(*)::BIGINT AS declines,min(a.t) AS first_ms,max(a.t) AS last_ms," +
   "count(*) FILTER (WHERE a.cust)::BIGINT AS customer_declines,min(a.t) FILTER (WHERE a.cust) AS customer_first_ms,max(a.t) FILTER (WHERE a.cust) AS customer_last_ms " +

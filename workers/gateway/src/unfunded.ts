@@ -68,7 +68,8 @@ export function isolateUnfunded(): UnfundedWorkspaces {
 }
 
 /**
- * A marked workspace's leases (`UnfundedWorkspaces.marked`): the plan claims no new recovery probe, and gives back every
+ * A marked workspace's leases (`UnfundedWorkspaces.marked`), and a ModelTrace fingerprint probe's, which is no recovery
+ * probe (inference/ranking.ts): the plan claims no new recovery probe, and gives back every
  * lease it holds through the real leases. When every candidate is open the ranker leases the due probe itself while it
  * ranks, before the plan is ordered; that lease must still go back on the request's 402, or the isolate's next request
  * for the model finds every route in recovery (first-pass review of 2026-12-14).
