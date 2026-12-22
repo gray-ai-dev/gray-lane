@@ -2149,6 +2149,57 @@ export async function superviseWorkerd({
   }
 }
 
+/** Where workerd listens behind the client front: the container's loopback, which nothing outside it reaches. */
+export const CLIENT_FRONT_WORKERD = "127.0.0.1:8443";
+
+/**
+ * The client front (gray-peerlink's `front` role, deploy/tee/peerlink/front.go): null while LANE_CLIENT_FRONT is absent or
+ * `off`, and workerd then listens for clients itself, as before. `on`: the front takes `listenAddress`, and workerd
+ * listens behind it, so a client that closes its connection normally aborts its request at once. An entry's setting
+ * alone: a stack VM's requests arrive through its own peerlink.
+ */
+export function clientFrontLayout(env, stack, listenAddress) {
+  const flag = env.LANE_CLIENT_FRONT ?? "";
+  if (!["", "on", "off"].includes(flag)) fail("LANE_CLIENT_FRONT is on or off");
+  if (stack !== null && flag !== "") fail("LANE_CLIENT_FRONT is an entry's setting, never set in the relay-stack layout");
+  return flag === "on" ? { listen: listenAddress, to: CLIENT_FRONT_WORKERD } : null;
+}
+
+/**
+ * Keeps the client front running until `stop`, which the CLI wrapper calls once workerd has exited for good, so the
+ * answers a drain ends still reach their clients. No client reaches workerd without it, so it starts again whenever it
+ * exits, after workerd's own backoff (RESTART_BACKOFF_*), and never gives up.
+ */
+export function superviseClientFront({ start, now = defaultMonoNow, sleep = defaultSleep, error = console.error }) {
+  let stopping = false;
+  let child = null;
+  let exited = Promise.resolve();
+  void (async () => {
+    let backoff = 0;
+    while (!stopping) {
+      const started = now();
+      child = start();
+      const exit = exitOf(child);
+      exited = exit;
+      const { code, signal, error: thrown } = await exit;
+      if (stopping) return;
+      const ran = now() - started;
+      if (ran >= RESTART_BACKOFF_RESET_MS) backoff = 0;
+      backoff = backoff === 0 ? RESTART_BACKOFF_FIRST_MS : Math.min(backoff * 2, RESTART_BACKOFF_MAX_MS);
+      const how = thrown !== undefined ? `could not run (${thrown instanceof Error ? thrown.message : String(thrown)})` : `exited ${signal ?? code}`;
+      error(`lane: the client front ${how} after ${ran} ms; restarting it in ${backoff} ms`);
+      await sleep(backoff);
+    }
+  })();
+  return {
+    async stop() {
+      stopping = true;
+      child?.kill("SIGTERM");
+      await exited;
+    },
+  };
+}
+
 /**
  * Render workerd's boot config and start workerd. Exported so the deploy-tee tests run the real
  * entrypoint in-process (D95): the CLI wrapper below supplies the process defaults and owns the
@@ -2164,6 +2215,7 @@ export async function main({
   sleep = defaultSleep,
   spawnAcme = spawn,
   spawnWorker = spawn,
+  spawnFront = spawn,
   workerdOutput = { stdout: process.stdout, stderr: process.stderr },
   postBridge = postBridgeHttps,
   wallNow = Date.now,
@@ -2278,6 +2330,7 @@ export async function main({
   // environment. A host that sets it (or a test) changes nothing; the compose allowlist does not even
   // include the name.
   const listenAddress = fromEnvironment(env, "LISTEN_ADDRESS", "*:443");
+  const clientFront = clientFrontLayout(env, stack, listenAddress);
   const bodyParseMaxBytes = fromEnvironment(env, "BODY_PARSE_MAX_BYTES", "4194304");
   const values = {
     DEPLOY_ENV: deployEnv,
@@ -2329,7 +2382,7 @@ export async function main({
     TLS_KEY_PATH: relative(dirname(renderedPath), resolve(privateKey)),
     GUEST_AGENT_SOCKET: guestSocket,
     EGRESS_SOCKET: egressSocket,
-    LISTEN_ADDRESS: listenAddress,
+    LISTEN_ADDRESS: clientFront === null ? listenAddress : clientFront.to,
     SOURCE_REPO_URL: build.SOURCE_REPO_URL ?? "",
     SOURCE_REPO_COMMIT: build.SOURCE_REPO_COMMIT ?? "",
     SOURCE_IMAGE_DIGEST: build.SOURCE_IMAGE_DIGEST ?? "",
@@ -2509,7 +2562,7 @@ export async function main({
 
   // What a reviewer needs to line the report up with the image and the certificate. No key material:
   // the seed never appears, and neither does any request data (there is none at boot).
-  log(`lane: listening on ${values.LISTEN_ADDRESS} / guest agent unix:${values.GUEST_AGENT_SOCKET} / egress unix:${egressSocket}`);
+  log(`lane: listening on ${listenAddress}${clientFront === null ? "" : ` (the client front, workerd on ${clientFront.to})`} / guest agent unix:${values.GUEST_AGENT_SOCKET} / egress unix:${egressSocket}`);
   log(`lane: deploy_env=${deployEnv} tee_type=${values.TEE_TYPE} subject=${values.KEYSET_SUBJECT} not_after=${values.KEYSET_NOT_AFTER}`);
   log(`lane: tls_domain=${values.TLS_DOMAIN || "(unscoped)"} tls_spki_sha256=${values.TLS_SPKI_SHA256}`);
   if (replica !== null) log(`lane: entry replica ${replica.index}: tls_replica_domain=${replica.domain} (the certificate names ${values.TLS_DOMAIN} and ${replica.domain})`);
@@ -2592,11 +2645,24 @@ export async function main({
       fail(`cannot serve the entry replica's stop socket on ${entryStopSocket}: ${thrown instanceof Error ? thrown.message : String(thrown)}`);
     }
     log(`lane: entry replica ${replica.index}: stop socket unix:${entryStopSocket} (the Worker's ENTRY_STOP)`);
-    replicaStop = { replica: { index: Number(replica.index), origin: `https://${replica.domain}` }, listenAddress, certificate, privateKey, socketPath: entryStopSocket, endpoint };
+    replicaStop = { replica: { index: Number(replica.index), origin: `https://${replica.domain}` }, listenAddress: values.LISTEN_ADDRESS, certificate, privateKey, socketPath: entryStopSocket, endpoint };
   }
+  const child = restart();
+  // After gray-acme, whose tls-alpn-01 challenge answers on the same address.
+  const front =
+    clientFront === null
+      ? null
+      : superviseClientFront({
+          // The process that faces the internet gets nothing of the lane's environment (its bridge key, the ACME account).
+          start: () => spawnFront(env.LANE_PEERLINK ?? "/usr/local/bin/gray-peerlink", ["-role", "front", "-listen", clientFront.listen, "-to", clientFront.to], { stdio: ["ignore", "inherit", "inherit"], env: {} }),
+          now,
+          sleep,
+          error,
+        });
   return {
-    child: restart(),
+    child,
     restart,
+    clientFront: front,
     orderedAt,
     livenessSocket,
     kmsLease: lease,
@@ -2686,7 +2752,7 @@ if (isMainModule()) {
     });
     return child;
   };
-  main().then(async ({ child, restart, orderedAt, livenessSocket, kmsLease, vaultDisk, replicaStop, outputFlushed, lastProgressAt, certValidUntilMs }) => {
+  main().then(async ({ child, restart, clientFront, orderedAt, livenessSocket, kmsLease, vaultDisk, replicaStop, outputFlushed, lastProgressAt, certValidUntilMs }) => {
     const first = track(child);
     // ER9 as revised: the Worker's POST /stop stops workerd for good.
     const stopper = replicaStop === null ? null : entryStopper({ workerd: () => (state.running ? state.child : null) });
@@ -2701,6 +2767,8 @@ if (isMainModule()) {
       certValidUntilMs,
     });
     rmSync(livenessSocket, { force: true });
+    // A replica stopped by its role keeps its front: the stopped answer is served behind it.
+    if (state.stopping || stopper?.stopping !== true) await clientFront?.stop();
     await kmsLease?.stop();
     await vaultDisk?.close();
     if (stopper?.stopping === true && !state.stopping) {

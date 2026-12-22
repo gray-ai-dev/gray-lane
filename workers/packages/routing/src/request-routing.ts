@@ -51,6 +51,13 @@ export interface RoutingPreferenceSummary {
  * why no further upstream attempt was made after a failure, or `served` when a retry succeeded.
  */
 export const ROUTING_RETRY_STOPS = STOPS;
+/**
+ * What a request offers to tell its conversation from others (`conversation_source`, 2026-12-22), the first that applies:
+ * `client` a session header; `continuation` stored state of an earlier turn; `cache_key` a cache key the client states;
+ * `prefix` a prompt that caches and was read whole, so that its beginning can name it; `none`. A word, never the value.
+ */
+export const CONVERSATION_SOURCES = ["client", "continuation", "cache_key", "prefix", "none"] as const;
+export type ConversationSource = (typeof CONVERSATION_SOURCES)[number];
 export type RoutingRetryStop = Stop;
 
 /** A requirement in force, in the filter order; `percentile` for `max_ttft_ms` only, one entry per percentile. */
@@ -229,6 +236,12 @@ export interface OpsRequestRouting {
    */
   readonly client_retrying?: boolean;
   /**
+   * What the request offers to tell its conversation from others (`CONVERSATION_SOURCES`, 2026-12-22). Carried by both
+   * main and confidential entries once a generation request was priced; absent before that and in earlier records.
+   * Operators only: never in customer views.
+   */
+  readonly conversation_source?: ConversationSource;
+  /**
    * Closed reason retries stopped (`ROUTING_RETRY_STOPS`, matching `@gray/errors` `STOPS`, 2026-12-19). Carried by
    * both main and confidential entries when a retry occurred or stopped; absent on clean first-attempt replies and in
    * pre-upgrade records. Operators only: never in customer views.
@@ -245,7 +258,7 @@ export interface RoutingExplore {
   readonly pick_endpoint_id: string;
   /** The in-window pick's `c_workload` at its customer price, fee included, whole micro-USD (as a candidate's `cost_microusd`). */
   readonly pick_cost_microusd?: number;
-  /** `max(pick c_workload, COST_FLOOR_USD) × 1.05 × (1 + 1e-12)`, whole micro-USD, rounded the same way. */
+  /** `max(pick c_workload, COST_FLOOR_USD) × 1.25 × (1 + 1e-12)`, whole micro-USD, rounded the same way. */
   readonly cap_microusd?: number;
 }
 
@@ -695,7 +708,7 @@ const RECORD = [
  * The record's members a later release added, which a record written before it lacks: `mode_source` absent reads as
  * null; `checks` absent stays absent (never null: the record has it only when the checks were not made).
  */
-const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple", "price_guard_reason", "price_guard_multiple", "explore", "preference_summary", "client_retrying", "retry_stop"];
+const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple", "price_guard_reason", "price_guard_multiple", "explore", "preference_summary", "client_retrying", "retry_stop", "conversation_source"];
 
 /** The members after `v`, in the server's order (`OpsRequestRouting`). */
 function opsMembers(o: JsonObject): OpsRequestRouting {
@@ -744,6 +757,7 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     ...(Object.hasOwn(o, "preference_summary") ? { preference_summary: preferenceSummary(at(o, "preference_summary")) } : {}),
     ...(Object.hasOwn(o, "client_retrying") ? { client_retrying: flag(at(o, "client_retrying")) } : {}),
     ...(Object.hasOwn(o, "retry_stop") ? { retry_stop: word(ROUTING_RETRY_STOPS)(at(o, "retry_stop")) } : {}),
+    ...(Object.hasOwn(o, "conversation_source") ? { conversation_source: word(CONVERSATION_SOURCES)(at(o, "conversation_source")) } : {}),
   };
 }
 

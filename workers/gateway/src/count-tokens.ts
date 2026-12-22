@@ -171,7 +171,21 @@ export class CountTokensRun implements CountRunCore {
     this.responded = new Promise<void>((resolve) => (this.markResponded = resolve));
   }
 
-  async serve(): Promise<Response> {
+  /**
+   * The request's answer. workerd cancels a handler whose client is gone with whatever it waits for, so the whole of it
+   * runs under `waitUntil` too, as inference.ts `serve` does: its record is written and its load let go
+   * after its client left.
+   */
+  serve(): Promise<Response> {
+    const serving = this.answer();
+    this.ctx.waitUntil(serving.then(
+      () => undefined,
+      () => undefined,
+    ));
+    return serving;
+  }
+
+  private async answer(): Promise<Response> {
     let response: Response;
     try {
       response = await serveRequest(this);

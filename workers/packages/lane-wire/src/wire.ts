@@ -41,6 +41,7 @@ import {
 } from "./endpoint.ts";
 import { BridgeWireError } from "./error.ts";
 import { laneAcmeFailedAnswerSchema, laneAcmeFailedSchema } from "./lane-acme.ts";
+import { laneAlertAnswerSchema, laneAlertSchema } from "./lane-alert.ts";
 import { RECEIPTS_PUT_MAX_BYTES, receiptsGetAnswerSchema, receiptsGetRequestSchema, receiptsPutAnswerSchema, receiptsPutRequestSchema } from "./receipts.ts";
 import { debtModeAnswerSchema, debtModeRequestSchema } from "./debt-mode.ts";
 import { BRIDGE_METHODS, type BridgeOp } from "./ops.ts";
@@ -262,6 +263,7 @@ export const BRIDGE_REQUEST_SCHEMAS = {
   "release.lists": releaseListsRequestSchema,
   "attest.collateral": attestCollateralRequestSchema,
   "lane.acme_failed": laneAcmeFailedSchema,
+  "lane.alert": laneAlertSchema,
   "ticket.use": ticketUseInputSchema,
   "acme.challenge": acmeChallengeSchema,
   "entry.role": entryRoleRequestSchema,
@@ -317,6 +319,7 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
   "release.lists": releaseListsAnswerSchema,
   "attest.collateral": attestCollateralAnswerSchema,
   "lane.acme_failed": laneAcmeFailedAnswerSchema,
+  "lane.alert": laneAlertAnswerSchema,
   "ticket.use": ticketUseAnswerSchema,
   "acme.challenge": acmeChallengeAnswerSchema,
   "entry.role": entryRoleAnswerSchema,

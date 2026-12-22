@@ -20,6 +20,7 @@ import { trustGate } from "../trust.ts";
 import { BridgeCallError, sanitizeBridgeRequestId, type BridgeClientOptions } from "./remote/client.ts";
 import { remoteEndpointLocator, remoteEndpointRootLocator } from "./remote/endpoint.ts";
 import { remoteKeyRevoked, remoteShardLocator } from "./remote/account.ts";
+import { laneAlerts } from "./remote/alerts.ts";
 import { remoteSinks } from "./remote/sinks.ts";
 import { RemoteSnapshotSource } from "./remote/snapshot.ts";
 import { remoteModelCheckTickets } from "./remote/tickets.ts";
@@ -240,9 +241,10 @@ export function laneRegion(cfg: Pick<GatewayConfig, "gatewayFallbackRegion">): L
  * process's tables, load and content state.
  *
  * The sinks the request uses are the returned `GatewayDeps.sinks` (a `RemoteSinks`), and the entry
- * flushes them in `ctx.waitUntil` at request end (`remote/sinks.ts` `flushSinks`).
+ * flushes them in `ctx.waitUntil` at request end (`remote/sinks.ts` `flushSinks`). `waitUntil`: the request's own, for
+ * the alert lines sent behind it.
  */
-export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneRequestState, isolate: LaneIsolate, egressBinding: Partial<LaneEgressBinding> | undefined): LaneGatewayDeps {
+export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneRequestState, isolate: LaneIsolate, egressBinding: Partial<LaneEgressBinding> | undefined, waitUntil: (work: Promise<unknown>) => void): LaneGatewayDeps {
   const cfg = state.cfg;
   const learned = isolate.tables(cfg.isolateTableEntries);
   // The region: workerd has no `request.cf` unless the deployment's front end supplies a cf blob, so in
@@ -341,6 +343,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     stackConfig: state.state.stackConfig,
     // Which endpoint issued a Responses reply, shared with the other lane VMs that admit requests (the entry's replicas).
     continuation: remoteContinuation(bridge),
+    alerts: laneAlerts(bridge, waitUntil),
     ...stackTransportOf(env.RELAY, egressBinding),
     ...(state.peers === undefined ? {} : { peers: state.peers }),
     ...endpointRouteDeps(state.endpointRoutes),

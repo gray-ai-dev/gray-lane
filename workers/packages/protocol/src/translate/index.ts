@@ -25,8 +25,11 @@ import {
 import { type EncodeOptions, encodeRequest } from "./encode.ts";
 import { type NamespacedToolName, flattenNamespacedTool } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES } from "./refusal.ts";
+export { TRANSLATED_BODY_MAX_BYTES } from "./limits.ts";
 import { type ResponseContext, decodeResponse, mintedReasoningId, renderResponse } from "./response.ts";
 import { Carrier, splitId } from "./carrier.ts";
+
+export { carrierOrigin } from "./carrier.ts";
 
 export { applyOutputCap, usesAnthropicAdaptiveThinking } from "./encode.ts";
 export { flattenNamespacedTool, type NamespacedToolName };
@@ -72,6 +75,17 @@ export function scrubNative(protocol: Protocol, body: Json): string[] {
   if (kept.length === input.length) return [];
   input.splice(0, input.length, ...kept);
   return ["reasoning_signature"];
+}
+
+/**
+ * What a client-visible opaque field (`thinking.signature`, `redacted_thinking.data`, `encrypted_content`) holds of this
+ * layer's (`Carrier`): `null` when it is none of it, a provider's own value; `empty` for a carrier with nothing in it, which
+ * marks reasoning whose upstream issued no signature (every Chat upstream's); `state` for one that carries what its
+ * upstream issued, which only a translation to that protocol can give back.
+ */
+export function carriedState(text: string): "empty" | "state" | null {
+  const carrier = Carrier.decode(text);
+  return carrier === undefined ? null : carrier.isEmpty() ? "empty" : "state";
 }
 
 /** An upstream request body and the advisory client fields it does not carry. */

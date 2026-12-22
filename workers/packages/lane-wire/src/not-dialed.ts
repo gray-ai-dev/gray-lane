@@ -156,6 +156,15 @@ const EGRESS_RELAY_CHANGE_REFUSAL_SET: ReadonlySet<string> = new Set(EGRESS_RELA
  */
 export const EGRESS_CHECK_FAILED_CODE = "egress_check_failed" as const;
 
+/**
+ * The stack VM's `end.code` when egress refused a continued Responses request because the relay put an earlier turn's
+ * media into it by address (the feed's `restored_media`): no vendor was called, and it is no violation of the relay's.
+ * The entry counts it against nothing and tells the client why (`restoredMediaRefused`); `route_attempts[].code` holds it,
+ * so the refusals can be counted per relay. Sent only to an entry that reads `restored_media`; an older one gets
+ * `relay_error_status`, as for any refusal of the relay's change.
+ */
+export const EGRESS_RESTORED_MEDIA_CODE = "egress_restored_media" as const;
+
 /** Whether `code`, a `refused` record's code in egress's feed, is a refusal of what the relay changed (`EGRESS_RELAY_CHANGE_REFUSAL_CODES`). */
 export function isEgressRelayChangeRefusal(code: string | null | undefined): code is EgressRelayChangeRefusalCode {
   return typeof code === "string" && EGRESS_RELAY_CHANGE_REFUSAL_SET.has(code);
@@ -191,7 +200,8 @@ export type KnownStackNotDialedCode =
   | StackFaultWhy
   | typeof PEER_GATE_REFUSED
   | typeof PEER_OVERLOADED_CODE
-  | typeof EGRESS_CHECK_FAILED_CODE;
+  | typeof EGRESS_CHECK_FAILED_CODE
+  | typeof EGRESS_RESTORED_MEDIA_CODE;
 
 /**
  * Exhaustive classification table for every producer code across Go egress (`EGRESS_PEER_REFUSAL_CODES`,
@@ -238,6 +248,7 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
   attempt_ended: "entry_egress_refusal",
   egress_control: "entry_egress_refusal",
   egress_check_failed: "entry_egress_refusal",
+  egress_restored_media: "entry_egress_refusal",
   entry_closed: "entry_egress_refusal",
   entry_internal: "entry_egress_refusal",
   timeout: "entry_egress_refusal",
@@ -288,6 +299,7 @@ export const KNOWN_STACK_NOT_DIALED_CODES: readonly KnownStackNotDialedCode[] = 
     PEER_GATE_REFUSED,
     PEER_OVERLOADED_CODE,
     EGRESS_CHECK_FAILED_CODE,
+    EGRESS_RESTORED_MEDIA_CODE,
   ]),
 ]);
 

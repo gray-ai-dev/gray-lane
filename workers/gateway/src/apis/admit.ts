@@ -80,6 +80,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     reference: snapshot.routing?.referencePrices.get(api.model) ?? null,
     contextTokens: snapshot.models[api.model]?.window ?? null,
     generative: false,
+    floorIsPreset: !run.routingStated.minAvailability,
   };
   // The preset's own floor alone leaves the model no route (`relaxedAsk`; a floor the request states never relaxes): these
   // APIs serve one model and translate none, so the request would be refused, and the floor relaxes at once
@@ -227,7 +228,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
           endpointOf,
           (rankKey) => utilityRoutes.routes.find((r) => r.key === rankKey)?.summary?.ttftCount ?? 0,
           run.routingParams.ttftPercentile,
-          (rankKey) => planReasons(rankKey, endpointOf(rankKey), { session: null, probe: ordering.leased, unselected: formula.evidence.unselected ? (formula.order[0] ?? null) : null, named: (id) => plan.some((r) => r.record.endpointId === id && preference.position(r) !== undefined), steered: ordering.steeredRoutes, weight: weightOf(rankKey) }),
+          (rankKey) => planReasons(rankKey, endpointOf(rankKey), { session: null, probe: ordering.leased, unselected: ordering.headReason === "unselected" ? (formula.order[0] ?? null) : null, named: (id) => plan.some((r) => r.record.endpointId === id && preference.position(r) !== undefined), steered: ordering.steeredRoutes, weight: weightOf(rankKey) }),
         );
   // The routing record's facts (request-routing.ts): the plan and each formula candidate's first-choice share; these APIs
   // keep no session.

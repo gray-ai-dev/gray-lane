@@ -211,7 +211,7 @@ export interface OfferTerms {
   readonly valid_until: number | null;
 }
 
-export type OfferStatus = "draft" | "submitted" | "approved" | "rejected" | "withdrawn";
+export type OfferStatus = "draft" | "submitted" | "approved" | "rejected" | "withdrawn" | "suspended";
 
 export interface OfferVersion {
   readonly offer_id: string;
@@ -487,7 +487,7 @@ export function parseTerms(v: unknown): OfferTerms {
   };
 }
 
-const STATUSES = new Set(["draft", "submitted", "approved", "rejected", "withdrawn"]);
+const STATUSES = new Set(["draft", "submitted", "approved", "rejected", "withdrawn", "suspended"]);
 
 /** A stored provider_offer_versions.record (OfferVersion; unknown fields of the version are ignored, of its terms refused). */
 export function parseOfferVersion(text: string): OfferVersion {

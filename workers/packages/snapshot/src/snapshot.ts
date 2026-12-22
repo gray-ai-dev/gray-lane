@@ -1160,7 +1160,7 @@ function latestVerificationsSql(endpoints: string, extra = "", limit = 1): strin
 }
 
 /**
- * The verification rows `registryOf` and `latestEvidence` need (`gateway_registry_read`; console `gatewayRegistry`):
+ * The verification rows `registryOf` and `latestEvidence` need (`gateway_registry_read`):
  * the newest row of each binding of every endpoint (`latestVerificationsSql`). The same text as crates/gray-control
  * `LATEST_VERIFICATIONS_SQL`.
  */

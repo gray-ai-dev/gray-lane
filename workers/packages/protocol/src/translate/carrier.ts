@@ -71,6 +71,27 @@ function tag(protocol: Protocol): string {
   }
 }
 
+/**
+ * The protocol whose state `text` says it carries (`gr1.<origin>.`), by its prefix alone, so that a value cut short names
+ * it too; null when it does not begin as a carrier.
+ */
+export function carrierOrigin(text: string): Protocol | null {
+  if (!text.startsWith("gr1.")) return null;
+  const dot = text.indexOf(".", 4);
+  switch (dot < 0 ? "" : text.slice(4, dot)) {
+    case "chat":
+      return "open_ai_chat";
+    case "responses":
+      return "open_ai_responses";
+    case "anthropic":
+      return "anthropic_messages";
+    case "gemini":
+      return "gemini";
+    default:
+      return null;
+  }
+}
+
 export class Carrier {
   readonly origin: Protocol;
   readonly payload: JsonObject;
@@ -90,28 +111,9 @@ export class Carrier {
   }
 
   static decode(text: string): Carrier | undefined {
-    if (!text.startsWith("gr1.")) return undefined;
-    const rest = text.slice(4);
-    const dot = rest.indexOf(".");
-    if (dot < 0) return undefined;
-    let origin: Protocol;
-    switch (rest.slice(0, dot)) {
-      case "chat":
-        origin = "open_ai_chat";
-        break;
-      case "responses":
-        origin = "open_ai_responses";
-        break;
-      case "anthropic":
-        origin = "anthropic_messages";
-        break;
-      case "gemini":
-        origin = "gemini";
-        break;
-      default:
-        return undefined;
-    }
-    const json = base64urlDecode(rest.slice(dot + 1));
+    const origin = carrierOrigin(text);
+    if (origin === null) return undefined;
+    const json = base64urlDecode(text.slice(text.indexOf(".", 4) + 1));
     if (json === undefined) return undefined;
     let payload: Json;
     try {

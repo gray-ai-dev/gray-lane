@@ -239,6 +239,17 @@ export interface PeerAnswerError {
   readonly code?: string | null;
 }
 
+/** The entry's 410 for an attempt's record it holds and withholds. */
+export const PEER_RECEIPT_WITHHELD = "peer_receipt_withheld";
+
+/**
+ * Whether the entry said it withholds the record: exactly its status and code. The answer comes over TLS pinned to the
+ * entry's attested key, so no provider can send it. The attempt was not checked, which is never a pass.
+ */
+function withheld(answer: PeerAnswerError): boolean {
+  return answer.status === 410 && answer.code === PEER_RECEIPT_WITHHELD;
+}
+
 /**
  * How long the entry may still hold an outer receipt and its peer records, counted from the receipt's signed
  * `served_at` (1.7.1, 1.8.0). The entry keeps both for the outer receipt's signed `retention_seconds` after it stores
@@ -360,7 +371,7 @@ export interface PeerReceiptsVerification {
    * or event kind, AND zero non-collateral peer checks failed AND collateral was reachable.
    */
   readonly unsupported?: boolean;
-  /** Non-null when an inner stack receipt was `partial` and zero non-collateral peer checks failed and none was unsupported. */
+  /** Non-null when an inner stack receipt was `partial` or the entry withholds a record, and zero non-collateral peer checks failed and none was unsupported. */
   readonly partialReason?: PartialReason | null;
 }
 
@@ -408,6 +419,12 @@ export async function verifyPeerReceipts(options: VerifyPeerReceiptsOptions): Pr
       continue;
     }
     const answer = options.answers.get(attempt.n.toString());
+    if (answer !== undefined && "error" in answer && withheld(answer)) {
+      checks.push({ id: `${id}:fetch`, status: "partial", detail: `${answer.error}: withheld by Gray, not checked` });
+      peerPartialReason = mergePartialReason(peerPartialReason, "peer_receipt_withheld");
+      peers.push(emptySummary(attempt.n));
+      continue;
+    }
     if (answer === undefined || "error" in answer) {
       const lastKept = answer === undefined ? null : retainedUntilPast(answer, options.outer, options.nowSecs);
       if (answer !== undefined && lastKept !== null) {

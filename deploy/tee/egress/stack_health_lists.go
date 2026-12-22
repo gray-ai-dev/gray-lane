@@ -102,14 +102,21 @@ var (
 		codeAccountState, codeOrganizationDisabled, codeIdentityVerificationRequired)
 )
 
-// stackOpenings are the closed message openings of S35, read only on statuses 400-403: the opening of the
-// lower-cased `error.message` (@gray/errors upstream.ts ACCOUNT_OPENINGS) and the vendor code it stands for.
+// stackOpenings are the closed message openings of S35: the opening of the lower-cased `error.message` of Anthropic's
+// 400 `invalid_request_error` (@gray/errors upstream.ts ACCOUNT_OPENINGS) and the vendor code it stands for. A match
+// holds the account, so only words and a shape Anthropic is known to send are here; TestStackOpeningsAreBacked names
+// the source of each, and stackErrorsLeftOut the words that have none (ruled 2026-12-22).
 var stackOpenings = []struct{ words, code string }{
 	{"your credit balance is too low", codeCreditBalanceTooLow},
 	{"this organization has been disabled", codeOrganizationDisabled},
-	{"your organization has been disabled", codeOrganizationDisabled},
-	{"identity verification is required", codeIdentityVerificationRequired},
 }
+
+// stackQuotesTheRequest are the words that show a vendor's message quotes the request (@gray/errors upstream.ts
+// QUOTES_THE_REQUEST, held equal by TestStackVendorCodesCoverGrayErrors). Such a message can open with a member name
+// the customer chose, so its opening says nothing about the account. A match only ever withdraws a hold; TestStackQuotedRequestsAreBacked
+// says which of them a vendor documents.
+var stackQuotesTheRequest = []string{"unrecognized request argument", "unknown parameter", "unknown name",
+	"extra inputs are not permitted", "additional properties", "invalid value", "invalid schema"}
 
 // The window keys (S36 STACK_WINDOW_KEYS), statuses and claims.
 const (
@@ -120,14 +127,15 @@ const (
 	windowPrimary   = "primary"
 	windowSecondary = "secondary"
 
-	windowRejected = "rejected"
-	claimOther     = "other"
+	windowRejected               = "rejected"
+	claimSevenDayOverageIncluded = "seven_day_overage_included"
+	claimOther                   = "other"
 )
 
 var (
 	stackWindowKeys     = []string{windowUnified, window5h, window7d, window7dOI, windowPrimary, windowSecondary}
 	stackWindowStatuses = []string{"allowed", "allowed_warning", windowRejected}
-	stackWindowClaims   = []string{"five_hour", "seven_day", "seven_day_overage_included", claimOther}
+	stackWindowClaims   = []string{"five_hour", "seven_day", claimSevenDayOverageIncluded, claimOther}
 )
 
 // The cooling words (S34, S38): an entry's kind and the rules' mode.

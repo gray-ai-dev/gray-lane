@@ -144,7 +144,7 @@ export interface CongestionSpilloverGateInput {
  * `rankByUtility` (and `max_price_multiple` runs in `prepare()` before `band()`, pinned by
  * `conformance/fixtures/utility/constraints-*.json` and `congestion-routing.test.ts`), so every
  * candidate reaching this gate has already passed them; congestion spillover strictly tightens that
- * envelope with `withinCongestionPriceCap` (1.25x) and `EXPLORE_MIN_AVAILABILITY`.
+ * envelope with `withinCongestionPriceCap` (1.25x) and `CONGESTION_MIN_AVAILABILITY`.
  */
 export function congestionSpilloverAllowed(input: CongestionSpilloverGateInput): boolean {
   if (!isCongestionModeActive(input.mode, input.sessionDeclined)) return false;

@@ -380,6 +380,7 @@ export function record(
         preferenceSummary: run.routing.preferenceRecord === null ? null : preferenceSummaryOf(run.routing.preferenceRecord),
         clientRetrying: run.admitting.clientRetrying,
         retryStop: run.admitting.retryStop,
+        conversationSource: run.routing.conversationSource,
         ...(priceGuard === undefined ? {} : { priceGuardReason: priceGuard.reason, priceGuardMultiple: priceGuard.multiple }),
       },
     ),

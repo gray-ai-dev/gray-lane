@@ -1,6 +1,6 @@
 import { bytesToLowerHex } from "@gray/attest";
 import { parseSerde, type Json } from "@gray/json";
-import { channelKeyset, isSpkiHex, newSessionId, signAttach, signAttachBridge } from "./peer-attach.ts";
+import { PEER_ATTEST_HEADER, channelKeyset, isSpkiHex, newSessionId, signAttach, signAttachBridge, signAttestProof } from "./peer-attach.ts";
 import { BRIDGE_READ_HOLD_MS, LIST_REREAD_MS, verifyEntryReport, type PeerVerifier } from "./peer.ts";
 
 /**
@@ -58,8 +58,18 @@ export const ENTRY_REFUSED_MS = 5 * 60_000;
 /** How long a failed attestation (no list, no answer) rests before the next try. */
 export const ENTRY_RETRY_MS = 30_000;
 
-/** A pin is renewed this long before it lapses. */
-export const ENTRY_RENEW_MS = 5 * 60_000;
+/**
+ * A pin is renewed this long before it lapses: half of the hour a pin holds at most, so an entry that cannot be
+ * attested for a while is tried for 30 min, every ENTRY_RETRY_MS, before the VM's sessions to it end.
+ */
+export const ENTRY_RENEW_MS = 30 * 60_000;
+
+/**
+ * A pin renewed this recently is left alone until ENTRY_RENEW_LAST_MS before its end: one that ends early (the list's
+ * or the entry keyset's end, not the hour) would otherwise be attested on every run of its last 30 min.
+ */
+export const ENTRY_RENEW_GAP_MS = 5 * 60_000;
+export const ENTRY_RENEW_LAST_MS = 5 * 60_000;
 
 /** The bound of one call to peerlink. */
 export const ENTRY_CALL_MS = 10_000;
@@ -106,6 +116,8 @@ export interface EntryLinkDeps {
 interface EntryPinRow {
   readonly spkiSha256: string;
   readonly notAfterMs: number;
+  /** When the report was verified. */
+  readonly attestedMs: number;
   /** The entry's keyset digest its report bound. */
   readonly keyset: string;
 }
@@ -284,7 +296,7 @@ export class EntryLink {
     }
     for (const entry of wanted) {
       const pin = this.#pins.get(entry);
-      if (pin !== undefined && pin.notAfterMs - ENTRY_RENEW_MS > now) continue;
+      if (pin !== undefined && pin.notAfterMs - (now - pin.attestedMs < ENTRY_RENEW_GAP_MS ? ENTRY_RENEW_LAST_MS : ENTRY_RENEW_MS) > now) continue;
       const rest = this.#restUntil.get(entry);
       if (rest !== undefined && now < rest.until) continue;
       await this.#attest(run, entry);
@@ -312,7 +324,9 @@ export class EntryLink {
       const addr = this.#deps.entryAddrs?.().get(entry);
       const query = addr === undefined ? `nonce=${nonce}` : `nonce=${nonce}&addr=${encodeURIComponent(addr)}`;
       this.#step(run, ENTRY_CALL_HOLD_MS);
-      const answer = await this.#call(new Request(`${VM_PEERLINK_ORIGIN}/attest/${entry}/v1/aci/attestation?${query}`, { method: "GET" }), ENTRY_ATTESTATION_MAX_BYTES);
+      const { bridgeSigner, relayId } = this.#deps;
+      const proof = bridgeSigner === undefined ? null : await signAttestProof(bridgeSigner, { relay: relayId, entry, nonce, issued_ms: clock() });
+      const answer = await this.#call(new Request(`${VM_PEERLINK_ORIGIN}/attest/${entry}/v1/aci/attestation?${query}`, { method: "GET", headers: proof === null ? {} : { [PEER_ATTEST_HEADER]: proof } }), ENTRY_ATTESTATION_MAX_BYTES);
       if (!this.#current(run)) return;
       spki = answer.headers.get("x-gray-peer-spki");
       if (answer.status !== 200 || spki === null || !isSpkiHex(spki)) {
@@ -338,7 +352,7 @@ export class EntryLink {
       return;
     }
     const previous = this.#pins.get(entry);
-    this.#pins.set(entry, { spkiSha256: spki, notAfterMs: verdict.notAfterMs, keyset: verdict.entry });
+    this.#pins.set(entry, { spkiSha256: spki, notAfterMs: verdict.notAfterMs, attestedMs: clock(), keyset: verdict.entry });
     this.#restUntil.delete(entry);
     this.#lastError.delete(entry);
     if (previous?.spkiSha256 !== spki || previous.notAfterMs !== verdict.notAfterMs) this.#dirty = true;

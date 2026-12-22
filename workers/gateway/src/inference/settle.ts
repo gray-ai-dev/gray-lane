@@ -28,6 +28,7 @@ import type { SettleCode, SettleOutcome } from "../relay.ts";
 import { ERROR_DETAIL_BYTES, FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, MODEL_CHECK, bounded, type FreeReason } from "../sinks.ts";
 import { usageRefusalEvent, type UsageOutcome } from "../usage-refusal.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
+import { isolateServerToolGaps } from "../tool-gaps.ts";
 import type { Attempt, Answering, SettleEnd } from "./types.ts";
 import { type CappedHostedTool, REFUSED_AS, answerEndFailed, boundedHostedToolCalls, hostedToolBillingCapHeader, normalizeUnrequestedCacheWrite1h } from "./settle-pure.ts";
 import { chargeUnavailableMode } from "./settlement-delivery.ts";
@@ -811,7 +812,8 @@ export function clampsToHold(run: SettleRun, earlyDisconnectPartial: boolean, bi
  * the request id, the endpoint (opaque; it names the model's route), the model where the log is the gateway's, the
  * micro-USD charged and the micro-USD left uncharged (the usage's full price less the charge). An entry's log keeps the
  * opaque and numeric fields (lane/hooks.ts `LANE_LOG_ALLOWED`). A week of these lines, counted and summed per endpoint,
- * resizes the per-use allowance and decides whether a ledger change is worth its own PR.
+ * resizes the per-use allowance and decides whether a ledger change is worth its own PR. What was left uncharged also
+ * counts in the workspace's day (tool-gaps.ts).
  */
 function noteClampedToHold(run: SettleRun, a: Answering, attempt: Attempt, unclamped: bigint | null, charged: bigint): void {
   const safe = (n: bigint) => (n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : Number.MAX_SAFE_INTEGER);
@@ -825,6 +827,7 @@ function noteClampedToHold(run: SettleRun, a: Answering, attempt: Attempt, uncla
     ...(unclamped !== null && unclamped > charged ? { clamped_microusd: safe(unclamped - charged) } : {}),
   };
   emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "warn" });
+  if (unclamped !== null && unclamped > charged) (run.deps.serverToolGaps ?? isolateServerToolGaps()).add(run.caller.key!.workspaceId, unclamped - charged, run.deps.clock());
 }
 
 function noteHostedToolsCapped(run: SettleRun, a: Answering, attempt: Attempt, capped: readonly CappedHostedTool[]): void {
@@ -935,10 +938,10 @@ export function settleDeliveredLater(
           waitUntil: (w) => run.ctx.waitUntil(w),
         });
       }
-      logDeliveredSettleFailed(run.requestId, input.token.shard, again.overloaded === true ? "overloaded" : again.code, input.amount, run.lane !== null);
+      logDeliveredSettleFailed(run.requestId, input.token.shard, again.overloaded === true ? "overloaded" : again.code, input.amount, run.lane !== null, run.lane?.alerts);
     })
     .catch(() => {
-      logDeliveredSettleFailed(run.requestId, input.token.shard, "error", input.amount, run.lane !== null);
+      logDeliveredSettleFailed(run.requestId, input.token.shard, "error", input.amount, run.lane !== null, run.lane?.alerts);
     });
   run.ctx.waitUntil(run.settlement.withheld);
 }
@@ -959,7 +962,7 @@ export function withheldEnded(run: SettleRun, end: WithheldEnd, shard: HoldToken
     runOutbound: (call, countAsWait) => run.outbound.run(call, countAsWait),
     waitUntil: (w) => run.ctx.waitUntil(w),
   });
-  logWithheld(end, run.requestId, shard, run.lane !== null);
+  logWithheld(end, run.requestId, shard, run.lane !== null, run.lane?.alerts);
 }
 
 /**

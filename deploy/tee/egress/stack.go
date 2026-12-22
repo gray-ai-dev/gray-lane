@@ -544,8 +544,15 @@ func (req *stackRequest) finishRefused(n int, record feedRefused) {
 	req.health.attemptEnded(attempt.account)
 }
 
+// ended is whether the rid ended (DELETE or expiry): its feed takes no more records.
+func (req *stackRequest) ended() bool {
+	req.mu.Lock()
+	defer req.mu.Unlock()
+	return req.feed.closed
+}
+
 // record queues records for a call in flight (its response and digests) if the budget holds them; false when
-// it does not, and nothing was queued.
+// it does not or the rid ended, and nothing was queued.
 func (req *stackRequest) record(records ...any) bool {
 	req.mu.Lock()
 	defer req.mu.Unlock()
@@ -643,10 +650,15 @@ func (req *stackRequest) refused(record feedRefused) {
 
 // putLocked queues records for the entry, all or none, each line taken from the budget; forced lines (the
 // terminal `end`, `done` and `refused`, each under a few hundred bytes and at most attempts_max + 1 per rid)
-// are held whether or not they fit. It is false when unforced lines do not fit. A closed feed, or one whose
-// reader left, drops records, which is not a failure.
+// are held whether or not they fit. It is false when unforced lines do not fit, and for an unforced call, with
+// records or none, once the feed closed: what an answer says after its rid ended has no record, so the caller must not
+// hand it to the relay, whose honest forwarding the entry would read as an event the vendor never sent. A feed whose
+// reader left drops records, which is not a failure.
 func (req *stackRequest) putLocked(forced bool, records ...any) bool {
-	if req.feed.closed || req.feed.gone || len(records) == 0 {
+	if req.feed.closed {
+		return forced
+	}
+	if req.feed.gone || len(records) == 0 {
 		return true
 	}
 	items := make([]feedItem, 0, len(records))
@@ -813,6 +825,9 @@ type feedRefused struct {
 	// acceptance. The relay's body was never judged, so the refusal's class is classGrayEnded, not
 	// classRelayRefused. The relay's 422 body and the code stay as they are; omitted for every other refusal.
 	CheckFailed bool `json:"check_failed,omitempty"`
+	// RestoredMedia is true on a stack_rewrite_refused without a path for media by address in an earlier turn the relay
+	// put in place of previous_response_id (errStackRestoredMedia): the entry tells the customer so. Omitted otherwise.
+	RestoredMedia bool `json:"restored_media,omitempty"`
 }
 
 // feedResponse's stream is egress's own reading of the vendor's answer (streamAnswer): whether it wrote, or

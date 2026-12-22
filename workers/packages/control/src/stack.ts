@@ -837,6 +837,104 @@ export function stackAccountTestMessage(r: StackAccountTestRequest): Uint8Array 
   return new TextEncoder().encode([STACK_ACCOUNT_TEST_DOMAIN, r.relay_id, String(r.issued_ms), r.nonce, r.account_id, r.model === undefined ? "-" : `=${r.model}`, r.test_id ?? "-"].join("\n"));
 }
 
+// ------------------------------------------------------------------------------------- the relay's own account earnings
+
+/** The reporting windows a relay may ask Gray for on `POST /v1/lane-stack/account-earnings`. */
+export const STACK_ACCOUNT_EARNINGS_RANGES = ["7d", "30d", "all"] as const;
+export type StackAccountEarningsRange = (typeof STACK_ACCOUNT_EARNINGS_RANGES)[number];
+export const stackAccountEarningsRangeSchema = z.enum(STACK_ACCOUNT_EARNINGS_RANGES);
+
+/**
+ * A relay's read of its own per-account net earnings and official list-price spend
+ * (`POST /v1/lane-stack/account-earnings`): signed by the relay key, as its panel-view read is.
+ * A read, so the nonce keeps two requests of one millisecond apart and is not stored.
+ */
+export const stackAccountEarningsRequestSchema = z
+  .object({
+    relay_id: z.string().regex(LANE_RELAY_ID_PATTERN),
+    issued_ms: u64,
+    nonce: z.string().regex(STACK_PANEL_VIEW_NONCE_PATTERN),
+    range: stackAccountEarningsRangeSchema,
+  })
+  .strict();
+export type StackAccountEarningsRequest = z.infer<typeof stackAccountEarningsRequestSchema>;
+
+/** The signed request envelope: the request and the relay's Ed25519 signature over `stackAccountEarningsMessage`, 128 lower-case hex digits. */
+export const stackAccountEarningsSignedSchema = z
+  .object({
+    request: stackAccountEarningsRequestSchema,
+    signature: z.string().regex(/^[0-9a-f]{128}$/),
+  })
+  .strict();
+export type StackAccountEarningsSigned = z.infer<typeof stackAccountEarningsSignedSchema>;
+
+/** The first line of the signed account-earnings request. */
+export const STACK_ACCOUNT_EARNINGS_DOMAIN = "gray-relay-account-earnings/v1";
+
+/** The bytes the relay signs: the domain and each member on its own line, in this order. */
+export function stackAccountEarningsMessage(r: StackAccountEarningsRequest): Uint8Array {
+  return new TextEncoder().encode([STACK_ACCOUNT_EARNINGS_DOMAIN, r.relay_id, String(r.issued_ms), r.nonce, r.range].join("\n"));
+}
+
+/** One attributed relay account's earnings and estimated official list-price spend over the requested window. */
+export const stackAccountEarningsRowSchema = z
+  .object({
+    account_id: z.string().min(1),
+    paid_microusd: u64,
+    accrued_microusd: u64,
+    withheld_microusd: u64,
+    net_earnings_microusd: u64,
+    official_spend_microusd: u64,
+    official_spend_complete: z.boolean(),
+    unpriced_models: z.array(z.string().min(1)),
+    request_count: u64,
+  })
+  .strict();
+export type StackAccountEarningsRow = z.infer<typeof stackAccountEarningsRowSchema>;
+
+/** Relay-wide earnings and estimated official list-price spend totals across all attributed and unattributed accruals. */
+export const stackAccountEarningsTotalsSchema = z
+  .object({
+    paid_microusd: u64,
+    accrued_microusd: u64,
+    withheld_microusd: u64,
+    net_earnings_microusd: u64,
+    official_spend_microusd: u64,
+    official_spend_complete: z.boolean(),
+    request_count: u64,
+  })
+  .strict();
+export type StackAccountEarningsTotals = z.infer<typeof stackAccountEarningsTotalsSchema>;
+
+/** Accruals for this relay with no `relay_account_id` (rows recorded before per-account attribution), reconciling totals. */
+export const stackAccountEarningsUnattributedSchema = z
+  .object({
+    paid_microusd: u64,
+    accrued_microusd: u64,
+    withheld_microusd: u64,
+    net_earnings_microusd: u64,
+    official_spend_microusd: u64,
+    official_spend_complete: z.boolean(),
+    unpriced_models: z.array(z.string().min(1)),
+    request_count: u64,
+  })
+  .strict();
+export type StackAccountEarningsUnattributed = z.infer<typeof stackAccountEarningsUnattributedSchema>;
+
+/** Response payload of `POST /v1/lane-stack/account-earnings`. */
+export const stackAccountEarningsReportSchema = z
+  .object({
+    range: stackAccountEarningsRangeSchema,
+    generated_at_ms: u64,
+    from_ms: u64.nullable(),
+    accounts_from_ms: u64.nullable(),
+    accounts: z.array(stackAccountEarningsRowSchema),
+    totals: stackAccountEarningsTotalsSchema,
+    unattributed: stackAccountEarningsUnattributedSchema,
+  })
+  .strict();
+export type StackAccountEarningsReport = z.infer<typeof stackAccountEarningsReportSchema>;
+
 /** Where a restart request stands: recorded and waiting, or settled by the provisioner or Gray's operator. */
 export const STACK_RESTART_STATUSES = ["pending", "done", "failed", "superseded"] as const;
 export type StackRestartStatus = (typeof STACK_RESTART_STATUSES)[number];

@@ -5,13 +5,14 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { ApiError } from "@gray/errors";
 import type { CanonicalRequest } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, isCongestionModeActive, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed, workloadCost } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, drawsExploration, isCongestionModeActive, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed, workloadCost } from "@gray/routing";
 import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
 import { workspaceHome } from "../account.ts";
 import { billedInputOf } from "../billed.ts";
-import type { ParsedRequest } from "../parse.ts";
+import { type ParsedRequest, hasTranslatedState } from "../parse.ts";
 import { orderPlan, planReasons, sessionState, steering } from "../plan-order.ts";
 import { isSessionDeclined, isSessionUnguarded, isolateSessions, planPreference, tierAdmitted, utilityRefusal, warmCarryPaused } from "../preference.ts";
+import { isolateHangs, putLast } from "../client-hangs.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { isolateDeclines, isolateSoftCapacity, resolveCongestionMode } from "../declines.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, poolRefusedFacts, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
@@ -55,6 +56,23 @@ export interface RankedPlan {
   readonly afterDecline: readonly AdmittedRoute<Route>[];
   readonly head: Promise<HeadPermit> | null;
   readonly home: ReturnType<typeof workspaceHome>;
+}
+
+/**
+ * The endpoints a request tries after its others. A customer's own order still goes first (`orderPlan`):
+ *
+ * - those its session's streams hung at lately (client-hangs.ts);
+ * - beside translated routes, the native ones when the conversation returns what an earlier translated turn left (a `gr1.`
+ *   carrier): a provider's own API takes no signature it did not issue, and the lane declares no change that removes one.
+ */
+function goesLast(run: RankingRun, a: RankInput, routes: readonly Route[], nowMs: number): ReadonlySet<string> {
+  const last = new Set<string>();
+  if (run.routing.session !== null) for (const id of (run.deps.hangs ?? isolateHangs()).avoided(a.key.workspaceId, run.routing.session.key, nowMs)) last.add(id);
+  if (run.facts.mixedPool === null || !routes.some((r) => r.record.protocol !== run.protocol)) return last;
+  const expansion = run.zdr.laneTranslatedExpansion;
+  if (!hasTranslatedState(run.protocol, a.parsed.value) && !(expansion?.changed === true && hasTranslatedState(run.protocol, expansion.expandedValue))) return last;
+  for (const r of routes) if (r.record.protocol === run.protocol) last.add(r.record.endpointId);
+  return last;
 }
 
 /**
@@ -126,6 +144,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
     generative: true,
+    floorIsPreset: presetFloor(run) !== null,
     ...(hasCrossProtocol ? { clientProtocol: protocol } : {}),
     ...(congestionMode === "off"
       ? drawFactors === null
@@ -154,7 +173,9 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   if (run.routing.floorRelaxed !== null) floorRelaxedLine(run, canonical.model, run.routing.floorRelaxed);
   // A previous session can have been lost to a constraint, not to the client's preference.
   // Keep the full evidence for that explanation, but only a sized route can win affinity.
-  const prior = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt, sessionDeclined);
+  const last = goesLast(run, a, sizedRoutes, rankedAt);
+  const providerLast = record !== null && last.has(record.endpointId) && sizedRoutes.some((r) => !last.has(r.record.endpointId));
+  const prior = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt, sessionDeclined || providerLast);
   const route = prior?.passes && !sizedRoutes.some((r) => r.record.endpointId === record?.endpointId) ? { ...prior, passes: false } : prior;
   const hitTarget = record !== null && route !== null && sessionRedraw(record, route, run.routing.routingParams.workload) === null ? record.endpointId : null;
   // The session's provider goes back in the session's place (cache affinity's before r17); the steering skips it when
@@ -216,7 +237,8 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   run.routing.rankingBaseAgeMs = rankingBaseAge(snapshot, rankedAt, feedAt);
   run.routing.ranked = rankedWith(snapshot, rankedAt, feedAt);
   // The head the formula's unselected share moved first is named so (review r17-gateway-5 finding 34).
-  const order = { ...orderedOf(ranking.result), unselected: unselectedOf(ranking.utility, utilityRoutes) };
+  const formulaOrder = orderedOf(ranking.result);
+  const order = { ...formulaOrder, order: putLast(formulaOrder.order, last), unselected: unselectedOf(ranking.utility, utilityRoutes) };
   // The group the dispatches' points name (`rankingPoints`): lane inference tags `lane-<env>`, as apis.ts does, so
   // the `route_refusal` and `ranking_dispatch` points tell lane traffic apart.
   const routingRegion = run.lane !== null ? `lane-${cfg.deployEnv}` : REST_EGRESS_REGION;
@@ -226,7 +248,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // The routes the preset's own floor alone left out, relaxed or not (screened out at pricing, `excluded`), are admitted
   // beside the kept ones: only a relay's decline, which says nothing of availability, sends there, and only within the
   // admitted bound (`price_above_bound`). A floor the request states leaves its routes out for good (`presetFloor`).
-  const floorOut = presetFloor(run) === null || excluded.length === 0 ? [] : presetFloorAlone(routes, ranking.kept, run.routing.utilityAsk, utilityRoutes, stream, run.rankRegionOf);
+  const floorOut = presetFloor(run) === null || (excluded.length === 0 && !drawsExploration(run.routing.utilityAsk)) ? [] : presetFloorAlone(routes, ranking.kept, run.routing.utilityAsk, utilityRoutes, stream, run.rankRegionOf);
   const admitted = admitDispatch(run, snapshot, routes, [...ranking.kept, ...floorOut]);
   const keptIds = new Set(ranking.kept.map((r) => r.record.endpointId));
   const kept = admitted.filter((r) => keptIds.has(r.record.endpointId));
@@ -287,7 +309,8 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
             planReasons(rankKey, endpointOf(rankKey), {
               session: steered.sessionTarget,
               probe: ordered.leased,
-              unselected: formula.evidence.unselected ? (formula.order[0] ?? null) : null,
+              // Only while it is the plan's head: a probe, an order or a steer may put another route first.
+              unselected: ordered.headReason === "unselected" ? (formula.order[0] ?? null) : null,
               named: (id) => plan.some((r) => r.record.endpointId === id && preference.position(r) !== undefined),
               steered: ordered.steeredRoutes,
               weight: weightOf(rankKey),

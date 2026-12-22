@@ -5,26 +5,28 @@
 import { clientAdmitted } from "@gray/client-apps";
 import { parseContinuationEarlierBuckets } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { continuationReferences, pinContinuation, restrictToPinned, storesContinuation } from "@gray/continuation";
+import { CONTINUATION_ERRORS, continuationReferences, pinContinuation, restrictToPinned, storesContinuation } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
 import { type Json, type JsonObject, isObject } from "@gray/json";
-import { type CanonicalRequest, NO_PRICING_FEATURES, type Protocol, type RequestedPricingFeatures, extractPricingFeatures, requestCompacts } from "@gray/protocol";
+import { type CanonicalRequest, NO_PRICING_FEATURES, PromptUnits, type Protocol, type RequestedPricingFeatures, estimateCanonicalRequestInputTokens, extractPricingFeatures, parseRequest, requestCompacts } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type RoutingPoolFallback, type RoutingPoolFallbackReason, type RoutingPoolRefusalReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
 import { ENTRY_TRANSLATED_APIS } from "@gray/snapshot";
 import { POOL_FALLBACK_PRICE_CAP_BPS, type PrivatePoolFallbackRoutes, resolvePrivatePoolEntry } from "@gray/snapshot/rate-overlay";
 import { RESPONSES_FALLBACK, admissionOutputCap, selectTranslation, translationTargets } from "@gray/translation";
 import { billedInputOf, bodyWithoutPreviousResponseId, ownBodyHasMedia } from "../billed.ts";
-import { type Body, formatMiB } from "../body.ts";
+import { type Body, bodyTooLarge, formatMiB } from "../body.ts";
 import { viaEntryOf } from "../entry-forward.ts";
+import { VM_BODY_LIMIT_SOURCE } from "../lane/body-limits.ts";
 import { continuesEarlierResponse, isAttestedRequiredRoute, laneContinuationTranslated } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
-import { type ParsedRequest, continuationBody } from "../parse.ts";
+import { ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
+import { type ParsedRequest, continuationBody, hasNativeProviderState } from "../parse.ts";
 import { refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, tierAdmitted, trustedRoute, unadmitted, unverifiable, verifiableRoute, verifiableUnavailableError } from "../preference.ts";
 import { listFilter } from "../request-routing.ts";
 import { chatCapFieldMatches, chatCapPresenceOf, incompatibleChatCapField, regionUnavailableError, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
-import { CHAT_CAP_FIELD_MISMATCH, CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, PRICE_OVERFLOW_SKIP, RELAY_VM_UNAVAILABLE, RELEASE_OUTDATED, ROUTE_AVAILABILITY_DOWN, type PriceGuardContext, type Route, type UtilityAsk, capable, constraintsExcludeAll, modelPriceFloorAnchors, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated } from "../routes.ts";
+import { CHAT_CAP_FIELD_MISMATCH, CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, PRICE_OVERFLOW_SKIP, RELAY_VM_UNAVAILABLE, ROUTE_AVAILABILITY_DOWN, type PriceGuardContext, type Route, type UtilityAsk, capable, constraintsExcludeAll, modelPriceFloorAnchors, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated, trafficLimitSkipReason } from "../routes.ts";
 import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, namesOnly, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryMixedTranslationTargets, entryRulesWithout, mixedModelCandidateRoutes, translationPolicy, translationRules } from "../translate.ts";
 import { type AdmissionRun, type PriceOverflowFallback, admit, applyPriceOverflowGuard, priceOverflowAllowedContext } from "./admission.ts";
@@ -34,13 +36,26 @@ import { continuationStoreTiming } from "./hold.ts";
 import { restartLaneResponse } from "./lane-receipt.ts";
 import { noteRelaxable, refuse, unserved } from "./record.ts";
 import { poolRefused, poolUnavailable } from "./pool-unavailable.ts";
-import { promptUnits } from "./request-body.ts";
+import { estimatedTranslatedInputTokens, promptUnits } from "./request-body.ts";
 import { pricingOptionsFor } from "./sizing.ts";
 import { entryPeers, laneRoutes, rankRegion, stackRoute } from "./stack-routes.ts";
 import { rankingFeedAt } from "./state.ts";
 import { resolveToolIds } from "./tool-call-ids.ts";
 import type { ModelResult } from "./types.ts";
-import { laneDecryptSealedContinuation, lanePin, laneZdrSizingFor, laneZeroRetentionRoute } from "./zdr.ts";
+import {
+  expandedValueForModel,
+  hasConversationReference,
+  laneDecryptSealedContinuation,
+  lanePin,
+  laneTranslatedContinuationEnabled,
+  laneTranslatedExpansionFor,
+  laneVmBodyLimit,
+  laneZdrBodyLimit,
+  laneZdrSizingFor,
+  laneZeroRetentionRoute,
+  translationSourceForLane,
+  tryDecryptSealedContinuation,
+} from "./zdr.ts";
 
 /** What serve-model.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface ServeModelRun extends AdmissionRun {}
@@ -123,6 +138,8 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   run.zdr.laneZdrAffinityId = null;
   run.stackPeer.lanePeerExpansions.clear();
   run.zdr.laneZdrRequestBody = null;
+  run.zdr.laneTranslatedExpansion = null;
+  run.zdr.laneTranslatedCanonical = null;
   run.zdr.bodyLimitRefusal = null;
   run.zdr.zdrFallbackUsed = false;
   run.zdr.zdrSuppressInclude = false;
@@ -191,7 +208,13 @@ function resolveTranslationTargets(
   // another reason (its traffic limit, its relay's VM, the customer's filter) keeps its own answer. A body not read
   // whole, which no translation takes, and a continuation of an earlier response, which no translation carries, keep
   // the native answer too.
-  if (laneMode && !run.routing.preference.verifiable && parsed.whole && rules.upstreams(canonical.model, protocol) === undefined && !continuesEarlierResponse(protocol, pinBody)) {
+  if (
+    laneMode &&
+    !run.routing.preference.verifiable &&
+    parsed.whole &&
+    rules.upstreams(canonical.model, protocol) === undefined &&
+    (!continuesEarlierResponse(protocol, pinBody) || run.zdr.laneTranslatedExpansion?.changed === true)
+  ) {
     if (ignoreNativeRoutes) {
       rules = entryRulesWithout(snapshot, canonical.model, protocol, excludeAttested);
     } else {
@@ -214,13 +237,15 @@ function resolveMixedCrossRecords(input: {
   readonly laneMode: boolean;
   readonly region: string;
   readonly hasNative: boolean;
+  readonly sealedFromNative?: boolean;
   readonly isPrivatePool: boolean;
   readonly confidentialOnly: boolean;
 }): { readonly crossRecords: RouteRecord[]; readonly targetOrder: readonly Protocol[] } | null {
-  const { run, snapshot, canonical, protocol, parsed, pinBody, now, laneMode, region, hasNative, isPrivatePool, confidentialOnly } = input;
+  const { run, snapshot, canonical, protocol, parsed, pinBody, now, laneMode, region, hasNative, sealedFromNative, isPrivatePool, confidentialOnly } = input;
   // Rollback switch (ENTRY_MIXED_RANKING, default on): when flipped off, fall straight into the pre-PR native-only path.
   if (snapshot.entryMixedRanking === "off") return null;
   const preference = run.routing.preference;
+  const hasExpandedTranslatedContinuation = run.zdr.laneTranslatedExpansion?.changed === true && !hasConversationReference(pinBody);
   if (
     isPrivatePool ||
     confidentialOnly ||
@@ -228,8 +253,8 @@ function resolveMixedCrossRecords(input: {
     run.admitting.pinned ||
     preference.verifiable ||
     !parsed.whole ||
-    continuesEarlierResponse(protocol, pinBody) ||
-    (protocol === "open_ai_responses" && isObject(parsed.value) && parsed.value.store === true) ||
+    (continuesEarlierResponse(protocol, pinBody) && !hasExpandedTranslatedContinuation) ||
+    (protocol === "open_ai_responses" && isObject(parsed.value) && parsed.value.store === true && !laneTranslatedContinuationEnabled(run)) ||
     !ENTRY_TRANSLATED_APIS.includes(protocol)
   ) {
     return null;
@@ -251,11 +276,20 @@ function resolveMixedCrossRecords(input: {
   }
   if (targets === undefined || targets.length === 0) return null;
 
-  // Preserve opaque provider state (signed thinking, Codex encrypted_content) and native-only features (hosted tools,
-  // accelerated service tiers, server-side compaction) when native routes exist: unified mixed-protocol ranking only
-  // moves a request onto a translated route when translation is strictly lossless.
+  // Preserve opaque provider state (signed thinking, Responses encrypted_content — including encrypted_content carried in
+  // Turn 1 native ZDR sealed state) and native-only features (hosted tools, accelerated service tiers, server-side
+  // compaction) when native routes exist; what an earlier translated turn left (a `gr1.` carrier) is no native state, and a
+  // native route could not read it. Unified mixed-protocol ranking only moves a request onto a translated route
+  // when translation is strictly lossless.
   if (hasNative) {
-    if (parsed.opaqueProviderState) return null;
+    if (
+      (parsed.opaqueProviderState && hasNativeProviderState(protocol, parsed.value)) ||
+      (hasExpandedTranslatedContinuation &&
+        sealedFromNative === true &&
+        hasNativeProviderState(protocol, run.zdr.laneTranslatedExpansion!.expandedValue))
+    ) {
+      return null;
+    }
     if (canonical.hasHostedTools) return null;
     if (extractPricingFeatures(protocol, parsed.value).serviceTier !== null) return null;
     if (requestCompacts(protocol, parsed.value)) return null;
@@ -378,9 +412,9 @@ async function serveTranslation(
   if (targets === null) {
     return priceOverflowFallback === null ? unserved(run, noRouteError(rules), "routes") : failPriceOverflowClosed();
   }
-  // A translated request has nothing but Gray's software between the client and the provider's other API, which has
-  // no earlier response to continue: refused, whatever the model (`lanePin` left it to this point).
-  if (laneMode && continuesEarlierResponse(protocol, pinBody)) {
+  // A translated request without entry TEE-expanded continuation state has nothing on the upstream protocol to
+  // continue from: refuse with 400 `lane_continuation_unsupported`.
+  if (laneMode && continuesEarlierResponse(protocol, pinBody) && run.zdr.laneTranslatedExpansion?.changed !== true) {
     return priceOverflowFallback === null
       ? { kind: "response", response: refuse(run, laneContinuationTranslated(), "continuation") }
       : failPriceOverflowClosed();
@@ -418,8 +452,8 @@ async function serveTranslation(
   run.admitting.admission = "translation";
   const selected = await selectTranslation<RouteRecord, { routes: Route[]; bound: RateBound; toolReserve: bigint; features: RequestedPricingFeatures; overflowExcluded: readonly RouteRecord[]; priceOverflowGuarded: boolean; priceGuard: PriceGuardContext | null }>({
     client: protocol,
-    // The translation reads what the client's composed ids carry: they are put back into a copy.
-    body: run.facts.toolIds?.forTranslation(protocol, parsed.value) ?? parsed.value,
+    // The translation reads what the client's composed ids carry (and any entry TEE continuation expansion / `store: true` normalization).
+    body: translationSourceForLane(run, protocol, run.facts.toolIds?.forTranslation(protocol, parsed.value) ?? parsed.value, canonical.model, parsed.strip),
     pathModel: run.facts.pathModel ?? undefined,
     model: canonical.model,
     stream: canonical.stream,
@@ -476,12 +510,13 @@ async function serveTranslation(
       const tFeatures = extractPricingFeatures(t.contract.protocol, t.body);
       const tUnits = promptUnits(t.upstream, t.body, canonical.model);
       const tCompacts = tUnits?.compacts() ?? requestCompacts(t.upstream, t.body);
+      const tEstimatedInput = estimatedTranslatedInputTokens(run, t.contract);
       const priced = priceRoutes(
         inRegion,
         billedInputOf(t.contract, t.body),
         cfg.platformFeeBps,
         preference.maxPrice,
-        pricingOptionsFor(run, snapshot, canonical.model, inRegion, tUnits, tFeatures, tCompacts, t.upstream),
+        pricingOptionsFor(run, snapshot, canonical.model, inRegion, tUnits, tFeatures, tCompacts, t.upstream, tEstimatedInput),
       );
       const maxPriceContext = { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice };
       if (!priced.ok) return { kind: "failed", error: pricingRefusalError(priced, maxPriceContext) };
@@ -527,7 +562,7 @@ async function serveTranslation(
               tFeatures,
               tCompacts,
               t.upstream,
-              priceOverflowFallback === null ? undefined : { allowOfficialAnchor: false },
+              { ...(priceOverflowFallback === null ? {} : { allowOfficialAnchor: false }), estimatedInputTokens: tEstimatedInput },
             );
             if (!guarded.ok) {
               if (priceOverflowFallback === null) {
@@ -555,6 +590,7 @@ async function serveTranslation(
               tFeatures,
               tCompacts,
               t.upstream,
+              tEstimatedInput,
             );
           }
         }
@@ -599,7 +635,7 @@ async function serveTranslation(
   }
   run.facts.translation = selected.translation;
   run.facts.translation.noteClientHeaders(run.request.headers);
-  if (priceOverflowFallback !== null) run.zdr.laneZdrRequestBody = null;
+  if (priceOverflowFallback !== null && !laneTranslatedContinuationEnabled(run)) run.zdr.laneZdrRequestBody = null;
   run.routing.routeClass = routeClassOfRoutes(selected.value.routes.map((r) => r.record));
   run.routing.peerSkippedAll = false;
   run.routing.priceOverflowGuarded = selected.value.priceOverflowGuarded;
@@ -812,15 +848,17 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     }
     return false;
   });
-  // The release traffic window and live route availability: a relay stack still on an older release past its window is
-  // left out for every request (`release_outdated`); a route currently down by live availability (`availabilityDown`) is
-  // skipped for customer traffic (`route_availability_down`), while pinned model checks still reach it to probe recovery.
-  // A route its model check holds (`modelCheckHeld`, @gray/model-check `modelCheckAdmission`) carries `availabilityDown`
-  // too and is skipped the same way (`model_check_held`): the model check is exempt because only its next round can
-  // clear the hold.
+  // The release traffic window and live route availability: a relay stack route published solely to name its relay
+  // (`trafficUntil === STACK_UNCOVERED_TRAFFIC_UNTIL_MS`) is skipped as `stack_uncovered`, and a relay stack still on
+  // an older release past its window is left out for every request (`release_outdated`); a route currently down by live
+  // availability (`availabilityDown`) is skipped for customer traffic (`route_availability_down`), while pinned model
+  // checks still reach it to probe recovery. A route its model check holds (`modelCheckHeld`, @gray/model-check
+  // `modelCheckAdmission`) carries `availabilityDown` too and is skipped the same way (`model_check_held`): the model
+  // check is exempt because only its next round can clear the hold.
   records = records.filter((r) => {
-    if (releaseOutdated(r, now)) {
-      run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: RELEASE_OUTDATED });
+    const trafficSkip = trafficLimitSkipReason(r, now);
+    if (trafficSkip !== null) {
+      run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: trafficSkip });
       otherLiveRouteExcluded = true;
       excludedBeforeChatCap.push(r);
       return false;
@@ -990,18 +1028,20 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // turn from here asks one store (docs/request-path-availability.md M10).
   const pinBody = continuationBody(protocol, parsed);
   const earlierBuckets = parseContinuationEarlierBuckets(run.deps.cfg.continuationEarlierBuckets, run.deps.cfg.continuationBuckets);
+  const hasConversation = hasConversationReference(pinBody);
+  const hasEntryTranslatedTargets = laneMode && entryMixedTranslationTargets(snapshot, canonical.model, protocol) !== undefined;
   // On the confidential entry, when a single/last model has zero native routes on this protocol and would be served
-  // by translation (`entryRules`), short-circuit valid continuation references to 400 `lane_continuation_unsupported`
-  // before calling `lanePin` so a cold `LaneContinuationDO` cannot turn an unsupported continuation into a 503.
-  // Malformed references (`continuationReferences(pinBody) === undefined`) still reach `lanePin` for local 400
-  // `invalid_continuation_reference`, and non-final fallback models still pin so a later native model can serve.
+  // by translation, short-circuit unsupported continuation requests (`conversation`, or any continuation when the
+  // entry has no sealed continuation store) to 400 `lane_continuation_unsupported` before calling `lanePin`.
+  // `previous_response_id` and `item_reference` proceed to `lanePin` when TEE-sealed continuation is enabled.
   if (
     laneMode &&
     records.length === 0 &&
     !run.caller.modelCheck &&
     run.routing.lastOfPass &&
     continuesEarlierResponse(protocol, pinBody) &&
-    continuationReferences(pinBody) !== undefined
+    continuationReferences(pinBody) !== undefined &&
+    (hasConversation || !laneTranslatedContinuationEnabled(run))
   ) {
     const { targets } = resolveTranslationTargets(run, snapshot, canonical, protocol, now, parsed, pinBody, true);
     if (targets !== null) {
@@ -1009,7 +1049,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     }
   }
   const pin = laneMode
-    ? await lanePin(run, key, parsed, records)
+    ? await lanePin(run, key, parsed, records, hasEntryTranslatedTargets)
     : await pinContinuation({ locate: run.io.continuation, workspace: key.workspaceId, region: run.deps.region, timing: continuationStoreTiming(run, "pre"), earlierBuckets, protocol, body: pinBody, background: (work) => run.ctx.waitUntil(work) });
   const unresolved = resolving === null ? null : await resolving;
   if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "continuation") };
@@ -1023,23 +1063,98 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   }
   // A lookup that failed refuses the request whatever the model (`Unserved::Final`).
   if (unresolved !== null) return { kind: "response", response: refuse(run, unresolved, "tool_ids") };
+  let sealedPinEndpoint: string | null = null;
   if (pin.pinned !== null) {
-    const kept = restrictToPinned(records, (r) => r.endpointId, pin.pinned);
-    // The endpoint that holds the continuation serves no route of this model: a later model the customer
-    // listed may have one there (the model that served the turn before, when that turn fell back to it).
-    // On a private-pool request, fail closed instead of falling back to any public model.
-    if (!kept.ok) {
-      if (isPrivatePool) {
-        return refusedByPool("pool_no_live_route", "continuation");
+    let expandedAllSealed = false;
+    let triedSealedDecrypt = false;
+    if (
+      laneMode &&
+      protocol === "open_ai_responses" &&
+      parsed.whole &&
+      !hasConversation &&
+      pin.sealed !== undefined &&
+      pin.sealed.length > 0
+    ) {
+      triedSealedDecrypt = true;
+      const maxExpandedBytes = Math.max(
+        cfg.bodyParseMaxBytes,
+        records.length > 0 ? Math.max(...records.map((r) => laneZdrBodyLimit(run, r))) : laneVmBodyLimit(run, protocol),
+      );
+      const decrypted = await tryDecryptSealedContinuation(run, key.workspaceId, pinBody, pin.sealed, maxExpandedBytes);
+      if (decrypted.kind === "too_large") {
+        return { kind: "response", response: refuse(run, decrypted.error, "continuation") };
       }
-      return kept.error.code === "continuation_endpoint_unavailable" ? unserved(run, kept.error, "continuation") : { kind: "response", response: refuse(run, kept.error, "continuation") };
+      if (decrypted.kind === "all_resolved") {
+        const translatedMax = Math.min(cfg.bodyParseMaxBytes, laneVmBodyLimit(run, protocol));
+        try {
+          const expanded = laneTranslatedExpansionFor(run, parsed.value, translatedMax);
+          if (expanded !== null && expanded.changed) {
+            run.zdr.laneTranslatedExpansion = expanded;
+            const expandedForSizing = expandedValueForModel(run, expanded.expandedValue, canonical.model, parsed.strip);
+            try {
+              const expUnits = PromptUnits.ofModel("open_ai_responses", expandedForSizing, canonical.model);
+              const expCanonical = parseRequest("open_ai_responses", canonical.model, expandedForSizing);
+              const expBilled = billedInputOf(expCanonical, expandedForSizing);
+              run.zdr.laneTranslatedCanonical = expCanonical;
+              run.admitting.continuationSizing = {
+                kind: "zdr_expanded",
+                units: expUnits,
+                billed: expBilled,
+                estimatedInputTokens: estimateCanonicalRequestInputTokens(expCanonical),
+              };
+              run.admitting.continuationInputHasMedia = expBilled.media || pin.hasMedia === true;
+            } catch {
+              // Fall through safely to existing sizing if PromptUnits/parseRequest declines the expanded shape.
+            }
+          }
+        } catch (error) {
+          if (error instanceof ExpandedBodyTooLargeError) {
+            if (records.length === 0) {
+              return { kind: "response", response: refuse(run, bodyTooLarge(protocol, error.limitBytes, VM_BODY_LIMIT_SOURCE), "continuation") };
+            }
+          } else {
+            throw error;
+          }
+        }
+        expandedAllSealed = true;
+        sealedPinEndpoint = pin.pinned;
+      }
     }
-    records = kept.routes;
-    if (records.length > 0) run.routing.routeClass = routeClassOfRoutes(records);
-    run.admitting.pinned = true;
-    if (laneMode && protocol === "open_ai_responses" && storesContinuation(protocol, pinBody) && records.some((r) => laneZeroRetentionRoute(run, r))) {
-      const decrypted = await laneDecryptSealedContinuation(run, key.workspaceId, pinBody, pin.sealed, records);
-      if (!decrypted.ok) return { kind: "response", response: refuse(run, decrypted.error, "continuation") };
+    if (!expandedAllSealed) {
+      const kept = restrictToPinned(records, (r) => r.endpointId, pin.pinned);
+      // The endpoint that holds the continuation serves no route of this model: a later model the customer
+      // listed may have one there (the model that served the turn before, when that turn fell back to it).
+      // On a private-pool request, fail closed instead of falling back to any public model.
+      if (!kept.ok) {
+        if (isPrivatePool) {
+          return refusedByPool("pool_no_live_route", "continuation");
+        }
+        if (
+          laneMode &&
+          protocol === "open_ai_responses" &&
+          !hasConversation &&
+          snapshot.routes.some((r) => r.endpointId === pin.pinned && r.protocol !== protocol)
+        ) {
+          return {
+            kind: "response",
+            response: refuse(
+              run,
+              CONTINUATION_ERRORS.notFound().withMessage(
+                "The referenced continuation response state is unavailable or expired on this zero-retention route. Send the full conversation or set `store: false`.",
+              ),
+              "continuation",
+            ),
+          };
+        }
+        return kept.error.code === "continuation_endpoint_unavailable" ? unserved(run, kept.error, "continuation") : { kind: "response", response: refuse(run, kept.error, "continuation") };
+      }
+      records = kept.routes;
+      if (records.length > 0) run.routing.routeClass = routeClassOfRoutes(records);
+      run.admitting.pinned = true;
+      if (laneMode && protocol === "open_ai_responses" && storesContinuation(protocol, pinBody) && records.some((r) => laneZeroRetentionRoute(run, r))) {
+        const decrypted = await laneDecryptSealedContinuation(run, key.workspaceId, pinBody, pin.sealed, records, { recordCounters: !triedSealedDecrypt });
+        if (!decrypted.ok) return { kind: "response", response: refuse(run, decrypted.error, "continuation") };
+      }
     }
   }
   if (protocol === "open_ai_responses") {
@@ -1174,7 +1289,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   //     known positive parent settled `parentTokens` on the SAME model as `canonical.model`: upper-bound input as
   //     `parentTokens + ownInput` (+ extra/reserve/overhead). Missing/zero `parentTokens` or any model mismatch
   //     (including an older bridge omitting `parentModel`) falls back to the full window bound.
-  if (protocol === "open_ai_responses" && parsed.whole && pin.pinned !== null) {
+  if (protocol === "open_ai_responses" && parsed.whole && pin.pinned !== null && run.admitting.continuationSizing === null) {
     const zdrSizing = laneMode ? laneZdrSizingFor(run, parsed, canonical, records) : null;
     // A-28: the hidden context's floor, for an early disconnect's input; an expanded zero-retention body sends it.
     if (zdrSizing === null) run.admitting.continuationFloor = continuationFloorOf(pin.contextFloor, parsed.value);
@@ -1212,18 +1327,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
           return publicInstead("pool_capacity_saturated") ?? Promise.resolve({ kind: "response" as const, response: refuse(run, poolRefused(run, poolEntry.poolId, "pool_capacity_saturated"), "reservation") });
         }
       : null;
-  const priceFloorAnchors =
-    isPrivatePool || run.caller.modelCheck || run.admitting.pinned || confidentialOnly
-      ? []
-      : floorAnchorsFor(run, snapshot, canonical, now, !parsed.whole, region, laneMode, trusted, (r) => r.protocol !== protocol || chatCapCompatible(r));
-  const allowPriceOverflowFallback =
-    !isPrivatePool &&
-    !confidentialOnly &&
-    !run.caller.modelCheck &&
-    !run.admitting.pinned &&
-    !run.routing.preference.verifiable &&
-    parsed.whole &&
-    !continuesEarlierResponse(protocol, pinBody);
+  const sealedFromNative = sealedPinEndpoint !== null && records.some((r) => r.endpointId === sealedPinEndpoint);
   const mixedCross = resolveMixedCrossRecords({
     run,
     snapshot,
@@ -1235,9 +1339,37 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     laneMode,
     region,
     hasNative: true,
+    sealedFromNative,
     isPrivatePool,
     confidentialOnly,
   });
+  // Preserve native issuer affinity when Turn 1 was served on a live native ZDR route:
+  // - If no eligible cross-protocol routes exist (or verifiable-only / opaque encrypted_content), keep native strictly pinned to `sealedPinEndpoint`.
+  // - If eligible cross-protocol routes exist, keep `sealedPinEndpoint` as the native side of the unified mixed pool so
+  //   native stays on the issuer within 3% while allowing >3% cheaper translated routes to win cleanly.
+  // - If `sealedPinEndpoint` is not in native `records` (e.g., Turn 1 was translated or Turn 1's endpoint went down),
+  //   all live native and cross-protocol routes compete freely in the unified pool.
+  if (sealedPinEndpoint !== null) {
+    const pinnedInNative = records.filter((r) => r.endpointId === sealedPinEndpoint);
+    if (pinnedInNative.length > 0) {
+      records = pinnedInNative;
+      run.routing.routeClass = routeClassOfRoutes(records);
+      if (mixedCross === null) run.admitting.pinned = true;
+    }
+  }
+  const priceFloorAnchors =
+    isPrivatePool || run.caller.modelCheck || run.admitting.pinned || confidentialOnly
+      ? []
+      : floorAnchorsFor(run, snapshot, canonical, now, !parsed.whole, region, laneMode, trusted, (r) => r.protocol !== protocol || chatCapCompatible(r));
+  const hasExpandedTranslatedContinuation = run.zdr.laneTranslatedExpansion?.changed === true && !hasConversationReference(pinBody);
+  const allowPriceOverflowFallback =
+    !isPrivatePool &&
+    !confidentialOnly &&
+    !run.caller.modelCheck &&
+    !run.admitting.pinned &&
+    !run.routing.preference.verifiable &&
+    parsed.whole &&
+    (!continuesEarlierResponse(protocol, pinBody) || hasExpandedTranslatedContinuation);
   let result: ModelResult;
   if (mixedCross !== null) {
     const skippedBefore = run.admitting.skippedRoutes.length;

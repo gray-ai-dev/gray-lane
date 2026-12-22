@@ -22,7 +22,8 @@ import (
 // What is read (S35): the held body, parsed strictly (checkStrictJSON: one value, no duplicate member, the
 // depth and number rules of stack_json.go); the strings `error.code`, `error.type`, `detail.code` and `detail`,
 // each at most 128 bytes and compared lower-cased; the first 80 bytes of the lower-cased, trimmed
-// `error.message`, only on statuses 400-403 and only against stackOpenings; and the integers `error.resets_at`
+// `error.message`, only of an Anthropic account's 400 `invalid_request_error`, only against stackOpenings and never of
+// a message that quotes the request (stackQuotesTheRequest); and the integers `error.resets_at`
 // and `error.resets_in_seconds` (the ChatGPT backend's shape, rests.rs `resets_fields`). On a 400 or a 404,
 // `error.message`, `error.status` and `detail` are also compared with the vendor's words for a model that does not
 // exist (stackModelGone). A body that did not end within the hold (64 KiB, 10 s) is not read at all.
@@ -52,8 +53,9 @@ type stackBodyField struct {
 	value string // lower-cased
 }
 
-// readStackErrorBody reads S35's fields from a held body that ended (complete); the opening only on 400-403.
-func readStackErrorBody(body []byte, status int) stackErrorFields {
+// readStackErrorBody reads S35's fields from a held body of an account of vendor that ended (complete). The opening is
+// read only in the shape the vendor is known to send stackOpenings in: Anthropic's 400 `invalid_request_error`.
+func readStackErrorBody(vendor string, body []byte, status int) stackErrorFields {
 	var fields stackErrorFields
 	if checkStrictJSON(body) != nil {
 		return fields
@@ -70,8 +72,9 @@ func readStackErrorBody(body []byte, status int) stackErrorFields {
 	if errorObject, ok := objectOf(top.members["error"]); ok {
 		codeOf(errorObject, "code", "error.code")
 		codeOf(errorObject, "type", "error.type")
-		if status >= 400 && status <= 403 {
-			if message, ok := stringOf(errorObject.members["message"]); ok {
+		if kind, _ := stringOf(errorObject.members["type"]); vendor == "anthropic" && status == http.StatusBadRequest && kind == codeInvalidRequestError {
+			// The whole message is searched, not the opening: a long quoted name would push the vendor's words past it.
+			if message, ok := stringOf(errorObject.members["message"]); ok && !quotesTheRequest(message) {
 				opening := strings.TrimLeftFunc(message, unicode.IsSpace)
 				if len(opening) > stackOpeningBytes {
 					opening = opening[:stackOpeningBytes]
@@ -98,15 +101,26 @@ func readStackErrorBody(body []byte, status int) stackErrorFields {
 	return fields
 }
 
+// quotesTheRequest is whether a vendor's message quotes the request (stackQuotesTheRequest), in any case.
+func quotesTheRequest(message string) bool {
+	message = strings.ToLower(message)
+	for _, words := range stackQuotesTheRequest {
+		if strings.Contains(message, words) {
+			return true
+		}
+	}
+	return false
+}
+
 // stackBodyCodes are the vendor codes a body's own code string may name (S35's table rows read from a body);
 // account_state and detail_unauthorized are derived (bodyCode), the window codes come from headers, account_block
-// only from a message opening (the vendor sends it under a plain invalid_request_error), and html_challenge and other
-// from neither.
+// only from a message opening (the vendor sends it under a plain invalid_request_error), html_challenge and other from
+// neither, and identity_verification_required from nothing yet (stackErrorsLeftOut).
 var stackBodyCodes = func() map[string]bool {
 	codes := map[string]bool{}
 	for _, code := range stackVendorCodes {
 		switch code {
-		case codeAccountState, codeDetailUnauthorized, codeAccountBlock, codeWindowExhausted, codeModelWindowExhausted, codeHTMLChallenge, codeOther:
+		case codeAccountState, codeDetailUnauthorized, codeAccountBlock, codeIdentityVerificationRequired, codeWindowExhausted, codeModelWindowExhausted, codeHTMLChallenge, codeOther:
 		default:
 			codes[code] = true
 		}
@@ -158,18 +172,16 @@ func accountStateCode(code string) bool {
 	return false
 }
 
-// stackVendorCode is S35's vendor_code, the first found in this order: html_challenge; an opening code (400-403);
+// stackVendorCode is S35's vendor_code, the first found in this order: html_challenge; an opening code;
 // a body code in the billing or restricted sets; window_exhausted or model_window_exhausted (429 only, from the
 // answer's windows); any other listed body code; otherwise other.
 func stackVendorCode(status int, header http.Header, fields stackErrorFields, windows []stackWindow) string {
 	if htmlChallenge(status, header) {
 		return codeHTMLChallenge
 	}
-	if status >= 400 && status <= 403 {
-		for _, opening := range stackOpenings {
-			if strings.HasPrefix(fields.opening, opening.words) {
-				return opening.code
-			}
+	for _, opening := range stackOpenings {
+		if strings.HasPrefix(fields.opening, opening.words) {
+			return opening.code
 		}
 	}
 	for _, f := range fields.codes {
@@ -206,15 +218,15 @@ func htmlChallenge(status int, header http.Header) bool {
 }
 
 // windowCode is S35's window row: window_exhausted when an account window the answer carries is rejected or
-// used up (sub2api isAnthropicWindowExceeded), model_window_exhausted when only the model-family window 7d_oi
-// is, else "".
+// used up (sub2api isAnthropicWindowExceeded), model_window_exhausted when only a model-family window (7d_oi,
+// or unified with representative-claim seven_day_overage_included) is, else "".
 func windowCode(windows []stackWindow) string {
 	model := false
 	for _, w := range windows {
 		if !w.exhausted() {
 			continue
 		}
-		if w.Key != window7dOI {
+		if !w.modelWindow() {
 			return codeWindowExhausted
 		}
 		model = true
@@ -267,11 +279,12 @@ type stackVendorAnswer struct {
 	fields     stackErrorFields
 }
 
-// classifyStackAnswer reads a held error (complete: its body ended within the hold) with the answer's windows.
-func classifyStackAnswer(status int, header http.Header, body []byte, complete bool, windows []stackWindow) stackVendorAnswer {
+// classifyStackAnswer reads a held error of an account of vendor (complete: its body ended within the hold) with the
+// answer's windows.
+func classifyStackAnswer(vendor string, status int, header http.Header, body []byte, complete bool, windows []stackWindow) stackVendorAnswer {
 	var fields stackErrorFields
 	if complete {
-		fields = readStackErrorBody(body, status)
+		fields = readStackErrorBody(vendor, body, status)
 	}
 	code := stackVendorCode(status, header, fields, windows)
 	return stackVendorAnswer{vendorCode: code, class: stackErrorClass(status, code), fields: fields}
@@ -394,6 +407,12 @@ type stackWindow struct {
 // exhausted is S35's "rejected or used up": status rejected, or used_percent at 100 or more.
 func (w stackWindow) exhausted() bool {
 	return (w.Status != nil && *w.Status == windowRejected) || (w.UsedPercent != nil && *w.UsedPercent >= 100)
+}
+
+// modelWindow reports whether w describes a model-family limit rather than an account-wide window:
+// Anthropic's 7d_oi window, or its unified window when representative-claim is seven_day_overage_included.
+func (w stackWindow) modelWindow() bool {
+	return w.Key == window7dOI || (w.Key == windowUnified && w.Claim != nil && *w.Claim == claimSevenDayOverageIncluded)
 }
 
 func (w stackWindow) anyField() bool {
@@ -543,7 +562,8 @@ var stackAPIKeyResets = []string{
 
 // stackStatedEnd is S38's vendor-stated end of one error, the first found, in rests.rs `stated_reset` /
 // `header_reset` order: for a window code, the latest reset among the windows the answer calls rejected or
-// exhausted (7d_oi alone for model_window_exhausted, the others for window_exhausted); the ChatGPT backend's
+// exhausted (model-family windows, 7d_oi and unified with claim seven_day_overage_included, for
+// model_window_exhausted; account windows for window_exhausted); the ChatGPT backend's
 // `error.resets_at`, then `error.resets_in_seconds`; `retry-after-ms`, then `retry-after` (seconds or an HTTP
 // date); the API-key reset headers, the latest of those whose limit is spent, else the soonest. An end not after
 // now states none.
@@ -551,7 +571,7 @@ func stackStatedEnd(vendorCode string, windows []stackWindow, fields stackErrorF
 	if vendorCode == codeWindowExhausted || vendorCode == codeModelWindowExhausted {
 		var latest uint64
 		for _, w := range windows {
-			if w.exhausted() && w.ResetsAtS != nil && (w.Key == window7dOI) == (vendorCode == codeModelWindowExhausted) {
+			if w.exhausted() && w.ResetsAtS != nil && w.modelWindow() == (vendorCode == codeModelWindowExhausted) {
 				latest = max(latest, *w.ResetsAtS)
 			}
 		}

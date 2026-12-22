@@ -17,7 +17,7 @@ import { CountTokensRun } from "../count-tokens.ts";
 import { entryStandardApi } from "./standard-api.ts";
 import { InferenceRun } from "../inference.ts";
 import "./policy-interpreter.ts";
-import { AttestationFailureError, AttestationGuard, attestationFor } from "./attestation.ts";
+import { AttestationFailureError, AttestationGuard, attestationFor, attestationSlot } from "./attestation.ts";
 import { calibrateLaneStep, calibrationLogRecord, LaneCalibrationError } from "./calibration.ts";
 import { bridgeFetch, egressBindingOf, endpointRouteDeps, laneBridgeKeySeed, laneGatewayDeps, laneIsolate, laneRegion, missingLaneBindings, type LaneEnv, type LaneIsolate } from "./deps.ts";
 import { applyCredentialMessage, type CredentialIntake, intakePolicyBundle, policyRegistryDocument, readSignedLoginStart, readJsonBody, refusalBody, INTAKE_MAX_BYTES, RELAY_CREDENTIALS_PATH, RELAY_POLICY_BUNDLE_PATH, RELAY_POLICY_PREFIX } from "./intake.ts";
@@ -37,6 +37,7 @@ import { AttestedUpstreamRegistry } from "./attested-upstream.ts";
 import { remoteAttestedBridge } from "./remote/attested.ts";
 import { remoteEndpointCredentials } from "./remote/endpoint-credential.ts";
 import { remoteShardLocator } from "./remote/account.ts";
+import { laneAlerts } from "./remote/alerts.ts";
 import { remoteVideoStore } from "./remote/video.ts";
 import { RemoteReceiptObjects } from "./remote/receipts.ts";
 import { BootAttestation, bootCollateral } from "./receipt-boot.ts";
@@ -906,7 +907,7 @@ function receiptKeyCheck(request: Request, env: LaneGatewayEnv, cfg: GatewayConf
       entryReplica,
     };
     // `laneGatewayDeps` mints a fresh lane-generated `newRequestId` (never client-supplied `x-request-id`).
-    const deps = laneGatewayDeps(request, env, lane, laneIsolateOnce(), egressBindingOf(env));
+    const deps = laneGatewayDeps(request, env, lane, laneIsolateOnce(), egressBindingOf(env), (work) => ctx.waitUntil(work));
     const authClock = authClockTimers(state.now);
     const auth = await authenticateCustomerEdge({
       url: new URL(request.url),
@@ -1483,7 +1484,7 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
       }
       // The entry's video jobs (docs/design/standard-media-at-entry.md section 2.7): the entry has no timer of its own, so
       // the jobs whose poll is due are leased and polled behind this fetch, whatever it is (a readiness probe included).
-      const videoIo = videos === null || endpointRoutes === null ? null : videoJobIo({ cfg, clock: state.now, accounts: remoteShardLocator({ ...bridge, now: state.now }, cfg.laneBridgeAnswerMarginMs) }, { videos: videos.videos, ...endpointRouteDeps(endpointRoutes) });
+      const videoIo = videos === null || endpointRoutes === null ? null : videoJobIo({ cfg, clock: state.now, accounts: remoteShardLocator({ ...bridge, now: state.now }, cfg.laneBridgeAnswerMarginMs) }, { videos: videos.videos, ...endpointRouteDeps(endpointRoutes), alerts: laneAlerts(bridge, (work) => ctx.waitUntil(work)) });
       const videoWork = videos === null || videoIo === null ? Promise.resolve(null) : videos.polls.run(videoIo, snapshot, VIDEO_LEASE_MS);
       await Promise.all([warmer.run(routes, force), peerWork, endpointWork, attestedWork, videoWork]);
     } finally {
@@ -1913,7 +1914,7 @@ async function route(
     entryReplica,
     refusals,
   };
-  const deps = laneGatewayDeps(request, env, lane, laneIsolateOnce(), egressBindingOf(env));
+  const deps = laneGatewayDeps(request, env, lane, laneIsolateOnce(), egressBindingOf(env), (work) => ctx.waitUntil(work));
   if (listing !== null) {
     // The entry's own listing (OpenAI's or Gemini's): exactly the models it serves (@gray/snapshot `routeTakesTraffic`).
     const catalogRequestId = newRequestId(Date.now());
@@ -2012,7 +2013,13 @@ async function entryRefusalsRoute(request: Request, env: LaneGatewayEnv, url: UR
   }
   return aciJson(
     200,
-    { boot_ms: state.bridgeLiveness.bootedAtMs, refusals: state.refusals.snapshot(), dispatch_no_attempt: state.dispatchNoAttempt.snapshot(), video_reads: state.videoReadRefusals.snapshot() },
+    {
+      boot_ms: state.bridgeLiveness.bootedAtMs,
+      refusals: state.refusals.snapshot(),
+      dispatch_no_attempt: state.dispatchNoAttempt.snapshot(),
+      video_reads: state.videoReadRefusals.snapshot(),
+      continuation: state.continuationCounters.snapshot(),
+    },
     state.keysetDigest,
     { "cache-control": "no-store" },
   );
@@ -2213,7 +2220,7 @@ async function attestation(request: Request, env: LaneGatewayEnv, url: URL, stat
   const nonce = url.searchParams.get("nonce");
   if (nonce === null) return aciJson(400, { error: "NONCE_REQUIRED" }, state.keysetDigest);
   if (!isValidNonce(nonce)) return aciJson(400, { error: "INVALID_NONCE" }, state.keysetDigest);
-  const slot = attestationGuardOf(state).acquire(request.headers, state.now());
+  const slot = await attestationSlot(attestationGuardOf(state), request.headers, url.hostname, nonce, state.now(), (relay) => entryStackKeys.get(state)?.keysOf(relay) ?? null);
   if (!slot.ok) {
     return aciJson(
       429,

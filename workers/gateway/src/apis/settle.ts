@@ -257,10 +257,10 @@ export function settleDeliveredLater(
         recordChargedOutcome(run, attempt, evidence, again.amount, again.chargeSeq);
         return;
       }
-      logDeliveredSettleFailed(run.requestId, input.token.shard, again.overloaded === true ? "overloaded" : again.code, input.amount, true);
+      logDeliveredSettleFailed(run.requestId, input.token.shard, again.overloaded === true ? "overloaded" : again.code, input.amount, true, run.lane.alerts);
     })
     .catch(() => {
-      logDeliveredSettleFailed(run.requestId, input.token.shard, "error", input.amount, true);
+      logDeliveredSettleFailed(run.requestId, input.token.shard, "error", input.amount, true, run.lane.alerts);
     });
   run.ctx.waitUntil(run.withheld);
 }
@@ -273,5 +273,5 @@ export function withheldEnded(run: ApiRunCore, end: WithheldEnd, shard: HoldToke
     run.billing = ended.billing;
     run.releaseReason = ended.releaseReason;
   }
-  logWithheld(end, run.requestId, shard, true);
+  logWithheld(end, run.requestId, shard, true, run.lane.alerts);
 }

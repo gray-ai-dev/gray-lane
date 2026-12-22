@@ -1,5 +1,6 @@
 import { alertResayDue } from "@gray/config/alert-resay";
 import { emitStructuredLog } from "@gray/config/wide-log";
+import type { LaneAlerts } from "./remote/alerts.ts";
 
 /**
  * The relay stack VM's alert for Gray's own S18 check failing on a relay's call (`lane_stack_check_failed:<relay>`,
@@ -42,19 +43,20 @@ export function stackCheckAlertKey(relayId: string | null): string {
   return `lane_stack_check_failed:${relayId ?? "lane"}`;
 }
 
-/** Steps the relay's alert for one call and writes the line it says. */
-export function noteStackCheck(relayId: string | null, seen: StackCheckSeen, nowMs: number): StackCheckSay {
+/** Steps the relay's alert for one call, writes the line it says and hands it to `send`, the VM's way to the alert router. */
+export function noteStackCheck(relayId: string | null, seen: StackCheckSeen, nowMs: number, send?: LaneAlerts): StackCheckSay {
   const key = relayId ?? "lane";
   const { state, say } = stackCheckAlertStep(alerts.get(key) ?? STACK_CHECK_ALERT_QUIET, seen, nowMs);
   if (state.alertedMs === null) alerts.delete(key);
   else alerts.set(key, state);
   if (say === "alert") {
-    emitStructuredLog(
-      { level: "alert", event: "lane_stack_check_failed", alert_key: stackCheckAlertKey(relayId), relay_id: relayId, alerted_ms: state.alertedMs },
-      { stream: "error" },
-    );
+    const line = { level: "alert", event: "lane_stack_check_failed", alert_key: stackCheckAlertKey(relayId), relay_id: relayId, alerted_ms: state.alertedMs } as const;
+    emitStructuredLog(line, { stream: "error" });
+    send?.(line);
   } else if (say === "resolved") {
-    emitStructuredLog({ level: "info", event: "lane_stack_check_failed_resolved", alert_key: stackCheckAlertKey(relayId), relay_id: relayId }, { stream: "log" });
+    const line = { level: "info", event: "lane_stack_check_failed_resolved", alert_key: stackCheckAlertKey(relayId), relay_id: relayId } as const;
+    emitStructuredLog(line, { stream: "log" });
+    send?.(line);
   }
   return say;
 }

@@ -5,7 +5,7 @@
  */
 import { configureRegexEngine } from "./engine.ts";
 import { configurePatternCaches } from "./pattern.ts";
-import { configureSchemas } from "./schema.ts";
+import { type SchemaCompileRate, configureSchemas } from "./schema.ts";
 
 export interface TrustSettings {
   /** TRUST_REGEX_COMPILE_MAX_BYTES: the budget of one regex compile (src/engine.ts). */
@@ -19,6 +19,8 @@ export interface TrustSettings {
   readonly schemaCacheSubschemas?: number;
   /** TRUST_VERDICT_CACHE_KEY_UNITS: each map of verdicts and translations, in UTF-16 units of keys. */
   readonly verdictCacheKeyUnits?: number;
+  /** What the isolate's requests together may spend on new schemas (src/schema.ts); null, the start, bounds nothing. */
+  readonly schemaCompileRate?: SchemaCompileRate | null;
 }
 
 function positive(name: string, value: number | undefined): void {
@@ -34,6 +36,7 @@ export function configureTrust(settings: TrustSettings): void {
     compileBudgetMs: settings.schemaCompileBudgetMs,
     cacheSubschemas: settings.schemaCacheSubschemas,
     verdictKeyUnits: settings.verdictCacheKeyUnits,
+    compileRate: settings.schemaCompileRate,
   });
   if (settings.verdictCacheKeyUnits !== undefined) configurePatternCaches(settings.verdictCacheKeyUnits);
 }

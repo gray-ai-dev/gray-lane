@@ -61,6 +61,14 @@ import type { BilledTokens } from "./usage.ts";
  */
 export const UTF8_BYTES_PER_TOKEN = 7n;
 
+/**
+ * Calibrated UTF-8 bytes-per-token divisor for expected input token estimation used in routing quote
+ * selection (never for early-disconnect billing or credit-hold bounds). Across the 912 frozen samples
+ * in `docs/research/partial-token-divisor.md`, `floor(utf8Bytes / 4)` yields aggregate `est / real`
+ * of 0.9194 on `o200k_base` / `o200k_harmony` and 0.8256 on `cl100k_base`.
+ */
+export const ESTIMATED_UTF8_BYTES_PER_TOKEN = 4n;
+
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 const CLAMP_SCALE = 1_000_000n;
 
@@ -71,6 +79,16 @@ const CLAMP_SCALE = 1_000_000n;
 export function tokensFromUtf8Bytes(bytes: bigint): bigint {
   if (bytes <= 0n) return 0n;
   return bytes / UTF8_BYTES_PER_TOKEN;
+}
+
+/**
+ * Converts a UTF-8 byte count of parsed semantic content to an expected token estimate via
+ * `floor(bytes / 4)`, clamped to u64, for routing quote selection (`partial-token-divisor.md`).
+ */
+export function estimatedTokensFromUtf8Bytes(bytes: bigint): bigint {
+  if (bytes <= 0n) return 0n;
+  const tokens = bytes / ESTIMATED_UTF8_BYTES_PER_TOKEN;
+  return tokens > U64_MAX ? U64_MAX : tokens;
 }
 
 /** True when a string carries an inline base64 data URI that must not be counted as text bytes. */
@@ -102,14 +120,14 @@ function countJsonSemanticBytes(value: Json): bigint {
     if (typ === "base64" || typ === "image" || typ === "document") {
       let total = 0n;
       for (const [k, v] of Object.entries(value)) {
-        if (k === "data" || k === "source") continue;
+        if (k === "data" || k === "source" || k === "encrypted_content" || k === "file_data") continue;
         total += countJsonSemanticBytes(v as Json);
       }
       return total;
     }
     let total = 0n;
     for (const [k, v] of Object.entries(value)) {
-      if (k === "inlineData" || k === "inline_data") continue;
+      if (k === "inlineData" || k === "inline_data" || k === "encrypted_content" || k === "file_data") continue;
       if (k === "data" && typeof v === "string" && v.length > 128) continue;
       total += BigInt(utf8Length(k)) + countJsonSemanticBytes(v as Json);
     }
@@ -119,21 +137,14 @@ function countJsonSemanticBytes(value: Json): bigint {
 }
 
 /**
- * Counts a conservative lower bound of visible input tokens from a parsed `CanonicalRequest`
- * (`parsed.whole === true`): semantic text, reasoning text, tool calls/results, tool schemas, JSON
- * response schemas (`floor(textBytes / 7)`, zero synthetic per-message framing overhead), and
- * documented image tokens for inline images with decodable headers.
- *
- * Hidden server-side context referenced by `previous_response_id`, `conversation`, `prompt`,
- * `item_reference`, or `cachedContent` is not present in `CanonicalRequest` and contributes 0 tokens;
- * For Tier B/C bodies (`>4 MiB`, `parsed.whole === false`) the conversation reads as empty here: this counts
- * their parsed members, and the gateway adds the conversation text the layout scan counted
- * (`ConversationTextScan`, gateway `countedInputTokens`).
+ * Extracts visible semantic UTF-8 bytes and documented inline image tokens from a parsed
+ * `CanonicalRequest`. Shared between conservative early-disconnect counting (`floor(textBytes / 7)`)
+ * and expected routing-quote estimation (`floor(textBytes / 4)`).
  */
-export function countCanonicalRequestInputTokens(canonical: CanonicalRequest): bigint {
+function canonicalRequestInputSize(canonical: CanonicalRequest): { readonly textBytes: bigint; readonly imageTokens: bigint } {
   const family = imageFamily(canonical.protocol, canonical.model);
   let textBytes = 0n;
-  let extraTokens = 0n;
+  let imageTokens = 0n;
 
   for (const msg of canonical.messages) {
     if (msg.name !== null && msg.name.length > 0) {
@@ -157,14 +168,14 @@ export function countCanonicalRequestInputTokens(canonical: CanonicalRequest): b
           if (family !== undefined) {
             const payload = dataUrlPayload(block.url);
             const size = payload === undefined ? undefined : dimensions(payload);
-            if (size !== undefined) extraTokens += familyTokens(family, size);
+            if (size !== undefined) imageTokens += familyTokens(family, size);
           }
           break;
         }
         case "input_image": {
           if (family !== undefined) {
             const size = dimensions(block.data);
-            if (size !== undefined) extraTokens += familyTokens(family, size);
+            if (size !== undefined) imageTokens += familyTokens(family, size);
           }
           break;
         }
@@ -189,7 +200,36 @@ export function countCanonicalRequestInputTokens(canonical: CanonicalRequest): b
     textBytes += BigInt(utf8Length(toJsonString(canonical.response_format.schema)));
   }
 
-  const total = tokensFromUtf8Bytes(textBytes) + extraTokens;
+  return { textBytes, imageTokens };
+}
+
+/**
+ * Counts a conservative lower bound of visible input tokens from a parsed `CanonicalRequest`
+ * (`parsed.whole === true`): semantic text, reasoning text, tool calls/results, tool schemas, JSON
+ * response schemas (`floor(textBytes / 7)`, zero synthetic per-message framing overhead), and
+ * documented image tokens for inline images with decodable headers.
+ *
+ * Hidden server-side context referenced by `previous_response_id`, `conversation`, `prompt`,
+ * `item_reference`, or `cachedContent` is not present in `CanonicalRequest` and contributes 0 tokens;
+ * For Tier B/C bodies (`>4 MiB`, `parsed.whole === false`) the conversation reads as empty here: this counts
+ * their parsed members, and the gateway adds the conversation text the layout scan counted
+ * (`ConversationTextScan`, gateway `countedInputTokens`).
+ */
+export function countCanonicalRequestInputTokens(canonical: CanonicalRequest): bigint {
+  const { textBytes, imageTokens } = canonicalRequestInputSize(canonical);
+  const total = tokensFromUtf8Bytes(textBytes) + imageTokens;
+  return total > U64_MAX ? U64_MAX : total;
+}
+
+/**
+ * Estimates expected visible input tokens from a parsed `CanonicalRequest` for routing quote
+ * selection: `floor(textBytes / 4) + imageTokens`, clamped to u64. Shares byte and image extraction
+ * with `countCanonicalRequestInputTokens` (`canonicalRequestInputSize`) while using the calibrated
+ * `ESTIMATED_UTF8_BYTES_PER_TOKEN` (4n) divisor instead of the conservative early-disconnect divisor (7n).
+ */
+export function estimateCanonicalRequestInputTokens(canonical: CanonicalRequest): bigint {
+  const { textBytes, imageTokens } = canonicalRequestInputSize(canonical);
+  const total = estimatedTokensFromUtf8Bytes(textBytes) + imageTokens;
   return total > U64_MAX ? U64_MAX : total;
 }
 

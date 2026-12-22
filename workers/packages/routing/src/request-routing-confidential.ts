@@ -15,7 +15,9 @@ import {
   ROUTING_POOL_REFUSAL_REASONS,
   ROUTING_PREFERENCE_LEN_MAX,
   ROUTING_PREFERENCE_LEVELS,
+  CONVERSATION_SOURCES,
   ROUTING_RETRY_STOPS,
+  type ConversationSource,
   ROUTING_SKIP_REASONS,
   type OpsRequestRouting,
   type PreferenceLevel,
@@ -128,6 +130,7 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     ...preferenceSummaryOnly(record.preference_summary),
     ...clientRetryingOnly(record.client_retrying),
     ...retryStopOnly(record.retry_stop),
+    ...conversationSourceOnly(record.conversation_source),
   };
 }
 
@@ -246,6 +249,11 @@ function preferenceSummaryOnly(summary: RoutingPreferenceSummary | undefined): {
 /** Closed boolean recording whether the request arrived marked as a client retry (`x-stainless-retry-count >= 1`). */
 function clientRetryingOnly(retrying: boolean | undefined): { readonly client_retrying?: boolean } {
   return typeof retrying === "boolean" ? { client_retrying: retrying } : {};
+}
+
+/** Which kind of thing could name the conversation (`CONVERSATION_SOURCES`), one closed word: never the name, a hash or a length. */
+function conversationSourceOnly(source: ConversationSource | undefined): { readonly conversation_source?: ConversationSource } {
+  return source !== undefined && (CONVERSATION_SOURCES as readonly unknown[]).includes(source) ? { conversation_source: source } : {};
 }
 
 /** Closed retry-stop reason (`ROUTING_RETRY_STOPS`), dropped fail-closed on any unknown value. */

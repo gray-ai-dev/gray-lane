@@ -28,6 +28,7 @@ import {
   type RoutingPoolFallback,
   type RoutingPoolRefusal,
   type RoutingPreferenceSummary,
+  type ConversationSource,
   type RoutingRetryStop,
   type RoutingExclusion,
   type RoutingExplore,
@@ -50,7 +51,7 @@ import {
 } from "@gray/routing";
 import { providerRef, supplierRef } from "@gray/snapshot";
 import { patternRefs, tagsOf, type PreferenceFacts, type PreferenceSnapshot } from "./preference.ts";
-import { priceGuardMultipleOf, type PriceGuardContext, type UtilityAsk, type UtilityRoutes, utilityInputOf } from "./routes.ts";
+import { RELEASE_OUTDATED, STACK_UNCOVERED, priceGuardMultipleOf, type PriceGuardContext, type UtilityAsk, type UtilityRoutes, utilityInputOf } from "./routes.ts";
 
 /** What the request itself stated of its routing parameters, as far as the record tells it apart from its preset. */
 export interface StatedRouting {
@@ -237,6 +238,8 @@ export interface RoutingFacts {
   readonly clientRetrying?: boolean;
   /** Closed retry-stop reason (`ROUTING_RETRY_STOPS`, matching `@gray/errors` `STOPS`, 2026-12-19). */
   readonly retryStop?: RoutingRetryStop;
+  /** What could name the request's conversation (`CONVERSATION_SOURCES`, 2026-12-22). */
+  readonly conversationSource?: ConversationSource;
 }
 
 /** Projects `PreferenceFacts` into the strictly closed `RoutingPreferenceSummary` shape. */
@@ -719,6 +722,7 @@ export function routingRecord(facts: RoutingFacts): RequestRoutingRecord {
     ...(facts.preferenceSummary === undefined ? {} : { preference_summary: facts.preferenceSummary }),
     ...(facts.clientRetrying === undefined ? {} : { client_retrying: facts.clientRetrying }),
     ...(facts.retryStop === undefined ? {} : { retry_stop: facts.retryStop }),
+    ...(facts.conversationSource === undefined ? {} : { conversation_source: facts.conversationSource }),
   };
 }
 
@@ -991,7 +995,8 @@ const REST_SKIP_LABELS: ReadonlySet<string> = new Set([
   "rest",
   "route_availability_down",
   "model_check_held",
-  "release_outdated",
+  RELEASE_OUTDATED,
+  STACK_UNCOVERED,
   "cooldown",
 ]);
 
@@ -1044,7 +1049,8 @@ export function zeroAttemptSkips(o: {
     out.push({ endpoint_id: endpointId, reason, detail: rawReason });
   };
   // Shard refusals first: they carry exact labels (`busy`, `unanswered`, `resting`, `breaker_open`, `relay_decline_rest`)
-  // including `leftOut` routes that `skippedRoutes` does not record.
+  // including `leftOut` routes that `skippedRoutes` does not record (a `breaker_open` with no relay decline; a rest and
+  // any refusal after a decline are recorded there too).
   for (const r of o.refusals) push(r.endpointId, r.reason, false);
   for (const s of o.skipped) push(s.endpointId, s.reason, true);
   return out.length > 0 ? out : undefined;
@@ -1127,6 +1133,7 @@ export interface RecordOfFactsExtras {
   readonly preferenceSummary?: RoutingPreferenceSummary | null;
   readonly clientRetrying?: boolean | null;
   readonly retryStop?: RoutingRetryStop | null;
+  readonly conversationSource?: ConversationSource | null;
   readonly priceGuardReason?: PriceOverflowDisclosureReason | null;
   readonly priceGuardMultiple?: number | null;
 }
@@ -1167,6 +1174,7 @@ export function recordOfFacts(
       ...(extras?.preferenceSummary === undefined || extras.preferenceSummary === null ? {} : { preferenceSummary: extras.preferenceSummary }),
       ...(typeof extras?.clientRetrying === "boolean" ? { clientRetrying: extras.clientRetrying } : {}),
       ...(extras?.retryStop === undefined || extras.retryStop === null ? {} : { retryStop: extras.retryStop }),
+      ...(extras?.conversationSource === undefined || extras.conversationSource === null ? {} : { conversationSource: extras.conversationSource }),
     },
     confidential,
   );

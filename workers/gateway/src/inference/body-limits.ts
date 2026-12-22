@@ -4,7 +4,7 @@
  */
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
-import { type Json, isObject, readSerdeBytes } from "@gray/json";
+import { type Json, get, isObject, readSerdeBytes } from "@gray/json";
 import { requestLimit } from "@gray/limits";
 import type { BodyLayout, Protocol, ScrubSpan } from "@gray/protocol";
 import { bodyTooLarge } from "../body.ts";
@@ -215,12 +215,14 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
 export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Uint8Array, o: Dispatch): Forwarded {
   const t = run.facts.translation!;
   const model = route.record.upstreamModel;
-  const key = `\u0002translated\u0000${t.upstream}\u0000${run.facts.translationCap ?? ""}\u0000${model}`;
+  const expansion = run.zdr.laneTranslatedExpansion;
+  const baseBytes = expansion?.changed ? expansion.expandedBytes : received;
+  const key = `\u0002translated\u0000${t.upstream}\u0000${run.facts.translationCap ?? ""}\u0000${model}\u0000${expansion?.changed ? expansion.expandedBodySha256 : ""}`;
   const cached = run.laneRelays.laneForwarded.get(key);
   if (cached !== undefined) return cached;
   let client: Json;
   try {
-    client = readSerdeBytes(received).value;
+    client = readSerdeBytes(baseBytes).value;
   } catch {
     return { ok: false, error: new ApiError(400, "invalid_json") };
   }
@@ -235,6 +237,12 @@ export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Ui
   }
   if (o.parsed.strip && isObject(client) && Object.hasOwn(client, "models")) before.push({ op: "remove_member", path: "/models" });
   if (run.routing.stripProvider && isObject(client) && Object.hasOwn(client, "provider")) before.push({ op: "remove_member", path: "/provider" });
+  // On confidential entry with TEE sealed continuation enabled, an explicit Responses `store: true` is normalized via
+  // the published `gray-lane-rewrites-v1` `set_member /store false` op before translation so `@gray/protocol`
+  // translates cleanly while the entry TEE seals conversation state for follow-up `previous_response_id` turns.
+  if (t.client === "open_ai_responses" && run.lane?.continuation !== undefined && isObject(client) && get(client, "store") === true) {
+    before.push({ op: "set_member", path: "/store", value: false });
+  }
   const after: GrayRewriteOp[] = t.upstream === "gemini" ? [] : [{ op: Object.hasOwn(t.body, "model") ? "set_member" : "insert_member", path: "/model", value: model }];
   const { id: translationId, policy: translationPolicy } = translationPolicyForRequest(
     t.client as TranslatedApi,
@@ -244,11 +252,26 @@ export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Ui
     run.facts.translationCap ?? undefined,
   );
   const spec = { endpoint: run.path, from: t.client as TranslatedApi, to: t.upstream as TranslatedApi, declaredIn: translationId, ...(run.facts.translationCap === null ? {} : { outputCap: run.facts.translationCap }) };
-  const replayed = translatedForwarded(received, spec, before, after, t.dropped);
+  const replayed = translatedForwarded(baseBytes, spec, before, after, t.dropped);
   const own = after.length === 0 ? { ok: true as const, forwarded: t.upstreamBytes() } : applyDeclaredChanges(t.upstreamBytes(), t.upstream as LaneProtocol, { grayOps: after, appends: [], policy: translationPolicy });
   let forwarded: Forwarded;
   if (replayed.ok && own.ok && bytesEqual(replayed.forwarded, own.forwarded)) {
-    forwarded = { ok: true, bytes: replayed.forwarded, events: [...replayed.events.before, replayed.events.translated, ...replayed.events.after], applied: [] };
+    forwarded = {
+      ok: true,
+      bytes: replayed.forwarded,
+      events: [...replayed.events.before, replayed.events.translated, ...replayed.events.after],
+      applied: [],
+      ...(expansion?.changed
+        ? {
+            continuationExpanded: {
+              previousResponseIdExpanded: expansion.previousResponseIdExpanded,
+              itemReferencesExpanded: BigInt(expansion.itemReferencesExpanded),
+              includeEncryptedReasoningAdded: expansion.includeEncryptedReasoningAdded,
+              expandedBodySha256: expansion.expandedBodySha256,
+            },
+          }
+        : {}),
+    };
   } else {
     // Gray's own failure: what the receipt's replay gives is not the body admission inspected. Content-free.
     emitStructuredLog({ level: "error", event: "lane_translation_unreplayable", request_id: run.requestId, from: t.client, to: t.upstream, replayed: replayed.ok, rewritten: own.ok }, { stream: "error" });

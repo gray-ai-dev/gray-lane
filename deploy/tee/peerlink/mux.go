@@ -28,6 +28,7 @@ const (
 	headerMode         = "X-Gray-Peer-Mode"
 	headerError        = "X-Gray-Peer-Error"
 	headerSPKI         = "X-Gray-Peer-Spki"
+	headerAttest       = "X-Gray-Peer-Attest"
 	headerAddr         = "X-Gray-Peer-Addr"
 	headerTunnelPool   = "X-Gray-Peer-Tunnel-Pool"
 )

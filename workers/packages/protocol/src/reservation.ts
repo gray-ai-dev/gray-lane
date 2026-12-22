@@ -13,7 +13,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { type Json, asStr, get, isArray, isObject, sortedKeys } from "@gray/json";
 import { type Protocol, isGeneration } from "./types.ts";
-import { type Counting, NO_COUNTING, geminiImages, geminiImagesName, imageFamily, satAdd, scan } from "./images.ts";
+import { type Counting, NO_COUNTING, geminiImages, geminiImagesName, imageBoundFamily, satAdd, scan } from "./images.ts";
 import { anthropicCache, hashSetting, promptBlocks, settingLen, u64le, unitFields } from "./prompt.ts";
 
 /**
@@ -159,7 +159,7 @@ export class PromptUnits {
     if (refersElsewhere(protocol, body)) throw new Unbounded();
     const named = asStr(get(body, "model"));
     const counting: Counting = {
-      family: imageFamily(protocol, named),
+      family: imageBoundFamily(protocol, named),
       gemini: geminiImages(protocol, named ?? model, body),
     };
     const hasher = sha256.create();

@@ -10,7 +10,7 @@ import { type BilledInput, type DebtTerms, type KeySpend, MAX_REFITS, type RateB
 import { fallbackRequestId, requestKey as ledgerRequestKey } from "@gray/ledger-keys";
 import { type CanonicalRequest, Overlay, type PromptUnits, type Protocol, type RequestedPricingFeatures, capOverlay, extractPricingFeatures, requestCompacts } from "@gray/protocol";
 import { debtBreakerRead } from "@gray/snapshot";
-import { DEFAULT_ROUTING_POLICY, type RoutingPoolRefusalReason } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, sessionSeed, type RoutingPoolRefusalReason } from "@gray/routing";
 import { admitOnce } from "../admission.ts";
 import { billedInputOf } from "../billed.ts";
 import type { Body } from "../body.ts";
@@ -26,6 +26,7 @@ import type { ParsedRequest } from "../parse.ts";
 import { shardRestView } from "../rests.ts";
 import { PRICE_OVERFLOW_SKIP, type Priced, type PriceGuardContext, type Route, type UtilityAsk, capable, cheaperLiveProtocolsForPriceOverflow, filterByOfficialReferenceAnchor, filterByPriceOverflow, minAnchorWorkloadCostByMeter, priceOverflowApiPaths, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, presetBandAsk, rankKeyOf, relaxedAsk, routeCostsByEndpoint, screenConstraints, utilityRoutesOf } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
+import { conversationSource } from "../conversation-source.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
 import { geminiCapRequired, stackCapRequired } from "./errors.ts";
@@ -33,9 +34,10 @@ import { admissionTiming, releaseDetail, releaseHold, releasingHold, timing } fr
 import { poolRefused, poolUnavailable } from "./pool-unavailable.ts";
 import { inspected, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
 import { type RankInput, type RankedPlan, pinnedSessionEndpointForPriceGuard, preferenceRefusedFactsOf, rankedParams, rankPlan } from "./ranking.ts";
-import { inputTokenBound, upstreamPromptUnits } from "./request-body.ts";
+import { estimatedInputTokens, inputTokenBound, upstreamPromptUnits } from "./request-body.ts";
 import { type SizingRun, admitRefusal, laneAppendReserve, mixedProtocolInputSlack, pricingOptionsFor, size } from "./sizing.ts";
 import { type MixedPriceResult, MixedTranslationPool, priceMixedRoutes } from "./mixed-translation.ts";
+import { translationSourceForLane } from "./zdr.ts";
 import { stackPlan } from "./stack-peer.ts";
 import { laneRoutes, rankRegion, stackRoute } from "./stack-routes.ts";
 import { presetFloor, pricedAtMsOf, rankingFeedAt } from "./state.ts";
@@ -86,6 +88,7 @@ interface AdmitInput extends RankInput {
   readonly upstreamProto: Protocol;
   readonly compacts: boolean;
   readonly features: RequestedPricingFeatures;
+  readonly estimatedInputTokens: bigint;
   /** The routes as first priced, which every refit sizes from. */
   readonly initial: PricedRoutes;
 }
@@ -411,6 +414,7 @@ export function priceOverflowAllowedContext(
   features: RequestedPricingFeatures,
   compacts: boolean,
   upstreamProto: Protocol,
+  estimatedInput?: bigint,
 ): PriceGuardContext {
   const maxPrice = run.routing.preference.maxPrice;
   const anchorRoutes =
@@ -422,7 +426,7 @@ export function priceOverflowAllowedContext(
             billed,
             feeBps,
             maxPrice,
-            pricingOptionsFor(run, snapshot, model, anchorRecords, units, features, compacts, upstreamProto),
+            pricingOptionsFor(run, snapshot, model, anchorRecords, units, features, compacts, upstreamProto, estimatedInput),
           );
           return ap.ok ? ap.routes : [];
         })();
@@ -458,9 +462,11 @@ export async function applyPriceOverflowGuard(
     readonly allowOfficialAnchor?: boolean;
     readonly repriceKept?: (records: readonly RouteRecord[]) => Priced;
     readonly mixedClientProtocol?: Protocol;
+    readonly estimatedInputTokens?: bigint;
   },
 ): Promise<PriceOverflowGuardResult> {
   const maxPrice = run.routing.preference.maxPrice;
+  const estimatedInput = options?.estimatedInputTokens;
   const anchorRoutes =
     anchorRecords.length === 0
       ? []
@@ -470,7 +476,7 @@ export async function applyPriceOverflowGuard(
             billed,
             feeBps,
             maxPrice,
-            pricingOptionsFor(run, snapshot, model, anchorRecords, units, features, compacts, upstreamProto),
+            pricingOptionsFor(run, snapshot, model, anchorRecords, units, features, compacts, upstreamProto, estimatedInput),
           );
           return ap.ok ? ap.routes : [];
         })();
@@ -533,7 +539,7 @@ export async function applyPriceOverflowGuard(
       billed,
       feeBps,
       maxPrice,
-      pricingOptionsFor(run, snapshot, model, anchorKeptRecords, units, features, compacts, upstreamProto),
+      pricingOptionsFor(run, snapshot, model, anchorKeptRecords, units, features, compacts, upstreamProto, estimatedInput),
     );
     if (!anchorRepriced.ok) {
       return {
@@ -566,7 +572,7 @@ export async function applyPriceOverflowGuard(
           billed,
           feeBps,
           maxPrice,
-          pricingOptionsFor(run, snapshot, model, keptRecords, units, features, compacts, upstreamProto),
+          pricingOptionsFor(run, snapshot, model, keptRecords, units, features, compacts, upstreamProto, estimatedInput),
         );
   if (!repriced.ok) {
     return { ok: false, reason: "pricing", error: pricingRefusalError(repriced, { model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), excluded };
@@ -588,7 +594,7 @@ async function pricedRoutes(
   billed: () => ReturnType<typeof billedInputOf>,
   requestKey: string,
   allowPriceOverflowFallback = false,
-): Promise<ModelResult | PriceOverflowFallback | MixedExhausted | Pick<AdmitInput, "units" | "upstreamProto" | "compacts" | "features" | "initial" | "excluded">> {
+): Promise<ModelResult | PriceOverflowFallback | MixedExhausted | Pick<AdmitInput, "units" | "upstreamProto" | "compacts" | "features" | "estimatedInputTokens" | "initial" | "excluded">> {
   const { cfg, clock } = run.deps;
   const feeBps = run.facts.privatePoolFeeBps ?? cfg.platformFeeBps;
   const protocol = run.protocol;
@@ -610,6 +616,18 @@ async function pricedRoutes(
   let mixedBilledByProto: Map<Protocol, BilledInput> | null = null;
   let mixedTargetOrder: readonly Protocol[] | null = null;
   let mixedShadowed: readonly Route[] = [];
+  const mixedSourceValue =
+    eligible.kind === "mixed" ? translationSourceForLane(run, protocol, parsed.value, canonical.model, parsed.strip) : parsed.value;
+  const mixedSourceCanonical =
+    eligible.kind === "mixed" && run.zdr.laneTranslatedCanonical !== null ? run.zdr.laneTranslatedCanonical : canonical;
+  const estimatedInput = estimatedInputTokens(run, parsed, mixedSourceCanonical);
+  run.routing.conversationSource = conversationSource({
+    sessionId: run.client.sessionId,
+    continues: run.zdr.laneSealedResponses.size > 0 || run.zdr.laneSealedItems.size > 0,
+    request: canonical,
+    whole: parsed.whole,
+    estimatedInput,
+  });
   const repriceRecords = (records: readonly RouteRecord[]): Priced => {
     if (mixedTargetOrder === null) {
       return priceRoutes(
@@ -617,14 +635,14 @@ async function pricedRoutes(
         billed(),
         feeBps,
         run.routing.preference.maxPrice,
-        pricingOptionsFor(run, snapshot, canonical.model, records, units, features, compacts, upstreamProto),
+        pricingOptionsFor(run, snapshot, canonical.model, records, units, features, compacts, upstreamProto, estimatedInput),
       );
     }
     return priceMixedRoutes({
       run,
       snapshot,
-      canonical,
-      parsedValue: parsed.value,
+      canonical: mixedSourceCanonical,
+      parsedValue: mixedSourceValue,
       records,
       clientProtocol: protocol,
       nativeBilled: billed(),
@@ -635,6 +653,7 @@ async function pricedRoutes(
       nativeCompacts: compacts,
       workload: run.routing.routingParams.workload,
       targetOrder: mixedTargetOrder,
+      estimatedInputTokens: estimatedInput,
       ...(mixedBilledByProto === null ? {} : { billedByProto: mixedBilledByProto }),
     });
   };
@@ -644,8 +663,8 @@ async function pricedRoutes(
     const priced = priceMixedRoutes({
       run,
       snapshot,
-      canonical,
-      parsedValue: parsed.value,
+      canonical: mixedSourceCanonical,
+      parsedValue: mixedSourceValue,
       records: allRecords,
       clientProtocol: protocol,
       nativeBilled: billed(),
@@ -656,6 +675,7 @@ async function pricedRoutes(
       nativeCompacts: compacts,
       workload: run.routing.routingParams.workload,
       targetOrder: eligible.targetOrder,
+      estimatedInputTokens: estimatedInput,
     });
     if (!priced.ok) {
       if (priced.code === "routing_max_price_excluded_all" && priced.pricedOut !== undefined && priced.pricedOut.length > 0) {
@@ -694,7 +714,7 @@ async function pricedRoutes(
           features,
           compacts,
           upstreamProto,
-          { allowOfficialAnchor: false, repriceKept: repriceRecords, mixedClientProtocol: protocol },
+          { allowOfficialAnchor: false, repriceKept: repriceRecords, mixedClientProtocol: protocol, estimatedInputTokens: estimatedInput },
         );
         if (!guarded.ok) {
           if (eligible.nativeRecords.length > 0 && guarded.reason === "price_overflow") {
@@ -737,6 +757,7 @@ async function pricedRoutes(
           features,
           compacts,
           upstreamProto,
+          estimatedInput,
         );
       }
     }
@@ -746,7 +767,7 @@ async function pricedRoutes(
       billed(),
       feeBps,
       run.routing.preference.maxPrice,
-      pricingOptionsFor(run, snapshot, canonical.model, eligible.records, units, features, compacts, upstreamProto),
+      pricingOptionsFor(run, snapshot, canonical.model, eligible.records, units, features, compacts, upstreamProto, estimatedInput),
     );
     if (!priced.ok) {
       // The ceiling priced out every route the request had: its routing record says so.
@@ -787,6 +808,7 @@ async function pricedRoutes(
           features,
           compacts,
           upstreamProto,
+          { estimatedInputTokens: estimatedInput },
         );
         if (!guarded.ok) {
           if (allowPriceOverflowFallback && guarded.reason === "price_overflow" && guarded.cheaperProtocols.length > 0) {
@@ -832,6 +854,7 @@ async function pricedRoutes(
           features,
           compacts,
           upstreamProto,
+          estimatedInput,
         );
       }
     }
@@ -859,6 +882,10 @@ async function pricedRoutes(
     params: rankedParams(run),
     policy,
     seed: requestKey,
+    // As ranking.ts seeds it, so the hold covers the route the request may explore. A session whose route declined draws
+    // by the request key there: should that draw explore a route not sized for here, the in-window pick keeps the head.
+    ...(run.routing.session?.kind === "client" ? { exploreSeed: sessionSeed(run.routing.session.key) } : {}),
+    floorIsPreset: presetFloor(run) !== null,
     nowMs: now,
     sessionHit: false,
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
@@ -887,6 +914,8 @@ async function pricedRoutes(
       pathModel: run.facts.pathModel ?? undefined,
       parsed,
       canonical,
+      sourceValue: mixedSourceValue,
+      sourceCanonical: mixedSourceCanonical,
       maxBodyBytes: BigInt(cfg.bodyParseMaxBytes),
       nativeBilled: billed(),
       billedByProto: mixedBilledByProto,
@@ -896,7 +925,7 @@ async function pricedRoutes(
     });
     run.routing.routeClass = routeClassOfRoutes(initialRoutes.map((r) => r.record));
   }
-  return { units, upstreamProto, compacts, features, initial: { routes: initialRoutes, bound: initialBound, toolReserve: initialToolReserve }, excluded };
+  return { units, upstreamProto, compacts, features, estimatedInputTokens: estimatedInput, initial: { routes: initialRoutes, bound: initialBound, toolReserve: initialToolReserve }, excluded };
 }
 
 /** The trust gate's verdict on the request: null when it passes, else the request's refusal. */
@@ -933,14 +962,14 @@ function repriceForPool(
       a.billed(),
       feeBps,
       run.routing.preference.maxPrice,
-      pricingOptionsFor(run, a.snapshot, a.canonical.model, records, a.units, a.features, a.compacts, a.upstreamProto),
+      pricingOptionsFor(run, a.snapshot, a.canonical.model, records, a.units, a.features, a.compacts, a.upstreamProto, a.estimatedInputTokens),
     );
   }
   return priceMixedRoutes({
     run,
     snapshot: a.snapshot,
-    canonical: a.canonical,
-    parsedValue: a.parsed.value,
+    canonical: pool.sourceCanonical,
+    parsedValue: pool.sourceValue,
     records,
     clientProtocol: run.protocol,
     nativeBilled: pool.nativeBilled,
@@ -952,6 +981,7 @@ function repriceForPool(
     workload: run.routing.routingParams.workload,
     targetOrder: pool.targetOrder,
     billedByProto: pool.billedByProto,
+    estimatedInputTokens: a.estimatedInputTokens,
   });
 }
 
@@ -1117,6 +1147,7 @@ async function holdAndAdmit(run: AdmissionRun, a: AdmitInput): Promise<ModelResu
             ...currentA,
             canonical: capChanged ? { ...currentA.canonical, max_output_tokens: mat.cap } : currentA.canonical,
             units: needsLargerInput ? mat.units : currentA.units,
+            estimatedInputTokens: estimatedInputTokens(run, currentA.parsed, currentA.canonical),
           };
           const resized = sizeHold(run, updatedA, refits, previous);
           if ("kind" in resized) {
@@ -1155,7 +1186,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
   const { cfg } = run.deps;
   const feeBps = run.facts.privatePoolFeeBps ?? cfg.platformFeeBps;
   const protocol = run.protocol;
-  const { snapshot, parsed, canonical, candidates, units, billed, compacts, upstreamProto, features } = a;
+  const { snapshot, parsed, canonical, candidates, units, billed, compacts, upstreamProto, features, estimatedInputTokens: estimatedInput } = a;
   const { room, keySpend } = refits;
   const translation = run.facts.translation;
   const terms = debtTermsFor(run, snapshot, canonical.model, a.key.workspaceId);
@@ -1168,7 +1199,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
   const pool = run.facts.mixedPool;
   const repriceSubset = pool === null ? undefined : (records: readonly RouteRecord[]) => repriceForPool(run, a, records, feeBps);
   run.admitting.admission = "cost_ceiling";
-  let sized = size(run, snapshot, canonical, candidates, routes, bound, toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset);
+  let sized = size(run, snapshot, canonical, candidates, routes, bound, toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput);
   // A refusal on what the model costs (its ceiling, the output at its price) is the model's: a cheaper
   // model the customer listed may serve the request. One on memory, balance or the key's limit is final.
   if ("error" in sized) {
@@ -1184,10 +1215,10 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
                 billed(),
                 feeBps,
                 run.routing.preference.maxPrice,
-                pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
+                pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto, estimatedInput),
               );
         if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-        sized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset);
+        sized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput);
       }
     }
     if ("error" in sized) return sized.nextModel ? unserved(run, sized.error, "cost_ceiling") : final(refuse(run, sized.error, "cost_ceiling"));
@@ -1219,10 +1250,10 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
             billed(),
             feeBps,
             run.routing.preference.maxPrice,
-            pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto),
+            pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto, estimatedInput),
           );
     if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset);
+    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput);
     if ("error" in resized) return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
     ({ sizing, routes, bound, toolReserve } = resized);
     m = sizing.priced.bound(sizing.heldOutput);
@@ -1238,7 +1269,7 @@ function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Re
     if (nonGemini.length === 0) return final(refuse(run, geminiCapRequired(), "cost_ceiling"));
     const repriced = repriceForPool(run, a, nonGemini.map((r) => r.record), feeBps);
     if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset);
+    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput);
     if ("error" in resized) return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
     ({ sizing, routes, bound, toolReserve } = resized);
     m = sizing.priced.bound(sizing.heldOutput);

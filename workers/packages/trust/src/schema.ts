@@ -32,7 +32,7 @@ import {
   extendDraft,
 } from "json-schema-library";
 import { addFormats } from "json-schema-library/formats";
-import { RegexEngineUnavailable } from "./engine.ts";
+import { RegexEngineUnavailable, currentCompileAllowance } from "./engine.ts";
 import { isValidEmail, isValidHostname, isValidIdnEmail, isValidIdnHostname, isValidIpv4, isValidIpv6 } from "./formats.ts";
 import {
   boundKeyword,
@@ -445,12 +445,72 @@ const verdicts = new Recent<boolean>(RECENT_KEY_UNITS);
  */
 const validators = new Recent<SchemaValidator>(SCHEMA_CACHE_SUBSCHEMAS_DEFAULT);
 
+/**
+ * What all requests of the isolate together may spend on schemas new to it. A request's own budget bounds one compile,
+ * not how many requests bring one, and the gate runs before a workspace's concurrency, rate and balance are looked at:
+ * a changed character makes a schema new, so a key without a balance could keep the isolate compiling (1,700 empty
+ * subschemas, 5 KB, took 0.6 s in Node 26 on a desktop CPU). Credit is in estimated milliseconds (`schemaCompileMicros`,
+ * about three times what real-shaped schemas take), plus what the compile's patterns made the regex engine do.
+ */
+export interface SchemaCompileRate {
+  /** The credit an idle isolate has. */
+  readonly burstMs: number;
+  /** What comes back each second. */
+  readonly perSecondMs: number;
+  /** Wall clock, ms; on Workers it moves between requests, which is when credit comes back. */
+  readonly clock?: () => number;
+}
+
+/**
+ * The gateway's rate: two requests at the default budget at once, about thirteen agents' tool sets of 22 real-shaped
+ * schemas, then a tenth of the isolate's time.
+ */
+export const SCHEMA_COMPILE_RATE_DEFAULT: SchemaCompileRate = { burstMs: 2 * SCHEMA_COMPILE_BUDGET_MS_DEFAULT, perSecondMs: 100 };
+
+/** The regex engine's time per byte of work charged, at most (docs/cloudflare-native/trust.md section 3.3: 3.2 ms per MiB). */
+const REGEX_MICROS_PER_BYTE = 3200 / (1024 * 1024);
+
+/** The isolate's credit is spent: the schema was not looked at, which says nothing about it. */
+export class SchemaCompileBusy extends RegexEngineUnavailable {
+  override readonly name = "SchemaCompileBusy";
+}
+
+let compileRate: SchemaCompileRate | null = null;
+let creditMicros = 0;
+let creditAt = 0;
+
+/** Runs the compile of a schema new to the isolate against its credit; throws `SchemaCompileBusy` without enough. */
+function onCredit<T>(schema: Json, compile: () => T): T {
+  const rate = compileRate;
+  if (rate === null) return compile();
+  const now = (rate.clock ?? Date.now)();
+  // us per ms = ms per s: the units cancel.
+  creditMicros = Math.min(rate.burstMs * 1000, creditMicros + Math.max(0, now - creditAt) * rate.perSecondMs);
+  creditAt = now;
+  const cost = schemaCompileMicros(schema);
+  if (creditMicros < cost) throw new SchemaCompileBusy("this isolate's time for new tool schemas is spent");
+  creditMicros -= cost;
+  const allowance = currentCompileAllowance();
+  const left = allowance?.left ?? 0;
+  try {
+    return compile();
+  } finally {
+    if (allowance !== undefined) creditMicros -= Math.max(0, left - allowance.left) * REGEX_MICROS_PER_BYTE;
+  }
+}
+
 /** The schema caches' bounds and the compile budget (the gateway's configuration, src/settings.ts). */
 export function configureSchemas(options: {
   readonly compileBudgetMs?: number | undefined;
   readonly cacheSubschemas?: number | undefined;
   readonly verdictKeyUnits?: number | undefined;
+  readonly compileRate?: SchemaCompileRate | null | undefined;
 }): void {
+  if (options.compileRate !== undefined) {
+    compileRate = options.compileRate;
+    creditMicros = (compileRate?.burstMs ?? 0) * 1000;
+    creditAt = (compileRate?.clock ?? Date.now)();
+  }
   if (options.compileBudgetMs !== undefined) compileBudgetMicros = options.compileBudgetMs * 1000;
   if (options.cacheSubschemas !== undefined) validators.resize(options.cacheSubschemas);
   if (options.verdictKeyUnits !== undefined) verdicts.resize(options.verdictKeyUnits);
@@ -459,13 +519,14 @@ export function configureSchemas(options: {
 /**
  * `schema_validator`: the compiled schema, or undefined where Rust answers `InvalidToolSchema`.
  * Throws `RegexEngineUnavailable` when the regex engine trapped, or the caller's compile allowance ran
- * out (src/engine.ts): that is not a verdict on the schema.
+ * out (src/engine.ts), and its `SchemaCompileBusy` when the isolate's credit is spent: neither is a verdict on the
+ * schema.
  */
 export function schemaValidator(schema: Json): SchemaValidator | undefined {
   const key = toJsonString(schema);
   const cached = validators.get(key);
   if (cached !== undefined || verdicts.get(key) === false) return cached;
-  const validator = compileValidator(schema, key);
+  const validator = onCredit(schema, () => compileValidator(schema, key));
   verdicts.set(key, validator !== undefined);
   if (validator !== undefined) {
     const counts = { values: 0, references: 0 };
@@ -475,12 +536,12 @@ export function schemaValidator(schema: Json): SchemaValidator | undefined {
   return validator;
 }
 
-/** Whether `schema_validator` accepts `schema`, without keeping the validator (`check_tools`). */
+/** Whether `schema_validator` accepts `schema`, without keeping the validator (`check_tools`); throws as `schemaValidator`. */
 export function schemaCompiles(schema: Json): boolean {
   const key = toJsonString(schema);
   let verdict = verdicts.get(key);
   if (verdict === undefined) {
-    verdict = compileValidator(schema, key) !== undefined;
+    verdict = onCredit(schema, () => compileValidator(schema, key)) !== undefined;
     verdicts.set(key, verdict);
   }
   return verdict;

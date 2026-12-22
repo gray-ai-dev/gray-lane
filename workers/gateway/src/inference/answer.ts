@@ -103,7 +103,7 @@ export async function prime(run: AnswerRun, a: Answering, attempt: Attempt, resp
     case "committed":
       return { kind: "committed", stream: primed };
     case "left":
-      return { kind: "left" };
+      return { kind: "left", answered: primed.answered };
     case "gray":
       if (primed.limitSource === "request_output_limit") {
         recordPastOutputLimit(run, attempt);
@@ -155,7 +155,7 @@ export function fail(run: AnswerRun, error: ApiError, reason: string, attempt: A
   }
   const left = reason === "client_left" || reason === "client_left_unread" || reason === "client_read_timeout";
   if (left) run.answer.leftBeforeFinal = true;
-  releaseHold(run, { reason, detail: left ? leftDetail(run, attempt, received) : { code: error.code, endpoint: attempt?.route.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null } });
+  releaseHold(run, { reason, detail: left ? leftDetail(run, attempt, received, 0, run.settlement.freeDisconnectClass ?? undefined) : { code: error.code, endpoint: attempt?.route.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null } });
   if (run.answer.headersSent) return { kind: "failed", response: null, code: error.code, outcome: left ? "cancelled" : "interrupted" };
   const response = errorResponse(run, error, handedOn);
   const outcome: RequestOutcome = left ? "cancelled" : failed || error.status >= 500 ? "failed" : "rejected";
@@ -391,12 +391,13 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
     if (stateTap !== null) {
       const captured = stateTap.finishSse();
       const bounds =
-        a.protocol === "open_ai_responses"
+        run.protocol === "open_ai_responses"
           ? settledContinuationBounds({
+              protocol: a.protocol,
               settledUsage: run.settlement.usage,
               rawUsage: settledRawUsage,
               inputHasMedia: run.admitting.continuationInputHasMedia,
-            carriedInputTokens: a.carriedInputTokens,
+              carriedInputTokens: a.carriedInputTokens,
               output: captured.output,
               overflow: captured.overflow,
               outputObserved: captured.outputObserved,

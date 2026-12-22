@@ -705,6 +705,7 @@ export class StreamTranslator {
   }
 
   private rawId(): string {
+    if (this.client === "open_ai_responses" && this.ctx.mintResponseId === true) return idSeed(this.ctx);
     return this.lockedId ?? (this.id === "" ? idSeed(this.ctx) : this.id);
   }
 
@@ -719,7 +720,7 @@ export class StreamTranslator {
   }
 
   private start(out: string[]): void {
-    this.lockedId = this.id === "" ? idSeed(this.ctx) : this.id;
+    this.lockedId = this.client === "open_ai_responses" && this.ctx.mintResponseId === true ? idSeed(this.ctx) : this.id === "" ? idSeed(this.ctx) : this.id;
     this.lockedModel = this.model === "" ? this.ctx.model : this.model;
     switch (this.client) {
       case "open_ai_chat":
@@ -821,7 +822,7 @@ export class StreamTranslator {
 
   private responsesObject(status: string, incomplete: Json, usage: Json): JsonObject {
     return {
-      id: nativeId("resp_", this.rawId(), this.ctx),
+      id: this.ctx.mintResponseId === true ? `resp_${idSeed(this.ctx)}` : nativeId("resp_", this.rawId(), this.ctx),
       object: "response",
       created_at: this.ctx.created,
       status,

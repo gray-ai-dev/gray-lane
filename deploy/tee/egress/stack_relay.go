@@ -108,6 +108,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	var refusalToolClass string
 	var refusalToolsURLSubfields bool
 	var refusalCheckFailed bool
+	var refusalRestoredMedia bool
 	refuse := func(code, path, header string) {
 		if counted {
 			record := feedRefused{T: "refused", Code: code, Path: path, Header: header,
@@ -123,6 +124,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 					record.CheckFailed = true
 					record.Class = classGrayEnded
 				}
+				record.RestoredMedia = refusalRestoredMedia
 			}
 			if resolved != nil {
 				record.AccountID, record.ProxyID = &resolved.id, resolved.proxyID
@@ -259,7 +261,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		}()
 	}
 	oauth := plan.route.name == "/anthropic" && callType == "oauth_access_token"
-	// The relay's header values reach the vendor, recorded (stack_changes.go), for every customer; `relay_changes`
+	// The relay's header values reach the vendor, each change recorded (stack_changes.go), for every customer; `relay_changes`
 	// decides the body's rule, and whether the customer's own behaviour headers may change (stack_headers.go).
 	relayChanges := stackRelayChangesOn(req.rewrite)
 	if name := stackHeaderRefusal(plan.route, req, relayHeader, !relayChanges, oauth, false); name != "" {
@@ -412,6 +414,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 				}
 			}
 			refusalCheckFailed = stackCheckFailedOnGray(err)
+			refusalRestoredMedia = errors.Is(err, errStackRestoredMedia)
 			refuse(errStackRewriteRefused, refusedPath, "")
 			return
 		}
@@ -933,8 +936,14 @@ func (o *attemptObserver) response(status int, header http.Header) bool {
 	return true
 }
 
-// stopCode is why the observer stopped the answer: response_read, or "" for the budget (egress_limit).
-func (o *attemptObserver) stopCode() string { return o.stopped }
+// stopCode is why the observer stopped the answer: response_read, or "" for the budget (egress_limit). An answer
+// stopped because its rid ended is response_read, as one whose vendor read that end cancelled first.
+func (o *attemptObserver) stopCode() string {
+	if o.stopped == "" && o.req.ended() {
+		return errResponseRead
+	}
+	return o.stopped
+}
 
 // decodeFailed notes why the decoder stopped: the budget or the ratio bound said so already (egress_limit);
 // anything else is a coded stream egress could not read.

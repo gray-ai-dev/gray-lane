@@ -116,25 +116,35 @@ function lengthPrefixed(text: string): Uint8Array {
   return out;
 }
 
+const DOMAIN_AAD_PREFIX = lengthPrefixed(CONTINUATION_AAD_DOMAIN);
+
 function buildAad(scope: ContinuationSealScope): Uint8Array {
-  const parts = [
-    lengthPrefixed(CONTINUATION_AAD_DOMAIN),
-    lengthPrefixed(scope.workspaceId),
-    lengthPrefixed(scope.kind),
-    lengthPrefixed(scope.referenceHash),
-  ];
-  let total = 0;
-  for (const part of parts) total += part.length;
-  const out = new Uint8Array(total);
+  const ws = lengthPrefixed(scope.workspaceId);
+  const kind = lengthPrefixed(scope.kind);
+  const refHash = lengthPrefixed(scope.referenceHash);
+  const out = new Uint8Array(DOMAIN_AAD_PREFIX.length + ws.length + kind.length + refHash.length);
   let at = 0;
-  for (const part of parts) {
-    out.set(part, at);
-    at += part.length;
-  }
+  out.set(DOMAIN_AAD_PREFIX, at);
+  at += DOMAIN_AAD_PREFIX.length;
+  out.set(ws, at);
+  at += ws.length;
+  out.set(kind, at);
+  at += kind.length;
+  out.set(refHash, at);
   return out;
 }
 
+const nativeToBase64 = (Uint8Array.prototype as Uint8Array & {
+  toBase64?: (options?: { alphabet?: "base64" | "base64url"; omitPadding?: boolean }) => string;
+}).toBase64;
+const nativeFromBase64 = (Uint8Array as Uint8ArrayConstructor & {
+  fromBase64?: (input: string, options?: { alphabet?: "base64" | "base64url"; lastChunkHandling?: "loose" | "strict" | "stop-before-partial" }) => Uint8Array;
+}).fromBase64;
+
 function toBase64Url(bytes: Uint8Array): string {
+  if (nativeToBase64 !== undefined) {
+    return nativeToBase64.call(bytes, { alphabet: "base64url", omitPadding: true });
+  }
   // Chunked conversion avoids stack overflow on payloads up to ~512 KiB.
   const chunks: string[] = [];
   const step = 0x8000;
@@ -147,6 +157,13 @@ function toBase64Url(bytes: Uint8Array): string {
 
 function fromBase64Url(text: string): Uint8Array | null {
   if (text.length === 0 || !BASE64URL_PATTERN.test(text) || text.length % 4 === 1) return null;
+  if (nativeFromBase64 !== undefined) {
+    try {
+      return nativeFromBase64(text, { alphabet: "base64url", lastChunkHandling: "loose" });
+    } catch {
+      return null;
+    }
+  }
   const pad = (4 - (text.length % 4)) % 4;
   const base64 = text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(pad);
   try {
@@ -157,6 +174,28 @@ function fromBase64Url(text: string): Uint8Array | null {
   } catch {
     return null;
   }
+}
+
+const importedAesKeyCache = new WeakMap<Uint8Array, { readonly bytes: Uint8Array; readonly key: Promise<CryptoKey> }>();
+
+function sameKeyBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function importAesGcmKey(key: Uint8Array): Promise<CryptoKey> {
+  const cached = importedAesKeyCache.get(key);
+  if (cached !== undefined && sameKeyBytes(cached.bytes, key)) return cached.key;
+  const snapshot = new Uint8Array(key);
+  const promise = crypto.subtle.importKey("raw", snapshot, "AES-GCM", false, ["encrypt", "decrypt"]);
+  promise.catch(() => {
+    if (importedAesKeyCache.get(key)?.key === promise) importedAesKeyCache.delete(key);
+  });
+  importedAesKeyCache.set(key, { bytes: snapshot, key: promise });
+  return promise;
 }
 
 /**
@@ -184,7 +223,7 @@ export async function sealContinuationState(
   try {
     const iv = new Uint8Array(AES_GCM_IV_BYTES);
     crypto.getRandomValues(iv);
-    const cryptoKey = await crypto.subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"]);
+    const cryptoKey = await importAesGcmKey(key);
     const aad = buildAad(scope);
     const cipherBuffer = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoKey, plaintext);
     const cipherBytes = new Uint8Array(cipherBuffer);
@@ -215,7 +254,7 @@ export async function openContinuationState(
   try {
     const iv = raw.subarray(0, AES_GCM_IV_BYTES);
     const ciphertext = raw.subarray(AES_GCM_IV_BYTES);
-    const cryptoKey = await crypto.subtle.importKey("raw", key, "AES-GCM", false, ["decrypt"]);
+    const cryptoKey = await importAesGcmKey(key);
     const aad = buildAad(scope);
     const plainBuffer = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoKey, ciphertext);
     const plainBytes = new Uint8Array(plainBuffer);

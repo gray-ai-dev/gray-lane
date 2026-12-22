@@ -153,6 +153,11 @@ export interface RoutingPolicy {
   /** τ; null: Δ / 2. */
   readonly tau: number | null;
   readonly unselectedShare: number;
+  /**
+   * κ, what a failed attempt costs as a multiple of the route's own workload cost (docs "Score"): the score reads
+   * `c_workload × (1 + κ × (1 − A) / A)`. 0: failures cost only the preset's `failureCostUsd`.
+   */
+  readonly failureCostKappa: number;
   readonly sessionIdleMs: number;
   readonly start: StartRules;
   readonly record: Omit<RecordParams, "version" | "threshold">;
@@ -199,18 +204,19 @@ export const ROUTE_PREFERENCE_BOUNDS: readonly [least: number, most: number] = [
 export const MAX_ROUTE_PREFERENCE_TTL_MS = 14 * 86_400_000;
 
 /**
- * Maximum customer workload cost ratio of an explored outside-W route relative to the drawn in-W route's cost
- * (2026-12-17, 1.05x). Keeps guarded exploration within the 5% utility band on per-route customer billing; completely
- * separate from OD-270's 1.5x failover price guard (`DEFAULT_PRICE_OVERFLOW_MULTIPLE`).
+ * The most an explored outside-W route may cost the customer, as a multiple of the drawn in-W route's workload cost
+ * (2026-12-22, 1.25x; 1.05x from 2026-12-17). At a 5% share the average request costs at most 1.25% more. The same
+ * multiple as congestion spillover's (`CONGESTION_MAX_PRICE_MULTIPLE`), and apart from the 1.5x failover price guard
+ * (`DEFAULT_PRICE_OVERFLOW_MULTIPLE`), which still filters the candidates first.
  */
-export const EXPLORE_MAX_PRICE_MULTIPLE = 1.05;
+export const EXPLORE_MAX_PRICE_MULTIPLE = 1.25;
 
 /**
- * Minimum effective availability required for an outside-W route to receive live customer exploration traffic when the
- * ranking feed is available (2026-12-17). Severely degraded routes below this floor stay at 0% exploration and recover
- * through health checks or circuit probes.
+ * The least effective availability an outside-`W_base` route needs to enter the congestion spillover pool while the
+ * ranking feed is available. Exploration has no such floor since 2026-12-22: a failing route's record is what
+ * exploration refreshes, and its circuit already keeps an outage out.
  */
-export const EXPLORE_MIN_AVAILABILITY = 0.8;
+export const CONGESTION_MIN_AVAILABILITY = 0.8;
 
 /**
  * Minimum utility-equivalent savings required for a cross-protocol translated route to outrank a native route
@@ -308,6 +314,7 @@ export const DEFAULT_ROUTING_POLICY: RoutingPolicy = {
   delta: Math.log(1.05),
   tau: null,
   unselectedShare: 0,
+  failureCostKappa: 0,
   sessionIdleMs: 600_000,
   start: { discount: 1, quantile: 0.5, threshold: 50, thresholdP99: 200, priorRecords: 200, priorFailures: 1, fixed: { ttftP50Ms: 1000, ttftP90Ms: 2000, ttftP99Ms: 4000, tps: 30 } },
   record: { halfLifeTtftMs: 3_600_000, halfLifeTpsMs: 3_600_000, halfLifeAvailMs: 86_400_000, floorTtft: 50, floorTps: 50, floorAvail: 0, maxRateTps: 5000, unmeasuredInflight: 20 },
@@ -507,8 +514,8 @@ export interface UtilityInput {
   readonly generative: boolean;
   /**
    * Each route's draw factor for its relay's recent pre-dial declines (`declineDrawFactor`, docs "Draw and order"), by
-   * endpoint id; a route absent, or no map, draws at 1. It scales the route's weight in W and in guarded exploration
-   * only: never its score, a check, or whether it is in W.
+   * endpoint id; a route absent, or no map, draws at 1. It scales the route's weight in W only: never its score, a
+   * check, whether it is in W, or its share of exploration, which is even between operators.
    */
   readonly drawFactors?: ReadonlyMap<string, number>;
   /**
@@ -517,6 +524,11 @@ export interface UtilityInput {
    * The caller computes it once per ranking and never for a floor the request states explicitly.
    */
   readonly presetBandFloor?: number | null;
+  /**
+   * `params.minAvailability` is the preset's own (or that floor relaxed), not one the request states: exploration may
+   * draw a route that floor alone leaves out (docs "Draw and order" 5). Absent: the floor holds for exploration too.
+   */
+  readonly floorIsPreset?: boolean;
   /**
    * Congestion-priced utility switch (2026-12-19, `soft-capacity.ts`). Defaults to `"off"` so existing callers and
    * conformance fixtures stay bit-for-bit identical until explicitly enabled.
@@ -590,7 +602,7 @@ export interface UtilitySpilloverEvidence {
 
 /** What guarded exploration compared against when it moved an outside-window route to the head (docs "Draw and order" 5). */
 export interface UtilityExploreEvidence {
-  /** The in-window pick's route key (`UtilityRoute.key`). */
+  /** The route key (`UtilityRoute.key`) of the pick: the first drawn of the base window, a congestion spillover route aside. */
   readonly pickKey: string;
   /** The in-window pick's `c_workload` in USD at the customer price. */
   readonly pickCost: number;

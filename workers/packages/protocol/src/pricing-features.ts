@@ -41,6 +41,13 @@ export interface RequestedPricingFeatures {
    * (`serverToolUsesOf`); 0 when it declares none. The hold adds an allowance per use to the body's bound.
    */
   readonly serverToolUses: number;
+  /**
+   * What web fetches that state a `max_content_tokens` above SERVER_TOOL_INPUT_TOKENS_PER_USE add to that allowance, over
+   * all their uses; absent when none does. The statement raises the allowance and never lowers it: Anthropic documents it
+   * as approximate and as a limit on text alone, so a PDF is not bounded by it (its page puts a 500 kB one at about
+   * 125,000 tokens).
+   */
+  readonly serverToolStatedExtra?: number;
 }
 
 export const NO_PRICING_FEATURES: RequestedPricingFeatures = {
@@ -60,6 +67,16 @@ const OPENAI_CLIENT_TOOL_TYPES = new Set(["function", "custom", "computer_use_pr
 
 /** Most uses counted for one request: as `positiveCap` bounds a declared `max_uses`. */
 const SERVER_TOOL_USES_MAX = 10_000;
+/**
+ * Input tokens the hold allows for one use of a vendor-run tool: Anthropic's own figure for an average fetched web page
+ * (10 kB, about 2,500 tokens; platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool, "Usage and
+ * pricing"). An answer whose tools added more is charged the hold (gateway settle.ts `clampsToHold`); a week of
+ * `usage_clamped_to_hold` lines resizes it. A workspace whose answers left too much uncharged today holds the window
+ * instead (gateway tool-gaps.ts).
+ */
+export const SERVER_TOOL_INPUT_TOKENS_PER_USE = 2_500n;
+/** The most a stated `max_content_tokens` counts for: past every model's window, which bounds the hold anyway. */
+const SERVER_TOOL_STATED_TOKENS_MAX = 10_000_000n;
 
 /**
  * How many times the request lets the vendor run tools that add input of their own
@@ -71,10 +88,17 @@ const SERVER_TOOL_USES_MAX = 10_000;
  * Gray does not know is counted as the vendor's. 0 when the request has none.
  */
 export function serverToolUsesOf(protocol: Protocol, body: Json): number {
-  if (!isObject(body)) return 0;
+  return serverToolsOf(protocol, body).uses;
+}
+
+/** `serverToolUsesOf`, with what stated web fetches add (`RequestedPricingFeatures.serverToolStatedExtra`). */
+function serverToolsOf(protocol: Protocol, body: Json): { readonly uses: number; readonly statedExtra: number } {
+  if (!isObject(body)) return { uses: 0, statedExtra: 0 };
   const list = asArray(get(body, "tools")) ?? [];
   const unbounded = Number(DEFAULT_UNBOUNDED_TOOL_USES);
   let uses = 0;
+  let statedUses = 0;
+  let statedExtra = 0;
   if (protocol === "anthropic_messages") {
     const servers = get(body, "mcp_servers");
     if (Array.isArray(servers)) uses += servers.length * unbounded;
@@ -83,7 +107,14 @@ export function serverToolUsesOf(protocol: Protocol, body: Json): number {
       if (!isObject(entry)) continue;
       const typ = asStr(get(entry, "type"))?.toLowerCase();
       if (typ === undefined || typ === "custom" || ANTHROPIC_CLIENT_TOOL_PREFIXES.some((prefix) => typ.startsWith(prefix))) continue;
-      uses += positiveCap(get(entry, "max_uses")) ?? unbounded;
+      const allowed = positiveCap(get(entry, "max_uses")) ?? unbounded;
+      uses += allowed;
+      const each = typ.startsWith("web_fetch") ? asU64(get(entry, "max_content_tokens")) : undefined;
+      if (each !== undefined && each > SERVER_TOOL_INPUT_TOKENS_PER_USE) {
+        const counted = Math.min(allowed, SERVER_TOOL_USES_MAX - statedUses);
+        statedUses += counted;
+        statedExtra += counted * Number((each < SERVER_TOOL_STATED_TOKENS_MAX ? each : SERVER_TOOL_STATED_TOKENS_MAX) - SERVER_TOOL_INPUT_TOKENS_PER_USE);
+      }
     }
   } else if (protocol === "open_ai_responses" || protocol === "open_ai_chat") {
     if (protocol === "open_ai_chat") {
@@ -102,7 +133,7 @@ export function serverToolUsesOf(protocol: Protocol, body: Json): number {
       if (isObject(entry) && Object.keys(entry).some((k) => k !== "functionDeclarations" && k !== "function_declarations")) uses += unbounded;
     }
   }
-  return Math.min(uses, SERVER_TOOL_USES_MAX);
+  return { uses: Math.min(uses, SERVER_TOOL_USES_MAX), statedExtra };
 }
 
 /** Actual per-call billable hosted tool counts observed in an upstream answer. */
@@ -246,7 +277,8 @@ export function extractPricingFeatures(protocol: Protocol, body: Json): Requeste
   for (const name of HOSTED_TOOL_NAMES) {
     if (tools.has(name)) hostedTools.push({ tool: name, maxUses: tools.get(name) ?? null });
   }
-  return { serviceTier, hostedTools, serverToolUses: serverToolUsesOf(protocol, body) };
+  const serverTools = serverToolsOf(protocol, body);
+  return { serviceTier, hostedTools, serverToolUses: serverTools.uses, ...(serverTools.statedExtra > 0 ? { serverToolStatedExtra: serverTools.statedExtra } : {}) };
 }
 
 /**

@@ -15,7 +15,7 @@ import { type ShardChoice, acquirePermit, otherShard, releasePermit, releaseRetr
 import { settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
 import { rankKey, shardRestView } from "../rests.ts";
-import { type Route, type UtilityAsk, afterDeclineAsk, estimateOf, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
+import { type Route, type UtilityAsk, afterDeclineAsk, estimateOf, failoverAsk, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
 import { withoutNewProbes } from "../unfunded.ts";
 import { EARLY_PROBE_REASON, earlyProbeRoute } from "./early-probe.ts";
 import { MAX_CANDIDATES } from "../sinks.ts";
@@ -197,7 +197,7 @@ export function dispatchPlan(run: DispatchEnvRun, o: Dispatch): DispatchPlan {
     blocks: modelBlockGates(run, o.canonical.model),
     steered: run.routing.steeredAway,
     accountPool: (route) => laneAccountPool(run, route),
-    lockOperatorOnDial: o.parsed.opaqueProviderState,
+    lockOperatorOnDial: o.parsed.accountBoundState ? "always" : o.parsed.opaqueProviderState ? "unless_no_work" : null,
     continuationPinned: run.admitting.pinned,
   };
 }
@@ -295,12 +295,15 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
     // Left out for its circuit, as the server's ranking leaves it out: one route more refused by its breaker
     // (`stopError`'s `all_endpoints_in_recovery`); a lease taken for it goes back as for a skip. After a pre-dial
     // relay decline, record the exact skip reason on `skippedRoutes` so Basin `routing_skipped` is never null on
-    // exhausted 429/503 decline replies (2026-12-19).
+    // exhausted 429/503 decline replies (2026-12-19). A route its shard holds out for a rest (a vendor 429's stated
+    // reset) is recorded the same way, decline or not: ranking reads rests from a per-isolate view that is often empty,
+    // so the route can stay at rank 0 while every request passes it over, and without this the hold left no trace in
+    // `routing_skipped` (2026-12-21, production: one 429, then ~40 minutes of decisions served by rank 1 with no skip).
     leftOut: (route) => {
       const permit = pendingPermitSkip !== null && pendingPermitSkip.endpointId === route.record.endpointId ? pendingPermitSkip : null;
       pendingPermitSkip = null;
       run.admitting.modelPasses += 1;
-      if (d.tried.declinedAttempts > 0) {
+      if (d.tried.declinedAttempts > 0 || permit?.permit_reason === "resting") {
         run.admitting.skippedRoutes.push({ endpointId: route.record.endpointId, reason: permit?.permit_reason ?? "circuit" });
       }
       noteDispatchSkip(run, permit ?? { endpointId: route.record.endpointId, step: "permit", reason: "circuit", priority: 0 });
@@ -316,7 +319,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       // The feed as intake judged it (ranking.ts `rankingFeedAt`): a refit reads it as the plan it refits did.
       const feedAt = rankingFeedAt(run);
       const stream = run.facts.stream === true;
-      const asked = run.routing.utilityAsk;
+      const asked = run.routing.utilityAsk === null ? null : failoverAsk(run.routing.utilityAsk);
       const congestionMode = resolveCongestionMode(cfg.routingCongestionMode);
       const rerankSessionDeclined = asked?.sessionDeclined === true || d.tried.declinedAttempts > 0;
       const rerankCongestionActive = isCongestionModeActive(congestionMode, rerankSessionDeclined);

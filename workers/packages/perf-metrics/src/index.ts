@@ -21,7 +21,7 @@
  * it on. `./mint` and `./decode-totals` make fact values, for the producers scripts/import-boundaries.config.mjs names.
  */
 export type { BufferedTextFigures, Category, CountedOutcome, DecayRule, DurationFigure, Hour, PerformancePoint, Period, Points, Series } from "./types.ts";
-export { bucketValue, ttftBucket, type Buckets } from "./statistics.ts";
+export { bucketValue, decayFactor, ttftBucket, type Buckets } from "./statistics.ts";
 export { hourStartMs } from "./period.ts";
 export { countOutcome, textSumsEmpty, type TextDecay, type TextFigures, type TextHistory, type TextSums } from "./text-data.ts";
 export { shownDecodeRate } from "./display.ts";

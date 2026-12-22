@@ -10,6 +10,7 @@
  *   materializing the next one, verifying `within` against the admitted hold's rate bound and input-cost budget.
  */
 import { ApiError } from "@gray/errors";
+import { storesContinuation } from "@gray/continuation";
 import { type BilledInput, type RateBound, type Sizing, priceTokens, reserveInput, reserveRequestInput, within } from "@gray/holds";
 import type { Json } from "@gray/json";
 import { jsonLen, requestLimit } from "@gray/limits";
@@ -37,7 +38,7 @@ import { billedInputForTarget, billedInputOf } from "../billed.ts";
 import { GateCapacity, type GateVerdict } from "../gate.ts";
 import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 import type { ParsedRequest } from "../parse.ts";
-import { type Priced, type PricedOut, type Route, capable, priceRoutes, routePrice } from "../routes.ts";
+import { type Priced, type PricedOut, type Route, capable, holdRateOf, priceRoutes, routePrice } from "../routes.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
 import { promptUnits } from "./request-body.ts";
 import { type SizingRun, pricingOptionsFor } from "./sizing.ts";
@@ -104,6 +105,7 @@ export function priceMixedRoutes(input: {
   readonly workload: Workload;
   readonly targetOrder: readonly Protocol[];
   readonly billedByProto?: ReadonlyMap<Protocol, BilledInput>;
+  readonly estimatedInputTokens?: bigint;
 }): MixedPriceResult {
   const {
     run,
@@ -162,7 +164,7 @@ export function priceMixedRoutes(input: {
       billed,
       feeBps,
       maxPrice,
-      pricingOptionsFor(run, snapshot, canonical.model, group, nativeUnits, features, compacts, proto),
+      pricingOptionsFor(run, snapshot, canonical.model, group, nativeUnits, features, compacts, proto, input.estimatedInputTokens),
     );
     if (!priced.ok) {
       if (priced.code === "routing_max_price_excluded_all" && priced.pricedOut !== undefined) pricedOut.push(...priced.pricedOut);
@@ -254,7 +256,7 @@ export function priceMixedRoutes(input: {
       billed,
       feeBps,
       maxPrice,
-      pricingOptionsFor(run, snapshot, canonical.model, list, nativeUnits, isNative ? nativeFeatures : NO_PRICING_FEATURES, isNative ? nativeCompacts : false, proto),
+      pricingOptionsFor(run, snapshot, canonical.model, list, nativeUnits, isNative ? nativeFeatures : NO_PRICING_FEATURES, isNative ? nativeCompacts : false, proto, input.estimatedInputTokens),
     );
     if (!priced.ok) continue;
     routes.push(...priced.routes);
@@ -305,6 +307,8 @@ export class MixedTranslationPool {
   readonly pathModel: string | undefined;
   readonly parsed: ParsedRequest;
   readonly canonical: CanonicalRequest;
+  readonly sourceValue: Json;
+  readonly sourceCanonical: CanonicalRequest;
   readonly maxBodyBytes: bigint;
   readonly nativeBilled: BilledInput;
   readonly billedByProto: Map<Protocol, BilledInput>;
@@ -335,6 +339,8 @@ export class MixedTranslationPool {
     readonly pathModel: string | undefined;
     readonly parsed: ParsedRequest;
     readonly canonical: CanonicalRequest;
+    readonly sourceValue?: Json;
+    readonly sourceCanonical?: CanonicalRequest;
     readonly maxBodyBytes: bigint;
     readonly nativeBilled: BilledInput;
     readonly billedByProto: Map<Protocol, BilledInput>;
@@ -348,6 +354,8 @@ export class MixedTranslationPool {
     this.pathModel = input.pathModel;
     this.parsed = input.parsed;
     this.canonical = input.canonical;
+    this.sourceValue = input.sourceValue ?? input.parsed.value;
+    this.sourceCanonical = input.sourceCanonical ?? input.canonical;
     this.maxBodyBytes = input.maxBodyBytes;
     this.nativeBilled = input.nativeBilled;
     this.billedByProto = input.billedByProto;
@@ -361,15 +369,15 @@ export class MixedTranslationPool {
     if (protocol === this.client) return this.nativeBilled;
     let b = this.billedByProto.get(protocol);
     if (b === undefined) {
-      b = billedInputForTarget(protocol, this.canonical, this.parsed.value);
+      b = billedInputForTarget(protocol, this.sourceCanonical, this.sourceValue);
       this.billedByProto.set(protocol, b);
     }
     return b;
   }
 
-  /** Whether `route`'s rate fits within the admitted mixed hold's `RateBound` under `route.record.protocol`'s billing flags. */
+  /** Whether `route`'s conservative hold rate fits within the admitted mixed hold's `RateBound` under `route.record.protocol`'s billing flags. */
   withinAdmittedBound(route: Route, bound: RateBound): boolean {
-    return within(route.rate, { ...bound, billed: this.billedFor(route.record.protocol) }, route.record.cacheTtlAsRequested);
+    return within(holdRateOf(route), { ...bound, billed: this.billedFor(route.record.protocol) }, route.record.cacheTtlAsRequested);
   }
 
   /** Whether `protocol` was already rejected for this request. */
@@ -409,7 +417,7 @@ export class MixedTranslationPool {
     // Strict LRU-1: drop any previous translated body before allocating the next one.
     this.releaseActive();
 
-    const sourceBody = run.facts.toolIds?.forTranslation(this.client, this.parsed.value) ?? this.parsed.value;
+    const sourceBody = run.facts.toolIds?.forTranslation(this.client, this.sourceValue) ?? this.sourceValue;
     if (!this.requestChecked) {
       this.requestChecked = true;
       try {
@@ -592,8 +600,9 @@ export class MixedTranslationPool {
         const extra = BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0);
         const promptAllow = route.record.promptOverheadTokens === null ? RESERVED_PROMPT_OVERHEAD_TOKENS : BigInt(route.record.promptOverheadTokens);
         const tBilled = this.billedFor(targetProto);
-        const ownCost = priceTokens(tBound + extra + this.admitted.appendReserve, reserveRequestInput(route.rate, tBilled, route.record.cacheTtlAsRequested));
-        const hiddenCost = priceTokens(promptAllow, reserveInput(route.rate));
+        const holdRate = holdRateOf(route);
+        const ownCost = priceTokens(tBound + extra + this.admitted.appendReserve, reserveRequestInput(holdRate, tBilled, route.record.cacheTtlAsRequested));
+        const hiddenCost = priceTokens(promptAllow, reserveInput(holdRate));
         if (ownCost === undefined || hiddenCost === undefined || this.admitted.inputCost === undefined || ownCost + hiddenCost > this.admitted.inputCost) {
           return { ok: false, skipLabel: "price_above_bound" };
         }
@@ -616,7 +625,7 @@ export class MixedTranslationPool {
         layout,
         overlay: new Overlay(),
         contract: run.deps.gate.contract({ request: mat.translation.contract, body: mat.translation.body }),
-        stores: false,
+        stores: run.lane?.continuation !== undefined && this.client === "open_ai_responses" ? storesContinuation(this.client, this.parsed.value) : false,
         removals: [],
       };
     }

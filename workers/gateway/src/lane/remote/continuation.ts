@@ -57,7 +57,7 @@ export interface LaneContinuation {
     readonly parentTokens?: number;
     readonly hasMedia?: boolean;
     readonly contextFloor?: number;
-  }): Promise<{ readonly bound: number; readonly failed: number; readonly reason?: string }>;
+  }): Promise<{ readonly bound: number; readonly failed: number; readonly conflicts?: number; readonly reason?: string }>;
 }
 
 function hashed(workspace: string, refs: readonly Reference[]): Promise<Reference[]> {
@@ -74,7 +74,7 @@ async function hashedBindRefs(workspace: string, refs: readonly BindReference[])
 }
 
 const OPT_IN_PIN_KEYS: ReadonlySet<string> = new Set(["include_state_expiry", "include_parent_bounds", "include_parent_model", "include_context_floor", "timeout_ms"]);
-const OPT_IN_BIND_KEYS: ReadonlySet<string> = new Set(["parent_tokens", "has_media", "context_floor"]);
+const OPT_IN_BIND_KEYS: ReadonlySet<string> = new Set(["parent_tokens", "has_media", "context_floor", "include_conflicts"]);
 
 /**
  * Extracts unrecognized top-level opt-in keys from a `400 bad_request` bridge error ONLY when every
@@ -204,7 +204,7 @@ export class RemoteContinuation extends BridgeClient implements LaneContinuation
     readonly parentTokens?: number;
     readonly hasMedia?: boolean;
     readonly contextFloor?: number;
-  }): Promise<{ readonly bound: number; readonly failed: number; readonly reason?: string }> {
+  }): Promise<{ readonly bound: number; readonly failed: number; readonly conflicts?: number; readonly reason?: string }> {
     const refs: readonly BindReference[] = input.references ?? replyReferences(input.reply);
     if (refs.length === 0) return { bound: 0, failed: 0 };
     if (input.timeoutMs <= 0) return { bound: 0, failed: refs.length, reason: "budget_exhausted" };
@@ -212,7 +212,6 @@ export class RemoteContinuation extends BridgeClient implements LaneContinuation
     try {
       const hashedRefs = await hashedBindRefs(input.workspace, refs);
       const target = bridgeCall("continuation.bind", continuationTarget(input.workspace));
-      const hasBounds = input.parentTokens !== undefined || input.hasMedia !== undefined || input.contextFloor !== undefined;
       const baseFields = {
         workspaceId: input.workspace,
         endpointId: input.endpoint,
@@ -224,24 +223,26 @@ export class RemoteContinuation extends BridgeClient implements LaneContinuation
       try {
         const request = continuationBindRequestDtoOf({
           ...baseFields,
+          includeConflicts: true,
           ...(input.parentTokens === undefined ? {} : { parentTokens: input.parentTokens }),
           ...(input.hasMedia === undefined ? {} : { hasMedia: input.hasMedia }),
           ...(input.contextFloor === undefined ? {} : { contextFloor: input.contextFloor }),
         });
         rawBound = await this.call("continuation.bind", target, request, {
           timeoutMs: input.timeoutMs,
-          ...(hasBounds ? { readUnrecognizedKeysOn400: true } : {}),
+          readUnrecognizedKeysOn400: true,
         });
       } catch (error) {
-        // An older or rolled-back bridge rejects `parent_tokens` / `has_media` / `context_floor`: retry once without
-        // only the keys it rejected, within the remaining budget, so bindings are never dropped and a bridge that
-        // predates `context_floor` alone (A-28) still keeps the parent bounds.
-        const rejected = hasBounds ? unrecognizedOptInKeys(error, OPT_IN_BIND_KEYS) : null;
+        // An older or rolled-back bridge rejects `include_conflicts` / `parent_tokens` / `has_media` / `context_floor`:
+        // retry once without only the keys it rejected, within the remaining budget, so bindings are never dropped and
+        // a bridge that predates one key still keeps the rest.
+        const rejected = unrecognizedOptInKeys(error, OPT_IN_BIND_KEYS);
         if (rejected === null) throw error;
         const remainingMs = deadline - this.#now();
         if (remainingMs <= 0) throw error;
         const retry = continuationBindRequestDtoOf({
           ...baseFields,
+          ...(!rejected.has("include_conflicts") ? { includeConflicts: true } : {}),
           ...(input.parentTokens === undefined || rejected.has("parent_tokens") ? {} : { parentTokens: input.parentTokens }),
           ...(input.hasMedia === undefined || rejected.has("has_media") ? {} : { hasMedia: input.hasMedia }),
           ...(input.contextFloor === undefined || rejected.has("context_floor") ? {} : { contextFloor: input.contextFloor }),
@@ -251,7 +252,11 @@ export class RemoteContinuation extends BridgeClient implements LaneContinuation
         });
       }
       const result = continuationBoundOf(rawBound);
-      return result.failed > 0 ? { ...result, reason: "bridge_partial_failure" } : result;
+      if (result.failed > 0) {
+        const reason = result.conflicts !== undefined && result.conflicts > 0 && result.failed === result.conflicts ? "bind_conflict" : "bridge_partial_failure";
+        return { ...result, reason };
+      }
+      return result;
     } catch (error) {
       return { bound: 0, failed: refs.length, reason: bindFailureReason(error) };
     }

@@ -629,21 +629,21 @@ export interface BindReference extends Reference {
  * that could not be bound is still the client's paid result, and its continuation fails closed;
  * the answer counts what was bound and what was not, for the caller's log.
  */
-export async function bindContinuation(o: BindOptions & { readonly reply: Json }): Promise<{ readonly bound: number; readonly failed: number }> {
+export async function bindContinuation(o: BindOptions & { readonly reply: Json }): Promise<{ readonly bound: number; readonly failed: number; readonly conflicts?: number }> {
   return bindReferences(o, replyReferences(o.reply));
 }
 
 /** `bindContinuation` for references already read (the lane bridge's, hashed by the lane entry that read the reply). */
-export async function bindReferences(o: BindOptions, refs: readonly BindReference[]): Promise<{ readonly bound: number; readonly failed: number }> {
+export async function bindReferences(o: BindOptions, refs: readonly BindReference[]): Promise<{ readonly bound: number; readonly failed: number; readonly conflicts?: number }> {
   // A deadline already spent (the gateway's request budget left none): nothing is asked, nothing bound.
   const timeoutMs = o.timing.timeoutMs;
   if (timeoutMs <= 0) return { bound: 0, failed: refs.length };
   const clockTimers = o.timing.clockTimers;
   const clock = clockTimers === undefined ? Date.now : () => clockTimers.now();
   const deadline = clock() + timeoutMs;
-  const results = await mapConcurrent(refs, REFERENCE_POOL_CONCURRENCY, async (ref) => {
+  const results = await mapConcurrent(refs, REFERENCE_POOL_CONCURRENCY, async (ref): Promise<"bound" | "conflict" | "failed"> => {
     try {
-      if (deadline - clock() <= 0) return false;
+      if (deadline - clock() <= 0) return "failed";
       const bucket = bucketOf(await referenceHash(ref), o.timing.buckets);
       const stateTtlMs = ref.stateTtlMs ?? o.stateTtlMs;
       const parentTokens = ref.parentTokens !== undefined ? ref.parentTokens : ref.kind === "response" ? o.parentTokens : undefined;
@@ -665,13 +665,19 @@ export async function bindReferences(o: BindOptions, refs: readonly BindReferenc
         () => within(o.locate(address).bind(payload), Math.max(1, deadline - clock()), clockTimers),
         () => deadline - clock(),
       );
-      return answer.ok;
+      if (answer.ok) return "bound";
+      return answer.code === "conflict" ? "conflict" : "failed";
     } catch {
-      return false;
+      return "failed";
     }
   });
-  const bound = results.filter(Boolean).length;
-  return { bound, failed: results.length - bound };
+  let bound = 0;
+  let conflicts = 0;
+  for (const r of results) {
+    if (r === "bound") bound += 1;
+    else if (r === "conflict") conflicts += 1;
+  }
+  return { bound, failed: results.length - bound, ...(conflicts > 0 ? { conflicts } : {}) };
 }
 
 /** Which replies leave references to continue from (`bind`, `StreamBinding::new` and their call sites in inference.rs). */

@@ -1,6 +1,7 @@
 import { ApiError, CLIENT_RETRY_AFTER_MAX_SECONDS } from "@gray/errors";
 import { requestLimit } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
+import type { BodyLimits } from "../body.ts";
 import type { AnswerShare } from "../retained.ts";
 import {
   LANE_BODY_RAW_MAX_BYTES,
@@ -95,6 +96,26 @@ export const LARGE_BODY_THRESHOLD_BYTES = 4 * MIB;
  * for as long as it lasts, where a byte every 14 s did before.
  */
 export const LARGE_BODY_PROGRESS = { graceMs: 30_000, everyMs: 15_000, minBytesPerSecond: 32 * 1024 } as const;
+
+/**
+ * How long a body may take to arrive before it counts as slow: 10 s. A 4 MiB body is in by then at 3.4 Mbit/s, and an
+ * agent client sends one it already holds. A slow body is not refused for being slow; it only shares the slow bodies'
+ * part of its pool (`slowBodyLimits`). BODY_IDLE_MS alone let a body that brought a byte every 14 s hold its memory for
+ * REQUEST_BODY_MS, and one at or under LARGE_BODY_THRESHOLD_BYTES has no LARGE_BODY_PROGRESS: 32 of them, from two
+ * workspaces without a balance, kept an entry's JSON pool full for ten minutes at a time.
+ */
+export const SLOW_BODY_MS = 10_000;
+
+/** The part of a pool all slow bodies may hold together: half, so bodies that arrive always have the other half. */
+export const SLOW_BODY_POOL_SHARE = 0.5;
+
+/** The part of a pool one workspace's slow bodies may hold together, of the JSON pool (16 MiB at an entry) and of the forms' (64 MiB). */
+export const SLOW_BODY_OWNER_SHARE = { json: 0.125, form: 0.25 } as const;
+
+/** `BodyLimits.slow` for a body read against `pooledBytes`. */
+export function slowBodyLimits(share: Pick<AnswerShare, "slowRead">, pool: "json" | "form", pooledBytes: number, owner?: string): NonNullable<BodyLimits["slow"]> {
+  return { afterMs: SLOW_BODY_MS, open: () => share.slowRead(pool, owner, Math.floor(pooledBytes * SLOW_BODY_POOL_SHARE), Math.floor(pooledBytes * SLOW_BODY_OWNER_SHARE[pool])) };
+}
 
 /**
  * Retry-After seconds of every `gateway_capacity` of the memory Gray holds requests in: the 503 when large-body
@@ -403,6 +424,7 @@ export interface IntakeBodyBudget {
     readonly reserve: (needed: number) => boolean;
     readonly largeBody: ReturnType<typeof largeBodyGate>;
     readonly idleMs: number;
+    readonly slow: NonNullable<BodyLimits["slow"]>;
   };
 }
 
@@ -414,7 +436,7 @@ export interface IntakeBodyBudget {
  * entry; on the CF Worker (`null`) it is CF_JSON_HELD_MAX_BYTES, which one body alone always fits.
  */
 export function intakeBodyBudget(
-  share: Pick<AnswerShare, "holdJsonBody" | "releaseJsonBody" | "acquireLargeBody" | "releaseLargeBody" | "largeBodyRead" | "largeBodyRefusal">,
+  share: Pick<AnswerShare, "holdJsonBody" | "releaseJsonBody" | "slowRead" | "acquireLargeBody" | "releaseLargeBody" | "largeBodyRead" | "largeBodyRefusal">,
   input: {
     readonly lane: IntakeLane | null;
     readonly owner: string;
@@ -432,5 +454,5 @@ export function intakeBodyBudget(
       ? (input.workerLargeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)
       : (lane.timing.largeBodyMaxConcurrent ?? (stack ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT));
   const json = laneJsonBodyReservation(share, bounds, input.owner);
-  return { json, limits: { reserve: json.reserve, largeBody: largeBodyGate(share, maxLarge, input.onLargeBodyRejected, input.owner), idleMs: bodyIdleMs(input.waitMs) } };
+  return { json, limits: { reserve: json.reserve, largeBody: largeBodyGate(share, maxLarge, input.onLargeBodyRejected, input.owner), idleMs: bodyIdleMs(input.waitMs), slow: slowBodyLimits(share, "json", bounds.pooledBytes, input.owner) } };
 }

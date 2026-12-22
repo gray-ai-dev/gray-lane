@@ -626,6 +626,16 @@ export function requestRefusedByRoutes(): ApiError {
   return new ApiError(422, "request_refused_by_routes").noRetry();
 }
 
+/**
+ * `422 request_refused_by_routes` for a continued response whose earlier turns the provider's software put into the
+ * request with an image or file by address: Gray's egress forwards no address the client's request does not have.
+ */
+export function restoredMediaRefused(): ApiError {
+  return requestRefusedByRoutes().withMessage(
+    "This request continues an earlier response, and the provider's software sent an image or file from an earlier turn by its address, which Gray does not forward. You are not charged. Sending the same request again may be refused the same way; to continue now, send the full conversation in `input` instead of `previous_response_id`.",
+  );
+}
+
 /** What identifies a route's provider in its messages: its name and base URL. */
 export interface EndpointNames {
   readonly name: string;

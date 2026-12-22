@@ -5,6 +5,7 @@ import type { RequestBudget } from "./budget.ts";
 import { isDisabledBucket, LaneContentDisabled } from "./lane/deps.ts";
 import { formatMiB } from "./lane/peer-model.ts";
 import type { ContentBucket } from "./outbound.ts";
+import type { SlowRead } from "./retained.ts";
 import { SPOOL_PREFIX, Spool, spoolPartBytes } from "./spool.ts";
 import { gatewayMemoryCapacityError } from "./lane/body-limits.ts";
 
@@ -62,6 +63,12 @@ export interface BodyLimits {
    * per-owner cap, never past its pool's total.
    */
   readonly reserve?: (bytes: number, transient?: number) => boolean;
+  /**
+   * Optional bound on what slow bodies hold together (lane/body-limits.ts `slowBodyLimits`): once the read has run
+   * `afterMs`, what it reserved also counts in `open()`'s hold, and the read ends with 408 `request_body_timeout` when
+   * that has no room for it, then or as it grows.
+   */
+  readonly slow?: { readonly afterMs: number; readonly open: () => SlowRead };
   /** The timers REQUEST_BODY_MS runs on: the platform's when absent (production); a fault test's held clock (`GatewayDeps.waitTimers`). */
   readonly timers?: { setTimeout(handler: () => void, ms: number): unknown; clearTimeout(handle: unknown): void };
   /**
@@ -454,6 +461,29 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     const fire = () => resolve("timeout");
     timer = timers === undefined ? setTimeout(fire, limits.waitMs) : timers.setTimeout(fire, limits.waitMs);
   });
+  // What the read reserved, and once it is slow, its part of the slow bodies' hold.
+  let reservedBytes = initialBufferSize ?? 0;
+  let slowRead: SlowRead | null = null;
+  let slowTimer: unknown = null;
+  const slowRefused =
+    limits.slow === undefined
+      ? null
+      : new Promise<"timeout">((resolve) => {
+          const fire = () => {
+            slowTimer = null;
+            slowRead = limits.slow!.open();
+            if (!slowRead.hold(reservedBytes)) resolve("timeout");
+          };
+          slowTimer = timers === undefined ? setTimeout(fire, limits.slow!.afterMs) : timers.setTimeout(fire, limits.slow!.afterMs);
+        });
+  const endSlow = (): void => {
+    if (slowTimer !== null) {
+      if (timers === undefined) clearTimeout(slowTimer as ReturnType<typeof setTimeout>);
+      else timers.clearTimeout(slowTimer);
+      slowTimer = null;
+    }
+    slowRead?.end();
+  };
   // A spool's write, its completion and its abort, within what REQUEST_BODY_MS leaves: "timeout" past it,
   // "disabled" when the content bucket is disabled (413), "failed" when R2 failed the step.
   const store = async <T>(step: () => Promise<T>): Promise<T | "timeout" | "failed" | "disabled"> => {
@@ -475,6 +505,8 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     if (limits.reserve !== undefined && !limits.reserve(bytes, transient)) {
       return await fail(gatewayMemoryCapacityError());
     }
+    reservedBytes = bytes - (transient ?? 0);
+    if (slowRead !== null && !slowRead.hold(reservedBytes)) return await fail(new ApiError(408, "request_body_timeout"));
     return null;
   };
   // Every spool step: past REQUEST_BODY_MS the client's 408, disabled bucket 413, a failed one Gray's store's 503.
@@ -490,15 +522,16 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     for (;;) {
       let next: ReadableStreamReadResult<Uint8Array> | "timeout" | "broken" | "wire_limit" | "bad_encoding";
       let idleTimer: unknown = null;
+      const bounds = [timeout, ...(slotExpired === null ? [] : [slotExpired]), ...(slowRefused === null ? [] : [slowRefused])];
       try {
         if (limits.idleMs !== undefined) {
           const idle = new Promise<"timeout">((resolve) => {
             const fire = () => resolve("timeout");
             idleTimer = timers === undefined ? setTimeout(fire, limits.idleMs!) : timers.setTimeout(fire, limits.idleMs!);
           });
-          next = await Promise.race(slotExpired === null ? [reader.read(), timeout, idle] : [reader.read(), timeout, idle, slotExpired]);
+          next = await Promise.race([reader.read(), idle, ...bounds]);
         } else {
-          next = await Promise.race(slotExpired === null ? [reader.read(), timeout] : [reader.read(), timeout, slotExpired]);
+          next = await Promise.race([reader.read(), ...bounds]);
         }
       } catch (err) {
         if (wireTooLarge || err instanceof WireLimitExceeded) next = "wire_limit";
@@ -581,6 +614,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     }
     // The body is in (or the read failed): the slot, if still held, is held for what comes after, not for an upload.
     stopSlotClock();
+    endSlow();
     if (largeAcquired) limits.largeBody?.read?.();
   }
   let bytes: Uint8Array;

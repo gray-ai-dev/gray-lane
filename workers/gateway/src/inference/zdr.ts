@@ -8,12 +8,12 @@ import { CONTINUATION_ERRORS, CONTINUATION_STATE_TTL_MS, MAX_REPLY_ITEM_REFERENC
 import { ApiError } from "@gray/errors";
 import type { BilledInput } from "@gray/holds";
 import { type Json, type JsonObject, asStr, get, isObject, toJsonString } from "@gray/json";
-import { type CanonicalRequest, PromptUnits, type Protocol, billedTokens, parseRequest, responsesOutputTextBytes, tokensFromUtf8Bytes } from "@gray/protocol";
+import { type CanonicalRequest, PromptUnits, type Protocol, billedTokens, estimateCanonicalRequestInputTokens, parseRequest, responsesOutputTextBytes, tokensFromUtf8Bytes } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
 import { continuationBody, type ParsedRequest } from "../parse.ts";
 import type { ChunkTap } from "../relay.ts";
 import type { KeyRecord, RouteRecord } from "../snapshot.ts";
-import { continuesEarlierResponse, laneContinuationConversation, laneContinuationSealed, laneContinuationUnrecorded } from "../lane/hooks.ts";
+import { continuesEarlierResponse, laneContinuationConversation, laneContinuationSealed, laneContinuationUnrecorded, laneSafeLog } from "../lane/hooks.ts";
 import { ExpandedBodyTooLargeError, ResponsesStateTap, SEALED_PAYLOAD_VERSION, expandZeroRetentionContinuation, isInvalidEncryptedContentError, isUnsupportedIncludeEncryptedReasoningError, newContinuationAffinityId, normalizeResponsesInput, openContinuationState, routeEnforcesStoreFalse, sealContinuationState, shouldAddEncryptedReasoningInclude, type CapturedResponsesReply, type ExpandZeroRetentionResult, type SealedResponseState } from "../lane/responses-continuation.ts";
 import { laneRawBodyCap, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
@@ -87,6 +87,20 @@ async function bindContinuationWithRetry(
     }
   }
 
+  if ((result.conflicts ?? 0) > 0) {
+    run.lane?.state.continuationCounters?.recordBindConflict(result.conflicts);
+    emitStructuredLog(
+      laneSafeLog({
+        level: "warn",
+        event: "lane_continuation_bind_conflict",
+        request_id: run.requestId,
+        endpoint: input.endpoint,
+        failed: result.conflicts,
+        reason: "bind_conflict",
+      }),
+      { stream: "warn" },
+    );
+  }
   if (result.failed > 0) {
     emitStructuredLog({
         level: "warn",
@@ -94,6 +108,7 @@ async function bindContinuationWithRetry(
         request_id: run.requestId,
         endpoint: input.endpoint,
         failed: result.failed,
+        ...(result.conflicts === undefined ? {} : { conflicts: result.conflicts }),
         attempts,
         reason: result.reason ?? "unknown",
         timeout_ms: lastTimeoutMs,
@@ -104,6 +119,201 @@ async function bindContinuationWithRetry(
 
 /** What zdr.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface ZdrRun extends HoldRun, StackRoutesRun {}
+
+/** Whether the confidential entry can seal and expand translated OpenAI Responses continuations inside the TEE. */
+export function laneTranslatedContinuationEnabled(run: Pick<ZdrRun, "lane" | "protocol">): boolean {
+  return run.lane?.continuation !== undefined && run.protocol === "open_ai_responses";
+}
+
+/** Whether a Responses body names a `conversation` reference (cannot be expanded statelessly inside the TEE). */
+export function hasConversationReference(body: Json): boolean {
+  return isObject(body) && get(body, "conversation") !== undefined && get(body, "conversation") !== null;
+}
+
+/**
+ * Shallow-clones an expanded Responses object with the model currently being served (`model`) and the same
+ * stripped top-level routing members (`models`, `provider`) as `parsed.value`, without deep-cloning `input`.
+ */
+export function expandedValueForModel(
+  run: Pick<ZdrRun, "routing">,
+  expandedValue: JsonObject,
+  model: string,
+  stripModels: boolean,
+): JsonObject {
+  const copy: JsonObject = { ...expandedValue, model };
+  if (stripModels && Object.hasOwn(copy, "models")) delete copy.models;
+  if (run.routing.stripProvider && Object.hasOwn(copy, "provider")) delete copy.provider;
+  return copy;
+}
+
+/**
+ * Canonical client-side source body for cross-protocol translation on the confidential entry:
+ * - When Turn 2+ expanded a sealed Responses continuation, starts from `laneTranslatedExpansion.expandedValue`
+ *   with `model` and stripped `models`/`provider` aligned to `laneTranslatedFor`'s `before` ops.
+ * - When the entry can seal translated Responses continuations (`lane.continuation !== undefined`) and the client
+ *   explicitly sent `store: true`, flips `store` to `false` (paired with the declared `set_member /store false`
+ *   op in `laneTranslatedFor`) so `@gray/protocol` translates cleanly while the entry TEE seals Turn 1/2 state.
+ * - Zero allocation when neither expanded nor explicit `store: true`.
+ */
+export function translationSourceForLane(
+  run: Pick<ZdrRun, "lane" | "protocol" | "routing" | "zdr">,
+  client: Protocol,
+  parsedValue: Json,
+  model: string,
+  stripModels: boolean,
+): Json {
+  const expansion = run.zdr.laneTranslatedExpansion;
+  let base: Json =
+    expansion !== null && expansion.changed
+      ? expandedValueForModel(run, expansion.expandedValue, model, stripModels)
+      : parsedValue;
+  if (client === "open_ai_responses" && laneTranslatedContinuationEnabled(run) && isObject(base) && get(base, "store") === true) {
+    base = { ...base, store: false };
+  }
+  return base;
+}
+
+/**
+ * Result of attempting to decrypt all sealed `response` and `item` continuation references in `body` inside the
+ * entry TEE before endpoint pinning restricts candidates to a single protocol or provider.
+ */
+export type TryDecryptSealedResult =
+  | { readonly kind: "all_resolved" }
+  | { readonly kind: "too_large"; readonly error: ApiError }
+  | { readonly kind: "incomplete"; readonly missingResponse: boolean; readonly missingItem: boolean };
+
+/**
+ * Attempts to decrypt every `response` and `item` continuation reference in `body` from `sealedHits`.
+ * Clears both decrypted maps cleanly when any reference is missing/expired or when decrypted plaintext exceeds
+ * `maxExpandedBytes`, so callers never observe partial decrypted state.
+ */
+export async function tryDecryptSealedContinuation(
+  run: ZdrRun,
+  workspaceId: string,
+  body: Json,
+  sealedHits: readonly SealedContinuationHit[] | undefined,
+  maxExpandedBytes: number,
+): Promise<TryDecryptSealedResult> {
+  const lane = run.lane;
+  if (lane === null) return { kind: "incomplete", missingResponse: false, missingItem: false };
+  run.zdr.laneSealedResponses.clear();
+  run.zdr.laneSealedItems.clear();
+  const refs = continuationReferences(body);
+  if (refs === undefined || refs.length === 0) return { kind: "incomplete", missingResponse: false, missingItem: false };
+  const hits = new Map<string, SealedContinuationHit>();
+  for (const hit of sealedHits ?? []) hits.set(`${hit.kind}\u0000${hit.reference}`, hit);
+
+  let resolvedCount = 0;
+  let missingResponse = false;
+  let missingItem = false;
+  let hasConversation = false;
+  const now = run.deps.clock();
+  let decryptedBytes = 0;
+
+  for (const ref of refs) {
+    if (ref.kind === "conversation") {
+      hasConversation = true;
+      continue;
+    }
+    const hashed = await hashedReference(workspaceId, ref);
+    const hit = hits.get(`${ref.kind}\u0000${hashed.reference}`);
+    if (hit === undefined) {
+      lane.state.continuationCounters?.recordMissingRow();
+      if (ref.kind === "response") missingResponse = true;
+      if (ref.kind === "item") missingItem = true;
+      continue;
+    }
+    const opened = await openContinuationState(
+      lane.state.continuationKey,
+      { workspaceId, kind: ref.kind, referenceHash: hashed.reference },
+      hit.sealed,
+    );
+    if (opened === null) {
+      lane.state.continuationCounters?.recordDecryptFailure();
+      emitStructuredLog(
+        laneSafeLog({ level: "warn", event: "lane_continuation_decrypt_failed", request_id: run.requestId, reason: ref.kind }),
+        { stream: "warn" },
+      );
+      if (ref.kind === "response") missingResponse = true;
+      if (ref.kind === "item") missingItem = true;
+      continue;
+    }
+    const effectiveExpiresAtMs =
+      opened.expiresAtMs !== undefined && hit.stateExpiresAt !== undefined
+        ? Math.min(opened.expiresAtMs, hit.stateExpiresAt)
+        : (opened.expiresAtMs ?? hit.stateExpiresAt);
+    if (effectiveExpiresAtMs !== undefined && now >= effectiveExpiresAtMs) {
+      lane.state.continuationCounters?.recordExpiredRow();
+      if (ref.kind === "response") missingResponse = true;
+      if (ref.kind === "item") missingItem = true;
+      continue;
+    }
+    const bounded = effectiveExpiresAtMs === undefined ? opened : { ...opened, expiresAtMs: effectiveExpiresAtMs };
+    if (bounded.kind === "response") {
+      decryptedBytes +=
+        encoder.encode(toJsonString(bounded.items)).byteLength +
+        (bounded.instructions === undefined ? 0 : encoder.encode(bounded.instructions).byteLength);
+      if (decryptedBytes > maxExpandedBytes) {
+        run.zdr.laneSealedResponses.clear();
+        run.zdr.laneSealedItems.clear();
+        return { kind: "too_large", error: CONTINUATION_ERRORS.stateTooLarge() };
+      }
+      run.zdr.laneSealedResponses.set(ref.reference, bounded);
+      run.zdr.laneZdrAffinityId ??= bounded.affinityId;
+      resolvedCount += 1;
+    } else if (bounded.kind === "item") {
+      decryptedBytes += encoder.encode(toJsonString(bounded.item)).byteLength;
+      if (decryptedBytes > maxExpandedBytes) {
+        run.zdr.laneSealedResponses.clear();
+        run.zdr.laneSealedItems.clear();
+        return { kind: "too_large", error: CONTINUATION_ERRORS.stateTooLarge() };
+      }
+      run.zdr.laneSealedItems.set(ref.reference, bounded);
+      run.zdr.laneZdrAffinityId ??= bounded.affinityId;
+      resolvedCount += 1;
+    }
+  }
+
+  if (hasConversation || missingResponse || missingItem || resolvedCount === 0) {
+    run.zdr.laneSealedResponses.clear();
+    run.zdr.laneSealedItems.clear();
+    return { kind: "incomplete", missingResponse, missingItem };
+  }
+  return { kind: "all_resolved" };
+}
+
+/**
+ * Expands decrypted sealed continuation state once for cross-protocol translation (`addEncryptedReasoningInclude: false`)
+ * without adding OpenAI-specific `include` directives that other APIs reject. Returns `null` when no decrypted state
+ * is present (zero overhead on Turn 1 and non-continuation requests).
+ */
+export function laneTranslatedExpansionFor(
+  run: ZdrRun,
+  parsedBody: Json,
+  maxExpandedBytes: number,
+): ExpandZeroRetentionResult | null {
+  if (
+    run.lane === null ||
+    run.protocol !== "open_ai_responses" ||
+    run.laneRelays.laneReceived === null ||
+    (run.zdr.laneSealedResponses.size === 0 && run.zdr.laneSealedItems.size === 0)
+  ) {
+    return null;
+  }
+  const expanded = expandZeroRetentionContinuation({
+    receivedBytes: run.laneRelays.laneReceived,
+    parsedBody,
+    sealedResponses: run.zdr.laneSealedResponses,
+    sealedItems: run.zdr.laneSealedItems,
+    addEncryptedReasoningInclude: false,
+    stripReplayedEncryptedReasoning: false,
+    maxExpandedBytes,
+  });
+  if (run.lane.continuation !== undefined) {
+    run.zdr.laneZdrAffinityId ??= expanded.inheritedAffinityId ?? newContinuationAffinityId();
+  }
+  return expanded;
+}
 
 /**
  * Whether `route` is a confidential entry zero-retention OpenAI Responses route that enforces
@@ -128,9 +338,11 @@ export async function laneDecryptSealedContinuation(
   body: Json,
   sealedHits: readonly SealedContinuationHit[] | undefined,
   records: readonly RouteRecord[],
+  options?: { readonly recordCounters?: boolean },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: ApiError }> {
   const lane = run.lane;
   if (lane === null) return { ok: true };
+  const recordCounters = options?.recordCounters !== false;
   run.zdr.laneSealedResponses.clear();
   run.zdr.laneSealedItems.clear();
   const refs = continuationReferences(body);
@@ -154,6 +366,7 @@ export async function laneDecryptSealedContinuation(
     const hashed = await hashedReference(workspaceId, ref);
     const hit = hits.get(`${ref.kind}\u0000${hashed.reference}`);
     if (hit === undefined) {
+      if (recordCounters) lane.state.continuationCounters?.recordMissingRow();
       if (ref.kind === "response") missingResponseSealed = true;
       if (ref.kind === "item") missingItemSealed = true;
       continue;
@@ -164,6 +377,13 @@ export async function laneDecryptSealedContinuation(
       hit.sealed,
     );
     if (opened === null) {
+      if (recordCounters) {
+        lane.state.continuationCounters?.recordDecryptFailure();
+        emitStructuredLog(
+          laneSafeLog({ level: "warn", event: "lane_continuation_decrypt_failed", request_id: run.requestId, reason: ref.kind }),
+          { stream: "warn" },
+        );
+      }
       if (ref.kind === "response") missingResponseSealed = true;
       if (ref.kind === "item") missingItemSealed = true;
       continue;
@@ -176,6 +396,7 @@ export async function laneDecryptSealedContinuation(
         ? Math.min(opened.expiresAtMs, hit.stateExpiresAt)
         : (opened.expiresAtMs ?? hit.stateExpiresAt);
     if (effectiveExpiresAtMs !== undefined && now >= effectiveExpiresAtMs) {
+      if (recordCounters) lane.state.continuationCounters?.recordExpiredRow();
       if (ref.kind === "response") missingResponseSealed = true;
       if (ref.kind === "item") missingItemSealed = true;
       continue;
@@ -204,6 +425,10 @@ export async function laneDecryptSealedContinuation(
     }
   }
 
+  if (missingItemSealed || missingResponseSealed) {
+    run.zdr.laneSealedResponses.clear();
+    run.zdr.laneSealedItems.clear();
+  }
   if (hasItemRef && missingItemSealed) {
     return {
       ok: false,
@@ -244,13 +469,13 @@ export function laneVmBodyLimit(run: ZdrRun, protocol: Protocol): number {
  * Throws `ExpandedBodyTooLargeError` if the expanded payload exceeds `maxExpandedBytes`.
  */
 export function laneZdrExpansionFor(run: ZdrRun, route: RouteRecord, parsedBody: Json, maxExpandedBytes?: number): ExpandZeroRetentionResult | null {
+  const hasSealed = run.zdr.laneSealedResponses.size > 0 || run.zdr.laneSealedItems.size > 0;
   if (
     run.lane === null ||
     run.protocol !== "open_ai_responses" ||
     run.facts.translation !== null ||
     run.laneRelays.laneReceived === null ||
-    !laneZeroRetentionRoute(run, route) ||
-    !storesContinuation(run.protocol, parsedBody)
+    (!hasSealed && (!laneZeroRetentionRoute(run, route) || !storesContinuation(run.protocol, parsedBody)))
   ) {
     return null;
   }
@@ -301,7 +526,7 @@ export function laneZdrSizingFor(
   parsed: ParsedRequest,
   canonical: CanonicalRequest,
   records: readonly RouteRecord[],
-): { readonly units: PromptUnits; readonly billed: BilledInput } | null {
+): { readonly units: PromptUnits; readonly billed: BilledInput; readonly estimatedInputTokens: bigint } | null {
   if (
     run.lane === null ||
     run.protocol !== "open_ai_responses" ||
@@ -332,7 +557,7 @@ export function laneZdrSizingFor(
     const units = PromptUnits.ofModel("open_ai_responses", expandedForSizing, canonical.model);
     const expandedCanonical = parseRequest("open_ai_responses", canonical.model, expandedForSizing);
     const billed = billedInputOf(expandedCanonical, expandedForSizing);
-    return { units, billed };
+    return { units, billed, estimatedInputTokens: estimateCanonicalRequestInputTokens(expandedCanonical) };
   } catch {
     return null;
   }
@@ -369,7 +594,13 @@ export function laneHoldsConversation(run: ZdrRun, route: RouteRecord): boolean 
  * The answers match the API Worker's (`pinContinuation`): 404 `continuation_not_found`, 409
  * `continuation_endpoint_conflict`, 503 `continuation_lookup_unavailable`, 400 `invalid_continuation_reference`.
  */
-export async function lanePin(run: ZdrRun, key: KeyRecord, parsed: ParsedRequest, records: readonly RouteRecord[]): Promise<PinResult> {
+export async function lanePin(
+  run: ZdrRun,
+  key: KeyRecord,
+  parsed: ParsedRequest,
+  records: readonly RouteRecord[],
+  hasTranslatedTargets = false,
+): Promise<PinResult> {
   const pinBody = continuationBody(run.protocol, parsed);
   if (!continuesEarlierResponse(run.protocol, pinBody)) return { ok: true, pinned: null };
   const record = run.lane?.continuation;
@@ -391,20 +622,25 @@ export async function lanePin(run: ZdrRun, key: KeyRecord, parsed: ParsedRequest
     return named && records.some((r) => r.endpointId === pin.pinned && (stackRoute(run, r) || laneZeroRetentionRoute(run, r))) ? { ok: false, error: laneContinuationConversation(), unanswered: [] } : pin;
   }
   if (pin.error.code !== "continuation_not_found") return pin;
-  // No native route: the translation branch answers (no route at all, or a translation, which is refused there).
-  if (records.length === 0) return { ok: true, pinned: null };
-  return records.some((r) => laneHoldsConversation(run, r)) ? pin : { ok: false, error: laneContinuationSealed(), unanswered: [] };
+  run.lane?.state.continuationCounters?.recordMissingRow();
+  // No native route: when translated entry continuations are available for this model (and `conversation` is not
+  // named), return 404 continuation_not_found directly; otherwise fall through to the translation/unrouted branch.
+  if (records.length === 0) {
+    if (hasTranslatedTargets && laneTranslatedContinuationEnabled(run) && !hasConversationReference(pinBody)) {
+      return pin;
+    }
+    return { ok: true, pinned: null };
+  }
+  return records.some((r) => laneHoldsConversation(run, r)) || (hasTranslatedTargets && laneTranslatedContinuationEnabled(run) && !hasConversationReference(pinBody))
+    ? pin
+    : { ok: false, error: laneContinuationSealed(), unanswered: [] };
 }
 
-/** Whether a lane reply's references are recorded: an untranslated Responses reply to a request that stores, on a route that supports continuation pinning or zero-retention continuation. */
+/** Whether a lane reply's references are recorded: a Responses reply to a request that stores, on a native route that supports pinning/ZDR or a translated entry route (sealed in TEE). */
 export function laneBinds(run: ZdrRun, a: Answering, attempt: Attempt): boolean {
-  return (
-    run.lane?.continuation !== undefined &&
-    a.protocol === "open_ai_responses" &&
-    a.stores &&
-    run.facts.translation === null &&
-    (laneHoldsConversation(run, attempt.route.record) || laneZeroRetentionRoute(run, attempt.route.record))
-  );
+  if (run.lane?.continuation === undefined || run.protocol !== "open_ai_responses" || !a.stores) return false;
+  if (run.facts.translation !== null) return true;
+  return a.protocol === "open_ai_responses" && (laneHoldsConversation(run, attempt.route.record) || laneZeroRetentionRoute(run, attempt.route.record));
 }
 
 /**
@@ -429,7 +665,7 @@ export async function laneBindState(
   if (lane === null || continuation === undefined) return;
   const workspace = run.caller.key!.workspaceId;
   const route = attempt.route.record;
-  const zeroRetention = laneZeroRetentionRoute(run, route);
+  const zeroRetention = laneZeroRetentionRoute(run, route) || (run.protocol === "open_ai_responses" && run.facts.translation !== null);
   const references: BindReference[] = [];
   const bounds =
     captured.id !== null && options?.bounds !== undefined
@@ -593,6 +829,7 @@ function usageHasMedia(settledUsage: Record<string, number> | null, rawUsage: Js
  * their sum is one. Omitted when 0 or past `Number.MAX_SAFE_INTEGER`.
  */
 export function settledContinuationBounds(input: {
+  readonly protocol?: Protocol;
   readonly settledUsage: Record<string, number> | null;
   readonly rawUsage: Json | null;
   readonly inputHasMedia: boolean;
@@ -604,7 +841,7 @@ export function settledContinuationBounds(input: {
   const floor = input.carriedInputTokens + tokensFromUtf8Bytes(responsesOutputTextBytes(input.output));
   const contextFloor = floor > 0n && floor <= BigInt(Number.MAX_SAFE_INTEGER) ? { contextFloor: Number(floor) } : {};
   if (input.settledUsage === null || input.rawUsage === null) return contextFloor;
-  const billed = billedTokens("open_ai_responses", input.rawUsage);
+  const billed = billedTokens(input.protocol ?? "open_ai_responses", input.rawUsage);
   if (billed.kind !== "billed") return contextFloor;
   const total = billed.tokens.input + billed.tokens.output;
   if (total <= 0n || total > BigInt(Number.MAX_SAFE_INTEGER)) return contextFloor;

@@ -20,6 +20,8 @@ import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
 import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined, markSessionUnguarded, pauseWarmCarry } from "../preference.ts";
 import { isolateAccountFaults } from "../account-faults.ts";
+import { leftWithin } from "../client.ts";
+import { isolateHangs } from "../client-hangs.ts";
 import { isolateDeclines, isolateSoftCapacity, resolveCongestionMode, softCapacityOutcomeOf } from "../declines.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { BEDROCK_ACCOUNT_REST_SAID, bedrockAccount, bedrockAccountPeers, isolateAccountRefusals, keyDigest } from "../lane/bedrock/route.ts";
@@ -329,6 +331,57 @@ export function endAttempt(
 }
 
 /**
+ * Whether the client of `attempt` waited UPSTREAM_ATTEMPT_SECONDS for its stream before it left: the wait after which
+ * Gray itself gives a stream to another operator when it can. Unset (0), nothing says how long is too long. A buffered
+ * answer is silent until it is whole, so its silence says nothing. A model check tells its own story.
+ */
+export function leftOverdue(run: Pick<AttemptRun, "deps" | "presence" | "caller" | "facts">, attempt: Attempt): boolean {
+  const boundMs = run.deps.cfg.upstreamAttemptSeconds * 1000;
+  const leftAt = run.presence.at;
+  return boundMs > 0 && run.facts.stream === true && !run.caller.modelCheck && run.presence.reason === "client_left" && leftAt !== null && leftAt - attempt.startedAt >= boundMs;
+}
+
+/**
+ * Notes that the client left `attempt`, whose upstream had the request, before it was sent anything. At a stack relay
+ * nothing is charged for that, so the leaving counts toward its key's free-disconnect limit (@gray/account
+ * `UNANSWERED_DISCONNECT_CLASSES`), on the request's record and on its hold's release (answer.ts `fail`). A stack VM
+ * sends its headers with the first event it releases, so a client that left before that is told apart here alone. A
+ * direct attempt is read on and billed, and carries no class.
+ */
+export function noteUnanswered(run: AttemptRun, attempt: Attempt): void {
+  if (attempt.peer === undefined || run.caller.modelCheck || run.settlement.token === null || run.settlement.holdDecided) return;
+  if (leftWithin(run.presence, attempt.startedAt, run.deps.cfg.upstreamAttemptSeconds * 1000)) run.settlement.freeDisconnectClass = "stack_peer_unanswered";
+}
+
+/**
+ * Ends `attempt`, whose client left before its answer committed, with `code`. `silent`: the upstream had the request and
+ * sent nothing but keep-alives.
+ *
+ * The client's leaving counts against no route, save when the stream was silent all of that wait (`leftOverdue`). Its
+ * route hung, so the attempt is its timeout (once per workspace in the breaker's window, client-hangs.ts `HangMemory`),
+ * and the request's session tries its other routes first for as long.
+ */
+export function endLeft(run: AttemptRun, attempt: Attempt, code: string, silent: boolean): void {
+  const leftAt = run.presence.at;
+  const key = run.caller.key;
+  if (!silent || key === null || leftAt === null || !leftOverdue(run, attempt)) {
+    endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, code);
+    return;
+  }
+  const record = attempt.route.record;
+  const hangs = run.deps.hangs ?? isolateHangs();
+  const windowMs = run.deps.cfg.endpointBreakerStaleSeconds * 1000;
+  if (run.routing.session !== null) hangs.avoid(key.workspaceId, run.routing.session.key, record.endpointId, leftAt + windowMs);
+  if (!hangs.counts(rankKeyOf(record, true, rankRegion(run, record)), key.workspaceId, leftAt, windowMs)) {
+    endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, code);
+    return;
+  }
+  // Its record names it as any timeout's (sinks.ts `attemptRouteCode`).
+  attempt.retry = { cls: "timeout" };
+  endAttempt(run, attempt, { kind: "supplier_failure", reason: "timeout" }, true, code, { failure: "timeout" });
+}
+
+/**
  * Whether `attempt` is measured as a stream (docs/live-speed.md "The upstream's form"): its upstream's form where it is
  * established (`Attempt.upstreamTransfer`: a buffered Codex request's stream, a buffered read, a stack VM's report),
  * else the request's own. Its route attempt's `streamed` and the generation statistics read it; the rank key, the
@@ -363,7 +416,8 @@ export function laneAttemptEnded(run: AttemptRun, attempt: Attempt, outcome: End
   const word = laneOutcomeWord({
     ok: attempt.committed && (code === null || code === ""),
     status: attempt.status,
-    clientLeft: outcome.kind === "not_counted" && (outcome.reason === "client_left" || code === "client_left"),
+    // A stream its client gave up on is its route's timeout (`endLeft`), but the client ended it: no account is cooled for it.
+    clientLeft: code === "client_left" || code === "client_left_unread" || (outcome.kind === "not_counted" && outcome.reason === "client_left"),
     timedOut: outcome.kind === "supplier_failure" && outcome.reason === "timeout",
     rateLimited: attempt.status === 429 || (outcome.kind === "supplier_failure" && outcome.reason === "rate_limited"),
     authFailed: attempt.status === 401 || attempt.status === 403,

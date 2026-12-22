@@ -58,6 +58,7 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "provider_check_budget_exhausted",
       "rendezvous_report_rate_limited",
       "lane_stack_tunnel_ticket_rate_limited",
+      "lane_stack_account_earnings_rate_limited",
     ] as const
   ).map((code) => [code, "rate_limited"] as const),
   ...(

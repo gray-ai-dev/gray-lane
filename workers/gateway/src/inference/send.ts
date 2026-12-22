@@ -27,7 +27,7 @@ import { consumePermit } from "../route-admission.ts";
 import type { Route } from "../routes.ts";
 import type { Selection } from "../sinks.ts";
 import { type BodyEdits, UPSTREAM_BODY_CHUNK_BYTES, type UpstreamBody, heldBody, releasedAtEnd, sendable, storedBody, upstreamHeaders } from "../upstream.ts";
-import { abandonLease, attemptBound, classifyContext, endAttempt, failAttempt, gates, inSessionNow, issuerOf, laneCompositionRefused, noteAgentRefusal, noteFollowed, overlayFor, passRoute, startEvidence } from "./attempt.ts";
+import { abandonLease, attemptBound, classifyContext, endAttempt, endLeft, failAttempt, gates, inSessionNow, issuerOf, laneCompositionRefused, noteAgentRefusal, noteFollowed, noteUnanswered, overlayFor, passRoute, startEvidence } from "./attempt.ts";
 import { type BodyLimitsRun, bodyEdits, laneForwardedFor, overVmLimit } from "./body-limits.ts";
 import { laneAttempt, laneCodexBuffered, laneOutcomeFor, lanePolicyStep, reportLaneNotSent } from "./lane-attempt.ts";
 import { peerReportsStream } from "../lane/peer-model.ts";
@@ -70,7 +70,9 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   // Compute zero-retention continuation expansion up front so stable affinity IDs are ready
   // before scheduler picks (`laneAttempt`) and peer/stack dispatch.
   let directZdrExpansion: ExpandZeroRetentionResult | null = null;
-  if (!stackRoute(run, route.record)) {
+  if (run.facts.translation !== null) {
+    directZdrExpansion = run.zdr.laneTranslatedExpansion;
+  } else if (!stackRoute(run, route.record)) {
     try {
       directZdrExpansion = laneZdrExpansionFor(run, route.record, o.parsed.value);
     } catch (error) {
@@ -432,7 +434,8 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       failAttempt(run, d, attempt, bareOutcome("timeout", clock() - attempt.startedAt), upstreamUnavailable(), "upstream_unavailable", false, false, undefined, true);
       return { kind: "continue" };
     case "left":
-      endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, "client_left");
+      if (result.silent) noteUnanswered(run, attempt);
+      endLeft(run, attempt, "client_left", result.silent);
       return { kind: "stopped", stop: "client_left" };
     case "mapping":
       // A route whose mapping has no Gemini method cannot be asked: the route's fault, not the supplier's.
@@ -523,7 +526,7 @@ export async function retryZdrFallback(
     // upstream call's receipt state, so returning null preserves the first call's receipt (D53).
     const policy = await lanePolicyStep(run, o, prepared, route, until);
     if (policy.kind === "stop") {
-      if (policy.stop === "client_left") return { kind: "left" };
+      if (policy.stop === "client_left") return { kind: "left", silent: false };
       return policy.error === undefined
         ? null
         : { kind: "lane_refused", error: policy.error, policyRefused: policy.error.code === LANE_CODES.policyRefused };
@@ -903,7 +906,7 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     // server's `close_attempt` gives back that of an attempt neither observed nor sent. One that reached a connection
     // keeps it: its probe went, whatever came of it.
     if (!started) abandonLease(run, attempt.route);
-    if (run.presence.gone && (run.answer.leftUnread || !started)) return { kind: "left" };
+    if (run.presence.gone && (run.answer.leftUnread || !started)) return { kind: "left", silent: started };
     if (timedOut) return { kind: started ? "timeout" : "unsent" };
     return { kind: taken ? "transport" : "connect" };
   } finally {

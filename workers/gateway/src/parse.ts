@@ -15,6 +15,8 @@ import {
   ScrubSpansTooMany,
   type ScrubSpan,
   TooManyMembers,
+  carriedState,
+  carrierOrigin,
   conversationFields,
   exactStrings,
   locateMembers,
@@ -100,6 +102,11 @@ export interface ParsedRequest {
    */
   readonly opaqueProviderState: boolean;
   /**
+   * Whether some of that state is an OpenAI Responses API's (`encrypted_content`, its own or carried): OpenAI ties it to the
+   * organization that issued it and refuses it from any other, where Anthropic drops another account's thinking and answers.
+   */
+  readonly accountBoundState: boolean;
+  /**
    * Whether any object in the JSON body (top-level or nested) repeated a member name. Always set on
    * Tier A (from `parseClientBody`) and on Tier B when `detectDuplicates` is enabled on `parseHeld`
    * (via streaming `DuplicateKeyScan`, with zero conversation AST allocation).
@@ -137,41 +144,93 @@ export function continuationBody(protocol: Protocol, parsed: ParsedRequest): Jso
   return { ...parsed.value, input: parsed.itemReferences.map((id) => ({ type: "item_reference", id })) };
 }
 
-/** Whether `node` or any nested object inside it carries a non-empty string `encrypted_content` field. */
-function hasEncryptedContent(node: Json): boolean {
+/** Whether an opaque field's value is one `holds` asks about. */
+type OpaqueValue = (text: string) => boolean;
+
+/**
+ * State an upstream issued and only it may read back: a provider's own value, or a carrier of one (@gray/protocol
+ * `carriedState`). An empty carrier is neither: Gray wrote it for reasoning its upstream signed nothing of. A value a
+ * bounded scan cut short does not decode, and is longer than any empty carrier.
+ */
+const providerState: OpaqueValue = (text) => text.length > 0 && carriedState(text) !== "empty";
+
+/** What reads a request's opaque state: any account of its issuer's API, or the issuing account alone (`ParsedRequest.accountBoundState`). */
+type StateBinding = "provider" | "account";
+
+/** The binding of an opaque field's value in a request of `protocol`; null when it holds no state (`providerState`). */
+function bindingOf(protocol: Protocol, text: string): StateBinding | null {
+  if (!providerState(text)) return null;
+  return (carrierOrigin(text) ?? protocol) === "open_ai_responses" ? "account" : "provider";
+}
+
+/** The stricter of two bindings. */
+function stricter(a: StateBinding | null, b: StateBinding | null): StateBinding | null {
+  return a === "account" || b === "account" ? "account" : (a ?? b);
+}
+
+/** A provider's own value, as its own API gave it: a native route may read it, a translation may not. */
+const nativeState: OpaqueValue = (text) => text.length > 0 && carriedState(text) === null;
+
+/** What an earlier translated turn left: a translation may read it, a native route may not. */
+const translatedState: OpaqueValue = (text) => carriedState(text) !== null;
+
+/** Whether `node` or any nested object inside it has a string `encrypted_content` that `holds`. */
+function hasEncryptedContent(node: Json, holds: OpaqueValue): boolean {
   if (Array.isArray(node)) {
-    for (const item of node) if (hasEncryptedContent(item)) return true;
+    for (const item of node) if (hasEncryptedContent(item, holds)) return true;
     return false;
   }
   if (!isObject(node)) return false;
-  if (typeof node.encrypted_content === "string" && node.encrypted_content.length > 0) return true;
+  if (typeof node.encrypted_content === "string" && holds(node.encrypted_content)) return true;
   for (const child of Object.values(node)) {
-    if (hasEncryptedContent(child)) return true;
+    if (hasEncryptedContent(child, holds)) return true;
   }
   return false;
 }
 
-/**
- * Whether a parsed Tier A request body carries opaque provider-bound state:
- * - `open_ai_responses`: any top-level or nested non-empty string `encrypted_content`;
- * - `anthropic_messages`: any `messages[].content[]` block with `type === "thinking"` and non-empty
- *   string `signature`, or `type === "redacted_thinking"` and non-empty string `data`.
- */
-export function hasOpaqueProviderState(protocol: Protocol, value: Json): boolean {
-  if (protocol === "open_ai_responses") return hasEncryptedContent(value);
+function hasOpaque(protocol: Protocol, value: Json, holds: OpaqueValue): boolean {
+  if (protocol === "open_ai_responses") return hasEncryptedContent(value, holds);
   if (protocol === "anthropic_messages") {
     if (!isObject(value) || !Array.isArray(value.messages)) return false;
     for (const message of value.messages) {
       if (!isObject(message) || !Array.isArray(message.content)) continue;
       for (const block of message.content) {
         if (!isObject(block)) continue;
-        if (block.type === "thinking" && typeof block.signature === "string" && block.signature.length > 0) return true;
-        if (block.type === "redacted_thinking" && typeof block.data === "string" && block.data.length > 0) return true;
+        if (block.type === "thinking" && typeof block.signature === "string" && holds(block.signature)) return true;
+        if (block.type === "redacted_thinking" && typeof block.data === "string" && holds(block.data)) return true;
       }
     }
     return false;
   }
   return false;
+}
+
+/**
+ * Whether a parsed Tier A request body carries opaque provider-bound state (`providerState`):
+ * - `open_ai_responses`: any top-level or nested string `encrypted_content`;
+ * - `anthropic_messages`: any `messages[].content[]` block with `type === "thinking"` and a string `signature`, or
+ *   `type === "redacted_thinking"` and a string `data`.
+ */
+export function hasOpaqueProviderState(protocol: Protocol, value: Json): boolean {
+  return hasOpaque(protocol, value, providerState);
+}
+
+/** Whether some of that state is bound to the account that issued it (`ParsedRequest.accountBoundState`). */
+export function hasAccountBoundState(protocol: Protocol, value: Json): boolean {
+  return hasOpaque(protocol, value, (text) => bindingOf(protocol, text) === "account");
+}
+
+/**
+ * Whether that state is a provider's own rather than what an earlier translated turn left (`nativeState`): the request
+ * then stays on its native routes. A carrier sends it the other way: only a translation reads one.
+ */
+export function hasNativeProviderState(protocol: Protocol, value: Json): boolean {
+  return hasOpaque(protocol, value, nativeState);
+}
+
+/** Whether the request returns what an earlier translated turn left (`translatedState`). */
+export function hasTranslatedState(protocol: Protocol, value: Json): boolean {
+  return hasOpaque(protocol, value, translatedState);
 }
 
 /**
@@ -278,6 +337,7 @@ export function parseHeld(
       scrubbed: [],
       itemReferences: [],
       opaqueProviderState: hasOpaqueProviderState(protocol, body.value),
+      accountBoundState: hasAccountBoundState(protocol, body.value),
       duplicateKeys: body.duplicateKeys,
       ...listed,
     };
@@ -332,7 +392,7 @@ export function parseHeld(
     breakpoints,
     scrubbed,
     itemRefs === null ? [] : itemRefs.result(),
-    opaque?.found ?? false,
+    opaque?.found ?? null,
     dupScan === null ? undefined : dupScan.found || rawLayout.members.length !== layout.members.length,
   ), text);
 }
@@ -672,7 +732,7 @@ export class ItemReferenceScan {
 }
 
 type OpaqueFrame =
-  | { readonly kind: "object"; expectKey: boolean; key: string | null; hasEncrypted: boolean }
+  | { readonly kind: "object"; expectKey: boolean; key: string | null; encrypted: StateBinding | null }
   | { readonly kind: "array" };
 
 /**
@@ -697,14 +757,14 @@ export class OpaqueStateScan {
   private msgKey: string | null = null;
   private msgInContent = false;
   private msgContentShape: "pending" | "array" | "other" = "pending";
-  private msgContentFound = false;
+  private msgState: StateBinding | null = null;
   private inBlock = false;
   private blockExpectKey = false;
   private blockKey: string | null = null;
   private blockType: "thinking" | "redacted_thinking" | "other" = "other";
-  private blockHasSignature = false;
-  private blockHasData = false;
-  private detected = false;
+  private blockSignature: StateBinding | null = null;
+  private blockData: StateBinding | null = null;
+  private detected: StateBinding | null = null;
 
   private constructor(mode: "responses" | "anthropic") {
     this.mode = mode;
@@ -716,7 +776,8 @@ export class OpaqueStateScan {
     return null;
   }
 
-  get found(): boolean {
+  /** The strictest binding of the state found; null when there is none. */
+  get found(): StateBinding | null {
     return this.detected;
   }
 
@@ -734,11 +795,11 @@ export class OpaqueStateScan {
           if (this.depth >= 2) {
             const top = this.frames[this.frames.length - 1];
             if (top?.kind === "object" && !top.expectKey && top.key !== null) {
-              if (top.key === "encrypted_content") top.hasEncrypted = false;
+              if (top.key === "encrypted_content") top.encrypted = null;
               top.key = null;
             }
           }
-          this.frames.push({ kind: "object", expectKey: true, key: null, hasEncrypted: false });
+          this.frames.push({ kind: "object", expectKey: true, key: null, encrypted: null });
         }
         this.depth += 1;
         return;
@@ -747,7 +808,7 @@ export class OpaqueStateScan {
           if (this.depth >= 2) {
             const top = this.frames[this.frames.length - 1];
             if (top?.kind === "object" && !top.expectKey && top.key !== null) {
-              if (top.key === "encrypted_content") top.hasEncrypted = false;
+              if (top.key === "encrypted_content") top.encrypted = null;
               top.key = null;
             }
           }
@@ -759,7 +820,7 @@ export class OpaqueStateScan {
         this.depth -= 1;
         if (this.inField && this.frames.length > 0) {
           const popped = this.frames.pop();
-          if (popped?.kind === "object" && popped.hasEncrypted) this.detected = true;
+          if (popped?.kind === "object") this.detected = stricter(this.detected, popped.encrypted);
         }
         return;
       case TokenType.RIGHT_BRACKET:
@@ -783,7 +844,7 @@ export class OpaqueStateScan {
           this.expectKey = false;
           if (value === "input") {
             this.inField = true;
-            this.detected = false;
+            this.detected = null;
             this.frames.length = 0;
           } else {
             this.inField = false;
@@ -797,7 +858,7 @@ export class OpaqueStateScan {
               top.key = value as string;
               top.expectKey = false;
             } else if (top.key !== null) {
-              if (top.key === "encrypted_content") top.hasEncrypted = (value as string).length > 0;
+              if (top.key === "encrypted_content") top.encrypted = bindingOf("open_ai_responses", value as string);
               top.key = null;
             }
           }
@@ -809,7 +870,7 @@ export class OpaqueStateScan {
         if (this.inField && this.frames.length > 0) {
           const top = this.frames[this.frames.length - 1];
           if (top?.kind === "object" && !top.expectKey && top.key !== null) {
-            if (top.key === "encrypted_content") top.hasEncrypted = false;
+            if (top.key === "encrypted_content") top.encrypted = null;
             top.key = null;
           }
         }
@@ -830,7 +891,7 @@ export class OpaqueStateScan {
           this.msgKey = null;
           this.msgInContent = false;
           this.msgContentShape = "pending";
-          this.msgContentFound = false;
+          this.msgState = null;
         } else if (this.depth === 3 && this.inMsg && this.msgInContent) {
           this.msgContentShape = "other";
         } else if (this.depth === 4 && this.inMsg && this.msgInContent && this.msgContentShape === "array") {
@@ -838,8 +899,8 @@ export class OpaqueStateScan {
           this.blockExpectKey = true;
           this.blockKey = null;
           this.blockType = "other";
-          this.blockHasSignature = false;
-          this.blockHasData = false;
+          this.blockSignature = null;
+          this.blockData = null;
         } else if (this.depth === 5 && this.inBlock && !this.blockExpectKey && this.blockKey !== null) {
           this.clearBlockField(this.blockKey);
           this.blockKey = null;
@@ -860,23 +921,21 @@ export class OpaqueStateScan {
       case TokenType.RIGHT_BRACE:
         this.depth -= 1;
         if (this.depth === 4 && this.inBlock) {
-          if ((this.blockType === "thinking" && this.blockHasSignature) || (this.blockType === "redacted_thinking" && this.blockHasData)) {
-            this.msgContentFound = true;
-          }
+          if (this.blockType !== "other") this.msgState = stricter(this.msgState, this.blockType === "thinking" ? this.blockSignature : this.blockData);
           this.inBlock = false;
           this.blockExpectKey = false;
           this.blockKey = null;
           this.blockType = "other";
-          this.blockHasSignature = false;
-          this.blockHasData = false;
+          this.blockSignature = null;
+          this.blockData = null;
         } else if (this.depth === 2 && this.inMsg) {
-          if (this.msgContentFound) this.detected = true;
+          this.detected = stricter(this.detected, this.msgState);
           this.inMsg = false;
           this.msgExpectKey = false;
           this.msgKey = null;
           this.msgInContent = false;
           this.msgContentShape = "pending";
-          this.msgContentFound = false;
+          this.msgState = null;
         } else if (this.depth === 1 && this.inField) {
           this.fieldShape = "other";
         }
@@ -905,7 +964,7 @@ export class OpaqueStateScan {
           if (value === "messages") {
             this.inField = true;
             this.fieldShape = "pending";
-            this.detected = false;
+            this.detected = null;
           } else {
             this.inField = false;
           }
@@ -917,7 +976,7 @@ export class OpaqueStateScan {
           if (this.msgKey === "content") {
             this.msgInContent = true;
             this.msgContentShape = "pending";
-            this.msgContentFound = false;
+            this.msgState = null;
           } else {
             this.msgInContent = false;
           }
@@ -932,9 +991,9 @@ export class OpaqueStateScan {
             if (this.blockKey === "type") {
               this.blockType = s === "thinking" ? "thinking" : s === "redacted_thinking" ? "redacted_thinking" : "other";
             } else if (this.blockKey === "signature") {
-              this.blockHasSignature = s.length > 0;
+              this.blockSignature = bindingOf("anthropic_messages", s);
             } else if (this.blockKey === "data") {
-              this.blockHasData = s.length > 0;
+              this.blockData = bindingOf("anthropic_messages", s);
             }
             this.blockKey = null;
           }
@@ -953,8 +1012,8 @@ export class OpaqueStateScan {
 
   private clearBlockField(key: string): void {
     if (key === "type") this.blockType = "other";
-    else if (key === "signature") this.blockHasSignature = false;
-    else if (key === "data") this.blockHasData = false;
+    else if (key === "signature") this.blockSignature = null;
+    else if (key === "data") this.blockData = null;
   }
 }
 
@@ -1262,7 +1321,7 @@ function fromMembers(
   breakpoints: JsonObject | null,
   scrubbed: readonly ScrubSpan[],
   itemReferences: readonly string[] | null,
-  scannedOpaqueState: boolean,
+  scannedState: StateBinding | null,
   scannedDuplicateKeys?: boolean,
 ): ParsedRequest | ApiError {
   const conversation = conversationFields(protocol);
@@ -1292,7 +1351,9 @@ function fromMembers(
     return refusal(protocol, error);
   }
   const body: ClientBody | null = bytes === null ? null : { bytes, value, duplicateKeys: false };
-  const opaqueProviderState = scannedOpaqueState || (protocol === "open_ai_responses" && hasEncryptedContent(value));
+  // `value` leaves the conversation out, where alone an Anthropic body holds state.
+  const opaqueProviderState = scannedState !== null || hasOpaqueProviderState(protocol, value);
+  const accountBoundState = scannedState === "account" || hasAccountBoundState(protocol, value);
   const duplicateKeys = scannedDuplicateKeys === undefined ? undefined : scannedDuplicateKeys || collapsed.size > 0;
   return {
     tier,
@@ -1306,6 +1367,7 @@ function fromMembers(
     scrubbed,
     itemReferences,
     opaqueProviderState,
+    accountBoundState,
     ...(duplicateKeys === undefined ? {} : { duplicateKeys }),
     ...listed,
   };
@@ -1627,7 +1689,7 @@ export async function parseStored(
       breakpoints,
       scrubbed,
       itemRefs === null ? [] : itemRefs.result(),
-      opaque?.found ?? false,
+      opaque?.found ?? null,
     ),
     text,
   );

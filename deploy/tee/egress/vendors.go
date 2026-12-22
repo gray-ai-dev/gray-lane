@@ -124,6 +124,9 @@ func compatKeptRefusal(routeName string, received, forwarded []byte) string {
 	for _, name := range vendor.keptMembers {
 		customer, customerHas := receivedBody.members[name]
 		relay, relayHas := forwardedBody.members[name]
+		if stackUnsetEqual(name, customer, relay) {
+			continue // S18's check recorded it as the relay's change
+		}
 		if customerHas != relayHas || (customerHas && !sameStackJSON(customer, relay)) {
 			return "/" + pointerToken(name)
 		}

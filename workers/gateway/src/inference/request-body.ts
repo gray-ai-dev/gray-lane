@@ -5,7 +5,7 @@
 import { storesContinuation } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
 import { get, isObject, toJsonString, type Json } from "@gray/json";
-import { type CanonicalRequest, type Protocol, PromptUnits, utf8Length } from "@gray/protocol";
+import { type CanonicalRequest, type Protocol, PromptUnits, estimateCanonicalRequestInputTokens, estimatedTokensFromUtf8Bytes, utf8Length } from "@gray/protocol";
 import { type Body, spoolReadBack } from "../body.ts";
 import { bodyHashOf } from "../lane/hooks.ts";
 import {
@@ -57,11 +57,14 @@ export function releaseRequestBody(run: RequestBodyRun, committedAttempt?: Attem
   // Decrypted prior-turn continuation state is only read before commit (`laneZdrExpansionFor` / `laneZdrSizingFor`).
   run.zdr.laneSealedResponses.clear();
   run.zdr.laneSealedItems.clear();
-  // Release `laneZdrRequestBody` and `attempt.zdrExpansion` (`expandedBytes` / `expandedValue`) at TTFT:
-  // non-ZDR, non-Responses, translated, and `store: false` routes drop both unconditionally; ZDR Responses routes
-  // retain only the <=512 KiB effective input/instructions needed by `laneBindState` (or mark overflow if >512 KiB).
+  // Release `laneZdrRequestBody`, `laneTranslatedExpansion`, and `attempt.zdrExpansion` (`expandedBytes` /
+  // `expandedValue`) at TTFT: non-ZDR, non-Responses, and `store: false` routes drop them unconditionally;
+  // ZDR native Responses and entry translated Responses routes retain only the <=512 KiB effective input/instructions
+  // needed by `laneBindState` (or mark overflow if >512 KiB).
   const requestBody = run.zdr.laneZdrRequestBody;
   run.zdr.laneZdrRequestBody = null;
+  run.zdr.laneTranslatedExpansion = null;
+  run.zdr.laneTranslatedCanonical = null;
   if (attempt !== undefined) {
     const expansion = attempt.zdrExpansion;
     attempt.zdrExpansion = undefined;
@@ -69,9 +72,10 @@ export function releaseRequestBody(run: RequestBodyRun, committedAttempt?: Attem
       run.lane !== null &&
       run.lane.continuation !== undefined &&
       run.protocol === "open_ai_responses" &&
-      run.facts.translation === null &&
-      attempt.route.record.protocol === "open_ai_responses" &&
-      routeEnforcesStoreFalse(attempt.route.record) &&
+      ((run.facts.translation === null &&
+        attempt.route.record.protocol === "open_ai_responses" &&
+        routeEnforcesStoreFalse(attempt.route.record)) ||
+        run.facts.translation !== null) &&
       (requestBody === null || storesContinuation(run.protocol, requestBody));
     if (needsZdrSealing && attempt.zdrBindState === undefined) {
       const effectiveInputItems =
@@ -134,6 +138,51 @@ export function inputTokenBound(run: RequestBodyRun, units: PromptUnits | null):
     }
   }
   return units?.bodyBound();
+}
+
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+function satAddU64(a: bigint, b: bigint): bigint {
+  const sum = a + b;
+  return sum > U64_MAX ? U64_MAX : sum;
+}
+
+/**
+ * Expected input token count for routing quote selection (determining whether a tiered route is
+ * expected to cross its `long_context` threshold). Uses `floor(semanticUtf8Bytes / 4) + imageTokens`
+ * (`estimateCanonicalRequestInputTokens`) plus known continuation/Tier B/C text and tool-id
+ * expansion bytes, deliberately omitting credit-hold overhead (`promptOverhead`, `laneExtra`,
+ * `serverToolAllowance`, and `compacts` 2x).
+ */
+export function estimatedInputTokens(
+  run: RequestBodyRun,
+  parsed: Pick<ParsedRequest, "whole" | "conversationTextBytes">,
+  canonical: CanonicalRequest,
+): bigint {
+  const extraEst = estimatedTokensFromUtf8Bytes(BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0));
+  const t = run.facts.translation;
+  if (t !== null) {
+    return satAddU64(estimateCanonicalRequestInputTokens(t.contract), extraEst);
+  }
+  const sizing = run.admitting.continuationSizing;
+  if (sizing !== null) {
+    const base =
+      sizing.kind === "zdr_expanded"
+        ? sizing.estimatedInputTokens
+        : satAddU64(sizing.parentTokens, estimateCanonicalRequestInputTokens(canonical));
+    return satAddU64(base, extraEst);
+  }
+  const visible = estimateCanonicalRequestInputTokens(canonical);
+  const bodyEst = parsed.whole
+    ? satAddU64(visible, run.admitting.continuationFloor)
+    : satAddU64(satAddU64(visible, estimatedTokensFromUtf8Bytes(parsed.conversationTextBytes ?? 0n)), run.admitting.continuationFloor);
+  return satAddU64(bodyEst, extraEst);
+}
+
+/** Expected input token count for a candidate translated request before `run.facts.translation` is committed. */
+export function estimatedTranslatedInputTokens(run: RequestBodyRun, contract: CanonicalRequest): bigint {
+  const extraEst = estimatedTokensFromUtf8Bytes(BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0));
+  return satAddU64(estimateCanonicalRequestInputTokens(contract), extraEst);
 }
 
 /** The request's deadline: the end of its body plus the stream or the buffered total (`Plan::deadline`). */

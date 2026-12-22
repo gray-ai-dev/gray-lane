@@ -2091,7 +2091,7 @@ export {
 export * from "./utility-types.ts";
 export { BUFFERED, isBufferedPoint, type BufferedFigures, type BufferedPoint, type RecordedEstimate } from "@gray/perf-metrics";
 export { modeSourceOf, parseRoutingRequest, resolveRoutingParams, type ModeSource } from "./params.ts";
-export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, bandedFloor, congestionPriceCap, drawNumber, effectiveMetrics, effectiveWorkloadForRoute, excludesEveryRankedCandidate, exploreCandidates, explorePriceCap, failedConstraint, lnUtility, presetBandFloor, rankByUtility, rankedEstimate, relaxedFloor, routePreferenceOf, translatedForfeitsCache, workloadCost } from "./utility.ts";
+export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, bandedFloor, congestionPriceCap, drawNumber, drawsExploration, effectiveMetrics, effectiveWorkloadForRoute, excludesEveryRankedCandidate, exploreCandidates, explorePriceCap, failedConstraint, failureMultiplier, lnUtility, presetBandFloor, rankByUtility, rankedEstimate, relaxedFloor, routePreferenceOf, translatedForfeitsCache, workloadCost } from "./utility.ts";
 export { ACCOUNT_FAULT_GUARD_MAX, ACCOUNT_FAULT_GUARD_WINDOW, ACCOUNT_FAULT_MEMORY_ROUTES, AccountFaultMemory, accountFaultCounted, type AccountFaultVerdict } from "./account-fault-guard.ts";
 export { DECLINE_MEMORY_PER_ROUTE, DECLINE_MEMORY_ROUTES, DECLINE_WEIGHT_FLOOR, DECLINE_WEIGHT_STEP, DECLINE_WEIGHT_WINDOW_MS, DeclineMemory, declineDrawFactor } from "./decline-weight.ts";
 export {
@@ -2128,7 +2128,7 @@ export {
   type SoftCapacitySignal,
   type SoftCapacityState,
 } from "./soft-capacity.ts";
-export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, mergeDelta, recordFromJson, reviseEstimate, STALE_TPS_MS, summaryEstimateOf, summaryEstimateValid, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
+export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, idleDecayed, mergeDelta, recordFromJson, reviseEstimate, STALE_TPS_MS, summaryEstimateOf, summaryEstimateValid, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
 export { SessionStore, sessionKey, sessionRedraw, sessionSeed, type SessionRecord, type SessionRouteState } from "./session.ts";
 export { catalogOfficialPrice, catalogReferencePrice, hasOfficialPriceTimeOfDayOverrides, nextOfficialPriceWindowTransitionMs, officialReferencePricesOf, recordParamsOf, recordParamsWithinBounds, referencePricesOf, routingPolicyDocument, routingPolicyOf, routingPolicyOfText, tauOf, validateRoutePreferencePublish, type CatalogOfficialPriceOptions, type CatalogOfficialPricing, type CatalogOfficialPricingOverride, type CatalogPricing, type OfficialPriceOverrideAudit, type PolicyRead, type RoutePreferencePublishOptions } from "./policy.ts";
 export * from "./request-routing.ts";

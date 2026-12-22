@@ -4,7 +4,7 @@ import { countOnce, type CountResult } from "@gray/account";
 import { ApiError, ERROR_BODY_LIMIT, noCountStatus } from "@gray/errors";
 import { type Json, type JsonObject, get, parseStrictBytes } from "@gray/json";
 import type { LaneStackVendor, OfficialVendor } from "@gray/lane";
-import { EGRESS_CHECK_FAILED_CODE, PEER_GATE_REFUSED, PEER_PLAN_CODES, type PeerEndDto, type PeerHeadDto } from "@gray/lane-wire";
+import { EGRESS_CHECK_FAILED_CODE, EGRESS_RESTORED_MEDIA_CODE, PEER_GATE_REFUSED, PEER_PLAN_CODES, type PeerEndDto, type PeerHeadDto } from "@gray/lane-wire";
 import { countReply, countUpstreamPath, type Protocol } from "@gray/protocol";
 import type { KeyRateCount } from "../key-rate.ts";
 import type { LaneFailureCode } from "../lane/dispatch-reasons.ts";
@@ -172,7 +172,7 @@ export function countAgain(failed: { readonly status: number | null; readonly co
 }
 
 /** A hop's codes that a second call would meet again (`countAgain`). */
-const COUNT_FINAL_CODES: ReadonlySet<string> = new Set([...PEER_PLAN_CODES, PEER_GATE_REFUSED, EGRESS_CHECK_FAILED_CODE, "relay_declined", "peer_malformed", "peer_invalid"]);
+const COUNT_FINAL_CODES: ReadonlySet<string> = new Set([...PEER_PLAN_CODES, PEER_GATE_REFUSED, EGRESS_CHECK_FAILED_CODE, EGRESS_RESTORED_MEDIA_CODE, "relay_declined", "peer_malformed", "peer_invalid"]);
 
 /** No route that counts answered: 503, which the client's SDK asks again after a second, never the route's own words. */
 export const countUnavailable = (): ApiError => new ApiError(503, "count_tokens_unavailable").withRetryAfter(1n);

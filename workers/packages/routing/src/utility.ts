@@ -21,7 +21,7 @@ import {
   withinCongestionPriceCap,
   type CongestionMode,
 } from "./soft-capacity.ts";
-import { CONSTRAINTS, EXPLORE_MAX_PRICE_MULTIPLE, EXPLORE_MIN_AVAILABILITY, TRANSLATION_PENALTY_LN_U, TTFT_PERCENTILES } from "./utility-types.ts";
+import { CONGESTION_MIN_AVAILABILITY, CONSTRAINTS, EXPLORE_MAX_PRICE_MULTIPLE, TRANSLATION_PENALTY_LN_U, TTFT_PERCENTILES } from "./utility-types.ts";
 import type {
   Constraint,
   EffectiveMetrics,
@@ -292,11 +292,20 @@ export function effectiveWorkloadForRoute(workload: Workload, routeProtocol: str
     : workload;
 }
 
-/** `ln U` of a route (docs "Score"); a non-generative API or a unit price: price only. */
-export function lnUtility(price: RoutePrice, metrics: EffectiveMetrics, params: RoutingParams, generative: boolean, workload: Workload = params.workload): number {
+/**
+ * What failures make a route's workload cost count as, `1 + κ × (1 − A) / A` (docs "Score", 2026-12-22): `(1 − A) / A` is
+ * the failed attempts per answered one, each costing κ workloads. 1 at κ = 0 or without failures. `availability` is
+ * above 0, as the prior always holds a success (`prior_failures` below `prior_records`).
+ */
+export function failureMultiplier(availability: number, kappa: number): number {
+  return kappa === 0 ? 1 : 1 + (kappa * (1 - availability)) / availability;
+}
+
+/** `ln U` of a route (docs "Score"), failures priced at `kappa` (the policy's κ); a non-generative API or a unit price: price only. */
+export function lnUtility(price: RoutePrice, metrics: EffectiveMetrics, params: RoutingParams, generative: boolean, kappa: number, workload: Workload = params.workload): number {
   const cost = workloadCost(price, workload);
   if (price.meter === "units") return -Math.log(Math.max(cost, COST_FLOOR_USD));
-  const cEff = Math.max(cost + (1 - metrics.availability) * params.failureCostUsd, COST_FLOOR_USD);
+  const cEff = Math.max(cost * failureMultiplier(metrics.availability, kappa) + (1 - metrics.availability) * params.failureCostUsd, COST_FLOOR_USD);
   let lnU = -Math.log(cEff);
   if (generative && params.alpha !== 0) {
     const tps = params.maxUsefulTps === null ? metrics.tps : Math.min(metrics.tps, params.maxUsefulTps);
@@ -520,7 +529,7 @@ function score(input: UtilityInput): Scored[] {
     const metrics = metricsOf(route, start, rules, input.feedAvailable);
     const routeWorkload = effectiveWorkloadForRoute(params.workload, route.protocol, clientProtocol);
     const facts: Facts = { metrics, presetBandFloor: input.presetBandFloor ?? null, cost: workloadCost(route.price, routeWorkload), unit: route.price.meter === "units", reference, contextTokens: input.contextTokens };
-    const baseLnU = preferred(lnUtility(route.price, metrics, params, input.generative, routeWorkload), input.policy, route, input.nowMs);
+    const baseLnU = preferred(lnUtility(route.price, metrics, params, input.generative, input.policy.failureCostKappa, routeWorkload), input.policy, route, input.nowMs);
     return {
       route,
       facts,
@@ -550,6 +559,12 @@ export interface Prepared {
   /** The check that left each of them out, if one did. */
   readonly excluded: readonly (Check | null)[];
   readonly outcome: Outcome;
+  /**
+   * The routes the preset's own availability floor alone left out (`UtilityInput.floorIsPreset`; they pass every other
+   * check), in canonical order: none of the request's candidates, but exploration may draw them, or a route that failed
+   * would wait for time alone to win its traffic back. Empty unless some route passed.
+   */
+  readonly pastFloor: readonly number[];
 }
 
 /** The candidates scored, then the checks in their order, each over what the previous left. */
@@ -557,7 +572,7 @@ export function prepare(input: UtilityInput): Prepared {
   const params = input.params;
   const scored = score(input);
   const excluded: (Check | null)[] = scored.map(() => null);
-  if (params.maxPriceMultiple !== null && input.reference === null) return { scored, excluded, outcome: { kind: "no_reference" } };
+  if (params.maxPriceMultiple !== null && input.reference === null) return { scored, excluded, outcome: { kind: "no_reference" }, pastFloor: [] };
   let alive = scored.map((_, i) => i);
   for (const check of checks(params, input.generative, input.feedAvailable)) {
     const kept: number[] = [];
@@ -574,11 +589,30 @@ export function prepare(input: UtilityInput): Prepared {
         const value = judged(scored[i]!.facts, check);
         if (value !== null) best = best === null ? value : isFloor(check) ? Math.max(best, value) : Math.min(best, value);
       }
-      return { scored, excluded, outcome: { kind: "emptied", check, best } };
+      return { scored, excluded, outcome: { kind: "emptied", check, best }, pastFloor: [] };
     }
     alive = kept;
   }
-  return { scored, excluded, outcome: { kind: "passed", alive } };
+  const others = checks(params, input.generative, input.feedAvailable).filter((check) => check.kind !== "min_availability");
+  const pastFloor = input.floorIsPreset === true ? scored.flatMap((s, i) => (excluded[i]?.kind === "min_availability" && others.every((check) => passes(s.facts, check)) ? [i] : [])) : [];
+  return { scored, excluded, outcome: { kind: "passed", alive }, pastFloor };
+}
+
+/**
+ * The routes exploration may draw from beside a group's band (docs "Draw and order" 5), in canonical order: those outside
+ * W, and those of the group's meter that only the preset's floor left out (`Prepared.pastFloor`); no translated route
+ * while a native one leads. `exploreCandidates` then holds them to the price cap.
+ */
+export function explorePool(groupBand: Band, pastFloor: readonly number[], scored: readonly Scored[], clientProtocol: string | undefined): readonly number[] {
+  const unit = scored[groupBand.window[0]![0]]!.facts.unit;
+  const pool = [...groupBand.outside, ...pastFloor.filter((i) => scored[i]!.facts.unit === unit)].sort((a, b) => a - b);
+  return groupBand.nativeLed === true ? pool.filter((i) => scored[i]!.route.protocol === clientProtocol) : pool;
+}
+
+/** Whether a request ranked with `input`'s policy and seeds draws exploration at all, session and candidates aside: known before it is ranked, so its hold can be sized for the route. */
+export function drawsExploration(input: Pick<UtilityInput, "policy" | "seed" | "exploreSeed">): boolean {
+  const share = input.policy.unselectedShare;
+  return share > 0 && drawNumber(input.exploreSeed ?? input.seed, "unselected") < share;
 }
 
 /**
@@ -701,7 +735,7 @@ export function band(group: readonly number[], scored: readonly Scored[], policy
 
 /**
  * Congestion-priced band for `group`: applies `-CONGESTION_MAX_PENALTY * p_decline` to each eligible route's `lnU`
- * before windowing, enforces the 1.25x spillover price cap and `EXPLORE_MIN_AVAILABILITY` floor for outside-`W_base`
+ * before windowing, enforces the 1.25x spillover price cap and `CONGESTION_MIN_AVAILABILITY` floor for outside-`W_base`
  * routes, preserves Sybil 1-share-per-operator weighting, and reserves a per-operator water-filling trickle floor
  * (`operatorTrickleFloor`) for every operator in `W_base` so no base route ever starves.
  */
@@ -736,7 +770,7 @@ function congestedBand(
       sessionDeclined: congestion.sessionDeclined,
       inBaseWindow: false,
       withinCongestionPriceCap: withinCongestionPriceCap(s.facts.cost, baseAnchorCost, COST_FLOOR_USD, PRICE_OVERFLOW_BOUNDARY_SLACK),
-      meetsAvailabilityFloor: !congestion.feedAvailable || s.facts.metrics.availability >= EXPLORE_MIN_AVAILABILITY,
+      meetsAvailabilityFloor: !congestion.feedAvailable || s.facts.metrics.availability >= CONGESTION_MIN_AVAILABILITY,
     });
     if (allowed) eligibleForEff.push(i);
   }
@@ -928,7 +962,7 @@ interface GroupOrder {
   readonly lnMax: number;
   /** The unselected share moved a route to its head. */
   readonly unselected: boolean;
-  /** When `unselected`: the in-window pick the draw had put first, and the price cap exploration applied against it. */
+  /** When `unselected`: the base window's pick (no congestion spillover route), and the price cap exploration applied against it. */
   readonly explore: UtilityExploreEvidence | null;
   /** When congestion spillover admitted outside-`W_base` routes: explicit spillover attribution. */
   readonly spillover: UtilitySpilloverEvidence | null;
@@ -944,42 +978,30 @@ export function explorePriceCap(anchorCost: number): number {
 }
 
 /**
- * Outside-window routes eligible for guarded exploration relative to the drawn in-W route's workload cost `anchorCost`
- * (2026-12-17):
- * - Customer workload cost `<= max(anchorCost, COST_FLOOR_USD) * EXPLORE_MAX_PRICE_MULTIPLE * (1 + PRICE_OVERFLOW_BOUNDARY_SLACK)` (1.05x).
- * - When `feedAvailable` is true, effective availability `>= EXPLORE_MIN_AVAILABILITY` (0.80).
- * Weighted by one share per operator (the operator's highest `drawFactor` among its eligible outside routes, split
- * equally across them) so multi-endpoint operators cannot capture extra exploration traffic.
+ * Outside-window routes eligible for exploration against the workload cost `anchorCost` of the request's normal pick (docs
+ * "Draw and order" 5, 2026-12-22; the first drawn of the base window, never a congestion spillover route): every route whose circuit is closed and whose customer workload cost is within
+ * `explorePriceCap(anchorCost)`. A new, a recovering and a backup route count alike: neither a route's record nor its
+ * relay's recent declines weigh here, so a route is won back without anyone acting. One equal share per operator, split
+ * equally across its eligible routes, so an operator gains nothing by listing more endpoints.
  */
-export function exploreCandidates(
-  outside: readonly number[],
-  anchorCost: number,
-  scored: readonly Scored[],
-  feedAvailable: boolean,
-): readonly (readonly [index: number, weight: number])[] {
+export function exploreCandidates(outside: readonly number[], anchorCost: number, scored: readonly Scored[]): readonly (readonly [index: number, weight: number])[] {
   const priceCap = explorePriceCap(anchorCost);
   const eligible: number[] = [];
   for (const i of outside) {
     const s = scored[i]!;
-    if (!Number.isFinite(s.facts.cost) || s.facts.cost > priceCap) continue;
-    if (feedAvailable && s.facts.metrics.availability < EXPLORE_MIN_AVAILABILITY) continue;
+    if (s.route.open || !Number.isFinite(s.facts.cost) || s.facts.cost > priceCap) continue;
     eligible.push(i);
   }
-  if (eligible.length === 0) return [];
-  const operators = new Map<string, readonly [max: number, routes: number]>();
-  for (const i of eligible) {
-    const operator = scored[i]!.route.operator;
-    const [max, routes] = operators.get(operator) ?? ([0, 0] as const);
-    operators.set(operator, [Math.max(max, scored[i]!.drawFactor), routes + 1]);
-  }
-  return eligible.map((i) => {
-    const [max, routes] = operators.get(scored[i]!.route.operator)!;
-    return [i, max / routes] as const;
-  });
+  const routesByOperator = new Map<string, number>();
+  for (const i of eligible) routesByOperator.set(scored[i]!.route.operator, (routesByOperator.get(scored[i]!.route.operator) ?? 0) + 1);
+  return eligible.map((i) => [i, 1 / routesByOperator.get(scored[i]!.route.operator)!] as const);
 }
 
-/** One meter group's order (its routes in canonical order): W drawn by weight, the routes outside by score, then guarded exploration. */
-function orderGroup(group: readonly number[], scored: readonly Scored[], input: UtilityInput, routes: Evidence["routes"]): GroupOrder {
+/**
+ * One meter group's order (its routes in canonical order): W drawn by weight, the routes outside by score, then
+ * exploration, which may put a route of `pastFloor` at the head; that route is then a candidate, no longer excluded.
+ */
+function orderGroup(group: readonly number[], pastFloor: readonly number[], scored: readonly Scored[], input: UtilityInput, routes: Evidence["routes"]): GroupOrder {
   const groupBand = band(group, scored, input.policy, bandCongestionOf(input), input.clientProtocol);
   for (const [i] of groupBand.window) routes[i]!.inWindow = true;
   const order = draw(groupBand.window, input.seed);
@@ -989,13 +1011,14 @@ function orderGroup(group: readonly number[], scored: readonly Scored[], input: 
 
   let unselected = false;
   let explore: UtilityExploreEvidence | null = null;
-  if (unselectedChance(input.policy, input.sessionHit, groupBand.outside.length) > 0 && order.length > 0) {
-    const anchor = scored[order[0]!]!;
-    const exploreOutside = groupBand.nativeLed === true ? groupBand.outside.filter((i) => scored[i]!.route.protocol === input.clientProtocol) : groupBand.outside;
-    const pool = exploreCandidates(exploreOutside, anchor.facts.cost, scored, input.feedAvailable);
-    const chance = unselectedChance(input.policy, input.sessionHit, pool.length);
+  if (!input.sessionHit && order.length > 0 && drawsExploration(input)) {
+    // The cap is against the pick the request has without congestion spillover: the first of the draw from the base window.
+    // A spillover route may itself cost 1.25x of that window, and a cap against it would compound to 1.56x.
+    const spilled = new Set(groupBand.spillover ?? []);
+    const anchor = scored[order.find((i) => !spilled.has(i))!]!;
+    const pool = exploreCandidates(explorePool(groupBand, pastFloor, scored, input.clientProtocol), anchor.facts.cost, scored);
     const exploreSeed = input.exploreSeed ?? input.seed;
-    if (chance > 0 && drawNumber(exploreSeed, "unselected") < chance) {
+    if (pool.length > 0) {
       let total = 0;
       for (const [, weight] of pool) total += weight;
       const target = drawNumber(exploreSeed, "unselected:pick") * total;
@@ -1008,7 +1031,9 @@ function orderGroup(group: readonly number[], scored: readonly Scored[], input: 
           break;
         }
       }
-      order.splice(order.indexOf(pick), 1);
+      const held = order.indexOf(pick);
+      if (held >= 0) order.splice(held, 1);
+      else routes[pick]!.excludedBy = null;
       order.unshift(pick);
       unselected = true;
       explore = { pickKey: anchor.route.key, pickCost: anchor.facts.cost, cap: explorePriceCap(anchor.facts.cost) };
@@ -1107,7 +1132,7 @@ export function presetBandFloor(input: UtilityInput, resting: (key: string) => b
 
 export function rankByUtility(input: UtilityInput): UtilityResult {
   const params = input.params;
-  const { scored, excluded: exclusions, outcome } = prepare(input);
+  const { scored, excluded: exclusions, outcome, pastFloor } = prepare(input);
   const excluded = Object.fromEntries(CONSTRAINTS.map((c) => [c, 0])) as Record<Constraint, number>;
   const evidence: Evidence = {
     candidates: scored.length,
@@ -1137,7 +1162,7 @@ export function rankByUtility(input: UtilityInput): UtilityResult {
   const order: number[] = [];
   for (const group of meterGroups(alive, scored)) {
     if (group.length === 0) continue;
-    const ranked = orderGroup(group, scored, input, evidence.routes);
+    const ranked = orderGroup(group, pastFloor, scored, input, evidence.routes);
     if (order.length === 0) {
       evidence.window = ranked.window;
       evidence.lnUMax = ranked.lnMax;
@@ -1147,5 +1172,6 @@ export function rankByUtility(input: UtilityInput): UtilityResult {
     }
     order.push(...ranked.order);
   }
+  evidence.excluded.min_availability = evidence.routes.filter((r) => r.excludedBy === "min_availability").length;
   return { ok: true, order: order.map((i) => scored[i]!.route.key), evidence };
 }

@@ -482,6 +482,8 @@ export interface StackFeedAttempt {
     readonly toolsUrlSubfields?: true;
     /** True when Gray's own S18 check failed on the call (`check_failed`): the relay's body was never judged. */
     readonly checkFailed?: true;
+    /** True when the call was refused for an earlier turn's media the relay sent by address (`restored_media`). */
+    readonly restoredMedia?: true;
   } | null;
   /**
    * The `response` record. `stream` is egress's own decision whether it digests the answer event by event
@@ -825,6 +827,7 @@ export class StackFeed {
         const toolClass = refusedToolClassOf(get(record, "tool_class"));
         const toolsUrlSubfields = get(record, "tools_url_subfields") === true;
         const checkFailed = get(record, "check_failed") === true;
+        const restoredMedia = get(record, "restored_media") === true;
         attempt.refused = {
           code: str(get(record, "code")),
           path: path === undefined ? null : str(path),
@@ -839,6 +842,7 @@ export class StackFeed {
           ...(toolClass === undefined ? {} : { toolClass }),
           ...(toolsUrlSubfields ? { toolsUrlSubfields: true as const } : {}),
           ...(checkFailed ? { checkFailed: true as const } : {}),
+          ...(restoredMedia ? { restoredMedia: true as const } : {}),
         };
         attempt.class = attemptClass(get(record, "class"));
         attempt.endedAt = this.#clock();
@@ -1345,6 +1349,8 @@ export class StackCall {
   #feedReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   #container: ReadableStreamDefaultReader<Uint8Array> | null = null;
   #closing: Promise<void> | null = null;
+  /** `close` cancelled the read of the container's answer. */
+  #containerCancelled = false;
   /** The container was sent the rid: from then on it may make vendor calls (S32). */
   #relayCalled = false;
   /** Why the entry ended the container's call before its answer (the queue bound, egress's budget, the end bound). */
@@ -1716,6 +1722,15 @@ export class StackCall {
   }
 
   /**
+   * Egress refused the rid's calls only for an earlier turn's media the relay sent by address (`restored_media`). Beside
+   * any other refusal of the relay's change, that one decides. Read after `close`, of a call that ended `not_dialed`.
+   */
+  get egressRefusedRestoredMedia(): boolean {
+    const refused = [...this.feed.attempts.values()].filter((attempt) => isEgressRelayChangeRefusal(attempt.refused?.code) && attempt.refused?.checkFailed !== true);
+    return refused.length > 0 && refused.every((attempt) => attempt.refused?.restoredMedia === true);
+  }
+
+  /**
    * Why this call's record of vendor attempts is incomplete (S26 `relay_stack.feed_incomplete`), read
    * after `close`: the container had the rid, so egress may have accepted calls, and the feed did not
    * reach `done` (a refused record, or a feed that ended or was given up first). Null when the record is
@@ -1837,7 +1852,10 @@ export class StackCall {
     const ended = this.registered ? this.#endRid() : null;
     if (ended !== null) await ended.tried;
     this.#relayAbort.abort("entry_closed");
-    await this.#container?.cancel().catch(() => {});
+    if (this.#container !== null) {
+      this.#containerCancelled = true;
+      await this.#container.cancel().catch(() => {});
+    }
     if (ended !== null) {
       await ended.done;
       const until = this.#input.clock() + this.#input.settleMs;
@@ -2230,7 +2248,8 @@ export class StackCall {
     if (target === undefined || target.body === null || target.response === null) throw new StackFaultError({ by: "relay", why: "body_unrecorded" });
     const digest = stackBodyDigest(bytes);
     if (target.body.digest !== digest) {
-      this.#unmatchedBody = digest;
+      // A read `close` cancelled ends as `done` too, so this may be the vendor's body cut short: no proof of a change.
+      if (!this.#containerCancelled) this.#unmatchedBody = digest;
       throw new StackFaultError({ by: "relay", why: "body_mismatch" });
     }
     this.served = target;

@@ -15,7 +15,8 @@ export const ACCOUNT_BLOCK_DEFERRAL_PREFIX = "account-block-deferral-v1/";
 export const TRAFFIC_RENEWAL_PREFIX = "traffic-renewal-v1/";
 /**
  * `INCONCLUSIVE_HOLD_MARKER`: the evaluator version marker of a pass held in force through a check that got no verdict
- * (console verification/records.ts `recordEvaluatorReport`). It goes after the carry prefixes of the record it holds,
+ * (console verification/records.ts `recordEvaluatorReport`), or one that failed as part of a suspected batch
+ * (`batchHeldVersion`). It goes after the carry prefixes of the record it holds,
  * so every reader of those prefixes reads a hold as the record it holds.
  */
 export const INCONCLUSIVE_HOLD_MARKER = "inconclusive-hold-v1/";
@@ -40,6 +41,29 @@ export function heldVersion(version: string): string {
   const rest = uncarried(version);
   if (rest.startsWith(INCONCLUSIVE_HOLD_MARKER)) return version;
   return `${version.slice(0, version.length - rest.length)}${INCONCLUSIVE_HOLD_MARKER}${rest}`;
+}
+
+/** The refusals a batch of failed checks can share (console verification/batch-fail.ts): 401 or 403, and any other 4xx. */
+export type BatchFailClass = "unauthorized" | "rejected";
+const BATCH_TAG = /^batch-(unauthorized|rejected)\//;
+
+/** The evaluator version of a pass held through a failed check of a batch: a hold's, with the batch's class after the marker. */
+export function batchHeldVersion(version: string, failure: BatchFailClass): string {
+  const held = heldVersion(version);
+  const at = held.indexOf(INCONCLUSIVE_HOLD_MARKER) + INCONCLUSIVE_HOLD_MARKER.length;
+  return `${held.slice(0, at)}batch-${failure}/${held.slice(at).replace(BATCH_TAG, "")}`;
+}
+
+/** The class of the batch `version` names a pass as held for, or null. */
+export function batchHoldClass(version: string): BatchFailClass | null {
+  const rest = uncarried(version);
+  if (!rest.startsWith(INCONCLUSIVE_HOLD_MARKER)) return null;
+  return (BATCH_TAG.exec(rest.slice(INCONCLUSIVE_HOLD_MARKER.length))?.[1] as BatchFailClass | undefined) ?? null;
+}
+
+/** `version`, a hold's, without its marker and the batch it names. */
+export function unheldVersion(version: string): string {
+  return version.startsWith(INCONCLUSIVE_HOLD_MARKER) ? version.slice(INCONCLUSIVE_HOLD_MARKER.length).replace(BATCH_TAG, "") : version;
 }
 
 /** `Deferral::carried`: whether `evaluatorVersion` names a record a deferral of any kind carried. */

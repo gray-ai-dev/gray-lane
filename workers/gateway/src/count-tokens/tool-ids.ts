@@ -61,6 +61,7 @@ export async function resolveToolIds(
     scrubbed: [],
     itemReferences: [],
     opaqueProviderState: false,
+    accountBoundState: false,
   };
   const refused = await run.toolIds.resolve({
     protocol: run.protocol,

@@ -330,6 +330,24 @@ export function quoteLongContextThreshold(
 }
 
 /**
+ * Resolves the expected customer-facing generation price of `quote` strictly at `pricedAtMs` for
+ * `(serviceTier, expectLongContext)`. Used for routing utility ranking, price-overflow guards,
+ * session comparisons, and `max_price` filtering; credit-hold bounding uses `holdGenerationPriceOf`
+ * so the hold still covers worst-case long-context or service-tier downgrade outcomes.
+ */
+export function routingGenerationPriceOf(
+  quote: SupplierQuote,
+  feeBps: number,
+  serviceTier: ServiceTierName | null,
+  expectLongContext: boolean,
+  pricedAtMs: number,
+): PricedQuote | undefined {
+  const effective = effectiveSupplierQuote(quote, serviceTier, expectLongContext, pricedAtMs);
+  if (effective === undefined) return undefined;
+  return generationPriceOf(effective, feeBps, pricedAtMs);
+}
+
+/**
  * Resolves the hold-sizing generation price of `quote` strictly at the single pricing instant `pricedAtMs`
  * for `(serviceTier, mayHitLongContext)`:
  * - Never spans multiple time windows (no cross-window max hold), because admission and settlement

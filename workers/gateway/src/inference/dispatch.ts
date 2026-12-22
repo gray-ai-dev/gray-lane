@@ -23,7 +23,7 @@ import type { RequestOutcome } from "../sinks.ts";
 import { type BufferedAnswerRun, buffered } from "./answer-buffered.ts";
 import { answerLimit, fail, prime, relay } from "./answer.ts";
 import { providerRef } from "./attempt-pure.ts";
-import { commit, endAttempt, noteFollowed, reject } from "./attempt.ts";
+import { commit, endAttempt, endLeft, noteFollowed, reject } from "./attempt.ts";
 import { type DispatchEnvRun, dispatchEnv, dispatchPlan, releaseUnusedHead, streamTimers } from "./dispatch-env.ts";
 import { laneTap, openAttempt } from "./send.ts";
 import { peerUncommitted, relayChangeAnswer, stackPassthrough, stackVendorAnswered } from "./stack-peer.ts";
@@ -35,6 +35,7 @@ import { laneReceiptHeader } from "./lane-receipt.ts";
 import { droppedHeader, record, unserved } from "./record.ts";
 import { requestDeadline } from "./request-body.ts";
 import { outputsNonText } from "./settle-pure.ts";
+import { laneTranslatedContinuationEnabled } from "./zdr.ts";
 
 const encoder = new TextEncoder();
 
@@ -72,7 +73,16 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch): Promise<M
   const head = { permit: o.head };
   if (!run.facts.stream) return bufferedLoop(run, d, o, prepared, answering, deadline, answerDeadline, head, buildNative);
   const translation = run.facts.translation;
-  const stage = pool !== null ? null : translation === null ? null : translation.stage(translation.context(generatedIdSeed(run.requestId), BigInt(Math.floor(clock() / 1000)), answering.model));
+  const stage =
+    pool !== null
+      ? null
+      : translation === null
+        ? null
+        : translation.stage(
+            translation.context(generatedIdSeed(run.requestId), BigInt(Math.floor(clock() / 1000)), answering.model, {
+              mintResponseId: laneTranslatedContinuationEnabled(run),
+            }),
+          );
   // A forwarded Responses stream gives the client each call's complete arguments where its argument
   // deltas differ from them (the relay's repair); a translation of one gives the client each call
   // from its complete arguments alone, so its fragments are nothing a client reads (`relay_gated`).
@@ -265,7 +275,16 @@ export function prepare(run: DispatchRun, o: Dispatch): Prepared {
   } catch {
     // serde_json's own output always locates; a body that does not is sent as written below.
   }
-  return { protocol: t.upstream, value: t.body, body, layout, overlay: new Overlay(), contract: run.deps.gate.contract({ request: t.contract, body: t.body }), stores: false, removals: [] };
+  return {
+    protocol: t.upstream,
+    value: t.body,
+    body,
+    layout,
+    overlay: new Overlay(),
+    contract: run.deps.gate.contract({ request: t.contract, body: t.body }),
+    stores: run.lane?.continuation !== undefined && run.protocol === "open_ai_responses" ? storesContinuation(run.protocol, o.parsed.value) : false,
+    removals: [],
+  };
 }
 
 /**
@@ -329,7 +348,9 @@ export function answeringOf(run: DispatchRun, o: Dispatch, prepared: Prepared): 
     continuationFloor,
     carriedInputTokens:
       o.canonical.protocol === "open_ai_responses"
-        ? continuationFloor + (o.parsed.whole ? responsesCarriedInputTokens(o.canonical, hasInstructions(o.parsed.value)) : 0n)
+        ? run.zdr.laneTranslatedExpansion?.changed && run.zdr.laneTranslatedCanonical !== null
+          ? responsesCarriedInputTokens(run.zdr.laneTranslatedCanonical, hasInstructions(run.zdr.laneTranslatedExpansion.expandedValue))
+          : continuationFloor + (o.parsed.whole ? responsesCarriedInputTokens(o.canonical, hasInstructions(o.parsed.value)) : 0n)
         : 0n,
     protocol: prepared.protocol,
     contract: prepared.contract,
@@ -384,7 +405,11 @@ export async function primedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, p
       const attemptStage = mixed
         ? attemptTranslation === null
           ? null
-          : attemptTranslation!.stage(attemptTranslation!.context(generatedIdSeed(run.requestId), BigInt(Math.floor(run.deps.clock() / 1000)), attemptAnswering.model))
+          : attemptTranslation!.stage(
+              attemptTranslation!.context(generatedIdSeed(run.requestId), BigInt(Math.floor(run.deps.clock() / 1000)), attemptAnswering.model, {
+                mintResponseId: laneTranslatedContinuationEnabled(run),
+              }),
+            )
         : undefined;
       const attemptFragments: FragmentUse = mixed
         ? attemptStage !== null && attemptStage !== undefined
@@ -404,7 +429,7 @@ export async function primedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, p
         run.answer.leftUnread = true;
         run.answer.leftBeforeFinal = true;
         sent.attempt.controller.abort("client_left_unread");
-        endAttempt(run, sent.attempt, { kind: "not_counted", reason: "client_left" }, true, "client_left_unread");
+        endLeft(run, sent.attempt, "client_left_unread", !primed.answered);
         return { kind: "stopped", stop: "client_left" };
       }
       if (primed.kind === "final") {

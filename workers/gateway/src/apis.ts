@@ -356,7 +356,21 @@ export class ModelApiRun implements ApiRunCore {
     return this.protocol === "open_ai_videos" ? "video" : "completion";
   }
 
-  async serve(): Promise<Response> {
+  /**
+   * The request's answer. workerd cancels a handler whose client is gone with whatever it waits for, so the whole of it
+   * runs under `waitUntil` too, as inference.ts `serve` does: its hold and permit are given back and
+   * its record is written after its client left.
+   */
+  serve(): Promise<Response> {
+    const serving = this.answer();
+    this.ctx.waitUntil(serving.then(
+      () => undefined,
+      () => undefined,
+    ));
+    return serving;
+  }
+
+  private async answer(): Promise<Response> {
     try {
       return named(this, await served(this));
     } catch (error) {

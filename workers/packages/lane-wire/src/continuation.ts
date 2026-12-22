@@ -126,11 +126,13 @@ export const continuationBindRequestSchema = z
     has_media: z.boolean().optional(),
     /** Hidden-context lower bound (A-28); an older bridge refuses it and the entry binds again without it. */
     context_floor: uintSchema.optional(),
+    /** Opt-in to receive `conflicts` count on the bind answer; omitted by older entries with strict answer schemas. */
+    include_conflicts: z.literal(true).optional(),
   })
   .strict();
 export type ContinuationBindRequestDto = z.infer<typeof continuationBindRequestSchema>;
 
-export const continuationBindAnswerSchema = z.object({ bound: uintSchema, failed: uintSchema }).strict();
+export const continuationBindAnswerSchema = z.object({ bound: uintSchema, failed: uintSchema, conflicts: uintSchema.optional() }).strict();
 export type ContinuationBindAnswerDto = z.infer<typeof continuationBindAnswerSchema>;
 
 /** One reference kind (`@gray/continuation`'s `ReferenceKind`). */
@@ -253,6 +255,7 @@ export function continuationBindRequestDtoOf(input: {
   readonly parentTokens?: number;
   readonly hasMedia?: boolean;
   readonly contextFloor?: number;
+  readonly includeConflicts?: boolean;
 }): ContinuationBindRequestDto {
   return checked(continuationBindRequestSchema, {
     workspace_id: input.workspaceId,
@@ -267,13 +270,23 @@ export function continuationBindRequestDtoOf(input: {
     ...(input.parentTokens === undefined ? {} : { parent_tokens: asBigint(input.parentTokens, "parent_tokens") }),
     ...(input.hasMedia === undefined ? {} : { has_media: input.hasMedia }),
     ...(input.contextFloor === undefined ? {} : { context_floor: asBigint(input.contextFloor, "context_floor") }),
+    ...(input.includeConflicts === true ? { include_conflicts: true as const } : {}),
   });
 }
 
-export function continuationBindAnswerDtoOf(result: { readonly bound: number; readonly failed: number }): ContinuationBindAnswerDto {
-  return { bound: asBigint(result.bound, "bound"), failed: asBigint(result.failed, "failed") };
+export function continuationBindAnswerDtoOf(result: { readonly bound: number; readonly failed: number; readonly conflicts?: number }): ContinuationBindAnswerDto {
+  return {
+    bound: asBigint(result.bound, "bound"),
+    failed: asBigint(result.failed, "failed"),
+    ...(result.conflicts !== undefined && result.conflicts > 0 ? { conflicts: asBigint(result.conflicts, "conflicts") } : {}),
+  };
 }
 
-export function continuationBoundOf(dto: ContinuationBindAnswerDto): { readonly bound: number; readonly failed: number } {
-  return { bound: asNumber(dto.bound, "bound"), failed: asNumber(dto.failed, "failed") };
+export function continuationBoundOf(dto: ContinuationBindAnswerDto): { readonly bound: number; readonly failed: number; readonly conflicts?: number } {
+  const conflicts = dto.conflicts === undefined ? undefined : asNumber(dto.conflicts, "conflicts");
+  return {
+    bound: asNumber(dto.bound, "bound"),
+    failed: asNumber(dto.failed, "failed"),
+    ...(conflicts !== undefined && conflicts > 0 ? { conflicts } : {}),
+  };
 }

@@ -756,7 +756,8 @@ func (v *vm) serveList(w http.ResponseWriter, _ *http.Request) {
 }
 
 // serveAttest is attest mode for an entry (§3.3 step 1): the report fetched without TLS verification, with the
-// leaf's SPKI the VM saw in x-gray-peer-spki. Only the nonce reaches the entry. `addr`, optional, is the direct
+// leaf's SPKI the VM saw in x-gray-peer-spki. Only the nonce and the lane's proof of who asks (x-gray-peer-attest, which
+// the entry checks) reach the entry. `addr`, optional, is the direct
 // address the table carries for the entry, dialed as dialEntry dials it; x-gray-peer-addr names the address used.
 func (v *vm) serveAttest(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("entry")
@@ -778,6 +779,9 @@ func (v *vm) serveAttest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		refuse(w, http.StatusBadRequest, codeRouteRefused)
 		return
+	}
+	if proof := r.Header.Get(headerAttest); proof != "" {
+		req.Header.Set(headerAttest, proof)
 	}
 	var dialed string
 	resp, err := v.entryClient("", name, v.directAddr(name, given), nil, &observed, &dialed).Do(req)

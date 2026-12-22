@@ -43,6 +43,12 @@ export interface ResponseContext {
    * non-stream and streaming Responses answers render `custom_tool_call` items and unwrap `{"input": "..."}`.
    */
   readonly customTools?: ReadonlySet<string>;
+  /**
+   * When true, mints a Responses answer's top-level `id` (`resp_<idSeed(ctx)>`) solely from the
+   * entry's own random `requestId` seed instead of the upstream's `id`, so untrusted or duplicate
+   * upstream ids never collide in sealed continuation storage.
+   */
+  readonly mintResponseId?: boolean;
 }
 
 function upstream(param: string): Refusal {
@@ -483,7 +489,7 @@ export function renderResponse(client: Protocol, upstreamProtocol: Protocol, r: 
       });
       const [status, incomplete] = renderResponsesFinish(r.finish);
       return {
-        id: nativeId("resp_", id, ctx),
+        id: ctx.mintResponseId === true ? `resp_${seed}` : nativeId("resp_", id, ctx),
         object: "response",
         created_at: ctx.created,
         status,

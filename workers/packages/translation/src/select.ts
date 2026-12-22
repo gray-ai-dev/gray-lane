@@ -19,6 +19,7 @@ import {
   ProtocolError,
   Refusal,
   type ResponseContext,
+  TRANSLATED_BODY_MAX_BYTES,
   type TranslatedRequest,
   applyOutputCap,
   checkRequest,
@@ -63,12 +64,12 @@ export function protocolTitle(protocol: Protocol): string {
 }
 
 /**
- * Default serialized size ceiling for a translated upstream request body (4 MiB, matching
- * `@gray/config`'s `BODY_PARSE_MAX_BYTES` default): a client body under 4 MiB can expand past
+ * Default serialized size ceiling for a translated upstream request body (4 MiB, defined in
+ * `@gray/protocol` and shared with `gray-client`): a client body under 4 MiB can expand past
  * 4 MiB when translated into another protocol, which must still be refused with 413
  * `request_body_limit` before serializing or forwarding inside a Worker isolate.
  */
-export const TRANSLATED_BODY_MAX_BYTES = 4n * 1024n * 1024n;
+export { TRANSLATED_BODY_MAX_BYTES };
 
 /**
  * 413 `request_body_limit` for a request whose translation for `upstream` exceeds either Gray's
@@ -217,7 +218,7 @@ export class Translation {
   }
 
   /** What generated ids and labels in the client answer take: the request id, now in Unix seconds, the model. */
-  context(requestId: string, createdSeconds: bigint, model: string): ResponseContext {
+  context(requestId: string, createdSeconds: bigint, model: string, options?: { readonly mintResponseId?: boolean }): ResponseContext {
     return {
       requestId,
       created: createdSeconds < 0n ? 0n : createdSeconds,
@@ -225,6 +226,7 @@ export class Translation {
       streamUsage: this.streamUsage,
       ...(this.toolNamespaces === undefined ? {} : { toolNamespaces: this.toolNamespaces }),
       ...(this.customTools === undefined ? {} : { customTools: this.customTools }),
+      ...(options?.mintResponseId === true ? { mintResponseId: true } : {}),
     };
   }
 

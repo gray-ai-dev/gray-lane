@@ -3,14 +3,14 @@ package main
 // Relay changes (docs/relay-request-changes.md, owner 2026-11-02). What the relay's software does with a request is
 // the relay's business: a forwarded body may differ from the customer's anywhere except the members that keep a
 // customer protection (the kept limits below), and a call's headers carry the relay's own values except the names
-// that would add a credential or switch the account (P6) or that egress itself must write (P5). Egress no longer refuses such a difference; it
+// that would add a credential or switch the account (P6) or that egress itself must write (P5). Egress does not refuse such a difference; it
 // describes it, and the description goes into the `attempt` record as `changed` and from there into the receipt
 // (`relay_stack.changed`). It does so only for a rid whose RewriteSpec says `relay_changes: true`, which the entry
 // sets when it writes that event: no change is ever accepted that the receipt would not describe. Without it (a
 // customer who chose relays that change nothing) the body is checked against the spec alone and the vendor gets
 // Gray's own header set (S32, S32a).
 //
-// The kept limits of the body, each a refusal at its path as before:
+// The kept limits of the body, each a refusal at its path:
 //
 //   - P3 model: `/model` is the route's upstream model (the RewriteSpec's model rule), and `/models` is only
 //     removed, so no fallback list reaches the vendor;
@@ -22,10 +22,13 @@ package main
 //     whose files the vendor keeps (Messages `code_execution_*`, Responses `code_interpreter`);
 //   - P1 destination: no added or edited vendor-side tool that makes the vendor fetch or call an address the relay
 //     chooses (Messages `/mcp_servers` and `web_fetch_*` tools, Responses `mcp` and `web_search*` tools, Chat
-//     `/web_search_options`).
+//     `/web_search_options`), and no added or changed address of media the vendor fetches, anywhere in the body
+//     (stack_remote_media.go).
 //
 // The kept members must be equal to the customer's under the comparison form (stack_json.go): present with the
-// same value, or absent on both sides. Kept tools may be removed, never added or changed: every forwarded tool of
+// same value, or absent on both sides. A null is also equal to an absent member where the absent member leaves the
+// capability off (stackUnsetEqual): software that re-serializes a body drops or writes such nulls, and the difference
+// is recorded as any other change. Kept tools may be removed, never added or changed: every forwarded tool of
 // a kept type is one of the customer's (each used once). Two narrow exceptions apply on OpenAI Responses under
 // `relay_changes: true`, both still recorded in `relay_stack.changed`:
 //   - a customer's `web_search_preview` or `web_search_preview_2025_03_11` tool may be forwarded with `type`
@@ -46,6 +49,7 @@ import (
 	"hash"
 	"mime"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -88,7 +92,8 @@ const (
 
 // stackChange is one difference: a body change at an RFC 6901 path (RFC 6902's add, remove and replace), or a
 // header change by lower-case name. The byte counts are the UTF-8 lengths of the removed and added values' JCS
-// texts (a header's value as sent). While the budget holds them, an add or replace carries the added value: a body
+// texts (a header's value as sent). While the budget holds them and none is private (stackPrivateMembers,
+// stackPublicHeaders), an add or replace carries the added value: a body
 // entry as `value_jcs`, a string holding the value's comparison form (stack_json.go; a receipt is an ACI JCS
 // document, whose numbers are integers, so a relay's 0.7 travels as text), a header entry as `value`.
 type stackChange struct {
@@ -156,6 +161,61 @@ type stackChangesOverflow struct {
 	BodyJCSSHA256             string `json:"body_jcs_sha256"`
 }
 
+// Private values. A change to one is recorded with its op, its path or name and its byte counts, and without the value:
+// the attempt's `changed` says `values: omitted` and carries `changes_overflow`, whose digests hash stackPrivateValue in
+// the value's place.
+//
+// stackPrivateMembers are the top-level body members whose values are private, on every protocol and at any depth. A
+// change under one is recorded at the member itself (diff).
+var stackPrivateMembers = setOf("client_metadata", "container", "conversation", "metadata", "prompt", "prompt_cache_key",
+	"safety_identifier", "user")
+
+// stackPublicHeaders are the headers whose values are recorded. Every other header's value is private. A relay may send
+// any name, so the list is of the public ones.
+var stackPublicHeaders = setOf("accept", "accept-encoding", "anthropic-beta", "anthropic-dangerous-direct-browser-access",
+	"anthropic-version", "openai-beta", "x-app")
+
+// stackBillingBlock opens the line Claude Code puts in `system` for billing; it can carry a request checksum (`cch`) and a
+// prompt id (`cc_prompt_id`). A changed value that holds the block is private wherever it is. Its digest covers the value
+// with only those two ids replaced (stackHashedText), so the block takes no other text out of the digest.
+var stackBillingBlock = regexp.MustCompile(`(?i)x-anthropic-billing-header`)
+
+var stackBillingIDs = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bcch=([0-9a-f-]{1,64})(?:[; ]|$)`),
+	regexp.MustCompile(`(?i)\bcc_prompt_id=([0-9a-f-]{1,64})(?:[; ]|$)`),
+}
+
+// stackPrivateValue stands for a private value in the change digests. No header or JSON text holds its NUL.
+const stackPrivateValue = "gray-relay-stack-private-value/v1\x00"
+
+// stackHashedText is a value's text as the change commitment covers it: in its first billing block, up to the end of that
+// line, the first `cch` and the first `cc_prompt_id` are replaced. Everything else is covered as sent, another such token
+// or a second block included, so what a relay can leave uncovered is 64 hex digits for each id. The text is JSON, where a
+// line or the string ends at a backslash or a quote.
+func stackHashedText(text string) string {
+	at := stackBillingBlock.FindStringIndex(text)
+	if at == nil {
+		return text
+	}
+	end := len(text)
+	if n := strings.IndexAny(text[at[1]:], "\\\""); n >= 0 {
+		end = at[1] + n
+	}
+	block := text[at[1]:end]
+	for _, id := range stackBillingIDs {
+		if found := id.FindStringSubmatchIndex(block); found != nil {
+			block = block[:found[2]] + stackPrivateValue + block[found[3]:]
+		}
+	}
+	return text[:at[1]] + block + text[end:]
+}
+
+// stackPrivatePath is whether a body change at path (an RFC 6901 pointer) is in one of stackPrivateMembers.
+func stackPrivatePath(path string) bool {
+	member, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	return stackPrivateMembers[member]
+}
+
 func writeHashLenPrefixed(h hash.Hash, s string) {
 	var lenBuf [8]byte
 	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
@@ -202,6 +262,9 @@ func hashStackHeaderChangesSum(headers []stackChange, base, sent, relay http.Hea
 				addedVal = joinValues("", sent.Values(entry.Name))
 			}
 		}
+		if !stackPublicHeaders[entry.Name] {
+			beforeVal, addedVal = stackPrivateValue, stackPrivateValue
+		}
 		writeHashLenPrefixed(h, entry.Op)
 		writeHashLenPrefixed(h, entry.Name)
 		writeHashLenPrefixed(h, beforeVal)
@@ -236,6 +299,27 @@ func (c *stackChecker) keeps(name string) bool {
 	return stackKeptMembers[c.protocol][name]
 }
 
+// stackUnsetEqual is whether one side of a kept member is null and the other absent, for a member whose capability is
+// off when it is absent. `store` is not one: an absent Responses `store` stores. Neither is a member the protocol does
+// not keep here (`model`, `models`, `stream`).
+func stackUnsetEqual(name string, received, forwarded jsontext.Value) bool {
+	if name == "store" || (received == nil) == (forwarded == nil) {
+		return false
+	}
+	present := received
+	if present == nil {
+		present = forwarded
+	}
+	return present.Kind() == jsontext.KindNull
+}
+
+// keptUnset is whether a difference at the protocol's kept member name is null against absent (stackUnsetEqual). A
+// member the spec has a rule for is held to its rule.
+func (c *stackChecker) keptUnset(name string, received, forwarded jsontext.Value) bool {
+	_, ruled := c.spec.top[name]
+	return !ruled && stackKeptMembers[c.protocol][name] && stackUnsetEqual(name, received, forwarded)
+}
+
 // changed takes a top-level member the declared rules do not cover as the relay's change, or answers the refusal
 // path of a kept limit inside it. A member holding the spec's required children (Chat's stream_options) must hold
 // them; they are reported as ops, and the rest of the member as changes against the customer's member with them
@@ -256,6 +340,9 @@ func (c *stackChecker) changed(name, path string, received, forwarded jsontext.V
 		if refused := c.keptTools(path, received, forwarded); refused != "" {
 			return refused
 		}
+	}
+	if refused := c.addedRemoteMedia(path, forwarded); refused != "" {
+		return refused
 	}
 	c.diff(path, received, forwarded)
 	return ""
@@ -620,7 +707,8 @@ func keptTool(kinds []string, tool jsontext.Value) bool {
 
 // diff records the changes that turn received into forwarded at path (nil is absent): objects member by member in
 // JCS order, arrays by their common ends and then index by index, anything else as a whole. A path past the
-// receipt's bound is not written: the nearest container that fits is replaced as a whole.
+// receipt's bound is not written: the nearest container that fits is replaced as a whole. Neither is a path
+// under a private member (stackPrivateMembers): the member is replaced as a whole.
 func (c *stackChecker) diff(path string, received, forwarded jsontext.Value) {
 	switch {
 	case received == nil && forwarded == nil:
@@ -632,6 +720,9 @@ func (c *stackChecker) diff(path string, received, forwarded jsontext.Value) {
 		c.change("remove", path, received, nil)
 		return
 	case sameStackJSON(received, forwarded):
+		return
+	case stackPrivatePath(path):
+		c.change("replace", path, received, forwarded)
 		return
 	}
 	if left, ok := objectOf(received); ok {
@@ -690,10 +781,15 @@ func (c *stackChecker) change(op, path string, removed, added jsontext.Value) {
 		c.bodyDiffHash = sha256.New()
 		_, _ = c.bodyDiffHash.Write([]byte(stackBodyChangesHashDomain))
 	}
+	private := stackPrivatePath(path)
+	removedHashed, addedHashed := stackHashedText(removedText), stackHashedText(addedText)
+	if private {
+		removedHashed, addedHashed = stackPrivateValue, stackPrivateValue
+	}
 	writeHashLenPrefixed(c.bodyDiffHash, op)
 	writeHashLenPrefixed(c.bodyDiffHash, path)
-	writeHashLenPrefixed(c.bodyDiffHash, removedText)
-	writeHashLenPrefixed(c.bodyDiffHash, addedText)
+	writeHashLenPrefixed(c.bodyDiffHash, removedHashed)
+	writeHashLenPrefixed(c.bodyDiffHash, addedHashed)
 	if len(c.changes) >= stackChangeKeepMax {
 		c.omitted++
 		c.omittedBodyAddedBytes += int64(len(addedText))
@@ -702,7 +798,7 @@ func (c *stackChecker) change(op, path string, removed, added jsontext.Value) {
 	}
 	entry := stackChange{Op: op, Path: path, RemovedBytes: len(removedText), AddedBytes: len(addedText)}
 	if op != "remove" {
-		if len(addedText) <= stackChangedMaxBytes {
+		if !private && len(addedText) <= stackChangedMaxBytes && !stackBillingBlock.MatchString(addedText) {
 			entry.ValueJCS = addedText
 		} else {
 			c.valuesOmitted = true
@@ -942,8 +1038,8 @@ func stackAccountRefusal(rt route, h http.Header) string {
 // relay's values in place of Gray's for every name the relay sent, except the credential headers (already the
 // relay's), the framing headers and Gray's own `x-gray-*` names (the entry's headers to the container, which a
 // container that forwards what it got passes on; never the vendor's). A name sent with only empty values is
-// removed. It answers the changes against base, in name order; a value that is not UTF-8 is no receipt text, so its
-// change carries none.
+// removed. It answers the changes against base, in name order; the change of a value that is not UTF-8, which is no receipt
+// text, or of a header outside stackPublicHeaders carries no value.
 //
 // On an Anthropic OAuth call the OAuth beta stays in `anthropic-beta` whatever list the relay sends (P6): it is part of
 // the credential's form, which egress owns, and without it the vendor refuses the credential. A list the relay sends
@@ -985,7 +1081,7 @@ func stackRelayHeader(rt route, base, relay http.Header, oauth bool) (http.Heade
 		}
 		out[key] = slices.Clone(values[name])
 		change := stackChange{Op: "add", Name: name, AddedBytes: len(sent)}
-		if utf8.ValidString(sent) {
+		if stackPublicHeaders[name] && utf8.ValidString(sent) {
 			change.Value = sent
 		}
 		if present {

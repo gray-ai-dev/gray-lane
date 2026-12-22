@@ -9,7 +9,7 @@ import { type FormPart, formBoundary, isVideoReferenceMediaFormField, partText }
 import { OPENAI_LINKING_FIELDS, withDefaultAccept, type Protocol } from "@gray/protocol";
 import { ENTRY_MEDIA_PROTOCOLS } from "@gray/snapshot";
 import { type BodyLimits, parseInboundCodings, readBody } from "../body.ts";
-import { ENTRY_FORM_OWNER_SHARE, bodyIdleMs, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
+import { ENTRY_FORM_OWNER_SHARE, bodyIdleMs, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, slowBodyLimits, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
 import { readForm } from "../form.ts";
 import type { AnswerShare } from "../retained.ts";
 import { EGRESS_HEADER, addReceiptEvents, laneDuplicateKey } from "./hooks.ts";
@@ -127,6 +127,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
         idleMs,
         limitSource: VM_BODY_LIMIT_SOURCE,
         reserve: jsonReserve.reserve,
+        slow: slowBodyLimits(share, "json", jsonBounds.pooledBytes, limits.owner),
         ...(limits.timers === undefined ? {} : { timers: limits.timers }),
       },
       undefined,
@@ -239,6 +240,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
       waitMs: limits.waitMs,
       idleMs,
       reserve,
+      slow: slowBodyLimits(share, "form", limits.pooledBytes, owner),
       whole: !incremental,
       ...(limits.timers === undefined ? {} : { timers: limits.timers }),
     },

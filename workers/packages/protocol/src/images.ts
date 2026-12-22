@@ -33,7 +33,9 @@ import { geminiKey } from "./request.ts";
 export type ImageFamily =
   | { readonly kind: "claude" }
   | { readonly kind: "patches"; readonly multiplierHundredths: bigint }
-  | { readonly kind: "tiles"; readonly base: bigint; readonly tile: bigint };
+  | { readonly kind: "tiles"; readonly base: bigint; readonly tile: bigint }
+  /** The most any of these rules gives (`imageBoundFamily`): a bound only, never a count. */
+  | { readonly kind: "most_of"; readonly families: readonly ImageFamily[] };
 
 type GeminiGeneration = "three" | "two";
 type Resolution = "unspecified" | "low" | "medium" | "high" | "ultra_high" | "unknown";
@@ -94,6 +96,22 @@ const OPENAI_TILE_MODELS: ReadonlyMap<string, readonly [bigint, bigint]> = new M
   ["o3", [75n, 150n]],
 ]);
 
+/**
+ * GPT-5 and later under a name the page does not list. The page (read 2026-12-22, its calculator's own model table
+ * alike) names one GPT-6 model, gpt-6-astra, and no `-pro`, `-codex` or later one, so which rule counts their
+ * images is not documented. Without a bound such a request holds the model's whole window (1,050,000 tokens on GPT-6).
+ * They hold the most of two documented rules: patches at the largest multiplier of any model, or the tiles of GPT-5 and
+ * GPT-5.1, which cost more for a small image (GPT-4o's and GPT-4.1's tiles cost more still, and are no GPT-5 rule). The models listed since GPT-5.2 all have 1.2, half of that multiplier.
+ */
+const OPENAI_UNLISTED = /^gpt-(?:[5-9]|[1-9][0-9])(?:[.-]|$)/;
+const OPENAI_UNLISTED_FAMILY: ImageFamily = {
+  kind: "most_of",
+  families: [
+    { kind: "patches", multiplierHundredths: [...OPENAI_PATCH_MODELS.values()].reduce((a, b) => (a > b ? a : b)) },
+    { kind: "tiles", base: 70n, tile: 140n },
+  ],
+};
+
 const divCeil = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
 const minBig = (a: bigint, b: bigint): bigint => (a < b ? a : b);
 const maxBig = (a: bigint, b: bigint): bigint => (a > b ? a : b);
@@ -127,6 +145,20 @@ export function imageFamily(protocol: Protocol, model: string | undefined): Imag
   }
 }
 
+/**
+ * The family whose tokens bound an image of `model`: its documented one (a dated snapshot's is its model's), or for a GPT-5 or later text model the page
+ * does not list, the most of the rules `OPENAI_UNLISTED_FAMILY` names. For a hold only: what a customer is charged by
+ * a count of the request itself (token-count.ts) takes `imageFamily`, which leaves such an image out.
+ */
+export function imageBoundFamily(protocol: Protocol, model: string | undefined): ImageFamily | undefined {
+  const known = imageFamily(protocol, model);
+  if (known !== undefined || model === undefined || (protocol !== "open_ai_chat" && protocol !== "open_ai_responses")) return known;
+  const name = modelName(model);
+  const dated = imageFamily(protocol, name.replace(/-\d{4}-\d{2}-\d{2}$/, ""));
+  if (dated !== undefined) return dated;
+  return OPENAI_UNLISTED.test(name) && !name.includes("-image") ? OPENAI_UNLISTED_FAMILY : undefined;
+}
+
 /** `ImageFamily::tokens`: the most tokens one image of `size` costs, or of any size if unknown. */
 export function familyTokens(family: ImageFamily, size: readonly [bigint, bigint] | undefined): bigint {
   switch (family.kind) {
@@ -150,6 +182,8 @@ export function familyTokens(family: ImageFamily, size: readonly [bigint, bigint
       }
       return satAdd(family.base, satMul(family.tile, tiles));
     }
+    case "most_of":
+      return family.families.reduce((most, one) => maxBig(most, familyTokens(one, size)), 0n);
   }
 }
 

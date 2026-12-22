@@ -52,6 +52,8 @@ export {
   MAX_SCHEMA_BYTES,
   SCHEMA_CACHE_SUBSCHEMAS_DEFAULT,
   SCHEMA_COMPILE_BUDGET_MS_DEFAULT,
+  SCHEMA_COMPILE_RATE_DEFAULT,
+  type SchemaCompileRate,
   type IsValidOptions,
   type SchemaValidator,
   hasExternalSchemaReference,

@@ -114,11 +114,12 @@ export function videoLog(line: Record<string, unknown>): void {
  */
 export function videoJobIo(
   deps: Pick<GatewayDeps, "cfg" | "clock" | "accounts"> & Partial<Pick<GatewayDeps, "admissionTimers" | "waitTimers">>,
-  lane: Pick<LaneDeps, "videos" | "endpointCredentials" | "endpointFetch">,
+  lane: Pick<LaneDeps, "videos" | "endpointCredentials" | "endpointFetch" | "alerts">,
   accounts: ShardLocator = deps.accounts,
   background?: (work: Promise<unknown>) => void,
 ): VideoJobIo | null {
   if (lane.videos === undefined || lane.endpointCredentials === undefined || lane.endpointFetch === undefined) return null;
+  const { alerts } = lane;
   return {
     cfg: deps.cfg,
     store: lane.videos.store,
@@ -134,7 +135,10 @@ export function videoJobIo(
     },
     credentials: lane.endpointCredentials,
     fetchFor: lane.endpointFetch,
-    log: videoLog,
+    log: (line) => {
+      videoLog(line);
+      alerts?.(line);
+    },
     ...(background === undefined ? {} : { background }),
   };
 }

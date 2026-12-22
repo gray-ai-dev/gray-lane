@@ -10,6 +10,7 @@ import {
   type ServiceCapabilities,
 } from "@gray/attest";
 import type { JsonObject } from "@gray/json";
+import { PEER_ATTEST_HEADER, provenAttestRelay } from "./peer-attach.ts";
 import { DSTACK_V1_ATTESTATION_FORMAT, decodeDstackV1Attestation, type DstackV1ProblemCode } from "./v1-attestation.ts";
 
 /** Closed-set reason codes for lane attestation assembly failures (decode, binding mismatch, or tee_type mismatch). */
@@ -225,14 +226,24 @@ export async function attestationFor(keyset: SealedKeyset, options: LaneAttestat
   return { report, json: reportJson(report), reportData: binding.reportData, keysetDigest: keyset.digest };
 }
 
-/** Max concurrent in-process TDX quote generations (`GW-03`). */
+/** Max concurrent in-process TDX quote generations for the public (`GW-03`). */
 export const ATTESTATION_MAX_CONCURRENT = 8;
-/** Per-IP token bucket capacity and refill rate when `cf-connecting-ip` is present (`GW-03`). */
+/** Per-address token bucket, for a request that names its address in `cf-connecting-ip` (`GW-03`). */
 export const ATTESTATION_IP_BURST = 10;
 export const ATTESTATION_IP_REFILL_PER_SECOND = 1;
-/** Shared fallback bucket when `cf-connecting-ip` is absent (for example Spectrum L4 `lane-watch`/`lane-verify`). */
-export const ATTESTATION_SHARED_BURST = 30;
-export const ATTESTATION_SHARED_REFILL_PER_SECOND = 5;
+/**
+ * The bucket every public request takes from. An entry sits behind Spectrum at the TCP level, so `cf-connecting-ip` is
+ * whatever the client wrote: the per-address bucket shares the quotes out among honest clients, and only this one bounds.
+ */
+export const ATTESTATION_PUBLIC_BURST = 60;
+export const ATTESTATION_PUBLIC_REFILL_PER_SECOND = 10;
+/**
+ * Quotes kept for stack VMs that prove who they are (peer-attach.ts `provenAttestRelay`): a VM attests each entry again
+ * every 30 min or so, and without a report its pin of the entry ends within the hour and its sessions with it.
+ */
+export const ATTESTATION_PEER_MAX_CONCURRENT = 4;
+export const ATTESTATION_PEER_BURST = 10;
+export const ATTESTATION_PEER_REFILL_PER_SECOND = 1;
 const ATTESTATION_MAX_IPS = 4_096;
 const SHARED_BUCKET_KEY = "shared";
 
@@ -252,78 +263,98 @@ export function clientIpOf(headers: Headers): string {
   return SHARED_BUCKET_KEY;
 }
 
+/** A bucket's tokens at `nowMs`: `burst` for one never used. */
+function tokensOf(bucket: IpBucket | undefined, burst: number, refillPerSecond: number, nowMs: number): number {
+  return bucket === undefined ? burst : Math.min(burst, bucket.tokens + (Math.max(0, nowMs - bucket.atMs) / 1000) * refillPerSecond);
+}
+
+const waitSeconds = (tokens: number, refillPerSecond: number): number => Math.max(1, Math.ceil((1 - tokens) / refillPerSecond));
+
+export interface AttestationGuardLimits {
+  readonly maxConcurrent?: number;
+  readonly burst?: number;
+  readonly refillPerSecond?: number;
+  readonly maxIps?: number;
+  readonly publicBurst?: number;
+  readonly publicRefillPerSecond?: number;
+}
+
+export type AttestationSlot =
+  | { readonly ok: true; readonly release: () => void }
+  | { readonly ok: false; readonly reason: "saturated" | "rate_limited"; readonly retryAfterSeconds: number };
+
 /**
- * In-process concurrency semaphore + per-IP token bucket for `GET /v1/aci/attestation` (`GW-03`),
- * preventing unauthenticated floods from saturating the dstack guest-agent quote socket.
+ * What bounds the TDX quotes `GET /v1/aci/attestation` makes (`GW-03`), so an unauthenticated flood cannot saturate the
+ * dstack guest agent's quote socket: concurrency and token buckets for the public, and quotes of their own for proven
+ * stack VMs, which the public cannot use up.
  */
 export class AttestationGuard {
-  readonly #maxConcurrent: number;
-  readonly #burst: number;
-  readonly #refillPerSecond: number;
-  readonly #maxIps: number;
-  readonly #sharedBurst: number;
-  readonly #sharedRefillPerSecond: number;
+  readonly #limits: Required<AttestationGuardLimits>;
+  #public: IpBucket | undefined;
   readonly #buckets = new Map<string, IpBucket>();
+  readonly #peers = new Map<string, IpBucket>();
   #inFlight = 0;
+  #peersInFlight = 0;
 
-  constructor(
-    maxConcurrent: number = ATTESTATION_MAX_CONCURRENT,
-    burst: number = ATTESTATION_IP_BURST,
-    refillPerSecond: number = ATTESTATION_IP_REFILL_PER_SECOND,
-    maxIps: number = ATTESTATION_MAX_IPS,
-    sharedBurst: number = ATTESTATION_SHARED_BURST,
-    sharedRefillPerSecond: number = ATTESTATION_SHARED_REFILL_PER_SECOND,
-  ) {
-    this.#maxConcurrent = maxConcurrent;
-    this.#burst = burst;
-    this.#refillPerSecond = refillPerSecond;
-    this.#maxIps = maxIps;
-    this.#sharedBurst = sharedBurst;
-    this.#sharedRefillPerSecond = sharedRefillPerSecond;
+  constructor(limits: AttestationGuardLimits = {}) {
+    this.#limits = {
+      maxConcurrent: limits.maxConcurrent ?? ATTESTATION_MAX_CONCURRENT,
+      burst: limits.burst ?? ATTESTATION_IP_BURST,
+      refillPerSecond: limits.refillPerSecond ?? ATTESTATION_IP_REFILL_PER_SECOND,
+      maxIps: limits.maxIps ?? ATTESTATION_MAX_IPS,
+      publicBurst: limits.publicBurst ?? ATTESTATION_PUBLIC_BURST,
+      publicRefillPerSecond: limits.publicRefillPerSecond ?? ATTESTATION_PUBLIC_REFILL_PER_SECOND,
+    };
   }
 
   get inFlight(): number {
-    return this.#inFlight;
+    return this.#inFlight + this.#peersInFlight;
   }
 
-  acquire(
-    headers: Headers,
-    nowMs: number,
-  ):
-    | { readonly ok: true; readonly release: () => void }
-    | { readonly ok: false; readonly reason: "saturated" | "rate_limited"; readonly retryAfterSeconds: number } {
-    if (this.#inFlight >= this.#maxConcurrent) {
-      return { ok: false, reason: "saturated", retryAfterSeconds: 1 };
-    }
+  /** A public request's quote. */
+  acquire(headers: Headers, nowMs: number): AttestationSlot {
+    const { maxConcurrent, burst, refillPerSecond, maxIps, publicBurst, publicRefillPerSecond } = this.#limits;
+    if (this.#inFlight >= maxConcurrent) return { ok: false, reason: "saturated", retryAfterSeconds: 1 };
+    const shared = tokensOf(this.#public, publicBurst, publicRefillPerSecond, nowMs);
+    if (shared < 1) return { ok: false, reason: "rate_limited", retryAfterSeconds: waitSeconds(shared, publicRefillPerSecond) };
     const ip = clientIpOf(headers);
-    const burst = ip === SHARED_BUCKET_KEY ? this.#sharedBurst : this.#burst;
-    const refillPerSecond = ip === SHARED_BUCKET_KEY ? this.#sharedRefillPerSecond : this.#refillPerSecond;
-    const existing = this.#buckets.get(ip);
-    if (existing !== undefined) {
-      const elapsedSec = Math.max(0, (nowMs - existing.atMs) / 1000);
-      const tokens = Math.min(burst, existing.tokens + elapsedSec * refillPerSecond);
+    if (ip !== SHARED_BUCKET_KEY) {
+      const own = tokensOf(this.#buckets.get(ip), burst, refillPerSecond, nowMs);
+      if (own < 1) return { ok: false, reason: "rate_limited", retryAfterSeconds: waitSeconds(own, refillPerSecond) };
       this.#buckets.delete(ip);
-      if (tokens < 1) {
-        this.#buckets.set(ip, { tokens, atMs: nowMs });
-        return { ok: false, reason: "rate_limited", retryAfterSeconds: Math.max(1, Math.ceil((1 - tokens) / refillPerSecond)) };
-      }
-      this.#buckets.set(ip, { tokens: tokens - 1, atMs: nowMs });
-    } else {
-      if (this.#buckets.size >= this.#maxIps) {
+      if (this.#buckets.size >= maxIps) {
         const oldest = this.#buckets.keys().next().value;
         if (oldest !== undefined) this.#buckets.delete(oldest);
       }
-      this.#buckets.set(ip, { tokens: Math.max(0, burst - 1), atMs: nowMs });
+      this.#buckets.set(ip, { tokens: own - 1, atMs: nowMs });
     }
+    this.#public = { tokens: shared - 1, atMs: nowMs };
     this.#inFlight += 1;
-    let released = false;
-    return {
-      ok: true,
-      release: () => {
-        if (released) return;
-        released = true;
-        this.#inFlight = Math.max(0, this.#inFlight - 1);
-      },
-    };
+    return { ok: true, release: once(() => (this.#inFlight -= 1)) };
   }
+
+  /** A quote for a VM of `relay`, which proved it is one: only registered relays get here, so the map stays as small. */
+  acquirePeer(relay: string, nowMs: number): AttestationSlot {
+    if (this.#peersInFlight >= ATTESTATION_PEER_MAX_CONCURRENT) return { ok: false, reason: "saturated", retryAfterSeconds: 1 };
+    const tokens = tokensOf(this.#peers.get(relay), ATTESTATION_PEER_BURST, ATTESTATION_PEER_REFILL_PER_SECOND, nowMs);
+    if (tokens < 1) return { ok: false, reason: "rate_limited", retryAfterSeconds: waitSeconds(tokens, ATTESTATION_PEER_REFILL_PER_SECOND) };
+    this.#peers.set(relay, { tokens: tokens - 1, atMs: nowMs });
+    this.#peersInFlight += 1;
+    return { ok: true, release: once(() => (this.#peersInFlight -= 1)) };
+  }
+}
+
+function once(run: () => void): () => void {
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    run();
+  };
+}
+
+/** The slot of one request for `nonce` at `entry`: a proven stack VM's own (peer-attach.ts `PEER_ATTEST_HEADER`), else the public's. */
+export async function attestationSlot(guard: AttestationGuard, headers: Headers, entry: string, nonce: string, nowMs: number, bridgeKeysOf: (relay: string) => readonly string[] | null): Promise<AttestationSlot> {
+  const relay = await provenAttestRelay(headers.get(PEER_ATTEST_HEADER), entry, nonce, nowMs, bridgeKeysOf);
+  return relay === null ? guard.acquire(headers, nowMs) : guard.acquirePeer(relay, nowMs);
 }

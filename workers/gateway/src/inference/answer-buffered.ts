@@ -17,7 +17,7 @@ import { Dispatcher, countedFailure } from "../dispatcher.ts";
 import { PASS_THROUGH, type StreamInspector, refusedAnswerChecks } from "../gate.ts";
 import { answeredNonTextMedia, geminiImages, hasExtraCandidate } from "../image-usage.ts";
 import { completedResponse, keptWeight } from "../lane/codex.ts";
-import { ResponsesStateTap } from "../lane/responses-continuation.ts";
+import { MAX_SEALED_PLAINTEXT_BYTES, ResponsesStateTap, extractReplyMetadata } from "../lane/responses-continuation.ts";
 import { peerEndVerdict } from "../lane/stack.ts";
 import { type LimitSource, type SettleCode, readAnswer } from "../relay.ts";
 import { ToolCallNames } from "../sinks.ts";
@@ -32,7 +32,7 @@ import { classifySettlementResult, deliveryStageOf, resolveRecordErrorCode, sett
 // `settle` is a local of the buffered answer paths: the settlement step is imported under another name.
 import { settle as settleAnswer, settleRefused } from "./settle.ts";
 import type { Answering, Attempt, BufferedResult, Uncommitted } from "./types.ts";
-import { laneBindState, laneBinds, settledContinuationBounds } from "./zdr.ts";
+import { laneBindState, laneBinds, laneTranslatedContinuationEnabled, settledContinuationBounds } from "./zdr.ts";
 import { stackCut } from "./stack-peer.ts";
 import { laneCodexBuffered, laneCodexRoute } from "./lane-attempt.ts";
 import { bodyPastOutputLimit, commit, endAttempt, lateChecks, leftDetail } from "./attempt.ts";
@@ -578,7 +578,13 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
       translatable = cloneJson(payload);
       await upstreamValue(mapper, translatable);
     }
-    bytes = translation.translateAnswer(translatable, parsedAnswer, translation.context(generatedIdSeed(run.requestId), BigInt(Math.floor(clock() / 1000)), a.model));
+    bytes = translation.translateAnswer(
+      translatable,
+      parsedAnswer,
+      translation.context(generatedIdSeed(run.requestId), BigInt(Math.floor(clock() / 1000)), a.model, {
+        mintResponseId: laneTranslatedContinuationEnabled(run),
+      }),
+    );
     if (mapper !== null) bytes = await toolIdClientBytes(mapper, bytes);
   } catch (error) {
     // Ids the answer cannot carry as handles are its defect, before the commit (`translate_body`).
@@ -623,6 +629,32 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     }
     commit(run, d, attempt);
     endAttempt(run, attempt, { kind: "success" }, false, null);
+  }
+  if (laneBinds(run, a, attempt)) {
+    let captured;
+    try {
+      const parsedTranslated = parseStrictBytes(bytes);
+      const meta = extractReplyMetadata(parsedTranslated);
+      captured =
+        bytes.length > MAX_SEALED_PLAINTEXT_BYTES
+          ? { id: meta.id, conversation: meta.conversation, output: [], outputIds: meta.outputIds, overflow: true }
+          : meta;
+    } catch {
+      captured = { id: null, conversation: null, output: [], outputIds: [], overflow: true };
+    }
+    const bounds =
+      run.protocol === "open_ai_responses"
+        ? settledContinuationBounds({
+            protocol: a.protocol,
+            settledUsage: run.settlement.usage,
+            rawUsage,
+            inputHasMedia: run.admitting.continuationInputHasMedia,
+            carriedInputTokens: a.carriedInputTokens,
+            output: captured.output,
+            overflow: captured.overflow,
+          })
+        : {};
+    await laneBindState(run, a, attempt, captured, { bounds });
   }
   const headers = new Headers({
     "content-type": "application/json",

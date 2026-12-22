@@ -140,7 +140,7 @@ export interface AnswerRelayInput {
   readonly primeBytes: number;
   /** STREAM_CLIENT_STALL_MS. */
   readonly stallMs: number;
-  /** The timers the client's stall bound runs on (client.ts `StreamTimers`): the platform's when absent. */
+  /** The timers the reads' and the client's stall bounds run on (client.ts `StreamTimers`): the platform's when absent. */
   readonly timers?: StreamTimers;
   /** How long after the client left an answer whose closing bracket is in may still be read (AFTER_CLIENT_LEFT_MS less the settlement's budget). */
   readonly drainMs: number;
@@ -264,7 +264,7 @@ export class AnswerRelay {
     this.projection = new AnswerProjection(input.protocol, ids === null ? input.inspector : both(input.inspector, ids.sites), input.wholeText === true ? { wholeText: true } : {});
     this.nulls = watchesNulls(input.protocol) ? new NullUsageWatch() : null;
     this.scan = new StrictJsonScan(this.nulls === null ? this.projection : new TeeListener(this.projection, this.nulls));
-    this.upstream = new UpstreamReader(input.body, input.presence, input.clock);
+    this.upstream = new UpstreamReader(input.body, input.presence, input.clock, input.timers);
   }
 
   /** The response has started: the client has had its status and headers. */

@@ -67,6 +67,61 @@ export class Retained {
   }
 }
 
+/** One slow body's part of a `SlowReads`. */
+export interface SlowRead {
+  /** The body holds `bytes` now; false, and nothing moved, when there is no room for them beside the other slow bodies. */
+  readonly hold: (bytes: number) => boolean;
+  /** The read ended. Idempotent. */
+  readonly end: () => void;
+}
+
+/**
+ * What the request bodies that are slow to arrive hold together, and each workspace's of them. A body holds its pool's
+ * memory from its first bytes to its last, so uploads that never finish could keep a pool full for REQUEST_BODY_MS; with
+ * slow bodies held to a part of it, the rest stays free for the ones that arrive.
+ */
+export class SlowReads {
+  private total = 0;
+  private readonly byOwner = new Map<string, number>();
+
+  /** What the slow bodies hold now. */
+  get bytes(): number {
+    return this.total;
+  }
+
+  /** A body has become slow. It is held to `limit` with all others and to `ownerLimit` with its owner's; one alone in either always fits. */
+  open(owner: string | undefined, limit: number, ownerLimit: number): SlowRead {
+    let mine = 0;
+    let ended = false;
+    const move = (bytes: number): void => {
+      this.total += bytes - mine;
+      if (owner !== undefined) {
+        const next = (this.byOwner.get(owner) ?? 0) + bytes - mine;
+        if (next <= 0) this.byOwner.delete(owner);
+        else this.byOwner.set(owner, next);
+      }
+      mine = bytes;
+    };
+    return {
+      hold: (bytes) => {
+        if (ended) return true;
+        if (bytes > mine) {
+          const others = this.total - mine;
+          const owners = owner === undefined ? 0 : (this.byOwner.get(owner) ?? 0) - mine;
+          if ((others > 0 && others + bytes > limit) || (owners > 0 && owners + bytes > ownerLimit)) return false;
+        }
+        move(bytes);
+        return true;
+      },
+      end: () => {
+        if (ended) return;
+        move(0);
+        ended = true;
+      },
+    };
+  }
+}
+
 /**
  * What the answers in flight in one isolate hold, summed (the owner's first hard limit: one
  * isolate's 128 MB is shared by every request it serves, C1, and past it every request in flight in
@@ -85,6 +140,8 @@ export class Retained {
  * answers the forms'.
  */
 export class AnswerPool {
+  /** The bodies still being read past SLOW_BODY_MS (lane/body-limits.ts), of the JSON pool and of the forms' pool. */
+  readonly slowReads = { json: new SlowReads(), form: new SlowReads() };
   private total = 0;
   private bodies = 0;
   private readonly bodyByOwner = new Map<string, number>();
@@ -310,6 +367,11 @@ export class AnswerShare {
     this.jsonBody = clamped;
     if (clamped === 0) this.jsonBodyOwner = undefined;
     return true;
+  }
+
+  /** This request's body has become slow to arrive (`SlowReads`); the read ends what it opened. */
+  slowRead(pool: "json" | "form", owner: string | undefined, limit: number, ownerLimit: number): SlowRead {
+    return this.pool.slowReads[pool].open(owner, limit, ownerLimit);
   }
 
   /** Releases any confidential-lane JSON request body bytes held by this request. Idempotent. */

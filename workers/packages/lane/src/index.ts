@@ -66,6 +66,7 @@ export {
   replayTranslated,
   translateDeclared,
   translatedForwarded,
+  translationPolicyById,
   translationPolicyForRequest,
   type TranslationEvents,
   type TranslationReplay,

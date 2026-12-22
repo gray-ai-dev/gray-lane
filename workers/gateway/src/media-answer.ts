@@ -59,7 +59,7 @@ export interface MediaAnswerInput {
   readonly response: Response;
   readonly presence: ClientPresence;
   readonly clock: () => number;
-  /** The request path's timers for the answer's `ClientStream` (F2 D54/D74): the platform's when absent. */
+  /** The request path's timers for the upstream's reads and the answer's `ClientStream` (F2 D54/D74): the platform's when absent. */
   readonly timers?: StreamTimers;
   /** The request deadline (epoch ms). */
   readonly deadline: number;
@@ -442,7 +442,7 @@ abstract class Relay implements MediaAnswer {
 
   constructor(o: MediaAnswerInput) {
     this.o = o;
-    this.upstream = new UpstreamReader(o.response.body ?? new ReadableStream({ start: (c) => c.close() }), o.presence, o.clock);
+    this.upstream = new UpstreamReader(o.response.body ?? new ReadableStream({ start: (c) => c.close() }), o.presence, o.clock, o.timers);
   }
 
   get started(): boolean {

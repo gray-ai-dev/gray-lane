@@ -208,12 +208,13 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 	if err != nil {
 		return stackCheckDetail{}, "", err
 	}
-	check := stackChecker{protocol: protocol, spec: spec, receivedInput: receivedBody.members["input"]}
+	check := stackChecker{protocol: protocol, spec: spec, receivedInput: receivedBody.members["input"], received: receivedBody,
+		continuationRemoved: forwardedBody.members["previous_response_id"] == nil}
 	for _, name := range unionNames(receivedBody.names, forwardedBody.names, spec.required) {
 		received, forwarded := receivedBody.members[name], forwardedBody.members[name]
 		mark := len(check.modified)
 		path := check.member(name, received, forwarded)
-		if path != "" && spec.relayChanges && !check.keeps(name) {
+		if path != "" && spec.relayChanges && (!check.keeps(name) || check.keptUnset(name, received, forwarded)) {
 			// A difference the rules do not cover is the relay's change (stack_changes.go), unless it touches
 			// a kept limit inside the member.
 			check.modified = check.modified[:mark]
@@ -232,6 +233,9 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 			return stackCheckDetail{}, "", stackCheckErr(stackPartForwarded, "differs at a member whose name is longer than a receipt path")
 		}
 	}
+	if check.restoredMedia {
+		return stackCheckDetail{}, "", errStackRestoredMedia
+	}
 	// Extract attemptModel before clearing the parsed top-level maps so both intermediate objectOf maps
 	// are eligible for collection before stackJCSSHA256 streams the canonical SHA-256 of forwarded.
 	var attemptModel *stackAttemptModel
@@ -247,7 +251,7 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 	}
 	receivedBody = stackObject{}
 	forwardedBody = stackObject{}
-	check.receivedInput = nil
+	check.receivedInput, check.received, check.receivedMedia = nil, stackObject{}, nil
 	// S26 body_jcs_sha256 is exactly digestStackBody's value (stackJCSSHA256 is its body): the customer's
 	// check computes the same over its replay (@gray/lane's stackBodyDigest). The forwarded body passed
 	// the strict gate, so this is the SHA-256 of its comparison form.
@@ -629,8 +633,14 @@ type stackChecker struct {
 	protocol      string
 	spec          *stackRewriteSpec
 	receivedInput jsontext.Value // customer's raw /input member for lazy kept-tool history checks
-	modified      []stackModifiedOp
-	appended      []stackAppendEntry
+	received      stackObject    // the customer's body, and the media addresses in it once one is needed (addedRemoteMedia)
+	receivedMedia map[string]bool
+	// continuationRemoved: the forwarded body has no `previous_response_id`. restoredMedia: an earlier turn put in its
+	// place names media by an address the customer's body does not (errStackRestoredMedia).
+	continuationRemoved bool
+	restoredMedia       bool
+	modified            []stackModifiedOp
+	appended            []stackAppendEntry
 	// The relay's changes outside the declared rules (stack_changes.go): the entries kept, the byte totals of
 	// all of them, the count past stackChangeKeepMax, whether a value was too long to keep, and streaming
 	// overflow accounting + O(1)-memory SHA-256 commitment over all body changes before truncation.

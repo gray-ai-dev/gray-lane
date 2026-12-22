@@ -29,12 +29,12 @@ import { inspectToolDeclarations, inspectToolSelection } from "./declarations.ts
 import { MARKER_MAX_BYTES, MARKER_MIN_BYTES, MAX_TOOLS, TOOL_NAME_MAX_BYTES } from "./limits.ts";
 import { domainProblem, inspectCommand, inspectUrl, safePackageSpec } from "./rules.ts";
 import { compileAllowance, withCompileAllowance } from "./engine.ts";
-import { type SchemaValidator, schemaCompiles, schemaValidator, withinCompileBudget } from "./schema.ts";
+import { SchemaCompileBusy, type SchemaValidator, schemaCompiles, schemaValidator, withinCompileBudget } from "./schema.ts";
 import { inspectNativeStream, responseCalls } from "./shapes.ts";
 import { StreamToolInspector } from "./inspector.ts";
 import { type StreamCheck, type StreamCheckOptions, streamCheck } from "./stream.ts";
 import { type ArgumentsReading, ToolCallTally, callCheck } from "./tool-call-check.ts";
-import { afterAdmission, ToolSchemas } from "./tool-schemas.ts";
+import { afterAdmission, ToolSchemas, UNDECIDED, uncheckedTools } from "./tool-schemas.ts";
 import { type InspectionResult, NOTHING_FOUND, type TrustViolation, attempt, countedAs, pass, refuse } from "./violations.ts";
 
 export { ToolSchemas };
@@ -331,7 +331,19 @@ export class TrustPolicy {
       inspectToolDeclarations(request, body);
       inspectToolSelection(request, body, undefined);
     }
-    const compiles = options?.admitted === true ? (schema: Json) => afterAdmission(() => schemaCompiles(schema)) === true : schemaCompiles;
+    const admitted = options?.admitted === true;
+    // A schema the isolate has no time for now is left unchecked: no finding, never a refused request, and never a
+    // refused answer later (`uncheckedTools`).
+    const compiles = (schema: Json, tool: CanonicalRequest["tools"][number]): boolean => {
+      if (admitted && uncheckedTools.has(tool)) return true;
+      try {
+        return admitted ? afterAdmission(() => schemaCompiles(schema)) === true : schemaCompiles(schema);
+      } catch (error) {
+        if (!(error instanceof SchemaCompileBusy)) throw error;
+        uncheckedTools.add(tool);
+        return true;
+      }
+    };
     const schemas = request.tools.map((tool) => (request.protocol === "gemini" ? normalizeGeminiSchema(tool.parameters) : tool.parameters));
     if (!withinCompileBudget(schemas)) {
       // Rust checks each tool's name and then compiles its schema, tool by tool. Over the budget
@@ -345,7 +357,7 @@ export class TrustPolicy {
     for (let i = 0; i < request.tools.length; i += 1) {
       const tool = request.tools[i]!;
       this.checkToolName(tool.name, names);
-      if (!compiles(schemas[i]!)) refuse("trust_invalid_tool_schema");
+      if (!compiles(schemas[i]!, tool)) refuse("trust_invalid_tool_schema");
     }
   }
 
@@ -390,7 +402,8 @@ export class TrustPolicy {
     // not count them (`SchemaVerdict`).
     const verdict = isObject(args) ? schema.decide(args, { upstream: true }) : "invalid";
     const valid = verdict === "valid";
-    if (!valid) pass(passed, "trust_invalid_tool_arguments");
+    // A schema the isolate had no time for says nothing of the arguments: no finding against the upstream.
+    if (!valid && schema !== UNDECIDED) pass(passed, "trust_invalid_tool_arguments");
     // A JSON value field that holds no object is a schema mismatch whatever the schema says of the gate's reading.
     if (verdict === "undecided" && reading !== "not_object") {
       tally?.undecided();

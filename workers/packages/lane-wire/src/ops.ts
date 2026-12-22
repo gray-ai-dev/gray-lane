@@ -51,6 +51,10 @@ import { BridgeWireError } from "./error.ts";
  * `lane.acme_failed` (lane-acme.ts) is a lane VM's report that its boot's certificate order failed: the bridge writes it
  * to its log for operators and keeps nothing. Its target is the app (`lane/<app id>`).
  *
+ * `lane.alert` (lane-alert.ts) is one alert line of a lane VM, of a closed list: the bridge says it again in its own log,
+ * which the alert router reads. Its target is `alerts`. A bridge of a release before it answers an unknown path, and the
+ * line is then only in the VM's log, as before.
+ *
  * `ticket.use` (ticket.ts; docs/model-authenticity-workflow.md, "Probes are not billed", decided 2026-11-04) uses a
  * model-check ticket's one-time id in the lane VMs' one record of them, a `LaneNonceDO` of the bridge's own (decided
  * 2026-11-05): the last check before a lane serves a request as a model check. Its target is `model-check-tickets`.
@@ -118,6 +122,7 @@ export const BRIDGE_OPS = [
   "release.lists",
   "attest.collateral",
   "lane.acme_failed",
+  "lane.alert",
   "ticket.use",
   "acme.challenge",
   "entry.role",
@@ -176,6 +181,7 @@ export const BRIDGE_METHODS: Readonly<Record<BridgeOp, "GET" | "POST">> = Object
   "release.lists": "POST",
   "attest.collateral": "POST",
   "lane.acme_failed": "POST",
+  "lane.alert": "POST",
   "ticket.use": "POST",
   "acme.challenge": "POST",
   "entry.role": "POST",
@@ -232,6 +238,7 @@ export const BRIDGE_PATHS: Readonly<Record<BridgeOp, string>> = Object.freeze({
   "release.lists": "/v1/lane-bridge/release/lists",
   "attest.collateral": "/v1/lane-bridge/attest/collateral",
   "lane.acme_failed": "/v1/lane-bridge/lane/acme-failed",
+  "lane.alert": "/v1/lane-bridge/lane/alert",
   "ticket.use": "/v1/lane-bridge/ticket/use",
   "acme.challenge": "/v1/lane-bridge/acme/challenge",
   "entry.role": "/v1/lane-bridge/entry/role",

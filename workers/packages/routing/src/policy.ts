@@ -48,6 +48,9 @@ const RELAXED_BAND: Bounds = [0, 0.5];
 /** The least and the most a member may be, both included. */
 type Bounds = readonly [least: number, most: number];
 
+/** κ, a failure's cost in workload costs: none to ten. */
+const FAILURE_COST_KAPPA: Bounds = [0, 10];
+
 // The bounds of the record parameters (docs/utility-routing.md "Configuration", routing_policy.rs's), their one
 // definition: the document's `record` members and `start.threshold` are read within them, and `recordParamsWithinBounds`
 // holds a whole `RecordParams` to them.
@@ -130,7 +133,7 @@ export function recordParamsWithinBounds(params: RecordParams): boolean {
 }
 
 /**
- * `policy` as the whole document, every member stated, as the server writes it (`policy_document`): whole numbers as
+ * `policy` as the whole document, every member stated but a `failure_cost_kappa` of 0, as the server writes it (`policy_document`): whole numbers as
  * `bigint` and the rest as `number`, so @gray/json `toJsonString` writes what serde_json writes. `routingPolicyOf` reads
  * it back as `policy`; the ops API shows it as the policy that runs.
  */
@@ -149,6 +152,9 @@ export function routingPolicyDocument(policy: RoutingPolicy): JsonObject {
     delta: policy.delta,
     tau: policy.tau,
     unselected_share: policy.unselectedShare,
+    // Stated only when set: an entry of a release before it (2026-12-22) refuses the whole document over a member it
+    // does not know, so the policy the ops API shows can be written back while such an entry still runs.
+    ...(policy.failureCostKappa === 0 ? {} : { failure_cost_kappa: policy.failureCostKappa }),
     session_idle_ms: BigInt(policy.sessionIdleMs),
     start: {
       discount: s.discount,
@@ -851,12 +857,13 @@ class Doc {
 function read(document: Json, version: number): RoutingPolicy {
   const defaults = DEFAULT_ROUTING_POLICY;
   if (!isObject(document)) throw refused("the document must be a JSON object");
-  const root = Doc.of(document, "", ["delta", "tau", "unselected_share", "session_idle_ms", "start", "record", "presets", "reference_prices", "route_preference", "relaxed_floor", "capacity_aimd"]);
+  const root = Doc.of(document, "", ["delta", "tau", "unselected_share", "failure_cost_kappa", "session_idle_ms", "start", "record", "presets", "reference_prices", "route_preference", "relaxed_floor", "capacity_aimd"]);
   const delta = root.number("delta", defaults.delta, (x) => x >= 0 && x <= LN_10, "a number from 0 to ln 10");
   const tau = root.optionalNumber("tau", defaults.tau, (x) => x > 0 && x <= 10, "null or a number above 0 and at most 10");
   // Null is Δ / 2, which a Δ of 0 makes 0: the draw's weights divide by τ.
   if (tau === null && delta === 0) throw refused("tau must be a number above 0 and at most 10 when delta is 0");
   const unselectedShare = root.number("unselected_share", defaults.unselectedShare, unit, UNIT);
+  const failureCostKappa = root.numberWithin("failure_cost_kappa", defaults.failureCostKappa, FAILURE_COST_KAPPA);
   const sessionIdleMs = root.whole("session_idle_ms", defaults.sessionIdleMs, 10_000, 86_400_000);
   const start = startRules(root.member("start"), defaults.start);
   const record = recordRules(root.member("record"), defaults.record);
@@ -871,7 +878,7 @@ function read(document: Json, version: number): RoutingPolicy {
   if (capacityAimd !== undefined && capacityAimd !== null && !isObject(capacityAimd)) {
     throw refused("capacity_aimd must be null or an object");
   }
-  return { version, delta, tau, unselectedShare, sessionIdleMs, start, record, presets, referencePrices, routePreference, relaxedFloor };
+  return { version, delta, tau, unselectedShare, failureCostKappa, sessionIdleMs, start, record, presets, referencePrices, routePreference, relaxedFloor };
 }
 
 type Member = { readonly value: Json; readonly path: string } | null;

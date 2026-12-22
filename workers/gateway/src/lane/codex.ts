@@ -328,7 +328,7 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
     if (next.kind === "left") {
       upstream.cancel();
       forget();
-      return { kind: "left", received };
+      return { kind: "left", received, answered: answer > 0 };
     }
     if (next.kind === "chunk") {
       received += next.bytes.length;

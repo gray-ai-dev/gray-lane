@@ -16,12 +16,16 @@ import {
 } from "@gray/protocol";
 import {
   DEFAULT_PRICE_OVERFLOW_MULTIPLE,
+  DEFAULT_ROUTING_POLICY,
+  drawsExploration,
   effectiveMetrics,
   effectiveWorkloadForRoute,
   evaluateOfficialReferenceAnchor,
   exceedsDefaultPriceOverflowGuard,
   excludesEveryRankedCandidate,
+  explorePriceCap,
   failedConstraint,
+  idleDecayed,
   isCongestionModeActive,
   officialReferenceWorkloadCost,
   presetBandFloor,
@@ -57,8 +61,8 @@ import {
   type Workload,
 } from "@gray/routing";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { imageUsageKnown as imageGate, poolRoutesOf, trafficEnded } from "@gray/snapshot";
-import { effectiveSupplierQuote, generationPriceOf, holdGenerationPriceOf, quoteLongContextThreshold } from "./money.ts";
+import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS, imageUsageKnown as imageGate, poolRoutesOf, trafficEnded } from "@gray/snapshot";
+import { effectiveSupplierQuote, generationPriceOf, holdGenerationPriceOf, quoteLongContextThreshold, routingGenerationPriceOf } from "./money.ts";
 import { rankKeyLeases, type Ordered, type ProbeLeases } from "./plan-order.ts";
 import { routingMaxPriceExcludedError, type PreferenceSource } from "./preference.ts";
 import { RankingBase } from "./ranking-base.ts";
@@ -71,10 +75,37 @@ import { chatFor, type GatewaySnapshot, namesOnly, type RouteRecord, routeServes
  * crates/gray-gateway/src/inference.rs).
  */
 
-/** A route with its customer rate for this request. */
+/**
+ * A route with its expected customer rate (`rate`: used for utility ranking, price-overflow guards,
+ * session comparisons, and `max_price`) and optional conservative hold rate (`holdRate`, set when
+ * distinct from `rate`: used strictly for credit-hold bounding and failover `withinBound` checks).
+ */
 export interface Route {
   readonly record: RouteRecord;
   readonly rate: CustomerRate;
+  readonly holdRate?: CustomerRate;
+}
+
+/** The conservative customer rate used to size credit holds and verify failover bounds. */
+export function holdRateOf(route: Route): CustomerRate {
+  return route.holdRate ?? route.rate;
+}
+
+function sameCustomerRate(a: CustomerRate, b: CustomerRate): boolean {
+  if (a === b) return true;
+  return (
+    a.input === b.input &&
+    a.output === b.output &&
+    a.cacheRead === b.cacheRead &&
+    a.cacheWrite === b.cacheWrite &&
+    a.cacheWrite1h === b.cacheWrite1h &&
+    a.feeBps === b.feeBps &&
+    a.media.imageInput === b.media.imageInput &&
+    a.media.audioInput === b.media.audioInput &&
+    a.media.imageOutput === b.media.imageOutput &&
+    a.media.audioOutput === b.media.audioOutput &&
+    a.media.unit === b.media.unit
+  );
 }
 
 /**
@@ -138,6 +169,14 @@ export function nativeRoutesForPool(snapshot: GatewaySnapshot, poolId: string, r
  * traffic, as a route that is not available; the request record names it as passed over for this word.
  */
 export const RELEASE_OUTDATED = "release_outdated";
+
+/**
+ * The `routing_skipped` reason of a relay stack route published only to name its relay
+ * (`trafficUntil === STACK_UNCOVERED_TRAFFIC_UNTIL_MS`, `0`). Nothing can serve it now, for one of three reasons this
+ * word does not tell apart: no account of the relay can serve the model, the relay's VM is starting, restarting or
+ * failed, or the vendor retired the model.
+ */
+export const STACK_UNCOVERED = "stack_uncovered";
 
 /**
  * The `routing_skipped` reason of an entry's stack route left out because its relay's VM has no usable peer now (resting
@@ -590,6 +629,20 @@ export function releaseOutdated(route: Pick<RouteRecord, "trafficUntil">, nowMs:
   return trafficEnded(route.trafficUntil, nowMs);
 }
 
+/**
+ * Classifies why `route` is out of traffic at `nowMs` for `routing_skipped` and 0-attempt skip attribution:
+ * `null` while its traffic limit has not passed, `STACK_UNCOVERED` when published with
+ * `trafficUntil === STACK_UNCOVERED_TRAFFIC_UNTIL_MS` (`0`) solely to name its relay,
+ * or `RELEASE_OUTDATED` when a positive release traffic window has elapsed.
+ */
+export function trafficLimitSkipReason(
+  route: Pick<RouteRecord, "trafficUntil">,
+  nowMs: number,
+): typeof STACK_UNCOVERED | typeof RELEASE_OUTDATED | null {
+  if (!trafficEnded(route.trafficUntil, nowMs)) return null;
+  return route.trafficUntil === STACK_UNCOVERED_TRAFFIC_UNTIL_MS ? STACK_UNCOVERED : RELEASE_OUTDATED;
+}
+
 /** The offer service regions a preference names (crates/gray-gateway/src/provider_offers.rs `SERVICE_REGIONS`, `region_matches`). */
 const US = new Set(["US East", "US West"]);
 const EU = new Set(["Germany", "France", "Netherlands"]);
@@ -614,6 +667,8 @@ export interface PricingOptions {
   readonly features?: RequestedPricingFeatures;
   /** Conservative upper bound on input tokens (`bodyBound + promptOverhead`), or undefined when unbounded. */
   readonly inputUpperBound?: bigint;
+  /** Expected input tokens for routing quote selection (when absent, falls back to `inputUpperBound`). */
+  readonly estimatedInputTokens?: bigint;
   /** Vendor long-context input token threshold for this model (from reference catalog), when tiered. */
   readonly modelLongContextThreshold?: number;
   /** Uniform customer rate override supplied by `PrivatePricingSession` (preserves per-route supplier `record.quote`). */
@@ -702,13 +757,13 @@ export interface PricedOut<T> {
 
 /**
  * `bound_routes` (`price_routes` after its quote filter): drops the routes whose image usage is not known
- * (`imageGate` of what `gateOf` reads of each), then those without a customer rate (`rateOf`) and those
- * above the request's `maxPrice`, in that order, and bounds the rest at their rates and whether each bills
- * the cache lifetime asked for (`ttlOf`, read only for a route that enters the bound). With no route left,
- * the refusal: 400 `routing_max_price_excluded_all` when the ceiling excluded any, else 503
- * `supplier_quote_unavailable`; a route the image gate dropped was never priced, so it never makes it the
- * first. The kept routes keep their order. The ceiling's refusal names the routes it priced out, with the rates it
- * compared (`bound_routes_noting`): what the request's routing record says of it.
+ * (`imageGate` of what `gateOf` reads of each), then those without a customer rate (`rateOf` or `holdRateOfFn`)
+ * and those whose conservative hold rate exceeds the request's `maxPrice`, in that order, and bounds the rest at
+ * their hold rates and whether each bills the cache lifetime asked for (`ttlOf`, read only for a route that
+ * enters the bound). With no route left, the refusal: 400 `routing_max_price_excluded_all` when the ceiling
+ * excluded any, else 503 `supplier_quote_unavailable`; a route the image gate dropped was never priced, so it
+ * never makes it the first. The kept routes keep their order. The ceiling's refusal names the routes it priced
+ * out, with the hold rates it compared (`bound_routes_noting`): what the request's routing record says of it.
  */
 export function boundRoutes<T>(
   routes: readonly T[],
@@ -717,8 +772,9 @@ export function boundRoutes<T>(
   ttlOf: (route: T) => boolean,
   maxPrice: MaxPrice | null,
   billed: BilledInput,
+  holdRateOfFn?: (route: T) => CustomerRate | undefined,
 ):
-  | { readonly ok: true; readonly kept: { readonly route: T; readonly rate: CustomerRate }[]; readonly bound: RateBound; readonly unpriced?: readonly T[] }
+  | { readonly ok: true; readonly kept: { readonly route: T; readonly rate: CustomerRate; readonly holdRate: CustomerRate }[]; readonly bound: RateBound; readonly unpriced?: readonly T[] }
   | { readonly ok: false; readonly status: 400; readonly code: "routing_max_price_excluded_all"; readonly pricedOut: readonly PricedOut<T>[] }
   | { readonly ok: false; readonly status: 503; readonly code: "supplier_quote_unavailable"; readonly pricedOut?: undefined } {
   const gated = routes.filter((r) => {
@@ -726,23 +782,24 @@ export function boundRoutes<T>(
     return imageGate(gate.protocol, gate.proved, gate.pricesImageTokens);
   });
   let bound = rateBound(billed);
-  // A customer price ceiling is applied here rather than after ranking, so the reservation is sized
-  // from the routes that survive it.
+  // A customer price ceiling is applied here against the conservative hold rate rather than after ranking,
+  // so no route that could settle above `maxPrice` survives and the reservation is sized from the survivors.
   const pricedOut: PricedOut<T>[] = [];
   const unpriced: T[] = [];
-  const kept: { route: T; rate: CustomerRate }[] = [];
+  const kept: { route: T; rate: CustomerRate; holdRate: CustomerRate }[] = [];
   for (const route of gated) {
     const rate = rateOf(route);
-    if (rate === undefined) {
+    const holdRate = holdRateOfFn !== undefined ? holdRateOfFn(route) : rate;
+    if (rate === undefined || holdRate === undefined) {
       unpriced.push(route);
       continue;
     }
-    if (!withinMaxPrice(maxPrice, rate, billed)) {
-      pricedOut.push({ route, ...comparedRates(rate, billed) });
+    if (!withinMaxPrice(maxPrice, holdRate, billed)) {
+      pricedOut.push({ route, ...comparedRates(holdRate, billed) });
       continue;
     }
-    bound = includeRate(bound, rate, ttlOf(route));
-    kept.push({ route, rate });
+    bound = includeRate(bound, holdRate, ttlOf(route));
+    kept.push({ route, rate, holdRate });
   }
   if (kept.length === 0) return pricedOut.length > 0 ? { ok: false, status: 400, code: "routing_max_price_excluded_all", pricedOut } : { ok: false, status: 503, code: "supplier_quote_unavailable" };
   return unpriced.length > 0 ? { ok: true, kept, bound, unpriced } : { ok: true, kept, bound };
@@ -786,6 +843,22 @@ export function routeToolReserveMicrousd(route: Route, features: RequestedPricin
     total = total + part > I64_MAX ? I64_MAX : total + part;
   }
   return total;
+}
+
+/**
+ * 1.25x integer safety margin (5/4) applied when comparing `estimatedInputTokens` (`floor(utf8Bytes / 4)`)
+ * against a route's `long_context` threshold. Across the frozen calibration corpus
+ * (`docs/research/partial-token-divisor.md`), `floor(bytes / 4)` measures aggregate `est / real` of
+ * 0.92 (`o200k`) and 0.83 (`cl100k`), and lower for CJK/code-dense inputs. Comparing
+ * `estimatedInput * 5n > BigInt(th) * 4n` switches prompts whose true token count can cross `th`
+ * (e.g. ~220k–272k estimated against a 272k threshold) to the long-context routing quote while keeping
+ * prompts up to 0.8 * `th` (~217.6k for 272k) on the base routing quote.
+ */
+const LONG_CONTEXT_ESTIMATE_MARGIN_NUM = 5n;
+const LONG_CONTEXT_ESTIMATE_MARGIN_DEN = 4n;
+
+function estimateExceedsThreshold(estimatedInput: bigint, threshold: number): boolean {
+  return estimatedInput * LONG_CONTEXT_ESTIMATE_MARGIN_NUM > BigInt(threshold) * LONG_CONTEXT_ESTIMATE_MARGIN_DEN;
 }
 
 /**
@@ -837,28 +910,44 @@ export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput
     });
     if (pool.length === 0) return { ok: false, status: 400, code: "unsupported_long_context" };
   }
+  const estimatedInput = options.estimatedInputTokens;
   const bounded = boundRoutes(
     pool,
     (record) => ({ protocol: record.protocol, proved: (record.proved ?? []).includes("image_output"), pricesImageTokens: record.quote.media.imageOutput !== null }),
     (record) => {
       const th = quoteLongContextThreshold(record.quote, features.serviceTier, pricedAtMs);
       const mayHitLongContext = th !== undefined && (inputUpper === undefined || inputUpper > BigInt(th));
-      const baseTh = features.serviceTier !== null ? quoteLongContextThreshold(record.quote, null, pricedAtMs) : undefined;
-      const baseMayHitLongContext = baseTh !== undefined && (inputUpper === undefined || inputUpper > BigInt(baseTh));
-      return holdGenerationPriceOf(record.quote, feeBps, features.serviceTier, mayHitLongContext, pricedAtMs, baseMayHitLongContext)?.rate;
+      const expectLongContext = th !== undefined && (estimatedInput !== undefined ? estimateExceedsThreshold(estimatedInput, th) : mayHitLongContext);
+      return routingGenerationPriceOf(record.quote, feeBps, features.serviceTier, expectLongContext, pricedAtMs)?.rate;
     },
     (record) => record.cacheTtlAsRequested,
     maxPrice,
     billed,
+    (record) => {
+      const th = quoteLongContextThreshold(record.quote, features.serviceTier, pricedAtMs);
+      const mayHitLongContext = th !== undefined && (inputUpper === undefined || inputUpper > BigInt(th));
+      const expectLongContext = th !== undefined && estimatedInput !== undefined && estimateExceedsThreshold(estimatedInput, th);
+      const baseTh = features.serviceTier !== null ? quoteLongContextThreshold(record.quote, null, pricedAtMs) : undefined;
+      const baseMayHitLongContext = baseTh !== undefined && (inputUpper === undefined || inputUpper > BigInt(baseTh));
+      const baseExpectLongContext = baseTh !== undefined && estimatedInput !== undefined && estimateExceedsThreshold(estimatedInput, baseTh);
+      return holdGenerationPriceOf(
+        record.quote,
+        feeBps,
+        features.serviceTier,
+        mayHitLongContext || expectLongContext,
+        pricedAtMs,
+        baseMayHitLongContext || baseExpectLongContext,
+      )?.rate;
+    },
   );
   if (!bounded.ok) return bounded;
-  const routes = bounded.kept.map(({ route, rate }) => ({ record: route, rate }));
+  const routes = bounded.kept.map(({ route, rate, holdRate }) => (sameCustomerRate(rate, holdRate) ? { record: route, rate } : { record: route, rate, holdRate }));
   return { ok: true, routes, bound: bounded.bound, toolReserve: toolReserveMicrousd(routes, features, feeBps), ...(bounded.unpriced !== undefined ? { unpriced: bounded.unpriced } : {}) };
 }
 
 /** A route still priced within the admitted bound (`CustomerRate::within`): failover never moves above it. */
 export function withinBound(route: Route, bound: RateBound): boolean {
-  return within(route.rate, bound, route.record.cacheTtlAsRequested);
+  return within(holdRateOf(route), bound, route.record.cacheTtlAsRequested);
 }
 
 /** The largest prompt allowance any route declared (`prompt_overhead`), or the reserved default. */
@@ -1076,6 +1165,8 @@ export interface UtilityAsk {
   readonly drawFactors?: ReadonlyMap<string, number>;
   /** The widened preset availability floor applied to all candidates (`presetBandAsk`); null or absent: the preset's. */
   readonly presetBandFloor?: number | null;
+  /** The ask's availability floor is its preset's own, which does not hold exploration (@gray/routing `UtilityInput.floorIsPreset`). */
+  readonly floorIsPreset?: boolean;
   /** Congestion-priced utility switch (`ROUTING_CONGESTION_MODE`): omitted or `"off"` keeps legacy `DeclineMemory` behavior. */
   readonly congestionMode?: CongestionMode;
   /** Whether this ranking is redrawing a session whose pinned route declined before dialing a vendor. */
@@ -1102,15 +1193,21 @@ const UNPRICED: RoutePrice = { meter: "tokens", input: 0n, output: 0n, cacheRead
  * `routes`, a request's of one model, and their population as the formula reads them (docs/utility-routing.md "The
  * rankers"): each route's rank key in the request's mode, operator, protocol and customer price, what the formula reads
  * of its record at its capacity key and whether its circuit for that key is open, as the snapshot's ranker holds them
- * (`scoringSummary`, `circuitOf`). Each key is in the route's egress region (`regionOf`, the gateway's own by default): an entry reads its
+ * (`scoringSummary`, `circuitOf`), the record's availability counts decayed to `nowMs` (@gray/routing `idleDecayed`: the one
+ * place they are, so the formula, the checks, the standing and the record view read the same). Each key is in the route's egress region (`regionOf`, the gateway's own by default): an entry reads its
  * endpoint routes' circuits under the keys their attempts take permits under; the record is the endpoint root's, one for
  * every region.
  */
 export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Route[], nowMs: number, stream: boolean, regionOf?: RankRegionOf, feedAt = nowMs): UtilityRoutes {
   const ranker = rankerFor(snapshot, nowMs, feedAt);
+  const decay = (snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY).record;
+  const read = (capacityKey: string) => {
+    const summary = ranker.scoringSummary(capacityKey);
+    return summary === null ? null : idleDecayed(summary, nowMs, decay);
+  };
   const of = (record: RouteRecord, price: RoutePrice): UtilityRoute => {
     const key = rankKeyOf(record, stream, regionOf?.(record));
-    return { key, endpointId: record.endpointId, operator: record.operator, model: record.model, protocol: record.protocol, price, summary: ranker.scoringSummary(record.capacityKey), open: ranker.circuitOf(key, nowMs)?.open === true };
+    return { key, endpointId: record.endpointId, operator: record.operator, model: record.model, protocol: record.protocol, price, summary: read(record.capacityKey), open: ranker.circuitOf(key, nowMs)?.open === true };
   };
   const keyed = new Map<string, UtilityRoute>();
   for (const r of routes) {
@@ -1145,6 +1242,10 @@ export function passesConstraints(route: UtilityRoute, ask: UtilityAsk, routes: 
  * are sized over the passing ones alone, as over the routes within the customer's max price, while the formula still ranks
  * every route and names the ones it excludes. When none passes, every route is sized for and the formula's ranking refuses
  * the model, recording what it ranked by (finding 33; the server's `screen_constraints`).
+ *
+ * A request that draws exploration (`drawsExploration`, known from its seeds before it is ranked) may be sent to a route
+ * its preset's own floor alone leaves out (`UtilityAsk.floorIsPreset`), so such routes within the exploration cap of the
+ * dearest passing one are sized for too; every other request's hold is as without them.
  */
 export function screenConstraints(routes: readonly Route[], ask: UtilityAsk, u: UtilityRoutes, stream: boolean, regionOf?: RankRegionOf): { readonly passing: Route[]; readonly excluded: Route[] } {
   const passing: Route[] = [];
@@ -1154,7 +1255,12 @@ export function screenConstraints(routes: readonly Route[], ask: UtilityAsk, u: 
     const route = u.routes.find((x) => x.key === key);
     (route === undefined || passesConstraints(route, ask, u) ? passing : excluded).push(r);
   }
-  return passing.length === 0 ? { passing: [...routes], excluded: [] } : { passing, excluded };
+  if (passing.length === 0) return { passing: [...routes], excluded: [] };
+  if (ask.floorIsPreset !== true || !drawsExploration(ask)) return { passing, excluded };
+  const cost = (r: Route) => workloadCost(routePrice(r.rate), ask.params.workload);
+  const cap = explorePriceCap(Math.max(...passing.map(cost)));
+  const explorable = new Set(presetFloorAlone(excluded, passing, ask, u, stream, regionOf).filter((r) => cost(r) <= cap));
+  return { passing: routes.filter((r) => explorable.has(r) || passing.includes(r)), excluded: excluded.filter((r) => !explorable.has(r)) };
 }
 
 /**
@@ -1208,8 +1314,18 @@ export function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput 
             ...(ask.drawFactors === undefined ? {} : { drawFactors: ask.drawFactors }),
           }),
     presetBandFloor: ask.presetBandFloor ?? null,
+    ...(ask.floorIsPreset === true ? { floorIsPreset: true } : {}),
     ...(ask.clientProtocol === undefined ? {} : { clientProtocol: ask.clientProtocol }),
   };
+}
+
+/**
+ * `ask` as a failover ranks the routes left: as a session's hit, so that nothing explores. The seeds are the admission's,
+ * so a request that explored would draw exploration again when it re-ranks (its next planned route had no permit, or a
+ * customer order applies), and go outside the window once more instead of to the best route left.
+ */
+export function failoverAsk(ask: UtilityAsk): UtilityAsk {
+  return { ...ask, sessionHit: true };
 }
 
 /**
@@ -1421,8 +1537,8 @@ export function rankedFeed(snapshot: GatewaySnapshot, nowMs: number): { readonly
 
 /**
  * What the formula reads of the record of the route of capacity key `capacityKey`, as the ranker that ranks
- * `snapshot`'s routes holds it at `nowMs` (`Ranker.scoringSummary`): what `utilityRoutesOf` gives the formula, for the
- * reads beside it (routing-views.ts `routeEstimates`). Null: none, and none while ranking reads no feed.
+ * `snapshot`'s routes holds it at `nowMs` (`Ranker.scoringSummary`), its availability counts as merged (`utilityRoutesOf`
+ * decays them for the formula), for the reads beside it (routing-views.ts `routeEstimates`). Null: none, and none while ranking reads no feed.
  */
 export function scoringSummaryAt(snapshot: GatewaySnapshot, capacityKey: string, nowMs: number): ScoringSummary | null {
   return rankerFor(snapshot, nowMs).scoringSummary(capacityKey);

@@ -289,6 +289,8 @@ const ROUTING_PRESETS = ["interactive", "autonomous", "standard", "flex"] as con
 const ROUTING_MODE_SOURCES = ["request", "key"] as const;
 /** What a record says of the checks that read the feed (@gray/routing `RoutingChecks`): one closed word. */
 const ROUTING_CHECKS = ["unapplied", "relaxed"] as const;
+/** What could name a request's conversation (`@gray/routing` `CONVERSATION_SOURCES`; parity-tested in gateway lane-units). */
+export const LANE_CONVERSATION_SOURCES = ["client", "continuation", "cache_key", "prefix", "none"] as const;
 const ROUTING_PERCENTILES = ["p50", "p90", "p99"] as const;
 const ROUTING_CONSTRAINTS = ["min_availability", "max_ttft_ms", "min_tps", "min_context_tokens", "max_price_multiple"] as const;
 const ROUTING_HEAD_REASONS = ["ranking", "session", "order", "tool_call_issuer", "account_block", "unselected", "recovery_probe", "recovery_trial"] as const;
@@ -516,6 +518,9 @@ const laneRoutingSchema = z
     // Closed retry-stop reason (`@gray/errors/stops` `STOPS`, 2026-12-19). Optional:
     // absent on clean first-attempt replies and pre-upgrade entries (bridge-first rollout).
     retry_stop: z.enum(STOPS).optional(),
+    // What could name the request's conversation (2026-12-22): one closed word, never the name or a hash of it.
+    // Optional: absent before pricing and from pre-upgrade entries (bridge-first rollout).
+    conversation_source: z.enum(LANE_CONVERSATION_SOURCES).optional(),
   })
   .strict()
   // A refused request chose no route, kept no session, put no route first and drew from none.
@@ -656,6 +661,7 @@ function routingDtoOf(routing: object): LaneRoutingDto | null {
     ...(r.preference_summary === undefined ? {} : { preference_summary: preferenceSummaryDtoOf(r.preference_summary) }),
     ...(r.client_retrying === undefined ? {} : { client_retrying: r.client_retrying }),
     ...(r.retry_stop === undefined ? {} : { retry_stop: r.retry_stop }),
+    ...(r.conversation_source === undefined ? {} : { conversation_source: r.conversation_source }),
   };
   const parsed = laneRoutingSchema.safeParse(projected);
   if (parsed.success) return parsed.data;
@@ -1000,6 +1006,9 @@ const EVENT_COLUMNS: readonly EventColumn[] = [
   { key: "body_read_ms", kind: "int" },
   { key: "request_tools", kind: "forbidden" },
   { key: "response_tool_calls", kind: "forbidden" },
+  // Whether the answer carried reasoning: one boolean, nothing of the reasoning. A bridge before it refuses the document
+  // and nothing strips it, so the bridge goes out before an entry that writes it.
+  { key: "response_reasoning", kind: "bool" },
   { key: "usage_reasoning_tokens", kind: "int" },
   { key: "trust_mode", kind: "string" },
   { key: "trust_request_violations", kind: "forbidden" },

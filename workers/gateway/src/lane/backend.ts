@@ -16,6 +16,7 @@ import {
   PEER_FRAME_MAX_BYTES,
   PEER_GATE_REFUSED,
   EGRESS_CHECK_FAILED_CODE,
+  EGRESS_RESTORED_MEDIA_CODE,
   PEER_HOSTED_TOOL_WORDS,
   PEER_REFUSAL_STATUS,
   peerErrorHeadersOf,
@@ -71,6 +72,7 @@ import { stackRouteAccountIds, type StackRelayConfig, type StackRelayRoute, type
 import { DEBUG_ANSWER_CAPTURE_MAX_BYTES } from "./stack-debug.ts";
 import { keptDebugBody, sanitizeCapturedAttempt, type CapturedCallInput } from "./stack-debug-record.ts";
 import { grayOwnsEnding, relayFaulted } from "./stack-fault.ts";
+import type { LaneAlerts } from "./remote/alerts.ts";
 import { noteStackCheck, type StackCheckSeen } from "./stack-check-alert.ts";
 import { stackRequestBody } from "./stack-rewrite.ts";
 import type { LaneState, LaneTiming, StackTransport } from "./types.ts";
@@ -171,6 +173,8 @@ export interface BackendInput {
   readonly waitUntil: (promise: Promise<unknown>) => void;
   /** Where a closed call's non-compliant change goes (`StackRelayConfigProvider.violation`, docs/design/relay-ejection.md). */
   readonly violation?: (found: StackViolationFound) => void;
+  /** Where the VM's own check alert goes besides its log (`remote/alerts.ts`). */
+  readonly alerts?: LaneAlerts;
   /**
    * The stack VM's debug store (docs/design/relay-debug-sharing.md §2): what Gray's programs saw of the call, once it
    * ended. Present, the call asks egress for its forwarded bodies too. Absent (a VM that shares nothing): neither.
@@ -397,6 +401,8 @@ class BackendRun {
   readonly #readsDeclineHeld: boolean;
   /** The entry named `check_failed`: it reads `EGRESS_CHECK_FAILED_CODE` on a `not_dialed` end. */
   readonly #readsCheckFailed: boolean;
+  /** The entry named `restored_media`: it reads `EGRESS_RESTORED_MEDIA_CODE` on a `not_dialed` end. */
+  readonly #readsRestoredMedia: boolean;
   /** The entry named `conn_reused`: it reads the member on the attempts of `end.trace`. */
   readonly #readsConnReused: boolean;
   /** The entry named `account_fault`: it reads `end.account_fault` on a `relay_failed` end of a proxied call reset before any answer. */
@@ -454,6 +460,7 @@ class BackendRun {
     this.#readsDeclineStatus = reads.has("decline_status");
     this.#readsDeclineHeld = reads.has("decline_held");
     this.#readsCheckFailed = reads.has("check_failed");
+    this.#readsRestoredMedia = reads.has("restored_media");
     this.#readsConnReused = reads.has("conn_reused");
     this.#readsAccountFault = reads.has("account_fault");
     this.#readsFillOutput = reads.has("fill_output");
@@ -487,7 +494,7 @@ class BackendRun {
       await call?.close();
       if (call !== null) reportViolation(call, this.#input.violation, this.#input.envelope.rid);
       // Gray's own S18 check: failed on this call (alert, said again while it goes on), or passed (resolves it).
-      if (call !== null) noteStackCheck(this.#input.config?.relayId ?? null, stackCheckSeen(call), this.#input.clock());
+      if (call !== null) noteStackCheck(this.#input.config?.relayId ?? null, stackCheckSeen(call), this.#input.clock(), this.#input.alerts);
       const declineVerdict =
         (this.#readsDeclinePacing || this.#readsDeclineHeld) && ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call !== null
           ? await this.#declineVerdict(call)
@@ -943,6 +950,8 @@ class BackendRun {
         call.fault = { by: "gray", why: "egress_control" };
         return { outcome: "not_dialed", code: this.#readsCheckFailed ? EGRESS_CHECK_FAILED_CODE : "egress_control" };
       }
+      // An earlier turn's media the relay sent by address: the entry tells the client so, and counts it against nothing.
+      if (outcome.code === undefined && this.#readsRestoredMedia && call.egressRefusedRestoredMedia) return { outcome: "not_dialed", code: EGRESS_RESTORED_MEDIA_CODE };
       return { outcome: "not_dialed", code: outcome.code ?? fault?.why ?? "relay_transport" };
     }
     if (outcome.kind === "vendor_error") {

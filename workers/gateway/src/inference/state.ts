@@ -10,8 +10,8 @@ import type { ApiError, Origins, AccountBlock, Stop } from "@gray/errors";
 import type { OpencodeThinking } from "@gray/control";
 import type { BilledInput } from "@gray/holds";
 import type { Json, JsonObject } from "@gray/json";
-import { NO_PRICING_FEATURES, type PromptUnits, type RequestedPricingFeatures } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type RoutingPoolFallback, type RoutingPoolRefusal, type SessionKind } from "@gray/routing";
+import { NO_PRICING_FEATURES, type CanonicalRequest, type PromptUnits, type RequestedPricingFeatures } from "@gray/protocol";
+import { type ConversationSource, DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type RoutingPoolFallback, type RoutingPoolRefusal, type SessionKind } from "@gray/routing";
 import type { Translation } from "@gray/translation";
 import { RateUnit } from "../admission.ts";
 import type { RequestBudget } from "../budget.ts";
@@ -36,7 +36,7 @@ import type { RequestToolIds } from "../tool-ids.ts";
 import type { Forwarded, ResponseHash } from "../lane/hooks.ts";
 import type { StackEventsChain } from "@gray/attest";
 import type { RewriteDecisions } from "../lane/plan.ts";
-import type { PeerExpansionReceiptMeta, SealedItemState, SealedResponseState } from "../lane/responses-continuation.ts";
+import type { ExpandZeroRetentionResult, PeerExpansionReceiptMeta, SealedItemState, SealedResponseState } from "../lane/responses-continuation.ts";
 import type { EntryRouteClass } from "@gray/lane-wire";
 import type { LaneAttempt, LaneDeps, LanePolicyOutcome, LaneReceiptDraft } from "../lane/types.ts";
 import type { StackEventDigester } from "@gray/lane";
@@ -396,6 +396,8 @@ export interface RoutingState {
   readonly heldProbe: HeldProbe;
 /** The conversation's cache affinity key for the model being served (`affinity_key`); null without a cache intent, under an order, or with affinity off. */
   affinityKey: string | null;
+  /** What could name the request's conversation, for its record (conversation-source.ts); null before pricing. */
+  conversationSource: ConversationSource | null;
 /**
  * The request's session for the model being served (docs/utility-routing.md "Sessions", `sessionKey`) and what its key
  * was made of; null while its preference keeps it from going back to a provider (affinity off, an order).
@@ -437,7 +439,7 @@ export interface RoutingState {
  *   `item_reference`) with known parent `parentTokens`; input upper bound is `parentTokens + ownInputTokens`.
  */
 export type ContinuationSizing =
-  | { readonly kind: "zdr_expanded"; readonly units: PromptUnits; readonly billed: BilledInput }
+  | { readonly kind: "zdr_expanded"; readonly units: PromptUnits; readonly billed: BilledInput; readonly estimatedInputTokens: bigint }
   | { readonly kind: "parent_bound"; readonly parentTokens: bigint; readonly ownInputTokens: bigint };
 
 /**
@@ -765,6 +767,10 @@ export interface ZdrState {
   laneZdrAffinityId: string | null;
 /** Parsed request body held for Turn 1 sealing on zero-retention Responses routes. */
   laneZdrRequestBody: Json | null;
+/** Pre-computed zero-retention expansion shared across translated and mixed-protocol sizing/dispatch on Turn 2+. */
+  laneTranslatedExpansion: ExpandZeroRetentionResult | null;
+/** Canonical projection of `laneTranslatedExpansion.expandedValue` for mixed pricing and carried-input sizing. */
+  laneTranslatedCanonical: CanonicalRequest | null;
 /**
  * The 413 of the latest route passed over because the body it would be sent is larger than Gray holds of one
  * request where that route is served (the confidential VM's limit, the client's body after its zero-retention
@@ -983,6 +989,7 @@ export function newRoutingState(): RoutingState {
     poolRefusal: null,
     heldProbe: new HeldProbe(),
     affinityKey: null,
+    conversationSource: null,
     session: null,
     sessionProvider: null,
     sessionEstablishedAt: null,
@@ -1148,6 +1155,8 @@ export function newZdrState(): ZdrState {
     laneSealedItems: new Map<string, SealedItemState>(),
     laneZdrAffinityId: null,
     laneZdrRequestBody: null,
+    laneTranslatedExpansion: null,
+    laneTranslatedCanonical: null,
     bodyLimitRefusal: null,
     zdrFallbackUsed: false,
     zdrSuppressInclude: false,

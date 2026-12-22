@@ -72,6 +72,16 @@ export const PEER_ATTACH_HEADERS = Object.freeze({
   bridgeSignature: "x-gray-peer-attach-bridge",
 });
 
+/**
+ * A stack VM's proof on its own `GET /v1/aci/attestation?nonce=`, so that the entry answers it from quotes kept for
+ * stack VMs (attestation.ts `AttestationGuard`) whatever the public asks for: `<relay id> <issued_ms> <signature>`, the
+ * signature by the VM's `LANE_BRIDGE_KEY_SEED` over the domain line and JCS{relay, entry, nonce, issued_ms}. It opens
+ * nothing else: the report is public, and a request without a proof the entry can check is answered as the public's.
+ */
+export const PEER_ATTEST_HEADER = "x-gray-peer-attest";
+/** Distinct from the attach domains and the bridge's request domain, so no other signature of the key is a proof. */
+export const PEER_ATTEST_DOMAIN = "gray-peer-attest-v1\n";
+
 /** Section 3.5's bounds. */
 export const PEER_ATTACH_LIMITS = Object.freeze({
   /** How old or ahead an attach's `issued_ms` may be (±10 min). */
@@ -150,7 +160,10 @@ export function channelKeyset(digest: string): string {
 }
 
 function attachDomainMessage(domainLine: string, claims: AttachClaims): Uint8Array {
-  const body = jcsBytes({ relay: claims.relay, keyset: claims.keyset, entry: claims.entry, entry_spki: claims.entry_spki, session: claims.session, issued_ms: BigInt(claims.issued_ms) });
+  return underDomain(domainLine, jcsBytes({ relay: claims.relay, keyset: claims.keyset, entry: claims.entry, entry_spki: claims.entry_spki, session: claims.session, issued_ms: BigInt(claims.issued_ms) }));
+}
+
+function underDomain(domainLine: string, body: Uint8Array): Uint8Array {
   const domain = new TextEncoder().encode(domainLine);
   const out = new Uint8Array(domain.length + body.length);
   out.set(domain);
@@ -179,8 +192,11 @@ export async function signAttachBridge(signer: { sign(message: Uint8Array): Prom
 }
 
 async function verifyUnderDomain(domainLine: string, publicKeys: readonly string[], claims: AttachClaims, signature: string): Promise<boolean> {
+  return verifyMessage(publicKeys, attachDomainMessage(domainLine, claims), signature);
+}
+
+async function verifyMessage(publicKeys: readonly string[], message: Uint8Array, signature: string): Promise<boolean> {
   if (!SIGNATURE.test(signature)) return false;
-  const message = attachDomainMessage(domainLine, claims);
   const sig = base64UrlBytes(signature);
   if (sig === null || sig.length !== 64) return false;
   for (const key of publicKeys) {
@@ -198,6 +214,34 @@ export async function verifyAttach(publicKeys: readonly string[], claims: Attach
 /** Whether `signature` (unpadded base64url) verifies as a `LANE_BRIDGE_KEY_SEED` attach co-signature under one of `publicKeys` (64 hex each). */
 export async function verifyAttachBridge(publicKeys: readonly string[], claims: AttachClaims, signature: string): Promise<boolean> {
   return verifyUnderDomain(PEER_ATTACH_BRIDGE_DOMAIN, publicKeys, claims, signature);
+}
+
+/** The facts a stack VM's attestation proof signs (`PEER_ATTEST_HEADER`). */
+export interface AttestProofClaims {
+  readonly relay: string;
+  /** The entry name the VM asked. */
+  readonly entry: string;
+  readonly nonce: string;
+  readonly issued_ms: number;
+}
+
+const attestProofMessage = (claims: AttestProofClaims): Uint8Array =>
+  underDomain(PEER_ATTEST_DOMAIN, jcsBytes({ relay: claims.relay, entry: claims.entry, nonce: claims.nonce, issued_ms: BigInt(claims.issued_ms) }));
+
+/** The value of `PEER_ATTEST_HEADER` for `claims`. */
+export async function signAttestProof(signer: { sign(message: Uint8Array): Promise<Uint8Array> }, claims: AttestProofClaims): Promise<string> {
+  return `${claims.relay} ${claims.issued_ms} ${base64Url(await signer.sign(attestProofMessage(claims)))}`;
+}
+
+/** The relay a request for `nonce` at `entry` proves it is a VM of, or null: no proof, one too old, or one no registered key of the relay made. */
+export async function provenAttestRelay(value: string | null, entry: string, nonce: string, nowMs: number, bridgeKeysOf: (relay: string) => readonly string[] | null): Promise<string | null> {
+  const parts = value?.split(" ") ?? [];
+  if (parts.length !== 3) return null;
+  const [relay, issued, signature] = parts as [string, string, string];
+  if (!RELAY_ID.test(relay) || !ISSUED.test(issued) || Math.abs(nowMs - Number(issued)) > PEER_ATTACH_LIMITS.issuedMaxAgeMs) return null;
+  const keys = bridgeKeysOf(relay);
+  if (keys === null || keys.length === 0) return null;
+  return (await verifyMessage(keys, attestProofMessage({ relay, entry, nonce, issued_ms: Number(issued) }), signature)) ? relay : null;
 }
 
 /** An attach's headers, read strictly: null when one is missing or malformed. `entry` is the host the VM dialed. */

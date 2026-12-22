@@ -290,6 +290,11 @@ function translationOf(id: unknown): Translation | null {
   return typeof id === "string" && Object.hasOwn(TRANSLATIONS, id) ? TRANSLATIONS[id as TranslationPolicyId] : null;
 }
 
+/** The post-translation rewrite policy for `declaredIn`, or null when `declaredIn` is not a known translation policy. */
+export function translationPolicyById(id: unknown): LaneRewritePolicy | null {
+  return translationOf(id)?.policy ?? null;
+}
+
 /** What the replay needs besides the received bytes: the receipt's endpoint and its translation. */
 export interface TranslationSpec {
   /** The receipt's `endpoint`: the path the client called. */

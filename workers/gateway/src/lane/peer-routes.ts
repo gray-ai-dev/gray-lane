@@ -19,7 +19,9 @@ import { trustGate } from "../trust.ts";
 import { peerOverloaded, peerRefusal, serveBackend } from "./backend.ts";
 import { bridgeFetch, stackTransportOf, type LaneEnv, type LaneIsolate } from "./deps.ts";
 import { BridgePeerVerifier, PEER_HELLO_REFUSAL_STATUS, PeerAttempts, PeerState, peerListKeys, verifyEntryReport } from "./peer.ts";
+import { laneAlerts } from "./remote/alerts.ts";
 import { BackgroundClient } from "./remote/background.ts";
+import type { BridgeClientOptions } from "./remote/client.ts";
 import type { LaneProcessState } from "./state.ts";
 import { aciJson } from "./receipts.ts";
 import { stackDebugOf } from "./stack-debug.ts";
@@ -52,6 +54,8 @@ export const PEER_HELLO_MAX_BYTES = 1024 * 1024;
 export interface Backend {
   readonly peer: PeerState;
   readonly verifier: Pick<BridgePeerVerifier, "refresh">;
+  /** The VM's own signed calls to the bridge, for its alert lines. */
+  readonly bridge: BridgeClientOptions;
   readonly timers: StreamTimers;
 }
 
@@ -73,17 +77,18 @@ export function backendOf(state: LaneProcessState, env: LaneEnv & Readonly<Recor
     return null;
   }
   if (keys === null) return null;
-  const background = new BackgroundClient({
+  const bridge: BridgeClientOptions = {
     baseUrl: state.bridgeUrl,
     keyId: state.laneKeyId,
     signingKey: state.bridgeSigner,
     fetch: bridgeFetch(env.LANE_BRIDGE, cfg.deployEnv),
     now: state.now,
     onOk: (at) => state.bridgeLiveness.recordOk(at),
-  });
+  };
+  const background = new BackgroundClient(bridge);
   const verifier = new BridgePeerVerifier(background, keys, state.now);
   const peer = new PeerState({ keysetDigest: state.keysetDigest, verify: (report, nonce) => verifyEntryReport(report, nonce, verifier, state.now), now: state.now, attemptsMs: cfg.streamTotalSeconds * 1000 });
-  const backend = { peer, verifier, timers: platformTimers };
+  const backend = { peer, verifier, bridge, timers: platformTimers };
   backends.set(state, backend);
   return backend;
 }
@@ -199,6 +204,7 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
       waitUntil: (promise) => ctx.waitUntil(promise),
       // Gray's request id, for the console's account of a violation only (docs/design/relay-ejection.md section 3).
       violation: (found) => state.stackConfig.violation?.(found, peerRequestIdOf(request.headers), ctx),
+      alerts: laneAlerts(backend.bridge, (work) => ctx.waitUntil(work)),
       ...debugCapture(state, env, cfg),
     });
   } catch (error) {

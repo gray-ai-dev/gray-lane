@@ -4,7 +4,7 @@ import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { z } from "zod";
 import { BridgeWireError } from "./error.ts";
 import { uintSchema } from "./ints.ts";
-import { EGRESS_CHECK_FAILED_CODE, PEER_GATE_REFUSED, PEER_OVERLOADED_CODE, PEER_PLAN_CODES, PEER_REFUSAL_CODES, PEER_REFUSAL_STATUS, type PeerRefusalCode } from "./not-dialed.ts";
+import { EGRESS_CHECK_FAILED_CODE, EGRESS_RESTORED_MEDIA_CODE, PEER_GATE_REFUSED, PEER_OVERLOADED_CODE, PEER_PLAN_CODES, PEER_REFUSAL_CODES, PEER_REFUSAL_STATUS, type PeerRefusalCode } from "./not-dialed.ts";
 import { LANE_ROUTE_NAME_PATTERN, laneReportedUsageSchema } from "./records.ts";
 import { decodeSchedulerBody, encodeSchedulerBody } from "./scheduler.ts";
 import type { BridgeSigner } from "./signing.ts";
@@ -146,6 +146,10 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * counts the attempt against no route breaker, ranking or uptime (design-vendor-reset-blast-radius.md). An entry that
  * did not name it, or a stack VM before it, gets no member and counts the attempt as before.
  *
+ * `restored_media`: `end.code` `EGRESS_RESTORED_MEDIA_CODE` on a `not_dialed` end when egress refused an earlier turn's
+ * media the relay sent by address, so the entry tells the client why. An entry that did not name it gets
+ * `relay_error_status` there, as before.
+ *
  * `fill_output`: a streamed Responses answer on a Codex route whose terminal `response.output` comes empty after its
  * done items is sent with those items written in, and the inner receipt declares it (`response.returned.rewrites`,
  * gray-lane-response-rewrites-v2 `fill_output`). Unlike the other words it is named per request, not by every entry of
@@ -154,7 +158,7 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * `x-gray-receipt-rewrites: v1` (gateway lane/fill-output-gate.ts). Without it, or from a stack VM before it, the
  * stream goes as the vendor sent it and its receipt declares no such rewrite.
  */
-export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault", "fill_output"] as const;
+export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault", "restored_media", "fill_output"] as const;
 export type PeerEndRead = (typeof PEER_END_READS)[number];
 
 /**
@@ -491,9 +495,9 @@ export type PeerEndOutcome = (typeof PEER_END_OUTCOMES)[number];
 export { PEER_GATE_REFUSED, PEER_PLAN_CODES };
 /**
  * `end.code`: a plan code, the closed word of what failed (`STACK_FAULT_WHYS`, the trace's), `PEER_GATE_REFUSED`, or
- * `EGRESS_CHECK_FAILED_CODE` (to an entry that reads `check_failed`).
+ * `EGRESS_CHECK_FAILED_CODE` (to an entry that reads `check_failed`), or `EGRESS_RESTORED_MEDIA_CODE` (`restored_media`).
  */
-export const PEER_END_CODES = [...PEER_PLAN_CODES, ...STACK_FAULT_WHYS, PEER_GATE_REFUSED, EGRESS_CHECK_FAILED_CODE] as const;
+export const PEER_END_CODES = [...PEER_PLAN_CODES, ...STACK_FAULT_WHYS, PEER_GATE_REFUSED, EGRESS_CHECK_FAILED_CODE, EGRESS_RESTORED_MEDIA_CODE] as const;
 
 /** An S26 receipt document, as the stack VM serves it (`@gray/attest` `receiptDocumentSchema`; the value is kept as sent). */
 const receiptValue = z.record(z.string(), z.unknown()).refine((value) => receiptDocumentSchema.safeParse(value).success, { message: "not an ACI receipt document" });

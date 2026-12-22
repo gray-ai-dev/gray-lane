@@ -133,13 +133,15 @@ export interface DispatchPlan {
    */
   readonly accountPool: (route: Route) => string | null;
   /**
-   * Whether the request carries opaque provider-bound state (such as Responses `encrypted_content`
-   * or Anthropic `thinking.signature` / `redacted_thinking`). Pre-dial failures (`not_dialed`,
-   * `relay_declined`, `connect`, `unsent`) may still move to another operator; once an attempt
-   * actually dials an upstream vendor, the dispatcher locks to that operator (blocking
+   * Set when the request carries opaque provider-bound state: `always` for a Responses API's `encrypted_content`, which
+   * the issuing account alone reads, so the first operator dialed keeps the request whatever its failure; `unless_no_work`
+   * for Anthropic's `thinking.signature` and `redacted_thinking`. Under it pre-dial failures (`not_dialed`,
+   * `relay_declined`, `connect`, `unsent`) and failures that prove no work was done (@gray/errors
+   * `possibleWork`: 401 to 403, 429, before any 2xx) may still move to another operator; once an
+   * attempt may have done work at an upstream vendor, or was refused there, the dispatcher locks to that operator (blocking
    * cross-operator failover and stopping model fallback chains).
    */
-  readonly lockOperatorOnDial?: boolean;
+  readonly lockOperatorOnDial?: "always" | "unless_no_work" | null;
   /**
    * The request continues a response and is pinned to the endpoint that issued it (`run.admitting.pinned`): no other
    * route may serve it, so a bare decline there is answered as capacity (`Dispatcher.declinedWhilePinned`).
@@ -966,6 +968,14 @@ function isVitestRuntime(): boolean {
   return proc?.env?.VITEST === "true" || proc?.env?.VITEST === "1";
 }
 
+/** A failure the client may be told in place of later ones, with how many failures there were by then and the operator that failed. */
+interface FailedBefore {
+  readonly outcome: Outcome;
+  readonly error: ApiError;
+  readonly counted: number;
+  readonly operator: string;
+}
+
 export class Dispatcher {
   readonly plan: DispatchPlan;
   /** Single canonical owner of this dispatch's failover lifecycle state (`failover-machine.ts`). */
@@ -1000,11 +1010,18 @@ export class Dispatcher {
    */
   otherOperatorsOnly = false;
   /**
-   * When `plan.lockOperatorOnDial` is true (the request carries opaque provider-bound state), the
-   * operator of the first attempt that actually dialed an upstream vendor (not `unsent`, `declined`,
-   * or `connect`). Once set, cross-operator failover and model fallback chains are blocked.
+   * When `plan.lockOperatorOnDial` is set (the request carries opaque provider-bound state), the
+   * operator of the first failed attempt that dialed an upstream vendor (not `unsent`, `declined`,
+   * or `connect`) and, unless the lock is `always`, may have done work there (`possibleWork`) or refused the request. Once set, cross-operator failover and model fallback chains are blocked.
    */
   private dialedOperator: string | null = null;
+  /** Under `lockOperatorOnDial`, the last failure that let the request move to another operator (it proved no work was done). */
+  private failedUnlocked: FailedBefore | null = null;
+  /**
+   * That failure, once the operator the request moved to refused it: that operator may not read the state the request
+   * carries, which the client could not know, so the client is told the failure before the move (`lastError`).
+   */
+  failedBeforeMove: FailedBefore | null = null;
   /** The operator of the last failed attempt. */
   private lastOperator: string | null = null;
   /**
@@ -1020,7 +1037,7 @@ export class Dispatcher {
    * client is told if nothing gets past the blocks (`lastError`), with how many failures came before the first
    * block (their classes alone decide the error) and the operator that failed.
    */
-  failedBeforeBlock: { readonly outcome: Outcome; readonly error: ApiError; readonly counted: number; readonly operator: string } | null = null;
+  failedBeforeBlock: FailedBefore | null = null;
   /**
    * The suppliers whose account-block gate holds the request off, with the block: those admission steered it
    * away from, and any whose gate held an attempt off since (`passGate`). One whose gate then lets an attempt
@@ -1284,7 +1301,7 @@ export class Dispatcher {
     const plan = this.plan;
     const timeout: Outcome = bareOutcome("timeout", 0);
     return (
-      plan.lockOperatorOnDial !== true &&
+      (plan.lockOperatorOnDial ?? null) === null &&
       this.allowsOtherOperators() &&
       this.tried.attempts + 1 < plan.retry.maxAttempts &&
       !this.tried.followedRefusal &&
@@ -1581,7 +1598,10 @@ export class Dispatcher {
     return true;
   }
 
-  /** `route` is left out for its circuit (`leaveOut`), and the request path hears it (`leftOut`); the record lists no skip. */
+  /**
+   * `route` is left out for its circuit (`leaveOut`), and the request path hears it (`leftOut`). The request path records
+   * a skip for a rest (`resting`) and after a relay decline; an open breaker alone is not recorded.
+   */
   private leaveOutRoute<A, T>(env: DispatchEnv<A, T>, route: Route): void {
     env.leftOut?.(route);
     this.leaveOut(route);
@@ -2262,8 +2282,17 @@ export class Dispatcher {
     }
     this.last = { outcome, error };
     const dialed = o.unsent !== true && o.declined !== true && cls !== "connect";
-    if (this.plan.lockOperatorOnDial === true && dialed && this.dialedOperator === null) {
-      this.dialedOperator = operator;
+    // A refused key or a rate limit proves no work was done and says nothing of the request: the next operator may take it.
+    // A refusal may be of the state itself, which another operator's account need not read either: it locks, so the state
+    // goes to no further operator.
+    const lock = this.plan.lockOperatorOnDial ?? null;
+    if (lock !== null && dialed && this.dialedOperator === null) {
+      if (lock === "always" || possibleWork(outcome) || isRefusal(cls)) {
+        this.dialedOperator = operator;
+        if (isRefusal(cls) && this.failedUnlocked !== null && this.failedUnlocked.operator !== operator) this.failedBeforeMove = this.failedUnlocked;
+      } else {
+        this.failedUnlocked = { outcome, error, counted: tried.classes.length, operator };
+      }
     }
     const pool = this.plan.accountPool(route);
     if (cls === "credential" && pool !== null) this.credentialPools.add(pool);
@@ -2327,8 +2356,13 @@ export class Dispatcher {
    * (RETRY_BACKOFF_MS, rounded up to seconds). Null when no attempt failed.
    */
   private countedFailures(): readonly ExhaustedAttemptFailure[] {
-    const before = this.failedBeforeBlock;
+    const before = this.failedBefore();
     return before === null ? this.tried.failures : this.tried.failures.slice(0, before.counted);
+  }
+
+  /** The earlier failure the client is told in place of the last (`failedBeforeMove`, `failedBeforeBlock`). */
+  private failedBefore(): FailedBefore | null {
+    return this.failedBeforeMove ?? this.failedBeforeBlock;
   }
 
   /** True when at least one failure occurred (before trailing account blocks) and every failure was vendor-throttled or pacing-declined. */
@@ -2426,7 +2460,7 @@ export class Dispatcher {
 
   lastError(sendableElsewhere: () => boolean = () => this.sendableElsewhere()): ApiError | null {
     if (this.last === null) return null;
-    const before = this.failedBeforeBlock;
+    const before = this.failedBefore();
     const { outcome, error } = before ?? this.last;
     const verdict = this.exhaustedVerdict();
     let told: ApiError;
@@ -2455,7 +2489,8 @@ export class Dispatcher {
       // Every route that could take the request refused it before any vendor call, at least one with a relay-local
       // request-refusal 4xx in {400, 404, 413, 422} (every route only declining is `unavailableAtEveryRoute`): sending it
       // again unchanged meets the same refusals, so the client gets `422 request_refused_by_routes` (`x-should-retry: false`).
-      told = requestRefusedByRoutes();
+      // The last refusal's own words when it has them (`restoredMediaRefused`).
+      told = error.code === "request_refused_by_routes" ? error : requestRefusedByRoutes();
     } else if (error.retryAfter !== undefined && error.retryAfter > BigInt(CLIENT_RETRY_AFTER_MAX_SECONDS)) {
       told = error.status === 429 ? upstreamUnavailable() : error.withRetryAfter(BigInt(CLIENT_RETRY_AFTER_MAX_SECONDS));
     } else {
@@ -2471,12 +2506,12 @@ export class Dispatcher {
   /**
    * The held refusal the client is told when the attempt after it failed on its own account
    * (`HeldRefusal::told_on_failure`): not a block on a supplier's account once an attempt followed it, since a
-   * later try can get past another operator's own failure; and none when a failure before blocks is told in
-   * their place, whose refusal held is dropped untold (`stop`).
+   * later try can get past another operator's own failure; and none when a failure before blocks or before a
+   * move is told in its place, whose refusal held is dropped untold (`stop`).
    */
   heldToTell(): HeldRefusal | null {
     const held = this.held;
-    if (held === null || this.failedBeforeBlock !== null) return null;
+    if (held === null || this.failedBefore() !== null) return null;
     return held.block !== undefined && held.followed ? null : held;
   }
 }

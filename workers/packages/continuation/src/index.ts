@@ -23,7 +23,7 @@ export {
 export { CONTINUATION_STATE_MAX_TTL_MS, CONTINUATION_STATE_TTL_MS, CONTINUATION_TTL_MS, MAX_SEALED_STATE_BYTES } from "./limits.ts";
 // The store's Durable Object core: its values come from `@gray/continuation/store`, so that a bundle
 // that only binds and pins (the lane's) does not load it. Its types stay here.
-export type { ContinuationStore, BindAnswer, BindInput, LookupAnswer, LookupInput, Refused, StoreDeps } from "./store.ts";
+export type { ContinuationStore, BindAnswer, BindInput, Conflict, LookupAnswer, LookupInput, Refused, StoreDeps } from "./store.ts";
 export {
   CONTINUATION_ERRORS,
   CONTINUATION_LOOKUP_MAX_ATTEMPTS,

@@ -9,7 +9,7 @@
  * The record is kept as JSON in row 4 of its endpoint root; `recordFromJson` reads it back, and refuses another `v` or a
  * bad shape.
  */
-import { availabilityOutcome, BUFFERED, countOutcome, estimateWindow, isBufferedPoint, textSumsEmpty, TTFT_STATES, type BufferedFigures, type BufferedPoint } from "@gray/perf-metrics";
+import { availabilityOutcome, BUFFERED, countOutcome, decayFactor, estimateWindow, isBufferedPoint, textSumsEmpty, TTFT_STATES, type BufferedFigures, type BufferedPoint } from "@gray/perf-metrics";
 import * as streamedText from "@gray/perf-metrics/text";
 import { TPS_FLOOR_HALF_LIFE_MS, TPS_FLOOR_MIN_WEIGHT, TTFT_FLOOR_HALF_LIFE_MS, TTFT_FLOOR_MIN_WEIGHT, type RecordDelta, type RecordEstimation, type RecordParams, type RecordSummary, type LongRecord, type ScoringSummary, type SummaryEstimate } from "./utility-types.ts";
 
@@ -231,6 +231,21 @@ export function scoringSummaryOf(record: LongRecord): ScoringSummary {
     ...(est === undefined ? {} : { est }),
     measuredTps: tpsStale(record) ? null : figures.decodeTokensPerSecond,
   };
+}
+
+/**
+ * `summary` as the formula reads it at `nowMs` (docs "Decay", *Read-time decay*, 2026-12-22): its availability counts
+ * decayed over the time since its last merge by the factor a merge at `nowMs` would apply (@gray/perf-metrics
+ * `decayFactor`, the same half-life and floor), so a failed route that gets no traffic drifts back to the prior by itself.
+ * Nothing decayed is stored: the root, the feed and the ranker keep the record as merged, and a caller applies this once,
+ * to what the ranker holds (gateway routes.ts `utilityRoutesOf`). A time before the last merge decays nothing.
+ *
+ * The time is the summary's `at`, the latest of its groups' merges. Every latency sample comes with a success, so that is
+ * the availability group's own merge; were another group's later, the counts would fade slower, never faster.
+ */
+export function idleDecayed(summary: ScoringSummary, nowMs: number, params: Pick<RecordParams, "halfLifeAvailMs" | "floorAvail">): ScoringSummary {
+  const g = decayFactor(summary.s + summary.f, summary.at, nowMs, params.halfLifeAvailMs, params.floorAvail);
+  return g === 1 ? summary : { ...summary, s: summary.s * g, f: summary.f * g };
 }
 
 /**

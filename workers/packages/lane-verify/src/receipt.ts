@@ -185,6 +185,7 @@ import {
   ruleAllowsValue,
   stackBodyDigest,
   textPolicyOf,
+  translationPolicyById,
   stackVendorBodyDigest,
   stackVendorEventsSha256,
   textSha256Hex,
@@ -347,9 +348,10 @@ export function receiptVerdictOf(checks: readonly ReceiptCheck[]): ResponseRecei
  * - `relay_changes_truncated`: `relay_stack.changed` omitted values or dropped entries without a verifiable
  *   `relay_stack.changes_overflow` commitment;
  * - `mandatory_check_missing`: a mandatory check for an attested release with `receipt_events: ["relay_stack_v2"]`
- *   (such as `relay_stack.model` or an appended template's text) was absent so full replay could not complete.
+ *   (such as `relay_stack.model` or an appended template's text) was absent so full replay could not complete;
+ * - `peer_receipt_withheld`: the entry answered that it withholds an attempt's record, so that attempt was not checked.
  */
-export type PartialReason = "client_response_short" | "mandatory_check_missing" | "relay_changes_truncated";
+export type PartialReason = "client_response_short" | "mandatory_check_missing" | "relay_changes_truncated" | "peer_receipt_withheld";
 
 /**
  * What the response bytes of a `partial` verdict were (1.7.1): the receipt says the client left
@@ -460,7 +462,7 @@ export interface StackAttemptRecord {
   readonly changed: RelayStackChanges | null;
   /**
    * Overflow accounting and canonical SHA-256 commitments (`relay_stack.changes_overflow`) when `changed`
-   * omitted values or dropped entries past the 8 KiB inline cap, or null when absent.
+   * omitted values or dropped entries, or null when absent.
    */
   readonly changes_overflow: RelayStackChangesOverflow | null;
   /** Egress-verified requested and upstream model names (`relay_stack.model`), or null when absent. */
@@ -770,12 +772,6 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
   const expandedRaw = findEvent(document.event_log, EVENT_REQUEST_CONTINUATION_EXPANDED);
   let continuationExpanded: ReceiptContinuationExpanded | null = null;
   if (expandedRaw !== undefined) {
-    // The entry writes the event only on a request it does not translate (a continuation that would need translating
-    // is refused, 400 lane_continuation_unsupported), so it never signs this shape; nothing in it is checked.
-    if (translatedAt >= 0) {
-      checks.push(fail("continuation_expanded", "a translated receipt carries request.continuation_expanded: Gray's entry never expands a continuation it translates"));
-      return result();
-    }
     const checkedExpanded = checkContinuationExpandedEvent(expandedRaw, state.protocol, options.receivedBody, options.expandedBody);
     checks.push(checkedExpanded.check);
     if (!checkedExpanded.ok) return result();
@@ -787,7 +783,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
   if (translatedAt >= 0) {
     checks.push(pass("protocol", state.protocol));
     if (options.expectedRelayImage !== undefined) checks.push(relayImageCheck(document.relay_image, options.expectedRelayImage));
-    translationChecks({ document, at: translatedAt, protocol: state.protocol, forwardedHash: state.forwardedBodyHash, options, checks, state });
+    translationChecks({ document, at: translatedAt, protocol: state.protocol, forwardedHash: state.forwardedBodyHash, continuationExpanded, options, checks, state });
     return result();
   }
   // A request the entry sent in its endpoint's own dialect (an Amazon Bedrock Converse body). The event-log check held
@@ -1261,6 +1257,7 @@ function translationChecks(input: {
   readonly at: number;
   readonly protocol: ReceiptProtocol;
   readonly forwardedHash: string | null;
+  readonly continuationExpanded: ReceiptContinuationExpanded | null;
   readonly options: VerifyResponseReceiptOptions;
   readonly checks: ReceiptCheck[];
   readonly state: { translation: ReceiptTranslation | null; modified: RequestModifiedEvent[] };
@@ -1327,10 +1324,39 @@ function translationChecks(input: {
     checks.push(fail("request_forwarded_hash", "a non-refused receipt must carry request.forwarded"));
     return;
   }
-  const replay = replayTranslated(options.receivedBody, { endpoint: document.endpoint, from, to, declaredIn: event.declared_in, ...(cap === null ? {} : { outputCap: cap }) }, before, after);
-  const what = `${before.length} declared op(s), the translation from ${from} to ${to}${cap === null ? "" : ` with output cap ${cap.toString()}`}, ${after.length} declared op(s)`;
+  let base: Uint8Array | undefined = options.receivedBody;
+  let baseName = "the received body";
+  if (input.continuationExpanded !== null) {
+    base = options.expandedBody;
+    baseName = "the expanded body";
+    if (base === undefined) {
+      // Without the sealed expanded bytes, validate that the named translation policy is known and every declared
+      // `before`/`after` op is permitted by its respective policy before skipping byte replay (mirroring `dialectChecks`).
+      const postPolicy = translationPolicyById(event.declared_in);
+      if (postPolicy === null) {
+        checks.push(fail("forwarded_body_hash", `${forwardedHash} is not checked: ${event.declared_in} is not a translation this code carries`));
+        return;
+      }
+      const badBefore = isLaneProtocol(from) ? disallowedOps(GRAY_LANE_REWRITES_V1, from, before) : before.length > 0 ? [`Gray declares no op on a ${from} body`] : [];
+      const badAfter = isLaneProtocol(to) ? disallowedOps(postPolicy, to, after) : after.length > 0 ? [`Gray declares no op on a ${to} body`] : [];
+      const bad = [...badBefore, ...badAfter];
+      if (bad.length > 0) {
+        checks.push(fail("forwarded_body_hash", `declared request.modified op(s) disallowed: ${bad.join("; ")}`));
+        return;
+      }
+      checks.push(
+        skip(
+          "forwarded_body_hash",
+          `not compared: ${forwardedHash} translates the expanded body ${input.continuationExpanded.expanded_body_sha256}, which stays sealed in the entry, so it is not replayed`,
+        ),
+      );
+      return;
+    }
+  }
+  const replay = replayTranslated(base, { endpoint: document.endpoint, from, to, declaredIn: event.declared_in, ...(cap === null ? {} : { outputCap: cap }) }, before, after);
+  const what = `${before.length} declared op(s), the translation from ${from} to ${to}${cap === null ? "" : ` with output cap ${cap.toString()}`}, ${after.length} declared op(s)${input.continuationExpanded === null ? "" : " on the expanded body"}`;
   if (!replay.ok) {
-    checks.push(fail("forwarded_body_hash", `${forwardedHash} is not checked: the received body does not replay (${replay.reason})`));
+    checks.push(fail("forwarded_body_hash", `${forwardedHash} is not checked: ${baseName} does not replay (${replay.reason})`));
     return;
   }
   const actual = bodyHash(replay.forwarded);
@@ -1375,7 +1401,7 @@ export function mergePartialReason(current: PartialReason | null, next: PartialR
   if (current === null) return next;
   if (next === null) return current;
   const rank = (r: PartialReason): number =>
-    r === "relay_changes_truncated" ? 3 : r === "mandatory_check_missing" ? 2 : 1;
+    r === "peer_receipt_withheld" ? 4 : r === "relay_changes_truncated" ? 3 : r === "mandatory_check_missing" ? 2 : 1;
   return rank(next) > rank(current) ? next : current;
 }
 
@@ -1646,7 +1672,7 @@ function stackChecks(
         checks.push(
           skip(
             `${id}:forwarded_body_jcs_sha256`,
-            `not recomputed: the deployment's changes exceeded the inline budget and are attested by the verified relay_stack.changes_overflow commitment ${ov.changes_sha256} (body_jcs_sha256 ${expected})`,
+            `not recomputed: the receipt does not carry the values of the deployment's changes; they are bound by the verified relay_stack.changes_overflow commitment ${ov.changes_sha256} (body_jcs_sha256 ${expected})`,
           ),
         );
         continue;

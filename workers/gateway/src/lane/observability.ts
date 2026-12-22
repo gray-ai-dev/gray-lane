@@ -134,6 +134,58 @@ export interface VideoReadRefusalRecorder {
 }
 
 /**
+ * Aggregate sealed-continuation counters since process boot (counts only, zero per-customer data):
+ * separates AES-GCM decrypt failures (replica key split / tamper) from missing rows, expired rows,
+ * and insert-only bind conflicts.
+ */
+export interface ContinuationCounters {
+  readonly bind_conflicts: number;
+  readonly decrypt_failures: number;
+  readonly missing_rows: number;
+  readonly expired_rows: number;
+}
+
+export interface ContinuationCounterRecorder {
+  recordBindConflict(count?: number): void;
+  recordDecryptFailure(): void;
+  recordMissingRow(): void;
+  recordExpiredRow(): void;
+  snapshot(): ContinuationCounters;
+}
+
+export class ContinuationCounterTracker implements ContinuationCounterRecorder {
+  #bindConflicts = 0;
+  #decryptFailures = 0;
+  #missingRows = 0;
+  #expiredRows = 0;
+
+  recordBindConflict(count = 1): void {
+    if (Number.isFinite(count) && count > 0) this.#bindConflicts += Math.floor(count);
+  }
+
+  recordDecryptFailure(): void {
+    this.#decryptFailures += 1;
+  }
+
+  recordMissingRow(): void {
+    this.#missingRows += 1;
+  }
+
+  recordExpiredRow(): void {
+    this.#expiredRows += 1;
+  }
+
+  snapshot(): ContinuationCounters {
+    return {
+      bind_conflicts: this.#bindConflicts,
+      decrypt_failures: this.#decryptFailures,
+      missing_rows: this.#missingRows,
+      expired_rows: this.#expiredRows,
+    };
+  }
+}
+
+/**
  * Video-read refusals since boot (lane-wire `VideoReadRefusalCounters`): per workspace in this process's memory, at most
  * `VIDEO_READ_WORKSPACES_MAX` of them, and only aggregates in `snapshot()`. Workspace ids never leave this object.
  */

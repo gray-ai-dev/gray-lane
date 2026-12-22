@@ -450,6 +450,12 @@ export const PRIVATE_POOLS_ENV = "LANE_PRIVATE_POOLS";
  */
 export const ROUTING_CONGESTION_MODE_ENV = "ROUTING_CONGESTION_MODE";
 const ROUTING_CONGESTION_MODES = Object.freeze(["off", "redraw_only", "all"]);
+/**
+ * `--client-front`, default layout only: `on` puts gray-peerlink's front between the clients and workerd, so a client
+ * that closes its connection aborts its request at once (bin/entrypoint.mjs `clientFrontLayout`). Absent is off, and the
+ * compose is then the one measured before the setting existed. The entrypoint refuses it in the stack layout.
+ */
+export const CLIENT_FRONT_ENV = "LANE_CLIENT_FRONT";
 /** Every lane setting of routing PR 9 only an entry may carry. */
 const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, PRIVATE_POOLS_ENV, ROUTING_CONGESTION_MODE_ENV, ...PEER_TUNABLES]);
 /** Go's flag package reads `-name`, `--name`, `-name=v` and `--name=v` alike; the gate reads every spelling. */
@@ -2211,6 +2217,10 @@ function checkEntryPeers(services, label, problems) {
   if (privatePools !== undefined && privatePools !== "on" && privatePools !== "off") {
     problems.push(`${label}: lane.${PRIVATE_POOLS_ENV} must be "on" or "off"`);
   }
+  const clientFront = environment.get(CLIENT_FRONT_ENV);
+  if (clientFront !== undefined && clientFront !== "on" && clientFront !== "off") {
+    problems.push(`${label}: lane.${CLIENT_FRONT_ENV} must be "on" or "off"`);
+  }
   const routingCongestionMode = environment.get(ROUTING_CONGESTION_MODE_ENV);
   if (routingCongestionMode !== undefined && !ROUTING_CONGESTION_MODES.includes(routingCongestionMode)) {
     problems.push(`${label}: lane.${ROUTING_CONGESTION_MODE_ENV} must be one of "off", "redraw_only", or "all"`);
@@ -2882,6 +2892,11 @@ function applyComposeFlags(composeText, options) {
     if (options.lanePrivatePools !== "on" && options.lanePrivatePools !== "off") throw new Error(`--lane-private-pools '${options.lanePrivatePools}' is not on or off`);
     measured = addEnvLineAfter(measured, PEERS_ENV, PRIVATE_POOLS_ENV, options.lanePrivatePools, "--lane-private-pools");
   }
+  if (options.clientFront !== undefined) {
+    if (layoutSpec(options).name === "stack") throw new Error("--client-front is not a stack compose value: a stack VM's requests arrive through its peerlink");
+    if (options.clientFront !== "on" && options.clientFront !== "off") throw new Error(`--client-front '${options.clientFront}' is not on or off`);
+    measured = addEnvLineAfter(measured, PEERS_ENV, CLIENT_FRONT_ENV, options.clientFront, "--client-front");
+  }
   if (options.routingCongestionMode !== undefined) {
     if (layoutSpec(options).name === "stack") throw new Error("--routing-congestion-mode is not a stack compose value: only the entry ranks routes");
     if (!ROUTING_CONGESTION_MODES.includes(options.routingCongestionMode)) {
@@ -3139,6 +3154,7 @@ const USAGE = `usage: app-compose.mjs [--check] [--out <file>] [--compose <file>
   [--lane-peers true|false (default layout only)] [--gateway-enabled true|false (default layout only; default true)]
   [--tunnel-ticket-public-key <64 hex> (default layout only: dedicated Ed25519 key for tunnel tickets)]
   [--lane-private-pools on|off (default layout only: whether the entry reads the private pools)]
+  [--client-front on|off (default layout only: gray-peerlink's front before workerd; off when absent)]
   [--routing-congestion-mode off|redraw_only|all (default layout only: isolate-local SoftCapacity congestion pricing)]
   [--peer-entries <name>[,<name>...] (stack layout only: the entries the VM dials first)]
   [--kms-url <https url> (stack layout only: an app on an on-chain KMS, whose lane keeps the KMS lease)]
@@ -3149,7 +3165,7 @@ const VALUE_OPTIONS = new Set([
   "--out", "--compose", "--image", "--target", "--kms-ca-pubkey", "--deploy-env", "--tls-domain", "--bridge-url",
   "--keyset-not-after", "--scheduler-pick-ms", "--layout", "--pre-launch", "--release-public-key",
   "--release-freshness-public-key", "--lane-peers", "--gateway-enabled", "--tunnel-ticket-public-key",
-  "--lane-private-pools", "--routing-congestion-mode", "--peer-entries", "--kms-url",
+  "--lane-private-pools", "--client-front", "--routing-congestion-mode", "--peer-entries", "--kms-url",
   "--tls-replica-domain-pattern", "--tls-extra-domains", "--tls-extra-replica-patterns", "--console-origin", "--api-origin", "--api-forward-public-key",
 ]);
 const BOOLEAN_OPTIONS = new Set(["--check", "--allow-placeholders", "--help"]);
@@ -3216,6 +3232,7 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     lanePeers: values["--lane-peers"],
     tunnelTicketPublicKey: values["--tunnel-ticket-public-key"],
     lanePrivatePools: values["--lane-private-pools"],
+    clientFront: values["--client-front"],
     routingCongestionMode: values["--routing-congestion-mode"],
     gatewayEnabled: values["--gateway-enabled"],
     peerEntries: values["--peer-entries"],

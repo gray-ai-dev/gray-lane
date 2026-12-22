@@ -1,6 +1,7 @@
 import { releaseWithRetry, settleWithRetry, type ReleaseInput, type ReleaseResult, type RetryTimers, type RetryTiming, type SettleInput, type ShardLocator } from "@gray/account";
 import { WITHHELD_BUDGET_MS } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
+import type { LaneAlerts } from "./lane/remote/alerts.ts";
 
 /**
  * A withheld answer's hold, resolved after its client was answered (docs/request-path-availability.md M8): a settlement the
@@ -160,21 +161,27 @@ export function withheldBilling(end: WithheldEnd): { readonly billing: "released
  * `settle_in_doubt` alert when neither the release nor the settlement answered (the hold is left to the shard). `lane`:
  * the line is the confidential entry's, whose container log is readable outside the VM
  * (deploy/tee/IMPLEMENTATION_NOTES.md §9, "public_logs"), so it names the shard's region and index, never its workspace.
+ * `alerts`: the entry's way to the alert router (`LaneDeps.alerts`), which does not read that log.
  */
-export function logWithheld(end: WithheldEnd, requestId: string, shard: unknown, lane = false): void {
+export function logWithheld(end: WithheldEnd, requestId: string, shard: unknown, lane = false, alerts?: LaneAlerts): void {
   const fields = end.kind === "charged" ? { amount: end.amount } : end.kind === "closed" ? { code: end.code } : end.kind === "unresolved" ? { release: end.release } : {};
   const where = lane ? shardPlace(shard) : { shard };
-  if (end.kind === "unresolved") emitStructuredLog({ level: "alert", event: "settle_in_doubt", request_id: requestId, ...where, ...fields }, { stream: "error" });
-  else emitStructuredLog({ level: end.kind === "charged" ? "warn" : "info", event: "withheld_hold_resolved", request_id: requestId, ...where, outcome: end.kind, ...fields }, { stream: "log" });
+  if (end.kind === "unresolved") {
+    const line = { level: "alert", event: "settle_in_doubt", request_id: requestId, ...where, ...fields } as const;
+    emitStructuredLog(line, { stream: "error" });
+    alerts?.(line);
+  } else emitStructuredLog({ level: end.kind === "charged" ? "warn" : "info", event: "withheld_hold_resolved", request_id: requestId, ...where, outcome: end.kind, ...fields }, { stream: "log" });
 }
 
 /**
  * Alerts that background settlement retries for an already-released stream failed: the hold was NOT
  * released for $0 so delivered tokens are not converted into free output on transient shard lag.
  */
-export function logDeliveredSettleFailed(requestId: string, shard: unknown, code: string, amount: number, lane = false): void {
+export function logDeliveredSettleFailed(requestId: string, shard: unknown, code: string, amount: number, lane = false, alerts?: LaneAlerts): void {
   const where = lane ? shardPlace(shard) : { shard };
-  emitStructuredLog({ level: "alert", event: "delivered_stream_settle_failed", request_id: requestId, ...where, code, amount }, { stream: "error" });
+  const line = { level: "alert", event: "delivered_stream_settle_failed", request_id: requestId, ...where, code, amount } as const;
+  emitStructuredLog(line, { stream: "error" });
+  alerts?.(line);
 }
 
 /** A shard address's region and index, without its workspace. */

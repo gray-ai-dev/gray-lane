@@ -9,9 +9,8 @@ import (
 // The vendor's header set of a relay call (S32a, owner 2026-11-18). Gray sets no client-identity header on a
 // customer's request: the vendor gets the client's own headers, as the entry registered them with the rid
 // (stack_client_headers.go), and the relay's own values in place of any it sends (stackRelayHeader, stack_changes.go),
-// each difference recorded in the receipt. Before 2026-11-18 an account could register a client identity (a user-agent,
-// x-stainless-*, generated session and request ids) that egress wrote on its calls in place of the client's; that is
-// retired, and egress keeps no identity, list or id generator for it.
+// each difference recorded in the receipt (stack_changes.go says with which values). Egress keeps no client identity of
+// its own, and no list or id generator for one.
 //
 // Gray's own set, the base every call starts from:
 //

@@ -8,7 +8,7 @@ import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { ApiError } from "@gray/errors";
 import { type DebtTerms, type Hold, type KeySpend, type ModelLimits, type RateBound, Room, type Sizing, type Unserved, accountInDebt, insufficientBalance, keySpendLimit, sizeReservation } from "@gray/holds";
 import { DEFAULT_MAX_TOTAL_BYTES, type LaneProtocol } from "@gray/lane";
-import { type CanonicalRequest, PromptUnits, type Protocol, RESERVED_PROMPT_OVERHEAD_TOKENS, type RequestedPricingFeatures } from "@gray/protocol";
+import { type CanonicalRequest, PromptUnits, type Protocol, RESERVED_PROMPT_OVERHEAD_TOKENS, type RequestedPricingFeatures, SERVER_TOOL_INPUT_TOKENS_PER_USE } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
 import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../key-rate.ts";
 import { appendReserveTokens } from "../lane/hooks.ts";
@@ -16,6 +16,7 @@ import { maintenanceError } from "../maintenance-mode.ts";
 import { stackCapOf } from "../lane/stack-document.ts";
 import { type Priced, type PricingOptions, type Route, outputOverhead, priceRoutes, pricingRefusalError, promptOverhead, routeToolReserveMicrousd } from "../routes.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
+import { isolateServerToolGaps } from "../tool-gaps.ts";
 import { relayOf } from "./attempt-pure.ts";
 import { inputTokenBound } from "./request-body.ts";
 import { type StackPeerRun, stackPlan } from "./stack-peer.ts";
@@ -25,7 +26,7 @@ import { pricedAtMsOf } from "./state.ts";
 /** What sizing.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface SizingRun extends StackPeerRun {}
 
-/** Pricing options for `priceRoutes`: requested service tier / hosted tools + conservative input upper bound. */
+/** Pricing options for `priceRoutes`: requested service tier / hosted tools, conservative hold upper bound, and expected input token estimate. */
 export function pricingOptionsFor(
   run: SizingRun,
   snapshot: GatewaySnapshot,
@@ -35,11 +36,12 @@ export function pricingOptionsFor(
   features: RequestedPricingFeatures,
   compacts: boolean,
   upstreamProto: Protocol,
+  estimatedInputTokens?: bigint,
 ): PricingOptions {
   // A tool the vendor runs (search, fetch, code execution, remote MCP) adds its results to the billed input: an allowance
   // per use it may run on top of the body (`serverToolAllowance`).
   const bodyBound = inputTokenBound(run, units);
-  const inputBound = bodyBound === undefined ? undefined : bodyBound + serverToolAllowance(features);
+  const inputBound = boundWithTools(run, bodyBound, features);
   let inputUpperBound: bigint | undefined;
   if (inputBound !== undefined) {
     const extra = BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0);
@@ -57,26 +59,34 @@ export function pricingOptionsFor(
     pricedAtMs: pricedAtMsOf(run),
     features,
     inputUpperBound,
+    ...(estimatedInputTokens === undefined ? {} : { estimatedInputTokens }),
     modelLongContextThreshold: snapshot.models[model]?.longContextThreshold,
     ...(session !== null ? { customerRateOverride: session.customerRate() } : {}),
   };
 }
 
 /**
- * Input tokens the hold allows for one use of a vendor-run tool: Anthropic's own figure for an average fetched web page
- * (10 kB, about 2,500 tokens; platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool, "Usage and
- * pricing"). An answer whose tools added more is charged the hold (settle.ts `clampsToHold`); a week of
- * `usage_clamped_to_hold` lines resizes it.
- */
-export const SERVER_TOOL_INPUT_TOKENS_PER_USE = 2_500n;
-
-/**
  * What a request's vendor-run tools add to its input bound: `SERVER_TOOL_INPUT_TOKENS_PER_USE` for each use it allows
- * (`RequestedPricingFeatures.serverToolUses`). The hold never prices more input than the model's window
- * (@gray/holds `holdBounds`), so a request allowing many uses holds at most the window.
+ * (`RequestedPricingFeatures.serverToolUses`), and what a web fetch's `max_content_tokens` states above it
+ * (`serverToolStatedExtra`). The hold never prices more input than the model's window (@gray/holds `holdBounds`), so a
+ * request allowing many uses holds at most the window.
  */
 export function serverToolAllowance(features: RequestedPricingFeatures): bigint {
-  return BigInt(features.serverToolUses) * SERVER_TOOL_INPUT_TOKENS_PER_USE;
+  return BigInt(features.serverToolUses) * SERVER_TOOL_INPUT_TOKENS_PER_USE + BigInt(features.serverToolStatedExtra ?? 0);
+}
+
+/**
+ * The input bound with what the vendor's tools may add, or undefined, as for any input nothing bounds (the hold is then
+ * the model's window), once the workspace's answers have left ServerToolGaps' day uncharged. A stated
+ * `max_content_tokens` is no exception: it does not bound a PDF, so only the day bounds what such answers leave.
+ */
+function boundWithTools(run: SizingRun, bodyBound: bigint | undefined, features: RequestedPricingFeatures): bigint | undefined {
+  if (bodyBound === undefined) return undefined;
+  if (features.serverToolUses > 0) {
+    const workspace = run.caller.key?.workspaceId;
+    if (workspace !== undefined && (run.deps.serverToolGaps ?? isolateServerToolGaps()).spent(workspace, run.deps.clock())) return undefined;
+  }
+  return bodyBound + serverToolAllowance(features);
 }
 
 /**
@@ -118,6 +128,7 @@ export function size(
   upstreamProto: Protocol,
   terms: DebtTerms,
   reprice?: (records: readonly RouteRecord[]) => Priced,
+  estimatedInputTokens?: bigint,
 ): { sizing: Sizing; routes: Route[]; bound: RateBound; toolReserve: bigint } | Unserved {
   const info = snapshot.models[canonical.model] ?? {};
   const big = (v: number | undefined) => (v === undefined ? undefined : BigInt(v));
@@ -126,7 +137,7 @@ export function size(
   // A tool the vendor runs adds its results to the billed input (Gemini `toolUsePromptTokenCount`, Anthropic and OpenAI
   // search, fetch and MCP results): the body's bound plus an allowance per use (`serverToolAllowance`), at most the window.
   const bodyBound = inputTokenBound(run, units);
-  const inputBound = bodyBound === undefined ? undefined : bodyBound + serverToolAllowance(run.settlement.pricingFeatures);
+  const inputBound = boundWithTools(run, bodyBound, run.settlement.pricingFeatures);
   const inputChained = run.facts.translation === null && run.admitting.continuationSizing?.kind === "parent_bound";
   const extra = BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0);
   // The lane's append reserve (design v2 §C.4, M5; F2 D2): the relay may add up to the largest
@@ -220,7 +231,7 @@ export function size(
             billed(),
             feeBps,
             run.routing.preference.maxPrice,
-            pricingOptionsFor(run, snapshot, canonical.model, keptRecords, units, run.settlement.pricingFeatures, compacts, upstreamProto),
+            pricingOptionsFor(run, snapshot, canonical.model, keptRecords, units, run.settlement.pricingFeatures, compacts, upstreamProto, estimatedInputTokens),
           );
     // No route of the model is left at a price the request can afford: the model's refusal.
     if (!repriced.ok) return { error: pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), nextModel: true };

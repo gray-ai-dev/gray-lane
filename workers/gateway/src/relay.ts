@@ -1444,6 +1444,8 @@ export function frameLimitSource(frameLimit: number, answerLimit: number): Limit
 export interface PrimeLeft {
   readonly kind: "left";
   readonly received: number;
+  /** Whether the upstream sent anything of an answer (not keep-alives alone). */
+  readonly answered: boolean;
 }
 
 /** How reading a stream up to its commit ended (`primeStream`). */
@@ -1715,7 +1717,7 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
       forget();
       // Reaching `left` in priming means no committing answer content was ever produced (`upstreamAlive = false`),
       // so `disconnectSettlementDecision` always yields `release_hold` ($0).
-      return { kind: "left", received };
+      return { kind: "left", received, answered };
     }
     if (next.kind === "chunk") {
       received += next.bytes.length;

@@ -1,6 +1,6 @@
 import type { GatewayConfig } from "@gray/config/gateway";
 import { type Json, parseStrict } from "@gray/json";
-import { type InspectionResult, OutputObserver, RegexEngineUnavailable, type StreamCheck, TrustPolicy, answerContract, configureTrust, outputCheck } from "@gray/trust/workerd";
+import { type InspectionResult, OutputObserver, RegexEngineUnavailable, SCHEMA_COMPILE_RATE_DEFAULT, type SchemaCompileRate, type StreamCheck, TrustPolicy, answerContract, configureTrust, outputCheck } from "@gray/trust/workerd";
 import { type AnswerChecks, type OutputCheck, type Protocol, type ToolCallCheck, UNCOUNTED_CHECKS } from "@gray/protocol";
 import { type AnswerInspector, type FragmentUse, GateCapacity, type GateAnswer, type GateRequest, type GateVerdict, type StreamInspector, type ToolGate } from "./gate.ts";
 
@@ -190,18 +190,19 @@ let compiled: { readonly key: string; readonly gate: TrustGate } | null = null;
 export function trustGate(cfg: GatewayConfig): TrustGate {
   const key = JSON.stringify([cfg.trustPolicy, cfg.trustRegexCompileMaxBytes, cfg.trustSchemaCompileBudgetMs, cfg.trustSchemaCacheSubschemas, cfg.trustVerdictCacheKeyUnits]);
   if (compiled !== null && compiled.key === key) return compiled.gate;
-  configure(cfg);
+  configure(cfg, SCHEMA_COMPILE_RATE_DEFAULT);
   const gate = new TrustGate(TrustPolicy.fromJson(parseStrict(cfg.trustPolicy)));
   compiled = { key, gate };
   return gate;
 }
 
-function configure(cfg: GatewayConfig): void {
+function configure(cfg: GatewayConfig, schemaCompileRate: SchemaCompileRate | null): void {
   configureTrust({
     regexCompileMaxBytes: cfg.trustRegexCompileMaxBytes,
     schemaCompileBudgetMs: cfg.trustSchemaCompileBudgetMs,
     schemaCacheSubschemas: cfg.trustSchemaCacheSubschemas,
     verdictCacheKeyUnits: cfg.trustVerdictCacheKeyUnits,
+    schemaCompileRate,
   });
 }
 
@@ -211,7 +212,7 @@ function configure(cfg: GatewayConfig): void {
  * one `trustGate` reads (owner, 2026-11-17); the tests of enforce and off build their gate here.
  */
 export function testTrustGate(cfg: GatewayConfig, document: Json): TrustGate {
-  configure(cfg);
+  configure(cfg, null);
   // The isolate's cached gate was made under the tunables it was keyed by, which may be other than these.
   compiled = null;
   return new TrustGate(TrustPolicy.withTestMode(document));

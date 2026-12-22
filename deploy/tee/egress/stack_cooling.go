@@ -194,7 +194,7 @@ func newObservation(account stackAccount, credHash, model, routeName string, sta
 	o := stackObservation{account: account.id, vendor: account.vendor, credentialType: account.credentialType, credHash: credHash,
 		credGen: account.credGen, model: model, status: status, windows: parseStackWindows(routeName, header, now)}
 	if status < 200 || status > 299 {
-		o.answer = classifyStackAnswer(status, header, body, complete, o.windows)
+		o.answer = classifyStackAnswer(account.vendor, status, header, body, complete, o.windows)
 		o.statedAt, o.stated = stackStatedEnd(o.answer.vendorCode, o.windows, o.answer.fields, header, now)
 		o.modelGone = stackModelGone(account.vendor, status, body, complete, model)
 	}

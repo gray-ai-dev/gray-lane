@@ -12,8 +12,12 @@
  *     {"imr":3,"event_type":134217729,"digest":"<hex>","event":"compose-hash","event_payload":"<hex>"}
  *
  * The runtime event type (`0x08000001`) hashes its semantic fields rather than its `digest` member:
- * `SHA384(le32(event_type) || ":" || event || ":" || payload)`. Firmware events use their `digest`.
- * dstack only serves RTMR3 events (`imr == 3`); other IMRs are ignored, as in PAG.
+ * `SHA384(le32(event_type) || ":" || event || ":" || payload)`. Other IMRs are ignored, as in PAG.
+ *
+ * Every RTMR3 entry must be a runtime event (`non_runtime_rtmr3_event` otherwise). dstack extends
+ * RTMR3 with runtime events only, and an entry of another type would be replayed from its `digest`
+ * member, whose semantic fields are not what was hashed. A runtime event's name must not contain
+ * `:` (`invalid_event_name`), because a `:` makes the digest preimage ambiguous.
  *
  * The two measurements this package pins live in pre-`system-ready` runtime events: `compose-hash`
  * (the SHA-256 of the docker-compose bytes, 32 bytes) and, when dstack emits it, `os-image-hash`
@@ -54,7 +58,9 @@ export type DstackProblemCode =
   | "duplicate_compose_hash"
   | "duplicate_os_image_hash"
   | "duplicate_event"
-  | "invalid_rtmr";
+  | "invalid_rtmr"
+  | "non_runtime_rtmr3_event"
+  | "invalid_event_name";
 
 export interface DstackProblem {
   readonly code: DstackProblemCode;
@@ -171,30 +177,23 @@ function fail(code: DstackProblemCode, message: string): { readonly ok: false; r
   return { ok: false, problems: [{ code, message }] };
 }
 
-/** Replay `imr == 3` entries into an RTMR3, the value the TDX quote must carry. */
+/**
+ * Replay `imr == 3` entries into an RTMR3, the value the TDX quote must carry. Refuses an RTMR3 entry
+ * that is not a runtime event (its digest would be trusted without its fields) and a runtime event
+ * whose name contains `:` (an ambiguous digest preimage); see the module comment.
+ */
 export function replayEventLog(events: readonly DstackEvent[]): RtmrResult {
   let rtmr = new Uint8Array(RTMR_LENGTH);
   for (let index = 0; index < events.length; index += 1) {
     const event = events[index] as DstackEvent;
     if (event.imr !== 3) continue;
-    let digest: Uint8Array;
-    if (event.event_type === DSTACK_RUNTIME_EVENT_TYPE) {
-      const payload = lowerHexBytes(event.event_payload);
-      if (payload === null) return fail("invalid_hex", `event ${index}.event_payload is not hex`);
-      digest = runtimeEventDigest(event.event_type, event.event, payload);
-    } else {
-      const decoded = lowerHexBytes(event.digest);
-      if (decoded === null) return fail("invalid_hex", `event ${index}.digest is not hex`);
-      digest = decoded;
+    if (event.event_type !== DSTACK_RUNTIME_EVENT_TYPE) {
+      return fail("non_runtime_rtmr3_event", `event ${index} on RTMR3 has event_type ${event.event_type}, not the runtime type ${DSTACK_RUNTIME_EVENT_TYPE}`);
     }
-    // PAG pads a digest shorter than 48 bytes to 48 with zeros before extending
-    // (`crates/aci-verify/src/dstack.rs`, `replay_dstack_rtmr`); extending with the actual length
-    // would replay a short firmware digest to a different RTMR3 (F-09).
-    if (digest.length < RTMR_LENGTH) {
-      const padded = new Uint8Array(RTMR_LENGTH);
-      padded.set(digest, 0);
-      digest = padded;
-    }
+    if (event.event.includes(":")) return fail("invalid_event_name", `event ${index} name contains ':'`);
+    const payload = lowerHexBytes(event.event_payload);
+    if (payload === null) return fail("invalid_hex", `event ${index}.event_payload is not hex`);
+    const digest = runtimeEventDigest(event.event_type, event.event, payload);
     const extended = new Uint8Array(RTMR_LENGTH + digest.length);
     extended.set(rtmr, 0);
     extended.set(digest, RTMR_LENGTH);
@@ -290,8 +289,8 @@ type EventLookup =
  * The one runtime event named `name` before `system-ready` (PAG's `dstack_rtmr3_event`).
  *
  * More than one is a refusal, never a silent first match: a log that carries two `compose-hash`
- * events is exactly the shape a verifier must not guess about. A look-alike firmware event with the
- * same name but another type or IMR does not count.
+ * events is exactly the shape a verifier must not guess about. An event of another type or IMR does
+ * not count; `replayEventLog` refuses another type on RTMR3, so a log that reaches here has none.
  */
 export function findPreSystemReady(events: readonly DstackEvent[], name: string): EventLookup {
   let found: DstackEvent | null = null;
