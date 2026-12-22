@@ -16,7 +16,6 @@ import {
   settleInputDtoOf,
   settleResultOf,
 } from "@gray/lane-wire";
-import { UNANSWERED_DISCONNECT_CLASSES } from "@gray/account";
 import type { AdmitInput, AdmitResult, CountInput, CountResult, Region, ReleaseInput, ReleaseResult, SettleInput, SettleResult, ShardAddress, ShardLocator, ShardRpc } from "@gray/account";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
 
@@ -26,9 +25,6 @@ import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./clien
  * `bad_request` naming only a non-empty subset of these keys under `path: ["detail"]`.
  */
 const DOWNGRADABLE_RELEASE_DETAIL_KEYS = new Set<string>(["bytes_delivered", "free_disconnect_class"]);
-
-/** The classes a bridge of a release before 2026-12-22 refuses as a value of `free_disconnect_class`. */
-const isUnansweredClass = (value: unknown): boolean => (UNANSWERED_DISCONNECT_CLASSES as readonly unknown[]).includes(value);
 
 function isUnrecognizedReleaseDetailKeysError(error: unknown): error is BridgeCallError {
   return (
@@ -211,22 +207,19 @@ export class AccountShardRpc extends BridgeClient implements ShardRpc {
         ),
       );
     } catch (error) {
-      const { bytes_delivered: delivered, free_disconnect_class: cls, ...rest } = dto.detail ?? {};
-      const unknownKeys = hasNewDetailFields && isUnrecognizedReleaseDetailKeysError(error) ? error.unrecognizedKeys : null;
-      const classRefused = unknownKeys === null && isUnansweredClass(cls) && isPlainBadRequest(error);
-      if (unknownKeys === null && !classRefused) throw error;
-      // Mixed-version / rollback safety (CASE-05 R1): an older lane-bridge refuses the release with 400 before any shard is
-      // asked, for keys its strict detail schema predates (`bytes_delivered`, `free_disconnect_class`) or for a class it
-      // does not know. Strip only what it refused, warn, and retry once so the customer's hold never sticks open.
+      if (!hasNewDetailFields || !isUnrecognizedReleaseDetailKeysError(error)) throw error;
+      // Mixed-version / rollback safety (CASE-05 R1): an older lane-bridge whose strict detail schema
+      // predates `bytes_delivered` / `free_disconnect_class` rejected the release with 400. Strip only
+      // those two additive fields, warn, and retry once so the customer's hold never sticks open.
       emitStructuredLog({
           level: "warn",
-          event: classRefused ? "lane_account_release_class_downgraded" : "lane_account_release_detail_downgraded",
-          ...(classRefused ? {} : { unrecognized_keys: unknownKeys }),
+          event: "lane_account_release_detail_downgraded",
+          unrecognized_keys: error.unrecognizedKeys,
         }, { stream: "warn" });
-      const kept = classRefused && delivered !== undefined ? { ...rest, bytes_delivered: delivered } : rest;
+      const { bytes_delivered: _b, free_disconnect_class: _c, ...rest } = dto.detail!;
       const downgraded = {
         ...dto,
-        detail: Object.keys(kept).length === 0 ? null : kept,
+        detail: Object.keys(rest).length === 0 ? null : rest,
       };
       return releaseResultOf(await this.call("account.release", bridgeCall("account.release", target), downgraded));
     }

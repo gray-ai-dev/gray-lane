@@ -291,9 +291,9 @@ const ROUTING_COLUMN_FORMAT = 1;
  * Closed set of qualifying `$0` early-disconnect classes counted by the per-key ratio throttle
  * (`@gray/account` `FREE_DISCONNECT_CLASSES`; gateway tests hold the two equal). Persisted on
  * `request_logs.route_attempts` as `free_disconnect_class` (#1691 / Z26) so ops can audit every
- * unbilled disconnect by class.
+ * unbilled post-content disconnect by class.
  */
-export const FREE_DISCONNECT_CLASSES = Object.freeze(["stack_peer", "model_api_stream", "buffered_delivering", "stack_peer_unanswered", "model_api_unanswered"] as const);
+export const FREE_DISCONNECT_CLASSES = Object.freeze(["stack_peer", "model_api_stream", "buffered_delivering"] as const);
 export type FreeDisconnectClass = (typeof FREE_DISCONNECT_CLASSES)[number];
 
 const FREE_DISCONNECT_CLASS_SET: ReadonlySet<unknown> = new Set(FREE_DISCONNECT_CLASSES);
@@ -415,7 +415,7 @@ export interface RouteAttempt {
    */
   readonly clientAdmitted?: boolean;
   /**
-   * Qualifying `$0` early-disconnect class (`FREE_DISCONNECT_CLASSES`), persisted in
+   * Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`), persisted in
    * `request_logs.route_attempts` as `free_disconnect_class` (#1691 / Z26). Omitted on billed
    * requests and non-qualifying releases.
    */

@@ -155,7 +155,7 @@ export function fail(run: AnswerRun, error: ApiError, reason: string, attempt: A
   }
   const left = reason === "client_left" || reason === "client_left_unread" || reason === "client_read_timeout";
   if (left) run.answer.leftBeforeFinal = true;
-  releaseHold(run, { reason, detail: left ? leftDetail(run, attempt, received, 0, run.settlement.freeDisconnectClass ?? undefined) : { code: error.code, endpoint: attempt?.route.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null } });
+  releaseHold(run, { reason, detail: left ? leftDetail(run, attempt, received) : { code: error.code, endpoint: attempt?.route.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null } });
   if (run.answer.headersSent) return { kind: "failed", response: null, code: error.code, outcome: left ? "cancelled" : "interrupted" };
   const response = errorResponse(run, error, handedOn);
   const outcome: RequestOutcome = left ? "cancelled" : failed || error.status >= 500 ? "failed" : "rejected";

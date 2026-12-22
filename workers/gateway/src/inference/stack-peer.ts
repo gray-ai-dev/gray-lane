@@ -34,7 +34,7 @@ import { entryPeers, rankRegion } from "./stack-routes.ts";
 import type { Attempt, Dispatch, PeerOutcome, SendResult, Sent, StackPassthrough, StackPlan, Stopped, Uncommitted } from "./types.ts";
 import { type ZdrRun, laneZdrExpansionFor } from "./zdr.ts";
 import { laneConversationFor } from "./lane-attempt.ts";
-import { abandonLease, classifyContext, endAttempt, failAttempt, noteAgentRefusal } from "./attempt.ts";
+import { abandonLease, classifyContext, endAttempt, failAttempt, leftOverdue, noteAgentRefusal } from "./attempt.ts";
 import { releaseHold } from "./hold.ts";
 import { openLaneSent, stackErrorWritten } from "./lane-receipt.ts";
 import { type RecordRun, attachModelCheckAttemptHeaders, droppedHeader, record } from "./record.ts";
@@ -292,17 +292,20 @@ export async function sendPeer(run: StackPeerRun, attempt: Attempt, call: LanePe
         };
       case "aborted":
         // The client left. The attempt's recovery lease goes back only when the request never reached the stack VM, or the
-        // follow-up says no vendor was dialed (review r17-gateway-5 minor 39). The attempt ends once the follow-up says
-        // whether a vendor was: only then may the leaving count, against its route when it waited too long (attempt.ts
-        // `endLeft`), else toward its key's limit (`noteUnanswered`).
+        // follow-up says no vendor was dialed (review r17-gateway-5 minor 39). One that waited too long (attempt.ts
+        // `leftOverdue`) ends once the follow-up says whether a vendor was: only then may it count against its route.
         if (run.presence.gone) {
           if (call.stored() === null) {
             abandonLease(run, attempt.route);
             return { kind: "left", silent: false };
           }
-          const outcome = await peerFollowUp(run, call, "peer_aborted");
-          if (outcome.kind === "not_dialed") abandonLease(run, attempt.route);
-          return { kind: "left", silent: outcome.kind === "relay_failed" && outcome.followUpHung !== true };
+          const followed = peerFollowUp(run, call, "peer_aborted").then((outcome) => {
+            if (outcome.kind === "not_dialed") abandonLease(run, attempt.route);
+            return outcome.kind === "relay_failed" && outcome.followUpHung !== true;
+          });
+          if (leftOverdue(run, attempt)) return { kind: "left", silent: await followed };
+          run.ctx.waitUntil(followed);
+          return { kind: "left", silent: false };
         }
         return { kind: "peer", outcome: await peerFollowUp(run, call, "peer_aborted") };
       case "unknown":

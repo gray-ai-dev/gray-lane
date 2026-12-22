@@ -25,7 +25,7 @@ export * from "./validate.ts";
 // The Durable Objects' code, the ledger's rules and the wire's parsers: their values come from
 // `@gray/account/objects`, so that a bundle that needs only the client side (the lane's) does not
 // load them. Their types stay here.
-export { FREE_DISCONNECT_CLASSES, UNANSWERED_DISCONNECT_CLASSES } from "./free-disconnect-guard.ts";
+export { FREE_DISCONNECT_CLASSES } from "./free-disconnect-guard.ts";
 export type * from "./free-disconnect-guard.ts";
 export type * from "./in-doubt.ts";
 export { rootFunds, rootNet, type FundsRead, type RootFunds } from "./net.ts";

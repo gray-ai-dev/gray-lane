@@ -21,7 +21,6 @@ const (
 	peerlinkStreamOpenEvent        = "peerlink_stream_open"
 	peerlinkDirectDialBenchedEvent = "peerlink_direct_dial_benched"
 	peerlinkHTTPServerErrorEvent   = "peerlink_http_server_error"
-	peerlinkFrontAcceptEvent       = "peerlink_front_accept"
 
 	peerlinkErrorLogMaxBytes = 256
 	peerlinkErrorLogBurst    = 10

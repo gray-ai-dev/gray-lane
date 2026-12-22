@@ -47,9 +47,6 @@ func run(cfg config, logger *slog.Logger) error {
 	if logger == nil {
 		logger = newPeerlinkSlog(os.Stderr, time.Now)
 	}
-	if cfg.role == "front" {
-		return runFront(cfg, logger)
-	}
 	var handler http.Handler
 	switch cfg.role {
 	case "entry":
@@ -83,21 +80,4 @@ func run(cfg config, logger *slog.Logger) error {
 		return err
 	}
 	return nil
-}
-
-// runFront serves the front until a stop signal. The entrypoint sends one only after workerd exited, so a drain's
-// answers reach their clients through it.
-func runFront(cfg config, logger *slog.Logger) error {
-	l, err := net.Listen("tcp", listenAddr(cfg.listen))
-	if err != nil {
-		return err
-	}
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
-	go func() {
-		<-stop
-		_ = l.Close()
-	}()
-	logger.Info(peerlinkListeningEvent, slog.String("role", cfg.role), slog.String("listen", cfg.listen))
-	return serveFront(l, cfg.to, logger)
 }

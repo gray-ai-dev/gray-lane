@@ -951,9 +951,9 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     min: 0,
     max: 1048576,
     source:
-      "1 KiB of response bytes delivered to the client before disconnect: excludes tiny pre-content " +
+      "1 KiB of response bytes delivered to the client before disconnect: excludes zero-byte priming cancellations and tiny pre-content " +
       "cancels while catching clients reading substantive answers before disconnecting free (CASE-05 B1).",
-    doc: "Minimum bytes delivered to the client before a $0 release of an answer under way counts toward per-key free-disconnect throttling. A client that left before it was sent anything is counted without it.",
+    doc: "Minimum bytes delivered to the client before a $0 client_left_unread release counts toward per-key free-disconnect throttling.",
   },
   {
     name: "FREE_DISCONNECT_MIN_VOLUME",
@@ -977,7 +977,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     min: 1,
     max: 10000,
     source:
-      "Five qualifying $0 disconnects (@gray/account FREE_DISCONNECT_CLASSES): at most FREE_DISCONNECT_MIN_VOLUME (a cross check) " +
+      "Five qualifying $0 disconnects with >= FREE_DISCONNECT_MIN_BYTES delivered: at most FREE_DISCONNECT_MIN_VOLUME (a cross check) " +
       "so the ratio threshold requires both repeated free disconnects and sufficient volume (CASE-05 B1).",
     doc: "Minimum qualifying $0 disconnects for a key within FREE_DISCONNECT_WINDOW_MS before free-disconnect ratio throttling can trigger.",
   },
@@ -1732,27 +1732,10 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "keeps it at most CONFIG_MAX_AGE_MS, since an alert past the refusal would never be raised while serving. gray-jobs reads the same " +
       "value, so its writer says the outage at the age the isolates do; set it to the gateway's.",
     doc:
-      "Snapshot freshness age (60 s default) past which a gateway read marks the copy `stale` (so keyed reads confirm against the account " +
-      "root) and isolates stop trusting an unrefreshed ranking base. Left untouched when `snapshot_stale` paging moved to " +
-      "CONFIG_STALE_PAGE_AGE_MS (2026-12-22).",
-  },
-  {
-    name: "CONFIG_STALE_PAGE_AGE_MS",
-    key: "configStalePageAgeMs",
-    workers: ["gateway", "jobs"],
-    type: "int",
-    default: "180000",
-    min: 2000,
-    max: 21600000,
-    source:
-      "2026-12-22 snapshot_stale incident (a single 66.9 s ConfigDO rebuild on a dead Hyperdrive connection paged while copies stayed well " +
-      "within CONFIG_MAX_AGE_MS): paging moves to 180 s via this dedicated setting while CONFIG_ALERT_AGE_MS stays 60 s for `stale` read " +
-      "signaling, ranking base freshness and lane-bridge. Minimum: CONFIG_ALERT_AGE_MS's minimum (2 s); maximum: CONFIG_MAX_AGE_MS's maximum " +
-      "(6 h). Cross checks keep CONFIG_ALERT_AGE_MS <= CONFIG_STALE_PAGE_AGE_MS <= CONFIG_MAX_AGE_MS.",
-    doc:
-      "Snapshot age past which a gateway isolate that still serves, or gray-jobs ConfigDO while rebuilds fail, raises the `snapshot_stale` " +
-      "page alert (`level: alert`, Workers Logs) once per outage under `snapshot_stale:<refreshedAt>`. Resolved by ConfigDO when a rebuild " +
-      "ends the outage or slow-rebuild gap, and by any isolate that paged once it holds a newer copy.",
+      "Snapshot age past which an isolate that still serves raises the `snapshot_stale` alert (Workers Logs, level alert), once until a " +
+      "copy within this age arrives again; past CONFIG_MAX_AGE_MS it raises `snapshot_expired` once and refuses. In gray-jobs, the age past " +
+      "which ConfigDO, still failing to rebuild, raises its own `snapshot_stale` alert, once until a rebuild succeeds (each failed rebuild " +
+      "is a warning). Every one of these alerts carries the same `alert_key` for one outage (docs/cloudflare-native/jobs.md section 1.4).",
   },
   {
     name: "ALERT_GROUP_MS",
@@ -3712,18 +3695,6 @@ export const GATEWAY_CROSS_CHECKS: readonly CrossCheck[] = [
     source: "The alert says a copy is old while it is still served (CONFIG_ALERT_AGE_MS source); past CONFIG_MAX_AGE_MS nothing is served.",
   },
   {
-    workers: ["gateway", "jobs"],
-    names: ["CONFIG_ALERT_AGE_MS", "CONFIG_STALE_PAGE_AGE_MS"],
-    check: (a, b) => (a <= b ? null : `${a} must be at most CONFIG_STALE_PAGE_AGE_MS (${b})`),
-    source: "Stale-snapshot paging (CONFIG_STALE_PAGE_AGE_MS) cannot fire earlier than the freshness mark (CONFIG_ALERT_AGE_MS).",
-  },
-  {
-    workers: ["gateway", "jobs"],
-    names: ["CONFIG_STALE_PAGE_AGE_MS", "CONFIG_MAX_AGE_MS"],
-    check: (a, b) => (a <= b ? null : `${a} must be at most CONFIG_MAX_AGE_MS (${b})`),
-    source: "Stale-snapshot paging says a copy is old while it is still served; past CONFIG_MAX_AGE_MS nothing is served.",
-  },
-  {
     workers: ["gateway"],
     names: ["AFFINITY_ENTRIES_PER_WORKSPACE", "AFFINITY_WORKSPACES"],
     check: (a, b) => (a * b <= 163_840 ? null : `${a} entries for each of AFFINITY_WORKSPACES (${b}) are more than 163,840, a quarter of the isolate's memory`),
@@ -4060,7 +4031,6 @@ export interface GatewayConfig {
   readonly configVersionCheckMs: number;
   readonly configMaxAgeMs: number;
   readonly configAlertAgeMs: number;
-  readonly configStalePageAgeMs: number;
   readonly alertGroupMs: number;
   readonly platformFeeBps: number;
   readonly gatewayFallbackRegion: LocationHint;

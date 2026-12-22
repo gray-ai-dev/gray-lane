@@ -218,15 +218,15 @@ func htmlChallenge(status int, header http.Header) bool {
 }
 
 // windowCode is S35's window row: window_exhausted when an account window the answer carries is rejected or
-// used up (sub2api isAnthropicWindowExceeded), model_window_exhausted when only a model-family window (7d_oi,
-// or unified with representative-claim seven_day_overage_included) is, else "".
+// used up (sub2api isAnthropicWindowExceeded), model_window_exhausted when only the model-family window 7d_oi
+// is, else "".
 func windowCode(windows []stackWindow) string {
 	model := false
 	for _, w := range windows {
 		if !w.exhausted() {
 			continue
 		}
-		if !w.modelWindow() {
+		if w.Key != window7dOI {
 			return codeWindowExhausted
 		}
 		model = true
@@ -409,12 +409,6 @@ func (w stackWindow) exhausted() bool {
 	return (w.Status != nil && *w.Status == windowRejected) || (w.UsedPercent != nil && *w.UsedPercent >= 100)
 }
 
-// modelWindow reports whether w describes a model-family limit rather than an account-wide window:
-// Anthropic's 7d_oi window, or its unified window when representative-claim is seven_day_overage_included.
-func (w stackWindow) modelWindow() bool {
-	return w.Key == window7dOI || (w.Key == windowUnified && w.Claim != nil && *w.Claim == claimSevenDayOverageIncluded)
-}
-
 func (w stackWindow) anyField() bool {
 	return w.WindowMinutes != nil || w.UsedPercent != nil || w.Status != nil || w.Claim != nil || w.ResetsAtS != nil
 }
@@ -562,8 +556,7 @@ var stackAPIKeyResets = []string{
 
 // stackStatedEnd is S38's vendor-stated end of one error, the first found, in rests.rs `stated_reset` /
 // `header_reset` order: for a window code, the latest reset among the windows the answer calls rejected or
-// exhausted (model-family windows, 7d_oi and unified with claim seven_day_overage_included, for
-// model_window_exhausted; account windows for window_exhausted); the ChatGPT backend's
+// exhausted (7d_oi alone for model_window_exhausted, the others for window_exhausted); the ChatGPT backend's
 // `error.resets_at`, then `error.resets_in_seconds`; `retry-after-ms`, then `retry-after` (seconds or an HTTP
 // date); the API-key reset headers, the latest of those whose limit is spent, else the soonest. An end not after
 // now states none.
@@ -571,7 +564,7 @@ func stackStatedEnd(vendorCode string, windows []stackWindow, fields stackErrorF
 	if vendorCode == codeWindowExhausted || vendorCode == codeModelWindowExhausted {
 		var latest uint64
 		for _, w := range windows {
-			if w.exhausted() && w.ResetsAtS != nil && w.modelWindow() == (vendorCode == codeModelWindowExhausted) {
+			if w.exhausted() && w.ResetsAtS != nil && (w.Key == window7dOI) == (vendorCode == codeModelWindowExhausted) {
 				latest = max(latest, *w.ResetsAtS)
 			}
 		}

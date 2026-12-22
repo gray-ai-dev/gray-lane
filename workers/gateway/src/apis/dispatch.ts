@@ -22,7 +22,7 @@ import type { GatewaySnapshot } from "../snapshot.ts";
 import { AttemptEvidence } from "../traffic-evidence.ts";
 import type { MediaCandidate, Attempt, HeadPermit, ApiRunCore } from "./state.ts";
 import { retryConfig, apiScope, errorBody } from "./pure.ts";
-import { endpoints, noteFollowed, unansweredClass } from "./io.ts";
+import { endpoints, noteFollowed } from "./io.ts";
 import { endAttempt } from "./hold.ts";
 import { coldRepeat, blockGates, passRoute, leaveOut } from "./route-steps.ts";
 import { entryKey, send } from "./send.ts";
@@ -199,10 +199,8 @@ export async function dispatch(run: ApiRunCore, snapshot: GatewaySnapshot, api: 
       case "left":
         // The client is told 499 either way. An attempt whose fetch was never made sent the provider nothing: its permit
         // goes back as not dispatched, freed at once (a probe's included), not held for work the upstream may still do.
-        if (result.started) {
-          if (run.token !== null && !run.holdDecided) run.freeDisconnectClass = unansweredClass(run, attempt) ?? null;
-          endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, "client_left");
-        } else endAttempt(run, attempt, { kind: "not_counted", reason: "not_dispatched" }, false, "client_left");
+        if (result.started) endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, "client_left");
+        else endAttempt(run, attempt, { kind: "not_counted", reason: "not_dispatched" }, false, "client_left");
         return await stopped(run, d, "client_left");
       case "connect":
         // Nothing of the body was taken: no request reached the upstream, which did no work for it.

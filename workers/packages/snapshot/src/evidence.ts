@@ -1,5 +1,5 @@
 import { isProtocol, type Protocol } from "@gray/protocol";
-import { STORED_NAME } from "@gray/control/stored-name";
+import { CLAIMS } from "@gray/control";
 import { parsePlain } from "@gray/json";
 import { NO_CAPABILITIES, parseCapabilities, type Capabilities } from "./capabilities.ts";
 
@@ -138,10 +138,10 @@ export function parseSignedProbeReport(text: string): ProbeReport | null {
   if (!isObj(cost) || !isU64(cost.input_tokens_reported) || !isU64(cost.output_tokens_reported)) return null;
   const units = cost.units_reported ?? 0;
   if (!isU64(units)) return null;
-  // Absent is none. A claim this build does not know is kept (`STORED_NAME`) and names no capability of any endpoint here
-  // (snapshot.ts `recoveringCapabilities`).
+  // `#[serde(default, skip_serializing_if = "Vec::is_empty")]`: absent is none; a word that is no Claim fails
+  // the report, as serde does.
   const withdrew = r.withdrew ?? [];
-  if (!Array.isArray(withdrew) || withdrew.some((w) => typeof w !== "string" || !STORED_NAME.test(w))) return null;
+  if (!Array.isArray(withdrew) || withdrew.some((w) => typeof w !== "string" || !(CLAIMS as readonly string[]).includes(w))) return null;
   if (!isU64(e.expires_at_ms) || !isU64(r.started_at_ms)) return null;
   return {
     endpointId: e.endpoint_id,

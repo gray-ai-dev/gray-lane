@@ -5,7 +5,6 @@
  */
 import type { FreeDisconnectClass } from "@gray/account";
 import { ApiError, shapeOf, type Next } from "@gray/errors";
-import { leftWithin } from "../client.ts";
 import { responseHash } from "../lane/hooks.ts";
 import { type VideoJobIo, videoJobIo } from "../lane/video-jobs.ts";
 import type { Attempt, ApiRunCore } from "./state.ts";
@@ -82,14 +81,6 @@ export function told(run: ApiRunCore, error: ApiError): ApiError {
   const told = error.withMeta("attempts", BigInt(run.dispatcher?.tried.attempts ?? 0));
   if (!run.clientKey) return told;
   return told.withMeta("idempotency_key", "spent").note("This Idempotency-Key is spent; send the request again with a new one.").noRetry();
-}
-
-/**
- * The free-disconnect class of a client that left before it was sent anything, while `attempt`'s provider had the request
- * (@gray/account `UNANSWERED_DISCONNECT_CLASSES`; counted only, ruled 2026-12-22: nothing is charged, as before).
- */
-export function unansweredClass(run: ApiRunCore, attempt: Attempt): FreeDisconnectClass | undefined {
-  return leftWithin(run.presence, attempt.startedAt, run.deps.cfg.upstreamAttemptSeconds * 1000) ? "model_api_unanswered" : undefined;
 }
 
 export function leftDetail(

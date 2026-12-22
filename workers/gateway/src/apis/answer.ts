@@ -9,7 +9,7 @@ import { countedFailure } from "../dispatcher.ts";
 import { responseHash } from "../lane/hooks.ts";
 import { answerReader, type MediaAnswer } from "../media-answer.ts";
 import { MODEL_REFUSED, type Attempt, type ApiRunCore } from "./state.ts";
-import { errorResponse, leftDetail, unansweredClass } from "./io.ts";
+import { errorResponse, leftDetail } from "./io.ts";
 import { releaseHold, endAttempt, abandon } from "./hold.ts";
 import { refuse, record } from "./record.ts";
 import { settle } from "./settle.ts";
@@ -86,9 +86,7 @@ export function answer(run: ApiRunCore, api: ApiRequest, attempt: Attempt, respo
       const freeClass =
         !charged && read.why === "client_left_unread" && current.started && read.upstreamAlive === true
           ? ("model_api_stream" as const)
-          : !charged && read.why === "client_left_unread" && !current.started
-            ? unansweredClass(run, attempt)
-            : undefined;
+          : undefined;
       if (run.token !== null && !run.holdDecided) run.freeDisconnectClass = freeClass ?? null;
       if (!charged) releaseHold(run, read.why, leftDetail(run, attempt, read.received, current.written, freeClass));
       // As on the text path: `client_left_partial` only once the shard charged; a charge still retrying in the

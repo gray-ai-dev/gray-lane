@@ -77,7 +77,7 @@ export function fail(run: ApiRunCore, error: ApiError, reason: string, attempt: 
   }
   const left = reason === "client_left" || reason === "client_read_timeout";
   if (left) run.leftBeforeFinal = true;
-  releaseHold(run, reason, left ? leftDetail(run, attempt, received, 0, run.freeDisconnectClass ?? undefined) : { code: error.code, endpoint: attempt?.candidate.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null });
+  releaseHold(run, reason, left ? leftDetail(run, attempt, received) : { code: error.code, endpoint: attempt?.candidate.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null });
   const response = errorResponse(run, left ? error : told(run, error));
   record(run, error.status, left ? "cancelled" : error.status >= 500 ? "failed" : "rejected", error.code);
   return response;

@@ -127,15 +127,14 @@ const (
 	windowPrimary   = "primary"
 	windowSecondary = "secondary"
 
-	windowRejected               = "rejected"
-	claimSevenDayOverageIncluded = "seven_day_overage_included"
-	claimOther                   = "other"
+	windowRejected = "rejected"
+	claimOther     = "other"
 )
 
 var (
 	stackWindowKeys     = []string{windowUnified, window5h, window7d, window7dOI, windowPrimary, windowSecondary}
 	stackWindowStatuses = []string{"allowed", "allowed_warning", windowRejected}
-	stackWindowClaims   = []string{"five_hour", "seven_day", claimSevenDayOverageIncluded, claimOther}
+	stackWindowClaims   = []string{"five_hour", "seven_day", "seven_day_overage_included", claimOther}
 )
 
 // The cooling words (S34, S38): an entry's kind and the rules' mode.
