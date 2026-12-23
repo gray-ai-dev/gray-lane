@@ -450,8 +450,15 @@ export const PRIVATE_POOLS_ENV = "LANE_PRIVATE_POOLS";
  */
 export const ROUTING_CONGESTION_MODE_ENV = "ROUTING_CONGESTION_MODE";
 const ROUTING_CONGESTION_MODES = Object.freeze(["off", "redraw_only", "all"]);
+/**
+ * `--lane-video-v25-wire`, default layout only: `off` or `on` (@gray/config LANE_VIDEO_V25_WIRE, the gateway's
+ * `laneVideoV25Wire`). Measured: decides whether entry video job writers emit Video Protocol v2.5 wire fields
+ * (`seconds_requested`, `input_media_held`, `input_media_billed`) and treat v2.5 offers as routable.
+ */
+export const VIDEO_V25_WIRE_ENV = "LANE_VIDEO_V25_WIRE";
+const VIDEO_V25_WIRE_VALUES = Object.freeze(["off", "on"]);
 /** Every lane setting of routing PR 9 only an entry may carry. */
-const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, PRIVATE_POOLS_ENV, ROUTING_CONGESTION_MODE_ENV, ...PEER_TUNABLES]);
+const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, PRIVATE_POOLS_ENV, ROUTING_CONGESTION_MODE_ENV, VIDEO_V25_WIRE_ENV, ...PEER_TUNABLES]);
 /** Go's flag package reads `-name`, `--name`, `-name=v` and `--name=v` alike; the gate reads every spelling. */
 function goFlag(name) {
   return new RegExp(`^--?${name}(?:=.*)?$`);
@@ -2215,6 +2222,10 @@ function checkEntryPeers(services, label, problems) {
   if (routingCongestionMode !== undefined && !ROUTING_CONGESTION_MODES.includes(routingCongestionMode)) {
     problems.push(`${label}: lane.${ROUTING_CONGESTION_MODE_ENV} must be one of "off", "redraw_only", or "all"`);
   }
+  const videoV25Wire = environment.get(VIDEO_V25_WIRE_ENV);
+  if (videoV25Wire !== undefined && !VIDEO_V25_WIRE_VALUES.includes(videoV25Wire)) {
+    problems.push(`${label}: lane.${VIDEO_V25_WIRE_ENV} must be "off" or "on"`);
+  }
   for (const name of PEER_TUNABLES) {
     const value = environment.get(name);
     if (value === undefined) continue;
@@ -2889,6 +2900,13 @@ function applyComposeFlags(composeText, options) {
     }
     measured = addEnvLineAfter(measured, PEERS_ENV, ROUTING_CONGESTION_MODE_ENV, options.routingCongestionMode, "--routing-congestion-mode");
   }
+  if (options.laneVideoV25Wire !== undefined) {
+    if (layoutSpec(options).name === "stack") throw new Error("--lane-video-v25-wire is not a stack compose value: only the entry writes video jobs");
+    if (!VIDEO_V25_WIRE_VALUES.includes(options.laneVideoV25Wire)) {
+      throw new Error(`--lane-video-v25-wire '${options.laneVideoV25Wire}' is not one of ${VIDEO_V25_WIRE_VALUES.join(", ")}`);
+    }
+    measured = addEnvLineAfter(measured, PEERS_ENV, VIDEO_V25_WIRE_ENV, options.laneVideoV25Wire, "--lane-video-v25-wire");
+  }
   for (const [option, flag] of [["laneKeyId", "--lane-key-id"], ["relayId", "--relay-id"], ["relayTokenUrl", "--relay-token-url"], ["relayRegistry", "--relay-registry"]]) {
     if (options[option] !== undefined) throw new Error(`${flag} is gone: the stack layout's relay identity is the app's encrypted env (S54), and the default layout has none`);
   }
@@ -3140,6 +3158,7 @@ const USAGE = `usage: app-compose.mjs [--check] [--out <file>] [--compose <file>
   [--tunnel-ticket-public-key <64 hex> (default layout only: dedicated Ed25519 key for tunnel tickets)]
   [--lane-private-pools on|off (default layout only: whether the entry reads the private pools)]
   [--routing-congestion-mode off|redraw_only|all (default layout only: isolate-local SoftCapacity congestion pricing)]
+  [--lane-video-v25-wire off|on (default layout only: Video Protocol v2.5 wire fields and v2.5 offer routing)]
   [--peer-entries <name>[,<name>...] (stack layout only: the entries the VM dials first)]
   [--kms-url <https url> (stack layout only: an app on an on-chain KMS, whose lane keeps the KMS lease)]
   [--image <name@sha256:<64 hex>>] [--pre-launch <file>] [--allow-placeholders]
@@ -3149,7 +3168,7 @@ const VALUE_OPTIONS = new Set([
   "--out", "--compose", "--image", "--target", "--kms-ca-pubkey", "--deploy-env", "--tls-domain", "--bridge-url",
   "--keyset-not-after", "--scheduler-pick-ms", "--layout", "--pre-launch", "--release-public-key",
   "--release-freshness-public-key", "--lane-peers", "--gateway-enabled", "--tunnel-ticket-public-key",
-  "--lane-private-pools", "--routing-congestion-mode", "--peer-entries", "--kms-url",
+  "--lane-private-pools", "--routing-congestion-mode", "--lane-video-v25-wire", "--peer-entries", "--kms-url",
   "--tls-replica-domain-pattern", "--tls-extra-domains", "--tls-extra-replica-patterns", "--console-origin", "--api-origin", "--api-forward-public-key",
 ]);
 const BOOLEAN_OPTIONS = new Set(["--check", "--allow-placeholders", "--help"]);
@@ -3217,6 +3236,7 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     tunnelTicketPublicKey: values["--tunnel-ticket-public-key"],
     lanePrivatePools: values["--lane-private-pools"],
     routingCongestionMode: values["--routing-congestion-mode"],
+    laneVideoV25Wire: values["--lane-video-v25-wire"],
     gatewayEnabled: values["--gateway-enabled"],
     peerEntries: values["--peer-entries"],
     kmsUrl: values["--kms-url"],

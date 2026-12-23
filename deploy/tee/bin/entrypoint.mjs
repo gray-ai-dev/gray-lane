@@ -570,6 +570,9 @@ export function peerLayout(env, stack) {
   const routingCongestionMode = env.ROUTING_CONGESTION_MODE ?? "";
   if (stack !== null && routingCongestionMode !== "") fail("ROUTING_CONGESTION_MODE is an entry's setting, never set in the relay-stack layout");
   if (!["", "off", "redraw_only", "all"].includes(routingCongestionMode)) fail("ROUTING_CONGESTION_MODE is off, redraw_only, or all");
+  const videoV25Wire = env.LANE_VIDEO_V25_WIRE ?? "";
+  if (stack !== null && videoV25Wire !== "") fail("LANE_VIDEO_V25_WIRE is an entry's setting, never set in the relay-stack layout");
+  if (!["", "off", "on"].includes(videoV25Wire)) fail("LANE_VIDEO_V25_WIRE is off or on");
   if (stack !== null && tunables.length > 0) fail(`${tunables.join(", ")} ${tunables.length === 1 ? "is an entry's setting" : "are an entry's settings"}, never set in the relay-stack layout`);
   if (release !== "" || freshness !== "") {
     if (!RELEASE_KEY.test(release) || !RELEASE_KEY.test(freshness)) fail(`${RELEASE_KEY_NAMES.join(" and ")} are both set, each 64 lower-case hex (the environment's release and freshness public keys)`);
@@ -581,7 +584,7 @@ export function peerLayout(env, stack) {
   }
   if (flag === "true" && release === "") fail(`LANE_PEERS is true without ${RELEASE_KEY_NAMES.join(" and ")}: an entry verifies the stack list with them`);
   for (const name of tunables) if (!/^[1-9][0-9]*$/.test(env[name])) fail(`${name} is a whole number of milliseconds`);
-  if (flag === "" && release === "" && tunnelTicketPublicKey === "" && privatePools === "" && routingCongestionMode === "" && tunables.length === 0) return null;
+  if (flag === "" && release === "" && tunnelTicketPublicKey === "" && privatePools === "" && routingCongestionMode === "" && videoV25Wire === "" && tunables.length === 0) return null;
   return {
     peers: flag,
     releasePublicKey: release,
@@ -589,6 +592,7 @@ export function peerLayout(env, stack) {
     ...(tunnelTicketPublicKey === "" ? {} : { tunnelTicketPublicKey }),
     ...(privatePools === "" ? {} : { privatePools }),
     ...(routingCongestionMode === "" ? {} : { routingCongestionMode }),
+    ...(videoV25Wire === "" ? {} : { videoV25Wire }),
     tunables: Object.fromEntries(tunables.map((name) => [name, env[name]])),
   };
 }
@@ -612,6 +616,7 @@ export function peerFragments(peers) {
   if (typeof peers.tunnelTicketPublicKey === "string" && peers.tunnelTicketPublicKey !== "") lines.push(text("LANE_TUNNEL_TICKET_PUBLIC_KEY", peers.tunnelTicketPublicKey));
   if (typeof peers.privatePools === "string" && peers.privatePools !== "") lines.push(text("LANE_PRIVATE_POOLS", peers.privatePools));
   if (typeof peers.routingCongestionMode === "string" && peers.routingCongestionMode !== "") lines.push(text("ROUTING_CONGESTION_MODE", peers.routingCongestionMode));
+  if (typeof peers.videoV25Wire === "string" && peers.videoV25Wire !== "") lines.push(text("LANE_VIDEO_V25_WIRE", peers.videoV25Wire));
   for (const [name, value] of Object.entries(peers.tunables)) lines.push(text(name, value));
   return { PEER_BINDINGS: lines.join("\n") };
 }
