@@ -1380,7 +1380,11 @@ export const stackResponseReturnedSchema = z
     }
   });
 
-/** The §7.5 verified form: a session carries every verification detail, with optional per-request cache-scope echo digest. */
+/**
+ * The §7.5 verified form: a session carries every verification detail, with optional per-request cache-scope echo digest
+ * and `sent_at`, the entry's Unix time in whole seconds when the request went to the attested machine. A reader holds
+ * `sent_at`, not the receipt's `served_at`, to the session's window, so an answer that outlasts the window still verifies.
+ */
 export const upstreamVerifiedSchema = z.object({
   type: z.literal(EVENT_UPSTREAM_VERIFIED),
   result: z.literal("verified"),
@@ -1388,6 +1392,7 @@ export const upstreamVerifiedSchema = z.object({
   model_id: z.string(),
   session_id: hex32,
   cache_scope_sha256: hex32.optional(),
+  sent_at: u64Schema.optional(),
 });
 
 /** The §7.5 failed form: `reason` instead of a session, plus the optional upstream label. */
@@ -1425,17 +1430,22 @@ export function responseReturnedEvent(hash: string): JsonObject {
   return { type: EVENT_RESPONSE_RETURNED, body_hash: hash };
 }
 
-/** §7.5 verified form: the event cites the content-addressed attested session (§8) and optional verified cache-scope digest. */
+/**
+ * §7.5 verified form: the event cites the content-addressed attested session (§8), the optional verified cache-scope
+ * digest, and the optional `sent_at` (whole seconds, see `upstreamVerifiedSchema`).
+ */
 export function upstreamVerifiedEvent(input: {
   readonly modelId: string;
   readonly required: boolean;
   readonly sessionId: string;
   readonly cacheScopeSha256?: string;
+  readonly sentAt?: bigint;
 }): JsonObject {
   if (!isLowerHexOf(input.sessionId, 32)) throw new Error("session_id is bare 64-hex (§8)");
   if (input.cacheScopeSha256 !== undefined && !isLowerHexOf(input.cacheScopeSha256, 32)) {
     throw new Error("cache_scope_sha256 is bare 64-hex");
   }
+  if (input.sentAt !== undefined && !isU64(input.sentAt)) throw new Error("sent_at is a u64 of whole seconds");
   const event: JsonObject = {
     type: EVENT_UPSTREAM_VERIFIED,
     result: "verified",
@@ -1444,6 +1454,7 @@ export function upstreamVerifiedEvent(input: {
     session_id: input.sessionId,
   };
   if (input.cacheScopeSha256 !== undefined) setMember(event, "cache_scope_sha256", input.cacheScopeSha256);
+  if (input.sentAt !== undefined) setMember(event, "sent_at", input.sentAt);
   return event;
 }
 

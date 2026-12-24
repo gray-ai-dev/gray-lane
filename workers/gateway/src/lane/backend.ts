@@ -32,7 +32,7 @@ import {
   type StackTraceDto,
 } from "@gray/lane-wire";
 import { safeUsageCounters } from "@gray/ledger-keys";
-import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
+import { type StackTrace, ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { type AnswerChecks, bufferedUsage, COUNT_REPLY_LIMIT, countReply, countTarget, type HostedToolCalls, inspectedCountRequest, parseResponse, StreamBillingObserver, UNCOUNTED_CHECKS } from "@gray/protocol";
 import { AnswerRelay, keepsAnswerText } from "../answer.ts";
 import { afterClientLeftDrainMs, ClientPresence, ClientStream, RelayedSequence, type StreamTimers } from "../client.ts";
@@ -45,7 +45,8 @@ import { countedChecks } from "../sinks.ts";
 import { AnswerShare, Retained } from "../retained.ts";
 import { JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge, LANE_JSON_PARSED_MAX_BYTES, LARGE_BODY_RETRY_AFTER_SECONDS } from "./body-limits.ts";
 import { jsonTextValues } from "./json-values.ts";
-import { completedResponse } from "./codex.ts";
+import { completedResponse, keptWeight } from "./codex.ts";
+import { textParsedBytes } from "../answer-arguments.ts";
 import { bodyHashOf, responseHash } from "./hooks.ts";
 import { PeerAttempts, type PeerState } from "./peer.ts";
 import {
@@ -416,11 +417,15 @@ class BackendRun {
   readonly #readsConnReused: boolean;
   /** The entry named `account_fault`: it reads `end.account_fault` on a `relay_failed` end of a proxied call reset before any answer. */
   readonly #readsAccountFault: boolean;
+  /** The entry named `own_limit`: it reads `end.own_limit` on a `cut` end. */
+  readonly #readsOwnLimit: boolean;
   /**
    * The entry named `fill_output` for this request: a streamed Codex answer's empty terminal output goes out filled with
    * its done items, and the inner receipt declares it (gray-lane-response-rewrites-v2, lane/fill-output-gate.ts).
    */
   readonly #readsFillOutput: boolean;
+  /** The entry named `first_byte_limit`: it reads the word as `end.code` and as the trace's fault. */
+  readonly #readsFirstByteLimit: boolean;
   /**
    * A buffered Codex hop (D129): its vendor is asked for a stream (stack-rewrite.ts), decided before the call goes, so
    * a dialed call that failed before any read says so too (`#end`).
@@ -439,6 +444,8 @@ class BackendRun {
   /** How the stack VM itself ended the answer, for `countedChecks`: its own limit or failure, the entry gone, its deadline. */
   #ownEnd: "gray_error" | "client_left" | null = null;
   #deadlineCut = false;
+  /** A limit on what this VM holds of its answers ended the answer: `end.own_limit` when part of it was released. */
+  #ownLimit = false;
 
   constructor(input: BackendInput, route: StackRelayRoute | null, key: string, hop: HopStream) {
     const { body, ...rest } = input;
@@ -472,7 +479,9 @@ class BackendRun {
     this.#readsRestoredMedia = reads.has("restored_media");
     this.#readsConnReused = reads.has("conn_reused");
     this.#readsAccountFault = reads.has("account_fault");
+    this.#readsOwnLimit = reads.has("own_limit");
     this.#readsFillOutput = reads.has("fill_output");
+    this.#readsFirstByteLimit = reads.has("first_byte_limit");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
     // it, not once a full queue stopped it (case B, 2026-11-26), so the signal is what tells the hop left.
     this.#presence = new ClientPresence(input.request.signal, input.clock, 0);
@@ -669,6 +678,8 @@ class BackendRun {
         : {}),
       // A proxied call reset before any answer, to an entry that reads it (`#healthyAccounts`; only on such an end).
       ...(healthy !== null && this.#readsAccountFault && accountFaultEnded(ended) ? { account_fault: { scope: "account" as const, healthy_accounts: BigInt(healthy) } } : {}),
+      // This VM's own limit cut a released answer, to an entry that reads it (which puts a fault of the relay's call first).
+      ...(ended.outcome === "cut" && this.#ownLimit && this.#readsOwnLimit ? { own_limit: true as const } : {}),
     };
   }
 
@@ -718,7 +729,8 @@ class BackendRun {
     const relayId = this.#input.config?.relayId ?? null;
     if (call === null || relayId === null) return null;
     try {
-      const trace = stackTraceOf({ relayId, requestStart: call.startedAt, calls: [call] });
+      const built = stackTraceOf({ relayId, requestStart: call.startedAt, calls: [call] });
+      const trace = built !== null && call.firstByteLimited && this.#readsFirstByteLimit ? withFirstByteLimit(built) : built;
       return trace === null ? null : stackTraceDtoOf(fitStackTrace(this.#readsConnReused ? trace : withoutConnReused(trace)));
     } catch (error) {
       emitStructuredLog({ level: "error", event: "lane_stack_trace_failed", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }, { stream: "error" });
@@ -983,6 +995,9 @@ class BackendRun {
     this.#status = 502;
     this.#replacedError = true;
     this.#grayBody = true;
+    // Every vendor call ended at the first-byte limit and the container passed that on: Gray's own word for it, or one an
+    // entry before it knows and counts against nothing.
+    if (!limited && call.firstByteLimited) return { outcome: "relay_failed", code: this.#readsFirstByteLimit ? "first_byte_limit" : "entry_internal" };
     return { outcome: "relay_failed", code: limited ? "egress_limit" : (fault?.why ?? (timedOut ? "timeout" : "relay_transport")) };
   }
 
@@ -1000,6 +1015,8 @@ class BackendRun {
     if (outcome.kind !== "vendor_error") call.served = null;
     const ended = await this.#failed(call, outcome, false);
     const relayFault = relayFaulted(call.fault, call.feed.limited !== null);
+    // A limit of Gray's own (what the lane holds of an answer) is `entry_internal`, never the relay's transport.
+    if (this.#ownEnd === "gray_error" && ended.outcome === "relay_failed" && !relayFault) return { ...ended, code: "entry_internal" };
     return gateRefused && this.#readsGateRefused && ended.outcome === "relay_failed" && !relayFault ? { ...ended, code: PEER_GATE_REFUSED } : ended;
   }
 
@@ -1111,6 +1128,7 @@ class BackendRun {
     }
     // A failure of none of the vendor's doing is Gray's own, and Gray's deadline cut the answer (`InferenceRun.relay`).
     if (end.supplierFailure === null) this.#ownEnd = "gray_error";
+    if (end.code === "gateway_capacity" || end.limitSource === "gateway_memory") this.#ownLimit = true;
     if (end.cutByDeadline === true) this.#deadlineCut = true;
     // S24: a container whose answer stopped matching the feed, or egress's cut at its budget, ends the stream with
     // the lane's own error; a vendor stream that was cut keeps the relay's own code.
@@ -1164,6 +1182,7 @@ class BackendRun {
       if (read.violation !== undefined) this.#checks = refusedAnswerChecks(answerInspector);
       // Gray's limits: the isolate's answers together, or one answer past ANSWER_HELD_MAX_BYTES.
       if (read.code === "gateway_capacity" || read.limitSource !== undefined) this.#ownEnd = "gray_error";
+      if (read.code === "gateway_capacity" || read.limitSource === "gateway_memory") this.#ownLimit = true;
       if (!relay.started) {
         relay.abort(read.code);
         return this.#uncommitted(call, read.violation !== undefined);
@@ -1254,6 +1273,14 @@ class BackendRun {
       if (read.cutByDeadline === true) this.#deadlineCut = true;
     }
     if (read.kind !== "completed") return this.#uncommitted(call);
+    // The whole answer with its strings' parse, weighed before the first of them is read, as `codexAnswer` weighs it:
+    // items written back into an empty terminal output were each weighed alone as they came (codex.ts `backfilled`).
+    const kept = keptWeight(read.response, read.bytes.length);
+    const weight = kept + textParsedBytes(read.response);
+    if (weight > cfg.answerHeldMaxBytes || !this.#input.share.hold(weight, cfg.answerHeldMaxBytes)) {
+      this.#ownEnd = "gray_error";
+      return this.#uncommitted(call);
+    }
     try {
       parseResponse(protocol, read.response);
     } catch {
@@ -1267,6 +1294,8 @@ class BackendRun {
     const raw = bufferedUsage(protocol, read.response) ?? null;
     this.#rawUsage = isObject(raw) ? raw : null;
     this.#hostedTools = billing.finish(this.#rawUsage).toolCalls;
+    // The strings' parse went with the checks.
+    this.#input.share.hold(kept, cfg.answerHeldMaxBytes);
     await this.#head(200, false);
     await this.#data(read.bytes);
     return { outcome: "served", code: null };
@@ -1536,4 +1565,9 @@ export function stackCheckSeen(call: StackCall): StackCheckSeen {
   const attempts = [...call.feed.attempts.values()];
   if (attempts.some((attempt) => attempt.refused?.checkFailed === true)) return "failed";
   return attempts.some((attempt) => attempt.accepted !== null) ? "passed" : "none";
+}
+
+/** `trace`, its fault of Gray's own named `first_byte_limit`: for an entry that reads the word. */
+function withFirstByteLimit(trace: StackTrace): StackTrace {
+  return { ...trace, calls: trace.calls.map((c) => (c.fault?.by === "gray" && c.fault.why === "timeout" ? { ...c, fault: { ...c.fault, why: "first_byte_limit" as const } } : c)) };
 }

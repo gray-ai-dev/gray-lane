@@ -832,9 +832,13 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     // lane this is not yet "reached the vendor": gray-egress reads the body before it dials, and an
     // egress 502 with a pre-connect code rolls these marks back in `openAttempt` when no response
     // headers have gone out (a stream whose early headers already named the id keeps the receipt).
+    // An attested attempt's receipt names the second the fetch took the body as `sent_at`: a reader holds it, not
+    // `served_at`, to the session's window, so an answer that outlasts the window still verifies.
+    let sentAtMs: number | null = null;
     body = sendable(made.body, () => {
       taken = true;
       attempt.sentToVendor = true;
+      sentAtMs ??= clock();
       // A buffered Responses request at a Codex route went to its upstream as a stream (D129): measured as one from here,
       // its failures among them (docs/live-speed.md "The upstream's form"), unless egress proves nothing went.
       if (laneCodexBuffered(run, attempt)) attempt.upstreamTransfer = "streamed";
@@ -952,6 +956,9 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
         }
         return { kind: "attested_refused", outcome: CACHE_SCOPE_ECHO_MISMATCH };
       }
+      // This attempt's send moment. A fetch that answered without taking the body has none of its own: the headers'
+      // time, the later one, so a reader never sees an earlier second than the entry checked.
+      const sentAtSec = Math.floor((sentAtMs ?? nowMs) / 1000);
       const verifiedDraft: LaneReceiptDraft = {
         ...attempt.laneDraft!,
         upstream: {
@@ -959,6 +966,7 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
           required: attempt.attested.mode === "required",
           sessionId: attempt.attested.sessionId,
           cacheScopeSha256: attempt.attested.cacheScope.sha256,
+          sentAtSec,
         },
       };
       attempt.laneDraft = verifiedDraft;

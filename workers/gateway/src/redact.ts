@@ -52,6 +52,8 @@ export const MAX_HEADER_VALUE = 8 * 1024;
 /** Gray's own credential prefixes (inference.rs GRAY_KEY_PREFIX, provider_setup.rs TOKEN_PREFIX and CODE_PREFIX, setup_codes.rs CODE_PREFIX). */
 const GRAY_KEY_PREFIX = "gray_key_";
 const PROVIDER_TOKEN_PREFIX = "gray_pst_";
+/** A desktop app's refresh token (console control/device-session-constants.ts). */
+const REFRESH_TOKEN_PREFIX = "gray_drt_";
 const CUSTOMER_CODE_PREFIX = "GSC";
 const PROVIDER_CODE_PREFIX = "GPC";
 
@@ -64,7 +66,7 @@ const PARAMS = "[A-Za-z0-9!#$%&'*+.^_`|~-]+[ \\t]*=[ \\t]*[^ \\t].*";
 const SCHEMES = "basic|bearer|concealed|digest|dpop|gnap|hoba|mutual|negotiate|ntlm|oauth|privatetoken|scram-sha-1|scram-sha-256|vapid|aws4-hmac-sha256";
 const SCHEME_SHAPE = new RegExp(`^[ \\t]*(?:${SCHEMES})[ \\t]+(?:${TOKEN68}|${PARAMS})[ \\t]*$`, "i");
 const VALUE_SHAPE = new RegExp(
-  `\\b${GRAY_KEY_PREFIX}|\\b${PROVIDER_TOKEN_PREFIX}|\\b(?:${CUSTOMER_CODE_PREFIX}|${PROVIDER_CODE_PREFIX})(?:-[0-9A-Za-z]{4}){3}\\b|\\bsk-[A-Za-z0-9_-]{20,}|\\bAIza[0-9A-Za-z_-]{35}`,
+  `\\b${GRAY_KEY_PREFIX}|\\b${PROVIDER_TOKEN_PREFIX}|\\b${REFRESH_TOKEN_PREFIX}|\\b(?:${CUSTOMER_CODE_PREFIX}|${PROVIDER_CODE_PREFIX})(?:-[0-9A-Za-z]{4}){3}\\b|\\bsk-[A-Za-z0-9_-]{20,}|\\bAIza[0-9A-Za-z_-]{35}`,
 );
 /** Three base64url parts that may be a compact JWS (client.rs JWS_SHAPE). */
 const JWS_SHAPE = /\b(eyJ[A-Za-z0-9_-]{8,})\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;

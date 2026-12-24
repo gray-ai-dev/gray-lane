@@ -50,6 +50,88 @@ export const attestedSessionDocumentSchema = z
 
 export type AttestedSessionDocument = z.infer<typeof attestedSessionDocumentSchema>;
 
+/**
+ * `fides-session/1`: what an entry verified about one `fides-cvm/v1` machine (digests and facts only, no request,
+ * customer or key). The same document as `@gray/lane-verify`'s `fides/session.ts`; test/attested-session-parity
+ * holds the two readers to one answer.
+ */
+export const FIDES_SESSION_VERSION = "fides-session/1" as const;
+/** The longest window a reader accepts: an hour plus the 60 s clock skew (`@gray/lane-verify` `FIDES_SESSION_MAX_WINDOW_MS`; the parity test holds the two). */
+export const FIDES_SESSION_MAX_WINDOW_MS = 60 * 60 * 1000 + 60 * 1000;
+const hex96 = z.string().regex(/^[0-9a-f]{96}$/, "96 lowercase hex digits");
+const visibleName = z.string().regex(/^[\x21-\x7e]{1,256}$/);
+
+export const fidesSessionDocumentSchema = z
+  .object({
+    version: z.literal(FIDES_SESSION_VERSION),
+    anchor_id: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
+    model_id: visibleName,
+    allowlist_version: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    allowlist_sha256: hex64,
+    allowlist_signer_fingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
+    serving_spki_sha256: hex64,
+    evidence_sha256: hex64,
+    config_sha256: hex64,
+    mrtd: hex96,
+    rtmr0: hex96,
+    rtmr1: hex96,
+    rtmr2: hex96,
+    rtmr3: hex96,
+    tcb_status: z.literal("UpToDate"),
+    model: visibleName,
+    revision: visibleName,
+    manifest_sha256: hex64,
+    gpu_count: z.number().int().min(1).max(64),
+    verifier_version: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/),
+    not_before_ms: nonNegSafeInt,
+    not_after_ms: nonNegSafeInt,
+  })
+  .strict()
+  .refine((d) => d.not_before_ms <= d.not_after_ms, "not_before_ms must not exceed not_after_ms")
+  .refine((d) => d.not_after_ms - d.not_before_ms <= FIDES_SESSION_MAX_WINDOW_MS, "the window must be at most an hour and a minute");
+
+export type FidesSessionDocument = z.infer<typeof fidesSessionDocumentSchema>;
+
+/** A session document of either protocol, told apart by `version`. */
+export type AnyAttestedSessionDocument = AttestedSessionDocument | FidesSessionDocument;
+
+function fidesCanonicalJsonObject(doc: FidesSessionDocument): JsonObject {
+  return {
+    version: doc.version,
+    anchor_id: doc.anchor_id,
+    model_id: doc.model_id,
+    allowlist_version: BigInt(doc.allowlist_version),
+    allowlist_sha256: doc.allowlist_sha256,
+    allowlist_signer_fingerprint: doc.allowlist_signer_fingerprint,
+    serving_spki_sha256: doc.serving_spki_sha256,
+    evidence_sha256: doc.evidence_sha256,
+    config_sha256: doc.config_sha256,
+    mrtd: doc.mrtd,
+    rtmr0: doc.rtmr0,
+    rtmr1: doc.rtmr1,
+    rtmr2: doc.rtmr2,
+    rtmr3: doc.rtmr3,
+    tcb_status: doc.tcb_status,
+    model: doc.model,
+    revision: doc.revision,
+    manifest_sha256: doc.manifest_sha256,
+    gpu_count: BigInt(doc.gpu_count),
+    verifier_version: doc.verifier_version,
+    not_before_ms: BigInt(doc.not_before_ms),
+    not_after_ms: BigInt(doc.not_after_ms),
+  };
+}
+
+/** Validates `doc` against `fidesSessionDocumentSchema`, checks the byte cap, and returns its exact JCS string. */
+export function serializeFidesSession(doc: FidesSessionDocument): string {
+  const parsed = checked(fidesSessionDocumentSchema, doc);
+  const canonical = jcsText(fidesCanonicalJsonObject(parsed));
+  if (UTF8.encode(canonical).byteLength > SESSION_OBJECT_MAX_BYTES) {
+    throw new BridgeWireError("body_too_large", null, `fides session document exceeds ${SESSION_OBJECT_MAX_BYTES} bytes`);
+  }
+  return canonical;
+}
+
 function checked<T>(schema: z.ZodType<T>, value: unknown): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) throw fromZod("invalid_document", parsed.error);
@@ -107,13 +189,14 @@ export async function computeAttestedSessionId(docOrCanonical: AttestedSessionDo
 }
 
 export type VerifyAttestedSessionResult =
-  | { readonly ok: true; readonly document: AttestedSessionDocument; readonly bytes: Uint8Array }
+  | { readonly ok: true; readonly document: AnyAttestedSessionDocument; readonly bytes: Uint8Array }
   | { readonly ok: false; readonly reason: string };
 
 /**
  * Verifies that `canonicalText` is valid UTF-8 JSON within `SESSION_OBJECT_MAX_BYTES`, has no
- * duplicate keys, satisfies the strict `c8s-session/1` schema, equals its exact RFC 8785 JCS
- * canonical serialization byte-for-byte, and hashes to `sessionId`.
+ * duplicate keys, satisfies the strict schema its `version` names (`c8s-session/1` or `fides-session/1`; any other
+ * version is `unsupported_version`, never read as c8s), equals its exact RFC 8785 JCS canonical serialization
+ * byte-for-byte, and hashes to `sessionId`.
  */
 export async function verifyAttestedSessionBytes(sessionId: string, canonicalText: string): Promise<VerifyAttestedSessionResult> {
   if (!SESSION_ID_PATTERN.test(sessionId)) {
@@ -155,11 +238,22 @@ export async function verifyAttestedSessionBytes(sessionId: string, canonicalTex
       Object.defineProperty(candidate, key, { value: val, enumerable: true, writable: true, configurable: true });
     }
   }
-  const parsed = attestedSessionDocumentSchema.safeParse(candidate);
-  if (!parsed.success) {
-    return { ok: false, reason: "invalid_schema" };
+  const version = Object.hasOwn(candidate, "version") ? candidate.version : undefined;
+  let document: AnyAttestedSessionDocument;
+  let canonical: string;
+  if (version === ATTESTED_SESSION_VERSION) {
+    const parsed = attestedSessionDocumentSchema.safeParse(candidate);
+    if (!parsed.success) return { ok: false, reason: "invalid_schema" };
+    document = parsed.data;
+    canonical = serializeAttestedSession(parsed.data);
+  } else if (version === FIDES_SESSION_VERSION) {
+    const parsed = fidesSessionDocumentSchema.safeParse(candidate);
+    if (!parsed.success) return { ok: false, reason: "invalid_schema" };
+    document = parsed.data;
+    canonical = serializeFidesSession(parsed.data);
+  } else {
+    return { ok: false, reason: "unsupported_version" };
   }
-  const canonical = serializeAttestedSession(parsed.data);
   if (canonical !== canonicalText) {
     return { ok: false, reason: "non_canonical_json" };
   }
@@ -167,7 +261,7 @@ export async function verifyAttestedSessionBytes(sessionId: string, canonicalTex
   if (actualId !== sessionId) {
     return { ok: false, reason: "session_id_mismatch" };
   }
-  return { ok: true, document: parsed.data, bytes };
+  return { ok: true, document, bytes };
 }
 
 /** Returns the R2 object key `s/v1/<session_id>` after validating `sessionId`. */

@@ -12,6 +12,7 @@ import { generatedIdSeed } from "@gray/ledger-keys";
 import { type AnswerChecks, ProtocolError, StreamBillingObserver, UNCOUNTED_CHECKS, bufferedSettlement, bufferedUsage, extractBufferedBillingMeta, parseResponse } from "@gray/protocol";
 import { reasoningEvidence } from "@gray/protocol/reasoning-signal";
 import { TranslationFailure } from "@gray/translation";
+import { parsedBytes, textParsedBytes } from "../answer-arguments.ts";
 import { AnswerRelay, keepsAnswerText, wholeAnswerWeight } from "../answer.ts";
 import { afterClientLeftDrainMs, ClientStream } from "../client.ts";
 import { Dispatcher, countedFailure } from "../dispatcher.ts";
@@ -230,6 +231,11 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         if (verdict.kind === "gate") {
           run.answer.trustRejected = true;
           failed(PEER_GATE_REFUSED, PEER_GATE_REFUSED, "the stack VM's trust gate refused a later part of the answer", "invalid_response");
+          return;
+        }
+        if (verdict.kind === "own_limit") {
+          // A limit of Gray's own on the stack VM: the client's cut body as before, counted against no route.
+          failed(read.code, read.code, read.why, null, { upstreamMayStillWork: read.upstreamMayStillWork });
           return;
         }
       }
@@ -536,8 +542,9 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   const upstream = a.protocol;
   let bytes = read.bytes;
   const raw = bytes.length;
-  // The whole parse comes on top of the bytes.
-  const parse = holds(wholeAnswerWeight(raw), "parse");
+  // The whole parse comes on top of the bytes, and then what is parsed out of its strings (a call's arguments).
+  let parsedSize = parsedBytes(bytes);
+  const parse = holds(wholeAnswerWeight(raw) + parsedSize, "parse");
   if (parse !== null) return parse;
   let payload: Json;
   try {
@@ -545,6 +552,9 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   } catch {
     return uncommitted(defect(run, attempt, "invalid_upstream_json", false));
   }
+  parsedSize += textParsedBytes(payload);
+  const texts = holds(wholeAnswerWeight(raw) + parsedSize, "parse");
+  if (texts !== null) return texts;
   let parsedAnswer;
   try {
     parsedAnswer = parseResponse(upstream, payload);
@@ -604,7 +614,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     if (releasesAny(mapper, bytes)) return uncommitted(defect(run, attempt, TOOL_ID_CODES.rewriteIncomplete, false));
   }
   // The translation on top of the bytes and their parse, until the client has it.
-  const translated = holds(wholeAnswerWeight(raw, bytes.length), "parse and translation");
+  const translated = holds(wholeAnswerWeight(raw, bytes.length) + parsedSize, "parse and translation");
   if (translated !== null) return translated;
   run.retained.set("answer", raw + bytes.length);
   if (refusedFor !== undefined) {
@@ -816,7 +826,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   const payload = read.response;
   const bytes = read.bytes;
   // The object's parse and its bytes stay held through the checks and the settlement (lane/codex.ts `keptWeight`).
-  const weight = keptWeight(payload, bytes.length);
+  const weight = keptWeight(payload, bytes.length) + textParsedBytes(payload);
   if (weight > heldLimit) {
     const error = new ApiError(502, "upstream_body_limit").withMeta("limit_bytes", BigInt(heldLimit)).withMeta("limit_source", "gateway_memory");
     return failed("upstream_body_limit", "upstream_body_limit", `the answer would hold ${weight} weighed bytes, past the ${heldLimit} the gateway holds of one`, null, { error, limitSource: "gateway_memory" });

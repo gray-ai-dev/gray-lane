@@ -24,6 +24,7 @@ import { entryStackKeysAnswerSchema, entryStackKeysRequestSchema } from "./entry
 import { endpointCredentialAnswerSchema, endpointCredentialRequestSchema } from "./endpoint-credential.ts";
 import { admitInputSchema, admitResultSchema, countInputSchema, countResultSchema, keyRevokedInputSchema, keyRevokedResultSchema, releaseInputSchema, releaseResultSchema, settleInputSchema, settleResultSchema } from "./account.ts";
 import { attestCollateralAnswerSchema, attestCollateralRequestSchema, releaseListsAnswerSchema, releaseListsRequestSchema } from "./background.ts";
+import { attestGpuCollateralAnswerSchema, attestGpuCollateralRequestSchema } from "./gpu-collateral.ts";
 import {
   ENDPOINT_FILE_REST_MAX_BYTES,
   acquireInputSchema,
@@ -266,6 +267,7 @@ export const BRIDGE_REQUEST_SCHEMAS = {
   "stack.instance": stackInstanceRequestSchema,
   "release.lists": releaseListsRequestSchema,
   "attest.collateral": attestCollateralRequestSchema,
+  "attest.gpu_collateral": attestGpuCollateralRequestSchema,
   "lane.acme_failed": laneAcmeFailedSchema,
   "lane.alert": laneAlertSchema,
   "ticket.use": ticketUseInputSchema,
@@ -323,6 +325,7 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
   "stack.instance": stackInstanceAnswerSchema,
   "release.lists": releaseListsAnswerSchema,
   "attest.collateral": attestCollateralAnswerSchema,
+  "attest.gpu_collateral": attestGpuCollateralAnswerSchema,
   "lane.acme_failed": laneAcmeFailedAnswerSchema,
   "lane.alert": laneAlertAnswerSchema,
   "ticket.use": ticketUseAnswerSchema,

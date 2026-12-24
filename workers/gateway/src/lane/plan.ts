@@ -1,6 +1,6 @@
 import { get, isObject, type Json, type JsonObject, cloneJson } from "@gray/json";
 import { Overlay, type Protocol, attemptOverlay, openAiFamily } from "@gray/protocol";
-import { GRAY_LANE_REWRITES_V1, GRAY_LANE_REWRITES_V3_TEXT, GRAY_LANE_REWRITES_V4_TEXT, WRAP_INPUT_TEXT_PATH, checkOfficialUpstream, stackStoreOff, type GrayRewriteOp, type LaneRewritePolicy } from "@gray/lane";
+import { GRAY_LANE_REWRITES_V1, GRAY_LANE_REWRITES_V3_TEXT, GRAY_LANE_REWRITES_V4_TEXT, GRAY_LANE_REWRITES_V5_TEXT, WRAP_INPUT_TEXT_PATH, checkOfficialUpstream, stackStoreOff, type GrayRewriteOp, type LaneRewritePolicy } from "@gray/lane";
 import type { RewriteCap, RewritePlan, RewriteRemoval } from "./types.ts";
 
 /**
@@ -316,12 +316,14 @@ export function codexInputOp(body: Json): GrayRewriteOp | null {
 }
 
 /**
- * The policy a request's ops are declared in: gray-lane-rewrites-v4 when one of them removes `/service_tier`
- * (which is a superset of v3), gray-lane-rewrites-v3 when one of them is `wrap_input_text`, and v1 otherwise.
+ * The policy a request's ops are declared in: gray-lane-rewrites-v5 when one of them writes `/cache_salt` (a superset
+ * of v4), gray-lane-rewrites-v4 when one of them removes `/service_tier` (a superset of v3), gray-lane-rewrites-v3 when
+ * one of them is `wrap_input_text`, and v1 otherwise.
  * An event names one policy and a verifier replays the ops of one request under one, so every op of a request
  * names the same.
  */
 export function rewritePolicyOf(ops: readonly GrayRewriteOp[]): LaneRewritePolicy {
+  if (ops.some((op) => op.path === "/cache_salt")) return GRAY_LANE_REWRITES_V5_TEXT;
   if (ops.some((op) => op.op === "remove_member" && op.path === "/service_tier")) return GRAY_LANE_REWRITES_V4_TEXT;
   return ops.some((op) => op.op === "wrap_input_text") ? GRAY_LANE_REWRITES_V3_TEXT : GRAY_LANE_REWRITES_V1;
 }

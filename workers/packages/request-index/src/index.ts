@@ -400,7 +400,7 @@ export interface RouteAttempt {
    * never free text: coerced to `"unknown"` when outside the closed token set, omitted when absent.
    */
   readonly code?: string;
-  /** Optional relay-local 4xx HTTP status (`400..499`) when `code === "relay_error_status"` (N4). */
+  /** The HTTP error status the relay's container answered (`400..599`) when `code === "relay_error_status"`; the same-4xx rule (performance.ts, N4) reads 4xx alone. */
   readonly relayStatus?: number;
   /**
    * The form of a pre-dial decline (`code === "relay_declined"`), as the relay's container answered it
@@ -1086,10 +1086,10 @@ function routeAttemptCodeOf(v: unknown): { readonly code?: string } {
   return { code: ROUTE_ATTEMPT_CODE_TOKEN.test(v) ? v : "unknown" };
 }
 
-/** Normalizes an optional relay-local 4xx HTTP status (`400..499`), kept only when `code === "relay_error_status"`. */
+/** Normalizes the optional HTTP error status of the relay's container (`400..599`), kept only when `code === "relay_error_status"`. */
 function routeAttemptRelayStatusOf(code: string | undefined, v: unknown): { readonly relayStatus?: number } {
   if (code !== "relay_error_status") return {};
-  if (typeof v !== "number" || !Number.isInteger(v) || v < 400 || v > 499) return {};
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 400 || v > 599) return {};
   return { relayStatus: v };
 }
 

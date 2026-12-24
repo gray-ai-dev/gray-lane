@@ -11,6 +11,10 @@
 import { jcsBytes, jcsText, sha256BareHex, utf8Bytes } from "@gray/attest";
 import { get, isObject, readSerdeBytes, type Json, type JsonObject } from "@gray/json";
 import type { AttestedUpstreamAnchor, C8sUpstreamAnchor } from "../release-list.ts";
+import type { FidesUpstreamAnchor } from "../fides/anchor.ts";
+import { FIDES_SESSION_VERSION, fidesSessionJsonObject, validateFidesSessionDocument, type FidesSessionDocument } from "../fides/session.ts";
+import { parseSshPublicKey } from "../fides/sshsig.ts";
+import { FIDES_CVM_PROTOCOL } from "../fides/types.ts";
 import { C8S_ATTEST_LB_VERSION, type C8sTrustAnchorSet } from "./types.ts";
 
 export const ATTESTED_SESSION_VERSION = "c8s-session/1" as const;
@@ -51,6 +55,7 @@ export const ATTESTED_SESSION_REJECTION_REASONS = [
   "not_an_object",
   "integer_out_of_range",
   "non_integer_number",
+  "unsupported_version",
   "invalid_schema",
   "non_canonical_json",
   "session_id_mismatch",
@@ -68,6 +73,15 @@ export const ATTESTED_UPSTREAM_VERIFY_ERROR_CODES = [
   "provider_cluster_mismatch",
   "anchor_set_digest_mismatch",
   "invalid_cache_scope_sha256",
+  "unexpected_cache_scope_sha256",
+  "allowlist_below_anchor_floor",
+  "build_not_in_anchor",
+  "signer_not_in_anchor",
+  "sent_at_missing",
+  "served_before_sent",
+  "sent_before_session_window",
+  "sent_after_session_window",
+  "anchor_retired_before_sent_at",
 ] as const;
 
 export type AttestedUpstreamVerifyErrorCode = (typeof ATTESTED_UPSTREAM_VERIFY_ERROR_CODES)[number];
@@ -91,12 +105,19 @@ export interface AttestedSessionDocument {
   readonly not_after_ms: number;
 }
 
+/** A session document of either protocol, told apart by `version`. */
+export type AnyAttestedSessionDocument = AttestedSessionDocument | FidesSessionDocument;
+
 export type VerifyAttestedSessionResult =
-  | { readonly ok: true; readonly document: AttestedSessionDocument; readonly bytes: Uint8Array }
+  | { readonly ok: true; readonly document: AnyAttestedSessionDocument; readonly bytes: Uint8Array }
   | { readonly ok: false; readonly reason: AttestedSessionRejectionReason };
 
-/** Verdict-level verified metadata for one attested upstream session cited by a receipt. */
-export interface VerifiedAttestedUpstream {
+/** Verdict-level verified metadata for one attested upstream session cited by a receipt: either protocol. */
+export type VerifiedAttestedUpstream = VerifiedC8sUpstream | VerifiedFidesUpstream;
+
+/** One `c8s/attest-lb/v1` upstream session cited by a receipt. */
+export interface VerifiedC8sUpstream {
+  readonly protocol: typeof C8S_ATTEST_LB_VERSION;
   readonly sessionId: string;
   readonly providerCluster: string;
   readonly modelId: string;
@@ -116,12 +137,40 @@ export interface VerifiedAttestedUpstream {
   readonly cacheScopeSha256?: string;
 }
 
+/**
+ * One `fides-cvm/v1` upstream session cited by a receipt. The entry verified the machine's evidence; what this
+ * establishes is the entry's signed record of it, held to the release list's anchor, not the evidence itself.
+ */
+export interface VerifiedFidesUpstream {
+  readonly protocol: typeof FIDES_CVM_PROTOCOL;
+  readonly sessionId: string;
+  readonly modelId: string;
+  readonly required: boolean;
+  readonly anchorId: string;
+  readonly allowlistVersion: number;
+  readonly allowlistSha256: string;
+  readonly allowlistSignerFingerprint: string;
+  readonly servingSpkiSha256: string;
+  readonly evidenceSha256: string;
+  readonly model: string;
+  readonly revision: string;
+  readonly manifestSha256: string;
+  readonly verifierVersion: string;
+  readonly notBeforeMs: number;
+  readonly notAfterMs: number;
+}
+
 export interface VerifyAttestedUpstreamSessionInput {
   readonly event: {
     readonly sessionId: string;
     readonly modelId: string;
     readonly required: boolean;
     readonly cacheScopeSha256?: string;
+    /**
+     * The event's `sent_at`: the entry's Unix time in whole seconds when the request went to the attested machine.
+     * Required for `fides-session/1`; for `c8s-session/1` used when present, else `servedAt` stands in for it.
+     */
+    readonly sentAt?: bigint;
   };
   readonly servedAt: bigint;
   readonly canonicalText: string;
@@ -328,6 +377,19 @@ export function serializeAttestedSession(doc: AttestedSessionDocument): string {
   return canonical;
 }
 
+/** Validates `doc` against the strict `fides-session/1` schema, enforces the byte cap, and returns its JCS string. */
+export function serializeFidesSession(doc: FidesSessionDocument): string {
+  const validated = validateFidesSessionDocument(doc);
+  if (!validated.ok) {
+    throw new Error(`invalid fides session document: ${validated.message}`);
+  }
+  const canonical = jcsText(fidesSessionJsonObject(validated.document));
+  if (utf8Bytes(canonical).byteLength > SESSION_OBJECT_MAX_BYTES) {
+    throw new Error(`fides session document exceeds ${SESSION_OBJECT_MAX_BYTES} bytes`);
+  }
+  return canonical;
+}
+
 /**
  * Computes the content-addressed session ID (`sha256(utf8(JCS(doc)))`, 64 lowercase hex digits).
  * When passed a string, hashes its UTF-8 bytes directly; when passed a document object, serializes
@@ -386,11 +448,23 @@ export async function verifyAttestedSessionBytes(
       Object.defineProperty(candidate, key, { value: val, enumerable: true, writable: true, configurable: true });
     }
   }
-  const parsed = validateAttestedSessionDocument(candidate);
-  if (!parsed.ok) {
-    return { ok: false, reason: "invalid_schema" };
+  // The version says which schema applies; one this reader does not know is refused as such, never read as c8s.
+  const version = Object.hasOwn(candidate, "version") ? candidate.version : undefined;
+  let document: AnyAttestedSessionDocument;
+  let canonical: string;
+  if (version === ATTESTED_SESSION_VERSION) {
+    const parsed = validateAttestedSessionDocument(candidate);
+    if (!parsed.ok) return { ok: false, reason: "invalid_schema" };
+    document = parsed.document;
+    canonical = serializeAttestedSession(parsed.document);
+  } else if (version === FIDES_SESSION_VERSION) {
+    const parsed = validateFidesSessionDocument(candidate);
+    if (!parsed.ok) return { ok: false, reason: "invalid_schema" };
+    document = parsed.document;
+    canonical = serializeFidesSession(parsed.document);
+  } else {
+    return { ok: false, reason: "unsupported_version" };
   }
-  const canonical = serializeAttestedSession(parsed.document);
   if (canonical !== canonicalText) {
     return { ok: false, reason: "non_canonical_json" };
   }
@@ -398,16 +472,71 @@ export async function verifyAttestedSessionBytes(
   if (actualId !== sessionId) {
     return { ok: false, reason: "session_id_mismatch" };
   }
-  return { ok: true, document: parsed.document, bytes };
+  return { ok: true, document, bytes };
+}
+
+type RequestMoment =
+  | { readonly ok: true; readonly at: bigint; readonly field: "sent_at" | "served_at" }
+  | { readonly ok: false; readonly code: AttestedUpstreamVerifyErrorCode; readonly detail: string };
+
+/**
+ * The second a session is judged at: the event's `sent_at`, when the request went to the machine, so an answer that
+ * outlasts the session's window still verifies; `served_at` (the receipt's end) only for a `c8s-session/1` event written
+ * before `sent_at` existed. A receipt is never served before its request was sent.
+ */
+function requestMoment(input: VerifyAttestedUpstreamSessionInput, sentAtRequired: boolean): RequestMoment {
+  const sentAt = input.event.sentAt;
+  if (sentAt === undefined) {
+    if (sentAtRequired) return { ok: false, code: "sent_at_missing", detail: "a fides-cvm/v1 upstream.verified event carries sent_at, the time the request went to the machine" };
+    return { ok: true, at: input.servedAt, field: "served_at" };
+  }
+  if (input.servedAt < sentAt) {
+    return { ok: false, code: "served_before_sent", detail: `receipt served_at ${input.servedAt.toString()}s precedes upstream.verified sent_at ${sentAt.toString()}s` };
+  }
+  return { ok: true, at: sentAt, field: "sent_at" };
+}
+
+/**
+ * Holds the request's second to the session's window. The second is the half-open millisecond interval
+ * `[at * 1000, at * 1000 + 999]`, while the entry verified `[not_before_ms, not_after_ms]`: exact bigint arithmetic, so
+ * fractional-ms bounds that overlap the second stay valid without any extra clock skew.
+ */
+function checkWindow(moment: { readonly at: bigint; readonly field: "sent_at" | "served_at" }, doc: { readonly not_before_ms: number; readonly not_after_ms: number }): VerifyAttestedUpstreamSessionResult | null {
+  const startMs = moment.at * 1000n;
+  const endMs = startMs + 999n;
+  const sent = moment.field === "sent_at";
+  const label = sent ? "upstream.verified sent_at" : "receipt served_at";
+  if (endMs < BigInt(doc.not_before_ms)) {
+    return { ok: false, code: sent ? "sent_before_session_window" : "served_before_session_window", detail: `${label} ${moment.at.toString()}s precedes session not_before_ms ${doc.not_before_ms}` };
+  }
+  if (startMs > BigInt(doc.not_after_ms)) {
+    return { ok: false, code: sent ? "sent_after_session_window" : "served_after_session_window", detail: `${label} ${moment.at.toString()}s exceeds session not_after_ms ${doc.not_after_ms}` };
+  }
+  return null;
+}
+
+/**
+ * Strict retirement with zero clock skew, at the request's second: retired anchors stay listed through the receipt
+ * retention window so historical receipts (`at < retire_after`) verify, while one at or after `retire_after` fails
+ * distinctly from an unlisted anchor.
+ */
+function checkRetired(moment: { readonly at: bigint; readonly field: "sent_at" | "served_at" }, anchor: { readonly id: string; readonly retire_after?: bigint | null }): VerifyAttestedUpstreamSessionResult | null {
+  if (anchor.retire_after === undefined || anchor.retire_after === null || moment.at < anchor.retire_after) return null;
+  const sent = moment.field === "sent_at";
+  return {
+    ok: false,
+    code: sent ? "anchor_retired_before_sent_at" : "anchor_retired_before_served_at",
+    detail: `attested upstream anchor "${anchor.id}" retired at ${anchor.retire_after.toString()}s (${sent ? "upstream.verified sent_at" : "receipt served_at"} ${moment.at.toString()}s)`,
+  };
 }
 
 /**
  * Verifies one receipt `upstream.verified` event against its content-addressed `c8s-session/1`
- * document, the receipt's signed `served_at` timestamp, and the signed release list's
- * `attested_upstreams` trust anchors.
+ * document, the event's signed `sent_at` (or, for a c8s event without it, the receipt's signed `served_at`), and the
+ * signed release list's `attested_upstreams` trust anchors.
  *
  * Pure and fail-closed: never throws on untrusted input and distinguishes retired anchors
- * (`anchor_retired_before_served_at`) from unlisted anchors (`anchor_missing_from_list`).
+ * (`anchor_retired_before_sent_at`, `anchor_retired_before_served_at`) from unlisted anchors (`anchor_missing_from_list`).
  */
 export async function verifyAttestedUpstreamSession(
   input: VerifyAttestedUpstreamSessionInput,
@@ -420,6 +549,7 @@ export async function verifyAttestedUpstreamSession(
       detail: `attested session ${input.event.sessionId} failed document verification (${checked.reason})`,
     };
   }
+  if (checked.document.version === FIDES_SESSION_VERSION) return verifyFidesUpstreamSession(input, checked.document);
   const doc = checked.document;
 
   if (doc.model_id !== input.event.modelId) {
@@ -438,27 +568,10 @@ export async function verifyAttestedUpstreamSession(
     };
   }
 
-  // `servedAt` is the entry's floor-second Unix timestamp recorded when finalizing the receipt,
-  // representing the half-open millisecond interval `[servedAt * 1000, servedAt * 1000 + 999]`,
-  // while the entry verified `[not_before_ms, not_after_ms]` at response headers. Compare in
-  // exact bigint arithmetic so fractional-ms bounds that overlap the receipt's second stay valid
-  // without introducing any extra clock skew.
-  const servedStartMs = input.servedAt * 1000n;
-  const servedEndMs = servedStartMs + 999n;
-  if (servedEndMs < BigInt(doc.not_before_ms)) {
-    return {
-      ok: false,
-      code: "served_before_session_window",
-      detail: `receipt served_at ${input.servedAt.toString()}s precedes session not_before_ms ${doc.not_before_ms}`,
-    };
-  }
-  if (servedStartMs > BigInt(doc.not_after_ms)) {
-    return {
-      ok: false,
-      code: "served_after_session_window",
-      detail: `receipt served_at ${input.servedAt.toString()}s exceeds session not_after_ms ${doc.not_after_ms}`,
-    };
-  }
+  const moment = requestMoment(input, false);
+  if (!moment.ok) return moment;
+  const outside = checkWindow(moment, doc);
+  if (outside !== null) return outside;
 
   const anchor = input.attestedUpstreams.find(
     (entry): entry is C8sUpstreamAnchor => entry.protocol === C8S_ATTEST_LB_VERSION && entry.genesis === doc.log_genesis,
@@ -471,16 +584,8 @@ export async function verifyAttestedUpstreamSession(
     };
   }
 
-  // Strict retirement check with zero clock skew: retired anchors stay listed through the receipt
-  // retention window so historical receipts (`servedAt < retire_after`) verify while receipts at
-  // or after `retire_after` fail distinctly as `anchor_retired_before_served_at`.
-  if (anchor.retire_after !== undefined && anchor.retire_after !== null && input.servedAt >= anchor.retire_after) {
-    return {
-      ok: false,
-      code: "anchor_retired_before_served_at",
-      detail: `attested upstream anchor "${anchor.id}" retired at ${anchor.retire_after.toString()}s (receipt served_at ${input.servedAt.toString()}s)`,
-    };
-  }
+  const retired = checkRetired(moment, anchor);
+  if (retired !== null) return retired;
 
   if (doc.provider_cluster !== anchor.cluster) {
     return {
@@ -502,6 +607,7 @@ export async function verifyAttestedUpstreamSession(
   return {
     ok: true,
     verified: {
+      protocol: C8S_ATTEST_LB_VERSION,
       sessionId: input.event.sessionId,
       providerCluster: doc.provider_cluster,
       modelId: doc.model_id,
@@ -518,6 +624,85 @@ export async function verifyAttestedUpstreamSession(
       notAfterMs: doc.not_after_ms,
       anchorId: anchor.id,
       ...(input.event.cacheScopeSha256 !== undefined ? { cacheScopeSha256: input.event.cacheScopeSha256 } : {}),
+    },
+  };
+}
+
+/** The OpenSSH fingerprint of an anchor's owner key line, or null for a line that does not parse. */
+function ownerKeyFingerprint(line: string): string | null {
+  try {
+    return parseSshPublicKey(line).fingerprint;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The `fides-session/1` half of {@link verifyAttestedUpstreamSession}. It holds the document to the event (model id,
+ * no cache scope digest: this path's salt is in `request.modified`), the event's `sent_at` (required; inside the validity
+ * window, and not after the receipt's `served_at`), and the release list: an anchor of this protocol with the document's
+ * id, not retired at `sent_at`,
+ * whose `expected_weights` holds the document's build, whose `min_allowlist_version` the document's allowlist
+ * version meets, and whose `owner_keys` hold the allowlist's signer. The machine's measurements and TLS key against the allowlist's text are the entry's check: this
+ * reader has the allowlist's digest, not its text.
+ */
+function verifyFidesUpstreamSession(
+  input: VerifyAttestedUpstreamSessionInput,
+  doc: FidesSessionDocument,
+): VerifyAttestedUpstreamSessionResult {
+  if (doc.model_id !== input.event.modelId) {
+    return { ok: false, code: "model_id_mismatch", detail: `session model_id "${doc.model_id}" does not match receipt event model_id "${input.event.modelId}"` };
+  }
+  if (input.event.cacheScopeSha256 !== undefined) {
+    return { ok: false, code: "unexpected_cache_scope_sha256", detail: "a fides-cvm/v1 upstream.verified event carries no cache_scope_sha256; its salt is in request.modified" };
+  }
+  const moment = requestMoment(input, true);
+  if (!moment.ok) return moment;
+  const outside = checkWindow(moment, doc);
+  if (outside !== null) return outside;
+  const anchor = input.attestedUpstreams.find(
+    (entry): entry is FidesUpstreamAnchor => entry.protocol === FIDES_CVM_PROTOCOL && entry.id === doc.anchor_id,
+  );
+  if (anchor === undefined) {
+    return { ok: false, code: "anchor_missing_from_list", detail: `no fides-cvm/v1 anchor in the release list has id "${doc.anchor_id}"` };
+  }
+  const retired = checkRetired(moment, anchor);
+  if (retired !== null) return retired;
+  if (doc.allowlist_version < anchor.min_allowlist_version) {
+    return {
+      ok: false,
+      code: "allowlist_below_anchor_floor",
+      detail: `session allowlist version ${doc.allowlist_version} is below anchor "${anchor.id}" min_allowlist_version ${anchor.min_allowlist_version}`,
+    };
+  }
+  if (!anchor.expected_weights.some((b) => b.model === doc.model && b.revision === doc.revision && b.manifest_sha256 === doc.manifest_sha256)) {
+    return { ok: false, code: "build_not_in_anchor", detail: `session build ${doc.model}@${doc.revision} is not one of anchor "${anchor.id}" expected_weights` };
+  }
+  // The allowlist's signer must be one of the anchor's owner keys today. A key removed from the anchor (after a
+  // compromise) withdraws the receipts served under allowlists it signed, as a raised floor does. The signature itself
+  // is checked by the entry; this reader has the signer's fingerprint, not the allowlist.
+  if (!anchor.owner_keys.some((line) => ownerKeyFingerprint(line) === doc.allowlist_signer_fingerprint)) {
+    return { ok: false, code: "signer_not_in_anchor", detail: `session allowlist signer ${doc.allowlist_signer_fingerprint} is not one of anchor "${anchor.id}" owner_keys` };
+  }
+  return {
+    ok: true,
+    verified: {
+      protocol: FIDES_CVM_PROTOCOL,
+      sessionId: input.event.sessionId,
+      modelId: doc.model_id,
+      required: input.event.required,
+      anchorId: anchor.id,
+      allowlistVersion: doc.allowlist_version,
+      allowlistSha256: doc.allowlist_sha256,
+      allowlistSignerFingerprint: doc.allowlist_signer_fingerprint,
+      servingSpkiSha256: doc.serving_spki_sha256,
+      evidenceSha256: doc.evidence_sha256,
+      model: doc.model,
+      revision: doc.revision,
+      manifestSha256: doc.manifest_sha256,
+      verifierVersion: doc.verifier_version,
+      notBeforeMs: doc.not_before_ms,
+      notAfterMs: doc.not_after_ms,
     },
   };
 }

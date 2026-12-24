@@ -21,6 +21,7 @@ export const FIDES_FAILURE_CODES = [
   "allowlist_not_canonical",
   "allowlist_expired",
   "allowlist_rollback",
+  "allowlist_lifetime_exceeded",
   "spki_mismatch",
   "nonce_mismatch",
   "evidence_stale",
@@ -44,6 +45,8 @@ export const FIDES_LIMITS = Object.freeze({
   MAX_SIGNATURE_CHARS: 4096,
   MAX_OWNER_KEYS: 16,
   MAX_EVENTS: 64,
+  /** The longest an allowlist may be valid for: `expires_at` at most this long after `issued_at`, plus CLOCK_SKEW_MS. */
+  MAX_ALLOWLIST_LIFETIME_MS: 30 * 24 * 60 * 60 * 1000,
   /** Forward clock skew tolerated on the allowlist's `issued_at`. */
   CLOCK_SKEW_MS: 60 * 1000,
   /** The protocol has a client check a node's evidence again at least this often. */

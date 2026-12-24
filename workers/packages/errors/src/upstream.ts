@@ -861,7 +861,7 @@ const OTHER_PATTERNS = [
   String.raw`${B}(?:${D}{1,3}\.){3}${D}{1,3}(?::${D}+)?${B}`,
   String.raw`${B}bearer${S}+${NOT_S}+`,
   String.raw`${B}(?:sk|rk|pk|ak)[\-_][a-z0-9_\-]{8,}`,
-  String.raw`${B}gray_key_[0-9a-f]+`,
+  String.raw`${B}gray_(?:key|drt)_[0-9a-f]+`,
   String.raw`${B}AIza[0-9a-z_\-]{20,}`,
   String.raw`${B}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}${B}`,
   String.raw`${B}(?:req|request|msg|chatcmpl|resp|org|user|acct|account|proj|project|key|sess|trace)[_\-][a-z0-9]{6,}[a-z0-9_\-]*`,

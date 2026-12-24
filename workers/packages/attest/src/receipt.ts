@@ -408,6 +408,7 @@ export class ReceiptBuilder {
     readonly required: boolean;
     readonly sessionId: string;
     readonly cacheScopeSha256?: string;
+    readonly sentAt?: bigint;
   }): void {
     this.#push(upstreamVerifiedEvent(input));
   }

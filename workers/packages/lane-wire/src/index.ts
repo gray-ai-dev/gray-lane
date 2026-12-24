@@ -66,6 +66,7 @@ export * from "./stack-vault.ts";
 export * from "./stack-instance.ts";
 export * from "./stack-trace.ts";
 export * from "./background.ts";
+export * from "./gpu-collateral.ts";
 export * from "./lane-acme.ts";
 export * from "./lane-alert.ts";
 export * from "./acme-challenge.ts";

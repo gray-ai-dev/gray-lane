@@ -212,11 +212,13 @@ func writeBetaRefusal(w http.ResponseWriter, name, detail string) {
 	writeError(w, http.StatusUnprocessableEntity, errorBody{Error: errStackHighRiskBetaRefused, Header: name, Detail: detail})
 }
 
-// coolingRefusalBody is S40's 429: whose cooling refused the call, and until when (null for a hold).
+// coolingRefusalBody is S40's 429: whose cooling refused the call, and until when (null for a hold). Reason is set on the
+// one that ends a call at its first-byte limit alone.
 type coolingRefusalBody struct {
 	Error   string `json:"error"`
 	Scope   string `json:"scope"`
 	UntilMS *int64 `json:"until_ms"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 // writeCoolingRefusal is S40's 429 stack_account_cooling, with Retry-After in whole seconds (rounded up) for a cool
@@ -226,12 +228,25 @@ func writeCoolingRefusal(w http.ResponseWriter, e *coolingEntry, now time.Time) 
 	if e.model != "" {
 		scope = "model"
 	}
-	payload, err := json.Marshal(coolingRefusalBody{Error: errStackAccountCooling, Scope: scope, UntilMS: e.until()})
+	writeCoolingBody(w, coolingRefusalBody{Error: errStackAccountCooling, Scope: scope, UntilMS: e.until()}, now)
+}
+
+// writeFirstByteRefusal is the relay's answer for a call the first-byte limit ended: the code a relay's software moves to
+// another account on, where the 502 of a broken call tells it not to retry. It is no cooling: nothing rests, GET
+// /v1/stack/cooling lists nothing and no record says cooling. scope and until_ms only keep software that follows them
+// from choosing the same account for the same model again at once.
+func writeFirstByteRefusal(w http.ResponseWriter, now time.Time) {
+	until := now.Add(stackFirstByteAway).UnixMilli()
+	writeCoolingBody(w, coolingRefusalBody{Error: errStackAccountCooling, Scope: "model", UntilMS: &until, Reason: "first_byte_timeout"}, now)
+}
+
+func writeCoolingBody(w http.ResponseWriter, body coolingRefusalBody, now time.Time) {
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return
 	}
-	if e.kind == coolingCool {
-		wait := (e.untilMS - now.UnixMilli() + 999) / 1000
+	if body.UntilMS != nil {
+		wait := (*body.UntilMS - now.UnixMilli() + 999) / 1000
 		w.Header().Set("Retry-After", strconv.FormatInt(max(wait, 1), 10))
 	}
 	w.Header().Set("Content-Type", "application/json")

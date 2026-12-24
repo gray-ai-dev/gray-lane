@@ -27,6 +27,7 @@ import {
   streamSettlement,
 } from "@gray/protocol";
 import { CODES as TOOL_ID_CODES, ToolIdFailure } from "@gray/tool-ids";
+import { StreamArguments } from "./answer-arguments.ts";
 import { type ClientPresence, type ClientStream, type RelayedSequence, type StreamTimers, platformTimers } from "./client.ts";
 import type { GateVerdict, StreamInspector } from "./gate.ts";
 import { OutputFill } from "./output-fill.ts";
@@ -325,6 +326,8 @@ export interface StreamParts {
   readonly mirror?: Retaining | null;
   /** The done items a Responses stream keeps for its terminal output (`fillOutput`). Absent or null when none are kept. */
   readonly fill?: Retaining | null;
+  /** The parsed size of the tool arguments, and of the frame decoded next (answer-arguments.ts). */
+  readonly args?: Retaining;
 }
 
 /** A part of a stream that says what it keeps, in heap bytes. */
@@ -353,7 +356,8 @@ export function streamWeight(p: StreamParts): number {
     (p.stage?.retainedBytes() ?? 0) +
     (p.repairs?.retainedBytes() ?? 0) +
     (p.mirror?.retainedBytes() ?? 0) +
-    (p.fill?.retainedBytes() ?? 0)
+    (p.fill?.retainedBytes() ?? 0) +
+    (p.args?.retainedBytes() ?? 0)
   );
 }
 
@@ -736,6 +740,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   input.sequence?.follow(decoder);
   const observer = new StreamObserver(protocol);
   const frames = new SseFrames();
+  const args = new StreamArguments();
   const upstream = input.primed?.upstream ?? new UpstreamReader(input.body, presence, clock, input.timers);
   // The attempt's end for its measure and its record, before the tail, the charge and the held frames: told at once for
   // a stream its priming read to its end, so neither a slow client's writes since nor an early end of this relay is in it.
@@ -889,7 +894,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
    * together (gateway_capacity). `stopped`: a frame about to be released that the end keeps from the client.
    */
   const weighed = (stillWorking: boolean, stopped: Uint8Array | null = null): RelayEnd | null => {
-    const weight = streamWeight({ heldBytes, heldFrames: held.length, frames, queuedBytes: upstream.queuedBytes, queuedChunks: upstream.queuedChunks, decoder, inspector, stage, repairs, mirror, fill });
+    const weight = streamWeight({ heldBytes, heldFrames: held.length, frames, queuedBytes: upstream.queuedBytes, queuedChunks: upstream.queuedChunks, decoder, inspector, stage, repairs, mirror, fill, args });
     const frame = frames.length + upstream.queuedBytes;
     input.retained?.set("held", heldBytes);
     input.retained?.set("frame", frame);
@@ -993,6 +998,10 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   /** Decodes, inspects and releases or holds every complete frame; a failure or the client's leaving ends it. */
   const drain = async (): Promise<RelayEnd | null> => {
     for (let frame = frames.nextFrame(); frame !== undefined; frame = frames.nextFrame()) {
+      if (args.ahead(frame, heldLimit)) {
+        const over = weighed(true, frame);
+        if (over !== null) return over;
+      }
       let events: CanonicalEvent[];
       try {
         events = decoder.pushFrame(frame);
@@ -1003,6 +1012,7 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
         return fail(code, code === "upstream_stream_interrupted" ? code : "upstream_stream_invalid", String((error as Error).message ?? error), code === "upstream_stream_interrupted" ? "upstream_error" : "invalid_response", true);
       }
       decodedAny = true;
+      args.heard(events);
       input.onEvents?.(events);
       observeRefusal(input.refusal, events);
       const ka = keepAlive(events);
@@ -1142,6 +1152,10 @@ async function relayAnswer(input: StreamRelayInput, reached: { finish: boolean }
   // (`finish_stream_tail`, `ToolGate::finish`). The upstream finished, so the charge stands
   // whether or not the client is still there to take the held frames (5.6 rule 2).
   const tail = frames.rest();
+  if (args.ahead(tail, heldLimit)) {
+    const over = weighed(false, tail);
+    if (over !== null) return over;
+  }
   let events: CanonicalEvent[];
   try {
     events = decoder.push(tail);
@@ -1568,6 +1582,7 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   if (upstream === null) return failed("transport", "upstream_stream_empty", "no body", false);
   const frameLimit = Math.min(input.frameLimit ?? limit, limit);
   const frames = new SseFrames();
+  const args = new StreamArguments();
   const decoder = new ProtocolStreamDecoder(protocol);
   /** The frames held for the relay to read again, in order; keep-alives among them are let go when an answer frame needs their room. */
   let held: { readonly bytes: Uint8Array; readonly ping: boolean }[] = [];
@@ -1576,7 +1591,7 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   let consecutiveKeepalives = 0;
   let totalKeepaliveBytes = 0;
   /** What priming holds, weighed as the relay weighs a stream (`streamWeight`), with its own decoder and inspector. */
-  const weight = (): number => streamWeight({ heldBytes: heldPings + heldAnswer, heldFrames: held.length, frames, queuedBytes: 0, queuedChunks: 0, decoder, inspector, stage: null, repairs: null, mirror: null });
+  const weight = (): number => streamWeight({ heldBytes: heldPings + heldAnswer, heldFrames: held.length, frames, queuedBytes: 0, queuedChunks: 0, decoder, inspector, stage: null, repairs: null, mirror: null, args });
   // A comment or an empty frame carries no event, and is preamble. A frame commits when one of its
   // native events is not preamble, or when it carries events without a native one (Chat's `[DONE]`).
   // The tracker sees every native event in order: blank text is preamble until the first content, and a
@@ -1679,6 +1694,10 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
   };
   for (;;) {
     for (let frame = frames.nextFrame(); frame !== undefined; frame = frames.nextFrame()) {
+      if (args.ahead(frame, heldLimit)) {
+        const over = weighed();
+        if (over !== null) return over;
+      }
       let events: CanonicalEvent[];
       try {
         events = decoder.pushFrame(frame);
@@ -1692,6 +1711,7 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
         }
         return failed("answer_defect", "invalid_upstream_stream", String((error as Error).message ?? error), true);
       }
+      args.heard(events);
       const ended = take(events, frame, false);
       if (ended !== null) return ended;
     }
@@ -1730,6 +1750,10 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
     if (next.kind === "eof") {
       // A last frame without its blank line: the relay decodes it at the end of the stream, as it does any tail.
       if (!frames.isEmpty()) {
+        if (args.ahead(frames.rest(), heldLimit)) {
+          const over = weighed();
+          if (over !== null) return over;
+        }
         let events: CanonicalEvent[] = [];
         try {
           events = decoder.push(frames.rest());

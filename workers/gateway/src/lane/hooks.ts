@@ -590,6 +590,7 @@ export function addReceiptEvents(builder: ReceiptBuilder, input: { readonly rece
         required: input.draft.upstream.required,
         sessionId: input.draft.upstream.sessionId,
         ...(input.draft.upstream.cacheScopeSha256 === undefined ? {} : { cacheScopeSha256: input.draft.upstream.cacheScopeSha256 }),
+        ...(input.draft.upstream.sentAtSec === undefined ? {} : { sentAt: BigInt(input.draft.upstream.sentAtSec) }),
       });
     } else {
       builder.addUpstreamVerificationFailed(upstreamFailure(input.draft));

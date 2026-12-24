@@ -43,9 +43,12 @@ export function heldVersion(version: string): string {
   return `${version.slice(0, version.length - rest.length)}${INCONCLUSIVE_HOLD_MARKER}${rest}`;
 }
 
-/** The refusals a batch of failed checks can share (console verification/batch-fail.ts): 401 or 403, and any other 4xx. */
-export type BatchFailClass = "unauthorized" | "rejected";
-const BATCH_TAG = /^batch-(unauthorized|rejected)\//;
+/**
+ * The failures a batch of failed checks can share (console verification/batch-fail.ts): refused with 401 or 403, refused with
+ * another 4xx, and answered with reasoning billed and not returned.
+ */
+export type BatchFailClass = "unauthorized" | "rejected" | "reasoning_not_reported";
+const BATCH_TAG = /^batch-(unauthorized|rejected|reasoning_not_reported)\//;
 
 /** The evaluator version of a pass held through a failed check of a batch: a hold's, with the batch's class after the marker. */
 export function batchHeldVersion(version: string, failure: BatchFailClass): string {

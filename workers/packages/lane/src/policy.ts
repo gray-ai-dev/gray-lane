@@ -51,6 +51,13 @@
  * native `service_tiers` table), the entry strips `/service_tier` before forwarding so upstreams serving a dedicated
  * fast model do not reject the field. The entry names v4 only on a request that removes `/service_tier`, declaring every
  * op of that request in v4; every other request keeps v1, v2, or v3 unchanged.
+ *
+ * `gray-lane-rewrites-v5` (`gray-lane-rewrites-v5.json`, `GRAY_LANE_REWRITES_V5`) is v4 with `set_member` and
+ * `insert_member` of `/cache_salt` on `open_ai_chat`, whose value is a string of exactly 22 bytes. An attested upstream
+ * of the `fides-cvm/v1` protocol keeps one prompt cache per `cache_salt`, and the entry writes the workspace's
+ * per-upstream cache scope there (22 base64url characters, 128 bits), replacing any `cache_salt` the client sent, so
+ * two workspaces never share a cache on that upstream. The value is in the event in clear, so the customer replays it.
+ * The entry names v5 only on a request that writes `/cache_salt`, declaring every op of that request in v5.
  */
 import { toJsonString, type Json } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
@@ -337,12 +344,45 @@ export const GRAY_LANE_REWRITES_V4_TEXT: LaneRewritePolicy = validateRewritePoli
   protocols: Object.fromEntries(LANE_PROTOCOLS.map((protocol) => [protocol, GRAY_LANE_REWRITES_V4.protocols[protocol]])),
 });
 
+/** The byte length of a `cache_salt` the entry writes: a cache scope token, 128 bits as unpadded base64url. */
+export const CACHE_SALT_BYTES = 22;
+
+const CACHE_SALT_VALUE = { kind: "string", min_bytes: CACHE_SALT_BYTES, max_bytes: CACHE_SALT_BYTES, forbid_control: true } as const;
+
+const RAW_POLICY_V5: unknown = {
+  id: "gray-lane-rewrites-v5",
+  version: 5,
+  protocols: {
+    ...(RAW_POLICY_V4 as { readonly protocols: Record<string, unknown> }).protocols,
+    open_ai_chat: [
+      ...((RAW_POLICY_V4 as { readonly protocols: Record<string, readonly unknown[]> }).protocols.open_ai_chat ?? []),
+      { op: "set_member", path: "/cache_salt", value: CACHE_SALT_VALUE },
+      { op: "insert_member", path: "/cache_salt", value: CACHE_SALT_VALUE },
+    ],
+  },
+};
+
+/** gray-lane-rewrites-v5: v4, and `set_member`/`insert_member /cache_salt` (22 bytes) on Chat. */
+export const GRAY_LANE_REWRITES_V5: LaneRewritePolicyV2 = validateRewritePolicyV2(RAW_POLICY_V5);
+
+/** `declared_in` of every event v5 allows. */
+export const GRAY_LANE_REWRITES_V5_ID = "gray-lane-rewrites-v5" as const;
+if (GRAY_LANE_REWRITES_V5.id !== GRAY_LANE_REWRITES_V5_ID) throw new LaneError("lane/policy", "gray-lane-rewrites-v5's id");
+
+/** v5's rules for the lane's three text APIs as a policy of v1's shape. */
+export const GRAY_LANE_REWRITES_V5_TEXT: LaneRewritePolicy = validateRewritePolicy({
+  id: GRAY_LANE_REWRITES_V5.id,
+  version: GRAY_LANE_REWRITES_V5.version,
+  protocols: Object.fromEntries(LANE_PROTOCOLS.map((protocol) => [protocol, GRAY_LANE_REWRITES_V5.protocols[protocol]])),
+});
+
 /**
- * The text-API policy a list of ops is replayed under: the one they all name (v2, v3, or v4), else v1. An op that names
+ * The text-API policy a list of ops is replayed under: the one they all name (v2 to v5), else v1. An op that names
  * another id than the one chosen fails its replay (`replayForwarded` holds each event to `policy.id`), so a list that
  * mixes ids, or names an id this package does not carry, fails rather than being read under a guess.
  */
 export function textPolicyOf(ops: readonly { readonly declared_in: string }[]): LaneRewritePolicy {
+  if (ops.length > 0 && ops.every((op) => op.declared_in === GRAY_LANE_REWRITES_V5_ID)) return GRAY_LANE_REWRITES_V5_TEXT;
   if (ops.length > 0 && ops.every((op) => op.declared_in === GRAY_LANE_REWRITES_V4_ID)) return GRAY_LANE_REWRITES_V4_TEXT;
   if (ops.length > 0 && ops.every((op) => op.declared_in === GRAY_LANE_REWRITES_V3_ID)) return GRAY_LANE_REWRITES_V3_TEXT;
   if (ops.length > 0 && ops.every((op) => op.declared_in === GRAY_LANE_REWRITES_V2_ID)) return GRAY_LANE_REWRITES_V2_TEXT;

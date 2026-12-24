@@ -190,8 +190,11 @@ export const laneRouteAttemptSchema = z
       .optional(),
     /** Canonical closed-list attempt code (`ROUTE_ATTEMPT_CODES`), never free text. */
     code: z.enum(ROUTE_ATTEMPT_CODES).optional(),
-    /** Optional relay-local 4xx HTTP status (`400..499`) when `code === "relay_error_status"` (N4). */
-    relayStatus: z.bigint().min(400n).max(499n).optional(),
+    /**
+     * The HTTP status the relay's container answered when `code === "relay_error_status"`. Read as any error status
+     * (`400..599`); written as a 4xx alone (`routeAttemptsDtoOf`), since a reader before this refuses a row with another.
+     */
+    relayStatus: z.bigint().min(400n).max(599n).optional(),
     /** The form of a pre-dial decline (`PEER_DECLINE_STATUSES`: 503 `relay_declined`, 429 `stack_account_cooling`) when `code === "relay_declined"`. */
     declineStatus: z.union([z.literal(503n), z.literal(429n)]).optional(),
     /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */

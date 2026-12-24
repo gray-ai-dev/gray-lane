@@ -372,18 +372,23 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
   // stream ends as an answer the entry's own gate refused (relay.ts `drain`), `upstream_trust_policy_rejected`
   // (the route's `invalid_response`, the request trust-rejected), and not as the upstream's broken stream.
   let laneCode: ReturnType<typeof laneFaultCode> = null;
+  // A limit of Gray's own on the stack VM (`end.own_limit`) leaves the client's ending and the release as they are, and
+  // counts against no route.
   let gateCut = false;
+  let ownLimit = false;
   if (relayed.kind === "failed" && laneCode === null && attempt.peer !== undefined && relayed.code === "upstream_stream_interrupted") {
     const peerEnd = await attempt.peer.endWithin(clock() + PEER_END_WAIT_MS);
     const verdict = peerEndVerdict(attempt.peer.trace?.calls.at(-1)?.fault ?? null, peerEnd);
     laneCode = verdict.kind === "lane" ? verdict.code : null;
     gateCut = verdict.kind === "gate";
+    ownLimit = verdict.kind === "own_limit";
   }
   if (gateCut) run.answer.trustRejected = true;
   const end: StreamEnd =
     relayed.kind !== "failed" ? relayed
     : laneCode !== null ? { ...relayed, code: laneCode, reason: laneCode }
     : gateCut ? { ...relayed, code: PEER_GATE_REFUSED, reason: PEER_GATE_REFUSED, supplierFailure: "invalid_response" }
+    : ownLimit ? { ...relayed, supplierFailure: null }
     : relayed;
   // The answer's checks as the relay read them once the stream ended and its end went out.
   attempt.checks = end.checks;

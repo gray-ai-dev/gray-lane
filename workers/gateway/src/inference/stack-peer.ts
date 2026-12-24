@@ -22,7 +22,7 @@ import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../la
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { stackStreamOptionsUnusable } from "../lane/stack-rewrite.ts";
 import { LANE_RELAY_FAILED, laneFaultError, newStackRid, peerEndVerdict, stackPeerHeaders, stackRawQuery } from "../lane/stack.ts";
-import { stackFaultWhy } from "../lane/stack-fault.ts";
+import { relayFaulted, stackFaultWhy } from "../lane/stack-fault.ts";
 import { isolateAccountFaults } from "../account-faults.ts";
 import { type Route, rankKeyOf } from "../routes.ts";
 import type { AccountFaultVerdict } from "@gray/routing";
@@ -610,6 +610,11 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
     // Its recovery lease goes back, as for an attempt that tells nothing of the route, and no provider failure is noted.
     abandonLease(run, attempt.route);
     failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, false, false, undefined, true, faultCode, false, undefined, false, false, undefined, undefined, undefined, accountFault);
+  } else if (outcome.code === "entry_internal" && !relayFaulted(fault)) {
+    // The stack VM ended the answer for a limit or an error of Gray's own (lane/stack-fault.ts, the `gray` row): the same
+    // answer to the client and no other route, but nothing counts against the relay's.
+    abandonLease(run, attempt.route);
+    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, true, false, undefined, true, faultCode, true);
   } else if (outcome.followUpHung === true && fault === null) {
     // Follow-up hung without an answer (`answer === null`) and no VM fault was recorded: still answer 502 with no retry
     // (I3, a vendor may have been dialed), but exclude this ambiguous hop failure from route availability (`f`, breaker,
@@ -676,6 +681,8 @@ export async function peerUncommitted(run: StackPeerRun, d: Dispatcher, attempt:
   // Its trust gate refused a later part of an answer it had begun to release (a `cut` end, GL-23): as one it refused
   // before its commit, the request's `upstream_trust_policy_rejected` (`peerFailed`).
   if (judged?.kind === "gate") return peerFailed(run, d, attempt, model, { kind: "relay_failed", code: PEER_GATE_REFUSED });
+  // A limit of its own ended an answer of which nothing reached the client: as one it ended before its commit.
+  if (judged?.kind === "own_limit") return peerFailed(run, d, attempt, model, { kind: "relay_failed", code: "entry_internal" });
   if (end !== null) {
     // A whole answer the request path refused (its trust gate, its protocol checks): the request's own error. The stack
     // VM's attempt is over (`end` is in).

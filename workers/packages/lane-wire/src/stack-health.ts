@@ -195,6 +195,7 @@ export const STACK_FAULT_WHYS = [
   "event_mismatch",
   "event_unrecorded",
   "feed_invalid",
+  "first_byte_limit",
   "no_event",
   "no_vendor_answer",
   "queued_unrecorded",

@@ -241,10 +241,11 @@ export function laneFaultCode(fault: FaultLike | null, code: string | null = nul
   return relayFaulted({ by: fault?.by ?? STACK_FAULT_OWNER[why], why }) ? LANE_RELAY_FAILED : null;
 }
 
-/** What `peerEndVerdict` reads of a peer attempt's end: the lane's own code, its trust gate's refusal, or nothing. */
+/** What `peerEndVerdict` reads of a peer attempt's end: the lane's own code, its trust gate's refusal, its own limit, or nothing. */
 export type PeerVerdict =
   | { readonly kind: "lane"; readonly code: typeof UPSTREAM_ANSWER_REFUSED | typeof LANE_RELAY_FAILED }
   | { readonly kind: "gate" }
+  | { readonly kind: "own_limit" }
   | { readonly kind: "none" };
 
 /**
@@ -252,13 +253,15 @@ export type PeerVerdict =
  * `peerUncommitted`, the stream's relay, a buffered answer): a fault of the relay's or of its answer (`laneFaultCode` of the
  * trace's last fault, else of `end.code`) is the lane's own code; else `end.code` `PEER_GATE_REFUSED` is its trust gate's
  * refusal of the vendor's answer (GL-23), on a `cut` end, or on an end the caller already read as a failure before
- * anything was released (`outcome` absent: a `relay_failed` outcome); anything else is no verdict, and the caller keeps
- * its own reading. `end` is null when none came.
+ * anything was released (`outcome` absent: a `relay_failed` outcome); else `end.own_limit` is a limit of Gray's own on the
+ * stack VM, which counts against no route; anything else is no verdict, and the caller keeps its own reading. `end` is
+ * null when none came.
  */
-export function peerEndVerdict(fault: FaultLike | null, end: { readonly outcome?: string; readonly code?: string | null } | null): PeerVerdict {
+export function peerEndVerdict(fault: FaultLike | null, end: { readonly outcome?: string; readonly code?: string | null; readonly own_limit?: true | undefined } | null): PeerVerdict {
   const code = laneFaultCode(fault, end?.code ?? null);
   if (code !== null) return { kind: "lane", code };
   if (end !== null && end.code === PEER_GATE_REFUSED && (end.outcome === undefined || end.outcome === "cut")) return { kind: "gate" };
+  if (end?.own_limit === true) return { kind: "own_limit" };
   return { kind: "none" };
 }
 
@@ -509,6 +512,8 @@ export interface StackFeedAttempt {
   vendorCode: StackVendorCode | null;
   /** Egress's word on the connection the call went out on (`end.conn_reused`); null when it got none, or none was said. */
   connReused: boolean | null;
+  /** Egress ended the call at its first-byte limit (`end.first_byte_limit`; deploy/tee/egress/stack_first_byte.go). */
+  firstByteLimit: boolean;
   /** The entry's clock as it took the attempt's first record, its `response` and its last record (S43). */
   readonly at: number;
   responseAt: number | null;
@@ -770,7 +775,7 @@ export class StackFeed {
     if (n < 1) throw new Error("n");
     let found = this.attempts.get(n);
     if (found === undefined) {
-      found = { n, accepted: null, refused: null, response: null, events: [], body: null, errorBody: null, forwarded: null, end: null, class: null, vendorCode: null, connReused: null, at: this.#clock(), responseAt: null, endedAt: null };
+      found = { n, accepted: null, refused: null, response: null, events: [], body: null, errorBody: null, forwarded: null, end: null, class: null, vendorCode: null, connReused: null, firstByteLimit: false, at: this.#clock(), responseAt: null, endedAt: null };
       this.attempts.set(n, found);
     }
     return found;
@@ -903,6 +908,7 @@ export class StackFeed {
         attempt.vendorCode = vendorCode(get(record, "vendor_code"));
         const reused = get(record, "conn_reused");
         attempt.connReused = typeof reused === "boolean" ? reused : null;
+        attempt.firstByteLimit = reason === "timeout" && get(record, "first_byte_limit") === true;
         attempt.endedAt = this.#clock();
         if (reason === "egress_limit") this.limited ??= attempt;
         return attempt;
@@ -1310,6 +1316,11 @@ export class StackCall {
   relayStatus: number | null = null;
   /** The status of the container's decline form (`DECLINE_CODES`: 503 `relay_declined`, 429 `stack_account_cooling`), when it answered one. */
   declineStatus: number | null = null;
+  /**
+   * Egress ended every vendor call of the rid at its first-byte limit, and the container passed that 429 on instead of
+   * choosing another account: Gray's own ending (`fault` says `timeout`), no decline and no failure of the relay's.
+   */
+  firstByteLimited = false;
   /** How many container events were released to the client. */
   released = 0;
   /**
@@ -1461,7 +1472,8 @@ export class StackCall {
           // with no retry. Only when no vendor was dialed (`decided`): a vendor's own 413 passed on (`vendor_error`)
           // holds nothing, and a 413 at or under 4 MiB stays the relay's error.
           const tooLarge = !declined && response.status === 413 && forwardedSize > PEER_DEFAULT_MAX_BODY_BYTES;
-          const outcome = await this.#failed(relayStatusFault(declined));
+          this.firstByteLimited = declined && response.status === 429 && (await this.#endedAtFirstByteLimit());
+          const outcome = await this.#failed(this.firstByteLimited ? { by: "gray", why: "timeout" } : relayStatusFault(declined));
           if (tooLarge && outcome.kind === "not_dialed") {
             input.onRelayMaxBodyBytes?.(String(PEER_DEFAULT_MAX_BODY_BYTES));
             return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
@@ -1653,6 +1665,13 @@ export class StackCall {
    */
   async failedAfterAnswer(): Promise<StackOutcome> {
     return this.#failed(null);
+  }
+
+  /** Whether a vendor was dialed and egress ended every such call at its first-byte limit, once the feed settled. */
+  async #endedAtFirstByteLimit(): Promise<boolean> {
+    if (this.feed.limited === null) await this.#settle(this.#input.settleMs);
+    const dialed = this.feed.dialed();
+    return dialed.length > 0 && dialed.every((attempt) => attempt.firstByteLimit && attempt.response === null);
   }
 
   async #failed(fault: StackFault | null): Promise<StackOutcome> {

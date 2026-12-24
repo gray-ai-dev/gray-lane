@@ -16,25 +16,27 @@ import type { StackReport, StackReportAccount, StackReportCooling, StackReportWi
  * 3. `paused`: paused in the panel or in the report.
  * 4. `held`: an enforced hold (the reason is its class; the panel says "banned · replace" for forbidden, restricted,
  *    billing and auth). An account-wide hold before one model's.
- * 5. `at_limit`: an enforced cool of class `window_exhausted`, a window `rejected`, or `used_percent` ≥ 100, while its
+ * 5. `proxy_failing`: an enforced cool of class `proxy` (egress rests an account whose proxy is down), whatever the
+ *    attempts say: a rested account makes few, so the count of row 8 would end while its proxy is still down.
+ * 6. `at_limit`: an enforced cool of class `window_exhausted`, a window `rejected`, or `used_percent` ≥ 100, while its
  *    reset is ahead; `until_ms` the latest of their ends.
- * 6. `cooling`: an enforced cool; `until_ms` the latest end of the account-wide ones (or of one model's).
- * 7. `proxy_failing`: ≥ 5 `proxy` attempts and none `ok` in 15 min.
- * 8. `credential_expiring`: the sealed credential is expiring within `CREDENTIAL_EXPIRING_LEAD_MS` (2 h) or expired
+ * 7. `cooling`: any other enforced cool; `until_ms` the latest end of the account-wide ones (or of one model's).
+ * 8. `proxy_failing`: ≥ 5 `proxy` attempts and none `ok` in 15 min.
+ * 9. `credential_expiring`: the sealed credential is expiring within `CREDENTIAL_EXPIRING_LEAD_MS` (2 h) or expired
  *    (`credentialStateOf` / `credentialEndingMs`), whoever renews it; for an account with an in-VM renewal in flight
  *    (`renewalInFlight`), `RENEWED_IN_VM_GRACE_MS` (15 min) only delays calling it `credential_expired` while it still
  *    shows `credential_expiring`.
- * 9. `failing`: ≥ 20 attempts in 1 h, at least half of them failures (FAILURE_CLASSES).
- * 10. `serving`.
+ * 10. `failing`: ≥ 20 attempts in 1 h, at least half of them failures (FAILURE_CLASSES).
+ * 11. `serving`.
  *
  * Observe-mode entries (`observed`) refuse nothing, so they decide no state; the panel lists them beside it. An entry
  * or window whose end has passed is over even when the report that named it is older. Times are the report's minutes.
  */
 
-/** S46 row 7: proxy attempts in the window, none ok [推算: replaced by measured values from observe mode]. */
+/** S46 row 8: proxy attempts in the window, none ok [推算: replaced by measured values from observe mode]. */
 export const PROXY_FAILING_MIN = 5;
 export const PROXY_FAILING_WINDOW_MS = 15 * 60_000;
-/** S46 row 9: attempts in the window, the failure share [推算]. */
+/** S46 row 10: attempts in the window, the failure share [推算]. */
 export const FAILING_MIN_ATTEMPTS = 20;
 export const FAILING_WINDOW_MS = 60 * 60_000;
 /**
@@ -291,6 +293,7 @@ export function accountStateOf(input: StateInput): AccountState {
   if (holds.length > 0) return of("held", holds[0]!.class, null, holds[0]!.model);
 
   const cools = entries.filter((e) => e.kind === "cool");
+  if (cools.some((e) => e.class === "proxy")) return of("proxy_failing", "proxy_failing");
   const windowCools = cools.filter((e) => e.class === "window_exhausted");
   const limited = report.windows.filter((w) => (w.resets_at_minute_ms === null || w.resets_at_minute_ms > nowMs) && (w.status === "rejected" || (w.used_percent ?? 0) >= 100));
   if (windowCools.length > 0 || limited.length > 0) {

@@ -144,6 +144,8 @@ export interface StackAccountRow {
   readonly proxy_id?: string;
   readonly max_concurrency?: bigint;
   readonly windows?: readonly StackAccountWindow[];
+  /** The account's upstream models: egress rests no account over its proxy when no other one serves the model. */
+  readonly models: readonly string[];
 }
 
 /** What a build needs. */
@@ -343,6 +345,7 @@ export function buildStackDocument(input: StackDocumentInput): StackDocument {
       ...(account.proxy_id === null || sealed.egress === undefined ? {} : { proxy: egressValue(sealed.egress), proxy_id: account.proxy_id }),
       ...(account.max_concurrency > 0 ? { max_concurrency: BigInt(account.max_concurrency) } : {}),
       ...(windows.length > 0 ? { windows } : {}),
+      models: [...account.models],
     });
   }
 

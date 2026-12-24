@@ -65,6 +65,12 @@ export function peerRequestIdOf(headers: Headers): string | null {
  */
 export const PEER_READS_HEADER = "x-gray-peer-reads";
 /**
+ * The words a stack VM of 2026-12-25 or later reads beside PEER_READS_HEADER's (`PEER_MORE_READS`). A header of its own
+ * because the first one is full: a stack VM before PEER_READS_MAX_LENGTH drops it whole past 256 characters, and does not
+ * look at this one.
+ */
+export const PEER_READS_MORE_HEADER = "x-gray-peer-reads-more";
+/**
  * The optional `end` members an entry may name: `checks`, the attempt's two answer checks (r14), in the words of
  * `PEER_CHECKS_WORDS`. A read word names its member together with the member's words: `end` is strict on the entry, so
  * a word added to either check needs a new read word (`checks_v2`) that names the new lists, and to an entry that named
@@ -150,6 +156,11 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * media the relay sent by address, so the entry tells the client why. An entry that did not name it gets
  * `relay_error_status` there, as before.
  *
+ * `own_limit`: `own_limit: true` on a `cut` end when a limit of Gray's own on the stack VM (what it holds of one answer or
+ * of its answers together) ended an answer part of which was released, so the entry counts the attempt against no route.
+ * `end.code` cannot say it: `entry_internal` on a `cut` end is also a vendor's malformed stream. An entry that did not
+ * name it, or a stack VM before it, counts the attempt as before.
+ *
  * `fill_output`: a streamed Responses answer on a Codex route whose terminal `response.output` comes empty after its
  * done items is sent with those items written in, and the inner receipt declares it (`response.returned.rewrites`,
  * gray-lane-response-rewrites-v2 `fill_output`). Unlike the other words it is named per request, not by every entry of
@@ -158,8 +169,18 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * `x-gray-receipt-rewrites: v1` (gateway lane/fill-output-gate.ts). Without it, or from a stack VM before it, the
  * stream goes as the vendor sent it and its receipt declares no such rewrite.
  */
-export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault", "restored_media", "fill_output"] as const;
-export type PeerEndRead = (typeof PEER_END_READS)[number];
+export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault", "restored_media", "own_limit", "fill_output"] as const;
+
+/**
+ * The words of PEER_READS_MORE_HEADER.
+ *
+ * `first_byte_limit`: `end.code` and the trace's `fault.why` `first_byte_limit` (by `gray`) on a `relay_failed` end whose
+ * every vendor call egress ended at its first-byte limit, nothing answered, and whose container then passed egress's 429
+ * on. A vendor was dialed, so the end says so. An entry that did not name it gets `entry_internal`, and `timeout` in the
+ * trace: its strict `end` refuses a word it does not know.
+ */
+export const PEER_MORE_READS = ["first_byte_limit"] as const;
+export type PeerEndRead = (typeof PEER_END_READS)[number] | (typeof PEER_MORE_READS)[number];
 
 /**
  * The `end.code`s of a `relay_failed` end that may carry `account_fault`: what the stack VM's lane makes of a call whose
@@ -203,19 +224,27 @@ const hostedToolCount = uintSchema.min(1n);
 /** One age in `end.upstream_stream_timing`: whole milliseconds on the stack VM's clock, at most an attempt measure's 24 hours. */
 const streamAge = uintSchema.max(BigInt(ATTEMPT_MEASURE_MAX_MS)).nullable();
 
-/** The longest PEER_READS_HEADER value read: every word of a few generations, with room. */
-/** The longest `x-gray-peer-reads` a stack VM reads; a longer one it drops whole, every word in it. */
-export const PEER_READS_MAX_LENGTH = 256;
+/**
+ * The longest `x-gray-peer-reads` a stack VM reads; a longer one it drops whole, every word in it. Stack VMs of releases
+ * before this bound read 256 characters, so an entry names no more than that until none of them serves
+ * (test/peer.test.ts holds every word of PEER_END_READS to it).
+ */
+export const PEER_READS_MAX_LENGTH = 1024;
 
-/** The words of PEER_END_READS that `headers` name in PEER_READS_HEADER; none without it, past its bound, or for an unknown word. */
+/**
+ * The words `headers` name: PEER_END_READS' in PEER_READS_HEADER and PEER_MORE_READS' in PEER_READS_MORE_HEADER. None of a
+ * header that is absent or past its bound, and no unknown word.
+ */
 export function peerReadsOf(headers: Headers): ReadonlySet<PeerEndRead> {
-  const value = headers.get(PEER_READS_HEADER);
   const out = new Set<PeerEndRead>();
-  if (value === null || value.length > PEER_READS_MAX_LENGTH) return out;
-  for (const word of value.split(",")) {
-    const read = word.trim();
-    if ((PEER_END_READS as readonly string[]).includes(read)) out.add(read as PeerEndRead);
-  }
+  const read = (header: string, words: readonly PeerEndRead[]): void => {
+    const value = headers.get(header);
+    if (value === null || value.length > PEER_READS_MAX_LENGTH) return;
+    const named = new Set(value.split(",").map((word) => word.trim()));
+    for (const word of words) if (named.has(word)) out.add(word);
+  };
+  read(PEER_READS_HEADER, PEER_END_READS);
+  read(PEER_READS_MORE_HEADER, PEER_MORE_READS);
   return out;
 }
 
@@ -602,6 +631,12 @@ export const peerEndSchema = z
       .object({ scope: z.literal("account"), healthy_accounts: uintSchema.max(BigInt(PEER_ACCOUNT_FAULT_ACCOUNTS_MAX)) })
       .strict()
       .optional(),
+    /**
+     * A limit of Gray's own on the stack VM ended the answer after part of it was released (`own_limit` in
+     * `PEER_END_READS`). Set by the stack VM's own code, never from anything the vendor or the relay sent. Carried only on
+     * a `cut` end, to an entry that named `own_limit` in `PEER_READS_HEADER`.
+     */
+    own_limit: z.literal(true).optional(),
   })
   .strict()
   .superRefine((end, ctx) => {
@@ -642,6 +677,7 @@ export const peerEndSchema = z
     if (end.account_fault !== undefined && (end.outcome !== "relay_failed" || end.code === null || !(PEER_ACCOUNT_FAULT_CODES as readonly string[]).includes(end.code))) {
       issue("account_fault", "account_fault is carried only on a relay_failed end of a call whose vendor call was reset before any answer");
     }
+    if (end.own_limit !== undefined && end.outcome !== "cut") issue("own_limit", "own_limit is carried only on a cut end");
   });
 export type PeerEndDto = z.infer<typeof peerEndSchema>;
 

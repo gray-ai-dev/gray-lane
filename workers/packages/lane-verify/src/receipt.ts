@@ -92,6 +92,7 @@
  * translates for endpoint routes only. The answer's translation back is not replayed; `response.returned` hashes the
  * bytes the customer got, as on every endpoint route's receipt.
  */
+import { FIDES_CVM_PROTOCOL } from "./fides/types.ts";
 import { get, isObject, parsePlain, parseSerde, parseSerdeBytes, type Json, type JsonObject } from "@gray/json";
 import {
   ACI_API_VERSION,
@@ -180,6 +181,7 @@ import {
   GRAY_LANE_REWRITES_V2_ID,
   GRAY_LANE_REWRITES_V3_ID,
   GRAY_LANE_REWRITES_V4_ID,
+  GRAY_LANE_REWRITES_V5_ID,
   HEADER_DROPPED,
   StackEventDigester,
   dialectEncoder,
@@ -359,9 +361,17 @@ export function receiptVerdictOf(checks: readonly ReceiptCheck[]): ResponseRecei
  *   `relay_stack.changes_overflow` commitment;
  * - `mandatory_check_missing`: a mandatory check for an attested release with `receipt_events: ["relay_stack_v2"]`
  *   (such as `relay_stack.model` or an appended template's text) was absent so full replay could not complete;
- * - `peer_receipt_withheld`: the entry answered that it withholds an attempt's record, so that attempt was not checked.
+ * - `peer_receipt_withheld`: the entry answered that it withholds an attempt's record, so that attempt was not checked;
+ * - `upstream_checked_by_entry`: a `fides-cvm/v1` session matched the release list, but the machine's measurements,
+ *   TLS key and GPUs against the owner-signed allowlist were checked by the entry, not by this verifier, which holds
+ *   the allowlist's digest and not its text.
  */
-export type PartialReason = "client_response_short" | "mandatory_check_missing" | "relay_changes_truncated" | "peer_receipt_withheld";
+export type PartialReason =
+  | "client_response_short"
+  | "mandatory_check_missing"
+  | "relay_changes_truncated"
+  | "peer_receipt_withheld"
+  | "upstream_checked_by_entry";
 
 /**
  * What the response bytes of a `partial` verdict were (1.7.1): the receipt says the client left
@@ -782,6 +792,9 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     options,
     checks,
   });
+  if (state.attestedUpstreams.some((upstream) => upstream.protocol === FIDES_CVM_PROTOCOL)) {
+    state.partialReason = mergePartialReason(state.partialReason, "upstream_checked_by_entry");
+  }
 
   if (state.protocol === null) {
     checks.push(fail("protocol", `the receipt endpoint ${JSON.stringify(document.endpoint)} is not a lane protocol`));
@@ -841,7 +854,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     const stack = stackChecks(document.event_log, protocol, options, checks, continuationExpanded);
     state.stack = stack.summary;
     state.partialResponse = stack.partial;
-    state.partialReason = stack.partialReason;
+    state.partialReason = mergePartialReason(state.partialReason, stack.partialReason);
     return result();
   }
 
@@ -1420,7 +1433,7 @@ export function mergePartialReason(current: PartialReason | null, next: PartialR
   if (current === null) return next;
   if (next === null) return current;
   const rank = (r: PartialReason): number =>
-    r === "peer_receipt_withheld" ? 4 : r === "relay_changes_truncated" ? 3 : r === "mandatory_check_missing" ? 2 : 1;
+    r === "peer_receipt_withheld" ? 4 : r === "relay_changes_truncated" ? 3 : r === "mandatory_check_missing" ? 2 : r === "client_response_short" ? 1 : 0;
   return rank(next) > rank(current) ? next : current;
 }
 
@@ -2008,6 +2021,7 @@ const KNOWN_REWRITE_POLICIES: ReadonlySet<string> = new Set([
   GRAY_LANE_REWRITES_V2_ID,
   GRAY_LANE_REWRITES_V3_ID,
   GRAY_LANE_REWRITES_V4_ID,
+  GRAY_LANE_REWRITES_V5_ID,
 ]);
 const FUTURE_REWRITE_POLICY_ID_FORM = /^gray-lane-rewrites-v[1-9][0-9]*$/;
 
@@ -2688,6 +2702,9 @@ function lookupSuppliedAttestedSession(
   return { state: "found", text: value };
 }
 
+/** The largest `upstream.verified.sent_at`: a u64, as the entry's writer (@gray/attest) allows. */
+const SENT_AT_MAX = (1n << 64n) - 1n;
+
 type ResolvedSessionText =
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly detail: string };
@@ -2721,6 +2738,7 @@ async function verifyAttestedUpstreamsInReceipt(input: {
         readonly modelId: string;
         readonly required: boolean;
         readonly cacheScopeSha256?: string;
+        readonly sentAt?: bigint;
       }
     | { readonly ok: false; readonly checkId: string; readonly detail: string };
 
@@ -2733,6 +2751,7 @@ async function verifyAttestedUpstreamsInReceipt(input: {
     const modelId = get(ev, "model_id");
     const required = get(ev, "required");
     const cacheScopeSha256 = get(ev, "cache_scope_sha256");
+    const sentAt = get(ev, "sent_at");
     if (typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) {
       parsedEntries.push({
         ok: false,
@@ -2765,6 +2784,14 @@ async function verifyAttestedUpstreamsInReceipt(input: {
       });
       continue;
     }
+    if (sentAt !== undefined && (typeof sentAt !== "bigint" || sentAt < 0n || sentAt > SENT_AT_MAX)) {
+      parsedEntries.push({
+        ok: false,
+        checkId,
+        detail: "invalid_sent_at: upstream.verified event has a sent_at that is not a u64 of whole seconds",
+      });
+      continue;
+    }
     uniqueSessionIds.add(sessionId);
     parsedEntries.push({
       ok: true,
@@ -2773,6 +2800,7 @@ async function verifyAttestedUpstreamsInReceipt(input: {
       modelId,
       required,
       ...(cacheScopeSha256 !== undefined ? { cacheScopeSha256 } : {}),
+      ...(sentAt !== undefined ? { sentAt } : {}),
     });
   }
 
@@ -2852,6 +2880,7 @@ async function verifyAttestedUpstreamsInReceipt(input: {
         modelId: entry.modelId,
         required: entry.required,
         ...(entry.cacheScopeSha256 !== undefined ? { cacheScopeSha256: entry.cacheScopeSha256 } : {}),
+        ...(entry.sentAt !== undefined ? { sentAt: entry.sentAt } : {}),
       },
       servedAt,
       canonicalText: resolved.text,
@@ -2863,6 +2892,18 @@ async function verifyAttestedUpstreamsInReceipt(input: {
       continue;
     }
     verifiedList.push(verified.verified);
+    if (verified.verified.protocol === FIDES_CVM_PROTOCOL) {
+      // Never a pass: the machine's measurements against the allowlist are the entry's check until this verifier can
+      // read the allowlist and the evidence (upstream_checked_by_entry).
+      const v = verified.verified;
+      checks.push(
+        partialCheck(
+          entry.checkId,
+          `fides-cvm/v1 anchor=${v.anchorId} model=${v.modelId} allowlist_version=${v.allowlistVersion} session=${v.sessionId.slice(0, 12)}...: anchor, allowlist version and build match the release list; the machine's measurements were checked by the entry, not by this verifier (upstream_checked_by_entry)`,
+        ),
+      );
+      continue;
+    }
     checks.push(
       pass(
         entry.checkId,
