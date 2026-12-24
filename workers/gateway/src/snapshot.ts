@@ -381,6 +381,8 @@ export interface GatewaySnapshot {
    * (a test's own snapshot): none.
    */
   readonly routingDefaults?: Readonly<Record<string, string>>;
+  /** The workspace-limit bucket of each text model (@gray/config `requestBucket` reads it); absent: no admission names one but media's. */
+  readonly limitBuckets?: Readonly<Record<string, string>>;
   /**
    * Whether the snapshot's writer loaded workspace preferences and routing defaults cleanly (P0-13).
    * Step 1 accepts `undefined` (pre-Step-1 snapshots) and `true`; explicit `false` (or non-boolean) is
@@ -621,6 +623,7 @@ export function gatewaySnapshotOf(snapshot: Snapshot, mode: GatewayMode = "main"
     mapped: view.mapped,
     facts: view.facts,
     routingDefaults: view.routingDefaults,
+    ...(view.limitBuckets === undefined ? {} : { limitBuckets: view.limitBuckets }),
     ...(view.preferencesLoaded === undefined ? {} : { preferencesLoaded: view.preferencesLoaded }),
     // A set once per version (this mapping is cached by version): every request naming a reference asks it.
     registered: new Set(view.registered),

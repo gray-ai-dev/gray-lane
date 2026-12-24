@@ -53,14 +53,14 @@ export const RPC_SURFACES = {
     target: "AccountShardDO",
     kind: "object",
     callers: ["jobs", "credit-api", "console"],
-    calls: ["admit", "count", "settle", "release", "push", "recall", "spendNow", "claim", "arbitrate", "drain", "refill", "audit", "storedItems", "books", "repairQuarantine", "markWrittenOff", "releaseInDoubt"],
+    calls: ["admit", "count", "settle", "release", "push", "recall", "spendNow", "limitsUse", "claim", "arbitrate", "drain", "refill", "audit", "storedItems", "books", "repairQuarantine", "markWrittenOff", "releaseInDoubt"],
   },
   accountRoot: {
     callee: "credit-api",
     target: "AccountDO",
     kind: "object",
     callers: ["jobs", "console", "credit-signer", "credit-api"],
-    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "heldChargebackDebits", "writeOffQuarantinedShard", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "audit", "opsView", "backfillPromoReceived", "reserveCommitment", "releaseCommitment", "settleCommitment", "commitmentCharged"],
+    calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "heldChargebackDebits", "writeOffQuarantinedShard", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "limitsUse", "audit", "opsView", "backfillPromoReceived", "reserveCommitment", "releaseCommitment", "settleCommitment", "commitmentCharged"],
     // The tests' seams: the relayer stub of a lane, the clock and the storage commit (instance fields, which RPC does
     // not reach).
     hooks: ["relayer", "clock", "syncStorage"],
@@ -189,6 +189,10 @@ const FEEDBACK_OPS_SKEW =
  * from workers/) that shows its callers' answer when an older callee lacks it. test/rpc.test.ts finds the test.
  */
 export const ADDED_CALLS: Readonly<Record<string, string>> = {
+  // A workspace's use of its limits (gray-console GET /api/v1/workspace/limits): the root leaves a shard of a release
+  // before the call out and says so, and the console answers the limits without the use for a root of one.
+  "accountShard.limitsUse": "packages/account/test/workerd/workspace-limits.test.ts > reads what the workspace uses of its limits from the shards that serve it, the highest of each, and says when one did not answer",
+  "accountRoot.limitsUse": "console/test/workerd/workspace-limits.test.ts > a root of a release before limitsUse, or one that does not answer: the limits without the use",
   // The cutover's reading of the jobs objects' ledger scope (console GET /api/v1/ops/ledger/scope): a gray-jobs of a
   // release before it throws, and the route answers 503 ledger_scope_unavailable, so the switch has no reading and the
   // database reset refuses (workers/production/src/jobs-scope.ts).

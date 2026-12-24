@@ -417,6 +417,8 @@ export interface GatewayView {
   readonly laneRelays: readonly GatewayLaneRelay[];
   /** Each workspace's stated routing default, by workspace id (`Snapshot.routingDefaults`; inference.rs `Snapshot.routing_defaults`). */
   readonly routingDefaults: Readonly<Record<string, string>>;
+  /** The workspace-limit bucket of each text model (`Snapshot.limitBuckets`); absent from a snapshot before it. */
+  readonly limitBuckets?: Readonly<Record<string, string>>;
   /** Whether the snapshot writer loaded workspace preferences and routing defaults cleanly (P0-13). */
   readonly preferencesLoaded?: boolean;
   /** Every reference naming a registered endpoint, published or not (`Snapshot.registered`, routing::registered_refs). */
@@ -846,6 +848,7 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
     facts,
     laneRelays: mode === "lane" ? dedupedLaneRelays(routes.map((r) => r.lane)) : [],
     routingDefaults,
+    ...(snapshot.limitBuckets === undefined ? {} : { limitBuckets: snapshot.limitBuckets }),
     ...(snapshot.preferencesLoaded === undefined ? {} : { preferencesLoaded: snapshot.preferencesLoaded }),
     registered: snapshot.registered ?? [],
     published,

@@ -51,6 +51,32 @@ export {
   type WorkspaceLimitsKvReader,
   type WorkspaceLimitsOverride,
 } from "./workspace-limits.ts";
+export {
+  LIMIT_BUCKETS,
+  LIMIT_REASONS,
+  MODEL_BUCKETS_MAX,
+  MODEL_LIMIT_BUCKETS,
+  VIDEO_CONCURRENCY_RETRY_AFTER_MS,
+  WORKSPACE_BUCKET_LIMITS_KV_KEY,
+  WorkspaceBucketLimitsCache,
+  admittedBucket,
+  concurrencyRetryAfterMs,
+  isLimitBucket,
+  isModelLimitBucket,
+  parseAdmitBucketLimits,
+  parseWorkspaceBucketLimits,
+  requestBucket,
+  resolveBucketLimits,
+  workspaceLimitHit,
+  type BucketLimits,
+  type BucketLimitsMap,
+  type LimitBucket,
+  type LimitHit,
+  type LimitReason,
+  type LimitUse,
+  type ModelLimitBucket,
+  type WorkspaceBucketLimitsOverride,
+} from "./workspace-buckets.ts";
 /** The RPC surfaces between Workers and between two versions of one, and the rules a release keeps them by (`rpc.ts`). */
 export {
   ADDED_CALLS,
@@ -3347,7 +3373,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     source:
       "Per-workspace concurrent in-flight hold cap (2026-12-16): caps live non-expired open holds per workspace on AccountShardDO " +
       "across both confidential-lane and gateway traffic so a single workspace cannot starve shared supplier capacity. " +
-      "0 disables enforcement in local/test defaults; production sets 6 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
+      "0 disables enforcement in local/test defaults; production sets 20 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
     doc: "Maximum concurrent in-flight holds per workspace enforced by AccountShardDO (0 disables enforcement).",
   },
   {
@@ -3373,7 +3399,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     source:
       "Per-workspace admitted requests-per-minute cap (2026-12-16): bounds aggregate keyed admissions across all API keys of a workspace " +
       "per UTC minute on AccountShardDO so creating multiple API keys cannot multiply workspace throughput past launch capacity. " +
-      "0 disables enforcement in local/test defaults; production sets 60 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
+      "0 disables enforcement in local/test defaults; production sets 240 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
     doc: "Maximum admitted keyed requests per UTC minute across all keys of one workspace on AccountShardDO (0 disables enforcement).",
   },
   {

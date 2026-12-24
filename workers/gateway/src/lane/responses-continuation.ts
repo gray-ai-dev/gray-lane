@@ -246,6 +246,8 @@ export async function openContinuationState(
   key: Uint8Array,
   scope: ContinuationSealScope,
   token: string,
+  /** Asked with the opened JSON before it is parsed; false leaves it unparsed and the state null. */
+  admit?: (json: Uint8Array) => boolean,
 ): Promise<SealedContinuationState | null> {
   if (key.length !== 32) return null;
   if (typeof token !== "string" || !token.startsWith(SEALED_STATE_PREFIX) || token.length > MAX_SEALED_STATE_BYTES) return null;
@@ -258,7 +260,7 @@ export async function openContinuationState(
     const aad = buildAad(scope);
     const plainBuffer = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoKey, ciphertext);
     const plainBytes = new Uint8Array(plainBuffer);
-    if (plainBytes.byteLength > MAX_SEALED_PLAINTEXT_BYTES) return null;
+    if (plainBytes.byteLength > MAX_SEALED_PLAINTEXT_BYTES || admit?.(plainBytes) === false) return null;
     const parsed = parseSerde(decoder.decode(plainBytes));
     return validateSealedPayload(parsed, scope.kind);
   } catch {

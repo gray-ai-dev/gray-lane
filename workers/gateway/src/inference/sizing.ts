@@ -4,6 +4,7 @@
  * admission's refusal.
  */
 import type { AdmitRefusal } from "@gray/account";
+import type { LimitBucket } from "@gray/config/gateway";
 import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { ApiError } from "@gray/errors";
 import {
@@ -30,7 +31,7 @@ import {
 import { DEFAULT_MAX_TOTAL_BYTES, type LaneProtocol } from "@gray/lane";
 import { type CanonicalRequest, PromptUnits, type Protocol, RESERVED_PROMPT_OVERHEAD_TOKENS, type RequestedPricingFeatures, SERVER_TOOL_INPUT_TOKENS_PER_USE } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
-import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../key-rate.ts";
+import { admissionUnavailable, admitRateRefusal, freeDisconnectRefusal } from "../key-rate.ts";
 import { appendReserveTokens } from "../lane/hooks.ts";
 import { maintenanceError } from "../maintenance-mode.ts";
 import { stackCapOf } from "../lane/stack-document.ts";
@@ -579,6 +580,7 @@ export function admitRefusal(
   m: bigint,
   keySpend: KeySpend,
   expected: bigint | undefined,
+  bucket: LimitBucket | undefined,
 ): { error: ApiError; short: { source: "balance" | "key_spend_limit"; room: bigint; exposure?: bigint; resetMs?: bigint } | null } {
   switch (result.code) {
     case "insufficient": {
@@ -600,7 +602,7 @@ export function admitRefusal(
       return { error, short: { source: "key_spend_limit", room: BigInt(result.remaining), ...(reset === undefined ? {} : { resetMs: reset }) } };
     }
     case "key_rate_limit":
-      return { error: keyRateRefusal(result.limit, result.retryAfterMs, run.deps.clock()), short: null };
+      return { error: admitRateRefusal(result, bucket, run.deps.clock()), short: null };
     case "free_disconnect_throttled":
       return { error: freeDisconnectRefusal(result.retryAfterMs, run.deps.clock()), short: null };
     case "revoked":

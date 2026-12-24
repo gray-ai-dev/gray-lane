@@ -22,7 +22,8 @@ import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain, entryUnreachable, forwardedAnswer, forwardedRequestHeaders } from "../entry-forward.ts";
 import { admissionUnavailable } from "../key-rate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
-import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError, holdJsonParsed, JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge } from "../lane/body-limits.ts";
+import { jsonTextValues } from "../lane/json-values.ts";
 import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
@@ -288,10 +289,7 @@ export function laneBodyRefusal(run: IntakeRun, bytes: Uint8Array, parsed: Parse
     duplicateKeys = parsed.duplicateKeys ?? (parsed.whole && parsed.body !== null ? parsed.body.duplicateKeys : hasDuplicateKeysBytes(bytes, run.deps.cfg.bodyParseMaxBytes));
   } catch (error) {
     if (error instanceof TooManyMembers) {
-      return new ApiError(413, "request_body_limit")
-        .withMessage(`The request body's JSON members exceed the ${error.limit}-byte limit Gray holds of one request. Send a smaller request.`)
-        .withMeta("limit_bytes", BigInt(error.limit))
-        .withMeta("limit_source", "gateway_memory");
+      return jsonMembersTooLarge(error.limit);
     }
     throw error;
   }
@@ -333,6 +331,10 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   // parameters (docs/utility-routing.md "Request parameters").
   let preferenceRefused = false;
   const take = (value: Json): ApiError | null => {
+    if (run.lane !== null) {
+      const full = holdJsonParsed(run.answerShare, run.answerShare.jsonParsedBytes + jsonTextValues(value) * JSON_VALUE_PARSED_BYTES, key.workspaceId);
+      if (full !== null) return full;
+    }
     const stated = isObject(value) && Object.hasOwn(value, "provider");
     const routing = isObject(value) && Object.hasOwn(value, "routing");
     if (run.lane !== null && ((stated && protocol === "gemini") || routing)) {

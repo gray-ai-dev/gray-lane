@@ -1,8 +1,9 @@
+import type { LimitBucket } from "@gray/config/gateway";
 import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { countOnce, type CountResult, type Region, type RetryTimers, type ShardCountTable, type ShardLocator } from "@gray/account";
+import { countOnce, type AdmitRefusal, type CountResult, type Region, type RetryTimers, type ShardCountTable, type ShardLocator } from "@gray/account";
 import { ApiError } from "@gray/errors";
-import { freeDisconnectThrottled, keyRateLimit } from "@gray/holds";
+import { freeDisconnectThrottled, keyRateLimit, workspaceLimit } from "@gray/holds";
 import { maintenanceError } from "./maintenance-mode.ts";
 
 /**
@@ -128,6 +129,27 @@ export function admissionUnavailable(quarantined = false): ApiError {
 export function keyRateRefusal(limit: number, retryAfterMs: number, nowMs: number): ApiError {
   const seconds = BigInt(Math.max(1, Math.ceil(retryAfterMs / 1000)));
   return keyRateLimit(BigInt(limit), seconds, BigInt(Math.floor(nowMs / 1000)));
+}
+
+/**
+ * The 429 for an admission's `key_rate_limit` refusal: the workspace's limit it hit, when the shard named one
+ * (`limitReason`), or the key's minute. `bucket`: the group the admission was sent with. A shard or bridge of a release
+ * before the reason names none, and a reason this build does not know is one of a later release; both read as the key's,
+ * as before.
+ */
+export function admitRateRefusal(result: Extract<AdmitRefusal, { code: "key_rate_limit" }>, bucket: LimitBucket | undefined, nowMs: number): ApiError {
+  const seconds = BigInt(Math.max(1, Math.ceil(result.retryAfterMs / 1000)));
+  const now = BigInt(Math.floor(nowMs / 1000));
+  switch (result.limitReason) {
+    case "workspace_rate":
+    case "workspace_concurrency":
+      return workspaceLimit({ reason: result.limitReason }, BigInt(result.limit), seconds, now);
+    case "bucket_rate":
+    case "bucket_concurrency":
+      if (bucket !== undefined) return workspaceLimit({ reason: result.limitReason, bucket }, BigInt(result.limit), seconds, now);
+      break;
+  }
+  return keyRateRefusal(result.limit, result.retryAfterMs, nowMs);
 }
 
 /**

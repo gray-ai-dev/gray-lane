@@ -157,7 +157,7 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   // after `reserve` admits it, avoiding doubling reallocations and copies on 4–32 MiB peer hops.
   const read = await readBody(
     request,
-    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, idleMs: bodyIdleMs(cfg.requestBodyMs), reserve: jsonReserve.reserve, largeBody, whole: true },
+    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, idleMs: bodyIdleMs(cfg.requestBodyMs), reserve: jsonReserve.reserve, weigh: jsonReserve.weigh, largeBody, whole: true },
     undefined,
   );
   if (!read.ok) {

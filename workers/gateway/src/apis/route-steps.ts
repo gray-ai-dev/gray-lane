@@ -2,6 +2,7 @@
  * A model API request's steps at one route (`ModelApiRun`, apis.ts): the routing facts for the record, an admission's
  * refusal, a permit at a route, its rests and cold repeats, and a route passed over, held off or left out.
  */
+import type { LimitBucket } from "@gray/config/gateway";
 import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { AdmitRefusal } from "@gray/account";
@@ -11,7 +12,7 @@ import { DEFAULT_ROUTING_POLICY } from "@gray/routing";
 import { blockGates as accountBlockGates } from "../account-blocks.ts";
 import { Dispatcher, type BlockGates, type PassFacts } from "../dispatcher.ts";
 import { acquirePermit, settledWithin, type ShardChoice } from "../endpoints.ts";
-import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../key-rate.ts";
+import { admissionUnavailable, admitRateRefusal, freeDisconnectRefusal } from "../key-rate.ts";
 import { maintenanceError } from "../maintenance-mode.ts";
 import { preferenceRefusedFacts, routingFactsOf as routingFactsOfRoutes, type RoutingFacts } from "../request-routing.ts";
 import { fileRest, rankKey, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
@@ -59,7 +60,7 @@ export function preferenceRefusedFactsOf(run: ApiRunCore, snapshot: GatewaySnaps
 }
 
 /** The client's answer to an admission refusal (inference.ts `admitRefusal`; nothing is refit). */
-export function admitRefusal(run: ApiRunCore, result: AdmitRefusal, m: bigint): ApiError {
+export function admitRefusal(run: ApiRunCore, result: AdmitRefusal, m: bigint, bucket: LimitBucket | undefined): ApiError {
   const key = run.key!;
   switch (result.code) {
     case "insufficient":
@@ -70,7 +71,7 @@ export function admitRefusal(run: ApiRunCore, result: AdmitRefusal, m: bigint): 
       return keySpendLimit(reset, limit, { left: BigInt(result.remaining), needed: m, held: result.held === undefined ? undefined : BigInt(result.held) }, BigInt(run.deps.clock()));
     }
     case "key_rate_limit":
-      return keyRateRefusal(result.limit, result.retryAfterMs, run.deps.clock());
+      return admitRateRefusal(result, bucket, run.deps.clock());
     case "free_disconnect_throttled":
       return freeDisconnectRefusal(result.retryAfterMs, run.deps.clock());
     case "revoked":

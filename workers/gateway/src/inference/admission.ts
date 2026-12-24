@@ -3,7 +3,7 @@
  * with its refits, the ranking and the plan, the admit on the account shards, and then dispatch.
  */
 import { UNROUTED, releaseWithRetry, shardName } from "@gray/account";
-import { listsWorkspace } from "@gray/config/gateway";
+import { listsWorkspace, requestBucket } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, scopeOf, scopeWithRoutes } from "@gray/errors";
 import { type BilledInput, type DebtTerms, type KeySpend, MAX_REFITS, type RateBound, Room, type Sizing, requestCeiling, debtTerms } from "@gray/holds";
@@ -1978,6 +1978,9 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
     // `overlayPoolAdmitFields` names the mode itself.
     privateAdmitFields = run.deps.overlayPoolAdmitFields?.(run.facts.privatePoolId) ?? { privatePoolId: run.facts.privatePoolId };
   }
+  // The group of models the request counts in: the admitted model's, whichever route serves it. A model the customer listed
+  // next has its own.
+  const bucket = requestBucket(run.protocol, canonical.model, a.snapshot.limitBuckets);
   const admitted = await admitOnce({
     locate: run.io.accounts,
     counts: run.deps.shardCounts,
@@ -1999,6 +2002,7 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
       minVersion: 0,
       requestAt: run.started,
       countsRate: !run.caller.rateUnit.taken,
+      ...(bucket === undefined ? {} : { bucket }),
       ...privateAdmitFields,
     },
     timing: admission,
@@ -2079,7 +2083,7 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   // permit may wait (ENDPOINT_ACQUIRE_WAIT_MS) within the pre phase; a release still on its way then goes
   // on in the background (a refit's permit carries a new attempt number anyway, see `acquire`).
   const unused = headPermit === null ? Promise.resolve() : headPermit.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined));
-  const refusal = admitRefusal(run, admitted.result, m, keySpend, sized.expected);
+  const refusal = admitRefusal(run, admitted.result, m, keySpend, sized.expected, bucket);
   if (refusal.short === null || refit >= MAX_REFITS) {
     run.ctx.waitUntil(unused);
     // A cross-band fallback pass whose higher-priced hold no longer fits the account's balance, key limit, or

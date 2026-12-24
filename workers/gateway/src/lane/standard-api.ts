@@ -127,6 +127,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
         idleMs,
         limitSource: VM_BODY_LIMIT_SOURCE,
         reserve: jsonReserve.reserve,
+        weigh: jsonReserve.weigh,
         slow: slowBodyLimits(share, "json", jsonBounds.pooledBytes, limits.owner),
         ...(limits.timers === undefined ? {} : { timers: limits.timers }),
       },

@@ -67,6 +67,10 @@ const ENTRIES: readonly (readonly [readonly string[], string, Help | null])[] = 
   [["auth_snapshot_expired"], "Gray cannot check API keys at the moment because its configuration is being refreshed. Retry in a few seconds.", null],
   [["key_rate_limit"], "This API key reached its requests-per-minute limit. Retry after the time in `retry-after`, or raise the key's limit.", "keys"],
   [["free_disconnect_throttled"], "This API key is temporarily throttled after repeated unbilled disconnects. Retry after the time in `retry-after`.", null],
+  [["workspace_rate_limited"], "This workspace reached its requests-per-minute limit, counted across all its API keys. Retry after the time in `retry-after`.", null],
+  [["workspace_concurrency_limited"], "This workspace has as many requests running as it may have at the same time. Retry when one of them finishes.", null],
+  [["model_group_rate_limited"], "This workspace reached its requests-per-minute limit for this group of models. Retry after the time in `retry-after`.", null],
+  [["model_group_concurrency_limited"], "This workspace has as many requests running for this group of models as it may have at the same time. Retry when one of them finishes.", null],
   [["key_spend_limit"], "This API key reached its spend limit, or has less of it left than the request can cost. Lower `max_tokens`, raise or remove the limit, or wait until it resets.", "keys"],
   [["gateway_capacity"], "Gray is handling too many requests at once. Retry in a moment.", null],
   // Workers only: the gateway's answer while GRAY_MAINTENANCE is on (gateway/src/maintenance-mode.ts), with `retry-after`.

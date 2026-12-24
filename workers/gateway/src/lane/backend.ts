@@ -43,7 +43,8 @@ import { parseCountBodyHeld, parseHeld, type ParsedRequest } from "../parse.ts";
 import { primeStream, relayStream } from "../relay.ts";
 import { countedChecks } from "../sinks.ts";
 import { AnswerShare, Retained } from "../retained.ts";
-import { LARGE_BODY_RETRY_AFTER_SECONDS } from "./body-limits.ts";
+import { JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge, LANE_JSON_PARSED_MAX_BYTES, LARGE_BODY_RETRY_AFTER_SECONDS } from "./body-limits.ts";
+import { jsonTextValues } from "./json-values.ts";
 import { completedResponse } from "./codex.ts";
 import { bodyHashOf, responseHash } from "./hooks.ts";
 import { PeerAttempts, type PeerState } from "./peer.ts";
@@ -133,6 +134,14 @@ export function backendRouteOf(config: StackRelayConfig, envelope: PeerEnvelopeD
 /** A refusal before any frame: `{code, dialed: false}` with its status. */
 export function peerRefusal(code: PeerRefusalCode): Response {
   return new Response(encodePeerRefusal(code), { status: PEER_REFUSAL_STATUS[code], headers: { "content-type": "application/json", "cache-control": "no-store" } });
+}
+
+/**
+ * What the strings of a request hold as JSON is bounded as at the entry (body-limits.ts), before it is parsed. Nothing is
+ * held for it: this parse ends before the vendor's wait (`#prepare`).
+ */
+function textTooLarge(value: Json): ApiError | null {
+  return jsonTextValues(value) * JSON_VALUE_PARSED_BYTES > LANE_JSON_PARSED_MAX_BYTES ? jsonMembersTooLarge(LANE_JSON_PARSED_MAX_BYTES) : null;
 }
 
 /** Fail-closed capacity refusal before any frame (503, `dialed: false`) when live attempts, nonce window, JSON body pool, or large-body concurrency is saturated. */
@@ -775,7 +784,7 @@ class BackendRun {
       // The entry parsed these bytes before it forwarded them; Tier B (> BODY_PARSE_MAX_BYTES) uses streaming layout
       // + DuplicateKeyScan so 32 MiB multimodal payloads never materialize a full conversation AST on the stack VM.
       const tier = received.length <= cfg.bodyParseMaxBytes ? "A" : "B";
-      const held = parseHeld(protocol, tier, received, null, cfg.bodyParseMaxBytes, null, { detectDuplicates: true });
+      const held = parseHeld(protocol, tier, received, null, cfg.bodyParseMaxBytes, textTooLarge, { detectDuplicates: true });
       if (held instanceof ApiError || held.duplicateKeys === true) return { outcome: "not_dialed", code: "protocol" };
       parsed = held;
       bodyValue = held.value;

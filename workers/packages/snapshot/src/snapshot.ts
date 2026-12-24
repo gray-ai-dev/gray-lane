@@ -359,6 +359,12 @@ export interface SnapshotContent {
   readonly workspaces: readonly SnapshotWorkspace[];
   /** Each workspace's stated routing default (stored JSON the gateway parses). */
   readonly routingDefaults: readonly { readonly workspaceId: string; readonly routing: string }[];
+  /**
+   * The workspace-limit bucket of each published text model, by model id (@gray/config `MODEL_LIMIT_BUCKETS`): the one
+   * table the gateway and the entries read an admission's bucket from. Absent from a snapshot of a release before it, and
+   * a model it does not list has no bucket.
+   */
+  readonly limitBuckets?: Readonly<Record<string, string>>;
   /** Every reference naming a registered endpoint, published or not (routing::registered_refs). */
   readonly registered: readonly string[];
   /**
@@ -498,6 +504,7 @@ export const LANE_SNAPSHOT_FIELD_RULES: { readonly [K in keyof Required<Snapshot
   preferencesLoaded: "keep",
   workspaces: "keep",
   routingDefaults: "keep",
+  limitBuckets: "keep",
   registered: "keep",
   mapped: "keep",
   translation: "empty",

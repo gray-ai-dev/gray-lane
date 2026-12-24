@@ -778,6 +778,8 @@ export interface ZdrState {
   readonly laneSealedResponses: Map<string, SealedResponseState>;
 /** Decrypted zero-retention continuation item states for `item_reference`, keyed by plaintext item id. */
   readonly laneSealedItems: Map<string, SealedItemState>;
+/** What the two are counted at in the pool of held JSON's parsed size, beside the body's own. */
+  laneSealedParsedBytes: number;
 /** Stable per-conversation affinity id used on zero-retention Responses routes when the client sent no session id. */
   laneZdrAffinityId: string | null;
 /** Parsed request body held for Turn 1 sealing on zero-retention Responses routes. */
@@ -1175,6 +1177,7 @@ export function newZdrState(): ZdrState {
   return {
     laneSealedResponses: new Map<string, SealedResponseState>(),
     laneSealedItems: new Map<string, SealedItemState>(),
+    laneSealedParsedBytes: 0,
     laneZdrAffinityId: null,
     laneZdrRequestBody: null,
     laneTranslatedExpansion: null,

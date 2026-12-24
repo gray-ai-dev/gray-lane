@@ -343,6 +343,7 @@ export class KvOverrideCache<T> {
   private readonly onError?: KvOverrideCacheOptions["onError"];
   private cached: T | null = null;
   private expiresAt = -Infinity;
+  private failed = false;
 
   constructor(key: string, parse: (raw: unknown) => ParseResult<T>, options: KvOverrideCacheOptions) {
     this.key = key;
@@ -355,11 +356,24 @@ export class KvOverrideCache<T> {
     this.onError = options.onError;
   }
 
+  /** The document, or null when there is none or it cannot be read. */
   async read(kv: WorkspaceLimitsKvReader | undefined): Promise<T | null> {
-    if (kv === undefined) return null;
+    const answer = await this.readOrFail(kv);
+    return answer.ok ? answer.value : null;
+  }
+
+  /** The document (null: there is none), or `ok: false` when it cannot be read, for a caller that then keeps what it had. */
+  async readOrFail(kv: WorkspaceLimitsKvReader | undefined): Promise<{ readonly ok: true; readonly value: T | null } | { readonly ok: false }> {
+    if (kv === undefined) return { ok: true, value: null };
+    const value = await this.refreshed(kv);
+    return this.failed ? { ok: false } : { ok: true, value };
+  }
+
+  private async refreshed(kv: WorkspaceLimitsKvReader): Promise<T | null> {
     const now = this.clock();
     if (now < this.expiresAt) return this.cached;
 
+    this.failed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const text = await Promise.race<string | null>([
@@ -377,15 +391,13 @@ export class KvOverrideCache<T> {
       try {
         raw = this.parseJson(text);
       } catch {
-        this.cached = null;
-        this.expiresAt = this.clock() + this.errorTtlMs;
+        this.fail();
         this.onError?.("corrupt", "malformed JSON");
         return null;
       }
       const parsed = this.parse(raw);
       if (!parsed.ok) {
-        this.cached = null;
-        this.expiresAt = this.clock() + this.errorTtlMs;
+        this.fail();
         this.onError?.("corrupt", parsed.error);
         return null;
       }
@@ -394,8 +406,7 @@ export class KvOverrideCache<T> {
       return parsed.value;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.cached = null;
-      this.expiresAt = this.clock() + this.errorTtlMs;
+      this.fail();
       this.onError?.(message === "kv_read_timeout" ? "timeout" : "read_failed", message);
       return null;
     } finally {
@@ -403,9 +414,16 @@ export class KvOverrideCache<T> {
     }
   }
 
+  private fail(): void {
+    this.cached = null;
+    this.failed = true;
+    this.expiresAt = this.clock() + this.errorTtlMs;
+  }
+
   /** Clears cached state (tests only). */
   reset(): void {
     this.cached = null;
+    this.failed = false;
     this.expiresAt = -Infinity;
   }
 }
