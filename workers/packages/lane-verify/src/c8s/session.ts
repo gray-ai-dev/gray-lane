@@ -10,8 +10,8 @@
  */
 import { jcsBytes, jcsText, sha256BareHex, utf8Bytes } from "@gray/attest";
 import { get, isObject, readSerdeBytes, type Json, type JsonObject } from "@gray/json";
-import type { AttestedUpstreamAnchor } from "../release-list.ts";
-import type { C8sTrustAnchorSet } from "./types.ts";
+import type { AttestedUpstreamAnchor, C8sUpstreamAnchor } from "../release-list.ts";
+import { C8S_ATTEST_LB_VERSION, type C8sTrustAnchorSet } from "./types.ts";
 
 export const ATTESTED_SESSION_VERSION = "c8s-session/1" as const;
 export const SESSION_ID_PATTERN = /^[0-9a-f]{64}$/;
@@ -67,6 +67,7 @@ export const ATTESTED_UPSTREAM_VERIFY_ERROR_CODES = [
   "anchor_retired_before_served_at",
   "provider_cluster_mismatch",
   "anchor_set_digest_mismatch",
+  "invalid_cache_scope_sha256",
 ] as const;
 
 export type AttestedUpstreamVerifyErrorCode = (typeof ATTESTED_UPSTREAM_VERIFY_ERROR_CODES)[number];
@@ -111,6 +112,8 @@ export interface VerifiedAttestedUpstream {
   readonly notBeforeMs: number;
   readonly notAfterMs: number;
   readonly anchorId: string;
+  /** Optional per-request `upstream.verified.cache_scope_sha256` echo digest (64 lowercase hex); never in shared `c8s-session/1`. */
+  readonly cacheScopeSha256?: string;
 }
 
 export interface VerifyAttestedUpstreamSessionInput {
@@ -118,6 +121,7 @@ export interface VerifyAttestedUpstreamSessionInput {
     readonly sessionId: string;
     readonly modelId: string;
     readonly required: boolean;
+    readonly cacheScopeSha256?: string;
   };
   readonly servedAt: bigint;
   readonly canonicalText: string;
@@ -426,6 +430,14 @@ export async function verifyAttestedUpstreamSession(
     };
   }
 
+  if (input.event.cacheScopeSha256 !== undefined && !isHex64(input.event.cacheScopeSha256)) {
+    return {
+      ok: false,
+      code: "invalid_cache_scope_sha256",
+      detail: "receipt upstream.verified event has malformed 64-hex cache_scope_sha256",
+    };
+  }
+
   // `servedAt` is the entry's floor-second Unix timestamp recorded when finalizing the receipt,
   // representing the half-open millisecond interval `[servedAt * 1000, servedAt * 1000 + 999]`,
   // while the entry verified `[not_before_ms, not_after_ms]` at response headers. Compare in
@@ -448,7 +460,9 @@ export async function verifyAttestedUpstreamSession(
     };
   }
 
-  const anchor = input.attestedUpstreams.find((entry) => entry.genesis === doc.log_genesis);
+  const anchor = input.attestedUpstreams.find(
+    (entry): entry is C8sUpstreamAnchor => entry.protocol === C8S_ATTEST_LB_VERSION && entry.genesis === doc.log_genesis,
+  );
   if (anchor === undefined) {
     return {
       ok: false,
@@ -503,6 +517,7 @@ export async function verifyAttestedUpstreamSession(
       notBeforeMs: doc.not_before_ms,
       notAfterMs: doc.not_after_ms,
       anchorId: anchor.id,
+      ...(input.event.cacheScopeSha256 !== undefined ? { cacheScopeSha256: input.event.cacheScopeSha256 } : {}),
     },
   };
 }

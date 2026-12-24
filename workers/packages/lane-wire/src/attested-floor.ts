@@ -31,6 +31,12 @@ import { asBigint, asNumber, uintSchema } from "./ints.ts";
  */
 export const ATTESTED_FLOOR_ADVANCE_MAX_BYTES = 256 * 1024;
 
+/**
+ * Hard wire body cap for `attested.allowlist_advance` (256 KiB): a `fides-cvm/v1` allowlist answer was 19 KB on
+ * 2026-12-23, and it is quoted again inside this JSON body.
+ */
+export const ATTESTED_ALLOWLIST_ADVANCE_MAX_BYTES = 256 * 1024;
+
 export const ATTESTED_EQUIVOCATION_REASONS = ["genesis_mismatch", "seq_hash_conflict"] as const;
 export type AttestedEquivocationReason = (typeof ATTESTED_EQUIVOCATION_REASONS)[number];
 
@@ -223,6 +229,20 @@ export const attestedFloorAdvanceRequestSchema = z
   })
   .strict();
 export type AttestedFloorAdvanceRequestDto = z.infer<typeof attestedFloorAdvanceRequestSchema>;
+
+/**
+ * `attested.allowlist_advance`: the same floor for a `fides-cvm/v1` upstream, whose log is its owners' allowlist. The
+ * floor's `genesis` is the anchor's floor key, `seq` the allowlist's version and `hash` the SHA-256 of its text; the
+ * bridge reads both from the allowlist it verified, so the request does not state them.
+ */
+export const attestedAllowlistAdvanceRequestSchema = z
+  .object({
+    genesis: hex64,
+    endpoint_id: endpointIdSchema,
+    allowlist: z.string().min(1).max(ATTESTED_ALLOWLIST_ADVANCE_MAX_BYTES),
+  })
+  .strict();
+export type AttestedAllowlistAdvanceRequestDto = z.infer<typeof attestedAllowlistAdvanceRequestSchema>;
 
 export const attestedFloorAdvanceAnswerSchema = z
   .object({

@@ -364,7 +364,10 @@ export function answerCoding(expected: AnswerExpected, status: number | null, bo
 /** How a message about a key refused opens (`AUTH_OPENINGS`). */
 const AUTH_OPENINGS: readonly string[] = ["api key not valid", "api key expired", "incorrect api key provided", "invalid x-api-key"];
 
-const rx = (source: string, flags = "iu") => new RegExp(source, flags);
+const rx = (source: string, flags = "iu"): (() => RegExp) => {
+  let compiled: RegExp | null = null;
+  return () => (compiled ??= new RegExp(source, flags));
+};
 /**
  * Rust's `{word}.*` on one line, as a gap V8 scans in linear time: the characters of the line up to the next `word`.
  * Rust's regex crate is linear in the text; V8's backtracking engine rescanned the rest of a 64 KiB line once per
@@ -483,26 +486,26 @@ export function modelNamed(words: string, models: readonly [string, string]): bo
     models.some((m) => {
       const model = rustTrim(m).toLowerCase();
       const bare = model.slice(model.lastIndexOf("/") + 1);
-      const base = bare.replace(VERSION_SUFFIX, "");
+      const base = bare.replace(VERSION_SUFFIX(), "");
       return named(model) || named(bare) || named(base);
     }) ||
-    ORGANIZATION_MODEL.test(words) ||
-    OTHER_MODELS.test(words) ||
-    FREE_LIMIT.test(words)
+    ORGANIZATION_MODEL().test(words) ||
+    OTHER_MODELS().test(words) ||
+    FREE_LIMIT().test(words)
   );
 }
 
 /** A rate limit's cause by its words, which no code decided, undefined when it is the request's own (`throttled`), in the Rust's order. */
 function throttled(status: number, words: string): RestCause | undefined {
-  if (TOO_LARGE.test(words) || requestedOverLimit(words)) return undefined;
-  const planned = PLANNED.test(words);
-  if (GOOGLE_WINDOW.test(words)) return "rate";
-  if (BROKE.test(words)) return "credit";
-  if (QUOTA_WORDS.test(words)) return "quota";
+  if (TOO_LARGE().test(words) || requestedOverLimit(words)) return undefined;
+  const planned = PLANNED().test(words);
+  if (GOOGLE_WINDOW().test(words)) return "rate";
+  if (BROKE().test(words)) return "credit";
+  if (QUOTA_WORDS().test(words)) return "quota";
   if (status >= 500) return "rate";
-  if (ZONED.test(words)) return "quota";
-  if (SHORT_WINDOW.test(words) || ((RATE.test(words) || LOAD.test(words)) && !planned)) return "rate";
-  if (USED_UP.test(words) || planned) return "quota";
+  if (ZONED().test(words)) return "quota";
+  if (SHORT_WINDOW().test(words) || ((RATE().test(words) || LOAD().test(words)) && !planned)) return "rate";
+  if (USED_UP().test(words) || planned) return "quota";
   return "rate";
 }
 
@@ -515,7 +518,7 @@ function u64(text: string): bigint | undefined {
 
 /** OpenAI's "Limit 30000, Requested 36412" (`requested_over_limit`): the request alone asks for more than the limit allows. */
 function requestedOverLimit(words: string): boolean {
-  for (const found of words.matchAll(LIMIT_REQUESTED)) {
+  for (const found of words.matchAll(LIMIT_REQUESTED())) {
     const limit = u64(found[1]!.replaceAll(",", ""));
     const requested = u64(found[2]!.replaceAll(",", ""));
     if (limit !== undefined && requested !== undefined && requested > limit) return true;
@@ -535,12 +538,12 @@ function googleWindow(error: Json): boolean {
 
 /** A refused credential's cause by its words, which no code decided, undefined when they say nothing finer (`credential`), in the Rust's order. */
 function credential(status: number, opening: string, words: string): RestCause | undefined {
-  const creditWords = CREDIT.test(words);
-  if (BROKE.test(words)) return "credit";
-  if (RESTRICTED.test(words)) return "restricted";
-  if (status === 402 && USED_UP.test(words) && !creditWords) return "quota";
+  const creditWords = CREDIT().test(words);
+  if (BROKE().test(words)) return "credit";
+  if (RESTRICTED().test(words)) return "restricted";
+  if (status === 402 && USED_UP().test(words) && !creditWords) return "quota";
   if (status === 402 || creditWords) return "credit";
-  if (USED_UP.test(words)) return "quota";
+  if (USED_UP().test(words)) return "quota";
   if (status === 401 || AUTH_OPENINGS.some((o) => opening.startsWith(o))) return "auth";
   return undefined;
 }
@@ -643,7 +646,7 @@ function until(atMs: number, nowMs: number): number | undefined {
 }
 
 function limitReached(words: string, nowMs: number): number | undefined {
-  const found = LIMIT_REACHED.exec(words);
+  const found = LIMIT_REACHED().exec(words);
   const seconds = found === null ? undefined : u64(found[1]!);
   return seconds === undefined ? undefined : unixSeconds(Number(seconds), nowMs);
 }
@@ -660,7 +663,7 @@ function resetsFields(error: Json | undefined, nowMs: number): number | undefine
 }
 
 function zoned(words: string, nowMs: number): number | undefined {
-  const found = ZONED.exec(words);
+  const found = ZONED().exec(words);
   if (found === null) return undefined;
   const hours = asciiInt(found[4]!);
   const minutes = found[5] === undefined ? 0 : asciiInt(found[5]);
@@ -670,7 +673,7 @@ function zoned(words: string, nowMs: number): number | undefined {
 }
 
 function beijing(words: string, nowMs: number): number | undefined {
-  const found = BEIJING.exec(words);
+  const found = BEIJING().exec(words);
   if (found === null) return undefined;
   // A zone after the time, or more of the time: not this form, and a zone it cannot read states nothing.
   const after = (found[3] ?? "").replace(new RegExp(`^${S}+`, "u"), "");
@@ -696,7 +699,7 @@ function writtenAt(date: string, time: string, offsetMinutes: number, nowMs: num
 }
 
 function resetsIn(words: string): number | undefined {
-  const found = RESETS_IN.exec(words);
+  const found = RESETS_IN().exec(words);
   if (found === null) return undefined;
   return spanMs(found[1]!.replace(/[, \n]+$/, ""));
 }

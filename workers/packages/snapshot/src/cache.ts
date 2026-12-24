@@ -72,8 +72,10 @@ export interface SnapshotCacheOptions {
   readonly checkMs: number;
   /** CONFIG_MAX_AGE_MS: a copy older than this is refused. */
   readonly maxAgeMs: number;
-  /** CONFIG_ALERT_AGE_MS: a copy older than this is still served, and said in an alert. */
+  /** CONFIG_ALERT_AGE_MS: freshness age (untouched 60 s default). */
   readonly alertAgeMs: number;
+  /** CONFIG_STALE_PAGE_AGE_MS: copy age past which `snapshot_stale` pages (falls back to `alertAgeMs` when absent). */
+  readonly stalePageAgeMs?: number;
   /** How long one call may take before the next source is tried (CONFIG_CALL_TIMEOUT_MS). */
   readonly callTimeoutMs: number;
   readonly clock?: () => number;
@@ -142,8 +144,11 @@ export class SnapshotCache {
   private checking: Promise<void> | null = null;
   /** The replica that answered last; ConfigDO (the last source) never becomes the first choice. */
   private preferred = 0;
-  /** What the alerts have said of the copy's age since a copy within the alert age was last read. */
-  private said: "nothing" | "stale" | "expired" = "nothing";
+  /** What the alerts have said of the copy's age, keyed by the `refreshedAt` paged so a newer copy closes that exact key. */
+  private said:
+    | { readonly kind: "nothing" }
+    | { readonly kind: "stale"; readonly refreshedAt: number }
+    | { readonly kind: "expired"; readonly refreshedAt: number; readonly staleSaid: boolean } = { kind: "nothing" };
   private readonly clock: () => number;
   private readonly log: (event: Record<string, unknown>) => void;
   private readonly options: SnapshotCacheOptions;
@@ -178,21 +183,48 @@ export class SnapshotCache {
 
   private result(): CacheResult {
     if (this.snapshot === null) return { ok: false, reason: "no_snapshot", refreshedAt: this.refreshedAt };
-    const age = this.clock() - this.refreshedAt;
-    this.watch(age);
+    const now = this.clock();
+    const age = now - this.refreshedAt;
+    this.watch(age, now);
     if (age > this.options.maxAgeMs) return { ok: false, reason: "stale", refreshedAt: this.refreshedAt };
     return { ok: true, snapshot: this.snapshot, refreshedAt: this.refreshedAt };
   }
 
-  /** `snapshot_stale` once past the alert age while served, `snapshot_expired` once past the refusal; a copy within the alert age clears both. */
-  private watch(age: number): void {
-    const expired = age > this.options.maxAgeMs;
-    if (!expired && age <= this.options.alertAgeMs) {
-      this.said = "nothing";
-      return;
+  /** Closes any `snapshot_stale` / `snapshot_expired` alert this cache raised once it holds a strictly newer copy. */
+  private resolveSaidIfNewer(now: number): void {
+    if (this.said.kind === "nothing" || this.refreshedAt <= this.said.refreshedAt) return;
+    const prevRefreshedAt = this.said.refreshedAt;
+    const alerts: readonly ("snapshot_stale" | "snapshot_expired")[] =
+      this.said.kind === "stale"
+        ? ["snapshot_stale"]
+        : this.said.staleSaid
+          ? ["snapshot_stale", "snapshot_expired"]
+          : ["snapshot_expired"];
+    this.said = { kind: "nothing" };
+    const staleMs = Math.max(0, now - prevRefreshedAt);
+    for (const alert of alerts) {
+      this.log({
+        level: "info",
+        event: `${alert}_resolved`,
+        alert_key: snapshotAlertKey(alert, prevRefreshedAt),
+        version: this.snapshot?.version ?? 0,
+        refreshed_at: this.refreshedAt,
+        stale_ms: staleMs,
+      });
     }
-    if (this.said === "expired" || (this.said === "stale" && !expired)) return;
-    this.said = expired ? "expired" : "stale";
+  }
+
+  /** `snapshot_stale` once past `stalePageAgeMs` (default `alertAgeMs`) while served, `snapshot_expired` once past refusal; a newer copy closes them. */
+  private watch(age: number, now: number): void {
+    this.resolveSaidIfNewer(now);
+    const pageAgeMs = this.options.stalePageAgeMs ?? this.options.alertAgeMs;
+    const expired = age > this.options.maxAgeMs;
+    if (!expired && age <= pageAgeMs) return;
+    if (this.said.kind === "expired" || (this.said.kind === "stale" && !expired)) return;
+    const staleSaid = this.said.kind === "stale";
+    this.said = expired
+      ? { kind: "expired", refreshedAt: this.refreshedAt, staleSaid }
+      : { kind: "stale", refreshedAt: this.refreshedAt };
     const event: SnapshotAlert = expired ? "snapshot_expired" : "snapshot_stale";
     this.log({
       level: "alert",
@@ -201,7 +233,7 @@ export class SnapshotCache {
       version: this.snapshot?.version ?? 0,
       refreshed_at: this.refreshedAt,
       age_ms: age,
-      alert_age_ms: this.options.alertAgeMs,
+      alert_age_ms: pageAgeMs,
       max_age_ms: this.options.maxAgeMs,
     });
   }
@@ -225,6 +257,7 @@ export class SnapshotCache {
           if (answer.snapshot !== null && (this.snapshot === null || answer.snapshot.version > this.snapshot.version)) this.snapshot = answer.snapshot;
           if (this.snapshot !== null && answer.version === this.snapshot.version) this.refreshedAt = Math.max(this.refreshedAt, answer.refreshedAt);
           this.checkedAt = this.clock();
+          this.resolveSaidIfNewer(this.checkedAt);
           if (index < this.options.sources.length - 1 || this.options.sources.length === 1) this.preferred = index;
           return;
         } catch (err) {

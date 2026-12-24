@@ -10,6 +10,7 @@ import { type Json, cloneJson, get, isObject, parseStrictBytes } from "@gray/jso
 import { PEER_GATE_REFUSED, UPSTREAM_ANSWERED_CODE } from "@gray/lane-wire";
 import { generatedIdSeed } from "@gray/ledger-keys";
 import { type AnswerChecks, ProtocolError, StreamBillingObserver, UNCOUNTED_CHECKS, bufferedSettlement, bufferedUsage, extractBufferedBillingMeta, parseResponse } from "@gray/protocol";
+import { reasoningEvidence } from "@gray/protocol/reasoning-signal";
 import { TranslationFailure } from "@gray/translation";
 import { AnswerRelay, keepsAnswerText, wholeAnswerWeight } from "../answer.ts";
 import { afterClientLeftDrainMs, ClientStream } from "../client.ts";
@@ -37,7 +38,7 @@ import { stackCut } from "./stack-peer.ts";
 import { laneCodexBuffered, laneCodexRoute } from "./lane-attempt.ts";
 import { bodyPastOutputLimit, commit, endAttempt, lateChecks, leftDetail } from "./attempt.ts";
 import { type SendRun, laneTap } from "./send.ts";
-import { abandon, answerLimitCut, capHeaders, heldLimitAlert, modelHeader, poolHeader } from "./stream.ts";
+import { abandon, answerLimitCut, capHeaders, heldLimitAlert, modelHeader, poolHeader, serviceTierHeader } from "./stream.ts";
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
 import { attachModelCheckAttemptHeaders, droppedHeader, droppedNull, errorResponse, inspected, record, refuse } from "./record.ts";
 import { holdToolIds } from "./tool-call-ids.ts";
@@ -85,7 +86,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       return;
     }
     const provider = run.facts.privatePoolId === null ? await providerRef(route) : null;
-    const headers = (): Headers => {
+    const headers = (settled: boolean): Headers => {
       const h = new Headers({
         "content-type": "application/json",
         "x-request-id": run.requestId,
@@ -96,6 +97,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       capHeaders(run, h);
       modelHeader(run, h);
       poolHeader(run, h);
+      serviceTierHeader(run, h, route.record, settled);
       droppedHeader(run, h);
       return h;
     };
@@ -136,7 +138,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         // `deliver`): it commits once.
         if (!attempt.committed) commit(run, d, attempt);
         run.answer.ttfbMs = clock() - run.started;
-        const h = headers();
+        const h = headers(length !== undefined);
         attachModelCheckAttemptHeaders(run, h, UPSTREAM_ANSWERED_CODE);
         // An answer that never started goes whole with its length (answer.ts `deliver`).
         if (length !== undefined) h.set("content-length", String(length));
@@ -250,6 +252,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
     for (const call of parsedAnswer.tool_calls) calls.add(call.name);
     run.facts.toolCalls = calls.count;
     run.facts.toolNames = calls.names;
+    run.facts.responseReasoning = reasoningEvidence(upstream, payload).reported;
     // The answer's checks, of the same request and projection as the verdict (its text whole when its structured
     // output is checked, `keepsAnswerText`), whatever follows: read once the answer went out, or as the attempt
     // ends without it (`checksLater`), never before the answer's end.
@@ -552,6 +555,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   for (const call of parsedAnswer.tool_calls) calls.add(call.name);
   run.facts.toolCalls = calls.count;
   run.facts.toolNames = calls.names;
+  run.facts.responseReasoning = reasoningEvidence(upstream, payload).reported;
   // The answer's checks, of the same request and whole answer as the verdict, whatever follows. Read here, with the
   // verdict, not once the answer went out: the answer is read whole and made ready before any of it goes, and reading
   // them after its delivery would keep its parse alive while the client reads, which the answer's weight no longer
@@ -667,6 +671,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   capHeaders(run, headers);
   modelHeader(run, headers);
   poolHeader(run, headers);
+  serviceTierHeader(run, headers, route.record, true);
   droppedHeader(run, headers);
   headers.set("content-length", String(bytes.length));
   // The bytes and their parse are not needed past here; the translated answer goes at its client's
@@ -830,6 +835,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   for (const call of parsedAnswer.tool_calls) calls.add(call.name);
   run.facts.toolCalls = calls.count;
   run.facts.toolNames = calls.names;
+  run.facts.responseReasoning = reasoningEvidence(upstream, payload).reported;
   // The answer's checks, of the same request and whole answer as the verdict, whatever follows. Read here, with the
   // verdict, not once the answer went out: the answer is read whole and made ready before any of it goes, and reading
   // them after its delivery would keep its parse alive while the client reads, which the answer's weight no longer
@@ -889,6 +895,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   capHeaders(run, headers);
   modelHeader(run, headers);
   poolHeader(run, headers);
+  serviceTierHeader(run, headers, route.record, true);
   droppedHeader(run, headers);
   headers.set("content-length", String(bytes.length));
   // The parse is not needed past here; the bytes stay held until the client took them (as `translatedAnswer`).

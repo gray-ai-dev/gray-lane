@@ -3,6 +3,7 @@ import { hasQueryCredentials, keyHash } from "../auth.ts";
 import { QUERY_CREDENTIALS_UNSUPPORTED_MESSAGE } from "../customer-edge-auth.ts";
 import { checkedInner } from "./peer-inner.ts";
 import type { StoredPeerAttempt } from "./peer-model.ts";
+import { keepsRule, PEER_RECEIPT_WITHHELD, peerReceiptVerdict } from "./peer-withheld.ts";
 import type { PersistedReceipts, RecalledPeer } from "./receipt-persist.ts";
 import type { BootAttestationRecord } from "./receipt-seal.ts";
 import { aciHeaders, aciJson, persistReceipts, receiptLookupUnavailable, receiptNotFound, receiptPending, receiptResponse, receiptUnauthorized } from "./receipts.ts";
@@ -19,6 +20,8 @@ import type { LaneReceiptStore, StoredReceipt } from "./types.ts";
  *   is the stack VM's inner receipt for the attempt: the one the hop's `end` carried, else fetched late from the stack
  *   VM (`GET /v1/peer/attempts/<rid>`, section 4.5), or null when the stack VM holds none (it made none, or the
  *   attempt never reached it). A number that repeats answers for its last attempt.
+ *
+ *   A record the entry withholds is `410 peer_receipt_withheld` (peer-withheld.ts).
  *
  * - `GET /v1/aci/receipts/{id}/attestation`: the report of the entry boot that signed the receipt, under the nonce derived
  *   from its keyset, with the Intel collateral it checked its quote with (docs/design/persisted-receipts.md section 6).
@@ -161,6 +164,11 @@ export interface ReceiptRouteDeps {
    * fetch. `unavailable` when the entry cannot verify the key. Absent: unit tests without a snapshot.
    */
   readonly knownKey?: () => Promise<"known" | "unknown" | "unavailable">;
+  /**
+   * Whether the environment's signed stack list names a release by its compose hash (`PeerRegistry.namesStackRelease`);
+   * null when the list cannot be read now. Absent on an entry without stack peers, which reads as null.
+   */
+  readonly namesStackRelease?: (composeHash: string) => Promise<boolean | null>;
   /** The request's context: a late inner receipt's write to the persisted copy goes in its `waitUntil`. */
   readonly ctx?: Pick<ExecutionContext, "waitUntil">;
   /** Optional per-key burst limiter & missing-ID negative cache override (tests); defaults to one per `receipts` store. */
@@ -218,7 +226,7 @@ export async function serveReceipt(request: Request, deps: ReceiptRouteDeps, res
     const n = attemptNumber(rest.slice(split + PEERS_SEGMENT.length));
     const peer = n === null ? undefined : recalled.peers.get(n);
     if (peer === undefined) return peerError(404, "peer_attempt_not_found", "This receipt has no peer attempt with this number.", deps.keysetDigest);
-    return recalledPeerAnswer(peer, deps.keysetDigest);
+    return recalledPeerAnswer(peer, deps);
   }
   if (attestation) {
     const persisted = deps.persisted ?? null;
@@ -234,13 +242,13 @@ export async function serveReceipt(request: Request, deps: ReceiptRouteDeps, res
   if (receipt === "unavailable") return peerError(502, "peer_receipt_unavailable", "The relay's VM did not answer for this attempt's receipt; ask again later.", deps.keysetDigest);
   if (receipt === "running") return peerError(502, "peer_receipt_unavailable", "The VM that served this attempt has not finished it yet; ask again shortly.", deps.keysetDigest, { "retry-after": "1" });
   if (receipt === "mismatch") return peerError(502, "peer_receipt_mismatch", "The relay's VM answered a receipt that is not this attempt's.", deps.keysetDigest);
-  return peerAnswer(peer, receipt, deps.keysetDigest);
+  return peerAnswer(peer, receipt, deps);
 }
 
 /** A stored copy's peer attempt: its inner receipt, null when the outer receipt named none, 502 when the copy lacks it. */
-function recalledPeerAnswer(peer: RecalledPeer, keysetDigest: string): Response {
-  if (peer.receipt !== null || peer.inner === null) return peerAnswer(peer, peer.receipt, keysetDigest);
-  return peerError(502, "peer_receipt_unavailable", "The stored copy of this receipt does not hold this attempt's inner receipt.", keysetDigest);
+async function recalledPeerAnswer(peer: RecalledPeer, deps: PeerAnswerDeps): Promise<Response> {
+  if (peer.receipt !== null || peer.inner === null) return peerAnswer(peer, peer.receipt, deps);
+  return peerError(502, "peer_receipt_unavailable", "The stored copy of this receipt does not hold this attempt's inner receipt.", deps.keysetDigest);
 }
 
 /** A receipt document's bytes, as signed (a stored copy's, which `receiptResponse` serves from memory). */
@@ -294,8 +302,18 @@ export async function late(entry: StoredReceipt, peer: StoredPeerAttempt, deps: 
   return bytes;
 }
 
-/** The 200 answer: the inner receipt as its JCS bytes, so its SHA-256 is the digest the outer receipt names. */
-function peerAnswer(peer: Pick<StoredPeerAttempt, "n" | "attestation">, receipt: Uint8Array | null, keysetDigest: string): Response {
+type PeerAnswerDeps = Pick<ReceiptRouteDeps, "keysetDigest" | "namesStackRelease">;
+
+/**
+ * The 200 answer: the inner receipt as its JCS bytes, so its SHA-256 is the digest the outer receipt names; or 410 for one
+ * the entry withholds (peer-withheld.ts), wherever its bytes came from.
+ */
+async function peerAnswer(peer: Pick<StoredPeerAttempt, "n" | "attestation">, receipt: Uint8Array | null, deps: PeerAnswerDeps): Promise<Response> {
+  const { keysetDigest } = deps;
+  const verdict = receipt === null ? "served" : peerReceiptVerdict(receipt);
+  const served = verdict === "by_release" ? await keepsRule(peer.attestation.report, deps.namesStackRelease ?? (async () => null)) : verdict === "served";
+  if (served === null) return peerError(503, "receipt_lookup_unavailable", "Gray could not serve this attempt's inner receipt just now. Ask again after Retry-After seconds.", keysetDigest, { "retry-after": "1" });
+  if (!served) return peerError(410, PEER_RECEIPT_WITHHELD, "Gray withholds this attempt's inner receipt. This receipt still names its digest, and asking again returns the same answer.", keysetDigest);
   const { report, nonce, tlsSpkiSha256, host, relayId } = peer.attestation;
   const attestation = toJsonString({ report, nonce, tls_spki_sha256: tlsSpkiSha256, host, relay_id: relayId } as unknown as Json);
   const body = `{"n":${peer.n},"attestation":${attestation},"receipt":${receipt === null ? "null" : new TextDecoder().decode(receipt)}}`;

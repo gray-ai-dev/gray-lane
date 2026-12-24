@@ -14,8 +14,75 @@ export interface StandardWorkload {
 /** Maximum workload-cost multiple over the cheapest eligible route under default routing (`price_overflow: "capped"`). */
 export const DEFAULT_PRICE_OVERFLOW_MULTIPLE = 1.5;
 
+/**
+ * Hard upper workload-cost multiple over Band 0's cheapest eligible anchor for automatic cross-band
+ * capacity fallback (2026-12-23): covers real multi-tier spreads across models (e.g. 1.5x–5.25x) while
+ * rejecting extreme rogue outliers under permissionless offer admission (`MAX_PRICE_MICROUSD_PER_MILLION`).
+ */
+export const CAPACITY_FALLBACK_MAX_PRICE_MULTIPLE = 6;
+
+/** Hard ceiling on stepped cross-band capacity fallback passes per model so a saturated request terminates promptly. */
+export const MAX_CAPACITY_FALLBACK_BANDS = 3;
+
 /** Tiny relative slack at an exact multiple boundary to avoid IEEE-754 false rejection (`minCost * multiple * (1 + slack)`). */
 export const PRICE_OVERFLOW_BOUNDARY_SLACK = 1e-12;
+
+/** Pure policy inputs deciding whether a permit-saturated in-band pass may step across the 1.5x price band. */
+export interface CapacityCrossBandFallbackInput {
+  /** Layered `allow_fallbacks` preference (`true` by default; `false` at any level blocks cross-band fallback). */
+  readonly allowFallbacks: boolean;
+  /** Layered `price_overflow` stance (`null` = implicit default; `"capped"` = explicit lock blocking fallback). */
+  readonly priceOverflow: "capped" | "allow" | null;
+  /** Whether an explicit `max_price` ceiling is active at any preference level. */
+  readonly hasExplicitMaxPrice: boolean;
+  /** Whether an explicit `max_price_multiple` routing constraint is active. */
+  readonly hasExplicitMaxPriceMultiple: boolean;
+  /** Private pool, model check, continuation pin, or pool fallback: never cross-band fallback. */
+  readonly isolated: boolean;
+  /** Number of live eligible out-of-band routes still remaining for this model. */
+  readonly remainingOutOfBand: number;
+  /** Number of cross-band fallback passes already attempted for this model. */
+  readonly bandsTried: number;
+  /** Total live eligible candidate routes in the just-exhausted price band (before rests, open circuits, or dispatch skips). */
+  readonly bandCandidates: number;
+  /** Candidates in that band rejected strictly for non-cold permit `"busy"` with `retryAfterMs == null` (excluding `"unanswered"`, `coldPasses`, and shard-rebuild faults). */
+  readonly busyPassedCount: number;
+  /** True if any candidate in that band was excluded or skipped for a non-`"busy"` reason (rest, circuit, cold borrow, unanswered shard, rebuild fault, decline, quote, etc.). */
+  readonly hasNonBusyBandSkip: boolean;
+  /** Whether any upstream vendor was dialed on the just-exhausted band (must be false: zero vendor contact). */
+  readonly vendorDialed: boolean;
+  /** Whether response headers were already sent to the client (must be false). */
+  readonly headersSent: boolean;
+}
+
+/**
+ * Canonical pure fail-closed predicate for cross-band capacity fallback (2026-12-23):
+ * applies one uniform rule across every price band (`Band 0`, `Band 1`, `Band 2`, ...), allowing a step
+ * to the next cheapest eligible out-of-band routes ONLY when EVERY candidate in the just-exhausted band was
+ * rejected strictly for non-cold permit `"busy"` with `retryAfterMs == null` (zero resting, open-circuit,
+ * declined, cold-borrowing, shard-rebuilding, or unanswered-shard routes), zero vendor attempts were sent,
+ * no headers went out, `allow_fallbacks` is enabled, `price_overflow` was not explicitly locked (`"capped"`),
+ * no explicit `max_price` / `max_price_multiple` cap applies, the request is not isolated (private pool /
+ * model check / pin), and bounded fallback budget remains. Upstream 429/503 failures, resting routes,
+ * open-circuit routes, shard-rebuild faults, and partial outages stay governed by OD-270's 1.5x guard;
+ * `availabilityDown` and model-check-held routes sit outside Band 0.
+ */
+export function allowsCapacityCrossBandFallback(input: CapacityCrossBandFallbackInput): boolean {
+  return (
+    input.allowFallbacks &&
+    input.priceOverflow === null &&
+    !input.hasExplicitMaxPrice &&
+    !input.hasExplicitMaxPriceMultiple &&
+    !input.isolated &&
+    input.remainingOutOfBand > 0 &&
+    input.bandsTried < MAX_CAPACITY_FALLBACK_BANDS &&
+    input.bandCandidates > 0 &&
+    input.busyPassedCount === input.bandCandidates &&
+    !input.hasNonBusyBandSkip &&
+    !input.vendorDialed &&
+    !input.headersSent
+  );
+}
 
 /**
  * Maximum age of a first-party official reference price (`asOfMs` / `official_pricing_as_of`) before

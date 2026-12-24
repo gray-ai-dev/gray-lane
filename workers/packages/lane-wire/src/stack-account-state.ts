@@ -1,5 +1,5 @@
 import { STACK_WAITING_EXCLUSIONS, type StackAccountState, type StackAccountStateReason, type StackAttemptClass } from "./stack-health.ts";
-import type { StackReport, StackReportAccount, StackReportCooling } from "./stack-report.ts";
+import type { StackReport, StackReportAccount, StackReportCooling, StackReportWindow } from "./stack-report.ts";
 
 /**
  * One state per account of a relay stack (docs/confidential-lane-supply-implementation.md S46, review C1/C4), from the
@@ -248,6 +248,15 @@ const WAITING: ReadonlySet<string> = new Set(STACK_WAITING_EXCLUSIONS);
 export const STACK_UNSERVING_STATES: ReadonlySet<StackAccountState> = new Set<StackAccountState>(["not_served", "waiting_credential", "paused", "held"]);
 
 export const activeCooling = (e: StackReportCooling, nowMs: number): boolean => !e.observed && (e.until_minute_ms === null || e.until_minute_ms > nowMs);
+
+/**
+ * Whether a vendor rate-limit window describes a model-family limit rather than an account-wide quota
+ * (mirrors egress `stackWindow.modelWindow`): Anthropic's `7d_oi` window, or `unified` when its
+ * `representative-claim` is `seven_day_overage_included`.
+ */
+export function isModelWindow(w: Pick<StackReportWindow, "key" | "claim">): boolean {
+  return w.key === "7d_oi" || (w.key === "unified" && w.claim === "seven_day_overage_included");
+}
 const byModel = (a: StackReportCooling, b: StackReportCooling): number => ((a.model ?? "") < (b.model ?? "") ? -1 : (a.model ?? "") > (b.model ?? "") ? 1 : 0);
 const sum = (counts: ReadonlyMap<string, number>, classes: Iterable<string>): number => {
   let n = 0;
@@ -285,12 +294,25 @@ export function accountStateOf(input: StateInput): AccountState {
   const windowCools = cools.filter((e) => e.class === "window_exhausted");
   const limited = report.windows.filter((w) => (w.resets_at_minute_ms === null || w.resets_at_minute_ms > nowMs) && (w.status === "rejected" || (w.used_percent ?? 0) >= 100));
   if (windowCools.length > 0 || limited.length > 0) {
+    const accountLimited = limited.filter((w) => !isModelWindow(w));
+    const wideWindowCools = windowCools.filter((e) => e.model === null);
+    if (accountLimited.length > 0 || wideWindowCools.length > 0) {
+      // An account-wide window or account-wide window cool limits the whole account; exclude model-family windows
+      // and model-scoped cools so a longer model-family reset does not extend an account-wide limit's `until_ms`.
+      const until = latest([...wideWindowCools.map((e) => e.until_minute_ms), ...accountLimited.map((w) => w.resets_at_minute_ms)]);
+      const reason: StackAccountStateReason =
+        wideWindowCools.length > 0 ? "window_exhausted" : accountLimited.some((w) => w.status === "rejected") ? "window_rejected" : "window_used_up";
+      return of("at_limit", reason, until, null);
+    }
     const shown = scoped(windowCools);
-    // A window of the account (or one of its cools across the account) limits the whole account.
-    const model = limited.length > 0 || shown.length === 0 ? null : shown[0]!.model;
-    const until = latest([...(limited.length > 0 ? windowCools : shown).map((e) => e.until_minute_ms), ...limited.map((w) => w.resets_at_minute_ms)]);
-    const reason: StackAccountStateReason = windowCools.length > 0 ? "window_exhausted" : limited.some((w) => w.status === "rejected") ? "window_rejected" : "window_used_up";
-    return of("at_limit", reason, until, model);
+    if (shown.length > 0) {
+      // Only model-scoped window cools (and optionally model-family windows, which do not name a model) are active:
+      // preserve the first cooled model instead of clobbering `model` to null.
+      return of("at_limit", "window_exhausted", latest(shown.map((e) => e.until_minute_ms)), shown[0]!.model);
+    }
+    const until = latest(limited.map((w) => w.resets_at_minute_ms));
+    const reason: StackAccountStateReason = limited.some((w) => w.status === "rejected") ? "window_rejected" : "window_used_up";
+    return of("at_limit", reason, until, null);
   }
   if (cools.length > 0) {
     const shown = scoped(cools);
@@ -313,12 +335,21 @@ export function accountStateOf(input: StateInput): AccountState {
 
 /**
  * The account's state for the calls of one upstream model (`model`: a stack mapping's `upstream_model`, the
- * `rewrite.model.to` egress keys an account × model entry by): `accountStateOf` with the account's own holds and cools
- * and that model's, another model's left out, as egress refuses the account for the other model only (S38 `scope`). The
- * panel shows `accountStateOf`, which names the first held model for the whole account; a relay stack's routes are
- * covered and answered by it (`stackRouteCovered`, `stackRouteAnswered`).
+ * `rewrite.model.to` egress keys an account × model entry by): `accountStateOf` with the account's own holds, cools
+ * and account-wide windows plus that model's holds and cools; another model's entries and model-family windows
+ * (`isModelWindow`, which do not name which model they belong to — only model-scoped cooling entries do) are left out,
+ * as egress refuses the account for the other model only (S38 `scope`). The panel shows `accountStateOf`, which names
+ * the first held or cooled model for the whole account; a relay stack's routes are covered and answered by this
+ * (`stackRouteCovered`, `stackRouteAnswered`, `stackRouteAnswersForUptime`).
  */
 export function accountStateFor(input: StateInput, model: string): AccountState {
-  const report = input.report === null ? null : { ...input.report, cooling: input.report.cooling.filter((e) => e.model === null || e.model === model) };
+  const report =
+    input.report === null
+      ? null
+      : {
+          ...input.report,
+          cooling: input.report.cooling.filter((e) => e.model === null || e.model === model),
+          windows: input.report.windows.filter((w) => !isModelWindow(w)),
+        };
   return accountStateOf({ ...input, report });
 }

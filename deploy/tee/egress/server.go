@@ -132,6 +132,8 @@ type server struct {
 	routes *endpointRouteTable
 	// attested is the attested external upstreams table (attested_upstream.go): nil unless -attested-upstreams is set.
 	attested *attestedTable
+	// fides is the fides-cvm/v1 upstreams (fides_tunnel.go): nil unless -fides-upstreams is set.
+	fides *fidesTable
 	// signIn is the sign-in proxy's and sessions' state (signin_session.go); used only with ops.
 	signIn *signInState
 	// bodyBudget caps total request body bytes held in memory across all concurrent requests.
@@ -218,6 +220,9 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 	if cfg.attestedUpstreams {
 		srv.attested = newAttestedTable(srv)
 	}
+	if cfg.fidesUpstreams {
+		srv.fides = newFidesTable(srv)
+	}
 	return srv
 }
 
@@ -244,6 +249,9 @@ func (s *server) closeIdleConnections() {
 	}
 	if s.attested != nil {
 		s.attested.closeIdleConnections()
+	}
+	if s.fides != nil {
+		s.fides.closeIdleConnections()
 	}
 }
 
@@ -448,6 +456,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handled(w, r, s.serveAttestedControl)
 	case s.attested != nil && strings.HasPrefix(path, attestedPrefix):
 		s.handled(w, r, s.serveAttested)
+	case s.fides != nil && strings.HasPrefix(path, fidesControlPrefix):
+		s.handled(w, r, s.serveFidesControl)
+	case s.fides != nil && strings.HasPrefix(path, fidesPrefix):
+		s.handled(w, r, s.serveFides)
 	default:
 		s.handled(w, r, s.serveDirect)
 	}

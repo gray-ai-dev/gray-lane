@@ -5,8 +5,8 @@
  * Requests: generations are JSON; edits a multipart form with one or more `image` / `image[]`
  * files and an optional `mask`. Only OpenAI image parameters are accepted; streaming and any
  * `response_format` other than `b64_json` are refused (Gray never hands out a supplier's image URL);
- * end-user identifiers are dropped. Unit-price selectors are `{size}:{quality}` then `{size}`,
- * lowercased, each only when valid. The bound is `n` images (default 1, at most 10).
+ * end-user identifiers are dropped. Unit-price selectors are `{size}:{quality}`, `{size}`, then
+ * the size's area tier (image-selectors.ts), lowercased, each only when valid. The bound is `n` images (default 1, at most 10).
  *
  * Billing follows the serving route's price: a route with a unit price bills the delivered images
  * (any token usage kept as evidence); one without bills `usage` tokens (output without a modality
@@ -18,6 +18,7 @@ import { type Protocol, type UsageCounters, OPENAI_LINKING_FIELDS, ZERO_COUNTERS
 import { type Json, type JsonObject, get, isObject } from "@gray/json";
 import { type Billed, UsageError, apiError, billedBy, formText, invalid, jsonModel, metered, missing, optionalCounter, optionalDetails, tokenUsage } from "./common.ts";
 import { isInlineImage } from "./egress.ts";
+import { selectors } from "./image-selectors.ts";
 import { type ApiRequest, type Bound, type FormPart, type Metered, type Received, partSize } from "./types.ts";
 
 /** Most images one request may ask for (OpenAI's `n` range). */
@@ -174,21 +175,6 @@ function decodeEdit(all: readonly FormPart[], entry: boolean): ApiRequest {
     bound: imagesBound(n),
     body: { kind: "multipart", parts },
   };
-}
-
-/** `valid_selector` (crates/gray-gateway/src/provider_offers.rs): `*`, or up to 64 characters of `:`-separated `[a-z0-9._-]+` segments. */
-export function validSelector(selector: string): boolean {
-  return selector === "*" || (selector.length > 0 && selector.length <= 64 && selector.split(":").every((s) => /^[a-z0-9._-]+$/.test(s)));
-}
-
-/** `{size}:{quality}` then `{size}`, lowercased; invalid selectors left out. */
-export function selectors(size: string | undefined, quality: string | undefined): string[] {
-  if (size === undefined) return [];
-  const s = size.toLowerCase();
-  const out: string[] = [];
-  if (quality !== undefined) out.push(`${s}:${quality.toLowerCase()}`);
-  out.push(s);
-  return out.filter((selector) => selector !== "*" && validSelector(selector));
 }
 
 /** `n` images and no token bound: image tokens depend on size and quality in ways no request field states. */

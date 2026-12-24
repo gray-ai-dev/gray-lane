@@ -180,6 +180,7 @@ export function buildRecord(run: CountRunCore, finishedAt: number): RequestRecor
     toolCalls: null,
     toolNames: null,
     reasoningTokens: null,
+    responseReasoning: null,
     isolateInFlight: run.isolateInFlight,
     heldBytes: 0,
     trustMode: run.deps.gate.mode,

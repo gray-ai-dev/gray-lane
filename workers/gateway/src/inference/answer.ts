@@ -10,6 +10,7 @@ import type { Json } from "@gray/json";
 import { PEER_GATE_REFUSED } from "@gray/lane-wire";
 import { AnswerBytes, requestsImages } from "@gray/limits";
 import { AnswerEnd, GeminiRefusal, type PartialProducedUsage, type ResponseBillingMeta, type Settlement, StreamBillingObserver, chargedAtLimit, checkOutputHardLimit, checkOutputLimit } from "@gray/protocol";
+import { ReasoningWatch } from "@gray/protocol/reasoning-signal";
 import type { StreamStage } from "@gray/translation";
 import { AnswerRelay } from "../answer.ts";
 import { ClientStream, afterClientLeftDrainMs, platformTimers } from "../client.ts";
@@ -155,7 +156,7 @@ export function fail(run: AnswerRun, error: ApiError, reason: string, attempt: A
   }
   const left = reason === "client_left" || reason === "client_left_unread" || reason === "client_read_timeout";
   if (left) run.answer.leftBeforeFinal = true;
-  releaseHold(run, { reason, detail: left ? leftDetail(run, attempt, received) : { code: error.code, endpoint: attempt?.route.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null } });
+  releaseHold(run, { reason, detail: left ? leftDetail(run, attempt, received, 0, run.settlement.freeDisconnectClass ?? undefined) : { code: error.code, endpoint: attempt?.route.record.endpointId ?? null, attempt: attempt?.index ?? null, status: attempt?.status ?? null } });
   if (run.answer.headersSent) return { kind: "failed", response: null, code: error.code, outcome: left ? "cancelled" : "interrupted" };
   const response = errorResponse(run, error, handedOn);
   const outcome: RequestOutcome = left ? "cancelled" : failed || error.status >= 500 ? "failed" : "rejected";
@@ -267,6 +268,8 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
   const calls = new ToolCallNames();
   run.facts.toolCalls = 0;
   run.facts.toolNames = calls.names;
+  const reasoning = new ReasoningWatch();
+  run.facts.responseReasoning = false;
   // The upstream's stop reasons, read from its events for an end that is the chain's failure (`settle`).
   const answerEnd = new AnswerEnd(a.protocol);
   const billingObserver = new StreamBillingObserver(a.protocol, run.settlement.pricingFeatures);
@@ -343,6 +346,8 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           fillOutput: attempt.peer === undefined && laneCodexRoute(run, route.record),
           onEvents: (events) => {
             billingObserver.observe(events);
+            reasoning.observe(events);
+            if (reasoning.shown) run.facts.responseReasoning = true;
             if (run.traffic !== null) attempt.evidence?.observeEvents(events);
             for (const event of events) {
               if (event.type === "native") answerEnd.observe(event.payload);

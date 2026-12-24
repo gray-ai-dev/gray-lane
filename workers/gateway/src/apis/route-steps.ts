@@ -216,7 +216,11 @@ export function holdOff(run: ApiRunCore, d: Dispatcher, route: Route, block: Acc
 /** `route` is passed over without an attempt, for `label` (`pass`); the record lists it, and a lease taken for it goes back. */
 export function passRoute(run: ApiRunCore, d: Dispatcher, route: Route, label: string, facts?: PassFacts): void {
   d.pass(route, label, facts);
-  run.skippedRoutes.push({ endpointId: route.record.endpointId, reason: label });
+  run.skippedRoutes.push({
+    endpointId: route.record.endpointId,
+    reason: label,
+    ...(label === "resting" || label === "breaker_open" || label === "breaker_recovering" ? { protocol: route.record.protocol } : {}),
+  });
   run.passes += 1;
   if (label !== "circuit" && label !== "relay_decline_rest") run.recoveryOnly = false;
   abandonLease(run, route);

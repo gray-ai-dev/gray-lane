@@ -140,6 +140,7 @@ export const BRIDGE_OPS = [
   "sessions.put",
   "sessions.get",
   "attested.floor_advance",
+  "attested.allowlist_advance",
   "attested.floor_read",
   "attested.floor_lift_quarantine",
 ] as const;
@@ -199,6 +200,7 @@ export const BRIDGE_METHODS: Readonly<Record<BridgeOp, "GET" | "POST">> = Object
   "sessions.put": "POST",
   "sessions.get": "POST",
   "attested.floor_advance": "POST",
+  "attested.allowlist_advance": "POST",
   "attested.floor_read": "POST",
   "attested.floor_lift_quarantine": "POST",
 });
@@ -256,6 +258,7 @@ export const BRIDGE_PATHS: Readonly<Record<BridgeOp, string>> = Object.freeze({
   "sessions.put": "/v1/lane-bridge/sessions/put",
   "sessions.get": "/v1/lane-bridge/sessions/get",
   "attested.floor_advance": "/v1/lane-bridge/attested/floor-advance",
+  "attested.allowlist_advance": "/v1/lane-bridge/attested/allowlist-advance",
   "attested.floor_read": "/v1/lane-bridge/attested/floor-read",
   "attested.floor_lift_quarantine": "/v1/lane-bridge/attested/floor-lift-quarantine",
 });

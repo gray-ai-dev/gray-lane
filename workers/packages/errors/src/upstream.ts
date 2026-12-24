@@ -110,13 +110,18 @@ export interface ProviderFault {
   readonly words: boolean;
 }
 
+const lazyRx = (source: string | (() => string), flags: string): (() => RegExp) => {
+  let compiled: RegExp | null = null;
+  return () => (compiled ??= new RegExp(typeof source === "function" ? source() : source, flags));
+};
+
 const WHITE_SPACE = String.raw`\p{White_Space}`;
-const TRIM = new RegExp(`^${WHITE_SPACE}+|${WHITE_SPACE}+$`, "gu");
-const SPACES = new RegExp(`${WHITE_SPACE}+`, "u");
+const TRIM = lazyRx(`^${WHITE_SPACE}+|${WHITE_SPACE}+$`, "gu");
+const SPACES = lazyRx(`${WHITE_SPACE}+`, "u");
 
 /** `str::trim`: Unicode White_Space at both ends (a BOM is not white space; U+0085 is). */
 export function rustTrim(text: string): string {
-  return text.replace(TRIM, "");
+  return text.replace(TRIM(), "");
 }
 
 const lossy = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
@@ -178,33 +183,34 @@ export function providerMessage(body: Uint8Array): { readonly message: string | 
 }
 
 /** Phrases providers use for a request longer than the context window (Rust `.` is any character but `\n`). */
-const OVERFLOW = new RegExp(
-  [
-    "prompt is too long",
-    "input is too long",
-    "context[_ ]length[_ ]exceeded",
-    "context[_ ]window",
-    "maximum context length",
-    "context length is only",
-    "longer than the model'?s context",
-    "exceeds the (?:model'?s )?(?:maximum )?(?:context|input)",
-    "input token count[^\\n]*exceeds",
-    "too many (?:input )?tokens",
-    "reduce the length of the messages",
-    // Anthropic: "input length and `max_tokens` exceed context limit: 197202 + 8192 > 200000".
-    "exceeds? (?:the )?context limit",
-    // xAI: "This model's maximum prompt length is 131072 but the request contains 150000 tokens."
-    "maximum prompt length",
-    // "The input (250000 tokens) exceeds the maximum allowed input length (200000 tokens)."
-    "exceeds the maximum allowed input length",
-    // "Requested tokens (140000) exceed model context limit (131072)."
-    "exceeds? (?:the )?model context limit",
-  ].join("|"),
+const OVERFLOW = lazyRx(
+  () =>
+    [
+      "prompt is too long",
+      "input is too long",
+      "context[_ ]length[_ ]exceeded",
+      "context[_ ]window",
+      "maximum context length",
+      "context length is only",
+      "longer than the model'?s context",
+      "exceeds the (?:model'?s )?(?:maximum )?(?:context|input)",
+      "input token count[^\\n]*exceeds",
+      "too many (?:input )?tokens",
+      "reduce the length of the messages",
+      // Anthropic: "input length and `max_tokens` exceed context limit: 197202 + 8192 > 200000".
+      "exceeds? (?:the )?context limit",
+      // xAI: "This model's maximum prompt length is 131072 but the request contains 150000 tokens."
+      "maximum prompt length",
+      // "The input (250000 tokens) exceeds the maximum allowed input length (200000 tokens)."
+      "exceeds the maximum allowed input length",
+      // "Requested tokens (140000) exceed model context limit (131072)."
+      "exceeds? (?:the )?model context limit",
+    ].join("|"),
   "iu",
 );
 
 export function isContextOverflow(message: string): boolean {
-  return OVERFLOW.test(message);
+  return OVERFLOW().test(message);
 }
 
 /** Codes of the provider's own key, credit, quota or account refused upstream (`providerFault`). */
@@ -773,9 +779,10 @@ export function withoutRequestIds(message: string): string {
   let out = "";
   let from = 0;
   for (let open = message.indexOf("(", from); open !== -1; open = message.indexOf("(", open + 1)) {
-    REQUEST_ID_OPENING.lastIndex = open;
-    if (!REQUEST_ID_OPENING.test(message)) continue;
-    const close = message.indexOf(")", REQUEST_ID_OPENING.lastIndex);
+    const opening = REQUEST_ID_OPENING();
+    opening.lastIndex = open;
+    if (!opening.test(message)) continue;
+    const close = message.indexOf(")", opening.lastIndex);
     // No `)` after it: none after any later `(` either.
     if (close === -1) break;
     // The white space right before the parenthesis belongs to the match (`\s*`), not before the last match's end.
@@ -832,7 +839,7 @@ function quotedOriginals(message: string, restored: readonly (readonly [string, 
  * from one `(` only: a sticky pattern whose every part but the tail is bounded, so each try reads at most a few
  * dozen characters. The tail, `[^)]*\)`, is found with `indexOf`.
  */
-const REQUEST_ID_OPENING = new RegExp(String.raw`\((?:[\p{L}${W_INNER}\- ]{1,32}${S})?request[ _\-]?id${B}`, "iuy");
+const REQUEST_ID_OPENING = lazyRx(String.raw`\((?:[\p{L}${W_INNER}\- ]{1,32}${S})?request[ _\-]?id${B}`, "iuy");
 
 /** One UTF-16 unit of Unicode White_Space (every White_Space character is in the BMP). */
 const WHITE_UNIT = /^\p{White_Space}$/u;
@@ -871,13 +878,13 @@ const HANDLE_PATTERN = String.raw`${B}gtc1_[a-z0-9][0-9a-z]{27}${B}`;
  */
 export const REDACT_PATTERN = [HANDLE_PATTERN, URL_PATTERN, EMAIL_PATTERN, ...OTHER_PATTERNS].join("|");
 
-const OTHERS = new RegExp(OTHER_PATTERNS.join("|"), "giu");
-const HANDLES = new RegExp(HANDLE_PATTERN, "giu");
-const URL_RUNS = new RegExp(String.raw`(?<!${URL_SCHEME})${URL_SCHEME}+`, "giu");
+const OTHERS = lazyRx(() => OTHER_PATTERNS.join("|"), "giu");
+const HANDLES = lazyRx(HANDLE_PATTERN, "giu");
+const URL_RUNS = lazyRx(String.raw`(?<!${URL_SCHEME})${URL_SCHEME}+`, "giu");
 const URL_NOT_FIRST = /[0-9+.\-]*/uy;
-const EMAIL_RUNS = new RegExp(String.raw`(?<!${EMAIL_LOCAL})${EMAIL_LOCAL}+`, "giu");
-const EMAIL_TAIL_AT = new RegExp(EMAIL_TAIL, "yiu");
-const WHITE_SPACE_AT = new RegExp(WHITE_SPACE, "gu");
+const EMAIL_RUNS = lazyRx(String.raw`(?<!${EMAIL_LOCAL})${EMAIL_LOCAL}+`, "giu");
+const EMAIL_TAIL_AT = lazyRx(EMAIL_TAIL, "yiu");
+const WHITE_SPACE_AT = lazyRx(WHITE_SPACE, "gu");
 
 /** A match: where it starts and where it ends, in UTF-16 units. */
 type Span = readonly [number, number];
@@ -943,8 +950,9 @@ function urlAlternative(text: string): RunAlternative {
   let space = text.length;
   const nextSpace = (from: number): number => {
     if (from < searchedFrom || from > space) {
-      WHITE_SPACE_AT.lastIndex = from;
-      const hit = WHITE_SPACE_AT.exec(text);
+      const ws = WHITE_SPACE_AT();
+      ws.lastIndex = from;
+      const hit = ws.exec(text);
       searchedFrom = from;
       space = hit === null ? text.length : hit.index;
     }
@@ -955,16 +963,17 @@ function urlAlternative(text: string): RunAlternative {
     const stop = nextSpace(end + 3);
     return stop > end + 3 ? stop : undefined;
   };
-  return new RunAlternative(text, URL_RUNS, tail, URL_NOT_FIRST);
+  return new RunAlternative(text, URL_RUNS(), tail, URL_NOT_FIRST);
 }
 
 /** The e-mail alternative's matches in `text`. A tail reads only the run after its `@`, so tails never overlap. */
 function emailAlternative(text: string): RunAlternative {
   const tail = (end: number): number | undefined => {
-    EMAIL_TAIL_AT.lastIndex = end;
-    return EMAIL_TAIL_AT.test(text) ? EMAIL_TAIL_AT.lastIndex : undefined;
+    const tailAt = EMAIL_TAIL_AT();
+    tailAt.lastIndex = end;
+    return tailAt.test(text) ? tailAt.lastIndex : undefined;
   };
-  return new RunAlternative(text, EMAIL_RUNS, tail, undefined);
+  return new RunAlternative(text, EMAIL_RUNS(), tail, undefined);
 }
 
 /**
@@ -980,7 +989,7 @@ export function replaceIdentifiers(message: string): string {
   const urls = message.includes("://") ? urlAlternative(message) : undefined;
   const emails = message.includes("@") ? emailAlternative(message) : undefined;
   const handles = /gtc1_/i.test(message);
-  if (urls === undefined && emails === undefined && !handles) return message.replace(OTHERS, "[redacted]");
+  if (urls === undefined && emails === undefined && !handles) return message.replace(OTHERS(), "[redacted]");
   let out = "";
   let from = 0;
   let handle: Span | null | undefined = handles ? undefined : null;
@@ -989,15 +998,17 @@ export function replaceIdentifiers(message: string): string {
   let other: Span | null | undefined;
   for (;;) {
     if (handle === undefined || (handle !== null && handle[0] < from)) {
-      HANDLES.lastIndex = from;
-      const hit = HANDLES.exec(message);
+      const handlesRx = HANDLES();
+      handlesRx.lastIndex = from;
+      const hit = handlesRx.exec(message);
       handle = hit === null ? null : [hit.index, hit.index + hit[0].length];
     }
     if (urls !== undefined && (url === undefined || (url !== null && url[0] < from))) url = urls.find(from);
     if (emails !== undefined && (email === undefined || (email !== null && email[0] < from))) email = emails.find(from);
     if (other === undefined || (other !== null && other[0] < from)) {
-      OTHERS.lastIndex = from;
-      const hit = OTHERS.exec(message);
+      const othersRx = OTHERS();
+      othersRx.lastIndex = from;
+      const hit = othersRx.exec(message);
       other = hit === null ? null : [hit.index, hit.index + hit[0].length];
     }
     let pick: Span | null = null;
@@ -1017,7 +1028,7 @@ const ALPHANUMERIC = /[\p{Alphabetic}\p{N}]/u;
  */
 export function redact(message: string): string | undefined {
   const replaced = replaceIdentifiers(message);
-  let text = replaced.split(SPACES).filter((word) => word.length > 0).join(" ");
+  let text = replaced.split(SPACES()).filter((word) => word.length > 0).join(" ");
   const characters = [...text];
   if (characters.length > MESSAGE_LIMIT) text = `${characters.slice(0, MESSAGE_LIMIT).join("")}…`;
   const substance = text.replaceAll("[redacted]", "");

@@ -291,9 +291,9 @@ const ROUTING_COLUMN_FORMAT = 1;
  * Closed set of qualifying `$0` early-disconnect classes counted by the per-key ratio throttle
  * (`@gray/account` `FREE_DISCONNECT_CLASSES`; gateway tests hold the two equal). Persisted on
  * `request_logs.route_attempts` as `free_disconnect_class` (#1691 / Z26) so ops can audit every
- * unbilled post-content disconnect by class.
+ * unbilled disconnect by class.
  */
-export const FREE_DISCONNECT_CLASSES = Object.freeze(["stack_peer", "model_api_stream", "buffered_delivering"] as const);
+export const FREE_DISCONNECT_CLASSES = Object.freeze(["stack_peer", "model_api_stream", "buffered_delivering", "stack_peer_unanswered", "model_api_unanswered"] as const);
 export type FreeDisconnectClass = (typeof FREE_DISCONNECT_CLASSES)[number];
 
 const FREE_DISCONNECT_CLASS_SET: ReadonlySet<unknown> = new Set(FREE_DISCONNECT_CLASSES);
@@ -415,7 +415,7 @@ export interface RouteAttempt {
    */
   readonly clientAdmitted?: boolean;
   /**
-   * Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`), persisted in
+   * Qualifying `$0` early-disconnect class (`FREE_DISCONNECT_CLASSES`), persisted in
    * `request_logs.route_attempts` as `free_disconnect_class` (#1691 / Z26). Omitted on billed
    * requests and non-qualifying releases.
    */
@@ -446,12 +446,19 @@ export interface RouteAttempt {
    */
   readonly usageNote?: AttemptUsageNote;
   /**
-   * The attempt tells its route's health nothing: one of ModelTrace's fingerprint probes (docs/model-authenticity-workflow.md
-   * "Which check it is"). What became of it is recorded as any attempt's is; no reader of a route's health counts it: the
-   * hourly rollup (`attemptObservations`), gray-jobs' defects and permanent refusals (its traffic-evidence.ts) and the
-   * declining-route read (@gray/snapshot declining.ts). Absent from every other attempt and from a gateway before it.
+   * The attempt tells its route's availability/uptime and declining-route runs nothing: either a ModelTrace fingerprint
+   * probe (docs/model-authenticity-workflow.md "Which check it is") or a customer-pinned request (2026-12-23
+   * anti-griefing). The hourly rollup (`attemptObservations`) and declining-route read (@gray/snapshot `declining.ts`)
+   * skip it. Early-recheck suppression for fingerprint probes is carried separately by `noRecheck` so customer-pinned
+   * 401/402/403/404 refusals still trigger early rechecks. Absent from every other attempt and from a gateway before it.
    */
   readonly healthExempt?: true;
+  /**
+   * Suppresses early-recheck and traffic-evidence signals (`rowDefects`, `rowDefect`, `permanentRefusals` in
+   * `workers/jobs/src/traffic-evidence.ts`) for ModelTrace fingerprint probes alone. Never set on customer-pinned
+   * requests (which keep early rechecks on permanent 401/402/403/404 refusals). Absent otherwise.
+   */
+  readonly noRecheck?: true;
 }
 
 /**
@@ -1155,6 +1162,7 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       ...attestedAttemptOf(o),
       ...withUsageNote(o.usageNote),
       ...(o.healthExempt === true ? { healthExempt: true as const } : {}),
+      ...(o.noRecheck === true ? { noRecheck: true as const } : {}),
     };
   });
 }
@@ -1198,6 +1206,7 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   attestedSessionId: "attested_session_id",
   usageNote: "usage_note",
   healthExempt: "health_exempt",
+  noRecheck: "no_recheck",
 });
 
 /**

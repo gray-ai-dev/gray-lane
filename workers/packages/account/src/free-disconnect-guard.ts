@@ -14,11 +14,16 @@ import { InvalidInput, isId, object, uint } from "./validate.ts";
  * failures (`usage_evidence_invalid`, shard refusal, clamp failure) carry no `free_disconnect_class`
  * and are NEVER counted against the customer's key.
  *
+ * Two classes count a client that left before it was sent anything (`UNANSWERED_DISCONNECT_CLASSES`): the
+ * upstream had the request, nothing was charged, and no bytes were delivered, so the byte floor does not apply.
+ * The gateway names them only for a client that left within the time Gray itself gives a silent upstream; one
+ * that waited longer gave up on a route that hung. The release's reason stays what it was (`client_left` or
+ * `client_left_unread`).
+ *
  * Two scopes, one rule. A key is throttled when the same three thresholds hold in the rolling window
  * (`windowMs`) either for the key alone or for its whole workspace (A-28):
  *   1. `admitted >= minVolume` (admitted keyed requests),
- *   2. `freeDisconnects >= minCount` (qualifying `$0` `client_left_unread` releases carrying a valid
- *      `free_disconnect_class` and `bytes_delivered >= minBytes`; billed `client_left_partial` and
+ *   2. `freeDisconnects >= minCount` (qualifying `$0` releases, `freeDisconnectBytes`; billed `client_left_partial` and
  *      `client_left_complete` requests call `settle`, never `release`, so they never count), AND
  *   3. `freeDisconnects / admitted >= ratioBps / 10_000`.
  *
@@ -59,13 +64,21 @@ export type KeyDisconnectReport = Readonly<Record<string, readonly KeyDisconnect
 export const FREE_DISCONNECT_REASON = "client_left_unread";
 
 /**
- * Closed set of unbillable active-upstream disconnect classes counted by the per-key free-disconnect
- * throttle (CASE-05 T1). Stalled upstreams and Gray internal partial-settle failures never set this field.
+ * Classes of a client that left before it was sent anything, while an upstream worked for it: at a stack relay's
+ * vendor (`stack_peer_unanswered`) or a model API's provider (`model_api_unanswered`).
  */
-export const FREE_DISCONNECT_CLASSES = ["stack_peer", "model_api_stream", "buffered_delivering"] as const;
+export const UNANSWERED_DISCONNECT_CLASSES = ["stack_peer_unanswered", "model_api_unanswered"] as const;
+
+/**
+ * Closed set of unbillable disconnect classes counted by the per-key free-disconnect throttle (CASE-05 T1).
+ * Stalled upstreams and Gray internal partial-settle failures never set this field.
+ */
+export const FREE_DISCONNECT_CLASSES = ["stack_peer", "model_api_stream", "buffered_delivering", ...UNANSWERED_DISCONNECT_CLASSES] as const;
 export type FreeDisconnectClass = (typeof FREE_DISCONNECT_CLASSES)[number];
 
 const FREE_DISCONNECT_CLASS_SET: ReadonlySet<string> = new Set(FREE_DISCONNECT_CLASSES);
+const UNANSWERED_CLASS_SET: ReadonlySet<string> = new Set(UNANSWERED_DISCONNECT_CLASSES);
+const UNANSWERED_REASONS: ReadonlySet<string> = new Set(["client_left", FREE_DISCONNECT_REASON]);
 
 const MAX_TRACKED_KEYS = 512;
 const MAX_REPORT_KEYS = 128;
@@ -105,6 +118,17 @@ export function deliveredBytesOfDetail(detail: Readonly<Record<string, string | 
   const raw = detail.bytes_delivered;
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
   return Math.floor(raw);
+}
+
+/**
+ * What a release counts with: its delivered bytes, held to the floor (`minBytes`), for a client that left an answer
+ * under way; `null`, no floor, for one that left before it was sent anything; `undefined` when it does not count.
+ */
+export function freeDisconnectBytes(reason: string, detail: Readonly<Record<string, string | number | boolean | null>> | null): number | null | undefined {
+  const cls = freeDisconnectClassOfDetail(detail);
+  if (cls === null) return undefined;
+  if (UNANSWERED_CLASS_SET.has(cls)) return UNANSWERED_REASONS.has(reason) ? null : undefined;
+  return reason === FREE_DISCONNECT_REASON ? deliveredBytesOfDetail(detail) : undefined;
 }
 
 /** Validates `Snapshot.keyDisconnectThrottled`; returns `undefined` when absent or empty. */
@@ -284,7 +308,7 @@ export class ShardDisconnectTracker {
   }
 
   /**
-   * Records a `$0` `client_left_unread` hold release for `keyId`.
+   * Records a `$0` hold release for `keyId` that counts (`freeDisconnectBytes`, whose answer `deliveredBytes` is).
    *
    * `admittedAt` is the hold's `issuedAt` timestamp when the hold was admitted in this shard epoch
    * (`located.kind === "open"`), or `null` when releasing a hold from an earlier epoch after a DO
@@ -298,18 +322,18 @@ export class ShardDisconnectTracker {
    * streams older than `windowMs` have no active admit bucket, so they increment both `freeDisconnects`
    * and `admitted` in the current minute bucket.
    *
-   * Returns `{ counted, tripped }` where `counted` is true iff `deliveredBytes >= cfg.minBytes`
+   * Returns `{ counted, tripped }` where `counted` is true iff `deliveredBytes` is null or `>= cfg.minBytes`
    * and `tripped` is true iff the single-shard fast path activated/extended a local cooldown.
    */
   recordFreeDisconnect(
     keyId: string,
-    deliveredBytes: number,
+    deliveredBytes: number | null,
     now: number,
     cfg: FreeDisconnectConfig,
     singleShard: boolean,
     admittedAt: number | null,
   ): { readonly counted: boolean; readonly tripped: boolean } {
-    if (deliveredBytes < cfg.minBytes) return { counted: false, tripped: false };
+    if (deliveredBytes !== null && deliveredBytes < cfg.minBytes) return { counted: false, tripped: false };
     const w = this.getOrCreate(keyId, now, cfg.windowMs);
     const minMinute = cutoffMinute(now, cfg.windowMs);
     const nowMinute = rpmWindowStart(now);

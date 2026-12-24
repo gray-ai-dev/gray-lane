@@ -202,7 +202,7 @@ export class ModelApiRun implements ApiRunCore {
   attemptsAllowedCount: number | null = null;
   clientRetrying: boolean | null = null;
   retryStop: Stop | null = null;
-  readonly skippedRoutes: { endpointId: string; reason: string }[] = [];
+  readonly skippedRoutes: { endpointId: string; reason: string; protocol?: Protocol }[] = [];
   /** The candidates the record names (inference.ts `routingCandidates`): the formula's, in the plan's order. */
   routingCandidates: CandidateRecord[] = [];
   /** Why the plan's head is first (`routing_head_reason`): the plan's reason, as inference.ts records it. */
@@ -226,7 +226,7 @@ export class ModelApiRun implements ApiRunCore {
   readonly pattern: Pattern;
   /** The age of the ranking base its ranking read, null unmeasured, and its routes' shards' refusals (inference.ts). */
   rankingBaseAgeMs: number | null = null;
-  readonly routeRefusals: { endpointId: string; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[] = [];
+  readonly routeRefusals: { endpointId: string; protocol?: Protocol; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[] = [];
   /** What the latest ranking read (routes.ts `rankedWith`), which an attempt it chose carries to its dispatch's point. */
   rankedRead: { readonly ageMs: number | null; readonly spanMs: number | null } = { ageMs: null, spanMs: null };
   /** The estimates its rankings read of their routes, by rank key (inference.ts `RoutingState.estimates`, r29). */
@@ -268,6 +268,8 @@ export class ModelApiRun implements ApiRunCore {
   preferenceRecord: PreferenceFacts | null = null;
   /** Which setting level(s) (`request`, `key`, `workspace`) enabled each customer-facing restriction. */
   preferenceSettingSources: PreferenceSettingSources = EMPTY_PREFERENCE_SETTING_SOURCES;
+  /** True when `preference.ignore` left exactly one eligible supplier (2026-12-23 anti-griefing). */
+  ignoreSingleSupplier = false;
   /** The suppliers admission steered the request away from (`Plan::steered`). */
   steeredAway: ReadonlyMap<string, AccountBlock> = new Map();
   /** The probe the plan leased for its head, else the first attempt's when the shard granted it a probe permit. */

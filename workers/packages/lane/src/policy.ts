@@ -44,6 +44,13 @@
  * ChatGPT's Codex backend refuses a string `input` (400 "Input must be a list"). The entry names v3 only on a request
  * that needs the op, a Codex route's Responses request whose `input` is a string, and declares every op of that request
  * in it; every other request names v1 or v2 as before, so its bytes and events do not change.
+ *
+ * `gray-lane-rewrites-v4` (`gray-lane-rewrites-v4.json`, `GRAY_LANE_REWRITES_V4`) is v3 with `{op: "remove_member",
+ * path: "/service_tier"}` on `open_ai_chat` and `open_ai_responses`. When a client sends `service_tier: "priority"` and
+ * Gray routes it to a dedicated accelerated endpoint (an offer with `tier: "fast"` or `tier: "priority"` rather than a
+ * native `service_tiers` table), the entry strips `/service_tier` before forwarding so upstreams serving a dedicated
+ * fast model do not reject the field. The entry names v4 only on a request that removes `/service_tier`, declaring every
+ * op of that request in v4; every other request keeps v1, v2, or v3 unchanged.
  */
 import { toJsonString, type Json } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
@@ -300,12 +307,43 @@ export const GRAY_LANE_REWRITES_V3_TEXT: LaneRewritePolicy = validateRewritePoli
   protocols: Object.fromEntries(LANE_PROTOCOLS.map((protocol) => [protocol, GRAY_LANE_REWRITES_V3.protocols[protocol]])),
 });
 
+const RAW_POLICY_V4: unknown = {
+  id: "gray-lane-rewrites-v4",
+  version: 4,
+  protocols: {
+    ...(RAW_POLICY_V3 as { readonly protocols: Record<string, unknown> }).protocols,
+    open_ai_chat: [
+      ...((RAW_POLICY_V3 as { readonly protocols: Record<string, readonly unknown[]> }).protocols.open_ai_chat ?? []),
+      { op: "remove_member", path: "/service_tier" },
+    ],
+    open_ai_responses: [
+      ...((RAW_POLICY_V3 as { readonly protocols: Record<string, readonly unknown[]> }).protocols.open_ai_responses ?? []),
+      { op: "remove_member", path: "/service_tier" },
+    ],
+  },
+};
+
+/** gray-lane-rewrites-v4: v3, and `remove_member /service_tier` on Chat and Responses (dedicated accelerated routes). */
+export const GRAY_LANE_REWRITES_V4: LaneRewritePolicyV2 = validateRewritePolicyV2(RAW_POLICY_V4);
+
+/** `declared_in` of every event v4 allows. */
+export const GRAY_LANE_REWRITES_V4_ID = "gray-lane-rewrites-v4" as const;
+if (GRAY_LANE_REWRITES_V4.id !== GRAY_LANE_REWRITES_V4_ID) throw new LaneError("lane/policy", "gray-lane-rewrites-v4's id");
+
+/** v4's rules for the lane's three text APIs as a policy of v1's shape. */
+export const GRAY_LANE_REWRITES_V4_TEXT: LaneRewritePolicy = validateRewritePolicy({
+  id: GRAY_LANE_REWRITES_V4.id,
+  version: GRAY_LANE_REWRITES_V4.version,
+  protocols: Object.fromEntries(LANE_PROTOCOLS.map((protocol) => [protocol, GRAY_LANE_REWRITES_V4.protocols[protocol]])),
+});
+
 /**
- * The text-API policy a list of ops is replayed under: the one they all name (v2 or v3), else v1. An op that names
+ * The text-API policy a list of ops is replayed under: the one they all name (v2, v3, or v4), else v1. An op that names
  * another id than the one chosen fails its replay (`replayForwarded` holds each event to `policy.id`), so a list that
  * mixes ids, or names an id this package does not carry, fails rather than being read under a guess.
  */
 export function textPolicyOf(ops: readonly { readonly declared_in: string }[]): LaneRewritePolicy {
+  if (ops.length > 0 && ops.every((op) => op.declared_in === GRAY_LANE_REWRITES_V4_ID)) return GRAY_LANE_REWRITES_V4_TEXT;
   if (ops.length > 0 && ops.every((op) => op.declared_in === GRAY_LANE_REWRITES_V3_ID)) return GRAY_LANE_REWRITES_V3_TEXT;
   if (ops.length > 0 && ops.every((op) => op.declared_in === GRAY_LANE_REWRITES_V2_ID)) return GRAY_LANE_REWRITES_V2_TEXT;
   return GRAY_LANE_REWRITES_V1;

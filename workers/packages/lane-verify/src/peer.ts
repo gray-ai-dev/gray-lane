@@ -23,6 +23,9 @@ import type { Json } from "@gray/json";
 import { readUnverifiedBootClaims, verifyAttestation, type AttestationVerification, type QuoteVerifier, type VerifyCheck } from "./attestation.ts";
 import { osImageProvenance, readReleaseListText, releaseListAt, type ReleaseEntry } from "./release-list.ts";
 
+/** For a reader of a report already verified, which takes its release from it (gateway lane/peer-withheld.ts). */
+export { readReleaseListText, readUnverifiedBootClaims };
+
 /** Which compose a peer runs: `deploy/tee/compose.yaml` (an entry) or `compose.stack.yaml` (a stack VM). */
 export type PeerLayout = "default" | "stack";
 

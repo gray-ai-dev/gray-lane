@@ -106,6 +106,57 @@ export function speedSampled(caller: { readonly modelCheck: boolean }, preferenc
   return preference.only.length === 0 && preference.order.length === 0 && preference.ignore.length === 0 && preference.narrowedBy.length === 0 && preference.maxPrice === null;
 }
 
+/**
+ * Whether a customer request explicitly pinned or ordered its routes (`only`, a layered allow list or `model@<ref>`
+ * selector in `narrowedBy`, `order`, or `ignore` leaving exactly one supplier), excluding Gray's own model checks
+ * (`caller.modelCheck`).
+ *
+ * Anti-griefing (2026-12-23): a customer who steers requests to a single supplier or explicit route cannot use
+ * failures or declines on those requests to open its circuit breaker, delist it as declining, skew availability/ranking
+ * samples, or inflate isolate decline/soft-capacity pressure. Supplier account/rate-limit rests (`restRoute`) still
+ * file whoever asked so unpinned customers do not hit a dead or empty account. Ordinary multi-supplier `ignore`,
+ * unrelated `ignore`, cross-band fallback, `max_price` alone, and Gray's own model checks are not pinned here.
+ */
+export function pinnedByCustomer(
+  caller: { readonly modelCheck: boolean },
+  preference: { readonly only: readonly unknown[]; readonly order: readonly unknown[]; readonly narrowedBy: readonly unknown[]; readonly ignore?: readonly unknown[] },
+  ignoreSingleSupplier = false,
+): boolean {
+  if (caller.modelCheck) return false;
+  return (
+    preference.only.length > 0 ||
+    preference.narrowedBy.length > 0 ||
+    preference.order.length > 0 ||
+    ((preference.ignore?.length ?? 0) > 0 && ignoreSingleSupplier)
+  );
+}
+
+/**
+ * Whether `preference.ignore` actively excluded at least one otherwise-eligible supplier and left exactly one
+ * supplier (2026-12-23 anti-griefing).
+ *
+ * Shared by both text inference (`serve-model.ts` -> `admission.ts`) and non-text model APIs (`apis/intake.ts`):
+ * - An `ignore` list that excludes nothing (e.g. an unrelated supplier on a 1-supplier model) returns `false`.
+ * - An `ignore` list that leaves 2+ suppliers across all eligible routes/bands returns `false`.
+ * - Returns `true` only when `eligibleBeforeIgnore` spans >= 2 distinct suppliers and `preference.admits(...)`
+ *   narrows it to exactly 1 distinct supplier.
+ */
+export function ignoreNarrowedToSingleSupplier<R extends { readonly operator: string }>(
+  preference: { readonly ignore: readonly unknown[]; readonly admits: (provider: string, supplier: string) => boolean },
+  eligibleBeforeIgnore: readonly R[],
+  refs: (route: R) => readonly [string, string],
+): boolean {
+  if (preference.ignore.length === 0 || eligibleBeforeIgnore.length === 0) return false;
+  const beforeSuppliers = new Set<string>();
+  const afterSuppliers = new Set<string>();
+  for (const route of eligibleBeforeIgnore) {
+    beforeSuppliers.add(route.operator);
+    const [provider, supplier] = refs(route);
+    if (preference.admits(provider, supplier)) afterSuppliers.add(route.operator);
+  }
+  return beforeSuppliers.size > 1 && afterSuppliers.size === 1;
+}
+
 /** The output tokens an answer may take: what the hold covers (at most the largest window when nothing bounds it), plus the endpoints' allowance, per candidate. */
 export function answerTokens(sizing: Sizing, routes: readonly Route[], snapshot: GatewaySnapshot, model: string, candidates: number): bigint {
   const allowance = outputOverhead(routes);

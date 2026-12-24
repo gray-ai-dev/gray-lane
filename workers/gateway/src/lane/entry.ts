@@ -775,7 +775,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
       ...(vault === null ? {} : { vault }),
       // ER7: one bounded GetKey before the first answer; a failure serves on a random key and retries (`LaneAffinityKey`).
       // The persisted receipts' key comes from the same guest agent (docs/design/persisted-receipts.md section 2).
-      ...(affinity === null ? {} : { affinity, continuation: affinity, receiptsKey: affinity }),
+      ...(affinity === null ? {} : { affinity, continuation: affinity, cacheScope: affinity, receiptsKey: affinity }),
     }).then(
       (state) => {
         if (bootKey === key) bootedState = state;
@@ -1699,6 +1699,7 @@ async function serveLane(request: Request, env: LaneGatewayEnv, ctx: ExecutionCo
   // ER7: an affinity key whose GetKey failed at boot is derived again behind requests when its retry is due.
   if (state.affinity.source === "boot") ctx.waitUntil(state.affinity.tick());
   if (state.continuation.source === "boot") ctx.waitUntil(state.continuation.tick());
+  if (state.cacheScope.source === "boot") ctx.waitUntil(state.cacheScope.tick());
   // The persisted receipts' key, when its GetKey failed at boot, the same way (`LaneReceiptKey`).
   if (state.receiptsKey.source === "none") ctx.waitUntil(state.receiptsKey.tick());
   const persister = missing.length === 0 ? receiptPersisterOf(state, env, cfg, identity) : null;
@@ -1824,7 +1825,8 @@ async function route(
   if (path.startsWith(RECEIPTS_PATH)) {
     const persisted = receiptPersisters.get(state) ?? null;
     const knownKey = receiptKeyCheck(request, env, cfg, state, ctx, peers, entryReplica);
-    return serveReceipt(request, { receipts: state.receipts, keysetDigest: state.keysetDigest, followUpMs: cfg.peerFollowUpMs, clock: state.now, persisted, knownKey, ctx }, path.slice(RECEIPTS_PATH.length));
+    const namesStackRelease = peers === null ? undefined : (composeHash: string) => peers.registry.namesStackRelease(composeHash);
+    return serveReceipt(request, { receipts: state.receipts, keysetDigest: state.keysetDigest, followUpMs: cfg.peerFollowUpMs, clock: state.now, persisted, knownKey, ctx, ...(namesStackRelease === undefined ? {} : { namesStackRelease }) }, path.slice(RECEIPTS_PATH.length));
   }
   if (path.startsWith(SESSIONS_PATH)) {
     if (state.stack !== null) return unmatched(request, cfg, url, path);

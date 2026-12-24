@@ -167,6 +167,8 @@ export function chatFor(caps: RouteCapabilities, stream: boolean): ModeCapabilit
 export interface RouteRecord {
   /** The route's public tag (routing.rs `RouteTag`), when its supplier sells under its own name; absent: none. */
   readonly tag?: RouteTag;
+  /** Handle-free opt-in route tier (`"fast"`, `"priority"`, etc.) from the active offer; absent for standard routes. */
+  readonly tier?: string;
   readonly endpointId: string;
   /**
    * The endpoint's credential generation and configuration fingerprint: with the mapping's model and API, the
@@ -214,6 +216,8 @@ export interface RouteRecord {
   readonly trafficUntil?: number;
   /** True when live route availability marks this route down, or its model check holds it (`GatewayRouteRecord.availabilityDown`). */
   readonly availabilityDown?: true;
+  /** True when the route is failing but kept serving (`GatewayRouteRecord.availabilityFailing`); only `healthyPriceAnchors` reads it. */
+  readonly availabilityFailing?: true;
   /** True when the route's model check holds it (`GatewayRouteRecord.modelCheckHeld`); `availabilityDown` is then set too. */
   readonly modelCheckHeld?: true;
   /**
@@ -394,7 +398,7 @@ export interface GatewaySnapshot {
    * (@gray/snapshot `GatewayView.published`), which customer orders are settled against (preference.ts
    * `layeredOver`). Absent (a test's own snapshot): the routes' own.
    */
-  readonly published?: readonly (readonly [provider: string, supplier: string, tiered?: boolean])[];
+  readonly published?: readonly (readonly [provider: string, supplier: string, tiered?: string | boolean, tier?: string | null])[];
   /**
    * The (model, API) pairs a `lane_relay` route serves at Gray's confidential VM, with when the last of them stops
    * serving (ms), by @gray/snapshot `laneServedKey` (`GatewayView.laneServed`; inference.rs `Snapshot.lane_served`): the
@@ -966,8 +970,13 @@ export interface SnapshotTiming {
   readonly checkMs: number;
   /** CONFIG_MAX_AGE_MS: a copy older than this is refused. */
   readonly maxAgeMs: number;
-  /** CONFIG_ALERT_AGE_MS: a copy older than this is still served, and said in an alert. */
+  /** CONFIG_ALERT_AGE_MS: freshness age for `result().stale` and ranking base (untouched 60 s default). */
   readonly alertAgeMs: number;
+  /**
+   * CONFIG_STALE_PAGE_AGE_MS: copy age past which `snapshot_stale` pages (180 s default via `snapshotTiming`).
+   * Absent: falls back to `alertAgeMs` for callers that construct a bare `SnapshotTiming`.
+   */
+  readonly stalePageAgeMs?: number;
   /**
    * The longest a request waits for the snapshot when its caller does not say (`read`, `confirm`): REQUEST_PRE_BUDGET_MS
    * (`snapshotTiming`), the phase the read and an unknown key's confirmation belong to (docs/request-path-availability.md
@@ -1027,6 +1036,7 @@ export function snapshotTiming(cfg: GatewayConfig, options?: { readonly lane?: b
     checkMs: cfg.configVersionCheckMs,
     maxAgeMs: cfg.configMaxAgeMs,
     alertAgeMs: cfg.configAlertAgeMs,
+    stalePageAgeMs: cfg.configStalePageAgeMs,
     waitMs: cfg.requestPreBudgetMs,
     hedgeMs: cfg.configHedgeMs,
     checkMaxMs,
@@ -1043,7 +1053,8 @@ const rankingConfigs = new WeakMap<GatewayConfig, RankingConfig>();
 /** A line of the request path's log; an alert is `{"level":"alert",...}` on console.error (Workers Logs), as media.ts `alert` writes it. */
 export type SnapshotLog = (event: Record<string, unknown>) => void;
 
-const consoleLog: SnapshotLog = (event) => emitStructuredLog(event, { stream: event.level === "alert" ? "error" : "warn" });
+const consoleLog: SnapshotLog = (event) =>
+  emitStructuredLog(event, { stream: event.level === "alert" ? "error" : event.level === "info" ? "log" : "warn" });
 
 /**
  * A read of the copy. `stale`: the copy is older than CONFIG_ALERT_AGE_MS (still served); a route
@@ -1159,8 +1170,11 @@ export class SnapshotCache {
   private confirmingId = 0;
   /** Counts the `reset`s, so a check started before one changes nothing after it (`take`). */
   private generation = 0;
-  /** What the alerts have said of the copy's age since a copy within CONFIG_ALERT_AGE_MS was last read: nothing, stale, expired. */
-  private said: "nothing" | "stale" | "expired" = "nothing";
+  /** What the alerts have said of the copy's age, keyed by the `refreshedAt` paged so a newer copy closes that exact key. */
+  private said:
+    | { readonly kind: "nothing" }
+    | { readonly kind: "stale"; readonly refreshedAt: number }
+    | { readonly kind: "expired"; readonly refreshedAt: number; readonly staleSaid: boolean } = { kind: "nothing" };
   private readonly log: SnapshotLog;
   /**
    * The isolate's ranking base (ranking-base.ts): the ranking feed's changes ride the checks no request waits for (r30
@@ -1586,36 +1600,64 @@ export class SnapshotCache {
 
   /**
    * The age a check is judged by (`AgeJudgement`): the one whose crossing would be said next,
-   * CONFIG_ALERT_AGE_MS until the copy was said stale, then CONFIG_MAX_AGE_MS; none once it was said
-   * expired (nothing more is said until a copy within the alert age comes), nor while the copy itself
-   * is within that age (no answer moves a copy back, `take`, so none could make it be said).
+   * CONFIG_STALE_PAGE_AGE_MS (falling back to CONFIG_ALERT_AGE_MS) until the copy was said stale, then
+   * CONFIG_MAX_AGE_MS; none once it was said expired (nothing more is said until a newer copy comes),
+   * nor while the copy itself is within that age (no answer moves a copy back, `take`, so none could make it be said).
    */
   private judgement(timing: SnapshotTiming, now: number): AgeJudgement | undefined {
-    if (this.said === "expired") return undefined;
-    const ageMs = this.said === "stale" ? timing.maxAgeMs : timing.alertAgeMs;
+    if (this.said.kind === "expired") return undefined;
+    const pageAgeMs = timing.stalePageAgeMs ?? timing.alertAgeMs;
+    const ageMs = this.said.kind === "stale" ? timing.maxAgeMs : pageAgeMs;
     if (this.copy !== null && now - this.refreshedAt <= ageMs) return undefined;
     return { now, ageMs };
   }
 
   /**
+   * Closes any `snapshot_stale` / `snapshot_expired` alert this isolate raised once it holds a strictly newer copy
+   * (`this.refreshedAt > this.said.refreshedAt`), using the exact `alert_key` it paged under.
+   */
+  private resolveSaidIfNewer(now: number): void {
+    if (this.said.kind === "nothing" || this.refreshedAt <= this.said.refreshedAt) return;
+    const prevRefreshedAt = this.said.refreshedAt;
+    const alerts: readonly ("snapshot_stale" | "snapshot_expired")[] =
+      this.said.kind === "stale"
+        ? ["snapshot_stale"]
+        : this.said.staleSaid
+          ? ["snapshot_stale", "snapshot_expired"]
+          : ["snapshot_expired"];
+    this.said = { kind: "nothing" };
+    const staleMs = Math.max(0, now - prevRefreshedAt);
+    for (const alert of alerts) {
+      this.log({
+        level: "info",
+        event: `${alert}_resolved`,
+        alert_key: snapshotAlertKey(alert, prevRefreshedAt),
+        version: this.copy?.version ?? 0,
+        refreshed_at: this.refreshedAt,
+        stale_ms: staleMs,
+      });
+    }
+  }
+
+  /**
    * The alerts on the copy's age, after a check (never on a read: an idle isolate's copy is old until its
-   * next check says otherwise): `snapshot_stale` once it is past CONFIG_ALERT_AGE_MS and still
-   * served, `snapshot_expired` once it is past CONFIG_MAX_AGE_MS. Each is said once; a copy within the
-   * alert age (the writer rebuilt again) clears both, so the next outage is said again. Each carries
-   * `alert_key`, the alert and the rebuild it is about (@gray/snapshot `snapshotAlertKey`): the same for
-   * every isolate of one outage and for ConfigDO's own alert, so the alerting pages once
-   * (docs/cloudflare-native/jobs.md section 1.4).
+   * next check says otherwise): `snapshot_stale` once it is past CONFIG_STALE_PAGE_AGE_MS (or `alertAgeMs`
+   * when omitted) and still served, `snapshot_expired` once it is past CONFIG_MAX_AGE_MS. Each is said once;
+   * as soon as a newer copy arrives, this isolate closes the alert key it paged (`resolveSaidIfNewer`), so the
+   * incident resolves even when ConfigDO's rebuild succeeded with zero failures.
    */
   private watch(timing: SnapshotTiming, now: number): void {
     if (this.copy === null) return;
+    this.resolveSaidIfNewer(now);
+    const pageAgeMs = timing.stalePageAgeMs ?? timing.alertAgeMs;
     const age = now - this.refreshedAt;
     const expired = age > timing.maxAgeMs;
-    if (!expired && age <= timing.alertAgeMs) {
-      this.said = "nothing";
-      return;
-    }
-    if (this.said === "expired" || (this.said === "stale" && !expired)) return;
-    this.said = expired ? "expired" : "stale";
+    if (!expired && age <= pageAgeMs) return;
+    if (this.said.kind === "expired" || (this.said.kind === "stale" && !expired)) return;
+    const staleSaid = this.said.kind === "stale";
+    this.said = expired
+      ? { kind: "expired", refreshedAt: this.refreshedAt, staleSaid }
+      : { kind: "stale", refreshedAt: this.refreshedAt };
     const event: SnapshotAlert = expired ? "snapshot_expired" : "snapshot_stale";
     this.log({
       level: "alert",
@@ -1624,7 +1666,7 @@ export class SnapshotCache {
       version: this.copy.version,
       refreshed_at: this.refreshedAt,
       age_ms: age,
-      alert_age_ms: timing.alertAgeMs,
+      alert_age_ms: pageAgeMs,
       max_age_ms: timing.maxAgeMs,
     });
   }
@@ -1780,6 +1822,8 @@ export class SnapshotCache {
         this.confirmedLocalAt = Math.max(this.confirmedLocalAt, localAt);
       }
     }
+    // Close any stale/expired alert this isolate raised as soon as it holds a newer copy (from a check, confirm or KV).
+    this.resolveSaidIfNewer(localAt);
     // The ranking feed's changes go to the base whatever the snapshot's version says (the base outlives versions), after
     // the snapshot: an answer the base cannot read leaves ranking unmeasured, never the snapshot behind (`apply` never throws).
     // True when it brought a ranking answer the base took.
@@ -1833,7 +1877,7 @@ export class SnapshotCache {
     this.confirmOutcome = "none";
     this.storing = null;
     this.storedAt = -Infinity;
-    this.said = "nothing";
+    this.said = { kind: "nothing" };
   }
 }
 

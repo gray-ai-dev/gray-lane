@@ -86,13 +86,13 @@ export interface EffectiveWorkspaceLimits {
 
 export type ParseResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string };
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
 
-function parseBoundedInt(value: unknown, field: string, min: number, max: number): ParseResult<number> {
+export function parseBoundedInt(value: unknown, field: string, min: number, max: number): ParseResult<number> {
   if (typeof value !== "number" || !Number.isSafeInteger(value)) {
     return { ok: false, error: `${field} must be an integer between ${min} and ${max}` };
   }
@@ -104,6 +104,11 @@ function parseBoundedInt(value: unknown, field: string, min: number, max: number
 
 const FORBIDDEN_MAP_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
+/** Why a map key is not a workspace id, or null. */
+export function workspaceIdProblem(id: string): string | null {
+  return FORBIDDEN_MAP_KEYS.has(id) || !WORKSPACE_ID_RE.test(id) ? "is not a valid workspace id" : null;
+}
+
 function parseOverrideMap(value: unknown, field: string, min: number, max: number): ParseResult<Readonly<Record<string, number>>> {
   if (!isPlainObject(value)) return { ok: false, error: `${field} must be a JSON object` };
   const keys = Object.keys(value);
@@ -112,9 +117,8 @@ function parseOverrideMap(value: unknown, field: string, min: number, max: numbe
   }
   const out: Record<string, number> = Object.create(null);
   for (const key of keys) {
-    if (FORBIDDEN_MAP_KEYS.has(key) || !WORKSPACE_ID_RE.test(key)) {
-      return { ok: false, error: `${field}.${key} is not a valid workspace id` };
-    }
+    const problem = workspaceIdProblem(key);
+    if (problem !== null) return { ok: false, error: `${field}.${key} ${problem}` };
     const parsed = parseBoundedInt(value[key], `${field}.${key}`, min, max);
     if (!parsed.ok) return parsed;
     out[key] = parsed.value;
@@ -312,7 +316,7 @@ export interface WorkspaceLimitsKvReader {
   get(key: string, type: "text"): Promise<string | null>;
 }
 
-export interface WorkspaceLimitsCacheOptions {
+export interface KvOverrideCacheOptions {
   /** JSON parser injected by the caller (Workers pass `parsePlain` from `@gray/json`). */
   readonly parseJson: (text: string) => unknown;
   readonly ttlMs?: number;
@@ -323,22 +327,26 @@ export interface WorkspaceLimitsCacheOptions {
 }
 
 /**
- * Isolate-local 15-second TTL cache over `SNAPSHOT_KV` key `workspace-limits:v1`.
+ * Isolate-local 15-second TTL cache over one operator document in `SNAPSHOT_KV`.
  *
  * Each stale read executes inside the caller's own `IoContext` (never shares an in-flight KV promise across
- * workerd requests) and fails open to `null` (env defaults) on missing key, corrupt JSON, timeout, or KV error.
+ * workerd requests) and fails open to `null` (no override) on missing key, corrupt JSON, timeout, or KV error.
  */
-export class WorkspaceLimitsCache {
+export class KvOverrideCache<T> {
+  private readonly key: string;
+  private readonly parse: (raw: unknown) => ParseResult<T>;
   private readonly parseJson: (text: string) => unknown;
   private readonly ttlMs: number;
   private readonly errorTtlMs: number;
   private readonly readTimeoutMs: number;
   private readonly clock: () => number;
-  private readonly onError?: WorkspaceLimitsCacheOptions["onError"];
-  private cached: WorkspaceLimitsOverride | null = null;
+  private readonly onError?: KvOverrideCacheOptions["onError"];
+  private cached: T | null = null;
   private expiresAt = -Infinity;
 
-  constructor(options: WorkspaceLimitsCacheOptions) {
+  constructor(key: string, parse: (raw: unknown) => ParseResult<T>, options: KvOverrideCacheOptions) {
+    this.key = key;
+    this.parse = parse;
     this.parseJson = options.parseJson;
     this.ttlMs = options.ttlMs ?? WORKSPACE_LIMITS_CACHE_TTL_MS;
     this.errorTtlMs = options.errorTtlMs ?? WORKSPACE_LIMITS_ERROR_CACHE_TTL_MS;
@@ -347,7 +355,7 @@ export class WorkspaceLimitsCache {
     this.onError = options.onError;
   }
 
-  async read(kv: WorkspaceLimitsKvReader | undefined): Promise<WorkspaceLimitsOverride | null> {
+  async read(kv: WorkspaceLimitsKvReader | undefined): Promise<T | null> {
     if (kv === undefined) return null;
     const now = this.clock();
     if (now < this.expiresAt) return this.cached;
@@ -355,7 +363,7 @@ export class WorkspaceLimitsCache {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const text = await Promise.race<string | null>([
-        kv.get(WORKSPACE_LIMITS_KV_KEY, "text"),
+        kv.get(this.key, "text"),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("kv_read_timeout")), this.readTimeoutMs);
         }),
@@ -374,7 +382,7 @@ export class WorkspaceLimitsCache {
         this.onError?.("corrupt", "malformed JSON");
         return null;
       }
-      const parsed = parseWorkspaceLimitsOverride(raw);
+      const parsed = this.parse(raw);
       if (!parsed.ok) {
         this.cached = null;
         this.expiresAt = this.clock() + this.errorTtlMs;
@@ -399,5 +407,12 @@ export class WorkspaceLimitsCache {
   reset(): void {
     this.cached = null;
     this.expiresAt = -Infinity;
+  }
+}
+
+/** The cache over `workspace-limits:v1`: a missing or unreadable document leaves the env defaults. */
+export class WorkspaceLimitsCache extends KvOverrideCache<WorkspaceLimitsOverride> {
+  constructor(options: KvOverrideCacheOptions) {
+    super(WORKSPACE_LIMITS_KV_KEY, parseWorkspaceLimitsOverride, options);
   }
 }

@@ -38,7 +38,7 @@ import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registered
 import { noProvider, resolveAnthropicBareModel, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
 import { CLIENT_NOT_ACCEPTED, rankDetailed, regionMatches, releaseOutdated, withinMaxPrice, type Route } from "../routes.ts";
-import { routeServes, takesTraffic, snapshotTiming, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
+import { routeServes, takesTraffic, snapshotTiming, type GatewaySnapshot, type KeyRecord, type RouteRecord } from "../snapshot.ts";
 import { handlesInBody, handlesInSpan, siteMember } from "../tool-ids.ts";
 import { NO_TRANSLATION, translationRules } from "../translate.ts";
 import { runRoute } from "./attempts.ts";
@@ -177,7 +177,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   }
   // The request's own parameters alone: an API key's stored default names no mode (r21), whatever r20 stored in it.
   const routingParams = resolveRoutingParams(routed.request, snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY);
-  const basePreference = routed.preference.withRoutingExplicit(routingParams.explicit);
+  const basePreference = routed.preference;
 
   run.admission = "parse";
   const geminiPath = run.protocol === "gemini" && run.pathModel !== null ? `/v1beta/models/${run.pathModel}:countTokens` : "";
@@ -187,12 +187,13 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   }
   const tagged = takeTags(snapshot, rawTarget, []);
   if (!tagged.ok) {
-    return renderError(run, unreadablePreference(tagged.code), "preference");
+    return renderError(run, unreadablePreference(tagged.code, tagged.message), "preference");
   }
+  const isNitro = tagged.nitro?.[0] === true;
   const model = resolveAnthropicBareModel(snapshot, run.protocol, tagged.model);
   const tag = tagged.tags[0] ?? null;
   run.model = model;
-  if (run.protocol === "anthropic_messages" && model !== rawTarget) {
+  if (run.protocol !== "gemini" && model !== rawTarget) {
     setMember(value, "model", model);
   }
 
@@ -250,7 +251,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
 
   // 7. Layer preferences & verifiable checks.
   run.admission = "preference";
-  const layered = layeredOver(snapshot, key.routing ?? null, key.workspaceId, basePreference, model, tag);
+  const layered = layeredOver(snapshot, key.routing ?? null, key.workspaceId, basePreference.withTierOptIn(isNitro ? "nitro" : "none"), model, tag);
   if (!layered.ok) {
     return renderError(run, unreadableDefault(layered.code), "preference");
   }
@@ -386,7 +387,18 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     if (clientPolicyExcludedAll) {
       return renderError(run, new ApiError(400, CLIENT_NOT_ACCEPTED), "routes");
     }
-    return renderError(run, unrouted(snapshot, canonical, run.protocol, now, false, NO_TRANSLATION, preference, undefined, { scope: key.models, feeBps: cfg.platformFeeBps }), "routes");
+    const withinCeiling = (r: RouteRecord) => {
+      const priced = generationPriceOf(r.quote, cfg.platformFeeBps, now);
+      return priced !== undefined && withinMaxPrice(preference.maxPrice, priced.rate, billed);
+    };
+    const pausedServes = (r: RouteRecord, reached: boolean) =>
+      reached &&
+      tierAdmitted(preference, r) &&
+      clientAdmitted(run.client.client, r.acceptedClients) &&
+      regionMatches(workspaceRegion, r.serviceRegion) &&
+      retainAdmitted(preference, registeredOf(snapshot), [r], refsOf, trustedRoute({ atLane: run.lane !== null, nowMs: now }, preference.trustedHosts), unverifiable(run.lane !== null, false)).ok &&
+      withinCeiling(r);
+    return renderError(run, unrouted(snapshot, canonical, run.protocol, now, false, NO_TRANSLATION, preference, cfg.laneVideoV25Wire, { scope: key.models, feeBps: cfg.platformFeeBps }, undefined, pausedServes), "routes");
   }
 
   // 11. Main Gateway tool-call ID resolution.

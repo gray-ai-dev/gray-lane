@@ -123,7 +123,7 @@ export function firstChoiceShares(input: UtilityInput): ReadonlyMap<string, numb
   if (outcome.kind !== "passed") return shares;
   const group = meterGroups(outcome.alive, scored).find((routes) => routes.length > 0);
   if (group === undefined) return shares;
-  const groupBand = band(group, scored, input.policy, bandCongestionOf(input), input.clientProtocol);
+  const groupBand = band(group, scored, input.policy, bandCongestionOf(input), input.clientProtocol, input.nitro === true);
   const computed = groupFirstChoiceShares(groupBand, scored, input.policy, pastFloor, input.clientProtocol);
   for (const [i, share] of computed) shares.set(scored[i]!.route.key, share);
   return shares;
@@ -151,7 +151,7 @@ export function presetStanding(input: UtilityInput, subject: string): StandingRe
   const unscored: StandingResult = { state: "behind", share: 0, behind: null, price_cut_to_enter: null, share_on_entry: null, excluded_by: null };
   // Never first while a token-priced route passes, whatever its price, and not compared with that group.
   if (own.facts.unit && tokens.length > 0) return unscored;
-  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled), modeled.clientProtocol);
+  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled), modeled.clientProtocol, modeled.nitro === true);
   const base: StandingResult = { ...unscored, behind: Math.exp(groupBand.lnMax - own.lnU) - 1 };
   const shares = groupFirstChoiceShares(groupBand, scored, modeled.policy, pastFloor, modeled.clientProtocol);
   const ownShare = shares.get(s) ?? 0;

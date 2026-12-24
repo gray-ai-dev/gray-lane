@@ -7,8 +7,10 @@ import type { ImageUsageUnsplit } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { type MediaRates as HoldMediaRates, tokenRates } from "@gray/holds";
 import { type Json, get, isObject } from "@gray/json";
-import { accrualId, evidenceHash } from "@gray/ledger-keys";
-import { type Protocol, type Settlement, HOSTED_TOOL_NAMES, UNFINISHED_EMPTY, attachHostedToolCallsToRawUsage, buildNativeUsageObject, clampTokensToBound, gateReasoningTokens, outputModalities, reasoningTokens, resolveAppliedServiceTier, tokenSides, type ResponseBillingMeta } from "@gray/protocol";
+import { accrualId, evidenceHash, type EvidenceServiceTier } from "@gray/ledger-keys";
+import { type Protocol, type ServiceTierName, type Settlement, HOSTED_TOOL_NAMES, UNFINISHED_EMPTY, attachHostedToolCallsToRawUsage, buildNativeUsageObject, clampTokensToBound, gateReasoningTokens, outputModalities, reasoningTokens, resolveAppliedServiceTier, tokenSides, type ResponseBillingMeta } from "@gray/protocol";
+import { isNitroRouteTier } from "@gray/routing";
+import { routeTierOf } from "@gray/snapshot";
 import { logDeliveredSettleFailed, logWithheld, overloadedBackgroundTiming, resolveWithheld, waitOverloadedDelay, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
 import { evidenceFor, generationMediaEvidence, judgeEvidence } from "../evidence.ts";
 import {
@@ -23,7 +25,8 @@ import {
   priced,
   usageCounters as countersOfUsage,
 } from "../image-usage.ts";
-import { chargeSidesMismatch, customerTextRates, effectiveSupplierQuote, generationPriceOf, pricesModalities, quoteLongContextThreshold, quoteTextRates, recordedSides, safeAmount, toolChargeOf, toolPricesOf, usageCost, usageCostParts, type TokenSides } from "../money.ts";
+import { chargeSidesMismatch, customerTextRates, effectiveSupplierQuote, generationPriceOf, pricesModalities, priorityRouteKind, quoteLongContextThreshold, quoteTextRates, recordedSides, safeAmount, toolChargeOf, toolPricesOf, usageCost, usageCostParts, type TokenSides } from "../money.ts";
+import type { SupplierQuote } from "../snapshot.ts";
 import type { SettleCode, SettleOutcome } from "../relay.ts";
 import { ERROR_DETAIL_BYTES, FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, MODEL_CHECK, bounded, type FreeReason } from "../sinks.ts";
 import { usageRefusalEvent, type UsageOutcome } from "../usage-refusal.ts";
@@ -42,6 +45,34 @@ export const MODEL_REFUSED = "model_refused";
 
 /** The ledger's largest amount (i64): what a model check's usage may cost, since nothing was held to bound it. */
 export const LEDGER_MAX = (1n << 63n) - 1n;
+
+/**
+ * Resolves both:
+ * - `quoteTier`: which `quote.serviceTiers` sub-table prices this answer (`null` for standard routes AND for dedicated
+ *   `tier: "fast" | "priority"` routes, whose base approved offer quote already carries the accelerated rate — never
+ *   double-applying a tier lookup), and
+ * - `servedTier`: the authoritative tier recorded on billing evidence (`FinalizationEvidence.service_tier`), customer
+ *   receipts (`BillingReceipt.service_tier`), and response headers (`x-gray-service-tier`).
+ */
+function resolveSettledServiceTier(
+  route: { readonly auth?: string; readonly tier?: string | null; readonly tag?: { readonly tier: string | null } | null; readonly quote: SupplierQuote },
+  requestedTier: ServiceTierName | null,
+  reportedTier: string | null,
+  isPrivatePool = false,
+): { readonly quoteTier: ServiceTierName | null; readonly servedTier: EvidenceServiceTier | null } {
+  if (priorityRouteKind(route, requestedTier) === "dedicated_tier") {
+    return { quoteTier: null, servedTier: "priority" };
+  }
+  const quoteTier = resolveAppliedServiceTier(requestedTier, reportedTier);
+  if (quoteTier !== null) return { quoteTier, servedTier: quoteTier };
+  if (!isPrivatePool) {
+    const routeTier = routeTierOf(route);
+    if (isNitroRouteTier(routeTier)) {
+      return { quoteTier: null, servedTier: routeTier };
+    }
+  }
+  return { quoteTier: null, servedTier: null };
+}
 
 /** What settle.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface SettleRun extends HoldRun, AttemptRun {
@@ -251,19 +282,20 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
       { settleFields: built.settleFields, metaPlatformFeeBps: built.metaPlatformFeeBps },
     );
   }
-  const appliedTier = resolveAppliedServiceTier(run.settlement.pricingFeatures.serviceTier, billingMeta?.reportedTier ?? null);
+  const { quoteTier, servedTier } = resolveSettledServiceTier(route.record, run.settlement.pricingFeatures.serviceTier, billingMeta?.reportedTier ?? null, run.facts.privatePoolId !== null);
+  run.settlement.servedServiceTier = servedTier;
   let tokens = settlement.tokens;
   let effectiveRawUsage = rawUsage;
   // Charged at the client's cap (OUTPUT_OVERRUN charge_limit): the evidence keeps the usage the upstream reported and
   // states the cap it was billed at (`output_cap`), which the ledger accepts only for exactly that difference.
   const outputCap = "cappedFrom" in settlement ? tokens.output : undefined;
   const pricedAtMs = pricedAtMsOf(run);
-  const lcThreshold = quoteLongContextThreshold(route.record.quote, appliedTier, pricedAtMs);
+  const lcThreshold = quoteLongContextThreshold(route.record.quote, quoteTier, pricedAtMs);
   // B3: an estimated/counted input token count must NEVER trigger the long-context pricing tier.
   const allowLongContext = !estimatedInput;
   const feeBps = run.facts.privatePoolFeeBps ?? run.deps.cfg.platformFeeBps;
   let appliedLongContext = allowLongContext && lcThreshold !== undefined && tokens.input > BigInt(lcThreshold);
-  let rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext, pricedAtMs);
+  let rawEffQuote = effectiveSupplierQuote(route.record.quote, quoteTier, appliedLongContext, pricedAtMs);
   let effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, tokens.cache_write_1h);
   let priced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps, pricedAtMs);
   if (effQuote === undefined || priced === undefined) {
@@ -345,7 +377,7 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
     tokens = clamped;
     effectiveRawUsage = clampedRaw;
     appliedLongContext = allowLongContext && lcThreshold !== undefined && tokens.input > BigInt(lcThreshold);
-    rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext, pricedAtMs);
+    rawEffQuote = effectiveSupplierQuote(route.record.quote, quoteTier, appliedLongContext, pricedAtMs);
     effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, tokens.cache_write_1h);
     priced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps, pricedAtMs);
     if (effQuote === undefined || priced === undefined) return clampFailed("effective tier price unavailable after hold clamping");
@@ -394,7 +426,7 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
       rawUsage: evidenceRawUsage,
       quoteOverride: effQuote,
       rateOverride: priced.rate,
-      ...(appliedTier !== null ? { serviceTier: appliedTier } : {}),
+      ...(servedTier !== null ? { serviceTier: servedTier } : {}),
       ...(appliedLongContext ? { longContext: true } : {}),
       ...(activeTools.length > 0 ? { toolCalls, supplierToolPrices, customerToolPrices } : {}),
       ...(capped.length > 0 ? { toolCallMaxUses: toolMaxUses } : {}),
@@ -457,6 +489,7 @@ export function answeredUsage(run: SettleRun, a: Answering, attempt: Attempt, us
     m.kind !== "malformed" &&
     (m.kind === "reported" ? m.image === 0n && m.audio === 0n : !a.nonTextOutput);
   attempt.gateReasoning = gateReasoningTokens(run.upstreamProtocol, rawUsage);
+  if ((attempt.gateReasoning ?? 0n) > 0n) run.facts.responseReasoning = true;
   if (attempt.textOnly && attempt.multiCandidate !== true && Number.isSafeInteger(input) && Number.isSafeInteger(cacheRead) && cacheRead >= 0 && input >= cacheRead) attempt.estInput = [input - cacheRead, cacheRead];
   const reasoning = reasoningTokens(run.upstreamProtocol, rawUsage);
   if (reasoning !== undefined && reasoning <= BigInt(Number.MAX_SAFE_INTEGER)) run.facts.reasoningTokens = Number(reasoning);
@@ -644,14 +677,15 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
   let read = countersOfUsage(protocol, raw, route.rate.media, attempt.answeredImage === true && !earlyDisconnectPartial, policy);
   if (!read.ok) return finishFailed(run, attempt, read.error, rawUsage);
   let counters = read.counters;
-  const appliedTier = resolveAppliedServiceTier(run.settlement.pricingFeatures.serviceTier, billingMeta?.reportedTier ?? null);
+  const { quoteTier, servedTier } = resolveSettledServiceTier(route.record, run.settlement.pricingFeatures.serviceTier, billingMeta?.reportedTier ?? null, run.facts.privatePoolId !== null);
+  run.settlement.servedServiceTier = servedTier;
   const pricedAtMs = pricedAtMsOf(run);
-  const lcThreshold = quoteLongContextThreshold(route.record.quote, appliedTier, pricedAtMs);
+  const lcThreshold = quoteLongContextThreshold(route.record.quote, quoteTier, pricedAtMs);
   // B3: an estimated/counted input token count must NEVER trigger the long-context pricing tier.
   const allowLongContext = !estimatedInput;
   const feeBps = run.facts.privatePoolFeeBps ?? run.deps.cfg.platformFeeBps;
   let appliedLongContext = allowLongContext && lcThreshold !== undefined && counters.input_tokens > BigInt(lcThreshold);
-  let rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext, pricedAtMs);
+  let rawEffQuote = effectiveSupplierQuote(route.record.quote, quoteTier, appliedLongContext, pricedAtMs);
   let effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, counters.cache_write_1h_input_tokens);
   let effPriced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps, pricedAtMs);
   if (effQuote === undefined || effPriced === undefined) {
@@ -711,7 +745,7 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
     if (!read.ok) return clampFailed("clamped partial usage could not be read");
     counters = read.counters;
     appliedLongContext = allowLongContext && lcThreshold !== undefined && counters.input_tokens > BigInt(lcThreshold);
-    rawEffQuote = effectiveSupplierQuote(route.record.quote, appliedTier, appliedLongContext, pricedAtMs);
+    rawEffQuote = effectiveSupplierQuote(route.record.quote, quoteTier, appliedLongContext, pricedAtMs);
     effQuote = rawEffQuote === undefined ? undefined : normalizeUnrequestedCacheWrite1h(rawEffQuote, run.facts.asksWrite1h, counters.cache_write_1h_input_tokens);
     effPriced = effQuote === undefined ? undefined : generationPriceOf(effQuote, feeBps, pricedAtMs);
     if (effQuote === undefined || effPriced === undefined) return clampFailed("effective tier price unavailable after hold clamping");
@@ -763,7 +797,7 @@ export async function settleModalities(run: SettleRun, a: Answering, attempt: At
     rawUsage: evidenceRawUsage,
     quoteOverride: effQuote,
     rateOverride: effPriced.rate,
-    ...(appliedTier !== null ? { serviceTier: appliedTier } : {}),
+    ...(servedTier !== null ? { serviceTier: servedTier } : {}),
     ...(appliedLongContext ? { longContext: true } : {}),
     ...(activeTools.length > 0 ? { supplierToolPrices, customerToolPrices } : {}),
     ...(capped.length > 0 ? { toolCallMaxUses: toolMaxUses } : {}),

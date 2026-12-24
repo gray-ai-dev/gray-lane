@@ -25,6 +25,14 @@ export {
 };
 
 /**
+ * Whether the client left less than `boundMs` after `startedAt`, an attempt's start: before Gray itself would have given
+ * up on a silent upstream (UPSTREAM_ATTEMPT_SECONDS). Never when nothing says how long is too long (0).
+ */
+export function leftWithin(presence: Pick<ClientPresence, "at" | "reason">, startedAt: number, boundMs: number): boolean {
+  return presence.reason === "client_left" && presence.at !== null && presence.at - startedAt < boundMs;
+}
+
+/**
  * The client's side of a request: whether it is still there, and the body of a streamed answer.
  *
  * A client that disconnects does not end an attempt already sent: its answer is read on for at most

@@ -2,7 +2,7 @@ import { closedHourAssessment, HOUR_MS, hourStartMs, publicAssessment, standingE
 import { billsUnits, customerRate, tokenRates, type CustomerRate } from "@gray/holds";
 import { label as clientLabel } from "@gray/client-apps";
 import { compareUtf8, type Json, type JsonObject } from "@gray/json";
-import type { Protocol } from "@gray/protocol";
+import { SERVICE_TIER_NAMES, type Protocol, type ServiceTierName } from "@gray/protocol";
 import {
   OFFICIAL_PRICE_MAX_AGE_MS,
   OFFICIAL_PRICE_MAX_FUTURE_SKEW_MS,
@@ -22,9 +22,11 @@ import {
   MAX_LONG_CONTEXT_THRESHOLD,
   MIN_LONG_CONTEXT_THRESHOLD,
   nextTimeWindowTransitionMs,
+  resolvedServiceTiersOf,
   resolvedTokenRatesAt,
   type OfferTimeWindow,
   type ResolvedLongContextRates,
+  type ResolvedServiceTierRates,
   type TimeWindowLongContextRates,
 } from "./time-windows.ts";
 
@@ -49,6 +51,16 @@ export const PRESENCE_HEARTBEAT_MS = 60_000;
 export const CATALOG_REASONS = ["verification_expired", "verification_failed", "no_approved_price", "price_expired", "provider_paused", "provider_suspended", "provider_withdrawn", "recovering", "declining"] as const;
 export type CatalogReason = (typeof CATALOG_REASONS)[number];
 
+/** Native service-tier token rates on an approved offer (`OfferServiceTierTerms`). */
+export interface CatalogServiceTierTerms {
+  readonly input_microusd_per_million: number;
+  readonly output_microusd_per_million: number;
+  readonly cache_read_microusd_per_million: number | null;
+  readonly cache_write_microusd_per_million: number | null;
+  readonly cache_write_1h_microusd_per_million: number | null;
+  readonly long_context?: TimeWindowLongContextRates | null;
+}
+
 /** The prices of an approved quote the catalog reads (`OfferTerms`, micro-USD per million). */
 export interface CatalogTerms {
   readonly input_microusd_per_million: number;
@@ -64,7 +76,11 @@ export interface CatalogTerms {
     readonly unit_prices: Readonly<Record<string, number>>;
   };
   readonly service_region: string | null;
+  /** Optional handle-free opt-in route tier (`"fast"`, `"priority"`, etc.). */
+  readonly tier?: string | null;
   readonly long_context?: TimeWindowLongContextRates | null;
+  readonly service_tiers?: Readonly<Partial<Record<ServiceTierName, CatalogServiceTierTerms>>> | null;
+  readonly serviceTiers?: Readonly<Partial<Record<ServiceTierName, ResolvedServiceTierRates>>> | null;
   readonly time_windows?: readonly OfferTimeWindow[] | null;
 }
 
@@ -95,6 +111,13 @@ export interface CatalogRoute {
    * route (the server's only kind).
    */
   readonly confidential?: boolean;
+  /**
+   * An endpoint route the entry can be sent to now, on an endpoint Gray operations marked as an attested upstream
+   * (`EndpointConfig.attested_upstream`, docs/design/attested-upstream-rollout.md). Like a `confidential` one it is
+   * served at the lane's entry origin only and is never translated onto; unlike it, it is no lane relay's. The mark
+   * alone decides (owner, 2026-12-24); it says nothing of an attestation's result. Absent: not marked. A marked route that is not routable is not listed.
+   */
+  readonly attested_upstream?: true;
   /**
    * Verification status for a confidential stack route: `"passed"` once its budgeted daily check passed,
    * `"not_checked"` (or absent) before its first check or on a non-stack lane relay.
@@ -136,6 +159,9 @@ export interface CatalogDownRoute {
   readonly name?: string;
 }
 
+/** Whether the confidential entry may translate a request onto `route`, as the gateway decides it: never onto a lane relay's or an attested upstream's. */
+const translationTarget = (route: CatalogRoute): boolean => route.confidential !== true && route.attested_upstream !== true;
+
 /** ModelTrace's check of a route as buyers see it (mixing.rs `ModelCheck`). */
 export interface CatalogModelCheck {
   /** `consistent`, `suspected` (more answers unlike the declared model than a genuine endpoint shows), `checking` or `not_covered`. */
@@ -175,10 +201,10 @@ export interface CatalogModelCheckV2Input {
 
 /**
  * A route's public assessment at `nowMs` by the unified closed-hour rule (@gray/model-check `closedHourAssessment`,
- * at the start of the current UTC hour): `not_covered` for a route Gray does not check or a confidential route.
+ * at the start of the current UTC hour): `not_covered` for a route Gray does not check, a confidential one or an attested upstream's.
  */
-export function routeModelCheck(input: CatalogModelCheckV2Input, route: { readonly endpoint_id: string; readonly model: string; readonly protocol: Protocol; readonly confidential?: boolean }, nowMs: number): PublicAssessment {
-  const covered = route.confidential !== true && input.checked(route.model, route.protocol);
+export function routeModelCheck(input: CatalogModelCheckV2Input, route: { readonly endpoint_id: string; readonly model: string; readonly protocol: Protocol; readonly confidential?: boolean; readonly attested_upstream?: true }, nowMs: number): PublicAssessment {
+  const covered = route.confidential !== true && route.attested_upstream !== true && input.checked(route.model, route.protocol);
   const kept = input.byRoute[modelCheckKey(route)];
   const epoch = kept?.currentEpoch ?? "";
   return publicAssessment(closedHourAssessment(kept?.stored ?? null, epoch, covered, hourStartMs(nowMs)).assessment);
@@ -283,6 +309,28 @@ function longContextJsonOf(lc: ResolvedLongContextRates | null, feeBps: number):
   };
 }
 
+function serviceTiersJsonOf(
+  serviceTiers: Readonly<Partial<Record<string, ResolvedServiceTierRates>>> | null | undefined,
+  feeBps: number,
+): { readonly ok: true; readonly value: JsonObject | null } | { readonly ok: false } {
+  if (serviceTiers == null) return { ok: true, value: null };
+  const out: JsonObject = {};
+  for (const name of [...SERVICE_TIER_NAMES].sort(compareUtf8)) {
+    const tierRates = serviceTiers[name];
+    if (tierRates == null) continue;
+    const rates = customerTokenRatesOf(tierRates, feeBps);
+    if (rates === null) return { ok: false };
+    const entry: JsonObject = pricingJsonOf(rates, feeBps);
+    if (tierRates.longContext !== null) {
+      const lcJson = longContextJsonOf(tierRates.longContext, feeBps);
+      if (lcJson === null) return { ok: false };
+      entry.long_context = lcJson;
+    }
+    out[name] = entry;
+  }
+  return { ok: true, value: Object.keys(out).length > 0 ? out : null };
+}
+
 /** `CustomerRate::from_quote` with no selectors: every price plus the fee, resolved at `atMs` when provided, or none when one does not convert. */
 export function customerRateOf(terms: CatalogTerms, feeBps: number, atMs?: number): CustomerRate | null {
   const rate = (price: number): bigint | undefined => {
@@ -310,6 +358,7 @@ export function customerRateOf(terms: CatalogTerms, feeBps: number, atMs?: numbe
     if (i === 0) baseTokens = tokens;
   }
   if (baseTokens === null) return null;
+  if (!serviceTiersJsonOf(resolvedServiceTiersOf(terms), feeBps).ok) return null;
   const activeTokens = atMs === undefined || !hasTimeWindowsOfferTerms(terms) ? baseTokens : customerTokenRatesOf(resolvedTokenRatesAt(terms, atMs), feeBps);
   if (activeTokens === null) return null;
   const v = (m: { ok: true; value: bigint | undefined } | { ok: false }) => (m.ok ? m.value : undefined);
@@ -476,7 +525,7 @@ export function officialPriceAnchoredProtocols(input: {
   readonly nowMs: number;
 }): Protocol[] {
   const { official, feeBps, nowMs } = input;
-  const liveRoutes = input.liveRoutes.filter((r) => r.route.model_check_held !== true);
+  const liveRoutes = input.liveRoutes.filter((r) => r.route.model_check_held !== true && r.offer.terms.tier == null);
   if (official === undefined || liveRoutes.length === 0) return [];
 
   const liveKeys = new Set(liveRoutes.map((r) => `${r.route.endpoint_id}\u0000${r.route.protocol}`));
@@ -489,6 +538,7 @@ export function officialPriceAnchoredProtocols(input: {
   for (const r of input.outageRoutes ?? []) {
     if (
       r.route.model_check_held !== true &&
+      r.offer.terms.tier == null &&
       isGenerationPriceAnchorProtocol(r.route.protocol) &&
       !liveKeys.has(`${r.route.endpoint_id}\u0000${r.route.protocol}`)
     ) {
@@ -585,16 +635,16 @@ export function officialPriceAnchoredProtocols(input: {
   if (input.translated !== undefined) {
     for (const [clientProtocol, onto] of input.translated) {
       if (nativeByProtocol.has(clientProtocol) || !isGenerationPriceAnchorProtocol(clientProtocol)) continue;
-      const allTargets = liveRoutes.filter((r) => r.route.confidential !== true && onto.includes(r.route.protocol));
+      const allTargets = liveRoutes.filter((r) => translationTarget(r.route) && onto.includes(r.route.protocol));
       if (!allExcludedByGlobalGuard(allTargets)) continue;
       for (const upstream of onto) {
-        const upstreamCandidates = liveRoutes.filter((r) => r.route.confidential !== true && r.route.protocol === upstream);
+        const upstreamCandidates = liveRoutes.filter((r) => translationTarget(r.route) && r.route.protocol === upstream);
         if (upstreamCandidates.length === 0) continue;
         if (
           passesOptionC(
             clientProtocol,
             upstreamCandidates,
-            (a) => a.route.protocol === clientProtocol || (a.route.protocol === upstream && a.route.confidential !== true),
+            (a) => a.route.protocol === clientProtocol || (a.route.protocol === upstream && translationTarget(a.route)),
           )
         ) {
           anchored.add(clientProtocol);
@@ -653,14 +703,18 @@ async function pricedEntry(
     cache_write_microusd_per_million: effective.cacheWrite,
     cache_write_1h_microusd_per_million: effective.cacheWrite1h,
   };
-  const activeLc = longContextJsonOf(resolvedTokenRatesAt(terms, nowMs).longContext, feeBps);
+  const resolvedTerms = resolvedTokenRatesAt(terms, nowMs);
+  const activeLc = longContextJsonOf(resolvedTerms.longContext, feeBps);
   if (activeLc !== null) pricing.long_context = activeLc;
+  const tiersJson = serviceTiersJsonOf(resolvedTerms.serviceTiers, feeBps);
+  if (tiersJson.ok && tiersJson.value !== null) pricing.service_tiers = tiersJson.value;
   const provider: JsonObject = {
     id: await refs.providerRef(workspaceId, endpointId),
     supplier: await refs.supplierRef(workspaceId),
     protocol,
     pricing,
   };
+  if (terms.tier != null) provider.tier = terms.tier;
   const media = mediaJson(rate);
   if (Object.keys(media).length > 0) provider.media = media;
   // Image, audio and default unit prices; per-selector unit prices each at the customer rate.
@@ -735,10 +789,9 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
     let [minCacheWrite1h, maxCacheWrite1h] = [U64_MAX, 0n];
     const min = (a: bigint, b: bigint) => (a < b ? a : b);
     const max = (a: bigint, b: bigint) => (a > b ? a : b);
-    const providers: Json[] = [];
-    for (const { route, offer, rate } of routes) {
-      protocols.add(route.protocol);
-      teams.add(route.workspace_id);
+    const standardRoutes = routes.filter(({ offer }) => offer.terms.tier == null);
+    const summaryRoutes = standardRoutes.length > 0 ? standardRoutes : routes;
+    for (const { rate } of summaryRoutes) {
       minInput = min(minInput, rate.input);
       minOutput = min(minOutput, rate.output);
       maxInput = max(maxInput, rate.input);
@@ -750,6 +803,11 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
       maxCacheWrite = max(maxCacheWrite, effective.cacheWrite);
       minCacheWrite1h = min(minCacheWrite1h, effective.cacheWrite1h);
       maxCacheWrite1h = max(maxCacheWrite1h, effective.cacheWrite1h);
+    }
+    const providers: Json[] = [];
+    for (const { route, offer, rate } of routes) {
+      protocols.add(route.protocol);
+      teams.add(route.workspace_id);
       const provider = await pricedEntry(refs, route.workspace_id, route.endpoint_id, route.protocol, offer.terms, rate, input.feeBps, input.nowMs);
       const v2 = input.modelCheck;
       provider.verification =
@@ -769,11 +827,13 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
               ...(v2 !== undefined || route.model_check == null ? {} : { model_check: modelCheckJson(route.model_check) }),
             };
       if (v2 !== undefined) (provider.verification as JsonObject).model_check = modelCheckV2Json(routeModelCheck(v2, route, input.nowMs));
+      // A lane relay's route by its name; `confidential` below is the earlier one, kept for the Gray Client releases that read only it.
+      if (route.confidential === true) provider.relay = true;
       // Only a confidential route says so: a main-lane provider's document is the server's.
       if (route.confidential === true) provider.confidential = true;
+      if (route.attested_upstream === true) provider.attested_upstream = true;
       provider.capabilities = [...route.capabilities];
-      // The supplier's public handle, when it chose to be named on the Models page.
-      if (route.name !== undefined) provider.name = route.name;
+      // Providers on Gray are always anonymous (owner, 2026-12-22): never emit `provider.name`.
       // The clients a restricted route serves, by id and name (Brief 10 T2.3): which ones, never why.
       if (route.accepted_clients !== undefined && route.accepted_clients.length > 0) provider.accepted_clients = clientsJson(route.accepted_clients);
       providers.push(provider);
@@ -797,10 +857,10 @@ export async function publicCatalog(input: CatalogInput, refs: PublicRefs = PUBL
             ? { status: "not_passed", compatibility: "not_passed", behavior: "not_checked", behavioral_score: null, expires_at_ms: expires }
             : { status: "not_checked", compatibility: "not_checked", behavior: "not_checked", behavioral_score: null, expires_at_ms: expires }
           : { status: "not_passed", compatibility: "not_passed", behavior: "not_checked", behavioral_score: null, expires_at_ms: expires };
+      if (d.confidential === true) provider.relay = true;
       if (input.modelCheck !== undefined) (provider.verification as JsonObject).model_check = modelCheckV2Json(routeModelCheck(input.modelCheck, d, input.nowMs));
       if (d.confidential === true) provider.confidential = true;
       provider.capabilities = [];
-      if (d.name !== undefined) provider.name = d.name;
       down.push([provider.id as string, d.protocol, provider]);
     }
     down.sort(([a, p], [b, q]) => compareUtf8(a, b) || compareUtf8(p, q));

@@ -51,7 +51,7 @@ export * from "./stack-high-risk-betas.ts";
 export * from "./stack-health.ts";
 // Database and per-model input constructors have a restricted entry in ./stack-supply.
 export {
-  accountStateFor, accountStateOf, credentialEndingMs, credentialStateOf, renewalInFlight, renewalOverdue,
+  accountStateFor, accountStateOf, credentialEndingMs, credentialStateOf, isModelWindow, renewalInFlight, renewalOverdue,
   renewedInVm, renewedInVmNow, renewedInVmVersion,
   CREDENTIAL_EXPIRING_LEAD_MS, EXPIRING_WITHIN_MS, FAILING_MIN_ATTEMPTS, FAILING_WINDOW_MS, FAILURE_CLASSES,
   NO_ATTEMPTS, PROXY_FAILING_MIN, PROXY_FAILING_WINDOW_MS, RENEWAL_OVERDUE_SHARE, RENEWED_IN_VM_GRACE_MS,

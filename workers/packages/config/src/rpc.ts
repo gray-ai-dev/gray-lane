@@ -31,7 +31,7 @@
  */
 
 /** The Workers (layout ids, workers/production/src/layout.ts) that own or call a surface. */
-export type RpcWorker = "alerts" | "credit-api" | "credit-signer" | "jobs" | "gateway" | "console" | "lane-bridge" | "lane-watch" | "identity" | "content";
+export type RpcWorker = "alerts" | "credit-api" | "credit-signer" | "jobs" | "gateway" | "console" | "lane-bridge" | "lane-watch" | "identity" | "content" | "feedback-bot";
 
 export interface RpcSurface {
   /** The Worker whose code the surface is. */
@@ -166,9 +166,23 @@ export const RPC_SURFACES = {
   identity: { callee: "identity", target: "IdentityService", kind: "entrypoint", callers: ["console"], calls: ["challenge", "verify"] },
   content: { callee: "content", target: "ContentService", kind: "entrypoint", callers: ["console"], calls: ["open", "ensureWorkspace"] },
   alertsOps: { callee: "alerts", target: "AlertsOps", kind: "entrypoint", callers: ["console"], calls: ["snapshot", "ack", "mute"] },
+  // The /ops customer feedback page. The bot does not import `@gray/config`'s `RPC_SURFACES` (its package has no
+  // workspace dependencies; it uses path imports for `wide-log.ts` and type-only shared contract state unions), so
+  // only the caller holds itself to this list (console src/rpc-surfaces.ts). The console no longer calls `fixNotify`: it
+  // stays listed for a console of the page's first release that still runs, which the bot answers as switched off.
+  feedbackOps: {
+    callee: "feedback-bot",
+    target: "FeedbackOps",
+    kind: "entrypoint",
+    callers: ["console"],
+    calls: ["list", "detail", "photo", "preview", "reply", "progress", "close", "reopen", "link", "unlink", "undoLink", "fixConfirm", "fixReject", "fixNotify", "fixUndo", "fixLookup", "fixSearch", "setStatus", "assign", "markAnswered", "dismissSolved", "draft", "suggestNext"],
+  },
 } as const satisfies Readonly<Record<string, RpcSurface>>;
 
 export type RpcSurfaceId = keyof typeof RPC_SURFACES;
+
+const FEEDBACK_OPS_SKEW =
+  "console/test/workerd/ops-feedback.test.ts > a feedback bot of a release before a call: the page reads nothing and no action was taken, never a 5xx";
 
 /**
  * Each call added since the previous release's lists, as `<surface>.<call>`: the test (`<file> > <test name>`, the file
@@ -185,6 +199,32 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   "alertsOps.snapshot": "console/test/workerd/ops-alerts.test.ts > an older alerts Worker without AlertsOps.snapshot returns unavailable cleanly",
   "alertsOps.ack": "console/test/workerd/ops-alerts.test.ts > an older alerts Worker without AlertsOps.ack returns 503 cleanly",
   "alertsOps.mute": "console/test/workerd/ops-alerts.test.ts > an older alerts Worker without AlertsOps.mute returns 503 cleanly",
+  // The /ops customer feedback page's calls of gray-feedback-bot: one of a release before the entrypoint or the method
+  // throws, and every route answers 200 with `available: false` (`feedback_bot_unreachable` on reads/preview,
+  // `outcome_unknown` on writes) so a bot outage never trips the console's 5xx release watches.
+  "feedbackOps.list": FEEDBACK_OPS_SKEW,
+  "feedbackOps.detail": FEEDBACK_OPS_SKEW,
+  "feedbackOps.photo": FEEDBACK_OPS_SKEW,
+  "feedbackOps.preview": FEEDBACK_OPS_SKEW,
+  "feedbackOps.reply": FEEDBACK_OPS_SKEW,
+  "feedbackOps.progress": FEEDBACK_OPS_SKEW,
+  "feedbackOps.close": FEEDBACK_OPS_SKEW,
+  "feedbackOps.reopen": FEEDBACK_OPS_SKEW,
+  "feedbackOps.link": FEEDBACK_OPS_SKEW,
+  "feedbackOps.unlink": FEEDBACK_OPS_SKEW,
+  "feedbackOps.undoLink": FEEDBACK_OPS_SKEW,
+  "feedbackOps.fixConfirm": FEEDBACK_OPS_SKEW,
+  "feedbackOps.fixReject": FEEDBACK_OPS_SKEW,
+  "feedbackOps.fixNotify": FEEDBACK_OPS_SKEW,
+  "feedbackOps.fixUndo": FEEDBACK_OPS_SKEW,
+  "feedbackOps.fixLookup": FEEDBACK_OPS_SKEW,
+  "feedbackOps.fixSearch": FEEDBACK_OPS_SKEW,
+  "feedbackOps.setStatus": FEEDBACK_OPS_SKEW,
+  "feedbackOps.assign": FEEDBACK_OPS_SKEW,
+  "feedbackOps.markAnswered": FEEDBACK_OPS_SKEW,
+  "feedbackOps.dismissSolved": FEEDBACK_OPS_SKEW,
+  "feedbackOps.draft": FEEDBACK_OPS_SKEW,
+  "feedbackOps.suggestNext": FEEDBACK_OPS_SKEW,
   // The jobs' objects ask the `chain` RoundDO for its ledger scope record during a ledger reset (jobs/src/ledger-scope.ts):
   // a gray-jobs object of a release before it throws, the asker reads the writer as unread, and resets only on an empty
   // chain cursor (otherwise it refuses, ledger_unread, and reads again on its next call).

@@ -64,7 +64,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// and attested external upstreams (attested_upstream.go). Their paths are refused here by name, before every
 	// other rule and whether or not the corresponding flag is set, so no change to the vendor routes can open them
 	// to the relay.
-	if path := rawPathOf(r); isPeerPath(path) || isRoutePath(path) || isAttestedPath(path) {
+	if path := rawPathOf(r); isPeerPath(path) || isRoutePath(path) || isAttestedPath(path) || isFidesPath(path) {
 		entry.Error = errRouteRefused
 		writeRefusal(rec, errRouteRefused)
 		return

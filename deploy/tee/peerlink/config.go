@@ -17,6 +17,10 @@ type config struct {
 	role   string
 	socket string
 
+	// Front role (front.go): where clients connect, and workerd behind it.
+	listen string
+	to     string
+
 	// The session's multiplexer (§3.4).
 	keepAliveInterval time.Duration
 	pingTimeout       time.Duration
@@ -113,7 +117,7 @@ func defaultConfig() config {
 func parseConfig(args []string, getenv func(string) string) (config, error) {
 	cfg := defaultConfig()
 	fs := flag.NewFlagSet("gray-peerlink", flag.ContinueOnError)
-	fs.StringVar(&cfg.role, "role", "", "entry or vm")
+	fs.StringVar(&cfg.role, "role", "", "entry, vm or front")
 	fs.StringVar(&cfg.socket, "socket", "", "the unix socket: CONNECT, attach and tunnel (entry); the entry table and attest mode (vm)")
 	fs.DurationVar(&cfg.keepAliveInterval, "keepalive-interval", cfg.keepAliveInterval, "ping interval on each session")
 	fs.DurationVar(&cfg.pingTimeout, "ping-timeout", cfg.pingTimeout, "a session with no ping answered for this long is closed")
@@ -144,6 +148,8 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	fs.DurationVar(&cfg.tunnelIdleTimeout, "tunnel-idle-timeout", cfg.tunnelIdleTimeout, "entry: an active split-pool tunnel with no forwarded bytes for this long is closed")
 	fs.DurationVar(&cfg.publicTunnelMaxLifetime, "public-tunnel-max-lifetime", cfg.publicTunnelMaxLifetime, "entry: hard lifetime cap for a public-pool tunnel")
 	fs.DurationVar(&cfg.authTunnelMaxLifetime, "auth-tunnel-max-lifetime", cfg.authTunnelMaxLifetime, "entry: hard lifetime cap for an authenticated-ticket tunnel")
+	fs.StringVar(&cfg.listen, "listen", "", "front: the <host>:<port> or *:<port> clients connect to")
+	fs.StringVar(&cfg.to, "to", "", "front: the <host>:<port> of workerd")
 	fs.StringVar(&cfg.lane, "lane", cfg.lane, "vm: the lane's address every stream is piped to")
 	fs.IntVar(&cfg.sessionsPerEntry, "sessions-per-entry", cfg.sessionsPerEntry, "vm: sessions kept to each entry")
 	fs.DurationVar(&cfg.stagger, "stagger", cfg.stagger, "vm: delay between an entry's session dials")
@@ -227,8 +233,20 @@ func validPort(port string) bool {
 }
 
 func (c config) validate() error {
+	if c.role == "front" {
+		for _, a := range []struct{ name, addr string }{{"listen", c.listen}, {"to", c.to}} {
+			host, port, err := net.SplitHostPort(a.addr)
+			if err != nil || host == "" || !validPort(port) || (host == "*" && a.name == "to") {
+				return fmt.Errorf("%s must be <host>:<port>", a.name)
+			}
+		}
+		return nil
+	}
 	if c.role != "entry" && c.role != "vm" {
-		return errors.New("role must be entry or vm")
+		return errors.New("role must be entry, vm or front")
+	}
+	if c.listen != "" || c.to != "" {
+		return errors.New("listen and to are front settings")
 	}
 	// macOS limits a unix socket path to 103 bytes, Linux to 107; take the smaller.
 	if !filepath.IsAbs(c.socket) || filepath.Clean(c.socket) != c.socket || len(c.socket) > 103 {

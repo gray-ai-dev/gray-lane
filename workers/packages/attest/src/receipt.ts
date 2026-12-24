@@ -403,7 +403,12 @@ export class ReceiptBuilder {
   }
 
   /** §7.5 verified form: cites the content-addressed attested session (§8). */
-  addUpstreamVerified(input: { readonly modelId: string; readonly required: boolean; readonly sessionId: string }): void {
+  addUpstreamVerified(input: {
+    readonly modelId: string;
+    readonly required: boolean;
+    readonly sessionId: string;
+    readonly cacheScopeSha256?: string;
+  }): void {
     this.#push(upstreamVerifiedEvent(input));
   }
 

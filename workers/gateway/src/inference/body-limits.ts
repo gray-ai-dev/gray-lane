@@ -8,6 +8,7 @@ import { type Json, get, isObject, readSerdeBytes } from "@gray/json";
 import { requestLimit } from "@gray/limits";
 import type { BodyLayout, Protocol, ScrubSpan } from "@gray/protocol";
 import { bodyTooLarge } from "../body.ts";
+import { priorityRouteKind } from "../money.ts";
 import type { Route } from "../routes.ts";
 import type { RouteRecord } from "../snapshot.ts";
 import { toolIdIsolate } from "../tool-ids.ts";
@@ -155,7 +156,8 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
   // A Gemini body goes as it came: the rewrite policy declares no Gemini op, and the request is refused at admission
   // when Gray would have to write its cap (`geminiCapRequired`). Its model is in the URL, never in the body.
   if (endpoint && prepared.protocol === "gemini") return { ok: true, bytes: received, events: [], applied: [] };
-  const plan = planRewrites(decisions, route.record.upstreamModel, laneCodexRoute(run, route.record), laneStoreOffRoute(run, route.record));
+  const stripServiceTier = priorityRouteKind(route.record, run.settlement.pricingFeatures.serviceTier) === "dedicated_tier";
+  const plan = planRewrites(decisions, route.record.upstreamModel, laneCodexRoute(run, route.record), laneStoreOffRoute(run, route.record), stripServiceTier);
   let expansion: ExpandZeroRetentionResult | null;
   try {
     expansion = laneZdrExpansionFor(run, route.record, o.parsed.value);
@@ -174,7 +176,7 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
   // the scheduler and the receipt name another. The appends' full text, not its length, names them.
   // D129: and whether the route is the Codex backend or enforces `store: false`, so routes with
   // distinct zero-retention rewrites never share composed bytes.
-  const key = `${relayId ?? "\u0001endpoint"}\u0000${route.record.upstreamModel}\u0000${plan.codex ? "codex" : ""}\u0000${plan.storeOff ? "store_off" : ""}\u0000${plan.cap === null ? "" : `${plan.cap.field}=${plan.cap.value}`}\u0000${expansion?.changed ? expansion.expandedBodySha256 : ""}\u0000${appends.map((a) => `${a.templateId}:${a.position}:${a.text}`).join("\u0001")}`;
+  const key = `${relayId ?? "\u0001endpoint"}\u0000${route.record.upstreamModel}\u0000${plan.codex ? "codex" : ""}\u0000${plan.storeOff ? "store_off" : ""}\u0000${plan.stripServiceTier === true ? "strip_service_tier" : ""}\u0000${plan.cap === null ? "" : `${plan.cap.field}=${plan.cap.value}`}\u0000${expansion?.changed ? expansion.expandedBodySha256 : ""}\u0000${appends.map((a) => `${a.templateId}:${a.position}:${a.text}`).join("\u0001")}`;
   let forwarded = run.laneRelays.laneForwarded.get(key);
   if (forwarded === undefined) {
     const composed = forwardedBody(baseBytes, prepared.protocol, plan, appends, expansion?.changed ? null : o.parsed.layout);

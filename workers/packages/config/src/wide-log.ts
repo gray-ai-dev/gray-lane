@@ -494,6 +494,8 @@ export function redactSensitiveText(raw: string, maxLen = 200): string {
       /(["']?)\b(token|secret|password|passwd|api[_-]?key|ops[_-]?read[_-]?key|signature|invite[_-]?code|setup[_-]?code|private[_-]?key|cookie|authorization|claim[_-]?nonce|nonce|cf[_-]access[_-]jwt[_-]assertion)\b\1\s*([:=])\s*(?:"(?:[^"\\\r\n]|\\.){0,512}"?|'(?:[^'\\\r\n]|\\.){0,512}'?|[^\s;,&"'}\]]+)/gi,
       "$2$3<redacted>",
     )
+    // Tron addresses (Base58Check, 34 characters from T): a supplier's payout wallet, as an EVM address is.
+    .replace(/\bT[1-9A-HJ-NP-Za-km-z]{33}\b/g, "<tron_address>")
     // EVM addresses and long hex secrets.
     .replace(/\b0x[0-9a-fA-F]{40,}\b/g, "<hex_address>")
     .replace(/\b[0-9a-fA-F]{32,}\b/g, "<hex_secret>");

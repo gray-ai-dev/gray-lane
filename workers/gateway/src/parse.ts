@@ -1132,6 +1132,7 @@ const REWRITE_CONTROL_KEYS: ReadonlySet<string> = new Set([
   "stream_options",
   "stream",
   "store",
+  "service_tier",
   "metadata",
   "user",
   "safety_identifier",
