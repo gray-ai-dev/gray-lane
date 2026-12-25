@@ -36,7 +36,6 @@ const ENTRY_ALERTS = [
   z.object({ event: z.literal("video_settlement_rejected"), job: opaqueId, seconds, code: word }).strict(),
   z.object({ event: z.literal("video_hold_lapsed"), job: opaqueId }).strict(),
   z.object({ event: z.literal("video_release_refused"), job: opaqueId, code: word }).strict(),
-  z.object({ event: z.literal("cache_scope_echo_mismatch"), upstream_id: opaqueId, endpoint_id: opaqueId, code: word }).strict(),
 ] as const;
 
 const STACK_ALERTS = [

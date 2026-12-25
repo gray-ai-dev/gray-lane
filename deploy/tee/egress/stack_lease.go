@@ -286,6 +286,9 @@ func (o *stackOps) leaseEnded(now time.Time) bool {
 func (o *stackOps) dropForLeaseLocked() {
 	if len(o.accounts) > 0 {
 		o.accounts = map[string]*opsAccount{}
+		if h := o.opsHealth(); h != nil {
+			h.forgetTokens(nil)
+		}
 		if o.familyChanged != nil {
 			o.wakeLocked()
 		}

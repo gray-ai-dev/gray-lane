@@ -12,6 +12,10 @@ import {
   STACK_COOLING_MODES,
   STACK_LOGIN_BY,
   STACK_LOGIN_CODES,
+  STACK_LOGIN_LATER_KEYS,
+  STACK_VENDOR_ERRORS,
+  STACK_RENEWAL_RESULTS,
+  STACK_CONFIRM_RESULTS,
   STACK_LOGIN_STATES,
   STACK_OBSERVE_COUNTERS,
   STACK_REPORT_APPENDS_MAX,
@@ -224,6 +228,10 @@ const egressLoginSchema = z
     last: z.object({ outcome: z.enum(["ok", "failed"]), code: z.enum(STACK_LOGIN_CODES).nullable(), hour_ms: uintSchema }).strict().nullable(),
     last_ok_hour_ms: uintSchema.nullable(),
     has_refresh_token: z.boolean().optional(),
+    vendor_error: z.enum(STACK_VENDOR_ERRORS).optional(),
+    lost_answers: uintSchema.max(4_294_967_295n).optional(),
+    renewals: z.array(z.object({ result: z.enum(STACK_RENEWAL_RESULTS), status: uintSchema.min(100n).max(599n).nullable(), hour_ms: uintSchema }).strict()).min(1).max(2).optional(),
+    confirm_test: z.object({ result: z.enum(STACK_CONFIRM_RESULTS), status: uintSchema.min(100n).max(599n).nullable(), hour_ms: uintSchema }).strict().optional(),
   })
   .strict();
 
@@ -449,7 +457,7 @@ function egressDocument<T>(text: string, schema: z.ZodType): T | null {
 
 /** How long a process suppresses `entry_refusals` on `stack.report` after an older bridge rejects it as an unrecognized key. */
 export const ENTRY_REFUSALS_REPROBE_MS = 3_600_000;
-/** How long a process suppresses `has_refresh_token` and non-legacy login codes after an older bridge rejects them. */
+/** How long a process suppresses STACK_LOGIN_LATER_KEYS and non-legacy login codes after an older bridge rejects them. */
 export const LOGIN_TELEMETRY_REPROBE_MS = 3_600_000;
 /** How long a process leaves the observe counters out of `counters` after an older bridge rejects them as unrecognized keys. */
 export const OBSERVE_COUNTERS_REPROBE_MS = 3_600_000;
@@ -504,7 +512,7 @@ function observeCountersOf(counters: Partial<StackObserveCounters>): Partial<Sta
 
 function loginHasNewTelemetry(login: StackReportLogin | null | undefined): boolean {
   if (login === null || login === undefined) return false;
-  if (login.has_refresh_token !== undefined) return true;
+  if (STACK_LOGIN_LATER_KEYS.some((key) => login[key] !== undefined)) return true;
   return login.last !== null && login.last.code !== null && !LEGACY_STACK_LOGIN_CODES.has(login.last.code);
 }
 
@@ -513,7 +521,7 @@ function reportHasNewLoginTelemetry(report: StackReport): boolean {
 }
 
 function downgradeLogin(login: StackReportLogin): StackReportLogin {
-  const { has_refresh_token: _dropped, ...rest } = login;
+  const { has_refresh_token: _r, vendor_error: _v, lost_answers: _l, renewals: _n, confirm_test: _c, ...rest } = login;
   if (rest.last !== null && rest.last.code !== null && !LEGACY_STACK_LOGIN_CODES.has(rest.last.code)) {
     return { ...rest, last: { ...rest.last, code: "egress_error" } };
   }

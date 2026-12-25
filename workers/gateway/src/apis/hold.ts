@@ -8,7 +8,6 @@ import { FREE_DELIVERY, type Outcome as EndpointOutcome, type OutcomeMeasure } f
 import { signatureReference, type AttemptFailure } from "@gray/errors";
 import { servedLater, type HeldRefusal } from "../dispatcher.ts";
 import { notePermit, releasePermit, type ReleaseFacts } from "../endpoints.ts";
-import { pinnedByCustomer } from "../inference/settle-pure.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { attemptMeasures, dispatchRecord, unbudgeted } from "../sinks.ts";
 import { releaseWithBackgroundFallback, withheldTiming } from "../withheld.ts";
@@ -86,10 +85,6 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
     attempt.retest = null;
   }
   // Where its record is, for a refusal served later (`settleHeld`).
-  const pinned = pinnedByCustomer({ modelCheck: false }, run.preference, run.ignoreSingleSupplier);
-  const freed = attempt.freeNoUsage === true ? FREE_DELIVERY : null;
-  const released = freed?.outcome ?? outcome;
-  const pinnedFailure = pinned && released.kind === "supplier_failure";
   const recordAt = run.attempts.length;
   run.attemptAt.set(permitKey(attempt.permit), recordAt);
   run.attempts.push({
@@ -115,9 +110,6 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
     ...(attempt.dispatchedAtMs === undefined ? {} : { dispatch: dispatchRecord(unbudgeted(run.routingGroup), attempt.ranked, attempt.dispatchedAtMs) }),
     // Whether it failed on its provider's answer, as its evidence noted (inference.ts `endAttempt`, 2026-11-23).
     providerFailure: attempt.providerFailure === true,
-    // Anti-griefing (2026-12-23): both successes and failures of a customer-pinned request stay out of hourly
-    // availability/uptime (`healthExempt`), while a pinned success still closes circuits and ends rests.
-    ...(pinned ? { healthExempt: true as const } : {}),
     // Its route's estimate as its ranking read it (inference.ts `endAttempt`, r29).
     ...(attempt.estimate === undefined ? {} : { rankedEstimate: attempt.estimate }),
   });
@@ -125,8 +117,10 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
   // An answer its client got free goes back as @gray/endpoint's FREE_DELIVERY says (the server's
   // `FreeDelivery::attempt_end`; area circuit, op `delivered_free`): its route's success, saying so, never a
   // supplier failure of its circuit.
+  const freed = attempt.freeNoUsage === true ? FREE_DELIVERY : null;
   // Its ranking sample's measures (inference.ts `endAttempt`): its latency, no first token (no stream here), a charged
   // answer's output tokens, a counted failure's kind.
+  const released = freed?.outcome ?? outcome;
   const charged = released.kind === "success" && freed === null;
   const measure: OutcomeMeasure = [
     elapsed,
@@ -139,22 +133,15 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
   // Its record's route attempt carries the same measures (r15, docs/live-speed.md), in its rank key's mode.
   run.attempts[recordAt] = { ...run.attempts[recordAt]!, measures: attemptMeasures(released, measure, charged, run.stream) };
   const attemptTokens = charged ? (run.usage?.input_tokens ?? 0) + (run.usage?.output_tokens ?? 0) : 0;
-  // Anti-griefing (2026-12-23): a customer-pinned `supplier_failure` releases its permit health-neutrally (never
-  // tripping the circuit, incrementing failure counts, or extending a recovery cooldown) while keeping concurrency
-  // hold (`unobserved`), token accounting, and the attempt's own log record truthful. Pinned successes also omit
-  // `measure` on release so pinned traffic stays symmetric and never feeds measured ranking samples while still
-  // closing open circuits and clearing rests.
-  const permitOutcome: EndpointOutcome = pinnedFailure ? { kind: "not_counted", reason: "gray_error" } : released;
-  const { refusal: _pinnedRefusal, ...neutralRest } = rest;
   const release: ReleaseFacts = {
-    ...(pinnedFailure ? neutralRest : rest),
+    ...rest,
     stream: run.stream,
-    ...(pinned ? {} : { measure }),
+    measure,
     ...(Number.isSafeInteger(attemptTokens) && attemptTokens > 0 ? { tokens: attemptTokens } : {}),
     ...(outcome.kind === "success" ? { accountBlock: { kind: "served" as const, model: record.model, pattern: run.pattern } } : {}),
     ...(attempt.committed ? { served: true } : {}),
     ...(attempt.next === "same_operator" || attempt.next === "same_route" || attempt.next === "second_opinion" ? { repeat: true } : {}),
-    ...(pinnedFailure || freed === null ? {} : { freeNoUsage: freed.freeNoUsage }),
+    ...(freed === null ? {} : { freeNoUsage: freed.freeNoUsage }),
   };
   // The upstream may still be working on what it took only when the attempt did not end as its route's success (the
   // server's close_attempt `unknown_upstream`: consumed, not transport-complete, and not a success observation): a
@@ -164,7 +151,7 @@ export function endAttempt(run: ApiRunCore, attempt: Attempt, outcome: EndpointO
     run.deferred.set(permitKey(attempt.permit), { upstreamMayStillWork: unobserved, facts: release });
     return;
   }
-  run.ctx.waitUntil(releasePermit(endpoints(run), run.deps.region, attempt.permit, permitOutcome, unobserved, release));
+  run.ctx.waitUntil(releasePermit(endpoints(run), run.deps.region, attempt.permit, released, unobserved, release));
 }
 
 export function cleanupInflight(run: ApiRunCore, reason: string): void {
@@ -210,7 +197,7 @@ export function settleHeld(run: ApiRunCore, served: boolean): void {
   const evidence = run.heldEvidence.get(permitKey(held.permit));
   run.heldEvidence.clear();
   const later = servedLater(held.block, held.retry, held.sameOperator);
-  if (!served || later.failure === null || pinnedByCustomer({ modelCheck: false }, run.preference, run.ignoreSingleSupplier)) {
+  if (!served || later.failure === null) {
     dropHeld(run, held);
     return;
   }

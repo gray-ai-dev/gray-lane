@@ -167,8 +167,6 @@ export function chatFor(caps: RouteCapabilities, stream: boolean): ModeCapabilit
 export interface RouteRecord {
   /** The route's public tag (routing.rs `RouteTag`), when its supplier sells under its own name; absent: none. */
   readonly tag?: RouteTag;
-  /** Handle-free opt-in route tier (`"fast"`, `"priority"`, etc.) from the active offer; absent for standard routes. */
-  readonly tier?: string;
   readonly endpointId: string;
   /**
    * The endpoint's credential generation and configuration fingerprint: with the mapping's model and API, the
@@ -216,8 +214,6 @@ export interface RouteRecord {
   readonly trafficUntil?: number;
   /** True when live route availability marks this route down, or its model check holds it (`GatewayRouteRecord.availabilityDown`). */
   readonly availabilityDown?: true;
-  /** True when the route is failing but kept serving (`GatewayRouteRecord.availabilityFailing`); only `healthyPriceAnchors` reads it. */
-  readonly availabilityFailing?: true;
   /** True when the route's model check holds it (`GatewayRouteRecord.modelCheckHeld`); `availabilityDown` is then set too. */
   readonly modelCheckHeld?: true;
   /**
@@ -381,8 +377,6 @@ export interface GatewaySnapshot {
    * (a test's own snapshot): none.
    */
   readonly routingDefaults?: Readonly<Record<string, string>>;
-  /** The workspace-limit bucket of each text model (@gray/config `requestBucket` reads it); absent: no admission names one but media's. */
-  readonly limitBuckets?: Readonly<Record<string, string>>;
   /**
    * Whether the snapshot's writer loaded workspace preferences and routing defaults cleanly (P0-13).
    * Step 1 accepts `undefined` (pre-Step-1 snapshots) and `true`; explicit `false` (or non-boolean) is
@@ -400,7 +394,7 @@ export interface GatewaySnapshot {
    * (@gray/snapshot `GatewayView.published`), which customer orders are settled against (preference.ts
    * `layeredOver`). Absent (a test's own snapshot): the routes' own.
    */
-  readonly published?: readonly (readonly [provider: string, supplier: string, tiered?: string | boolean, tier?: string | null])[];
+  readonly published?: readonly (readonly [provider: string, supplier: string, tiered?: boolean])[];
   /**
    * The (model, API) pairs a `lane_relay` route serves at Gray's confidential VM, with when the last of them stops
    * serving (ms), by @gray/snapshot `laneServedKey` (`GatewayView.laneServed`; inference.rs `Snapshot.lane_served`): the
@@ -623,7 +617,6 @@ export function gatewaySnapshotOf(snapshot: Snapshot, mode: GatewayMode = "main"
     mapped: view.mapped,
     facts: view.facts,
     routingDefaults: view.routingDefaults,
-    ...(view.limitBuckets === undefined ? {} : { limitBuckets: view.limitBuckets }),
     ...(view.preferencesLoaded === undefined ? {} : { preferencesLoaded: view.preferencesLoaded }),
     // A set once per version (this mapping is cached by version): every request naming a reference asks it.
     registered: new Set(view.registered),

@@ -23,12 +23,12 @@ import type { RequestOutcome } from "../sinks.ts";
 import { type BufferedAnswerRun, buffered } from "./answer-buffered.ts";
 import { answerLimit, fail, prime, relay } from "./answer.ts";
 import { providerRef } from "./attempt-pure.ts";
-import { commit, endAttempt, endLeft, noteFollowed, noteUnanswered, reject } from "./attempt.ts";
+import { commit, endAttempt, endLeft, noteFollowed, reject } from "./attempt.ts";
 import { type DispatchEnvRun, dispatchEnv, dispatchPlan, releaseUnusedHead, streamTimers } from "./dispatch-env.ts";
 import { laneTap, openAttempt } from "./send.ts";
 import { peerUncommitted, relayChangeAnswer, stackPassthrough, stackVendorAnswered } from "./stack-peer.ts";
 import { entryPeers, stackRoute } from "./stack-routes.ts";
-import { abandon, capHeaders, endStream, errorFrameOf, laneRefusalFrame, modelHeader, poolHeader, serviceTierHeader, told } from "./stream.ts";
+import { abandon, capHeaders, endStream, errorFrameOf, laneRefusalFrame, modelHeader, poolHeader, told } from "./stream.ts";
 import type { Answered, Answering, Dispatch, HeadPermit, ModelResult, Prepared, Primed, Stopped } from "./types.ts";
 import { releasingHold } from "./hold.ts";
 import { laneReceiptHeader } from "./lane-receipt.ts";
@@ -42,34 +42,7 @@ const encoder = new TextEncoder();
 /** What dispatch.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface DispatchRun extends BufferedAnswerRun, DispatchEnvRun {}
 
-/**
- * Returned by `dispatchAndRelay` when cross-band capacity fallback is armed and the active price band exhausted
- * with permit saturation (`capacity/busy`), zero vendor contact, and no headers sent, letting `admit` step cleanly
- * to the next out-of-band tier before finalizing any refusal.
- */
-export interface CapacityBandSaturated {
-  readonly kind: "capacity_band_saturated";
-  readonly dispatcher: Dispatcher;
-  readonly stop: Stopped;
-  readonly bandEndpointIds: ReadonlySet<string>;
-}
-
-function isCapacityBandSaturated(run: DispatchRun, o: Dispatch, d: Dispatcher, s: Stopped, armed: boolean): boolean {
-  if (!armed) return false;
-  if (s.stop === null || s.stop === "client_left" || s.stop === "deadline" || s.stop === "invariant" || s.gray === true || s.error !== undefined) {
-    return false;
-  }
-  if (run.presence.gone || run.answer.headersSent) return false;
-  if (d.hasNonDeclinedAttempt()) return false;
-  const bandIds = o.bandEndpointIds;
-  if (bandIds === undefined || bandIds.size === 0) return false;
-  if (o.plan.length !== bandIds.size || o.afterDecline.length > 0) return false;
-  return d.allBandCandidatesBusy(bandIds);
-}
-
-export async function dispatchAndRelay(run: DispatchRun, o: Dispatch, allowCapacityBandFallback?: false): Promise<ModelResult>;
-export async function dispatchAndRelay(run: DispatchRun, o: Dispatch, allowCapacityBandFallback: boolean): Promise<ModelResult | CapacityBandSaturated>;
-export async function dispatchAndRelay(run: DispatchRun, o: Dispatch, allowCapacityBandFallback = false): Promise<ModelResult | CapacityBandSaturated> {
+export async function dispatchAndRelay(run: DispatchRun, o: Dispatch): Promise<ModelResult> {
   const { cfg, clock } = run.deps;
   const deadline = requestDeadline(run, o.bodyRead);
   const answerDeadline = run.facts.stream ? Math.min(deadline, o.admittedAt + cfg.upstreamHeaderMs) : deadline;
@@ -98,7 +71,7 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch, allowCapac
   run.admitting.attemptsAllowedCount = attemptsAllowed({ operators: new Set(o.routes.map((r) => r.record.operator)).size, pinned: run.admitting.pinned, otherOperators: plan.otherOperators, clientRetrying: plan.clientRetrying }, plan.retry);
   run.admitting.clientRetrying = plan.clientRetrying;
   const head = { permit: o.head };
-  if (!run.facts.stream) return bufferedLoop(run, d, o, prepared, answering, deadline, answerDeadline, head, buildNative, allowCapacityBandFallback);
+  if (!run.facts.stream) return bufferedLoop(run, d, o, prepared, answering, deadline, answerDeadline, head, buildNative);
   const translation = run.facts.translation;
   const stage =
     pool !== null
@@ -148,12 +121,7 @@ export async function dispatchAndRelay(run: DispatchRun, o: Dispatch, allowCapac
     }
   }
   timers.clearTimeout(timer);
-  if (early !== "headers" && early.kind === "stopped") {
-    if (isCapacityBandSaturated(run, o, d, early, allowCapacityBandFallback)) {
-      return { kind: "capacity_band_saturated", dispatcher: d, stop: early, bandEndpointIds: o.bandEndpointIds! };
-    }
-    return await stoppedResult(run, d, early);
-  }
+  if (early !== "headers" && early.kind === "stopped") return await stoppedResult(run, d, early);
   const hasStackPeerCandidate = entryPeers(run) !== null && o.routes.some((r) => stackRoute(run, r.record));
   return { kind: "response", response: await openStream(run, d, answering, early, dispatching, headersAt, deadline, stage, fragments, hasStackPeerCandidate) };
 }
@@ -262,7 +230,6 @@ export async function openStream(run: DispatchRun, d: Dispatcher, answering: Ans
   if (early !== "headers") {
     if (run.facts.privatePoolId === null) headers.set("x-gray-provider", await providerRef(early.attempt.route));
     headers.set("x-gray-attempt", String(early.attempt.index + 1));
-    serviceTierHeader(run, headers, early.attempt.route.record, false);
   }
   if (run.answer.gated) headers.set("x-gray-stream-gated", "tool-calls");
   if (resolvedTranslation !== null) for (const [name, value] of Object.entries(resolvedTranslation.headers())) headers.set(name, value);
@@ -402,16 +369,11 @@ export function answeringOf(run: DispatchRun, o: Dispatch, prepared: Prepared): 
 }
 
 /** A non-streaming request's attempts: each answer is read up to its commit; one that fails before closes alone, and the next goes. */
-export async function bufferedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, prepared: Prepared, answering: Answering, deadline: number, answerDeadline: number, head: { permit: Promise<HeadPermit> | null }, buildNative?: () => Prepared, allowCapacityBandFallback = false): Promise<ModelResult | CapacityBandSaturated> {
+export async function bufferedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, prepared: Prepared, answering: Answering, deadline: number, answerDeadline: number, head: { permit: Promise<HeadPermit> | null }, buildNative?: () => Prepared): Promise<ModelResult> {
   try {
     for (;;) {
       const sent = await nextAttempt(run, d, o, prepared, deadline, answerDeadline, head, buildNative);
-      if (sent.kind === "stopped") {
-        if (isCapacityBandSaturated(run, o, d, sent, allowCapacityBandFallback)) {
-          return { kind: "capacity_band_saturated", dispatcher: d, stop: sent, bandEndpointIds: o.bandEndpointIds! };
-        }
-        return await stoppedResult(run, d, sent);
-      }
+      if (sent.kind === "stopped") return await stoppedResult(run, d, sent);
       const attemptAnswering = sent.prepared !== undefined ? answeringOf(run, o, sent.prepared) : answering;
       const read = await buffered(run, attemptAnswering, sent.attempt, sent.response, deadline, d);
       if (read.kind === "uncommitted") {
@@ -467,7 +429,6 @@ export async function primedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, p
         run.answer.leftUnread = true;
         run.answer.leftBeforeFinal = true;
         sent.attempt.controller.abort("client_left_unread");
-        if (!primed.answered) noteUnanswered(run, sent.attempt);
         endLeft(run, sent.attempt, "client_left_unread", !primed.answered);
         return { kind: "stopped", stop: "client_left" };
       }

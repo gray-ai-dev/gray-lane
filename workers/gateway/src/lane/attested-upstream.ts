@@ -7,15 +7,12 @@ import {
 import { get, isObject, parseSerde, readSerdeBytes } from "@gray/json";
 import {
   attestedUpstreamTrustAnchor,
-  c8sUpstreamAnchors,
   readReleaseListText,
   type AttestedUpstreamAnchor,
-  type C8sUpstreamAnchor,
   type PeerReleaseList,
   type QuoteVerifier,
 } from "@gray/lane-verify";
 import {
-  C8S_ATTEST_LB_VERSION,
   C8S_LIMITS,
   verifyC8sAttestation,
   type C8sChainFloor,
@@ -34,7 +31,6 @@ import {
   type SessionPutOutcome,
 } from "@gray/lane-wire";
 import type { RouteRecord } from "../snapshot.ts";
-import { CACHE_SCOPE_ALERT_THROTTLE_MS } from "./cache-scope-alert-throttle.ts";
 import { ROUTE_REFUSAL_MAX_BYTES } from "./endpoint-routes.ts";
 import { LaneFetchRefusal } from "./fetch-refusal.ts";
 import { ATTESTED_LEAF_HEADER, EGRESS_OWN_HEADER } from "./hooks.ts";
@@ -70,7 +66,6 @@ export const ATTESTED_ATTEST_MAX_BYTES = 8 * 1024 * 1024;
 export const ATTESTED_REFRESH_BACKOFF_MS = 10_000;
 export const ATTESTED_REFUSED_BACKOFF_MS = 60_000;
 export const ATTESTED_SESSION_CACHE_MAX = 512;
-export { CACHE_SCOPE_ALERT_THROTTLE_MS };
 
 export const ATTESTED_VERSION_HEADER = "x-gray-attested-version";
 export const ATTESTED_PUSH_HEADER = "x-gray-attested-push";
@@ -119,7 +114,7 @@ export interface AttestedUpstreamSummary {
 }
 
 export interface VerifiedAttestedCluster {
-  readonly anchor: C8sUpstreamAnchor;
+  readonly anchor: AttestedUpstreamAnchor;
   readonly host: string;
   readonly facts: VerifiedC8sSessionFacts;
   readonly verifiedAtMs: number;
@@ -129,7 +124,7 @@ export interface VerifiedAttestedCluster {
 }
 
 export interface AnchorHostIndex {
-  readonly activeByHost: Map<string, C8sUpstreamAnchor>;
+  readonly activeByHost: Map<string, AttestedUpstreamAnchor>;
   readonly allAnchorHosts: Set<string>;
   readonly collidedHosts: Set<string>;
   readonly retiredHosts: Set<string>;
@@ -229,7 +224,7 @@ export function buildAnchorHostIndex(
   anchors: readonly AttestedUpstreamAnchor[],
   nowSec: number,
 ): AnchorHostIndex {
-  const activeByHost = new Map<string, C8sUpstreamAnchor>();
+  const activeByHost = new Map<string, AttestedUpstreamAnchor>();
   const allAnchorHosts = new Set<string>();
   const collidedHosts = new Set<string>();
   const retiredHosts = new Set<string>();
@@ -254,10 +249,8 @@ export function buildAnchorHostIndex(
         activeByHost.delete(host);
         continue;
       }
-      ownerByHost.set(host, anchor.id);
-      // A host of another protocol is kept off the plain routes, and has no active anchor here: this registry cannot
-      // attest it, so an endpoint on it stays unverified.
-      if (!retired && !collidedHosts.has(host) && anchor.protocol === C8S_ATTEST_LB_VERSION) {
+      ownerByHost.set(host, anchor.genesis);
+      if (!retired && !collidedHosts.has(host)) {
         activeByHost.set(host, anchor);
       }
     }
@@ -296,9 +289,8 @@ export class AttestedUpstreamRegistry {
   #anchorsLoaded = false;
   #anchorSyncBackoffUntil = 0;
   #syncingAnchors: Promise<void> | null = null;
-  #listed: readonly AttestedUpstreamAnchor[] = [];
-  #anchors: readonly C8sUpstreamAnchor[] = [];
-  #activeByHost = new Map<string, C8sUpstreamAnchor>();
+  #anchors: readonly AttestedUpstreamAnchor[] = [];
+  #activeByHost = new Map<string, AttestedUpstreamAnchor>();
   #allAnchorHosts = new Set<string>();
   #collidedHosts = new Set<string>();
   #retiredHosts = new Set<string>();
@@ -320,7 +312,6 @@ export class AttestedUpstreamRegistry {
 
   readonly #persistedSessions = new Set<string>();
   readonly #persistingSessions = new Map<string, Running<string | null>>();
-  readonly #cacheScopeMismatchAlertedAt = new Map<string, number>();
 
   constructor(deps: AttestedUpstreamRegistryDeps) {
     this.#deps = deps;
@@ -393,13 +384,13 @@ export class AttestedUpstreamRegistry {
     } catch {
       this.#anchorSyncBackoffUntil = this.#deps.clock() + ATTESTED_REFRESH_BACKOFF_MS;
       this.#deps.log({ level: "warn", event: "attested_anchors_unavailable" });
-      this.#applyAnchors(this.#listed, this.#deps.clock());
+      this.#applyAnchors(this.#anchors, this.#deps.clock());
       return;
     }
     if (list === null) {
       this.#anchorSyncBackoffUntil = this.#deps.clock() + ATTESTED_REFRESH_BACKOFF_MS;
       this.#deps.log({ level: "warn", event: "attested_anchors_unavailable" });
-      this.#applyAnchors(this.#listed, this.#deps.clock());
+      this.#applyAnchors(this.#anchors, this.#deps.clock());
       return;
     }
     const readAt = (candidate: PeerReleaseList) =>
@@ -422,7 +413,7 @@ export class AttestedUpstreamRegistry {
     if (!verified.ok) {
       this.#anchorSyncBackoffUntil = this.#deps.clock() + ATTESTED_REFRESH_BACKOFF_MS;
       this.#deps.log({ level: "warn", event: "attested_anchors_invalid", code: verified.code });
-      this.#applyAnchors(this.#listed, this.#deps.clock());
+      this.#applyAnchors(this.#anchors, this.#deps.clock());
       return;
     }
     this.#anchorsLoaded = true;
@@ -494,7 +485,7 @@ export class AttestedUpstreamRegistry {
    * 4. Advances durable cross-replica floor via `bridge.floorAdvance` STRICTLY BEFORE pinning.
    * 5. Installs verified record and pushes updated egress pin table (`PUT /v1/attested/pins`).
    */
-  refreshCluster(anchor: C8sUpstreamAnchor, host: string, endpointId: string): Promise<void> {
+  refreshCluster(anchor: AttestedUpstreamAnchor, host: string, endpointId: string): Promise<void> {
     const now = this.#deps.clock();
     const running = this.#refreshing.get(anchor.genesis);
     if (running !== undefined && now < running.until) return running.done;
@@ -699,37 +690,12 @@ export class AttestedUpstreamRegistry {
     return {
       state: "verified_fresh",
       pinState: "matched",
-      upstreamId: anchor.id,
       pinnedLeaf: verified.facts.servingLeafSha256,
       sessionId,
       validFromMs: verified.validFromMs,
       validUntilMs: verified.validUntilMs,
       fetch,
     };
-  }
-
-  /**
-   * Records a pre-delivery `X-Gray-Cache-Scope-Sha256` verification failure on a `2xx` attested
-   * upstream response. Returns `true` immediately on the first mismatch for `upstreamId` and at
-   * most once every `CACHE_SCOPE_ALERT_THROTTLE_MS` (30 min, under `ALERT_GROUP_MS` = 1 h) while
-   * mismatches continue, so `gray-alerts` never auto-closes an active fault as recovered while
-   * deduplicating across replicas under `alert_key: cache_scope_echo_mismatch:<upstream_id>`.
-   */
-  onCacheScopeEchoMismatch(endpointId: string, upstreamId: string, reason: string): boolean {
-    const nowMs = this.#deps.clock();
-    const lastAt = this.#cacheScopeMismatchAlertedAt.get(upstreamId);
-    const shouldAlert = lastAt === undefined || nowMs - lastAt >= CACHE_SCOPE_ALERT_THROTTLE_MS;
-    if (shouldAlert) {
-      this.#cacheScopeMismatchAlertedAt.set(upstreamId, nowMs);
-    }
-    this.#deps.log({
-      level: "warn",
-      event: "attested_upstream_cache_scope_mismatch",
-      endpoint_id: endpointId,
-      upstream_id: upstreamId,
-      code: reason,
-    });
-    return shouldAlert;
   }
 
   /**
@@ -764,7 +730,7 @@ export class AttestedUpstreamRegistry {
       await this.syncAnchors();
     }
     const now = this.#deps.clock();
-    const clusters = new Map<string, { readonly anchor: C8sUpstreamAnchor; readonly host: string; readonly endpointId: string }>();
+    const clusters = new Map<string, { readonly anchor: AttestedUpstreamAnchor; readonly host: string; readonly endpointId: string }>();
     for (const row of this.#endpointRows.values()) {
       const anchor = this.#activeByHost.get(row.host);
       if (anchor === undefined || this.#isAnchorRetired(anchor, now)) continue;
@@ -798,7 +764,7 @@ export class AttestedUpstreamRegistry {
     }
   }
 
-  async #runRefreshCluster(anchor: C8sUpstreamAnchor, host: string, endpointId: string): Promise<void> {
+  async #runRefreshCluster(anchor: AttestedUpstreamAnchor, host: string, endpointId: string): Promise<void> {
     const failRefresh = (code: string, extra?: Record<string, unknown>): void => {
       this.#refreshBackoff.set(anchor.genesis, this.#deps.clock() + ATTESTED_REFRESH_BACKOFF_MS);
       this.#deps.log({
@@ -1120,8 +1086,7 @@ export class AttestedUpstreamRegistry {
       }
     }
 
-    this.#listed = anchors;
-    this.#anchors = c8sUpstreamAnchors(anchors);
+    this.#anchors = anchors;
     this.#activeByHost = index.activeByHost;
     this.#allAnchorHosts = index.allAnchorHosts;
     this.#collidedHosts = index.collidedHosts;
@@ -1158,7 +1123,7 @@ export class AttestedUpstreamRegistry {
     return false;
   }
 
-  #isAnchorRetired(anchor: C8sUpstreamAnchor, nowMs: number): boolean {
+  #isAnchorRetired(anchor: AttestedUpstreamAnchor, nowMs: number): boolean {
     if (anchor.retire_after === undefined || anchor.retire_after === null) return false;
     if (!Number.isFinite(nowMs) || nowMs < 0) return true;
     return BigInt(Math.floor(nowMs / 1000)) >= anchor.retire_after;
@@ -1449,7 +1414,7 @@ export class AttestedUpstreamRegistry {
   }
 }
 
-function anchorListsHost(anchor: C8sUpstreamAnchor, host: string): boolean {
+function anchorListsHost(anchor: AttestedUpstreamAnchor, host: string): boolean {
   for (const h of anchor.trusted_hosts) {
     if (h.trim().toLowerCase() === host) return true;
   }
@@ -1464,7 +1429,7 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
   return true;
 }
 
-function sameAnchorMaterial(a: C8sUpstreamAnchor, b: C8sUpstreamAnchor): boolean {
+function sameAnchorMaterial(a: AttestedUpstreamAnchor, b: AttestedUpstreamAnchor): boolean {
   if (
     a.cluster !== b.cluster ||
     a.operator_keys_pem !== b.operator_keys_pem ||

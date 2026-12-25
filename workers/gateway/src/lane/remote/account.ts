@@ -7,9 +7,7 @@ import {
   bridgeCall,
   countInputDtoOf,
   LANE_BRIDGE_READS_ADMIT_POOL_HEADER,
-  LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER,
   LANE_ENTRY_READS_KEY_HELD_HEADER,
-  LANE_ENTRY_READS_LIMIT_REASON_HEADER,
   countResultOf,
   keyRevokedInputDtoOf,
   keyRevokedResultOf,
@@ -49,74 +47,54 @@ function isPlainBadRequest(error: unknown): error is BridgeCallError {
 }
 
 /**
- * Which of an admit's newer members the bridge reads, as this process last heard it: its private pool (`private_pool_id`)
- * and its limit bucket (`bucket`). Each is on while the last bridge answer said so (lane-wire
- * `LANE_BRIDGE_READS_ADMIT_POOL_HEADER`, `LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER`, which such a bridge sets on every answer),
- * off before any answer, after an answer without it, and after a refusal that named the member. One per process
+ * Whether the bridge reads an admit's private pool (`private_pool_id`), as this process last heard it: on while the last
+ * bridge answer said so (lane-wire `LANE_BRIDGE_READS_ADMIT_POOL_HEADER`, which such a bridge sets on every answer), off
+ * before any answer, after an answer without it, and after a refusal that named the member. One per process
  * (`LaneProcessState.bridgeReads`), fed by every answer of the request path's bridge clients (`entry.ts` `bridgeOptionsOf`:
- * the snapshot, the endpoints, the accounts), so any earlier request's reads have set it. The bridge's documents are strict:
- * a bridge of a build before a member refuses an admit that carries it (400), so the lane sends a member only to a bridge
- * that just said it reads it. In the moment a rollout or rollback mixes bridges, the one refusal it may still meet is read
- * off its unknown keys and the admit is sent again without them (`AccountShardRpc.admit`), as before those members.
+ * the snapshot, the endpoints, the accounts), so any earlier request's reads have set it. The bridge's documents are strict: a bridge of a build before refuses an admit
+ * that carries the member (400), so the lane sends a pool only to a bridge that just said it reads one. In the moment a
+ * rollout or rollback mixes bridges, the one refusal it may still meet is read off its unknown key and the admit is sent
+ * again without the pool (`AccountShardRpc.admit`), as before this member.
  */
 export class BridgeAdmitReads {
   #pool = false;
-  #bucket = false;
 
   /** Whether the next admit may carry its pool. */
   get pool(): boolean {
     return this.#pool;
   }
 
-  /** Whether the next admit may carry its bucket. */
-  get bucket(): boolean {
-    return this.#bucket;
-  }
-
-  /** A bridge answer's headers: each member on when they carry its header, off when they do not. */
+  /** A bridge answer's headers: on when they carry the header, off when they do not. */
   heard(headers: Headers): void {
     this.#pool = headers.get(LANE_BRIDGE_READS_ADMIT_POOL_HEADER) === "1";
-    this.#bucket = headers.get(LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER) === "1";
   }
 
-  /** A bridge refused `members`: off until an answer says otherwise. */
-  refused(members: readonly NewerMember[]): void {
-    if (members.includes("private_pool_id")) this.#pool = false;
-    if (members.includes("bucket")) this.#bucket = false;
+  /** A bridge refused the member: off until an answer says otherwise. */
+  refused(): void {
+    this.#pool = false;
   }
 }
 
-/** The members of an admit that a bridge of a build before them refuses. */
-const NEWER_MEMBERS = ["private_pool_id", "bucket"] as const;
-type NewerMember = (typeof NEWER_MEMBERS)[number];
-
-function isNewerMember(key: string): key is NewerMember {
-  return (NEWER_MEMBERS as readonly string[]).includes(key);
+/** The admit without its pool: what a bridge that does not read `private_pool_id` takes (a pool's admit as before it). */
+function withoutPool(input: AdmitInput): AdmitInput {
+  const { privatePoolId: _pool, settlementMode: _mode, ...rest } = input;
+  return rest;
 }
 
-/** The newer members `input` carries. */
-function newerMembersOf(input: AdmitInput): NewerMember[] {
-  return NEWER_MEMBERS.filter((member) => (member === "bucket" ? input.bucket !== undefined : input.privatePoolId !== undefined && input.privatePoolId !== null));
+function pooled(input: AdmitInput): boolean {
+  return input.privatePoolId !== undefined && input.privatePoolId !== null;
 }
 
-/** The admit without `members`: what a bridge that does not read them takes (a pool's admit and any other as before them). */
-function without(input: AdmitInput, members: readonly NewerMember[]): AdmitInput {
-  let out = input;
-  if (members.includes("private_pool_id")) {
-    const { privatePoolId: _pool, settlementMode: _mode, ...rest } = out;
-    out = rest;
-  }
-  if (members.includes("bucket")) {
-    const { bucket: _bucket, ...rest } = out;
-    out = rest;
-  }
-  return out;
-}
-
-/** The members a 400 names, from a bridge whose strict admit schema predates them, when it names nothing else; or null. */
-function unreadMembersOf(error: unknown): readonly NewerMember[] | null {
-  if (!isPlainBadRequest(error) || error.unrecognizedKeys === null || error.unrecognizedKeys.length === 0) return null;
-  return error.unrecognizedKeys.every(isNewerMember) ? (error.unrecognizedKeys as readonly NewerMember[]) : null;
+/** A 400 from a bridge whose strict admit schema predates `private_pool_id`, naming that member and nothing else. */
+function isUnrecognizedAdmitPoolError(error: unknown): error is BridgeCallError & { readonly unrecognizedKeys: readonly string[] } {
+  return (
+    error instanceof BridgeCallError &&
+    error.status === 400 &&
+    (error.bridgeCode === "bad_request" || error.bridgeCode === null) &&
+    error.unrecognizedKeys !== null &&
+    error.unrecognizedKeys.length === 1 &&
+    error.unrecognizedKeys[0] === "private_pool_id"
+  );
 }
 
 /**
@@ -163,32 +141,29 @@ export class AccountShardRpc extends BridgeClient implements ShardRpc {
   }
 
   /**
-   * An admit carries its pool and its limit bucket only while the bridge said it reads them (`BridgeAdmitReads`);
-   * otherwise it goes as before the member, and the shard draws no commitment for it, or counts it in the workspace's
-   * total alone. A refusal that names those members alone (a bridge of a build before, met in the moment of a rollout or
-   * rollback) is sent again without them, once, as `release` does with its newer detail keys: the bridge refused the
-   * document before it called the shard, so no hold was made.
+   * A pool's admit carries its pool only while the bridge said it reads one (`BridgeAdmitReads`); otherwise it goes as
+   * before the member, and the shard draws no commitment for it. A refusal that names the member alone (a bridge of a
+   * build before, met in the moment of a rollout or rollback) is sent again without it, once, as `release` does with its
+   * newer detail keys: the bridge refused the document before it called the shard, so no hold was made.
    *
-   * Every admit says this entry reads a `key_limit` refusal's `held` and a `key_rate_limit` refusal's `limit_reason`
-   * (lane-wire `LANE_ENTRY_READS_KEY_HELD_HEADER`, `LANE_ENTRY_READS_LIMIT_REASON_HEADER`), the entry's own values on the
-   * request it builds; a bridge of a build before them ignores the headers.
+   * Every admit says this entry reads a `key_limit` refusal's `held` (lane-wire `LANE_ENTRY_READS_KEY_HELD_HEADER`), the
+   * entry's own value on the request it builds: a bridge of this build then says when the key's limit is held by its
+   * running requests rather than spent, and one of a build before ignores the header.
    */
   async admit(input: AdmitInput): Promise<AdmitResult> {
     const target = accountTarget(this.#address);
-    const send = without(input, newerMembersOf(input).filter((member) => (member === "bucket" ? !this.#reads.bucket : !this.#reads.pool)));
-    const headers = { [LANE_ENTRY_READS_KEY_HELD_HEADER]: "1", [LANE_ENTRY_READS_LIMIT_REASON_HEADER]: "1" };
+    const send = pooled(input) && !this.#reads.pool ? withoutPool(input) : input;
+    const headers = { [LANE_ENTRY_READS_KEY_HELD_HEADER]: "1" };
     const call = (document: AdmitInput, readUnrecognized: boolean) =>
       this.call("account.admit", bridgeCall("account.admit", target), admitInputDtoOf({ ...document, waitMs: this.#wait(document.waitMs) }), readUnrecognized ? { headers, readUnrecognizedKeysOn400: true } : { headers });
-    if (newerMembersOf(send).length === 0) return admitResultOf(await call(send, false));
+    if (!pooled(send)) return admitResultOf(await call(send, false));
     try {
       return admitResultOf(await call(send, true));
     } catch (error) {
-      const refused = unreadMembersOf(error);
-      if (refused === null) throw error;
-      this.#reads.refused(refused);
-      const event = refused.includes("private_pool_id") ? "lane_account_admit_pool_downgraded" : "lane_account_admit_bucket_downgraded";
-      emitStructuredLog({ level: "warn", event, unrecognized_keys: refused }, { stream: "warn" });
-      return admitResultOf(await call(without(send, refused), false));
+      if (!isUnrecognizedAdmitPoolError(error)) throw error;
+      this.#reads.refused();
+      emitStructuredLog({ level: "warn", event: "lane_account_admit_pool_downgraded", unrecognized_keys: error.unrecognizedKeys }, { stream: "warn" });
+      return admitResultOf(await call(withoutPool(input), false));
     }
   }
 

@@ -1,6 +1,5 @@
 import {
   BridgeWireError,
-  GPU_COLLATERAL_TARGET,
   LANE_BACKGROUND_CALL_MS,
   LANE_BRIDGE_CALL_MS,
   SESSIONS_TARGET,
@@ -11,9 +10,7 @@ import {
   attestedFloorReadAnswerSchema,
   attestedFloorReadRequestDtoOf,
   attestedUpstreamTarget,
-  attestGpuCollateralAnswerSchema,
   bridgeCall,
-  gpuCollateralOf,
   parseWith,
   sessionsGetAnswerSchema,
   sessionsGetRequestDtoOf,
@@ -22,16 +19,13 @@ import {
   type AttestedFloorAdvanceAnswer,
   type AttestedFloorAdvanceRequest,
   type AttestedFloorReadAnswer,
-  type AttestGpuCollateralRequestDto,
-  type GpuCollateralItems,
   type SessionPutOutcome,
 } from "@gray/lane-wire";
 import { BridgeClient, type BridgeClientOptions } from "./client.ts";
 
 /**
- * The entry's attested-upstream bridge client (`attested.floor_advance`, `attested.allowlist_advance`,
- * `attested.floor_read`, `sessions.put`, `sessions.get`, `attest.gpu_collateral`; `@gray/lane-wire` `attested-floor.ts`,
- * `attested-sessions.ts` and `gpu-collateral.ts`).
+ * The entry's attested-upstream bridge client (`attested.floor_advance`, `attested.floor_read`,
+ * `sessions.put`, `sessions.get`; `@gray/lane-wire` `attested-floor.ts` and `attested-sessions.ts`).
  *
  * Every failure (transport error, timeout, non-2xx status, or off-schema response) throws as every
  * bridge call does (`client.ts`); callers decide how to handle retries and fail-closed admission.
@@ -75,42 +69,6 @@ export class RemoteAttestedBridge extends BridgeClient {
     );
     const dto = parseWith("invalid_document", attestedFloorAdvanceAnswerSchema, raw);
     return attestedFloorAdvanceAnswerOf(dto);
-  }
-
-  /**
-   * `attested.allowlist_advance`: the floor of a `fides-cvm/v1` anchor (`genesis` is its floor key, `fidesFloorKey`),
-   * moved by an owner-signed allowlist the bridge verifies against the anchor. The answer has `floor_advance`'s shape.
-   */
-  async allowlistAdvance(
-    req: { readonly genesis: string; readonly endpointId: string; readonly allowlist: string },
-    timeoutMs: number = this.#floorAdvanceTimeoutMs,
-  ): Promise<AttestedFloorAdvanceAnswer> {
-    const raw = await this.call(
-      "attested.allowlist_advance",
-      bridgeCall("attested.allowlist_advance", attestedUpstreamTarget(req.genesis)),
-      { genesis: req.genesis, endpoint_id: req.endpointId, allowlist: req.allowlist },
-      { timeoutMs: boundedTimeout(timeoutMs, this.#floorAdvanceTimeoutMs) },
-    );
-    const dto = parseWith("invalid_document", attestedFloorAdvanceAnswerSchema, raw);
-    return attestedFloorAdvanceAnswerOf(dto);
-  }
-
-  /**
-   * `attest.gpu_collateral`: NVIDIA's RIMs and OCSP answers for the GPUs of a `fides-cvm/v1` machine, held to the
-   * request (`gpuCollateralOf`): an answer out of order, short or naming another item throws. What it delivers is still
-   * unverified; `verifyFidesNode` checks every item under NVIDIA's pinned root.
-   */
-  async gpuCollateral(req: AttestGpuCollateralRequestDto, timeoutMs: number = this.#readTimeoutMs): Promise<GpuCollateralItems> {
-    const raw = await this.call(
-      "attest.gpu_collateral",
-      bridgeCall("attest.gpu_collateral", GPU_COLLATERAL_TARGET),
-      req,
-      { timeoutMs: boundedTimeout(timeoutMs, this.#readTimeoutMs) },
-    );
-    const dto = parseWith("invalid_document", attestGpuCollateralAnswerSchema, raw);
-    const items = gpuCollateralOf(req, dto);
-    if (items === null) throw new BridgeWireError("invalid_document", null, "attest.gpu_collateral answer does not match its request");
-    return items;
   }
 
   async floorRead(

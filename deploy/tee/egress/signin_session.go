@@ -1593,6 +1593,7 @@ func (o *stackOps) signInHealthLocked(account *opsAccount, now time.Time) *opsLo
 			view.LastOKHourMS = &hour
 		}
 	}
+	o.renewals[account.id].told(now).tell(view)
 	return view
 }
 

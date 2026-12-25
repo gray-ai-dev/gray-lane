@@ -70,7 +70,7 @@ export function entryRules(snapshot: GatewaySnapshot, excludeEndpoint?: (route: 
     if (entry !== null && entry.snapshot === snapshot) return entry.rules;
     const rules = entryRulesOver(
       snapshot.routes
-        .filter((r) => !namesOnly(r) && r.availabilityDown !== true)
+        .filter((r) => !namesOnly(r))
         .map((r) => ({ model: r.model, protocol: r.protocol, endpoint: r.auth !== "lane_relay" && r.attestedUpstream !== true })),
       snapshot.entryTranslation === "off",
     );
@@ -79,7 +79,7 @@ export function entryRules(snapshot: GatewaySnapshot, excludeEndpoint?: (route: 
   }
   return entryRulesOver(
     snapshot.routes
-      .filter((r) => !namesOnly(r) && r.availabilityDown !== true)
+      .filter((r) => !namesOnly(r))
       .map((r) => ({
         model: r.model,
         protocol: r.protocol,
@@ -110,7 +110,6 @@ export function entryRulesWithout(snapshot: GatewaySnapshot, model: string, clie
         r.auth !== "lane_relay" &&
         r.attestedUpstream !== true &&
         !namesOnly(r) &&
-        r.availabilityDown !== true &&
         (excludeEndpoint === undefined || !excludeEndpoint(r)),
     );
   const targets = entryTranslationTargets(client, () => false, endpoint);

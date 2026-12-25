@@ -60,7 +60,7 @@ export async function otherOperator(
   // its end and an open circuit's cooldown (the shard's `resting`, as inference.ts reads it).
   const breakerRefused = (route: Route, acquired: Extract<HeadPermit, { readonly ok: false }>): void => {
     // Every refusal of a first call's permit, by its own reason, for the soak's `route_refusal` points (inference.ts).
-    run.routeRefusals.push({ endpointId: route.record.endpointId, protocol: route.record.protocol, rankKey: rankKeyOf(route.record, run.stream, run.rankRegion), group: run.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
+    run.routeRefusals.push({ endpointId: route.record.endpointId, rankKey: rankKeyOf(route.record, run.stream, run.rankRegion), group: run.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
     if (acquired.reason === "busy" && acquired.retryAfterMs !== null) run.rebuildingEnds = Math.min(run.rebuildingEnds ?? Number.POSITIVE_INFINITY, clock() + acquired.retryAfterMs);
     if (acquired.reason !== "breaker_recovering" && acquired.reason !== "breaker_open" && acquired.reason !== "resting" && acquired.reason !== "relay_decline_rest") return;
     const rawEnds = acquired.awaitedMs ?? acquired.retryAfterMs;

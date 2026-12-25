@@ -20,7 +20,6 @@ import {
   type AttestedVerificationMode,
 } from "@gray/lane-wire";
 import { ATTESTED_LEAF_HEADER, EGRESS_HEADER, type EgressOwnAnswer, LANE_CODES, bodyHashOf, egressHeader, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, isAttestedRequiredRoute, laneDuplicateKey, laneSafeLog, laneUpstreamOf, officialUpstream, receiptDraft, stripAttestedResponseHeaders } from "../lane/hooks.ts";
-import { CACHE_SCOPE_ECHO_MISMATCH, CACHE_SCOPE_HEADER, deriveCacheScope, stripCacheScopeHeaders, verifyCacheScopeEcho } from "../lane/cache-scope.ts";
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
@@ -231,32 +230,13 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       if (selection === "same_route") d.stallRepeat(route, stopOfSkip(label));
       return { kind: "continue" };
     }
-    const cacheScopeKey = run.lane!.state.cacheScopeKey;
-    const workspaceId = run.caller.key?.workspaceId;
-    if (
-      cacheScopeKey === undefined ||
-      cacheScopeKey.length !== 32 ||
-      typeof workspaceId !== "string" ||
-      workspaceId.length === 0 ||
-      preparedAttested.upstreamId.length === 0
-    ) {
-      if (retest !== null) gates(run).drop(retest);
-      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
-      const label = "attested_cache_scope_unavailable";
-      passRoute(run, d, route, label);
-      if (selection === "same_route") d.stallRepeat(route, stopOfSkip(label));
-      return { kind: "continue" };
-    }
-    const cacheScope = deriveCacheScope(cacheScopeKey, preparedAttested.upstreamId, workspaceId);
     attestedFetch = preparedAttested.fetch;
     attestedAttempt = {
       mode: attestedMode,
-      upstreamId: preparedAttested.upstreamId,
       pinnedLeaf: preparedAttested.pinnedLeaf,
       sessionId: preparedAttested.sessionId,
       validFromMs: preparedAttested.validFromMs,
       validUntilMs: preparedAttested.validUntilMs,
-      cacheScope,
     };
   }
   // An entry's endpoint route (docs/design/lane-provider-routes.md section 5): the provider's key from the entry's
@@ -358,8 +338,6 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   attempt.evidence = startEvidence(run, route, o.canonical);
   run.admitting.current = attempt;
   run.facts.toolIds?.startAttempt();
-  // A later attempt's record never says what an earlier one's answer carried.
-  run.facts.responseReasoning = null;
   attempt.issuer = await issuerOf(run, route.record, credential);
   if (run.lane !== null && !run.admitting.bridgePreWarned) {
     warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.admitting.bridgePreExtraMs, "admitted", {
@@ -720,12 +698,6 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     headers.delete(EGRESS_HEADER);
     if (lane?.egress !== undefined) headers.set(EGRESS_HEADER, egressHeader(lane.egress));
   }
-  // Always strip any caller-supplied X-Gray-Cache-Scope* header (including underscore/case variants)
-  // before stamping the single per-attempt derived token exclusively on attested external upstreams.
-  stripCacheScopeHeaders(headers);
-  if (attempt.attested !== undefined) {
-    headers.set(CACHE_SCOPE_HEADER, attempt.attested.cacheScope.token);
-  }
   // The attempt's bound and the client's leaving abort it from here on, also while its calls wait for a
   // connection (outbound.ts): a tier C body's R2 connection, then the upstream's.
   let timedOut = false;
@@ -738,15 +710,23 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
   // does for the stream bounds). Production has no timers and keeps the platform's `setTimeout`.
   const timers = run.deps.timers;
   const timer = timers === undefined ? setTimeout(deadlined, Math.max(0, until - clock())) : timers.setTimeout(deadlined, Math.max(0, until - clock()));
-  // A client that leaves before its answer began ends the attempt at once, and nothing is charged (the owner's rule of
-  // 2026-12-24); from the answer's first byte on it is read on (relay.ts `UpstreamReader`). One that has no connection
-  // yet never left the gateway (`started`): no upstream works for it.
+  // A client that leaves does not end an attempt already sent: it is cut only when the Worker could no
+  // longer read its answer (client.ts `readOnUntil`), and then counts as left unread. One that has no
+  // connection yet never left the gateway (`started`): no upstream works for it, and it ends at once.
   /** The outbound gate made the call (a connection): before that the request never left the gateway. */
   let started = false;
-  let left = false;
+  let readOn: unknown | null = null;
   const unsubscribe = run.presence.onLeave(() => {
-    left = true;
-    attempt.controller.abort("client_left");
+    if (!started) {
+      attempt.controller.abort("client_left");
+      return;
+    }
+    const ms = Math.max(0, (run.presence.readOnUntil ?? clock()) - clock());
+    const cut = () => {
+      run.answer.leftUnread = true;
+      attempt.controller.abort("client_left_unread");
+    };
+    readOn = timers === undefined ? setTimeout(cut, ms) : timers.setTimeout(cut, ms);
   });
   let made: { readonly body: UpstreamBody; readonly done: () => void } | null = null;
   let body: ReadableStream<Uint8Array> | null = null;
@@ -824,13 +804,9 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     // lane this is not yet "reached the vendor": gray-egress reads the body before it dials, and an
     // egress 502 with a pre-connect code rolls these marks back in `openAttempt` when no response
     // headers have gone out (a stream whose early headers already named the id keeps the receipt).
-    // An attested attempt's receipt names the second the fetch took the body as `sent_at`: a reader holds it, not
-    // `served_at`, to the session's window, so an answer that outlasts the window still verifies.
-    let sentAtMs: number | null = null;
     body = sendable(made.body, () => {
       taken = true;
       attempt.sentToVendor = true;
-      sentAtMs ??= clock();
       // A buffered Responses request at a Codex route went to its upstream as a stream (D129): measured as one from here,
       // its failures among them (docs/live-speed.md "The upstream's form"), unless egress proves nothing went.
       if (laneCodexBuffered(run, attempt)) attempt.upstreamTransfer = "streamed";
@@ -902,63 +878,12 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
         );
         return { kind: "attested_refused", outcome: postDecision.outcome };
       }
-      const echo = verifyCacheScopeEcho(sent.headers, attempt.attested.cacheScope.sha256);
-      if (!echo.ok) {
-        sent.body?.cancel().catch(() => {});
-        made.done();
-        if (attempt.laneDraft !== undefined) {
-          const failedDraft: LaneReceiptDraft = {
-            ...attempt.laneDraft,
-            upstream: {
-              kind: "failed",
-              required: attempt.attested.mode === "required",
-              name: laneUpstreamOf(route)?.name ?? "",
-              reason: CACHE_SCOPE_ECHO_MISMATCH,
-            },
-          };
-          attempt.laneDraft = failedDraft;
-          run.receipt.laneForwardedDraft = failedDraft;
-          run.receipt.attemptLaneDrafts.set(attempt.index, failedDraft);
-        }
-        emitStructuredLog(
-          laneSafeLog({
-            level: "warn",
-            event: "attested_response_refused",
-            reason: CACHE_SCOPE_ECHO_MISMATCH,
-            endpoint_id: route.endpointId,
-            code: echo.reason,
-          }),
-          { stream: "warn" },
-        );
-        const shouldAlert = run.lane?.attestedUpstreams?.onCacheScopeEchoMismatch?.(
-          route.endpointId,
-          attempt.attested.upstreamId,
-          echo.reason,
-        ) ?? true;
-        if (shouldAlert) {
-          const alertLine = {
-            level: "alert",
-            event: "cache_scope_echo_mismatch",
-            upstream_id: attempt.attested.upstreamId,
-            endpoint_id: route.endpointId,
-            code: echo.reason,
-          };
-          emitStructuredLog(laneSafeLog(alertLine), { stream: "error" });
-          run.lane?.alerts?.(alertLine);
-        }
-        return { kind: "attested_refused", outcome: CACHE_SCOPE_ECHO_MISMATCH };
-      }
-      // This attempt's send moment. A fetch that answered without taking the body has none of its own: the headers'
-      // time, the later one, so a reader never sees an earlier second than the entry checked.
-      const sentAtSec = Math.floor((sentAtMs ?? nowMs) / 1000);
       const verifiedDraft: LaneReceiptDraft = {
         ...attempt.laneDraft!,
         upstream: {
           kind: "verified",
           required: attempt.attested.mode === "required",
           sessionId: attempt.attested.sessionId,
-          cacheScopeSha256: attempt.attested.cacheScope.sha256,
-          sentAtSec,
         },
       };
       attempt.laneDraft = verifiedDraft;
@@ -981,12 +906,17 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     // server's `close_attempt` gives back that of an attempt neither observed nor sent. One that reached a connection
     // keeps it: its probe went, whatever came of it.
     if (!started) abandonLease(run, attempt.route);
-    if (left) return { kind: "left", silent: started };
+    if (run.presence.gone && (run.answer.leftUnread || !started)) return { kind: "left", silent: started };
     if (timedOut) return { kind: started ? "timeout" : "unsent" };
     return { kind: taken ? "transport" : "connect" };
   } finally {
-    if (timers === undefined) clearTimeout(timer as ReturnType<typeof setTimeout>);
-    else timers.clearTimeout(timer);
+    if (timers === undefined) {
+      clearTimeout(timer as ReturnType<typeof setTimeout>);
+      if (readOn !== null) clearTimeout(readOn as ReturnType<typeof setTimeout>);
+    } else {
+      timers.clearTimeout(timer);
+      if (readOn !== null) timers.clearTimeout(readOn);
+    }
     // From the answer on, its reader bounds the read after the client left (relay.ts `UpstreamReader`).
     unsubscribe();
   }

@@ -200,7 +200,7 @@ export interface ApiRunCore {
   attemptsAllowedCount: number | null;
   clientRetrying: boolean | null;
   retryStop: Stop | null;
-  readonly skippedRoutes: { endpointId: string; reason: string; protocol?: Protocol }[];
+  readonly skippedRoutes: { endpointId: string; reason: string }[];
   routingCandidates: CandidateRecord[];
   headReason: string | null;
   planProbe: string | null;
@@ -211,7 +211,7 @@ export interface ApiRunCore {
   kept: readonly AdmittedRoute<Route>[];
   readonly pattern: Pattern;
   rankingBaseAgeMs: number | null;
-  readonly routeRefusals: { endpointId: string; protocol?: Protocol; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[];
+  readonly routeRefusals: { endpointId: string; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[];
   rankedRead: { readonly ageMs: number | null; readonly spanMs: number | null };
   readonly estimates: Map<string, RecordedEstimate>;
   isolateGapMs: number | null | undefined;
@@ -234,7 +234,6 @@ export interface ApiRunCore {
   modelTag: string | null;
   preferenceRecord: PreferenceFacts | null;
   preferenceSettingSources: PreferenceSettingSources;
-  ignoreSingleSupplier: boolean;
   steeredAway: ReadonlyMap<string, AccountBlock>;
   recoveryProbeEndpoint: string | null;
   readonly traffic: RequestEvidence;

@@ -47,36 +47,10 @@ export {
   type EnvWorkspaceLimits,
   type ParseResult as WorkspaceLimitsParseResult,
   type WorkspaceLimitSource,
-  type KvOverrideCacheOptions,
+  type WorkspaceLimitsCacheOptions,
   type WorkspaceLimitsKvReader,
   type WorkspaceLimitsOverride,
 } from "./workspace-limits.ts";
-export {
-  LIMIT_BUCKETS,
-  LIMIT_REASONS,
-  MODEL_BUCKETS_MAX,
-  MODEL_LIMIT_BUCKETS,
-  VIDEO_CONCURRENCY_RETRY_AFTER_MS,
-  WORKSPACE_BUCKET_LIMITS_KV_KEY,
-  WorkspaceBucketLimitsCache,
-  admittedBucket,
-  concurrencyRetryAfterMs,
-  isLimitBucket,
-  isModelLimitBucket,
-  parseAdmitBucketLimits,
-  parseWorkspaceBucketLimits,
-  requestBucket,
-  resolveBucketLimits,
-  workspaceLimitHit,
-  type BucketLimits,
-  type BucketLimitsMap,
-  type LimitBucket,
-  type LimitHit,
-  type LimitReason,
-  type LimitUse,
-  type ModelLimitBucket,
-  type WorkspaceBucketLimitsOverride,
-} from "./workspace-buckets.ts";
 /** The RPC surfaces between Workers and between two versions of one, and the rules a release keeps them by (`rpc.ts`). */
 export {
   ADDED_CALLS,
@@ -1019,33 +993,6 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "3000 bps (30%): over 400x above the measured 0.07% production baseline of unread disconnects, leaving honest high-cancel sessions " +
       "(such as Claude Code Esc cancellations) unthrottled while stopping abusive $0 disconnect loops (CASE-05 B1).",
     doc: "Minimum ratio of qualifying $0 disconnects to admitted requests for a key (in basis points, 10000 = 100%) required to trigger throttling.",
-  },
-  {
-    name: "FREE_DISCONNECT_LATE_MIN_COUNT",
-    key: "freeDisconnectLateMinCount",
-    workers: ["gateway"],
-    type: "int",
-    default: "20",
-    min: 1,
-    max: 10000,
-    source:
-      "Ruled 2026-12-24 on a replay of seven days of production (230 keys): the entry had noticed at most 7 leavings of any age in 10 " +
-      "minutes on one key. Counting every request past 100 s that was not streamed as left, answered or not, gives at most 24 and stops " +
-      "no key together with FREE_DISCONNECT_LATE_RATIO_BPS.",
-    doc: "Late leavings of a key within FREE_DISCONNECT_WINDOW_MS (requests not streamed, left unanswered after 60 s or more) before they can stop it. They count apart from FREE_DISCONNECT_MIN_COUNT.",
-  },
-  {
-    name: "FREE_DISCONNECT_LATE_RATIO_BPS",
-    key: "freeDisconnectLateRatioBps",
-    workers: ["gateway"],
-    type: "int",
-    default: "5000",
-    min: 100,
-    max: 10000,
-    source:
-      "Ruled 2026-12-24, 5000 bps (half): a slow model makes an honest client give up on some of its requests, and a key that loses half " +
-      "of them gets no use from Gray either.",
-    doc: "Minimum share of a key's admitted requests (in basis points, 10000 = 100%) its late leavings must reach to stop it.",
   },
   {
     name: "ENDPOINT_ROOT_LOCATION_HINT",
@@ -2591,8 +2538,6 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
       "on reads them and records each failure they decided as legacy_text; off reads codes and statuses only, so an uncoded failure keeps its " +
       "circuit alone and rests nothing",
   },
-  // Above 60, a streamed request left between 60 s and this bound counts as a late leaving (@gray/account LATE_LEAVING_MS),
-  // which is meant for requests that are not streamed: change both together.
   {
     name: "UPSTREAM_ATTEMPT_SECONDS",
     key: "upstreamAttemptSeconds",
@@ -3402,7 +3347,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     source:
       "Per-workspace concurrent in-flight hold cap (2026-12-16): caps live non-expired open holds per workspace on AccountShardDO " +
       "across both confidential-lane and gateway traffic so a single workspace cannot starve shared supplier capacity. " +
-      "0 disables enforcement in local/test defaults; production sets 20 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
+      "0 disables enforcement in local/test defaults; production sets 6 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
     doc: "Maximum concurrent in-flight holds per workspace enforced by AccountShardDO (0 disables enforcement).",
   },
   {
@@ -3428,7 +3373,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     source:
       "Per-workspace admitted requests-per-minute cap (2026-12-16): bounds aggregate keyed admissions across all API keys of a workspace " +
       "per UTC minute on AccountShardDO so creating multiple API keys cannot multiply workspace throughput past launch capacity. " +
-      "0 disables enforcement in local/test defaults; production sets 240 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
+      "0 disables enforcement in local/test defaults; production sets 60 with live SNAPSHOT_KV dial-down via workspace-limits:v1.",
     doc: "Maximum admitted keyed requests per UTC minute across all keys of one workspace on AccountShardDO (0 disables enforcement).",
   },
   {
@@ -4056,8 +4001,6 @@ export interface GatewayConfig {
   readonly freeDisconnectMinVolume: number;
   readonly freeDisconnectMinCount: number;
   readonly freeDisconnectRatioBps: number;
-  readonly freeDisconnectLateMinCount: number;
-  readonly freeDisconnectLateRatioBps: number;
   readonly endpointRootLocationHint: LocationHint;
   readonly streamTotalSeconds: number;
   readonly bodyParseMaxBytes: number;

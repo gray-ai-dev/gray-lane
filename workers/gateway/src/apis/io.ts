@@ -5,7 +5,7 @@
  */
 import type { FreeDisconnectClass } from "@gray/account";
 import { ApiError, shapeOf, type Next } from "@gray/errors";
-import { leftCounts } from "../client.ts";
+import { leftWithin } from "../client.ts";
 import { responseHash } from "../lane/hooks.ts";
 import { type VideoJobIo, videoJobIo } from "../lane/video-jobs.ts";
 import type { Attempt, ApiRunCore } from "./state.ts";
@@ -89,7 +89,7 @@ export function told(run: ApiRunCore, error: ApiError): ApiError {
  * (@gray/account `UNANSWERED_DISCONNECT_CLASSES`; counted only, ruled 2026-12-22: nothing is charged, as before).
  */
 export function unansweredClass(run: ApiRunCore, attempt: Attempt): FreeDisconnectClass | undefined {
-  return leftCounts(run.presence, attempt.startedAt, run.deps.cfg.upstreamAttemptSeconds * 1000, run.stream) ? "model_api_unanswered" : undefined;
+  return leftWithin(run.presence, attempt.startedAt, run.deps.cfg.upstreamAttemptSeconds * 1000) ? "model_api_unanswered" : undefined;
 }
 
 export function leftDetail(

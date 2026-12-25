@@ -392,17 +392,6 @@ export const EGRESS_MAX_BODY_BYTES_MAX = 32 * 1024 * 1024;
 export const INFLIGHT_BODY_FLAG = "-max-inflight-body-bytes";
 export const INFLIGHT_BODY_BYTES_MAX = 1024 * 1024 * 1024;
 export const ENTRY_OTHER_BODY_BYTES = 128 * 1024 * 1024;
-/**
- * Default layout only: the bodies above 4 MiB the lane holds at once (its literal LARGE_BODY_ENV) and egress's
- * LARGE_BODY_FLAG beside it, spelled so. Either one that is missing is LARGE_BODY_DEFAULT, as the lane (body-limits.ts
- * LANE_LARGE_BODY_MAX_CONCURRENT) and egress (deploy/tee/egress/config.go defaultLargeBodyMaxConcurrent) read it. Both name
- * the same number, and that many of the lane's largest body fit in ENTRY_OTHER_BODY_BYTES: a body the lane admitted is
- * never refused by its own egress. At most LARGE_BODY_MAX_CONCURRENT_MAX, above which both refuse to start.
- */
-export const LARGE_BODY_ENV = "LANE_LARGE_BODY_MAX_CONCURRENT";
-export const LARGE_BODY_FLAG = "-large-body-max-concurrent";
-export const LARGE_BODY_DEFAULT = 4;
-export const LARGE_BODY_MAX_CONCURRENT_MAX = 64;
 export const MEMORY_LIMIT_FLAG = "-memory-limit";
 export const EGRESS_RUNTIME_BYTES = 128 * 1024 * 1024;
 const RELEASE_KEY = /^[0-9a-f]{64}$/;
@@ -462,23 +451,13 @@ export const PRIVATE_POOLS_ENV = "LANE_PRIVATE_POOLS";
 export const ROUTING_CONGESTION_MODE_ENV = "ROUTING_CONGESTION_MODE";
 const ROUTING_CONGESTION_MODES = Object.freeze(["off", "redraw_only", "all"]);
 /**
- * `--lane-video-v25-wire`, default layout only: `off` or `on` (@gray/config LANE_VIDEO_V25_WIRE, the gateway's
- * `laneVideoV25Wire`). Measured: decides whether entry video job writers emit Video Protocol v2.5 wire fields
- * (`seconds_requested`, `input_media_held`, `input_media_billed`) and treat v2.5 offers as routable.
- */
-export const VIDEO_V25_WIRE_ENV = "LANE_VIDEO_V25_WIRE";
-const VIDEO_V25_WIRE_VALUES = Object.freeze(["off", "on"]);
-/**
  * `--client-front`, default layout only: `on` puts gray-peerlink's front between the clients and workerd, so a client
- * that closes its connection aborts its request at once (bin/entrypoint.mjs `clientFrontLayout`); `observe` puts it there
- * to count alone. Absent is off, and the compose is then the one measured before the setting existed. The entrypoint
- * refuses it in the stack layout.
+ * that closes its connection aborts its request at once (bin/entrypoint.mjs `clientFrontLayout`). Absent is off, and the
+ * compose is then the one measured before the setting existed. The entrypoint refuses it in the stack layout.
  */
 export const CLIENT_FRONT_ENV = "LANE_CLIENT_FRONT";
-/** What `--client-front`, and an environment's `client_front`, may say. */
-export const CLIENT_FRONTS = Object.freeze(["on", "off", "observe"]);
 /** Every lane setting of routing PR 9 only an entry may carry. */
-const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, PRIVATE_POOLS_ENV, ROUTING_CONGESTION_MODE_ENV, VIDEO_V25_WIRE_ENV, LARGE_BODY_ENV, ...PEER_TUNABLES]);
+const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, PRIVATE_POOLS_ENV, ROUTING_CONGESTION_MODE_ENV, ...PEER_TUNABLES]);
 /** Go's flag package reads `-name`, `--name`, `-name=v` and `--name=v` alike; the gate reads every spelling. */
 function goFlag(name) {
   return new RegExp(`^--?${name}(?:=.*)?$`);
@@ -2239,16 +2218,12 @@ function checkEntryPeers(services, label, problems) {
     problems.push(`${label}: lane.${PRIVATE_POOLS_ENV} must be "on" or "off"`);
   }
   const clientFront = environment.get(CLIENT_FRONT_ENV);
-  if (clientFront !== undefined && !CLIENT_FRONTS.includes(clientFront)) {
-    problems.push(`${label}: lane.${CLIENT_FRONT_ENV} must be "on", "off" or "observe"`);
+  if (clientFront !== undefined && clientFront !== "on" && clientFront !== "off") {
+    problems.push(`${label}: lane.${CLIENT_FRONT_ENV} must be "on" or "off"`);
   }
   const routingCongestionMode = environment.get(ROUTING_CONGESTION_MODE_ENV);
   if (routingCongestionMode !== undefined && !ROUTING_CONGESTION_MODES.includes(routingCongestionMode)) {
     problems.push(`${label}: lane.${ROUTING_CONGESTION_MODE_ENV} must be one of "off", "redraw_only", or "all"`);
-  }
-  const videoV25Wire = environment.get(VIDEO_V25_WIRE_ENV);
-  if (videoV25Wire !== undefined && !VIDEO_V25_WIRE_VALUES.includes(videoV25Wire)) {
-    problems.push(`${label}: lane.${VIDEO_V25_WIRE_ENV} must be "off" or "on"`);
   }
   for (const name of PEER_TUNABLES) {
     const value = environment.get(name);
@@ -2322,26 +2297,6 @@ function checkEntryRoutes(services, label, problems) {
   }
   checkEntryRouteBody(command, label, problems);
   checkEntryBodyBudget(command, label, problems);
-  checkEntryLargeBodies(services, command, label, problems);
-}
-
-/** Default layout: the lane's large-body slots and egress's (LARGE_BODY_ENV's comment). */
-function checkEntryLargeBodies(services, command, label, problems) {
-  const laneEnv = environmentOf(services.get("lane"));
-  const raw = laneEnv.get(LARGE_BODY_ENV) ?? String(LARGE_BODY_DEFAULT);
-  if (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > LARGE_BODY_MAX_CONCURRENT_MAX) {
-    problems.push(`${label}: lane.${LARGE_BODY_ENV} '${raw}' is not a whole number in 1..${LARGE_BODY_MAX_CONCURRENT_MAX}: the bodies above 4 MiB the entry holds at once`);
-    return;
-  }
-  const named = command.some((arg) => goFlag(LARGE_BODY_FLAG.slice(1)).test(arg));
-  const slots = named ? onceBytes(command, LARGE_BODY_FLAG, `egress takes the ${raw} bodies above 4 MiB the lane holds at once (${LARGE_BODY_ENV})`, label, problems) : LARGE_BODY_DEFAULT;
-  if (slots !== null && slots !== Number(raw)) {
-    problems.push(`${label}: egress's ${LARGE_BODY_FLAG} ${slots} is not lane.${LARGE_BODY_ENV} ${raw} (${LARGE_BODY_DEFAULT} where the compose names none): both are raised together`);
-  }
-  const body = Number(laneEnv.get("BODY_RAW_MAX_BYTES") ?? laneEnv.get("BODY_PARSE_MAX_BYTES"));
-  if (Number.isSafeInteger(body) && Number(raw) * body > ENTRY_OTHER_BODY_BYTES) {
-    problems.push(`${label}: lane.${LARGE_BODY_ENV} ${raw} bodies of ${body} bytes are above ${ENTRY_OTHER_BODY_BYTES}, what egress's body budget keeps beside the forms`);
-  }
 }
 
 /** The whole-number value of `flag`, spelled so and once in `command`; a problem and null otherwise. */
@@ -2939,7 +2894,7 @@ function applyComposeFlags(composeText, options) {
   }
   if (options.clientFront !== undefined) {
     if (layoutSpec(options).name === "stack") throw new Error("--client-front is not a stack compose value: a stack VM's requests arrive through its peerlink");
-    if (!CLIENT_FRONTS.includes(options.clientFront)) throw new Error(`--client-front '${options.clientFront}' is not on, off or observe`);
+    if (options.clientFront !== "on" && options.clientFront !== "off") throw new Error(`--client-front '${options.clientFront}' is not on or off`);
     measured = addEnvLineAfter(measured, PEERS_ENV, CLIENT_FRONT_ENV, options.clientFront, "--client-front");
   }
   if (options.routingCongestionMode !== undefined) {
@@ -2948,13 +2903,6 @@ function applyComposeFlags(composeText, options) {
       throw new Error(`--routing-congestion-mode '${options.routingCongestionMode}' is not one of ${ROUTING_CONGESTION_MODES.join(", ")}`);
     }
     measured = addEnvLineAfter(measured, PEERS_ENV, ROUTING_CONGESTION_MODE_ENV, options.routingCongestionMode, "--routing-congestion-mode");
-  }
-  if (options.laneVideoV25Wire !== undefined) {
-    if (layoutSpec(options).name === "stack") throw new Error("--lane-video-v25-wire is not a stack compose value: only the entry writes video jobs");
-    if (!VIDEO_V25_WIRE_VALUES.includes(options.laneVideoV25Wire)) {
-      throw new Error(`--lane-video-v25-wire '${options.laneVideoV25Wire}' is not one of ${VIDEO_V25_WIRE_VALUES.join(", ")}`);
-    }
-    measured = addEnvLineAfter(measured, PEERS_ENV, VIDEO_V25_WIRE_ENV, options.laneVideoV25Wire, "--lane-video-v25-wire");
   }
   for (const [option, flag] of [["laneKeyId", "--lane-key-id"], ["relayId", "--relay-id"], ["relayTokenUrl", "--relay-token-url"], ["relayRegistry", "--relay-registry"]]) {
     if (options[option] !== undefined) throw new Error(`${flag} is gone: the stack layout's relay identity is the app's encrypted env (S54), and the default layout has none`);
@@ -3206,9 +3154,8 @@ const USAGE = `usage: app-compose.mjs [--check] [--out <file>] [--compose <file>
   [--lane-peers true|false (default layout only)] [--gateway-enabled true|false (default layout only; default true)]
   [--tunnel-ticket-public-key <64 hex> (default layout only: dedicated Ed25519 key for tunnel tickets)]
   [--lane-private-pools on|off (default layout only: whether the entry reads the private pools)]
-  [--client-front on|off|observe (default layout only: gray-peerlink's front before workerd; off when absent)]
+  [--client-front on|off (default layout only: gray-peerlink's front before workerd; off when absent)]
   [--routing-congestion-mode off|redraw_only|all (default layout only: isolate-local SoftCapacity congestion pricing)]
-  [--lane-video-v25-wire off|on (default layout only: Video Protocol v2.5 wire fields and v2.5 offer routing)]
   [--peer-entries <name>[,<name>...] (stack layout only: the entries the VM dials first)]
   [--kms-url <https url> (stack layout only: an app on an on-chain KMS, whose lane keeps the KMS lease)]
   [--image <name@sha256:<64 hex>>] [--pre-launch <file>] [--allow-placeholders]
@@ -3218,7 +3165,7 @@ const VALUE_OPTIONS = new Set([
   "--out", "--compose", "--image", "--target", "--kms-ca-pubkey", "--deploy-env", "--tls-domain", "--bridge-url",
   "--keyset-not-after", "--scheduler-pick-ms", "--layout", "--pre-launch", "--release-public-key",
   "--release-freshness-public-key", "--lane-peers", "--gateway-enabled", "--tunnel-ticket-public-key",
-  "--lane-private-pools", "--client-front", "--routing-congestion-mode", "--lane-video-v25-wire", "--peer-entries", "--kms-url",
+  "--lane-private-pools", "--client-front", "--routing-congestion-mode", "--peer-entries", "--kms-url",
   "--tls-replica-domain-pattern", "--tls-extra-domains", "--tls-extra-replica-patterns", "--console-origin", "--api-origin", "--api-forward-public-key",
 ]);
 const BOOLEAN_OPTIONS = new Set(["--check", "--allow-placeholders", "--help"]);
@@ -3287,7 +3234,6 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     lanePrivatePools: values["--lane-private-pools"],
     clientFront: values["--client-front"],
     routingCongestionMode: values["--routing-congestion-mode"],
-    laneVideoV25Wire: values["--lane-video-v25-wire"],
     gatewayEnabled: values["--gateway-enabled"],
     peerEntries: values["--peer-entries"],
     kmsUrl: values["--kms-url"],

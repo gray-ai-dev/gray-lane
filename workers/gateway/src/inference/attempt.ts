@@ -9,7 +9,7 @@ import { type AccountBlockGates, type BlockLease, type Outcome as EndpointOutcom
 import { ApiError, type AttemptFailure, type ClassifyContext, ERROR_BODY_LIMIT, type Next, type RefusedWith, type RestReading, type Outcome as RetryOutcome, agentRefusal, decideRest, signatureReference } from "@gray/errors";
 import type { Json } from "@gray/json";
 import type { RouteAttemptCode } from "@gray/lane-wire";
-import { type AnswerChecks, type CanonicalRequest, Overlay, UNCOUNTED_CHECKS, attemptOverlay, openAiFamily } from "@gray/protocol";
+import { type AnswerChecks, type CanonicalRequest, Overlay, UNCOUNTED_CHECKS, attemptOverlay } from "@gray/protocol";
 import { type AccountFaultVerdict, DEFAULT_ROUTING_POLICY, ROUTING_DISPATCH_SKIP_REASON_PATTERN, type RoutingDispatchSkip, type RoutingDispatchSkipStep } from "@gray/routing";
 import { accountBlockIsolate } from "../account-blocks.ts";
 import { type AttemptEnd, Dispatcher, type HeldRefusal, type PassFacts, attemptCode, failureEnd, servedLater } from "../dispatcher.ts";
@@ -20,12 +20,11 @@ import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
 import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined, markSessionUnguarded, pauseWarmCarry } from "../preference.ts";
 import { isolateAccountFaults } from "../account-faults.ts";
-import { leftCounts } from "../client.ts";
+import { leftWithin } from "../client.ts";
 import { isolateHangs } from "../client-hangs.ts";
 import { isolateDeclines, isolateSoftCapacity, resolveCongestionMode, softCapacityOutcomeOf } from "../declines.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
 import { BEDROCK_ACCOUNT_REST_SAID, bedrockAccount, bedrockAccountPeers, isolateAccountRefusals, keyDigest } from "../lane/bedrock/route.ts";
-import { priorityRouteKind } from "../money.ts";
 import { type Route, probeLeases, rankKeyOf } from "../routes.ts";
 import { attemptMeasures, attemptRouteCode, countedChecks, dispatchRecord, unbudgeted } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
@@ -34,7 +33,7 @@ import { AttemptEvidence, type FailedEnd, wantsJson } from "../traffic-evidence.
 import { hostOf, laneProviderFailure, laneRouteFilesNoRest, permitKey, provesImageOutput, relayOf } from "./attempt-pure.ts";
 import { type LaneAttemptRun, laneCodexRoute, laneStoreOffRoute, reportLaneNotSent, reportLanePick } from "./lane-attempt.ts";
 import { peerAttemptChecks, peerStreamTiming } from "./peer-end.ts";
-import { estimationPoint, pinnedByCustomer, speedSampled, throughputTokens } from "./settle-pure.ts";
+import { estimationPoint, speedSampled, throughputTokens } from "./settle-pure.ts";
 import { rankRegion } from "./stack-routes.ts";
 import { type AdmissionState, type RecordedDispatchSkip, rankingFeedAt } from "./state.ts";
 import type { Attempt, Dispatch, Prepared, Release, Uncommitted } from "./types.ts";
@@ -82,22 +81,12 @@ export function endAttempt(
 ): void {
   if (attempt.ended) return;
   attempt.ended = true;
-  // What becomes of a ModelTrace fingerprint probe says nothing of its route's health (`CallerState.fingerprintCheck`)
-  // and suppresses early rechecks (`noRecheck`). Customer-pinned requests (`pinnedByCustomer`, 2026-12-23
-  // anti-griefing) stay out of hourly availability/uptime (`healthExempt` on successes and failures alike), route
-  // circuits, measured ranking samples, and isolate congestion/decline pressure, while a pinned success still closes
-  // circuits/ends rests, supplier account/rate-limit rests still file (`restRoute`), and permanent 401/402/403/404
-  // refusals still trigger early rechecks (no `noRecheck`).
-  const noRecheck = run.caller.fingerprintCheck;
-  const pinned = pinnedByCustomer(run.caller, run.routing.preference, run.routing.ignoreSingleSupplier);
-  const freed = attempt.freeNoUsage === true ? FREE_DELIVERY : null;
-  const released = freed?.outcome ?? outcome;
-  const pinnedFailure = pinned && released.kind === "supplier_failure";
-  const pinnedDecline = pinned && outcome.kind === "not_counted" && (outcome.reason === "relay_declined" || outcome.reason === "relay_pacing_declined");
+  // What becomes of a ModelTrace fingerprint probe says nothing of its route's health (`CallerState.fingerprintCheck`).
+  const healthExempt = run.caller.fingerprintCheck;
   // Every other end of a stack route's attempt fills its route's window of the account-fault guard (`peerFailed` says
   // an account fault itself), so the guard reads the route's latest attempts, not its latest faults alone.
   // Nothing is read or written while the isolate holds no route with an account fault in its window.
-  if (attempt.peer !== undefined && facts.routeAttemptAccountFaults === undefined && !noRecheck && !pinned) {
+  if (attempt.peer !== undefined && facts.routeAttemptAccountFaults === undefined && !healthExempt) {
     const faults = run.deps.accountFaults ?? isolateAccountFaults();
     if (faults.size > 0) faults.other(rankKeyOf(attempt.route.record, run.facts.stream === true, rankRegion(run, attempt.route.record)));
   }
@@ -119,10 +108,10 @@ export function endAttempt(
   // - `"redraw_only"`: updates `DeclineMemory` (for fresh draws) AND `SoftCapacityMemory` (for declined redraws).
   // - `"all"`: updates `SoftCapacityMemory` only (`DeclineMemory` unused).
   const congestionMode = resolveCongestionMode(run.deps.cfg.routingCongestionMode);
-  if (congestionMode !== "all" && outcome.kind === "not_counted" && (outcome.reason === "relay_declined" || outcome.reason === "relay_pacing_declined") && !run.caller.modelCheck && !pinned) {
+  if (congestionMode !== "all" && outcome.kind === "not_counted" && (outcome.reason === "relay_declined" || outcome.reason === "relay_pacing_declined") && !run.caller.modelCheck) {
     (run.deps.declines ?? isolateDeclines()).declined(record.endpointId, record.model, run.deps.clock());
   }
-  if (congestionMode !== "off" && !pinned) {
+  if (congestionMode !== "off") {
     const softOutcome = softCapacityOutcomeOf({
       modelCheck: run.caller.modelCheck,
       rejected: facts.rejected === true,
@@ -164,7 +153,7 @@ export function endAttempt(
   // An answer at the attempt's rank key ends the rests on it that began no later than it was sent (the server's
   // `served_rest`, as its ranker records the answer): this isolate's ranking stops reading them at once, as the
   // shard tells the roots (rests.ts `ShardRests.answered`).
-  if (outcome.kind === "success" && !noRecheck) restsAnswered(run, attempt);
+  if (outcome.kind === "success" && !healthExempt) restsAnswered(run, attempt);
   // A delivered answer establishes the request's session at its route, or refreshes the session it hit there
   // (docs/utility-routing.md "Sessions", `SessionStore.answered`): at the route's customer prices, judged against the
   // records as they were when the attempt started, so a late answer never replaces a newer provider.
@@ -244,8 +233,7 @@ export function endAttempt(
     // The lane's every attempt says whether it failed on its provider's answer (`laneFailures`): false where nothing
     // said so, which tells gray-jobs this entry sends it (2026-11-23).
     ...(run.lane === null ? {} : { providerFailure: attempt.providerFailure === true }),
-    ...(noRecheck || pinned ? { healthExempt: true as const } : {}),
-    ...(noRecheck ? { noRecheck: true as const } : {}),
+    ...(healthExempt ? { healthExempt: true as const } : {}),
     // Its route's estimate as its ranking read it (r29), apart from the measures a held refusal replaces.
     ...(attempt.estimate === undefined ? {} : { rankedEstimate: attempt.estimate }),
     // Closed-list stack `not_dialed` code (`@gray/lane-wire` `ROUTE_ATTEMPT_CODES`), never free text.
@@ -278,9 +266,11 @@ export function endAttempt(
   // An answer its client got free goes back as @gray/endpoint's FREE_DELIVERY says (the server's
   // `FreeDelivery::attempt_end`; area circuit, op `delivered_free`): its route's success, saying so, never a
   // supplier failure of its circuit.
+  const freed = attempt.freeNoUsage === true ? FREE_DELIVERY : null;
   // Its ranking sample's measures (the server's `Observation`): its latency, its own time to first token, the output
   // tokens a charged answer's throughput counts (none for a free one, one Gray failed, or one whose output speed cannot
   // be told from it: `throughputTokens`, docs/live-speed.md "Output speed"), a counted failure's kind.
+  const released = freed?.outcome ?? outcome;
   const charged = released.kind === "success" && !answered && freed === null;
   // A model check, or a request that chose its routes, is no speed sample (`speedSampled`): its measure keeps latency,
   // failure and session for availability and the circuit, with no time to first token and no throughput, so its
@@ -317,26 +307,17 @@ export function endAttempt(
     ...(derivedCode === undefined ? {} : { routeAttemptCode: derivedCode }),
   };
   const est = estimationPoint(attempt, charged, tokens);
-  // Anti-griefing (2026-12-23): a customer-pinned `supplier_failure` or relay decline releases its permit
-  // health-neutrally (never tripping the circuit, incrementing failure/decline/pacing counts, or extending a recovery
-  // cooldown) while keeping concurrency hold (`unobserved`), token accounting, and the attempt's own log record truthful.
-  // Pinned successes also omit `measure` on release (`est` is already null whenever `pinned` is true because
-  // `pinnedByCustomer` implies `!speedSampled`) so pinned traffic stays symmetric and never feeds measured ranking
-  // samples (`circuit.ts` `rankingState`/`rankingKey`), while still closing open circuits and clearing rests.
-  const pinnedNeutral = pinnedFailure || pinnedDecline;
-  const permitOutcome: EndpointOutcome = pinnedNeutral ? { kind: "not_counted", reason: "gray_error" } : released;
-  const { refusal: _pinnedRefusal, ...neutralRest } = rest;
   const release: ReleaseFacts = {
-    ...(pinnedNeutral ? neutralRest : rest),
+    ...rest,
     stream: run.facts.stream === true,
-    ...(pinned ? {} : { measure }),
+    measure,
     ...(est === null ? {} : { est }),
     ...(attempt.totalTokens !== undefined && attempt.totalTokens > 0 ? { tokens: attempt.totalTokens } : {}),
     // The shard's view of the account-block gates hears the answer too (a refusal's block comes in `facts`).
     ...(outcome.kind === "success" && !answered ? { accountBlock: { kind: "served" as const, model: record.model, pattern: run.routing.pattern } } : {}),
     ...(attempt.committed ? { served: true } : {}),
     ...(attempt.next === "same_operator" || attempt.next === "same_route" || attempt.next === "second_opinion" ? { repeat: true } : {}),
-    ...(pinnedNeutral || freed === null ? {} : { freeNoUsage: freed.freeNoUsage }),
+    ...(freed === null ? {} : { freeNoUsage: freed.freeNoUsage }),
   };
   // The upstream may still be working on what it took only when the attempt did not end as its route's success (the
   // server's close_attempt `unknown_upstream`: consumed, not transport-complete, and not a success observation): a
@@ -346,7 +327,7 @@ export function endAttempt(
     run.admitting.deferred.set(permitKey(attempt.permit), { upstreamMayStillWork: unobserved, facts: release });
     return;
   }
-  run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, attempt.permit, permitOutcome, unobserved, release));
+  run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, attempt.permit, released, unobserved, release));
 }
 
 /**
@@ -361,14 +342,15 @@ export function leftOverdue(run: Pick<AttemptRun, "deps" | "presence" | "caller"
 }
 
 /**
- * Notes that the client left `attempt`, whose upstream had the request, before a byte of an answer came. Nothing is
- * charged for that, so the leaving counts toward its key's free-disconnect limit (@gray/account
+ * Notes that the client left `attempt`, whose upstream had the request, before it was sent anything. At a stack relay
+ * nothing is charged for that, so the leaving counts toward its key's free-disconnect limit (@gray/account
  * `UNANSWERED_DISCONNECT_CLASSES`), on the request's record and on its hold's release (answer.ts `fail`). A stack VM
- * sends its headers with the first event it releases, so a client that left before that is told apart here alone.
+ * sends its headers with the first event it releases, so a client that left before that is told apart here alone. A
+ * direct attempt is read on and billed, and carries no class.
  */
 export function noteUnanswered(run: AttemptRun, attempt: Attempt): void {
-  if (run.caller.modelCheck || run.settlement.token === null || run.settlement.holdDecided) return;
-  if (leftCounts(run.presence, attempt.startedAt, run.deps.cfg.upstreamAttemptSeconds * 1000, run.facts.stream === true)) run.settlement.freeDisconnectClass = attempt.peer === undefined ? "model_api_unanswered" : "stack_peer_unanswered";
+  if (attempt.peer === undefined || run.caller.modelCheck || run.settlement.token === null || run.settlement.holdDecided) return;
+  if (leftWithin(run.presence, attempt.startedAt, run.deps.cfg.upstreamAttemptSeconds * 1000)) run.settlement.freeDisconnectClass = "stack_peer_unanswered";
 }
 
 /**
@@ -690,11 +672,7 @@ export function toRoutingDispatchSkip(skip: RecordedDispatchSkip): RoutingDispat
 
 /** The record lists `route` as passed over for `label` (the dispatcher's `skipped`). */
 export function recordPass(run: AttemptRun, route: Route, label: string, explicitSkip?: RecordedDispatchSkip): void {
-  run.admitting.skippedRoutes.push({
-    endpointId: route.record.endpointId,
-    reason: label,
-    ...(label === "resting" || label === "breaker_open" || label === "breaker_recovering" ? { protocol: route.record.protocol } : {}),
-  });
+  run.admitting.skippedRoutes.push({ endpointId: route.record.endpointId, reason: label });
   run.admitting.modelPasses += 1;
   if (label !== "circuit" && label !== "relay_decline_rest") run.admitting.recoveryOnly = false;
   noteDispatchSkip(
@@ -987,7 +965,7 @@ export function settleHeld(run: AttemptRun, served: boolean): void {
   const evidence = run.routing.heldEvidence.get(permitKey(held.permit));
   run.routing.heldEvidence.clear();
   const later = servedLater(held.block, held.retry, held.sameOperator);
-  if (!served || later.failure === null || pinnedByCustomer(run.caller, run.routing.preference, run.routing.ignoreSingleSupplier)) {
+  if (!served || later.failure === null) {
     dropHeld(run, held);
     return;
   }
@@ -1069,11 +1047,9 @@ export function adaptChatCapOverlay(overlay: Overlay, body: Json, target: "max_t
  */
 export function overlayFor(run: AttemptRun, o: Dispatch, prepared: Prepared, route: RouteRecord): Overlay {
   const decisions = run.laneRelays.laneDecisions;
-  const requestedTier = run.settlement.pricingFeatures.serviceTier;
-  const stripServiceTier = requestedTier !== null && priorityRouteKind(route, requestedTier) === "dedicated_tier";
   if (decisions !== null && run.facts.translation === null && prepared.protocol !== "gemini") {
     const overlay = planOverlay(
-      planRewrites(decisions, route.upstreamModel, laneCodexRoute(run, route), laneStoreOffRoute(run, route), stripServiceTier),
+      planRewrites(decisions, route.upstreamModel, laneCodexRoute(run, route), laneStoreOffRoute(run, route)),
       prepared.protocol,
       o.canonical.stream,
       prepared.value,
@@ -1088,7 +1064,6 @@ export function overlayFor(run: AttemptRun, o: Dispatch, prepared: Prepared, rou
   // Checked once before the first attempt (`nextAttempt`); the route's model does not change it.
   if (typeof overlay === "string") throw new Error(overlay);
   overlay.withoutEndUserIds(prepared.protocol, prepared.value);
-  if (stripServiceTier && openAiFamily(prepared.protocol)) overlay.remove("service_tier");
   if (run.lane === null && prepared.protocol === "open_ai_chat" && route.chatCapField !== undefined) {
     adaptChatCapOverlay(overlay, prepared.value, route.chatCapField);
   }

@@ -9,7 +9,7 @@ import { type FormPart, formBoundary, isVideoReferenceMediaFormField, partText }
 import { OPENAI_LINKING_FIELDS, withDefaultAccept, type Protocol } from "@gray/protocol";
 import { ENTRY_MEDIA_PROTOCOLS } from "@gray/snapshot";
 import { type BodyLimits, parseInboundCodings, readBody } from "../body.ts";
-import { ENTRY_FORM_OWNER_SHARE, type JsonBodyRefusal, bodyIdleMs, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, slowBodyLimits, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
+import { ENTRY_FORM_OWNER_SHARE, bodyIdleMs, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, slowBodyLimits, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
 import { readForm } from "../form.ts";
 import type { AnswerShare } from "../retained.ts";
 import { EGRESS_HEADER, addReceiptEvents, laneDuplicateKey } from "./hooks.ts";
@@ -77,10 +77,8 @@ export interface EntryBodyLimits {
   readonly owner?: string;
   /** Explicit per-workspace form memory cap; defaults to `entryFormOwnerMaxBytes(pooledBytes, formBytes)`. */
   readonly ownerMaxBytes?: number;
-  /** Optional override for the isolate's concurrent JSON request-body pool cap; defaults to `LANE_JSON_HELD_MAX_BYTES`. */
+  /** Optional override for the isolate's concurrent JSON request-body pool cap; defaults to `LANE_JSON_HELD_MAX_BYTES` (128 MiB). */
   readonly jsonPooledBytes?: number;
-  /** Hears a JSON body refused for memory, with the limit that refused it (`warnJsonBodyRejected`). */
-  readonly onJsonBodyRejected?: (reason: JsonBodyRefusal) => void;
   /** Optional timers for deterministic upload timeout testing. */
   readonly timers?: BodyLimits["timers"];
 }
@@ -116,7 +114,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
   const idleMs = Math.min(limits.idleMs ?? bodyIdleMs(limits.waitMs), limits.waitMs);
   if (!form) {
     const jsonBounds = laneJsonPoolBounds(false, limits.jsonPooledBytes);
-    const jsonReserve = laneJsonBodyReservation(share, jsonBounds, limits.owner, limits.onJsonBodyRejected);
+    const jsonReserve = laneJsonBodyReservation(share, jsonBounds, limits.owner);
     // The cap is the lane's (`jsonBytes`), so a 413 names it as the text APIs' lane does (inference.ts `receive`).
     const read = await readBody(
       request,
@@ -129,7 +127,6 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
         idleMs,
         limitSource: VM_BODY_LIMIT_SOURCE,
         reserve: jsonReserve.reserve,
-        weigh: jsonReserve.weigh,
         slow: slowBodyLimits(share, "json", jsonBounds.pooledBytes, limits.owner),
         ...(limits.timers === undefined ? {} : { timers: limits.timers }),
       },

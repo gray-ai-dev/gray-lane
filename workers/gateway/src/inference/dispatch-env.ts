@@ -266,7 +266,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
   const breakerRefused = (route: Route, acquired: Extract<HeadPermit, { readonly ok: false }>): void => {
     // Every refusal of a first call's permit, by its own reason, for the soak's `route_refusal` points: the route, its
     // rank key and the routing group of the ranking that asked.
-    run.routing.routeRefusals.push({ endpointId: route.record.endpointId, protocol: route.record.protocol, rankKey: rankKeyOf(route.record, run.facts.stream === true, rankRegion(run, route.record)), group: run.routing.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
+    run.routing.routeRefusals.push({ endpointId: route.record.endpointId, rankKey: rankKeyOf(route.record, run.facts.stream === true, rankRegion(run, route.record)), group: run.routing.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
     if (acquired.reason === "busy" && acquired.retryAfterMs !== null) run.admitting.rebuildingEnds = Math.min(run.admitting.rebuildingEnds ?? Number.POSITIVE_INFINITY, clock() + acquired.retryAfterMs);
     if (acquired.reason !== "breaker_recovering" && acquired.reason !== "breaker_open" && acquired.reason !== "resting" && acquired.reason !== "relay_decline_rest") return;
     const rawEnds = acquired.awaitedMs ?? acquired.retryAfterMs;
@@ -304,12 +304,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       pendingPermitSkip = null;
       run.admitting.modelPasses += 1;
       if (d.tried.declinedAttempts > 0 || permit?.permit_reason === "resting") {
-        const skipReason = permit?.permit_reason ?? "circuit";
-        run.admitting.skippedRoutes.push({
-          endpointId: route.record.endpointId,
-          reason: skipReason,
-          ...(skipReason === "resting" || skipReason === "breaker_open" || skipReason === "breaker_recovering" ? { protocol: route.record.protocol } : {}),
-        });
+        run.admitting.skippedRoutes.push({ endpointId: route.record.endpointId, reason: permit?.permit_reason ?? "circuit" });
       }
       noteDispatchSkip(run, permit ?? { endpointId: route.record.endpointId, step: "permit", reason: "circuit", priority: 0 });
       abandonLease(run, route);
@@ -398,11 +393,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
           for (const r of remaining) {
             const resting = rests(rankKeyOf(r.record, stream, rankRegion(run, r.record)), rankedAt) !== undefined;
             const reason = resting ? "resting" : "circuit";
-            run.admitting.skippedRoutes.push({
-              endpointId: r.record.endpointId,
-              reason,
-              ...(resting ? { protocol: r.record.protocol } : {}),
-            });
+            run.admitting.skippedRoutes.push({ endpointId: r.record.endpointId, reason });
             noteDispatchSkip(run, {
               endpointId: r.record.endpointId,
               step: "permit",
@@ -588,7 +579,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
           priority: label === "circuit" ? 0 : 3,
         };
       }
-      return { ok: false, label, facts: { borrowing: acquired.borrowing, shard: acquired.shardChoice, why: acquired.reason, retryAfterMs: acquired.retryAfterMs, ...(acquired.elsewhere === true ? { elsewhere: true } : {}) }, ...(label === "circuit" ? { circuit: true as const } : {}) };
+      return { ok: false, label, facts: { borrowing: acquired.borrowing, shard: acquired.shardChoice, why: acquired.reason, ...(acquired.elsewhere === true ? { elsewhere: true } : {}) }, ...(label === "circuit" ? { circuit: true as const } : {}) };
     },
     // The route's circuit or a rest, as its shard says, of a route about to be passed over for another reason: its
     // permit asked for (the head's, asked beside admission, when it is the head) and given back unsent. A lane route

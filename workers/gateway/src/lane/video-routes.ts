@@ -240,20 +240,8 @@ class VideoRouteRun {
   }
 }
 
-/**
- * Serves `o.route` for the caller the request's key names. workerd cancels a handler whose client is gone with whatever it
- * waits for, so the whole of it runs under `waitUntil` too (apis.ts `serve`): a read that finds the job finished settles it.
- */
-export function serveEntryVideo(o: EntryVideoRequest): Promise<Response> {
-  const serving = answer(o);
-  o.ctx.waitUntil(serving.then(
-    () => undefined,
-    () => undefined,
-  ));
-  return serving;
-}
-
-async function answer(o: EntryVideoRequest): Promise<Response> {
+/** Serves `o.route` for the caller the request's key names. */
+export async function serveEntryVideo(o: EntryVideoRequest): Promise<Response> {
   const run = new VideoRouteRun(o);
   try {
     return await serve(o, run);

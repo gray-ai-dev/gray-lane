@@ -20,8 +20,6 @@ type config struct {
 	// Front role (front.go): where clients connect, and workerd behind it.
 	listen string
 	to     string
-	// Pass everything on as if the front were absent, and count (front_observe.go).
-	observe bool
 
 	// The session's multiplexer (§3.4).
 	keepAliveInterval time.Duration
@@ -152,7 +150,6 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	fs.DurationVar(&cfg.authTunnelMaxLifetime, "auth-tunnel-max-lifetime", cfg.authTunnelMaxLifetime, "entry: hard lifetime cap for an authenticated-ticket tunnel")
 	fs.StringVar(&cfg.listen, "listen", "", "front: the <host>:<port> or *:<port> clients connect to")
 	fs.StringVar(&cfg.to, "to", "", "front: the <host>:<port> of workerd")
-	fs.BoolVar(&cfg.observe, "observe", false, "front: change nothing, and count the clients that end their side and still take the answer")
 	fs.StringVar(&cfg.lane, "lane", cfg.lane, "vm: the lane's address every stream is piped to")
 	fs.IntVar(&cfg.sessionsPerEntry, "sessions-per-entry", cfg.sessionsPerEntry, "vm: sessions kept to each entry")
 	fs.DurationVar(&cfg.stagger, "stagger", cfg.stagger, "vm: delay between an entry's session dials")
@@ -248,8 +245,8 @@ func (c config) validate() error {
 	if c.role != "entry" && c.role != "vm" {
 		return errors.New("role must be entry, vm or front")
 	}
-	if c.listen != "" || c.to != "" || c.observe {
-		return errors.New("listen, to and observe are front settings")
+	if c.listen != "" || c.to != "" {
+		return errors.New("listen and to are front settings")
 	}
 	// macOS limits a unix socket path to 103 bytes, Linux to 107; take the smaller.
 	if !filepath.IsAbs(c.socket) || filepath.Clean(c.socket) != c.socket || len(c.socket) > 103 {

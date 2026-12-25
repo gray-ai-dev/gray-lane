@@ -3,7 +3,7 @@ import type { GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { get, isObject, parseSerde, parseStrict, toJsonString, type Json } from "@gray/json";
 import type { PeerReleaseList, QuoteVerifier } from "@gray/lane-verify";
-import { readReleaseListText, verifyPeerAttestation } from "@gray/lane-verify/peer";
+import { verifyPeerAttestation } from "@gray/lane-verify/peer";
 import {
   EGRESS_PEER_UNSENT_CODES,
   peerFailedReceiptCode,
@@ -339,33 +339,6 @@ export class PeerRegistry implements LanePeerRegistry {
     peer.workAbort = null;
     if (controller !== null && !controller.signal.aborted) {
       controller.abort(reason);
-    }
-  }
-
-  /**
-   * Whether the signed stack list names the release `composeHash`, a current one or one it keeps as superseded (31 days,
-   * longer than a stored receipt). A release the held list does not name may have been published since it was read, so the
-   * list is read again once (`reread`). Null when no list can be had now.
-   */
-  async namesStackRelease(composeHash: string): Promise<boolean | null> {
-    const { verifier, clock } = this.#deps;
-    const names = async (list: PeerReleaseList): Promise<boolean | null> => {
-      const read = await readReleaseListText(list.text, {
-        now: BigInt(Math.floor(clock() / 1000)),
-        publicKey: list.publicKey,
-        requireSignature: true,
-        ...(list.freshness === undefined ? {} : { freshness: list.freshness }),
-      });
-      return read.ok ? read.list.composeHashes.includes(composeHash) || (read.list.superseded ?? []).some((entry) => entry.compose_hash === composeHash) : null;
-    };
-    try {
-      const held = await verifier.list();
-      const named = await names(held);
-      if (named !== false) return named;
-      const fresh = (await verifier.reread?.(held)) ?? null;
-      return fresh === null ? false : await names(fresh);
-    } catch {
-      return null;
     }
   }
 

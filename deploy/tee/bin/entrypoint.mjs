@@ -570,9 +570,6 @@ export function peerLayout(env, stack) {
   const routingCongestionMode = env.ROUTING_CONGESTION_MODE ?? "";
   if (stack !== null && routingCongestionMode !== "") fail("ROUTING_CONGESTION_MODE is an entry's setting, never set in the relay-stack layout");
   if (!["", "off", "redraw_only", "all"].includes(routingCongestionMode)) fail("ROUTING_CONGESTION_MODE is off, redraw_only, or all");
-  const videoV25Wire = env.LANE_VIDEO_V25_WIRE ?? "";
-  if (stack !== null && videoV25Wire !== "") fail("LANE_VIDEO_V25_WIRE is an entry's setting, never set in the relay-stack layout");
-  if (!["", "off", "on"].includes(videoV25Wire)) fail("LANE_VIDEO_V25_WIRE is off or on");
   if (stack !== null && tunables.length > 0) fail(`${tunables.join(", ")} ${tunables.length === 1 ? "is an entry's setting" : "are an entry's settings"}, never set in the relay-stack layout`);
   if (release !== "" || freshness !== "") {
     if (!RELEASE_KEY.test(release) || !RELEASE_KEY.test(freshness)) fail(`${RELEASE_KEY_NAMES.join(" and ")} are both set, each 64 lower-case hex (the environment's release and freshness public keys)`);
@@ -584,7 +581,7 @@ export function peerLayout(env, stack) {
   }
   if (flag === "true" && release === "") fail(`LANE_PEERS is true without ${RELEASE_KEY_NAMES.join(" and ")}: an entry verifies the stack list with them`);
   for (const name of tunables) if (!/^[1-9][0-9]*$/.test(env[name])) fail(`${name} is a whole number of milliseconds`);
-  if (flag === "" && release === "" && tunnelTicketPublicKey === "" && privatePools === "" && routingCongestionMode === "" && videoV25Wire === "" && tunables.length === 0) return null;
+  if (flag === "" && release === "" && tunnelTicketPublicKey === "" && privatePools === "" && routingCongestionMode === "" && tunables.length === 0) return null;
   return {
     peers: flag,
     releasePublicKey: release,
@@ -592,7 +589,6 @@ export function peerLayout(env, stack) {
     ...(tunnelTicketPublicKey === "" ? {} : { tunnelTicketPublicKey }),
     ...(privatePools === "" ? {} : { privatePools }),
     ...(routingCongestionMode === "" ? {} : { routingCongestionMode }),
-    ...(videoV25Wire === "" ? {} : { videoV25Wire }),
     tunables: Object.fromEntries(tunables.map((name) => [name, env[name]])),
   };
 }
@@ -616,7 +612,6 @@ export function peerFragments(peers) {
   if (typeof peers.tunnelTicketPublicKey === "string" && peers.tunnelTicketPublicKey !== "") lines.push(text("LANE_TUNNEL_TICKET_PUBLIC_KEY", peers.tunnelTicketPublicKey));
   if (typeof peers.privatePools === "string" && peers.privatePools !== "") lines.push(text("LANE_PRIVATE_POOLS", peers.privatePools));
   if (typeof peers.routingCongestionMode === "string" && peers.routingCongestionMode !== "") lines.push(text("ROUTING_CONGESTION_MODE", peers.routingCongestionMode));
-  if (typeof peers.videoV25Wire === "string" && peers.videoV25Wire !== "") lines.push(text("LANE_VIDEO_V25_WIRE", peers.videoV25Wire));
   for (const [name, value] of Object.entries(peers.tunables)) lines.push(text(name, value));
   return { PEER_BINDINGS: lines.join("\n") };
 }
@@ -2160,15 +2155,14 @@ export const CLIENT_FRONT_WORKERD = "127.0.0.1:8443";
 /**
  * The client front (gray-peerlink's `front` role, deploy/tee/peerlink/front.go): null while LANE_CLIENT_FRONT is absent or
  * `off`, and workerd then listens for clients itself, as before. `on`: the front takes `listenAddress`, and workerd
- * listens behind it, so a client that closes its connection normally aborts its request at once. `observe`: the front
- * stands there too, passes everything on unchanged, and counts the clients `on` would cut off though they still wait for
- * their answer. An entry's setting alone: a stack VM's requests arrive through its own peerlink.
+ * listens behind it, so a client that closes its connection normally aborts its request at once. An entry's setting
+ * alone: a stack VM's requests arrive through its own peerlink.
  */
 export function clientFrontLayout(env, stack, listenAddress) {
   const flag = env.LANE_CLIENT_FRONT ?? "";
-  if (!["", "on", "off", "observe"].includes(flag)) fail("LANE_CLIENT_FRONT is on, off or observe");
+  if (!["", "on", "off"].includes(flag)) fail("LANE_CLIENT_FRONT is on or off");
   if (stack !== null && flag !== "") fail("LANE_CLIENT_FRONT is an entry's setting, never set in the relay-stack layout");
-  return flag === "on" || flag === "observe" ? { listen: listenAddress, to: CLIENT_FRONT_WORKERD, observe: flag === "observe" } : null;
+  return flag === "on" ? { listen: listenAddress, to: CLIENT_FRONT_WORKERD } : null;
 }
 
 /**
@@ -2273,7 +2267,6 @@ export async function main({
   const api = apiForwardLayout(env, stack);
   const peers = peerLayout(env, stack);
   const peerlink = peerlinkLayout(env, stack);
-  if (stack !== null && (env.LANE_LARGE_BODY_MAX_CONCURRENT ?? "") !== "") fail("LANE_LARGE_BODY_MAX_CONCURRENT is an entry's setting, never set in the relay-stack layout");
   const kmsLease = kmsLeaseLayout(env, stack);
   // P2c-2: the lease's tunables are read before anything runs, so a bad value stops the boot here (kmsLeaseSettings).
   let kmsLeaseTuning = null;
@@ -2367,9 +2360,6 @@ export async function main({
     // Optional tier-B raw body cap: defaults to BODY_PARSE_MAX_BYTES when unset so existing composes
     // without BODY_RAW_MAX_BYTES keep their exact effective cap and @gray/config cross-check invariant.
     BODY_RAW_MAX_BYTES: fromEnvironment(env, "BODY_RAW_MAX_BYTES", bodyParseMaxBytes),
-    // The entry's compose literal: the bodies above 4 MiB it holds at once. No default here: an empty binding is unset to
-    // the lane, which then keeps 4 (neither compose names it) and refuses a value outside 1..64 at boot.
-    LANE_LARGE_BODY_MAX_CONCURRENT: env.LANE_LARGE_BODY_MAX_CONCURRENT ?? "",
     LANE_POLICY_STEP_MS: fromEnvironment(env, "LANE_POLICY_STEP_MS", "1500"),
     // D128: the compose literals (D128': the build box's measurement). No default here: an empty
     // binding is unset to `@gray/config`, which then takes each row's own default and refuses a value
@@ -2664,7 +2654,7 @@ export async function main({
       ? null
       : superviseClientFront({
           // The process that faces the internet gets nothing of the lane's environment (its bridge key, the ACME account).
-          start: () => spawnFront(env.LANE_PEERLINK ?? "/usr/local/bin/gray-peerlink", ["-role", "front", "-listen", clientFront.listen, "-to", clientFront.to, ...(clientFront.observe ? ["-observe"] : [])], { stdio: ["ignore", "inherit", "inherit"], env: {} }),
+          start: () => spawnFront(env.LANE_PEERLINK ?? "/usr/local/bin/gray-peerlink", ["-role", "front", "-listen", clientFront.listen, "-to", clientFront.to], { stdio: ["ignore", "inherit", "inherit"], env: {} }),
           now,
           sleep,
           error,

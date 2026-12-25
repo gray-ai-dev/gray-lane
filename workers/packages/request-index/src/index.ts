@@ -400,7 +400,7 @@ export interface RouteAttempt {
    * never free text: coerced to `"unknown"` when outside the closed token set, omitted when absent.
    */
   readonly code?: string;
-  /** The HTTP error status the relay's container answered (`400..599`) when `code === "relay_error_status"`; the same-4xx rule (performance.ts, N4) reads 4xx alone. */
+  /** Optional relay-local 4xx HTTP status (`400..499`) when `code === "relay_error_status"` (N4). */
   readonly relayStatus?: number;
   /**
    * The form of a pre-dial decline (`code === "relay_declined"`), as the relay's container answered it
@@ -446,19 +446,12 @@ export interface RouteAttempt {
    */
   readonly usageNote?: AttemptUsageNote;
   /**
-   * The attempt tells its route's availability/uptime and declining-route runs nothing: either a ModelTrace fingerprint
-   * probe (docs/model-authenticity-workflow.md "Which check it is") or a customer-pinned request (2026-12-23
-   * anti-griefing). The hourly rollup (`attemptObservations`) and declining-route read (@gray/snapshot `declining.ts`)
-   * skip it. Early-recheck suppression for fingerprint probes is carried separately by `noRecheck` so customer-pinned
-   * 401/402/403/404 refusals still trigger early rechecks. Absent from every other attempt and from a gateway before it.
+   * The attempt tells its route's health nothing: one of ModelTrace's fingerprint probes (docs/model-authenticity-workflow.md
+   * "Which check it is"). What became of it is recorded as any attempt's is; no reader of a route's health counts it: the
+   * hourly rollup (`attemptObservations`), gray-jobs' defects and permanent refusals (its traffic-evidence.ts) and the
+   * declining-route read (@gray/snapshot declining.ts). Absent from every other attempt and from a gateway before it.
    */
   readonly healthExempt?: true;
-  /**
-   * Suppresses early-recheck and traffic-evidence signals (`rowDefects`, `rowDefect`, `permanentRefusals` in
-   * `workers/jobs/src/traffic-evidence.ts`) for ModelTrace fingerprint probes alone. Never set on customer-pinned
-   * requests (which keep early rechecks on permanent 401/402/403/404 refusals). Absent otherwise.
-   */
-  readonly noRecheck?: true;
 }
 
 /**
@@ -1086,10 +1079,10 @@ function routeAttemptCodeOf(v: unknown): { readonly code?: string } {
   return { code: ROUTE_ATTEMPT_CODE_TOKEN.test(v) ? v : "unknown" };
 }
 
-/** Normalizes the optional HTTP error status of the relay's container (`400..599`), kept only when `code === "relay_error_status"`. */
+/** Normalizes an optional relay-local 4xx HTTP status (`400..499`), kept only when `code === "relay_error_status"`. */
 function routeAttemptRelayStatusOf(code: string | undefined, v: unknown): { readonly relayStatus?: number } {
   if (code !== "relay_error_status") return {};
-  if (typeof v !== "number" || !Number.isInteger(v) || v < 400 || v > 599) return {};
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 400 || v > 499) return {};
   return { relayStatus: v };
 }
 
@@ -1162,7 +1155,6 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       ...attestedAttemptOf(o),
       ...withUsageNote(o.usageNote),
       ...(o.healthExempt === true ? { healthExempt: true as const } : {}),
-      ...(o.noRecheck === true ? { noRecheck: true as const } : {}),
     };
   });
 }
@@ -1206,7 +1198,6 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   attestedSessionId: "attested_session_id",
   usageNote: "usage_note",
   healthExempt: "health_exempt",
-  noRecheck: "no_recheck",
 });
 
 /**

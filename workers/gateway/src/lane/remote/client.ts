@@ -22,6 +22,7 @@ import {
   type BridgeRequestOf,
   type BridgeResponseOf,
   type BridgeSigner,
+  STACK_LOGIN_LATER_KEYS,
   STACK_OBSERVE_COUNTERS,
 } from "@gray/lane-wire";
 import { laneNonceSpread } from "./nonces.ts";
@@ -152,7 +153,7 @@ function badRequestDetail(bytes: Uint8Array): string | null {
  * Strictly extracts rolling-upgrade downgrade reasons from a bridge 400 `bad_request` JSON body on `stack.report`.
  * Returns non-null ONLY when EVERY Zod issue in `detail` is one of:
  * - top-level `unrecognized_keys: ["entry_refusals"]` (pre-Z23 bridge),
- * - `accounts[i].login` `unrecognized_keys: ["has_refresh_token"]` (pre-Z26 bridge), or
+ * - `accounts[i].login` `unrecognized_keys` of STACK_LOGIN_LATER_KEYS alone (a bridge older than one of them), or
  * - `accounts[i].login.last.code` `invalid_value`/`invalid_enum_value` listing exactly the 6 legacy login codes, or
  * - `counters` `unrecognized_keys` naming only observe counters (`STACK_OBSERVE_COUNTERS`, pre-R12 bridge).
  * Any unrelated issue, malformed-value error, or unexpected key returns `null` so real validation defects never downgrade.
@@ -192,8 +193,10 @@ export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly St
         path[1] >= 0 &&
         path[2] === "login" &&
         Array.isArray(rec.keys) &&
-        rec.keys.length === 1 &&
-        rec.keys[0] === "has_refresh_token"
+        rec.keys.length > 0 &&
+        rec.keys.length <= STACK_LOGIN_LATER_KEYS.length &&
+        new Set(rec.keys).size === rec.keys.length &&
+        rec.keys.every((key) => (STACK_LOGIN_LATER_KEYS as readonly unknown[]).includes(key))
       ) {
         loginTelemetry = true;
         continue;

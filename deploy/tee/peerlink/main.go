@@ -99,17 +99,5 @@ func runFront(cfg config, logger *slog.Logger) error {
 		_ = l.Close()
 	}()
 	logger.Info(peerlinkListeningEvent, slog.String("role", cfg.role), slog.String("listen", cfg.listen))
-	if !cfg.observe {
-		return serveFront(l, func(client *net.TCPConn) { front(client, cfg.to) }, logger)
-	}
-	counts := &frontCounts{}
-	over, logged := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(logged)
-		counts.logEvery(frontCountsEvery, logger, over)
-	}()
-	err = serveFront(l, func(client *net.TCPConn) { observe(client, cfg.to, counts) }, logger)
-	close(over)
-	<-logged
-	return err
+	return serveFront(l, cfg.to, logger)
 }

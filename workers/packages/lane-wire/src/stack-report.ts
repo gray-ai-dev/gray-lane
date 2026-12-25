@@ -12,6 +12,12 @@ import {
   STACK_CREDENTIAL_TYPES,
   STACK_LOGIN_BY,
   STACK_LOGIN_CODES,
+  STACK_VENDOR_ERRORS,
+  STACK_RENEWAL_RESULTS,
+  STACK_CONFIRM_RESULTS,
+  type StackVendorError,
+  type StackRenewalResult,
+  type StackConfirmResult,
   STACK_LOGIN_STATES,
   STACK_RULE_CLEARS,
   STACK_SERVED,
@@ -249,6 +255,7 @@ export const stackWindowsSchema = z
 
 const HOUR_MS = 3_600_000n;
 /** A sign-in's time in the report: a whole hour (the container chooses when it signs in: relay-changes-v2 V8). */
+const httpStatus = uintSchema.min(100n).max(599n);
 const hour = uintSchema.refine((v) => v % HOUR_MS === 0n, { message: "a sign-in time in stack.report is a whole hour" });
 
 /**
@@ -274,6 +281,14 @@ export const stackReportLoginSchema = z
     vm_sign_in: z.literal(true).optional(),
     /** Whether egress holds a non-empty refresh_token for this account (boolean only; never the secret). Absent from older VMs. */
     has_refresh_token: z.boolean().optional(),
+    /** The vendor's word for its first refusal of a renewal, until a new token came. Absent when none, and from older VMs. */
+    vendor_error: z.enum(STACK_VENDOR_ERRORS).optional(),
+    /** The renewals since egress started that came back without a usable answer: the vendor may have renewed. Absent when none, and from older VMs. */
+    lost_answers: u32.optional(),
+    /** How the last two renewals since egress started ended, the newest last, with the status of a whole answer. Absent when none, and from older VMs. */
+    renewals: z.array(z.object({ result: z.enum(STACK_RENEWAL_RESULTS), status: httpStatus.nullable(), hour_ms: hour }).strict()).min(1).max(2).optional(),
+    /** How egress's last test of the access token after a 401 ended. Absent when none, and from older VMs. */
+    confirm_test: z.object({ result: z.enum(STACK_CONFIRM_RESULTS), status: httpStatus.nullable(), hour_ms: hour }).strict().optional(),
   })
   .strict();
 
@@ -492,6 +507,16 @@ export interface StackReportLogin {
   readonly last_ok_hour_ms: number | null;
   readonly vm_sign_in?: true;
   readonly has_refresh_token?: boolean;
+  readonly vendor_error?: StackVendorError;
+  readonly lost_answers?: number;
+  readonly renewals?: readonly StackVendorCall<StackRenewalResult>[];
+  readonly confirm_test?: StackVendorCall<StackConfirmResult>;
+}
+/** How one call of egress's to the vendor's token endpoint, or its test of a token, ended. */
+export interface StackVendorCall<R> {
+  readonly result: R;
+  readonly status: number | null;
+  readonly hour_ms: number;
 }
 /** The report with JS numbers. */
 /**

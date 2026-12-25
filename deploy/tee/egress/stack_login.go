@@ -1280,7 +1280,8 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 	defer cancelLease()
 	ctx, cancel := context.WithTimeout(leaseCtx, loginCallCap)
 	defer cancel()
-	forwardCode := o.srv.forward(ctx, o.srv.relayClient, &responseRecorder{ResponseWriter: capture}, r.Method, plan, header, body, nil, nil)
+	answered := &responseRecorder{ResponseWriter: capture}
+	forwardCode := o.srv.forward(ctx, o.srv.relayClient, answered, r.Method, plan, header, body, nil, nil)
 	outcome := ""
 	var token *loginToken
 	// rejected: the vendor refused a refresh token (a 4xx answer to a refresh_token grant, such as invalid_grant): the
@@ -1307,6 +1308,17 @@ func (o *stackOps) loginCall(rec *responseRecorder, r *http.Request, accountID, 
 		outcome = loginCodeConnectFailed
 	default:
 		outcome = loginCodeEgressError
+	}
+	if isRefresh {
+		whole, status := forwardCode == "" && !capture.budgetExceeded, 0
+		if whole {
+			status = capture.status
+		}
+		if token == nil {
+			o.noteFailedRenewal(accountID, basis, rejected, answered.sent && !(whole && notTaken(status)), status, capture.body)
+		} else {
+			o.noteGoodRenewal(accountID, status)
+		}
 	}
 	seq := o.recordLogin(accountID, login.username, basis, token, outcome, rejected, isRefresh)
 	if capture.budgetExceeded {
@@ -1603,6 +1615,7 @@ func (o *stackOps) installLoginTokenLocked(account *opsAccount, token *loginToke
 	account.rejected = false
 	if o.persistFirst {
 		account.pending = family
+		o.noteTokenLocked(account)
 		return family.seq
 	}
 	o.installLoginFamilyLocked(account, family, now)
@@ -1615,6 +1628,7 @@ func (o *stackOps) installLoginTokenLocked(account *opsAccount, token *loginToke
 func (o *stackOps) installLoginFamilyLocked(account *opsAccount, family *opsToken, now time.Time) {
 	account.token = family
 	account.rejected = false
+	o.noteRenewalLocked(account.id, now, func(f *renewalFacts) { f.vendorError = "" })
 	account.fields["access_token"] = family.access
 	if family.accountID != "" {
 		account.fields["chatgpt_account_id"] = family.accountID
@@ -1625,6 +1639,7 @@ func (o *stackOps) installLoginFamilyLocked(account *opsAccount, family *opsToke
 		delete(account.fields, "refresh_token")
 	}
 	account.expiresAt = family.expiresAt
+	o.noteTokenLocked(account)
 	if l := account.login; l != nil {
 		l.failures = 0
 		l.last = &loginOutcome{outcome: "ok", at: now}
@@ -1708,6 +1723,11 @@ type opsLoginHealth struct {
 	Last            *opsLoginLastHour `json:"last"`
 	LastOKHourMS    *int64            `json:"last_ok_hour_ms"`
 	HasRefreshToken bool              `json:"has_refresh_token"`
+	// The rest is stack_renewals.go's; each absent when there is nothing to say.
+	VendorError string          `json:"vendor_error,omitempty"`
+	LostAnswers uint32          `json:"lost_answers,omitempty"`
+	Renewals    []opsVendorCall `json:"renewals,omitempty"`
+	ConfirmTest *opsVendorCall  `json:"confirm_test,omitempty"`
 }
 
 func hasRefreshToken(account *opsAccount) bool {
@@ -1754,6 +1774,7 @@ func (o *stackOps) loginHealth() map[string]*opsLoginHealth {
 			hour := floorHour(l.lastOK)
 			view.LastOKHourMS = &hour
 		}
+		o.renewals[id].told(now).tell(view)
 		out[id] = view
 	}
 	return out

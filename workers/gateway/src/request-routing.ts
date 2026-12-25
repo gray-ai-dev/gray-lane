@@ -243,7 +243,7 @@ export interface RoutingFacts {
 }
 
 /** Projects `PreferenceFacts` into the strictly closed `RoutingPreferenceSummary` shape. */
-export function preferenceSummaryOf(facts: PreferenceFacts, pinned = false): RoutingPreferenceSummary {
+export function preferenceSummaryOf(facts: PreferenceFacts): RoutingPreferenceSummary {
   return {
     sources: [...facts.sources],
     order_len: facts.order,
@@ -253,7 +253,6 @@ export function preferenceSummaryOf(facts: PreferenceFacts, pinned = false): Rou
     max_price_set: facts.maxPrice,
     allow_fallbacks: facts.allowFallbacks,
     affinity_mode: facts.affinity,
-    ...(pinned ? { pinned: true } : {}),
   };
 }
 
@@ -797,8 +796,7 @@ export function preferenceLevels(
   if (stating.length === 0) return [];
   const named = new Set(snapshot.routes.filter((r) => r.model === model && r.protocol === protocol).flatMap((r) => [providerRef(r.operator, r.endpointId), supplierRef(r.operator)]));
   const tags = tagsOf(snapshot, model);
-  // Providers on Gray are anonymous (2026-12-22): tag patterns never resolve to any route, so legacy stored defaults never serve.
-  const pattern = (value: string): LevelEntry => ({ value, serves: false, refs: patternRefs(tags, value) });
+  const pattern = (value: string): LevelEntry => ({ value, serves: true, refs: patternRefs(tags, value) });
   const entry = (value: string): LevelEntry => (isRoutingRef(value) ? { value, serves: named.has(value) } : pattern(value));
   const entries = (list: readonly string[]): LevelEntry[] => list.map(entry);
   return stating.map(([source, level]) => ({
@@ -1010,22 +1008,18 @@ export function routingSkipReasonOf(raw: string): RoutingSkipReason | null {
   return null;
 }
 
-const REST_SKIP_PROTOCOL_DETAILS: ReadonlySet<string> = new Set(["resting", "breaker_open", "breaker_recovering"]);
-
 /**
  * Collects per-candidate skip reasons (`capacity`, `quote`, `rest`) for 0-attempt capacity/quote/rest
  * refusals so `request_logs.routing.skipped` attributes 0-attempt 503s directly without a DB migration.
- * Attaches `protocol` (`route.protocol`, Rule 3) on `resting`, `breaker_open`, and `breaker_recovering` skips so
- * cross-protocol translation never mis-buckets rest skips onto the client's API. Returns undefined on served or
- * multi-attempt requests so normal records stay byte-identical. `attempts` counts the attempts that went past a relay:
- * a relay's decline before any vendor call is none.
+ * Returns undefined on served or multi-attempt requests so normal records stay byte-identical. `attempts` counts the
+ * attempts that went past a relay: a relay's decline before any vendor call is none.
  */
 export function zeroAttemptSkips(o: {
   readonly attempts: number;
   readonly status: number;
   readonly code: string | null;
-  readonly skipped: readonly { readonly endpointId: string; readonly reason: string; readonly protocol?: Protocol }[];
-  readonly refusals: readonly { readonly endpointId: string; readonly reason: string; readonly protocol?: Protocol }[];
+  readonly skipped: readonly { readonly endpointId: string; readonly reason: string }[];
+  readonly refusals: readonly { readonly endpointId: string; readonly reason: string }[];
 }): RoutingSkippedCandidate[] | undefined {
   if (o.attempts !== 0) return undefined;
   const relevant =
@@ -1039,27 +1033,26 @@ export function zeroAttemptSkips(o: {
   const out: RoutingSkippedCandidate[] = [];
   const seenExact = new Set<string>();
   const seenSpecific = new Set<string>();
-  const push = (endpointId: string, rawReason: string, generic: boolean, rawProtocol: Protocol | undefined) => {
+  const push = (endpointId: string, rawReason: string, generic: boolean) => {
     if (out.length >= MAX_ZERO_ATTEMPT_SKIPS) return;
     if (endpointId.length === 0 || endpointId.length > 256 || rawReason.length === 0 || rawReason.length > 128) return;
     const reason = routingSkipReasonOf(rawReason);
     if (reason === null) return;
-    const protocol = REST_SKIP_PROTOCOL_DETAILS.has(rawReason) ? rawProtocol : undefined;
     const pairKey = `${endpointId}\0${reason}`;
     // If a specific shard refusal (e.g. `busy`, `resting`, `breaker_open`) was already recorded for this
     // (endpoint, reason), do not append a redundant generic skip label (`capacity`, `circuit`).
     if (generic && (rawReason === "capacity" || rawReason === "circuit") && seenSpecific.has(pairKey)) return;
-    const exactKey = `${pairKey}\0${rawReason}\0${protocol ?? ""}`;
+    const exactKey = `${pairKey}\0${rawReason}`;
     if (seenExact.has(exactKey)) return;
     seenExact.add(exactKey);
     if (!generic) seenSpecific.add(pairKey);
-    out.push({ endpoint_id: endpointId, reason, detail: rawReason, ...(protocol === undefined ? {} : { protocol }) });
+    out.push({ endpoint_id: endpointId, reason, detail: rawReason });
   };
   // Shard refusals first: they carry exact labels (`busy`, `unanswered`, `resting`, `breaker_open`, `relay_decline_rest`)
   // including `leftOut` routes that `skippedRoutes` does not record (a `breaker_open` with no relay decline; a rest and
   // any refusal after a decline are recorded there too).
-  for (const r of o.refusals) push(r.endpointId, r.reason, false, r.protocol);
-  for (const s of o.skipped) push(s.endpointId, s.reason, true, s.protocol);
+  for (const r of o.refusals) push(r.endpointId, r.reason, false);
+  for (const s of o.skipped) push(s.endpointId, s.reason, true);
   return out.length > 0 ? out : undefined;
 }
 

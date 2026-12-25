@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math/big"
 	"net/http"
 	"sort"
@@ -114,6 +115,8 @@ type stackOps struct {
 	retests map[string]retestMark
 	// forcedRefresh records the last confirmed-401 refresh nudge per account (stack_auth_state.go): at most once per stackRetestFloor.
 	forcedRefresh map[string]forcedRefreshMark
+	// renewals is what the vendor made of each account's renewals (stack_renewals.go).
+	renewals map[string]renewalRecord
 }
 
 type opsAccount struct {
@@ -702,6 +705,9 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 	o.hold = hold
 	if o.leaseEnded(now) {
 		o.accounts = map[string]*opsAccount{}
+		if h := o.opsHealth(); h != nil {
+			h.forgetTokens(nil)
+		}
 		o.persistFirst = false
 		o.wakeLocked()
 		o.mu.Unlock()
@@ -753,6 +759,12 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 			account.busy = held.busy
 			o.rescheduleLocked(account, held, now)
 		}
+		if held == nil || !sameCredential(held, account) {
+			// The early renewal was asked for, and the vendor's word said, of the credential that went, with a push or with
+			// the whole set at the lease's end.
+			delete(o.forcedRefresh, id)
+			o.newCredentialLocked(id)
+		}
 		// Persist first: a sign-in's pacing from the VM's vault, only when egress holds none of its own (stack_persist.go).
 		if account.login != nil && !carried {
 			account.login.adoptPushedPacing()
@@ -763,8 +775,14 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 			account.pushedPacing = nil
 		}
 		o.scheduleLocked(account, now)
+		o.noteTokenLocked(account)
 		next[id] = account
 	}
+	if h := o.opsHealth(); h != nil {
+		h.forgetTokens(next)
+	}
+	maps.DeleteFunc(o.forcedRefresh, func(id string, _ forcedRefreshMark) bool { return next[id] == nil })
+	maps.DeleteFunc(o.renewals, func(id string, _ renewalRecord) bool { return next[id] == nil })
 	o.accounts = next
 	o.persistFirst = wire.PersistFirst != nil && *wire.PersistFirst
 	if len(next) > 0 && o.srv != nil && o.srv.signIn != nil {

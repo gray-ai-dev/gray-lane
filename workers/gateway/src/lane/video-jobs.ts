@@ -853,10 +853,7 @@ export async function concludeVideoJob(io: VideoJobIo, job: LaneVideoJob, verdic
       if (noted === null || !noted.moved) return noted?.job ?? job;
       return releaseHold(io, noted.job, "video_settlement_rejected", "settlement_rejected", "released", background);
     }
-    // Persist `inputMediaBilled` when the v2.5 wire flag is on OR when the job already carries `inputMediaHeld`
-    // (a v2.5 job created by an `"on"` replica during a mixed-fleet rollout/rollback; omitting it on an `"off"`
-    // replica would make `finishSettling` drop the input-media surcharge and under-bill the job).
-    const emitV25Wire = io.cfg.laneVideoV25Wire === "on" || job.inputMediaHeld !== undefined;
+    const emitV25Wire = io.cfg.laneVideoV25Wire === "on";
     const fixed = await update(
       io,
       job,

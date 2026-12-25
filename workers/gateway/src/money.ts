@@ -19,8 +19,7 @@ import {
   type VideoPricingContext,
 } from "@gray/media";
 import { tokenSides, usageCostParts as counterCostParts, type BilledTokens, type HostedToolName, type ServiceTierName } from "@gray/protocol";
-import { isPriorityRouteTier } from "@gray/routing";
-import { activeGatewayTimeWindowIndex, routeTierOf } from "@gray/snapshot";
+import { activeGatewayTimeWindowIndex } from "@gray/snapshot";
 import { hasVideoV25MediaTerms, isVideoOfferRoutable, type SupplierQuote } from "./snapshot.ts";
 export { hasVideoV25MediaTerms, isVideoOfferRoutable };
 
@@ -258,40 +257,6 @@ export function generationPriceOf(quote: SupplierQuote, feeBps: number, pricedAt
 /** Whether a price prices image or audio tokens apart from text (`prices_modalities`). */
 export function pricesModalities(media: MediaRates): boolean {
   return media.imageInput !== undefined || media.audioInput !== undefined || media.imageOutput !== undefined || media.audioOutput !== undefined;
-}
-
-/**
- * How a route satisfies a requested `service_tier` / `speed`:
- * - `"native_tier"`: the route's approved quote carries a native `serviceTiers[requestedTier]` rate table with no
- *   `timeWindows` (forward `service_tier` / `speed` upstream and bill `serviceTiers[requestedTier]` if confirmed).
- * - `"dedicated_tier"`: the caller requested `service_tier: "priority"`, the route is a direct/endpoint route (never
- *   `lane_relay`, whose peer hop does not strip `/service_tier` under `gray-lane-rewrites-v4`), and its offer tier is
- *   `"fast"` or `"priority"`. Billed once at the route's own base approved offer quote and `service_tier` is stripped
- *   before forwarding upstream.
- * - `"none"`: the route does not satisfy `requestedTier`.
- */
-export type PriorityRouteKind = "native_tier" | "dedicated_tier" | "none";
-
-export function priorityRouteKind(
-  route: { readonly auth?: string; readonly tier?: string | null; readonly tag?: { readonly tier: string | null } | null; readonly quote: SupplierQuote },
-  requestedTier: ServiceTierName | null,
-): PriorityRouteKind {
-  if (requestedTier === null) return "none";
-  if (effectiveSupplierQuote(route.quote, requestedTier, false, 0) !== undefined) return "native_tier";
-  if (requestedTier === "priority" && route.auth !== "lane_relay" && isPriorityRouteTier(routeTierOf(route))) return "dedicated_tier";
-  return "none";
-}
-
-/**
- * The service-tier key passed into quote/hold rate lookup (`effectiveSupplierQuote`, `quoteLongContextThreshold`,
- * `routingGenerationPriceOf`, `holdGenerationPriceOf`): `null` for a `"dedicated_tier"` route so its base approved
- * offer quote is billed once without a second tier lookup, else `requestedTier`.
- */
-export function quoteServiceTierFor(
-  route: { readonly auth?: string; readonly tier?: string | null; readonly tag?: { readonly tier: string | null } | null; readonly quote: SupplierQuote },
-  requestedTier: ServiceTierName | null,
-): ServiceTierName | null {
-  return priorityRouteKind(route, requestedTier) === "dedicated_tier" ? null : requestedTier;
 }
 
 /**

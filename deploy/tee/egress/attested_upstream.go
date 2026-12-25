@@ -52,12 +52,6 @@ const (
 	c8sExpectRouteHeader     = "X-C8s-Expect-Route"
 	c8sExpectAllowlistHeader = "X-C8s-Expect-Allowlist"
 
-	// Cache-scope isolation header explicitly validated and forwarded only on pinned /attested/<id>/<path>
-	// inference requests (never on /attested/attest/*). Response echo header passes from upstream to entry
-	// on inference responses and is stripped on /attested/attest/* responses.
-	cacheScopeHeader       = "X-Gray-Cache-Scope"
-	cacheScopeSha256Header = "X-Gray-Cache-Scope-Sha256"
-
 	// Fixed request-log route names: no id, host, path, query or digest reaches a log line.
 	attestedControlLogName = "/v1/attested/pins"
 	attestedAttestLogName  = "/attested/attest"
@@ -299,8 +293,6 @@ type attestedConn struct {
 	net.Conn
 	leaf    [sha256.Size]byte
 	written atomic.Int64
-	// stamp is the header that names leaf on the answer: attestedLeafHeader unless set (fides_tunnel.go).
-	stamp string
 }
 
 func (c *attestedConn) Write(p []byte) (int, error) {
@@ -359,56 +351,10 @@ func writeAttestedRefusal(w http.ResponseWriter, code string, sent bool) {
 	writeRefusal(w, code)
 }
 
-// isValidCacheScopeToken returns true iff v is exactly 22 unpadded base64url ASCII characters ([A-Za-z0-9_-]{22}).
-func isValidCacheScopeToken(v string) bool {
-	if len(v) != 22 {
-		return false
-	}
-	for i := 0; i < len(v); i++ {
-		c := v[i]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-// extractValidatedCacheScope validates any X-Gray-Cache-Scope caller header on pinned inference routes
-// before stripAttestedCallerHeaders runs. Absent returns ("", true). Rejects underscore-smuggled names,
-// repeated headers, or tokens failing [A-Za-z0-9_-]{22} fail-closed with ("", false).
-func extractValidatedCacheScope(header http.Header) (string, bool) {
-	var found string
-	seen := 0
-	for name, values := range header {
-		norm := strings.ReplaceAll(strings.ToLower(name), "_", "-")
-		if norm != "x-gray-cache-scope" {
-			continue
-		}
-		if strings.Contains(name, "_") {
-			return "", false
-		}
-		for _, v := range values {
-			seen++
-			if seen > 1 {
-				return "", false
-			}
-			found = v
-		}
-	}
-	if seen == 0 {
-		return "", true
-	}
-	if !isValidCacheScopeToken(found) {
-		return "", false
-	}
-	return found, true
-}
-
 // stripAttestedCallerHeaders deletes every caller-supplied header whose name, lowercased with '_'
 // normalized to '-', begins with "x-c8s-" or "x-gray-". This prevents header-smuggling via underscore
-// variants (such as X_c8s_expect_route or X_gray_cache_scope_sha256) and guarantees no unvalidated
-// internal X-Gray-* header leaves the CVM toward an external attested upstream.
+// variants (such as X_c8s_expect_route) and guarantees no internal X-Gray-* header leaves the CVM toward
+// an external attested upstream.
 func stripAttestedCallerHeaders(header http.Header) {
 	for name := range header {
 		norm := strings.ReplaceAll(strings.ToLower(name), "_", "-")
@@ -485,15 +431,7 @@ func (s *server) serveAttested(rec *responseRecorder, r *http.Request, entry *re
 	}
 
 	header := outboundHeader(r.Header)
-	scopeToken, scopeOK := extractValidatedCacheScope(header)
-	if !scopeOK {
-		refuse(errAttestedHeaderRefused)
-		return
-	}
 	stripAttestedCallerHeaders(header)
-	if scopeToken != "" {
-		header.Set(cacheScopeHeader, scopeToken)
-	}
 	header.Set(c8sExpectRouteHeader, "sha256:"+pin.routeDigest)
 	if pin.allowlistDigest != "" {
 		header.Set(c8sExpectAllowlistHeader, "sha256:"+pin.allowlistDigest)
@@ -694,16 +632,8 @@ func (s *server) forwardAttested(
 		return
 	}
 
-	for _, name := range []string{egressHeader, ownAnswerHeader, attestedLeafHeader, attestedSpkiHeader} {
+	for _, name := range []string{egressHeader, ownAnswerHeader, attestedLeafHeader} {
 		resp.Header.Del(name)
-	}
-	if attestMode {
-		for name := range resp.Header {
-			norm := strings.ReplaceAll(strings.ToLower(name), "_", "-")
-			if norm == "x-gray-cache-scope" || strings.HasPrefix(norm, "x-gray-cache-scope-") {
-				resp.Header.Del(name)
-			}
-		}
 	}
 	stripHopByHop(resp.Header)
 
@@ -722,11 +652,7 @@ func (s *server) forwardAttested(
 
 	rec.relayed = true
 	copyHeader(rec.Header(), resp.Header)
-	stamp := attestedLeafHeader
-	if conn.stamp != "" {
-		stamp = conn.stamp
-	}
-	rec.Header().Set(stamp, hex.EncodeToString(conn.leaf[:]))
+	rec.Header().Set(attestedLeafHeader, hex.EncodeToString(conn.leaf[:]))
 	rec.WriteHeader(resp.StatusCode)
 
 	controller := http.NewResponseController(rec)

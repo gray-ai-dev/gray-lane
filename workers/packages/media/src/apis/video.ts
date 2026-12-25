@@ -20,7 +20,7 @@ import { type Protocol, rustTrim } from "@gray/protocol";
 import { type Json, type JsonObject, get, isObject, parseStrict } from "@gray/json";
 import { formText, invalid, jsonModel } from "./common.ts";
 import { base64Encode } from "./egress.ts";
-import { validSelector } from "./image-selectors.ts";
+import { validSelector } from "./images.ts";
 import {
   type ApiRequest,
   type FormPart,

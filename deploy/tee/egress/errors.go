@@ -100,15 +100,8 @@ const (
 	errAttestedRedirectRefused = "attested_redirect_refused"
 	errAttestedFailedAfterSend = "attested_failed_after_send"
 	errAttestedAttestRefused   = "attested_attest_refused"
-	errAttestedHeaderRefused   = "attested_header_refused"
 	errAttestedControlInvalid  = "attested_control_invalid"
 	errAttestedPinsStale       = "attested_pins_stale"
-
-	// The fides-cvm/v1 gateway's refusals to open a tunnel (fides_tunnel.go), beside the attested codes: the provider key
-	// is refused, the key is out of credit or over its rate, or no machine can be had. All sent 0.
-	errFidesKeyRefused    = "fides_key_refused"
-	errFidesKeyLimited    = "fides_key_limited"
-	errFidesTunnelRefused = "fides_tunnel_refused"
 
 	// errLoginPlaceholderNotWholeValue is the sign-in proxy's 422 refusal when a login placeholder does not
 	// occupy an entire JSON string value, form value, or decoded query parameter value (for example, in a key,
@@ -192,8 +185,7 @@ func refusalStatus(code string) int {
 	case errPeerUnpinned, errPeerConnectFailed, errPeerTLSFailed, errPeerPinMismatch, errPeerFailedAfterSend, errPeerTimeout,
 		errPeerSessionMissing, errPeerSessionRefused, errRouteUnknown,
 		errAttestedUnpinned, errAttestedConnectFailed, errAttestedTLSFailed, errAttestedPinMismatch,
-		errAttestedRedirectRefused, errAttestedFailedAfterSend,
-		errFidesKeyRefused, errFidesKeyLimited, errFidesTunnelRefused:
+		errAttestedRedirectRefused, errAttestedFailedAfterSend:
 		return http.StatusBadGateway
 	default:
 		return http.StatusBadRequest

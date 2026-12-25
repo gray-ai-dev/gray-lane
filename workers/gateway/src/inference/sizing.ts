@@ -4,43 +4,21 @@
  * admission's refusal.
  */
 import type { AdmitRefusal } from "@gray/account";
-import type { LimitBucket } from "@gray/config/gateway";
 import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { ApiError } from "@gray/errors";
-import {
-  type DebtTerms,
-  type Hold,
-  type KeySpend,
-  MIN_AFFORDABLE_OUTPUT_TOKENS,
-  type ModelLimits,
-  Priced,
-  type RateBound,
-  Room,
-  type Sizing,
-  type Unserved,
-  accountInDebt,
-  defaultMaxOutput,
-  expectedInputCost,
-  holdBounds,
-  includeRate,
-  insufficientBalance,
-  keySpendLimit,
-  rateBound,
-  sizeReservation,
-} from "@gray/holds";
+import { type DebtTerms, type Hold, type KeySpend, type ModelLimits, type RateBound, Room, type Sizing, type Unserved, accountInDebt, insufficientBalance, keySpendLimit, sizeReservation } from "@gray/holds";
 import { DEFAULT_MAX_TOTAL_BYTES, type LaneProtocol } from "@gray/lane";
 import { type CanonicalRequest, PromptUnits, type Protocol, RESERVED_PROMPT_OVERHEAD_TOKENS, type RequestedPricingFeatures, SERVER_TOOL_INPUT_TOKENS_PER_USE } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
-import { admissionUnavailable, admitRateRefusal, freeDisconnectRefusal } from "../key-rate.ts";
+import { admissionUnavailable, freeDisconnectRefusal, keyRateRefusal } from "../key-rate.ts";
 import { appendReserveTokens } from "../lane/hooks.ts";
 import { maintenanceError } from "../maintenance-mode.ts";
 import { stackCapOf } from "../lane/stack-document.ts";
-import { type Priced as PricedRoutes, type PricingOptions, type Route, capable, holdRateOf, outputOverhead, priceRoutes, pricingRefusalError, promptOverhead, routeToolReserveMicrousd } from "../routes.ts";
+import { type Priced, type PricingOptions, type Route, outputOverhead, priceRoutes, pricingRefusalError, promptOverhead, routeToolReserveMicrousd } from "../routes.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
 import { isolateServerToolGaps } from "../tool-gaps.ts";
 import { relayOf } from "./attempt-pure.ts";
-import type { MaterializeResult } from "./mixed-translation.ts";
-import { estimatedTranslatedInputTokens, inputTokenBound } from "./request-body.ts";
+import { inputTokenBound } from "./request-body.ts";
 import { type StackPeerRun, stackPlan } from "./stack-peer.ts";
 import { stackRoute } from "./stack-routes.ts";
 import { pricedAtMsOf } from "./state.ts";
@@ -133,11 +111,7 @@ export function mixedProtocolInputSlack(run: SizingRun, routes: readonly Route[]
   return pct > 256n ? pct : 256n;
 }
 
-/**
- * `size_reservation`, leaving out the routes whose larger declared allowance, tool reserve, or conservative hold rate
- * is what the request cannot afford (the server's refit over `lighter` routes; extended 2026-12-23 so a balance or
- * key-spend refusal drops routes whose hold rate exceeds the available budget and keeps only the narrowed route set).
- */
+/** `size_reservation`, leaving out the routes whose larger declared allowance or tool reserve is what the request cannot afford (the server's refit over `lighter` routes). */
 export function size(
   run: SizingRun,
   snapshot: GatewaySnapshot,
@@ -153,9 +127,8 @@ export function size(
   compacts: boolean,
   upstreamProto: Protocol,
   terms: DebtTerms,
-  reprice?: (records: readonly RouteRecord[]) => PricedRoutes,
+  reprice?: (records: readonly RouteRecord[]) => Priced,
   estimatedInputTokens?: bigint,
-  suppressRefusal = false,
 ): { sizing: Sizing; routes: Route[]; bound: RateBound; toolReserve: bigint } | Unserved {
   const info = snapshot.models[canonical.model] ?? {};
   const big = (v: number | undefined) => (v === undefined ? undefined : BigInt(v));
@@ -167,113 +140,18 @@ export function size(
   const inputBound = boundWithTools(run, bodyBound, run.settlement.pricingFeatures);
   const inputChained = run.facts.translation === null && run.admitting.continuationSizing?.kind === "parent_bound";
   const extra = BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0);
+  // The lane's append reserve (design v2 §C.4, M5; F2 D2): the relay may add up to the largest
+  // selection its accepted templates allow to the forwarded body, and the vendor bills those tokens,
+  // so the hold covers them or a large append turns a successful answer into an uncharged
+  // `usage_exceeds_bound`. The number is per relay, and which of the candidate routes serves is
+  // decided after the hold, so the hold takes the largest of the candidates: every attempt is then
+  // covered, whichever relay the policy step allows. A relay with no accepted policy reserves
+  // nothing and is passed over (D7); an empty append list costs the same as the whole allowance.
+  const reserve = laneAppendReserve(run, routes);
   const passes = compacts ? 2n : 1n;
   const effectiveCandidates = BigInt(candidates) * passes;
   const feeBps = run.facts.privatePricingSession !== null ? 0 : (run.facts.privatePoolFeeBps ?? run.deps.cfg.platformFeeBps);
-  const hasRoom = room.balance !== undefined || room.key !== undefined;
-  const nowMs = BigInt(run.deps.clock());
-  const makeRouteHold = (rRoute: Route, rBilled: ReturnType<typeof billedInputOf>, routeTool: bigint, rInputBound: bigint | undefined, rCap: number | undefined): Hold => {
-    const rBound = includeRate(rateBound(rBilled), holdRateOf(rRoute), rRoute.record.cacheTtlAsRequested);
-    const rPrompt = rRoute.record.promptOverheadTokens === null ? RESERVED_PROMPT_OVERHEAD_TOKENS : BigInt(rRoute.record.promptOverheadTokens);
-    const rOutput = BigInt(rRoute.record.outputOverheadTokens ?? 0);
-    const rReserve = laneAppendReserve(run, [rRoute]);
-    const rReqCap = stackRequestedCap(run, [rRoute], rCap, snapshot.models);
-    return {
-      requestedCap: rReqCap,
-      outputCandidates: effectiveCandidates,
-      outputAllowance: rOutput,
-      promptAllowance: rPrompt,
-      bound: rBound,
-      limits: { ...stated, routeOutputCap: routeOutputCap([rRoute]) },
-      ceiling: run.settlement.ceiling,
-      inputTokens: rInputBound === undefined ? undefined : rInputBound + extra + rReserve,
-      inputChained,
-      passes,
-      expected: terms.mode === "expected" ? { warmTokens: 0n, readRate: rBound.cacheRead, outputQuantile: terms.outputQuantile } : undefined,
-      toolCost: routeTool,
-    };
-  };
-  const exactMixedRefusal = (curRoutes: readonly Route[], curTools: readonly bigint[]): Unserved | null => {
-    const pool = run.facts.mixedPool;
-    if (pool === null || run.facts.translation !== null) return null;
-    const matCache = new Map<Protocol, MaterializeResult>();
-    const evaluated: { readonly hold: Hold; readonly cost: bigint; readonly available: boolean }[] = [];
-    for (let i = 0; i < curRoutes.length; i += 1) {
-      const r = curRoutes[i]!;
-      let rUnits = units;
-      let rBodyBound = bodyBound;
-      let rInputBound = inputBound;
-      let rCap = canonical.max_output_tokens ?? undefined;
-      let rRoute = r;
-      let rBilled = pool.billedFor(r.record.protocol);
-      let available = true;
-      if (r.record.protocol !== run.protocol) {
-        let mat = matCache.get(r.record.protocol);
-        if (mat === undefined) {
-          mat = pool.materialize(run, r.record.protocol);
-          matCache.set(r.record.protocol, mat);
-        }
-        if (!mat.ok || !capable(r.record, mat.translation.contract, false)) {
-          available = false;
-        } else {
-          rBilled = pool.billedFor(r.record.protocol);
-          if (mat.cap !== canonical.max_output_tokens) rCap = mat.cap ?? undefined;
-          const tBound = mat.units?.bodyBound();
-          if (rBodyBound !== undefined && (tBound === undefined || tBound > rBodyBound)) {
-            rUnits = mat.units;
-            rBodyBound = inputTokenBound(run, rUnits);
-            rInputBound = boundWithTools(run, rBodyBound, run.settlement.pricingFeatures);
-            const repricedOne = priceRoutes(
-              [r.record],
-              rBilled,
-              feeBps,
-              run.routing.preference.maxPrice,
-              pricingOptionsFor(
-                run,
-                snapshot,
-                canonical.model,
-                [r.record],
-                rUnits,
-                run.settlement.pricingFeatures,
-                compacts,
-                r.record.protocol,
-                estimatedTranslatedInputTokens(run, mat.translation.contract),
-              ),
-            );
-            if (repricedOne.ok && repricedOne.routes.length > 0) rRoute = repricedOne.routes[0]!;
-          }
-        }
-      }
-      const rHold = makeRouteHold(rRoute, rBilled, curTools[i]!, rInputBound, rCap);
-      evaluated.push({ hold: rHold, cost: routeHoldMicrousd(rHold, room, true), available });
-    }
-    const viable = evaluated.filter((e) => e.available);
-    const poolToCheck = viable.length > 0 ? viable : evaluated;
-    let best: { readonly cost: bigint; readonly err: Unserved } | null = null;
-    for (const entry of poolToCheck) {
-      const rSized = sizeReservation(entry.hold, room, true, keySpend, largest, nowMs);
-      const err = "error" in rSized ? rSized : shortFundsError(rSized, room, keySpend, nowMs);
-      if (err === null) continue;
-      const isFunds = err.error.status === 402 || err.error.status === 429;
-      if (
-        best === null ||
-        (isFunds && best.err.error.status !== 402 && best.err.error.status !== 429) ||
-        (isFunds === (best.err.error.status === 402 || best.err.error.status === 429) && entry.cost < best.cost)
-      ) {
-        best = { cost: entry.cost, err };
-      }
-    }
-    return best?.err ?? null;
-  };
   for (;;) {
-    // The lane's append reserve (design v2 §C.4, M5; F2 D2): the relay may add up to the largest
-    // selection its accepted templates allow to the forwarded body, and the vendor bills those tokens,
-    // so the hold covers them or a large append turns a successful answer into an uncharged
-    // `usage_exceeds_bound`. The number is per relay, and which of the candidate routes serves is
-    // decided after the hold, so the hold takes the largest of the candidates: every attempt is then
-    // covered, whichever relay the policy step allows. A relay with no accepted policy reserves
-    // nothing and is passed over (D7); an empty append list costs the same as the whole allowance.
-    const reserve = laneAppendReserve(run, routes);
     const prompt = promptOverhead(routes, RESERVED_PROMPT_OVERHEAD_TOKENS);
     const output = outputOverhead(routes);
     const routeTools = routes.map((r) => routeToolReserveMicrousd(r, run.settlement.pricingFeatures, feeBps));
@@ -281,9 +159,7 @@ export function size(
     const heavierPrompt = routes.some((r) => (r.record.promptOverheadTokens === null ? RESERVED_PROMPT_OVERHEAD_TOKENS : BigInt(r.record.promptOverheadTokens)) < prompt);
     const heavierOutput = routes.some((r) => BigInt(r.record.outputOverheadTokens ?? 0) < output);
     const heavierTool = routeTools.some((t) => t < maxRouteTool);
-    const lighterOverhead = heavierPrompt || heavierOutput || heavierTool;
-    const canShedForFunds = hasRoom && routes.length > 1;
-    const checkFunds = lighterOverhead || canShedForFunds;
+    const lighter = heavierPrompt || heavierOutput || heavierTool;
     // The cap Gray writes goes into the body before a route is picked, so it is the smallest any candidate declares.
     const limits: ModelLimits = { ...stated, routeOutputCap: routeOutputCap(routes) };
     const hold: Hold = {
@@ -304,129 +180,46 @@ export function size(
       expected: terms.mode === "expected" ? { warmTokens: 0n, readRate: bound.cacheRead, outputQuantile: terms.outputQuantile } : undefined,
       toolCost: toolReserve,
     };
-    const sized = sizeReservation(hold, room, checkFunds, keySpend, largest, nowMs);
-    if (!("error" in sized) && !(checkFunds && sized.heldBack)) {
-      if (hasRoom) {
-        const shortErr = shortFundsError(sized, room, keySpend, nowMs);
-        if (shortErr !== null) {
-          if (!suppressRefusal && run.facts.mixedPool !== null && run.facts.translation === null && routes.some((r) => r.record.protocol !== run.protocol)) {
-            const mixedErr = exactMixedRefusal(routes, routeTools);
-            if (mixedErr !== null) return mixedErr;
-          }
-          return shortErr;
+    const sized = sizeReservation(hold, room, lighter, keySpend, largest, BigInt(run.deps.clock()));
+    const failed = "error" in sized;
+    if (!failed && !(lighter && sized.heldBack)) return { sizing: sized, routes, bound, toolReserve };
+    if (failed && !lighter) return sized;
+    let nextRoutes = routes.filter((r, i) => {
+      const p = r.record.promptOverheadTokens === null ? RESERVED_PROMPT_OVERHEAD_TOKENS : BigInt(r.record.promptOverheadTokens);
+      const o = BigInt(r.record.outputOverheadTokens ?? 0);
+      const t = routeTools[i]!;
+      return !((heavierPrompt && p === prompt) || (heavierOutput && o === output) || (heavierTool && t === maxRouteTool));
+    });
+    // If routes were heaviest along orthogonal dimensions so dropping all of them at once emptied the pool,
+    // shed whichever dimension contributes the largest excess micro-USD across the remaining routes.
+    if (nextRoutes.length === 0) {
+      const promptOf = (r: Route) => (r.record.promptOverheadTokens === null ? RESERVED_PROMPT_OVERHEAD_TOKENS : BigInt(r.record.promptOverheadTokens));
+      const outputOf = (r: Route) => BigInt(r.record.outputOverheadTokens ?? 0);
+      const minTool = routeTools.reduce((a, b) => (b < a ? b : a), maxRouteTool);
+      const minPrompt = routes.reduce((a, r) => (promptOf(r) < a ? promptOf(r) : a), prompt);
+      const minOutput = routes.reduce((a, r) => (outputOf(r) < a ? outputOf(r) : a), output);
+      const dims: { readonly excess: bigint; readonly filter: () => Route[] }[] = [];
+      if (heavierTool) dims.push({ excess: maxRouteTool - minTool, filter: () => routes.filter((_r, i) => routeTools[i]! < maxRouteTool) });
+      if (heavierPrompt) {
+        dims.push({
+          excess: ((prompt - minPrompt) * bound.input * passes) / 1_000_000n,
+          filter: () => routes.filter((r) => promptOf(r) < prompt),
+        });
+      }
+      if (heavierOutput) {
+        dims.push({
+          excess: ((output - minOutput) * bound.output * effectiveCandidates) / 1_000_000n,
+          filter: () => routes.filter((r) => outputOf(r) < output),
+        });
+      }
+      dims.sort((a, b) => (b.excess > a.excess ? 1 : b.excess < a.excess ? -1 : 0));
+      for (const dim of dims) {
+        const kept = dim.filter();
+        if (kept.length > 0) {
+          nextRoutes = kept;
+          break;
         }
       }
-      return { sizing: sized, routes, bound, toolReserve };
-    }
-    if ("error" in sized && !checkFunds) {
-      if (
-        hasRoom &&
-        !suppressRefusal &&
-        (sized.error.status === 402 || sized.error.status === 429) &&
-        run.facts.mixedPool !== null &&
-        run.facts.translation === null &&
-        routes.some((r) => r.record.protocol !== run.protocol)
-      ) {
-        const mixedErr = exactMixedRefusal(routes, routeTools);
-        if (mixedErr !== null) return mixedErr;
-      }
-      return sized;
-    }
-
-    let nextRoutes: Route[] | null = null;
-    if (canShedForFunds) {
-      const fullFit: Route[] = [];
-      const cappedFit: Route[] = [];
-      const costs: bigint[] = [];
-      const minCosts: bigint[] = [];
-      for (let i = 0; i < routes.length; i += 1) {
-        const r = routes[i]!;
-        const routeBilled = run.facts.mixedPool !== null ? run.facts.mixedPool.billedFor(r.record.protocol) : bound.billed;
-        const rHold = makeRouteHold(r, routeBilled, routeTools[i]!, inputBound, canonical.max_output_tokens ?? undefined);
-        const rSized = sizeReservation(rHold, room, true, keySpend, largest, nowMs);
-        costs.push(routeHoldMicrousd(rHold, room));
-        minCosts.push(routeHoldMicrousd(rHold, room, true));
-        if (!("error" in rSized)) {
-          if (!rSized.heldBack) fullFit.push(r);
-          else if (rHold.requestedCap === undefined) cappedFit.push(r);
-        }
-      }
-      if (fullFit.length > 0 && fullFit.length < routes.length) {
-        nextRoutes = fullFit;
-      } else if (fullFit.length === 0 && cappedFit.length > 0 && cappedFit.length < routes.length) {
-        nextRoutes = cappedFit;
-      } else if (fullFit.length === routes.length || (fullFit.length === 0 && cappedFit.length === routes.length && "error" in sized)) {
-        // Every surviving route individually fits, yet their combined component-wise max bound (or multi-protocol
-        // input slack) exceeded room: drop the dearest route(s) (or the last route on an exact tie) so `routes.length`
-        // strictly shrinks.
-        const maxCost = costs.reduce((a, b) => (b > a ? b : a), 0n);
-        const cheaper = routes.filter((_r, i) => costs[i]! < maxCost);
-        nextRoutes = cheaper.length > 0 ? cheaper : routes.slice(0, -1);
-      } else if (fullFit.length === 0 && cappedFit.length === 0) {
-        // No individual route fits `room`: compare at each route's minimum useful output (`min(defaultCap,
-        // MIN_AFFORDABLE_OUTPUT_TOKENS)` when no cap is stated, or the stated cap otherwise) so 402/429 reports the
-        // lightest route's real required hold. On a mixed pool with unmaterialized translations, evaluate translated
-        // protocols at their materialized body size so the reported amount is never lower than what retry accepts.
-        if (!suppressRefusal && run.facts.mixedPool !== null && run.facts.translation === null && routes.some((r) => r.record.protocol !== run.protocol)) {
-          const mixedErr = exactMixedRefusal(routes, routeTools);
-          if (mixedErr !== null) return mixedErr;
-        }
-        const minCost = minCosts.reduce((a, b) => (b < a ? b : a), minCosts[0]!);
-        const cheapest = routes.filter((_r, i) => minCosts[i]! === minCost);
-        if (cheapest.length > 0 && cheapest.length < routes.length) {
-          nextRoutes = cheapest;
-        } else if ("error" in sized) {
-          if (!lighterOverhead) return sized;
-        } else {
-          return shortFundsError(sized, room, keySpend, nowMs) ?? { sizing: sized, routes, bound, toolReserve };
-        }
-      } else if (!lighterOverhead) {
-        // Every route fits at a lowered cap and the combined hold succeeded within room: keep all routes.
-        return "error" in sized ? sized : { sizing: sized, routes, bound, toolReserve };
-      }
-    }
-
-    if (nextRoutes === null) {
-      nextRoutes = routes.filter((r, i) => {
-        const p = r.record.promptOverheadTokens === null ? RESERVED_PROMPT_OVERHEAD_TOKENS : BigInt(r.record.promptOverheadTokens);
-        const o = BigInt(r.record.outputOverheadTokens ?? 0);
-        const t = routeTools[i]!;
-        return !((heavierPrompt && p === prompt) || (heavierOutput && o === output) || (heavierTool && t === maxRouteTool));
-      });
-      // If routes were heaviest along orthogonal dimensions so dropping all of them at once emptied the pool,
-      // shed whichever dimension contributes the largest excess micro-USD across the remaining routes.
-      if (nextRoutes.length === 0) {
-        const promptOf = (r: Route) => (r.record.promptOverheadTokens === null ? RESERVED_PROMPT_OVERHEAD_TOKENS : BigInt(r.record.promptOverheadTokens));
-        const outputOf = (r: Route) => BigInt(r.record.outputOverheadTokens ?? 0);
-        const minTool = routeTools.reduce((a, b) => (b < a ? b : a), maxRouteTool);
-        const minPrompt = routes.reduce((a, r) => (promptOf(r) < a ? promptOf(r) : a), prompt);
-        const minOutput = routes.reduce((a, r) => (outputOf(r) < a ? outputOf(r) : a), output);
-        const dims: { readonly excess: bigint; readonly filter: () => Route[] }[] = [];
-        if (heavierTool) dims.push({ excess: maxRouteTool - minTool, filter: () => routes.filter((_r, i) => routeTools[i]! < maxRouteTool) });
-        if (heavierPrompt) {
-          dims.push({
-            excess: ((prompt - minPrompt) * bound.input * passes) / 1_000_000n,
-            filter: () => routes.filter((r) => promptOf(r) < prompt),
-          });
-        }
-        if (heavierOutput) {
-          dims.push({
-            excess: ((output - minOutput) * bound.output * effectiveCandidates) / 1_000_000n,
-            filter: () => routes.filter((r) => outputOf(r) < output),
-          });
-        }
-        dims.sort((a, b) => (b.excess > a.excess ? 1 : b.excess < a.excess ? -1 : 0));
-        for (const dim of dims) {
-          const kept = dim.filter();
-          if (kept.length > 0) {
-            nextRoutes = kept;
-            break;
-          }
-        }
-      }
-    }
-    if (nextRoutes.length === 0 || nextRoutes.length >= routes.length) {
-      return { error: new ApiError(503, "supplier_quote_unavailable"), nextModel: true };
     }
     routes = nextRoutes;
     const keptRecords = routes.map((r) => r.record);
@@ -446,52 +239,6 @@ export function size(
     bound = repriced.bound;
     toolReserve = repriced.toolReserve;
   }
-}
-
-/**
- * Returns the exact `402` or `429 key_spend_limit` refusal for `sized` when `room` is still short of its hold, or
- * `null` when `sized` fits `room`. Used after narrowing to the cheapest route(s) so explicit-cap refusals report
- * the cheapest route's required hold rather than the merged multi-route pool bound.
- */
-function shortFundsError(sized: Sizing, room: Room, keySpend: KeySpend, nowMs: bigint): Unserved | null {
-  const m = sized.priced.bound(sized.heldOutput);
-  const expected = sized.priced.expected(sized.heldOutput);
-  const short = room.shortHold(m, expected);
-  if (short === undefined) return null;
-  if (short.source === "balance") {
-    const held = room.held(m, expected);
-    return { error: insufficientBalance(held, short.room, undefined, held < m), nextModel: false };
-  }
-  const limit = keySpend.limitMicrousd === undefined ? undefined : { amount: keySpend.limitMicrousd, period: keySpend.limitPeriod };
-  return { error: keySpendLimit(keySpend.resetMs, limit, { left: short.room, needed: m }, nowMs), nextModel: false };
-}
-
-/**
- * Single-route hold cost (micro-USD) against `room`, used to rank routes during a balance or key-limit refit:
- * - `minOutput === false`: full-cap cost (used to drop the dearest route when every route fits individually).
- * - `minOutput === true`: minimum useful output cost (`min(defaultCap, MIN_AFFORDABLE_OUTPUT_TOKENS)` when no cap
- *   is stated, or the stated cap otherwise), used when no route fits so `402`/`429` picks the route with the
- *   lowest minimum hold.
- */
-function routeHoldMicrousd(hold: Hold, room: Room, minOutput = false): bigint {
-  const bounds = holdBounds(hold);
-  if (bounds === undefined) return hold.ceiling;
-  const fullCap = bounds.statedOutput ?? defaultMaxOutput(hold.limits) ?? hold.limits.window ?? MIN_AFFORDABLE_OUTPUT_TOKENS;
-  const cap = minOutput && hold.requestedCap === undefined && fullCap > MIN_AFFORDABLE_OUTPUT_TOKENS ? MIN_AFFORDABLE_OUTPUT_TOKENS : fullCap;
-  const priced = new Priced({
-    ceiling: bounds.ceiling,
-    inputCost: bounds.inputCost,
-    expectedInputCost: hold.expected === undefined ? undefined : expectedInputCost(hold, hold.expected, bounds.inputCost ?? bounds.ceiling),
-    outputQuantile: hold.expected?.outputQuantile,
-    allowance: hold.outputAllowance,
-    candidates: hold.outputCandidates,
-    outputRate: hold.bound.output,
-    toolCost: hold.toolCost,
-  });
-  const m = priced.bound(cap);
-  if (room.balance === undefined) return m;
-  const held = room.held(m, priced.expected(cap));
-  return minOutput && room.key !== undefined && held <= room.balance ? m : held;
 }
 
 /**
@@ -580,8 +327,7 @@ export function admitRefusal(
   m: bigint,
   keySpend: KeySpend,
   expected: bigint | undefined,
-  bucket: LimitBucket | undefined,
-): { error: ApiError; short: { source: "balance" | "key_spend_limit"; room: bigint; exposure?: bigint; resetMs?: bigint } | null } {
+): { error: ApiError; short: { source: "balance" | "key_spend_limit"; room: bigint; exposure?: bigint } | null } {
   switch (result.code) {
     case "insufficient": {
       const available = BigInt(result.available);
@@ -599,10 +345,10 @@ export function admitRefusal(
       // Nothing left because the key's running requests hold the rest: no smaller hold fits, and a refit would answer
       // from its own sizing, which knows nothing of what is held (the limit read as reached, retry-after the period's end).
       if (result.remaining <= 0 && result.held !== undefined && result.held > 0) return { error, short: null };
-      return { error, short: { source: "key_spend_limit", room: BigInt(result.remaining), ...(reset === undefined ? {} : { resetMs: reset }) } };
+      return { error, short: { source: "key_spend_limit", room: BigInt(result.remaining) } };
     }
     case "key_rate_limit":
-      return { error: admitRateRefusal(result, bucket, run.deps.clock()), short: null };
+      return { error: keyRateRefusal(result.limit, result.retryAfterMs, run.deps.clock()), short: null };
     case "free_disconnect_throttled":
       return { error: freeDisconnectRefusal(result.retryAfterMs, run.deps.clock()), short: null };
     case "revoked":

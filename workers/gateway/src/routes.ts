@@ -15,11 +15,8 @@ import {
   structured,
 } from "@gray/protocol";
 import {
-  CAPACITY_FALLBACK_MAX_PRICE_MULTIPLE,
   DEFAULT_PRICE_OVERFLOW_MULTIPLE,
   DEFAULT_ROUTING_POLICY,
-  MAX_CAPACITY_FALLBACK_BANDS,
-  allowsCapacityCrossBandFallback,
   drawsExploration,
   effectiveMetrics,
   effectiveWorkloadForRoute,
@@ -30,7 +27,6 @@ import {
   failedConstraint,
   idleDecayed,
   isCongestionModeActive,
-  nitroHasQualifyingLead,
   officialReferenceWorkloadCost,
   presetBandFloor,
   measurementKeySync,
@@ -65,8 +61,8 @@ import {
   type Workload,
 } from "@gray/routing";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS, imageUsageKnown as imageGate, poolRoutesOf, routeTierOf, trafficEnded } from "@gray/snapshot";
-import { effectiveSupplierQuote, generationPriceOf, holdGenerationPriceOf, priorityRouteKind, quoteLongContextThreshold, quoteServiceTierFor, routingGenerationPriceOf } from "./money.ts";
+import { STACK_UNCOVERED_TRAFFIC_UNTIL_MS, imageUsageKnown as imageGate, poolRoutesOf, trafficEnded } from "@gray/snapshot";
+import { effectiveSupplierQuote, generationPriceOf, holdGenerationPriceOf, quoteLongContextThreshold, routingGenerationPriceOf } from "./money.ts";
 import { rankKeyLeases, type Ordered, type ProbeLeases } from "./plan-order.ts";
 import { routingMaxPriceExcludedError, type PreferenceSource } from "./preference.ts";
 import { RankingBase } from "./ranking-base.ts";
@@ -245,7 +241,6 @@ export function modelPriceFloorAnchors(
       routeServes(r.expiresAt, nowMs) &&
       !releaseOutdated(r, nowMs) &&
       r.modelCheckHeld !== true &&
-      r.availabilityDown !== true &&
       r.model === request.model &&
       (generation ? isGeneration(r.protocol) : r.protocol === request.protocol) &&
       capable(r, request, mediaUnknown) &&
@@ -256,17 +251,6 @@ export function modelPriceFloorAnchors(
       admit.region(r) &&
       admit.chatCap(r),
   );
-}
-
-/**
- * The anchors the default price guard takes its floor from: `anchors` without the routes that are failing but kept
- * serving (`availabilityFailing`), as long as one that is not failing remains. A failing route's low price is no price
- * a customer can rely on, and as the floor it would hold back the healthy routes that can answer. With every anchor
- * failing the floor stays as it is. A snapshot without the mark: every anchor.
- */
-export function healthyPriceAnchors<T extends { readonly record: Pick<RouteRecord, "availabilityFailing"> }>(anchors: readonly T[]): readonly T[] {
-  const healthy = anchors.filter((a) => a.record.availabilityFailing !== true);
-  return healthy.length === 0 ? anchors : healthy;
 }
 
 /**
@@ -399,7 +383,7 @@ export function routeCostsByEndpoint(
 export { officialReferenceWorkloadCost, rateWithinOfficialComponents, type OfficialComponentTarget };
 
 function resolveGatewayOfficialRouteRates(
-  route: { readonly rate: CustomerRate; readonly record: Pick<RouteRecord, "quote"> & Partial<Pick<RouteRecord, "tier" | "tag">> },
+  route: { readonly rate: CustomerRate; readonly record: Pick<RouteRecord, "quote"> },
   options?: {
     readonly feeBps?: number;
     readonly serviceTier?: ServiceTierName | null;
@@ -408,7 +392,7 @@ function resolveGatewayOfficialRouteRates(
 ): OfficialCheckedRouteRates | null {
   if (billsUnits(route.rate)) return null;
   const feeBps = options?.feeBps ?? route.rate.feeBps ?? 0;
-  const serviceTier = quoteServiceTierFor(route.record, options?.serviceTier ?? null);
+  const serviceTier = options?.serviceTier ?? null;
   const pricedAtMs = options?.pricedAtMs ?? 0;
   const quote = route.record.quote;
   const lcThreshold = quoteLongContextThreshold(quote, serviceTier, pricedAtMs);
@@ -580,51 +564,6 @@ export function filterByPriceOverflow<T extends { readonly rate: CustomerRate; r
     else kept.push(route);
   }
   return { kept, excluded };
-}
-
-export { CAPACITY_FALLBACK_MAX_PRICE_MULTIPLE, MAX_CAPACITY_FALLBACK_BANDS, allowsCapacityCrossBandFallback };
-
-/**
- * Selects the next stepped 1.5x fallback band from out-of-band `candidates` during cross-band capacity fallback
- * (2026-12-23):
- * 1. Drops any extreme outlier exceeding `maxMultiple` (default `CAPACITY_FALLBACK_MAX_PRICE_MULTIPLE`, 6x) of
- *    Band 0's cheapest eligible anchor (`originalFloorByMeter`) into `overCeiling` (never admitted or held).
- * 2. Anchors a tight `bandMultiple` (default `DEFAULT_PRICE_OVERFLOW_MULTIPLE`, 1.5x) band at the cheapest
- *    surviving candidate so each fallback step tries the lowest-priced available tier first and keeps the credit
- *    hold bounded to that tier; costlier surviving routes stay in `remaining` for a subsequent step if needed.
- */
-export function selectCapacityFallbackBand<T extends { readonly rate: CustomerRate; readonly record?: Pick<RouteRecord, "protocol"> }>(
-  candidates: readonly T[],
-  originalFloorByMeter: ReadonlyMap<PriceMeter, number>,
-  workload: Workload,
-  clientProtocol?: Protocol,
-  options?: { readonly maxMultiple?: number; readonly bandMultiple?: number },
-): { readonly band: T[]; readonly remaining: T[]; readonly overCeiling: T[] } {
-  const maxMultiple = options?.maxMultiple ?? CAPACITY_FALLBACK_MAX_PRICE_MULTIPLE;
-  const bandMultiple = options?.bandMultiple ?? DEFAULT_PRICE_OVERFLOW_MULTIPLE;
-  const withinCeiling: T[] = [];
-  const overCeiling: T[] = [];
-  for (const route of candidates) {
-    const rp = routePrice(route.rate);
-    const floorCost = originalFloorByMeter.get(rp.meter);
-    if (floorCost === undefined) {
-      withinCeiling.push(route);
-      continue;
-    }
-    const effective =
-      clientProtocol !== undefined && route.record !== undefined
-        ? effectiveWorkloadForRoute(workload, route.record.protocol, clientProtocol)
-        : workload;
-    const cost = workloadCost(rp, effective);
-    if (exceedsDefaultPriceOverflowGuard(cost, floorCost, { multiple: maxMultiple })) {
-      overCeiling.push(route);
-    } else {
-      withinCeiling.push(route);
-    }
-  }
-  if (withinCeiling.length === 0) return { band: [], remaining: [], overCeiling };
-  const stepped = filterByPriceOverflow(withinCeiling, withinCeiling, workload, bandMultiple, undefined, clientProtocol);
-  return { band: stepped.kept, remaining: stepped.excluded, overCeiling };
 }
 
 function formatOrList(items: readonly string[]): string {
@@ -932,9 +871,8 @@ export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput
   const features = options.features ?? NO_PRICING_FEATURES;
   let pool = records;
   if (features.serviceTier !== null && pool.length > 0) {
-    // Admit native `serviceTiers[tier]` offers and, for `service_tier: "priority"`, dedicated `fast` / `priority`
-    // endpoints (Option A still excludes time-windowed offers). Strict: if none qualify, return 400.
-    pool = pool.filter((r) => priorityRouteKind(r, features.serviceTier) !== "none");
+    // Option A: time-windowed offers are mutually exclusive with accelerated service tiers.
+    pool = pool.filter((r) => (r.quote.timeWindows === undefined || r.quote.timeWindows.length === 0) && r.quote.serviceTiers?.[features.serviceTier!] !== undefined);
     if (pool.length === 0) return { ok: false, status: 400, code: "unsupported_service_tier", serviceTier: features.serviceTier };
   }
   // Offers without `tool_prices` (or without a price for a given hosted tool) remain eligible and include
@@ -962,10 +900,9 @@ export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput
   // long_context threshold above the catalog threshold are excluded once input may cross the catalog threshold.
   if (modelThreshold !== undefined && (inputUpper === undefined || inputUpper > BigInt(modelThreshold)) && pool.length > 0) {
     pool = pool.filter((r) => {
-      const quoteTier = quoteServiceTierFor(r, features.serviceTier);
-      const th = quoteLongContextThreshold(r.quote, quoteTier, pricedAtMs);
+      const th = quoteLongContextThreshold(r.quote, features.serviceTier, pricedAtMs);
       if (th !== undefined && th > modelThreshold) return false;
-      if (quoteTier !== null) {
+      if (features.serviceTier !== null) {
         const baseTh = quoteLongContextThreshold(r.quote, null, pricedAtMs);
         if (baseTh !== undefined && baseTh > modelThreshold) return false;
       }
@@ -978,27 +915,25 @@ export function priceRoutes(records: readonly RouteRecord[], billed: BilledInput
     pool,
     (record) => ({ protocol: record.protocol, proved: (record.proved ?? []).includes("image_output"), pricesImageTokens: record.quote.media.imageOutput !== null }),
     (record) => {
-      const quoteTier = quoteServiceTierFor(record, features.serviceTier);
-      const th = quoteLongContextThreshold(record.quote, quoteTier, pricedAtMs);
+      const th = quoteLongContextThreshold(record.quote, features.serviceTier, pricedAtMs);
       const mayHitLongContext = th !== undefined && (inputUpper === undefined || inputUpper > BigInt(th));
       const expectLongContext = th !== undefined && (estimatedInput !== undefined ? estimateExceedsThreshold(estimatedInput, th) : mayHitLongContext);
-      return routingGenerationPriceOf(record.quote, feeBps, quoteTier, expectLongContext, pricedAtMs)?.rate;
+      return routingGenerationPriceOf(record.quote, feeBps, features.serviceTier, expectLongContext, pricedAtMs)?.rate;
     },
     (record) => record.cacheTtlAsRequested,
     maxPrice,
     billed,
     (record) => {
-      const quoteTier = quoteServiceTierFor(record, features.serviceTier);
-      const th = quoteLongContextThreshold(record.quote, quoteTier, pricedAtMs);
+      const th = quoteLongContextThreshold(record.quote, features.serviceTier, pricedAtMs);
       const mayHitLongContext = th !== undefined && (inputUpper === undefined || inputUpper > BigInt(th));
       const expectLongContext = th !== undefined && estimatedInput !== undefined && estimateExceedsThreshold(estimatedInput, th);
-      const baseTh = quoteTier !== null ? quoteLongContextThreshold(record.quote, null, pricedAtMs) : undefined;
+      const baseTh = features.serviceTier !== null ? quoteLongContextThreshold(record.quote, null, pricedAtMs) : undefined;
       const baseMayHitLongContext = baseTh !== undefined && (inputUpper === undefined || inputUpper > BigInt(baseTh));
       const baseExpectLongContext = baseTh !== undefined && estimatedInput !== undefined && estimateExceedsThreshold(estimatedInput, baseTh);
       return holdGenerationPriceOf(
         record.quote,
         feeBps,
-        quoteTier,
+        features.serviceTier,
         mayHitLongContext || expectLongContext,
         pricedAtMs,
         baseMayHitLongContext || baseExpectLongContext,
@@ -1240,8 +1175,6 @@ export interface UtilityAsk {
   readonly declineRates?: ReadonlyMap<string, number> | null;
   /** Client API protocol when ranking a mixed-protocol pool (`@gray/routing` 3% native tie-breaker). */
   readonly clientProtocol?: Protocol;
-  /** True when the request opted into throughput-first `:nitro` routing. */
-  readonly nitro?: boolean;
 }
 
 /** A request's routes as the formula reads them (`utilityRoutesOf`). */
@@ -1274,18 +1207,7 @@ export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Rout
   };
   const of = (record: RouteRecord, price: RoutePrice): UtilityRoute => {
     const key = rankKeyOf(record, stream, regionOf?.(record));
-    const tier = routeTierOf(record);
-    return {
-      key,
-      endpointId: record.endpointId,
-      operator: record.operator,
-      model: record.model,
-      protocol: record.protocol,
-      price,
-      summary: read(record.capacityKey),
-      open: ranker.circuitOf(key, nowMs)?.open === true,
-      ...(tier === null ? {} : { tier }),
-    };
+    return { key, endpointId: record.endpointId, operator: record.operator, model: record.model, protocol: record.protocol, price, summary: read(record.capacityKey), open: ranker.circuitOf(key, nowMs)?.open === true };
   };
   const keyed = new Map<string, UtilityRoute>();
   for (const r of routes) {
@@ -1394,7 +1316,6 @@ export function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput 
     presetBandFloor: ask.presetBandFloor ?? null,
     ...(ask.floorIsPreset === true ? { floorIsPreset: true } : {}),
     ...(ask.clientProtocol === undefined ? {} : { clientProtocol: ask.clientProtocol }),
-    ...(ask.nitro === true ? { nitro: true } : {}),
   };
 }
 
@@ -1501,27 +1422,6 @@ export function noteEstimates(held: Map<string, RecordedEstimate>, routes: reado
 /** What the ranking that last ranked `record` read of its estimate (`noteEstimates`), for an attempt there to record; undefined: none. */
 export function estimateOf(held: ReadonlyMap<string, RecordedEstimate>, record: RouteRecord, stream: boolean, regionOf?: RankRegionOf): RecordedEstimate | undefined {
   return held.get(rankKeyOf(record, stream, regionOf?.(record)));
-}
-
-/**
- * Whether a `:nitro` session currently pinned to a standard route should upgrade back to accelerated supply:
- * uses the exact same closed/non-resting candidate filter and constraint-filtered `nitroHasQualifyingLead` check
- * (`prepare()` + `nitroLeadIndices()`) as `rankUtility()`, so a fast route that fails a preset or request constraint
- * (for example `interactive`'s `min_availability`) never triggers useless redraws.
- */
-export function nitroHasUpgradeLead(
-  sizedRoutes: readonly Route[],
-  u: UtilityRoutes,
-  ask: UtilityAsk,
-  rests: RestView,
-  nowMs: number,
-  stream: boolean,
-  regionOf?: RankRegionOf,
-): boolean {
-  const sizedKeys = new Set(sizedRoutes.map((r) => rankKeyOf(r.record, stream, regionOf?.(r.record))));
-  const candidates = u.routes.filter((r) => sizedKeys.has(r.key) && !r.open && rests(r.key, nowMs) === undefined);
-  if (candidates.length === 0) return false;
-  return nitroHasQualifyingLead({ ...utilityInputOf(ask, u), candidates });
 }
 
 /**

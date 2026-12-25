@@ -38,7 +38,7 @@ import {
 } from "@gray/relay-policy";
 import type { Snapshot } from "@gray/snapshot";
 import { LaneDebtMode } from "./remote/debt-mode.ts";
-import { appendReserveTokens, laneSafeLog } from "./hooks.ts";
+import { appendReserveTokens } from "./hooks.ts";
 import { BridgeAdmitReads } from "./remote/account.ts";
 import { remoteSchedulerFetch } from "./remote/scheduler.ts";
 import { laneRelaysOf, stackRelayOf } from "./remote/snapshot.ts";
@@ -47,7 +47,6 @@ import { gatedStackConfig, gatedStackCredentials, KmsLeaseGate } from "./kms-lea
 import { StackConfigClient } from "./remote/stack.ts";
 import { fetchLaneDiskWithTimeout, guestGetKey, LANE_DISK_TIMEOUT_MS, LaneVault, VAULT_PREV_DISK_URL, VAULT_RETRY_FIRST_MS, VAULT_RETRY_MAX_MS, vaultDiskClient, vaultKeys } from "./vault.ts";
 import { AFFINITY_KEY_PATH, affinityKeyFromMaterial } from "./affinity.ts";
-import { CACHE_SCOPE_KEY_PATH, cacheScopeKeyFromMaterial } from "./cache-scope.ts";
 import { CONTINUATION_KEY_PATH, continuationKeyFromMaterial } from "./responses-continuation.ts";
 import { persistingReceiptStore, type PersistingReceiptStore } from "./receipt-persist.ts";
 import { RECEIPTS_KEY_PATH, receiptSealKeysFromMaterial, type ReceiptSealKeys } from "./receipt-seal.ts";
@@ -140,9 +139,9 @@ export interface LaneStateOptions {
   readonly policyOverheadMs: number;
   /** `LANE_BODY_MAX_BYTES` (Tier A + Tier B raw body ceiling, up to 32 MiB). */
   readonly bodyMaxBytes: number;
-  /** Optional override for the isolate's concurrent JSON request-body pool cap (tests; `laneJsonPoolBounds` has the defaults). */
+  /** Optional override for the isolate's concurrent JSON request-body pool cap (tests; defaults to 128 MiB entry / 128 MiB stack). */
   readonly jsonBodyHeldMaxBytes?: number;
-  /** Concurrent >4 MiB large-body slots: the entry's `LANE_LARGE_BODY_MAX_CONCURRENT`, 4 when unset (a stack VM, a compose without it). */
+  /** Optional override for concurrent >4 MiB large-body slots (tests; defaults to 4). */
   readonly largeBodyMaxConcurrent?: number;
   /** Optional known egress `-max-body-bytes` ceiling on this VM (null when unknown). */
   readonly egressMaxBodyBytes?: number | null;
@@ -194,13 +193,6 @@ export interface LaneStateOptions {
   readonly continuation?: LaneAffinitySettings;
   /** Test injection for a fixed 32-byte zero-retention continuation sealing key. */
   readonly continuationKey?: Uint8Array;
-  /**
-   * Guest agent settings for deriving the per-app `k_scope` cache-isolation key (`cache-scope.ts`,
-   * `GetKey("gray-lane/v1/cache-scope")`). Absent: 32 random bytes per boot (or `cacheScopeKey` in tests).
-   */
-  readonly cacheScope?: LaneAffinitySettings;
-  /** Test injection for a fixed 32-byte `k_scope` cache-isolation key. */
-  readonly cacheScopeKey?: Uint8Array;
   /**
    * The guest agent the entry's receipts key comes from (`GetKey("gray-lane/v1/receipts")`, docs/design/persisted-
    * receipts.md section 2). Absent (the relay-stack layout, local dev): no key, and no receipt is persisted.
@@ -369,93 +361,6 @@ export class LaneContinuationKey {
       this.#nextAt = this.#now() + wait;
       const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : error instanceof Error ? error.name : "error";
       this.#log({ level: "warn", event: "lane_continuation_key_failed", source: "boot", code, failures: this.#failures, retry_ms: wait });
-    } finally {
-      material?.fill(0);
-    }
-  }
-}
-
-/**
- * Per-app 32-byte `k_scope` secret key for `X-Gray-Cache-Scope` prompt/KV cache isolation on
- * attested external upstreams (`cache-scope.ts`), mirroring `LaneContinuationKey`: derives from
- * dstack `GetKey("gray-lane/v1/cache-scope")` via HKDF-SHA256 when a guest agent is present
- * (`app_id` + `path` scoped, stable across entry image releases, reboots, and replicas), retries
- * on the vault schedule if boot-time `GetKey` fails, and falls back to 32 CSPRNG bytes per boot
- * (or a fixed test key) otherwise. Raw `GetKey` material is zeroed immediately after HKDF.
- */
-export class LaneCacheScopeKey {
-  #key: Uint8Array;
-  #derived = false;
-  #failures = 0;
-  #nextAt = 0;
-  readonly #deriving = new SingleFlight<void>();
-  readonly #settings: LaneAffinitySettings | null;
-  readonly #now: () => number;
-  readonly #log: (line: Record<string, unknown>) => void;
-
-  private constructor(
-    initialKey: Uint8Array,
-    settings: LaneAffinitySettings | null,
-    now: () => number,
-    log: (line: Record<string, unknown>) => void,
-    derived = false,
-  ) {
-    this.#key = initialKey;
-    this.#settings = settings;
-    this.#now = now;
-    this.#log = log;
-    this.#derived = derived;
-  }
-
-  /** Boot-time key derivation: fixed test key, app-derived key via guest agent, or 32 random bytes per boot. */
-  static async boot(options: {
-    readonly settings: LaneAffinitySettings | null;
-    readonly fixedKey?: Uint8Array;
-    readonly reason: string;
-    readonly now: () => number;
-    readonly log?: (line: Record<string, unknown>) => void;
-  }): Promise<LaneCacheScopeKey> {
-    const log = options.log ?? ((line) => emitStructuredLog(laneSafeLog(line), { stream: "log" }));
-    if (options.fixedKey !== undefined) {
-      if (options.fixedKey.length !== 32) throw new Error("the cache-scope key is 32 bytes");
-      return new LaneCacheScopeKey(options.fixedKey.slice(), null, options.now, log, true);
-    }
-    const holder = new LaneCacheScopeKey(randomBytes(32), options.settings, options.now, log);
-    if (options.settings === null) holder.#log({ level: "info", event: "lane_cache_scope_key", source: "boot", reason: options.reason });
-    else await holder.#derive();
-    return holder;
-  }
-
-  /** The 32-byte `k_scope` secret key. Never logged. */
-  get key(): Uint8Array {
-    return this.#key;
-  }
-
-  /** `app` once derived from the app's KMS key (or fixed in a test), `boot` while ephemeral random. */
-  get source(): "app" | "boot" {
-    return this.#derived ? "app" : "boot";
-  }
-
-  /** Retries `GetKey` behind requests when the boot fell back to an ephemeral key and backoff elapsed. */
-  async tick(): Promise<void> {
-    if (this.#derived || this.#settings === null || this.#now() < this.#nextAt) return;
-    await this.#deriving.run(() => this.#derive());
-  }
-
-  async #derive(): Promise<void> {
-    const settings = this.#settings as LaneAffinitySettings;
-    let material: Uint8Array | null = null;
-    try {
-      material = await guestGetKey({ guest: settings.guest, guestUrl: settings.guestUrl, timeoutMs: settings.guestTimeoutMs }, CACHE_SCOPE_KEY_PATH);
-      this.#key = await cacheScopeKeyFromMaterial(material);
-      this.#derived = true;
-      this.#log({ level: "info", event: "lane_cache_scope_key", source: "app", attempt: this.#failures });
-    } catch (error) {
-      this.#failures += 1;
-      const wait = Math.min(VAULT_RETRY_FIRST_MS * 2 ** Math.min(this.#failures - 1, 10), VAULT_RETRY_MAX_MS);
-      this.#nextAt = this.#now() + wait;
-      const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : error instanceof Error ? error.name : "error";
-      this.#log({ level: "warn", event: "lane_cache_scope_key_failed", source: "boot", code, attempt: this.#failures, retry_after_ms: wait });
     } finally {
       material?.fill(0);
     }
@@ -752,10 +657,6 @@ export interface LaneProcessState extends LaneState {
   readonly affinity: LaneAffinityKey;
   /** Where `continuationKey` comes from, and the retry of a boot-time `GetKey` that failed (`tick`, behind requests). */
   readonly continuation: LaneContinuationKey;
-  /** Where `cacheScopeKey` (`k_scope`) comes from, and the retry of a boot-time `GetKey` that failed (`tick`, behind requests). */
-  readonly cacheScope: LaneCacheScopeKey;
-  /** Always present on a live `LaneProcessState` (32 bytes, app KMS key or per-boot CSPRNG). */
-  readonly cacheScopeKey: Uint8Array;
   /** The receipts keys of the persisted copies, and the retry of a `GetKey` that failed (`tick`, behind requests). */
   readonly receiptsKey: LaneReceiptKey;
   /** The memory store with its persisted copy (`receipts` is the same object): the entry attaches the persister. */
@@ -888,12 +789,6 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
   const continuation = await LaneContinuationKey.boot({
     settings: options.continuation ?? null,
     ...(options.continuationKey === undefined ? {} : { fixedKey: options.continuationKey }),
-    reason: options.stack === undefined ? "no_guest_agent" : "stack_layout",
-    now: options.now ?? (() => Date.now()),
-  });
-  const cacheScope = await LaneCacheScopeKey.boot({
-    settings: options.cacheScope ?? null,
-    ...(options.cacheScopeKey === undefined ? {} : { fixedKey: options.cacheScopeKey }),
     reason: options.stack === undefined ? "no_guest_agent" : "stack_layout",
     now: options.now ?? (() => Date.now()),
   });
@@ -1200,10 +1095,6 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
       return continuation.key;
     },
     continuation,
-    get cacheScopeKey() {
-      return cacheScope.key;
-    },
-    cacheScope,
     receiptsKey,
     persistingReceipts: receipts,
     receiptKeyId,

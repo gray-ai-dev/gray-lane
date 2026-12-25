@@ -15,9 +15,7 @@
  * written by egress as `class` on `end` and `refused`. The last two are gray-jobs' alone, of a container call that made
  * no attempt and whose fault is the relay's (account `''`): `relay_declined` when the relay's software declined it
  * (the trace's `fault.why`; relay integration standard rule 1, which counts it against nothing), `container_fault`
- * otherwise. Egress never writes either. `proxy_rest` is a call egress refused while the account rests because its proxy is
- * down (429 `stack_account_cooling`): no limit of the account's (`cooling`), and no failure of the proxy (`proxy`), which
- * was not tried.
+ * otherwise. Egress never writes either.
  */
 export const STACK_ATTEMPT_CLASSES = [
   "ok",
@@ -40,7 +38,6 @@ export const STACK_ATTEMPT_CLASSES = [
   "challenge",
   "connect",
   "proxy",
-  "proxy_rest",
   "relay_refused",
   "cooling",
   "credential_unknown",
@@ -198,7 +195,6 @@ export const STACK_FAULT_WHYS = [
   "event_mismatch",
   "event_unrecorded",
   "feed_invalid",
-  "first_byte_limit",
   "no_event",
   "no_vendor_answer",
   "queued_unrecorded",
@@ -295,7 +291,6 @@ export const STACK_ACCOUNT_STATE_REASONS = [
   "challenge",
   "connect",
   "proxy",
-  "proxy_rest",
   "relay_refused",
   "cooling",
   "credential_unknown",
@@ -347,6 +342,38 @@ export const STACK_LOGIN_CODES = [
   "login_persist_pending",
 ] as const;
 export type StackLoginCode = (typeof STACK_LOGIN_CODES)[number];
+
+/**
+ * The vendor's own word for a renewal it refused (egress stack_renewals.go `stackVendorErrors`): RFC 6749's codes,
+ * ChatGPT's of a dead refresh token, Claude's error types, `other` for any other word or none. Never the vendor's text.
+ */
+export const STACK_VENDOR_ERRORS = [
+  "invalid_request",
+  "invalid_client",
+  "invalid_grant",
+  "unauthorized_client",
+  "unsupported_grant_type",
+  "invalid_scope",
+  "refresh_token_expired",
+  "refresh_token_reused",
+  "refresh_token_invalidated",
+  "invalid_request_error",
+  "authentication_error",
+  "permission_error",
+  "not_found_error",
+  "other",
+] as const;
+export type StackVendorError = (typeof STACK_VENDOR_ERRORS)[number];
+
+/** How a renewal of a sign-in's token ended (egress stack_renewals.go): `unanswered`, no token came though the vendor may have renewed; `failed`, any other end. */
+export const STACK_RENEWAL_RESULTS = ["ok", "refused", "unanswered", "failed"] as const;
+export type StackRenewalResult = (typeof STACK_RENEWAL_RESULTS)[number];
+/** How egress's test of an account's access token after a 401 ended: `failed` says nothing of the token, `not_run` had no slot, model or credential. */
+export const STACK_CONFIRM_RESULTS = ["ok", "refused", "failed", "not_run"] as const;
+export type StackConfirmResult = (typeof STACK_CONFIRM_RESULTS)[number];
+
+/** The members a sign-in's state gained after its first form: a bridge older than one refuses the report that carries it. */
+export const STACK_LOGIN_LATER_KEYS = ["has_refresh_token", "vendor_error", "lost_answers", "renewals", "confirm_test"] as const;
 
 /**
  * The client identity a relay registered per account (S32a), retired on 2026-11-18: the console checks a stored

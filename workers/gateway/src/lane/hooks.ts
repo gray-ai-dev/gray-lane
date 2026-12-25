@@ -72,14 +72,11 @@ export const EGRESS_OWN_HEADER = "x-gray-peer-sent";
  */
 export const ATTESTED_LEAF_HEADER = "x-gray-attested-leaf";
 
-export { CACHE_SCOPE_ECHO_MISMATCH, CACHE_SCOPE_HEADER, CACHE_SCOPE_SHA256_HEADER } from "./cache-scope.ts";
-
 /**
- * Returns `response` with egress, C8s attestation, and cache-scope internal headers removed (any
- * header whose lowercased name with `_` normalized to `-` equals `x-gray-attested-leaf`, starts
- * with `x-gray-attested-`, equals `x-gray-cache-scope`, starts with `x-gray-cache-scope-`, or
- * starts with `x-c8s-`). Preserves `x-gray-peer-sent` (`EGRESS_OWN_HEADER`) so `egressOwnAnswer`
- * classification remains intact on non-2xx responses.
+ * Returns `response` with egress and C8s internal attestation headers removed (any header whose
+ * lowercased name with `_` normalized to `-` equals `x-gray-attested-leaf`, starts with
+ * `x-gray-attested-`, or starts with `x-c8s-`). Preserves `x-gray-peer-sent` (`EGRESS_OWN_HEADER`)
+ * so `egressOwnAnswer` classification remains intact on non-2xx responses.
  */
 export function stripAttestedResponseHeaders(response: Response): Response {
   const toDelete: string[] = [];
@@ -88,8 +85,6 @@ export function stripAttestedResponseHeaders(response: Response): Response {
     if (
       normalized === ATTESTED_LEAF_HEADER ||
       normalized.startsWith("x-gray-attested-") ||
-      normalized === "x-gray-cache-scope" ||
-      normalized.startsWith("x-gray-cache-scope-") ||
       normalized.startsWith("x-c8s-")
     ) {
       toDelete.push(name);
@@ -589,8 +584,6 @@ export function addReceiptEvents(builder: ReceiptBuilder, input: { readonly rece
         modelId: input.draft.upstreamModel,
         required: input.draft.upstream.required,
         sessionId: input.draft.upstream.sessionId,
-        ...(input.draft.upstream.cacheScopeSha256 === undefined ? {} : { cacheScopeSha256: input.draft.upstream.cacheScopeSha256 }),
-        ...(input.draft.upstream.sentAtSec === undefined ? {} : { sentAt: BigInt(input.draft.upstream.sentAtSec) }),
       });
     } else {
       builder.addUpstreamVerificationFailed(upstreamFailure(input.draft));
@@ -801,7 +794,6 @@ export const LANE_RECORD_POLICY = Object.freeze({
   toolCalls: "keep",
   toolNames: "empty_array",
   reasoningTokens: "keep",
-  responseReasoning: "keep",
   isolateInFlight: "keep",
   heldBytes: "keep",
   trustMode: "keep",
@@ -904,8 +896,6 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "stage",
   "endpoint",
   "endpoint_id",
-  "upstream_id",
-  "source",
   "relay",
   "code",
   "error",
@@ -977,8 +967,6 @@ const LANE_LOG_ALLOWED_SET: ReadonlySet<string> = new Set(LANE_LOG_ALLOWED);
 const LANE_LOG_CONTAINERS: ReadonlySet<string> = new Set(["mp4", "mov", "webm", "mp3", "wav", "m4a", "ogg", "flac"]);
 /** A reference clip's request field: a field name, and an array index for an array field (`reference_videos[1]`). */
 const LANE_LOG_CLIP_PATTERN = /^[A-Za-z0-9_.-]{1,40}(\[[0-9]{1,3}\])?$/;
-const LANE_LOG_OPAQUE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
-const LANE_LOG_KEY_SOURCES: ReadonlySet<string> = new Set(["app", "boot"]);
 const LANE_LOG_PROTOCOLS: ReadonlySet<string> = new Set(PROTOCOLS);
 /** Exact closed set of capability labels emitted by `resolution.ts` and `@gray/media` in 400 `unsupported_capability`. */
 export const LANE_LOG_MISSING_CAPABILITIES = Object.freeze([
@@ -1020,10 +1008,6 @@ export function laneSafeLog<T extends object>(event: T): T {
     }
     if (name === "step") {
       if (typeof value !== "string" || !LANE_LOG_DISPATCH_STEPS.has(value)) continue;
-    } else if (name === "upstream_id") {
-      if (typeof value !== "string" || !LANE_LOG_OPAQUE_ID_PATTERN.test(value)) continue;
-    } else if (name === "source") {
-      if (typeof value !== "string" || !LANE_LOG_KEY_SOURCES.has(value)) continue;
     } else if (name === "permit_reason") {
       if (typeof value !== "string" || !LANE_LOG_DISPATCH_PERMIT_REASONS.has(value)) continue;
     } else if (name === "borrowing") {

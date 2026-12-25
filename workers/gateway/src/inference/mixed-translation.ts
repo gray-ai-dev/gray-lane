@@ -157,11 +157,7 @@ export function priceMixedRoutes(input: {
       ? nativeBilled
       : (input.billedByProto?.get(proto) ?? billedInputForTarget(proto, canonical, parsedValue));
     billedByProto.set(proto, billed);
-    const features = isNative
-      ? nativeFeatures
-      : nativeFeatures.serviceTier === null
-        ? NO_PRICING_FEATURES
-        : { ...NO_PRICING_FEATURES, serviceTier: nativeFeatures.serviceTier };
+    const features = isNative ? nativeFeatures : NO_PRICING_FEATURES;
     const compacts = isNative ? nativeCompacts : false;
     const priced = priceRoutes(
       group,

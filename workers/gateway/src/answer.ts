@@ -2,7 +2,6 @@ import { type Json, JsonError } from "@gray/json";
 import { AnswerProjection, type ProjectionObserver, type Protocol, SCAN_KEY_ENTRY_BYTES, StrictJsonScan, editJson, parseProviderError } from "@gray/protocol";
 import { CODES as TOOL_ID_CODES, ToolIdFailure } from "@gray/tool-ids";
 import { asksForStructuredOutput } from "@gray/trust";
-import { argumentsParsedBytes, countingArguments } from "./answer-arguments.ts";
 import { type ClientPresence, ClientStream, type StreamTimers } from "./client.ts";
 import type { AnswerInspector, GateRequest } from "./gate.ts";
 import { NullUsageWatch, TeeListener, watchesNulls } from "./nulls.ts";
@@ -101,8 +100,8 @@ export function answerWeight(held: number, scan: StrictJsonScan, projection: Ans
  * weighed against ANSWER_HELD_MAX_BYTES and the isolate's AnswerPool as a native answer's parts are:
  * its `raw` bytes with their whole parse at `ANSWER_BUDGET_HUNDREDTHS.projection` (236 hundredths, the
  * factor a whole answer had, m0/memory.md: the bytes and a parse of 1.25-1.36 times them), and the
- * `translated` bytes made of it on top. A parse of mostly structure takes more than that factor: the caller
- * adds the answer's parsed size (answer-arguments.ts); the raw bytes are at most BODY_PARSE_MAX_BYTES.
+ * `translated` bytes made of it on top. A parse of mostly structure takes more than that factor (the
+ * nodes `answerWeight` adds for a projection); the raw bytes are at most BODY_PARSE_MAX_BYTES.
  */
 export function wholeAnswerWeight(raw: number, translated = 0): number {
   return Math.ceil((raw * ANSWER_BUDGET_HUNDREDTHS.projection) / 100) + translated;
@@ -226,7 +225,7 @@ export type AnswerRead =
       /** Gray's own request deadline ended the read (`read_whole`'s `cut_by_deadline`). */
       readonly cutByDeadline?: boolean;
     }
-  | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly began: boolean; readonly upstreamAlive?: boolean };
+  | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly upstreamAlive?: boolean };
 
 /** The rest of the answer after its end checks, written to the client: whether it took all of it. */
 export interface AnswerDelivery {
@@ -245,9 +244,6 @@ export class AnswerRelay {
   /** The answer's bytes from `sent` on that the client has not been given, as they arrived. */
   private pending: Uint8Array[] = [];
   private pendingBytes = 0;
-  /** What the calls' argument texts count at once parsed (answer-arguments.ts), and the limit that had no room for one. */
-  private argumentBytes = 0;
-  private argumentsOver: "answer" | "isolate" | null = null;
   /** Bytes given to the client so far (an offset in the answer). */
   private sent = 0;
   private received = 0;
@@ -265,8 +261,7 @@ export class AnswerRelay {
   constructor(input: AnswerRelayInput) {
     this.input = input;
     const ids = input.ids ?? null;
-    const observer = countingArguments(ids === null ? input.inspector : both(input.inspector, ids.sites), (text) => this.takeArguments(text));
-    this.projection = new AnswerProjection(input.protocol, observer, input.wholeText === true ? { wholeText: true } : {});
+    this.projection = new AnswerProjection(input.protocol, ids === null ? input.inspector : both(input.inspector, ids.sites), input.wholeText === true ? { wholeText: true } : {});
     this.nulls = watchesNulls(input.protocol) ? new NullUsageWatch() : null;
     this.scan = new StrictJsonScan(this.nulls === null ? this.projection : new TeeListener(this.projection, this.nulls));
     this.upstream = new UpstreamReader(input.body, input.presence, input.clock, input.timers);
@@ -358,7 +353,7 @@ export class AnswerRelay {
     this.pending.push(bytes);
     this.pendingBytes += bytes.length;
     const ids = this.input.ids ?? null;
-    if (ids !== null && this.argumentsOver === null) {
+    if (ids !== null) {
       try {
         await ids.take((start) => this.token(start));
       } catch (error) {
@@ -373,13 +368,13 @@ export class AnswerRelay {
     }
     this.count();
     const weight = this.weight();
-    if (this.argumentsOver === "answer" || weight > this.input.heldLimit) {
+    if (weight > this.input.heldLimit) {
       // Gray's bound, not the answer's own limit (checked above): the supplier is not blamed.
       this.upstream.cancel();
       return this.failed("upstream_body_limit", `the answer kept ${weight} weighed bytes, past the ${this.input.heldLimit} the gateway holds of one`, null, true, { limitSource: "gateway_memory" });
     }
     const isolate = this.input.isolate;
-    if (this.argumentsOver !== null || (isolate !== undefined && !isolate.hold(weight, this.input.heldLimit))) {
+    if (isolate !== undefined && !isolate.hold(weight, this.input.heldLimit)) {
       this.upstream.cancel();
       return this.failed(
         "gateway_capacity",
@@ -597,16 +592,7 @@ export class AnswerRelay {
 
   /** What the answer keeps, weighed (`ANSWER_BUDGET_HUNDREDTHS`). */
   private weight(): number {
-    return answerWeight(this.pendingBytes, this.scan, this.projection) + this.argumentBytes;
-  }
-
-  /** A call's argument text, before the gate reads it: whether its parsed size has room, held if so. */
-  private takeArguments(text: string): boolean {
-    this.argumentBytes += argumentsParsedBytes(text);
-    const weight = this.weight();
-    if (weight > this.input.heldLimit) this.argumentsOver = "answer";
-    else if (this.input.isolate?.hold(weight, this.input.heldLimit) === false) this.argumentsOver = "isolate";
-    return this.argumentsOver === null;
+    return answerWeight(this.pendingBytes, this.scan, this.projection);
   }
 
   private failed(
@@ -639,7 +625,7 @@ export class AnswerRelay {
       this.lastProgressAfterLeaveAt !== null &&
       livenessBound > 0 &&
       this.input.clock() - this.lastProgressAfterLeaveAt <= livenessBound;
-    return { kind: "client_left", why: "client_left_unread", received: this.received, began: this.upstream.answerBegan, upstreamAlive };
+    return { kind: "client_left", why: "client_left_unread", received: this.received, upstreamAlive };
   }
 
   /** Lets go of what the answer held. */
@@ -675,9 +661,6 @@ export class AnswerRelay {
     this.pending = [];
     this.pendingBytes = rest.reduce((n, chunk) => n + chunk.length, 0);
     this.input.retained.set("held", this.pendingBytes);
-    // Every check has read the calls: their parsed size goes before the client is waited for.
-    this.argumentBytes = 0;
-    this.input.isolate?.hold(this.weight(), this.input.heldLimit);
     if (this.client === null) {
       const client = new ClientStream(this.input.presence, this.input.clock, this.input.stallMs, this.input.queued, this.input.tap, this.input.timers);
       const fixed = new FixedLengthStream(this.pendingBytes);

@@ -69,6 +69,10 @@ type stackHealth struct {
 	refusedRefresh map[string]bool
 	// auth holds each OAuth account's auth state machine and single-flight floor timestamps (stack_auth_state.go).
 	auth map[string]*accountAuthState
+	// currentTokens is the credential_sha256 of each OAuth account's newest access token (stackOps.noteTokenLocked).
+	currentTokens map[string]string
+	// tokenWaits names the accounts whose newest token waits for the vault (noteToken).
+	tokenWaits map[string]bool
 	// authCaps reads an account's refresh/probe capabilities from stackOps before acquiring h.mu.
 	authCaps func(account string) authAccountCaps
 	// onAuth dispatches post-unlock auth side effects (confirm probe, forced refresh, login rejection).

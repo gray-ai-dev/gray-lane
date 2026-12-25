@@ -64,11 +64,6 @@ export interface BodyLimits {
    */
   readonly reserve?: (bytes: number, transient?: number) => boolean;
   /**
-   * Optional: hears every chunk of a held body, decoded, before it is kept (lane/body-limits.ts `LaneJsonReservation.weigh`
-   * counts the size its JSON takes once parsed); an error it returns ends the read with that error.
-   */
-  readonly weigh?: (chunk: Uint8Array) => ApiError | null;
-  /**
    * Optional bound on what slow bodies hold together (lane/body-limits.ts `slowBodyLimits`): once the read has run
    * `afterMs`, what it reserved also counts in `open()`'s hold, and the read ends with 408 `request_body_timeout` when
    * that has no room for it, then or as it grows.
@@ -558,8 +553,6 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
       length += chunk.length;
       if (largeAcquired) slotBytes += chunk.length;
       if (length > limits.limit) return await fail(bodyTooLarge(limits.protocol, limits.limit, limits.limitSource, length));
-      const tooHeavy = limits.weigh?.(chunk) ?? null;
-      if (tooHeavy !== null) return await fail(tooHeavy);
       watch?.(chunk);
       if (spooled !== null) {
         const wrote = spoolFailure(await store(() => spooled!.write(chunk)));

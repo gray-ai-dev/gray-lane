@@ -27,7 +27,6 @@ import { type AdmissionStage, type RequestOutcome, type RequestRecord, attemptRo
 import type { KeyRecord } from "../snapshot.ts";
 import { settledBy } from "../withheld.ts";
 import { type AttemptRun, settleHeld, toRoutingDispatchSkip } from "./attempt.ts";
-import { pinnedByCustomer } from "./settle-pure.ts";
 import { type LaneReceiptRun, finishLane, laneReceipt, restartLaneResponse, stackErrorWritten, withPeerTrace } from "./lane-receipt.ts";
 import type { Attempt, ModelResult } from "./types.ts";
 import { attachModelCheckErrorCode } from "./model-check-detail.ts";
@@ -207,17 +206,7 @@ export function noteRelaxable(run: RecordRun, relaxable: boolean): void {
   const at = list.indexOf(run.admitting.modelIndex);
   if (relaxable && at < 0) list.push(run.admitting.modelIndex);
   if (!relaxable && at >= 0) list.splice(at, 1);
-  if (run.routing.lastOfPass) run.log.deferRecord = list.length > 0 || run.routing.capacityFallbackModels.length > 0;
-}
-
-/**
- * Notes that the current model's Band 0 was strictly `"busy"` on Pass 1 of a multi-model request while eligible
- * out-of-band routes exist, deferring cross-band stepping until every listed model's Band 0 has been tried (`intake.ts`).
- */
-export function noteCapacityFallback(run: RecordRun): void {
-  const list = run.routing.capacityFallbackModels;
-  if (!list.includes(run.admitting.modelIndex)) list.push(run.admitting.modelIndex);
-  if (run.routing.lastOfPass) run.log.deferRecord = true;
+  if (run.routing.lastOfPass) run.log.deferRecord = list.length > 0;
 }
 
 /**
@@ -227,9 +216,6 @@ export function noteCapacityFallback(run: RecordRun): void {
 export function holding(run: RecordRun): boolean {
   return run.log.deferRecord || run.caller.rateOpen;
 }
-
-/** `response_reasoning`: true once the answer showed reasoning; false only of an answer read to its end, since one that was cut may have shown it later. */
-const answerReasoning = (run: RecordRun, outcome: RequestOutcome): boolean | null => (run.facts.responseReasoning === true || outcome === "completed" ? run.facts.responseReasoning : null);
 
 export function record(
   run: RecordRun,
@@ -359,7 +345,6 @@ export function record(
     toolCalls: run.facts.toolCalls,
     toolNames: run.facts.toolNames,
     reasoningTokens: run.facts.reasoningTokens,
-    responseReasoning: answerReasoning(run, outcome),
     isolateInFlight: run.isolateInFlight,
     heldBytes: run.answer.heldBytes,
     trustMode: run.deps.gate.mode,
@@ -392,10 +377,7 @@ export function record(
       run.routing.poolRefusal,
       run.facts.privatePoolId === null ? failoverPriceMultipleOf(run.routing.routingFacts, run.log.attempts, outcome, run.facts.model) : undefined,
       {
-        preferenceSummary:
-          run.routing.preferenceRecord === null
-            ? null
-            : preferenceSummaryOf(run.routing.preferenceRecord, pinnedByCustomer(run.caller, run.routing.preference, run.routing.ignoreSingleSupplier)),
+        preferenceSummary: run.routing.preferenceRecord === null ? null : preferenceSummaryOf(run.routing.preferenceRecord),
         clientRetrying: run.admitting.clientRetrying,
         retryStop: run.admitting.retryStop,
         conversationSource: run.routing.conversationSource,

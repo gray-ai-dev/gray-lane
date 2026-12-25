@@ -241,11 +241,10 @@ export function laneFaultCode(fault: FaultLike | null, code: string | null = nul
   return relayFaulted({ by: fault?.by ?? STACK_FAULT_OWNER[why], why }) ? LANE_RELAY_FAILED : null;
 }
 
-/** What `peerEndVerdict` reads of a peer attempt's end: the lane's own code, its trust gate's refusal, its own limit, or nothing. */
+/** What `peerEndVerdict` reads of a peer attempt's end: the lane's own code, its trust gate's refusal, or nothing. */
 export type PeerVerdict =
   | { readonly kind: "lane"; readonly code: typeof UPSTREAM_ANSWER_REFUSED | typeof LANE_RELAY_FAILED }
   | { readonly kind: "gate" }
-  | { readonly kind: "own_limit" }
   | { readonly kind: "none" };
 
 /**
@@ -253,15 +252,13 @@ export type PeerVerdict =
  * `peerUncommitted`, the stream's relay, a buffered answer): a fault of the relay's or of its answer (`laneFaultCode` of the
  * trace's last fault, else of `end.code`) is the lane's own code; else `end.code` `PEER_GATE_REFUSED` is its trust gate's
  * refusal of the vendor's answer (GL-23), on a `cut` end, or on an end the caller already read as a failure before
- * anything was released (`outcome` absent: a `relay_failed` outcome); else `end.own_limit` is a limit of Gray's own on the
- * stack VM, which counts against no route; anything else is no verdict, and the caller keeps its own reading. `end` is
- * null when none came.
+ * anything was released (`outcome` absent: a `relay_failed` outcome); anything else is no verdict, and the caller keeps
+ * its own reading. `end` is null when none came.
  */
-export function peerEndVerdict(fault: FaultLike | null, end: { readonly outcome?: string; readonly code?: string | null; readonly own_limit?: true | undefined } | null): PeerVerdict {
+export function peerEndVerdict(fault: FaultLike | null, end: { readonly outcome?: string; readonly code?: string | null } | null): PeerVerdict {
   const code = laneFaultCode(fault, end?.code ?? null);
   if (code !== null) return { kind: "lane", code };
   if (end !== null && end.code === PEER_GATE_REFUSED && (end.outcome === undefined || end.outcome === "cut")) return { kind: "gate" };
-  if (end?.own_limit === true) return { kind: "own_limit" };
   return { kind: "none" };
 }
 

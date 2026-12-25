@@ -3,8 +3,6 @@ import { z } from "zod";
 import { acmeChallengeAnswerSchema, acmeChallengeSchema } from "./acme-challenge.ts";
 import {
   ATTESTED_FLOOR_ADVANCE_MAX_BYTES,
-  ATTESTED_ALLOWLIST_ADVANCE_MAX_BYTES,
-  attestedAllowlistAdvanceRequestSchema,
   attestedFloorAdvanceAnswerSchema,
   attestedFloorAdvanceRequestSchema,
   attestedFloorLiftQuarantineAnswerSchema,
@@ -24,7 +22,6 @@ import { entryStackKeysAnswerSchema, entryStackKeysRequestSchema } from "./entry
 import { endpointCredentialAnswerSchema, endpointCredentialRequestSchema } from "./endpoint-credential.ts";
 import { admitInputSchema, admitResultSchema, countInputSchema, countResultSchema, keyRevokedInputSchema, keyRevokedResultSchema, releaseInputSchema, releaseResultSchema, settleInputSchema, settleResultSchema } from "./account.ts";
 import { attestCollateralAnswerSchema, attestCollateralRequestSchema, releaseListsAnswerSchema, releaseListsRequestSchema } from "./background.ts";
-import { attestGpuCollateralAnswerSchema, attestGpuCollateralRequestSchema } from "./gpu-collateral.ts";
 import {
   ENDPOINT_FILE_REST_MAX_BYTES,
   acquireInputSchema,
@@ -117,8 +114,7 @@ export const BRIDGE_SMALL_REQUEST_MAX_BYTES = 64 * 1024;
  * (`VIDEO_PUT_MAX_BYTES`); `continuation.bind` references with optional sealed zero-retention state
  * (`CONTINUATION_BIND_MAX_BYTES`); `receipts.put` up to 64 sealed objects (`RECEIPTS_PUT_MAX_BYTES`);
  * `attested.floor_advance` a hardware-signed `ca_evidence` and `genesis_entry` checkpoint
- * (`ATTESTED_FLOOR_ADVANCE_MAX_BYTES`), and `attested.allowlist_advance` an owner-signed allowlist
- * (`ATTESTED_ALLOWLIST_ADVANCE_MAX_BYTES`); every other op's document is a few KB.
+ * (`ATTESTED_FLOOR_ADVANCE_MAX_BYTES`); every other op's document is a few KB.
  */
 export function bridgeRequestMaxBytes(op: BridgeOp): number {
   if (op === "scheduler.forward") return SCHEDULER_FORWARD_REQUEST_MAX_BYTES;
@@ -130,7 +126,6 @@ export function bridgeRequestMaxBytes(op: BridgeOp): number {
   if (op === "continuation.bind") return CONTINUATION_BIND_MAX_BYTES;
   if (op === "receipts.put") return RECEIPTS_PUT_MAX_BYTES;
   if (op === "attested.floor_advance") return ATTESTED_FLOOR_ADVANCE_MAX_BYTES;
-  if (op === "attested.allowlist_advance") return ATTESTED_ALLOWLIST_ADVANCE_MAX_BYTES;
   return op.startsWith("records.") ? BRIDGE_REQUEST_MAX_BYTES : BRIDGE_SMALL_REQUEST_MAX_BYTES;
 }
 
@@ -267,7 +262,6 @@ export const BRIDGE_REQUEST_SCHEMAS = {
   "stack.instance": stackInstanceRequestSchema,
   "release.lists": releaseListsRequestSchema,
   "attest.collateral": attestCollateralRequestSchema,
-  "attest.gpu_collateral": attestGpuCollateralRequestSchema,
   "lane.acme_failed": laneAcmeFailedSchema,
   "lane.alert": laneAlertSchema,
   "ticket.use": ticketUseInputSchema,
@@ -287,7 +281,6 @@ export const BRIDGE_REQUEST_SCHEMAS = {
   "sessions.put": sessionsPutRequestSchema,
   "sessions.get": sessionsGetRequestSchema,
   "attested.floor_advance": attestedFloorAdvanceRequestSchema,
-  "attested.allowlist_advance": attestedAllowlistAdvanceRequestSchema,
   "attested.floor_read": attestedFloorReadRequestSchema,
   "attested.floor_lift_quarantine": attestedFloorLiftQuarantineRequestSchema,
 } as const satisfies Record<BridgeOp, z.ZodType>;
@@ -325,7 +318,6 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
   "stack.instance": stackInstanceAnswerSchema,
   "release.lists": releaseListsAnswerSchema,
   "attest.collateral": attestCollateralAnswerSchema,
-  "attest.gpu_collateral": attestGpuCollateralAnswerSchema,
   "lane.acme_failed": laneAcmeFailedAnswerSchema,
   "lane.alert": laneAlertAnswerSchema,
   "ticket.use": ticketUseAnswerSchema,
@@ -345,7 +337,6 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
   "sessions.put": sessionsPutAnswerSchema,
   "sessions.get": sessionsGetAnswerSchema,
   "attested.floor_advance": attestedFloorAdvanceAnswerSchema,
-  "attested.allowlist_advance": attestedFloorAdvanceAnswerSchema,
   "attested.floor_read": attestedFloorReadAnswerSchema,
   "attested.floor_lift_quarantine": attestedFloorLiftQuarantineAnswerSchema,
 } as const satisfies Record<BridgeOp, z.ZodType>;

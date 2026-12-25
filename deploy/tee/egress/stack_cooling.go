@@ -128,6 +128,9 @@ type coolingEntry struct {
 	clears     coolingClears
 	credHash   string
 	credGen    uint64
+	// waits marks the rest of an account whose renewed token waits for the vault (restWhileWaitingLocked): no auth state goes
+	// with it, and it ends when that token is in use.
+	waits bool
 }
 
 func (e *coolingEntry) ended(nowMS int64) bool { return e.kind == coolingCool && e.untilMS <= nowMS }

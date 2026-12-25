@@ -38,6 +38,9 @@ const (
 
 	oauthAuthConfirmRest = 30 * time.Second
 	oauthAuthGraceRest   = 120 * time.Second
+	// oauthAuthWaitRest bounds one rest of an account whose renewed token waits for the vault (restWhileWaitingLocked). A
+	// refused call is told its end (Retry-After, until_ms), and a relay may keep to it after the rest has ended early.
+	oauthAuthWaitRest = 30 * time.Second
 	// oauthAuthGraceCyclesMax bounds consecutive unresolved auth_grace cycles with no 2xx or refresh_ok:
 	// 3 separate confirmed 401 episodes with no success in between escalates to held_auth.
 	oauthAuthGraceCyclesMax uint8 = 3
@@ -428,6 +431,120 @@ func isOAuthAuth401(o stackObservation) bool {
 	return o.answer.class == classAuth || o.answer.vendorCode == codeTokenRevoked
 }
 
+// replacedToken reports whether hash is of another token than the account's newest: what the vendor said of such a token
+// says nothing of the one in use. False when either is not known. Caller holds h.mu.
+func (h *stackHealth) replacedToken(account, hash string) bool {
+	current := h.currentTokens[account]
+	return hash != "" && current != "" && hash != current
+}
+
+// noteToken keeps the credential_sha256 of an account's newest access token ("": not known), and whether that token waits
+// for the vault. Once it does not, the rest that a 401 of the token before gave the account ends (restWhileWaitingLocked).
+func (h *stackHealth) noteToken(account, hash string, waits bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.noteTokenLocked(account, hash, waits)
+}
+
+func (h *stackHealth) noteTokenLocked(account, hash string, waits bool) {
+	if hash == "" {
+		delete(h.currentTokens, account)
+	} else {
+		if h.currentTokens == nil {
+			h.currentTokens = map[string]string{}
+		}
+		h.currentTokens[account] = hash
+	}
+	if waits {
+		if h.tokenWaits == nil {
+			h.tokenWaits = map[string]bool{}
+		}
+		h.tokenWaits[account] = true
+		return
+	}
+	delete(h.tokenWaits, account)
+	key := coolingKey{account, ""}
+	if entry := h.entries[key]; entry != nil && entry.waits {
+		h.deleteEntryLocked(key)
+	}
+}
+
+// forgetTokens drops what is known of the tokens of every account that is not kept.
+func (h *stackHealth) forgetTokens(kept map[string]*opsAccount) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id := range h.currentTokens {
+		if kept[id] == nil {
+			h.noteTokenLocked(id, "", false)
+		}
+	}
+	for id := range h.tokenWaits {
+		if kept[id] == nil {
+			h.noteTokenLocked(id, "", false)
+		}
+	}
+}
+
+// restWhileWaitingLocked rests an account whose renewed token waits for the vault, after a 401 of the token before: until
+// the vault has it, calls can only use the one the vendor has replaced. The rest ends when the new token is in use
+// (noteToken), or after oauthAuthWaitRest, when the next 401 begins another. It is under the confirm rest's rule, which
+// opens no alert, and touches no state: no strike, no test, no renewal. Caller holds h.mu.
+func (h *stackHealth) restWhileWaitingLocked(o stackObservation, now time.Time) (full bool) {
+	if !h.tokenWaits[o.account] || o.source != obsSourceRelay {
+		return false
+	}
+	nowMS := now.UnixMilli()
+	if entry := h.entries[coolingKey{o.account, ""}]; entry != nil && !entry.ended(nowMS) {
+		return false
+	}
+	return h.makeEntryLocked(&coolingEntry{
+		kind:       coolingCool,
+		untilMS:    nowMS + oauthAuthWaitRest.Milliseconds(),
+		ruleID:     stackOAuthConfirmRule,
+		class:      classAuth,
+		vendorCode: o.answer.vendorCode,
+		clears:     coolingClears{credential: true, test: true},
+		waits:      true,
+	}, o, "account", nowMS)
+}
+
+// opsHealth is the health state the account set reports to; nil without one.
+func (o *stackOps) opsHealth() *stackHealth {
+	if o.srv == nil || o.srv.stack == nil {
+		return nil
+	}
+	return o.srv.stack.health
+}
+
+// noteTokenLocked tells the health state the account's newest access token: the pending family's while one waits for the
+// lane (the vendor has replaced the installed one already), else the installed one's. Called under o.mu wherever either
+// changes, before anything else is told of the change (h.mu is a leaf lock).
+func (o *stackOps) noteTokenLocked(account *opsAccount) {
+	h := o.opsHealth()
+	if h == nil {
+		return
+	}
+	family := account.pending
+	if family == nil {
+		family = &opsToken{access: currentAccessToken(account)}
+	}
+	hash := ""
+	if credential, ok := retestCredential(account, family); ok {
+		hash = tokenHash(account.vendor, credential)
+	}
+	h.noteToken(account.id, hash, account.pending != nil)
+}
+
+// tokenHash is the credential_sha256 (stackCredential) of a relay call to the vendor with this credential.
+func tokenHash(vendor string, credential http.Header) string {
+	rt, known := routeNamed(stackVendors[vendor])
+	if !known {
+		return ""
+	}
+	hash, _ := stackCredential(rt, credential.Clone())
+	return hash
+}
+
 func isAuthRuleID(ruleID string) bool {
 	return ruleID == stackOAuthConfirmRule || ruleID == stackOAuthGraceRule || ruleID == stackOAuthHoldRule || ruleID == stackOAuthAuthRule
 }
@@ -632,6 +749,11 @@ func (h *stackHealth) observeOAuthAuthLocked(o stackObservation, caps authAccoun
 	if !isOAuthAuth401(o) {
 		return false, false, authEffect{}
 	}
+	if h.replacedToken(o.account, o.credHash) {
+		// A relay calls with the token before a renewal until it has fetched the new one: no strike, no test, no renewal,
+		// and no rest unless the new one cannot be used yet.
+		return true, h.restWhileWaitingLocked(o, now), authEffect{}
+	}
 	st := h.authStateLocked(o.account)
 	ev := authEventUpstream401
 	if o.source == obsSourceManualTest || o.source == obsSourceRetest {
@@ -665,8 +787,9 @@ func (h *stackHealth) finishConfirmProbeOK(account string) {
 	h.mu.Unlock()
 }
 
-// onAuthProbeResult delivers the outcome of a confirm probe or post-refresh retest through stepAuthState.
-func (h *stackHealth) onAuthProbeResult(account string, ev authEvent, vendorCode string, postRefresh bool) {
+// onAuthProbeResult delivers the outcome of a confirm probe or post-refresh retest through stepAuthState. credHash is the
+// credential_sha256 the probe was sent with ("" for none sent): the result of a token replaced since changes nothing.
+func (h *stackHealth) onAuthProbeResult(account string, ev authEvent, vendorCode, credHash string, postRefresh bool) {
 	now := h.now()
 	caps := h.capsFor(account)
 	h.mu.Lock()
@@ -674,7 +797,7 @@ func (h *stackHealth) onAuthProbeResult(account string, ev authEvent, vendorCode
 	if !postRefresh {
 		st.probeInFlight = false
 	}
-	if h.mode == coolingOff {
+	if h.mode == coolingOff || h.replacedToken(account, credHash) {
 		h.mu.Unlock()
 		return
 	}
@@ -692,7 +815,7 @@ func (h *stackHealth) onAuthProbeResult(account string, ev authEvent, vendorCode
 // accountAuthState always matches the live cooling entries (returning to serving with streak=1).
 // Caller holds h.mu.
 func (h *stackHealth) expireAuthEntryLocked(key coolingKey, entry *coolingEntry, now time.Time) (handled bool, eff authEffect) {
-	if key.model != "" || entry == nil || !entry.ended(now.UnixMilli()) {
+	if key.model != "" || entry == nil || entry.waits || !entry.ended(now.UnixMilli()) {
 		return false, authEffect{}
 	}
 	var cur authState
@@ -762,6 +885,8 @@ func (h *stackHealth) authResignLocked(account string, now time.Time) authEffect
 
 // ------------------------------------------------------------------------------------------- server / ops wiring
 
+// forcedRefreshMark asks for one early renewal of the credential it was set on: seq is that of the family egress holds,
+// 0 for every credential that came with a push, so a push that replaces the credential drops the mark (stackOps.put).
 type forcedRefreshMark struct {
 	seq uint64
 	at  time.Time
@@ -879,9 +1004,13 @@ func (s *server) applyAuthEffects(effects []authEffect) {
 func (s *server) confirmAuth401(accountID string) {
 	st := s.stack
 	resolved := false
+	var answer *accountTestAnswer
 	defer func() {
+		if s.ops != nil {
+			s.ops.noteConfirmTest(accountID, answer)
+		}
 		if !resolved {
-			st.health.onAuthProbeResult(accountID, authEventProbeUnavailable, "", false)
+			st.health.onAuthProbeResult(accountID, authEventProbeUnavailable, "", "", false)
 		}
 	}()
 	if s.ops == nil || s.ops.stopping.Load() || st.leaseEnded() {
@@ -924,7 +1053,7 @@ func (s *server) confirmAuth401(accountID string) {
 	if st.leaseEnded() {
 		return
 	}
-	answer := s.runAccountTest(context.Background(), accountTest{
+	answer = s.runAccountTest(context.Background(), accountTest{
 		account:    tableAcct,
 		protocol:   protocol,
 		model:      model,
@@ -943,6 +1072,6 @@ func (s *server) confirmAuth401(accountID string) {
 			vc = *answer.VendorCode
 		}
 		resolved = true
-		st.health.onAuthProbeResult(accountID, authEventProbe401, vc, false)
+		st.health.onAuthProbeResult(accountID, authEventProbe401, vc, tokenHash(vendor, credential), false)
 	}
 }
