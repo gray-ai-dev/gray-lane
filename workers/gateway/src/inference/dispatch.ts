@@ -23,7 +23,7 @@ import type { RequestOutcome } from "../sinks.ts";
 import { type BufferedAnswerRun, buffered } from "./answer-buffered.ts";
 import { answerLimit, fail, prime, relay } from "./answer.ts";
 import { providerRef } from "./attempt-pure.ts";
-import { commit, endAttempt, endLeft, noteFollowed, reject } from "./attempt.ts";
+import { commit, endAttempt, endLeft, noteFollowed, noteUnanswered, reject } from "./attempt.ts";
 import { type DispatchEnvRun, dispatchEnv, dispatchPlan, releaseUnusedHead, streamTimers } from "./dispatch-env.ts";
 import { laneTap, openAttempt } from "./send.ts";
 import { peerUncommitted, relayChangeAnswer, stackPassthrough, stackVendorAnswered } from "./stack-peer.ts";
@@ -467,6 +467,7 @@ export async function primedLoop(run: DispatchRun, d: Dispatcher, o: Dispatch, p
         run.answer.leftUnread = true;
         run.answer.leftBeforeFinal = true;
         sent.attempt.controller.abort("client_left_unread");
+        if (!primed.answered) noteUnanswered(run, sent.attempt);
         endLeft(run, sent.attempt, "client_left_unread", !primed.answered);
         return { kind: "stopped", stop: "client_left" };
       }

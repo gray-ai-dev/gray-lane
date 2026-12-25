@@ -2160,14 +2160,15 @@ export const CLIENT_FRONT_WORKERD = "127.0.0.1:8443";
 /**
  * The client front (gray-peerlink's `front` role, deploy/tee/peerlink/front.go): null while LANE_CLIENT_FRONT is absent or
  * `off`, and workerd then listens for clients itself, as before. `on`: the front takes `listenAddress`, and workerd
- * listens behind it, so a client that closes its connection normally aborts its request at once. An entry's setting
- * alone: a stack VM's requests arrive through its own peerlink.
+ * listens behind it, so a client that closes its connection normally aborts its request at once. `observe`: the front
+ * stands there too, passes everything on unchanged, and counts the clients `on` would cut off though they still wait for
+ * their answer. An entry's setting alone: a stack VM's requests arrive through its own peerlink.
  */
 export function clientFrontLayout(env, stack, listenAddress) {
   const flag = env.LANE_CLIENT_FRONT ?? "";
-  if (!["", "on", "off"].includes(flag)) fail("LANE_CLIENT_FRONT is on or off");
+  if (!["", "on", "off", "observe"].includes(flag)) fail("LANE_CLIENT_FRONT is on, off or observe");
   if (stack !== null && flag !== "") fail("LANE_CLIENT_FRONT is an entry's setting, never set in the relay-stack layout");
-  return flag === "on" ? { listen: listenAddress, to: CLIENT_FRONT_WORKERD } : null;
+  return flag === "on" || flag === "observe" ? { listen: listenAddress, to: CLIENT_FRONT_WORKERD, observe: flag === "observe" } : null;
 }
 
 /**
@@ -2272,6 +2273,7 @@ export async function main({
   const api = apiForwardLayout(env, stack);
   const peers = peerLayout(env, stack);
   const peerlink = peerlinkLayout(env, stack);
+  if (stack !== null && (env.LANE_LARGE_BODY_MAX_CONCURRENT ?? "") !== "") fail("LANE_LARGE_BODY_MAX_CONCURRENT is an entry's setting, never set in the relay-stack layout");
   const kmsLease = kmsLeaseLayout(env, stack);
   // P2c-2: the lease's tunables are read before anything runs, so a bad value stops the boot here (kmsLeaseSettings).
   let kmsLeaseTuning = null;
@@ -2365,6 +2367,9 @@ export async function main({
     // Optional tier-B raw body cap: defaults to BODY_PARSE_MAX_BYTES when unset so existing composes
     // without BODY_RAW_MAX_BYTES keep their exact effective cap and @gray/config cross-check invariant.
     BODY_RAW_MAX_BYTES: fromEnvironment(env, "BODY_RAW_MAX_BYTES", bodyParseMaxBytes),
+    // The entry's compose literal: the bodies above 4 MiB it holds at once. No default here: an empty binding is unset to
+    // the lane, which then keeps 4 (neither compose names it) and refuses a value outside 1..64 at boot.
+    LANE_LARGE_BODY_MAX_CONCURRENT: env.LANE_LARGE_BODY_MAX_CONCURRENT ?? "",
     LANE_POLICY_STEP_MS: fromEnvironment(env, "LANE_POLICY_STEP_MS", "1500"),
     // D128: the compose literals (D128': the build box's measurement). No default here: an empty
     // binding is unset to `@gray/config`, which then takes each row's own default and refuses a value
@@ -2659,7 +2664,7 @@ export async function main({
       ? null
       : superviseClientFront({
           // The process that faces the internet gets nothing of the lane's environment (its bridge key, the ACME account).
-          start: () => spawnFront(env.LANE_PEERLINK ?? "/usr/local/bin/gray-peerlink", ["-role", "front", "-listen", clientFront.listen, "-to", clientFront.to], { stdio: ["ignore", "inherit", "inherit"], env: {} }),
+          start: () => spawnFront(env.LANE_PEERLINK ?? "/usr/local/bin/gray-peerlink", ["-role", "front", "-listen", clientFront.listen, "-to", clientFront.to, ...(clientFront.observe ? ["-observe"] : [])], { stdio: ["ignore", "inherit", "inherit"], env: {} }),
           now,
           sleep,
           error,

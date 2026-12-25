@@ -37,7 +37,7 @@ import type { Answering, Attempt, BufferedResult, Uncommitted } from "./types.ts
 import { laneBindState, laneBinds, laneTranslatedContinuationEnabled, settledContinuationBounds } from "./zdr.ts";
 import { stackCut } from "./stack-peer.ts";
 import { laneCodexBuffered, laneCodexRoute } from "./lane-attempt.ts";
-import { bodyPastOutputLimit, commit, endAttempt, lateChecks, leftDetail } from "./attempt.ts";
+import { bodyPastOutputLimit, commit, endAttempt, lateChecks, leftDetail, noteUnanswered } from "./attempt.ts";
 import { type SendRun, laneTap } from "./send.ts";
 import { abandon, answerLimitCut, capHeaders, heldLimitAlert, modelHeader, poolHeader, serviceTierHeader } from "./stream.ts";
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
@@ -175,7 +175,8 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
           ? ("buffered_delivering" as const)
           : undefined;
       if (run.settlement.token !== null && !run.settlement.holdDecided) run.settlement.freeDisconnectClass = freeClass ?? null;
-      releaseHold(run, { reason: read.why, detail: leftDetail(run, attempt, read.received, current.written, freeClass) });
+      if (!read.began) noteUnanswered(run, attempt);
+      releaseHold(run, { reason: read.why, detail: leftDetail(run, attempt, read.received, current.written, run.settlement.freeDisconnectClass ?? undefined) });
       if (current.started) {
         current.abort(read.why);
         run.answer.responseBytes = current.written;
@@ -509,7 +510,8 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     attempt.controller.abort("client_left_unread");
     run.answer.leftBeforeFinal = true;
     endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, "client_left_unread");
-    releaseHold(run, { reason: "client_left_unread", detail: leftDetail(run, attempt, read.received) });
+    if (!read.began) noteUnanswered(run, attempt);
+    releaseHold(run, { reason: "client_left_unread", detail: leftDetail(run, attempt, read.received, 0, run.settlement.freeDisconnectClass ?? undefined) });
     const res = errorResponse(run, new ApiError(499, "client_cancelled"));
     record(run, 499, "cancelled", "client_left_unread");
     return { kind: "response", response: res };
@@ -799,7 +801,8 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
       attempt.controller.abort("client_left_unread");
       run.answer.leftBeforeFinal = true;
       endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, "client_left_unread");
-      releaseHold(run, { reason: "client_left_unread", detail: leftDetail(run, attempt, read.received) });
+      if (!read.answered) noteUnanswered(run, attempt);
+      releaseHold(run, { reason: "client_left_unread", detail: leftDetail(run, attempt, read.received, 0, run.settlement.freeDisconnectClass ?? undefined) });
       const res = errorResponse(run, new ApiError(499, "client_cancelled"));
       record(run, 499, "cancelled", "client_left_unread");
       return { kind: "response", response: res };

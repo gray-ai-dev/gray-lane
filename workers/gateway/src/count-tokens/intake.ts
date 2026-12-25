@@ -28,7 +28,7 @@ import {
   laneRawBodyCap,
   gatewayMemoryCapacityError,
 } from "../lane/body-limits.ts";
-import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
+import { warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { failureNames } from "../lane/run-common.ts";
@@ -112,6 +112,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     waitMs: cfg.requestBodyMs,
     ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
     onLargeBodyRejected: (reason) => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
+    onJsonBodyRejected: (reason) => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
   });
   const jsonReserve = budget.json;
   const handles = new HandleWatch();

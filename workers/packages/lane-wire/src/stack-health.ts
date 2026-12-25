@@ -15,7 +15,9 @@
  * written by egress as `class` on `end` and `refused`. The last two are gray-jobs' alone, of a container call that made
  * no attempt and whose fault is the relay's (account `''`): `relay_declined` when the relay's software declined it
  * (the trace's `fault.why`; relay integration standard rule 1, which counts it against nothing), `container_fault`
- * otherwise. Egress never writes either.
+ * otherwise. Egress never writes either. `proxy_rest` is a call egress refused while the account rests because its proxy is
+ * down (429 `stack_account_cooling`): no limit of the account's (`cooling`), and no failure of the proxy (`proxy`), which
+ * was not tried.
  */
 export const STACK_ATTEMPT_CLASSES = [
   "ok",
@@ -38,6 +40,7 @@ export const STACK_ATTEMPT_CLASSES = [
   "challenge",
   "connect",
   "proxy",
+  "proxy_rest",
   "relay_refused",
   "cooling",
   "credential_unknown",
@@ -292,6 +295,7 @@ export const STACK_ACCOUNT_STATE_REASONS = [
   "challenge",
   "connect",
   "proxy",
+  "proxy_rest",
   "relay_refused",
   "cooling",
   "credential_unknown",

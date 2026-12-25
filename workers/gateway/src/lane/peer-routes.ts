@@ -1,7 +1,7 @@
 import type { GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { parseStrict, type Json } from "@gray/json";
-import { encodePeerAttemptsAnswer, encodePeerDebugAnswer, encodePeerDebugRefusal, PEER_DEBUG_PREFIX, PEER_DEBUG_REFUSAL_STATUS, PEER_HEADER, peerReadsOf, peerRequestIdOf, withoutFirstByteLimit, type PeerDebugRefusalCode } from "@gray/lane-wire";
+import { encodePeerAttemptsAnswer, encodePeerDebugAnswer, encodePeerDebugRefusal, PEER_DEBUG_PREFIX, PEER_DEBUG_REFUSAL_STATUS, PEER_HEADER, peerReadsOf, peerRequestIdOf, type PeerDebugRefusalCode } from "@gray/lane-wire";
 import { readBody } from "../body.ts";
 import {
   LARGE_BODY_RETRY_AFTER_SECONDS,
@@ -130,8 +130,7 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
     if (checked.envelope.rid !== path.slice(PEER_ATTEMPTS_PREFIX.length)) return peerRefusal("peer_malformed");
     const answer = peer.attempts.answer(PeerAttempts.key(checked.envelope), state.now());
     // The trace goes only to an entry that reads it (`attempts_trace`): an older one parses the answer strictly.
-    const reads = peerReadsOf(request.headers);
-    const trace = answer.trace !== null && reads.has("attempts_trace") ? { trace: reads.has("first_byte_limit") ? answer.trace : withoutFirstByteLimit(answer.trace) } : {};
+    const trace = answer.trace !== null && peerReadsOf(request.headers).has("attempts_trace") ? { trace: answer.trace } : {};
     return new Response(encodePeerAttemptsAnswer({ state: answer.state, receipt: answer.receipt as Record<string, unknown> | null, ...trace }), {
       status: 200,
       headers: { "content-type": "application/json", "cache-control": "no-store" },

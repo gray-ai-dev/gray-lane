@@ -20,7 +20,7 @@ import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
 import { clearSessionDeclined, isSessionDeclined, isolateSessions, markSessionDeclined, markSessionUnguarded, pauseWarmCarry } from "../preference.ts";
 import { isolateAccountFaults } from "../account-faults.ts";
-import { leftWithin } from "../client.ts";
+import { leftCounts } from "../client.ts";
 import { isolateHangs } from "../client-hangs.ts";
 import { isolateDeclines, isolateSoftCapacity, resolveCongestionMode, softCapacityOutcomeOf } from "../declines.ts";
 import { fileRest, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
@@ -361,15 +361,14 @@ export function leftOverdue(run: Pick<AttemptRun, "deps" | "presence" | "caller"
 }
 
 /**
- * Notes that the client left `attempt`, whose upstream had the request, before it was sent anything. At a stack relay
- * nothing is charged for that, so the leaving counts toward its key's free-disconnect limit (@gray/account
+ * Notes that the client left `attempt`, whose upstream had the request, before a byte of an answer came. Nothing is
+ * charged for that, so the leaving counts toward its key's free-disconnect limit (@gray/account
  * `UNANSWERED_DISCONNECT_CLASSES`), on the request's record and on its hold's release (answer.ts `fail`). A stack VM
- * sends its headers with the first event it releases, so a client that left before that is told apart here alone. A
- * direct attempt is read on and billed, and carries no class.
+ * sends its headers with the first event it releases, so a client that left before that is told apart here alone.
  */
 export function noteUnanswered(run: AttemptRun, attempt: Attempt): void {
-  if (attempt.peer === undefined || run.caller.modelCheck || run.settlement.token === null || run.settlement.holdDecided) return;
-  if (leftWithin(run.presence, attempt.startedAt, run.deps.cfg.upstreamAttemptSeconds * 1000)) run.settlement.freeDisconnectClass = "stack_peer_unanswered";
+  if (run.caller.modelCheck || run.settlement.token === null || run.settlement.holdDecided) return;
+  if (leftCounts(run.presence, attempt.startedAt, run.deps.cfg.upstreamAttemptSeconds * 1000, run.facts.stream === true)) run.settlement.freeDisconnectClass = attempt.peer === undefined ? "model_api_unanswered" : "stack_peer_unanswered";
 }
 
 /**

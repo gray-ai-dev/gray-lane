@@ -123,6 +123,17 @@ export class SlowReads {
   }
 }
 
+/** The last `bytes` of the pool of held JSON's parsed size, open only to an owner that holds at most `ownerBytes` of the pool. */
+export interface JsonPoolReserve {
+  readonly bytes: number;
+  readonly ownerBytes: number;
+}
+
+/** How far a pool may fill for an owner that would then hold `ofOwner` of it (null: a body that names none, which takes all). */
+function openTo(limit: number, ofOwner: number | null, reserve: JsonPoolReserve | undefined): number {
+  return reserve === undefined || ofOwner === null || ofOwner <= reserve.ownerBytes ? limit : limit - reserve.bytes;
+}
+
 /**
  * What the answers in flight in one isolate hold, summed (the owner's first hard limit: one
  * isolate's 128 MB is shared by every request it serves, C1, and past it every request in flight in
@@ -372,15 +383,7 @@ export class AnswerShare {
     const clamped = Math.max(0, bytes);
     const effectiveOwner = owner ?? this.jsonBodyOwner;
     const switchingOwner = this.jsonBody > 0 && effectiveOwner !== this.jsonBodyOwner;
-    if (clamped > this.jsonBody || switchingOwner) {
-      if (clamped > this.jsonBody && this.pool.jsonBodyBytes - this.jsonBody + clamped > limit) return false;
-      if (effectiveOwner !== undefined && ownerLimit !== undefined) {
-        const currentForOwner = switchingOwner ? 0 : this.jsonBody;
-        if (this.pool.ownerJsonBodyBytes(effectiveOwner) - currentForOwner + clamped > ownerLimit) {
-          return false;
-        }
-      }
-    }
+    if (this.jsonBodyRefusal(bytes, limit, owner, ownerLimit) !== null) return false;
     if (switchingOwner) {
       this.pool.moveJsonBody(-this.jsonBody, this.jsonBodyOwner);
       this.jsonBodyOwner = effectiveOwner;
@@ -392,6 +395,22 @@ export class AnswerShare {
     this.jsonBody = clamped;
     if (clamped === 0) this.jsonBodyOwner = undefined;
     return true;
+  }
+
+  /**
+   * Which limit would refuse this request `bytes` of JSON body now: `json_pool_full` (the isolate's pool),
+   * `workspace_json_full` (`owner`'s part of it), or null when they fit, as shrinking always does.
+   */
+  jsonBodyRefusal(bytes: number, limit: number, owner?: string, ownerLimit?: number): "json_pool_full" | "workspace_json_full" | null {
+    if (this.released) return null;
+    const clamped = Math.max(0, bytes);
+    const effectiveOwner = owner ?? this.jsonBodyOwner;
+    const switchingOwner = this.jsonBody > 0 && effectiveOwner !== this.jsonBodyOwner;
+    if (clamped <= this.jsonBody && !switchingOwner) return null;
+    const ofOwner = effectiveOwner === undefined ? null : this.pool.ownerJsonBodyBytes(effectiveOwner) - (switchingOwner ? 0 : this.jsonBody) + clamped;
+    if (clamped > this.jsonBody && this.pool.jsonBodyBytes - this.jsonBody + clamped > limit) return "json_pool_full";
+    if (ofOwner !== null && ownerLimit !== undefined && ofOwner > ownerLimit) return "workspace_json_full";
+    return null;
   }
 
   /** This request's body has become slow to arrive (`SlowReads`); the read ends what it opened. */
@@ -408,18 +427,25 @@ export class AnswerShare {
    * The request's JSON body is now counted at `bytes` once parsed: false, and nothing moved, when it grows and either the
    * isolate's bodies would be counted above `limit` together or `owner`'s above `ownerLimit`. Its owner is the first one named.
    */
-  holdJsonParsed(bytes: number, limit: number, owner?: string, ownerLimit?: number): boolean {
+  holdJsonParsed(bytes: number, limit: number, owner?: string, ownerLimit?: number, reserve?: JsonPoolReserve): boolean {
     if (this.released) return true;
+    if (this.jsonParsedRefusal(bytes, limit, owner, ownerLimit, reserve) !== null) return false;
     const holder = this.jsonParsed > 0 ? this.jsonParsedOwner : owner;
-    const delta = bytes - this.jsonParsed;
-    if (delta > 0) {
-      if (this.pool.jsonParsedBytes + delta > limit) return false;
-      if (holder !== undefined && ownerLimit !== undefined && this.pool.ownerJsonParsedBytes(holder) + delta > ownerLimit) return false;
-    }
-    this.pool.moveJsonParsed(delta, holder);
+    this.pool.moveJsonParsed(bytes - this.jsonParsed, holder);
     this.jsonParsed = bytes;
     this.jsonParsedOwner = holder;
     return true;
+  }
+
+  /** Which limit would refuse this request's JSON body `bytes` of parsed size now, as `jsonBodyRefusal` says it of its bytes. */
+  jsonParsedRefusal(bytes: number, limit: number, owner?: string, ownerLimit?: number, reserve?: JsonPoolReserve): "json_parsed_pool_full" | "workspace_json_parsed_full" | null {
+    const delta = bytes - this.jsonParsed;
+    if (this.released || delta <= 0) return null;
+    const holder = this.jsonParsed > 0 ? this.jsonParsedOwner : owner;
+    const ofOwner = holder === undefined ? null : this.pool.ownerJsonParsedBytes(holder) + delta;
+    if (this.pool.jsonParsedBytes + delta > openTo(limit, ofOwner, reserve)) return "json_parsed_pool_full";
+    if (ofOwner !== null && ownerLimit !== undefined && ofOwner > ownerLimit) return "workspace_json_parsed_full";
+    return null;
   }
 
   /** Releases what this request's confidential-lane JSON body holds, its bytes and its parsed size. Idempotent. */

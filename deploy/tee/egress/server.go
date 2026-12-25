@@ -359,22 +359,12 @@ type requestTrace struct {
 	// gotConn, when set, learns whether the call's connection had carried a call before (the last one, should the
 	// transport take a second).
 	gotConn func(reused bool)
-	// firstByte, when set, is the call's limit on the wait for the vendor's first byte.
-	firstByte *firstByteLimit
 }
 
 func (t *requestTrace) clientTrace() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if t.firstByte != nil {
-				t.firstByte.written(info.Err)
-			}
-		},
 		GotConn: func(info httptrace.GotConnInfo) {
 			t.connected.Store(true)
-			if t.firstByte != nil {
-				t.firstByte.connected()
-			}
 			if t.gotConn != nil {
 				t.gotConn(info.Reused)
 			}
@@ -639,12 +629,6 @@ func (s *server) forward(ctx context.Context, client *http.Client, rec *response
 	if accounted, ok := obs.(mirrorAccounted); ok {
 		ctx = context.WithValue(ctx, mirrorAccountKey{}, accounted.mirrorAccount())
 	}
-	if limited, ok := obs.(firstByteLimited); ok {
-		limitContext, cancel := context.WithCancel(ctx)
-		defer cancel()
-		ctx = limitContext
-		trace.firstByte = limited.limitFirstByte(cancel)
-	}
 	ctx = httptrace.WithClientTrace(ctx, trace.clientTrace())
 	// Seed the request from a constant URL and then assign the parsed target. Building it from
 	// plan.target.String() would parse the URL a second time and could change it (a raw '#', for
@@ -688,16 +672,6 @@ func (s *server) forward(ctx context.Context, client *http.Client, rec *response
 	if sent != nil {
 		sent.responded()
 		sent = nil
-	}
-	if trace.firstByte != nil && !trace.firstByte.answered() {
-		// The limit ended the call: an answer that came at the same moment is dropped, never sent beside the refusal. The
-		// request reached the vendor's connection, so rec.sent stays true.
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		obs.failed(errUpstreamFailed)
-		writeFirstByteRefusal(rec, trace.firstByte.now())
-		return errUpstreamFailed
 	}
 	if err != nil {
 		if resp != nil && resp.Body != nil {

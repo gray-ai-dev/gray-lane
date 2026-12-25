@@ -15,7 +15,8 @@ import type { ChunkTap } from "../relay.ts";
 import type { KeyRecord, RouteRecord } from "../snapshot.ts";
 import { continuesEarlierResponse, laneContinuationConversation, laneContinuationSealed, laneContinuationUnrecorded, laneSafeLog } from "../lane/hooks.ts";
 import { ExpandedBodyTooLargeError, ResponsesStateTap, SEALED_PAYLOAD_VERSION, expandZeroRetentionContinuation, isInvalidEncryptedContentError, isUnsupportedIncludeEncryptedReasoningError, newContinuationAffinityId, normalizeResponsesInput, openContinuationState, routeEnforcesStoreFalse, sealContinuationState, shouldAddEncryptedReasoningInclude, type CapturedResponsesReply, type ExpandZeroRetentionResult, type SealedResponseState } from "../lane/responses-continuation.ts";
-import { holdJsonParsed, JSON_VALUE_PARSED_BYTES, laneRawBodyCap, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
+import { holdJsonParsed, type JsonBodyRefusal, JSON_VALUE_PARSED_BYTES, laneRawBodyCap, LARGE_BODY_RETRY_AFTER_SECONDS, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
+import { warnJsonBodyRejected } from "../lane/bridge-budgets.ts";
 import { jsonTextValues, JsonValueCount, REQUEST_TREES } from "../lane/json-values.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import type { Attempt, Answering } from "./types.ts";
@@ -190,11 +191,12 @@ export type TryDecryptSealedResult =
  */
 function historyRoom(run: ZdrRun, workspaceId: string): { readonly refusal: () => ApiError | null; readonly admit: (json: Uint8Array) => boolean; readonly admitText: (state: Json) => boolean } {
   const share = run.answerShare;
+  const onReject = (reason: JsonBodyRefusal): void => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason);
   let refusal = holdJsonParsed(share, Math.max(0, share.jsonParsedBytes - run.zdr.laneSealedParsedBytes), workspaceId);
   run.zdr.laneSealedParsedBytes = 0;
   const add = (values: number): boolean => {
     const bytes = values * JSON_VALUE_PARSED_BYTES;
-    refusal = holdJsonParsed(share, share.jsonParsedBytes + bytes, workspaceId);
+    refusal = holdJsonParsed(share, share.jsonParsedBytes + bytes, workspaceId, undefined, onReject);
     if (refusal === null) run.zdr.laneSealedParsedBytes += bytes;
     return refusal === null;
   };

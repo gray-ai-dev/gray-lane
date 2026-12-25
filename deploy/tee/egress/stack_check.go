@@ -135,12 +135,10 @@ type stackAttemptModel struct {
 // stackCheckDetail is the complete internal output of S18: the canonical S20a JSON answer plus structured
 // per-attempt details emitted as additive fields on egress's `attempt` (and URL-bearing `/tools` `refused`) feed records.
 type stackCheckDetail struct {
-	answer          json.RawMessage
-	bodyChangesMeta *stackBodyChangesMeta
-	appendedTexts   []stackAppendedText
-	model           *stackAttemptModel
-	// streamed is whether the forwarded body asks for a stream.
-	streamed          bool
+	answer            json.RawMessage
+	bodyChangesMeta   *stackBodyChangesMeta
+	appendedTexts     []stackAppendedText
+	model             *stackAttemptModel
 	refusedToolClass  string
 	toolsURLSubfields bool
 }
@@ -251,7 +249,6 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 			UpstreamModel:  upstreamModel,
 		}
 	}
-	streamed := asksForStream(forwardedBody)
 	receivedBody = stackObject{}
 	forwardedBody = stackObject{}
 	check.receivedInput, check.received, check.receivedMedia = nil, stackObject{}, nil
@@ -281,13 +278,7 @@ func checkStackRequestDetailed(limits stackAppendLimits, protocol string, receiv
 		bodyChangesMeta: check.bodyChangesMeta(),
 		appendedTexts:   appendedTexts,
 		model:           attemptModel,
-		streamed:        streamed,
 	}, "", nil
-}
-
-// asksForStream is whether a generation body's `stream` is true.
-func asksForStream(body stackObject) bool {
-	return body.members["stream"].Kind() == jsontext.KindTrue
 }
 
 func bodyObject(body []byte, part string) (stackObject, error) {

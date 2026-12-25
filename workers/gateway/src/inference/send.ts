@@ -738,23 +738,15 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
   // does for the stream bounds). Production has no timers and keeps the platform's `setTimeout`.
   const timers = run.deps.timers;
   const timer = timers === undefined ? setTimeout(deadlined, Math.max(0, until - clock())) : timers.setTimeout(deadlined, Math.max(0, until - clock()));
-  // A client that leaves does not end an attempt already sent: it is cut only when the Worker could no
-  // longer read its answer (client.ts `readOnUntil`), and then counts as left unread. One that has no
-  // connection yet never left the gateway (`started`): no upstream works for it, and it ends at once.
+  // A client that leaves before its answer began ends the attempt at once, and nothing is charged (the owner's rule of
+  // 2026-12-24); from the answer's first byte on it is read on (relay.ts `UpstreamReader`). One that has no connection
+  // yet never left the gateway (`started`): no upstream works for it.
   /** The outbound gate made the call (a connection): before that the request never left the gateway. */
   let started = false;
-  let readOn: unknown | null = null;
+  let left = false;
   const unsubscribe = run.presence.onLeave(() => {
-    if (!started) {
-      attempt.controller.abort("client_left");
-      return;
-    }
-    const ms = Math.max(0, (run.presence.readOnUntil ?? clock()) - clock());
-    const cut = () => {
-      run.answer.leftUnread = true;
-      attempt.controller.abort("client_left_unread");
-    };
-    readOn = timers === undefined ? setTimeout(cut, ms) : timers.setTimeout(cut, ms);
+    left = true;
+    attempt.controller.abort("client_left");
   });
   let made: { readonly body: UpstreamBody; readonly done: () => void } | null = null;
   let body: ReadableStream<Uint8Array> | null = null;
@@ -989,17 +981,12 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     // server's `close_attempt` gives back that of an attempt neither observed nor sent. One that reached a connection
     // keeps it: its probe went, whatever came of it.
     if (!started) abandonLease(run, attempt.route);
-    if (run.presence.gone && (run.answer.leftUnread || !started)) return { kind: "left", silent: started };
+    if (left) return { kind: "left", silent: started };
     if (timedOut) return { kind: started ? "timeout" : "unsent" };
     return { kind: taken ? "transport" : "connect" };
   } finally {
-    if (timers === undefined) {
-      clearTimeout(timer as ReturnType<typeof setTimeout>);
-      if (readOn !== null) clearTimeout(readOn as ReturnType<typeof setTimeout>);
-    } else {
-      timers.clearTimeout(timer);
-      if (readOn !== null) timers.clearTimeout(readOn);
-    }
+    if (timers === undefined) clearTimeout(timer as ReturnType<typeof setTimeout>);
+    else timers.clearTimeout(timer);
     // From the answer on, its reader bounds the read after the client left (relay.ts `UpstreamReader`).
     unsubscribe();
   }

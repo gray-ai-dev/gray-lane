@@ -65,12 +65,6 @@ export function peerRequestIdOf(headers: Headers): string | null {
  */
 export const PEER_READS_HEADER = "x-gray-peer-reads";
 /**
- * The words a stack VM of 2026-12-25 or later reads beside PEER_READS_HEADER's (`PEER_MORE_READS`). A header of its own
- * because the first one is full: a stack VM before PEER_READS_MAX_LENGTH drops it whole past 256 characters, and does not
- * look at this one.
- */
-export const PEER_READS_MORE_HEADER = "x-gray-peer-reads-more";
-/**
  * The optional `end` members an entry may name: `checks`, the attempt's two answer checks (r14), in the words of
  * `PEER_CHECKS_WORDS`. A read word names its member together with the member's words: `end` is strict on the entry, so
  * a word added to either check needs a new read word (`checks_v2`) that names the new lists, and to an entry that named
@@ -170,17 +164,7 @@ export const PEER_READS_MORE_HEADER = "x-gray-peer-reads-more";
  * stream goes as the vendor sent it and its receipt declares no such rewrite.
  */
 export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault", "restored_media", "own_limit", "fill_output"] as const;
-
-/**
- * The words of PEER_READS_MORE_HEADER.
- *
- * `first_byte_limit`: `end.code` and the trace's `fault.why` `first_byte_limit` (by `gray`) on a `relay_failed` end whose
- * every vendor call egress ended at its first-byte limit, nothing answered, and whose container then passed egress's 429
- * on. A vendor was dialed, so the end says so. An entry that did not name it gets `entry_internal`, and `timeout` in the
- * trace: its strict `end` refuses a word it does not know.
- */
-export const PEER_MORE_READS = ["first_byte_limit"] as const;
-export type PeerEndRead = (typeof PEER_END_READS)[number] | (typeof PEER_MORE_READS)[number];
+export type PeerEndRead = (typeof PEER_END_READS)[number];
 
 /**
  * The `end.code`s of a `relay_failed` end that may carry `account_fault`: what the stack VM's lane makes of a call whose
@@ -231,20 +215,15 @@ const streamAge = uintSchema.max(BigInt(ATTEMPT_MEASURE_MAX_MS)).nullable();
  */
 export const PEER_READS_MAX_LENGTH = 1024;
 
-/**
- * The words `headers` name: PEER_END_READS' in PEER_READS_HEADER and PEER_MORE_READS' in PEER_READS_MORE_HEADER. None of a
- * header that is absent or past its bound, and no unknown word.
- */
+/** The words of PEER_END_READS that `headers` name in PEER_READS_HEADER; none without it, past its bound, or for an unknown word. */
 export function peerReadsOf(headers: Headers): ReadonlySet<PeerEndRead> {
+  const value = headers.get(PEER_READS_HEADER);
   const out = new Set<PeerEndRead>();
-  const read = (header: string, words: readonly PeerEndRead[]): void => {
-    const value = headers.get(header);
-    if (value === null || value.length > PEER_READS_MAX_LENGTH) return;
-    const named = new Set(value.split(",").map((word) => word.trim()));
-    for (const word of words) if (named.has(word)) out.add(word);
-  };
-  read(PEER_READS_HEADER, PEER_END_READS);
-  read(PEER_READS_MORE_HEADER, PEER_MORE_READS);
+  if (value === null || value.length > PEER_READS_MAX_LENGTH) return out;
+  for (const word of value.split(",")) {
+    const read = word.trim();
+    if ((PEER_END_READS as readonly string[]).includes(read)) out.add(read as PeerEndRead);
+  }
   return out;
 }
 

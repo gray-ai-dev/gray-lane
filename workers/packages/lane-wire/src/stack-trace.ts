@@ -94,11 +94,6 @@ export function fitStackTrace(trace: StackTrace): StackTrace {
   return fitted();
 }
 
-/** `trace` for a reader that does not know the fault `first_byte_limit` (its schema is strict): Gray's `timeout`. */
-export function withoutFirstByteLimit(trace: StackTraceDto): StackTraceDto {
-  return { ...trace, calls: trace.calls.map((c) => (c.fault?.why === "first_byte_limit" ? { ...c, fault: { ...c.fault, why: "timeout" as const } } : c)) };
-}
-
 /** `trace` without `conn_reused`, for a reader that does not know the member (its schema is strict). */
 export function withoutConnReused(trace: StackTrace): StackTrace {
   return { ...trace, calls: trace.calls.map((c) => ({ ...c, attempts: c.attempts.map(({ conn_reused: _reused, ...a }) => a) })) };

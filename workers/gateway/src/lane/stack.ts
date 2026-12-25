@@ -512,8 +512,6 @@ export interface StackFeedAttempt {
   vendorCode: StackVendorCode | null;
   /** Egress's word on the connection the call went out on (`end.conn_reused`); null when it got none, or none was said. */
   connReused: boolean | null;
-  /** Egress ended the call at its first-byte limit (`end.first_byte_limit`; deploy/tee/egress/stack_first_byte.go). */
-  firstByteLimit: boolean;
   /** The entry's clock as it took the attempt's first record, its `response` and its last record (S43). */
   readonly at: number;
   responseAt: number | null;
@@ -775,7 +773,7 @@ export class StackFeed {
     if (n < 1) throw new Error("n");
     let found = this.attempts.get(n);
     if (found === undefined) {
-      found = { n, accepted: null, refused: null, response: null, events: [], body: null, errorBody: null, forwarded: null, end: null, class: null, vendorCode: null, connReused: null, firstByteLimit: false, at: this.#clock(), responseAt: null, endedAt: null };
+      found = { n, accepted: null, refused: null, response: null, events: [], body: null, errorBody: null, forwarded: null, end: null, class: null, vendorCode: null, connReused: null, at: this.#clock(), responseAt: null, endedAt: null };
       this.attempts.set(n, found);
     }
     return found;
@@ -908,7 +906,6 @@ export class StackFeed {
         attempt.vendorCode = vendorCode(get(record, "vendor_code"));
         const reused = get(record, "conn_reused");
         attempt.connReused = typeof reused === "boolean" ? reused : null;
-        attempt.firstByteLimit = reason === "timeout" && get(record, "first_byte_limit") === true;
         attempt.endedAt = this.#clock();
         if (reason === "egress_limit") this.limited ??= attempt;
         return attempt;
@@ -1316,11 +1313,6 @@ export class StackCall {
   relayStatus: number | null = null;
   /** The status of the container's decline form (`DECLINE_CODES`: 503 `relay_declined`, 429 `stack_account_cooling`), when it answered one. */
   declineStatus: number | null = null;
-  /**
-   * Egress ended every vendor call of the rid at its first-byte limit, and the container passed that 429 on instead of
-   * choosing another account: Gray's own ending (`fault` says `timeout`), no decline and no failure of the relay's.
-   */
-  firstByteLimited = false;
   /** How many container events were released to the client. */
   released = 0;
   /**
@@ -1472,8 +1464,7 @@ export class StackCall {
           // with no retry. Only when no vendor was dialed (`decided`): a vendor's own 413 passed on (`vendor_error`)
           // holds nothing, and a 413 at or under 4 MiB stays the relay's error.
           const tooLarge = !declined && response.status === 413 && forwardedSize > PEER_DEFAULT_MAX_BODY_BYTES;
-          this.firstByteLimited = declined && response.status === 429 && (await this.#endedAtFirstByteLimit());
-          const outcome = await this.#failed(this.firstByteLimited ? { by: "gray", why: "timeout" } : relayStatusFault(declined));
+          const outcome = await this.#failed(relayStatusFault(declined));
           if (tooLarge && outcome.kind === "not_dialed") {
             input.onRelayMaxBodyBytes?.(String(PEER_DEFAULT_MAX_BODY_BYTES));
             return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
@@ -1665,13 +1656,6 @@ export class StackCall {
    */
   async failedAfterAnswer(): Promise<StackOutcome> {
     return this.#failed(null);
-  }
-
-  /** Whether a vendor was dialed and egress ended every such call at its first-byte limit, once the feed settled. */
-  async #endedAtFirstByteLimit(): Promise<boolean> {
-    if (this.feed.limited === null) await this.#settle(this.#input.settleMs);
-    const dialed = this.feed.dialed();
-    return dialed.length > 0 && dialed.every((attempt) => attempt.firstByteLimit && attempt.response === null);
   }
 
   async #failed(fault: StackFault | null): Promise<StackOutcome> {

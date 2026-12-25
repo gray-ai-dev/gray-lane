@@ -175,7 +175,7 @@ export const RPC_SURFACES = {
     target: "FeedbackOps",
     kind: "entrypoint",
     callers: ["console"],
-    calls: ["list", "detail", "photo", "preview", "reply", "progress", "close", "reopen", "link", "unlink", "undoLink", "fixConfirm", "fixReject", "fixNotify", "fixUndo", "fixLookup", "fixSearch", "setStatus", "assign", "markAnswered", "dismissSolved", "draft", "suggestNext"],
+    calls: ["list", "detail", "photo", "preview", "reply", "progress", "file", "close", "reopen", "link", "unlink", "undoLink", "fixConfirm", "fixReject", "fixNotify", "fixUndo", "fixLookup", "fixSearch", "setStatus", "assign", "markAnswered", "dismissSolved", "draft", "suggestNext"],
   },
 } as const satisfies Readonly<Record<string, RpcSurface>>;
 
@@ -212,6 +212,7 @@ export const ADDED_CALLS: Readonly<Record<string, string>> = {
   "feedbackOps.preview": FEEDBACK_OPS_SKEW,
   "feedbackOps.reply": FEEDBACK_OPS_SKEW,
   "feedbackOps.progress": FEEDBACK_OPS_SKEW,
+  "feedbackOps.file": FEEDBACK_OPS_SKEW,
   "feedbackOps.close": FEEDBACK_OPS_SKEW,
   "feedbackOps.reopen": FEEDBACK_OPS_SKEW,
   "feedbackOps.link": FEEDBACK_OPS_SKEW,

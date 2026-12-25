@@ -140,9 +140,9 @@ export interface LaneStateOptions {
   readonly policyOverheadMs: number;
   /** `LANE_BODY_MAX_BYTES` (Tier A + Tier B raw body ceiling, up to 32 MiB). */
   readonly bodyMaxBytes: number;
-  /** Optional override for the isolate's concurrent JSON request-body pool cap (tests; defaults to 128 MiB entry / 128 MiB stack). */
+  /** Optional override for the isolate's concurrent JSON request-body pool cap (tests; `laneJsonPoolBounds` has the defaults). */
   readonly jsonBodyHeldMaxBytes?: number;
-  /** Optional override for concurrent >4 MiB large-body slots (tests; defaults to 4). */
+  /** Concurrent >4 MiB large-body slots: the entry's `LANE_LARGE_BODY_MAX_CONCURRENT`, 4 when unset (a stack VM, a compose without it). */
   readonly largeBodyMaxConcurrent?: number;
   /** Optional known egress `-max-body-bytes` ceiling on this VM (null when unknown). */
   readonly egressMaxBodyBytes?: number | null;

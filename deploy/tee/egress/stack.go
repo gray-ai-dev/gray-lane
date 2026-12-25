@@ -153,8 +153,6 @@ type stackAccount struct {
 	credGen        uint64
 	proxyID        *string
 	spec           *egressSpec
-	// models are the upstream models the panel gives the account, nil when the row names none.
-	models         []string
 	maxConcurrency uint64
 	windows        []stackAccountWindow
 }
@@ -169,7 +167,6 @@ type stackCommittedCheck struct {
 	bodyMeta      *stackBodyChangesMeta
 	appendedTexts []stackAppendedText
 	model         *stackAttemptModel
-	streamed      bool
 }
 
 // stackRequest is one registered rid (S15). The registration's metadata never changes; received, its budget
@@ -212,11 +209,8 @@ type stackRequest struct {
 	receivedReleased bool
 	committed        *stackCommittedCheck
 	numbered         int
-	// tried are the accounts of the calls so far, and movedOn whether the first-byte limit ended one (stack_first_byte.go).
-	tried   []string
-	movedOn bool
-	active  map[int]*stackAttempt
-	feed    stackFeed
+	active           map[int]*stackAttempt
+	feed             stackFeed
 }
 
 // stackAttempt is one accepted call in flight; bytes counts the vendor body bytes read so far, for an end
@@ -232,8 +226,6 @@ type stackAttempt struct {
 	// connReused is whether the call went out on a connection that had carried one before; nil until it got one. The
 	// transport's goroutine writes it.
 	connReused atomic.Pointer[bool]
-	// firstByteLimit is whether the call's first-byte limit ended it, under the request's lock.
-	firstByteLimit bool
 }
 
 // answered records the reading of an attempt's vendor answer: vendorCode and class "" for a 2xx.
@@ -252,7 +244,6 @@ func (attempt *stackAttempt) endOf(reason string, streamFailed bool) feedEnd {
 		end.VendorCode = &code
 	}
 	end.ConnReused = attempt.connReused.Load()
-	end.FirstByteLimit = attempt.firstByteLimit && reason == endTimeout
 	return end
 }
 
@@ -518,7 +509,6 @@ func (req *stackRequest) begin(record feedAttempt) (*stackAttempt, string) {
 	req.numbered = record.N
 	attempt := &stackAttempt{n: record.N, account: record.AccountID}
 	req.active[record.N] = attempt
-	req.tried = appendUnique(req.tried, attempt.account)
 	req.health.attemptStarted(attempt.account)
 	return attempt, ""
 }
@@ -891,9 +881,6 @@ type feedEnd struct {
 	// ConnReused tells a vendor_reset of a connection that sat idle from one of a connection just made; absent when the
 	// call ended before it had one.
 	ConnReused *bool `json:"conn_reused,omitempty"`
-	// FirstByteLimit marks the `timeout` of a call its first-byte limit ended (stack_first_byte.go), for the lane alone: a
-	// rid's or the lease's end has the same reason.
-	FirstByteLimit bool `json:"first_byte_limit,omitempty"`
 }
 
 type feedDone struct {

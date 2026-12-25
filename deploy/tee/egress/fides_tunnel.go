@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,8 +72,6 @@ const (
 	// fidesReadyFor is how long an unused tunnel is kept: below the ticket's life, measured at about 120 s (2026-12-23:
 	// good at 110 s, refused at 130 s).
 	fidesReadyFor = 90 * time.Second
-	// fidesProbe is how long a waiting tunnel is read before use, to see whether its machine or gateway closed it.
-	fidesProbe = time.Millisecond
 )
 
 func isFidesPath(path string) bool {
@@ -97,6 +96,10 @@ type fidesTunnel struct {
 	conn   *attestedConn
 	ticket string
 	opened time.Time
+	// watched ends when the read that watches the waiting session returns; idle says it returned only because claim
+	// stopped it (a timeout), so nothing came on the session and it is still open and in step.
+	watched chan struct{}
+	idle    bool
 }
 
 type fidesTable struct {
@@ -210,21 +213,53 @@ func (t *fidesTable) take(key fidesPoolKey) *fidesTunnel {
 		if tunnel == nil {
 			return nil
 		}
-		if tunnel.alive() {
+		if tunnel.claim() {
 			return tunnel
 		}
 		_ = tunnel.conn.Close()
 	}
 }
 
-// alive reads the idle session briefly. Nothing is due on it, so only a timeout means it is open and in step.
-func (f *fidesTunnel) alive() bool {
-	if f.conn.SetReadDeadline(time.Now().Add(fidesProbe)) != nil {
+// watch reads the waiting session until something comes on it. Nothing is due, so whatever comes (the machine's or the
+// gateway's close, a reset, a stray byte) ends it: the tunnel leaves the table at once, and a request never takes it.
+// A probe read under a short deadline cannot see this reliably: when the deadline has passed before the read starts (a
+// busy host), Go reports the timeout without reading the socket, and a closed session passes for an open one.
+func (t *fidesTable) watch(key fidesPoolKey, tunnel *fidesTunnel) {
+	n, err := tunnel.conn.Read(make([]byte, 1))
+	// Only the deadline claim sets: a dead TCP connection's ETIMEDOUT is a timeout too, and means the session ended.
+	tunnel.idle = n == 0 && errors.Is(err, os.ErrDeadlineExceeded)
+	close(tunnel.watched)
+	if tunnel.idle {
+		return
+	}
+	t.mu.Lock()
+	tunnels := t.ready[key]
+	found := false
+	for i, waiting := range tunnels {
+		if waiting == tunnel {
+			t.ready[key] = append(tunnels[:i:i], tunnels[i+1:]...)
+			if len(t.ready[key]) == 0 {
+				delete(t.ready, key)
+			}
+			t.waiting--
+			found = true
+			break
+		}
+	}
+	t.mu.Unlock()
+	if found {
+		_ = tunnel.conn.Close()
+	}
+}
+
+// claim stops the watching read and says whether the session is still open and in step. Only a timeout, from the
+// deadline set here, means nothing came on it.
+func (f *fidesTunnel) claim() bool {
+	if f.conn.SetReadDeadline(time.Unix(1, 0)) != nil {
 		return false
 	}
-	n, err := f.conn.Read(make([]byte, 1))
-	var timeout net.Error
-	return n == 0 && errors.As(err, &timeout) && timeout.Timeout() && f.conn.SetReadDeadline(time.Time{}) == nil
+	<-f.watched
+	return f.idle && f.conn.SetReadDeadline(time.Time{}) == nil
 }
 
 // openAnother opens a tunnel for the next request, unless enough are waiting. It runs in the background.
@@ -249,7 +284,9 @@ func (t *fidesTable) openAnother(key fidesPoolKey, auth string) {
 			}
 			return
 		}
+		tunnel.watched = make(chan struct{})
 		t.ready[key] = append(t.ready[key], tunnel)
+		go t.watch(key, tunnel)
 		if t.sweeper == nil {
 			t.sweeper = time.AfterFunc(fidesReadyFor, t.sweep)
 		}

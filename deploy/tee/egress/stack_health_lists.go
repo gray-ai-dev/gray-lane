@@ -32,6 +32,7 @@ const (
 	classChallenge         = "challenge"
 	classConnect           = "connect"
 	classProxy             = "proxy"
+	classProxyRest         = "proxy_rest"
 	classRelayRefused      = "relay_refused"
 	classCooling           = "cooling"
 	classCredentialUnknown = "credential_unknown"
@@ -42,7 +43,7 @@ const (
 var stackAttemptClasses = []string{
 	classOK, classStreamError, classVendorReset, classRelayClosed, classGrayEnded, classEgressLimit, classClientError,
 	classAuth, classForbidden, classBilling, classRestricted, classAccountBlock, classWindowExhausted, classRateLimit, classOverloaded,
-	classUnavailable, classVendor5xx, classChallenge, classConnect, classProxy, classRelayRefused, classCooling,
+	classUnavailable, classVendor5xx, classChallenge, classConnect, classProxy, classProxyRest, classRelayRefused, classCooling,
 	classCredentialUnknown, classContainerFault, classRelayDeclined,
 }
 

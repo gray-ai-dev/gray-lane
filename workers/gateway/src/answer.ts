@@ -226,7 +226,7 @@ export type AnswerRead =
       /** Gray's own request deadline ended the read (`read_whole`'s `cut_by_deadline`). */
       readonly cutByDeadline?: boolean;
     }
-  | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly upstreamAlive?: boolean };
+  | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly began: boolean; readonly upstreamAlive?: boolean };
 
 /** The rest of the answer after its end checks, written to the client: whether it took all of it. */
 export interface AnswerDelivery {
@@ -639,7 +639,7 @@ export class AnswerRelay {
       this.lastProgressAfterLeaveAt !== null &&
       livenessBound > 0 &&
       this.input.clock() - this.lastProgressAfterLeaveAt <= livenessBound;
-    return { kind: "client_left", why: "client_left_unread", received: this.received, upstreamAlive };
+    return { kind: "client_left", why: "client_left_unread", received: this.received, began: this.upstream.answerBegan, upstreamAlive };
   }
 
   /** Lets go of what the answer held. */

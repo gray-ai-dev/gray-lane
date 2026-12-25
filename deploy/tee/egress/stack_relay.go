@@ -353,7 +353,6 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		appendedTexts    []stackAppendedText
 		attemptModel     *stackAttemptModel
 		attemptCommitted *stackCommittedCheck
-		streamed         bool
 	)
 	received, committed, receivedReleased, ridClosed := req.snapshotReceived()
 	if ridClosed {
@@ -380,7 +379,6 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		bodyMeta = committed.bodyMeta
 		appendedTexts = committed.appendedTexts
 		attemptModel = committed.model
-		streamed = committed.streamed
 		attemptCommitted = committed
 	} else {
 		var (
@@ -433,9 +431,6 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 			bodyMeta = detail.bodyChangesMeta
 			appendedTexts = detail.appendedTexts
 			attemptModel = detail.model
-			streamed = detail.streamed
-		} else if forwarded, err := bodyObject(body, stackPartForwarded); err == nil {
-			streamed = asksForStream(forwarded)
 		}
 		attemptCommitted = &stackCommittedCheck{
 			bodySHA256:    bodySHA256,
@@ -443,7 +438,6 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 			bodyMeta:      bodyMeta,
 			appendedTexts: appendedTexts,
 			model:         attemptModel,
-			streamed:      streamed,
 		}
 	}
 	if checkSlotHeld {
@@ -519,7 +513,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	stop := context.AfterFunc(req.ctx, cancel)
 	defer stop()
 	observer := &attemptObserver{stack: s.stack, req: req, attempt: attempt, account: account, credHash: credential, route: plan.route,
-		relay: r.Context(), committed: attemptCommitted, dispatchedAt: s.stack.now(), streamed: streamed, hold: stackHold{budget: &s.stack.budget}}
+		relay: r.Context(), committed: attemptCommitted, dispatchedAt: s.stack.now(), hold: stackHold{budget: &s.stack.budget}}
 	defer func() {
 		if observer.decoder != nil {
 			observer.decoder.close()
@@ -729,9 +723,6 @@ type attemptObserver struct {
 	committed *stackCommittedCheck
 	// dispatchedAt is when egress began dispatching this upstream attempt (collapses concurrent 401 bursts).
 	dispatchedAt time.Time
-	// streamed is whether the call asks for a stream, and firstByte its limit on the wait for one (stack_first_byte.go).
-	streamed  bool
-	firstByte *firstByteLimit
 
 	status int
 	// digester is set for an SSE answer, whole for any other answer: egress digests what the vendor's bytes say,
@@ -866,13 +857,6 @@ func (o *attemptObserver) failed(code string) {
 	o.hold.free()
 	if reason := o.cancelledBy(); reason != "" && code != errInternal {
 		o.req.finish(n, nil, reason, false)
-		return
-	}
-	if o.firstByte != nil && !o.firstByte.answered() {
-		o.req.mu.Lock()
-		o.attempt.firstByteLimit = true
-		o.req.mu.Unlock()
-		o.req.finish(n, nil, endTimeout, false)
 		return
 	}
 	if code == errUpstreamFailed {

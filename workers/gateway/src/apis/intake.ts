@@ -12,6 +12,8 @@ import { modelScopeRefusal } from "../auth.ts";
 import { authClockTimers } from "../clock.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS } from "../lane/body-limits.ts";
+import { warnJsonBodyRejected } from "../lane/bridge-budgets.ts";
 import { laneRoutingParamsInBody, laneSafeLog } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, statedModel } from "../lane/standard-api.ts";
@@ -225,6 +227,7 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
       pooledBytes: cfg.laneFormHeldMaxBytes,
       owner: key.workspaceId,
       ...(lane.timing.jsonBodyHeldMaxBytes === undefined ? {} : { jsonPooledBytes: lane.timing.jsonBodyHeldMaxBytes }),
+      onJsonBodyRejected: (reason) => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     },
     run.answerShare,

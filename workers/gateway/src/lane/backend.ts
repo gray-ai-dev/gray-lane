@@ -32,7 +32,7 @@ import {
   type StackTraceDto,
 } from "@gray/lane-wire";
 import { safeUsageCounters } from "@gray/ledger-keys";
-import { type StackTrace, ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
+import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { type AnswerChecks, bufferedUsage, COUNT_REPLY_LIMIT, countReply, countTarget, type HostedToolCalls, inspectedCountRequest, parseResponse, StreamBillingObserver, UNCOUNTED_CHECKS } from "@gray/protocol";
 import { AnswerRelay, keepsAnswerText } from "../answer.ts";
 import { afterClientLeftDrainMs, ClientPresence, ClientStream, RelayedSequence, type StreamTimers } from "../client.ts";
@@ -424,8 +424,6 @@ class BackendRun {
    * its done items, and the inner receipt declares it (gray-lane-response-rewrites-v2, lane/fill-output-gate.ts).
    */
   readonly #readsFillOutput: boolean;
-  /** The entry named `first_byte_limit`: it reads the word as `end.code` and as the trace's fault. */
-  readonly #readsFirstByteLimit: boolean;
   /**
    * A buffered Codex hop (D129): its vendor is asked for a stream (stack-rewrite.ts), decided before the call goes, so
    * a dialed call that failed before any read says so too (`#end`).
@@ -481,7 +479,6 @@ class BackendRun {
     this.#readsAccountFault = reads.has("account_fault");
     this.#readsOwnLimit = reads.has("own_limit");
     this.#readsFillOutput = reads.has("fill_output");
-    this.#readsFirstByteLimit = reads.has("first_byte_limit");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
     // it, not once a full queue stopped it (case B, 2026-11-26), so the signal is what tells the hop left.
     this.#presence = new ClientPresence(input.request.signal, input.clock, 0);
@@ -729,8 +726,7 @@ class BackendRun {
     const relayId = this.#input.config?.relayId ?? null;
     if (call === null || relayId === null) return null;
     try {
-      const built = stackTraceOf({ relayId, requestStart: call.startedAt, calls: [call] });
-      const trace = built !== null && call.firstByteLimited && this.#readsFirstByteLimit ? withFirstByteLimit(built) : built;
+      const trace = stackTraceOf({ relayId, requestStart: call.startedAt, calls: [call] });
       return trace === null ? null : stackTraceDtoOf(fitStackTrace(this.#readsConnReused ? trace : withoutConnReused(trace)));
     } catch (error) {
       emitStructuredLog({ level: "error", event: "lane_stack_trace_failed", rid: this.#input.envelope.rid, error: error instanceof Error ? error.name : "error" }, { stream: "error" });
@@ -995,9 +991,6 @@ class BackendRun {
     this.#status = 502;
     this.#replacedError = true;
     this.#grayBody = true;
-    // Every vendor call ended at the first-byte limit and the container passed that on: Gray's own word for it, or one an
-    // entry before it knows and counts against nothing.
-    if (!limited && call.firstByteLimited) return { outcome: "relay_failed", code: this.#readsFirstByteLimit ? "first_byte_limit" : "entry_internal" };
     return { outcome: "relay_failed", code: limited ? "egress_limit" : (fault?.why ?? (timedOut ? "timeout" : "relay_transport")) };
   }
 
@@ -1565,9 +1558,4 @@ export function stackCheckSeen(call: StackCall): StackCheckSeen {
   const attempts = [...call.feed.attempts.values()];
   if (attempts.some((attempt) => attempt.refused?.checkFailed === true)) return "failed";
   return attempts.some((attempt) => attempt.accepted !== null) ? "passed" : "none";
-}
-
-/** `trace`, its fault of Gray's own named `first_byte_limit`: for an entry that reads the word. */
-function withFirstByteLimit(trace: StackTrace): StackTrace {
-  return { ...trace, calls: trace.calls.map((c) => (c.fault?.by === "gray" && c.fault.why === "timeout" ? { ...c, fault: { ...c.fault, why: "first_byte_limit" as const } } : c)) };
 }

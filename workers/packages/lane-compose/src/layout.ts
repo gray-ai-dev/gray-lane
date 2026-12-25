@@ -359,10 +359,11 @@ export const STACK_LAYOUT = deepFreeze({
    * docs/design/entry-replicas.md ER2: nor an entry replica's (app-compose.mjs `REPLICA_PATTERN_ENV` and `REPLICA_ENV`):
    * the replicas' name pattern and a replica's index name an entry, and a stack VM has no public name.
    * docs/design/one-address.md: nor the API Worker's origin and forward key (app-compose.mjs `API_FORWARD_ENVS`): only
-   * the entry forwards to and from the API Worker.
+   * the entry forwards to and from the API Worker. Nor the entry's large-body slots (app-compose.mjs `LARGE_BODY_ENV`),
+   * sized for the entry's machine: a stack VM keeps its own four.
    */
   entryEnvironment: [
-    "LANE_PEERS", "LANE_TUNNEL_TICKET_PUBLIC_KEY", "LANE_PRIVATE_POOLS", "ROUTING_CONGESTION_MODE", "LANE_VIDEO_V25_WIRE", "PEER_PROBE_MS", "PEER_DOWN_MS", "PEER_DOWN_MAX_MS", "PEER_RECHECK_MS", "PEER_RENEW_MS", "PEER_CALL_MS", "PEER_FOLLOW_UP_MS",
+    "LANE_PEERS", "LANE_TUNNEL_TICKET_PUBLIC_KEY", "LANE_PRIVATE_POOLS", "ROUTING_CONGESTION_MODE", "LANE_VIDEO_V25_WIRE", "LANE_LARGE_BODY_MAX_CONCURRENT", "PEER_PROBE_MS", "PEER_DOWN_MS", "PEER_DOWN_MAX_MS", "PEER_RECHECK_MS", "PEER_RENEW_MS", "PEER_CALL_MS", "PEER_FOLLOW_UP_MS",
     "TLS_REPLICA_DOMAIN_PATTERN", "LANE_REPLICA",
     "TLS_EXTRA_DOMAINS", "TLS_EXTRA_REPLICA_DOMAIN_PATTERNS",
     "API_ORIGIN", "LANE_API_FORWARD_PUBLIC_KEY",

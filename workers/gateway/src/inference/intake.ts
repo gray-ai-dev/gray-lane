@@ -22,9 +22,9 @@ import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain, entryUnreachable, forwardedAnswer, forwardedRequestHeaders } from "../entry-forward.ts";
 import { admissionUnavailable } from "../key-rate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
-import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError, holdJsonParsed, JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge } from "../lane/body-limits.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError, holdJsonParsed, type JsonBodyRefusal, JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge } from "../lane/body-limits.ts";
 import { jsonTextValues } from "../lane/json-values.ts";
-import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
+import { warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
 import { type ParsedRequest, hasDuplicateKeysBytes, parseHeld, parseStored } from "../parse.ts";
@@ -174,6 +174,9 @@ export async function serveRequest(run: IntakeRun): Promise<Response> {
   }
 }
 
+/** The log line of a JSON body refused for memory, by the limit that refused it. */
+const jsonBodyRejected = (run: Pick<IntakeRun, "requestId">) => (reason: JsonBodyRefusal): void => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason);
+
 /**
  * 2. The body, by tier, then the rest of the request. It returns the rest's promise without
  * waiting for it, as the steps after it do, so no finished step keeps the body alive while the
@@ -199,6 +202,7 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     waitMs: cfg.requestBodyMs,
     ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
     onLargeBodyRejected: (reason) => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
+    onJsonBodyRejected: jsonBodyRejected(run),
   });
   const jsonReserve = budget.json;
   // The client's upload and its spool are REQUEST_BODY_MS's, not the pre phase's.
@@ -332,7 +336,7 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   let preferenceRefused = false;
   const take = (value: Json): ApiError | null => {
     if (run.lane !== null) {
-      const full = holdJsonParsed(run.answerShare, run.answerShare.jsonParsedBytes + jsonTextValues(value) * JSON_VALUE_PARSED_BYTES, key.workspaceId);
+      const full = holdJsonParsed(run.answerShare, run.answerShare.jsonParsedBytes + jsonTextValues(value) * JSON_VALUE_PARSED_BYTES, key.workspaceId, undefined, jsonBodyRejected(run));
       if (full !== null) return full;
     }
     const stated = isObject(value) && Object.hasOwn(value, "provider");
