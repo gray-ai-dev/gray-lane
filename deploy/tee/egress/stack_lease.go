@@ -293,6 +293,7 @@ func (o *stackOps) dropForLeaseLocked() {
 			o.wakeLocked()
 		}
 	}
+	o.left = nil
 	o.persistFirst = false
 }
 

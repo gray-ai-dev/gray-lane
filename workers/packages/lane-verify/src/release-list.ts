@@ -70,7 +70,7 @@
  * (`retirementProblem` keeps the entries).
  */
 import { bytesToLowerHex, ed25519PublicKey, ed25519Sign, ed25519Verify, jcsBytes, jcsText, lowerHexBytes, sha256BareHex, utf8Bytes } from "@gray/attest";
-import { get, isObject, parseSerde, parseStrict, type Json } from "@gray/json";
+import { get, isObject, parseSerde, parseStrict, type Json, type JsonObject } from "@gray/json";
 import { MAX_CREDENTIAL_LEASE_SECONDS } from "@gray/relay-connector/lease";
 import type { QuoteMeasurements } from "./attestation.ts";
 import {
@@ -81,6 +81,9 @@ import {
   type C8sCheckpointAnchor,
   type C8sTrustAnchorSet,
 } from "./c8s/index.ts";
+import type { FidesUpstreamAnchor } from "./fides/anchor.ts";
+import { parseSshPublicKey } from "./fides/sshsig.ts";
+import { FIDES_CVM_PROTOCOL } from "./fides/types.ts";
 import {
   RELEASE_FRESHNESS_DEFAULT_VALIDITY_SECONDS,
   checkReleaseFreshness,
@@ -127,6 +130,20 @@ const ATTESTED_UPSTREAM_KEYS: ReadonlySet<string> = new Set([
   "expected_front_door_workload",
   "retire_after",
 ]);
+const FIDES_UPSTREAM_KEYS: ReadonlySet<string> = new Set([
+  "protocol",
+  "id",
+  "trusted_hosts",
+  "owner_keys",
+  "min_allowlist_version",
+  "expected_weights",
+  "retire_after",
+]);
+const FIDES_WEIGHTS_KEYS: ReadonlySet<string> = new Set(["model", "revision", "manifest_sha256"]);
+const FIDES_MAX_OWNER_KEYS = 16;
+const FIDES_MAX_WEIGHTS = 64;
+/** A model or revision name: visible ASCII. */
+const VISIBLE_NAME = /^[\x21-\x7e]{1,256}$/;
 const ATTESTED_UPSTREAM_TA_IMAGE_KEYS: ReadonlySet<string> = new Set([
   "name",
   "mrtd",
@@ -146,8 +163,11 @@ export interface AttestedUpstreamTaImage {
   readonly launch_file_digest?: string;
 }
 
-/** One signed attested-upstream trust anchor carried under top-level `attested_upstreams`. */
-export interface AttestedUpstreamAnchor {
+/** One signed attested-upstream trust anchor carried under top-level `attested_upstreams`, by `protocol`. */
+export type AttestedUpstreamAnchor = C8sUpstreamAnchor | FidesUpstreamAnchor;
+
+/** An `attested_upstreams` entry whose `protocol` is `c8s/attest-lb/v1`. */
+export interface C8sUpstreamAnchor {
   readonly protocol: typeof C8S_ATTEST_LB_VERSION;
   readonly id: string;
   readonly cluster: string;
@@ -160,13 +180,18 @@ export interface AttestedUpstreamAnchor {
 }
 
 /** Converts a signed release-list `attested_upstreams` entry to a full C8s trust-anchor set. */
-export function attestedUpstreamTrustAnchor(anchor: AttestedUpstreamAnchor): C8sTrustAnchorSet {
+export function attestedUpstreamTrustAnchor(anchor: C8sUpstreamAnchor): C8sTrustAnchorSet {
   return attestedUpstreamToTrustAnchor(anchor);
 }
 
 /** Converts a signed release-list `attested_upstreams` entry to a C8s checkpoint anchor. */
-export function attestedUpstreamCheckpointAnchor(anchor: AttestedUpstreamAnchor): C8sCheckpointAnchor {
+export function attestedUpstreamCheckpointAnchor(anchor: C8sUpstreamAnchor): C8sCheckpointAnchor {
   return attestedUpstreamToCheckpointAnchor(anchor);
+}
+
+/** The anchors of the `c8s/attest-lb/v1` protocol among `anchors`. */
+export function c8sUpstreamAnchors(anchors: readonly AttestedUpstreamAnchor[]): C8sUpstreamAnchor[] {
+  return anchors.filter((anchor): anchor is C8sUpstreamAnchor => anchor.protocol === C8S_ATTEST_LB_VERSION);
 }
 
 /** S11a/S55: the public parts of a relay-stack compose, which every relay's token service checks against. */
@@ -628,6 +653,99 @@ function isValidOperatorKeysPem(pem: string): boolean {
   return true;
 }
 
+function parseTrustedHosts(value: Json | undefined, path: string, problems: ReleaseListProblem[]): string[] {
+  const trustedHosts: string[] = [];
+  if (!Array.isArray(value) || value.length === 0 || value.length > ATTESTED_UPSTREAM_MAX_HOSTS) {
+    problems.push({ path, message: `expected 1 to ${ATTESTED_UPSTREAM_MAX_HOSTS} trusted hostnames` });
+    return trustedHosts;
+  }
+  const seenHosts = new Set<string>();
+  for (let h = 0; h < value.length; h += 1) {
+    const host = value[h];
+    if (typeof host !== "string" || !isValidTrustedHost(host)) {
+      problems.push({ path: `${path}[${h}]`, message: "not a valid lower-case DNS hostname (no wildcards, ports, or IPv4 literals)" });
+      continue;
+    }
+    if (seenHosts.has(host)) {
+      problems.push({ path: `${path}[${h}]`, message: `duplicate trusted host "${host}"` });
+      continue;
+    }
+    seenHosts.add(host);
+    trustedHosts.push(host);
+  }
+  return trustedHosts;
+}
+
+function parseRetireAfter(value: Json | undefined, path: string, problems: ReleaseListProblem[]): bigint | null | undefined {
+  if (value === undefined || value === null) return value;
+  if (typeof value === "bigint" && value >= 0n) return value;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  problems.push({ path, message: "not Unix seconds (a non-negative integer) or null" });
+  return undefined;
+}
+
+/** The members only a `fides-cvm/v1` anchor has. What it returns is used only when `problems` did not grow. */
+function parseFidesMembers(
+  item: JsonObject,
+  path: string,
+  problems: ReleaseListProblem[],
+): Pick<FidesUpstreamAnchor, "owner_keys" | "min_allowlist_version" | "expected_weights"> {
+  const ownerKeys: string[] = [];
+  const keys = get(item, "owner_keys");
+  if (!Array.isArray(keys) || keys.length === 0 || keys.length > FIDES_MAX_OWNER_KEYS) {
+    problems.push({ path: `${path}.owner_keys`, message: `expected 1 to ${FIDES_MAX_OWNER_KEYS} OpenSSH public keys` });
+  } else {
+    keys.forEach((line, i) => {
+      if (typeof line !== "string" || !isSshPublicKeyLine(line)) {
+        problems.push({ path: `${path}.owner_keys[${i}]`, message: "not an OpenSSH Ed25519 or FIDO2 public key (type and base64, no comment)" });
+      } else if (ownerKeys.includes(line)) {
+        problems.push({ path: `${path}.owner_keys[${i}]`, message: "duplicate owner key" });
+      } else {
+        ownerKeys.push(line);
+      }
+    });
+  }
+
+  const rawVersion = get(item, "min_allowlist_version");
+  const minVersion = typeof rawVersion === "bigint" ? Number(rawVersion) : rawVersion;
+  if (typeof minVersion !== "number" || !Number.isSafeInteger(minVersion) || minVersion < 1) {
+    problems.push({ path: `${path}.min_allowlist_version`, message: "not a positive integer" });
+  }
+
+  const weights: FidesUpstreamAnchor["expected_weights"][number][] = [];
+  const builds = get(item, "expected_weights");
+  if (!Array.isArray(builds) || builds.length === 0 || builds.length > FIDES_MAX_WEIGHTS) {
+    problems.push({ path: `${path}.expected_weights`, message: `expected 1 to ${FIDES_MAX_WEIGHTS} model builds` });
+  } else {
+    builds.forEach((build, i) => {
+      const at = `${path}.expected_weights[${i}]`;
+      if (!isObject(build) || Object.keys(build).some((key) => !FIDES_WEIGHTS_KEYS.has(key))) {
+        problems.push({ path: at, message: "expected an object of model, revision and manifest_sha256" });
+        return;
+      }
+      const model = get(build, "model");
+      const revision = get(build, "revision");
+      const manifest = get(build, "manifest_sha256");
+      if (typeof model !== "string" || !VISIBLE_NAME.test(model)) problems.push({ path: `${at}.model`, message: "not a model name" });
+      else if (typeof revision !== "string" || !VISIBLE_NAME.test(revision)) problems.push({ path: `${at}.revision`, message: "not a revision" });
+      else if (typeof manifest !== "string" || !HASH_HEX.test(manifest)) problems.push({ path: `${at}.manifest_sha256`, message: "not 32 bytes as 64 lower-case hex characters" });
+      else if (weights.some((w) => w.model === model && w.revision === revision && w.manifest_sha256 === manifest)) problems.push({ path: at, message: "duplicate model build" });
+      else weights.push({ model, revision, manifest_sha256: manifest });
+    });
+  }
+  return { owner_keys: ownerKeys, min_allowlist_version: minVersion as number, expected_weights: weights };
+}
+
+function isSshPublicKeyLine(line: string): boolean {
+  if (!/^[a-z0-9@.-]+ [A-Za-z0-9+/]+={0,2}$/.test(line)) return false;
+  try {
+    parseSshPublicKey(line);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function parseAttestedUpstreams(value: Json | undefined, problems: ReleaseListProblem[]): AttestedUpstreamAnchor[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) {
@@ -649,14 +767,16 @@ function parseAttestedUpstreams(value: Json | undefined, problems: ReleaseListPr
       continue;
     }
     const before = problems.length;
+    const protocol = get(item, "protocol");
+    const fides = protocol === FIDES_CVM_PROTOCOL;
+    const members = fides ? FIDES_UPSTREAM_KEYS : ATTESTED_UPSTREAM_KEYS;
     for (const key of Object.keys(item)) {
-      if (!ATTESTED_UPSTREAM_KEYS.has(key)) {
+      if (!members.has(key)) {
         problems.push({ path: `${path}.${key}`, message: `unexpected member "${key}"` });
       }
     }
-    const protocol = get(item, "protocol");
-    if (protocol !== C8S_ATTEST_LB_VERSION) {
-      problems.push({ path: `${path}.protocol`, message: `expected ${C8S_ATTEST_LB_VERSION}` });
+    if (!fides && protocol !== C8S_ATTEST_LB_VERSION) {
+      problems.push({ path: `${path}.protocol`, message: `expected ${C8S_ATTEST_LB_VERSION} or ${FIDES_CVM_PROTOCOL}` });
     }
     const id = get(item, "id");
     if (typeof id !== "string" || !ATTESTED_UPSTREAM_ID.test(id)) {
@@ -665,6 +785,21 @@ function parseAttestedUpstreams(value: Json | undefined, problems: ReleaseListPr
       problems.push({ path: `${path}.id`, message: `duplicate attested upstream id "${id}"` });
     } else {
       seenIds.add(id);
+    }
+    const trustedHosts = parseTrustedHosts(get(item, "trusted_hosts"), `${path}.trusted_hosts`, problems);
+    const retireAfter = parseRetireAfter(get(item, "retire_after"), `${path}.retire_after`, problems);
+    if (fides) {
+      const rest = parseFidesMembers(item, path, problems);
+      if (problems.length === before) {
+        out.push({
+          protocol: FIDES_CVM_PROTOCOL,
+          id: id as string,
+          trusted_hosts: trustedHosts,
+          ...rest,
+          ...(retireAfter !== undefined ? { retire_after: retireAfter } : {}),
+        });
+      }
+      continue;
     }
     const cluster = get(item, "cluster");
     if (typeof cluster !== "string" || !RFC1123_LABEL.test(cluster)) {
@@ -677,27 +812,6 @@ function parseAttestedUpstreams(value: Json | undefined, problems: ReleaseListPr
       problems.push({ path: `${path}.genesis`, message: `duplicate attested upstream genesis "${genesis}"` });
     } else {
       seenGenesises.add(genesis);
-    }
-
-    const trustedHostsVal = get(item, "trusted_hosts");
-    const trustedHosts: string[] = [];
-    if (!Array.isArray(trustedHostsVal) || trustedHostsVal.length === 0 || trustedHostsVal.length > ATTESTED_UPSTREAM_MAX_HOSTS) {
-      problems.push({ path: `${path}.trusted_hosts`, message: `expected 1 to ${ATTESTED_UPSTREAM_MAX_HOSTS} trusted hostnames` });
-    } else {
-      const seenHosts = new Set<string>();
-      for (let h = 0; h < trustedHostsVal.length; h += 1) {
-        const host = trustedHostsVal[h];
-        if (typeof host !== "string" || !isValidTrustedHost(host)) {
-          problems.push({ path: `${path}.trusted_hosts[${h}]`, message: "not a valid lower-case DNS hostname (no wildcards, ports, or IPv4 literals)" });
-          continue;
-        }
-        if (seenHosts.has(host)) {
-          problems.push({ path: `${path}.trusted_hosts[${h}]`, message: `duplicate trusted host "${host}"` });
-          continue;
-        }
-        seenHosts.add(host);
-        trustedHosts.push(host);
-      }
     }
 
     const operatorKeysPem = get(item, "operator_keys_pem");
@@ -797,20 +911,6 @@ function parseAttestedUpstreams(value: Json | undefined, problems: ReleaseListPr
         path: `${path}.expected_front_door_workload`,
         message: "must be null or a non-empty string of at most 128 characters without control characters",
       });
-    }
-
-    const rawRetire = get(item, "retire_after");
-    let retireAfter: bigint | null | undefined;
-    if (rawRetire === undefined) {
-      retireAfter = undefined;
-    } else if (rawRetire === null) {
-      retireAfter = null;
-    } else if (typeof rawRetire === "bigint" && rawRetire >= 0n) {
-      retireAfter = rawRetire;
-    } else if (typeof rawRetire === "number" && Number.isSafeInteger(rawRetire) && rawRetire >= 0) {
-      retireAfter = BigInt(rawRetire);
-    } else {
-      problems.push({ path: `${path}.retire_after`, message: "not Unix seconds (a non-negative integer) or null" });
     }
 
     if (problems.length === before) {

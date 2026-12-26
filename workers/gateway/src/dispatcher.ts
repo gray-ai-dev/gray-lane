@@ -43,6 +43,7 @@ import type { Protocol } from "@gray/protocol";
 import { bodyTooLarge } from "./body.ts";
 import type { ShardChoice } from "./endpoints.ts";
 import {
+  attemptsSpent,
   canChooseAttempt,
   createFailoverState,
   isTerminalFailoverState,
@@ -365,6 +366,7 @@ export const ATTESTED_REFUSAL_SKIPS: ReadonlySet<string> = new Set([
   "attested_refuse_pin_mismatch",
   "attested_refuse_equivocated_quarantined",
   "attested_refuse_translation_unsupported",
+  "attested_cache_scope_unavailable",
 ]);
 
 /**
@@ -596,6 +598,8 @@ export class Tried {
   readonly passed = new Set<string>();
   /** Routes passed over for permit saturation (`label === "capacity"`) since the last failure. */
   readonly capacityPassed = new Set<string>();
+  /** Routes passed over strictly for non-cold permit saturation (`facts.why === "busy" && !facts.borrowing && facts.retryAfterMs == null`) since the last failure. */
+  readonly busyPassed = new Set<string>();
   /** Routes passed over because their Bedrock Converse encoder refused the request body (`bedrock_request_unsupported`) since the last failure. */
   readonly bedrockUnsupportedPassed = new Set<string>();
   /** First JSON pointer refused by the Bedrock Converse encoder since the last failure, or null. */
@@ -938,6 +942,8 @@ export interface PassFacts {
   readonly borrowing: boolean;
   readonly shard: ShardChoice | null;
   readonly why?: string;
+  /** Retry-After (ms) returned by the shard on refusal (non-null on `"busy"` means root storage is rebuilding, not saturation). */
+  readonly retryAfterMs?: number | null;
   /** The repeat goes to another shard (endpoints.ts `Acquired.elsewhere`, docs/request-path-availability.md M4). */
   readonly elsewhere?: boolean;
   /** Refused request parameter JSON pointer when `label === BEDROCK_REQUEST_UNSUPPORTED`. */
@@ -1303,7 +1309,7 @@ export class Dispatcher {
     return (
       (plan.lockOperatorOnDial ?? null) === null &&
       this.allowsOtherOperators() &&
-      this.tried.attempts + 1 < plan.retry.maxAttempts &&
+      !attemptsSpent(this.failover, 1) &&
       !this.tried.followedRefusal &&
       !this.tried.followedWork &&
       otherOperator(timeout, plan.scope) === null &&
@@ -1356,7 +1362,7 @@ export class Dispatcher {
           chosen.stop !== "client_left" &&
           chosen.stop !== "deadline" &&
           !this.hasNonDeclinedAttempt() &&
-          this.tried.attempts < this.plan.retry.maxAttempts &&
+          canChooseAttempt(this.failover) &&
           (this.tried.attempts === 0 || this.allowsOtherOperators())
         ) {
           const waited = await env.exhausted();
@@ -1687,6 +1693,10 @@ export class Dispatcher {
       }
       const latest = failed[0];
       if (latest === undefined) continue;
+      // Declines do not spend `maxAttempts`; what they add beyond it goes to relays not yet asked, never to another
+      // route of one that declined. That spends no bound, so it is no stop of its own ("attempts" would skip the wait
+      // and the early probe `nextAttempt` still owes a recovering route).
+      if (latest.sent.declined && tried.attempts >= plan.retry.maxAttempts) continue;
       const tries = tried.operators.get(operator);
       const repeats = { atOperator: tries?.repeats ?? 0, secondOpinions: tried.secondOpinions };
       const allowed = (outcome: Outcome) => sameOperator(outcome, plan.scope, plan.retry, plan.clientRetrying, repeats);
@@ -1810,7 +1820,10 @@ export class Dispatcher {
   pass(route: Route, label: string, facts: PassFacts = { borrowing: false, shard: null }): void {
     this.settlePassedIfInFlight();
     this.tried.passed.add(route.record.endpointId);
-    if (label === "capacity") this.tried.capacityPassed.add(route.record.endpointId);
+    if (label === "capacity") {
+      this.tried.capacityPassed.add(route.record.endpointId);
+      if (facts.why === "busy" && !facts.borrowing && facts.retryAfterMs == null) this.tried.busyPassed.add(route.record.endpointId);
+    }
     if (label === BEDROCK_REQUEST_UNSUPPORTED) {
       this.tried.bedrockUnsupportedPassed.add(route.record.endpointId);
       if (this.tried.bedrockUnsupportedParam === null && facts.param !== undefined) this.tried.bedrockUnsupportedParam = facts.param;
@@ -1866,6 +1879,33 @@ export class Dispatcher {
   }
 
   /**
+   * True when EVERY candidate route in `bandEndpointIds` was rejected strictly for non-cold permit `"busy"`
+   * with `retryAfterMs == null` (excluding root-rebuild faults), with zero attempts sent (neither vendor dials
+   * nor pre-dial relay declines), zero resting/open-circuit rejections, zero cold-borrowing or unanswered shard
+   * passes, and zero other non-busy skips.
+   */
+  allBandCandidatesBusy(bandEndpointIds: ReadonlySet<string>): boolean {
+    const t = this.tried;
+    if (bandEndpointIds.size === 0) return false;
+    if (t.attempts !== 0 || t.sent.length !== 0 || this.hasNonDeclinedAttempt()) return false;
+    if (
+      t.circuitPassed ||
+      t.coldPasses.length > 0 ||
+      t.quotePassed ||
+      t.attestedRefusedPassed ||
+      t.otherPassed ||
+      t.bedrockUnsupportedPassed.size > 0
+    ) {
+      return false;
+    }
+    if (t.busyPassed.size !== bandEndpointIds.size || t.passed.size !== bandEndpointIds.size) return false;
+    for (const id of bandEndpointIds) {
+      if (!t.busyPassed.has(id)) return false;
+    }
+    return true;
+  }
+
+  /**
    * Whether, before any attempt was sent, every route passed over was passed for its quote (`QUOTE_SKIPS`): withdrawn,
    * or priced above the request's admitted bound, with no route full, resting, left out for its circuit, refused for
    * attestation, or at a shard that did not answer. The request is then told the price changed (`noRouteError`), not
@@ -1913,7 +1953,7 @@ export class Dispatcher {
 
   coldPass(): ColdPass | null {
     const tried = this.tried;
-    if (this.hasNonDeclinedAttempt() || tried.attempts >= this.plan.retry.maxAttempts) return null;
+    if (this.hasNonDeclinedAttempt() || attemptsSpent(this.failover)) return null;
     return (
       tried.coldPasses.find(
         (c) =>
@@ -1934,6 +1974,7 @@ export class Dispatcher {
   repeatPass(cold: ColdPass): void {
     this.tried.passed.delete(cold.route.record.endpointId);
     this.tried.capacityPassed.delete(cold.route.record.endpointId);
+    this.tried.busyPassed.delete(cold.route.record.endpointId);
     const at = this.tried.coldPasses.indexOf(cold);
     if (at !== -1) this.tried.coldPasses.splice(at, 1);
     const pool = this.plan.accountPool(cold.route);
@@ -2214,6 +2255,7 @@ export class Dispatcher {
     tried.lastSkipPool = null;
     tried.circuitPassed = false;
     tried.capacityPassed.clear();
+    tried.busyPassed.clear();
     tried.bedrockUnsupportedPassed.clear();
     tried.bedrockUnsupportedParam = null;
     tried.quotePassed = false;

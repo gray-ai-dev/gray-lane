@@ -97,7 +97,7 @@ export type TranslatedApi = (typeof TRANSLATED_APIS)[number];
 
 /**
  * The published translations a `request.translated` may name (`declared_in`): the translation code and the ops it allows
- * on a translated body (@gray/lane `GRAY_LANE_TRANSLATION_V1` through `GRAY_LANE_TRANSLATION_V8`).
+ * on a translated body (@gray/lane `GRAY_LANE_TRANSLATION_V1` through `GRAY_LANE_TRANSLATION_V9`).
  * Each id is one translation's output, which never changes: the entry chooses via `@gray/lane`
  * `translationPolicyForRequest` (`v2` by default, `v3` for Responses requests with top-level `client_metadata`, `v4`
  * for Gemini requests carrying `role: "model"` `functionResponse`-only turns and Responses Codex tool shapes, `v5`
@@ -107,9 +107,10 @@ export type TranslatedApi = (typeof TRANSLATED_APIS)[number];
  * that accept `"none"`, `v7` for Responses freeform `custom` tools, Anthropic adaptive thinking on Claude 4.7+/5.x/
  * Fable/Mythos models, legacy Anthropic placeholder `max_tokens` preservation when reasoning budget >= 4096 and cap is
  * omitted, Chat leading-system / consecutive-user merging, and folding mid-turn system/developer messages into user
- * turns, `v8` for Anthropic Messages `thinking.display`, tool `defer_loading` / `eager_input_streaming`,
- * `messages[].role === "system"`, `tool_use.caller`, and `tool_result` `tool_reference` blocks), and a verifier
- * replays a receipt with the one it names and fails one that names an id it does not carry.
+ * turns, `v8` for Anthropic Messages `thinking.display` (`"summarized"` / `"omitted"` / `null`), tool `defer_loading` /
+ * `eager_input_streaming`, `messages[].role === "system"`, `tool_use.caller`, and `tool_result` `tool_reference`
+ * blocks, `v9` for Anthropic Messages `thinking.display: "updates"` and top-level `safeguards`), and a verifier replays a receipt with the one it
+ * names and fails one that names an id it does not carry.
  */
 export const TRANSLATION_POLICIES = Object.freeze([
   "gray-lane-translation-v1",
@@ -120,6 +121,7 @@ export const TRANSLATION_POLICIES = Object.freeze([
   "gray-lane-translation-v6",
   "gray-lane-translation-v7",
   "gray-lane-translation-v8",
+  "gray-lane-translation-v9",
 ] as const);
 
 export type TranslationPolicyId = (typeof TRANSLATION_POLICIES)[number];
@@ -1380,13 +1382,19 @@ export const stackResponseReturnedSchema = z
     }
   });
 
-/** The §7.5 verified form: a session carries every verification detail. */
+/**
+ * The §7.5 verified form: a session carries every verification detail, with optional per-request cache-scope echo digest
+ * and `sent_at`, the entry's Unix time in whole seconds when the request went to the attested machine. A reader holds
+ * `sent_at`, not the receipt's `served_at`, to the session's window, so an answer that outlasts the window still verifies.
+ */
 export const upstreamVerifiedSchema = z.object({
   type: z.literal(EVENT_UPSTREAM_VERIFIED),
   result: z.literal("verified"),
   required: z.boolean(),
   model_id: z.string(),
   session_id: hex32,
+  cache_scope_sha256: hex32.optional(),
+  sent_at: u64Schema.optional(),
 });
 
 /** The §7.5 failed form: `reason` instead of a session, plus the optional upstream label. */
@@ -1424,20 +1432,32 @@ export function responseReturnedEvent(hash: string): JsonObject {
   return { type: EVENT_RESPONSE_RETURNED, body_hash: hash };
 }
 
-/** §7.5 verified form: the event cites the content-addressed attested session (§8). */
+/**
+ * §7.5 verified form: the event cites the content-addressed attested session (§8), the optional verified cache-scope
+ * digest, and the optional `sent_at` (whole seconds, see `upstreamVerifiedSchema`).
+ */
 export function upstreamVerifiedEvent(input: {
   readonly modelId: string;
   readonly required: boolean;
   readonly sessionId: string;
+  readonly cacheScopeSha256?: string;
+  readonly sentAt?: bigint;
 }): JsonObject {
   if (!isLowerHexOf(input.sessionId, 32)) throw new Error("session_id is bare 64-hex (§8)");
-  return {
+  if (input.cacheScopeSha256 !== undefined && !isLowerHexOf(input.cacheScopeSha256, 32)) {
+    throw new Error("cache_scope_sha256 is bare 64-hex");
+  }
+  if (input.sentAt !== undefined && !isU64(input.sentAt)) throw new Error("sent_at is a u64 of whole seconds");
+  const event: JsonObject = {
     type: EVENT_UPSTREAM_VERIFIED,
     result: "verified",
     required: input.required,
     model_id: input.modelId,
     session_id: input.sessionId,
   };
+  if (input.cacheScopeSha256 !== undefined) setMember(event, "cache_scope_sha256", input.cacheScopeSha256);
+  if (input.sentAt !== undefined) setMember(event, "sent_at", input.sentAt);
+  return event;
 }
 
 /** §7.5 failed form: required verification failed or no enforceable binding existed. */

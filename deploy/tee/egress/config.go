@@ -51,14 +51,17 @@ const (
 
 	// -max-inflight-body-bytes bounds total request body bytes buffered concurrently across all paths (/route/,
 	// vendor, peer, control and relay-stack). Unset (0) it defaults to 128 MiB (capped to -memory-limit when set
-	// lower, or with -relay-listen to what -memory-limit leaves beside -stack-max-bytes and its headroom, and
-	// floored at max(-max-body-bytes, -route-max-body-bytes)).
+	// lower), with -relay-listen and -memory-limit to what the limit leaves beside -stack-max-bytes and its headroom, and
+	// is floored at max(-max-body-bytes, -route-max-body-bytes).
 	defaultMaxInflightBodyBytes = int64(128 << 20)
 	maxMaxInflightBodyBytes     = int64(1 << 30)
 
 	// -large-body-max-concurrent bounds how many HTTP request bodies larger than largeBodyThresholdBytes (4 MiB)
 	// may be held in flight concurrently per egress process across all paths. Bodies <= 4 MiB never consume a slot.
+	// Unset beside -relay-listen it is the stack's, the lane's own slots there (workers/gateway/src/lane/body-limits.ts
+	// STACK_LARGE_BODY_MAX_CONCURRENT): relays' kits hold that command to a body profile, which cannot name the flag.
 	defaultLargeBodyMaxConcurrent = 4
+	stackLargeBodyMaxConcurrent   = 8
 	minLargeBodyMaxConcurrent     = 1
 	maxLargeBodyMaxConcurrent     = 64
 
@@ -129,7 +132,7 @@ const (
 	// 32 MiB-body profile). Exact budget math:
 	//   - 4 MiB compose.stack.yaml: 192 MiB stack + 32 MiB headroom + 64 MiB default inflight = 288 MiB limit.
 	//   - 32 MiB stack profile (-max-body-bytes 33554432 -stack-max-bytes 335544320 -memory-limit 536870912):
-	//     320 MiB stack + 32 MiB headroom + 128 MiB default inflight = 480 MiB <= 512 MiB limit.
+	//     320 MiB stack + 32 MiB headroom + 160 MiB default inflight = 512 MiB limit.
 	//   - 32 MiB entry profile (-max-body-bytes 33554432 -route-max-body-bytes 67108864
 	//     -max-inflight-body-bytes 402653184 -memory-limit 536870912): 384 MiB inflight + 128 MiB runtime = 512 MiB.
 	stackMemoryHeadroomCap = int64(32 << 20)
@@ -295,6 +298,9 @@ type config struct {
 	// PUT /v1/attested/pins, GET /attested/attest/<host>/<path>, and /attested/<id>/<path> over WebPKI + leaf-pinned
 	// TLS 1.3. Off, those paths are refused as unknown routes. Entry-only: validate refuses it beside -relay-listen.
 	attestedUpstreams bool
+	// fidesUpstreams turns on the fides-cvm/v1 upstreams on the unix socket (fides_tunnel.go): PUT /v1/fides/pins and
+	// /fides/. Off, those paths are refused as unknown routes. Entry-only, as attestedUpstreams.
+	fidesUpstreams bool
 	// routeDenySuffixes are the deployment's own zones (-route-deny-suffix): no row's host may be one of them or under
 	// one, so no row points back at Gray. They need -routes.
 	routeDenySuffixes []string
@@ -302,8 +308,7 @@ type config struct {
 	// through routeBodyBytes. It needs -routes.
 	routeMaxBodyBytes int64
 	// maxInflightBodyBytes bounds the sum of all request bodies held in memory at once (-max-inflight-body-bytes);
-	// 0 selects the default (128 MiB, capped to -memory-limit when lower, floored at largestBodyBytes). Read it
-	// through inflightBodyBudget.
+	// 0 selects the default: read it through inflightBodyBudget.
 	maxInflightBodyBytes int64
 	// largeBodyMaxConcurrent caps concurrently in-flight request bodies larger than 4 MiB (-large-body-max-concurrent).
 	largeBodyMaxConcurrent int
@@ -379,8 +384,9 @@ func (c config) largestBodyBytes() int64 {
 // inflightBodyBudget is the global cap on concurrently buffered request bodies across all paths.
 // When -max-inflight-body-bytes is unset (0), it defaults to 128 MiB, capped to -memory-limit
 // when that is lower, and floored at largestBodyBytes so at least one legal request always fits.
-// With -relay-listen the default is also capped to what -memory-limit leaves beside the stack
-// budget and its headroom (stackMemoryBytes), so the unset flag never adds up past the limit.
+// With -relay-listen and -memory-limit the default is what the limit leaves beside the stack budget and its headroom
+// (stackMemoryBytes), so the unset flag adds up to the limit and never past it. The 32 MiB body profile gets 160 MiB:
+// the 128 MiB of bodies its lane holds (STACK_JSON_HELD_MAX_BYTES) and room for what a registration and the relay add.
 func (c config) inflightBodyBudget() int64 {
 	if c.maxInflightBodyBytes > 0 {
 		return c.maxInflightBodyBytes
@@ -390,7 +396,7 @@ func (c config) inflightBodyBudget() int64 {
 		budget = c.memoryLimit
 	}
 	if c.relayListen != "" && c.memoryLimit > 0 {
-		budget = min(budget, c.memoryLimit-c.stackMemoryBytes())
+		budget = min(c.memoryLimit-c.stackMemoryBytes(), maxMaxInflightBodyBytes)
 	}
 	return max(budget, c.largestBodyBytes())
 }
@@ -448,9 +454,10 @@ func parseConfig(args []string, out io.Writer) (config, error) {
 	fs.BoolVar(&cfg.loginEnforceWholeValuePlaceholders, "login-enforce-whole-value-placeholders", cfg.loginEnforceWholeValuePlaceholders, "refuse non-whole-value login placeholders with 422 login_placeholder_not_whole_value (false: observe mode with alert logs; ceiling 2026-12-18)")
 	fs.BoolVar(&cfg.routes, "routes", cfg.routes, "serve the endpoint routes on the unix socket: /route/<id>/<path> to the host the pushed table names (an entry only; not with -relay-listen)")
 	fs.BoolVar(&cfg.attestedUpstreams, "attested-upstreams", cfg.attestedUpstreams, "serve attested external upstreams on the unix socket: /v1/attested/pins, /attested/attest/, and leaf-pinned /attested/<id>/<path> (an entry only; not with -relay-listen)")
-	fs.Var((*suffixList)(&cfg.routeDenySuffixes), "route-deny-suffix", "a zone no route or attested-upstream row's host may be or be under; repeatable or comma-separated (needs -routes or -attested-upstreams)")
+	fs.BoolVar(&cfg.fidesUpstreams, "fides-upstreams", cfg.fidesUpstreams, "serve fides-cvm/v1 upstreams on the unix socket: /v1/fides/pins, /fides/attest/, and /fides/<id>/v1/chat/completions over tunnels to pinned machines (an entry only; not with -relay-listen)")
+	fs.Var((*suffixList)(&cfg.routeDenySuffixes), "route-deny-suffix", "a zone no route or attested-upstream row's host may be or be under; repeatable or comma-separated (needs -routes, -attested-upstreams or -fides-upstreams)")
 	fs.Int64Var(&cfg.routeMaxBodyBytes, "route-max-body-bytes", cfg.routeMaxBodyBytes, "largest /route/ request body accepted, in bytes (0: -max-body-bytes; needs -routes)")
-	fs.Int64Var(&cfg.maxInflightBodyBytes, "max-inflight-body-bytes", cfg.maxInflightBodyBytes, "most request body bytes held across all in-flight requests at once (0: 128 MiB, bounded by -memory-limit)")
+	fs.Int64Var(&cfg.maxInflightBodyBytes, "max-inflight-body-bytes", cfg.maxInflightBodyBytes, "most request body bytes held across all in-flight requests at once (0: 128 MiB bounded by -memory-limit; with -relay-listen what -memory-limit leaves)")
 	fs.IntVar(&cfg.largeBodyMaxConcurrent, "large-body-max-concurrent", cfg.largeBodyMaxConcurrent, "most in-flight vendor and peer request bodies larger than 4 MiB held concurrently")
 	fs.IntVar(&cfg.routeLargeBodyMaxConcurrent, "route-large-body-max-concurrent", cfg.routeLargeBodyMaxConcurrent, "most in-flight /route/ request bodies larger than 4 MiB held concurrently, apart from -large-body-max-concurrent")
 	addExtraRootCAFlag(fs, &cfg)
@@ -459,6 +466,13 @@ func parseConfig(args []string, out io.Writer) (config, error) {
 	}
 	if fs.NArg() != 0 {
 		return config{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if cfg.relayListen != "" {
+		named := false
+		fs.Visit(func(f *flag.Flag) { named = named || f.Name == "large-body-max-concurrent" })
+		if !named {
+			cfg.largeBodyMaxConcurrent = stackLargeBodyMaxConcurrent
+		}
 	}
 	if err := cfg.validate(); err != nil {
 		return config{}, err
@@ -572,8 +586,11 @@ func (c config) validate() error {
 	if c.attestedUpstreams && c.relayListen != "" {
 		return errors.New("attested-upstreams and relay-listen exclude each other: attested upstreams are an entry's")
 	}
-	if len(c.routeDenySuffixes) != 0 && !c.routes && !c.attestedUpstreams {
-		return errors.New("route-deny-suffix needs -routes or -attested-upstreams")
+	if c.fidesUpstreams && c.relayListen != "" {
+		return errors.New("fides-upstreams and relay-listen exclude each other: attested upstreams are an entry's")
+	}
+	if len(c.routeDenySuffixes) != 0 && !c.routes && !c.attestedUpstreams && !c.fidesUpstreams {
+		return errors.New("route-deny-suffix needs -routes, -attested-upstreams or -fides-upstreams")
 	}
 	if c.routeMaxBodyBytes != 0 {
 		if !c.routes {

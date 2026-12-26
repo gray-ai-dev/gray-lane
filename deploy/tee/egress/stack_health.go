@@ -85,12 +85,23 @@ type stackHealth struct {
 	// tableHashes and tableCredGens are the account table's credentials and generations by account (S15), for S40's credential-change clear.
 	tableHashes   map[string][]string
 	tableCredGens map[string][]uint64
+	// table is the account table by account id, and proxyRests the counts and rests of accounts whose proxy fails
+	// (stack_proxy_rest.go). checkProxy tries a proxy to a vendor's host, and afterFunc arms it: attachStack and
+	// newStack set them.
+	table      map[string]stackAccount
+	proxyRests map[string]*proxyRest
+	// groups are the table's account ids by vendor and model, and groupLooks counts the accounts looked at in them, which
+	// a test holds to the groups' size.
+	groups     map[proxyGroup][]string
+	groupLooks int
+	checkProxy func(spec *egressSpec, vendor string) bool
+	afterFunc  func(time.Duration, func()) *time.Timer
 }
 
 func newStackHealth(now func() time.Time) *stackHealth {
 	return &stackHealth{now: now, startedMS: now().UnixMilli(), mode: coolingOff, accounts: map[string]*accountHealth{},
 		entries: map[coolingKey]*coolingEntry{}, auth: map[string]*accountAuthState{}, modelPerAccount: map[string]int{},
-		tableHashes: map[string][]string{}, tableCredGens: map[string][]uint64{}, clientHours: map[string]clientHours{}}
+		tableHashes: map[string][]string{}, tableCredGens: map[string][]uint64{}, table: map[string]stackAccount{}, clientHours: map[string]clientHours{}, proxyRests: map[string]*proxyRest{}}
 }
 
 // accountHealth is one account's attempts in flight, their peak per minute, and its latest windows by key.
@@ -176,6 +187,7 @@ func (h *stackHealth) observe(o stackObservation) (full bool) {
 	}
 	var eff authEffect
 	full, eff = h.runRulesLocked(o, caps, now)
+	h.proxyAnsweredLocked(o.account, o.dispatchedAt, now)
 	h.mu.Unlock()
 	if eff.any() {
 		h.dispatchAuthEffects([]authEffect{eff})
@@ -328,6 +340,17 @@ func (h *stackHealth) snapshot(tableIDs []string) stackHealthDocument {
 		}
 		byAccount[key.account] = append(byAccount[key.account], c)
 	}
+	for id, r := range h.proxyRests {
+		if !restingLocked(r, h.now().UnixMilli()) {
+			continue
+		}
+		e := r.entry
+		rest := stackHealthCooling{Kind: e.kind, UntilMS: e.until(), RuleID: e.ruleID, Class: e.class, VendorCode: e.vendorCode, SetMS: e.setMS,
+			Gen: e.gen, Observed: e.observed, Clears: e.clears.words()}
+		// First, and within S42's bound of a report: past it the last model's entry is left out.
+		byAccount[id] = slices.Insert(byAccount[id], 0, rest)
+		byAccount[id] = byAccount[id][:min(len(byAccount[id]), stackCoolingAccountMax)]
+	}
 	minute := floorMinute(nowMS)
 	for _, id := range ids {
 		entry := stackHealthEntry{AccountID: id, Cooling: byAccount[id], Windows: []stackWindow{},
@@ -467,12 +490,14 @@ func (s *server) serveCooling(rec *responseRecorder, r *http.Request, entry *req
 	rec.WriteHeader(http.StatusNoContent)
 }
 
-// tableChanged takes a new account table (S40's credential-change clear); returns any post-unlock auth effects.
-func (h *stackHealth) tableChanged(hashes map[string][]string, credGens map[string][]uint64) []authEffect {
+// tableChanged takes a new account table (S40's credential-change clear, and the proxies of stack_proxy_rest.go); returns
+// any post-unlock auth effects.
+func (h *stackHealth) tableChanged(accounts map[string]stackAccount) []authEffect {
 	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.tableChangedLocked(hashes, credGens, now)
+	h.proxyTableLocked(accounts)
+	return h.tableChangedLocked(accountHashes(accounts), accountCredGens(accounts), now)
 }
 
 // accountHashes groups an account table's credentials by account, each account's sorted.

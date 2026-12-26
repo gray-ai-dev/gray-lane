@@ -321,8 +321,11 @@ export interface PeerVerifier {
   defaultList(): Promise<PeerReleaseList>;
   /** The list read again now, or null when the held copy was read within LIST_REREAD_MS; throws when it cannot be had. */
   reread?(verified?: PeerReleaseList): Promise<PeerReleaseList | null>;
-  /** A quote verifier whose collateral is the bridge's; `unavailable` says whether a fetch failed during the check. */
-  quoteVerifier(): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean };
+  /**
+   * A quote verifier whose collateral is the bridge's; `unavailable` says whether a fetch failed during the check, and
+   * `onCollateral`, when given, is told the collateral each quote is checked with.
+   */
+  quoteVerifier(onCollateral?: (collateral: Collateral) => void): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean };
 }
 
 /** What a hello's report verified to: the entry's keyset digest, its receipt key and how long it may stay. */
@@ -746,14 +749,16 @@ export class BridgePeerVerifier implements PeerVerifier {
     return entry.read;
   }
 
-  quoteVerifier(): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean } {
+  quoteVerifier(onCollateral?: (collateral: Collateral) => void): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean } {
     let unavailable = false;
     const verifier = collateralQuoteVerifier({
       collateral: async (quote) => {
         const key = quoteCollateralKey(quote);
         if (key === null) throw new Error("the quote carries no PCK chain to look its collateral up by");
         try {
-          return collateralWithChain(await this.#collateralOf(key.fmspc, key.ca), key.chain);
+          const collateral = collateralWithChain(await this.#collateralOf(key.fmspc, key.ca), key.chain);
+          onCollateral?.(collateral);
+          return collateral;
         } catch (error) {
           unavailable = true;
           throw error;

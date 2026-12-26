@@ -100,7 +100,7 @@ export type MediaRead =
       readonly supplierFailure: "timeout" | "upstream_error" | "invalid_response" | null;
       readonly upstreamMayStillWork: boolean;
     }
-  | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly upstreamAlive?: boolean }
+  | { readonly kind: "client_left"; readonly why: string; readonly received: number; readonly began: boolean; readonly upstreamAlive?: boolean }
   /**
    * The model refused the request for its content (@gray/media `ModelRefused`): 400
    * `provider_request_rejected` naming its reason, not charged, the attempt neither for nor against the
@@ -458,6 +458,8 @@ abstract class Relay implements MediaAnswer {
     const { presence, clock } = this.o;
     for (;;) {
       const draining = presence.at !== null;
+      // A client that left before a byte of the answer came: nothing more is read, and nothing is charged.
+      if (draining && !this.upstream.answerBegan) return this.left("client_left_unread");
       const drainEnd = draining ? presence.at! + this.o.drainMs : Number.POSITIVE_INFINITY;
       if (draining && clock() >= drainEnd) return this.left("client_left_unread");
       const until = draining ? Math.min(this.o.deadline, drainEnd) : this.o.deadline;
@@ -495,7 +497,7 @@ abstract class Relay implements MediaAnswer {
       this.lastProgressAfterLeaveAt !== null &&
       livenessBound > 0 &&
       this.o.clock() - this.lastProgressAfterLeaveAt <= livenessBound;
-    return { kind: "client_left", why, received: this.received, upstreamAlive };
+    return { kind: "client_left", why, received: this.received, began: this.upstream.answerBegan, upstreamAlive };
   }
 
   /** Drops buffered output bytes once the client is gone: the upstream is still read and checked, never buffered. */
@@ -965,6 +967,8 @@ export class SsePassAnswer extends Relay {
   /** `count`: the images the stream delivered, read once `billed` passed it (`MediaRead.deliveredImages`). */
   constructor(o: MediaAnswerInput, event: (type: string, data: Json) => boolean, billed: () => Billed, count?: () => number | undefined) {
     super(o);
+    // Comments, pings and blank lines are keep-alives: `endEvent` and `data` say when the answer began.
+    this.upstream.tellsBegin();
     this.event = event;
     this.billed = billed;
     this.count = count;
@@ -1022,16 +1026,17 @@ export class SsePassAnswer extends Relay {
       bytes = bytes.subarray(at);
     }
     this.scanOf().write(bytes);
-    // R2: advance liveness mid-event only for substantial non-whitespace streaming data (not SSE comments,
-    // blank lines, whitespace data, or ping events).
+    // R2: an event still arriving begins the answer, and advances liveness, only by substantial non-whitespace
+    // streaming data (not SSE comments, blank lines, whitespace data, or ping events).
     if (
-      this.wasGoneForChunk &&
+      (this.wasGoneForChunk || !this.upstream.answerBegan) &&
       hasNonWhitespaceTextBytes(bytes) &&
       this.scan !== null &&
       this.scan.valueBytes >= 64 &&
       String.fromCharCode(...this.name) !== "ping"
     ) {
-      this.markProgressAfterLeave();
+      this.upstream.begin();
+      if (this.wasGoneForChunk) this.markProgressAfterLeave();
     }
   }
 
@@ -1070,6 +1075,7 @@ export class SsePassAnswer extends Relay {
     }
     if (data === undefined) {
       // The sentinel ends its answer.
+      this.upstream.begin();
       this.events += 1;
       this.eventStart = null;
       this.holdFrom ??= offset;
@@ -1078,6 +1084,7 @@ export class SsePassAnswer extends Relay {
     const type = textOf(memberOf(data, "type")) ?? named;
     // The provider's own error in a stream it began: the answer failed, and is not charged.
     if (type === "error") throw new ApiError(502, "upstream_error");
+    if (type !== "ping") this.upstream.begin();
     // R2: SSE comments, blank lines, ping events, and whitespace-only text deltas do NOT mark upstream alive.
     if (this.wasGoneForChunk && type !== "ping") {
       const delta = type === "transcript.text.delta" ? textOf(memberOf(data, "delta")) : undefined;

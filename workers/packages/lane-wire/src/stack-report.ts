@@ -13,9 +13,11 @@ import {
   STACK_CREDENTIAL_TYPES,
   STACK_LOGIN_BY,
   STACK_LOGIN_CODES,
+  STACK_AUTH_REFUSALS,
   STACK_VENDOR_ERRORS,
   STACK_RENEWAL_RESULTS,
   STACK_CONFIRM_RESULTS,
+  type StackAuthRefusal,
   type StackVendorError,
   type StackRenewalResult,
   type StackConfirmResult,
@@ -290,6 +292,8 @@ export const stackReportLoginSchema = z
     renewals: z.array(z.object({ result: z.enum(STACK_RENEWAL_RESULTS), status: httpStatus.nullable(), hour_ms: hour }).strict()).min(1).max(2).optional(),
     /** How egress's last test of the access token after a 401 ended. Absent when none, and from older VMs. */
     confirm_test: z.object({ result: z.enum(STACK_CONFIRM_RESULTS), status: httpStatus.nullable(), hour_ms: hour }).strict().optional(),
+    /** What the vendor's last 401 of the access token in use said of it, or a 403 that calls it revoked, until a new one came. Absent when none, and from older VMs. */
+    auth_refusal: z.enum(STACK_AUTH_REFUSALS).optional(),
   })
   .strict();
 
@@ -533,6 +537,7 @@ export interface StackReportLogin {
   readonly lost_answers?: number;
   readonly renewals?: readonly StackVendorCall<StackRenewalResult>[];
   readonly confirm_test?: StackVendorCall<StackConfirmResult>;
+  readonly auth_refusal?: StackAuthRefusal;
 }
 /** How one call of egress's to the vendor's token endpoint, or its test of a token, ended. */
 export interface StackVendorCall<R> {

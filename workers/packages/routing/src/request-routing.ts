@@ -8,6 +8,7 @@ import {
 } from "@gray/attest/price-guard";
 import { STOPS, type Stop } from "@gray/errors/stops";
 import { asBool, asF64, asStr, asU64, get, isArray, isObject, type Json, type JsonObject } from "@gray/json";
+import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import type { ModeSource } from "./params.ts";
 import { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type Constraint, type MetricSource, type Preset, type RequestedSort, type SessionRedraw, type TtftPercentile } from "./utility-types.ts";
 
@@ -44,6 +45,12 @@ export interface RoutingPreferenceSummary {
   readonly max_price_set: boolean;
   readonly allow_fallbacks: boolean;
   readonly affinity_mode: AffinityMode;
+  /**
+   * True when the customer explicitly pinned or ordered routes (`only`, `order`, `model@<ref>`, key/workspace-level
+   * `only`, or `ignore` leaving a single supplier), excluding Gray's own model checks (2026-12-23 anti-griefing).
+   * Absent when false and in records written before this field.
+   */
+  readonly pinned?: boolean;
 }
 
 /**
@@ -331,6 +338,12 @@ export interface RoutingSkippedCandidate {
   readonly reason: RoutingSkipReason;
   /** Underlying gateway skip or shard refusal label (e.g. `busy`, `unanswered`, `price_above_bound`, `resting`). */
   readonly detail: string;
+  /**
+   * Skipped route's exact protocol (`route.protocol`, Rule 3) on `resting`, `breaker_open`, and
+   * `breaker_recovering` skips so translated skips bucket onto the skipped route's exact `offerKey`.
+   * Absent on other skip details and records written before this field.
+   */
+  readonly protocol?: Protocol;
 }
 
 /** Closed post-choice dispatch step where a candidate was passed over without sending an attempt (`OpsRequestRouting.dispatch_skip`). */
@@ -598,12 +611,13 @@ const candidates: Read<RoutingCandidate[]> = (v) => {
 const MAX_SKIPPED = 32;
 
 const skippedCandidate: Read<RoutingSkippedCandidate> = (v) => {
-  const o = object(v, ["endpoint_id", "reason", "detail"]);
+  const o = object(v, ["endpoint_id", "reason", "detail"], ["protocol"]);
   const endpoint_id = text(at(o, "endpoint_id"));
   const reason = word(ROUTING_SKIP_REASONS)(at(o, "reason"));
   const detail = text(at(o, "detail"));
   if (endpoint_id.length === 0 || endpoint_id.length > 256 || detail.length === 0 || detail.length > 128) fail();
-  return { endpoint_id, reason, detail };
+  const protocol = Object.hasOwn(o, "protocol") ? word(PROTOCOLS)(at(o, "protocol")) : undefined;
+  return { endpoint_id, reason, detail, ...(protocol === undefined ? {} : { protocol }) };
 };
 
 const skippedCandidates: Read<RoutingSkippedCandidate[]> = (v) => {
@@ -663,7 +677,7 @@ const preferenceLen: Read<number> = (v) => {
 };
 
 const preferenceSummary: Read<RoutingPreferenceSummary> = (v) => {
-  const o = object(v, ["sources", "order_len", "only_len", "ignore_len", "sort", "max_price_set", "allow_fallbacks", "affinity_mode"]);
+  const o = object(v, ["sources", "order_len", "only_len", "ignore_len", "sort", "max_price_set", "allow_fallbacks", "affinity_mode"], ["pinned"]);
   const sources = list(word(LEVELS))(at(o, "sources"));
   if (sources.length > LEVELS.length || new Set(sources).size !== sources.length) fail();
   return {
@@ -675,6 +689,7 @@ const preferenceSummary: Read<RoutingPreferenceSummary> = (v) => {
     max_price_set: flag(at(o, "max_price_set")),
     allow_fallbacks: flag(at(o, "allow_fallbacks")),
     affinity_mode: word(AFFINITY_MODES)(at(o, "affinity_mode")),
+    ...(Object.hasOwn(o, "pinned") ? { pinned: flag(at(o, "pinned")) } : {}),
   };
 };
 

@@ -54,6 +54,7 @@ import {
   hasTranslationV6Features,
   hasTranslationV7Features,
   hasTranslationV8Features,
+  hasTranslationV9Features,
   Refusal,
   translateRequest,
   translateRequestV1,
@@ -63,6 +64,7 @@ import {
   translateRequestV5,
   translateRequestV6,
   translateRequestV7,
+  translateRequestV8,
 } from "@gray/protocol";
 import {
   TRANSLATED_APIS,
@@ -167,6 +169,15 @@ export const GRAY_LANE_TRANSLATION_V8_ID = "gray-lane-translation-v8" as const;
 if (GRAY_LANE_TRANSLATION_V8.id !== GRAY_LANE_TRANSLATION_V8_ID) throw new Error("gray-lane-translation-v8's id");
 
 /**
+ * `gray-lane-translation-v9`: v1's ops on the translated body, signed for requests only v9 translates: Anthropic
+ * Messages `thinking.display: "updates"` (interactive Claude Code 2.1.x), dropped and declared as `thinking_display`, and
+ * top-level `safeguards` of type `dangerous_tool_use` (Claude Code's auto mode), dropped whole and declared as `safeguards`.
+ */
+export const GRAY_LANE_TRANSLATION_V9: LaneRewritePolicy = validateRewritePolicy({ id: "gray-lane-translation-v9", version: 9, protocols: TRANSLATED_BODY_RULES });
+export const GRAY_LANE_TRANSLATION_V9_ID = "gray-lane-translation-v9" as const;
+if (GRAY_LANE_TRANSLATION_V9.id !== GRAY_LANE_TRANSLATION_V9_ID) throw new Error("gray-lane-translation-v9's id");
+
+/**
  * Default translation policy the entry signs for requests using none of the v3, v4 or v5 additions
  * (keeping v2 receipts byte-identical for `gray-lane-verify` 1.6.0–1.11.0). Use {@link translationPolicyForRequest}
  * when signing a request so v3/v4/v5 shapes select their respective policies.
@@ -199,6 +210,9 @@ export function translationPolicyForRequest(
   readonly id: TranslationPolicyId;
   readonly policy: LaneRewritePolicy;
 } {
+  if (hasTranslationV9Features(from, clientBody)) {
+    return { id: GRAY_LANE_TRANSLATION_V9_ID, policy: GRAY_LANE_TRANSLATION_V9 };
+  }
   if (hasTranslationV8Features(from, clientBody)) {
     return { id: GRAY_LANE_TRANSLATION_V8_ID, policy: GRAY_LANE_TRANSLATION_V8 };
   }
@@ -281,7 +295,8 @@ const TRANSLATIONS: Readonly<Record<TranslationPolicyId, Translation>> = {
   "gray-lane-translation-v5": { policy: GRAY_LANE_TRANSLATION_V5, geminiPath: geminiPathOf, translate: translateRequestV5, applyOutputCap },
   "gray-lane-translation-v6": { policy: GRAY_LANE_TRANSLATION_V6, geminiPath: geminiPathOf, translate: translateRequestV6, applyOutputCap },
   "gray-lane-translation-v7": { policy: GRAY_LANE_TRANSLATION_V7, geminiPath: geminiPathOf, translate: translateRequestV7, applyOutputCap },
-  "gray-lane-translation-v8": { policy: GRAY_LANE_TRANSLATION_V8, geminiPath: geminiPathOf, translate: translateRequest, applyOutputCap },
+  "gray-lane-translation-v8": { policy: GRAY_LANE_TRANSLATION_V8, geminiPath: geminiPathOf, translate: translateRequestV8, applyOutputCap },
+  "gray-lane-translation-v9": { policy: GRAY_LANE_TRANSLATION_V9, geminiPath: geminiPathOf, translate: translateRequest, applyOutputCap },
 };
 for (const id of TRANSLATION_POLICIES) if (TRANSLATIONS[id]?.policy.id !== id) throw new Error(`${id} has no translation`);
 

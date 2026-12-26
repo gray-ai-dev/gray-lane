@@ -48,6 +48,9 @@ import { BridgeWireError } from "./error.ts";
  * (background.ts). Neither is on a request path, and neither ends at an object: the bridge reads the lists' public origin
  * and Intel PCS (or a PCCS).
  *
+ * `attest.gpu_collateral` (gpu-collateral.ts) is an entry's read of NVIDIA's GPU collateral (RIMs and OCSP answers) for a
+ * `fides-cvm/v1` machine it verifies. It is an entry's only, and the bridge reads two fixed NVIDIA addresses.
+ *
  * `lane.acme_failed` (lane-acme.ts) is a lane VM's report that its boot's certificate order failed: the bridge writes it
  * to its log for operators and keeps nothing. Its target is the app (`lane/<app id>`).
  *
@@ -121,6 +124,7 @@ export const BRIDGE_OPS = [
   "stack.instance",
   "release.lists",
   "attest.collateral",
+  "attest.gpu_collateral",
   "lane.acme_failed",
   "lane.alert",
   "ticket.use",
@@ -139,7 +143,10 @@ export const BRIDGE_OPS = [
   "debt.mode",
   "sessions.put",
   "sessions.get",
+  "evidence.put",
+  "evidence.get",
   "attested.floor_advance",
+  "attested.allowlist_advance",
   "attested.floor_read",
   "attested.floor_lift_quarantine",
 ] as const;
@@ -180,6 +187,7 @@ export const BRIDGE_METHODS: Readonly<Record<BridgeOp, "GET" | "POST">> = Object
   "stack.instance": "POST",
   "release.lists": "POST",
   "attest.collateral": "POST",
+  "attest.gpu_collateral": "POST",
   "lane.acme_failed": "POST",
   "lane.alert": "POST",
   "ticket.use": "POST",
@@ -198,7 +206,10 @@ export const BRIDGE_METHODS: Readonly<Record<BridgeOp, "GET" | "POST">> = Object
   "debt.mode": "POST",
   "sessions.put": "POST",
   "sessions.get": "POST",
+  "evidence.put": "POST",
+  "evidence.get": "POST",
   "attested.floor_advance": "POST",
+  "attested.allowlist_advance": "POST",
   "attested.floor_read": "POST",
   "attested.floor_lift_quarantine": "POST",
 });
@@ -237,6 +248,7 @@ export const BRIDGE_PATHS: Readonly<Record<BridgeOp, string>> = Object.freeze({
   "stack.instance": "/v1/lane-bridge/stack/instance",
   "release.lists": "/v1/lane-bridge/release/lists",
   "attest.collateral": "/v1/lane-bridge/attest/collateral",
+  "attest.gpu_collateral": "/v1/lane-bridge/attest/gpu-collateral",
   "lane.acme_failed": "/v1/lane-bridge/lane/acme-failed",
   "lane.alert": "/v1/lane-bridge/lane/alert",
   "ticket.use": "/v1/lane-bridge/ticket/use",
@@ -255,7 +267,10 @@ export const BRIDGE_PATHS: Readonly<Record<BridgeOp, string>> = Object.freeze({
   "debt.mode": "/v1/lane-bridge/debt/mode",
   "sessions.put": "/v1/lane-bridge/sessions/put",
   "sessions.get": "/v1/lane-bridge/sessions/get",
+  "evidence.put": "/v1/lane-bridge/evidence/put",
+  "evidence.get": "/v1/lane-bridge/evidence/get",
   "attested.floor_advance": "/v1/lane-bridge/attested/floor-advance",
+  "attested.allowlist_advance": "/v1/lane-bridge/attested/allowlist-advance",
   "attested.floor_read": "/v1/lane-bridge/attested/floor-read",
   "attested.floor_lift_quarantine": "/v1/lane-bridge/attested/floor-lift-quarantine",
 });

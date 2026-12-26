@@ -115,8 +115,8 @@ function stackEgressCommand(maxBodyBytes: string, stackMaxBytes: string, memoryL
  *   so their pull-token service refuses any other (app_compose_refused) until the relay upgrades its kit.
  * - `32mib`: the layout Gray's tooling renders since 2026-12-14 (deploy/tee/compose.stack.yaml; release profile min_kit
  *   1.12.0, the first kit that accepts it). Lane parses (Tier A) up to 8 MiB and reads raw bodies (Tier B) up to 32 MiB, egress takes 32 MiB bodies
- *   (`maxMaxBodyBytes`, the most it takes), with a 320 MiB stack budget and a 512 MiB soft limit: 320 + 32 + 128 MiB of
- *   in-flight bodies = 480 MiB (config.go's budget math). The relay container learns nothing from the compose: the lane
+ *   (`maxMaxBodyBytes`, the most it takes), with a 320 MiB stack budget and a 512 MiB soft limit: 320 + 32 + 160 MiB of
+ *   in-flight bodies = 512 MiB (config.go's budget math). The relay container learns nothing from the compose: the lane
  *   offers entries up to this cap, and the relay's own `X-Gray-Max-Body-Bytes` can only lower it.
  */
 const STACK_BODY_PROFILES = [
@@ -359,10 +359,11 @@ export const STACK_LAYOUT = deepFreeze({
    * docs/design/entry-replicas.md ER2: nor an entry replica's (app-compose.mjs `REPLICA_PATTERN_ENV` and `REPLICA_ENV`):
    * the replicas' name pattern and a replica's index name an entry, and a stack VM has no public name.
    * docs/design/one-address.md: nor the API Worker's origin and forward key (app-compose.mjs `API_FORWARD_ENVS`): only
-   * the entry forwards to and from the API Worker.
+   * the entry forwards to and from the API Worker. Nor the entry's large-body slots (app-compose.mjs `LARGE_BODY_ENV`),
+   * sized for the entry's machine: a stack VM keeps its own four.
    */
   entryEnvironment: [
-    "LANE_PEERS", "LANE_TUNNEL_TICKET_PUBLIC_KEY", "LANE_PRIVATE_POOLS", "ROUTING_CONGESTION_MODE", "PEER_PROBE_MS", "PEER_DOWN_MS", "PEER_DOWN_MAX_MS", "PEER_RECHECK_MS", "PEER_RENEW_MS", "PEER_CALL_MS", "PEER_FOLLOW_UP_MS",
+    "LANE_PEERS", "LANE_TUNNEL_TICKET_PUBLIC_KEY", "LANE_PRIVATE_POOLS", "ROUTING_CONGESTION_MODE", "LANE_VIDEO_V25_WIRE", "LANE_LARGE_BODY_MAX_CONCURRENT", "LANE_FIDES_UPSTREAMS", "PEER_PROBE_MS", "PEER_DOWN_MS", "PEER_DOWN_MAX_MS", "PEER_RECHECK_MS", "PEER_RENEW_MS", "PEER_CALL_MS", "PEER_FOLLOW_UP_MS",
     "TLS_REPLICA_DOMAIN_PATTERN", "LANE_REPLICA",
     "TLS_EXTRA_DOMAINS", "TLS_EXTRA_REPLICA_DOMAIN_PATTERNS",
     "API_ORIGIN", "LANE_API_FORWARD_PUBLIC_KEY",

@@ -1,5 +1,6 @@
 import { asStr, get, isObject, type Json } from "@gray/json";
 import { type CanonicalEvent, ContentStartObserver, type ObservedContentStart, ProtocolError, ProtocolStreamDecoder, SseFrames, type StreamBillingObserver, jsonHeapBytes, jsonValueBytes, keepAlive, sseData } from "@gray/protocol";
+import { StreamArguments } from "../answer-arguments.ts";
 import { wholeAnswerWeight } from "../answer.ts";
 import type { ClientPresence } from "../client.ts";
 import type { StreamInspector } from "../gate.ts";
@@ -197,6 +198,7 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
   if (input.onUpstreamEnd !== undefined) upstream.onEnd(input.onUpstreamEnd);
   const frameLimit = Math.min(input.frameLimit ?? limit, limit);
   const frames = new SseFrames();
+  const args = new StreamArguments();
   const decoder = new ProtocolStreamDecoder("open_ai_responses");
   let terminal: { readonly response: Json; readonly bytes: Uint8Array; readonly weight: number } | null = null;
   // The done items, by output_index, for a terminal `output` that comes empty (`backfilled`), and what they weigh.
@@ -213,7 +215,7 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
   /** What the read holds, weighed as a stream is (`streamWeight`), with the terminal event's bytes and parse. */
   const weighed = (): PrimeGray | null => {
     const kept = (terminal?.weight ?? 0) + doneWeight;
-    const bytes = streamWeight({ heldBytes: kept, heldFrames: 0, frames, queuedBytes: 0, queuedChunks: 0, decoder, inspector: inspector ?? NOTHING, stage: null, repairs: null });
+    const bytes = streamWeight({ heldBytes: kept, heldFrames: 0, frames, queuedBytes: 0, queuedChunks: 0, decoder, inspector: inspector ?? NOTHING, stage: null, repairs: null, args });
     input.retained?.set("frame", frames.length);
     input.retained?.set("stream_state", Math.max(0, bytes - frames.length));
     if (bytes <= heldLimit && (input.isolate === undefined || input.isolate.hold(bytes, heldLimit))) return null;
@@ -292,6 +294,10 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
   };
   for (;;) {
     for (let frame = frames.nextFrame(); frame !== undefined; frame = frames.nextFrame()) {
+      if (args.ahead(frame, heldLimit)) {
+        const over = weighed();
+        if (over !== null) return over;
+      }
       let events: CanonicalEvent[];
       try {
         events = decoder.pushFrame(frame);
@@ -304,6 +310,7 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
         }
         return failed("answer_defect", "invalid_upstream_stream", String((error as Error).message ?? error), true);
       }
+      args.heard(events);
       const ended = take(events, frame);
       if (ended !== null) return ended;
     }
@@ -342,6 +349,10 @@ async function readCompleted(input: CompletedInput, fed: { failed: boolean }): P
       // decoder's `finish` dispatches, and taken as one frame, as `primeStream` and `relayStream` (relay.ts)
       // decode a tail: a frame whose blank line ends in a lone CR stays there (the framer and the decoder
       // wait for an LF after that CR) and only `finish` dispatches it.
+      if (args.ahead(frames.rest(), heldLimit)) {
+        const over = weighed();
+        if (over !== null) return over;
+      }
       try {
         const events: CanonicalEvent[] = frames.isEmpty() ? [] : decoder.push(frames.rest());
         events.push(...decoder.finish());

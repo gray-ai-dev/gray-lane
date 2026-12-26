@@ -38,6 +38,8 @@ import { asBigint, asNumber, MAX_SAFE_INTEGER, uintSchema } from "./ints.ts";
  */
 
 const id = z.string().regex(ID_PATTERN, "an id is 1-128 characters of [A-Za-z0-9_.:-]");
+/** One fixed word (a bucket, a reason): lower case, never free text or a model id (which has a `/`). */
+const word = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/, "one lower-case word");
 const text = (max: number) => z.string().min(1).max(max).refine((value) => value.isWellFormed(), "a string of Unicode scalar values");
 const message = text(2048);
 const hex32 = z.string().regex(/^[0-9a-f]{64}$/, "32 bytes as lowercase hex");
@@ -135,6 +137,13 @@ export const admitInputSchema = z
      * entry sends it only to a bridge that said it reads it (`LANE_BRIDGE_READS_ADMIT_POOL_HEADER`).
      */
     private_pool_id: id.optional(),
+    /**
+     * The group of models the request counts in beside the workspace's total (`AdmitInput.bucket`): one word, never the
+     * model. A word this build does not know is read as none (@gray/config `admittedBucket`), so a bucket may be added
+     * without a new header. Absent: only the total. An entry sends it only to a bridge that said it reads it
+     * (`LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER`).
+     */
+    bucket: word.optional(),
   })
   .strict()
   .refine((value) => value.expected_cost === null || value.expected_cost <= value.bound, { message: "expected_cost is at most bound", path: ["expected_cost"] });
@@ -159,6 +168,19 @@ export const LANE_BRIDGE_READS_ADMIT_POOL_HEADER = "x-gray-bridge-reads-admit-po
  */
 export const LANE_ENTRY_READS_KEY_HELD_HEADER = "x-gray-entry-reads-key-held";
 
+/**
+ * The answer header a bridge that reads `account.admit`'s `bucket` sets on every answer, with the value `1`, for the reason
+ * `LANE_BRIDGE_READS_ADMIT_POOL_HEADER` has: the documents are strict, and a bridge of a build before refuses the member.
+ */
+export const LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER = "x-gray-bridge-reads-limit-bucket";
+
+/**
+ * The request header of an entry that reads a `key_rate_limit` refusal's `limit_reason`, with the value `1`, on every
+ * `account.admit` it sends. A bridge puts the member on the refusal only for such an admit. Unsigned and the entry's own,
+ * as `LANE_ENTRY_READS_KEY_HELD_HEADER`.
+ */
+export const LANE_ENTRY_READS_LIMIT_REASON_HEADER = "x-gray-entry-reads-limit-reason";
+
 const admitRefusalSchema = z.union([
   z.object({ ok: z.literal(false), code: z.literal("moved"), shard_count: uintSchema }).strict(),
   // `exposure_room`: the shard's discount allowance left (debt mode). Parsed since debt mode's account change (2026-12-13);
@@ -167,7 +189,9 @@ const admitRefusalSchema = z.union([
   // `held`: the key's limit held by its requests that have not finished (AdmitRefusal `held`). A bridge sends it only to an
   // entry whose admit said it reads it (LANE_ENTRY_READS_KEY_HELD_HEADER).
   z.object({ ok: z.literal(false), code: z.literal("key_limit"), remaining: uintSchema, reset_at_ms: uintSchema.nullable(), held: uintSchema.optional() }).strict(),
-  z.object({ ok: z.literal(false), code: z.literal("key_rate_limit"), limit: uintSchema, retry_after_ms: uintSchema }).strict(),
+  // `limit_reason`: which limit was hit (AdmitRefusal `limitReason`), sent only to an entry whose admit said it reads it
+  // (LANE_ENTRY_READS_LIMIT_REASON_HEADER). A word, not the list: a reason added later must not cost an entry the refusal.
+  z.object({ ok: z.literal(false), code: z.literal("key_rate_limit"), limit: uintSchema, retry_after_ms: uintSchema, limit_reason: word.optional() }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("free_disconnect_throttled"), retry_after_ms: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["revoked", "unknown_key"]) }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("frozen"), reason: message, debt: uintSchema }).strict(),
@@ -384,6 +408,7 @@ export function admitInputOf(dto: AdmitInputDto): AdmitInput {
     ...(dto.counts_rate === undefined ? {} : { countsRate: dto.counts_rate }),
     // The pool alone: the bridge binds its settlement mode before the shard's settlement policy reads it.
     ...(dto.private_pool_id === undefined ? {} : { privatePoolId: dto.private_pool_id }),
+    ...(dto.bucket === undefined ? {} : { bucket: dto.bucket as NonNullable<AdmitInput["bucket"]> }),
   };
 }
 
@@ -418,6 +443,7 @@ export function admitInputDtoOf(input: AdmitInput): AdmitInputDto {
     // Absent is true: only a later admission of a request already counted says so.
     ...(input.countsRate === false ? { counts_rate: false as const } : {}),
     ...(pool === undefined ? {} : { private_pool_id: pool }),
+    ...(input.bucket === undefined ? {} : { bucket: input.bucket }),
   };
 }
 
@@ -488,7 +514,13 @@ export function admitResultOf(dto: AdmitResultDto): AdmitResult {
         ...(dto.held === undefined ? {} : { held: asNumber(dto.held, "held") }),
       };
     case "key_rate_limit":
-      return { ok: false, code: "key_rate_limit", limit: asNumber(dto.limit, "limit"), retryAfterMs: asNumber(dto.retry_after_ms, "retry_after_ms") };
+      return {
+        ok: false,
+        code: "key_rate_limit",
+        limit: asNumber(dto.limit, "limit"),
+        retryAfterMs: asNumber(dto.retry_after_ms, "retry_after_ms"),
+        ...(dto.limit_reason === undefined ? {} : { limitReason: dto.limit_reason as NonNullable<Extract<AdmitRefusal, { code: "key_rate_limit" }>["limitReason"]> }),
+      };
     case "free_disconnect_throttled":
       return { ok: false, code: "free_disconnect_throttled", retryAfterMs: asNumber(dto.retry_after_ms, "retry_after_ms") };
     case "revoked":
@@ -521,11 +553,12 @@ export function exposureRoomFor(input: Pick<AdmitInput, "expectedCost">): boolea
  * `AdmitResult` as the bridge answers it. `options.exposureRoom` (`exposureRoomFor` of the admit answered) lets an
  * `insufficient` refusal carry the shard's discount room; without it the member is left out, which every lane parses.
  * `options.readsKeyHeld`: the admit carried LANE_ENTRY_READS_KEY_HELD_HEADER, so a `key_limit` refusal carries its
- * `held`; without it the refusal is the one every entry parsed before the member.
+ * `held`; without it the refusal is the one every entry parsed before the member. `options.readsLimitReason`, the same for
+ * a `key_rate_limit` refusal's `limit_reason` and LANE_ENTRY_READS_LIMIT_REASON_HEADER.
  */
 export function admitResultDtoOf(
   result: AdmitResult,
-  options: { readonly exposureRoom?: boolean; readonly readsKeyHeld?: boolean } = {},
+  options: { readonly exposureRoom?: boolean; readonly readsKeyHeld?: boolean; readonly readsLimitReason?: boolean } = {},
 ): AdmitResultDto {
   if (result.ok) {
     return {
@@ -557,7 +590,13 @@ export function admitResultDtoOf(
         ...(options.readsKeyHeld === true && refusal.held !== undefined ? { held: asBigint(refusal.held, "held") } : {}),
       };
     case "key_rate_limit":
-      return { ok: false, code: "key_rate_limit", limit: asBigint(refusal.limit, "limit"), retry_after_ms: asBigint(refusal.retryAfterMs, "retryAfterMs") };
+      return {
+        ok: false,
+        code: "key_rate_limit",
+        limit: asBigint(refusal.limit, "limit"),
+        retry_after_ms: asBigint(refusal.retryAfterMs, "retryAfterMs"),
+        ...(options.readsLimitReason === true && refusal.limitReason !== undefined ? { limit_reason: refusal.limitReason } : {}),
+      };
     case "free_disconnect_throttled":
       return { ok: false, code: "free_disconnect_throttled", retry_after_ms: asBigint(refusal.retryAfterMs, "retryAfterMs") };
     case "revoked":
