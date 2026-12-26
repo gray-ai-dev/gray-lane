@@ -617,6 +617,11 @@ func evaluatePacingStatusBatch(accounts []accountStatusSnapshot) wirePacingStatu
 type wirePacingStatusRequest struct {
 	Accounts []string `json:"accounts"`
 	Model    string   `json:"model"`
+	// ClientClass, Protocol and RequestedModel, optional: the request the lane asks for, as its registration names it
+	// (stack_clients.go). Checked only: the lane asks of accounts that take the client alone.
+	ClientClass    *string `json:"client_class"`
+	Protocol       string  `json:"protocol"`
+	RequestedModel string  `json:"requested_model"`
 }
 
 type wirePacingStatusResponse struct {
@@ -670,6 +675,12 @@ func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry
 		return
 	}
 	if req.Model != "" && !validModelID(req.Model) {
+		entry.Error = errStackControlInvalid
+		writeRefusal(rec, errStackControlInvalid)
+		return
+	}
+	if (req.ClientClass != nil && !validClientClass(*req.ClientClass)) || (req.Protocol != "" && stackProtocolRoutes[req.Protocol] == nil) ||
+		(req.RequestedModel != "" && !validModelID(req.RequestedModel)) {
 		entry.Error = errStackControlInvalid
 		writeRefusal(rec, errStackControlInvalid)
 		return

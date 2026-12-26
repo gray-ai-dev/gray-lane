@@ -27,6 +27,11 @@ export const STACK_ROUTE_MODEL_HEADER = "x-gray-route-model";
 
 /** The header that names the request's conversation to the container (`affinity.ts` CONVERSATION_DOMAIN). */
 export const STACK_CONVERSATION_HEADER = "x-gray-conversation";
+/**
+ * The class of the request's client as the entry read it (`X-Gray-Client`): a hint by which the relay's software chooses an
+ * account that takes it. Egress decides by the registration, never by a header the container sends.
+ */
+export const STACK_CLIENT_HEADER = "x-gray-client";
 
 /**
  * A Chat stream whose `stream_options` is present, non-null, and not an object: no container may be sent it,

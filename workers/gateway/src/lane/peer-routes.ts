@@ -1,7 +1,7 @@
 import type { GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { parseStrict, type Json } from "@gray/json";
-import { encodePeerAttemptsAnswer, encodePeerDebugAnswer, encodePeerDebugRefusal, PEER_DEBUG_PREFIX, PEER_DEBUG_REFUSAL_STATUS, PEER_HEADER, peerReadsOf, peerRequestIdOf, type PeerDebugRefusalCode } from "@gray/lane-wire";
+import { encodePeerAttemptsAnswer, encodePeerDebugAnswer, encodePeerDebugRefusal, PEER_DEBUG_PREFIX, PEER_DEBUG_REFUSAL_STATUS, PEER_HEADER, peerReadsOf, peerRequestIdOf, STACK_CAPABILITY_ACCEPTED_CLIENTS, type PeerDebugRefusalCode } from "@gray/lane-wire";
 import { readBody } from "../body.ts";
 import {
   LARGE_BODY_RETRY_AFTER_SECONDS,
@@ -232,7 +232,8 @@ async function hello(request: Request, cfg: GatewayConfig, state: LaneProcessSta
   const advertised = state.advertisedMaxBodyBytes?.();
   return aciJson(
     200,
-    { entry: accepted.entry, not_after_ms: accepted.notAfterMs, ...(advertised === undefined ? {} : { max_body_bytes: advertised }) },
+    // The entry sends `client_class`, and trusts this VM's accounts to refuse clients, only after this word.
+    { entry: accepted.entry, not_after_ms: accepted.notAfterMs, [STACK_CAPABILITY_ACCEPTED_CLIENTS]: true, ...(advertised === undefined ? {} : { max_body_bytes: advertised }) },
     state.keysetDigest,
   );
 }

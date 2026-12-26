@@ -55,10 +55,13 @@ import {
   type StackTestResult,
   type StackTestsAnswer,
   type StackViolation,
+  CLIENT_REFUSAL_HOURS_MAX,
+  clientRefusalBucketOf,
+  STACK_CAPABILITY_ACCEPTED_CLIENTS,
 } from "@gray/lane-wire";
 import { authHeaders, credentialExpiry, egressValue, type StackSealedAccount } from "@gray/relay-connector";
 import { z } from "zod";
-import { BridgeCallError } from "./remote/client.ts";
+import { BridgeCallError, type StackReportDowngrade } from "./remote/client.ts";
 import { SingleFlight } from "./single-flight.ts";
 import type { StackExclusion, StackExclusionReason } from "./stack-document.ts";
 
@@ -123,6 +126,10 @@ export interface StackHealthView {
   readonly metadata: StackConfigDocument | null;
   /** The console version `metadata` is (`stack.config`'s `version`); null with no metadata. */
   readonly consoleVersion: number | null;
+  /** The console version whose account table egress took last, and when it was sent; null before any. */
+  readonly egressConsole?: { readonly version: number | null; readonly at: number } | null;
+  /** `metadata` was read without naming this VM's capabilities, so it may lack client limits the console has. */
+  readonly plainConfig?: boolean;
   /** Why the console serves nothing for the relay (S42 `config.absent`), or null. */
   readonly absent: "unknown_relay" | "stack_config_refused" | null;
   /** The latest build's exclusions; null before any build. */
@@ -268,6 +275,8 @@ const egressHealthSchema = z
           windows: z.array(egressWindowSchema),
           // A password account's sign-in inside the VM (docs/design/relay-in-cvm-login.md §4); absent for the others.
           login: egressLoginSchema.optional(),
+          // Calls refused because the account does not take the client, by closed hour (egress stack_clients.go).
+          client_refusals: z.array(z.object({ hour_ms: uintSchema, count: uintSchema }).strict()).max(CLIENT_REFUSAL_HOURS_MAX).optional(),
         })
         .strict(),
     ),
@@ -310,6 +319,7 @@ interface EgressHealth {
     }[];
     readonly windows: readonly EgressWindow[];
     readonly login?: StackReportLogin;
+    readonly client_refusals?: readonly { readonly hour_ms: number; readonly count: number }[];
   }[];
 }
 
@@ -461,6 +471,9 @@ export const ENTRY_REFUSALS_REPROBE_MS = 3_600_000;
 export const LOGIN_TELEMETRY_REPROBE_MS = 3_600_000;
 /** How long a process leaves the observe counters out of `counters` after an older bridge rejects them as unrecognized keys. */
 export const OBSERVE_COUNTERS_REPROBE_MS = 3_600_000;
+/** How long a process leaves the members of the accounts' client limits out after an older bridge rejects them. */
+export const CLIENT_POLICY_REPROBE_MS = 3_600_000;
+const HOUR_MS = 3_600_000;
 const LEGACY_STACK_LOGIN_CODES: ReadonlySet<string> = new Set(["vendor_rejected", "invalid_answer", "proxy_failed", "connect_failed", "timeout", "egress_error"]);
 
 /**
@@ -479,7 +492,7 @@ function isUnrecognizedEntryRefusalsError(error: unknown): error is BridgeCallEr
   );
 }
 
-function hasStackReportDowngrade(error: unknown, kind: "entry_refusals" | "login_telemetry" | "observe_counters"): error is BridgeCallError {
+function hasStackReportDowngrade(error: unknown, kind: StackReportDowngrade): error is BridgeCallError {
   return (
     error instanceof BridgeCallError &&
     error.status === 400 &&
@@ -498,6 +511,32 @@ function withoutObserveCounters(counters: StackReport["counters"]): StackReport[
   if (counters === null) return null;
   const { high_risk_beta_observed: _h, exclude_beta_observed: _e, login_placeholder_observed: _l, ...rest } = counters;
   return rest;
+}
+
+/** `report` without the members of the accounts' client limits: the console then takes this VM for one that enforces none. */
+function withoutClientPolicy(report: StackReport): StackReport {
+  const { capabilities: _c, ...rest } = report;
+  const { egress_console_version: _v, ...config } = report.config;
+  return { ...rest, config, accounts: report.accounts.map(({ client_refusals: _r, ...account }) => account) };
+}
+
+/**
+ * An account's refused clients for the report: the range of each closed hour, never a count, and never the hour that runs,
+ * whose range would tell by its change when a request came.
+ */
+export function clientRefusalsOf(hours: readonly { readonly hour_ms: number; readonly count: number }[] | undefined, now: number): Pick<StackReportAccount, "client_refusals"> {
+  const running = now - (now % HOUR_MS);
+  const rows = (hours ?? []).flatMap(({ hour_ms, count }) => {
+    const bucket = clientRefusalBucketOf(count);
+    return hour_ms >= running || bucket === null ? [] : [{ hour_ms, bucket }];
+  });
+  return rows.length === 0 ? {} : { client_refusals: rows.slice(-CLIENT_REFUSAL_HOURS_MAX) };
+}
+
+/** The console version whose account table egress holds: none when egress, or its table, is not known to be the one that took it. */
+export function egressConsoleVersion(view: StackHealthView, egressStartedMs: number | null): number | null {
+  const taken = view.egressConsole ?? null;
+  return taken === null || egressStartedMs === null || egressStartedMs > taken.at ? null : taken.version;
 }
 
 /** The observe counters egress reported, each only when present. */
@@ -573,6 +612,8 @@ export class StackHealthService {
   #downgradedLoginTelemetryAt: number | null = null;
   /** When an older bridge last rejected the observe counters in `counters`; left out until `OBSERVE_COUNTERS_REPROBE_MS` passes. */
   #downgradedObserveCountersAt: number | null = null;
+  /** When an older bridge last rejected the members of the accounts' client limits. */
+  #downgradedClientPolicyAt: number | null = null;
   /** Tests (S44): when the bridge was last asked, whether a round runs, and the results not yet reported. */
   #testsPolledAt: number | null = null;
   #testing = false;
@@ -814,6 +855,7 @@ export class StackHealthService {
         if (report.entry_refusals !== undefined) this.#downgradedEntryRefusalsAt = null;
         if (reportHasNewLoginTelemetry(report)) this.#downgradedLoginTelemetryAt = null;
         if (reportHasObserveCounters(report)) this.#downgradedObserveCountersAt = null;
+        if (report.capabilities !== undefined) this.#downgradedClientPolicyAt = null;
       } catch (error) {
         // Rolling-upgrade fallback: an older lane-bridge rejects unknown `entry_refusals` and/or new login telemetry
         // (`has_refresh_token`, non-legacy `STACK_LOGIN_CODES`) with HTTP 400 `bad_request`. Cache each downgrade per
@@ -822,7 +864,8 @@ export class StackHealthService {
         const dropEntryRefusals = report.entry_refusals !== undefined && (isUnrecognizedEntryRefusalsError(error) || hasStackReportDowngrade(error, "entry_refusals"));
         const dropLoginTelemetry = reportHasNewLoginTelemetry(report) && hasStackReportDowngrade(error, "login_telemetry");
         const dropObserveCounters = reportHasObserveCounters(report) && hasStackReportDowngrade(error, "observe_counters");
-        if (dropEntryRefusals || dropLoginTelemetry || dropObserveCounters) {
+        const dropClientPolicy = report.capabilities !== undefined && hasStackReportDowngrade(error, "client_policy");
+        if (dropEntryRefusals || dropLoginTelemetry || dropObserveCounters || dropClientPolicy) {
           let downgradedReport: StackReport = report;
           const dropped: string[] = [];
           if (dropEntryRefusals) {
@@ -840,6 +883,11 @@ export class StackHealthService {
             this.#downgradedObserveCountersAt = now;
             downgradedReport = { ...downgradedReport, counters: withoutObserveCounters(downgradedReport.counters) };
             dropped.push("observe_counters");
+          }
+          if (dropClientPolicy) {
+            this.#downgradedClientPolicyAt = now;
+            downgradedReport = withoutClientPolicy(downgradedReport);
+            dropped.push("client_policy");
           }
           const downgraded = this.#fitted(downgradedReport);
           recorded = await options.source.report({ ...downgraded.report, seq: this.#seq });
@@ -894,6 +942,8 @@ export class StackHealthService {
     };
     const panel = [...(metadata?.accounts ?? [])].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)).slice(0, STACK_ACCOUNTS_MAX);
     const named = new Set(panel.map((account) => account.id));
+    // Nor while the configuration came without this VM's capabilities: it does not enforce what it was not told.
+    const clientPolicy = view.plainConfig !== true && (this.#downgradedClientPolicyAt === null || now - this.#downgradedClientPolicyAt >= CLIENT_POLICY_REPROBE_MS);
     const accounts = panel.map((account): StackReportAccount => {
       const reason = accountReasons.get(account.id) ?? null;
       const held = sealedById.get(account.id);
@@ -926,13 +976,14 @@ export class StackHealthService {
         cooling: (own ? (live?.cooling ?? []).map(reportCooling) : carried(account.id)).slice(0, STACK_REPORT_COOLING_MAX),
         windows: (health === null ? (this.#settled.get(account.id)?.windows ?? []) : (live?.windows ?? []).map(reportWindow)).slice(0, STACK_REPORT_WINDOWS_MAX),
         ...(login === undefined ? {} : { login }),
+        ...(clientPolicy ? clientRefusalsOf(egressById.get(account.id)?.client_refusals, now) : {}),
       };
     });
     return {
       relay_id: options.relayId,
       seq: 0,
       boot: { started_minute_ms: floorMinute(this.#bootedAt), egress_started_minute_ms: health === null ? null : floorMinute(health.started_ms), lease_expires_at_s: lease === null ? null : safeNumber(lease) },
-      config: { console_version: view.consoleVersion, fetched_current: view.fetchedCurrent, fetched_minute_ms: view.fetchedAt === null ? null : floorMinute(view.fetchedAt), absent: view.absent },
+      config: { console_version: view.consoleVersion, fetched_current: view.fetchedCurrent, fetched_minute_ms: view.fetchedAt === null ? null : floorMinute(view.fetchedAt), absent: view.absent, ...(clientPolicy ? { egress_console_version: egressConsoleVersion(view, health?.started_ms ?? null) } : {}) },
       cooling: { mode: health?.rules.mode ?? null, digest: health?.rules.digest ?? null },
       counters:
         health === null
@@ -963,6 +1014,7 @@ export class StackHealthService {
         .flatMap((e) => (e.kind === "append" && STACK_WIRE_ID_PATTERN.test(e.id) ? [{ append_id: e.id, reason: e.reason as "append_digest_mismatch" | "appends_over_limit" }] : []))
         .slice(0, STACK_REPORT_APPENDS_MAX),
       relay_image: options.relayImage,
+      ...(clientPolicy ? { capabilities: [STACK_CAPABILITY_ACCEPTED_CLIENTS] } : {}),
       ...(this.#violation === null ? {} : { violation: this.#violation }),
       ...(options.kmsLease === undefined ? {} : { kms_lease: options.kmsLease(now) }),
       ...(options.vault === undefined ? {} : { vault: options.vault() }),

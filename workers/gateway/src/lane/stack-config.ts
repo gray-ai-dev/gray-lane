@@ -70,6 +70,24 @@ export interface StackRelayAccount {
   readonly id: string;
   readonly vendor: StackVendor;
   readonly models: readonly string[];
+  /** The client applications the account takes, null or absent for every client; `routeAcceptedClients` goes before it. */
+  readonly acceptedClients?: readonly string[] | null;
+  /** The routes with another limit than the account's own (`stack.config` `route_accepted_clients`). */
+  readonly routeAcceptedClients?: readonly { readonly protocol: string; readonly requested_model: string; readonly accepted_clients: readonly string[] | null }[];
+}
+
+/** A request as the accounts' client limits read it. */
+export interface StackCaller {
+  readonly clientClass: string;
+  readonly protocol: LaneProtocol;
+  readonly requestedModel: string;
+}
+
+/** Whether the account takes the caller, as egress decides it (stack_clients.go `takes`): the route's own limit, else the account's. */
+export function stackAccountTakes(account: StackRelayAccount, caller: StackCaller): boolean {
+  const own = account.routeAcceptedClients?.find((route) => route.protocol === caller.protocol && route.requested_model === caller.requestedModel);
+  const limit = own === undefined ? account.acceptedClients : own.accepted_clients;
+  return limit === null || limit === undefined || limit.includes(caller.clientClass);
 }
 
 /** The relay config of one served version. */
@@ -103,9 +121,9 @@ export interface StackRelayConfig {
   readonly accounts?: readonly StackRelayAccount[];
 }
 
-/** Active served account ids eligible to serve `(vendor, upstreamModel)` under `config` (matching `stackRouteAccount`). */
-export function stackRouteAccountIds(config: StackRelayConfig, vendor: StackVendor, upstreamModel: string): readonly string[] {
-  return (config.accounts ?? []).filter((account) => account.vendor === vendor && account.models.includes(upstreamModel)).map((account) => account.id);
+/** Active served account ids that serve `(vendor, upstreamModel)` under `config` (matching `stackRouteAccount`), of those that take `caller` when one is given. */
+export function stackRouteAccountIds(config: StackRelayConfig, vendor: StackVendor, upstreamModel: string, caller?: StackCaller): readonly string[] {
+  return (config.accounts ?? []).filter((account) => account.vendor === vendor && account.models.includes(upstreamModel) && (caller === undefined || stackAccountTakes(account, caller))).map((account) => account.id);
 }
 
 /**

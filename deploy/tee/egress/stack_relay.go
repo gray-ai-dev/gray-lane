@@ -89,15 +89,6 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// S32: nothing of this call is written to the relay after its rid's deadline, so a relay that stops reading
 	// holds no budget past the rid.
 	_ = controller.SetWriteDeadline(req.expiresAt)
-	counted := req.countCall()
-	checkSlotHeld := counted
-	if checkSlotHeld {
-		defer func() {
-			if checkSlotHeld {
-				req.finishCheck()
-			}
-		}()
-	}
 	// resolved is the call's account once the credential check passed; a refusal after it names the account.
 	// cooled is the entry a stack_account_cooling refusal answers with.
 	var resolved *stackAccount
@@ -110,31 +101,29 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	var refusalCheckFailed bool
 	var refusalRestoredMedia bool
 	refuse := func(code, path, header string) {
-		if counted {
-			record := feedRefused{T: "refused", Code: code, Path: path, Header: header,
-				Class: stackRefusalClass(code, resolved != nil && resolved.spec != nil)}
-			if code == errStackRewriteRefused {
-				if refusalToolClass != "" {
-					record.ToolClass = refusalToolClass
-				}
-				if refusalToolsURLSubfields {
-					record.ToolsURLSubfields = true
-				}
-				if refusalCheckFailed && path == "" {
-					record.CheckFailed = true
-					record.Class = classGrayEnded
-				}
-				record.RestoredMedia = refusalRestoredMedia
+		record := feedRefused{T: "refused", Code: code, Path: path, Header: header,
+			Class: stackRefusalClass(code, resolved != nil && resolved.spec != nil)}
+		if code == errStackRewriteRefused {
+			if refusalToolClass != "" {
+				record.ToolClass = refusalToolClass
 			}
-			if resolved != nil {
-				record.AccountID, record.ProxyID = &resolved.id, resolved.proxyID
+			if refusalToolsURLSubfields {
+				record.ToolsURLSubfields = true
 			}
-			if code == errStackAccountCooling && cooled != nil {
-				record.CoolingKind = coolingRefusalKind(cooled, cooledFromPacing)
-				record.RetryAfterMS = coolingRetryAfterMS(cooled, cooledFromPacing, cooledCapMS, s.stack.now().UnixMilli())
+			if refusalCheckFailed && path == "" {
+				record.CheckFailed = true
+				record.Class = classGrayEnded
 			}
-			req.refused(record)
+			record.RestoredMedia = refusalRestoredMedia
 		}
+		if resolved != nil {
+			record.AccountID, record.ProxyID = &resolved.id, resolved.proxyID
+		}
+		if code == errStackAccountCooling && cooled != nil {
+			record.CoolingKind = coolingRefusalKind(cooled, cooledFromPacing)
+			record.RetryAfterMS = coolingRetryAfterMS(cooled, cooledFromPacing, cooledCapMS, s.stack.now().UnixMilli())
+		}
+		req.refused(record)
 		entry.Error = code
 		switch code {
 		case errStackRewriteRefused:
@@ -161,28 +150,66 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	credential, ok := stackCredential(plan.route, relayHeader)
 	account, known := s.stack.account(credential)
 	callType := stackCallCredentialType(plan.route.name, relayHeader)
-	if !ok || !known || stackVendors[account.vendor] != plan.route.name || (account.credentialType != "" && account.credentialType != callType) {
+	knownAccount := ok && known && stackVendors[account.vendor] == plan.route.name && (account.credentialType == "" || account.credentialType == callType)
+	// The request target is the registered one (S16, S32): the rid's vendor, POST on its protocol's path, and
+	// the client's query byte for byte.
+	expectedRoute := stackExpectedRoute(req.protocol, req.vendor, req.countTokens)
+	registered := account.vendor == req.vendor && r.Method == http.MethodPost && expectedRoute != "" && rawPathOf(r) == expectedRoute &&
+		r.URL.RawQuery == req.query
+	// The account names the proxy; the relay cannot choose or add one.
+	namesProxy := len(r.Header.Values(egressHeader)) != 0
+	// The count and the client's check are one step, after the lookups that need neither (stack_clients.go): a call that
+	// is well formed on an account that does not take the client is no attempt. Any other call counts, refused or not, so
+	// a relay cannot grow the feed by calling.
+	clientRefusedOn := ""
+	if knownAccount && registered && !namesProxy && !account.takes(req.caller) {
+		clientRefusedOn = account.id
+	}
+	switch req.admitCall(clientRefusedOn) {
+	case callExceeded:
+		// Without a record, and a credential or a proxy header of its own is still what the relay is told of.
+		if !knownAccount || namesProxy {
+			entry.Error = errStackCredentialUnknown
+			if knownAccount {
+				entry.Error = errSpecRefused
+			}
+			writeRefusal(rec, entry.Error)
+			return
+		}
+		s.stack.health.attemptsExceeded.Add(1)
+		entry.Error = errStackAttemptsExceeded
+		writeRefusal(rec, errStackAttemptsExceeded)
+		return
+	case callClientsExceeded:
+		// Not in the counter: the relay broke no rule it can read there.
+		entry.Error = errStackAttemptsExceeded
+		writeRefusal(rec, errStackAttemptsExceeded)
+		return
+	case callClientRefused:
+		s.stack.health.clientRefused(account.id)
+		dropBody(req.ctx, controller, r.Body, s.cfg.maxBodyBytes)
+		entry.Error = errStackAccountClientRefused
+		writeRefusal(rec, errStackAccountClientRefused)
+		return
+	case callCounted:
+	}
+	checkSlotHeld := true
+	defer func() {
+		if checkSlotHeld {
+			req.finishCheck()
+		}
+	}()
+	if !knownAccount {
 		refuse(errStackCredentialUnknown, "", "")
 		return
 	}
 	account.credentialType = callType
 	resolved = &account
-	// The account names the proxy; the relay cannot choose or add one.
-	if len(r.Header.Values(egressHeader)) != 0 {
+	if namesProxy {
 		refuse(errSpecRefused, "", "")
 		return
 	}
-	if !counted {
-		s.stack.health.attemptsExceeded.Add(1)
-		entry.Error = errStackAttemptsExceeded
-		writeRefusal(rec, errStackAttemptsExceeded)
-		return
-	}
-	// The request target is the registered one (S16, S32): the rid's vendor, POST on its protocol's path, and
-	// the client's query byte for byte.
-	expectedRoute := stackExpectedRoute(req.protocol, req.vendor, req.countTokens)
-	if account.vendor != req.vendor || r.Method != http.MethodPost || expectedRoute == "" || rawPathOf(r) != expectedRoute ||
-		r.URL.RawQuery != req.query {
+	if !registered {
 		refuse(errStackRouteRefused, "", "")
 		return
 	}

@@ -155,6 +155,9 @@ type stackAccount struct {
 	spec           *egressSpec
 	maxConcurrency uint64
 	windows        []stackAccountWindow
+	// clients is the account's client limit, and routeClients those of the routes that have their own (stack_clients.go).
+	clients      clientLimit
+	routeClients map[clientRoute]clientLimit
 }
 
 // stackCommittedCheck holds the immutable, bounded S18 verification result of an accepted call on a rid so
@@ -185,8 +188,10 @@ type stackRequest struct {
 	// model is the rewrite spec's upstream model (S38's model scope; "" when it names none a scope can use).
 	model       string
 	attemptsMax int
-	expiresAt   time.Time
-	size        int64 // the registration's remaining share of the budget, guarded by mu after register
+	// caller is the client class and the route the account limits are read by (stack_clients.go).
+	caller    stackCaller
+	expiresAt time.Time
+	size      int64 // the registration's remaining share of the budget, guarded by mu after register
 	// receivedBytes is received's share of size in budget; returned once by releaseReceivedLocked.
 	receivedBytes int64
 	budget        *stackBudget
@@ -204,7 +209,9 @@ type stackRequest struct {
 	// calls counts the calls naming the rid, against attempts_max; numbered is the last attempt number given.
 	// A number is given with the call's first record, so the feed's numbers follow its order (S32): a call
 	// whose body was slow can be accepted after a later one.
-	calls            int
+	calls int
+	// clientRefusals counts the calls refused for their client, which calls leaves out.
+	clientRefusals   int
 	finishedChecks   int
 	receivedReleased bool
 	committed        *stackCommittedCheck
@@ -435,15 +442,6 @@ func (st *stack) end(req *stackRequest, expired bool) bool {
 	return true
 }
 
-// countCall counts a relay call against attempts_max. false past it: such a call is refused and leaves no
-// record, so a relay cannot grow the feed by calling.
-func (req *stackRequest) countCall() bool {
-	req.mu.Lock()
-	defer req.mu.Unlock()
-	req.calls++
-	return req.calls <= req.attemptsMax
-}
-
 // snapshotReceived returns the registration's received bytes while still held, or (nil, committed, true, closed)
 // once released (after a 2xx vendor response head, after the final permitted check, or on rid end). The
 // returned slice refers to an immutable backing array, so callers may read it without holding req.mu and
@@ -469,7 +467,7 @@ func (req *stackRequest) releaseReceived(committed *stackCommittedCheck) {
 }
 
 // finishCheck records that one counted call no longer needs req.received (it finished S18 or returned before
-// S18). Once all attemptsMax permitted calls have passed this point, no future call can pass countCall, so
+// S18). Once all attemptsMax permitted calls have passed this point, no future call can pass admitCall, so
 // req.received is released immediately even before the final attempt dials the vendor.
 func (req *stackRequest) finishCheck() {
 	req.mu.Lock()
@@ -649,7 +647,8 @@ func (req *stackRequest) refused(record feedRefused) {
 }
 
 // putLocked queues records for the entry, all or none, each line taken from the budget; forced lines (the
-// terminal `end`, `done` and `refused`, each under a few hundred bytes and at most attempts_max + 1 per rid)
+// terminal `end`, `done` and `refused`, and `client_refused`, each under a few hundred bytes and at most
+// attempts_max + stackClientRefusalsMax + 1 per rid)
 // are held whether or not they fit. It is false when unforced lines do not fit, and for an unforced call, with
 // records or none, once the feed closed: what an answer says after its rid ended has no record, so the caller must not
 // hand it to the relay, whose honest forwarding the entry would read as an event the vendor never sent. A feed whose

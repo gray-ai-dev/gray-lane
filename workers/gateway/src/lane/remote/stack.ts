@@ -8,6 +8,7 @@ import {
   stackDebugSharesRequestDtoOf,
   stackInstanceRequestDtoOf,
   stackTarget,
+  STACK_CAPABILITY_ACCEPTED_CLIENTS,
   STACK_VAULT_DESIGNATION_SEQ_HEADER,
   STACK_VAULT_SHARE_FLOOR_HEADER,
   stackVaultCopyOf,
@@ -32,7 +33,10 @@ import {
   type StackVaultPutResult,
   type StackVaultShareAnswer,
 } from "@gray/lane-wire";
-import { BridgeClient, type BridgeClientOptions } from "./client.ts";
+import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
+
+/** How long this process asks for `stack.config` without `capabilities` after an older bridge refused the member. */
+const PLAIN_CONFIG_MS = 3_600_000;
 
 /**
  * `stack.config` over the bridge (S28a, package E): the console's metadata of one relay stack. One
@@ -45,13 +49,29 @@ import { BridgeClient, type BridgeClientOptions } from "./client.ts";
  * `stack.vault.get` and `stack.vault.put`.
  */
 export class StackConfigClient extends BridgeClient {
+  /** Until when `stack.config` is asked without `capabilities`, after a bridge from before the member refused it. */
+  #plainConfigUntil = 0;
+
   constructor(options: BridgeClientOptions) {
     super(options);
   }
 
-  async config(relayId: string, have: number): Promise<StackConfigAnswer> {
+  async config(relayId: string, have: number): Promise<StackConfigAnswer & { readonly plain?: true }> {
     const call = bridgeCall("stack.config", stackTarget(relayId));
-    return stackConfigAnswerOf(await this.call("stack.config", call, { relay_id: relayId, have: BigInt(have) }));
+    const request = { relay_id: relayId, have: BigInt(have) };
+    const ask = async (body: typeof request & { capabilities?: string[] }) => stackConfigAnswerOf(await this.call("stack.config", call, body, { readUnrecognizedKeysOn400: true }));
+    // `plain`: the question named no capability, so the answer can lack the accounts' client limits.
+    const askPlain = async () => ({ ...(await ask(request)), plain: true as const });
+    if (this.#plainConfigUntil > Date.now()) return askPlain();
+    try {
+      return await ask({ ...request, capabilities: [STACK_CAPABILITY_ACCEPTED_CLIENTS] });
+    } catch (error) {
+      // A bridge from before the member refuses the request whole: asked again without it, and so for an hour, since a VM
+      // without its configuration serves nobody. The console then sends no client limits.
+      if (!(error instanceof BridgeCallError) || error.status !== 400 || error.unrecognizedKeys?.join() !== "capabilities") throw error;
+      this.#plainConfigUntil = Date.now() + PLAIN_CONFIG_MS;
+      return askPlain();
+    }
   }
 
   /**

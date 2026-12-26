@@ -720,6 +720,11 @@ func (h *stackHealth) tableChangedLocked(hashes map[string][]string, credGens ma
 	}
 	h.tableHashes = hashes
 	h.tableCredGens = credGens
+	for account := range h.clientHours {
+		if len(hashes[account]) == 0 {
+			delete(h.clientHours, account)
+		}
+	}
 	h.pruneLocked()
 	return effects
 }

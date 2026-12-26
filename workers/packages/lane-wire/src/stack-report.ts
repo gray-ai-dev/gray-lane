@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CLIENT_REFUSAL_BUCKETS, CLIENT_REFUSAL_HOURS_MAX, stackCapabilitiesSchema, type ClientRefusalBucket } from "./client-class.ts";
 import { BridgeWireError } from "./error.ts";
 import { integersOfJson, numbersOfJson, uintSchema } from "./ints.ts";
 import {
@@ -303,6 +304,13 @@ const accountSchema = z
     cooling: z.array(coolingSchema).max(STACK_REPORT_COOLING_MAX),
     windows: stackWindowsSchema,
     login: stackReportLoginSchema.nullable().optional(),
+    /** Egress's refusals of a client the account does not take, by closed hour (client-class.ts); absent when none. */
+    client_refusals: z
+      .array(z.object({ hour_ms: hour, bucket: z.enum(CLIENT_REFUSAL_BUCKETS) }).strict())
+      .min(1)
+      .max(CLIENT_REFUSAL_HOURS_MAX)
+      .refine((rows) => new Set(rows.map((r) => r.hour_ms)).size === rows.length, { message: "an hour is listed twice" })
+      .optional(),
   })
   .strict()
   .refine((a) => (a.served === "excluded") === (a.reason !== null), { message: "an excluded account names why, a served or paused one does not", path: ["reason"] });
@@ -417,7 +425,17 @@ export const stackReportSchema = z
     seq: uintSchema,
     boot: z.object({ started_minute_ms: minute, egress_started_minute_ms: minute.nullable(), lease_expires_at_s: uintSchema.nullable() }).strict(),
     config: z
-      .object({ console_version: uintSchema.nullable(), fetched_current: z.boolean(), fetched_minute_ms: minute.nullable(), absent: z.enum(STACK_CONFIG_ABSENT).nullable() })
+      .object({
+        console_version: uintSchema.nullable(),
+        fetched_current: z.boolean(),
+        fetched_minute_ms: minute.nullable(),
+        absent: z.enum(STACK_CONFIG_ABSENT).nullable(),
+        /**
+         * The version whose account table egress itself last took (its 204), null when it holds none, as after its
+         * restart. `console_version` is what the lane last fetched, which egress may not have. Absent: not enforcing.
+         */
+        egress_console_version: uintSchema.nullable().optional(),
+      })
       .strict(),
     cooling: z.object({ mode: z.enum(STACK_COOLING_MODES).nullable(), digest: hex64.nullable() }).strict(),
     counters: z
@@ -453,6 +471,8 @@ export const stackReportSchema = z
     vault: stackReportVaultSchema.optional(),
     /** Aggregate pre-admission and in-entry refusal counters since boot; absent from older entries. */
     entry_refusals: entryRefusalsSchema.optional(),
+    /** What the VM understands (client-class.ts); absent from a VM before it. */
+    capabilities: stackCapabilitiesSchema.optional(),
   })
   .strict();
 export type StackReportDto = z.infer<typeof stackReportSchema>;
@@ -497,6 +517,8 @@ export interface StackReportAccount {
   readonly windows: readonly StackReportWindow[];
   /** A password account's sign-in inside the VM; absent for every other account and from an entry older than it. */
   readonly login?: StackReportLogin | null;
+  /** Egress's refusals of a client the account does not take, by closed hour; absent when none. */
+  readonly client_refusals?: readonly { readonly hour_ms: number; readonly bucket: ClientRefusalBucket }[];
 }
 /** A password account's sign-in as the report carries it, with JS numbers. */
 export interface StackReportLogin {
@@ -550,7 +572,7 @@ export interface StackReport {
   readonly relay_id: string;
   readonly seq: number;
   readonly boot: { readonly started_minute_ms: number; readonly egress_started_minute_ms: number | null; readonly lease_expires_at_s: number | null };
-  readonly config: { readonly console_version: number | null; readonly fetched_current: boolean; readonly fetched_minute_ms: number | null; readonly absent: (typeof STACK_CONFIG_ABSENT)[number] | null };
+  readonly config: { readonly console_version: number | null; readonly fetched_current: boolean; readonly fetched_minute_ms: number | null; readonly absent: (typeof STACK_CONFIG_ABSENT)[number] | null; readonly egress_console_version?: number | null };
   readonly cooling: { readonly mode: StackCoolingMode | null; readonly digest: string | null };
   readonly counters: ({ readonly request_unknown: number; readonly attempts_exceeded: number } & Partial<StackRelayChangeCounters> & Partial<StackObserveCounters>) | null;
   readonly accounts: readonly StackReportAccount[];
@@ -567,6 +589,8 @@ export interface StackReport {
   readonly vault?: StackReportVault;
   /** Aggregate pre-admission and in-entry refusal counters since boot; absent from older entries. */
   readonly entry_refusals?: EntryRefusalCounters;
+  /** What the VM understands (client-class.ts); absent from a VM before it. */
+  readonly capabilities?: readonly string[];
 }
 
 /** The report the console stores: the wire report with JS numbers. */

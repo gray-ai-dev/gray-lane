@@ -156,6 +156,10 @@ type wireAccount struct {
 	ProxyID          *string             `json:"proxy_id"`
 	MaxConcurrency   *uint64             `json:"max_concurrency"`
 	Windows          []wireAccountWindow `json:"windows"`
+	// AcceptedClients are the clients the account takes, null or absent for every one, and RouteAcceptedClients the
+	// routes with another limit (stack_clients.go).
+	AcceptedClients      *[]string         `json:"accepted_clients"`
+	RouteAcceptedClients []wireClientRoute `json:"route_accepted_clients"`
 }
 
 // stackVendors are the account vendors of §8 and the route each one calls.
@@ -243,6 +247,9 @@ func parseAccount(row wireAccount) (stackAccount, bool) {
 		return stackAccount{}, false
 	}
 	account := stackAccount{id: *row.AccountID, vendor: *row.Vendor}
+	if !account.parseClientLimits(row) {
+		return stackAccount{}, false
+	}
 	if row.CredentialType != nil {
 		if !inList(stackCredentialTypes[account.vendor], *row.CredentialType) {
 			return stackAccount{}, false
@@ -330,6 +337,10 @@ type wireRegistrationMeta struct {
 	// CountTokens, optional: true registers an Anthropic token-counting call (/anthropic/v1/messages/count_tokens),
 	// mutually exclusive with generation calls on /anthropic/v1/messages.
 	CountTokens bool `json:"count_tokens,omitempty"`
+	// ClientClass and RequestedModel, optional: the client the entry read from the customer's request and the model the
+	// customer named, by which the accounts' client limits are read (stack_clients.go). Absent, the client is unknown.
+	ClientClass    *string `json:"client_class"`
+	RequestedModel *string `json:"requested_model"`
 }
 
 // zeroCopyJSON aliases the slice json.Unmarshal passes into UnmarshalJSON (a subslice of the
@@ -391,6 +402,14 @@ func decodeWireRegistrationJSON(body []byte, jsonMaxBodyBytes, maxBodyBytes int6
 			}
 		case "count_tokens":
 			if err := json.Unmarshal(raw, &meta.CountTokens); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "client_class":
+			if err := json.Unmarshal(raw, &meta.ClientClass); err != nil {
+				return meta, nil, errStackControlInvalid
+			}
+		case "requested_model":
+			if err := json.Unmarshal(raw, &meta.RequestedModel); err != nil {
 				return meta, nil, errStackControlInvalid
 			}
 		case "received_b64":
@@ -660,7 +679,21 @@ func (s *server) putRequest(rec *responseRecorder, r *http.Request, rid string, 
 		refuse(errStackControlInvalid)
 		return
 	}
-	size := receivedBytes + int64(len(meta.Rewrite)+len(protocol)+len(*meta.Query))
+	caller := stackCaller{class: stackClientUnknown, route: clientRoute{protocol: protocol}}
+	named := 0 // the bytes of the two
+	if meta.ClientClass != nil {
+		caller.class = *meta.ClientClass
+		named += len(caller.class)
+	}
+	if meta.RequestedModel != nil {
+		caller.route.model = *meta.RequestedModel
+		named += len(caller.route.model)
+	}
+	if !validClientClass(caller.class) || (meta.RequestedModel != nil && !validModelID(caller.route.model)) {
+		refuse(errStackControlInvalid)
+		return
+	}
+	size := receivedBytes + int64(len(meta.Rewrite)+len(protocol)+len(*meta.Query)+named)
 	for name, value := range *meta.Headers {
 		size += int64(len(name) + len(value))
 	}
@@ -692,6 +725,7 @@ func (s *server) putRequest(rec *responseRecorder, r *http.Request, rid string, 
 		rewrite:       meta.Rewrite,
 		model:         rewriteModel(meta.Rewrite),
 		attemptsMax:   *meta.AttemptsMax,
+		caller:        caller,
 		expiresAt:     expiresAt,
 		size:          size,
 		receivedBytes: receivedBytes,

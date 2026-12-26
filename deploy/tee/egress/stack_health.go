@@ -55,6 +55,8 @@ type stackHealth struct {
 
 	mu       sync.Mutex
 	accounts map[string]*accountHealth
+	// clientHours counts the calls refused for their client by account (stack_clients.go).
+	clientHours map[string]clientHours
 	// The cooling document (S40): unset (mode off, no rule) until the first push.
 	pushed      bool
 	push        uint64
@@ -88,7 +90,7 @@ type stackHealth struct {
 func newStackHealth(now func() time.Time) *stackHealth {
 	return &stackHealth{now: now, startedMS: now().UnixMilli(), mode: coolingOff, accounts: map[string]*accountHealth{},
 		entries: map[coolingKey]*coolingEntry{}, auth: map[string]*accountAuthState{}, modelPerAccount: map[string]int{},
-		tableHashes: map[string][]string{}, tableCredGens: map[string][]uint64{}}
+		tableHashes: map[string][]string{}, tableCredGens: map[string][]uint64{}, clientHours: map[string]clientHours{}}
 }
 
 // accountHealth is one account's attempts in flight, their peak per minute, and its latest windows by key.
@@ -260,6 +262,8 @@ type stackHealthEntry struct {
 	Windows   []stackWindow        `json:"windows"`
 	// Login is a password account's sign-in inside the VM (stack_login.go loginHealth), absent for every other account.
 	Login *opsLoginHealth `json:"login,omitempty"`
+	// ClientRefusals are the closed hours in which the account refused a client (stack_clients.go).
+	ClientRefusals []stackClientHour `json:"client_refusals,omitempty"`
 }
 
 type stackHealthPeak struct {
@@ -326,7 +330,8 @@ func (h *stackHealth) snapshot(tableIDs []string) stackHealthDocument {
 	}
 	minute := floorMinute(nowMS)
 	for _, id := range ids {
-		entry := stackHealthEntry{AccountID: id, Cooling: byAccount[id], Windows: []stackWindow{}}
+		entry := stackHealthEntry{AccountID: id, Cooling: byAccount[id], Windows: []stackWindow{},
+			ClientRefusals: h.closedClientHoursLocked(id, nowMS)}
 		if entry.Cooling == nil {
 			entry.Cooling = []stackHealthCooling{}
 		}

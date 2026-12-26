@@ -2,6 +2,7 @@ import { sha256BareHex } from "@gray/attest";
 import { toJsonString, type Json } from "@gray/json";
 import { LANE_STACK_VENDORS, OPENAI_COMPATIBLE_VENDOR_IDS, type LaneStackVendor } from "@gray/lane";
 import { z } from "zod";
+import { acceptedClientsListSchema, stackCapabilitiesSchema } from "./client-class.ts";
 import { BridgeWireError } from "./error.ts";
 import { integersOfJson, numbersOfJson, uintSchema } from "./ints.ts";
 import { BRIDGE_LINE_PATTERN } from "./ops.ts";
@@ -52,7 +53,8 @@ export function stackTarget(relayId: string): string {
 const id = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
 const hex64 = z.string().regex(/^[0-9a-f]{64}$/);
 
-export const stackConfigRequestSchema = z.object({ relay_id: id, have: uintSchema }).strict();
+/** `capabilities`: what the asking VM understands (client-class.ts); absent from a VM before it. */
+export const stackConfigRequestSchema = z.object({ relay_id: id, have: uintSchema, capabilities: stackCapabilitiesSchema.optional() }).strict();
 export type StackConfigRequestDto = z.infer<typeof stackConfigRequestSchema>;
 
 const windowSchema = z.object({ seconds: uintSchema, max_requests: uintSchema, max_tokens: uintSchema, used_requests: uintSchema, used_tokens: uintSchema }).strict();
@@ -129,6 +131,12 @@ export function stackIdentityProblem(vendor: StackVendorName, identity: StackIde
  * (the sealed credential's type the relay declares) and `identity` (S32a) are later members: absent when the relay set
  * none, so an entry that predates them still reads every configuration whose accounts set none. `identity` is retired
  * (2026-11-18): still read, so a console that sends it is not refused, and never applied.
+ *
+ * `accepted_clients`: the client applications the account takes on every route it serves, null for every client, each
+ * value already worked out by the console from the account's own value, its routes' and the relay's settings
+ * (`@gray/snapshot` `resolveAccountRouteAcceptedClients`). `route_accepted_clients` names the routes where it differs.
+ * Sent only to a VM whose request named `account_accepted_clients`, and only for a relay with a saved value: absent, the
+ * account has no limit of its own and egress enforces nothing new.
  */
 const accountSchema = z
   .object({
@@ -144,9 +152,18 @@ const accountSchema = z
     credential_version: uintSchema,
     credential_type: z.enum(STACK_CREDENTIAL_TYPES).optional(),
     identity: stackIdentitySchema.optional(),
+    accepted_clients: acceptedClientsListSchema.nullable().optional(),
+    route_accepted_clients: z
+      .array(z.object({ protocol: z.string(), requested_model: z.string(), accepted_clients: acceptedClientsListSchema.nullable() }).strict())
+      .min(1)
+      .refine((rows) => new Set(rows.map((r) => `${r.protocol}\0${r.requested_model}`)).size === rows.length, { message: "a route is listed twice" })
+      .optional(),
   })
   .strict()
   .superRefine((a, ctx) => {
+    if (a.route_accepted_clients !== undefined && a.accepted_clients === undefined) {
+      ctx.addIssue({ code: "custom", path: ["route_accepted_clients"], message: "route_accepted_clients stands beside accepted_clients, which holds on every other route" });
+    }
     const problem = a.identity === undefined ? null : stackIdentityProblem(a.vendor, a.identity as StackIdentity);
     if (problem !== null) ctx.addIssue({ code: "custom", path: ["identity"], message: problem });
   });
@@ -272,6 +289,10 @@ export interface StackConfigAccount {
    * registered, and the entry ignores it (Gray sets no client-identity header; the vendor gets the client's own).
    */
   readonly identity?: StackIdentity;
+  /** The client applications the account takes, null for every client; absent when nothing limits the relay's accounts. */
+  readonly accepted_clients?: readonly string[] | null;
+  /** The routes where the account's list is another. */
+  readonly route_accepted_clients?: readonly { readonly protocol: string; readonly requested_model: string; readonly accepted_clients: readonly string[] | null }[];
 }
 export interface StackConfigProxy {
   readonly id: string;

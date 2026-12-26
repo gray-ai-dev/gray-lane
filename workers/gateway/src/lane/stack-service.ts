@@ -70,7 +70,8 @@ import { StackHealthService, type StackHealthView } from "./stack-health.ts";
 
 /** The two bridge ops the service calls (`StackConfigClient`). */
 export interface StackMetadataSource {
-  config(relayId: string, have: number): Promise<StackConfigAnswer>;
+  /** `plain`: asked without this VM's capabilities, for a bridge from before them. */
+  config(relayId: string, have: number): Promise<StackConfigAnswer & { readonly plain?: true }>;
   /** `stack.proxy_checks`: report the results, get the checks still pending (design §8.1, E1b). */
   proxyChecks(relayId: string, results: readonly ProxyCheckResult[]): Promise<readonly PendingProxyCheck[]>;
 }
@@ -232,6 +233,12 @@ export class StackConfigService implements StackRelayConfigProvider {
     return this.#entries;
   }
   #have = 0;
+  /** The console's digest of the held document, as it came with it. */
+  #heldDigest: string | null = null;
+  /** The held document answered a plain question: it may lack client limits the console has, and the report claims none. */
+  #heldPlain = false;
+  /** The digest of a form of the held version that was not taken because it lacks the held lists (`#dropsLimits`). */
+  #refusedDigest: string | null = null;
   /** Why the bridge serves nothing for the relay (its closed code), or null: logged when it changes. */
   #absent: StackAbsentCode | null = null;
   /** True after an authoritative `unknown_relay` cleared the relay, until a 200 poll restores it. */
@@ -247,6 +254,10 @@ export class StackConfigService implements StackRelayConfigProvider {
   #versions: Versions | null = null;
   /** The table egress last answered 204 to, and when. */
   #acked: { readonly digest: string; readonly at: number } | null = null;
+  /** The console version `#latest` was built from: `#have` can be past it, when a build was refused. Null for a plain document. */
+  #latestConsole: number | null = null;
+  /** The console version whose table egress holds, by its last 204, and when it was sent. */
+  #egressConsole: { readonly version: number | null; readonly at: number } | null = null;
   /** The latest versions whose table egress acknowledged: what `GET …/version` answers. */
   #announced: StackAnnounced | null = null;
   /**
@@ -352,6 +363,8 @@ export class StackConfigService implements StackRelayConfigProvider {
     return {
       metadata: this.#metadata,
       consoleVersion: this.#metadata === null ? null : this.#have,
+      egressConsole: this.#egressConsole,
+      plainConfig: this.#metadata !== null && this.#heldPlain,
       absent: this.#absent as StackHealthView["absent"],
       excluded: this.#latest?.excluded ?? null,
       fetchedCurrent: this.#latest !== null && current,
@@ -613,15 +626,25 @@ export class StackConfigService implements StackRelayConfigProvider {
     const relayId = this.#options.relayId;
     let configOk = false;
     try {
-      const answer = await this.#options.metadata.config(relayId, full ? 0 : this.#have);
+      let answer = await this.#options.metadata.config(relayId, full ? 0 : this.#have);
+      // One version can be served in two forms, with the accounts' client limits and without them, by what the request
+      // named and what the bridge passed on (StackConfigClient.config). `config: null` says only that the version is the
+      // held one; its digest is of the document as this VM would get it now, so another digest means: read it again. So
+      // does the first question with this VM's capabilities after a plain one.
+      if (answer.config === null && ((answer.digest !== this.#heldDigest && answer.digest !== this.#refusedDigest) || (this.#heldPlain && answer.plain !== true))) answer = await this.#options.metadata.config(relayId, 0);
       // `stack.entries` (docs/design/relay-outbound-only.md section 3.2): kept from the last answer that carried it.
       if (answer.entries !== undefined) {
         this.#entries = answer.entries;
         this.#entryAddrs = new Map((answer.entry_addrs ?? []).map((row) => [row.entry, row.addr]));
       }
-      if (answer.config !== null) {
+      if (answer.config !== null && this.#dropsLimits(answer.version, answer.config)) {
+        this.#refusedDigest = answer.digest;
+      } else if (answer.config !== null) {
+        this.#refusedDigest = null;
         this.#metadata = answer.config;
         this.#have = answer.version;
+        this.#heldDigest = answer.digest;
+        this.#heldPlain = answer.plain === true;
       }
       this.#options.onRelayRecord?.(relayId, answer.relay_record ?? null);
       if (this.#metadata !== null) this.#lastConfigAt = this.#options.now();
@@ -681,11 +704,22 @@ export class StackConfigService implements StackRelayConfigProvider {
     }
   }
 
+  /**
+   * Whether `document` is the held version without the client limits the held document has. Every save raises the version,
+   * so of one version's two forms the one with the lists is right, and the other came past a bridge or console that does
+   * not know them.
+   */
+  #dropsLimits(version: number, document: StackConfigDocument): boolean {
+    const limited = (of: StackConfigDocument) => of.accounts.some((account) => account.accepted_clients !== undefined);
+    return this.#metadata !== null && version === this.#have && limited(this.#metadata) && !limited(document);
+  }
+
   /** Rebuild the document from what is cached; a new digest is a new version (of each sequence whose digest moved). */
   #rebuild(): void {
     const metadata = this.#metadata;
     if (metadata === null) {
       this.#latest = null;
+      this.#latestConsole = null;
       this.#fetched = null;
       this.#rotatedSince.clear();
       // The console dropped the relay: egress's emptied table gets a version of its own, above the last
@@ -718,6 +752,7 @@ export class StackConfigService implements StackRelayConfigProvider {
       return;
     }
     this.#latest = document;
+    this.#latestConsole = this.#heldPlain ? null : this.#have;
     const versions = this.#versions;
     if (versions?.routing.digest === document.routingDigest && versions.credentials.digest === document.credentialsDigest) return;
     this.#numberVersions(document.routingDigest, document.credentialsDigest);
@@ -789,12 +824,15 @@ export class StackConfigService implements StackRelayConfigProvider {
     // boot, the push sequence orders pushes under one version, and a later boot's versions are larger.
     const version = versions.routing.value > versions.credentials.value ? versions.routing.value : versions.credentials.value;
     const desired = this.#desired(exact);
+    const console = this.#latestConsole;
     const body = stackTableBody(desired.rows);
     const lease = options.leaseBound?.();
     // The lease's bound is part of what egress holds: a changed revision or expiry (a renewal, a refusal) is pushed even with the same rows.
     const digest = `${sha256BareHex(new TextEncoder().encode(body))}${lease === undefined ? "" : `:${lease.until}:${lease.key}`}`;
     const acked = this.#acked;
     if (acked !== null && acked.digest === digest && options.now() - acked.at < options.pollMs) {
+      // The same rows under a newer console version: egress holds that version's table already.
+      if (this.#egressConsole !== null) this.#egressConsole = { ...this.#egressConsole, version: console };
       this.#announce(versions, desired.rotated);
       return "ok";
     }
@@ -805,6 +843,7 @@ export class StackConfigService implements StackRelayConfigProvider {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.pollMs);
+    const sentAt = options.now();
     let status: number;
     try {
       const response = await egress.fetch(STACK_ACCOUNTS_URL, {
@@ -821,6 +860,9 @@ export class StackConfigService implements StackRelayConfigProvider {
       status = response.status;
       await response.body?.cancel().catch(() => undefined);
     } catch (error) {
+      // Egress may have taken the table and only its answer is lost: what it holds is not known until the next 204.
+      this.#acked = null;
+      this.#egressConsole = null;
       this.#log({ level: "warn", event: "lane_stack_accounts_push_failed", relay_id: options.relayId, code: errorCode(error) });
       return "failed";
     } finally {
@@ -834,6 +876,7 @@ export class StackConfigService implements StackRelayConfigProvider {
       return "failed";
     }
     this.#acked = { digest, at: options.now() };
+    this.#egressConsole = { version: console, at: sentAt };
     this.#announce(versions, desired.rotated);
     return "ok";
   }

@@ -49,11 +49,13 @@ const (
 	// stack_identity_mismatch (S32a's first form: a client-identity value other than the registered one) is retired
 	// (owner, 2026-10-29: egress overwrites such a value) and kept reserved: egress never writes it, and readers
 	// (@gray/attest, the classifier) still know it, so no code means two things.
-	errStackAccountCooling   = "stack_account_cooling"
-	errStackIdentityMismatch = "stack_identity_mismatch"
-	errStackCoolingStale     = "stack_cooling_stale"
-	errStackTestsBusy        = "stack_tests_busy"
-	errStackCoolingFull      = "stack_cooling_full"
+	errStackAccountCooling = "stack_account_cooling"
+	// The account does not take the request's client (stack_clients.go). It says nothing of the account's state.
+	errStackAccountClientRefused = "stack_account_client_refused"
+	errStackIdentityMismatch     = "stack_identity_mismatch"
+	errStackCoolingStale         = "stack_cooling_stale"
+	errStackTestsBusy            = "stack_tests_busy"
+	errStackCoolingFull          = "stack_cooling_full"
 	// egress_limit (S17): the budget of -stack-max-bytes cannot hold the call. A refusal before the dial, and
 	// the reason of an `end` that cut an answer; on a cut answer nothing reaches the relay, its connection is
 	// closed. Also the in-flight body budget's refusal (-max-inflight-body-bytes, body_budget.go) on every path,
@@ -174,6 +176,8 @@ func refusalStatus(code string) int {
 		return http.StatusForbidden
 	case errStackAttemptsExceeded, errStackAccountCooling:
 		return http.StatusTooManyRequests
+	case errStackAccountClientRefused:
+		return clientRefusalStatus
 	case errStackRewriteRefused, errStackRouteRefused, errStackHeaderRefused, errStackHighRiskBetaRefused, errStackIdentityMismatch, errStackHelloRefused:
 		return http.StatusUnprocessableEntity
 	case errStackRequestExists, errStackRequestCommitted, errStackFeedBusy, errStackAccountsStale, errStackCoolingStale, errPeerPinsStale, errStackOpsAckStale,

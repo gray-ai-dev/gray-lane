@@ -17,6 +17,7 @@ import {
   PEER_BUDGET_MAX_MS,
   PEER_DEBUG_PREFIX,
   PEER_END_READS,
+  PEER_END_READS_ADVERTISED,
   PEER_HEADER,
   PEER_OVERLOADED_CODE,
   PEER_READS_HEADER,
@@ -290,10 +291,12 @@ const SESSION_CODES = new Set(["peer_session_missing", "peer_session_refused"]);
 
 /**
  * The reads an entry names on a hop: every word of PEER_END_READS this entry parses, except `fill_output`, which is the
- * request's own (`PeerCallInput.fillOutput`, lane/fill-output-gate.ts) and never named on the follow-up.
+ * request's own (`PeerCallInput.fillOutput`, lane/fill-output-gate.ts) and never named on the follow-up, and those of
+ * PEER_END_READS_ADVERTISED, which this entry names to no VM yet.
  */
-const READS_WITHOUT_FILL = PEER_END_READS.filter((word) => word !== "fill_output").join(",");
-const READS_WITH_FILL = PEER_END_READS.join(",");
+const EVERY_VM_READS = PEER_END_READS.filter((word) => !(PEER_END_READS_ADVERTISED as readonly string[]).includes(word));
+const READS_WITHOUT_FILL = EVERY_VM_READS.filter((word) => word !== "fill_output").join(",");
+const READS_WITH_FILL = EVERY_VM_READS.join(",");
 function requestReads(fillOutput: boolean): string {
   return fillOutput ? READS_WITH_FILL : READS_WITHOUT_FILL;
 }

@@ -30,6 +30,7 @@ import {
   type PeerErrorHeadersDto,
   type PeerRefusalCode,
   type StackTraceDto,
+  UNKNOWN_CLIENT_CLASS,
 } from "@gray/lane-wire";
 import { safeUsageCounters } from "@gray/ledger-keys";
 import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
@@ -68,7 +69,7 @@ import {
   type StackReturned,
 } from "./stack.ts";
 import { accountFaultEnded, healthyCandidates, proxyResetAccounts } from "./account-fault.ts";
-import { stackRouteAccountIds, type StackRelayConfig, type StackRelayRoute, type StackViolationFound } from "./stack-config.ts";
+import { stackRouteAccountIds, type StackCaller, type StackRelayConfig, type StackRelayRoute, type StackViolationFound } from "./stack-config.ts";
 import { DEBUG_ANSWER_CAPTURE_MAX_BYTES } from "./stack-debug.ts";
 import { keptDebugBody, sanitizeCapturedAttempt, type CapturedCallInput } from "./stack-debug-record.ts";
 import { grayOwnsEnding, relayFaulted } from "./stack-fault.ts";
@@ -407,6 +408,10 @@ class BackendRun {
   readonly #readsConnReused: boolean;
   /** The entry named `account_fault`: it reads `end.account_fault` on a `relay_failed` end of a proxied call reset before any answer. */
   readonly #readsAccountFault: boolean;
+  /** The entry reads `decline_client_refused`. */
+  readonly #readsClientRefused: boolean;
+  /** The call ended because the accounts asked do not take the request's client (`StackCall.refusedForClient`). */
+  #clientRefused = false;
   /**
    * The entry named `fill_output` for this request: a streamed Codex answer's empty terminal output goes out filled with
    * its done items, and the inner receipt declares it (gray-lane-response-rewrites-v2, lane/fill-output-gate.ts).
@@ -463,6 +468,7 @@ class BackendRun {
     this.#readsRestoredMedia = reads.has("restored_media");
     this.#readsConnReused = reads.has("conn_reused");
     this.#readsAccountFault = reads.has("account_fault");
+    this.#readsClientRefused = reads.has("decline_client_refused");
     this.#readsFillOutput = reads.has("fill_output");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
     // it, not once a full queue stopped it (case B, 2026-11-26), so the signal is what tells the hop left.
@@ -492,6 +498,11 @@ class BackendRun {
       const call = this.#call;
       // The rid ends at egress and the feed is read through `done` before the receipt is written (S26).
       await call?.close();
+      if (call !== null && ended.outcome === "not_dialed" && call.refusedForClient(this.#takesClient())) {
+        call.declineForClient();
+        this.#clientRefused = true;
+        ended = { outcome: "not_dialed", code: RELAY_DECLINED };
+      }
       if (call !== null) reportViolation(call, this.#input.violation, this.#input.envelope.rid);
       // Gray's own S18 check: failed on this call (alert, said again while it goes on), or passed (resolves it).
       if (call !== null) noteStackCheck(this.#input.config?.relayId ?? null, stackCheckSeen(call), this.#input.clock(), this.#input.alerts);
@@ -556,6 +567,25 @@ class BackendRun {
     }
   }
 
+  /** The request as the accounts' client limits read it. An entry that names no class (one before it) sent an unknown client. */
+  #caller(route: StackRelayRoute): StackCaller {
+    return { clientClass: this.#input.envelope.client_class ?? UNKNOWN_CLIENT_CLASS, protocol: route.protocol, requestedModel: route.requested_model };
+  }
+
+  /** The active accounts of the route that take the request's client. */
+  #routeAccounts(): readonly string[] {
+    const config = this.#input.config;
+    const route = this.#route;
+    return config === null || route === null ? [] : stackRouteAccountIds(config, route.vendor, route.upstream_model, this.#caller(route));
+  }
+
+  /** Whether the route's accounts take the request's client: false when it has active ones and none does. */
+  #takesClient(): boolean {
+    const config = this.#input.config;
+    const route = this.#route;
+    return config === null || route === null || stackRouteAccountIds(config, route.vendor, route.upstream_model).length === 0 || this.#routeAccounts().length > 0;
+  }
+
   /**
    * Egress's verdict on the route's whole active account pool for a `not_dialed` `relay_declined` attempt, from one
    * all-active-accounts check (`POST /v1/stack/pacing/status`): the pacing/rate-limit wait (ms), to an entry that reads
@@ -569,12 +599,10 @@ class BackendRun {
     const waitAgrees = this.#readsDeclinePacing && (attempts.length === 0 || pacingRetryAfterMsFromFeed(attempts) !== null);
     const heldAgrees = this.#readsDeclineHeld && heldFeed(attempts);
     if (!waitAgrees && !heldAgrees) return null;
-    const config = this.#input.config;
     const route = this.#route;
     const egress = this.#input.transport?.egress;
-    if (config === null || route === null || egress === undefined) return null;
-    const accounts = stackRouteAccountIds(config, route.vendor, route.upstream_model);
-    const verdict = await queryStackPacingStatus(egress, accounts, route.upstream_model, this.#input.timers);
+    if (this.#input.config === null || route === null || egress === undefined) return null;
+    const verdict = await queryStackPacingStatus(egress, this.#routeAccounts(), route.upstream_model, this.#caller(route), this.#input.timers);
     if (verdict?.kind === "held") return heldAgrees ? verdict : null;
     if (verdict?.kind === "wait" && waitAgrees && Number.isSafeInteger(verdict.ms) && verdict.ms >= 1) return { kind: "wait", ms: Math.min(verdict.ms, PEER_DECLINE_RETRY_AFTER_MAX_MS) };
     return null;
@@ -591,13 +619,12 @@ class BackendRun {
     if (call.feed.limited !== null) return null;
     const rested = proxyResetAccounts(call.feed.dialed());
     if (rested === null) return null;
-    const config = this.#input.config;
     const route = this.#route;
     const egress = this.#input.transport?.egress;
-    if (config === null || route === null || egress === undefined) return null;
-    const candidates = healthyCandidates(stackRouteAccountIds(config, route.vendor, route.upstream_model), rested);
+    if (this.#input.config === null || route === null || egress === undefined) return null;
+    const candidates = healthyCandidates(this.#routeAccounts(), rested);
     if (candidates.length === 0) return 0;
-    return await queryStackFreeAccounts(egress, candidates, route.upstream_model, this.#input.timers);
+    return await queryStackFreeAccounts(egress, candidates, route.upstream_model, this.#caller(route), this.#input.timers);
   }
 
   /** The `end` frame, held to `peerEndSchema`'s rules by its outcome. */
@@ -658,6 +685,9 @@ class BackendRun {
       ...(ended.outcome === "not_dialed" && ended.code === RELAY_DECLINED && call?.declineStatus !== null && call?.declineStatus !== undefined && this.#readsDeclineStatus
         ? { decline_status: BigInt(call.declineStatus) }
         : {}),
+      // No vendor was called because the accounts asked do not take the client, to an entry that reads it; a wait or a hold of
+      // the accounts that do take it says more, and stands alone.
+      ...(this.#clientRefused && declineVerdict === null && this.#readsClientRefused ? { decline_client_refused: true as const } : {}),
       // A proxied call reset before any answer, to an entry that reads it (`#healthyAccounts`; only on such an end).
       ...(healthy !== null && this.#readsAccountFault && accountFaultEnded(ended) ? { account_fault: { scope: "account" as const, healthy_accounts: BigInt(healthy) } } : {}),
     };
@@ -829,9 +859,10 @@ class BackendRun {
         relayChanges: envelope.relay_changes !== "exclude",
         ...(isCount ? { countTokens: true } : {}),
       }),
+      caller: this.#caller(route),
       attemptsMax: input.config.limits.attempts_max,
       expiresAt: Math.ceil(deadline / 1000),
-      headers: stackRelayHeaders(input.request.headers, protocol, input.config.inboundToken, rid, body.routeModel, conversation),
+      headers: stackRelayHeaders(input.request.headers, protocol, input.config.inboundToken, rid, body.routeModel, conversation, envelope.client_class),
       egress: input.transport.egress,
       relay: input.transport.relay,
       // docs/design/relay-debug-sharing.md: egress writes each forwarded body into the feed for the debug capture.

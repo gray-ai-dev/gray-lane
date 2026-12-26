@@ -2,6 +2,7 @@ import { bytesToLowerHex, ed25519Sign, ed25519Verify, isDigestField, jcsBytes, l
 import { parseSerde, toJsonString, type Json } from "@gray/json";
 import { ATTEMPT_MEASURE_MAX_MS } from "@gray/request-index";
 import { z } from "zod";
+import { clientClassSchema } from "./client-class.ts";
 import { BridgeWireError } from "./error.ts";
 import { uintSchema } from "./ints.ts";
 import { EGRESS_CHECK_FAILED_CODE, EGRESS_RESTORED_MEDIA_CODE, PEER_GATE_REFUSED, PEER_OVERLOADED_CODE, PEER_PLAN_CODES, PEER_REFUSAL_CODES, PEER_REFUSAL_STATUS, type PeerRefusalCode } from "./not-dialed.ts";
@@ -157,9 +158,20 @@ export const PEER_READS_HEADER = "x-gray-peer-reads";
  * gray-lane-verify 1.13.0 or later) or the rollout for unmarked clients has started, and never for a client that sent
  * `x-gray-receipt-rewrites: v1` (gateway lane/fill-output-gate.ts). Without it, or from a stack VM before it, the
  * stream goes as the vendor sent it and its receipt declares no such rewrite.
+ *
+ * `decline_client_refused`: `decline_client_refused: true` on a `not_dialed` `relay_declined` `end` when no vendor was
+ * called because the accounts asked do not take the request's client. The entry counts it as a decline before dialing,
+ * against no route, and keeps the reason to itself. Named only to a stack VM whose hello advertised
+ * `account_accepted_clients` (`PEER_END_READS_ADVERTISED`).
  */
-export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault", "restored_media", "fill_output"] as const;
+export const PEER_END_READS = ["checks", "receipt_refused", "vendor_event", "attempts_trace", "error_headers", "relay_status", "gate_refused", "gate_cut", "hosted_tools", "upstream_stream_timing", "decline_pacing", "decline_status", "check_failed", "decline_held", "conn_reused", "account_fault", "restored_media", "fill_output", "decline_client_refused"] as const;
 export type PeerEndRead = (typeof PEER_END_READS)[number];
+
+/**
+ * The words an entry names only to a stack VM that advertised what they belong to, never to every VM: one before
+ * PEER_READS_MAX_LENGTH reads 256 characters and drops a longer header whole, and the other words nearly fill that.
+ */
+export const PEER_END_READS_ADVERTISED = ["decline_client_refused"] as const satisfies readonly PeerEndRead[];
 
 /**
  * The `end.code`s of a `relay_failed` end that may carry `account_fault`: what the stack VM's lane makes of a call whose
@@ -203,9 +215,12 @@ const hostedToolCount = uintSchema.min(1n);
 /** One age in `end.upstream_stream_timing`: whole milliseconds on the stack VM's clock, at most an attempt measure's 24 hours. */
 const streamAge = uintSchema.max(BigInt(ATTEMPT_MEASURE_MAX_MS)).nullable();
 
-/** The longest PEER_READS_HEADER value read: every word of a few generations, with room. */
-/** The longest `x-gray-peer-reads` a stack VM reads; a longer one it drops whole, every word in it. */
-export const PEER_READS_MAX_LENGTH = 256;
+/**
+ * The longest `x-gray-peer-reads` a stack VM reads; a longer one it drops whole, every word in it. Stack VMs of releases
+ * before this bound read 256 characters, so an entry names no more than that until none of them serves
+ * (test/peer.test.ts holds every word of PEER_END_READS to it).
+ */
+export const PEER_READS_MAX_LENGTH = 1024;
 
 /** The words of PEER_END_READS that `headers` name in PEER_READS_HEADER; none without it, past its bound, or for an unknown word. */
 export function peerReadsOf(headers: Headers): ReadonlySet<PeerEndRead> {
@@ -285,6 +300,12 @@ export const peerEnvelopeSchema = z
      * `peer_malformed`.
      */
     count_tokens: z.literal(true).optional(),
+    /**
+     * The class of the request's client as the entry read it from the request (client-class.ts), for the accounts that take
+     * only some: a confirmed application's id or `unknown`. Sent only to a stack VM whose hello advertised
+     * `account_accepted_clients`: one before it refuses the envelope.
+     */
+    client_class: clientClassSchema.optional(),
   })
   .strict();
 export type PeerEnvelopeDto = z.infer<typeof peerEnvelopeSchema>;
@@ -593,6 +614,12 @@ export const peerEndSchema = z
      */
     decline_held: z.literal(true).optional(),
     /**
+     * No vendor was called because the accounts asked do not take the request's client (`decline_client_refused` in
+     * `PEER_END_READS`), carried only on `outcome: "not_dialed", code: "relay_declined"` with `decline_status` 429, or
+     * without a form, and with neither a wait nor a hold.
+     */
+    decline_client_refused: z.literal(true).optional(),
+    /**
      * The attempt's fault was one account's (`account_fault` in `PEER_END_READS`): its last vendor call went through
      * its account's proxy and ended `vendor_reset` with nothing answered, egress rested that account, and
      * `healthy_accounts` of the route's other accounts for its model could take a call now. Carried only on a
@@ -638,6 +665,11 @@ export const peerEndSchema = z
     }
     if (end.decline_held !== undefined && end.decline_retry_after_ms !== undefined) {
       issue("decline_held", "a held route names no wait: decline_held and decline_retry_after_ms exclude each other");
+    }
+    if (end.decline_client_refused !== undefined) {
+      if (end.outcome !== "not_dialed" || end.code !== "relay_declined") issue("decline_client_refused", "decline_client_refused is carried only on a not_dialed relay_declined end");
+      if (end.decline_status !== undefined && end.decline_status !== 429n) issue("decline_client_refused", "a refused client is no decline of the relay: its form is 429");
+      if (end.decline_retry_after_ms !== undefined || end.decline_held !== undefined) issue("decline_client_refused", "a refused client names no wait and no hold");
     }
     if (end.account_fault !== undefined && (end.outcome !== "relay_failed" || end.code === null || !(PEER_ACCOUNT_FAULT_CODES as readonly string[]).includes(end.code))) {
       issue("account_fault", "account_fault is carried only on a relay_failed end of a call whose vendor call was reset before any answer");

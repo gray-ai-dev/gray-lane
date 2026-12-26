@@ -144,6 +144,28 @@ export interface StackAccountRow {
   readonly proxy_id?: string;
   readonly max_concurrency?: bigint;
   readonly windows?: readonly StackAccountWindow[];
+  /** The clients the account takes and the routes with another limit, which egress enforces (stack_clients.go). */
+  readonly accepted_clients?: readonly string[] | null;
+  readonly route_accepted_clients?: readonly StackClientRoute[];
+}
+
+/** One route's client limit (`stack.config` `route_accepted_clients`). */
+export type StackClientRoute = NonNullable<StackConfigAccount["route_accepted_clients"]>[number];
+
+/**
+ * The account's client limits as the console worked them out, for the container's document and for egress's table alike;
+ * nothing when it sent none. Egress refuses a whole table for a row past its bounds (stack_clients.go), so what it would
+ * refuse is left out and stays limited: no request goes on a route of a protocol this lane does not serve or of a model
+ * name egress takes in no registration, and an account with more routes than egress reads takes no client.
+ */
+const CLIENT_ROUTES_MAX = 4_096;
+const ROUTE_MODEL_MAX_BYTES = 256;
+const routeModelTaken = (model: string) => model !== "" && !/[\u0000-\u001f\u007f-\u009f]/.test(model) && new TextEncoder().encode(model).length <= ROUTE_MODEL_MAX_BYTES;
+function clientLimits(account: StackConfigAccount): { readonly accepted_clients?: readonly string[] | null; readonly route_accepted_clients?: readonly StackClientRoute[] } {
+  if (account.accepted_clients === undefined) return {};
+  const routes = (account.route_accepted_clients ?? []).filter((route) => isLaneProtocol(route.protocol) && routeModelTaken(route.requested_model));
+  if (routes.length > CLIENT_ROUTES_MAX) return { accepted_clients: [] };
+  return { accepted_clients: account.accepted_clients, ...(routes.length === 0 ? {} : { route_accepted_clients: routes }) };
 }
 
 /** What a build needs. */
@@ -261,6 +283,7 @@ function servedAccount(account: StackConfigAccount, credential: Credential): Jso
     })),
     status: account.status,
     labels: [...account.labels],
+    ...(clientLimits(account) as JsonObject),
   };
 }
 
@@ -343,6 +366,7 @@ export function buildStackDocument(input: StackDocumentInput): StackDocument {
       ...(account.proxy_id === null || sealed.egress === undefined ? {} : { proxy: egressValue(sealed.egress), proxy_id: account.proxy_id }),
       ...(account.max_concurrency > 0 ? { max_concurrency: BigInt(account.max_concurrency) } : {}),
       ...(windows.length > 0 ? { windows } : {}),
+      ...clientLimits(account),
     });
   }
 
@@ -442,7 +466,16 @@ export function buildStackDocument(input: StackDocumentInput): StackDocument {
       appendTexts: servedAppends.map((append) => ({ templateId: append.id, position: append.position, text: append.text })),
       appendsBy,
       limits,
-      accounts: served.filter(({ account }) => account.status === "active").map(({ account }) => ({ id: account.id, vendor: account.vendor, models: [...account.models] })),
+      accounts: served.filter(({ account }) => account.status === "active").map(({ account }) => {
+        const { accepted_clients, route_accepted_clients } = clientLimits(account);
+        return {
+          id: account.id,
+          vendor: account.vendor,
+          models: [...account.models],
+          ...(accepted_clients === undefined ? {} : { acceptedClients: accepted_clients }),
+          ...(route_accepted_clients === undefined ? {} : { routeAcceptedClients: route_accepted_clients }),
+        };
+      }),
     },
     table,
     excluded,

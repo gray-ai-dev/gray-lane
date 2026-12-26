@@ -102,10 +102,10 @@ import { SseDecoder, SseFrames, type SseEvent } from "@gray/protocol";
 import type { StreamTimers } from "../client.ts";
 import { OutputFill } from "../output-fill.ts";
 import { base64Bytes } from "../crypto.ts";
-import type { StackRelayAppend, StackRelayConfig, StackRelayRoute, StackVendor, StackViolationFound } from "./stack-config.ts";
+import type { StackCaller, StackRelayAppend, StackRelayConfig, StackRelayRoute, StackVendor, StackViolationFound } from "./stack-config.ts";
 import { StackDecodeError, stackDecodedBody } from "./stack-coding.ts";
 import { STACK_FAULT_OWNER, relayFaulted, stackFaultWhy, type FaultLike } from "./stack-fault.ts";
-import { STACK_CONVERSATION_HEADER, STACK_ROUTE_MODEL_HEADER } from "./stack-rewrite.ts";
+import { STACK_CLIENT_HEADER, STACK_CONVERSATION_HEADER, STACK_ROUTE_MODEL_HEADER } from "./stack-rewrite.ts";
 import { LANE_BODY_RAW_MAX_BYTES, PEER_DEFAULT_MAX_BODY_BYTES, RELAY_MAX_BODY_BYTES_HEADER, STACK_BODY_MAX_BYTES } from "./body-limits.ts";
 
 /**
@@ -310,15 +310,17 @@ export function stackClientHeaders(client: Headers, protocol: LaneProtocol): Rec
 /**
  * The headers of the container call: the client's own ({@link stackClientHeaders}), the inbound token, the rid, the
  * config route it serves (`X-Gray-Route-Model`: the body's `model` is the upstream one, `stack-rewrite.ts`) and the
- * request's conversation (`X-Gray-Conversation`, absent when the client named no session).
+ * request's conversation (`X-Gray-Conversation`, absent when the client named no session), and the client's class
+ * (`X-Gray-Client`, absent from an entry that names none).
  */
-export function stackRelayHeaders(client: Headers, protocol: LaneProtocol, inboundToken: string, rid: string, routeModel: string, conversation?: string): Headers {
+export function stackRelayHeaders(client: Headers, protocol: LaneProtocol, inboundToken: string, rid: string, routeModel: string, conversation?: string, clientClass?: string): Headers {
   const headers = new Headers(stackClientHeaders(client, protocol));
   headers.set("content-type", "application/json");
   headers.set("authorization", `Bearer ${inboundToken}`);
   headers.set(STACK_REQUEST_HEADER, rid);
   headers.set(STACK_ROUTE_MODEL_HEADER, routeModel);
   if (conversation !== undefined) headers.set(STACK_CONVERSATION_HEADER, conversation);
+  if (clientClass !== undefined) headers.set(STACK_CLIENT_HEADER, clientClass);
   return headers;
 }
 
@@ -549,6 +551,7 @@ async function postStackPacingStatus(
   egress: (url: string, init: RequestInit) => Promise<Response>,
   accounts: readonly string[],
   model: string,
+  caller: StackCaller,
   timers: StreamTimers,
 ): Promise<JsonObject | null> {
   if (accounts.length === 0 || accounts.length > STACK_PACING_STATUS_MAX_ACCOUNTS) return null;
@@ -558,7 +561,7 @@ async function postStackPacingStatus(
     const response = await egress(`${STACK_EGRESS_ORIGIN}${STACK_PACING_STATUS_PATH}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ accounts: [...accounts], model }),
+      body: JSON.stringify({ accounts: [...accounts], model, client_class: caller.clientClass, protocol: caller.protocol, requested_model: caller.requestedModel }),
       signal: controller.signal,
     });
     if (response.status !== 200) {
@@ -586,9 +589,10 @@ export async function queryStackPacingStatus(
   egress: (url: string, init: RequestInit) => Promise<Response>,
   accounts: readonly string[],
   model: string,
+  caller: StackCaller,
   timers: StreamTimers,
 ): Promise<StackPoolVerdict | null> {
-  const parsed = await postStackPacingStatus(egress, accounts, model, timers);
+  const parsed = await postStackPacingStatus(egress, accounts, model, caller, timers);
   if (parsed === null) return null;
   const held = get(parsed, "held");
   if (held !== undefined && typeof held !== "boolean") return null;
@@ -610,9 +614,10 @@ export async function queryStackFreeAccounts(
   egress: (url: string, init: RequestInit) => Promise<Response>,
   accounts: readonly string[],
   model: string,
+  caller: StackCaller,
   timers: StreamTimers,
 ): Promise<number | null> {
-  const parsed = await postStackPacingStatus(egress, accounts, model, timers);
+  const parsed = await postStackPacingStatus(egress, accounts, model, caller, timers);
   if (parsed === null) return null;
   const raw = get(parsed, "free");
   const free = typeof raw === "bigint" ? Number(raw) : raw;
@@ -681,6 +686,11 @@ export class StackFeed {
    * resets the position while nothing was released, and is a fault after a release).
    */
   current: StackFeedAttempt | null = null;
+  /**
+   * Calls egress refused because their account does not take the request's client (`client_refused` records). They are no
+   * attempts: they have no number, reach no receipt and no trace, and count toward no bound of the relay's.
+   */
+  clientRefused = 0;
   /** `done` arrived: the rid ended at egress. */
   done = false;
   /** The reader stopped (after `done`, or the feed's connection ended). */
@@ -785,6 +795,11 @@ export class StackFeed {
       // record the receipt could not close.
       if (!this.settled) throw new Error("done");
       this.done = true;
+      return null;
+    }
+    if (t === "client_refused") {
+      stackId(get(record, "account_id"));
+      this.clientRefused += 1;
       return null;
     }
     const n = num(get(record, "n"));
@@ -1111,6 +1126,8 @@ export interface StackCallInput {
   /** The route's vendor, registered: egress refuses an account of another (S32 `stack_route_refused`). */
   readonly vendor: StackVendor;
   readonly rewrite: StackRewriteSpec;
+  /** The request as the accounts' client limits read it, registered: egress refuses an account that does not take it. */
+  readonly caller: StackCaller;
   /** Section 8 `limits.attempts_max`: what egress enforces, as the relay was told (S15). */
   /**
    * Ask egress for each accepted call's forwarded body (`forwarded` records, docs/design/relay-debug-sharing.md): a
@@ -1419,6 +1436,8 @@ export class StackCall {
         expires_at: input.expiresAt,
         ...(this.#captureForwarded ? { forwarded: true } : {}),
         ...(input.countTokens === true ? { count_tokens: true } : {}),
+        client_class: input.caller.clientClass,
+        requested_model: input.caller.requestedModel,
       };
       // The client's bytes go to egress once; this call keeps no reference to them after that.
       const refusal = await this.#register(meta, this.#take("received"));
@@ -1462,7 +1481,8 @@ export class StackCall {
           // holds nothing, and a 413 at or under 4 MiB stays the relay's error.
           const tooLarge = !declined && response.status === 413 && forwardedSize > PEER_DEFAULT_MAX_BODY_BYTES;
           const outcome = await this.#failed(relayStatusFault(declined));
-          if (tooLarge && outcome.kind === "not_dialed") {
+          // Nor after egress refused a call for its client: the container's status is then its own form of that refusal.
+          if (tooLarge && outcome.kind === "not_dialed" && this.feed.clientRefused === 0) {
             input.onRelayMaxBodyBytes?.(String(PEER_DEFAULT_MAX_BODY_BYTES));
             return { kind: "failed", outcome: { kind: "not_dialed", code: "body_over_stack_limit" } };
           }
@@ -1710,6 +1730,25 @@ export class StackCall {
    */
   get egressRefusedRelayChange(): boolean {
     return this.feed.dialed().length === 0 && [...this.feed.attempts.values()].some((attempt) => isEgressRelayChangeRefusal(attempt.refused?.code) && attempt.refused?.checkFailed !== true);
+  }
+
+  /**
+   * The call ended before a vendor because the accounts do not take the request's client: egress refused calls for it, or
+   * the container declined without one and no account takes the client (`accountsTakeClient` false). Any other refusal but
+   * cooling decides instead. Read after `close`, of a call that ended `not_dialed` on the container's own answer.
+   */
+  refusedForClient(accountsTakeClient: boolean): boolean {
+    if ((this.declineStatus === null && this.relayStatus === null) || this.feed.dialed().length > 0) return false;
+    const attempts = [...this.feed.attempts.values()];
+    if (!attempts.every((attempt) => attempt.refused?.code === "stack_account_cooling")) return false;
+    return this.feed.clientRefused > 0 || (this.declineStatus !== null && attempts.length === 0 && !accountsTakeClient);
+  }
+
+  /** Makes such a call the decline it is, whatever status the container passed on: no fault of the relay's software. */
+  declineForClient(): void {
+    this.declineStatus = 429;
+    this.relayStatus = null;
+    this.fault = { by: "relay", why: RELAY_DECLINED };
   }
 
   /**
