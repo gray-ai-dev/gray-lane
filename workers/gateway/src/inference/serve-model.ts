@@ -2,6 +2,7 @@
  * One model of the customer's list (`InferenceRun`, inference.ts): its state before it is served and after it failed,
  * and its service, from its routes, its continuation and its translation to admission.
  */
+import { clientAdmitted } from "@gray/client-apps";
 import { parseContinuationEarlierBuckets } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { CONTINUATION_ERRORS, continuationReferences, pinContinuation, restrictToPinned, storesContinuation } from "@gray/continuation";
@@ -9,7 +10,7 @@ import { ApiError } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
 import { type Json, type JsonObject, isObject } from "@gray/json";
 import { type CanonicalRequest, NO_PRICING_FEATURES, PromptUnits, type Protocol, type RequestedPricingFeatures, estimateCanonicalRequestInputTokens, extractPricingFeatures, parseRequest, requestCompacts } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, type PriceMeter, type RoutingPoolFallback, type RoutingPoolFallbackReason, type RoutingPoolRefusalReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, type RoutingPoolFallback, type RoutingPoolFallbackReason, type RoutingPoolRefusalReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
 import { ENTRY_TRANSLATED_APIS } from "@gray/snapshot";
 import { POOL_FALLBACK_PRICE_CAP_BPS, type PrivatePoolFallbackRoutes, resolvePrivatePoolEntry } from "@gray/snapshot/rate-overlay";
 import { RESPONSES_FALLBACK, admissionOutputCap, selectTranslation, translationTargets } from "@gray/translation";
@@ -21,8 +22,7 @@ import { continuesEarlierResponse, isAttestedRequiredRoute, laneContinuationTran
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
 import { type ParsedRequest, continuationBody, hasNativeProviderState } from "../parse.ts";
-import { priorityRouteKind } from "../money.ts";
-import { clientLimitsSentence, refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, tierAdmitted, trustedRoute, type Unadmitted, unadmitted, unverifiable, verifiableRoute, verifiableUnavailableError, withClientLimits } from "../preference.ts";
+import { refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, tierAdmitted, trustedRoute, unadmitted, unverifiable, verifiableRoute, verifiableUnavailableError } from "../preference.ts";
 import { listFilter } from "../request-routing.ts";
 import { chatCapFieldMatches, chatCapPresenceOf, incompatibleChatCapField, regionUnavailableError, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
@@ -32,15 +32,13 @@ import { NO_TRANSLATION, entryMixedTranslationTargets, entryRulesWithout, mixedM
 import { type AdmissionRun, type PriceOverflowFallback, admit, applyPriceOverflowGuard, priceOverflowAllowedContext } from "./admission.ts";
 import { poolRefusedFactsOf, preferenceRefusedFactsOf, rankedParams } from "./ranking.ts";
 import { settleHeld } from "./attempt.ts";
-import { ignoreNarrowedToSingleSupplier } from "./settle-pure.ts";
 import { continuationStoreTiming } from "./hold.ts";
 import { restartLaneResponse } from "./lane-receipt.ts";
 import { noteRelaxable, refuse, unserved } from "./record.ts";
 import { poolRefused, poolUnavailable } from "./pool-unavailable.ts";
-import { estimatedInputTokens, estimatedTranslatedInputTokens, promptUnits, upstreamPromptUnits } from "./request-body.ts";
+import { estimatedTranslatedInputTokens, promptUnits } from "./request-body.ts";
 import { pricingOptionsFor } from "./sizing.ts";
-import { entryPeers, laneRoutes, rankRegion, stackPeersOf, stackRoute } from "./stack-routes.ts";
-import { clientMaySend, clientServedByRoute } from "../route-clients.ts";
+import { entryPeers, laneRoutes, rankRegion, stackRoute } from "./stack-routes.ts";
 import { rankingFeedAt } from "./state.ts";
 import { resolveToolIds } from "./tool-call-ids.ts";
 import type { ModelResult } from "./types.ts";
@@ -95,10 +93,7 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   run.facts.privatePricingSession = null;
   run.routing.priceOverflowExcluded = 0;
   run.routing.priceOverflowGuarded = false;
-  run.routing.crossBandFallback = false;
   run.routing.priceGuard = null;
-  run.routing.nitro = false;
-  run.settlement.servedServiceTier = null;
   // The first model starts from the request's own state; a model served again (the relaxed floor's pass, intake.ts)
   // starts afresh like any later one.
   if (index === 0 && !again) return;
@@ -186,7 +181,7 @@ function resolveTranslationTargets(
         r.model === canonical.model &&
         r.protocol === upstream &&
         tierAdmitted(run.routing.preference, r) &&
-        clientMaySend(run.client.client, r, stackPeersOf(run, r)) &&
+        clientAdmitted(run.client.client, r.acceptedClients) &&
         (!laneMode || !(upstream === "open_ai_chat" && r.chatCapField !== undefined)),
     );
   // A snapshot without the mapped pairs says it by its routes, as `unrouted` reads it.
@@ -245,7 +240,7 @@ function resolveMixedCrossRecords(input: {
   readonly sealedFromNative?: boolean;
   readonly isPrivatePool: boolean;
   readonly confidentialOnly: boolean;
-}): { readonly crossRecords: RouteRecord[]; readonly preIgnoreCrossRecords: RouteRecord[]; readonly targetOrder: readonly Protocol[] } | null {
+}): { readonly crossRecords: RouteRecord[]; readonly targetOrder: readonly Protocol[] } | null {
   const { run, snapshot, canonical, protocol, parsed, pinBody, now, laneMode, region, hasNative, sealedFromNative, isPrivatePool, confidentialOnly } = input;
   // Rollback switch (ENTRY_MIXED_RANKING, default on): when flipped off, fall straight into the pre-PR native-only path.
   if (snapshot.entryMixedRanking === "off") return null;
@@ -281,10 +276,6 @@ function resolveMixedCrossRecords(input: {
   }
   if (targets === undefined || targets.length === 0) return null;
 
-  // Accelerated service tiers (`service_tier: "priority"`, `speed: "fast"`) stay on the native or explicit
-  // translation path rather than mixed-protocol ranking (where cross-protocol translation drops `service_tier`).
-  if (extractPricingFeatures(protocol, parsed.value).serviceTier !== null) return null;
-
   // Preserve opaque provider state (signed thinking, Responses encrypted_content — including encrypted_content carried in
   // Turn 1 native ZDR sealed state) and native-only features (hosted tools, accelerated service tiers, server-side
   // compaction) when native routes exist; what an earlier translated turn left (a `gr1.` carrier) is no native state, and a
@@ -300,11 +291,11 @@ function resolveMixedCrossRecords(input: {
       return null;
     }
     if (canonical.hasHostedTools) return null;
+    if (extractPricingFeatures(protocol, parsed.value).serviceTier !== null) return null;
     if (requestCompacts(protocol, parsed.value)) return null;
   }
 
   const crossRecords: RouteRecord[] = [];
-  const preIgnoreCrossRecords: RouteRecord[] = [];
   for (const r of mixedModelCandidateRoutes(snapshot, canonical.model)) {
     if (
       r.protocol === protocol ||
@@ -313,7 +304,7 @@ function resolveMixedCrossRecords(input: {
       releaseOutdated(r, now) ||
       r.availabilityDown === true ||
       !tierAdmitted(preference, r) ||
-      !clientMaySend(run.client.client, r, stackPeersOf(run, r)) ||
+      !clientAdmitted(run.client.client, r.acceptedClients) ||
       !regionMatches(region, r.serviceRegion) ||
       !capable(r, canonical, false)
     ) {
@@ -328,12 +319,11 @@ function resolveMixedCrossRecords(input: {
     ) {
       continue;
     }
-    preIgnoreCrossRecords.push(r);
     if (!preference.isDefault() && !preference.admits(...refsOf(r))) continue;
     crossRecords.push(r);
   }
-  if (crossRecords.length === 0 && preIgnoreCrossRecords.length === 0) return null;
-  return { crossRecords, preIgnoreCrossRecords, targetOrder: targets };
+  if (crossRecords.length === 0) return null;
+  return { crossRecords, targetOrder: targets };
 }
 
 function floorAnchorsFor(
@@ -351,7 +341,7 @@ function floorAnchorsFor(
   const requireTrusted = preference.verifiable || preference.trustedHosts !== null;
   return modelPriceFloorAnchors(snapshot, request, now, mediaUnknown, {
     tier: (r) => tierAdmitted(preference, r),
-    client: (r) => clientServedByRoute(run.client.client, r),
+    client: (r) => clientAdmitted(run.client.client, r.acceptedClients),
     trusted: (r) => !requireTrusted || trusted(r),
     preference: (r) => preference.isDefault() || preference.admits(...refsOf(r)),
     region: (r) => regionMatches(region, r.serviceRegion),
@@ -376,10 +366,6 @@ interface TranslationServeContext {
   readonly chatCapCompatible: (route: RouteRecord) => boolean;
   readonly billed: () => ReturnType<typeof billedInputOf>;
   readonly noRouteError: (rules?: Parameters<typeof unrouted>[5]) => ApiError;
-  /** The answer every client gets when the request's conditions leave the model no route, whoever asks; null when they do not. */
-  readonly refusedForAll?: (() => ModelResult) | null;
-  readonly ignoreSingleSupplier?: boolean;
-  readonly preIgnoreNative?: readonly RouteRecord[];
 }
 
 /**
@@ -392,7 +378,7 @@ async function serveTranslation(
   ctx: TranslationServeContext,
   priceOverflowFallback: PriceOverflowFallback | null,
 ): Promise<ModelResult> {
-  const { run, snapshot, key, parsed, body, canonical, candidates, bodyRead, now, laneMode, region, pinBody, trusted, chatCapCompatible, billed, noRouteError, refusedForAll } = ctx;
+  const { run, snapshot, key, parsed, body, canonical, candidates, bodyRead, now, laneMode, region, pinBody, trusted, chatCapCompatible, billed, noRouteError } = ctx;
   const { cfg } = run.deps;
   const protocol = run.protocol;
   const skippedBeforeFallback = run.admitting.skippedRoutes.length;
@@ -424,7 +410,7 @@ async function serveTranslation(
     priceOverflowFallback !== null,
   );
   if (targets === null) {
-    return priceOverflowFallback === null ? (refusedForAll?.() ?? unserved(run, noRouteError(rules), "routes")) : failPriceOverflowClosed();
+    return priceOverflowFallback === null ? unserved(run, noRouteError(rules), "routes") : failPriceOverflowClosed();
   }
   // A translated request without entry TEE-expanded continuation state has nothing on the upstream protocol to
   // continue from: refuse with 400 `lane_continuation_unsupported`.
@@ -464,39 +450,7 @@ async function serveTranslation(
     };
   }
   run.admitting.admission = "translation";
-  // At the entry an endpoint route alone (`entryRules`): a lane relay's route, a relay stack's or a peer's is never a target.
-  const candidateRoutes = (upstream: Protocol) =>
-    snapshot.routes.filter(
-      (r) =>
-        routeServes(r.expiresAt, now) &&
-        !releaseOutdated(r, now) &&
-        r.availabilityDown !== true &&
-        r.model === canonical.model &&
-        r.protocol === upstream &&
-        tierAdmitted(run.routing.preference, r) &&
-        clientMaySend(run.client.client, r, stackPeersOf(run, r)) &&
-        (!laneMode || (r.auth !== "lane_relay" && !isAttestedRequiredRoute(r, run.lane?.attestedUpstreams) && laneRoutes(run, r) && !(upstream === "open_ai_chat" && r.chatCapField !== undefined))),
-    );
-  const clientServiceTier = extractPricingFeatures(protocol, parsed.value).serviceTier;
-  // Decide `ignoreSingleSupplier` once across native + all eligible translation targets rather than per target
-  // so ignoring one target's supplier on a multi-target translation still counts as pinning (2026-12-23 anti-griefing).
-  const translationIgnoreSingleSupplier =
-    ctx.ignoreSingleSupplier ??
-    (() => {
-      const preference = run.routing.preference;
-      const preIgnoreAll: RouteRecord[] = [...(ctx.preIgnoreNative ?? [])];
-      for (const upstream of upstreams) {
-        for (const r of candidateRoutes(upstream)) {
-          if (!capable(r, canonical, false)) continue;
-          if (preference.verifiable && !trusted(r)) continue;
-          if (!regionMatches(region, r.serviceRegion)) continue;
-          if (clientServiceTier !== null && priorityRouteKind(r, clientServiceTier) !== "dedicated_tier") continue;
-          preIgnoreAll.push(r);
-        }
-      }
-      return ignoreNarrowedToSingleSupplier(preference, preIgnoreAll, refsOf);
-    })();
-  const selected = await selectTranslation<RouteRecord, { routes: Route[]; bound: RateBound; toolReserve: bigint; features: RequestedPricingFeatures; overflowExcluded: readonly RouteRecord[]; priceOverflowGuarded: boolean; priceGuard: PriceGuardContext | null; capacityFallback?: { readonly excludedRoutes: readonly Route[]; readonly floorCostByMeter: ReadonlyMap<PriceMeter, number> } }>({
+  const selected = await selectTranslation<RouteRecord, { routes: Route[]; bound: RateBound; toolReserve: bigint; features: RequestedPricingFeatures; overflowExcluded: readonly RouteRecord[]; priceOverflowGuarded: boolean; priceGuard: PriceGuardContext | null }>({
     client: protocol,
     // The translation reads what the client's composed ids carry (and any entry TEE continuation expansion / `store: true` normalization).
     body: translationSourceForLane(run, protocol, run.facts.toolIds?.forTranslation(protocol, parsed.value) ?? parsed.value, canonical.model, parsed.strip),
@@ -506,7 +460,19 @@ async function serveTranslation(
     upstreams,
     rule: targets.rule,
     maxBodyBytes: BigInt(cfg.bodyParseMaxBytes),
-    routes: candidateRoutes,
+    // At the entry an endpoint route alone (`entryRules`): a lane relay's route, a relay stack's or a peer's is never a target.
+    routes: (upstream) =>
+      snapshot.routes.filter(
+        (r) =>
+          routeServes(r.expiresAt, now) &&
+          !releaseOutdated(r, now) &&
+          r.availabilityDown !== true &&
+          r.model === canonical.model &&
+          r.protocol === upstream &&
+          tierAdmitted(run.routing.preference, r) &&
+          clientAdmitted(run.client.client, r.acceptedClients) &&
+          (!laneMode || (r.auth !== "lane_relay" && !isAttestedRequiredRoute(r, run.lane?.attestedUpstreams) && laneRoutes(run, r) && !(upstream === "open_ai_chat" && r.chatCapField !== undefined))),
+      ),
     judge: async (t, candidates) => {
       const able = candidates.filter((r) => capable(r, t.contract, false));
       if (able.length === 0) return { kind: "skip" };
@@ -528,7 +494,6 @@ async function serveTranslation(
                   model: canonical.model,
                   sources: run.routing.preferenceSettingSources.trustedHosts,
                   standardAvailable: able.length > 0,
-                  clientLimits: clientLimitsSentence(snapshot.routes, canonical.model),
                 })
               : new ApiError(400, code),
         };
@@ -542,28 +507,16 @@ async function serveTranslation(
       if (admitted.length === 0) return { kind: "excluded" };
       const inRegion = admitted.filter((r) => regionMatches(region, r.serviceRegion));
       if (inRegion.length === 0) return { kind: "failed", error: regionUnavailableError(canonical.model, region) };
-      const tierMatched =
-        clientServiceTier === null ? inRegion : inRegion.filter((r) => priorityRouteKind(r, clientServiceTier) === "dedicated_tier");
-      if (clientServiceTier !== null && tierMatched.length === 0) {
-        return {
-          kind: "failed",
-          error: pricingRefusalError({ ok: false, status: 400, code: "unsupported_service_tier", serviceTier: clientServiceTier }),
-        };
-      }
-      const rawTFeatures = extractPricingFeatures(t.contract.protocol, t.body);
-      const tFeatures =
-        clientServiceTier !== null && rawTFeatures.serviceTier === null
-          ? { ...rawTFeatures, serviceTier: clientServiceTier }
-          : rawTFeatures;
+      const tFeatures = extractPricingFeatures(t.contract.protocol, t.body);
       const tUnits = promptUnits(t.upstream, t.body, canonical.model);
       const tCompacts = tUnits?.compacts() ?? requestCompacts(t.upstream, t.body);
       const tEstimatedInput = estimatedTranslatedInputTokens(run, t.contract);
       const priced = priceRoutes(
-        tierMatched,
+        inRegion,
         billedInputOf(t.contract, t.body),
         cfg.platformFeeBps,
         preference.maxPrice,
-        pricingOptionsFor(run, snapshot, canonical.model, tierMatched, tUnits, tFeatures, tCompacts, t.upstream, tEstimatedInput),
+        pricingOptionsFor(run, snapshot, canonical.model, inRegion, tUnits, tFeatures, tCompacts, t.upstream, tEstimatedInput),
       );
       const maxPriceContext = { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice };
       if (!priced.ok) return { kind: "failed", error: pricingRefusalError(priced, maxPriceContext) };
@@ -573,7 +526,6 @@ async function serveTranslation(
       let overflowExcluded: readonly RouteRecord[] = [];
       let priceOverflowGuarded = false;
       let priceGuard: PriceGuardContext | null = null;
-      let capacityFallback: { readonly excludedRoutes: readonly Route[]; readonly floorCostByMeter: ReadonlyMap<PriceMeter, number> } | undefined;
       if (run.routing.poolFallbackCap === null && run.facts.privatePoolId === null && !run.caller.modelCheck && !run.admitting.pinned) {
         const guardActive = preference.priceOverflowGuardActive(run.routing.routingParams.maxPriceMultiple !== null);
         const overflowAllowed = !guardActive && preference.priceOverflow === "allow";
@@ -624,9 +576,6 @@ async function serveTranslation(
               tBound = guarded.bound;
               tToolReserve = guarded.toolReserve;
               priceGuard = guarded.priceGuard ?? null;
-              if (guarded.priceGuard === undefined && guarded.excludedRoutes !== undefined && guarded.excludedRoutes.length > 0 && guarded.floorCostByMeter !== undefined) {
-                capacityFallback = { excludedRoutes: guarded.excludedRoutes, floorCostByMeter: guarded.floorCostByMeter };
-              }
             }
           } else {
             priceGuard = priceOverflowAllowedContext(
@@ -646,7 +595,7 @@ async function serveTranslation(
           }
         }
       }
-      const value = { routes: tRoutes, bound: tBound, toolReserve: tToolReserve, features: tFeatures, overflowExcluded, priceOverflowGuarded, priceGuard, ...(capacityFallback === undefined ? {} : { capacityFallback }) };
+      const value = { routes: tRoutes, bound: tBound, toolReserve: tToolReserve, features: tFeatures, overflowExcluded, priceOverflowGuarded, priceGuard };
       // A target whose every route the request's constraints and price cap exclude is tried after the later ones:
       // its ranking would refuse the model while another API's routes pass (docs/utility-routing.md "Constraints and
       // the price cap"; the server's `LiveSelection::constrained`).
@@ -663,7 +612,6 @@ async function serveTranslation(
         reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
         contextTokens: snapshot.models[canonical.model]?.window ?? null,
         generative: true,
-        ...(run.routing.nitro ? { nitro: true } : {}),
       };
       const rests = await shardRestView(run.deps.shardRests, tRoutes, canonical.stream === true, at, cfg.endpointReportMs, snapshot.version, run.rankRegionOf);
       // The relaxed floor's pass (intake.ts): a target its preset's own floor alone excludes is served relaxed.
@@ -707,26 +655,7 @@ async function serveTranslation(
   }
   if (run.presence.gone) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "translation") };
   // A translation was priced with its target (`select_translation`), before the request key.
-  return admit(
-    run,
-    snapshot,
-    key,
-    parsed,
-    body,
-    { ...canonical, max_output_tokens: cap.cap },
-    candidates,
-    {
-      kind: "priced",
-      routes: selected.value.routes,
-      bound: selected.value.bound,
-      toolReserve: selected.value.toolReserve,
-      features: selected.value.features,
-      ignoreSingleSupplier: translationIgnoreSingleSupplier,
-      ...(selected.value.capacityFallback === undefined ? {} : { capacityFallback: selected.value.capacityFallback }),
-    },
-    billed,
-    bodyRead,
-  );
+  return admit(run, snapshot, key, parsed, body, { ...canonical, max_output_tokens: cap.cap }, candidates, { kind: "priced", routes: selected.value.routes, bound: selected.value.bound, toolReserve: selected.value.toolReserve, features: selected.value.features }, billed, bodyRead);
 }
 
 /**
@@ -743,7 +672,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // (main's 2dcdb334): Gray cannot know what a relay's route takes, so it forwards the request and passes
   // a refusal on as a direct call would get it.
   run.admitting.admission = "routes";
-  run.routing.ignoreSingleSupplier = false;
   const now = clock();
   // Cold-boot isolation: load signed `"default"` release-list `attested_upstreams` anchors before
   // selecting translation targets or routing so the first request after boot never treats an attested
@@ -796,7 +724,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     run.routing.peerSkippedAll = false;
     run.routing.priceOverflowExcluded = 0;
     run.routing.priceOverflowGuarded = false;
-    run.routing.crossBandFallback = false;
     run.routing.priceGuard = null;
     const maxPriceBps = poolEntry.fallbackMaxPriceBps ?? POOL_FALLBACK_PRICE_CAP_BPS.default;
     return serveModel(run, snapshot, key, parsed, body, canonical, candidates, bodyRead, { record: { pool_id: poolEntry.poolId, reason }, routes, maxPriceBps });
@@ -879,17 +806,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // back to a provider.
   const sessionId = run.client.sessionId;
   const [kind, id]: readonly [SessionKind, string] = sessionId !== null && sessionId !== "" ? ["client", sessionId] : run.routing.affinityKey !== null ? ["cache", run.routing.affinityKey] : ["key", key.keyId];
-  // Isolate sessions across tier modes so standard, `:nitro`, and `service_tier: "priority"` turns never steal each other's pinned route.
-  const requestedTierForSession = extractPricingFeatures(protocol, parsed.value).serviceTier;
-  const sessionModel =
-    run.routing.nitro && requestedTierForSession !== null
-      ? `${canonical.model}:nitro:tier=${requestedTierForSession}`
-      : run.routing.nitro
-        ? `${canonical.model}:nitro`
-        : requestedTierForSession !== null
-          ? `${canonical.model}:tier=${requestedTierForSession}`
-          : canonical.model;
-  run.routing.session = run.routing.preference.affinityAllowed() ? { key: sessionKey(kind, key.workspaceId, sessionModel, protocol, id), kind } : null;
+  run.routing.session = run.routing.preference.affinityAllowed() ? { key: sessionKey(kind, key.workspaceId, canonical.model, protocol, id), kind } : null;
   // S22: a lane routes only what its VM is laid out for (`laneRoutes`), before anything weighs the routes.
   // A route with a tier is a candidate only for a request that opts in to it (`tierAdmitted`), except when
   // overlaid into a private pool (where the customer cannot see or target public route tiers).
@@ -957,14 +874,9 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // B4 (M13): count nativeRoutes BEFORE per-route `accepted_clients` filtering so emitted route counts
   // never reveal whether a lane request's client was excluded by client policy.
   run.facts.nativeRouteCount = records.length;
-  const beforeClients = records;
   let clientExcludedCount = 0;
-  let checkedRouteRefuses = false;
   records = records.filter((r) => {
-    if (!clientMaySend(run.client.client, r, stackPeersOf(run, r))) {
-      if (run.caller.modelCheck && refsOf(r)[0] === run.caller.modelCheckPin) checkedRouteRefuses = true;
-      // A route that serves this client, but by no account or VM now, may again: the answer is the one for no route.
-      if (clientServedByRoute(run.client.client, r)) otherLiveRouteExcluded = true;
+    if (!clientAdmitted(run.client.client, r.acceptedClients)) {
       clientExcludedCount += 1;
       // B4 (M13): never record client-policy skips in lane records at all (not even as route_ineligible).
       if (run.lane === null) {
@@ -974,9 +886,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     }
     return true;
   });
-  // Gray's own check of a route that takes no unknown client now: told so whatever other routes there are, since the
-  // console withdraws a check for that reason without counting it as a failure. The answer goes to the checker alone.
-  if (checkedRouteRefuses) return unserved(run, new ApiError(400, CLIENT_NOT_ACCEPTED), "routes");
   const clientPolicyExcludedAll = records.length === 0 && clientExcludedCount > 0 && !otherLiveRouteExcluded;
   // A confidential-only fallback keeps the confidential (TEE) routes alone; with none left, the pool's own answer.
   if (confidentialOnly) {
@@ -1051,53 +960,30 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   const trusted = isPrivatePool
     ? (r: RouteRecord) => verifiableRoute(r) && run.routing.preference.admitsTrustedHost("official")
     : trustedRoute({ atLane: run.lane !== null, nowMs: now }, run.routing.preference.trustedHosts);
-  const prePreferenceNative = records;
   const admitted = retainAdmitted(run.routing.preference, registered, records, refsOf, trusted, unverifiable(run.lane !== null, run.admitting.laneServed));
-  // The request's own conditions left this model none of `routes`: its routing record says what its lists left out (a
-  // lane's `verifiable` request none of whose routes is verifiable is refused by no list, `verifiable_routes_unavailable`).
-  const refusedByConditions = (code: Unadmitted, routes: readonly RouteRecord[]): ModelResult => {
-    const listed = run.routing.preference.verifiable ? routes.filter(trusted) : routes;
-    if (code === "routing_filter_excluded_all" && listed.length > 0) {
-      const filtered = listed.map((record) => ({ key: rankKeyOf(record, canonical.stream === true, rankRegion(run, record)), record, by: listFilter(run.routing.preference, ...refsOf(record)) }));
-      run.routing.routingFacts = preferenceRefusedFactsOf(run, snapshot, canonical.model, filtered);
-    }
-    const refused = unadmitted(code, run.lane !== null);
-    const error =
-      code === "verifiable_routes_unavailable"
-        ? verifiableUnavailableError({
-            model: canonical.model,
-            sources: run.routing.preferenceSettingSources.trustedHosts,
-            standardAvailable: routes.length > 0,
-            clientLimits: clientLimitsSentence(snapshot.routes, canonical.model),
-          })
-        : code === "routing_filter_excluded_all"
-          ? routingFilterExcludedError(canonical.model, run.routing.preferenceSettingSources.filters)
-          : refused.error;
-    return refused.next ? unserved(run, error, "routes") : { kind: "response", response: refuse(run, error, "routes") };
-  };
-  // In the lane a refusal must not tell whether the request's client is one that a limited route accepts
-  // (docs/confidential-lane-stack-routing.md, route `accepted_clients` allowlists): its status, code and routing record
-  // leave the VM. So the conditions are judged on the routes as they were before the client left some out as well, and
-  // when those leave nothing, every client gets that answer wherever its request ends without a route (`refusedForAll`).
-  const forEveryClient =
-    run.lane !== null && clientExcludedCount > 0 && !isPrivatePool && !confidentialOnly
-      ? retainAdmitted(run.routing.preference, registered, beforeClients, refsOf, trusted, unverifiable(true, run.admitting.laneServed))
-      : null;
-  const skippedBefore = run.admitting.skippedRoutes.length;
-  const refusedForAll =
-    forEveryClient === null || forEveryClient.ok
-      ? null
-      : (): ModelResult => {
-          run.admitting.skippedRoutes.length = skippedBefore;
-          run.routing.routeClass = routeClassOfRoutes(beforeClients);
-          run.routing.peerSkippedAll = false;
-          return refusedByConditions(forEveryClient.code, beforeClients);
-        };
   if (!admitted.ok) {
     if (isPrivatePool) {
       return refusedByPool("pool_request_excluded", "routes");
     }
-    return refusedForAll?.() ?? refusedByConditions(admitted.code, records);
+    // The request's own lists left this model no route: its routing record says what they left out (a lane's
+    // `verifiable` request none of whose routes is verifiable is refused by no list, `verifiable_routes_unavailable`).
+    const listed = run.routing.preference.verifiable ? records.filter(trusted) : records;
+    if (admitted.code === "routing_filter_excluded_all" && listed.length > 0) {
+      const filtered = listed.map((record) => ({ key: rankKeyOf(record, canonical.stream === true, rankRegion(run, record)), record, by: listFilter(run.routing.preference, ...refsOf(record)) }));
+      run.routing.routingFacts = preferenceRefusedFactsOf(run, snapshot, canonical.model, filtered);
+    }
+    const refused = unadmitted(admitted.code, run.lane !== null);
+    const error =
+      admitted.code === "verifiable_routes_unavailable"
+        ? verifiableUnavailableError({
+            model: canonical.model,
+            sources: run.routing.preferenceSettingSources.trustedHosts,
+            standardAvailable: records.length > 0,
+          })
+        : admitted.code === "routing_filter_excluded_all"
+          ? routingFilterExcludedError(canonical.model, run.routing.preferenceSettingSources.filters)
+          : refused.error;
+    return refused.next ? unserved(run, error, "routes") : { kind: "response", response: refuse(run, error, "routes") };
   }
   records = [...admitted.routes];
   // Confidential-lane single-cap-field Chat filtering runs after `retainAdmitted` so `trusted_hosts` / preference
@@ -1173,7 +1059,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     if (pin.unanswered.length > 0) {
       emitStructuredLog({ level: "warn", event: "continuation_lookup_unanswered", request_id: run.requestId, stores: pin.unanswered.length, regions: [...new Set(pin.unanswered.map((a) => a.region))].sort() }, { stream: "warn" });
     }
-    return refusedForAll?.() ?? { kind: "response", response: refuse(run, pin.error, "continuation") };
+    return { kind: "response", response: refuse(run, pin.error, "continuation") };
   }
   // A lookup that failed refuses the request whatever the model (`Unserved::Final`).
   if (unresolved !== null) return { kind: "response", response: refuse(run, unresolved, "tool_ids") };
@@ -1196,7 +1082,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       );
       const decrypted = await tryDecryptSealedContinuation(run, key.workspaceId, pinBody, pin.sealed, maxExpandedBytes);
       if (decrypted.kind === "too_large") {
-        return refusedForAll?.() ?? { kind: "response", response: refuse(run, decrypted.error, "continuation") };
+        return { kind: "response", response: refuse(run, decrypted.error, "continuation") };
       }
       if (decrypted.kind === "all_resolved") {
         const translatedMax = Math.min(cfg.bodyParseMaxBytes, laneVmBodyLimit(run, protocol));
@@ -1224,7 +1110,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         } catch (error) {
           if (error instanceof ExpandedBodyTooLargeError) {
             if (records.length === 0) {
-              return refusedForAll?.() ?? { kind: "response", response: refuse(run, bodyTooLarge(protocol, error.limitBytes, VM_BODY_LIMIT_SOURCE), "continuation") };
+              return { kind: "response", response: refuse(run, bodyTooLarge(protocol, error.limitBytes, VM_BODY_LIMIT_SOURCE), "continuation") };
             }
           } else {
             throw error;
@@ -1243,7 +1129,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         if (isPrivatePool) {
           return refusedByPool("pool_no_live_route", "continuation");
         }
-        if (refusedForAll !== null) return refusedForAll();
         if (
           laneMode &&
           protocol === "open_ai_responses" &&
@@ -1301,50 +1186,18 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
   // translation target serves), return 400 `client_not_accepted` with no `Retry-After` rather than 503.
   // When every admissible confidential-entry Chat route is excluded solely by single-field output-cap mismatch,
   // return 400 `unsupported_parameter` naming the required cap field rather than 503 `no_available_provider`.
-  const region = snapshot.workspaces[key.workspaceId]?.region ?? "any";
-  // Whether an auto-paused route could serve this request once it is back. The entry's own rules name no API whose only
-  // routes are paused, so its translation is asked here by what `entryRulesWithout` reads of a route.
-  const entryTranslates =
-    laneMode &&
-    snapshot.entryTranslation !== "off" &&
-    !run.routing.preference.verifiable &&
-    parsed.whole &&
-    ENTRY_TRANSLATED_APIS.includes(protocol) &&
-    (!continuesEarlierResponse(protocol, pinBody) || run.zdr.laneTranslatedExpansion?.changed === true);
-  // Priced as admission would price it (`priceRoutes`): above the request's `max_price`, or without a price for what the
-  // request asks, the route's return changes nothing for this request.
-  const pricedWithinCeiling = (r: RouteRecord): boolean => {
-    const units = upstreamPromptUnits(run, parsed, canonical);
-    const compacts = units?.compacts() ?? requestCompacts(protocol, parsed.value);
-    const options = pricingOptionsFor(run, snapshot, canonical.model, [r], units, extractPricingFeatures(protocol, parsed.value), compacts, r.protocol, estimatedInputTokens(run, parsed, canonical));
-    return priceRoutes([r], billed(), cfg.platformFeeBps, run.routing.preference.maxPrice, options).ok;
-  };
-  const pausedServes = (r: RouteRecord, reached: boolean): boolean => {
-    const native = r.protocol === protocol;
-    const translated = entryTranslates && ENTRY_TRANSLATED_APIS.includes(r.protocol) && r.auth !== "lane_relay" && r.attestedUpstream !== true;
-    return (
-      (reached || translated) &&
-      (native ? chatCapCompatible(r) : !(laneMode && r.protocol === "open_ai_chat" && r.chatCapField !== undefined)) &&
-      tierAdmitted(run.routing.preference, r) &&
-      clientServedByRoute(run.client.client, r) &&
-      regionMatches(region, r.serviceRegion) &&
-      retainAdmitted(run.routing.preference, registered, [r], refsOf, trusted, unverifiable(laneMode, run.admitting.laneServed)).ok &&
-      pricedWithinCeiling(r)
-    );
-  };
   const noRouteError = (rules?: Parameters<typeof unrouted>[5]) => {
     if (clientPolicyExcludedAll) return new ApiError(400, CLIENT_NOT_ACCEPTED);
     if (chatCapExcludedOnly && laneChatCap !== undefined) {
       const capError = incompatibleChatCapField(canonical.model, protocol, chatCapExcludedRoutes, laneChatCap);
       if (capError !== null) return capError;
     }
-    const error = unrouted(snapshot, canonical, protocol, now, !parsed.whole, rules, run.routing.preference, cfg.laneVideoV25Wire, { scope: key.models, feeBps: cfg.platformFeeBps }, hasAdmissibleCompatibleExcluded ? undefined : laneChatCap, run.caller.modelCheck ? undefined : pausedServes);
-    if (error.code === "all_endpoints_in_recovery" && error.retryAfter !== undefined) run.admitting.recoveryRetryAfterS = Number(error.retryAfter);
-    return withClientLimits(error, clientLimitsSentence(snapshot.routes, canonical.model));
+    return unrouted(snapshot, canonical, protocol, now, !parsed.whole, rules, run.routing.preference, undefined, { scope: key.models, feeBps: cfg.platformFeeBps }, hasAdmissibleCompatibleExcluded ? undefined : laneChatCap);
   };
   // A model check is served on its route's own protocol only: no translation is considered, and a route that cannot
   // carry it natively leaves it the answer for no route, as if no operator had opted in to any translation.
   if (records.length === 0 && run.caller.modelCheck) return unserved(run, noRouteError(), "routes");
+  const region = snapshot.workspaces[key.workspaceId]?.region ?? "any";
   if (records.length === 0) {
     if (chatCapExcludedOnly && laneChatCap !== undefined) {
       const capError = incompatibleChatCapField(canonical.model, protocol, chatCapExcludedRoutes, laneChatCap);
@@ -1368,10 +1221,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       isPrivatePool,
       confidentialOnly,
     });
-    const zeroNativeIgnoreSingleSupplier =
-      mixedZeroNative === null
-        ? undefined
-        : ignoreNarrowedToSingleSupplier(run.routing.preference, mixedZeroNative.preIgnoreCrossRecords, refsOf);
     if (mixedZeroNative !== null && new Set(mixedZeroNative.crossRecords.map((r) => r.protocol)).size >= 2) {
       const skippedBefore = run.admitting.skippedRoutes.length;
       const routeClassBefore = run.routing.routeClass;
@@ -1399,7 +1248,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
           nativeRecords: [],
           crossRecords: mixedZeroNative.crossRecords,
           targetOrder: mixedZeroNative.targetOrder,
-          ignoreSingleSupplier: zeroNativeIgnoreSingleSupplier!,
           ...(zeroAnchors.length > 0 ? { priceFloorAnchors: zeroAnchors } : {}),
         },
         billed,
@@ -1414,7 +1262,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       run.routing.routeClass = routeClassBefore;
       run.routing.priceOverflowExcluded = 0;
       run.routing.priceOverflowGuarded = false;
-      run.routing.crossBandFallback = false;
       run.routing.priceGuard = null;
       run.facts.translation = null;
       run.facts.translationCap = null;
@@ -1422,26 +1269,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       run.facts.mixedPool = null;
     }
     return serveTranslation(
-      {
-        run,
-        snapshot,
-        key,
-        parsed,
-        body,
-        canonical,
-        candidates,
-        bodyRead,
-        now,
-        laneMode,
-        region,
-        pinBody,
-        trusted,
-        chatCapCompatible,
-        billed,
-        noRouteError,
-        refusedForAll,
-        ...(zeroNativeIgnoreSingleSupplier === undefined ? {} : { ignoreSingleSupplier: zeroNativeIgnoreSingleSupplier }),
-      },
+      { run, snapshot, key, parsed, body, canonical, candidates, bodyRead, now, laneMode, region, pinBody, trusted, chatCapCompatible, billed, noRouteError },
       null,
     );
   }
@@ -1515,7 +1343,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     isPrivatePool,
     confidentialOnly,
   });
-  const hasMixedCross = mixedCross !== null && mixedCross.crossRecords.length > 0;
   // Preserve native issuer affinity when Turn 1 was served on a live native ZDR route:
   // - If no eligible cross-protocol routes exist (or verifiable-only / opaque encrypted_content), keep native strictly pinned to `sealedPinEndpoint`.
   // - If eligible cross-protocol routes exist, keep `sealedPinEndpoint` as the native side of the unified mixed pool so
@@ -1527,7 +1354,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     if (pinnedInNative.length > 0) {
       records = pinnedInNative;
       run.routing.routeClass = routeClassOfRoutes(records);
-      if (!hasMixedCross) run.admitting.pinned = true;
+      if (mixedCross === null) run.admitting.pinned = true;
     }
   }
   const priceFloorAnchors =
@@ -1543,24 +1370,8 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     !run.routing.preference.verifiable &&
     parsed.whole &&
     (!continuesEarlierResponse(protocol, pinBody) || hasExpandedTranslatedContinuation);
-  const preIgnoreNative = prePreferenceNative.filter(
-    (r) =>
-      (!run.routing.preference.verifiable || trusted(r)) &&
-      chatCapCompatible(r) &&
-      regionMatches(region, r.serviceRegion) &&
-      (requestedTierForSession === null || priorityRouteKind(r, requestedTierForSession) !== "none"),
-  );
-  // Decide `ignoreSingleSupplier` once over native + eligible cross-protocol routes (keeping pre-ignore cross routes
-  // even when `ignore` emptied `crossRecords`, and keeping native-only when a guard says translation cannot serve)
-  // for the native, mixed, and price-overflow translation paths (2026-12-23 anti-griefing).
-  const ignoreSingleSupplier = ignoreNarrowedToSingleSupplier(
-    run.routing.preference,
-    mixedCross === null ? preIgnoreNative : [...preIgnoreNative, ...mixedCross.preIgnoreCrossRecords],
-    refsOf,
-  );
-  const translationIgnoreCtx = mixedCross === null ? { preIgnoreNative } : { ignoreSingleSupplier };
   let result: ModelResult;
-  if (hasMixedCross) {
+  if (mixedCross !== null) {
     const skippedBefore = run.admitting.skippedRoutes.length;
     const routeClassBefore = run.routing.routeClass;
     const mixedResult = await admit(
@@ -1576,7 +1387,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         nativeRecords: records,
         crossRecords: mixedCross.crossRecords,
         targetOrder: mixedCross.targetOrder,
-        ignoreSingleSupplier,
         ...(priceFloorAnchors.length > 0 ? { priceFloorAnchors } : {}),
       },
       billed,
@@ -1592,7 +1402,6 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       run.routing.routeClass = routeClassBefore;
       run.routing.priceOverflowExcluded = 0;
       run.routing.priceOverflowGuarded = false;
-      run.routing.crossBandFallback = false;
       run.routing.priceGuard = null;
       run.facts.translation = null;
       run.facts.translationCap = null;
@@ -1608,7 +1417,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
         body,
         canonical,
         candidates,
-        { kind: "native", records, ignoreSingleSupplier, ...(priceFloorAnchors.length > 0 ? { priceFloorAnchors } : {}) },
+        { kind: "native", records, ...(priceFloorAnchors.length > 0 ? { priceFloorAnchors } : {}) },
         billed,
         bodyRead,
         saturated,
@@ -1617,7 +1426,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       result =
         nativeResult.kind === "price_overflow_fallback"
           ? await serveTranslation(
-              { run, snapshot, key, parsed, body, canonical, candidates, bodyRead, now, laneMode, region, pinBody, trusted, chatCapCompatible, billed, noRouteError, ...translationIgnoreCtx },
+              { run, snapshot, key, parsed, body, canonical, candidates, bodyRead, now, laneMode, region, pinBody, trusted, chatCapCompatible, billed, noRouteError },
               nativeResult,
             )
           : nativeResult;
@@ -1633,7 +1442,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
       body,
       canonical,
       candidates,
-      { kind: "native", records, ignoreSingleSupplier, ...(priceFloorAnchors.length > 0 ? { priceFloorAnchors } : {}) },
+      { kind: "native", records, ...(priceFloorAnchors.length > 0 ? { priceFloorAnchors } : {}) },
       billed,
       bodyRead,
       saturated,
@@ -1642,7 +1451,7 @@ export async function serveModel(run: ServeModelRun, snapshot: GatewaySnapshot, 
     result =
       admittedResult.kind === "price_overflow_fallback"
         ? await serveTranslation(
-            { run, snapshot, key, parsed, body, canonical, candidates, bodyRead, now, laneMode, region, pinBody, trusted, chatCapCompatible, billed, noRouteError, ...translationIgnoreCtx },
+            { run, snapshot, key, parsed, body, canonical, candidates, bodyRead, now, laneMode, region, pinBody, trusted, chatCapCompatible, billed, noRouteError },
             admittedResult,
           )
         : admittedResult;

@@ -144,8 +144,6 @@ export interface StackAccountRow {
   readonly proxy_id?: string;
   readonly max_concurrency?: bigint;
   readonly windows?: readonly StackAccountWindow[];
-  /** The account's upstream models: egress rests no account over its proxy when no other one serves the model. */
-  readonly models: readonly string[];
   /** The clients the account takes and the routes with another limit, which egress enforces (stack_clients.go). */
   readonly accepted_clients?: readonly string[] | null;
   readonly route_accepted_clients?: readonly StackClientRoute[];
@@ -368,7 +366,6 @@ export function buildStackDocument(input: StackDocumentInput): StackDocument {
       ...(account.proxy_id === null || sealed.egress === undefined ? {} : { proxy: egressValue(sealed.egress), proxy_id: account.proxy_id }),
       ...(account.max_concurrency > 0 ? { max_concurrency: BigInt(account.max_concurrency) } : {}),
       ...(windows.length > 0 ? { windows } : {}),
-      models: [...account.models],
       ...clientLimits(account),
     });
   }
@@ -477,6 +474,7 @@ export function buildStackDocument(input: StackDocumentInput): StackDocument {
           models: [...account.models],
           ...(accepted_clients === undefined ? {} : { acceptedClients: accepted_clients }),
           ...(route_accepted_clients === undefined ? {} : { routeAcceptedClients: route_accepted_clients }),
+          ...(account.windows.some((window) => window.max_tokens > 0 || window.max_requests > 0) ? { windowed: true as const } : {}),
         };
       }),
     },

@@ -1566,7 +1566,7 @@ func (o *stackOps) recordLogin(accountID, username, basis string, token *loginTo
 		o.dropForLeaseLocked()
 		return 0
 	}
-	account := o.heldLocked(accountID)
+	account := o.accounts[accountID]
 	// A proxied account without a sealed sign-in has username "" (signin_proxy.go).
 	if account == nil || (account.login == nil) != (username == "") || (account.login != nil && account.login.username != username) {
 		return 0
@@ -1628,7 +1628,7 @@ func (o *stackOps) installLoginTokenLocked(account *opsAccount, token *loginToke
 func (o *stackOps) installLoginFamilyLocked(account *opsAccount, family *opsToken, now time.Time) {
 	account.token = family
 	account.rejected = false
-	o.noteRenewalLocked(account.id, now, func(f *renewalFacts) { f.vendorError, f.authRefusal = "", "" })
+	o.noteRenewalLocked(account.id, now, func(f *renewalFacts) { f.vendorError = "" })
 	account.fields["access_token"] = family.access
 	if family.accountID != "" {
 		account.fields["chatgpt_account_id"] = family.accountID
@@ -1728,7 +1728,6 @@ type opsLoginHealth struct {
 	LostAnswers uint32          `json:"lost_answers,omitempty"`
 	Renewals    []opsVendorCall `json:"renewals,omitempty"`
 	ConfirmTest *opsVendorCall  `json:"confirm_test,omitempty"`
-	AuthRefusal string          `json:"auth_refusal,omitempty"`
 }
 
 func hasRefreshToken(account *opsAccount) bool {

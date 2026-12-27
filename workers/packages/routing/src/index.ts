@@ -2026,12 +2026,10 @@ export function candidatesFromJson(value: Json | undefined): Candidate[] {
 export {
   AFFINITY_PER_WORKSPACE,
   AFFINITY_WORKSPACES,
-  HANDLE_ROUTING_REFUSED,
   LANE_LIVE_ROUTING_DEFAULT_FIELDS,
   PREFERENCE_FIELDS,
   type PreferenceField,
   type PriceOverflowMode,
-  type PublishedRouteEntry,
   type RelayChangesMode,
   STORED_DEFAULT_FIELD_ROLLOUT,
   type StoredDefaultFieldRollout,
@@ -2045,7 +2043,6 @@ export {
   type RequestRoutingTaken,
   type RouteTag,
   type Tags,
-  type TierOptIn,
   isRoutingRef,
   parseTagPattern,
   tagSentinel,
@@ -2053,14 +2050,11 @@ export {
   affinityKey,
 } from "./preferences.ts";
 export {
-  CAPACITY_FALLBACK_MAX_PRICE_MULTIPLE,
   DEFAULT_PRICE_OVERFLOW_MULTIPLE,
-  MAX_CAPACITY_FALLBACK_BANDS,
   OFFICIAL_PRICE_MAX_AGE_MS,
   OFFICIAL_PRICE_MAX_FUTURE_SKEW_MS,
   PRICE_OVERFLOW_BOUNDARY_SLACK,
   STANDARD_WORKLOAD,
-  allowsCapacityCrossBandFallback,
   evaluateOfficialReferenceAnchor,
   exceedsDefaultPriceOverflowGuard,
   isGenerationPriceAnchorProtocol,
@@ -2072,7 +2066,6 @@ export {
   routeRatesWithinOfficialReference,
   standardWorkloadCost,
   tokenWorkloadCostUsd,
-  type CapacityCrossBandFallbackInput,
   type OfficialCheckedLongContext,
   type OfficialCheckedRouteRates,
   type OfficialCheckedTokenRate,
@@ -2098,7 +2091,7 @@ export {
 export * from "./utility-types.ts";
 export { BUFFERED, isBufferedPoint, type BufferedFigures, type BufferedPoint, type RecordedEstimate } from "@gray/perf-metrics";
 export { modeSourceOf, parseRoutingRequest, resolveRoutingParams, type ModeSource } from "./params.ts";
-export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, bandedFloor, congestionPriceCap, drawNumber, drawsExploration, effectiveMetrics, effectiveWorkloadForRoute, excludesEveryRankedCandidate, exploreCandidates, explorePriceCap, failedConstraint, failureMultiplier, lnUtility, nitroHasQualifyingLead, presetBandFloor, rankByUtility, rankedEstimate, relaxedFloor, routePreferenceOf, translatedForfeitsCache, workloadCost } from "./utility.ts";
+export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, bandedFloor, congestionPriceCap, drawNumber, drawsExploration, effectiveMetrics, effectiveWorkloadForRoute, excludesEveryRankedCandidate, exploreCandidates, explorePriceCap, failedConstraint, failureMultiplier, lnUtility, presetBandFloor, rankByUtility, rankedEstimate, relaxedFloor, routePreferenceOf, translatedForfeitsCache, workloadCost } from "./utility.ts";
 export { ACCOUNT_FAULT_GUARD_MAX, ACCOUNT_FAULT_GUARD_WINDOW, ACCOUNT_FAULT_MEMORY_ROUTES, AccountFaultMemory, accountFaultCounted, type AccountFaultVerdict } from "./account-fault-guard.ts";
 export { DECLINE_MEMORY_PER_ROUTE, DECLINE_MEMORY_ROUTES, DECLINE_WEIGHT_FLOOR, DECLINE_WEIGHT_STEP, DECLINE_WEIGHT_WINDOW_MS, DeclineMemory, declineDrawFactor } from "./decline-weight.ts";
 export {

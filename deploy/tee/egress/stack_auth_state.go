@@ -412,15 +412,10 @@ type authEffect struct {
 	markRejected      bool
 	restoreRejected   bool
 	clearRejected     bool
-	// refusal is what the vendor said of the token credHash is of (stackAuthRefusals), "" for none.
-	// held: the account was held already.
-	refusal  string
-	credHash string
-	held     bool
 }
 
 func (e authEffect) any() bool {
-	return e.refusal != "" || e.startConfirmProbe || e.forceRefresh || e.markRejected || e.restoreRejected || e.clearRejected
+	return e.startConfirmProbe || e.forceRefresh || e.markRejected || e.restoreRejected || e.clearRejected
 }
 
 // authAccountCaps is read from stackOps before acquiring stackHealth.mu.
@@ -434,17 +429,6 @@ func isOAuthAuth401(o stackObservation) bool {
 		return false
 	}
 	return o.answer.class == classAuth || o.answer.vendorCode == codeTokenRevoked
-}
-
-// refusalOf is what an answer says of its account's OAuth token when it is a 401, or a 403 of a revoked token, else "".
-func refusalOf(o stackObservation) string {
-	if o.credentialType != "oauth_access_token" {
-		return ""
-	}
-	if o.status == http.StatusUnauthorized && o.answer.fields.refusal == "" {
-		return refusalOther
-	}
-	return o.answer.fields.refusal
 }
 
 // replacedToken reports whether hash is of another token than the account's newest: what the vendor said of such a token
@@ -999,9 +983,6 @@ func (s *server) applyAuthEffects(effects []authEffect) {
 	}
 	now := s.stack.now()
 	for _, eff := range effects {
-		if eff.refusal != "" {
-			s.ops.noteAuthRefusal(eff.accountID, eff.refusal, eff.credHash, eff.held)
-		}
 		if eff.forceRefresh {
 			s.ops.setForcedRefresh(eff.accountID, now)
 		}

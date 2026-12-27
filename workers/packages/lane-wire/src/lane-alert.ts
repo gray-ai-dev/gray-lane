@@ -36,13 +36,6 @@ const ENTRY_ALERTS = [
   z.object({ event: z.literal("video_settlement_rejected"), job: opaqueId, seconds, code: word }).strict(),
   z.object({ event: z.literal("video_hold_lapsed"), job: opaqueId }).strict(),
   z.object({ event: z.literal("video_release_refused"), job: opaqueId, code: word }).strict(),
-  z.object({ event: z.literal("cache_scope_echo_mismatch"), upstream_id: opaqueId, endpoint_id: opaqueId, code: word }).strict(),
-  /**
-   * The bridge keeps no fides evidence: no machine pins until it does (gateway fides-upstream.ts). Said again every 30
-   * minutes while it lasts, and closed by being quiet (no `_resolved`: the line that would say it goes through the same
-   * bridge, and a reboot forgets it).
-   */
-  z.object({ event: z.literal("fides_evidence_put_failed"), endpoint_id: opaqueId, error: word }).strict(),
 ] as const;
 
 const STACK_ALERTS = [

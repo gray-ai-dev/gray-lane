@@ -3,14 +3,14 @@
  * with its refits, the ranking and the plan, the admit on the account shards, and then dispatch.
  */
 import { UNROUTED, releaseWithRetry, shardName } from "@gray/account";
-import { listsWorkspace, requestBucket } from "@gray/config/gateway";
+import { listsWorkspace } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, scopeOf, scopeWithRoutes } from "@gray/errors";
 import { type BilledInput, type DebtTerms, type KeySpend, MAX_REFITS, type RateBound, Room, type Sizing, requestCeiling, debtTerms } from "@gray/holds";
 import { fallbackRequestId, requestKey as ledgerRequestKey } from "@gray/ledger-keys";
 import { type CanonicalRequest, Overlay, type PromptUnits, type Protocol, type RequestedPricingFeatures, capOverlay, extractPricingFeatures, requestCompacts } from "@gray/protocol";
-import { debtBreakerRead, listsRoute, routeTierOf } from "@gray/snapshot";
-import { DEFAULT_ROUTING_POLICY, isNitroRouteTier, sessionSeed, type PriceMeter, type RoutingPoolRefusalReason } from "@gray/routing";
+import { debtBreakerRead } from "@gray/snapshot";
+import { DEFAULT_ROUTING_POLICY, sessionSeed, type RoutingPoolRefusalReason } from "@gray/routing";
 import { admitOnce } from "../admission.ts";
 import { billedInputOf } from "../billed.ts";
 import type { Body } from "../body.ts";
@@ -24,17 +24,17 @@ import { withheldTiming } from "../withheld.ts";
 import { safeAmount } from "../money.ts";
 import type { ParsedRequest } from "../parse.ts";
 import { shardRestView } from "../rests.ts";
-import { PRICE_OVERFLOW_SKIP, type Priced, type PriceGuardContext, type Route, type UtilityAsk, allowsCapacityCrossBandFallback, capable, cheaperLiveProtocolsForPriceOverflow, filterByOfficialReferenceAnchor, filterByPriceOverflow, healthyPriceAnchors, minAnchorWorkloadCostByMeter, priceOverflowApiPaths, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, presetBandAsk, rankKeyOf, relaxedAsk, routeCostsByEndpoint, screenConstraints, selectCapacityFallbackBand, utilityRoutesOf } from "../routes.ts";
+import { PRICE_OVERFLOW_SKIP, type Priced, type PriceGuardContext, type Route, type UtilityAsk, capable, cheaperLiveProtocolsForPriceOverflow, filterByOfficialReferenceAnchor, filterByPriceOverflow, minAnchorWorkloadCostByMeter, priceOverflowApiPaths, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, presetBandAsk, rankKeyOf, relaxedAsk, routeCostsByEndpoint, screenConstraints, utilityRoutesOf } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { conversationSource } from "../conversation-source.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
-import { type CapacityBandSaturated, type DispatchRun, dispatchAndRelay, stoppedResult } from "./dispatch.ts";
+import { type DispatchRun, dispatchAndRelay } from "./dispatch.ts";
 import { geminiCapRequired, stackCapRequired } from "./errors.ts";
 import { admissionTiming, releaseDetail, releaseHold, releasingHold, timing } from "./hold.ts";
 import { poolRefused, poolUnavailable } from "./pool-unavailable.ts";
-import { inspected, noteCapacityFallback, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
-import { type FallbackBandUnadmitted, type RankInput, type RankedPlan, pinnedSessionEndpointForPriceGuard, preferenceRefusedFactsOf, rankedParams, rankPlan } from "./ranking.ts";
-import { estimatedInputTokens, inputTokenBound, requestDeadline, upstreamPromptUnits } from "./request-body.ts";
+import { inspected, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
+import { type RankInput, type RankedPlan, pinnedSessionEndpointForPriceGuard, preferenceRefusedFactsOf, rankedParams, rankPlan } from "./ranking.ts";
+import { estimatedInputTokens, inputTokenBound, upstreamPromptUnits } from "./request-body.ts";
 import { type SizingRun, admitRefusal, laneAppendReserve, mixedProtocolInputSlack, pricingOptionsFor, size } from "./sizing.ts";
 import { type MixedPriceResult, MixedTranslationPool, priceMixedRoutes } from "./mixed-translation.ts";
 import { translationSourceForLane } from "./zdr.ts";
@@ -52,69 +52,15 @@ export interface AdmissionRun extends DispatchRun, SizingRun {}
 
 /** The routes a model is admitted from: its native routes, a translation's, or a unified mixed-protocol pool. */
 type Eligible =
-  | { readonly kind: "native"; readonly records: readonly RouteRecord[]; readonly ignoreSingleSupplier: boolean; readonly priceFloorAnchors?: readonly RouteRecord[] }
+  | { readonly kind: "native"; readonly records: readonly RouteRecord[]; readonly priceFloorAnchors?: readonly RouteRecord[] }
   | {
       readonly kind: "mixed";
       readonly nativeRecords: readonly RouteRecord[];
       readonly crossRecords: readonly RouteRecord[];
       readonly targetOrder: readonly Protocol[];
-      readonly ignoreSingleSupplier: boolean;
       readonly priceFloorAnchors?: readonly RouteRecord[];
     }
-  | {
-      readonly kind: "priced";
-      readonly routes: Route[];
-      readonly bound: RateBound;
-      readonly toolReserve: bigint;
-      readonly features: RequestedPricingFeatures;
-      readonly ignoreSingleSupplier: boolean;
-      readonly capacityFallback?: { readonly excludedRoutes: readonly Route[]; readonly floorCostByMeter: ReadonlyMap<PriceMeter, number> };
-    };
-
-/** State carried across stepped cross-band capacity fallback passes (`admit`). */
-interface CapacityFallbackPool {
-  readonly remaining: readonly Route[];
-  readonly overCeiling: readonly RouteRecord[];
-  readonly originalFloorByMeter: ReadonlyMap<PriceMeter, number>;
-  readonly mixedClientProtocol?: Protocol;
-  readonly mixedTargetOrder?: readonly Protocol[];
-  readonly mixedNativeIds?: ReadonlySet<string>;
-  readonly bandsTried: number;
-}
-
-/** One stepped cross-band capacity fallback pass passed into `admitPlanned` (`Band k >= 1`). */
-interface CapacityFallbackPass {
-  readonly records: readonly RouteRecord[];
-  readonly pool: CapacityFallbackPool;
-  readonly admitAttemptFloor: number;
-}
-
-/** Returned by `admitPlanned` when dispatch hit permit saturation (`capacity/busy`, 0 vendor calls) with out-of-band routes left. */
-interface AdmittedCapacitySaturated extends CapacityBandSaturated {
-  readonly pool: CapacityFallbackPool;
-  readonly nextAdmitAttempt: number;
-}
-
-/** Snapshot of Band 0's routing/skip state restored if every subsequent cross-band fallback pass fails to admit. */
-interface InitialSaturatedSnapshot {
-  readonly dispatcher: CapacityBandSaturated["dispatcher"];
-  readonly stop: CapacityBandSaturated["stop"];
-  readonly skippedRoutes: { readonly endpointId: string; readonly reason: string; readonly protocol?: Protocol }[];
-  readonly dispatchSkip: AdmissionRun["admitting"]["dispatchSkip"];
-  readonly noAttemptRefusal: AdmissionRun["admitting"]["noAttemptRefusal"];
-  readonly routingFacts: AdmissionRun["routing"]["routingFacts"];
-  readonly routingEvidence: AdmissionRun["routing"]["routingEvidence"];
-  readonly routingCandidates: AdmissionRun["admitting"]["routingCandidates"];
-  readonly headReason: AdmissionRun["admitting"]["headReason"];
-  readonly priceOverflowExcluded: number;
-  readonly priceOverflowGuarded: boolean;
-  readonly priceGuard: AdmissionRun["routing"]["priceGuard"];
-  readonly routeClass: AdmissionRun["routing"]["routeClass"];
-  readonly recoveryOnly: boolean;
-  readonly modelPasses: number;
-  readonly recoveryEnds: Map<string, number>;
-  readonly rebuildingEnds: number | null;
-}
+  | { readonly kind: "priced"; readonly routes: Route[]; readonly bound: RateBound; readonly toolReserve: bigint; readonly features: RequestedPricingFeatures };
 
 /**
  * Every candidate in a mixed-protocol admission was excluded by the 1.5x price guard or refused translation:
@@ -150,7 +96,7 @@ interface AdmitInput extends RankInput {
 /** What the refits of one model's hold share: what the account said is left, the key's spend limit, the next admit's number. */
 interface Refits {
   readonly room: Room;
-  keySpend: KeySpend;
+  readonly keySpend: KeySpend;
   /** The model is admitted under the request's base key (`baseKeyAttempt`). */
   readonly baseKey: boolean;
   nextAttempt: number;
@@ -203,84 +149,6 @@ export interface PriceOverflowFallback {
  * `PriceOverflowFallback` instead of recording 503 when every live native route is excluded by the 1.5x cross-protocol
  * price guard while cheaper live protocols exist, so `serveModel` can attempt translation before failing closed.
  */
-function capacityFallbackStaticAllowed(run: AdmissionRun, pool: CapacityFallbackPool | null): boolean {
-  if (pool === null) return false;
-  return allowsCapacityCrossBandFallback({
-    allowFallbacks: run.routing.preference.allowsOtherOperators(),
-    priceOverflow: run.routing.preference.priceOverflow,
-    hasExplicitMaxPrice: run.routing.preference.maxPrice !== null,
-    hasExplicitMaxPriceMultiple: run.routing.routingParams.maxPriceMultiple !== null,
-    isolated: run.facts.privatePoolId !== null || run.caller.modelCheck || run.admitting.pinned || run.routing.poolFallbackCap !== null,
-    remainingOutOfBand: pool.remaining.length,
-    bandsTried: pool.bandsTried,
-    bandCandidates: 1,
-    busyPassedCount: 1,
-    hasNonBusyBandSkip: false,
-    vendorDialed: false,
-    headersSent: run.answer.headersSent,
-  });
-}
-
-function captureInitialSaturated(run: AdmissionRun, saturated: CapacityBandSaturated): InitialSaturatedSnapshot {
-  return {
-    dispatcher: saturated.dispatcher,
-    stop: saturated.stop,
-    skippedRoutes: [...run.admitting.skippedRoutes],
-    dispatchSkip: run.admitting.dispatchSkip,
-    noAttemptRefusal: run.admitting.noAttemptRefusal,
-    routingFacts: run.routing.routingFacts,
-    routingEvidence: run.routing.routingEvidence,
-    routingCandidates: [...run.admitting.routingCandidates],
-    headReason: run.admitting.headReason,
-    priceOverflowExcluded: run.routing.priceOverflowExcluded,
-    priceOverflowGuarded: run.routing.priceOverflowGuarded,
-    priceGuard: run.routing.priceGuard,
-    routeClass: run.routing.routeClass,
-    recoveryOnly: run.admitting.recoveryOnly,
-    modelPasses: run.admitting.modelPasses,
-    recoveryEnds: new Map(run.admitting.recoveryEnds),
-    rebuildingEnds: run.admitting.rebuildingEnds,
-  };
-}
-
-function restoreInitialSaturated(run: AdmissionRun, snap: InitialSaturatedSnapshot): void {
-  run.admitting.skippedRoutes.length = 0;
-  run.admitting.skippedRoutes.push(...snap.skippedRoutes);
-  run.admitting.dispatchSkip = snap.dispatchSkip;
-  run.admitting.noAttemptRefusal = snap.noAttemptRefusal;
-  run.routing.routingFacts = snap.routingFacts;
-  run.routing.routingEvidence = snap.routingEvidence;
-  run.admitting.routingCandidates = [...snap.routingCandidates];
-  run.admitting.headReason = snap.headReason;
-  run.routing.priceOverflowExcluded = snap.priceOverflowExcluded;
-  run.routing.priceOverflowGuarded = snap.priceOverflowGuarded;
-  run.routing.priceGuard = snap.priceGuard;
-  run.routing.routeClass = snap.routeClass;
-  run.admitting.recoveryOnly = snap.recoveryOnly;
-  run.admitting.modelPasses = snap.modelPasses;
-  run.admitting.recoveryEnds.clear();
-  for (const [k, v] of snap.recoveryEnds) run.admitting.recoveryEnds.set(k, v);
-  run.admitting.rebuildingEnds = snap.rebuildingEnds;
-}
-
-/**
- * Releases the unused hold of a permit-saturated in-band pass (`UNROUTED`, zero vendor attempts) before stepping
- * across the 1.5x price band so the fallback pass admits afresh under a hold sized for its own band.
- */
-async function returnCapacityBandAttempt(run: AdmissionRun): Promise<void> {
-  await releasingHold(run, { reason: UNROUTED, detail: { code: "capacity_band_saturated" } }, "none");
-  run.settlement.token = null;
-  run.settlement.holdDegraded = false;
-  run.settlement.holdDecided = false;
-  run.settlement.heldMicrousd = null;
-  run.settlement.billing = "none";
-  run.settlement.releaseReason = null;
-  run.admitting.admissions.pop();
-  run.admitting.reserved = run.admitting.beforeAdmission.reserved;
-  if (!run.admitting.reserved) run.admitting.baseKeyModel = null;
-  run.admitting.firstAdmittedAt = run.admitting.beforeAdmission.firstAdmittedAt;
-}
-
 export async function admit(
   run: AdmissionRun,
   snapshot: GatewaySnapshot,
@@ -337,122 +205,30 @@ export async function admit(
   saturated: (() => Promise<ModelResult>) | null = null,
   allowPriceOverflowFallback = false,
 ): Promise<ModelResult | PriceOverflowFallback | MixedExhausted> {
-  let initialSaturated: InitialSaturatedSnapshot | null = null;
-  let fallbackPass: CapacityFallbackPass | null = null;
-  const deadline = requestDeadline(run, bodyRead);
+  let result: ModelResult | PoolSaturated | PriceOverflowFallback | MixedExhausted;
   try {
-    for (;;) {
-      run.routing.crossBandFallback = fallbackPass !== null;
-      const result = await admitPlanned(
-        run,
-        snapshot,
-        key,
-        parsed,
-        body,
-        canonical,
-        candidates,
-        eligible,
-        billed,
-        bodyRead,
-        saturated !== null,
-        allowPriceOverflowFallback,
-        fallbackPass,
-      );
-      await run.routing.heldProbe.giveBack();
-      if (result.kind === "pool_saturated") {
-        // `admitPlanned` answers it only when `saturated` is given.
-        return saturated === null ? final(refuse(run, refusedByRunPool(run, "pool_capacity_saturated"), "reservation")) : saturated();
-      }
-      if (result.kind === "fallback_unadmitted") {
-        run.facts.mixedPool?.releaseAll();
-        run.facts.mixedPool = null;
-        if (eligible.kind !== "priced") {
-          run.facts.translation = null;
-          run.facts.translationCap = null;
-        }
-        // One uniform rule across every band: a band is stepped over ONLY when every route in that band is refused
-        // at dispatch strictly as non-cold `"busy"` (`retryAfterMs == null`). Any resting, open-circuit, constrained,
-        // unpriced, or unaffordable band stops the walk and restores Band 0's truthful 503.
-        run.routing.crossBandFallback = false;
-        restoreInitialSaturated(run, initialSaturated!);
-        return await stoppedResult(run, initialSaturated!.dispatcher, initialSaturated!.stop);
-      }
-      if (result.kind === "capacity_band_saturated") {
-        const allBusy = result.dispatcher.allBandCandidatesBusy(result.bandEndpointIds);
-        const canStep =
-          allowsCapacityCrossBandFallback({
-            allowFallbacks: run.routing.preference.allowsOtherOperators(),
-            priceOverflow: run.routing.preference.priceOverflow,
-            hasExplicitMaxPrice: run.routing.preference.maxPrice !== null,
-            hasExplicitMaxPriceMultiple: run.routing.routingParams.maxPriceMultiple !== null,
-            isolated: run.facts.privatePoolId !== null || run.caller.modelCheck || run.admitting.pinned || run.routing.poolFallbackCap !== null,
-            remainingOutOfBand: result.pool.remaining.length,
-            bandsTried: result.pool.bandsTried,
-            bandCandidates: result.bandEndpointIds.size,
-            busyPassedCount: result.dispatcher.tried.busyPassed.size,
-            hasNonBusyBandSkip: !allBusy,
-            vendorDialed: result.dispatcher.hasNonDeclinedAttempt(),
-            headersSent: run.answer.headersSent,
-          }) &&
-          !run.presence.gone &&
-          run.deps.clock() < deadline &&
-          (run.lane !== null || run.budget.preLeft() > 0);
-        const step = canStep
-          ? selectCapacityFallbackBand(
-              result.pool.remaining,
-              result.pool.originalFloorByMeter,
-              run.routing.routingParams.workload,
-              result.pool.mixedClientProtocol,
-            )
-          : null;
-        if (step === null || step.band.length === 0) {
-          return await stoppedResult(run, result.dispatcher, result.stop);
-        }
-        // Multi-model list (`models: [A, B]`): on Pass 1, try every listed model's Band 0 before stepping any model
-        // across the price band. Release Band 0's unused hold and queue this model for the Pass 2 cross-band loop.
-        if (fallbackPass === null && run.routing.deferCrossBandFallback) {
-          noteCapacityFallback(run);
-          await returnCapacityBandAttempt(run);
-          return await stoppedResult(run, result.dispatcher, result.stop);
-        }
-        if (initialSaturated === null) initialSaturated = captureInitialSaturated(run, result);
-        await returnCapacityBandAttempt(run);
-        run.facts.mixedPool?.releaseAll();
-        run.facts.mixedPool = null;
-        if (eligible.kind !== "priced") {
-          run.facts.translation = null;
-          run.facts.translationCap = null;
-        }
-        const bandIds = new Set(step.band.map((r) => r.record.endpointId));
-        for (let i = run.admitting.skippedRoutes.length - 1; i >= 0; i--) {
-          const s = run.admitting.skippedRoutes[i]!;
-          if (s.reason === PRICE_OVERFLOW_SKIP && bandIds.has(s.endpointId)) run.admitting.skippedRoutes.splice(i, 1);
-        }
-        const nextOverCeiling = [...result.pool.overCeiling, ...step.overCeiling.map((r) => r.record)];
-        run.routing.priceOverflowExcluded = step.remaining.length + nextOverCeiling.length;
-        const nextBandsTried = result.pool.bandsTried + 1;
-        const line = {
-          level: "info" as const,
-          event: "routing_cross_band_fallback",
-          request_id: run.requestId,
-          model: canonical.model,
-          attempt: nextBandsTried,
-          candidates: step.band.length,
-        };
-        emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "log" });
-        fallbackPass = {
-          records: step.band.map((r) => r.record),
-          pool: { ...result.pool, remaining: step.remaining, overCeiling: nextOverCeiling, bandsTried: nextBandsTried },
-          admitAttemptFloor: result.nextAdmitAttempt,
-        };
-        continue;
-      }
-      return result;
-    }
+    result = await admitPlanned(
+      run,
+      snapshot,
+      key,
+      parsed,
+      body,
+      canonical,
+      candidates,
+      eligible,
+      billed,
+      bodyRead,
+      saturated !== null,
+      allowPriceOverflowFallback,
+    );
   } finally {
-    run.routing.crossBandFallback = false;
     await run.routing.heldProbe.giveBack();
   }
+  if (result.kind === "pool_saturated") {
+    // `admitPlanned` answers it only when `saturated` is given.
+    return saturated === null ? final(refuse(run, refusedByRunPool(run, "pool_capacity_saturated"), "reservation")) : saturated();
+  }
+  return result;
 }
 
 /**
@@ -478,23 +254,18 @@ export async function admitPlanned(
   bodyRead: number,
   poolFallback = false,
   allowPriceOverflowFallback = false,
-  fallbackPass: CapacityFallbackPass | null = null,
-): Promise<ModelResult | PoolSaturated | PriceOverflowFallback | MixedExhausted | AdmittedCapacitySaturated | FallbackBandUnadmitted> {
+): Promise<ModelResult | PoolSaturated | PriceOverflowFallback | MixedExhausted> {
   const { clock } = run.deps;
   const protocol = run.protocol;
   const keys = await requestKeys(run, key);
   if (keys instanceof ApiError) return final(refuse(run, keys, "idempotency"));
-  const priced = await pricedRoutes(run, snapshot, key.workspaceId, parsed, canonical, eligible, billed, keys.requestKey, allowPriceOverflowFallback, fallbackPass);
+  const priced = await pricedRoutes(run, snapshot, key.workspaceId, parsed, canonical, eligible, billed, keys.requestKey, allowPriceOverflowFallback);
   if ("kind" in priced) return priced;
-  // Decide `ignoreSingleSupplier` once on the initial pass (`fallbackPass === null`) over all eligible bands and carry
-  // it untouched across stepped cross-band fallback passes so stepping into a dearer band never marks an unpinned
-  // request as pinned (2026-12-23 anti-griefing).
-  if (fallbackPass === null) run.routing.ignoreSingleSupplier = eligible.ignoreSingleSupplier;
-  const untrusted = fallbackPass !== null ? null : trustRequest(run, parsed, canonical);
+  const untrusted = trustRequest(run, parsed, canonical);
   if (untrusted !== null) return untrusted;
-  const held = await holdAndAdmit(run, { snapshot, key, parsed, canonical, candidates, billed, bodyRead, ...keys, ...priced }, fallbackPass?.admitAttemptFloor ?? 0);
+  const held = await holdAndAdmit(run, { snapshot, key, parsed, canonical, candidates, billed, bodyRead, ...keys, ...priced });
   if ("kind" in held) return held;
-  const { sized, ranked, canonical: admittedCanonical, nextAdmitAttempt } = held;
+  const { sized, ranked, canonical: admittedCanonical } = held;
   const session = run.facts.privatePricingSession;
   if (session !== null) {
     const reserved = await session.reserveBeforeDispatch({
@@ -538,18 +309,7 @@ export async function admitPlanned(
   run.admitting.firstAdmittedAt ??= admittedAt;
   const scope = scopeWithRoutes(scopeOf(protocol, parsed.value), protocol, parsed.value, ranked.plan.some(provesImageOutput));
   const outputPasses = priced.compacts ? 2 : 1;
-  const fallbackPool = priced.capacityFallbackPool;
-  const armFallback = capacityFallbackStaticAllowed(run, fallbackPool);
-  const bandEndpointIds = armFallback ? new Set(priced.initial.routes.map((r) => r.record.endpointId)) : undefined;
-  const dispatched = await dispatchAndRelay(
-    run,
-    { snapshot, parsed, body, canonical: admittedCanonical, routes: ranked.routes, kept: ranked.kept, afterDecline: ranked.afterDecline, bound: sized.bound, sizing: sized.sizing, overlay: sized.overlay, candidates: candidates * outputPasses, plan: ranked.plan, head: ranked.head, bodyRead, admittedAt, scope, ...(bandEndpointIds === undefined ? {} : { bandEndpointIds }) },
-    armFallback,
-  );
-  if (dispatched.kind === "capacity_band_saturated") {
-    return { ...dispatched, pool: fallbackPool!, nextAdmitAttempt };
-  }
-  return dispatched;
+  return dispatchAndRelay(run, { snapshot, parsed, body, canonical: admittedCanonical, routes: ranked.routes, kept: ranked.kept, afterDecline: ranked.afterDecline, bound: sized.bound, sizing: sized.sizing, overlay: sized.overlay, candidates: candidates * outputPasses, plan: ranked.plan, head: ranked.head, bodyRead, admittedAt, scope });
 }
 
 /**
@@ -625,8 +385,6 @@ export type PriceOverflowGuardResult =
       readonly bound: RateBound;
       readonly toolReserve: bigint;
       readonly excluded: readonly RouteRecord[];
-      readonly excludedRoutes?: readonly Route[];
-      readonly floorCostByMeter?: ReadonlyMap<PriceMeter, number>;
       readonly priceGuard?: PriceGuardContext;
     }
   | {
@@ -675,23 +433,9 @@ export function priceOverflowAllowedContext(
   const workload = run.routing.routingParams.workload;
   return {
     reason: "price_overflow_allowed",
-    floorCostByMeter: minAnchorWorkloadCostByMeter(healthyPriceAnchors([...routes, ...anchorRoutes]), workload),
+    floorCostByMeter: minAnchorWorkloadCostByMeter([...routes, ...anchorRoutes], workload),
     routeCostByEndpoint: routeCostsByEndpoint(routes, workload),
   };
-}
-
-/**
- * Whether `r`'s accelerated tier price is published in the public buyer catalog (`/v1/models` and `/api/v1/catalog`):
- * - private pools (`privatePoolId !== null` or `r.reservedFor !== undefined`) are never published in the public catalog;
- * - declining routes (`!listsRoute(r)`) are excluded from both `/v1/models` (`listedIn`) and `/api/v1/catalog` (`catalogRoutes`);
- * - held or unavailable routes (`r.modelCheckHeld === true || r.availabilityDown === true`) are excluded from live catalog listings;
- * - the route's tier must be an admitted accelerated tier (`"fast"`, `"priority"`, or `"turbo"`).
- */
-function hasCatalogPublishedTierPrice(run: AdmissionRun, r: RouteRecord): boolean {
-  if (run.facts.privatePoolId !== null || r.reservedFor !== undefined) return false;
-  if (!listsRoute(r)) return false;
-  if (r.modelCheckHeld === true || r.availabilityDown === true) return false;
-  return isNitroRouteTier(routeTierOf(r));
 }
 
 /**
@@ -736,24 +480,12 @@ export async function applyPriceOverflowGuard(
           );
           return ap.ok ? ap.routes : [];
         })();
-  const allAnchors = healthyPriceAnchors([...routes, ...anchorRoutes]);
+  const allAnchors = [...routes, ...anchorRoutes];
   const pinnedEndpoint = pinnedSessionEndpointForPriceGuard(run, snapshot, workspaceId, routes);
   const workload = run.routing.routingParams.workload;
   const pinnedExempt = pinnedEndpoint === null ? undefined : (r: Route) => r.record.endpointId === pinnedEndpoint;
-  // On `:nitro` requests (unless the caller/key/workspace explicitly locked `price_overflow: "capped"`),
-  // exempt accelerated routes (`fast` / `priority` / `turbo`) whose tier price is published in the public buyer
-  // catalog from the 1.5x cheapest-standard floor while keeping the guard active on standard routes, unlisted/private
-  // routes, and still honoring explicit `max_price` / `price_overflow: "capped"`.
-  const nitroExempt =
-    run.routing.nitro && run.routing.preference.priceOverflow !== "capped"
-      ? (r: Route) => hasCatalogPublishedTierPrice(run, r.record)
-      : undefined;
-  const overflowExempt =
-    pinnedExempt !== undefined && nitroExempt !== undefined
-      ? (r: Route) => pinnedExempt(r) || nitroExempt(r)
-      : (pinnedExempt ?? nitroExempt);
   const mixedProto = options?.mixedClientProtocol;
-  const overflow = filterByPriceOverflow(routes, allAnchors, workload, undefined, overflowExempt, mixedProto);
+  const overflow = filterByPriceOverflow(routes, allAnchors, workload, undefined, pinnedExempt, mixedProto);
   if (overflow.excluded.length === 0) return { ok: true, changed: false };
   const excluded = overflow.excluded.map((r) => r.record);
   if (overflow.kept.length === 0) {
@@ -845,16 +577,7 @@ export async function applyPriceOverflowGuard(
   if (!repriced.ok) {
     return { ok: false, reason: "pricing", error: pricingRefusalError(repriced, { model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), excluded };
   }
-  return {
-    ok: true,
-    changed: true,
-    routes: repriced.routes,
-    bound: repriced.bound,
-    toolReserve: repriced.toolReserve,
-    excluded,
-    excludedRoutes: overflow.excluded,
-    floorCostByMeter: minAnchorWorkloadCostByMeter(allAnchors, workload, mixedProto),
-  };
+  return { ok: true, changed: true, routes: repriced.routes, bound: repriced.bound, toolReserve: repriced.toolReserve, excluded };
 }
 
 /**
@@ -871,16 +594,7 @@ async function pricedRoutes(
   billed: () => ReturnType<typeof billedInputOf>,
   requestKey: string,
   allowPriceOverflowFallback = false,
-  fallbackPass: CapacityFallbackPass | null = null,
-): Promise<
-  | ModelResult
-  | PriceOverflowFallback
-  | MixedExhausted
-  | FallbackBandUnadmitted
-  | (Pick<AdmitInput, "units" | "upstreamProto" | "compacts" | "features" | "estimatedInputTokens" | "initial" | "excluded"> & {
-      readonly capacityFallbackPool: CapacityFallbackPool | null;
-    })
-> {
+): Promise<ModelResult | PriceOverflowFallback | MixedExhausted | Pick<AdmitInput, "units" | "upstreamProto" | "compacts" | "features" | "estimatedInputTokens" | "initial" | "excluded">> {
   const { cfg, clock } = run.deps;
   const feeBps = run.facts.privatePoolFeeBps ?? cfg.platformFeeBps;
   const protocol = run.protocol;
@@ -902,7 +616,6 @@ async function pricedRoutes(
   let mixedBilledByProto: Map<Protocol, BilledInput> | null = null;
   let mixedTargetOrder: readonly Protocol[] | null = null;
   let mixedShadowed: readonly Route[] = [];
-  let capacityFallbackPool: CapacityFallbackPool | null = fallbackPass?.pool ?? null;
   const mixedSourceValue =
     eligible.kind === "mixed" ? translationSourceForLane(run, protocol, parsed.value, canonical.model, parsed.strip) : parsed.value;
   const mixedSourceCanonical =
@@ -944,65 +657,7 @@ async function pricedRoutes(
       ...(mixedBilledByProto === null ? {} : { billedByProto: mixedBilledByProto }),
     });
   };
-  if (fallbackPass !== null) {
-    // Stepped cross-band capacity fallback pass (`2026-12-23`): this band's routes were already selected by
-    // `selectCapacityFallbackBand` within `CAPACITY_FALLBACK_MAX_PRICE_MULTIPLE` (6x) of Band 0's floor.
-    // Leaving `priceOverflowGuarded = false` causes `attempt.ts` to mark any established session pin unguarded so
-    // subsequent turns return to cheap Band 0 once capacity frees.
-    run.routing.priceOverflowGuarded = false;
-    run.routing.priceGuard = null;
-    const poolTargetOrder = fallbackPass.pool.mixedTargetOrder ?? null;
-    if (poolTargetOrder !== null && fallbackPass.records.some((r) => r.protocol !== protocol)) {
-      mixedTargetOrder = poolTargetOrder;
-      const priced = priceMixedRoutes({
-        run,
-        snapshot,
-        canonical: mixedSourceCanonical,
-        parsedValue: mixedSourceValue,
-        records: fallbackPass.records,
-        clientProtocol: protocol,
-        nativeBilled: billed(),
-        feeBps,
-        maxPrice: run.routing.preference.maxPrice,
-        nativeUnits: units,
-        nativeFeatures: features,
-        nativeCompacts: compacts,
-        workload: run.routing.routingParams.workload,
-        targetOrder: poolTargetOrder,
-        estimatedInputTokens: estimatedInput,
-      });
-      if (!priced.ok) return { kind: "fallback_unadmitted" };
-      mixedBilledByProto = priced.billedByProto;
-      mixedShadowed = priced.shadowed;
-      initialRoutes = priced.routes;
-      initialBound = priced.bound;
-      initialToolReserve = priced.toolReserve;
-    } else {
-      const priced = priceRoutes(
-        fallbackPass.records,
-        billed(),
-        feeBps,
-        run.routing.preference.maxPrice,
-        pricingOptionsFor(run, snapshot, canonical.model, fallbackPass.records, units, features, compacts, upstreamProto, estimatedInput),
-      );
-      if (!priced.ok) return { kind: "fallback_unadmitted" };
-      initialRoutes = priced.routes;
-      initialBound = priced.bound;
-      initialToolReserve = priced.toolReserve;
-    }
-    run.routing.routeClass = routeClassOfRoutes(initialRoutes.map((r) => r.record));
-    // Disclose the higher price over Band 0's floor on both the request record (`price_guard_reason: "capacity_fallback"`,
-    // `price_guard_multiple`) and any signed entry receipt (`price_guard: { reason: "capacity_fallback", multiple_bps }`).
-    run.routing.priceGuard = {
-      reason: "capacity_fallback",
-      floorCostByMeter: fallbackPass.pool.originalFloorByMeter,
-      routeCostByEndpoint: routeCostsByEndpoint(
-        initialRoutes,
-        run.routing.routingParams.workload,
-        fallbackPass.pool.mixedClientProtocol,
-      ),
-    };
-  } else if (eligible.kind === "mixed") {
+  if (eligible.kind === "mixed") {
     mixedTargetOrder = eligible.targetOrder;
     const allRecords = [...eligible.nativeRecords, ...eligible.crossRecords];
     const priced = priceMixedRoutes({
@@ -1077,23 +732,12 @@ async function pricedRoutes(
           initialRoutes = guarded.routes;
           initialBound = guarded.bound;
           initialToolReserve = guarded.toolReserve;
-          if (guarded.priceGuard !== undefined) {
-            run.routing.priceGuard = guarded.priceGuard;
-          } else if (guarded.excludedRoutes !== undefined && guarded.excludedRoutes.length > 0 && guarded.floorCostByMeter !== undefined) {
-            capacityFallbackPool = {
-              remaining: guarded.excludedRoutes,
-              overCeiling: [],
-              originalFloorByMeter: guarded.floorCostByMeter,
-              mixedClientProtocol: protocol,
-              mixedTargetOrder: eligible.targetOrder,
-              bandsTried: 0,
-            };
-          }
+          if (guarded.priceGuard !== undefined) run.routing.priceGuard = guarded.priceGuard;
         }
         if (mixedShadowed.length > 0) {
           mixedShadowed = filterByPriceOverflow(
             mixedShadowed,
-            healthyPriceAnchors([...initialRoutes, ...mixedShadowed]),
+            [...initialRoutes, ...mixedShadowed],
             run.routing.routingParams.workload,
             undefined,
             undefined,
@@ -1185,16 +829,17 @@ async function pricedRoutes(
           initialRoutes = guarded.routes;
           initialBound = guarded.bound;
           initialToolReserve = guarded.toolReserve;
-          if (guarded.priceGuard !== undefined) {
-            run.routing.priceGuard = guarded.priceGuard;
-          } else if (guarded.excludedRoutes !== undefined && guarded.excludedRoutes.length > 0 && guarded.floorCostByMeter !== undefined) {
-            capacityFallbackPool = {
-              remaining: guarded.excludedRoutes,
-              overCeiling: [],
-              originalFloorByMeter: guarded.floorCostByMeter,
-              bandsTried: 0,
-            };
-          }
+          if (guarded.priceGuard !== undefined) run.routing.priceGuard = guarded.priceGuard;
+        }
+        if (mixedShadowed.length > 0) {
+          mixedShadowed = filterByPriceOverflow(
+            mixedShadowed,
+            [...initialRoutes, ...mixedShadowed],
+            run.routing.routingParams.workload,
+            undefined,
+            undefined,
+            protocol,
+          ).kept;
         }
       } else if (run.routing.preference.priceOverflow === "allow") {
         run.routing.priceGuard = priceOverflowAllowedContext(
@@ -1217,14 +862,6 @@ async function pricedRoutes(
     initialRoutes = eligible.routes;
     initialBound = eligible.bound;
     initialToolReserve = eligible.toolReserve;
-    if (eligible.capacityFallback !== undefined && eligible.capacityFallback.excludedRoutes.length > 0) {
-      capacityFallbackPool = {
-        remaining: eligible.capacityFallback.excludedRoutes,
-        overCeiling: [],
-        originalFloorByMeter: eligible.capacityFallback.floorCostByMeter,
-        bandsTried: 0,
-      };
-    }
   }
   // The routes the request's constraints and price cap exclude are none of its candidates: the hold and the cost ceiling
   // below are sized over the others alone, as over the routes within the customer's max price, and the formula, which
@@ -1248,13 +885,12 @@ async function pricedRoutes(
     // As ranking.ts seeds it, so the hold covers the route the request may explore. A session whose route declined draws
     // by the request key there: should that draw explore a route not sized for here, the in-window pick keeps the head.
     ...(run.routing.session?.kind === "client" ? { exploreSeed: sessionSeed(run.routing.session.key) } : {}),
-    floorIsPreset: presetFloor(run) !== null && !run.routing.crossBandFallback,
+    floorIsPreset: presetFloor(run) !== null,
     nowMs: now,
-    sessionHit: run.routing.crossBandFallback,
+    sessionHit: false,
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
     generative: true,
-    ...(run.routing.nitro ? { nitro: true } : {}),
     ...(eligible.kind === "mixed" && initialRoutes.some((r) => r.record.protocol !== protocol) ? { clientProtocol: protocol } : {}),
   };
   const utility = utilityRoutesOf(snapshot, initialRoutes, now, stream, run.rankRegionOf, rankingFeedAt(run));
@@ -1265,10 +901,7 @@ async function pricedRoutes(
   if (excluded.length > 0) {
     const passingRecords = screened.passing.map((r) => r.record);
     const repriced = repriceRecords(passingRecords);
-    if (!repriced.ok) {
-      if (fallbackPass !== null) return { kind: "fallback_unadmitted" };
-      return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-    }
+    if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
     initialRoutes = repriced.routes;
     initialBound = repriced.bound;
     initialToolReserve = repriced.toolReserve;
@@ -1292,7 +925,7 @@ async function pricedRoutes(
     });
     run.routing.routeClass = routeClassOfRoutes(initialRoutes.map((r) => r.record));
   }
-  return { units, upstreamProto, compacts, features, estimatedInputTokens: estimatedInput, initial: { routes: initialRoutes, bound: initialBound, toolReserve: initialToolReserve }, excluded, capacityFallbackPool };
+  return { units, upstreamProto, compacts, features, estimatedInputTokens: estimatedInput, initial: { routes: initialRoutes, bound: initialBound, toolReserve: initialToolReserve }, excluded };
 }
 
 /** The trust gate's verdict on the request: null when it passes, else the request's refusal. */
@@ -1353,16 +986,7 @@ function repriceForPool(
 }
 
 /** The hold sized, the plan ranked and the hold admitted, refitted while the account says how much is left. */
-async function holdAndAdmit(
-  run: AdmissionRun,
-  a: AdmitInput,
-  admitAttemptFloor = 0,
-): Promise<
-  | ModelResult
-  | MixedExhausted
-  | FallbackBandUnadmitted
-  | { readonly sized: SizedHold; readonly ranked: RankedPlan; readonly canonical: CanonicalRequest; readonly nextAdmitAttempt: number }
-> {
+async function holdAndAdmit(run: AdmissionRun, a: AdmitInput): Promise<ModelResult | MixedExhausted | { readonly sized: SizedHold; readonly ranked: RankedPlan; readonly canonical: CanonicalRequest }> {
   // Size the hold, admit it; refit a smaller one when the account says how much is left.
   // No part of the answer is sized here: a non-streaming answer passes as it arrives, what it keeps
   // weighed against ANSWER_HELD_MAX_BYTES as it goes (answer.ts), and a held stream is bounded as it
@@ -1373,22 +997,17 @@ async function holdAndAdmit(
   const keySpend: KeySpend = { limitMicrousd: a.key.limitMicrousd === null ? undefined : BigInt(a.key.limitMicrousd), limitPeriod: a.key.limitPeriod ?? undefined };
   // A refit admits the same request again: its attempts are numbered past the ones used before,
   // as a shard answers a number it has seen as a duplicate (or a conflict, the bound being smaller). So
-  // is a model after one that ended `unrouted`, admitted under the same request key (`baseKeyAttempt`),
-  // and a cross-band capacity fallback pass after Band 0's unused hold went back (`admitAttemptFloor`).
+  // is a model after one that ended `unrouted`, admitted under the same request key (`baseKeyAttempt`).
   const baseKey = !run.admitting.reserved;
-  const refits: Refits = { room, keySpend, baseKey, nextAttempt: Math.max(admitAttemptFloor, baseKey ? run.caller.baseKeyAttempt : 0) };
+  const refits: Refits = { room, keySpend, baseKey, nextAttempt: baseKey ? run.caller.baseKeyAttempt : 0 };
   let previous: Refused | null = null;
   let currentA: AdmitInput = a;
   let mixedStrips = 0;
   for (let refit = 0; ; refit++) {
     if (run.presence.gone) return final(refuse(run, new ApiError(499, "client_cancelled"), "reservation"));
-    const pool = run.facts.mixedPool;
-    if (pool !== null) {
-      run.facts.translation = null;
-      run.facts.translationCap = null;
-    }
     let sized = sizeHold(run, currentA, refits, previous);
     if ("kind" in sized) return sized;
+    const pool = run.facts.mixedPool;
     if (pool !== null) {
       const baseInputBound = inputTokenBound(run, currentA.units);
       pool.noteAdmittedSizing({
@@ -1402,44 +1021,29 @@ async function holdAndAdmit(
         appendReserve: laneAppendReserve(run, sized.routes),
       });
     }
-    const initialRanked = await rankPlan(run, currentA, sized.routes);
-    if ("kind" in initialRanked) return initialRanked;
-    let ranked: RankedPlan = initialRanked;
+    const ranked = await rankPlan(run, currentA, sized.routes);
+    if ("kind" in ranked) return ranked;
     if (run.presence.gone) {
       if (ranked.head !== null) run.ctx.waitUntil(ranked.head.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
       return final(refuse(run, new ApiError(499, "client_cancelled"), "reservation"));
     }
     // Lazy head materialization on a mixed-protocol pool: zero translations run when plan[0] is native (<= 3%
     // tie-breaker or cheaper native). When plan[0] is translated, materialize ONLY that one protocol before
-    // admitting the hold so capability, trust, output cap, and prompt-unit bounds are verified upfront. Keep
-    // `currentA` at the clean native `units` and `canonical` cap across refits so a bloated translation tried on
-    // an earlier refit never poisons native or alternate-protocol sizing after that translation is shed.
-    let admitA: AdmitInput = currentA;
+    // admitting the hold so capability, trust, output cap, and prompt-unit bounds are verified upfront.
     if (pool !== null) {
-      let retryRefit = false;
-      for (;;) {
-        const headRoute = ranked.plan[0];
+      const headRoute = ranked.plan[0];
+      if (headRoute === undefined || headRoute.record.protocol === run.protocol) {
+        run.facts.translation = null;
+        run.facts.translationCap = null;
+      } else {
+        const targetProto = headRoute.record.protocol;
         const releaseHead = async (): Promise<void> => {
           if (ranked.head !== null) {
             run.ctx.waitUntil(ranked.head.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
           }
           await run.routing.heldProbe.giveBack();
         };
-        if (headRoute === undefined || headRoute.record.protocol === run.protocol) {
-          run.facts.translation = null;
-          run.facts.translationCap = null;
-          if (admitA !== currentA && sized.sizing.defaultCap && sized.sizing.writeCap) {
-            const nativeSized = sizeHold(run, admitA, refits, previous);
-            if ("kind" in nativeSized) {
-              await releaseHead();
-              return nativeSized;
-            }
-            sized = nativeSized;
-          }
-          break;
-        }
-        const targetProto = headRoute.record.protocol;
-        const stripAndRetry = async (dropAllTranslated: boolean, dropEndpointId?: string): Promise<ModelResult | MixedExhausted | FallbackBandUnadmitted | "retry"> => {
+        const stripAndRetry = async (dropAllTranslated: boolean, dropEndpointId?: string): Promise<ModelResult | MixedExhausted | "retry"> => {
           await releaseHead();
           run.facts.translation = null;
           run.facts.translationCap = null;
@@ -1468,7 +1072,6 @@ async function holdAndAdmit(
             const untranslatable = pool.requestUntranslatable;
             pool.releaseAll();
             run.facts.mixedPool = null;
-            if (run.routing.crossBandFallback) return { kind: "fallback_unadmitted" };
             return { kind: "mixed_exhausted", untranslatable };
           }
           mixedStrips += 1;
@@ -1478,7 +1081,6 @@ async function holdAndAdmit(
             const untranslatable = pool.requestUntranslatable;
             pool.releaseAll();
             run.facts.mixedPool = null;
-            if (run.routing.crossBandFallback) return { kind: "fallback_unadmitted" };
             return { kind: "mixed_exhausted", untranslatable };
           }
           pool.shadowedRoutes = "shadowed" in repriced ? repriced.shadowed : [];
@@ -1504,8 +1106,8 @@ async function holdAndAdmit(
           }
           const next = await stripAndRetry(mat.allTranslated);
           if (next === "retry") {
-            retryRefit = true;
-            break;
+            refit -= 1;
+            continue;
           }
           return next;
         }
@@ -1513,8 +1115,8 @@ async function holdAndAdmit(
         if (!capable(headRoute.record, mat.translation.contract, false)) {
           const next = await stripAndRetry(false, headRoute.record.endpointId);
           if (next === "retry") {
-            retryRefit = true;
-            break;
+            refit -= 1;
+            continue;
           }
           return next;
         }
@@ -1523,8 +1125,8 @@ async function holdAndAdmit(
           pool.rejectProtocol(targetProto);
           const next = await stripAndRetry(false);
           if (next === "retry") {
-            retryRefit = true;
-            break;
+            refit -= 1;
+            continue;
           }
           return next;
         }
@@ -1536,111 +1138,25 @@ async function holdAndAdmit(
           run.facts.outputCap = applied.written ? applied.effectiveOutputCap : null;
           run.facts.outputCapSource = applied.written ? "default" : null;
         }
-        const prevBound = inputTokenBound(run, admitA.units);
+        const prevBound = inputTokenBound(run, currentA.units);
         const tBound = mat.units?.bodyBound();
-        const capChanged = mat.cap !== admitA.canonical.max_output_tokens;
+        const capChanged = mat.cap !== currentA.canonical.max_output_tokens;
         const needsLargerInput = prevBound !== undefined && (tBound === undefined || tBound > prevBound);
         if (capChanged || needsLargerInput) {
           const updatedA: AdmitInput = {
-            ...admitA,
-            canonical: capChanged ? { ...admitA.canonical, max_output_tokens: mat.cap } : admitA.canonical,
-            units: needsLargerInput ? mat.units : admitA.units,
-            estimatedInputTokens: estimatedInputTokens(run, admitA.parsed, admitA.canonical),
+            ...currentA,
+            canonical: capChanged ? { ...currentA.canonical, max_output_tokens: mat.cap } : currentA.canonical,
+            units: needsLargerInput ? mat.units : currentA.units,
+            estimatedInputTokens: estimatedInputTokens(run, currentA.parsed, currentA.canonical),
           };
-          const canStripTarget = sized.routes.some((r) => r.record.protocol !== targetProto);
-          const hasOtherInitialProto = currentA.initial.routes.some((r) => r.record.protocol !== targetProto);
-          const resized = sizeHold(run, updatedA, refits, previous, run.routing.crossBandFallback || hasOtherInitialProto);
+          const resized = sizeHold(run, updatedA, refits, previous);
           if ("kind" in resized) {
-            if (canStripTarget) {
-              pool.rejectProtocol(targetProto);
-              const next = await stripAndRetry(false);
-              if (next === "retry") {
-                retryRefit = true;
-                break;
-              }
-              return next;
-            }
-            if (hasOtherInitialProto) {
-              // Check whether another protocol from `currentA.initial.routes` fits `refits` on its own (e.g.
-              // dropped earlier only because the combined multi-protocol bound + input slack exceeded `room`,
-              // while `targetProto` then grew past `room` after materialization).
-              const otherRecords = currentA.initial.routes.filter((r) => r.record.protocol !== targetProto).map((r) => r.record);
-              const feeBps = run.facts.privatePoolFeeBps ?? run.deps.cfg.platformFeeBps;
-              const altRepriced = repriceForPool(run, currentA, otherRecords, feeBps);
-              if (altRepriced.ok) {
-                const savedTranslation = run.facts.translation;
-                const savedTranslationCap = run.facts.translationCap;
-                run.facts.translation = null;
-                run.facts.translationCap = null;
-                const altSized = sizeHold(
-                  run,
-                  { ...currentA, initial: { routes: altRepriced.routes, bound: altRepriced.bound, toolReserve: altRepriced.toolReserve } },
-                  refits,
-                  null,
-                  true,
-                );
-                run.facts.translation = savedTranslation;
-                run.facts.translationCap = savedTranslationCap;
-                if (!("kind" in altSized)) {
-                  pool.rejectProtocol(targetProto);
-                  const next = await stripAndRetry(false);
-                  if (next === "retry") {
-                    retryRefit = true;
-                    break;
-                  }
-                  return next;
-                }
-              }
-              const finalResized = sizeHold(run, updatedA, refits, previous, run.routing.crossBandFallback);
-              await releaseHead();
-              if ("kind" in finalResized) return finalResized;
-              return final(refuse(run, new ApiError(503, "supplier_quote_unavailable"), "cost_ceiling"));
-            }
             await releaseHead();
             return resized;
           }
-          // If resizing after lazy translation dropped routes from the pool (e.g. a balance/key-limit refit shed
-          // heavier routes once the translated body's larger bound applied), re-rank strictly over the narrowed set
-          // so no dropped route can remain in `ranked.plan` or `ranked.kept`. If `targetProto` itself was dropped,
-          // strip it via `stripAndRetry(false)` so native/other protocols keep their own `units` and `canonical` cap.
-          if (resized.routes.length < sized.routes.length) {
-            if (!resized.routes.some((r) => r.record.protocol === targetProto)) {
-              pool.rejectProtocol(targetProto);
-              const next = await stripAndRetry(false);
-              if (next === "retry") {
-                retryRefit = true;
-                break;
-              }
-              return next;
-            }
-            await releaseHead();
-            run.facts.translation = null;
-            run.facts.translationCap = null;
-            sized = resized;
-            admitA = updatedA;
-            const reranked = await rankPlan(run, admitA, sized.routes);
-            if ("kind" in reranked) return reranked;
-            ranked = reranked;
-            if (run.presence.gone) {
-              if (ranked.head !== null) run.ctx.waitUntil(ranked.head.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
-              return final(refuse(run, new ApiError(499, "client_cancelled"), "reservation"));
-            }
-            const resizedInputBound = inputTokenBound(run, admitA.units);
-            pool.noteAdmittedSizing({
-              defaultCap: sized.sizing.defaultCap,
-              writeCap: sized.sizing.writeCap,
-              outputCap: sized.sizing.outputCap,
-              heldOutput: sized.sizing.heldOutput,
-              inputBound: resizedInputBound === undefined ? undefined : resizedInputBound + mixedProtocolInputSlack(run, sized.routes, resizedInputBound),
-              inputCost: sized.sizing.inputCost,
-              inputKind: sized.sizing.inputKind,
-              appendReserve: laneAppendReserve(run, sized.routes),
-            });
-            continue;
-          }
           sized = resized;
-          admitA = updatedA;
-          const resizedInputBound = inputTokenBound(run, admitA.units);
+          currentA = updatedA;
+          const resizedInputBound = inputTokenBound(run, currentA.units);
           pool.noteAdmittedSizing({
             defaultCap: sized.sizing.defaultCap,
             writeCap: sized.sizing.writeCap,
@@ -1652,15 +1168,10 @@ async function holdAndAdmit(
             appendReserve: laneAppendReserve(run, sized.routes),
           });
         }
-        break;
-      }
-      if (retryRefit) {
-        refit -= 1;
-        continue;
       }
     }
-    const admitted = await admitHold(run, admitA, refits, sized, ranked, refit);
-    if (admitted === "admitted") return { sized, ranked, canonical: admitA.canonical, nextAdmitAttempt: refits.nextAttempt };
+    const admitted = await admitHold(run, currentA, refits, sized, ranked, refit);
+    if (admitted === "admitted") return { sized, ranked, canonical: currentA.canonical };
     if ("kind" in admitted) return admitted;
     previous = admitted;
   }
@@ -1671,13 +1182,7 @@ async function holdAndAdmit(
  * write a cap into its body, the rewrite decisions and the overlay, and the output cap the record names. `previous`: the
  * refusal of the refit before, which a hold no smaller than its answers.
  */
-function sizeHold(
-  run: AdmissionRun,
-  a: AdmitInput,
-  refits: Refits,
-  previous: Refused | null,
-  suppressRefusal = run.routing.crossBandFallback,
-): ModelResult | FallbackBandUnadmitted | SizedHold {
+function sizeHold(run: AdmissionRun, a: AdmitInput, refits: Refits, previous: Refused | null): ModelResult | SizedHold {
   const { cfg } = run.deps;
   const feeBps = run.facts.privatePoolFeeBps ?? cfg.platformFeeBps;
   const protocol = run.protocol;
@@ -1694,7 +1199,7 @@ function sizeHold(
   const pool = run.facts.mixedPool;
   const repriceSubset = pool === null ? undefined : (records: readonly RouteRecord[]) => repriceForPool(run, a, records, feeBps);
   run.admitting.admission = "cost_ceiling";
-  let sized = size(run, snapshot, canonical, candidates, routes, bound, toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput, suppressRefusal);
+  let sized = size(run, snapshot, canonical, candidates, routes, bound, toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput);
   // A refusal on what the model costs (its ceiling, the output at its price) is the model's: a cheaper
   // model the customer listed may serve the request. One on memory, balance or the key's limit is final.
   if ("error" in sized) {
@@ -1712,17 +1217,11 @@ function sizeHold(
                 run.routing.preference.maxPrice,
                 pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto, estimatedInput),
               );
-        if (!repriced.ok) {
-          if (suppressRefusal) return { kind: "fallback_unadmitted" };
-          return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-        }
-        sized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput, suppressRefusal);
+        if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
+        sized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput);
       }
     }
-    if ("error" in sized) {
-      if (suppressRefusal) return { kind: "fallback_unadmitted" };
-      return sized.nextModel ? unserved(run, sized.error, "cost_ceiling") : final(refuse(run, sized.error, "cost_ceiling"));
-    }
+    if ("error" in sized) return sized.nextModel ? unserved(run, sized.error, "cost_ceiling") : final(refuse(run, sized.error, "cost_ceiling"));
   }
   ({ sizing, routes, bound, toolReserve } = sized);
   let m = sizing.priced.bound(sizing.heldOutput);
@@ -1740,7 +1239,6 @@ function sizeHold(
   if ((written && hasStack) || stackStuckOnTightRoom) {
     const direct = routes.filter((r) => !(stackRoute(run, r.record) && stackPlan(run, r).ok));
     if (direct.length === 0) {
-      if (suppressRefusal) return { kind: "fallback_unadmitted" };
       return previous !== null && m >= previous.held ? final(refuse(run, previous.refusal, "reservation")) : final(refuse(run, stackCapRequired(), "cost_ceiling"));
     }
     const directRecords = direct.map((r) => r.record);
@@ -1754,43 +1252,25 @@ function sizeHold(
             run.routing.preference.maxPrice,
             pricingOptionsFor(run, snapshot, canonical.model, directRecords, units, features, compacts, upstreamProto, estimatedInput),
           );
-    if (!repriced.ok) {
-      if (suppressRefusal) return { kind: "fallback_unadmitted" };
-      return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-    }
-    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput, suppressRefusal);
-    if ("error" in resized) {
-      if (suppressRefusal) return { kind: "fallback_unadmitted" };
-      return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
-    }
+    if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
+    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput);
+    if ("error" in resized) return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
     ({ sizing, routes, bound, toolReserve } = resized);
     m = sizing.priced.bound(sizing.heldOutput);
     written = sizing.defaultCap && sizing.writeCap;
   }
-  if (previous !== null && m >= previous.held) {
-    if (suppressRefusal) return { kind: "fallback_unadmitted" };
-    return final(refuse(run, previous.refusal, "reservation"));
-  }
+  if (previous !== null && m >= previous.held) return final(refuse(run, previous.refusal, "reservation"));
   // Nor into a Gemini body at the lane's entry (docs/design/lane-provider-routes.md section 5): the published rewrite
   // policy (`gray-lane-rewrites-v1`) declares no op on Gemini's `generationConfig`, and a receipt names only declared
   // changes, so a request whose hold needs a cap Gray would write is refused the same way. A translated body is
   // another matter: the cap goes into it with the translation, which its receipt names (`request.translated.output_cap`).
   if (written && run.lane !== null && protocol === "gemini" && translation === null) {
     const nonGemini = pool === null ? [] : routes.filter((r) => r.record.protocol !== "gemini");
-    if (nonGemini.length === 0) {
-      if (suppressRefusal) return { kind: "fallback_unadmitted" };
-      return final(refuse(run, geminiCapRequired(), "cost_ceiling"));
-    }
+    if (nonGemini.length === 0) return final(refuse(run, geminiCapRequired(), "cost_ceiling"));
     const repriced = repriceForPool(run, a, nonGemini.map((r) => r.record), feeBps);
-    if (!repriced.ok) {
-      if (suppressRefusal) return { kind: "fallback_unadmitted" };
-      return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
-    }
-    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput, suppressRefusal);
-    if ("error" in resized) {
-      if (suppressRefusal) return { kind: "fallback_unadmitted" };
-      return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
-    }
+    if (!repriced.ok) return unserved(run, pricingRefusalError(repriced, { model: canonical.model, maxPriceSources: run.routing.preferenceSettingSources.maxPrice }), "pricing");
+    const resized = size(run, snapshot, canonical, candidates, repriced.routes, repriced.bound, repriced.toolReserve, room, keySpend, units, billed, compacts, upstreamProto, terms, repriceSubset, estimatedInput);
+    if ("error" in resized) return resized.nextModel ? unserved(run, resized.error, "cost_ceiling") : final(refuse(run, resized.error, "cost_ceiling"));
     ({ sizing, routes, bound, toolReserve } = resized);
     m = sizing.priced.bound(sizing.heldOutput);
     written = sizing.defaultCap && sizing.writeCap;
@@ -1816,10 +1296,7 @@ function sizeHold(
   if (translation !== null) {
     if (pool !== null) {
       const applied = pool.applySizingCap(sizing);
-      if (!applied.ok) {
-        if (suppressRefusal) return { kind: "fallback_unadmitted" };
-        return final(refuse(run, applied.error, "output_cap"));
-      }
+      if (!applied.ok) return final(refuse(run, applied.error, "output_cap"));
       run.facts.translationCap = applied.translationCap;
       translationCapWritten = applied.written;
       effectiveOutputCap = applied.effectiveOutputCap;
@@ -1846,20 +1323,13 @@ function sizeHold(
       }
       const stated = !sizing.defaultCap || translationCapWritten ? effectiveOutputCap : null;
       const refreshed = translation.refreshContract(canonical.model, canonical.stream, stated);
-      if (refreshed !== null) {
-        if (suppressRefusal) return { kind: "fallback_unadmitted" };
-        return final(refuse(run, refreshed, "output_cap"));
-      }
+      if (refreshed !== null) return final(refuse(run, refreshed, "output_cap"));
     }
   } else if (written && capOverlay(protocol, parsed.value, sizing.outputCap, overlay) !== undefined) {
-    if (suppressRefusal) return { kind: "fallback_unadmitted" };
     return final(refuse(run, new ApiError(400, "invalid_generation_config"), "output_cap"));
   }
   const amount = safeAmount(m);
-  if (amount === undefined) {
-    if (suppressRefusal) return { kind: "fallback_unadmitted" };
-    return unserved(run, new ApiError(400, "request_exceeds_cost_ceiling"), "cost_ceiling");
-  }
+  if (amount === undefined) return unserved(run, new ApiError(400, "request_exceeds_cost_ceiling"), "cost_ceiling");
   // A model check is sized as a customer's request (its output cap, the request's ceiling), but nothing is held for
   // it: it has no bound, and the record names none.
   if (!run.caller.modelCheck) {
@@ -1911,7 +1381,7 @@ function debtTermsFor(run: AdmissionRun, snapshot: GatewaySnapshot, model: strin
  * One refit's admission on the account shards (a model check's count against its key's minute instead): `admitted`, the
  * request's refusal, or the refusal a refit may get past, after the head's permit went back.
  */
-async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized: SizedHold, ranked: RankedPlan, refit: number): Promise<ModelResult | FallbackBandUnadmitted | "admitted" | Refused> {
+async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized: SizedHold, ranked: RankedPlan, refit: number): Promise<ModelResult | "admitted" | Refused> {
   const { cfg, clock } = run.deps;
   const { key, canonical, requestKey, accountKey, clientKey } = a;
   const { room, keySpend } = refits;
@@ -1943,7 +1413,6 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   const admission = admissionTiming(run);
   if (admission.budgetMs === 0) {
     if (headPermit !== null) run.ctx.waitUntil(headPermit.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
-    if (run.routing.crossBandFallback) return { kind: "fallback_unadmitted" };
     return final(refuse(run, new ApiError(503, "billing_admission_unavailable").withRetryAfter(1n), "reservation"));
   }
   // A balance refusal marks the workspace, an admission clears it (unfunded.ts): only the order of its next requests'
@@ -1978,9 +1447,6 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
     // `overlayPoolAdmitFields` names the mode itself.
     privateAdmitFields = run.deps.overlayPoolAdmitFields?.(run.facts.privatePoolId) ?? { privatePoolId: run.facts.privatePoolId };
   }
-  // The group of models the request counts in: the admitted model's, whichever route serves it. A model the customer listed
-  // next has its own.
-  const bucket = requestBucket(run.protocol, canonical.model, a.snapshot.limitBuckets);
   const admitted = await admitOnce({
     locate: run.io.accounts,
     counts: run.deps.shardCounts,
@@ -2002,7 +1468,6 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
       minVersion: 0,
       requestAt: run.started,
       countsRate: !run.caller.rateUnit.taken,
-      ...(bucket === undefined ? {} : { bucket }),
       ...privateAdmitFields,
     },
     timing: admission,
@@ -2041,7 +1506,7 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   }
   if (!pooled) {
     if (admitted.result.ok) unfunded.admitted(key.workspaceId);
-    else if (admitted.result.code === "insufficient" && !run.routing.crossBandFallback) unfunded.refused(key.workspaceId, clock());
+    else if (admitted.result.code === "insufficient") unfunded.refused(key.workspaceId, clock());
   }
   if (admitted.result.ok) {
     run.settlement.token = admitted.result.token;
@@ -2083,19 +1548,9 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   // permit may wait (ENDPOINT_ACQUIRE_WAIT_MS) within the pre phase; a release still on its way then goes
   // on in the background (a refit's permit carries a new attempt number anyway, see `acquire`).
   const unused = headPermit === null ? Promise.resolve() : headPermit.then((h) => (h.ok ? releasePermit(run.io.endpoints, run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined));
-  const refusal = admitRefusal(run, admitted.result, m, keySpend, sized.expected, bucket);
+  const refusal = admitRefusal(run, admitted.result, m, keySpend, sized.expected);
   if (refusal.short === null || refit >= MAX_REFITS) {
     run.ctx.waitUntil(unused);
-    // A cross-band fallback pass whose higher-priced hold no longer fits the account's balance, key limit, or
-    // admission availability restores Band 0's truthful 503 `provider_at_capacity` rather than surfacing a misleading
-    // 402/503 for a band the caller never asked for. Account-level blocks (`revoked`, `frozen`, `key_rate_limit`,
-    // `free_disconnect_throttled`, `duplicate`, `conflict`) still fail closed as usual.
-    if (
-      run.routing.crossBandFallback &&
-      (admitted.result.code === "insufficient" || admitted.result.code === "key_limit" || admitted.result.code === "unavailable")
-    ) {
-      return { kind: "fallback_unadmitted" };
-    }
     // The key's minute refuses where the server's preflight does (`Stage::KeyRate`); anything else at the hold.
     return final(
       refuse(
@@ -2111,7 +1566,6 @@ async function admitHold(run: AdmissionRun, a: AdmitInput, refits: Refits, sized
   // The refit ranks again: a probe its head took goes back first, so that its ranking may take it again.
   await run.routing.heldProbe.giveBack();
   room.learn(refusal.short.source, refusal.short.room, refusal.short.exposure);
-  if (refusal.short.resetMs !== undefined) refits.keySpend = { ...refits.keySpend, resetMs: refusal.short.resetMs };
   return { held: m, refusal: refusal.error };
 }
 

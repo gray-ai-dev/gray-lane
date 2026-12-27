@@ -20,7 +20,6 @@ import {
   type AttestedVerificationMode,
 } from "@gray/lane-wire";
 import { ATTESTED_LEAF_HEADER, EGRESS_HEADER, type EgressOwnAnswer, LANE_CODES, bodyHashOf, egressHeader, egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, isAttestedRequiredRoute, laneDuplicateKey, laneSafeLog, laneUpstreamOf, officialUpstream, receiptDraft, stripAttestedResponseHeaders } from "../lane/hooks.ts";
-import { CACHE_SCOPE_ECHO_MISMATCH, CACHE_SCOPE_HEADER, deriveCacheScope, stripCacheScopeHeaders, verifyCacheScopeEcho } from "../lane/cache-scope.ts";
 import { type ExpandZeroRetentionResult, ExpandedBodyTooLargeError } from "../lane/responses-continuation.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
@@ -38,9 +37,7 @@ import { laneEndpointKey, laneEndpointRoute, stackRoute } from "./stack-routes.t
 import { BEDROCK_COMMITMENT_UNAVAILABLE, BEDROCK_LANE_ONLY, BEDROCK_RECEIPT_NAMES_MODEL, BEDROCK_REQUEST_UNSUPPORTED, bedrockAnswer, bedrockError, bedrockForwarded, bedrockHeaders, bedrockRoute, bedrockUrl, receiptNames } from "../lane/bedrock/route.ts";
 import { answerLimit } from "./answer.ts";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import type { Acquired, Answered, Attempt, AttemptAttested, AttemptFides, Dispatch, Prepared, SendResult, Stopped } from "./types.ts";
-import { FIDES_ANSWER_OUTCOME, FIDES_PREPARE_SKIP, FIDES_SPKI_HEADER, type FidesPrepared } from "../lane/fides-upstream.ts";
-import type { LaneFidesUpstreams } from "../lane/types.ts";
+import type { Acquired, Answered, Attempt, AttemptAttested, Dispatch, Prepared, SendResult, Stopped } from "./types.ts";
 import { activateZdrFallback, laneVmBodyLimit, laneZdrExpansionFor } from "./zdr.ts";
 import { openLaneSent, resetLaneSent } from "./lane-receipt.ts";
 import { spoolOpener } from "./request-body.ts";
@@ -170,58 +167,10 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       return { kind: "stopped", stop: "client_left" };
     }
   }
-  // A route on a fides anchor's host goes only through the fides path (fides-forward.ts), never through a peer or a
-  // relay; without the fides side on this entry it falls to the c8s check below, which passes such a host over.
-  const fidesUpstreams = run.lane?.fidesUpstreams;
-  const isFidesRoute = takesFidesPath({ lane: run.lane !== null, relayPicked: lanePicked !== null, stackPlan: stackPlan !== null, auth: route.record.auth, endpointId: route.record.endpointId, fides: fidesUpstreams });
-  let fidesAttempt: AttemptFides | undefined;
-  let fidesFetch: ((input: string, init: RequestInit) => Promise<Response>) | undefined;
-  if (isFidesRoute && fidesUpstreams !== undefined) {
-    if (run.facts.translation !== null) {
-      if (retest !== null) gates(run).drop(retest);
-      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
-      return {
-        kind: "stopped",
-        stop: null,
-        error: new ApiError(400, "wrong_api_for_model").withMessage(
-          "Attested upstream routes require the model's native API and cannot be reached through protocol translation.",
-        ),
-      };
-    }
-    // A route that cannot carry this request is passed over, so another route can serve it: a fides upstream speaks
-    // Chat alone, and its salt needs the entry's k_scope and the caller's workspace.
-    const fidesUnfit =
-      activePrepared.protocol !== "open_ai_chat"
-        ? "attested_refuse_translation_unsupported"
-        : run.lane!.state.cacheScopeKey?.length !== 32 || typeof run.caller.key?.workspaceId !== "string" || run.caller.key.workspaceId.length === 0
-          ? "attested_cache_scope_unavailable"
-          : null;
-    if (fidesUnfit !== null) {
-      if (retest !== null) gates(run).drop(retest);
-      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
-      passRoute(run, d, route, fidesUnfit);
-      if (selection === "same_route") d.stallRepeat(route, stopOfSkip(fidesUnfit));
-      return { kind: "continue" };
-    }
-    // The window is judged at the send (ruled 2026-12-24T16:38Z): with no machine pinned now, nothing goes.
-    const fidesPrepared = fidesUpstreams.prepareFides(route.record.endpointId, route.record.upstreamModel);
-    if (!fidesPrepared.ok) {
-      if (retest !== null) gates(run).drop(retest);
-      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
-      const label = FIDES_PREPARE_SKIP[fidesPrepared.reason];
-      passRoute(run, d, route, label);
-      if (selection === "same_route") d.stallRepeat(route, stopOfSkip(label));
-      return { kind: "continue" };
-    }
-    const opened = fidesAttemptOf(fidesUpstreams, run.routing.preference.verifiable ? "required" : "optional", fidesPrepared.prepared);
-    fidesAttempt = opened.attempt;
-    fidesFetch = opened.fetch;
-  }
   const isAttestedRoute =
     run.lane !== null &&
     lanePicked === null &&
     stackPlan === null &&
-    !isFidesRoute &&
     isAttestedRequiredRoute(route.record, attestedUpstreams);
   let attestedAttempt: AttemptAttested | undefined;
   let attestedFetch: ((input: string, init: RequestInit) => Promise<Response>) | undefined;
@@ -281,32 +230,13 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       if (selection === "same_route") d.stallRepeat(route, stopOfSkip(label));
       return { kind: "continue" };
     }
-    const cacheScopeKey = run.lane!.state.cacheScopeKey;
-    const workspaceId = run.caller.key?.workspaceId;
-    if (
-      cacheScopeKey === undefined ||
-      cacheScopeKey.length !== 32 ||
-      typeof workspaceId !== "string" ||
-      workspaceId.length === 0 ||
-      preparedAttested.upstreamId.length === 0
-    ) {
-      if (retest !== null) gates(run).drop(retest);
-      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
-      const label = "attested_cache_scope_unavailable";
-      passRoute(run, d, route, label);
-      if (selection === "same_route") d.stallRepeat(route, stopOfSkip(label));
-      return { kind: "continue" };
-    }
-    const cacheScope = deriveCacheScope(cacheScopeKey, preparedAttested.upstreamId, workspaceId);
     attestedFetch = preparedAttested.fetch;
     attestedAttempt = {
       mode: attestedMode,
-      upstreamId: preparedAttested.upstreamId,
       pinnedLeaf: preparedAttested.pinnedLeaf,
       sessionId: preparedAttested.sessionId,
       validFromMs: preparedAttested.validFromMs,
       validUntilMs: preparedAttested.validUntilMs,
-      cacheScope,
     };
   }
   // An entry's endpoint route (docs/design/lane-provider-routes.md section 5): the provider's key from the entry's
@@ -329,7 +259,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   let credential: string | null;
   if (lanePicked !== null || stackPlan !== null) {
     credential = "";
-  } else if (attestedFetch !== undefined || fidesFetch !== undefined || laneEndpoint !== undefined) {
+  } else if (attestedFetch !== undefined || laneEndpoint !== undefined) {
     if (run.presence.gone) {
       if (retest !== null) gates(run).drop(retest);
       run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, permit, unsentOutcome(permit), false));
@@ -393,15 +323,12 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     group,
     ranked,
     ...(estimate === undefined ? {} : { estimate }),
-    ...(fidesFetch !== undefined
-      ? { endpoint: { fetch: fidesFetch } }
-      : attestedFetch !== undefined
-        ? { endpoint: { fetch: attestedFetch } }
-        : laneEndpoint === undefined
-          ? {}
-          : { endpoint: { fetch: laneEndpoint(route.record) } }),
+    ...(attestedFetch !== undefined
+      ? { endpoint: { fetch: attestedFetch } }
+      : laneEndpoint === undefined
+        ? {}
+        : { endpoint: { fetch: laneEndpoint(route.record) } }),
     ...(attestedAttempt === undefined ? {} : { attested: attestedAttempt }),
-    ...(fidesAttempt === undefined ? {} : { fides: fidesAttempt }),
     ...(attemptZdrExpansion === undefined ? {} : { zdrExpansion: attemptZdrExpansion }),
   };
   // F2 D72: the receipt id, forwarded draft, receipt kind and `laneSent` state this attempt may replace, kept
@@ -411,8 +338,6 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   attempt.evidence = startEvidence(run, route, o.canonical);
   run.admitting.current = attempt;
   run.facts.toolIds?.startAttempt();
-  // A later attempt's record never says what an earlier one's answer carried.
-  run.facts.responseReasoning = null;
   attempt.issuer = await issuerOf(run, route.record, credential);
   if (run.lane !== null && !run.admitting.bridgePreWarned) {
     warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.admitting.bridgePreExtraMs, "admitted", {
@@ -620,90 +545,6 @@ export async function retryZdrFallback(
 }
 
 /**
- * Whether an attempt goes through the fides path: on an entry's own lane, at an endpoint route (never a relay's, never a
- * stack VM's through a peer), on a fides anchor's host. The salt's value is in clear in the receipt because only the
- * entry sends such an attempt (fides-forward.ts); a peer never does.
- */
-export function takesFidesPath(input: {
-  readonly lane: boolean;
-  readonly relayPicked: boolean;
-  readonly stackPlan: boolean;
-  readonly auth: string;
-  readonly endpointId: string;
-  readonly fides: Pick<LaneFidesUpstreams, "isFidesRoute"> | undefined;
-}): boolean {
-  return input.lane && !input.relayPicked && !input.stackPlan && input.auth !== "lane_relay" && input.fides !== undefined && input.fides.isFidesRoute(input.endpointId);
-}
-
-/**
- * A fides attempt's 2xx answer, at its headers (ruled 2026-12-24T16:38Z): only what can have changed since the send is
- * checked (the key that answered, a quarantine, a revocation for cause), never the session's window, which was held to
- * the send. Refused, the body is cancelled and the draft stays unverified; accepted, the draft names the machine's
- * session and the send's second, and the attested headers are stripped.
- */
-async function fidesAnswered(
-  run: SendRun,
-  attempt: Attempt,
-  fides: AttemptFides,
-  sent: Response,
-  response: Response,
-  fidesSentAtMs: number,
-  done: () => void,
-): Promise<{ readonly kind: "attested_refused"; readonly outcome: (typeof FIDES_ANSWER_OUTCOME)[keyof typeof FIDES_ANSWER_OUTCOME] } | { readonly kind: "checked"; readonly response: Response }> {
-  const answer = await run.lane!.fidesUpstreams!.checkAnswer({
-    prepared: fides.prepared,
-    spkiSha256: sent.headers.get(FIDES_SPKI_HEADER),
-    sentAtMs: fidesSentAtMs,
-    required: fides.mode === "required",
-  });
-  if (!answer.ok) {
-    sent.body?.cancel().catch(() => {});
-    done();
-    emitStructuredLog(
-      laneSafeLog({
-        level: "warn",
-        event: "attested_response_refused",
-        reason: answer.reason,
-        endpoint_id: attempt.route.record.endpointId,
-        ...(answer.code === undefined ? {} : { code: answer.code }),
-      }),
-      { stream: "warn" },
-    );
-    return { kind: "attested_refused", outcome: FIDES_ANSWER_OUTCOME[answer.reason] };
-  }
-  const fidesDraft: LaneReceiptDraft = {
-    ...attempt.laneDraft!,
-    upstream: {
-      kind: "verified",
-      required: fides.mode === "required",
-      sessionId: answer.machine.sessionId,
-      sentAtSec: Math.floor(fidesSentAtMs / 1000),
-    },
-  };
-  attempt.laneDraft = fidesDraft;
-  run.receipt.laneForwardedDraft = fidesDraft;
-  run.receipt.attemptLaneDrafts.set(attempt.index, fidesDraft);
-  return { kind: "checked", response: stripAttestedResponseHeaders(response) };
-}
-
-/**
- * A fides attempt's state and its one fetch: it sends to the path its body was composed for (`AttemptFides.path`, set
- * from `fidesForward`), through `LaneFidesUpstreams.send`, and nowhere else.
- */
-export function fidesAttemptOf(fides: LaneFidesUpstreams, mode: AttemptFides["mode"], prepared: FidesPrepared): { readonly attempt: AttemptFides; readonly fetch: (input: string, init: RequestInit) => Promise<Response> } {
-  const attempt: AttemptFides = { mode, prepared };
-  return {
-    attempt,
-    fetch: (_input, init) => (attempt.path === undefined ? Promise.reject(new Error("fides_path_missing")) : fides.send(attempt.path, init)),
-  };
-}
-
-/** Egress has no pin for the machine its gateway picked, or for the route (`attested_unpinned`): the registry pushes its pins again. */
-export function noteFidesUnpinned(fides: LaneFidesUpstreams | undefined, attempt: Pick<Attempt, "fides">, own: EgressOwnAnswer): void {
-  if (own.kind === "before_vendor" && own.code === "attested_unpinned" && attempt.fides !== undefined) fides?.onUnpinned(attempt.fides.prepared.pinId);
-}
-
-/**
  * An answer egress gave itself on an attempt's call (`egressOwnAnswer`, by its mark), which says nothing of the provider.
  *
  * D72: when no byte of the request reached the vendor or provider, `sendable`'s marks are rolled back (`rollBack`)
@@ -734,7 +575,6 @@ export function egressAnswered(run: SendRun, d: Dispatcher, attempt: Attempt, ow
     // call of the attempt went (`retriedInPlace`).
     if (laneCodexBuffered(run, attempt) && attempt.retriedInPlace !== true) delete attempt.upstreamTransfer;
   }
-  noteFidesUnpinned(run.lane?.fidesUpstreams, attempt, own);
   switch (own.kind) {
     case "before_vendor":
     case "after_vendor":
@@ -858,12 +698,6 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     headers.delete(EGRESS_HEADER);
     if (lane?.egress !== undefined) headers.set(EGRESS_HEADER, egressHeader(lane.egress));
   }
-  // Always strip any caller-supplied X-Gray-Cache-Scope* header (including underscore/case variants)
-  // before stamping the single per-attempt derived token exclusively on attested external upstreams.
-  stripCacheScopeHeaders(headers);
-  if (attempt.attested !== undefined) {
-    headers.set(CACHE_SCOPE_HEADER, attempt.attested.cacheScope.token);
-  }
   // The attempt's bound and the client's leaving abort it from here on, also while its calls wait for a
   // connection (outbound.ts): a tier C body's R2 connection, then the upstream's.
   let timedOut = false;
@@ -876,15 +710,23 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
   // does for the stream bounds). Production has no timers and keeps the platform's `setTimeout`.
   const timers = run.deps.timers;
   const timer = timers === undefined ? setTimeout(deadlined, Math.max(0, until - clock())) : timers.setTimeout(deadlined, Math.max(0, until - clock()));
-  // A client that leaves before its answer began ends the attempt at once, and nothing is charged (the owner's rule of
-  // 2026-12-24); from the answer's first byte on it is read on (relay.ts `UpstreamReader`). One that has no connection
-  // yet never left the gateway (`started`): no upstream works for it.
+  // A client that leaves does not end an attempt already sent: it is cut only when the Worker could no
+  // longer read its answer (client.ts `readOnUntil`), and then counts as left unread. One that has no
+  // connection yet never left the gateway (`started`): no upstream works for it, and it ends at once.
   /** The outbound gate made the call (a connection): before that the request never left the gateway. */
   let started = false;
-  let left = false;
+  let readOn: unknown | null = null;
   const unsubscribe = run.presence.onLeave(() => {
-    left = true;
-    attempt.controller.abort("client_left");
+    if (!started) {
+      attempt.controller.abort("client_left");
+      return;
+    }
+    const ms = Math.max(0, (run.presence.readOnUntil ?? clock()) - clock());
+    const cut = () => {
+      run.answer.leftUnread = true;
+      attempt.controller.abort("client_left_unread");
+    };
+    readOn = timers === undefined ? setTimeout(cut, ms) : timers.setTimeout(cut, ms);
   });
   let made: { readonly body: UpstreamBody; readonly done: () => void } | null = null;
   let body: ReadableStream<Uint8Array> | null = null;
@@ -895,14 +737,7 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     // draft (§C.8 M6). A failed attempt's draft is dropped with it; the committed one is adopted.
     let forwarded: Uint8Array | undefined;
     if (lane !== undefined || endpoint !== undefined) {
-      const fidesTarget =
-        attempt.fides === undefined
-          ? undefined
-          : {
-              routeId: attempt.fides.prepared.pinId,
-              scope: { key: run.lane?.state.cacheScopeKey, upstreamId: attempt.fides.prepared.anchorId, workspaceId: run.caller.key?.workspaceId },
-            };
-      const composed = await laneForwardedFor(run, attempt.route, prepared, o, fidesTarget);
+      const composed = await laneForwardedFor(run, attempt.route, prepared, o);
       // F2 hooks-10: the composition's own refusal is the answer (a 403 for the relay's appends, a
       // fixed 400 for a body Gray cannot rewrite), never a bare `invalid_json`. Nothing left the
       // gateway: the recovery lease the attempt took over goes back, as below.
@@ -911,14 +746,6 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
         return { kind: "lane_refused", error: composed === null ? laneDuplicateKey() : composed.error };
       }
       forwarded = composed.bytes;
-      if (attempt.fides !== undefined) {
-        // fidesForward named the path for these bytes; without it nothing is sent.
-        if (composed.fidesPath === undefined) {
-          abandonLease(run, attempt.route);
-          return { kind: "lane_refused", error: new ApiError(503, "attested_upstream_unavailable").withMessage("The attested upstream could not be prepared for this request. Try again.") };
-        }
-        attempt.fides.path = composed.fidesPath;
-      }
       // A Bedrock attempt sends the Converse encoding of the Responses body every other route would be sent: the
       // receipt hashes the bytes that went (`E(F)`), names the encoder after Gray's ops (`request.dialect`), and names
       // Gray's model id, the upstream model by its commitment only (option (a) of the design adjustments, section 7).
@@ -959,10 +786,10 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
         // The host the bytes went to (`upstream_name`): the vendor's for a relay, the provider's for an endpoint route.
         // An attested upstream attempt starts unverified and is upgraded only after the response's leaf header verifies.
         upstream:
-          attempt.attested !== undefined || attempt.fides !== undefined
+          attempt.attested !== undefined
             ? {
                 kind: "failed",
-                required: (attempt.attested?.mode ?? attempt.fides?.mode) === "required",
+                required: attempt.attested.mode === "required",
                 name: laneUpstreamOf(route)?.name ?? "",
                 reason: "attested_leaf_unverified",
               }
@@ -977,13 +804,9 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     // lane this is not yet "reached the vendor": gray-egress reads the body before it dials, and an
     // egress 502 with a pre-connect code rolls these marks back in `openAttempt` when no response
     // headers have gone out (a stream whose early headers already named the id keeps the receipt).
-    // An attested attempt's receipt names the second the fetch took the body as `sent_at`: a reader holds it, not
-    // `served_at`, to the session's window, so an answer that outlasts the window still verifies.
-    let sentAtMs: number | null = null;
     body = sendable(made.body, () => {
       taken = true;
       attempt.sentToVendor = true;
-      sentAtMs ??= clock();
       // A buffered Responses request at a Codex route went to its upstream as a stream (D129): measured as one from here,
       // its failures among them (docs/live-speed.md "The upstream's form"), unless egress proves nothing went.
       if (laneCodexBuffered(run, attempt)) attempt.upstreamTransfer = "streamed";
@@ -1055,63 +878,12 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
         );
         return { kind: "attested_refused", outcome: postDecision.outcome };
       }
-      const echo = verifyCacheScopeEcho(sent.headers, attempt.attested.cacheScope.sha256);
-      if (!echo.ok) {
-        sent.body?.cancel().catch(() => {});
-        made.done();
-        if (attempt.laneDraft !== undefined) {
-          const failedDraft: LaneReceiptDraft = {
-            ...attempt.laneDraft,
-            upstream: {
-              kind: "failed",
-              required: attempt.attested.mode === "required",
-              name: laneUpstreamOf(route)?.name ?? "",
-              reason: CACHE_SCOPE_ECHO_MISMATCH,
-            },
-          };
-          attempt.laneDraft = failedDraft;
-          run.receipt.laneForwardedDraft = failedDraft;
-          run.receipt.attemptLaneDrafts.set(attempt.index, failedDraft);
-        }
-        emitStructuredLog(
-          laneSafeLog({
-            level: "warn",
-            event: "attested_response_refused",
-            reason: CACHE_SCOPE_ECHO_MISMATCH,
-            endpoint_id: route.endpointId,
-            code: echo.reason,
-          }),
-          { stream: "warn" },
-        );
-        const shouldAlert = run.lane?.attestedUpstreams?.onCacheScopeEchoMismatch?.(
-          route.endpointId,
-          attempt.attested.upstreamId,
-          echo.reason,
-        ) ?? true;
-        if (shouldAlert) {
-          const alertLine = {
-            level: "alert",
-            event: "cache_scope_echo_mismatch",
-            upstream_id: attempt.attested.upstreamId,
-            endpoint_id: route.endpointId,
-            code: echo.reason,
-          };
-          emitStructuredLog(laneSafeLog(alertLine), { stream: "error" });
-          run.lane?.alerts?.(alertLine);
-        }
-        return { kind: "attested_refused", outcome: CACHE_SCOPE_ECHO_MISMATCH };
-      }
-      // This attempt's send moment. A fetch that answered without taking the body has none of its own: the headers'
-      // time, the later one, so a reader never sees an earlier second than the entry checked.
-      const sentAtSec = Math.floor((sentAtMs ?? nowMs) / 1000);
       const verifiedDraft: LaneReceiptDraft = {
         ...attempt.laneDraft!,
         upstream: {
           kind: "verified",
           required: attempt.attested.mode === "required",
           sessionId: attempt.attested.sessionId,
-          cacheScopeSha256: attempt.attested.cacheScope.sha256,
-          sentAtSec,
         },
       };
       attempt.laneDraft = verifiedDraft;
@@ -1119,15 +891,8 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
       run.receipt.attemptLaneDrafts.set(attempt.index, verifiedDraft);
       response = stripAttestedResponseHeaders(response);
     }
-    if (attempt.fides !== undefined && sent.status >= 200 && sent.status <= 299) {
-      const checked = await fidesAnswered(run, attempt, attempt.fides, sent, response, sentAtMs ?? clock(), made.done);
-      // A client that left while the answer's headers were checked ends the attempt as left, before any byte and so
-      // free: a refusal that comes after it is not counted against the route (ruled 2026-12-25).
-      if (checked.kind === "attested_refused") return left ? { kind: "left", silent: true } : checked;
-      response = checked.response;
-    }
     if (response.status >= 200 && response.status <= 299) return { kind: "answered", response };
-    if (attempt.attested !== undefined || attempt.fides !== undefined) {
+    if (attempt.attested !== undefined) {
       response = stripAttestedResponseHeaders(response);
     }
     // Not answered: a tier C body's R2 connection goes back now, before the next attempt asks for one.
@@ -1141,12 +906,17 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
     // server's `close_attempt` gives back that of an attempt neither observed nor sent. One that reached a connection
     // keeps it: its probe went, whatever came of it.
     if (!started) abandonLease(run, attempt.route);
-    if (left) return { kind: "left", silent: started };
+    if (run.presence.gone && (run.answer.leftUnread || !started)) return { kind: "left", silent: started };
     if (timedOut) return { kind: started ? "timeout" : "unsent" };
     return { kind: taken ? "transport" : "connect" };
   } finally {
-    if (timers === undefined) clearTimeout(timer as ReturnType<typeof setTimeout>);
-    else timers.clearTimeout(timer);
+    if (timers === undefined) {
+      clearTimeout(timer as ReturnType<typeof setTimeout>);
+      if (readOn !== null) clearTimeout(readOn as ReturnType<typeof setTimeout>);
+    } else {
+      timers.clearTimeout(timer);
+      if (readOn !== null) timers.clearTimeout(readOn);
+    }
     // From the answer on, its reader bounds the read after the client left (relay.ts `UpstreamReader`).
     unsubscribe();
   }

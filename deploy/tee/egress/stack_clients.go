@@ -29,9 +29,7 @@ const (
 	stackClientRoutesMax = 4096
 	// stackClientHoursKept is how many closed hours of refusals egress keeps for each account.
 	stackClientHoursKept = 24
-	// stackClientCallersMax bounds the callers looked at for the container's list of resting accounts.
-	stackClientCallersMax = 256
-	stackHourMS           = int64(time.Hour / time.Millisecond)
+	stackHourMS          = int64(time.Hour / time.Millisecond)
 )
 
 // clientRoute is a route as the console names it: the protocol and the customer's model.
@@ -175,15 +173,26 @@ type stackClientHour struct {
 	Count  uint64 `json:"count"`
 }
 
+// unusedSinceRefusal is whether the account's last call was refused for its client: no attempt of any kind on it since, and
+// none in flight. Software that sets an account aside after a refusal leaves it so; one that still uses it clears it with
+// its next attempt, however busy it is.
+func (h *stackHealth) unusedSinceRefusal(account string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a := h.accounts[account]
+	return h.refusedLast[account] && (a == nil || a.inFlight == 0)
+}
+
 // clientRefused counts a refusal in the account's hour.
 func (h *stackHealth) clientRefused(account string) {
 	nowMS := h.now().UnixMilli()
 	hour := nowMS - nowMS%stackHourMS
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, listed := h.table[account]; !listed {
+	if len(h.tableHashes[account]) == 0 {
 		return
 	}
+	h.refusedLast[account] = true
 	hours := h.clientHours[account]
 	if n := len(hours); n > 0 && hours[n-1].HourMS >= hour {
 		hours[n-1].Count++
@@ -204,40 +213,6 @@ func (h *stackHealth) closedClientHoursLocked(account string, nowMS int64) []sta
 		}
 	}
 	return closed
-}
-
-// callersLocked are the callers the limits of a group's accounts tell apart: each class a list names and the unknown one,
-// on each route with a limit of its own and on any other. One caller when no account of the group has a limit; none and
-// false when there are more than stackClientCallersMax.
-func (h *stackHealth) callersLocked(group proxyGroup) ([]stackCaller, bool) {
-	classes, routes := []string{stackClientUnknown}, []clientRoute{{}}
-	add := func(limit clientLimit) {
-		for _, class := range limit.clients {
-			if !slices.Contains(classes, class) {
-				classes = append(classes, class)
-			}
-		}
-	}
-	for _, id := range h.groups[group] {
-		row := h.table[id]
-		add(row.clients)
-		for route, limit := range row.routeClients {
-			add(limit)
-			if !slices.Contains(routes, route) {
-				routes = append(routes, route)
-			}
-		}
-	}
-	if len(classes)*len(routes) > stackClientCallersMax {
-		return nil, false
-	}
-	callers := make([]stackCaller, 0, len(classes)*len(routes))
-	for _, class := range classes {
-		for _, route := range routes {
-			callers = append(callers, stackCaller{class, route})
-		}
-	}
-	return callers, true
 }
 
 // stackDropBodyWait bounds how long dropBody reads.

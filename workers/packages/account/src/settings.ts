@@ -6,7 +6,6 @@ import {
   WORKSPACE_MAX_RPM_MIN,
   type GatewayConfig,
 } from "@gray/config/gateway";
-import type { FreeDisconnectConfig } from "./free-disconnect-guard.ts";
 
 /**
  * The tunables the root and the shards run with. Every value comes from @gray/config, where each
@@ -73,10 +72,6 @@ export interface AccountSettings {
   readonly freeDisconnectMinCount: number;
   /** Free-disconnect trigger ratio in basis points (FREE_DISCONNECT_RATIO_BPS, 10000 = 100%). */
   readonly freeDisconnectRatioBps: number;
-  /** Late leavings in window that stop a key, when they are enough of its requests (FREE_DISCONNECT_LATE_MIN_COUNT). */
-  readonly freeDisconnectLateMinCount: number;
-  /** The share of a key's requests its late leavings must reach, in basis points (FREE_DISCONNECT_LATE_RATIO_BPS). */
-  readonly freeDisconnectLateRatioBps: number;
   /** DARK_POOL_COMMITMENT: whether the root reserves private-pool commitments (commitment-funds.ts). */
   readonly commitmentEnabled: boolean;
   /** KEY_SOFT_CAP_TAIL_MICROUSD: the key soft cap's tail ceiling (key-cap.ts `tailCap`); 0 is the hard cap. */
@@ -142,8 +137,6 @@ export function accountSettings(cfg: GatewayConfig): AccountSettings {
     freeDisconnectMinVolume: cfg.freeDisconnectMinVolume,
     freeDisconnectMinCount: cfg.freeDisconnectMinCount,
     freeDisconnectRatioBps: cfg.freeDisconnectRatioBps,
-    freeDisconnectLateMinCount: cfg.freeDisconnectLateMinCount,
-    freeDisconnectLateRatioBps: cfg.freeDisconnectLateRatioBps,
     commitmentEnabled: cfg.darkPoolCommitment === "on",
     keySoftCapTailMicrousd: cfg.keySoftCapTailMicrousd,
     keySoftCapWorkspaces: cfg.keySoftCapWorkspaces,
@@ -158,18 +151,4 @@ export function accountSettings(cfg: GatewayConfig): AccountSettings {
     workspaceMaxRpm: cfg.accountWorkspaceMaxRpm,
     workspaceRpmOverrides: parseOverridesOrEmpty(cfg.accountWorkspaceRpmOverrides, WORKSPACE_MAX_RPM_MIN, WORKSPACE_MAX_RPM_MAX),
   });
-}
-
-/** The free-disconnect guard's thresholds, as the shard and the root both judge by them. */
-export function freeDisconnectConfig(s: AccountSettings): FreeDisconnectConfig {
-  return {
-    windowMs: s.freeDisconnectWindowMs,
-    cooldownMs: s.freeDisconnectCooldownMs,
-    minBytes: s.freeDisconnectMinBytes,
-    minVolume: s.freeDisconnectMinVolume,
-    minCount: s.freeDisconnectMinCount,
-    ratioBps: s.freeDisconnectRatioBps,
-    lateMinCount: s.freeDisconnectLateMinCount,
-    lateRatioBps: s.freeDisconnectLateRatioBps,
-  };
 }

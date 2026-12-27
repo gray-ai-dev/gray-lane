@@ -1,4 +1,3 @@
-import type { StackRouteClientCoverage } from "./account-clients.ts";
 import type { HostEligibility } from "./verified-host.ts";
 import { LANE_PROTOCOLS, type LaneEndpoint, type UpstreamAuth } from "@gray/control";
 import { modelPublisher, officialFor, trustedHostOf } from "@gray/lane/trusted-hosts";
@@ -11,7 +10,6 @@ import type { ModelFacts, ModelLimits } from "./facts.ts";
 import {
   HOSTED_TOOL_NAMES,
   INPUT_MEDIA_PRICE_KINDS,
-  offerKey,
   SERVICE_TIER_NAMES,
   type HostedToolName,
   type InputMediaPriceKind,
@@ -306,21 +304,12 @@ export interface GatewayRouteRecord {
   readonly trafficUntil?: number;
   /** The tag of a route whose supplier workspace has a public handle (`SnapshotRoute.tag`). Absent: an anonymous supplier's route. */
   readonly tag?: RouteTag;
-  /** Handle-free opt-in route tier (`SnapshotRoute.tier` / `offer.terms.tier`). Absent for standard untiered routes. */
-  readonly tier?: string;
   /**
    * True when live route availability marks this route down (`SnapshotRoute.availabilityDown`, while
    * ROUTE_AVAILABILITY_ENFORCE is on) or its model check holds it (`SnapshotRoute.modelCheckHeld`, always): either way
    * customer traffic skips it and pinned model checks still reach it.
    */
   readonly availabilityDown?: true;
-  /**
-   * True when live route availability judges the route failing but keeps it serving (`SnapshotRoute.availabilityFailing`
-   * without `availabilityDown`), while ROUTE_AVAILABILITY_ENFORCE is on. Routing does not read it; the default price
-   * guard does not take its price floor from such a route while a healthy one can anchor it. Absent: not failing, the
-   * switch is off, or the snapshot is older than the mark.
-   */
-  readonly availabilityFailing?: true;
   /**
    * True when the route's model check holds it (`SnapshotRoute.modelCheckHeld`), which also sets `availabilityDown`:
    * it names why a request skipped the route (`model_check_held` rather than `route_availability_down`).
@@ -335,11 +324,6 @@ export interface GatewayRouteRecord {
   readonly decliningSinceMs?: number;
   /** Confirmed `@gray/client-apps` application ids admitted on this route; absent allows all clients. */
   readonly acceptedClients?: readonly string[];
-  /**
-   * Which clients the route may be sent, in the lane mode, on a route of a relay with lists on its accounts
-   * (`Snapshot.stackRouteClientCoverage`, which only an entry's key gets). Absent: `acceptedClients` alone.
-   */
-  readonly clientCoverage?: StackRouteClientCoverage;
   /**
    * `SnapshotRoute.hostEligibility`, on a Bedrock route: the state the gateway's `trustedRoute` reads with its own clock
    * (verified-host.ts `eligibleAt`). Absent: the route serves no request kept to trusted hosts.
@@ -424,8 +408,6 @@ export interface GatewayView {
   readonly laneRelays: readonly GatewayLaneRelay[];
   /** Each workspace's stated routing default, by workspace id (`Snapshot.routingDefaults`; inference.rs `Snapshot.routing_defaults`). */
   readonly routingDefaults: Readonly<Record<string, string>>;
-  /** The workspace-limit bucket of each text model (`Snapshot.limitBuckets`); absent from a snapshot before it. */
-  readonly limitBuckets?: Readonly<Record<string, string>>;
   /** Whether the snapshot writer loaded workspace preferences and routing defaults cleanly (P0-13). */
   readonly preferencesLoaded?: boolean;
   /** Every reference naming a registered endpoint, published or not (`Snapshot.registered`, routing::registered_refs). */
@@ -438,13 +420,12 @@ export interface GatewayView {
    */
   readonly routing?: SnapshotRouting;
   /**
-   * Every route of the snapshot in this view's mode as its (route, supplier) references, with `true` third and the
-   * tier name fourth when it has a tier (slot 2 stays `true` for older gateway readers; slot 3 carries the tier name
-   * so newer readers check tier-specific opt-in), priced or not and whatever its expiry (inference.rs `layered_over`
-   * reads `snapshot.routes` so): what tells a name in a customer's order that still orders something from one whose
-   * routes left or whose routes only carry tiers the request did not opt into (routing.rs `Preference::layered`).
+   * Every route of the snapshot in this view's mode as its (route, supplier) references, with `true` third when
+   * it has a tier, priced or not and whatever its expiry (inference.rs `layered_over` reads `snapshot.routes`
+   * so): what tells a name in a customer's order that still orders something from one whose routes left or
+   * whose routes are all opt-in tiers (routing.rs `Preference::layered`).
    */
-  readonly published: readonly (readonly [provider: string, supplier: string, tiered?: true, tier?: string])[];
+  readonly published: readonly (readonly [provider: string, supplier: string, tiered?: true])[];
   /**
    * The (model, API) pairs a `lane_relay` route serves at Gray's confidential VM, each with when the last of them stops
    * serving (ms), by `laneServedKey` (`laneServedOf`): in the main mode only, empty in the lane mode. No route of this
@@ -571,26 +552,12 @@ function gatewayInputUnitPrices(prices: OfferInputUnitPrices | null | undefined)
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/**
- * The opt-in tier of a route (for example `"fast"` or `"priority"`), read independently of any supplier handle or
- * `RouteTag`: prefers the handle-free `tier` field, then `offer.terms.tier` (for pre-upgrade persisted snapshots),
- * then legacy `tag.tier`. Returns `null` for standard untiered routes.
- */
-export function routeTierOf(route: {
-  readonly tier?: string | null;
-  readonly offer?: { readonly terms: { readonly tier?: string | null } } | null;
-  readonly tag?: { readonly tier: string | null } | null;
-}): string | null {
-  return route.tier ?? route.offer?.terms.tier ?? route.tag?.tier ?? null;
-}
-
 function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: number): GatewayRouteRecord | null {
   // A route without an approved price serves only non-production fixtures in the server
   // (inference.rs UNQUOTED_CONCURRENCY); the gateway prices every route from its quote.
   const offer = r.offer;
   if (offer === null) return null;
   const t = offer.terms;
-  const tier = routeTierOf(r);
   const expiresAt = Math.min(r.expires, offer.eligible_until) * 1000;
   const observation = builtAt !== undefined && r.reservedFor === undefined && r.config.lane?.mode === "stack" && r.stackSupplyObservation
     ? stackSupplyObservationAt(r.stackSupplyObservation, builtAt, Math.min(expiresAt, r.trafficUntilMs ?? Infinity))
@@ -659,13 +626,12 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: num
     lane: laneRelayOf(r.config.lane),
     ...(r.trafficUntilMs === undefined ? {} : { trafficUntil: r.trafficUntilMs }),
     ...(observation ? { stackSupplyObservation: observation } : {}),
-    ...(tier === null ? {} : { tier }),
+    ...(r.tag === undefined ? {} : { tag: r.tag }),
     // A model check's hold rides the availability flag so every customer path that skips a down route (native,
     // translated, listings) skips a held one too, with no second filter to keep in step. It does not wait for
     // ROUTE_AVAILABILITY_ENFORCE: that switch gates live-traffic availability, a heuristic still in rollout, while an
     // adverse model check is a confirmed finding (2026-12-15).
     ...((enforceAvailability && r.availabilityDown === true) || r.modelCheckHeld === true ? { availabilityDown: true as const } : {}),
-    ...(enforceAvailability && r.availabilityFailing === true && r.availabilityDown !== true ? { availabilityFailing: true as const } : {}),
     ...(r.modelCheckHeld === true ? { modelCheckHeld: true as const } : {}),
     ...(r.decliningSinceMs === undefined ? {} : { decliningSinceMs: r.decliningSinceMs }),
     ...(r.acceptedClients === undefined || r.acceptedClients.length === 0 ? {} : { acceptedClients: [...r.acceptedClients] }),
@@ -729,7 +695,7 @@ export function laneOffersOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRo
   const enforceAvailability = routeAvailabilityEnforced(snapshot);
   const offers: GatewayLaneOffer[] = [];
   for (const r of snapshotRoutes(snapshot)) {
-    if (r.config.auth !== "lane_relay" || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || (enforceAvailability && r.availabilityDown === true) || !listsRoute(r) || routeTierOf(r) !== null) continue;
+    if (r.config.auth !== "lane_relay" || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || (enforceAvailability && r.availabilityDown === true) || !listsRoute(r)) continue;
     const record = routeRecord(r, enforceAvailability);
     if (record === null) continue;
     offers.push({
@@ -786,12 +752,11 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
   }
   const enforceAvailability = routeAvailabilityEnforced(snapshot);
   const routes: GatewayRouteRecord[] = [];
-  const published: (readonly [string, string, true?, string?])[] = [];
+  const published: (readonly [string, string, true?])[] = [];
   // The routes that serve streamed requests only too: this gateway serves them in that mode alone.
   for (const r of snapshotRoutes(snapshot)) {
     if (!routeInMode(r, mode)) continue;
-    const tier = routeTierOf(r);
-    published.push(tier === null ? [r.providerRef, r.supplierRef] : [r.providerRef, r.supplierRef, true, tier]);
+    published.push((r.tag?.tier ?? null) === null ? [r.providerRef, r.supplierRef] : [r.providerRef, r.supplierRef, true]);
     const record = routeRecord(r, enforceAvailability, snapshot.builtAt);
     if (record !== null) routes.push(record);
   }
@@ -840,7 +805,7 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
     version: snapshot.version,
     keys,
     ...(frozenWorkspaces.length === 0 ? {} : { frozenWorkspaces }),
-    routes: withClientCoverage(routes, snapshot, mode),
+    routes,
     models,
     ...(snapshot.largestWindow === undefined ? {} : { largestWindow: snapshot.largestWindow }),
     workspaces,
@@ -855,16 +820,16 @@ export function gatewayView(snapshot: Snapshot, mode: GatewayMode = "main"): Gat
     facts,
     laneRelays: mode === "lane" ? dedupedLaneRelays(routes.map((r) => r.lane)) : [],
     routingDefaults,
-    ...(snapshot.limitBuckets === undefined ? {} : { limitBuckets: snapshot.limitBuckets }),
     ...(snapshot.preferencesLoaded === undefined ? {} : { preferencesLoaded: snapshot.preferencesLoaded }),
     registered: snapshot.registered ?? [],
     published,
+    ...(snapshot.handles === undefined ? {} : { handles: snapshot.handles }),
     // A snapshot stored before the policy travelled with it has none: the defaults.
     ...(snapshot.routing === undefined ? {} : { routing: snapshot.routing }),
     laneServed: mode === "main" ? laneServedOf(snapshot) : {},
     ...((offers) => (offers.length === 0 ? {} : { laneOffers: offers }))(mode === "main" ? laneOffersOf(snapshot) : []),
     ...(snapshot.privatePools === undefined || snapshot.privatePools.length === 0 ? {} : { privatePools: snapshot.privatePools }),
-    ...((pool) => (pool.length === 0 ? {} : { poolRoutes: withClientCoverage(pool, snapshot, mode) }))(poolRouteRecords(snapshot, mode, enforceAvailability)),
+    ...((pool) => (pool.length === 0 ? {} : { poolRoutes: pool }))(poolRouteRecords(snapshot, mode, enforceAvailability)),
   };
 }
 
@@ -880,21 +845,6 @@ function poolRouteRecords(snapshot: Pick<Snapshot, "poolRoutes">, mode: GatewayM
     if (record !== null) out.push(record);
   }
   return out;
-}
-
-/** No client: a route of a relay with lists on its accounts that the coverage does not name. */
-const NO_CLIENT_COVERAGE: StackRouteClientCoverage = Object.freeze({ live: { open: false, clients: [] }, unupgradedAdmits: { open: false, clients: [] } });
-
-/** The lane mode's `routes` with the clients their relays' accounts take; a relay `relaysWithPolicy` does not name is as before. */
-function withClientCoverage(routes: GatewayRouteRecord[], snapshot: Pick<Snapshot, "stackRouteClientCoverage">, mode: GatewayMode): GatewayRouteRecord[] {
-  const coverage = snapshot.stackRouteClientCoverage;
-  if (mode !== "lane" || coverage === undefined) return routes;
-  const relays = new Set(coverage.relaysWithPolicy);
-  return routes.map((r) => {
-    if (r.lane === undefined || r.lane === null || r.lane.mode !== "stack" || !relays.has(r.lane.relayId)) return r;
-    const key = offerKey(r.endpointId, r.model, r.protocol);
-    return { ...r, clientCoverage: Object.hasOwn(coverage.routes, key) ? coverage.routes[key]! : NO_CLIENT_COVERAGE };
-  });
 }
 
 /** Whether two records of one relay id are the same lane record (D13). */

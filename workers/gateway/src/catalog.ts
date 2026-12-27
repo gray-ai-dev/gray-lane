@@ -3,11 +3,10 @@ import { SAMPLING_PARAMETERS, takesSampling } from "@gray/snapshot";
 import { rustTrim } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
 import { type CustomerRate, defaultMaxOutput } from "@gray/holds";
-import { billingUnit, endpointPath, geminiModelValue as geminiModel, isGeneration, modality, PROTOCOLS, SERVICE_TIER_NAMES, type Protocol } from "@gray/protocol";
-import { isNitroRouteTier } from "@gray/routing";
-import { pricedQuoteOf, routingGenerationPriceOf, windowCustomerRatesOf } from "./money.ts";
+import { billingUnit, endpointPath, geminiModelValue as geminiModel, isGeneration, modality, PROTOCOLS, type Protocol } from "@gray/protocol";
+import { pricedQuoteOf, windowCustomerRatesOf } from "./money.ts";
 import { jaroWinkler } from "./similarity.ts";
-import { listsRoute, routeTierOf } from "@gray/snapshot";
+import { listsRoute } from "@gray/snapshot";
 import { type GatewaySnapshot, type ModelInfo, takesTraffic } from "./snapshot.ts";
 import type { TranslationRules } from "./translate.ts";
 
@@ -54,10 +53,8 @@ export interface Listed {
   native: boolean;
   /** The protocols its live, priced routes speak. */
   readonly protocols: Set<Protocol>;
-  /** Each route's customer rate (standard routes when standard supply exists, else all live routes). */
-  rates: CustomerRate[];
-  /** Optional accelerated service-tier all-in buyer rates (`fast`, `priority`) across live routes. */
-  serviceTiers?: Map<string, CustomerRate[]>;
+  /** Each route's customer rate. */
+  readonly rates: CustomerRate[];
   /** Optional UTC time-of-day schedules collected from routes declaring `timeWindows` (all-in buyer rates). */
   timeWindows?: Map<string, ListedTimeWindow>;
   /** The largest output allowance one of its routes declared (`inference::output_overhead`). */
@@ -154,14 +151,6 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
   const models = new Map<string, Listed>();
   // Each model's coding-agent passes (`servesOpencode`), read once the routes' proofs are pooled.
   const passes = new Map<string, [Protocol, string][]>();
-  // Standard untiered route rates per model: base model `pricing` reflects standard routes when present.
-  const standardRates = new Map<string, CustomerRate[]>();
-  const addTierRate = (entry: Listed, tierName: string, rate: CustomerRate) => {
-    entry.serviceTiers ??= new Map();
-    const list = entry.serviceTiers.get(tierName);
-    if (list === undefined) entry.serviceTiers.set(tierName, [rate]);
-    else list.push(rate);
-  };
   for (const r of live) {
     const model = r.model;
     // `customer_rate`: the route's approved quote with the platform fee, resolved at `nowMs`, its unit price the `*` one.
@@ -185,20 +174,6 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
     entry.protocolTiers.set(r.protocol, Math.max(entry.protocolTiers.get(r.protocol) ?? 0, tier));
     entry.protocols.add(r.protocol);
     entry.rates.push(priced.rate);
-    const routeTier = routeTierOf(r);
-    if (routeTier === null) {
-      const list = standardRates.get(model);
-      if (list === undefined) standardRates.set(model, [priced.rate]);
-      else list.push(priced.rate);
-    } else if (isNitroRouteTier(routeTier)) {
-      addTierRate(entry, routeTier, priced.rate);
-      // `service_tier: "priority"` routes to dedicated `tier: "fast"` endpoints as well as `tier: "priority"` (not `lane_relay`).
-      if (routeTier === "fast" && r.auth !== "lane_relay") addTierRate(entry, "priority", priced.rate);
-    }
-    for (const tierName of SERVICE_TIER_NAMES) {
-      const tierPriced = routingGenerationPriceOf(r.quote, feeBps, tierName, false, nowMs);
-      if (tierPriced !== undefined) addTierRate(entry, tierName, tierPriced.rate);
-    }
     const windowRates = windowCustomerRatesOf(r.quote, feeBps);
     if (windowRates.length > 0) {
       entry.timeWindows ??= new Map();
@@ -229,11 +204,7 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
       }
     }
   }
-  for (const [model, entry] of models) {
-    const std = standardRates.get(model);
-    if (std !== undefined && std.length > 0) entry.rates = std;
-    entry.codingAgent = servesOpencode(passes.get(model) ?? [], model, entry.capabilities.has("reasoning"));
-  }
+  for (const [model, entry] of models) entry.codingAgent = servesOpencode(passes.get(model) ?? [], model, entry.capabilities.has("reasoning"));
   return new Map([...models].sort(([a], [b]) => compareUtf8(a, b)));
 }
 
@@ -417,31 +388,6 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
       });
     });
   }
-  let serviceTiersJson: Record<string, CatalogJson> | undefined;
-  if (listed.serviceTiers !== undefined && listed.serviceTiers.size > 0) {
-    const out: Record<string, CatalogJson> = {};
-    for (const tierName of [...listed.serviceTiers.keys()].sort(compareUtf8)) {
-      const tp = pricesOf(listed.serviceTiers.get(tierName)!);
-      const tPricing: Record<string, CatalogJson> = {};
-      const tPricingPerMillion: Record<string, CatalogJson> = {};
-      const tComponents: readonly (readonly [string, bigint | undefined])[] = [
-        ["prompt", tp.input],
-        ["completion", tp.output],
-        ["input_cache_read", tp.cacheRead],
-        ["input_cache_write", tp.cacheWrite],
-      ];
-      for (const [key, rate] of tComponents) {
-        if (rate !== undefined) {
-          tPricing[key] = perToken(rate);
-          tPricingPerMillion[key] = perMillion(rate);
-        }
-      }
-      if (Object.keys(tPricing).length > 0) {
-        out[tierName] = sorted({ pricing: sorted(tPricing), pricing_per_million: sorted(tPricingPerMillion) });
-      }
-    }
-    if (Object.keys(out).length > 0) serviceTiersJson = sorted(out);
-  }
   const name = facts.name ?? id;
   const slash = id.indexOf("/");
   const contextLength = facts.context_length ?? null;
@@ -462,7 +408,6 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     architecture: sorted({ input_modalities: inputModalities(facts, listed), output_modalities: outputModalities(facts, listed) }),
     pricing: sorted(pricing),
     pricing_per_million: sorted(pricingPerMillion),
-    ...(serviceTiersJson === undefined ? {} : { service_tiers: serviceTiersJson }),
     ...(timeWindowsJson === undefined ? {} : { time_windows: timeWindowsJson }),
     top_provider: sorted({ context_length: contextLength, max_completion_tokens: facts.max_output_tokens ?? null }),
     supported_parameters: supportedParameters(listed, facts),

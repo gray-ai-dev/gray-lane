@@ -64,8 +64,7 @@ export interface LaneServing {
 
 export type PeerOutcome =
   /** `relayStatus`: the container's own error status before any vendor call (`end.relay_status`), when the VM said it. */
-  /** `declineStatus`: the form of its decline (`end.decline_status`); `paced`: egress's pacing made it (`end.decline_retry_after_ms`). */
-  | { readonly kind: "not_dialed"; readonly code: string; readonly relayStatus: number | null; readonly declineStatus: number | null; readonly paced: boolean }
+  | { readonly kind: "not_dialed"; readonly code: string; readonly relayStatus: number | null }
   | { readonly kind: "vendor_error"; readonly status: number; readonly body: Uint8Array; readonly headers: Readonly<Record<string, string>> }
   | { readonly kind: "relay_failed"; readonly code: string };
 

@@ -37,7 +37,7 @@ import {
   parseTrustedHostsArray,
   type TrustedHostId,
 } from "./trusted-hosts.ts";
-import { AFFINITY_MODES, REQUESTED_SORTS, isNitroRouteTier, isPriorityRouteTier, type AffinityMode, type RequestedSort, type RoutingRequest } from "./utility-types.ts";
+import { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type RequestedSort, type RoutingRequest } from "./utility-types.ts";
 
 export { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type RequestedSort };
 const SORTS: readonly RequestedSort[] = REQUESTED_SORTS;
@@ -50,22 +50,6 @@ const SORTS: readonly RequestedSort[] = REQUESTED_SORTS;
  */
 export type RelayChangesMode = "allow" | "exclude";
 const RELAY_CHANGES_MODES: readonly RelayChangesMode[] = ["allow", "exclude"];
-
-/**
- * Runtime tier opt-in level on a request's preference:
- * - `"none"`: ordinary request; tiered routes require explicit 64-hex `provider_ref` opt-in.
- * - `"priority"`: `service_tier: "priority"`; admits `"fast"` and `"priority"` route tiers.
- * - `"nitro"`: `:nitro` model suffix; admits `"fast"` and `"priority"` route tiers.
- */
-export type TierOptIn = "none" | "priority" | "nitro";
-
-/**
- * Published route descriptor passed to `Preference.layered`:
- * - `[provider, supplier]`: standard untiered route.
- * - `[provider, supplier, true, tier]`: tiered route (slot 2 stays `true` for older gateway readers; slot 3 names the tier).
- * - `[provider, supplier, tier]` / `[provider, supplier, boolean]`: compact forms supported for callers and tests.
- */
-export type PublishedRouteEntry = readonly [provider: string, supplier: string, tiered?: string | boolean, tier?: string | null];
 
 /**
  * Whether routing may fail over across a wide price spread (`PriceOverflowMode`, OD-270, 2026-12-16):
@@ -135,9 +119,6 @@ export interface RouteTag {
 
 /** The handle no supplier holds: a pattern naming it is refused (`RESERVED_HANDLE`). */
 const RESERVED_HANDLE = "preset";
-/** Buyer refusal when a routing preference or model selector names a provider handle or route tag (owner, 2026-12-22). */
-export const HANDLE_ROUTING_REFUSED =
-  "Routing accepts only 64-character hex provider or supplier references from GET /api/v1/catalog, in order, only and ignore or after @ in a model name. Handles and route tags are refused because providers on Gray are anonymous.";
 const HANDLE = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const SEGMENT = /^[a-z0-9][a-z0-9.-]{0,31}$/;
 const REF = new RegExp(`^[0-9A-Fa-f]{${REF_LEN}}$`);
@@ -164,6 +145,10 @@ export function parseTagPattern(text: string): TagPattern | null {
   return { handle, segments };
 }
 
+function tagMatches(pattern: TagPattern, tag: RouteTag): boolean {
+  return tag.handle === pattern.handle && pattern.segments.every((segment) => segment === tag.quantization || segment === tag.region || segment === tag.tier);
+}
+
 /** The reference a pattern that names no route stands for (`tag_sentinel`): hex SHA-256 of `gray.tag.v1:` and the pattern. */
 export function tagSentinel(pattern: string): string {
   return bytesToHex(sha256(new TextEncoder().encode(`gray.tag.v1:${pattern}`)));
@@ -186,14 +171,26 @@ export interface Tags {
  * its sentinel and is not known. `opted` (a selection's) takes the routes the entry opts in to: the reference
  * itself, and the matched routes whose tier the pattern names.
  */
-function resolveEntry(_tags: Tags, entry: string, out: string[], _known: string[], opted: string[] | null): void {
-  if (REF.test(entry)) {
+function resolveEntry(tags: Tags, entry: string, out: string[], known: string[], opted: string[] | null): void {
+  const pattern = parseTagPattern(entry);
+  if (pattern === null) {
     opted?.push(entry);
     out.push(entry);
     return;
   }
-  // Providers on Gray are anonymous (owner, 2026-12-22): never resolve handle/tag patterns against handles or route tags.
-  out.push(tagSentinel(entry));
+  if (!Object.hasOwn(tags.handles, pattern.handle)) {
+    out.push(tagSentinel(entry));
+    return;
+  }
+  const from = out.length;
+  // A route's tag carries its own workspace's handle, one a workspace.
+  for (const [provider, tag] of tags.routes) {
+    if (!tagMatches(pattern, tag) || out.indexOf(provider, from) >= 0) continue;
+    if (opted !== null && tag.tier !== null && pattern.segments.includes(tag.tier)) opted.push(provider);
+    out.push(provider);
+  }
+  if (out.length === from) out.push(tagSentinel(entry));
+  known.push(...out.slice(from));
 }
 
 /** What layering keeps of a request's resolved patterns (`known`, `opted`, `resolved`). */
@@ -564,10 +561,10 @@ export class Preference {
    */
   private readonly resolution: Resolution;
   /**
-   * Runtime tier opt-in set by the `:nitro` model suffix (`"nitro"`) or `service_tier: "priority"` (`"priority"`).
-   * Runtime request state only (never persisted in `control_routing_defaults`).
+   * The request's routing parameters are explicit (`withRoutingExplicit`): every route with a tier is opted in. Not
+   * a `provider` member: what the request's `routing` decides (`routing_explicit`).
    */
-  private readonly tierOptIn: TierOptIn;
+  private readonly routingExplicit: boolean;
 
   private constructor(
     stated: Stated,
@@ -575,7 +572,7 @@ export class Preference {
     requested: readonly string[] | null,
     ownOnly: number | null = null,
     resolution: Resolution = UNRESOLVED,
-    tierOptIn: TierOptIn = "none",
+    routingExplicit = false,
   ) {
     this.order = stated.order;
     this.only = stated.only;
@@ -592,7 +589,7 @@ export class Preference {
     this.requested = requested;
     this.ownOnly = ownOnly;
     this.resolution = resolution;
-    this.tierOptIn = tierOptIn;
+    this.routingExplicit = routingExplicit;
   }
 
   /** No preference (`Preference::default`). */
@@ -662,7 +659,6 @@ export class Preference {
     }
     const read = Preference.readWithReason(value);
     if (!read.ok) return read;
-    if (read.preference.statesPattern()) return { ok: false, reason: HANDLE_ROUTING_REFUSED };
     if (Object.hasOwn(value, TRUSTED_HOSTS) && isArray(value[TRUSTED_HOSTS]) && shapeRollout.trusted_hosts_array !== "live") {
       return { ok: false, reason: TRUSTED_HOSTS_ARRAY_STORED_DEFAULT_PENDING };
     }
@@ -732,15 +728,17 @@ export class Preference {
     const ignore = list(this.ignore, false);
     const narrowedBy = modelTag === null ? this.narrowedBy : [...this.narrowedBy, list([modelTag], true)];
     const stated: Stated = { order, only, ignore, allowFallbacks: this.allowFallbacks, sort: this.sort, maxPrice: this.maxPrice, affinity: this.affinity, relayChanges: this.relayChanges, verifiable: this.verifiable, trustedHosts: this.trustedHosts, priceOverflow: this.priceOverflow };
-    return new Preference(stated, narrowedBy, this.requested, this.only.length, { known, opted, resolved: true }, this.tierOptIn);
+    return new Preference(stated, narrowedBy, this.requested, this.only.length, { known, opted, resolved: true }, this.routingExplicit);
   }
 
   /**
-   * Sets the runtime tier opt-in for this request: `"nitro"` admits `fast`/`priority`, `"priority"` admits
-   * `fast`/`priority`, and `"none"` admits standard untiered routes only (plus explicit 64-hex `provider_ref` opt-in).
-   * Runtime request state only; stored defaults never set it.
+   * The request's own level, as a request whose routing parameters are explicit (`RoutingParams.explicit`: a preset
+   * or any member stated) or not (`with_routing_explicit`): an explicit one opts every route with a tier in
+   * (`optsIn`). Set on the request's preference before it is layered, so layering keeps an order naming only tiered
+   * routes, and `tierAdmitted` reads it from the layered preference. A stored default carries no routing parameters
+   * and never sets it.
    */
-  withTierOptIn(optIn: TierOptIn): Preference {
+  withRoutingExplicit(explicit: boolean): Preference {
     const stated: Stated = {
       order: this.order,
       only: this.only,
@@ -754,30 +752,17 @@ export class Preference {
       trustedHosts: this.trustedHosts,
       priceOverflow: this.priceOverflow,
     };
-    return new Preference(stated, this.narrowedBy, this.requested, this.ownOnly, this.resolution, optIn);
+    return new Preference(stated, this.narrowedBy, this.requested, this.ownOnly, this.resolution, explicit);
   }
 
   /**
-   * Whether a route carrying `tier` (null/undefined for standard untiered routes) is admitted by this preference.
-   * Standard routes are always admitted. Tiered routes require explicit opt-in via `optsIn(provider)` (64-hex
-   * `provider_ref` or legacy tier pattern), `:nitro` (`fast` / `priority` / `turbo`), or `service_tier: "priority"`
-   * (`fast` / `priority`).
-   */
-  admitsTier(provider: string, tier: string | null | undefined): boolean {
-    if (tier === null || tier === undefined) return true;
-    if (this.optsIn(provider)) return true;
-    if (this.tierOptIn === "nitro") return isNitroRouteTier(tier);
-    if (this.tierOptIn === "priority") return isPriorityRouteTier(tier);
-    return false;
-  }
-
-  /**
-   * Whether a route with a tier was opted into by direct selection (`opts_in`): a selection of some level names the
-   * route by its own 64-hex `provider_ref` (or a legacy pattern holding its tier). Its supplier's reference, a bare
-   * handle, `sort`, and stated routing parameters (`routing: { mode: ... }`) do not opt in.
+   * Whether a route with a tier may serve the request (`opts_in`): such a route is opt-in. The request's routing
+   * parameters are explicit (`withRoutingExplicit`), or a selection of some level names the route by its own reference
+   * or by a pattern holding its tier. Its supplier's name or a pattern without the tier does not, nor, since r17, a
+   * `sort` (docs/utility-routing.md "Request parameters").
    */
   optsIn(provider: string): boolean {
-    return this.resolution.opted.includes(provider);
+    return this.routingExplicit || this.resolution.opted.includes(provider);
   }
 
   /** Whether `named` is registered for this request by a pattern's resolution (`knows`). */
@@ -823,7 +808,7 @@ export class Preference {
    * a registered endpoint (@gray/snapshot `registeredRefs`), which tells a name the request mistyped from one
    * whose routes left.
    */
-  layered(key: Preference | null, workspace: Preference | null, published: readonly PublishedRouteEntry[], registered: ReadonlySet<string>): Preference {
+  layered(key: Preference | null, workspace: Preference | null, published: readonly (readonly [string, string, boolean?])[], registered: ReadonlySet<string>): Preference {
     const requested = [...this.selected()];
     // Whether the order settled below is the request's own, so that a name in it naming no registered
     // endpoint is the caller's to correct.
@@ -864,8 +849,8 @@ export class Preference {
       opted: stated.flatMap((p) => [...p.resolution.opted, ...(p.resolution.resolved ? [] : [...p.order, ...p.only])]),
       resolved: stated.some((p) => p.resolution.resolved),
     };
-    // The request's own: a stored default states no runtime tier opt-in.
-    const unsettled = new Preference(base, narrowedBy, requested, ownOnly, resolution, this.tierOptIn);
+    // The request's own: a stored default states no routing.
+    const unsettled = new Preference(base, narrowedBy, requested, ownOnly, resolution, this.routingExplicit);
     // With fallbacks allowed, a name keeps its place only while some route it names survives the filters; a
     // route knows both of its names. A name that names no registered endpoint at all stays when the request
     // wrote it, so the request is refused as `routing_unknown_provider`; one whose routes left the snapshot
@@ -874,27 +859,17 @@ export class Preference {
     // the no-fallback levels stated themselves): a pin decides who may serve, and every other filter leaves a
     // name where it is.
     const pins = stated.filter((p) => !p.allowFallbacks && p.order.length > 0).map((p) => p.order);
-    // With fallbacks allowed, a route with a tier is a candidate only if the preference opts in to that tier
-    // (`admitsTier`): an order naming a supplier whose only routes carry a tier this request did not opt into
-    // (e.g. `turbo` under `service_tier: "priority"`, `batch` under `:nitro`, or `fast` under an ordinary request)
-    // orders nothing and is dropped so session affinity stays on.
-    const survives = (provider: string, supplier: string, tiered?: string | boolean, tier?: string | null) => {
-      if (!unsettled.allowFallbacks) return pins.every((pin) => Preference.names(pin, provider, supplier));
-      const tierName = typeof tier === "string" ? tier : typeof tiered === "string" ? tiered : null;
-      const tierOk =
-        tierName !== null
-          ? unsettled.admitsTier(provider, tierName)
-          : tiered === true
-            ? unsettled.optsIn(provider) || unsettled.tierOptIn !== "none"
-            : true;
-      return tierOk && unsettled.admits(provider, supplier);
-    };
+    // With fallbacks allowed, a route with a tier is a candidate only if the preference opts in to it
+    // (`tierAdmitted`): a bare handle naming a supplier whose routes all have a tier orders nothing, and left in
+    // place it would turn off cache affinity.
+    const survives = (provider: string, supplier: string, tiered: boolean) =>
+      unsettled.allowFallbacks ? (!tiered || unsettled.optsIn(provider)) && unsettled.admits(provider, supplier) : pins.every((pin) => Preference.names(pin, provider, supplier));
     const settled = order.filter((named) => {
       const routes = published.filter(([provider, supplier]) => provider === named || supplier === named);
       if (routes.length === 0) return (ordersItself && !registered.has(named) && !unsettled.knows(named)) || !unsettled.allowFallbacks;
-      return routes.some(([provider, supplier, tiered, tier]) => survives(provider, supplier, tiered, tier));
+      return routes.some(([provider, supplier, tiered]) => survives(provider, supplier, tiered === true));
     });
-    return new Preference({ ...base, order: settled }, narrowedBy, requested, ownOnly, resolution, this.tierOptIn);
+    return new Preference({ ...base, order: settled }, narrowedBy, requested, ownOnly, resolution, this.routingExplicit);
   }
 
   /**
@@ -985,7 +960,7 @@ export class Preference {
       [],
       0,
       UNRESOLVED,
-      this.tierOptIn,
+      this.routingExplicit,
     );
   }
 
@@ -1104,7 +1079,6 @@ function requestPreference(value: Json): Preference {
   if (statesTrustTwice(value)) refuseRouting(TRUST_TWICE);
   const read = Preference.readWithReason(value);
   if (!read.ok) refuseRouting(read.reason);
-  if (read.preference.statesPattern()) refuseRouting(HANDLE_ROUTING_REFUSED);
   return read.preference;
 }
 

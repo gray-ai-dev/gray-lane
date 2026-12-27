@@ -190,11 +190,8 @@ export const laneRouteAttemptSchema = z
       .optional(),
     /** Canonical closed-list attempt code (`ROUTE_ATTEMPT_CODES`), never free text. */
     code: z.enum(ROUTE_ATTEMPT_CODES).optional(),
-    /**
-     * The HTTP status the relay's container answered when `code === "relay_error_status"`. Read as any error status
-     * (`400..599`); written as a 4xx alone (`routeAttemptsDtoOf`), since a reader before this refuses a row with another.
-     */
-    relayStatus: z.bigint().min(400n).max(599n).optional(),
+    /** Optional relay-local 4xx HTTP status (`400..499`) when `code === "relay_error_status"` (N4). */
+    relayStatus: z.bigint().min(400n).max(499n).optional(),
     /** The form of a pre-dial decline (`PEER_DECLINE_STATUSES`: 503 `relay_declined`, 429 `stack_account_cooling`) when `code === "relay_declined"`. */
     declineStatus: z.union([z.literal(503n), z.literal(429n)]).optional(),
     /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
@@ -354,7 +351,6 @@ const laneSkippedSchema = z
     endpoint_id: z.string().min(1).max(256),
     reason: z.enum(LANE_ROUTING_SKIP_REASONS),
     detail: z.string().regex(LANE_DISPATCH_SKIP_REASON).refine((d) => d !== "client_not_accepted", "the client's acceptance is never on the wire"),
-    protocol: z.enum(PROTOCOLS).optional(),
   })
   .strict();
 
@@ -387,7 +383,6 @@ const lanePreferenceSummarySchema = z
     max_price_set: z.boolean(),
     allow_fallbacks: z.boolean(),
     affinity_mode: z.enum(LANE_ROUTING_AFFINITY_MODES),
-    pinned: z.boolean().optional(),
   })
   .strict();
 
@@ -561,14 +556,7 @@ function skippedDtoOf(raw: unknown): unknown {
   if (!Array.isArray(raw)) return raw;
   return raw.map((e) => {
     const m = membersOf(e);
-    return m === null
-      ? e
-      : {
-          endpoint_id: m.endpoint_id,
-          reason: m.reason,
-          detail: m.detail,
-          ...(m.protocol === undefined ? {} : { protocol: m.protocol }),
-        };
+    return m === null ? e : { endpoint_id: m.endpoint_id, reason: m.reason, detail: m.detail };
   });
 }
 
@@ -583,7 +571,7 @@ function exploreDtoOf(raw: unknown): unknown {
   };
 }
 
-/** `preference_summary` with its closed-value members alone, its lengths as bigints. */
+/** `preference_summary` with its own eight closed-value members alone, its lengths as bigints. */
 function preferenceSummaryDtoOf(raw: unknown): unknown {
   const p = membersOf(raw);
   if (p === null) return raw;
@@ -596,7 +584,6 @@ function preferenceSummaryDtoOf(raw: unknown): unknown {
     max_price_set: p.max_price_set,
     allow_fallbacks: p.allow_fallbacks,
     affinity_mode: p.affinity_mode,
-    ...(p.pinned === undefined ? {} : { pinned: p.pinned }),
   };
 }
 
@@ -717,7 +704,6 @@ function routingOf(dto: LaneRoutingDto): object {
             max_price_set: dto.preference_summary.max_price_set,
             allow_fallbacks: dto.preference_summary.allow_fallbacks,
             affinity_mode: dto.preference_summary.affinity_mode,
-            ...(dto.preference_summary.pinned === undefined ? {} : { pinned: dto.preference_summary.pinned }),
           },
         }),
   };
@@ -784,13 +770,14 @@ function rowColumnSchema(column: (typeof COLUMNS)[number]): z.ZodType {
  * the route attempts (r14), each held to `laneRouteAttemptSchema`; the serving entry (0110), a TEE's node and a region
  * word, both or neither.
  *
- * `healthExempt` (docs/confidential-lane-stack-routing.md section 4.10; 2026-12-23 anti-griefing): none of the row's
- * route attempts counts toward route availability/uptime or declining runs (@gray/request-index
- * `RouteAttempt.healthExempt`), either because the request is one of Gray's ModelTrace fingerprint probes or because it
- * is a customer-pinned request (which carries `routing.preference_summary.pinned === true` so gray-jobs still keeps its
- * early-recheck signal on permanent 401/402/403/404 refusals while suppressing rechecks for fingerprint probes). Only
- * `true`, on such a row with route attempts alone; ordinary unpinned traffic and other model checks never set it. Said
- * once of the row, not per attempt; the bridge copies it onto each attempt of the queue message, as the API Worker does.
+ * `healthExempt` (docs/confidential-lane-stack-routing.md section 4.10): the request was one of Gray's own ModelTrace
+ * fingerprint probes, which the entry knows by its verified ticket, so none of its route attempts tells its route's
+ * health anything (@gray/request-index `RouteAttempt.healthExempt`). Only `true`, on such a row with route attempts
+ * alone; a customer's row, the console's other checks' and the recovery check's never have the member. It leaves the TEE
+ * here because nothing else on the row says it and the queue's readers have no other way to know: the row and the permit
+ * are told apart by no id they share. Said once of the row, not of each attempt; the bridge writes it on each attempt of
+ * the queue's message, as the API Worker does, so the queue has one form. A bridge before it refuses the row, and the
+ * request sends the same row again (gateway lane/remote/sinks.ts); nobody takes the member out.
  */
 const LANE_ROW_SHAPE: Record<string, z.ZodType> = {
   ...Object.fromEntries(COLUMNS.map((column) => [column.key, rowColumnSchema(column)])),
@@ -806,7 +793,7 @@ const LANE_ROW_SHAPE: Record<string, z.ZodType> = {
   healthExempt: z.literal(true).optional(),
 };
 
-/** Whether every route attempt on `row` is exempt from route health (ModelTrace fingerprint probe or customer-pinned request). */
+/** Whether a row is a ModelTrace fingerprint probe's: each of its route attempts says so, as the gateway marks a request's. */
 export function rowHealthExempt(row: Pick<RequestIndexRow, "routeAttempts">): boolean {
   const attempts = row.routeAttempts ?? [];
   return attempts.length > 0 && attempts.every((a) => a.healthExempt === true);

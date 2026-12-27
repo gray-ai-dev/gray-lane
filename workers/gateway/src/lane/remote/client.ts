@@ -48,7 +48,7 @@ import { laneNonceSpread } from "./nonces.ts";
  */
 
 /** Narrow rolling-upgrade downgrade reasons parsed from a 400 `bad_request` `stack.report` rejection. */
-export type StackReportDowngrade = "entry_refusals" | "login_telemetry" | "observe_counters" | "client_policy";
+export type StackReportDowngrade = "entry_refusals" | "login_telemetry" | "observe_counters" | "client_policy" | "passed_over";
 
 /** Why a call could not be read as a result: transport or timeout, never a schema problem. */
 export class BridgeCallError extends Error {
@@ -154,7 +154,8 @@ function badRequestDetail(bytes: Uint8Array): string | null {
  * Returns non-null ONLY when EVERY Zod issue in `detail` is one of:
  * - top-level `unrecognized_keys` of `entry_refusals` (pre-Z23 bridge) and `capabilities` alone,
  * - `config` `unrecognized_keys: ["egress_console_version"]` or `accounts[i]` `["client_refusals"]` (with `capabilities`, a
- *   bridge from before the accounts' client limits),
+ *   bridge from before the accounts' client limits), and `accounts[i]` `["passed_over"]`, alone or beside it (one from
+ *   before that count),
  * - `accounts[i].login` `unrecognized_keys` of STACK_LOGIN_LATER_KEYS alone (a bridge older than one of them), or
  * - `accounts[i].login.last.code` `invalid_value`/`invalid_enum_value` listing exactly the 6 legacy login codes, or
  * - `counters` `unrecognized_keys` naming only observe counters (`STACK_OBSERVE_COUNTERS`, pre-R12 bridge).
@@ -172,6 +173,7 @@ export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly St
     let loginTelemetry = false;
     let observeCounters = false;
     let clientPolicy = false;
+    let passedOver = false;
     for (const issue of issues) {
       if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return null;
       const rec = issue as Record<string, unknown>;
@@ -194,10 +196,28 @@ export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly St
         rec.code === "unrecognized_keys" &&
         Array.isArray(rec.keys) &&
         rec.keys.length === 1 &&
-        ((path.length === 1 && path[0] === "config" && rec.keys[0] === "egress_console_version") ||
-          (path.length === 2 && path[0] === "accounts" && typeof path[1] === "number" && Number.isInteger(path[1]) && path[1] >= 0 && rec.keys[0] === "client_refusals"))
+        path.length === 1 &&
+        path[0] === "config" &&
+        rec.keys[0] === "egress_console_version"
       ) {
         clientPolicy = true;
+        continue;
+      }
+      if (
+        rec.code === "unrecognized_keys" &&
+        Array.isArray(rec.keys) &&
+        rec.keys.length > 0 &&
+        rec.keys.length <= 2 &&
+        new Set(rec.keys).size === rec.keys.length &&
+        path.length === 2 &&
+        path[0] === "accounts" &&
+        typeof path[1] === "number" &&
+        Number.isInteger(path[1]) &&
+        path[1] >= 0 &&
+        rec.keys.every((key) => key === "client_refusals" || key === "passed_over")
+      ) {
+        clientPolicy ||= rec.keys.includes("client_refusals");
+        passedOver ||= rec.keys.includes("passed_over");
         continue;
       }
       if (
@@ -258,6 +278,7 @@ export function parseBridgeStackReportDowngrades(bytes: Uint8Array): readonly St
     if (loginTelemetry) out.push("login_telemetry");
     if (observeCounters) out.push("observe_counters");
     if (clientPolicy) out.push("client_policy");
+    if (passedOver) out.push("passed_over");
     return out.length > 0 ? out : null;
   } catch {
     return null;

@@ -82,10 +82,9 @@
  * reasoning on verified non-mandatory GPT-5.4+/5.5/5.6/6.x models), `gray-lane-translation-v7` (signed for Responses
  * freeform `custom` tools, Anthropic adaptive thinking on Claude 4.7+/5.x/Fable/Mythos models, legacy Anthropic
  * placeholder `max_tokens` preservation, Chat leading-system / consecutive-user merging, and mid-turn system folding),
- * `gray-lane-translation-v8` (signed for Anthropic Messages `thinking.display` `"summarized"` / `"omitted"` / `null`,
- * tool `defer_loading` / `eager_input_streaming`, `messages[].role === "system"`, `tool_use.caller`, and `tool_result`
- * `tool_reference` blocks), `gray-lane-translation-v9` (signed for Anthropic Messages `thinking.display: "updates"` and top-level `safeguards`), or
- * `gray-lane-translation-v1` (signed by earlier entries), each replayed with its own frozen rules. A receipt is
+ * `gray-lane-translation-v8` (signed for Anthropic Messages `thinking.display`, tool `defer_loading` /
+ * `eager_input_streaming`, `messages[].role === "system"`, `tool_use.caller`, and `tool_result` `tool_reference`
+ * blocks), or `gray-lane-translation-v1` (signed by earlier entries), each replayed with its own frozen rules. A receipt is
  * replayed under the translation it names and no other.
  * The forwarded hash must be that replay's, the event's `from` the
  * API the receipt's endpoint names, its `dropped` the replay's names plus at most the client headers the receipt cannot
@@ -93,14 +92,12 @@
  * translates for endpoint routes only. The answer's translation back is not replayed; `response.returned` hashes the
  * bytes the customer got, as on every endpoint route's receipt.
  */
-import { FIDES_CVM_PROTOCOL } from "./fides/types.ts";
 import { get, isObject, parsePlain, parseSerde, parseSerdeBytes, type Json, type JsonObject } from "@gray/json";
 import {
   ACI_API_VERSION,
   ALGO_ED25519,
   EVENT_ATTEMPT_REFUSED,
   EVENT_ATTEMPT_STARTED,
-  EVENT_PEER_FORWARDED,
   EVENT_RELAY_POLICY_APPLIED,
   EVENT_RELAY_POLICY_REFUSED,
   EVENT_RELAY_STACK_APPENDED,
@@ -121,7 +118,6 @@ import {
   EVENT_UPSTREAM_RESPONSE,
   EVENT_UPSTREAM_VERIFIED,
   KNOWN_EVENT_TYPES,
-  PRICE_OVERFLOW_DISCLOSURE_REASONS,
   RECEIPT_API_VERSION_GRAY_API,
   RECEIPT_ARRIVAL_GRAY_API,
   RELAY_POLICY_REASON_CODES,
@@ -140,10 +136,8 @@ import {
   isDigestField,
   isFormOp,
   isJcsValue,
-  isPriceOverflowDisclosureReason,
   isStackEventLog,
   lowerHexBytes,
-  parseReceipt,
   receiptSigningInput,
   relayPolicyAppliedSchema,
   relayStackAppendedSchema,
@@ -159,7 +153,6 @@ import {
   sha256BareHex,
   utf8Bytes,
   verifyReceipt,
-  type KeyedPublicKey,
   type ReceiptDocument,
   type ReceiptPriceGuard,
   type RelayAppend,
@@ -177,12 +170,8 @@ import {
 import {
   isBedrockRuntimeHost,
   GRAY_LANE_REWRITES_V1,
-  GRAY_LANE_REWRITES_V1_ID,
   GRAY_LANE_REWRITES_V2,
-  GRAY_LANE_REWRITES_V2_ID,
-  GRAY_LANE_REWRITES_V3_ID,
-  GRAY_LANE_REWRITES_V4_ID,
-  GRAY_LANE_REWRITES_V5_ID,
+  GRAY_LANE_REWRITES_V2_TEXT,
   HEADER_DROPPED,
   StackEventDigester,
   dialectEncoder,
@@ -214,15 +203,9 @@ import {
 import {
   ATTESTED_SESSIONS_PER_RECEIPT_MAX,
   SESSION_ID_PATTERN,
-  verifyAttestedSessionBytes,
   verifyAttestedUpstreamSession,
   type VerifiedAttestedUpstream,
-  type VerifiedFidesUpstream,
 } from "./c8s/session.ts";
-import type { QuoteVerifier } from "./attestation.ts";
-import type { FidesUpstreamAnchor } from "./fides/anchor.ts";
-import { parseFidesEvidenceBundle, verifyFidesSessionEvidence } from "./fides/evidence-record.ts";
-import { FIDES_SESSION_VERSION } from "./fides/session.ts";
 import { applyRelayChanges } from "./relay-patch.ts";
 import type { AttestedUpstreamAnchor } from "./release-list.ts";
 import { isWholeJsonBody, readStreamEnd } from "./response-end.ts";
@@ -239,9 +222,8 @@ export interface TemplateText {
  * receipt is past the entry's retention (`PEER_RECORD_RETENTION_BOUND_SECONDS`). Not a pass, and not a failed check.
  * `partial`: a partial answer (`client_left`), truncated provider edits without an overflow commitment, or a missing
  * mandatory transparency check on a release carrying `receipt_events: ["relay_stack_v2"]`. Not a pass, and not a failed check.
- * `unsupported`: a genuinely signed receipt that uses a receipt version, translation policy, rewrite policy, refusal
- * code, price_guard reason, or event kind this verifier does not know. Not a pass, and not a failed check; any
- * cryptographic or content failure beats it.
+ * `unsupported`: a genuinely signed receipt that uses a receipt version, translation policy, refusal code, or event
+ * kind this verifier does not know. Not a pass, and not a failed check; any cryptographic or content failure beats it.
  */
 export type ReceiptCheckStatus = "pass" | "fail" | "skip" | "expired" | "partial" | "unsupported";
 
@@ -249,11 +231,6 @@ export interface ReceiptCheck {
   readonly id: string;
   readonly status: ReceiptCheckStatus;
   readonly detail: string;
-  /**
-   * 1.26.0: on every `partial` line, why it leaves the answer PARTIAL (`partialReasonOfChecks` merges them). The verdict
-   * comes from the lines' status; this field is what names the reason, so rewording a line cannot lose it.
-   */
-  readonly partialReason?: PartialReason;
 }
 
 export type FetchAttestedSessionResult =
@@ -261,13 +238,6 @@ export type FetchAttestedSessionResult =
   | { readonly ok: false; readonly reason: string; readonly retryable?: boolean };
 
 export type AttestedSessionFetcher = (sessionId: string) => Promise<FetchAttestedSessionResult>;
-
-/**
- * 1.26.0: what an entry kept of a `fides-cvm/v1` verification (a `fides-evidence-bundle/1` text), fetched for one
- * session. `not_kept`: the entry kept it once but no longer does (past its retention); `not_served`: the entry keeps it
- * but does not give it out; any other reason is a failure to read it.
- */
-export type FidesEvidenceFetcher = (sessionId: string) => Promise<FetchAttestedSessionResult>;
 
 export interface VerifyResponseReceiptOptions {
   /** The exact request body the customer sent. */
@@ -333,15 +303,6 @@ export interface VerifyResponseReceiptOptions {
   readonly attestedSessions?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
   /** Optional lazy fetcher for canonical `c8s-session/1` JSON documents absent from `attestedSessions`. */
   readonly fetchAttestedSession?: AttestedSessionFetcher;
-  /** 1.26.0: `fides-evidence-bundle/1` texts by `fides-session/1` session id, checked with `verifyFidesSessionEvidence`. */
-  readonly fidesEvidence?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
-  /** 1.26.0: fetches the bundle of a session absent from `fidesEvidence`. */
-  readonly fetchFidesEvidence?: FidesEvidenceFetcher;
-  /**
-   * 1.26.0: a DCAP quote verifier over the Intel collateral an entry kept, at a given time (in Node,
-   * `collateralQuoteVerifier`). Without it a fides session's evidence is not checked and its line stays PARTIAL.
-   */
-  readonly fidesQuoteVerifierFor?: (collateral: Json, nowSecs: number) => QuoteVerifier;
 }
 
 /** What a `request.continuation_expanded` event records for a zero-retention continuation turn. */
@@ -367,8 +328,7 @@ export const CLIENT_CONNECTION_CHECK = "client_connection";
  * the request arrived through Gray's API, so the client's connection did not end in the attested VM. `partial`:
  * no check but `client_connection` failed, and no unsupported feature appeared, and a partial response or missing/truncated
  * stack transparency check occurred. `unsupported`: the signature and keyset digest verified, no other check failed,
- * and the receipt uses a receipt version, translation policy, rewrite policy, refusal code, price_guard reason, or
- * event kind this verifier does not know.
+ * and the receipt uses a receipt version, translation policy, refusal code, or event kind this verifier does not know.
  * `fail`: any other. Precedence: `fail` > `unsupported` > `partial` > `not_end_to_end` > `pass`.
  */
 export type ResponseReceiptVerdict = "pass" | "not_end_to_end" | "partial" | "unsupported" | "fail";
@@ -389,17 +349,9 @@ export function receiptVerdictOf(checks: readonly ReceiptCheck[]): ResponseRecei
  *   `relay_stack.changes_overflow` commitment;
  * - `mandatory_check_missing`: a mandatory check for an attested release with `receipt_events: ["relay_stack_v2"]`
  *   (such as `relay_stack.model` or an appended template's text) was absent so full replay could not complete;
- * - `peer_receipt_withheld`: the entry answered that it withholds an attempt's record, so that attempt was not checked;
- * - `upstream_checked_by_entry`: a `fides-cvm/v1` session matched the release list, but the machine's measurements,
- *   TLS key and GPUs against the owner-signed allowlist were checked by the entry, not by this verifier, which holds
- *   the allowlist's digest and not its text.
+ * - `peer_receipt_withheld`: the entry answered that it withholds an attempt's record, so that attempt was not checked.
  */
-export type PartialReason =
-  | "client_response_short"
-  | "mandatory_check_missing"
-  | "relay_changes_truncated"
-  | "peer_receipt_withheld"
-  | "upstream_checked_by_entry";
+export type PartialReason = "client_response_short" | "mandatory_check_missing" | "relay_changes_truncated" | "peer_receipt_withheld";
 
 /**
  * What the response bytes of a `partial` verdict were (1.7.1): the receipt says the client left
@@ -728,15 +680,11 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     options.responseBytes !== undefined &&
     !clientLeft &&
     !(options.allowKeepAliveComments === true && typeof get(returnedEvent, "events_sha256") === "string");
-  const unknownPriceGuardReason = detectUnknownPriceGuardReason(receipt);
-  const verifyExpect = {
+  const verification = await verifyReceipt(receipt, sealed.keyset.receipt_signing_keys, {
     workloadKeysetDigest: keysetDigest,
     ...(options.outerContinuationExpanded === undefined ? { requestBody: options.receivedBody } : {}),
     ...(checkRawResponseBody ? { responseBody: options.responseBytes } : {}),
-  };
-  const verification = unknownPriceGuardReason !== null && isObject(receipt)
-    ? await verifyReceiptWithUnknownPriceGuard(receipt, sealed.keyset.receipt_signing_keys, verifyExpect)
-    : await verifyReceipt(receipt, sealed.keyset.receipt_signing_keys, verifyExpect);
+  });
   const document = verification.document;
   if (document === null) {
     // A receipt with a future `api_version` (e.g. `aci/2`) whose schema changed fails `parseReceipt`
@@ -759,7 +707,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
   state.responseBodyHash = bodyHashOf(document, EVENT_RESPONSE_RETURNED);
   state.relayImage = document.relay_image;
   state.arrival = document.arrival ?? null;
-  state.priceGuard = unknownPriceGuardReason !== null ? null : (document.price_guard ?? null);
+  state.priceGuard = document.price_guard ?? null;
   const implied = protocolForEndpoint(document.endpoint);
   state.protocol = options.protocol ?? implied;
 
@@ -790,9 +738,6 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
   if (clientLeft && options.responseBytes !== undefined) checks.push(clientLeftRawCheck(options.responseBytes, state.responseBodyHash));
 
   if (checks.some((check) => check.status === "unsupported")) {
-    if (unknownPriceGuardReason !== null && cryptoOk && !checks.some((check) => check.status === "fail" && check.id !== CLIENT_CONNECTION_CHECK)) {
-      checks.push(unsupportedCheck("price_guard", `price_guard reason ${cleanToken(unknownPriceGuardReason)}`));
-    }
     if (options.expectedRelayImage !== undefined) checks.push(relayImageCheck(document.relay_image, options.expectedRelayImage));
     return result();
   }
@@ -803,9 +748,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
   // pass a check it should fail (F-01).
   if (!verification.ok) return result();
 
-  if (unknownPriceGuardReason !== null) {
-    checks.push(unsupportedCheck("price_guard", `price_guard reason ${cleanToken(unknownPriceGuardReason)}`));
-  } else if (document.price_guard !== undefined) {
+  if (document.price_guard !== undefined) {
     checks.push(
       pass(
         "price_guard",
@@ -820,9 +763,6 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     options,
     checks,
   });
-  // A fides session whose machine this verifier could not check again from the entry's evidence leaves the answer PARTIAL:
-  // its line says so in its field, whatever its words.
-  state.partialReason = mergePartialReason(state.partialReason, partialReasonOfChecks(checks));
 
   if (state.protocol === null) {
     checks.push(fail("protocol", `the receipt endpoint ${JSON.stringify(document.endpoint)} is not a lane protocol`));
@@ -882,7 +822,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     const stack = stackChecks(document.event_log, protocol, options, checks, continuationExpanded);
     state.stack = stack.summary;
     state.partialResponse = stack.partial;
-    state.partialReason = mergePartialReason(state.partialReason, stack.partialReason);
+    state.partialReason = stack.partialReason;
     return result();
   }
 
@@ -1461,17 +1401,8 @@ export function mergePartialReason(current: PartialReason | null, next: PartialR
   if (current === null) return next;
   if (next === null) return current;
   const rank = (r: PartialReason): number =>
-    r === "peer_receipt_withheld" ? 4 : r === "relay_changes_truncated" ? 3 : r === "mandatory_check_missing" ? 2 : r === "client_response_short" ? 1 : 0;
+    r === "peer_receipt_withheld" ? 4 : r === "relay_changes_truncated" ? 3 : r === "mandatory_check_missing" ? 2 : 1;
   return rank(next) > rank(current) ? next : current;
-}
-
-/** The partial reason the `partial` lines carry in their field (merged as the answer merges reasons); null for none. */
-export function partialReasonOfChecks(checks: readonly ReceiptCheck[]): PartialReason | null {
-  let reason: PartialReason | null = null;
-  for (const check of checks) {
-    if (check.status === "partial" && check.partialReason !== undefined) reason = mergePartialReason(reason, check.partialReason);
-  }
-  return reason;
 }
 
 /** Reads the top-level `"model"` string from a customer request JSON body (matching egress `validStackModelName`). */
@@ -1626,7 +1557,7 @@ function stackChecks(
         checks.push(pass(`${id}:relay_model`, `requested ${attempt.model.requested_model ?? "(none)"} -> upstream ${attempt.model.upstream_model}`));
       }
     } else if (strictTransparency) {
-      checks.push(partialCheck(`${id}:relay_model`, "missing mandatory relay_stack.model event for attested release", "mandatory_check_missing"));
+      checks.push(partialCheck(`${id}:relay_model`, "missing mandatory relay_stack.model event for attested release"));
       partialReason = mergePartialReason(partialReason, "mandatory_check_missing");
     }
 
@@ -1663,7 +1594,7 @@ function stackChecks(
     if (missing.length > 0) {
       const detail = `not checked: no text supplied for the provider's template(s) ${missing.join(", ")} (--templates)${appendedTextsOmitted > 0n ? `; receipt relay_stack.appended_texts omitted ${appendedTextsOmitted} text(s)` : ""}`;
       if (strictTransparency) {
-        checks.push(partialCheck(`${id}:forwarded_body_jcs_sha256`, detail, "mandatory_check_missing"));
+        checks.push(partialCheck(`${id}:forwarded_body_jcs_sha256`, detail));
         partialReason = mergePartialReason(partialReason, "mandatory_check_missing");
       } else {
         checks.push(skip(`${id}:forwarded_body_jcs_sha256`, detail));
@@ -1671,13 +1602,13 @@ function stackChecks(
       continue;
     }
     if (appendedTextsOmitted > 0n && strictTransparency) {
-      checks.push(partialCheck(`${id}:appended_texts`, `receipt relay_stack.appended_texts omitted ${appendedTextsOmitted} text(s)`, "mandatory_check_missing"));
+      checks.push(partialCheck(`${id}:appended_texts`, `receipt relay_stack.appended_texts omitted ${appendedTextsOmitted} text(s)`));
       partialReason = mergePartialReason(partialReason, "mandatory_check_missing");
     }
     const expected = attempt.forwarded_body_jcs_sha256;
     const changed = attempt.changed;
     if (expandedDigest !== null && options.expandedBody === undefined) {
-      const policy = textPolicyOf(attempt.modified);
+      const policy = attempt.modified.every((op) => op.declared_in === GRAY_LANE_REWRITES_V2.id) ? GRAY_LANE_REWRITES_V2_TEXT : GRAY_LANE_REWRITES_V1;
       const bad = disallowedOps(policy, protocol, attempt.modified);
       if (bad.length > 0) {
         checks.push(fail(`${id}:forwarded_body_jcs_sha256`, `declared request.modified op(s) disallowed by ${policy.id}: ${bad.join("; ")}`));
@@ -1751,7 +1682,7 @@ function stackChecks(
       const why = changed.omitted > 0n ? `leaves ${changed.omitted} change(s) out` : "names the changed paths but not their values";
       const detail = `not checked: the deployment changed the request and the receipt ${why}, so the forwarded body cannot be recomputed`;
       if (strictTransparency) {
-        checks.push(partialCheck(`${id}:forwarded_body_jcs_sha256`, `${detail} (missing relay_stack.changes_overflow commitment)`, "relay_changes_truncated"));
+        checks.push(partialCheck(`${id}:forwarded_body_jcs_sha256`, `${detail} (missing relay_stack.changes_overflow commitment)`));
         partialReason = mergePartialReason(partialReason, "relay_changes_truncated");
       } else {
         checks.push(skip(`${id}:forwarded_body_jcs_sha256`, detail));
@@ -1849,7 +1780,7 @@ function stackChecks(
         if (end.terminal !== null) {
           checks.push(fail("response_events_sha256", `${mismatch}; the bytes end the stream (${end.terminal}), so they are not a part of it the client was cut off in`));
         } else {
-          checks.push(partialCheck("response_events_sha256", `${shorter}: ${mismatch}, and no ${protocol} terminal event`, "client_response_short"));
+          checks.push(partialCheck("response_events_sha256", `${shorter}: ${mismatch}, and no ${protocol} terminal event`));
           partial = { served_as: "client_left", served_attempt: servedAttempt, bytes_received: response.length, events_received: chain.count() };
           partialReason = mergePartialReason(partialReason, "client_response_short");
         }
@@ -1862,7 +1793,7 @@ function stackChecks(
       else if (isWholeJsonBody(response)) {
         checks.push(fail("response_body_sha256", `${mismatch}; the body received is a whole JSON text, so it is not a part of the answer the client was cut off in`));
       } else {
-        checks.push(partialCheck("response_body_sha256", `${shorter}: ${mismatch}, and it is not a whole JSON text`, "client_response_short"));
+        checks.push(partialCheck("response_body_sha256", `${shorter}: ${mismatch}, and it is not a whole JSON text`));
         partial = { served_as: "client_left", served_attempt: servedAttempt, bytes_received: response.length, events_received: null };
         partialReason = mergePartialReason(partialReason, "client_response_short");
       }
@@ -2053,24 +1984,10 @@ interface UnsupportedEventAnalysis {
   readonly malformedUnknown: string | null;
 }
 
-const KNOWN_REWRITE_POLICIES: ReadonlySet<string> = new Set([
-  GRAY_LANE_REWRITES_V1_ID,
-  GRAY_LANE_REWRITES_V2_ID,
-  GRAY_LANE_REWRITES_V3_ID,
-  GRAY_LANE_REWRITES_V4_ID,
-  GRAY_LANE_REWRITES_V5_ID,
-]);
-const FUTURE_REWRITE_POLICY_ID_FORM = /^gray-lane-rewrites-v[1-9][0-9]*$/;
-
-function isUnknownFutureRewritePolicy(declaredIn: Json | undefined): declaredIn is string {
-  return typeof declaredIn === "string" && FUTURE_REWRITE_POLICY_ID_FORM.test(declaredIn) && !KNOWN_REWRITE_POLICIES.has(declaredIn);
-}
-
 /**
  * Inspect a cryptographically verified `aci/1` receipt's `event_log` for forward-compatible additions
  * this verifier does not know:
  * - unknown event kinds (never silently ignored);
- * - unknown future rewrite policies (`request.modified.declared_in`, `peer.forwarded.modified[].declared_in`);
  * - unknown translation policies (`request.translated.declared_in`);
  * - unknown refusal codes (`attempt.refused.code`, `relay_policy.refused.reason_code`);
  * - unknown response rewrite policies (`response.returned.rewrites[].declared_in`) that the signing VM's attested release
@@ -2104,35 +2021,7 @@ function detectUnsupportedEvents(events: readonly Json[], published: ReadonlySet
       }
       continue;
     }
-    if (type === EVENT_REQUEST_MODIFIED) {
-      const declaredIn = get(event, "declared_in");
-      if (isUnknownFutureRewritePolicy(declaredIn)) {
-        reasons.push(`rewrite policy ${cleanToken(declaredIn)} in request.modified`);
-        sanitized.push({ ...(event as JsonObject), declared_in: GRAY_LANE_REWRITES_V1_ID });
-        continue;
-      }
-    } else if (type === EVENT_PEER_FORWARDED) {
-      const modified = get(event, "modified");
-      if (Array.isArray(modified)) {
-        const unknown = modified.map((entry) => get(entry, "declared_in")).filter(isUnknownFutureRewritePolicy);
-        const invalid = modified.find((entry) => {
-          const d = get(entry, "declared_in");
-          return typeof d === "string" && !KNOWN_REWRITE_POLICIES.has(d) && !isUnknownFutureRewritePolicy(d);
-        });
-        if (invalid !== undefined && malformedUnknown === null) {
-          malformedUnknown = `event ${index} (peer.forwarded) names an unknown or malformed rewrite policy ${JSON.stringify(cleanToken(String(get(invalid, "declared_in"))))}`;
-        }
-        if (unknown.length > 0) {
-          for (const policy of new Set(unknown)) reasons.push(`rewrite policy ${cleanToken(policy)} in peer.forwarded`);
-          const standIn = modified.map((entry) => {
-            if (!isObject(entry) || !isUnknownFutureRewritePolicy(get(entry, "declared_in"))) return entry;
-            return { ...entry, declared_in: GRAY_LANE_REWRITES_V1_ID } as Json;
-          });
-          sanitized.push({ ...(event as JsonObject), modified: standIn });
-          continue;
-        }
-      }
-    } else if (type === EVENT_REQUEST_TRANSLATED) {
+    if (type === EVENT_REQUEST_TRANSLATED) {
       const declaredIn = get(event, "declared_in");
       if (
         typeof declaredIn === "string" &&
@@ -2227,108 +2116,6 @@ function detectUnsupportedEvents(events: readonly Json[], published: ReadonlySet
   }
   const unique = [...new Set(reasons)];
   return { unsupportedOnly: true, what: unique.join("; "), malformedUnknown: null };
-}
-
-/**
- * Detect a top-level `price_guard` whose `reason` is a well-formed identifier unknown to this
- * version of `gray-lane-verify` (forward compatibility for future disclosure reasons).
- *
- * All structural constraints on `price_guard` (`multiple_bps` u64 strictly above 10000, strict
- * two-key object) stay owned by `@gray/attest`'s canonical `receiptDocumentSchema` when
- * `verifyReceiptWithUnknownPriceGuard` parses `{ ...price_guard, reason: <known stand-in> }`, so
- * malformed `price_guard` objects still fail closed with `FAIL` without duplicating schema rules.
- */
-function detectUnknownPriceGuardReason(receipt: Json): string | null {
-  if (!isObject(receipt)) return null;
-  const priceGuard = get(receipt, "price_guard");
-  if (!isObject(priceGuard)) return null;
-  const reason = get(priceGuard, "reason");
-  if (typeof reason !== "string" || !FORWARD_COMPAT_ID_FORM.test(reason) || isPriceOverflowDisclosureReason(reason)) {
-    return null;
-  }
-  return reason;
-}
-
-/**
- * Build a stand-in receipt replacing only `price_guard.reason` with a known closed reason while
- * preserving every other member of `price_guard` (and the receipt) verbatim so `@gray/attest`'s
- * canonical `receiptDocumentSchema` enforces all structural rules without duplicating schema code.
- */
-function standInReceiptForUnknownPriceGuard(receipt: JsonObject): JsonObject {
-  return {
-    ...receipt,
-    price_guard: {
-      ...(get(receipt, "price_guard") as JsonObject),
-      reason: PRICE_OVERFLOW_DISCLOSURE_REASONS[0],
-    },
-  };
-}
-
-/**
- * Parse receipt JSON text strictly with `@gray/attest`'s `parseReceipt`, substituting a known
- * stand-in `price_guard.reason` when `price_guard` carries a well-formed unknown future reason so
- * outer receipts still expose their peer attempts without duplicating schema rules. Always returns
- * the ORIGINAL parsed `Json` value (never the stand-in).
- */
-export function parseReceiptTextForPeers(text: string): { readonly ok: true; readonly value: Json } | { readonly ok: false } {
-  let value: Json;
-  try {
-    value = parseSerde(text);
-  } catch {
-    return { ok: false };
-  }
-  if (!isJcsValue(value)) return { ok: false };
-  const candidate = detectUnknownPriceGuardReason(value) !== null && isObject(value)
-    ? standInReceiptForUnknownPriceGuard(value)
-    : value;
-  return parseReceipt(candidate).ok ? { ok: true, value } : { ok: false };
-}
-
-/**
- * Whether a receipt's `unsupported` verdict comes strictly from an unknown top-level
- * `price_guard.reason` (not an unknown receipt version, event kind, translation policy, or
- * rewrite policy). Top-level `price_guard` does not change outer/peer event-log semantics, so
- * callers still verify peer receipts and fail closed (exit 1) if any peer check fails.
- */
-export function isPriceGuardOnlyUnsupported(receipt: Pick<ResponseReceiptVerification, "verdict" | "checks">): boolean {
-  if (receipt.verdict !== "unsupported") return false;
-  const unsupported = receipt.checks.filter((check) => check.status === "unsupported");
-  return unsupported.length > 0 && unsupported.every((check) => check.id === "price_guard");
-}
-
-/**
- * Verify a receipt carrying an unknown future `price_guard.reason`: preserves every member of
- * `price_guard` except substituting a known stand-in `reason` so `@gray/attest`'s strict schema
- * validates all structural rules (`multiple_bps` > 10000, no extra keys), event-log rules, keyset
- * digest, and body hashes, then re-verifies the Ed25519 signature strictly over the ORIGINAL
- * `receipt` bytes (including its real `price_guard.reason` and `multiple_bps`).
- */
-async function verifyReceiptWithUnknownPriceGuard(
-  receipt: JsonObject,
-  receiptKeys: readonly KeyedPublicKey[],
-  expect: {
-    readonly workloadKeysetDigest: string;
-    readonly requestBody?: Uint8Array;
-    readonly responseBody?: Uint8Array;
-  },
-): Promise<Awaited<ReturnType<typeof verifyReceipt>>> {
-  const base = await verifyReceipt(standInReceiptForUnknownPriceGuard(receipt), receiptKeys, expect);
-  if (base.document === null) return base;
-
-  const problems = base.problems.filter((problem) => problem.code !== "bad_signature");
-  const key = receiptKeys.find((entry) => entry.key_id === base.document!.key_id);
-  if (key !== undefined && key.algo === ALGO_ED25519 && !problems.some((problem) => problem.code === "invalid_document")) {
-    let signingInput: Uint8Array | null = null;
-    try {
-      signingInput = receiptSigningInput(receipt);
-    } catch (error) {
-      problems.push({ code: "invalid_document", message: error instanceof Error ? error.message : String(error) });
-    }
-    if (signingInput !== null && !(await ed25519VerifyHex(key.public_key, signingInput, base.document.signature))) {
-      problems.push({ code: "bad_signature", message: `the signature does not verify under ${key.key_id}` });
-    }
-  }
-  return { ok: problems.length === 0, problems, document: base.document };
 }
 
 /**
@@ -2681,9 +2468,8 @@ function skip(id: string, detail: string): ReceiptCheck {
   return { id, status: "skip", detail };
 }
 
-/** A PARTIAL line, always with its reason: the compiler refuses a new one without. */
-function partialCheck(id: string, detail: string, partialReason: PartialReason): ReceiptCheck {
-  return { id, status: "partial", detail, partialReason };
+function partialCheck(id: string, detail: string): ReceiptCheck {
+  return { id, status: "partial", detail };
 }
 
 function cleanToken(text: string): string {
@@ -2740,75 +2526,9 @@ function lookupSuppliedAttestedSession(
   return { state: "found", text: value };
 }
 
-/** The largest `upstream.verified.sent_at`: a u64, as the entry's writer (@gray/attest) allows. */
-const SENT_AT_MAX = (1n << 64n) - 1n;
-
 type ResolvedSessionText =
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly detail: string };
-
-/**
- * A `fides-cvm/v1` session's line. With the evidence the entry kept (supplied or fetched) and a quote verifier, the
- * machine is checked again (`verifyFidesSessionEvidence`): PASS, or FAIL when it does not hold. Without it the line
- * stays PARTIAL (`upstream_checked_by_entry`), and says why: not supplied, no longer kept by the entry, or not served.
- */
-async function fidesEvidenceCheck(
-  checkId: string,
-  v: VerifiedFidesUpstream,
-  sessionText: string,
-  anchors: readonly AttestedUpstreamAnchor[],
-  options: VerifyResponseReceiptOptions,
-): Promise<ReceiptCheck> {
-  const head = `fides-cvm/v1 anchor=${v.anchorId} model=${v.modelId} allowlist_version=${v.allowlistVersion} session=${v.sessionId.slice(0, 12)}...`;
-  const partial = (why: string): ReceiptCheck =>
-    partialCheck(checkId, `${head}: anchor, allowlist version and build match the release list; ${why}; the machine's measurements were checked by the entry, not by this verifier (upstream_checked_by_entry)`, "upstream_checked_by_entry");
-  let bundleText: string | null = null;
-  const supplied = options.fidesEvidence;
-  if (supplied !== undefined) {
-    const value = supplied instanceof Map ? supplied.get(v.sessionId) : Object.hasOwn(supplied, v.sessionId) ? (supplied as Readonly<Record<string, string>>)[v.sessionId] : undefined;
-    if (typeof value === "string") bundleText = value;
-  }
-  if (bundleText === null && options.fetchFidesEvidence !== undefined) {
-    let fetched: FetchAttestedSessionResult;
-    try {
-      fetched = await options.fetchFidesEvidence(v.sessionId);
-    } catch (error) {
-      fetched = { ok: false, reason: error instanceof Error ? error.message : String(error) };
-    }
-    if (!fetched.ok) {
-      if (fetched.reason === "not_kept") return partial("the entry no longer keeps this session's evidence (it is kept about a month)");
-      if (fetched.reason === "not_served") return partial("the entry keeps this session's evidence but does not give it out");
-      return partial(`its evidence could not be read (${cleanToken(fetched.reason)})`);
-    }
-    bundleText = fetched.text;
-  }
-  if (bundleText === null) {
-    const others = supplied === undefined ? 0 : supplied instanceof Map ? supplied.size : Object.keys(supplied).length;
-    return partial(others > 0 ? "the evidence supplied is for another session, not this one" : "no evidence of the entry's was supplied");
-  }
-  if (options.fidesQuoteVerifierFor === undefined) return partial("this verifier has no TDX quote verifier to check the evidence with");
-  const bundle = parseFidesEvidenceBundle(bundleText);
-  if (bundle === null) return fail(checkId, `fides_evidence_invalid: ${head}: the entry's evidence is not a fides-evidence-bundle/1`);
-  const read = await verifyAttestedSessionBytes(v.sessionId, sessionText);
-  const anchor = anchors.find((a): a is FidesUpstreamAnchor => a.protocol === FIDES_CVM_PROTOCOL && a.id === v.anchorId);
-  if (!read.ok || read.document.version !== FIDES_SESSION_VERSION || anchor === undefined) {
-    return fail(checkId, `fides_evidence_invalid: ${head}: the session or its anchor could not be read again`);
-  }
-  const out = await verifyFidesSessionEvidence({
-    sessionId: v.sessionId,
-    document: read.document,
-    record: bundle.record,
-    pieces: bundle.pieces,
-    anchor,
-    quoteVerifierFor: options.fidesQuoteVerifierFor,
-  });
-  if (!out.ok) return fail(checkId, `${out.code}: ${head}: ${out.detail}`);
-  const at = new Date(read.document.not_before_ms).toISOString();
-  return pass(
-    checkId,
-    `${head}: checked again from the evidence the entry kept: the allowlist under the anchor's owner keys, the machine's TDX measurements, TLS key, configuration, build and GPUs, as of ${at}; that its challenge was fresh, and that no newer allowlist or equivocation was seen, are the entry's word`,
-  );
-}
 
 /**
  * Verifies every `upstream.verified` event carrying `result: "verified"` (both `required: true`
@@ -2838,8 +2558,6 @@ async function verifyAttestedUpstreamsInReceipt(input: {
         readonly sessionId: string;
         readonly modelId: string;
         readonly required: boolean;
-        readonly cacheScopeSha256?: string;
-        readonly sentAt?: bigint;
       }
     | { readonly ok: false; readonly checkId: string; readonly detail: string };
 
@@ -2851,8 +2569,6 @@ async function verifyAttestedUpstreamsInReceipt(input: {
     const sessionId = get(ev, "session_id");
     const modelId = get(ev, "model_id");
     const required = get(ev, "required");
-    const cacheScopeSha256 = get(ev, "cache_scope_sha256");
-    const sentAt = get(ev, "sent_at");
     if (typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) {
       parsedEntries.push({
         ok: false,
@@ -2877,32 +2593,8 @@ async function verifyAttestedUpstreamsInReceipt(input: {
       });
       continue;
     }
-    if (cacheScopeSha256 !== undefined && (typeof cacheScopeSha256 !== "string" || !SESSION_ID_PATTERN.test(cacheScopeSha256))) {
-      parsedEntries.push({
-        ok: false,
-        checkId,
-        detail: "invalid_cache_scope_sha256: upstream.verified event has malformed 64-hex cache_scope_sha256",
-      });
-      continue;
-    }
-    if (sentAt !== undefined && (typeof sentAt !== "bigint" || sentAt < 0n || sentAt > SENT_AT_MAX)) {
-      parsedEntries.push({
-        ok: false,
-        checkId,
-        detail: "invalid_sent_at: upstream.verified event has a sent_at that is not a u64 of whole seconds",
-      });
-      continue;
-    }
     uniqueSessionIds.add(sessionId);
-    parsedEntries.push({
-      ok: true,
-      checkId,
-      sessionId,
-      modelId,
-      required,
-      ...(cacheScopeSha256 !== undefined ? { cacheScopeSha256 } : {}),
-      ...(sentAt !== undefined ? { sentAt } : {}),
-    });
+    parsedEntries.push({ ok: true, checkId, sessionId, modelId, required });
   }
 
   if (uniqueSessionIds.size > ATTESTED_SESSIONS_PER_RECEIPT_MAX) {
@@ -2976,13 +2668,7 @@ async function verifyAttestedUpstreamsInReceipt(input: {
       continue;
     }
     const verified = await verifyAttestedUpstreamSession({
-      event: {
-        sessionId: entry.sessionId,
-        modelId: entry.modelId,
-        required: entry.required,
-        ...(entry.cacheScopeSha256 !== undefined ? { cacheScopeSha256: entry.cacheScopeSha256 } : {}),
-        ...(entry.sentAt !== undefined ? { sentAt: entry.sentAt } : {}),
-      },
+      event: { sessionId: entry.sessionId, modelId: entry.modelId, required: entry.required },
       servedAt,
       canonicalText: resolved.text,
       attestedUpstreams,
@@ -2993,16 +2679,10 @@ async function verifyAttestedUpstreamsInReceipt(input: {
       continue;
     }
     verifiedList.push(verified.verified);
-    if (verified.verified.protocol === FIDES_CVM_PROTOCOL) {
-      const line = await fidesEvidenceCheck(entry.checkId, verified.verified, resolved.text, attestedUpstreams, options);
-      if (line.status === "fail") allOk = false;
-      checks.push(line);
-      continue;
-    }
     checks.push(
       pass(
         entry.checkId,
-        `cluster=${verified.verified.providerCluster} anchor=${verified.verified.anchorId} model=${verified.verified.modelId} seq=${verified.verified.logSeq} session=${verified.verified.sessionId.slice(0, 12)}...${verified.verified.cacheScopeSha256 !== undefined ? ` cache_scope=${verified.verified.cacheScopeSha256.slice(0, 12)}...` : ""}`,
+        `cluster=${verified.verified.providerCluster} anchor=${verified.verified.anchorId} model=${verified.verified.modelId} seq=${verified.verified.logSeq} session=${verified.verified.sessionId.slice(0, 12)}...`,
       ),
     );
   }

@@ -5,15 +5,10 @@ import {
   STACK_DAILY_CHECK_CODED_PREFIX,
   STACK_DAILY_CHECK_VERSION,
   stackCheckAttemptCode,
-  withdrawnByGray,
   type CheckFailureStreak,
 } from "@gray/control/standing";
-import { parsePlain } from "@gray/json";
 import type { Protocol } from "@gray/protocol";
-import type { Capabilities } from "./capabilities.ts";
 import type { VerificationOutcome } from "./control.ts";
-import { ENTRY_TRANSLATED_APIS, entryEndpointRoute } from "./endpoint-route.ts";
-import { routeTakesTraffic } from "./expiry.ts";
 import { offerKey } from "./offers.ts";
 import { carriedByDeferral, isHold, TRAFFIC_RENEWAL_PREFIX } from "./rests.ts";
 
@@ -47,20 +42,12 @@ export {
 
 /** Share of failures over (s + f) above which legacy untimed hours trip availability-down, in basis points (20%). */
 export const ROUTE_AVAILABILITY_MAX_FAILURE_BP = 2_000;
-/** Minimum failures (or rest skips / same-4xx statuses) to trip availability-down. */
+/** Minimum failures (or declines / same-4xx statuses) to trip availability-down. */
 export const ROUTE_AVAILABILITY_MIN_FAILURES = 5;
-/** Minimum distinct customer workspaces required before traffic failures, rest skips, or same-4xx can take a route down directly. */
+/** Minimum distinct customer workspaces required before traffic failures, declines, or same-4xx can take a route down. */
 export const ROUTE_AVAILABILITY_MIN_WORKSPACES = 2;
-/** Minimum sustained zero-success failure/rest-skip/same-4xx span before Trigger A trips availability-down (15 minutes). */
-export const ROUTE_AVAILABILITY_DOWN_SPAN_MS = 15 * 60_000;
-/** Minimum stay-up hold after recovery and N1 correlation clustering window (10 minutes). */
+/** Minimum sustained zero-success failure/decline/4xx span before tripping down, and minimum stay-up hold after recovery (10 minutes). */
 export const ROUTE_AVAILABILITY_HYSTERESIS_MS = 10 * 60_000;
-/** Minimum consecutive `inconclusive(rate_limited|upstream_unavailable)` probe reports for Trigger B (Rule 4). */
-export const PROBE_INCONCLUSIVE_MIN_COUNT = 4;
-/** Minimum span from oldest to newest consecutive inconclusive probe report for Trigger B (30 minutes, Rule 4). */
-export const PROBE_INCONCLUSIVE_MIN_SPAN_MS = 30 * 60_000;
-/** Closed allowlist of probe check `code` values that count toward Trigger B (excludes paid-media `timeout`). */
-export const PROBE_INCONCLUSIVE_CODES: ReadonlySet<string> = new Set(["rate_limited", "upstream_unavailable"]);
 /** Lookback window for live route availability (168 whole hours, matching `route_uptime_public_v2`). */
 export const ROUTE_AVAILABILITY_WINDOW_HOURS = 168;
 /** Minimum distinct stack relays in a 10-minute `firstProblemMs` window before the correlation guard suppresses the cluster. */
@@ -152,20 +139,16 @@ export const ROUTE_AVAILABILITY_SQL =
   "SUM(coded_failures)::BIGINT AS coded_failures," +
   "SUM(rate_limited_outside)::BIGINT AS rate_limited_outside," +
   "SUM(declines)::BIGINT AS declines," +
-  "SUM(rest_skips)::BIGINT AS rest_skips," +
   "MAX(last_success_ms)::BIGINT AS last_success_ms," +
   "MIN(first_failure_ms)::BIGINT AS first_failure_ms," +
   "MAX(last_failure_ms)::BIGINT AS last_failure_ms," +
   "MIN(first_decline_ms)::BIGINT AS first_decline_ms," +
   "MAX(last_decline_ms)::BIGINT AS last_decline_ms," +
-  "MIN(first_rest_skip_ms)::BIGINT AS first_rest_skip_ms," +
-  "MAX(last_rest_skip_ms)::BIGINT AS last_rest_skip_ms," +
   "ARRAY_REMOVE(ARRAY_AGG(DISTINCT first_failure_workspace) || ARRAY_AGG(DISTINCT second_failure_workspace), NULL) AS failure_workspaces," +
   "ARRAY_REMOVE(ARRAY_AGG(DISTINCT first_decline_workspace) || ARRAY_AGG(DISTINCT second_decline_workspace), NULL) AS decline_workspaces," +
-  "ARRAY_REMOVE(ARRAY_AGG(DISTINCT first_rest_skip_workspace) || ARRAY_AGG(DISTINCT second_rest_skip_workspace), NULL) AS rest_skip_workspaces," +
   "JSONB_AGG(relay_4xx) FILTER (WHERE relay_4xx <> '{}'::jsonb) AS relay_4xx_list " +
   "FROM route_performance_hours " +
-  "WHERE endpoint_id=ANY($1::TEXT[]) AND hour_ms>=$2::BIGINT AND (s>0 OR f>0 OR coded_failures>0 OR rate_limited_outside>0 OR rest_skips>0 OR last_success_ms IS NOT NULL OR relay_4xx<>'{}'::jsonb) " +
+  "WHERE endpoint_id=ANY($1::TEXT[]) AND hour_ms>=$2::BIGINT AND (s>0 OR f>0 OR coded_failures>0 OR rate_limited_outside>0 OR relay_4xx<>'{}'::jsonb) " +
   "GROUP BY endpoint_id,model,protocol,hour_ms";
 
 const HOUR_MS = 3_600_000;
@@ -257,8 +240,6 @@ export interface RouteAvailabilityHour {
   readonly codedFailures?: number;
   readonly rateLimitedOutside: number;
   readonly declines?: number;
-  /** 0-attempt rest/breaker skips (`resting`, `breaker_open`, `breaker_recovering`) attributed to this exact route protocol (Rule 3). */
-  readonly restSkips?: number;
   readonly lastSuccessMs: number | null;
   readonly firstFailureMs?: number | null;
   readonly lastFailureMs: number | null;
@@ -266,23 +247,8 @@ export interface RouteAvailabilityHour {
   readonly firstDeclineMs?: number | null;
   readonly lastDeclineMs?: number | null;
   readonly declineWorkspaces?: readonly string[];
-  readonly firstRestSkipMs?: number | null;
-  readonly lastRestSkipMs?: number | null;
-  readonly restSkipWorkspaces?: readonly string[];
   /** Per-status relay 4xx observations (`"400"`, `"404"`, etc.) for N4 same-4xx multi-workspace detection. */
   readonly relay4xx?: Readonly<Record<string, Relay4xxStatusBucket>>;
-}
-
-/**
- * Single-workspace rest-skip Trigger A candidate (`ws = 1, restSkips >= 5, span >= 15m`, Rule 2.3):
- * requires 1 Gray verification check at or after `firstProblemMs` to fail or return inconclusive
- * before pausing (a passing Gray check blocks single-workspace griefing).
- */
-export interface SingleWorkspaceRestPending {
-  readonly restSkips: number;
-  readonly firstProblemMs: number;
-  readonly latestProblemMs: number;
-  readonly trippedAtMs: number;
 }
 
 /** Per-route live traffic availability summary keyed by `offerKey(endpointId, model, protocol)`. */
@@ -292,19 +258,13 @@ export interface RouteAvailabilitySummary {
   readonly latestFailureMs: number | null;
   /** Always `null`: `relay_declined` is universally exempt from route availability on all routes. */
   readonly latestDeclineMs: number | null;
-  readonly latestRestSkipMs?: number | null;
   readonly latestRelay4xxMs?: number | null;
-  /** Latest timestamp of the tripping coded failure, rest skip, or same-4xx signal (or latest observed problem when healthy). */
+  /** Latest timestamp of the tripping coded failure or same-4xx signal (or latest observed problem when healthy). */
   readonly latestProblemMs: number | null;
   /** Earliest timestamp at which the active outage's first problem started (`firstProblemMs`), or null when healthy. */
   readonly firstProblemMs: number | null;
-  /** Earliest timestamp at which the active outage crossed the 15-minute Trigger A threshold (`firstProblemMs + 15m`), or null when healthy. */
+  /** Earliest timestamp at which the active outage crossed the 10-minute hysteresis threshold (`firstProblemMs + 10m`), or null when healthy. */
   readonly trippedAtMs: number | null;
-  /**
-   * Present when a single customer workspace hit >= 5 rest/breaker skips over >= 15 minutes with zero successes
-   * while `trafficDown` is still false (Rule 2.3): pauses only after 1 Gray check fails or returns inconclusive.
-   */
-  readonly singleWorkspaceRestPending?: SingleWorkspaceRestPending;
   /**
    * Present when a client-restricted route had a 30-minute lapse reset its failure chain (either across
    * hourly buckets or via a persisted same-hour `RestrictedRouteLapseState`). `routeAvailabilityDownDetails`
@@ -343,15 +303,11 @@ interface MergedHour {
   f: number;
   codedFailures: number;
   rateLimitedOutside: number;
-  restSkips: number;
   lastSuccessMs: number | null;
   hasUntimedSuccess: boolean;
   firstFailureMs: number | null;
   lastFailureMs: number | null;
   failureWorkspaces: Set<string>;
-  firstRestSkipMs: number | null;
-  lastRestSkipMs: number | null;
-  restSkipWorkspaces: Set<string>;
   relay4xx: Map<string, MutableRelay4xx>;
 }
 
@@ -380,8 +336,6 @@ interface RestrictedChainResult {
  * optional persisted same-hour `RestrictedRouteLapseState`), resetting the coded-failure / same-4xx
  * chain at each 30-minute lapse moment (`trippingLastMs + RESTRICTED_ROUTE_AVAILABILITY_LAPSE_MS`)
  * so pre-lapse failures cannot combine with a single post-lapse failure to re-trip immediately.
- * Deliberately evaluates coded failures and same-4xx only: post-30m expiry does not re-trigger on
- * `rest_skips` alone (a resting restricted route needs renewed coded failures or same-4xx after the lapse).
  */
 function evaluateRestrictedChain(
   buckets: readonly MergedHour[],
@@ -404,7 +358,7 @@ function evaluateRestrictedChain(
 
   let lastSuccessBucketIdx = -1;
   for (let i = buckets.length - 1; i >= 0; i--) {
-    if (buckets[i]!.s > 0 || buckets[i]!.lastSuccessMs !== null) {
+    if (buckets[i]!.s > 0) {
       lastSuccessBucketIdx = i;
       break;
     }
@@ -417,7 +371,7 @@ function evaluateRestrictedChain(
     if (latestUntimedSuccessHourMs !== null && b.hourMs <= latestUntimedSuccessHourMs) continue;
     if (activeLapse !== undefined && b.hourMs < activeLapse.hourMs) continue;
 
-    const requireAfterSuccess = b.s > 0 || b.lastSuccessMs !== null;
+    const requireAfterSuccess = b.s > 0;
     let fail: SignalSlice | null = null;
     const r4 = new Map<string, SignalSlice>();
 
@@ -498,7 +452,7 @@ function evaluateRestrictedChain(
       failFirstMs !== null &&
       failLastMs !== null &&
       (latestSuccessMs === null || failFirstMs > latestSuccessMs) &&
-      failLastMs - failFirstMs >= ROUTE_AVAILABILITY_DOWN_SPAN_MS;
+      failLastMs - failFirstMs >= ROUTE_AVAILABILITY_HYSTERESIS_MS;
     let r4TripLastMs: number | null = null;
     let r4FirstMs: number | null = null;
     let r4TrippedAtMs: number | null = null;
@@ -508,18 +462,18 @@ function evaluateRestrictedChain(
         entry.count >= ROUTE_AVAILABILITY_MIN_FAILURES &&
         entry.workspaces.size >= ROUTE_AVAILABILITY_MIN_WORKSPACES &&
         (latestSuccessMs === null || entry.firstMs > latestSuccessMs) &&
-        entry.lastMs - entry.firstMs >= ROUTE_AVAILABILITY_DOWN_SPAN_MS
+        entry.lastMs - entry.firstMs >= ROUTE_AVAILABILITY_HYSTERESIS_MS
       ) {
         r4TrippedStatuses.add(status);
         r4TripLastMs = maxOpt(r4TripLastMs, entry.lastMs);
         r4FirstMs = minOpt(r4FirstMs, entry.firstMs);
-        r4TrippedAtMs = minOpt(r4TrippedAtMs, entry.firstMs + ROUTE_AVAILABILITY_DOWN_SPAN_MS);
+        r4TrippedAtMs = minOpt(r4TrippedAtMs, entry.firstMs + ROUTE_AVAILABILITY_HYSTERESIS_MS);
       }
     }
     const trippingLastMs = maxOpt(failTripped ? failLastMs : null, r4TripLastMs);
     const firstProblemMs = minOpt(failTripped ? failFirstMs : null, r4FirstMs);
     const trippedAtMs = minOpt(
-      failTripped && failFirstMs !== null ? failFirstMs + ROUTE_AVAILABILITY_DOWN_SPAN_MS : null,
+      failTripped && failFirstMs !== null ? failFirstMs + ROUTE_AVAILABILITY_HYSTERESIS_MS : null,
       r4TrippedAtMs,
     );
     return { failTripped, r4TrippedStatuses, trippingLastMs, firstProblemMs, trippedAtMs };
@@ -600,7 +554,7 @@ function hourSnapshotOf(b: MergedHour): RouteAvailabilityHourSnapshot {
  * - N3 soak guard: only failures with a closed-list attempt code (`codedFailures > 0`) count toward failure
  *   traffic-down. Pre-Z24 failures (`codedFailures === 0`) never count toward hiding.
  * - N4 relay 4xx: the SAME 4xx HTTP status from >= 2 distinct customer workspaces with >= 5 occurrences over
- *   >= 15 minutes and strictly zero successes in the span counts toward traffic-down. Differing 4xx statuses
+ *   >= 10 minutes and strictly zero successes in the span counts toward traffic-down. Differing 4xx statuses
  *   or a single workspace never trip.
  * - `relay_declined` (`declines`) is universally exempt on all routes (including historical pre-deploy rows)
  *   and never trips `trafficDown`, `availabilityDown`, `lane_stack_mass_unavailable`, or recovery checks.
@@ -617,11 +571,9 @@ export function routeAvailabilityByKey(
   const byRoute = new Map<string, Map<number, MergedHour>>();
   for (const h of hours) {
     const codedFailures = h.codedFailures ?? 0;
-    const restSkips = h.restSkips ?? 0;
     const hasRelay4xx = h.relay4xx !== undefined && Object.keys(h.relay4xx).length > 0;
     // Ignore historical `route_performance_hours.declines`: `relay_declined` never marks any route down.
-    // Keep rows carrying `lastSuccessMs` even when `s === 0` (customer-pinned success vetoes Triggers A & B).
-    if (h.s <= 0 && h.lastSuccessMs === null && h.f <= 0 && codedFailures <= 0 && restSkips <= 0 && h.rateLimitedOutside <= 0 && !hasRelay4xx) continue;
+    if (h.s <= 0 && h.f <= 0 && codedFailures <= 0 && h.rateLimitedOutside <= 0 && !hasRelay4xx) continue;
     const key = offerKey(h.endpointId, h.model, h.protocol);
     let routeHoursMap = byRoute.get(key);
     if (routeHoursMap === undefined) {
@@ -636,15 +588,11 @@ export function routeAvailabilityByKey(
         f: 0,
         codedFailures: 0,
         rateLimitedOutside: 0,
-        restSkips: 0,
         lastSuccessMs: null,
         hasUntimedSuccess: false,
         firstFailureMs: null,
         lastFailureMs: null,
         failureWorkspaces: new Set(),
-        firstRestSkipMs: null,
-        lastRestSkipMs: null,
-        restSkipWorkspaces: new Set(),
         relay4xx: new Map(),
       };
       routeHoursMap.set(h.hourMs, bucket);
@@ -653,7 +601,6 @@ export function routeAvailabilityByKey(
     bucket.f += h.f;
     bucket.codedFailures += codedFailures;
     bucket.rateLimitedOutside += h.rateLimitedOutside;
-    bucket.restSkips += restSkips;
     // Never synthesize `h.hourMs` when timestamps are NULL (pre-migration rows stay unknown).
     if (h.lastSuccessMs !== null) bucket.lastSuccessMs = maxOpt(bucket.lastSuccessMs, h.lastSuccessMs);
     else if (h.s > 0) bucket.hasUntimedSuccess = true;
@@ -664,15 +611,6 @@ export function routeAvailabilityByKey(
       if (h.lastFailureMs !== null) bucket.lastFailureMs = maxOpt(bucket.lastFailureMs, h.lastFailureMs);
       if (h.failureWorkspaces !== undefined) {
         for (const w of h.failureWorkspaces) if (w.length > 0) bucket.failureWorkspaces.add(w);
-      }
-    }
-    if (restSkips > 0) {
-      const firstSkip = h.firstRestSkipMs ?? null;
-      const lastSkip = h.lastRestSkipMs ?? null;
-      if (firstSkip !== null) bucket.firstRestSkipMs = minOpt(bucket.firstRestSkipMs, firstSkip);
-      if (lastSkip !== null) bucket.lastRestSkipMs = maxOpt(bucket.lastRestSkipMs, lastSkip);
-      if (h.restSkipWorkspaces !== undefined) {
-        for (const w of h.restSkipWorkspaces) if (w.length > 0) bucket.restSkipWorkspaces.add(w);
       }
     }
     if (h.relay4xx !== undefined) {
@@ -697,14 +635,12 @@ export function routeAvailabilityByKey(
     let latestSuccessMs: number | null = null;
     let latestUntimedSuccessHourMs: number | null = null;
     let latestFailureMs: number | null = null;
-    let latestRestSkipMs: number | null = null;
     let latestRelay4xxMs: number | null = null;
     const seenRelay4xxStatuses = new Set<string>();
     for (const b of buckets) {
       latestSuccessMs = maxOpt(latestSuccessMs, b.lastSuccessMs);
       if (b.hasUntimedSuccess) latestUntimedSuccessHourMs = maxOpt(latestUntimedSuccessHourMs, b.hourMs);
       latestFailureMs = maxOpt(latestFailureMs, b.lastFailureMs);
-      latestRestSkipMs = maxOpt(latestRestSkipMs, b.lastRestSkipMs);
       for (const [status, r4] of b.relay4xx) {
         seenRelay4xxStatuses.add(status);
         latestRelay4xxMs = maxOpt(latestRelay4xxMs, r4.lastMs);
@@ -716,26 +652,19 @@ export function routeAvailabilityByKey(
       nowMs !== undefined &&
       nowMs - latestSuccessMs < ROUTE_AVAILABILITY_HYSTERESIS_MS;
 
-    // 1. Trigger A: coded traffic failures + exact-protocol rest/breaker skips over a continuous >= 15-minute
-    //    zero-success span with >= 5 combined events.
-    //    - Multi-workspace (`ws >= 2`): trips `trafficDown = true` directly.
-    //    - Single-workspace with `restSkips >= 5` (`ws === 1`, Rule 2.3): emits `singleWorkspaceRestPending`
-    //      so `routeAvailabilityDownDetails` requires 1 confirming Gray check before pausing.
+    // 1. Coded traffic failure check (N3 attempt code required + two-workspace + 10-minute continuous zero-success span).
     let failureTripLastMs: number | null = null;
     let failureFirstProblemMs: number | null = null;
     let failureTrippedAtMs: number | null = null;
-    let singleWorkspaceRestPending: SingleWorkspaceRestPending | undefined;
-    const latestFailOrSkipMs = maxOpt(latestFailureMs, latestRestSkipMs);
-    if (!inPostSuccessHold && latestFailOrSkipMs !== null && (latestSuccessMs === null || latestFailOrSkipMs > latestSuccessMs)) {
+    if (!inPostSuccessHold && latestFailureMs !== null && (latestSuccessMs === null || latestFailureMs > latestSuccessMs)) {
       let trailFail = 0;
-      let trailRestSkips = 0;
-      let trailFirstMs: number | null = null;
-      let trailLastMs: number | null = null;
+      let trailFirstFailMs: number | null = null;
+      let trailLastFailMs: number | null = null;
       const trailWorkspaces = new Set<string>();
       for (let i = buckets.length - 1; i >= 0; i--) {
         const b = buckets[i]!;
         if (latestUntimedSuccessHourMs !== null && b.hourMs <= latestUntimedSuccessHourMs) break;
-        if (b.s > 0 || b.lastSuccessMs !== null) {
+        if (b.s > 0) {
           if (
             b.codedFailures > 0 &&
             b.firstFailureMs !== null &&
@@ -744,61 +673,36 @@ export function routeAvailabilityByKey(
             b.firstFailureMs > latestSuccessMs
           ) {
             trailFail += b.codedFailures;
-            trailFirstMs = minOpt(trailFirstMs, b.firstFailureMs);
-            trailLastMs = maxOpt(trailLastMs, b.lastFailureMs);
+            trailFirstFailMs = minOpt(trailFirstFailMs, b.firstFailureMs);
+            trailLastFailMs = maxOpt(trailLastFailMs, b.lastFailureMs);
             for (const w of b.failureWorkspaces) trailWorkspaces.add(w);
-          }
-          if (
-            b.restSkips > 0 &&
-            b.firstRestSkipMs !== null &&
-            b.lastRestSkipMs !== null &&
-            latestSuccessMs !== null &&
-            b.firstRestSkipMs > latestSuccessMs
-          ) {
-            trailRestSkips += b.restSkips;
-            trailFirstMs = minOpt(trailFirstMs, b.firstRestSkipMs);
-            trailLastMs = maxOpt(trailLastMs, b.lastRestSkipMs);
-            for (const w of b.restSkipWorkspaces) trailWorkspaces.add(w);
           }
           break;
         }
         if (b.codedFailures > 0 && b.firstFailureMs !== null && b.lastFailureMs !== null) {
           trailFail += b.codedFailures;
-          trailFirstMs = minOpt(trailFirstMs, b.firstFailureMs);
-          trailLastMs = maxOpt(trailLastMs, b.lastFailureMs);
+          trailFirstFailMs = minOpt(trailFirstFailMs, b.firstFailureMs);
+          trailLastFailMs = maxOpt(trailLastFailMs, b.lastFailureMs);
           for (const w of b.failureWorkspaces) trailWorkspaces.add(w);
         }
-        if (b.restSkips > 0 && b.firstRestSkipMs !== null && b.lastRestSkipMs !== null) {
-          trailRestSkips += b.restSkips;
-          trailFirstMs = minOpt(trailFirstMs, b.firstRestSkipMs);
-          trailLastMs = maxOpt(trailLastMs, b.lastRestSkipMs);
-          for (const w of b.restSkipWorkspaces) trailWorkspaces.add(w);
-        }
       }
-      const trailEvents = trailFail + trailRestSkips;
-      const sustained =
-        trailEvents >= ROUTE_AVAILABILITY_MIN_FAILURES &&
-        trailFirstMs !== null &&
-        trailLastMs !== null &&
-        (latestSuccessMs === null || trailFirstMs > latestSuccessMs) &&
-        trailLastMs - trailFirstMs >= ROUTE_AVAILABILITY_DOWN_SPAN_MS;
-      if (sustained && trailWorkspaces.size >= ROUTE_AVAILABILITY_MIN_WORKSPACES) {
-        failureTripLastMs = trailLastMs;
-        failureFirstProblemMs = trailFirstMs;
-        failureTrippedAtMs = trailFirstMs! + ROUTE_AVAILABILITY_DOWN_SPAN_MS;
-      } else if (sustained && trailWorkspaces.size === 1 && trailRestSkips >= ROUTE_AVAILABILITY_MIN_FAILURES) {
-        singleWorkspaceRestPending = {
-          restSkips: trailRestSkips,
-          firstProblemMs: trailFirstMs!,
-          latestProblemMs: trailLastMs!,
-          trippedAtMs: trailFirstMs! + ROUTE_AVAILABILITY_DOWN_SPAN_MS,
-        };
+      if (
+        trailFail >= ROUTE_AVAILABILITY_MIN_FAILURES &&
+        trailWorkspaces.size >= ROUTE_AVAILABILITY_MIN_WORKSPACES &&
+        trailFirstFailMs !== null &&
+        trailLastFailMs !== null &&
+        (latestSuccessMs === null || trailFirstFailMs > latestSuccessMs) &&
+        trailLastFailMs - trailFirstFailMs >= ROUTE_AVAILABILITY_HYSTERESIS_MS
+      ) {
+        failureTripLastMs = trailLastFailMs;
+        failureFirstProblemMs = trailFirstFailMs;
+        failureTrippedAtMs = trailFirstFailMs + ROUTE_AVAILABILITY_HYSTERESIS_MS;
       }
     }
 
     // 2. Sustained same-4xx relay error status check (N4): evaluated per HTTP 4xx status independently so
     //    differing 4xxs across workspaces never combine, while the SAME 4xx from >= 2 workspaces with zero
-    //    successes in span (>= 5 occurrences, >= 15 minutes) takes the route down.
+    //    successes in span (>= 5 occurrences, >= 10 minutes) takes the route down.
     let relay4xxTripLastMs: number | null = null;
     let relay4xxFirstProblemMs: number | null = null;
     let relay4xxTrippedAtMs: number | null = null;
@@ -812,7 +716,7 @@ export function routeAvailabilityByKey(
           const b = buckets[i]!;
           if (latestUntimedSuccessHourMs !== null && b.hourMs <= latestUntimedSuccessHourMs) break;
           const entry = b.relay4xx.get(status);
-          if (b.s > 0 || b.lastSuccessMs !== null) {
+          if (b.s > 0) {
             if (entry !== undefined && latestSuccessMs !== null && entry.firstMs > latestSuccessMs) {
               trailCount += entry.count;
               trailFirstMs = minOpt(trailFirstMs, entry.firstMs);
@@ -834,11 +738,11 @@ export function routeAvailabilityByKey(
           trailFirstMs !== null &&
           trailLastMs !== null &&
           (latestSuccessMs === null || trailFirstMs > latestSuccessMs) &&
-          trailLastMs - trailFirstMs >= ROUTE_AVAILABILITY_DOWN_SPAN_MS
+          trailLastMs - trailFirstMs >= ROUTE_AVAILABILITY_HYSTERESIS_MS
         ) {
           relay4xxTripLastMs = maxOpt(relay4xxTripLastMs, trailLastMs);
           relay4xxFirstProblemMs = minOpt(relay4xxFirstProblemMs, trailFirstMs);
-          relay4xxTrippedAtMs = minOpt(relay4xxTrippedAtMs, trailFirstMs + ROUTE_AVAILABILITY_DOWN_SPAN_MS);
+          relay4xxTrippedAtMs = minOpt(relay4xxTrippedAtMs, trailFirstMs + ROUTE_AVAILABILITY_HYSTERESIS_MS);
         }
       }
     }
@@ -889,12 +793,10 @@ export function routeAvailabilityByKey(
       latestSuccessMs,
       latestFailureMs,
       latestDeclineMs: null,
-      ...(latestRestSkipMs === null ? {} : { latestRestSkipMs }),
       ...(latestRelay4xxMs === null ? {} : { latestRelay4xxMs }),
-      latestProblemMs: trafficDown ? trippingProblemMs : maxOpt(latestFailOrSkipMs, latestRelay4xxMs),
+      latestProblemMs: trafficDown ? trippingProblemMs : maxOpt(latestFailureMs, latestRelay4xxMs),
       firstProblemMs: trafficDown ? firstProblemMs : null,
       trippedAtMs: trafficDown ? trippedAtMs : null,
-      ...(trafficDown || singleWorkspaceRestPending === undefined ? {} : { singleWorkspaceRestPending }),
       ...(restrictedAfterLapse === undefined ? {} : { restrictedAfterLapse }),
       ...(lapseHourSnapshots === undefined ? {} : { lapseHourSnapshots }),
     });
@@ -908,213 +810,19 @@ export interface AvailabilityVerification {
   readonly evaluator_version?: string;
 }
 
-/** One recent `control_probe_reports` summary for a current route binding (Trigger B & Rule 2.3). */
-export interface RecentProbeReport {
-  readonly endpointId: string;
-  readonly model: string;
-  readonly protocol: Protocol;
-  readonly generation: number;
-  readonly fingerprint: string;
-  readonly checkedMs: number;
-  /** `router_evidence.status` (`"pass"`, `"fail"`, `"inconclusive"`, etc.). */
-  readonly status: string;
-  /** Check codes on checks whose status is `"inconclusive"` (e.g. `["rate_limited"]`, `["upstream_unavailable"]`). */
-  readonly inconclusiveCodes: readonly string[];
-}
-
-export interface ProbeInconclusiveStreak {
-  readonly tripped: boolean;
-  readonly count: number;
-  readonly firstMs: number | null;
-  readonly latestMs: number | null;
-  readonly trippedAtMs: number | null;
-}
-
-/**
- * Whether `v` is a genuine passing Gray verification check for its binding (Rule 2.1):
- * `outcome === "pass"`, excluding Gray operational/master-key withdrawals, `inconclusive-hold-v1/*`,
- * deferral carries (`budget-deferral-v1/*`, `account-block-deferral-v1/*`), and `traffic-renewal-v1/*`.
- * Must stay in exact parity with `BINDING_HAS_PASSED_CHECK_SQL`.
- */
-export function isGenuinePassVerification(v: Pick<AvailabilityVerification, "outcome" | "evaluator_version">): boolean {
-  if (v.outcome !== "pass") return false;
-  const version = v.evaluator_version ?? "";
-  if (withdrawnByGray({ evaluator_version: version })) return false;
-  if (isHold(version)) return false;
-  if (carriedByDeferral(version)) return false;
-  if (version.startsWith(TRAFFIC_RENEWAL_PREFIX)) return false;
-  return true;
-}
-
-/**
- * Parses a SQL-extracted summary row from `RECENT_PROBE_REPORTS_SQL` (never carrying the full `signed_report`
- * blob over Hyperdrive) into a `RecentProbeReport` for Trigger B / Rule 2.3 evaluation.
- */
-export function recentProbeReportFromSqlRow(row: {
-  readonly endpoint_id: string;
-  readonly model: string;
-  readonly protocol: Protocol;
-  readonly generation: number;
-  readonly fingerprint: string;
-  readonly checked_ms: number;
-  readonly status: string | null;
-  readonly evaluator_version: string | null;
-  readonly inconclusive_codes: readonly string[] | null;
-}): RecentProbeReport | null {
-  if (!Number.isSafeInteger(row.checked_ms) || row.checked_ms < 0) return null;
-  const evVersion = typeof row.evaluator_version === "string" ? row.evaluator_version : "";
-  if (evVersion.length > 0 && withdrawnByGray({ evaluator_version: evVersion })) return null;
-  if (typeof row.status !== "string" || row.status.length === 0) return null;
-  const inconclusiveCodes: string[] = [];
-  if (Array.isArray(row.inconclusive_codes)) {
-    for (const code of row.inconclusive_codes) {
-      if (typeof code === "string" && code.length > 0 && !inconclusiveCodes.includes(code)) {
-        inconclusiveCodes.push(code);
-      }
-    }
-  }
-  return {
-    endpointId: row.endpoint_id,
-    model: row.model,
-    protocol: row.protocol,
-    generation: row.generation,
-    fingerprint: row.fingerprint,
-    checkedMs: row.checked_ms,
-    status: row.status,
-    inconclusiveCodes,
-  };
-}
-
-/**
- * Parses a raw `control_probe_reports` row into a `RecentProbeReport` for Trigger B / Rule 2.3 evaluation.
- * Explicitly excludes `operational-withdrawal-v1/*` and `master-key-rotation-v1/*` and ignores malformed rows.
- */
-export function parseRecentProbeReportRow(row: {
-  readonly endpoint_id: string;
-  readonly model: string;
-  readonly protocol: Protocol;
-  readonly generation: number;
-  readonly fingerprint: string;
-  readonly checked_ms: number;
-  readonly signed_report: string;
-}): RecentProbeReport | null {
-  if (!Number.isSafeInteger(row.checked_ms) || row.checked_ms < 0) return null;
-  let parsed: unknown;
-  try {
-    parsed = parsePlain(row.signed_report);
-  } catch {
-    return null;
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const outer = parsed as Record<string, unknown>;
-  const report = outer.report;
-  if (report === null || typeof report !== "object" || Array.isArray(report)) return null;
-  const rep = report as Record<string, unknown>;
-  const evVersion =
-    typeof rep.evaluator_version === "string"
-      ? rep.evaluator_version
-      : typeof (rep.router_evidence as Record<string, unknown> | undefined)?.evaluator_version === "string"
-        ? String((rep.router_evidence as Record<string, unknown>).evaluator_version)
-        : "";
-  if (evVersion.length > 0 && withdrawnByGray({ evaluator_version: evVersion })) return null;
-  const routerEvidence = rep.router_evidence;
-  if (routerEvidence === null || typeof routerEvidence !== "object" || Array.isArray(routerEvidence)) return null;
-  const status = (routerEvidence as Record<string, unknown>).status;
-  if (typeof status !== "string" || status.length === 0) return null;
-  const inconclusiveCodes: string[] = [];
-  if (Array.isArray(rep.checks)) {
-    for (const c of rep.checks) {
-      if (c === null || typeof c !== "object" || Array.isArray(c)) continue;
-      const check = c as Record<string, unknown>;
-      if (check.status === "inconclusive" && typeof check.code === "string" && check.code.length > 0) {
-        if (!inconclusiveCodes.includes(check.code)) inconclusiveCodes.push(check.code);
-      }
-    }
-  }
-  return {
-    endpointId: row.endpoint_id,
-    model: row.model,
-    protocol: row.protocol,
-    generation: row.generation,
-    fingerprint: row.fingerprint,
-    checkedMs: row.checked_ms,
-    status,
-    inconclusiveCodes,
-  };
-}
-
-/**
- * Trigger B (Rule 4): returns `tripped: true` when a route's current binding has at least
- * `PROBE_INCONCLUSIVE_MIN_COUNT` (4) consecutive `inconclusive` probe reports with code
- * `rate_limited` or `upstream_unavailable` spanning at least `PROBE_INCONCLUSIVE_MIN_SPAN_MS` (30 min),
- * strictly ZERO customer successes at or after `firstMs` (`latestSuccessMs < firstMs`), and no strictly
- * newer fresh passing verification. Explicitly excludes `operational-withdrawal-v1/*` and paid-media `timeout`.
- */
-export function hasConsecutiveInconclusiveProbes(
-  reports: readonly RecentProbeReport[],
-  latestSuccessMs: number | null,
-  latestFreshPassSec: number | null,
-): ProbeInconclusiveStreak {
-  if (reports.length === 0) return { tripped: false, count: 0, firstMs: null, latestMs: null, trippedAtMs: null };
-  const ordered = [...reports].sort((a, b) => b.checkedMs - a.checkedMs);
-  let count = 0;
-  let firstMs: number | null = null;
-  let latestMs: number | null = null;
-  let prevCheckedMs: number | null = null;
-  for (const r of ordered) {
-    if (prevCheckedMs === r.checkedMs) continue;
-    prevCheckedMs = r.checkedMs;
-    if (r.status === "inconclusive" && r.inconclusiveCodes.some((c) => PROBE_INCONCLUSIVE_CODES.has(c))) {
-      count += 1;
-      if (latestMs === null) latestMs = r.checkedMs;
-      firstMs = r.checkedMs;
-      continue;
-    }
-    break;
-  }
-  if (count < PROBE_INCONCLUSIVE_MIN_COUNT || firstMs === null || latestMs === null) {
-    return { tripped: false, count, firstMs, latestMs, trippedAtMs: null };
-  }
-  if (latestMs - firstMs < PROBE_INCONCLUSIVE_MIN_SPAN_MS) {
-    return { tripped: false, count, firstMs, latestMs, trippedAtMs: null };
-  }
-  if (latestSuccessMs !== null && latestSuccessMs >= firstMs) {
-    return { tripped: false, count, firstMs, latestMs, trippedAtMs: null };
-  }
-  if (latestFreshPassSec !== null && latestFreshPassSec > Math.floor(latestMs / 1000)) {
-    return { tripped: false, count, firstMs, latestMs, trippedAtMs: null };
-  }
-  return {
-    tripped: true,
-    count,
-    firstMs,
-    latestMs,
-    // Trigger B trips when the 4th qualifying inconclusive probe completes (`latestMs`),
-    // so MaintenanceDO's 5-minute recovery cadence waits 5 minutes after `latestMs`.
-    trippedAtMs: latestMs,
-  };
-}
-
-export type RouteAvailabilityDownReason = "traffic" | "check" | "probe_inconclusive";
-
 export interface RouteAvailabilityDecision {
   readonly down: boolean;
-  /** Timestamp when the route's active outage first started (for N1 correlation clustering & Rule 1 ordering). */
+  /** Timestamp when the route's active outage first started (for N1 correlation clustering). */
   readonly firstProblemMs: number | null;
   readonly trippedAtMs: number | null;
-  readonly reason: RouteAvailabilityDownReason | null;
+  readonly reason: "traffic" | "check" | null;
   /** Present when a client-restricted route's traffic-down state lapsed at `problemMs + 30 min` (B3). */
   readonly lapsedAtMs?: number;
-  /** True when a single-workspace rest-skip window awaits 1 confirming Gray check before pausing (Rule 2.3). */
-  readonly ws1CheckPending?: true;
-  /** True when the route tripped Trigger A/B/check but its current binding never passed a genuine Gray check (Rule 2.1: alert-only, never paused, no 30m lapse). */
-  readonly unprobedAlert?: true;
 }
 
 /**
  * Evaluates whether a route is currently availability-down, when its first problem started, and when it
- * tripped, given its traffic summary, recent verification records, recent probe reports (Trigger B / Rule 2.3),
- * and whether its current binding has ever passed a genuine Gray check (Rule 2.1).
+ * tripped, given its traffic summary and recent verification records for the current endpoint binding.
  *
  * Whole-second verification timestamps (`checked_at`, Unix seconds) are compared safely against
  * millisecond traffic timestamps so same-second truncation never falsely declares recovery.
@@ -1127,26 +835,16 @@ export function routeAvailabilityDownDetails(input: {
   readonly summary: RouteAvailabilitySummary | undefined;
   readonly latestVerification?: AvailabilityVerification | undefined;
   readonly recentVerifications?: readonly AvailabilityVerification[] | undefined;
-  /** Up to 6 newest `control_probe_reports` summaries for the current binding (Trigger B & Rule 2.3). */
-  readonly recentProbeReports?: readonly RecentProbeReport[] | undefined;
-  /**
-   * Whether the route's current `(credential_generation, config_fingerprint)` has ever passed a genuine Gray
-   * check (Rule 2.1). When explicitly `false`, a failing route is alert-only (`down: false, unprobedAlert: true`)
-   * and never paused (no 30-minute lapse).
-   */
-  readonly bindingHasPassedCheck?: boolean | undefined;
   readonly stack: boolean;
   readonly nowMs?: number;
   readonly isAttemptCode?: (code: string) => boolean;
-  /** True for routes declaring non-empty `accepted_clients`: applies the 30-minute bounded lapse (B3) only when `bindingHasPassedCheck !== false`. */
+  /** True for routes declaring non-empty `accepted_clients`: applies the 30-minute bounded lapse (B3) so unavailability cannot deadlock for 168 h. */
   readonly restricted?: boolean;
 }): RouteAvailabilityDecision {
   const {
     summary,
     latestVerification,
     recentVerifications,
-    recentProbeReports,
-    bindingHasPassedCheck,
     stack,
     nowMs,
     isAttemptCode,
@@ -1155,25 +853,9 @@ export function routeAvailabilityDownDetails(input: {
   const history = recentVerifications !== undefined ? recentVerifications : latestVerification !== undefined ? [latestVerification] : [];
   const effectiveLatest = history[0] ?? latestVerification;
 
-  const latestVersion = effectiveLatest?.evaluator_version ?? "";
-  // Only a genuine fresh passing probe recovers a traffic-down or probe-inconclusive route: synthetic carried/held passes
-  // (`inconclusive-hold-v1/`, `budget-deferral-v1/`, `account-block-deferral-v1/`, `traffic-renewal-v1/`)
-  // never mask a broken route or cancel recovery backoff.
-  const isFreshPass =
-    effectiveLatest?.outcome === "pass" &&
-    !withdrawnByGray({ evaluator_version: latestVersion }) &&
-    !isHold(latestVersion) &&
-    !carriedByDeferral(latestVersion) &&
-    !latestVersion.startsWith(TRAFFIC_RENEWAL_PREFIX);
-
   let trafficDecision: RouteAvailabilityDecision | null = null;
   let trafficLapsedAtMs: number | undefined;
-  let ws1CheckPending = false;
-  let ws1FirstProblemMs: number | null = null;
-  let ws1TrippedAtMs: number | null = null;
-
-  const applyRestrictedLapse = restricted && bindingHasPassedCheck !== false;
-  const restrictedView = applyRestrictedLapse ? summary?.restrictedAfterLapse : undefined;
+  const restrictedView = restricted ? summary?.restrictedAfterLapse : undefined;
   const effectiveTrafficDown =
     summary === undefined
       ? false
@@ -1184,7 +866,7 @@ export function routeAvailabilityDownDetails(input: {
     const problemMs =
       restrictedView !== undefined
         ? restrictedView.latestProblemMs
-        : (summary.latestProblemMs ?? summary.latestFailureMs ?? summary.latestRestSkipMs ?? summary.latestRelay4xxMs ?? null);
+        : (summary.latestProblemMs ?? summary.latestFailureMs ?? summary.latestRelay4xxMs ?? null);
     const firstProblemMs =
       restrictedView !== undefined
         ? restrictedView.firstProblemMs ?? problemMs ?? nowMs ?? null
@@ -1194,8 +876,17 @@ export function routeAvailabilityDownDetails(input: {
         ? restrictedView.trippedAtMs ?? problemMs ?? nowMs ?? null
         : (summary.trippedAtMs ?? problemMs ?? nowMs ?? null);
     const latestProblemSec = problemMs === null ? null : Math.floor(problemMs / 1000);
+    const version = effectiveLatest?.evaluator_version ?? "";
+    // Only a genuine fresh passing probe recovers a traffic-down route: synthetic carried/held passes
+    // (`inconclusive-hold-v1/`, `budget-deferral-v1/`, `account-block-deferral-v1/`, `traffic-renewal-v1/`)
+    // never mask a broken route or cancel recovery backoff.
+    const isFreshPass =
+      effectiveLatest?.outcome === "pass" &&
+      !isHold(version) &&
+      !carriedByDeferral(version) &&
+      !version.startsWith(TRAFFIC_RENEWAL_PREFIX);
     if (isFreshPass) {
-      const passSec = effectiveLatest!.checked_at;
+      const passSec = effectiveLatest.checked_at;
       const recoveredByPass = latestProblemSec === null || passSec > latestProblemSec;
       if (recoveredByPass) {
         // Recovered by a strictly later passing check.
@@ -1214,75 +905,9 @@ export function routeAvailabilityDownDetails(input: {
     } else {
       trafficDecision = { down: true, firstProblemMs, trippedAtMs, reason: "traffic" };
     }
-    if (trafficDecision !== null && availabilityLapsedForRestrictedRoute(problemMs, nowMs, applyRestrictedLapse)) {
+    if (trafficDecision !== null && availabilityLapsedForRestrictedRoute(problemMs, nowMs, restricted)) {
       trafficDecision = null;
       if (problemMs !== null) trafficLapsedAtMs = problemMs + RESTRICTED_ROUTE_AVAILABILITY_LAPSE_MS;
-    }
-  } else if (summary?.singleWorkspaceRestPending !== undefined) {
-    // Rule 2.3 (`ws = 1` griefing guard): require 1 genuine Gray check at/after `firstProblemMs` before pausing.
-    const pending = summary.singleWorkspaceRestPending;
-    const latestProblemSec = Math.floor(pending.latestProblemMs / 1000);
-    const recoveredByPass = isFreshPass && effectiveLatest!.checked_at > latestProblemSec;
-    if (!recoveredByPass) {
-      let newestCheckMs: number | null = null;
-      let newestCheckOutcome: VerificationOutcome | null = null;
-      const consider = (atMs: number, outcome: VerificationOutcome) => {
-        if (atMs < pending.firstProblemMs) return;
-        // A passing confirming check blocks single-workspace griefing for 1 hour; if failures continue > 1h later,
-        // re-check once rather than staying blind indefinitely.
-        if (outcome === "pass" && pending.latestProblemMs - atMs >= 60 * 60_000) return;
-        if (newestCheckMs === null || atMs > newestCheckMs || (atMs === newestCheckMs && outcome !== "pass")) {
-          newestCheckMs = atMs;
-          newestCheckOutcome = outcome;
-        }
-      };
-      for (const r of recentProbeReports ?? []) {
-        if (r.status === "pass" || r.status === "fail" || r.status === "inconclusive") {
-          consider(r.checkedMs, r.status);
-        }
-      }
-      for (const v of history) {
-        const ver = v.evaluator_version ?? "";
-        if (withdrawnByGray({ evaluator_version: ver }) || isHold(ver) || carriedByDeferral(ver) || ver.startsWith(TRAFFIC_RENEWAL_PREFIX)) {
-          continue;
-        }
-        consider(v.checked_at * 1000, v.outcome);
-      }
-      if (newestCheckOutcome === null) {
-        ws1CheckPending = true;
-        ws1FirstProblemMs = pending.firstProblemMs;
-        ws1TrippedAtMs = pending.trippedAtMs;
-      } else if (newestCheckOutcome === "fail" || newestCheckOutcome === "inconclusive") {
-        // Confirmed by a non-passing Gray check -> trips Trigger A (subject to Rule 2.1 and Rule 1).
-        if (isFreshPass) {
-          const passMs = effectiveLatest!.checked_at * 1000;
-          const withinNowHold = nowMs !== undefined && nowMs - passMs < ROUTE_AVAILABILITY_HYSTERESIS_MS;
-          if (!withinNowHold) {
-            trafficDecision = { down: true, firstProblemMs: pending.firstProblemMs, trippedAtMs: pending.trippedAtMs, reason: "traffic" };
-          }
-        } else {
-          trafficDecision = { down: true, firstProblemMs: pending.firstProblemMs, trippedAtMs: pending.trippedAtMs, reason: "traffic" };
-        }
-      }
-      // If `newestCheckOutcome === "pass"`: single-workspace griefing blocked, route stays live.
-    }
-  }
-
-  // Trigger B (Rule 4): >= 4 consecutive inconclusive(rate_limited|upstream_unavailable) probes over >= 30m with 0 customer successes in span.
-  let probeDecision: RouteAvailabilityDecision | null = null;
-  if (recentProbeReports !== undefined && recentProbeReports.length > 0) {
-    const probeStreak = hasConsecutiveInconclusiveProbes(
-      recentProbeReports,
-      summary?.latestSuccessMs ?? null,
-      isFreshPass ? effectiveLatest!.checked_at : null,
-    );
-    if (probeStreak.tripped) {
-      probeDecision = {
-        down: true,
-        firstProblemMs: probeStreak.firstMs,
-        trippedAtMs: probeStreak.trippedAtMs,
-        reason: "probe_inconclusive",
-      };
     }
   }
 
@@ -1308,41 +933,26 @@ export function routeAvailabilityDownDetails(input: {
         }
       }
     }
-    if (checkDecision !== null && availabilityLapsedForRestrictedRoute(checkDecision.trippedAtMs, nowMs, applyRestrictedLapse)) {
+    if (checkDecision !== null && availabilityLapsedForRestrictedRoute(checkDecision.trippedAtMs, nowMs, restricted)) {
       checkDecision = null;
     }
   }
 
-  const active = [trafficDecision, probeDecision, checkDecision].filter((d): d is RouteAvailabilityDecision => d !== null);
-  if (active.length > 0) {
-    const combinedFirst = active.reduce<number | null>((acc, d) => minOpt(acc, d.firstProblemMs), null);
-    const combinedTripped = active.reduce<number | null>((acc, d) => minOpt(acc, d.trippedAtMs), null);
-    const combinedReason: RouteAvailabilityDownReason =
-      trafficDecision !== null ? "traffic" : probeDecision !== null ? "probe_inconclusive" : "check";
-    // Rule 2.1: a route whose current `(credential_generation, config_fingerprint)` has NEVER passed a genuine
-    // Gray check is alert-only (never paused, no 30-minute lapse).
-    if (bindingHasPassedCheck === false) {
-      return {
-        down: false,
-        unprobedAlert: true,
-        firstProblemMs: combinedFirst,
-        trippedAtMs: combinedTripped,
-        reason: combinedReason,
-      };
-    }
+  if (trafficDecision !== null && checkDecision !== null) {
     return {
       down: true,
-      firstProblemMs: combinedFirst,
-      trippedAtMs: combinedTripped,
-      reason: combinedReason,
+      firstProblemMs: minOpt(trafficDecision.firstProblemMs, checkDecision.firstProblemMs),
+      trippedAtMs: minOpt(trafficDecision.trippedAtMs, checkDecision.trippedAtMs),
+      reason: "traffic",
     };
   }
+  if (trafficDecision !== null) return trafficDecision;
+  if (checkDecision !== null) return checkDecision;
   return {
     down: false,
-    firstProblemMs: ws1CheckPending ? ws1FirstProblemMs : null,
-    trippedAtMs: ws1CheckPending ? ws1TrippedAtMs : null,
+    firstProblemMs: null,
+    trippedAtMs: null,
     reason: null,
-    ...(ws1CheckPending ? { ws1CheckPending: true as const } : {}),
     ...(trafficLapsedAtMs === undefined ? {} : { lapsedAtMs: trafficLapsedAtMs }),
   };
 }
@@ -1443,289 +1053,12 @@ export function isRouteAvailabilityDown(input: {
   readonly summary: RouteAvailabilitySummary | undefined;
   readonly latestVerification?: AvailabilityVerification | undefined;
   readonly recentVerifications?: readonly AvailabilityVerification[] | undefined;
-  readonly recentProbeReports?: readonly RecentProbeReport[] | undefined;
-  readonly bindingHasPassedCheck?: boolean | undefined;
   readonly stack: boolean;
   readonly nowMs?: number;
   readonly isAttemptCode?: (code: string) => boolean;
   readonly restricted?: boolean;
 }): boolean {
   return routeAvailabilityDownDetails(input).down;
-}
-
-/** Minimal route shape required by Rule 1 `applyLastLiveRouteGuard` (satisfied by `SnapshotRoute`). */
-export interface LastLiveRouteCandidate {
-  readonly capacityKey: string;
-  readonly endpointId: string;
-  readonly workspaceId: string;
-  readonly config: {
-    readonly auth: string;
-    readonly base_url: string;
-    readonly attested_upstream?: boolean;
-  };
-  readonly mapping: {
-    readonly requested_model: string;
-    readonly protocol: Protocol;
-  };
-  readonly url: string;
-  readonly expires: number;
-  readonly offer: {
-    readonly eligible_until: number;
-    readonly terms?: { readonly service_region?: string | null };
-  } | null;
-  readonly capabilities?: {
-    readonly streaming?: boolean;
-    readonly streamedOnly?: boolean;
-    readonly chat?: Capabilities;
-    readonly cacheTtl?: boolean;
-  };
-  readonly trafficUntilMs?: number;
-  readonly availabilityDown?: true;
-  readonly availabilityFailing?: true;
-  readonly modelCheckHeld?: true;
-  readonly decliningSinceMs?: number;
-  readonly acceptedClients?: readonly string[];
-  readonly reservedFor?: string;
-}
-
-/** Per-route metadata recorded when `routeAvailabilityDownDetails` marks a route down (or alert-only). */
-export interface RouteAvailabilityEventMeta {
-  readonly capacityKey: string;
-  readonly endpointId: string;
-  readonly workspaceId: string;
-  readonly model: string;
-  readonly protocol: Protocol;
-  readonly reason: RouteAvailabilityDownReason;
-  readonly firstProblemMs: number;
-  /** Proved capabilities (`tools`, `reasoning`, `vision`, `structured_output`, `cache_ttl`) absent from all surviving backups. */
-  readonly missingCapabilities?: readonly string[];
-}
-
-export interface LastLiveRouteGuardOptions {
-  readonly nowMs: number;
-  readonly metaByCapacityKey?: ReadonlyMap<string, Pick<RouteAvailabilityEventMeta, "firstProblemMs" | "reason">>;
-  /** True when ConfigDO's `ENTRY_TRANSLATION` is `"off"` (disables confidential-entry cross-protocol backup). */
-  readonly entryTranslationOff?: boolean;
-  /** Optional main-gateway translation policy check (`true` when `client` can translate onto `upstream` for `model`). */
-  readonly canTranslate?: (model: string, client: Protocol, upstream: Protocol) => boolean;
-  /** Optional set of reserved endpoint IDs (legacy caller form; treated as excluded from public scope). */
-  readonly reservedEndpointIds?: ReadonlySet<string>;
-  /**
-   * Optional endpointId -> privatePoolId map (when evaluated before `splitReserved` attaches `reservedFor`):
-   * scopes Rule 1 independently per private pool so reserved routes never count as public backups AND a
-   * private pool's own sole live route is never paused (emitting `route_only_supplier_failing`).
-   */
-  readonly reservedForByEndpoint?: ReadonlyMap<string, string>;
-}
-
-export interface LastLiveRouteGuardResult<R extends LastLiveRouteCandidate> {
-  readonly routes: R[];
-  /** Routes whose `availabilityDown` was stripped and kept live because no healthy route of the same scope and model can answer their API. */
-  readonly heldLive: readonly RouteAvailabilityEventMeta[];
-  /** For each paused route whose surviving compatible backups lack one or more proved capabilities, maps `capacityKey` -> sorted missing capability names. */
-  readonly pausedMissingCapabilities: ReadonlyMap<string, readonly string[]>;
-}
-
-const TRACKED_BACKUP_CHAT_CAPABILITIES = ["tools", "reasoning", "vision", "structured_output"] as const;
-
-function clientsCoveredBy(candidate: LastLiveRouteCandidate, backup: LastLiveRouteCandidate): boolean {
-  const backupClients = backup.acceptedClients;
-  if (backupClients === undefined || backupClients.length === 0) return true;
-  const candClients = candidate.acceptedClients;
-  if (candClients === undefined || candClients.length === 0) return false;
-  return candClients.every((c) => backupClients.includes(c));
-}
-
-/**
- * Keeps streaming/buffered transport compatibility strict (`streamedOnly` backup cannot substitute for a
- * buffered-capable failing route; non-streaming backup cannot substitute for a streaming route).
- * Partial chat/cache capabilities (`tools`, `reasoning`, `vision`, `structured_output`, `cache_ttl`) do NOT
- * block pausing — they are reported in `pausedMissingCapabilities` so the failing route stops anchoring the
- * price floor and 5-minute rechecks bring it back (Option b, 2026-12-23).
- */
-function capabilitiesCoveredBy(candidate: LastLiveRouteCandidate, backup: LastLiveRouteCandidate): boolean {
-  const c = candidate.capabilities;
-  const b = backup.capabilities;
-  if (c === undefined || b === undefined) {
-    if (b?.streamedOnly === true && c?.streamedOnly !== true) return false;
-    return true;
-  }
-  if (c.streamedOnly !== true && b.streamedOnly === true) return false;
-  if (c.streaming === true && b.streaming === false) return false;
-  return true;
-}
-
-function missingBackupCapabilities(
-  candidate: LastLiveRouteCandidate,
-  survivingBackups: readonly LastLiveRouteCandidate[],
-): readonly string[] {
-  const c = candidate.capabilities;
-  if (c === undefined || survivingBackups.length === 0) return [];
-  const missing: string[] = [];
-  if (c.chat !== undefined && survivingBackups.some((b) => b.capabilities?.chat !== undefined)) {
-    for (const cap of TRACKED_BACKUP_CHAT_CAPABILITIES) {
-      if (c.chat[cap] === true && !survivingBackups.some((b) => b.capabilities?.chat?.[cap] === true)) {
-        missing.push(cap);
-      }
-    }
-  }
-  if (
-    c.cacheTtl === true &&
-    survivingBackups.some((b) => b.capabilities?.cacheTtl !== undefined) &&
-    !survivingBackups.some((b) => b.capabilities?.cacheTtl === true)
-  ) {
-    missing.push("cache_ttl");
-  }
-  return missing;
-}
-
-/** A route may back up another only when it is neither down nor failing (unprobed or kept live by this guard). */
-function isHealthyBackup(r: LastLiveRouteCandidate): boolean {
-  return r.availabilityFailing !== true && r.availabilityDown !== true;
-}
-
-function canBackupAnswerRoute(
-  candidate: LastLiveRouteCandidate,
-  backup: LastLiveRouteCandidate,
-  options: Pick<LastLiveRouteGuardOptions, "entryTranslationOff" | "canTranslate">,
-): boolean {
-  if (backup.mapping.requested_model !== candidate.mapping.requested_model) return false;
-  if (!clientsCoveredBy(candidate, backup)) return false;
-  if (!capabilitiesCoveredBy(candidate, backup)) return false;
-  if (backup.mapping.protocol === candidate.mapping.protocol) return true;
-  // Cross-protocol translation backup:
-  // 1. Confidential entry translation (`ENTRY_TRANSLATED_APIS` onto non-lane-relay, non-attested endpoint routes).
-  if (
-    options.entryTranslationOff !== true &&
-    ENTRY_TRANSLATED_APIS.includes(candidate.mapping.protocol) &&
-    ENTRY_TRANSLATED_APIS.includes(backup.mapping.protocol) &&
-    backup.config.auth !== "lane_relay" &&
-    backup.config.attested_upstream !== true &&
-    entryEndpointRoute({
-      auth: backup.config.auth,
-      protocol: backup.mapping.protocol,
-      baseUrl: backup.config.base_url,
-      url: backup.url,
-    })
-  ) {
-    return true;
-  }
-  // 2. Main-gateway operator translation policy (non-lane-relay targets).
-  if (
-    options.canTranslate !== undefined &&
-    backup.config.auth !== "lane_relay" &&
-    options.canTranslate(candidate.mapping.requested_model, candidate.mapping.protocol, backup.mapping.protocol)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Pure Rule 1 atomic per-(scope, model) last-live-route guard:
- * pauses a down route only when a healthy route can answer its API natively or by translation.
- *
- * Health is read once, from the marks the routes came in with, before anything is paused. A pause therefore never
- * takes away another route's backup, the input order does not matter, and when every route of a model and API fails
- * none of them is paused and each is reported in `heldLive`. A held route comes back marked `availabilityFailing`, so
- * running the guard again on its own output changes nothing.
- *
- * Scopes:
- * - `"public"` routes (neither `reservedFor` nor in `reservedForByEndpoint` / `reservedEndpointIds`) are
- *   evaluated together; private-pool routes never count as public backups.
- * - Each private pool (`r.reservedFor ?? reservedForByEndpoint.get(r.endpointId)`) is evaluated independently
- *   within its own pool so a private pool's sole live route is also never paused and emits `route_only_supplier_failing`.
- *
- * Backup compatibility requires:
- * - same model, healthy (`availabilityDown` and `availabilityFailing` both unset), native or allowed translation
- *   target (excluding `lane_relay` & `attested_upstream` for entry translation),
- * - `acceptedClients` superset,
- * - streaming/buffered mode compatibility (`streamedOnly` backup cannot replace a buffered-capable route;
- *   non-streaming backup cannot replace a streaming route).
- *
- * Deliberate limits:
- * - Partial chat/cache capabilities (`tools`, `reasoning`, `vision`, `structured_output`, `cache_ttl`) do NOT
- *   block pausing; any capability lost relative to surviving backups is returned in `pausedMissingCapabilities`
- *   and surfaced on the pause alert.
- * - Main-gateway limit: a live `lane_relay` route on the same API counts as a backup for a direct route
- *   (0 customer requests on main gateway in 7d; holding broken direct routes online for main-only traffic would
- *   block auto-pause on direct+stack models). Cross-protocol translation still excludes `lane_relay`.
- * - `service_region` (`offer.terms.service_region`) is NOT required to match so global customer traffic can fail over
- *   across regions when one region's supplier is down; strictly region-pinned workspaces are an accepted limit.
- * - `verifiable` (confidential-only) preference on a `lane_relay` route is not separated from direct lane backups
- *   so standard lane traffic still fails over to healthy direct backups.
- */
-export function applyLastLiveRouteGuard<R extends LastLiveRouteCandidate>(
-  routes: readonly R[],
-  options: LastLiveRouteGuardOptions,
-): LastLiveRouteGuardResult<R> {
-  const scopeOf = (r: R): string | null => {
-    const poolId = r.reservedFor ?? options.reservedForByEndpoint?.get(r.endpointId);
-    if (poolId !== undefined) return `pool:${poolId}`;
-    if (options.reservedEndpointIds?.has(r.endpointId) === true) return null;
-    return "public";
-  };
-  const takesTraffic = (r: R): boolean =>
-    r.trafficUntilMs !== 0 &&
-    r.offer !== null &&
-    routeTakesTraffic(Math.min(r.expires, r.offer.eligible_until) * 1000, r.trafficUntilMs, options.nowMs) &&
-    r.modelCheckHeld !== true &&
-    r.decliningSinceMs === undefined;
-
-  const byScopeModel = new Map<string, { readonly model: string; readonly routes: R[] }>();
-  for (const r of routes) {
-    const scope = scopeOf(r);
-    if (scope === null || !takesTraffic(r)) continue;
-    const groupKey = `${scope}\u0000${r.mapping.requested_model}`;
-    const entry = byScopeModel.get(groupKey);
-    if (entry === undefined) byScopeModel.set(groupKey, { model: r.mapping.requested_model, routes: [r] });
-    else entry.routes.push(r);
-  }
-
-  const heldKeys = new Set<string>();
-  const heldLive: RouteAvailabilityEventMeta[] = [];
-  const pausedMissingCapabilities = new Map<string, readonly string[]>();
-
-  for (const [, { model, routes: modelRoutes }] of [...byScopeModel.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    const failing = modelRoutes
-      .filter((r) => r.availabilityDown === true)
-      .sort((a, b) => {
-        const aMs = options.metaByCapacityKey?.get(a.capacityKey)?.firstProblemMs ?? options.nowMs;
-        const bMs = options.metaByCapacityKey?.get(b.capacityKey)?.firstProblemMs ?? options.nowMs;
-        if (aMs !== bMs) return aMs - bMs;
-        return a.capacityKey < b.capacityKey ? -1 : a.capacityKey > b.capacityKey ? 1 : 0;
-      });
-    if (failing.length === 0) continue;
-
-    const healthy = modelRoutes.filter(isHealthyBackup);
-    for (const candidate of failing) {
-      const backups = healthy.filter((other) => canBackupAnswerRoute(candidate, other, options));
-      if (backups.length > 0) {
-        const missing = missingBackupCapabilities(candidate, backups);
-        if (missing.length > 0) pausedMissingCapabilities.set(candidate.capacityKey, missing);
-      } else {
-        heldKeys.add(candidate.capacityKey);
-        const meta = options.metaByCapacityKey?.get(candidate.capacityKey);
-        heldLive.push({
-          capacityKey: candidate.capacityKey,
-          endpointId: candidate.endpointId,
-          workspaceId: candidate.workspaceId,
-          model,
-          protocol: candidate.mapping.protocol,
-          reason: meta?.reason ?? "traffic",
-          firstProblemMs: meta?.firstProblemMs ?? options.nowMs,
-        });
-      }
-    }
-  }
-
-  if (heldKeys.size === 0) return { routes: [...routes], heldLive: [], pausedMissingCapabilities };
-  const nextRoutes = routes.map((r) => {
-    if (!heldKeys.has(r.capacityKey) || r.availabilityDown !== true) return r;
-    const { availabilityDown: _keptLive, ...rest } = r;
-    return { ...rest, availabilityFailing: true } as R;
-  });
-  return { routes: nextRoutes, heldLive, pausedMissingCapabilities };
 }
 
 /** One tripped stack route evaluated by the N1 mass-outage correlation guard. */

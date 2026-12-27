@@ -241,11 +241,10 @@ export function laneFaultCode(fault: FaultLike | null, code: string | null = nul
   return relayFaulted({ by: fault?.by ?? STACK_FAULT_OWNER[why], why }) ? LANE_RELAY_FAILED : null;
 }
 
-/** What `peerEndVerdict` reads of a peer attempt's end: the lane's own code, its trust gate's refusal, its own limit, or nothing. */
+/** What `peerEndVerdict` reads of a peer attempt's end: the lane's own code, its trust gate's refusal, or nothing. */
 export type PeerVerdict =
   | { readonly kind: "lane"; readonly code: typeof UPSTREAM_ANSWER_REFUSED | typeof LANE_RELAY_FAILED }
   | { readonly kind: "gate" }
-  | { readonly kind: "own_limit" }
   | { readonly kind: "none" };
 
 /**
@@ -253,15 +252,13 @@ export type PeerVerdict =
  * `peerUncommitted`, the stream's relay, a buffered answer): a fault of the relay's or of its answer (`laneFaultCode` of the
  * trace's last fault, else of `end.code`) is the lane's own code; else `end.code` `PEER_GATE_REFUSED` is its trust gate's
  * refusal of the vendor's answer (GL-23), on a `cut` end, or on an end the caller already read as a failure before
- * anything was released (`outcome` absent: a `relay_failed` outcome); else `end.own_limit` is a limit of Gray's own on the
- * stack VM, which counts against no route; anything else is no verdict, and the caller keeps its own reading. `end` is
- * null when none came.
+ * anything was released (`outcome` absent: a `relay_failed` outcome); anything else is no verdict, and the caller keeps
+ * its own reading. `end` is null when none came.
  */
-export function peerEndVerdict(fault: FaultLike | null, end: { readonly outcome?: string; readonly code?: string | null; readonly own_limit?: true | undefined } | null): PeerVerdict {
+export function peerEndVerdict(fault: FaultLike | null, end: { readonly outcome?: string; readonly code?: string | null } | null): PeerVerdict {
   const code = laneFaultCode(fault, end?.code ?? null);
   if (code !== null) return { kind: "lane", code };
   if (end !== null && end.code === PEER_GATE_REFUSED && (end.outcome === undefined || end.outcome === "cut")) return { kind: "gate" };
-  if (end?.own_limit === true) return { kind: "own_limit" };
   return { kind: "none" };
 }
 
@@ -546,9 +543,12 @@ function positiveIntOf(value: Json | undefined): number | undefined {
   return typeof n === "number" && Number.isSafeInteger(n) && n >= 1 ? n : undefined;
 }
 
+/** The longest answer that names accounts (`name_unused`): every account a question may hold, each id at egress's 128 bytes, quoted. */
+const NAMED_STATUS_MAX_BYTES = STACK_PACING_STATUS_MAX_ACCOUNTS * (128 + 3) + 256;
+
 /**
  * One `POST /v1/stack/pacing/status` for `accounts` and `model`: egress's answer object, or null on any error, non-200,
- * an answer that is not one JSON object, or past `STACK_PACING_STATUS_TIMEOUT_MS`. Never trusts container headers.
+ * an answer that is not one JSON object or longer than its bound, or past `STACK_PACING_STATUS_TIMEOUT_MS`. Never trusts container headers.
  */
 async function postStackPacingStatus(
   egress: (url: string, init: RequestInit) => Promise<Response>,
@@ -556,6 +556,8 @@ async function postStackPacingStatus(
   model: string,
   caller: StackCaller,
   timers: StreamTimers,
+  countTokens = false,
+  nameUnused = false,
 ): Promise<JsonObject | null> {
   if (accounts.length === 0 || accounts.length > STACK_PACING_STATUS_MAX_ACCOUNTS) return null;
   const controller = new AbortController();
@@ -564,14 +566,14 @@ async function postStackPacingStatus(
     const response = await egress(`${STACK_EGRESS_ORIGIN}${STACK_PACING_STATUS_PATH}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ accounts: [...accounts], model, client_class: caller.clientClass, protocol: caller.protocol, requested_model: caller.requestedModel }),
+      body: JSON.stringify({ accounts: [...accounts], model, client_class: caller.clientClass, protocol: caller.protocol, requested_model: caller.requestedModel, ...(countTokens ? { count_tokens: true } : {}), ...(nameUnused ? { name_unused: true } : {}) }),
       signal: controller.signal,
     });
     if (response.status !== 200) {
       await response.body?.cancel().catch(() => {});
       return null;
     }
-    const raw = await readAtMost(response.body, DECLINE_READ_MAX_BYTES);
+    const raw = await readAtMost(response.body, nameUnused ? NAMED_STATUS_MAX_BYTES : DECLINE_READ_MAX_BYTES);
     if (raw === null) return null;
     const parsed = parseStrictBytes(raw);
     return isObject(parsed) ? parsed : null;
@@ -586,7 +588,8 @@ async function postStackPacingStatus(
  * All-active-accounts check (`POST /v1/stack/pacing/status`): asks egress (never trusting container headers) whether
  * every active account for `(vendor, model)` is currently blocked by pacing or rate-limit cooling (`wait`, the earliest
  * opening), or held (`held`). Bounded by `STACK_PACING_STATUS_TIMEOUT_MS` and fails closed to `null` on any error,
- * non-200, or an answer of another shape.
+ * non-200, or an answer of another shape. `countTokens` asks for a token count: egress then reads the accounts' slots for
+ * counts in place of their answers' (stack_pacing.go `acquireCount`).
  */
 export async function queryStackPacingStatus(
   egress: (url: string, init: RequestInit) => Promise<Response>,
@@ -594,8 +597,9 @@ export async function queryStackPacingStatus(
   model: string,
   caller: StackCaller,
   timers: StreamTimers,
+  countTokens = false,
 ): Promise<StackPoolVerdict | null> {
-  const parsed = await postStackPacingStatus(egress, accounts, model, caller, timers);
+  const parsed = await postStackPacingStatus(egress, accounts, model, caller, timers, countTokens);
   if (parsed === null) return null;
   const held = get(parsed, "held");
   if (held !== undefined && typeof held !== "boolean") return null;
@@ -625,6 +629,30 @@ export async function queryStackFreeAccounts(
   const raw = get(parsed, "free");
   const free = typeof raw === "bigint" ? Number(raw) : raw;
   return typeof free === "number" && Number.isSafeInteger(free) && free >= 0 && free <= accounts.length ? free : null;
+}
+
+/**
+ * Which of `accounts` egress says could take a call for `model` now, refused a client and are unused since (`unused_accounts` of `POST /v1/stack/pacing/status`,
+ * asked with `name_unused`), in questions of STACK_PACING_STATUS_MAX_ACCOUNTS. `unread` is how many accounts have no answer:
+ * a check that failed, an answer past its bound, or an egress before the member. Nothing is known of them.
+ */
+export async function queryStackUnusedAccountIds(
+  egress: (url: string, init: RequestInit) => Promise<Response>,
+  accounts: readonly string[],
+  model: string,
+  caller: StackCaller,
+  timers: StreamTimers,
+): Promise<{ readonly unused: readonly string[]; readonly unread: number }> {
+  const unused: string[] = [];
+  let unread = 0;
+  for (let at = 0; at < accounts.length; at += STACK_PACING_STATUS_MAX_ACCOUNTS) {
+    const asked = accounts.slice(at, at + STACK_PACING_STATUS_MAX_ACCOUNTS);
+    const parsed = await postStackPacingStatus(egress, asked, model, caller, timers, false, true);
+    const named = parsed === null ? undefined : get(parsed, "unused_accounts");
+    if (Array.isArray(named)) unused.push(...asked.filter((id) => named.includes(id)));
+    else unread += asked.length;
+  }
+  return { unused, unread };
 }
 
 /** Exact `Content-Type` header for PR 1B binary stack registration framing (`PUT /v1/stack/requests/<rid>`). */
@@ -1745,6 +1773,16 @@ export class StackCall {
     const attempts = [...this.feed.attempts.values()];
     if (!attempts.every((attempt) => attempt.refused?.code === "stack_account_cooling")) return false;
     return this.feed.clientRefused > 0 || (this.declineStatus !== null && attempts.length === 0 && !accountsTakeClient);
+  }
+
+  /**
+   * The container declined in its own 503 form and egress recorded no call of the rid. (A call it answers without a
+   * record, one that names no request it knows, does not show; that is rare and the software's own fault.) One
+   * whose client egress refused is no such decline: its form is 429 (`declineForClient`). Read of a call
+   * that ended `not_dialed`: only a feed read to its `done` ends so (`decided`).
+   */
+  get declinedUnasked(): boolean {
+    return this.declineStatus === 503 && this.feed.attempts.size === 0;
   }
 
   /** Makes such a call the decline it is, whatever status the container passed on: no fault of the relay's software. */

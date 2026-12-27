@@ -4,12 +4,11 @@ import { countOnce, type CountResult } from "@gray/account";
 import { ApiError, ERROR_BODY_LIMIT, noCountStatus } from "@gray/errors";
 import { type Json, type JsonObject, get, parseStrictBytes } from "@gray/json";
 import type { LaneStackVendor, OfficialVendor } from "@gray/lane";
-import { EGRESS_CHECK_FAILED_CODE, EGRESS_RESTORED_MEDIA_CODE, PEER_GATE_REFUSED, PEER_PLAN_CODES, type PeerEndDto, type PeerHeadDto, type RouteAttemptCode } from "@gray/lane-wire";
+import { EGRESS_CHECK_FAILED_CODE, EGRESS_RESTORED_MEDIA_CODE, PEER_GATE_REFUSED, PEER_PLAN_CODES, type PeerEndDto, type PeerHeadDto } from "@gray/lane-wire";
 import { countReply, countUpstreamPath, type Protocol } from "@gray/protocol";
 import type { KeyRateCount } from "../key-rate.ts";
 import type { LaneFailureCode } from "../lane/dispatch-reasons.ts";
 import { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS } from "../lane/hooks.ts";
-import { declineStatusOf } from "../inference/peer-end.ts";
 import { CLIENT_NOT_ACCEPTED } from "../routes.ts";
 import type { PeerOutcome } from "./state.ts";
 
@@ -144,15 +143,7 @@ export async function countTokensAtShard(o: KeyRateCount): Promise<CountResult> 
 }
 
 export function peerEndedOutcome(end: PeerEndDto, head: PeerHeadDto, body: Uint8Array): PeerOutcome {
-  if (end.outcome === "not_dialed") {
-    return {
-      kind: "not_dialed",
-      code: end.code ?? "peer_invalid",
-      relayStatus: end.relay_status === undefined ? null : Number(end.relay_status),
-      declineStatus: declineStatusOf(end).declineStatus ?? null,
-      paced: end.decline_retry_after_ms !== undefined,
-    };
-  }
+  if (end.outcome === "not_dialed") return { kind: "not_dialed", code: end.code ?? "peer_invalid", relayStatus: end.relay_status === undefined ? null : Number(end.relay_status) };
   if (end.outcome === "vendor_error") {
     const headers: Record<string, string> = {};
     if (head.headers !== undefined) {
@@ -163,19 +154,6 @@ export function peerEndedOutcome(end: PeerEndDto, head: PeerHeadDto, body: Uint8
     return { kind: "vendor_error", status: Number(head.status), body, headers };
   }
   return { kind: "relay_failed", code: end.code ?? "peer_invalid" };
-}
-
-/**
- * The closed-list code of a failed count's attempt from its supplier's status, in the words a generation attempt's has
- * (sinks.ts `attemptRouteCode`). Readers that judge a route's generation leave counts out (@gray/snapshot
- * `NOT_A_TOKEN_COUNT_SQL`): a provider limits counting apart.
- */
-export function countAttemptCode(status: number | null, outcome: string): RouteAttemptCode {
-  if (outcome === "invalid_response") return "upstream_answer_defect";
-  if (status === null) return "upstream_transport";
-  if (status === 429) return "upstream_429";
-  if (status >= 500) return "upstream_5xx";
-  return status === 401 || status === 402 || status === 403 ? "upstream_auth" : "upstream_refused";
 }
 
 /** The most a count waits before it asks a route again. */

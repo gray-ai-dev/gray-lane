@@ -22,7 +22,6 @@ const (
 	peerlinkDirectDialBenchedEvent = "peerlink_direct_dial_benched"
 	peerlinkHTTPServerErrorEvent   = "peerlink_http_server_error"
 	peerlinkFrontAcceptEvent       = "peerlink_front_accept"
-	peerlinkFrontCountsEvent       = "peerlink_front_counts"
 
 	peerlinkErrorLogMaxBytes = 256
 	peerlinkErrorLogBurst    = 10

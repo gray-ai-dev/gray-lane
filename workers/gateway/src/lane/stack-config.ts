@@ -74,6 +74,11 @@ export interface StackRelayAccount {
   readonly acceptedClients?: readonly string[] | null;
   /** The routes with another limit than the account's own (`stack.config` `route_accepted_clients`). */
   readonly routeAcceptedClients?: readonly { readonly protocol: string; readonly requested_model: string; readonly accepted_clients: readonly string[] | null }[];
+  /**
+   * The account has a usage window. The relay's software counts it from the configuration's use, egress not at all (tokens)
+   * or from its own start (requests), so the software may be right to leave alone an account that egress calls free.
+   */
+  readonly windowed?: true;
 }
 
 /** A request as the accounts' client limits read it. */
@@ -127,6 +132,17 @@ export function stackRouteAccountIds(config: StackRelayConfig, vendor: StackVend
 }
 
 /**
+ * The accounts a decline of the relay's own may have passed over: those of the route that take the caller and have a client
+ * limit, on this route or another, since software may stop using such an account after a refusal. One with a usage window
+ * is left out: the software may be holding it to that.
+ */
+export function stackLimitedAccountIds(config: StackRelayConfig, vendor: StackVendor, upstreamModel: string, caller: StackCaller): readonly string[] {
+  const takes = new Set(stackRouteAccountIds(config, vendor, upstreamModel, caller));
+  const limited = (account: StackRelayAccount) => (account.acceptedClients ?? null) !== null || (account.routeAcceptedClients ?? []).some((route) => route.accepted_clients !== null);
+  return (config.accounts ?? []).filter((account) => takes.has(account.id) && account.windowed !== true && limited(account)).map((account) => account.id);
+}
+
+/**
  * Where the request path reads the current config: `LaneDeps.stackConfig`, present on every lane
  * request (and `LaneProcessState.stackConfig`, the same object).
  *
@@ -155,4 +171,7 @@ export interface StackRelayConfigProvider {
    * whether it takes the relay out of routing (LANE_STACK_EJECTION). `requestId` is Gray's request id, or null.
    */
   violation?(found: StackViolationFound, requestId: string | null, ctx?: { waitUntil(promise: Promise<unknown>): void }): void;
+  /** The relay's software declined a request without asking egress while these accounts take its client, were free and were unused
+   * since they refused another. */
+  passedOver?(accountIds: readonly string[]): void;
 }

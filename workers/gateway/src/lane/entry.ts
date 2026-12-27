@@ -4,7 +4,7 @@ import { LANE_RELAY_ID_PATTERN } from "@gray/control";
 import { laneGatewayConfig, type GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog, normalizeRequestId, wideEventDurationMs, wideEventTimestamp, wideLogClock } from "@gray/config/wide-log";
 import { allowOf, ApiError, isPublicPath, noApi, shapeOf, wrongMethod } from "@gray/errors";
-import { ACME_NAMES_MAX, LANE_BACKGROUND_CALL_MS } from "@gray/lane-wire";
+import { ACME_NAMES_MAX } from "@gray/lane-wire";
 import { newRequestId } from "@gray/ledger-keys";
 import { parseSerde, toJsonString, type Json } from "@gray/json";
 import { readBody } from "../body.ts";
@@ -31,13 +31,9 @@ import { catalogRoute, serveCatalog } from "../listings.ts";
 import { RemoteEndpointShard } from "./remote/endpoint.ts";
 import { snapshots, snapshotTiming } from "../snapshot.ts";
 import { LaneRouteWarmer, laneRoutesOf } from "./warm.ts";
-import { EntryEndpointRoutes, endpointModelsOfSnapshot, endpointModelsOfView, endpointRowsOfSnapshot, endpointRowsOfView, type EndpointRouteSyncRow, type EndpointModelsRow } from "./endpoint-routes.ts";
-import { FidesUpstreamRegistry, fidesRegistryEgress } from "./fides-upstream.ts";
-import { fidesSend } from "./fides-forward.ts";
-import type { LaneFidesUpstreams } from "./types.ts";
+import { EntryEndpointRoutes, endpointRowsOfSnapshot, endpointRowsOfView } from "./endpoint-routes.ts";
 import { laneSafeLog } from "./hooks.ts";
-import { ATTESTED_ORIGIN, AttestedUpstreamRegistry } from "./attested-upstream.ts";
-import { collateralQuoteVerifier, type Collateral } from "@gray/lane-verify/dcap-offline";
+import { AttestedUpstreamRegistry } from "./attested-upstream.ts";
 import { remoteAttestedBridge } from "./remote/attested.ts";
 import { remoteEndpointCredentials } from "./remote/endpoint-credential.ts";
 import { remoteShardLocator } from "./remote/account.ts";
@@ -52,7 +48,7 @@ import { Outbound } from "../outbound.ts";
 import { VideoJobPolls, videoJobIo } from "./video-jobs.ts";
 import { entryVideoRoute, serveEntryVideo } from "./video-routes.ts";
 import { backendOf, isPeerRequest, peerRoute } from "./peer-routes.ts";
-import { fidesEvidenceServed, serveReceipt, type FidesEvidenceSource } from "./receipt-route.ts";
+import { serveReceipt } from "./receipt-route.ts";
 import { AttestedSessionRouteGuard, SESSIONS_PATH, serveAttestedSession } from "./session-route.ts";
 import { DEBUG_REQUESTS_PREFIX, debugCorsOrigin, debugGrantsOf, debugRequestIdOf, serveDebugGrant } from "./debug-route.ts";
 import { answerRelayDebug, stackDebugOf } from "./stack-debug.ts";
@@ -78,7 +74,6 @@ import {
   LANE_BODY_RAW_MAX_BYTES,
   LANE_BODY_RAW_MIN_BYTES,
   LANE_LARGE_BODY_MAX_CONCURRENT,
-  LANE_LARGE_BODY_MAX_CONCURRENT_MAX,
   RELAY_MAX_BODY_BYTES_HEADER,
   bodyIdleMs,
   resolveLaneBodyRawMaxBytes,
@@ -264,8 +259,6 @@ export interface LaneGatewayEnv extends LaneEnv {
   readonly BODY_RAW_MAX_BYTES?: unknown;
   /** Optional known egress `-max-body-bytes` cap on this VM (1 MiB..32 MiB). */
   readonly EGRESS_MAX_BODY_BYTES?: unknown;
-  /** Bodies above 4 MiB the entry holds at once (1..64; 4 when unset). The compose's literal; a relay stack VM has none. */
-  readonly LANE_LARGE_BODY_MAX_CONCURRENT?: unknown;
   /** The relay-stack layout's relay id (S28; x-gray-relay's `relay_id`); absent in the default layout. */
   readonly LANE_STACK_RELAY_ID?: unknown;
   /** S52/S55: the boot's measured relay image, which the entrypoint read from `gray-relay-image`; stack layout only. */
@@ -502,7 +495,7 @@ export function laneIdentity(env: Readonly<Record<string, unknown>>, deployed = 
 export function laneTiming(
   env: Readonly<Record<string, unknown>>,
   cfg: GatewayConfig,
-): { readonly policyStepMs: number; readonly policyFuelPerMs: number; readonly policyOverheadMs: number; readonly bodyMaxBytes: number; readonly egressMaxBodyBytes: number | null; readonly largeBodyMaxConcurrent?: number } {
+): { readonly policyStepMs: number; readonly policyFuelPerMs: number; readonly policyOverheadMs: number; readonly bodyMaxBytes: number; readonly egressMaxBodyBytes: number | null } {
   const problems: string[] = [];
   const rawEgressMax = env.EGRESS_MAX_BODY_BYTES;
   let egressMaxBodyBytes: number | null = null;
@@ -525,10 +518,6 @@ export function laneTiming(
     // or defaults to max(BODY_PARSE_MAX_BYTES, 4 MiB) when unset so existing composes keep their 4 MiB ceiling.
     bodyMaxBytes: resolveLaneBodyRawMaxBytes(env, cfg.bodyParseMaxBytes, problems),
     egressMaxBodyBytes,
-    // Unset, each layout keeps its own (body-limits.ts LANE_LARGE_BODY_MAX_CONCURRENT, STACK_LARGE_BODY_MAX_CONCURRENT).
-    ...(textBinding(env, "LANE_LARGE_BODY_MAX_CONCURRENT", problems) === undefined
-      ? {}
-      : { largeBodyMaxConcurrent: intBinding(env, "LANE_LARGE_BODY_MAX_CONCURRENT", LANE_LARGE_BODY_MAX_CONCURRENT, 1, LANE_LARGE_BODY_MAX_CONCURRENT_MAX, problems) }),
   };
   if (problems.length > 0) throw new LaneBootError(problems);
   return timing;
@@ -712,7 +701,6 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
     String(timing.policyOverheadMs),
     String(timing.bodyMaxBytes),
     timing.egressMaxBodyBytes === null ? "" : String(timing.egressMaxBodyBytes),
-    timing.largeBodyMaxConcurrent === undefined ? "" : String(timing.largeBodyMaxConcurrent),
     String(cfg.laneSchedulerPickMs),
     cfg.deployEnv,
     bridgeBound,
@@ -773,7 +761,6 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
       policyOverheadMs: calibration.effective.overheadMs,
       bodyMaxBytes: timing.bodyMaxBytes,
       ...(timing.egressMaxBodyBytes === null ? {} : { egressMaxBodyBytes: timing.egressMaxBodyBytes }),
-      ...(timing.largeBodyMaxConcurrent === undefined ? {} : { largeBodyMaxConcurrent: timing.largeBodyMaxConcurrent }),
       // D109': the pick budget is `@gray/config`'s LANE_SCHEDULER_PICK_MS; each pick's forward carries
       // what is left of it when the transport sends (`budget_ms`, D122' c'), from the bridge's own start.
       schedulerPickMs: cfg.laneSchedulerPickMs,
@@ -788,7 +775,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
       ...(vault === null ? {} : { vault }),
       // ER7: one bounded GetKey before the first answer; a failure serves on a random key and retries (`LaneAffinityKey`).
       // The persisted receipts' key comes from the same guest agent (docs/design/persisted-receipts.md section 2).
-      ...(affinity === null ? {} : { affinity, continuation: affinity, cacheScope: affinity, receiptsKey: affinity }),
+      ...(affinity === null ? {} : { affinity, continuation: affinity, receiptsKey: affinity }),
     }).then(
       (state) => {
         if (bootKey === key) bootedState = state;
@@ -1107,91 +1094,6 @@ function attestedUpstreamsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: 
   return registry;
 }
 
-interface EntryFides {
-  readonly registry: FidesUpstreamRegistry;
-  readonly lane: LaneFidesUpstreams;
-  /** The routes of a snapshot or view, with each endpoint's key generation (the registry opens keys by it). */
-  sync(version: number, rows: readonly EndpointRouteSyncRow[], models: readonly EndpointModelsRow[]): void;
-  /** The evidence the registry keeps, read back for the receipt route; `serve` only with LANE_FIDES_UPSTREAMS `served`. */
-  readonly evidence: FidesEvidenceSource;
-  /** LANE_FIDES_UPSTREAMS as this boot read it (`on` or `served`), for /healthz. */
-  readonly setting: "on" | "served";
-}
-
-const fidesRegistries = new WeakMap<LaneProcessState, EntryFides | null>();
-
-/**
- * Entry-side `fides-cvm/v1` coordinator, one per boot state: on only with `LANE_FIDES_UPSTREAMS` on, on a default-layout
- * entry with an `EGRESS` binding, valid release-list keys and its endpoint routes (the provider keys). The registry is
- * given an egress that refuses every path but its three (`fidesRegistryEgress`); the request path sends only through
- * `fidesSend`, to the path `fidesForward` gave the body.
- */
-function fidesUpstreamsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConfig): EntryFides | null {
-  const known = fidesRegistries.get(state);
-  if (known !== undefined) return known;
-  const egress = env.EGRESS;
-  // `on` and `served` both verify, keep and send; `served` also gives the evidence to the receipt's owner.
-  const sends = cfg.laneFidesUpstreams !== "off";
-  const keys = sends ? peerListKeys(env) : null;
-  const routes = keys === null || typeof keys === "string" ? null : endpointRoutesOf(state, env, cfg);
-  if (state.stack !== null || egress === undefined || typeof egress.fetch !== "function" || keys === null || typeof keys === "string" || routes === null) {
-    if (sends && state.stack === null) {
-      emitStructuredLog(laneSafeLog({ level: "error", event: "fides_upstreams_refused", reason: typeof keys === "string" ? "invalid_release_keys" : "unavailable" }), { stream: "error" });
-    }
-    fidesRegistries.set(state, null);
-    return null;
-  }
-  const bridgeOpts = bridgeOptionsOf(state, env, cfg);
-  const generations = new Map<string, number>();
-  const attestedBridge = remoteAttestedBridge(bridgeOpts);
-  // An alert line (the first failed evidence put) goes to the error stream and, as the VM's log reaches no router, to the
-  // bridge's lane.alert.
-  const alerts = laneAlerts(bridgeOpts, (work) => void work.catch(() => undefined));
-  const registry = new FidesUpstreamRegistry({
-    egress: fidesRegistryEgress((input, init) => egress.fetch(input, init)),
-    verifier: new BridgePeerVerifier(new BackgroundClient(bridgeOpts), keys, state.now, "default"),
-    bridge: attestedBridge,
-    keptQuoteVerifierFor: (collateral, nowSecs) => collateralQuoteVerifier({ collateral: () => collateral as unknown as Collateral, nowSecs: () => nowSecs }),
-    credential: async (endpointId) => {
-      const generation = generations.get(endpointId);
-      if (generation === undefined) return null;
-      try {
-        return await routes.credential(endpointId, generation, LANE_BACKGROUND_CALL_MS);
-      } catch {
-        return null;
-      }
-    },
-    clock: state.now,
-    log: (line) => {
-      emitStructuredLog(laneSafeLog(line), { stream: line.level === "alert" ? "error" : "log" });
-      // The lines lane.alert carries (the page and the line that closes it); it passes every other line over.
-      alerts(line);
-    },
-  });
-  const sync = (version: number, rows: readonly EndpointRouteSyncRow[], models: readonly EndpointModelsRow[]): void => {
-    for (const row of rows) generations.set(row.endpointId, row.generation);
-    registry.sync(version, models);
-  };
-  const send = fidesSend((input, init) => egress.fetch(input, init), ATTESTED_ORIGIN);
-  const lane: LaneFidesUpstreams = {
-    syncSnapshot: (snapshot) => sync(snapshot.version, endpointRowsOfSnapshot(snapshot), endpointModelsOfSnapshot(snapshot)),
-    anchorsLoaded: () => registry.anchorsLoaded(),
-    isFidesRoute: (endpointId) => registry.isFidesRoute(endpointId),
-    prepareFides: (endpointId, model) => registry.prepareFides(endpointId, model),
-    checkAnswer: (input) => registry.checkAnswer(input),
-    onUnpinned: (pinId) => registry.onUnpinned(pinId),
-    send,
-  };
-  const evidence: FidesEvidenceSource = {
-    serve: fidesEvidenceServed(cfg.laneFidesUpstreams),
-    record: (sessionId) => attestedBridge.evidenceRecord(sessionId),
-    pieces: (sha256s) => attestedBridge.evidencePieces(sha256s),
-  };
-  const fides: EntryFides = { registry, lane, sync, evidence, setting: cfg.laneFidesUpstreams === "served" ? "served" : "on" };
-  fidesRegistries.set(state, fides);
-  return fides;
-}
-
 /**
  * An entry's video jobs (`video-jobs.ts`, docs/design/standard-media-at-entry.md section 2.7), one per boot state: the
  * job store behind the bridge, this replica's index in a job's lease (1 for an entry without one), and the background
@@ -1505,7 +1407,6 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
   const warmer = warmerOf(state, env, cfg);
   const endpointRoutes = endpointRoutesOf(state, env, cfg);
   const attestedUpstreams = attestedUpstreamsOf(state, env, cfg);
-  const fidesUpstreams = fidesUpstreamsOf(state, env, cfg);
   const bridge = bridgeOptionsOf(state, env, cfg);
   let signalBridgeProbe!: (probe: Promise<unknown> | null) => void;
   const bridgeProbeReady = new Promise<unknown>((resolve) => {
@@ -1529,7 +1430,6 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
           const endpointRows = endpointRowsOfSnapshot(snapshot);
           endpointRoutes?.sync(snapshot.version, endpointRows);
           attestedUpstreams?.sync(snapshot.version, endpointRows);
-          fidesUpstreams?.sync(snapshot.version, endpointRows, endpointModelsOfSnapshot(snapshot));
         },
       });
       const timing = snapshotTiming(cfg, { lane: true });
@@ -1559,7 +1459,6 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
       const viewRows = endpointRowsOfView(snapshot);
       endpointRoutes?.sync(snapshot.version, viewRows);
       attestedUpstreams?.sync(snapshot.version, viewRows);
-      fidesUpstreams?.sync(snapshot.version, viewRows, endpointModelsOfView(snapshot));
       // Cold-boot isolation ordering: synchronize signed `"default"` attested_upstreams anchors BEFORE
       // starting `endpointRoutes.maintain()`, so any attested host is excluded from unpinned `PUT /v1/routes`.
       if (attestedUpstreams !== null) {
@@ -1567,8 +1466,6 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
       }
       const endpointWork = endpointRoutes === null ? Promise.resolve() : endpointRoutes.maintain();
       const attestedWork = attestedUpstreams === null ? Promise.resolve() : attestedUpstreams.maintain({ skipAnchorSync: true });
-      // The fides registry loads its own anchors (the same verified list) and verifies one machine at a time.
-      const fidesWork = fidesUpstreams === null ? Promise.resolve() : fidesUpstreams.registry.maintain();
       // An entry (LANE_PEERS) routes every stack route too: their shards are warmed, and their stack VMs attested, pinned
       // and helloed, at the boot and as the snapshot changes (docs/confidential-lane-stack-routing.md section 5, row 1).
       const peerWork = peers === null ? Promise.resolve() : peerWarm(state, peers, snapshot, cfg, readyRelay === undefined);
@@ -1589,7 +1486,7 @@ function warmLane(state: LaneProcessState, env: LaneGatewayEnv, cfg: GatewayConf
       // the jobs whose poll is due are leased and polled behind this fetch, whatever it is (a readiness probe included).
       const videoIo = videos === null || endpointRoutes === null ? null : videoJobIo({ cfg, clock: state.now, accounts: remoteShardLocator({ ...bridge, now: state.now }, cfg.laneBridgeAnswerMarginMs) }, { videos: videos.videos, ...endpointRouteDeps(endpointRoutes), alerts: laneAlerts(bridge, (work) => ctx.waitUntil(work)) });
       const videoWork = videos === null || videoIo === null ? Promise.resolve(null) : videos.polls.run(videoIo, snapshot, VIDEO_LEASE_MS);
-      await Promise.all([warmer.run(routes, force), peerWork, endpointWork, attestedWork, fidesWork, videoWork]);
+      await Promise.all([warmer.run(routes, force), peerWork, endpointWork, attestedWork, videoWork]);
     } finally {
       finishProbeSignal(null);
     }
@@ -1802,7 +1699,6 @@ async function serveLane(request: Request, env: LaneGatewayEnv, ctx: ExecutionCo
   // ER7: an affinity key whose GetKey failed at boot is derived again behind requests when its retry is due.
   if (state.affinity.source === "boot") ctx.waitUntil(state.affinity.tick());
   if (state.continuation.source === "boot") ctx.waitUntil(state.continuation.tick());
-  if (state.cacheScope.source === "boot") ctx.waitUntil(state.cacheScope.tick());
   // The persisted receipts' key, when its GetKey failed at boot, the same way (`LaneReceiptKey`).
   if (state.receiptsKey.source === "none") ctx.waitUntil(state.receiptsKey.tick());
   const persister = missing.length === 0 ? receiptPersisterOf(state, env, cfg, identity) : null;
@@ -1928,8 +1824,7 @@ async function route(
   if (path.startsWith(RECEIPTS_PATH)) {
     const persisted = receiptPersisters.get(state) ?? null;
     const knownKey = receiptKeyCheck(request, env, cfg, state, ctx, peers, entryReplica);
-    const namesStackRelease = peers === null ? undefined : (composeHash: string) => peers.registry.namesStackRelease(composeHash);
-    return serveReceipt(request, { receipts: state.receipts, keysetDigest: state.keysetDigest, followUpMs: cfg.peerFollowUpMs, clock: state.now, persisted, knownKey, ctx, ...(namesStackRelease === undefined ? {} : { namesStackRelease }), evidence: fidesUpstreamsOf(state, env, cfg)?.evidence ?? null }, path.slice(RECEIPTS_PATH.length));
+    return serveReceipt(request, { receipts: state.receipts, keysetDigest: state.keysetDigest, followUpMs: cfg.peerFollowUpMs, clock: state.now, persisted, knownKey, ctx }, path.slice(RECEIPTS_PATH.length));
   }
   if (path.startsWith(SESSIONS_PATH)) {
     if (state.stack !== null) return unmatched(request, cfg, url, path);
@@ -1985,7 +1880,6 @@ async function route(
   // standard APIs itself, on a provider's own API. A relay stack VM has no such route and serves none.
   const endpointRoutes = endpointRoutesOf(state, env, cfg);
   const attestedUpstreams = attestedUpstreamsOf(state, env, cfg);
-  const fidesUpstreams = fidesUpstreamsOf(state, env, cfg);
   const modelPath = served === null && counted === null && listing === null && endpointRoutes !== null ? modelApi(request.method, path) : null;
   // A video create needs the entry's job store; so do a job's retrieve and content (section 2.7), which the entry
   // answers for the jobs that store holds.
@@ -2015,7 +1909,6 @@ async function route(
     ...(peers === null ? {} : { peers }),
     ...endpointRoutesField(endpointRoutes),
     ...(attestedUpstreams === null ? {} : { attestedUpstreams }),
-    ...(fidesUpstreams === null ? {} : { fidesUpstreams: fidesUpstreams.lane }),
     ...(videos === null ? {} : { videos: videos.videos }),
     ...(arrival?.kind === "gray_api" ? { arrival: "gray_api" as const } : {}),
     entryReplica,
@@ -2107,12 +2000,6 @@ function sessionsSummary(state: LaneProcessState): Record<string, unknown> {
   return {};
 }
 
-/** The fides registry's counts and the switch as this boot read it, on an entry with LANE_FIDES_UPSTREAMS on or served. */
-function fidesSummary(state: LaneProcessState): Record<string, unknown> {
-  const fides = fidesRegistries.get(state);
-  return fides === undefined || fides === null ? {} : { fides: { setting: fides.setting, ...fides.registry.summary() } };
-}
-
 /**
  * `GET /v1/aci/entry-refusals`: signed read of this entry's aggregate `(reason, route_class)` refusal breakdown for
  * gray-lane-watch (authenticated with `x-gray-lane-watch`, domain `gray-lane-watch/v1`, verified against the entry's
@@ -2196,8 +2083,6 @@ async function health(
       ...(peers === null ? {} : { peers: peers.registry.summary() }),
       // The outbound-only channel (docs/design/relay-outbound-only.md): counts only, the route is public.
       ...sessionsSummary(state),
-      // fides-cvm/v1 upstreams, counts only, on an entry with LANE_FIDES_UPSTREAMS on (attested-upstream-rollout.md 7.3).
-      ...fidesSummary(state),
       // ER9 as revised: an entry replica's index, origin, role and in-flight count, which the release tool's drain waits on.
       ...(replica === null ? {} : { replica: replica.summary() }),
     },

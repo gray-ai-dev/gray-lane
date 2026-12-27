@@ -15,9 +15,7 @@ import type { ChunkTap } from "../relay.ts";
 import type { KeyRecord, RouteRecord } from "../snapshot.ts";
 import { continuesEarlierResponse, laneContinuationConversation, laneContinuationSealed, laneContinuationUnrecorded, laneSafeLog } from "../lane/hooks.ts";
 import { ExpandedBodyTooLargeError, ResponsesStateTap, SEALED_PAYLOAD_VERSION, expandZeroRetentionContinuation, isInvalidEncryptedContentError, isUnsupportedIncludeEncryptedReasoningError, newContinuationAffinityId, normalizeResponsesInput, openContinuationState, routeEnforcesStoreFalse, sealContinuationState, shouldAddEncryptedReasoningInclude, type CapturedResponsesReply, type ExpandZeroRetentionResult, type SealedResponseState } from "../lane/responses-continuation.ts";
-import { holdJsonParsed, type JsonBodyRefusal, JSON_VALUE_PARSED_BYTES, laneRawBodyCap, LARGE_BODY_RETRY_AFTER_SECONDS, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
-import { warnJsonBodyRejected } from "../lane/bridge-budgets.ts";
-import { jsonTextValues, JsonValueCount, REQUEST_TREES } from "../lane/json-values.ts";
+import { laneRawBodyCap, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import type { Attempt, Answering } from "./types.ts";
 import { type StackRoutesRun, entryPeers, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
@@ -185,29 +183,6 @@ export type TryDecryptSealedResult =
   | { readonly kind: "incomplete"; readonly missingResponse: boolean; readonly missingItem: boolean };
 
 /**
- * Room for the history a continuation opens, in the pool of held JSON's parsed size (lane/body-limits.ts): `admit` counts
- * a state's JSON before it is parsed, `admitText` what the strings of the parsed state hold before they are. Both are
- * false when it has none, and `refusal` says why. What an earlier opening of this request counted is given back first.
- */
-function historyRoom(run: ZdrRun, workspaceId: string): { readonly refusal: () => ApiError | null; readonly admit: (json: Uint8Array) => boolean; readonly admitText: (state: Json) => boolean } {
-  const share = run.answerShare;
-  const onReject = (reason: JsonBodyRefusal): void => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason);
-  let refusal = holdJsonParsed(share, Math.max(0, share.jsonParsedBytes - run.zdr.laneSealedParsedBytes), workspaceId);
-  run.zdr.laneSealedParsedBytes = 0;
-  const add = (values: number): boolean => {
-    const bytes = values * JSON_VALUE_PARSED_BYTES;
-    refusal = holdJsonParsed(share, share.jsonParsedBytes + bytes, workspaceId, undefined, onReject);
-    if (refusal === null) run.zdr.laneSealedParsedBytes += bytes;
-    return refusal === null;
-  };
-  return {
-    refusal: () => refusal,
-    admit: (json) => add(REQUEST_TREES * new JsonValueCount().push(json)),
-    admitText: (state) => add(jsonTextValues(state)),
-  };
-}
-
-/**
  * Attempts to decrypt every `response` and `item` continuation reference in `body` from `sealedHits`.
  * Clears both decrypted maps cleanly when any reference is missing/expired or when decrypted plaintext exceeds
  * `maxExpandedBytes`, so callers never observe partial decrypted state.
@@ -234,7 +209,6 @@ export async function tryDecryptSealedContinuation(
   let hasConversation = false;
   const now = run.deps.clock();
   let decryptedBytes = 0;
-  const room = historyRoom(run, workspaceId);
 
   for (const ref of refs) {
     if (ref.kind === "conversation") {
@@ -253,13 +227,7 @@ export async function tryDecryptSealedContinuation(
       lane.state.continuationKey,
       { workspaceId, kind: ref.kind, referenceHash: hashed.reference },
       hit.sealed,
-      room.admit,
     );
-    if (room.refusal() !== null || (opened !== null && !room.admitText(opened as unknown as Json))) {
-      run.zdr.laneSealedResponses.clear();
-      run.zdr.laneSealedItems.clear();
-      return { kind: "too_large", error: room.refusal()! };
-    }
     if (opened === null) {
       lane.state.continuationCounters?.recordDecryptFailure();
       emitStructuredLog(
@@ -390,7 +358,6 @@ export async function laneDecryptSealedContinuation(
   const maxExpandedBytes =
     records.length > 0 ? Math.max(...records.map((r) => laneZdrBodyLimit(run, r))) : STACK_BODY_MAX_BYTES;
   let decryptedBytes = 0;
-  const room = historyRoom(run, workspaceId);
 
   for (const ref of refs) {
     if (ref.kind === "conversation") continue;
@@ -408,13 +375,7 @@ export async function laneDecryptSealedContinuation(
       lane.state.continuationKey,
       { workspaceId, kind: ref.kind, referenceHash: hashed.reference },
       hit.sealed,
-      room.admit,
     );
-    if (room.refusal() !== null || (opened !== null && !room.admitText(opened as unknown as Json))) {
-      run.zdr.laneSealedResponses.clear();
-      run.zdr.laneSealedItems.clear();
-      return { ok: false, error: room.refusal()! };
-    }
     if (opened === null) {
       if (recordCounters) {
         lane.state.continuationCounters?.recordDecryptFailure();

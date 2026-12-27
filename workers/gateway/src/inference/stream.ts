@@ -5,15 +5,10 @@
  */
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, publicCode, shapeOf } from "@gray/errors";
-import type { EvidenceServiceTier } from "@gray/ledger-keys";
-import { isNitroRouteTier } from "@gray/routing";
-import { routeTierOf } from "@gray/snapshot";
 import type { ClientStream } from "../client.ts";
 import { lanePolicyRefused, laneSafeLog } from "../lane/hooks.ts";
 import { failureNames } from "../lane/run-common.ts";
-import { priorityRouteKind } from "../money.ts";
 import type { Route } from "../routes.ts";
-import type { RouteRecord } from "../snapshot.ts";
 import { endAttempt } from "./attempt.ts";
 import { type HoldRun, releaseHold } from "./hold.ts";
 import { type RecordRun, errorResponse, record } from "./record.ts";
@@ -52,45 +47,7 @@ export function modelHeader(run: StreamRun, headers: Headers): void {
   if (run.admitting.listedModels.length > 0 && run.facts.model !== null) headers.set("x-gray-model", run.facts.model);
 }
 
-/** The response header naming the service tier that served a public request (`standard`, `fast`, `priority`, or `turbo`). */
-export const SERVICE_TIER_HEADER = "x-gray-service-tier";
-
-/**
- * Computes the `x-gray-service-tier` header value for a public 200 response:
- * - Omitted (`null`) on private pools.
- * - On settled buffered responses (`settled = true`): uses the authoritative `run.settlement.servedServiceTier ?? "standard"`.
- * - On streams / unsettled early headers (`settled = false`): reports `"priority"` for dedicated priority routes,
- *   `routeTier` (`"fast" | "priority" | "turbo"`) for dedicated accelerated routes, `"standard"` for standard routes,
- *   and omits (`null`) for native `serviceTiers` routes where upstream may still downgrade in its terminal chunk.
- */
-export function servedTierForHeader(
-  run: Pick<StreamRun, "facts" | "settlement">,
-  route: Pick<RouteRecord, "auth" | "tier" | "tag" | "quote">,
-  settled: boolean,
-): "standard" | EvidenceServiceTier | null {
-  if (run.facts.privatePoolId !== null) return null;
-  if (settled) return run.settlement.servedServiceTier ?? "standard";
-  const pKind = priorityRouteKind(route, run.settlement.pricingFeatures.serviceTier);
-  if (pKind === "dedicated_tier") return "priority";
-  if (pKind === "native_tier") return null;
-  const routeTier = routeTierOf(route);
-  if (isNitroRouteTier(routeTier)) return routeTier;
-  return "standard";
-}
-
-export function serviceTierHeader(
-  run: Pick<StreamRun, "facts" | "settlement">,
-  headers: Headers,
-  route: Pick<RouteRecord, "auth" | "tier" | "tag" | "quote">,
-  settled: boolean,
-): void {
-  const tier = servedTierForHeader(run, route, settled);
-  if (tier !== null) headers.set(SERVICE_TIER_HEADER, tier);
-}
-
-/**
- * The response header naming the private pool that served a request.
- */
+/** The response header naming the private pool that served a request. */
 export const PRIVATE_POOL_HEADER = "x-gray-private-pool";
 
 /**

@@ -1,4 +1,3 @@
-import type { StackClientCoverage, StackClientPolicy, StackRouteClientCoverage } from "./account-clients.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { partitionAcceptedClients } from "@gray/client-apps";
@@ -10,18 +9,14 @@ import { binds, kept, recordFromRow, type CodingAgentRecord, type CodingAgentRow
 import { streamsMedia } from "@gray/control";
 import type { StackRouteAcceptedClientsEntry } from "./accepted-clients.ts";
 import {
-  applyLastLiveRouteGuard,
   evaluateStackCorrelationGuard,
-  isGenuinePassVerification,
   nextRestrictedRouteLapses,
   nextStackCheckReadinessStaleState,
   nextStackCorrelationState,
   routeAvailabilityDownDetails,
   STACK_CHECK_READINESS_MAX_AGE_MS,
-  type RecentProbeReport,
   type RestrictedRouteLapseState,
   type RouteAvailabilityDecision,
-  type RouteAvailabilityEventMeta,
   type RouteAvailabilitySummary,
   type StackCheckReadinessStaleState,
   type StackCheckReadinessStaleTransition,
@@ -45,17 +40,16 @@ import {
   bindingHolds,
   currentPass,
   LATEST_END_DATE,
-  MAX_CONCURRENCY,
   mergeLimits,
   meterShown,
   offerKey,
   parseOfferVersion,
   quotaKey,
   recordBindingHolds,
+  routeTag,
   validTerms,
   type ActiveOffer,
   type DispatchLimits,
-  type OfferTerms,
   type OfferVersion,
   type RouteTag,
 } from "./offers.ts";
@@ -94,16 +88,6 @@ export const SNAPSHOT_FORMAT = 1;
 
 /** The concurrency of a route without an approved price, which only non-production fixtures serve (inference.rs UNQUOTED_CONCURRENCY). */
 export const UNQUOTED_CONCURRENCY = 2;
-
-/**
- * The most requests at once a route takes, as its endpoint root is told: the one owner of the rule. A direct API's is
- * what its offer agrees to, its only limit. A relay stack's is `MAX_CONCURRENCY`, whatever its offer states (owner,
- * 2026-12-26): each of its accounts has a concurrency and windows of its own, which egress enforces before it dials.
- */
-export function effectiveMaxConcurrency(config: Pick<EndpointConfig, "lane">, terms: Pick<OfferTerms, "max_concurrency"> | null): number {
-  if (terms === null) return UNQUOTED_CONCURRENCY;
-  return config.lane?.mode === "stack" ? MAX_CONCURRENCY : terms.max_concurrency;
-}
 
 /**
  * inference.rs `RouteCapabilities`: what serving may send a route. `chat` is what the report verified in every mode
@@ -178,7 +162,7 @@ export interface SnapshotRoute {
   /** Unix seconds: the earlier of the signed snapshot's and the verification's expiry. */
   readonly expires: number;
   readonly offer: ActiveOffer | null;
-  /** The most requests at once the route takes (`effectiveMaxConcurrency`). */
+  /** The concurrency the supplier agreed to: the offer's max_concurrency, or UNQUOTED_CONCURRENCY. */
   readonly maxConcurrency: number;
   readonly capabilities: RouteCapabilities;
   readonly evidenceId: string;
@@ -206,32 +190,18 @@ export interface SnapshotRoute {
    */
   readonly trafficUntilMs?: number;
   /**
-   * Retired (owner, 2026-12-22): all providers on Gray stay anonymous, so `buildSnapshot` never emits `tag` on any
-   * route even when rows exist in `control_provider_handles`. Kept optional on the type only for reading previously
-   * serialized snapshots.
+   * What names the route of a supplier workspace with a public handle beside its model (offers.ts `routeTag`): the
+   * handle and its active offer's quantization, region slug and tier. Absent: the workspace has no handle (it is
+   * anonymous, as every relay is), and always on a lane relay's route.
    */
   readonly tag?: RouteTag;
   /**
-   * Handle-free opt-in route tier from the active offer (`terms.tier`, for example `"fast"` or `"priority"`), emitted
-   * independently of supplier handles and `tag`. Absent for standard untiered routes.
-   */
-  readonly tier?: string;
-  /**
    * True when live availability (`route_performance_hours` failure rule or a failed stack daily check)
-   * currently pauses the route. Excluded from customer traffic, `/v1/models`, and serving catalog
-   * rows when enforced until the next success; kept in `routes` so relay discovery stays intact and pinned model checks
+   * currently marks the route down. Excluded from customer traffic, `/v1/models`, and serving catalog
+   * rows until the next success; kept in `routes` so relay discovery stays intact and pinned model checks
    * can still probe recovery.
    */
   readonly availabilityDown?: true;
-  /**
-   * True whenever live availability judged the route failing (whether paused via `availabilityDown`,
-   * kept online by Rule 1 as the last live route, or kept online by Rule 2.1 as an unprobed binding;
-   * cleared when suppressed by N1 mass-outage correlation). `GatewayRouteRecord` carries it only for a route kept
-   * online while enforcement is on, for the price floor alone (routing stays governed strictly by `availabilityDown`);
-   * public uptime (`route_uptime_public_v2`),
-   * `collectHealthyPartnerRelays`, and `flagshipCounts` still observe the route as failing.
-   */
-  readonly availabilityFailing?: true;
   /**
    * True when the route's model check stands adverse (`not_model` or `mixed`, @gray/model-check `heldFromCustomers`)
    * by the closed-hour rule the public catalog reads (`withModelCheckHolds`). The gateway sends it no customer request,
@@ -278,7 +248,7 @@ export interface CapacityQuotaLimits {
   readonly tokensPerMinute: number | null;
 }
 
-/** One capacity key with the most requests at once it takes (`effectiveMaxConcurrency`); `enabled` while a current pass covers its mapping (inference.rs refresh: CapacityState). */
+/** One capacity key with its agreed concurrency; `enabled` while a current pass covers its mapping (inference.rs refresh: CapacityState). */
 export interface SnapshotCapacity {
   readonly capacityKey: string;
   readonly endpointId: string;
@@ -372,12 +342,6 @@ export interface SnapshotContent {
   readonly workspaces: readonly SnapshotWorkspace[];
   /** Each workspace's stated routing default (stored JSON the gateway parses). */
   readonly routingDefaults: readonly { readonly workspaceId: string; readonly routing: string }[];
-  /**
-   * The workspace-limit bucket of each published text model, by model id (@gray/config `MODEL_LIMIT_BUCKETS`): the one
-   * table the gateway and the entries read an admission's bucket from. Absent from a snapshot of a release before it, and
-   * a model it does not list has no bucket.
-   */
-  readonly limitBuckets?: Readonly<Record<string, string>>;
   /** Every reference naming a registered endpoint, published or not (routing::registered_refs). */
   readonly registered: readonly string[];
   /**
@@ -460,15 +424,16 @@ export interface SnapshotContent {
    */
   readonly modelCheckKeys?: readonly SnapshotModelCheckKey[];
   /**
-   * Retired (owner, 2026-12-22): all providers on Gray stay anonymous, so `buildSnapshot` never emits `handles` even
-   * when rows exist in `control_provider_handles`. Kept optional on the type only for reading previously serialized
-   * snapshots.
+   * Every registered public handle with the supplier workspace that holds it (control_provider_handles), whether or
+   * not a route of it is published: a tag's first segment names a workspace through it. Absent while no workspace
+   * has a handle, and in a snapshot stored before handles: such a snapshot is the bytes it was.
    */
   readonly handles?: Readonly<Record<string, string>>;
   /**
-   * Retired (owner, 2026-12-22): all providers on Gray stay anonymous, so `buildSnapshot` never emits `names` even
-   * when legacy rows in `control_provider_handles` have `show_name = true`. Kept optional on the type only for
-   * reading previously serialized snapshots.
+   * The handle of every supplier workspace that chose to be named on the Models page (control_provider_handles
+   * `show_name`, owner 2026-11-18), by workspace id: the public catalog lists it as each of its routes' `name`
+   * (inference.rs `Snapshot.names`). Absent while no workspace chose it, and in a snapshot stored before: such a
+   * snapshot is the bytes it was.
    */
   readonly names?: Readonly<Record<string, string>>;
   /**
@@ -492,8 +457,6 @@ export interface SnapshotContent {
   readonly poolRoutes?: readonly SnapshotRoute[];
   /** The capacities of `poolRoutes`' endpoints, kept apart from `capacities` for the same reason. Absent while none. */
   readonly poolCapacities?: readonly SnapshotCapacity[];
-  /** Which clients the routes of a relay with lists on its accounts may be sent (account-clients.ts); absent while no relay has one. */
-  readonly stackRouteClientCoverage?: StackClientCoverage;
 }
 
 /**
@@ -501,10 +464,10 @@ export interface SnapshotContent {
  * snapshot-budget.ts `pruneLaneUnusedSnapshotFields`), an explicit allowlist: `keep` passes it as stored; `empty`
  * passes the field with no content (`[]`, or null for `translation`), which every lane view discards
  * (`gatewayView(snapshot, "lane")`); `opt_in` passes it only to a read that asks for it under the bridge's own rules;
- * `entry` passes it to a Gray-operated entry's key alone, never to a relay's VM; `drop` never passes it. A field the bridge does not find here is dropped, and the mapped type makes adding a field to
+ * `drop` never passes it. A field the bridge does not find here is dropped, and the mapped type makes adding a field to
  * `Snapshot` without a rule here a type error: a new field reaches no lane until someone says it should.
  */
-export type LaneSnapshotFieldRule = "keep" | "empty" | "opt_in" | "entry" | "drop";
+export type LaneSnapshotFieldRule = "keep" | "empty" | "opt_in" | "drop";
 
 export const LANE_SNAPSHOT_FIELD_RULES: { readonly [K in keyof Required<Snapshot>]: LaneSnapshotFieldRule } = Object.freeze({
   format: "keep",
@@ -519,7 +482,6 @@ export const LANE_SNAPSHOT_FIELD_RULES: { readonly [K in keyof Required<Snapshot
   preferencesLoaded: "keep",
   workspaces: "keep",
   routingDefaults: "keep",
-  limitBuckets: "keep",
   registered: "keep",
   mapped: "keep",
   translation: "empty",
@@ -538,7 +500,6 @@ export const LANE_SNAPSHOT_FIELD_RULES: { readonly [K in keyof Required<Snapshot
   privatePools: "opt_in",
   poolRoutes: "opt_in",
   poolCapacities: "drop",
-  stackRouteClientCoverage: "entry",
   version: "keep",
   digest: "keep",
   builtAt: "keep",
@@ -752,28 +713,7 @@ export interface StackCheckReadiness {
   readonly updatedAtMs: number;
 }
 
-/** One active route binding key passed to `recentProbeReports` / `bindingPassedChecks`. */
-export interface RouteBindingQuery {
-  readonly endpointId: string;
-  readonly generation: number;
-  readonly fingerprint: string;
-  readonly model: string;
-  readonly protocol: Protocol;
-}
-
-/** Per-rebuild availability evaluation report passed back to `ConfigDO` for Ops alerting & dark observe logs. */
-export interface SnapshotAvailabilityReport {
-  /** Public routes currently marked `availabilityDown: true` after N1 correlation guard and Rule 1 last-live guard. */
-  readonly pausedRoutes: readonly RouteAvailabilityEventMeta[];
-  /** Public routes held live by Rule 1 because pausing them would leave `(model, protocol)` with zero live routes. */
-  readonly heldLastLive: readonly RouteAvailabilityEventMeta[];
-  /** Public routes that tripped Trigger A/B/check while their current binding had never passed a genuine Gray check (Rule 2.1). */
-  readonly unprobedRoutes: readonly RouteAvailabilityEventMeta[];
-  /** Metadata for every route that tripped availability before Rule 1 (used if `ConfigDO` re-applies Rule 1 after `withModelCheckHolds`). */
-  readonly downMetaByCapacityKey: ReadonlyMap<string, Pick<RouteAvailabilityEventMeta, "firstProblemMs" | "reason">>;
-}
-
-/** Optional correlation-guard, readiness-staleness, and Rule 1/2/4 availability hooks passed to `buildSnapshot` by `ConfigDO`. */
+/** Optional correlation-guard & readiness-staleness state and attempt-code validator passed to `buildSnapshot` by `ConfigDO`. */
 export interface StackCorrelationOptions {
   /** Persisted `ConfigDO` incident state from previous rebuilds (`null` when no incident is active). */
   readonly previousState?: StackMassUnavailableState | null;
@@ -791,12 +731,6 @@ export interface StackCorrelationOptions {
   readonly previousRestrictedLapses?: ReadonlyMap<string, RestrictedRouteLapseState>;
   /** Called with the updated per-route lapse anchors once all restricted routes have been evaluated (B3). */
   readonly onRestrictedLapsesChange?: (next: ReadonlyMap<string, RestrictedRouteLapseState>) => void;
-  /** True when ConfigDO's `ENTRY_TRANSLATION` is `"off"` (used by Rule 1 last-live-route guard). */
-  readonly entryTranslationOff?: boolean;
-  /** Optional main-gateway translation policy predicate for Rule 1 last-live-route guard. */
-  readonly canTranslate?: (model: string, client: Protocol, upstream: Protocol) => boolean;
-  /** Called with the post-N1, post-Rule-1, post-Rule-2.1 availability evaluation report. */
-  readonly onAvailabilityReport?: (report: SnapshotAvailabilityReport) => void;
 }
 
 export interface SnapshotReader {
@@ -859,12 +793,6 @@ export interface SnapshotReader {
   stackRouteAcceptedClients?(
     relayIds: readonly string[],
   ): Promise<ReadonlyMap<string, StackRouteAcceptedClientsEntry | readonly string[]>>;
-  /**
-   * The clients of the routes of every relay with a list on an account (@gray/lane-wire/stack-supply
-   * `readStackClientPolicy`): they replace `stackRouteAcceptedClients`' for that relay's routes. A reader without it, or a
-   * relay it does not name: as before.
-   */
-  stackClientPolicy?(relayIds: readonly string[], nowMs: number): Promise<StackClientPolicy>;
   /** Every registered public handle and its workspace (control_provider_handles); a reader without it reads none. */
   handles?(): Promise<readonly { readonly handle: string; readonly workspace_id: string; readonly show_name?: boolean }[]>;
   /**
@@ -896,18 +824,6 @@ export interface SnapshotReader {
    * falls back to the single latest row per binding from `registry()`.
    */
   recentVerifications?(endpointIds: readonly string[]): Promise<readonly StoredVerification[]>;
-  /**
-   * Up to 6 newest `control_probe_reports` summaries per active binding (`RECENT_PROBE_REPORTS_SQL`),
-   * keyed by `${endpointId}\u0000${model}\u0000${protocol}\u0000${generation}\u0000${fingerprint}`,
-   * for Trigger B (4 consecutive inconclusive probes >= 30m) and Rule 2.3 (`ws = 1` confirming check).
-   */
-  recentProbeReports?(bindings: readonly RouteBindingQuery[]): Promise<ReadonlyMap<string, readonly RecentProbeReport[]>>;
-  /**
-   * Set of binding keys (`${endpointId}\u0000${model}\u0000${protocol}\u0000${generation}\u0000${fingerprint}`)
-   * that have ever passed a genuine Gray check in `control_verifications` (`BINDING_HAS_PASSED_CHECK_SQL`, Rule 2.1).
-   * When omitted (minimal unit-test mocks), Rule 2.1 does not suppress pausing.
-   */
-  bindingPassedChecks?(bindings: readonly RouteBindingQuery[]): Promise<ReadonlySet<string>>;
   /**
    * Latest stack-check readiness published by `MaintenanceDO` (`lane_stack_check_readiness`, N2 + R1).
    * An omitted method (minimal unit-test readers) treats stack checks as ready. A missing row (`null`) or stale
@@ -1265,78 +1181,6 @@ export const LATEST_ENDPOINT_VERIFICATIONS_SQL = latestVerificationsSql("unnest(
 
 /** Up to 4 newest verification rows per binding (newest-first) for the endpoints `$1` lists (a text array). */
 export const RECENT_ENDPOINT_VERIFICATIONS_SQL = latestVerificationsSql("unnest($1::text[]) AS e(id)", ",b.m AS model,b.p AS protocol", 4);
-
-/**
- * Up to 6 newest `control_probe_reports` rows per active route binding (`control_probe_reports_binding` index):
- * parameters are parallel arrays `($1 endpoint_id, $2 generation, $3 fingerprint, $4 model, $5 protocol)` where
- * `$5` holds unquoted `@gray/protocol` names (matched to `control_probe_reports.protocol` JSON-string column).
- */
-/**
- * Lightweight 0.4ms watermark query for `ConfigDO` steady-state caching (`control_probe_reports` &
- * `control_verifications`): uses backward index-only scans on `control_probe_reports_rowid_key` and
- * `control_verifications_rowid_key`, plus per-endpoint `control_probe_reports_endpoint_latest`.
- */
-export const AVAILABILITY_PROBES_WATERMARK_SQL =
-  "SELECT " +
-  "COALESCE((SELECT MAX(rowid) FROM control_probe_reports),0)::BIGINT AS probe_max_rowid," +
-  "COALESCE((SELECT MAX(m) FROM unnest($1::text[]) AS e(id) " +
-  "LEFT JOIN LATERAL (SELECT p.checked_ms AS m FROM control_probe_reports p WHERE p.endpoint_id=e.id ORDER BY p.checked_ms DESC LIMIT 1) t ON true),0)::BIGINT AS probe_max_checked_ms," +
-  "COALESCE((SELECT MAX(rowid) FROM control_verifications),0)::BIGINT AS ver_max_rowid";
-
-/**
- * Up to 6 newest `control_probe_reports` summary fields per active route binding (Trigger B & Rule 2.3):
- * extracts ONLY `status`, `evaluator_version`, and `inconclusive_codes` directly in SQL (never pulling
- * multi-KB `signed_report` JSON blobs over Hyperdrive), using `control_probe_reports_binding`.
- */
-export const RECENT_PROBE_REPORTS_SQL =
-  "SELECT b.endpoint_id,b.model,b.protocol,b.generation,b.fingerprint,r.checked_ms,r.status,r.evaluator_version,r.inconclusive_codes " +
-  "FROM unnest($1::text[],$2::bigint[],$3::text[],$4::text[],$5::text[]) WITH ORDINALITY AS b(endpoint_id,generation,fingerprint,model,protocol,ord) " +
-  "CROSS JOIN LATERAL (" +
-  "SELECT p.checked_ms," +
-  "(doc.j #>> '{report,router_evidence,status}') AS status," +
-  "COALESCE(NULLIF(doc.j #>> '{report,evaluator_version}',''),NULLIF(doc.j #>> '{report,router_evidence,evaluator_version}',''),'') AS evaluator_version," +
-  "CASE WHEN (doc.j #>> '{report,router_evidence,status}')='inconclusive' THEN " +
-  "ARRAY(SELECT DISTINCT c->>'code' FROM jsonb_array_elements(" +
-  "CASE WHEN jsonb_typeof(doc.j #> '{report,checks}')='array' THEN doc.j #> '{report,checks}' ELSE '[]'::jsonb END" +
-  ") AS c WHERE c->>'status'='inconclusive' AND COALESCE(c->>'code','')<>'') " +
-  "ELSE ARRAY[]::text[] END AS inconclusive_codes " +
-  "FROM (SELECT p.checked_ms,p.rowid,p.signed_report FROM control_probe_reports p " +
-  "WHERE p.endpoint_id=b.endpoint_id AND p.model=b.model AND p.protocol=('\"' || b.protocol || '\"') " +
-  "AND p.generation=b.generation AND p.fingerprint=b.fingerprint " +
-  "ORDER BY p.checked_ms DESC,p.rowid DESC LIMIT 6) p " +
-  "CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(p.signed_report,'jsonb') THEN p.signed_report::jsonb END AS j) doc" +
-  ") r ORDER BY b.ord,r.checked_ms DESC";
-
-/**
- * Current route bindings that have at least one genuine passing check in `control_verifications` (Rule 2.1),
- * explicitly excluding `operational-withdrawal-v1/*`, `master-key-rotation-v1/*`, `inconclusive-hold-v1/*`,
- * `traffic-renewal-v1/*`, `budget-deferral-v1/*`, and `account-block-deferral-v1/*` (exact parity with
- * `isGenuinePassVerification`). Uses `CROSS JOIN LATERAL (... LIMIT 1)` so PostgreSQL drives an Index Scan
- * on `control_verification_pair_latest` instead of a full-table Parallel Seq Scan.
- */
-export const BINDING_HAS_PASSED_CHECK_SQL =
-  "SELECT b.endpoint_id,b.model,b.protocol,b.generation,b.fingerprint " +
-  "FROM unnest($1::text[],$2::bigint[],$3::text[],$4::text[],$5::text[]) AS b(endpoint_id,generation,fingerprint,model,protocol) " +
-  "CROSS JOIN LATERAL (" +
-  "SELECT 1 FROM control_verifications v " +
-  "WHERE v.endpoint_id=b.endpoint_id " +
-  "AND ((v.record::jsonb #>> '{model}'))=b.model " +
-  "AND ((v.record::jsonb #>> '{protocol}'))=b.protocol " +
-  "AND ((v.record::jsonb #>> '{credential_generation}')::BIGINT)=b.generation " +
-  "AND ((v.record::jsonb #>> '{config_fingerprint}'))=b.fingerprint " +
-  "AND (v.record::jsonb ->> 'outcome')='pass' " +
-  "AND COALESCE(v.record::jsonb ->> 'evaluator_version','') NOT LIKE 'operational-withdrawal-v1/%' " +
-  "AND COALESCE(v.record::jsonb ->> 'evaluator_version','') NOT LIKE 'master-key-rotation-v1/%' " +
-  "AND COALESCE(v.record::jsonb ->> 'evaluator_version','') NOT LIKE 'inconclusive-hold-v1/%' " +
-  "AND COALESCE(v.record::jsonb ->> 'evaluator_version','') NOT LIKE 'traffic-renewal-v1/%' " +
-  "AND COALESCE(v.record::jsonb ->> 'evaluator_version','') NOT LIKE 'budget-deferral-v1/%' " +
-  "AND COALESCE(v.record::jsonb ->> 'evaluator_version','') NOT LIKE 'account-block-deferral-v1/%' " +
-  "ORDER BY ((v.record::jsonb #>> '{checked_at}')::BIGINT) DESC LIMIT 1" +
-  ") hit";
-
-/** Stable binding key for `recentProbeReports` and `bindingPassedChecks`. */
-export const routeBindingKey = (endpointId: string, model: string, protocol: Protocol, generation: number, fingerprint: string): string =>
-  `${endpointId}\u0000${model}\u0000${protocol}\u0000${generation}\u0000${fingerprint}`;
 
 /** `gateway_registry`'s evidence: the newest record per (endpoint, model, protocol), of the endpoint as it is now. */
 export function latestEvidence(records: readonly VerificationRecord[], endpoints: readonly ProviderEndpoint[]): VerificationRecord[] {
@@ -1902,13 +1746,14 @@ export async function buildSnapshot(
   const { authRevision, keys, workspaces: workspaceRows, preferences, routingDefaults, contentRecipients: recipients, nowMs } = await buildSnapshotAuth(reader, now, onSkip);
   const at = Math.floor(nowMs / 1000);
 
-  const [read, reservedRows, rawRegistered, rawOffers, translation, replayKey] = await Promise.all([
+  const [read, reservedRows, rawRegistered, rawOffers, rawHandles, translation, replayKey] = await Promise.all([
     reader.registry(),
     // The reserved endpoints (`poolRoutes`): built as every other route is, then kept out of every public field. An id the
     // public registry returns too is a reader fault: it is reserved, never public (fail closed).
     reader.reservedEndpoints === undefined ? Promise.resolve([]) : reader.reservedEndpoints(),
     reader.registeredEndpoints(),
     reader.offers(),
+    reader.handles === undefined ? Promise.resolve([]) : reader.handles(),
     reader.translationPolicy(),
     reader.replayKey === undefined ? Promise.resolve(null) : reader.replayKey(),
   ]);
@@ -1940,26 +1785,22 @@ export async function buildSnapshot(
   const stackRelays = [...new Set(endpoints.flatMap((e) => (e.config.lane?.mode === "stack" ? [e.config.lane.relay_id] : [])))].sort(byText);
   const provenIds = evidence.filter((v) => v.outcome === "pass" && v.expires_at > at).map((v) => v.id);
   const workspaces = [...new Set(endpoints.map((e) => e.workspace_id))].sort(byText);
-  const [deployments, routeAcceptedClients, covered, clientPolicy, provenReportRows, signedSnapshotRows] = await Promise.all([
+  const [deployments, routeAcceptedClients, covered, provenReportRows, signedSnapshotRows] = await Promise.all([
     stackRelays.length > 0 && reader.stackDeployments ? reader.stackDeployments(stackRelays) : Promise.resolve(null),
     stackRelays.length > 0 && reader.stackRouteAcceptedClients
       ? reader.stackRouteAcceptedClients(stackRelays)
       : Promise.resolve(new Map<string, StackRouteAcceptedClientsEntry | readonly string[]>()),
     stackRelays.length > 0 && reader.stackCoverage ? reader.stackCoverage(stackRelays, nowMs) : Promise.resolve(null),
-    stackRelays.length > 0 && reader.stackClientPolicy ? reader.stackClientPolicy(stackRelays, nowMs) : Promise.resolve(null),
     provenIds.length > 0 ? reader.probeReports(provenIds) : Promise.resolve([]),
     workspaces.length > 0 ? reader.signedSnapshots(workspaces) : Promise.resolve([]),
   ]);
   const deploymentOf = (relayId: string): StackDeploymentStanding => (deployments === null ? "serving" : (deployments.get(relayId) ?? "gone"));
-  const clientCoverage: Record<string, StackRouteClientCoverage> = {};
   const resolvedAcceptedClients = new Map<string, { readonly acceptedClients?: readonly string[]; readonly effectiveAtMs: number | null }>();
   for (const e of endpoints) {
     if (e.config.lane?.mode !== "stack") continue;
     for (const m of e.config.mappings) {
       const key = offerKey(e.id, m.requested_model, m.protocol);
-      const byAccounts = clientPolicy?.route({ relayId: e.config.lane.relay_id, endpointId: e.id, baseUrl: e.config.base_url, requestedModel: m.requested_model, upstreamModel: m.upstream_model, protocol: m.protocol }) ?? null;
-      if (byAccounts !== null) clientCoverage[key] = { live: byAccounts.live, unupgradedAdmits: byAccounts.unupgradedAdmits };
-      const raw = byAccounts === null ? routeAcceptedClients.get(key) : byAccounts.configured === null ? undefined : { acceptedClients: byAccounts.configured, unknownClients: [], effectiveAtMs: byAccounts.effectiveAtMs };
+      const raw = routeAcceptedClients.get(key);
       if (raw === undefined) continue;
       const rawValues = "acceptedClients" in raw ? [...raw.acceptedClients, ...raw.unknownClients] : raw;
       const effectiveAtMs = "acceptedClients" in raw ? raw.effectiveAtMs : null;
@@ -1970,14 +1811,13 @@ export async function buildSnapshot(
             e.id,
             e.workspace_id,
             "unknown_accepted_clients",
-            `${valid.length > 0 ? "dropped" : "kept, as the list has no other,"} unknown accepted_clients for ${m.requested_model} (${m.protocol}): ${unknown.join(", ")}`,
+            `dropped unknown accepted_clients for ${m.requested_model} (${m.protocol}): ${unknown.join(", ")}`,
           ),
         );
       }
-      // A list whose every id is unknown to this release (saved by a newer console) keeps them: dropped, it would leave the
-      // route without a list, which is open to every client.
-      const listed = valid.length > 0 ? valid : unknown;
-      if (listed.length > 0) resolvedAcceptedClients.set(key, { acceptedClients: listed, effectiveAtMs });
+      if (valid.length > 0) {
+        resolvedAcceptedClients.set(key, { acceptedClients: valid, effectiveAtMs });
+      }
     }
   }
   const acceptedClientsEntryOf = (
@@ -2061,7 +1901,7 @@ export async function buildSnapshot(
         endpointId: e.id,
         model: m.requested_model,
         protocol: m.protocol,
-        maxConcurrency: effectiveMaxConcurrency(e.config, quote?.terms ?? null),
+        maxConcurrency: quote ? quote.terms.max_concurrency : UNQUOTED_CONCURRENCY,
         // A lane relay is enabled by its approved offer (and for a stack relay, a live deployment and covering
         // account) while its model is not vendor-retired; a direct endpoint by a current pass (inference.rs refresh: CapacityState).
         enabled: e.config.auth === "lane_relay" ? !laneRetired(e, m) && quote !== null && stackLive(e, m) : routePass(e, m, evidence, at) !== undefined,
@@ -2097,7 +1937,9 @@ export async function buildSnapshot(
   }
   const earlier = [...new Set([...standing.values()].map((found) => found.pass.id))].filter((id) => !provenIds.includes(id));
 
-  // Providers on Gray are anonymous (owner, 2026-12-22): snapshots never carry `handles`, `names`, or per-route `tag`.
+  // The public handles: a route of a workspace that holds one is tagged, and the snapshot carries them all.
+  const handleRows = [...rawHandles].sort((a, b) => byText(a.handle, b.handle));
+  const handleOf = new Map(handleRows.map((r) => [r.workspace_id, r.handle]));
   const hasPublishedStack = published.some(({ e }) => e.config.lane?.mode === "stack");
   const correlationOptions: StackCorrelationOptions =
     typeof stackCorrelation === "function"
@@ -2113,29 +1955,9 @@ export async function buildSnapshot(
     correlationOptions.previousRestrictedLapses !== undefined || correlationOptions.onRestrictedLapsesChange !== undefined;
   const previousRestrictedLapses = correlationOptions.previousRestrictedLapses ?? new Map<string, RestrictedRouteLapseState>();
 
-  const publishedBindings: RouteBindingQuery[] = [];
-  const seenPublishedBinding = new Set<string>();
-  for (const { e } of published) {
-    for (const m of e.config.mappings) {
-      const key = offerKey(e.id, m.requested_model, m.protocol);
-      if (quoteOf.get(key) === null || quoteOf.get(key) === undefined) continue;
-      const bKey = routeBindingKey(e.id, m.requested_model, m.protocol, e.credential_generation, e.config_fingerprint);
-      if (seenPublishedBinding.has(bKey)) continue;
-      seenPublishedBinding.add(bKey);
-      publishedBindings.push({
-        endpointId: e.id,
-        generation: e.credential_generation,
-        fingerprint: e.config_fingerprint,
-        model: m.requested_model,
-        protocol: m.protocol,
-      });
-    }
-  }
-  const hasPassedCheckReader = reader.bindingPassedChecks !== undefined;
-
   // Pipeline the independent pure-SELECT queries; `decliningRoutes` runs alone afterward because `readDeclineRuns`
   // uses SAVEPOINT / SET LOCAL on the same transaction connection.
-  const [credentialRows, earlierReportRows, traffic, stackReadiness, routeAvailability, rawRecent, recentProbesByBinding, passedBindings, hostEligibility] = await Promise.all([
+  const [credentialRows, earlierReportRows, traffic, stackReadiness, routeAvailability, rawRecent, hostEligibility] = await Promise.all([
     published.length > 0
       ? reader.credentials(published.map(({ e }) => ({ workspace: e.workspace_id, endpoint: e.id, generation: e.credential_generation })))
       : Promise.resolve([]),
@@ -2148,12 +1970,6 @@ export async function buildSnapshot(
     publishedEndpointIds.length > 0 && reader.recentVerifications
       ? reader.recentVerifications(publishedEndpointIds)
       : Promise.resolve([] as readonly { readonly endpoint_id: string; readonly record: string }[]),
-    publishedBindings.length > 0 && reader.recentProbeReports
-      ? reader.recentProbeReports(publishedBindings)
-      : Promise.resolve(new Map<string, readonly RecentProbeReport[]>()),
-    publishedBindings.length > 0 && reader.bindingPassedChecks
-      ? reader.bindingPassedChecks(publishedBindings)
-      : Promise.resolve(new Set<string>()),
     publishedEndpointIds.length > 0 && reader.hostEligibility
       ? reader.hostEligibility(publishedEndpointIds)
       : Promise.resolve(new Map<string, HostEligibility>()),
@@ -2215,12 +2031,10 @@ export async function buildSnapshot(
     if (list === undefined) recentBindingEvidence.set(bKey, [parsed]);
     else list.push(parsed);
   }
-  let routes: SnapshotRoute[] = [];
+  const routes: SnapshotRoute[] = [];
   const activeStackRelays = new Set<string>();
   let totalActiveStackRoutes = 0;
   const trippedStackRoutes: StackCorrelationCandidate[] = [];
-  const downMetaByCapacityKey = new Map<string, Pick<RouteAvailabilityEventMeta, "firstProblemMs" | "reason">>();
-  const unprobedRoutes: RouteAvailabilityEventMeta[] = [];
   for (const { e, snapshot } of published) {
     const deployment = e.config.lane?.mode === "stack" ? deploymentOf(e.config.lane.relay_id) : "serving";
     if (deployment === "gone") continue;
@@ -2250,53 +2064,26 @@ export async function buildSnapshot(
       const acceptedClients = acceptedEntry?.acceptedClients;
       const retired = laneRetired(e, m);
       const uncovered = retired || !stackLive(e, m);
-      const bKey = routeBindingKey(e.id, m.requested_model, m.protocol, e.credential_generation, e.config_fingerprint);
+      const bKey = `${e.id}\u0000${m.requested_model}\u0000${m.protocol}\u0000${e.credential_generation}\u0000${e.config_fingerprint}`;
       const latestV = latestBindingEvidence.get(bKey);
       const recentV = recentBindingEvidence.get(bKey);
-      const recentProbes = recentProbesByBinding.get(bKey);
-      const bindingHasPassedCheck = hasPassedCheckReader
-        ? passedBindings.has(bKey) ||
-          (latestV !== undefined && isGenuinePassVerification(latestV)) ||
-          (recentV !== undefined && recentV.some((rv) => isGenuinePassVerification(rv))) ||
-          (v !== undefined && isGenuinePassVerification(v))
-        : undefined;
-      const decision: RouteAvailabilityDecision =
+      const decision =
         retired || (stack && stackChecksUnavailable)
           ? { down: false as const, firstProblemMs: null, trippedAtMs: null, reason: null }
           : routeAvailabilityDownDetails({
               summary: routeAvailability.get(key),
               latestVerification: latestV,
               ...(recentV === undefined ? {} : { recentVerifications: recentV }),
-              ...(recentProbes === undefined || recentProbes.length === 0 ? {} : { recentProbeReports: recentProbes }),
-              ...(bindingHasPassedCheck === undefined ? {} : { bindingHasPassedCheck }),
               stack,
               nowMs,
               ...(acceptedClients === undefined ? {} : { restricted: true }),
               ...(correlationOptions.isAttemptCode === undefined ? {} : { isAttemptCode: correlationOptions.isAttemptCode }),
             });
       const availabilityDown = decision.down;
-      const availabilityFailing = decision.down || decision.unprobedAlert === true;
-      if (trackRestrictedLapses && !retired && acceptedClients !== undefined && bindingHasPassedCheck !== false) {
+      if (trackRestrictedLapses && !retired && acceptedClients !== undefined) {
         restrictedEvaluated.push({ key, summary: routeAvailability.get(key), decision });
       }
       const capKey = capacityKey(e.id, m.requested_model, m.protocol);
-      if (decision.down && decision.reason !== null) {
-        downMetaByCapacityKey.set(capKey, {
-          firstProblemMs: decision.firstProblemMs ?? decision.trippedAtMs ?? nowMs,
-          reason: decision.reason,
-        });
-      }
-      if (decision.unprobedAlert === true && !uncovered && !reserved(e.id) && quote !== null) {
-        unprobedRoutes.push({
-          capacityKey: capKey,
-          endpointId: e.id,
-          workspaceId: e.workspace_id,
-          model: m.requested_model,
-          protocol: m.protocol,
-          reason: decision.reason ?? "traffic",
-          firstProblemMs: decision.firstProblemMs ?? decision.trippedAtMs ?? nowMs,
-        });
-      }
       if (stack && !uncovered && e.config.lane !== null) {
         activeStackRelays.add(e.config.lane.relay_id);
         totalActiveStackRoutes += 1;
@@ -2334,7 +2121,7 @@ export async function buildSnapshot(
         expires,
         ...(observation ? { stackSupplyObservation: observation } : {}),
         offer: quote,
-        maxConcurrency: effectiveMaxConcurrency(e.config, quote?.terms ?? null),
+        maxConcurrency: quote ? quote.terms.max_concurrency : UNQUOTED_CONCURRENCY,
         capabilities,
         evidenceId: lane ? "" : v!.id,
         behavioralScore: null,
@@ -2343,9 +2130,8 @@ export async function buildSnapshot(
         // A lane relay has no verification, so nothing it proved is being checked again.
         ...((recovering) => (recovering === null ? {} : { recovering }))(lane ? null : routeRecovering(e, m.protocol, v!, proofs.get(v!.id), nowMs)),
         ...(uncovered ? { trafficUntilMs: STACK_UNCOVERED_TRAFFIC_UNTIL_MS } : trafficUntilMs === undefined ? {} : { trafficUntilMs }),
-        ...(quote?.terms.tier == null ? {} : { tier: quote.terms.tier }),
+        ...((tag) => (tag === null ? {} : { tag }))(routeTag(handleOf.get(e.workspace_id) ?? null, lane, quote?.terms ?? null)),
         ...(availabilityDown ? { availabilityDown: true as const } : {}),
-        ...(availabilityFailing ? { availabilityFailing: true as const } : {}),
         ...((since) => (since === undefined ? {} : { decliningSinceMs: since }))(decliningRoutes.get(declineRunKey(e.id, m.requested_model, m.protocol))),
         ...(stackVerified ? { stackVerified: true as const } : {}),
         ...(acceptedClients === undefined ? {} : { acceptedClients }),
@@ -2382,49 +2168,10 @@ export async function buildSnapshot(
         r.availabilityDown === true &&
         correlationTransition.suppressedRouteKeys.has(r.capacityKey)
       ) {
-        const { availabilityDown: _suppressed, availabilityFailing: _suppressedFail, ...rest } = r;
+        const { availabilityDown: _suppressed, ...rest } = r;
         routes[i] = rest;
-        downMetaByCapacityKey.delete(r.capacityKey);
       }
     }
-  }
-
-  // Rule 1 atomic per-(scope, model) last-live-route guard: pause a down route only when a healthy route can answer
-  // its API natively or by translation (evaluated independently for public supply and each private pool).
-  // Held-live routes keep `availabilityFailing: true` for uptime/partner/flagship visibility while stripping
-  // `availabilityDown` so routing keeps them online, and are surfaced in `heldLastLive` for Ops alerting.
-  const canTranslate = correlationOptions.canTranslate ?? translationPolicyMatcher(translation);
-  const lastLive = applyLastLiveRouteGuard(routes, {
-    nowMs,
-    metaByCapacityKey: downMetaByCapacityKey,
-    ...(correlationOptions.entryTranslationOff === undefined ? {} : { entryTranslationOff: correlationOptions.entryTranslationOff }),
-    ...(canTranslate === undefined ? {} : { canTranslate }),
-    ...(reservedFor.size === 0 ? {} : { reservedForByEndpoint: reservedFor }),
-  });
-  routes = lastLive.routes;
-  if (correlationOptions.onAvailabilityReport !== undefined) {
-    const pausedRoutes: RouteAvailabilityEventMeta[] = [];
-    for (const r of routes) {
-      if (r.availabilityDown !== true || stackRouteNamesOnly(r) || reserved(r.endpointId) || r.offer === null) continue;
-      const meta = downMetaByCapacityKey.get(r.capacityKey);
-      const missingCaps = lastLive.pausedMissingCapabilities.get(r.capacityKey);
-      pausedRoutes.push({
-        capacityKey: r.capacityKey,
-        endpointId: r.endpointId,
-        workspaceId: r.workspaceId,
-        model: r.mapping.requested_model,
-        protocol: r.mapping.protocol,
-        reason: meta?.reason ?? "traffic",
-        firstProblemMs: meta?.firstProblemMs ?? nowMs,
-        ...(missingCaps === undefined || missingCaps.length === 0 ? {} : { missingCapabilities: missingCaps }),
-      });
-    }
-    correlationOptions.onAvailabilityReport({
-      pausedRoutes,
-      heldLastLive: lastLive.heldLive,
-      unprobedRoutes,
-      downMetaByCapacityKey,
-    });
   }
 
 
@@ -2482,6 +2229,10 @@ export async function buildSnapshot(
     contentRecipients: recipients,
     ...(models === undefined ? {} : { modelFacts: models.facts, modelLimits: models.limits }),
     ...(reference === undefined || reference.largestWindow === null ? {} : { largestWindow: reference.largestWindow }),
+    ...(handleRows.length === 0 ? {} : { handles: Object.fromEntries(handleRows.map((r) => [r.handle, r.workspace_id])) }),
+    ...((named) => (named.length === 0 ? {} : { names: Object.fromEntries(named.map((r) => [r.workspace_id, r.handle])) }))(
+      handleRows.filter((r) => r.show_name === true).sort((a, b) => byText(a.workspace_id, b.workspace_id)),
+    ),
     // Step 1 (P1-091): `frozenWorkspaces` is intentionally omitted here while older gateways are still live.
     // Step 2 (follow-up after gateway rollout): emit sorted workspace IDs where `workspace_keys_frozen === true`
     // as `frozenWorkspaces` and keep `SnapshotKey.disabled` to user-set `r.disabled !== 0`.
@@ -2489,49 +2240,7 @@ export async function buildSnapshot(
     ...(privatePools === undefined ? {} : { privatePools }),
     ...(reservedSplit.poolRoutes.length === 0 ? {} : { poolRoutes: reservedSplit.poolRoutes }),
     ...(reservedSplit.poolCapacities.length === 0 ? {} : { poolCapacities: reservedSplit.poolCapacities.sort((a, b) => byText(a.capacityKey, b.capacityKey)) }),
-    ...(clientPolicy === null || clientPolicy.relays.size === 0
-      ? {}
-      : {
-          stackRouteClientCoverage: {
-            relaysWithPolicy: [...clientPolicy.relays].sort(byText),
-            routes: Object.fromEntries(Object.entries(clientCoverage).sort(([a], [b]) => byText(a, b))),
-          },
-        }),
   };
-}
-
-/**
- * Parses a stored `translation_policy` JSON document into a fail-closed `(model, client, upstream) => boolean`
- * matcher for Rule 1's last-live-route guard. Returns `undefined` when null, empty, or malformed.
- */
-export function translationPolicyMatcher(document: string | null): ((model: string, client: Protocol, upstream: Protocol) => boolean) | undefined {
-  if (document === null) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = parsePlain(document);
-  } catch {
-    return undefined;
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  const rules = (parsed as { readonly rules?: unknown }).rules;
-  if (!Array.isArray(rules) || rules.length === 0) return undefined;
-  const byKey = new Map<string, Set<string>>();
-  for (const raw of rules) {
-    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const rule = raw as { readonly model?: unknown; readonly client?: unknown; readonly upstream?: unknown };
-    if (typeof rule.model !== "string" || typeof rule.client !== "string" || !Array.isArray(rule.upstream)) continue;
-    const key = `${rule.client}\u0000${rule.model}`;
-    let targets = byKey.get(key);
-    if (targets === undefined) {
-      targets = new Set();
-      byKey.set(key, targets);
-    }
-    for (const u of rule.upstream) {
-      if (typeof u === "string") targets.add(u);
-    }
-  }
-  if (byKey.size === 0) return undefined;
-  return (model, client, upstream) => byKey.get(`${client}\u0000${model}`)?.has(upstream) === true;
 }
 
 /**

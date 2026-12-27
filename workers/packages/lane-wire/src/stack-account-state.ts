@@ -1,5 +1,5 @@
 import { STACK_WAITING_EXCLUSIONS, type StackAccountState, type StackAccountStateReason, type StackAttemptClass } from "./stack-health.ts";
-import type { StackReport, StackReportAccount, StackReportCooling, StackReportWindow } from "./stack-report.ts";
+import type { StackReport, StackReportAccount, StackReportCooling } from "./stack-report.ts";
 
 /**
  * One state per account of a relay stack (docs/confidential-lane-supply-implementation.md S46, review C1/C4), from the
@@ -16,27 +16,25 @@ import type { StackReport, StackReportAccount, StackReportCooling, StackReportWi
  * 3. `paused`: paused in the panel or in the report.
  * 4. `held`: an enforced hold (the reason is its class; the panel says "banned · replace" for forbidden, restricted,
  *    billing and auth). An account-wide hold before one model's.
- * 5. `proxy_failing`: an enforced cool of class `proxy` (egress rests an account whose proxy is down), whatever the
- *    attempts say: a rested account makes few, so the count of row 8 would end while its proxy is still down.
- * 6. `at_limit`: an enforced cool of class `window_exhausted`, a window `rejected`, or `used_percent` ≥ 100, while its
+ * 5. `at_limit`: an enforced cool of class `window_exhausted`, a window `rejected`, or `used_percent` ≥ 100, while its
  *    reset is ahead; `until_ms` the latest of their ends.
- * 7. `cooling`: any other enforced cool; `until_ms` the latest end of the account-wide ones (or of one model's).
- * 8. `proxy_failing`: ≥ 5 `proxy` attempts and none `ok` in 15 min.
- * 9. `credential_expiring`: the sealed credential is expiring within `CREDENTIAL_EXPIRING_LEAD_MS` (2 h) or expired
+ * 6. `cooling`: an enforced cool; `until_ms` the latest end of the account-wide ones (or of one model's).
+ * 7. `proxy_failing`: ≥ 5 `proxy` attempts and none `ok` in 15 min.
+ * 8. `credential_expiring`: the sealed credential is expiring within `CREDENTIAL_EXPIRING_LEAD_MS` (2 h) or expired
  *    (`credentialStateOf` / `credentialEndingMs`), whoever renews it; for an account with an in-VM renewal in flight
  *    (`renewalInFlight`), `RENEWED_IN_VM_GRACE_MS` (15 min) only delays calling it `credential_expired` while it still
  *    shows `credential_expiring`.
- * 10. `failing`: ≥ 20 attempts in 1 h, at least half of them failures (FAILURE_CLASSES).
- * 11. `serving`.
+ * 9. `failing`: ≥ 20 attempts in 1 h, at least half of them failures (FAILURE_CLASSES).
+ * 10. `serving`.
  *
  * Observe-mode entries (`observed`) refuse nothing, so they decide no state; the panel lists them beside it. An entry
  * or window whose end has passed is over even when the report that named it is older. Times are the report's minutes.
  */
 
-/** S46 row 8: proxy attempts in the window, none ok [推算: replaced by measured values from observe mode]. */
+/** S46 row 7: proxy attempts in the window, none ok [推算: replaced by measured values from observe mode]. */
 export const PROXY_FAILING_MIN = 5;
 export const PROXY_FAILING_WINDOW_MS = 15 * 60_000;
-/** S46 row 10: attempts in the window, the failure share [推算]. */
+/** S46 row 9: attempts in the window, the failure share [推算]. */
 export const FAILING_MIN_ATTEMPTS = 20;
 export const FAILING_WINDOW_MS = 60 * 60_000;
 /**
@@ -113,32 +111,6 @@ export function renewalInFlight(report: Pick<StackReportAccount, "sealed" | "log
   if (login === null || login === undefined) return true;
   if (login.failures > 0 || login.last?.outcome === "failed") return false;
   return true;
-}
-
-const HOUR_MS = 3_600_000;
-
-/**
- * `report` with the sign-in of a paused account read as `needed` when its last renewal was refused, or when the vendor
- * refused its credential (`calls.auth`, the minute of the last such call) after its last good call and its last good
- * exchange. The VM forgets both once the account is paused and reports `signed_in` (production, 2026-12-25: three accounts,
- * none of which could serve). A refusal within the hour of the last good exchange is not read as one, as the report names
- * that exchange by its hour only.
- *
- * The renewal's own result says it was refused. `login.last.code` does not: egress writes `vendor_rejected` for a 429 and a
- * 5xx too, after which the sign-in is as good as before. A VM older than `renewals` says no more than that code, so there
- * the calls alone decide. Pure.
- */
-export function pausedSignIn<R extends Pick<StackReportAccount, "login">>(
-  report: R | null,
-  paused: boolean,
-  calls: { readonly ok: number | null; readonly auth: number | null } | null,
-): R | null {
-  const login = report?.login;
-  if (report === null || !paused || login === null || login === undefined || login.by !== "relay" || login.state !== "signed_in") return report;
-  const exchangeRefused = login.failures > 0 && login.renewals?.at(-1)?.result === "refused";
-  const auth = calls?.auth ?? null;
-  const callRefused = auth !== null && auth > (calls?.ok ?? 0) && auth >= (login.last_ok_hour_ms === null ? 0 : login.last_ok_hour_ms + HOUR_MS);
-  return exchangeRefused || callRefused ? { ...report, login: { ...login, state: "needed" } } : report;
 }
 
 /**
@@ -276,15 +248,6 @@ const WAITING: ReadonlySet<string> = new Set(STACK_WAITING_EXCLUSIONS);
 export const STACK_UNSERVING_STATES: ReadonlySet<StackAccountState> = new Set<StackAccountState>(["not_served", "waiting_credential", "paused", "held"]);
 
 export const activeCooling = (e: StackReportCooling, nowMs: number): boolean => !e.observed && (e.until_minute_ms === null || e.until_minute_ms > nowMs);
-
-/**
- * Whether a vendor rate-limit window describes a model-family limit rather than an account-wide quota
- * (mirrors egress `stackWindow.modelWindow`): Anthropic's `7d_oi` window, or `unified` when its
- * `representative-claim` is `seven_day_overage_included`.
- */
-export function isModelWindow(w: Pick<StackReportWindow, "key" | "claim">): boolean {
-  return w.key === "7d_oi" || (w.key === "unified" && w.claim === "seven_day_overage_included");
-}
 const byModel = (a: StackReportCooling, b: StackReportCooling): number => ((a.model ?? "") < (b.model ?? "") ? -1 : (a.model ?? "") > (b.model ?? "") ? 1 : 0);
 const sum = (counts: ReadonlyMap<string, number>, classes: Iterable<string>): number => {
   let n = 0;
@@ -319,29 +282,15 @@ export function accountStateOf(input: StateInput): AccountState {
   if (holds.length > 0) return of("held", holds[0]!.class, null, holds[0]!.model);
 
   const cools = entries.filter((e) => e.kind === "cool");
-  if (cools.some((e) => e.class === "proxy")) return of("proxy_failing", "proxy_failing");
   const windowCools = cools.filter((e) => e.class === "window_exhausted");
   const limited = report.windows.filter((w) => (w.resets_at_minute_ms === null || w.resets_at_minute_ms > nowMs) && (w.status === "rejected" || (w.used_percent ?? 0) >= 100));
   if (windowCools.length > 0 || limited.length > 0) {
-    const accountLimited = limited.filter((w) => !isModelWindow(w));
-    const wideWindowCools = windowCools.filter((e) => e.model === null);
-    if (accountLimited.length > 0 || wideWindowCools.length > 0) {
-      // An account-wide window or account-wide window cool limits the whole account; exclude model-family windows
-      // and model-scoped cools so a longer model-family reset does not extend an account-wide limit's `until_ms`.
-      const until = latest([...wideWindowCools.map((e) => e.until_minute_ms), ...accountLimited.map((w) => w.resets_at_minute_ms)]);
-      const reason: StackAccountStateReason =
-        wideWindowCools.length > 0 ? "window_exhausted" : accountLimited.some((w) => w.status === "rejected") ? "window_rejected" : "window_used_up";
-      return of("at_limit", reason, until, null);
-    }
     const shown = scoped(windowCools);
-    if (shown.length > 0) {
-      // Only model-scoped window cools (and optionally model-family windows, which do not name a model) are active:
-      // preserve the first cooled model instead of clobbering `model` to null.
-      return of("at_limit", "window_exhausted", latest(shown.map((e) => e.until_minute_ms)), shown[0]!.model);
-    }
-    const until = latest(limited.map((w) => w.resets_at_minute_ms));
-    const reason: StackAccountStateReason = limited.some((w) => w.status === "rejected") ? "window_rejected" : "window_used_up";
-    return of("at_limit", reason, until, null);
+    // A window of the account (or one of its cools across the account) limits the whole account.
+    const model = limited.length > 0 || shown.length === 0 ? null : shown[0]!.model;
+    const until = latest([...(limited.length > 0 ? windowCools : shown).map((e) => e.until_minute_ms), ...limited.map((w) => w.resets_at_minute_ms)]);
+    const reason: StackAccountStateReason = windowCools.length > 0 ? "window_exhausted" : limited.some((w) => w.status === "rejected") ? "window_rejected" : "window_used_up";
+    return of("at_limit", reason, until, model);
   }
   if (cools.length > 0) {
     const shown = scoped(cools);
@@ -364,21 +313,12 @@ export function accountStateOf(input: StateInput): AccountState {
 
 /**
  * The account's state for the calls of one upstream model (`model`: a stack mapping's `upstream_model`, the
- * `rewrite.model.to` egress keys an account × model entry by): `accountStateOf` with the account's own holds, cools
- * and account-wide windows plus that model's holds and cools; another model's entries and model-family windows
- * (`isModelWindow`, which do not name which model they belong to — only model-scoped cooling entries do) are left out,
- * as egress refuses the account for the other model only (S38 `scope`). The panel shows `accountStateOf`, which names
- * the first held or cooled model for the whole account; a relay stack's routes are covered and answered by this
- * (`stackRouteCovered`, `stackRouteAnswered`, `stackRouteAnswersForUptime`).
+ * `rewrite.model.to` egress keys an account × model entry by): `accountStateOf` with the account's own holds and cools
+ * and that model's, another model's left out, as egress refuses the account for the other model only (S38 `scope`). The
+ * panel shows `accountStateOf`, which names the first held model for the whole account; a relay stack's routes are
+ * covered and answered by it (`stackRouteCovered`, `stackRouteAnswered`).
  */
 export function accountStateFor(input: StateInput, model: string): AccountState {
-  const report =
-    input.report === null
-      ? null
-      : {
-          ...input.report,
-          cooling: input.report.cooling.filter((e) => e.model === null || e.model === model),
-          windows: input.report.windows.filter((w) => !isModelWindow(w)),
-        };
+  const report = input.report === null ? null : { ...input.report, cooling: input.report.cooling.filter((e) => e.model === null || e.model === model) };
   return accountStateOf({ ...input, report });
 }
