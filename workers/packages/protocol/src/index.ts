@@ -230,6 +230,8 @@ export {
   hasTranslationV6Features,
   hasTranslationV7Features,
   hasTranslationV8Features,
+  hasTranslationV9Features,
+  holdsRemoteImage,
   scrubNative,
   toolCallIdInner,
   translateRequest,
@@ -239,6 +241,7 @@ export {
   translateRequestV5,
   translateRequestV6,
   translateRequestV7,
+  translateRequestV8,
   translateResponse,
   usesAnthropicAdaptiveThinking,
 } from "./translate/index.ts";

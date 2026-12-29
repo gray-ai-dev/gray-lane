@@ -9,7 +9,7 @@ import { ApiError } from "@gray/errors";
 import { type Json, type JsonObject, isObject } from "@gray/json";
 import { API_FORWARD_HEADER, type TicketUseOutcome } from "@gray/lane-wire";
 import { requestLimit } from "@gray/limits";
-import { type CanonicalRequest, TooManyMembers, outputCandidateCount, unsupportedServiceTier } from "@gray/protocol";
+import { type CanonicalRequest, TooManyMembers, extractPricingFeatures, outputCandidateCount, unsupportedServiceTier } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type Preference, modeSourceOf, resolveRoutingParams, takeRequestRouting } from "@gray/routing";
 import { HandleWatch } from "@gray/tool-ids";
 import { modelScopeRefusal } from "../auth.ts";
@@ -22,8 +22,10 @@ import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain, entryUnreachable, forwardedAnswer, forwardedRequestHeaders } from "../entry-forward.ts";
 import { admissionUnavailable } from "../key-rate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
-import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
-import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
+import { confidentialNamesRefusal, confidentialRequestRefusal } from "../confidential.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError, holdJsonParsed, type JsonBodyRefusal, JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge } from "../lane/body-limits.ts";
+import { jsonTextValues } from "../lane/json-values.ts";
+import { warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
 import { type ParsedRequest, hasDuplicateKeysBytes, parseHeld, parseStored } from "../parse.ts";
@@ -173,6 +175,9 @@ export async function serveRequest(run: IntakeRun): Promise<Response> {
   }
 }
 
+/** The log line of a JSON body refused for memory, by the limit that refused it. */
+const jsonBodyRejected = (run: Pick<IntakeRun, "requestId">) => (reason: JsonBodyRefusal): void => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason);
+
 /**
  * 2. The body, by tier, then the rest of the request. It returns the rest's promise without
  * waiting for it, as the steps after it do, so no finished step keeps the body alive while the
@@ -198,6 +203,7 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     waitMs: cfg.requestBodyMs,
     ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
     onLargeBodyRejected: (reason) => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
+    onJsonBodyRejected: jsonBodyRejected(run),
   });
   const jsonReserve = budget.json;
   // The client's upload and its spool are REQUEST_BODY_MS's, not the pre phase's.
@@ -288,10 +294,7 @@ export function laneBodyRefusal(run: IntakeRun, bytes: Uint8Array, parsed: Parse
     duplicateKeys = parsed.duplicateKeys ?? (parsed.whole && parsed.body !== null ? parsed.body.duplicateKeys : hasDuplicateKeysBytes(bytes, run.deps.cfg.bodyParseMaxBytes));
   } catch (error) {
     if (error instanceof TooManyMembers) {
-      return new ApiError(413, "request_body_limit")
-        .withMessage(`The request body's JSON members exceed the ${error.limit}-byte limit Gray holds of one request. Send a smaller request.`)
-        .withMeta("limit_bytes", BigInt(error.limit))
-        .withMeta("limit_source", "gateway_memory");
+      return jsonMembersTooLarge(error.limit);
     }
     throw error;
   }
@@ -333,6 +336,10 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   // parameters (docs/utility-routing.md "Request parameters").
   let preferenceRefused = false;
   const take = (value: Json): ApiError | null => {
+    if (run.lane !== null) {
+      const full = holdJsonParsed(run.answerShare, run.answerShare.jsonParsedBytes + jsonTextValues(value) * JSON_VALUE_PARSED_BYTES, key.workspaceId, undefined, jsonBodyRejected(run));
+      if (full !== null) return full;
+    }
     const stated = isObject(value) && Object.hasOwn(value, "provider");
     const routing = isObject(value) && Object.hasOwn(value, "routing");
     if (run.lane !== null && ((stated && protocol === "gemini") || routing)) {
@@ -350,8 +357,7 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
     run.routing.routingParams = resolveRoutingParams(routed.request, snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY);
     run.routing.routingStated = statedOf(routed.request);
     run.routing.routingModeSource = modeSourceOf(routed.request);
-    // Explicit parameters opt every tiered route in (`tierAdmitted`), marked before the preference is layered.
-    run.routing.preference = routed.preference.withRoutingExplicit(run.routing.routingParams.explicit);
+    run.routing.preference = routed.preference;
     run.routing.stripProvider = stated;
     run.routing.stripRouting = routed.source === "body";
     return null;
@@ -375,10 +381,14 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   // alone; `tagged.tags` is left untouched (still empty when no model carried `@`), the raw bytes stay untouched for
   // receipts and `forwardToEntry`, and the request record keeps `models` as the client sent it.
   const tagged = takeTags(snapshot, canonical.model, parsed.models);
-  if (!tagged.ok) return refuse(run, unreadablePreference(tagged.code), "preference");
+  if (!tagged.ok) return refuse(run, unreadablePreference(tagged.code, tagged.message), "preference");
+  const anyNitro = (tagged.nitro?.length ?? 0) > 0;
+  const namesRefused = confidentialNamesRefusal(tagged.confidential, tagged.nitro);
+  if (namesRefused !== null) return refuse(run, namesRefused, "preference");
+  if (tagged.confidential !== undefined) run.routing.preference = run.routing.preference.asConfidential();
   const resolvedModel = protocol === "anthropic_messages" ? resolveAnthropicBareModel(snapshot, protocol, tagged.model) : tagged.model;
   const resolvedModels = protocol === "anthropic_messages" ? tagged.models.map((m) => resolveAnthropicBareModel(snapshot, protocol, m)) : tagged.models;
-  if (tagged.tags.length > 0 || resolvedModel !== canonical.model) {
+  if (tagged.tags.length > 0 || anyNitro || resolvedModel !== canonical.model) {
     canonical = { ...canonical, model: resolvedModel };
     if (run.facts.pathModel !== null) run.facts.pathModel = resolvedModel;
     else if (isObject(parsed.value)) (parsed.value as JsonObject).model = resolvedModel;
@@ -418,7 +428,17 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   // request (503), since an organization's constraint is never silently dropped.
   run.admitting.admission = "preference";
   const own = run.routing.preference;
-  const layer = (index: number) => layeredOver(snapshot, key.routing ?? null, key.workspaceId, own, chain[index]!, tagged.tags[index] ?? null);
+  const requestedServiceTier = extractPricingFeatures(protocol, parsed.value).serviceTier;
+  const nitroAt = (index: number): boolean => tagged.nitro?.[index] === true;
+  const layer = (index: number) =>
+    layeredOver(
+      snapshot,
+      key.routing ?? null,
+      key.workspaceId,
+      own.withTierOptIn(nitroAt(index) ? "nitro" : requestedServiceTier === "priority" ? "priority" : "none"),
+      chain[index]!,
+      tagged.tags[index] ?? null,
+    );
   const layered = layer(0);
   if (!layered.ok) return refuse(run, unreadableDefault(layered.code), "preference");
   run.routing.preference = layered.preference;
@@ -426,6 +446,18 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   run.routing.preferenceSettingSources = layered.settingSources;
   // The routing record's preference by level, of each model the request lists: its routes, its tag.
   const levelsOf = (index: number) => preferenceLevels(snapshot, key.routing ?? null, key.workspaceId, own, chain[index]!, protocol, tagged.tags[index] ?? null);
+  if (layered.preference.confidential) {
+    const refused = confidentialRequestRefusal({
+      atEntry: run.lane !== null,
+      viaApi: run.lane?.arrival === "gray_api",
+      protocol,
+      trustSources: layered.settingSources.trustedHosts,
+      body: parsed.whole ? parsed.value : null,
+      bytes: body.length,
+      limitBytes: run.deps.cfg.bodyParseMaxBytes,
+    });
+    if (refused !== null) return refuse(run, refused, "preference");
+  }
   // docs/design/one-address.md: a request that reached the VM through Gray's API had its TLS ended at Cloudflare, so
   // nothing here verifies it end to end; a verifiable preference is refused before anything is admitted or sent.
   if (run.lane?.arrival === "gray_api" && layered.preference.verifiable) return refuse(run, verifiableViaApi(new URL(run.request.url).origin, layered.settingSources.trustedHosts), "preference");
@@ -433,7 +465,7 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   // later model it lists.
   const preferences = [layered.preference];
   const settingSourcesList = [layered.settingSources];
-  if (tagged.tags.length > 0 || layered.preference.resolvedForModel()) {
+  if (tagged.tags.length > 0 || anyNitro || layered.preference.resolvedForModel()) {
     for (let index = 1; index < chain.length; index++) {
       const later = layer(index);
       if (!later.ok) return refuse(run, unreadableDefault(later.code), "preference");
@@ -486,6 +518,9 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   let refused: Response | null = null;
   const first: { readonly parsed: ParsedRequest; readonly canonical: CanonicalRequest } = { parsed, canonical };
   let turn = first;
+  // On multi-model lists (`models: [A, B]`), try every listed model inside its own Band 0 before stepping any model
+  // across the 1.5x price band: the caller's explicit model fallback order takes precedence over capacity fallback.
+  run.routing.deferCrossBandFallback = chain.length > 1;
   for (let index = 0; index < chain.length; index++) {
     if (run.presence.gone) {
       run.log.deferRecord = false;
@@ -494,11 +529,11 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
     if (index > 0 && run.deps.clock() >= deadline) break;
     const last = index === chain.length - 1;
     const model = chain[index]!;
-    // The last model's refusal waits too while a model the floor alone refused is left for the relaxed pass below, so that
-    // the request writes one record and releases what it holds once, whichever pass ends it (`flushRecord`); a model that
-    // joins or leaves those models while it is served moves its wait with it (record.ts `noteRelaxable`).
-    beginModel(run, index, model, last && run.routing.relaxable.length === 0);
+    // The last model's refusal waits too while a model is queued for cross-band fallback or the relaxed-floor pass below,
+    // so that the request writes one record and releases what it holds once, whichever pass ends it (`flushRecord`).
+    beginModel(run, index, model, last && run.routing.relaxable.length === 0 && run.routing.capacityFallbackModels.length === 0);
     run.routing.lastOfPass = last;
+    run.routing.nitro = nitroAt(index);
     run.routing.preference = preferences[index] ?? run.routing.preference;
     run.routing.preferenceSettingSources = settingSourcesList[index] ?? run.routing.preferenceSettingSources;
     run.routing.preferenceLevels = levelsOf(index);
@@ -521,6 +556,45 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
     if (last) break;
     endModel(run);
   }
+  // Multi-model Pass 2: every listed model failed inside its Band 0 (or had no Band 0 route). Now retry the models
+  // whose Band 0 was strictly `"busy"` with stepped cross-band fallback enabled, in the caller's original model order.
+  const capacityFallbackModels = [...run.routing.capacityFallbackModels];
+  run.routing.deferCrossBandFallback = false;
+  if (capacityFallbackModels.length > 0 && !run.presence.gone && run.deps.clock() < deadline) {
+    run.routing.lastOfPass = false;
+    for (let i = 0; i < capacityFallbackModels.length; i++) {
+      if (run.presence.gone) {
+        run.log.deferRecord = false;
+        return refuse(run, new ApiError(499, "client_cancelled"), "routes");
+      }
+      if (i > 0 && run.deps.clock() >= deadline) break;
+      const index = capacityFallbackModels[i]!;
+      const last = i === capacityFallbackModels.length - 1 && run.routing.relaxable.length === 0;
+      const model = chain[index]!;
+      endModel(run);
+      beginModel(run, index, model, last, true);
+      run.routing.nitro = nitroAt(index);
+      run.routing.preference = preferences[index] ?? run.routing.preference;
+      run.routing.preferenceSettingSources = settingSourcesList[index] ?? run.routing.preferenceSettingSources;
+      run.routing.preferenceLevels = levelsOf(index);
+      if (index === 0) {
+        turn = first;
+      } else {
+        const again = await forModel(run, body, model);
+        if (again instanceof ApiError) {
+          run.log.deferRecord = false;
+          return refuse(run, again, "parse");
+        }
+        turn = again;
+      }
+      const served = await serveModel(run, snapshot, key, turn.parsed, body, turn.canonical, candidates, bodyRead);
+      if (served.kind === "response" || run.admitting.pinned) {
+        flushRecord(run);
+        return served.response;
+      }
+      refused = served.response;
+    }
+  }
   // Every model the request lists was refused (or its time ran out before the next one). The models whose ranking the
   // preset's own `min_availability` alone refused are tried again, in the list's order, with that floor relaxed
   // (docs/utility-routing.md "Constraints and the price cap"): a model or a translation target that passed as it is has
@@ -540,6 +614,7 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
       const model = chain[index]!;
       endModel(run);
       beginModel(run, index, model, last, true);
+      run.routing.nitro = nitroAt(index);
       run.routing.preference = preferences[index] ?? run.routing.preference;
       run.routing.preferenceLevels = levelsOf(index);
       if (index === 0) {

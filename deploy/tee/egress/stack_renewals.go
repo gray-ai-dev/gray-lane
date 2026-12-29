@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -27,6 +28,9 @@ type renewalFacts struct {
 	last [2]vendorCall
 	// confirmTest is how the last confirm test (confirmAuth401) ended.
 	confirmTest vendorCall
+	// authRefusal is what the last 401 of the access token in use said of it (or a 403 that calls it revoked), one of
+	// stackAuthRefusals; a held account keeps the one it had. "" once a new token or another credential took its place.
+	authRefusal string
 }
 
 // vendorCall is how one call to the vendor ended, as the panel is told: status is the vendor's, 0 for no whole answer.
@@ -70,7 +74,7 @@ func (c vendorCall) wire() opsVendorCall {
 }
 
 func (f renewalFacts) tell(view *opsLoginHealth) {
-	view.VendorError, view.LostAnswers = f.vendorError, f.lostAnswers
+	view.VendorError, view.LostAnswers, view.AuthRefusal = f.vendorError, f.lostAnswers, f.authRefusal
 	for _, call := range f.last {
 		if call != (vendorCall{}) {
 			view.Renewals = append(view.Renewals, call.wire())
@@ -124,6 +128,72 @@ func vendorErrorOf(answer []byte) string {
 	return vendorErrorOther
 }
 
+// What a vendor's 401, or its 403 of a revoked token, said of an access token (@gray/lane-wire STACK_AUTH_REFUSALS).
+const (
+	refusalRevoked = "revoked"
+	refusalExpired = "expired"
+	// refusalInvalid: the vendor does not know the token, and says no more.
+	refusalInvalid = "invalid"
+	refusalOther   = "other"
+)
+
+var stackAuthRefusals = []string{refusalRevoked, refusalExpired, refusalInvalid, refusalOther}
+
+// stackRefusalOpenings are the openings of the lower-cased `error.message` of Anthropic's 401 `authentication_error`, and
+// the word each stands for. They change nothing but that word; TestStackRefusalsAreBacked names where each is on record.
+var stackRefusalOpenings = []struct {
+	words, refusal string
+	// forbidden: read of a 403 `permission_error` too. Any other 403 speaks of rights, not of the token.
+	forbidden bool
+}{
+	{"oauth access token has been revoked", refusalRevoked, true},
+	{"oauth token has been revoked", refusalRevoked, true},
+	{"oauth token has been invalidated", refusalRevoked, false},
+	{"oauth access token has expired", refusalExpired, false},
+	{"oauth token has expired", refusalExpired, false},
+	{"invalid authentication credentials", refusalInvalid, false},
+	{"invalid bearer token", refusalInvalid, false},
+}
+
+// stackRefusalCodes are the codes of ChatGPT's 401 that say the same.
+var stackRefusalCodes = map[string]string{
+	codeTokenRevoked: refusalRevoked, codeTokenInvalidated: refusalRevoked, "token_expired": refusalExpired,
+}
+
+// refusalOfOpening is the word of a listed opening, or "".
+func refusalOfOpening(opening string, forbidden bool) string {
+	for _, known := range stackRefusalOpenings {
+		if (known.forbidden || !forbidden) && strings.HasPrefix(opening, known.words) {
+			return known.refusal
+		}
+	}
+	return ""
+}
+
+// noteAuthRefusal keeps what the vendor said of the access token of credHash, unless another has taken its place since. A held
+// account keeps the word it has, which is of the refusals that led to the hold; it has none when its token was renewed since.
+func (o *stackOps) noteAuthRefusal(accountID, refusal, credHash string, held bool) {
+	now := o.now()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.accounts[accountID] == nil {
+		return
+	}
+	if h := o.opsHealth(); h != nil {
+		h.mu.Lock()
+		replaced := h.replacedToken(accountID, credHash)
+		h.mu.Unlock()
+		if replaced {
+			return
+		}
+	}
+	o.noteRenewalLocked(accountID, now, func(f *renewalFacts) {
+		if !held || f.authRefusal == "" {
+			f.authRefusal = refusal
+		}
+	})
+}
+
 // notTaken is whether a whole answer without a token says that the vendor did not renew: a 4xx, or its word that it took
 // nothing on (503, and 529 of an overloaded Claude). After any other 5xx, a 502 or 504 of the edge above all, the server
 // behind it may have rotated the refresh token.
@@ -138,7 +208,7 @@ func (o *stackOps) noteFailedRenewal(accountID, basis string, rejected, lost boo
 	now := o.now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	account := o.accounts[accountID]
+	account := o.heldLocked(accountID)
 	if account == nil {
 		return
 	}
@@ -165,7 +235,7 @@ func (o *stackOps) noteGoodRenewal(accountID string, status int) {
 	now := o.now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.accounts[accountID] != nil {
+	if o.heldLocked(accountID) != nil {
 		o.noteRenewalLocked(accountID, now, func(f *renewalFacts) { f.ended(callOK, status, now) })
 	}
 }
@@ -221,11 +291,12 @@ func (o *stackOps) noteRenewalLocked(accountID string, now time.Time, change fun
 	o.keepRenewalLocked(accountID, record)
 }
 
-// newCredentialLocked drops the vendor's word with the credential it was said of, at once: a push is the relay's doing, not
+// newCredentialLocked drops the vendor's words with the credential they were said of, at once: a push is the relay's doing, not
 // the container's.
 func (o *stackOps) newCredentialLocked(accountID string) {
 	record := o.renewals[accountID]
 	record.facts.vendorError, record.closed.vendorError = "", ""
+	record.facts.authRefusal, record.closed.authRefusal = "", ""
 	o.keepRenewalLocked(accountID, record)
 }
 

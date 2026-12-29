@@ -4,6 +4,7 @@
  */
 import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
 import { releaseWithRetry, shardName } from "@gray/account";
+import { requestBucket } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import { includeRate, rateBound, requestCeiling, UNDECODED, type RateBound } from "@gray/holds";
@@ -258,6 +259,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     if (headPermit !== null) run.ctx.waitUntil(headPermit.then((h) => (h.ok ? releasePermit(endpoints(run), run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
     return refuse(run, new ApiError(503, "billing_admission_unavailable").withRetryAfter(1n), "reservation");
   }
+  const bucket = requestBucket(run.protocol, api.model, snapshot.limitBuckets);
   const admitted = await admitOnce({
     locate: accounts(run),
     counts: run.deps.shardCounts,
@@ -276,6 +278,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
       requestAt: run.started,
       // A video's hold lives until its job ends, then one ordinary request's lifetime (media.md 3.2 rule 6).
       ...(run.protocol === "open_ai_videos" ? { lifetimeMs: videoHoldLifetimeMs(cfg) } : {}),
+      ...(bucket === undefined ? {} : { bucket }),
     },
     timing: admission,
     background: (work) => run.ctx.waitUntil(work),
@@ -308,7 +311,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     // key's minute refuses where the server's preflight does (`Stage::KeyRate`); anything else at the hold.
     return refuse(
       run,
-      admitRefusal(run, admitted.result, reserved),
+      admitRefusal(run, admitted.result, reserved, bucket),
       admitted.result.code === "key_rate_limit" || admitted.result.code === "free_disconnect_throttled" ? "key_rate" : "reservation",
     );
   }

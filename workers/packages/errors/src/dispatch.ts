@@ -185,7 +185,7 @@ export function scopeWithRoutes(scope: Scope, protocol: Protocol, body: Json, im
  * label the dispatcher skipped it with; a label no stop has is `no_route`.
  */
 export function stopOfSkip(label: string): Stop {
-  if (label === "price_above_bound") return "price";
+  if (label === "price_above_bound" || label === "hold_raise_refused") return "price";
   return (STOPS as readonly string[]).includes(label) ? (label as Stop) : "no_route";
 }
 

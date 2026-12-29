@@ -33,9 +33,23 @@ const shardPlace = { shard_region: shardRegion, shard_index: uintSchema.nullable
 const ENTRY_ALERTS = [
   z.object({ event: z.literal("settle_in_doubt"), request_id: opaqueId, ...shardPlace, release: word }).strict(),
   z.object({ event: z.literal("delivered_stream_settle_failed"), request_id: opaqueId, ...shardPlace, code: word, amount: uintSchema }).strict(),
+  /**
+   * An answer above its narrowed hold whose raise did not come, with what was not collected of it, and the money of one
+   * that came in after all, under the same request id (docs/holds-raise.md section 5). Added up by the router, which pages
+   * past a day's or an hour's limit; the bridge writes them as warnings.
+   */
+  z.object({ event: z.literal("settle_raise_failed"), request_id: opaqueId, endpoint: opaqueId, uncollected_microusd: uintSchema, reason: word }).strict(),
+  z.object({ event: z.literal("settle_raise_recovered"), request_id: opaqueId, endpoint: opaqueId, charged_microusd: uintSchema }).strict(),
   z.object({ event: z.literal("video_settlement_rejected"), job: opaqueId, seconds, code: word }).strict(),
   z.object({ event: z.literal("video_hold_lapsed"), job: opaqueId }).strict(),
   z.object({ event: z.literal("video_release_refused"), job: opaqueId, code: word }).strict(),
+  z.object({ event: z.literal("cache_scope_echo_mismatch"), upstream_id: opaqueId, endpoint_id: opaqueId, code: word }).strict(),
+  /**
+   * The bridge keeps no fides evidence: no machine pins until it does (gateway fides-upstream.ts). Said again every 30
+   * minutes while it lasts, and closed by being quiet (no `_resolved`: the line that would say it goes through the same
+   * bridge, and a reboot forgets it).
+   */
+  z.object({ event: z.literal("fides_evidence_put_failed"), endpoint_id: opaqueId, error: word }).strict(),
 ] as const;
 
 const STACK_ALERTS = [

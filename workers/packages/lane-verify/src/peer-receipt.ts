@@ -420,7 +420,7 @@ export async function verifyPeerReceipts(options: VerifyPeerReceiptsOptions): Pr
     }
     const answer = options.answers.get(attempt.n.toString());
     if (answer !== undefined && "error" in answer && withheld(answer)) {
-      checks.push({ id: `${id}:fetch`, status: "partial", detail: `${answer.error}: withheld by Gray, not checked` });
+      checks.push({ id: `${id}:fetch`, status: "partial", detail: `${answer.error}: withheld by Gray, not checked`, partialReason: "peer_receipt_withheld" });
       peerPartialReason = mergePartialReason(peerPartialReason, "peer_receipt_withheld");
       peers.push(emptySummary(attempt.n));
       continue;

@@ -5,6 +5,7 @@
 import { classify, countStep, headerReader, noCountStatus } from "@gray/errors";
 import { type JsonObject, toJsonString } from "@gray/json";
 import { checkOfficialUpstream, stackBodyDigest } from "@gray/lane";
+import { RELAY_DECLINED_CODE, RELAY_PACING_DECLINED_CODE } from "@gray/lane-wire";
 import { type BodyLayout, COUNT_REPLY_LIMIT } from "@gray/protocol";
 import type { Preference } from "@gray/routing";
 import { egressBodyTooLarge } from "../body.ts";
@@ -13,6 +14,7 @@ import { PEER_DEFAULT_MAX_BODY_BYTES, STACK_BODY_MAX_BYTES, VM_BODY_LIMIT_SOURCE
 import { egressRefused } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { newStackRid, stackPeerHeaders, stackRawQuery } from "../lane/stack.ts";
+import { clientClassOf, clientMaySendTo } from "../route-clients.ts";
 import type { Route } from "../routes.ts";
 import { entryPeers, peerHopBody, laneConversationFor } from "./lane.ts";
 import { countAgain, parseCountReply, readBoundedWithin, peerEndedOutcome, encoder } from "./pure.ts";
@@ -46,7 +48,7 @@ export async function attemptPeer(run: CountRunCore, input: {
     return { kind: "pass" };
   }
   const relayId = route.record.lane?.relayId ?? null;
-  const usable = relayId === null ? [] : peers.registry.usable(relayId);
+  const usable = relayId === null ? [] : peers.registry.usable(relayId).filter((peer) => clientMaySendTo(run.client.client, route.record, peer));
   if (usable.length === 0) {
     skipRoute(run, route, "lane_stack_unavailable:peer_unpinned");
     return { kind: "pass" };
@@ -88,6 +90,7 @@ export async function attemptPeer(run: CountRunCore, input: {
     body: hop.bytes,
     budgetMs: Math.max(1, deadline - clock()),
     countTokens: true,
+    clientClass: clientClassOf(run.client.client),
     ...(conversation === undefined ? {} : { conversation }),
     ...(preference.relayChanges === "exclude" ? { relayChanges: "exclude" as const } : {}),
     requestId: run.requestId,
@@ -136,16 +139,17 @@ export async function attemptPeer(run: CountRunCore, input: {
         // Its stack VMs run a release before the count hop: the route has no counter until they take one, as a route
         // whose API answers the count path 404 (#972). Nothing was registered or dialed, and nothing counts against it;
         // the receipt keeps the stack VM's refusal (`peer.failed`, `peer_malformed`).
-        pushAttempt(run, route, startedAt, null, "count_unsupported", "count_tokens_unsupported", true);
+        pushAttempt(run, route, startedAt, null, "count_unsupported", "count_tokens_unsupported", { rejected: true });
         return { kind: "uncounted" };
       }
-      pushAttempt(run, route, startedAt, null, "upstream_error", sent.code);
+      pushAttempt(run, route, startedAt, null, "upstream_error", sent.code, { hopCode: sent.code });
       return { kind: "unavailable", again: countAgain({ status: null, code: sent.code }) };
     }
     if (sent.kind === "aborted" || sent.kind === "unknown") {
       call.close();
-      pushAttempt(run, route, startedAt, null, "upstream_error", sent.kind === "aborted" ? "peer_aborted" : sent.code);
-      // Aborted: the count's own deadline, or the client left.
+      // Aborted: the count's own deadline, or the client left, which says nothing of the route.
+      const hopCode = sent.kind === "unknown" ? sent.code : run.presence.gone ? null : "upstream_transport";
+      pushAttempt(run, route, startedAt, null, "upstream_error", sent.kind === "aborted" ? "peer_aborted" : sent.code, { hopCode });
       return { kind: "unavailable", again: sent.kind === "unknown" && countAgain({ status: null, code: sent.code }) };
     }
     if (sent.kind === "ended") {
@@ -159,10 +163,15 @@ export async function attemptPeer(run: CountRunCore, input: {
         if (outcome.code === "relay_error_status" && noCountStatus(outcome.relayStatus)) {
           // The relay's container has no count path: it answered 404, 405 or 501 before any vendor call (relay standard
           // section 2), as a route whose API answers the count path so (#972). Its decline (503 `relay_declined`) stays one.
-          pushAttempt(run, route, startedAt, outcome.relayStatus, "count_unsupported", "count_tokens_unsupported", true);
+          pushAttempt(run, route, startedAt, outcome.relayStatus, "count_unsupported", "count_tokens_unsupported", { rejected: true });
           return { kind: "uncounted" };
         }
-        pushAttempt(run, route, startedAt, null, "upstream_error", outcome.code);
+        const paced = outcome.code === RELAY_DECLINED_CODE && outcome.paced;
+        pushAttempt(run, route, startedAt, null, "upstream_error", outcome.code, {
+          hopCode: paced ? RELAY_PACING_DECLINED_CODE : outcome.code,
+          relayStatus: outcome.relayStatus,
+          declineStatus: paced ? null : outcome.declineStatus,
+        });
         return { kind: "unavailable", again: countAgain({ status: outcome.relayStatus, code: outcome.code }) };
       }
       if (outcome.kind === "vendor_error") {
@@ -186,7 +195,7 @@ export async function attemptPeer(run: CountRunCore, input: {
         }
         return { kind: "unavailable", again: countAgain({ status: outcome.status }) };
       }
-      pushAttempt(run, route, startedAt, null, "upstream_error", outcome.code);
+      pushAttempt(run, route, startedAt, null, "upstream_error", outcome.code, { hopCode: outcome.code });
       return { kind: "unavailable", again: countAgain({ status: null, code: outcome.code }) };
     }
 

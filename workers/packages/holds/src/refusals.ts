@@ -88,6 +88,54 @@ export function keyRateLimit(limit: bigint, retryAfter: bigint, nowSeconds: bigi
     .withHeader("x-ratelimit-reset", resetsAt.toString());
 }
 
+/** What a customer reads for each group of models a workspace has limits of its own for (@gray/config `LIMIT_BUCKETS`). */
+const GROUP_NAMES = {
+  cvm: "models served from confidential VMs",
+  open_source: "models served through provider APIs",
+  image: "image requests",
+  video: "video jobs",
+} as const;
+
+/** Which of a workspace's own limits a request reached: its total, or that of the request's group of models. */
+export type WorkspaceLimitReached =
+  | { readonly reason: "workspace_rate" | "workspace_concurrency" }
+  | { readonly reason: "bucket_rate" | "bucket_concurrency"; readonly bucket: keyof typeof GROUP_NAMES };
+
+/**
+ * 429 `key_rate_limit` for a limit of the workspace rather than the key. The recorded code says which one. A limit on
+ * requests a minute sends `x-ratelimit-*` as the key's does; one on requests running at once does not, since a client
+ * that paces itself on those headers would wait for a minute that has nothing to do with it.
+ */
+export function workspaceLimit(reached: WorkspaceLimitReached, limit: bigint, retryAfter: bigint, nowSeconds: bigint): ApiError {
+  const of = "bucket" in reached ? ` for ${GROUP_NAMES[reached.bucket]}` : "";
+  const other = "bucket" in reached ? ", or use a model in another group" : "";
+  switch (reached.reason) {
+    case "workspace_concurrency":
+    case "bucket_concurrency": {
+      const running = limit === 1n ? "1 request" : `${limit} requests`;
+      return (reached.reason === "workspace_concurrency" ? new ApiError(429, "workspace_concurrency_limited") : new ApiError(429, "model_group_concurrency_limited"))
+        .withMessage(`This workspace may run ${running} at the same time${of}, and that many are running. Retry when one of them finishes${other}.`)
+        .withMeta("limit_source", reached.reason === "workspace_concurrency" ? "workspace_concurrency_limit" : "model_group_concurrency_limit")
+        .withMeta("remedy_hint", `Wait for a running request to finish${other}.`)
+        .withRetryAfter(retryAfter);
+    }
+    case "workspace_rate":
+    case "bucket_rate": {
+      const sum = nowSeconds + retryAfter;
+      const resetsAt = sum > I64_MAX ? I64_MAX : sum;
+      return (reached.reason === "workspace_rate" ? new ApiError(429, "workspace_rate_limited") : new ApiError(429, "model_group_rate_limited"))
+        .withMessage(`This workspace may send ${limit} requests per minute${of}, counted across all its API keys, and has used them. Retry in ${retryAfter} ${retryAfter === 1n ? "second" : "seconds"}${other}.`)
+        .withMeta("limit_source", reached.reason === "workspace_rate" ? "workspace_rate_limit" : "model_group_rate_limit")
+        .withMeta("remedy_hint", `Wait for retry-after${other}.`)
+        .withMeta("resets_at", rfc3339(resetsAt) ?? null)
+        .withRetryAfter(retryAfter)
+        .withHeader("x-ratelimit-limit", limit.toString())
+        .withHeader("x-ratelimit-remaining", "0")
+        .withHeader("x-ratelimit-reset", resetsAt.toString());
+    }
+  }
+}
+
 /**
  * 429 `free_disconnect_throttled` (CASE-05 T2): the key triggered the per-key ratio-based cooldown
  * after repeated qualifying unbilled disconnects. Sends `Retry-After` only (no `x-ratelimit-*`

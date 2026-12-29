@@ -14,6 +14,7 @@ import {
   STACK_LOGIN_CODES,
   STACK_LOGIN_LATER_KEYS,
   STACK_VENDOR_ERRORS,
+  STACK_AUTH_REFUSALS,
   STACK_RENEWAL_RESULTS,
   STACK_CONFIRM_RESULTS,
   STACK_LOGIN_STATES,
@@ -56,8 +57,7 @@ import {
   type StackTestsAnswer,
   type StackViolation,
   CLIENT_REFUSAL_HOURS_MAX,
-  clientHourBucketOf,
-  type ClientHourBucket,
+  clientRefusalBucketOf,
   STACK_CAPABILITY_ACCEPTED_CLIENTS,
 } from "@gray/lane-wire";
 import { authHeaders, credentialExpiry, egressValue, type StackSealedAccount } from "@gray/relay-connector";
@@ -240,6 +240,7 @@ const egressLoginSchema = z
     lost_answers: uintSchema.max(4_294_967_295n).optional(),
     renewals: z.array(z.object({ result: z.enum(STACK_RENEWAL_RESULTS), status: uintSchema.min(100n).max(599n).nullable(), hour_ms: uintSchema }).strict()).min(1).max(2).optional(),
     confirm_test: z.object({ result: z.enum(STACK_CONFIRM_RESULTS), status: uintSchema.min(100n).max(599n).nullable(), hour_ms: uintSchema }).strict().optional(),
+    auth_refusal: z.enum(STACK_AUTH_REFUSALS).optional(),
   })
   .strict();
 
@@ -526,24 +527,12 @@ function withoutClientPolicy(report: StackReport): StackReport {
  * whose range would tell by its change when a request came.
  */
 export function clientRefusalsOf(hours: readonly { readonly hour_ms: number; readonly count: number }[] | undefined, now: number): Pick<StackReportAccount, "client_refusals"> {
-  const rows = closedHourRanges(hours ?? [], now);
-  return rows.length === 0 ? {} : { client_refusals: rows };
-}
-
-/** The closed hours of `hours` (oldest first) as ranges, the last CLIENT_REFUSAL_HOURS_MAX of them. An hour with fewer than ten stays in the VM. */
-function closedHourRanges(hours: readonly { readonly hour_ms: number; readonly count: number }[], now: number): { readonly hour_ms: number; readonly bucket: ClientHourBucket }[] {
   const running = now - (now % HOUR_MS);
-  return hours
-    .flatMap(({ hour_ms, count }) => {
-      const bucket = clientHourBucketOf(count);
-      return hour_ms >= running || bucket === null ? [] : [{ hour_ms, bucket }];
-    })
-    .slice(-CLIENT_REFUSAL_HOURS_MAX);
-}
-
-/** `report` without the accounts' passed-over requests, for a bridge before them. */
-function withoutPassedOver(report: StackReport): StackReport {
-  return { ...report, accounts: report.accounts.map(({ passed_over: _p, ...account }) => account) };
+  const rows = (hours ?? []).flatMap(({ hour_ms, count }) => {
+    const bucket = clientRefusalBucketOf(count);
+    return hour_ms >= running || bucket === null ? [] : [{ hour_ms, bucket }];
+  });
+  return rows.length === 0 ? {} : { client_refusals: rows.slice(-CLIENT_REFUSAL_HOURS_MAX) };
 }
 
 /** The console version whose account table egress holds: none when egress, or its table, is not known to be the one that took it. */
@@ -573,7 +562,7 @@ function reportHasNewLoginTelemetry(report: StackReport): boolean {
 }
 
 function downgradeLogin(login: StackReportLogin): StackReportLogin {
-  const { has_refresh_token: _r, vendor_error: _v, lost_answers: _l, renewals: _n, confirm_test: _c, ...rest } = login;
+  const { has_refresh_token: _r, vendor_error: _v, lost_answers: _l, renewals: _n, confirm_test: _c, auth_refusal: _a, ...rest } = login;
   if (rest.last !== null && rest.last.code !== null && !LEGACY_STACK_LOGIN_CODES.has(rest.last.code)) {
     return { ...rest, last: { ...rest.last, code: "egress_error" } };
   }
@@ -627,10 +616,6 @@ export class StackHealthService {
   #downgradedObserveCountersAt: number | null = null;
   /** When an older bridge last rejected the members of the accounts' client limits. */
   #downgradedClientPolicyAt: number | null = null;
-  /** When an older bridge last rejected `passed_over`. */
-  #downgradedPassedOverAt: number | null = null;
-  /** Requests passed over (`passedOver`) by account and UTC hour, the oldest first, since this boot. */
-  readonly #passedOver = new Map<string, { readonly hour_ms: number; count: number }[]>();
   /** Tests (S44): when the bridge was last asked, whether a round runs, and the results not yet reported. */
   #testsPolledAt: number | null = null;
   #testing = false;
@@ -668,27 +653,6 @@ export class StackHealthService {
     this.#violation = violation;
     this.#violationSent = false;
     return true;
-  }
-
-  /** One request the relay's software declined unasked while each of `accountIds` takes its client, was free and was unused since it refused another. */
-  passedOver(accountIds: readonly string[]): void {
-    const now = this.#options.now();
-    const hour_ms = now - (now % HOUR_MS);
-    for (const id of accountIds) {
-      const hours = (this.#passedOver.get(id) ?? []).filter((row) => row.hour_ms >= hour_ms - CLIENT_REFUSAL_HOURS_MAX * HOUR_MS);
-      const last = hours.at(-1);
-      if (last !== undefined && last.hour_ms >= hour_ms) last.count += 1;
-      else hours.push({ hour_ms, count: 1 });
-      this.#passedOver.set(id, hours);
-    }
-  }
-
-  /** The account's passed-over requests for the report: closed hours of the last 24, as `closedHourRanges` tells them. */
-  #passedOverOf(accountId: string, now: number): Pick<StackReportAccount, "passed_over"> {
-    if (this.#downgradedPassedOverAt !== null && now - this.#downgradedPassedOverAt < CLIENT_POLICY_REPROBE_MS) return {};
-    const from = now - (now % HOUR_MS) - CLIENT_REFUSAL_HOURS_MAX * HOUR_MS;
-    const rows = closedHourRanges((this.#passedOver.get(accountId) ?? []).filter((row) => row.hour_ms >= from), now);
-    return rows.length === 0 ? {} : { passed_over: rows };
   }
 
   /** A violation is held: the console has not taken it yet. */
@@ -894,7 +858,6 @@ export class StackHealthService {
         if (reportHasNewLoginTelemetry(report)) this.#downgradedLoginTelemetryAt = null;
         if (reportHasObserveCounters(report)) this.#downgradedObserveCountersAt = null;
         if (report.capabilities !== undefined) this.#downgradedClientPolicyAt = null;
-        if (report.accounts.some((account) => account.passed_over !== undefined)) this.#downgradedPassedOverAt = null;
       } catch (error) {
         // Rolling-upgrade fallback: an older lane-bridge rejects unknown `entry_refusals` and/or new login telemetry
         // (`has_refresh_token`, non-legacy `STACK_LOGIN_CODES`) with HTTP 400 `bad_request`. Cache each downgrade per
@@ -904,8 +867,7 @@ export class StackHealthService {
         const dropLoginTelemetry = reportHasNewLoginTelemetry(report) && hasStackReportDowngrade(error, "login_telemetry");
         const dropObserveCounters = reportHasObserveCounters(report) && hasStackReportDowngrade(error, "observe_counters");
         const dropClientPolicy = report.capabilities !== undefined && hasStackReportDowngrade(error, "client_policy");
-        const dropPassedOver = hasStackReportDowngrade(error, "passed_over");
-        if (dropEntryRefusals || dropLoginTelemetry || dropObserveCounters || dropClientPolicy || dropPassedOver) {
+        if (dropEntryRefusals || dropLoginTelemetry || dropObserveCounters || dropClientPolicy) {
           let downgradedReport: StackReport = report;
           const dropped: string[] = [];
           if (dropEntryRefusals) {
@@ -928,11 +890,6 @@ export class StackHealthService {
             this.#downgradedClientPolicyAt = now;
             downgradedReport = withoutClientPolicy(downgradedReport);
             dropped.push("client_policy");
-          }
-          if (dropPassedOver) {
-            this.#downgradedPassedOverAt = now;
-            downgradedReport = withoutPassedOver(downgradedReport);
-            dropped.push("passed_over");
           }
           const downgraded = this.#fitted(downgradedReport);
           recorded = await options.source.report({ ...downgraded.report, seq: this.#seq });
@@ -1022,7 +979,6 @@ export class StackHealthService {
         windows: (health === null ? (this.#settled.get(account.id)?.windows ?? []) : (live?.windows ?? []).map(reportWindow)).slice(0, STACK_REPORT_WINDOWS_MAX),
         ...(login === undefined ? {} : { login }),
         ...(clientPolicy ? clientRefusalsOf(egressById.get(account.id)?.client_refusals, now) : {}),
-        ...this.#passedOverOf(account.id, now),
       };
     });
     return {

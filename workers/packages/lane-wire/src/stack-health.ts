@@ -15,7 +15,9 @@
  * written by egress as `class` on `end` and `refused`. The last two are gray-jobs' alone, of a container call that made
  * no attempt and whose fault is the relay's (account `''`): `relay_declined` when the relay's software declined it
  * (the trace's `fault.why`; relay integration standard rule 1, which counts it against nothing), `container_fault`
- * otherwise. Egress never writes either.
+ * otherwise. Egress never writes either. `proxy_rest` is a call egress refused while the account rests because its proxy is
+ * down (429 `stack_account_cooling`): no limit of the account's (`cooling`), and no failure of the proxy (`proxy`), which
+ * was not tried.
  */
 export const STACK_ATTEMPT_CLASSES = [
   "ok",
@@ -38,6 +40,7 @@ export const STACK_ATTEMPT_CLASSES = [
   "challenge",
   "connect",
   "proxy",
+  "proxy_rest",
   "relay_refused",
   "cooling",
   "credential_unknown",
@@ -195,6 +198,7 @@ export const STACK_FAULT_WHYS = [
   "event_mismatch",
   "event_unrecorded",
   "feed_invalid",
+  "first_byte_limit",
   "no_event",
   "no_vendor_answer",
   "queued_unrecorded",
@@ -291,6 +295,7 @@ export const STACK_ACCOUNT_STATE_REASONS = [
   "challenge",
   "connect",
   "proxy",
+  "proxy_rest",
   "relay_refused",
   "cooling",
   "credential_unknown",
@@ -365,6 +370,13 @@ export const STACK_VENDOR_ERRORS = [
 ] as const;
 export type StackVendorError = (typeof STACK_VENDOR_ERRORS)[number];
 
+/**
+ * What the vendor's 401, or its 403 of a revoked token, said of an account's access token (egress stack_renewals.go `stackAuthRefusals`): `invalid`, a
+ * token it does not know, without saying why; `other`, any other words or none. Never the vendor's text.
+ */
+export const STACK_AUTH_REFUSALS = ["revoked", "expired", "invalid", "other"] as const;
+export type StackAuthRefusal = (typeof STACK_AUTH_REFUSALS)[number];
+
 /** How a renewal of a sign-in's token ended (egress stack_renewals.go): `unanswered`, no token came though the vendor may have renewed; `failed`, any other end. */
 export const STACK_RENEWAL_RESULTS = ["ok", "refused", "unanswered", "failed"] as const;
 export type StackRenewalResult = (typeof STACK_RENEWAL_RESULTS)[number];
@@ -373,7 +385,7 @@ export const STACK_CONFIRM_RESULTS = ["ok", "refused", "failed", "not_run"] as c
 export type StackConfirmResult = (typeof STACK_CONFIRM_RESULTS)[number];
 
 /** The members a sign-in's state gained after its first form: a bridge older than one refuses the report that carries it. */
-export const STACK_LOGIN_LATER_KEYS = ["has_refresh_token", "vendor_error", "lost_answers", "renewals", "confirm_test"] as const;
+export const STACK_LOGIN_LATER_KEYS = ["has_refresh_token", "vendor_error", "lost_answers", "renewals", "confirm_test", "auth_refusal"] as const;
 
 /**
  * The client identity a relay registered per account (S32a), retired on 2026-11-18: the console checks a stored

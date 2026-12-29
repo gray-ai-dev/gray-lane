@@ -19,7 +19,7 @@ import { IsolateTables } from "../tables.ts";
 import { trustGate } from "../trust.ts";
 import { BridgeCallError, sanitizeBridgeRequestId, type BridgeClientOptions } from "./remote/client.ts";
 import { remoteEndpointLocator, remoteEndpointRootLocator } from "./remote/endpoint.ts";
-import { remoteKeyRevoked, remoteShardLocator } from "./remote/account.ts";
+import { remoteHoldRaiser, remoteKeyRevoked, remoteShardLocator } from "./remote/account.ts";
 import { laneAlerts } from "./remote/alerts.ts";
 import { remoteSinks } from "./remote/sinks.ts";
 import { RemoteSnapshotSource } from "./remote/snapshot.ts";
@@ -29,7 +29,7 @@ import { remoteContinuation } from "./remote/continuation.ts";
 import { LaneFetchRefusal } from "./fetch-refusal.ts";
 import { gatedUpstreamAuth } from "./kms-lease.ts";
 import { endpointRowsOfSnapshot, type EntryEndpointRoutes } from "./endpoint-routes.ts";
-import type { LaneAttestedUpstreams, LaneDeps, LaneGatewayDeps, LanePeers, LaneVideos, StackTransport } from "./types.ts";
+import type { LaneAttestedUpstreams, LaneDeps, LaneFidesUpstreams, LaneGatewayDeps, LanePeers, LaneVideos, StackTransport } from "./types.ts";
 import type { EntryRefusalRecorder } from "./observability.ts";
 import type { LaneProcessState } from "./state.ts";
 
@@ -177,6 +177,8 @@ export interface LaneRequestState {
   readonly endpointRoutes?: EntryEndpointRoutes;
   /** Attested upstream coordinator (`c8s/attest-lb/v1`); absent on stack VMs or without release keys. */
   readonly attestedUpstreams?: LaneAttestedUpstreams;
+  /** `fides-cvm/v1` attested upstreams; present only on an entry with `LANE_FIDES_UPSTREAMS` on. */
+  readonly fidesUpstreams?: LaneFidesUpstreams;
   /**
    * An entry's video jobs (`video-jobs.ts`, docs/design/standard-media-at-entry.md section 2.7): the job store behind
    * the bridge and this replica's lease index. Beside `endpointRoutes`; absent on a relay stack VM.
@@ -276,6 +278,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
       const endpointRows = endpointRowsOfSnapshot(snapshot);
       state.endpointRoutes?.sync(snapshot.version, endpointRows);
       state.attestedUpstreams?.sync?.(snapshot.version, endpointRows);
+      state.fidesUpstreams?.syncSnapshot?.(snapshot);
     },
   });
   const sinks = remoteSinks(bridge);
@@ -330,6 +333,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     // A rate-overlay pool's admit names its pool, so a committed pool's request draws its commitment: the shards behind
     // lane-bridge run the settlement policy, and the remote client sends the pool only to a bridge that reads it.
     overlayPoolAdmit: true,
+    holdRaise: remoteHoldRaiser(bridge, cfg.laneBridgeAnswerMarginMs, state.state.bridgeReads),
   };
   // The seam's per-request view of the same boot state: the stores and clients the hooks call.
   const lane: LaneDeps = {
@@ -348,6 +352,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     ...(state.peers === undefined ? {} : { peers: state.peers }),
     ...endpointRouteDeps(state.endpointRoutes),
     ...(state.attestedUpstreams === undefined ? {} : { attestedUpstreams: state.attestedUpstreams }),
+    ...(state.fidesUpstreams === undefined ? {} : { fidesUpstreams: state.fidesUpstreams }),
     ...(state.videos === undefined ? {} : { videos: state.videos }),
     ...(state.arrival === undefined ? {} : { arrival: state.arrival }),
     ...(state.refusals === undefined ? {} : { refusals: state.refusals }),

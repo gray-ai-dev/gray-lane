@@ -42,21 +42,14 @@ export const stackCapabilitiesSchema = z
 
 /**
  * How often egress refused a relay's call because the account does not take the request's client: per account and closed
- * UTC hour, in ranges, so no count or time of a single request leaves the VM. `1-9` comes only from a VM before CLIENT_HOUR_BUCKETS:
- * the wire still takes it, and the console leaves it out (`storedReportAccount`).
+ * UTC hour, in ranges, so no count or time of a single request leaves the VM. An hour without one is left out.
  */
 export const CLIENT_REFUSAL_BUCKETS = ["1-9", "10-99", "100+"] as const;
 export type ClientRefusalBucket = (typeof CLIENT_REFUSAL_BUCKETS)[number];
-/**
- * The ranges a VM reports of `client_refusals` and `passed_over`. An hour with fewer than ten stays in the VM: with one
- * client on a list and one request in the hour, it would name that request's client.
- */
-export const CLIENT_HOUR_BUCKETS = ["10-99", "100+"] as const satisfies readonly ClientRefusalBucket[];
-export type ClientHourBucket = (typeof CLIENT_HOUR_BUCKETS)[number];
 /** The most closed hours one account's report names. */
 export const CLIENT_REFUSAL_HOURS_MAX = 24;
 
-/** The range `count` falls in; null for fewer than ten, which are not reported. */
-export function clientHourBucketOf(count: number): ClientHourBucket | null {
-  return count < 10 ? null : count < 100 ? "10-99" : "100+";
+/** The range `count` falls in; null for none. */
+export function clientRefusalBucketOf(count: number): ClientRefusalBucket | null {
+  return count < 1 ? null : count < 10 ? "1-9" : count < 100 ? "10-99" : "100+";
 }

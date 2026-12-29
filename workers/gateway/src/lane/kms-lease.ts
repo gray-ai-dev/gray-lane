@@ -317,7 +317,6 @@ export function gatedUpstreamAuth(store: LaneCredentialSource, gate: KmsLeaseGat
 export function gatedStackConfig(provider: StackRelayConfigProvider, gate: KmsLeaseGate | null, _now?: () => number): StackRelayConfigProvider {
   if (gate === null) return provider;
   const violation = provider.violation;
-  const passedOver = provider.passedOver;
   return {
     // Both are the boot's, fixed (the measured relay id and image).
     relayId: provider.relayId,
@@ -327,6 +326,5 @@ export function gatedStackConfig(provider: StackRelayConfigProvider, gate: KmsLe
       return gate.serving() ? config : null;
     },
     ...(violation === undefined ? {} : { violation: (found, requestId, ctx) => violation.call(provider, found, requestId, ctx) }),
-    ...(passedOver === undefined ? {} : { passedOver: (accountIds) => passedOver.call(provider, accountIds) }),
   };
 }

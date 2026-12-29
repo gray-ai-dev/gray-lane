@@ -30,7 +30,7 @@ export const BILLING_UNITS = ["images", "videos", "seconds", "characters", "requ
 /** supply.rs GEMINI_MODALITIES. */
 export const GEMINI_MODALITIES = ["TEXT", "IMAGE", "AUDIO", "VIDEO", "DOCUMENT"] as const;
 /** Accelerated service tiers that may appear in evidence when non-standard pricing applied. */
-export const EVIDENCE_SERVICE_TIERS = ["fast", "priority"] as const;
+export const EVIDENCE_SERVICE_TIERS = ["fast", "priority", "turbo"] as const;
 export type EvidenceServiceTier = (typeof EVIDENCE_SERVICE_TIERS)[number];
 /** Per-call billable hosted tool names that may appear in evidence usage and prices. */
 export const EVIDENCE_HOSTED_TOOLS = ["web_search", "google_search", "code_execution", "file_search"] as const;

@@ -31,7 +31,8 @@ import {
 } from "@gray/attest";
 import { passedClientHeaders } from "@gray/lane-wire";
 import { openAiFamily, PROTOCOLS, withDefaultAccept, type BodyLayout, type Protocol } from "@gray/protocol";
-import { readTopLevelRewriteView } from "../parse.ts";
+import { REWRITE_CONTROL_KEYS, readTopLevelRewriteView } from "../parse.ts";
+import { FIDES_CACHE_SALT_MEMBER, fidesForward, type FidesScopeInput } from "./fides-forward.ts";
 import { isAllowedRefusalParam } from "../refusal-log.ts";
 import { CLIENT_NOT_ACCEPTED, ROUTE_INELIGIBLE } from "../routes.ts";
 import type { RequestRecord } from "../sinks.ts";
@@ -72,11 +73,14 @@ export const EGRESS_OWN_HEADER = "x-gray-peer-sent";
  */
 export const ATTESTED_LEAF_HEADER = "x-gray-attested-leaf";
 
+export { CACHE_SCOPE_ECHO_MISMATCH, CACHE_SCOPE_HEADER, CACHE_SCOPE_SHA256_HEADER } from "./cache-scope.ts";
+
 /**
- * Returns `response` with egress and C8s internal attestation headers removed (any header whose
- * lowercased name with `_` normalized to `-` equals `x-gray-attested-leaf`, starts with
- * `x-gray-attested-`, or starts with `x-c8s-`). Preserves `x-gray-peer-sent` (`EGRESS_OWN_HEADER`)
- * so `egressOwnAnswer` classification remains intact on non-2xx responses.
+ * Returns `response` with egress, C8s attestation, and cache-scope internal headers removed (any
+ * header whose lowercased name with `_` normalized to `-` equals `x-gray-attested-leaf`, starts
+ * with `x-gray-attested-`, equals `x-gray-cache-scope`, starts with `x-gray-cache-scope-`, or
+ * starts with `x-c8s-`). Preserves `x-gray-peer-sent` (`EGRESS_OWN_HEADER`) so `egressOwnAnswer`
+ * classification remains intact on non-2xx responses.
  */
 export function stripAttestedResponseHeaders(response: Response): Response {
   const toDelete: string[] = [];
@@ -85,6 +89,8 @@ export function stripAttestedResponseHeaders(response: Response): Response {
     if (
       normalized === ATTESTED_LEAF_HEADER ||
       normalized.startsWith("x-gray-attested-") ||
+      normalized === "x-gray-cache-scope" ||
+      normalized.startsWith("x-gray-cache-scope-") ||
       normalized.startsWith("x-c8s-")
     ) {
       toDelete.push(name);
@@ -132,6 +138,10 @@ const EGRESS_BEFORE_VENDOR = [
   "attested_connect_failed",
   "attested_tls_failed",
   "attested_pin_mismatch",
+  // A fides gateway that refused the provider key, limited it, or opened no tunnel: no byte reached a machine.
+  "fides_key_refused",
+  "fides_key_limited",
+  "fides_tunnel_refused",
 ] as const;
 
 /**
@@ -487,8 +497,19 @@ export type Forwarded =
       readonly events: readonly Readonly<Record<string, unknown>>[];
       readonly applied: readonly AppliedRecord[];
       readonly continuationExpanded?: LaneContinuationExpanded;
+      /** A `fides-cvm/v1` attempt's egress path, from `fidesForward`: the only path such an attempt is sent to. */
+      readonly fidesPath?: string;
     }
   | { readonly ok: false; readonly error: ApiError };
+
+/** A `fides-cvm/v1` attempt's target: its pin id (the egress route id) and what its cache scope is derived from. */
+export interface FidesTarget {
+  readonly routeId: string;
+  readonly scope: FidesScopeInput;
+}
+
+/** The view's keys for a fides attempt: the control members and the salt, which `fidesForward` must see to replace. */
+const FIDES_VIEW_KEYS: ReadonlySet<string> = new Set([...REWRITE_CONTROL_KEYS, FIDES_CACHE_SALT_MEMBER]);
 
 export function forwardedBody(
   received: Uint8Array,
@@ -496,6 +517,7 @@ export function forwardedBody(
   plan: RewritePlan,
   appends: readonly AppendedText[],
   layout?: BodyLayout | null,
+  fides?: FidesTarget,
 ): Forwarded {
   if (protocol !== "anthropic_messages" && protocol !== "open_ai_chat" && protocol !== "open_ai_responses") {
     return { ok: false, error: new ApiError(400, "invalid_protocol_request").withMessage("This endpoint serves the Anthropic Messages, Chat Completions, and Responses APIs.") };
@@ -506,16 +528,26 @@ export function forwardedBody(
   // so Tier B bodies up to 32 MiB never materialize a multi-tens-of-MiB V8 object tree.
   const view = readTopLevelRewriteView(received, {
     ...(layout === undefined ? {} : { layout }),
+    ...(fides === undefined ? {} : { keys: FIDES_VIEW_KEYS }),
     checkInputString: plan.codex && protocol === "open_ai_responses",
   });
   if (!view.ok) {
     return { ok: false, error: view.reason === "duplicate_key" ? laneDuplicateKey() : new ApiError(400, "invalid_json") };
   }
-  const ops = planOps(plan, protocol, view.value);
-  if (!ops.ok) {
-    return { ok: false, error: ops.reason === "duplicate_key" ? laneDuplicateKey() : new ApiError(400, "invalid_stream_options") };
+  const planned = planOps(plan, protocol, view.value);
+  if (!planned.ok) {
+    return { ok: false, error: planned.reason === "duplicate_key" ? laneDuplicateKey() : new ApiError(400, "invalid_stream_options") };
   }
-  const applied = applyDeclaredChanges(received, protocol as LaneProtocol, { grayOps: ops.ops, appends, policy: rewritePolicyOf(ops.ops) });
+  let ops = planned.ops;
+  let fidesPath: string | undefined;
+  if (fides !== undefined) {
+    // The salt op goes in last, on the body that is sent, before it is hashed; the path is the one it names.
+    const forward = fidesForward({ protocol, routeId: fides.routeId, body: view.value, ops, scope: fides.scope });
+    if (!forward.ok) return { ok: false, error: fidesRefused(forward.reason) };
+    ops = forward.ops;
+    fidesPath = forward.path;
+  }
+  const applied = applyDeclaredChanges(received, protocol as LaneProtocol, { grayOps: ops, appends, policy: rewritePolicyOf(ops) });
   if (!applied.ok) {
     if (applied.code === "duplicate_key") return { ok: false, error: laneDuplicateKey() };
     if (applied.code === "position_protocol" || applied.code === "invalid_text" || applied.code === "append_shape") {
@@ -524,7 +556,21 @@ export function forwardedBody(
     }
     return { ok: false, error: new ApiError(400, "invalid_json").withMessage("The request body could not be prepared for forwarding. Check that the body is valid JSON.") };
   }
-  return { ok: true, bytes: applied.forwarded, events: applied.events.map((event) => event as unknown as Readonly<Record<string, unknown>>), applied: applied.applied };
+  return {
+    ok: true,
+    bytes: applied.forwarded,
+    events: applied.events.map((event) => event as unknown as Readonly<Record<string, unknown>>),
+    applied: applied.applied,
+    ...(fidesPath === undefined ? {} : { fidesPath }),
+  };
+}
+
+/** `fidesForward`'s refusal as the attempt's answer: another API is the client's; the rest are Gray's, and fixed. */
+export function fidesRefused(reason: string): ApiError {
+  if (reason === "not_chat") {
+    return new ApiError(400, "wrong_api_for_model").withMessage("Attested upstream routes require the model's native API and cannot be reached through protocol translation.");
+  }
+  return new ApiError(503, "attested_upstream_unavailable").withMessage("The attested upstream could not be prepared for this request. Try again.");
 }
 
 /** The `request.modified` events of an op list, as the receipt builder takes them (one per op, in order). */
@@ -584,6 +630,8 @@ export function addReceiptEvents(builder: ReceiptBuilder, input: { readonly rece
         modelId: input.draft.upstreamModel,
         required: input.draft.upstream.required,
         sessionId: input.draft.upstream.sessionId,
+        ...(input.draft.upstream.cacheScopeSha256 === undefined ? {} : { cacheScopeSha256: input.draft.upstream.cacheScopeSha256 }),
+        ...(input.draft.upstream.sentAtSec === undefined ? {} : { sentAt: BigInt(input.draft.upstream.sentAtSec) }),
       });
     } else {
       builder.addUpstreamVerificationFailed(upstreamFailure(input.draft));
@@ -794,6 +842,7 @@ export const LANE_RECORD_POLICY = Object.freeze({
   toolCalls: "keep",
   toolNames: "empty_array",
   reasoningTokens: "keep",
+  responseReasoning: "keep",
   isolateInFlight: "keep",
   heldBytes: "keep",
   trustMode: "keep",
@@ -896,6 +945,8 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "stage",
   "endpoint",
   "endpoint_id",
+  "upstream_id",
+  "source",
   "relay",
   "code",
   "error",
@@ -916,6 +967,8 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "threshold_ms",
   "charged_microusd",
   "clamped_microusd",
+  // An answer above its narrowed hold whose raise did not come (`settle_raise_failed`): what was not collected.
+  "uncollected_microusd",
   "input_microusd",
   "output_microusd",
   "cache_write_unsplit",
@@ -937,6 +990,15 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "refusal_param",
   "missing_capabilities",
   "combination",
+  // A c8s attested upstream's refused log (`attested_upstream_refresh_failed`): the verifier's own words about the
+  // upstream's log (sequence numbers, hashes, cluster ids; never a request's), only on that event, checked below, and
+  // how often the same refusal came and how long the registry now waits.
+  "verifier_detail",
+  "times",
+  "pause_ms",
+  // A fides session's kept piece found gone (`fides_evidence_piece_lapsed`): how many days old the session is, so a
+  // piece lapsing in its last day reads apart from lost storage.
+  "age_days",
 ] as const);
 
 /**
@@ -963,10 +1025,14 @@ export const LANE_LOG_DROPPED = Object.freeze([
 ] as const);
 
 const LANE_LOG_ALLOWED_SET: ReadonlySet<string> = new Set(LANE_LOG_ALLOWED);
+/** `verifier_detail`: printable ASCII, at most 200 characters, the log writer's own bound (attested-upstream.ts `ATTESTED_REFRESH_DETAIL_MAX`). */
+const LANE_LOG_VERIFIER_DETAIL_PATTERN = /^[\x20-\x7e]{1,200}$/;
 /** The containers @gray/media sniffs a reference clip as (`sniffVideo`, `sniffAudio`). */
 const LANE_LOG_CONTAINERS: ReadonlySet<string> = new Set(["mp4", "mov", "webm", "mp3", "wav", "m4a", "ogg", "flac"]);
 /** A reference clip's request field: a field name, and an array index for an array field (`reference_videos[1]`). */
 const LANE_LOG_CLIP_PATTERN = /^[A-Za-z0-9_.-]{1,40}(\[[0-9]{1,3}\])?$/;
+const LANE_LOG_OPAQUE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const LANE_LOG_KEY_SOURCES: ReadonlySet<string> = new Set(["app", "boot"]);
 const LANE_LOG_PROTOCOLS: ReadonlySet<string> = new Set(PROTOCOLS);
 /** Exact closed set of capability labels emitted by `resolution.ts` and `@gray/media` in 400 `unsupported_capability`. */
 export const LANE_LOG_MISSING_CAPABILITIES = Object.freeze([
@@ -1008,12 +1074,18 @@ export function laneSafeLog<T extends object>(event: T): T {
     }
     if (name === "step") {
       if (typeof value !== "string" || !LANE_LOG_DISPATCH_STEPS.has(value)) continue;
+    } else if (name === "upstream_id") {
+      if (typeof value !== "string" || !LANE_LOG_OPAQUE_ID_PATTERN.test(value)) continue;
+    } else if (name === "source") {
+      if (typeof value !== "string" || !LANE_LOG_KEY_SOURCES.has(value)) continue;
     } else if (name === "permit_reason") {
       if (typeof value !== "string" || !LANE_LOG_DISPATCH_PERMIT_REASONS.has(value)) continue;
     } else if (name === "borrowing") {
       if (typeof value !== "boolean") continue;
     } else if (name === "endpoint_shard") {
       if (typeof value !== "string" || !ROUTING_DISPATCH_SHARD_PATTERN.test(value)) continue;
+    } else if (name === "verifier_detail") {
+      if (typeof value !== "string" || !LANE_LOG_VERIFIER_DETAIL_PATTERN.test(value) || (event as { event?: unknown }).event !== "attested_upstream_refresh_failed") continue;
     } else if (name === "media_kind") {
       if (value !== "video" && value !== "audio") continue;
     } else if (name === "container") {

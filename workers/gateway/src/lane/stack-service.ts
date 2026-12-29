@@ -331,11 +331,6 @@ export class StackConfigService implements StackRelayConfigProvider {
     if (held && ctx !== undefined) ctx.waitUntil(this.refresh());
   }
 
-  /** `StackRelayConfigProvider.passedOver`: counted by account health for the report. */
-  passedOver(accountIds: readonly string[]): void {
-    this.#options.health?.passedOver(accountIds);
-  }
-
   /** The versions `GET …/version` answers now, or null before egress acknowledged any. */
   get announced(): StackAnnounced | null {
     return this.#announced;

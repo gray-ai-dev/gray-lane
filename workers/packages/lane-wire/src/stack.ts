@@ -126,6 +126,9 @@ export function stackIdentityProblem(vendor: StackVendorName, identity: StackIde
   return null;
 }
 
+/** The most routes one account names a list of its own for. */
+export const STACK_ACCOUNT_CLIENT_ROUTES_MAX = 1024;
+
 /**
  * One upstream account (section 8): vendors as section 8 names them, `@gray/control` STACK_VENDORS. `credential_type`
  * (the sealed credential's type the relay declares) and `identity` (S32a) are later members: absent when the relay set
@@ -156,6 +159,7 @@ const accountSchema = z
     route_accepted_clients: z
       .array(z.object({ protocol: z.string(), requested_model: z.string(), accepted_clients: acceptedClientsListSchema.nullable() }).strict())
       .min(1)
+      .max(STACK_ACCOUNT_CLIENT_ROUTES_MAX)
       .refine((rows) => new Set(rows.map((r) => `${r.protocol}\0${r.requested_model}`)).size === rows.length, { message: "a route is listed twice" })
       .optional(),
   })

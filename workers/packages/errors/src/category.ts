@@ -50,6 +50,10 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
     [
       "key_rate_limit",
       "free_disconnect_throttled",
+      "model_group_concurrency_limited",
+      "model_group_rate_limited",
+      "workspace_concurrency_limited",
+      "workspace_rate_limited",
       "gateway_capacity",
       "upstream_rate_limited",
       "setup_claim_rate_limit",

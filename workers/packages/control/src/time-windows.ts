@@ -70,7 +70,29 @@ export interface TimeWindowedOfferTerms {
   readonly cache_write_microusd_per_million: number | null;
   readonly cache_write_1h_microusd_per_million: number | null;
   readonly long_context?: TimeWindowLongContextRates | null;
+  readonly service_tiers?: Readonly<Partial<Record<string, ServiceTierRawRates | null>>> | null;
+  readonly serviceTiers?: Readonly<Partial<Record<string, ResolvedServiceTierRates | null>>> | null;
   readonly time_windows?: readonly OfferTimeWindow[] | null;
+}
+
+/** Snake_case native service-tier rates on an offer (`OfferServiceTierTerms`). */
+export interface ServiceTierRawRates {
+  readonly input_microusd_per_million: number;
+  readonly output_microusd_per_million: number;
+  readonly cache_read_microusd_per_million: number | null;
+  readonly cache_write_microusd_per_million: number | null;
+  readonly cache_write_1h_microusd_per_million: number | null;
+  readonly long_context?: TimeWindowLongContextRates | null;
+}
+
+/** CamelCase native service-tier rates returned by canonical resolvers. */
+export interface ResolvedServiceTierRates {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number | null;
+  readonly cacheWrite: number | null;
+  readonly cacheWrite1h: number | null;
+  readonly longContext: ResolvedLongContextRates | null;
 }
 
 /** Token rates resolved from `OfferTerms` at a single pricing instant `atMs`. */
@@ -114,6 +136,8 @@ export interface ResolvedTokenRates {
   readonly cacheWrite: number | null;
   readonly cacheWrite1h: number | null;
   readonly longContext: ResolvedLongContextRates | null;
+  /** Native service-tier rate tables when valid for this offer (`null` whenever `time_windows` is non-empty). */
+  readonly serviceTiers: Readonly<Partial<Record<string, ResolvedServiceTierRates>>> | null;
   readonly activeWindowIndex: number;
 }
 
@@ -272,16 +296,48 @@ function camelLongContext(lc: TimeWindowLongContextRates | null): ResolvedLongCo
   };
 }
 
-/** CamelCase projection of `resolveOfferTermsAt(terms, atMs)` for consumers outside raw-offer codecs. */
-export function resolvedTokenRatesAt(terms: TimeWindowedOfferTerms, atMs: number): ResolvedTokenRates {
-  const r = resolveOfferTermsAt(terms, atMs);
+function camelTokenRates(r: ServiceTierRawRates): ResolvedServiceTierRates {
   return {
     input: r.input_microusd_per_million,
     output: r.output_microusd_per_million,
     cacheRead: r.cache_read_microusd_per_million,
     cacheWrite: r.cache_write_microusd_per_million,
     cacheWrite1h: r.cache_write_1h_microusd_per_million,
-    longContext: camelLongContext(r.long_context),
+    longContext: camelLongContext(r.long_context ?? null),
+  };
+}
+
+/**
+ * CamelCase native service-tier rate tables for `terms`, returning `null` whenever the offer declares
+ * `time_windows` (Option A mutual exclusion: time-windowed offers never expose out-of-window service-tier rates).
+ */
+export function resolvedServiceTiersOf(
+  terms: Pick<TimeWindowedOfferTerms, "time_windows" | "service_tiers" | "serviceTiers">,
+): Readonly<Partial<Record<string, ResolvedServiceTierRates>>> | null {
+  if (hasTimeWindowsOfferTerms(terms)) return null;
+  if (terms.serviceTiers != null) {
+    const out: Record<string, ResolvedServiceTierRates> = {};
+    for (const [name, tier] of Object.entries(terms.serviceTiers)) {
+      if (tier != null) out[name] = tier;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+  const raw = terms.service_tiers;
+  if (raw == null) return null;
+  const out: Record<string, ResolvedServiceTierRates> = {};
+  for (const [name, tier] of Object.entries(raw)) {
+    if (tier == null) continue;
+    out[name] = camelTokenRates(tier);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/** CamelCase projection of `resolveOfferTermsAt(terms, atMs)` for consumers outside raw-offer codecs. */
+export function resolvedTokenRatesAt(terms: TimeWindowedOfferTerms, atMs: number): ResolvedTokenRates {
+  const r = resolveOfferTermsAt(terms, atMs);
+  return {
+    ...camelTokenRates(r),
+    serviceTiers: resolvedServiceTiersOf(terms),
     activeWindowIndex: r.activeWindowIndex,
   };
 }
@@ -290,12 +346,7 @@ export function resolvedTokenRatesAt(terms: TimeWindowedOfferTerms, atMs: number
 export function allOfferTokenRateSets(terms: TimeWindowedOfferTerms): readonly OfferTokenRateSet[] {
   return allOfferRateSets(terms).map((r) => ({
     windowIndex: r.windowIndex,
-    input: r.input_microusd_per_million,
-    output: r.output_microusd_per_million,
-    cacheRead: r.cache_read_microusd_per_million,
-    cacheWrite: r.cache_write_microusd_per_million,
-    cacheWrite1h: r.cache_write_1h_microusd_per_million,
-    longContext: camelLongContext(r.long_context),
+    ...camelTokenRates(r),
   }));
 }
 

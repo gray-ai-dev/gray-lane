@@ -14,6 +14,7 @@ import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
 import { flushSinks } from "../lane/remote/sinks.ts";
 import { signEntryReceipt } from "../lane/standard-api.ts";
 import { type RefusalDetail, refusalDetailLogLine, refusalDetailOf } from "../refusal-log.ts";
+import { pinnedByCustomer } from "../inference/settle-pure.ts";
 import { failoverPriceMultipleOf, preferenceSummaryOf, recordOfFacts, zeroAttemptSkips } from "../request-routing.ts";
 import { emitRecord, recordDelivery, type AdmissionStage, type RequestOutcome, type RequestRecord } from "../sinks.ts";
 import { settledBy } from "../withheld.ts";
@@ -126,6 +127,7 @@ export function record(
     toolCalls: null,
     toolNames: null,
     reasoningTokens: null,
+    responseReasoning: null,
     isolateInFlight: run.isolateInFlight,
     heldBytes: run.heldBytes,
     trustMode: run.deps.gate.mode,
@@ -158,7 +160,8 @@ export function record(
       undefined,
       failoverPriceMultipleOf(run.routingFacts, run.attempts, outcome, run.model),
       {
-        preferenceSummary: run.preferenceRecord === null ? null : preferenceSummaryOf(run.preferenceRecord),
+        preferenceSummary:
+          run.preferenceRecord === null ? null : preferenceSummaryOf(run.preferenceRecord, pinnedByCustomer({ modelCheck: false }, run.preference, run.ignoreSingleSupplier)),
         clientRetrying: run.clientRetrying,
         retryStop: run.retryStop,
       },

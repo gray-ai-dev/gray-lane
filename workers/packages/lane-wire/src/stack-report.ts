@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CLIENT_REFUSAL_BUCKETS, CLIENT_REFUSAL_HOURS_MAX, CLIENT_HOUR_BUCKETS, stackCapabilitiesSchema, type ClientRefusalBucket, type ClientHourBucket } from "./client-class.ts";
+import { CLIENT_REFUSAL_BUCKETS, CLIENT_REFUSAL_HOURS_MAX, stackCapabilitiesSchema, type ClientRefusalBucket } from "./client-class.ts";
 import { BridgeWireError } from "./error.ts";
 import { integersOfJson, numbersOfJson, uintSchema } from "./ints.ts";
 import {
@@ -13,9 +13,11 @@ import {
   STACK_CREDENTIAL_TYPES,
   STACK_LOGIN_BY,
   STACK_LOGIN_CODES,
+  STACK_AUTH_REFUSALS,
   STACK_VENDOR_ERRORS,
   STACK_RENEWAL_RESULTS,
   STACK_CONFIRM_RESULTS,
+  type StackAuthRefusal,
   type StackVendorError,
   type StackRenewalResult,
   type StackConfirmResult,
@@ -290,6 +292,8 @@ export const stackReportLoginSchema = z
     renewals: z.array(z.object({ result: z.enum(STACK_RENEWAL_RESULTS), status: httpStatus.nullable(), hour_ms: hour }).strict()).min(1).max(2).optional(),
     /** How egress's last test of the access token after a 401 ended. Absent when none, and from older VMs. */
     confirm_test: z.object({ result: z.enum(STACK_CONFIRM_RESULTS), status: httpStatus.nullable(), hour_ms: hour }).strict().optional(),
+    /** What the vendor's last 401 of the access token in use said of it, or a 403 that calls it revoked, until a new one came. Absent when none, and from older VMs. */
+    auth_refusal: z.enum(STACK_AUTH_REFUSALS).optional(),
   })
   .strict();
 
@@ -307,18 +311,6 @@ const accountSchema = z
     /** Egress's refusals of a client the account does not take, by closed hour (client-class.ts); absent when none. */
     client_refusals: z
       .array(z.object({ hour_ms: hour, bucket: z.enum(CLIENT_REFUSAL_BUCKETS) }).strict())
-      .min(1)
-      .max(CLIENT_REFUSAL_HOURS_MAX)
-      .refine((rows) => new Set(rows.map((r) => r.hour_ms)).size === rows.length, { message: "an hour is listed twice" })
-      .optional(),
-    /**
-     * Requests the relay's software declined with no call that egress recorded, although this account takes their client,
-     * was free and had not been used since it refused another client: by closed hour in CLIENT_HOUR_BUCKETS; an hour with fewer is left out. Of accounts with a client limit alone; no
-     * client, request or time is named.
-     * Absent when none and from a VM before it.
-     */
-    passed_over: z
-      .array(z.object({ hour_ms: hour, bucket: z.enum(CLIENT_HOUR_BUCKETS) }).strict())
       .min(1)
       .max(CLIENT_REFUSAL_HOURS_MAX)
       .refine((rows) => new Set(rows.map((r) => r.hour_ms)).size === rows.length, { message: "an hour is listed twice" })
@@ -531,8 +523,6 @@ export interface StackReportAccount {
   readonly login?: StackReportLogin | null;
   /** Egress's refusals of a client the account does not take, by closed hour; absent when none. */
   readonly client_refusals?: readonly { readonly hour_ms: number; readonly bucket: ClientRefusalBucket }[];
-  /** Requests declined without asking egress though the account takes their client and was free, by closed hour. */
-  readonly passed_over?: readonly { readonly hour_ms: number; readonly bucket: ClientHourBucket }[];
 }
 /** A password account's sign-in as the report carries it, with JS numbers. */
 export interface StackReportLogin {
@@ -547,6 +537,7 @@ export interface StackReportLogin {
   readonly lost_answers?: number;
   readonly renewals?: readonly StackVendorCall<StackRenewalResult>[];
   readonly confirm_test?: StackVendorCall<StackConfirmResult>;
+  readonly auth_refusal?: StackAuthRefusal;
 }
 /** How one call of egress's to the vendor's token endpoint, or its test of a token, ended. */
 export interface StackVendorCall<R> {
@@ -633,11 +624,7 @@ export function storedReportAccount(value: unknown): StackReportAccount | null {
   try {
     const account = { proxy_id: null, in_flight_peak: null, reason: null, ...value };
     const parsed = storedAccountSchema.safeParse(integersOfJson(account, ""));
-    if (!parsed.success) return null;
-    // A VM before CLIENT_HOUR_BUCKETS also sent the range of fewer than ten.
-    const { client_refusals, ...rest } = numbersOfJson(parsed.data, "") as StackReportAccount;
-    const told = client_refusals?.filter((row) => row.bucket !== "1-9") ?? [];
-    return told.length === 0 ? rest : { ...rest, client_refusals: told };
+    return parsed.success ? numbersOfJson(parsed.data, "") as StackReportAccount : null;
   } catch {
     return null;
   }
