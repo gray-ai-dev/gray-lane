@@ -572,7 +572,7 @@ export function peerLayout(env, stack) {
   if (!["", "off", "redraw_only", "all"].includes(routingCongestionMode)) fail("ROUTING_CONGESTION_MODE is off, redraw_only, or all");
   const videoV25Wire = env.LANE_VIDEO_V25_WIRE ?? "";
   if (stack !== null && videoV25Wire !== "") fail("LANE_VIDEO_V25_WIRE is an entry's setting, never set in the relay-stack layout");
-  if (!["", "off", "on"].includes(videoV25Wire)) fail("LANE_VIDEO_V25_WIRE is off or on");
+  if (!["", "off", "on", "input_terms"].includes(videoV25Wire)) fail("LANE_VIDEO_V25_WIRE is off, on or input_terms");
   const fidesUpstreams = env.LANE_FIDES_UPSTREAMS ?? "";
   if (stack !== null && fidesUpstreams !== "") fail("LANE_FIDES_UPSTREAMS is an entry's setting, never set in the relay-stack layout");
   if (!["", "off", "on", "served"].includes(fidesUpstreams)) fail("LANE_FIDES_UPSTREAMS is off, on or served");

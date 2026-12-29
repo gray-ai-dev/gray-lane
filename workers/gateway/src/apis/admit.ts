@@ -105,7 +105,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     const passing = candidates
       .filter((c) => sized.has(c.record.endpointId))
       .map((c) => ({ quote: c.record.quote, rate: c.priced.rate, cacheTtlAsRequested: c.record.cacheTtlAsRequested }));
-    const calc = videoReservationOf(api.bound, api.videoPricing.inputMedia, passing, cfg.platformFeeBps, run.ceiling);
+    const calc = videoReservationOf(api.bound, api.videoPricing, passing, cfg.platformFeeBps, run.ceiling);
     if (!calc.ok) {
       if (calc.reason === "quote_unavailable") return refuse(run, new ApiError(503, "supplier_quote_unavailable"), "pricing");
       return refuse(run, new ApiError(400, "request_exceeds_cost_ceiling"), "cost_ceiling");

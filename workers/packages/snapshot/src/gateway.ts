@@ -16,6 +16,7 @@ import {
   type HostedToolName,
   type InputMediaPriceKind,
   type OfferInputUnitPrices,
+  type OfferInputVideoSecondPrices,
   type OfferLongContextTerms,
   type OfferServiceTierTerms,
   type OfferTimeWindow,
@@ -102,6 +103,10 @@ export interface GatewayMediaTerms {
   readonly inputUnitPrices?: OfferInputUnitPrices;
   /** Optional opt-in video pricing version (`"2.5"` enables strict v2.5 `size<->resolution` & modality matching); omitted on v2.4 offers. */
   readonly pricingVersion?: VideoPricingVersion;
+  /** Micro-USD per second of reference video by the output's resolution; omitted when unset. */
+  readonly inputVideoSecondPrices?: OfferInputVideoSecondPrices;
+  /** How many reference images of a request are free; omitted when unset. */
+  readonly inputImagesFree?: number;
 }
 
 export interface GatewayLongContextQuote {
@@ -641,6 +646,8 @@ function routeRecord(r: SnapshotRoute, enforceAvailability = true, builtAt?: num
         unitPrices: { ...t.media.unit_prices },
         ...((ip) => (ip === undefined ? {} : { inputUnitPrices: ip }))(gatewayInputUnitPrices(t.media.input_unit_prices)),
         ...(t.media.pricing_version === "2.5" ? { pricingVersion: "2.5" as const } : {}),
+        ...(t.media.input_video_second_prices == null ? {} : { inputVideoSecondPrices: { ...t.media.input_video_second_prices } }),
+        ...(t.media.input_images_free == null ? {} : { inputImagesFree: t.media.input_images_free }),
       },
       ...((lc) => (lc === undefined ? {} : { longContext: lc }))(gatewayLongContext(t.long_context)),
       ...((st) => (st === undefined ? {} : { serviceTiers: st }))(gatewayServiceTiers(t.service_tiers)),

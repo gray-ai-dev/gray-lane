@@ -19,7 +19,7 @@ import { countLiveKeyRate } from "../key-rate.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import { laneSafeLog, responseHash } from "../lane/hooks.ts";
 import { type VideoJobIo, advanceVideoJob, pollVideoJob, readWhole, videoJobRoute, videoJobVisible } from "../lane/video-jobs.ts";
-import { inputMediaPricesOf, videoInputMediaHoldBounds } from "../money.ts";
+import { inputMediaTermsOf } from "../money.ts";
 import { isVideoOfferRoutable, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
 import {
   VIDEO_GET_ATTEMPT_MS,
@@ -258,13 +258,13 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   // The evidence the job settles with, priced for the seconds held (the request's, or the default it names none of)
   // plus any composite input-media surcharges declared on the serving offer.
   const seconds = api.bound.units ?? DEFAULT_RESERVED_SECONDS;
-  const imPrices = inputMediaPricesOf(record.quote, cfg.platformFeeBps);
-  if (imPrices === undefined) {
+  const terms = api.videoPricing === undefined ? null : inputMediaTermsOf(record.quote, cfg.platformFeeBps, api.videoPricing);
+  if (terms === undefined || (terms !== null && "unpriced" in terms)) {
     emitStructuredLog(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "invalid input_unit_prices on offer" }), { stream: "error" });
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, "billing_usage_invalid");
     return fail(run, new ApiError(502, "billing_usage_invalid"), "video_evidence_invalid", attempt, 0);
   }
-  const heldInputMedia = api.videoPricing === undefined || imPrices === null ? undefined : videoInputMediaHoldBounds(api.videoPricing.inputMedia, imPrices.customer);
+  const heldInputMedia = terms?.counts;
   const frozenUsage = { ...ZERO_COUNTERS, units: seconds, ...(heldInputMedia === undefined ? {} : { input_media: heldInputMedia }) };
   const frozenRawUsage = { seconds, ...(heldInputMedia === undefined ? {} : { input_media: heldInputMedia }) };
   const evidence = await mediaEvidence({
@@ -277,7 +277,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
     usage: frozenUsage,
     unit: "seconds",
     rawUsage: frozenRawUsage,
-    ...(imPrices === null ? {} : { supplierInputMediaPrices: imPrices.supplier, customerInputMediaPrices: imPrices.customer }),
+    ...(terms === null ? {} : { supplierInputMediaPrices: terms.supplier, customerInputMediaPrices: terms.customer }),
   });
   const cost = usageCost(evidence.usage, customerRates(evidence), undefined, evidence.customer_input_media_prices);
   const verdict = cost === "amount" || cost > run.ceiling ? { ok: false as const, why: "the held seconds cannot be priced within the request's ceiling" } : judgeEvidence(evidence, cost);
@@ -298,7 +298,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
     }
     if (Object.keys(counts).length > 0) inputMediaHeld = counts as LaneVideoInputMediaCounts;
   }
-  const emitV25Wire = cfg.laneVideoV25Wire === "on";
+  const emitV25Wire = cfg.laneVideoV25Wire !== "off";
   const createdAt = clock();
   const create: LaneVideoJobCreate = {
     id: videoJobId(workspace, run.requestKey!),
@@ -327,6 +327,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
     secondsHeld: Number(seconds),
     ...(emitV25Wire && secondsRequested !== null ? { secondsRequested } : {}),
     ...(emitV25Wire && inputMediaHeld !== undefined ? { inputMediaHeld } : {}),
+    ...(terms?.imagesUploaded === undefined ? {} : { inputImagesUploaded: terms.imagesUploaded }),
     size: typeof size === "string" ? size : null,
     state: object.state,
     failure: object.state === "failed" ? "provider_failed" : null,

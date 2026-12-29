@@ -20,7 +20,7 @@ import { routeClassOfRoutes } from "../lane/observability.ts";
 import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, statedModel } from "../lane/standard-api.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import { mediaRouteOf, mediaSettings } from "../media.ts";
-import { pricedQuoteOf, unmeasuredPricedClip } from "../money.ts";
+import { inputMediaTermsOf, pricedQuoteOf, unmeasuredPricedClip } from "../money.ts";
 import { ignoreNarrowedToSingleSupplier } from "../inference/settle-pure.ts";
 import { layeredOver, stripConfidential, stripNitro, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, routingMaxPriceExcludedError, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUnavailableError, verifiableUpFront, trustedRoute } from "../preference.ts";
 import { listFilter, preferenceLevels, statedOf } from "../request-routing.ts";
@@ -401,6 +401,14 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
         if (matched.reason !== "no_price" && videoPricingRefusal === undefined) {
           videoPricingRefusal = { param: matched.param, summary: matched.summary };
         }
+        unpriced.push(record);
+        continue;
+      }
+    }
+    if (api.videoPricing !== undefined) {
+      const terms = inputMediaTermsOf(record.quote, cfg.platformFeeBps, api.videoPricing);
+      if (terms != null && "unpriced" in terms) {
+        videoPricingRefusal ??= { param: "resolution", summary: `reference video at ${terms.unpriced}` };
         unpriced.push(record);
         continue;
       }

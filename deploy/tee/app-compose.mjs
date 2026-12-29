@@ -462,12 +462,12 @@ export const PRIVATE_POOLS_ENV = "LANE_PRIVATE_POOLS";
 export const ROUTING_CONGESTION_MODE_ENV = "ROUTING_CONGESTION_MODE";
 const ROUTING_CONGESTION_MODES = Object.freeze(["off", "redraw_only", "all"]);
 /**
- * `--lane-video-v25-wire`, default layout only: `off` or `on` (@gray/config LANE_VIDEO_V25_WIRE, the gateway's
+ * `--lane-video-v25-wire`, default layout only: `off`, `on` or `input_terms` (@gray/config LANE_VIDEO_V25_WIRE, the gateway's
  * `laneVideoV25Wire`). Measured: decides whether entry video job writers emit Video Protocol v2.5 wire fields
  * (`seconds_requested`, `input_media_held`, `input_media_billed`) and treat v2.5 offers as routable.
  */
 export const VIDEO_V25_WIRE_ENV = "LANE_VIDEO_V25_WIRE";
-const VIDEO_V25_WIRE_VALUES = Object.freeze(["off", "on"]);
+const VIDEO_V25_WIRE_VALUES = Object.freeze(["off", "on", "input_terms"]);
 /**
  * `--lane-fides-upstreams`, default layout only: `off`, `on` or `served` (@gray/config LANE_FIDES_UPSTREAMS, the gateway's
  * `laneFidesUpstreams`). Measured: decides whether the entry verifies, pins and sends to `fides-cvm/v1` attested

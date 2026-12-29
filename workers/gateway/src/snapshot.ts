@@ -4,7 +4,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { REFERENCE_LARGEST_WINDOW } from "@gray/holds";
 import type { Protocol } from "@gray/protocol";
 import type { StackRouteClientCoverage } from "@gray/snapshot";
-import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type GatewayTimeWindow, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type PrivatePoolOverlay, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, stackRouteNamesOnly, snapshotAlertKey, within, type HostEligibility } from "@gray/snapshot";
+import { type AgeJudgement, type CheckTimers, type CurrentAnswer, type GatewayLaneOffer, type GatewayLaneRelay, type GatewayLongContextQuote, type GatewayMode, type GatewayRecipient, type GatewayServiceTierQuote, type GatewayTimeWindow, type HostedToolName, type ModelFacts, type OfferInputUnitPrices, type OfferInputVideoSecondPrices, type PrivatePoolOverlay, type ServiceTierName, SNAPSHOT_SOURCES, STORED_SNAPSHOT_KEY, type Snapshot, type SnapshotAlert, type VideoPricingVersion, WithinTimeout, assertSnapshotPreferencesLoaded, confirmedAtOf, currentFor, gatewayView, readStoredSnapshot, replicaNames, routeServes, routeTakesTraffic, stackRouteNamesOnly, snapshotAlertKey, within, type HostEligibility } from "@gray/snapshot";
 
 // The age rule lives in `@gray/snapshot` so the bridge's `snapshot.current` and the CVM's sources
 // judge an answer by the same function (bridge-3); the gateway's own importers keep the old names.
@@ -81,6 +81,8 @@ export interface MediaTerms {
   readonly unitPrices: Readonly<Record<string, number>>;
   readonly inputUnitPrices?: OfferInputUnitPrices;
   readonly pricingVersion?: VideoPricingVersion;
+  readonly inputVideoSecondPrices?: OfferInputVideoSecondPrices;
+  readonly inputImagesFree?: number;
 }
 
 /** No image, audio or unit price: a text offer. */
@@ -96,20 +98,28 @@ export function hasVideoV25MediaTerms(media: Pick<MediaTerms, "inputUnitPrices" 
   return inputPrices !== undefined && Object.values(inputPrices).some((v) => v !== undefined && v !== null);
 }
 
+/** Whether an offer prices reference video by resolution or takes some images free: terms a job's record says with `input_images_uploaded`. */
+export function hasVideoInputTerms(media: Pick<MediaTerms, "inputVideoSecondPrices" | "inputImagesFree">): boolean {
+  return media.inputVideoSecondPrices !== undefined || media.inputImagesFree !== undefined;
+}
+
 /**
  * Canonical entry route-eligibility predicate for Video Protocol v2.5 offers (F2 flag-disagreement guard).
  *
  * While `LANE_VIDEO_V25_WIRE` is `"off"`, any `open_ai_videos` offer carrying non-empty `inputUnitPrices`
  * or `pricingVersion === "2.5"` is unroutable so entry never holds input surcharges or routes v2.5 offers
  * that settlement cannot bill over the v2.4 wire (preventing silent under-billing if `VIDEO_V25_OFFERS_ENABLED`
- * is enabled before every entry replica turns `LANE_VIDEO_V25_WIRE` on).
+ * is enabled before every entry replica turns `LANE_VIDEO_V25_WIRE` on). An offer with input terms of its own
+ * (`hasVideoInputTerms`) needs `input_terms`: below it the record could not say how many images were sent, and the
+ * job would settle by the older rule.
  */
 export function isVideoOfferRoutable(
-  offer: { readonly protocol: Protocol; readonly quote: { readonly media: Pick<MediaTerms, "inputUnitPrices" | "pricingVersion"> } },
+  offer: { readonly protocol: Protocol; readonly quote: { readonly media: Pick<MediaTerms, "inputUnitPrices" | "pricingVersion" | "inputVideoSecondPrices" | "inputImagesFree"> } },
   opts: { readonly laneVideoV25Wire: GatewayConfig["laneVideoV25Wire"] },
 ): boolean {
   if (offer.protocol !== "open_ai_videos") return true;
-  if (opts.laneVideoV25Wire === "on") return true;
+  if (hasVideoInputTerms(offer.quote.media)) return opts.laneVideoV25Wire === "input_terms";
+  if (opts.laneVideoV25Wire !== "off") return true;
   return !hasVideoV25MediaTerms(offer.quote.media);
 }
 

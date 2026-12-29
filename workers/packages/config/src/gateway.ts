@@ -2893,13 +2893,15 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     key: "laneVideoV25Wire",
     workers: ["gateway"],
     type: "enum",
-    values: ["off", "on"],
+    values: ["off", "on", "input_terms"],
     default: "off",
     source:
       "docs/design/video-protocol-v2.5.md (two-phase lane-wire rollout): off by default while lane-bridge and entry " +
       "replicas roll out v2.5 readers so writers do not emit `seconds_requested`, `input_media_held`, or `input_media_billed` " +
       "to older strict lane-bridge schemas or older entry replicas polling due batches. Flip to `on` only after lane-bridge, " +
-      "account, jobs, and every entry replica run v2.5 (one-way door for lane-bridge once v2.5 records are written).",
+      "account, jobs, and every entry replica run v2.5 (one-way door for lane-bridge once v2.5 records are written). " +
+      "`input_terms` also writes `input_images_uploaded` and routes offers that price reference video by resolution or take images free: " +
+      "only after lane-bridge and every entry replica read them.",
     doc:
       "Whether gateway/entry video job writers emit Video Protocol v2.5 wire fields (`seconds_requested`, `input_media_held`, " +
       "`input_media_billed`) on `video.put` and `video.update`. Off still reads those fields; turn on only after lane-bridge and " +
@@ -4219,7 +4221,7 @@ export interface GatewayConfig {
   /** LANE_PRIVATE_POOLS: whether a lane entry asks lane-bridge for private pools with its snapshot reads (`private_pools=1`). */
   readonly lanePrivatePools: "off" | "on";
   /** LANE_VIDEO_V25_WIRE: whether gateway/entry writers emit Video Protocol v2.5 fields on `video.put` / `video.update`. */
-  readonly laneVideoV25Wire: "off" | "on";
+  readonly laneVideoV25Wire: "off" | "on" | "input_terms";
   /** LANE_FIDES_UPSTREAMS: whether a lane entry verifies, pins and sends to `fides-cvm/v1` attested upstreams. */
   readonly laneFidesUpstreams: "off" | "on" | "served";
   /** ROUTING_CONGESTION_MODE: isolate-local SoftCapacity congestion pricing switch (`off` by default everywhere). */

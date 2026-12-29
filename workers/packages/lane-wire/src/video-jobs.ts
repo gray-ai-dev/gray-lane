@@ -207,6 +207,8 @@ const createMembers = {
   seconds_requested: seconds.nullable().optional(),
   /** Conservative upper-bound input-media counts included in the hold when the offer prices `input_unit_prices`. */
   input_media_held: videoInputMediaCountsSchema.optional(),
+  /** The images the request carried, stated when the offer takes some free: `input_media_held` then counts the charged ones alone. */
+  input_images_uploaded: z.bigint().min(1n).max(9n).optional(),
   size: z.string().regex(VIDEO_SIZE_PATTERN, "a size is WIDTHxHEIGHT").nullable(),
   state: z.enum(VIDEO_JOB_STATES),
   failure: z.enum(VIDEO_JOB_FAILURES).nullable(),
@@ -397,6 +399,7 @@ export interface LaneVideoJobCreate {
   readonly secondsHeld: number;
   readonly secondsRequested?: number | null;
   readonly inputMediaHeld?: LaneVideoInputMediaCounts;
+  readonly inputImagesUploaded?: number;
   readonly size: string | null;
   readonly state: VideoJobState;
   readonly failure: VideoJobFailure | null;
@@ -479,6 +482,7 @@ export function videoPutRequestDtoOf(job: LaneVideoJobCreate, nextPollAtMs: numb
       seconds_held: big(job.secondsHeld, "secondsHeld"),
       ...(job.secondsRequested !== undefined ? { seconds_requested: bigOrNull(job.secondsRequested, "secondsRequested") } : {}),
       ...(inputMediaHeld !== undefined ? { input_media_held: inputMediaHeld } : {}),
+      ...(job.inputImagesUploaded !== undefined ? { input_images_uploaded: big(job.inputImagesUploaded, "inputImagesUploaded") } : {}),
       size: job.size,
       state: job.state,
       failure: job.failure,
@@ -546,6 +550,7 @@ export function videoJobOf(dto: VideoJobDto): LaneVideoJob {
     secondsHeld: num(dto.seconds_held, "seconds_held"),
     ...(dto.seconds_requested !== undefined ? { secondsRequested: numOrNull(dto.seconds_requested, "seconds_requested") } : {}),
     ...(dto.input_media_held !== undefined ? { inputMediaHeld: inputMediaOf(dto.input_media_held) } : {}),
+    ...(dto.input_images_uploaded !== undefined ? { inputImagesUploaded: num(dto.input_images_uploaded, "input_images_uploaded") } : {}),
     size: dto.size,
     state: dto.state,
     failure: dto.failure,
