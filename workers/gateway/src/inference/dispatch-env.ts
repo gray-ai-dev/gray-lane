@@ -191,6 +191,7 @@ export function dispatchPlan(run: DispatchEnvRun, o: Dispatch): DispatchPlan {
     otherOperators: preference.allowsOtherOperators(),
     order: preference.order,
     scope: o.scope,
+    searchOnly: o.searchOnly,
     clientRetrying: clientRetrying(run.request.headers.get("x-stainless-retry-count")),
     stream: run.facts.stream === true,
     issued: (route) => run.facts.issuedRoutes.has(route.record.endpointId),
@@ -200,6 +201,8 @@ export function dispatchPlan(run: DispatchEnvRun, o: Dispatch): DispatchPlan {
     accountPool: (route) => laneAccountPool(run, route),
     lockOperatorOnDial: o.parsed.accountBoundState ? "always" : o.parsed.opaqueProviderState ? "unless_no_work" : null,
     continuationPinned: run.admitting.pinned,
+    // Off in production until the follow-up hardens signature specificity and repeated-stop circuit blame.
+    corroborateAmbiguousForbidden: run.deps.corroborateAmbiguousForbidden === true,
   };
 }
 

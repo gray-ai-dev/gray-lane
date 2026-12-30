@@ -213,6 +213,11 @@ func (h *stackHealth) proxyTableLocked(accounts map[string]stackAccount) {
 			delete(h.clientHours, id)
 		}
 	}
+	for id := range h.refusedLast {
+		if _, listed := h.table[id]; !listed {
+			delete(h.refusedLast, id)
+		}
+	}
 	for id, r := range h.proxyRests {
 		row, listed := h.table[id]
 		if !listed || !sameProxy(row, r.account) {

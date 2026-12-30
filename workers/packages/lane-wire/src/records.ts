@@ -29,19 +29,30 @@ import {
   ORIGINS,
   OUTCOMES,
   OUTPUT_CHECKS,
+  PEER_FOLLOW_UP_OUTCOMES,
   REQUEST_INDEX_FORMAT,
+  ATTEMPT_DECLINERS,
   ROUTE_ATTEMPT_DECLINE_STATUSES,
+  withDeclinedBy,
+  withPeerFollowUp,
   RETRY_CLASSES,
   SUPPLIER_OUTCOMES,
   TEE_ENTRY_NODES,
   TEXT_PROTOCOLS,
   TOOL_CALL_CHECKS,
+  USAGE_COUNTER_NAMES,
+  USAGE_REFUSAL_COUNTERS_MAX,
+  USAGE_REFUSAL_KINDS,
+  withUsageRefusal,
   type AttemptUsageNote,
   type EntryNode,
   type EntryRegion,
   type RequestIndexMessage,
   type RequestIndexRow,
   type RouteAttempt,
+  type UsageCounterName,
+  type UsageRefusal,
+  type UsageRefusalKind,
 } from "@gray/request-index";
 import { SERVICE_REGIONS } from "@gray/snapshot";
 import { z } from "zod";
@@ -138,6 +149,17 @@ export const LANE_ROUTE_NAME_PATTERN = /^[\x21-\x7e]{1,256}$/;
 /** A measure's count on the wire (ints.ts): a bigint from 0 to its bound. */
 const measureCount = (max: number) => z.bigint().min(0n).max(BigInt(max));
 
+/** Closed-vocabulary `billing_usage_invalid` summary on a lane route attempt: enum kind + allowlisted counter names only. */
+const laneUsageRefusalSchema = z
+  .object({
+    kind: z.enum(USAGE_REFUSAL_KINDS),
+    counters: z
+      .array(z.enum(USAGE_COUNTER_NAMES))
+      .max(USAGE_REFUSAL_COUNTERS_MAX)
+      .refine((items) => new Set(items).size === items.length, "usage refusal counters must be distinct"),
+  })
+  .strict();
+
 /**
  * One route attempt of a lane row (docs/error-rates.md "The TEE lane", r14): exactly `RouteAttempt`'s seven members,
  * each a route's key (`endpointId`, `model`) or a closed word (the protocol it was sent in, `RETRY_CLASSES`, the two
@@ -198,6 +220,8 @@ export const laneRouteAttemptSchema = z
     relayStatus: z.bigint().min(400n).max(599n).optional(),
     /** The form of a pre-dial decline (`PEER_DECLINE_STATUSES`: 503 `relay_declined`, 429 `stack_account_cooling`) when `code === "relay_declined"`. */
     declineStatus: z.union([z.literal(503n), z.literal(429n)]).optional(),
+    /** Who turned a declined token count away (@gray/request-index `declinedBy`). */
+    declinedBy: z.enum(ATTEMPT_DECLINERS).optional(),
     /** True when the dispatcher verified this request against a non-empty `accepted_clients` allowlist on this route (B2). */
     clientAdmitted: z.literal(true).optional(),
     /** Qualifying `$0` post-content early-disconnect class (`FREE_DISCONNECT_CLASSES`, #1691 / Z26). */
@@ -210,11 +234,16 @@ export const laneRouteAttemptSchema = z
     attestedSessionId: z.string().regex(SESSION_ID_PATTERN).optional(),
     /** Closed-list usage note (`ATTEMPT_USAGE_NOTES`) when Gray counted or billed usage beyond raw upstream counters. */
     usageNote: z.enum(ATTEMPT_USAGE_NOTES).optional(),
+    /** Closed-vocabulary `billing_usage_invalid` reason and allowlisted API counter names; zero customer content or counts. */
+    usageRefusal: laneUsageRefusalSchema.optional(),
+    /** Closed-list outcome of the entry's `GET /v1/peer/attempts/<rid>` follow-up (`PEER_FOLLOW_UP_OUTCOMES`). */
+    peerFollowUp: z.enum(PEER_FOLLOW_UP_OUTCOMES).optional(),
   })
   .strict()
   .refine((a) => (a.estimatedTtftP50Ms === undefined && a.estimatedOutputTps === undefined) || (a.streamed === false && TEXT_PROTOCOLS.has(a.protocol)), "an estimate is a buffered text attempt's")
   .refine((a) => a.relayStatus === undefined || a.code === "relay_error_status", "relayStatus requires code relay_error_status")
   .refine((a) => a.declineStatus === undefined || a.code === "relay_declined", "declineStatus requires code relay_declined")
+  .refine((a) => a.declinedBy === undefined || withDeclinedBy(a.code, a.declinedBy).declinedBy !== undefined, "declinedBy requires a decline's code")
   .refine((a) => a.attestedSessionId === undefined || a.upstreamVerified === true, "attestedSessionId requires upstreamVerified === true");
 export type LaneRouteAttemptDto = z.infer<typeof laneRouteAttemptSchema>;
 export { ATTEMPT_USAGE_NOTES, isAttemptUsageNote, type AttemptUsageNote };
@@ -267,11 +296,14 @@ function routeAttemptsDtoOf(attempts: readonly RouteAttempt[]): LaneRouteAttempt
       ...(code === undefined ? {} : { code }),
       ...(relayStatus === undefined ? {} : { relayStatus }),
       ...(declineStatus === undefined ? {} : { declineStatus }),
+      ...withDeclinedBy(code, a.declinedBy),
       ...(a.clientAdmitted === true ? { clientAdmitted: true as const } : {}),
       ...(isFreeDisconnectClass(a.freeDisconnectClass) ? { freeDisconnectClass: a.freeDisconnectClass } : {}),
       ...(accountFaults === undefined ? {} : { accountFaults: BigInt(accountFaults) }),
       ...attestedAttemptOf(a),
       ...(isAttemptUsageNote(a.usageNote) ? { usageNote: a.usageNote } : {}),
+      ...withUsageRefusal(a.usageRefusal),
+      ...withPeerFollowUp(a.peerFollowUp),
     };
   });
   const parsed = routeAttemptsSchema.safeParse(projected);

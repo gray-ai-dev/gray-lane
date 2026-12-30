@@ -212,6 +212,7 @@ export {
   isHttpUrl,
   isVideoProviderId,
   readVideoObject,
+  reportedVideoSeconds,
   videoStateOf,
   type VideoInputMediaUsage,
   type VideoObject,

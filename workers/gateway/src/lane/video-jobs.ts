@@ -2,7 +2,7 @@ import { releaseWithRetry, settleWithRetry, type ReleaseResult, type RetryTiming
 import { overloadedBackgroundTiming, waitOverloadedDelay, withheldTiming } from "../withheld.ts";
 import type { GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { readVideoObject, type VideoInputMediaUsage, type VideoObject } from "@gray/lane";
+import { readVideoObject, reportedVideoSeconds, type VideoInputMediaUsage, type VideoObject } from "@gray/lane";
 import {
   VIDEO_CREDENTIAL_TIMEOUT_MS,
   VIDEO_LEASE_MS,
@@ -501,7 +501,7 @@ function resolveInputMediaBilled(
     if (clamped > 0) out.input_images = clamped;
   }
   if (held.input_video_seconds !== undefined && held.input_video_seconds > 0) {
-    const raw = reported?.input_video_seconds ?? (held.input_audio_seconds === undefined ? reported?.input_seconds : undefined) ?? 0;
+    const raw = reportedVideoSeconds(reported, held.input_audio_seconds !== undefined) ?? 0;
     const clamped = Math.min(Math.max(0, raw), held.input_video_seconds);
     if (clamped > 0) out.input_video_seconds = clamped;
   }

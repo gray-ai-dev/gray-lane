@@ -81,7 +81,7 @@ const FOLDED: Readonly<Partial<Record<PublicErrorCodeName, readonly string[]>>> 
   not_found: ["continuation_not_found", "video_not_found"],
   provider_at_capacity: ["provider_capacity_or_quote_unavailable"],
   request_exceeds_cost_ceiling: ["output_limit_exceeds_reservation", "request_exceeds_reservation", "reservation_cannot_cover_output"],
-  request_refused_by_routes: ["provider_request_rejected"],
+  request_refused_by_routes: ["provider_request_forbidden", "provider_request_rejected"],
   routing_invalid: ["routing_ambiguous", "routing_unknown_provider"],
   service_unavailable: ["auth_snapshot_expired", "billing_admission_unavailable", "billing_finalize_failed", "continuation_lookup_unavailable", "provider_recovery_cooldown", "request_body_store_unavailable", "routing_default_invalid", "tool_call_id_lookup_unavailable", "tool_call_id_store_unavailable", "video_source_unavailable", "video_store_unavailable"],
   unsupported_parameter: ["count_tokens_translation_unsupported", "count_tokens_unsupported", "lane_continuation_unsupported", "lane_tool_handles_unsupported", "request_trust_policy_rejected", "streaming_unsupported", "translation_unsupported_audio", "translation_unsupported_builtin_tool", "translation_unsupported_candidates", "translation_unsupported_continuation", "translation_unsupported_feature", "translation_unsupported_file", "translation_unsupported_image_url", "translation_unsupported_logprobs", "translation_unsupported_value", "unsupported_hosted_tool", "unsupported_input_reference", "unsupported_long_context", "unsupported_request_field", "unsupported_response_format", "unsupported_service_tier"],

@@ -192,6 +192,15 @@ export const LANE_ENTRY_READS_LIMIT_REASON_HEADER = "x-gray-entry-reads-limit-re
  */
 export const LANE_BRIDGE_READS_HOLD_RAISE_HEADER = "x-gray-bridge-reads-hold-raise";
 
+/**
+ * The answer header by which a bridge tells entries how to bound a prompt's input (GRAY_BILLED_PREFIX,
+ * workers/lane-bridge/src/billed-prefix.ts; docs/holds-billed-prefix.md): `on`, by what the endpoint billed for an earlier
+ * prefix of it; `shadow`, by its body, saying what the prefix would have held. Without it, or with any other value, by
+ * its body, as an entry of a build before does. Unsigned: it chooses how much an entry holds and grants nothing.
+ */
+export const LANE_BRIDGE_BILLED_PREFIX_HEADER = "x-gray-bridge-billed-prefix";
+export type BilledPrefixMode = "off" | "shadow" | "on";
+
 const admitRefusalSchema = z.union([
   z.object({ ok: z.literal(false), code: z.literal("moved"), shard_count: uintSchema }).strict(),
   // `exposure_room`: the shard's discount allowance left (debt mode). Parsed since debt mode's account change (2026-12-13);

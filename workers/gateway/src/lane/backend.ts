@@ -48,7 +48,7 @@ import { JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge, LANE_JSON_PARSED_MAX_BYTE
 import { jsonTextValues } from "./json-values.ts";
 import { completedResponse, keptWeight } from "./codex.ts";
 import { textParsedBytes } from "../answer-arguments.ts";
-import { bodyHashOf, responseHash } from "./hooks.ts";
+import { bodyHashOf, laneSafeLog, responseHash } from "./hooks.ts";
 import { PeerAttempts, type PeerState } from "./peer.ts";
 import {
   addStackReceipt,
@@ -58,6 +58,7 @@ import {
   pacingRetryAfterMsFromFeed,
   queryStackFreeAccounts,
   queryStackPacingStatus,
+  queryStackUnusedAccountIds,
   RELAY_DECLINED,
   reportViolation,
   StackCall,
@@ -71,7 +72,7 @@ import {
   type StackReturned,
 } from "./stack.ts";
 import { accountFaultEnded, healthyCandidates, proxyResetAccounts } from "./account-fault.ts";
-import { stackRouteAccountIds, type StackCaller, type StackRelayConfig, type StackRelayRoute, type StackViolationFound } from "./stack-config.ts";
+import { stackLimitedAccountIds, stackRouteAccountIds, type StackCaller, type StackRelayConfig, type StackRelayRoute, type StackViolationFound } from "./stack-config.ts";
 import { DEBUG_ANSWER_CAPTURE_MAX_BYTES } from "./stack-debug.ts";
 import { keptDebugBody, sanitizeCapturedAttempt, type CapturedCallInput } from "./stack-debug-record.ts";
 import { grayOwnsEnding, relayFaulted } from "./stack-fault.ts";
@@ -184,6 +185,8 @@ export interface BackendInput {
   readonly waitUntil: (promise: Promise<unknown>) => void;
   /** Where a closed call's non-compliant change goes (`StackRelayConfigProvider.violation`, docs/design/relay-ejection.md). */
   readonly violation?: (found: StackViolationFound) => void;
+  /** Where the accounts a decline passed over go (`StackRelayConfigProvider.passedOver`). */
+  readonly passedOver?: (accountIds: readonly string[]) => void;
   /** Where the VM's own check alert goes besides its log (`remote/alerts.ts`). */
   readonly alerts?: LaneAlerts;
   /**
@@ -518,6 +521,7 @@ class BackendRun {
         this.#clientRefused = true;
         ended = { outcome: "not_dialed", code: RELAY_DECLINED };
       }
+      if (call !== null) this.#notePassedOver(call, ended);
       if (call !== null) reportViolation(call, this.#input.violation, this.#input.envelope.rid);
       // Gray's own S18 check: failed on this call (alert, said again while it goes on), or passed (resolves it).
       if (call !== null) noteStackCheck(this.#input.config?.relayId ?? null, stackCheckSeen(call), this.#input.clock(), this.#input.alerts);
@@ -617,7 +621,7 @@ class BackendRun {
     const route = this.#route;
     const egress = this.#input.transport?.egress;
     if (this.#input.config === null || route === null || egress === undefined) return null;
-    const verdict = await queryStackPacingStatus(egress, this.#routeAccounts(), route.upstream_model, this.#caller(route), this.#input.timers);
+    const verdict = await queryStackPacingStatus(egress, this.#routeAccounts(), route.upstream_model, this.#caller(route), this.#input.timers, this.#input.countTokens === true);
     if (verdict?.kind === "held") return heldAgrees ? verdict : null;
     if (verdict?.kind === "wait" && waitAgrees && Number.isSafeInteger(verdict.ms) && verdict.ms >= 1) return { kind: "wait", ms: Math.min(verdict.ms, PEER_DECLINE_RETRY_AFTER_MAX_MS) };
     return null;
@@ -640,6 +644,27 @@ class BackendRun {
     const candidates = healthyCandidates(this.#routeAccounts(), rested);
     if (candidates.length === 0) return 0;
     return await queryStackFreeAccounts(egress, candidates, route.upstream_model, this.#caller(route), this.#input.timers);
+  }
+
+  /**
+   * Counts a request the relay's software declined by itself, with no call that egress recorded, for the accounts with a
+   * client limit that take the request's client (`stackLimitedAccountIds`), are free, and have not been used since they
+   * refused another client: software that sets an account aside after a refusal shows so, and one that is full does not. A refused client before the decline leaves it out: the software may decline then
+   * (relay standard section 4). A token count is left out: serving them is the relay's choice. Asked beside the answer,
+   * which does not wait for it.
+   */
+  #notePassedOver(call: StackCall, ended: Ended): void {
+    const { passedOver, config, transport, countTokens, timers, waitUntil } = this.#input;
+    const route = this.#route;
+    if (passedOver === undefined || config === null || route === null || transport === undefined || countTokens === true) return;
+    if (ended.outcome !== "not_dialed" || ended.code !== RELAY_DECLINED || !call.declinedUnasked) return;
+    const caller = this.#caller(route);
+    const accounts = stackLimitedAccountIds(config, route.vendor, route.upstream_model, caller);
+    if (accounts.length === 0) return;
+    waitUntil(queryStackUnusedAccountIds(transport.egress, accounts, route.upstream_model, caller, timers).then(({ unused, unread }) => {
+      if (unread > 0) emitStructuredLog(laneSafeLog({ level: "warn", event: "lane_passed_over_unread", failed: unread }), { stream: "warn" });
+      if (unused.length > 0) passedOver(unused);
+    }));
   }
 
   /** The `end` frame, held to `peerEndSchema`'s rules by its outcome. */

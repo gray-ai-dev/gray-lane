@@ -74,6 +74,10 @@ export interface CatalogTerms {
     readonly image_output_microusd_per_million: number | null;
     readonly audio_output_microusd_per_million: number | null;
     readonly unit_prices: Readonly<Record<string, number>>;
+    /** What a video offer charges for reference media beside its unit price (@gray/snapshot `OfferMediaTerms`): micro-USD per image or second. */
+    readonly input_unit_prices?: Readonly<Record<string, number | undefined>> | null;
+    readonly input_video_second_prices?: Readonly<Record<string, number | undefined>> | null;
+    readonly input_images_free?: number | null;
   };
   readonly service_region: string | null;
   /** Optional handle-free opt-in route tier (`"fast"`, `"priority"`, etc.). */
@@ -371,6 +375,17 @@ export function customerRateOf(terms: CatalogTerms, feeBps: number, atMs?: numbe
     feeBps,
     media: { imageInput: v(media[0]!), audioInput: v(media[1]!), imageOutput: v(media[2]!), audioOutput: v(media[3]!), unit: v(media[4]!) },
   };
+}
+
+/** Each set price of `prices` plus the fee, keys in byte order; null when none is set. */
+function customerPrices(prices: Readonly<Record<string, number | undefined>> | null | undefined, feeBps: number): JsonObject | null {
+  const out: JsonObject = {};
+  for (const [key, price] of Object.entries(prices ?? {}).sort(([a], [b]) => compareUtf8(a, b))) {
+    const p = price == null ? undefined : u64(price);
+    const c = p === undefined ? undefined : customerRate(p, feeBps);
+    if (c !== undefined) out[key] = c;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 /** serde's form of customer `MediaRates`: set components only. */
@@ -718,13 +733,14 @@ async function pricedEntry(
   const media = mediaJson(rate);
   if (Object.keys(media).length > 0) provider.media = media;
   // Image, audio and default unit prices; per-selector unit prices each at the customer rate.
-  const unitPrices: JsonObject = {};
-  for (const [selector, price] of Object.entries(terms.media.unit_prices).sort(([a], [b]) => compareUtf8(a, b))) {
-    const p = u64(price);
-    const c = p === undefined ? undefined : customerRate(p, feeBps);
-    if (c !== undefined) unitPrices[selector] = c;
-  }
-  if (Object.keys(unitPrices).length > 0) provider.unit_prices = unitPrices;
+  const unitPrices = customerPrices(terms.media.unit_prices, feeBps);
+  if (unitPrices !== null) provider.unit_prices = unitPrices;
+  // What a video route charges for reference media beside its unit price.
+  const inputUnitPrices = customerPrices(terms.media.input_unit_prices, feeBps);
+  if (inputUnitPrices !== null) provider.input_unit_prices = inputUnitPrices;
+  const inputVideoSecondPrices = customerPrices(terms.media.input_video_second_prices, feeBps);
+  if (inputVideoSecondPrices !== null) provider.input_video_second_prices = inputVideoSecondPrices;
+  if (terms.media.input_images_free != null) provider.input_images_free = BigInt(terms.media.input_images_free);
   if (hasTimeWindowsOfferTerms(terms)) {
     // Emit strictly all-in buyer rates (no fee line, percentage, or provider/fee split).
     const rateSets = allOfferTokenRateSets(terms);

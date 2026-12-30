@@ -16,10 +16,33 @@
 
 import type { TrafficEvidenceWire } from "@gray/control";
 import { attemptTtftHolds, ttftMsHolds, type AttemptTtftMs, type RequestTtftMs } from "@gray/perf-metrics";
-import { type OutputCheck, type ToolCallCheck, isOutputCheck, isToolCallCheck } from "@gray/protocol";
+import {
+  type OutputCheck,
+  type ToolCallCheck,
+  type UsageRefusal,
+  isOutputCheck,
+  isToolCallCheck,
+  withUsageRefusal,
+} from "@gray/protocol";
 
-/** The answer checks' words with the row that carries them, for the packages that read a row (@gray/lane-wire). */
-export { OUTPUT_CHECKS, type OutputCheck, TOOL_CALL_CHECKS, type ToolCallCheck } from "@gray/protocol";
+/** The answer checks' words and usage-refusal vocabulary with the row that carries them, for the packages that read a row (@gray/lane-wire). */
+export {
+  OUTPUT_CHECKS,
+  type OutputCheck,
+  TOOL_CALL_CHECKS,
+  type ToolCallCheck,
+  USAGE_COUNTER_NAMES,
+  USAGE_REFUSAL_COUNTERS_MAX,
+  USAGE_REFUSAL_KINDS,
+  isUsageCounterName,
+  isUsageRefusalKind,
+  normalizeUsageRefusal,
+  usageRefusalCountersKey,
+  withUsageRefusal,
+  type UsageCounterName,
+  type UsageRefusal,
+  type UsageRefusalKind,
+} from "@gray/protocol";
 
 /** What became of a request's content (store.rs ContentStatus). */
 export const CONTENT_STATUSES = ["stored", "withheld", "truncated", "failed", "shed"] as const;
@@ -410,6 +433,12 @@ export interface RouteAttempt {
    */
   readonly declineStatus?: number;
   /**
+   * Which layer turned a stack relay's declined token count away (`ATTEMPT_DECLINERS`): `egress`, which refused a call
+   * the relay made; `container`, the relay's software, which declined without asking egress; `unknown`, where the stack
+   * VM sent no trace to tell. On a count's decline alone; absent on every other attempt and from an entry before it.
+   */
+  readonly declinedBy?: AttemptDecliner;
+  /**
    * True when the dispatcher checked and admitted this request against a non-empty `accepted_clients`
    * allowlist on this route (B2). Omitted on unrestricted routes and pre-filter entries.
    */
@@ -445,6 +474,19 @@ export interface RouteAttempt {
    * and from a gateway before it.
    */
   readonly usageNote?: AttemptUsageNote;
+  /**
+   * Closed-vocabulary `billing_usage_invalid` reason and allowlisted API counter names (`UsageRefusal`),
+   * persisted in `request_logs.route_attempts` as `usage_refusal` and aggregated into `usage_refusal_hours`
+   * for the supplier console. Zero customer content and zero token counts. Absent otherwise and from a
+   * gateway before it.
+   */
+  readonly usageRefusal?: UsageRefusal;
+  /**
+   * Closed-list outcome of the entry's `GET /v1/peer/attempts/<rid>` follow-up (`PEER_FOLLOW_UP_OUTCOMES`),
+   * persisted in `request_logs.route_attempts` as `peer_follow_up`, when a stack peer attempt ended without
+   * `end` and the entry asked the stack VM whether a vendor was dialed. Absent otherwise and from a gateway before it.
+   */
+  readonly peerFollowUp?: PeerFollowUpOutcome;
   /**
    * The attempt tells its route's availability/uptime and declining-route runs nothing: either a ModelTrace fingerprint
    * probe (docs/model-authenticity-workflow.md "Which check it is") or a customer-pinned request (2026-12-23
@@ -1096,6 +1138,31 @@ function routeAttemptRelayStatusOf(code: string | undefined, v: unknown): { read
 /** The decline forms' statuses (`@gray/lane-wire` `PEER_DECLINE_STATUSES`), kept only on a `relay_declined` attempt. */
 export const ROUTE_ATTEMPT_DECLINE_STATUSES: readonly number[] = Object.freeze([429, 503]);
 
+/** Closed-list outcome of an entry's `GET /v1/peer/attempts/<rid>` follow-up (`RouteAttempt.peerFollowUp`). */
+export const PEER_FOLLOW_UP_OUTCOMES = ["unknown", "registered", "dialed", "done", "no_answer"] as const;
+export type PeerFollowUpOutcome = (typeof PEER_FOLLOW_UP_OUTCOMES)[number];
+
+/** Whether `v` is a valid closed-list `PeerFollowUpOutcome`. */
+export function isPeerFollowUpOutcome(v: unknown): v is PeerFollowUpOutcome {
+  return (PEER_FOLLOW_UP_OUTCOMES as readonly unknown[]).includes(v);
+}
+
+/** `{ peerFollowUp }` when `v` is a valid `PeerFollowUpOutcome`, else nothing. */
+export function withPeerFollowUp(v: unknown): { readonly peerFollowUp?: PeerFollowUpOutcome } {
+  return isPeerFollowUpOutcome(v) ? { peerFollowUp: v } : {};
+}
+
+/** Who turned a declined token count away (`RouteAttempt.declinedBy`). */
+export const ATTEMPT_DECLINERS = Object.freeze(["egress", "container", "unknown"] as const);
+export type AttemptDecliner = (typeof ATTEMPT_DECLINERS)[number];
+/** The codes of a decline, with and without egress's wait: the attempts `declinedBy` stands on. */
+const DECLINED_CODES: readonly unknown[] = ["relay_declined", "relay_pacing_declined"];
+
+/** `{ declinedBy }` when `v` is one of the words and `code` a decline's, else nothing. */
+export function withDeclinedBy(code: unknown, v: unknown): { readonly declinedBy?: AttemptDecliner } {
+  return DECLINED_CODES.includes(code) && (ATTEMPT_DECLINERS as readonly unknown[]).includes(v) ? { declinedBy: v as AttemptDecliner } : {};
+}
+
 function routeAttemptDeclineStatusOf(code: string | undefined, v: unknown): { readonly declineStatus?: number } {
   if (code !== "relay_declined" || typeof v !== "number" || !ROUTE_ATTEMPT_DECLINE_STATUSES.includes(v)) return {};
   return { declineStatus: v };
@@ -1153,7 +1220,7 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       // Optional closed-list attempt code (never free text; coerces free text to `"unknown"`).
       ...(() => {
         const coded = routeAttemptCodeOf(o.code);
-        return { ...coded, ...routeAttemptRelayStatusOf(coded.code, o.relayStatus), ...routeAttemptDeclineStatusOf(coded.code, o.declineStatus) };
+        return { ...coded, ...routeAttemptRelayStatusOf(coded.code, o.relayStatus), ...routeAttemptDeclineStatusOf(coded.code, o.declineStatus), ...withDeclinedBy(coded.code, o.declinedBy) };
       })(),
       ...(o.clientAdmitted === true ? { clientAdmitted: true } : {}),
       ...(isFreeDisconnectClass(o.freeDisconnectClass) ? { freeDisconnectClass: o.freeDisconnectClass } : {}),
@@ -1161,6 +1228,8 @@ export function parseRouteAttempts(v: unknown): RouteAttempt[] {
       ...withAccountFaults(o.accountFaults),
       ...attestedAttemptOf(o),
       ...withUsageNote(o.usageNote),
+      ...withUsageRefusal(o.usageRefusal),
+      ...withPeerFollowUp(o.peerFollowUp),
       ...(o.healthExempt === true ? { healthExempt: true as const } : {}),
       ...(o.noRecheck === true ? { noRecheck: true as const } : {}),
     };
@@ -1199,12 +1268,15 @@ export const ROUTE_ATTEMPT_COLUMN_KEYS: { readonly [K in keyof RouteAttempt]-?: 
   code: "code",
   relayStatus: "relay_status",
   declineStatus: "decline_status",
+  declinedBy: "declined_by",
   clientAdmitted: "client_admitted",
   freeDisconnectClass: "free_disconnect_class",
   accountFaults: "account_faults",
   upstreamVerified: "upstream_verified",
   attestedSessionId: "attested_session_id",
   usageNote: "usage_note",
+  usageRefusal: "usage_refusal",
+  peerFollowUp: "peer_follow_up",
   healthExempt: "health_exempt",
   noRecheck: "no_recheck",
 });

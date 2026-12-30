@@ -5,7 +5,7 @@
 import { UNROUTED, releaseWithRetry, shardName } from "@gray/account";
 import { listsWorkspace, requestBucket } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { ApiError, scopeOf, scopeWithRoutes } from "@gray/errors";
+import { ApiError, onlySearchTools, scopeOf, scopeWithRoutes } from "@gray/errors";
 import { type BilledInput, type DebtTerms, type KeySpend, MAX_REFITS, type RateBound, Room, type Sizing, requestCeiling, debtTerms, reduceLadder } from "@gray/holds";
 import { fallbackRequestId, requestKey as ledgerRequestKey } from "@gray/ledger-keys";
 import { type CanonicalRequest, Overlay, type PromptUnits, type Protocol, type RequestedPricingFeatures, capOverlay, extractPricingFeatures, requestCompacts } from "@gray/protocol";
@@ -32,7 +32,8 @@ import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type CapacityBandSaturated, type DispatchRun, dispatchAndRelay, stoppedResult } from "./dispatch.ts";
 import { geminiCapRequired, stackCapRequired } from "./errors.ts";
 import { admissionTiming, releaseDetail, releaseHold, releasingHold, timing } from "./hold.ts";
-import { type CoverSizing, narrowedCover } from "./hold-cover.ts";
+import { prefixPlan } from "./billed-prefix.ts";
+import { type CoverSizing, narrowedCover, byPrefix } from "./hold-cover.ts";
 import { poolRefused, poolUnavailable } from "./pool-unavailable.ts";
 import { inspected, noteCapacityFallback, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
 import { type FallbackBandUnadmitted, type RankInput, type RankedPlan, pinnedSessionEndpointForPriceGuard, preferenceRefusedFactsOf, rankedParams, rankPlan } from "./ranking.ts";
@@ -540,14 +541,15 @@ export async function admitPlanned(
   // A stream's headers go STREAM_HEADERS_MS after the request's first admission: a model tried after
   // another has what is left (`Turn::headers_at`).
   run.admitting.firstAdmittedAt ??= admittedAt;
-  const scope = scopeWithRoutes(scopeOf(protocol, parsed.value), protocol, parsed.value, ranked.plan.some(provesImageOutput));
+  const imageRoutes = ranked.plan.some(provesImageOutput);
+  const scope = scopeWithRoutes(scopeOf(protocol, parsed.value), protocol, parsed.value, imageRoutes);
   const outputPasses = priced.compacts ? 2 : 1;
   const fallbackPool = priced.capacityFallbackPool;
   const armFallback = capacityFallbackStaticAllowed(run, fallbackPool);
   const bandEndpointIds = armFallback ? new Set(priced.initial.routes.map((r) => r.record.endpointId)) : undefined;
   const dispatched = await dispatchAndRelay(
     run,
-    { snapshot, parsed, body, canonical: admittedCanonical, routes: ranked.routes, kept: ranked.kept, afterDecline: ranked.afterDecline, bound: sized.bound, sizing: sized.sizing, overlay: sized.overlay, candidates: candidates * outputPasses, plan: ranked.plan, head: ranked.head, bodyRead, admittedAt, scope, ...(bandEndpointIds === undefined ? {} : { bandEndpointIds }) },
+    { snapshot, parsed, body, canonical: admittedCanonical, routes: ranked.routes, kept: ranked.kept, afterDecline: ranked.afterDecline, bound: sized.bound, sizing: sized.sizing, overlay: sized.overlay, candidates: candidates * outputPasses, plan: ranked.plan, head: ranked.head, bodyRead, admittedAt, scope, searchOnly: scope === "side_effect" && onlySearchTools(protocol, parsed.value, imageRoutes), ...(bandEndpointIds === undefined ? {} : { bandEndpointIds }) },
     armFallback,
   );
   if (dispatched.kind === "capacity_band_saturated") {
@@ -1689,6 +1691,7 @@ function sizeHold(
   const { room, keySpend } = refits;
   const translation = run.facts.translation;
   const terms = debtTermsFor(run, snapshot, canonical.model, a.key.workspaceId);
+  run.settlement.prefix = prefixPlan(run, parsed.value, canonical.model, units, a.initial.routes.map((r) => r.record.endpointId));
   // Sized again from every route the request had: a refit may serve a route an earlier sizing left out.
   let routes = a.initial.routes;
   let bound = a.initial.bound;
@@ -1914,7 +1917,8 @@ function debtTermsFor(run: AdmissionRun, snapshot: GatewaySnapshot, model: strin
 
 /**
  * What this refit holds: the price tier of the route its plan tries first, while the bridge says holds may be narrowed and
- * the tier costs less than the whole candidate set (hold-cover.ts); else the whole set, as sized. Decided after the
+ * the tier costs less than the whole candidate set (hold-cover.ts), its input bounded by what the route's endpoint billed
+ * for an earlier prefix where that switch is on too (billed-prefix.ts); else the whole set, as sized. Decided after the
  * ranking, which it does not change. A private pool's hold is never narrowed, nor one whose first route takes a
  * translated body.
  */
@@ -1922,12 +1926,15 @@ function narrowed(run: AdmissionRun, sized: SizedHold, ranked: RankedPlan, keySp
   run.settlement.cover = null;
   const head = ranked.plan[0]?.record;
   const may = run.deps.holdRaise?.on() === true && run.facts.privatePoolId === null && run.facts.privatePricingSession === null && run.facts.translation === null;
-  const narrow = may && head !== undefined ? narrowedCover(sized.cover, head.endpointId, sized.m, keySpend) : null;
+  const plan = may ? run.settlement.prefix : null;
+  const at = (sizing: CoverSizing) => (may && head !== undefined ? narrowedCover(sizing, head.endpointId, sized.m, keySpend) : null);
+  const narrow = at(plan?.mode === "on" ? byPrefix(sized.cover, plan) : sized.cover);
   const amount = narrow === null ? undefined : safeAmount(narrow.m);
   const held = narrow === null || amount === undefined ? { m: sized.m, amount: sized.amount, expected: sized.expected } : { m: narrow.m, amount, expected: narrow.expected };
   if (narrow !== null && amount !== undefined) run.settlement.cover = narrow.cover;
   run.settlement.boundM = held.m;
   run.settlement.boundMicrousd = held.amount;
+  if (plan?.mode === "shadow") plan.shadow = { held: held.m, would: at(byPrefix(sized.cover, plan))?.m ?? sized.m };
   return held;
 }
 

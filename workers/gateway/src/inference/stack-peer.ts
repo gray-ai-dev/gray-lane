@@ -41,7 +41,7 @@ import { releaseHold } from "./hold.ts";
 import { openLaneSent, stackErrorWritten } from "./lane-receipt.ts";
 import { type RecordRun, attachModelCheckAttemptHeaders, droppedHeader, record } from "./record.ts";
 import { requestDeadline } from "./request-body.ts";
-import { attachModelCheckErrorCode } from "./model-check-detail.ts";
+import { attachModelCheckErrorCode, entryErrorStatus } from "./model-check-detail.ts";
 
 /** What stack-peer.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface StackPeerRun extends RecordRun, ZdrRun {}
@@ -259,10 +259,35 @@ export function peerCall(run: StackPeerRun, plan: Extract<StackPlan, { ok: true 
  * The receipt id is promised from here, as the envelope names it; the client's answer is digested as a stack
  * request's (`stackClient`), so the outer `response.returned` is computed as the inner one is (L6).
  */
-export async function sendPeer(run: StackPeerRun, attempt: Attempt, call: LanePeerCall, until: number): Promise<SendResult> {
+export async function sendPeer(run: StackPeerRun, attempt: Attempt, call: LanePeerCall, until: number, attemptBound: number | null = null): Promise<SendResult> {
   const { clock } = run.deps;
   const timers = run.deps.timers ?? platformTimers;
-  const timer = timers.setTimeout(() => attempt.controller.abort("attempt_deadline"), Math.max(0, until - clock()));
+  const deadlineTimer = timers.setTimeout(() => attempt.controller.abort("attempt_deadline"), Math.max(0, until - clock()));
+  const probeController = new AbortController();
+  let settled = false;
+  let boundTimer: unknown = null;
+  if (attemptBound !== null && attemptBound < until) {
+    boundTimer = timers.setTimeout(() => {
+      void (async () => {
+        if (settled || run.presence.gone || attempt.controller.signal.aborted || call.head !== null) return;
+        // Nothing was sent to a pinned peer yet: safe to cut at the attempt bound and move to another supplier.
+        if (call.envelopeSha256 === null) {
+          attempt.controller.abort("attempt_deadline");
+          return;
+        }
+        // Probe read-only before cutting: a call already dialed at the relay keeps running to `until`
+        // (UPSTREAM_HEADER_MS), while one still undialed (`unknown` / `registered`) is aborted and confirmed
+        // via post-abort `peerFollowUp` before any other supplier is tried (S25).
+        const left = run.budget.preWait(run.deps.cfg.peerFollowUpMs);
+        const state = left <= 0 ? null : await call.peekState(Math.min(until, clock() + left), probeController.signal);
+        if (settled || run.presence.gone || attempt.controller.signal.aborted || call.head !== null) return;
+        if (state === "unknown" || state === "registered") attempt.controller.abort("attempt_deadline");
+      })();
+    }, Math.max(0, attemptBound - clock()));
+  }
+  const clearBound = (): void => {
+    if (boundTimer !== null) timers.clearTimeout(boundTimer);
+  };
   const unsubscribe = run.presence.onLeave(() => attempt.controller.abort("client_left"));
   run.stackPeer.peerCalls.push(call);
   if (run.stackPeer.stackClient === null) {
@@ -277,7 +302,7 @@ export async function sendPeer(run: StackPeerRun, attempt: Attempt, call: LanePe
     const registry = entryPeers(run)!.registry;
     let sent = await call.send();
     if (sent.kind === "unsent" && sent.code === "peer_unknown") {
-      if (await registry.rehello(call.peer, until)) sent = await call.send();
+      if (await registry.rehello(call.peer, attemptBound ?? until)) sent = await call.send();
       else call.close();
     }
     if (call.envelopeSha256 !== null) run.receipt.lastForwardedReceipt = "peer";
@@ -310,14 +335,18 @@ export async function sendPeer(run: StackPeerRun, attempt: Attempt, call: LanePe
           }
           const outcome = await peerFollowUp(run, call, "peer_aborted");
           if (outcome.kind === "not_dialed") abandonLease(run, attempt.route);
-          return { kind: "left", silent: outcome.kind === "relay_failed" && outcome.followUpHung !== true };
+          const followUp = outcome.kind === "not_dialed" || outcome.kind === "relay_failed" ? outcome.followUp : undefined;
+          return { kind: "left", silent: outcome.kind === "relay_failed" && outcome.followUpHung !== true, ...(followUp === undefined ? {} : { peerFollowUp: followUp }) };
         }
         return { kind: "peer", outcome: await peerFollowUp(run, call, "peer_aborted") };
       case "unknown":
         return { kind: "peer", outcome: await peerFollowUp(run, call, sent.code) };
     }
   } finally {
-    timers.clearTimeout(timer);
+    settled = true;
+    probeController.abort("send_peer_done");
+    timers.clearTimeout(deadlineTimer);
+    clearBound();
     unsubscribe();
   }
 }
@@ -332,8 +361,8 @@ export async function peerFollowUp(run: StackPeerRun, call: LanePeerCall, code: 
   // PEER_FOLLOW_UP_MS (@gray/config): a new connection and an answer from the stack VM's memory, within the pre phase.
   const left = run.budget.preWait(run.deps.cfg.peerFollowUpMs);
   const answer = left <= 0 ? null : await call.followUp(run.deps.clock() + left);
-  if (answer !== null && (answer.state === "unknown" || answer.state === "registered")) return { kind: "not_dialed", code };
-  return { kind: "relay_failed", code, ...(answer === null ? { followUpHung: true as const } : {}) };
+  if (answer !== null && (answer.state === "unknown" || answer.state === "registered")) return { kind: "not_dialed", code, followUp: answer.state };
+  return { kind: "relay_failed", code, ...(answer === null ? { followUpHung: true as const, followUp: "no_answer" as const } : { followUp: answer.state }) };
 }
 
 /**
@@ -510,7 +539,7 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
       // A full VM's room comes back in seconds: with no other route left, the dispatcher's one repeat asks it again then.
       const failure = overloaded ? { ...bareOutcome("connect", elapsed), retryAfterMs: FULL_PEER_REPEAT_MS } : bareOutcome("connect", elapsed);
       abandonLease(run, attempt.route);
-      failAttempt(run, d, attempt, failure, error, outcome.code, false, false, undefined, true, false, undefined, true, attemptCode, true, outcome.relayStatus, false, capacity);
+      failAttempt(run, d, attempt, failure, error, outcome.code, false, false, undefined, true, false, undefined, true, attemptCode, true, outcome.relayStatus, false, capacity, undefined, undefined, undefined, undefined, outcome.followUp);
       // Hop refusals alone are bounded by the plan's attempts, not here. Once the request had a dialed egress cut, that
       // cut's one failover is spent: a capacity refusal then ends it with this 503 at once.
       if ((capacity || overloaded) && (run.stackPeer.stackCapacityCut?.failovers ?? 0) >= 1) return { kind: "stopped", stop: null, error };
@@ -525,8 +554,8 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
       // egress-proven pacing declines still emit `code: "relay_pacing_declined"` for pacing saturation telemetry and
       // 429 `upstream_rate_limited` exhausted-route replies. A decline in the 503 `relay_declined` form without that wait
       // (`end.decline_status` 503) is the relay's capacity: when every route that could take the request declined it so
-      // (or was held), the client gets 503 `upstream_model_unavailable` with Retry-After, retryable
-      // (`Dispatcher.unavailableAtEveryRoute`); beside a relay's own request-refusal 4xx on every other route it ends as
+      // the client gets 503 `provider_at_capacity` with Retry-After (`upstream_model_unavailable` when a hold is among
+      // them), retryable (`Dispatcher.unavailableAtEveryRoute`); beside a relay's own request-refusal 4xx on every other route it ends as
       // 422 `request_refused_by_routes` (`Dispatcher.refusedByEveryRoute`). The 429 `stack_account_cooling` form is accounts cooling, which
       // pass, and a decline whose form the stack VM did not send may be that one: both stay retryable.
       abandonLease(run, attempt.route);
@@ -546,7 +575,7 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
     // Route availability failure (relay-side `not_dialed` answer, route misconfiguration, or unknown code fail-closed):
     // counts in availability/ranking/`route_performance_hours.f` only — never `provider_failure` (blaming the upstream
     // vendor) and never billing. Failover to healthy candidates still runs.
-    failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, false, undefined, true, attemptCode, false, outcome.relayStatus);
+    failAttempt(run, d, attempt, bareOutcome("connect", elapsed), upstreamUnavailable(), outcome.code, false, false, undefined, false, false, undefined, true, attemptCode, false, outcome.relayStatus, false, false, undefined, undefined, undefined, undefined, outcome.followUp);
     return { kind: "continue" };
   }
   if (outcome.kind === "vendor_error") {
@@ -557,6 +586,7 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
     const classified = classify(outcome.status, headerReader(new Headers(outcome.headers)), outcome.body, classifyContext(run, model, attempt.route), elapsed, clock());
     noteAgentRefusal(run, attempt, classified.outcome, { status: outcome.status, body: outcome.body });
     failAttempt(run, d, attempt, classified.outcome, classified.error, "upstream_attempt_failed", false, false, outcome.body);
+    if (d.corroboratedForbidden !== null) return { kind: "stopped", stop: "class" };
     if (refusedTheRelaysAccount(classified.outcome)) return relayAccountRefused(run, answeredBy);
     const passthrough: StackPassthrough = { status: outcome.status, body: outcome.body, headers: outcome.headers, answeredBy };
     // The vendor's error is the served attempt's answer (S32), as the stack VM's receipt says it, once the client gets it.
@@ -580,6 +610,7 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
     const classified = classifyEvent(attempt.route.record.protocol, outcome.event, classifyContext(run, model, attempt.route), elapsed, clock());
     noteAgentRefusal(run, attempt, classified.outcome, { inBand: outcome.event });
     failAttempt(run, d, attempt, classified.outcome, classified.error, "upstream_error", false);
+    if (d.corroboratedForbidden !== null) return { kind: "stopped", stop: "class" };
     if (refusedTheRelaysAccount(classified.outcome)) return relayAccountRefused(run, answeredBy);
     // A rate limit, an overload or a server error of the vendor's goes to the next route as the main gateway's does
     // (`passesToNextRoute`); with none left the client gets its classification (`stopError`).
@@ -627,20 +658,20 @@ export function peerFailed(run: StackPeerRun, d: Dispatcher, attempt: Attempt, m
   if (accountFault !== undefined && !accountFault.counted) {
     // Its recovery lease goes back, as for an attempt that tells nothing of the route, and no provider failure is noted.
     abandonLease(run, attempt.route);
-    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, false, false, undefined, true, faultCode, false, undefined, false, false, undefined, undefined, undefined, accountFault);
+    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, false, false, undefined, true, faultCode, false, undefined, false, false, undefined, undefined, undefined, accountFault, outcome.followUp);
   } else if (outcome.code === "entry_internal" && !relayFaulted(fault)) {
     // The stack VM ended the answer for a limit or an error of Gray's own (lane/stack-fault.ts, the `gray` row): the same
     // answer to the client and no other route, but nothing counts against the relay's.
     abandonLease(run, attempt.route);
-    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, true, false, undefined, true, faultCode, true);
+    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, true, false, undefined, true, faultCode, true, undefined, false, false, undefined, undefined, undefined, undefined, outcome.followUp);
   } else if (outcome.followUpHung === true && fault === null) {
     // Follow-up hung without an answer (`answer === null`) and no VM fault was recorded: still answer 502 with no retry
     // (I3, a vendor may have been dialed), but exclude this ambiguous hop failure from route availability (`f`, breaker,
     // ranking, `provider_failure`).
     abandonLease(run, attempt.route);
-    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, true, false, undefined, true, faultCode, true);
+    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, true, false, undefined, true, faultCode, true, undefined, false, false, undefined, undefined, undefined, undefined, outcome.followUp);
   } else {
-    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, false, false, undefined, false, faultCode, false, undefined, false, false, undefined, undefined, undefined, accountFault);
+    failAttempt(run, d, attempt, bareOutcome("transport", elapsed), error, code, false, false, undefined, false, false, undefined, false, faultCode, false, undefined, false, false, undefined, undefined, undefined, accountFault, outcome.followUp);
   }
   return { kind: "stopped", stop: null, error };
 }
@@ -869,7 +900,7 @@ export function stackPassthrough(run: StackPeerRun, passthrough: StackPassthroug
   attachModelCheckErrorCode(run, headers, error.code);
   const outcome: RequestOutcome = passthrough.status >= 500 ? "failed" : "rejected";
   record(run, passthrough.status, outcome, error.code);
-  return { kind: "failed", response: new Response(passthrough.body, { status: passthrough.status, headers }), code: error.code, outcome };
+  return { kind: "failed", response: new Response(passthrough.body, { status: entryErrorStatus(run, passthrough.status), headers }), code: error.code, outcome };
 }
 
 /**

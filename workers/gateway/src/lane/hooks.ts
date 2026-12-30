@@ -969,6 +969,14 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "clamped_microusd",
   // An answer above its narrowed hold whose raise did not come (`settle_raise_failed`): what was not collected.
   "uncollected_microusd",
+  // How a prompt's input was bounded: percentages and a size class (`billed_prefix_shadow`), and the two counts of an
+  // input that passed its bound (`billed_prefix_overrun`).
+  "prefix_found",
+  "prefix_hold_percent",
+  "billed_of_bound_percent",
+  "body_tokens_log2",
+  "prefix_tokens",
+  "billed_input_tokens",
   "input_microusd",
   "output_microusd",
   "cache_write_unsplit",

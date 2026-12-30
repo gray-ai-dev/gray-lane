@@ -1727,6 +1727,24 @@ export class PeerCall implements LanePeerCall {
   }
 
   /**
+   * Non-destructive read-only `GET /v1/peer/attempts/<rid>` within `untilMs`: checks whether the stack VM has dialed
+   * a vendor while the hop stays open, without mutating `followed`, `#lateTrace`, or `#lateReceipt`.
+   */
+  async peekState(untilMs: number, signal?: AbortSignal): Promise<PeerAttemptState | null> {
+    const input = this.#input;
+    const pin = this.pin;
+    if (pin === null) return null;
+    const answer = await peerFollowUp(
+      { pin, entry: input.entry, rid: input.rid, n: input.n, receiptId: input.receiptId, route: input.route },
+      { signer: input.signer, egress: input.egress, clock: input.clock, timers: input.timers },
+      untilMs,
+      input.budgetMs,
+      signal,
+    );
+    return answer === null ? null : answer.state;
+  }
+
+  /**
    * `GET /v1/peer/attempts/<rid>` on a new request within `untilMs` (section 4.5's late facts): whether the stack VM
    * registered or dialed this attempt, and its inner receipt once it is done. Null when no answer came.
    */
@@ -1771,8 +1789,8 @@ interface FollowUpDeps {
  * attempts domain line with the empty body's digest, within `untilMs`. Null when no answer came (egress's own failure:
  * the pin is gone after a reboot, say), or the answer is not the wire.
  */
-async function peerFollowUp(target: FollowUpTarget, deps: FollowUpDeps, untilMs: number, budgetMs: number): Promise<PeerAttemptsReply | null> {
-  if (untilMs <= deps.clock()) return null;
+async function peerFollowUp(target: FollowUpTarget, deps: FollowUpDeps, untilMs: number, budgetMs: number, signal?: AbortSignal): Promise<PeerAttemptsReply | null> {
+  if (untilMs <= deps.clock() || signal?.aborted) return null;
   const envelope: PeerEnvelopeDto = {
     aud: target.pin.keysetDigest,
     entry: target.entry,
@@ -1786,6 +1804,8 @@ async function peerFollowUp(target: FollowUpTarget, deps: FollowUpDeps, untilMs:
     nonce: bytesToLowerHex(crypto.getRandomValues(new Uint8Array(16))),
   };
   const controller = new AbortController();
+  const onAbort = (): void => controller.abort(signal?.reason ?? "peer_follow_up_cancelled");
+  signal?.addEventListener("abort", onAbort, { once: true });
   const timer = deps.timers.setTimeout(() => controller.abort("peer_follow_up_timeout"), Math.max(0, untilMs - deps.clock()));
   try {
     const header = await signPeerEnvelope("attempts", envelope, deps.signer);
@@ -1804,6 +1824,7 @@ async function peerFollowUp(target: FollowUpTarget, deps: FollowUpDeps, untilMs:
     return null;
   } finally {
     deps.timers.clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 

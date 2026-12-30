@@ -380,6 +380,11 @@ export interface LanePeerCall {
   /** The hop's `end`, waited for until `untilMs` by the entry's clock; null when none came by then (`PeerCall.endWithin`). */
   endWithin(untilMs: number): Promise<PeerEndDto | null>;
   send(): Promise<PeerSent>;
+  /**
+   * Non-destructive read-only `GET /v1/peer/attempts/<rid>` within `untilMs`: checks whether the stack VM
+   * has dialed a vendor without closing the in-flight hop or mutating `followed`, late trace, or late receipt.
+   */
+  peekState(untilMs: number, signal?: AbortSignal): Promise<PeerAttemptState | null>;
   followUp(untilMs: number): Promise<PeerAttemptsReply | null>;
   /**
    * The attempt's trace from the follow-up when its hop ended without `end` (the entry let go of it first), asked until

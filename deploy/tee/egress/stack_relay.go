@@ -495,7 +495,12 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// Pre-dial pacing cap (stack_pacing.go): enforce per-account max_concurrency and sliding request windows
 	// before writing an `attempt` record or dialing the vendor. Refusals answer 429 stack_account_cooling with
 	// no dialed attempt so the gateway treats them as relay_declined with zero breaker/ranking/usage penalty.
-	pacingTicket, pacingRefused := s.stack.pacing.acquire(account)
+	// A token count has slots of its own and takes none of the answers'.
+	acquire := s.stack.pacing.acquire
+	if req.countTokens {
+		acquire = s.stack.pacing.acquireCount
+	}
+	pacingTicket, pacingRefused := acquire(account)
 	if pacingRefused != nil {
 		cooled = pacingRefused.coolingEntry()
 		cooledFromPacing = true

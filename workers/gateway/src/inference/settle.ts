@@ -8,7 +8,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { type MediaRates as HoldMediaRates, tokenRates } from "@gray/holds";
 import { type Json, get, isObject } from "@gray/json";
 import { accrualId, evidenceHash, type EvidenceServiceTier } from "@gray/ledger-keys";
-import { type Protocol, type ServiceTierName, type Settlement, HOSTED_TOOL_NAMES, UNFINISHED_EMPTY, attachHostedToolCallsToRawUsage, buildNativeUsageObject, clampTokensToBound, gateReasoningTokens, outputModalities, reasoningTokens, resolveAppliedServiceTier, tokenSides, type ResponseBillingMeta } from "@gray/protocol";
+import { type Protocol, type ServiceTierName, type Settlement, HOSTED_TOOL_NAMES, UNFINISHED_EMPTY, attachHostedToolCallsToRawUsage, buildNativeUsageObject, clampTokensToBound, classifyUsageRefusal, gateReasoningTokens, outputModalities, reasoningTokens, resolveAppliedServiceTier, tokenSides, type ResponseBillingMeta } from "@gray/protocol";
 import { isNitroRouteTier } from "@gray/routing";
 import { routeTierOf } from "@gray/snapshot";
 import { logDeliveredSettleFailed, logWithheld, overloadedBackgroundTiming, resolveWithheld, waitOverloadedDelay, withheldBilling, withheldTiming, type WithheldEnd } from "../withheld.ts";
@@ -37,6 +37,8 @@ import { type CappedHostedTool, REFUSED_AS, answerEndFailed, boundedHostedToolCa
 import { chargeUnavailableMode } from "./settlement-delivery.ts";
 import { type AttemptRun, dropHeld, endAttempt } from "./attempt.ts";
 import { type HoldRun, clientKeyRecord, listedRecord, releaseDetail, releaseHold, settleTiming, timing } from "./hold.ts";
+import { checkBilledPrefix, recordBilledPrefix } from "./billed-prefix.ts";
+import { inputAllowance } from "./sizing.ts";
 import { laterSettlement, noteSettleRaiseFailed, noteSettleRaiseRecovered, raiseToSettle, type SettleRoom } from "./hold-cover.ts";
 import { pricedAtMsOf } from "./state.ts";
 import { storeToolIds } from "./tool-call-ids.ts";
@@ -118,6 +120,9 @@ export function noteUsage(run: SettleRun, attempt: Attempt, outcome: UsageOutcom
  * refuses no usage and is not noted here.
  */
 export function usageRefused(run: SettleRun, attempt: Attempt, code: SettleCode, reason: string, why: string, rawUsage: Json | null): SettleOutcome {
+  if (code === "billing_usage_invalid" && reason !== "usage_evidence_invalid") {
+    attempt.usageRefusal = classifyUsageRefusal(run.upstreamProtocol, reason, why);
+  }
   noteUsage(run, attempt, "refused", code, why, rawUsage);
   return { ok: false, code, reason, why };
 }
@@ -351,6 +356,10 @@ export async function settle(run: SettleRun, a: Answering, attempt: Attempt, set
     supplierToolPayable = sPayable;
     supplierToolPrices = tp.supplier;
     customerToolPrices = tp.customer;
+  }
+  if (!estimatedInput) {
+    attempt.billedInput = tokens.input;
+    checkBilledPrefix(run, route.record.endpointId, tokens.input, inputAllowance(run, route));
   }
   // The charge is the sum of its input side, output side (`usageCostParts`), and any hosted tool surcharges.
   let sides = usageCostParts(tokens, customerTextRates(priced.rate));
@@ -667,6 +676,7 @@ function recordChargedOutcome(
   }
   run.settlement.chargedSides = kept.sides;
   run.settlement.chargeSeq = chargeSeq;
+  if (attempt.billedInput !== undefined) recordBilledPrefix(run, route.record.endpointId, attempt.billedInput);
   // A billed answer is evidence of what it exercised (`answered`), and names its stack account.
   answeredBy(run, a, attempt, usage, rawUsage);
 }

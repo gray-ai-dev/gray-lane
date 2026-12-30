@@ -822,6 +822,8 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     options,
     checks,
   });
+  const unmet = requiredUpstreamUnmet(document.event_log);
+  if (unmet !== null) checks.push(unmet);
   // A fides session whose machine this verifier could not check again from the entry's evidence leaves the answer PARTIAL:
   // its line says so in its field, whatever its words.
   state.partialReason = mergePartialReason(state.partialReason, partialReasonOfChecks(checks));
@@ -1453,8 +1455,9 @@ function translationChecks(input: {
  * translation is onto Chat; Gray's ops after it write exactly one `cache_salt`, by `insert_member` (the policy holds it
  * to 22 bytes, the replay to the forwarded bytes); and every attempt's `upstream.verified` is `result: "verified"`,
  * `required: true` (the request asked for an attested upstream and could go nowhere else), on a `fides-cvm/v1` machine
- * whose check passed (`attested`). A provider's own API, a failed or missing check, or a
- * `c8s-session/1` upstream fails: v10 says the translated text went to such a machine and nowhere else.
+ * whose check passed (`attested`). A provider's own API, a failed or missing check, or a `c8s-session/1` upstream
+ * fails. A receipt lists the attempt whose answer was delivered. An earlier attempt that failed (an error or a broken
+ * connection) is not listed; its request can only have reached a machine that was pinned when it was sent.
  */
 function attestedTranslationRoute(
   to: string,
@@ -1481,6 +1484,27 @@ function attestedTranslationRoute(
   if (other !== undefined) return fail("translation_route", `${v10} is signed for a ${FIDES_CVM_PROTOCOL} upstream only, but an attempt went to ${cleanToken(other.protocol)} anchor ${cleanToken(other.anchorId)}`);
   const anchors = [...new Set(attested.map((upstream) => upstream.anchorId))].map(cleanToken).join(", ");
   return pass("translation_route", `every attempt went to an attested ${FIDES_CVM_PROTOCOL} upstream (anchor ${anchors}), the only route Gray signs ${v10} for; Gray wrote one cache_salt`);
+}
+
+/**
+ * `upstream_required`: a receipt that carries `request.forwarded` and an `upstream.verified` with `required: true` whose
+ * result is not `verified` fails, whatever its API, translation, reason or session: the request required a confidential
+ * machine and the receipt ties it to none, and the same log would come from an entry that served an answer from a machine
+ * it had not verified (ruled 2026-12-29). A refusal without `request.forwarded` and a check with `required: false` keep
+ * what they read; null when nothing of the kind is in the log.
+ */
+function requiredUpstreamUnmet(events: readonly Json[]): ReceiptCheck | null {
+  if (findEvent(events, EVENT_REQUEST_FORWARDED) === undefined) return null;
+  const unmet = findEvents(events, EVENT_UPSTREAM_VERIFIED).filter((event) => get(event, "required") === true && get(event, "result") !== "verified");
+  if (unmet.length === 0) return null;
+  const reasons = [...new Set(unmet.map((event) => {
+    const reason = get(event, "reason");
+    return typeof reason === "string" ? cleanToken(reason) : "none given";
+  }))].join(", ");
+  return fail(
+    "upstream_required",
+    `the request required a confidential machine, and the entry could not tie it to a verified one (reason ${reasons}). If the request ended in an error, no answer came from a verified machine; if you received an answer, do not trust it as confidential.`,
+  );
 }
 
 /** Domain tag of `relay_stack.changes_overflow.changes_sha256` (matches `deploy/tee/egress/stack_changes.go`). */

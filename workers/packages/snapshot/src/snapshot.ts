@@ -239,6 +239,13 @@ export interface SnapshotRoute {
    * later round can clear it. Absent: no adverse standing, or a route model checks do not cover.
    */
   readonly modelCheckHeld?: true;
+  /**
+   * True for a route of an endpoint marked `attested_upstream` that no pass in force covers: only the entry reaches the
+   * endpoint, so its check needs the route published first. Always beside `modelCheckHeld`, which keeps customers off it
+   * and lets the pinned check through; it carries what the endpoint claims, since the entry sends a check only to a route
+   * that has the capability it asks for. A pass opens the route, and it is held again when the pass ends.
+   */
+  readonly attestedUnchecked?: true;
   /** Opt-in diagnostic only. Never a traffic deadline or an availability decision. */
   readonly stackSupplyObservation?: StackSupplyObservation;
   /**
@@ -1388,6 +1395,9 @@ export function pricedRoutePairs(facts: OfferFacts, at: number): Set<string> {
  * verification — its accounts are sealed to the TEE and the console cannot probe it — so its approved offer
  * is active on the offer's own terms, and what serves in place of the pass is the lane's attestation of the
  * relay. `validTerms` and the endpoint binding still apply, as to any offer.
+ *
+ * So is the offer of an endpoint marked `attested_upstream` while no pass is in force: its check goes through the entry,
+ * which needs the route, priced, before the first pass. The route is then held from customers (`attestedUnchecked`).
  */
 export function activeOffers(facts: OfferFacts, at: number, onSkip: (skip: RouteSkip) => void = () => {}): Map<string, ActiveOffer> {
   const versions: OfferVersion[] = [];
@@ -1438,6 +1448,11 @@ export function activeOffers(facts: OfferFacts, at: number, onSkip: (skip: Route
       continue;
     }
     const pass = currentPass(e, record.terms, latestRecord, at);
+    if (pass === null && e.config.attested_upstream === true) {
+      const t = record.terms;
+      active.set(offerKey(t.endpoint_id, t.model, t.protocol), { offer_id: record.offer_id, version: record.version, terms: t, eligible_until: t.valid_until ?? LATEST_END_DATE });
+      continue;
+    }
     if (pass === null) continue;
     if (billingUnit(record.terms.protocol) !== null && l?.report) {
       const report = parseSignedProbeReport(l.report);
@@ -2064,7 +2079,8 @@ export async function buildSnapshot(
         maxConcurrency: effectiveMaxConcurrency(e.config, quote?.terms ?? null),
         // A lane relay is enabled by its approved offer (and for a stack relay, a live deployment and covering
         // account) while its model is not vendor-retired; a direct endpoint by a current pass (inference.rs refresh: CapacityState).
-        enabled: e.config.auth === "lane_relay" ? !laneRetired(e, m) && quote !== null && stackLive(e, m) : routePass(e, m, evidence, at) !== undefined,
+        // A marked endpoint by its approved offer too: its check, which goes through the entry, needs a permit before the first pass.
+        enabled: e.config.auth === "lane_relay" ? !laneRetired(e, m) && quote !== null && stackLive(e, m) : routePass(e, m, evidence, at) !== undefined || (e.config.attested_upstream === true && quote !== null),
         restChecks: routeRestChecks(restChecks, e.id, m.requested_model, m.protocol),
         ...(rpm === null && tpm === null ? {} : { limits: { requestsPerMinute: rpm, tokensPerMinute: tpm } }),
       });
@@ -2237,13 +2253,15 @@ export async function buildSnapshot(
       const key = offerKey(e.id, m.requested_model, m.protocol);
       // A direct route stands on the pass the signed snapshot lists (`routeEvidence`).
       const found = lane ? undefined : standing.get(key);
-      if (!lane && found === undefined) continue;
+      // A marked endpoint's route without one is published held, for its check alone (`attestedUnchecked`).
+      const unchecked = !lane && found === undefined && e.config.attested_upstream === true;
+      if (!lane && found === undefined && !unchecked) continue;
       const v = found?.pass;
       const url = routeUrl(e.config.base_url, m.native_path);
       if (url === null) continue;
       const quote = quoteOf.get(key) ?? null;
       // A lane relay earns its route by an approved offer alone; a direct route also by its current pass.
-      if (lane && quote === null) continue;
+      if ((lane || unchecked) && quote === null) continue;
       // A relay stack's route takes traffic by an account that can serve it too (and only while its model is not
       // vendor-retired); otherwise it only names its relay so peer discovery never drops the relay.
       const acceptedEntry = acceptedClientsEntryOf(e, m);
@@ -2311,8 +2329,8 @@ export async function buildSnapshot(
         }
       }
       const stackVerified = stack && routePass(e, m, evidence, at) !== undefined;
-      const capabilities = lane ? laneRouteCapabilities(e, m.protocol, reference?.capabilities?.(m.requested_model) ?? null) : routeCapabilities(e, m.protocol, v!, proofs.get(v!.id));
-      const expires = lane ? (quote === null ? 0 : Math.min(snapshot.expires_at, quote.eligible_until)) : found!.expires;
+      const capabilities = lane ? laneRouteCapabilities(e, m.protocol, reference?.capabilities?.(m.requested_model) ?? null) : unchecked ? laneRouteCapabilities(e, m.protocol) : routeCapabilities(e, m.protocol, v!, proofs.get(v!.id));
+      const expires = lane || unchecked ? (quote === null ? 0 : Math.min(snapshot.expires_at, quote.eligible_until)) : found!.expires;
       const observation = !uncovered && !reserved(e.id) && e.config.lane?.mode === "stack" && covered?.observation
         ? stackSupplyObservationAt(covered.observation(e.config.lane.relay_id, e.config.base_url, m.upstream_model),
             nowMs, Math.min(expires * 1000, trafficUntilMs ?? Infinity))
@@ -2336,18 +2354,19 @@ export async function buildSnapshot(
         offer: quote,
         maxConcurrency: effectiveMaxConcurrency(e.config, quote?.terms ?? null),
         capabilities,
-        evidenceId: lane ? "" : v!.id,
+        evidenceId: lane || unchecked ? "" : v!.id,
         behavioralScore: null,
         providerRef: providerRef(e.workspace_id, e.id),
         supplierRef: supplierRef(e.workspace_id),
         // A lane relay has no verification, so nothing it proved is being checked again.
-        ...((recovering) => (recovering === null ? {} : { recovering }))(lane ? null : routeRecovering(e, m.protocol, v!, proofs.get(v!.id), nowMs)),
+        ...((recovering) => (recovering === null ? {} : { recovering }))(lane || unchecked ? null : routeRecovering(e, m.protocol, v!, proofs.get(v!.id), nowMs)),
         ...(uncovered ? { trafficUntilMs: STACK_UNCOVERED_TRAFFIC_UNTIL_MS } : trafficUntilMs === undefined ? {} : { trafficUntilMs }),
         ...(quote?.terms.tier == null ? {} : { tier: quote.terms.tier }),
         ...(availabilityDown ? { availabilityDown: true as const } : {}),
         ...(availabilityFailing ? { availabilityFailing: true as const } : {}),
         ...((since) => (since === undefined ? {} : { decliningSinceMs: since }))(decliningRoutes.get(declineRunKey(e.id, m.requested_model, m.protocol))),
         ...(stackVerified ? { stackVerified: true as const } : {}),
+        ...(unchecked ? { attestedUnchecked: true as const, modelCheckHeld: true as const } : {}),
         ...(acceptedClients === undefined ? {} : { acceptedClients }),
         ...((eligibility) => (eligibility === undefined ? {} : { hostEligibility: eligibility }))(routeHostEligibility(hostEligibility, e.id, e.config.base_url)),
       });
@@ -2641,8 +2660,8 @@ export function modelCheckHoldRoutes(content: ModelCheckHoldContent): SnapshotRo
 }
 
 /**
- * `content` with `modelCheckHeld` set on each route whose `offerKey` is in `held` and cleared on every other, in
- * `routes`, `streamedOnlyRoutes` and `poolRoutes` alike. When the read failed (`held` null), each route keeps the hold
+ * `content` with `modelCheckHeld` set on each route whose `offerKey` is in `held`, kept on one that waits for its check
+ * through the entry (`attestedUnchecked`) and cleared on every other, in `routes`, `streamedOnlyRoutes` and `poolRoutes` alike. When the read failed (`held` null), each route keeps the hold
  * a route of the same key had in `previous` (the last snapshot, every list, pool routes included; null: none): a failed
  * read neither releases a held route to customers nor holds a new one. Each list keeps its routes and their order.
  */
@@ -2652,7 +2671,7 @@ export function withModelCheckHolds(content: SnapshotContent, held: ReadonlySet<
   const mark = (routes: readonly SnapshotRoute[]): SnapshotRoute[] =>
     routes.map((r) => {
       const { modelCheckHeld: _was, ...rest } = r;
-      return holds.has(keyOf(r)) ? { ...rest, modelCheckHeld: true as const } : rest;
+      return holds.has(keyOf(r)) || r.attestedUnchecked === true ? { ...rest, modelCheckHeld: true as const } : rest;
     });
   return {
     ...content,

@@ -26,6 +26,8 @@ import {
   leastRetryAfterMsOf,
   otherOperator,
   possibleWork,
+  toolMayHaveRun,
+  providerRequestForbidden,
   quotaRateLimited,
   rateLimited,
   requestRefusedByRoutes,
@@ -53,7 +55,7 @@ import {
   type FailoverState,
 } from "./failover-machine.ts";
 import { LARGE_BODY_RETRY_AFTER_SECONDS, stackPeerCapacityError } from "./lane/body-limits.ts";
-import { BEDROCK_REQUEST_UNSUPPORTED } from "./lane/bedrock/route.ts";
+import { BEDROCK_REQUEST_UNSUPPORTED, bedrockAccount } from "./lane/bedrock/route.ts";
 import type { DispatchSkipLabel } from "./lane/dispatch-reasons.ts";
 import { laneSafeLog } from "./lane/hooks.ts";
 import type { Route } from "./routes.ts";
@@ -106,6 +108,8 @@ export interface DispatchPlan {
   readonly order: readonly string[];
   /** What a repeat could do to the supplier. */
   readonly scope: Scope;
+  /** The tools its upstream runs are searches alone (@gray/errors `onlySearchTools`): a plain 503 may go to another operator. */
+  readonly searchOnly?: boolean;
   /** The client marked the request as its own retry (x-stainless-retry-count >= 1). */
   readonly clientRetrying: boolean;
   readonly stream: boolean;
@@ -113,6 +117,8 @@ export interface DispatchPlan {
   readonly issued: (route: Route) => boolean;
   /** The position the customer's order gives a route (`Preference::position`); undefined when it names none. */
   readonly position: (route: Route) => number | undefined;
+  /** Whether two independent suppliers returning the same ambiguous 403 stop dispatch and drop route blame (generation path only; callers must settle/drop deferred permits). */
+  readonly corroborateAmbiguousForbidden?: boolean;
   /**
    * The account-block gates of the request's model and its client and tool shape (`AccountBlockGates`, read at
    * the clock); null when nothing is steered, as under a customer's order.
@@ -461,11 +467,11 @@ export function recoveryLeftMs(ends: ReadonlyMap<string, number>, nowMs: number)
  * and the client gets what a request no route could take for capacity gets, 503 `provider_at_capacity`, through
  * `noRouteRetryAfter`. The owner's rule (2026-12-10): when Gray cannot serve, failover first, then 503 with Retry-After.
  * When `noRouteRetryAfter` names no wait for shards or permits, the declines' wait is the least a pacing decline stated
- * (at most `CLIENT_RETRY_AFTER_MAX_SECONDS`), else the bare decline's default (`LARGE_BODY_RETRY_AFTER_SECONDS`, as
- * `stackPeerCapacityError`); a route its circuit or a rest kept out that may serve sooner (`recoveryMs`) shortens it,
+ * (at most `CLIENT_RETRY_AFTER_MAX_SECONDS`), else BARE_DECLINE_RETRY_AFTER_SECONDS when every decline was bare, else
+ * `LARGE_BODY_RETRY_AFTER_SECONDS` (as `stackPeerCapacityError`); a route its circuit or a rest kept out that may serve sooner (`recoveryMs`) shortens it,
  * never lengthens it. After a failed early probe (`earlyProbeFailed`) the wait is the cooldown's end (`recoveryMs`)
  * instead, or a pacing decline's shorter stated wait. A more specific answer `lastError` already gave a decline (503 for a held model, a pinned
- * continuation or the model unavailable at every route; 429 with the stated pacing wait) stands. Any request with an
+ * continuation, or bare declines at every eligible route; 429 with the stated pacing wait) stands. Any request with an
  * attempt that reached a vendor, or failed otherwise, keeps `told`, except the early probe a decline asked for
  * (`earlyProbeFailed`, inference/early-probe.ts `onlyEarlyProbeFailed`): it is answered as the declines it followed.
  * Declines count in no breaker; nothing is billed.
@@ -480,7 +486,8 @@ export function declinedEverywhereAnswer(told: ApiError, d: Dispatcher, cfg: { r
   // A pacing decline's stated wait, when shorter, still wins (2026-12-13).
   // Never past the ceiling every other Retry-After keeps (CLIENT_RETRY_AFTER_MAX_SECONDS).
   if (earlyProbeFailed && recoveryMs !== null) return error.withRetryAfter(retryAfterSeconds(Math.min(pacingMs ?? recoveryMs, recoveryMs, CLIENT_RETRY_AFTER_MAX_SECONDS * 1000)));
-  const declineMs = pacingMs === undefined ? LARGE_BODY_RETRY_AFTER_SECONDS * 1000 : Math.min(pacingMs, CLIENT_RETRY_AFTER_MAX_SECONDS * 1000);
+  const noWaitSeconds = d.tried.preDialDeclines.length > 0 && d.tried.preDialDeclines.every(Boolean) ? BARE_DECLINE_RETRY_AFTER_SECONDS : LARGE_BODY_RETRY_AFTER_SECONDS;
+  const declineMs = pacingMs === undefined ? noWaitSeconds * 1000 : Math.min(pacingMs, CLIENT_RETRY_AFTER_MAX_SECONDS * 1000);
   return error.withRetryAfter(retryAfterSeconds(recoveryMs === null ? declineMs : Math.min(declineMs, recoveryMs)));
 }
 
@@ -507,9 +514,11 @@ export function boundFires(now: number, nowMs: number, boundMs: number, answerDe
 }
 
 /** How a failed attempt closes, by what `fail` returned (`FailureEnd`). */
-export type FailureEnd = "unvouched" | "restored_too_large" | "no_image" | "no_image_again" | "held" | "counted";
+export type FailureEnd = "unvouched" | "restored_too_large" | "no_image" | "no_image_again" | "held" | "corroborated_forbidden" | "counted";
 
 export function failureEnd(end: AttemptEnd): FailureEnd {
+  if (end.corroboratedForbidden === true) return "corroborated_forbidden";
+  if (end.ambiguousForbiddenHeld === true) return "counted";
   if (end.outcome.kind === "not_counted") {
     switch (end.outcome.reason) {
       case "unvouched_tool_ids":
@@ -530,8 +539,8 @@ export function failureEnd(end: AttemptEnd): FailureEnd {
 /**
  * The code a failed attempt's close names in the request record (`Dispatcher::fail`): after tool-call ids its
  * route cannot know, `unvouched` (TOOL_ID_CODES); for a restored body too large, `request_body_limit`; for no
- * image drawn, `upstream_no_image`; for a refusal held, the refusal's own code; else `code`, why the attempt
- * failed.
+ * image drawn, `upstream_no_image`; for a refusal held, the refusal's own code; for a corroborated ambiguous 403,
+ * `provider_request_forbidden`; else `code`, why the attempt failed.
  */
 export function attemptCode(end: FailureEnd, error: ApiError, code: string, unvouchedCode: string): string {
   switch (end) {
@@ -544,9 +553,40 @@ export function attemptCode(end: FailureEnd, error: ApiError, code: string, unvo
       return NO_IMAGE;
     case "held":
       return error.code;
+    case "corroborated_forbidden":
+      return "provider_request_forbidden";
     case "counted":
       return code;
   }
+}
+
+/**
+ * Whether two routes belong to independent suppliers for corroborating an ambiguous 403 refusal:
+ * - distinct operator workspaces (`record.operator`), AND
+ * - when both are lane relays, distinct relay IDs (`record.lane.relayId`), AND
+ * - when both are AWS Bedrock routes, distinct AWS accounts (`bedrockAccount`).
+ * Two routes of one operator, or two accounts behind one relay, are never independent.
+ */
+export function independentSuppliers(a: Route, b: Route): boolean {
+  if (a.record.operator === b.record.operator) return false;
+  const relayA = a.record.lane?.relayId;
+  const relayB = b.record.lane?.relayId;
+  if (relayA !== undefined && relayA !== "" && relayB !== undefined && relayB !== "" && relayA === relayB) return false;
+  const bedrockA = bedrockAccount(a.record);
+  const bedrockB = bedrockAccount(b.record);
+  if (bedrockA !== null && bedrockB !== null && bedrockA === bedrockB) return false;
+  return true;
+}
+
+/** An ambiguous 403 attempt whose route blame is held until another attempt serves, corroborates, or the request stops. */
+export interface HeldAmbiguousForbidden {
+  readonly route: Route;
+  readonly attempt: number;
+  readonly permit: PermitToken;
+  readonly retry: boolean;
+  readonly signature: string;
+  readonly code: string;
+  readonly outcome: Outcome;
 }
 
 /** One route an attempt went to, in the order of its latest attempt. */
@@ -577,10 +617,17 @@ interface OperatorTries {
 
 /**
  * `Retry-After` seconds on the answer for a model no route could serve before any vendor call: held at every route
- * (`Dispatcher.heldByEveryRoute`) or declined by every route (`Dispatcher.unavailableAtEveryRoute`). The floor the
+ * (`Dispatcher.heldByEveryRoute`), or declined or held by every route with a hold among them (`Dispatcher.unavailableAtEveryRoute`). The floor the
  * answer names until the stack VM carries the next scheduled test of a held model (2026-12-12).
  */
 export const MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS = 60;
+
+/**
+ * The `Retry-After` of a request every route declined in the bare 503 `relay_declined` form, which states no wait
+ * (2026-12-26). About the median duration of an answer, so a slot has a fair chance to be free by then, and a relay
+ * that declines for another reason is not asked every 2 seconds.
+ */
+export const BARE_DECLINE_RETRY_AFTER_SECONDS = 5;
 
 /**
  * What a model no route could serve is told when every eligible route is declining (`decliningSinceMs`, @gray/snapshot
@@ -627,8 +674,8 @@ export class Tried {
   readonly operators = new Map<string, OperatorTries>();
   /** Second opinions sent through their gate. */
   secondOpinions = 0;
-  /** A failure so far may have done work upstream. */
-  possibleWork = false;
+  /** A failure so far may have run a tool of the upstream's (@gray/errors `toolMayHaveRun`); read for a `side_effect` request alone. */
+  toolMayHaveRun = false;
 
   constructor(failover: () => FailoverMachineState) {
     this.failover = failover;
@@ -811,6 +858,10 @@ export interface AttemptEnd {
   readonly refusedAgain?: boolean;
   /** A refusing recovery probe: the release waits until the failover settles (`HeldRefusal.probe`). */
   readonly deferred?: boolean;
+  /** First/uncorroborated ambiguous 403 whose route blame is deferred until the request settles or another independent supplier corroborates it. */
+  readonly ambiguousForbiddenHeld?: true;
+  /** Second independent supplier returned the same ambiguous 403 signature: stops dispatch and drops blame on both routes. */
+  readonly corroboratedForbidden?: true;
   /** The route drew no image for this request a second time: its check would come forward (no traffic evidence on this gateway yet). */
   readonly noImageAgain?: boolean;
   /** The failure is evidence against the route by itself (a status no request causes, a provider fault in a code). */
@@ -1007,6 +1058,10 @@ export class Dispatcher {
   refused = false;
   /** A refusal held while another attempt may still take the request. */
   held: HeldRefusal | null = null;
+  /** Ambiguous 403 attempts whose route blame is held pending corroboration or settlement. */
+  readonly ambiguousForbiddens: HeldAmbiguousForbidden[] = [];
+  /** Set once two independent suppliers return the same ambiguous 403 signature: stops further dispatch at once. */
+  corroboratedForbidden: { readonly signature: string; readonly firstRoute: Route; readonly secondRoute: Route } | null = null;
   /** Prior `tried.sent` entry displaced by `sent()` for the same endpoint, restored by `unsend()`. */
   private replacedSent: { readonly endpointId: string; readonly index: number; readonly entry: Sent } | null = null;
   /**
@@ -1267,7 +1322,7 @@ export class Dispatcher {
    * an upstream operator (`dialedOperator !== null`).
    */
   leavesToNextModel(): boolean {
-    return this.stopped !== null && this.stopped !== "client_left" && this.stopped !== "deadline" && this.stopped !== "invariant" && this.dialedOperator === null;
+    return this.corroboratedForbidden === null && this.stopped !== null && this.stopped !== "client_left" && this.stopped !== "deadline" && this.stopped !== "invariant" && this.dialedOperator === null;
   }
 
   /** The tier A candidates: for the first attempt every route of the plan not passed over; after a failure, the untried routes of operators not yet tried, when the request allows other operators. */
@@ -1618,6 +1673,9 @@ export class Dispatcher {
     if (isTerminalFailoverState(this.failover.phase)) {
       return { kind: "stop", stop: this.failover.stop ?? "invariant" };
     }
+    if (this.corroboratedForbidden !== null) {
+      return { kind: "stop", stop: "class" };
+    }
     const plan = this.plan;
     const tried = this.tried;
     const first = tried.attempts === 0;
@@ -1625,9 +1683,9 @@ export class Dispatcher {
     const last = this.last?.outcome;
     if (!first && tried.followedRefusal) return { kind: "stop", stop: "held_refusal" };
     if (!first && tried.followedWork) return { kind: "stop", stop: "possible_work" };
-    // A request that declares a tool its upstream runs goes nowhere once any attempt may have done work, at whichever operator.
-    if (!first && plan.scope === "side_effect" && tried.possibleWork) return { kind: "stop", stop: "side_effect" };
-    const otherStop = last === undefined ? null : otherOperator(last, plan.scope);
+    // A request that declares a tool its upstream runs goes nowhere once any attempt may have run one, at whichever operator.
+    if (!first && plan.scope === "side_effect" && tried.toolMayHaveRun) return { kind: "stop", stop: "side_effect" };
+    const otherStop = last === undefined ? null : otherOperator(last, plan.scope, plan.searchOnly);
     if (otherStop === null && this.otherCandidates().some((r) => !this.steered(r))) {
       // Under a customer order its positions decide, whatever the operator: a route of an operator already
       // tried that the order names ahead of every untried operator's goes first, on its own tier's terms.
@@ -2250,7 +2308,7 @@ export class Dispatcher {
     tried.preDialDeclines.push(preDialDecline);
     tried.unavailableAnswers.push(tried.heldAnswers.at(-1) ?? (preDialDecline ? (o.declineAnswer ?? null) : null));
     tried.declines.push(o.declined === true);
-    if (o.unsent !== true) tried.possibleWork ||= possibleWork(outcome);
+    if (o.unsent !== true) tried.toolMayHaveRun ||= toolMayHaveRun(outcome, this.plan.searchOnly === true);
     tried.lastSkip = null;
     tried.lastSkipPool = null;
     tried.circuitPassed = false;
@@ -2292,6 +2350,20 @@ export class Dispatcher {
       this.held = { operator: route.record.operator, route, attempt: o.attempt, permit: o.permit, retry: o.retry, refusal: error, sameOperator: false, block: outcome.accountBlock, followed: false, probe };
       heldCreated = true;
       end = { outcome: { kind: "not_counted", reason: "request_refused" }, refusal: refusalClass(cls), ...(refusedAgain ? { refusedAgain: true } : {}), ...(probe ? { deferred: true } : {}) };
+    } else if (this.plan.corroborateAmbiguousForbidden === true && outcome.ambiguousForbiddenSignature !== undefined) {
+      const sig = outcome.ambiguousForbiddenSignature;
+      const corroboratedBy = this.ambiguousForbiddens.find((h) => h.signature === sig && independentSuppliers(h.route, route));
+      if (corroboratedBy !== undefined) {
+        this.corroboratedForbidden = { signature: sig, firstRoute: corroboratedBy.route, secondRoute: route };
+        end = { outcome: { kind: "not_counted", reason: "request_refused" }, corroboratedForbidden: true };
+      } else {
+        // Release ordinary permits immediately as not_counted so the refused supplier's concurrency slot is free
+        // during failover; only defer a recovery probe's permit (matching `settleHeld`), and record late failures
+        // via `notePermit` if no second independent supplier corroborates.
+        const probe = o.permit.probeId !== null && o.permit.trial !== true;
+        this.ambiguousForbiddens.push({ route, attempt: o.attempt, permit: o.permit, retry: o.retry, signature: sig, code: o.code, outcome });
+        end = { outcome: { kind: "not_counted", reason: "request_refused" }, ...(probe ? { deferred: true } : {}), ambiguousForbiddenHeld: true, blamesRoute: true };
+      }
     } else {
       const answered = o.answered === true || answeredFailure(o.code);
       end = { outcome: countedOutcome(cls, o.code, answered), ...(answered ? { answered: true } : { failure: countedFailure(cls, o.code) }), ...(outcome.blamesRoute ? { blamesRoute: true } : {}) };
@@ -2349,6 +2421,24 @@ export class Dispatcher {
     const held = this.held;
     this.held = null;
     return held;
+  }
+
+  /**
+   * Drains held ambiguous 403 attempts: only those matching `signature` when provided (corroboration drop), or every
+   * remaining held entry when omitted (settlement on commit or request end).
+   */
+  takeAmbiguousForbiddens(signature?: string): HeldAmbiguousForbidden[] {
+    if (this.ambiguousForbiddens.length === 0) return [];
+    if (signature === undefined) return this.ambiguousForbiddens.splice(0, this.ambiguousForbiddens.length);
+    const matched: HeldAmbiguousForbidden[] = [];
+    for (let i = this.ambiguousForbiddens.length - 1; i >= 0; i -= 1) {
+      if (this.ambiguousForbiddens[i]!.signature === signature) {
+        matched.push(this.ambiguousForbiddens[i]!);
+        this.ambiguousForbiddens.splice(i, 1);
+      }
+    }
+    matched.reverse();
+    return matched;
   }
 
   /** The answer of the attempt in flight committed: it is served, and no other attempt follows (`commit`). */
@@ -2450,24 +2540,33 @@ export class Dispatcher {
     return this.unavailableAnswer(answer);
   }
 
+  /** Whether every eligible route's relay has declined every request for the model for hours (`decliningSinceMs`). */
+  private everyRouteDeclining(): boolean {
+    const eligible = this.eligible();
+    return eligible.length > 0 && eligible.every((r) => r.record.decliningSinceMs !== undefined);
+  }
+
   /**
    * `answer` as a model no route could serve now is told: retryable after MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS, or,
    * when every eligible route is declining, the prolonged answer (`PROLONGED_UNAVAILABLE_MESSAGE`): no Retry-After and
    * `x-should-retry: false`.
    */
   private unavailableAnswer(answer: ApiError): ApiError {
-    const eligible = this.eligible();
-    if (eligible.length > 0 && eligible.every((r) => r.record.decliningSinceMs !== undefined)) return answer.withMessage(PROLONGED_UNAVAILABLE_MESSAGE).withHelp(null).noRetry();
+    if (this.everyRouteDeclining()) return answer.withMessage(PROLONGED_UNAVAILABLE_MESSAGE).withHelp(null).noRetry();
     return answer.withRetryAfter(BigInt(MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS));
   }
 
   /**
-   * The answer for the model unavailable when every route that could take the request failed only before any vendor
-   * call because it could not serve the model: a bare decline in the 503 `relay_declined` form without a pacing wait
+   * The answer when every route that could take the request failed only before any vendor
+   * call because it could not serve the model then: a bare decline in the 503 `relay_declined` form without a pacing wait
    * (the relay's capacity, never a failure of the route), or a hold (`unavailableAnswers`); every eligible route was sent
    * the request, save those of operators the request may not go to. Nothing was asked of a vendor and the same request
-   * may pass later, so the client gets 503 `upstream_model_unavailable`, retryable, `Retry-After`
-   * `MODEL_UNAVAILABLE_RETRY_AFTER_SECONDS` (2026-12-12), not `request_refused_by_routes`. A relay's own
+   * may pass later, so the client gets a 503, not `request_refused_by_routes` (2026-12-12):
+   * - only bare declines: `provider_at_capacity`, `Retry-After` BARE_DECLINE_RETRY_AFTER_SECONDS (2026-12-26: a relay
+   *   that serves the model all day and is busy for a moment is not a model that is out);
+   * - a hold among them, or every eligible route declining for hours (`decliningSinceMs`): `upstream_model_unavailable`,
+   *   as `unavailableAnswer` says it.
+   * A relay's own
    * request-refusal 4xx, a pacing or cooling decline, a route untried, or any other failure leaves it to the other rules.
    */
   unavailableAtEveryRoute(): ApiError | null {
@@ -2476,6 +2575,7 @@ export class Dispatcher {
     if (answer === null || !tried.unavailableAnswers.every((a) => a !== null)) return null;
     const otherOperators = this.allowsOtherOperators();
     if (!this.eligible().every((r) => tried.wasSent(r) || (!otherOperators && !tried.operatorTried(r.record.operator)))) return null;
+    if (tried.preDialDeclines.every(Boolean) && !this.everyRouteDeclining()) return new ApiError(503, PROVIDER_AT_CAPACITY).withRetryAfter(BigInt(BARE_DECLINE_RETRY_AFTER_SECONDS));
     return this.unavailableAnswer(answer);
   }
 
@@ -2502,6 +2602,7 @@ export class Dispatcher {
 
   lastError(sendableElsewhere: () => boolean = () => this.sendableElsewhere()): ApiError | null {
     if (this.last === null) return null;
+    if (this.corroboratedForbidden !== null) return providerRequestForbidden();
     const before = this.failedBefore();
     const { outcome, error } = before ?? this.last;
     const verdict = this.exhaustedVerdict();
@@ -2524,8 +2625,8 @@ export class Dispatcher {
       // Retry-After is the fixed default of `stackPeerCapacityError` (LARGE_BODY_RETRY_AFTER_SECONDS).
       told = stackPeerCapacityError();
     } else if (this.unavailableAtEveryRoute() !== null) {
-      // Every route that could take the request declined it before any vendor call (or was held): no provider could
-      // serve the model then, a later try may pass, so 503 `upstream_model_unavailable` with Retry-After, retryable.
+      // Every route that could take the request declined it before any vendor call (or was held); a later try may pass:
+      // 503 `provider_at_capacity` for bare declines alone, else 503 `upstream_model_unavailable`, both with Retry-After.
       told = this.unavailableAtEveryRoute()!;
     } else if (this.refusedByEveryRoute()) {
       // Every route that could take the request refused it before any vendor call, at least one with a relay-local
@@ -2552,6 +2653,7 @@ export class Dispatcher {
    * move is told in its place, whose refusal held is dropped untold (`stop`).
    */
   heldToTell(): HeldRefusal | null {
+    if (this.corroboratedForbidden !== null) return null;
     const held = this.held;
     if (held === null || this.failedBefore() !== null) return null;
     return held.block !== undefined && held.followed ? null : held;

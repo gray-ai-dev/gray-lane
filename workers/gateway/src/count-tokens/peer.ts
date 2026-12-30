@@ -17,7 +17,7 @@ import { newStackRid, stackPeerHeaders, stackRawQuery } from "../lane/stack.ts";
 import { clientClassOf, clientMaySendTo } from "../route-clients.ts";
 import type { Route } from "../routes.ts";
 import { entryPeers, peerHopBody, laneConversationFor } from "./lane.ts";
-import { countAgain, parseCountReply, readBoundedWithin, peerEndedOutcome, encoder } from "./pure.ts";
+import { countAgain, countDecliner, parseCountReply, readBoundedWithin, peerEndedOutcome, encoder } from "./pure.ts";
 import { classifyContext, overStackLimit, skipRoute, pushAttempt } from "./record.ts";
 import type { CountRunCore, AttemptResult } from "./state.ts";
 
@@ -171,6 +171,8 @@ export async function attemptPeer(run: CountRunCore, input: {
           hopCode: paced ? RELAY_PACING_DECLINED_CODE : outcome.code,
           relayStatus: outcome.relayStatus,
           declineStatus: paced ? null : outcome.declineStatus,
+          // A refused client is no matter of slots, and its refusals stand in no trace.
+          ...(outcome.code === RELAY_DECLINED_CODE && sent.end.decline_client_refused !== true ? { declinedBy: countDecliner(call.trace, route.record.clientCoverage !== undefined) } : {}),
         });
         return { kind: "unavailable", again: countAgain({ status: outcome.relayStatus, code: outcome.code }) };
       }

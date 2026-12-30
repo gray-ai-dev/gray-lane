@@ -6,6 +6,7 @@ import { type Json, type JsonObject, get, parseStrictBytes } from "@gray/json";
 import type { LaneStackVendor, OfficialVendor } from "@gray/lane";
 import { EGRESS_CHECK_FAILED_CODE, EGRESS_RESTORED_MEDIA_CODE, PEER_GATE_REFUSED, PEER_PLAN_CODES, type PeerEndDto, type PeerHeadDto, type RouteAttemptCode } from "@gray/lane-wire";
 import { countReply, countUpstreamPath, type Protocol } from "@gray/protocol";
+import type { AttemptDecliner, StackTrace } from "@gray/request-index";
 import type { KeyRateCount } from "../key-rate.ts";
 import type { LaneFailureCode } from "../lane/dispatch-reasons.ts";
 import { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS } from "../lane/hooks.ts";
@@ -141,6 +142,19 @@ export async function countTokensAtShard(o: KeyRateCount): Promise<CountResult> 
   } catch (error) {
     return { ok: false, code: "unavailable", message: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/**
+ * Who turned a declined count away, by the stack VM's trace of the call: a call of the relay's that egress refused has a
+ * record there, and a container that declined by itself left none. No trace, or one with no call of this count (a VM
+ * before traces, one cut to its bound), tells neither. Nor does a trace without a record on a route whose accounts limit
+ * their clients (`clientLimits`): egress may have refused a call for its client, which leaves none.
+ */
+export function countDecliner(trace: StackTrace | null, clientLimits: boolean): AttemptDecliner {
+  const call = trace?.truncated === false ? trace.calls.at(-1) : undefined;
+  if (call === undefined) return "unknown";
+  if (call.attempts.length > 0) return "egress";
+  return clientLimits ? "unknown" : "container";
 }
 
 export function peerEndedOutcome(end: PeerEndDto, head: PeerHeadDto, body: Uint8Array): PeerOutcome {

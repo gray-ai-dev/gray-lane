@@ -206,6 +206,7 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
       waitUntil: (promise) => ctx.waitUntil(promise),
       // Gray's request id, for the console's account of a violation only (docs/design/relay-ejection.md section 3).
       violation: (found) => state.stackConfig.violation?.(found, peerRequestIdOf(request.headers), ctx),
+      passedOver: (accountIds) => state.stackConfig.passedOver?.(accountIds),
       alerts: laneAlerts(backend.bridge, (work) => ctx.waitUntil(work)),
       ...debugCapture(state, env, cfg),
     });

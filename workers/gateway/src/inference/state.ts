@@ -6,7 +6,7 @@
 import type { RequestTiming } from "../timing.ts";
 import type { FreeDisconnectClass, HoldToken } from "@gray/account";
 import type { FiledRest, Pattern } from "@gray/endpoint";
-import type { ApiError, Origins, AccountBlock, Stop } from "@gray/errors";
+import type { ApiError, Origins, AccountBlock, Outcome as RetryOutcome, Stop } from "@gray/errors";
 import type { OpencodeThinking } from "@gray/control";
 import type { BilledInput } from "@gray/holds";
 import type { Json, JsonObject } from "@gray/json";
@@ -44,6 +44,7 @@ import type { StackEventDigester } from "@gray/lane";
 import type { PeerHopBody } from "../lane/claude-code-user-id.ts";
 import type { LanePeerCall, Peer } from "../lane/peer-model.ts";
 import type { LanePolicyAnswer, GenerationProtocol, GatewayDeps, Attempt, StackAnswerer, StackPassthrough, Io } from "./types.ts";
+import type { PrefixPlan } from "./billed-prefix.ts";
 import type { HoldCover } from "./hold-cover.ts";
 import type { MixedTranslationPool } from "./mixed-translation.ts";
 
@@ -483,6 +484,12 @@ export interface PendingNoAttemptRefusal {
   readonly retryAfterS: number | null;
 }
 
+/** Metadata stashed for a held ambiguous 403 attempt pending corroboration or late failure settlement (`settleAmbiguousForbiddens`). */
+export interface HeldAmbiguousInfo {
+  readonly evidence: AttemptEvidence | undefined;
+  readonly pinned: boolean;
+}
+
 /** Admission, the models listed, the candidates and the attempts: what the dispatcher and the retries decided. */
 export interface AdmissionState {
   admission: AdmissionStage | "admitted";
@@ -583,8 +590,10 @@ export interface AdmissionState {
   dispatcher: Dispatcher | null;
 /** The attempt in flight (asked or answering), until it ends. */
   current: Attempt | null;
-/** Refusing recovery probes' permits, released when their failover settles (`settleHeld`), by permit. */
+/** Refusing recovery probes' and held ambiguous 403s' permits, released when their failover settles, by permit. */
   readonly deferred: Map<string, { readonly upstreamMayStillWork: boolean; readonly facts: ReleaseFacts }>;
+  /** Held ambiguous 403 metadata by permit key, covering both ordinary permits (released immediately) and deferred recovery probes. */
+  readonly heldAmbiguous?: Map<string, HeldAmbiguousInfo>;
 /** This request's one repeat of a cold pass went (`coldRepeat`, F2 D131 at every route), whichever model it was for. */
   coldRepeated: boolean;
 /** The cold pass whose repeat is about to acquire (`otherOperator` takes it at that route's shard, once). */
@@ -629,6 +638,8 @@ export interface SettlementState {
   boundM: bigint;
   /** A hold narrowed to its first tier (hold-cover.ts), once admitted; null for one that covers its whole candidate set. */
   cover: HoldCover | null;
+  /** What bounds the request's input beside its body, and what its answer's bill is recorded under (billed-prefix.ts); null: its body alone. */
+  prefix: PrefixPlan | null;
   ceiling: bigint;
   pricingFeatures: RequestedPricingFeatures;
   /** Informative header value (`tool=cap,...`) when unbounded hosted tool calls exceeded the default hold ceiling and were capped at settlement. */
@@ -1082,6 +1093,7 @@ export function newAdmissionState(): AdmissionState {
     dispatcher: null,
     current: null,
     deferred: new Map<string, { readonly upstreamMayStillWork: boolean; readonly facts: ReleaseFacts }>(),
+    heldAmbiguous: new Map<string, HeldAmbiguousInfo>(),
     coldRepeated: false,
     coldRepeatAt: null,
     earlyProbeSpent: false,
@@ -1107,6 +1119,7 @@ export function newSettlementState(): SettlementState {
     withheld: null,
     boundM: 0n,
     cover: null,
+    prefix: null,
     ceiling: 0n,
     pricingFeatures: NO_PRICING_FEATURES,
     hostedToolBillingCap: null,

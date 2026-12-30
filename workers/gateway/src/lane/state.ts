@@ -1,4 +1,5 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
+import { BilledPrefixStore } from "../inference/billed-prefix.ts";
 import {
   ed25519Sign,
   lowerHexBytes,
@@ -768,6 +769,8 @@ export interface LaneProcessState extends LaneState {
    * every answer of the request path's bridge clients (`entry.ts` `bridgeOptionsOf`).
    */
   readonly bridgeReads: BridgeAdmitReads;
+  /** What endpoints billed for the prompts this process served (inference/billed-prefix.ts): in memory alone, gone with the process. */
+  readonly billedPrefixes: BilledPrefixStore;
   /**
    * Process-scoped: debt mode's switch and breaker reading as lane-bridge last gave them (`remote/debt-mode.ts`); the
    * reading in the Workers gateway's own cache class.
@@ -1236,6 +1239,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     instanceRole,
     bridgeLiveness,
     bridgeReads,
+    billedPrefixes: new BilledPrefixStore(),
     debtMode,
     refusals,
     dispatchNoAttempt,

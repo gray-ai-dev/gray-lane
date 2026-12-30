@@ -36,7 +36,7 @@ import type { Answering, Attempt, Dispatch, PrimeResult, Sent, Uncommitted } fro
 import { binding, laneBindState, settledContinuationBounds } from "./zdr.ts";
 import { laneCodexRoute } from "./lane-attempt.ts";
 import { type StackPeerRun, stackCut } from "./stack-peer.ts";
-import { classifyContext, committedFailureEvidence, endAttempt, lateChecks, leftDetail, noteAgentRefusal, recordPastOutputLimit } from "./attempt.ts";
+import { classifyContext, committedFailureEvidence, endAttempt, lateChecks, leftDetail, noteAgentRefusal, recordPastOutputLimit, settleAmbiguousForbiddens } from "./attempt.ts";
 import { answerLimitCut, endStream, errorFrameOf, failedBeforeBytes, heldLimitAlert, told, type StreamRun } from "./stream.ts";
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
 import { droppedNull, errorResponse, inspected, record } from "./record.ts";
@@ -144,6 +144,7 @@ export function streamFailure(run: AnswerRun, a: Answering, attempt: Attempt, fa
  * next model the customer listed may replace (`errorResponse`).
  */
 export function fail(run: AnswerRun, error: ApiError, reason: string, attempt: Attempt | null, received: number, failed = false, handedOn = false): Sent {
+  settleAmbiguousForbiddens(run);
   if (run.lane !== null && !run.admitting.bridgePreWarned) {
     if (
       warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.admitting.bridgePreExtraMs, run.admitting.admission, {

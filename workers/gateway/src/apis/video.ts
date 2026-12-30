@@ -120,6 +120,12 @@ export async function replayEntryVideo(run: ApiRunCore, snapshot: GatewaySnapsho
   return new Response(body, { status: 200, headers: { "content-type": "application/json", "content-length": String(body.length), "x-request-id": run.requestKey! } });
 }
 
+/** An alert line of a create: in the VM's log, and on to the alert router, which does not read that log (`LaneDeps.alerts`). */
+function sayAlert(run: ApiRunCore, line: Readonly<Record<string, unknown>>): void {
+  emitStructuredLog(laneSafeLog(line), { stream: "error" });
+  run.lane?.alerts?.(line);
+}
+
 /** Whether two hold tokens refer to the same shard hold. */
 function sameHold(a: LaneVideoJobCreate["hold"], b: LaneVideoJobCreate["hold"]): boolean {
   return a.epoch === b.epoch && a.seq === b.seq && a.shard.workspace === b.shard.workspace && a.shard.region === b.shard.region && a.shard.index === b.shard.index;
@@ -251,7 +257,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   }
   // Defense-in-depth flag-disagreement guard (F2): never freeze/commit a v2.5 video offer when LANE_VIDEO_V25_WIRE is off.
   if (!isVideoOfferRoutable(record, cfg)) {
-    emitStructuredLog(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "v25_offer_wire_disabled" }), { stream: "error" });
+    sayAlert(run, { level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "v25_offer_wire_disabled" });
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, "billing_usage_invalid");
     return fail(run, new ApiError(502, "billing_usage_invalid"), "video_evidence_invalid", attempt, 0);
   }
@@ -260,7 +266,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   const seconds = api.bound.units ?? DEFAULT_RESERVED_SECONDS;
   const terms = api.videoPricing === undefined ? null : inputMediaTermsOf(record.quote, cfg.platformFeeBps, api.videoPricing);
   if (terms === undefined || (terms !== null && "unpriced" in terms)) {
-    emitStructuredLog(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "invalid input_unit_prices on offer" }), { stream: "error" });
+    sayAlert(run, { level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: "invalid input_unit_prices on offer" });
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, "billing_usage_invalid");
     return fail(run, new ApiError(502, "billing_usage_invalid"), "video_evidence_invalid", attempt, 0);
   }
@@ -282,7 +288,7 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   const cost = usageCost(evidence.usage, customerRates(evidence), undefined, evidence.customer_input_media_prices);
   const verdict = cost === "amount" || cost > run.ceiling ? { ok: false as const, why: "the held seconds cannot be priced within the request's ceiling" } : judgeEvidence(evidence, cost);
   if (!verdict.ok) {
-    emitStructuredLog(laneSafeLog({ level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: verdict.why }), { stream: "error" });
+    sayAlert(run, { level: "alert", event: "video_evidence_invalid", request_id: run.requestId, endpoint: record.endpointId, why: verdict.why });
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, "billing_usage_invalid");
     return fail(run, new ApiError(502, "billing_usage_invalid"), "video_evidence_invalid", attempt, 0);
   }
@@ -341,12 +347,9 @@ export async function createEntryVideo(run: ApiRunCore, api: ApiRequest, attempt
   const put = await persistVideoJobOrProbe(run, io, create);
   if (put === null || put.outcome === "conflict") {
     const code = put === null ? "video_store_unavailable" : "video_job_unrecorded";
-    emitStructuredLog(
-        laneSafeLog(
-          put === null
-            ? { level: "alert", event: "video_job_unrecorded", request_id: run.requestId, job: create.id }
-            : { level: "alert", event: "video_job_conflict", request_id: run.requestId, job: create.id },
-        ), { stream: "error" });
+    // Two calls: the alert catalogue's scan reads each literal line.
+    if (put === null) sayAlert(run, { level: "alert", event: "video_job_unrecorded", request_id: run.requestId, job: create.id });
+    else sayAlert(run, { level: "alert", event: "video_job_conflict", request_id: run.requestId, job: create.id });
     endAttempt(run, attempt, { kind: "not_counted", reason: "gray_error" }, true, code);
     // A hold the record under this id already owns stays that record's; any other is released.
     const recorded = put?.job.hold;

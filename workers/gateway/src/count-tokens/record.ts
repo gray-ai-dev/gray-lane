@@ -9,6 +9,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf, type ClassifyContext } from "@gray/errors";
 import { type JsonObject, toJsonString } from "@gray/json";
 import { canonicalRouteAttemptCode } from "@gray/lane-wire";
+import type { AttemptDecliner } from "@gray/request-index";
 import { workspaceHome } from "../account.ts";
 import { bodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
@@ -111,6 +112,8 @@ export interface CountAttemptFacts {
   readonly relayStatus?: number | null;
   /** The form of the container's decline (`relay_declined`). */
   readonly declineStatus?: number | null;
+  /** Who turned a declined count away (`countDecliner`). */
+  readonly declinedBy?: AttemptDecliner;
 }
 
 export function pushAttempt(run: CountRunCore, route: Route, startedAt: number, status: number | null, outcome: string, code: string | null, facts: CountAttemptFacts = {}): void {
@@ -121,6 +124,7 @@ export function pushAttempt(run: CountRunCore, route: Route, startedAt: number, 
     ...(routeAttemptCode === undefined ? {} : { routeAttemptCode }),
     ...(typeof facts.relayStatus === "number" ? { routeAttemptRelayStatus: facts.relayStatus } : {}),
     ...(typeof facts.declineStatus === "number" ? { routeAttemptDeclineStatus: facts.declineStatus } : {}),
+    ...(facts.declinedBy === undefined ? {} : { routeAttemptDeclinedBy: facts.declinedBy }),
     endpointId: route.record.endpointId,
     operator: route.record.operator,
     startedAt,

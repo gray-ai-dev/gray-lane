@@ -61,9 +61,9 @@ export const RPC_SURFACES = {
     kind: "object",
     callers: ["jobs", "console", "credit-signer", "credit-api"],
     calls: ["handle", "applyChainEvents", "exchange", "sealNow", "entries", "topUp", "recordChargebackDebit", "heldChargebackDebits", "writeOffQuarantinedShard", "heldTopUps", "putKey", "revokeKey", "keyRevoked", "balance", "liveBalance", "limitsUse", "audit", "opsView", "backfillPromoReceived", "reserveCommitment", "releaseCommitment", "settleCommitment", "commitmentCharged"],
-    // The tests' seams: the relayer stub of a lane, the clock and the storage commit (instance fields, which RPC does
+    // The tests' seams: the clock and the storage commit (instance fields, which RPC does
     // not reach).
-    hooks: ["relayer", "clock", "syncStorage"],
+    hooks: ["clock", "syncStorage"],
   },
   // Capability-scoped runtime entrypoint for internet-facing gateway and lane-bridge callers (LED-34).
   accountRuntime: {

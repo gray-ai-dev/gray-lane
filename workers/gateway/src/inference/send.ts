@@ -436,8 +436,9 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     });
     run.admitting.bridgePreWarned = true;
   }
-  const attemptUntil = bound ?? answerDeadline;
-  let result = await send(run, o, activePrepared, attempt, attemptUntil);
+  const attemptUntil = attempt.peer !== undefined ? answerDeadline : (bound ?? answerDeadline);
+  const peerBound = attempt.peer !== undefined ? bound : null;
+  let result = await send(run, o, activePrepared, attempt, attemptUntil, peerBound);
   let prefetchedStatusBody: Uint8Array | null = null;
   if (!run.zdr.zdrFallbackUsed && !run.answer.headersSent && !run.presence.gone && attempt.zdrExpansion !== undefined) {
     let fallbackStatus: number | null = null;
@@ -479,7 +480,9 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
         kind: "answered",
         attempt,
         response: result.response,
-        firstBytesBy: bound,
+        // A peer hop answers 200 only after its stack VM dialed the vendor and committed (`head`), so the
+        // undialed attempt bound never cuts it after `head`.
+        firstBytesBy: attempt.peer !== undefined ? null : bound,
         ...(run.facts.mixedPool === null ? {} : { prepared: activePrepared }),
       };
     case "status": {
@@ -527,7 +530,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       return { kind: "continue" };
     case "left":
       if (result.silent) noteUnanswered(run, attempt);
-      endLeft(run, attempt, "client_left", result.silent);
+      endLeft(run, attempt, "client_left", result.silent, result.peerFollowUp);
       return { kind: "stopped", stop: "client_left" };
     case "mapping":
       // A route whose mapping has no Gemini method cannot be asked: the route's fault, not the supplier's.
@@ -861,7 +864,7 @@ export function laneTap(run: SendRun): ((bytes: Uint8Array) => void) | undefined
  * a request whose body was never read reached no upstream whole (`connect`); one that fails after is a
  * broken connection, whose work is unknown (`transport`).
  */
-export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attempt: Attempt, until: number): Promise<SendResult> {
+export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attempt: Attempt, until: number, peerBound: number | null = null): Promise<SendResult> {
   const { clock } = run.deps;
   const route = attempt.route.record;
   const protocol = prepared.protocol;
@@ -894,7 +897,7 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
   await run.routing.heldProbe.sent(attempt.route.record.endpointId);
   // S23: a stack relay's attempt is one call over the peer hop to its stack VM, whose egress checks it; nothing below
   // (the overlay, the composed body, the account's headers) applies to it.
-  if (attempt.peer !== undefined) return sendPeer(run, attempt, attempt.peer, until);
+  if (attempt.peer !== undefined) return sendPeer(run, attempt, attempt.peer, until, peerBound);
   // A translated request forwards none of the client's protocol headers. A lane route's headers are
   // the account's merged with the client's, built once in `openAttempt` (§C.6, M1), and never
   // `upstreamHeaders`' (a lane relay has no credential of that kind).

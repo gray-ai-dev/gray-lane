@@ -633,6 +633,15 @@ export function requestRefusedByRoutes(): ApiError {
 }
 
 /**
+ * `422 provider_request_forbidden` (public code `request_refused_by_routes`): two independent suppliers returned the
+ * same ambiguous 403 refusal for this request, so Gray stopped before trying more supplier accounts.
+ * Non-retryable (`x-should-retry: false`), no `retry-after`, carries `metadata.provider_status: 403`.
+ */
+export function providerRequestForbidden(): ApiError {
+  return new ApiError(422, "provider_request_forbidden").withMeta("provider_status", 403n).noRetry();
+}
+
+/**
  * `422 request_refused_by_routes` for a continued response whose earlier turns the provider's software put into the
  * request with an image or file by address: Gray's egress forwards no address the client's request does not have.
  */

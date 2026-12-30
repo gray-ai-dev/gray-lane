@@ -175,6 +175,16 @@ type stackClientHour struct {
 	Count  uint64 `json:"count"`
 }
 
+// unusedSinceRefusal is whether the account's last call was refused for its client: no attempt of any kind on it since, and
+// none in flight. Software that sets an account aside after a refusal leaves it so; one that still uses it clears it with
+// its next attempt, however busy it is.
+func (h *stackHealth) unusedSinceRefusal(account string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a := h.accounts[account]
+	return h.refusedLast[account] && (a == nil || a.inFlight == 0)
+}
+
 // clientRefused counts a refusal in the account's hour.
 func (h *stackHealth) clientRefused(account string) {
 	nowMS := h.now().UnixMilli()
@@ -184,6 +194,7 @@ func (h *stackHealth) clientRefused(account string) {
 	if _, listed := h.table[account]; !listed {
 		return
 	}
+	h.refusedLast[account] = true
 	hours := h.clientHours[account]
 	if n := len(hours); n > 0 && hours[n-1].HourMS >= hour {
 		hours[n-1].Count++

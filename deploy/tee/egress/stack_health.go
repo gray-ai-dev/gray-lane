@@ -57,6 +57,8 @@ type stackHealth struct {
 	accounts map[string]*accountHealth
 	// clientHours counts the calls refused for their client by account (stack_clients.go).
 	clientHours map[string]clientHours
+	// refusedLast are the accounts that refused a call for its client and have had no attempt since (stack_clients.go).
+	refusedLast map[string]bool
 	// The cooling document (S40): unset (mode off, no rule) until the first push.
 	pushed      bool
 	push        uint64
@@ -101,7 +103,7 @@ type stackHealth struct {
 func newStackHealth(now func() time.Time) *stackHealth {
 	return &stackHealth{now: now, startedMS: now().UnixMilli(), mode: coolingOff, accounts: map[string]*accountHealth{},
 		entries: map[coolingKey]*coolingEntry{}, auth: map[string]*accountAuthState{}, modelPerAccount: map[string]int{},
-		tableHashes: map[string][]string{}, tableCredGens: map[string][]uint64{}, table: map[string]stackAccount{}, clientHours: map[string]clientHours{}, proxyRests: map[string]*proxyRest{}}
+		tableHashes: map[string][]string{}, tableCredGens: map[string][]uint64{}, table: map[string]stackAccount{}, clientHours: map[string]clientHours{}, refusedLast: map[string]bool{}, proxyRests: map[string]*proxyRest{}}
 }
 
 // accountHealth is one account's attempts in flight, their peak per minute, and its latest windows by key.
@@ -155,6 +157,7 @@ func (h *stackHealth) attemptStarted(account string) {
 	a := h.accountLocked(account)
 	a.roll(minute)
 	a.inFlight++
+	delete(h.refusedLast, account)
 	a.peak = max(a.peak, a.inFlight)
 }
 
@@ -251,6 +254,8 @@ type stackHealthCounter struct {
 	// LoginPlaceholderObserved counts every login_placeholder_not_whole_value_observed event since egress started
 	// (stack_login.go recordNonWholeValuePlaceholder), in observe and enforce mode alike.
 	LoginPlaceholderObserved uint64 `json:"login_placeholder_observed,omitempty"`
+	// TicketRedials counts the vendor connections made again without a TLS session ticket (mirrorPool.dialVendor).
+	TicketRedials uint64 `json:"ticket_redials,omitempty"`
 }
 
 // relayChanges counts one accepted call and the relay's changes to it.
@@ -437,6 +442,7 @@ func (s *server) serveHealth(rec *responseRecorder, r *http.Request, entry *requ
 	if s.ops != nil {
 		doc.Counters.LoginPlaceholderObserved = s.ops.placeholderObserver.total()
 	}
+	doc.Counters.TicketRedials = s.mirror.ticketRedials.Load()
 	for i := range doc.Accounts {
 		doc.Accounts[i].Login = login[doc.Accounts[i].AccountID]
 	}

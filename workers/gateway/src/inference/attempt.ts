@@ -9,13 +9,14 @@ import { type AccountBlockGates, type BlockLease, type Outcome as EndpointOutcom
 import { ApiError, type AttemptFailure, type ClassifyContext, ERROR_BODY_LIMIT, type Next, type RefusedWith, type RestReading, type Outcome as RetryOutcome, agentRefusal, decideRest, signatureReference } from "@gray/errors";
 import type { Json } from "@gray/json";
 import type { RouteAttemptCode } from "@gray/lane-wire";
+import type { PeerFollowUpOutcome } from "@gray/request-index";
 import { type AnswerChecks, type CanonicalRequest, Overlay, UNCOUNTED_CHECKS, attemptOverlay, openAiFamily } from "@gray/protocol";
 import { type AccountFaultVerdict, DEFAULT_ROUTING_POLICY, ROUTING_DISPATCH_SKIP_REASON_PATTERN, type RoutingDispatchSkip, type RoutingDispatchSkipStep } from "@gray/routing";
 import { accountBlockIsolate } from "../account-blocks.ts";
 import { type AttemptEnd, Dispatcher, type HeldRefusal, type PassFacts, attemptCode, failureEnd, servedLater } from "../dispatcher.ts";
 import { type ReleaseFacts, notePermit, probeAnswered, releasePermit } from "../endpoints.ts";
 import { peerTookBody } from "../lane/full-peers.ts";
-import { laneOutcomeWord, laneUpstreamOf, laneUsage, latencyBand, receiptDraft } from "../lane/hooks.ts";
+import { laneOutcomeWord, laneSafeLog, laneUpstreamOf, laneUsage, latencyBand, receiptDraft } from "../lane/hooks.ts";
 import { planOverlay, planRewrites } from "../lane/plan.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
@@ -79,6 +80,8 @@ export function endAttempt(
     readonly routeAttemptDeclineStatus?: number;
     /** An account fault (`peerFailed`): the account faults in its route's window, this one included (`AccountFaultVerdict.faults`). */
     readonly routeAttemptAccountFaults?: number;
+    /** Outcome of the entry's `GET /v1/peer/attempts/<rid>` follow-up (`PEER_FOLLOW_UP_OUTCOMES`). */
+    readonly peerFollowUp?: PeerFollowUpOutcome;
   } = {},
 ): void {
   if (attempt.ended) return;
@@ -238,6 +241,7 @@ export function endAttempt(
     ...(dropped === undefined ? {} : { droppedNulls: dropped }),
     ...(ids === null ? {} : { toolCallIds: ids }),
     ...(attempt.usageNote === undefined ? {} : { usageNote: attempt.usageNote }),
+    ...(attempt.usageRefusal === undefined ? {} : { usageRefusal: attempt.usageRefusal }),
     ...(attempt.rest === undefined ? {} : { restCause: attempt.rest.cause, restUntilMs: attempt.rest.untilMs }),
     ...(facts.rejected === true ? { rejected: true } : {}),
     ...(attempt.group === undefined || attempt.dispatchedAtMs === undefined ? {} : { dispatch: dispatchRecord(unbudgeted(attempt.group), attempt.ranked, attempt.dispatchedAtMs) }),
@@ -255,6 +259,7 @@ export function endAttempt(
     ...(facts.routeAttemptRelayStatus === undefined ? {} : { routeAttemptRelayStatus: facts.routeAttemptRelayStatus }),
     ...(facts.routeAttemptDeclineStatus === undefined ? {} : { routeAttemptDeclineStatus: facts.routeAttemptDeclineStatus }),
     ...(facts.routeAttemptAccountFaults === undefined ? {} : { routeAttemptAccountFaults: facts.routeAttemptAccountFaults }),
+    ...(facts.peerFollowUp === undefined ? {} : { peerFollowUp: facts.peerFollowUp }),
   });
   // F2 D9/D111: every pick the TEE made is reported. A lane attempt whose fetch took the body is
   // reported as what the vendor did with it; one that ended before the body was taken (connect,
@@ -275,6 +280,7 @@ export function endAttempt(
     routeAttemptRelayStatus: _routeAttemptRelayStatus,
     routeAttemptDeclineStatus: _routeAttemptDeclineStatus,
     routeAttemptAccountFaults: _routeAttemptAccountFaults,
+    peerFollowUp: _peerFollowUp,
     ...rest
   } = facts;
   // An answer its client got free goes back as @gray/endpoint's FREE_DELIVERY says (the server's
@@ -381,11 +387,12 @@ export function noteUnanswered(run: AttemptRun, attempt: Attempt): void {
  * route hung, so the attempt is its timeout (once per workspace in the breaker's window, client-hangs.ts `HangMemory`),
  * and the request's session tries its other routes first for as long.
  */
-export function endLeft(run: AttemptRun, attempt: Attempt, code: string, silent: boolean): void {
+export function endLeft(run: AttemptRun, attempt: Attempt, code: string, silent: boolean, peerFollowUp?: PeerFollowUpOutcome): void {
   const leftAt = run.presence.at;
   const key = run.caller.key;
+  const followUpFact = peerFollowUp === undefined ? {} : { peerFollowUp };
   if (!silent || key === null || leftAt === null || !leftOverdue(run, attempt)) {
-    endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, code);
+    endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, code, followUpFact);
     return;
   }
   const record = attempt.route.record;
@@ -393,12 +400,12 @@ export function endLeft(run: AttemptRun, attempt: Attempt, code: string, silent:
   const windowMs = run.deps.cfg.endpointBreakerStaleSeconds * 1000;
   if (run.routing.session !== null) hangs.avoid(key.workspaceId, run.routing.session.key, record.endpointId, leftAt + windowMs);
   if (!hangs.counts(rankKeyOf(record, true, rankRegion(run, record)), key.workspaceId, leftAt, windowMs)) {
-    endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, code);
+    endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, code, followUpFact);
     return;
   }
   // Its record names it as any timeout's (sinks.ts `attemptRouteCode`).
   attempt.retry = { cls: "timeout" };
-  endAttempt(run, attempt, { kind: "supplier_failure", reason: "timeout" }, true, code, { failure: "timeout" });
+  endAttempt(run, attempt, { kind: "supplier_failure", reason: "timeout" }, true, code, { failure: "timeout", ...followUpFact });
 }
 
 /**
@@ -822,6 +829,7 @@ export function failAttempt(
   declineAnswer?: ApiError,
   routeAttemptDeclineStatus?: number,
   accountFault?: AccountFaultVerdict,
+  peerFollowUp?: PeerFollowUpOutcome,
 ): void {
   // A later attempt that reached an upstream is the request's last answer in place of a stack relay's vendor error
   // passed over (`stackVendorPassedOver`); one that reached none (a connection, a relay's decline, Gray's own wait)
@@ -866,12 +874,34 @@ export function failAttempt(
   if (attempt.next !== "none") run.admitting.retryEvents.push({ kind: "retry_outcome", next: attempt.next, outcome: d.refused ? "refused" : "failed" });
   if (d.refused) run.admitting.retryEvents.push({ kind: "refusal", cls: outcome.class });
   if (previous !== null && d.held !== previous) dropHeld(run, previous);
+  const pinned = pinnedByCustomer(run.caller, run.routing.preference, run.routing.ignoreSingleSupplier);
+  const noRecheck = run.caller.fingerprintCheck;
+  if (end.corroboratedForbidden === true && outcome.ambiguousForbiddenSignature !== undefined) {
+    dropAmbiguousForbiddens(run, d, outcome.ambiguousForbiddenSignature);
+    emitStructuredLog(
+      laneSafeLog({
+        level: "info",
+        event: "provider_request_forbidden_stop",
+        request_id: run.requestId,
+        endpoint: attempt.route.record.endpointId,
+        code: "provider_request_forbidden",
+      }),
+      { stream: "log" },
+    );
+  }
   // Stack `not_dialed` route failures count in availability/ranking/uptime only, not as vendor-blaming `provider_failure`.
-  if (!availabilityOnly) failureEvidence(run, d, attempt, outcome, end, code);
+  // Held or corroborated ambiguous 403s defer/drop route failure evidence here; uncorroborated ones record it in `settleAmbiguousForbiddens`.
+  if (!availabilityOnly && end.ambiguousForbiddenHeld !== true && end.corroboratedForbidden !== true) {
+    failureEvidence(run, d, attempt, outcome, end, code);
+  }
   // The code the attempt's close names (`Dispatcher::fail`): an attempt the dispatcher did not hold against its
   // route for the ids it sent says so (`unvouched`); one excused only for the length the originals added is
   // recorded as the size it is (inference.rs `failed_attempt_unblamed(Stop::RequestBodyLimit)`); no image drawn
-  // as `upstream_no_image`; a refusal held by its own code (`hold_refusal`); any other failure by `code`.
+  // as `upstream_no_image`; a refusal held by its own code (`hold_refusal`); a corroborated ambiguous 403 as
+  // `provider_request_forbidden`; any other failure by `code`.
+  if (end.ambiguousForbiddenHeld === true) {
+    run.admitting.heldAmbiguous?.set(permitKey(attempt.permit), { evidence: attempt.evidence, pinned });
+  }
   const recorded = attemptCode(failureEnd(end), error, code, TOOL_ID_CODES.unvouched);
   endAttempt(run, attempt, end.outcome, upstreamMayStillWork, recorded, {
     ...(outcome.accountBlock === undefined ? {} : { accountBlock: { kind: "refused" as const, block: outcome.accountBlock, model: attempt.route.record.model, pattern: run.routing.pattern } }),
@@ -886,6 +916,7 @@ export function failAttempt(
     ...(routeAttemptRelayStatus === undefined ? {} : { routeAttemptRelayStatus }),
     ...(routeAttemptDeclineStatus === undefined ? {} : { routeAttemptDeclineStatus }),
     ...(accountFault === undefined ? {} : { routeAttemptAccountFaults: accountFault.faults }),
+    ...(peerFollowUp === undefined ? {} : { peerFollowUp }),
   });
 }
 
@@ -908,6 +939,8 @@ export function reject(run: AttemptRun, d: Dispatcher, attempt: Attempt, failure
  * for it is settled when the answer reaches the client (`settleHeld`).
  */
 export function commit(run: AttemptRun, d: Dispatcher, attempt: Attempt): void {
+  // Another attempt succeeded, so any earlier held ambiguous 403 was its route's own credential failure.
+  settleAmbiguousForbiddens(run);
   d.commit();
   attempt.committed = true;
   // Refresh the session's idle TTL once the pinned route actually commits a stream (never before dial or on decline).
@@ -960,6 +993,80 @@ export function lateChecks(run: AttemptRun, attempt: Attempt, checks: AnswerChec
     ...(counted.toolCallCheck === null ? {} : { toolCallCheck: counted.toolCallCheck }),
     ...(counted.outputCheck === null ? {} : { outputCheck: counted.outputCheck }),
   };
+}
+
+/** Drops held ambiguous 403s whose signature was corroborated by a second independent supplier: zero blame on either route. */
+function dropAmbiguousForbiddens(run: AttemptRun, d: Dispatcher, signature: string): void {
+  for (const held of d.takeAmbiguousForbiddens(signature)) {
+    const key = permitKey(held.permit);
+    run.admitting.heldAmbiguous?.delete(key);
+    const deferred = run.admitting.deferred.get(key);
+    if (deferred !== undefined) {
+      run.admitting.deferred.delete(key);
+      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, held.permit, { kind: "not_counted", reason: "request_refused" }, deferred.upstreamMayStillWork, deferred.facts));
+    }
+    const at = run.log.attemptAt.get(key);
+    if (at !== undefined && run.log.attempts[at] !== undefined) {
+      run.log.attempts[at] = { ...run.log.attempts[at]!, code: "provider_request_forbidden" };
+    }
+  }
+}
+
+/**
+ * Settles any uncorroborated held ambiguous 403 attempts as real supplier credential failures (`supplier_failure` +
+ * `failureEvidence` / `providerFailure: true`), restoring exact single-403 accountability whenever no second
+ * independent supplier corroborated the refusal.
+ */
+export function settleAmbiguousForbiddens(run: AttemptRun): void {
+  const heldList = run.admitting.dispatcher?.takeAmbiguousForbiddens() ?? [];
+  if (heldList.length === 0) return;
+  const failure: EndpointOutcome = { kind: "supplier_failure", reason: "upstream_error" };
+  for (const held of heldList) {
+    const key = permitKey(held.permit);
+    const info = run.admitting.heldAmbiguous?.get(key);
+    run.admitting.heldAmbiguous?.delete(key);
+    const deferred = run.admitting.deferred.get(key);
+    run.admitting.deferred.delete(key);
+    const pinned = info?.pinned ?? pinnedByCustomer(run.caller, run.routing.preference, run.routing.ignoreSingleSupplier);
+    const at = run.log.attemptAt.get(key);
+    const measuredAs = run.log.measuredAs.get(key);
+    const durationMs = at === undefined ? 0 : (run.log.attempts[at]?.durationMs ?? 0);
+    const measure: OutcomeMeasure = [durationMs, null, 0, "rejected", measuredAs?.inSession === true ? 1 : 0];
+    const evidence = info?.evidence;
+    if (evidence !== undefined) {
+      const failedEnd: FailedEnd = { refused: false, noImageAgain: false, counted: true, blamesRoute: true };
+      if (run.traffic !== null) run.traffic.attemptFailed(evidence, failedEnd, held.outcome.class, held.code, run.deps.clock());
+      else if (run.laneFailures !== null && run.laneFailures.attemptFailed(evidence, failedEnd, held.outcome.class, held.code) && at !== undefined && run.log.attempts[at] !== undefined) {
+        run.log.attempts[at] = { ...run.log.attempts[at]!, providerFailure: true };
+      }
+    }
+    if (at !== undefined && run.log.attempts[at] !== undefined) {
+      const prevAttempt = run.log.attempts[at]!;
+      const settledMeasures = attemptMeasures(failure, measure, false, measuredAs?.streamed ?? run.facts.stream === true);
+      const settledCode = attemptRouteCode({
+        routeAttemptCode: prevAttempt.routeAttemptCode,
+        retryClass: prevAttempt.retryClass,
+        measures: settledMeasures,
+        outcome: failure.reason,
+        rejected: prevAttempt.rejected,
+      });
+      run.log.attempts[at] = {
+        ...prevAttempt,
+        outcome: failure.reason,
+        measures: settledMeasures,
+        ...(settledCode === undefined ? {} : { routeAttemptCode: settledCode }),
+      };
+    }
+    if (deferred !== undefined) {
+      const permitOutcome: EndpointOutcome = pinned ? { kind: "not_counted", reason: "gray_error" } : failure;
+      const facts: ReleaseFacts = pinned ? deferred.facts : { ...deferred.facts, measure };
+      run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, held.permit, permitOutcome, deferred.upstreamMayStillWork, facts));
+    } else if (!pinned) {
+      // Ordinary permit was already released immediately as `not_counted` to keep concurrency free during failover;
+      // record the late failure on the shard's breaker and ranking now (same pattern as `settleHeld`).
+      run.ctx.waitUntil(notePermit(run.io.endpoints, run.deps.region, held.permit, failure, held.retry, measure, measuredAs?.streamed ?? run.facts.stream === true));
+    }
+  }
 }
 
 /** A refusal dropped (refused twice, or the request ended without a later attempt serving it): a probe's deferred permit goes back as nothing. */

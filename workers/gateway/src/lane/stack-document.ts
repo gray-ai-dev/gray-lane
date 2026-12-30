@@ -477,6 +477,7 @@ export function buildStackDocument(input: StackDocumentInput): StackDocument {
           models: [...account.models],
           ...(accepted_clients === undefined ? {} : { acceptedClients: accepted_clients }),
           ...(route_accepted_clients === undefined ? {} : { routeAcceptedClients: route_accepted_clients }),
+          ...(account.windows.some((window) => window.max_tokens > 0 || window.max_requests > 0) ? { windowed: true as const } : {}),
         };
       }),
     },

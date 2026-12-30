@@ -14,6 +14,7 @@ import { type Hold, type KeySpend, type Ladder, type LadderEvent, type LadderAct
 import type { RoutingHoldRaise } from "@gray/routing";
 import { laneSafeLog } from "../lane/hooks.ts";
 import type { Route } from "../routes.ts";
+import type { PrefixPlan } from "./billed-prefix.ts";
 import { settleTiming, timing } from "./hold.ts";
 import type { RunCore } from "./state.ts";
 
@@ -22,6 +23,8 @@ import type { RunCore } from "./state.ts";
 /** What a route adds to a hold that covers it: the rate it is held at and its own allowances. Numbers only, so a cover keeps no body alive. */
 export interface RoutePart extends TierRoute {
   readonly endpointId: string;
+  /** The most input the request's own body costs at this route by what its endpoint billed for an earlier prefix (`byPrefix`); absent: the sizing's own, the body's. */
+  readonly ownTokens?: bigint;
   readonly promptAllowance: bigint;
   readonly outputAllowance: bigint;
   /** What its relay may add to the prompt, in tokens. */
@@ -54,19 +57,23 @@ export function pricedOf(hold: Hold): Priced | undefined {
   });
 }
 
+/** The most input tokens the request's own body can cost at `part`; undefined when nothing bounds it. */
+const ownAt = (sizing: CoverSizing, part: RoutePart): bigint | undefined => part.ownTokens ?? sizing.hold.inputTokens;
+
 const largest = (values: readonly bigint[]): bigint => values.reduce((a, b) => (b > a ? b : a), 0n);
 
 /** M and H of a hold that covers `parts` alone, at the output cap the request is sent with. */
 export function holdOver(sizing: CoverSizing, parts: readonly RoutePart[]): { readonly m: bigint; readonly expected: bigint | undefined } | null {
   let bound: RateBound = rateBound(sizing.hold.bound.billed);
   for (const part of parts) bound = includeRate(bound, part.rate, part.ttlAsRequested);
-  const own = sizing.hold.inputTokens;
+  const owns = parts.map((p) => ownAt(sizing, p));
+  const own = owns.includes(undefined) ? undefined : largest(owns as bigint[]);
   const priced = pricedOf({
     ...sizing.hold,
     bound,
     promptAllowance: largest(parts.map((p) => p.promptAllowance)),
     outputAllowance: largest(parts.map((p) => p.outputAllowance)),
-    ...(own === undefined ? {} : { inputTokens: own + largest(parts.map((p) => p.appendReserve)) }),
+    inputTokens: own === undefined ? undefined : own + largest(parts.map((p) => p.appendReserve)),
     ...(sizing.hold.expected === undefined ? {} : { expected: { ...sizing.hold.expected, readRate: bound.cacheRead } }),
     toolCost: largest(parts.map((p) => p.toolCost)),
   });
@@ -99,7 +106,13 @@ export interface HoldCover {
 export function narrowedCover(sizing: CoverSizing, head: string, full: bigint, keySpend: KeySpend): { readonly cover: HoldCover; readonly m: bigint; readonly expected: bigint | undefined } | null {
   const first = sizing.parts.find((p) => p.endpointId === head);
   if (first === undefined) return null;
-  const { covered } = fundedTier(first, sizing.parts, sizing.hold.bound.billed);
+  // A route of the first's tier whose input is bounded higher waits for a raise as a dearer one does: covering it would
+  // hold the first route for the other's count.
+  const own = ownAt(sizing, first);
+  const covered = fundedTier(first, sizing.parts, sizing.hold.bound.billed).covered.filter((p) => {
+    const other = ownAt(sizing, p);
+    return own === undefined || (other !== undefined && other <= own);
+  });
   const over = holdOver(sizing, covered);
   if (over === null || over.m >= full) return null;
   return {
@@ -116,6 +129,23 @@ export function boundWith(cover: HoldCover, endpointId: string): bigint {
   if (part === undefined) return state.full;
   const over = holdOver(sizing, [...sizing.parts.filter((p) => cover.covered.has(p.endpointId)), part]);
   return over === null || over.m > state.full ? state.full : over.m;
+}
+
+/**
+ * The sizing with each route's input bounded by what its endpoint billed for an earlier prefix, where that is recorded
+ * (billed-prefix.ts). Only for what is held first: the whole set's hold, which a raise and a charge may reach, stays the
+ * body's, so a record that was wrong leaves the charge as it would have been.
+ */
+export function byPrefix(sizing: CoverSizing, plan: PrefixPlan): CoverSizing {
+  const body = sizing.hold.inputTokens;
+  if (body === undefined) return sizing;
+  return {
+    ...sizing,
+    parts: sizing.parts.map((part) => {
+      const chained = plan.chained.get(part.endpointId);
+      return chained === undefined ? part : { ...part, ownTokens: body - (plan.bodyTokens - chained) };
+    }),
+  };
 }
 
 // ---------------------------------------------------------------- the calls

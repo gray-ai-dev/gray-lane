@@ -284,6 +284,14 @@ export const TRUSTED_HOSTS_EARLIER = "verifiable";
  */
 export const TRUST_TWICE = "The routing preference states both `trusted_hosts` and `verifiable`, its earlier name. Send `trusted_hosts` alone.";
 
+/**
+ * Refusal sentence when a stored routing default enables both `confidential: true` and `trusted_hosts` / `verifiable`
+ * (2026-12-29): confidential GPU routes are hardware-attested direct endpoints, not trusted-host relays or Bedrock
+ * endpoints, so the two cannot be combined.
+ */
+export const CONFIDENTIAL_AND_TRUSTED_HOSTS_CONFLICT =
+  "Cannot enable both `confidential` and `trusted_hosts` (or `verifiable`) in the same routing default. Choose one or the other.";
+
 /** Whether `value` states the member under both of its names (`TRUST_TWICE`). */
 function statesTrustTwice(value: Json): boolean {
   return isObject(value) && Object.hasOwn(value, TRUSTED_HOSTS) && Object.hasOwn(value, TRUSTED_HOSTS_EARLIER);
@@ -679,6 +687,9 @@ export class Preference {
     if (read.preference.statesPattern()) return { ok: false, reason: HANDLE_ROUTING_REFUSED };
     if (Object.hasOwn(value, TRUSTED_HOSTS) && isArray(value[TRUSTED_HOSTS]) && shapeRollout.trusted_hosts_array !== "live") {
       return { ok: false, reason: TRUSTED_HOSTS_ARRAY_STORED_DEFAULT_PENDING };
+    }
+    if (read.preference.confidential && read.preference.verifiable) {
+      return { ok: false, reason: CONFIDENTIAL_AND_TRUSTED_HOSTS_CONFLICT };
     }
     return read;
   }

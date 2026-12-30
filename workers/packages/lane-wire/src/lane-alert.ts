@@ -43,6 +43,10 @@ const ENTRY_ALERTS = [
   z.object({ event: z.literal("video_settlement_rejected"), job: opaqueId, seconds, code: word }).strict(),
   z.object({ event: z.literal("video_hold_lapsed"), job: opaqueId }).strict(),
   z.object({ event: z.literal("video_release_refused"), job: opaqueId, code: word }).strict(),
+  /** A create whose job the store did not take: the hold is released, and a video may come that nobody charges. */
+  z.object({ event: z.literal("video_job_unrecorded"), request_id: opaqueId, job: opaqueId }).strict(),
+  z.object({ event: z.literal("video_job_conflict"), request_id: opaqueId, job: opaqueId }).strict(),
+  z.object({ event: z.literal("video_evidence_invalid"), request_id: opaqueId, endpoint: opaqueId }).strict(),
   z.object({ event: z.literal("cache_scope_echo_mismatch"), upstream_id: opaqueId, endpoint_id: opaqueId, code: word }).strict(),
   /**
    * The bridge keeps no fides evidence: no machine pins until it does (gateway fides-upstream.ts). Said again every 30
@@ -86,7 +90,9 @@ export function laneAlertDtoOf(line: Readonly<Record<string, unknown>>): LaneAle
   if (members === undefined) return null;
   const document: Record<string, unknown> = {};
   for (const [name, schema] of Object.entries(members)) {
-    const value = line[name] ?? null;
+    const said = line[name] ?? null;
+    // The shard's codes of a refused settlement are capitals (LG002): as a word they are the same in small letters.
+    const value = schema === word && typeof said === "string" ? said.toLowerCase() : said;
     if (schema === word && !(typeof value === "string" && WORD.test(value))) document[name] = UNRECOGNIZED_WORD;
     else if (schema === shardRegion && !shardRegion.safeParse(value).success) document[name] = null;
     else if (typeof value === "number" && schema !== seconds && Number.isSafeInteger(value)) document[name] = BigInt(value);

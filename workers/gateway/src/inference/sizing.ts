@@ -42,7 +42,7 @@ import type { MaterializeResult } from "./mixed-translation.ts";
 import { estimatedTranslatedInputTokens, inputTokenBound } from "./request-body.ts";
 import { type StackPeerRun, stackPlan } from "./stack-peer.ts";
 import { stackRoute } from "./stack-routes.ts";
-import { pricedAtMsOf } from "./state.ts";
+import { pricedAtMsOf, type RunCore } from "./state.ts";
 
 /** What sizing.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface SizingRun extends StackPeerRun {}
@@ -529,13 +529,18 @@ export function routeOutputCap(routes: readonly Route[]): bigint | undefined {
   return least === undefined ? undefined : BigInt(least);
 }
 
+/** What a hold covers of the input at `route` beside the request's own body: the hidden prompt, its relay's appends and the tool ids put back. */
+export function inputAllowance(run: RunCore, route: Route): bigint {
+  return promptOverhead([route], RESERVED_PROMPT_OVERHEAD_TOKENS) + laneAppendReserve(run, [route]) + BigInt(run.facts.toolIds?.resolution.extraBytes ?? 0);
+}
+
 /**
  * The largest append reserve of the lane relays among `routes`, in prompt tokens (F2 D2): each
  * relay's own number from its accepted bundle (`LanePolicyRecord.appendReserveTokens`), and none
  * for a route that is not a lane relay. The hold needs a number before the serving relay is known,
  * and this one covers every candidate.
  */
-export function laneAppendReserve(run: SizingRun, routes: readonly Route[]): bigint {
+export function laneAppendReserve(run: RunCore, routes: readonly Route[]): bigint {
   const lane = run.lane;
   if (lane === null) return 0n;
   let largest = 0;

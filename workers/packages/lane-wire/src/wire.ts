@@ -73,6 +73,7 @@ import { stackRulesAnswerSchema, stackRulesRequestSchema } from "./stack-rules.t
 import { stackTestsAnswerSchema, stackTestsRequestSchema } from "./stack-tests.ts";
 import { ticketUseAnswerSchema, ticketUseInputSchema } from "./ticket.ts";
 import {
+  VIDEO_ANSWER_READ_SCHEMAS,
   VIDEO_PUT_MAX_BYTES,
   videoDueAnswerSchema,
   videoDueRequestSchema,
@@ -425,8 +426,9 @@ export function encodeBridgeResponse<O extends BridgeOp>(op: O, value: BridgeRes
   return bytes;
 }
 
-/** Read one answer: size (`bridgeResponseMaxBytes`), strict UTF-8, serde JSON, then the op's response schema. Throws `BridgeWireError`. */
+/** Read one answer: size (`bridgeResponseMaxBytes`), strict UTF-8, serde JSON, then the op's response schema (a video job's record: `videoJobReadSchema`). Throws `BridgeWireError`. */
 export function parseBridgeResponse<O extends BridgeOp>(op: O, body: Uint8Array): BridgeResponseOf<O> {
   const value = parseJson(decode(body, bridgeResponseMaxBytes(op)), "invalid_document");
-  return checked(value, BRIDGE_RESPONSE_SCHEMAS[op], `answer to ${op}`) as BridgeResponseOf<O>;
+  const reads: Partial<Record<BridgeOp, z.ZodType>> = VIDEO_ANSWER_READ_SCHEMAS;
+  return checked(value, reads[op] ?? BRIDGE_RESPONSE_SCHEMAS[op], `answer to ${op}`) as BridgeResponseOf<O>;
 }

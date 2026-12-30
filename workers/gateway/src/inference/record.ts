@@ -31,7 +31,7 @@ import { holdRaiseRecord } from "./hold-cover.ts";
 import { pinnedByCustomer } from "./settle-pure.ts";
 import { type LaneReceiptRun, finishLane, laneReceipt, restartLaneResponse, stackErrorWritten, withPeerTrace } from "./lane-receipt.ts";
 import type { Attempt, ModelResult } from "./types.ts";
-import { attachModelCheckErrorCode } from "./model-check-detail.ts";
+import { attachModelCheckErrorCode, entryErrorStatus } from "./model-check-detail.ts";
 
 const encoder = new TextEncoder();
 
@@ -74,7 +74,7 @@ export function errorResponse(run: RecordRun, error: ApiError, handedOn = false)
   // `response.returned` hashes (design v2 §C.9), and there is no client stream to tap.
   if (run.lane !== null && run.receipt.laneResponse !== null) run.receipt.laneResponse.update(body);
   stackErrorWritten(run, body, true);
-  const response = new Response(body, { status: rendered.status, headers: rendered.headers });
+  const response = new Response(body, { status: entryErrorStatus(run, rendered.status), headers: rendered.headers });
   // Gray's error names what the native body dropped as its answer would (`mark_dropped` on the response
   // `serve_model` returns), except a refusal handed to the next model, which `serve_model` returns unmarked even
   // when no model follows. Nothing is dropped before the request is prepared (`prepare`).

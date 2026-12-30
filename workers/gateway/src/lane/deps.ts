@@ -334,6 +334,7 @@ export function laneGatewayDeps(request: Request, env: LaneEnv, state: LaneReque
     // lane-bridge run the settlement policy, and the remote client sends the pool only to a bridge that reads it.
     overlayPoolAdmit: true,
     holdRaise: remoteHoldRaiser(bridge, cfg.laneBridgeAnswerMarginMs, state.state.bridgeReads),
+    billedPrefixes: { mode: () => state.state.bridgeReads.billedPrefix, store: state.state.billedPrefixes },
   };
   // The seam's per-request view of the same boot state: the stores and clients the hooks call.
   const lane: LaneDeps = {

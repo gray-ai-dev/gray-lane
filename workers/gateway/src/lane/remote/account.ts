@@ -7,6 +7,8 @@ import {
   bridgeCall,
   countInputDtoOf,
   LANE_BRIDGE_READS_ADMIT_POOL_HEADER,
+  type BilledPrefixMode,
+  LANE_BRIDGE_BILLED_PREFIX_HEADER,
   LANE_BRIDGE_READS_HOLD_RAISE_HEADER,
   LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER,
   LANE_ENTRY_READS_KEY_HELD_HEADER,
@@ -66,6 +68,7 @@ export class BridgeAdmitReads {
   #pool = false;
   #bucket = false;
   #holdRaise = false;
+  #billedPrefix: BilledPrefixMode = "off";
 
   /** Whether the next admit may carry its pool. */
   get pool(): boolean {
@@ -82,11 +85,18 @@ export class BridgeAdmitReads {
     return this.#holdRaise;
   }
 
+  /** How the bridge says to bound a prompt's input (`LANE_BRIDGE_BILLED_PREFIX_HEADER`): off unless it says `shadow` or `on`. */
+  get billedPrefix(): BilledPrefixMode {
+    return this.#billedPrefix;
+  }
+
   /** A bridge answer's headers: each member on when they carry its header, off when they do not. */
   heard(headers: Headers): void {
     this.#pool = headers.get(LANE_BRIDGE_READS_ADMIT_POOL_HEADER) === "1";
     this.#bucket = headers.get(LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER) === "1";
     this.#holdRaise = headers.get(LANE_BRIDGE_READS_HOLD_RAISE_HEADER) === "1";
+    const prefix = headers.get(LANE_BRIDGE_BILLED_PREFIX_HEADER);
+    this.#billedPrefix = prefix === "on" || prefix === "shadow" ? prefix : "off";
   }
 
   /** A bridge refused `members`: off until an answer says otherwise. */

@@ -206,8 +206,9 @@ function servedModes(report: ProbeReport): { buffered: boolean; streaming: boole
     const mtOk = mt.length > 0 && mt.every((c) => proved(c, usage));
     const mctOk = mct.length > 0 && mct.every((c) => proved(c, usage));
     chatCapOk = mtOk || mctOk;
-    if (mtOk && !mctOk) chatCapField = "max_tokens";
-    else if (mctOk && !mtOk) chatCapField = "max_completion_tokens";
+    // Only a failed check rules the other field out, never an unclear one (@gray/verifier `chatCapFieldOf`).
+    if (mtOk && mct.some((c) => c.status === "fail")) chatCapField = "max_tokens";
+    else if (mctOk && mt.some((c) => c.status === "fail")) chatCapField = "max_completion_tokens";
   }
   const capsProved = (caps: ReadonlySet<string>) => (dualChat ? chatCapOk : report.checks.every((c) => !caps.has(c.kind) || proved(c, usage)));
   const buffered = report.checks.some((c) => ANSWERS_BUFFERED.has(c.kind) && proved(c, usage)) && capsProved(BUFFERED_CAPS);

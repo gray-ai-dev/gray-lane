@@ -21,6 +21,10 @@ import {
   MAX_ROW_ROUTES,
   REQUEST_INDEX_FORMAT,
   ROUTE_ATTEMPT_DECLINE_STATUSES,
+  withDeclinedBy,
+  withPeerFollowUp,
+  type AttemptDecliner,
+  type PeerFollowUpOutcome,
   type RetryClass,
   outboxEvents,
   outboxKey,
@@ -30,8 +34,10 @@ import {
   type RouteAttempt,
   type ServingEntry,
   type StackTrace,
+  type UsageRefusal,
   withDeliveredImages,
   withUsageNote,
+  withUsageRefusal,
 } from "@gray/request-index";
 import { providerRefOf } from "./content.ts";
 import { FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, MODEL_CHECK, type FreeReason } from "./free-reasons.ts";
@@ -226,6 +232,8 @@ export interface AttemptRecord {
    * billed at the image price.
    */
   readonly usageNote?: string | null;
+  /** Closed-vocabulary `billing_usage_invalid` reason and allowlisted API counter names, zero counts or content. */
+  readonly usageRefusal?: UsageRefusal | null;
   /**
    * Its dispatch, once it went out: the ranking group of the ranking that chose its route, what that ranking read
    * (routes.ts `rankedWith`: the base's age and span, null when none) and when it went out. The soak's per-dispatch point
@@ -315,12 +323,19 @@ export interface AttemptRecord {
   readonly routeAttemptRelayStatus?: number;
   /** The decline's form on a `relay_declined` attempt (`end.decline_status`: 503 or 429), recorded as the route attempt's `declineStatus`. */
   readonly routeAttemptDeclineStatus?: number;
+  /** Who turned a declined token count away, recorded as the route attempt's `declinedBy`. */
+  readonly routeAttemptDeclinedBy?: AttemptDecliner;
   /**
    * A stack relay's account fault (`end.account_fault` with another account free, inference/stack-peer.ts `peerFailed`):
    * the account faults in its route's window of the guard, this one included, recorded as the route attempt's
    * `accountFaults`. Absent on every other attempt.
    */
   readonly routeAttemptAccountFaults?: number;
+  /**
+   * Outcome of the entry's `GET /v1/peer/attempts/<rid>` follow-up (`PEER_FOLLOW_UP_OUTCOMES`), recorded on
+   * `route_attempts.peer_follow_up` when a stack peer attempt ended without `end` and ran `peerFollowUp`.
+   */
+  readonly peerFollowUp?: PeerFollowUpOutcome;
 }
 
 /**
@@ -1014,10 +1029,15 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       ...(relayStatus === undefined ? {} : { relayStatus }),
       // The decline's form (`declineStatus`): the declining-route rule counts no 429 `stack_account_cooling` form.
       ...(declineStatus === undefined ? {} : { declineStatus }),
+      ...withDeclinedBy(code, a.routeAttemptDeclinedBy),
       // An account fault, with how many of its route's latest attempts were (@gray/request-index `accountFaultsOf`).
       ...withAccountFaults(a.routeAttemptAccountFaults),
       // Closed-list usage note (`ATTEMPT_USAGE_NOTES`), e.g. `partial_estimated_input` on early disconnect.
       ...withUsageNote(a.usageNote),
+      // Closed-vocabulary `billing_usage_invalid` summary (kind + allowlisted counter names only).
+      ...withUsageRefusal(a.usageRefusal),
+      // Closed-list follow-up state (`PEER_FOLLOW_UP_OUTCOMES`) when `peerFollowUp` queried the stack VM.
+      ...withPeerFollowUp(a.peerFollowUp),
     });
   }
   const sliced = out.slice(-MAX_ROW_ATTEMPTS);

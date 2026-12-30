@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CLIENT_REFUSAL_BUCKETS, CLIENT_REFUSAL_HOURS_MAX, stackCapabilitiesSchema, type ClientRefusalBucket } from "./client-class.ts";
+import { CLIENT_REFUSAL_BUCKETS, CLIENT_REFUSAL_HOURS_MAX, CLIENT_HOUR_BUCKETS, stackCapabilitiesSchema, type ClientRefusalBucket, type ClientHourBucket } from "./client-class.ts";
 import { BridgeWireError } from "./error.ts";
 import { integersOfJson, numbersOfJson, uintSchema } from "./ints.ts";
 import {
@@ -315,6 +315,18 @@ const accountSchema = z
       .max(CLIENT_REFUSAL_HOURS_MAX)
       .refine((rows) => new Set(rows.map((r) => r.hour_ms)).size === rows.length, { message: "an hour is listed twice" })
       .optional(),
+    /**
+     * Requests the relay's software declined with no call that egress recorded, although this account takes their client,
+     * was free and had not been used since it refused another client: by closed hour in CLIENT_HOUR_BUCKETS; an hour with fewer is left out. Of accounts with a client limit alone; no
+     * client, request or time is named.
+     * Absent when none and from a VM before it.
+     */
+    passed_over: z
+      .array(z.object({ hour_ms: hour, bucket: z.enum(CLIENT_HOUR_BUCKETS) }).strict())
+      .min(1)
+      .max(CLIENT_REFUSAL_HOURS_MAX)
+      .refine((rows) => new Set(rows.map((r) => r.hour_ms)).size === rows.length, { message: "an hour is listed twice" })
+      .optional(),
   })
   .strict()
   .refine((a) => (a.served === "excluded") === (a.reason !== null), { message: "an excluded account names why, a served or paused one does not", path: ["reason"] });
@@ -454,6 +466,7 @@ export const stackReportSchema = z
         high_risk_beta_observed: uintSchema.optional(),
         exclude_beta_observed: uintSchema.optional(),
         login_placeholder_observed: uintSchema.optional(),
+        ticket_redials: uintSchema.optional(),
       })
       .strict()
       .nullable(),
@@ -523,6 +536,8 @@ export interface StackReportAccount {
   readonly login?: StackReportLogin | null;
   /** Egress's refusals of a client the account does not take, by closed hour; absent when none. */
   readonly client_refusals?: readonly { readonly hour_ms: number; readonly bucket: ClientRefusalBucket }[];
+  /** Requests declined without asking egress though the account takes their client and was free, by closed hour. */
+  readonly passed_over?: readonly { readonly hour_ms: number; readonly bucket: ClientHourBucket }[];
 }
 /** A password account's sign-in as the report carries it, with JS numbers. */
 export interface StackReportLogin {
@@ -560,18 +575,20 @@ export interface StackRelayChangeCounters {
 }
 
 /**
- * Egress's observe-mode counters since it started (docs/relay-request-changes.md): relay-added `anthropic-beta` values
+ * Egress's observe counters since it started (docs/relay-request-changes.md): relay-added `anthropic-beta` values
  * on the closed high-risk list under `relay_changes: "allow"`, relay-added or client-absent beta headers under
- * `"exclude"`, and login placeholders not placed as a whole value. Each is absent from an egress that does not count
+ * `"exclude"`, login placeholders not placed as a whole value, and vendor connections made again without a TLS session
+ * ticket after a handshake with one failed. Each is absent from an egress that does not count
  * it and from an entry older than it: absent means not counted, never zero.
  */
 export interface StackObserveCounters {
   readonly high_risk_beta_observed: number;
   readonly exclude_beta_observed: number;
   readonly login_placeholder_observed: number;
+  readonly ticket_redials: number;
 }
 /** The observe counters' names, the ones `stack.report` may drop for an older bridge (`counters` keys). */
-export const STACK_OBSERVE_COUNTERS = ["high_risk_beta_observed", "exclude_beta_observed", "login_placeholder_observed"] as const satisfies readonly (keyof StackObserveCounters)[];
+export const STACK_OBSERVE_COUNTERS = ["high_risk_beta_observed", "exclude_beta_observed", "login_placeholder_observed", "ticket_redials"] as const satisfies readonly (keyof StackObserveCounters)[];
 
 export interface StackReport {
   readonly relay_id: string;
@@ -624,7 +641,11 @@ export function storedReportAccount(value: unknown): StackReportAccount | null {
   try {
     const account = { proxy_id: null, in_flight_peak: null, reason: null, ...value };
     const parsed = storedAccountSchema.safeParse(integersOfJson(account, ""));
-    return parsed.success ? numbersOfJson(parsed.data, "") as StackReportAccount : null;
+    if (!parsed.success) return null;
+    // A VM before CLIENT_HOUR_BUCKETS also sent the range of fewer than ten.
+    const { client_refusals, ...rest } = numbersOfJson(parsed.data, "") as StackReportAccount;
+    const told = client_refusals?.filter((row) => row.bucket !== "1-9") ?? [];
+    return told.length === 0 ? rest : { ...rest, client_refusals: told };
   } catch {
     return null;
   }

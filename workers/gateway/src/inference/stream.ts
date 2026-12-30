@@ -14,7 +14,7 @@ import { failureNames } from "../lane/run-common.ts";
 import { priorityRouteKind } from "../money.ts";
 import type { Route } from "../routes.ts";
 import type { RouteRecord } from "../snapshot.ts";
-import { endAttempt } from "./attempt.ts";
+import { endAttempt, settleAmbiguousForbiddens } from "./attempt.ts";
 import { type HoldRun, releaseHold } from "./hold.ts";
 import { type RecordRun, errorResponse, record } from "./record.ts";
 import { modelCheckFrameMetadata } from "./model-check-detail.ts";
@@ -127,6 +127,7 @@ export function failedBeforeBytes(run: StreamRun, client: ClientStream): boolean
 }
 
 export function cleanupInflight(run: StreamRun, reason: string): void {
+  settleAmbiguousForbiddens(run);
   const attempt = run.admitting.current;
   if (attempt !== null) {
     attempt.controller.abort(reason);

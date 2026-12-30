@@ -35,11 +35,17 @@ const (
 
 	pacingShrinkMinCap         = 64
 	pacingReasonConcurrency    = "pacing_concurrency"
+	pacingReasonCounts         = "pacing_counts"
 	pacingReasonWindow         = "pacing_window"
 	pacingConcurrencyBackoffMS = 1_000
 	// Recent concurrency-saturation grace window (ms) closing the Path B in-VM loopback/UDS race where
 	// an in-flight call finishes right after max_concurrency refused a request and before statusBatch runs.
 	pacingConcurrencyGraceMS = 300
+	// pacingCountSlots is how many token counts (/v1/messages/count_tokens) one account has in flight at once. They have
+	// slots of their own: a count takes none of max_concurrency, and enters no request window. Anthropic documents a
+	// limit of its own for counting, apart from messages, for API organizations; for accounts that sign in that is
+	// assumed (ruled 2026-12-27). 16 is what one client session was seen to send at once.
+	pacingCountSlots = 16
 
 	coolingKindPacing    = "pacing"
 	coolingKindRateLimit = "rate_limit"
@@ -142,12 +148,18 @@ func (s *server) logPacingRefusal(r *pacingRefusal) {
 	s.logger.Print(string(payload))
 }
 
+// pacingSlots are the calls in flight against one cap.
+type pacingSlots struct {
+	inFlight uint64
+	satAtMS  int64 // monotonic ms when inFlight last reached or held >= the cap
+	hasSat   bool  // whether satAtMS is valid for the current cap
+}
+
 type accountPacing struct {
-	inFlight    uint64
-	timestamps  []int64 // sorted ascending monotonic ms (relative to stackPacing.origin) of accepted dials
-	maxSpanMS   int64   // retention span (ms) for pruning timestamps
-	concSatAtMS int64   // monotonic ms when inFlight last reached or held >= maxConcurrency
-	hasConcSat  bool    // whether concSatAtMS is valid for the current maxConcurrency cap
+	pacingSlots             // the answers', against maxConcurrency
+	counts      pacingSlots // the token counts', against pacingCountSlots
+	timestamps  []int64     // sorted ascending monotonic ms (relative to stackPacing.origin) of accepted dials
+	maxSpanMS   int64       // retention span (ms) for pruning timestamps
 
 	// Latest table limits for this account_id (updated atomically on tableChanged).
 	fromTable      bool
@@ -155,25 +167,38 @@ type accountPacing struct {
 	windows        []stackAccountWindow
 }
 
-func (a *accountPacing) recordConcSat(relNowMS int64) {
-	if !a.hasConcSat || relNowMS >= a.concSatAtMS {
-		a.concSatAtMS = relNowMS
-		a.hasConcSat = true
+func (s *pacingSlots) recordSat(relNowMS int64) {
+	if !s.hasSat || relNowMS >= s.satAtMS {
+		s.satAtMS = relNowMS
+		s.hasSat = true
 	}
 }
 
-func (a *accountPacing) concurrencyBlocked(relNowMS int64) bool {
-	if a.maxConcurrency == 0 {
+// blocked is whether the slots are all taken, or were within pacingConcurrencyGraceMS. A cap of 0 is none.
+func (s *pacingSlots) blocked(limit uint64, relNowMS int64) bool {
+	if limit == 0 {
 		return false
 	}
-	if a.inFlight >= a.maxConcurrency {
+	if s.inFlight >= limit {
 		return true
 	}
-	if !a.hasConcSat {
+	if !s.hasSat {
 		return false
 	}
-	ageMS := relNowMS - a.concSatAtMS
+	ageMS := relNowMS - s.satAtMS
 	return ageMS >= 0 && ageMS <= pacingConcurrencyGraceMS
+}
+
+// give returns one slot.
+func (s *pacingSlots) give() {
+	if s.inFlight > 0 {
+		s.inFlight--
+	}
+}
+
+// idle is whether nothing is in flight and no dial is remembered.
+func (a *accountPacing) idle() bool {
+	return a.inFlight == 0 && a.counts.inFlight == 0 && len(a.timestamps) == 0
 }
 
 func (a *accountPacing) shrinkTimestamps() {
@@ -345,7 +370,7 @@ func (p *stackPacing) tableChanged(accounts map[string]stackAccount) {
 			st.maxSpanMS = span
 			st.prune(relNowMS)
 			if acct.maxConcurrency == 0 || (st.maxConcurrency > 0 && acct.maxConcurrency > st.maxConcurrency) {
-				st.hasConcSat = false
+				st.hasSat = false
 			}
 		}
 		st.fromTable = true
@@ -357,9 +382,10 @@ func (p *stackPacing) tableChanged(accounts map[string]stackAccount) {
 			continue
 		}
 		st.fromTable = false
-		st.hasConcSat = false
+		st.hasSat = false
+		st.counts.hasSat = false
 		st.prune(relNowMS)
-		if st.inFlight == 0 && len(st.timestamps) == 0 {
+		if st.idle() {
 			delete(p.accounts, id)
 		}
 	}
@@ -368,6 +394,7 @@ func (p *stackPacing) tableChanged(accounts map[string]stackAccount) {
 type pacingTicket struct {
 	pacing   *stackPacing
 	account  string
+	count    bool // a token count's: it holds one of the account's count slots
 	recorded bool
 	ts       int64
 	released bool
@@ -407,7 +434,7 @@ func (p *stackPacing) acquire(account stackAccount) (*pacingTicket, *pacingRefus
 	capMS := pacingCapMS(spanMS)
 
 	if maxConc > 0 && st.inFlight >= maxConc {
-		st.recordConcSat(relNowMS)
+		st.recordSat(relNowMS)
 		p.refusals.Add(1)
 		return nil, &pacingRefusal{
 			accountID: account.id,
@@ -446,6 +473,41 @@ func (p *stackPacing) acquire(account stackAccount) (*pacingTicket, *pacingRefus
 	}, nil
 }
 
+// slotsOf are the slots the ticket holds one of, and their cap.
+func (t *pacingTicket) slotsOf(st *accountPacing) (*pacingSlots, uint64) {
+	if t.count {
+		return &st.counts, pacingCountSlots
+	}
+	return &st.pacingSlots, st.maxConcurrency
+}
+
+// acquireCount takes one of the account's slots for token counts, whatever its answers and windows are at. On refusal it
+// leaves the slots unchanged, as acquire does.
+func (p *stackPacing) acquireCount(account stackAccount) (*pacingTicket, *pacingRefusal) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	relNowMS, wallNowMS := p.nowLocked()
+	st := p.accounts[account.id]
+	if st == nil {
+		st = &accountPacing{}
+		p.accounts[account.id] = st
+	}
+	if st.counts.inFlight >= pacingCountSlots {
+		st.counts.recordSat(relNowMS)
+		p.refusals.Add(1)
+		return nil, &pacingRefusal{
+			accountID: account.id,
+			reason:    pacingReasonCounts,
+			limit:     pacingCountSlots,
+			count:     st.counts.inFlight,
+			untilMS:   wallNowMS + pacingConcurrencyBackoffMS,
+			maxCapMS:  pacingConcurrencyBackoffMS,
+		}
+	}
+	st.counts.inFlight++
+	return &pacingTicket{pacing: p, account: account.id, count: true}, nil
+}
+
 func (t *pacingTicket) release() {
 	if t == nil {
 		return
@@ -461,14 +523,13 @@ func (t *pacingTicket) release() {
 		t.released = true
 		if st := p.accounts[t.account]; st != nil {
 			relNowMS, _ := p.nowLocked()
-			if st.maxConcurrency > 0 && st.inFlight >= st.maxConcurrency {
-				st.recordConcSat(relNowMS)
+			slots, limit := t.slotsOf(st)
+			if limit > 0 && slots.inFlight >= limit {
+				slots.recordSat(relNowMS)
 			}
-			if st.inFlight > 0 {
-				st.inFlight--
-			}
+			slots.give()
 			st.prune(relNowMS)
-			if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
+			if !st.fromTable && st.idle() {
 				delete(p.accounts, t.account)
 			}
 		}
@@ -496,9 +557,8 @@ func (t *pacingTicket) rollback() {
 		t.released = true
 		if st := p.accounts[t.account]; st != nil {
 			relNowMS, _ := p.nowLocked()
-			if st.inFlight > 0 {
-				st.inFlight--
-			}
+			slots, _ := t.slotsOf(st)
+			slots.give()
 			if t.recorded {
 				for i := len(st.timestamps) - 1; i >= 0; i-- {
 					if st.timestamps[i] == t.ts {
@@ -510,7 +570,7 @@ func (t *pacingTicket) rollback() {
 				}
 			}
 			st.prune(relNowMS)
-			if !st.fromTable && st.inFlight == 0 && len(st.timestamps) == 0 {
+			if !st.fromTable && st.idle() {
 				delete(p.accounts, t.account)
 			}
 		}
@@ -525,20 +585,30 @@ func (t *pacingTicket) rollback() {
 // For each account blocked by max_concurrency (currently or within pacingConcurrencyGraceMS) or a
 // sliding request window, waitByAccount records its relative wait in milliseconds (>= 1, capped at
 // the account's longest configured window / concurrency backoff). Accounts not blocked are omitted.
-func (p *stackPacing) statusBatch(accountIDs []string) map[string]int64 {
+// For token counts the count slots alone are read; for answers the counts in flight are never.
+func (p *stackPacing) statusBatch(accountIDs []string, counts bool) map[string]int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	relNowMS, _ := p.nowLocked()
 	blocked := make(map[string]int64, len(accountIDs))
 	for _, id := range accountIDs {
 		st := p.accounts[id]
-		if st == nil || !st.fromTable {
+		if st == nil {
+			continue
+		}
+		if counts {
+			if st.counts.blocked(pacingCountSlots, relNowMS) {
+				blocked[id] = pacingConcurrencyBackoffMS
+			}
+			continue
+		}
+		if !st.fromTable {
 			continue
 		}
 		st.prune(relNowMS)
 		capMS := pacingCapMS(maxRequestWindowSpanMS(st.windows))
 		var waitMS int64
-		if st.concurrencyBlocked(relNowMS) {
+		if st.blocked(st.maxConcurrency, relNowMS) {
 			waitMS = pacingConcurrencyBackoffMS
 		}
 		if hit, saturated := evalPacingWindows(st.timestamps, st.windows, relNowMS, capMS); saturated && hit.waitMS > waitMS {
@@ -622,6 +692,13 @@ type wirePacingStatusRequest struct {
 	ClientClass    *string `json:"client_class"`
 	Protocol       string  `json:"protocol"`
 	RequestedModel string  `json:"requested_model"`
+	// CountTokens, optional: the lane asks for a token count, which has slots of its own (acquireCount). Free then is the
+	// accounts that could take a count, never the answers' places.
+	CountTokens bool `json:"count_tokens"`
+	// NameUnused, optional: the answer names the accounts of Free that refused a client and are unused since
+	// (unusedSinceRefusal). Free alone does not say that the account is free to the relay's software: it takes an account's place
+	// earlier than egress does and gives it back later.
+	NameUnused bool `json:"name_unused"`
 }
 
 type wirePacingStatusResponse struct {
@@ -637,16 +714,27 @@ type wirePacingStatusResponse struct {
 	Free int `json:"free"`
 }
 
+// wirePacingStatusNamed is the answer to a question that set NameUnused.
+type wirePacingStatusNamed struct {
+	wirePacingStatusResponse
+	// UnusedAccounts are in the order asked.
+	UnusedAccounts []string `json:"unused_accounts"`
+}
+
 // freeAccounts is Free: the snapshots of accounts the table holds, with neither a cooling entry nor a pacing wait. An id
 // the table does not hold could take no call, whatever its cooling says.
 func freeAccounts(accounts []accountStatusSnapshot) int {
 	free := 0
 	for _, a := range accounts {
-		if a.known && a.coolingKind == "" && a.pacingWait <= 0 {
+		if a.free() {
 			free++
 		}
 	}
 	return free
+}
+
+func (a accountStatusSnapshot) free() bool {
+	return a.known && a.coolingKind == "" && a.pacingWait <= 0
 }
 
 // servePacingStatus handles POST /v1/stack/pacing/status on the unix control socket (Path B):
@@ -697,7 +785,7 @@ func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry
 		}
 	}
 
-	writeResp := func(out wirePacingStatusResponse) {
+	writeResp := func(out any) {
 		payload, marshalErr := json.Marshal(out)
 		if marshalErr != nil {
 			entry.Error = errInternal
@@ -715,7 +803,7 @@ func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry
 	}
 
 	// Step 1: check pre-dial pacing state under stackPacing.mu (released before checking stackHealth.mu).
-	pacingWaits := s.stack.pacing.statusBatch(req.Accounts)
+	pacingWaits := s.stack.pacing.statusBatch(req.Accounts, req.CountTokens)
 	nowMS := s.stack.now().UnixMilli()
 
 	// Step 2: check cooling rules under stackHealth.mu BEFORE pacing for every account, matching Path A
@@ -735,5 +823,15 @@ func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry
 	}
 	out := evaluatePacingStatusBatch(snapshots)
 	out.Free = freeAccounts(snapshots)
-	writeResp(out)
+	if !req.NameUnused {
+		writeResp(out)
+		return
+	}
+	named := wirePacingStatusNamed{wirePacingStatusResponse: out, UnusedAccounts: []string{}}
+	for i, snap := range snapshots {
+		if snap.free() && s.stack.health.unusedSinceRefusal(req.Accounts[i]) {
+			named.UnusedAccounts = append(named.UnusedAccounts, req.Accounts[i])
+		}
+	}
+	writeResp(named)
 }

@@ -24,7 +24,7 @@ import type { RequestOutcome } from "../sinks.ts";
 import { type BufferedAnswerRun, buffered } from "./answer-buffered.ts";
 import { answerLimit, fail, prime, relay } from "./answer.ts";
 import { providerRef } from "./attempt-pure.ts";
-import { commit, endAttempt, endLeft, noteFollowed, noteUnanswered, reject } from "./attempt.ts";
+import { commit, endAttempt, endLeft, noteFollowed, noteUnanswered, reject, settleAmbiguousForbiddens } from "./attempt.ts";
 import { type DispatchEnvRun, dispatchEnv, dispatchPlan, releaseUnusedHead, streamTimers } from "./dispatch-env.ts";
 import { laneTap, openAttempt } from "./send.ts";
 import { peerUncommitted, relayChangeAnswer, stackPassthrough, stackVendorAnswered } from "./stack-peer.ts";
@@ -672,6 +672,10 @@ export function stopError(run: DispatchRun, d: Dispatcher, s: Stopped): { readon
       error = unfunded ?? noRouteError(d, run.deps.cfg, run.admitting.rebuildingEnds === null ? null : Math.max(0, run.admitting.rebuildingEnds - run.deps.clock()), recoveryLeftMs(run.admitting.recoveryEnds, run.deps.clock()));
     }
     if (error.status === 503) noteNoAttemptRefusal(run, d, s, error);
+  } else if (d.corroboratedForbidden !== null) {
+    // Two independent suppliers returned the same ambiguous 403 signature: stop immediately with 422
+    // `provider_request_forbidden` (public `request_refused_by_routes`), overriding any prior passable failure.
+    error = d.lastError()!;
   } else if (s.vendorAnswer === true && s.error !== undefined) {
     // A stack relay's vendor error the request ended on after the other routes (`stackVendorAnswered`): its own.
     error = s.error;
@@ -740,6 +744,7 @@ export async function unroutedResult(run: DispatchRun, error: ApiError): Promise
  * caller ends the stream with `code`'s error event and the record.
  */
 export async function stoppedResult(run: DispatchRun, d: Dispatcher, s: Stopped): Promise<ModelResult & { readonly code: string; readonly outcome: RequestOutcome }> {
+  settleAmbiguousForbiddens(run);
   const heldRefusal = d.heldToTell();
   const held = heldRefusal !== null;
   const { error, left, next, unrouted } = stopError(run, d, s);
