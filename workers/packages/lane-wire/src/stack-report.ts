@@ -13,9 +13,11 @@ import {
   STACK_CREDENTIAL_TYPES,
   STACK_LOGIN_BY,
   STACK_LOGIN_CODES,
+  STACK_AUTH_REFUSALS,
   STACK_VENDOR_ERRORS,
   STACK_RENEWAL_RESULTS,
   STACK_CONFIRM_RESULTS,
+  type StackAuthRefusal,
   type StackVendorError,
   type StackRenewalResult,
   type StackConfirmResult,
@@ -290,6 +292,8 @@ export const stackReportLoginSchema = z
     renewals: z.array(z.object({ result: z.enum(STACK_RENEWAL_RESULTS), status: httpStatus.nullable(), hour_ms: hour }).strict()).min(1).max(2).optional(),
     /** How egress's last test of the access token after a 401 ended. Absent when none, and from older VMs. */
     confirm_test: z.object({ result: z.enum(STACK_CONFIRM_RESULTS), status: httpStatus.nullable(), hour_ms: hour }).strict().optional(),
+    /** What the vendor's last 401 of the access token in use said of it, or a 403 that calls it revoked, until a new one came. Absent when none, and from older VMs. */
+    auth_refusal: z.enum(STACK_AUTH_REFUSALS).optional(),
   })
   .strict();
 
@@ -462,6 +466,7 @@ export const stackReportSchema = z
         high_risk_beta_observed: uintSchema.optional(),
         exclude_beta_observed: uintSchema.optional(),
         login_placeholder_observed: uintSchema.optional(),
+        ticket_redials: uintSchema.optional(),
       })
       .strict()
       .nullable(),
@@ -547,6 +552,7 @@ export interface StackReportLogin {
   readonly lost_answers?: number;
   readonly renewals?: readonly StackVendorCall<StackRenewalResult>[];
   readonly confirm_test?: StackVendorCall<StackConfirmResult>;
+  readonly auth_refusal?: StackAuthRefusal;
 }
 /** How one call of egress's to the vendor's token endpoint, or its test of a token, ended. */
 export interface StackVendorCall<R> {
@@ -569,18 +575,20 @@ export interface StackRelayChangeCounters {
 }
 
 /**
- * Egress's observe-mode counters since it started (docs/relay-request-changes.md): relay-added `anthropic-beta` values
+ * Egress's observe counters since it started (docs/relay-request-changes.md): relay-added `anthropic-beta` values
  * on the closed high-risk list under `relay_changes: "allow"`, relay-added or client-absent beta headers under
- * `"exclude"`, and login placeholders not placed as a whole value. Each is absent from an egress that does not count
+ * `"exclude"`, login placeholders not placed as a whole value, and vendor connections made again without a TLS session
+ * ticket after a handshake with one failed. Each is absent from an egress that does not count
  * it and from an entry older than it: absent means not counted, never zero.
  */
 export interface StackObserveCounters {
   readonly high_risk_beta_observed: number;
   readonly exclude_beta_observed: number;
   readonly login_placeholder_observed: number;
+  readonly ticket_redials: number;
 }
 /** The observe counters' names, the ones `stack.report` may drop for an older bridge (`counters` keys). */
-export const STACK_OBSERVE_COUNTERS = ["high_risk_beta_observed", "exclude_beta_observed", "login_placeholder_observed"] as const satisfies readonly (keyof StackObserveCounters)[];
+export const STACK_OBSERVE_COUNTERS = ["high_risk_beta_observed", "exclude_beta_observed", "login_placeholder_observed", "ticket_redials"] as const satisfies readonly (keyof StackObserveCounters)[];
 
 export interface StackReport {
   readonly relay_id: string;

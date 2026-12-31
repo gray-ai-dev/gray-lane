@@ -23,7 +23,8 @@ import (
 // depth and number rules of stack_json.go); the strings `error.code`, `error.type`, `detail.code` and `detail`,
 // each at most 128 bytes and compared lower-cased; the first 80 bytes of the lower-cased, trimmed
 // `error.message`, only of an Anthropic account's 400 `invalid_request_error`, only against stackOpenings and never of
-// a message that quotes the request (stackQuotesTheRequest); and the integers `error.resets_at`
+// a message that quotes the request (stackQuotesTheRequest); the same of an Anthropic account's 401
+// `authentication_error` and 403 `permission_error`, only against stackRefusalOpenings; and the integers `error.resets_at`
 // and `error.resets_in_seconds` (the ChatGPT backend's shape, rests.rs `resets_fields`). On a 400 or a 404,
 // `error.message`, `error.status` and `detail` are also compared with the vendor's words for a model that does not
 // exist (stackModelGone). A body that did not end within the hold (64 KiB, 10 s) is not read at all.
@@ -41,6 +42,8 @@ type stackErrorFields struct {
 	// codes are the code strings in the order they are tried: error.code, error.type, detail.code, detail.
 	codes   []stackBodyField
 	opening string
+	// refusal is what a 401 or 403 says of the token (stackAuthRefusals); "" when its words are not listed.
+	refusal string
 	// resetsAt is `error.resets_at` (unix seconds) and resetsIn `error.resets_in_seconds`, when they are integers.
 	resetsAt    int64
 	hasResetsAt bool
@@ -75,11 +78,12 @@ func readStackErrorBody(vendor string, body []byte, status int) stackErrorFields
 		if kind, _ := stringOf(errorObject.members["type"]); vendor == "anthropic" && status == http.StatusBadRequest && kind == codeInvalidRequestError {
 			// The whole message is searched, not the opening: a long quoted name would push the vendor's words past it.
 			if message, ok := stringOf(errorObject.members["message"]); ok && !quotesTheRequest(message) {
-				opening := strings.TrimLeftFunc(message, unicode.IsSpace)
-				if len(opening) > stackOpeningBytes {
-					opening = opening[:stackOpeningBytes]
-				}
-				fields.opening = strings.ToLower(opening)
+				fields.opening = openingOf(message)
+			}
+		} else if vendor == "anthropic" && (status == http.StatusUnauthorized && kind == codeAuthenticationError ||
+			status == http.StatusForbidden && kind == codePermissionError) {
+			if message, ok := stringOf(errorObject.members["message"]); ok {
+				fields.refusal = refusalOfOpening(openingOf(message), status == http.StatusForbidden)
 			}
 		}
 		if value := errorObject.members["resets_at"]; value != nil && value.Kind() == jsontext.KindNumber {
@@ -98,7 +102,23 @@ func readStackErrorBody(vendor string, body []byte, status int) stackErrorFields
 	} else {
 		codeOf(top, "detail", "detail")
 	}
+	if vendor == "chatgpt_codex" && status == http.StatusUnauthorized {
+		for _, f := range fields.codes {
+			if fields.refusal == "" {
+				fields.refusal = stackRefusalCodes[f.value]
+			}
+		}
+	}
 	return fields
+}
+
+// openingOf is the first bytes of a message, trimmed and lower-cased.
+func openingOf(message string) string {
+	opening := strings.TrimLeftFunc(message, unicode.IsSpace)
+	if len(opening) > stackOpeningBytes {
+		opening = opening[:stackOpeningBytes]
+	}
+	return strings.ToLower(opening)
 }
 
 // quotesTheRequest is whether a vendor's message quotes the request (stackQuotesTheRequest), in any case.

@@ -37,6 +37,8 @@ import { asBigint } from "./ints.ts";
  *   logs and response echoes, not signed evidence.
  * - `x-gray-entry-reads-key-held` (`LANE_ENTRY_READS_KEY_HELD_HEADER`, `account.ts`): the fixed value `1` the
  *   entry sets on its own `account.admit` calls; never copied from the client's request. Unsigned too.
+ * - `x-gray-entry-reads-limit-reason` (`LANE_ENTRY_READS_LIMIT_REASON_HEADER`, `account.ts`): the same, for a rate refusal's
+ *   `limit_reason`.
  */
 
 /** A string that is one fixed code: lower-case, no space, at most 64 characters. Never free text. */

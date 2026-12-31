@@ -5,7 +5,8 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { ApiError } from "@gray/errors";
 import type { CanonicalRequest } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, drawsExploration, isCongestionModeActive, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed, workloadCost } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, drawsExploration, isCongestionModeActive, isNitroRouteTier, type RestView, type SessionRecord, type SessionRouteState, routePreferenceOf, sessionRedraw, sessionSeed, workloadCost } from "@gray/routing";
+import { routeTierOf } from "@gray/snapshot";
 import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
 import { workspaceHome } from "../account.ts";
 import { billedInputOf } from "../billed.ts";
@@ -13,11 +14,12 @@ import { type ParsedRequest, hasTranslatedState } from "../parse.ts";
 import { orderPlan, planReasons, sessionState, steering } from "../plan-order.ts";
 import { isSessionDeclined, isSessionUnguarded, isolateSessions, planPreference, tierAdmitted, utilityRefusal, warmCarryPaused } from "../preference.ts";
 import { isolateHangs, putLast } from "../client-hangs.ts";
+import { fullPeer } from "../lane/full-peers.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
 import { isolateDeclines, isolateSoftCapacity, resolveCongestionMode } from "../declines.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, poolRefusedFacts, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
 import { REST_EGRESS_REGION, recoveryRefusal, shardRestView } from "../rests.ts";
-import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, noteEstimates, orderedOf, passesConstraints, presetBandAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, routePrice, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance } from "../routes.ts";
+import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, nitroHasUpgradeLead, noteEstimates, orderedOf, passesConstraints, presetBandAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, routePrice, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, routeServes } from "../snapshot.ts";
 import { agentThinking, opencodeAgent } from "../traffic-evidence.ts";
@@ -26,7 +28,7 @@ import { poolFallbackCapRefused } from "./pool-unavailable.ts";
 import { noteRelaxable, refuse, unserved } from "./record.ts";
 import { presetFloor, rankingFeedAt } from "./state.ts";
 import { requestDeadline } from "./request-body.ts";
-import { rankRegion } from "./stack-routes.ts";
+import { entryPeers, rankRegion } from "./stack-routes.ts";
 import { issuerRoutes } from "./tool-call-ids.ts";
 import type { HeadPermit, ModelResult } from "./types.ts";
 import { isolateUnfunded, withoutNewProbes } from "../unfunded.ts";
@@ -62,12 +64,20 @@ export interface RankedPlan {
  * The endpoints a request tries after its others. A customer's own order still goes first (`orderPlan`):
  *
  * - those its session's streams hung at lately (client-hangs.ts);
+ * - those whose stack VMs all lately had no room for a body as large (lane/full-peers.ts);
  * - beside translated routes, the native ones when the conversation returns what an earlier translated turn left (a `gr1.`
  *   carrier): a provider's own API takes no signature it did not issue, and the lane declares no change that removes one.
  */
 function goesLast(run: RankingRun, a: RankInput, routes: readonly Route[], nowMs: number): ReadonlySet<string> {
   const last = new Set<string>();
   if (run.routing.session !== null) for (const id of (run.deps.hangs ?? isolateHangs()).avoided(a.key.workspaceId, run.routing.session.key, nowMs)) last.add(id);
+  const peers = entryPeers(run);
+  if (peers !== null) {
+    for (const { record } of routes) {
+      const usable = record.lane == null ? [] : peers.registry.usable(record.lane.relayId);
+      if (usable.length > 0 && usable.every((peer) => fullPeer(peer, run.facts.requestBytes, nowMs))) last.add(record.endpointId);
+    }
+  }
   if (run.facts.mixedPool === null || !routes.some((r) => r.record.protocol !== run.protocol)) return last;
   const expansion = run.zdr.laneTranslatedExpansion;
   if (!hasTranslatedState(run.protocol, a.parsed.value) && !(expansion?.changed === true && hasTranslatedState(run.protocol, expansion.expandedValue))) return last;
@@ -75,11 +85,16 @@ function goesLast(run: RankingRun, a: RankInput, routes: readonly Route[], nowMs
   return last;
 }
 
+/** Returned by `rankPlan` during a cross-band capacity fallback pass when no route in the fallback band can be ranked or dispatched, stopping the walk so `admit` restores Band 0's truthful 503 without prematurely recording a refusal. */
+export interface FallbackBandUnadmitted {
+  readonly kind: "fallback_unadmitted";
+}
+
 /**
  * One refit's plan: the routes ranked (those the constraints excluded with them), the session, the plan's order and its
  * probe, the routing record's evidence and facts, and the head's permit asked for beside admission.
  */
-export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route[]): Promise<ModelResult | RankedPlan> {
+export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route[]): Promise<ModelResult | RankedPlan | FallbackBandUnadmitted> {
   const { cfg, clock } = run.deps;
   const protocol = run.protocol;
   const { snapshot, key, parsed, canonical, billed, bodyRead, requestKey, excluded } = a;
@@ -145,6 +160,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     contextTokens: snapshot.models[canonical.model]?.window ?? null,
     generative: true,
     floorIsPreset: presetFloor(run) !== null,
+    ...(run.routing.nitro ? { nitro: true } : {}),
     ...(hasCrossProtocol ? { clientProtocol: protocol } : {}),
     ...(congestionMode === "off"
       ? drawFactors === null
@@ -175,7 +191,15 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // Keep the full evidence for that explanation, but only a sized route can win affinity.
   const last = goesLast(run, a, sizedRoutes, rankedAt);
   const providerLast = record !== null && last.has(record.endpointId) && sizedRoutes.some((r) => !last.has(r.record.endpointId));
-  const prior = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt, sessionDeclined || providerLast);
+  // If a `:nitro` session temporarily pinned a standard route while accelerated supply was down or degraded,
+  // upgrade back to accelerated supply only when a non-open, non-resting accelerated candidate passes all
+  // preset/request constraints AND the `:nitro` closeness bounds (shared `nitroHasUpgradeLead`).
+  const nitroUpgrade =
+    run.routing.nitro &&
+    record !== null &&
+    !isNitroRouteTier(routeTierOf(sizedRoutes.find((r) => r.record.endpointId === record.endpointId)?.record ?? {})) &&
+    nitroHasUpgradeLead(sizedRoutes, utilityRoutes, ask, rests, rankedAt, stream, run.rankRegionOf);
+  const prior = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt, sessionDeclined || providerLast || nitroUpgrade);
   const route = prior?.passes && !sizedRoutes.some((r) => r.record.endpointId === record?.endpointId) ? { ...prior, passes: false } : prior;
   const hitTarget = record !== null && route !== null && sessionRedraw(record, route, run.routing.routingParams.workload) === null ? record.endpointId : null;
   // The session's provider goes back in the session's place (cache affinity's before r17); the steering skips it when
@@ -187,8 +211,9 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   run.routing.sessionEstablishedAt = record?.establishedAt ?? null;
   run.routing.sessionHit = session.kind === "hit";
   // Do not refresh the session TTL before an attempt actually commits or answers: a pre-dial decline or skipped route
-  // must never extend a dead pin (`commit` and `endAttempt` refresh once the pinned route serves).
-  run.routing.utilityAsk = { ...ask, sessionHit: run.routing.sessionHit };
+  // must never extend a dead pin (`commit` and `endAttempt` refresh once the pinned route serves). Suppress random
+  // exploration during cross-band capacity fallback so fallback bands strictly prefer the cheapest/best route first.
+  run.routing.utilityAsk = { ...ask, sessionHit: run.routing.sessionHit || run.routing.crossBandFallback };
   // A ModelTrace fingerprint probe is no recovery probe (its shard leases it none, @gray/endpoint `acquireExempt`): it
   // takes no lease of this isolate either, which would keep the route's probe from the request it is for.
   const probe = !run.caller.fingerprintCheck;
@@ -209,6 +234,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // formula ranked, and keeps nothing of an earlier model's ranking (the server's `ranking_refused`; review
   // r17-gateway-5 finding 33).
   if (!ranking.ok) {
+    if (run.routing.crossBandFallback) return { kind: "fallback_unadmitted" };
     if (relaxed !== null && run.facts.privatePoolId === null) noteRelaxable(run, true);
     run.routing.routingEvidence = {
       preset: run.routing.routingParams.preset,
@@ -333,11 +359,17 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // serve, as the server's admission tells it when ranking leaves no route (`recovery_refusal`). A request that takes no
   // probe is refused so where one is due too; nothing says when that probe will have closed the circuit.
   if (plan.length === 0 && (ranking.result.cooldownUntilMs !== undefined || ranking.result.awaitedProbeUntilMs !== undefined || (!probe && order.due.length > 0))) {
+    if (run.routing.crossBandFallback) return { kind: "fallback_unadmitted" };
     const excludedKeys = new Set((formula?.evidence.routes ?? []).filter((e) => e.excludedBy !== null).map((e) => e.key));
     for (const r of routes) {
       const key = rankKeyOf(r.record, stream, rankRegion(run, r.record));
       if (excludedKeys.has(key)) continue;
-      run.admitting.skippedRoutes.push({ endpointId: r.record.endpointId, reason: rests(key, rankedAt) !== undefined ? "resting" : "circuit" });
+      const resting = rests(key, rankedAt) !== undefined;
+      run.admitting.skippedRoutes.push({
+        endpointId: r.record.endpointId,
+        reason: resting ? "resting" : "circuit",
+        ...(resting ? { protocol: r.record.protocol } : {}),
+      });
     }
     return unserved(run, withPriceOverflowGuidance(recoveryRefusal(ranking.result.cooldownUntilMs, ranking.result.awaitedProbeUntilMs, clock()), run.routing.priceOverflowExcluded), "ranking");
   }

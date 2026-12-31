@@ -12,7 +12,7 @@ import {
   largeBodyGate,
   bodyIdleMs,
 } from "./body-limits.ts";
-import { warnJsonPoolFull, warnLargeBodyConcurrencyRejected } from "./bridge-budgets.ts";
+import { warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "./bridge-budgets.ts";
 import { platformTimers, type StreamTimers } from "../client.ts";
 import { countTokensProtocol, servedProtocol } from "../paths.ts";
 import { trustGate } from "../trust.ts";
@@ -151,13 +151,15 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   const share = isolate.load.answers.share();
   // Per-workspace fairness stays at the entry; the stack VM is guarded by its total JSON pool
   // (`STACK_JSON_HELD_MAX_BYTES`) and large-body concurrency cap only.
-  const jsonReserve = laneJsonBodyReservation(share, laneJsonPoolBounds(true, state.timing.jsonBodyHeldMaxBytes));
+  const jsonReserve = laneJsonBodyReservation(share, laneJsonPoolBounds(true, state.timing.jsonBodyHeldMaxBytes), undefined, (reason) =>
+    warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, peerRequestIdOf(request.headers) ?? undefined, reason),
+  );
   const largeBody = largeBodyGate(share, state.timing.largeBodyMaxConcurrent ?? STACK_LARGE_BODY_MAX_CONCURRENT);
   // Attested Entry CVM caller (`peer.check` passed above): pre-allocate the declared Content-Length once
   // after `reserve` admits it, avoiding doubling reallocations and copies on 4–32 MiB peer hops.
   const read = await readBody(
     request,
-    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, idleMs: bodyIdleMs(cfg.requestBodyMs), reserve: jsonReserve.reserve, largeBody, whole: true },
+    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, idleMs: bodyIdleMs(cfg.requestBodyMs), reserve: jsonReserve.reserve, weigh: jsonReserve.weigh, largeBody, whole: true },
     undefined,
   );
   if (!read.ok) {
@@ -165,8 +167,6 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
     if (read.error.code === "gateway_capacity") {
       if (read.error.status === 503) {
         warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, peerRequestIdOf(request.headers) ?? undefined);
-      } else {
-        warnJsonPoolFull(LARGE_BODY_RETRY_AFTER_SECONDS, peerRequestIdOf(request.headers) ?? undefined);
       }
       return peerOverloaded(read.error.retryAfter === undefined ? undefined : Number(read.error.retryAfter));
     }
@@ -179,7 +179,6 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   }
   if (!jsonReserve.settle(read.body.bytes.length)) {
     share.release();
-    warnJsonPoolFull(LARGE_BODY_RETRY_AFTER_SECONDS, peerRequestIdOf(request.headers) ?? undefined);
     return peerOverloaded();
   }
   if (!peer.bodyMatches(checked.envelope, read.body.bytes)) {

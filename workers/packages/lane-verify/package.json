@@ -7,6 +7,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./c8s": "./src/c8s/index.ts",
+    "./fides": "./src/fides/index.ts",
+    "./fides-evidence": "./src/fides/evidence-record.ts",
     "./peer": "./src/peer.ts",
     "./dcap": "./src/node/dcap.ts",
     "./dcap-offline": {

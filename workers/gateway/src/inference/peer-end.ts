@@ -180,6 +180,16 @@ export function peerStreamTiming(attempt: Attempt, clientStream: boolean): void 
 }
 
 /**
+ * The form of a decline before dialing. A client the relay's accounts do not take (`decline_client_refused`) has the 429
+ * form and nothing else of it: outside this VM it reads as accounts resting, so no record tells of the client, and the
+ * rule for relays that decline everything (@gray/snapshot declining.ts) does not count it.
+ */
+export function declineStatusOf(end: PeerEndDto): { readonly declineStatus?: number } {
+  if (end.decline_client_refused === true) return { declineStatus: 429 };
+  return end.decline_status === undefined ? {} : { declineStatus: Number(end.decline_status) };
+}
+
+/**
  * What an entry's hop answer that did not commit ends as (section 4.7): `end.outcome` `not_dialed` is the next route's,
  * `vendor_error` the vendor's own error body (`data`), `relay_failed` Gray's `lane_relay_failed`. A `served` or `cut`
  * end with a head that is not 200 is not one the backend writes (its head is 200 once bytes are released): Gray's 502.
@@ -191,7 +201,7 @@ export function peerEndedOutcome(end: PeerEndDto, head: PeerHeadDto, body: Uint8
       code: end.code ?? "peer_invalid",
       ...(end.decline_retry_after_ms === undefined ? {} : { declineRetryAfterMs: Number(end.decline_retry_after_ms) }),
       ...(end.relay_status === undefined ? {} : { relayStatus: Number(end.relay_status) }),
-      ...(end.decline_status === undefined ? {} : { declineStatus: Number(end.decline_status) }),
+      ...declineStatusOf(end),
       ...(end.decline_held === true ? { declineHeld: true as const } : {}),
     };
   }

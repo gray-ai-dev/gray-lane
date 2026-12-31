@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./entry-cap": "./src/entry-cap.ts",
     "./prompt": "./src/prompt.ts"
   },
   "scripts": {

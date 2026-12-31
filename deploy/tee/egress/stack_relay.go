@@ -64,7 +64,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// and attested external upstreams (attested_upstream.go). Their paths are refused here by name, before every
 	// other rule and whether or not the corresponding flag is set, so no change to the vendor routes can open them
 	// to the relay.
-	if path := rawPathOf(r); isPeerPath(path) || isRoutePath(path) || isAttestedPath(path) {
+	if path := rawPathOf(r); isPeerPath(path) || isRoutePath(path) || isAttestedPath(path) || isFidesPath(path) {
 		entry.Error = errRouteRefused
 		writeRefusal(rec, errRouteRefused)
 		return
@@ -120,6 +120,10 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 			record.AccountID, record.ProxyID = &resolved.id, resolved.proxyID
 		}
 		if code == errStackAccountCooling && cooled != nil {
+			if cooled.ruleID == stackProxyDownRule {
+				// Refused for its proxy, not for a limit: the relay's capacity is not short (S34's class says whose it is).
+				record.Class = classProxyRest
+			}
 			record.CoolingKind = coolingRefusalKind(cooled, cooledFromPacing)
 			record.RetryAfterMS = coolingRetryAfterMS(cooled, cooledFromPacing, cooledCapMS, s.stack.now().UnixMilli())
 		}
@@ -215,7 +219,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	}
 	// S40: an account, or the account × the rid's upstream model, with an enforced cooling entry is refused here,
 	// after the route and before the budget, the headers and the body; the call counts toward attempts_max.
-	if cooled = s.stack.coolingRefusal(account.id, req.model); cooled != nil {
+	if cooled = s.stack.coolingRefusal(account.id, req.model, req.caller); cooled != nil {
 		refuse(errStackAccountCooling, "", "")
 		return
 	}
@@ -904,8 +908,12 @@ func (o *attemptObserver) failed(code string) {
 		o.req.finish(n, nil, endVendorReset, false)
 		return
 	}
-	o.req.finishRefused(n, feedRefused{T: "refused", N: n, AccountID: &o.account.id, ProxyID: o.account.proxyID, Code: code,
-		Class: stackRefusalClass(code, o.account.spec != nil)})
+	class := stackRefusalClass(code, o.account.spec != nil)
+	if class == classProxy {
+		// Before the record goes out, so the relay's next call already meets the rest.
+		o.stack.health.proxyFailed(o.account, o.dispatchedAt)
+	}
+	o.req.finishRefused(n, feedRefused{T: "refused", N: n, AccountID: &o.account.id, ProxyID: o.account.proxyID, Code: code, Class: class})
 }
 
 // cancelledBy is the `end` reason of an end that cancels the vendor call and is not the vendor's, the account's or

@@ -25,17 +25,20 @@ export {
 };
 
 /**
- * Whether the client left less than `boundMs` after `startedAt`, an attempt's start: before Gray itself would have given
- * up on a silent upstream (UPSTREAM_ATTEMPT_SECONDS). Never when nothing says how long is too long (0).
+ * Whether a client that left the attempt sent at `startedAt`, before it was sent anything, counts toward its key's
+ * free-disconnect limit. A streamed request does when it was left within `boundMs`, the time Gray gives a silent
+ * upstream: one left later gave up on a route that hung. One that is not streamed is silent until its answer is whole,
+ * which says nothing of its route, so it counts whatever the wait (ruled 2026-12-25).
  */
-export function leftWithin(presence: Pick<ClientPresence, "at" | "reason">, startedAt: number, boundMs: number): boolean {
-  return presence.reason === "client_left" && presence.at !== null && presence.at - startedAt < boundMs;
+export function leftCounts(presence: Pick<ClientPresence, "at" | "reason">, startedAt: number, boundMs: number, stream: boolean): boolean {
+  return presence.reason === "client_left" && presence.at !== null && (!stream || presence.at - startedAt < boundMs);
 }
 
 /**
  * The client's side of a request: whether it is still there, and the body of a streamed answer.
  *
- * A client that disconnects does not end an attempt already sent: its answer is read on for at most
+ * A client that disconnects before a byte of the answer came ends the attempt at once, and nothing is charged. After
+ * one came it does not: the answer is read on for at most
  * `readOnMs` after the client left and charged by the upstream's usage when it ends in that time, as the
  * server reads it to its end (crates/gray-gateway/src/inference.rs `feed_client`, docs/prepaid-billing.md
  * item 4; docs/cloudflare-native.md 5.6). No new attempt starts once the client is gone. The runtime

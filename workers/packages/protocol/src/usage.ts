@@ -429,15 +429,20 @@ export function billedTokens(protocol: Protocol, usage: Json): BilledUsage {
           throw new RuleError(`cached prompt counters disagree: prompt_tokens_details.cached_tokens ${detail}, prompt_cache_hit_tokens ${hit}`);
         }
         // Moonshot documents a top-level `cached_tokens` (platform.moonshot.ai); it is read when neither counter
-        // above is reported, and must agree with the one that is.
+        // above is reported, and must agree with the one that is. Narrow exception (2026-12-28): a top-level
+        // `cached_tokens` of exactly 0 counts as unreported when `prompt_tokens_details.cached_tokens` or
+        // `prompt_cache_hit_tokens` is above 0 and every other check holds; pricing cached tokens at the
+        // cache-read rate never exceeds billing the whole prompt at the uncached rate. Any other disagreement
+        // (including 0 in details/hit with non-zero top-level) stays refused.
         const top = optionalCounter(usage, "cached_tokens");
-        if (top !== undefined && detail !== undefined && top !== detail) {
-          throw new RuleError(`cached prompt counters disagree: prompt_tokens_details.cached_tokens ${detail}, cached_tokens ${top}`);
+        const effectiveTop = top === 0n && ((detail !== undefined && detail > 0n) || (hit !== undefined && hit > 0n)) ? undefined : top;
+        if (effectiveTop !== undefined && detail !== undefined && effectiveTop !== detail) {
+          throw new RuleError(`cached prompt counters disagree: prompt_tokens_details.cached_tokens ${detail}, cached_tokens ${effectiveTop}`);
         }
-        if (top !== undefined && hit !== undefined && top !== hit) {
-          throw new RuleError(`cached prompt counters disagree: prompt_cache_hit_tokens ${hit}, cached_tokens ${top}`);
+        if (effectiveTop !== undefined && hit !== undefined && effectiveTop !== hit) {
+          throw new RuleError(`cached prompt counters disagree: prompt_cache_hit_tokens ${hit}, cached_tokens ${effectiveTop}`);
         }
-        cacheRead = detail ?? hit ?? top ?? 0n;
+        cacheRead = detail ?? hit ?? effectiveTop ?? 0n;
         // Cached reads, cache writes and uncached tokens are three disjoint parts of one prompt.
         cacheWrite = nestedCounter(usage, "prompt_tokens_details", "cache_write_tokens") ?? 0n;
         break;

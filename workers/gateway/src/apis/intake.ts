@@ -10,19 +10,23 @@ import { type ApiRequest, type MediaRoute, type UnmeasuredInputClip, decodeApi, 
 import { DEFAULT_ROUTING_POLICY, modeSourceOf, resolveRoutingParams, takeRequestRouting } from "@gray/routing";
 import { modelScopeRefusal } from "../auth.ts";
 import { authClockTimers } from "../clock.ts";
+import { confidentialApiRefusal, confidentialNamesRefusal } from "../confidential.ts";
 import { authenticateCustomerEdge } from "../customer-edge-auth.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS } from "../lane/body-limits.ts";
+import { warnJsonBodyRejected } from "../lane/bridge-budgets.ts";
 import { laneRoutingParamsInBody, laneSafeLog } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, statedModel } from "../lane/standard-api.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import { mediaRouteOf, mediaSettings } from "../media.ts";
-import { pricedQuoteOf, unmeasuredPricedClip } from "../money.ts";
-import { layeredOver, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, routingMaxPriceExcludedError, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUnavailableError, verifiableUpFront, trustedRoute } from "../preference.ts";
+import { imageEditInputMediaTermsOf, inputMediaTermsOf, pricedQuoteOf, unmeasuredPricedClip } from "../money.ts";
+import { ignoreNarrowedToSingleSupplier } from "../inference/settle-pure.ts";
+import { layeredOver, stripConfidential, stripNitro, tierAdmitted, untagged, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, routingMaxPriceExcludedError, routingRefused, type Unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUnavailableError, verifiableUpFront, trustedRoute } from "../preference.ts";
 import { listFilter, preferenceLevels, statedOf } from "../request-routing.ts";
 import { regionUnavailableError, unrouted } from "../resolution.ts";
-import { PRICE_OVERFLOW_SKIP, filterByPriceOverflow, priceOverflowUnavailableError, rankKeyOf, regionMatches, releaseOutdated, withinMaxPrice, comparedRates } from "../routes.ts";
-import { type GatewaySnapshot, isVideoOfferRoutable, type KeyRecord, type RouteRecord, routeServes, takesTraffic, snapshotTiming } from "../snapshot.ts";
+import { PRICE_OVERFLOW_SKIP, filterByPriceOverflow, healthyPriceAnchors, priceOverflowUnavailableError, rankKeyOf, regionMatches, releaseOutdated, withinMaxPrice, comparedRates } from "../routes.ts";
+import { type GatewaySnapshot, isVideoOfferRoutable, type KeyRecord, type RouteRecord, takesTraffic, snapshotTiming } from "../snapshot.ts";
 import type { MediaCandidate, ApiRunCore } from "./state.ts";
 import { encoder, hexDigest, contract, streams } from "./pure.ts";
 import { videoIo } from "./io.ts";
@@ -34,6 +38,26 @@ import { replayEntryVideo } from "./video.ts";
 import { admit } from "./admit.ts";
 
 const CONTAINER_NAMES: Readonly<Record<string, string>> = { mp4: "MP4", mov: "MOV", webm: "WebM", mp3: "MP3", wav: "WAV", m4a: "M4A", ogg: "Ogg", flac: "FLAC" };
+
+/**
+ * Reads `:confidential` (and `:nitro` in either order, as `takeTags` reads them) from a model API's stated model name.
+ * A model name ending in `:confidential` always asks for confidential serving; combining `:confidential` with `:nitro`
+ * is refused up front (`confidentialNamesRefusal`). Non-confidential model names stay untouched.
+ */
+function readConfidentialSuffix(
+  snapshot: Pick<GatewaySnapshot, "routes" | "mapped">,
+  stated: string,
+): { readonly ok: true; readonly model: string; readonly confidential: boolean } | { readonly ok: false; readonly error: ApiError } {
+  const outer = stripConfidential(snapshot, stated);
+  const nitro = stripNitro(snapshot, outer.model);
+  const inner = stripConfidential(snapshot, nitro.model);
+  const confidential = outer.confidential || inner.confidential;
+  if (confidential && nitro.nitro) {
+    const refused = confidentialNamesRefusal([true], [true]);
+    if (refused !== null) return { ok: false, error: refused };
+  }
+  return { ok: true, model: confidential ? inner.model : stated, confidential };
+}
 
 /**
  * The refusal of a reference clip whose duration Gray cannot read, on a request every route of which prices that
@@ -146,9 +170,7 @@ export async function serveRequest(run: ApiRunCore): Promise<Response> {
 /**
  * Reads the request's routing (@gray/routing `takeRequestRouting`, as inference.ts reads it): a JSON `body`'s `provider`
  * and `routing`, taken out of it (null: a multipart form, which has no place for them), and the `x-gray-routing` header;
- * its routing parameters resolved over the snapshot's policy; a refusal is 400 (`routingRefused`). The request's own
- * preference is marked with whether its parameters are explicit before it is layered (`withRoutingExplicit`). Null
- * once read.
+ * its routing parameters resolved over the snapshot's policy; a refusal is 400 (`routingRefused`). Null once read.
  */
 export function takeRouting(run: ApiRunCore, snapshot: GatewaySnapshot, body: Json | null): Response | null {
   const routed = takeRequestRouting(body, run.request.headers);
@@ -157,7 +179,7 @@ export function takeRouting(run: ApiRunCore, snapshot: GatewaySnapshot, body: Js
   run.routingParams = resolveRoutingParams(routed.request, snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY);
   run.routingStated = statedOf(routed.request);
   run.routingModeSource = modeSourceOf(routed.request);
-  run.preference = routed.preference.withRoutingExplicit(run.routingParams.explicit);
+  run.preference = routed.preference;
   return null;
 }
 
@@ -168,13 +190,25 @@ export function takeRouting(run: ApiRunCore, snapshot: GatewaySnapshot, body: Js
  */
 export function layer(run: ApiRunCore, snapshot: GatewaySnapshot, key: KeyRecord): Response | null {
   run.admission = "preference";
-  const own = run.preference;
+  let own = run.preference;
+  if (run.model !== null) {
+    const suffix = readConfidentialSuffix(snapshot, run.model);
+    if (!suffix.ok) return refuse(run, suffix.error, "preference");
+    if (suffix.confidential) {
+      run.model = suffix.model;
+      own = own.asConfidential();
+    }
+  }
   const layered = layeredOver(snapshot, key.routing ?? null, key.workspaceId, own, run.model, run.modelTag);
   if (!layered.ok) return refuse(run, unreadableDefault(layered.code), "preference");
   run.preference = layered.preference;
   run.preferenceRecord = preferenceFacts(layered.preference, layered.sources);
   run.preferenceSettingSources = layered.settingSources;
   if (run.model !== null) run.preferenceLevels = preferenceLevels(snapshot, key.routing ?? null, key.workspaceId, own, run.model, run.protocol, run.modelTag);
+  // Confidential serving is only available on Chat Completions, Responses and Messages (`confidentialApiRefusal`),
+  // whichever way it was set (suffix, body, header, API key default or workspace default). Model APIs pick their routes
+  // here and never reach `serveModel`, so the refusal stands before body decoding, routing, credit hold, or any send.
+  if (layered.preference.confidential) return refuse(run, confidentialApiRefusal(), "preference");
   const models = run.model === null ? [] : [run.model];
   // A request that reached the confidential VM through Gray's API had its TLS ended at Cloudflare: nothing here
   // verifies it end to end (inference.ts, docs/design/one-address.md).
@@ -226,6 +260,7 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
       pooledBytes: cfg.laneFormHeldMaxBytes,
       owner: key.workspaceId,
       ...(lane.timing.jsonBodyHeldMaxBytes === undefined ? {} : { jsonPooledBytes: lane.timing.jsonBodyHeldMaxBytes }),
+      onJsonBodyRejected: (reason) => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     },
     run.answerShare,
@@ -253,10 +288,13 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
   const stated = statedModel(body);
   if (stated instanceof ApiError) return refuse(run, stated, "parse");
   const named = untagged(snapshot, stated);
-  if (!named.ok) return refuse(run, unreadablePreference(named.code), "preference");
+  if (!named.ok) return refuse(run, unreadablePreference(named.code, named.message), "preference");
+  const suffix = readConfidentialSuffix(snapshot, named.model);
+  if (!suffix.ok) return refuse(run, suffix.error, "preference");
   run.modelTag = named.tag;
-  run.model = named.model;
-  const scope = modelScopeRefusal(key, named.model);
+  run.model = suffix.model;
+  if (suffix.confidential) run.preference = run.preference.asConfidential();
+  const scope = modelScopeRefusal(key, suffix.model);
   if (scope !== null) return refuse(run, scope, "model_scope");
   const layered = layer(run, snapshot, key);
   if (layered !== null) return layered;
@@ -294,7 +332,22 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   const records = live.filter((r) => !api.stream || streams(r));
   // A streamed request that only routes without streaming could take is told which capability it needs (400
   // `unsupported_capability` naming streaming, apis/mod.rs `capability_unproved`), not to retry for a provider.
-  if (records.length === 0) return refuse(run, unrouted(snapshot, { ...contract(api.model, run.protocol), stream: api.stream }, run.protocol, now, false, undefined, run.preference, cfg.laneVideoV25Wire, { scope: key.models, feeBps: cfg.platformFeeBps }), "routes");
+  if (records.length === 0) {
+    const withinCeiling = (r: RouteRecord) => {
+      const priced = pricedQuoteOf(r.quote, cfg.platformFeeBps, api.selectors, now, api.strictSelectors === true, api.videoPricing);
+      return priced !== undefined && withinMaxPrice(run.preference.maxPrice, priced.rate, UNDECODED);
+    };
+    const pausedServes = (r: RouteRecord, reached: boolean) =>
+      reached &&
+      tierAdmitted(run.preference, r) &&
+      retainAdmitted(run.preference, registeredOf(snapshot), [r], refsOf, trustedRoute({ atLane: run.lane !== null, nowMs: now }, run.preference.trustedHosts), unverifiable(true, false)).ok &&
+      regionMatches(snapshot.workspaces[key.workspaceId]?.region ?? "any", r.serviceRegion) &&
+      entryRoute(run, r) &&
+      withinCeiling(r);
+    const error = unrouted(snapshot, { ...contract(api.model, run.protocol), stream: api.stream }, run.protocol, now, false, undefined, run.preference, cfg.laneVideoV25Wire, { scope: key.models, feeBps: cfg.platformFeeBps }, undefined, pausedServes);
+    if (error.code === "all_endpoints_in_recovery" && error.retryAfter !== undefined) run.recoveryRetryAfterS = Number(error.retryAfter);
+    return refuse(run, error, "routes");
+  }
   run.routeClass = routeClassOfRoutes(records);
   // The customer's own filter, applied as the generation path applies it (`retain_admitted`): a reference
   // naming nothing registered, or a filter that leaves no route, refuses the request (400). A request kept to trusted
@@ -322,6 +375,10 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   }
   if (admitted.routes.length > 0) run.routeClass = routeClassOfRoutes(admitted.routes);
   const region = snapshot.workspaces[key.workspaceId]?.region ?? "any";
+  const preIgnoreEligible = (run.preference.verifiable ? records.filter(trusted) : records).filter(
+    (r) => regionMatches(region, r.serviceRegion) && entryRoute(run, r) && isVideoOfferRoutable(r, cfg),
+  );
+  run.ignoreSingleSupplier = ignoreNarrowedToSingleSupplier(run.preference, preIgnoreEligible, refsOf);
   const inRegion = admitted.routes.filter((r) => regionMatches(region, r.serviceRegion));
   if (inRegion.length === 0) return refuse(run, regionUnavailableError(api.model, region), "region");
   run.routeClass = routeClassOfRoutes(inRegion);
@@ -348,10 +405,25 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
         continue;
       }
     }
+    if (api.videoPricing !== undefined) {
+      const terms = inputMediaTermsOf(record.quote, cfg.platformFeeBps, api.videoPricing);
+      if (terms != null && "unpriced" in terms) {
+        videoPricingRefusal ??= { param: "resolution", summary: `reference video at ${terms.unpriced}` };
+        unpriced.push(record);
+        continue;
+      }
+    }
     const priced = pricedQuoteOf(record.quote, cfg.platformFeeBps, api.selectors, now, strictSelectors, api.videoPricing);
     if (priced === undefined || ((strictSelectors || isV25Offer) && priced.rate.media.unit === undefined)) {
       unpriced.push(record);
       continue;
+    }
+    if (run.protocol === "open_ai_image_edits" && api.inputImages !== undefined) {
+      const terms = imageEditInputMediaTermsOf(record.quote, cfg.platformFeeBps, api.inputImages);
+      if (terms === undefined) {
+        unpriced.push(record);
+        continue;
+      }
     }
     // A route whose offer prices the input seconds of a clip Gray could not measure cannot take the request: it would
     // hold and settle 0 of those seconds while its provider is paid for them (owner ruling 2026-12-15). The check is per
@@ -410,31 +482,10 @@ export async function route(run: ApiRunCore, snapshot: GatewaySnapshot, key: Key
   if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "pricing");
   let keptAffordable = affordable;
   if (run.preference.priceOverflowGuardActive(run.routingParams.maxPriceMultiple !== null)) {
-    const downAnchorRates: { readonly rate: MediaCandidate["priced"]["rate"] }[] = [];
-    for (const r of snapshot.routes) {
-      if (
-        !routeServes(r.expiresAt, now) ||
-        releaseOutdated(r, now) ||
-        r.availabilityDown !== true ||
-        r.modelCheckHeld === true ||
-        r.model !== api.model ||
-        r.protocol !== run.protocol ||
-        !tierAdmitted(run.preference, r) ||
-        !isVideoOfferRoutable(r, cfg) ||
-        (api.stream && !streams(r)) ||
-        (run.preference.verifiable && !trusted(r)) ||
-        (!run.preference.isDefault() && !run.preference.admits(...refsOf(r))) ||
-        !regionMatches(region, r.serviceRegion) ||
-        !entryRoute(run, r)
-      ) {
-        continue;
-      }
-      const p = pricedQuoteOf(r.quote, cfg.platformFeeBps, api.selectors, now, strictSelectors, api.videoPricing);
-      if (p === undefined || !withinMaxPrice(maxPrice, p.rate, UNDECODED)) continue;
-      downAnchorRates.push({ rate: p.rate });
-    }
-    const items = affordable.map((candidate) => ({ candidate, rate: candidate.priced.rate }));
-    const overflow = filterByPriceOverflow(items, [...items, ...downAnchorRates], run.routingParams.workload);
+    // As for text (`modelPriceFloorAnchors`): an auto-paused route anchors no floor, and a failing one kept serving
+    // anchors it only while no healthy route is left.
+    const items = affordable.map((candidate) => ({ candidate, record: candidate.record, rate: candidate.priced.rate }));
+    const overflow = filterByPriceOverflow(items, healthyPriceAnchors(items), run.routingParams.workload);
     if (overflow.excluded.length > 0) {
       run.priceOverflowExcluded = overflow.excluded.length;
       for (const ex of overflow.excluded) run.skippedRoutes.push({ endpointId: ex.candidate.record.endpointId, reason: PRICE_OVERFLOW_SKIP });

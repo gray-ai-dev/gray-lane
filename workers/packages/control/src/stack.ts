@@ -178,6 +178,9 @@ export const stackWindowSchema = z
   .strict();
 export type StackWindow = z.infer<typeof stackWindowSchema>;
 
+/** The clients an account takes: null none of its own, `[]` every client, else confirmed `@gray/client-apps` ids (the console checks them). */
+export const stackAccountClientsSchema = z.array(z.string().min(1)).max(ACCEPTED_CLIENTS_MAX).nullable();
+
 /** An account's limit windows (`[]` clears them). */
 export const stackWindowsSchema = z.array(stackWindowSchema);
 
@@ -188,29 +191,10 @@ export const ADOPTED_CHATGPT_CODEX_CONCURRENCY = 2;
 /** Default concurrency for an adopted signed-in account (Anthropic and other non-API-key vendors) when the source states none. */
 export const ADOPTED_SIGN_IN_CONCURRENCY = 3;
 
-/** Default request-rate windows for an adopted signed-in account (Anthropic and other non-API-key vendors). */
-export const ADOPTED_SIGN_IN_WINDOWS: readonly StackWindow[] = Object.freeze([
-  Object.freeze({ seconds: 60, max_requests: 10, max_tokens: 0 }),
-  Object.freeze({ seconds: 3600, max_requests: 150, max_tokens: 0 }),
-]);
-
-/** Default request-rate windows for an adopted signed-in ChatGPT Codex account. */
-export const ADOPTED_CHATGPT_CODEX_WINDOWS: readonly StackWindow[] = Object.freeze([
-  Object.freeze({ seconds: 60, max_requests: 5, max_tokens: 0 }),
-  Object.freeze({ seconds: 3600, max_requests: 60, max_tokens: 0 }),
-]);
-
 /** Default concurrency for a source account adopted without a stated `max_concurrency`, by vendor and credential type. */
 export function adoptedConcurrency(vendor: StackVendor, credentialType: string | null): number {
   if (credentialType === "api_key") return ADOPTED_API_KEY_CONCURRENCY;
   return vendor === "chatgpt_codex" ? ADOPTED_CHATGPT_CODEX_CONCURRENCY : ADOPTED_SIGN_IN_CONCURRENCY;
-}
-
-/** Default limit windows for a source account adopted from gray-assistant, by vendor and credential type. */
-export function adoptedWindows(vendor: StackVendor, credentialType: string | null): StackWindow[] {
-  if (credentialType === "api_key") return [];
-  const defaults = vendor === "chatgpt_codex" ? ADOPTED_CHATGPT_CODEX_WINDOWS : ADOPTED_SIGN_IN_WINDOWS;
-  return defaults.map((w) => ({ ...w }));
 }
 
 /** An identity profile's name (`.../identity-profiles/{name}`): lower-case letters, digits, `_` and `-`, a letter or digit first, at most 64. */
@@ -251,6 +235,8 @@ export const stackAccountInputSchema = z
      * replaced without it names none.
      */
     identity_profile: z.string().regex(STACK_IDENTITY_PROFILE_PATTERN, STACK_IDENTITY_PROFILE_RULE).nullable().default(null),
+    /** Omit to keep the account's value; a new account then starts with its vendor's default (`lane_stack_relays.new_account_clients`). */
+    accepted_clients: stackAccountClientsSchema.optional(),
   })
   .strict();
 export type StackAccountInput = z.infer<typeof stackAccountInputSchema>;
@@ -285,6 +271,14 @@ export const stackAccountsGroupSchema = z
   })
   .strict();
 export type StackAccountsGroup = z.infer<typeof stackAccountsGroupSchema>;
+
+/** A batch's clients (`PATCH .../accounts` body): every listed account takes these from now on. */
+export const stackAccountsClientsSchema = z.object({ account_ids: z.array(z.string()).min(1).max(STACK_ACCOUNTS_PATCH_MAX), accepted_clients: stackAccountClientsSchema }).strict();
+export type StackAccountsClients = z.infer<typeof stackAccountsClientsSchema>;
+
+/** What a new account of `vendor` starts with (`PUT .../new-account-clients` body); null: no default. */
+export const stackNewAccountClientsSchema = z.object({ vendor: z.enum(STACK_VENDORS), accepted_clients: stackAccountClientsSchema }).strict();
+export type StackNewAccountClients = z.infer<typeof stackNewAccountClientsSchema>;
 
 /**
  * A batch's settings (`PATCH .../accounts` body): every listed account takes each of `models`, `weight`,

@@ -22,7 +22,7 @@
  * `RETRY_*`).
  */
 import { asArray, asStr, asU64, get, isObject, type Json } from "@gray/json";
-import { type Protocol, isKeepAlive, isResponsesNonContentMetadataEvent } from "@gray/protocol";
+import { type Protocol, isKeepAlive, isResponsesNonContentMetadataEvent, statedTools, toolRunner, toolType } from "@gray/protocol";
 import { type Class, type Outcome, possibleWork } from "./classify.ts";
 import { STOPS, type Stop } from "./stops.ts";
 import { rustTrim } from "./upstream.ts";
@@ -90,7 +90,8 @@ export function classCost(cls: Class, config: RetryConfig): number {
  *   at its operator only after a failure that proves no work was done, and after one that may have done
  *   work it goes at most once more, to another operator;
  * - `side_effect`: a request that declares a tool the upstream runs itself (web search, code execution, a
- *   remote MCP server ...): after a failure that may have done work, at any operator, nothing is sent again.
+ *   remote MCP server ...): after a failure that may have done work, at any operator, nothing is sent again. One
+ *   exception: when the only such tools are searches (`onlySearchTools`), a plain HTTP 503 (`toolMayHaveRun`).
  */
 export type Scope = "generation" | "no_work_proven" | "side_effect";
 
@@ -125,26 +126,51 @@ function media(modality: string): boolean {
   return lower === "image" || lower === "audio";
 }
 
-/**
- * Whether the body declares a tool other than a client function, or remote MCP servers. Client functions
- * are Chat and Responses `function` and `custom`, an Anthropic tool with no `type` or `custom`, and Gemini
- * `functionDeclarations`; every other tool counts, conservatively.
- */
-function serverTools(protocol: Protocol, body: Json): boolean {
+/** The Gemini `tools` members that are a search, or client functions beside one. */
+const GEMINI_SEARCH: readonly string[] = ["googleSearch", "google_search", "googleSearchRetrieval", "google_search_retrieval", "functionDeclarations", "function_declarations"];
+
+/** Whether a declared tool is a search its upstream runs, which changes nothing: web search, its dated versions, file search, Google Search. */
+function searchTool(protocol: Protocol, tool: Json): boolean {
+  if (protocol === "gemini") return isObject(tool) && Object.keys(tool).every((k) => GEMINI_SEARCH.includes(k));
+  const type = toolType(tool);
+  return type === "web_search" || type === "file_search" || type?.startsWith("web_search_") === true;
+}
+
+/** Whether the body names remote MCP servers beside its tools. */
+function mcpServers(body: Json): boolean {
   const servers = get(body, "mcp_servers");
-  if (servers !== undefined && servers !== null) return true;
-  const tools = asArray(get(body, "tools")) ?? [];
-  return tools.some((tool) => {
-    if (protocol === "gemini") return isObject(tool) && Object.keys(tool).some((k) => k !== "functionDeclarations" && k !== "function_declarations");
-    const type = asStr(get(tool, "type"));
-    if (protocol === "anthropic_messages") return !(type === undefined || type === "custom");
-    return !(type === "function" || type === "custom");
-  });
+  return servers !== undefined && servers !== null;
+}
+
+/** Whether the body states a tool other than a client's own (@gray/protocol `toolRunner`), or remote MCP servers; one it cannot read counts. */
+function serverTools(protocol: Protocol, body: Json): boolean {
+  const { tools, complete } = statedTools(protocol, body);
+  return mcpServers(body) || !complete || tools.some((tool) => toolRunner(protocol, tool) !== "client");
+}
+
+/**
+ * Whether the upstream runs nothing for the request but searches, and would be a plain generation without them: then the
+ * worst a second run costs is a second search. A search changes nothing outside the vendor, though some of Anthropic's
+ * dated versions may run code there to filter results. False with a remote MCP server, code execution, a shell, a computer
+ * or any tool not known here, wherever the body states it (`statedTools`), and for a request that asks for media or
+ * names a conversation, whose own limit (`no_work_proven`) must not be lost to the search. `imageRoutes` as in
+ * `scopeWithRoutes`.
+ */
+export function onlySearchTools(protocol: Protocol, body: Json, imageRoutes: boolean): boolean {
+  // Gemini's cached content may hold tools of its own, which the request does not state.
+  const cached = protocol === "gemini" && ((get(body, "cachedContent") ?? null) !== null || (get(body, "cached_content") ?? null) !== null);
+  if (cached || mcpServers(body) || scopeWithRoutes(mediaScope(protocol, body), protocol, body, imageRoutes) !== "generation") return false;
+  const { tools, complete } = statedTools(protocol, body);
+  return complete && tools.every((tool) => toolRunner(protocol, tool) === "client" || searchTool(protocol, tool));
 }
 
 /** The scope of a request of `protocol` with `body`, read before any translation (`Scope::of`). */
 export function scopeOf(protocol: Protocol, body: Json): Scope {
-  if (serverTools(protocol, body)) return "side_effect";
+  return serverTools(protocol, body) ? "side_effect" : mediaScope(protocol, body);
+}
+
+/** The scope of a request apart from the tools its upstream runs. */
+function mediaScope(protocol: Protocol, body: Json): Scope {
   let isMedia: boolean;
   switch (protocol) {
     case "open_ai_image_generations":
@@ -185,7 +211,7 @@ export function scopeWithRoutes(scope: Scope, protocol: Protocol, body: Json, im
  * label the dispatcher skipped it with; a label no stop has is `no_route`.
  */
 export function stopOfSkip(label: string): Stop {
-  if (label === "price_above_bound") return "price";
+  if (label === "price_above_bound" || label === "hold_raise_refused") return "price";
   return (STOPS as readonly string[]).includes(label) ? (label as Stop) : "no_route";
 }
 
@@ -241,10 +267,21 @@ export const NEXT_KINDS: readonly Next[] = ["other_operator", "same_operator", "
  */
 export type Repeat = { readonly kind: "ordinary"; readonly sameRoute: boolean } | { readonly kind: "second_opinion" } | { readonly kind: "should_retry" };
 
-/** Whether another operator may be tried after `outcome` (tier A); the stop when not. */
-export function otherOperator(outcome: Outcome, scope: Scope): Stop | null {
+/**
+ * Whether a tool the upstream runs may have run in the attempt that failed with `outcome`. As `possibleWork`, but for a
+ * request whose only such tools are searches (`searchOnly`) an HTTP 503 as the upstream's whole answer
+ * (`Outcome.unavailable`) counts as no: it said it could not take the request. Every other status, a broken connection, a timeout and anything after a 2xx may
+ * have run one. The rest of the rules (the operator lock, media requests) keep reading `possibleWork`.
+ */
+export function toolMayHaveRun(outcome: Outcome, searchOnly: boolean): boolean {
+  if (searchOnly && outcome.unavailable === true && !outcome.answered) return false;
+  return possibleWork(outcome);
+}
+
+/** Whether another operator may be tried after `outcome` (tier A); the stop when not. `searchOnly`: `onlySearchTools` of the request. */
+export function otherOperator(outcome: Outcome, scope: Scope, searchOnly = false): Stop | null {
   if (outcome.class === "final_refusal" && outcome.referenced) return "class";
-  if (scope === "side_effect" && possibleWork(outcome)) return "side_effect";
+  if (scope === "side_effect" && toolMayHaveRun(outcome, searchOnly)) return "side_effect";
   return null;
 }
 

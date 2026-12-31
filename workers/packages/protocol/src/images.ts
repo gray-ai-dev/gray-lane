@@ -423,6 +423,8 @@ export function dataUrlPayload(url: string): string | undefined {
 /** What one prompt unit holds besides text. */
 export interface UnitMedia {
   image: boolean;
+  /** An image named by a URL: equal bytes may name another image later. */
+  linked: boolean;
   /** Bytes of inline payloads counted by a formula instead of by size. */
   replaced: bigint;
   /** The tokens those images, and the ones by URL, can cost at most. */
@@ -441,6 +443,7 @@ export interface UnitMedia {
 function emptyMedia(): UnitMedia {
   return {
     image: false,
+    linked: false,
     replaced: 0n,
     tokens: 0n,
     unbounded: false,
@@ -566,6 +569,7 @@ function walkObject(object: JsonObject, counting: Counting, found: UnitMedia, sk
   const image = imageOf(object);
   if (image !== undefined) {
     found.image = true;
+    found.linked ||= image.kind === "url";
     if (counting.family === undefined) {
       markUnbounded(found);
     } else if (image.kind === "inline") {

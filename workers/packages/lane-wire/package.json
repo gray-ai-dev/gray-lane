@@ -19,6 +19,7 @@
     "@gray/attest": "0.0.0",
     "@gray/endpoint": "0.0.0",
     "@gray/errors": "0.0.0",
+    "@gray/holds": "0.0.0",
     "@gray/json": "0.0.0",
     "@gray/lane": "0.0.0",
     "@gray/ledger-keys": "0.0.0",

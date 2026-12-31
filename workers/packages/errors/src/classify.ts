@@ -55,6 +55,7 @@ import {
   retryInfo,
   clean,
   upstreamUnavailable,
+  utf8Lossy,
   type HeaderReader,
   type RefusalContext,
 } from "./upstream.ts";
@@ -206,6 +207,17 @@ export interface Outcome {
   readonly code: string | undefined;
   /** The refusal's signature (SHA-256, hex), for the second-opinion gate. */
   readonly signature: string | undefined;
+  /**
+   * For an ambiguous 403 credential failure (no definitive account, billing, key, or disabled code/words and not HTML
+   * markup): the refusal signature (`signatureOf(403, code, cleaned)`), used by the dispatcher to stop after two
+   * independent suppliers refuse the same request alike. Absent on every other failure.
+   */
+  readonly ambiguousForbiddenSignature?: string;
+  /**
+   * An upstream's whole answer was an HTTP 503 of class `server_error` (`toolMayHaveRun`). Set by `classify` alone, from
+   * an answer it was given: a 503 Gray makes up for a cut answer (inference/stack-peer.ts, egress's budget) has none.
+   */
+  readonly unavailable?: true;
   /** The vendor's block on the supplier's account that made the failure an `account_request` (`accountBlock`). */
   readonly accountBlock: AccountBlock | undefined;
   /**
@@ -315,6 +327,11 @@ export const THROTTLING_CODES: readonly string[] = ["rate_limit_error", "rate_li
 const INVALID_REQUEST_CODES: readonly string[] = ["model_not_found", "invalid_prompt", "invalid_request", "invalid_request_error", "validationexception"];
 /** OpenCode's `CONTENT_POLICY_CODES`: deterministic refusals, final as an overflow is. */
 export const CONTENT_POLICY_CODES: readonly string[] = ["content_filter", "content_moderation", "responsibleaipolicyviolation", "content_policy_violation", "image_content_policy_violation", "refusal"];
+/**
+ * Definitive supplier-account codes that can accompany HTTP 403 without mapping to a route rest in `rests.ts`:
+ * never treated as an ambiguous request-level 403 (`ambiguousForbiddenSignature`).
+ */
+const DEFINITIVE_FORBIDDEN_CODES: readonly string[] = ["service_disabled", "usage_not_included", "failed_precondition"];
 
 /**
  * The codes of the Responses API's `ResponseError` that are the request's own fault: every documented code
@@ -598,6 +615,10 @@ export function classify(status: number, headers: HeaderReader, body: Uint8Array
   const rest = read || accountRest ? readRest({ ...failure, class: accountRest ? "credential" : cls }, text) : undefined;
   const plain = !text ? rest : read ? readRest({ ...failure, class: cls }, false) : undefined;
   const legacyText = text && (faultWords || !sameRest(rest, plain));
+  const ambiguousForbiddenSignature =
+    cls === "credential" && code === 403 && rest === undefined && !has(DEFINITIVE_FORBIDDEN_CODES) && !rustTrim(utf8Lossy(body)).startsWith("<")
+      ? signatureOf(403, codes[0], cleaned ?? "")
+      : undefined;
   const model = context.model;
   let error: ApiError;
   switch (cls as Class) {
@@ -649,6 +670,8 @@ export function classify(status: number, headers: HeaderReader, body: Uint8Array
       restoredTooLarge,
       code: codes[0],
       signature,
+      ...(ambiguousForbiddenSignature === undefined ? {} : { ambiguousForbiddenSignature }),
+      ...(cls === "server_error" && code === 503 ? { unavailable: true as const } : {}),
       accountBlock: cls === "account_request" ? block : undefined,
       rest,
       legacyText,

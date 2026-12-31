@@ -87,6 +87,14 @@ export function collateralQuoteVerifier(options: CollateralQuoteVerifierOptions)
 }
 
 /**
+ * 1.26.0: the verifier of a fides machine's quote from the Intel collateral the entry kept with it, at the time the
+ * entry judged the machine (`verifyFidesSessionEvidence`). The collateral is Intel-signed, so this checks it is Intel's.
+ */
+export function fidesKeptCollateralQuoteVerifier(collateral: Json, nowSecs: number): QuoteVerifier {
+  return collateralQuoteVerifier({ collateral: () => collateral as unknown as Collateral, nowSecs: () => nowSecs });
+}
+
+/**
  * 1.8.0: the verifier of an entry boot's stored report (stored-attestation.ts): dcap-qvl with the collateral the boot
  * stored, at its `collateral_check.checked_at`. The collateral is Intel-signed, so this checks it is Intel's; when it
  * was checked is the caller's to bound (gray-lane-verify's `collateral_window`).

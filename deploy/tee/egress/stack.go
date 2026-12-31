@@ -83,6 +83,7 @@ func newStack(cfg config, check stackRequestCheck, newDigester func() stackEvent
 	}
 	// The health clock, pacing clock and lease bound read st.now / st.afterFunc at each call, so a test's clock replaces all of them.
 	st.health = newStackHealth(func() time.Time { return st.now() })
+	st.health.afterFunc = func(d time.Duration, f func()) *time.Timer { return st.afterFunc(d, f) }
 	st.pacing = newStackPacing(func() time.Time { return st.now() }, &st.health.pacingRefused)
 	st.highRiskBetas = newHighRiskBetaTracker()
 	st.excludeBetas = newExcludeBetaTracker()
@@ -153,6 +154,8 @@ type stackAccount struct {
 	credGen        uint64
 	proxyID        *string
 	spec           *egressSpec
+	// models are the upstream models the panel gives the account, nil when the row names none (stack_proxy_rest.go).
+	models         []string
 	maxConcurrency uint64
 	windows        []stackAccountWindow
 	// clients is the account's client limit, and routeClients those of the routes that have their own (stack_clients.go).
@@ -300,11 +303,21 @@ func (st *stack) setAccounts(version, push uint64, accounts map[string]stackAcco
 	st.accountsSet = true
 	// S40: a new credential clears the entries that say so, in the same step as the table, so no answer of the old
 	// credential can set an entry between the two. Pacing updates configured limits while preserving active counters.
-	effects := st.health.tableChanged(accountHashes(accounts), accountCredGens(accounts))
+	effects := st.health.tableChanged(accounts)
 	st.pacing.tableChanged(accounts)
 	st.mu.Unlock()
 	st.health.dispatchAuthEffects(effects)
 	return true
+}
+
+// forgetAccountsLocked empties the account table once the KMS lease ended, and the rows the health keeps of it (the proxies'
+// settings among them) with it. Called under st.mu; h.mu is a leaf lock.
+func (st *stack) forgetAccountsLocked() {
+	if len(st.accounts) == 0 {
+		return
+	}
+	st.accounts = map[string]stackAccount{}
+	st.health.forgetTable()
 }
 
 // leaseEnded reports whether the KMS lease has ended at now, emptying the account table under st.mu when it has.
@@ -312,9 +325,7 @@ func (st *stack) leaseEnded() bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.lease.ended(st.now()) {
-		if len(st.accounts) > 0 {
-			st.accounts = map[string]stackAccount{}
-		}
+		st.forgetAccountsLocked()
 		return true
 	}
 	return false
@@ -340,9 +351,7 @@ func (st *stack) account(credential string) (stackAccount, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.lease.ended(st.now()) {
-		if len(st.accounts) > 0 {
-			st.accounts = map[string]stackAccount{}
-		}
+		st.forgetAccountsLocked()
 		return stackAccount{}, false
 	}
 	account, ok := st.accounts[credential]

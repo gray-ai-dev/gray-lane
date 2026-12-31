@@ -10,6 +10,7 @@ import type { Json } from "@gray/json";
 import { PEER_GATE_REFUSED } from "@gray/lane-wire";
 import { AnswerBytes, requestsImages } from "@gray/limits";
 import { AnswerEnd, GeminiRefusal, type PartialProducedUsage, type ResponseBillingMeta, type Settlement, StreamBillingObserver, chargedAtLimit, checkOutputHardLimit, checkOutputLimit } from "@gray/protocol";
+import { ReasoningWatch } from "@gray/protocol/reasoning-signal";
 import type { StreamStage } from "@gray/translation";
 import { AnswerRelay } from "../answer.ts";
 import { ClientStream, afterClientLeftDrainMs, platformTimers } from "../client.ts";
@@ -35,7 +36,7 @@ import type { Answering, Attempt, Dispatch, PrimeResult, Sent, Uncommitted } fro
 import { binding, laneBindState, settledContinuationBounds } from "./zdr.ts";
 import { laneCodexRoute } from "./lane-attempt.ts";
 import { type StackPeerRun, stackCut } from "./stack-peer.ts";
-import { classifyContext, committedFailureEvidence, endAttempt, lateChecks, leftDetail, noteAgentRefusal, recordPastOutputLimit } from "./attempt.ts";
+import { classifyContext, committedFailureEvidence, endAttempt, lateChecks, leftDetail, noteAgentRefusal, recordPastOutputLimit, settleAmbiguousForbiddens } from "./attempt.ts";
 import { answerLimitCut, endStream, errorFrameOf, failedBeforeBytes, heldLimitAlert, told, type StreamRun } from "./stream.ts";
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
 import { droppedNull, errorResponse, inspected, record } from "./record.ts";
@@ -143,6 +144,7 @@ export function streamFailure(run: AnswerRun, a: Answering, attempt: Attempt, fa
  * next model the customer listed may replace (`errorResponse`).
  */
 export function fail(run: AnswerRun, error: ApiError, reason: string, attempt: Attempt | null, received: number, failed = false, handedOn = false): Sent {
+  settleAmbiguousForbiddens(run);
   if (run.lane !== null && !run.admitting.bridgePreWarned) {
     if (
       warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.admitting.bridgePreExtraMs, run.admitting.admission, {
@@ -267,6 +269,8 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
   const calls = new ToolCallNames();
   run.facts.toolCalls = 0;
   run.facts.toolNames = calls.names;
+  const reasoning = new ReasoningWatch();
+  run.facts.responseReasoning = false;
   // The upstream's stop reasons, read from its events for an end that is the chain's failure (`settle`).
   const answerEnd = new AnswerEnd(a.protocol);
   const billingObserver = new StreamBillingObserver(a.protocol, run.settlement.pricingFeatures);
@@ -343,6 +347,8 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
           fillOutput: attempt.peer === undefined && laneCodexRoute(run, route.record),
           onEvents: (events) => {
             billingObserver.observe(events);
+            reasoning.observe(events);
+            if (reasoning.shown) run.facts.responseReasoning = true;
             if (run.traffic !== null) attempt.evidence?.observeEvents(events);
             for (const event of events) {
               if (event.type === "native") answerEnd.observe(event.payload);
@@ -367,18 +373,23 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
   // stream ends as an answer the entry's own gate refused (relay.ts `drain`), `upstream_trust_policy_rejected`
   // (the route's `invalid_response`, the request trust-rejected), and not as the upstream's broken stream.
   let laneCode: ReturnType<typeof laneFaultCode> = null;
+  // A limit of Gray's own on the stack VM (`end.own_limit`) leaves the client's ending and the release as they are, and
+  // counts against no route.
   let gateCut = false;
+  let ownLimit = false;
   if (relayed.kind === "failed" && laneCode === null && attempt.peer !== undefined && relayed.code === "upstream_stream_interrupted") {
     const peerEnd = await attempt.peer.endWithin(clock() + PEER_END_WAIT_MS);
     const verdict = peerEndVerdict(attempt.peer.trace?.calls.at(-1)?.fault ?? null, peerEnd);
     laneCode = verdict.kind === "lane" ? verdict.code : null;
     gateCut = verdict.kind === "gate";
+    ownLimit = verdict.kind === "own_limit";
   }
   if (gateCut) run.answer.trustRejected = true;
   const end: StreamEnd =
     relayed.kind !== "failed" ? relayed
     : laneCode !== null ? { ...relayed, code: laneCode, reason: laneCode }
     : gateCut ? { ...relayed, code: PEER_GATE_REFUSED, reason: PEER_GATE_REFUSED, supplierFailure: "invalid_response" }
+    : ownLimit ? { ...relayed, supplierFailure: null }
     : relayed;
   // The answer's checks as the relay read them once the stream ended and its end went out.
   attempt.checks = end.checks;

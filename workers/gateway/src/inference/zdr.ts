@@ -10,12 +10,15 @@ import type { BilledInput } from "@gray/holds";
 import { type Json, type JsonObject, asStr, get, isObject, toJsonString } from "@gray/json";
 import { type CanonicalRequest, PromptUnits, type Protocol, billedTokens, estimateCanonicalRequestInputTokens, parseRequest, responsesOutputTextBytes, tokensFromUtf8Bytes } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
+import { NOT_SENT } from "../confidential.ts";
 import { continuationBody, type ParsedRequest } from "../parse.ts";
 import type { ChunkTap } from "../relay.ts";
 import type { KeyRecord, RouteRecord } from "../snapshot.ts";
 import { continuesEarlierResponse, laneContinuationConversation, laneContinuationSealed, laneContinuationUnrecorded, laneSafeLog } from "../lane/hooks.ts";
-import { ExpandedBodyTooLargeError, ResponsesStateTap, SEALED_PAYLOAD_VERSION, expandZeroRetentionContinuation, isInvalidEncryptedContentError, isUnsupportedIncludeEncryptedReasoningError, newContinuationAffinityId, normalizeResponsesInput, openContinuationState, routeEnforcesStoreFalse, sealContinuationState, shouldAddEncryptedReasoningInclude, type CapturedResponsesReply, type ExpandZeroRetentionResult, type SealedResponseState } from "../lane/responses-continuation.ts";
-import { laneRawBodyCap, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
+import { CONFIDENTIAL_SEALED_PAYLOAD_VERSION, ExpandedBodyTooLargeError, ResponsesStateTap, SEALED_PAYLOAD_VERSION, expandZeroRetentionContinuation, isInvalidEncryptedContentError, isUnsupportedIncludeEncryptedReasoningError, newContinuationAffinityId, normalizeResponsesInput, openContinuationStateDetailed, routeEnforcesStoreFalse, sealContinuationState, shouldAddEncryptedReasoningInclude, type CapturedResponsesReply, type ExpandZeroRetentionResult, type OpenContinuationResult, type SealedItemState, type SealedResponseState } from "../lane/responses-continuation.ts";
+import { holdJsonParsed, type JsonBodyRefusal, JSON_VALUE_PARSED_BYTES, laneRawBodyCap, LARGE_BODY_RETRY_AFTER_SECONDS, STACK_BODY_MAX_BYTES } from "../lane/body-limits.ts";
+import { warnJsonBodyRejected } from "../lane/bridge-budgets.ts";
+import { jsonTextValues, JsonValueCount, REQUEST_TREES } from "../lane/json-values.ts";
 import { pauseMs } from "../lane/bridge-budgets.ts";
 import type { Attempt, Answering } from "./types.ts";
 import { type StackRoutesRun, entryPeers, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
@@ -174,13 +177,68 @@ export function translationSourceForLane(
 }
 
 /**
+ * 400 when an ordinary request tries to continue a stored response or item that was sealed under
+ * `confidential: true` (refused before any credit hold or upstream call).
+ */
+export function laneConfidentialContinuationRequired(kind: "response" | "item"): ApiError {
+  const subject = kind === "item" ? "This referenced item" : "This response";
+  return new ApiError(400, "lane_continuation_unsupported").withMessage(
+    `${subject} was created with confidential serving and can only be continued with confidential serving enabled (for example, the \`:confidential\` suffix or \`provider: { confidential: true }\`). ${NOT_SENT}`,
+  );
+}
+
+/**
+ * 400 when a sealed continuation blob carries an unreadable confidential mark or unsupported payload
+ * version: refused fail-closed, never downgraded to ordinary.
+ */
+export function laneConfidentialMarkUnreadable(): ApiError {
+  return new ApiError(400, "lane_continuation_unsupported").withMessage(
+    `The referenced continuation state carries an unreadable confidential mark and was refused. Send the full conversation instead. ${NOT_SENT}`,
+  );
+}
+
+/**
+ * Why an opened turn must not go on in this request; null when it may. Asked wherever a sealed turn is opened, so no
+ * text of a confidential turn reaches a request that did not ask for confidential serving. A turn nobody opens gives
+ * none out: its reference alone goes no further than the endpoint it is pinned to, which speaks no Responses.
+ */
+function sealedTurnRefusal(run: Pick<ZdrRun, "routing">, kind: "response" | "item", read: OpenContinuationResult): ApiError | null {
+  if (!read.ok) return read.reason === "invalid_confidential_mark" ? laneConfidentialMarkUnreadable() : null;
+  return read.state.confidential === true && !run.routing.preference.confidential ? laneConfidentialContinuationRequired(kind) : null;
+}
+
+/**
  * Result of attempting to decrypt all sealed `response` and `item` continuation references in `body` inside the
  * entry TEE before endpoint pinning restricts candidates to a single protocol or provider.
  */
 export type TryDecryptSealedResult =
   | { readonly kind: "all_resolved" }
   | { readonly kind: "too_large"; readonly error: ApiError }
+  | { readonly kind: "refused"; readonly error: ApiError }
   | { readonly kind: "incomplete"; readonly missingResponse: boolean; readonly missingItem: boolean };
+
+/**
+ * Room for the history a continuation opens, in the pool of held JSON's parsed size (lane/body-limits.ts): `admit` counts
+ * a state's JSON before it is parsed, `admitText` what the strings of the parsed state hold before they are. Both are
+ * false when it has none, and `refusal` says why. What an earlier opening of this request counted is given back first.
+ */
+function historyRoom(run: ZdrRun, workspaceId: string): { readonly refusal: () => ApiError | null; readonly admit: (json: Uint8Array) => boolean; readonly admitText: (state: Json) => boolean } {
+  const share = run.answerShare;
+  const onReject = (reason: JsonBodyRefusal): void => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason);
+  let refusal = holdJsonParsed(share, Math.max(0, share.jsonParsedBytes - run.zdr.laneSealedParsedBytes), workspaceId);
+  run.zdr.laneSealedParsedBytes = 0;
+  const add = (values: number): boolean => {
+    const bytes = values * JSON_VALUE_PARSED_BYTES;
+    refusal = holdJsonParsed(share, share.jsonParsedBytes + bytes, workspaceId, undefined, onReject);
+    if (refusal === null) run.zdr.laneSealedParsedBytes += bytes;
+    return refusal === null;
+  };
+  return {
+    refusal: () => refusal,
+    admit: (json) => add(REQUEST_TREES * new JsonValueCount().push(json)),
+    admitText: (state) => add(jsonTextValues(state)),
+  };
+}
 
 /**
  * Attempts to decrypt every `response` and `item` continuation reference in `body` from `sealedHits`.
@@ -209,6 +267,7 @@ export async function tryDecryptSealedContinuation(
   let hasConversation = false;
   const now = run.deps.clock();
   let decryptedBytes = 0;
+  const room = historyRoom(run, workspaceId);
 
   for (const ref of refs) {
     if (ref.kind === "conversation") {
@@ -223,11 +282,24 @@ export async function tryDecryptSealedContinuation(
       if (ref.kind === "item") missingItem = true;
       continue;
     }
-    const opened = await openContinuationState(
+    const read = await openContinuationStateDetailed(
       lane.state.continuationKey,
       { workspaceId, kind: ref.kind, referenceHash: hashed.reference },
       hit.sealed,
+      room.admit,
     );
+    const opened = read.ok ? read.state : null;
+    if (room.refusal() !== null || (opened !== null && !room.admitText(opened as unknown as Json))) {
+      run.zdr.laneSealedResponses.clear();
+      run.zdr.laneSealedItems.clear();
+      return { kind: "too_large", error: room.refusal()! };
+    }
+    const refused = sealedTurnRefusal(run, ref.kind, read);
+    if (refused !== null) {
+      run.zdr.laneSealedResponses.clear();
+      run.zdr.laneSealedItems.clear();
+      return { kind: "refused", error: refused };
+    }
     if (opened === null) {
       lane.state.continuationCounters?.recordDecryptFailure();
       emitStructuredLog(
@@ -358,6 +430,7 @@ export async function laneDecryptSealedContinuation(
   const maxExpandedBytes =
     records.length > 0 ? Math.max(...records.map((r) => laneZdrBodyLimit(run, r))) : STACK_BODY_MAX_BYTES;
   let decryptedBytes = 0;
+  const room = historyRoom(run, workspaceId);
 
   for (const ref of refs) {
     if (ref.kind === "conversation") continue;
@@ -371,11 +444,24 @@ export async function laneDecryptSealedContinuation(
       if (ref.kind === "item") missingItemSealed = true;
       continue;
     }
-    const opened = await openContinuationState(
+    const read = await openContinuationStateDetailed(
       lane.state.continuationKey,
       { workspaceId, kind: ref.kind, referenceHash: hashed.reference },
       hit.sealed,
+      room.admit,
     );
+    const opened = read.ok ? read.state : null;
+    if (room.refusal() !== null || (opened !== null && !room.admitText(opened as unknown as Json))) {
+      run.zdr.laneSealedResponses.clear();
+      run.zdr.laneSealedItems.clear();
+      return { ok: false, error: room.refusal()! };
+    }
+    const refused = sealedTurnRefusal(run, ref.kind, read);
+    if (refused !== null) {
+      run.zdr.laneSealedResponses.clear();
+      run.zdr.laneSealedItems.clear();
+      return { ok: false, error: refused };
+    }
     if (opened === null) {
       if (recordCounters) {
         lane.state.continuationCounters?.recordDecryptFailure();
@@ -437,7 +523,7 @@ export async function laneDecryptSealedContinuation(
       ),
     };
   }
-  if (hasResponseRef && missingResponseSealed && !records.some((r) => stackRoute(run, r))) {
+  if (hasResponseRef && missingResponseSealed && (run.routing.preference.confidential || !records.some((r) => stackRoute(run, r)))) {
     return {
       ok: false,
       error: CONTINUATION_ERRORS.notFound().withMessage(
@@ -665,7 +751,8 @@ export async function laneBindState(
   if (lane === null || continuation === undefined) return;
   const workspace = run.caller.key!.workspaceId;
   const route = attempt.route.record;
-  const zeroRetention = laneZeroRetentionRoute(run, route) || (run.protocol === "open_ai_responses" && run.facts.translation !== null);
+  const confidential = run.routing.preference.confidential;
+  const zeroRetention = confidential || laneZeroRetentionRoute(run, route) || (run.protocol === "open_ai_responses" && run.facts.translation !== null);
   const references: BindReference[] = [];
   const bounds =
     captured.id !== null && options?.bounds !== undefined
@@ -714,12 +801,16 @@ export async function laneBindState(
   const remainingStateTtlMs = Math.min(CONTINUATION_STATE_TTL_MS, Math.floor(hardExpiresAtMs - now));
   const canSeal = !captured.overflow && remainingStateTtlMs > 0;
 
+  // Under confidential serving a turn that cannot be sealed is not stored at all: no bare reference to it is written,
+  // and the next turn is told to send the whole conversation.
+  const version = confidential ? { v: CONFIDENTIAL_SEALED_PAYLOAD_VERSION, confidential: true as const } : { v: SEALED_PAYLOAD_VERSION };
+  let responseBound = false;
   if (captured.id !== null) {
     let sealed: string | null = null;
     if (canSeal && bindState?.overflow !== true) {
       const refHash = (await hashedReference(workspace, { kind: "response", reference: captured.id })).reference;
       const payload: SealedResponseState = {
-        v: SEALED_PAYLOAD_VERSION,
+        ...version,
         kind: "response",
         items: [...effectiveInputs, ...captured.output],
         ...(effectiveInstructions === undefined ? {} : { instructions: effectiveInstructions }),
@@ -728,7 +819,10 @@ export async function laneBindState(
       };
       sealed = await sealContinuationState(key, { workspaceId: workspace, kind: "response", referenceHash: refHash }, payload);
     }
-    references.push(sealed === null ? { kind: "response", reference: captured.id } : { kind: "response", reference: captured.id, sealed });
+    if (sealed !== null || !confidential) {
+      references.push(sealed === null ? { kind: "response", reference: captured.id } : { kind: "response", reference: captured.id, sealed });
+      responseBound = true;
+    }
   }
 
   if (canSeal && captured.output.length > 0) {
@@ -739,14 +833,11 @@ export async function laneBindState(
       if (typeof itemId !== "string" || itemId.length === 0 || seen.has(itemId)) continue;
       seen.add(itemId);
       const refHash = (await hashedReference(workspace, { kind: "item", reference: itemId })).reference;
-      const sealed = await sealContinuationState(
-        key,
-        { workspaceId: workspace, kind: "item", referenceHash: refHash },
-        { v: SEALED_PAYLOAD_VERSION, kind: "item", item, affinityId, expiresAtMs: hardExpiresAtMs },
-      );
-      references.push(sealed === null ? { kind: "item", reference: itemId } : { kind: "item", reference: itemId, sealed });
+      const payload: SealedItemState = { ...version, kind: "item", item, affinityId, expiresAtMs: hardExpiresAtMs };
+      const sealed = await sealContinuationState(key, { workspaceId: workspace, kind: "item", referenceHash: refHash }, payload);
+      if (sealed !== null || !confidential) references.push(sealed === null ? { kind: "item", reference: itemId } : { kind: "item", reference: itemId, sealed });
     }
-  } else {
+  } else if (!confidential) {
     for (const itemId of captured.outputIds.slice(0, MAX_REPLY_ITEM_REFERENCES)) {
       references.push({ kind: "item", reference: itemId });
     }
@@ -759,10 +850,10 @@ export async function laneBindState(
       workspace,
       endpoint: route.endpointId,
       model: a.model,
-      reply: { id: captured.id },
+      reply: { id: responseBound ? captured.id : null },
       references,
       ...(canSeal ? { stateTtlMs: remainingStateTtlMs } : {}),
-      ...bounds,
+      ...(responseBound ? bounds : {}),
     },
     options,
   );

@@ -4,11 +4,12 @@ import { compareUtf8, get, type Json } from "@gray/json";
 import { LANE_PROTOCOLS } from "@gray/lane";
 import { type CanonicalRequest, type Protocol, endpointPath, hasMediaInput, isGeneration, reasoningRequested, structured } from "@gray/protocol";
 import { protocolTitle } from "@gray/translation";
-import { type ChatCapField, laneServedKey, routeTakesTraffic } from "@gray/snapshot";
-import { PRESETS, type Preference } from "@gray/routing";
+import { type ChatCapField, laneServedKey, routeTakesTraffic, routeTierOf } from "@gray/snapshot";
+import { isNitroRouteTier, isPriorityRouteTier, type Preference } from "@gray/routing";
 import { awaitsMode, laneModel, tierAdmitted } from "./preference.ts";
 import { namesOnly, chatFor, type GatewaySnapshot, isVideoOfferRoutable, type ModeCapabilities, type RouteRecord, routeServes, takesTraffic } from "./snapshot.ts";
 import { listedIn, suggest } from "./catalog.ts";
+import { capable } from "./routes.ts";
 import { NO_TRANSLATION, type TranslationRules } from "./translate.ts";
 
 /**
@@ -23,6 +24,17 @@ import { NO_TRANSLATION, type TranslationRules } from "./translate.ts";
  */
 
 const NO_PROVIDER_RETRY_SECONDS = 60n;
+
+/**
+ * 503 `all_endpoints_in_recovery` for a request that needs what only auto-paused routes of the model proved. The model
+ * does support it, and a route comes back as soon as a check of Gray's passes, so the client is told to retry, after as
+ * long as `noProvider` says.
+ */
+function capabilityRecovering(): ApiError {
+  return new ApiError(503, "all_endpoints_in_recovery")
+    .withMessage("The provider route supporting the requested capability for this model is temporarily unavailable and cooling down before Gray retries it. Retry after the time in `retry-after`.")
+    .withRetryAfter(NO_PROVIDER_RETRY_SECONDS);
+}
 
 /** The generation APIs, in the order their paths are listed (model_resolution.rs `GENERATION`). */
 const GENERATION: readonly Protocol[] = ["open_ai_chat", "open_ai_responses", "anthropic_messages", "gemini"];
@@ -67,17 +79,38 @@ export function regionUnavailableError(model: string, region: string): ApiError 
 
 const quoted = (word: string) => `\`${word}\``;
 
+const NITRO_SUFFIX_PROTOCOLS: ReadonlySet<Protocol> = new Set(["open_ai_chat", "open_ai_responses", "anthropic_messages"]);
+const PRIORITY_SERVICE_TIER_PROTOCOLS: ReadonlySet<Protocol> = new Set(["open_ai_chat", "open_ai_responses"]);
+
 /**
  * 400 `routing_mode_required` for a model whose routes on the API called all have a tier (docs/utility-routing.md "Tiered
- * routes"), asked by a request that states no routing parameters and names none of those routes. Such a route serves only
- * a request that opts in, and any routing mode does; a retry without one cannot pass, so the answer is no 503.
+ * routes"), asked by a request that did not opt in via an eligible mechanism for the API and available tiers. A retry
+ * without opting in cannot pass, so the answer is no 503.
  */
-export function modeRequired(model: string): ApiError {
-  return new ApiError(400, "routing_mode_required")
-    .withMessage(
-      `The model \`${model}\` is only served when a routing mode is specified, and this request specifies none. Send a mode (${PRESETS.slice(0, -1).map(quoted).join(", ")}, or ${quoted(PRESETS.at(-1)!)}) in the \`x-gray-routing\` header, for example \`{"mode":"standard"}\`.`,
-    )
-    .withMeta("modes", [...PRESETS]);
+export function modeRequired(
+  model: string,
+  protocol?: Protocol,
+  routes?: readonly Pick<RouteRecord, "auth" | "tier" | "tag">[],
+): ApiError {
+  const canNitro =
+    (protocol === undefined || NITRO_SUFFIX_PROTOCOLS.has(protocol)) &&
+    (routes === undefined || routes.some((r) => isNitroRouteTier(routeTierOf(r))));
+  const canPriority =
+    (protocol === undefined || PRIORITY_SERVICE_TIER_PROTOCOLS.has(protocol)) &&
+    (routes === undefined || routes.some((r) => r.auth !== "lane_relay" && isPriorityRouteTier(routeTierOf(r))));
+  const options: string[] = [];
+  if (canNitro) options.push(`\`${model}:nitro\``);
+  if (canPriority) options.push('`service_tier: "priority"`');
+  options.push("the route's 64-character hex reference from GET /api/v1/catalog");
+  const how =
+    options.length === 1
+      ? options[0]!
+      : options.length === 2
+        ? `${options[0]} or ${options[1]}`
+        : `${options.slice(0, -1).join(", ")}, or ${options[options.length - 1]}`;
+  return new ApiError(400, "routing_mode_required").withMessage(
+    `The model \`${model}\` is only served on opt-in tiered routes. Opt in with ${how}.`,
+  );
 }
 
 function andList(items: readonly string[]): string {
@@ -312,7 +345,10 @@ function orList(items: readonly string[]): string {
  * `policy`: the operator's translation policy; an API it lets reach a served one is named as a path
  * the model can be called through, as one that serves it natively is. `preference`: the request's layered preference,
  * which tells a model left without a route only because the request named no routing mode (`modeRequired`); without
- * it that model's answer is `no_available_provider`.
+ * it that model's answer is `no_available_provider`. `pausedServes`: whether an auto-paused route could serve this request
+ * once it is back (its client policy, preference and region; `reached`: whether it is on the API called or on one the
+ * rules translate to). A capability no live route proved, which such a route did, is answered as a pause
+ * (`capabilityRecovering`); without the predicate paused routes are not considered.
  */
 export function unrouted(
   snapshot: GatewaySnapshot,
@@ -322,9 +358,10 @@ export function unrouted(
   mediaUnknown: boolean,
   policy?: TranslationRules,
   preference?: Preference,
-  laneVideoV25Wire: GatewayConfig["laneVideoV25Wire"] = "on",
+  laneVideoV25Wire: GatewayConfig["laneVideoV25Wire"] = "off",
   suggestFrom?: SuggestionScope,
   laneChatCap?: ChatCapPresence,
+  pausedServes?: (route: RouteRecord, reached: boolean) => boolean,
 ): ApiError {
   const model = request.model;
   // Whether Gray's confidential VM serves the model on this API there (`laneModel`): a pause here says so, and a model
@@ -359,7 +396,21 @@ export function unrouted(
       ),
     ].sort(compareUtf8);
     const missing = missingCapability(model, protocol, here, request, mediaUnknown, elsewhere);
-    if (missing !== null) return missing;
+    if (missing !== null) {
+      // A route its model check holds is not auto-paused: no recovery check of live traffic brings it back.
+      const recovering =
+        pausedServes !== undefined &&
+        servingUnexpired.some(
+          (r) =>
+            r.availabilityDown === true &&
+            r.modelCheckHeld !== true &&
+            routeTakesTraffic(r.expiresAt, r.trafficUntil, nowMs) &&
+            isVideoOfferRoutable(r, { laneVideoV25Wire }) &&
+            capable(r, request, mediaUnknown) &&
+            pausedServes(r, reaches(r)),
+        );
+      return recovering ? capabilityRecovering() : missing;
+    }
     if (laneChatCap !== undefined) {
       const hasDownCompatible = servingUnexpired.some(
         (r) =>
@@ -376,7 +427,7 @@ export function unrouted(
     }
     // A mode would let a live route here serve, and no unexpired route here serves without one: a route the request may
     // use that is resting or out of traffic for now keeps the answer a pause.
-    if (preference !== undefined && here.some((r) => awaitsMode(preference, r)) && !unexpired.some((r) => reaches(r) && isVideoOfferRoutable(r, { laneVideoV25Wire }) && tierAdmitted(preference, r))) return modeRequired(model);
+    if (preference !== undefined && here.some((r) => awaitsMode(preference, r)) && !unexpired.some((r) => reaches(r) && isVideoOfferRoutable(r, { laneVideoV25Wire }) && tierAdmitted(preference, r))) return modeRequired(model, protocol, here);
     return noProvider(model, atLane);
   }
   // Its serving routes here have not expired, and every one is past its release traffic window or requires v2.5 wire

@@ -5,7 +5,7 @@ import { compareUtf8 } from "@gray/json";
 import { newRequestId } from "@gray/ledger-keys";
 import { type ClockTimers, within } from "@gray/snapshot";
 import { expiredKeyRefusal } from "./auth.ts";
-import { geminiModelValue, listedIn, openaiModelValue, publishedMaxOutput, reachable, suggest, type CatalogJson } from "./catalog.ts";
+import { geminiModelValue, listedIn, openaiCatalogEntries, openaiModelValue, publishedMaxOutput, suggest, type CatalogJson, type ConfidentialFides } from "./catalog.ts";
 import { authenticateCustomerEdge, authenticateOptionalCustomerEdge } from "./customer-edge-auth.ts";
 import type { GatewayEnv } from "./env.ts";
 import { originsOf } from "./hosts.ts";
@@ -108,6 +108,8 @@ export interface CatalogDeps {
    * (translate.ts `entryRules`). Absent: the main gateway's, by the operator's policy.
    */
   readonly lane?: boolean;
+  /** The confidential entry's `fides-cvm/v1` registry, for listing `:confidential` models on `/v1/models`. */
+  readonly fidesUpstreams?: ConfidentialFides;
   /**
    * Optional coupled clock + timers pair for deterministic tests (snapshot/key-check waits and rate-limit
    * buckets share one `now()` clock so timers can never be forwarded without their matching clock).
@@ -370,7 +372,8 @@ export async function serveCatalog(request: Request, route: CatalogRoute, path: 
         });
         if (auth.kind === "refused") throw auth.error;
         const models = auth.kind === "authorized" ? auth.key.models : null;
-        return listing(route, auth.snapshot, models, d.cfg, requestId, head, rulesFor(d, request), url, clock());
+        const confidential = d.lane === true && d.fidesUpstreams !== undefined ? { fides: d.fidesUpstreams } : undefined;
+        return listing(route, auth.snapshot, models, d.cfg, requestId, head, rulesFor(d, request), url, clock(), confidential);
       }
       case "gemini_models":
       case "gemini_model": {
@@ -556,6 +559,7 @@ function listing(
   rules: (snapshot: GatewaySnapshot) => TranslationRules,
   url: URL,
   nowMs: number,
+  confidential?: { readonly fides: ConfidentialFides },
 ): Response {
   const pagination = route.kind === "models" ? parseModelPagination(url) : null;
   if (snapshot === null) {
@@ -563,15 +567,17 @@ function listing(
     throw notListed(route.id, []);
   }
   const policy = rules(snapshot);
-  const models = listedIn(snapshot, policy, scope, null, nowMs, cfg.platformFeeBps);
+  const models = openaiCatalogEntries(snapshot, policy, scope, nowMs, cfg.platformFeeBps, confidential);
   const facts = snapshot.facts ?? {};
   // A model id is client text (`constructor` is a valid one): only the record's own entries count.
   // The output cap it publishes is the one a request that states none is sent with (`publishedMaxOutput`).
   const objectOf = (id: string) => {
-    const listed = models.get(id)!;
-    const known = Object.hasOwn(facts, id) ? facts[id]! : {};
-    const info = Object.hasOwn(snapshot.models, id) ? snapshot.models[id] : undefined;
-    return openaiModelValue(id, listed, { ...known, max_output_tokens: publishedMaxOutput(known, info, listed.routeOutputCap) }, reachable(policy, id, listed.protocols));
+    const entry = models.get(id)!;
+    const factsId = Object.hasOwn(facts, id) ? id : entry.factsId;
+    const infoId = Object.hasOwn(snapshot.models, id) ? id : entry.factsId;
+    const known = Object.hasOwn(facts, factsId) ? facts[factsId]! : {};
+    const info = Object.hasOwn(snapshot.models, infoId) ? snapshot.models[infoId] : undefined;
+    return openaiModelValue(id, entry.listed, { ...known, max_output_tokens: publishedMaxOutput(known, info, entry.listed.routeOutputCap) }, entry.apis);
   };
   if (route.kind === "models") {
     const page = paginateModelIds([...models.keys()], pagination!);

@@ -183,6 +183,19 @@ export interface DecodeOptions {
    */
   readonly acceptAnthropicThinkingDisplay?: boolean;
   /**
+   * Accept Anthropic Messages `thinking.display: "updates"` (interactive Claude Code 2.1.x), dropping it as
+   * `thinking_display` (`gray-lane-translation-v9`, live). `false` keeps `v2` to `v8` frozen (`v8` refuses `"updates"`
+   * with `translation_unsupported_value`; `v2` to `v7` refuse `thinking.display` with `translation_unsupported_feature`).
+   */
+  readonly acceptAnthropicThinkingDisplayUpdates?: boolean;
+  /**
+   * Accept Anthropic Messages top-level `safeguards` whose every entry is `{ type: "dangerous_tool_use",
+   * classifier_context: {...} }` (Claude Code's auto mode asking Anthropic's API to review tool calls), dropping it whole
+   * as `safeguards` (`gray-lane-translation-v9`, live). Another entry type or member stays refused. `false` keeps `v2` to
+   * `v8` frozen, refusing `safeguards` with `translation_unsupported_feature`.
+   */
+  readonly acceptAnthropicSafeguards?: boolean;
+  /**
    * Accept Anthropic Messages function-tool hints `defer_loading` and `eager_input_streaming` (`boolean | null`),
    * withholding unloaded `defer_loading: true` tools not referenced in history (`tool_reference` / `tool_use` / named
    * `tool_choice`) and dropping `defer_loading` / `eager_input_streaming` (`gray-lane-translation-v8`, live).
@@ -784,6 +797,20 @@ export function hasTranslationV8Features(from: Protocol, body: Json): boolean {
   return false;
 }
 
+/**
+ * Whether a request needs `gray-lane-translation-v9`, the lowest translation that writes it: v2 to v8 refuse every
+ * request this answers true for, and v9 writes the same bytes as v8 for every other one. True when `from` is
+ * `anthropic_messages` and top-level `thinking.display` is `"updates"` (v8 refuses `"updates"` with
+ * `translation_unsupported_value`; v2..v7 refuse any `thinking.display` key with `translation_unsupported_feature`), or
+ * a top-level `safeguards` is present (v2..v8 refuse it with `translation_unsupported_feature`).
+ */
+export function hasTranslationV9Features(from: Protocol, body: Json): boolean {
+  if (from !== "anthropic_messages" || !isObject(body)) return false;
+  if (present(get(body, "safeguards")) !== undefined) return true;
+  const thinking = present(get(body, "thinking"));
+  return isObject(thinking) && get(thinking, "display") === "updates";
+}
+
 /** `request`: decodes a client request of `protocol` into the IR, or throws a Refusal. */
 export function decodeRequest(protocol: Protocol, body: Json, pathModel: string | undefined, options?: DecodeOptions): Request {
   const o = obj(body, "body");
@@ -814,6 +841,8 @@ export function decodeRequest(protocol: Protocol, body: Json, pathModel: string 
     case "anthropic_messages":
       anthropic(o, req, options?.acceptMessagesContextManagement ?? true, options?.acceptStandaloneAnthropicEffort ?? true, {
         thinkingDisplay: options?.acceptAnthropicThinkingDisplay ?? true,
+        thinkingDisplayUpdates: options?.acceptAnthropicThinkingDisplayUpdates ?? true,
+        safeguards: options?.acceptAnthropicSafeguards ?? true,
         toolHints: options?.acceptAnthropicToolHints ?? true,
         systemMessages: options?.acceptAnthropicSystemMessages ?? true,
         toolUseCaller: options?.acceptAnthropicToolUseCaller ?? true,
@@ -1669,6 +1698,8 @@ const ANTHROPIC_BUILTIN_BLOCKS: readonly string[] = [
 
 interface AnthropicV8Options {
   readonly thinkingDisplay: boolean;
+  readonly thinkingDisplayUpdates: boolean;
+  readonly safeguards: boolean;
   readonly toolHints: boolean;
   readonly systemMessages: boolean;
   readonly toolUseCaller: boolean;
@@ -1797,7 +1828,8 @@ function anthropic(
                 const disp = present(get(t, "display"));
                 if (disp !== undefined) {
                   const d = text(disp, "thinking.display");
-                  if (d !== "summarized" && d !== "omitted") throw new Refusal(code.VALUE, "thinking.display");
+                  const allowed = d === "summarized" || d === "omitted" || (v8.thinkingDisplayUpdates && d === "updates");
+                  if (!allowed) throw new Refusal(code.VALUE, "thinking.display");
                   req.dropped.add("thinking_display");
                 }
                 continue;
@@ -1849,6 +1881,24 @@ function anthropic(
         if (v !== undefined) {
           if (!acceptContextManagement) throw feature(k);
           req.dropped.add("context_management");
+        }
+        break;
+      case "safeguards":
+        // Claude Code's auto mode asks Anthropic's API to review its tool calls. No other API runs that review, and a
+        // client that gets no review back asks the person before a call it cannot clear, so the member is named and
+        // none of it goes upstream, including the paths and settings in `classifier_context`. Only that known shape
+        // is dropped: another entry type or member is refused, since its meaning is not known here.
+        if (v !== undefined) {
+          if (!v8.safeguards) throw feature(k);
+          arr(v, k).forEach((entry, i) => {
+            const e = obj(entry, `${k}[${i}]`);
+            for (const key of sortedKeys(e)) {
+              if (key !== "type" && key !== "classifier_context") throw feature(`${k}[${i}].${key}`);
+            }
+            if (text(get(e, "type"), `${k}[${i}].type`) !== "dangerous_tool_use") throw new Refusal(code.VALUE, `${k}[${i}].type`);
+            obj(get(e, "classifier_context"), `${k}[${i}].classifier_context`);
+          });
+          req.dropped.add("safeguards");
         }
         break;
       default:
