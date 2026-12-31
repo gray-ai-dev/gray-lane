@@ -2211,6 +2211,32 @@ export function superviseClientFront({ start, now = defaultMonoNow, sleep = defa
   };
 }
 
+/** The least total memory of a machine whose entry may have the wide limits of large bodies: `tdx.large` has 8 GiB, `tdx.medium` 4. */
+export const WIDE_BODIES_MEMORY_BYTES = 7 * 1024 ** 3;
+
+/** The machine's total memory in bytes, as /proc/meminfo has it (a container sees the machine's own), or why it was not read. */
+export function machineMemory(readMeminfo = () => readFileSync("/proc/meminfo", "utf8")) {
+  try {
+    const kb = /^MemTotal:\s+(\d+) kB$/m.exec(readMeminfo())?.[1];
+    return kb === undefined ? "/proc/meminfo names no MemTotal" : Number(kb) * 1024;
+  } catch (thrown) {
+    return `/proc/meminfo was not read (${thrown?.code ?? thrown})`;
+  }
+}
+
+/**
+ * Why a machine of `memory` (`machineMemory`) must not start with the compose's limits of large bodies, or null: those above
+ * the defaults (4 bodies above 4 MiB, 128 MiB of JSON; workers/gateway/src/lane/body-limits.ts) need
+ * WIDE_BODIES_MEMORY_BYTES.
+ */
+export function wideBodiesProblem(env, memory) {
+  const above = [["LANE_LARGE_BODY_MAX_CONCURRENT", 4], ["LANE_JSON_HELD_MAX_BYTES", 128 * 1024 ** 2], ["LANE_JSON_PARSED_HELD_MAX_BYTES", 160 * 1024 ** 2]]
+    .filter(([name, most]) => (env[name] ?? "") !== "" && !(Number(env[name]) <= most))
+    .map(([name]) => `${name} ${env[name]}`);
+  if (above.length === 0 || memory >= WIDE_BODIES_MEMORY_BYTES) return null;
+  return `${above.join(", ")}: limits of large bodies above the defaults need a machine with ${WIDE_BODIES_MEMORY_BYTES} bytes of memory (tdx.large); ${typeof memory === "number" ? `this one has ${memory}` : memory}`;
+}
+
 /**
  * Render workerd's boot config and start workerd. Exported so the deploy-tee tests run the real
  * entrypoint in-process (D95): the CLI wrapper below supplies the process defaults and owns the
@@ -2237,7 +2263,12 @@ export async function main({
   vaultDir = VAULT_DIR,
   acmeTimeoutMs = undefined,
   acmeKillGraceMs = ACME_KILL_GRACE_MS,
+  readMeminfo = undefined,
 } = {}) {
+  const memory = machineMemory(readMeminfo);
+  log(`lane: machine memory: ${typeof memory === "number" ? `${memory} bytes` : memory}`);
+  const tooSmall = wideBodiesProblem(env, memory);
+  if (tooSmall !== null) fail(tooSmall);
   const templatePath = env.LANE_TEMPLATE ?? "/srv/lane/config.capnp";
   // D63: the rendered config carries the bridge seed, so it lives on the lane-only /run/lane tmpfs,
   // never on the /run/gray volume the egress sidecar also mounts.
@@ -2278,7 +2309,9 @@ export async function main({
   const api = apiForwardLayout(env, stack);
   const peers = peerLayout(env, stack);
   const peerlink = peerlinkLayout(env, stack);
-  if (stack !== null && (env.LANE_LARGE_BODY_MAX_CONCURRENT ?? "") !== "") fail("LANE_LARGE_BODY_MAX_CONCURRENT is an entry's setting, never set in the relay-stack layout");
+  for (const name of ["LANE_LARGE_BODY_MAX_CONCURRENT", "LANE_JSON_HELD_MAX_BYTES", "LANE_JSON_PARSED_HELD_MAX_BYTES"]) {
+    if (stack !== null && (env[name] ?? "") !== "") fail(`${name} is an entry's setting, never set in the relay-stack layout`);
+  }
   const kmsLease = kmsLeaseLayout(env, stack);
   // P2c-2: the lease's tunables are read before anything runs, so a bad value stops the boot here (kmsLeaseSettings).
   let kmsLeaseTuning = null;
@@ -2372,9 +2405,12 @@ export async function main({
     // Optional tier-B raw body cap: defaults to BODY_PARSE_MAX_BYTES when unset so existing composes
     // without BODY_RAW_MAX_BYTES keep their exact effective cap and @gray/config cross-check invariant.
     BODY_RAW_MAX_BYTES: fromEnvironment(env, "BODY_RAW_MAX_BYTES", bodyParseMaxBytes),
-    // The entry's compose literal: the bodies above 4 MiB it holds at once. No default here: an empty binding is unset to
-    // the lane, which then keeps 4 (neither compose names it) and refuses a value outside 1..64 at boot.
+    // The entry's compose literals (app-compose.mjs --lane-large-bodies): the bodies above 4 MiB it holds at once, and its
+    // pools of held JSON. No default here: an empty binding is unset to the lane, which then keeps its own and refuses at
+    // boot a value outside its bounds, or three that do not fit together.
     LANE_LARGE_BODY_MAX_CONCURRENT: env.LANE_LARGE_BODY_MAX_CONCURRENT ?? "",
+    LANE_JSON_HELD_MAX_BYTES: env.LANE_JSON_HELD_MAX_BYTES ?? "",
+    LANE_JSON_PARSED_HELD_MAX_BYTES: env.LANE_JSON_PARSED_HELD_MAX_BYTES ?? "",
     LANE_POLICY_STEP_MS: fromEnvironment(env, "LANE_POLICY_STEP_MS", "1500"),
     // D128: the compose literals (D128': the build box's measurement). No default here: an empty
     // binding is unset to `@gray/config`, which then takes each row's own default and refuses a value

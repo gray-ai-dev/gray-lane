@@ -247,6 +247,9 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
  *
  * To a `fides-cvm/v1` upstream the translation is always declared as `gray-lane-translation-v10`, whose policy alone
  * allows the workspace's salt on the translated body, and the salt goes in last, as on a native one (`fidesForward`).
+ *
+ * A large body takes three turns (heavy-step.ts): choosing the translation, the replay, and Gray's own bytes with the
+ * comparison. Between them only bytes are held, no parsed body, and one that began goes before those that did not.
  */
 export async function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Uint8Array, o: Dispatch, fides?: FidesTarget, signal?: AbortSignal): Promise<Forwarded> {
   const t = run.facts.translation!;
@@ -257,39 +260,17 @@ export async function laneTranslatedFor(run: BodyLimitsRun, route: Route, receiv
   const cached = run.laneRelays.laneForwarded.get(key);
   if (cached !== undefined) return cached;
   if (!(await heavyTurn(run, "compose", signal))) return leftUncomposed();
-  let client: Json;
-  try {
-    client = readSerdeBytes(baseBytes).value;
-  } catch {
-    return { ok: false, error: new ApiError(400, "invalid_json") };
-  }
-  const before: GrayRewriteOp[] = [];
-  // A body that lists `models` and names no `model` was translated as a request for the model it is served as
-  // (`takeModels` gives it the first listed one, `forModel` a later one). The replay starts from the client's bytes, so
-  // Gray declares that model first, as the untranslated lane path does (plan.ts `planOps`); without it the replay's
-  // decoder refuses a models-only body or uses a client-tagged model name that can change model-dependent encoding.
-  if (t.client !== "gemini" && isObject(client)) {
-    if (!Object.hasOwn(client, "model")) before.push({ op: "insert_member", path: "/model", value: o.canonical.model });
-    else if (client.model !== o.canonical.model) before.push({ op: "set_member", path: "/model", value: o.canonical.model });
-  }
-  if (o.parsed.strip && isObject(client) && Object.hasOwn(client, "models")) before.push({ op: "remove_member", path: "/models" });
-  if (run.routing.stripProvider && isObject(client) && Object.hasOwn(client, "provider")) before.push({ op: "remove_member", path: "/provider" });
-  // On confidential entry with TEE sealed continuation enabled, an explicit Responses `store: true` is normalized via
-  // the published `gray-lane-rewrites-v1` `set_member /store false` op before translation so `@gray/protocol`
-  // translates cleanly while the entry TEE seals conversation state for follow-up `previous_response_id` turns.
-  if (t.client === "open_ai_responses" && run.lane?.continuation !== undefined && isObject(client) && get(client, "store") === true) {
-    before.push({ op: "set_member", path: "/store", value: false });
-  }
+  const chosen = translationChosen(run, t, baseBytes, o, fides !== undefined);
+  if (chosen === null) return { ok: false, error: new ApiError(400, "invalid_json") };
+  const { before, id: translationId, policy: translationPolicy } = chosen;
   const named: GrayRewriteOp[] = t.upstream === "gemini" ? [] : [{ op: Object.hasOwn(t.body, "model") ? "set_member" : "insert_member", path: "/model", value: model }];
   const forward = fides === undefined ? null : fidesForward({ protocol: t.upstream, routeId: fides.routeId, body: t.body, ops: named, scope: fides.scope });
   if (forward !== null && !forward.ok) return { ok: false, error: fidesRefused(forward.reason) };
   const after = forward === null ? named : forward.ops;
-  const { id: translationId, policy: translationPolicy } =
-    fides !== undefined
-      ? { id: GRAY_LANE_TRANSLATION_V10_ID, policy: GRAY_LANE_TRANSLATION_V10 }
-      : translationPolicyForRequest(t.client as TranslatedApi, t.upstream as TranslatedApi, client, o.canonical.model, run.facts.translationCap ?? undefined);
   const spec = { endpoint: run.path, from: t.client as TranslatedApi, to: t.upstream as TranslatedApi, declaredIn: translationId, ...(run.facts.translationCap === null ? {} : { outputCap: run.facts.translationCap }) };
-  const replayed = translatedForwarded(baseBytes, spec, before, after, t.dropped);
+  if (!(await heavyTurn(run, "compose", signal, true))) return leftUncomposed();
+  const replayed = replayedBy(translatedForwarded(baseBytes, spec, before, after, t.dropped));
+  if (!(await heavyTurn(run, "compose", signal, true))) return leftUncomposed();
   const own = after.length === 0 ? { ok: true as const, forwarded: t.upstreamBytes() } : applyDeclaredChanges(t.upstreamBytes(), t.upstream as LaneProtocol, { grayOps: after, appends: [], policy: translationPolicy });
   let forwarded: Forwarded;
   if (replayed.ok && own.ok && bytesEqual(replayed.forwarded, own.forwarded)) {
@@ -317,6 +298,45 @@ export async function laneTranslatedFor(run: BodyLimitsRun, route: Route, receiv
   }
   run.laneRelays.laneForwarded.set(key, forwarded);
   return forwarded;
+}
+
+/**
+ * What the client's bytes decide for `laneTranslatedFor`: the ops Gray declares before the translation, and the
+ * translation; null when they are not JSON. The parsed body is let go with the return, before the next turn is waited for.
+ */
+function translationChosen(run: BodyLimitsRun, t: NonNullable<BodyLimitsRun["facts"]["translation"]>, baseBytes: Uint8Array, o: Dispatch, attested: boolean): ({ readonly before: readonly GrayRewriteOp[] } & ReturnType<typeof translationPolicyForRequest>) | null {
+  let client: Json;
+  try {
+    client = readSerdeBytes(baseBytes).value;
+  } catch {
+    return null;
+  }
+  const before: GrayRewriteOp[] = [];
+  // A body that lists `models` and names no `model` was translated as a request for the model it is served as
+  // (`takeModels` gives it the first listed one, `forModel` a later one). The replay starts from the client's bytes, so
+  // Gray declares that model first, as the untranslated lane path does (plan.ts `planOps`); without it the replay's
+  // decoder refuses a models-only body or uses a client-tagged model name that can change model-dependent encoding.
+  if (t.client !== "gemini" && isObject(client)) {
+    if (!Object.hasOwn(client, "model")) before.push({ op: "insert_member", path: "/model", value: o.canonical.model });
+    else if (client.model !== o.canonical.model) before.push({ op: "set_member", path: "/model", value: o.canonical.model });
+  }
+  if (o.parsed.strip && isObject(client) && Object.hasOwn(client, "models")) before.push({ op: "remove_member", path: "/models" });
+  if (run.routing.stripProvider && isObject(client) && Object.hasOwn(client, "provider")) before.push({ op: "remove_member", path: "/provider" });
+  // On confidential entry with TEE sealed continuation enabled, an explicit Responses `store: true` is normalized via
+  // the published `gray-lane-rewrites-v1` `set_member /store false` op before translation so `@gray/protocol`
+  // translates cleanly while the entry TEE seals conversation state for follow-up `previous_response_id` turns.
+  if (t.client === "open_ai_responses" && run.lane?.continuation !== undefined && isObject(client) && get(client, "store") === true) {
+    before.push({ op: "set_member", path: "/store", value: false });
+  }
+  const chosen = attested
+    ? { id: GRAY_LANE_TRANSLATION_V10_ID, policy: GRAY_LANE_TRANSLATION_V10 }
+    : translationPolicyForRequest(t.client as TranslatedApi, t.upstream as TranslatedApi, client, o.canonical.model, run.facts.translationCap ?? undefined);
+  return { before, ...chosen };
+}
+
+/** What is held of a replay while the next turn is waited for: not the translation's own bytes, which are as many again. */
+function replayedBy(made: ReturnType<typeof translatedForwarded>) {
+  return made.ok ? { ok: true as const, forwarded: made.forwarded, events: made.events } : { ok: false as const };
 }
 
 /** What a fides attempt adds to the key of its composed bytes: they carry its route's salt, made of these. */

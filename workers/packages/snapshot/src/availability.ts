@@ -171,9 +171,164 @@ export const ROUTE_AVAILABILITY_SQL =
 const HOUR_MS = 3_600_000;
 const RELAY_4XX_KEY = /^4\d\d$/;
 
+/**
+ * Number of prior whole UTC hours queried fresh alongside the current UTC hour (`[H-4..H]`, 5 hours out of 168).
+ * `route_performance_hours.hour_ms` is bucketed by request `created_ms`, so keeping a 4-hour live tail covers
+ * long-running streaming completions, `request-index` queue retries, and 2-hour correlation-cap windows with
+ * wide margin while cutting steady-state `ROUTE_AVAILABILITY_SQL` scans by ~33.6x (~97%).
+ */
+export const ROUTE_AVAILABILITY_LIVE_TAIL_HOURS = 4;
+
+/** Start of the UTC hour (Unix ms) containing `nowMs` (matches `availabilityWindowStart`). */
+export function availabilityHourStart(nowMs: number): number {
+  return Math.floor(nowMs / HOUR_MS) * HOUR_MS;
+}
+
 /** First hour (Unix ms) of the live availability window at `nowMs` (matches `uptimeWindowStart`). */
 export function availabilityWindowStart(nowMs: number): number {
-  return nowMs - (nowMs % HOUR_MS) + HOUR_MS - ROUTE_AVAILABILITY_WINDOW_HOURS * HOUR_MS;
+  return availabilityHourStart(nowMs) + HOUR_MS - ROUTE_AVAILABILITY_WINDOW_HOURS * HOUR_MS;
+}
+
+/** First hour (Unix ms) re-queried on steady-state incremental ticks (`[H-4..H]`). */
+export function availabilityLiveTailStart(nowMs: number): number {
+  return Math.max(availabilityWindowStart(nowMs), availabilityHourStart(nowMs) - ROUTE_AVAILABILITY_LIVE_TAIL_HOURS * HOUR_MS);
+}
+
+/**
+ * In-memory cache of closed historical `route_performance_hours` rows (`[windowStart, cutoffHour)`) keyed by
+ * `endpointId`, held by `ConfigDO` and `MaintenanceDO` across ticks. Reset and reloaded in full on cold start,
+ * UTC hour rollover, or backward clock shift across an hour boundary so closed hours evict strictly at 168h
+ * and retired endpoints never accumulate. `generation` fences overlapping async reads (e.g. a timed-out scan
+ * still in flight across a UTC hour rollover) so a stale completion never clobbers a newer hour's cache.
+ */
+export interface RouteAvailabilityHourCache {
+  currentHourStart: number | null;
+  generation: number;
+  readonly closedByEndpoint: Map<string, readonly RouteAvailabilityHour[]>;
+}
+
+export function createRouteAvailabilityHourCache(): RouteAvailabilityHourCache {
+  return {
+    currentHourStart: null,
+    generation: 0,
+    closedByEndpoint: new Map(),
+  };
+}
+
+function groupClosedHoursByEndpoint(
+  endpointIds: readonly string[],
+  rows: readonly RouteAvailabilityHour[],
+  windowStart: number,
+  cutoffHour: number,
+): Map<string, RouteAvailabilityHour[]> {
+  const grouped = new Map<string, RouteAvailabilityHour[]>();
+  for (const id of endpointIds) grouped.set(id, []);
+  for (const row of rows) {
+    if (row.hourMs < windowStart || row.hourMs >= cutoffHour) continue;
+    const list = grouped.get(row.endpointId);
+    if (list !== undefined) list.push(row);
+  }
+  return grouped;
+}
+
+/**
+ * Reads `RouteAvailabilityHour` rows over `[availabilityWindowStart(nowMs), ∞)` using `cache` so steady-state
+ * ticks only query the live tail (`hour_ms >= availabilityLiveTailStart(nowMs)`, 5 hours `[H-4..H]`) while closed historical
+ * hours (`[windowStart, cutoffHour)`) are served from memory. Returns the exact disjoint union `closed ∪ live`.
+ *
+ * Concurrency & failure safety:
+ * - Closed-hour entries needed by a steady-state call are snapshotted BEFORE any `await`, so an overlapping
+ *   UTC hour rollover can never cause a call's return value to mix old live-tail rows with new closed-hour entries.
+ * - After every `await`, cache write-backs check `cache.currentHourStart` and `cache.generation` so a stale
+ *   in-flight read never overwrites a newer hour's closed entries, and transient errors never poison the cache.
+ */
+export async function readRouteAvailabilityHoursWithCache(
+  endpointIds: readonly string[],
+  nowMs: number,
+  cache: RouteAvailabilityHourCache | undefined,
+  queryHours: (ids: readonly string[], sinceHourMs: number) => Promise<readonly RouteAvailabilityHour[]>,
+): Promise<RouteAvailabilityHour[]> {
+  if (endpointIds.length === 0) return [];
+  const uniqueIds = [...new Set(endpointIds)];
+  const windowStart = availabilityWindowStart(nowMs);
+  if (cache === undefined) {
+    return (await queryHours(uniqueIds, windowStart)).filter((r) => r.hourMs >= windowStart);
+  }
+  const hourStart = availabilityHourStart(nowMs);
+  const cutoffHour = availabilityLiveTailStart(nowMs);
+
+  // Cold start, UTC hour rollover, or backward clock jump across an hour boundary: reload the full 168h window
+  // and rebuild `closedByEndpoint` so hours older than 168h and retired endpoints are evicted cleanly.
+  if (cache.currentHourStart !== hourStart) {
+    const observedHourStart = cache.currentHourStart;
+    const observedGen = cache.generation;
+    const fullRows = await queryHours(uniqueIds, windowStart);
+    const grouped = groupClosedHoursByEndpoint(uniqueIds, fullRows, windowStart, cutoffHour);
+    if (cache.generation === observedGen && cache.currentHourStart === observedHourStart) {
+      // Uncontested transition (includes cold start, forward rollover, or sequential backward clock jump).
+      cache.closedByEndpoint.clear();
+      cache.currentHourStart = hourStart;
+      cache.generation += 1;
+      for (const [id, list] of grouped) cache.closedByEndpoint.set(id, list);
+    } else if (cache.currentHourStart === hourStart) {
+      // Another concurrent call already rolled the cache to this exact `hourStart`: fill only missing endpoints
+      // without clearing endpoints populated by the sibling call.
+      for (const [id, list] of grouped) {
+        if (!cache.closedByEndpoint.has(id)) cache.closedByEndpoint.set(id, list);
+      }
+    } else if (cache.currentHourStart === null || hourStart > cache.currentHourStart) {
+      // A concurrent older-hour call committed while this strictly newer hour was in flight: newer hour wins.
+      cache.closedByEndpoint.clear();
+      cache.currentHourStart = hourStart;
+      cache.generation += 1;
+      for (const [id, list] of grouped) cache.closedByEndpoint.set(id, list);
+    }
+    // Otherwise another concurrent call rolled the cache to a strictly newer hour: discard stale write-back.
+    return fullRows.filter((r) => r.hourMs >= windowStart);
+  }
+
+  // Snapshot cached closed hours and cache generation BEFORE any await so an overlapping rollover cannot
+  // corrupt our local return value or let our stale write-back overwrite the new hour's cache.
+  const observedGen = cache.generation;
+  const missingIds: string[] = [];
+  const cachedIds: string[] = [];
+  const snapshotClosed = new Map<string, readonly RouteAvailabilityHour[]>();
+  for (const id of uniqueIds) {
+    const closed = cache.closedByEndpoint.get(id);
+    if (closed !== undefined) {
+      cachedIds.push(id);
+      snapshotClosed.set(id, closed);
+    } else {
+      missingIds.push(id);
+    }
+  }
+
+  let missingLive: RouteAvailabilityHour[] = [];
+  if (missingIds.length > 0) {
+    const missingRows = await queryHours(missingIds, windowStart);
+    const grouped = groupClosedHoursByEndpoint(missingIds, missingRows, windowStart, cutoffHour);
+    for (const [id, list] of grouped) snapshotClosed.set(id, list);
+    if (cache.currentHourStart === hourStart && cache.generation === observedGen) {
+      for (const [id, list] of grouped) cache.closedByEndpoint.set(id, list);
+    }
+    missingLive = missingRows.filter((r) => r.hourMs >= cutoffHour);
+  }
+
+  const cachedLive =
+    cachedIds.length > 0
+      ? (await queryHours(cachedIds, cutoffHour)).filter((r) => r.hourMs >= cutoffHour)
+      : [];
+
+  const out: RouteAvailabilityHour[] = [];
+  for (const id of uniqueIds) {
+    const closed = snapshotClosed.get(id);
+    if (closed !== undefined) {
+      for (const row of closed) out.push(row);
+    }
+  }
+  for (const row of missingLive) out.push(row);
+  for (const row of cachedLive) out.push(row);
+  return out;
 }
 
 /**

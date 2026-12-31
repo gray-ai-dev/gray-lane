@@ -125,8 +125,9 @@ export const LARGE_BODY_RETRY_AFTER_SECONDS = 2;
 
 /**
  * Maximum concurrent >4 MiB held JSON bodies per confidential entry CVM isolate, when the entry's compose sets no
- * `LANE_LARGE_BODY_MAX_CONCURRENT`, as deploy/tee/compose.yaml does not (app-compose.mjs holds egress to the same
- * number). A relay stack VM takes no such setting.
+ * `LANE_LARGE_BODY_MAX_CONCURRENT`, as deploy/tee/compose.yaml does not. An entry with wide limits sets 8
+ * (deploy/tee/app-compose.mjs `ENTRY_WIDE_BODIES`, which holds egress to the same number). A relay stack VM takes no such
+ * setting.
  */
 export const LANE_LARGE_BODY_MAX_CONCURRENT = 4;
 
@@ -351,12 +352,15 @@ export function entryFormOwnerMaxBytes(pooledBytes: number, formBytes: number): 
 }
 
 /**
- * Total concurrent in-flight JSON request body bytes an entry isolate holds: 128 MiB, the
- * `ENTRY_OTHER_BODY_BYTES` that `deploy/tee/app-compose.mjs` keeps at egress beside the 256 MiB multipart form pool.
- * Sized for a machine with 4 GiB and together with the pool of parsed size (LANE_JSON_PARSED_HELD_MAX_BYTES): raise
- * neither without a measurement on the machine that runs it.
+ * Total concurrent in-flight JSON request body bytes an entry isolate holds when its compose sets no
+ * `LANE_JSON_HELD_MAX_BYTES`: 128 MiB, the `ENTRY_OTHER_BODY_BYTES` that `deploy/tee/app-compose.mjs` keeps at egress beside
+ * the 256 MiB multipart form pool. Sized for a machine with 4 GiB and together with the pool of parsed size
+ * (LANE_JSON_PARSED_HELD_MAX_BYTES): raise neither without a measurement on the machine that runs it. An entry with wide limits
+ * sets 256 MiB and 320 MiB.
  */
 export const LANE_JSON_HELD_MAX_BYTES = 128 * 1024 * 1024;
+/** The most the setting may be; the least is the default. */
+export const LANE_JSON_HELD_MAX_BYTES_MAX = 512 * MIB;
 
 /**
  * Total concurrent in-flight JSON request body bytes a relay-stack VM isolate holds. What bounds it is egress's stack
@@ -390,6 +394,8 @@ export const LANE_JSON_LARGE_SHARE = 0.75;
  * it states from its start. deploy/tee/release (`largeBodyLineProblem`) reads this line.
  */
 export const LANE_JSON_AS_ARRIVED_BYTES = 128 * MIB;
+/** The least a pool above LANE_JSON_AS_ARRIVED_BYTES may be: the shares are made for one of this size or more. */
+export const LANE_JSON_SHARED_LEAST_BYTES = 256 * MIB;
 
 function laneJsonReserve(pooledBytes: number): JsonPoolReserve {
   return { bytes: Math.floor(pooledBytes * LANE_JSON_RESERVE_SHARE), ownerBytes: Math.floor(pooledBytes * LANE_JSON_RESERVE_OWNER_SHARE) };
@@ -415,12 +421,13 @@ function largeShareOf(bytes: number, unshared: number): number {
 export const JSON_VALUE_PARSED_BYTES = 48;
 
 /**
- * Parsed size of the JSON request bodies a lane isolate holds at once, beside the bound on their raw bytes: 160 MiB, about
- * 3.5 million values. The raw bound of the pool comes first for bodies with 43 bytes or more to a value, that of one
- * workspace with 39. Of 374 agent sessions counted (2026-12-24) nine in ten have 61 or more, one in a hundred less than 33, and none
+ * Parsed size of the JSON request bodies a lane isolate holds at once, beside the bound on their raw bytes, when its compose
+ * sets no `LANE_JSON_PARSED_HELD_MAX_BYTES`: 160 MiB, about 3.5 million values. The raw bound of the pool comes first for
+ * bodies with 43 bytes or more to a value, that of one workspace with 39. Of 374 agent sessions counted (2026-12-24) nine in ten have 61 or more, one in a hundred less than 33, and none
  * less than 26.
  */
 export const LANE_JSON_PARSED_HELD_MAX_BYTES = 160 * MIB;
+export const LANE_JSON_PARSED_HELD_MAX_BYTES_MAX = 640 * MIB;
 
 /** Parsed size of one JSON request body on the lane: 64 MiB, about 1.4 million values. More is a 413 before anything is parsed. */
 export const LANE_JSON_PARSED_MAX_BYTES = 64 * MIB;
@@ -442,13 +449,15 @@ export interface LaneJsonPoolBounds {
   readonly parsed?: JsonParsedBounds;
 }
 
-/** `JsonParsedBounds` of every lane isolate. */
-export const LANE_JSON_PARSED_BOUNDS: JsonParsedBounds = {
-  pooledBytes: LANE_JSON_PARSED_HELD_MAX_BYTES,
-  ownerMaxBytes: LANE_JSON_PARSED_HELD_MAX_BYTES * LANE_JSON_OWNER_SHARE,
+const parsedBounds = (pooledBytes: number): JsonParsedBounds => ({
+  pooledBytes,
+  ownerMaxBytes: pooledBytes * LANE_JSON_OWNER_SHARE,
   bodyBytes: LANE_JSON_PARSED_MAX_BYTES,
-  reserve: laneJsonReserve(LANE_JSON_PARSED_HELD_MAX_BYTES),
-};
+  reserve: laneJsonReserve(pooledBytes),
+});
+
+/** `JsonParsedBounds` of a lane isolate whose compose sets no pool of its own. */
+export const LANE_JSON_PARSED_BOUNDS = parsedBounds(LANE_JSON_PARSED_HELD_MAX_BYTES);
 
 /**
  * Which limit refused a JSON body: of the bytes held, the isolate's pool or the workspace's part of it; of their parsed
@@ -463,8 +472,8 @@ export type JsonBodyRefusal = "json_pool_full" | "workspace_json_full" | "json_p
 export function holdJsonParsed(
   share: Pick<AnswerShare, "holdJsonParsed" | "jsonParsedRefusal">,
   bytes: number,
-  owner?: string,
-  bounds: JsonParsedBounds = LANE_JSON_PARSED_BOUNDS,
+  owner: string | undefined,
+  bounds: JsonParsedBounds,
   onReject?: (reason: JsonBodyRefusal) => void,
 ): ApiError | null {
   if (bytes > bounds.bodyBytes) {
@@ -476,6 +485,26 @@ export function holdJsonParsed(
   if (refusal === null && share.holdJsonParsed(bytes, bounds.pooledBytes, owner, ownerLimit, bounds.reserve)) return null;
   if (refusal !== null) onReject?.(refusal);
   return gatewayMemoryCapacityError();
+}
+
+/** An entry's three limits as its compose states them; one it does not state is the default. */
+export interface EntryBodySettings {
+  readonly largeBodyMaxConcurrent?: number;
+  readonly jsonBodyHeldMaxBytes?: number;
+  readonly jsonParsedHeldMaxBytes?: number;
+}
+
+/** What does not fit together in an entry's limits, for the boot to refuse. `bodyMaxBytes` is its largest body. */
+export function entryBodySettingsProblems(settings: EntryBodySettings, bodyMaxBytes: number): string[] {
+  const slots = settings.largeBodyMaxConcurrent ?? LANE_LARGE_BODY_MAX_CONCURRENT;
+  const held = settings.jsonBodyHeldMaxBytes ?? LANE_JSON_HELD_MAX_BYTES;
+  const parsed = settings.jsonParsedHeldMaxBytes ?? LANE_JSON_PARSED_HELD_MAX_BYTES;
+  const problems: string[] = [];
+  if (held > LANE_JSON_AS_ARRIVED_BYTES && held < LANE_JSON_SHARED_LEAST_BYTES) problems.push(`LANE_JSON_HELD_MAX_BYTES ${held} is between ${LANE_JSON_AS_ARRIVED_BYTES} and ${LANE_JSON_SHARED_LEAST_BYTES}: a larger pool has at least the second`);
+  if (slots * bodyMaxBytes > held) problems.push(`LANE_JSON_HELD_MAX_BYTES ${held} is below the ${slots} bodies of ${bodyMaxBytes} bytes that LANE_LARGE_BODY_MAX_CONCURRENT lets in at once`);
+  // The ratio the two were sized with, about 43 bytes of JSON to a value.
+  if (parsed * LANE_JSON_HELD_MAX_BYTES !== held * LANE_JSON_PARSED_HELD_MAX_BYTES) problems.push(`LANE_JSON_PARSED_HELD_MAX_BYTES ${parsed} is not five quarters of LANE_JSON_HELD_MAX_BYTES ${held}: the two are raised together`);
+  return problems;
 }
 
 /** 413 `request_body_limit` (`limit_source: gateway_memory`): the JSON of one request would take more than `limit` bytes to hold. */
@@ -491,8 +520,18 @@ export function laneJsonOwnerMaxBytes(pooledBytes: number): number {
   return Math.max(1, Math.min(pooledBytes, Math.floor(pooledBytes * LANE_JSON_OWNER_SHARE)));
 }
 
+/** The bounds of held JSON's parsed size for a pool of `heldMaxBytes`, the default's without one. */
+export function laneJsonParsedBounds(heldMaxBytes?: number): JsonParsedBounds {
+  return heldMaxBytes === undefined ? LANE_JSON_PARSED_BOUNDS : parsedBounds(heldMaxBytes);
+}
+
 /** Global and per-owner JSON request-body pool bounds for an entry (`stack = false`) or stack VM (`stack = true`). */
-export function laneJsonPoolBounds(stack: boolean, overridePooledBytes?: number, unsharedBytes: number = LANE_JSON_AS_ARRIVED_BYTES): LaneJsonPoolBounds {
+export function laneJsonPoolBounds(
+  stack: boolean,
+  overridePooledBytes?: number,
+  parsedHeldMaxBytes?: number,
+  unsharedBytes: number = LANE_JSON_AS_ARRIVED_BYTES,
+): LaneJsonPoolBounds {
   const pooledBytes = overridePooledBytes ?? (stack ? STACK_JSON_HELD_MAX_BYTES : LANE_JSON_HELD_MAX_BYTES);
   const reserve = stack ? undefined : laneRawReserve(pooledBytes, unsharedBytes);
   return {
@@ -500,7 +539,7 @@ export function laneJsonPoolBounds(stack: boolean, overridePooledBytes?: number,
     ownerMaxBytes: laneJsonOwnerMaxBytes(pooledBytes),
     // A stack VM's bodies are all the entries': it knows no workspace to keep room for.
     ...(reserve === undefined ? {} : { reserve }),
-    parsed: LANE_JSON_PARSED_BOUNDS,
+    parsed: laneJsonParsedBounds(parsedHeldMaxBytes),
   };
 }
 
@@ -563,7 +602,7 @@ export function laneJsonBodyReservation(
 /** Where an intake reads a model request's body: a confidential lane isolate, a stack VM when it serves a relay (`LaneDeps`). */
 export interface IntakeLane {
   readonly stackConfig?: { readonly relayId: string | null };
-  readonly timing: { readonly jsonBodyHeldMaxBytes?: number; readonly largeBodyMaxConcurrent?: number };
+  readonly timing: EntryBodySettings;
 }
 
 /** One body read's budget: its JSON reservation (settle or release it after the read) and its part of `readBody`'s limits. */
@@ -610,7 +649,7 @@ export function intakeBodyBudget(
   const lane = input.lane;
   const stack = (lane?.stackConfig?.relayId ?? null) !== null;
   const unshared = input.unsharedBytes ?? LANE_JSON_AS_ARRIVED_BYTES;
-  const bounds: LaneJsonPoolBounds = lane === null ? { pooledBytes: CF_JSON_HELD_MAX_BYTES, ownerMaxBytes: CF_JSON_HELD_MAX_BYTES } : laneJsonPoolBounds(stack, lane.timing.jsonBodyHeldMaxBytes, unshared);
+  const bounds: LaneJsonPoolBounds = lane === null ? { pooledBytes: CF_JSON_HELD_MAX_BYTES, ownerMaxBytes: CF_JSON_HELD_MAX_BYTES } : laneJsonPoolBounds(stack, lane.timing.jsonBodyHeldMaxBytes, lane.timing.jsonParsedHeldMaxBytes, unshared);
   const maxLarge =
     lane === null
       ? (input.workerLargeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)

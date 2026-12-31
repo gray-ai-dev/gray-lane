@@ -260,6 +260,7 @@ export async function serveEntry(run: ApiRunCore, snapshot: GatewaySnapshot, key
       pooledBytes: cfg.laneFormHeldMaxBytes,
       owner: key.workspaceId,
       ...(lane.timing.jsonBodyHeldMaxBytes === undefined ? {} : { jsonPooledBytes: lane.timing.jsonBodyHeldMaxBytes }),
+      ...(lane.timing.jsonParsedHeldMaxBytes === undefined ? {} : { jsonParsedPooledBytes: lane.timing.jsonParsedHeldMaxBytes }),
       onJsonBodyRejected: (reason) => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
     },

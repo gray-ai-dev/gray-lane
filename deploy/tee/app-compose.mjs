@@ -383,8 +383,9 @@ export const EGRESS_MAX_BODY_BYTES_MAX = 32 * 1024 * 1024;
  * docs/design/standard-media-at-entry.md §2.3, default layout only: what egress holds of request bodies at once
  * (`-max-inflight-body-bytes`, past which it answers 503 egress_limit) and its Go runtime's soft memory limit
  * (`-memory-limit`), each spelled so, once. The budget is at least the forms the lane holds together
- * (LANE_FORM_HELD_MAX_BYTES, which no compose literal sets, so @gray/config's default is the lane's) and
- * ENTRY_OTHER_BODY_BYTES beside them for the JSON bodies, peer hops and control pushes that share it: a form the lane
+ * (LANE_FORM_HELD_MAX_BYTES, which no compose literal sets, so @gray/config's default is the lane's) and, beside them, the
+ * JSON the lane holds together (JSON_HELD_ENV, ENTRY_OTHER_BODY_BYTES in a compose without it) for the JSON bodies, peer hops and
+ * control pushes that share it: a form the lane
  * admitted is never refused by its own egress. The limit is at least the budget and EGRESS_RUNTIME_BYTES. At most
  * INFLIGHT_BODY_BYTES_MAX, above which egress refuses to start (deploy/tee/egress/config.go
  * `maxMaxInflightBodyBytes`, 1 GiB).
@@ -396,13 +397,36 @@ export const ENTRY_OTHER_BODY_BYTES = 128 * 1024 * 1024;
  * Default layout only: the bodies above 4 MiB the lane holds at once (its literal LARGE_BODY_ENV) and egress's
  * LARGE_BODY_FLAG beside it, spelled so. Either one that is missing is LARGE_BODY_DEFAULT, as the lane (body-limits.ts
  * LANE_LARGE_BODY_MAX_CONCURRENT) and egress (deploy/tee/egress/config.go defaultLargeBodyMaxConcurrent) read it. Both name
- * the same number, and that many of the lane's largest body fit in ENTRY_OTHER_BODY_BYTES: a body the lane admitted is
+ * the same number, and that many of the lane's largest body fit in the JSON it holds: a body the lane admitted is
  * never refused by its own egress. At most LARGE_BODY_MAX_CONCURRENT_MAX, above which both refuse to start.
  */
 export const LARGE_BODY_ENV = "LANE_LARGE_BODY_MAX_CONCURRENT";
 export const LARGE_BODY_FLAG = "-large-body-max-concurrent";
 export const LARGE_BODY_DEFAULT = 4;
 export const LARGE_BODY_MAX_CONCURRENT_MAX = 64;
+/**
+ * Default layout only: the JSON bodies the lane holds together, and their parsed size (body-limits.ts LANE_JSON_HELD_MAX_BYTES
+ * and LANE_JSON_PARSED_HELD_MAX_BYTES, the defaults and the least). The second is five quarters of the first. The lane
+ * refuses to start above the most, or when the two and its large-body slots do not fit together.
+ */
+export const JSON_HELD_ENV = "LANE_JSON_HELD_MAX_BYTES";
+export const JSON_HELD_BYTES_MAX = 512 * 1024 * 1024;
+/** The least of a pool above the default (body-limits.ts LANE_JSON_SHARED_LEAST_BYTES). */
+export const JSON_HELD_SHARED_LEAST = 256 * 1024 * 1024;
+export const JSON_PARSED_HELD_ENV = "LANE_JSON_PARSED_HELD_MAX_BYTES";
+export const JSON_PARSED_HELD_DEFAULT = 160 * 1024 * 1024;
+/**
+ * `--lane-large-bodies wide`, default layout only: the six numbers of an entry on a larger machine, written together. Without
+ * the option the compose names none of them but egress's budget and memory limit.
+ */
+export const LARGE_BODIES_WIDE = "wide";
+export const ENTRY_WIDE_BODIES = Object.freeze({
+  slots: 8,
+  jsonHeldBytes: 256 * 1024 * 1024,
+  jsonParsedHeldBytes: 320 * 1024 * 1024,
+  inflightBodyBytes: 512 * 1024 * 1024,
+  memoryLimitBytes: 640 * 1024 * 1024,
+});
 export const MEMORY_LIMIT_FLAG = "-memory-limit";
 export const EGRESS_RUNTIME_BYTES = 128 * 1024 * 1024;
 const RELEASE_KEY = /^[0-9a-f]{64}$/;
@@ -492,7 +516,7 @@ export const CLIENT_FRONT_ENV = "LANE_CLIENT_FRONT";
 /** What `--client-front`, and an environment's `client_front`, may say. */
 export const CLIENT_FRONTS = Object.freeze(["on", "off", "observe"]);
 /** Every lane setting of routing PR 9 only an entry may carry. */
-const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, PRIVATE_POOLS_ENV, ROUTING_CONGESTION_MODE_ENV, VIDEO_V25_WIRE_ENV, LARGE_BODY_ENV, FIDES_UPSTREAMS_ENV, ...PEER_TUNABLES]);
+const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, PRIVATE_POOLS_ENV, ROUTING_CONGESTION_MODE_ENV, VIDEO_V25_WIRE_ENV, LARGE_BODY_ENV, JSON_HELD_ENV, JSON_PARSED_HELD_ENV, FIDES_UPSTREAMS_ENV, ...PEER_TUNABLES]);
 /** Go's flag package reads `-name`, `--name`, `-name=v` and `--name=v` alike; the gate reads every spelling. */
 function goFlag(name) {
   return new RegExp(`^--?${name}(?:=.*)?$`);
@@ -2003,6 +2027,14 @@ function addEgressFlagAfter(composeText, anchor, flag, option) {
   return composeText.replace(needle, `${needle}"${flag}", `);
 }
 
+/** The value of `flag` in egress's command line, which has it once as `"flag", "value"`; refused otherwise. */
+function setEgressValue(composeText, flag, value, option) {
+  const pattern = new RegExp(`"${flag}", "[^"]*"`, "g");
+  const count = (composeText.match(pattern) ?? []).length;
+  if (count !== 1) throw new Error(`compose.yaml has ${count} ${flag} arguments with a value; ${option} sets exactly one`);
+  return composeText.replace(pattern, `"${flag}", "${value}"`);
+}
+
 /**
  * A `- item` list line after the one line that is `- anchor`, with the same indentation; refused when `item` is listed
  * already or `anchor` is not exactly one line.
@@ -2355,11 +2387,20 @@ function checkEntryRoutes(services, label, problems) {
     problems.push(`${label}: egress.command must have ${ROUTE_DENY_SUFFIX_FLAG} ${ROUTE_DENY_SUFFIX} once, spelled so: no route row may point back at the deployment's own zone, and the lane's view denies exactly that one`);
   }
   checkEntryRouteBody(command, label, problems);
-  checkEntryBodyBudget(command, label, problems);
+  checkEntryBodyBudget(services, command, label, problems);
   checkEntryLargeBodies(services, command, label, problems);
 }
 
-/** Default layout: the lane's large-body slots and egress's (LARGE_BODY_ENV's comment). */
+/** A pool the lane's compose states, a whole number of bytes in `least`..`most`; `least` without one, null and a problem otherwise. */
+function entryPoolBytes(laneEnv, name, least, most, label, problems) {
+  const raw = laneEnv.get(name) ?? String(least);
+  if (/^[1-9][0-9]*$/.test(raw) && Number(raw) >= least && Number(raw) <= most) return Number(raw);
+  problems.push(`${label}: lane.${name} '${raw}' is not a whole number of bytes in ${least}..${most}: the lane would refuse to start`);
+  return null;
+}
+const entryJsonHeldBytes = (laneEnv, label, problems) => entryPoolBytes(laneEnv, JSON_HELD_ENV, ENTRY_OTHER_BODY_BYTES, JSON_HELD_BYTES_MAX, label, problems);
+
+/** Default layout: the lane's large-body slots, its pools of held JSON and egress's slots (LARGE_BODY_ENV's and JSON_HELD_ENV's comments). */
 function checkEntryLargeBodies(services, command, label, problems) {
   const laneEnv = environmentOf(services.get("lane"));
   const raw = laneEnv.get(LARGE_BODY_ENV) ?? String(LARGE_BODY_DEFAULT);
@@ -2373,8 +2414,17 @@ function checkEntryLargeBodies(services, command, label, problems) {
     problems.push(`${label}: egress's ${LARGE_BODY_FLAG} ${slots} is not lane.${LARGE_BODY_ENV} ${raw} (${LARGE_BODY_DEFAULT} where the compose names none): both are raised together`);
   }
   const body = Number(laneEnv.get("BODY_RAW_MAX_BYTES") ?? laneEnv.get("BODY_PARSE_MAX_BYTES"));
-  if (Number.isSafeInteger(body) && Number(raw) * body > ENTRY_OTHER_BODY_BYTES) {
-    problems.push(`${label}: lane.${LARGE_BODY_ENV} ${raw} bodies of ${body} bytes are above ${ENTRY_OTHER_BODY_BYTES}, what egress's body budget keeps beside the forms`);
+  const held = entryJsonHeldBytes(laneEnv, label, problems);
+  const parsed = entryPoolBytes(laneEnv, JSON_PARSED_HELD_ENV, JSON_PARSED_HELD_DEFAULT, (JSON_HELD_BYTES_MAX / 4) * 5, label, problems);
+  if (held === null) return;
+  if (held > ENTRY_OTHER_BODY_BYTES && held < JSON_HELD_SHARED_LEAST) {
+    problems.push(`${label}: lane.${JSON_HELD_ENV} ${held} is between ${ENTRY_OTHER_BODY_BYTES} and ${JSON_HELD_SHARED_LEAST}: the lane would refuse to start`);
+  }
+  if (Number.isSafeInteger(body) && Number(raw) * body > held) {
+    problems.push(`${label}: lane.${LARGE_BODY_ENV} ${raw} bodies of ${body} bytes are above ${held}, the JSON the lane holds (${JSON_HELD_ENV}) and egress's body budget keeps beside the forms`);
+  }
+  if (parsed !== null && parsed * 4 !== held * 5) {
+    problems.push(`${label}: lane.${JSON_PARSED_HELD_ENV} ${parsed} is not five quarters of ${JSON_HELD_ENV} ${held}: the lane would refuse to start`);
   }
 }
 
@@ -2399,14 +2449,16 @@ function onceBytes(command, flag, why, label, problems) {
  * comment). Without the budget flag egress keeps 128 MiB, half the forms the lane admits, and answers the rest 503
  * egress_limit after the lane admitted them.
  */
-function checkEntryBodyBudget(command, label, problems) {
+function checkEntryBodyBudget(services, command, label, problems) {
   const held = SETTINGS.find((setting) => setting.name === "LANE_FORM_HELD_MAX_BYTES");
   if (held === undefined || !/^[1-9][0-9]*$/.test(held.default ?? "")) throw new Error("@gray/config has no LANE_FORM_HELD_MAX_BYTES default");
-  const least = Number(held.default) + ENTRY_OTHER_BODY_BYTES;
+  // A pool that cannot be read is checkEntryLargeBodies's problem.
+  const others = entryJsonHeldBytes(environmentOf(services.get("lane")), label, []) ?? ENTRY_OTHER_BODY_BYTES;
+  const least = Number(held.default) + others;
   const budget = onceBytes(command, INFLIGHT_BODY_FLAG, "egress holds the lane's forms and the other bodies beside them under it (docs/design/standard-media-at-entry.md §2.3)", label, problems);
   if (budget !== null) {
     if (budget < least) {
-      problems.push(`${label}: egress's ${INFLIGHT_BODY_FLAG} ${budget} is below ${least}, the forms the lane holds together (LANE_FORM_HELD_MAX_BYTES ${held.default}, @gray/config's default) and ${ENTRY_OTHER_BODY_BYTES} for the other bodies: egress would refuse a form the lane admitted`);
+      problems.push(`${label}: egress's ${INFLIGHT_BODY_FLAG} ${budget} is below ${least}, the forms the lane holds together (LANE_FORM_HELD_MAX_BYTES ${held.default}, @gray/config's default) and ${others} for the other bodies: egress would refuse a form the lane admitted`);
     } else if (budget > INFLIGHT_BODY_BYTES_MAX) {
       problems.push(`${label}: egress's ${INFLIGHT_BODY_FLAG} ${budget} is above ${INFLIGHT_BODY_BYTES_MAX}, the most egress takes (deploy/tee/egress/config.go): it would refuse to start`);
     }
@@ -2998,6 +3050,19 @@ function applyComposeFlags(composeText, options) {
     measured = addEnvLineAfter(measured, PEERS_ENV, FIDES_UPSTREAMS_ENV, options.laneFidesUpstreams, "--lane-fides-upstreams");
     if (fidesUpstreamsSend(options.laneFidesUpstreams)) measured = addEgressFlagAfter(measured, ATTESTED_UPSTREAMS_FLAG, FIDES_UPSTREAMS_FLAG, "--lane-fides-upstreams");
   }
+  if (options.laneLargeBodies !== undefined) {
+    const flag = "--lane-large-bodies";
+    if (layoutSpec(options).name === "stack") throw new Error(`${flag} is not a stack compose value: a relay stack VM keeps its own limits`);
+    if (options.laneLargeBodies !== LARGE_BODIES_WIDE) throw new Error(`${flag} '${options.laneLargeBodies}' is not ${LARGE_BODIES_WIDE}; leave it out for the defaults`);
+    const wide = ENTRY_WIDE_BODIES;
+    for (const [name, value] of [[JSON_PARSED_HELD_ENV, wide.jsonParsedHeldBytes], [JSON_HELD_ENV, wide.jsonHeldBytes], [LARGE_BODY_ENV, wide.slots]]) {
+      measured = addEnvLineAfter(measured, "BODY_RAW_MAX_BYTES", name, String(value), flag);
+    }
+    measured = setEgressValue(measured, INFLIGHT_BODY_FLAG, wide.inflightBodyBytes, flag);
+    measured = setEgressValue(measured, MEMORY_LIMIT_FLAG, wide.memoryLimitBytes, flag);
+    measured = addEgressFlagAfter(measured, ATTESTED_UPSTREAMS_FLAG, LARGE_BODY_FLAG, flag);
+    measured = measured.replace(`"${LARGE_BODY_FLAG}", `, `"${LARGE_BODY_FLAG}", "${wide.slots}", `);
+  }
   for (const [option, flag] of [["laneKeyId", "--lane-key-id"], ["relayId", "--relay-id"], ["relayTokenUrl", "--relay-token-url"], ["relayRegistry", "--relay-registry"]]) {
     if (options[option] !== undefined) throw new Error(`${flag} is gone: the stack layout's relay identity is the app's encrypted env (S54), and the default layout has none`);
   }
@@ -3252,6 +3317,7 @@ const USAGE = `usage: app-compose.mjs [--check] [--out <file>] [--compose <file>
   [--routing-congestion-mode off|redraw_only|all (default layout only: isolate-local SoftCapacity congestion pricing)]
   [--lane-video-v25-wire off|on (default layout only: Video Protocol v2.5 wire fields and v2.5 offer routing)]
   [--lane-fides-upstreams off|on (default layout only: fides-cvm/v1 attested upstreams; on also gives egress -fides-upstreams)]
+  [--lane-large-bodies wide (default layout only: 8 bodies above 4 MiB at once and 256 MiB of JSON, for the larger machine)]
   [--peer-entries <name>[,<name>...] (stack layout only: the entries the VM dials first)]
   [--kms-url <https url> (stack layout only: an app on an on-chain KMS, whose lane keeps the KMS lease)]
   [--image <name@sha256:<64 hex>>] [--pre-launch <file>] [--allow-placeholders]
@@ -3261,7 +3327,7 @@ const VALUE_OPTIONS = new Set([
   "--out", "--compose", "--image", "--target", "--kms-ca-pubkey", "--deploy-env", "--tls-domain", "--bridge-url",
   "--keyset-not-after", "--scheduler-pick-ms", "--layout", "--pre-launch", "--release-public-key",
   "--release-freshness-public-key", "--lane-peers", "--gateway-enabled", "--tunnel-ticket-public-key",
-  "--lane-private-pools", "--client-front", "--routing-congestion-mode", "--lane-video-v25-wire", "--lane-fides-upstreams", "--peer-entries", "--kms-url",
+  "--lane-private-pools", "--client-front", "--routing-congestion-mode", "--lane-video-v25-wire", "--lane-fides-upstreams", "--lane-large-bodies", "--peer-entries", "--kms-url",
   "--tls-replica-domain-pattern", "--tls-extra-domains", "--tls-extra-replica-patterns", "--console-origin", "--api-origin", "--api-forward-public-key",
 ]);
 const BOOLEAN_OPTIONS = new Set(["--check", "--allow-placeholders", "--help"]);
@@ -3332,6 +3398,7 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     routingCongestionMode: values["--routing-congestion-mode"],
     laneVideoV25Wire: values["--lane-video-v25-wire"],
     laneFidesUpstreams: values["--lane-fides-upstreams"],
+    laneLargeBodies: values["--lane-large-bodies"],
     gatewayEnabled: values["--gateway-enabled"],
     peerEntries: values["--peer-entries"],
     kmsUrl: values["--kms-url"],

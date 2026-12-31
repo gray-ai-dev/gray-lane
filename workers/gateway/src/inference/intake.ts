@@ -24,7 +24,7 @@ import { type EntryChatForward, endingWith, entryAnswerUsable, entryServesChain,
 import { admissionUnavailable } from "../key-rate.ts";
 import { verifiableViaApi } from "../lane/api-arrival.ts";
 import { confidentialNamesRefusal, confidentialRequestRefusal } from "../confidential.ts";
-import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError, holdJsonParsed, type JsonBodyRefusal, JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge } from "../lane/body-limits.ts";
+import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError, holdJsonParsed, laneJsonParsedBounds, type JsonBodyRefusal, JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge } from "../lane/body-limits.ts";
 import { jsonTextValues } from "../lane/json-values.ts";
 import { noteLargeBodyWaited, warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
@@ -356,7 +356,7 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   let preferenceRefused = false;
   const take = (value: Json): ApiError | null => {
     if (run.lane !== null) {
-      const full = holdJsonParsed(run.answerShare, run.answerShare.jsonParsedBytes + jsonTextValues(value) * JSON_VALUE_PARSED_BYTES, key.workspaceId, undefined, jsonBodyRejected(run));
+      const full = holdJsonParsed(run.answerShare, run.answerShare.jsonParsedBytes + jsonTextValues(value) * JSON_VALUE_PARSED_BYTES, key.workspaceId, laneJsonParsedBounds(run.lane?.timing.jsonParsedHeldMaxBytes), jsonBodyRejected(run));
       if (full !== null) return full;
     }
     const stated = isObject(value) && Object.hasOwn(value, "provider");

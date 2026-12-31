@@ -141,8 +141,9 @@ export interface LaneStateOptions {
   readonly policyOverheadMs: number;
   /** `LANE_BODY_MAX_BYTES` (Tier A + Tier B raw body ceiling, up to 32 MiB). */
   readonly bodyMaxBytes: number;
-  /** Optional override for the isolate's concurrent JSON request-body pool cap (tests; `laneJsonPoolBounds` has the defaults). */
+  /** The isolate's pool of held JSON bodies, and of their parsed size: the entry's `LANE_JSON_HELD_MAX_BYTES` and `LANE_JSON_PARSED_HELD_MAX_BYTES` (`laneJsonPoolBounds` has the defaults). */
   readonly jsonBodyHeldMaxBytes?: number;
+  readonly jsonParsedHeldMaxBytes?: number;
   /** Concurrent >4 MiB large-body slots: the entry's `LANE_LARGE_BODY_MAX_CONCURRENT`, unset on a stack VM (8) and in a compose without it (4). */
   readonly largeBodyMaxConcurrent?: number;
   /** Optional known egress `-max-body-bytes` ceiling on this VM (null when unknown). */
@@ -1173,6 +1174,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     policyOverheadMs: options.policyOverheadMs,
     bodyMaxBytes: options.bodyMaxBytes,
     ...(options.jsonBodyHeldMaxBytes === undefined ? {} : { jsonBodyHeldMaxBytes: options.jsonBodyHeldMaxBytes }),
+    ...(options.jsonParsedHeldMaxBytes === undefined ? {} : { jsonParsedHeldMaxBytes: options.jsonParsedHeldMaxBytes }),
     ...(options.largeBodyMaxConcurrent === undefined ? {} : { largeBodyMaxConcurrent: options.largeBodyMaxConcurrent }),
   });
   let observedRelayMax: number | null = null;

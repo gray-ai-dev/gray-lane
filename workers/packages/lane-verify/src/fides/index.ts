@@ -54,6 +54,7 @@ export {
   checkFidesAllowlist,
   fidesFloorKey,
   fidesTrustAnchors,
+  type FidesAdmitted,
   type FidesAllowlistCheck,
   type FidesUpstreamAnchor,
 } from "./anchor.ts";

@@ -262,6 +262,160 @@ export const DECLINE_RUNS_REFRESH_MS = 5 * 60_000;
  */
 export const DECLINE_RUNS_TIMEOUT_MS = 5_000;
 
+/** Workers KV key on `SNAPSHOT_KV` sharing the 5-minute `DECLINE_RUNS_SQL` scan across `jobs` and `console`. */
+export const DECLINE_RUNS_KV_KEY = "decline-runs:v1";
+/** KV object TTL (seconds): 2x `DECLINE_RUNS_REFRESH_MS` (10 min) so stale entries auto-expire. */
+export const DECLINE_RUNS_KV_TTL_SECONDS = Math.ceil((DECLINE_RUNS_REFRESH_MS * 2) / 1000);
+/** Safety byte cap on serialized `decline-runs:v1` KV payloads (2 MiB). */
+export const DECLINE_RUNS_KV_MAX_BYTES = 2 * 1024 * 1024;
+/** Small forward clock-skew tolerance (10 s) when comparing a KV entry written by another Worker isolate. */
+export const DECLINE_RUNS_KV_CLOCK_SKEW_MS = 10_000;
+
+/** Strictly-validated envelope stored in `SNAPSHOT_KV` under `DECLINE_RUNS_KV_KEY`. */
+export interface CachedDeclineRunsEnvelope {
+  readonly v: 1;
+  readonly readAtMs: number;
+  readonly windowMs: number;
+  readonly lapseMs: number;
+  readonly runs: readonly DeclineRun[];
+}
+
+function isFiniteNonNegInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+function isFinitePosInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+}
+
+function parseCachedDeclineRun(raw: unknown): DeclineRun | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.endpointId !== "string" ||
+    typeof r.model !== "string" ||
+    typeof r.protocol !== "string" ||
+    !isFinitePosInt(r.declines) ||
+    !isFiniteNonNegInt(r.firstMs) ||
+    !isFiniteNonNegInt(r.lastMs)
+  ) {
+    return null;
+  }
+  let customers: DeclineRun["customers"];
+  if (r.customers === null) {
+    customers = null;
+  } else if (r.customers !== undefined) {
+    if (typeof r.customers !== "object" || Array.isArray(r.customers)) return null;
+    const c = r.customers as Record<string, unknown>;
+    if (!isFinitePosInt(c.declines) || !isFiniteNonNegInt(c.firstMs) || !isFiniteNonNegInt(c.lastMs)) return null;
+    let segments: DeclineRunSegment[] | undefined;
+    if (c.segments !== undefined) {
+      if (!Array.isArray(c.segments)) return null;
+      segments = [];
+      for (const s of c.segments) {
+        if (s === null || typeof s !== "object" || Array.isArray(s)) return null;
+        const seg = s as Record<string, unknown>;
+        if (!isFinitePosInt(seg.declines) || !isFiniteNonNegInt(seg.firstMs) || !isFiniteNonNegInt(seg.lastMs)) return null;
+        segments.push({ declines: seg.declines, firstMs: seg.firstMs, lastMs: seg.lastMs });
+      }
+    }
+    customers = {
+      declines: c.declines,
+      firstMs: c.firstMs,
+      lastMs: c.lastMs,
+      ...(segments === undefined ? {} : { segments }),
+    };
+  }
+  return {
+    endpointId: r.endpointId,
+    model: r.model,
+    protocol: r.protocol,
+    declines: r.declines,
+    firstMs: r.firstMs,
+    lastMs: r.lastMs,
+    ...(customers === undefined ? {} : { customers }),
+  };
+}
+
+/**
+ * Serializes a `CachedDeclineRunsEnvelope` for `SNAPSHOT_KV`. Returns `null` when metadata is invalid
+ * or the serialized UTF-8 payload exceeds `DECLINE_RUNS_KV_MAX_BYTES`.
+ */
+export function serializeCachedDeclineRuns(envelope: CachedDeclineRunsEnvelope): string | null {
+  if (
+    envelope.v !== 1 ||
+    !isFiniteNonNegInt(envelope.readAtMs) ||
+    !isFinitePosInt(envelope.windowMs) ||
+    !isFinitePosInt(envelope.lapseMs)
+  ) {
+    return null;
+  }
+  const text = JSON.stringify({
+    v: 1,
+    readAtMs: envelope.readAtMs,
+    windowMs: envelope.windowMs,
+    lapseMs: envelope.lapseMs,
+    runs: envelope.runs,
+  });
+  if (new TextEncoder().encode(text).byteLength > DECLINE_RUNS_KV_MAX_BYTES) return null;
+  return text;
+}
+
+/** Strictly decodes a `DECLINE_RUNS_KV_KEY` JSON payload; returns `null` on any schema or parse error. */
+export function parseCachedDeclineRuns(raw: string): CachedDeclineRunsEnvelope | null {
+  let parsed: unknown;
+  try {
+    parsed = parsePlain(raw);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj.v !== 1 ||
+    !isFiniteNonNegInt(obj.readAtMs) ||
+    !isFinitePosInt(obj.windowMs) ||
+    !isFinitePosInt(obj.lapseMs) ||
+    !Array.isArray(obj.runs)
+  ) {
+    return null;
+  }
+  const runs: DeclineRun[] = [];
+  for (const item of obj.runs) {
+    const run = parseCachedDeclineRun(item);
+    if (run === null) return null;
+    runs.push(run);
+  }
+  return {
+    v: 1,
+    readAtMs: obj.readAtMs,
+    windowMs: obj.windowMs,
+    lapseMs: obj.lapseMs,
+    runs,
+  };
+}
+
+/**
+ * Whether `envelope` matches the caller's `(windowMs, lapseMs)` parameters and was read from PostgreSQL
+ * within `maxAgeMs` (default `DECLINE_RUNS_REFRESH_MS`), allowing up to `DECLINE_RUNS_KV_CLOCK_SKEW_MS`
+ * of forward clock skew between Worker isolates.
+ */
+export function isCachedDeclineRunsFresh(
+  envelope: CachedDeclineRunsEnvelope,
+  nowMs: number,
+  windowMs: number,
+  lapseMs: number,
+  maxAgeMs: number = DECLINE_RUNS_REFRESH_MS,
+): boolean {
+  if (!Number.isFinite(nowMs) || !Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return false;
+  return (
+    envelope.windowMs === windowMs &&
+    envelope.lapseMs === lapseMs &&
+    nowMs - envelope.readAtMs < maxAgeMs &&
+    envelope.readAtMs - nowMs <= DECLINE_RUNS_KV_CLOCK_SKEW_MS
+  );
+}
+
 /** The savepoint `readDeclineRuns` reads under. */
 const DECLINE_RUNS_SAVEPOINT = "decline_runs";
 

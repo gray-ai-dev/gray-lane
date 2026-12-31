@@ -79,6 +79,8 @@ export interface EntryBodyLimits {
   readonly ownerMaxBytes?: number;
   /** Optional override for the isolate's concurrent JSON request-body pool cap; defaults to `LANE_JSON_HELD_MAX_BYTES`. */
   readonly jsonPooledBytes?: number;
+  /** The same for their parsed size; defaults to `LANE_JSON_PARSED_HELD_MAX_BYTES`. */
+  readonly jsonParsedPooledBytes?: number;
   /** Hears a JSON body refused for memory, with the limit that refused it (`warnJsonBodyRejected`). */
   readonly onJsonBodyRejected?: (reason: JsonBodyRefusal) => void;
   /** Optional timers for deterministic upload timeout testing. */
@@ -115,7 +117,7 @@ export const ENTRY_FORM_CHUNK_BYTES = 64 * 1024;
 export async function readEntryBody(request: Request, protocol: Protocol, form: boolean, limits: EntryBodyLimits, share: AnswerShare, held: (bytes: number) => void): Promise<EntryBody | ApiError> {
   const idleMs = Math.min(limits.idleMs ?? bodyIdleMs(limits.waitMs), limits.waitMs);
   if (!form) {
-    const jsonBounds = laneJsonPoolBounds(false, limits.jsonPooledBytes);
+    const jsonBounds = laneJsonPoolBounds(false, limits.jsonPooledBytes, limits.jsonParsedPooledBytes);
     const jsonReserve = laneJsonBodyReservation(share, jsonBounds, limits.owner, limits.onJsonBodyRejected);
     // The cap is the lane's (`jsonBytes`), so a 413 names it as the text APIs' lane does (inference.ts `receive`).
     const read = await readBody(

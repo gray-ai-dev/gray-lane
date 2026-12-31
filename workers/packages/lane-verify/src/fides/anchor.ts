@@ -39,15 +39,21 @@ export function fidesTrustAnchors(anchor: FidesUpstreamAnchor, seenAllowlistVers
   };
 }
 
+/** What one entry of an allowlist admits: any of its images with any of its configurations (SHA-256, lower hex). */
+export interface FidesAdmitted {
+  readonly images: readonly { readonly mrtd: string; readonly rtmr0: string; readonly rtmr1: string; readonly rtmr2: string }[];
+  readonly configs: readonly string[];
+}
+
 export type FidesAllowlistCheck =
-  | { readonly ok: true; readonly version: number; readonly sha256: string }
+  | { readonly ok: true; readonly version: number; readonly sha256: string; readonly admits: readonly FidesAdmitted[] }
   | { readonly ok: false; readonly code: FidesFailureCode; readonly detail: string };
 
 /** Verifies a gateway's allowlist answer against `anchor`: an owner's signature, canonical form, version and expiry. */
 export async function checkFidesAllowlist(answer: Uint8Array | string, anchor: FidesUpstreamAnchor, nowMs: number): Promise<FidesAllowlistCheck> {
   try {
-    const { version, sha256 } = await verifyAllowlist(answer, fidesTrustAnchors(anchor), nowMs);
-    return { ok: true, version, sha256 };
+    const { version, sha256, policies } = await verifyAllowlist(answer, fidesTrustAnchors(anchor), nowMs);
+    return { ok: true, version, sha256, admits: policies.map(({ images, configs }) => ({ images, configs: [...configs] })) };
   } catch (error) {
     const { code, message } = asFidesFail(error);
     return { ok: false, code, detail: message };

@@ -427,8 +427,10 @@ export const tellsSlowBridgeCall = (op: BridgeOp): boolean => op.startsWith("acc
 
 /**
  * Where the time of one slow call went. `ownMs`: this process prepared the call, or was busy with other work so that its
- * timers ran late. `took`: what the bridge said of its own time, undefined without an answer. What is left is the way
- * there and back. `code` says how a call without a result ended.
+ * timers ran late. `took`: what the bridge said of its own time, undefined without an answer. The two can overlap,
+ * since the bridge works while this process is busy: together more than `tookMs`, they say the answer was there and this
+ * process had no time to read it. Only without an overlap is the rest the way there and back. `code` says how a call without
+ * a result ended.
  */
 export interface SlowBridgeCall {
   readonly requestId: string | undefined;

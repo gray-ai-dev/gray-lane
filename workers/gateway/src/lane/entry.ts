@@ -80,6 +80,12 @@ import {
   LANE_BODY_RAW_MIN_BYTES,
   LANE_LARGE_BODY_MAX_CONCURRENT,
   LANE_LARGE_BODY_MAX_CONCURRENT_MAX,
+  LANE_JSON_HELD_MAX_BYTES,
+  LANE_JSON_HELD_MAX_BYTES_MAX,
+  LANE_JSON_PARSED_HELD_MAX_BYTES,
+  LANE_JSON_PARSED_HELD_MAX_BYTES_MAX,
+  entryBodySettingsProblems,
+  type EntryBodySettings,
   RELAY_MAX_BODY_BYTES_HEADER,
   bodyIdleMs,
   resolveLaneBodyRawMaxBytes,
@@ -267,6 +273,8 @@ export interface LaneGatewayEnv extends LaneEnv {
   readonly EGRESS_MAX_BODY_BYTES?: unknown;
   /** Bodies above 4 MiB the entry holds at once (1..64; 4 when unset). The compose's literal; a relay stack VM has none. */
   readonly LANE_LARGE_BODY_MAX_CONCURRENT?: unknown;
+  readonly LANE_JSON_HELD_MAX_BYTES?: unknown;
+  readonly LANE_JSON_PARSED_HELD_MAX_BYTES?: unknown;
   /** The relay-stack layout's relay id (S28; x-gray-relay's `relay_id`); absent in the default layout. */
   readonly LANE_STACK_RELAY_ID?: unknown;
   /** S52/S55: the boot's measured relay image, which the entrypoint read from `gray-relay-image`; stack layout only. */
@@ -503,7 +511,7 @@ export function laneIdentity(env: Readonly<Record<string, unknown>>, deployed = 
 export function laneTiming(
   env: Readonly<Record<string, unknown>>,
   cfg: GatewayConfig,
-): { readonly policyStepMs: number; readonly policyFuelPerMs: number; readonly policyOverheadMs: number; readonly bodyMaxBytes: number; readonly egressMaxBodyBytes: number | null; readonly largeBodyMaxConcurrent?: number } {
+): { readonly policyStepMs: number; readonly policyFuelPerMs: number; readonly policyOverheadMs: number; readonly bodyMaxBytes: number; readonly egressMaxBodyBytes: number | null } & EntryBodySettings {
   const problems: string[] = [];
   const rawEgressMax = env.EGRESS_MAX_BODY_BYTES;
   let egressMaxBodyBytes: number | null = null;
@@ -511,6 +519,17 @@ export function laneTiming(
     const parsed = intBinding(env, "EGRESS_MAX_BODY_BYTES", LANE_BODY_RAW_MAX_BYTES, LANE_BODY_RAW_MIN_BYTES, CONFIG_BODY_RAW_MAX_BYTES, problems);
     egressMaxBodyBytes = Math.min(parsed, LANE_BODY_RAW_MAX_BYTES);
   }
+  // Unset, each layout keeps its own (body-limits.ts LANE_LARGE_BODY_MAX_CONCURRENT, STACK_LARGE_BODY_MAX_CONCURRENT,
+  // LANE_JSON_HELD_MAX_BYTES, STACK_JSON_HELD_MAX_BYTES, LANE_JSON_PARSED_HELD_MAX_BYTES).
+  const stated = (name: string, least: number, most: number): number | undefined => (textBinding(env, name, problems) === undefined ? undefined : intBinding(env, name, least, least, most, problems));
+  const slots = stated("LANE_LARGE_BODY_MAX_CONCURRENT", 1, LANE_LARGE_BODY_MAX_CONCURRENT_MAX);
+  const held = stated("LANE_JSON_HELD_MAX_BYTES", LANE_JSON_HELD_MAX_BYTES, LANE_JSON_HELD_MAX_BYTES_MAX);
+  const parsedHeld = stated("LANE_JSON_PARSED_HELD_MAX_BYTES", LANE_JSON_PARSED_HELD_MAX_BYTES, LANE_JSON_PARSED_HELD_MAX_BYTES_MAX);
+  const bodies: EntryBodySettings = {
+    ...(slots === undefined ? {} : { largeBodyMaxConcurrent: slots }),
+    ...(held === undefined ? {} : { jsonBodyHeldMaxBytes: held }),
+    ...(parsedHeld === undefined ? {} : { jsonParsedHeldMaxBytes: parsedHeld }),
+  };
   const timing = {
     // The policy step's cap (D1 as amended by D32 and D128, §C.5, M14): the measured worst case
     // at the body cap plus margin. A request's own budget is at most the cap; a run past its budget
@@ -526,11 +545,9 @@ export function laneTiming(
     // or defaults to max(BODY_PARSE_MAX_BYTES, 4 MiB) when unset so existing composes keep their 4 MiB ceiling.
     bodyMaxBytes: resolveLaneBodyRawMaxBytes(env, cfg.bodyParseMaxBytes, problems),
     egressMaxBodyBytes,
-    // Unset, each layout keeps its own (body-limits.ts LANE_LARGE_BODY_MAX_CONCURRENT, STACK_LARGE_BODY_MAX_CONCURRENT).
-    ...(textBinding(env, "LANE_LARGE_BODY_MAX_CONCURRENT", problems) === undefined
-      ? {}
-      : { largeBodyMaxConcurrent: intBinding(env, "LANE_LARGE_BODY_MAX_CONCURRENT", LANE_LARGE_BODY_MAX_CONCURRENT, 1, LANE_LARGE_BODY_MAX_CONCURRENT_MAX, problems) }),
+    ...bodies,
   };
+  if (problems.length === 0) problems.push(...entryBodySettingsProblems(bodies, timing.bodyMaxBytes));
   if (problems.length > 0) throw new LaneBootError(problems);
   return timing;
 }
@@ -713,7 +730,7 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
     String(timing.policyOverheadMs),
     String(timing.bodyMaxBytes),
     timing.egressMaxBodyBytes === null ? "" : String(timing.egressMaxBodyBytes),
-    timing.largeBodyMaxConcurrent === undefined ? "" : String(timing.largeBodyMaxConcurrent),
+    [timing.largeBodyMaxConcurrent, timing.jsonBodyHeldMaxBytes, timing.jsonParsedHeldMaxBytes].join("/"),
     String(cfg.laneSchedulerPickMs),
     cfg.deployEnv,
     bridgeBound,
@@ -775,6 +792,8 @@ function boot(env: LaneGatewayEnv, cfg: GatewayConfig): Promise<LaneProcessState
       bodyMaxBytes: timing.bodyMaxBytes,
       ...(timing.egressMaxBodyBytes === null ? {} : { egressMaxBodyBytes: timing.egressMaxBodyBytes }),
       ...(timing.largeBodyMaxConcurrent === undefined ? {} : { largeBodyMaxConcurrent: timing.largeBodyMaxConcurrent }),
+      ...(timing.jsonBodyHeldMaxBytes === undefined ? {} : { jsonBodyHeldMaxBytes: timing.jsonBodyHeldMaxBytes }),
+      ...(timing.jsonParsedHeldMaxBytes === undefined ? {} : { jsonParsedHeldMaxBytes: timing.jsonParsedHeldMaxBytes }),
       // D109': the pick budget is `@gray/config`'s LANE_SCHEDULER_PICK_MS; each pick's forward carries
       // what is left of it when the transport sends (`budget_ms`, D122' c'), from the bridge's own start.
       schedulerPickMs: cfg.laneSchedulerPickMs,
