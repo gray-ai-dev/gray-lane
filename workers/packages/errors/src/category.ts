@@ -50,10 +50,6 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
     [
       "key_rate_limit",
       "free_disconnect_throttled",
-      "model_group_concurrency_limited",
-      "model_group_rate_limited",
-      "workspace_concurrency_limited",
-      "workspace_rate_limited",
       "gateway_capacity",
       "upstream_rate_limited",
       "setup_claim_rate_limit",
@@ -118,7 +114,6 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "model_at_lane",
       "wrong_api_for_model",
       "context_length_exceeded",
-      "provider_request_forbidden",
       "provider_request_rejected",
       "request_refused_by_routes",
       "model_refused",
@@ -177,7 +172,6 @@ const BY_CODE: ReadonlyMap<string, ErrorCategory> = new Map<string, ErrorCategor
       "provider_traffic_attempts_retired",
       "provider_traffic_aggregate_retired",
       "lane_relay_not_probed",
-      "attested_path_only",
       // A model request sent to a confidential VM's address directly, not through its entry.
       "lane_entry_required",
       // A request the API Worker forwarded to the entry that the entry could not read as one.
@@ -254,7 +248,6 @@ const MEDIA_AND_SETUP: ReadonlyMap<string, ErrorCategory> = new Map<string, Erro
       "provider_traffic_attempts_retired",
       "provider_traffic_aggregate_retired",
       "lane_relay_not_probed",
-      "attested_path_only",
     ] as const
   ).map((code) => [code, "invalid_request"] as const),
 ]);

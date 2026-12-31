@@ -38,9 +38,6 @@ export interface AttestedUpstreamDecision {
 
 /**
  * Total decision function over `(mode, routeKind, protocolMode, upstreamState, pinState)`.
- *
- * `required` is a request that asked for confidential serving: only an attested route may take it, translated onto that
- * route's API or not. A request that did not ask (`optional`) is never translated onto an attested route.
  */
 export function decideAttestedUpstream(
   mode: AttestedVerificationMode,
@@ -56,6 +53,9 @@ export function decideAttestedUpstream(
     return { outcome: "refuse_pin_mismatch", quarantine: false };
   }
   if (mode === "required") {
+    if (protocolMode === "translated") {
+      return { outcome: "refuse_translation_unsupported", quarantine: false };
+    }
     if (routeKind !== "attested" || upstreamState !== "verified_fresh") {
       return { outcome: "refuse_unverified", quarantine: false };
     }

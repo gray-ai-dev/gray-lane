@@ -100,8 +100,6 @@ type mirrorPool struct {
 	streamBudget xh2.StreamBudget
 	// connectCap bounds one vendor dial (proxyConnectCap; tests shorten it).
 	connectCap time.Duration
-	// ticketRedials counts the dials made again without a session ticket (dialVendor), for the life of the process.
-	ticketRedials atomic.Uint64
 
 	mu      sync.Mutex
 	entries map[string]*mirrorEntry
@@ -217,6 +215,9 @@ func (p *mirrorPool) entry(hello *mirroredHello, spec *egressSpec, addr, account
 	e.h1 = newMirrorH1Client(cfg, func(ctx context.Context) (net.Conn, error) {
 		return dial(ctx, false)
 	})
+	if spec != nil {
+		e.h1.checkIdle = idleConnDead
+	}
 	if hello.h2 {
 		e.h2 = newMirrorH2Client(cfg, hello, p.streamBudget, func(ctx context.Context) (net.Conn, error) {
 			return dial(ctx, true)
@@ -374,63 +375,49 @@ func (p *mirrorPool) RoundTrip(req *http.Request) (*http.Response, error) {
 // With sessions, a connection presents the vendor ticket bound to the caller's session slot (mirror_sessions.go, or
 // the entry's fallback cache for direct pool calls); the pre_shared_key extension is a resumed hello's last
 // (RFC 8446 4.2.11) and is left out while sessions holds no ticket. No 0-RTT data is sent.
-//
-// A handshake that presented a ticket and failed is made once more without one, on a new connection by the same way
-// (the same proxy or none), with the same structure and checks and within the same connectCap: uTLS v1.8.2 refuses a
-// HelloRetryRequest that answers a ticket, and a vendor may break off at one it does not like. No byte of a request is
-// written before a handshake is over, so nothing is sent twice. A handshake that ran out of its time is not made again.
 func (p *mirrorPool) dialVendor(ctx context.Context, hello *mirroredHello, spec *egressSpec, addr string, sessions utls.ClientSessionCache) (net.Conn, string, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, "", err
+	}
+	helloSpec, err := hello.spec()
+	if err != nil {
+		return nil, "", err
+	}
+	if hello.shuffles.Load() {
+		if err := shuffleHelloExtensions(helloSpec.Extensions); err != nil {
+			return nil, "", err
+		}
+	}
 	// The HTTP transports dial with the request's values but not its cancellation (net/http's getConn detaches it
 	// with context.WithoutCancel so a later request may take the connection), so the phase timer in forward does not
 	// reach this dial. Bound the whole connect phase here, as net/http bounds its own proxied CONNECT: a proxy that
 	// accepts TCP and never answers otherwise holds the dial, its fd and, on HTTP/2, every coalesced dial behind it.
 	ctx, stopConnect := context.WithTimeout(ctx, p.connectCap)
 	defer stopConnect()
-	conn, protocol, presented, err := p.dialVendorOnce(ctx, hello, spec, addr, sessions, true)
-	if err != nil && presented {
-		p.ticketRedials.Add(1)
-		conn, protocol, _, err = p.dialVendorOnce(ctx, hello, spec, addr, sessions, false)
-	}
-	return conn, protocol, err
-}
-
-// dialVendorOnce is one connection and one handshake of dialVendor; without ticket it presents none, and still keeps the
-// one the vendor issues. presented is whether a handshake that failed, not for its caller or its time, had presented a ticket.
-func (p *mirrorPool) dialVendorOnce(ctx context.Context, hello *mirroredHello, spec *egressSpec, addr string, sessions utls.ClientSessionCache, ticket bool) (_ net.Conn, protocol string, presented bool, _ error) {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, "", false, err
-	}
-	helloSpec, err := hello.spec()
-	if err != nil {
-		return nil, "", false, err
-	}
-	if hello.shuffles.Load() {
-		if err := shuffleHelloExtensions(helloSpec.Extensions); err != nil {
-			return nil, "", false, err
-		}
-	}
 	raw, err := p.tunnel(ctx, spec, addr)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", err
 	}
 	// The vendor's certificate is checked as crypto/tls checks it: the chain against egress's roots, for host.
 	config := &utls.Config{ServerName: host, RootCAs: p.roots, MinVersion: utls.VersionTLS12,
 		// Full records from the start when the client writes them (mirroredHello.fullRecords); else uTLS's
 		// dynamic sizing, as before.
 		DynamicRecordSizingDisabled: hello.fullRecords.Load()}
-	var kept *dialSessions
-	psk := &utls.UtlsPreSharedKeyExtension{}
 	if sessions != nil {
-		kept = &dialSessions{sessions: sessions, presents: ticket}
-		config.ClientSessionCache, config.OmitEmptyPsk = kept, true
-		helloSpec.Extensions = append(helloSpec.Extensions, psk)
+		config.ClientSessionCache, config.OmitEmptyPsk = sessions, true
+		helloSpec.Extensions = append(helloSpec.Extensions, &utls.UtlsPreSharedKeyExtension{})
 	}
-	wire := &handshakeConn{Conn: raw, dropsCCS: hello.sessionIDLen == 0}
-	conn := utls.UClient(wire, config, utls.HelloCustom)
+	var ccs *noDummyCCSConn
+	tlsTransport := raw
+	if hello.sessionIDLen == 0 {
+		ccs = &noDummyCCSConn{Conn: raw}
+		tlsTransport = ccs
+	}
+	conn := utls.UClient(tlsTransport, config, utls.HelloCustom)
 	if err := conn.ApplyPreset(helloSpec); err != nil {
 		_ = raw.Close()
-		return nil, "", false, err
+		return nil, "", err
 	}
 	// uTLS always makes a 32-byte session id (ApplyPreset, u_parrots.go); the hello's own length goes out instead.
 	// HelloCustom keeps HandshakeState.Hello as set here until the handshake marshals it (applyPresetByID).
@@ -440,7 +427,7 @@ func (p *mirrorPool) dialVendorOnce(ctx context.Context, hello *mirroredHello, s
 			sessionID = make([]byte, hello.sessionIDLen)
 			if _, err := rand.Read(sessionID); err != nil {
 				_ = raw.Close()
-				return nil, "", false, err
+				return nil, "", err
 			}
 		}
 		conn.HandshakeState.Hello.SessionId = sessionID
@@ -456,14 +443,10 @@ func (p *mirrorPool) dialVendorOnce(ctx context.Context, hello *mirroredHello, s
 			trace.TLSHandshakeDone(tls.ConnectionState{}, err)
 		}
 		_ = raw.Close()
-		// A TLS 1.3 ticket goes in the pre_shared_key extension, a TLS 1.2 one in the hello's own field.
-		offered := len(psk.Identities) > 0 || (conn.HandshakeState.Hello != nil && len(conn.HandshakeState.Hello.SessionTicket) > 0)
-		return nil, "", offered && wire.hellos.Load() > 0 && handshake.Err() == nil, err
+		return nil, "", err
 	}
-	wire.done.Store(true)
-	if kept != nil && wire.hellos.Load() > 1 {
-		// The vendor asked for another key share and would ask again: a ticket of this connection would fail the next.
-		kept.off.Store(true)
+	if ccs != nil {
+		ccs.done.Store(true)
 	}
 	scrubUTLSHandshakeState(conn)
 	state := conn.ConnectionState()
@@ -477,7 +460,7 @@ func (p *mirrorPool) dialVendorOnce(ctx context.Context, hello *mirroredHello, s
 			ServerName:         state.ServerName,
 		}, nil)
 	}
-	return conn, state.NegotiatedProtocol, false, nil
+	return conn, state.NegotiatedProtocol, nil
 }
 
 // scrubUTLSHandshakeState clears handshake-only fields uTLS retains on UConn after a completed TLS 1.3 handshake
@@ -649,35 +632,10 @@ func isMirrorTLSError(err error) bool {
 	return errors.As(err, &alert)
 }
 
-// dialSessions is the ticket store of one vendor handshake over the caller's.
-type dialSessions struct {
-	sessions utls.ClientSessionCache
-	// presents is whether the handshake may take a ticket.
-	presents bool
-	// off ends the keeping of the connection's tickets.
-	off atomic.Bool
-}
-
-func (c *dialSessions) Get(key string) (*utls.ClientSessionState, bool) {
-	if !c.presents {
-		return nil, false
-	}
-	return c.sessions.Get(key)
-}
-
-func (c *dialSessions) Put(key string, state *utls.ClientSessionState) {
-	if !c.off.Load() {
-		c.sessions.Put(key, state)
-	}
-}
-
-// handshakeConn is the vendor connection under the uTLS client. Until the handshake is over it counts the ClientHellos
-// written (two are a HelloRetryRequest's) and, with dropsCCS, leaves out the dummy ChangeCipherSpec of uTLS.
-//
-// dropsCCS is for a hello whose legacy_session_id is empty. uTLS
+// noDummyCCSConn is the vendor connection under the uTLS client of a hello whose legacy_session_id is empty. uTLS
 // v1.8.2 writes TLS 1.3's dummy ChangeCipherSpec (RFC 8446 D.4) on every TCP connection whatever the session id
 // (handshake_client_tls13.go sendDummyChangeCipherSpec), but a client not in middlebox compatibility mode, the one
-// whose empty session id the vendor saw, sends none. Until the handshake is over it drops a ChangeCipherSpec record
+// whose empty session id the vendor saw, sends none. Until the handshake is over this drops a ChangeCipherSpec record
 // that is not followed, in the same write, by a handshake record:
 //
 //   - TLS 1.3: the dummy one goes out buffered with the client's encrypted flight (outer type application_data), or
@@ -685,27 +643,13 @@ func (c *dialSessions) Put(key string, state *utls.ClientSessionState) {
 //   - TLS 1.2: the client's real ChangeCipherSpec goes out buffered with its Finished (outer type handshake). Kept.
 //
 // A write that is not whole TLS records goes out unchanged (crypto/tls writes whole records only).
-type handshakeConn struct {
+type noDummyCCSConn struct {
 	net.Conn
-	dropsCCS bool
-	hellos   atomic.Int32
-	done     atomic.Bool
+	done atomic.Bool
 }
 
-func (c *handshakeConn) Write(p []byte) (int, error) {
+func (c *noDummyCCSConn) Write(p []byte) (int, error) {
 	if c.done.Load() {
-		return c.Conn.Write(p)
-	}
-	n, err := c.writeHandshake(p)
-	// uTLS writes each ClientHello by itself: a handshake record (22) that starts with a client_hello (1).
-	if err == nil && len(p) > 5 && p[0] == 22 && p[5] == 1 {
-		c.hellos.Add(1)
-	}
-	return n, err
-}
-
-func (c *handshakeConn) writeHandshake(p []byte) (int, error) {
-	if !c.dropsCCS {
 		return c.Conn.Write(p)
 	}
 	out, changed := dropDummyCCS(p)
@@ -721,7 +665,7 @@ func (c *handshakeConn) writeHandshake(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// dropDummyCCS is p without the ChangeCipherSpec records handshakeConn drops, and whether there was one.
+// dropDummyCCS is p without the ChangeCipherSpec records noDummyCCSConn drops, and whether there was one.
 func dropDummyCCS(p []byte) ([]byte, bool) {
 	type record struct{ start, end int }
 	var records []record

@@ -66,7 +66,7 @@ export interface Workload {
 /** A request's resolved parameters: request > preset > the policy's `standard` (`resolveRoutingParams`). */
 export interface RoutingParams {
   readonly preset: Preset;
-  /** The request stated a preset or at least one member. */
+  /** The request stated a preset or at least one member: tiered routes join the formula. */
   readonly explicit: boolean;
   /** log2(pay_for_2x), log2(pay_for_half). */
   readonly alpha: number;
@@ -217,40 +217,6 @@ export const EXPLORE_MAX_PRICE_MULTIPLE = 1.25;
  * exploration refreshes, and its circuit already keeps an outage out.
  */
 export const CONGESTION_MIN_AVAILABILITY = 0.8;
-
-/** Route tiers admitted by `service_tier: "priority"` (handle-free dedicated priority routing). */
-export const PRIORITY_ROUTE_TIERS = ["fast", "priority"] as const;
-export type PriorityRouteTier = (typeof PRIORITY_ROUTE_TIERS)[number];
-
-/** Route tiers admitted by the `:nitro` model suffix (handle-free throughput-first routing). */
-export const NITRO_ROUTE_TIERS = ["fast", "priority", "turbo"] as const;
-export type NitroRouteTier = (typeof NITRO_ROUTE_TIERS)[number];
-
-/** Whether `tier` is admitted by `service_tier: "priority"` (`"fast"` or `"priority"`). */
-export function isPriorityRouteTier(tier: string | null | undefined): tier is PriorityRouteTier {
-  return tier === "fast" || tier === "priority";
-}
-
-/** Whether `tier` is admitted by `:nitro` (`"fast"`, `"priority"`, or `"turbo"`). */
-export function isNitroRouteTier(tier: string | null | undefined): tier is NitroRouteTier {
-  return tier === "fast" || tier === "priority" || tier === "turbo";
-}
-
-/**
- * Closeness bounds gating when `:nitro` lets accelerated routes lead the draw window ahead of standard routes:
- * - Availability must be at least `NITRO_LEAD_MIN_AVAILABILITY` (`0.8`, matching `CONGESTION_MIN_AVAILABILITY`)
- *   and within `NITRO_LEAD_AVAIL_BAND` (`0.05`, 5 percentage points) of the best standard route's availability.
- * - Once an accelerated route has its own measured or buffered-estimated throughput (`source.tps` is `"own"` or
- *   `"estimated"`), its throughput must be at least `NITRO_LEAD_TPS_MIN_RATIO` (`0.9`) of the best standard
- *   route's throughput. Cold-start accelerated routes (`source.tps` `"start"` or `"fixed"`) still lead while
- *   availability is healthy so new accelerated supply gathers samples.
- * When no accelerated route satisfies both bounds, all candidates rank together by `lnNitroUtility`.
- */
-export const NITRO_LEAD_MIN_AVAILABILITY = CONGESTION_MIN_AVAILABILITY;
-export const NITRO_LEAD_AVAIL_BAND = 0.05;
-export const NITRO_LEAD_TPS_MIN_RATIO = 0.9;
-/** Minimum failure-cost kappa applied in `lnNitroUtility` so degraded routes cannot outrank healthy standard supply on raw TPS alone. */
-export const NITRO_MIN_FAILURE_KAPPA = 4;
 
 /**
  * Minimum utility-equivalent savings required for a cross-protocol translated route to outrank a native route
@@ -507,8 +473,6 @@ export interface UtilityRoute {
   readonly summary: ScoringSummary | null;
   /** Its circuit for the request's mode is open (cooling, probing, or due). */
   readonly open: boolean;
-  /** Optional handle-free route tier (`"fast"`, `"priority"`, etc.); null/absent for standard routes. */
-  readonly tier?: string | null;
 }
 
 import type { CongestionMode } from "./soft-capacity.ts";
@@ -586,13 +550,6 @@ export interface UtilityInput {
    * one protocol): no translation penalty applies and ranking stays bit-for-bit identical to single-protocol mode.
    */
   readonly clientProtocol?: string;
-  /**
-   * True when the request opted into throughput-first `:nitro` routing: lets healthy, close-throughput accelerated
-   * (`fast` / `priority`) routes lead the draw window while keeping standard routes ranked behind them for
-   * failover, and ranks all candidates together by throughput-first `lnNitroUtility` whenever accelerated supply is
-   * degraded or slower than standard supply.
-   */
-  readonly nitro?: boolean;
 }
 
 /** One candidate's part of the evidence. */

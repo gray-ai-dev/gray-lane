@@ -688,7 +688,7 @@ type wirePacingStatusRequest struct {
 	Accounts []string `json:"accounts"`
 	Model    string   `json:"model"`
 	// ClientClass, Protocol and RequestedModel, optional: the request the lane asks for, as its registration names it
-	// (stack_clients.go). The lane asks of accounts that take the client alone.
+	// (stack_clients.go). Checked only: the lane asks of accounts that take the client alone.
 	ClientClass    *string `json:"client_class"`
 	Protocol       string  `json:"protocol"`
 	RequestedModel string  `json:"requested_model"`
@@ -767,11 +767,7 @@ func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry
 		writeRefusal(rec, errStackControlInvalid)
 		return
 	}
-	caller := stackCaller{class: stackClientUnknown, route: clientRoute{req.Protocol, req.RequestedModel}}
-	if req.ClientClass != nil {
-		caller.class = *req.ClientClass
-	}
-	if !validClientClass(caller.class) || (req.Protocol != "" && stackProtocolRoutes[req.Protocol] == nil) ||
+	if (req.ClientClass != nil && !validClientClass(*req.ClientClass)) || (req.Protocol != "" && stackProtocolRoutes[req.Protocol] == nil) ||
 		(req.RequestedModel != "" && !validModelID(req.RequestedModel)) {
 		entry.Error = errStackControlInvalid
 		writeRefusal(rec, errStackControlInvalid)
@@ -811,9 +807,8 @@ func (s *server) servePacingStatus(rec *responseRecorder, r *http.Request, entry
 	snapshots := make([]accountStatusSnapshot, 0, len(req.Accounts))
 	known := s.stack.accountIDs()
 	for _, id := range req.Accounts {
-		// An account let through though its proxy is down (stack_proxy_rest.go) is asked, but is no free account.
-		snap := accountStatusSnapshot{pacingWait: pacingWaits[id], known: known[id] && !s.stack.health.proxyResting(id)}
-		if entry := s.stack.coolingRefusal(id, req.Model, caller); entry != nil {
+		snap := accountStatusSnapshot{pacingWait: pacingWaits[id], known: known[id]}
+		if entry := s.stack.coolingRefusal(id, req.Model); entry != nil {
 			snap.coolingKind = coolingRefusalKind(entry, false)
 			if snap.coolingKind == coolingKindRateLimit {
 				snap.coolingWait = coolingRetryAfterMS(entry, false, 0, nowMS)

@@ -1,6 +1,6 @@
 import { get, isObject, type Json, type JsonObject, cloneJson } from "@gray/json";
 import { Overlay, type Protocol, attemptOverlay, openAiFamily } from "@gray/protocol";
-import { GRAY_LANE_REWRITES_V1, GRAY_LANE_REWRITES_V3_TEXT, GRAY_LANE_REWRITES_V4_TEXT, GRAY_LANE_REWRITES_V5_TEXT, WRAP_INPUT_TEXT_PATH, checkOfficialUpstream, stackStoreOff, type GrayRewriteOp, type LaneRewritePolicy } from "@gray/lane";
+import { GRAY_LANE_REWRITES_V1, GRAY_LANE_REWRITES_V3_TEXT, WRAP_INPUT_TEXT_PATH, checkOfficialUpstream, stackStoreOff, type GrayRewriteOp, type LaneRewritePolicy } from "@gray/lane";
 import type { RewriteCap, RewritePlan, RewriteRemoval } from "./types.ts";
 
 /**
@@ -149,17 +149,8 @@ export function storeOffBackend(url: string): boolean {
  * The whole plan: the request's decisions plus the route's upstream model, whether the route is
  * the Codex backend (design v2 §C.7, M2; D129), and whether the route enforces `store: false`.
  */
-export function planRewrites(decisions: RewriteDecisions, upstreamModel: string, codex = false, storeOff = false, stripServiceTier = false): RewritePlan {
-  return {
-    upstreamModel,
-    cap: decisions.cap,
-    removals: decisions.removals,
-    includeUsage: decisions.includeUsage,
-    codex,
-    storeOff,
-    ...(stripServiceTier ? { stripServiceTier: true } : {}),
-    collapsed: decisions.collapsed,
-  };
+export function planRewrites(decisions: RewriteDecisions, upstreamModel: string, codex = false, storeOff = false): RewritePlan {
+  return { upstreamModel, cap: decisions.cap, removals: decisions.removals, includeUsage: decisions.includeUsage, codex, storeOff, collapsed: decisions.collapsed };
 }
 
 /**
@@ -181,7 +172,6 @@ export function planOverlay(plan: RewritePlan, protocol: Protocol, stream: boole
     overlay.set("store", false);
   }
   for (const removal of plan.removals) applyRemoval(overlay, removal.path, body);
-  if (plan.stripServiceTier === true && openAiFamily(protocol)) overlay.remove("service_tier");
   return overlay;
 }
 
@@ -290,9 +280,6 @@ export function planOps(plan: RewritePlan, protocol: Protocol, body: Json): Plan
     if (!removalPresent(body, removal.path)) continue;
     ops.push({ op: "remove_member", path: removal.path });
   }
-  if (plan.stripServiceTier === true && openAiFamily(protocol) && removalPresent(body, "/service_tier")) {
-    ops.push({ op: "remove_member", path: "/service_tier" });
-  }
   return { ok: true, ops };
 }
 
@@ -316,14 +303,10 @@ export function codexInputOp(body: Json): GrayRewriteOp | null {
 }
 
 /**
- * The policy a request's ops are declared in: gray-lane-rewrites-v5 when one of them writes `/cache_salt` (a superset
- * of v4), gray-lane-rewrites-v4 when one of them removes `/service_tier` (a superset of v3), gray-lane-rewrites-v3 when
- * one of them is `wrap_input_text`, and v1 otherwise.
- * An event names one policy and a verifier replays the ops of one request under one, so every op of a request
- * names the same.
+ * The policy a request's ops are declared in: gray-lane-rewrites-v3 when one of them is `wrap_input_text`, which only
+ * v3 has, and v1 otherwise, so a request that needs no such op is declared exactly as before v3. An event names one
+ * policy and a verifier replays the ops of one request under one, so every op of a request names the same.
  */
 export function rewritePolicyOf(ops: readonly GrayRewriteOp[]): LaneRewritePolicy {
-  if (ops.some((op) => op.path === "/cache_salt")) return GRAY_LANE_REWRITES_V5_TEXT;
-  if (ops.some((op) => op.op === "remove_member" && op.path === "/service_tier")) return GRAY_LANE_REWRITES_V4_TEXT;
   return ops.some((op) => op.op === "wrap_input_text") ? GRAY_LANE_REWRITES_V3_TEXT : GRAY_LANE_REWRITES_V1;
 }

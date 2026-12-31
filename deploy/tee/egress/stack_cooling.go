@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -230,15 +229,9 @@ func (h *stackHealth) runRulesLocked(o stackObservation, caps authAccountCaps, n
 		return false, authEffect{}
 	}
 	nowMS := now.UnixMilli()
-	refusal := refusalOf(o)
-	st := h.auth[o.account]
-	held := st != nil && st.state == authStateHeldAuth
 	handled, authFull, authEff := h.observeOAuthAuthLocked(o, caps, now)
 	full = full || authFull
 	eff = authEff
-	if refusal != "" {
-		eff.accountID, eff.refusal, eff.credHash, eff.held = o.account, refusal, o.credHash, held
-	}
 	if !handled {
 		switch {
 		case o.status < 400:
@@ -551,7 +544,7 @@ func (h *stackHealth) enforcedLocked(key coolingKey, nowMS int64) (*coolingEntry
 
 // coolingRefusal is S40's check of a relay call: the enforced entry of the account or of the account × the rid's
 // upstream model, the one ending later when both are (a hold beats a cool), as a copy; nil when the call may go.
-func (st *stack) coolingRefusal(account, model string, caller stackCaller) *coolingEntry {
+func (st *stack) coolingRefusal(account, model string) *coolingEntry {
 	h := st.health
 	nowMS := st.now().UnixMilli()
 	h.mu.Lock()
@@ -560,9 +553,6 @@ func (st *stack) coolingRefusal(account, model string, caller stackCaller) *cool
 		if byModel, _ := h.enforcedLocked(coolingKey{account, model}, nowMS); byModel != nil && (found == nil || byModel.laterThan(found)) {
 			found = byModel
 		}
-	}
-	if rest := h.restRefusalLocked(account, model, caller, nowMS); rest != nil && (found == nil || rest.laterThan(found)) {
-		found = rest
 	}
 	var copied *coolingEntry
 	if found != nil {
@@ -610,8 +600,7 @@ type coolingDocument struct {
 
 // putCooling applies a cooling push (S40): false for a push sequence below the highest accepted. It replaces the
 // rules and mode; drops the entries of accounts not listed and those whose generation is below their account's;
-// adds the restore entries whose generation equals their account's, that are not present and have not ended, but for a
-// rest over a proxy, which egress finds again itself (stack_proxy_rest.go).
+// adds the restore entries whose generation equals their account's, that are not present and have not ended.
 func (h *stackHealth) putCooling(doc coolingDocument, push uint64, nowMS int64) (accepted, full bool) {
 	now := time.UnixMilli(nowMS)
 	h.mu.Lock()
@@ -645,7 +634,7 @@ func (h *stackHealth) putCooling(doc coolingDocument, push uint64, nowMS int64) 
 	}
 	for _, entry := range doc.restore {
 		gen, listed := h.gens[entry.account]
-		if !listed || entry.gen != gen || entry.ended(nowMS) || entry.ruleID == stackProxyDownRule || h.entries[coolingKey{entry.account, entry.model}] != nil {
+		if !listed || entry.gen != gen || entry.ended(nowMS) || h.entries[coolingKey{entry.account, entry.model}] != nil {
 			continue
 		}
 		if entry.clears.credential && entry.credGen > 0 {
@@ -667,7 +656,6 @@ func (h *stackHealth) putCooling(doc coolingDocument, push uint64, nowMS int64) 
 			effects = append(effects, eff)
 		}
 	}
-	h.clearRestsLocked()
 	h.pruneLocked()
 	h.mu.Unlock()
 	h.dispatchAuthEffects(effects)
@@ -732,6 +720,16 @@ func (h *stackHealth) tableChangedLocked(hashes map[string][]string, credGens ma
 	}
 	h.tableHashes = hashes
 	h.tableCredGens = credGens
+	for account := range h.clientHours {
+		if len(hashes[account]) == 0 {
+			delete(h.clientHours, account)
+		}
+	}
+	for account := range h.refusedLast {
+		if len(hashes[account]) == 0 {
+			delete(h.refusedLast, account)
+		}
+	}
 	h.pruneLocked()
 	return effects
 }
@@ -1012,25 +1010,6 @@ func (h *stackHealth) coolingView(nowMS int64) stackCoolingView {
 			view.Accounts = append(view.Accounts, stackCoolingViewEntry{ID: entry.account, Model: modelOf(entry.model), UntilMS: entry.until()})
 		}
 	}
-	// The rests over a proxy stand beside the entries: a place both refuse is listed once, with the later end.
-	at := make(map[coolingKey]int, len(view.Accounts))
-	for i, v := range view.Accounts {
-		at[coolingKey{v.ID, textOf(v.Model)}] = i
-	}
-	for _, key := range h.restViewLocked(nowMS) {
-		until := h.proxyRests[key.account].entry.until()
-		if i, listed := at[key]; !listed {
-			view.Accounts = append(view.Accounts, stackCoolingViewEntry{ID: key.account, Model: modelOf(key.model), UntilMS: until})
-		} else if v := &view.Accounts[i]; v.UntilMS != nil && *v.UntilMS < *until {
-			v.UntilMS = until
-		}
-	}
-	slices.SortFunc(view.Accounts, func(a, b stackCoolingViewEntry) int {
-		if a.ID != b.ID {
-			return strings.Compare(a.ID, b.ID)
-		}
-		return strings.Compare(textOf(a.Model), textOf(b.Model))
-	})
 	h.mu.Unlock()
 	h.dispatchAuthEffects(effects)
 	return view
@@ -1049,13 +1028,6 @@ func (h *stackHealth) sortedKeysLocked() []coolingKey {
 		return keys[i].model < keys[j].model
 	})
 	return keys
-}
-
-func textOf(text *string) string {
-	if text == nil {
-		return ""
-	}
-	return *text
 }
 
 func modelOf(model string) *string {

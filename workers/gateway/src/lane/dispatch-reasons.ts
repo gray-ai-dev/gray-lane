@@ -24,8 +24,6 @@ export const DISPATCH_SKIP_LABELS = [
   "retry_concurrency",
   "gate",
   "price_above_bound",
-  // The route is dearer than the hold, and the hold could not be raised to cover it (docs/holds-raise.md).
-  "hold_raise_refused",
   "time_left",
   // The dispatcher's last resort for a held supplier (holdOffRoute), a body too large (admits, STACK_OVER_LIMIT_SKIP),
   // and a lane policy that answered nothing (dispatch-env.ts).

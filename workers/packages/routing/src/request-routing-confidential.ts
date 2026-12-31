@@ -3,7 +3,6 @@
 // this shape; the server's request_log/routing_build.rs is the same, for the `request-routing` vectors.
 
 import { isPriceOverflowDisclosureReason } from "@gray/attest/price-guard";
-import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type RequestedSort } from "./utility-types.ts";
 import {
   FAILOVER_PRICE_MULTIPLE_THRESHOLD,
@@ -11,8 +10,6 @@ import {
   ROUTING_DISPATCH_SHARD_PATTERN,
   ROUTING_DISPATCH_SKIP_REASON_PATTERN,
   ROUTING_DISPATCH_SKIP_STEPS,
-  ROUTING_HOLD_RAISE_MAX_MICROUSD,
-  ROUTING_HOLD_RAISE_REASONS,
   ROUTING_POOL_FALLBACK_REASONS,
   ROUTING_POOL_ID_PATTERN,
   ROUTING_POOL_REFUSAL_REASONS,
@@ -32,7 +29,6 @@ import {
   type RoutingDispatchSkipStep,
   type RoutingExclusion,
   type RoutingExplore,
-  type RoutingHoldRaise,
   type RoutingPoolFallback,
   type RoutingPoolRefusal,
   type RoutingPreferenceSummary,
@@ -135,7 +131,6 @@ export function confidentialRouting(record: RequestRoutingRecord): RequestRoutin
     ...clientRetryingOnly(record.client_retrying),
     ...retryStopOnly(record.retry_stop),
     ...conversationSourceOnly(record.conversation_source),
-    ...holdRaiseOnly(record.hold_raise, record.refusal),
   };
 }
 
@@ -169,14 +164,12 @@ function exploreOnly(explore: RoutingExplore | undefined, head: OpsRequestRoutin
 }
 
 const SKIP_REASONS: ReadonlySet<string> = new Set(ROUTING_SKIP_REASONS);
-const VALID_PROTOCOLS: ReadonlySet<string> = new Set(PROTOCOLS);
 
 /**
  * The candidates passed over before a 0-attempt refusal (`skipped`, since 2026-12-13: a read names why a
- * route was out), each copied by name: the route's endpoint id (as `chosen` names one), its closed reason, its detail
- * when the detail is one of the dispatch skip's closed tokens and never `client_not_accepted` (which would say what the
- * client is), and optional closed route `protocol` (`PROTOCOLS`, Rule 3). An entry that is not so is dropped; none left,
- * no member.
+ * route was out), each copied by name: the route's endpoint id (as `chosen` names one), its closed reason and its detail
+ * when the detail is one of the dispatch skip's closed tokens and never `client_not_accepted`, which would say what the
+ * client is. An entry that is not so is dropped; none left, no member.
  */
 function skippedOnly(skipped: readonly RoutingSkippedCandidate[] | undefined): { readonly skipped?: readonly RoutingSkippedCandidate[] } {
   if (!Array.isArray(skipped)) return {};
@@ -186,13 +179,7 @@ function skippedOnly(skipped: readonly RoutingSkippedCandidate[] | undefined): {
     if (typeof e.endpoint_id !== "string" || e.endpoint_id.length === 0 || e.endpoint_id.length > 256) continue;
     if (typeof e.reason !== "string" || !SKIP_REASONS.has(e.reason)) continue;
     if (typeof e.detail !== "string" || e.detail === "client_not_accepted" || !ROUTING_DISPATCH_SKIP_REASON_PATTERN.test(e.detail)) continue;
-    if (e.protocol !== undefined && (typeof e.protocol !== "string" || !VALID_PROTOCOLS.has(e.protocol))) continue;
-    kept.push({
-      endpoint_id: e.endpoint_id,
-      reason: e.reason,
-      detail: e.detail,
-      ...(e.protocol === undefined ? {} : { protocol: e.protocol as Protocol }),
-    });
+    kept.push({ endpoint_id: e.endpoint_id, reason: e.reason, detail: e.detail });
     if (kept.length === 32) break;
   }
   return kept.length === 0 ? {} : { skipped: kept };
@@ -245,7 +232,6 @@ function preferenceSummaryOnly(summary: RoutingPreferenceSummary | undefined): {
   if (summary.sort !== null && (typeof summary.sort !== "string" || !SORTS.has(summary.sort))) return {};
   if (typeof summary.max_price_set !== "boolean" || typeof summary.allow_fallbacks !== "boolean") return {};
   if (typeof summary.affinity_mode !== "string" || !AFFINITIES.has(summary.affinity_mode)) return {};
-  if (summary.pinned !== undefined && typeof summary.pinned !== "boolean") return {};
   return {
     preference_summary: {
       sources,
@@ -256,7 +242,6 @@ function preferenceSummaryOnly(summary: RoutingPreferenceSummary | undefined): {
       max_price_set: summary.max_price_set,
       allow_fallbacks: summary.allow_fallbacks,
       affinity_mode: summary.affinity_mode as AffinityMode,
-      ...(summary.pinned === undefined ? {} : { pinned: summary.pinned }),
     },
   };
 }
@@ -269,15 +254,6 @@ function clientRetryingOnly(retrying: boolean | undefined): { readonly client_re
 /** Which kind of thing could name the conversation (`CONVERSATION_SOURCES`), one closed word: never the name, a hash or a length. */
 function conversationSourceOnly(source: ConversationSource | undefined): { readonly conversation_source?: ConversationSource } {
   return source !== undefined && (CONVERSATION_SOURCES as readonly unknown[]).includes(source) ? { conversation_source: source } : {};
-}
-
-/** A raise of the hold that failed: a closed word and the bound it needed, each copied by name, and none beside a refusal; anything else leaves nothing. */
-function holdRaiseOnly(raise: RoutingHoldRaise | undefined, refusal: OpsRequestRouting["refusal"]): { readonly hold_raise?: RoutingHoldRaise } {
-  if (raise === undefined || raise === null || typeof raise !== "object" || refusal !== null) return {};
-  const { reason, required_microusd } = raise;
-  if (!(ROUTING_HOLD_RAISE_REASONS as readonly unknown[]).includes(reason)) return {};
-  if (!Number.isSafeInteger(required_microusd) || required_microusd < 1 || required_microusd > ROUTING_HOLD_RAISE_MAX_MICROUSD) return {};
-  return { hold_raise: { reason, required_microusd } };
 }
 
 /** Closed retry-stop reason (`ROUTING_RETRY_STOPS`), dropped fail-closed on any unknown value. */

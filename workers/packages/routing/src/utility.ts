@@ -21,18 +21,7 @@ import {
   withinCongestionPriceCap,
   type CongestionMode,
 } from "./soft-capacity.ts";
-import {
-  CONGESTION_MIN_AVAILABILITY,
-  CONSTRAINTS,
-  EXPLORE_MAX_PRICE_MULTIPLE,
-  NITRO_LEAD_AVAIL_BAND,
-  NITRO_LEAD_MIN_AVAILABILITY,
-  NITRO_LEAD_TPS_MIN_RATIO,
-  NITRO_MIN_FAILURE_KAPPA,
-  TRANSLATION_PENALTY_LN_U,
-  TTFT_PERCENTILES,
-  isNitroRouteTier,
-} from "./utility-types.ts";
+import { CONGESTION_MIN_AVAILABILITY, CONSTRAINTS, EXPLORE_MAX_PRICE_MULTIPLE, TRANSLATION_PENALTY_LN_U, TTFT_PERCENTILES } from "./utility-types.ts";
 import type {
   Constraint,
   EffectiveMetrics,
@@ -312,77 +301,6 @@ export function failureMultiplier(availability: number, kappa: number): number {
   return kappa === 0 ? 1 : 1 + (kappa * (1 - availability)) / availability;
 }
 
-/**
- * Throughput-first score for `:nitro` requests on token-priced generation APIs: prioritizes measured/effective TPS
- * and availability (applying at least `NITRO_MIN_FAILURE_KAPPA` so degraded routes cannot outrank healthy standard
- * supply on raw TPS alone), applies TTFT sensitivity when configured, and uses a light cost tie-breaker
- * (`0.01 * ln(c_eff)`) so faster routes win decisively while equal-speed routes still prefer lower cost.
- */
-function lnNitroUtility(price: RoutePrice, metrics: EffectiveMetrics, params: RoutingParams, generative: boolean, kappa: number, workload: Workload): number {
-  if (!generative || price.meter === "units") return lnUtility(price, metrics, params, generative, kappa, workload);
-  const cost = workloadCost(price, workload);
-  const availMult = failureMultiplier(metrics.availability, Math.max(kappa, NITRO_MIN_FAILURE_KAPPA));
-  const cEff = Math.max(cost * failureMultiplier(metrics.availability, kappa) + (1 - metrics.availability) * params.failureCostUsd, COST_FLOOR_USD);
-  let lnU = Math.log(Math.max(metrics.tps, TPS_FLOOR)) - Math.log(availMult) - 0.01 * Math.log(cEff);
-  if (params.beta !== 0) {
-    lnU -= params.beta * Math.log(Math.max(ttftAt(metrics, params.ttftPercentile), TTFT_FLOOR_MS));
-  }
-  return lnU;
-}
-
-/**
- * Whether an accelerated route's effective metrics qualify it to lead the `:nitro` draw window ahead of standard
- * routes: availability must meet `NITRO_LEAD_MIN_AVAILABILITY` and stay within `NITRO_LEAD_AVAIL_BAND` of the best
- * standard route, and measured/estimated throughput (`own` / `estimated`) must stay at least `NITRO_LEAD_TPS_MIN_RATIO`
- * of the best standard route's throughput. Cold-start routes (`start` / `fixed` TPS) still lead while availability is
- * healthy so new accelerated supply gathers samples.
- */
-function nitroAcceleratedQualifiesToLead(metrics: EffectiveMetrics, bestStdAvail: number, bestStdTps: number): boolean {
-  if (metrics.availability < NITRO_LEAD_MIN_AVAILABILITY) return false;
-  if (metrics.availability < bestStdAvail - NITRO_LEAD_AVAIL_BAND) return false;
-  if ((metrics.source.tps === "own" || metrics.source.tps === "estimated") && metrics.tps < bestStdTps * NITRO_LEAD_TPS_MIN_RATIO) {
-    return false;
-  }
-  return true;
-}
-
-/**
- * Selects the `:nitro` accelerated lead subset of `group` (indices into `scored`): returns the qualifying accelerated
- * indices when at least one accelerated route passes the closeness bounds relative to standard routes in `group`
- * (or when no standard route is in `group`), else `null` (rank all routes in `group` together by `lnNitroUtility`).
- * Shared by `band()` and `nitroHasQualifyingLead()`.
- */
-function nitroLeadIndices(group: readonly number[], scored: readonly Scored[]): number[] | null {
-  const accIndices = group.filter((i) => isNitroRouteTier(scored[i]!.route.tier));
-  if (accIndices.length === 0) return null;
-  const stdIndices = group.filter((i) => !isNitroRouteTier(scored[i]!.route.tier));
-  if (stdIndices.length === 0) return accIndices;
-  let bestStdAvail = -Infinity;
-  let bestStdTps = -Infinity;
-  for (const i of stdIndices) {
-    const m = scored[i]!.facts.metrics;
-    if (m.availability > bestStdAvail) bestStdAvail = m.availability;
-    if (m.tps > bestStdTps) bestStdTps = m.tps;
-  }
-  const qualifyingAcc = accIndices.filter((i) => nitroAcceleratedQualifiesToLead(scored[i]!.facts.metrics, bestStdAvail, bestStdTps));
-  return qualifyingAcc.length > 0 ? qualifyingAcc : null;
-}
-
-/**
- * Whether `input`'s constraint-filtered candidates contain an accelerated (`fast` / `priority` / `turbo`) route that
- * qualifies to lead `:nitro` traffic ahead of the surviving standard routes (uses the exact same `prepare()` constraint
- * filter and `nitroLeadIndices()` selection as `rankByUtility()` / `band()` so a pinned standard session does not churn
- * redraws when accelerated supply fails a preset or request constraint such as `interactive` `min_availability`).
- */
-export function nitroHasQualifyingLead(input: UtilityInput): boolean {
-  const prepared = prepare(input);
-  if (prepared.outcome.kind !== "passed") return false;
-  const [tokens, units] = meterGroups(prepared.outcome.alive, prepared.scored);
-  const leadingGroup = tokens.length > 0 ? tokens : units;
-  if (leadingGroup.length === 0) return false;
-  return nitroLeadIndices(leadingGroup, prepared.scored) !== null;
-}
-
 /** `ln U` of a route (docs "Score"), failures priced at `kappa` (the policy's κ); a non-generative API or a unit price: price only. */
 export function lnUtility(price: RoutePrice, metrics: EffectiveMetrics, params: RoutingParams, generative: boolean, kappa: number, workload: Workload = params.workload): number {
   const cost = workloadCost(price, workload);
@@ -611,11 +529,7 @@ function score(input: UtilityInput): Scored[] {
     const metrics = metricsOf(route, start, rules, input.feedAvailable);
     const routeWorkload = effectiveWorkloadForRoute(params.workload, route.protocol, clientProtocol);
     const facts: Facts = { metrics, presetBandFloor: input.presetBandFloor ?? null, cost: workloadCost(route.price, routeWorkload), unit: route.price.meter === "units", reference, contextTokens: input.contextTokens };
-    const rawLnU =
-      input.nitro === true
-        ? lnNitroUtility(route.price, metrics, params, input.generative, input.policy.failureCostKappa, routeWorkload)
-        : lnUtility(route.price, metrics, params, input.generative, input.policy.failureCostKappa, routeWorkload);
-    const baseLnU = preferred(rawLnU, input.policy, route, input.nowMs);
+    const baseLnU = preferred(lnUtility(route.price, metrics, params, input.generative, input.policy.failureCostKappa, routeWorkload), input.policy, route, input.nowMs);
     return {
       route,
       facts,
@@ -691,10 +605,8 @@ export function prepare(input: UtilityInput): Prepared {
  */
 export function explorePool(groupBand: Band, pastFloor: readonly number[], scored: readonly Scored[], clientProtocol: string | undefined): readonly number[] {
   const unit = scored[groupBand.window[0]![0]]!.facts.unit;
-  let pool = [...groupBand.outside, ...pastFloor.filter((i) => scored[i]!.facts.unit === unit)].sort((a, b) => a - b);
-  if (groupBand.nativeLed === true) pool = pool.filter((i) => scored[i]!.route.protocol === clientProtocol);
-  if (groupBand.acceleratedLed === true) pool = pool.filter((i) => isNitroRouteTier(scored[i]!.route.tier));
-  return pool;
+  const pool = [...groupBand.outside, ...pastFloor.filter((i) => scored[i]!.facts.unit === unit)].sort((a, b) => a - b);
+  return groupBand.nativeLed === true ? pool.filter((i) => scored[i]!.route.protocol === clientProtocol) : pool;
 }
 
 /** Whether a request ranked with `input`'s policy and seeds draws exploration at all, session and candidates aside: known before it is ranked, so its hold can be sized for the route. */
@@ -729,8 +641,6 @@ export interface Band {
   readonly spilloverAnchorCost?: number;
   /** True when a native route led or tied a mixed-protocol group, keeping translated routes out of W and exploration. */
   readonly nativeLed?: true;
-  /** True when `:nitro` has at least one accelerated (`fast` / `priority`) candidate, keeping standard routes in `outside` for failover. */
-  readonly acceleratedLed?: true;
 }
 
 /** Explicit congestion inputs passed from `UtilityInput` into `band()`. */
@@ -769,24 +679,14 @@ export function weightBelow(below: number, tau: number): number {
 }
 
 /** The band of `group` (indices into `scored`, in canonical order). */
-export function band(group: readonly number[], scored: readonly Scored[], policy: RoutingPolicy, congestion?: BandCongestionOptions, clientProtocol?: string, nitro = false): Band {
-  let acceleratedLed = false;
-  let leadGroup: readonly number[] = group;
-  if (nitro) {
-    const nitroLead = nitroLeadIndices(group, scored);
-    if (nitroLead !== null) {
-      acceleratedLed = true;
-      leadGroup = nitroLead;
-    }
-  }
-  const leadSet = acceleratedLed ? new Set(leadGroup) : null;
+export function band(group: readonly number[], scored: readonly Scored[], policy: RoutingPolicy, congestion?: BandCongestionOptions, clientProtocol?: string): Band {
   let lnMax = -Infinity;
   let nativeBestLnU = -Infinity;
   let hasTranslated = false;
   if (clientProtocol === undefined) {
-    for (const i of leadGroup) lnMax = Math.max(lnMax, scored[i]!.lnU);
+    for (const i of group) lnMax = Math.max(lnMax, scored[i]!.lnU);
   } else {
-    for (const i of leadGroup) {
+    for (const i of group) {
       const s = scored[i]!;
       if (s.lnU > lnMax) lnMax = s.lnU;
       if (s.route.protocol === clientProtocol) {
@@ -801,7 +701,7 @@ export function band(group: readonly number[], scored: readonly Scored[], policy
   const inside: number[] = [];
   const outside: number[] = [];
   for (const i of group) {
-    if ((leadSet === null || leadSet.has(i)) && scored[i]!.lnU >= boundary && (!nativeLed || scored[i]!.route.protocol === clientProtocol)) {
+    if (scored[i]!.lnU >= boundary && (!nativeLed || scored[i]!.route.protocol === clientProtocol)) {
       inside.push(i);
     } else {
       outside.push(i);
@@ -813,7 +713,7 @@ export function band(group: readonly number[], scored: readonly Scored[], policy
   // to the unchanged base path below, preserving bit-for-bit identity with main.
   if (congestion !== undefined && inside.length > 0 && group.some((i) => scored[i]!.declineRate > 0)) {
     const congested = congestedBand(group, inside, lnMax, scored, policy, congestion);
-    return { ...congested, ...(nativeLed ? { nativeLed: true as const } : {}), ...(acceleratedLed ? { acceleratedLed: true as const } : {}) };
+    return nativeLed ? { ...congested, nativeLed: true } : congested;
   }
 
   // One share per operator: the highest weight of its routes in W, split between them.
@@ -830,14 +730,7 @@ export function band(group: readonly number[], scored: readonly Scored[], policy
     const [max, routes] = operators.get(scored[i]!.route.operator)!;
     return [i, max / routes] as const;
   });
-  return {
-    lnMax,
-    window,
-    outside,
-    operators,
-    ...(nativeLed ? { nativeLed: true as const } : {}),
-    ...(acceleratedLed ? { acceleratedLed: true as const } : {}),
-  };
+  return nativeLed ? { lnMax, window, outside, operators, nativeLed: true } : { lnMax, window, outside, operators };
 }
 
 /**
@@ -1109,7 +1002,7 @@ export function exploreCandidates(outside: readonly number[], anchorCost: number
  * exploration, which may put a route of `pastFloor` at the head; that route is then a candidate, no longer excluded.
  */
 function orderGroup(group: readonly number[], pastFloor: readonly number[], scored: readonly Scored[], input: UtilityInput, routes: Evidence["routes"]): GroupOrder {
-  const groupBand = band(group, scored, input.policy, bandCongestionOf(input), input.clientProtocol, input.nitro === true);
+  const groupBand = band(group, scored, input.policy, bandCongestionOf(input), input.clientProtocol);
   for (const [i] of groupBand.window) routes[i]!.inWindow = true;
   const order = draw(groupBand.window, input.seed);
 

@@ -211,11 +211,6 @@ export class Peer {
    * downgraded to 4 MiB if the peer or its egress refuses a >4 MiB body with `body_over_stack_limit`.
    */
   maxBodyBytes: number = PEER_DEFAULT_MAX_BODY_BYTES;
-  /**
-   * The boot's hello advertised `account_accepted_clients`: its egress enforces the accounts' client lists, and it reads
-   * `client_class` in the envelope and the read word `decline_client_refused`. False until a hello says so.
-   */
-  acceptsClients = false;
   work: Promise<void> | null = null;
   /** Monotonic fencing token of the current background job (`PeerRegistry.maintain`): superseded jobs cannot mutate this peer. */
   workId = 0;
@@ -300,11 +295,6 @@ export interface PeerCallInput {
    * `relay_changes`. Absent otherwise.
    */
   readonly relayChanges?: "exclude";
-  /**
-   * The class of the request's client (`route-clients.ts` `clientClassOf`): the envelope's `client_class`, for a peer
-   * that advertised it alone.
-   */
-  readonly clientClass?: string;
   /** True for an Anthropic token-counting request (`POST /v1/messages/count_tokens`); absent on generation calls. */
   readonly countTokens?: boolean;
   /**
@@ -380,11 +370,6 @@ export interface LanePeerCall {
   /** The hop's `end`, waited for until `untilMs` by the entry's clock; null when none came by then (`PeerCall.endWithin`). */
   endWithin(untilMs: number): Promise<PeerEndDto | null>;
   send(): Promise<PeerSent>;
-  /**
-   * Non-destructive read-only `GET /v1/peer/attempts/<rid>` within `untilMs`: checks whether the stack VM
-   * has dialed a vendor without closing the in-flight hop or mutating `followed`, late trace, or late receipt.
-   */
-  peekState(untilMs: number, signal?: AbortSignal): Promise<PeerAttemptState | null>;
   followUp(untilMs: number): Promise<PeerAttemptsReply | null>;
   /**
    * The attempt's trace from the follow-up when its hop ended without `end` (the entry let go of it first), asked until

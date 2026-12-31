@@ -1,6 +1,5 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ENTRY_TRANSLATED_APIS, entryTranslations, entryTranslationTargets, type EntryOffer } from "@gray/snapshot";
-import { isConfidentialView } from "./confidential.ts";
 import type { Protocol } from "@gray/protocol";
 import { PolicyError, TranslationPolicy } from "@gray/translation";
 import { type GatewaySnapshot, type RouteRecord, namesOnly } from "./snapshot.ts";
@@ -58,13 +57,7 @@ export function entryRulesOver(offers: Iterable<EntryOffer>, off: boolean): Tran
   return table.size === 0 ? NO_TRANSLATION : { upstreams: (model, client) => table.get(model)?.get(client) };
 }
 
-/** Per snapshot object: a confidential view (confidential.ts) and its snapshot are read side by side. */
-const entryRulesBySnapshot = new WeakMap<GatewaySnapshot, TranslationRules>();
-
-/** Whether a request read through `snapshot` may be translated onto `route`: never a lane relay's, a marked one inside a confidential view alone. */
-function translatable(snapshot: GatewaySnapshot, route: RouteRecord): boolean {
-  return route.auth !== "lane_relay" && (route.attestedUpstream !== true || isConfidentialView(snapshot));
-}
+let entry: { readonly snapshot: GatewaySnapshot; readonly rules: TranslationRules } | null = null;
 
 /**
  * `entryRulesOver` the entry's lane snapshot (every route of which is a lane relay's or an endpoint route the entry
@@ -74,24 +67,23 @@ function translatable(snapshot: GatewaySnapshot, route: RouteRecord): boolean {
  */
 export function entryRules(snapshot: GatewaySnapshot, excludeEndpoint?: (route: RouteRecord) => boolean): TranslationRules {
   if (excludeEndpoint === undefined) {
-    const held = entryRulesBySnapshot.get(snapshot);
-    if (held !== undefined) return held;
+    if (entry !== null && entry.snapshot === snapshot) return entry.rules;
     const rules = entryRulesOver(
       snapshot.routes
-        .filter((r) => !namesOnly(r) && r.availabilityDown !== true)
-        .map((r) => ({ model: r.model, protocol: r.protocol, endpoint: translatable(snapshot, r) })),
+        .filter((r) => !namesOnly(r))
+        .map((r) => ({ model: r.model, protocol: r.protocol, endpoint: r.auth !== "lane_relay" && r.attestedUpstream !== true })),
       snapshot.entryTranslation === "off",
     );
-    entryRulesBySnapshot.set(snapshot, rules);
+    entry = { snapshot, rules };
     return rules;
   }
   return entryRulesOver(
     snapshot.routes
-      .filter((r) => !namesOnly(r) && r.availabilityDown !== true)
+      .filter((r) => !namesOnly(r))
       .map((r) => ({
         model: r.model,
         protocol: r.protocol,
-        endpoint: translatable(snapshot, r) && !excludeEndpoint(r),
+        endpoint: r.auth !== "lane_relay" && r.attestedUpstream !== true && !excludeEndpoint(r),
       })),
     snapshot.entryTranslation === "off",
   );
@@ -115,9 +107,9 @@ export function entryRulesWithout(snapshot: GatewaySnapshot, model: string, clie
       (r) =>
         r.model === model &&
         r.protocol === api &&
-        translatable(snapshot, r) &&
+        r.auth !== "lane_relay" &&
+        r.attestedUpstream !== true &&
         !namesOnly(r) &&
-        r.availabilityDown !== true &&
         (excludeEndpoint === undefined || !excludeEndpoint(r)),
     );
   const targets = entryTranslationTargets(client, () => false, endpoint);
@@ -145,7 +137,7 @@ function indexForMixed(snapshot: GatewaySnapshot): MixedSnapshotIndex {
       routesByModel.set(r.model, modelRoutes);
     }
     modelRoutes.push(r);
-    if (!translatable(snapshot, r)) continue;
+    if (r.auth === "lane_relay" || r.attestedUpstream === true) continue;
     let protos = byModel.get(r.model);
     if (protos === undefined) {
       protos = new Set();

@@ -116,7 +116,6 @@ export class PromptUnits {
   private readonly rest: bigint;
   private readonly shapeHash: Uint8Array;
   private readonly images: boolean;
-  private readonly linked: boolean;
   private readonly compaction: boolean;
 
   private constructor(fields: {
@@ -130,7 +129,6 @@ export class PromptUnits {
     rest: bigint;
     shapeHash: Uint8Array;
     images: boolean;
-    linked: boolean;
     compaction: boolean;
   }) {
     this.prefixHashes = fields.prefixHashes;
@@ -143,7 +141,6 @@ export class PromptUnits {
     this.rest = fields.rest;
     this.shapeHash = fields.shapeHash;
     this.images = fields.images;
-    this.linked = fields.linked;
     this.compaction = fields.compaction;
   }
 
@@ -173,7 +170,6 @@ export class PromptUnits {
     let expectedBoundedFrom = 0;
     let geminiTokens: bigint | undefined = 0n;
     let images = false;
-    let linked = false;
     // Anthropic tools by name, with what each costs: a `tool_reference` block expands into its
     // tool's whole definition (platform.claude.com, tool-search-tool, read 2026-10-15), billed
     // nowhere else; a name no tool has costs every tool's bound.
@@ -193,7 +189,6 @@ export class PromptUnits {
       if (found.geminiUncounted) geminiTokens = undefined;
       if (geminiTokens !== undefined) geminiTokens = satAdd(geminiTokens, found.expectedTokens);
       images ||= found.image;
-      linked ||= found.linked;
       let bound = satAdd(satSub(BigInt(unit.len), found.replaced), found.tokens);
       let expect = satAdd(satSub(bound, found.expectedReplaced), found.expectedTokens);
       if (protocol === "anthropic_messages") {
@@ -253,7 +248,6 @@ export class PromptUnits {
       rest,
       shapeHash: shape.digest(),
       images,
-      linked,
       compaction,
     });
   }
@@ -321,11 +315,6 @@ export class PromptUnits {
   /** The hash of everything in the request but its units, its output limit and stream settings. */
   shape(): Uint8Array {
     return this.shapeHash;
-  }
-
-  /** An image is named by a URL, so an equal prompt may cost more another time. */
-  hasLinkedImages(): boolean {
-    return this.linked;
   }
 
   hasImages(): boolean {

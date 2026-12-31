@@ -30,7 +30,7 @@ export const BILLING_UNITS = ["images", "videos", "seconds", "characters", "requ
 /** supply.rs GEMINI_MODALITIES. */
 export const GEMINI_MODALITIES = ["TEXT", "IMAGE", "AUDIO", "VIDEO", "DOCUMENT"] as const;
 /** Accelerated service tiers that may appear in evidence when non-standard pricing applied. */
-export const EVIDENCE_SERVICE_TIERS = ["fast", "priority", "turbo"] as const;
+export const EVIDENCE_SERVICE_TIERS = ["fast", "priority"] as const;
 export type EvidenceServiceTier = (typeof EVIDENCE_SERVICE_TIERS)[number];
 /** Per-call billable hosted tool names that may appear in evidence usage and prices. */
 export const EVIDENCE_HOSTED_TOOLS = ["web_search", "google_search", "code_execution", "file_search"] as const;
@@ -837,12 +837,8 @@ function chat(raw: Json): UsageCounters {
   const hit = optionalCount(raw, "prompt_cache_hit_tokens");
   const top = optionalCount(raw, "cached_tokens");
   if (detail !== null && hit !== null && detail !== hit) refuse("transition");
-  // Narrow parity rule with @gray/protocol billedTokens (2026-12-28): a top-level `cached_tokens` of
-  // exactly 0 counts as unreported when `prompt_tokens_details.cached_tokens` or `prompt_cache_hit_tokens`
-  // is above 0. No `hit + miss` sum check is added here so previously stored evidence validates as before.
-  const effectiveTop = top === 0n && ((detail !== null && detail > 0n) || (hit !== null && hit > 0n)) ? null : top;
-  if (effectiveTop !== null && ((detail !== null && effectiveTop !== detail) || (hit !== null && effectiveTop !== hit))) refuse("transition");
-  const cacheRead = detail ?? hit ?? effectiveTop ?? 0n;
+  if (top !== null && ((detail !== null && top !== detail) || (hit !== null && top !== hit))) refuse("transition");
+  const cacheRead = detail ?? hit ?? top ?? 0n;
   return counters({
     input_tokens: requiredCount(raw, "prompt_tokens"),
     output_tokens: requiredCount(raw, "completion_tokens"),

@@ -33,19 +33,12 @@ export const CONTINUATION_AAD_DOMAIN = "gray-responses-zdr-v1";
 export const SEALED_STATE_PREFIX = "v1.";
 
 /**
- * Current inner JSON payload version written by Z24+ entries for ordinary turns (`v: 2`, carrying
- * mandatory `expiresAtMs`). Older Z23 replicas validate `v === 1` only and cleanly reject `v: 2`
- * as `null` instead of stripping `expiresAtMs` and sliding the 2-hour window during a mixed-version
- * rollout. Z24+ decoders still accept legacy `v: 1` payloads for graceful in-flight migration.
+ * Current inner JSON payload version written by Z24+ entries (`v: 2`, carrying mandatory `expiresAtMs`).
+ * Older Z23 replicas validate `v === 1` only and cleanly reject `v: 2` as `null` instead of stripping
+ * `expiresAtMs` and sliding the 2-hour window during a mixed-version rollout. Z24+ decoders still accept
+ * legacy `v: 1` payloads for graceful in-flight migration.
  */
 export const SEALED_PAYLOAD_VERSION = 2 as const;
-
-/**
- * Inner JSON payload version written for Responses turns and items made under `confidential: true`
- * (`v: 3`, carrying mandatory `expiresAtMs` and `confidential: true`). Pre-confidential entries
- * validate `v === 1 | 2` alone and reject `v: 3` as unreadable during mixed rollouts or rollback.
- */
-export const CONFIDENTIAL_SEALED_PAYLOAD_VERSION = 3 as const;
 
 /** Maximum plaintext JSON byte length accepted for sealing (512 KiB); larger payloads skip sealing gracefully. */
 export const MAX_SEALED_PLAINTEXT_BYTES = 512 * 1024;
@@ -84,38 +77,26 @@ export interface ContinuationSealScope {
 
 /** Sealed per-response continuation state for `previous_response_id` chaining. */
 export interface SealedResponseState {
-  readonly v: 1 | 2 | 3;
+  readonly v: 1 | 2;
   readonly kind: "response";
   readonly items: readonly Json[];
   readonly instructions?: string;
   readonly affinityId: string;
-  /** Fixed Unix-millisecond deadline inherited from the first turn in the chain (mandatory for v2/v3, optional on legacy v1). */
+  /** Fixed Unix-millisecond deadline inherited from the first turn in the chain (mandatory for v2, optional on legacy v1). */
   readonly expiresAtMs?: number;
-  /** Confidential serving mark sealed inside v3 payloads (`true` on v3, absent on v1/v2). */
-  readonly confidential?: true;
 }
 
 /** Sealed per-item continuation state for `input[].type = "item_reference"` resolution. */
 export interface SealedItemState {
-  readonly v: 1 | 2 | 3;
+  readonly v: 1 | 2;
   readonly kind: "item";
   readonly item: JsonObject;
   readonly affinityId: string;
-  /** Fixed Unix-millisecond deadline inherited from the first turn in the chain (mandatory for v2/v3, optional on legacy v1). */
+  /** Fixed Unix-millisecond deadline inherited from the first turn in the chain (mandatory for v2, optional on legacy v1). */
   readonly expiresAtMs?: number;
-  /** Confidential serving mark sealed inside v3 payloads (`true` on v3, absent on v1/v2). */
-  readonly confidential?: true;
 }
 
 export type SealedContinuationState = SealedResponseState | SealedItemState;
-
-/** Detailed outcome of opening a sealed continuation token. */
-export type OpenContinuationResult =
-  | { readonly ok: true; readonly state: SealedContinuationState }
-  | {
-      readonly ok: false;
-      readonly reason: "invalid_token" | "decrypt_failed" | "over_limit" | "invalid_payload" | "invalid_confidential_mark";
-    };
 
 /** Generates a random 128-bit conversation affinity identifier (32 lowercase hex characters). */
 export function newContinuationAffinityId(): string {
@@ -229,16 +210,7 @@ export async function sealContinuationState(
 ): Promise<string | null> {
   if (key.length !== 32) return null;
   if (payload.kind !== scope.kind) return null;
-  if (payload.v !== 1 && payload.v !== 2 && payload.v !== 3) return null;
-  if (
-    (payload.v === 2 || payload.v === 3) &&
-    (typeof payload.expiresAtMs !== "number" || !Number.isSafeInteger(payload.expiresAtMs) || payload.expiresAtMs < 0)
-  ) {
-    return null;
-  }
-  if (payload.v === 3) {
-    if (payload.confidential !== true) return null;
-  } else if (payload.confidential !== undefined) {
+  if (payload.v === 2 && (typeof payload.expiresAtMs !== "number" || !Number.isSafeInteger(payload.expiresAtMs) || payload.expiresAtMs < 0)) {
     return null;
   }
   let plaintext: Uint8Array;
@@ -267,47 +239,6 @@ export async function sealContinuationState(
 }
 
 /**
- * Opens a `v1.<base64url(...)>` sealed continuation token under `key` and `scope`, distinguishing
- * authentication failures from unreadable confidential marks or unsupported payload versions.
- */
-export async function openContinuationStateDetailed(
-  key: Uint8Array,
-  scope: ContinuationSealScope,
-  token: string,
-  /** Asked with the opened JSON before it is parsed; false leaves it unparsed and returns `over_limit`. */
-  admit?: (json: Uint8Array) => boolean,
-): Promise<OpenContinuationResult> {
-  if (key.length !== 32) return { ok: false, reason: "invalid_token" };
-  if (typeof token !== "string" || !token.startsWith(SEALED_STATE_PREFIX) || token.length > MAX_SEALED_STATE_BYTES) {
-    return { ok: false, reason: "invalid_token" };
-  }
-  const raw = fromBase64Url(token.slice(SEALED_STATE_PREFIX.length));
-  if (raw === null || raw.length < AES_GCM_IV_BYTES + AES_GCM_TAG_BYTES) return { ok: false, reason: "invalid_token" };
-  let plainBytes: Uint8Array;
-  try {
-    const iv = raw.subarray(0, AES_GCM_IV_BYTES);
-    const ciphertext = raw.subarray(AES_GCM_IV_BYTES);
-    const cryptoKey = await importAesGcmKey(key);
-    const aad = buildAad(scope);
-    const plainBuffer = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoKey, ciphertext);
-    plainBytes = new Uint8Array(plainBuffer);
-  } catch {
-    return { ok: false, reason: "decrypt_failed" };
-  }
-  if (plainBytes.byteLength > MAX_SEALED_PLAINTEXT_BYTES || admit?.(plainBytes) === false) {
-    return { ok: false, reason: "over_limit" };
-  }
-  let parsed: Json;
-  try {
-    parsed = parseSerde(decoder.decode(plainBytes));
-  } catch {
-    // Authentic ciphertext under this entry's key whose JSON cannot be read: fail closed rather than downgrading.
-    return { ok: false, reason: "invalid_confidential_mark" };
-  }
-  return validateSealedPayloadDetailed(parsed, scope.kind);
-}
-
-/**
  * Opens a `v1.<base64url(...)>` sealed continuation token under `key` and `scope`.
  * Returns `null` cleanly on key mismatch, AAD mismatch, corruption, truncation, or invalid payload shape.
  */
@@ -315,91 +246,82 @@ export async function openContinuationState(
   key: Uint8Array,
   scope: ContinuationSealScope,
   token: string,
-  /** Asked with the opened JSON before it is parsed; false leaves it unparsed and the state null. */
-  admit?: (json: Uint8Array) => boolean,
 ): Promise<SealedContinuationState | null> {
-  const result = await openContinuationStateDetailed(key, scope, token, admit);
-  return result.ok ? result.state : null;
+  if (key.length !== 32) return null;
+  if (typeof token !== "string" || !token.startsWith(SEALED_STATE_PREFIX) || token.length > MAX_SEALED_STATE_BYTES) return null;
+  const raw = fromBase64Url(token.slice(SEALED_STATE_PREFIX.length));
+  if (raw === null || raw.length < AES_GCM_IV_BYTES + AES_GCM_TAG_BYTES) return null;
+  try {
+    const iv = raw.subarray(0, AES_GCM_IV_BYTES);
+    const ciphertext = raw.subarray(AES_GCM_IV_BYTES);
+    const cryptoKey = await importAesGcmKey(key);
+    const aad = buildAad(scope);
+    const plainBuffer = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoKey, ciphertext);
+    const plainBytes = new Uint8Array(plainBuffer);
+    if (plainBytes.byteLength > MAX_SEALED_PLAINTEXT_BYTES) return null;
+    const parsed = parseSerde(decoder.decode(plainBytes));
+    return validateSealedPayload(parsed, scope.kind);
+  } catch {
+    return null;
+  }
 }
 
-function validateSealedPayloadDetailed(value: Json, expectedKind: ReferenceKind): OpenContinuationResult {
-  if (!isObject(value)) return { ok: false, reason: "invalid_confidential_mark" };
+function validateSealedPayload(value: Json, expectedKind: ReferenceKind): SealedContinuationState | null {
+  if (!isObject(value)) return null;
   const rawVersion = get(value, "v");
-  const rawConfidential = get(value, "confidential");
-  let v: 1 | 2 | 3;
+  let v: 1 | 2;
   if (rawVersion === 1n || rawVersion === 1) {
     v = 1;
   } else if (rawVersion === 2n || rawVersion === 2) {
     v = 2;
-  } else if (rawVersion === 3n || rawVersion === 3) {
-    v = 3;
   } else {
-    return { ok: false, reason: "invalid_confidential_mark" };
+    return null;
   }
-
-  let confidential: true | undefined;
-  if (v === 3) {
-    if (rawConfidential !== true) return { ok: false, reason: "invalid_confidential_mark" };
-    confidential = true;
-  } else if (rawConfidential !== undefined) {
-    // v1/v2 payloads carry no confidential field; refuse any unexpected mark fail-closed instead of downgrading.
-    return { ok: false, reason: "invalid_confidential_mark" };
-  }
-
-  const failReason = v === 3 ? "invalid_confidential_mark" : "invalid_payload";
   const kind = get(value, "kind");
-  if (kind !== expectedKind) return { ok: false, reason: failReason };
+  if (kind !== expectedKind) return null;
   const affinityId = get(value, "affinityId");
-  if (typeof affinityId !== "string" || affinityId.length === 0 || affinityId.length > 256) return { ok: false, reason: failReason };
+  if (typeof affinityId !== "string" || affinityId.length === 0 || affinityId.length > 256) return null;
   const rawExpiresAt = get(value, "expiresAtMs");
   let expiresAtMs: number | undefined;
   if (rawExpiresAt !== undefined) {
     if (typeof rawExpiresAt === "bigint") {
-      if (rawExpiresAt < 0n || rawExpiresAt > BigInt(Number.MAX_SAFE_INTEGER)) return { ok: false, reason: failReason };
+      if (rawExpiresAt < 0n || rawExpiresAt > BigInt(Number.MAX_SAFE_INTEGER)) return null;
       expiresAtMs = Number(rawExpiresAt);
     } else if (typeof rawExpiresAt === "number") {
-      if (!Number.isSafeInteger(rawExpiresAt) || rawExpiresAt < 0) return { ok: false, reason: failReason };
+      if (!Number.isSafeInteger(rawExpiresAt) || rawExpiresAt < 0) return null;
       expiresAtMs = rawExpiresAt;
     } else {
-      return { ok: false, reason: failReason };
+      return null;
     }
-  } else if (v === 2 || v === 3) {
-    return { ok: false, reason: failReason };
+  } else if (v === 2) {
+    return null;
   }
   if (kind === "response") {
     const items = get(value, "items");
-    if (!Array.isArray(items)) return { ok: false, reason: failReason };
+    if (!Array.isArray(items)) return null;
     const instructions = get(value, "instructions");
-    if (instructions !== undefined && typeof instructions !== "string") return { ok: false, reason: failReason };
+    if (instructions !== undefined && typeof instructions !== "string") return null;
     return {
-      ok: true,
-      state: {
-        v,
-        kind: "response",
-        items,
-        ...(instructions === undefined ? {} : { instructions }),
-        affinityId,
-        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
-        ...(confidential === undefined ? {} : { confidential }),
-      },
+      v,
+      kind: "response",
+      items,
+      ...(instructions === undefined ? {} : { instructions }),
+      affinityId,
+      ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
     };
   }
   if (kind === "item") {
     const item = get(value, "item");
-    if (!isObject(item)) return { ok: false, reason: failReason };
+    if (!isObject(item)) return null;
     return {
-      ok: true,
-      state: {
-        v,
-        kind: "item",
-        item,
-        affinityId,
-        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
-        ...(confidential === undefined ? {} : { confidential }),
-      },
+      v,
+      kind: "item",
+      item,
+      affinityId,
+      ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
     };
   }
-  return { ok: false, reason: failReason };
+  return null;
 }
 
 // -------------------------------------------------------------------------------------------------

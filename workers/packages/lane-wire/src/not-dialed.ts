@@ -55,7 +55,6 @@ export const STACK_FAULT_OWNER: Readonly<Record<StackFaultWhy, StackFaultBy>> = 
   event_mismatch: "relay",
   event_unrecorded: "relay",
   feed_invalid: "relay",
-  first_byte_limit: "gray",
   no_event: "relay",
   no_vendor_answer: "relay",
   queued_unrecorded: "relay",
@@ -225,8 +224,6 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
   peer_pin_mismatch: "peer_hop_infra",
   peer_aborted: "peer_hop_infra",
   peer_audience: "peer_hop_infra",
-  // The stack VM has no room for the body: a state of the VM, which says nothing of the route.
-  peer_overloaded: "peer_hop_infra",
 
   // --- Entry / egress / request / policy refusals (excluded from route availability failures) ---
   egress_route_refused: "entry_egress_refusal",
@@ -264,6 +261,7 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
   peer_unknown: "route_availability_failure",
   route_unconfigured: "route_availability_failure",
   foreign_relay: "route_availability_failure",
+  peer_overloaded: "route_availability_failure",
   peer_failed_after_send: "route_availability_failure",
   peer_invalid: "route_availability_failure",
   answer_too_large: "route_availability_failure",
@@ -276,7 +274,6 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
   event_mismatch: "route_availability_failure",
   event_unrecorded: "route_availability_failure",
   feed_invalid: "route_availability_failure",
-  first_byte_limit: "entry_egress_refusal",
   no_event: "route_availability_failure",
   no_vendor_answer: "route_availability_failure",
   queued_unrecorded: "route_availability_failure",

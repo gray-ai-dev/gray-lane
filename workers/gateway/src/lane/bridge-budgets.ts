@@ -1,6 +1,6 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { StreamTimers } from "../client.ts";
-import type { JsonBodyRefusal, LargeBodyRefusal } from "./body-limits.ts";
+import type { LargeBodyRefusal } from "./body-limits.ts";
 import { laneSafeLog } from "./hooks.ts";
 
 /** Warn threshold for bridge pre-work time before first upstream dial on a confidential lane request. */
@@ -55,14 +55,21 @@ export function warnLargeBodyConcurrencyRejected(retryAfterS: number, requestId?
 }
 
 /**
- * Emits one structured `json_body_memory_rejected` warning with zero raw body or secret fields: a JSON body found no room
- * in the memory held for them. `reason` names the limit (`JsonBodyRefusal`). The client is answered 429 `gateway_capacity`
- * when room comes back by itself, and 413 `request_body_limit` for a body above its own bound (`limit_source:
- * gateway_memory` for both). A stack VM answers its entry 503 `peer_overloaded` instead, and the entry tries another route.
+ * Emits one structured, content-free `json_body_memory_rejected` warning: the bytes of JSON bodies a stack VM holds at once
+ * had no room for this one, which its entry is told as 503 `peer_overloaded`. Full slots say
+ * `large_body_concurrency_rejected` instead, so a read of the log can tell the two limits apart.
  */
-export function warnJsonBodyRejected(retryAfterS: number, requestId: string | undefined, reason: JsonBodyRefusal): void {
-  const line = { level: "warn", event: "json_body_memory_rejected", ...(requestId === undefined ? {} : { request_id: requestId }), reason, stage: "body" } as const;
-  emitLaneSafeWarn(reason === "json_parsed_body_limit" ? { ...line, code: "request_body_limit", status: 413 } : { ...line, code: "gateway_capacity", status: 429, retry_after_s: retryAfterS });
+export function warnJsonPoolFull(retryAfterS: number, requestId?: string): void {
+  emitLaneSafeWarn({
+    level: "warn",
+    event: "json_body_memory_rejected",
+    ...(requestId === undefined ? {} : { request_id: requestId }),
+    reason: "json_pool_full",
+    stage: "body",
+    code: "gateway_capacity",
+    status: 429,
+    retry_after_s: retryAfterS,
+  });
 }
 
 /**

@@ -29,9 +29,7 @@ const (
 	stackClientRoutesMax = 4096
 	// stackClientHoursKept is how many closed hours of refusals egress keeps for each account.
 	stackClientHoursKept = 24
-	// stackClientCallersMax bounds the callers looked at for the container's list of resting accounts.
-	stackClientCallersMax = 256
-	stackHourMS           = int64(time.Hour / time.Millisecond)
+	stackHourMS          = int64(time.Hour / time.Millisecond)
 )
 
 // clientRoute is a route as the console names it: the protocol and the customer's model.
@@ -191,7 +189,7 @@ func (h *stackHealth) clientRefused(account string) {
 	hour := nowMS - nowMS%stackHourMS
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, listed := h.table[account]; !listed {
+	if len(h.tableHashes[account]) == 0 {
 		return
 	}
 	h.refusedLast[account] = true
@@ -215,40 +213,6 @@ func (h *stackHealth) closedClientHoursLocked(account string, nowMS int64) []sta
 		}
 	}
 	return closed
-}
-
-// callersLocked are the callers the limits of a group's accounts tell apart: each class a list names and the unknown one,
-// on each route with a limit of its own and on any other. One caller when no account of the group has a limit; none and
-// false when there are more than stackClientCallersMax.
-func (h *stackHealth) callersLocked(group proxyGroup) ([]stackCaller, bool) {
-	classes, routes := []string{stackClientUnknown}, []clientRoute{{}}
-	add := func(limit clientLimit) {
-		for _, class := range limit.clients {
-			if !slices.Contains(classes, class) {
-				classes = append(classes, class)
-			}
-		}
-	}
-	for _, id := range h.groups[group] {
-		row := h.table[id]
-		add(row.clients)
-		for route, limit := range row.routeClients {
-			add(limit)
-			if !slices.Contains(routes, route) {
-				routes = append(routes, route)
-			}
-		}
-	}
-	if len(classes)*len(routes) > stackClientCallersMax {
-		return nil, false
-	}
-	callers := make([]stackCaller, 0, len(classes)*len(routes))
-	for _, class := range classes {
-		for _, route := range routes {
-			callers = append(callers, stackCaller{class, route})
-		}
-	}
-	return callers, true
 }
 
 // stackDropBodyWait bounds how long dropBody reads.

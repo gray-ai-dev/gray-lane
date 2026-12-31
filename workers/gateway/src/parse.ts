@@ -1121,7 +1121,7 @@ export function hasDuplicateKeysBytes(bytes: Uint8Array, heldMax: number = Numbe
 }
 
 /** Top-level control keys inspected by lane declared rewrites (`planOps`, `peerHopBody`) without parsing conversation arrays. */
-export const REWRITE_CONTROL_KEYS: ReadonlySet<string> = new Set([
+const REWRITE_CONTROL_KEYS: ReadonlySet<string> = new Set([
   "model",
   "models",
   "provider",
@@ -1132,7 +1132,6 @@ export const REWRITE_CONTROL_KEYS: ReadonlySet<string> = new Set([
   "stream_options",
   "stream",
   "store",
-  "service_tier",
   "metadata",
   "user",
   "safety_identifier",

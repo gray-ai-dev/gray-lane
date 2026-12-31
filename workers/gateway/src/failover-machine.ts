@@ -50,26 +50,11 @@ export function isLegalFailoverTransition(from: FailoverState, to: FailoverState
 }
 
 /**
- * The most relay declines before any vendor call one model dispatch takes (`BoundedDeclines`). They reach no vendor and
- * cost no provider any work, so they have this bound of their own instead of spending `maxAttempts`: three full relays
- * no longer end a request that a fourth could serve. The request's deadlines hold through all of them.
- */
-export const MAX_PRE_DIAL_DECLINES = 6;
-
-/**
- * Whether a dispatch has no attempt left: `maxAttempts` attempts that were no pre-dial decline, one in flight included,
- * or `maxDeclines` declines. `ahead` counts attempts about to end as no decline.
- */
-export function attemptsSpent(state: FailoverMachineState, ahead = 0): boolean {
-  return state.attempts - state.declinedAttempts + ahead >= state.maxAttempts || state.declinedAttempts >= state.maxDeclines;
-}
-
-/**
- * Choice-stage attempt-budget guard (`BoundedAttempts`, `BoundedDeclines`): `Dispatcher.choose()` admits a new attempt
- * only while the dispatch is non-terminal and neither bound is spent.
+ * Choice-stage attempt-budget guard (`BoundedAttempts`): `Dispatcher.choose()` admits a new attempt
+ * only while the dispatch is non-terminal and strictly below `maxAttempts`.
  */
 export function canChooseAttempt(state: FailoverMachineState): boolean {
-  return !isTerminalFailoverState(state.phase) && !attemptsSpent(state);
+  return !isTerminalFailoverState(state.phase) && state.attempts < state.maxAttempts;
 }
 
 /** Snapshot captured immediately before `prepare_dial` / `dispatch_attempt` so `unsend_attempt` restores cleanly. */
@@ -86,11 +71,8 @@ export interface FailoverPreGoingSnapshot {
 /** Complete immutable state of one model dispatch's failover lifecycle. */
 export interface FailoverMachineState {
   readonly phase: FailoverState;
-  /** The most attempts that are no pre-dial decline (RETRY_MAX_ATTEMPTS). */
   readonly maxAttempts: number;
-  /** The most pre-dial declines: `MAX_PRE_DIAL_DECLINES`, or 1 when `maxAttempts` is 1, which turns every retry off. */
-  readonly maxDeclines: number;
-  /** Total attempts dispatched, declines included (excluding undone unsent attempts). */
+  /** Total attempts dispatched (excluding undone unsent attempts). Bounded by `maxAttempts` on every `Dispatcher.choose()`-admitted path. */
   readonly attempts: number;
   /** Completed pre-dial relay declines (zero vendor contact). */
   readonly declinedAttempts: number;
@@ -189,7 +171,6 @@ export function createFailoverState(
   return {
     phase: "admitted",
     maxAttempts,
-    maxDeclines: maxAttempts === 1 ? 1 : MAX_PRE_DIAL_DECLINES,
     attempts: 0,
     declinedAttempts: 0,
     vendorAttempts: 0,
@@ -266,7 +247,7 @@ function applyPrepareDial(
  *
  * Guarantees:
  * - Terminal states (`served`, `refused`) are strictly absorbing.
- * - `canChooseAttempt` enforces both bounds at `Dispatcher.choose()` and `arm_early_probe` (`BoundedAttempts`, `BoundedDeclines`).
+ * - `canChooseAttempt` enforces `attempts < maxAttempts` at `Dispatcher.choose()` and `arm_early_probe` (`BoundedAttempts`).
  * - `dispatch_attempt` always records a genuinely dialed non-terminal attempt without dropping bookkeeping.
  * - `arm_early_probe` succeeds at most once per request, only from idle `declined` or `admitted` with
  *   `declinedAttempts > 0`, and never for a resting route (`AtMostOneEarlyProbe`, `NeverProbesResting`).

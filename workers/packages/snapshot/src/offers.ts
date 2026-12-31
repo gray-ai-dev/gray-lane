@@ -50,13 +50,6 @@ export type InputMediaPriceKind = (typeof INPUT_MEDIA_PRICE_KINDS)[number];
 /** A per-unit input-media surcharge may reach $100 per image or input second (in micro-USD). */
 export const MAX_INPUT_MEDIA_PRICE_MICROUSD = 100_000_000;
 export type OfferInputUnitPrices = Readonly<Partial<Record<InputMediaPriceKind, number>>>;
-/** The output resolutions an offer may price a second of reference video at (`input_video_second_prices`). */
-export const INPUT_VIDEO_PRICE_RESOLUTIONS = ["480p", "540p", "720p", "768p", "1080p", "2k", "4k"] as const;
-export type InputVideoPriceResolution = (typeof INPUT_VIDEO_PRICE_RESOLUTIONS)[number];
-/** Micro-USD per second of reference video, by the resolution of the video made. */
-export type OfferInputVideoSecondPrices = Readonly<Partial<Record<InputVideoPriceResolution, number>>>;
-/** The most images of a request an offer may take without charge: a request carries at most nine. */
-export const MAX_INPUT_IMAGES_FREE = 9;
 /** Explicit opt-in pricing rule versions on `open_ai_videos` (`"2.5"` enables strict v2.5 resolution/modality matching). */
 export const VIDEO_PRICING_VERSIONS = ["2.5"] as const;
 export type VideoPricingVersion = (typeof VIDEO_PRICING_VERSIONS)[number];
@@ -158,10 +151,6 @@ export interface OfferMediaTerms {
   readonly input_unit_prices?: OfferInputUnitPrices | null;
   /** Optional opt-in video pricing version (`"2.5"` enables strict v2.5 `size<->resolution` & modality matching); omitted on v2.4 offers. */
   readonly pricing_version?: VideoPricingVersion | null;
-  /** What a second of reference video costs at each output resolution; with it, `input_unit_prices.input_video_seconds` is the price of a request that names no resolution or size. */
-  readonly input_video_second_prices?: OfferInputVideoSecondPrices | null;
-  /** How many reference images of a request are free, before `input_unit_prices.input_images` applies. */
-  readonly input_images_free?: number | null;
 }
 
 /** Long-context token rates applied to the whole request when billed input tokens exceed `threshold_input_tokens`. */
@@ -299,18 +288,6 @@ function parseInputUnitPrices(v: unknown): OfferInputUnitPrices | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function parseInputVideoSecondPrices(v: unknown): OfferInputVideoSecondPrices | undefined {
-  if (v === undefined || v === null) return undefined;
-  const o = strict(v, "media.input_video_second_prices", INPUT_VIDEO_PRICE_RESOLUTIONS);
-  const out: Partial<Record<InputVideoPriceResolution, number>> = {};
-  for (const name of INPUT_VIDEO_PRICE_RESOLUTIONS) {
-    const raw = o[name];
-    if (raw === undefined || raw === null) continue;
-    out[name] = int(raw, `media.input_video_second_prices.${name}`, I64_MIN, I64_MAX);
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
-}
-
 function parsePricingVersion(v: unknown): VideoPricingVersion | undefined {
   if (v === undefined || v === null) return undefined;
   if (v === "2.5") return "2.5";
@@ -329,8 +306,6 @@ function parseMedia(v: unknown): OfferMediaTerms {
           "unit_prices",
           "input_unit_prices",
           "pricing_version",
-          "input_video_second_prices",
-          "input_images_free",
         ]);
   const units: Record<string, number> = {};
   if (o.unit_prices !== undefined) {
@@ -339,8 +314,6 @@ function parseMedia(v: unknown): OfferMediaTerms {
   }
   const inputUnits = parseInputUnitPrices(o.input_unit_prices);
   const pricingVersion = parsePricingVersion(o.pricing_version);
-  const videoSeconds = parseInputVideoSecondPrices(o.input_video_second_prices);
-  const imagesFree = optInt(o.input_images_free, "media.input_images_free", I64_MIN, I64_MAX);
   return {
     image_input_microusd_per_million: optInt(o.image_input_microusd_per_million, "media.image_input", I64_MIN, I64_MAX),
     audio_input_microusd_per_million: optInt(o.audio_input_microusd_per_million, "media.audio_input", I64_MIN, I64_MAX),
@@ -349,8 +322,6 @@ function parseMedia(v: unknown): OfferMediaTerms {
     unit_prices: units,
     ...(inputUnits === undefined ? {} : { input_unit_prices: inputUnits }),
     ...(pricingVersion === undefined ? {} : { pricing_version: pricingVersion }),
-    ...(videoSeconds === undefined ? {} : { input_video_second_prices: videoSeconds }),
-    ...(imagesFree === null ? {} : { input_images_free: imagesFree }),
   };
 }
 
@@ -584,21 +555,6 @@ export function pricingVersionValid(version: VideoPricingVersion | null | undefi
   return p === "open_ai_videos" && version === "2.5";
 }
 
-/** Whether the input terms of a video offer hold: v2.5 alone, each price in range, and free images only beside a price for the rest. */
-export function videoInputTermsValid(m: Pick<OfferMediaTerms, "input_unit_prices" | "pricing_version" | "input_video_second_prices" | "input_images_free">, p: Protocol): boolean {
-  const table = m.input_video_second_prices ?? null;
-  const free = m.input_images_free ?? null;
-  if (table === null && free === null) return true;
-  if (p !== "open_ai_videos" || m.pricing_version !== "2.5") return false;
-  if (table !== null) {
-    for (const [k, price] of Object.entries(table)) {
-      if (!(INPUT_VIDEO_PRICE_RESOLUTIONS as readonly string[]).includes(k)) return false;
-      if (price != null && (!Number.isSafeInteger(price) || price < 0 || price > MAX_INPUT_MEDIA_PRICE_MICROUSD)) return false;
-    }
-  }
-  return free === null || (Number.isSafeInteger(free) && free >= 1 && free <= MAX_INPUT_IMAGES_FREE && m.input_unit_prices?.input_images != null);
-}
-
 function mediaValid(m: OfferMediaTerms, p: Protocol): boolean {
   const tokenRate = (r: number | null) => r === null || (r >= 0 && r <= MAX_PRICE_MICROUSD_PER_MILLION);
   const units = Object.entries(m.unit_prices);
@@ -610,7 +566,6 @@ function mediaValid(m: OfferMediaTerms, p: Protocol): boolean {
     tokenRate(m.audio_output_microusd_per_million) &&
     inputUnitPricesValid(m.input_unit_prices, p) &&
     pricingVersionValid(m.pricing_version, p) &&
-    videoInputTermsValid(m, p) &&
     (units.length === 0 ||
       (billingUnit(p) !== null && units.length <= MAX_UNIT_PRICES && "*" in m.unit_prices && units.every(([s, price]) => validSelector(s) && price >= 0 && price <= MAX_UNIT_PRICE_MICROUSD_PER_MILLION)))
   );

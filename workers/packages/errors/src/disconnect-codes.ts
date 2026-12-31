@@ -73,7 +73,7 @@ export const CLIENT_DISCONNECT_SPECS: Readonly<Record<ClientDisconnectCode, Clie
     category: "cancelled",
     billed: "never",
     wholeAnswer: false,
-    catalog: "The client disconnected before the first byte of the answer, or before it finished and the provider did not finish within the drain window. Gray stopped the upstream request and released the hold. You are not charged for it.",
+    catalog: "The client disconnected before the answer finished, and the provider did not finish within the drain window. Gray stopped the upstream request and released the hold. You are not charged for it.",
   }),
   [CLIENT_READ_TIMEOUT_CODE]: Object.freeze({
     category: "internal",

@@ -208,7 +208,7 @@ services:
     # address, so neither front nor relay_in reaches it.
     # The 32 MiB body profile (@gray/lane-compose STACK_LAYOUT.bodyProfiles, with lane's body literals above):
     # -max-body-bytes 32 MiB (egress's most), a 320 MiB stack budget and a 512 MiB soft limit: 320 MiB stack + 32 MiB
-    # headroom + 160 MiB of in-flight bodies = 512 MiB (deploy/tee/egress/config.go's budget math). Kits from
+    # headroom + 128 MiB default in-flight bodies = 480 MiB (deploy/tee/egress/config.go's budget math). Kits from
     # 1.12.0 accept it; the release profile's min_kit is 1.12.0.
     # The 4 MiB profile before it (releases rendered before 2026-12-14): S17: -stack-max-bytes was the one budget of what egress holds
     # on the stack path (192 MiB, egress's default), and -memory-limit Go's soft limit at 1.5x it. Measured
@@ -218,8 +218,8 @@ services:
     # chain it reached 595 MiB without a limit (the copies made as answers complete are outside the
     # budget), at most 277 MiB with it. 240 MiB held it at 231 MiB but leaves the collector less room.
     # -max-inflight-body-bytes, the separate budget of request bodies egress holds at once, is left out on purpose.
-    # With -relay-listen and -memory-limit egress takes what the limit leaves after the stack budget and
-    # the runtime's 32 MiB headroom (512 - 320 - 32 = 160 MiB here, 64 MiB in the 4 MiB profile), and refuses to start if
+    # With -relay-listen and -memory-limit egress defaults it to 128 MiB, capped to what the limit leaves after the stack
+    # budget and the runtime's 32 MiB headroom (288 - 192 - 32 = 64 MiB in the 4 MiB profile), and refuses to start if
     # the sum passes the limit. Kits up to 1.11.2 hold the stack egress command to the 4 MiB profile's and refuse any other
     # (app_compose_refused); the provisioner moves no VM of a relay whose kit is below the profile's min_kit.
     entrypoint: ["/usr/local/bin/gray-egress"]

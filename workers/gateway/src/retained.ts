@@ -29,8 +29,7 @@
  *   originals count against the memory budget until the request ends).
  *
  * What a parse of the body or of a translated answer adds is not counted here: it is bounded through
- * the body tiers (BODY_PARSE_MAX_BYTES) and, on the confidential lane, by the pool's parsed size of held JSON
- * (`AnswerShare.holdJsonParsed`). A non-streaming answer's scan weighs its parts by their
+ * the body tiers (BODY_PARSE_MAX_BYTES). A non-streaming answer's scan weighs its parts by their
  * measured factors against ANSWER_HELD_MAX_BYTES (answer.ts), a stream its parts by their measured
  * costs (relay.ts `streamWeight`).
  */
@@ -123,17 +122,6 @@ export class SlowReads {
   }
 }
 
-/** The last `bytes` of the pool of held JSON's parsed size, open only to an owner that holds at most `ownerBytes` of the pool. */
-export interface JsonPoolReserve {
-  readonly bytes: number;
-  readonly ownerBytes: number;
-}
-
-/** How far a pool may fill for an owner that would then hold `ofOwner` of it (null: a body that names none, which takes all). */
-function openTo(limit: number, ofOwner: number | null, reserve: JsonPoolReserve | undefined): number {
-  return reserve === undefined || ofOwner === null || ofOwner <= reserve.ownerBytes ? limit : limit - reserve.bytes;
-}
-
 /**
  * What the answers in flight in one isolate hold, summed (the owner's first hard limit: one
  * isolate's 128 MB is shared by every request it serves, C1, and past it every request in flight in
@@ -159,8 +147,6 @@ export class AnswerPool {
   private readonly bodyByOwner = new Map<string, number>();
   private jsonBodies = 0;
   private readonly jsonBodyByOwner = new Map<string, number>();
-  private jsonParsed = 0;
-  private readonly jsonParsedByOwner = new Map<string, number>();
   private largeBodies = 0;
   private readonly largeReadingByOwner = new Map<string, number>();
   /** The most held at once (tests). */
@@ -200,16 +186,6 @@ export class AnswerPool {
   /** What `owner`'s held confidential-lane JSON request bodies in flight take now. */
   ownerJsonBodyBytes(owner: string): number {
     return this.jsonBodyByOwner.get(owner) ?? 0;
-  }
-
-  /** What the held confidential-lane JSON request bodies in flight are counted at once parsed (lane/body-limits.ts). */
-  get jsonParsedBytes(): number {
-    return this.jsonParsed;
-  }
-
-  /** The part of it that is `owner`'s. */
-  ownerJsonParsedBytes(owner: string): number {
-    return this.jsonParsedByOwner.get(owner) ?? 0;
   }
 
   /** How many large (>4 MiB) held JSON request bodies are active in flight right now. */
@@ -255,16 +231,6 @@ export class AnswerPool {
     }
   }
 
-  /** Moves `delta` bytes of parsed size into (or out of) its sum (and optional per-owner bucket). */
-  moveJsonParsed(delta: number, owner?: string): void {
-    this.jsonParsed += delta;
-    if (owner !== undefined) {
-      const next = (this.jsonParsedByOwner.get(owner) ?? 0) + delta;
-      if (next <= 0) this.jsonParsedByOwner.delete(owner);
-      else this.jsonParsedByOwner.set(owner, next);
-    }
-  }
-
   /** Moves `delta` active large-body slots into (+1) or out of (-1) the pool. */
   moveLargeBody(delta: number): void {
     this.largeBodies = Math.max(0, this.largeBodies + delta);
@@ -294,8 +260,6 @@ export class AnswerShare {
   private bodyOwner: string | undefined = undefined;
   private jsonBody = 0;
   private jsonBodyOwner: string | undefined = undefined;
-  private jsonParsed = 0;
-  private jsonParsedOwner: string | undefined = undefined;
   private largeBody = false;
   /** The owner whose reading count this request's slot is in, while its body is still read. */
   private largeReadingOwner: string | undefined = undefined;
@@ -383,7 +347,15 @@ export class AnswerShare {
     const clamped = Math.max(0, bytes);
     const effectiveOwner = owner ?? this.jsonBodyOwner;
     const switchingOwner = this.jsonBody > 0 && effectiveOwner !== this.jsonBodyOwner;
-    if (this.jsonBodyRefusal(bytes, limit, owner, ownerLimit) !== null) return false;
+    if (clamped > this.jsonBody || switchingOwner) {
+      if (clamped > this.jsonBody && this.pool.jsonBodyBytes - this.jsonBody + clamped > limit) return false;
+      if (effectiveOwner !== undefined && ownerLimit !== undefined) {
+        const currentForOwner = switchingOwner ? 0 : this.jsonBody;
+        if (this.pool.ownerJsonBodyBytes(effectiveOwner) - currentForOwner + clamped > ownerLimit) {
+          return false;
+        }
+      }
+    }
     if (switchingOwner) {
       this.pool.moveJsonBody(-this.jsonBody, this.jsonBodyOwner);
       this.jsonBodyOwner = effectiveOwner;
@@ -397,60 +369,13 @@ export class AnswerShare {
     return true;
   }
 
-  /**
-   * Which limit would refuse this request `bytes` of JSON body now: `json_pool_full` (the isolate's pool),
-   * `workspace_json_full` (`owner`'s part of it), or null when they fit, as shrinking always does.
-   */
-  jsonBodyRefusal(bytes: number, limit: number, owner?: string, ownerLimit?: number): "json_pool_full" | "workspace_json_full" | null {
-    if (this.released) return null;
-    const clamped = Math.max(0, bytes);
-    const effectiveOwner = owner ?? this.jsonBodyOwner;
-    const switchingOwner = this.jsonBody > 0 && effectiveOwner !== this.jsonBodyOwner;
-    if (clamped <= this.jsonBody && !switchingOwner) return null;
-    const ofOwner = effectiveOwner === undefined ? null : this.pool.ownerJsonBodyBytes(effectiveOwner) - (switchingOwner ? 0 : this.jsonBody) + clamped;
-    if (clamped > this.jsonBody && this.pool.jsonBodyBytes - this.jsonBody + clamped > limit) return "json_pool_full";
-    if (ofOwner !== null && ownerLimit !== undefined && ofOwner > ownerLimit) return "workspace_json_full";
-    return null;
-  }
-
   /** This request's body has become slow to arrive (`SlowReads`); the read ends what it opened. */
   slowRead(pool: "json" | "form", owner: string | undefined, limit: number, ownerLimit: number): SlowRead {
     return this.pool.slowReads[pool].open(owner, limit, ownerLimit);
   }
 
-  /** What the request's JSON body is counted at once parsed. */
-  get jsonParsedBytes(): number {
-    return this.jsonParsed;
-  }
-
-  /**
-   * The request's JSON body is now counted at `bytes` once parsed: false, and nothing moved, when it grows and either the
-   * isolate's bodies would be counted above `limit` together or `owner`'s above `ownerLimit`. Its owner is the first one named.
-   */
-  holdJsonParsed(bytes: number, limit: number, owner?: string, ownerLimit?: number, reserve?: JsonPoolReserve): boolean {
-    if (this.released) return true;
-    if (this.jsonParsedRefusal(bytes, limit, owner, ownerLimit, reserve) !== null) return false;
-    const holder = this.jsonParsed > 0 ? this.jsonParsedOwner : owner;
-    this.pool.moveJsonParsed(bytes - this.jsonParsed, holder);
-    this.jsonParsed = bytes;
-    this.jsonParsedOwner = holder;
-    return true;
-  }
-
-  /** Which limit would refuse this request's JSON body `bytes` of parsed size now, as `jsonBodyRefusal` says it of its bytes. */
-  jsonParsedRefusal(bytes: number, limit: number, owner?: string, ownerLimit?: number, reserve?: JsonPoolReserve): "json_parsed_pool_full" | "workspace_json_parsed_full" | null {
-    const delta = bytes - this.jsonParsed;
-    if (this.released || delta <= 0) return null;
-    const holder = this.jsonParsed > 0 ? this.jsonParsedOwner : owner;
-    const ofOwner = holder === undefined ? null : this.pool.ownerJsonParsedBytes(holder) + delta;
-    if (this.pool.jsonParsedBytes + delta > openTo(limit, ofOwner, reserve)) return "json_parsed_pool_full";
-    if (ofOwner !== null && ownerLimit !== undefined && ofOwner > ownerLimit) return "workspace_json_parsed_full";
-    return null;
-  }
-
-  /** Releases what this request's confidential-lane JSON body holds, its bytes and its parsed size. Idempotent. */
+  /** Releases any confidential-lane JSON request body bytes held by this request. Idempotent. */
   releaseJsonBody(): void {
-    this.holdJsonParsed(0, 0);
     if (this.released || this.jsonBody === 0) return;
     this.pool.moveJsonBody(-this.jsonBody, this.jsonBodyOwner);
     this.jsonBody = 0;
@@ -523,13 +448,15 @@ export class AnswerShare {
     if (this.released) return;
     this.pool.move(-(this.mine + this.ids));
     this.pool.moveBody(-this.body, this.bodyOwner);
-    this.releaseJsonBody();
+    this.pool.moveJsonBody(-this.jsonBody, this.jsonBodyOwner);
     this.largeBodyRead();
     if (this.largeBody) this.pool.moveLargeBody(-1);
     this.mine = 0;
     this.ids = 0;
     this.body = 0;
     this.bodyOwner = undefined;
+    this.jsonBody = 0;
+    this.jsonBodyOwner = undefined;
     this.largeBody = false;
     this.released = true;
   }

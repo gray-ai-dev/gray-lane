@@ -4,6 +4,7 @@
  */
 import { admitCounts, countable, stillLive } from "../route-admission.ts";
 import { emitStructuredLog } from "@gray/config/wide-log";
+import { clientAdmitted } from "@gray/client-apps";
 import { ApiError } from "@gray/errors";
 import { type JsonObject, setMember } from "@gray/json";
 import { API_FORWARD_HEADER } from "@gray/lane-wire";
@@ -27,23 +28,21 @@ import {
   laneRawBodyCap,
   gatewayMemoryCapacityError,
 } from "../lane/body-limits.ts";
-import { warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
+import { warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { failureNames } from "../lane/run-common.ts";
 import { generationPriceOf } from "../money.ts";
 import { parseCountBodyHeld } from "../parse.ts";
-import { confidentialCountRefusal } from "../confidential.ts";
 import { laneModel, laneServes, layeredOver, preferenceFacts, refsOf, registeredOf, retainAdmitted, routingFilterExcludedError, routingMaxPriceExcludedError, routingRefused, takeTags, tierAdmitted, unadmitted, unreadableDefault, unreadablePreference, unverifiable, verifiableUnavailableError, verifiableUpFront, trustedRoute } from "../preference.ts";
 import { noProvider, resolveAnthropicBareModel, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
-import { clientMaySend, clientServedByRoute } from "../route-clients.ts";
 import { CLIENT_NOT_ACCEPTED, rankDetailed, regionMatches, releaseOutdated, withinMaxPrice, type Route } from "../routes.ts";
-import { routeServes, takesTraffic, snapshotTiming, type GatewaySnapshot, type KeyRecord, type RouteRecord } from "../snapshot.ts";
+import { routeServes, takesTraffic, snapshotTiming, type GatewaySnapshot, type KeyRecord } from "../snapshot.ts";
 import { handlesInBody, handlesInSpan, siteMember } from "../tool-ids.ts";
 import { NO_TRANSLATION, translationRules } from "../translate.ts";
 import { runRoute } from "./attempts.ts";
-import { laneRoutes, stackPeersOf } from "./lane.ts";
+import { laneRoutes } from "./lane.ts";
 import { COUNT_REPEAT_WAIT_MS, countUnavailable, countedValue, summarizeCountTokenSkips } from "./pure.ts";
 import { renderSuccess, renderError, atEntry, closeRate, checkKeyRate, skipRoute, sleepMs } from "./record.ts";
 import { type CountRunCore, COUNT_MAX_ATTEMPTS, COUNT_MAX_DEADLINE_MS } from "./state.ts";
@@ -113,7 +112,6 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     waitMs: cfg.requestBodyMs,
     ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
     onLargeBodyRejected: (reason) => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
-    onJsonBodyRejected: (reason) => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
   });
   const jsonReserve = budget.json;
   const handles = new HandleWatch();
@@ -179,7 +177,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   }
   // The request's own parameters alone: an API key's stored default names no mode (r21), whatever r20 stored in it.
   const routingParams = resolveRoutingParams(routed.request, snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY);
-  const basePreference = routed.preference;
+  const basePreference = routed.preference.withRoutingExplicit(routingParams.explicit);
 
   run.admission = "parse";
   const geminiPath = run.protocol === "gemini" && run.pathModel !== null ? `/v1beta/models/${run.pathModel}:countTokens` : "";
@@ -189,13 +187,12 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   }
   const tagged = takeTags(snapshot, rawTarget, []);
   if (!tagged.ok) {
-    return renderError(run, unreadablePreference(tagged.code, tagged.message), "preference");
+    return renderError(run, unreadablePreference(tagged.code), "preference");
   }
-  const isNitro = tagged.nitro?.[0] === true;
   const model = resolveAnthropicBareModel(snapshot, run.protocol, tagged.model);
   const tag = tagged.tags[0] ?? null;
   run.model = model;
-  if (run.protocol !== "gemini" && model !== rawTarget) {
+  if (run.protocol === "anthropic_messages" && model !== rawTarget) {
     setMember(value, "model", model);
   }
 
@@ -253,14 +250,12 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
 
   // 7. Layer preferences & verifiable checks.
   run.admission = "preference";
-  const layered = layeredOver(snapshot, key.routing ?? null, key.workspaceId, (tagged.confidential === undefined ? basePreference : basePreference.asConfidential()).withTierOptIn(isNitro ? "nitro" : "none"), model, tag);
+  const layered = layeredOver(snapshot, key.routing ?? null, key.workspaceId, basePreference, model, tag);
   if (!layered.ok) {
     return renderError(run, unreadableDefault(layered.code), "preference");
   }
   const preference = layered.preference;
   run.preferenceFacts = preferenceFacts(preference, layered.sources);
-  // No attested upstream counts tokens, and a count holds the whole prompt: it goes to no other provider.
-  if (preference.confidential) return renderError(run, confidentialCountRefusal(), "preference");
 
   if (run.lane?.arrival === "gray_api" && preference.verifiable) {
     return renderError(run, verifiableViaApi(new URL(run.request.url).origin, layered.settingSources.trustedHosts), "preference");
@@ -316,8 +311,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
   run.nativeRoutesCount = liveBeforeClient.length;
   let clientExcludedCount = 0;
   const live = liveBeforeClient.filter((r) => {
-    if (!clientMaySend(run.client.client, r, stackPeersOf(run, r))) {
-      if (clientServedByRoute(run.client.client, r)) otherLiveRouteExcluded = true;
+    if (!clientAdmitted(run.client.client, r.acceptedClients)) {
       clientExcludedCount += 1;
       // B4 (M13): never record client-policy skips in lane records at all.
       if (run.lane === null) {
@@ -328,31 +322,25 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     return true;
   });
   const clientPolicyExcludedAll = live.length === 0 && clientExcludedCount > 0 && !otherLiveRouteExcluded;
-  const admittedOf = (routes: readonly RouteRecord[]) =>
-    retainAdmitted(
-      preference,
-      registeredOf(snapshot),
-      routes,
-      refsOf,
-      trustedRoute({ atLane: run.lane !== null, nowMs: now }, preference.trustedHosts),
-      unverifiable(run.lane !== null, laneServes(snapshot, [model], run.protocol, now)),
-    );
-  // In the lane a refusal must not tell whether a limited route accepts the request's client: conditions that leave none
-  // of the routes there were before the client left some out are refused as they are for every client (serve-model.ts
-  // `refusedForAll`).
-  const judged = run.lane !== null && clientExcludedCount > 0 && !admittedOf(liveBeforeClient).ok ? liveBeforeClient : live;
-  if (judged.length > 0) {
-    run.routeClass = routeClassOfRoutes(judged);
+  if (live.length > 0) {
+    run.routeClass = routeClassOfRoutes(live);
     run.peerSkippedAll = false;
   } else if (peerSkipped) {
     run.routeClass = "relay_stack";
     run.peerSkippedAll = true;
   }
-  const admitted = admittedOf(judged);
+  const admitted = retainAdmitted(
+    preference,
+    registeredOf(snapshot),
+    live,
+    refsOf,
+    trustedRoute({ atLane: run.lane !== null, nowMs: now }, preference.trustedHosts),
+    unverifiable(run.lane !== null, laneServes(snapshot, [model], run.protocol, now)),
+  );
   if (!admitted.ok) {
     const admittedError =
       admitted.code === "verifiable_routes_unavailable"
-        ? verifiableUnavailableError({ model, sources: layered.settingSources.trustedHosts, standardAvailable: judged.length > 0 })
+        ? verifiableUnavailableError({ model, sources: layered.settingSources.trustedHosts, standardAvailable: live.length > 0 })
         : admitted.code === "routing_filter_excluded_all"
           ? routingFilterExcludedError(model, layered.settingSources.filters)
           : atEntry(run, unadmitted(admitted.code, run.lane !== null).error, layered.settingSources.trustedHosts);
@@ -398,18 +386,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     if (clientPolicyExcludedAll) {
       return renderError(run, new ApiError(400, CLIENT_NOT_ACCEPTED), "routes");
     }
-    const withinCeiling = (r: RouteRecord) => {
-      const priced = generationPriceOf(r.quote, cfg.platformFeeBps, now);
-      return priced !== undefined && withinMaxPrice(preference.maxPrice, priced.rate, billed);
-    };
-    const pausedServes = (r: RouteRecord, reached: boolean) =>
-      reached &&
-      tierAdmitted(preference, r) &&
-      clientServedByRoute(run.client.client, r) &&
-      regionMatches(workspaceRegion, r.serviceRegion) &&
-      retainAdmitted(preference, registeredOf(snapshot), [r], refsOf, trustedRoute({ atLane: run.lane !== null, nowMs: now }, preference.trustedHosts), unverifiable(run.lane !== null, false)).ok &&
-      withinCeiling(r);
-    return renderError(run, unrouted(snapshot, canonical, run.protocol, now, false, NO_TRANSLATION, preference, cfg.laneVideoV25Wire, { scope: key.models, feeBps: cfg.platformFeeBps }, undefined, pausedServes), "routes");
+    return renderError(run, unrouted(snapshot, canonical, run.protocol, now, false, NO_TRANSLATION, preference, undefined, { scope: key.models, feeBps: cfg.platformFeeBps }), "routes");
   }
 
   // 11. Main Gateway tool-call ID resolution.

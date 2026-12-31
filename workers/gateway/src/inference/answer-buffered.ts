@@ -10,9 +10,7 @@ import { type Json, cloneJson, get, isObject, parseStrictBytes } from "@gray/jso
 import { PEER_GATE_REFUSED, UPSTREAM_ANSWERED_CODE } from "@gray/lane-wire";
 import { generatedIdSeed } from "@gray/ledger-keys";
 import { type AnswerChecks, ProtocolError, StreamBillingObserver, UNCOUNTED_CHECKS, bufferedSettlement, bufferedUsage, extractBufferedBillingMeta, parseResponse } from "@gray/protocol";
-import { reasoningEvidence } from "@gray/protocol/reasoning-signal";
 import { TranslationFailure } from "@gray/translation";
-import { parsedBytes, textParsedBytes } from "../answer-arguments.ts";
 import { AnswerRelay, keepsAnswerText, wholeAnswerWeight } from "../answer.ts";
 import { afterClientLeftDrainMs, ClientStream } from "../client.ts";
 import { Dispatcher, countedFailure } from "../dispatcher.ts";
@@ -37,9 +35,9 @@ import type { Answering, Attempt, BufferedResult, Uncommitted } from "./types.ts
 import { laneBindState, laneBinds, laneTranslatedContinuationEnabled, settledContinuationBounds } from "./zdr.ts";
 import { stackCut } from "./stack-peer.ts";
 import { laneCodexBuffered, laneCodexRoute } from "./lane-attempt.ts";
-import { bodyPastOutputLimit, commit, endAttempt, lateChecks, leftDetail, noteUnanswered } from "./attempt.ts";
+import { bodyPastOutputLimit, commit, endAttempt, lateChecks, leftDetail } from "./attempt.ts";
 import { type SendRun, laneTap } from "./send.ts";
-import { abandon, answerLimitCut, capHeaders, heldLimitAlert, modelHeader, poolHeader, serviceTierHeader } from "./stream.ts";
+import { abandon, answerLimitCut, capHeaders, heldLimitAlert, modelHeader, poolHeader } from "./stream.ts";
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
 import { attachModelCheckAttemptHeaders, droppedHeader, droppedNull, errorResponse, inspected, record, refuse } from "./record.ts";
 import { holdToolIds } from "./tool-call-ids.ts";
@@ -87,7 +85,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       return;
     }
     const provider = run.facts.privatePoolId === null ? await providerRef(route) : null;
-    const headers = (settled: boolean): Headers => {
+    const headers = (): Headers => {
       const h = new Headers({
         "content-type": "application/json",
         "x-request-id": run.requestId,
@@ -98,7 +96,6 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
       capHeaders(run, h);
       modelHeader(run, h);
       poolHeader(run, h);
-      serviceTierHeader(run, h, route.record, settled);
       droppedHeader(run, h);
       return h;
     };
@@ -139,7 +136,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
         // `deliver`): it commits once.
         if (!attempt.committed) commit(run, d, attempt);
         run.answer.ttfbMs = clock() - run.started;
-        const h = headers(length !== undefined);
+        const h = headers();
         attachModelCheckAttemptHeaders(run, h, UPSTREAM_ANSWERED_CODE);
         // An answer that never started goes whole with its length (answer.ts `deliver`).
         if (length !== undefined) h.set("content-length", String(length));
@@ -175,8 +172,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
           ? ("buffered_delivering" as const)
           : undefined;
       if (run.settlement.token !== null && !run.settlement.holdDecided) run.settlement.freeDisconnectClass = freeClass ?? null;
-      if (!read.began) noteUnanswered(run, attempt);
-      releaseHold(run, { reason: read.why, detail: leftDetail(run, attempt, read.received, current.written, run.settlement.freeDisconnectClass ?? undefined) });
+      releaseHold(run, { reason: read.why, detail: leftDetail(run, attempt, read.received, current.written, freeClass) });
       if (current.started) {
         current.abort(read.why);
         run.answer.responseBytes = current.written;
@@ -234,11 +230,6 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
           failed(PEER_GATE_REFUSED, PEER_GATE_REFUSED, "the stack VM's trust gate refused a later part of the answer", "invalid_response");
           return;
         }
-        if (verdict.kind === "own_limit") {
-          // A limit of Gray's own on the stack VM: the client's cut body as before, counted against no route.
-          failed(read.code, read.code, read.why, null, { upstreamMayStillWork: read.upstreamMayStillWork });
-          return;
-        }
       }
       failed(read.code, read.code, read.why, read.supplierFailure, { upstreamMayStillWork: read.upstreamMayStillWork });
       return;
@@ -259,7 +250,6 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
     for (const call of parsedAnswer.tool_calls) calls.add(call.name);
     run.facts.toolCalls = calls.count;
     run.facts.toolNames = calls.names;
-    run.facts.responseReasoning = reasoningEvidence(upstream, payload).reported;
     // The answer's checks, of the same request and projection as the verdict (its text whole when its structured
     // output is checked, `keepsAnswerText`), whatever follows: read once the answer went out, or as the attempt
     // ends without it (`checksLater`), never before the answer's end.
@@ -510,8 +500,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     attempt.controller.abort("client_left_unread");
     run.answer.leftBeforeFinal = true;
     endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, "client_left_unread");
-    if (!read.began) noteUnanswered(run, attempt);
-    releaseHold(run, { reason: "client_left_unread", detail: leftDetail(run, attempt, read.received, 0, run.settlement.freeDisconnectClass ?? undefined) });
+    releaseHold(run, { reason: "client_left_unread", detail: leftDetail(run, attempt, read.received) });
     const res = errorResponse(run, new ApiError(499, "client_cancelled"));
     record(run, 499, "cancelled", "client_left_unread");
     return { kind: "response", response: res };
@@ -544,9 +533,8 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   const upstream = a.protocol;
   let bytes = read.bytes;
   const raw = bytes.length;
-  // The whole parse comes on top of the bytes, and then what is parsed out of its strings (a call's arguments).
-  let parsedSize = parsedBytes(bytes);
-  const parse = holds(wholeAnswerWeight(raw) + parsedSize, "parse");
+  // The whole parse comes on top of the bytes.
+  const parse = holds(wholeAnswerWeight(raw), "parse");
   if (parse !== null) return parse;
   let payload: Json;
   try {
@@ -554,9 +542,6 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   } catch {
     return uncommitted(defect(run, attempt, "invalid_upstream_json", false));
   }
-  parsedSize += textParsedBytes(payload);
-  const texts = holds(wholeAnswerWeight(raw) + parsedSize, "parse");
-  if (texts !== null) return texts;
   let parsedAnswer;
   try {
     parsedAnswer = parseResponse(upstream, payload);
@@ -567,7 +552,6 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   for (const call of parsedAnswer.tool_calls) calls.add(call.name);
   run.facts.toolCalls = calls.count;
   run.facts.toolNames = calls.names;
-  run.facts.responseReasoning = reasoningEvidence(upstream, payload).reported;
   // The answer's checks, of the same request and whole answer as the verdict, whatever follows. Read here, with the
   // verdict, not once the answer went out: the answer is read whole and made ready before any of it goes, and reading
   // them after its delivery would keep its parse alive while the client reads, which the answer's weight no longer
@@ -616,7 +600,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
     if (releasesAny(mapper, bytes)) return uncommitted(defect(run, attempt, TOOL_ID_CODES.rewriteIncomplete, false));
   }
   // The translation on top of the bytes and their parse, until the client has it.
-  const translated = holds(wholeAnswerWeight(raw, bytes.length) + parsedSize, "parse and translation");
+  const translated = holds(wholeAnswerWeight(raw, bytes.length), "parse and translation");
   if (translated !== null) return translated;
   run.retained.set("answer", raw + bytes.length);
   if (refusedFor !== undefined) {
@@ -683,7 +667,6 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   capHeaders(run, headers);
   modelHeader(run, headers);
   poolHeader(run, headers);
-  serviceTierHeader(run, headers, route.record, true);
   droppedHeader(run, headers);
   headers.set("content-length", String(bytes.length));
   // The bytes and their parse are not needed past here; the translated answer goes at its client's
@@ -801,8 +784,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
       attempt.controller.abort("client_left_unread");
       run.answer.leftBeforeFinal = true;
       endAttempt(run, attempt, { kind: "not_counted", reason: "client_left" }, true, "client_left_unread");
-      if (!read.answered) noteUnanswered(run, attempt);
-      releaseHold(run, { reason: "client_left_unread", detail: leftDetail(run, attempt, read.received, 0, run.settlement.freeDisconnectClass ?? undefined) });
+      releaseHold(run, { reason: "client_left_unread", detail: leftDetail(run, attempt, read.received) });
       const res = errorResponse(run, new ApiError(499, "client_cancelled"));
       record(run, 499, "cancelled", "client_left_unread");
       return { kind: "response", response: res };
@@ -829,7 +811,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   const payload = read.response;
   const bytes = read.bytes;
   // The object's parse and its bytes stay held through the checks and the settlement (lane/codex.ts `keptWeight`).
-  const weight = keptWeight(payload, bytes.length) + textParsedBytes(payload);
+  const weight = keptWeight(payload, bytes.length);
   if (weight > heldLimit) {
     const error = new ApiError(502, "upstream_body_limit").withMeta("limit_bytes", BigInt(heldLimit)).withMeta("limit_source", "gateway_memory");
     return failed("upstream_body_limit", "upstream_body_limit", `the answer would hold ${weight} weighed bytes, past the ${heldLimit} the gateway holds of one`, null, { error, limitSource: "gateway_memory" });
@@ -848,7 +830,6 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   for (const call of parsedAnswer.tool_calls) calls.add(call.name);
   run.facts.toolCalls = calls.count;
   run.facts.toolNames = calls.names;
-  run.facts.responseReasoning = reasoningEvidence(upstream, payload).reported;
   // The answer's checks, of the same request and whole answer as the verdict, whatever follows. Read here, with the
   // verdict, not once the answer went out: the answer is read whole and made ready before any of it goes, and reading
   // them after its delivery would keep its parse alive while the client reads, which the answer's weight no longer
@@ -908,7 +889,6 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   capHeaders(run, headers);
   modelHeader(run, headers);
   poolHeader(run, headers);
-  serviceTierHeader(run, headers, route.record, true);
   droppedHeader(run, headers);
   headers.set("content-length", String(bytes.length));
   // The parse is not needed past here; the bytes stay held until the client took them (as `translatedAnswer`).
